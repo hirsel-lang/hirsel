@@ -1,22 +1,17 @@
-// The memory a task-recording program writes into, HIRSOBS7. The program may have been
-// killed at any instruction, so every count, offset and length in it is checked before use.
-// It becomes the runtime observation stream that prof_rolling decodes.
+// The memory a task-recording program writes into, HIRSOBS7: a header, then rooms for
+// threads, workers, task rows, queue rows and events. The program may have been killed at
+// any instruction, so every count, offset and length in it is checked before use. Only the
+// parts it used are read, a piece at a time.
 
-const SIZE: u64 = 103611264
+const STREAMS: u64 = 568
 
-const STREAMS: u64 = 544
+const WORKERS: u64 = 6712
 
-const WORKERS: u64 = 6688
-
-const TASKS: u64 = 64032
-
-const QUEUES: u64 = 2947968
-
-const EVENTS: u64 = 36502400
-
-const TASK_ROWS: u64 = 8192
+const TASKS: u64 = 64056
 
 const TASK_BYTES: u64 = 352
+
+const THREAD_ROWS: u64 = 256
 
 const WORKER_ROWS: u64 = 256
 
@@ -24,23 +19,106 @@ const WORKER_BYTES: u64 = 224
 
 const SEGMENT: u64 = 65536
 
-const SEGMENTS: u64 = 1024
-
 const BLOCK: u64 = 8192
 
-const BLOCKS: u64 = 4096
+const BLOCK_ROWS: u64 = 255
 
-type Stream {
-    tid: u64,
+const EVENT: u64 = 28
+
+const MOST_TASK_ROWS: u64 = 8192
+
+const MOST_BLOCKS: u64 = 4096
+
+const MOST_SEGMENTS: u64 = 1024
+
+// A record of no thread's stream: the snapshot header and what it was cut with.
+const NO_WRITER: u32 = int.U32_MAX
+
+// One record. Its words are at `words_at` in the recording's words. A kind that carries
+// bytes has two more words after them: where its bytes start and how many there are.
+pub type ObsRecord {
+    ts: u64,
+    words_at: u64,
+    tid: u32,
+    writer: u32,
+    kind: u16,
+    count: u16,
+}
+
+pub type SnapshotHeader {
+    at: u64,
+    trigger: String,
+    request: u64,
+    begin: u64,
+    delay: u64,
+    budget: u64,
+    charged: u64,
+    pooled: u64,
+    active: u64,
+    uncertain: u64,
+}
+
+// What one thread tried to record, and what became of it.
+pub type Writer {
+    tid: u32,
+    pooled: bool,
     records: u64,
     counters: u64,
-    lost_records: u64,
-    lost_counters: u64,
+    retained: u64,
+    retained_counters: u64,
+    memory: u64,
+    lost: u64,
+    evicted: u64,
+    first_ns: Option[u64],
+    last_ns: Option[u64],
+}
+
+pub type Recording {
+    // Present only for a rolling snapshot.
+    snapshot: Option[SnapshotHeader],
+    // Whether the program said it had finished.
+    complete: bool,
+    // In the order of their times.
+    records: List[ObsRecord],
+    words: List[u64],
+    payloads: Bytes,
+    writers: List[Writer],
+    // What the counts say is missing beyond the gaps the records state.
+    gaps: List[hprof_format.RuntimeGapRow],
+    lost: u64,
+    runtime_events: u64,
+    memory: bool,
+    has_mappings: bool,
+    end_ns: u64,
+}
+
+pub fn words_of(r: Recording, rec: ObsRecord) -> View[List[u64]] in r {
+    list.slice(r.words, rec.words_at, rec.words_at + int.widen(rec.count))
+}
+
+pub fn payload_of(r: Recording, rec: ObsRecord) -> View[Bytes] in r {
+    let at = rec.words_at + int.widen(rec.count)
+    list.slice(r.payloads, r.words[at], r.words[at] + r.words[at + 1])
+}
+
+pub fn sequence_of(rec: ObsRecord) -> Option[u64] noalloc {
+    if rec.writer == NO_WRITER {
+        None
+    } else {
+        Some(int.widen(rec.writer))
+    }
+}
+
+type Rooms {
+    rows: u64,
+    blocks: u64,
+    segments: u64,
+    queues: u64,
+    events: u64,
 }
 
 type Block {
     at: u64,
-    queue: u64,
     first: u64,
     rows: u64,
 }
@@ -49,11 +127,8 @@ fn newest_first(a: Block, b: Block) -> Order noalloc {
     order.compare(b.first, a.first)
 }
 
-type Output {
-    out: Bytes,
-    streams: List[Stream],
-    known: Map[u64, u64],
-    end: u64,
+fn by_time(a: ObsRecord, b: ObsRecord) -> Order noalloc {
+    order.compare(a.ts, b.ts)
 }
 
 fn damaged(what: String) -> String {
@@ -67,6 +142,7 @@ fn word(raw: Bytes, at: u64) -> Result[u64, String] {
     Ok(n)
 }
 
+// Reports add these figures up in many groupings.
 fn sum(a: u64, b: u64) -> Result[u64, String] {
     match int.checked_add(a, b) {
         Some(n) if n <= int.U64_MAX / 4 => Ok(n),
@@ -74,203 +150,353 @@ fn sum(a: u64, b: u64) -> Result[u64, String] {
     }
 }
 
-fn stream_of(mut o: Output, tid: u64) -> u64 {
-    if let Some(i) = map.get(o.known, tid) {
+fn least(old: Option[u64], n: u64) -> Option[u64] noalloc {
+    match old {
+        Some(o) if o < n => old,
+        _ => Some(n),
+    }
+}
+
+fn most(old: Option[u64], n: u64) -> Option[u64] noalloc {
+    match old {
+        Some(o) if o > n => old,
+        _ => Some(n),
+    }
+}
+
+fn is_memory(kind: u16) -> bool noalloc {
+    kind >= 16 && kind <= 23
+}
+
+fn carries_bytes(kind: u16) -> bool noalloc {
+    kind >= 12 && kind <= 23
+}
+
+// The words each fixed kind carries. A record with any other count is damaged, and
+// skipping it would hide what it recorded.
+fn valid_shape(kind: u16, words: u64, payload: u64) -> bool noalloc {
+    let fixed = match kind {
+        10 | 20 | 22 => 2u64,
+        3 | 4 | 6 | 7 | 9 | 21 | 23 => 3,
+        25 | 26 | 27 => 4,
+        1 | 2 | 8 | 11 | 17 | 28 | 29 => 5,
+        5 | 16 => 6,
+        18 => 10,
+        19 => 1,
+        31 => 9,
+        24 => if words == 7 {
+            7
+        } else {
+            8 + hprof_format.TASK_TOTALS
+        },
+        _ => return true,
+    }
+    words == fixed && (payload == 0 || is_memory(kind))
+}
+
+fn decode_snapshot_header(ts: u64, words: List[u64]) -> Result[SnapshotHeader, String] {
+    let mode = words[0]
+    let request = words[1]
+    let begin = words[2]
+    let delay = words[3]
+    let budget = words[4]
+    let charged = words[5]
+    let pooled = words[6]
+    let active = words[7]
+    let trigger = if mode == 1 && request == 0 && begin == 0 {
+        "manual"
+    } else if mode == 2 && delay != 0 {
+        "threshold"
+    } else if mode == 3 && request == 0 && begin == 0 {
+        "exit"
+    } else {
+        return Error("invalid snapshot trigger")
+    }
+    if active > pooled || charged > budget || charged == 0 || budget < 1048576 {
+        return Error("invalid snapshot accounting")
+    }
+    if trigger == "threshold" {
+        match int.checked_add(begin, delay) {
+            Some(deadline) if deadline <= ts => {},
+            _ => return Error("inconsistent rolling snapshot coverage"),
+        }
+    }
+    Ok(SnapshotHeader(
+        at: ts,
+        trigger: clone(trigger),
+        request: request,
+        begin: begin,
+        delay: delay,
+        budget: budget,
+        charged: charged,
+        pooled: pooled,
+        active: active,
+        uncertain: words[8],
+    ))
+}
+
+type Reading {
+    out: Recording,
+    known: Map[u64, u64],
+    // Threads with a row of their own in the file.
+    rows: u64,
+    attached: u64,
+    rolling: bool,
+    ordered: bool,
+    // What the stated gaps already explain, by thread.
+    explained: List[u64],
+    explained_counters: List[u64],
+    stated_last: u64,
+}
+
+fn writer_of(mut r: Reading, tid: u64) -> u64 {
+    if let Some(i) = map.get(r.known, tid) {
         return i
     }
-    let i = list.len(o.streams)
-    map.insert(mut o.known, tid, i)
-    list.push(
-        mut o.streams,
-        Stream(tid: tid, records: 0, counters: 0, lost_records: 0, lost_counters: 0),
-    )
+    let i = list.len(r.out.writers)
+    map.insert(mut r.known, tid, i)
+    add_writer(mut r, tid, 0, 0, false)
     i
 }
 
-fn write(mut o: Output, ts: u64, tid: u64, kind: u16, sequence: u64, words: List[u64]) {
-    let who: u32 = int.truncate(tid)
-    let count: u16 = int.truncate(list.len(words))
-    list.put_word_le(mut o.out, ts)
-    list.put_word_le(mut o.out, who)
-    list.put_word_le(mut o.out, kind)
-    list.put_word_le(mut o.out, count)
-    list.put_word_le(mut o.out, 0u32)
-    list.put_word_le(mut o.out, sequence)
-    for w in words {
-        list.put_word_le(mut o.out, w)
-    }
+fn add_writer(mut r: Reading, tid: u64, records: u64, counters: u64, pooled: bool) {
+    list.push(
+        mut r.out.writers,
+        Writer(
+            tid: int.truncate(tid),
+            pooled: pooled,
+            records: records,
+            counters: counters,
+            retained: 0,
+            retained_counters: 0,
+            memory: 0,
+            lost: 0,
+            evicted: 0,
+            first_ns: None,
+            last_ns: None,
+        ),
+    )
+    list.push(mut r.explained, 0)
+    list.push(mut r.explained_counters, 0)
 }
 
-// Writes one record the recording implies on the stream of the thread it belongs to.
-fn add(mut o: Output, ts: u64, tid: u64, kind: u16, words: List[u64]) {
-    let i = stream_of(mut o, tid)
+fn keep(mut r: Reading, rec: ObsRecord) {
+    if rec.ts < r.out.end_ns {
+        r.ordered = false
+    } else {
+        r.out.end_ns = rec.ts
+    }
+    if rec.kind != 12 && rec.kind != 13 && rec.kind != 28 {
+        r.out.runtime_events += 1
+    }
+    list.push(mut r.out.records, rec)
+}
+
+fn count_kept(mut w: Writer, ts: u64, kind: u16) {
     if kind == 27 {
-        o.streams[i].counters += 1
+        w.retained_counters += 1
     } else {
-        o.streams[i].records += 1
+        w.retained += 1
     }
-    if ts > o.end {
-        o.end = ts
+    if is_memory(kind) {
+        w.memory += 1
     }
-    write(mut o, ts, o.streams[i].tid, kind, i, words)
+    w.first_ns = least(w.first_ns, ts)
+    w.last_ns = most(w.last_ns, ts)
 }
 
-// The kept segments, oldest first. Their numbers have no gap, and each sits where its
-// number puts it.
-fn segments(raw: Bytes, newest: u64) -> Result[List[(u64, u64)], String] {
-    let mut found: List[(u64, u64)] = list.new()
-    let mut n = if newest >= SEGMENTS {
-        newest - SEGMENTS + 1
+// Adds one record that a row implies, on the thread it belongs to.
+fn add(mut r: Reading, ts: u64, tid: u64, kind: u16, words: List[u64]) {
+    let i = writer_of(mut r, tid)
+    if kind == 27 {
+        r.out.writers[i].counters += 1
     } else {
-        1
+        r.out.writers[i].records += 1
     }
-    while n <= newest {
-        let at = EVENTS + n % SEGMENTS * SEGMENT
-        let number = word(raw, at)?
-        let used = word(raw, at + 8)?
-        if used > SEGMENT || (used != 0 && used < 16) {
-            return Error(damaged("event segment length"))
-        }
-        // A kill while the oldest segment was given up leaves it empty or whole, but
-        // without its new number.
-        if number == n {
-            list.push(mut found, (at, used))
-        } else if n != newest || (used != 0 && (n <= SEGMENTS || number != n - SEGMENTS)) {
-            return Error(damaged("event segment number"))
-        }
-        n += 1
-    }
-    Ok(take found)
+    count_kept(mut r.out.writers[i], ts, kind)
+    let at = list.len(r.out.words)
+    list.append(mut r.out.words, words)
+    keep(
+        mut r,
+        ObsRecord(
+            ts: ts,
+            words_at: at,
+            tid: int.truncate(tid),
+            writer: int.truncate(i),
+            kind: kind,
+            count: int.truncate(list.len(words)),
+        ),
+    )
 }
 
-fn copy_events(mut o: Output, raw: Bytes, at: u64, used: u64) -> Result[u64, String] {
-    let mut oldest = int.U64_MAX
+fn state_gap(mut r: Reading, i: u64, at: u64) -> Result[(), String] {
+    let cause = r.out.words[at]
+    let count = r.out.words[at + 1]
+    let first = r.out.words[at + 2]
+    let last = r.out.words[at + 3]
+    if cause < 1 || cause > 3 {
+        return Error("invalid observed gap cause")
+    }
+    if count == 0 || first > last {
+        return Error("invalid runtime gap window")
+    }
+    r.stated_last = std.order.max(r.stated_last, last)
+    if r.out.words[at + 4] == 27 {
+        r.explained_counters[i] = sum(r.explained_counters[i], count)?
+    } else {
+        r.explained[i] = sum(r.explained[i], count)?
+    }
+    if cause == 3 {
+        r.out.writers[i].evicted = sum(r.out.writers[i].evicted, count)?
+    } else {
+        r.out.writers[i].lost = sum(r.out.writers[i].lost, count)?
+        if r.out.words[at + 4] == 16 {
+            r.out.writers[i].memory = sum(r.out.writers[i].memory, count)?
+        }
+    }
+    Ok(())
+}
+
+// Reads the events in `raw`, a segment as far as it was used. Returns its earliest time.
+fn read_events(mut r: Reading, raw: Bytes) -> Result[Option[u64], String] {
+    let mut oldest: Option[u64] = None
     let mut i = 16u64
+    let used = list.len(raw)
     while i < used {
-        if used - i < 28 {
+        if used - i < EVENT {
             return Error(damaged("event length"))
         }
-        let mut c = std.cursor.new(list.slice(raw, at + i, at + used))
-        let ts = result.unwrap(std.cursor.take_le::[u64](mut c))
-        let tid = result.unwrap(std.cursor.take_le::[u32](mut c))
-        let kind = result.unwrap(std.cursor.take_le::[u16](mut c))
-        let count = result.unwrap(std.cursor.take_le::[u16](mut c))
-        let extra = result.unwrap(std.cursor.take_le::[u32](mut c))
-        let sequence = result.unwrap(std.cursor.take_le::[u64](mut c))
-        let words: u64 = int.widen(count)
-        let n = 28 + 8 * words
-        if extra != 0 || n > used - i {
+        let ts = word(raw, i)?
+        let who = word(raw, i + 8)?
+        let tid = who & 0xffffffff
+        let kind: u16 = int.truncate(who >> 32)
+        let count = who >> 48
+        let size = option.unwrap_or(object.word_at(raw, i + 16, U32Le), 0)
+        let sequence = word(raw, i + 20)?
+        let n = EVENT + 8 * count + size
+        if n > used - i {
             return Error(damaged("event length"))
         }
-        if kind < 2 || kind > 27 || (kind > 11 && kind < 24) {
+        if kind == 0 || (kind > 13 && kind < 16) || kind == 30 || kind > 31 {
             return Error(damaged("event kind"))
         }
-        if sequence >= list.len(o.streams) || o.streams[sequence].tid != int.widen(tid) {
+        if !valid_shape(kind, count, size) || (size != 0 && !carries_bytes(kind)) {
+            return Error("invalid runtime observation record of kind \(kind)")
+        }
+        let at = list.len(r.out.words)
+        for w in 0u64 .. count {
+            list.push(mut r.out.words, word(raw, i + EVENT + 8 * w)?)
+        }
+        if carries_bytes(kind) {
+            list.push(mut r.out.words, list.len(r.out.payloads))
+            list.push(mut r.out.words, size)
+            list.append(mut r.out.payloads, list.slice(raw, i + n - size, i + n))
+        }
+        i += n
+        let first = list.is_empty(r.out.records) && option.is_none(r.out.snapshot)
+        if kind == 31 {
+            if !r.rolling || !first || sequence != int.U64_MAX || tid != 0 {
+                return Error("misplaced rolling snapshot header")
+            }
+            r
+                .out
+                .snapshot = Some(
+                decode_snapshot_header(ts, list.slice(r.out.words, at, at + count))?,
+            )
+            continue
+        }
+        if r.rolling && (first || is_memory(kind)) {
+            return Error("missing rolling snapshot metadata")
+        }
+        if ts < r.attached {
+            return Error(damaged("event time"))
+        }
+        let mut writer = NO_WRITER
+        if sequence < r.rows {
+            if r.out.writers[sequence].pooled || int.widen(r.out.writers[sequence].tid) != tid {
+                return Error(damaged("event thread"))
+            }
+            writer = int.truncate(sequence)
+            if kind == 28 {
+                state_gap(mut r, sequence, at)?
+            } else {
+                count_kept(mut r.out.writers[sequence], ts, kind)
+            }
+        } else if sequence != int.U64_MAX || tid != 0 {
+            return Error(damaged("event thread"))
+        } else if kind == 28 {
+            let Some(pool) = std.list.position(
+                r.out.writers,
+                scoped fn(w: Writer) -> bool {
+                    w.pooled
+                },
+            ) else {
+                return Error(damaged("event thread"))
+            }
+            state_gap(mut r, pool, at)?
+        } else if kind != 12 && !is_memory(kind) {
             return Error(damaged("event thread"))
         }
-        if kind == 27 {
-            o.streams[sequence].counters += 1
-        } else {
-            o.streams[sequence].records += 1
+        if kind == 12 {
+            r.out.has_mappings = true
         }
-        if ts < oldest {
-            oldest = ts
+        if is_memory(kind) {
+            r.out.memory = true
         }
-        if ts > o.end {
-            o.end = ts
-        }
-        list.append(mut o.out, list.slice(raw, at + i, at + i + n))
-        i += n
+        oldest = least(oldest, ts)
+        keep(
+            mut r,
+            ObsRecord(
+                ts: ts,
+                words_at: at,
+                tid: int.truncate(tid),
+                writer: writer,
+                kind: kind,
+                count: int.truncate(count),
+            ),
+        )
     }
     Ok(oldest)
 }
 
-// Each queue's newest unbroken run of rows. Returns how many rows that leaves out.
-fn copy_queues(mut o: Output, raw: Bytes, attempts: List[u64]) -> Result[u64, String] {
-    let mut blocks: List[List[Block]] = list.new()
-    for _ in 0u64 .. WORKER_ROWS {
-        list.push(mut blocks, list.new())
+// Checks one queue row and adds it. Returns its time, or none for a task without a row.
+fn read_turn(mut r: Reading, raw: Bytes, at: u64) -> Result[Option[u64], String] {
+    let ts = word(raw, at)?
+    let who = word(raw, at + 8)?
+    let unit = word(raw, at + 16)?
+    let turn = word(raw, at + 24)?
+    let code = who & 65535
+    let worker = (who >> 16) & 65535
+    if code < 80 || code > 84 || worker >= WORKER_ROWS || turn >> 56 != 0 || ts < r.attached {
+        return Error(damaged("queue row"))
     }
-    for b in 0u64 .. BLOCKS {
-        let at = QUEUES + b * BLOCK
-        let open = word(raw, at)?
-        let rows = word(raw, at + 8)?
-        if open > 1 || rows > 255 {
-            return Error(damaged("queue block"))
-        }
-        if rows != 0 {
-            let queue = word(raw, at + 16)?
-            let first = word(raw, at + 24)?
-            if queue >= WORKER_ROWS || first > attempts[queue] || rows > attempts[queue] - first {
-                return Error(damaged("queue row number"))
-            }
-            list.push(mut blocks[queue], Block(at, queue, first, rows))
-        }
+    if unit == 0 {
+        return Ok(None)
     }
-    let mut lost = 0u64
-    for q in 0u64 .. WORKER_ROWS {
-        std.list.sort_stable(mut blocks[q], newest_first)
-        let mut kept = 0u64
-        let mut next: Option[u64] = None
-        for i in 0u64 .. list.len(blocks[q]) {
-            let b = view blocks[q][i]
-            let end = b.first + b.rows
-            if let Some(n) = next {
-                if end > n {
-                    return Error(damaged("queue rows overlap"))
-                }
-                if end < n {
-                    break
-                }
-            }
-            next = Some(b.first)
-            for r in 0u64 .. b.rows {
-                let at = b.at + 32 + r * 32
-                let ts = word(raw, at)?
-                let who = word(raw, at + 8)?
-                let unit = word(raw, at + 16)?
-                let turn = word(raw, at + 24)?
-                let code = who & 65535
-                let worker = (who >> 16) & 65535
-                if code < 80 || code > 84 || worker >= WORKER_ROWS {
-                    return Error(damaged("queue row"))
-                }
-                // The profile's row has 16 bits for the unit and 32 for its turn.
-                if unit != 0 && unit <= 65535 && turn >> 32 == 0 {
-                    kept += 1
-                    add(
-                        mut o,
-                        ts,
-                        who >> 32,
-                        27,
-                        [code, 13, (turn << 32) | (unit << 16) | worker, 1],
-                    )
-                }
-            }
-        }
-        lost += attempts[q] - kept
-    }
-    Ok(lost)
+    add(mut r, ts, who >> 32, 27, [code, 13, unit, (turn << 8) | worker])
+    Ok(Some(ts))
 }
 
-fn copy_task(
-    mut o: Output,
+// Returns the task's number and start, or none for a row nothing holds.
+fn read_task(
+    mut r: Reading,
     raw: Bytes,
     at: u64,
     created: u64,
     oldest: u64,
     end: u64,
     memory: bool,
-) -> Result[bool, String] {
+) -> Result[Option[(u64, u64)], String] {
     let id = word(raw, at + 8)?
     if id == 0 {
-        return Ok(false)
+        return Ok(None)
     }
     let unit = word(raw, at)?
     let state = word(raw, at + 16)?
     let since = word(raw, at + 32)?
     let start = word(raw, at + 312)?
     let tid = word(raw, at + 320)?
+    let parent_unit = word(raw, at + 328)?
     let parent = word(raw, at + 336)?
     if id > created
         || unit == 0
@@ -278,20 +504,35 @@ fn copy_task(
         || state > 4
         || word(raw, at + 24)? > 7
         || parent >= id
-        || word(raw, at + 328)? > parent
+        || parent_unit > parent
+        || start < r.attached
         || start > since
         || tid >> 32 != 0 {
         return Error(damaged("task row"))
     }
-    add(mut o, start, tid, 1, [unit, id, word(raw, at + 328)?, parent, word(raw, at + 344)?])
+    add(mut r, start, tid, 1, [unit, id, parent_unit, parent, word(raw, at + 344)?])
     if state == 4 && since < oldest {
-        add(mut o, since, tid, 2, [unit, id, 4, 0, 0])
+        add(mut r, since, tid, 2, [unit, id, 4, 0, 0])
     }
     let last = if state == 4 {
         since
     } else {
         end
     }
+    add_totals(mut r, raw, at, last, tid, 3, id, memory)?
+    Ok(Some((id, start)))
+}
+
+fn add_totals(
+    mut r: Reading,
+    raw: Bytes,
+    at: u64,
+    ts: u64,
+    tid: u64,
+    entity: u64,
+    id: u64,
+    memory: bool,
+) -> Result[(), String] {
     let mut blocked = 0u64
     for i in 1u64 .. 8 {
         if i != 4 {
@@ -313,96 +554,501 @@ fn copy_task(
         (20, apart),
     ]
     if memory {
-        list.push(mut totals, (15, word(raw, at + 104)?))
+        // The highest point of several tasks is not the sum of theirs.
+        if entity == 3 {
+            list.push(mut totals, (15, word(raw, at + 104)?))
+        }
         list.push(mut totals, (16, word(raw, at + 96)?))
     }
     for (code, value) in totals {
         if (code != 12 && code != 13) || value != 0 {
-            add(mut o, last, tid, 27, [code, 3, id, value])
+            add(mut r, ts, tid, 27, [code, entity, id, value])
         }
     }
-    Ok(true)
+    Ok(())
 }
 
-pub fn stream(raw: Bytes) -> Result[Bytes, String] {
-    if list.len(raw) != SIZE || word(raw, 8)? != SIZE {
+fn add_gap(
+    mut r: Reading,
+    i: u64,
+    cause: String,
+    category: String,
+    count: u64,
+    first: u64,
+    last: u64,
+) -> Result[(), String] {
+    if count == 0 {
+        return Ok(())
+    }
+    if cause == "evicted" {
+        r.out.writers[i].evicted = sum(r.out.writers[i].evicted, count)?
+    } else {
+        r.out.writers[i].lost = sum(r.out.writers[i].lost, count)?
+    }
+    let w = view r.out.writers[i]
+    list.push(
+        mut r.out.gaps,
+        hprof_format.RuntimeGapRow(
+            id: 0,
+            tid: w.tid,
+            cause: clone(cause),
+            count: count,
+            first_ns: std.order.min(first, last),
+            last_ns: last,
+            sequence: if w.pooled {
+                None
+            } else {
+                Some(i)
+            },
+            category: clone(category),
+        ),
+    )
+    Ok(())
+}
+
+// Fills `buf` with `want` bytes from `at`.
+fn fill(mut f: HostFile, at: u64, want: u64, mut buf: Bytes) -> Result[(), String] waits {
+    list.clear(mut buf)
+    while list.len(buf) < want {
+        let n = std.file.read_at(mut f, at + list.len(buf), mut buf)
+            ?=> |_| "could not read the task recording"
+        if n == 0 {
+            return Error(damaged("it ends early"))
+        }
+    }
+    list.truncate(mut buf, want)
+    Ok(())
+}
+
+pub fn read(d: Dir, path: String, rolling: bool) -> Result[Recording, String] waits {
+    let mut f = std.file.open(d, path, Read) ?=> |_| "could not read file: \(path)"
+    let got = read_open(mut f, path, rolling)
+    let _ = std.file.close(take f)
+    got
+}
+
+fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, String] waits {
+    let st = std.file.stat(mut f) ?=> |_| "could not read file: \(path)"
+    let mut head: Bytes = list.with_capacity(SEGMENT)
+    if st.size < 8 {
+        return Error("unsupported task recording")
+    }
+    fill(mut f, 0, 8, mut head)?
+    if head != b"HIRSOBS7" {
+        return Error(
+            if std.list.starts_with(head, b"HIRSOBS") {
+                "another version of hirsel built this program, and this one cannot read its task recording: build it again with this hirsel"
+            } else {
+                "unsupported task recording"
+            },
+        )
+    }
+    if st.size < TASKS {
         return Error(damaged("size"))
     }
-    let attached = word(raw, 16)?
-    let finished = word(raw, 24)?
-    let writers = word(raw, 32)?
-    let created = word(raw, 40)?
-    let unfollowed = word(raw, 48)?
+    fill(mut f, 0, TASKS, mut head)?
+    let rows = word(head, 16)?
+    let blocks = word(head, 24)?
+    let segments = word(head, 32)?
+    if rows == 0
+        || blocks == 0
+        || segments == 0
+        || rows > MOST_TASK_ROWS
+        || blocks > MOST_BLOCKS
+        || segments > MOST_SEGMENTS {
+        return Error(damaged("size"))
+    }
+    let queues = TASKS + TASK_BYTES * (rows + 1)
+    let events = queues + BLOCK * blocks
+    if word(head, 8)? != st.size || st.size != events + SEGMENT * segments {
+        return Error(damaged("size"))
+    }
+    let room = Rooms(rows, blocks, segments, queues, events)
+    let attached = word(head, 40)?
+    let finished = word(head, 48)?
+    let writers = word(head, 56)?
     if attached == 0 {
         return Error("the program recorded no tasks")
     }
-    if writers == 0 || writers > 256 || (finished != 0 && finished < attached) {
+    if writers > THREAD_ROWS
+        || (finished != 0 && finished < attached)
+        || (finished == 0 && rolling)
+        || (writers == 0 && !rolling) {
         return Error(damaged("header"))
     }
-    let mut o = Output(out: b"HIRSOBS6", streams: list.new(), known: map.new(), end: attached)
-    let mut tried: List[(u64, u64)] = list.new()
+    let mut r = Reading(
+        out: Recording(
+            snapshot: None,
+            complete: finished != 0,
+            records: list.new(),
+            words: list.new(),
+            payloads: list.new(),
+            writers: list.new(),
+            gaps: list.new(),
+            lost: 0,
+            runtime_events: 0,
+            memory: false,
+            has_mappings: false,
+            end_ns: attached,
+        ),
+        known: map.new(),
+        rows: writers,
+        attached: attached,
+        rolling: rolling,
+        ordered: true,
+        explained: list.new(),
+        explained_counters: list.new(),
+        stated_last: 0,
+    )
+    let mut pools = 0u64
+    let mut total = 0u64
     for i in 0u64 .. writers {
         let at = STREAMS + 24 * i
-        let tid = word(raw, at)?
-        if tid >> 32 != 0 || map.contains(o.known, tid) {
+        let tid = word(head, at)?
+        let pooled = tid == 0 && rolling
+        if tid >> 32 != 0 || (tid == 0 && !pooled) {
             return Error(damaged("thread"))
         }
-        let _ = stream_of(mut o, tid)
-        list.push(mut tried, (word(raw, at + 8)?, word(raw, at + 16)?))
-    }
-    let mut oldest = int.U64_MAX
-    let kept = segments(raw, word(raw, 72)?)?
-    for (at, used) in kept {
-        let first = copy_events(mut o, raw, at, used)?
-        if first < oldest {
-            oldest = first
+        if pooled {
+            pools += 1
+        } else if !map.contains(r.known, tid) {
+            map.insert(mut r.known, tid, i)
         }
+        let records = word(head, at + 8)?
+        let counters = word(head, at + 16)?
+        total = sum(sum(total, records)?, counters)?
+        add_writer(mut r, tid, records, counters, pooled)
     }
+    let mut buf: Bytes = list.with_capacity(SEGMENT)
+    let oldest = read_segments(mut f, mut r, room, word(head, 96)?, mut buf)?
+    if rolling {
+        close_snapshot(r, pools, finished)?
+    }
+    let last_event = r.out.end_ns
+    // A thread can record between its last event and the program's end, and past it.
+    for at in [48u64, 88u64, 128u64] {
+        r.out.end_ns = std.order.max(r.out.end_ns, word(head, at)?)
+    }
+    read_queues(mut f, mut r, room, head, mut buf)?
+    latest_task(mut f, mut r, room, head, mut buf)?
+    let end = r.out.end_ns
+    if finished != 0 && r.stated_last > end {
+        return Error("invalid runtime gap window")
+    }
+    read_tasks(mut f, mut r, room, head, option.unwrap_or(oldest, end), mut buf)?
+    if !rolling {
+        add_process_totals(mut r, head, end)?
+    }
+    let wrapped = word(head, 96)? > segments
     for i in 0u64 .. writers {
-        let (records, counters) = tried[i]
-        if o.streams[i].records > records || o.streams[i].counters > counters {
+        let Writer(records, counters, retained, retained_counters, ..) = clone(r.out.writers[i])
+        let held = sum(retained, r.explained[i])?
+        let held_counters = sum(retained_counters, r.explained_counters[i])?
+        if held > records || held_counters > counters {
             return Error(damaged("record count"))
         }
-        let missed = records - o.streams[i].records
-        let uncounted = counters - o.streams[i].counters
-        o.streams[i].lost_records = missed
-        o.streams[i].lost_counters = uncounted
+        // Without a wrap only the record being written can be missing. A thread beyond the
+        // last row counts on the first one and keeps none of its records.
+        let (cause, first, last) = if wrapped {
+            ("evicted", attached, option.unwrap_or(oldest, end))
+        } else if i == 0 && writers == THREAD_ROWS {
+            ("lost", attached, end)
+        } else {
+            ("lost", last_event, end)
+        }
+        add_gap(mut r, i, cause, "events", records - held, first, last)?
+        add_gap(mut r, i, cause, "counter", counters - held_counters, first, last)?
     }
-    if oldest == int.U64_MAX {
-        oldest = o.end
+    let memory_lost = word(head, 112)?
+    if memory_lost != 0 {
+        let from = word(head, 120)?
+        let to = word(head, 128)?
+        if writers == 0 || from < attached || to < from {
+            return Error(damaged("memory loss"))
+        }
+        r.out.writers[0].records = sum(r.out.writers[0].records, memory_lost)?
+        r.out.writers[0].memory = sum(r.out.writers[0].memory, memory_lost)?
+        r.out.memory = true
+        add_gap(mut r, 0, "lost", "memory", memory_lost, from, to)?
     }
-    let mut attempts: List[u64] = list.new()
-    for w in 0u64 .. WORKER_ROWS {
-        list.push(mut attempts, word(raw, WORKERS + WORKER_BYTES * w)?)
+    for w in r.out.writers {
+        total = sum(sum(total, w.records)?, w.counters)?
+        r.out.lost = sum(r.out.lost, w.lost)?
     }
-    let unread = copy_queues(mut o, raw, attempts)?
-    o.streams[0].lost_counters = sum(o.streams[0].lost_counters, unread)?
-    let end = if finished == 0 {
-        o.end
+    if !r.ordered {
+        std.list.sort_stable(mut r.out.records, by_time)
+    }
+    let Reading(take out, ..) = take r
+    Ok(take out)
+}
+
+// The kept segments, oldest first. Their numbers have no gap, and each sits where its
+// number puts it. Returns the earliest time in the oldest.
+fn read_segments(
+    mut f: HostFile,
+    mut r: Reading,
+    room: Rooms,
+    newest: u64,
+    mut buf: Bytes,
+) -> Result[Option[u64], String] waits {
+    let mut oldest: Option[u64] = None
+    let mut n = if newest >= room.segments {
+        newest - room.segments + 1
     } else {
-        finished
+        1
     }
-    let memory_lost = word(raw, 88)?
-    let mut present = 0u64
-    let mut seen: Map[u64, ()] = map.new()
-    for i in 0u64 .. TASK_ROWS {
-        let at = TASKS + TASK_BYTES * i
-        if copy_task(mut o, raw, at, created, oldest, end, memory_lost == 0)? {
-            present += 1
-            let id = word(raw, at + 8)?
-            if map.contains(seen, id) {
-                return Error(damaged("task number"))
+    while n <= newest {
+        let at = room.events + n % room.segments * SEGMENT
+        fill(mut f, at, 16, mut buf)?
+        let number = word(buf, 0)?
+        let used = word(buf, 8)?
+        if used > SEGMENT || (used != 0 && used < 16) {
+            return Error(damaged("event segment length"))
+        }
+        // A kill while the oldest segment was given up leaves it empty or whole, but
+        // without its new number.
+        if number == n {
+            if used > 16 {
+                fill(mut f, at, used, mut buf)?
+                let first = read_events(mut r, buf)?
+                if option.is_none(oldest) {
+                    oldest = first
+                }
             }
-            map.insert(mut seen, id, ())
+        } else if n != newest
+            || (used != 0 && (n <= room.segments || number != n - room.segments)) {
+            return Error(damaged("event segment number"))
+        }
+        n += 1
+    }
+    Ok(oldest)
+}
+
+fn close_snapshot(r: Reading, pools: u64, finished: u64) -> Result[(), String] {
+    let Some(hdr) = view r.out.snapshot else {
+        return Error("missing rolling snapshot metadata")
+    }
+    let pooled = if hdr.pooled != 0 {
+        1u64
+    } else {
+        0
+    }
+    if finished < hdr.at || r.out.end_ns > finished || pools != pooled {
+        return Error("inconsistent rolling snapshot coverage")
+    }
+    Ok(())
+}
+
+// Each queue's newest unbroken run of rows.
+fn read_queues(
+    mut f: HostFile,
+    mut r: Reading,
+    room: Rooms,
+    head: Bytes,
+    mut buf: Bytes,
+) -> Result[(), String] waits {
+    let mut blocks: List[List[Block]] = list.new()
+    let mut attempts: List[u64] = list.new()
+    let mut wanted = 0u64
+    for q in 0u64 .. WORKER_ROWS {
+        list.push(mut blocks, list.new())
+        list.push(mut attempts, word(head, WORKERS + WORKER_BYTES * q)?)
+        wanted = sum(wanted, attempts[q])?
+    }
+    let given = word(head, 144)?
+    let held = std.order.min(given, room.blocks)
+    if held != 0 && list.is_empty(r.out.writers) {
+        return Error(damaged("queue block"))
+    }
+    let mut b = 0u64
+    while b < held {
+        let piece = std.order.min(held - b, SEGMENT / BLOCK)
+        fill(mut f, room.queues + b * BLOCK, piece * BLOCK, mut buf)?
+        for i in 0u64 .. piece {
+            let at = i * BLOCK
+            let rows = word(buf, at + 8)?
+            if word(buf, at)? > 1 || rows > BLOCK_ROWS {
+                return Error(damaged("queue block"))
+            }
+            if rows != 0 {
+                let queue = word(buf, at + 16)?
+                let first = word(buf, at + 24)?
+                if queue >= WORKER_ROWS
+                    || first > attempts[queue]
+                    || rows > attempts[queue] - first {
+                    return Error(damaged("queue row number"))
+                }
+                list.push(
+                    mut blocks[queue],
+                    Block(at: room.queues + (b + i) * BLOCK, first: first, rows: rows),
+                )
+            }
+        }
+        b += piece
+    }
+    let mut missing = 0u64
+    let mut unfollowed = 0u64
+    let mut through = r.attached
+    for q in 0u64 .. WORKER_ROWS {
+        std.list.sort_stable(mut blocks[q], newest_first)
+        let mut kept = 0u64
+        let mut next: Option[u64] = None
+        let mut oldest: Option[u64] = None
+        for i in 0u64 .. list.len(blocks[q]) {
+            let Block(at, first, rows) = clone(blocks[q][i])
+            if let Some(n) = next {
+                if first + rows > n {
+                    return Error(damaged("queue rows overlap"))
+                }
+                if first + rows < n {
+                    break
+                }
+            }
+            next = Some(first)
+            fill(mut f, at, 32 + rows * 32, mut buf)?
+            for row in 0u64 .. rows {
+                match read_turn(mut r, buf, 32 + row * 32)? {
+                    Some(ts) => {
+                        oldest = least(oldest, ts)
+                    },
+                    None => {
+                        unfollowed += 1
+                    },
+                }
+            }
+            kept += rows
+        }
+        missing += attempts[q] - kept
+        if attempts[q] != kept {
+            through = std.order.max(through, option.unwrap_or(oldest, r.out.end_ns))
         }
     }
-    if present > created {
+    if missing + unfollowed != 0 {
+        if list.is_empty(r.out.writers) {
+            return Error(damaged("queue block"))
+        }
+        let count = r.out.writers[0].counters
+        r.out.writers[0].counters = sum(count, missing + unfollowed)?
+        r.explained_counters[0] = sum(r.explained_counters[0], missing + unfollowed)?
+        let (cause, last) = if given > room.blocks {
+            ("evicted", through)
+        } else {
+            ("lost", r.out.end_ns)
+        }
+        let first = r.attached
+        let end = r.out.end_ns
+        add_gap(mut r, 0, cause, "counter", missing, first, last)?
+        add_gap(mut r, 0, "lost", "counter", unfollowed, first, end)?
+    }
+    Ok(())
+}
+
+// A killed program's last event can be older than what its tasks did next.
+fn latest_task(
+    mut f: HostFile,
+    mut r: Reading,
+    room: Rooms,
+    head: Bytes,
+    mut buf: Bytes,
+) -> Result[(), String] waits {
+    let held = std.order.min(word(head, 64)?, room.rows)
+    let mut i = 0u64
+    while i < held {
+        let piece = std.order.min(held - i, SEGMENT / TASK_BYTES)
+        fill(mut f, TASKS + i * TASK_BYTES, piece * TASK_BYTES, mut buf)?
+        for j in 0u64 .. piece {
+            if word(buf, j * TASK_BYTES + 8)? != 0 {
+                r.out.end_ns = std.order.max(r.out.end_ns, word(buf, j * TASK_BYTES + 32)?)
+            }
+        }
+        i += piece
+    }
+    Ok(())
+}
+
+fn read_tasks(
+    mut f: HostFile,
+    mut r: Reading,
+    room: Rooms,
+    head: Bytes,
+    oldest: u64,
+    mut buf: Bytes,
+) -> Result[(), String] waits {
+    let created = word(head, 64)?
+    let unfollowed = word(head, 72)?
+    if created == 0 && unfollowed == 0 {
+        return Ok(())
+    }
+    if list.is_empty(r.out.writers) {
         return Error(damaged("task count"))
     }
-    let root = o.streams[0].tid
+    let memory = word(head, 112)? == 0
+    let end = r.out.end_ns
+    let mut starts: Map[u64, u64] = map.new()
+    let held = std.order.min(created, room.rows)
+    let mut i = 0u64
+    while i < held {
+        let piece = std.order.min(held - i, SEGMENT / TASK_BYTES)
+        fill(mut f, TASKS + i * TASK_BYTES, piece * TASK_BYTES, mut buf)?
+        for j in 0u64 .. piece {
+            let got = read_task(mut r, buf, j * TASK_BYTES, created, oldest, end, memory)?
+            if let Some((id, start)) = got {
+                if map.contains(starts, id) {
+                    return Error(damaged("task number"))
+                }
+                map.insert(mut starts, id, start)
+            }
+        }
+        i += piece
+    }
+    let attached = r.attached
+    let gone = created - map.len(starts)
+    if gone != 0 {
+        // Every task numbered above the last missing one is here.
+        let mut id = created
+        let mut through = end
+        while let Some(start) = map.get(starts, id) {
+            through = start
+            id -= 1
+        }
+        let cause = if created > room.rows {
+            fill(mut f, TASKS + room.rows * TASK_BYTES, TASK_BYTES, mut buf)?
+            let tid: u64 = int.widen(r.out.writers[0].tid)
+            add_totals(mut r, buf, 0, end, tid, 17, 0, memory)?
+            "evicted"
+        } else {
+            "lost"
+        }
+        add_missing_starts(mut r, cause, gone, attached, std.order.max(attached, through))?
+    }
+    if unfollowed != 0 {
+        let first = word(head, 80)?
+        let last = word(head, 88)?
+        if first < attached || last < first {
+            return Error(damaged("task count"))
+        }
+        add_missing_starts(mut r, "lost", unfollowed, first, last)?
+    }
+    Ok(())
+}
+
+fn add_missing_starts(
+    mut r: Reading,
+    cause: String,
+    count: u64,
+    first: u64,
+    last: u64,
+) -> Result[(), String] {
+    r.out.writers[0].records = sum(r.out.writers[0].records, count)?
+    r.explained[0] = sum(r.explained[0], count)?
+    add_gap(mut r, 0, cause, "start", count, first, last)
+}
+
+fn add_process_totals(mut r: Reading, head: Bytes, end: u64) -> Result[(), String] {
+    let root: u64 = int.widen(r.out.writers[0].tid)
     for w in 0u64 .. WORKER_ROWS {
         let at = WORKERS + WORKER_BYTES * w
-        let tid = word(raw, at + 8)?
+        let tid = word(head, at + 8)?
         if tid >> 32 != 0 {
             return Error(damaged("worker thread"))
         }
@@ -413,58 +1059,26 @@ pub fn stream(raw: Bytes) -> Result[Bytes, String] {
                 } else {
                     15u64
                 }
-                add(mut o, end, tid, 27, [85u64 + j, kind, w, word(raw, at + 24 + 8 * j)?])
+                add(mut r, end, tid, 27, [85u64 + j, kind, w, word(head, at + 24 + 8 * j)?])
             }
         }
     }
-    for j in 0u64 .. 4 {
-        add(mut o, end, root, 27, [103 + j, 16, 0, word(raw, 128 + 8 * j)?])
+    if word(head, 64)? != 0 {
+        for j in 0u64 .. 4 {
+            add(mut r, end, root, 27, [103 + j, 16, 0, word(head, 152 + 8 * j)?])
+        }
     }
     for route in 0u64 .. 3 {
-        let at = 160 + 128 * route
-        if word(raw, at + 120)? != 0 || word(raw, at + 104)? != 0 {
+        let at = 184 + 128 * route
+        if word(head, at + 120)? != 0 || word(head, at + 104)? != 0 {
             for j in 0u64 .. 16 {
-                add(mut o, end, root, 27, [32 + route * 16 + j, 3, 0, word(raw, at + 8 * j)?])
+                add(mut r, end, root, 27, [32 + route * 16 + j, 3, 0, word(head, at + 8 * j)?])
             }
         }
     }
-    let outside = word(raw, 80)?
+    let outside = word(head, 104)?
     if outside != 0 {
-        add(mut o, end, root, 27, [14, 3, 0, outside])
+        add(mut r, end, root, 27, [14, 3, 0, outside])
     }
-
-    // Tasks whose rows were used again are missing like those never followed.
-    o.streams[0].lost_records = sum(o.streams[0].lost_records, sum(created - present, unfollowed)?)?
-    let last = o.end
-    for i in 0u64 .. list.len(o.streams) {
-        let Stream(tid, records, counters, lost_records, lost_counters) = clone(o.streams[i])
-        if lost_records != 0 {
-            write(mut o, last, tid, 28, i, [1, lost_records, attached, last, 1])
-        }
-        let missed = if i == 0 {
-            memory_lost
-        } else {
-            0
-        }
-        if missed != 0 {
-            let from = word(raw, 96)?
-            let to = word(raw, 104)?
-            if from < attached || to < from || to > last {
-                return Error(damaged("memory loss"))
-            }
-            write(mut o, last, tid, 28, i, [1, missed, from, to, 16])
-        }
-        if lost_counters != 0 {
-            write(mut o, last, tid, 28, i, [1, lost_counters, attached, last, 27])
-        }
-        let lost = sum(sum(lost_records, missed)?, lost_counters)?
-        let all = sum(lost, records + counters)?
-        write(mut o, last, tid, 65535, i, [lost, missed, 0, all, 1])
-    }
-    if finished != 0 {
-        let count = list.len(o.streams)
-        write(mut o, last, 0, 65534, int.U64_MAX, [count, 1, 0])
-    }
-    let Output(out, ..) = take o
-    Ok(take out)
+    Ok(())
 }

@@ -1,51 +1,5 @@
-// Pure Hirsel profile builder, HIRSOBS6 observation stream decoder,
-// CPU sample importer, and fn/line CPU summarizer.
+// Pure Hirsel profile builder, CPU sample importer, and fn/line CPU summarizer.
 // It targets the single-file framed .hprof format (hprof_format.hirsel).
-
-pub const HIRSOBS6_HEADER_BYTES: u64 = 28
-
-pub const HIRSOBS6_MAX_PAYLOAD: u64 = 65508
-
-pub type ObsRecord {
-    ts: u64,
-    seq: u64,
-    tid: u32,
-    kind: u16,
-    sequence: u64,
-    words: List[u64],
-    payload: Bytes,
-}
-
-pub type ObsCoverage {
-    expected: u64,
-    tasks: bool,
-    memory: bool,
-}
-
-fn is_valid_obs_kind(k: u16) -> bool noalloc {
-    (k >= 1 && k <= 13) || (k >= 16 && k <= 29) || k == 31 || k == 65534 || k == 65535
-}
-
-// The words each fixed kind carries. A record with any other count is damaged, and
-// skipping it would hide what it recorded.
-fn has_valid_obs_shape(kind: u16, words: u64, payload: u64) -> bool noalloc {
-    let fixed = match kind {
-        10 | 20 | 22 => 2u64,
-        3 | 4 | 6 | 7 | 9 | 21 | 23 => 3,
-        25 | 26 | 27 => 4,
-        1 | 2 | 8 | 11 | 17 | 28 | 29 => 5,
-        5 | 16 => 6,
-        18 => 10,
-        19 => 1,
-        24 => if words == 7 {
-            7
-        } else {
-            8 + hprof_format.TASK_TOTALS
-        },
-        _ => return true,
-    }
-    words == fixed && (payload == 0 || kind >= 16 && kind <= 23)
-}
 
 fn obs_stage_name(code: u64) -> Result[String, String] {
     if code == 1 {
@@ -164,6 +118,7 @@ fn obs_entity_name(code: u64) -> Result[String, String] {
         10 => Ok("activation"),
         11 => Ok("trigger"),
         12 => Ok("commit"),
+        17 => Ok("replaced_tasks"),
         _ => Error("invalid observed entity code"),
     }
 }
@@ -552,43 +507,6 @@ pub fn obs_scope_kind_name(code: u64) -> Result[String, String] {
         return Ok("capacity_unattributed")
     }
     Error("invalid memory scope kind tag")
-}
-
-pub fn compare_observations(a: ObsRecord, b: ObsRecord) -> Order noalloc {
-    std.order.then(order.compare(a.ts, b.ts), order.compare(a.seq, b.seq))
-}
-
-pub fn next_observation(mut c: std.cursor.Cursor, seq: u64) -> Result[Option[ObsRecord], String] {
-    if std.cursor.remaining(c) < HIRSOBS6_HEADER_BYTES {
-        return Ok(None)
-    }
-    let ts = result.unwrap(std.cursor.take_le::[u64](mut c))
-    let tid = result.unwrap(std.cursor.take_le::[u32](mut c))
-    let kind = result.unwrap(std.cursor.take_le::[u16](mut c))
-    let count = result.unwrap(std.cursor.take_len(mut c, U16Le, int.U64_MAX))
-    let size = result.unwrap(std.cursor.take_len(mut c, U32Le, int.U64_MAX))
-    let sequence = result.unwrap(std.cursor.take_le::[u64](mut c))
-    let total = count * 8 + size
-    if total > HIRSOBS6_MAX_PAYLOAD {
-        return Error("invalid runtime observation record length")
-    }
-    if total > std.cursor.remaining(c) {
-        return Ok(None)
-    }
-    if !is_valid_obs_kind(kind) {
-        return Error("unassigned runtime observation kind in HIRSOBS6")
-    }
-    if !has_valid_obs_shape(kind, count, size) {
-        return Error("invalid runtime observation record of kind \(kind)")
-    }
-    let mut words: List[u64] = list.with_capacity(count)
-    for _ in 0u64 .. count {
-        list.push(mut words, result.unwrap(std.cursor.take_le::[u64](mut c)))
-    }
-    let payload = clone(
-        std.cursor.take_bytes(mut c, size) ?=> |_| "truncated runtime observation bytes",
-    )
-    Ok(Some(ObsRecord(ts, seq, tid, kind, sequence, words: take words, payload: take payload)))
 }
 
 // --- Profile Builder & Summarizer ---
@@ -1000,7 +918,7 @@ fn upsert_unit_time(
 fn mark_gap_overlaps(gaps: List[hprof_format.RuntimeGapRow], st: u64, en: u64) -> bool {
     for gi in 0u64 .. list.len(gaps) {
         let g = view gaps[gi]
-        if g.category == "mark" && g.last_ns >= st && g.first_ns <= en {
+        if hprof_format.gap_covers(g.category, "mark") && g.last_ns >= st && g.first_ns <= en {
             return true
         }
     }
@@ -1012,7 +930,7 @@ fn mark_gap_overlaps(gaps: List[hprof_format.RuntimeGapRow], st: u64, en: u64) -
 pub fn qualify_stage_gaps(mut p: hprof_format.Hprof) {
     let mut has_mark_gap = false
     for gi in 0u64 .. list.len(p.runtime_gaps) {
-        if p.runtime_gaps[gi].category == "mark" {
+        if hprof_format.gap_covers(p.runtime_gaps[gi].category, "mark") {
             has_mark_gap = true
             break
         }
@@ -1039,8 +957,11 @@ pub fn qualify_stage_gaps(mut p: hprof_format.Hprof) {
 
 // Ingests one join record (kinds 24..=29): stage marks, entity links, unit
 // state, counters, runtime gaps and unit times.
-pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] {
-    let w = view rec.words
+pub fn ingest_join(
+    mut b: ProfileBuilder,
+    rec: recording.ObsRecord,
+    w: List[u64],
+) -> Result[(), String] {
     let wn = list.len(w)
     if rec.kind == 24 && (wn == 7 || wn == 8 + hprof_format.TASK_TOTALS) {
         // Mark: stage, edge, entity_kind, entity_id, width, bytes, reason,
@@ -1204,7 +1125,7 @@ pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] 
         // Counter
         let cname = obs_counter_name(w[0], w[1], w[2])?
         let ekind = if w[0] >= 80 && w[0] <= 84 {
-            if w[3] != 1 || ((w[2] >> 16) & 65535) == 0 {
+            if w[2] == 0 {
                 return Error("invalid unit queue event")
             }
             "unit_turn"
@@ -1239,11 +1160,6 @@ pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] 
             return Error("invalid runtime gap window")
         }
         let gid = list.len(b.hprof.runtime_gaps) + 1
-        let wseq = if rec.sequence == int.U64_MAX {
-            None
-        } else {
-            Some(rec.sequence)
-        }
         let is_mark = category == "mark"
         list.push(
             mut b.hprof.runtime_gaps,
@@ -1254,7 +1170,7 @@ pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] 
                 count: count,
                 first_ns: first,
                 last_ns: last,
-                sequence: wseq,
+                sequence: recording.sequence_of(rec),
                 category: category,
             ),
         )

@@ -38,6 +38,7 @@ type RuntimeCounterTables {
     workers: prof_export.Table[WorkerTotal],
     pool: prof_export.Table[PoolTotal],
     task_costs: prof_export.Table[TaskCost],
+    replaced_tasks: prof_export.Table[TaskCost],
 }
 
 fn task_cost_slot(counter: String) -> Option[u64] noalloc {
@@ -147,7 +148,7 @@ fn scan_runtime_counters(
     limit: u64,
 ) -> Result[RuntimeCounterTables, String] {
     let mut turns: List[QueueTurn] = []
-    let mut turn_positions: Map[u64, u64] = map.new()
+    let mut turn_positions: Map[(u64, u64), u64] = map.new()
     let mut searches: List[SearchOutcome] = []
     let mut search_total = 0u64
     let columns = worker_columns()
@@ -156,11 +157,12 @@ fn scan_runtime_counters(
     let mut cost_rows: List[TaskCost] = []
     let mut cost_positions: Map[u64, u64] = map.new()
     let mut cost_total = 0u64
+    let mut replaced: List[TaskCost] = []
     for c in p.runtime_counters {
         match c.entity_kind {
             "unit_turn" => {
-                let key = c.entity_id >> 16
-                let worker = c.entity_id & 65535
+                let key = (c.entity_id, c.value >> 8)
+                let worker = c.value & 255
                 let index = match option.copied(map.get(turn_positions, key)) {
                     Some(i) => i,
                     None => {
@@ -169,8 +171,8 @@ fn scan_runtime_counters(
                         list.push(
                             mut turns,
                             QueueTurn(
-                                unit: key & 65535,
-                                generation: key >> 16,
+                                unit: c.entity_id,
+                                generation: c.value >> 8,
                                 post: None,
                                 owner: None,
                                 posted: None,
@@ -259,10 +261,34 @@ fn scan_runtime_counters(
                     }
                 }
             },
+            "replaced_tasks" => {
+                if let Some(slot) = task_cost_slot(c.counter) {
+                    if list.is_empty(replaced) {
+                        list.push(
+                            mut replaced,
+                            TaskCost(
+                                runtime_id: 0,
+                                values: [None, None, None, None, None, None, None],
+                            ),
+                        )
+                    }
+                    replaced[0].values[slot] = Some(c.value)
+                }
+            },
             _ => {},
         }
     }
+    let mut gone = 0u64
+    for g in p.runtime_gaps {
+        if g.cause == "evicted" && g.category == "start" {
+            add_total(mut gone, g.count, "replaced tasks")?
+        }
+    }
+    for i in 0u64 .. list.len(replaced) {
+        replaced[i].runtime_id = gone
+    }
     Ok(RuntimeCounterTables(
+        replaced_tasks: prof_export.capped(take replaced, limit),
         waits: build_task_waits(p, turns, limit)?,
         turns: prof_export.capped(take turns, limit),
         searches: prof_export.Table(rows: take searches, limit: limit, total: search_total),
@@ -458,6 +484,8 @@ pub type UnitsResult {
     workers: prof_export.Table[WorkerTotal],
     pool: prof_export.Table[PoolTotal],
     task_costs: prof_export.Table[TaskCost],
+    // What the tasks whose rows newer tasks took over cost together, under how many they were.
+    replaced_tasks: prof_export.Table[TaskCost],
     units: prof_export.Table[UnitSummary],
     breakdown: prof_export.Table[UnitBreakdownRow],
     state_slices: prof_export.Table[UnitSliceGroup],
@@ -487,6 +515,7 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         workers: workers,
         pool: pool,
         task_costs: task_costs,
+        replaced_tasks: replaced_tasks,
     ) = scan_runtime_counters(p, limit)?
     let mut sums: List[UnitSummary] = list.new()
     let mut unit_positions: Map[u64, u64] = map.new()
@@ -669,6 +698,7 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         workers: take workers,
         pool: take pool,
         task_costs: take task_costs,
+        replaced_tasks: take replaced_tasks,
         units: prof_export.Table(rows: take sums, limit: limit, total: sn),
         breakdown: prof_export.capped(take bd, limit),
         state_slices: prof_export.capped(take sg, limit),
@@ -799,6 +829,28 @@ pub fn write_units(mut b: std.json.Builder, u: UnitsResult) {
             prof_export.write_count(mut out, r.runtime_id)
             for value in r.values {
                 prof_export.write_optional_count(mut out, value)
+            }
+        },
+    )
+    std.json.builder_key(mut b, "replaced_tasks")
+    prof_export.write_table(
+        mut b,
+        [
+            "tasks",
+            "running_ns",
+            "ready_ns",
+            "blocked_ns",
+            "unknown_ns",
+            "allocated_bytes",
+            "end_retained_bytes",
+        ],
+        u.replaced_tasks,
+        scoped fn(mut out: std.json.Builder, r: TaskCost) {
+            prof_export.write_count(mut out, r.runtime_id)
+            for i in 0u64 .. list.len(r.values) {
+                if i != 5 {
+                    prof_export.write_optional_count(mut out, r.values[i])
+                }
             }
         },
     )

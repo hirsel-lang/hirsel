@@ -73,24 +73,6 @@ fn read_everything(p: hprof_format.Hprof, events: List[String]) -> Reading {
     if let Ok(text) = timeline {
         leave_out(mut unsaid, "the timeline", q.warnings, timeline_warnings(text))
     }
-    // Without its End record a stream cannot say how much it lost.
-    if hprof_format.meta_get(p, "runtime_trace_complete") == Some("0")
-        && !hprof_format.later_tasks_missing(p) {
-        for e in q.entries {
-            let stated = match e.value {
-                QualityMissing => false,
-                _ => e.key == "runtime_events_lost",
-            }
-            if stated {
-                list.push(mut unsaid, "an unknown loss by the quality")
-            }
-        }
-        if let Ok(causes) = prof_query.query_causes(p, 100) {
-            if option.is_some(causes.events_lost) {
-                list.push(mut unsaid, "an unknown loss by the causes")
-            }
-        }
-    }
     seen(mut refused, "timeline", timeline)
     seen(mut refused, "tail", prof_query.query_tail(p, 100))
     seen(mut refused, "summary", prof_query.query_summary(p, 100))
@@ -207,7 +189,16 @@ fn no_damaged_byte_crashes_the_reader_or_makes_it_allocate_without_bound(tasks: 
                 }
                 let size = list.len(files[which].1)
                 let width = 1u64 << draw(mut r, 4)
-                let at = draw(mut r, size - width)
+                let mut at = draw(mut r, size - width)
+                if which == 2 {
+                    // Most of a recording is room nothing used.
+                    let header = 568 + 24 * le_at(files[2].1, 56, 8)
+                    let segment = list.len(files[2].1) - 65536
+                    at = draw(mut r, header + le_at(files[2].1, segment + 8, 8) - width)
+                    if at > header - width {
+                        at = at - (header - width) + segment
+                    }
+                }
                 let value = values[draw(mut r, list.len(values))]
                 for i in 0u64 .. width {
                     files[which].1[at + i] = int.truncate(value >> (8 * i))
@@ -350,14 +341,46 @@ fn put_at(mut raw: Bytes, at: u64, width: u64, value: u64) {
     }
 }
 
+fn segment_at(raw: Bytes, at: u64) -> u64 {
+    let events = list.len(raw) - 65536 * le_at(raw, 32, 8)
+    events + (at - events) / 65536 * 65536
+}
+
 fn placed_obs(raw: Bytes) -> List[Placed] {
     let mut out: List[Placed] = []
-    let mut at = 8u64
-    while at < list.len(raw) {
-        let to = at + 28 + 8 * le_at(raw, at + 14, 2) + le_at(raw, at + 16, 4)
-        list.push(mut out, Placed(from: at, to: to, kind: le_at(raw, at + 12, 2)))
-        at = to
+    let mut segment = list.len(raw) - 65536 * le_at(raw, 32, 8)
+    while segment < list.len(raw) {
+        let mut at = segment + 16
+        while at < segment + le_at(raw, segment + 8, 8) {
+            let to = at + 28 + 8 * le_at(raw, at + 14, 2) + le_at(raw, at + 16, 4)
+            list.push(mut out, Placed(from: at, to: to, kind: le_at(raw, at + 12, 2)))
+            at = to
+        }
+        segment += 65536
     }
+    out
+}
+
+// Replaces what an event segment holds between two places, or nothing if it has no room.
+fn respliced(raw: Bytes, from: u64, to: u64, middle: Bytes) -> Bytes {
+    let start = segment_at(raw, from)
+    let used = le_at(raw, start + 8, 8)
+    let mut held = spliced(list.slice(raw, start, start + used), from - start, to - start, middle)
+    let left = list.len(held)
+    if left > 65536 {
+        return []
+    }
+    put_at(mut held, 8, 8, left)
+    list.append(mut held, list.filled(65536 - left, 0u8))
+    spliced(raw, start, start + 65536, held)
+}
+
+// The program was killed when the segment was used up to `at`.
+fn stopped_at(raw: Bytes, at: u64) -> Bytes {
+    let start = segment_at(raw, at - 1)
+    let mut out = clone(raw)
+    put_at(mut out, start + 8, 8, at - start)
+    put_at(mut out, 48, 8, 0)
     out
 }
 
@@ -388,10 +411,10 @@ fn obs_damages() -> List[String] {
 fn damaged_obs(raw: Bytes, r: Placed, how: String) -> Bytes {
     let mut one = clone(list.slice(raw, r.from, r.to))
     match how {
-        "dropped" => return spliced(raw, r.from, r.to, []),
-        "repeated" => return spliced(raw, r.from, r.from, one),
-        "last before the cut" => return clone(list.slice(raw, 0, r.from)),
-        "cut in its middle" => return clone(list.slice(raw, 0, (r.from + r.to) / 2)),
+        "dropped" => return respliced(raw, r.from, r.to, []),
+        "repeated" => return respliced(raw, r.from, r.from, one),
+        "last before the cut" => return stopped_at(raw, r.from),
+        "cut in its middle" => return stopped_at(raw, (r.from + r.to) / 2),
         "of another writer" => put_at(mut one, 20, 8, le_at(one, 20, 8) ^ 1),
         "of another thread" => put_at(mut one, 8, 4, le_at(one, 8, 4) + 1),
         "of another task" => if r.kind >= 1 && r.kind <= 11 {
@@ -412,7 +435,7 @@ fn damaged_obs(raw: Bytes, r: Placed, how: String) -> Bytes {
         "of a kind nothing writes" => put_at(mut one, 12, 2, 14),
         _ => put_at(mut one, 12, 2, 15),
     }
-    spliced(raw, r.from, r.to, one)
+    respliced(raw, r.from, r.to, one)
 }
 
 fn lines_text(lines: List[String]) -> String {
@@ -491,9 +514,9 @@ fn damage_to_any_runtime_record_is_refused_or_marked(tasks: Tasks) waits {
                     files[2].1 = bad
                     let label = "\(name) \(form) record at byte \(r.from) of kind \(r.kind) \(how)"
                     let got = reading(tasks, label, take files, form, t.events)
-                    // Where the program's files are mapped and when the stream closed are not
-                    // figures, so damage there may leave every figure as it was.
-                    if r.kind == 12 || r.kind == 65534 {
+                    // Where the program's files are mapped is not a figure, so damage there may
+                    // leave every figure as it was.
+                    if r.kind == 12 {
                         if let Ok(same) = got {
                             if same.verdict == "healthy" && same.lines == whole.lines {
                                 continue
@@ -506,6 +529,143 @@ fn damage_to_any_runtime_record_is_refused_or_marked(tasks: Tasks) waits {
         }
     }
     all_kept(broken)
+}
+
+// A program's files after it started 5,001 tasks with room for two, and ran two queue turns.
+fn ring_files() -> List[(String, Bytes)] {
+    let mut files = syn_files(full_syn(1), shape_of("run"))
+    let words: List[
+        (u64, u64),
+    ] = [(64, 5001), (104, 77), (144, 1), (6712, 2), (6720, 100), (OBS_QUEUES + 8, 2)]
+    for (at, value) in words {
+        put_at(mut files[2].1, at, 8, value)
+    }
+    let rows: List[
+        (u64, List[(u64, u64)]),
+    ] = [
+        (
+            0,
+            [
+                (0, 4990),
+                (8, 5000),
+                (16, 1),
+                (32, SYN_START + 300),
+                (48, 100),
+                (312, SYN_START + 100),
+                (320, 100),
+                (328, 1),
+                (336, 1),
+            ],
+        ),
+        (
+            1,
+            [
+                (0, 5001),
+                (8, 5001),
+                (16, 4),
+                (32, SYN_START + 400),
+                (56, 25),
+                (312, SYN_START + 200),
+                (320, 100),
+                (328, 4990),
+                (336, 5000),
+            ],
+        ),
+        (2, [(48, 9000), (56, 800), (64, 6), (88, 50000), (96, 12), (160, 30), (168, 40)]),
+    ]
+    for (row, fields) in rows {
+        for (at, value) in fields {
+            put_at(mut files[2].1, OBS_TASKS + 352 * row + at, 8, value)
+        }
+    }
+    let turns: List[(u64, u64)] = [(10, 80), (30, 83)]
+    for i in 0u64 .. 2 {
+        let at = OBS_QUEUES + 32 + 32 * i
+        put_at(mut files[2].1, at, 8, SYN_START + turns[i].0)
+        put_at(mut files[2].1, at + 8, 8, 100u64 << 32 | turns[i].1)
+        put_at(mut files[2].1, at + 16, 8, 70000)
+        put_at(mut files[2].1, at + 24, 8, 3)
+    }
+    files
+}
+
+@test
+fn newer_tasks_take_rows_over_and_the_reports_say_so(tasks: Tasks) waits {
+    let p = result.unwrap(imported(tasks, ring_files(), "run", ["cpu-clock"]))
+    let mut starts: List[(String, u64, u64, u64)] = []
+    for g in p.runtime_gaps {
+        if g.category == "start" {
+            list.push(mut starts, (clone(g.cause), g.count, g.first_ns, g.last_ns))
+        }
+    }
+    // Everything the program started since task 5,000 is there.
+    assert(starts == [("evicted", 4999, SYN_START, SYN_START + 100)])
+    assert(!hprof_format.later_tasks_missing(p))
+    let tail = result.unwrap(prof_query.query_tail(p, 100))
+    assert(tail.earlier_tasks_missing && option.is_none(tail.p99_ns))
+    let units = result.unwrap(prof_query_joins.query_units(p, 100))
+    let gone = view units.replaced_tasks.rows
+    assert(list.len(gone) == 1 && gone[0].runtime_id == 4999)
+    assert(
+        gone[0].values == [Some(9000), Some(800), Some(70), Some(6), Some(50000), None, Some(12)],
+    )
+    let turns = view units.turns.rows
+    assert(list.len(turns) == 1 && turns[0].unit == 70000 && turns[0].delay == Some(20))
+}
+
+// Any count, offset, length, time or number the program could have left behind goes through
+// every report or is refused.
+@test
+fn no_damaged_word_of_a_recording_crashes_a_report(tasks: Tasks) waits {
+    let good = ring_files()
+    let threads = le_at(good[2].1, 56, 8)
+    let mut places: List[u64] = []
+    for (
+        from,
+        to,
+    ) in [
+        (0u64, 568 + 24 * threads),
+        (6712u64, 6712u64 + 2 * 224),
+        (OBS_TASKS, OBS_QUEUES + 96),
+        (OBS_QUEUES + 8192, OBS_QUEUES + 8208),
+    ] {
+        let mut at = from
+        while at < to {
+            list.push(mut places, at)
+            at += 8
+        }
+    }
+    let mut crashes: Map[String, String] = map.new()
+    let mut read = 0u64
+    for at in places {
+        let old = le_at(good[2].1, at, 8)
+        for value in [
+            0u64,
+            1u64,
+            int.wrapping_add(old, 1),
+            int.wrapping_sub(old, 1),
+            1u64 << 40,
+            1u64 << 63,
+            int.U64_MAX,
+        ] {
+            if value == old {
+                continue
+            }
+            let mut files = clone(good)
+            put_at(mut files[2].1, at, 8, value)
+            let label = "\(value) at \(at)"
+            match reading(tasks, label, take files, "run", ["cpu-clock"]) {
+                Ok(_) => {
+                    read += 1
+                },
+                Error(why) => if string.starts_with(why, "CRASH") {
+                    map.insert(mut crashes, take label, take why)
+                },
+            }
+        }
+    }
+    assert(read > 0)
+    all_kept(crashes)
 }
 
 // A rolling exit keeps the records as the kernel wrote them: a header of kind and length.

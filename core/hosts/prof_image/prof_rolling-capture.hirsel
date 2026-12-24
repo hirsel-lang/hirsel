@@ -663,9 +663,9 @@ fn capture_walked(
     mut tr: Tracker,
     mut notes: SourceNotes,
     imgs: ImageSet,
-    rec: prof_import.ObsRecord,
+    rec: recording.ObsRecord,
+    words: List[u64],
 ) -> Result[(), String] {
-    let words = view rec.words
     if list.len(words) < 4 || words[2] > 1 || words[0] > int.widen(int.U32_MAX) {
         return Error("invalid runtime observation payload for cpu sample")
     }
@@ -1611,10 +1611,6 @@ fn mem_finish(
 
 // --- Build ---
 
-fn seq_order(a: prof_import.ObsRecord, b: prof_import.ObsRecord) -> Order noalloc {
-    order.compare(a.seq, b.seq)
-}
-
 fn reseed_mappings(
     mut b: prof_import.ProfileBuilder,
     mut tr: Tracker,
@@ -1628,31 +1624,44 @@ fn reseed_mappings(
     initialize_capture(mut b, mut tr, imgs, none, maps, time_ns)
 }
 
+// The `/proc/PID/maps` lines the program wrote, in the order it wrote them.
+fn mapping_lines(obs: recording.Recording) -> (Bytes, u64) {
+    let mut maps: List[(u64, u64)] = list.new()
+    for i in 0u64 .. list.len(obs.records) {
+        if obs.records[i].kind == 12 {
+            list.push(mut maps, (obs.records[i].words_at, i))
+        }
+    }
+    std.list.sort_ordered(mut maps)
+    let mut text: Bytes = list.new()
+    for (_, i) in maps {
+        std.list.extend(mut text, recording.payload_of(obs, obs.records[i]))
+        list.push(mut text, b'\n')
+    }
+    let first = if list.is_empty(maps) {
+        0
+    } else {
+        obs.records[maps[0].1].ts
+    }
+    (take text, first)
+}
+
 fn import_capture_obs(
     mut b: prof_import.ProfileBuilder,
     mut tr: Tracker,
     mut notes: SourceNotes,
     imgs: ImageSet,
     bundle: CaptureBundle,
-    raw: Bytes,
+    obs: recording.Recording,
 ) -> Result[(), String] {
-    let obs = decode_obs(raw, false)?
+    if obs.end_ns > bundle.end_ns {
+        return Error("damaged task recording: a time after the capture ended")
+    }
     if bundle.seed_mappings && obs.has_mappings {
-        let mut maps: List[prof_import.ObsRecord] = list.new()
-        for i in 0u64 .. list.len(obs.records) {
-            if obs.records[i].kind == 12 {
-                list.push(mut maps, clone(obs.records[i]))
-            }
-        }
-        std.list.sort_stable(mut maps, seq_order)
-        let mut text: Bytes = list.new()
-        for i in 0u64 .. list.len(maps) {
-            std.list.extend(mut text, maps[i].payload)
-            list.push(mut text, b'\n')
-        }
+        let (text, first) = mapping_lines(obs)
         let parsed = record.parse_mappings(text)?
         let none: List[(u32, String)] = list.new()
-        initialize_capture(mut b, mut tr, imgs, none, parsed, maps[0].ts)?
+        initialize_capture(mut b, mut tr, imgs, none, parsed, first)?
     }
     let memory_on = string.byte_len(bundle.mem_mode) > 0
     let replay_memory = memory_on && !bundle.mem_live
@@ -1680,20 +1689,21 @@ fn import_capture_obs(
                 if option.is_none(pending) {
                     pending = Some(r.ts)
                 }
-                std.list.extend(mut pending_text, r.payload)
+                std.list.extend(mut pending_text, recording.payload_of(obs, r))
                 list.push(mut pending_text, b'\n')
             }
         } else if r.kind == 13 {
             if bundle.runtime_samples {
-                capture_walked(mut b, mut tr, mut notes, imgs, r)?
+                capture_walked(mut b, mut tr, mut notes, imgs, r, recording.words_of(obs, r))?
             }
         } else if r.kind >= 16 && r.kind <= 23 {
-            let ev = decode_memory_event(r.kind, r.words)?
+            let ev = decode_memory_event(r.kind, recording.words_of(obs, r))?
             if memory_on {
-                let site = if list.len(r.payload) == 0 {
+                let stack = recording.payload_of(obs, r)
+                let site = if list.is_empty(stack) {
                     None
                 } else {
-                    let (s, status) = memory_callsite(mut b, mut notes, mut tr, imgs, r.payload)?
+                    let (s, status) = memory_callsite(mut b, mut notes, mut tr, imgs, stack)?
                     mem_stack(mut mem, status)
                     Some(s)
                 }
@@ -1704,8 +1714,16 @@ fn import_capture_obs(
     if let Some(at) = pending {
         reseed_mappings(mut b, mut tr, imgs, pending_text, at)?
     }
-    ingest_obs(mut b, obs, bundle.start_ns, Some((bundle.tasks, memory_on)))?
+    ingest_obs(mut b, obs, bundle.start_ns, memory_on)?
     if memory_on {
+        let mut emitted: Option[u64] = None
+        if obs.complete {
+            let mut all = 0u64
+            for w in obs.writers {
+                all += w.memory
+            }
+            emitted = Some(all)
+        }
         let mut drops = 0u64
         for i in 0u64 .. list.len(b.hprof.runtime_gaps) {
             if b.hprof.runtime_gaps[i].category == "memory" {
@@ -1715,15 +1733,7 @@ fn import_capture_obs(
                 drops = t
             }
         }
-        mem_finish(
-            mut b,
-            mut mem,
-            bundle.mem_mode,
-            drops,
-            obs.memory_emitted,
-            unknown,
-            bundle.mem_live,
-        )?
+        mem_finish(mut b, mut mem, bundle.mem_mode, drops, emitted, unknown, bundle.mem_live)?
     }
     Ok(())
 }
@@ -1961,8 +1971,8 @@ fn assemble_capture(
         ingest_flight(mut b, fl)
     }
     if string.byte_len(bundle.obs_file) > 0 {
-        let obs_raw = read_dir_bytes(d, bundle.obs_file)?
-        import_capture_obs(mut b, mut tr, mut notes, imgs, bundle, obs_raw)?
+        let obs = recording.read(d, bundle.obs_file, false)?
+        import_capture_obs(mut b, mut tr, mut notes, imgs, bundle, obs)?
         place_task_starts(mut b, mut notes, imgs.main)?
     }
     if string.byte_len(bundle.perf_file) == 0 && bundle.runtime_samples {
@@ -2080,19 +2090,7 @@ pub fn add_sources(
 // `prof-image obs-mappings`: the `/proc/PID/maps` text the runtime wrote into
 // its observations, so the supervisor can stage the images they name.
 pub fn obs_mapping_text(d: Dir, obs_path: String) -> Result[Bytes, String] waits {
-    let raw = read_dir_bytes(d, obs_path)?
-    let obs = decode_obs(raw, false)?
-    let mut maps: List[prof_import.ObsRecord] = list.new()
-    for i in 0u64 .. list.len(obs.records) {
-        if obs.records[i].kind == 12 {
-            list.push(mut maps, clone(obs.records[i]))
-        }
-    }
-    std.list.sort_stable(mut maps, seq_order)
-    let mut text: Bytes = list.new()
-    for i in 0u64 .. list.len(maps) {
-        std.list.extend(mut text, maps[i].payload)
-        list.push(mut text, b'\n')
-    }
+    let obs = recording.read(d, obs_path, false)?
+    let (text, _) = mapping_lines(obs)
     Ok(take text)
 }

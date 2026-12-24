@@ -274,157 +274,6 @@ pub fn decode_bundle(take raw: Bytes) -> Result[RollingBundle, String] {
     ))
 }
 
-// --- Rolling HIRSOBS6 Decoder & Evidence Accounting ---
-
-pub type SnapshotHeader {
-    at: u64,
-    trigger: String,
-    request: u64,
-    begin: u64,
-    delay: u64,
-    budget: u64,
-    charged: u64,
-    pooled: u64,
-    active: u64,
-    uncertain: u64,
-}
-
-type WriterActivity {
-    sequence: u64,
-    tid: u32,
-    lost: u64,
-    evicted: u64,
-    retained: u64,
-    memory: u64,
-    first_ns: Option[u64],
-    last_ns: Option[u64],
-    last_gap: u64,
-    has_footer: bool,
-    footer_ts: u64,
-    footer_memory: u64,
-    footer_attempts: u64,
-    footer_retired: bool,
-}
-
-fn decode_snapshot_header(ts: u64, words: List[u64]) -> Result[SnapshotHeader, String] {
-    if list.len(words) != 9 {
-        return Error("invalid snapshot header")
-    }
-    let mode = words[0]
-    let request = words[1]
-    let begin = words[2]
-    let delay = words[3]
-    let budget = words[4]
-    let charged = words[5]
-    let pooled = words[6]
-    let active = words[7]
-    let uncertain = words[8]
-    let trigger = if mode == 1 && request == 0 && begin == 0 {
-        "manual"
-    } else if mode == 2 && delay != 0 {
-        "threshold"
-    } else if mode == 3 && request == 0 && begin == 0 {
-        "exit"
-    } else {
-        return Error("invalid snapshot trigger")
-    }
-    if active > pooled || charged > budget || charged == 0 || budget < 1048576 {
-        return Error("invalid snapshot accounting")
-    }
-    Ok(SnapshotHeader(
-        at: ts,
-        trigger: clone(trigger),
-        request: request,
-        begin: begin,
-        delay: delay,
-        budget: budget,
-        charged: charged,
-        pooled: pooled,
-        active: active,
-        uncertain: uncertain,
-    ))
-}
-
-fn find_or_add_writer(
-    mut writers: List[WriterActivity],
-    mut known: Map[u64, u64],
-    sequence: u64,
-    tid: u32,
-) -> Result[u64, String] {
-    if let Some(i) = map.get(known, sequence) {
-        if writers[i].tid != tid || writers[i].has_footer {
-            return Error("inconsistent runtime writer identity or duplicate footer")
-        }
-        return Ok(i)
-    }
-    let idx = list.len(writers)
-    map.insert(mut known, sequence, idx)
-    list.push(
-        mut writers,
-        WriterActivity(
-            sequence: sequence,
-            tid: tid,
-            lost: 0,
-            evicted: 0,
-            retained: 0,
-            memory: 0,
-            first_ns: None,
-            last_ns: None,
-            last_gap: 0,
-            has_footer: false,
-            footer_ts: 0,
-            footer_memory: 0,
-            footer_attempts: 0,
-            footer_retired: false,
-        ),
-    )
-    Ok(idx)
-}
-
-pub type RollingObs {
-    // Present only for a rolling snapshot; run, attach and replay have none.
-    snapshot: Option[SnapshotHeader],
-    // The End record's coverage, absent when the runtime stopped before it.
-    coverage: Option[prof_import.ObsCoverage],
-    complete: bool,
-    records: List[prof_import.ObsRecord],
-    writers: List[WriterActivity],
-    footer_order: List[u64],
-    runtime_events: u64,
-    lost: u64,
-    // Memory records the writers emitted, known only when every expected writer left a footer.
-    memory_emitted: Option[u64],
-    has_mappings: bool,
-    snapshot_end_ns: u64,
-}
-
-fn is_memory_obs_kind(kind: u16) -> bool noalloc {
-    kind >= 16 && kind <= 23
-}
-
-fn widen_bounds(mut w: WriterActivity, ts: u64) {
-    match w.first_ns {
-        Some(lo) => {
-            if ts < lo {
-                w.first_ns = Some(ts)
-            }
-        },
-        None => {
-            w.first_ns = Some(ts)
-        },
-    }
-    match w.last_ns {
-        Some(hi) => {
-            if ts > hi {
-                w.last_ns = Some(ts)
-            }
-        },
-        None => {
-            w.last_ns = Some(ts)
-        },
-    }
-}
-
 // Readers add these figures up in many groupings. A capture whose figures together stay
 // within this can't overflow any of those sums. Stage, counter and Unit totals are left to
 // the queries that add them, so one of them too large withholds only its own answer.
@@ -794,299 +643,6 @@ fn validate_recorded_totals(p: hprof_format.Hprof) -> Result[(), String] {
     Ok(())
 }
 
-// Decodes a HIRSOBS6 stream with its writer evidence. A rolling stream must
-// open with its snapshot header and end complete; a run, attach or replay stream may stop before its End record.
-pub fn decode_obs(raw: Bytes, rolling: bool) -> Result[RollingObs, String] {
-    if !rolling && list.len(raw) >= 8 && list.slice(raw, 0, 8) == b"HIRSOBS7" {
-        return decode_obs(recording.stream(raw)?, false)
-    }
-    let mut c = std.cursor.new(raw)
-    if !std.list.starts_with(raw, b"HIRSOBS6") && std.list.starts_with(raw, b"HIRSOBS") {
-        return Error(
-            "another version of hirsel built this program, and this one cannot read its task recording: build it again with this hirsel",
-        )
-    }
-    std.cursor.expect_magic(mut c, b"HIRSOBS6")
-        ?=> |_| "unsupported runtime observation header, expected HIRSOBS6"
-    let mut records: List[prof_import.ObsRecord] = list.new()
-    let mut writers: List[WriterActivity] = list.new()
-    let mut known: Map[u64, u64] = map.new()
-    let mut footer_order: List[u64] = list.new()
-    let mut snapshot: Option[SnapshotHeader] = None
-    let mut coverage: Option[prof_import.ObsCoverage] = None
-    let mut complete = false
-    let mut has_mappings = false
-    let mut runtime_events = 0u64
-    let mut total_lost = 0u64
-    let mut total_memory = 0u64
-    let mut counted = 0u64
-    let mut seq = 0u64
-
-    while let Some(take row) = prof_import.next_observation(mut c, seq)? {
-        let ts = row.ts
-        let tid = row.tid
-        let kind = row.kind
-        let sequence = row.sequence
-        let words_len = list.len(row.words)
-        let bytes_len = list.len(row.payload)
-        if kind == 65534 {
-            if words_len != 3 || bytes_len != 0 || row.words[1] > 1 || row.words[2] > 1 {
-                return Error("invalid runtime observation footer")
-            }
-            if sequence != int.U64_MAX || tid != 0 {
-                return Error("invalid runtime end identity")
-            }
-            if std.cursor.remaining(c) != 0 {
-                return Error("data after runtime observation end")
-            }
-            for w in writers {
-                if w.has_footer && w.footer_ts > ts {
-                    return Error("runtime writer closed after the runtime observation end")
-                }
-            }
-            coverage = Some(prof_import.ObsCoverage(
-                expected: row.words[0],
-                tasks: row.words[1] == 1,
-                memory: row.words[2] == 1,
-            ))
-            complete = true
-            break
-        } else if kind == 31 {
-            if !rolling
-                || seq != 0
-                || option.is_some(snapshot)
-                || list.len(footer_order) != 0
-                || sequence != int.U64_MAX
-                || tid != 0
-                || bytes_len != 0 {
-                return Error("misplaced rolling snapshot header")
-            }
-            let hdr = decode_snapshot_header(ts, row.words)?
-            snapshot = Some(take hdr)
-        } else if kind == 65535 {
-            if words_len != 5 || bytes_len != 0 || row.words[4] > 1 {
-                return Error("invalid runtime observation footer")
-            }
-            let w_lost = row.words[0]
-            let w_mem = row.words[1]
-            let w_evicted = row.words[2]
-            let w_attempts = row.words[3]
-            let w_retired = row.words[4] == 1
-            counted = add_recorded(counted, w_attempts)?
-            counted = add_recorded(counted, w_mem)?
-            let Some(new_lost) = int.checked_add(total_lost, w_lost) else {
-                return Error("runtime loss count overflows")
-            }
-            total_lost = new_lost
-            let Some(new_mem) = int.checked_add(total_memory, w_mem) else {
-                return Error("runtime memory record count overflows")
-            }
-            total_memory = new_mem
-            let is_rolling = option.is_some(snapshot)
-            let wi = find_or_add_writer(mut writers, mut known, sequence, tid)?
-            let consistent = {
-                let w = view writers[wi]
-                let attempts_ok = match int.checked_add(w.retained, w_lost) {
-                    Some(s1) => match int.checked_add(s1, w_evicted) {
-                        Some(s2) => s2 == w_attempts,
-                        None => false,
-                    },
-                    None => false,
-                }
-                let hi_exceeds = match w.last_ns {
-                    Some(hi) => hi > ts,
-                    None => false,
-                }
-                w.lost == w_lost
-                    && w.evicted == w_evicted
-                    && attempts_ok
-                    && (
-                        is_rolling
-                            || (
-                                w_mem == w.memory
-                                    && w_retired
-                                    && w_evicted == 0
-                                    && sequence != int.U64_MAX
-                            )
-                    )
-                    && (!is_rolling || w_mem == 0)
-                    && w.last_gap <= ts
-                    && !hi_exceeds
-            }
-            if !consistent {
-                return Error("inconsistent runtime writer accounting")
-            }
-            writers[wi].has_footer = true
-            writers[wi].footer_ts = ts
-            writers[wi].footer_memory = w_mem
-            writers[wi].footer_attempts = w_attempts
-            writers[wi].footer_retired = w_retired
-            list.push(mut footer_order, wi)
-        } else {
-            let unaccounted = sequence == int.U64_MAX
-                && (kind == 12 || is_memory_obs_kind(kind))
-                && option.is_none(snapshot)
-            if !unaccounted {
-                let wi = find_or_add_writer(mut writers, mut known, sequence, tid)?
-                if kind == 28 {
-                    if words_len != 5 || bytes_len != 0 {
-                        return Error("invalid runtime observation payload for gap")
-                    }
-                    let cause_code = row.words[0]
-                    let g_count = row.words[1]
-                    let g_first = row.words[2]
-                    let g_last = row.words[3]
-                    if g_count == 0 || g_first > g_last {
-                        return Error("invalid runtime gap window")
-                    }
-                    if cause_code < 1 || cause_code > 3 {
-                        return Error("invalid observed gap cause")
-                    }
-                    counted = add_recorded(counted, g_count)?
-                    if g_last > writers[wi].last_gap {
-                        writers[wi].last_gap = g_last
-                    }
-                    if row.words[4] == 16 && cause_code != 3 {
-                        let Some(nv) = int.checked_add(writers[wi].memory, g_count) else {
-                            return Error("runtime memory gap count overflows")
-                        }
-                        writers[wi].memory = nv
-                    }
-                    if cause_code == 3 {
-                        let Some(nv) = int.checked_add(writers[wi].evicted, g_count) else {
-                            return Error("runtime gap count overflows")
-                        }
-                        writers[wi].evicted = nv
-                    } else {
-                        let Some(nv) = int.checked_add(writers[wi].lost, g_count) else {
-                            return Error("runtime gap count overflows")
-                        }
-                        writers[wi].lost = nv
-                    }
-                } else {
-                    if sequence == int.U64_MAX {
-                        return Error("payload without a runtime writer")
-                    }
-                    writers[wi].retained += 1
-                    if is_memory_obs_kind(kind) {
-                        writers[wi].memory += 1
-                    }
-                    widen_bounds(mut writers[wi], ts)
-                }
-            }
-            if kind == 12 {
-                has_mappings = true
-            }
-            if kind != 12 && kind != 13 && kind != 28 {
-                runtime_events += 1
-            }
-            list.push(mut records, take row)
-            seq += 1
-        }
-    }
-
-    if rolling && option.is_none(snapshot) {
-        return Error("missing rolling snapshot metadata")
-    }
-    if option.is_some(snapshot) && !complete {
-        return Error("interrupted rolling snapshot")
-    }
-    if let Some(cov) = coverage {
-        validate_obs_coverage(snapshot, cov, writers, footer_order)?
-    }
-    let mut snap_end = match snapshot {
-        Some(hdr) => hdr.at,
-        None => 0u64,
-    }
-    for i in 0u64 .. list.len(writers) {
-        if writers[i].has_footer && writers[i].footer_ts > snap_end {
-            snap_end = writers[i].footer_ts
-        }
-    }
-    let memory_emitted = match coverage {
-        Some(cov) => if cov.expected == list.len(footer_order) {
-            Some(total_memory)
-        } else {
-            None
-        },
-        None => None,
-    }
-    std.list.sort_stable(mut records, prof_import.compare_observations)
-    Ok(RollingObs(
-        snapshot: take snapshot,
-        coverage: coverage,
-        complete: complete,
-        records: take records,
-        writers: take writers,
-        footer_order: take footer_order,
-        runtime_events: runtime_events,
-        lost: total_lost,
-        memory_emitted: memory_emitted,
-        has_mappings: has_mappings,
-        snapshot_end_ns: snap_end,
-    ))
-}
-
-// Worker sequences stay below the expected count, and
-// a rolling snapshot accounts for every writer.
-fn validate_obs_coverage(
-    snapshot: Option[SnapshotHeader],
-    cov: prof_import.ObsCoverage,
-    writers: List[WriterActivity],
-    footer_order: List[u64],
-) -> Result[(), String] {
-    for i in 0u64 .. list.len(writers) {
-        let s = writers[i].sequence
-        if s != int.U64_MAX && s >= cov.expected {
-            return Error("invalid runtime worker sequence")
-        }
-    }
-    let Some(hdr) = snapshot else {
-        return Ok(())
-    }
-    let mut has_pooled_writer = false
-    for i in 0u64 .. list.len(writers) {
-        let w = view writers[i]
-        if w.sequence == int.U64_MAX {
-            has_pooled_writer = true
-            if w.tid != 0 || !w.has_footer || w.footer_retired != (hdr.active == 0) {
-                return Error("invalid pooled writer evidence")
-            }
-        }
-    }
-    let mut coverage_bad = false
-    for i in 0u64 .. list.len(writers) {
-        let w = view writers[i]
-        if !w.has_footer || w.footer_ts < hdr.at || (hdr.trigger == "exit" && !w.footer_retired) {
-            coverage_bad = true
-        }
-    }
-    let threshold_bad = if hdr.trigger == "threshold" {
-        match int.checked_add(hdr.begin, hdr.delay) {
-            Some(deadline) => deadline > hdr.at,
-            None => true,
-        }
-    } else {
-        false
-    }
-    let pooled_extra = if hdr.pooled != 0 {
-        1u64
-    } else {
-        0u64
-    }
-    if !cov.tasks
-        || cov.memory
-        || hdr.pooled > cov.expected
-        || (hdr.pooled != 0) != has_pooled_writer
-        || list.len(footer_order) != cov.expected - hdr.pooled + pooled_extra
-        || list.len(footer_order) != list.len(writers)
-        || coverage_bad
-        || threshold_bad {
-        return Error("inconsistent rolling snapshot coverage")
-    }
-    Ok(())
-}
-
 // --- Ingest observation records ---
 
 type ObsImport {
@@ -1137,14 +693,6 @@ fn close_state(mut b: prof_import.ProfileBuilder, mut imp: ObsImport, key: (u64,
     }
 }
 
-fn writer_sequence(sequence: u64) -> Option[u64] noalloc {
-    if sequence == int.U64_MAX {
-        None
-    } else {
-        Some(sequence)
-    }
-}
-
 fn nonzero(v: u64) -> Option[u64] noalloc {
     if v == 0 {
         None
@@ -1156,9 +704,10 @@ fn nonzero(v: u64) -> Option[u64] noalloc {
 fn record_runtime_event(
     mut b: prof_import.ProfileBuilder,
     mut imp: ObsImport,
-    rec: prof_import.ObsRecord,
+    rec: recording.ObsRecord,
+    w: List[u64],
 ) -> Result[(), String] {
-    let w = view rec.words
+    let writer: u64 = int.widen(rec.writer)
     let wn = list.len(w)
     let ts = rec.ts
     if rec.kind == 1 && wn == 5 {
@@ -1186,7 +735,7 @@ fn record_runtime_event(
                     id: sidx + 1,
                     task_id: tid_id,
                     tid: rec.tid,
-                    writer_sequence: writer_sequence(rec.sequence),
+                    writer_sequence: recording.sequence_of(rec),
                     worker_id: None,
                     state: state,
                     wait_reason: reason,
@@ -1215,7 +764,7 @@ fn record_runtime_event(
                 id: sidx + 1,
                 task_id: tid_id,
                 tid: rec.tid,
-                writer_sequence: writer_sequence(rec.sequence),
+                writer_sequence: recording.sequence_of(rec),
                 worker_id: worker_opt,
                 state: "running",
                 wait_reason: None,
@@ -1225,13 +774,13 @@ fn record_runtime_event(
                 boundary: None,
             ),
         )
-        let key = (w[0], w[1], rec.sequence, w[2])
+        let key = (w[0], w[1], writer, w[2])
         if map.contains(imp.dispatches, key) {
             imp.unpaired += 1
         }
         map.insert(mut imp.dispatches, key, sidx)
     } else if rec.kind == 4 && wn == 3 {
-        match map.remove(mut imp.dispatches, (w[0], w[1], rec.sequence, w[2])) {
+        match map.remove(mut imp.dispatches, (w[0], w[1], writer, w[2])) {
             Some(sidx) => {
                 b.hprof.task_slices[sidx].end_ns = Some(ts)
             },
@@ -1273,12 +822,12 @@ fn record_runtime_event(
                 boundary: None,
             ),
         )
-        if map.contains(imp.hosts, rec.sequence) {
+        if map.contains(imp.hosts, writer) {
             imp.unpaired += 1
         }
-        map.insert(mut imp.hosts, rec.sequence, (ridx, w[0], w[1], w[2]))
+        map.insert(mut imp.hosts, writer, (ridx, w[0], w[1], w[2]))
     } else if rec.kind == 7 && wn == 3 {
-        match map.remove(mut imp.hosts, rec.sequence) {
+        match map.remove(mut imp.hosts, writer) {
             Some((ridx, unit, runtime, site)) => {
                 if unit == w[0] && runtime == w[1] && site == w[2] {
                     b.hprof.host_stack_intervals[ridx].end_ns = Some(ts)
@@ -1376,7 +925,7 @@ fn gap_boundary(gaps: List[hprof_format.RuntimeGapRow], st: u64, en: u64) -> Opt
     let mut any_evicted = false
     for gi in 0u64 .. list.len(gaps) {
         let g = view gaps[gi]
-        if g.category == "tasks" && g.last_ns >= st && g.first_ns <= en {
+        if hprof_format.gap_covers(g.category, "tasks") && g.last_ns >= st && g.first_ns <= en {
             found_any = true
             if g.cause == "evicted" {
                 any_evicted = true
@@ -1398,7 +947,7 @@ fn qualify_timings(mut p: hprof_format.Hprof) {
     prof_import.qualify_stage_gaps(mut p)
     let mut has_task_gap = false
     for gi in 0u64 .. list.len(p.runtime_gaps) {
-        if p.runtime_gaps[gi].category == "tasks" {
+        if hprof_format.gap_covers(p.runtime_gaps[gi].category, "tasks") {
             has_task_gap = true
             break
         }
@@ -1434,17 +983,32 @@ fn flag(v: bool) -> String {
 }
 
 // Ingests the runtime's task, IO and join records and their writer evidence.
-// `settings` names whether the observer asked for tasks and memory, for a
-// stream that ended before its End record said so; a rolling snapshot has none.
+// `memory` is whether the observer asked for the allocations of a program that never
+// said it had finished; a finished one says so itself.
 // Mapping, CPU-sample and memory records are the capture builder's.
 pub fn ingest_obs(
     mut b: prof_import.ProfileBuilder,
-    obs: RollingObs,
+    obs: recording.Recording,
     start_ns: u64,
-    settings: Option[(bool, bool)],
+    memory: bool,
 ) -> Result[(), String] {
-    for ord in 0u64 .. list.len(obs.footer_order) {
-        let w = view obs.writers[obs.footer_order[ord]]
+    let live = match obs.snapshot {
+        Some(hdr) => hdr.trigger != "exit",
+        None => false,
+    }
+    let mut detailed = 0u64
+    for ord in 0u64 .. list.len(obs.writers) {
+        let w = view obs.writers[ord]
+        let sequence = if w.pooled {
+            None
+        } else {
+            detailed += 1
+            Some(ord)
+        }
+        let retired = match obs.snapshot {
+            Some(hdr) if w.pooled => hdr.active == 0,
+            _ => !live,
+        }
         list.push(
             mut b.hprof.loss_footers,
             hprof_format.LossFooterRow(
@@ -1452,12 +1016,12 @@ pub fn ingest_obs(
                 ordinal: ord,
                 tid: w.tid,
                 lost: w.lost,
-                memory_emitted: w.footer_memory,
+                memory_emitted: w.memory,
                 evicted: w.evicted,
-                attempts: w.footer_attempts,
-                retired: w.footer_retired,
-                sequence: writer_sequence(w.sequence),
-                observed_ns: w.footer_ts,
+                attempts: w.records + w.counters,
+                retired: retired,
+                sequence: sequence,
+                observed_ns: obs.end_ns,
                 retained_first_ns: w.first_ns,
                 retained_last_ns: w.last_ns,
             ),
@@ -1478,10 +1042,15 @@ pub fn ingest_obs(
             return Error("runtime record is timed before the capture started")
         }
         if rec.kind >= 1 && rec.kind <= 11 {
-            record_runtime_event(mut b, mut imp, rec)?
+            record_runtime_event(mut b, mut imp, rec, recording.words_of(obs, rec))?
         } else if rec.kind >= 24 && rec.kind <= 29 {
-            prof_import.ingest_join(mut b, rec)?
+            prof_import.ingest_join(mut b, rec, recording.words_of(obs, rec))?
         }
+    }
+    for g in obs.gaps {
+        let mut row = clone(g)
+        row.id = list.len(b.hprof.runtime_gaps) + 1
+        list.push(mut b.hprof.runtime_gaps, take row)
     }
 
     // IO still open at the end keeps the time it accumulated.
@@ -1496,8 +1065,12 @@ pub fn ingest_obs(
     qualify_timings(mut b.hprof)
 
     // Fold writer evidence into run metadata.
-    let mut retired = 0u64
-    let mut active = 0u64
+    let mut retired = if live {
+        0
+    } else {
+        detailed
+    }
+    let mut active = detailed - retired
     let mut retained_total = 0u64
     let mut evicted_total = 0u64
     let mut attempted_total = 0u64
@@ -1505,18 +1078,9 @@ pub fn ingest_obs(
     let mut ret_hi: Option[u64] = None
     for i in 0u64 .. list.len(obs.writers) {
         let w = view obs.writers[i]
-        retained_total += w.retained
-        if w.has_footer {
-            evicted_total += w.evicted
-            attempted_total += w.footer_attempts
-        }
-        if w.sequence != int.U64_MAX && w.has_footer {
-            if w.footer_retired {
-                retired += 1
-            } else {
-                active += 1
-            }
-        }
+        retained_total += w.retained + w.retained_counters
+        evicted_total += w.evicted
+        attempted_total += w.records + w.counters
         if let Some(lo) = w.first_ns {
             ret_lo = Some(
                 match ret_lo {
@@ -1534,20 +1098,16 @@ pub fn ingest_obs(
             )
         }
     }
-    if let Some(cov) = obs.coverage {
-        hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_expected", "\(cov.expected)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "tasks_enabled", "1", true)
+    hprof_format.meta_set(mut b.hprof.meta, "joins_enabled", "1", true)
+    // An allocation stream merged before these records keeps its mark.
+    let recorded = if obs.complete {
+        obs.memory
+    } else {
+        memory
     }
-    let enabled = match obs.coverage {
-        Some(cov) => Some((cov.tasks, cov.memory)),
-        None => settings,
-    }
-    if let Some((tasks, memory)) = enabled {
-        hprof_format.meta_set(mut b.hprof.meta, "tasks_enabled", flag(tasks), true)
-        hprof_format.meta_set(mut b.hprof.meta, "joins_enabled", flag(tasks), true)
-        // An allocation stream merged before these records keeps its mark.
-        let recorded = memory || hprof_format.meta_get(b.hprof, "memory_enabled") == Some("1")
-        hprof_format.meta_set(mut b.hprof.meta, "memory_enabled", flag(recorded), true)
-    }
+        || hprof_format.meta_get(b.hprof, "memory_enabled") == Some("1")
+    hprof_format.meta_set(mut b.hprof.meta, "memory_enabled", flag(recorded), true)
     if let Some(hdr) = obs.snapshot {
         retired += hdr.pooled - hdr.active
         active += hdr.active
@@ -1565,8 +1125,9 @@ pub fn ingest_obs(
             hprof_format.meta_set(mut b.hprof.meta, "trigger_begin_ns", "\(hdr.begin)", true)
         }
     }
-    let observed_workers = active + retired
-    hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_observed", "\(observed_workers)", true)
+    let workers = active + retired
+    hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_expected", "\(workers)", true)
+    hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_observed", "\(workers)", true)
     hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_active", "\(active)", true)
     hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_retired", "\(retired)", true)
 
@@ -1584,12 +1145,9 @@ pub fn ingest_obs(
             omitted_total += g.count
         }
         if g.cause != "evicted" {
-            if g.category == "tasks" || g.category == "wake" {
+            if hprof_format.counts_as_task(g.category) {
                 tasks_lost += g.count
-            } else if g.category == "mark"
-                || g.category == "link"
-                || g.category == "unit"
-                || g.category == "counter" {
+            } else if hprof_format.counts_as_join(g.category) {
                 joins_lost += g.count
             } else if g.category == "memory" {
                 mem_lost += g.count
@@ -1606,17 +1164,7 @@ pub fn ingest_obs(
         }
     }
     hprof_format.meta_set(mut b.hprof.meta, "runtime_events_evicted", "\(evicted_total)", true)
-    let expected_matches = match obs.coverage {
-        Some(cov) => cov.expected == observed_workers,
-        None => false,
-    }
-    if expected_matches {
-        hprof_format.meta_set(
-            mut b.hprof.meta,
-            "runtime_events_attempted", "\(attempted_total)",
-            true,
-        )
-    }
+    hprof_format.meta_set(mut b.hprof.meta, "runtime_events_attempted", "\(attempted_total)", true)
     hprof_format.meta_set(mut b.hprof.meta, "runtime_events_retained", "\(retained_total)", true)
     if let Some(lo) = ret_lo {
         hprof_format.meta_set(mut b.hprof.meta, "retained_first_ns", "\(lo)", true)
@@ -1624,22 +1172,19 @@ pub fn ingest_obs(
     if let Some(hi) = ret_hi {
         hprof_format.meta_set(mut b.hprof.meta, "retained_last_ns", "\(hi)", true)
     }
-    // A program that never wrote its End record cannot say how much it lost.
-    if obs.complete {
-        for (
-            key,
-            count,
-        ) in [
-            ("runtime_events_lost", obs.lost),
-            ("runtime_events_dropped", dropped_total),
-            ("runtime_events_omitted", omitted_total),
-            ("runtime_tasks_lost", tasks_lost),
-            ("runtime_joins_lost", joins_lost),
-            ("runtime_memory_lost", mem_lost),
-            ("runtime_cpu_lost", cpu_lost),
-        ] {
-            hprof_format.meta_set(mut b.hprof.meta, key, "\(count)", true)
-        }
+    for (
+        key,
+        count,
+    ) in [
+        ("runtime_events_lost", obs.lost),
+        ("runtime_events_dropped", dropped_total),
+        ("runtime_events_omitted", omitted_total),
+        ("runtime_tasks_lost", tasks_lost),
+        ("runtime_joins_lost", joins_lost),
+        ("runtime_memory_lost", mem_lost),
+        ("runtime_cpu_lost", cpu_lost),
+    ] {
+        hprof_format.meta_set(mut b.hprof.meta, key, "\(count)", true)
     }
     hprof_format.meta_set(mut b.hprof.meta, "open_waits", "\(open_waits)", true)
     hprof_format.meta_set(mut b.hprof.meta, "runtime_events", "\(obs.runtime_events)", true)
