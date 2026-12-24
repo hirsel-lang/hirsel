@@ -1221,6 +1221,89 @@ fn csim_resume_restore(
     Ok(())
 }
 
+// §15.3 R3: a restore dies between the EXPORT rename and the directory sync
+// that follows it. The next try finds the fence by name only. It is stopped
+// just after it renames the child's first MANIFEST slot, and a power cut then
+// loses one pending name change at a time. A MANIFEST may survive only behind
+// its fence. `last` is a call index at or after that rename.
+fn csim_restore_unsynced_fence(
+    exported: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    opts: OpenPlan,
+    point: RestorePoint,
+    attempt: Inline[u8, 16],
+    image: std.sim.fs.Fs,
+    last: u64,
+) -> Result[(), DeployError] waits {
+    let mut k = last
+    let mut renamed = false
+    let mut installed = false
+    loop forever {
+        let (to, server, arm) = csim_gate_mount(tasks, c, clone(image))
+        let hit = csim_arm(arm, k)
+        let answer = restore_funded(tasks, exported, to, c, r, opts, Boundary(point.token), attempt)
+        let after = sim_disk_unmount(take to, take server)
+        let Some(stop) = csim_stopped(after, hit, k) else {
+            // This try makes fewer calls than the uninterrupted one.
+            assert(!renamed && k > 0)
+            k -= 1
+            continue
+        }
+        if let Ok(_) = answer {
+            fail("retry over an unsynced fence acknowledged stopped call \(k)")
+        }
+        if !renamed {
+            // Generation 1 goes to slot b first (§3.4).
+            if stop.op == "rename" && stop.path == "/MANIFEST.b" {
+                renamed = true
+                k += 1
+            } else {
+                assert(k > 0)
+                k -= 1
+            }
+            continue
+        }
+        let mut lost = 0u64
+        let mut pending = 1u64
+        while lost < pending limit 64 {
+            let mut words: List[u64] = [0xffffffffffffffffu64, 0xffffffffffffffffu64]
+            for i in 0u64 .. 64 {
+                list.push(
+                    mut words,
+                    if i == lost {
+                        0u64
+                    } else {
+                        0xffffffffffffffffu64
+                    },
+                )
+            }
+            let mut cut = std.sim.world.plan_from(
+                std.sim.world.Script(tail: Some(0), streams: [take words]),
+                0,
+            )
+            let mut disk = clone(after)
+            std.sim.fs.crash(mut disk, mut cut)
+            pending = list.len(std.sim.fs.name_changes(disk))
+            let (
+                left,
+                worker,
+            ) = sim_disk_mount(tasks, c, take disk, std.sim.world.plan(13), 8388608)
+            if transfer.deploy_result(manifest.manifest_exists(left))? {
+                installed = true
+                if !transfer.deploy_result(journal.disk_exists(left, "EXPORT"))? {
+                    fail("a power cut that lost name change \(lost) left an unfenced MANIFEST")
+                }
+            }
+            let _ = sim_disk_unmount(take left, take worker)
+            lost += 1
+        }
+        assert(installed)
+        return Ok(())
+    }
+}
+
 fn csim_restore_sweep(
     exported: Dir,
     c: Clock,
@@ -1241,6 +1324,7 @@ fn csim_restore_sweep(
     let mut synced = false
     let mut reserved = false
     let mut retained = false
+    let mut fence_named: Option[std.sim.fs.Fs] = None
     loop forever {
         let (to, server, arm) = csim_gate_mount(tasks, c, std.sim.fs.new())
         let hit = csim_arm(arm, k)
@@ -1254,6 +1338,10 @@ fn csim_restore_sweep(
                 | (Some(_), Error(Store(Poisoned(Closed)))) => None,
             (_, Error(e)) => fail("restore attempt 91 call \(k) returned \(csim_deploy_name(e))"),
             _ => fail("restore acknowledged stopped call \(k)"),
+        }
+        if reserved && option.is_none(fence_named) {
+            // This stop is the call after the EXPORT rename.
+            fence_named = Some(clone(image))
         }
         if let Some(stop) = view stopped {
             let path = stop.path
@@ -1272,6 +1360,20 @@ fn csim_restore_sweep(
                     } else {
                         assert(!slot_b)
                         slot_b = true
+                        let Some(named) = view fence_named else {
+                            fail("restore attempt 91 wrote a MANIFEST before its fence")
+                        }
+                        csim_restore_unsynced_fence(
+                            exported,
+                            c,
+                            r,
+                            tasks,
+                            opts,
+                            point,
+                            attempt,
+                            named,
+                            k,
+                        )?
                     }
                 }
             }
