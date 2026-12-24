@@ -1,0 +1,369 @@
+// Values a build or a run fixes in the grants a manifest declares: `--set program.NAME=VALUE`
+// for a host or a port, and `--rebind-dir PARAM=ROOT` for a directory. A value stands only where
+// the manifest leaves room for it, and never changes a grant's kind or its rights.
+
+const SET_PROGRAM: String = "--set program."
+
+/// What a setting of `Program.settings` stands for.
+pub type SettingKind: key = HostSetting | PortSetting
+
+/// A host or port some network rules of a program leave open.
+pub type Setting: key { name: String, kind: SettingKind }
+
+fn declared_settings(
+    doc: source.hdata.Document,
+    program: source.hdata.NodeId,
+) -> Result[List[Setting], String] {
+    let mut settings: List[Setting] = ir.empty_list()
+    let Some(listed) = cfg_option(doc, program, "settings")? else {
+        return Ok(take settings)
+    }
+    for (name, value) in cfg_pairs_of(doc, listed, "program.settings")? {
+        if !setting_name(name) {
+            return Error(
+                "invalid program.settings name `\(name)`: a name is lower-case letters, digits and `_`, and starts with a letter",
+            )
+        }
+        let kind = if cfg_is(doc, value, source.hdata.NAME, "Host") {
+            HostSetting
+        } else if cfg_is(doc, value, source.hdata.NAME, "Port") {
+            PortSetting
+        } else {
+            return Error("program.settings `\(name)` must be Host or Port")
+        }
+        ir.push(mut settings, Setting(name: ir.dup(name), kind))
+    }
+    Ok(take settings)
+}
+
+/// The settings the program of manifest `raw` declares.
+pub fn program_settings(raw: Bytes) -> Result[List[Setting], String] {
+    let Ok(take doc) = source.hdata.read(ir.copy_bytes(raw), source.hdata.limits()) else {
+        return Error("invalid package manifest")
+    }
+    let root = source.hdata.root()
+    let node = option.unwrap_or(cfg_option(doc, root, "root_package")?, root)
+    let Some(program) = cfg_option(doc, node, "program")? else {
+        return Ok(ir.empty_list())
+    }
+    declared_settings(doc, program)
+}
+
+fn setting_name(name: String) -> bool {
+    let b = string.as_bytes(name)
+    if list.is_empty(b) || !(b[0] >= b'a' && b[0] <= b'z') {
+        return false
+    }
+    for ch in b {
+        if !(ch >= b'a' && ch <= b'z' || int.is_ascii_digit(ch) || ch == b'_') {
+            return false
+        }
+    }
+    true
+}
+
+/// `value` as a rule spells it: a host as it is, and a port as a range of one.
+pub fn setting_text(setting: Setting, value: String) -> Result[String, String] {
+    match setting.kind {
+        HostSetting => {
+            let mut plain = native.net_pattern(value) && !ir.ends_with(value, ".")
+            for ch in string.as_bytes(value) {
+                if ch == b'*' || ch >= b'A' && ch <= b'Z' {
+                    plain = false
+                }
+            }
+            if !plain || option.is_some(native.net_address(value)) {
+                return Error(
+                    "`\(value)` is not one exact lower-case DNS name, which `\(setting.name)` needs",
+                )
+            }
+            Ok(ir.dup(value))
+        },
+        PortSetting => {
+            let port = native.net_number(value, 10)
+            if port == None
+                || port == Some(0)
+                || option.unwrap(port) > 65535
+                || ir.starts_with(value, "0") {
+                return Error(
+                    "`\(value)` is not a port from 1 to 65535, which `\(setting.name)` needs",
+                )
+            }
+            Ok(ir.cat3(value, "-", value))
+        },
+    }
+}
+
+/// `rule` with each setting it names filled in from `values`, and the names it used added to
+/// `used`. Only `Resolve`, `Tls` and `TlsClient` rules name settings, as `{name}` for a whole host
+/// or a whole port field. Every other rule stays as it is written. `flag` is what a value's flag
+/// starts with, `--set program.` or `--set program.MEMBER.`.
+pub fn fill_rule(
+    rule: String,
+    settings: List[Setting],
+    values: List[(String, String)],
+    flag: String,
+    mut used: List[String],
+) -> Result[String, String] {
+    let fields = native.parts(rule, b' ')
+    let op = view fields[0]
+    if op != "Resolve" && op != "Tls" && op != "TlsClient"
+        || !ir.contains_text(rule, "{") && !ir.contains_text(rule, "}") {
+        return Ok(ir.dup(rule))
+    }
+    let mut out = ir.dup(op)
+    for i in 1u64 .. list.len(fields) {
+        let field = view fields[i]
+        ir.put_text(mut out, " ")
+        if !ir.contains_text(field, "{") && !ir.contains_text(field, "}") {
+            ir.put_text(mut out, field)
+            continue
+        }
+        let kind = if i == 1 {
+            HostSetting
+        } else {
+            PortSetting
+        }
+        let n = string.byte_len(field)
+        let name = if n > 2 && ir.starts_with(field, "{") && ir.ends_with(field, "}") {
+            ir.slice_text(field, 1, n - 1)
+        } else {
+            ""
+        }
+        if i > 2 || !setting_name(name) {
+            return Error(
+                "NET-6: `\(rule)`: a setting stands for the whole host or the whole port of a rule, as in `{name}`",
+            )
+        }
+        let mut found: Option[Setting] = None
+        for s in settings {
+            if s.name == name {
+                found = Some(ir.dup(s))
+            }
+        }
+        let Some(take setting) = found else {
+            return Error("NET-6: `\(rule)` names `\(name)`, which program.settings does not declare")
+        }
+        if setting.kind != kind {
+            return Error(
+                if kind == HostSetting {
+                    "NET-6: `\(rule)` needs a Host setting, but `\(name)` is a Port"
+                } else {
+                    "NET-6: `\(rule)` needs a Port setting, but `\(name)` is a Host"
+                },
+            )
+        }
+        let mut given: Option[String] = None
+        for (key, value) in values {
+            if key == name {
+                given = Some(ir.dup(value))
+            }
+        }
+        let Some(take value) = given else {
+            return Error(
+                "the grant `\(rule)` needs a value for `\(name)`; give `\(flag)\(name)=VALUE`",
+            )
+        }
+        ir.put_text(mut out, setting_text(setting, value)?)
+        if !has_string(used, name) {
+            ir.push(mut used, ir.dup(name))
+        }
+    }
+    Ok(take out)
+}
+
+/// Whether `rule` names a setting that `values` leaves out.
+pub fn open_rule(rule: String, values: List[(String, String)]) -> bool {
+    let fields = native.parts(rule, b' ')
+    for i in 1u64 .. list.len(fields) {
+        let field = view fields[i]
+        if !ir.starts_with(field, "{") {
+            continue
+        }
+        let mut given = false
+        for (name, _) in values {
+            given = given || field == ir.cat3("{", name, "}")
+        }
+        if !given {
+            return true
+        }
+    }
+    false
+}
+
+/// Refuses rules that name a setting where a program takes no values for them.
+pkg fn closed_net(net: String, what: String) -> Result[(), String] {
+    if string.is_empty(net) {
+        return Ok(())
+    }
+    for rule in native.parts(net, b';') {
+        if ir.contains_text(rule, "{") {
+            return Error("\(what) takes no program settings, which the grant `\(rule)` needs")
+        }
+    }
+    Ok(())
+}
+
+// A rule of a manifest, with a value that parses in place of every setting it names.
+fn sample_rule(rule: String, settings: List[Setting]) -> Result[String, String] {
+    let mut values: List[(String, String)] = ir.empty_list()
+    for s in settings {
+        let value = if s.kind == HostSetting {
+            "setting.invalid"
+        } else {
+            "1"
+        }
+        ir.push(mut values, (ir.dup(s.name), ir.dup(value)))
+    }
+    let mut used: List[String] = ir.empty_list()
+    fill_rule(rule, settings, values, SET_PROGRAM, mut used)
+}
+
+/// Refuses a value that no rule used, by whether the manifest declares it at all.
+pub fn unused_setting(
+    settings: List[Setting],
+    values: List[(String, String)],
+    flag: String,
+    used: List[String],
+) -> Result[(), String] {
+    for (name, _) in values {
+        if has_string(used, name) {
+            continue
+        }
+        for s in settings {
+            if s.name == name {
+                return Error("\(flag)\(name): no grant this program keeps names this setting")
+            }
+        }
+        return Error("\(flag)\(name): the program declares no setting `\(name)`")
+    }
+    Ok(())
+}
+
+// The `;`-joined rules of `net`, each filled.
+fn fill_net(
+    net: String,
+    settings: List[Setting],
+    values: List[(String, String)],
+) -> Result[String, String] {
+    let mut used: List[String] = ir.empty_list()
+    let mut out = ir.empty_text()
+    if !string.is_empty(net) {
+        for rule in native.parts(net, b';') {
+            if !string.is_empty(out) {
+                ir.put_text(mut out, ";")
+            }
+            ir.put_text(mut out, fill_rule(rule, settings, values, SET_PROGRAM, mut used)?)
+        }
+    }
+    unused_setting(settings, values, SET_PROGRAM, used)?
+    Ok(take out)
+}
+
+/// A directory grant a rebinding replaced: its parameter, the grant as it was, and the new root.
+pub type RootChange { parameter: String, old: DirGrant, root: String }
+
+/// Whether `path` is absolute and spelled one way: no empty, `.` or `..` part, no NUL.
+pub fn plain_root(path: String) -> bool {
+    path == "/"
+        || ir.starts_with(path, "/")
+            && path != "/."
+            && valid_installed_dir(ir.slice_text(path, 1, string.byte_len(path)))
+}
+
+/// Gives the named directory parameters of an entry the roots in `rebinds`, keeping each grant's
+/// rights. Directories bind to parameters in declaration order. A build (`fixed`) binds plain
+/// absolute roots for good, so it also keeps an installed directory where the package has it.
+pub fn rebind_dirs(
+    m: source.syntax.Module,
+    c: Checked,
+    name: String,
+    rebinds: List[(String, String)],
+    fixed: bool,
+    mut dirs: List[DirGrant],
+) -> Result[List[RootChange], String] {
+    let mut changes: List[RootChange] = ir.empty_list()
+    if list.is_empty(rebinds) {
+        return Ok(take changes)
+    }
+    let row: u64 = int.widen(option.unwrap(c.entry))
+    let first = low(m.functions[row].params)
+    let params = view c.signatures[row].params
+    let mut known: List[String] = ir.empty_list()
+    let mut slot = 0u64
+    for i in 0u64 .. list.len(params) {
+        let parameter = token_text(m, m.params[first + i].name)
+        ir.push(mut known, ir.dup(parameter))
+        let mut wanted: Option[String] = None
+        for (target, root) in rebinds {
+            if target == parameter {
+                wanted = Some(ir.dup(root))
+            }
+        }
+        let quoted = ir.cat3("\"", parameter, "\"")
+        if params[i] != types.DIR {
+            if option.is_some(wanted) {
+                return Error("--rebind-dir: parameter \(quoted) of \(name) is not a Dir")
+            }
+            continue
+        }
+        let at = slot
+        slot += 1
+        let Some(root) = take wanted else {
+            continue
+        }
+        if at >= list.len(dirs) {
+            return Error(
+                "--rebind-dir: \(name) parameter \(quoted) has no bound physical manifest directory",
+            )
+        }
+        if dirs[at].scoped {
+            return Error(
+                "--rebind-dir: \(name) parameter \(quoted) has a scoped or simulated directory slot",
+            )
+        }
+        if fixed && dirs[at].installed {
+            return Error(
+                "--rebind-dir: \(name) parameter \(quoted) is an installed directory, which a build keeps with the program",
+            )
+        }
+        if fixed && !plain_root(root) {
+            return Error(
+                "--rebind-dir: \(name) parameter \(quoted) needs an absolute path without `.`, `..`, `//` or a trailing `/`",
+            )
+        }
+        ir.push(
+            mut changes,
+            RootChange(parameter: take parameter, old: ir.dup(dirs[at]), root: ir.dup(root)),
+        )
+        dirs[at].path = take root
+        dirs[at].installed = false
+    }
+    for (target, _) in rebinds {
+        if !has_string(known, target) {
+            return Error("--rebind-dir: unknown parameter \"\(target)\" of \(name)")
+        }
+    }
+    if fixed {
+        if let Some(path) = shared_root(dirs) {
+            return Error("--rebind-dir: two directory grants of \(name) name `\(path)`")
+        }
+    }
+    Ok(take changes)
+}
+
+// A path two plain grants share. A view and a scoped directory may share theirs.
+fn shared_root(dirs: List[DirGrant]) -> Option[String] {
+    let mut seen: Map[String, bool] = map.new()
+    for d in dirs {
+        if d.scoped || d.view != None {
+            continue
+        }
+        let key = dir_grant_key(d.path)
+        if has_name(seen, key) {
+            return Some(ir.dup(d.path))
+        }
+        mark_name(mut seen, take key)
+    }
+    None
+}

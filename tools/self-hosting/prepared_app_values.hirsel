@@ -1,0 +1,307 @@
+// What starts an entry of an App and what a command line fixes in its members' grants, with the
+// public functions of a package, which name the directory parameters.
+
+type PkgEntry {
+    name: String,
+    public: bool,
+    params: List[(String, String)],
+}
+
+fn collect_source_entries(
+    mod_prefix: String,
+    src_bytes: Bytes,
+    mut entries: Map[String, PkgEntry],
+) {
+    let Ok(m) = source.syntax.read(clone(src_bytes), MAX_APP_FILE_BYTES) else {
+        return
+    }
+    for f in m.functions {
+        let fname = check.token_text(m, f.name)
+        let full = if string.is_empty(mod_prefix) {
+            clone(fname)
+        } else {
+            "\(mod_prefix).\(fname)"
+        }
+        let is_pub = f.visibility == source.syntax.PUBLIC
+        let mut params: List[(String, String)] = list.new()
+        if is_pub {
+            let p_start: u64 = int.widen(f.params.start)
+            let p_end: u64 = int.widen(f.params.start + f.params.len)
+            for pi in p_start .. p_end {
+                let p = view m.params[pi]
+                let pname = check.token_text(m, p.name)
+                let pty_text = match m.types[int.widen(p.ty.index)] {
+                    source.syntax.Named(name: nt, args: _) => check.token_text(m, nt),
+                    source.syntax.Qualified(module: mt, name: nt, args: _) => {
+                        let mspan = source.lex.span_of(source.syntax.token(m, mt))
+                        let nspan = source.lex.span_of(source.syntax.token(m, nt))
+                        let slice = list.slice(
+                            m.source,
+                            int.widen(mspan.start),
+                            source.lex.end(nspan),
+                        )
+                        match string.view_utf8(slice) {
+                            Some(s) => clone(s),
+                            None => "",
+                        }
+                    },
+                    _ => "",
+                }
+                list.push(mut params, (take pname, take pty_text))
+            }
+        }
+        map.insert(
+            mut entries,
+            clone(full),
+            PkgEntry(name: take full, public: is_pub, params: take params),
+        )
+    }
+}
+
+fn directory_grant(kind: String) -> bool {
+    list.contains(
+        ["Dir", "ReadOnlyDir", "InstalledDir", "ScopedDir", "DirView", "ReadOnlyDirView"],
+        kind,
+    )
+}
+
+type MemberGrants {
+    rows: List[app_grants.ResolvedGrant],
+    // The rows the App keeps.
+    kept: List[u64],
+}
+
+fn member_grants(plan: AppPlan, key: String) -> Option[MemberGrants] {
+    let rows = map.get(plan.checked.grants, key)?
+    let declared = map.get(plan.checked.requested_grants, key)?
+    let permitted = map.get(plan.checked.permitted_grants, key)?
+    let mut kept: List[u64] = []
+    for i in 0u64 .. list.len(rows) {
+        let index: u64 = int.widen(rows[i].index)
+        if index < list.len(declared) && list.contains(permitted, declared[index]) {
+            list.push(mut kept, i)
+        }
+    }
+    Some(MemberGrants(rows: clone(rows), kept: take kept))
+}
+
+// The rule of a `Net` grant whose fields can name a setting: its kind, its field and its text.
+fn setting_rule(row: app_grants.ResolvedGrant) -> Option[(String, String, String)] {
+    if row.kind != "Net" || list.len(row.values) != 2 {
+        return None
+    }
+    let (_, rule) = row.values[0]
+    let (field, text) = row.values[1]
+    Some((clone(rule), clone(field), "\(rule) \(text)"))
+}
+
+fn member_package(plan: AppPlan, key: String) -> Option[View[AppPackage]] in plan {
+    for r in plan.checked.ship_slots {
+        if r.key == key && app_member_kind(r.kind) && !string.is_empty(r.package) {
+            return map.get(plan.packages, r.package)
+        }
+    }
+    None
+}
+
+// Fills the settings that the kept network rules of `key` name. A rule without its value stops
+// the command, unless `partial` leaves it as the manifest writes it.
+fn bind_settings(
+    mut grants: MemberGrants,
+    pkg: AppPackage,
+    key: String,
+    values: List[(String, String)],
+    partial: bool,
+) -> Result[(), String] {
+    let settings = check.program_settings(pkg.raw_manifest)?
+    let flag = "--set program.\(key)."
+    let mut used: List[String] = []
+    for i in grants.kept {
+        let Some((rule, field, text)) = setting_rule(grants.rows[i]) else {
+            continue
+        }
+        if partial && check.open_rule(text, values) {
+            for (name, _) in values {
+                if string.contains(text, "{\(name)}") {
+                    list.push(mut used, clone(name))
+                }
+            }
+            continue
+        }
+        let filled = check.fill_rule(text, settings, values, flag, mut used)?
+        if filled != text {
+            let start = string.byte_len(rule) + 1
+            let end = string.byte_len(filled)
+            grants.rows[i].values[1] = (take field, clone(string.slice(filled, start, end)))
+            grants.rows[i].origin = app_grants.BuildValue
+        }
+    }
+    check.unused_setting(settings, values, flag, used)
+}
+
+// Gives the named directory parameters of the entry function of `key` their roots. The kept
+// directory grants bind to its `Dir` parameters in order.
+fn bind_roots(
+    mut grants: MemberGrants,
+    pkg: AppPackage,
+    function: String,
+    roots: List[(String, String)],
+) -> Result[(), String] {
+    if list.is_empty(roots) {
+        return Ok(())
+    }
+    let Some(entry) = map.get(pkg.entries, function) else {
+        return Error("--rebind-dir: \(function) is not a function of the package")
+    }
+    let mut slots: List[u64] = []
+    for i in grants.kept {
+        if directory_grant(grants.rows[i].kind) {
+            list.push(mut slots, i)
+        }
+    }
+    let mut parameters: List[String] = []
+    for (name, ty) in entry.params {
+        if ty == "Dir" {
+            list.push(mut parameters, clone(name))
+        }
+    }
+    if list.len(slots) != list.len(parameters) {
+        return Error(
+            "--rebind-dir: \(function) takes \(list.len(parameters)) directories, but the program keeps \(list.len(slots)) directory grants",
+        )
+    }
+    for (name, root) in roots {
+        let mut slot: Option[u64] = None
+        for j in 0u64 .. list.len(parameters) {
+            if parameters[j] == name {
+                slot = Some(slots[j])
+            }
+        }
+        let Some(at) = slot else {
+            return Error("--rebind-dir: \(function) has no Dir parameter `\(name)`")
+        }
+        let kind = clone(grants.rows[at].kind)
+        if kind == "ScopedDir" || kind == "InstalledDir" {
+            return Error("--rebind-dir: `\(name)` has a \(kind) grant, which a build cannot rebind")
+        }
+        if !check.plain_root(root) {
+            return Error(
+                "--rebind-dir: `\(name)` needs an absolute path without `.`, `..`, `//` or a trailing `/`",
+            )
+        }
+        for k in 0u64 .. list.len(grants.rows[at].values) {
+            if grants.rows[at].values[k].0 == "path" {
+                grants.rows[at].values[k] = ("path", clone(root))
+            }
+        }
+        grants.rows[at].parameter = Some(clone(name))
+        grants.rows[at].origin = app_grants.BuildValue
+    }
+    Ok(())
+}
+
+// Fixes `given` in the grants of the members in `keys`, which are the ones the command compiles.
+fn bind_values(
+    mut plan: AppPlan,
+    given: compiler_flags_core.GivenValues,
+    keys: List[String],
+    partial: bool,
+) -> Result[(), AppDiag] {
+    let mut values = compiler_flags_core.member_values(given, keys)
+        ?=> |why| app_diag("APP-INPUT", why, "", "", None)
+    for key in keys {
+        let own = option.unwrap_or(map.remove(mut values, key), compiler_flags_core.no_values())
+        let bound = member_values_bound(plan, key, own, partial)
+            ?=> |why| app_diag("APP-INPUT", why, clone(key), "", None)
+        if let Some(rows) = bound {
+            app_review_core.bind_grants(mut plan.checked, key, rows)
+        }
+        map.insert(mut plan.values, clone(key), take own)
+    }
+    Ok(())
+}
+
+fn member_values_bound(
+    plan: AppPlan,
+    key: String,
+    own: compiler_flags_core.GivenValues,
+    partial: bool,
+) -> Result[Option[List[app_grants.ResolvedGrant]], String] {
+    let (
+        Some(take grants),
+        Some(pkg),
+    ) = (member_grants(plan, key), member_package(plan, key)) else {
+        if compiler_flags_core.has_values(own) {
+            return Error("\(key) has no package manifest whose grants take values")
+        }
+        return Ok(None)
+    }
+    let mut bound = take grants
+    bind_settings(mut bound, pkg, key, own.settings, partial)?
+    let function = option.unwrap_or(
+        app_function(plan, key),
+        option.unwrap_or(clone(pkg.default_entry), "main.main"),
+    )
+    bind_roots(mut bound, pkg, function, own.roots)?
+    let MemberGrants(rows: take rows, kept: _) = take bound
+    Ok(Some(take rows))
+}
+
+// What starts entry `key`, once its inputs and root limit allow it, the root limit that nothing
+// but the App sets, and the manifest grants the App leaves out. `given` is the command line's limit.
+fn entry_launch(
+    plan: AppPlan,
+    key: String,
+    attached: Map[(String, String), String],
+    given: Option[u64],
+) -> Result[(RunLaunchPlan, Option[u64], List[(u32, String)]), AppDiag] {
+    let withheld = app_review_core.withheld_grants(plan.checked, key)
+        ?=> |why| app_diag("APP-RUN", why, clone(key), "", None)
+    let launch = compute_launch_plan(plan, clone(key), attached)?
+    if let Error((name, why)) = dev_launch_core.session_argument(false, launch.env_bindings) {
+        return Error(app_diag("APP-BIND", why, clone(key), clone(name), None))
+    }
+    let added = app_root_limit(plan, key, launch.package, given)
+        ?=> |why| app_diag("APP-ROOT", why, clone(key), "", None)
+    if let Some(requested_root) = option.copied(map.get(plan.checked.root_limits, key)) {
+        if added != None && requested_root > DEVELOPMENT_ROOT_BYTES {
+            return Error(app_diag(
+                "APP-ROOT", "build.root_limit: \(requested_root) bytes exceeds allowance \(DEVELOPMENT_ROOT_BYTES) bytes",
+                clone(key),
+                "",
+                None,
+            ))
+        }
+        if let Some(release_lim) = option.copied(map.get(plan.limits_bytes, key)) {
+            if requested_root > release_lim {
+                return Error(app_diag(
+                    "APP-ROOT", "app.memory: \(requested_root) bytes exceeds release limit \(release_lim) bytes",
+                    clone(key),
+                    "",
+                    None,
+                ))
+            }
+        }
+    }
+    Ok((take launch, added, take withheld))
+}
+
+// `dev` takes no build values, so a member it starts may keep no grant that needs one.
+fn refuse_open_grants(plan: AppPlan) -> Result[(), String] {
+    for key in plan.checked.selected {
+        if list.contains(plan.checked.attached, key) {
+            continue
+        }
+        let Some(grants) = member_grants(plan, key) else {
+            continue
+        }
+        for i in grants.kept {
+            if let Some((_, _, text)) = setting_rule(grants.rows[i]) && check.open_rule(text, []) {
+                return Error(
+                    "dev cannot start \(key): its grant `\(text)` needs a program setting, and dev takes none",
+                )
+            }
+        }
+    }
+    Ok(())
+}
