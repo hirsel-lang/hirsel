@@ -5,6 +5,8 @@ type CallHold {
     call: u32,
     local: u32,
     place: source.syntax.ExprId,
+    // The arm pattern whose `mut` bindings lend parts of `place`, or None for all of it.
+    pattern: Option[source.syntax.PatId],
     use_as: HoldUse
 }
 
@@ -33,12 +35,34 @@ fn in_scalar_calls(w: Flow, call: u32) -> bool {
 
 fn hold_refusal(m: source.syntax.Module, n: u32, h: CallHold) -> Refusal {
     let (rule, why) = match h.use_as {
+        Lent if h.pattern != None => ("OWN-9", "` is lent `mut` to a name of this arm"),
         Lent => ("OWN-9", "` is lent `mut` to this call"),
         Viewed => ("OWN-9", "` is viewed by an argument of this call"),
         Assigned => ("OWN-12", "` is reserved until its new value is installed"),
         Indexed => ("OWN-9", "` is reserved until its index is evaluated"),
     }
-    refuse(m, n, take rule, ir.cat3("`", shown(m, h.place), why))
+    let mut r = refuse(m, n, take rule, ir.cat3("`", shown(m, h.place), why))
+    if let Some(p) = h.pattern {
+        if let Some(t) = lending_name(m, p) {
+            ir.push(mut r.detail.rows[0].finding.related, (BorrowSite, source.lex.span_of(source.syntax.token(m, t))))
+        }
+    }
+    take r
+}
+
+// The `mut` before the first name that `p` lends.
+fn lending_name(m: source.syntax.Module, p: source.syntax.PatId) -> Option[u32] {
+    match source.syntax.pattern_of(m, p) {
+        Bind(name: n, ..) => if lends_mut(m, p) { Some(n - 1) } else { None },
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => {
+            for i in low(r) .. high(r) {
+                let found = lending_name(m, m.pat_fields[i].pattern)
+                if found != None { return found }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn call_check_write(
@@ -48,7 +72,7 @@ fn call_check_write(
     let Some(local) = root_local(m, c, x) else { return Ok(()) }
     let n = token_of(m, x)
     for h in w.call_holds {
-        if h.local == local && overlapping(m, h.place, x) {
+        if h.local == local && lent_overlaps(m, c, h.place, h.pattern, x) {
             return Error(hold_refusal(m, n, h))
         }
     }
@@ -65,7 +89,7 @@ fn call_check_read_before(
         let h = w.call_holds[i]
         if h.use_as != Lent || h.local != local { continue }
         if crosses && in_scalar_calls(w, h.call) { continue }
-        if overlapping(m, h.place, x) {
+        if lent_overlaps(m, c, h.place, h.pattern, x) {
             return Error(hold_refusal(m, n, h))
         }
     }
@@ -101,7 +125,65 @@ fn call_check_local_read(
 }
 
 fn push_hold(mut holds: List[CallHold], call: u32, local: u32, place: source.syntax.ExprId, use_as: HoldUse) {
-    ir.push(mut holds, CallHold(call: call, local: local, place: place, use_as: use_as))
+    ir.push(mut holds, CallHold(call: call, local: local, place: place, pattern: None, use_as: use_as))
+}
+
+// OWN-15: the chosen arm of `match x` lends the places that `mut` bindings of `p` name. Nothing
+// that the arm can still read may view them.
+fn lendable(
+    m: source.syntax.Module, mut c: Ctx, w: Flow, x: source.syntax.ExprId, p: source.syntax.PatId,
+) -> Result[(), Refusal] {
+    if !lends_mut(m, p) { return Ok(()) }
+    let Some(local) = root_local(m, c, x) else { return Ok(()) }
+    let n = token_of(m, x)
+    check_loans(m, mut c, w, local, x, n, false, Some(p))?
+    for h in w.call_holds {
+        if h.local == local && lent_overlaps(m, c, x, Some(p), h.place) { return Error(hold_refusal(m, n, h)) }
+    }
+    Ok(())
+}
+
+// Hold what `lendable` allowed until the arm ends.
+fn lend_arm(m: source.syntax.Module, c: Ctx, mut w: Flow, x: source.syntax.ExprId, p: source.syntax.PatId) {
+    if !lends_mut(m, p) { return }
+    let Some(local) = root_local(m, c, x) else { return }
+    ir.push(mut w.call_holds, CallHold(call: NONE, local: local, place: x, pattern: Some(p), use_as: Lent))
+}
+
+// Whether place `y` overlaps place `x`, or the parts of it that `mut` bindings of `p` name.
+fn lent_overlaps(
+    m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, p: Option[source.syntax.PatId], y: source.syntax.ExprId,
+) -> bool {
+    if !overlapping(m, x, y) { return false }
+    let Some(q) = p else { return true }
+    let mut outer: List[u32] = ir.empty_list()
+    steps(m, x, mut outer)
+    let mut inner: List[u32] = ir.empty_list()
+    steps(m, y, mut inner)
+    lends_under(m, c, q, inner, list.len(outer))
+}
+
+// Whether a `mut` binding of `p` names a place on the way of `path` from its step `i` on.
+fn lends_under(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, path: List[u32], i: u64) -> bool {
+    if i >= list.len(path) { return lends_mut(m, p) }
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        Ctor(fields: r, ..) if c.pat_kind[at] == patterns.P_RECORD && path[i] != source.syntax.NO_TOKEN => {
+            let first = low(m.records[int.widen(c.pat_target[at])].fields)
+            for j in low(r) .. high(r) {
+                if same_name(m, m.fields[first + int.widen(c.pat_field[j])].name, path[i])
+                    && lends_under(m, c, m.pat_fields[j].pattern, path, i + 1) { return true }
+            }
+            false
+        }
+        Alt(items: r) => {
+            for j in low(r) .. high(r) {
+                if lends_under(m, c, m.pat_fields[j].pattern, path, i) { return true }
+            }
+            false
+        }
+        _ => lends_mut(m, p),
+    }
 }
 
 fn call_push_mut(
@@ -123,7 +205,7 @@ fn call_push_view(
 // Hold the places the view in slot `local` reads.
 fn hold_sources(m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, local: u32) {
     if int.widen(local) < w.base || int.widen(local) - w.base >= list.len(w.views)
-        || !viewing(m, c, w, int.widen(local) - w.base) { return }
+        || !viewing(m, c, w, int.widen(local) - w.base) && types.plain(m, c.tys, c.field_ty, c.local_ty[int.widen(local)]) { return }
     for h in w.held {
         if !h.carried && w.base + h.holder == int.widen(local) {
             push_hold(mut w.call_holds, call, ir.narrow(w.base + h.local), h.place, Viewed)
