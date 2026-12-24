@@ -2479,10 +2479,17 @@ chosen then, from the nodes enrolled at E; the tombstone's installer need not ex
 With Fleet time unavailable at E the entry stays for the next pass.
 
 The first destructive sweep requires final Fleet authority and proof for every
-frozen stream entry. The controller sends signed clearance requests naming the
-exact prefix, StoreId, stream and terminal pair and ORIGIN. It resumes outstanding
-requests across restart or removal of the local group. A proven empty inventory
-satisfies this step immediately at any move count.
+frozen stream entry. Once Fleet time is at or past E, the controller sends each
+unproven entry's node a signed clearance request naming the exact prefix, StoreId,
+stream and terminal pair and ORIGIN, and repeats it until a receipt is recorded. It
+sends nothing before E. For an entry on its own node it asks that node's catalog
+directly. A proven empty inventory satisfies this step immediately at any move count.
+
+The requests resume after a controller restart with no new command, but not at once: a
+restarted controller has no Fleet time until its clock passes the `reserved_ms` its
+predecessor saved ("Fleet time"), so a removal already past E waits up to
+[`fleet.horizon.time_reserve_ms`](../operator-settings.md#fleet-horizon-time-reserve-ms),
+10 seconds by default, before its next request.
 
 - For clearance, the catalog floors admission for P across restart. The Store
   helper fences outstanding writes, checks the terminal head, clears register
@@ -2492,8 +2499,9 @@ satisfies this step immediately at any move count.
   stream root and ID, removal generation, terminal pair and ORIGIN attempt,
   and the stream incarnation and committed register revision. A rebooted
   catalog can answer for its earlier grant after its helper clears that stream.
-- For a retired stream, Fleet requires its permanent withdrawal from admission,
-  the node's roster revocation and the matching local confirmation of external
+- A retired stream has no proof yet: Fleet neither requests nor accepts one, and the
+  entry stays outstanding. The proof to build requires its permanent withdrawal from
+  admission, the node's roster revocation and the matching local confirmation of external
   credential revocation. An enrolled recovery catalog must attest its helper's
   Collecting election, terminal batch fence, empty register rows and advance of
   `low` past every fenced incarnation's last data batch. Record the signer and
@@ -2506,8 +2514,19 @@ satisfies this step immediately at any move count.
 
 Fleet verifies each proof against the frozen entry and counts it once.
 `hirsel fleet remove --wait`, including its JSON timeout result, identifies the removal
-generation and each outstanding node, incarnation and stream ID. An unreachable
-stream remains outstanding. The permanent head lets its holder return and clear.
+generation and each outstanding node, incarnation and stream ID. The permanent head
+lets a holder that was away return and clear. These entries stay outstanding, and the
+removal stays pending, for as long as their cause lasts:
+
+- the node is unreachable, or its catalog runs without its helper;
+- the node was revoked from the roster, so no request reaches it;
+- the operator changed the node's stream ID or root. The catalog queues a clear only for
+  the stream its helper runs now, so the entry clears once the earlier stream plan is
+  restored;
+- the node lost its catalog state. Its new catalog refuses a request for an incarnation
+  above its own;
+- P never got a head, but its catalog recorded first use of the grant. It then refuses
+  non-use, and with no terminal pair there is nothing to clear against.
 
 The controller rechecks the pinned tombstone and records the signed
 `FinishErase` designation before dispatch, only once Fleet time is at or past E and
@@ -2770,9 +2789,10 @@ Three points reach below Fleet, and each slice that depends on one names it.
      hold or pin with an unrecorded grant. Failed moves, changed stream IDs and
      checkpoint/reopen preserve every granted identity. Missing provenance blocks
      final erase even when the ledger reads empty.
-   - `fleet_remove_waits_for_historical_stream` moves P from its standalone
-     genesis host through stream hosts A, B and C. Checkpoint away A's sealed tail
-     while A is offline with a pin. Restart the controller after tombstone install.
+   - `fleet_removal_waits_for_an_absent_holder` and
+     `fleet_removal_survives_controller_restarts` cover one holder. The law for a history of
+     holders is still to be written: it moves P from its standalone genesis host
+     through stream hosts A, B and C. Checkpoint away A's sealed tail while A is offline with a pin. Restart the controller after tombstone install.
      Check that the terminal head remains readable, the operator's outstanding
      list names A, and the eraser receives no final order. After A returns and clears, the same removal finishes
      with only the pinned tombstone listed. A moved standalone Place with a
