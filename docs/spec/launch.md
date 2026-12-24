@@ -3465,7 +3465,9 @@ templates. Changing any of the approved facts holds for a new decision. The CLI'
 `--approve all` stops at that decision so the operator can review the exact plan. An approval
 binds the values in the ceiling, including each network rule and each named Secret or
 Cred binding with its source and uses. The same inclusion check requires the class
-ceiling to contain the template's verified grants. A child receives the selected
+ceiling to contain the template's verified grants. A `Dir`, `Secret`, `Cred`, `Foreign`,
+`Places` or `Ref` parameter the template's recipe binds to no value is outside every valued
+ceiling, and the refusal names it (`Secret:tls`). A child receives the selected
 template's bindings. An assignment can only narrow those bindings.
 
 Preview shows the maximum authority. Net rules print their actual IP ranges, ports
