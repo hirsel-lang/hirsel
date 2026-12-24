@@ -9,10 +9,12 @@ without it. Run the block below from the checkout root, saved as `gate.sh`:
 `HIRSEL_BIN` names the staged CLI. The host must let the user sample a child process, which
 `kernel.perf_event_paranoid=2` does.
 
-Each case prints one line, and any `RED` line fails the gate:
+Each case prints one line, and any `RED` or `BUSY` line fails the gate:
 
 - `pass`: the answer agrees with the known one.
 - `RED`: it doesn't, with what was found and expected.
+- `BUSY`: other work left the program too little processor time for an answer. Nothing was
+  checked; run the gate again on a quieter machine.
 - `gap`: this machine or this kit can't show it, so nothing was checked.
 
 ## Where the answers come from
