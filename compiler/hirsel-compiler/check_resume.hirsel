@@ -61,14 +61,23 @@ fn facts_part(buf: Bytes, kind: u64) -> Option[Bytes] {
 }
 
 // Adds what the next build starts from to an accepted round's record.
-fn keep_resume(c: Ctx, mut r: Recording) {
+fn keep_resume(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut r: Recording,
+    mut stats: compile_stats.CheckStats,
+) {
     if !r.enabled {
         return
     }
     let mut parts: List[(u64, Bytes)] = ir.empty_list()
     if r.next.build != None {
-        if let Some(take copies) = pack_copies(c) {
-            ir.push(mut parts, (COPIES_PART, take copies))
+        match pack_copies(m, c) {
+            Ok(take copies) => ir.push(mut parts, (COPIES_PART, take copies)),
+            Error(why) => {
+                compile_stats.enter(mut stats.sections)
+                compile_stats.leave(mut stats.sections, ir.cat2("copies_unsaved_", why))
+            }
         }
     }
     if list.is_empty(parts) && list.is_empty(r.next.facts) {
@@ -77,12 +86,30 @@ fn keep_resume(c: Ctx, mut r: Recording) {
     r.next.facts = join_facts(r.next.facts, parts)
 }
 
-// The copies with who asked for each first, and the types their arguments name. None when a type
-// holds a token, which any edit before it moves.
-fn pack_copies(c: Ctx) -> Option[Bytes] {
+// For each type parameter, the bounds that the record or sum it belongs to adds to it.
+fn owner_bounds(m: source.syntax.Module) -> List[source.syntax.Range] {
+    let mut out: List[source.syntax.Range] = ir.empty_list()
+    ir.fill(mut out, list.len(m.generics), source.syntax.Range(start: 0, len: 0))
+    for x in m.records {
+        for i in low(x.generics) .. high(x.generics) {
+            out[i] = x.bounds
+        }
+    }
+    for x in m.sums {
+        for i in low(x.generics) .. high(x.generics) {
+            out[i] = x.bounds
+        }
+    }
+    take out
+}
+
+// The copies with who asked for each first, and the types their arguments name. A body before a
+// declaration moves the place of its bounds, so a parameter says only whether it has its owner's.
+// Any other type that holds a place in the text is a reason to save none.
+fn pack_copies(m: source.syntax.Module, c: Ctx) -> Result[Bytes, String] {
     let g = view c.generic.instances
     if requested(c) {
-        return None
+        return Error("requested")
     }
     let mut to = Settle(
         rows: ir.empty_list(),
@@ -99,16 +126,27 @@ fn pack_copies(c: Ctx) -> Option[Bytes] {
     }
     let mut buf: Bytes = ir.empty_list()
     put_var(mut buf, list.len(to.rows) - types.FIRST_COMPOSITE)
+    let owners = owner_bounds(m)
     for k in types.FIRST_COMPOSITE .. list.len(to.rows) {
-        let held = match to.rows[k] {
-            types.Formal(..) | types.CompactRef(..) => true,
-            types.Stream(region: at, ..) => at != source.syntax.NO_TOKEN,
-            _ => false,
+        let mut row = to.rows[k]
+        match row {
+            types.Formal(index: i, bounds: b) => {
+                let at: u64 = int.widen(i)
+                if at >= list.len(owners) {
+                    return Error("parameter")
+                }
+                let own = b.start == owners[at].start && b.len == owners[at].len
+                if !own && (b.start != 0 || b.len != 0) {
+                    return Error("bounds")
+                }
+                let kept = source.syntax.Range(start: if own { 1 } else { 0 }, len: 0)
+                row = types.Formal(index: i, bounds: kept)
+            }
+            types.CompactRef(..) => return Error("compact"),
+            types.Stream(region: at, ..) if at != source.syntax.NO_TOKEN => return Error("region"),
+            _ => {}
         }
-        if held {
-            return None
-        }
-        par_put_type_row(mut buf, to.rows[k])
+        par_put_type_row(mut buf, row)
     }
     ir.extend(mut buf, args)
     put_var(mut buf, list.len(g.rows))
@@ -127,7 +165,7 @@ fn pack_copies(c: Ctx) -> Option[Bytes] {
         )
     }
     put_rows(mut buf, g.batches)
-    Some(take buf)
+    Ok(take buf)
 }
 
 fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.TypeRow], Instances)] {
@@ -136,8 +174,18 @@ fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.Type
     let none: List[u32] = ir.empty_list()
     let mut tys: List[types.TypeRow] = ir.empty_list()
     ir.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
+    let owners = owner_bounds(m)
     for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
-        ir.push(mut tys, par_rd_type_row(buf, mut pos, int.U64_MAX, none, mut ok))
+        let mut row = par_rd_type_row(buf, mut pos, int.U64_MAX, none, mut ok)
+        if let types.Formal(index: i, bounds: kept) = row {
+            let at: u64 = int.widen(i)
+            if at >= list.len(owners) {
+                return None
+            }
+            let empty = source.syntax.Range(start: 0, len: 0)
+            row = types.Formal(index: i, bounds: if kept.start == 1 { owners[at] } else { empty })
+        }
+        ir.push(mut tys, row)
     }
     let mut g = no_instances()
     g.args = rd_rows(buf, mut pos, mut ok)
