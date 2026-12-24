@@ -232,8 +232,15 @@ pub fn hirsel_core_prof_run(
                     stop = 0
                 }
             }
+            // Without CPU samples no record maps the program, and its allocations may be named by
+            // absolute addresses. Under `--runner` the kernel loads the runner, not the program.
+            let located = heap != 0 && !sampled && rt.load64(plan + 40) != 2
             if rc == 0 && counts != 0 {
-                rc = count_hold(pid, counts, counters)
+                rc = count_targets(counts, counters)
+            }
+            let mut held = 0 - 1
+            if rc == 0 && (counts != 0 || located) {
+                held = exec_hold(pid)
             }
             if rc == 0 {
                 if rt.syscall(44, gate, buf, 1, 0x4000, 0, 0) != 1 {
@@ -247,8 +254,22 @@ pub fn hirsel_core_prof_run(
                     }
                 }
             }
-            if rc == 0 && counts != 0 {
-                rc = count_start(pid, image, counts, counters)
+            if rc == 0 && held == 0 {
+                rc = exec_stopped(pid, buf)
+                if rc == 0 {
+                    let words = rt.stack_alloc(1024, 8)
+                    let base = load_base(pid, image, words)
+                    if located && rt.sys_errno(base) == 0 {
+                        rt.store64(ring + 72, base)
+                    }
+                    rc = count_start(pid, base, counts, counters)
+                    let resumed = rt.syscall(101, 17, pid, 0, 0)
+                    if rc == 0 {
+                        rc = resumed
+                    }
+                }
+            } else if rc == 0 && counts != 0 {
+                rt.store64(counters + 8, held)
             }
             if rc == 0 {
                 rc = hirsel_core_prof_collect(
@@ -333,56 +354,57 @@ pub fn hirsel_core_prof_run(
 // same code it always does. `counts` holds one image address per expression from the checked
 // reader. `count_finish` appends one result for each: a count, or the errno that prevented it.
 // `counters`: +0 how many, +8 why nothing can be counted, +16 up to four descriptors.
-//
-// Stop the child at its exec, when its load address is known and none of its code has run.
 @private_kernel
-fn count_hold(pid: u64, counts: u64, counters: u64) -> u64 noalloc {
+fn count_targets(counts: u64, counters: u64) -> u64 noalloc {
     let size = rt.syscall(8, counts, 0, 2)
     if size == 0 || size > 32 || (size & 7) != 0 {
         0 - 71
     } else {
         rt.store64(counters, size >> 3)
-        // PTRACE_SEIZE with PTRACE_O_TRACEEXEC and PTRACE_O_EXITKILL
-        rt.store64(counters + 8, rt.syscall(101, 0x4206, pid, 0, 0x100010))
+        0
+    }
+}
+
+// Stop the child at its exec, when its load address is known and none of its code has run.
+@private_kernel
+fn exec_hold(pid: u64) -> u64 noalloc {
+    // PTRACE_SEIZE with PTRACE_O_TRACEEXEC and PTRACE_O_EXITKILL
+    rt.syscall(101, 0x4206, pid, 0, 0x100010)
+}
+
+@private_kernel
+fn exec_stopped(pid: u64, status: u64) -> u64 noalloc {
+    let mut stopped = rt.syscall(61, pid, status, 0x40000000, 0)
+    while stopped == 0 - 4 {
+        stopped = rt.syscall(61, pid, status, 0x40000000, 0)
+    }
+    // SIGTRAP with PTRACE_EVENT_EXEC
+    if stopped != pid || rt.load32(status) != 0x4057f {
+        0 - 5
+    } else {
         0
     }
 }
 
 @private_kernel
-fn count_start(pid: u64, image: u64, counts: u64, counters: u64) -> u64 noalloc {
+fn count_start(pid: u64, base: u64, counts: u64, counters: u64) -> u64 noalloc {
+    let buf = rt.stack_alloc(8, 8)
     let mut rc = 0
-    if rt.load64(counters + 8) == 0 {
-        let buf = rt.stack_alloc(1024, 8)
-        let mut stopped = rt.syscall(61, pid, buf, 0x40000000, 0)
-        while stopped == 0 - 4 {
-            stopped = rt.syscall(61, pid, buf, 0x40000000, 0)
-        }
-        // SIGTRAP with PTRACE_EVENT_EXEC
-        if stopped != pid || rt.load32(buf) != 0x4057f {
+    let mut i = 0
+    while i < rt.load64(counters) && rc == 0 {
+        if rt.syscall(17, counts, buf, 8, i * 8) != 8 {
             rc = 0 - 5
         } else {
-            let base = load_base(pid, image, buf)
-            let mut i = 0
-            while i < rt.load64(counters) && rc == 0 {
-                if rt.syscall(17, counts, buf, 8, i * 8) != 8 {
-                    rc = 0 - 5
+            rt.store64(
+                counters + 16 + i * 8,
+                if rt.sys_errno(base) != 0 {
+                    base
                 } else {
-                    rt.store64(
-                        counters + 16 + i * 8,
-                        if rt.sys_errno(base) != 0 {
-                            base
-                        } else {
-                            count_open(pid, base + rt.load64(buf))
-                        },
-                    )
-                }
-                i = i + 1
-            }
-            let resumed = rt.syscall(101, 17, pid, 0, 0)
-            if rc == 0 {
-                rc = resumed
-            }
+                    count_open(pid, base + rt.load64(buf))
+                },
+            )
         }
+        i = i + 1
     }
     rc
 }
@@ -563,7 +585,7 @@ fn record_facts(
     perf: u64,
     heap: u64,
 ) -> u64 noalloc {
-    let words = rt.stack_alloc(1320, 8)
+    let words = rt.stack_alloc(1328, 8)
     let b = words + 8
     let used = process_cpu()
     let rc = rt.syscall(5, image, b)
@@ -578,7 +600,7 @@ fn record_facts(
     } else {
         // The layout of the words below. Change it here and in the reader's `native.hirsel` whenever
         // their order changes. It exceeds every process ID, which older launchers wrote first.
-        rt.store64(words, 0x100000003)
+        rt.store64(words, 0x100000004)
         rt.store64(b + 24, rt.load64(b))
         rt.store64(b + 32, rt.load64(b + 8))
         rt.store64(b, pid)
@@ -590,15 +612,24 @@ fn record_facts(
         rt.store64(b + 64, ended)
         rt.store64(b + 72, perf)
         rt.store64(b + 80, heap)
-        let mut size = 96
+        // Where the program was loaded, or 0 when that is not known. Samples carry their own mappings.
+        rt.store64(
+            b + 88,
+            if rt.load64(ring) == 0 {
+                rt.load64(ring + 72)
+            } else {
+                0
+            },
+        )
+        let mut size = 104
         if rt.load64(ring) != 0 {
-            rt.store64(b + 88, rt.load64(ring + 240))
-            rt.store64(b + 96, rt.load64(ring + 8))
-            rt.store64(b + 104, rt.load64(ring + 64))
-            rt.store64(b + 112, rt.load64(ring + 56))
-            rt.store64(b + 120, rt.load64(ring + 216))
-            rt.store64(b + 128, rt.load64(ring + 248))
-            size = 144 + tally_facts(ring, b + 136)
+            rt.store64(b + 96, rt.load64(ring + 240))
+            rt.store64(b + 104, rt.load64(ring + 8))
+            rt.store64(b + 112, rt.load64(ring + 64))
+            rt.store64(b + 120, rt.load64(ring + 56))
+            rt.store64(b + 128, rt.load64(ring + 216))
+            rt.store64(b + 136, rt.load64(ring + 248))
+            size = 152 + tally_facts(ring, b + 144)
         }
         if rt.syscall(18, fd, words, size, 0) == size {
             0

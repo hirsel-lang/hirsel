@@ -133,7 +133,7 @@ fn sampling_totals(
 }
 
 // The launcher's `launch.hirsel` writes this word first.
-const FACTS_LAYOUT: u64 = 0x100000003
+const FACTS_LAYOUT: u64 = 0x100000004
 
 // A toolchain staged in parts can pair this reader with an older launcher.
 fn facts_words(raw: Bytes) -> Result[std.cursor.Cursor, String] in raw {
@@ -160,6 +160,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     let ended = cap_u64(mut c)?
     let perf_bytes = cap_u64(mut c)?
     let heap_bytes = cap_u64(mut c)?
+    let loaded = cap_u64(mut c)?
     let mut meta = clone(r.meta)
     if ordinal == 0 && r.op != "attach" {
         if !valid_end(ended) {
@@ -408,7 +409,12 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     } else {
         HeapFile(clone("heap"), heap_bytes, false)
     }
-    let (take captured, take notes) = assemble_capture(d, take bundle, r.mem_rate, heap)?
+    let program = if loaded == 0 {
+        None
+    } else {
+        Some((std.utf8.lossy_range(r.input, 0, list.len(r.input)), loaded))
+    }
+    let (take captured, take notes) = assemble_capture(d, take bundle, r.mem_rate, heap, program)?
     let mut p = take captured
     if r.mem_exact {
         mark_exact(mut p, ordinal == 0)?
@@ -1693,6 +1699,38 @@ fn direct_memory_open(
     Ok(())
 }
 
+// The program's code as it was mapped when its address 0 was at `loaded`.
+fn program_mappings(
+    img: image.Image,
+    id: record.Identity,
+    path: String,
+    loaded: u64,
+) -> Result[List[record.Mapping], String] {
+    let mut out: List[record.Mapping] = []
+    for seg in img.segments {
+        let impossible = "the launcher recorded an impossible load address"
+        let Some(start) = int.checked_add(loaded, seg.addr) else {
+            return Error(impossible)
+        }
+        let Some(end) = int.checked_add(start, seg.len) else {
+            return Error(impossible)
+        }
+        list.push(
+            mut out,
+            record.Mapping(
+                start: start,
+                end: end,
+                offset: seg.offset,
+                path: clone(path),
+                dev_major: Some(id.dev_major),
+                dev_minor: Some(id.dev_minor),
+                inode: id.inode,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
 fn direct_memory_file(
     d: Dir,
     path: String,
@@ -2303,13 +2341,13 @@ pub fn mach_memory(
     let mut f = std.file.open(d, path, Read) ?=> |_| "could not read file: \(path)"
     let st = std.file.stat(mut f) ?=> |_| "could not read file: \(path)"
     let len = st.size
-    if len < 32 || (len - 32) % 40 != 0 {
+    if len < 40 || (len - 40) % 40 != 0 {
         let _ = std.file.close(take f)
         return Error("invalid allocation stream")
     }
-    let mut trailer_buf: Bytes = list.with_capacity(24)
-    let got = read_chunk_at(mut f, len - 24, 24, mut trailer_buf)?
-    if got < 24 {
+    let mut trailer_buf: Bytes = list.with_capacity(32)
+    let got = read_chunk_at(mut f, len - 32, 32, mut trailer_buf)?
+    if got < 32 {
         let _ = std.file.close(take f)
         return Error("invalid allocation stream")
     }
@@ -2317,15 +2355,34 @@ pub fn mach_memory(
     let start = cap_u64(mut trailer)?
     let end = cap_u64(mut trailer)?
     let pid: u32 = int.truncate(cap_u64(mut trailer)?)
+    let header = cap_u64(mut trailer)?
     if start > end || pid == 0 {
         let _ = std.file.close(take f)
         return Error("invalid allocation interval")
     }
     let exe = string.from_utf8(clone(r.input)) ?=> |_| "invalid executable path"
-    let (main, tier, _) = load_main_image(d, exe_file, "", true)?
+    let (take main_img, tier, _) = load_main_image(d, exe_file, "", true)?
+    let id = record.Identity(dev_major: 0, dev_minor: 0, inode: 0)
+    let imgs = ImageSet(main: take main_img, main_id: clone(id), aux: [], slab: None, page: 0)
+    let main = view imgs.main
     let mut b = prof_import.new_builder(pid)
+    if header != 0 {
+        // The launcher saw where the Mach-O header is, which is the start of the file.
+        let mut linked = 0u64
+        for seg in main.segments {
+            if seg.offset == 0 {
+                linked = seg.addr
+            }
+        }
+        if header < linked {
+            return Error("the launcher recorded an impossible load address")
+        }
+        for m in program_mappings(main, id, exe, header - linked)? {
+            let _ = push_mapping_row(mut b, imgs, m, 1, start)
+        }
+    }
     let mut notes = new_source_notes()
-    let mem_res = direct_memory_open(mut f, len - 24, mut b, mut notes, main, r.mem_rate, end)
+    let mem_res = direct_memory_open(mut f, len - 32, mut b, mut notes, main, r.mem_rate, end)
     let _ = std.file.close(take f)
     mem_res?
     let mut cmd = std.json.builder()

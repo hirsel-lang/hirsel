@@ -648,7 +648,11 @@ allocation rows sum to `mem_stacks`,
 `mem_allocated_bytes` and `mem_frees`. Freed bytes plus live bytes equal
 allocated bytes. `mem_attributed_ppm` is the share of allocated bytes with
 at least one resolved function, in parts per million. It is absent for
-zero traffic. Stack truncations and unavailable walks are separate counters.
+zero traffic. Return addresses name a function only with the address the program
+was loaded at. CPU samples carry it. Without them the profiler reads it before
+the program's first instruction, except under `--runner` or where the
+system refuses. If no allocated byte has a function,
+`warnings` has `unnamed_allocation_sites`. Stack truncations and unavailable walks are separate counters.
 
 The observer reads the runtime's root charge high water, records region
 tail changes and tracks explicit bounds. Budget rows give the observed
