@@ -321,9 +321,9 @@ closes when the body ends and is never reused.
 refuses any other reply with `InvalidRelay`.
 
 `response_typed(status, format, value)` sends
-`application/json` using a prepared [JSON format](json.md). It measures the
-value, then writes the JSON into a body of exactly that length, which the
-response owns until it is sent. A value the format cannot write is refused
+`application/json` using a prepared [JSON format](json.md). It writes the JSON
+into a body that the response owns until it is sent, and measures JSON over
+1 KiB first, so that such a body has exactly that length. A value the format cannot write is refused
 before a response exists. `header(mut response, take name, take value)` appends a field
 after checking HTTP field syntax. It refuses Content-Length, Transfer-Encoding
 Connection, Idempotent-Outcome, Hirsel-Budget and Hirsel-Refused case-insensitively with

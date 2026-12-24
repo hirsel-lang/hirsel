@@ -49,25 +49,33 @@ pub fn encode_typed[T: codec](
 
 const SMALL_BYTES: u64 = 192
 
-/// The JSON of one value in Bytes of its exact length, or in SMALL_BYTES when it fits, for a
-/// body that owns them.
+// Past this, growing the list can cost more than a second pass into its exact length.
+const GROWN_BYTES: u64 = 1024
+
+/// The JSON of one value, for a body that owns it. Above GROWN_BYTES it takes exactly its length.
+/// The first pass drops a part that would end past GROWN_BYTES, and may keep a shorter one after
+/// it. So only the counted length says whether raw is whole.
 pkg fn typed_bytes[T: codec](format: Format[T], value: T) -> Result[Bytes, TypedWriteError] {
     let mut raw: Bytes = list.with_capacity(SMALL_BYTES)
     let length = checked_visit(
         format.binary,
         value,
-        writing(format.plan.profile, format.naming, SMALL_BYTES),
+        writing(format.plan.profile, format.naming, GROWN_BYTES),
         TypedWriter(
             emit: scoped fn(part: Output) {
                 match part {
-                    Octet(x) => list.push(mut raw, x),
-                    Run(run) => list.append(mut raw, run),
+                    Octet(x) => if list.len(raw) < GROWN_BYTES {
+                        list.push(mut raw, x)
+                    },
+                    Run(run) => if list.len(raw) + list.len(run) <= GROWN_BYTES {
+                        list.append(mut raw, run)
+                    },
                 }
             },
             pass: CheckAndWrite,
         ),
     )?
-    if length <= SMALL_BYTES {
+    if length <= GROWN_BYTES {
         return Ok(take raw)
     }
     Ok(append_value(list.with_capacity(length), format.plan.profile, format.naming, value))
@@ -145,11 +153,13 @@ fn checked_visit[T: codec](
 
 const WHOLE: u64 = 18446744073709551615
 
-// The state of one pass over a value. The pass sends the parts that end within `limit` and
-// only counts and checks the rest.
+// The state of one pass over a value. Once a string, bytes or a list item ends past `limit`,
+// `measuring` is set and the pass only counts and checks the rest. Smaller parts don't look at
+// the limit, so a writer with a bounded buffer checks its own room.
 type Writing {
     external: bool,
     camel: bool,
+    measuring: bool,
     limit: u64,
     // Whether the innermost open object already has a member.
     comma: bool,
@@ -161,6 +171,7 @@ fn writing(profile: Profile, naming: Naming, limit: u64) -> Writing noalloc {
     Writing(
         external: profile != Strict,
         camel: naming == CamelCase,
+        measuring: limit == 0,
         limit,
         comma: false,
         depth: 0,
@@ -223,19 +234,23 @@ fn visit_field_option[T: codec](
     }
 }
 
-fn sends(s: Writing, n: u64) -> bool noalloc {
-    s.length <= s.limit && n <= s.limit - s.length
+// Whether a part of n bytes is sent.
+fn sends(mut s: Writing, n: u64) -> bool noalloc {
+    if int.saturating_add(s.length, n) > s.limit {
+        s.measuring = true
+    }
+    !s.measuring
 }
 
 fn put_byte(mut s: Writing, w: TypedWriter, b: u8) -> Result[(), TypedWriteError] {
-    if !sends(s, 1) {
+    if s.measuring {
         return output_count(mut s.length, 1)
     }
     output_byte(w, mut s.length, b)
 }
 
 fn put_run(mut s: Writing, w: TypedWriter, b: Bytes) -> Result[(), TypedWriteError] {
-    if !sends(s, list.len(b)) {
+    if s.measuring {
         return output_count(mut s.length, list.len(b))
     }
     output_run(w, mut s.length, b)
@@ -255,9 +270,10 @@ fn put_glyphs(
 
 fn put_string(mut s: Writing, w: TypedWriter, b: Bytes) -> Result[(), TypedWriteError] {
     // An escape takes at most six bytes.
-    if !sends(s, int.saturating_add(int.saturating_mul(list.len(b), 6), 2)) {
+    let most = int.saturating_add(int.saturating_mul(list.len(b), 6), 2)
+    if s.measuring || int.saturating_add(s.length, most) > s.limit {
         let size = json.glyphs.quoted_size(b, 0)?
-        if !sends(s, size) {
+        if !sends(mut s, size) {
             return output_count(mut s.length, size)
         }
     }
@@ -382,6 +398,7 @@ fn visit_open_group(mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteErro
 }
 
 fn visit_next(mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    let _ = sends(mut s, 0)
     put_byte(mut s, w, b',')
 }
 
@@ -507,7 +524,7 @@ fn visit_bytes(x: Bytes, mut s: Writing, w: TypedWriter) -> Result[(), TypedWrit
     let n = list.len(x)
     check_count(n)?
     let size = ((n + 2) / 3) * 4 + 2
-    if !sends(s, size) {
+    if !sends(mut s, size) {
         return output_count(mut s.length, size)
     }
     write_base64(w, mut s.length, x)

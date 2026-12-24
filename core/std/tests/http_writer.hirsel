@@ -268,6 +268,59 @@ fn control_json(n: u64) -> String {
     take json
 }
 
+// With "y" beside it, the first text of a list whose JSON is 1026 bytes.
+fn long_text() -> String {
+    let mut raw = string.new()
+    std.string.push_repeat(mut raw, "x", 1018)
+    take raw
+}
+
+// Beside `pad`, 54 bytes of JSON.
+type SmallFields: codec {
+    pad: String,
+    count: u64,
+    open: bool,
+    left: u64,
+    last: bool
+}
+
+fn repeated(part: String, n: u64) -> String {
+    let mut raw = string.new()
+    std.string.push_repeat(mut raw, part, n)
+    take raw
+}
+
+// Ten lists of 501 numbers in all, each number 7 except the last.
+fn nested_numbers(last: u64) -> List[List[u64]] {
+    let mut lists: List[List[u64]] = list.new()
+    for _ in 0u64 .. 9 {
+        list.push(mut lists, list.filled(50, 7u64))
+    }
+    let mut end: List[u64] = list.filled(50, 7u64)
+    list.push(mut end, last)
+    list.push(mut lists, take end)
+    take lists
+}
+
+// The JSON of each shape is 1023 bytes and `more`.
+fn typed_shape(shape: Bytes, more: u64) -> Result[std.http.Response, std.http.JsonResponseError] {
+    let text: std.json.Format[String] = result.unwrap(std.json.typed())
+    let fields: std.json.Format[SmallFields] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let nested: std.json.Format[List[List[u64]]] = result.unwrap(std.json.interop(IgnoreUnknown))
+    match shape {
+        b"string" => std.http.response_typed(200, text, repeated("x", 1021 + more)),
+        b"fields" => std.http.response_typed(
+            200,
+            fields,
+            SmallFields(pad: repeated("x", 969 + more), count: 7, open: true, left: 8, last: false),
+        ),
+        _ => {
+            let last = result.unwrap(std.int.parse_uint(repeated("7", 1 + more), 10))
+            std.http.response_typed(200, nested, nested_numbers(last))
+        },
+    }
+}
+
 fn typed_reply(
     req: std.http.Request,
     _scratch: Region,
@@ -280,8 +333,7 @@ fn typed_reply(
     let real: std.json.Format[f64] = result.unwrap(std.json.typed())
     let interop: std.json.Format[u64] = result.unwrap(std.json.interop(IgnoreUnknown))
     let parts: std.json.Format[List[String]] = result.unwrap(std.json.typed())
-    let long =
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let long = long_text()
     let top = 18446744073709551615u64
     let mut reply = result.unwrap(
         match std.http.query(req) {
@@ -291,7 +343,10 @@ fn typed_reply(
             b"escaped" => std.http.response_typed(200, text, control_text(12000)),
             b"real" => std.http.response_typed(200, real, -0.0),
             b"parts" => std.http.response_typed(200, parts, [long, "y"]),
-            _ => std.http.response_typed(200, interop, top),
+            other => match std.int.scan_decimal_u64(other, 0, list.len(other)) {
+                Ok((more, at)) => typed_shape(list.slice(other, at, list.len(other)), more),
+                Error(_) => std.http.response_typed(200, interop, top),
+            },
         },
     )
     Ok(Reply(take reply))
@@ -312,30 +367,45 @@ fn reply_field(wire: Bytes, head: std.http1.Head, name: Bytes) -> Bytes {
 fn typed_replies(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let mut routes: std.router.Builder[()] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/", std.router.raw(typed_reply)))
+    let mut config = request_config()
+    config.handler_bytes = 65536
     let (
         _server,
         addr,
-    ) = listen_requests(n, c, tasks, discard_diagnostics(), request_config(), take routes, ())
-    for (
-        query,
-        length,
-        body,
-    ) in [
+    ) = listen_requests(n, c, tasks, discard_diagnostics(), config, take routes, ())
+    let mut parts = string.from("[\"")
+    string.push(mut parts, long_text())
+    string.push(mut parts, "\",\"y\"]")
+    let mut cases: List[
+        (String, String, String),
+    ] = [
         ("text", "21", "\"é\\u000A/\\\"\\\\\\u001F\""),
         ("bytes", "6", "\"TQ==\""),
         ("wide", "22", "\"18446744073709551615\""),
         ("real", "2", "-0"),
-        (
-            "parts",
-            "194",
-            "[\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\",\"y\"]",
-        ),
+        ("parts", "1026", parts),
         ("interop", "20", "18446744073709551615"),
-    ] {
+    ]
+    // The writer keeps its first buffer up to 1024 bytes. At 1035 the fields pass that size
+    // inside the name "last", whose closing quote would still fit.
+    for more in [0u64, 1u64, 2u64, 12u64] {
+        let size = "\(1023 + more)"
+        let pad = repeated("x", 969 + more)
+        let small = "\"count\":7,\"open\":true,\"left\":8,\"last\":false"
+        let lists = repeated("[\(repeated("7,", 49))7],", 9)
+        let last = repeated("7", 1 + more)
+        list.push(mut cases, ("\(more)string", clone(size), "\"\(repeated("x", 1021 + more))\""))
+        list.push(mut cases, ("\(more)fields", clone(size), "{\"pad\":\"\(pad)\",\(small)}"))
+        list.push(
+            mut cases,
+            ("\(more)nested", clone(size), "[\(lists)[\(repeated("7,", 50))\(last)]]"),
+        )
+    }
+    for (query, length, body) in cases {
         let mut ask = string.from("GET /?")
         string.push(mut ask, query)
         string.push(mut ask, " HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
-        let reply = exchange(n, c, addr, string.as_bytes(ask), b"")
+        let reply = exchange_within(n, c, addr, string.as_bytes(ask), b"", 2048)
         let mut head = std.http1.head()
         assert(std.http1.response(reply, mut head) == Complete && head.status == 200)
         assert(reply_field(reply, head, b"content-length") == string.as_bytes(length))
