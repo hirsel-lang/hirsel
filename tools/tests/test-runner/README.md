@@ -34,7 +34,7 @@ Nightly runs these:
 | `starvation` | `--sim-fail-on-starvation` keeps the verdict of a run that ran everything, also when it drops or cancels its children. |
 | `laws` | `--laws` reports the entry point and bounds of a property that changes its configuration, including one that takes `Tasks` and a corpus. |
 | `coverage_seeds` | `--coverage` folds a seeded sweep and counts passed and failed runs at each site. |
-| `coverage_laws` | `--laws` and `--coverage` each report the same rows alone and together, and coverage keeps the test's own output. |
+| `coverage_laws` | `--laws` and `--coverage` each report the same rows alone and together, coverage keeps the test's own output, and a loop of five million steps stays observed. |
 | `coverage_runs` | `--coverage-runs` keeps one row per run and changes no total. |
 | `coverage_targets` | `--coverage-targets` narrows the uncovered list to the given lines. |
 | `corpus` | A saved failure is replayed before a fresh search, a changed failure is told apart, and a stale case is retired. |

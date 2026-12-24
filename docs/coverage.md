@@ -233,17 +233,14 @@ hirsel test core --all --coverage --filter /prop/ \
 
 The report also lists the `std.sim` functions that these tests never enter.
 
-**The denominator.** The total is the sites of every in-scope body that the selected tests
-reach in the build. A function no selected test references is never lowered and has no
-sites. It is listed by name as **unreferenced**, from the checked product's item list, so it
-stays visible, and it counts in the function total, so that total is fixed by the selected
-sources and not by which tests ran. Sites are retained against section garbage collection and the LLVM global
-optimiser, so a function inlined everywhere, or deleted as dead, still counts in the total.
+**The denominator.** The total is the sites of every function in the package under test that has
+a body and no type parameters, whether or not a selected test calls it. A function nobody calls
+counts as not reached, and so do its arms. A generic function has sites only through the
+instances the selected tests use. One that no test instantiates has no sites and is not in the
+total.
 
-**Foreign code is unobserved.** A foreign function has no CoreIR body and no sites. A test
-that reaches foreign code still gets a profile of its Hirsel code. Unlike recording, coverage
-does not refuse a program that reaches foreign code
-([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
+**Foreign code is refused.** `--coverage` refuses a test whose program links foreign code or
+takes `Exec`, before it runs: `coverage requires tests without Exec or foreign code`.
 
 **Child processes are unobserved.** Code a test runs in another process has no profile, and
 its sites read as not reached. A tool that wants their coverage builds the launched
@@ -287,13 +284,13 @@ The profile records what was selected. `--coverage-out`, `--coverage-base`, `--c
 each imply `--coverage`.
 
 **The installed command** runs native images. A covered image sends each reached site to the
-runner on the test's captured output, framed apart from the program's own writes, which the
-row reports unchanged. The runner reads up to 64 MiB of it. A longer run is unobserved: its
-verdict stands and its row has `"coverage": null`. No site map or raw file is written, so
-`hirsel coverage merge` refuses `--map`, and profiles carry no shapes. A printed repro command
-keeps `--coverage`, because a simulation replay token names the build it ran. `--coverage` is
-refused with `--failed`, `--fail-each`, `--fixture` and `--link-only`, and for tests that take
-`Exec` or link foreign code.
+runner once, on the test's captured output, framed apart from the program's own writes,
+which the row reports unchanged. The runner reads up to 64 MiB of it. A longer run is
+unobserved: its verdict stands, its row has `"coverage": null`, and a passing row names the
+limit. No site map or raw file is written, so `hirsel coverage merge` refuses `--map`, and
+profiles carry no shapes. A printed repro command keeps `--coverage`, because a simulation
+replay token names the build it ran. `--coverage` is refused with `--failed`, `--fail-each`,
+`--fixture` and `--link-only`, and for tests that take `Exec` or link foreign code.
 
 **`--laws --coverage`** observes laws and coverage. Each test prints its law
 rows and its coverage row, and `--json` carries both. The two observations are separate.
@@ -789,8 +786,8 @@ Seed 0 and the seeds of an earlier night's reds are not in the campaign's profil
   since a mismatch would misattribute flags. A reorder that keeps every decision's arm count at
   its index is not detected. The carried decisions join the unit's object key only when
   coverage is on. Unit memos are off under coverage.
-- **Library coverage on release.** When the scope names `core` or `std`, the release std side
-  is empty and the program's own release build lowers every unit, so each unit gets records.
+- **Library coverage on release.** `core` and `std` have sites only when they are the package
+  under test ("Scope"). A program's own coverage build, on release too, gives them none.
 - **Test passes.** [PROG-4](spec/programs.md#prog-4-tests) requires a recorded profile
   for a coverage pass. The reporting session places its item-relative observations in
   the current sources.
