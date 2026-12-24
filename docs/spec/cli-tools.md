@@ -306,7 +306,7 @@ the checked IR and the processor mean, and lemmas about them. So a proof is seve
 | Its own parts | Beside the proof | 100 KB to 1 MB together |
 | The shared parts | `machine-proofs` in the [user cache](cli.md#portable-compilation-cache) | 12 MB, once for all proofs |
 
-```text
+```stdout
 hirsel machine proof v1
 shared 59318176 0b32177794b461e2d0ba421b1731b2c53a27fbe44593e6da6c43f45a841539b2
 shared 76040358 SHA256
