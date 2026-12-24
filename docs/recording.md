@@ -121,7 +121,6 @@ the manifest. An explicit value fails package checking.
 | `test --record PATH` or `test --replay` when a selected test can reach a native foreign module | 1 | `recording refuses foreign code: the test reaches PACKAGE@MAJOR/MODULE` in that test's row |
 | `test --all --expect-verdict VERDICT` | 2 | `--expect-verdict requires --replay` |
 | `test --all --tape FILE` | 2 | `--tape requires --replay` |
-| `test --all --debug` | 2 | `--debug requires bounded failure tapes for determined tests; the standalone entry supports only scoped recording` |
 | `tape capture GROUP --for DURATION` | 75 | `there is no recording runtime entry for capture` |
 
 On Linux x86-64, `hirsel test PACKAGE --all --replay` runs each selected
@@ -149,8 +148,7 @@ kind such as `Diverged(Op)`. An admission refusal cannot satisfy it.
 
 The standalone entry excludes grant-free tests, seeded argument passing
 and simulation. Its scoped launches use live providers or allow helper
-interleavings. It cannot provide [bounded failure tapes](spec/cli-tools.md#test-debugging)
-for determined runs.
+interleavings. It keeps no tape of a failed determined run.
 
 Use `hirsel test --all --laws` for [law observation](laws.md#observation)
 without a tape. Simulation replay takes a simulation token. It cannot consume
@@ -1065,7 +1063,7 @@ Recording stays explicit. The debugger adds no capture path of its own.
 | Source | Path |
 |---|---|
 | Local run | `hirsel run --record` on a recording-capable runtime. |
-| Test | `hirsel test --all --debug` keeps complete tapes of determined failures within the invocation's report budget. The paths remain valid until explicit `hirsel cache gc --test-reports` ([test debugging](spec/cli.md#test-debugging)). |
+| Test | `hirsel test PACKAGE --all --record PATH` records one selected scoped test. |
 | Serving | An operator records a serving start ([above](#recording-a-serving-place)). The tape leaves the host sealed with `hirsel tape export`. |
 
 ## Unit recordings
@@ -1961,10 +1959,9 @@ replays that recording and requires `Sealed`. A test fails on a failed assertion
 other than `Sealed`, or a truncated recording. `--expect-verdict VERDICT` makes a selected
 test pass only when its replay ends with that verdict.
 
-`--replay --tape TAPE` replays an existing tape of the selected test, such as one
-`hirsel test --all --debug` kept ([test debugging](spec/cli.md#test-debugging)), and records
+`--replay --tape TAPE` replays an existing tape of the selected test and records
 nothing. The row passes when the replay ends `Sealed`: the run reached the recorded
-outcome, so a kept failure that replays `Sealed` has reproduced. `--tape` requires `--replay`, and `--seed S` names the seed of
+outcome, so a recorded failure that replays `Sealed` has reproduced. `--tape` requires `--replay`, and `--seed S` names the seed of
 the run the tape recorded; otherwise `--replay` refuses `--sim` and `--seed`.
 
 A test that wants a fake clock, a scripted directory or a failing service does not use a

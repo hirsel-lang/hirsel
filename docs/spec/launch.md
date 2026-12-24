@@ -1500,14 +1500,14 @@ configuration.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [SERVER] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--link] [--no-reload] [--store DIR] [--fresh] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--settings FILE] [--set KEY=VALUE] [--driver-provider PATH] [--driver-approval DIGEST] [--json]` | Runs the loop. |
+| `hirsel dev [SERVER] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--link] [--no-reload] [--store DIR] [--fresh] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--driver-provider PATH] [--driver-approval DIGEST] [--json]` | Runs the loop. |
 | `hirsel dev wait [SERVER] [--json]` | Waits for the selected edit to settle. |
 | `hirsel status [SERVER] --context dev [--json]` | Reads the current session. |
 | `hirsel dev stop [SERVER]` | Stops the loop for the package. |
 
 `SERVER` is a package or workspace directory (defaulting to the current directory) or an
 explicit `.hirsel` App file ([APP-2](app.md#app-2-discovery-and-selection)).
-The loop also accepts `--set build.root_limit=BYTES` and the build options `--grant`, `--dir`,
+The loop also accepts the build options `--grant`, `--dir`,
 `--libraries`, `--runtime` and `--source-core`, and passes arguments after `--`
 to the place. When the selection includes a hosted Place
 (`app.host`), dev refuses `--grant` and `--dir` before starting the session. The Place declares
@@ -1519,20 +1519,16 @@ store's `--dir` first, followed by the user's `--dir` and `--grant`, and adds `C
 unless the user gives a `Net` grant. See [`build.root_limit`](../launch-settings.md#build-root-limit)
 for the dev profile's root allowance.
 
-For open class publication, `hirsel dev --settings FILE` reads `host_v1.DevSession`.
-The same `PlacesSettings` record goes directly in `host_v1.Host` for `hirsel host run`.
-Both accept `--set` with the qualified names in the [launch settings](../launch-settings.md).
-A repeated key, including a key supplied in both places, refuses the request.
+For open class publication, dev uses the defaults of the `host.places` settings.
+`hirsel host run` reads a `PlacesSettings` record from `host_v1.Host` and accepts `--set` with
+the qualified names in the [launch settings](../launch-settings.md). A repeated key, including
+a key supplied in both places, refuses the request.
 
 ```text
-host_v1.DevSession(host: DevHost(
-    places: Some(PlacesSettings(
-        image_bytes: Some(201326592),
-        publish: Some(PlacesPublishSettings(cpu_seconds: Some(90),
-            wall_ms: Some(180000), memory_bytes: Some(805306368))))),
-    registry: Some(DevRegistry(check: Some(DevCheck(
-        cpu_seconds: Some(15), wall_ms: Some(18000), memory_bytes: Some(402653184)))))
-))
+places: Some(PlacesSettings(
+    image_bytes: Some(201326592),
+    publish: Some(PlacesPublishSettings(cpu_seconds: Some(90),
+        wall_ms: Some(180000), memory_bytes: Some(805306368))))),
 ```
 
 The [image ceiling](../launch-settings.md#host-places-image-bytes) covers the assembled
@@ -1541,15 +1537,11 @@ law gate and Describe child within the remaining operator admission deadline. Th
 approval, tenant quotas and host envelope still apply. A plain `hirsel run` has no open
 publication stage.
 
-For an existing `Compiler` grant, dev forwards the three [check limits](../operator-settings.md#host-registry-check-cpu-seconds)
-to each designated member and each admitted Process child, including pinned children
-of a root without `Compiler`. Each start uses the current session’s settings, including
-when reopening an installed child. The child can report the effective values with
-`compiler.limits`. For example, `hirsel dev --set host.registry.check.wall_ms=18000`
-limits each worker to 18 seconds. `hirsel run` accepts the same assignments and reads
-`registry.Settings` with `--settings FILE`. Worker memory must fit the host along with
-every other worker, the result and diagnostic channels, and one input and reply.
-Program arguments cannot set grant limits.
+A `Compiler` grant in a dev session takes the default [check limits](../operator-settings.md#host-registry-check-cpu-seconds),
+as in every launch but [`hirsel launcher run`](#launcher-services), and the program can report
+them with `compiler.limits`. Worker memory must fit the host along with every other worker, the
+result and diagnostic channels, and one input and reply. Program arguments cannot set grant
+limits.
 
 **Interactive deadlines.** The worker can run for 45 seconds by default, while
 `hirsel call` and `hirsel mcp` wait up to 30 seconds by default. A caller can
@@ -1557,24 +1549,13 @@ time out while a worker is still running. Once a request may have been sent,
 the outcome is unknown. Check the result before repeating the operation.
 There is no automatic retry.
 
-For a long interactive call, give the caller 60 seconds. Configure worker limits
-separately on the service that already holds the `Compiler` grant. Neither setting
-grants access or extends the other deadline.
+For a long interactive call, give the caller 60 seconds. The worker's limits belong to the
+service that holds the `Compiler` grant. `hirsel launcher run IMAGE -- --hirsel-compiler-settings=FILE`
+sets them from a `registry.Settings` document. Neither setting grants access or extends the
+other deadline.
 
 ```sh
 hirsel call --url "$URL" --set cli.call_timeout_ms=60000 -- "$ENTRY"
-hirsel dev . --set host.registry.check.cpu_seconds=30 \
-  --set host.registry.check.wall_ms=45000 --set host.registry.check.memory_bytes=536870912
-```
-
-For the stricter controls, use a 10-second caller timeout and give each worker
-20 CPU seconds, 20 seconds of wall time and 512 MiB. The same worker flags
-apply to `hirsel run`.
-
-```sh
-hirsel call --url "$URL" --set cli.call_timeout_ms=10000 -- "$ENTRY"
-hirsel dev . --set host.registry.check.cpu_seconds=20 \
-  --set host.registry.check.wall_ms=20000 --set host.registry.check.memory_bytes=536870912
 ```
 
 | Option | Meaning | Default |

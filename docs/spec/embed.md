@@ -13,11 +13,12 @@ probes have a case and which are pending.
 ## EMB-1: Output kinds
 
 [CLI output kinds](cli.md#output-kinds) defines what `hirsel build` can emit and how
-it selects its output. `--emit staticlib` requests a static archive on a target that
-admits it. Commands that execute the built program require executable output.
+it selects its output. The command line in this version refuses `--emit staticlib` and
+`--emit module` for an ordinary build, so it builds no static library of an embedded Place yet.
+Commands that execute the built program require executable output.
 `hirsel sdk swift` builds its own static archives and refuses an explicit `--emit`.
 A [native compute library](sdk.md#native-compute-library) is a separate experimental
-product. It exports no [EMB-4](#emb-4-the-c-embed-abi) symbol and can be linked beside one Place archive.
+product, built with `--product compute --emit staticlib`. It exports no [EMB-4](#emb-4-the-c-embed-abi) symbol and can be linked beside one Place archive.
 Request validation checks the command and target before installation lookup, front work
 or output creation (EMB-8).
 

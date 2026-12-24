@@ -364,8 +364,6 @@ the lines below it repeat the test's stdout and give a `repro:` command that rer
 that test alone at its seed with the same settings. `--failed` reruns what failed last
 time and `--list` prints the selection without running it
 ([selection and scheduling](spec/cli-tools.md#test-selection-and-scheduling)).
-`hirsel test` refuses `--debug` because the standalone recording entry cannot keep
-bounded failure tapes for determined tests.
 Each row says `cached` or `executed`. See [test rounds and explanation](spec/cli.md#test-rounds-and-explanation)
 for pass lookup, forced execution and seed options. Use `-j N` to run tests in parallel.
 

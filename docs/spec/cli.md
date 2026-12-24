@@ -1414,9 +1414,6 @@ packs that a MAC under the user's store key vouches for. The key is
 `$HOME/.local/state/hirsel/store.key`, created on first use. A cache directory
 copied from elsewhere fails its MAC and is a miss.
 
-Kits supporting `--emit module` also cache native unit objects and the cleanup
-objects they require. A missing or invalid record is a miss.
-
 ### Build reports
 
 `hirsel build --report-phases` reports how long a native build spent in each phase, in
@@ -2197,11 +2194,6 @@ each of the two directories for this invocation only. Builds may run meanwhile: 
 missing pack is a miss, and the build that needs it stores it again. `gc` evicts nothing
 from a store whose `FORMAT` is missing, malformed or of another format, and exits 1. It
 does not collect fetched packages, which a lockfile may pin, or the test pass cache.
-`hirsel cache gc --test-reports [--test-cache DIR]` releases finished or
-abandoned debug reports in the selected test cache (the default compiler
-store if no directory is given). It reports the count and bytes removed and
-the count and bytes skipped because their invocations are active. It does
-not run the ordinary sweep and cannot be combined with `--max-bytes`.
 `hirsel cache clean` removes the sealed build packs, the test pass cache's records, every
 fetched package and every guest archive, and prints the bytes and files freed from each
 directory. It keeps each registry's verified state, the checkpoints the package store
@@ -2605,7 +2597,7 @@ sessions. A failed compile leaves the last activated edit serving.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [DIR\|FILE] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--settings FILE] [--set KEY=VALUE] [--driver-provider PATH] [--driver-approval DIGEST] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. Supply `--recipe TEMPLATE_KEY=HASH` for each selected pinned template, using the code store where `hirsel build --emit recipe` wrote it. Use `--prepare` to compile the selected Hubs and prepare all their approved pins, or `--prepare-class HUB_KEY/CLASS_PARAMETER` to prepare just one approved pin. Both exit without starting any App member. JSON success emits a `class-prepared` event for each pin with `member`, `class` and the exact `recipe` root. The final outcome is `ClassesPrepared` for the App or `ClassPrepared` for one class. A selected Hub's class lines start only within the developer's approval ([APP-6](app.md#app-6-local-execution-and-tools)). A line outside it is announced before anything starts, as a `class-approval` event with `--json` (its `digest` and each pending `member`, `class` and widened `field`) or as `class-approval` lines on stderr, and is approved at the terminal's verdict prompt or by `--approve-classes` with that digest; any other answer refuses with `APP-APPROVAL`. Each class child's start and end is a `child` event with `--json` (`phase` `started` with the directory its Store is kept in, or `ended` with its status; `key` is its PlaceKey, the label of its `<PlaceKey>.localhost` origin) or a `class child` line on stderr. `--fresh` discards the approval. |
+| `hirsel dev [DIR\|FILE] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--driver-provider PATH] [--driver-approval DIGEST] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. Supply `--recipe TEMPLATE_KEY=HASH` for each selected pinned template, using the code store where `hirsel build --emit recipe` wrote it. Use `--prepare` to compile the selected Hubs and prepare all their approved pins, or `--prepare-class HUB_KEY/CLASS_PARAMETER` to prepare just one approved pin. Both exit without starting any App member. JSON success emits a `class-prepared` event for each pin with `member`, `class` and the exact `recipe` root. The final outcome is `ClassesPrepared` for the App or `ClassPrepared` for one class. A selected Hub's class lines start only within the developer's approval ([APP-6](app.md#app-6-local-execution-and-tools)). A line outside it is announced before anything starts, as a `class-approval` event with `--json` (its `digest` and each pending `member`, `class` and widened `field`) or as `class-approval` lines on stderr, and is approved at the terminal's verdict prompt or by `--approve-classes` with that digest; any other answer refuses with `APP-APPROVAL`. Each class child's start and end is a `child` event with `--json` (`phase` `started` with the directory its Store is kept in, or `ended` with its status; `key` is its PlaceKey, the label of its `<PlaceKey>.localhost` origin) or a `class child` line on stderr. `--fresh` discards the approval. |
 | `hirsel inspect [DIR\|FILE] [--member NAME] --json` | Inspects the checked App plan (`Ship`, `Connect`, `Own`, `Release`), delivered files, inclusion reasons, bindings, effective rights, and unresolved checks without launching any program or running project setup ([APP-3](app.md#app-3-one-checker-four-independent-decisions)). |
 | `hirsel dev [DIR] --record` | Refuses the request before starting a session. The diagnostic reads “hirsel dev does not support --record”. [Recording refusals](../recording.md#recording-builds) |
 | `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` | Prints a signed local Place starter token. |
@@ -2659,9 +2651,8 @@ keeps the local Fleet state under `DIR/fleet` and takes exclusive ownership of `
 for the session. A Directory Store from an earlier toolchain is refused. A Place that
 can run both locally and under a Catalog uses `runner.group_store_target` to open
 the Store selected by its launch. The build
-options remain fixed for each session. Dev reads its timing settings from
-`--settings FILE` (a `host_v1.DevSession` document) and `--set host.dev.FIELD=MILLISECONDS`
-when the session starts.
+options remain fixed for each session. The session uses the defaults of the
+[`host.dev` settings](../launch-settings.md#host-dev-rescan).
 
 ## More commands
 

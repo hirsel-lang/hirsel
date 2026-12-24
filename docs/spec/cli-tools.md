@@ -357,7 +357,6 @@ tape needs `--key-file`. `MOMENT` is `UNIT@N+K`.
 | `hirsel debug diff TAPE (--candidate DIR|BUNDLE | TAPE-B) [--json]`<!-- doc-ref: planned --> | Replays the tape on a candidate revision beside the recorded one, or aligns two tapes frame by frame. Prints the first moment either run enters changed code and the diverging frame of each. The kind and position agree with `hirsel tape replay --candidate`. `--candidate IMAGE` is refused and names that command. |
 | `hirsel debug note TAPE MOMENT TEXT`<!-- doc-ref: planned --> | Appends the moment and one line of text to the tape's notes file. |
 | `hirsel debug anchors TAPE [--unit NAME] [--out DIR]`<!-- doc-ref: planned --> | Replays the unit on a capture build and writes its [anchors](../recording.md#native-fast-forward) to `DIR`. |
-| `hirsel test --all --debug` | Refuses failure tapes ([test debugging](#test-debugging)). |
 
 `QUESTION` is also one of:
 
@@ -920,49 +919,8 @@ to read the JSON envelope on stdout as usual.
 
 ### Test debugging
 
-The standalone entry cannot record determined tests within a report budget.
-It rejects `--debug` before launch. `--debug-report-bytes` requires `--debug`.
-Use the [repro line](#test-failures) to repeat a failure.
-
-On a recording-capable runtime, `hirsel test --all --debug` records each
-determined run. Each invocation owns one report, shared across its workspace members.
-Only a failed run with a complete, validated tape can publish a file at
-`TEST_CACHE/test-reports/REPORT/ROW.tape`. The absolute path names an owner-private
-report with a random 128-bit ID and the row's ordinal. The row identifies the member,
-engine and seed. Publication is durable and never replaces an existing path.
-Passes, cache hits, later invocations and ordinary cache collection do not release a
-reported tape. Release finished reports explicitly with
-`hirsel cache gc --test-reports [--test-cache DIR]`.
-
-`--debug-report-bytes N` accepts a decimal `u64` only with `--debug`. It defaults to
-128 MiB. Zero runs the tests without retaining tapes. Each in-progress recording
-stops recording, not executing the test, if it would exceed the cap. Finished tapes
-share the invocation's cap and are retained in report order. This is not a limit on
-the total size of reports from multiple invocations.
-
-Each kept local tape adds these lines under the failure row's `repro:` line:
-
-- `  replay: LINE` is the repro line without `--debug` and with `--replay --tape TAPE`
-  added. It builds the test's replay build and runs it on the kept tape instead of
-  recording a new one. The row passes when the replay ends `Sealed`, which means the
-  run reached the recorded outcome, the failure included. Any other verdict fails the
-  row with its `replay: VERDICT` line.
-- `  debug: hirsel debug TAPE` opens the tape in the debugger<!-- doc-ref: planned -->.
-- `  release reports: LINE` names the explicit collection command for this cache.
-
-Under `--json` the failing row has `tape`, the kept tape's path, `replay`, the
-replay line, and `tape_release`, the release command. A remote result instead
-links to the client's verified copy, not the worker's spool, and does not offer
-local replay as a substitute for the target's recipe. Client retention is capped
-independently of the target's transport ceiling; transport failures use
-`tape_unavailable`. A failing run whose tape
-was not kept has `tape: null` and `tape_unrecorded`, the reason, and the terminal prints
-`  no tape: REASON`. A run that is not determined, for example one whose entry is
-granted a live provider, records no tape, and its reason is `not determined: ` followed
-by the [eligibility](#test-rounds-and-explanation) reason `--explain` prints. A timed-out
-or truncated run also keeps no tape. The repro line keeps `--debug`, and `--failed` reruns
-with it when it is given again. `--debug` refuses `--replay`, `--property-corpus` and
-`--link-only`. Without `--debug`, `hirsel test` writes no tape.
+`hirsel test` keeps no tape of a failed test. Use the [repro line](#test-failures) to repeat a
+failure. A scoped test can be [recorded and replayed](../recording.md) with `--record` or `--replay`.
 
 The package's [refusal cases](programs.md#refusal-cases) run before its tests.
 A run without `--filter`, `--exact` or `--group` checks every case, in every round. With
@@ -1074,8 +1032,7 @@ The GitHub job is `.github/workflows/hirsel-publish.yml` with `id-token: write`,
 only `workflow_dispatch` on `refs/heads/main`. The deployment environment must independently
 restrict deployments to that branch. Other profiles trigger on tag pushes.
 The Forgejo job is `.forgejo/workflows/hirsel-publish.yml`. The SourceHut job is `.build.yml`. The
-GitLab job declares `id_tokens` with `HIRSEL_ID_TOKEN` and audience equal to the origin, and
-`timeout: 15m`; it is written as `.gitlab-ci.yml` when that file is absent, and otherwise
+GitLab job has `timeout: 15m`; it is written as `.gitlab-ci.yml` when that file is absent, and otherwise
 the command refuses with `usage` and carries the job text in the refusal. For a forge without
 an OIDC issuer, the command makes a new Ed25519 key, grants it a publisher role, writes its
 private key to a mode 0600 file, and reports the path for the CI secret read through
@@ -1133,8 +1090,7 @@ The client discovers signers in this order and reports the one it chose:
 1. Explicit: `--key PATH`, a Hirsel key-store PKCS#8 file or an OpenSSH private key file, or
    `--agent-key FINGERPRINT`, an ssh-agent key, or `publish --ci`, the running GitHub
    Actions job. An explicit signer is the only candidate.
-2. Environment: `HIRSEL_OWNER_KEY` and `HIRSEL_SIGNING_KEY`, each a path or PEM text; a GitLab
-   job's fixed-audience token in `HIRSEL_ID_TOKEN`.
+2. Environment: `HIRSEL_OWNER_KEY` and `HIRSEL_SIGNING_KEY`, each a path or PEM text.
 3. Local: the Hirsel key store `$XDG_DATA_HOME/hirsel/keys/`, then the ssh-agent's
    Ed25519-family keys, then `~/.ssh/id_ed25519`.
 
