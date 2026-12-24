@@ -1,18 +1,65 @@
 // The holder and list roots live in MANIFEST. Only page-to-page ownership is
 // stored here, so per-open pin serials can be assigned in manifest order.
+pkg type CheckpointRow {
+    location: FrameLocation,
+    parents: List[u64]
+}
+
+// Every page edge as (child, parent), in that order.
+pkg type ParentEdges {
+    edges: List[(u64, u64)],
+    at: u64
+}
+
+pkg fn parent_edges(known: PageLocations) -> Result[ParentEdges, store.Error] {
+    let mut count = 0u64
+    let mut sizes = std.omap.range(known.families.values, Unbounded, Unbounded)
+    while let Some((_, members)) = std.omap.next(mut sizes) forever {
+        for page in members {
+            count += list.len(family_member(known, page).outgoing)
+        }
+    }
+    let mut edges: List[(u64, u64)] = list.new()
+    types.capacity(list.try_reserve(mut edges, count))?
+    let mut families = std.omap.range(known.families.values, Unbounded, Unbounded)
+    while let Some((_, members)) = std.omap.next(mut families) forever {
+        for page in members {
+            for child in family_member(known, page).outgoing {
+                list.push(mut edges, (child, page))
+            }
+        }
+    }
+    Ok(sorted_parents(take edges))
+}
+
+fn sorted_parents(take edges: List[(u64, u64)]) -> ParentEdges {
+    let mut sorted = take edges
+    list.sort_ordered(mut sorted)
+    ParentEdges(edges: take sorted, at: 0)
+}
+
+// Appends the parents of `stamp`. The caller asks in increasing order.
+fn next_parents(mut from: ParentEdges, stamp: u64, mut parents: List[u64]) {
+    while from.at < list.len(from.edges) limit list.len(from.edges) {
+        let (child, parent) = from.edges[from.at]
+        if child > stamp {
+            return
+        }
+        if child == stamp {
+            list.push(mut parents, parent)
+        }
+        from.at += 1
+    }
+}
+
 pkg fn append_checkpoint_links(
     mut wire: Bytes,
     stamp: u64,
     location: FrameLocation,
+    parents: List[u64],
 ) -> Result[page_layout.CheckpointExtent, store.Error] {
     let children = list.len(location.outgoing)
-    let mut parents = 0u64
-    for source in location.incoming {
-        if let PageSource(_) = source {
-            parents += 1
-        }
-    }
-    let edges = int.saturating_add(children, parents)
+    let edges = int.saturating_add(children, list.len(parents))
     if edges > (4294967295u64 - 18) / 8 {
         return Error(Limit(Ids))
     }
@@ -26,16 +73,14 @@ pkg fn append_checkpoint_links(
     }
     list.put_word_le(mut wire, wire_image)
     let child_count: u32 = int.narrow(children)
-    let parent_count: u32 = int.narrow(parents)
+    let parent_count: u32 = int.narrow(list.len(parents))
     list.put_word_le(mut wire, child_count)
     list.put_word_le(mut wire, parent_count)
     for child in location.outgoing {
         list.put_word_le(mut wire, child)
     }
-    for source in location.incoming {
-        if let PageSource(parent) = source {
-            list.put_word_le(mut wire, parent)
-        }
+    for parent in parents {
+        list.put_word_le(mut wire, parent)
     }
     Ok(finish_checkpoint_node(wire, at))
 }
@@ -45,7 +90,7 @@ fn checkpoint_location(
     path: String,
     record: CheckpointRecord,
     end: u64,
-) -> Result[FrameLocation, store.Error] waits {
+) -> Result[CheckpointRow, store.Error] waits {
     let links = record.links
     let at = links.offset
     let width: u64 = int.widen(links.width)
@@ -61,14 +106,14 @@ fn checkpoint_location(
     let children: u32 = list.word_le(wire, 10)
     let parents: u32 = list.word_le(wire, 14)
     let count: u64 = int.widen(children)
-    let incoming_count: u64 = int.widen(parents)
-    if stamp != record.frame.place.stamp || width != 18 + 8 * (count + incoming_count) {
+    let owners: u64 = int.widen(parents)
+    if stamp != record.frame.place.stamp || width != 18 + 8 * (count + owners) {
         return Error(format.disk_fault(path, at, Malformed))
     }
     let mut outgoing: List[u64] = list.new()
-    let mut incoming: List[IncomingEdge] = list.new()
+    let mut named: List[u64] = list.new()
     types.capacity(list.try_reserve(mut outgoing, count))?
-    types.capacity(list.try_reserve(mut incoming, incoming_count))?
+    types.capacity(list.try_reserve(mut named, owners))?
     for i in 0 .. count {
         let child: u64 = list.word_le(wire, 18 + 8 * i)
         if child == 0 || child == stamp {
@@ -76,21 +121,24 @@ fn checkpoint_location(
         }
         list.push(mut outgoing, child)
     }
-    for i in 0 .. incoming_count {
+    for i in 0 .. owners {
         let parent: u64 = list.word_le(wire, 18 + 8 * (count + i))
         if parent == 0 || parent == stamp {
             return Error(format.disk_fault(path, at, Order))
         }
-        list.push(mut incoming, PageSource(parent))
+        list.push(mut named, parent)
     }
-    Ok(FrameLocation(
+    let location = FrameLocation(
         wire_digest: Some(record.frame.digest),
         place: record.frame.place,
         class: record.frame.class,
         image,
         outgoing: take outgoing,
-        incoming: take incoming,
-    ))
+        family: 0,
+        parent: 0,
+        sources: list.new(),
+    )
+    Ok(CheckpointRow(location: take location, parents: take named))
 }
 
 fn checkpoint_locations_under(
@@ -118,7 +166,18 @@ fn checkpoint_locations_under(
         let upper: u64 = list.word_le(node.raw, at)
         if node.level == 0 {
             let record = checkpoint_record(node.raw, at)
-            let mut row = checkpoint_location(mut file, path, record, extent.offset)?
+            let CheckpointRow(
+                location: take loaded,
+                parents: take parents,
+            ) = checkpoint_location(mut file, path, record, extent.offset)?
+            let mut row = take loaded
+            for parent in parents {
+                add_owner(mut row, FamilySource(parent))
+            }
+            if !list.is_empty(row.outgoing) {
+                row.family = upper
+                join_family(mut known, upper, upper)?
+            }
             let place = row.place
             let Some(pack) = disk_index_get(known.packs, place.pack) else {
                 return Error(format.disk_fault(path, extent.offset, Dangling(upper)))

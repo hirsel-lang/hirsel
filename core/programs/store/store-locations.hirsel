@@ -1,6 +1,12 @@
 // AP16. Records refer to frames and holders by stamp or durable identity.
 // They hold no Arc share of a page or blob.
-pkg type IncomingEdge: key = PageSource(u64) | HolderSource(u8, u64, u8) | ListSource(u8)
+pkg type IncomingEdge: key = FamilySource(u64) | HolderSource(u8, u64, u8) | ListSource(u8)
+
+// The copies of one page share most of their edges. A page joins a family only
+// with fewer members than this, which bounds the search for one that holds a
+// frame. A page picks its family before its descendants join, so a family can
+// pass this by one for each ancestor of the page that fills it.
+pkg const FAMILY_MEMBERS: u64 = 8
 
 pkg type FrameLocation: shareable + send {
     wire_digest: Option[Inline[u8, 32]],
@@ -10,16 +16,24 @@ pkg type FrameLocation: shareable + send {
     // body length, place.len - 8, so this is 0 for class 1.
     image: u16,
     outgoing: List[u64],
-    incoming: List[IncomingEdge]
+    // The family this page belongs to, 0 for a frame without edges.
+    family: u64,
+    // The first family that owns this frame, 0 for none. `sources` has the
+    // other families and the holders and lists.
+    parent: u64,
+    sources: List[IncomingEdge]
 }
 
 // images is the sum of every record's frame charge: the resident report's
 // page images and blob bodies, each once by stamp (AP15). A record is
-// charged when it is added and refunded when its last incoming edge goes.
+// charged when it is added and refunded when its last source goes.
+// families has each family's live members, oldest first. A frame names a
+// family exactly while one of its members has the frame in `outgoing`.
 pkg type PageLocations: send {
     pending: Option[Arc[PageManifest]],
     checkpoint: Option[page_layout.CheckpointRoot],
     frames: DiskIndex[u64, FrameLocation],
+    families: DiskIndex[u64, List[u64]],
     packs: DiskIndex[u64, pages.PagePack],
     members: DiskIndex[(u64, u64), ()],
     images: u64
@@ -30,6 +44,7 @@ pkg fn new_page_locations() -> PageLocations {
         pending: None,
         checkpoint: None,
         frames: disk_index(),
+        families: disk_index(),
         packs: disk_index(),
         members: disk_index(),
         images: 0,
@@ -41,6 +56,7 @@ pkg fn share_page_locations(known: PageLocations) -> PageLocations {
         pending: clone(known.pending),
         checkpoint: known.checkpoint,
         frames: disk_index_share(known.frames),
+        families: disk_index_share(known.families),
         packs: disk_index_share(known.packs),
         members: disk_index_share(known.members),
         images: known.images,
@@ -66,20 +82,26 @@ pkg fn resident_location_charge(known: PageLocations) -> u64 {
 }
 
 pkg fn location_storage_charge(known: PageLocations) -> u64 {
-    let records = std.omap.storage_charge(known.frames.values, 8, 120)
+    let records = std.omap.storage_charge(known.frames.values, 8, bytes[FrameLocation])
+    let families = std.omap.storage_charge(known.families.values, 8, bytes[List[u64]])
     let packs = std.omap.storage_charge(known.packs.values, 8, 29)
     let members = std.omap.storage_charge(known.members.values, 16, 0)
     int.saturating_add(
-        int.saturating_add(records, packs),
-        int.saturating_add(members, known.frames.payload),
+        int.saturating_add(
+            int.saturating_add(records, packs),
+            int.saturating_add(members, families),
+        ),
+        int.saturating_add(known.frames.payload, known.families.payload),
     )
 }
 
 pkg fn frame_edge_charge(record: FrameLocation) -> u64 {
     let outgoing = 8 * list.capacity(record.outgoing)
-    // IncomingEdge's largest payload has u8, u64, u8 and a tag.
-    let incoming = format.round8(18 * list.capacity(record.incoming))
-    int.saturating_add(outgoing, incoming)
+    int.saturating_add(outgoing, bytes[IncomingEdge] * list.capacity(record.sources))
+}
+
+fn family_charge(members: List[u64]) -> u64 {
+    8 * list.capacity(members)
 }
 
 pkg fn pack_edge_charge(_pack: pages.PagePack) -> u64 {
@@ -136,6 +158,151 @@ pkg fn published_page_roots(known: PageLocations, roots: pages.PageRoots) -> pag
     )
 }
 
+fn owned_by(row: FrameLocation, source: IncomingEdge) -> bool {
+    if let FamilySource(family) = source && row.parent == family {
+        return true
+    }
+    list.contains(row.sources, source)
+}
+
+fn add_owner(mut row: FrameLocation, source: IncomingEdge) {
+    if let FamilySource(family) = source {
+        if owned_by(row, source) {
+            return
+        }
+        if row.parent == 0 {
+            row.parent = family
+            return
+        }
+    }
+    list.push(mut row.sources, source)
+}
+
+fn drop_owner(mut row: FrameLocation, source: IncomingEdge) {
+    if let FamilySource(family) = source && row.parent == family {
+        row.parent = 0
+        return
+    }
+    for slot in 0 .. list.len(row.sources) {
+        if row.sources[slot] == source {
+            let _ = list.swap_remove(mut row.sources, slot)
+            return
+        }
+    }
+    fail("store: missing incoming edge")
+}
+
+pkg fn owning_families(row: FrameLocation) -> List[u64] {
+    let mut families: List[u64] = list.new()
+    if row.parent != 0 {
+        list.push(mut families, row.parent)
+    }
+    for source in row.sources {
+        if let FamilySource(family) = source {
+            list.push(mut families, family)
+        }
+    }
+    take families
+}
+
+fn join_family(mut known: PageLocations, family: u64, page: u64) -> Result[(), store.Error] {
+    let count = match disk_index_get(known.families, family) {
+        Some(held) => list.len(held),
+        None => 0,
+    }
+    // Spare capacity would be charged here and lost when the allocation phase
+    // copies its result out.
+    let mut members: List[u64] = list.with_capacity(count + 1)
+    if let Some(held) = disk_index_get(known.families, family) {
+        list.append(mut members, held)
+    }
+    list.push(mut members, page)
+    types.capacity(disk_index_put(mut known.families, family, take members, family_charge))
+}
+
+// Copies of a page keep their edges in key order, so each search starts where
+// the last one ended.
+fn find_edge(edges: List[u64], child: u64, mut at: u64) -> bool {
+    let start = order.min(at, list.len(edges))
+    for slot in start .. list.len(edges) {
+        if edges[slot] == child {
+            at = slot + 1
+            return true
+        }
+    }
+    for slot in 0 .. start {
+        if edges[slot] == child {
+            at = slot + 1
+            return true
+        }
+    }
+    false
+}
+
+// `edges` are those of the member that held the last frame found.
+type FamilyEdges {
+    members: List[u64],
+    edges: List[u64],
+    at: u64
+}
+
+fn family_edges(take members: List[u64]) -> FamilyEdges {
+    FamilyEdges(members: take members, edges: list.new(), at: 0)
+}
+
+fn family_holds(known: PageLocations, mut family: FamilyEdges, child: u64) -> bool {
+    if find_edge(family.edges, child, mut family.at) {
+        return true
+    }
+    for back in 1 ..= list.len(family.members) {
+        let row = family_member(known, family.members[list.len(family.members) - back])
+        let mut at = 0u64
+        if find_edge(row.outgoing, child, mut at) {
+            family.edges = clone(row.outgoing)
+            family.at = at
+            return true
+        }
+    }
+    false
+}
+
+fn family_member(known: PageLocations, page: u64) -> View[FrameLocation] in known {
+    let Some(row) = disk_index_get(known.frames, page) else {
+        fail("store: missing family member")
+    }
+    row
+}
+
+// The family of the newest page that has one of these edges, if it has room.
+// A frame the family already holds needs no visit when a copy joins.
+fn copied_family(known: PageLocations, outgoing: List[u64]) -> Option[u64] {
+    for child in outgoing {
+        let Some(row) = disk_index_get(known.frames, child) else {
+            continue
+        }
+        let families = owning_families(row)
+        if list.is_empty(families) {
+            continue
+        }
+        let mut found: Option[u64] = None
+        let mut newest = 0u64
+        for family in families {
+            let members = option.unwrap(disk_index_get(known.families, family))
+            if list.len(members) >= FAMILY_MEMBERS {
+                continue
+            }
+            for page in members {
+                if page > newest && list.contains(family_member(known, page).outgoing, child) {
+                    newest = page
+                    found = Some(family)
+                }
+            }
+        }
+        return found
+    }
+    None
+}
+
 pkg fn add_page_source(
     mut known: PageLocations,
     stamp: u64,
@@ -148,7 +315,7 @@ pkg fn add_page_source(
             stamp,
             frame_edge_charge,
             fn(mut location: FrameLocation) {
-                list.push(mut location.incoming, source)
+                add_owner(mut location, source)
             },
         ))?
         if changed == None {
@@ -167,9 +334,9 @@ pkg fn add_location(
 ) -> Result[(), store.Error] {
     // Its children already have records. The caller walks in postorder.
     for child in outgoing {
-        add_page_source(mut known, child, PageSource(ptr.stamp))?
+        add_page_source(mut known, child, FamilySource(ptr.stamp))?
     }
-    insert_location(mut known, ptr, class, image, take outgoing, None)
+    insert_location(mut known, ptr, class, image, take outgoing, ptr.stamp, None)
 }
 
 fn insert_location(
@@ -178,24 +345,34 @@ fn insert_location(
     class: u8,
     image: u16,
     take outgoing: List[u64],
+    family: u64,
     source: Option[IncomingEdge],
 ) -> Result[(), store.Error] {
-    let mut incoming: List[IncomingEdge] = list.new()
-    if let Some(edge) = source {
-        list.push(mut incoming, edge)
-    }
-    let item = FrameLocation(
+    let joins = !list.is_empty(outgoing)
+    let mut item = FrameLocation(
         wire_digest: None,
         place: ptr,
         class: class,
         image: image,
         outgoing: take outgoing,
-        incoming: take incoming,
+        family: if joins {
+            family
+        } else {
+            0
+        },
+        parent: 0,
+        sources: list.new(),
     )
+    if let Some(edge) = source {
+        add_owner(mut item, edge)
+    }
     let charge = frame_charge(item)
     types.capacity(disk_index_put(mut known.frames, ptr.stamp, take item, frame_edge_charge))?
     if ptr.pack != 0 {
         types.capacity(disk_index_put(mut known.members, (ptr.pack, ptr.stamp), (), member_charge))?
+    }
+    if joins {
+        join_family(mut known, family, ptr.stamp)?
     }
     known.images = int.saturating_add(known.images, charge)
     Ok(())
@@ -290,22 +467,31 @@ pkg fn add_manifest_sources(
     Ok(())
 }
 
-// Frames that lost their last incoming edge. Their rows stay in the indexes
+// Frames that lost their last source and families that lost their last member. Their rows stay in the indexes
 // until every edge of the change has settled, so one ordered sweep copies each
 // index node once.
 type DeadFrames {
     stamps: List[u64],
+    families: List[u64],
     members: List[(u64, u64)],
     wire: Map[u64, u64]
 }
 
 fn no_dead_frames() -> DeadFrames {
-    DeadFrames(stamps: list.new(), members: list.new(), wire: map.new())
+    DeadFrames(stamps: list.new(), families: list.new(), members: list.new(), wire: map.new())
 }
 
 fn drop_dead_frames(mut known: PageLocations, mut dead: DeadFrames) -> Result[(), store.Error] {
     list.sort_ordered(mut dead.stamps)
+    list.sort_ordered(mut dead.families)
     list.sort_ordered(mut dead.members)
+    known
+        .families
+        .values = std.omap.remove_sorted(
+        mut known.families.ids,
+        known.families.values,
+        dead.families,
+    )
     known
         .frames
         .values = std.omap.remove_sorted(mut known.frames.ids, known.frames.values, dead.stamps)
@@ -328,8 +514,8 @@ fn drop_dead_frames(mut known: PageLocations, mut dead: DeadFrames) -> Result[()
     Ok(())
 }
 
-// All new incoming edges are installed before this cascade. Only the
-// last edge queues a stamp, so no later edge can name a queued record.
+// All new sources are installed before this cascade. Only the last source
+// queues a stamp, so no later one can name a queued record.
 pkg fn remove_page_source(
     mut known: PageLocations,
     stamp: u64,
@@ -353,27 +539,33 @@ fn unlink_source(
         let Some(row) = disk_index_get(known.frames, stamp) else {
             fail("store: missing incoming edge")
         }
-        if list.len(row.incoming) == 1 {
-            assert(row.incoming[0u64] == source)
-            Some((row.place, frame_charge(row), frame_edge_charge(row), clone(row.outgoing)))
+        let sources = list.len(row.sources)
+            + if row.parent == 0 {
+                0u64
+            } else {
+                1u64
+            }
+        if sources == 1 {
+            assert(owned_by(row, source))
+            Some((
+                row.place,
+                frame_charge(row),
+                frame_edge_charge(row),
+                row.family,
+                clone(row.outgoing),
+            ))
         } else {
             None
         }
     }
-    let Some((place, image, edges, take children)) = take dead else {
+    let Some((place, image, edges, family, take children)) = take dead else {
         let _ = types
             .capacity(disk_index_update(
             mut known.frames,
             stamp,
             frame_edge_charge,
             fn(mut location: FrameLocation) {
-                for slot in 0 .. list.len(location.incoming) {
-                    if location.incoming[slot] == source {
-                        let _ = list.swap_remove(mut location.incoming, slot)
-                        return
-                    }
-                }
-                fail("store: missing incoming edge")
+                drop_owner(mut location, source)
             },
         ))?
         return Ok(())
@@ -387,29 +579,71 @@ fn unlink_source(
         let gone = map.get_or(batch.wire, place.pack, 0)
         map.insert(mut batch.wire, place.pack, gone + wire)
     }
-    for child in children {
-        unlink_source(mut known, child, PageSource(stamp), mut batch)?
+    if family == 0 {
+        return Ok(())
+    }
+    let mut others = family_edges(leave_family(mut known, family, stamp, mut batch)?)
+    for slot in 0 .. list.len(children) {
+        let child = children[slot]
+        if !family_holds(known, mut others, child)
+            && !list.contains(list.slice(children, 0, slot), child) {
+            unlink_source(mut known, child, FamilySource(family), mut batch)?
+        }
     }
     Ok(())
+}
+
+fn leave_family(
+    mut known: PageLocations,
+    family: u64,
+    page: u64,
+    mut batch: DeadFrames,
+) -> Result[List[u64], store.Error] {
+    let mut others: List[u64] = list.new()
+    for member in option.unwrap(disk_index_get(known.families, family)) {
+        if member != page {
+            list.push(mut others, member)
+        }
+    }
+    if list.is_empty(others) {
+        list.push(mut batch.families, family)
+    }
+    types.capacity(disk_index_put(mut known.families, family, clone(others), family_charge))?
+    Ok(take others)
 }
 
 pkg fn relocation_ancestors(known: PageLocations, bodies: List[u64]) -> Map[u64, ()] {
     let mut marked: Map[u64, ()] = map.new()
     let mut pending: List[u64] = clone(bodies)
-    while let Some(stamp) = list.pop(mut pending) forever {
-        if map.contains(marked, stamp) {
-            continue
+    while !list.is_empty(pending) forever {
+        let mut families: Map[u64, ()] = map.new()
+        for stamp in pending {
+            if map.contains(marked, stamp) {
+                continue
+            }
+            let Some(location) = disk_index_get(known.frames, stamp) else {
+                fail("store: missing relocation frame")
+            }
+            if location.place.pack == 0 {
+                continue
+            }
+            map.insert(mut marked, stamp, ())
+            for family in owning_families(location) {
+                map.insert(mut families, family, ())
+            }
         }
-        let Some(location) = disk_index_get(known.frames, stamp) else {
-            fail("store: missing relocation frame")
-        }
-        if location.place.pack == 0 {
-            continue
-        }
-        map.insert(mut marked, stamp, ())
-        for source in location.incoming {
-            if let PageSource(parent) = source {
-                list.push(mut pending, parent)
+        list.clear(mut pending)
+        for (family, _) in families {
+            for page in option.unwrap(disk_index_get(known.families, family)) {
+                if map.contains(marked, page) {
+                    continue
+                }
+                for child in family_member(known, page).outgoing {
+                    if map.contains(marked, child) {
+                        list.push(mut pending, page)
+                        break
+                    }
+                }
             }
         }
     }
@@ -442,6 +676,7 @@ pkg fn record_fresh_tree(
         return add_page_source(mut known, stamp, source)
     }
     let mut outgoing: List[u64] = list.new()
+    let mut slots: List[u64] = list.new()
     let scanned = if may_own_edges(root) {
         page_layout.count(image)
     } else {
@@ -451,48 +686,66 @@ pkg fn record_fresh_tree(
         match page_layout.owning_edge(image, slot) {
             Some(PageEdge(child)) => {
                 if child.stamp != 0 && page_layout.tiered_root_at(image, slot) == None {
-                    if map_has_location(known, child.stamp) {
-                        add_page_source(mut known, child.stamp, PageSource(stamp))?
-                    } else {
-                        let Some(descendant) = page_layout.child(root, slot) else {
-                            return Error(format.disk_fault("MANIFEST", 72, Dangling(child.stamp)))
-                        }
-                        record_fresh_tree(mut known, descendant, class, PageSource(stamp))?
-                    }
                     list.push(mut outgoing, child.stamp)
+                    list.push(mut slots, slot)
                 }
             },
             Some(BlobEdge(reference)) => {
-                if !map_has_location(known, reference.stamp) {
-                    // An unwritten blob's place carries its frame length, so
-                    // its charge is known before the layout locates it.
-                    let mut place = page_layout.unlocated_frame(reference.stamp)
-                    place.logical = int.truncate(8 + reference.len)
-                    place.wire = int.truncate(8 + reference.wire)
-                    let direct = match disk_index_get(known.packs, reference.pack) {
-                        Some(pack) => pack.class == 4,
-                        None => false,
-                    }
-                    insert_location(
-                        mut known,
-                        if direct {
-                            page_layout.blob_frame(reference)
-                        } else {
-                            place
-                        },
-                        if direct {
-                            4
-                        } else {
-                            1
-                        },
-                        0,
-                        list.new(),
-                        Some(PageSource(stamp)),
-                    )?
-                } else {
-                    add_page_source(mut known, reference.stamp, PageSource(stamp))?
-                }
                 list.push(mut outgoing, reference.stamp)
+                list.push(mut slots, slot)
+            },
+            None => (),
+        }
+    }
+    let (family, take copies) = match copied_family(known, outgoing) {
+        Some(found) => (found, clone(option.unwrap(disk_index_get(known.families, found)))),
+        None => (stamp, list.new())
+    }
+    let mut held = family_edges(take copies)
+    let owner = FamilySource(family)
+    for i in 0 .. list.len(outgoing) {
+        if family_holds(known, mut held, outgoing[i]) {
+            continue
+        }
+        if map_has_location(known, outgoing[i]) {
+            add_page_source(mut known, outgoing[i], owner)?
+            continue
+        }
+        let slot = slots[i]
+        match page_layout.owning_edge(image, slot) {
+            Some(PageEdge(child)) => {
+                let Some(descendant) = page_layout.child(root, slot) else {
+                    return Error(format.disk_fault("MANIFEST", 72, Dangling(child.stamp)))
+                }
+                record_fresh_tree(mut known, descendant, class, owner)?
+            },
+            Some(BlobEdge(reference)) => {
+                // An unwritten blob's place carries its frame length, so
+                // its charge is known before the layout locates it.
+                let mut place = page_layout.unlocated_frame(reference.stamp)
+                place.logical = int.truncate(8 + reference.len)
+                place.wire = int.truncate(8 + reference.wire)
+                let direct = match disk_index_get(known.packs, reference.pack) {
+                    Some(pack) => pack.class == 4,
+                    None => false,
+                }
+                insert_location(
+                    mut known,
+                    if direct {
+                        page_layout.blob_frame(reference)
+                    } else {
+                        place
+                    },
+                    if direct {
+                        4
+                    } else {
+                        1
+                    },
+                    0,
+                    list.new(),
+                    0,
+                    Some(owner),
+                )?
             },
             None => (),
         }
@@ -503,6 +756,7 @@ pkg fn record_fresh_tree(
         class,
         image_width(image),
         take outgoing,
+        family,
         Some(source),
     )
 }

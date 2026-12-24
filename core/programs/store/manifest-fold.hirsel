@@ -117,7 +117,7 @@ fn fold_record(mut reader: FoldReader, stamp: u64) -> Result[CheckpointRecord, s
     }
 }
 
-fn fold_lookup(mut reader: FoldReader, stamp: u64) -> Result[FrameLocation, store.Error] waits {
+fn fold_lookup(mut reader: FoldReader, stamp: u64) -> Result[CheckpointRow, store.Error] waits {
     let record = fold_record(mut reader, stamp)?
     checkpoint_location(mut reader.file, reader.path, record, reader.end)
 }
@@ -131,13 +131,13 @@ fn fold_old_edge(
     if stamp == 0 || map_has_location(known, stamp) {
         return Ok(())
     }
-    let mut row = fold_lookup(mut reader, stamp)?
+    let CheckpointRow(location: take found, ..) = fold_lookup(mut reader, stamp)?
+    let mut row = take found
     if (blob && row.class != 1 && row.class != 4) || (!blob && row.class != 0) {
         return Error(format.disk_fault(reader.path, reader.end, Malformed))
     }
     // record_fresh_tree appends the new parents. The ordered merge brings
     // forward surviving old parents, including those beneath a pinned root.
-    row.incoming = list.new()
     row.outgoing = list.new()
     types.capacity(disk_index_put(mut known.frames, stamp, take row, frame_edge_charge))?
     Ok(())
@@ -212,12 +212,10 @@ fn fold_live(
     }
     let row = fold_lookup(mut reader, stamp)?
     let mut live = false
-    for edge in row.incoming {
-        if let PageSource(parent) = edge {
-            if fold_live(mut reader, known, parent, depth + 1)? {
-                live = true
-                break
-            }
+    for parent in row.parents {
+        if fold_live(mut reader, known, parent, depth + 1)? {
+            live = true
+            break
         }
     }
     if map.len(reader.live) >= 1024 {
@@ -230,10 +228,16 @@ fn fold_live(
 fn fold_row(
     mut reader: FoldReader,
     known: PageLocations,
+    mut edges: ParentEdges,
     record: CheckpointRecord,
     end: u64,
-) -> Result[Option[FrameLocation], store.Error] waits {
-    let mut row = checkpoint_location(mut reader.file, reader.path, record, end)?
+) -> Result[Option[CheckpointRow], store.Error] waits {
+    let CheckpointRow(
+        location: take found,
+        parents: take before,
+    ) = checkpoint_location(mut reader.file, reader.path, record, end)?
+    let mut row = take found
+    let mut parents: List[u64] = list.new()
     let stamp = row.place.stamp
     let Some(pack) = disk_index_get(known.packs, row.place.pack) else {
         return Error(format.disk_fault(reader.path, end, Dangling(stamp)))
@@ -246,30 +250,30 @@ fn fold_row(
             if updated.place != row.place {
                 return Error(format.disk_fault(reader.path, end, Malformed))
             }
-            row.incoming = clone(updated.incoming)
             row.outgoing = clone(updated.outgoing)
-            return Ok(Some(take row))
+            next_parents(mut edges, stamp, mut parents)
+            return Ok(Some(CheckpointRow(location: take row, parents: take parents)))
         }
         return Ok(None)
     }
-    let parents = replace(mut row.incoming, list.new())
-    for edge in parents {
-        if let PageSource(parent) = edge {
-            if fold_live(mut reader, known, parent, 0)? {
-                list.push(mut row.incoming, PageSource(parent))
-            }
+    for parent in before {
+        if fold_live(mut reader, known, parent, 0)? {
+            list.push(mut parents, parent)
         }
     }
+    let mut held = !list.is_empty(parents)
     if let Some(updated) = disk_index_get(known.frames, stamp) {
         if updated.place != row.place || updated.class != row.class {
             return Error(format.disk_fault(reader.path, end, Malformed))
         }
-        list.append(mut row.incoming, updated.incoming)
+        next_parents(mut edges, stamp, mut parents)
+        list.sort_ordered(mut parents)
+        held = held || updated.parent != 0 || !list.is_empty(updated.sources)
     }
-    if list.len(row.incoming) == 0 {
+    if !held {
         return Ok(None)
     }
-    Ok(Some(take row))
+    Ok(Some(CheckpointRow(location: take row, parents: take parents)))
 }
 
 type FoldLevel {
@@ -335,18 +339,20 @@ fn fold_direct_losses(
     branch: u32,
     origin: u64,
     promoted: Map[u64, ()],
+    mut reached: Map[u64, bool],
     holders: LineageHolders,
     mut lineage: Lineage,
     mut packs: DiskIndex[u64, pages.PagePack],
     depth: u64,
 ) -> Result[(), store.Error] waits {
-    if stamp == 0 || branch_reaches(after, stamp, HolderSource(0, int.widen(branch), 0)) {
+    let owner = HolderSource(0, int.widen(branch), 0)
+    if stamp == 0 || branch_reaches(after, stamp, owner, mut reached) {
         return Ok(())
     }
     if depth > 131 {
         return Error(format.disk_fault(reader.path, reader.end, Malformed))
     }
-    let frame = fold_lookup(mut reader, stamp)?
+    let CheckpointRow(location: take frame, ..) = fold_lookup(mut reader, stamp)?
     if frame.class == 4 {
         if stamp >= origin && (branch != 0 || !map.contains(promoted, stamp)) {
             file_lineage_kill(mut lineage, holders, mut packs, branch, replaced_frame(frame.place))?
@@ -360,6 +366,7 @@ fn fold_direct_losses(
                 branch,
                 origin,
                 promoted,
+                mut reached,
                 holders,
                 mut lineage,
                 mut packs,
@@ -370,16 +377,17 @@ fn fold_direct_losses(
     Ok(())
 }
 
-// Each incoming edge must have a distinct reverse slot. Equal totals
+// Each parent must have a distinct reverse slot. Equal totals
 // then cover every outgoing slot, including links inside retired subtrees.
 fn fold_check_parent(
     mut reader: FoldReader,
     row: FrameLocation,
-    parent: u64,
+    parents: List[u64],
     index: u64,
 ) -> Result[(), store.Error] waits {
+    let parent = parents[index]
     if !map.contains(reader.parents, parent) {
-        let frame = fold_lookup(mut reader, parent)?
+        let CheckpointRow(location: take frame, ..) = fold_lookup(mut reader, parent)?
         if map.len(reader.parents) >= 8 {
             map.clear(mut reader.parents)
         }
@@ -403,7 +411,7 @@ fn fold_check_parent(
     }
     let mut previous = 0u64
     for i in 0 .. index {
-        if row.incoming[i] == PageSource(parent) {
+        if parents[i] == parent {
             previous += 1
         }
     }
@@ -445,27 +453,27 @@ pkg fn fold_retire[in current, in change](
         }
     }
     while let Some((record, end)) = fold_next(mut reader, mut cursor)? forever {
-        let row = checkpoint_location(mut reader.file, reader.path, record, end)?
+        let CheckpointRow(
+            location: take row,
+            parents: take parents,
+        ) = checkpoint_location(mut reader.file, reader.path, record, end)?
         let stamp = row.place.stamp
         let Some(pack) = disk_index_get(installed.locations.packs, row.place.pack) else {
             return Error(format.disk_fault(reader.path, end, Dangling(stamp)))
         }
         if row.class != pack.class
             || stamp >= reader.limit
-            || (list.len(row.incoming) == 0 && !map.contains(roots, stamp)) {
+            || (list.is_empty(parents) && !map.contains(roots, stamp)) {
             return Error(format.disk_fault(reader.path, end, Malformed))
         }
         let _ = map.remove(mut roots, stamp)
-        incoming += list.len(row.incoming)
+        incoming += list.len(parents)
         outgoing += list.len(row.outgoing)
         let mut live = map_has_location(known, stamp)
-        for i in 0 .. list.len(row.incoming) {
-            let PageSource(parent) = row.incoming[i] else {
-                return Error(format.disk_fault(reader.path, end, Malformed))
-            }
-            fold_check_parent(mut reader, row, parent, i)?
+        for i in 0 .. list.len(parents) {
+            fold_check_parent(mut reader, row, parents, i)?
             if !live {
-                live = fold_live(mut reader, known, parent, 0)?
+                live = fold_live(mut reader, known, parents[i], 0)?
             }
         }
         if row.class == 4 {
@@ -505,6 +513,7 @@ pkg fn fold_retire[in current, in change](
                 Some(row) => row.watermark,
                 None => 0u64,
             }
+            let mut reached: Map[u64, bool] = map.new()
             fold_direct_losses(
                 mut reader,
                 after,
@@ -512,6 +521,7 @@ pkg fn fold_retire[in current, in change](
                 tip.id,
                 origin,
                 promoted,
+                mut reached,
                 holders,
                 mut lineage,
                 mut known.packs,
@@ -619,9 +629,10 @@ fn fold_leaf(mut out: FoldOutput) -> Result[(), store.Error] waits {
 fn fold_emit(
     mut out: FoldOutput,
     row: FrameLocation,
+    parents: List[u64],
     digest: Inline[u8, 32],
 ) -> Result[(), store.Error] waits {
-    let mut links = append_checkpoint_links(mut out.raw, row.place.stamp, row)?
+    let mut links = append_checkpoint_links(mut out.raw, row.place.stamp, row, parents)?
     links.offset += out.base
     let frame = CheckpointFrame(place: row.place, class: row.class, digest)
     list.push(mut out.rows, CheckpointRecord(frame, links))
@@ -773,19 +784,23 @@ pkg fn write_fold_index(
         rows: list.new(),
         last: 0,
     )
+    let mut edges = parent_edges(known)?
     while let Some((record, end)) = fold_next(mut reader, mut cursor)? forever {
-        if let Some(take row) = fold_row(mut reader, known, record, end)? {
-            fold_emit(mut out, row, record.frame.digest)?
+        if let Some(take row) = fold_row(mut reader, known, mut edges, record, end)? {
+            fold_emit(mut out, row.location, row.parents, record.frame.digest)?
         }
     }
+    let mut parents: List[u64] = list.new()
     let mut zstd = zstd_slot()
     let mut fresh = std.omap.range(known.frames.values, Included(image.next_stamp), Unbounded)
-    while let Some((_, row)) = std.omap.next(mut fresh) forever {
+    while let Some((stamp, row)) = std.omap.next(mut fresh) forever {
         let digest = match row.wire_digest {
             Some(found) => found,
             None => unindexed_frame_digest(d, id, row, mut zstd)?,
         }
-        fold_emit(mut out, row, digest)?
+        list.clear(mut parents)
+        next_parents(mut edges, stamp, mut parents)
+        fold_emit(mut out, row, parents, digest)?
     }
     if list.len(out.rows) != 0 || list.len(out.levels) == 0 {
         fold_leaf(mut out)?
@@ -812,7 +827,8 @@ type FoldWindow {
     high: u64,
     next: u64,
     seen: Bytes,
-    rows: PageLocations
+    rows: PageLocations,
+    edges: List[(u64, u64)]
 }
 
 fn fold_window_row(
@@ -823,13 +839,16 @@ fn fold_window_row(
 ) -> Result[(), store.Error] {
     for stamp in links {
         if stamp >= window.low && stamp < window.high {
-            add_page_source(mut window.rows, stamp, PageSource(place.stamp))?
+            if !map_has_location(window.rows, stamp) {
+                return Error(format.disk_fault("MANIFEST", 72, Dangling(stamp)))
+            }
+            list.push(mut window.edges, (stamp, place.stamp))
         }
     }
     if place.stamp >= window.high {
         window.next = order.min(window.next, place.stamp)
     } else if place.stamp >= window.low {
-        insert_location(mut window.rows, place, class, 0, take links, None)?
+        insert_location(mut window.rows, place, class, 0, take links, place.stamp, None)?
     }
     Ok(())
 }
@@ -914,6 +933,7 @@ fn fold_foundation(
             next: limit_stamp,
             seen: take seen,
             rows: new_page_locations(),
+            edges: list.new(),
         )
         for stamp in validated.graph.postorder {
             let place = option.unwrap(map.get(validated.graph.stamps, stamp))
@@ -940,10 +960,14 @@ fn fold_foundation(
             }
             fold_window_row(mut window, place, class, take links)?
         }
+        let mut edges = sorted_parents(replace(mut window.edges, list.new()))
+        let mut parents: List[u64] = list.new()
         let mut cursor = std.omap.range(window.rows.frames.values, Unbounded, Unbounded)
-        while let Some((_, row)) = std.omap.next(mut cursor) forever {
+        while let Some((stamp, row)) = std.omap.next(mut cursor) forever {
             let digest = unindexed_frame_digest(d, id, row, mut zstd)?
-            fold_emit(mut out, row, digest)?
+            list.clear(mut parents)
+            next_parents(mut edges, stamp, mut parents)
+            fold_emit(mut out, row, parents, digest)?
         }
         low = window.next
     }
@@ -978,7 +1002,7 @@ fn fold_foundation_members(
     while let Some((record, _)) = fold_next(mut reader, mut cursor)? forever {
         let place = record.frame.place
         if place.pack == seq && fold_live(mut reader, known, place.stamp, 0)? {
-            insert_location(mut members, place, record.frame.class, 0, list.new(), None)?
+            insert_location(mut members, place, record.frame.class, 0, list.new(), 0, None)?
         }
     }
     let mut extent = append_pack_members(mut out.raw, members, seq)?

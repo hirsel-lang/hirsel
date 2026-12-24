@@ -644,6 +644,38 @@ fn law_parse_locations(
     Ok(take graph)
 }
 
+// The written index lists each frame's parents once per edge, in stamp order.
+fn law_compare_index(
+    d: Dir,
+    id: StoreId,
+    root: page_layout.CheckpointRoot,
+    oracle: LawLocationGraph,
+) -> Result[(), Error] waits {
+    let mut parents: Map[u64, List[u64]] = map.new()
+    for ((stamp, source), count) in oracle.incoming {
+        if let LawPage(parent) = source {
+            let mut named: List[u64] = option.unwrap_or(map.remove(mut parents, stamp), list.new())
+            list.fill(mut named, count, parent)
+            map.insert(mut parents, stamp, take named)
+        }
+    }
+    let indexed = manifest.law_indexed_edges(d, id, root)?
+    if map.len(indexed) != map.len(oracle.frames) {
+        fail("location law: index rows differ from the live pages")
+    }
+    for (stamp, frame) in oracle.frames {
+        let Some(row) = map.get(indexed, stamp) else {
+            fail("location law: the index lacks a live page")
+        }
+        let mut expected: List[u64] = option.unwrap_or(map.remove(mut parents, stamp), list.new())
+        list.sort_ordered(mut expected)
+        if row.outgoing != frame.outgoing || row.parents != expected {
+            fail("location law: indexed edges differ from the pages")
+        }
+    }
+    Ok(())
+}
+
 fn law_compare_locations(db: Db) -> Result[LawLocationGraph, Error] waits {
     let disk = disk_state(db)
     let d = log_directory(db)?
@@ -674,9 +706,14 @@ fn law_compare_locations(db: Db) -> Result[LawLocationGraph, Error] waits {
             || live_bytes.outgoing != frame.outgoing {
             fail("location law: installed location or outgoing edges differ")
         }
-        for owner in live_bytes.incoming {
+        for parent in manifest.law_page_parents(known, stamp) {
+            let edge: (u64, LawLocationSource) = (stamp, LawPage(parent))
+            let occurrences = map.get_or(incoming, edge, 0)
+            map.insert(mut incoming, take edge, occurrences + 1)
+        }
+        for owner in live_bytes.sources {
             let source = match owner {
-                PageSource(parent) => LawPage(parent),
+                FamilySource(_) => continue,
                 HolderSource(0, id, tree) => LawBranch(id, tree),
                 HolderSource(1, serial, tree) => {
                     let (pin_owner, name) = option.unwrap(map.get(pin_names, serial))
@@ -691,6 +728,9 @@ fn law_compare_locations(db: Db) -> Result[LawLocationGraph, Error] waits {
             map.insert(mut incoming, take edge, occurrences + 1)
         }
     }
+    if !manifest.law_families_match(known) {
+        fail("location law: page families differ from the pages in them")
+    }
     if map.len(incoming) != map.len(oracle.incoming) {
         fail("location law: incoming edge keys differ")
     }
@@ -698,6 +738,9 @@ fn law_compare_locations(db: Db) -> Result[LawLocationGraph, Error] waits {
         if map.get_or(incoming, expected_edge, 0) != expected_count {
             fail("location law: incoming edge multiplicity differs")
         }
+    }
+    if let Some(root) = known.checkpoint {
+        law_compare_index(d, db.store, root, oracle)?
     }
     for (seq, pack) in oracle.packs {
         let Some(live_bytes) = manifest.disk_index_get(known.packs, seq) else {
@@ -1379,6 +1422,117 @@ fn disk_test_location_separator_bounds(
         fail("location law: the recovered Many or Unique index differs from the table")
     }
     close(take reopened)
+}
+
+// Rows of 900 bytes give about 300 leaves under a few branch pages, so inserted
+// ranges split branches and deleted ranges merge them.
+fn edge_law_edit(
+    mut db: Db,
+    branch: Option[Branch],
+    rows: Table[u64, Bytes],
+    kind: u64,
+    from: u64,
+    tag: u8,
+) -> Result[(), Error] waits {
+    let edit = fn(mut tx: Tx, call_env: (Table[u64, Bytes], u64, u64, u8)) -> Result[(), Error] {
+        let mut value: Bytes = list.with_capacity(900)
+        list.fill(mut value, 900, call_env.3)
+        for i in 0u64 .. 160 {
+            if call_env.1 == 0 {
+                put(mut tx, call_env.0, call_env.2 + i, value)?
+            } else if call_env.1 == 1 {
+                let _ = delete(mut tx, call_env.0, call_env.2 + i)?
+            } else if i < 6 {
+                put(mut tx, call_env.0, (call_env.2 + i * 211) % 1200, value)?
+            }
+        }
+        Ok(())
+    }
+    let input = (copy_env(rows), kind, from, tag)
+    law_location_commit(
+        match branch {
+            Some(on) => run_on(mut db, on, None, input, edit)?,
+            None => run(mut db, None, input, edit)?,
+        },
+    )
+}
+
+fn edge_law_name(slot: u64) -> String {
+    string.from("p\(slot)")
+}
+
+// Each cut must leave the parent edges that the written pages have, in memory
+// and in the index, whatever pages share. Nine pinned copies of one path
+// cross the family bound of eight, and dropping them comes back under it.
+@test
+fn disk_test_page_edges(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let folder = disk_test_directory(d)
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.pack_bytes = 65536
+    let mut db = open_funded(tasks, folder, c, r, options)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let mut rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    for batch in 0u64 .. 8 {
+        edge_law_edit(mut db, None, rows, 0, batch * 160, 1)?
+    }
+    let _ = checkpoint(mut db)?
+    let _ = law_compare_locations(db)?
+    for turn in 0u64 .. 10 {
+        edge_law_edit(mut db, None, rows, 2, 0, int.truncate(2 + turn))?
+        let now = snapshot(db)
+        let _ = pin(mut db, edge_law_name(turn), now)?
+        let _ = law_compare_locations(db)?
+    }
+    for turn in [4u64, 9u64, 0u64, 1u64, 8u64, 2u64, 7u64, 3u64, 6u64, 5u64] {
+        let _ = unpin(mut db, edge_law_name(turn))?
+        let _ = law_compare_locations(db)?
+    }
+    let mut draw = 0x5EED_ED6Eu64
+    let mut pinned_slots: Map[u64, ()] = map.new()
+    let mut side: Option[Branch] = None
+    for step in 0u64 .. 72 {
+        draw = splitmix64(draw)
+        let slot = (draw >> 40) % 12
+        let tag: u8 = int.truncate(step)
+        edge_law_edit(mut db, None, rows, draw % 3, (draw >> 8) % 1200, tag)?
+        if (draw >> 20) % 2 == 0 && option.is_some(side) {
+            edge_law_edit(mut db, side, rows, (draw >> 16) % 3, (draw >> 24) % 1200, tag)?
+        }
+        if map.contains(pinned_slots, slot) {
+            let _ = unpin(mut db, edge_law_name(slot))?
+            let _ = map.remove(mut pinned_slots, slot)
+        } else {
+            let now = snapshot(db)
+            let _ = pin(mut db, edge_law_name(slot), now)?
+            map.insert(mut pinned_slots, slot, ())
+        }
+        let _ = law_compare_locations(db)?
+        if step % 12 == 5 {
+            let now = snapshot(db)
+            side = Some(fork(mut db, "side", now)?.0)
+        }
+        if step % 12 == 11 {
+            let _ = delete_branch(mut db, option.unwrap(replace(mut side, None)))?
+        }
+        let _ = checkpoint(mut db)?
+        let _ = law_compare_locations(db)?
+        if step % 24 == 23 {
+            let _ = purge_open_to_completion(mut db, Reclaim)?
+            let _ = law_compare_locations(db)?
+            close(take db)?
+            options.create = false
+            db = open_funded(tasks, folder, c, r, options)?
+            rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+        }
+    }
+    close(take db)?
+    let _ = purge_directory(tasks, folder, c, r, 536870912, false)?
+    db = open_funded(tasks, folder, c, r, options)?
+    rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    edge_law_edit(mut db, None, rows, 2, 0, 200)?
+    let _ = checkpoint(mut db)?
+    let _ = law_compare_locations(db)?
+    close(take db)
 }
 
 // R6 only charges PAGE packs. The checkpoint envelope names the separate index pack.

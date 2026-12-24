@@ -1,10 +1,15 @@
 pkg fn scan_location_storage_charge(known: PageLocations) -> u64 {
-    // FrameLocation is PagePtr (36), class (1), image (2) and two List headers (48).
     // PagePack is class (1), frames (4), live (8) and payload bytes (8).
-    let records = std.omap.scan_storage_charge(known.frames.values, 8, 120)
+    let records = std.omap.scan_storage_charge(known.frames.values, 8, bytes[FrameLocation])
+    let families = std.omap.scan_storage_charge(known.families.values, 8, bytes[List[u64]])
     let packs = std.omap.scan_storage_charge(known.packs.values, 8, 29)
     let members = std.omap.scan_storage_charge(known.members.values, 16, 0)
     let mut total = int.saturating_add(int.saturating_add(records, packs), members)
+    total = int.saturating_add(total, families)
+    let mut rows = std.omap.range(known.families.values, Unbounded, Unbounded)
+    while let Some((_, held)) = std.omap.next(mut rows) forever {
+        total = int.saturating_add(total, 8 * list.capacity(held))
+    }
     let root = std.omap.root(known.frames.values)
     if let Some(node) = root {
         total = int.saturating_add(total, location_edge_charge(node))
@@ -22,6 +27,97 @@ fn location_edge_charge(n: Arc[std.omap.Node[u64, FrameLocation]]) -> u64 {
         }
     }
     total
+}
+
+// The pages that own a frame, once per edge, in stamp order.
+pkg fn law_page_parents(known: PageLocations, stamp: u64) -> List[u64] {
+    let mut parents: List[u64] = list.new()
+    let row = option.unwrap(disk_index_get(known.frames, stamp))
+    for family in owning_families(row) {
+        let before = list.len(parents)
+        for page in option.unwrap(disk_index_get(known.families, family)) {
+            for child in option.unwrap(disk_index_get(known.frames, page)).outgoing {
+                if child == stamp {
+                    list.push(mut parents, page)
+                }
+            }
+        }
+        if list.len(parents) == before {
+            fail("location law: a frame names a family that does not hold it")
+        }
+    }
+    list.sort_ordered(mut parents)
+    take parents
+}
+
+// Every page with edges is in exactly the family it names, and every member
+// of a family is such a page.
+pkg fn law_families_match(known: PageLocations) -> bool {
+    let mut pages: Map[u64, u64] = map.new()
+    let mut families = std.omap.range(known.families.values, Unbounded, Unbounded)
+    while let Some((family, held)) = std.omap.next(mut families) forever {
+        if list.is_empty(held) {
+            return false
+        }
+        for page in held {
+            if map.contains(pages, page) {
+                return false
+            }
+            map.insert(mut pages, page, family)
+        }
+    }
+    let mut owning = 0u64
+    let mut rows = std.omap.range(known.frames.values, Unbounded, Unbounded)
+    while let Some((stamp, row)) = std.omap.next(mut rows) forever {
+        if list.is_empty(row.outgoing) != (row.family == 0) {
+            return false
+        }
+        if row.family != 0 {
+            owning += 1
+            if map.get_or(pages, stamp, 0) != row.family {
+                return false
+            }
+        }
+    }
+    owning == map.len(pages)
+}
+
+pkg type LawIndexedEdges {
+    outgoing: List[u64],
+    parents: List[u64]
+}
+
+// The edges each row of a written index names.
+pkg fn law_indexed_edges(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[Map[u64, LawIndexedEdges], store.Error] waits {
+    let mut file = open_checkpoint_index(d, id, root)?
+    let path = paged_pack_path(root.pack)?
+    let tables = checkpoint_tables(mut file, path, root)?
+    let mut reader = FoldReader(
+        file: take file,
+        path: take path,
+        frames: tables.frames,
+        end: root.node.offset,
+        limit: 0,
+        live: map.new(),
+        nodes: map.new(),
+        parents: map.new(),
+    )
+    let mut found: Map[u64, LawIndexedEdges] = map.new()
+    let mut cursor = fold_cursor(mut reader)?
+    while let Some((record, end)) = fold_next(mut reader, mut cursor)? forever {
+        let row = checkpoint_location(mut reader.file, reader.path, record, end)?
+        map.insert(
+            mut found,
+            row.location.place.stamp,
+            LawIndexedEdges(outgoing: clone(row.location.outgoing), parents: clone(row.parents)),
+        )
+    }
+    close_fold_reader(take reader)?
+    Ok(take found)
 }
 
 fn check_page_location_closure() -> Result[(), store.Error] {
@@ -88,16 +184,15 @@ fn check_page_location_closure() -> Result[(), store.Error] {
     if map.len(after) != 2 || !map.contains(after, 1) || !map.contains(after, 3) {
         return Error(Foreign)
     }
-    let Some(body) = disk_index_get(candidate.frames, 1) else {
-        return Error(Foreign)
-    }
     let Some(old_pack) = disk_index_get(installed.packs, 2) else {
         return Error(Foreign)
     }
     let Some(new_pack) = disk_index_get(candidate.packs, 2) else {
         return Error(Foreign)
     }
-    if list.len(body.incoming) != 2 || old_pack.live != 66 || new_pack.live != 33 {
+    if law_page_parents(candidate, 1) != [3u64, 4u64]
+        || old_pack.live != 66
+        || new_pack.live != 33 {
         return Error(Foreign)
     }
     Ok(())
@@ -176,7 +271,8 @@ fn disk_test_cut_preserves_shared_frames_inside_retired_ranges() -> Result[(), s
     assert(location_storage_charge(candidate) == scan_location_storage_charge(candidate))
     for stamp in [381u64, 1548u64] {
         let survivor = option.unwrap(disk_index_get(candidate.frames, stamp))
-        assert(list.len(survivor.incoming) == 1 && survivor.incoming[0u64] == HolderSource(1, 1, 0))
+        assert(survivor.sources == [HolderSource(1, 1, 0)])
+        assert(list.is_empty(law_page_parents(candidate, stamp)))
         assert(option.is_some(disk_index_get(candidate.members, (1u64, stamp))))
     }
     assert(candidate.frames.ids - installed.frames.ids < 512)
