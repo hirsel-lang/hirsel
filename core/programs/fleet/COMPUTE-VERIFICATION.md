@@ -168,6 +168,8 @@ use `std.json.typed`. The service binds the controller's `identity/feeds` to
 `/run/hirsel-fleet-feeds`, where the dashboard reads `fleet.json`.
 
 `identity/transit.json` is a list of [directed legs](live_disruption.hirsel) indexed by
-exact source and destination roster slots. Include dependencies from every possible
-route for each leg, including relay fallback. An explicit empty list means confirmed
-direct transport. An absent leg or a changed slot leaves the probe uncovered.
+source and destination node. A restart does not change it: a node keeps its address, pin and
+failure domain until it is enrolled again as another node. Include dependencies from every
+possible route for each leg, including relay fallback, and update the file when a route
+changes. The controller reads it when it starts. An explicit empty list means confirmed
+direct transport. An absent leg leaves the probe uncovered.
