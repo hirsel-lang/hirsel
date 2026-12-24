@@ -242,7 +242,7 @@ Give the one migrating start a larger limit:
 1. Stop the Place and back the store up.
 2. Raise the limit. If the Place sets `store.resident_limit`, raise that setting. If it does not, the limit follows from the executable's memory, so build the same source with a larger [`build.root_limit`](launch-settings.md#build-root-limit). Neither value is part of the release identity that the store records. The machine must have that much memory.
 3. Run `hirsel store rehearse DIR --release EXE` with that executable and setting until it reports no refusal. It works on a private copy.
-4. Start it once with `--hirsel-install`.
+4. Start it once with `--hirsel-install`<!-- doc-ref: external -->.
 5. Start the normal executable with the normal setting.
 
 Step 5 is safe even if the store now holds more than the normal limit. A store always opens with the rows it has, because the limit applies to new writes. Reads and commits that only delete still work, and every other commit is refused with `Full` until enough rows are gone. Keyed calls that were admitted and have no reply yet must fit the normal limit, or the start is refused. Let them finish before step 1.
