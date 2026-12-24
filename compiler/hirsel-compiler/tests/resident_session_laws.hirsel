@@ -1986,3 +1986,172 @@ fn an_unused_binding_rechecks_newly_visible_constructors() -> Result[(), ()] {
     assert(restored.reused == 1 && restored.checked == 0)
     Ok(())
 }
+
+fn incremental_refusal(mut s: check.Session, units: List[(String, String)]) -> check.Refusal {
+    let mut warm = inc_read_units(units)
+    let mut fresh = inc_read_units(units)
+    let Error(expected) = check.check(mut fresh) else {
+        fail("ordinary check accepted the edited call")
+    }
+    let Error(actual) = check.check_session(mut s, mut warm) else {
+        fail("reused an invalid call")
+    }
+    assert(check.finding(actual) == check.finding(expected))
+    assert(actual.span == expected.span && actual.message == expected.message)
+    take actual
+}
+
+fn assert_region_recheck(mut s: check.Session, units: List[(String, String)]) {
+    let r = incremental_refusal(mut s, units)
+    assert(option.unwrap(check.finding(r)).rule == "MEM-6")
+}
+
+@test
+fn changed_outlives_edges_recheck_callers_and_the_body_that_relies_on_them() {
+    let grant = "pub fn grant(a: Region, b: Region) where a: b {}\n"
+    let caller = "pub fn use_grant(a: Region, b: Region) where a: b { lib.grant(a, b) }\n"
+    let mut s = check.session()
+    let mut base = inc_read_units([("lib", clone(grant)), ("client", clone(caller))])
+    let Ok(_) = check.check_session(mut s, mut base) else {
+        fail("grant refused")
+    }
+    let original = check.api_function(base, wf_fn_index(base, "grant"))
+    assert(original.bounds == ["parameter 0: parameter 1"])
+    let flipped = swap(grant, "where a: b", "where b: a")
+    let edit: List[(String, String)] = [("lib", clone(flipped)), ("client", clone(caller))]
+    let changed = inc_read_units(edit)
+    assert(
+        check.api_function(changed, wf_fn_index(changed, "grant")).bounds
+            == ["parameter 1: parameter 0"],
+    )
+    assert_region_recheck(mut s, edit)
+    assert_region_recheck(
+        mut s,
+        [("lib", clone(grant)), ("client", swap(caller, "where a: b", "where b: a"))],
+    )
+
+    let rename = "pub fn grant(x: Region, y: Region) where x: y {}\n"
+    let mut renamed = inc_read_units([("lib", clone(rename)), ("client", clone(caller))])
+    let Ok((_, diag)) = check.check_session(mut s, mut renamed) else {
+        fail("rename refused")
+    }
+    assert(check.api_function(renamed, wf_fn_index(renamed, "grant")) == original)
+    assert(inc_find_body_cause(diag, "client.use_grant") == (false, check.Unchanged))
+    assert(inc_find_body_cause(diag, "lib.grant") == (true, check.SignatureChanged))
+
+    let edges = "pub fn edges(r: Region, s: Region) {}\n"
+    let use_edges = "pub fn caller(outer: Region) { region inner { lib.edges(inner, outer) } }\n"
+    let mut before = inc_read_units([("lib", clone(edges)), ("client", clone(use_edges))])
+    let Ok(_) = check.check_session(mut s, mut before) else {
+        fail("unconstrained call refused")
+    }
+    assert_region_recheck(
+        mut s,
+        [("lib", swap(edges, "{}", "where r: s {}")), ("client", clone(use_edges))],
+    )
+}
+
+@test
+fn checkpoint_rechecks_calls_when_a_region_constraint_is_added() {
+    let caller = "pub fn caller(outer: Region) { region inner { lib.edges(inner, outer) } }\n"
+    for generic in ["", "[in a]"] {
+        let edges = "pub fn edges\(generic)(r: Region, s: Region) {}\n"
+        let base: List[(String, String)] = [("lib", clone(edges)), ("client", clone(caller))]
+        let first = checked_in(
+            check.no_checkpoint(),
+            inc_read_units(base),
+            inc_read_units(base),
+            false,
+        )
+        assert(list.is_empty(first.refusals) && !list.is_empty(first.saved.proofs))
+        let edit: List[
+            (String, String),
+        ] = [("lib", swap(edges, "{}", "where r: s {}")), ("client", clone(caller))]
+        let mut fresh = inc_read_units(edit)
+        let Error(r) = check.check(mut fresh) else {
+            fail("ordinary check accepted the edited call")
+        }
+        assert(option.unwrap(check.finding(r)).rule == "MEM-6")
+        let after = checked_in(first.saved, inc_read_units(edit), inc_read_units(edit), false)
+        assert(after.refusals == [clone(r.message)])
+    }
+}
+
+@test
+fn generic_signature_reuse_tracks_nested_slots_bounds_and_named_lengths() {
+    let source =
+        #|const WIDTH: u64 = 2
+        #|pub fn use_pair[A: plain, B: plain](x: A, f: scoped fn(B) -> A) {}
+        #|pub fn fixed[T: plain](x: Inline[T, WIDTH]) {}
+        #|
+    let caller =
+        #|pub fn run() {
+        #|    lib.use_pair::[u64, bool](1u64, fn(flag: bool) -> u64 { 7 })
+        #|    lib.fixed::[u8]([1u8, 2u8])
+        #|}
+        #|
+    let mut s = check.session()
+    let mut base = inc_read_units([("lib", clone(source)), ("client", clone(caller))])
+    if let Error(r) = check.check_session(mut s, mut base) {
+        fail(clone(r.message))
+    }
+    let renamed = swap(swap(source, "B: plain", "Flag: plain"), "fn(B)", "fn(Flag)")
+    let mut same = inc_read_units([("lib", clone(renamed)), ("client", clone(caller))])
+    let Ok((_, diag)) = check.check_session(mut s, mut same) else {
+        fail("nested rename refused")
+    }
+    assert(inc_find_body_cause(diag, "client.run") == (false, check.Unchanged))
+    assert(
+        check.api_function(base, wf_fn_index(base, "use_pair"))
+            == check.api_function(same, wf_fn_index(same, "use_pair")),
+    )
+    for changed in [
+        swap(renamed, "fn(Flag)", "fn(A)"),
+        swap(renamed, "Flag: plain", "Flag: float"),
+        swap(renamed, "WIDTH: u64 = 2", "WIDTH: u64 = 3"),
+    ] {
+        let _ = incremental_refusal(mut s, [("lib", clone(changed)), ("client", clone(caller))])
+    }
+}
+
+@test
+fn signature_dependencies_include_codec_history_and_constant_aliases() {
+    let source =
+        #|pub type Row: codec was old.Row { id: u64 was number, removed tag: u8 }
+        #|pub type Choice: codec = Active was Old | Done
+        #|type Word = u64
+        #|pub const LIMIT: Word = 4
+        #|
+    let client =
+        #|fn row(x: lib.Row) -> u64 { x.id }
+        #|fn choice(x: lib.Choice) -> bool { match x { Active => true, Done => false } }
+        #|fn limit() -> u64 { lib.LIMIT }
+        #|
+    for (
+        before,
+        after,
+        reader,
+    ) in [
+        ("old.Row", "old.First", "client.row"),
+        ("was number", "was serial", "client.row"),
+        ("tag: u8", "tag: u16", "client.row"),
+        ("was Old", "was Former", "client.choice"),
+        ("LIMIT: Word", "LIMIT: u64", "client.limit"),
+    ] {
+        let mut s = check.session()
+        let mut base = inc_read_units([("lib", clone(source)), ("client", clone(client))])
+        if let Error(r) = check.check_session(mut s, mut base) {
+            fail(clone(r.message))
+        }
+        let edit: List[
+            (String, String),
+        ] = [("lib", swap(source, before, after)), ("client", clone(client))]
+        let mut changed = inc_read_units(edit)
+        let (c, diag) = match check.check_session(mut s, mut changed) {
+            Ok(take pair) => pair,
+            Error(r) => fail(clone(r.message)),
+        }
+        assert(inc_find_body_cause(diag, reader).0)
+        let _ = inc_assert_semantic_cold_parity(edit, changed, c, inc_plan())
+    }
+}

@@ -559,15 +559,105 @@ fn extend_rev_index(m: source.syntax.Module, c: Ctx, mut idx: RevIndex) {
     idx.decl_hashes = map.new()
 }
 
+type SignatureScope: plain {
+    unit: u32,
+    generics: source.syntax.Range,
+    params: source.syntax.Range,
+}
+
+type SignatureBinding: plain = GenericSlot(u32) | ParameterSlot(u32) | UnboundName(u32)
+
+fn signature_scope(f: source.syntax.Function) -> SignatureScope {
+    SignatureScope(unit: f.unit, generics: f.generics, params: f.params)
+}
+
+fn generic_position(m: source.syntax.Module, r: source.syntax.Range, token: u32) -> Option[u32] {
+    for k in low(r) .. high(r) {
+        if same_name(m, m.generics[k].name, token) {
+            return Some(ir.narrow(k - low(r)))
+        }
+    }
+    None
+}
+
+fn parameter_position(m: source.syntax.Module, r: source.syntax.Range, token: u32) -> Option[u32] {
+    if token == NONE {
+        return None
+    }
+    for k in low(r) .. high(r) {
+        let n = m.params[k].name
+        if n != NONE && same_name(m, n, token) {
+            return Some(ir.narrow(k - low(r)))
+        }
+    }
+    None
+}
+
+fn signature_binding(m: source.syntax.Module, s: SignatureScope, token: u32) -> SignatureBinding {
+    if token != NONE {
+        if let Some(i) = generic_position(m, s.generics, token) {
+            if m.generics[low(s.generics) + int.widen::[u32, u64](i)].is_region {
+                return GenericSlot(i)
+            }
+        }
+        if let Some(i) = parameter_position(m, s.params, token) {
+            return ParameterSlot(i)
+        }
+    }
+    UnboundName(token)
+}
+
+fn signature_edge(
+    m: source.syntax.Module,
+    s: SignatureScope,
+    i: u64,
+) -> (SignatureBinding, SignatureBinding) {
+    let (a, b) = m.outlives[i]
+    (signature_binding(m, s, a), signature_binding(m, s, b))
+}
+
+fn put_binding(mut buf: Bytes, m: source.syntax.Module, binding: SignatureBinding) {
+    match binding {
+        GenericSlot(i) => {
+            put_u8(mut buf, 2);
+            put_u32(mut buf, i)
+        }
+        ParameterSlot(i) => {
+            put_u8(mut buf, 3);
+            put_u32(mut buf, i)
+        }
+        UnboundName(t) => put_tok(mut buf, m, t),
+    }
+}
+
+fn unbound_scope() -> SignatureScope {
+    let empty = source.syntax.Range(start: 0, len: 0)
+    SignatureScope(unit: NONE, generics: empty, params: empty)
+}
+
 fn hash_type_expr(mut buf: Bytes, m: source.syntax.Module, id: source.syntax.TypeId) {
-    put_tok(mut buf, m, id.anchor)
+    hash_scoped_type(mut buf, m, unbound_scope(), id)
+}
+
+fn hash_scoped_type(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    s: SignatureScope,
+    id: source.syntax.TypeId,
+) {
+    put_binding(mut buf, m, signature_binding(m, s, id.anchor))
     match source.syntax.type_expr_of(m, id) {
         Named(name: n, args: a) => {
-            put_u8(mut buf, 1)
-            put_tok(mut buf, m, n)
+            if let Some(pos) = generic_position(m, s.generics, n) {
+                put_u8(mut buf, 8)
+                put_u32(mut buf, pos)
+            } else {
+                put_u8(mut buf, 1)
+                put_tok(mut buf, m, n)
+            }
             put_u32(mut buf, a.len)
             for i in low(a) .. high(a) {
-                hash_type_expr(mut buf, m, m.type_args[i])
+                hash_scoped_type(mut buf, m, s, m.type_args[i])
             }
         }
         Qualified(module: q, name: n, args: a) => {
@@ -579,33 +669,42 @@ fn hash_type_expr(mut buf: Bytes, m: source.syntax.Module, id: source.syntax.Typ
             }
             put_u32(mut buf, a.len)
             for i in low(a) .. high(a) {
-                hash_type_expr(mut buf, m, m.type_args[i])
+                hash_scoped_type(mut buf, m, s, m.type_args[i])
             }
         }
         UnitType(..) => put_u8(mut buf, 3),
         Inferred(..) => put_u8(mut buf, 4),
         TupleType(items: r, ..) | BoundTerms(items: r, ..) => {
-            put_u8(mut buf, 5)
+            put_u8(
+                mut buf,
+                if bound_terms(m, id) == None {
+                    5
+                } else {
+                    7
+                },
+            )
             put_u32(mut buf, r.len)
             for i in low(r) .. high(r) {
-                hash_type_expr(mut buf, m, m.type_args[i])
+                hash_scoped_type(mut buf, m, s, m.type_args[i])
             }
         }
-        FnType(scope: s, params: ps, result: res, waits: w, noalloc: na, ..) => {
+        FnType(scope: mode, params: ps, result: res, waits: w, noalloc: na, ..) => {
             put_u8(mut buf, 6)
-            put_u8(mut buf, s)
+            put_u8(mut buf, mode)
+            let mut nested = s
+            nested.params = ps
             put_bool(mut buf, w)
             put_bool(mut buf, na)
             put_u32(mut buf, ps.len)
             for i in low(ps) .. high(ps) {
                 let p = m.params[i]
                 put_u8(mut buf, p.mode)
-                hash_type_expr(mut buf, m, p.ty)
+                hash_scoped_type(mut buf, m, nested, p.ty)
             }
             match res {
                 Some(rt) => {
                     put_u8(mut buf, 1)
-                    hash_type_expr(mut buf, m, rt)
+                    hash_scoped_type(mut buf, m, nested, rt)
                 }
                 None => put_u8(mut buf, 0),
             }
@@ -613,12 +712,14 @@ fn hash_type_expr(mut buf: Bytes, m: source.syntax.Module, id: source.syntax.Typ
     }
 }
 
-fn hash_generics(mut buf: Bytes, m: source.syntax.Module, g: source.syntax.Range) {
+fn hash_generics(mut buf: Bytes, m: source.syntax.Module, g: source.syntax.Range, names: bool) {
     put_u32(mut buf, g.len)
     for i in low(g) .. high(g) {
         let row = m.generics[i]
         put_bool(mut buf, row.is_region)
-        put_tok(mut buf, m, row.name)
+        if names {
+            put_tok(mut buf, m, row.name)
+        }
         put_u32(mut buf, row.bounds.len)
         for j in low(row.bounds) .. high(row.bounds) {
             hash_type_expr(mut buf, m, m.type_args[j])
@@ -631,6 +732,17 @@ fn hash_resolved_type(
     m: source.syntax.Module,
     c: Ctx,
     mut idx: RevIndex,
+    t: u32,
+) {
+    hash_resolved_in(mut buf, m, c, mut idx, unbound_scope(), t)
+}
+
+fn hash_resolved_in(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    scope: SignatureScope,
     t: u32,
 ) {
     if int.widen(t) < types.FIRST_COMPOSITE {
@@ -653,45 +765,45 @@ fn hash_resolved_type(
         }
         types.ListOf(e) => {
             put_u8(mut buf, 3)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.ColumnsOf(e) => {
             put_u8(mut buf, 5)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.MapOf(k: k, v: v) => {
             put_u8(mut buf, 6)
-            hash_resolved_type(mut buf, m, c, mut idx, k)
-            hash_resolved_type(mut buf, m, c, mut idx, v)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, k)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, v)
         }
         types.SimdOf(lane: l, count: n) => {
             put_u8(mut buf, 7)
             put_u64(mut buf, n)
-            hash_resolved_type(mut buf, m, c, mut idx, l)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, l)
         }
         types.InlineOf(element: e, count: n) => {
             put_u8(mut buf, 8)
             put_u64(mut buf, n)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.OptionOf(e) => {
             put_u8(mut buf, 9)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.OptionViewOf(payload: p, tuple_views: tv) => {
             put_u8(mut buf, 10)
             put_bool(mut buf, tv)
-            hash_resolved_type(mut buf, m, c, mut idx, p)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, p)
         }
         types.ResultOf(ok: o, err: e) => {
             put_u8(mut buf, 11)
-            hash_resolved_type(mut buf, m, c, mut idx, o)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, o)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.TupleOf(head: h, rest: r) => {
             put_u8(mut buf, 12)
-            hash_resolved_type(mut buf, m, c, mut idx, h)
-            hash_resolved_type(mut buf, m, c, mut idx, r)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, h)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, r)
         }
         types.CallableOf(
             scope: s,
@@ -708,51 +820,51 @@ fn hash_resolved_type(
             put_u64(mut buf, ts)
             put_bool(mut buf, w)
             put_bool(mut buf, na)
-            hash_resolved_type(mut buf, m, c, mut idx, ps)
-            hash_resolved_type(mut buf, m, c, mut idx, res)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, ps)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, res)
         }
         types.SecretOf(e) => {
             put_u8(mut buf, 36)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.ServedOf(e) => {
             put_u8(mut buf, 14)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.CallOf(e) => {
             put_u8(mut buf, 15)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.CodeOf(e) => {
             put_u8(mut buf, 38)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.StaticFnOf(e) => {
             put_u8(mut buf, 16)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.ViewParamOf(e) => {
             put_u8(mut buf, 17)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.SenderOf(e) => {
             put_u8(mut buf, 18)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.ReceiverOf(e) => {
             put_u8(mut buf, 19)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.SharedOf(e) => {
             put_u8(mut buf, 20)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.RegionParam => put_u8(mut buf, 21),
         types.Stream(role: k, item: t, region: r) => {
             put_u8(mut buf, 35)
             put_u8(mut buf, k)
-            hash_resolved_type(mut buf, m, c, mut idx, t)
-            put_tok(mut buf, m, r)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, t)
+            put_binding(mut buf, m, signature_binding(m, scope, r))
         }
         types.CompactRef(name: n, indexed: ix, region: r) => {
             put_u8(mut buf, 22)
@@ -766,51 +878,51 @@ fn hash_resolved_type(
                 None => put_u8(mut buf, 0),
             }
             put_bool(mut buf, ix)
-            put_tok(mut buf, m, r)
+            put_binding(mut buf, m, signature_binding(m, scope, r))
         }
         types.CellOf(e) => {
             put_u8(mut buf, 23)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.BoxOf(e) => {
             put_u8(mut buf, 24)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.ArcOf(e) => {
             put_u8(mut buf, 25)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.RcOf(e) => {
             put_u8(mut buf, 45)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.ClientOf(e) => {
             put_u8(mut buf, 26)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.InboxOf(e) => {
             put_u8(mut buf, 27)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.TaskSetOf(e) => {
             put_u8(mut buf, 46)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.TaskOf(e) => {
             put_u8(mut buf, 28)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.LatestOf(e) => {
             put_u8(mut buf, 29)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.PublisherOf(e) => {
             put_u8(mut buf, 30)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.ReaderOf(e) => {
             put_u8(mut buf, 31)
-            hash_resolved_type(mut buf, m, c, mut idx, e)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, e)
         }
         types.FrozenBuffer => put_u8(mut buf, 32),
         types.Formal(index: k, bounds: b) => {
@@ -819,8 +931,8 @@ fn hash_resolved_type(
         }
         types.Applied(base: b, args: a) => {
             put_u8(mut buf, 34)
-            hash_resolved_type(mut buf, m, c, mut idx, b)
-            hash_resolved_type(mut buf, m, c, mut idx, a)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, b)
+            hash_resolved_in(mut buf, m, c, mut idx, scope, a)
         }
     }
 }
@@ -1057,6 +1169,60 @@ fn close_component(m: source.syntax.Module, mut idx: RevIndex, at: u64) {
     }
 }
 
+fn hash_wire_names(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    wire: u32,
+    previous: source.syntax.Range,
+) {
+    put_tok(mut buf, m, wire)
+    put_u32(mut buf, previous.len)
+    for i in low(previous) .. high(previous) {
+        put_tok(mut buf, m, ir.narrow(i))
+    }
+}
+
+fn hash_field_header(mut buf: Bytes, m: source.syntax.Module, f: source.syntax.FieldDef) {
+    put_tok(mut buf, m, f.name)
+    hash_wire_names(mut buf, m, f.wire, f.previous)
+    put_tok(mut buf, m, f.default_value)
+    if f.default_value != NONE
+        && source.lex.kind_of(source.syntax.token(m, f.default_value)) == source.lex.MINUS {
+        put_tok(mut buf, m, f.default_value + 1)
+    }
+}
+
+fn hash_type_contract(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    unit: u32,
+    generics: source.syntax.Range,
+    via: Option[source.syntax.CodecVia],
+    previous: source.syntax.Range,
+    bounds: source.syntax.Range,
+) {
+    match via {
+        Some(v) => {
+            put_u8(mut buf, 1)
+            hash_template_type(mut buf, m, c, mut idx, unit, generics, v.wire)
+            put_tok(mut buf, m, v.to)
+            put_tok(mut buf, m, v.from)
+        }
+        None => put_u8(mut buf, 0),
+    }
+    hash_generics(mut buf, m, generics, true)
+    put_u32(mut buf, previous.len)
+    for j in low(previous) .. high(previous) {
+        hash_type_expr(mut buf, m, m.type_args[j])
+    }
+    put_u32(mut buf, bounds.len)
+    for j in low(bounds) .. high(bounds) {
+        hash_type_expr(mut buf, m, m.type_args[j])
+    }
+}
+
 fn record_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, r: u32) -> Digest {
     let key: u64 = int.widen(r)
     let row = m.records[key]
@@ -1079,19 +1245,23 @@ fn record_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, r: u32) -
         }
         None => put_u8(mut buf, 0),
     }
-    match row.via {
-        Some(v) => {
-            put_u8(mut buf, 1)
-            hash_type_expr(mut buf, m, v.wire)
-            put_tok(mut buf, m, v.to)
-            put_tok(mut buf, m, v.from)
-        }
-        None => put_u8(mut buf, 0),
-    }
-    hash_generics(mut buf, m, row.generics)
-    put_u32(mut buf, row.bounds.len)
-    for j in low(row.bounds) .. high(row.bounds) {
-        hash_type_expr(mut buf, m, m.type_args[j])
+    hash_type_contract(
+        mut buf,
+        m,
+        c,
+        mut idx,
+        row.unit,
+        row.generics,
+        row.via,
+        row.previous,
+        row.bounds,
+    )
+    put_u32(mut buf, row.removed_fields.len)
+    for k in low(row.removed_fields) .. high(row.removed_fields) {
+        let f = m.fields[k]
+        put_u32(mut buf, f.before)
+        hash_field_header(mut buf, m, f)
+        hash_template_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
     }
     put_u32(mut buf, row.fields.len)
     for k in low(row.fields) .. high(row.fields) {
@@ -1101,9 +1271,7 @@ fn record_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, r: u32) -
             limit_hash(m, c, mut idx, mut buf, interval.hi)
         } else { put_u8(mut buf, 0) }
         let f = m.fields[k]
-        put_tok(mut buf, m, f.name)
-        put_tok(mut buf, m, f.wire)
-        put_str(mut buf, default_text(m, f.default_value))
+        hash_field_header(mut buf, m, f)
         if row.generics.len == 0 && row.compact == source.syntax.NO_TOKEN {
             hash_resolved_type(mut buf, m, c, mut idx, c.field_ty[k])
             hash_written_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
@@ -1127,30 +1295,27 @@ fn sum_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, x: u32) -> D
     put_bool(mut buf, row.is_scoped)
     put_bool(mut buf, row.untagged != source.syntax.NO_TOKEN)
     put_tok(mut buf, m, row.compact)
-    match row.via {
-        Some(v) => {
-            put_u8(mut buf, 1)
-            hash_type_expr(mut buf, m, v.wire)
-            put_tok(mut buf, m, v.to)
-            put_tok(mut buf, m, v.from)
-        }
-        None => put_u8(mut buf, 0),
-    }
-    hash_generics(mut buf, m, row.generics)
-    put_u32(mut buf, row.bounds.len)
-    for j in low(row.bounds) .. high(row.bounds) {
-        hash_type_expr(mut buf, m, m.type_args[j])
-    }
+    hash_type_contract(
+        mut buf,
+        m,
+        c,
+        mut idx,
+        row.unit,
+        row.generics,
+        row.via,
+        row.previous,
+        row.bounds,
+    )
     put_u32(mut buf, row.variants.len)
     for v in low(row.variants) .. high(row.variants) {
         let vr = m.variants[v]
         put_tok(mut buf, m, vr.name)
-        put_tok(mut buf, m, vr.wire)
+        hash_wire_names(mut buf, m, vr.wire, vr.previous)
         put_bool(mut buf, vr.removed != source.syntax.NO_TOKEN)
         put_u32(mut buf, vr.fields.len)
         for k in low(vr.fields) .. high(vr.fields) {
             let f = m.fields[k]
-            put_tok(mut buf, m, f.name)
+            hash_field_header(mut buf, m, f)
             if row.generics.len == 0 && row.compact == source.syntax.NO_TOKEN {
                 hash_resolved_type(mut buf, m, c, mut idx, c.field_ty[k])
                 hash_written_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
@@ -1163,9 +1328,8 @@ fn sum_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, x: u32) -> D
 }
 
 // Goes up whenever a saved key starts to bind something that it left out before.
-const KEY_REVISION: u8 = 5
+const KEY_REVISION: u8 = 6
 
-// The caller binds an anchor by the parameter's place, which a new name does not move.
 fn without_anchor(id: source.syntax.TypeId) -> source.syntax.TypeId {
     let mut bare = id
     bare.anchor = source.syntax.NO_TOKEN
@@ -1199,11 +1363,9 @@ fn hash_type_deps(
     match source.syntax.type_expr_of(m, id) {
         Named(name: n, args: a) | Qualified(name: n, args: a, ..) => {
             if let Named(..) = source.syntax.type_expr_of(m, id) {
-                for k in low(formals) .. high(formals) {
-                    if same_name(m, m.generics[k].name, n) {
-                        put_u8(mut buf, 0)
-                        return
-                    }
+                if generic_position(m, formals, n) != None {
+                    put_u8(mut buf, 0)
+                    return
                 }
             }
             if let Some((u, _, _)) = named_in(m, unit, id) {
@@ -1223,7 +1385,19 @@ fn hash_type_deps(
                 put_u8(mut buf, 0)
             }
             for i in low(a) .. high(a) {
-                hash_type_deps(mut buf, m, c, mut idx, unit, formals, m.type_args[i])
+                let arg = m.type_args[i]
+                if a.len == 2 && i == low(a) + 1 && spelled(m, n, "Inline") {
+                    if let Some((u, name, _)) = named_in(m, unit, arg) {
+                        if let Some(
+                            k,
+                        ) = constant_in(m, u, name) && types.is_integer(c.const_ty[int.widen(k)]) {
+                            put_u8(mut buf, 4)
+                            limit_hash(m, c, mut idx, mut buf, ConstantRow(int.widen(k)))
+                            continue
+                        }
+                    }
+                }
+                hash_type_deps(mut buf, m, c, mut idx, unit, formals, arg)
             }
         }
         TupleType(items: r, ..) => {
@@ -1381,14 +1555,29 @@ fn hash_written_type(
     formals: source.syntax.Range,
     id: source.syntax.TypeId,
 ) {
-    if formals.len == 0 && resolved_binds(m, idx, unit, id) {
+    let mut scope = unbound_scope()
+    scope.unit = unit
+    scope.generics = formals
+    hash_written_in(mut buf, m, c, mut idx, scope, id)
+}
+
+fn hash_written_in(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    scope: SignatureScope,
+    id: source.syntax.TypeId,
+) {
+    if scope.generics.len == 0 && resolved_binds(m, idx, scope.unit, id) {
         put_written_shape(mut buf, m, id)
-    } else if formals.len == 0 && names_bound(m, idx, unit, id) {
+    } else if scope.generics.len == 0 && names_bound(m, idx, scope.unit, id) {
         put_u8(mut buf, 0xfe)
-        hash_type_expr(mut buf, m, id)
+        hash_scoped_type(mut buf, m, scope, id)
     } else {
         put_u8(mut buf, 0xff)
-        hash_template_type(mut buf, m, c, mut idx, unit, formals, id)
+        hash_scoped_type(mut buf, m, scope, id)
+        hash_type_deps(mut buf, m, c, mut idx, scope.unit, scope.generics, id)
     }
 }
 
@@ -1410,14 +1599,44 @@ fn alias_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, a: u32) ->
     put_u8(mut buf, if bound_terms(m, def.ty) == None { 0x12 } else { 0x13 })
     put_str(mut buf, qualified_name(m, idx.owners, def.unit, def.name))
     put_u8(mut buf, def.visibility)
-    hash_generics(mut buf, m, def.generics)
+    hash_generics(mut buf, m, def.generics, true)
     hash_type_expr(mut buf, m, def.ty)
     hash_type_deps(mut buf, m, c, mut idx, def.unit, def.generics, def.ty)
     digest_bytes(buf)
 }
 
-// External signature hash strips non-anchor parameter binding names so renaming a
-// callee's parameter rechecks only the callee, never its callers.
+fn function_scope(m: source.syntax.Module, c: Ctx, i: u64) -> SignatureScope {
+    let mut scope = signature_scope(m.functions[i])
+    if let Some(row) = instance_row(c.generic.instances, GENERIC_FUNCTION, ir.narrow(i)) {
+        scope.generics = m.functions[int.widen(c.generic.instances.rows[row].template)].generics
+    }
+    scope
+}
+
+fn hash_contract(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    s: SignatureScope,
+    local: bool,
+) {
+    put_u8(mut buf, f.visibility)
+    put_bool(mut buf, f.waits)
+    put_bool(mut buf, f.noalloc)
+    put_bool(mut buf, f.source_result)
+    put_bool(mut buf, f.test)
+    put_bool(mut buf, f.codec_value)
+    put_bool(mut buf, f.secret_fn)
+    put_bool(mut buf, f.private_kernel)
+    hash_generics(mut buf, m, s.generics, local)
+    put_u32(mut buf, f.outlives.len)
+    for i in low(f.outlives) .. high(f.outlives) {
+        let (a, b) = signature_edge(m, s, i)
+        put_binding(mut buf, m, a)
+        put_binding(mut buf, m, b)
+    }
+}
+
 fn ext_fn_sig_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, g: u32) -> Digest {
     let key: u64 = int.widen(g)
     if let Some(d) = ir.map_get(idx.settled_fns, key) {
@@ -1434,52 +1653,38 @@ fn ext_fn_sig_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, g: u32) -
 fn signature_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, g: u32) -> Digest {
     let key: u64 = int.widen(g)
     let f = m.functions[key]
+    let s = function_scope(m, c, key)
+    let template = f.generics.len > 0 && !f.codec_value
     let mut buf: Bytes = ir.empty_list()
-    put_u8(mut buf, 0x20)
-    put_u8(mut buf, f.visibility)
-    put_bool(mut buf, f.waits)
-    put_bool(mut buf, f.noalloc)
-    put_bool(mut buf, f.source_result)
-    put_bool(mut buf, f.test)
-    put_bool(mut buf, f.codec_value)
-    put_bool(mut buf, f.secret_fn)
-    put_bool(mut buf, f.private_kernel)
-    put_u32(mut buf, f.generics.len)
-    if f.generics.len > 0 && !f.codec_value {
-        hash_generics(mut buf, m, f.generics)
-        put_u32(mut buf, f.params.len)
-        for k in 0u64 .. int.widen(f.params.len) {
-            let p = m.params[low(f.params) + k]
-            put_u8(mut buf, p.mode)
-            put_u32(mut buf, anchor_param_index(m, f, p.ty.anchor))
-            hash_template_type(mut buf, m, c, mut idx, f.unit, f.generics, p.ty)
-        }
-        match f.result {
-            Some(rt) => {
-                put_u8(mut buf, 1)
-                put_u32(mut buf, anchor_param_index(m, f, rt.anchor))
-                hash_template_type(mut buf, m, c, mut idx, f.unit, f.generics, rt)
-            }
-            None => put_u8(mut buf, 0),
-        }
+    put_u8(mut buf, 0x21)
+    hash_contract(mut buf, m, f, s, false)
+    put_bool(mut buf, template)
+    let count = if template {
+        int.widen(f.params.len)
     } else {
-        let sig = view c.signatures[key]
-        put_u64(mut buf, list.len(sig.params))
-        for k in 0u64 .. list.len(sig.params) {
-            put_u8(mut buf, sig.modes[k])
-            let p = m.params[low(f.params) + k]
-            put_u32(mut buf, anchor_param_index(m, f, p.ty.anchor))
-            hash_resolved_type(mut buf, m, c, mut idx, sig.params[k])
-            hash_written_type(mut buf, m, c, mut idx, f.unit, f.generics, without_anchor(p.ty))
+        list.len(c.signatures[key].params)
+    }
+    put_u64(mut buf, count)
+    for k in 0u64 .. count {
+        let p = m.params[low(f.params) + k]
+        if template {
+            put_u8(mut buf, p.mode)
+        } else {
+            put_u8(mut buf, c.signatures[key].modes[k])
+            hash_resolved_in(mut buf, m, c, mut idx, s, c.signatures[key].params[k])
         }
-        match f.result {
-            Some(rt) => {
-                put_u32(mut buf, anchor_param_index(m, f, rt.anchor))
-                hash_written_type(mut buf, m, c, mut idx, f.unit, f.generics, without_anchor(rt))
-            }
-            None => put_u32(mut buf, NONE),
-        }
-        hash_resolved_type(mut buf, m, c, mut idx, sig.result)
+        put_binding(mut buf, m, signature_binding(m, s, p.ty.anchor))
+        hash_written_in(mut buf, m, c, mut idx, s, without_anchor(p.ty))
+    }
+    if let Some(rt) = f.result {
+        put_u8(mut buf, 1)
+        put_binding(mut buf, m, signature_binding(m, s, rt.anchor))
+        hash_written_in(mut buf, m, c, mut idx, s, without_anchor(rt))
+    } else {
+        put_u8(mut buf, 0)
+    }
+    if !template {
+        hash_resolved_in(mut buf, m, c, mut idx, s, c.signatures[key].result)
     }
     digest_bytes(buf)
 }
@@ -1872,6 +2077,15 @@ fn const_dep_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, k: u32) ->
         }
     }
     hash_resolved_type(mut buf, m, c, mut idx, c.const_ty[key])
+    hash_written_type(
+        mut buf,
+        m,
+        c,
+        mut idx,
+        def.unit,
+        source.syntax.Range(start: 0, len: 0),
+        def.ty,
+    )
     if def.value.index == source.syntax.NO_BODY {
         put_u8(mut buf, 0)
     } else {
