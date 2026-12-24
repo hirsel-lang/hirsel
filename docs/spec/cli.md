@@ -642,7 +642,8 @@ command shows what `op inspect` shows and says what a refusal deletes. Type the 
 NAME@INCARNATION to approve it or `refuse` to refuse it. A group that the host has not made yet has
 no incarnation, so its NAME approves it. Any other answer decides nothing.
 Without a terminal, `--approve DIGEST` approves the plan with that digest, the 64 hexadecimal
-digits that `op inspect` shows. There is no such option for a refusal or for a retirement.
+digits that `op inspect` shows. `--decision FILE` takes the whole decision from a file instead, an
+approval or a refusal. Neither option decides a retirement.
 
 An approval counts for exactly the plan shown. The host installs the release, and the command
 follows it for up to ten minutes. It uploads nothing.
@@ -653,7 +654,7 @@ follows it for up to ten minutes. It uploads nothing.
 | creates a group | makes the group and installs its first release |
 | made the group, whose first release still waits | registers the group and installs its first release |
 | waits on a change of its Place classes | **Not available in this version** |
-| holds triggers | **Not available in this version** |
+| holds triggers | installs the release, and settles the held runs as the decision says |
 | is a member of a parked release | refused with exit 1 and `conflict`: the operator who parked the release decides all its members |
 
 On a fleet host the first release also needs a review of its placement, and no command makes one. Without
@@ -662,6 +663,25 @@ it the host refuses the approval and says that the placement has to be reviewed 
 A creation that was approved shows a decision again when nobody follows it any more, for example after the
 person who approved it left or the host restarted. Anyone who may decide can then approve the rest or
 refuse it. The digest of the creation decides nothing at that point.
+
+Runs of triggers that started on the old release and have not ended are held. `op inspect` and
+`op decide` list them by path, numbered, with their count and the reason. An approval gives each path
+one answer: `release` continues its runs on the new release, and `cancel` ends them for good. At the
+terminal, type NAME@INCARNATION and then `release` or `cancel` to give all paths the same answer.
+`--approve` does not decide such a plan. For an answer per path, write a file:
+
+```text
+host_v1.Decision(
+    plan_digest: "64 HEXADECIMAL DIGITS",
+    verdict: Approve,
+    entries: [("mail/send", Release), ("bill", Cancel)],
+)
+```
+
+The file has to answer for exactly the paths that the plan holds, or give `all: Some(Release)` or
+`all: Some(Cancel)` with `entries: []`. A plan without held triggers takes `entries: []`, and so does
+`verdict: Refuse`. The path of the file is relative to the current folder. A file that does not have this form
+exits 2. A file for another plan or with other paths exits 75. Neither sends anything.
 
 A request that this version cannot approve can still be refused, and the command says why it cannot
 be approved.
@@ -672,7 +692,7 @@ be approved.
 | the host still works on the release | 0 | `Submitted` | that of the phase | |
 | the release is installed but did not start | 1 | `Failed` | `committed` | `failed` |
 | the release failed. An installed group keeps the release it had, and a new one has none | 1 | `Failed` | `none` | `failed` |
-| the plan is another than the one shown, saved or given to `--approve` | 75 | `AwaitDecision` | `none` | `held` |
+| the plan is another than the one shown, saved or given to `--approve` or `--decision` | 75 | `AwaitDecision` | `none` | `held` |
 | the host took the approval and then holds the request on another plan | 75 | `AwaitDecision` | `none` | `held` |
 | the host lacks a package or a file of the release, or asks to confirm another text than the plan shows | 75 | `Blocked` | `none` | `unavailable` |
 | no complete answer came back, or Ctrl-C stopped the command | 75 | `Blocked` | `possible` | `unavailable` |
@@ -695,7 +715,7 @@ This version serves `hirsel login STATE --local`, reads and inspects a host oper
 or its saved plan, reads a host's groups and node ledger, retires a group, decides a held retirement, refuses a held deployment and approves a first or a later release.
 It refuses the other forms by name with exit 75: `login --invitation`, `status --context dev`, an
 absolute `--context` file, a Store operation for `op get`, `op inspect` and `op decide`, and for `op decide`
-also `--approve` with a file and the options `--decision`, `--package-store` and `--wait`. Signing in
+also `--approve` with a file, `--decision -` and the options `--package-store` and `--wait`. Signing in
 from another machine comes in a follow-up.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
@@ -845,7 +865,7 @@ The plan of a deploy that adds or changes a class shows its class line, with the
 
 Before submission the client saves the request identity, original precondition, input digest and local input coordinates in a private file under `$XDG_STATE_HOME/hirsel/operations` (default `~/.local/state/hirsel/operations`). It flushes the qualified operation ID on stderr. Resubmission takes the original bytes and request ID.
 
-**Not available in this version:** the rest of this section on `op decide`. It decides [a held retirement](#deciding-a-held-retirement) and [a held deployment](#deciding-a-held-deployment) as described there, and `--approve` takes a plan digest and no file.
+**Not available in this version:** the rest of this section on `op decide`. It decides [a held retirement](#deciding-a-held-retirement) and [a held deployment](#deciding-a-held-deployment) as described there. `--approve` takes a plan digest and no file, and `--decision` takes no standard input.
 
 `hirsel op decide OP [--decision FILE] [--wait[=DURATION]]` reads a `host_v1.Decision`. Use `--decision -` for standard input. Without a decision option the command reads an explicit verdict and any held fates from the controlling terminal. The digest identifies the exact plan returned by the host. For example, a decision with no held entries supplies `verdict: Approve, entries: []` and the plan's `plan_digest`. A refusal has no fates. An approval covers every held path or supplies a single `all: Some(Release)` or `all: Some(Cancel)`.
 

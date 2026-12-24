@@ -13,6 +13,20 @@ fn hex_json(raw: Option[Bytes]) -> String {
     }
 }
 
+// Why a run waits for a choice: it was cut off, or it started on other code, or its steps no longer
+// match. `same` says that the new release has the code the run was held by.
+fn hold_label(by: runner.fate.HeldBy) -> String {
+    match by {
+        Cut => "cut",
+        Revision(false) => "revision",
+        Revision(true) => "revision same",
+        Request(false) => "request",
+        Request(true) => "request same",
+        InDoubt(false) => "in doubt",
+        InDoubt(true) => "in doubt same",
+    }
+}
+
 fn release_facts(mut out: String, facts: platform.operator.Decision) {
     string.push(mut out, ",\"facts\":{\"stage\":")
     std.json.push_quoted(mut out, stage_label(facts.stage))
@@ -36,13 +50,29 @@ fn release_facts(mut out: String, facts: platform.operator.Decision) {
         None => string.push(mut out, ",\"migration\":null"),
     }
     let mut waiting = 0u64
+    let mut held: Map[Bytes, (u64, List[String])] = map.new()
     for row in facts.triggers.rows {
-        if let Held = row.class {
+        if let (Held, Some(by)) = (row.class, row.hold) {
             waiting += 1
+            map.update_or_insert(
+                mut held,
+                clone(row.path),
+                (0u64, []),
+                scoped fn(mut total: (u64, List[String])) {
+                    total.0 += row.count
+                    list.push(mut total.1, hold_label(by))
+                },
+            )
         }
     }
+    let mut entries: List[String] = []
+    for (path, (runs, holds)) in held {
+        list.push(
+            mut entries, "{\"path\":\(std.json.quote(string.lossy_utf8(path))),\"runs\":\(runs),\"holds\":\(strings_json(holds))}",
+        )
+    }
     string.push(
-        mut out, ",\"classes\":\(class_counts(facts.classes)),\"triggers\":{\"matched\":\(list.len(facts.triggers.rows)),\"held\":\(waiting),\"unmatched\":\(list.len(facts.triggers.unmatched))}}",
+        mut out, ",\"classes\":\(class_counts(facts.classes)),\"triggers\":{\"matched\":\(list.len(facts.triggers.rows)),\"held\":\(waiting),\"unmatched\":\(list.len(facts.triggers.unmatched)),\"entries\":\(json_list(entries))}}",
     )
 }
 
@@ -155,12 +185,13 @@ fn deployment_refusal(why: platform.operator.ClientError) -> (u8, String) {
     }
 }
 
-// VERB json HI LO ID DIGEST
+// VERB json HI LO ID DIGEST, and `more` allows words after them
 fn deployment_words(
     n: Net,
     argv: Args,
     verb: String,
     format: String,
+    more: bool,
     err: Stderr,
 ) -> Result[(platform.operator.OperatorClient, Bytes, Bytes), Exit] waits {
     let (
@@ -174,7 +205,7 @@ fn deployment_words(
         zeroable_count_arg(argv, 3, int.U64_MAX),
         std.hex.decode_string(option.unwrap_or(argument(argv, 4), "")),
         std.hex.decode_string(option.unwrap_or(argument(argv, 5), "")),
-        format == "json" && args.len(argv) == 6,
+        format == "json" && (args.len(argv) == 6 || more && args.len(argv) > 6),
     ) else {
         return Error(refuse(err, verb, "invalid local operator arguments", 64))
     }
@@ -199,7 +230,7 @@ fn refuse_deployment(
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
-    let (client, id, digest) = deployment_words(n, argv, "deploy-refuse", format, err)?
+    let (client, id, digest) = deployment_words(n, argv, "deploy-refuse", format, false, err)?
     let shown = match platform.operator.refuse_held_deployment(
         client,
         id,
@@ -268,11 +299,12 @@ fn approval_refusal(why: platform.operator.PublishError) -> (u8, String) {
     }
 }
 
-/// Approves the plan with `digest` and gives the state after it with its exit status.
+/// Approves the plan with `digest`, with `fates` for its held runs, and gives the state after it with its exit status.
 fn approve_plan(
     client: platform.operator.OperatorClient,
     id: Bytes,
     digest: Bytes,
+    fates: places.Fates,
     c: Clock,
 ) -> Result[(platform.operator.OperationStatus, u8), (u8, String)] waits {
     let read = scoped fn() -> Result[platform.operator.OperationStatus, (u8, String)] waits {
@@ -288,7 +320,7 @@ fn approve_plan(
     if review.digest != digest {
         return Ok((clone(before), OPERATION_HELD))
     }
-    let end = platform.operator.approve_deployment(client, id, before, within(c, APPROVE_MS))
+    let end = platform.operator.approve_deployment(client, id, before, fates, within(c, APPROVE_MS))
     let (state, held_status) = match end {
         Ok(_) => (read(), HELD_AGAIN),
         Error(PlanChanged) => (read(), OPERATION_HELD),
@@ -325,7 +357,7 @@ fn approve_plan(
     }
 }
 
-// deploy-approve json HI LO ID DIGEST
+// deploy-approve json HI LO ID DIGEST [release | cancel | PATH=release | PATH=cancel]...
 fn approve_deployment(
     n: Net,
     c: Clock,
@@ -334,8 +366,25 @@ fn approve_deployment(
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
-    let (client, id, digest) = deployment_words(n, argv, "deploy-approve", format, err)?
-    let shown = match approve_plan(client, id, digest, c) {
+    let (client, id, digest) = deployment_words(n, argv, "deploy-approve", format, true, err)?
+    let mut fates = runner.fate.none()
+    for i in 6u64 .. args.len(argv) {
+        let word = option.unwrap_or(argument(argv, i), "")
+        let taken = if string.contains(word, "=") {
+            runner.fate.add_held_entry(mut fates, word)
+        } else {
+            runner.fate.add_held(mut fates, word)
+        }
+        if result.is_err(taken) {
+            return Error(refuse(
+                err,
+                "deploy-approve",
+                "expected release, cancel, PATH=release or PATH=cancel",
+                64,
+            ))
+        }
+    }
+    let shown = match approve_plan(client, id, digest, fates, c) {
         Ok((take now, exit)) => match inspection_json(id, now) {
             Ok(take text) => Ok((take text, exit)),
             Error(_) => Error((RETIREMENT_UNANSWERED, "the host's answer is not complete")),

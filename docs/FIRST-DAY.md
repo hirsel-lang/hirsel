@@ -130,7 +130,7 @@ hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
 
 Review the plan before approving it, and review each later held stage before deciding it.
 
-This version has no `--wait` for `hirsel op decide`, so leave it out of the last command. It approves a later release of an installed group. It cannot approve a new group or a release that holds triggers, only [refuse](spec/cli.md#deciding-a-held-deployment) them.
+This version has no `--wait` for `hirsel op decide`, so leave it out of the last command. It approves the first or a later release of a group. It cannot approve a change of Place classes, only [refuse](spec/cli.md#deciding-a-held-deployment) it.
 
 ## Publish a library
 

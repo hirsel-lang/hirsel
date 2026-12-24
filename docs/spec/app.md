@@ -401,7 +401,7 @@ and rollback preserves the version floor. Use `rollback --revision REV
 `hirsel op decide @rollback.json`.
 
 **Not available in this version:** `--wait`, and submitting a saved review. `hirsel op decide` decides a request
-that the host already holds, and [approves](cli.md#deciding-a-held-deployment) only a later release of an installed group.
+that the host already holds, and [approves](cli.md#deciding-a-held-deployment) the first or a later release of a group, but no change of its Place classes.
 
 #### The archive's bytes
 

@@ -19,24 +19,34 @@ pub fn decision_request(
     if string.starts_with(id, "store/") {
         return Error(store_later(json, name))
     }
-    let approve = startup_cmds.cli_opt_value(commands, req, "--approve")
-    if let Some(given) = approve {
-        if !result.is_ok(std.hex.decode_fixed32(given)) {
+    let by: DecisionSource = match (
+        startup_cmds.cli_opt_value(commands, req, "--approve"),
+        startup_cmds.cli_opt_value(commands, req, "--decision"),
+    ) {
+        (Some(given), _) => {
+            if !result.is_ok(std.hex.decode_fixed32(given)) {
+                return Error(read_later(
+                    json,
+                    name,
+                    "--approve takes the plan digest that op inspect shows, 64 hexadecimal digits; a file is not available yet",
+                ))
+            }
+            ByDigest(clone(given))
+        },
+        (_, Some("-")) => {
             return Error(read_later(
                 json,
                 name,
-                "--approve takes the plan digest that op inspect shows, 64 hexadecimal digits; a file is not available yet",
+                "--decision reads a file; standard input is not available yet",
             ))
-        }
+        },
+        (_, Some(file)) => ByFile(clone(file)),
+        _ => Asked,
     }
     for (
         flag,
         instead,
     ) in [
-        (
-            "--decision",
-            "op decide asks for the decision at a terminal, or takes the plan digest with --approve",
-        ),
         ("--package-store", "this version uploads nothing when it approves a deployment"),
         ("--wait", "after the decision, wait with hirsel op get ID --wait"),
     ] {
@@ -61,7 +71,7 @@ pub fn decision_request(
             json,
             operation: DecideSaved(
                 SavedRead(context: take context, path: clone(path), wait: None),
-                take approve,
+                take by,
             ),
         ))
     }
@@ -80,7 +90,7 @@ pub fn decision_request(
         json,
         operation: DecideRequest(
             HostOperation(context: take context, hi, lo, request: take request, wait: None),
-            take approve,
+            take by,
         ),
     ))
 }
@@ -404,8 +414,8 @@ fn unapprovable(found: Inspection) -> Option[String] {
         }
         let mut held = ""
         std.json.push_json(mut held, count)
-        if held != "0" {
-            return Some("it holds triggers")
+        if (held == "0") != list.is_empty(found.held) {
+            return take unread
         }
         None
     }
@@ -487,21 +497,139 @@ fn approved_deployment(
     Some(seen_end(take end, reply))
 }
 
+// A checked `host_v1.Decision`. The answers are the words `release` and `cancel`.
+type DecisionFile {
+    digest: String,
+    refuses: bool,
+    all: Option[String],
+    entries: List[(String, String)],
+}
+
+fn decision_case(x: std.json.Json) -> Option[String] {
+    Some(
+        match std.json.as_text(std.json.field(x, "case")?)? {
+            "Release" => "release",
+            "Cancel" => "cancel",
+            other => clone(other),
+        },
+    )
+}
+
+fn decision_file(json: String) -> Option[DecisionFile] {
+    region r {
+        let Ok(doc) = std.json.parse(r, json) else {
+            return None
+        }
+        let all = std.json.field(doc, "all")?
+        let entries = std.json.field(doc, "entries")?
+        let mut out = DecisionFile(
+            digest: clone(result.ok(std.json.text_field(doc, "plan_digest"))?),
+            refuses: decision_case(std.json.field(doc, "verdict")?)? == "Refuse",
+            all: if decision_case(all)? == "Some" {
+                Some(decision_case(std.json.array_get(std.json.field(all, "fields")?, 0)?)?)
+            } else {
+                None
+            },
+            entries: [],
+        )
+        for i in 0u64 .. std.json.array_len(entries)? {
+            let entry = std.json.array_get(entries, i)?
+            let path = clone(std.json.as_text(std.json.array_get(entry, 0)?)?)
+            let answer = decision_case(std.json.array_get(entry, 1)?)?
+            list.push(mut out.entries, (take path, take answer))
+        }
+        Some(take out)
+    }
+}
+
+fn checked_decision(json: String) -> Result[DecisionFile, String] {
+    let Some(take given) = decision_file(json) else {
+        return Error("it is not a complete decision")
+    }
+    let answers = option.is_some(given.all) || !list.is_empty(given.entries)
+    if given.refuses && answers {
+        return Error("a refusal answers for no triggers")
+    }
+    if option.is_some(given.all) && !list.is_empty(given.entries) {
+        return Error("all and entries exclude each other")
+    }
+    Ok(take given)
+}
+
+// The answers of `file` as the host takes them, or why they do not fit the runs that `held` lists.
+fn file_answers(file: DecisionFile, held: List[HeldPath]) -> Result[List[String], String] {
+    if let Some(answer) = file.all {
+        if list.is_empty(held) {
+            return Error("the file answers for held triggers, and this plan holds none")
+        }
+        return Ok([clone(answer)])
+    }
+    let mut words: List[String] = []
+    for (path, answer) in file.entries {
+        let mut known = false
+        for entry in held {
+            known = known || entry.path == path
+        }
+        if !known {
+            return Error(
+                "the file answers for \(render.terminal(path)), which this plan does not hold",
+            )
+        }
+        list.push(mut words, "\(path)=\(answer)")
+    }
+    for entry in held {
+        let mut answered = false
+        for (path, _) in file.entries {
+            answered = answered || entry.path == path
+        }
+        if !answered {
+            return Error(
+                "the file has no answer for \(render.terminal(entry.path)), which this plan holds",
+            )
+        }
+    }
+    Ok(take words)
+}
+
+/// What a decision says. The words of an approval answer for the held runs.
+type Verdict = Refusal | Approval(List[String])
+
 /// Shows a held request as `op inspect` does and sends the decision for exactly that plan: the
-/// one typed at the terminal, or the approval of `approve`, a plan digest. `reviewed` is the
-/// request as a saved plan has it. `confirm` shows a text at the terminal and returns the line
+/// one typed at the terminal, the approval of `--approve`, or the one of a file. `reviewed` is the
+/// request as a saved plan has it. `open` gives the checked JSON of a decision file. `confirm` shows a text at the terminal and returns the line
 /// typed, or None when there is no terminal.
 pub fn decide_operation(
     plan: Plan,
     op: HostOperation,
     reviewed: Option[String],
-    approve: Option[String],
+    by: DecisionSource,
+    open: scoped fn(String) -> Result[String, String] waits,
     resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
     issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
     records: scoped fn(String, RequestChange) -> RequestAnswer waits,
     tell: scoped fn(String) -> () waits,
     confirm: scoped fn(String) -> Option[String] waits,
 ) -> render.Output waits {
+    let file: Option[DecisionFile] = match by {
+        ByFile(path) => {
+            let checked = match open(path) {
+                Ok(json) => checked_decision(json),
+                Error(take why) => Error(take why),
+            }
+            match take checked {
+                Ok(take given) => Some(take given),
+                Error(
+                    why,
+                ) => return declined(
+                    plan.json,
+                    plan.name,
+                    Class(Invalid()),
+                    "invalid_input", "cannot use the decision \(render.terminal(path)): \(why)",
+                ),
+            }
+        },
+        _ => None,
+    }
     let review = match host_review(plan, op, resolve, issue, records) {
         Ok(take review) => take review,
         Error(refused) => return clone(refused),
@@ -535,63 +663,112 @@ pub fn decide_operation(
     } else {
         unapprovable(found)
     }
-    let typed = match approve {
-        Some(digest) => {
-            let why = if found.retires {
-                Some("--approve takes no retirement, so nothing was decided.")
-            } else if digest != found.digest {
-                Some(
-                    "the host holds this request on the plan \(found.digest) and not on the one given to --approve, so nothing was decided.",
-                )
-            } else if let Some(reason) = barred {
-                Some(
+    let undecided = scoped fn(why: String) -> render.Output {
+        retirement_output(plan, op, undecided_end(op, plan.json, why))
+    }
+    let given: Option[(String, String)] = match (view by, view file) {
+        (ByDigest(digest), _) => Some(("--approve", clone(digest))),
+        (_, Some(read)) => Some(("--decision", clone(read.digest))),
+        _ => None,
+    }
+    let verdict: Verdict = if let Some((flag, digest)) = given {
+        if found.retires {
+            return undecided("\(flag) takes no retirement, so nothing was decided.")
+        }
+        if digest != found.digest {
+            return undecided(
+                "the host holds this request on the plan \(found.digest) and not on the one given to \(flag), so nothing was decided.",
+            )
+        }
+        let refuses = match file {
+            Some(read) => read.refuses,
+            None => false,
+        }
+        if !refuses {
+            if let Some(reason) = barred {
+                return undecided(
                     "this version cannot approve this deployment, because \(reason), so nothing was decided.",
                 )
-            } else {
-                None
             }
-            if let Some(refused) = why {
-                return retirement_output(plan, op, undecided_end(op, plan.json, refused))
-            }
-            tell(shown_review(review))
-            clone(name)
-        },
-        None => {
-            let asked = if found.retires {
-                "\(shown_review(review))Type \(shown) to approve this retirement, or refuse to refuse it: "
-            } else {
-                let choice = match barred {
-                    Some(
-                        reason,
-                    ) => "This version cannot approve this deployment, because \(reason). Type refuse to refuse it: ",
-                    None if found.registration
-                        == "proposed" => "Approving makes \(shown), installs its first release and runs it.\nType \(shown) to approve this deployment, or refuse to refuse it: ",
-                    None => "Approving installs this release, and \(render.terminal(group.group)) then runs it.\nType \(shown) to approve this deployment, or refuse to refuse it: ",
+        }
+        let answers = match file {
+            Some(read) if !read.refuses => file_answers(read, found.held),
+            None if !list.is_empty(
+                found.held,
+            ) => Error(
+                "this plan holds triggers, and --approve answers for none of them; --decision FILE does",
+            ),
+            _ => Ok([]),
+        }
+        match answers {
+            Error(why) => return undecided("\(why), so nothing was decided."),
+            Ok(words) => {
+                tell(shown_review(review))
+                if refuses {
+                    Refusal
+                } else {
+                    Approval(clone(words))
                 }
-                "\(shown_review(review))\(refusal_loss(found, false))\n\(choice)"
+            },
+        }
+    } else {
+        let asked = if found.retires {
+            "\(shown_review(review))Type \(shown) to approve this retirement, or refuse to refuse it: "
+        } else {
+            let effect = if found.registration == "proposed" {
+                "Approving makes \(shown), installs its first release and runs it."
+            } else {
+                "Approving installs this release, and \(render.terminal(group.group)) then runs it."
             }
-            let Some(answer) = confirm(asked) else {
-                let hint = if found.retires || option.is_some(barred) {
+            let choice = match barred {
+                Some(
+                    reason,
+                ) => "This version cannot approve this deployment, because \(reason). Type refuse to refuse it: ",
+                None if !list.is_empty(
+                    found.held,
+                ) => "\(effect)\nThe held runs need an answer: release continues them on the new release, cancel ends them for good.\nType \(shown) release or \(shown) cancel to approve this deployment with that answer for all of them, or refuse to refuse it. --decision FILE takes an answer for each path: ",
+                None => "\(effect)\nType \(shown) to approve this deployment, or refuse to refuse it: ",
+            }
+            "\(shown_review(review))\(refusal_loss(found, false))\n\(choice)"
+        }
+        let Some(typed) = confirm(asked) else {
+            return undecided(
+                if found.retires || option.is_some(barred) {
                     "there is no terminal to ask at, so nothing was decided."
+                } else if !list.is_empty(found.held) {
+                    "there is no terminal to ask at, so nothing was decided. Without one, --decision FILE approves this plan with an answer for its held triggers."
                 } else {
                     "there is no terminal to ask at, so nothing was decided. Without one, --approve \(found.digest) approves this plan."
-                }
-                return retirement_output(plan, op, undecided_end(op, plan.json, hint))
-            }
-            take answer
-        },
-    }
-    let refusing = typed == "refuse"
-    if !refusing && (option.is_some(barred) || typed != name) {
-        let why = if option.is_none(barred) {
-            "the answer was neither \(shown) nor refuse, so nothing was decided."
-        } else {
-            "the answer was not refuse, so nothing was decided."
+                },
+            )
         }
-        return retirement_output(plan, op, undecided_end(op, plan.json, why))
+        if typed == "refuse" {
+            Refusal
+        } else if option.is_some(barred) {
+            return undecided("the answer was not refuse, so nothing was decided.")
+        } else if list.is_empty(found.held) {
+            if typed != name {
+                return undecided(
+                    "the answer was neither \(shown) nor refuse, so nothing was decided.",
+                )
+            }
+            Approval([])
+        } else if typed == "\(name) release" {
+            Approval(["release"])
+        } else if typed == "\(name) cancel" {
+            Approval(["cancel"])
+        } else {
+            return undecided(
+                "the answer was none of \(shown) release, \(shown) cancel and refuse, so nothing was decided.",
+            )
+        }
+    }
+    let refusing = match verdict {
+        Refusal => true,
+        Approval(_) => false,
     }
     tell("hirsel: operation host/\(catalog_name(review.local))/\(op.request)\n")
-    let words: List[String] = if found.retires {
+    let mut words: List[String] = if found.retires {
         [
             if refusing {
                 "retire-refuse"
@@ -616,6 +793,11 @@ pub fn decide_operation(
             clone(op.request),
             clone(found.digest),
         ]
+    }
+    if let Approval(answers) = verdict {
+        for answer in answers {
+            list.push(mut words, clone(answer))
+        }
     }
     let seen = scoped fn(out: Bytes) -> Option[RetirementEnd] {
         if !found.retires {
