@@ -1,0 +1,484 @@
+// FAIL-17. `==` and ordering of a type that can hold itself keep the parts still to compare in
+// a worklist. Parts are compared in the order of their declaration, and the first that differ
+// end the walk.
+const EQUAL_WALK: u8 = 58
+
+const PROBE_WALK: u8 = 59
+
+const ORDER_WALK: u8 = 60
+
+// The hash of such a key takes its words in one stream. The parts off the cycle come first.
+const HASH_WALK: u8 = 57
+
+type KeyWalk {
+    walk: ValueWalk,
+    // How many of the types it visits are on the cycle. The rest are parts of those, declared
+    // after one that is.
+    cyclic: u64,
+    ordered: bool,
+    // Hashes one key into a state, whose address takes the place of the second key's.
+    hashes: bool,
+    // Ends the walk with a result, if it has one.
+    answer: u32
+}
+
+fn key_parts(m: source.syntax.Module, c: check.Checked, t: u32) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    if !types.plain(m, c.tys, c.field_ty, t) && int.widen(t) >= types.FIRST_COMPOSITE {
+        types.key_children(m, c.tys, c.field_ty, t, mut out)
+    }
+    for k in 0u64 .. list.len(out) {
+        out[k] = types.shown_type(c.tys, out[k])
+    }
+    out
+}
+
+fn payload_list(m: source.syntax.Module, c: check.Checked, t: u32, tag: u32) -> List[u32] {
+    let mut out: List[u32] = list.new()
+    for f in types.payload(m, c.tys, c.field_ty, t, tag) {
+        list.push(mut out, types.shown_type(c.tys, f))
+    }
+    out
+}
+
+// The type in `group` that is `t`, or a list of `t` when `listed`.
+fn key_place(c: check.Checked, group: List[u32], t: u32, listed: bool) -> Option[u64] {
+    if !listed {
+        return position(group, t)
+    }
+    for g in 0u64 .. list.len(group) {
+        if types.element(c.tys, group[g]) == Some(t) {
+            return Some(g)
+        }
+    }
+    None
+}
+
+// The whole body of a comparison of two values of one word, each a `t` or a list of `t`, when
+// they can hold themselves.
+fn compare_recursive(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    kind: u8,
+    t: u32,
+    listed: bool,
+    args: List[ir.ValueId],
+) -> bool {
+    let group = cycle_group(m, c, t, false)
+    let Some(place) = key_place(c, group, t, listed) else {
+        return false
+    }
+    if listed || types.element(c.tys, t) != None {
+        // Nothing to walk when the first list is empty.
+        let count = read_word(mut l, args[0], 1)
+        let walk = block(mut l, 0)
+        let here = block(mut l, 0)
+        branch(mut l, count, walk, here)
+        l.cur = Some(here)
+        let other = read_word(mut l, args[1], 1)
+        let r = if kind == ORDER_WALK {
+            three_way(mut l, types.U64, count, other)
+        } else {
+            compare(mut l, ir.Eq, types.U64, count, other)
+        }
+        ret(m, c, mut l, [r])
+        l.cur = Some(walk)
+    }
+    let target = helper(mut l, kind, group[0])
+    let which = constant(mut l, place)
+    let a = scratch_words(mut l, 1)
+    store_word(mut l, a, 0, args[0])
+    let b = scratch_words(mut l, 1)
+    store_word(mut l, b, 0, args[1])
+    let r = call(mut l, target, [ir.ByValue(which), ir.ByValue(a), ir.ByValue(b)], 1, true)
+    ret(m, c, mut l, r)
+    true
+}
+
+fn key_walk_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    root: u32,
+    kind: u8,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let ordered = kind == ORDER_WALK
+    let hashes = kind == HASH_WALK
+    let result = if hashes {
+        types.UNIT
+    } else if ordered {
+        types.U64
+    } else {
+        types.BOOL
+    }
+    let mut l = fresh(c, result, replace(mut p, blank()))
+    l.probe = kind == PROBE_WALK
+    let mut group = cycle_group(m, c, root, false)
+    let cyclic = list.len(group)
+    let mut many: List[bool] = list.new()
+    for g in 0u64 .. cyclic {
+        let t = group[g]
+        list.push(mut many, types.element(c.tys, t) != None)
+        if hashes || types.element(c.tys, t) != None || types.held(c.tys, t) != types.NO_TYPE {
+            continue
+        }
+        let n = if types.is_product(c.tys, t) {
+            1u32
+        } else {
+            types.tags(m, c.tys, t)
+        }
+        for k in 0u32 .. n {
+            let mut after = false
+            for f in payload_list(m, c, t, k) {
+                if after && position(group, f) == None {
+                    list.push(mut group, f)
+                }
+                after = after || key_place(c, group, f, false) != None
+            }
+        }
+    }
+    ir.fill(mut many, list.len(group) - cyclic, false)
+    let w = open_walk(mut l, take group, many)
+    let answer = block(
+        mut l,
+        if hashes {
+            0
+        } else {
+            1
+        },
+    )
+    let k = KeyWalk(walk: take w, cyclic: cyclic, ordered: ordered, hashes: hashes, answer: answer)
+    for g in 0u64 .. list.len(k.walk.group) {
+        if walk_key(m, c, mut l, k, g) == None {
+            return Error(ir.cat2("cannot compare ", check.checked_text(m, c, root)))
+        }
+    }
+    l.cur = Some(k.walk.done)
+    if hashes {
+        jump0(mut l, answer)
+    } else {
+        let alike = constant(mut l, 1)
+        jump1(mut l, answer, alike)
+    }
+    l.cur = Some(answer)
+    close_walk(m, c, mut l, k.walk)
+    let r = params_of(l, answer)
+    ret(m, c, mut l, r)
+    assemble(take l, mut p)
+}
+
+// Goes on when `r` says that two parts are alike. Otherwise it is the answer.
+fn compared(mut l: Lower, k: KeyWalk, r: ir.ValueId) {
+    let alike = block(mut l, 0)
+    let differ = block(mut l, 0)
+    let unit = constant(mut l, 1)
+    let same = compare(mut l, ir.Eq, types.U64, r, unit)
+    branch(mut l, same, alike, differ)
+    l.cur = Some(differ)
+    jump1(mut l, k.answer, r)
+    l.cur = Some(alike)
+}
+
+fn walk_key(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: KeyWalk,
+    g: u64,
+) -> Option[()] {
+    let t = k.walk.group[g]
+    l.cur = Some(k.walk.visits[g])
+    let at = params_of(l, k.walk.visits[g])
+    if g >= k.cyclic {
+        return compare_parts(m, c, mut l, k, [t], 0, at)
+    }
+    let payload = types.held(c.tys, t)
+    let el = types.element(c.tys, t)
+    if k.hashes || payload == types.NO_TYPE && el == None {
+        key_visit(m, c, mut l, t)
+    }
+    if payload != types.NO_TYPE {
+        let node = held_node(c, mut l, t, at[0])
+        let other = if k.hashes {
+            at[1]
+        } else {
+            held_node(c, mut l, t, at[1])
+        }
+        return walk_parts(m, c, mut l, k, [types.shown_type(c.tys, payload)], 0, [node, other])
+    }
+    if let Some(el) = el {
+        let el = types.shown_type(c.tys, el)
+        if k.hashes {
+            hash_rows(m, c, mut l, k.walk, g, el, at)
+            return Some(())
+        }
+        return compare_rows(m, c, mut l, k, g, el, at)
+    }
+    if types.is_product(c.tys, t) {
+        return walk_parts(m, c, mut l, k, payload_list(m, c, t, 0), 0, at)
+    }
+    if let Some((el, n)) = types.inline_parts(c.tys, t) {
+        let mut fs: List[u32] = list.new()
+        ir.fill(mut fs, n, types.shown_type(c.tys, el))
+        return walk_parts(m, c, mut l, k, fs, 0, at)
+    }
+    let tag = read_word(mut l, at[0], 0)
+    if k.hashes {
+        hash_word(mut l, at[1], tag)
+    } else {
+        let other = read_word(mut l, at[1], 0)
+        let tags = if k.ordered {
+            three_way(mut l, types.U64, tag, other)
+        } else {
+            compare(mut l, ir.Eq, types.U64, tag, other)
+        }
+        compared(mut l, k, tags)
+    }
+    for n in 0u32 .. types.tags(m, c.tys, t) {
+        let fs = payload_list(m, c, t, n)
+        if list.is_empty(fs) {
+            continue
+        }
+        let key = constant(mut l, int.widen(n))
+        let is = compare(mut l, ir.Eq, types.U64, tag, key)
+        let yes = block(mut l, 0)
+        let no = block(mut l, 0)
+        branch(mut l, is, yes, no)
+        l.cur = Some(yes)
+        walk_parts(m, c, mut l, k, fs, 1, at)?
+        l.cur = Some(no)
+    }
+    jump0(mut l, k.walk.next)
+    Some(())
+}
+
+fn walk_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: KeyWalk,
+    fs: List[u32],
+    from: u64,
+    at: List[ir.ValueId],
+) -> Option[()] {
+    if k.hashes {
+        hash_parts(m, c, mut l, k.walk, fs, from, at[0], at[1])
+        return Some(())
+    }
+    compare_parts(m, c, mut l, k, fs, from, at)
+}
+
+// Compare the parts whose words start at `from`. Those before the first on the cycle need no
+// visit of their own.
+fn compare_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: KeyWalk,
+    fs: List[u32],
+    from: u64,
+    at: List[ir.ValueId],
+) -> Option[()] {
+    let mut lead: List[u32] = list.new()
+    let mut n = 0u64
+    for f in fs {
+        let place = position(k.walk.group, f)
+        if place != None && option.unwrap(place) < k.cyclic {
+            break
+        }
+        list.push(mut lead, f)
+        n += words(m, c, f)
+    }
+    if n > 0 {
+        let mut a = read_words(mut l, at[0], from, n)
+        let b = read_words(mut l, at[1], from, n)
+        let r = if k.ordered {
+            ir.extend(mut a, b)
+            order_fields(m, c, mut l, lead, a, 0, n)?
+        } else {
+            same_fields(m, c, mut l, lead, a, b, 0)?
+        }
+        compared(mut l, k, r)
+    }
+    let mut end = from
+    for f in fs {
+        end += words(m, c, f)
+    }
+    let zero = constant(mut l, 0)
+    let mut i = list.len(fs)
+    while i > list.len(lead) {
+        i -= 1
+        end -= words(m, c, fs[i])
+        let g = option.unwrap(position(k.walk.group, fs[i]))
+        let skip = constant(mut l, end * 8)
+        let a = wrap(mut l, ir.Add, at[0], skip)
+        let b = wrap(mut l, ir.Add, at[1], skip)
+        if i == list.len(lead) {
+            walk_to(mut l, k.walk, g, a, b)
+        } else {
+            walk_push(mut l, k.walk.work, g, a, b, zero)
+        }
+    }
+    // Does nothing when a part closed the block.
+    jump0(mut l, k.walk.next)
+    Some(())
+}
+
+fn compare_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    k: KeyWalk,
+    g: u64,
+    el: u32,
+    at: List[ir.ValueId],
+) -> Option[()] {
+    let rows = k.walk.rows[g]
+    let a = read_word(mut l, at[0], 0)
+    let b = read_word(mut l, at[1], 0)
+    if !k.ordered {
+        let left = read_word(mut l, a, 1)
+        let right = read_word(mut l, b, 1)
+        let same = compare(mut l, ir.Eq, types.U64, left, right)
+        compared(mut l, k, same)
+    }
+    walk_rows(mut l, k.walk, g, a, b)
+    l.cur = Some(rows)
+    let row = params_of(l, rows)
+    let left = read_word(mut l, row[0], 1)
+    let right = read_word(mut l, row[1], 1)
+    let mut least = left
+    let mut shorter = left
+    if k.ordered {
+        shorter = compare(mut l, ir.Lt, types.U64, left, right)
+        least = select(mut l, shorter, left, right)
+    }
+    let item = block(mut l, 0)
+    let end = block(mut l, 0)
+    let more = compare(mut l, ir.Lt, types.U64, row[2], least)
+    branch(mut l, more, item, end)
+    l.cur = Some(end)
+    if k.ordered {
+        let alike = compare(mut l, ir.Eq, types.U64, left, right)
+        let differ = block(mut l, 0)
+        branch(mut l, alike, k.walk.next, differ)
+        l.cur = Some(differ)
+        let lengths = three_way(mut l, types.U64, left, right)
+        jump1(mut l, k.answer, lengths)
+    } else {
+        jump0(mut l, k.walk.next)
+    }
+    l.cur = Some(item)
+    let most = if k.ordered {
+        select(mut l, shorter, right, left)
+    } else {
+        left
+    }
+    let unit = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, row[2], unit)
+    // The end of the shorter list needs an entry too.
+    walk_rest(mut l, k.walk, g, row, next, most)
+    let size = element_size(m, c, el)
+    let mut items: List[ir.ValueId] = list.new()
+    for rows in [row[0], row[1]] {
+        list.push(mut items, element_address(mut l, rows, row[2], size))
+    }
+    compare_parts(m, c, mut l, k, [el], 0, items)
+}
+
+// Hash a key of `n` words that can hold itself into the state at slot `base`.
+fn hash_recursive(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+    base: u32,
+) -> bool {
+    let group = cycle_group(m, c, types.shown_type(c.tys, t), false)
+    let Some(place) = position(group, types.shown_type(c.tys, t)) else {
+        return false
+    }
+    let target = helper(mut l, HASH_WALK, group[0])
+    let which = constant(mut l, place)
+    let value = scratch_words(mut l, list.len(v))
+    store_words(mut l, value, 0, v)
+    let state = slot_address(mut l, base)
+    let _ = call(
+        mut l,
+        target,
+        [ir.ByValue(which), ir.ByValue(value), ir.ByAddress(state)],
+        0,
+        true,
+    )
+    true
+}
+
+fn hash_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    w: ValueWalk,
+    g: u64,
+    el: u32,
+    at: List[ir.ValueId],
+) {
+    let source = read_word(mut l, at[0], 0)
+    let total = read_word(mut l, source, 1)
+    hash_word(mut l, at[1], total)
+    clone_rows_from(mut l, w, g, total, source, at[1])
+    l.cur = Some(w.rows[g])
+    let row = params_of(l, w.rows[g])
+    let count = read_word(mut l, row[0], 1)
+    let unit = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, row[2], unit)
+    walk_rest(mut l, w, g, row, next, count)
+    let item = element_address(mut l, row[0], row[2], element_size(m, c, el))
+    hash_parts(m, c, mut l, w, [el], 0, item, row[1])
+}
+
+fn hash_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    w: ValueWalk,
+    fs: List[u32],
+    from: u64,
+    value: ir.ValueId,
+    state: ir.ValueId,
+) {
+    let mut later: List[(u64, u64)] = list.new()
+    for (t, at) in placed_parts(m, c, fs, from) {
+        if let Some(g) = position(w.group, t) {
+            list.push(mut later, (g, at))
+            continue
+        }
+        let part = read_words(mut l, value, at, words(m, c, t))
+        let word = hashed_part(m, c, mut l, t, part)
+        hash_word(mut l, state, word)
+    }
+    visit_later(mut l, w, later, value, state, false)
+}
+
+fn hash_word(mut l: Lower, state: ir.ValueId, word: ir.ValueId) {
+    let v = read_words(mut l, state, 0, 5)
+    let mut s = Sip(a: v[0], b: v[1], c: v[2], d: v[3])
+    compress_word(mut l, mut s, word)
+    let eight = constant(mut l, 8)
+    let length = wrap(mut l, ir.Add, v[4], eight)
+    store_words(mut l, state, 0, [s.a, s.b, s.c, s.d, length])
+}
+
+// The address of what the holder at `value` holds.
+fn held_node(c: check.Checked, mut l: Lower, t: u32, value: ir.ValueId) -> ir.ValueId {
+    let skip = constant(
+        mut l,
+        match c.tys[int.widen(t)] {
+            types.BoxOf(_) => 0,
+            _ => 8,
+        },
+    )
+    let node = read_word(mut l, value, 0)
+    wrap(mut l, ir.Add, node, skip)
+}

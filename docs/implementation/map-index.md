@@ -129,6 +129,10 @@ inline `MapHashAddWord` operations for n ≤ 64 and as one `MapHashAddBytes` abo
 give the same stream. A fixed array of any other item type enters as the word n followed by
 each item's words.
 
+A key type that can hold itself is hashed by a walk, so that a deep key needs no deep call
+stack. For each value the walk reaches, the variant's tag or the list's length enters first, then
+the parts that cannot lead back to the type, one word each, and then the parts that can.
+
 **Derived keys.** The run's Map key K is 128 bits the launcher draws from host entropy at
 entry, in every run, a replay included. It is not an input at the replay point
 ([CAP-8](../spec/capabilities.md#cap-8-the-replay-point)), no recording holds it, and a replay
