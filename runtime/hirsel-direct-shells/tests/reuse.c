@@ -822,6 +822,8 @@ int main(int argc, char **argv) {
         if (!pid) {
             struct rlimit core = {0, 0};
             assert(!setrlimit(RLIMIT_CORE, &core));
+            // A recording has room for one run, and that is the parent's.
+            assert(!unsetenv("HIRSEL_PROFILE") && !unsetenv("HIRSEL_PROFILE_TASKS"));
             HirselCoreOsConfig alone = {.root_limit = 1UL << 20};
             hirsel_core_os_run_with_sources(&alone, NULL, NULL, cached ? overstep_cached : overstep_new);
             _exit(0);
