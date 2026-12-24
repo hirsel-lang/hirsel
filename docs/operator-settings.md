@@ -918,7 +918,7 @@ The native host binds this `u64` at startup. Default: 1048576. Positive guest by
 
 ## `host.prof.cpu_hz`
 
-The native host binds this `u64` at startup. Default: 997, or one below a tenth of `/proc/sys/kernel/perf_event_max_sample_rate` when that ceiling is under 4000 (99 Hz for a ceiling of 1000). CPU sampling frequency in Hz for an explicit run or attach. Linux refuses a rate above the ceiling. macOS accepts up to 1000000 Hz.
+The native host binds this `u64` at startup. Default: 997, or one below a tenth of `/proc/sys/kernel/perf_event_max_sample_rate` when that ceiling is under 4000 (99 Hz for a ceiling of 1000). A lower rate keeps more of the program's work in the samples, but a ceiling at or below the kernel's clock rate still stops the sampler at every sample. CPU sampling frequency in Hz for an explicit run or attach. Linux refuses a rate above the ceiling. macOS accepts up to 1000000 Hz.
 
 <a id="host-prof-stack-bytes"></a>
 

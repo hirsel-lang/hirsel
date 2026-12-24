@@ -14,30 +14,43 @@ const SAMPLED_HEALTHY: f64 = 0.9
 // often puts the wrong one of two functions first.
 const RANKING_SAMPLES: f64 = 20.0
 
-// The primary event's totals over the whole capture. `counted` is None when
-// `uncounted` says why there is no count.
+// Below this share the sampled total is called low. The first periods of a
+// capture and a counter's own start account for less.
+const SAMPLED_CLOSE: f64 = 0.99
+
+// One event's totals over the whole capture. `counted` is None when `uncounted`
+// says why there is no count, and `estimated` when its counter took turns on
+// the hardware, so the kernel saw only a part of the work.
 pub type CpuTotals {
+    event: String,
     unit: String,
     sampled: u64,
     counted: Option[u64],
     uncounted: String,
+    estimated: bool,
     throttled: u64,
     kept: u64,
     lost: u64,
 }
 
 // None for a capture that keeps no totals.
-fn cpu_totals(p: hprof_format.Hprof) -> Result[Option[CpuTotals], String] {
+fn cpu_totals(p: hprof_format.Hprof, event: String) -> Result[Option[CpuTotals], String] {
     let lost = require_counter(p, "samples_lost")?
-    let Some(sampled) = hprof_format.meta_u64(p, "cpu_period_sampled")? else {
+    let Some(sampled) = hprof_format.meta_u64(p, "cpu_period_sampled.\(event)")? else {
         return Ok(None)
     }
     Ok(Some(CpuTotals(
-        unit: option.unwrap_or(hprof_format.meta_get(p, "primary_unit"), "events"),
+        event: clone(event),
+        unit: if event == "cpu-clock" {
+            "nanoseconds"
+        } else {
+            clone(event)
+        },
         sampled: sampled,
-        counted: hprof_format.meta_u64(p, "cpu_period_counted")?,
-        uncounted: option.unwrap_or(hprof_format.meta_get(p, "cpu_period_uncounted"), ""),
-        throttled: require_counter(p, "cpu_throttled")?,
+        counted: hprof_format.meta_u64(p, "cpu_period_counted.\(event)")?,
+        uncounted: option.unwrap_or(hprof_format.meta_get(p, "cpu_period_uncounted.\(event)"), ""),
+        estimated: hprof_format.meta_u64(p, "cpu_period_estimated.\(event)")? == Some(1),
+        throttled: require_counter(p, "cpu_throttled.\(event)")?,
         kept: list.len(p.cpu_samples),
         lost: lost,
     )))
@@ -57,13 +70,23 @@ fn sampled_share(t: CpuTotals) -> Option[f64] {
     }
 }
 
-// The figures an event's samples are held against. Every event is sampled at one rate
-// into the same buffers, but only the primary one is also counted.
+// Whether an event without a count of its own is held to the primary event's. Every
+// event is sampled at one rate into the same buffers, so a hole in one is a sign
+// of holes in the others.
+fn borrows(c: EventClasses) -> bool {
+    match (c.totals, c.primary) {
+        (Some(own), Some(_)) => option.is_none(own.counted),
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+// The figures an event's samples are held against.
 fn held_against(c: EventClasses) -> Option[CpuTotals] {
-    if option.is_some(c.totals) {
-        clone(c.totals)
-    } else {
+    if borrows(c) {
         clone(c.primary)
+    } else {
+        clone(c.totals)
     }
 }
 
@@ -72,7 +95,7 @@ fn held_against(c: EventClasses) -> Option[CpuTotals] {
 fn ran_an_interval(t: CpuTotals, hz: u64) -> bool {
     let ns_scale = match t.unit {
         "cycles" => 10000000000u64,
-        "ns" => 1000000000u64,
+        "nanoseconds" => 1000000000u64,
         _ => return false,
     }
     match t.counted {
@@ -104,16 +127,16 @@ fn shortfall(c: EventClasses, t: CpuTotals) -> String {
         "samples the kernel took"
     }
     let cause = if t.throttled != 0 {
-        ". The kernel throttled sampling \(plural(t.throttled, "time")): lower host.prof.cpu_hz"
+        ". The kernel throttled sampling \(plural(t.throttled, "time")): lower host.prof.cpu_hz, or raise kernel.perf_event_max_sample_rate if it is no higher than the kernel's clock rate"
     } else if t.lost != 0 {
         ". \(plural(t.lost, "record")) did not fit the sample buffers: lower host.prof.cpu_hz"
     } else {
         ""
     }
-    let which = if option.is_some(c.totals) {
-        ""
-    } else {
+    let which = if borrows(c) {
         " of the primary event, taken beside these,"
+    } else {
+        ""
     }
     "The CPU samples\(which) stand for \(share)% of the \(whole), and the rest could change the order\(cause)"
 }
@@ -155,7 +178,66 @@ fn unranked(c: EventClasses) -> Option[String] {
     None
 }
 
-fn write_totals(mut b: std.json.Builder, t: CpuTotals) {
+// Whether the samples stand for noticeably less than the counter saw.
+fn sampled_low(t: CpuTotals) -> bool {
+    match (t.counted, sampled_share(t)) {
+        (Some(_), Some(share)) => float.lt(share, SAMPLED_CLOSE),
+        _ => false,
+    }
+}
+
+// What a reader must know before using an event's figures.
+fn totals_note(t: CpuTotals) -> Option[String] {
+    let mut notes: List[String] = []
+    if sampled_low(t) {
+        list.push(
+            mut notes,
+            "The total comes from the counter. The sampled total is low, and the missing part can shift the functions' percentages",
+        )
+    }
+    if t.estimated {
+        list.push(
+            mut notes,
+            "The count is an estimate, because its counter took turns on the hardware",
+        )
+    }
+    if option.is_none(t.counted) {
+        list.push(mut notes, "Not counted: \(t.uncounted). The sampled total can be low")
+    }
+    if list.is_empty(notes) {
+        None
+    } else {
+        let mut text = ""
+        string.join(mut text, notes, ". ")
+        string.push(mut text, ".")
+        Some(take text)
+    }
+}
+
+// One line of `prof summary` for each event.
+fn totals_text(t: CpuTotals) -> String {
+    let mut out = "  \(t.event): \(t.sampled) sampled"
+    if let Some(counted) = t.counted {
+        let about = if t.estimated {
+            "about "
+        } else {
+            ""
+        }
+        string.push(mut out, ", \(about)\(counted) counted")
+        if let Some(share) = sampled_share(t) {
+            string.push(mut out, " (")
+            std.float.push_fixed64(mut out, share * 100.0, 1)
+            string.push(mut out, "%)")
+        }
+    }
+    if let Some(note) = totals_note(t) {
+        string.push(mut out, ". \(note)")
+    }
+    string.push(mut out, "\n")
+    take out
+}
+
+pub fn write_totals(mut b: std.json.Builder, t: CpuTotals) {
     std.json.begin_object(mut b)
     std.json.builder_key(mut b, "sampled_period")
     prof_export.write_count(mut b, t.sampled)
@@ -167,12 +249,15 @@ fn write_totals(mut b: std.json.Builder, t: CpuTotals) {
     if option.is_none(t.counted) {
         std.json.builder_field_str(mut b, "uncounted", t.uncounted)
     }
+    std.json.builder_key(mut b, "estimated")
+    std.json.builder_bool(mut b, t.estimated)
     std.json.builder_key(mut b, "sampled_fraction")
     prof_export.write_real(mut b, sampled_share(t))
     std.json.builder_key(mut b, "required_fraction")
     std.json.builder_f64(mut b, SAMPLED_COVERAGE)
     std.json.builder_key(mut b, "throttled")
     prof_export.write_count(mut b, t.throttled)
+    std.json.builder_field_opt_str(mut b, "note", totals_note(t))
     std.json.end_object(mut b)
 }
 

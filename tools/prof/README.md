@@ -149,7 +149,7 @@ threads, but totals read low for many threads that each run briefly. In
 frequency mode each of these counts also starts at a period of one, which adds
 small samples at the start. Every sample carries its own period as its weight.
 `coverage.sampling` compares the sampled total with a counted one, so it shows
-how much is missing. The counter adds about 1 µs to each switch between threads
+how much is missing. Each counter adds about 1 µs to each switch between threads
 and 8 µs to each thread start.
 
 In JSON, `quality.perf_buffers` reports peak concurrent rings, data bytes per

@@ -59,9 +59,9 @@ The default path is `profile.hprof`.
 
 A `.hprof` is a self-contained, plain single-file binary archive framed in typed
 little-endian sections with an 8-byte magic header (`HPROF\0\0\1`), format
-version `4`, reserved flags (`0`), section count, framed sections (`u16` tag,
+version `5`, reserved flags (`0`), section count, framed sections (`u16` tag,
 `u16` flags, `u64` byte length, payload), and a trailing IEEE CRC-32 checksum
-covering the header and all sections. Readers accept only version `4` and refuse
+covering the header and all sections. Readers accept only version `5` and refuse
 unknown magic, unsupported versions, unknown section tags, cyclic callsite
 ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. The
 refusal of another version names both versions and asks for a new capture or
@@ -104,9 +104,11 @@ host-stack sample in `cpu_sample` names the task and source site that called it.
 `samples_total`, `samples_lost`, `stacks_truncated`, `unwind_failed`,
 `unresolved_samples`, `host_root_samples`, `fiber_root_samples` and
 `kernel_samples`. A capture with CPU sampling adds `cpu_scope_requested` and
-`cpu_scope_achieved`. On Linux it also adds `cpu_period_sampled`,
-`cpu_throttled`, and either `cpu_period_counted` or, with the reason there is no
-count, `cpu_period_uncounted`. A Linux attach to a Hirsel program adds
+`cpu_scope_achieved`. On Linux it also adds, for each sampled `EVENT`,
+`cpu_period_sampled.EVENT`, `cpu_throttled.EVENT`, and either
+`cpu_period_counted.EVENT` or, with the reason there is no count,
+`cpu_period_uncounted.EVENT`. `cpu_period_estimated.EVENT` is 1 when the count is
+an estimate. A Linux attach to a Hirsel program adds
 `compiler_remarks` = `missing` when the profile holds no compiler remarks.
 
 Addresses, timestamps, run times and sample periods are stored as exact
@@ -174,24 +176,39 @@ capture records kernel-reported losses. The observer binds [CPU frequency](../op
 refuses a rate above `/proc/sys/kernel/perf_event_max_sample_rate` before it builds
 or starts the program, naming the setting and the ceiling.
 
-Close to that ceiling the kernel throttles the sampler: it stops the event until
-the next timer tick, and the time in between leaves no sample. So the default rate
-is 997 Hz only when the ceiling is at least 4000. Below that it is one below a
-tenth of the ceiling, 99 Hz for a ceiling of 1000.
+The kernel throttles the sampler by stopping the event until the next timer
+tick, and the time in between leaves no sample. It allows each event the
+ceiling divided by its clock rate in samples per tick. So the default rate is
+997 Hz only when the ceiling is at least 4000. Below that it is one below a
+tenth of the ceiling, 99 Hz for a ceiling of 1000. A lower rate loses less, but
+it does not avoid throttling. When the ceiling is no higher than the clock
+rate, as with a ceiling of 1000 and a 1000 Hz clock, each tick allows one
+sample, so every sample stops the event for the rest of its tick. At 99 Hz that
+is about 5% of the time.
 
-Beside the sampled primary event, the profiler opens the same event as a plain
+Beside each sampled event, the profiler opens the same event as a plain
 counter, which throttling does not stop. On a machine with two types of core it
 opens one counter for each type. A hardware event that follows a thread counts on one
 type only, so an attach also opens a second sampling ring per thread and hardware event.
-`cpu_period_sampled` is the sum of the sampled periods, `cpu_period_counted` is the counter's total, and
-`cpu_throttled` is how often the kernel throttled the sampler. For `cpu-clock`
+
+Counters and samplers use the same few hardware counters. If they do not all
+fit, the kernel makes them take turns, and the samples would suffer. So before
+it starts the program, the profiler asks the kernel which counters fit beside
+all of the samplers and the kernel's own lockup detector. It adds them in the
+order of the events and leaves the others out. Their events have no count, and
+the reports say so. A counter that still took turns, because another program
+used the hardware, has its count scaled up, and the reports call it an
+estimate.
+
+`cpu_period_sampled.EVENT` is the sum of the sampled periods, `cpu_period_counted.EVENT` is the counter's
+total, and `cpu_throttled.EVENT` is how often the kernel throttled the sampler. For `cpu-clock`
 without `--kernel`, the count is at most the user time of the exited program,
 because that counter includes kernel time. [Coverage](#coverage) compares the totals.
 
-`cpu_period_sampled` must be the sum of the periods in the kernel's sample file, or at least
+`cpu_period_sampled.EVENT` must be the sum of that event's periods in the kernel's sample file, or at least
 that sum when a rolling window has evicted samples. Any other total refuses the capture. A
-hardware cycle count below half the sampled total is not used as a count, and
-`cpu_period_uncounted` says so. A finished program must also have a valid exit code or signal,
+hardware count below half the sampled total is not used as a count, and
+`cpu_period_uncounted.EVENT` says so. A finished program must also have a valid exit code or signal,
 and its image must be for the processor the capture names.
 
 Full Linux captures choose power-of-two data pages per ring from the stack
@@ -822,7 +839,8 @@ have no name or no complete stack. Any quality warning makes the verdict
 of the `total` and of each `class`: `user`, `kernel`, `contradictory` and
 `unknown`. The four classes add up to the total. `evidence` splits the same
 total into `perf_mode`, `address` and `none`. No period is dropped or
-rescaled. Skid by itself leaves the verdict alone, since a few contradictory
+rescaled. On Linux `sampling` holds the event's sampled total beside its
+[counted](#coverage) one. Skid by itself leaves the verdict alone, since a few contradictory
 samples are normal in a user-only capture.
 
 Application events that the recorder refused, received too late or evicted, and incidents that
@@ -856,17 +874,30 @@ be trusted. The rows are then empty, `reason` says why, and the summary warns
 with `low_cpu_coverage`. At half and above, the coverage figure shows how much
 can still be hidden.
 
-For the primary event of a Linux capture, `coverage` also has a `sampling` object:
-`sampled_period`, `counted_period`, `uncounted`, `sampled_fraction`,
-`required_fraction` and `throttled`. A ranking needs samples for at least 75% of
+For each event of a Linux capture, `coverage` and `quality.cpu_classes` also have a
+`sampling` object: `sampled_period`, `counted_period`, `uncounted`, `estimated`,
+`sampled_fraction`, `required_fraction`, `throttled` and `note`. The text of `prof summary`
+gives the same totals for each event. When the samples stand for less than 99% of
+the count, `note` says that the total comes from the counter and that the
+sampled total is low. It also says when a count is an estimate or is absent.
+
+The part that is missing can also shift the percentages of functions. A
+sampler stopped for the rest of a tick misses more instructions in code that
+runs many per cycle than in code that waits for memory. With a ceiling of 1000 and
+functions that each run for longer than a tick, a function that ran 72% of the
+instructions got 57% to 64% at 99 Hz, from samples of two thirds of them. That ranking
+is withheld. Shares of cycles stayed within about a point. Rank functions by `cycles`, and do not compare percentages of other
+events when `sampled_fraction` is low.
+
+A ranking needs samples for at least 75% of
 the counted period. Below that it is withheld, because the missing time does not
 fall evenly on every function. `reason` states the share and, if the
-kernel throttled the sampler, says to lower `host.prof.cpu_hz`. Below 90% the
+kernel throttled the sampler, says to lower `host.prof.cpu_hz` or raise the ceiling. Below 90% the
 ranking is shown and the summary warns with `cpu_sampling_shortfall`. Without a
-counted total, `uncounted` says why there is none and the summary warns with
-`uncounted_cpu_total`. The share is then the samples kept out of those kept and lost, and
-null when none was lost. Every other event is sampled at the same rate into the same buffers but not
-counted, so it is held to the primary event's share.
+counted total, `uncounted` says why there is none, and for the primary event the summary warns
+with `uncounted_cpu_total`. The share is then the samples kept out of those kept and lost, and
+null when none was lost. Every other event is sampled at the same rate into the same buffers, so one
+without a count is held to the primary event's share.
 
 The folded, pprof and timeline exports keep every sample at any coverage. The timeline lists every
 warning of `quality` in `coverage.warnings`, with those of the selection after them. The pprof
