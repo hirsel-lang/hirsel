@@ -5,17 +5,20 @@
 
 const STREAMS: u64 = 568
 
-const WORKERS: u64 = 6712
+const WORKERS: u64 = 6736
 
-const TASKS: u64 = 64056
+const TASKS: u64 = 236336
 
 const TASK_BYTES: u64 = 352
 
 const THREAD_ROWS: u64 = 256
 
-const WORKER_ROWS: u64 = 256
+const WORKER_ROWS: u64 = 1024
 
 const WORKER_BYTES: u64 = 224
+
+// Each worker has 18 totals.
+const WORKER_TOTALS: u64 = 18
 
 const SEGMENT: u64 = 65536
 
@@ -467,13 +470,13 @@ fn read_turn(mut r: Reading, raw: Bytes, at: u64) -> Result[Option[u64], String]
     let turn = word(raw, at + 24)?
     let code = who & 65535
     let worker = (who >> 16) & 65535
-    if code < 80 || code > 84 || worker >= WORKER_ROWS || turn >> 56 != 0 || ts < r.attached {
+    if code < 80 || code > 84 || turn >> 48 != 0 || ts < r.attached {
         return Error(damaged("queue row"))
     }
     if unit == 0 {
         return Ok(None)
     }
-    add(mut r, ts, who >> 32, 27, [code, 13, unit, (turn << 8) | worker])
+    add(mut r, ts, who >> 32, 27, [code, 13, unit, (turn << 16) | worker])
     Ok(Some(ts))
 }
 
@@ -629,7 +632,7 @@ pub fn read(d: Dir, path: String, rolling: bool) -> Result[Recording, String] wa
 
 fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, String] waits {
     let st = std.file.stat(mut f) ?=> |_| "could not read file: \(path)"
-    let mut head: Bytes = list.with_capacity(SEGMENT)
+    let mut head: Bytes = list.with_capacity(TASKS)
     if st.size < 8 {
         return Error("unsupported task recording")
     }
@@ -747,17 +750,29 @@ fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, 
         if held > records || held_counters > counters {
             return Error(damaged("record count"))
         }
-        // Without a wrap only the record being written can be missing. A thread beyond the
-        // last row counts on the first one and keeps none of its records.
+        // Without a wrap only the record being written can be missing.
         let (cause, first, last) = if wrapped {
             ("evicted", attached, option.unwrap_or(oldest, end))
-        } else if i == 0 && writers == THREAD_ROWS {
-            ("lost", attached, end)
         } else {
             ("lost", last_event, end)
         }
         add_gap(mut r, i, cause, "events", records - held, first, last)?
         add_gap(mut r, i, cause, "counter", counters - held_counters, first, last)?
+    }
+    // Threads beyond the last row share one more, and none of their records is kept.
+    let rowless = STREAMS + 24 * THREAD_ROWS
+    let records = word(head, rowless + 8)?
+    let counters = word(head, rowless + 16)?
+    if records != 0 || counters != 0 {
+        if writers != THREAD_ROWS {
+            return Error(damaged("thread"))
+        }
+        let w = view r.out.writers[0]
+        let all = (sum(w.records, records)?, sum(w.counters, counters)?)
+        r.out.writers[0].records = all.0
+        r.out.writers[0].counters = all.1
+        add_gap(mut r, 0, "lost", "events", records, attached, end)?
+        add_gap(mut r, 0, "lost", "counter", counters, attached, end)?
     }
     let memory_lost = word(head, 112)?
     if memory_lost != 0 {
@@ -923,13 +938,21 @@ fn read_queues(
             through = std.order.max(through, option.unwrap_or(oldest, r.out.end_ns))
         }
     }
-    if missing + unfollowed != 0 {
+    // Workers beyond the last row keep neither their queues' rows nor their totals.
+    let rowless = WORKERS + WORKER_BYTES * WORKER_ROWS
+    let beyond = word(head, rowless + 16)?
+    if beyond > 65536 {
+        return Error(damaged("worker count"))
+    }
+    let apart = sum(unfollowed, sum(word(head, rowless)?, WORKER_TOTALS * beyond)?)?
+    let absent = sum(missing, apart)?
+    if absent != 0 {
         if list.is_empty(r.out.writers) {
             return Error(damaged("queue block"))
         }
         let count = r.out.writers[0].counters
-        r.out.writers[0].counters = sum(count, missing + unfollowed)?
-        r.explained_counters[0] = sum(r.explained_counters[0], missing + unfollowed)?
+        r.out.writers[0].counters = sum(count, absent)?
+        r.explained_counters[0] = sum(r.explained_counters[0], absent)?
         let (cause, last) = if given > room.blocks {
             ("evicted", through)
         } else {
@@ -938,7 +961,7 @@ fn read_queues(
         let first = r.attached
         let end = r.out.end_ns
         add_gap(mut r, 0, cause, "counter", missing, first, last)?
-        add_gap(mut r, 0, "lost", "counter", unfollowed, first, end)?
+        add_gap(mut r, 0, "lost", "counter", apart, first, end)?
     }
     Ok(())
 }
@@ -1053,7 +1076,7 @@ fn add_process_totals(mut r: Reading, head: Bytes, end: u64) -> Result[(), Strin
             return Error(damaged("worker thread"))
         }
         if tid != 0 {
-            for j in 0u64 .. 18 {
+            for j in 0u64 .. WORKER_TOTALS {
                 let kind = if j < 5 {
                     14u64
                 } else {

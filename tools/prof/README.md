@@ -311,8 +311,8 @@ still held for the joiner. Task 0 holds bytes outside tracked tasks.
 These aggregates are separate from sampled `--mem` traffic. The producer
 exports no block addresses, payloads or credentials.
 
-The run tracks up to 256 writers, 8,192 tasks, 65,536 live blocks
-(32 probes per lookup), 1,048,576 queue turns shared by the workers and
+The run tracks up to 256 writers, 1,024 workers, 8,192 tasks, 65,536 live blocks
+(32 probes per lookup), 1,044,480 queue turns shared by the workers and
 64 MiB of records.
 Kind 28 reports losses, and lost counters apart from lost task records.
 After a retention lookup overflows, subsequent peak and end counts stay
@@ -342,7 +342,7 @@ then the following little-endian u64 words and no payload.
 | 26 | unit, state, cause, pending | Unit state change |
 | 27 | counter, entity kind, ID, value | Producer counter, including tiered pager codes 47–54 |
 | 27 | 32–79, 3, 0, value | Process-wide transfer counters on task zero |
-| 27 | 80–84, 13, unit, turn × 256 + worker | Ready, injected or spill post, ready or injected claim. Kept in the queue blocks |
+| 27 | 80–84, 13, unit, turn × 65,536 + worker | Ready, injected or spill post, ready or injected claim. Kept in the queue blocks |
 | 27 | 85–89, 14, worker, count | Claim, empty, fresh work, shutdown, park attempt |
 | 27 | 90–102, 15, worker, value | Worker totals in `worker_totals` column order, one set per pool |
 | 27 | 103–106, 16, 0, value | Wake attempts, wakes sent, refund batches and refunded bytes since the last pool ended |

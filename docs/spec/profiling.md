@@ -1642,7 +1642,7 @@ the witnessed source, destination and object. Timer, external and unresolved
 wakes end the measured chain. Latest reads and publishes do not park.
 
 A `--tasks` program writes its runtime records into shared memory that `prof` makes
-before it starts the program: 103,611,288 bytes (99 MiB), all of it present from the
+before it starts the program: 103,783,568 bytes (99 MiB), all of it present from the
 start, on top of what the program itself uses. The size is fixed. When the machine or
 its container cannot give that much, `prof` says so and does not start the program. The
 memory outlives the program, so a run that crashes or is killed still gives a profile
@@ -1656,8 +1656,12 @@ The memory holds:
   finds every row in use is counted as a lost task record.
 - the latest 1,044,480 queue posts and claims, in 4,096 blocks of 255. A worker fills
   one block at a time, so the oldest of a busy worker can go first.
+- the totals of 1,024 workers, the most that `build.workers` can ask for. A machine with
+  more CPUs can start more by default. Their totals and the rows of their queues are
+  counted as lost.
 - the latest 67,108,864 bytes of other records, in 1,024 segments of 65,536 bytes that
-  up to 256 threads share. A new segment replaces the oldest whole one.
+  up to 256 threads share. A new segment replaces the oldest whole one. What further
+  threads try to record there is counted as lost.
 
 So a long run keeps its newest records and counts exactly how many older ones it
 replaced. They are `evicted`, not lost. Recording goes on after the memory is full.
@@ -1780,9 +1784,9 @@ with the same layout:
 | Part | Place | Content |
 | --- | --- | --- |
 | Header | 0 | The magic `HIRSOBS7`, the file's size, how many task rows, queue blocks and event segments it has room for, then the times of the start and end and the counts, 568 bytes in all |
-| Threads | 568 | 256 of thread ID, records tried, counters tried (u64 each) |
-| Workers | 6,712 | 256 of 224 bytes: queue rows tried, thread ID, worker totals |
-| Tasks | 64,056 | Rows of 352 bytes, then one more with the totals of the replaced tasks |
+| Threads | 568 | 256 of thread ID, records tried, counters tried (u64 each), then one more that counts for all further threads |
+| Workers | 6,736 | 1,024 of 224 bytes: queue rows tried, thread ID, worker totals. One more counts the queue rows of all further workers and, 16 bytes in, those workers |
+| Tasks | 236,336 | Rows of 352 bytes, then one more with the totals of the replaced tasks |
 | Queues | after the tasks | Blocks of 8,192 bytes: open, rows, queue, number of the first row, then rows of 32 bytes |
 | Events | after the queues | Segments of 65,536 bytes: number, bytes used, then records |
 
