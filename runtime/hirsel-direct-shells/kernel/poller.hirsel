@@ -7,6 +7,13 @@
 // never enters a task, owns a guest buffer or submits a write. It reads a socket
 // only into a UDP group's own intake. Stack and member tickets can detach before
 // a late CQE.
+//
+// Lock order: the lock that opens the reactor, the poll lock, the list of units on supplied
+// clocks (pool + 40), a worker, worker 0 for its timers, a unit's child notices. Nothing
+// under the poll lock runs a program's code or a destructor, so a socket never closes there.
+// `hirsel_core_io_closed` takes the poll lock with no kernel lock held: a channel only moves
+// owners under its lock, and a task unlocks before it parks. An adapter may hold a lock of
+// its own, such as the launcher's rights, because nothing under the poll lock takes one.
 type DirectPoll {
     lock: u64,
     thread: u64,
@@ -181,13 +188,15 @@ fn poll_rows(p: u64, rows: u64, n: u64) noalloc {
 // descriptor closes. While its row lives, the word at 0 holds the first waiting ticket
 // in the low 56 bits, chained through `next`, and above it: bit 63 registered for reads,
 // 62 for writes, 61 a read event that no wait has used, 60 the same for writes, 59 hung
-// up, and 58 a socket that another process can hold too. Only the holder of the poll lock changes the word. The registration's key is
-// 1 << 63 | the designation, so an event of a closed socket finds no row.
+// up, and 58 a socket that another process can hold too. Only the holder of the poll lock
+// changes the word. The registration's key is 1 << 63 | the designation, so an event of a
+// closed socket finds no row.
 //
 // An edge comes once. So a wait clears its mark, joins the list and then looks at the
 // descriptor if the mark was set. An event before the look is seen by the look, and a
 // later one finds the ticket. Without a mark nothing has come since the caller found the
-// socket not ready.
+// socket not ready. A wait at a listener always looks: one event can stand for several
+// connections, and the waiter that used it up may take only one.
 @private_kernel
 fn socket_flags(action: u64) -> u64 noalloc {
     if action == 1 {
@@ -346,7 +355,8 @@ fn poll_attach(
     }
     if rc == 0 {
         let word = rt.load64(row)
-        let look = !fresh && (queue_ptr != 0 || (word & (mark | (1 << 59))) != 0)
+        let look = !fresh
+            && (queue_ptr != 0 || (word & (mark | (1 << 59))) != 0 || rt.load64(row + 16) == 1)
         w.next = word & 0xffffffffffffff
         w.token = (1 << 63) | row | (action - 1)
         rt.store64(row, (word & (0xff00000000000000 ^ mark)) | ticket)
@@ -396,6 +406,9 @@ fn poll_leave_socket(ticket: u64) noalloc {
 // woken and refused by its own check. The caller closes the descriptor after this.
 @private_kernel
 pub fn hirsel_core_io_closed(ctx: u64, row: u64) noalloc {
+    // The row's state is cleared before the poller is read, and a first wait publishes the
+    // poller before it reads the state. So this sees the poller, or that wait is refused.
+    rt.fence(SeqCst)
     let p = rt.atomic_load64(poll_location(ctx), Acquire)
     if p != 0 && readiness_only(p + bytes[DirectPoll]) {
         lock(p)
@@ -826,6 +839,8 @@ fn poll_open(root: u64, location: u64, mode: u64) -> u64 noalloc {
             state.root = root
             state.waker = open_backend_sleep(r)
             rt.atomic_store64(location, p, Release)
+            // Pairs with the fence in hirsel_core_io_closed.
+            rt.fence(SeqCst)
         }
     }
     rc

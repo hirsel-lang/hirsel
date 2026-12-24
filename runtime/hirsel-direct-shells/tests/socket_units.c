@@ -581,6 +581,20 @@ static void crowd(Word ctx) {
         assert(recv(callers[i], &byte, 1, 0) == 1 && byte == 'y');
         close(callers[i]);
     }
+    // One waiter uses up the event of two connections and takes one of them. The next
+    // waiter must still find the other.
+    assert(!readable(ctx, at.value, 1));
+    for (unsigned i = 0; i < 2; ++i) {
+        callers[i] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        assert(callers[i] >= 0 && !connect(callers[i], (void *)&to, sizeof to));
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(readable(ctx, at.value, 10000));
+        Address a = hirsel_core_host_accept(ctx, at.value, 0, 0, 0, 0);
+        assert(!a.status && !a.error);
+        hirsel_core_socket_drop(ctx, a.value);
+        close(callers[i]);
+    }
     hirsel_core_socket_drop(ctx, at.value);
 }
 
