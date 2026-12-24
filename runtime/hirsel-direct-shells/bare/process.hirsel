@@ -197,8 +197,7 @@ pub fn hirsel_core_exec_spawn(
         } else {
             rt.u64(mode) + rt.u64(b) + rt.u64(d)
         }
-        if (terminal && native)
-            || (layer != 0 && !exec_admits(ctx, layer, rt.ptr(fields), terminal)) {
+        if layer != 0 && !exec_admits(ctx, layer, rt.ptr(fields), terminal) {
             no_process(denied())
         } else {
             let charge = 8 * (1 + streams)
@@ -209,7 +208,11 @@ pub fn hirsel_core_exec_spawn(
                 let r = if c.hirsel_core_test_io_probe(ctx, 72, site) {
                     no_process(result(0, 0x500000004, 0))
                 } else if native {
-                    let mask = rt.u64(mode) | (rt.u64(b) << 1) | (rt.u64(d) << 2)
+                    let mask = if terminal {
+                        8 | (rt.u64(b) << 8) | (rt.u64(d) << 24)
+                    } else {
+                        rt.u64(mode) | (rt.u64(b) << 1) | (rt.u64(d) << 2)
+                    }
                     helper_spawn(ctx, rt.ptr(fields), mask, a.ptr)
                 } else {
                     launch_call(ctx, root, rt.ptr(fields), rt.ptr(io), site)
@@ -224,10 +227,17 @@ pub fn hirsel_core_exec_spawn(
                     } else {
                         root
                     }
-                    let proc = publish_exec(ctx, owner, r.outcome.value, 0, a.ptr, 0)
-                    let input = publish_exec(ctx, owner, r.input, 2, 0, 0)
-                    let output = publish_exec(ctx, owner, r.output, 1, 0, 0)
-                    let err = publish_exec(ctx, owner, r.err, 1, 0, 0)
+                    let proc = publish_exec(ctx, owner, r.outcome.value, 0, a.ptr, 0, 0)
+                    // The halves of a native terminal take their Proc's id, so a resize
+                    // finds the terminal while either half is live.
+                    let id = if native && terminal {
+                        proc
+                    } else {
+                        0
+                    }
+                    let input = publish_exec(ctx, owner, r.input, 2, 0, 0, id)
+                    let output = publish_exec(ctx, owner, r.output, 1, 0, 0, id)
+                    let err = publish_exec(ctx, owner, r.err, 1, 0, 0, 0)
                     Process(outcome: result(proc, 0, 0), input: input, output: output, err: err)
                 }
             }
@@ -245,6 +255,7 @@ fn publish_exec(
     part: u64,
     reserved: u64,
     host: u64,
+    id: u64,
 ) -> u64 noalloc {
     if target == 0 {
         0
@@ -255,7 +266,14 @@ fn publish_exec(
             c.hirsel_core_alloc_admitted(ctx, rt.load64(ctx), bytes[ExecResource], 8, 0u8)
         }
         let r = rt.borrow_mut(ExecResource, p)
-        r.key = 0xa000000000000000 | (c.hirsel_core_dest_id() << 2) | part
+        r.key = part
+            | (
+                if id != 0 {
+                    id
+                } else {
+                    0xa000000000000000 | (c.hirsel_core_dest_id() << 2)
+                }
+            )
         r.kind = if part == 0 {
             14
         } else {
@@ -376,7 +394,7 @@ fn proc_call(
 ) -> Outcome noalloc {
     let p = exec_resource(ctx, handle, 0)
     let child = rt.borrow_mut(ExecResource, p)
-    if p == 0 || signal > 2 || kind > 1u8 || (kind == 1u8 && clock == 0) {
+    if p == 0 || (tag != 6 && signal > 2) || kind > 1u8 || (kind == 1u8 && clock == 0) {
         denied()
     } else if c.hirsel_core_cancel_visible(ctx) != 0u8 {
         result(0, 3, 0)
@@ -384,12 +402,16 @@ fn proc_call(
         ctx,
         if tag == 1 {
             73
-        } else {
+        } else if tag == 2 {
             74
+        } else {
+            234
         },
         site,
     ) {
         result(0, 0x500000004, 0)
+    } else if tag == 6 && child.port == 0 {
+        terminal_size(ctx, handle, signal)
     } else if child.host != 0 {
         command_control(ctx, p, tag, signal, kind, clock, at)
     } else if child.port == 0 {
@@ -403,7 +425,7 @@ fn proc_call(
     } else if tag == 1 && child.cached != 0 {
         result(child.cached - 1, 0, 0)
     } else {
-        let words = [tag, child.target, signal, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let words = [tag, child.target, signal & 65535, signal >> 16, 0u64, 0u64, 0u64, 0u64, 0u64]
         let reply = rt.stack_alloc(56, 8)
         let r = dispatch_until(ctx, child.port, 7, rt.ptr(words), 0, reply, kind, clock, at, site)
         if tag == 1 && r.error == 0 && r.status == 0u8 {
@@ -416,6 +438,42 @@ fn proc_call(
 @private_kernel
 pub fn hirsel_core_exec_signal(ctx: u64, handle: u64, signal: u8, site: u64) -> Outcome noalloc {
     proc_call(ctx, handle, 2, rt.u64(signal), 0u8, 0, 0, site)
+}
+
+// Sets the terminal of a native child to `size`, its columns with its rows in the next 16
+// bits. Holding the run's lock keeps a half found here open. Other(ENOTTY) answers a child
+// with streams, and a terminal whose halves have both dropped.
+@private_kernel
+fn terminal_size(ctx: u64, key: u64, size: u64) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let window = rt.stack_alloc(8, 8)
+    rt.store64(window, (size >> 16) | ((size & 65535) << 16))
+    acquire(cfg)
+    let mut p = rt.load64(find_link(cfg, key | 1))
+    if p == 0 {
+        p = rt.load64(find_link(cfg, key | 2))
+    }
+    let code = if p == 0 {
+        25
+    } else {
+        rt.sys_errno(terminal_resize(rt.borrow(ExecResource, p).target - 1, window))
+    }
+    release(cfg)
+    if code == 0 {
+        result(0, 0, 0)
+    } else {
+        helper_error(code)
+    }
+}
+
+// Marks a shell whose op 75 resizes a child's terminal.
+@private_kernel
+pub fn hirsel_core_exec_resize_io(ctx: u64, handle: u64, size: u64, site: u64) -> Outcome noalloc {
+    if size > 0xffffffff {
+        denied()
+    } else {
+        proc_call(ctx, handle, 6, size, 0u8, 0, 0, site)
+    }
 }
 
 @private_kernel
@@ -532,10 +590,14 @@ fn exec_recv(
         denied()
     } else if max == 0 || used >= cap {
         result(0, 14, 0)
-    } else if child.port == 0 {
-        helper_pipe(ctx, child.target - 1, buf, max, false, kind, clock, at)
     } else if child.cached != 0 {
         result(0, 0, 0)
+    } else if child.port == 0 {
+        let r = helper_pipe(ctx, child.target - 1, buf, max, false, kind, clock, at)
+        if r.error == 0 && r.status == 0u8 && r.value == 0 {
+            child.cached = 1
+        }
+        r
     } else {
         let words = [3u64, child.target, cap - used, max, 0u64, 0u64, 0u64, 0u64, 0u64]
         let staging = rt.stack_alloc(8, 8)

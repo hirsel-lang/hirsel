@@ -1,0 +1,185 @@
+// Laws for a launch with a terminal, run as laws.hirsel says. The shell and its `stty`
+// report what the kernel gave the child.
+type Screen {
+    proc: Proc,
+    input: Option[WriteHalf],
+    output: ReadHalf,
+}
+
+fn launch(script: String) -> Launch {
+    Launch(
+        program: "sh",
+        args: [b"-c", clone(string.as_bytes(script))],
+        env: [],
+        dir: "repo",
+        path: "",
+        io: Terminal(size: TermSize(cols: 91, rows: 27)),
+    )
+}
+
+fn open(programs: Exec, script: String) -> Screen waits {
+    let Ok(
+        Spawned(take p, Some(take w), Some(take r), None),
+    ) = exec.spawn(programs, launch(script)) else {
+        fail("the terminal did not start")
+    }
+    Screen(proc: take p, input: Some(take w), output: take r)
+}
+
+fn holds(text: Bytes, part: String) -> bool {
+    option.is_some(std.list.find_slice(text, string.as_bytes(part)))
+}
+
+fn until_shown(clock: Clock, mut s: Screen, mut text: Bytes, part: String) waits {
+    while !holds(text, part) {
+        match host.recv_bounded(mut s.output, mut text, 4096, fixture.within(clock, 30000)) {
+            Ok(n) => assert(n > 0),
+            Error(_) => fail("the terminal never showed \(part)"),
+        }
+    }
+}
+
+fn until_end(clock: Clock, mut s: Screen, mut text: Bytes) waits {
+    loop {
+        match host.recv_bounded(mut s.output, mut text, 4096, fixture.within(clock, 30000)) {
+            Ok(0) => break,
+            Ok(_) => (),
+            Error(_) => fail("the terminal's output had no end"),
+        }
+    }
+    let Ok(0) = host.recv_bounded(mut s.output, mut text, 4096, fixture.within(clock, 30000)) else {
+        fail("the end of the output did not last")
+    }
+}
+
+fn types(clock: Clock, mut s: Screen, keys: Bytes) waits {
+    let sent = if let Some(mut w) = s.input {
+        host.send_pair(mut w, keys, b"", fixture.within(clock, 30000))
+    } else {
+        fail("the input is gone")
+    }
+    assert(result.unwrap(sent) == list.len(keys))
+}
+
+fn exits(clock: Clock, mut s: Screen, code: u8) waits {
+    let Ok(Exited(got)) = exec.wait(mut s.proc, fixture.within(clock, 30000)) else {
+        fail("the child did not exit by itself")
+    }
+    assert(got == code)
+}
+
+// The resize follows the input half's drop, and both exchanges use the same host operation
+// table as the resize.
+@test
+fn a_resize_reaches_the_child_beside_a_key_exchange(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    programs: Exec,
+) waits {
+    let mut s = open(
+        programs,
+        "trap 'stty size; exit 5' WINCH; test -t 0 && test -t 1 && test -t 2 && stty size </dev/tty; echo ready; while :; do sleep 0.05; done",
+    )
+    let mut text: Bytes = list.with_capacity(65536)
+    until_shown(clock, mut s, mut text, "27 91\r\nready\r\n")
+    let Error(TimedOut) = host.recv_ready(mut s.output, fixture.within(clock, 50)) else {
+        fail("a quiet terminal was ready")
+    }
+
+    let mut public: Bytes = list.with_capacity(65536)
+    let dk = result.unwrap(mlkem.generate(Kem768, random, mut public))
+    drop(replace(mut s.input, None))
+    let Ok(()) = exec.resize(mut s.proc, TermSize(cols: 132, rows: 43)) else {
+        fail("the resize was refused")
+    }
+    let ek = result.unwrap(mlkem.public_from_bytes(Kem768, public))
+    let mut wire: Bytes = list.with_capacity(65536)
+    let sent = result.unwrap(mlkem.encapsulate(ek, random, mut wire))
+    let received = result.unwrap(mlkem.decapsulate(dk, wire))
+    let signer = result.unwrap(secret.derive_hkdf_sha256(sent, b"", b"terminal", 32, "mac"))
+    let checker = result.unwrap(secret.derive_hkdf_sha256(received, b"", b"terminal", 32, "mac"))
+    let mac = result.unwrap(secret.hmac_sha256(signer, b"size"))
+    let tag = bytebuf.view_inline(mac, 0, 32)
+    assert(result.unwrap(secret.verify_hmac_sha256(checker, b"size", tag)))
+
+    until_shown(clock, mut s, mut text, "43 132\r\n")
+    exits(clock, mut s, 5)
+    until_end(clock, mut s, mut text)
+}
+
+@test
+fn a_terminal_echoes_and_its_keys_act(tasks: Tasks, clock: Clock, programs: Exec) waits {
+    let mut reader = open(
+        programs,
+        "read -r a; echo \"got $a\"; if read -r b; then exit 3; else exit 4; fi",
+    )
+    let mut text: Bytes = list.with_capacity(65536)
+    types(clock, mut reader, b"hello\n")
+    until_shown(clock, mut reader, mut text, "hello\r\ngot hello\r\n")
+    types(clock, mut reader, b"\x04")
+    // macOS holds a shell that exits until the terminal's output is read.
+    until_end(clock, mut reader, mut text)
+    exits(clock, mut reader, 4)
+
+    // The shell waits for its child, so its trap runs in time only if the key ended both. The
+    // child says it is ready, or the key could come before the shell starts it.
+    let mut stopped = open(
+        programs,
+        "trap 'echo caught; exit 6' INT; sh -c 'echo ready; exec sleep 300'",
+    )
+    let mut shown: Bytes = list.with_capacity(65536)
+    until_shown(clock, mut stopped, mut shown, "ready\r\n")
+    types(clock, mut stopped, b"\x03")
+    until_shown(clock, mut stopped, mut shown, "caught\r\n")
+    exits(clock, mut stopped, 6)
+}
+
+@test
+fn a_terminal_closes_with_its_last_holder(tasks: Tasks, clock: Clock, programs: Exec) waits {
+    // On macOS the terminal goes with its session's leader.
+    let mut left = open(programs, "trap '' HUP; (sleep 0.5; echo late) & echo ready; exit 9")
+    let mut text: Bytes = list.with_capacity(65536)
+    until_shown(clock, mut left, mut text, "ready\r\n")
+    exits(clock, mut left, 9)
+    until_end(clock, mut left, mut text)
+    assert(target.os != (Linux : target.Os) || holds(text, "late\r\n"))
+
+    let Screen(
+        proc: take p,
+        input: take w,
+        output: take r,
+    ) = open(programs, "echo ready; sleep 300")
+    let mut hung = Screen(proc: take p, input: None, output: take r)
+    let mut shown: Bytes = list.with_capacity(65536)
+    until_shown(clock, mut hung, mut shown, "ready\r\n")
+    drop(take w)
+    let Screen(proc: take p, output: take r, ..) = take hung
+    let mut child = take p
+    drop(take r)
+    let Ok(Signalled(1)) = exec.wait(mut child, fixture.within(clock, 30000)) else {
+        fail("the hang-up did not end the child")
+    }
+    let Error(Other(25)) = exec.resize(mut child, TermSize(cols: 80, rows: 24)) else {
+        fail("the resize was not ENOTTY")
+    }
+}
+
+@test
+fn a_terminal_needs_its_permission_and_a_stream_child_has_none(
+    tasks: Tasks,
+    clock: Clock,
+    programs: Exec,
+) waits {
+    let narrowed = result.unwrap(exec.narrow(programs, NoTerminal(program: "sh")))
+    let Error(Denied) = exec.spawn(narrowed, launch("exit 0")) else {
+        fail("a narrowed grant started a terminal")
+    }
+    let Ok(Spawned(take p, _, _, _)) = exec.spawn(narrowed, fixture.piped("exec cat")) else {
+        fail("NoTerminal refused streams")
+    }
+    let mut child = take p
+    let Error(Other(25)) = exec.resize(mut child, TermSize(cols: 80, rows: 24)) else {
+        fail("the resize was not ENOTTY")
+    }
+}

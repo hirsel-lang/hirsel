@@ -159,7 +159,8 @@ designates a set of launch profiles. A profile has these parts:
 - a set of **cwd labels**, each mapping to a host directory, absolute or, for an installed
   profile, relative to the installation root;
 - a `terminal` permission, which defaults to `false`. A `Terminal` launch requires this
-  permission in the effective grant. A `Streams` launch works with either setting.
+  permission in the effective grant. A `Streams` launch works with either setting. A build
+  refuses a `LaunchExec` profile with this permission.
 
 A profile file is an `exec_v1.Policy` containing named `Profile` records.
 

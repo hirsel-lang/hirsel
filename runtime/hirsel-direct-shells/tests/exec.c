@@ -51,6 +51,7 @@ extern Outcome hirsel_core_port_fill(Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
 extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, Buffer *, Buffer *,
                                      uint8_t, uint16_t, uint16_t, Word);
+extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_exec_signal(Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_exec_wait(Word, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
@@ -88,6 +89,17 @@ static Process native(Word ctx, char *name, char *arg, char *key, char *dir, cha
     Buffer label = text(dir), sub = text(path);
     return hirsel_core_exec_spawn(ctx,14,&prog,&args,&env,&label,&sub,
                                   mask & 1,(mask >> 1) & 1,mask >> 2,0);
+}
+
+static Process terminal(Word ctx, uint16_t cols, uint16_t rows) {
+    Buffer prog = text("worker"), value = text("terminal"), args = {&value,1,1};
+    Buffer pair[] = {text("INPUT"),text("granted")}, env = {pair,1,1};
+    Buffer label = text("work"), sub = text("files");
+    return hirsel_core_exec_spawn(ctx,14,&prog,&args,&env,&label,&sub,2,cols,rows,0);
+}
+
+static Outcome resize(Word ctx, Word proc, Word cols, Word rows) {
+    return hirsel_core_host_io(ctx,75,proc,cols | rows << 16,1,0);
 }
 
 static Process launch(Word ctx, Word port, char *name, unsigned mask) {
@@ -367,6 +379,79 @@ static uint8_t reader(Word ctx, Word *out, Word *arg) {
     return 0;
 }
 
+static void shows(Word ctx, Word key, const char *expected) {
+    char data[64];
+    Buffer buf = {data,0,sizeof data};
+    size_t n = strlen(expected);
+    while (buf.len < n) {
+        ok(hirsel_core_host_recv_ready(ctx,key,1,3,deadline()+5000000000UL,0));
+        assert(ok(recv_bytes(ctx,key,&buf,n-buf.len)));
+    }
+    if (memcmp(data,expected,n)) fprintf(stderr,"terminal: %.*s\n",(int)n,data);
+    assert(!memcmp(data,expected,n));
+}
+
+static void types(Word ctx, Word key, char *s) {
+    Buffer line = text(s), none = {0};
+    assert(ok(send_bytes(ctx,key,&line,&none)) == strlen(s));
+}
+
+static uint8_t terminals(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    const Word enotty = 4 | (Word)ENOTTY << 32;
+    // EOF character, output after the leader's exit, and the end of output once no process
+    // holds the terminal.
+    Process p = terminal(ctx,300,70);
+    Word proc = ok(p.outcome);
+    assert(p.input && p.output && !p.err);
+    shows(ctx,p.output,"300 70\r\n");
+    ok(resize(ctx,proc,65535,1));
+    shows(ctx,p.output,"65535 1\r\n");
+    types(ctx,p.input,"hi\n");
+    shows(ctx,p.output,"hi\r\nhi\r\n");
+    cancelled_entry(ctx,1,p.output);
+    assert(hirsel_core_host_recv_ready(ctx,p.output,1,3,deadline()+20000000,0).error == 6);
+    ok(resize(ctx,proc,90,33));
+    shows(ctx,p.output,"90 33\r\n");
+    types(ctx,p.input,"\4");
+    assert(ok(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+5000000000UL,0)) == 17);
+    shows(ctx,p.output,"L");
+    assert(hirsel_core_host_recv_ready(ctx,p.output,1,3,deadline()+20000000,0).error == 6);
+    hirsel_core_media_drop(ctx,proc);
+    char ch;
+    Buffer one = {&ch,0,1};
+    for (int i = 0; i < 2; ++i) {
+        ok(hirsel_core_host_recv_ready(ctx,p.output,1,3,deadline()+5000000000UL,0));
+        assert(!ok(recv_bytes(ctx,p.output,&one,1)));
+    }
+    assert(resize(ctx,proc,80,24).error == 1);
+    hirsel_core_socket_drop(ctx,p.input);
+    hirsel_core_socket_drop(ctx,p.output);
+    // Either half alone keeps the terminal open. The last one hangs the session up.
+    for (int i = 0; i < 2; ++i) {
+        p = terminal(ctx,80,24);
+        proc = ok(p.outcome);
+        shows(ctx,p.output,"80 24\r\n");
+        hirsel_core_socket_drop(ctx,i ? p.output : p.input);
+        ok(resize(ctx,proc,81,25));
+        if (!i) shows(ctx,p.output,"81 25\r\n");
+        assert(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+20000000,0).error == 2);
+        hirsel_core_socket_drop(ctx,i ? p.input : p.output);
+        assert(resize(ctx,proc,82,26).error == enotty);
+        assert(ok(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+5000000000UL,0)) == (256 | SIGHUP));
+        hirsel_core_media_drop(ctx,proc);
+    }
+    p = terminal(ctx,80,24);
+    proc = ok(p.outcome);
+    shows(ctx,p.output,"80 24\r\n");
+    types(ctx,p.input,"\3");
+    assert(ok(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+5000000000UL,0)) == (256 | SIGINT));
+    hirsel_core_media_drop(ctx,proc);
+    // Teardown owns the halves and this whole child.
+    ok(terminal(ctx,80,24).outcome);
+    return 0;
+}
+
 static uint8_t live(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     assert(!prctl(PR_GET_DUMPABLE));
@@ -403,10 +488,12 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(!rename("exec-helper","exec-helper.real"));
     refused(launch(ctx,14,"echo",7),ENOENT);
     assert(!rename("exec-helper.real","exec-helper"));
+    assert(terminal(ctx,80,24).outcome.error == 1);
     cancelled_entry(ctx,0,14);
     no_children();
     Process p = launch(ctx,14,"echo",7);
     Word proc = ok(p.outcome);
+    assert(resize(ctx,proc,80,24).error == (4 | (Word)ENOTTY << 32));
     cancelled_entry(ctx,1,p.output);
     cancelled_entry(ctx,2,p.input);
     assert(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+1000000,0).error == 2);
@@ -766,6 +853,9 @@ int main(void) {
                         "for example by a container\n");
 #endif
     assert(kill(descendant,0) == -1 && errno == ESRCH);
+    load_binding("terminal.binding","terminal.hdata worker");
+    assert(!hirsel_core_os_run(input,0,terminals));
+    no_children();
     load_binding("installed.binding","installed.hdata worker");
     assert(!chdir("files"));
     assert(!hirsel_core_os_run(input,0,installed));
@@ -797,5 +887,5 @@ int main(void) {
     }
     assert(!rename("exec-helper.real","exec-helper"));
     assert(n == fd_count());
-    puts("Exec served and helper pipes, transfer, EOF, reset, timed waits, cancellation, custody and embedded helpers passed");
+    puts("Exec served and helper pipes, transfer, EOF, reset, timed waits, cancellation, custody, terminals and embedded helpers passed");
 }

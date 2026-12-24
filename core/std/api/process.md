@@ -5,8 +5,8 @@
 A native CLI or served Place on Linux or macOS takes an `Exec` parameter in
 `main`. The operator approves its launch profiles with
 `--grant 'Exec=FILE NAME[,NAME]'` on `hirsel run`, `hirsel test` or
-`hirsel deploy`. Each profile names an executable, pins its digest, and allows
-specific argument forms, environment keys and working directories. A Place that
+`hirsel deploy`. Each profile names an executable by path and allows specific
+argument forms, environment keys and working directories. A Place that
 holds an `Exec` grant runs alone in its own OS process.
 [Grant and profile format](../../../docs/spec/exec.md#exec-2-launch-profiles-and-narrowing).
 

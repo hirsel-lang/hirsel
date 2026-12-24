@@ -1,10 +1,13 @@
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
+#include <termios.h>
 #include <unistd.h>
 
 static void send_all(int fd, const char *p, size_t n) {
@@ -14,6 +17,43 @@ static void send_all(int fd, const char *p, size_t n) {
         n -= sent;
         p += sent;
     }
+}
+
+static void report_size(void) {
+    struct winsize w;
+    assert(!ioctl(0,TIOCGWINSZ,&w));
+    assert(dprintf(2,"%d %d\n",w.ws_col,w.ws_row) > 0);
+}
+
+// Report the size at the start and at each SIGWINCH, one of them before each line, and end
+// at the EOF character with a descendant that outlives this leader.
+static int terminal(void) {
+    for (int i = 0; i < 3; ++i) assert(isatty(i));
+    int own = open("/dev/tty",O_RDWR);
+    assert(own >= 0 && !close(own));
+    assert(tcgetsid(0) == getpid() && tcgetpgrp(0) == getpid());
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set,SIGWINCH);
+    assert(!sigprocmask(SIG_BLOCK,&set,NULL));
+    report_size();
+    char line[64];
+    for (;;) {
+        int sig;
+        assert(!sigwait(&set,&sig) && sig == SIGWINCH);
+        report_size();
+        ssize_t n = read(0,line,sizeof line);
+        assert(n >= 0);
+        if (!n) break;
+        send_all(1,line,n);
+    }
+    assert(signal(SIGHUP,SIG_IGN) != SIG_ERR);
+    pid_t leader = getpid(), child = fork();
+    assert(child >= 0);
+    if (child) return 17;
+    while (getppid() == leader) usleep(1000);
+    send_all(1,"L",1);
+    for (;;) pause();
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -26,6 +66,7 @@ int main(int argc, char **argv, char **envp) {
     struct rlimit files;
     assert(!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur == 200);
     if (!strcmp(argv[1], "exit")) return 37;
+    if (!strcmp(argv[1], "terminal")) return terminal();
     if (!strcmp(argv[1], "group")) {
         sigset_t set;
         sigemptyset(&set);

@@ -459,8 +459,8 @@ both import stubs and these files under
 | Sim | `tasks-shell` | `descriptor` | `libhirsel_direct_sim_v1.a` |
 | Exec | `exec-shell` | `exec-descriptor` | `libhirsel_direct_exec_v1.a` |
 
-`Exec` beside `Tasks` or a scoped grant embeds `hirsel-exec-helper`, the last
-argument of the stage. Without it the kit refuses only those programs.
+`Exec` beside `Tasks`, beside a scoped grant or with a profile that allows a
+terminal embeds `hirsel-exec-helper`, the last argument of the stage. Without it the kit refuses only those programs.
 `rt_libs` is the directory that holds the desktop runtime archives.
 
 ```sh
@@ -1734,8 +1734,8 @@ The kind 7 port models a child entirely in the run. Spawn words 6 through 8
 select stdin, stdout and stderr (0 for Discard, 1 for Piped). A terminal puts 2
 in word 6 and its columns and rows in words 7 and 8, and its Started issues an
 input and an output id but no error id. Every 16-bit size is accepted, as the
-host's helper accepts it. The shell passes a terminal only to a provider. Host
-Exec refuses it. Started reserves
+host's helper accepts it. A host grant takes the same words. Its two halves are
+separate descriptors of one terminal. Started reserves
 32 bytes per issued id in one operation, including the eventual Released
 notice. The caller pays 8 bytes per handle. A served reply can issue only
 logical ids. The port cannot supply a native descriptor.
@@ -1746,6 +1746,15 @@ with `hirsel_core_media_drop`. A deadline or cancellation withdraws an
 outstanding wait without releasing custody. An observed status is cached
 while the Proc retains the right to signal the group. Proc release asks the
 supervisor to kill the group and reap its leader.
+
+### Terminal resize
+
+`hirsel_core_exec_resize_io` marks support for `hirsel_core_host_io(ctx, 75,
+proc, size, 1, site)`. The size holds the columns in its low 16 bits and the
+rows in the next 16. A native child's size is set through either open half and
+the call does not wait. It returns `Other(25)` for a child started with streams
+or after both halves are dropped. A served Exec receives `Resize` and its
+`Done` or `Failed` is the result.
 
 ### Exec narrowing
 
@@ -1818,7 +1827,9 @@ padding or terminators.
 
 * `prepare(binding, fields, mask, plan)` receives the binding pointer,
   five borrowed buffer headers by pointer (program, args, env, dir, path),
-  and a three-bit stream mask in stdin to stderr order. The loader must
+  and a mask word. Its low three bits are the piped streams in stdin to stderr
+  order. Bit 3 alone asks for a terminal, with the columns in bits 8 to 23 and
+  the rows in bits 24 to 39. The loader must
   verify the grant, argument form, environment, image file and cwd beneath
   the chosen root. Nonzero refuses the call and leaves ownership with the
   loader. All ones is `Denied`: the policy or the caller's data refuses it.
