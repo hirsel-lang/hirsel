@@ -1368,7 +1368,8 @@ fields:
 | `UnixClient` | `path` |
 
 The source of a `Secret` or `Cred` is not opened, and its path, role or key name is not
-printed. An `Exec` policy file is read because its rules decide whether the grant is
+printed. `inspect --binary` shows a manifest's `Secret` that the program holds no source for with
+the scope `unbound`. An `Exec` policy file is read because its rules decide whether the grant is
 valid. `test` compares its approvals with what each test declares, so it reads no policy
 here and prints no `identity`.
 
@@ -1966,7 +1967,9 @@ offered. `hirsel approval forget [DIR] [--json]` removes every record of the che
 default the current directory. Running sessions keep what they were given.
 
 `hirsel build` lists a relative directory without asking, because whoever starts the built program
-decides what it means. A built program never asks.
+decides what it means. It lists each `Secret` too, and neither opens its source nor puts it in the
+program ([TLS-5](tls.md#tls-5-secrets)). A built program never asks. `run` and `dev` ask for each
+`Secret` before anything reads it, and a `File` source shows the file it leads to.
 
 `hirsel dev` asks once, before anything starts. An edit that asks for more leaves the last allowed
 version serving, and the session names the new rows. It takes the edit once a record covers them,

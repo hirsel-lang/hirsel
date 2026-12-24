@@ -676,6 +676,14 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
   as a right through the launcher's pipe. Startup binds the entry's policy before
   the program runs. [Host-sealed sources](launch.md#host-sealed-sources)
 
+  A `Secret` that a program's manifest declares binds only when the start allows it.
+  `hirsel build` records its parameter, succeeds whether or not its source exists, and
+  names it on stderr as one the program cannot be started directly without. Started
+  directly, that program prints one line for each such parameter and exits 103 before
+  any of its code runs:
+  `Secret <parameter> is not bound: this program cannot be started directly`.
+  A program built with `--grant 'Secret:…'` reads its sources at each start.
+
   `file:<path>` takes every byte through EOF. `dotenv:<path>#<NAME>` uses the same
   OS file access checks and selects one assignment. The last `#` separates the nonempty
   path from the name. Both the selector and assignment names match `[A-Za-z_][A-Za-z0-9_]*`

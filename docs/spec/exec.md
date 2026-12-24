@@ -1243,7 +1243,7 @@ Some scopes differ from the text of the grant:
   `; NAME: LAUNCHER starts bundled IMAGE`. `LAUNCHER` is the path of a host file, which the
   installation does not check.
 - `Secret:NAME` and `Cred:NAME` keep the scheme of the source and the allowed uses, and leave
-  out the source's location.
+  out the source's location. The scope of a `Secret` built without a source is `unbound`.
 - The `Resolve` rules of a `Net` grant are the patterns of a `Resolve` row, joined by `;`.
 - `DirView` is the rights, joined by `,`, then a space and the path.
 

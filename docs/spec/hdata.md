@@ -573,8 +573,9 @@ In local tests, a relative `Dir` resolves inside the test's isolated working
 directory. A relative `ReadOnlyDir` or `Exec` policy file resolves from the directory
 where `hirsel test` was invoked. A relative `Secret` `File` resolves from the package
 manifest's directory, wherever the command runs. A matching `--grant Secret:…` repeats
-the manifest's path as written. When `Program.grants` is present, the CLI refuses
-competing `--dir` and `--grant` arguments. Foreign and Exec approvals still
+the manifest's path as written. `build` leaves a program's `Secret` unbound, and `run` binds it
+only when a matching `--grant Secret:…` or the App's approval allows it. When `Program.grants` is
+present, the CLI refuses competing `--dir` and `--grant` arguments. Foreign and Exec approvals still
 follow the CLI merge rules. See [entry grants](capabilities.md#cap-4-entry-grants)
 and [test authority](programs.md#prog-4-tests) for capability rules.
 

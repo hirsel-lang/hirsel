@@ -1384,7 +1384,7 @@ fn emit_image(
         recording_program(input) ?=> |why| CheckFailed(clone(why))
     }
     let mut specs: Option[List[native.Grant]] = None
-    let mut approved: Option[native.Grant] = None
+    let mut repeated: Option[Repeated] = None
     let mut installed_run = false
     let mut run_cache: Option[(self_host.BuildCache, Bytes, Bytes)] = None
     if let Granted(given, root) = view request.permissions {
@@ -1396,9 +1396,9 @@ fn emit_image(
             take binding,
         ) = run_grants(launcher.workspace, given, root) ?=> |why| CheckFailed(clone(why))
         installed_run = binding != None
-        if approves_exec(entry.streams, input.bindings.exec, given)
+        if declared_grants(entry.streams, input.bindings, given)
             ?=> |why| CheckFailed(clone(why)) {
-            approved = list.pop(mut gs)
+            repeated = Some(repeated_grants(gs))
         } else {
             program_grants(mut entry.streams, mut entry.dir_count, gs)
                 ?=> |why| CheckFailed(clone(why))
@@ -1416,7 +1416,7 @@ fn emit_image(
             }
             run_cache = Some((take cache, take scope, take key))
         }
-        if option.is_none(approved) {
+        if option.is_none(repeated) {
             specs = Some(take gs)
         }
     } else {
@@ -1515,6 +1515,10 @@ fn emit_image(
     }
     // User arguments follow the launcher's approval. Without an explicit
     // grant they must never occupy its position in the runtime protocol.
+    let (take approved, take secrets) = match take repeated {
+        Some(Repeated(exec: take exec, secrets: take secrets)) => (take exec, take secrets),
+        None => (None, []),
+    }
     if lower.host_exec(checked) && !tests && option.is_none(specs) && option.is_none(approved) {
         return Error(CheckFailed(
             match view input.bindings.exec {
@@ -1559,6 +1563,7 @@ fn emit_image(
             take approved,
         )
             ?=> |why| CheckFailed(clone(why))
+        native.bind_secrets(m, checked, mut grants, secrets) ?=> |why| CheckFailed(clone(why))
     }
     let (take active_shell, take active_descriptor) = if request.native.runtime == "recording" {
         recording_runtime(tools) ?=> |why| Compile(clone(why))
@@ -2100,31 +2105,77 @@ fn missing_exec(exec: check.ExecUse) -> String {
     "missing matching --grant '\(name)=\(exec.policy)'"
 }
 
-/// Whether a run's grants only approve the manifest's `Exec`. A manifest's `Exec` runs only when
-/// the command line repeats it, alone. That adds nothing, so the manifest's other grants stand,
-/// and any other grants replace them all.
-fn approves_exec(
+/// Whether a run's grants only approve what the manifest declares. A manifest's `Exec` or `Secret`
+/// takes effect only when the command line repeats it. That adds nothing, so the manifest's other
+/// grants stand. One grant that is anything else replaces them all.
+fn declared_grants(
     streams: u32,
-    declared: Option[check.ExecUse],
+    declared: check.TestBindings,
     given: List[String],
 ) -> Result[bool, String] {
-    let Some(exec) = view declared else {
-        return Ok(false)
+    let mut exec = false
+    let mut named: List[String] = []
+    for spec in given {
+        if let Some(value) = string.strip_prefix(spec, "Secret:") {
+            let Some((name, binding)) = string.split_once(value, "=") else {
+                return Ok(false)
+            }
+            let mut wanted: Option[String] = None
+            for (parameter, text) in declared.secrets {
+                if parameter == name {
+                    wanted = Some(clone(text))
+                }
+            }
+            let Some(text) = view wanted else {
+                return Ok(false)
+            }
+            if list.contains(named, name) {
+                return Ok(false)
+            }
+            if text != binding {
+                return Error("missing matching --grant 'Secret:\(name)=\(text)'")
+            }
+            list.push(mut named, clone(name))
+            continue
+        }
+        let (installed, value) = if let Some(value) = string.strip_prefix(spec, "Exec=") {
+            (false, value)
+        } else if let Some(value) = string.strip_prefix(spec, "InstalledExec=") {
+            (true, value)
+        } else {
+            return Ok(false)
+        }
+        let Some(wanted) = view declared.exec else {
+            return Ok(false)
+        }
+        if streams & check.program_capability(types.EXEC) == 0 || exec {
+            return Ok(false)
+        }
+        if installed != wanted.installed || !same_profiles(value, wanted.policy) {
+            return Error(missing_exec(wanted))
+        }
+        exec = true
     }
-    if streams & check.program_capability(types.EXEC) == 0 || list.len(given) != 1 {
-        return Ok(false)
+    Ok(!list.is_empty(given))
+}
+
+// The manifest's `Exec` and `Secret` grants that the command line repeated.
+type Repeated {
+    exec: Option[native.Grant],
+    secrets: List[native.Grant],
+}
+
+// What `given` binds once `declared_grants` accepted it.
+fn repeated_grants(given: List[native.Grant]) -> Repeated {
+    let mut out = Repeated(exec: None, secrets: [])
+    for g in given {
+        if g.kind == types.EXEC {
+            out.exec = Some(clone(g))
+        } else {
+            list.push(mut out.secrets, clone(g))
+        }
     }
-    let own = if let Some(value) = string.strip_prefix(given[0], "Exec=") {
-        !exec.installed && same_profiles(value, exec.policy)
-    } else if let Some(value) = string.strip_prefix(given[0], "InstalledExec=") {
-        exec.installed && same_profiles(value, exec.policy)
-    } else {
-        return Ok(false)
-    }
-    if !own {
-        return Error(missing_exec(exec))
-    }
-    Ok(true)
+    take out
 }
 
 // Whether two `FILE NAME[,NAME]` values name the same profiles of one file in any order.
@@ -2280,7 +2331,8 @@ fn approve_image(stdio: Stdio, digest: String) -> Result[(), PrepareError] waits
     Ok(())
 }
 
-/// The request that starts a member under its manifest's grants, and what to say first.
+/// The request that starts a member under its manifest's grants and those the command line gives,
+/// and what to say first.
 pub fn entry_request(
     take handoff: driver.Handoff,
     streams: bool,
@@ -2290,14 +2342,21 @@ pub fn entry_request(
         member: take member,
         capture: take capture,
         arguments: take args,
+        grants: take grants,
         entry: take entry,
         root_limit: limit,
+        install_root: take root,
         native: take native,
         sites: take named,
         note: take note,
         ..,
     ) = take handoff else {
         return None
+    }
+    let permissions = if list.is_empty(grants) && root == None {
+        ManifestStreams
+    } else {
+        Granted(take grants, take root)
     }
     let request = Request(
         include_cases: false,
@@ -2306,7 +2365,7 @@ pub fn entry_request(
         entry: take entry,
         capture: take capture,
         native: take native,
-        permissions: ManifestStreams,
+        permissions: take permissions,
         invocation: Member(take args, limit, streams, take bindings),
         sites: take named,
         parsed: None,
