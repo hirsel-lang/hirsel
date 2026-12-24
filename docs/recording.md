@@ -29,8 +29,8 @@ build. The program must use the scoped runtime. The launcher accepts
 the linked operations before starting the program. Secret bindings and other
 grants are refused before opening their sources or touching a recording.
 
-- Local tasks support clock reads, virtual clock creation, monotonic
-  `host.sleep_until`, spawn, cancellation, join and try-join, channels,
+- Local tasks support clock reads, virtual clock creation, `host.sleep_until`,
+  `host.sleep_until_wall`, spawn, cancellation, join and try-join, channels,
   `Arc` and `Latest`. Each turn identifies the scheduled task and whether
   the previous slice ended. A replayed sleep waits for its recorded delivery.
 - `channel.receive_until` with a deadline on the host's clock records the clock readings that
@@ -38,7 +38,11 @@ grants are refused before opening their sources or touching a recording.
   With a deadline on a provided clock, or with an item already waiting, it records nothing,
   because a replay computes the same answer.
 - A program can drive a provided clock with `clock.advance_to` and `clock.idle_armed`.
-  With helper units, `clock.idle_armed` and `channel.receive_until` are refused.
+  With helper units, `clock.idle_armed`, `channel.receive_until` and
+  `host.sleep_until_wall` are refused.
+- A program without helper units can make a `Shared` with `shared.new`, share it and drop
+  it. This records nothing, because a replay does the same. With helper units, `shared.new`
+  is refused.
 - An entry may take `Tasks` alone, without `Clock`.
 - A program without helper units can also use `isolate`. Replay runs the same
   isolated bodies again and must reach the recorded status, so a failure that
@@ -48,8 +52,7 @@ grants are refused before opening their sources or touching a recording.
 - Only code that the program links is judged. Its package may hold functions that use a
   sealed key or an unsupported helper, as long as the recorded entry never reaches them.
 - A program may link code for a handle that it has no way to get, but not code that makes the
-  handle. This covers sharing a `Shared`, dropping a `Shared`, `Client`, `Socket` or
-  `Secret[Bytes]`, reading and writing files and directories, sending and receiving on a
+  handle. This covers dropping a `Client`, `Socket` or `Secret[Bytes]`, reading and writing files and directories, sending and receiving on a
   connection, publishing to a posted value and writing telemetry. If a run reached one of these
   file, connection, publisher, telemetry or secret operations anyway, it would stop with
   status 102 before the operation had any effect, and leave no tape.
@@ -74,7 +77,7 @@ grants are refused before opening their sources or touching a recording.
   returned on consumption. Replay starts no pool or dedicated thread.
 - The standalone entry excludes mixed local and helper spawns, helper step
   bounds, timed completion waits, handle transfers, native foreign code,
-  wall-clock sleeps, program arguments, custom runtimes and other host
+  program arguments, custom runtimes and other host
   effects. Independent selection of a helper, candidate images and partial
   replay of pruned or opaque streams are outside this entry. Its first
   unavailable helper is reported as `Truncated`, a pruned epoch as `Pruned`
