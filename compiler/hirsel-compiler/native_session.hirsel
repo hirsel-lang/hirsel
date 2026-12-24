@@ -9,12 +9,25 @@ type Digest = Inline[u32, 8]
 
 type LoweringKey: key + codec = FnKey(Digest) | HelperKey(action: u8, ty: Digest)
 
-type SavedRef: key + codec =
-    RefFn(Digest)
-    | RefHelper(action: u8, ty: Digest)
-    | RefFnHelper(action: u8, target: Digest)
-    | RefSource(Digest)
-    | RefLiteral(Digest)
+// Saved references name what a function reaches by digest, never by number. Each takes
+// REF_BYTES: its kind, the action of a helper or 0, and the digest. An unchanged row keeps
+// these bytes, so only a function that was lowered writes them.
+const REF_FN: u8 = 0
+
+const REF_HELPER: u8 = 1
+
+const REF_FN_HELPER: u8 = 2
+
+const REF_SOURCE: u8 = 3
+
+const REF_LITERAL: u8 = 4
+
+const REF_BYTES: u64 = 34
+
+fn put_ref(mut out: Bytes, kind: u8, action: u8, id: Digest) {
+    ir.put_bytes2(mut out, kind, action)
+    append_digest(mut out, id)
+}
 
 type Discovery: codec {
     base: Digest,
@@ -28,7 +41,7 @@ type Discovery: codec {
 pub opaque type Input {
     definition: Definition,
     core: lower.Core,
-    discovery: Option[(Discovery, List[SavedRef])],
+    discovery: Option[(Discovery, Bytes)],
     reused: bool,
     known: List[(u32, u64)]
 }
@@ -921,19 +934,19 @@ fn save_refs(
     p: lower.Program,
     mut lidx: check.LoweringIndex,
     ids: List[u32],
-) -> Option[List[SavedRef]] {
+) -> Option[Bytes] {
     let n = list.len(c.signatures)
-    let mut out: List[SavedRef] = list.with_capacity(list.len(ids))
+    let mut out: Bytes = list.with_capacity(list.len(ids) * REF_BYTES)
     for id in ids {
         if id >= SOURCE_SLOT {
             let raw = check.numbered_source(c, int.widen::[u32, u64](id ^ SOURCE_SLOT))?
             let fid = check.fn_canonical_id(lidx, raw)?
-            ir.push(mut out, RefSource(fid))
+            put_ref(mut out, REF_SOURCE, 0, fid)
         } else if id >= LITERAL_SLOT {
-            ir.push(mut out, RefLiteral(check.literal_id(lidx, id ^ LITERAL_SLOT)?))
+            put_ref(mut out, REF_LITERAL, 0, check.literal_id(lidx, id ^ LITERAL_SLOT)?)
         } else if int.widen(id) < n {
             let fid = check.fn_canonical_id(lidx, int.widen(id))?
-            ir.push(mut out, RefFn(fid))
+            put_ref(mut out, REF_FN, 0, fid)
         } else {
             let idx = int.widen(id) - n
             if idx >= list.len(p.helpers) {
@@ -942,10 +955,10 @@ fn save_refs(
             let (action, arg) = p.helpers[idx]
             if lower.is_fn_helper(action) {
                 let fid = check.fn_canonical_id(lidx, int.widen(arg))?
-                ir.push(mut out, RefFnHelper(action: action, target: fid))
+                put_ref(mut out, REF_FN_HELPER, action, fid)
             } else {
                 let td = check.lowering_type_digest(m, c, mut lidx, arg)
-                ir.push(mut out, RefHelper(action: action, ty: td))
+                put_ref(mut out, REF_HELPER, action, td)
             }
         }
     }
@@ -958,26 +971,34 @@ fn resolve_saved_refs(
     mut p: lower.Program,
     mut batch: Batch,
     mut lidx: check.LoweringIndex,
-    refs: List[SavedRef],
+    refs: Bytes,
 ) -> Option[List[u32]] {
     let n = list.len(c.signatures)
-    let mut out: List[u32] = list.with_capacity(list.len(refs))
-    for r in refs {
-        let id = match r {
-            RefFn(fid) => check.resolve_fn_id(lidx, fid)?,
-            RefHelper(action: action, ty: td) => {
-                let ty = check.resolve_type_id(m, c, mut lidx, td)?
-                ir.narrow(n + intern_batch_helper(mut p, mut batch, action, ty))
-            }
-            RefFnHelper(action: action, target: fid) => {
-                let target = check.resolve_fn_id(lidx, fid)?
-                ir.narrow(n + intern_batch_helper(mut p, mut batch, action, target))
-            }
-            RefSource(fid) => {
-                let row: u64 = int.widen(check.resolve_fn_id(lidx, fid)?)
-                ir.narrow(check.task_number(m, c, row) + 1) | SOURCE_SLOT
-            }
-            RefLiteral(d) => check.resolve_literal(lidx, d)? | LITERAL_SLOT,
+    let count = list.len(refs) / REF_BYTES
+    if count * REF_BYTES != list.len(refs) {
+        return None
+    }
+    let mut out: List[u32] = list.with_capacity(count)
+    for k in 0u64 .. count {
+        let at = k * REF_BYTES
+        let action = refs[at + 1]
+        let named = digest_at(refs, at + 2)
+        let kind = refs[at]
+        let id = if kind == REF_FN {
+            check.resolve_fn_id(lidx, named)?
+        } else if kind == REF_HELPER {
+            let ty = check.resolve_type_id(m, c, mut lidx, named)?
+            ir.narrow(n + intern_batch_helper(mut p, mut batch, action, ty))
+        } else if kind == REF_FN_HELPER {
+            let target = check.resolve_fn_id(lidx, named)?
+            ir.narrow(n + intern_batch_helper(mut p, mut batch, action, target))
+        } else if kind == REF_SOURCE {
+            let row: u64 = int.widen(check.resolve_fn_id(lidx, named)?)
+            ir.narrow(check.task_number(m, c, row) + 1) | SOURCE_SLOT
+        } else if kind == REF_LITERAL {
+            check.resolve_literal(lidx, named)? | LITERAL_SLOT
+        } else {
+            return None
         }
         ir.push(mut out, id)
     }
@@ -1703,9 +1724,9 @@ pub fn scoped_executable(
 
 type SavedDiscovery: codec {
     proof: Discovery,
-    edges: List[SavedRef],
+    edges: Bytes,
     fingerprint: Digest,
-    callees: List[SavedRef],
+    callees: Bytes,
     indexed: bool,
     own_raw: u32,
 }
