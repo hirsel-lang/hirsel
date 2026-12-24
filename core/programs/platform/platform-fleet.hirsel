@@ -1168,17 +1168,7 @@ fn stream_nonuse(
             store.copy_env(h.t.unrestricted_stream_roots),
         ),
         fn(mut tx, e) -> Result[bool, Refused] {
-            let place = e.2.entry.place
-            let prior = st(store.fetch(tx, e.0, place))?
-            if (
-                match prior {
-                    Some(value) => value,
-                    None => 0u64
-                }
-            )
-                < e.2.removal {
-                st(store.put(mut tx, e.0, place, e.2.removal))?
-            }
+            raise_genesis_floor(mut tx, e.0, e.2.entry.place, e.2.removal)?
             let Some(roots) = view e.3 else {
                 return Ok(false)
             }
@@ -1213,6 +1203,129 @@ fn stream_nonuse(
         return Error(Missing("catalog signature"))
     }
     Ok(StreamNonUseAnswer(take receipt))
+}
+
+fn raise_genesis_floor(
+    mut tx: store.Tx,
+    floors: store.Table[u64, u64],
+    place: u64,
+    removal: u64,
+) -> Result[(), Refused] {
+    if let Some(prior) = st(store.fetch(tx, floors, place))? {
+        if prior >= removal {
+            return Ok(())
+        }
+    }
+    st(store.put(mut tx, floors, place, removal))
+}
+
+fn stream_clear(
+    mut h: Host,
+    clearing: operator.StreamClearing,
+    sig: Bytes,
+) -> Result[operator.Answer, Refused] waits {
+    let Some(seed) = pinned_seed(h) else {
+        return Error(Denied("catalog is not enrolled"))
+    }
+    let entry = view clearing.entry
+    if clearing.fleet != seed.fleet_key
+        || entry.place == 0
+        || enrolled(h) != Some(entry.node)
+        || entry.incarnation == 0
+        || entry.incarnation > h.node.incarnation
+        || clearing.removal == 0
+        || clearing.pair.epoch < 2
+        || clearing.origin.epoch != clearing.pair.epoch
+        || clearing.origin.proof != Permit
+        || journal_prefix(h, entry.place) != Some(string.from(clearing.prefix))
+        || !fleet_signed(h, operator.stream_clear_message(clearing), sig) {
+        return Error(Denied("invalid stream clear request"))
+    }
+    let written = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t.genesis_floors),
+            store.copy_env(h.t.stream_clears),
+            (clone(clearing) : operator.StreamClearing),
+        ),
+        fn(mut tx, e) -> Result[Option[operator.StreamClearReceipt], Refused] {
+            if let Some(floor) = st(store.fetch(tx, e.0, e.2.entry.place))? {
+                if floor > e.2.removal {
+                    return Error(Denied("a newer removal floors this Place"))
+                }
+            }
+            raise_genesis_floor(mut tx, e.0, e.2.entry.place, e.2.removal)?
+            match st(store.fetch(tx, e.1, clone(e.2.entry)))? {
+                Some(receipt) if receipt.clearing == e.2 => Ok(Some(clone(receipt))),
+                _ => Ok(None),
+            }
+        },
+    )
+    let receipt = decided(mut h, take written)?
+    synced(mut h)?
+    if option.is_none(receipt) {
+        journal_queue_clear(mut h, clearing)
+    }
+    Ok(StreamClearAnswer(take receipt))
+}
+
+fn record_stream_clear(
+    mut h: Host,
+    clearing: operator.StreamClearing,
+    incarnation: u64,
+    revision: u64,
+) -> Result[(), Refused] waits {
+    if incarnation == 0 || revision == 0 {
+        return Error(Denied("invalid stream clear result"))
+    }
+    let mut public: Bytes = list.with_capacity(32)
+    let key = catalog_signing_key(h, mut public)?
+    let mut signature: Bytes = list.with_capacity(64)
+    let width = secret.sign(
+        key,
+        Ed25519,
+        h.random,
+        operator.stream_clear_receipt_message(clearing, incarnation, revision),
+        mut signature,
+    )
+        ?=> |_| Missing("catalog signature")
+    if width != 64u64 {
+        return Error(Missing("catalog signature"))
+    }
+    let receipt = operator.StreamClearReceipt(
+        clearing: clone(clearing),
+        incarnation,
+        revision,
+        signature: take signature,
+    )
+    let written = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t.stream_clears),
+            store.copy_env(h.t.genesis_floors),
+            (take receipt : operator.StreamClearReceipt),
+        ),
+        fn(mut tx, e) -> Result[(), Refused] {
+            let clearing = view e.2.clearing
+            if st(store.fetch(tx, e.1, clearing.entry.place))? != Some(clearing.removal) {
+                return Error(Denied("the Place's removal floor changed"))
+            }
+            if let Some(held) = st(store.fetch(tx, e.0, clone(clearing.entry)))? {
+                if held.clearing.removal > clearing.removal
+                    || (held.clearing.removal == clearing.removal && held.clearing != clearing) {
+                    return Error(Denied("another removal cleared this stream"))
+                }
+                if held.clearing == clearing && held.revision >= e.2.revision {
+                    return Ok(())
+                }
+            }
+            st(store.put(mut tx, e.0, clone(clearing.entry), clone(e.2)))
+        },
+    )
+    decided(mut h, take written)?
+    synced(mut h)
 }
 
 /// Whether an Order's scope is the group's own: the Place's signed identity, or

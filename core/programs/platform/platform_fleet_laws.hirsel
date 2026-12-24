@@ -1364,6 +1364,196 @@ fn law_stream_nonuse(
     expect(proof_matches, "catalog attested a used stream or refused a durably unused stream")
 }
 
+@test
+fn stream_clearance_follows_the_newest_removal(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let now = Now(wall_ms: T0, mono_ns: SECOND_NS)
+    let mut config = settings_bytes(Some(16384u64), Some(1000u64))
+    config
+        .fleet = Some(FleetSettings(
+        region: None,
+        listen: None,
+        bucket_credential: Some("file"),
+        background: None,
+        score_window_s: None,
+        capacity_bytes: None,
+    ))
+    let db = result
+        .unwrap(store.memory(
+        c,
+        rnd,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let (take opened, _) = must(open(take db, rnd, config), "open")
+    let mut h = take opened
+    let mut setup: List[launcher.Request] = list.new()
+    reconcile(mut h, list.new(), list.new(), list.new(), now, mut setup)
+    let _ = turned(mut h, take setup)
+    must(enroll(mut h, 7u64, join_seed()), "enroll")
+    law_journal_plan(mut h, now)
+    let old = law_stream_clearing(h, rnd, 2)
+    let forged = law_stream_message(
+        "hirsel fleet stream grant v3",
+        1,
+        1,
+        "streams/",
+        254,
+        list.new(),
+    )
+    expect(
+        law_clear_refused(mut h, old, fleet_signed_by_key(rnd, forged), now),
+        "a clear request under another signature was accepted",
+    )
+    let mut elsewhere = clone(old)
+    elsewhere.entry.node = 8
+    let misdirected = fleet_signed_by_key(rnd, operator.stream_clear_message(elsewhere))
+    expect(
+        law_clear_refused(mut h, elsewhere, misdirected, now),
+        "a clear request for another node was accepted",
+    )
+    expect(law_clear_floor(h) == None, "a refused clear request raised the removal floor")
+    expect(law_clear_ask(mut h, rnd, old, now) == None, "a receipt preceded the helper's clear")
+    let ClearStream(1u64, take late) = law_journal(mut h, Next) else {
+        fail("the helper was not told to clear the stream")
+    }
+    expect(
+        late
+            == store.StreamClearRequest(
+                generation: 2,
+                root: "f/streams/",
+                sid: store.host_stream.Id(hi: 9u64, lo: 254u64),
+                prefix: "f/place/1/",
+                store: old.store,
+                detached: clone(old.pair),
+                origin: clone(old.origin),
+            ),
+        "the helper's order differs from the signed clear request",
+    )
+    let newer = law_stream_clearing(h, rnd, 3)
+    expect(law_clear_ask(mut h, rnd, newer, now) == None, "one removal's receipt served another")
+    let Done = law_journal(mut h, StreamCleared(take late, Some((3u64, 40u64)))) else {
+        fail("the catalog did not take the helper's late result")
+    }
+    expect(
+        law_clear_ask(mut h, rnd, newer, now) == None,
+        "a superseded clear produced a receipt for the newer removal",
+    )
+    let ClearStream(1u64, take lost) = law_journal(mut h, Next) else {
+        fail("the newer clear was not handed to the helper")
+    }
+    expect(lost.generation == 3u64, "the helper was given the superseded removal")
+    journal_ended(mut h, 1u64, now.mono_ns)
+    law_journal_plan(mut h, now)
+    expect(law_clear_ask(mut h, rnd, newer, now) == None, "a lost result produced a receipt")
+    let ClearStream(1u64, take retry) = law_journal(mut h, Next) else {
+        fail("the clear was not retried after its result was lost")
+    }
+    expect(retry == lost, "the retried clear changed its order")
+    let Done = law_journal(mut h, StreamCleared(take retry, Some((3u64, 41u64)))) else {
+        fail("the catalog did not take the retried result")
+    }
+    let Some(receipt) = law_clear_ask(mut h, rnd, newer, now) else {
+        fail("the retry gave no receipt")
+    }
+    expect(
+        receipt.incarnation == 3u64
+            && receipt.revision == 41u64
+            && receipt.clearing == newer
+            && ed25519.verify(
+                must(catalog_public_key(h), "attestation"),
+                operator.stream_clear_receipt_message(newer, 3, 41),
+                receipt.signature,
+            ),
+        "the receipt does not bind the clear and the committed register revision",
+    )
+    let Idle = law_journal(mut h, Next) else {
+        fail("a cleared stream was cleared again")
+    }
+    let below = fleet_signed_by_key(rnd, operator.stream_clear_message(old))
+    expect(law_clear_refused(mut h, old, below, now), "a request below the floor was accepted")
+    expect(law_clear_floor(h) == Some(3u64), "a request below the floor moved it")
+    let Error(Denied(_)) = record_stream_clear(mut h, old, 9, 99) else {
+        fail("a delayed older removal stored its receipt")
+    }
+    expect(
+        law_clear_ask(mut h, rnd, newer, now) == Some(clone(receipt)),
+        "a delayed older removal replaced the newer receipt",
+    )
+    Ok(())
+}
+
+fn law_journal_plan(mut h: Host, now: Now) waits {
+    let _ = event(mut h, JournalConnected(5u64), now)
+    let Done = law_journal(mut h, Plan("streams", 9u64, 254u64, None)) else {
+        fail("the catalog did not take its helper's plan")
+    }
+}
+
+fn law_stream_clearing(h: Host, rnd: Random, removal: u64) -> operator.StreamClearing {
+    let Some(seed) = pinned_seed(h) else {
+        fail("missing test enrollment")
+    }
+    operator.StreamClearing(
+        fleet: clone(seed.fleet_key),
+        entry: clone(law_stream_grant(rnd, 254).entry),
+        removal,
+        prefix: "f/place/1/",
+        store: store.StoreId(hi: 5u64, lo: 6u64),
+        pair: store.Claim(epoch: 4, holder: law_holder(6u8)),
+        origin: store.Origin(epoch: 4, attempt: law_attempt(7u8), proof: Permit),
+    )
+}
+
+fn law_clear_answer(
+    mut h: Host,
+    clearing: operator.StreamClearing,
+    sig: Bytes,
+    now: Now,
+) -> operator.Answer waits {
+    let wire: operator.Ask = StreamClearAsk(clone(clearing), clone(sig))
+    let _ = link_asked(mut h, 60u64, operator.ask_bytes(wire), now)
+    for sent in outgoing(mut h, now.mono_ns) {
+        if sent.conn == 60u64 {
+            return clone(sent.answer)
+        }
+    }
+    fail("the catalog did not answer the clear request")
+}
+
+fn law_clear_refused(
+    mut h: Host,
+    clearing: operator.StreamClearing,
+    sig: Bytes,
+    now: Now,
+) -> bool waits {
+    match law_clear_answer(mut h, clearing, sig, now) {
+        ErrorAnswer(DeniedClass, _) => true,
+        _ => false,
+    }
+}
+
+fn law_clear_ask(
+    mut h: Host,
+    rnd: Random,
+    clearing: operator.StreamClearing,
+    now: Now,
+) -> Option[operator.StreamClearReceipt] waits {
+    let sig = fleet_signed_by_key(rnd, operator.stream_clear_message(clearing))
+    match law_clear_answer(mut h, clearing, sig, now) {
+        StreamClearAnswer(take receipt) => take receipt,
+        _ => fail("the catalog refused a current clear request"),
+    }
+}
+
+fn law_clear_floor(h: Host) -> Option[u64] waits {
+    result
+        .unwrap(store.get(
+        result.unwrap(store.reader(h.db)),
+        store.snapshot(h.db),
+        h.t.genesis_floors,
+        1u64,
+    ))
+}
+
 fn law_stream_message_hi(
     domain: String,
     place: u64,
