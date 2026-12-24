@@ -368,9 +368,11 @@ On macOS a program that starts a bundled helper needs `Tasks` or a scoped grant.
 **Under `hirsel run` and `hirsel dev`.** A run puts the helpers and `exec.hdata` in a new directory
 that only the user can open, and the program's image names that directory. The rules above
 apply to it as to a built installation. It lies beneath the user's runtime directory, or beneath
-`/tmp/hirsel-UID` when programs cannot run from there. When neither works, the command
-says why and starts nothing.
+`/tmp/hirsel-UID` when programs cannot run from there. When neither works, or the directory
+would lie inside the workspace, the command says why and starts nothing.
 
+- The program opens the directory without following links. When it is gone, changed or behind a
+  link, the start ends with status 103 before `main`.
 - The directory stays for as long as the program lives, also when `hirsel` is killed first, which
   on macOS leaves the program running. The command removes it at the end. The next App with helpers
   that starts removes one that a killed command left behind.
