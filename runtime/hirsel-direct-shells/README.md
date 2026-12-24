@@ -1309,11 +1309,12 @@ task, and only modes 24 and 26 to 28 apply to it. Mode 26 names the socket in
 with nothing before it, 2 for the deadline. A served socket waits on its
 provider's `Ready` and never gives reason 1. Its call is the one allocation of
 mode 26. Mode 25 charges the set for `limit` such calls, so mode 26 admits
-nothing. A call that its server still holds after the socket left the set is
-uncharged once the set is gone, like any other withdrawn call. Dropping the set
-closes the sockets it holds. A tape cannot replay the order in which sockets
-wake, so mode 25 returns the error of an operation that recording does not
-support.
+nothing. When a served socket leaves the set before its server has answered, at
+its deadline or by a drop, the server may still hold the call. That withdrawn
+call is outside the charge until the server consumes it, also while the set is
+alive, as in a receive set. Dropping the set closes the sockets it holds. A tape
+cannot replay the order in which sockets wake, so mode 25 returns the error of
+an operation that recording does not support.
 
 The runtime uses nonblocking live TCP and Unix sockets and asynchronous served
 Net calls. Mode 19 returns Other(EINVAL) on plain and provided streams.
