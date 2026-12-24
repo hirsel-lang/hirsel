@@ -69,6 +69,8 @@ type Flow {
     returned: List[u64],
     names: List[u32],
     state: List[u8],
+    trail: List[(u64, u8)],
+    trail_depth: u64,
     // Immutable slots declared without a value: one assignment sets each (OWN-5).
     once: List[u32],
     moves: List[source.lex.Span],
@@ -101,8 +103,9 @@ type Head {
     outer: u64,
     floor: u64,
     held: u64,
-    entry: List[u8],
-    exit: List[u8],
+    entry_mark: u64,
+    head_mark: u64,
+    exit: List[(u64, u8, u8)],
     exits: bool,
     moving: bool,
     body: source.syntax.ExprId,
@@ -242,6 +245,8 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         returned: ir.empty_list(),
         names: ir.empty_list(),
         state: ir.empty_list(),
+        trail: ir.empty_list(),
+        trail_depth: 0,
         once: ir.empty_list(),
         moves: ir.empty_list(),
         next: 0,
@@ -396,32 +401,229 @@ fn view_bind(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, local: u32
     }
 }
 
-// The state after one of two paths, given whether each reaches its end: `a` and `alive_a`
-// for the first, the flow's own state and `alive_b` for the second.
-fn join(mut w: Flow, take saved: List[u8], alive_a: bool, alive_b: bool) -> bool {
-    let mut a = take saved
-    if alive_a && alive_b {
-        widen_state(mut a, list.len(w.state))
-        widen_state(mut w.state, list.len(a))
-        for k in 0u64 .. list.len(a) {
-            w.state[k] = met(a[k], w.state[k])
+fn set_state(mut w: Flow, k: u64, val: u8) {
+    let prev = w.state[k]
+    if prev != val {
+        if w.trail_depth > 0 {
+            ir.push(mut w.trail, (k, prev))
         }
-    } else if alive_a {
-        w.state = take a
+        w.state[k] = val
     }
-    alive_a || alive_b
 }
 
-// Merge state `s` into `into`, which holds a state already when `held`.
-fn merged(mut into: List[u8], s: List[u8], held: bool) {
-    if !held {
-        into = ir.dup(s)
+fn begin_branch(mut w: Flow) -> u64 {
+    w.trail_depth += 1
+    list.len(w.trail)
+}
+
+fn rollback_to(mut w: Flow, mark: u64) {
+    let mut i = list.len(w.trail)
+    while i > mark {
+        i -= 1
+        let (k, prev) = w.trail[i]
+        w.state[k] = prev
+    }
+    ir.truncate(mut w.trail, mark)
+}
+
+fn rollback_branch(mut w: Flow, mark: u64) {
+    rollback_to(mut w, mark)
+    w.trail_depth -= 1
+}
+
+fn commit_branch(mut w: Flow, mark: u64) {
+    w.trail_depth -= 1
+    if w.trail_depth == 0 {
+        ir.truncate(mut w.trail, mark)
+    }
+}
+
+fn apply_delta(mut w: Flow, delta: List[(u64, u8, u8)]) {
+    for (k, _, val) in delta {
+        set_state(mut w, k, val)
+    }
+}
+
+fn join_with_before(mut w: Flow, mark: u64, reached: bool) -> bool {
+    if !reached {
+        rollback_branch(mut w, mark)
+        return true
+    }
+    let end = list.len(w.trail)
+    if end == mark {
+        w.trail_depth -= 1
+        return true
+    }
+    for i in mark .. end {
+        let (k, prev) = w.trail[i]
+        let cur = w.state[k]
+        if (cur & 0x80u8) == 0 {
+            w.state[k] = met(prev, cur) | 0x80u8
+        }
+    }
+    let keep_outer = w.trail_depth > 1
+    let mut out = mark
+    for i in mark .. end {
+        let (k, prev) = w.trail[i]
+        let cur = w.state[k]
+        if (cur & 0x80u8) != 0 {
+            let joined = cur & 0x7fu8
+            w.state[k] = joined
+            if keep_outer && joined != prev {
+                w.trail[out] = (k, prev)
+                out += 1
+            }
+        }
+    }
+    ir.truncate(mut w.trail, out)
+    w.trail_depth -= 1
+    true
+}
+
+fn take_delta_and_rollback(mut w: Flow, mark: u64) -> List[(u64, u8, u8)] {
+    let end = list.len(w.trail)
+    let mut delta: List[(u64, u8, u8)] = ir.empty_list()
+    if end == mark {
+        return take delta
+    }
+    for i in mark .. end {
+        let (k, prev) = w.trail[i]
+        let cur = w.state[k]
+        if (cur & 0x80u8) == 0 {
+            if cur != prev {
+                ir.push(mut delta, (k, prev, cur))
+            }
+            w.state[k] = prev | 0x80u8
+        }
+    }
+    for i in mark .. end {
+        let k = w.trail[i].0
+        w.state[k] = w.state[k] & 0x7fu8
+    }
+    ir.truncate(mut w.trail, mark)
+    take delta
+}
+
+fn join_delta_with_current(mut w: Flow, mark: u64, delta: List[(u64, u8, u8)]) {
+    let end = list.len(w.trail)
+    for (k, _, a_val) in delta {
+        let b_val = w.state[k]
+        w.state[k] = met(a_val, b_val) | 0x80u8
+    }
+    for i in mark .. end {
+        let (k, prev) = w.trail[i]
+        let cur = w.state[k]
+        if (cur & 0x80u8) == 0 {
+            w.state[k] = met(prev, cur) | 0x80u8
+        }
+    }
+    let keep_outer = w.trail_depth > 1
+    let mut out = mark
+    for i in mark .. end {
+        let (k, prev) = w.trail[i]
+        let cur = w.state[k]
+        if (cur & 0x80u8) != 0 {
+            let joined = cur & 0x7fu8
+            w.state[k] = joined
+            if keep_outer && joined != prev {
+                w.trail[out] = (k, prev)
+                out += 1
+            }
+        }
+    }
+    ir.truncate(mut w.trail, out)
+    for (k, prev, _) in delta {
+        let cur = w.state[k]
+        if (cur & 0x80u8) != 0 {
+            let joined = cur & 0x7fu8
+            w.state[k] = joined
+            if keep_outer && joined != prev {
+                ir.push(mut w.trail, (k, prev))
+            }
+        }
+    }
+    w.trail_depth -= 1
+}
+
+fn merge_arm_delta(mut w: Flow, mark: u64, mut acc: List[(u64, u8, u8)]) {
+    let end = list.len(w.trail)
+    for j in 0u64 .. list.len(acc) {
+        let (k, before_k, acc_k) = acc[j]
+        acc[j] = (k, before_k, met(acc_k, w.state[k]))
+        w.state[k] = before_k | 0x80u8
+    }
+    for i in mark .. end {
+        let (k, prev) = w.trail[i]
+        let cur = w.state[k]
+        if (cur & 0x80u8) == 0 {
+            let joined = met(prev, cur)
+            if joined != prev {
+                ir.push(mut acc, (k, prev, joined))
+            }
+            w.state[k] = prev | 0x80u8
+        }
+    }
+    for j in 0u64 .. list.len(acc) {
+        let k = acc[j].0
+        w.state[k] = w.state[k] & 0x7fu8
+    }
+    for i in mark .. end {
+        let k = w.trail[i].0
+        w.state[k] = w.state[k] & 0x7fu8
+    }
+    ir.truncate(mut w.trail, mark)
+}
+
+fn merge_exit_delta(mut w: Flow, top: u64) {
+    let mark = w.heads[top].head_mark
+    let end = list.len(w.trail)
+    if !w.heads[top].exits {
+        let mut acc: List[(u64, u8, u8)] = ir.empty_list()
+        for i in mark .. end {
+            let (k, prev) = w.trail[i]
+            let cur = w.state[k]
+            if (cur & 0x80u8) == 0 {
+                if cur != prev {
+                    ir.push(mut acc, (k, prev, cur))
+                }
+                w.state[k] = cur | 0x80u8
+            }
+        }
+        for i in mark .. end {
+            let k = w.trail[i].0
+            w.state[k] = w.state[k] & 0x7fu8
+        }
+        w.heads[top].exit = take acc
+        w.heads[top].exits = true
         return
     }
-    widen_state(mut into, list.len(s))
-    for k in 0u64 .. list.len(into) {
-        into[k] = met(into[k], installed(s, k))
+    let mut acc = replace(mut w.heads[top].exit, ir.empty_list())
+    for j in 0u64 .. list.len(acc) {
+        let (k, base_k, acc_k) = acc[j]
+        let cur = w.state[k]
+        acc[j] = (k, base_k, met(acc_k, cur))
+        w.state[k] = cur | 0x80u8
     }
+    for i in mark .. end {
+        let (k, prev) = w.trail[i]
+        let cur = w.state[k]
+        if (cur & 0x80u8) == 0 {
+            let joined = met(prev, cur)
+            if joined != prev {
+                ir.push(mut acc, (k, prev, joined))
+            }
+            w.state[k] = cur | 0x80u8
+        }
+    }
+    for j in 0u64 .. list.len(acc) {
+        let k = acc[j].0
+        w.state[k] = w.state[k] & 0x7fu8
+    }
+    for i in mark .. end {
+        let k = w.trail[i].0
+        w.state[k] = w.state[k] & 0x7fu8
+    }
+    w.heads[top].exit = take acc
 }
 
 // `walk` for operand `b` of operator `e`, whose left operand `a` has been walked.
@@ -435,9 +637,9 @@ fn walk_right(
     b: source.syntax.ExprId,
 ) -> Result[bool, Refusal] {
     if op == source.syntax.AND || op == source.syntax.OR {
-        let before = ir.dup(w.state)
+        let mark = begin_branch(mut w)
         let reached = walk(m, mut c, mut w, b, false)?
-        return Ok(join(mut w, take before, true, reached))
+        return Ok(join_with_before(mut w, mark, reached))
     }
     let held = list.len(w.call_holds)
     if !types.plain(m, c.tys, c.field_ty, c.types[int.widen(a.index)]) {
@@ -504,10 +706,10 @@ fn walk(
                 if !walk(m, mut c, mut w, arg(m, r, 0).value, false)? {
                     return Ok(false)
                 }
-                let before = ir.dup(w.state)
+                let mark = begin_branch(mut w)
                 let a = arg(m, r, 1)
                 let _ = walk(m, mut c, mut w, a.value, a.mode == source.syntax.TAKE)?
-                w.state = take before
+                rollback_branch(mut w, mark)
                 true
             } else {
                 moving_call(m, mut c, mut w, e, f, r)?
@@ -518,14 +720,25 @@ fn walk(
             if !walk(m, mut c, mut w, x, false)? {
                 return Ok(false)
             }
-            let before = ir.dup(w.state)
+            let mark = begin_branch(mut w)
             let reached_yes = walk(m, mut c, mut w, y, moves_into(m, c, e, y, moving))?
-            let after_yes = replace(mut w.state, take before)
-            let reached_no = match n {
-                Some(x) => walk(m, mut c, mut w, x, moves_into(m, c, e, x, moving))?,
-                None => true,
+            match n {
+                None => join_with_before(mut w, mark, reached_yes),
+                Some(x) => if !reached_yes {
+                    rollback_branch(mut w, mark)
+                    walk(m, mut c, mut w, x, moves_into(m, c, e, x, moving))?
+                } else {
+                    let yes_delta = take_delta_and_rollback(mut w, mark)
+                    let reached_no = walk(m, mut c, mut w, x, moves_into(m, c, e, x, moving))?
+                    if !reached_no {
+                        rollback_branch(mut w, mark)
+                        apply_delta(mut w, yes_delta)
+                    } else {
+                        join_delta_with_current(mut w, mark, yes_delta)
+                    }
+                    true
+                },
             }
-            join(mut w, take after_yes, reached_yes, reached_no)
         }
         Block(stmts: r, tail: x, label: lbl, ..) => {
             let mark = list.len(c.frozen)
@@ -535,11 +748,13 @@ fn walk(
             let from = list.len(w.held)
             if lbl != source.syntax.NO_TOKEN {
                 mixed_view(m, c, w, e)?
+                let block_mark = begin_branch(mut w)
                 ir.push(mut w.heads, Head(
                     outer: w.next,
                     floor: floor,
                     held: from,
-                    entry: ir.dup(w.state),
+                    entry_mark: block_mark,
+                    head_mark: block_mark,
                     exit: ir.empty_list(),
                     exits: false,
                     moving: moving,
@@ -570,9 +785,15 @@ fn walk(
             ir.truncate(mut w.active, active)
             if lbl != source.syntax.NO_TOKEN {
                 if let Some(h) = ir.pop(mut w.heads) {
-                    let Head(exit: take exit, exits: exits, ..) = h
-                    if exits {
-                        through = join(mut w, take exit, exits, through)
+                    let Head(head_mark: block_mark, exit: take exit, exits: exits, ..) = h
+                    if !exits {
+                        commit_branch(mut w, block_mark)
+                    } else if !through {
+                        rollback_branch(mut w, block_mark)
+                        apply_delta(mut w, exit)
+                        through = true
+                    } else {
+                        join_delta_with_current(mut w, block_mark, exit)
                     }
                 }
             }
@@ -592,8 +813,7 @@ fn walk(
                     return Ok(false)
                 }
             }
-            let entry = ir.dup(w.state)
-            repeated(m, mut c, mut w, b, false, moving, take entry, slots(w), lbl)?
+            repeated(m, mut c, mut w, b, false, moving, None, slots(w), lbl)?
         }
         While(condition: x, body: b, limit: k, label: lbl, ..) => {
             if let Some(k) = k {
@@ -601,11 +821,14 @@ fn walk(
                     return Ok(false)
                 }
             }
-            let entry = ir.dup(w.state)
+            let entry_mark = begin_branch(mut w)
             if !walk(m, mut c, mut w, x, false)? {
+                commit_branch(mut w, entry_mark)
                 return Ok(false)
             }
-            repeated(m, mut c, mut w, b, true, false, take entry, slots(w), lbl)?
+            let reached = repeated(m, mut c, mut w, b, true, false, Some(entry_mark), slots(w), lbl)?
+            commit_branch(mut w, entry_mark)
+            reached
         }
         For(pattern: p, iter: x, body: b, label: lbl, token: t) => {
             iteration(m, mut c, mut w, p, x, b, spelled(m, t + 1, "take"), lbl)?
@@ -620,13 +843,12 @@ fn walk(
                 let (floor, body, moving) = (w.heads[top].floor, w.heads[top].body, w.heads[top].moving)
                 yielded(m, mut c, mut w, x, floor, int.widen(NONE), body, moving)?
             }
-            merged(mut w.heads[top].exit, w.state, w.heads[top].exits)
-            w.heads[top].exits = true
+            merge_exit_delta(mut w, top)
             false
         }
         Continue(label: lbl, token: t) => {
             let top = head_index(m, w, lbl)
-            repeats_at(m, c, w, top, t)?
+            repeats_at(m, c, mut w, top, t)?
             false
         }
         Try(value: x, ..) => {
@@ -663,7 +885,7 @@ fn walk(
             let names = bound_by_let(w, e)
             if !walk(m, mut c, mut w, x, !gives_view && !lies && !fresh_scoped(m, c, x))? { return Ok(false) }
             if moving { note_tried(m, c, mut w, e, take names) }
-            let before = ir.dup(w.state)
+            let mark = begin_branch(mut w)
             if c.kind[at] == CALL_VALUE {
                 let _ = moving_call(m, mut c, mut w, e, f, source.syntax.Range(start: 0, len: 0))?
             } else if c.target[at] != NONE {
@@ -674,7 +896,7 @@ fn walk(
             if c.kind[at] != CALL_VALUE && !mapper_path(m, f, c.kind[int.widen(f.index)]) {
                 let _ = walk(m, mut c, mut w, f, true)?
             }
-            w.state = take before
+            rollback_branch(mut w, mark)
             true
         }
         Match(subject: x, arms: r, token: t) => {
@@ -689,12 +911,11 @@ fn walk(
             let x = option.unwrap_or(fresh_taken(m, x), x)
             // A call that returns its value owned gives its parts to `take`, as a construction does.
             let owned = fresh_scoped(m, c, x) && !is_view_option(c, c.types[int.widen(x.index)]) && !borrowed(m, c, w, x)
-            let before = ir.dup(w.state)
-            let mut after: List[u8] = ir.empty_list()
+            let mark = begin_branch(mut w)
+            let mut acc: List[(u64, u8, u8)] = ir.empty_list()
             let lasts = keeps_subject(m, t, r)
             let mut reached = false
             for i in low(r) .. high(r) {
-                w.state = ir.dup(before)
                 let a = m.arms[i]
                 let at: u64 = int.widen(x.index)
                 if list.len(w.anchored) > 0 {
@@ -764,7 +985,7 @@ fn walk(
                             return Error(refuse(m, t, "OWN-15", "a pattern cannot take through a view"))
                         }
                         touch(m, mut c, w, x)?
-                        w.state[k] = MOVED
+                        set_state(mut w, k, MOVED)
                         w.moves[k] = source.syntax.expr_span(m, x)
                         // A part the arm owns no longer reads the slot it came from.
                         let rows = replace(mut w.held, ir.empty_list())
@@ -789,12 +1010,19 @@ fn walk(
                 ir.truncate(mut c.frozen, frozen)
                 ir.truncate(mut w.active, active)
                 if through {
-                    merged(mut after, w.state, reached)
-                    reached = true
+                    if !reached {
+                        acc = take_delta_and_rollback(mut w, mark)
+                        reached = true
+                    } else {
+                        merge_arm_delta(mut w, mark, mut acc)
+                    }
+                } else {
+                    rollback_to(mut w, mark)
                 }
             }
+            w.trail_depth -= 1
             if reached {
-                w.state = take after
+                apply_delta(mut w, acc)
             }
             reached
         }
@@ -889,16 +1117,18 @@ fn repeated(
     b: source.syntax.ExprId,
     ends: bool,
     moving: bool,
-    take entry: List[u8],
+    entry: Option[u64],
     floor: u64,
     label: u32,
 ) -> Result[bool, Refusal] {
-    let at_head = ir.dup(w.state)
+    let head_mark = begin_branch(mut w)
+    let entry_mark = option.unwrap_or(entry, head_mark)
     ir.push(mut w.heads, Head(
         outer: w.next,
         floor: floor,
         held: list.len(w.held),
-        entry: take entry,
+        entry_mark: entry_mark,
+        head_mark: head_mark,
         exit: ir.empty_list(),
         exits: false,
         moving: moving,
@@ -907,17 +1137,23 @@ fn repeated(
         is_block: false,
     ))
     if walk(m, mut c, mut w, b, false)? {
-        repeats_at(m, c, w, list.len(w.heads) - 1, closing(m, b))?
+        repeats_at(m, c, mut w, list.len(w.heads) - 1, source.syntax.NO_TOKEN)?
     }
     let Some(h) = ir.pop(mut w.heads) else {
+        rollback_branch(mut w, head_mark)
         return Ok(false)
     }
     let Head(exit: take exit, exits: exits, ..) = h
-    w.state = take at_head
+    rollback_branch(mut w, head_mark)
     if ends {
-        Ok(join(mut w, take exit, exits, true))
+        if exits {
+            for (k, _, exit_k) in exit {
+                set_state(mut w, k, met(exit_k, w.state[k]))
+            }
+        }
+        Ok(true)
     } else if exits {
-        w.state = take exit
+        apply_delta(mut w, exit)
         Ok(true)
     } else {
         Ok(false)
@@ -926,14 +1162,35 @@ fn repeated(
 
 // Refuse the edge at token `t` back to loop `top`'s head when a slot declared
 // before the loop is not in its state there.
-fn repeats_at(m: source.syntax.Module, c: Ctx, w: Flow, top: u64, t: u32) -> Result[(), Refusal] {
+fn repeats_at(m: source.syntax.Module, c: Ctx, mut w: Flow, top: u64, t: u32) -> Result[(), Refusal] {
     turned(m, w, top, t)?
     recaptured(m, c, w, top, t)?
-    for k in 0u64 .. w.heads[top].outer {
-        if w.state[k] != w.heads[top].entry[k] {
-            let name = token_text(m, w.names[k])
-            return Error(refuse(m, t, "OWN-17", ir.cat3("`", name, "` is not in its loop-entry state when the loop repeats")))
+    let outer = w.heads[top].outer
+    let mark = w.heads[top].entry_mark
+    let end = list.len(w.trail)
+    let mut bad = outer
+    for i in mark .. end {
+        let (k, prev) = w.trail[i]
+        if k < outer {
+            let cur = w.state[k]
+            if (cur & 0x80u8) == 0 {
+                if cur != prev && k < bad {
+                    bad = k
+                }
+                w.state[k] = cur | 0x80u8
+            }
         }
+    }
+    for i in mark .. end {
+        let k = w.trail[i].0
+        if k < outer {
+            w.state[k] = w.state[k] & 0x7fu8
+        }
+    }
+    if bad < outer {
+        let at = if t == source.syntax.NO_TOKEN { closing(m, w.heads[top].body) } else { t }
+        let name = token_text(m, w.names[bad])
+        return Error(refuse(m, at, "OWN-17", ir.cat3("`", name, "` is not in its loop-entry state when the loop repeats")))
     }
     Ok(())
 }
@@ -943,8 +1200,35 @@ fn closing(m: source.syntax.Module, b: source.syntax.ExprId) -> u32 {
     let Block(token: open, ..) = source.syntax.expr(m, b) else {
         return token_of(m, b)
     }
+    let open_idx: u64 = int.widen(open)
+    let n = list.len(m.tokens)
+    if open_idx < n && source.lex.kind_of(m.tokens[open_idx]) == source.lex.LBRACE {
+        let span = source.syntax.expr_span(m, b)
+        let open_span = source.lex.span_of(m.tokens[open_idx])
+        if span.start == open_span.start && span.len >= 2 {
+            let target = span.start + span.len - 1
+            let mut lo = open_idx + 1
+            let mut hi = n
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                let s = source.lex.span_of(m.tokens[mid]).start
+                if s < target {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            if lo < n {
+                let tok = m.tokens[lo]
+                let ts = source.lex.span_of(tok)
+                if source.lex.kind_of(tok) == source.lex.RBRACE && ts.start == target && ts.len == 1 {
+                    return ir.narrow(lo)
+                }
+            }
+        }
+    }
     let mut depth = 0u64
-    for t in int.widen(open) .. list.len(m.tokens) {
+    for t in open_idx .. n {
         let k = source.lex.kind_of(m.tokens[t])
         if k == source.lex.LBRACE {
             depth += 1
@@ -1003,7 +1287,7 @@ fn used(
         return Error(refuse(m, n, "OWN-8", "cannot move out of a view"))
     }
     if moving && w.owning[k] {
-        w.state[k] = MOVED
+        set_state(mut w, k, MOVED)
         w.moves[k] = source.lex.span_of(source.syntax.token(m, n))
     }
     Ok(())
@@ -1344,7 +1628,7 @@ fn explicit_mode(
             w.owning[k] = owning_type(m, c, c.types[at])
             w.names[k] = n
         }
-        w.state[k] = MOVED
+        set_state(mut w, k, MOVED)
         w.moves[k] = source.lex.span_of(source.syntax.token(m, n))
     }
     Ok(())
@@ -1630,7 +1914,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             }
             w.names[k] = n
             ir.push(mut w.active, local)
-            w.state[k] = LIVE
+            set_state(mut w, k, LIVE)
             if k + 1 > w.next { w.next = k + 1 }
             Ok(true)
         }
@@ -1683,7 +1967,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     }
                     step_write(m, mut c, w, x)?
                     install_view(m, mut c, mut w, x, v, true)?
-                    w.state[rk] = LIVE
+                    set_state(mut w, rk, LIVE)
                     return Ok(true)
                 }
             }
@@ -1706,7 +1990,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 install_view(m, mut c, mut w, x, v, whole)?
             }
             if whole {
-                w.state[int.widen(c.target[int.widen(x.index)]) - w.base] = LIVE
+                set_state(mut w, int.widen(c.target[int.widen(x.index)]) - w.base, LIVE)
             }
             Ok(true)
         }
