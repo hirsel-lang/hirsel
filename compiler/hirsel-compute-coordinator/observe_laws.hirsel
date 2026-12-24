@@ -22,7 +22,7 @@ fn an_observed_load_counts_every_attempt_that_has_not_ended(c: Clock) -> Result[
             owner_epoch: 1,
             desk_session: SESSION,
         )
-        let offer = compute.protocol.Offer(credit, class_id: 1u64, principals: [1])
+        let offer = compute.protocol.Offer(credit, class_id: 1u64, principals: [1u64])
         let Assigned(_) = open(mut o, d, rules, 0, ready, offer) else {
             fail("assignment")
         }
@@ -325,5 +325,323 @@ fn a_coordinator_reports_every_worker_or_nothing(
     assert(option.is_none(observed(p, [Answers("41", Some(""))], 0, still)??.crossed))
     let _ = std.task.cancel_join(take desk)
     std.dir.remove_all(root, name) ?=> |_| "cannot clean up"
+    Ok(())
+}
+
+fn start_running(
+    mut o: Owner,
+    a: remote.client.Approved,
+    i: u64,
+    ready: remote.link.Ready,
+) -> remote.client.Descriptor {
+    let (d, rules) = fixture(mut o, a, i)
+    let Queued = enqueue(mut o, d.role, d) else {
+        fail("intake")
+    }
+    let credit = compute.protocol.Credit(
+        host: ready.host,
+        run: ready.run,
+        serial: i,
+        owner_epoch: 1,
+        desk_session: SESSION,
+    )
+    let offer = compute.protocol.Offer(credit, class_id: i % 2, principals: [1])
+    let Assigned(_) = open(mut o, d, rules, 0, ready, offer) else {
+        fail("assignment")
+    }
+    let checkout = compute.protocol.Checkout(credit, principal: 1, generation: i)
+    let Placed(pin) = confirmed(mut o, d.attempt, checkout) else {
+        fail("checkout")
+    }
+    decision(mut o, d.attempt, Placed(clone(pin)))
+    let up = remote.link.Upload(action: clone(d.action), attempt: clone(d.attempt), pin: clone(pin))
+    assert(option.is_some(begin_relay(mut o, d.role, up)))
+    take d
+}
+
+@test
+fn a_worker_restart_marks_dead_process_jobs_lost_and_refuses_late_results(
+    c: Clock,
+) -> Result[(), ()] {
+    let a = approved_fixture()
+    let mut o = owner(a, c, [])
+    let old_ready = remote.link.Ready(
+        host: 1,
+        run: 7,
+        pin: compute.session.Pin(worker: "node", run: "41", generation: clone(a.generation)),
+    )
+    let new_ready = remote.link.Ready(
+        host: 1,
+        run: 9,
+        pin: compute.session.Pin(worker: "node", run: "41", generation: clone(a.generation)),
+    )
+    let t0 = host.mono_ns(c)
+    seen_run(mut o, 1, 7, t0)
+    let d1 = start_running(mut o, a, 1, old_ready)
+    let d2 = start_running(mut o, a, 2, old_ready)
+    end(mut o, d1.attempt, Unresolved)
+    assert(load(o).running == 2)
+    assert(unresolved_workers(o) == [0])
+
+    // A probe asked after the old process's last answer succeeds from the new process.
+    let t1 = host.mono_ns(c) + 1
+    seen_run(mut o, 1, 9, t1)
+    assert(load(o).running == 0)
+    assert(list.is_empty(unresolved_workers(o)))
+    assert(option.unwrap(map.get(o.rows, d1.attempt)).phase == Lost)
+    assert(option.unwrap(map.get(o.rows, d2.attempt)).phase == Lost)
+
+    // Both show as lost with occupied: false in totals, and earlier preserves lost until SHOWN_MS.
+    let t = totals(o)
+    assert(list.len(t.attempts) == 2)
+    for row in t.attempts {
+        assert(row.phase == "lost" && !row.occupied)
+    }
+    let kept = earlier(t.attempts, t.at_ms + SHOWN_MS)
+    assert(list.len(kept) == 2 && kept[0].phase == "lost" && !kept[0].occupied)
+    assert(list.is_empty(earlier(t.attempts, t.at_ms + SHOWN_MS + 1)))
+
+    // Late results, locate, status and re-enqueue for a lost job are all refused.
+    let receipt = result.unwrap(remote.client.receipt(d1, []))
+    let Undecided = publish(mut o, d1.attempt, clone(receipt), true) else {
+        fail("accepted late result for lost job")
+    }
+    assert(option.unwrap(map.get(o.rows, d1.attempt)).phase == Lost)
+    assert(option.is_none(locate(o, d1.role, Status("ci", "owner", clone(d1.attempt)))))
+    let Undecided = status(mut o, d1.role, Status("ci", "owner", clone(d1.attempt))) else {
+        fail("lost job returned non-undecided status")
+    }
+    let Undecided = enqueue(mut o, d1.role, d1) else {
+        fail("lost job was re-enqueued")
+    }
+
+    // A stale answer from the old process arriving after the new process changes nothing.
+    let d3 = start_running(mut o, a, 3, new_ready)
+    end(mut o, d3.attempt, Unresolved)
+    assert(load(o).running == 1)
+    seen_run(mut o, 1, 7, t0)
+    assert(load(o).running == 1)
+    assert(option.unwrap(map.get(o.rows, d3.attempt)).phase == Unresolved)
+    Ok(())
+}
+
+@test
+fn scheduler_probes_unresolved_workers_without_waiting_jobs_and_keeps_silent_counted(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let cert = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let tls = option.unwrap(std.https.server([take cert]))
+    let access = remote.wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?
+    let a = approved_fixture()
+    let (sample, _) = declared(a, 1, std.hex.encode(list.filled(16, 0u8)))
+    let cost = result.unwrap(compute.session.price(sample)).reservation
+    let name0 = "node-0"
+    let name1 = "node-1"
+    let (take l0, addr0) = host.listen(n, std.net.localhost(0), 32) ?=> |_| "cannot listen"
+    let (take l1, addr1) = host.listen(n, std.net.localhost(0), 32) ?=> |_| "cannot listen"
+    let mut workers: List[Worker] = []
+    for (name, addr) in [(clone(name0), addr0), (clone(name1), addr1)] {
+        let token = secret.seal(b"test-bearer", "tls_send(edge.test)") ?=> |_| "cannot bind token"
+        let peer = remote.client.Endpoint(
+            source_audience: None,
+            address: addr,
+            authority: "edge.test:\(addr.port)",
+            name: "edge.test",
+            trust: Roots(clone(roots)),
+            token: take token,
+        )
+        list.push(
+            mut workers,
+            Worker(
+                name: clone(name),
+                session: remote.client.Session(
+                    net: n,
+                    clock,
+                    peer: take peer,
+                    limit: 1048576,
+                    deadline: int.U64_MAX,
+                ),
+                epoch: 1,
+            ),
+        )
+    }
+    let (q0, s0): (Sender[()], Receiver[()]) = channel.new(1)
+    let (q1, s1): (Sender[()], Receiver[()]) = channel.new(1)
+    // Worker 0 restarted with run 99; worker 1 is silent.
+    let f0 = task.spawn(
+        tasks,
+        bytes 16777216,
+        Fake(
+            listener: take l0,
+            clock,
+            tls: std.https.share(tls),
+            access: clone(access),
+            ready: remote.link.Ready(
+                host: remote.link.host_id(name0),
+                run: 99,
+                pin: compute.session.Pin(
+                    worker: clone(name0),
+                    run: "7",
+                    generation: clone(a.generation),
+                ),
+            ),
+            shape: healthy(1),
+            cost,
+            quit: take s0,
+        ),
+        fake,
+    )
+    let mut silent_shape = healthy(1)
+    silent_shape.silent = true
+    let f1 = task.spawn(
+        tasks,
+        bytes 16777216,
+        Fake(
+            listener: take l1,
+            clock,
+            tls: std.https.share(tls),
+            access: clone(access),
+            ready: remote.link.Ready(
+                host: remote.link.host_id(name1),
+                run: 7,
+                pin: compute.session.Pin(
+                    worker: clone(name1),
+                    run: "7",
+                    generation: clone(a.generation),
+                ),
+            ),
+            shape: silent_shape,
+            cost,
+            quit: take s1,
+        ),
+        fake,
+    )
+    let (up, commands): (Sender[Cmd], Receiver[Cmd]) = channel.new(64)
+    let no_attempts: List[Attempt] = []
+    let desk = task.spawn(
+        tasks,
+        bytes 268435456,
+        clone(a),
+        clock,
+        take commands,
+        take no_attempts,
+        1u64,
+        own,
+    )
+    // Open one unresolved job on each worker under old run 7, with nothing waiting.
+    for (idx, wname) in [(0u64, clone(name0)), (1u64, clone(name1))] {
+        let mut nonce: Bytes = []
+        list.put_word_le(mut nonce, idx + 1)
+        list.put_word_le(mut nonce, idx + 1)
+        let raw = asked(
+            up,
+            scoped fn(take reply: Sender[Option[Bytes]]) -> Cmd {
+                Issue(Test, clone(nonce), take reply)
+            },
+        )?
+        let (d, rules) = declared(a, 1, std.hex.encode(option.unwrap(raw)))
+        let Queued = asked(
+            up,
+            scoped fn(take reply: Sender[compute.session.Event]) -> Cmd {
+                Enqueue(Test, clone(d), take reply)
+            },
+        )? else {
+            return Error("enqueue failed")
+        }
+        let host_id = remote.link.host_id(wname)
+        let ready = remote.link.Ready(
+            host: host_id,
+            run: 7,
+            pin: compute.session.Pin(
+                worker: clone(wname),
+                run: "7",
+                generation: clone(a.generation),
+            ),
+        )
+        let credit = compute.protocol.Credit(
+            host: host_id,
+            run: 7u64,
+            serial: idx + 1,
+            owner_epoch: 1,
+            desk_session: SESSION,
+        )
+        let offer = compute.protocol.Offer(credit, class_id: 1u64, principals: [1u64])
+        let Assigned(_) = asked(
+            up,
+            scoped fn(take reply: Sender[Opened]) -> Cmd {
+                Open(clone(d), rules, idx, clone(ready), clone(offer), take reply)
+            },
+        )? else {
+            return Error("open failed")
+        }
+        let checkout = compute.protocol.Checkout(credit, principal: 1, generation: idx + 1)
+        let Placed(_) = asked(
+            up,
+            scoped fn(take reply: Sender[compute.session.Event]) -> Cmd {
+                Confirmed(clone(d.attempt), checkout, take reply)
+            },
+        )? else {
+            return Error("confirm failed")
+        }
+        channel.send(up, Decision(clone(d.attempt), Placed(clone(ready.pin))))
+            ?=> |_| "owner stopped"
+        let up_req = remote.link.Upload(
+            action: clone(d.action),
+            attempt: clone(d.attempt),
+            pin: clone(ready.pin),
+        )
+        assert(option.is_some(
+            asked(
+                up,
+                scoped fn(take reply: Sender[Option[Relay]]) -> Cmd {
+                    Start(Test, clone(up_req), take reply)
+                },
+            )?,
+        ))
+        channel.send(up, Dropped(clone(d.attempt))) ?=> |_| "owner stopped"
+    }
+    let before = asked(
+        up,
+        scoped fn(take reply: Sender[Load]) -> Cmd {
+            Observe(take reply)
+        },
+    )?
+    assert(before.running == 2 && before.waiting == 0)
+    let site = Placer(clock, approved: clone(a), workers: take workers, up: channel.sender(up))
+    let scheduler = task.spawn(tasks, bytes SCHEDULER_BYTES, take site, tasks, schedule)
+    let until = std.clock.deadline_after_ms(host.mono_ns(clock), 3000)
+    let mut after = before
+    while host.mono_ns(clock) < until {
+        after = asked(
+            up,
+            scoped fn(take reply: Sender[Load]) -> Cmd {
+                Observe(take reply)
+            },
+        )?
+        if after.running == 1 {
+            break
+        }
+        std.clock.sleep_ns(clock, 20000000)
+    }
+    // Worker 0's job cleared to Lost; silent worker 1's job stays counted.
+    assert(after.running == 1)
+    let _ = std.task.cancel_join(take scheduler)
+    let _ = std.task.cancel_join(take desk)
+    let _ = (take q0, take q1)
+    let t0 = task.join(take f0) ?=> |_| "worker 0 stopped"
+    let t1 = task.join(take f1) ?=> |_| "worker 1 stopped"
+    assert(t0.probes >= 1 && t1.probes >= 1)
     Ok(())
 }

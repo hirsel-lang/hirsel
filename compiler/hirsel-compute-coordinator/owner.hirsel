@@ -26,7 +26,9 @@ type Cmd: send =
     )
     | Publish(String, Bytes, bool, Sender[compute.session.Event])
     | Refused(String)
-    | Lost(String)
+    | Dropped(String)
+    | Seen(u64, u64, u64)
+    | UnresolvedWorkers(Sender[List[u64]])
     | Status(compute.session.Role, compute.session.Request, Sender[compute.session.Event])
     | Stop(
         compute.session.Role,
@@ -47,7 +49,7 @@ type Desk {
     streams: Map[u64, (u64, u64)],
 }
 
-type Phase: key = Reserved | Admitted | Running | Finished | Unresolved
+type Phase: key = Reserved | Admitted | Running | Finished | Unresolved | Lost
 
 type Row {
     reservation: Option[compute.service.Reservation],
@@ -85,6 +87,7 @@ type Owner {
     clock: Clock,
     desk: Desk,
     rows: Map[String, Row],
+    runs: Map[u64, (u64, u64)],
     seq: u64,
     stats: Stats,
     queued: Window,
@@ -438,6 +441,67 @@ fn settle(mut o: Owner, mut row: Row, phase: Phase) {
     enter(mut o, mut row, phase, ATTEMPT_MS)
 }
 
+fn dead_run(o: Owner, row: Row) -> bool {
+    match map.get(o.runs, row.credit.host) {
+        Some((run, _)) => run != row.credit.run,
+        None => false,
+    }
+}
+
+fn seen_run(mut o: Owner, worker_host: u64, run: u64, asked: u64) {
+    let now = host.mono_ns(o.clock)
+    let accepted = match map.get(o.runs, worker_host) {
+        Some((current, last_answered)) => {
+            if current == run {
+                map.insert(mut o.runs, worker_host, (run, order.max(last_answered, now)))
+                true
+            } else if asked > last_answered {
+                map.insert(mut o.runs, worker_host, (run, now))
+                true
+            } else {
+                false
+            }
+        },
+        None => {
+            map.insert(mut o.runs, worker_host, (run, now))
+            true
+        },
+    }
+    if !accepted {
+        return
+    }
+    let mut ids: List[String] = []
+    for (id, row) in o.rows {
+        if row.credit.host == worker_host
+            && row.credit.run != run
+            && (row.phase == Unresolved || row.phase == Running) {
+            list.push(mut ids, clone(id))
+        }
+    }
+    for id in ids {
+        let Some(take held) = map.remove(mut o.rows, id) else {
+            continue
+        }
+        let mut row = take held
+        if row.phase == Running {
+            settle(mut o, mut row, Lost)
+        } else if row.phase == Unresolved {
+            enter(mut o, mut row, Lost, ATTEMPT_MS)
+        }
+        map.insert(mut o.rows, clone(id), take row)
+    }
+}
+
+fn unresolved_workers(o: Owner) -> List[u64] {
+    let mut out: List[u64] = []
+    for (_, row) in o.rows {
+        if row.phase == Unresolved && !list.contains(out, row.worker) {
+            list.push(mut out, row.worker)
+        }
+    }
+    take out
+}
+
 fn confirmed(
     mut o: Owner,
     id: String,
@@ -502,11 +566,24 @@ fn publish(mut o: Owner, id: String, take data: Bytes, verified: bool) -> comput
     if let Terminal(_) = event {
         row.awaiting_ack = true
         o.stats.completed += 1
-        settle(mut o, mut row, Finished)
+        if row.phase == Running {
+            settle(mut o, mut row, Finished)
+        } else {
+            enter(mut o, mut row, Finished, ATTEMPT_MS)
+        }
         observe(mut o.lasted, row.changed_ms - row.opened_ms)
     } else {
         event = Undecided
-        settle(mut o, mut row, Unresolved)
+        let next = if dead_run(o, row) {
+            Lost
+        } else {
+            Unresolved
+        }
+        if row.phase == Running {
+            settle(mut o, mut row, next)
+        } else {
+            enter(mut o, mut row, next, ATTEMPT_MS)
+        }
     }
     map.insert(mut o.rows, clone(id), take row)
     take event
@@ -515,8 +592,13 @@ fn publish(mut o: Owner, id: String, take data: Bytes, verified: bool) -> comput
 fn end(mut o: Owner, id: String, phase: Phase) {
     if let Some(take held) = map.remove(mut o.rows, id) {
         let mut row = take held
-        if row.phase != Finished && row.phase != Unresolved {
-            settle(mut o, mut row, phase)
+        if row.phase != Finished && row.phase != Unresolved && row.phase != Lost {
+            let next = if phase == Unresolved && dead_run(o, row) {
+                Lost
+            } else {
+                phase
+            }
+            settle(mut o, mut row, next)
         }
         map.insert(mut o.rows, clone(id), take row)
     }
@@ -670,12 +752,19 @@ fn sweep(mut o: Owner) {
         }
         let mut row = take held
         match row.phase {
-            Finished => continue,
+            Finished | Lost => continue,
             Reserved | Admitted => {
                 o.stats.expired_credits += 1
                 settle(mut o, mut row, Finished)
             },
-            Running => settle(mut o, mut row, Unresolved),
+            Running => {
+                let next = if dead_run(o, row) {
+                    Lost
+                } else {
+                    Unresolved
+                }
+                settle(mut o, mut row, next)
+            },
             Unresolved => (),
         }
         map.insert(mut o.rows, clone(id), take row)
@@ -703,6 +792,7 @@ fn owner(approval: remote.client.Approved, clock: Clock, previous: List[Attempt]
             streams: map.new(),
         ),
         rows: map.new(),
+        runs: map.new(),
         waiting: map.new(),
         seq: 0,
         stats: no_stats(),
@@ -756,7 +846,11 @@ fn own(
                 o.stats.denials += 1
                 end(mut o, id, Finished)
             },
-            Lost(id) => end(mut o, id, Unresolved),
+            Dropped(id) => end(mut o, id, Unresolved),
+            Seen(worker_host, run, asked) => seen_run(mut o, worker_host, run, asked),
+            UnresolvedWorkers(reply) => {
+                let _ = channel.send(reply, unresolved_workers(o))
+            },
             Status(role, request, reply) => {
                 let _ = channel.send(reply, status(mut o, role, request))
             },

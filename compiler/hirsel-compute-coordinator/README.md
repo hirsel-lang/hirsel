@@ -67,7 +67,7 @@ It is bound to the selection in `rollout/active.json`, read before and after the
 | Field | Source |
 | --- | --- |
 | `workers` | Each worker's answer to a pin probe. `run` is the worker's incarnation, not its process. |
-| `running` | Attempts not finished, including `Reserved` and unresolved ones, plus those of earlier coordinator processes that a worker still holds. |
+| `running` | Attempts not finished or lost, including `Reserved` and unresolved ones, plus those of earlier coordinator processes that a worker still holds. |
 | `waiting` | Attempts not yet assigned. |
 | `crossed` | Real declarations refused because the bearer had the other role, both ways within 15 seconds. |
 | `depot_unauthorized`, `depot_missing`, `depot_sha256` | Always `null`. The coordinator has no Depot access. |
@@ -116,3 +116,13 @@ the oldest wait in milliseconds and the last limiting dimension or reason.
 
 Attempts live in memory. After a restart a `Status` for an earlier attempt answers
 `Undecided`, and the client reports it as unavailable without retrying.
+
+When a worker restarts, its new process advertises a fresh `Ready.run` only after binding
+its port and proving an uncordoned, empty broker drain. Once a probe asked after the
+previous process's last answer succeeds from that new process, the coordinator ends any
+`Running` or `Unresolved` attempts from the old process as `lost` (`occupied: false` in
+`totals.json`, not counted in `running`). A lost attempt is final: it is never retried,
+never reported as passed, and late results for it are refused. Silence or a broken
+connection proves nothing and leaves attempts `unresolved`. While any worker has
+`unresolved` attempts, the scheduler probes it at the normal interval even when no jobs
+are waiting, and stops once none remain.
