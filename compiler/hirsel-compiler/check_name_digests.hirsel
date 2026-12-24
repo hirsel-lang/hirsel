@@ -1,0 +1,346 @@
+// What a type, a function or a function literal is called. A name holds no number of the program
+// and nothing of what the thing it names contains: a record that gains a field keeps its name. So a
+// name finds the same thing in another build, and a digest of its content, kept beside the name,
+// tells whether it changed.
+
+/// The name of type `t`. A record or a sum is its declaration and the names of its arguments, a
+/// parameter of a generic declaration its place there, and any other type its form and the names
+/// of its parts. Types that differ only in regions of the same name share a name. `known` holds
+/// the names already made, one for each row of `tys`.
+pkg fn type_name(
+    m: source.syntax.Module,
+    owners: List[String],
+    tys: List[types.TypeRow],
+    record_args: Map[u32, List[u32]],
+    sum_args: Map[u32, List[u32]],
+    mut known: List[Option[Digest]],
+    t: u32,
+) -> Digest {
+    let i: u64 = int.widen(t)
+    if i < types.FIRST_COMPOSITE || i >= list.len(tys) {
+        return [0x90u32, t, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    }
+    if let Some(name) = known[i] {
+        return name
+    }
+    let row = tys[i]
+    let mut buf: Bytes = [0x91]
+    put_u32(mut buf, types.row_tag(row))
+    let mut parts: List[u32] = ir.empty_list()
+    match row {
+        types.Fixed | types.RegionParam | types.FrozenBuffer => {}
+        types.Formal(index: place, ..) => put_u32(mut buf, place),
+        types.RecordOf(r) => {
+            let declared = view m.records[int.widen(r)]
+            put_qualified_name(mut buf, m, owners, declared.unit, declared.name)
+            if let Some(args) = map.get(record_args, r) {
+                parts = ir.dup(args)
+            }
+        }
+        types.SumOf(s) => {
+            let declared = view m.sums[int.widen(s)]
+            put_qualified_name(mut buf, m, owners, declared.unit, declared.name)
+            if let Some(args) = map.get(sum_args, s) {
+                parts = ir.dup(args)
+            }
+        }
+        types.Stream(role: role, item: item, region: reg) => {
+            put_u8(mut buf, role)
+            hash_optional_tok(mut buf, m, reg)
+            parts = [item]
+        }
+        types.CompactRef(name: name, indexed: indexed, region: reg) => {
+            put_bool(mut buf, indexed)
+            hash_optional_tok(mut buf, m, reg)
+            put_compact_name(mut buf, m, owners, name)
+        }
+        types.Applied(base: a, args: b)
+            | types.MapOf(k: a, v: b)
+            | types.ResultOf(ok: a, err: b)
+            | types.TupleOf(head: a, rest: b) => {
+            parts = [a, b]
+        }
+        types.CallableOf(
+            scope: scope,
+            params: params,
+            muts: muts,
+            takes: takes,
+            result: returned,
+            waits: waits,
+            noalloc: noalloc,
+        ) => {
+            put_u8(mut buf, scope)
+            put_u64(mut buf, muts)
+            put_u64(mut buf, takes)
+            put_bool(mut buf, waits)
+            put_bool(mut buf, noalloc)
+            parts = [params, returned]
+        }
+        types.SimdOf(lane: e, count: n) | types.InlineOf(element: e, count: n) => {
+            put_u64(mut buf, n)
+            parts = [e]
+        }
+        types.OptionViewOf(payload: e, tuple_views: views) => {
+            put_bool(mut buf, views)
+            parts = [e]
+        }
+        types.SecretOf(e)
+            | types.ServedOf(e)
+            | types.CallOf(e)
+            | types.StaticFnOf(e)
+            | types.CodeOf(e)
+            | types.ViewParamOf(e)
+            | types.SenderOf(e)
+            | types.ReceiverOf(e)
+            | types.SharedOf(e)
+            | types.CellOf(e)
+            | types.BoxOf(e)
+            | types.ArcOf(e)
+            | types.RcOf(e)
+            | types.ClientOf(e)
+            | types.InboxOf(e)
+            | types.TaskOf(e)
+            | types.TaskSetOf(e)
+            | types.PublisherOf(e)
+            | types.ReaderOf(e)
+            | types.LatestOf(e)
+            | types.ListOf(e)
+            | types.ColumnsOf(e)
+            | types.OptionOf(e) => {
+            parts = [e]
+        }
+    }
+    put_u64(mut buf, list.len(parts))
+    for part in parts {
+        put_digest(mut buf, type_name(m, owners, tys, record_args, sum_args, mut known, part))
+    }
+    let name = digest_bytes(buf)
+    known[i] = Some(name)
+    name
+}
+
+fn put_compact_name(mut buf: Bytes, m: source.syntax.Module, owners: List[String], name: u32) {
+    let row: u64 = int.widen(compact_number(m, name))
+    let records = list.len(m.records)
+    if row < records {
+        put_u8(mut buf, 1)
+        put_qualified_name(mut buf, m, owners, m.records[row].unit, name)
+    } else if row - records < list.len(m.sums) {
+        put_u8(mut buf, 2)
+        put_qualified_name(mut buf, m, owners, m.sums[row - records].unit, name)
+    } else {
+        // The text of a compact value has no declaration.
+        put_u8(mut buf, 0)
+        put_tok(mut buf, m, name)
+    }
+}
+
+// The body that a function literal is written in.
+type LiteralHome: key = InFunction(u32) | InFinalizer(u32) | InConstant(u32) | Homeless
+
+/// The name of every function, then of every function literal, by row. A copy of a generic
+/// function has the names of its type arguments in its own, and a literal the name of what it is
+/// written in and its place there. Functions with one name are told apart by their order.
+pkg fn function_name_digests(
+    m: source.syntax.Module,
+    c: Checked,
+    owners: List[String],
+) -> List[Digest] {
+    let mut known: List[Option[Digest]] = ir.empty_list()
+    ir.fill(mut known, list.len(c.tys), None)
+    let mut out: List[Digest] = list.with_capacity(list.len(m.functions) + list.len(c.lifted))
+    let mut buf: Bytes = list.with_capacity(128)
+    let mut alike: Map[Digest, u32] = map.new()
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        ir.truncate(mut buf, 0)
+        put_u8(mut buf, 0x92)
+        put_qualified_name(mut buf, m, owners, f.unit, f.name)
+        put_type_names(mut buf, m, c, owners, mut known, map.get(c.function_args, ir.narrow(i)))
+        ir.push(mut out, nth_name(mut alike, digest_bytes(buf)))
+    }
+    let mut placed: Map[LiteralHome, u32] = map.new()
+    for k in 0u64 .. list.len(c.lifted) {
+        let home = literal_home(m, c, k)
+        ir.truncate(mut buf, 0)
+        put_u8(mut buf, 0x93)
+        match home {
+            InFunction(i) => {
+                put_u8(mut buf, 1)
+                put_digest(mut buf, out[int.widen(i)])
+            }
+            InFinalizer(r) => {
+                let row = view m.records[int.widen(r)]
+                put_u8(mut buf, 2)
+                put_qualified_name(mut buf, m, owners, row.unit, row.name)
+                put_type_names(mut buf, m, c, owners, mut known, map.get(c.record_args, r))
+            }
+            InConstant(x) => {
+                let row = view m.constants[int.widen(x)]
+                put_u8(mut buf, 3)
+                put_qualified_name(mut buf, m, owners, row.unit, row.name)
+            }
+            Homeless => put_u8(mut buf, 0),
+        }
+        let place = option.unwrap_or(ir.map_get(placed, home), 0u32)
+        ir.map_insert(mut placed, home, place + 1)
+        put_u32(mut buf, place)
+        ir.push(mut out, nth_name(mut alike, digest_bytes(buf)))
+    }
+    take out
+}
+
+fn put_type_names(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Checked,
+    owners: List[String],
+    mut known: List[Option[Digest]],
+    args: Option[View[List[u32]]],
+) {
+    let Some(given) = args else {
+        put_u64(mut buf, 0)
+        return
+    }
+    put_u64(mut buf, list.len(given))
+    for t in given {
+        put_digest(mut buf, type_name(m, owners, c.tys, c.record_args, c.sum_args, mut known, t))
+    }
+}
+
+// `name`, or another for each later thing that has it too.
+fn nth_name(mut alike: Map[Digest, u32], name: Digest) -> Digest {
+    let nth = match ir.map_get(alike, name) {
+        Some(before) => before + 1,
+        None => 0u32,
+    }
+    ir.map_insert(mut alike, name, nth)
+    if nth == 0 {
+        return name
+    }
+    let mut buf: Bytes = [0x94]
+    put_digest(mut buf, name)
+    put_u32(mut buf, nth)
+    digest_bytes(buf)
+}
+
+fn literal_home(m: source.syntax.Module, c: Checked, k: u64) -> LiteralHome {
+    let literal = view c.lifted[k]
+    let at = source.lex.span_of(source.syntax.token(m, literal.token)).start
+    if let Some(near) = find_lifted_owner(m, c, k) {
+        let base = c.local_base[near]
+        let mut first = near
+        while first > 0 && c.local_base[first - 1] == base {
+            first -= 1
+        }
+        // Copies of a generic function are written at one place, and those without locals share
+        // their base too.
+        let mut inside: List[u64] = ir.empty_list()
+        let mut i = first
+        while i < list.len(m.functions) && i < list.len(c.local_base) && c.local_base[i] == base {
+            if !signature_only(m.functions[i]) && written_in(m, m.functions[i].body, at) {
+                ir.push(mut inside, i)
+            }
+            i += 1
+        }
+        for i in inside {
+            if list.len(inside) == 1 || body_holds(m, c, i, literal.body.index) {
+                return InFunction(ir.narrow(i))
+            }
+        }
+    }
+    let mut dropper: Option[u32] = None
+    for r in 0u64 .. list.len(m.records) {
+        let Some(finalizer) = view m.records[r].finalizer else {
+            continue
+        }
+        if written_in(m, finalizer.body, at) {
+            // An instance of a generic resource has a finalizer of its own.
+            if holds_id(expressions(m, finalizer.body), literal.body.index) {
+                return InFinalizer(ir.narrow(r))
+            }
+            dropper = Some(ir.narrow(r))
+        }
+    }
+    if let Some(r) = dropper {
+        return InFinalizer(r)
+    }
+    for x in 0u64 .. list.len(m.constants) {
+        let value = m.constants[x].value
+        if value.index != source.syntax.NO_BODY && written_in(m, value, at) {
+            return InConstant(ir.narrow(x))
+        }
+    }
+    Homeless
+}
+
+fn written_in(m: source.syntax.Module, body: source.syntax.ExprId, at: u32) -> bool {
+    let span = source.syntax.expr_span(m, body)
+    at >= span.start && at < span.start + span.len
+}
+
+/// The number that a value of each function in `made` holds, and `NONE` for the others. Code tries
+/// the functions a value may hold in the order of their numbers. That is the order they are written
+/// in, module by module, with the literals last, so the first one tried is the first one written.
+/// It doesn't depend on what else was checked or in which order, and adding a function leaves the
+/// order of the others alone. The copies of a generic function follow each other by name. Numbers
+/// count from 1: the word of a value that was moved out is 0, and releasing it must find no function.
+fn value_numbers(m: source.syntax.Module, c: Checked, made: List[bool]) -> List[u32] {
+    let nf = list.len(m.functions)
+    let mut modules: List[(String, u64)] = list.with_capacity(list.len(m.units))
+    for u in 0u64 .. list.len(m.units) {
+        ir.push(mut modules, (owner_prefix(m, m.units[u]), u))
+    }
+    list.sort_ordered(mut modules)
+    let mut place: List[u64] = ir.empty_list()
+    ir.fill(mut place, list.len(m.units), 0)
+    for rank in 0u64 .. list.len(modules) {
+        let (_, u) = view modules[rank]
+        place[u] = rank
+    }
+    let mut starts: List[(u64, u64)] = list.with_capacity(list.len(m.units))
+    for u in 0u64 .. list.len(m.units) {
+        ir.push(mut starts, (m.units[u].start, place[u]))
+    }
+    list.sort_ordered(mut starts)
+    let mut order: List[(u64, Digest, u64)] = ir.empty_list()
+    for id in 0u64 .. list.len(made) {
+        if !made[id] {
+            continue
+        }
+        let (token, last) = if id < nf {
+            (m.functions[id].name, 0u64)
+        } else {
+            (c.lifted[id - nf].token, 1u64 << 63)
+        }
+        let start: u64 = int.widen(source.lex.span_of(source.syntax.token(m, token)).start)
+        let at = last | module_place(starts, start) << 32 | start
+        ir.push(mut order, (at, c.function_names[id], id))
+    }
+    list.sort_ordered(mut order)
+    let mut out: List[u32] = ir.empty_list()
+    ir.fill(mut out, list.len(made), NONE)
+    for rank in 0u64 .. list.len(order) {
+        out[order[rank].2] = ir.narrow(rank + 1)
+    }
+    take out
+}
+
+// The place of the module whose text holds offset `at`.
+fn module_place(starts: List[(u64, u64)], at: u64) -> u64 {
+    let mut low = 0u64
+    let mut high = list.len(starts)
+    while low < high {
+        let mid = low + (high - low) / 2
+        if starts[mid].0 <= at {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low == 0 {
+        0
+    } else {
+        starts[low - 1].1
+    }
+}

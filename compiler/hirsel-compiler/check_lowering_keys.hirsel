@@ -39,6 +39,7 @@ pub opaque type LoweringIndex {
     renamed: List[u32],
     // Whether code holds the numbers of the functions whose failures it reports.
     numbered: bool,
+    // For each held type a handle was taken as, what the handle held, by name.
     held_takes: List[(u32, u32)],
     arc_payloads: List[bool],
     base_types: List[Option[Digest]],
@@ -49,10 +50,6 @@ pub opaque type LoweringIndex {
     type_digests: List[Option[Digest]],
     // One more than a type that names the cycle each type is in, or 0 while none is known.
     cycles: List[u32],
-    // Functions are being named, so a type's digest can't name closures yet.
-    naming: bool,
-    // Such a digest was asked for a type that holds closures.
-    unnamed: bool,
     type_by_digest: Map[Digest, u32],
     types_indexed: bool,
     fn_sigs: List[Option[Digest]],
@@ -315,16 +312,11 @@ fn type_node_digest(
     if i < types.FIRST_COMPOSITE {
         let mut buf: Bytes = [0x62]
         put_u32(mut buf, t)
-        let mut seen: Map[u32, bool] = map.new()
-        let held_n = list.len(idx.held_takes)
-        for k in 0u64 .. held_n {
-            let pair = idx.held_takes[k]
-            if pair.0 != t || ir.map_contains(seen, pair.1) {
-                continue
+        for k in 0u64 .. list.len(idx.held_takes) {
+            let (held, inner) = idx.held_takes[k]
+            if held == t {
+                put_child_type_key(mut buf, m, c, mut idx, inner, depth + 1)
             }
-            ir.map_insert(mut seen, pair.1, true)
-            put_u32(mut buf, pair.1)
-            put_child_type_key(mut buf, m, c, mut idx, pair.1, depth + 1)
         }
         return digest_bytes(buf)
     }
@@ -452,9 +444,7 @@ fn type_node_digest(
             put_bool(mut buf, na)
             put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
             put_child_type_key(mut buf, m, c, mut idx, b, depth + 1)
-            if types.owning_scope(sc) && idx.naming {
-                idx.unnamed = true
-            } else if types.owning_scope(sc) {
+            if types.owning_scope(sc) {
                 for id in closure_ids(m, c, t, false) {
                     let lit = view c.lifted[id - list.len(m.functions)]
                     put_digest(mut buf, idx.fn_ids[id])
@@ -538,7 +528,7 @@ pub fn lowering_type_digest_counted(
 pub fn lowering_index(
     m: source.syntax.Module,
     c: Checked,
-    held_take_exprs: List[u32],
+    held_takes: List[(u32, u32)],
     enabled: bool,
     build_reverse: bool,
 ) -> LoweringIndex {
@@ -563,8 +553,6 @@ pub fn lowering_index(
             base_body_val: ir.empty_list(),
             type_digests: ir.empty_list(),
             cycles: ir.empty_list(),
-            naming: false,
-            unnamed: false,
             type_by_digest: map.new(),
             types_indexed: false,
             fn_sigs: ir.empty_list(),
@@ -596,13 +584,10 @@ pub fn lowering_index(
     }
     let mut embeds: List[u8] = ir.empty_list()
     ir.fill(mut embeds, n, 0u8)
-    let mut held_takes: List[(u32, u32)] = ir.empty_list()
-    for at in held_take_exprs {
-        let e = source.syntax.ExprId(index: at)
-        if let source.syntax.Call(args: a, ..) = source.syntax.expr(m, e) && a.len > 0 {
-            let inner = c.types[int.widen(m.args[low(a)].value.index)]
-            ir.push(mut held_takes, (c.types[int.widen(at)], inner))
-        }
+    let fn_ids = if list.is_empty(c.function_names) {
+        function_name_digests(m, c, owners)
+    } else {
+        ir.dup(c.function_names)
     }
     let mut arc_payloads: List[bool] = ir.empty_list()
     ir.fill(mut arc_payloads, nt, false)
@@ -628,7 +613,7 @@ pub fn lowering_index(
     ir.fill(mut visit, nt, 0u64)
     let mut idx = LoweringIndex(
         owners: take owners,
-        fn_ids: list.with_capacity(n),
+        fn_ids: take fn_ids,
         fn_by_id: map.new(),
         in_called: take in_called,
         embeds: take embeds,
@@ -637,7 +622,7 @@ pub fn lowering_index(
         kept: ir.empty_list(),
         renamed: ir.empty_list(),
         numbered: scoped_root(c) || task_root(c),
-        held_takes: take held_takes,
+        held_takes: ir.dup(held_takes),
         arc_payloads: take arc_payloads,
         base_types: ir.empty_list(),
         base_cycles: ir.empty_list(),
@@ -646,8 +631,6 @@ pub fn lowering_index(
         base_body_val: ir.empty_list(),
         type_digests: take type_digests,
         cycles: take cycles,
-        naming: true,
-        unnamed: false,
         type_by_digest: map.new(),
         types_indexed: false,
         fn_sigs: take fn_sigs,
@@ -665,77 +648,48 @@ pub fn lowering_index(
         literal_alike: ir.empty_list(),
     )
     number_literals(c, mut idx, build_reverse)
-    let mut seen_base: Map[Digest, u32] = map.new()
-    let mut buf: Bytes = list.with_capacity(128)
-    for i in 0u64 .. nf {
-        ir.truncate(mut buf, 0)
-        let f = view m.functions[i]
-        put_u8(mut buf, 0x71)
-        put_qualified_name(mut buf, m, idx.owners, f.unit, f.name)
-        if let Some(args) = map.get(c.function_args, ir.narrow(i)) {
-            put_u64(mut buf, list.len(args))
-            for a in args {
-                put_type_key(mut buf, m, c, mut idx, a)
-            }
-        } else {
-            put_u64(mut buf, 0)
-        }
-        let base = digest_bytes(buf)
-        let ord = match ir.map_get(seen_base, base) {
-            Some(prev) => prev + 1,
-            None => 0u32,
-        }
-        ir.map_insert(mut seen_base, base, ord)
-        let id_digest = if ord == 0 {
-            base
-        } else {
-            ir.truncate(mut buf, 0)
-            put_u8(mut buf, 0x72)
-            put_digest(mut buf, base)
-            put_u32(mut buf, ord)
-            digest_bytes(buf)
-        }
-        ir.push(mut idx.fn_ids, id_digest)
-        if build_reverse {
-            ir.map_insert(mut idx.fn_by_id, id_digest, ir.narrow(i))
-        }
-    }
-    let mut lifted_counts: Map[u64, u32] = map.new()
-    for k in 0u64 .. list.len(c.lifted) {
-        ir.truncate(mut buf, 0)
-        put_u8(mut buf, 0x73)
-        let owner = find_lifted_owner(m, c, k)
-        match owner {
-            Some(o) => {
-                put_u8(mut buf, 1)
-                put_digest(mut buf, idx.fn_ids[o])
-                let ord = match ir.map_get(lifted_counts, o) {
-                    Some(prev) => prev + 1,
-                    None => 0u32,
-                }
-                ir.map_insert(mut lifted_counts, o, ord)
-                put_u32(mut buf, ord)
-            }
-            None => {
-                put_u8(mut buf, 0)
-                put_u64(mut buf, k)
-            }
-        }
-        put_type_key(mut buf, m, c, mut idx, c.lifted[k].ty)
-        let id_digest = digest_bytes(buf)
-        ir.push(mut idx.fn_ids, id_digest)
-        if build_reverse {
-            ir.map_insert(mut idx.fn_by_id, id_digest, ir.narrow(nf + k))
-        }
-    }
-    idx.naming = false
-    if idx.unnamed {
-        for t in 0u64 .. nt {
-            idx.type_digests[t] = None
-            idx.cycles[t] = 0
+    if build_reverse {
+        for i in 0u64 .. n {
+            ir.map_insert(mut idx.fn_by_id, idx.fn_ids[i], ir.narrow(i))
         }
     }
     take idx
+}
+
+/// Each type that a program holds erased, after the held type it is held as, by name. A held value
+/// tells what it holds by its place here, and the digest of the held type lists the same types in
+/// the same order.
+pub fn held_payload_types(m: source.syntax.Module, c: Checked) -> List[(u32, u32)] {
+    let mut takes: List[(u32, u32)] = ir.empty_list()
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] != HANDLE_TAKE || !types.is_held(c.types[i]) {
+            continue
+        }
+        let e = source.syntax.ExprId(index: ir.narrow(i))
+        if let source.syntax.Call(args: a, ..) = source.syntax.expr(m, e) && a.len > 0 {
+            let pair = (c.types[i], c.types[int.widen(m.args[low(a)].value.index)])
+            if !list.contains(takes, pair) {
+                ir.push(mut takes, pair)
+            }
+        }
+    }
+    if list.len(takes) < 2 {
+        return take takes
+    }
+    let owners = owner_prefixes(m)
+    let mut known: List[Option[Digest]] = ir.empty_list()
+    ir.fill(mut known, list.len(c.tys), None)
+    let mut named: List[(u32, Digest, u32)] = list.with_capacity(list.len(takes))
+    for (held, inner) in takes {
+        let name = type_name(m, owners, c.tys, c.record_args, c.sum_args, mut known, inner)
+        ir.push(mut named, (held, name, inner))
+    }
+    list.sort_ordered(mut named)
+    let mut out: List[(u32, u32)] = list.with_capacity(list.len(named))
+    for (held, _, inner) in named {
+        ir.push(mut out, (held, inner))
+    }
+    take out
 }
 
 pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> LoweringIndex {
@@ -774,8 +728,6 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
         base_body_val: share_list(idx.body_val, shared),
         type_digests: take type_digests,
         cycles: take cycles,
-        naming: false,
-        unnamed: false,
         type_by_digest: map.new(),
         types_indexed: false,
         fn_sigs: take fn_sigs,
@@ -854,6 +806,16 @@ fn fn_sig_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i:
     if i < list.len(m.functions) {
         let f = view m.functions[i]
         put_u8(mut buf, 1)
+        // A copy's name holds the names of its type arguments only, and its signature need not
+        // mention them all.
+        if let Some(args) = map.get(c.function_args, ir.narrow(i)) {
+            put_u64(mut buf, list.len(args))
+            for t in args {
+                put_type_key(mut buf, m, c, mut idx, t)
+            }
+        } else {
+            put_u64(mut buf, 0)
+        }
         put_u8(mut buf, f.visibility)
         put_bool(mut buf, f.waits)
         put_bool(mut buf, f.noalloc)
@@ -874,6 +836,7 @@ fn fn_sig_digest(m: source.syntax.Module, c: Checked, mut idx: LoweringIndex, i:
         }
     } else {
         put_u8(mut buf, 0)
+        put_type_key(mut buf, m, c, mut idx, c.lifted[i - list.len(m.functions)].ty)
     }
     let out = digest_bytes(buf)
     idx.fn_sigs[i] = Some(out)
@@ -1044,9 +1007,12 @@ fn put_launch(mut buf: Bytes, c: Checked) {
         pat_field: _,
         arg_field: _,
         lifted: _,
-        called: _, by_shape: _,
-        unread: _, spans: _,
+        called: _,
+        by_shape: _,
+        unread: _,
+        spans: _,
         numbers: _,
+        function_names: _,
         revision_errors: _,
         finalizer_self: _,
         resource_grants: _,
@@ -1262,7 +1228,8 @@ fn targets_within(c: Checked, ft: u32, whole: bool, from: u64, to: u64) -> List[
             break
         }
         at += 1
-        if (list.is_empty(out) || out[list.len(out) - 1] != id) && (whole || value_made(c, id))
+        if (list.is_empty(out) || out[list.len(out) - 1] != id)
+            && (whole || value_made(c, id))
             && types.fits_callable(c.tys, ty, ft) {
             ir.push(mut out, id)
         }
@@ -1279,15 +1246,16 @@ pub fn callable_ids(
     literals: bool,
     whole: bool,
 ) -> List[u64] {
-    let to = if literals { int.U64_MAX } else { list.len(m.functions) }
+    let to = if literals {
+        int.U64_MAX
+    } else {
+        list.len(m.functions)
+    }
     by_number(c, targets_within(c, ft, whole, 0, to))
 }
 
 // Functions listed by row, in the order of their numbers.
 fn by_number(c: Checked, take ids: List[u64]) -> List[u64] {
-    if !c.test_entry {
-        return take ids
-    }
     let mut ranked: List[(u32, u64)] = list.with_capacity(list.len(ids))
     for id in ids {
         ir.push(mut ranked, (function_number(c, ir.narrow(id)), id))
@@ -1360,7 +1328,8 @@ fn put_dispatch_inputs_canonical(
     for literals in [false, true] {
         put_bool(mut buf, adjacent(c, callable_ids(m, c, ft, literals, false)))
     }
-    for id in callable_ids(m, c, ft, false, true) {
+    // No value holds some of these, so no number orders them.
+    for id in by_name(idx.fn_ids, callable_ids(m, c, ft, false, true)) {
         if let Some(steps) = dispatch_leaf(m, c, id, ty) {
             put_u32(mut buf, 0)
             if id < list.len(idx.fn_ids) {
@@ -1388,6 +1357,22 @@ fn put_dispatch_inputs_canonical(
     put_u32(mut buf, NONE)
 }
 
+fn by_name(names: List[Digest], take ids: List[u64]) -> List[u64] {
+    if list.len(ids) < 2 {
+        return take ids
+    }
+    let mut named: List[(Digest, u64)] = list.with_capacity(list.len(ids))
+    for id in ids {
+        ir.push(mut named, (names[id], id))
+    }
+    list.sort_ordered(mut named)
+    let mut out: List[u64] = list.with_capacity(list.len(named))
+    for (_, id) in named {
+        ir.push(mut out, id)
+    }
+    take out
+}
+
 // `inline_callees`, judging each callee once.
 fn key_callees(
     m: source.syntax.Module,
@@ -1399,8 +1384,7 @@ fn key_callees(
     let mut named: List[u64] = ir.empty_list()
     named_callees(m, c, e, mut named)
     // `called` follows the order bodies were checked in, which differs between builds.
-    list.sort_ordered(mut named)
-    for id in named {
+    for id in by_name(idx.fn_ids, take named) {
         if embeddable(m, c, mut idx, id) && !list.contains(out, id) {
             ir.push(mut out, id)
         }
@@ -1625,7 +1609,7 @@ fn lowering_body_key_nodes(
             let expr_id = source.syntax.ExprId(index: e)
             if let source.syntax.Call(args: a, ..) = source.syntax.expr(m, expr_id) && a.len > 0 {
                 let inner_ty = c.types[int.widen(m.args[low(a)].value.index)]
-                put_u32(mut buf, inner_ty)
+                put_type_key(mut buf, m, c, mut idx, inner_ty)
             }
         }
         put_bool(mut buf, c.constant[j])
@@ -1859,7 +1843,11 @@ fn body_holds(m: source.syntax.Module, c: Checked, i: u64, e: u32) -> bool {
             return holds_id(nodes.exprs, e)
         }
     }
-    if let Some(held) = span_holds(c.spans, m.functions[i].body, e) { held } else { holds_id(checkpoint_nodes(m, i).exprs, e) }
+    if let Some(held) = span_holds(c.spans, m.functions[i].body, e) {
+        held
+    } else {
+        holds_id(checkpoint_nodes(m, i).exprs, e)
+    }
 }
 
 fn holds_id(ids: List[u32], id: u32) -> bool {
