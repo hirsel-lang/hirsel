@@ -1,0 +1,352 @@
+// The kernel's root user owns the root of every proc filesystem. In a user
+// namespace whose root is somebody else, that owner shows as another number.
+// Only the root of a proc filesystem holds `self/uid_map`, so nothing mounted
+// over /proc can stand in for it.
+@private_kernel
+fn check_root() noalloc {
+    let buf = rt.stack_alloc(256, 8)
+    let proc = rt.syscall(257, 0 - 100, rt.global(say_proc), 0x280000, 0)
+    need(
+        rt.sys_errno(proc) == 0 && rt.syscall(138, proc, buf) == 0 && rt.load64(buf) == 0x9fa0,
+        121,
+        rt.global(off_proc),
+    )
+    rt.store64(buf, 0x280000)
+    rt.store64(buf + 8, 0)
+    rt.store64(buf + 16, 3)
+    let map = rt.syscall(437, proc, rt.global(say_map), buf, 24)
+    need(
+        rt.sys_errno(map) == 0 && rt.syscall(3, map) == 0 && rt.syscall(5, proc, buf) == 0,
+        121,
+        rt.global(off_proc),
+    )
+    need(rt.load32(buf + 28 - 4 * rt.linux_arm64()) == 0, 121, rt.global(off_root))
+    let closed = rt.syscall(3, proc)
+}
+
+// `name` is a library, or 0 for the helper.
+@private_kernel
+fn need_object(ok: bool, name: u64, reason: u64) noalloc {
+    if !ok {
+        let line = rt.stack_alloc(256, 8)
+        let mut end = line
+        if name != 0 {
+            end = append(append(line, rt.global(say_system_library)), name)
+            rt.store8(end, 32)
+            end = end + 1
+        }
+        rt.store8(append(end, reason), 0)
+        refuse(122, line)
+    }
+}
+
+@private_kernel
+fn plain_name(text: u64) -> bool noalloc {
+    let mut n = 0
+    let mut ok = rt.load8(text) != 45 && rt.load8(text) != 46
+    while ok && rt.load8(text + n) != 0 {
+        let char = rt.load8(text + n)
+        let letter = char | 32
+        ok = n < 64
+            && (
+                (letter >= 97 && letter <= 122)
+                    || (char >= 48 && char <= 57)
+                    || char == 43
+                    || char == 45
+                    || char == 46
+                    || char == 95
+            )
+        n = n + 1
+    }
+    ok && n != 0
+}
+
+@private_kernel
+fn declared(p: u64, name: u64) -> bool noalloc {
+    let mut i = rt.borrow(Plan, p).system
+    let mut found = false
+    while !found && i != 0 {
+        i = i - 1
+        found = same(rt.load64(p + rt.offset_of(Plan, paths) + 8 * i), name)
+    }
+    found
+}
+
+@private_kernel
+fn system_option(p: u64, name: u64) noalloc {
+    let plan = rt.borrow_mut(Plan, p)
+    need(plan.verify == 0, 120, rt.global(bad_verify))
+    need(plan.reads == 0, 120, rt.global(bad_mix))
+    need(plain_name(name), 120, rt.global(bad_system))
+    need(!declared(p, name), 120, rt.global(bad_repeat))
+    need(plan.system < 32, 120, rt.global(bad_systems))
+    rt.store64(p + rt.offset_of(Plan, paths) + 8 * plan.system, name)
+    plan.system = plan.system + 1
+}
+
+@private_kernel
+fn loader_name() -> u64 noalloc {
+    if rt.linux_arm64() == 1 {
+        rt.global(say_loader_arm)
+    } else {
+        rt.global(say_loader_amd)
+    }
+}
+
+// Every folder is spelled below /usr, and the loader's below the root.
+@private_kernel
+fn loader_folder() -> u64 noalloc {
+    if rt.linux_arm64() == 1 {
+        rt.global(say_folder) + 4
+    } else {
+        rt.global(say_folder_64) + 4
+    }
+}
+
+@private_kernel
+fn standard_loader(path: u64) -> bool noalloc {
+    let name = after(path, loader_folder())
+    name != 0 && rt.load8(name) == 47 && same(name + 1, loader_name())
+}
+
+// The folders that the loaders of the common distributions search, in their order.
+@private_kernel
+fn system_folder(i: u64) -> u64 noalloc {
+    let folder = if i >= 4 {
+        rt.global(say_folder)
+    } else if i >= 2 {
+        rt.global(say_folder_64)
+    } else if rt.linux_arm64() == 1 {
+        rt.global(say_folder_arm)
+    } else {
+        rt.global(say_folder_amd)
+    }
+    folder + 4 - 4 * (i & 1)
+}
+
+// The kind of a file that only root can change.
+@private_kernel
+fn system_kind(fd: u64, name: u64) -> u64 noalloc {
+    let buf = rt.stack_alloc(256, 8)
+    need_object(rt.sys_errno(fd) == 0 && rt.syscall(138, fd, buf) == 0, name, rt.global(lib_open))
+    need_object(rt.load64(buf) != 0x65735546, name, rt.global(lib_fuse))
+    need_object(rt.syscall(5, fd, buf) == 0, name, rt.global(lib_open))
+    let mode = rt.load32(buf + 24 - 8 * rt.linux_arm64())
+    let kind = mode & 0xf000
+    need_object(
+        rt.load32(buf + 28 - 4 * rt.linux_arm64()) == 0 && (kind == 0xa000 || (mode & 18) == 0),
+        name,
+        if kind == 0x8000 {
+            rt.global(lib_owner)
+        } else {
+            rt.global(lib_folder)
+        },
+    )
+    kind
+}
+
+@private_kernel
+fn open_root(name: u64) -> u64 noalloc {
+    let root = rt.syscall(257, 0 - 100, rt.global(say_root), 0x280000, 0)
+    let kind = system_kind(root, name)
+    root
+}
+
+// Walks one name at a time, so that every folder and link on the way is
+// checked. 0 means that `folder` has no such name. A name that is there but
+// cannot be used is refused, not skipped.
+@private_kernel
+fn open_system(folder: u64, name: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    let next = rt.stack_alloc(4096, 8)
+    let nofollow = native(0x20000, 0x8000)
+    let slash = append(path, folder)
+    rt.store8(slash, 47)
+    rt.store8(append(slash + 1, name), 0)
+    let mut at = path
+    let mut current = open_root(name)
+    let mut links = 0
+    let mut linked = false
+    let mut found = 0
+    let mut walking = true
+    while walking {
+        while rt.load8(at) == 47 {
+            at = at + 1
+        }
+        need_object(rt.load8(at) != 0, name, rt.global(lib_regular))
+        let start = at
+        while rt.load8(at) != 0 && rt.load8(at) != 47 {
+            at = at + 1
+        }
+        let last = rt.load8(at) == 0
+        if !last {
+            rt.store8(at, 0)
+            at = at + 1
+        }
+        let fd = rt.syscall(257, current, start, 0x280000 | nofollow, 0)
+        if fd == 0 - 2 && !linked {
+            walking = false
+        } else {
+            let kind = system_kind(fd, name)
+            if kind == 0xa000 {
+                links = links + 1
+                linked = linked || last
+                let n = rt.syscall(267, fd, rt.global(say_root) + 1, next, 4096)
+                need_object(
+                    links <= 40 && rt.sys_errno(n) == 0 && n != 0,
+                    name,
+                    rt.global(lib_open),
+                )
+                let mut end = next + n
+                if !last {
+                    let mut rest = at
+                    while rt.load8(rest) != 0 {
+                        rest = rest + 1
+                    }
+                    need_object(n + rest - at < 4090, name, rt.global(lib_open))
+                    rt.store8(end, 47)
+                    end = append(end + 1, at)
+                }
+                need_object(end - next < 4095, name, rt.global(lib_open))
+                rt.store8(end, 0)
+                rt.store8(append(path, next), 0)
+                at = path
+                let closed = rt.syscall(3, fd)
+                if rt.load8(path) == 47 {
+                    let left = rt.syscall(3, current)
+                    current = open_root(name)
+                }
+            } else if kind == 0x4000 && !last {
+                let left = rt.syscall(3, current)
+                current = fd
+            } else {
+                need_object(kind == 0x8000 && last, name, rt.global(lib_regular))
+                let closed = rt.syscall(3, fd)
+                found = rt.syscall(257, current, start, 0x80800 | nofollow, 0)
+                need_object(system_kind(found, name) == 0x8000, name, rt.global(lib_regular))
+                walking = false
+            }
+        }
+    }
+    let left = rt.syscall(3, current)
+    found
+}
+
+// Copies the program header of `kind` to `out`. A loaded one must hold `address`.
+@private_kernel
+fn segment(fd: u64, kind: u64, address: u64, out: u64) -> bool noalloc {
+    let mut found = false
+    if rt.syscall(17, fd, out, 64, 0) == 64 {
+        let mut at = rt.load64(out + 32)
+        let mut left = rt.load16(out + 56)
+        while !found && left != 0 {
+            found = rt.syscall(17, fd, out, 56, at) == 56
+                && rt.load32(out) == kind
+                && (kind != 1 || address - rt.load64(out + 16) < rt.load64(out + 32))
+            at = at + 56
+            left = left - 1
+        }
+    }
+    found
+}
+
+@private_kernel
+fn file_offset(fd: u64, address: u64) -> u64 noalloc {
+    let head = rt.stack_alloc(64, 8)
+    if segment(fd, 1, address, head) {
+        address - rt.load64(head + 16) + rt.load64(head + 8)
+    } else {
+        0
+    }
+}
+
+// Each library that this file needs must be declared, and nothing in it may
+// send the loader anywhere else. `name` is a library, or 0 for the helper.
+@private_kernel
+fn check_needs(p: u64, fd: u64, name: u64) noalloc {
+    let head = rt.stack_alloc(64, 8)
+    let entry = rt.stack_alloc(16, 8)
+    let needed = rt.stack_alloc(72, 8)
+    if name != 0 {
+        need_object(elf_file(fd, head) && rt.load16(head + 16) == 3, name, rt.global(lib_other))
+    }
+    need_object(segment(fd, 2, 0, head), name, rt.global(no_needs))
+    let size = rt.load64(head + 32)
+    let table = file_offset(fd, rt.load64(head + 16))
+    need_object(table != 0 && size <= 0x10000, name, rt.global(no_needs))
+    let mut strings = 0
+    let mut named = name == 0
+    let mut pass = 0
+    while pass < 2 {
+        let mut at = 0
+        while at < size {
+            need_object(rt.syscall(17, fd, entry, 16, table + at) == 16, name, rt.global(no_needs))
+            let tag = rt.load64(entry)
+            if tag == 0 {
+                at = size
+            } else if pass == 0 {
+                need_object(
+                    tag != 15
+                        && tag != 29
+                        && tag != 0x7ffffffd
+                        && tag != 0x7fffffff
+                        && (tag < 0x6ffffefa || tag > 0x6ffffefc),
+                    name,
+                    rt.global(no_steer),
+                )
+                if tag == 5 {
+                    strings = file_offset(fd, rt.load64(entry + 8))
+                }
+            } else if tag == 1 || tag == 14 {
+                rt.zero(needed, 72)
+                let n = rt.syscall(17, fd, needed, 71, strings + rt.load64(entry + 8))
+                need_object(
+                    strings != 0 && rt.sys_errno(n) == 0 && n != 0,
+                    name,
+                    rt.global(no_needs),
+                )
+                if tag == 14 {
+                    named = named || same(needed, name)
+                } else {
+                    need_object(plain_name(needed), name, rt.global(no_plain))
+                    if !declared(p, needed) && !same(needed, loader_name()) {
+                        let line = rt.stack_alloc(128, 8)
+                        let end = append(append(line, rt.global(say_needs)), needed)
+                        rt.store8(append(end, rt.global(say_unnamed)), 0)
+                        need_object(false, name, line)
+                    }
+                }
+            }
+            at = at + 16
+        }
+        pass = pass + 1
+    }
+    need_object(named, name, rt.global(lib_other))
+}
+
+// The grant is on the opened file, so what the loader maps is what was checked.
+@private_kernel
+fn grant_system(p: u64, rules: u64, fd: u64, name: u64, rights: u64) noalloc {
+    need_object(fd != 0, name, rt.global(lib_missing))
+    check_needs(p, fd, name)
+    need(grant(rules, fd, rights) && rt.syscall(3, fd) == 0, 121, rt.global(off_files_rule))
+}
+
+@private_kernel
+fn system_rules(p: u64, rules: u64, image: u64) noalloc {
+    check_root()
+    check_needs(p, image, 0)
+    grant_system(p, rules, open_system(loader_folder(), loader_name()), loader_name(), 5)
+    let mut i = 0
+    while i < rt.borrow(Plan, p).system {
+        let name = rt.load64(p + rt.offset_of(Plan, paths) + 8 * i)
+        let mut fd = 0
+        let mut folder = 0
+        while fd == 0 && folder < 6 {
+            fd = open_system(system_folder(folder), name)
+            folder = folder + 1
+        }
+        grant_system(p, rules, fd, name, 4)
+        i = i + 1
+    }
+}

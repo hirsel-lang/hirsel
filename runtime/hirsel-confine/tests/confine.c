@@ -10,6 +10,7 @@
 #include <linux/seccomp.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -32,9 +33,12 @@
 //   attempts  the attempts alone, for a further HELPER; EXTRA are launcher options
 //   absent  `run` on a kernel without Landlock ABI 3
 //   verify  the same for `verify`; EXTRA are the operator tool and bwrap
+//   system  `--system` for a dynamic HELPER on this host
+//   folders  changes the system folders under it, so root runs this in a container; EXTRA is
+//     the directory of the loaded.c builds
 #define COUNT(a) (sizeof (a) / sizeof *(a))
 static char *launcher, *helper, cwd[2048], opened[2060];
-static char *extra[16];
+static char *extra[16], *path_variable = "LD_LIBRARY_PATH=";
 static pid_t victim;
 static int dials[3];
 static char port[8];
@@ -70,7 +74,7 @@ static size_t launch(Words *w, void (*prepare)(void), const char *input, size_t 
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
-        char *envp[] = {"MARK=hidden", "HIRSEL_CONFINED=0", "PATH=/usr/bin:/bin", NULL};
+        char *envp[] = {"MARK=hidden", "HIRSEL_CONFINED=0", "PATH=/usr/bin:/bin", path_variable, NULL};
         dup2(in[0], 0); dup2(out[1], 1); dup2(err[1], 2);
         signal(SIGPIPE, SIG_DFL);
         if (prepare) prepare();
@@ -336,6 +340,12 @@ static void usage(void) {
         {"helper", {"run", "--memory=16777216", "--cpu=1", "--files=3"}},
         {"helper", {"run", "--memory=16777216", "--cpu=1", "--files=3", "--"}},
         {"absolute", {"run", "--memory=16777216", "--cpu=1", "--files=3", "--", "helper"}},
+        {"plain library name", {"run", "--system="}}, {"plain library name", {"run", "--system=.."}},
+        {"plain library name", {"run", "--system=/usr/lib/libc.so.6"}},
+        {"twice", {"run", "--system=libc.so.6", "--system=libc.so.6"}},
+        {"combined", {"run", "--system=libc.so.6", "--read=/usr"}},
+        {"combined", {"run", "--read=/usr", "--system=libc.so.6"}},
+        {"only with run", {"verify", "--system=libc.so.6"}},
     };
     for (unsigned i = 0; i < COUNT(rows); ++i) {
         Words w = {0};
@@ -347,6 +357,14 @@ static void usage(void) {
     for (unsigned i = 0; i < 33; ++i) push(&w, "--read=/usr");
     push(&w, "--"); push(&w, helper);
     refused("33 read paths", w, NULL, 120, "32");
+    static char names[33][24];
+    w = plain(NULL);
+    for (unsigned i = 0; i < 33; ++i) {
+        snprintf(names[i], sizeof *names, "--system=lib%u.so", i);
+        push(&w, names[i]);
+    }
+    push(&w, "--"); push(&w, helper);
+    refused("33 system libraries", w, NULL, 120, "32");
 }
 
 static char *local(char *name) {
@@ -418,16 +436,19 @@ static void faults(void) {
     refused("low hard limit", plain(helper), few_descriptors, 121, "descriptor limit");
 }
 
-static void reports(void) {
-    Words w = plain(helper);
+static void reports(Words w) {
     push(&w, "report"); push(&w, "a b"); push(&w, "");
     launch(&w, hold_descriptors, "text", 4);
     if (result.code != 7 || strcmp(result.out, "HIRSEL_CONFINED=1\n[a b][] 0 1 2\ntext")) complain("report");
+    no_children("report");
+}
+
+static void signals(void) {
     Words s = plain(helper);
     push(&s, "report"); push(&s, "a"); push(&s, "raise");
     launch(&s, NULL, "", 0);
     if (result.code != 256 + SIGTERM) complain("signal");
-    no_children("report");
+    no_children("signal");
 }
 
 // Follows a launch by system call. `swap` replaces the helper's path once the launcher has
@@ -557,6 +578,171 @@ static void verifies(char **tools) {
     escapes(good, true);
 }
 
+#ifdef __x86_64__
+#define MULTIARCH "/lib/x86_64-linux-gnu"
+#define LOADER "ld-linux-x86-64.so.2"
+#define LOADER_PATH "/lib64/" LOADER
+#else
+#define MULTIARCH "/lib/aarch64-linux-gnu"
+#define LOADER "ld-linux-aarch64.so.1"
+#define LOADER_PATH "/lib/" LOADER
+#endif
+#define HELD "libheld.so.1"
+
+static char *folder, held[64], *given;
+
+static Words system_words(const char *program) {
+    Words w = plain(NULL);
+    push(&w, "--system=libc.so.6");
+    if (folder) push(&w, "--system=" HELD);
+    push(&w, "--"); push(&w, program);
+    return w;
+}
+
+// Root of the new user namespace is nobody that the kernel knows as root.
+static void other_root(void) { if (unshare(CLONE_NEWUSER)) _exit(126); }
+
+static void system_host(void) {
+    reports(system_words(helper));
+    refused("another root", system_words(helper), other_root, 121, "another user");
+    lost = SYS_fstatfs;
+    answer = 0;
+    refused("no proc", system_words(helper), lose, 121, "/proc");
+}
+
+static void place(const char *file, const char *path) {
+    char from[2100];
+    snprintf(from, sizeof from, "%s/%s", given, file);
+    copy(from, path, 0755);
+}
+static void restore(void) {
+    if (unlink(held)) rmdir(held);
+    if (access(LOADER_PATH, F_OK)) assert(!rename("/loader", LOADER_PATH));
+    assert(!chown(folder, 0, 0) && !chmod(folder, 0755));
+    place("held", held);
+}
+static void link_to(const char *target) { assert(!unlink(held) && !symlink(target, held)); }
+
+static void library_owner(void) { assert(!chown(held, 1000, 0)); }
+static void library_group(void) { assert(!chmod(held, 0775)); }
+static void library_others(void) { assert(!chmod(held, 0757)); }
+static void folder_owner(void) { assert(!chown(folder, 1000, 0)); }
+static void folder_group(void) { assert(!chmod(folder, 0775)); }
+static void link_owner(void) { link_to("/planted/" HELD); assert(!lchown(held, 1000, 1000)); }
+static void link_file(void) { link_to("/stray/open"); }
+static void link_folder(void) { link_to("/stray/theirs/" HELD); }
+static void link_through(void) { link_to("/stray/through/" HELD); }
+static void link_dangling(void) { link_to("/stray/missing"); }
+static void link_loop(void) { link_to(held); }
+static void library_missing(void) { assert(!unlink(held)); }
+static void library_directory(void) { assert(!unlink(held) && !mkdir(held, 0755)); }
+static void library_text(void) { store(held, "INPUT(libother.so.1)\n", 21); }
+static void library_other(void) { place("held-other", held); }
+static void library_needs(void) { place("held-needs", held); }
+static void library_steers(void) { place("held-steers", held); }
+static void loader_missing(void) { assert(!rename(LOADER_PATH, "/loader")); }
+
+static void planted_cache(void) { assert(!system("ldconfig /planted")); }
+static void planted_variable(void) { path_variable = "LD_LIBRARY_PATH=/planted"; }
+static void planted_preload(void) { store("/etc/ld.so.preload", "/planted/libother.so.1\n", 23); }
+#ifdef __x86_64__
+static void planted_hardware(void) {
+    char path[128];
+    snprintf(path, sizeof path, "%s/glibc-hwcaps", folder);
+    mkdir(path, 0755);
+    strcat(path, "/x86-64-v2");
+    mkdir(path, 0755);
+    strcat(path, "/" HELD);
+    place("held", path);
+    assert(!system("ldconfig"));
+}
+#endif
+
+// Each planted library is loaded by the helper alone, and never through the launcher.
+static void loads(void) {
+    static const struct { char *what, *shows; void (*plant)(void); } rows[] = {
+        {"cache", "/planted/" HELD, planted_cache}, {"preload", "/planted/libother.so.1", planted_preload},
+#ifdef __x86_64__
+        {"hardware folder", "glibc-hwcaps", planted_hardware},
+#endif
+        {"library path", "/planted/" HELD, planted_variable},
+    };
+    static const char *wanted[] = {"/" HELD, "/libc.so.6", "/" LOADER};
+    for (unsigned i = 0; i < COUNT(rows); ++i) {
+        rows[i].plant();
+        Words alone = {0}, w = system_words(helper);
+        push(&alone, helper);
+        push(&alone, "libm.so.6"); push(&w, "libm.so.6");
+        push(&alone, "/etc/passwd"); push(&w, "/etc/passwd");
+        launch(&alone, NULL, "", 0);
+        if (result.code || !strstr(result.out, rows[i].shows) || !strstr(result.out, "reached libm.so.6")
+            || !strstr(result.out, "reached /etc/passwd")) complain(rows[i].what);
+        launch(&w, NULL, "", 0);
+        unsigned lines = 0, found = 0;
+        bool exact = !result.code && !strstr(result.out, "planted") && !strstr(result.out, "hwcaps");
+        for (char *line = strtok(result.out, "\n"); line; line = strtok(NULL, "\n")) {
+            ++lines;
+            for (unsigned j = 0; j < COUNT(wanted); ++j) {
+                size_t n = strlen(line), m = strlen(wanted[j]);
+                if (n > m && !strcmp(line + n - m, wanted[j])) found |= 1 << j;
+            }
+        }
+        if (!exact || lines != COUNT(wanted) || found != 7) complain(rows[i].what);
+        no_children(rows[i].what);
+    }
+}
+
+static void system_folders(char *directory) {
+    static const struct { char *what, *cause; void (*change)(void); } rows[] = {
+        {"library of another user", HELD " can be changed by", library_owner},
+        {"library open to its group", HELD " can be changed by", library_group},
+        {"library open to others", HELD " can be changed by", library_others},
+        {"folder of another user", "through a folder or link that", folder_owner},
+        {"folder open to its group", "through a folder or link that", folder_group},
+        {"link of another user", HELD " is reached through", link_owner},
+        {"link to an open file", HELD " can be changed by", link_file},
+        {"link into another user's folder", HELD " is reached through", link_folder},
+        {"link through another user's link", HELD " is reached through", link_through},
+        {"dangling link", HELD " cannot be opened", link_dangling},
+        {"link to itself", HELD " cannot be opened", link_loop},
+        {"missing library", HELD " is not in the system folders", library_missing},
+        {"directory", HELD " is not a regular file", library_directory},
+        {"text", HELD " is not the library of that name", library_text},
+        {"library of another name", HELD " is not the library of that name", library_other},
+        {"library that needs more", HELD " needs libm.so.6, which --system does not name", library_needs},
+        {"library with a path", HELD " has a library search path", library_steers},
+        {"missing loader", LOADER " is not in the system folders", loader_missing},
+    }, helpers[] = {
+        {"loaded-needs", "helper: needs libm.so.6, which --system does not name", NULL},
+        {"loaded-steers", "helper: has a library search path", NULL},
+        {"loaded-path", "helper: needs a library by path", NULL},
+        {"harness-static", "standard glibc loader", NULL},
+    };
+    given = directory;
+    folder = !access(MULTIARCH "/libc.so.6", F_OK) ? MULTIARCH : !access("/lib64/libc.so.6", F_OK) ? "/lib64" : "/lib";
+    snprintf(held, sizeof held, "%s/" HELD, folder);
+    assert(!mkdir("/planted", 0755) && !mkdir("/stray", 0755) && !mkdir("/stray/theirs", 0755));
+    place("held", "/planted/" HELD);
+    place("held-other", "/planted/libother.so.1");
+    place("held", "/stray/open");
+    place("held", "/stray/theirs/" HELD);
+    assert(!chmod("/stray/open", 0666) && !chown("/stray/theirs", 1000, 1000));
+    assert(!symlink("/planted", "/stray/through") && !lchown("/stray/through", 1000, 1000));
+    place("loaded", "loaded");
+    helper = local("loaded");
+    for (unsigned i = 0; i < COUNT(rows); ++i) {
+        restore();
+        rows[i].change();
+        refused(rows[i].what, system_words(helper), NULL, 122, rows[i].cause);
+    }
+    restore();
+    for (unsigned i = 0; i < COUNT(helpers); ++i) {
+        place(helpers[i].what, "other");
+        refused(helpers[i].what, system_words(local("other")), NULL, 122, helpers[i].cause);
+    }
+    loads();
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 4);
     launcher = argv[2];
@@ -572,6 +758,11 @@ int main(int argc, char **argv) {
     } else if (!strcmp(argv[1], "absent")) {
         assert(syscall(SYS_landlock_create_ruleset, NULL, 0, 1) < 3);
         refused("old kernel", plain(helper), NULL, 121, "Landlock ABI 3");
+    } else if (!strcmp(argv[1], "system")) {
+        system_host();
+    } else if (!strcmp(argv[1], "folders")) {
+        assert(argc == 5);
+        system_folders(argv[4]);
     } else {
         for (int i = 4; i < argc; ++i) extra[i - 4] = argv[i];
         if (!strcmp(argv[1], "run")) {
@@ -579,7 +770,8 @@ int main(int argc, char **argv) {
             helpers();
             paths();
             faults();
-            reports();
+            reports(plain(helper));
+            signals();
             interrupted();
         }
         snprintf(opened, sizeof opened, "--read=%s/open", cwd);

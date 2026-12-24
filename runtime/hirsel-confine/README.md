@@ -8,6 +8,7 @@ ordinary `Exec` profile, and Hirsel knows nothing about it: `Exec` itself
 
 ```text
 hirsel-confine run    --memory=BYTES --cpu=SECONDS --files=N [--read=PATH]... [--sha256=HEX] -- HELPER [ARG]...
+hirsel-confine run    --memory=BYTES --cpu=SECONDS --files=N --system=NAME... [--sha256=HEX] -- HELPER [ARG]...
 hirsel-confine verify --memory=BYTES --cpu=SECONDS --files=N [--read=PATH]... [--sha256=HEX] -- HELPER [ARG]...
 ```
 
@@ -48,7 +49,7 @@ It prints `HIRSEL_CONFINED=1` and nothing else.
 
 * **Network:** it cannot create a socket or reach one outside itself.
 * **Files:** it can open for reading only itself, its ELF interpreter and the `--read`
-  paths. It can write nothing.
+  paths, or the `--system` libraries in their place. It can write nothing.
 * **Processes:** it can start threads but no process, cannot leave its process group and
   cannot signal another process. Under `run` it cannot execute any program. Under `verify`
   it may execute itself or the launcher again, because a fixed call filter cannot allow one
@@ -94,8 +95,39 @@ The launcher and the helper must be regular executable files that others cannot 
 by root or by the user of the run. `HELPER` and `PATH` are absolute. `--sha256` pins the
 helper's bytes. Hashing a large helper counts towards the CPU limit.
 
-A dynamically linked helper needs `--read` for its library directory and
-`/etc/ld.so.cache`. `/`, devices and anything in a proc filesystem are refused as read paths.
+`/`, devices and anything in a proc filesystem are refused as read paths.
+A dynamically linked helper needs its libraries: name them with `--system`, or list their
+directory and `/etc/ld.so.cache` with `--read`, which lets it load anything found there.
+
+### Name the system libraries
+
+A dynamically linked helper names each library that it takes from the system, wherever the
+distribution keeps it. `--system` works only with `run`, up to 32 times, and not together
+with `--read`:
+
+```text
+hirsel-confine run --memory=268435456 --cpu=60 --files=16
+    --system=libc.so.6 --system=libm.so.6 -- /usr/lib/convert/convert
+```
+
+* `NAME` is the plain name that the helper needs, as `readelf -d HELPER` lists it. The
+  standard glibc loader, `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`, needs
+  no option.
+* The launcher takes the first file of that name in `/lib/x86_64-linux-gnu` or
+  `/lib/aarch64-linux-gnu`, `/lib64` and `/lib`, each also below `/usr`. This covers Debian,
+  Ubuntu, Fedora and Arch.
+* The helper can open these files, the loader and itself, and nothing else. The loader's
+  cache, preload list and CPU-specific folders are out of reach, so the plain build of each
+  library is loaded. So are name service, locale and character set files.
+* Root must own each file and every folder and link that leads to it, and nobody else may be
+  able to write to them. A FUSE file system is refused.
+* Every library that the helper or a named library needs must be named too. A file with a
+  search path, filter or audit library of its own is refused, and so is a library that
+  carries another name than the one asked for.
+* It needs `/proc`, and a user namespace whose root is the root user of the host.
+
+Name `libgcc_s.so.1` as well for a helper that cancels threads or prints a backtrace, since
+glibc loads it only then.
 
 ### Check before sending input
 
@@ -119,7 +151,7 @@ A session shows stderr only at `finish`. The helper must not use these codes its
 | --- | --- | --- |
 | 120 | `hirsel-confine: usage: REASON` | The command line or a limit is wrong. |
 | 121 | `hirsel-confine: isolation: REASON` | The isolation is missing, incomplete or unsupported here. |
-| 122 | `hirsel-confine: helper: REASON` | The helper is missing, unsafe to run, has another digest or cannot be executed. |
+| 122 | `hirsel-confine: helper: REASON` | The helper or a system library is missing, unsafe to use, not what was named or cannot be executed. |
 
 A helper whose limits are too low to load it ends with a signal instead, because the kernel
 has already replaced the launcher by then.
@@ -165,14 +197,16 @@ The [kit builder](../../tools/self-hosting/build_3target_kits.sh) installs it in
 
 ## Test
 
-The [native test driver](../hirsel-native-tests/README.md) has two modes. `confine` covers
-`run` and needs Linux 6.2. `confine-verify` covers `verify` and needs `/usr/bin/bwrap`. Both
-need GCC, a static C library and a user other than root. Each builds the launcher from this
-checkout, or tests the image passed after the CLI.
+The [native test driver](../hirsel-native-tests/README.md) has three modes. `confine` covers
+`run` and needs Linux 6.2. `confine-verify` covers `verify` and needs `/usr/bin/bwrap`.
+`confine-folders` covers `--system` and needs Linux 6.2 and Docker. All need GCC, a static C
+library and a user other than root. Each builds the launcher from this checkout, or tests the
+image passed after the CLI, where an empty argument means none.
 
 ```sh
 "$d/launch" "$d/driver" "$d" confine "$H"
 "$d/launch" "$d/driver" "$d" confine-verify "$H"
+"$d/launch" "$d/driver" "$d" confine-folders "$H" "" fedora:43
 ```
 
 [confine.c](tests/confine.c) starts [hostile.c](tests/hostile.c) alone and through the
@@ -181,10 +215,17 @@ injects failures and kills the launcher at every system call. A
 [Hirsel program](../hirsel-native-tests/confined/main.hirsel) then drives the same helper
 through `std.exec`, with a profile that names it directly as the control.
 
+`confine-folders` changes the system folders of a container under the launcher and expects a
+refusal that names each change. It then plants libraries that [loaded.c](tests/loaded.c)
+loads alone and must not load through the launcher. It passes on Debian 13, Ubuntu 24.04 and
+26.04, Fedora 43 and Arch.
+
 | System | `run` | `verify` under `bwrap` |
 | --- | --- | --- |
 | Linux 5.15 and 6.1, x86-64 | refuses with 121 and names Linux 6.2 | passes |
 | Linux 6.2, 6.12 and 7.0, x86-64 | passes | passes |
 | Linux 6.12, ARM64 under full emulation | passes | passes |
 
-ARM64 has not been run on hardware. The `std.exec` checks have run on x86-64 only.
+`--system` has passed on every system where `run` passes, on ARM64 with the Debian 13 and
+Fedora 43 layouts. ARM64 has not been run on hardware. The `std.exec` checks have run on
+x86-64 only.
