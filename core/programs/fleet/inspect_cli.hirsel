@@ -155,15 +155,14 @@ fn deployment_refusal(why: platform.operator.ClientError) -> (u8, String) {
     }
 }
 
-// deploy-refuse json HI LO ID DIGEST
-fn refuse_deployment(
+// VERB json HI LO ID DIGEST
+fn deployment_words(
     n: Net,
-    c: Clock,
     argv: Args,
+    verb: String,
     format: String,
-    out: Stdout,
     err: Stderr,
-) -> Result[(), Exit] waits {
+) -> Result[(platform.operator.OperatorClient, Bytes, Bytes), Exit] waits {
     let (
         Some(hi),
         Some(lo),
@@ -177,10 +176,10 @@ fn refuse_deployment(
         std.hex.decode_string(option.unwrap_or(argument(argv, 5), "")),
         format == "json" && args.len(argv) == 6,
     ) else {
-        return Error(refuse(err, "deploy-refuse", "invalid local operator arguments", 64))
+        return Error(refuse(err, verb, "invalid local operator arguments", 64))
     }
     if list.len(id) != 16 || list.len(digest) != 32 {
-        return Error(refuse(err, "deploy-refuse", "expected an operation ID and a plan digest", 64))
+        return Error(refuse(err, verb, "expected an operation ID and a plan digest", 64))
     }
     let client = platform.operator.unix_client(
         n,
@@ -188,6 +187,19 @@ fn refuse_deployment(
         platform.operator.CatalogStore(hi, lo),
         platform.operator.MAX_FRAME,
     )
+    Ok((take client, take id, take digest))
+}
+
+// deploy-refuse json HI LO ID DIGEST
+fn refuse_deployment(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    format: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let (client, id, digest) = deployment_words(n, argv, "deploy-refuse", format, err)?
     let shown = match platform.operator.refuse_held_deployment(
         client,
         id,
@@ -212,5 +224,132 @@ fn refuse_deployment(
             let (status, detail) = deployment_refusal(why)
             Error(cli_support.refuse(err, "hirsel", detail, status))
         },
+    }
+}
+
+// The host took the approval, and then held the request on another plan.
+const HELD_AGAIN: u8 = 71
+
+// An approval waits as long as a publication does.
+const APPROVE_MS: u64 = 600000
+
+fn wanted_name(wanted: platform.launcher.Wanted) -> String {
+    match wanted {
+        RecipeKey(hash) => "the package \(std.hex.encode(hash))",
+        BlobKey(hash) => "the source file \(std.hex.encode(hash))",
+        AssetBlobKey(hash) => "the asset \(std.hex.encode(hash))",
+        GroupKey(hash)
+            | BodyKey(hash)
+            | AnnexKey(hash)
+            | ArchiveKey(hash)
+            | ValueKey(hash) => "the code object \(std.hex.encode(hash))",
+    }
+}
+
+fn approval_refusal(why: platform.operator.PublishError) -> (u8, String) {
+    match why {
+        Client(
+            Refusal(BusyClass, "the request belongs to a parked decision"),
+        ) => (
+            RETIREMENT_REFUSED,
+            "this request is a member of a parked release, so it cannot be approved alone; the operator who parked the release decides all its members",
+        ),
+        Client(e) => deployment_refusal(e),
+        MissingObject(
+            wanted,
+        ) => (
+            75, "the host lacks \(wanted_name(wanted)), and this version uploads nothing. Nothing was released, and the request waits for a decision again",
+        ),
+        Declined => (
+            75,
+            "the host asked to confirm another text than the plan shows, so it was not confirmed. Nothing was released, and the request waits for a decision again",
+        ),
+        PlanChanged => (OPERATION_HELD, "the host holds this request on another plan"),
+    }
+}
+
+/// Approves the plan with `digest` and gives the state after it with its exit status.
+fn approve_plan(
+    client: platform.operator.OperatorClient,
+    id: Bytes,
+    digest: Bytes,
+    c: Clock,
+) -> Result[(platform.operator.OperationStatus, u8), (u8, String)] waits {
+    let read = scoped fn() -> Result[platform.operator.OperationStatus, (u8, String)] waits {
+        Ok(
+            platform.operator.operation_status(client, id, within(c, ASK_MS))
+                ?=> |e| deployment_refusal(e),
+        )
+    }
+    let before = read()?
+    let Some(review) = view before.held else {
+        return Ok((clone(before), 0))
+    }
+    if review.digest != digest {
+        return Ok((clone(before), OPERATION_HELD))
+    }
+    let end = platform.operator.approve_deployment(client, id, before, within(c, APPROVE_MS))
+    let (state, held_status) = match end {
+        Ok(_) => (read(), HELD_AGAIN),
+        Error(PlanChanged) => (read(), OPERATION_HELD),
+        Error(why) => {
+            let refused = approval_refusal(why)
+            let unsure = match why {
+                Client(UnknownOutcome(..)) | Client(Refusal(DeniedClass, _)) => true,
+                _ => false,
+            }
+            if !unsure {
+                return Error(take refused)
+            }
+            let Ok(take now) = read() else {
+                return Error(take refused)
+            }
+            if let Some(waits) = view now.held {
+                if waits.digest == digest {
+                    return Error(take refused)
+                }
+            }
+            (Ok(take now), HELD_AGAIN)
+        },
+    }
+    match take state {
+        Ok(take now) => {
+            let status = if option.is_some(now.held) {
+                held_status
+            } else {
+                0
+            }
+            Ok((take now, status))
+        },
+        Error((_, take detail)) => Error((RETIREMENT_UNANSWERED, take detail)),
+    }
+}
+
+// deploy-approve json HI LO ID DIGEST
+fn approve_deployment(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    format: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let (client, id, digest) = deployment_words(n, argv, "deploy-approve", format, err)?
+    let shown = match approve_plan(client, id, digest, c) {
+        Ok((take now, exit)) => match inspection_json(id, now) {
+            Ok(take text) => Ok((take text, exit)),
+            Error(_) => Error((RETIREMENT_UNANSWERED, "the host's answer is not complete")),
+        },
+        Error(take why) => Error(take why),
+    }
+    match shown {
+        Ok((text, exit)) => {
+            stdout.write(out, text) ?=> |_| Exit(status: RETIREMENT_UNANSWERED)
+            if exit != 0 {
+                return Error(Exit(status: exit))
+            }
+            Ok(())
+        },
+        Error((status, detail)) => Error(cli_support.refuse(err, "hirsel", detail, status)),
     }
 }

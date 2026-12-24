@@ -19,17 +19,25 @@ pub fn decision_request(
     if string.starts_with(id, "store/") {
         return Error(store_later(json, name))
     }
-    let typed = "op decide asks for the decision at a terminal"
+    let approve = startup_cmds.cli_opt_value(commands, req, "--approve")
+    if let Some(given) = approve {
+        if !result.is_ok(std.hex.decode_fixed32(given)) {
+            return Error(read_later(
+                json,
+                name,
+                "--approve takes the plan digest that op inspect shows, 64 hexadecimal digits; a file is not available yet",
+            ))
+        }
+    }
     for (
         flag,
         instead,
     ) in [
-        ("--decision", clone(typed)),
-        ("--approve", clone(typed)),
         (
-            "--package-store",
-            "only approving a deployment needs it, and this version cannot approve deployments",
+            "--decision",
+            "op decide asks for the decision at a terminal, or takes the plan digest with --approve",
         ),
+        ("--package-store", "this version uploads nothing when it approves a deployment"),
         ("--wait", "after the decision, wait with hirsel op get ID --wait"),
     ] {
         if parse.has_option(commands, req, flag) {
@@ -51,7 +59,10 @@ pub fn decision_request(
             name: clone(name),
             contract: "submit",
             json,
-            operation: DecideSaved(SavedRead(context: take context, path: clone(path), wait: None)),
+            operation: DecideSaved(
+                SavedRead(context: take context, path: clone(path), wait: None),
+                take approve,
+            ),
         ))
     }
     let Some((hi, lo, request)) = operation_id(id) else {
@@ -67,13 +78,10 @@ pub fn decision_request(
         name: clone(name),
         contract: "submit",
         json,
-        operation: DecideRequest(HostOperation(
-            context: take context,
-            hi,
-            lo,
-            request: take request,
-            wait: None,
-        )),
+        operation: DecideRequest(
+            HostOperation(context: take context, hi, lo, request: take request, wait: None),
+            take approve,
+        ),
     ))
 }
 
@@ -372,14 +380,111 @@ fn refused_deployment(found: Inspection, reply: RetirementReply) -> RetirementEn
     seen_end(take end, reply)
 }
 
-/// Shows a held request as `op inspect` does and sends the decision typed at the terminal for
-/// exactly that plan. A deployment can only be refused. `reviewed` is the request as a saved plan
-/// has it. `confirm` shows a text at
-/// the terminal and returns the line typed, or None when there is no terminal.
+// Why this version cannot approve the deployment, or None when it can.
+fn unapprovable(found: Inspection) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(found.raw)) else {
+            return Some("its plan cannot be read")
+        }
+        let unread = Some("its plan cannot be read")
+        let Some(facts) = std.json.field(doc, "facts") else {
+            return take unread
+        }
+        let (
+            Ok(stage),
+            Some(triggers),
+        ) = (std.json.text_field(facts, "stage"), std.json.field(facts, "triggers")) else {
+            return take unread
+        }
+        if found.registration != "none" {
+            return Some("it registers a new group")
+        }
+        if stage != "admission" && stage != "prepared" {
+            return Some("it waits at the \(stage) stage")
+        }
+        let Some(count) = std.json.field(triggers, "held") else {
+            return take unread
+        }
+        let mut held = ""
+        std.json.push_json(mut held, count)
+        if held != "0" {
+            return Some("it holds triggers")
+        }
+        None
+    }
+}
+
+// The end of a deployment after its approval, by the state the host gave last.
+fn approved_deployment(
+    op: HostOperation,
+    found: Inspection,
+    reply: RetirementReply,
+    json: bool,
+) -> Option[RetirementEnd] {
+    let name = render.terminal(group_label(found.group))
+    let end = match reply.phase {
+        "installed" => {
+            let unstarted = region r {
+                let Ok(doc) = std.json.parse(r, clone(reply.raw)) else {
+                    return None
+                }
+                let pause = std.json.field(std.json.field(doc, "report")?, "pause")?
+                if result.ok(std.json.text_field(pause, "state"))? == "start failed" {
+                    Some(clone(result.ok(std.json.text_field(pause, "detail"))?))
+                } else {
+                    None
+                }
+            }
+            match unstarted {
+                Some(
+                    why,
+                ) => retirement_end(
+                    Negative(),
+                    "Failed",
+                    "committed",
+                    "failed", "the release of \(name) is installed but did not start: \(render.terminal(why))",
+                ),
+                None => retirement_end(
+                    Success(),
+                    "Completed",
+                    "committed",
+                    "", "The release is installed and \(name) runs it.\n",
+                ),
+            }
+        },
+        "failed" => retirement_end(
+            Negative(),
+            "Failed",
+            "none",
+            "failed", "the release was not installed, and \(name) keeps the one it had: \(render.terminal(reply.detail))",
+        ),
+        _ => {
+            let (effect, moving) = phase_effect(reply.phase)?
+            if !moving {
+                return None
+            }
+            let mut going = retirement_end(
+                Success(),
+                "Submitted",
+                effect,
+                "", "The release of \(name) is still going on, and its phase is \(reply.phase). Wait until it has ended with: \(shown_command(waiting_words(op, false)))\n",
+            )
+            going.next = [(waiting_words(op, json), "Wait until the release has ended.")]
+            take going
+        },
+    }
+    Some(seen_end(take end, reply))
+}
+
+/// Shows a held request as `op inspect` does and sends the decision for exactly that plan: the
+/// one typed at the terminal, or the approval of `approve`, a plan digest. `reviewed` is the
+/// request as a saved plan has it. `confirm` shows a text at the terminal and returns the line
+/// typed, or None when there is no terminal.
 pub fn decide_operation(
     plan: Plan,
     op: HostOperation,
     reviewed: Option[String],
+    approve: Option[String],
     resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
     issue: scoped fn(String, String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
     records: scoped fn(String, RequestChange) -> RequestAnswer waits,
@@ -410,21 +515,58 @@ pub fn decide_operation(
     }
     let name = group_label(group)
     let shown = render.terminal(name)
-    let asked = if found.retires {
-        "\(shown_review(review))Type \(shown) to approve this retirement, or refuse to refuse it: "
+    let barred = if found.retires {
+        None
     } else {
-        "\(shown_review(review))\(refusal_loss(found, false))\nThis version cannot approve a deployment. Type refuse to refuse it: "
+        unapprovable(found)
     }
-    let Some(typed) = confirm(asked) else {
-        return retirement_output(
-            plan,
-            op,
-            undecided_end(op, plan.json, "there is no terminal to ask at, so nothing was decided."),
-        )
+    let typed = match approve {
+        Some(digest) => {
+            let why = if found.retires {
+                Some("--approve takes no retirement, so nothing was decided.")
+            } else if digest != found.digest {
+                Some(
+                    "the host holds this request on the plan \(found.digest) and not on the one given to --approve, so nothing was decided.",
+                )
+            } else if let Some(reason) = barred {
+                Some(
+                    "this version cannot approve this deployment, because \(reason), so nothing was decided.",
+                )
+            } else {
+                None
+            }
+            if let Some(refused) = why {
+                return retirement_output(plan, op, undecided_end(op, plan.json, refused))
+            }
+            tell(shown_review(review))
+            clone(name)
+        },
+        None => {
+            let asked = if found.retires {
+                "\(shown_review(review))Type \(shown) to approve this retirement, or refuse to refuse it: "
+            } else {
+                let choice = match barred {
+                    Some(
+                        reason,
+                    ) => "This version cannot approve this deployment, because \(reason). Type refuse to refuse it: ",
+                    None => "Approving installs this release, and \(render.terminal(group.group)) then runs it.\nType \(shown) to approve this deployment, or refuse to refuse it: ",
+                }
+                "\(shown_review(review))\(refusal_loss(found, false))\n\(choice)"
+            }
+            let Some(answer) = confirm(asked) else {
+                let hint = if found.retires || option.is_some(barred) {
+                    "there is no terminal to ask at, so nothing was decided."
+                } else {
+                    "there is no terminal to ask at, so nothing was decided. Without one, --approve \(found.digest) approves this plan."
+                }
+                return retirement_output(plan, op, undecided_end(op, plan.json, hint))
+            }
+            take answer
+        },
     }
     let refusing = typed == "refuse"
-    if !refusing && (!found.retires || typed != name) {
-        let why = if found.retires {
+    if !refusing && (option.is_some(barred) || typed != name) {
+        let why = if option.is_none(barred) {
             "the answer was neither \(shown) nor refuse, so nothing was decided."
         } else {
             "the answer was not refuse, so nothing was decided."
@@ -447,11 +589,25 @@ pub fn decide_operation(
             clone(found.digest),
         ]
     } else {
-        ["deploy-refuse", "json", "\(op.hi)", "\(op.lo)", clone(op.request), clone(found.digest)]
+        [
+            if refusing {
+                "deploy-refuse"
+            } else {
+                "deploy-approve"
+            },
+            "json", "\(op.hi)", "\(op.lo)",
+            clone(op.request),
+            clone(found.digest),
+        ]
     }
     let seen = scoped fn(out: Bytes) -> Option[RetirementEnd] {
         if !found.retires {
-            return Some(refused_deployment(found, deployment_reply(op, review.local, out)?))
+            let reply = deployment_reply(op, review.local, out)?
+            return if refusing {
+                Some(refused_deployment(found, reply))
+            } else {
+                approved_deployment(op, found, reply, plan.json)
+            }
         }
         let reply = retirement_reply(review.local, group, op.request, out)?
         ended_after(op, group, reply, refusing, plan.json)
@@ -459,6 +615,20 @@ pub fn decide_operation(
     let end = match issue("fleet_ask", clone(review.local.state), words) {
         Error(_) => unknown_decision(op, plan.json),
         Ok((0, out, _)) => option.unwrap_or(seen(out), unknown_decision(op, plan.json)),
+        // The host took the approval, and then held the request on another plan.
+        Ok((71, out, _)) => match inspection(op, review.local, out) {
+            Some(now) if now.phase == "awaiting a decision" => {
+                tell("The request as the host has it now:\n\(now.text)")
+                let mut end = undecided_end(
+                    op,
+                    plan.json,
+                    "the host took this approval and then found another plan, which waits for its own decision. The release is not installed yet.",
+                )
+                end.raw = Some(clone(now.raw))
+                take end
+            },
+            _ => unknown_decision(op, plan.json),
+        },
         // 69: another plan waits by now. 65: the host's answer does not fit the reviewed request.
         Ok((status, _, _)) if status == 69 || status == 65 => {
             let unnamed = if status == 69 {

@@ -194,8 +194,8 @@ as unchanged; if every member is already at its target, the command exits 0 with
 For an installed App, save and review the rollback with
 `hirsel rollback --revision REV --plan --plan-out rollback.json`.
 Submit that exact operation with `hirsel op decide @rollback.json`.
-The installation requires this separate decision. **Not available in this version:** `op decide`
-cannot approve a rollback and can only [refuse](cli.md#refusing-a-held-deployment) one that the host holds.
+The installation requires this separate decision. **Not available in this version:** submitting a saved
+rollback. `op decide` [decides](cli.md#deciding-a-held-deployment) one that the host already holds.
 
 ## Debug commands
 

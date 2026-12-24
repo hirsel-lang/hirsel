@@ -400,8 +400,8 @@ and rollback preserves the version floor. Use `rollback --revision REV
 --plan --plan-out rollback.json` and review the result before
 `hirsel op decide @rollback.json`.
 
-**Not available in this version:** approving a deployment, an update or a rollback, and `--wait`.
-`hirsel op decide` can only [refuse](cli.md#refusing-a-held-deployment) such a request while the host holds it.
+**Not available in this version:** `--wait`, and submitting a saved review. `hirsel op decide` decides a request
+that the host already holds, and [approves](cli.md#deciding-a-held-deployment) only a later release of an installed group.
 
 #### The archive's bytes
 

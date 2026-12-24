@@ -59,7 +59,7 @@ hirsel op inspect @deploy-plan.json
 hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
 ```
 
-This version cannot approve a deployment, and the last command exits 75 and changes nothing because it has no `--wait` yet. Without `--wait`, `hirsel op decide` can [refuse a held deployment](spec/cli.md#refusing-a-held-deployment).
+This version has no `--wait` for `hirsel op decide`, so leave it out of the last command. It approves a later release of an installed group. It cannot approve a new group or a release that holds triggers, only [refuse](spec/cli.md#deciding-a-held-deployment) them.
 
 If the host holds another stage, inspect the current operation with `hirsel op get host/CATALOG/REQUEST --context "$HIRSEL_CONTEXT" --json`, using the operation ID that `hirsel op inspect @deploy-plan.json` shows. See the [operator CLI](spec/cli.md#operator-reads).
 

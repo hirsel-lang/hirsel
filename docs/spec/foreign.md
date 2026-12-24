@@ -565,8 +565,8 @@ holds `--grant Foreign=D`; without that, each such test is not started and is re
 with `not granted: Foreign[D]: pass --grant Foreign=D to hirsel test`, one line for each grant
 it is not given (`Exec` lines first, then `Foreign`, each in parameter order), and the other tests run.
 `hirsel deploy` takes no `--grant`. Its plan's grant diff names each `Foreign` binding of the
-recipe. `hirsel op decide` is to settle a plan that holds; this version can only
-[refuse a held deployment](cli.md#refusing-a-held-deployment), not approve it.
+recipe. `hirsel op decide` settles a plan that holds; this version
+[approves](cli.md#deciding-a-held-deployment) only a later release of an installed group.
 Its `foreign:` lines (FFI-1) are written
 after admission and before any child of the attempt runs, preview and prepare included, and
 those children receive the same `Foreign` bindings as the serving child. `hirsel run`
