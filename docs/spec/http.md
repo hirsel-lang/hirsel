@@ -170,7 +170,9 @@ selects the identity matching the
 client's SNI, ignoring ASCII case, or the first identity for an unmatched name, absent name
 or IP literal. The handshake shares the first-head deadline. Failure closes without a
 response. Each key stays in the provider, has `tls_serve` policy and has one shared holder
-per connection (8 bytes per identity in the supervisor's state charge). HTTPS requires
+per connection (8 bytes per identity in the supervisor's state charge). A server
+from `https.with_tickets` resumes TLS 1.3 sessions. Its ticket keys belong to the process,
+and the supervisor draws a new one every 11 hours as it accepts. HTTPS requires
 `refuse_max = 0`. Other values give `Error(TlsConfiguration("HTTPS requires refuse_max = 0"))`
 because the ordinary refusal task would send plaintext. `https.run_ca` mints a P-256 CA
 with validity endpoints rounded down to whole seconds. `https.issue` makes a leaf with the

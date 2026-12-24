@@ -15,6 +15,14 @@ client's server name, compared without regard to ASCII case, and otherwise the
 first. A client that sent no name, or an IP literal, gets the first.
 `share(server)` makes another holder of every key, for one connection.
 
+`with_tickets(take server, random, clock)` gives the server session tickets: a client
+that returns resumes its session without the certificate and signature of a full
+handshake. The keys live in this process. A restarted process, or another one behind
+the same name, answers an old ticket with a full handshake. A terminator draws a new
+key every 11 hours and keeps an old one until it is 24 hours old. An accept loop of
+your own calls `renew_tickets(mut server)` before each `share`. A virtual Random gives
+no ticket key, and then no client gets a ticket.
+
 `edge(take keks)` is the host's edge set: it starts empty, `install` adds a
 proven certificate row, `remove` drops a name, and `accept` declines a name no
 certificate holds. `ticket_keys(server, rows)` unwraps each wrapped `TicketRow`
@@ -23,7 +31,8 @@ order and omitting entries whose KEK is absent or fail to unwrap.
 `accept_with_tickets(take hello, server, alpn, tickets, until)` runs the
 TLS 1.3 server handshake (TLS-9) using `tickets` for stateless session
 resumption with early data disabled, falling back to a full handshake with no
-tickets issued when `tickets` is empty. `version(server)` returns the certificate set's monotonic
+tickets issued when `tickets` is empty. `accept` passes the keys of
+`with_tickets`. `version(server)` returns the certificate set's monotonic
 revision (incremented on every `install` and `remove`), and `serving_identities(server)`
 snapshots the installed certificates with each key confined to `tls_serve` for
 transports such as QUIC / HTTP/3 that select SNI identities dynamically.
