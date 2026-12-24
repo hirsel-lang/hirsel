@@ -1582,70 +1582,108 @@ fn http_direct_answers(tasks: Tasks) waits {
     ))
 }
 
+// What a law holds of one connection: `go` lets a running `/go` end, and `ran` tells the path
+// of each request as its handler starts, until the connection drops its state.
+type TurnLine: send {
+    go: Sender[()],
+    ran: Receiver[Bytes]
+}
+
 type TurnState: send {
-    go: Receiver[()]
+    go: Receiver[()],
+    ran: Sender[Bytes]
 }
 
 type TurnServer: send {
     listener: Listener,
     clock: Clock,
     tasks: Tasks,
-    opened: Sender[Sender[()]]
+    errors: Stderr,
+    config: std.http.Config,
+    opened: Sender[TurnLine],
+    stop: Option[Receiver[u64]]
 }
 
-// `/go` answers with its path only if it is told to while it runs.
+// `/go` and `/go/error` run until they are told to end.
 fn turn_verdict(
     req: std.http.Request,
     _scratch: Region,
     state: TurnState,
 ) -> Result[std.http.Response, std.http.HandlerError] {
     let path = std.http.path(req)
-    if path == b"/go" {
-        let mut polls = 0u64
+    // try_send-drop-ok: a law sends fewer requests than the channel holds
+    let _ = channel.try_send(state.ran, std.http.copy_bytes(path))
+    if path != b"/ok" {
         loop {
             if let Ok(()) = channel.try_receive(state.go) {
                 break
             }
-            if polls == 200000 {
-                return std.http.response(500, list.new(), true)
-            }
-            polls += 1
         }
+    }
+    if path == b"/go/error" {
+        return Error(StatusInvalid)
     }
     std.http.response(200, std.http.copy_bytes(path), false)
 }
 
 fn serve_turns(take job: TurnServer) waits {
-    let TurnServer(listener: take listener, clock, tasks, opened: take opened) = take job
+    let TurnServer(
+        listener: take listener,
+        clock,
+        tasks,
+        errors,
+        config: take config,
+        opened: take opened,
+        stop: take stop,
+    ) = take job
     let mut listeners: List[Listener] = list.with_capacity(1)
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[TurnState] = std.router.builder()
-    result.unwrap(std.router.add(mut routes, "GET", "/ok", std.router.direct(turn_verdict, 1000)))
-    result
-        .unwrap(std.router.add(
-        mut routes,
-        "GET",
-        "/go",
-        std.router.direct(turn_verdict, 100000000),
-    ))
+    for (path, steps) in [("/ok", 1000u64), ("/go", 1000000000u64), ("/go/error", 1000000000u64)] {
+        result
+            .unwrap(std.router.add(mut routes, "GET", path, std.router.direct(turn_verdict, steps)))
+    }
     let make: scoped[view] fn() -> TurnState = fn() -> TurnState {
-        let (take tell, take go): (Sender[()], Receiver[()]) = channel.new(1)
+        let (take go, take told): (Sender[()], Receiver[()]) = channel.new(1)
+        let (take tell, take ran): (Sender[Bytes], Receiver[Bytes]) = channel.new(8)
         // try_send-drop-ok: the law opens fewer connections than the channel holds
-        let _ = channel.try_send(opened, take tell)
-        TurnState(go: take go)
+        let _ = channel.try_send(opened, TurnLine(go: take go, ran: take ran))
+        TurnState(go: take told, ran: take tell)
     }
     result
         .unwrap(std.http.serve_with_factory(
         take listeners,
         clock,
         tasks,
-        discard_diagnostics(),
-        request_config(),
+        errors,
+        take config,
         result.unwrap(std.router.build(take routes)),
         4096,
         make,
-        None,
+        take stop,
     ))
+}
+
+fn start_turns(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    errors: Stderr,
+    take config: std.http.Config,
+    take stop: Option[Receiver[u64]],
+) -> (Task[()], Addr, Receiver[TurnLine]) waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (take opened, take lines): (Sender[TurnLine], Receiver[TurnLine]) = channel.new(4)
+    let job = TurnServer(
+        listener: take listener,
+        clock: c,
+        tasks,
+        errors,
+        config: take config,
+        opened: take opened,
+        stop: take stop,
+    )
+    (task.spawn(tasks, bytes 524288, take job, serve_turns), addr, take lines)
 }
 
 // HTTP-9/CONC-10. While a direct handler runs for many turns, the reply before it goes out and
@@ -1655,18 +1693,11 @@ fn http_direct_turns(tasks: Tasks) waits {
     assert(coalesced_wire(
         tasks,
         fn(n: Net, c: Clock, group: Tasks) -> bool waits {
-            let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
             let (
-                take opened,
-                take tells,
-            ): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(4)
-            let job = TurnServer(
-                listener: take listener,
-                clock: c,
-                tasks: group,
-                opened: take opened,
-            )
-            let _server = task.spawn(group, bytes 524288, take job, serve_turns)
+                _server,
+                addr,
+                take lines,
+            ) = start_turns(n, c, group, discard_diagnostics(), request_config(), None)
             let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 1000))
             let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, until)))
             let mut input = take r
@@ -1694,12 +1725,162 @@ fn http_direct_turns(tasks: Tasks) waits {
                 b"",
             )
             assert(std.list.ends_with(neighbour, b"\r\n\r\n/ok"))
-            let tell = result.unwrap(channel.receive(tells))
-            result.unwrap(channel.send(tell, ()))
+            let line = result.unwrap(channel.receive(lines))
+            result.unwrap(channel.send(line.go, ()))
             while result.unwrap(host.recv_bounded(mut input, mut received, 1024, until)) != 0 {}
             std.list.ends_with(received, b"\r\n\r\n/go")
         },
     ))
+}
+
+type TurnEnd: send {
+    statuses: String,
+    wire: Bytes,
+    log: String
+}
+
+// Pipelines `/ok`, `path` and `/ok`. `path` ends 50 ms after its head if `late`, at once
+// otherwise. That is its own deadline, or with `stopping` the D of a stop that arrives while it
+// runs. Checks that the third request is never handled, and that the connection drops its state.
+fn end_turns(tasks: Tasks, path: Bytes, stopping: bool, late: bool, notes: u64) -> TurnEnd waits {
+    let (c, take clock_hand) = provide.clock(0, 0)
+    let mut hand = take clock_hand
+    let (n, take port) = provide.net(bytes 65536)
+    let provider = task.spawn(
+        tasks,
+        bytes 4194304,
+        take port,
+        c,
+        tasks,
+        n,
+        128,
+        serve_coalesced_net,
+    )
+    let (errors, take capture) = provide.stderr(bytes 4096, None)
+    let collector = task.spawn(tasks, bytes 16384, take capture, notes, collect_lines)
+    let mut config = request_config()
+    config.handler_ms = if stopping {
+        1000
+    } else {
+        50
+    }
+    let (take halt, take incoming): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let stop: Option[Receiver[u64]] = if stopping {
+        Some(take incoming)
+    } else {
+        None
+    }
+    let (take server, addr, take lines) = start_turns(n, c, tasks, errors, take config, take stop)
+    let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut input = take r
+    let mut output = take w
+    let ok = b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\n"
+    let mut batch: Bytes = list.new()
+    list.append(mut batch, ok)
+    list.append(mut batch, b"GET ")
+    list.append(mut batch, path)
+    list.append(mut batch, b" HTTP/1.1\r\nHost: a\r\n\r\n")
+    list.append(mut batch, ok)
+    result.unwrap(std.net.send_all(mut output, batch, b"", Never))
+    let line = result.unwrap(channel.receive(lines))
+    assert(result.unwrap(channel.receive(line.ran)) == b"/ok")
+    assert(result.unwrap(channel.receive(line.ran)) == path)
+    let (take nr, take nw) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut near_input = take nr
+    let mut near_output = take nw
+    let mut near: Bytes = list.with_capacity(1024)
+    result.unwrap(std.net.send_all(mut near_output, ok, b"", Never))
+    while !std.list.ends_with(near, b"\r\n\r\n/ok") {
+        assert(result.unwrap(host.recv_bounded(mut near_input, mut near, 512, Never)) != 0)
+    }
+    if stopping {
+        result.unwrap(channel.send(halt, 50000000))
+        assert(result.unwrap(host.recv_bounded(mut near_input, mut near, 512, Never)) == 0)
+    }
+    if late {
+        clock.advance_to(mut hand, 50000000)
+    }
+    if !stopping {
+        list.clear(mut near)
+        result.unwrap(std.net.send_all(mut near_output, ok, b"", Never))
+        while !std.list.ends_with(near, b"\r\n\r\n/ok") {
+            assert(result.unwrap(host.recv_bounded(mut near_input, mut near, 512, Never)) != 0)
+        }
+    }
+    result.unwrap(channel.send(line.go, ()))
+    let mut wire: Bytes = list.with_capacity(2048)
+    while result.unwrap(host.recv_bounded(mut input, mut wire, 1024, Never)) != 0 {}
+    let _ = take input
+    let _ = take output
+    if let Ok(_) = channel.receive(line.ran) {
+        fail("a request after the last reply was handled")
+    }
+    let log = result.unwrap(task.join(take collector))
+    if stopping {
+        result.unwrap(task.join(take server))
+    } else {
+        let _ = std.task.cancel_join(take server)
+    }
+    let _ = std.task.cancel_join(take provider)
+    let mut statuses = string.new()
+    let mark = b"HTTP/1.1 "
+    for at in 0 .. list.len(wire) {
+        if std.list.starts_with(list.slice(wire, at, list.len(wire)), mark) {
+            string.push(
+                mut statuses,
+                result
+                    .unwrap(string
+                    .from_utf8(std.http.copy_bytes(list.slice(wire, at + 9, at + 13)))),
+            )
+        }
+    }
+    TurnEnd(statuses: take statuses, wire: take wire, log: take log)
+}
+
+// HTTP-5. Whatever a direct handler makes after its deadline, its client gets the 503.
+@test
+fn http_direct_deadline(tasks: Tasks) waits {
+    for (
+        path,
+        noted,
+    ) in [
+        ("/go", "GET /go knob=handler_ms limit=50 amount=#\n"),
+        ("/go/error", "GET /go/error knob=handler_ms limit=50 amount=#\n"),
+    ] {
+        let end = end_turns(tasks, string.as_bytes(path), false, true, 1)
+        if end.statuses != "200 503 "
+            || !std.list.ends_with(end.wire, string.as_bytes(EMPTY_503))
+            || !diagnostic_matches(end.log, noted) {
+            fail("\(path): \(end.statuses): \(end.log)")
+        }
+    }
+}
+
+// HTTP-1/HTTP-5. A direct handler that ends before D is answered, and the connection closes. One
+// that ends after it gets no reply, because D also ends every write.
+@test
+fn http_direct_stop(tasks: Tasks) waits {
+    for (
+        path,
+        late,
+        statuses,
+        noted,
+    ) in [
+        ("/go", false, "200 200 ", ""),
+        ("/go/error", false, "200 500 ", "GET /go/error StatusInvalid\n"),
+        ("/go", true, "200 ", ""),
+        ("/go/error", true, "200 ", ""),
+    ] {
+        let notes: u64 = if noted == "" {
+            0
+        } else {
+            1
+        }
+        let end = end_turns(tasks, string.as_bytes(path), true, late, notes)
+        if end.statuses != statuses || !diagnostic_matches(end.log, noted) {
+            fail("\(path) late=\(late): \(end.statuses): \(end.log)")
+        }
+    }
 }
 
 fn discard_diagnostics() -> Stderr {

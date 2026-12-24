@@ -282,8 +282,13 @@ A route from `router.direct(handler, steps)` has no child. Its handler cannot wa
 responder and returns `Result[Response, HandlerError]`. It runs in the connection's task under
 `isolate`, the remaining `handler_bytes` and a bound of `steps`, and sees a request body only
 through `http.inline_body`. A trap, a refusal and a returned error give the reply and the
-diagnostic that they give from a child. Nothing interrupts the handler, so its deadline and the
-stop deadline are checked when it returns. A reply with a body writer becomes a 500.
+diagnostic that they give from a child. A reply with a body writer becomes a 500.
+
+`steps` bounds the direct handler's work, not its time. Nothing interrupts the handler: past its
+deadline or `D` it runs on, giving way to other tasks at every turn (MEM-30). HTTP-5's deadlines
+are checked when it returns, before its result is looked at. An expired handler deadline gives
+503 for a reply, a returned error and a trap alike. After `D` the connection closes without a
+reply, and `serve` returns only once the handler has.
 
 
 ### HTTP-3: Head parsing, once and resumable
