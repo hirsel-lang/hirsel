@@ -560,6 +560,14 @@ new declaration. A duplicate with the same action resumes the existing row.
 After retirement or restart a missing ID conveys no authority to execute.
 Acknowledgements are scoped to role, caller, principal and attempt.
 
+Every request to a worker names the coordinator's epoch. A worker remembers the newest it
+has heard and refuses offers and probes that name an older one. Its answer to a probe counts
+the attempts of older epochs that still hold its room, including any whose drain is
+unproven. Only an offer creates an attempt, so that count cannot grow. The coordinator's
+load is its own unfinished attempts plus these counts, and is unknown until every configured
+worker has answered. A silent worker is never counted as empty. A worker drops a drained
+result of an older epoch, since no coordinator can collect it.
+
 - Each logical attempt is bound to `(caller, principal, non-reusable session, sequence, request
   digest)` and, when dispatched to a worker, to the target worker's live `(host, run)`
   (COMP-6).

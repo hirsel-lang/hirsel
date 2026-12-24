@@ -7,7 +7,7 @@ type Sample: send {
 }
 
 type Cmd: send =
-    Seek(remote.client.Descriptor, Sender[compute.service.Message])
+    Seek(u64, remote.client.Descriptor, Sender[compute.service.Message])
     | Leased(String, bool)
     | Reserve(remote.client.Descriptor, compute.service.Credit, Sender[compute.service.Message])
     | Return(compute.service.Credit)
@@ -15,7 +15,7 @@ type Cmd: send =
     | Ended(String, Evidence)
     | Inspect(Sender[Known])
     | ResultOf(remote.link.Upload, bool, Sender[compute.session.Event])
-    | Advertise(Sender[Option[remote.link.Advertisement]])
+    | Advertise(u64, Sender[Option[remote.link.Advertisement]])
 
 // What this process has itself executed and verified under one activation.
 type Known: send {
@@ -51,6 +51,7 @@ type Setup: send {
 }
 
 type Held {
+    epoch: u64,
     lease: compute.service.Lease,
     d: remote.client.Descriptor,
     principal: u64,
@@ -63,6 +64,7 @@ type Held {
 }
 
 type Receipt {
+    epoch: u64,
     action: String,
     seq: u64,
     bytes: u64,
@@ -71,6 +73,8 @@ type Receipt {
 }
 
 type Owner {
+    // The newest coordinator epoch heard from.
+    epoch: u64,
     receipts: Map[String, Receipt],
     state: Option[compute.service.Worker],
     budget: compute.service.Budget,
@@ -189,6 +193,7 @@ fn open(
         VALID_NS,
     )?
     Some(Owner(
+        epoch: 0,
         receipts: map.new(),
         state: Some(take state),
         budget: take budget,
@@ -197,6 +202,40 @@ fn open(
         held: map.new(),
         known: unproven(None),
     ))
+}
+
+// False for a coordinator that a later one has replaced. Only an offer creates an
+// attempt, so refusing its offers makes the count of older attempts final.
+fn hears(mut o: Owner, ready: remote.link.Ready, epoch: u64) -> bool {
+    if epoch > o.epoch {
+        o.epoch = epoch
+        forget(mut o, ready)
+    }
+    epoch == o.epoch
+}
+
+fn older(o: Owner) -> u64 {
+    let mut count = 0u64
+    for (_, held) in o.held {
+        if held.epoch < o.epoch {
+            count += 1
+        }
+    }
+    count
+}
+
+// A coordinator knows only its own attempts, so nobody can collect an older result.
+fn forget(mut o: Owner, ready: remote.link.Ready) {
+    let mut lost: List[String] = []
+    for (id, receipt) in o.receipts {
+        if receipt.epoch < o.epoch && !map.contains(o.held, id) {
+            list.push(mut lost, clone(id))
+        }
+    }
+    for id in lost {
+        let _ = map.remove(mut o.receipts, id)
+    }
+    advance_floor(mut o, ready, 1)
 }
 
 // The kernel state is absent only while one of its own steps runs.
@@ -259,6 +298,7 @@ fn refresh(mut o: Owner, s: Setup) -> Option[remote.link.Advertisement] waits {
         pressed: seen.pressed,
         funded: s.pool,
         available,
+        older: older(o),
     ))
 }
 
@@ -372,6 +412,7 @@ fn seek(
         mut o.held,
         clone(d.attempt),
         Held(
+            epoch: o.epoch,
             lease: take lease,
             d: clone(d),
             principal,
@@ -529,6 +570,7 @@ fn start(
                         mut o.receipts,
                         clone(up.attempt),
                         Receipt(
+                            epoch: held.epoch,
                             action: clone(up.action),
                             seq: held.seq,
                             bytes: receipt_bytes(held.d),
@@ -608,7 +650,6 @@ fn ended(
     let Held(
         lease: take lease,
         d: take d,
-        principal,
         checkout,
         under: take began,
         handle: take handle,
@@ -619,7 +660,7 @@ fn ended(
         Some(spent) => advance(mut o, Retire(spent)),
         None => advance(mut o, Withdraw(compute.service.offered(lease).credit)),
     }
-    advance_floor(mut o, ready, principal)
+    forget(mut o, ready)
     if !proof.ok {
         return
     }
@@ -674,7 +715,11 @@ fn own(take s: Setup) -> Result[(), String] waits {
     let mut o = take opened
     while let Ok(take command) = channel.receive(s.commands) {
         match take command {
-            Seek(take d, take reply) => {
+            Seek(epoch, take d, take reply) => {
+                if !hears(mut o, s.ready, epoch) {
+                    let _ = channel.send(reply, Refusal(Denied))
+                    continue
+                }
                 if let Error((why, take waiting)) = seek(mut o, s, d, take reply) {
                     let _ = channel.send(waiting, Refusal(why))
                 }
@@ -691,8 +736,13 @@ fn own(take s: Setup) -> Result[(), String] waits {
                 take reply,
             ) => start(mut o, s.feed, s.ready, up, take source, take reply),
             Ended(id, take proof) => ended(mut o, s.feed, s.ready, id, take proof),
-            Advertise(reply) => {
-                let _ = channel.send(reply, refresh(mut o, s))
+            Advertise(epoch, reply) => {
+                let ad = if hears(mut o, s.ready, epoch) {
+                    refresh(mut o, s)
+                } else {
+                    None
+                }
+                let _ = channel.send(reply, take ad)
             },
             ResultOf(up, ack, reply) => {
                 let _ = channel.send(reply, result_of(mut o, s, up, ack))

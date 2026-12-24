@@ -60,6 +60,10 @@ out and a job runs under any epoch. The client reports `worker cannot start the 
 its rollout selection`, exit 75. Nothing has run. The caller runs the command again, which
 declares a new attempt under the current selection.
 
+Each offer and probe names the coordinator's attempt epoch. The worker refuses one older than
+the newest it has heard and tells the newer coordinator how many older attempts still hold
+room. See the coordinator's [observations](../hirsel-compute-coordinator/README.md#observations).
+
 A test job gets `/tests/N` directories of 128 MiB and 8192 inodes from its own memory.
 Scratch, the output limit and 448 MiB for the compiler that runs the tests come off first.
 Each directory then takes 128 MiB and 16 MiB for its test's processes, up to 256 directories.

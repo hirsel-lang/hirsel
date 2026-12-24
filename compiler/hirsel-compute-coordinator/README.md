@@ -67,24 +67,31 @@ It is bound to the selection in `rollout/active.json`, read before and after the
 | Field | Source |
 | --- | --- |
 | `workers` | Each worker's answer to a pin probe. `run` is the worker's incarnation, not its process. |
-| `running` | Attempts not finished, including `Reserved` and unresolved ones. |
+| `running` | Attempts not finished, including `Reserved` and unresolved ones, plus those of earlier coordinator processes that a worker still holds. |
 | `waiting` | Attempts not yet assigned. |
 | `crossed` | Real declarations refused because the bearer had the other role, both ways within 15 seconds. |
 | `depot_unauthorized`, `depot_missing`, `depot_sha256` | Always `null`. The coordinator has no Depot access. |
 | `holder` | One `{worker, state}` per entry of `workers`, in the same order. `state` is what that machine's broker read: `cordon`, `exclusive` or empty for free. Running jobs count as free. A client's record is always `null` here. |
 
-A `null` field was not observed and never means zero. `running` is `null` for the first
-35 minutes after a restart, because earlier attempts may still be on a worker. `transport`
-is `simulated` when the coordinator or any worker has a loopback address.
+A `null` field was not observed and never means zero. `transport` is `simulated` when the coordinator or any worker has a loopback address.
 
 A round writes nothing if a worker is silent, on another generation or cannot read who holds
 its machine, or if the selection changes, is fenced or names another policy or generation. The last record then
 goes stale. The reason goes to stderr once.
 
+So `running` is known from the first round every worker answers, also after a restart or a
+crash. Every request to a worker names the coordinator's attempt epoch, and the answer to the
+probe counts the attempts of earlier epochs that still hold room there: waiting for source,
+running, or ended without proof that they drained. A worker that has heard a newer epoch
+refuses offers and probes from an older one, so an offer sent just before a stop cannot add
+to a count already given. Results of an earlier epoch are dropped once their job has drained,
+because no coordinator can collect them.
+
 ## Attempts
 
 Run one coordinator per identity directory. Before accepting requests it
-advances and syncs `attempt-epoch` there. An authenticated client obtains
+advances and syncs `attempt-epoch` there. If that file is lost, the epoch starts again at 1
+and the workers refuse the coordinator until they are restarted. An authenticated client obtains
 an attempt ID for its role with `POST /v1/compute/attempt` and a 16-byte nonce.
 The issue expires if unused. The caller cannot declare a retired ID again.
 

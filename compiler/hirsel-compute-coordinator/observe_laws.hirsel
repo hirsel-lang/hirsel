@@ -14,7 +14,7 @@ fn an_observed_load_counts_every_attempt_that_has_not_ended(c: Clock) -> Result[
         let Queued = enqueue(mut o, Test, d) else {
             fail("intake")
         }
-        assert(load(o).running == Some(0) && load(o).waiting == 1)
+        assert(load(o).running == 0 && load(o).waiting == 1)
         let credit = compute.protocol.Credit(
             host: 1u64,
             run: 7u64,
@@ -27,14 +27,10 @@ fn an_observed_load_counts_every_attempt_that_has_not_ended(c: Clock) -> Result[
             fail("assignment")
         }
         // Reserved: no longer waiting, not yet on a worker.
-        assert(load(o).running == Some(1) && load(o).waiting == 0)
+        assert(load(o).running == 1 && load(o).waiting == 0)
         end(mut o, d.attempt, phase)
-        assert(load(o).running == Some(left))
+        assert(load(o).running == left)
     }
-
-    // A restarted process cannot see what its predecessor left on the workers.
-    o.epoch = 2
-    assert(load(o).running == None && load(o).waiting == 0)
 
     let (test, _) = fixture(mut o, a, 5)
     // Denied for another reason says nothing about roles.
@@ -62,8 +58,9 @@ type Post {
     up: Sender[Cmd],
 }
 
-// The worker's run and what its broker read, or None if it could not.
-type Reply: key = Answers(String, Option[String]) | Silent | Elsewhere
+// The worker's run and what its broker read, or None if it could not. `Keeps` is a
+// free worker that still holds that many attempts of an earlier epoch.
+type Reply: key = Answers(String, Option[String]) | Keeps(u64) | Silent | Elsewhere
 
 fn write_text(d: Dir, name: String, text: String) waits {
     result.unwrap(std.file.replace(d, name, string.as_bytes(text)))
@@ -134,6 +131,7 @@ fn observed(
                     limit: 1048576,
                     deadline: int.U64_MAX,
                 ),
+                epoch: 2,
             ),
         )
     }
@@ -162,10 +160,11 @@ fn observed(
         if i + 1 == list.len(replies) {
             change()
         }
-        let (run, holder, serves) = match view replies[i] {
+        let (run, holder, serves, older) = match view replies[i] {
             Silent => continue,
-            Answers(run, holder) => (clone(run), clone(holder), clone(generation)),
-            Elsewhere => ("7", Some(""), std.sha256.hex(b"next")),
+            Answers(run, holder) => (clone(run), clone(holder), clone(generation), 0u64),
+            Keeps(count) => ("7", Some(""), clone(generation), count),
+            Elsewhere => ("7", Some(""), std.sha256.hex(b"next"), 0u64),
         }
         let _ = remote.wire.serve_one(
             take socket,
@@ -176,7 +175,10 @@ fn observed(
             scoped fn(_req: remote.wire.Request, _n: u64) -> Result[(), u16] {
                 Ok(())
             },
-            scoped fn(_req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+            scoped fn(req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+                if remote.link.epoch(req) != Some(2) {
+                    return Error(503)
+                }
                 let codec: std.codec.Codec[remote.link.Advertisement] = std.codec.of()
                 let name = "node-\(i)"
                 remote.link.framed(
@@ -199,6 +201,7 @@ fn observed(
                         pressed: false,
                         funded: fleet_resources.vector.zero(),
                         available: fleet_resources.vector.zero(),
+                        older,
                     ),
                 )
             },
@@ -239,7 +242,7 @@ fn a_coordinator_reports_every_worker_or_nothing(
         clock,
         take commands,
         take no_attempts,
-        1u64,
+        2u64,
         own,
     )
     let p = Post(
@@ -255,6 +258,7 @@ fn a_coordinator_reports_every_worker_or_nothing(
     let still = scoped fn() waits {}
     let first = observed(p, [Answers("41", Some("")), Answers("42", Some(""))], 0, still)??
     assert(first.transport == "simulated" && first.role == "coordinator-dev" && first.epoch == 4)
+    // The second epoch: one round after a restart is enough.
     assert(first.running == Some(0) && first.waiting == Some(0))
     assert(holders(first) == [("node-0", ""), ("node-1", "")])
     // No bearer has crossed roles yet, and the Depot is out of reach.
@@ -274,6 +278,8 @@ fn a_coordinator_reports_every_worker_or_nothing(
         let seen = observed(p, replies, 0, still)??
         assert(holders(seen) == [("node-0", clone(one)), ("node-1", clone(two))])
     }
+    assert(observed(p, [Keeps(1), Keeps(2)], 0, still)??.running == Some(3))
+    assert(observed(p, [Answers("41", Some("")), Keeps(1)], 0, still)??.running == Some(1))
     let committed = record(d)
     let unread = observed(p, [Answers("41", Some("")), Answers("42", None)], 0, still)?
     let Error("worker node-1 cannot read who holds its machine") = unread else {
@@ -286,6 +292,7 @@ fn a_coordinator_reports_every_worker_or_nothing(
         assert(result.is_err(observed(p, [Answers("41", Some("")), clone(refused)], 0, still)?))
         assert(record(d) == committed)
     }
+    assert(result.is_err(observed(p, [Keeps(1), Silent], 0, still)?) && record(d) == committed)
     let switched = observed(
         p,
         [Answers("41", Some("")), Answers("42", Some(""))],
