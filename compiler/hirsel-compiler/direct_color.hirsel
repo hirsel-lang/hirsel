@@ -11,7 +11,8 @@ type Crowd {
     // The names left that could take a register of each, and what a register saves it.
     degree: List[u64],
     gain: List[u64],
-    left: List[bool]
+    left: List[u64],
+    common: u64
 }
 
 fn crowd(clash: Clash, limits: Limits, regs: List[u8], order: List[u64], names: u64) -> Crowd {
@@ -21,18 +22,18 @@ fn crowd(clash: Clash, limits: Limits, regs: List[u8], order: List[u64], names: 
         degree: ir.empty_list(),
         gain: ir.empty_list(),
         left: ir.empty_list(),
+        common: NEVER,
     )
     ir.fill(mut out.may, names, 0)
     ir.fill(mut out.room, names, 0)
     ir.fill(mut out.degree, names, 0)
     ir.fill(mut out.gain, names, 0)
-    ir.fill(mut out.left, names, false)
+    ir.fill(mut out.left, clash.words, 0)
     // Arm keeps nine registers across calls, enough that a name counts all it may take.
     let arm = is_arm(limits.convention)
     let price = save_price(limits, 0)
     for key in order {
         let x = key & (MAX_NAMES - 1)
-        out.left[x] = true
         out.gain[x] = worth_of(limits, x)
         if clash.spill[x] {
             continue
@@ -42,23 +43,34 @@ fn crowd(clash: Clash, limits: Limits, regs: List[u8], order: List[u64], names: 
                 out.may[x] = out.may[x] | (1u64 << int.widen::[u8, u64](r))
             }
         }
-        out.room[x] = int.widen(int.count_ones(out.may[x]))
+        if out.may[x] != 0 {
+            add_name(mut out.left, x)
+            out.common = out.common & out.may[x]
+            out.room[x] = int.widen(int.count_ones(out.may[x]))
+        }
     }
     for key in order {
         let x = key & (MAX_NAMES - 1)
         if out.may[x] == 0 {
             continue
         }
+        let row = x * clash.words
+        let mut degree = 0u64
         for w in 0u64 .. clash.words {
-            let mut bits = clash.rows[x * clash.words + w]
+            let mut bits = clash.rows[row + w] & out.left[w]
+            if out.common != 0 {
+                degree += int.widen(int.count_ones(bits))
+                continue
+            }
             while bits != 0 {
-                let y = w * 64 + int.widen(int.trailing_zeros(bits))
+                let y = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
                 bits = bits & (bits - 1)
                 if out.may[y] & out.may[x] != 0 {
-                    out.degree[x] += 1
+                    degree += 1
                 }
             }
         }
+        out.degree[x] = degree
     }
     out
 }
@@ -71,10 +83,13 @@ fn by_room(clash: Clash, limits: Limits, regs: List[u8], names: u64, mut order: 
     }
     let mut c = crowd(clash, limits, regs, order, names)
     let mut free: List[u64] = ir.empty_list()
+    let mut zero: List[u64] = ir.empty_list()
     for key in order {
         let x = key & (MAX_NAMES - 1)
         if c.degree[x] < c.room[x] || c.room[x] == 0 {
             ir.push(mut free, x)
+        } else if c.gain[x] <= c.degree[x] {
+            ir.push(mut zero, x)
         }
     }
     let mut crowded = ir.dup(order)
@@ -82,24 +97,29 @@ fn by_room(clash: Clash, limits: Limits, regs: List[u8], names: u64, mut order: 
     while at > 0 {
         let x = if let Some(x) = ir.pop(mut free) {
             x
+        } else if let Some(y) = ir.pop(mut zero) {
+            if c.may[y] == 0 || c.gain[y] > c.degree[y] {
+                continue
+            }
+            y
         } else {
             least(c, mut crowded)
         }
-        if !c.left[x] {
-            continue
-        }
-        c.left[x] = false
         at -= 1
         order[at] = x
         if c.may[x] == 0 {
             continue
         }
+        drop_name(mut c.left, x)
+        let may = c.may[x]
+        c.may[x] = 0
+        let row = x * clash.words
         for w in 0u64 .. clash.words {
-            let mut bits = clash.rows[x * clash.words + w]
+            let mut bits = clash.rows[row + w] & c.left[w]
             while bits != 0 {
-                let y = w * 64 + int.widen(int.trailing_zeros(bits))
+                let y = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
                 bits = bits & (bits - 1)
-                if c.left[y] && c.may[y] & c.may[x] != 0 {
+                if c.common != 0 || c.may[y] & may != 0 {
                     c.degree[y] -= 1
                     if c.degree[y] + 1 == c.room[y] {
                         ir.push(mut free, y)
@@ -118,7 +138,7 @@ fn least(c: Crowd, mut crowded: List[u64]) -> u64 {
     let mut low = NEVER
     for i in 0u64 .. list.len(crowded) {
         let x = crowded[i] & (MAX_NAMES - 1)
-        if !c.left[x] {
+        if c.may[x] == 0 {
             continue
         }
         crowded[kept] = x
@@ -155,11 +175,10 @@ fn color(
 ) -> Colors {
     let names = list.len(fixed)
     let mut locs = clone(fixed)
-    let mut done: List[bool] = ir.empty_list()
-    ir.fill(mut done, names, true)
-    for key in order {
-        done[key & (MAX_NAMES - 1)] = false
-    }
+    let mut placed: List[u64] = ir.empty_list()
+    ir.fill(mut placed, clash.words, NEVER)
+    let mut waiting: List[u64] = ir.empty_list()
+    ir.fill(mut waiting, clash.words, 0)
     let mut spill_slot: List[u64] = ir.empty_list()
     ir.fill(mut spill_slot, names, NO_SPILL)
     let mut seen_slot: List[u64] = ir.empty_list()
@@ -185,7 +204,16 @@ fn color(
     let mut wish: List[u8] = ir.empty_list()
     ir.fill(mut wish, names, 0)
     let mut wished: List[u64] = ir.empty_list()
-    ir.fill(mut wished, names, 0)
+    ir.fill(mut wished, names, NEVER)
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        drop_name(mut placed, x)
+        wished[x] = 0
+        if limits.numbered && limits.arg[x] < machine.ARGS {
+            add_name(mut waiting, x)
+            wish[x] = machine.arg_reg(limits.arg[x])
+        }
+    }
     for key in order {
         let x = key & (MAX_NAMES - 1)
         let stamp = x + 1
@@ -194,24 +222,23 @@ fn color(
         let mut coveted: Inline[u64, 4] = [0; 4]
         let mut rcx_cross = false
         let mut r11_shift = false
+        let row = x * clash.words
         for w in 0u64 .. clash.words {
-            let mut bits = clash.rows[x * clash.words + w]
+            let neighbours = clash.rows[row + w]
+            if neighbours == 0 {
+                continue
+            }
+            let mut wants = neighbours & waiting[w]
+            while wants != 0 {
+                let y = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(wants))
+                wants = wants & (wants - 1)
+                let k: u64 = int.widen(wish[y])
+                coveted[k / 64] = coveted[k / 64] | (1u64 << ir.narrow(k % 64))
+            }
+            let mut bits = neighbours & placed[w]
             while bits != 0 {
-                let bit: u64 = int.widen(int.trailing_zeros(bits))
-                let y = w * 64 + bit
+                let y = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
                 bits = bits & (bits - 1)
-                if !done[y] {
-                    if wished[y] != 0 {
-                        let k: u64 = int.widen(wish[y])
-                        coveted[k / 64] = coveted[k / 64] | (1u64 << ir.narrow(k % 64))
-                    } else if limits.numbered && limits.arg[y] < machine.ARGS {
-                        // The value compared lives through a chain of blocks, and would
-                        // otherwise move the arguments out of the registers they come in.
-                        let k: u64 = int.widen(machine.arg_reg(limits.arg[y]))
-                        coveted[k / 64] = coveted[k / 64] | (1u64 << ir.narrow(k % 64))
-                    }
-                    continue
-                }
                 if let machine.Reg(r) = locs[y] {
                     let k: u64 = int.widen(r)
                     taken[k / 64] = taken[k / 64] | (1u64 << ir.narrow(k % 64))
@@ -223,8 +250,7 @@ fn color(
                     if r == machine.R11 && !list.is_empty(limits.shift_r11) && limits.shift_r11[y] {
                         r11_shift = true
                     }
-                }
-                if spill_slot[y] != NO_SPILL {
+                } else if spill_slot[y] != NO_SPILL {
                     seen_slot[spill_slot[y]] = stamp
                 }
             }
@@ -283,7 +309,9 @@ fn color(
                 }
             }
         }
-        done[x] = true
+        wished[x] = NEVER
+        drop_name(mut waiting, x)
+        add_name(mut placed, x)
         // Another register as cheap leaves a neighbour the one that saves it a move.
         if let (Some(c), Some(r)) = (chosen, spare) {
             if !shuns(limits, x, c, price)
@@ -295,7 +323,8 @@ fn color(
             if !list.is_empty(hints.first) {
                 for i in hints.first[x] .. hints.first[x + 1] {
                     let y = hints.names[i]
-                    if !done[y] && hints.often[i] > wished[y] {
+                    if hints.often[i] > wished[y] {
+                        add_name(mut waiting, y)
                         wish[y] = r
                         wished[y] = hints.often[i]
                     }
