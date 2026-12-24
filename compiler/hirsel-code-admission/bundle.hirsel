@@ -84,15 +84,6 @@ fn framing() -> AdmissionError {
     Malformed("closure bundle framing")
 }
 
-fn key_in(raw: Bytes, mut at: u64, head: bool) -> Result[Key, AdmissionError] {
-    let kind = byte(raw, mut at) ?=> |_| framing()
-    if kind > 5 || (head && kind != 3) {
-        return Error(Unsupported("closure bundle framing"))
-    }
-    let hash = digest(raw, mut at) ?=> |_| framing()
-    Ok(Key(kind: kind, digest: hash))
-}
-
 fn compare_key(a: Key, b: Key) -> Order {
     if a.kind != b.kind {
         return order.compare(a.kind, b.kind)
@@ -100,23 +91,36 @@ fn compare_key(a: Key, b: Key) -> Order {
     hash_order(a.digest, b.digest)
 }
 
+// The kind of a refused envelope. Its text names no position.
+fn unframed(why: source.bundle.Refusal, d: Debit) -> AdmissionError {
+    match why.cause {
+        Unsupported => Unsupported("closure bundle framing"),
+        WrongRoot(expected: _, computed: _) => Hash(digest_key(d.root)),
+        Missing(_) => Missing(digest_key(d.root)),
+        OverLimit => oversized(),
+        _ => framing(),
+    }
+}
+
+fn oversized() -> AdmissionError {
+    Limit(which: ObjectBytes, recipe: None, kind: None, hash: None, used: None, cap: None)
+}
+
 fn read_rows(
     raw: Bytes,
     cap: u64,
     mut d: Debit,
 ) -> Result[(List[MemberRange], u64), AdmissionError] {
-    if list.len(raw) < 8 {
-        return Error(framing())
-    }
-    let mut at = 8u64
-    if list.slice(raw, 0, 8) != b"HIRSCLOS" || (byte(raw, mut at) ?=> |_| framing()) != 1 {
-        return Error(Unsupported("closure bundle framing"))
-    }
-    let root = key_in(raw, mut at, true)?
-    if root.digest != d.root {
-        return Error(Hash(digest_key(d.root)))
-    }
-    let n = number(raw, mut at) ?=> |_| framing()
+    // `raw` is already within `cap`, so only a length that an entry declares can pass it.
+    let mut cursor = source.bundle.open(
+        source.bundle.RECIPE,
+        inline.as_list(d.root),
+        [0, 1, 2, 3, 4, 5],
+        0xffffffffffffffff,
+        raw,
+    )
+        ?=> |why| unframed(why, d)
+    let n = source.bundle.entries(cursor)
     // The initial map is charged before the recipe is authenticated.
     // Four 56-byte (key, slice) rows per entry on all receiver targets.
     if n > (d.limits.decoded_bytes - d.decoded) / 224 {
@@ -133,36 +137,26 @@ fn read_rows(
     d.decoded += n * 224
     let mut rows: List[MemberRange] = list.new()
     let mut head = n
-    for i in 0u64 .. n {
-        let k = key_in(raw, mut at, false)?
-        if i > 0 && compare_key(rows[i - 1].key, k) != Less {
-            return Error(framing())
+    while let Some(entry) = source.bundle.next(mut cursor) ?=> |why| unframed(why, d) {
+        if entry.len > cap - entry.start {
+            return Error(oversized())
         }
-        let len = number(raw, mut at) ?=> |_| framing()
-        if len > cap - at {
-            return Error(Limit(
-                which: ObjectBytes,
-                recipe: None,
-                kind: None,
-                hash: None,
-                used: None,
-                cap: None,
-            ))
-        }
-        if len > list.len(raw) - at {
+        if list.len(entry.payload) < entry.len {
             return Error(Malformed("short closure member"))
         }
-        if k == root {
-            head = i
+        let mut at = 0u64
+        let pin = digest(entry.root, mut at)?
+        if entry.kind == source.bundle.RECIPE && pin == d.root {
+            head = list.len(rows)
         }
-        list.push(mut rows, MemberRange(key: take k, start: at, end: at + len))
-        at += len
-    }
-    if at != list.len(raw) {
-        return Error(framing())
-    }
-    if head == n {
-        return Error(Missing(digest_key(d.root)))
+        list.push(
+            mut rows,
+            MemberRange(
+                key: Key(kind: entry.kind, digest: pin),
+                start: entry.start,
+                end: entry.start + entry.len,
+            ),
+        )
     }
     Ok((take rows, head))
 }
