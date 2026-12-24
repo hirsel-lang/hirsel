@@ -880,13 +880,26 @@ fn deadline_once(rig: Rig, take image: std.sim.fs.Fs) -> Result[(), String] wait
     Ok(())
 }
 
-// Ends the process at the second stop, loses what was not durable under each
-// seed, and returns how many reopens found the frozen call present and absent.
+// A crash that loses everything not durable, except that it keeps the whole
+// of a write still owed its reply when `whole` is set.
+fn owed_write_crash(whole: bool) -> std.sim.world.Plan {
+    let kept = if whole {
+        1u64 << 63
+    } else {
+        0u64
+    }
+    std.sim.world.plan_from(std.sim.world.Script(tail: None, streams: [[0u64, kept]]), 0u64)
+}
+
+// Ends the process at the second stop and reopens what crashes leave. A write
+// held before its issue is never found. One held before its reply is found
+// when the crash keeps it whole and not found when the crash loses it; the
+// seeded crashes also tear it.
 fn deadline_twice(
     rig: Rig,
     take image: std.sim.fs.Fs,
     stage: std.sim.fs.HoldStage,
-) -> Result[(u64, u64), String] waits {
+) -> Result[(), String] waits {
     let write = park_mount(rig, take image)?
     let (take running, take marks) = deadline_started(rig, write, stage, true)
     let seen = acknowledged(marks, "SECOND")?
@@ -894,19 +907,35 @@ fn deadline_twice(
     let mut child = take running
     task.cancel(mut child)
     let _ = task.join(take child)
-    let mut present = 0u64
-    let mut absent = 0u64
+    let issued = match stage {
+        BeforeIssue => false,
+        BeforeReply => true,
+    }
+    for whole in [false, true] {
+        let mut cut = clone(left)
+        let mut plan = owed_write_crash(whole)
+        std.sim.fs.crash(mut cut, mut plan)
+        let found = deadline_reopened(rig, take cut, seen)
+            ?=> |e| "crash keeping the write \(whole): \(e)"
+        if found && !issued {
+            return Error("runner-deadline: a write that was never issued reached disk")
+        }
+        if issued && found != whole {
+            return Error(
+                "runner-deadline: a crash kept the frozen write \(whole), a reopen found it \(found)",
+            )
+        }
+    }
     for seed in 0u64 .. 16u64 {
         let mut cut = clone(left)
         let mut plan = std.sim.world.plan(seed)
         std.sim.fs.crash(mut cut, mut plan)
-        if deadline_reopened(rig, take cut, seen) ?=> |e| "crash \(seed): \(e)" {
-            present += 1u64
-        } else {
-            absent += 1u64
+        let found = deadline_reopened(rig, take cut, seen) ?=> |e| "crash \(seed): \(e)"
+        if found && !issued {
+            return Error("runner-deadline: a write that was never issued reached disk")
         }
     }
-    Ok((present, absent))
+    Ok(())
 }
 
 // A stop while a call's journal write is parked. One stop ends the place at its
@@ -926,13 +955,6 @@ fn runner_deadline(
     deadline_init(init.d, clock, random, tasks)
     let image = park_unmount(take init)?
     deadline_once(rig, clone(image))?
-    let (unissued, _) = deadline_twice(rig, clone(image), BeforeIssue)?
-    if unissued != 0u64 {
-        return Error("runner-deadline: a write that was never issued reached disk")
-    }
-    let (present, absent) = deadline_twice(rig, take image, BeforeReply)?
-    if present == 0u64 || absent == 0u64 {
-        return Error("runner-deadline: the crashes found the frozen call only one way")
-    }
-    Ok(())
+    deadline_twice(rig, clone(image), BeforeIssue)?
+    deadline_twice(rig, take image, BeforeReply)
 }
