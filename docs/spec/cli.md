@@ -1407,7 +1407,8 @@ that reads `HIRSEL_CACHE_DIR` refuses a relative value with
 `HIRSEL_CACHE_DIR must be absolute`; it never resolves it against the working
 directory, so `cache clean` and `cache gc` act on the same tree wherever they
 run. An explicit
-`--store DIR` selects a request store. A build keeps checked code objects in
+`--store DIR` selects a request store. An accepted `check` or `build` also puts there the
+sources it read, and a `build` the linked objects; without `--store` neither is stored. A build keeps checked code objects in
 packs that a MAC under the user's store key vouches for. The key is
 `hirsel/store.key` under an absolute `$XDG_STATE_HOME`, or
 `$HOME/.local/state/hirsel/store.key`, created on first use. A cache directory
