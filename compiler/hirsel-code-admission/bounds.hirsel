@@ -3,7 +3,9 @@
 // row without one makes no claim, whatever its fields are.
 
 const SENDS: u8 = 1
+
 const CROSSES: u8 = 5
+
 // A value without a drop. Only a list of such items crosses.
 const DROPLESS: u8 = 8
 
@@ -36,31 +38,36 @@ fn owed_marks(kind: u8, handle: u8) -> u8 {
 }
 
 // The marks a field keeps. `drops` is 3 for each row that has a drop.
-fn field_marks(
-    raw: Bytes,
-    m: Module,
-    drops: Bytes,
-    mut at: u64,
-) -> Result[u8, AdmissionError] {
+fn field_marks(raw: Bytes, m: Module, drops: Bytes, mut at: u64) -> Result[u8, AdmissionError] {
     let kind = raw[at]
     let tag = raw[at + 1]
     if kind == 3 || kind == 7 || kind == 13 || kind == 22 {
         at += 1
         let item = field_marks(raw, m, drops, mut at)?
-        return Ok(match kind {
-            3 => if (item & DROPLESS) != 0 { item & CROSSES } else { item & SENDS },
-            7 => {
-                at += 8
-                item
+        return Ok(
+            match kind {
+                3 => if (item & DROPLESS) != 0 {
+                    item & CROSSES
+                } else {
+                    item & SENDS
+                },
+                7 => {
+                    at += 8
+                    item
+                },
+                13 => item & field_marks(raw, m, drops, mut at)? & SENDS,
+                _ => item & SENDS,
             },
-            13 => item & field_marks(raw, m, drops, mut at)? & SENDS,
-            _ => item & SENDS,
-        })
+        )
     }
     let from = at + 1
     at = field_end(raw, at)?
     let row = if kind == 1 || kind == 2 || owed_marks(kind, tag) != 0 {
-        let mut ref = if kind == 12 { from + 1 } else { from }
+        let mut ref = if kind == 12 {
+            from + 1
+        } else {
+            from
+        }
         let id = index(raw, mut ref)?
         marked_row(raw, m, id, owed_marks(kind, tag))?
         let marks = row_marks(raw, m.tables.shapes[int.widen(id)])
@@ -72,15 +79,17 @@ fn field_marks(
     } else {
         0
     }
-    Ok(match kind {
-        0 | 8 | 23 | 28 => CROSSES | DROPLESS,
-        1 => row,
-        2 => row & SENDS,
-        5 | 20 | 33 | 34 => SENDS,
-        12 => handle_marks(tag),
-        21 => CROSSES,
-        _ => 0,
-    })
+    Ok(
+        match kind {
+            0 | 8 | 23 | 28 => CROSSES | DROPLESS,
+            1 => row,
+            2 => row & SENDS,
+            5 | 20 | 33 | 34 => SENDS,
+            12 => handle_marks(tag),
+            21 => CROSSES,
+            _ => 0,
+        },
+    )
 }
 
 fn stated_marks(raw: Bytes, m: Module, drops: Bytes, mut d: Debit) -> Result[(), AdmissionError] {
@@ -91,7 +100,11 @@ fn stated_marks(raw: Bytes, m: Module, drops: Bytes, mut d: Debit) -> Result[(),
         for field in row.field_ranges {
             let mut at = field.start
             if (field_marks(raw, m, drops, mut at)? & marks) != marks {
-                let word = if (marks & 4) != 0 { "cross" } else { "send" }
+                let word = if (marks & 4) != 0 {
+                    "cross"
+                } else {
+                    "send"
+                }
                 return Error(InvalidCoreIr("t\(i): a \(word) row has a field that is not"))
             }
         }
@@ -110,18 +123,93 @@ fn stated_marks(raw: Bytes, m: Module, drops: Bytes, mut d: Debit) -> Result[(),
     Ok(())
 }
 
+// Whether more than one holder may read the field at `at`. It lists the kinds that allow it, so
+// that a new kind is refused until someone decides. What a nested Rc, Arc or Shared holds is
+// checked as its own node.
+fn shareable_field(raw: Bytes, mut at: u64) -> Result[bool, AdmissionError] {
+    let kind = raw[at]
+    if kind == 3 || kind == 7 || kind == 13 || kind == 22 {
+        at += 1
+        let first = shareable_field(raw, mut at)?
+        if kind == 7 {
+            at += 8
+        }
+        return Ok(first && (kind != 13 || shareable_field(raw, mut at)?))
+    }
+    let kept = match kind {
+        0 => raw[at + 1] < source.recipe_operations.OWNED,
+        // A row and a box, whose rows are read too, and the three counted holders.
+        1 | 2 | 4 | 5 | 21 => true,
+        // A plain function, frozen bytes, a vector and a described function.
+        8 | 20 | 23 | 28 => true,
+        _ => false,
+    }
+    at = field_end(raw, at)?
+    Ok(kept)
+}
+
+// Everything that a counted node holds, at any depth, is read by all of its holders.
+fn counted_contents(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
+    let n = list.len(m.tables.shapes)
+    let held = d.decoded
+    charge(mut d, n * 5)?
+    let mut seen = filled(n, 0)
+    let mut pending: List[u32] = list.new()
+    for pt in m.tables.pointees {
+        let edge = raw[pt.start + 1]
+        if raw[pt.start] == 1 && (edge == 4 || edge == 5 || edge == 21) {
+            shared_row(mut seen, mut pending, pt.refs[0].id)
+        }
+    }
+    while let Some(id) = list.pop(mut pending) {
+        let row = view m.tables.shapes[int.widen(id)]
+        let mut kept = row_repr(raw, row)? == 0 && option.is_none(row.hooks[0])
+        for field in row.field_ranges {
+            let mut at = field.start
+            kept = kept && shareable_field(raw, mut at)?
+        }
+        if !kept {
+            return Error(InvalidCoreIr(
+                "t\(id): a counted value holds what only one holder may have",
+            ))
+        }
+        for r in row.refs {
+            if r.kind == LayoutRef {
+                shared_row(mut seen, mut pending, r.id)
+            }
+        }
+    }
+    d.decoded = held
+    Ok(())
+}
+
+fn shared_row(mut seen: Bytes, mut pending: List[u32], id: u32) {
+    if seen[int.widen(id)] == 0 {
+        seen[int.widen(id)] = 1
+        list.push(mut pending, id)
+    }
+}
+
 // Refuses a row that a program moves to another task or unit without the mark.
 fn marked_row(raw: Bytes, m: Module, id: u32, owed: u8) -> Result[(), AdmissionError] {
     if (row_marks(raw, m.tables.shapes[int.widen(id)]) & owed) == owed {
         return Ok(())
     }
-    let word = if owed == SENDS { "send" } else { "cross" }
+    let word = if owed == SENDS {
+        "send"
+    } else {
+        "cross"
+    }
     Error(InvalidCoreIr("t\(id): a shared or passed row must be \(word)"))
 }
 
 // A task takes and gives `send` rows, and a unit `cross` ones.
 fn spawned_rows(raw: Bytes, m: Module, call: Call, unit: bool) -> Result[(), AdmissionError] {
-    let owed = if unit { CROSSES } else { SENDS }
+    let owed = if unit {
+        CROSSES
+    } else {
+        SENDS
+    }
     marked_row(raw, m, call.row.refs[0].id, owed)?
     marked_row(raw, m, call.row.refs[1].id, owed)
 }
