@@ -1117,6 +1117,76 @@ except these:
   of these things or reads the run joins the list in the change that adds it. Every other
   core function means in an initialiser what it means at run time.
 
+**Not run yet.** A constant cannot run the core functions listed below. Reaching one refuses the
+constant, and the refusal names the function (`it calls X, which a constant cannot run yet`) with
+the chain of calls. Its arguments are not evaluated first, so an argument that would fail does not
+change the refusal. When another core function reaches one in its own body, the refusal names the
+core function that code outside core called. That can depend on the input: `hashbank.draft` is
+refused for more rows than a small bank holds, and `sha3.next_byte` past the first block of output.
+Every function that makes a vector, an `Arc`, an `Rc`, a `Cell` or a `Log` is listed, so a constant
+never holds one and never runs a function that takes one.
+
+These expressions refuse a constant too: a `region` block; a named function used as a value; a
+closure that writes what it captures; a `mut` argument that is a field or an element and not a
+whole local; and a `match` on a string or byte string literal.
+
+The functions, by module:
+
+- `arc`: `new`;
+- `argon2`: `id`;
+- `box`: `new`, `unbox`;
+- `bytebuf`: `try_reserve_hint`, `with_tail`, `from_tail`, `append_inline`, `file_pair`,
+  `view_inline`, `append_within`, `within`, `append_uleb`;
+- `cell`: `new`, `into_inner`;
+- `check`: `xxh3_short`, `xxh3_short_inline`, `xxh3_stripes`, `xxh3_blocks`, `xxh3_stripe`;
+- `clock`: `advance_common`;
+- `code`: `identity`, `callable`, `bind`, `hold`;
+- `columns`: `new`, `with_capacity`;
+- `compiler`: `export_abi`;
+- `core`: `fail_causes`, `drop`, `replace`;
+- `core_decimal`: `add_digit`, `shift_right`, `shift_left`, `push_fixed64`, `push_zeros`,
+  `write_zeros`;
+- `core_ryu`: `shortest64`, `shortest32`, `decimal_quotient`, `parse_factor`, `decimal_power`;
+- `crc32`: `update_bytes`;
+- `crc32c`: `update`;
+- `crc64nvme`: `update`;
+- `deque`: `reserve`, `push_back`, `push_back_within`, `push_front`;
+- `ed25519`: `verify`;
+- `hashbank`: `draft`, `seal`, `patch`;
+- `heap`: `push`, `pop`;
+- `host`: `component`;
+- `inline`: `as_list`, `from_bytes`, `swap`, `copy_from_slice`, `copy_within`, `prefetch`,
+  `word_le`, `word_be`, `set_word_le`, `set_word_be`, `lanes`;
+- `int`: `accumulate_digit`, `radix_digits`;
+- `list`: `with_capacity_aligned`, `capacity`, `lanes`, `put_word_le`, `put_word_be`,
+  `compare_bytes`, `set_word_le`, `set_word_be`, `fill_slice`, `fill_within`, `push_within`,
+  `copy_from_slice`, `copy_within`, `prefetch`;
+- `log`: `new`;
+- `map`: `index_of`, `include_source`, `include_owned`, `update`, `update_or_insert`;
+- `mldsa65`: `verify`;
+- `mlkem`: `public_from_bytes`;
+- `option`: `copied`;
+- `p256`: `verify`, `verify_der`, `verify_der_sha384`, `verify_der_sha512`;
+- `p384`: `verify`, `verify_der`, `verify_der_sha256`, `verify_der_sha512`;
+- `places`: `link_bytes`, `append_cut_id_prefix`, `cut_id_bytes`;
+- `posted`: `new`;
+- `prof`: `enabled`, `word`, `mark`, `link`, `unit_state`, `count`, `memory_point`, `memory_cache`;
+- `rc`: `new`;
+- `rsa`: `verify_pkcs1_sha256`, `verify_pkcs1_sha384`, `verify_pkcs1_sha512`, `verify_pss_sha256`,
+  `verify_pss_sha384`, `verify_pss_sha512`;
+- `runtime`: `measured_steps`;
+- `sha1`: `blocks`, `compress`, `block`;
+- `sha256`: `blocks`, `block`;
+- `sha3`: `next_byte`, `hash256`, `hash512`;
+- `sha512`: `blocks`, `block`;
+- `shared`: `new`;
+- `simd`: `splat`, `from`;
+- `string`: `with_capacity`, `append_base64_bytes`, `push_base64`, `append_utf8_lossy_bytes`,
+  `append_utf8_lossy`, `lossy_utf8`, `lossy_utf8_range`, `next_scalar`, `push_radix`, `push_fill`,
+  `push_within`, `fill_within`, `scalar_count`, `make_ascii_upper`, `make_ascii_lower`;
+- `task`: `set`, `give_back`;
+- `telemetry`: `dim`.
+
 **The value.** Every constant, manifest or computed, has a **static type**:
 - a number, `bool`, `char`, `()` or `Capacity`;
 - `String` or `FrozenBytes`;

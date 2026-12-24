@@ -522,9 +522,9 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   table takes their work steps as well as its own row's: `string.push_base64` takes the
   base64 row over its input and the copy row over the bytes it appends. The encoder charges
   the input before changing the destination. Its scalar and vector passes share one
-  advancing cursor through that input. `string.from_utf8`
-  takes the prefix row over the pure ASCII bytes it starts with and the UTF-8 row over every
-  byte after them. A call on a fixed-size `Inline` (`sha1.block`,
+  advancing cursor through that input. `string.from_utf8` and `view_utf8` take the prefix
+  row over the whole 32-byte blocks of ASCII the input starts with, when the input has at
+  least 128 bytes, and the UTF-8 row over every other byte. A shorter input has no prefix. A call on a fixed-size `Inline` (`sha1.block`,
   `sha256.block`, `sha512.block`, `check.xxh3_stripe`, `check.xxh3_short_inline`) and
   `check.xxh3_short`, whose input is at most 240 bytes, does work its types bound and takes
   none. A closure written in core source takes a
