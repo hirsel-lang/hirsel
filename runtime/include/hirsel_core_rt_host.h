@@ -75,7 +75,8 @@ HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint6
    path of one or more components, none of which may be a symlink.
    Data is an append destination for 83, a borrowed target for 85, NULL otherwise.
    83 returns NoSpace (tag 6) without appending a prefix. A mode failure after
-   exclusive creation sets written to 1. Restrict creates a local designation. */
+   exclusive creation sets written to 1. Restrict creates a local designation.
+   90 CreateMode and 91 SetMode take the mode, at most 0777, in place of data. */
 HirselCoreHostOutcome hirsel_core_host_dir_entry(HirselCoreContext *, uint8_t op, uint64_t handle, const HirselCoreBuffer *name, HirselCoreBuffer *data, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_dir_restrict(HirselCoreContext *, uint64_t dir, uint64_t subset, uint64_t site);
 /* Live only. The physical working directory relative to dir, as raw components
