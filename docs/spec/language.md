@@ -8,8 +8,9 @@ operands as written, whatever their fields' declaration order; an operator's ope
 left decides. A temporary lives to the end of its statement; in the condition of an `if` or
 `while`, it ends when the condition has been evaluated, before a branch or the loop body
 runs, except that one an `if let` or `while let` binding reaches lives as long as that
-binding ([OWN-8](ownership.md#own-8-views)), and a pattern that does not match releases
-its condition's temporaries before the `else` branch runs or the loop exits; in an operand of `&&` or `||`, it ends when that operand's `bool` has been produced; in
+binding ([OWN-8](ownership.md#own-8-views)), and a pattern that does not match, in a
+`let .. else` too, releases the value it was matched against and that value's temporaries
+before the `else` branch runs or the loop exits; in an operand of `&&` or `||`, it ends when that operand's `bool` has been produced; in
 a match arm's expression, it ends when the arm's value has been produced, before the match's
 own cleanup, unless the arm's value reaches it, and then it lives as long as the match's
 value; a scrutinee's temporaries follow the expression the match is in, so they live across

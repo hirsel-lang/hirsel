@@ -49,6 +49,13 @@ fn finalizes(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
 
 const TASK_COPY: u8 = 254
 
+// A release that the program can see happen: it runs a finalizer, or ends a task or an end of a channel.
+const SHOWN: u8 = 253
+
+fn release_shows(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    helper_hazard(m, c, t, SHOWN)
+}
+
 fn helper_hazard(m: source.syntax.Module, c: check.Checked, t: u32, kind: u8) -> bool {
     let mut seen: Map[u32, u64] = map.new()
     payload_hazard(m, c, t, kind, 0, mut seen)
@@ -86,7 +93,26 @@ fn payload_hazard(
         }
     } else {
         if int.widen(t) < types.FIRST_COMPOSITE {
-            return false
+            return kind == SHOWN && types.is_owned_handle(t)
+        }
+        if kind == SHOWN {
+            match c.tys[int.widen(t)] {
+                types.SenderOf(_)
+                    | types.ReceiverOf(_)
+                    | types.TaskOf(_)
+                    | types.TaskSetOf(_)
+                    | types.ClientOf(_)
+                    | types.InboxOf(_)
+                    | types.PublisherOf(_)
+                    | types.ReaderOf(_)
+                    | types.LatestOf(_)
+                    | types.SharedOf(_)
+                    | types.CallableOf(..) => return true,
+                types.ArcOf(el) | types.RcOf(el) => {
+                    return payload_hazard(m, c, el, kind, depth + 1, mut seen)
+                }
+                _ => {}
+            }
         }
         if let Some(r) = resource_of(m, c, t) {
             if m.records[r].finalizer != None {
@@ -220,12 +246,24 @@ fn take_holds(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64
     take held
 }
 
-// The bindings already own the moved fields. Keep them below the
+// Whether the program can see the release of a value held above `mark`.
+fn holds_shown(m: source.syntax.Module, c: check.Checked, l: Lower, mark: u64) -> bool {
+    for i in mark .. list.len(l.scope) {
+        if let Some(t) = held_type(c, l.scope[i]) && release_shows(m, c, t) {
+            return true
+        }
+    }
+    false
+}
+
+// Releases the subject's temporaries before the body of the arm that `p` chose, except those
+// that a binding may view. The bindings already own the moved fields. Keep them below the
 // temporaries so a failing drop still cleans the newly bound owners.
 fn close_initializer(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
+    x: source.syntax.ExprId,
     p: source.syntax.PatId,
     mark: u64,
     moved: u64,
@@ -233,6 +271,7 @@ fn close_initializer(
     if list.len(l.scope) <= mark + moved {
         return
     }
+    let mut views = false
     let mut locals: List[u32] = ir.empty_list()
     patterns.bound(m, c, p, mut locals)
     for id in locals {
@@ -241,17 +280,109 @@ fn close_initializer(
         if borrows_temp(m, c.tys, t)
             || binding(l, local).held == NO_MARK
                 && (!types.plain(m, c.tys, c.field_ty, t) || binding(l, local).ptr != check.NONE) {
-            return
+            views = true
         }
     }
-    if moved > 0 {
+    if moved > 0 || views {
         let first = list.len(l.scope) - moved
         let mut owners = take_holds(m, c, mut l, first)
         let mut temps = take_holds(m, c, mut l, mark)
         restore_holds(mut l, mut owners)
+        if views {
+            let mut ended: List[Held] = ir.empty_list()
+            let mut kept: List[Held] = ir.empty_list()
+            for h in temps {
+                if ends_early(m, c, x, h) {
+                    ir.push(mut ended, ir.dup(h))
+                } else {
+                    ir.push(mut kept, ir.dup(h))
+                }
+            }
+            restore_holds(mut l, mut kept)
+            let floor = list.len(l.scope)
+            restore_holds(mut l, mut ended)
+            close_to(m, c, mut l, floor)
+            return
+        }
         restore_holds(mut l, mut temps)
     }
     close_to(m, c, mut l, mark + moved)
+}
+
+// Whether no view that `x` gives can reach the temporary `h`: a call that the view comes
+// through made it for an argument that the result does not borrow.
+fn ends_early(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId, h: Held) -> bool {
+    let Temp(made: made, ..) = h else {
+        return false
+    }
+    if made == check.NONE {
+        return false
+    }
+    let mut e = x
+    loop {
+        match source.syntax.expr(m, e) {
+            Field(base: b, ..)
+                | Try(value: b, ..)
+                | Moved(operand: b, ..)
+                | Ascribe(value: b, ..) => {
+                e = b
+            }
+            Call(args: args, ..) => {
+                let Some(from) = lent_argument(m, c, e) else {
+                    return false
+                }
+                for i in check.low(args) .. check.high(args) {
+                    let a = m.args[i].value
+                    if i - check.low(args) != from
+                        && made <= a.index
+                        && made >= check.first_expression(m, a) {
+                        return true
+                    }
+                }
+                if from >= int.widen(args.len) {
+                    return false
+                }
+                e = check.arg(m, args, from).value
+            }
+            _ => return false,
+        }
+    }
+}
+
+// The only argument that the result of call `e` borrows, or a number past the arguments when
+// it borrows none. None when it cannot be told.
+fn lent_argument(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+) -> Option[u64] {
+    let at: u64 = int.widen(e.index)
+    if check.borrows_first(c.kind[at]) {
+        return Some(0)
+    }
+    if c.kind[at] != check.FUNCTION {
+        return None
+    }
+    let f = m.functions[int.widen(c.target[at])]
+    if f.source_result {
+        return None
+    }
+    for g in check.low(f.generics) .. check.high(f.generics) {
+        if m.generics[g].is_region {
+            return None
+        }
+    }
+    let t = f.result?
+    match check.view_parameter(m, f) {
+        Ok(Some(i)) => Some(i),
+        Ok(
+            None,
+        ) if t.anchor == source.syntax.NO_TOKEN
+            && !check.mentions_view(m, t)
+            && !types.lends_slot(c.tys, type_at(c, e))
+            && !borrows_temp(m, c.tys, type_at(c, e)) => Some(int.widen(f.params.len)),
+        _ => None,
+    }
 }
 
 // Release `parts` of the value at `ptr`, last first, then `backing`. A part
