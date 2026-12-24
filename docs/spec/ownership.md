@@ -282,13 +282,23 @@ Reading, viewing, lending `mut`, moving and destructuring need live, and so does
 a part of a slot (a field, component or element); only a whole slot is assigned while it is
 not live. A slot is
 **writable** when it is declared `let mut` or is a `mut` or `take` parameter; assigning,
-replacing or lending `mut` any place requires its slot to be writable.
+replacing or lending `mut` any place requires its slot to be writable. The one exception is
+the first value of an immutable `let x: T` ([OWN-12](#own-12-assignment)), assigned while `x`
+is uninit on every path. It releases nothing. A slot whose type borrows
+([OWN-19](#own-19-scoped-values)) takes its anchors from its first value, so it is refused
+here without an initializer.
 
 ```hirsel
 fn f(take s: String) -> String { let t = s; t }
 ```
 ```hirsel
 fn f(take s: String) -> String { let t = s; s }        // refused: OWN-5, s moved at 1:39
+```
+```hirsel
+fn f(b: bool) -> String { let s: String; if b { s = "a" } else { s = "b" }; s }
+```
+```hirsel
+fn f(b: bool) -> String { let s: String; if b { s = "a" }; s }    // refused: OWN-16, s may not have a value
 ```
 ```hirsel
 type P { a: u64, b: String }

@@ -381,6 +381,10 @@ fn encode_expr(mut out: Bytes, e: Expr) {
             w_type_id(mut out, a);
             w_u32(mut out, b)
         },
+        Unset(token: a) => {
+            list.push(mut out, UNSET_TAG);
+            w_u32(mut out, a)
+        },
         Entered(body: a, token: b) => {
             list.push(mut out, 32u8);
             w_u32(mut out, a.index);
@@ -686,6 +690,7 @@ fn decode_expr(buf: Bytes, mut pos: u64, now: ExprBases, mut ok: bool) -> Expr {
             let token = r_tok(buf, mut pos, now.tokens, mut ok)
             Update(source: src, fields: fields, token: token)
         }
+        35 => Unset(token: r_tok(buf, mut pos, now.tokens, mut ok)),
         _ => {
             ok = false
             Unit(token: 0)
@@ -794,34 +799,7 @@ pub fn parse_unit_wire(
     let mut toks: List[lex.Token] = list.with_capacity(list.len(all_tokens))
     let mut first: List[bool] = list.with_capacity(list.len(all_tokens))
     push_unit_tokens(piece, all_tokens, 0, mut toks, mut first)
-    let mut p = Parser(
-        recover: false,
-        faults: list.new(),
-        document: false,
-        details: list.new(),
-        src: clone(piece),
-        toks: take toks,
-        first: take first,
-        at: 0,
-        depth: 0,
-        links: 0,
-        wide: 0,
-        exprs: expr_table(),
-        stmts: list.new(),
-        args: list.new(),
-        generics: list.new(),
-        params: list.new(),
-        fields: list.new(),
-        types: list.new(),
-        // Reserve row 0 as a sentinel so literal empty bound ranges (0, 0) stay
-        // distinguishable from real empty type-argument ranges during assembly.
-        type_args: [TypeId(index: 0, anchor: NO_TOKEN)],
-        variants: list.new(),
-        patterns: list.new(),
-        pat_fields: list.new(),
-        arms: list.new(),
-        outlives: list.new(),
-    )
+    let mut p = unit_parser(clone(piece), take toks, take first)
     let mut functions: List[Function] = list.new()
     let mut clones: List[Function] = list.new()
     let mut constants: List[Constant] = list.new()
@@ -1221,11 +1199,16 @@ fn decode_unit_into(
         types: now.types,
         type_args: Some(now.type_args),
     )
+    let mut unset = false
     for _ in 0u64 .. n_ex {
         let st = r_u32(buf, mut pos, mut ok) + base_byte
         let ln = r_u32(buf, mut pos, mut ok)
         let e = decode_expr(buf, mut pos, expr_base, mut ok)
+        if let Unset(..) = e { unset = true }
         let _ = add_expr(mut p.exprs, e, lex.Span(start: st, len: ln))
+    }
+    if !ok || unset && !unset_apart(p.exprs, int.widen(now.exprs)) {
+        return false
     }
     for _ in 0u64 .. n_st {
         let tag = r_u8(buf, mut pos, mut ok)
@@ -1235,16 +1218,20 @@ fn decode_unit_into(
             let ty = r_opt_type(buf, mut pos, now.types, now.tokens, mut ok)
             let la = r_tok(buf, mut pos, now.tokens, mut ok)
             let val = r_expr(buf, mut pos, now.exprs, mut ok)
+            if int.widen(val.index) >= p.exprs.len { return false }
+            if let Unset(token: named) = expr_row(p.exprs, int.widen(val.index)) {
+                ok = ok && named == nm && ty != None
+            }
             list.push(
                 mut p.stmts,
                 Let(name: nm, mutable: mutable, ty: ty, last_anchor: la, value: val),
             )
         } else if tag == 1 {
-            list.push(mut p.stmts, Eval(r_expr(buf, mut pos, now.exprs, mut ok)))
+            list.push(mut p.stmts, Eval(r_value(p.exprs, buf, mut pos, now.exprs, mut ok)))
         } else if tag == 2 {
             let op = r_u8(buf, mut pos, mut ok)
-            let target = r_expr(buf, mut pos, now.exprs, mut ok)
-            let val = r_expr(buf, mut pos, now.exprs, mut ok)
+            let target = r_value(p.exprs, buf, mut pos, now.exprs, mut ok)
+            let val = r_value(p.exprs, buf, mut pos, now.exprs, mut ok)
             let tok = r_tok(buf, mut pos, now.tokens, mut ok)
             list.push(mut p.stmts, Assign(op: op, target: target, value: val, token: tok))
         } else {
@@ -1254,7 +1241,7 @@ fn decode_unit_into(
     for _ in 0u64 .. n_ar {
         let label = r_tok(buf, mut pos, now.tokens, mut ok)
         let mode = r_u8(buf, mut pos, mut ok)
-        let val = r_expr(buf, mut pos, now.exprs, mut ok)
+        let val = r_value(p.exprs, buf, mut pos, now.exprs, mut ok)
         list.push(mut p.args, Arg(label: label, mode: mode, value: val))
     }
     for _ in 0u64 .. n_ge {
@@ -1383,7 +1370,8 @@ fn decode_unit_into(
     for _ in 0u64 .. n_am {
         let pat = PatId(index: r_u32(buf, mut pos, mut ok) + now.patterns)
         let guard = r_opt_expr(buf, mut pos, now.exprs, mut ok)
-        let body = r_expr(buf, mut pos, now.exprs, mut ok)
+        ok = ok && !holds_unset(p.exprs, guard)
+        let body = r_value(p.exprs, buf, mut pos, now.exprs, mut ok)
         list.push(mut p.arms, Arm(pattern: pat, guard: guard, body: body))
     }
     for _ in 0u64 .. n_ol {
@@ -1392,15 +1380,19 @@ fn decode_unit_into(
         list.push(mut p.outlives, (a, b))
     }
     for _ in 0u64 .. n_fn {
-        list.push(mut functions, decode_function(buf, mut pos, now, unit, mut ok))
+        let f = decode_function(buf, mut pos, now, unit, mut ok)
+        ok = ok && !holds_unset(p.exprs, Some(f.body))
+        list.push(mut functions, f)
     }
     for _ in 0u64 .. n_cl {
-        list.push(mut clones, decode_function(buf, mut pos, now, unit, mut ok))
+        let f = decode_function(buf, mut pos, now, unit, mut ok)
+        ok = ok && !holds_unset(p.exprs, Some(f.body))
+        list.push(mut clones, f)
     }
     for _ in 0u64 .. n_co {
         let nm = r_tok(buf, mut pos, now.tokens, mut ok)
         let ty = r_type_id(buf, mut pos, now.types, now.tokens, mut ok)
-        let val = r_expr(buf, mut pos, now.exprs, mut ok)
+        let val = r_value(p.exprs, buf, mut pos, now.exprs, mut ok)
         let vis = r_u8(buf, mut pos, mut ok)
         list.push(
             mut constants,
@@ -1413,7 +1405,7 @@ fn decode_unit_into(
         let fin: Option[Finalizer] = if (flags & 16u8) != 0 {
             let fnm = r_tok(buf, mut pos, now.tokens, mut ok)
             let noalloc = r_u8(buf, mut pos, mut ok) != 0
-            let body = r_expr(buf, mut pos, now.exprs, mut ok)
+            let body = r_value(p.exprs, buf, mut pos, now.exprs, mut ok)
             Some(Finalizer(name: fnm, noalloc: noalloc, body: body))
         } else {
             None
