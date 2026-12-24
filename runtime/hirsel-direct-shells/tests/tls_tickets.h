@@ -12,7 +12,7 @@ enum TicketCase {
 // ticket keys the front holds. `offers` counts the ClientHellos with a PSK.
 // `late` lets every earlier ticket expire first.
 enum Variant { SAME, OTHER_NAME, OTHER_ALPN, OTHER_PROFILE, OTHER_ROOTS, PRESENTING };
-static const struct ClientCase { int front, issue, older, offers, reused, variant, retry, other_hash, late; } client_cases[] = {
+static const struct ClientCase { int front, issue, older, offers, reused, variant, retry, other_hash, late, tls12; } client_cases[] = {
     {.issue=1, .late=1},
     {.front=1, .issue=1, .offers=1, .reused=1},
     {.front=1, .issue=1, .variant=OTHER_NAME},
@@ -26,7 +26,8 @@ static const struct ClientCase { int front, issue, older, offers, reused, varian
     {.front=1, .issue=3, .offers=1},
     {.issue=3, .offers=1, .reused=1},
     {.front=1, .issue=3, .offers=1, .other_hash=1},
-    {.issue=3, .offers=1, .retry=1, .other_hash=1}
+    {.issue=3, .offers=1, .retry=1, .other_hash=1},
+    {.front=1, .issue=3, .offers=1, .tls12=1}
 };
 enum { CLIENT_CASES = sizeof client_cases / sizeof *client_cases, NO_CACHE_CASES = 2 };
 

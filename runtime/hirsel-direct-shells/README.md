@@ -666,7 +666,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 224 | 1 | server_name | hello, out* | out* | name bytes |
 | 224 | 2 | alpn_offers | hello, out* | out* | offer count |
 | 224 | 3 | accept | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out | TLS socket | selection |
-| 224 | 4 | accept_with_tickets | hello, chain*, key, alpn*, until, clock, deadline, 0, receipt-out, keys* | TLS socket | selection |
+| 224 | 4 | accept_with_tickets | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out, keys* | TLS socket | selection |
 | 224 | 5 | accept_verified | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out, net, roots*, identity, name*, peer-out[4] | TLS socket | selection |
 | 224 | 6 | verified_name | write half, out* | out* | name bytes |
 | 232 | 0 | mldsa65.verify | key*, msg*, sig* | 1 valid, 0 invalid | 0 |
@@ -1131,7 +1131,8 @@ system PEM roots and ignores roots*. Trust 1 uses only the supplied PEM
 and checks its SHA-256 pin. Selection is the one-based index in the
 caller's ALPN list, or zero for no protocol. Profile 0 leaves the receipt
 zero. Profiles 0x100 (PublicWeb1), 0x101 (BridgeHybrid1) and 0x102
-(BridgeMlKem1024) write `version | group << 16 | cipher << 32 | auth << 48`
+(BridgeMlKem1024) write
+`version | group << 16 | cipher << 32 | auth << 48 | resumed << 56`
 in word 9 on connect or word 8 on accept. Auth is 1 for System, 2 for
 Roots and 3 for the server. Client words 10 through 13 hold the four
 big-endian words of the SHA-256 digest of the leaf DER. Net errors use
@@ -1147,9 +1148,9 @@ through split and join and wipes it on final drop.
 Mode 4 borrows the full `List[tls.TicketKey]` descriptor in word 9.
 Its data points to contiguous 16-byte rows of two u64 words, the opaque
 `tls_ticket` Secret designation and issuance time in Unix milliseconds.
-The receipt stays zero. Both accept modes consume the Hello on every
-result. The caller retains every key. A null descriptor, missing nonempty
-backing, unauthorized key or nonzero profile returns Denied.
+Both accept modes consume the Hello on every result. The caller retains
+every key. A null descriptor, missing nonempty backing, unauthorized key or
+a profile other than 0 and PublicWeb1 returns Denied.
 
 An empty list requests a full handshake without tickets. For clients
 offering PSK with ephemeral Diffie-Hellman, the newest key younger than

@@ -79,7 +79,7 @@ static void serve(Word ctx, Address a, Word old, Word fresh, int scenario) {
     if (scenario == WRONG_USE) { keys.len = 2; rows[1][0] = signing; }
     if (scenario == INVALID_HANDLE) rows[0][0] = UINT64_MAX;
     if (scenario == NULL_ROWS) keys.data = NULL;
-    Word args[] = {hello, (Word)&chain, signing, (Word)&alpn, 0,0,0,0,0, scenario == NULL_KEYS ? 0 : (Word)&keys};
+    Word args[] = {hello, (Word)&chain, signing, (Word)&alpn, 0,0,0, 0x100, 0, scenario == NULL_KEYS ? 0 : (Word)&keys};
     Outcome r = hirsel_core_host_io(ctx, 224, scenario == BAD_HANDLE, args, 4, 0);
     assert(hirsel_core_host_io(ctx, 224, 0, args, 4, 0).error == 1);
     hirsel_core_secret_drop(ctx, signing);
@@ -87,7 +87,8 @@ static void serve(Word ctx, Address a, Word old, Word fresh, int scenario) {
         assert(!r.status && r.error == (scenario == BAD_BINDER ? (9UL | (4UL << 32)) : 1UL));
         assert(!r.value && !r.written && hirsel_core_net_split(ctx, a.value, 0).error == 1);
     } else {
-        assert(ok(r) == a.value && r.written == 1 && !args[8]);
+        Word resumed = scenario == ROTATE || scenario == NEW_KEY || scenario == READ_ONLY;
+        assert(ok(r) == a.value && r.written == 1 && args[8] >> 56 == resumed);
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
         Word read_half = ok(halves);
         Buffer reply = {"accepted",8,0};
@@ -143,7 +144,7 @@ static Word seal(Word ctx, Buffer b, char *uses) {
     return ok(hirsel_core_secret_seal(ctx, &b, &policy, 0));
 }
 
-static Outcome secure(Word ctx, Word socket, int variant, Word *digest) {
+static Outcome secure(Word ctx, Word socket, int variant, Word *receipt, Word *digest) {
     char pem[4096], der[4096], doc[4096];
     Buffer roots = file("server/ca.pem", pem), leaf = file("server/alpha.der", der);
     Buffer *certs[] = {&leaf}, chain = {certs,1,0};
@@ -155,15 +156,19 @@ static Outcome secure(Word ctx, Word socket, int variant, Word *digest) {
                   variant == OTHER_PROFILE ? 0 : 0x100, 0,0,0,0,0, (Word)&chain, key};
     Outcome r = hirsel_core_host_io(ctx, 220, 2, req, variant == PRESENTING, 0);
     if (key) hirsel_core_secret_drop(ctx, key);
+    *receipt = req[9];
     *digest = req[10];
     return r;
 }
 
+static int cached;
+
 static void resume_case(Word ctx, uint16_t port, const struct ClientCase *t) {
     // OpenSSL tickets live for 7200 seconds.
     if (t->late) time_ms += 7200 * 1000;
-    Word digest, socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
-    Outcome halves = hirsel_core_net_split(ctx, ok(secure(ctx, socket, t->variant, &digest)), 0);
+    Word receipt, digest, socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
+    Outcome halves = hirsel_core_net_split(ctx, ok(secure(ctx, socket, t->variant, &receipt, &digest)), 0);
+    assert(receipt >> 56 == (cached && t->reused));
     Word read_half = ok(halves);
     if (t->variant == OTHER_NAME) {
         Buffer ping = {"ping",4,0};
@@ -184,8 +189,6 @@ static void resume_case(Word ctx, uint16_t port, const struct ClientCase *t) {
     hirsel_core_socket_drop(ctx, halves.written);
     hirsel_core_socket_drop(ctx, read_half);
 }
-
-static int cached;
 
 static uint8_t resume(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
@@ -219,9 +222,9 @@ static uint8_t refuse(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     Address a = hirsel_core_host_listen(ctx, 2, 0,0,0x7f000001, 0, 4, 0);
     assert(!a.status && !a.error);
-    Word digest, socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, a.port, 0,0,0,0));
+    Word receipt, digest, socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, a.port, 0,0,0,0));
     time_ms = issued;
-    Outcome r = secure(ctx, socket, SAME, &digest);
+    Outcome r = secure(ctx, socket, SAME, &receipt, &digest);
     assert(!r.status && r.error == refusal && !r.value && !digest);
     hirsel_core_socket_drop(ctx, a.value);
     return 0;

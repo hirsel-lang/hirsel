@@ -166,7 +166,8 @@ static int protocol(SSL *s, const unsigned char **out, unsigned char *n, const u
 
 static void front(int listener, const char *suite, int cached) {
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
+    int version = now->tls12 ? TLS1_2_VERSION : TLS1_3_VERSION;
+    assert(ctx && SSL_CTX_set_min_proto_version(ctx, version) && SSL_CTX_set_max_proto_version(ctx, version));
     int beta = now->variant == OTHER_NAME;
     assert(SSL_CTX_use_certificate_file(ctx, beta ? "server/beta.der" : "server/alpha.der", SSL_FILETYPE_ASN1) == 1);
     assert(SSL_CTX_use_PrivateKey_file(ctx, beta ? "server/beta.p8" : "server/alpha.p8", SSL_FILETYPE_ASN1) == 1);
