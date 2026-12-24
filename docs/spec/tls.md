@@ -707,10 +707,12 @@ parent's class and `cred.fetch` against the fetched key (TLS-7), each below.
 
   Every program with a `Secret` parameter recognises the option. One whose build bound its
   secrets refuses it, so nobody who names another source gets a start with the built-in
-  one. In a program without a `Secret` it is an ordinary argument. A program that a Place's host
-  starts, any with a `Seed` or `Places` parameter among them, and one that a recipe builds
-  take no source at the start. Started directly, such a program prints one line for each
-  unbound parameter and exits 103:
+  one. In a program without a `Secret` it is an ordinary argument. A
+  [recipe](launch.md#release-recipe-and-host-assembly) carries each declared policy without
+  its source, and the program that it builds takes its sources the same way. A program that a
+  Place's host starts, any with a `Seed` or `Places` parameter among them, and one with a
+  `Secret` that its manifest does not declare take no source at the start. Started directly,
+  such a program prints one line for each unbound parameter and exits 103:
   `Secret <parameter> is not bound: this program cannot be started directly`.
   When a Place's host started it, the line ends after `is not bound`.
   A program built with `--grant 'Secret:…'` reads its sources at each start.

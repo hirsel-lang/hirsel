@@ -612,7 +612,8 @@ export. Only the `Publish` role is eligible for request dispatch.
 The grant bindings follow `main`'s capability parameters in declaration order. Each binding
 gives the parameter's ordinal, its kind, and the values that parameter receives, in order and
 with their count: each directory path a `Dir` parameter takes, each rule text a `Net`
-parameter takes, or the one interface definition identity a `Foreign` parameter takes.
+parameter takes, each name pattern an `Env` parameter takes, the policy the manifest declares
+for a `Secret` parameter, or the one interface definition identity a `Foreign` parameter takes.
 A `Foreign` binding then holds a presence byte. For a reached interface the byte is one,
 followed by the selected archive's SHA-256 and byte length. For an unreached interface
 the byte is zero with no payload. An
