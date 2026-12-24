@@ -1690,10 +1690,15 @@ Two different things can happen to tasks when a run has more than 8,192.
 `earlier_tasks_missing` is true when newer tasks took the rows of ended ones. JSON
 quality, `summary` and `tail` say so. `prof units` gives the totals of the replaced
 tasks in `replaced_tasks`: how many, their CPU, ready and waiting time, allocations and
-bytes. A program that ends or is killed while a row changes hands can leave part of that
-one task out of the totals, so after a crash or a kill read them as minimums. Every other count
-stays exact. `tail` withholds its percentiles, because a
-replaced task has no single time.
+bytes. `tail` withholds its percentiles, because a replaced task has no single time.
+
+A program that stops while a row changes hands can leave part of that one task out of
+the totals. `totals_is_minimum` in `replaced_tasks` is then true, and `summary` says so
+in its text and in `replaced_tasks_is_minimum`. Both are true whenever tasks were replaced
+and the program stopped before it finished its recording: `runtime_finished` is 0. That is
+so after a crash, a kill or an exit from foreign code, whatever the exit status. A program
+that returns from its root has joined its other threads by then, so its totals are exact.
+How many tasks were replaced is exact in every case.
 
 `later_tasks_missing` is true when a task found every row in use by tasks that had not
 ended. What it did later is not counted. So:
