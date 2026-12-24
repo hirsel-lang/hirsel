@@ -138,6 +138,8 @@ type Limits {
     ways: Ways,
     // The constants selection makes at each use.
     remade: List[bool],
+    // Constants that can be made in the operand register instead of spilling.
+    rebuild: List[bool],
     // Whether selection makes a function's number at a comparison.
     numbered: bool,
     bank: Bank,
@@ -169,12 +171,16 @@ fn register_limits(
         worth: ir.empty_list(),
         ways: no_ways(),
         remade: ir.empty_list(),
+        rebuild: ir.empty_list(),
         numbered: false,
         bank: no_bank(),
         wides: wide_names(b),
     )
     let internal = saves_homes(convention)
     if !internal && convention != ArmNative {
+        if convention == Ordinary {
+            scratch_limits(b, live, [], mut m)
+        }
         return take m
     }
     let words = b.task_base == 0 && list.len(f.homes) <= COLOR_LIMIT
@@ -196,51 +202,42 @@ fn register_limits(
         return take m
     }
     if convention == Contained {
-        // It has no home in rdx or r11.
         prefer_arguments(b, mut m)
-        return take m
     }
-    ir.fill(mut m.no_rdx, names, false)
+    scratch_limits(b, live, weight, mut m)
+    take m
+}
+
+fn scratch_limits(b: ir.Body, live: liveness.Live, weight: List[u64], mut m: Limits) {
+    let names = live.names
+    let native = m.convention == X86Native
     ir.fill(mut m.no_r11, names, false)
-    ir.fill(mut m.arg, names, machine.ARGS)
     let consts = body_consts(b)
-    count_shifts(b, live, consts, weight, mut m)
+    if native {
+        ir.fill(mut m.no_rdx, names, false)
+        ir.fill(mut m.arg, names, machine.ARGS)
+        count_shifts(b, live, consts, weight, mut m)
+    }
     for j in 0u64 .. int.widen(b.blocks[0].params.len) {
         let x = ir.value_name(ir.param(b, 0, j))
-        m.arg[x] = j
+        if native {
+            m.arg[x] = j
+        }
         // Entry parallel moves and entry float-constant setup can use r11.
         m.no_r11[x] = true
-    }
-    for edge in b.edges {
-        if edge.args.len < 2 {
-            continue
-        }
-        let target: u64 = int.widen(edge.target.id)
-        for i in 0u64 .. int.widen(edge.args.len) {
-            m.no_r11[ir.value_name(b.pool[int.widen(edge.args.start) + i])] = true
-            m.no_r11[ir.value_name(ir.param(b, target, i))] = true
-        }
-        for w in 0u64 .. live.words {
-            let mut bits = live.entry[target * live.words + w]
-            while bits != 0 {
-                let x = w * 64 + int.widen(int.trailing_zeros(bits))
-                if x < names {
-                    m.no_r11[x] = true
-                }
-                bits = bits & (bits - 1)
-            }
-        }
     }
     let mut set: List[u64] = ir.empty_list()
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     let mut span: List[u64] = ir.empty_list()
     let mut hot: List[bool] = ir.empty_list()
-    ir.fill(mut span, names, 0)
-    ir.fill(mut hot, names, false)
+    if native {
+        ir.fill(mut span, names, 0)
+        ir.fill(mut hot, names, false)
+    }
     for t in 0u64 .. list.len(b.blocks) {
         let blk = b.blocks[t]
-        let in_loop = weight[t] > ONCE
+        let in_loop = native && weight[t] > ONCE
         if in_loop {
             for j in 0u64 .. int.widen(blk.params.len) {
                 hot[ir.value_name(ir.param(b, t, j))] = true
@@ -253,6 +250,10 @@ fn register_limits(
         let start = int.widen::[u32, u64](blk.insts.start) + 1
         let mut needs_scan = false
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if !native {
+                needs_scan = needs_scan || r11_clobber(b, consts, k, m.convention)
+                continue
+            }
             match b.insts[k] {
                 ir.Call(
                     call: c,
@@ -274,7 +275,7 @@ fn register_limits(
                 }
                 _ => {
                     if rdx_clobber(b, k)
-                        || r11_clobber(b, consts, k)
+                        || r11_clobber(b, consts, k, m.convention)
                         || counted(b, consts, k) != None {
                         needs_scan = true
                     }
@@ -292,6 +293,13 @@ fn register_limits(
                     span[x] = NO_SPILL
                 }
             }
+            // A long-lived source of a cold record transfer can occupy its second loop counter.
+            if let ir.Store(value: v, ..) = b.insts[k] {
+                let x = ir.value_name(v)
+                if !hot[x] && span[x] == NO_SPILL {
+                    m.no_r11[x] = true
+                }
+            }
             for x in defs {
                 if in_loop {
                     hot[x] = true
@@ -304,7 +312,9 @@ fn register_limits(
             }
         }
         ir.clear(mut uses)
-        ir.terminator_uses(b, t, mut uses)
+        if native {
+            ir.terminator_uses(b, t, mut uses)
+        }
         let term_at = ir.end(blk.insts) + 1
         for x in uses {
             if in_loop {
@@ -334,7 +344,7 @@ fn register_limits(
             if let Some(fail_blk) = ir.fail_of(b, b.insts[k]) {
                 add_entry(b, live, int.widen(fail_blk.id), mut set)
             }
-            if rdx_clobber(b, k) {
+            if native && rdx_clobber(b, k) {
                 mark_live_flag(set, names, mut m.no_rdx)
                 if machine.inline_div_wide(b, k) || machine.inline_task_guard(b, k) != None {
                     for x in uses {
@@ -348,7 +358,7 @@ fn register_limits(
                     }
                 }
             }
-            if r11_clobber(b, consts, k) {
+            if r11_clobber(b, consts, k, m.convention) {
                 mark_live_flag(set, names, mut m.no_r11)
                 if counted(b, consts, k) != None {
                     for x in uses {
@@ -378,14 +388,15 @@ fn register_limits(
             }
         }
     }
-    // Outside loops, keep rdx and r11 free for wide-copy counters across long spans.
+    if !native {
+        return
+    }
+    // Outside loops, keep rdx free for wide-copy counters across long spans.
     for x in 0u64 .. names {
         if !hot[x] && span[x] == NO_SPILL {
             m.no_rdx[x] = true
-            m.no_r11[x] = true
         }
     }
-    take m
 }
 
 // A drop is not a place a frame is captured at, so a name that lives across one has no word
@@ -495,15 +506,18 @@ fn rdx_clobber(b: ir.Body, k: u64) -> bool {
     }
 }
 
-fn r11_clobber(b: ir.Body, consts: List[Option[u64]], k: u64) -> bool {
+fn r11_clobber(b: ir.Body, consts: List[Option[u64]], k: u64, convention: Convention) -> bool {
     match b.insts[k] {
         ir.Call(..) => !machine.inline_call(b, k),
         ir.Drop(..) => true,
+        ir.Tick(..) => convention == Contained,
         ir.Binary(
             op: op,
+            ty: ty,
             fail: f,
             ..,
-        ) => op == ir.Div || op == ir.Rem || (f != None && counted(b, consts, k) != None),
+        ) => (op == ir.Div || op == ir.Rem) && signed(ty)
+            || (f != None || convention != X86Native) && counted(b, consts, k) != None,
         _ => false,
     }
 }
@@ -637,10 +651,9 @@ fn inst_place(b: ir.Body, k: u64) -> u32 {
     }
 }
 
-// The constants an immediate operand holds that are only ever the right operand of
-// arithmetic or a comparison, and the functions' numbers that are only ever the right operand
-// of a comparison. Selection makes each in r10 where it is used, and folds it
-// where it can, so it takes no register and is live nowhere else.
+// Foldable right operands need no home. Other integer constants compete for registers
+// as usual but can be made directly at each use if they would spill. Edges, calls with
+// parallel arguments and captured task words still need stable homes.
 fn remake_constants(
     b: ir.Body,
     mut f: frame.Frame,
@@ -650,6 +663,7 @@ fn remake_constants(
 ) {
     let mut remade: List[bool] = ir.empty_list()
     ir.fill(mut remade, live.names, false)
+    ir.fill(mut m.rebuild, live.names, false)
     let mut const_inst: List[u64] = ir.empty_list()
     if option.is_some(view notes) {
         ir.fill(mut const_inst, live.names, live.names)
@@ -660,6 +674,7 @@ fn remake_constants(
             let x = ir.value_name(r)
             let home_ok = b.task_base == 0 || f.homes[x] == frame.NO_HOME
             let s32_ok = int.wrapping_add(bits, 1u64 << 31) >> 32 == 0 || bits == 4294967295
+            m.rebuild[x] = home_ok
             remade[x] = home_ok && s32_ok
             if option.is_some(view notes) {
                 const_inst[x] = k
@@ -693,7 +708,7 @@ fn remake_constants(
                         1,
                         1,
                         0,
-                        "support 64-bit constant rematerialization or RIP-relative constant pool",
+                        "use a sign-extended 32-bit operand where possible to fold the constant into the instruction",
                         "reg.remake_too_wide",
                         "remake_constants",
                     )
@@ -711,18 +726,34 @@ fn remake_constants(
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     let consts = body_consts(b)
+    let mut blocks: List[u64] = ir.empty_list()
     for k in 0u64 .. list.len(b.insts) {
         match b.insts[k] {
             ir.Binary(left: l, right: r, ..) => {
-                ir.push(mut uses, ir.value_name(l))
-                if l == r || consts[ir.value_name(r)] == None {
-                    ir.push(mut uses, ir.value_name(r))
+                remade[ir.value_name(l)] = false
+                if consts[ir.value_name(r)] == None {
+                    remade[ir.value_name(r)] = false
                 }
             }
-            ir.Compare(left: l, right: r, ..) => {
-                ir.push(mut uses, ir.value_name(l))
-                if l == r {
-                    ir.push(mut uses, ir.value_name(r))
+            ir.Compare(left: l, ..) => {
+                remade[ir.value_name(l)] = false
+            }
+            ir.Call(call: c) if machine.inline_mul_wide(b, k) || machine.inline_div_wide(b, k) => {
+                let args = b.calls[int.widen(c.id)].args
+                for j in int.widen(args.start) .. ir.end(args) {
+                    if let ir.ByValue(v) = b.args[j] {
+                        let x = ir.value_name(v)
+                        remade[x] = false
+                        // One definition and one use in the same block can go straight
+                        // into the fixed operand register. Keep loop invariants hoisted.
+                        if m.rebuild[x] && !list.is_empty(m.cost) && m.cost[x] == 2 {
+                            if list.is_empty(blocks) {
+                                blocks = inst_blocks(b)
+                            }
+                            let word = live.entry[blocks[k] * live.words + x / 64]
+                            remade[x] = word & (1u64 << ir.narrow(x % 64)) == 0
+                        }
+                    }
                 }
             }
             // A constant count is part of the shift.
@@ -734,7 +765,7 @@ fn remake_constants(
         ir.terminator_uses(b, t, mut uses)
     }
     for x in uses {
-        if remade[x] && option.is_some(view notes) && const_inst[x] < list.len(b.insts) {
+        if m.rebuild[x] && option.is_some(view notes) && const_inst[x] < list.len(b.insts) {
             lower.note_decision_list(
                 mut notes,
                 inst_place(b, const_inst[x]),
@@ -743,18 +774,22 @@ fn remake_constants(
                 "select",
                 "reg_remake_non_rhs_use",
                 lower.Unsupported,
-                lower.evidence_detail("const_used_outside_rhs"),
+                lower.evidence_detail("const_needs_stable_home"),
                 1,
                 1,
                 0,
-                "allow rematerializing constants used outside binary/compare RHS",
+                "allow rematerializing constants at this use without disturbing parallel or memory operands",
                 "reg.remake_non_rhs",
                 "remake_constants",
             )
         }
         remade[x] = false
+        m.rebuild[x] = false
     }
     for x in 0u64 .. live.names {
+        if m.rebuild[x] && stays_home(f, m, x) {
+            remade[x] = true
+        }
         if remade[x] {
             f.homes[x] = frame.NO_HOME
             m
@@ -807,6 +842,10 @@ fn forget_homes(mut f: frame.Frame, gone: List[bool]) {
         f.at[i] = ir.Range(start: ir.narrow(start), len: ir.narrow(kept - start))
     }
     ir.truncate(mut f.saved, kept)
+}
+
+fn can_rebuild(m: Limits, x: u64) -> bool {
+    x < list.len(m.rebuild) && m.rebuild[x]
 }
 
 fn is_remade(m: Limits, x: u64) -> bool {
@@ -1089,6 +1128,10 @@ fn price_saves(m: Limits, mut h: Homes) {
         ) = h.locs[x] && (keeps(m.convention, r) || m.convention == X86Native && r == machine.R14) {
             let i: u64 = int.widen(r)
             if cost[i] <= 2 * m.entered {
+                if can_rebuild(m, x) {
+                    h.locs[x] = machine.Reg(machine.R10)
+                    continue
+                }
                 if slot[i] == 0 {
                     slot[i] = h.frame
                     h.frame += 8
@@ -1966,9 +2009,22 @@ pkg fn allocation_noted(
     }
     if internal || convention == ArmNative {
         price_saves(limits, mut homes)
-        if b.task_base == 0 || arm {
-            drop_homes(limits, mut f, mut homes)
+    }
+    if !arm {
+        let mut changed = false
+        for x in 0u64 .. names {
+            if limits.rebuild[x] && !limits.remade[x] && homes.locs[x] == machine.Reg(machine.R10) {
+                f.homes[x] = frame.NO_HOME
+                limits.remade[x] = true
+                changed = true
+            }
         }
+        if changed {
+            forget_names(mut live, limits.remade)
+        }
+    }
+    if (internal || convention == ArmNative) && (b.task_base == 0 || arm) {
+        drop_homes(limits, mut f, mut homes)
     }
     if !arm {
         let end = if list.is_empty(homes.slots) {

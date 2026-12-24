@@ -596,7 +596,14 @@ fn x86_loops_fill_rcx_and_move_it_only_for_a_shift_it_is_not_the_count_of() {
                 if shifts {
                     moved += count_moves(x86_homes(b).0)
                 }
-                let plans = x86_selections(b)
+                let mut plans = x86_selections(b)
+                if shifts {
+                    // The contained pool has fewer alternatives when cl is occupied.
+                    let contained = contained_plan_of(b)
+                    assert(direct_check.contained_plan(b, contained) == Ok(()))
+                    moved += count_moves(contained)
+                    list.push(mut plans, take contained)
+                }
                 for args in runs {
                     let want = busy_ran(shifts, width, count, args)
                     for p in plans {
@@ -1406,4 +1413,153 @@ fn arm_folds_refuse_a_read_whose_value_is_gone() {
         assert(got == Some(direct_aarch64.Unset(inst: k + 1, name: k + 2)))
     }
     assert(refused_fold(b, None, true) == Some(direct_aarch64.Unset(inst: 4, name: 2)))
+}
+
+@test
+fn x86_loop_edges_use_the_last_word_register_without_spilling() {
+    let args: List[u64] = [17, 91, 13]
+    for width in [9u64, 10u64, 11u64] {
+        let b = busy_loop("bitxor", width, 1)
+        let (p, h) = native_test_plan(b)
+        let mut held = false
+        for x in 5u64 .. 5 + 2 * width {
+            let machine.Reg(r) = h.locs[x] else {
+                fail("v\(x) spilled at width \(width)")
+            }
+            held = held || r == machine.R11
+        }
+        assert(held)
+        assert(direct_check.references([encoded(p, 0, 0)], 0) == Ok(()))
+        let expected = busy_ran(false, width, 1, args)
+        for plan in x86_selections(b) {
+            assert(x86_run(plan, args) == (expected, 0))
+        }
+        let ordinary = plan_of(b)
+        let contained = contained_plan_of(b)
+        assert(direct_check.plan(b, ordinary) == Ok(()))
+        assert(direct_check.contained_plan(b, contained) == Ok(()))
+        for (limit, homes) in [(9u64, clone(contained.homes)), (10u64, clone(ordinary.homes))] {
+            if width == limit {
+                assert(list.contains(homes, machine.Reg(machine.R11)))
+                for loc in homes {
+                    if let machine.Slot(_) = loc {
+                        fail("spilled at \(limit)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_spilled_constants_remake_both_inputs_but_keep_task_words() {
+    let factor = 11400714819323198485u64
+    for names in [9u64, 2050u64] {
+        let b = load(
+            "graph v1\nvalues \(names)\nb0(v0, v1):\n  v2 = const \(factor)\n  v3 = const 4294967294\n  v4 = sub v2, v0\n  v5 = bitxor v4, v3\n  v6 = lt u64 v2, v1\n  v7 = bitxor v5, v6\n  v8 = add v7, v2\n  return v8\n",
+        )
+        let (p, h, _) = result.unwrap(direct.native_selection_with(b, false))
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        assert(h.locs[2] == machine.Reg(machine.R10) && h.locs[3] == machine.Reg(machine.R10))
+        for n in [0u64, factor, int.U64_MAX] {
+            let low = int.wrapping_sub(factor, n) ^ 4294967294
+            let want = int.wrapping_add(
+                if n > factor {
+                    low ^ 1
+                } else {
+                    low
+                },
+                factor,
+            )
+            for q in x86_selections(b) {
+                assert(x86_run(q, [n, n]) == (want, 0))
+            }
+        }
+        let (_, held) = native_test_plan(b)
+        assert(held.locs[2] != machine.Reg(machine.R10))
+    }
+    let mut task = load(
+        "graph v1\nvalues 3\nb0(v0):\n  v1 = const \(factor)\n  step fail b1\n  v2 = bitxor v0, v1\n  return v2\nb1:\n  propagate\n",
+    )
+    task.task_base = lower.task_base(0)
+    let (plan, homes) = native_test_plan(task)
+    let (_, f) = result.unwrap(frame.full(task))
+    assert(f.homes[1] != frame.NO_HOME && homes.locs[1] == machine.Slot(f.homes[1]))
+    assert(x86_run(plan, [53]) == (factor ^ 53, 0))
+}
+
+@test
+fn x86_wide_operands_and_failure_edges_preserve_live_words() {
+    let product = lowered_first_body(
+        "fn high(x: u64) -> u64 { let (hi, _) = int.mul_wide(x, 11400714819323198485u64)\n hi }\n",
+    )
+    let (single, _) = native_test_plan(product)
+    let mut direct_input = false
+    for block in single.blocks {
+        for op in block.ops {
+            if let machine.Imm(dst: d, bits: 11400714819323198485) = op {
+                assert(d == machine.R10)
+                direct_input = true
+            }
+        }
+    }
+    assert(direct_input && x86_run(single, [int.U64_MAX]) == (11400714819323198484, 0))
+    let src =
+        #|fn scaled(x: u64) -> u64 {
+        #|    let (hi, lo) = int.mul_wide(x, 11400714819323198485u64)
+        #|    let Some((q, r)) = int.div_wide(hi, lo, 11400714819323198485u64) else { return 1 }
+        #|    q ^ r
+        #|}
+        #|
+    let body = lowered_first_body(src)
+    // A transfer into the high result register dies at mul. The following wide
+    // divide, in contrast, must keep its high input.
+    let (take plan, _) = native_test_plan(body)
+    let mut tight = take plan
+    let mut inserted = false
+    for i in 0u64 .. list.len(tight.blocks) {
+        for j in 0u64 .. list.len(tight.blocks[i].ops) {
+            if let machine.Wide(op: machine.UMul) = tight.blocks[i].ops[j] {
+                list.insert(
+                    mut tight.blocks[i].ops,
+                    j,
+                    machine.Imm(dst: machine.RDX, bits: 0x123456789),
+                )
+                inserted = true
+                break
+            }
+        }
+    }
+    assert(inserted)
+    x86_64.tighten(mut tight)
+    for block in tight.blocks {
+        for op in block.ops {
+            if let machine.Imm(dst: d, bits: 0x123456789) = op && d == machine.RDX {
+                fail("dead high word before multiply")
+            }
+        }
+    }
+    assert(x86_run(tight, [int.U64_MAX]) == (int.U64_MAX, 0))
+    for p in x86_selections(body) {
+        for x in [0u64, 1u64, 4294967297u64, int.U64_MAX] {
+            assert(x86_run(p, [x]) == (x, 0))
+        }
+    }
+    let b = load(
+        "graph v1\nvalues 9\naddr a0 = s0\naddr a1 = s0\nb0(v0, v1):\n  v2 = const 9223372036854775811\n  v3 = bitxor v0, v2\n  address a0\n  store a0, v3\n  v4 = call f1 (v0) fail b1\n  v5 = shl u64 v4, v1 fail b1\n  address a1\n  v6 = read a1\n  v7 = add v5, v6\n  v8 = bitxor v7, v3\n  return v8\nb1:\n  return v3\n",
+    )
+    for p in x86_selections(b) {
+        for x in 0u64 .. 14 {
+            let (value, status) = x86_callee(x)
+            let saved = x ^ 9223372036854775811
+            for n in [1u64, 63u64, 64u64] {
+                let want = if status != 0 || n >= 64 {
+                    saved
+                } else {
+                    int.wrapping_add(value << int.narrow(n), saved) ^ saved
+                }
+                assert(x86_run(p, [x, n]) == (want, 0))
+            }
+        }
+    }
 }
