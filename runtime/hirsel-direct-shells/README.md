@@ -658,6 +658,7 @@ pointers. TLS keys are borrowed Secret designations.
 
 | Op | Mode | Operation | Operand words in order | Outcome.value | Outcome.written |
 |---|---|---|---|---|---|
+| 185 | 0 | env.get, with the Env handle | the name's descriptor, not an array | the value's descriptor, or 0 when unset | 0 |
 | 220 | 0 | connect | socket, name*, trust, roots*, alpn*, until, clock, deadline, profile, receipt-out, peer-out[4] | TLS socket | selection |
 | 220 | 1 | connect_presenting | same 14 words, chain*, key | TLS socket | selection |
 | 220 | 2 | connect_over | read half, name*, trust, roots*, alpn*, until, clock, deadline, 0, receipt-out, peer-out[4], write half | TLS socket | selection |
@@ -1580,7 +1581,8 @@ First, startup compares every `env:` source with the entry's Env patterns. A pro
 with such a source needs a kind 7 row for each Env parameter, after the entry's
 bound rows and in any order with the kind 26 rows. Its second word points to a slot
 (pointer, length) holding the comma-separated patterns. The row has no mask bit and
-matches no handle. A covered variable refuses with exit 103, and `EnvSecretOverlap`
+matches no handle. A recipe's kind 7 row has mask bit 7 and the patterns at offsets 152
+and 160 of `OsConfig`, and op 185 reads its variables. A covered variable refuses with exit 103, and `EnvSecretOverlap`
 on stderr names it. No pattern covers a
 [reserved name](../../docs/spec/launch.md#child-environments). The global ELF function `hirsel_core_launch_sources` reads each
 source and marks a shell that does all this.

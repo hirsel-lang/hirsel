@@ -1,11 +1,11 @@
-// Members the runtime itself serves: telemetry, launch arguments, shared
-// secrets and checksums. A telemetry record is copied out field by field,
+// Members the runtime itself serves: telemetry, launch arguments, the
+// environment, shared secrets and checksums. A telemetry record is copied out field by field,
 // because its bytes are packed in declaration order and a layout's are not.
 const RECORD_ROW: u32 = 0xefffffff
 
 const RECORD_BYTES: u64 = 240
 
-// Each formal is a word `w`, the arguments' grant `a`, a u32 `s`, or a lent
+// Each formal is a word `w`, the grant `a` of Args or `e` of Env, a u32 `s`, or a lent
 // `r` or writable `m` pointer. An operation over words alone has its row in
 // `source.recipe_operations`.
 fn runtime_form(op: u8) -> Option[(String, String)] {
@@ -15,6 +15,7 @@ fn runtime_form(op: u8) -> Option[(String, String)] {
         67 | 151 => Some(("srw", "s")),
         131 => Some(("srw", "")),
         133 => Some(("wsrw", "")),
+        210 => Some(("er", "rw")),
         _ => None,
     }
 }
@@ -32,7 +33,7 @@ fn runtime_member_signature(
     let mut data: Bytes = [ir.narrow(string.byte_len(params))]
     let mut row = 0u64
     for k in string.as_bytes(params) {
-        if k == b'w' || k == b's' || k == b'a' {
+        if k == b'w' || k == b's' || k == b'a' || k == b'e' {
             ir.put_bytes3(
                 mut data,
                 0u8,
@@ -40,6 +41,7 @@ fn runtime_member_signature(
                 match k {
                     b'w' => 9,
                     b's' => 8,
+                    b'e' => source.recipe_operations.ENV,
                     _ => source.recipe_operations.ARGS,
                 },
             )
@@ -80,6 +82,7 @@ type RuntimeMember: plain + key =
     | CounterCells(u32)
     | ArgumentCount
     | ArgumentAt
+    | Variable
     | SharedSecret
     | Checksum(u8)
     | RootLimit
@@ -105,6 +108,9 @@ fn runtime_member(
     }
     if kind == check.ARGS_GET {
         return Some(ArgumentAt)
+    }
+    if kind == check.ENV_CALL && c.target[i] == check.ENV_GET {
+        return Some(Variable)
     }
     let (q, n) = check.intrinsic_member(m, f)?
     match (check.token_text(m, q), check.token_text(m, n)) {
@@ -148,7 +154,14 @@ fn runtime_member_call(
             word_op(mut w, 20, v, [n])
             n
         },
-        ArgumentAt => argument_view(c, ids, mut w, v, ty, output)?,
+        ArgumentAt => {
+            let found = pointer(mut w, ids.text)
+            ptr_runtime_call(mut w, 21, ids.text, 0, 0, v, [found])
+            let (dst, row) = result_slot(c, ids, mut w, ty, output)?
+            optional_text(c, ids, mut w, dst, found)?
+            address_of(mut w, dst, row)
+        },
+        Variable => variable(c, ids, mut w, v, ty, output)?,
         SharedSecret => {
             let lane = handle_lane(source.recipe_operations.SECRET)
             let from = c.types[int.widen(m.args[first].value.index)]
@@ -169,7 +182,7 @@ fn runtime_member_call(
             work_steps(mut w, ids, n, 12, 1)?
             let data = map_data_pointer(mut w, v[1], ids.storage, false)
             let sum = register(mut w, types.U32)?
-            ptr_runtime_call(mut w, op, ids.storage, 0, 0, [v[0], data, n], sum)
+            ptr_runtime_call(mut w, op, ids.storage, 0, 0, [v[0], data, n], [sum])
             sum
         },
         RootLimit => word_query(mut w, 202)?,
@@ -197,22 +210,19 @@ fn operand_field(
     read(mut w, at, t)
 }
 
-fn argument_view(
+// Fill the Option at `dst` with a view of the text at `found`, which is null for none.
+fn optional_text(
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
-    v: List[u32],
-    ty: u32,
-    output: u32,
-) -> Result[u32, Issue] {
-    let found = pointer(mut w, ids.text)
-    ptr_runtime_call(mut w, 21, ids.text, 0, 0, v, found)
+    dst: u32,
+    found: u32,
+) -> Result[(), Issue] {
     let absent = pointer(mut w, ids.text)
     op(mut w, 0)
     id(mut w, absent)
     operand_bits(mut w, 0u64)
     let present = binary(mut w, source.syntax.NE, types.U64, found, absent)?
-    let (dst, row) = result_slot(c, ids, mut w, ty, output)?
     let some = block(mut w)
     let none = block(mut w)
     let done = block(mut w)
@@ -226,6 +236,58 @@ fn argument_view(
     let to = field_place(c, ids, mut w, dst, 1, 0, types.STRING)?
     let from = declared_place(mut w, 1, found, ids.text)
     transfer(mut w, to, from)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(())
+}
+
+// The host answers status 0, or 1 for a name outside the grant, 2 for a value that is not UTF-8
+// and 3 when it has no memory for the view.
+fn variable(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: List[u32],
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let found = pointer(mut w, ids.text)
+    let status = register(mut w, types.U64)?
+    let name = address_of(mut w, v[1], ids.text)
+    ptr_runtime_call(mut w, 210, ids.text, ids.text, 0, [v[0], name], [found, status])
+    let zero = literal(mut w, types.U64, 0)?
+    let three = literal(mut w, types.U64, 3)?
+    let held = binary(mut w, source.syntax.NE, types.U64, status, three)?
+    let size = literal(mut w, types.U64, 80)?
+    require_capacity(mut w, held, size, zero)?
+    let (dst, row) = result_slot(c, ids, mut w, ty, output)?
+    let good = block(mut w)
+    let bad = block(mut w)
+    let done = block(mut w)
+    let answered = binary(mut w, source.syntax.EQ, types.U64, status, zero)?
+    split(mut w, answered, good, bad)
+    start(mut w, bad, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    let one = literal(mut w, types.U64, 1)?
+    let outside = binary(mut w, source.syntax.EQ, types.U64, status, one)?
+    let denied = block(mut w)
+    let other = block(mut w)
+    split(mut w, outside, denied, other)
+    for (arm, target) in [(0u32, denied), (1u32, other)] {
+        start(mut w, target, 0)
+        set_case(mut w, error, arm)
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    let text = field_place(c, ids, mut w, dst, 0, 0, ok)?
+    optional_text(c, ids, mut w, text, found)?
     end(mut w, 64)
     edge(mut w, done)
     start(mut w, done, 0)
@@ -287,7 +349,7 @@ fn telemetry_member(
     } else {
         133
     }
-    ptr_runtime_call(mut w, request, record, 0, 0, row, check.NONE)
+    ptr_runtime_call(mut w, request, record, 0, 0, row, ir.empty_list())
     Ok(check.NONE)
 }
 
