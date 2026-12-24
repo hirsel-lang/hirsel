@@ -220,8 +220,10 @@ pub type CausesResult {
     // Why no cause is ranked.
     withheld: Option[String],
     largest: LargestCause,
-    // The time in incomplete stacks, and the part of it that the largest cause may add to its own.
+    // The time in incomplete stacks, the part of it whose stacks lack only their callers, and the
+    // part that the largest cause may add to its own.
     incomplete_ns: u64,
+    apart_ns: u64,
     largest_hidden_ns: u64,
     confidence: String,
     confidence_reason: String,
@@ -667,6 +669,7 @@ fn charge_stack(p: hprof_format.Hprof, callsite: u64) -> Charge {
 type Charges {
     known: Map[u64, u64],
     all: List[Charge],
+    apart: StacksApart,
 }
 
 fn charge_of(p: hprof_format.Hprof, mut c: Charges, callsite: u64) -> u64 {
@@ -690,7 +693,24 @@ type CpuRow {
     routines: Map[String, (u64, u64)],
     stacks: Map[u64, u64],
     // The part of `weight` in incomplete stacks, for a row that is no line of the program.
-    unplaced: u64,
+    unplaced: Lacking,
+    // Whether it is a function that runs in C calls.
+    inside: bool,
+}
+
+// A weight in incomplete stacks. `apart` is the part whose stacks lack only their callers.
+type Lacking {
+    all: u64,
+    apart: u64,
+}
+
+fn add_lacking(mut t: Lacking, end: StackEnd, weight: u64) noalloc {
+    if end != Whole {
+        t.all += weight
+    }
+    if end == Apart {
+        t.apart += weight
+    }
 }
 
 type CpuTable {
@@ -703,8 +723,8 @@ type CpuTable {
     charged: List[(u64, u64)],
     // The weight in incomplete stacks, and the part of it that no line of the program pays for.
     // The profiler's own work is in neither.
-    incomplete: u64,
-    unplaced: u64,
+    incomplete: Lacking,
+    unplaced: Lacking,
 }
 
 const KERNEL_EDGE: String = "entering or leaving the kernel"
@@ -734,6 +754,17 @@ fn unnamed_place(p: hprof_format.Hprof, sample: u64) -> String {
     clone("no mapped image")
 }
 
+fn runs_in_calls(p: hprof_format.Hprof, apart: StacksApart, callsite: u64) -> bool {
+    let function = scoped fn() -> Option[u64] {
+        let site = hprof_format.find_callsite(p, callsite)?
+        hprof_format.find_frame(p, site.frame_id)?.function_id
+    }
+    match function() {
+        Some(f) => map.contains(apart.inside, f),
+        None => false,
+    }
+}
+
 fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u64, weight: u64) {
     t.total += weight
     let callsite = p.cpu_samples[sample].callsite_id
@@ -742,14 +773,10 @@ fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u6
         t.profiler += weight
         return
     }
-    let cut = if stack_whole(p.cpu_samples[sample]) {
-        0u64
-    } else {
-        weight
-    }
-    t.incomplete += cut
+    let end = stack_end(c.apart, p.cpu_samples[sample])
+    add_lacking(mut t.incomplete, end, weight)
     if option.is_none(c.all[ci].payer) {
-        t.unplaced += cut
+        add_lacking(mut t.unplaced, end, weight)
     }
     let payer = match (clone(c.all[ci].payer), clone(c.all[ci].routine)) {
         (Some(payer), _) => take payer,
@@ -775,7 +802,8 @@ fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u6
                     site: 0,
                     routines: map.new(),
                     stacks: map.new(),
-                    unplaced: 0,
+                    unplaced: Lacking(all: 0, apart: 0),
+                    inside: option.is_none(c.all[ci].payer) && runs_in_calls(p, c.apart, callsite),
                 ),
             )
             i
@@ -783,7 +811,7 @@ fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u6
     }
     t.rows[i].weight += weight
     if option.is_none(c.all[ci].payer) {
-        t.rows[i].unplaced += cut
+        add_lacking(mut t.rows[i].unplaced, end, weight)
     }
     list.push(mut t.rows[i].samples, sample)
     let had = option.unwrap_or(option.copied(map.get(t.rows[i].stacks, callsite)), 0u64)
@@ -848,7 +876,7 @@ fn unplaced_of(t: CpuTable, payer: Payer) -> u64 {
     let Some(i) = option.copied(map.get(t.index, payer)) else {
         return 0
     }
-    t.rows[i].unplaced
+    t.rows[i].unplaced.all
 }
 
 fn new_cpu_table() -> CpuTable {
@@ -859,8 +887,8 @@ fn new_cpu_table() -> CpuTable {
         profiler: 0,
         unnamed: map.new(),
         charged: [],
-        incomplete: 0,
-        unplaced: 0,
+        incomplete: Lacking(all: 0, apart: 0),
+        unplaced: Lacking(all: 0, apart: 0),
     )
 }
 
@@ -1237,10 +1265,12 @@ fn line_remarks(p: hprof_format.Hprof, payer: Payer) -> Result[List[CostRow], St
 // What a task runs: the outermost program function seen in its samples.
 fn task_names(p: hprof_format.Hprof) -> Map[u64, String] {
     let by_tid = running_by_thread(p)
+    let apart = stacks_apart(p)
     let mut out: Map[u64, String] = map.new()
     for s in p.cpu_samples {
-        // Only a stack unwound to the start of its fiber shows what the task runs.
+        // Only a stack unwound to the start of its task shows what the task runs.
         if s.unwind_status != "fiber_root"
+            || map.contains(apart.sites, s.callsite_id)
             || s.thread_id == 0
             || s.thread_id > list.len(p.threads) {
             continue
@@ -1780,7 +1810,7 @@ fn shown_incomplete(
     let mut weight = unplaced_of(t, payer)
     for (sample, more) in t.charged {
         let s = view p.cpu_samples[sample]
-        if stack_whole(s) {
+        if stack_end(c.apart, s) == Whole {
             continue
         }
         let ci = charge_of(p, mut c, s.callsite_id)
@@ -1791,7 +1821,7 @@ fn shown_incomplete(
     }
     let mut ns = scaled(weight, t.total, on_cpu)
     for x in blocked {
-        if x.payer == payer && cut_short(p, x) {
+        if x.payer == payer && cut_short(p, c.apart, x) {
             ns += x.ns
         }
     }
@@ -1863,7 +1893,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     let tasks_recorded = !list.is_empty(p.task_slices)
     let missing = hprof_format.later_tasks_missing(p)
     let by_thread = samples_by_thread(p, q.primary_event)
-    let mut charges = Charges(known: map.new(), all: [])
+    let mut charges = Charges(known: map.new(), all: [], apart: stacks_apart(p))
     let mut w = new_walk()
     let mut off: List[CauseRow] = []
     let mut blocked: List[BlockedLine] = []
@@ -1914,10 +1944,19 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         charged += r.ns
     }
     charge_blocked(p, mut rows, blocked)
-    let unplaced = scaled(table.unplaced, table.total, sampled_ns)
+    let unplaced = scaled(table.unplaced.all, table.total, sampled_ns)
     for i in 0u64 .. list.len(rows) {
-        let own = scaled(unplaced_of(table, rows[i].payer), table.total, sampled_ns)
-        rows[i].hidden_ns = unplaced - own
+        let mut all = table.unplaced.all
+        let mut own = 0u64
+        if let Some(at) = option.copied(map.get(table.index, rows[i].payer)) {
+            own = table.rows[at].unplaced.all
+            if table.rows[at].inside {
+                all -= table.unplaced.apart
+                own -= table.rows[at].unplaced.apart
+            }
+        }
+        let shown = scaled(own, table.total, sampled_ns)
+        rows[i].hidden_ns = scaled(all, table.total, sampled_ns) - shown
     }
     let profiler = scaled(table.profiler, table.total, sampled_ns)
     let mut unnamed = 0u64
@@ -2173,7 +2212,8 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         coverage: coverage,
         withheld: withheld,
         largest: largest,
-        incomplete_ns: scaled(table.incomplete, table.total, sampled_ns),
+        incomplete_ns: scaled(table.incomplete.all, table.total, sampled_ns),
+        apart_ns: scaled(table.incomplete.apart, table.total, sampled_ns),
         largest_hidden_ns: hidden,
         confidence: confidence,
         confidence_reason: reason,
@@ -2410,6 +2450,8 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
     )
     if r.incomplete_ns != 0 {
         write_count_field(mut b, "incomplete_stacks_ns", r.incomplete_ns)
+        write_count_field(mut b, "callers_elsewhere_ns", r.apart_ns)
+        write_count_field(mut b, "unwind_failed_ns", r.incomplete_ns - r.apart_ns)
         write_count_field(mut b, "largest_may_add_ns", r.largest_hidden_ns)
     }
     std.json.builder_field_str(mut b, "confidence", r.confidence)
@@ -2620,6 +2662,27 @@ fn cause_text(mut out: String, rank: u64, x: CauseRow, r: CausesResult) {
     }
 }
 
+// Says how much time is in incomplete stacks, by why they are.
+fn incomplete_line(mut out: String, r: CausesResult) {
+    if r.incomplete_ns == 0 {
+        return
+    }
+    let mut parts: List[String] = []
+    for (
+        ns,
+        why,
+    ) in [(r.apart_ns, CALLERS_ELSEWHERE), (r.incomplete_ns - r.apart_ns, "the unwind failed")] {
+        if ns != 0 {
+            list.push(
+                mut parts, "\(duration_text(ns / std.order.max(r.windows, 1))) (\(share_text(ns, r.elapsed_ns))) because \(why)",
+            )
+        }
+    }
+    string.push(mut out, "  In incomplete stacks: ")
+    string.join(mut out, parts, ", and ")
+    string.push(mut out, ".\n")
+}
+
 // Says above a list what incomplete stacks could add to each of its times.
 fn minimums_text(mut out: String, what: String, hidden: u64, r: CausesResult) {
     if hidden != 0 {
@@ -2757,6 +2820,7 @@ pub fn causes_text(r: CausesResult) -> String {
         string.push(
             mut out, "\nLargest removable cause: \(name)\n  Removing it saves at most \(duration_text(saving / n))\(each_window(r)) (\(share_text(saving, r.elapsed_ns)))\(hidden).\n  Confidence that it is the largest: \(r.confidence), \(r.confidence_reason).\n",
         )
+        incomplete_line(mut out, r)
         if r.largest == FunctionCause {
             functions_text(mut out, r)
         }

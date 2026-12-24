@@ -317,7 +317,9 @@ value applies only to the interrupted frame.
 `contradictory` or `unknown`. A host stack
 can contain a Foreign or OS operation whose calling fiber is unreachable.
 A task's own stack ends at the runtime routine that entered the task, with
-the root `fiber` and the status `fiber_root`.
+the root `fiber` and the status `fiber_root`. The stack of C or guest code ends the same way at
+`enter_foreign` or `enter_guest`. There it does not show the
+[functions that made the call](#top-callers-and-callees).
 `unwind_status` is `ok`, `fiber_root`, `truncated_stack`, `missing_cfi`,
 `unknown_mapping`, `eval_error` or `not_attempted`. An undefined return address ends the
 walk. On Mach-O, a step out of the main image's `LC_MAIN` entry function to
@@ -925,7 +927,7 @@ The `truncated_stacks` warning applies when more than 0.5% of received CPU
 samples have truncated stacks (`stacks_truncated` divided by `samples_total`).
 Every truncated stack remains in the count. The `unresolved_symbols` and
 `unwind_failures` warnings apply when more than 1% of samples, and more than one,
-have no name or no complete stack. Any quality warning makes the verdict
+have no name or a stack whose unwind failed. Any quality warning makes the verdict
 `degraded`.
 
 `quality.cpu_classes` gives, for each event, the samples and the summed period
@@ -1000,7 +1002,8 @@ warning of `quality` in `coverage.warnings`, with those of the selection after t
 export carries each as a comment, `hirsel warning: NAME`, which `go tool pprof -comments` prints. One
 more comment gives the share of each event that is in [incomplete stacks](#top-callers-and-callees),
 since every cumulative total is then a minimum. The folded format has no place for either. In it, an
-incomplete stack starts at the function where its unwind stopped.
+incomplete stack starts at the function where its unwind stopped, or at the runtime routine that
+runs the C or guest code.
 
 ### Summary and schema
 
@@ -1128,13 +1131,14 @@ removed, and the code that replaces it has a cost.
 
 A cause may also have time in stacks that are [incomplete](#top-callers-and-callees) and do not show
 it. The text then adds that time to the saving, and says above each list that its times are
-minimums. In the data, `incomplete_stacks_ns` is the time of all incomplete stacks and
+minimums. In the data, `incomplete_stacks_ns` is the time of all incomplete stacks,
+`callers_elsewhere_ns` and `unwind_failed_ns` are its parts by reason, and
 `largest_may_add_ns` the part that may belong to the headline. In `causes` and `operations`,
 `may_add_ns` is the time of the incomplete stacks that no line is charged for, which may be the
 row's too. It is absent when there is none. `ns_is_minimum` is true for each function that some
 incomplete stack does not show. Every `saving_at_most_ns_per_window` includes this time.
 
-Allocations follow the same rule. The capture counts the allocations with incomplete stacks and does
+Allocations follow the same rule. The capture counts the allocations with failed unwinds and does
 not say which they are. In the `memory` of a cause, `may_add_allocations` and `may_add_bytes` are the
 most that such allocations could add to the line. They are absent when every allocation shows a line
 or has a complete stack.
@@ -1165,18 +1169,29 @@ and `prof callees` follow sampled stacks up to the depth selected with
 `--depth`, which defaults to 5. A selector that names no function in the capture
 is an error. A function without samples has no rows.
 
-**Totals that are minimums.** A stack is incomplete when its `unwind_status` is neither `ok` nor
-`fiber_root`, or when its sample is contradictory. Any function may have been running above the
-place where the unwind stopped, so its time in that stack may be missing from its inclusive total.
+**Totals that are minimums.** A stack is incomplete for one of two reasons:
+
+- The unwind failed: its `unwind_status` is neither `ok` nor `fiber_root`, or its sample is
+  contradictory. Any function may have been running above the place where the unwind stopped.
+- Its callers are elsewhere: it was unwound to its end, and the runtime runs that code on another
+  stack than its caller's. This is so for a C function, whether the runtime calls it on the
+  thread of the task (`enter_foreign`) or on a helper thread (`invoke_foreign`), and for guest
+  code (`enter_guest`). The Hirsel functions that made the call are not on the stack. A helper
+  thread's own work, such as waiting for a call, has no caller elsewhere, so its stack is complete.
+
+The time of a function in such a stack may be missing from its inclusive total.
 `inclusive_total_is_minimum` in `prof top` and in the hotspots of `prof summary` is then true, and so
 is `total_is_minimum` in `prof callers` and `prof callees`. A function, or a pair of functions, that
-is in every incomplete stack of the event is missing from none, so its total is exact.
+is in every incomplete stack of the event is missing from none, so its total is exact. A function
+seen running in a C call cannot be a caller that is elsewhere, because C code does not call back
+into the program. Only a failed unwind makes its total a minimum.
 
 `incomplete_stacks` gives the `samples` and `period` of these stacks and their `fraction` of the
-event. A true total is at most the listed one plus that period. The object is in the `coverage` of
-`prof top` and `prof summary`, and at the top of the result of `prof callers`, `prof callees` and
-`prof costs`, whose `with_callees` figures are minimums in the same way. It is absent when every
-stack is complete.
+event. Its `callers_elsewhere` and `unwind_failed` give the samples and period of each reason. Only
+failed unwinds count towards the `unwind_failures` warning. A true total is at most the listed one
+plus that period. The object is in the `coverage` of `prof top` and `prof summary`, and at the top
+of the result of `prof callers`, `prof callees` and `prof costs`, whose `with_callees` figures are
+minimums in the same way. It is absent when every stack is complete.
 
 The `allocations` of `prof costs` also include those of callees. `incomplete_allocation_stacks`, beside
 `incomplete_stacks`, is how many allocations may be missing from them. The capture does not record

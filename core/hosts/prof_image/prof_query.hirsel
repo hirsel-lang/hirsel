@@ -105,15 +105,22 @@ fn require_counter(p: hprof_format.Hprof, key: String) -> Result[u64, String] {
     }
 }
 
-// Allocations whose stack was cut or could not be walked. The capture counts them and does not say
-// which rows they are in.
+// Allocations whose stack was cut or could not be walked, or lacks its callers. The capture counts
+// the first two and does not say which rows they are in.
 fn incomplete_memory_stacks(p: hprof_format.Hprof) -> Result[u64, String] {
     if option.is_none(hprof_format.meta_get(p, "mem_mode")) {
         return Ok(0)
     }
     let cut = option.unwrap_or(hprof_format.meta_u64(p, "mem_stacks_truncated")?, 0)
     let failed = option.unwrap_or(hprof_format.meta_u64(p, "mem_unwind_failed")?, 0)
-    Ok(cut + failed)
+    let apart = stacks_apart(p)
+    let mut count = cut + failed
+    for a in p.mem_alloc_agg {
+        if map.contains(apart.sites, a.callsite_id) {
+            count += a.observed_count
+        }
+    }
+    Ok(count)
 }
 
 // --- CPU sample classes ---
@@ -121,6 +128,14 @@ fn incomplete_memory_stacks(p: hprof_format.Hprof) -> Result[u64, String] {
 pub type ClassWeight {
     samples: u64,
     period: u64,
+}
+
+// The samples whose stacks lack a function that was running.
+pub type Incomplete {
+    samples: u64,
+    period: u64,
+    // The part whose stacks are whole but not their callers'. The unwind failed for the rest.
+    apart: ClassWeight,
 }
 
 // One event's samples split two ways, by class and by what decided the class.
@@ -137,8 +152,7 @@ pub type EventClasses {
     by_address: ClassWeight,
     by_neither: ClassWeight,
     attributable: ClassWeight,
-    // The samples whose stacks do not reach a root.
-    incomplete: ClassWeight,
+    incomplete: Incomplete,
     // Its sample count if every sample had the same period, so that the tiny
     // first periods the kernel takes to find the rate add next to nothing.
     evidence: f64,
@@ -157,11 +171,117 @@ fn add_class(mut w: ClassWeight, period: u64) -> Result[(), String] {
     Ok(())
 }
 
-// Whether every function that was running is on the sample's stack. The profiler can't place a
-// contradictory sample, so its stack says nothing.
-fn stack_whole(s: hprof_format.CpuSampleRow) -> bool noalloc {
-    s.class != hprof_format.ContradictoryClass
-        && (s.unwind_status == "ok" || s.unwind_status == "fiber_root")
+// The runtime runs C code and guest code on stacks apart from their callers'. Such a stack is
+// whole, and the functions that led to it are on none that the capture has.
+type StacksApart {
+    sites: Map[u64, ()],
+    // The functions that were running in a C call. None of them can be a caller that is missing,
+    // since C code does not call back into the program.
+    inside: Map[u64, ()],
+}
+
+fn stacks_apart(p: hprof_format.Hprof) -> StacksApart {
+    let mut out = StacksApart(sites: map.new(), inside: map.new())
+    let mut foreign: Map[u64, bool] = map.new()
+    for f in p.functions {
+        if demangle.runs_foreign(f.name) || f.name == "enter_guest" {
+            map.insert(mut foreign, f.id, f.name != "enter_guest")
+        }
+    }
+    if map.is_empty(foreign) {
+        return out
+    }
+    let mut calls: Map[u64, ()] = map.new()
+    // A callsite follows its parent.
+    for c in p.callsites {
+        let function = match hprof_format.find_frame(p, c.frame_id) {
+            Some(frame) => frame.function_id,
+            None => None,
+        }
+        let mut apart = false
+        let mut call = false
+        if let Some(parent) = c.parent_id {
+            apart = map.contains(out.sites, parent)
+            call = map.contains(calls, parent)
+        }
+        if let Some(f) = function {
+            if let Some(is_call) = option.copied(map.get(foreign, f)) {
+                apart = true
+                call = call || is_call
+            }
+            if call {
+                map.insert(mut out.inside, f, ())
+            }
+        }
+        if apart {
+            map.insert(mut out.sites, c.id, ())
+        }
+        if call {
+            map.insert(mut calls, c.id, ())
+        }
+    }
+    take out
+}
+
+type StackEnd: key = Whole | Apart | Failed
+
+// Whether every function that was running is on the sample's stack, and if not, why. The profiler
+// can't place a contradictory sample, so its stack says nothing.
+fn stack_end(t: StacksApart, s: hprof_format.CpuSampleRow) -> StackEnd noalloc {
+    if s.class == hprof_format.ContradictoryClass
+        || s.unwind_status != "ok" && s.unwind_status != "fiber_root" {
+        Failed
+    } else if map.contains(t.sites, s.callsite_id) {
+        Apart
+    } else {
+        Whole
+    }
+}
+
+fn new_incomplete() -> Incomplete {
+    Incomplete(samples: 0, period: 0, apart: ClassWeight(samples: 0, period: 0))
+}
+
+fn add_incomplete(mut w: Incomplete, end: StackEnd, period: u64) -> Result[(), String] {
+    if end == Whole {
+        return Ok(())
+    }
+    let Some(sum) = int.checked_add(w.period, period) else {
+        return Error("CPU sample periods exceed u64")
+    }
+    w.samples += 1
+    w.period = sum
+    if end == Apart {
+        add_class(mut w.apart, period)?
+    }
+    Ok(())
+}
+
+// How many incomplete stacks a function or a pair of them is in, by why they are incomplete.
+type Seen {
+    apart: u64,
+    failed: u64,
+}
+
+fn seen_in(end: StackEnd) -> Seen noalloc {
+    Seen(
+        apart: if end == Apart {
+            1
+        } else {
+            0
+        },
+        failed: if end == Failed {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+// Whether an incomplete stack may lack a function that is in `seen` of them. `inside` says that it
+// runs in C calls.
+fn may_miss(all: Incomplete, seen: Seen, inside: bool) -> bool noalloc {
+    seen.failed < all.samples - all.apart.samples || !inside && seen.apart < all.apart.samples
 }
 
 fn leaf_named(p: hprof_format.Hprof, callsite: u64) -> bool {
@@ -188,7 +308,7 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
         by_address: clone(none),
         by_neither: clone(none),
         attributable: clone(none),
-        incomplete: clone(none),
+        incomplete: new_incomplete(),
         evidence: 0.0,
         totals: cpu_totals(p, event)?,
         primary: match hprof_format.meta_get(p, "primary_event") {
@@ -196,6 +316,7 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
             _ => None,
         },
     )
+    let apart = stacks_apart(p)
     let mut named: Map[u64, bool] = map.new()
     let mut squares: f64 = 0.0
     for s in p.cpu_samples {
@@ -203,9 +324,7 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
             continue
         }
         add_class(mut out.total, s.period)?
-        if !stack_whole(s) {
-            add_class(mut out.incomplete, s.period)?
-        }
+        add_incomplete(mut out.incomplete, stack_end(apart, s), s.period)?
         let period: f64 = float.from_int(s.period)
         squares += period * period
         let mut placed = false
@@ -262,7 +381,7 @@ fn write_weight(mut b: std.json.Builder, key: String, w: ClassWeight) {
 }
 
 // The weight that an inclusive total can be too low by, or nothing when every stack is whole.
-fn write_incomplete(mut b: std.json.Builder, key: String, w: ClassWeight, total: u64) {
+fn write_incomplete(mut b: std.json.Builder, key: String, w: Incomplete, total: u64) {
     if w.samples == 0 {
         return
     }
@@ -273,17 +392,38 @@ fn write_incomplete(mut b: std.json.Builder, key: String, w: ClassWeight, total:
     prof_export.write_count(mut b, w.period)
     std.json.builder_key(mut b, "fraction")
     prof_export.write_ratio(mut b, w.period, total, 1.0)
+    write_weight(mut b, "callers_elsewhere", w.apart)
+    let failed = ClassWeight(
+        samples: w.samples - w.apart.samples,
+        period: w.period - w.apart.period,
+    )
+    write_weight(mut b, "unwind_failed", failed)
     std.json.end_object(mut b)
 }
 
-pub fn incomplete_share(w: ClassWeight, total: u64) -> String {
-    let text = share_text(w.period, total)
+fn some_share(part: u64, total: u64) -> String {
+    let text = share_text(part, total)
     if text == "0.0%" {
         "less than 0.1%"
     } else {
         text
     }
 }
+
+// How much is in incomplete stacks and why they are.
+pub fn incomplete_text(w: Incomplete, total: u64) -> String {
+    let share = some_share(w.period, total)
+    let why = if w.apart.samples == 0 {
+        "the unwind failed"
+    } else if w.apart.samples == w.samples {
+        CALLERS_ELSEWHERE
+    } else {
+        "\(some_share(w.apart.period, total)): \(CALLERS_ELSEWHERE); \(some_share(w.period - w.apart.period, total)): the unwind failed"
+    }
+    "\(share) is in incomplete stacks (\(why))"
+}
+
+const CALLERS_ELSEWHERE: String = "the callers of C or guest code are not on its stack"
 
 fn write_classes(mut b: std.json.Builder, c: EventClasses) {
     std.json.begin_object(mut b)
@@ -739,7 +879,9 @@ pub type TotalRow {
     sample_count: u64,
     self_count: u64,
     // The part of `sample_count` in incomplete stacks.
-    incomplete_count: u64,
+    incomplete: Seen,
+    // Whether it runs in C calls.
+    inside: bool,
     // Other stacks are incomplete or have a gap where this function may stand, so its inclusive
     // total is at least this much.
     is_minimum: bool,
@@ -763,18 +905,16 @@ pub fn compute_totals(
 ) -> Result[List[TotalRow], String] {
     let mut rows: List[TotalRow] = list.new()
     let gaps = has_gaps(p)
-    let mut incomplete = 0u64
+    let apart = stacks_apart(p)
+    let mut incomplete = new_incomplete()
     for si in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[si]
         if s.event != event {
             continue
         }
-        let cut = if stack_whole(s) {
-            0u64
-        } else {
-            1u64
-        }
-        incomplete += cut
+        let end = stack_end(apart, s)
+        add_incomplete(mut incomplete, end, s.period)?
+        let cut = seen_in(end)
         if s.class == hprof_format.ContradictoryClass {
             continue
         }
@@ -823,7 +963,8 @@ pub fn compute_totals(
                                     rows[ri].self_total += self_add
                                     rows[ri].inclusive_total += s.period
                                     rows[ri].sample_count += 1
-                                    rows[ri].incomplete_count += cut
+                                    rows[ri].incomplete.apart += cut.apart
+                                    rows[ri].incomplete.failed += cut.failed
                                     if is_leaf {
                                         rows[ri].self_count += 1
                                     }
@@ -844,7 +985,11 @@ pub fn compute_totals(
                                         } else {
                                             0u64
                                         },
-                                        incomplete_count: cut,
+                                        incomplete: clone(cut),
+                                        inside: match fr.function_id {
+                                            Some(f) => map.contains(apart.inside, f),
+                                            None => false,
+                                        },
                                         is_minimum: gaps
                                             && match nm_opt {
                                                 Some(nm) => demangle.calls_runtime_entry(nm),
@@ -863,7 +1008,9 @@ pub fn compute_totals(
     }
     // Only a function in every incomplete stack can't be missing from one.
     for i in 0u64 .. list.len(rows) {
-        rows[i].is_minimum = rows[i].is_minimum || rows[i].incomplete_count < incomplete
+        rows[i]
+            .is_minimum = rows[i].is_minimum
+            || may_miss(incomplete, rows[i].incomplete, rows[i].inside)
     }
     std.list.sort_stable(
         mut rows,

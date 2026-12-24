@@ -1153,7 +1153,11 @@ fn stack_site(mut b: prof_import.ProfileBuilder, code: u64, stack: String) -> u6
         } else {
             "app/\(name)"
         }
-        let f = prof_import.intern_function(mut b, Some(path), name, name, "hirsel")
+        let f = if line == 0 && !string.contains(path, "/") {
+            prof_import.intern_function(mut b, None, name, name, "foreign")
+        } else {
+            prof_import.intern_function(mut b, Some(path), name, name, "hirsel")
+        }
         let frame = prof_import.intern_frame(
             mut b,
             Some(code),
@@ -1420,6 +1424,147 @@ fn incomplete_stacks_limit_what_a_ranking_may_claim() {
         )
         assert(string.contains(json, "\"may_add_") == cut, json)
         assert(string.contains(text, "minimums") == cut, text)
+    }
+}
+
+// 30 of 100 samples are in C or guest code, on stacks that end where the runtime left the stack of
+// their caller. The profiler unwound them, and still nobody can say which line made the call.
+@test
+fn code_on_a_stack_of_its_own_hides_its_callers() {
+    let stacks = joined([
+        in_turn(["enter_root:0 main:2 hot:40"], 50),
+        in_turn(["enter_foreign:0 step:0"], 10),
+        in_turn(["enter_foreign:0 step:0 compare:0"], 6),
+        in_turn(["foreign_helper:0 run_foreign:0 invoke_foreign:0 step:0 compare:0"], 4),
+        // A helper thread's own work has no caller elsewhere.
+        in_turn(["foreign_helper:0 run_foreign:0 lock:0"], 10),
+        in_turn(["enter_guest:0 compute:0"], 10),
+        in_turn(["enter_root:0 main:3"], 5),
+        in_turn(["compare:0"], 5),
+    ])
+    let ns = scoped fn(ms: u64) -> u64 {
+        ms * CAUSE_MS
+    }
+    for failed in [0u64, 5u64] {
+        let mut p = stack_capture(stacks)
+        for i in 100 - failed .. 100 {
+            p.cpu_samples[i].unwind_status = clone("missing_cfi")
+        }
+        for (sample, count) in [(0u64, 2u64), (80u64, 3u64)] {
+            list.push(
+                mut p.mem_alloc_agg,
+                hprof_format.MemAllocAggRow(
+                    callsite_id: p.cpu_samples[sample].callsite_id,
+                    allocation_kind: "heap",
+                    observed_count: count,
+                    observed_bytes: 16 * count,
+                    estimated_count_x1000: 1000 * count,
+                    estimated_bytes_x1000: 16000 * count,
+                    freed_count: 0,
+                    lifetime_ns: 0,
+                ),
+            )
+        }
+        for (
+            key,
+            value,
+        ) in [
+            ("memory_enabled", "1"),
+            ("mem_state_lost", "0"),
+            ("mem_unmatched", "0"),
+            ("mem_callsites_exact", "1"),
+            ("mem_unwind_failed", "0"),
+            ("mem_stacks_truncated", "0"),
+        ] {
+            hprof_format.meta_set(mut p.meta, key, value, true)
+        }
+        hprof_format.meta_set(mut p.meta, "mem_mode", "exact", false)
+        // What runs in a C call is on each of those stacks, so only a failed unwind can hide it.
+        // `compare` is in the failed ones too.
+        let hidden = failed != 0
+        let mut got: List[String] = []
+        for r in result.unwrap(prof_query.compute_totals(p, "cycles", true, true, "*")) {
+            list.push(mut got, "\(r.key) \(r.self_total) \(r.inclusive_total) \(r.is_minimum)")
+        }
+        std.list.sort_ordered(mut got)
+        let want: List[
+            String,
+        ] = [
+            "compare 15 15 false",
+            "compute 10 10 true", "enter_foreign 0 16 \(hidden)",
+            "enter_guest 0 10 true",
+            "enter_root 0 55 true",
+            "foreign_helper 0 14 true",
+            "hot 50 50 true", "invoke_foreign 0 4 \(hidden)",
+            "lock 10 10 true",
+            "main 5 55 true",
+            "run_foreign 0 14 true", "step 10 20 \(hidden)",
+        ]
+        assert_same_lines("totals", want, got)
+        for (
+            target,
+            callers,
+            row,
+        ) in [
+            ("compare", true, "[1,null,\"step\",\"step\",10,10,\(hidden)]"),
+            ("step", false, "[1,null,\"compare\",\"compare\",10,10,\(hidden)]"),
+            ("main", false, "[1,\"app/hot\",\"hot\",\"hot\",50,50,true]"),
+        ] {
+            let mut b = std.json.builder()
+            prof_query.write_related(
+                mut b,
+                result.unwrap(prof_query.query_related(p, target, 1, callers, 100)),
+            )
+            let json = std.json.finish_builder(take b)
+            assert(string.contains(json, row), json)
+        }
+        let mut top = std.json.builder()
+        prof_query.write_top(
+            mut top,
+            result.unwrap(prof_query.query_top(p, None, true, true, "*", 100)),
+        )
+        let coverage = std.json.finish_builder(take top)
+        assert(
+            string.contains(
+                coverage, "\"callers_elsewhere\":{\"samples\":30,\"period\":30},\"unwind_failed\":{\"samples\":\(failed),\"period\":\(failed)}",
+            ),
+            coverage,
+        )
+        let r = result.unwrap(prof_query.query_causes(p, 50))
+        assert(r.largest == prof_query.RowCause && r.rows.rows[0].payer.line == Some(40))
+        assert(
+            r.confidence == "low"
+                && r.confidence_reason == "incomplete stacks could make lock larger",
+            r.confidence_reason,
+        )
+        let mut b = std.json.builder()
+        prof_query.write_causes(mut b, r)
+        let json = std.json.finish_builder(take b)
+        let all = 300 + 10 * failed
+        for want in [
+            "\"incomplete_stacks_ns\":\(ns(all)),\"callers_elsewhere_ns\":\(ns(300)),\"unwind_failed_ns\":\(ns(10 * failed))", "\"saving_at_most_ns_per_window\":\(ns(500 + all))", "\"name\":\"lock\",\"ns\":\(ns(100)),\"may_add_ns\":\(ns(all))", "\"name\":\"compute\",\"ns\":\(ns(100)),\"may_add_ns\":\(ns(all - 100))",
+            "\"may_add_allocations\":3,\"may_add_bytes\":48",
+        ] {
+            assert(string.contains(json, want), "\(want): \(json)")
+        }
+        assert(
+            !string.contains(json, "\"name\":\"compare\",\"ns\":\(ns(150)),\"may_add_ns\""),
+            json,
+        )
+        assert(
+            string.contains(json, "\"name\":\"step\",\"ns\":\(ns(100)),\"may_add_ns\":\(ns(50))")
+                == hidden,
+            json,
+        )
+        let text = prof_query.causes_text(r)
+        assert(
+            string.contains(
+                text,
+                "300.0 ms (30.0%) because the callers of C or guest code are not on its stack",
+            )
+                && string.contains(text, "50.0 ms (5.0%) because the unwind failed") == hidden,
+            text,
+        )
     }
 }
 
