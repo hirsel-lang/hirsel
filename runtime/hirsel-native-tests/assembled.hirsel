@@ -29,11 +29,19 @@ fn ran(h: Host, argv: List[String], status: u64, out: String, err: String) waits
 }
 
 fn package(h: Host, s: Station, name: String, source: String) waits {
+    modules(h, s, name, [("main", clone(source))])
+}
+
+fn modules(h: Host, s: Station, name: String, sources: List[(String, String)]) waits {
     let dir = "\(h.work)/\(name)"
     let _ = result.unwrap(std.dir.create_dir_all(h.root, dir))
-    let manifest = "pkg_v1.Package(name: \"local/\(name)\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))])\n"
+    let mut rows = string.new()
+    for (module, source) in sources {
+        string.push(mut rows, "(\"\(module).hirsel\", \"\(module)\"), ")
+        put(h, "\(dir)/\(module).hirsel", string.as_bytes(source))
+    }
+    let manifest = "pkg_v1.Package(name: \"local/\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [\(rows)], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))])\n"
     put(h, "\(dir)/hirsel.hdata", string.as_bytes(manifest))
-    put(h, "\(dir)/main.hirsel", string.as_bytes(source))
     ran(h, [clone(s.cli), "lock", clone(name), "--offline"], 0, "", "")
 }
 
@@ -266,6 +274,7 @@ fn refusals(h: Host, s: Station, root: String) waits {
     changed_shell(h, s, root)
     changed_policy(h, s)
     http_client_starts(h, s)
+    parked_sockets(h, s)
     assembled(h, s, root, "code", "copy.exe")
     copy_run(h, ["./copy.exe"], "data", "one more")
 }
@@ -371,6 +380,109 @@ fn http_client_starts(h: Host, s: Station) waits {
     let root = recipe_of(h, s, "client", "code", grants)
     assembled(h, s, root, "code", "client.exe")
     ran(h, ["./client.exe"], 41, "", "")
+}
+
+// Takes two connections. Once the second says "go" it sends "one" on the first, and it answers the
+// end of the second with "two".
+const PEER: String =
+    #|fn drained(mut r: ReadHalf) waits {
+    #|    let mut got: Bytes = list.with_capacity(16)
+    #|    while result.unwrap(host.recv_bounded(mut r, mut got, 16, Never)) != 0 {}
+    #|}
+    #|pub fn main(n: Net, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    #|    let until = At(c, host.mono_ns(c) + 20000000000)
+    #|    let (take opened, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    #|    let mut listener = take opened
+    #|    result.unwrap(stdout.write_line(out, "\(addr.port)"))
+    #|    let (take first, _) = result.unwrap(host.accept(mut listener, until))
+    #|    let (take second, _) = result.unwrap(host.accept(mut listener, until))
+    #|    let (_, take out1) = net.split(take first)
+    #|    let (take in2, take out2) = net.split(take second)
+    #|    let mut w1 = take out1
+    #|    let mut r2 = take in2
+    #|    let mut w2 = take out2
+    #|    let mut go: Bytes = list.with_capacity(2)
+    #|    result.unwrap(host.recv_bounded(mut r2, mut go, 2, Never))
+    #|    result.unwrap(std.net.send_all(mut w1, b"one", b"", Never))
+    #|    drained(mut r2)
+    #|    result.unwrap(std.net.send_all(mut w2, b"two", b"", Never))
+    #|    Ok(())
+    #|}
+
+// The first socket fills the set, so the second comes back and says "go". The first wakes with
+// its bytes. The second then waits for a deadline that is past, and still carries bytes both ways.
+const PARKED: String =
+    #|const NEVER: u64 = 0xffffffffffffffff
+    #|fn next(mut set: SharedReceive, notes: Receiver[u64], c: Clock) -> (Socket, u64, u64) waits {
+    #|    loop {
+    #|        assert(result.unwrap(channel.receive(notes)) == 9)
+    #|        match host.parked_take(mut set, host.mono_ns(c)) {
+    #|            Ok(take ready) => return take ready,
+    #|            Error(TimedOut) => {},
+    #|            Error(_) => fail("a parked socket"),
+    #|        }
+    #|    }
+    #|}
+    #|pub fn run(n: Net, c: Clock, port: u16) -> String waits {
+    #|    let addr = std.net.localhost(port)
+    #|    let first = result.unwrap(host.connect(n, addr, Never))
+    #|    let second = result.unwrap(host.connect(n, addr, Never))
+    #|    let (wake, notes): (Sender[u64], Receiver[u64]) = channel.new(1)
+    #|    let (take made, id) = result.unwrap(host.parked_sockets(wake, 9, 1))
+    #|    let mut set = take made
+    #|    assert(host.parked_due(set) == NEVER)
+    #|    assert(result.is_ok(host.parked_add(id, take first, 3, NEVER)))
+    #|    let Error((take refused, NoSpace)) = host.parked_add(id, take second, 4, 5) else { fail("a full set") }
+    #|    let Error(TimedOut) = host.parked_take(mut set, host.mono_ns(c)) else { fail("an idle socket") }
+    #|    let (take in2, take out2) = net.split(take refused)
+    #|    let mut w = take out2
+    #|    result.unwrap(std.net.send_all(mut w, b"go", b"", Never))
+    #|    let Ok(take whole) = net.join(take in2, take w) else { fail("two halves") }
+    #|    let (take woken, tag, why) = next(mut set, notes, c)
+    #|    let (take in1, _) = net.split(take woken)
+    #|    let mut r1 = take in1
+    #|    let mut one: Bytes = list.with_capacity(16)
+    #|    let size = result.unwrap(host.recv_bounded(mut r1, mut one, 16, Never))
+    #|    assert(result.is_ok(host.parked_add(id, take whole, 4, 5)))
+    #|    let due = host.parked_due(set)
+    #|    let (take past, late, reason) = result.unwrap(host.parked_take(mut set, 5))
+    #|    let (take in3, take out3) = net.split(take past)
+    #|    drop(take out3)
+    #|    let mut r3 = take in3
+    #|    let mut two: Bytes = list.with_capacity(16)
+    #|    while result.unwrap(host.recv_bounded(mut r3, mut two, 16, Never)) != 0 {}
+    #|    let answer = result.unwrap(string.from_utf8(two))
+    #|    "\(tag) \(why) \(size) \(due) \(late) \(reason) \(answer)"
+    #|}
+
+fn built(h: Host, s: Station, name: String, exe: String, grants: List[String]) waits {
+    let mut argv: List[String] = [clone(s.cli), "build", clone(name), "-o", clone(exe)]
+    for grant in grants {
+        append_args(mut argv, ["--grant", clone(grant)])
+    }
+    let got = step(h, h.work, argv)
+    if got.status != 0 {
+        note(h, got.err)
+        fail("build of \(name)")
+    }
+}
+
+fn parked_sockets(h: Host, s: Station) waits {
+    package(h, s, "peer", PEER)
+    built(h, s, "peer", "peer.exe", ["Net=Listen 127.0.0.1/32 0-65535", "Clock", "Stdout"])
+    let main =
+        "pub fn main(n: Net, c: Clock, a: Args, out: Stdout) -> Result[(), Exit] waits {\n    let port = result.unwrap(int.parse::[u16](option.unwrap(args.get(a, 0))))\n    result.unwrap(stdout.write_line(out, http_parked.run(n, c, port)))\n    Ok(())\n}\n"
+    // The name and module that may call these operations.
+    modules(h, s, "std_internals", [("http_parked", PARKED), ("main", main)])
+    let grants: List[String] = ["Net=Connect 127.0.0.1/32 1-65535", "Clock", "Args", "Stdout"]
+    built(h, s, "std_internals", "parked_native.exe", grants)
+    let root = recipe_of(h, s, "std_internals", "code", grants)
+    assembled(h, s, root, "code", "parked.exe")
+    let script =
+        "mkfifo $1.port; ./peer.exe > $1.port & read port < $1.port; $1 $port; status=$?; wait; exit $status"
+    for exe in ["./parked_native.exe", "./parked.exe"] {
+        ran(h, ["sh", "-c", clone(script), "sh", clone(exe)], 0, "3 0 3 5 4 2 two\n", "")
+    }
 }
 
 fn assembled_programs(h: Host) waits {
