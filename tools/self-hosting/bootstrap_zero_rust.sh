@@ -40,10 +40,11 @@ HDATA
             "$seed" run project/seed-store --frozen --dir . --dir compiler/hirsel-git --grant Stderr)
     fi
     linux=
+    tools() { (cd "$scratch" && make -sf runtime/tests/Makefile OUT=target/rt HIRSEL="$seed"); }
     link() { (cd "$scratch" && HIRSEL=$seed target/rt/host target/rt/driver launcher runtime target/rt/rt-build linux-x86_64 "$1"); }
     if [[ $(uname -sm) == "Linux x86_64" ]]; then
         linux=1
-        (cd "$scratch" && make -sf runtime/tests/Makefile OUT=target/rt HIRSEL="$seed")
+        tools
     fi
     # A seed pins the launcher contract it was built with. One from before the newest slot gets the
     # contract and launcher without it, and the reader, which runs no tests, a refusal in its place.
@@ -54,7 +55,8 @@ HDATA
         [[ -z $linux ]] || link target/newest
         edit "$contract" '/^fn open_test_space(/d'
         edit "$contract" '$d'
-        edit "$scratch/runtime/hirsel-launcher-shell/entry.S" '/hirsel_core_open_test_space$/d; s/\.quad 1, 37,/.quad 1, 36,/'
+        edit "$scratch/compiler/hirsel-runtime-build/darwin_shell.hirsel" '/^ *"open_test_space",$/d'
+        [[ -z $linux ]] || tools
         edit "$scratch/compiler/hirsel-compiler/native_launcher.hirsel" \
             '/(0, "open_test_space", true),$/d; s/end != 39$/end != 38/; s/first + 37 \*/first + 36 */'
         echo 'fn open_test_space(path: Bytes) -> Result[(Dir, u64, u64), IoError] waits { Error(Denied) }' \

@@ -30,17 +30,21 @@ int main(int argc, char **argv) {
     Elf64_Ehdr *e = (void *)stage;
     assert(e->e_machine == EM_X86_64 && e->e_phnum >= 7);
     Elf64_Phdr *ph = (void *)(stage + e->e_phoff);
-    Elf64_Phdr text = {0}, pool = {0}, ro = {0};
+    Elf64_Phdr text = {0}, pool = {0}, data = {0};
     for (size_t i = 0; i < e->e_phnum; ++i) {
         if (ph[i].p_type != PT_LOAD) continue;
         if (ph[i].p_flags == (PF_R | PF_X)) text = ph[i];
-        if (ph[i].p_flags == PF_R) { ro = pool; pool = ph[i]; }
+        if (ph[i].p_flags == PF_R) pool = ph[i];
     }
     assert(text.p_flags == (PF_R | PF_X) && pool.p_flags == PF_R);
     assert(text.p_offset + text.p_filesz <= pool.p_offset && pool.p_offset + pool.p_filesz == n);
     uint64_t *abi = memmem(stage, text.p_offset, "HIRSEL_LSH_ABI03", 16);
     assert(abi && abi[2] == 1 && abi[3] == 37);
-    assert(abi[6] >= ro.p_vaddr && abi[6] + 32 <= ro.p_vaddr + ro.p_filesz);
+    for (size_t i = 0; i < e->e_phnum; ++i)
+        if (ph[i].p_type == PT_LOAD && abi[6] >= ph[i].p_vaddr &&
+            abi[6] + 32 <= ph[i].p_vaddr + ph[i].p_filesz)
+            data = ph[i];
+    assert(data.p_flags == (PF_R | PF_W));
     unsigned char *code = stage + text.p_offset;
     uint64_t first = 0;
     for (size_t i = 64; i + 37 * 64 < text.p_filesz; i += 64) {
@@ -66,7 +70,7 @@ int main(int argc, char **argv) {
     }
     uint64_t header[] = {first, first + 37 * 64, text.p_filesz};
     emit(&size, 8);
-    emit(stage + ro.p_offset + abi[6] - ro.p_vaddr, 32);
+    emit(stage + data.p_offset + abi[6] - data.p_vaddr, 32);
     emit(shell, size);
     emit(header, sizeof header);
     emit(code, text.p_filesz);

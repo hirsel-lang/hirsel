@@ -329,7 +329,7 @@ The [wrap vectors](tests/wrap_vectors.c) exercise the archive's own
 HKDF-SHA512 and ChaCha20-Poly1305 implementation.
 
 ```sh
-cc -static -pthread -Wl,-z,noexecstack program.o \
+cc -no-pie -pthread -Wl,-z,noexecstack program.o \
     "$out/libhirsel_rt_linux_x86_64.a" -o program
 ```
 
