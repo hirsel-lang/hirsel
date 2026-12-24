@@ -350,6 +350,10 @@ Store binds this `u64` at open. Tiered disk writers. Optional minimum spare unpi
 
 Store binds this `u64` at open. Tiered disk writers. Defaults to the largest funded q under §1.1. Must cover twice the format value limit plus 1 MiB, within the cache.
 
+It caps the bytes of pages and large values that one commit may touch on Tiered tables. The default grows with the resident limit but stops at 64 MiB, which a resident limit of 244 MiB already funds when the other Tiered settings keep their defaults. A larger resident limit does not raise it.
+
+A commit over the cap returns `Refused(Cache(Capacity { requested, available }))`, printed as `Full(Cache(..))`, and changes nothing. The same number of rows in random key order touches more pages as the table grows, so a bulk load can start refusing partway through. Use smaller commits or set a larger value.
+
 <a id="store-dirty-bytes"></a>
 
 ## `store.dirty_bytes`

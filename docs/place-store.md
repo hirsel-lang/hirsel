@@ -118,7 +118,7 @@ fn promote_to_tiered(mut db: store.Db, collection_id: u32) -> Result[(), store.E
 ```
 
 - **Hot vs Cold:** Dirty pages written since the last cut stay `Hot(Arc[Page])` in RAM. Cuts seal Tiered pages and blobs into immutable class-3 (`PAGE`) and class-4 (`BLOB`) packs with trailing `PACK_INDEX` frames and replace their parent edges with `Cold(PagePtr)` / `Cold(BlobRef)`.
-- **Bounded pager cache:** Store carves `cache_bytes` (S3-FIFO eviction), `writer_pin_bytes`, `dirty_bytes` and `pager_task_bytes` automatically out of `resident_limit`. Each `store.reader` reserves its own pin partition inside the cache.
+- **Bounded pager cache:** Store carves `cache_bytes` (S3-FIFO eviction), `writer_pin_bytes`, `dirty_bytes` and `pager_task_bytes` automatically out of `resident_limit`. Each `store.reader` reserves its own pin partition inside the cache. One commit can touch at most [`store.writer_pin_bytes`](operator-settings.md#store-writer-pin-bytes) of Tiered pages, 64 MiB at most by default, so a bulk load in random key order may need smaller commits or a larger value.
 - **Invisible eviction & batching:** When a `run` or `look` body touches a Cold frame, the attempt aborts internally, fetches the missing frames into a private pin map, and reruns the pure body. Eviction never changes a program's result or error. Use `store.fetch_many(tx, table, keys)` to fetch multiple primary keys in one batched Cold rerun, and always pass an explicit `Some(steps)` bound to Tiered transactions and `look` calls.
 
 ## Projectors and live subscriptions
