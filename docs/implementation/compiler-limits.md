@@ -10,6 +10,7 @@ message starts with `resource`, or says `nesting too deep` for the parser's limi
 | --- | --- | --- |
 | parser | `MAX_DEPTH` (256) open productions, in `compiler/hirsel-source/syntax.hirsel` | the token where the next production would start |
 | parser | `MAX_LINKS` (256) fields, calls, indexes and `?` in one chain, in the same file | the link that passes it |
+| type aliases | `MOST_ALIAS_DEPTH` (32) links in one chain, where each alias is one link to what it names, in `compiler/hirsel-compiler/check_generic.hirsel` | the alias with 33 links to the end of its chain |
 | type expansion | `TYPE_NODES` (65,536) nodes and `TYPE_DEPTH` (256) levels for one type, in `compiler/hirsel-compiler/check_length.hirsel` | the declaration or expression whose type passes it |
 | type layout | `LAYOUT_BYTES` (3,932,160) native bytes, FAIL-17's ceiling for one frame, in the same file | the declaration whose layout passes it |
 | recursive instantiation | `RECURSIVE_CHANGES` (12) changes of one template's type arguments along one chain of requests, in `compiler/hirsel-compiler/check_generic.hirsel` | the call or type that asks for the instance |
