@@ -58,7 +58,7 @@ All items in the list passed to `app.new` share one opaque declaration type `app
 | `std.app` | `app.origin(key)`, `app.suffix(key)`, `app.site_region(key)` | Distinct opaque operator-binding slot references (`Origin`, `SuffixSlot`, `Region`) bound at deploy time via `--set deploy.origin.*`, `--set deploy.suffix.*`, or `--set deploy.region.*`. |
 | `std.app` | `app.entry(program)`, `app.host(place, room)`, `app.host_program(program)`, `app.local(place)`, `app.local_program(program)`, `app.job(place)` | Register a runnable entry, hosted Place in `app.Process` or `app.Packed`, hosted standalone Program, local-only Place, local-only background program, or hosted release job. A duplicate key fails even for identical code. |
 | `std.app` | `app.default(program)` | At most one declaration, naming a registered `entry`. |
-| `std.app` | `app.assets(program, slot, directory)`, `app.place_assets(place, slot, directory)`, `app.bundle(program, profile, package)` | Bind a read-only asset directory slot or a private bundled executable package to its owner's Exec profile. One declaration per owner and destination; private paths never enter the member namespace. |
+| `std.app` | `app.assets(program, slot, directory)`, `app.place_assets(place, slot, directory)`, `app.bundle(program, slot, package)` | Bind a read-only asset directory slot, or ship a private helper program that its owner starts by the name `slot`. One declaration per owner and destination; private paths never enter the member namespace. |
 | `std.app` | `app.optional(program, name, site)`, `app.require(program, name, site)` | Bind a published HTTP site to a consumer input name. Duplicate assignments to one destination fail even if one is optional. |
 | `std.app` | `app.endpoint(place, name, protocol)`, `app.program_endpoint(program, name, protocol)`, `app.fixed(endpoint, address)`, `app.expose(endpoint)` | Name, optionally pin a fixed address on, and export a typed service endpoint (`Protocol`: `Http \| Stream \| Datagram \| Runner \| Turn`). Private endpoints require no publication. |
 | `std.app` | `app.argument(place, name, endpoint)`, `app.program_argument(program, name, endpoint)`, `app.program_input(program, name, endpoint, required)`, `app.private_env(place, name, endpoint, required)` | Deliver an exported endpoint to a Place argument, program argument/input, or private Env binding. |
@@ -249,7 +249,25 @@ Invocation-specific overrides use typed settings scoped to selected keys and inp
 
 ## APP-5: Files and private executables
 
-Bundled private helpers (`app.bundle`) are built for the selected target first and bound to the owner's named `Exec` profile through the installation record's SHA-256 of the final post-transformation image.
+`app.bundle(program, slot, package)` ships the program of `package` beside `program`, which starts it with `exec.spawn` under the name `slot`. `hirsel build` builds each helper first, for the same target, and writes its place and SHA-256 into the installation's `exec.hdata` ([bundled helpers](exec.md#bundled-helpers)).
+
+**What a helper may do.** A helper has exactly the grants of its own manifest. Narrowing a program with `app.program_grants` does not narrow its helpers, and the [review](cli.md#approving-what-an-app-asks-for) shows each helper's grants in rows of their own. The build refuses a helper that declares one of these, and names it:
+
+- an `Env` name that starts with `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`;
+- `ScopedDir` or a writable `DirView`;
+- `Secret` or `Cred`, because nothing can hand one to a helper yet;
+- `Exec`, `HostExec`, `InstalledExec`, `LaunchDir` or `LaunchExec`;
+- a relative directory, when a launcher starts the helper. The launcher chooses the working directory.
+
+**Who may start it.** The program takes the `Exec` capability. If its manifest declares no `Exec` grant, it may start each of its helpers and nothing else. If the manifest declares `Exec(policy: ..., profiles: [...])`, the program may start exactly the names listed, and each is a profile of the policy file or a helper's slot. `exec.hdata` then holds the policy's profiles as they are written, with the installation record added. The build reads the policy file and never changes it. It refuses, by name:
+
+- a listed name that is neither a profile nor a slot;
+- a slot that has the name of a profile in the policy;
+- a slot that is not listed and that no listed launcher profile starts with `Bundled("slot")`;
+- a launcher profile that starts a slot the App does not ship;
+- a program whose `Exec` the App leaves out, or that declares `HostExec` or `InstalledExec`.
+
+`hirsel run` and `hirsel dev` refuse a program that ships helpers for now.
 
 Movable bundles extend [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) with install-root-relative images and working directories resolved against a fixed root supplied by the verified installation:
 - Reject absolute path substitutions, parent traversal (`..`), symlink escapes, digest drift, target mismatches, duplicate destinations, and missing files.

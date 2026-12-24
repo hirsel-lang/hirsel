@@ -1972,12 +1972,13 @@ shows one row for each of these grants, after the App has narrowed them:
 | `Exec` | Always, with a row for each profile: image, `argv0`, argument forms, environment names, directories and whether the program may give it a terminal, which is a new one and never the caller's. A profile that takes arguments its policy does not fix is marked `full access as you`. |
 | `HostExec` | Always. Such a command has full access as the caller and may use the caller's own terminal, and the row says so. |
 | `Foreign` | Always, with the archive's SHA-256 and its system libraries. |
+| `Exec` of a [bundled helper](app.md#app-5-files-and-private-executables) | Never by itself. What the helper may do asks in rows of its own, headed `PROGRAM helper SLOT`, by the same rules as a program's grants. |
 | `Clock`, `Random`, `Tasks`, `Telemetry`, `Cores`, `Process`, `Args`, `InstalledDir` and the standard streams | Never. |
 | Any other grant, loopback `Net` included | Always. |
 
 At a terminal the command shows the rows and asks `[once / remember / deny]`. `once` allows this
 invocation. `remember` also records the rows, so that later commands ask only for what the record
-does not cover. A narrower grant and an edit to source ask nothing. Denial, end of input and an
+does not cover. A narrower grant and an edit to source, a helper's included, ask nothing. Denial, end of input and an
 interruption start nothing and record nothing.
 
 A prompt needs a terminal on both standard input and standard error. Without one, and with
@@ -1997,10 +1998,6 @@ default the current directory. Running sessions keep what they were given.
 The program compiles from the manifest, and starts with the `Exec` policies, that the review read,
 and with `Foreign` from the sources it read. An edit to one of them in between is refused, or has no
 effect until the next review.
-
-The review does not cover the grants of a [bundled helper](app.md#app-5-files-and-private-executables)
-yet. `run` and `build` refuse an App with a helper that has a grant other than those that never
-ask, and name the helper and its grants. `dev` starts no App that bundles a helper.
 
 `hirsel build` lists a relative directory without asking, because whoever starts the built program
 decides what it means. It lists each `Secret` too, and neither opens its source nor puts it in the
