@@ -2197,9 +2197,12 @@ store. Grants are approved per group at each deploy.
   publisher is trusted for those.
 
   The verifier's trusted base is the engines, the layout rules, the runtime operations and the
-  allocator. Ordinary deploy admission refuses foreign code, an `Exec` grant and a recording
-  build for source submitted by an untrusted author (FFI-1, EXEC-1). Class publication checks
-  the operator-approved ceiling and Room ("Published classes" below).
+  allocator. A release carries no [selected assembly](cli.md#selected-assembly), from a trusted
+  publisher or anyone else: that code goes only into the executable one local build writes, so
+  the checker that admits it is not in this trusted base. Ordinary deploy admission refuses
+  foreign code, an `Exec` grant and a recording build for source submitted by an untrusted author
+  (FFI-1, EXEC-1). Class publication checks the operator-approved ceiling and Room ("Published
+  classes" below).
 
 The Platform library's `add_restored_bucket_group` verifies a standalone Bucket successor with its
 caller's scoped object client. Enrollment refuses while the parent StoreId has a registered Catalog

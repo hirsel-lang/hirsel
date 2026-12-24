@@ -884,6 +884,7 @@ fn heading(mut out: List[Line], b: Baseline) {
             "; \(len) bytes, a frame of \(e.frame) bytes with the failure status at \(e.status)"
         },
         "; Arguments: rdi, rsi, rdx, rcx, r8, r9. Result: rax. Failure status: rdx, 0 for success.",
+        "; A failure leaves with rax 0 and rdx its cause, or its record's address * 256 + the cause.",
         "; The compiler makes `dword` to `byte` where the operand fits and `near` to `short` where the",
         "; label is in reach.",
         if replaceable(b) == Ok(()) {
@@ -999,13 +1000,42 @@ fn replaceable(b: Baseline) -> Result[(), String] {
     if b.scalars == None {
         return Error("its arguments and its result are not all integers and Bools")
     }
-    if !list.is_empty(m.refs) || !list.is_empty(m.exec.literals) || list.len(m.sections) != 1 {
+    if !list.is_empty(m.refs) || !list.is_empty(m.exec.literals) {
         return Error("its code refers to other code or data")
     }
-    if m.exec.frame != 0 || !m.exec.leaf {
-        return Error("its code needs a frame")
+    if let Error(f) = shape(m) {
+        return Error(fault_text(f))
     }
     Ok(())
+}
+
+// The offsets in the data of `m` that its code takes the address of.
+fn record_starts(m: member.Member, s: Shape) -> List[u64] {
+    let mut out: List[u64] = []
+    let len = list.len(s.code)
+    for x in s.insns {
+        if x.rel != None && !is_referenced(m, x.at) {
+            let to = option.unwrap(target_of(x))
+            if to >= len && !list.contains(out, to - len) {
+                ir.push(mut out, to - len)
+            }
+        }
+    }
+    take out
+}
+
+// The places the compiler's own code names when it fails, which stay as they are.
+pub fn records_of(m: member.Member) -> Result[equivalence.Records, Fault] {
+    let s = shape(m)?
+    let len = list.len(s.code)
+    let end = list.len(m.bytes)
+    let mut places: List[(String, u64)] = []
+    for at in record_starts(m, s) {
+        if let Some(take place) = member.site_text(m.bytes, len, end, len + at) {
+            ir.push(mut places, (take place, at))
+        }
+    }
+    Ok(equivalence.Records(len: end - len, places: take places))
 }
 
 // The code `edited` spells. A line of the baseline keeps the encoding it has there.
@@ -1046,7 +1076,36 @@ fn assembled(b: Baseline, lines: List[Line], edited: String) -> Result[Bytes, Fa
             ir.push(mut source, (number, take said))
         }
     }
-    match x86_model.assemble(source, known) {
+    // The records come last, and the code can name them but not change them.
+    let len = list.len(s.code)
+    let mut data: Map[String, u64] = map.new()
+    let mut kept: List[String] = []
+    for l in lines {
+        let said = plain(l.text)
+        if l.at < len || string.is_empty(said) {
+            continue
+        }
+        if let Some(name) = string.strip_suffix(said, ":") {
+            ir.map_insert(mut data, clone(name), l.at - len)
+        }
+        ir.push(mut kept, take said)
+    }
+    while let Some(take said) = list.pop(mut kept) {
+        match list.pop(mut source) {
+            Some((_, last)) if last == said => {}
+            other => {
+                let line = match other {
+                    Some((line, _)) => line,
+                    None => number,
+                }
+                return Error(Unexplained(
+                    line: line,
+                    why: "the records after the code have to stay as they are, and `\(said)` is not here",
+                ))
+            }
+        }
+    }
+    match x86_model.assemble(source, known, data) {
         Ok(take code) => Ok(take code),
         Error((line, why)) => Error(Unexplained(line: line, why: clone(why))),
     }
@@ -1082,15 +1141,20 @@ pub fn propose(
 // The compiler's member `stock` with `code`, which `equivalence` decided for, in place of its own.
 fn written(stock: member.Member, code: Bytes) -> Result[member.Member, Fault] {
     let mut out = clone(stock)
+    let was = stock.sections[0].len
     let len = list.len(code)
     let insns = match x86_model.decode(code) {
         Ok(insns) => insns,
         Error(u) => return Error(Unsupported(at: u.at, why: clone(u.why))),
     }
-    if len > stock.header.limit {
+    out.bytes = ir.dup(code)
+    ir.extend(mut out.bytes, ir.slice_list(stock.bytes, was, list.len(stock.bytes)))
+    if list.len(out.bytes) > stock.header.limit {
         return Error(Refused(why: "the code is longer than a function may be"))
     }
-    out.bytes = ir.dup(code)
+    if list.len(out.sections) == 2 {
+        out.sections[1].start = len
+    }
     out.sections[0].len = len
     out.defs[0].extent = len
     out.exec.insns = []
@@ -1101,6 +1165,10 @@ fn written(stock: member.Member, code: Bytes) -> Result[member.Member, Fault] {
             ir.push(mut out.exec.returns, x.at)
         }
     }
+    // The checker lets code use no memory, so it has no frame.
+    out.exec.frame = 0
+    out.exec.status = 0
+    out.exec.leaf = true
     out.exec.calls = []
     out.exec.fails = []
     out.exec.source.inlined = []
@@ -1112,7 +1180,7 @@ fn written(stock: member.Member, code: Bytes) -> Result[member.Member, Fault] {
 pub type Ground: key = Encoding(List[Choice]) | Checked(equivalence.Evidence)
 
 // The compiler's member `stock` as an implementation has it.
-fn made(stock: member.Member, i: Implementation) -> Result[member.Member, Fault] {
+pub fn made(stock: member.Member, i: Implementation) -> Result[member.Member, Fault] {
     match i {
         Reencoded(choices) => rebuild(stock, choices),
         Written(code) => written(stock, code),
@@ -1131,7 +1199,12 @@ fn ground(b: Baseline, i: Implementation) -> Result[Ground, Fault] {
             if let Error(why) = replaceable(b) {
                 return Error(Refused(why: "this function's code can't be replaced: \(why)"))
             }
-            let verdict = equivalence.decide(b.body, option.unwrap(clone(b.scalars)), code)
+            let verdict = equivalence.decide(
+                b.body,
+                option.unwrap(clone(b.scalars)),
+                code,
+                records_of(b.member)?,
+            )
             match verdict {
                 equivalence.Established(e) => Ok(Checked(clone(e))),
                 _ => {

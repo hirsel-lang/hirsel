@@ -247,12 +247,16 @@ positions v1 refuses, and never changes whether a program that does not use it i
 or what any program does. No verification verdict, from a test, a model checker, a solver
 or a prover, is an input to acceptance, lowering, code identity, replay or any observable
 of SEM-8, and no program reads one. One build request takes a verdict, after ordinary
-acceptance and outside the language: `hirsel build --selection` uses the machine code the
-command names only if the compiler's own check, made again in that build, establishes that
-the code does everything the compiled function does
-([selected assembly](cli.md#selected-assembly)). The verdict allows or refuses that code. It
-chooses none, and changes no acceptance, program-visible value, semantic revision, grant or
-replay, and a build that names no selection makes no such check. *v1:* LANG-2, LANG-5, PROG-6, SEM-8, MEM-28, MEM-30,
+acceptance and outside the language: `hirsel build --selection` puts machine code the user
+supplies in place of a function's own
+([selected assembly](cli.md#selected-assembly)). Any code may be supplied. It is used only if a
+checker in the installed compiler, run again in that build on the exact bytes, proves the whole
+claim: for every input the code gives the same result or the same failure as the lowered body,
+under the same ABI and with no other effect. Every such checker owes that same claim, and a
+partial proof, a sample, a recorded verdict or an unchecked certificate admits nothing. The
+verdict allows or refuses that code. It chooses none, and changes no acceptance,
+program-visible value, semantic revision, grant or replay, and a build that names no selection
+makes no such check. *v1:* LANG-2, LANG-5, PROG-6, SEM-8, MEM-28, MEM-30,
 CAP-9. "Contracts and facts" stays under "Not in v1".
 
 **R29 (the closed cause list).** [FAIL-2](failure.md#fail-2-causes) owns the list of

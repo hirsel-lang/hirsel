@@ -1154,8 +1154,9 @@ A build writes no [debug bundle](../debug-bundle.md); `hirsel debug bundle` does
 makes for that function. Repeat `--selection` for more functions. Nothing else activates a
 selection: no manifest, dependency, directory or environment variable does.
 
-The build compiles every function again, checks the selected code again and compares it with
-the bytes in the finished executable. It neither reads nor writes a cache, so a later build
+The build compiles every function again, proves the selected code again and compares it, and the
+failure records after it, with the bytes in the finished executable. What the selection file says
+about itself counts for nothing. It neither reads nor writes a cache, so a later build
 without `--selection` gives the compiler's own executable. It fails, with no output, when:
 
 - the function's lowered body, signature, package, target, ABI, processor features or own code

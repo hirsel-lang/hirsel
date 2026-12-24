@@ -1,13 +1,21 @@
 // Whether machine code the compiler did not write is an implementation of a lowered body. The
-// claim is the whole one: for every argument and every other register value at entry, the code
-// returns, with the body's result, a success status and every register its caller keeps, and it
-// touches no memory. Both sides become functions of the entry bits, and one form stands for each
-// function, so equality is decided and never sampled. What the checker can't decide it says so.
+// claim is the whole one: for every argument, every other register value at entry and every
+// address the code is placed at, the code returns, with the body's result or its first failure,
+// and with every register its caller keeps, and it touches no memory. Both sides become functions
+// of those bits, and one form stands for each function, so equality is decided and never sampled.
+// What the checker can't decide it says so.
 
 // A one-word argument: its low `width` bits, sign- or zero-extended to the register.
 pub type Scalar: plain + key + codec {
     width: u64,
     signed: bool
+}
+
+// The `len` bytes placed right after the code, and where in them a record of each place starts
+// that a failure can name. Several can be of one place, and then they are alike.
+pub type Records {
+    len: u64,
+    places: List[(String, u64)]
 }
 
 pub type Evidence: key {
@@ -50,7 +58,12 @@ type Meaning {
     entered: List[u32],
     waiting: List[u64],
     result: bdd.Word,
-    returned: u32
+    // Zero, or the cause of the failure and above it the address of a record of its place. The
+    // words differ only in which record that is, and any of them will do.
+    statuses: List[bdd.Word],
+    returned: u32,
+    data: x86_model.Data,
+    records: Records
 }
 
 fn value_of(m: Meaning, v: ir.ValueId) -> Result[bdd.Word, String] {
@@ -90,6 +103,57 @@ fn operand(
         return Error("an operand of the lowered body is not known to be in its type's range")
     }
     Ok(take w)
+}
+
+// Where the function fails for `cause` at `site`, and not before.
+fn leave(
+    mut t: bdd.Table,
+    b: ir.Body,
+    mut m: Meaning,
+    cond: u32,
+    cause: u32,
+    site: u32,
+    cleanup: Option[ir.BlockId],
+) -> Result[(), String] {
+    if let Some(to) = cleanup {
+        let block = b.blocks[int.widen(to.id)]
+        if block.insts.len != 0 || block.params.len != 0 || block.term != ir.Propagate {
+            return Error("the function cleans up after a failure")
+        }
+    }
+    let low = bdd.constant(int.widen(cause))
+    let mut starts: List[u64] = []
+    if site != 0 {
+        if b.task_base != 0 || cause > 127 {
+            return Error("the function can fail in a way the checker has no status for")
+        }
+        starts = records_at(m.records, b.sites[int.widen(site) - 1])
+        if list.is_empty(starts) {
+            return Error("the function can fail at a place its code has no record of")
+        }
+    }
+    for i in 0u64 .. list.len(m.statuses) {
+        let status = if list.is_empty(starts) {
+            clone(low)
+        } else {
+            let at = starts[order.min(i, list.len(starts) - 1)]
+            let address = x86_model.address_of(mut t, m.data, at)
+            bdd.joined(mut t, bdd.Or, bdd.moved(address, 8, true, bdd.NO), low)
+        }
+        m.statuses[i] = bdd.select(mut t, cond, status, m.statuses[i])
+    }
+    m.returned = bdd.or(mut t, m.returned, cond)
+    Ok(())
+}
+
+fn records_at(r: Records, place: String) -> List[u64] {
+    let mut out: List[u64] = []
+    for (name, at) in r.places {
+        if name == place {
+            ir.push(mut out, at)
+        }
+    }
+    take out
 }
 
 fn constant_of(w: bdd.Word) -> Option[u64] {
@@ -155,28 +219,42 @@ fn binary(
             Ok((take out, fails))
         }
         ir.Mul => {
-            if checked || s != scalar_of(ir.I64) {
-                return Error("the checker does not decide a multiplication that can fail")
+            if !checked && s != scalar_of(ir.I64) {
+                return Error("the lowered body has narrow arithmetic without a check")
             }
-            Ok((bdd.product(mut t, a, b), bdd.NO))
+            if !checked || s.width < 64 {
+                let low = bdd.product(mut t, a, b)
+                let whole = bdd.extended(low, s.width, s.signed)
+                let same = bdd.equal(mut t, low, whole)
+                return Ok((take low, bdd.not(mut t, same)))
+            }
+            let (take low, high) = bdd.wide_product(mut t, a, b, s.signed)
+            let fill = if s.signed {
+                low[63]
+            } else {
+                bdd.NO
+            }
+            Ok((take low, bdd.departs(mut t, high, fill)))
         }
         ir.Div | ir.Rem => {
             let by = option.unwrap_or(constant_of(b), 0)
-            if !checked || s.signed || by == 0 || by & (by - 1) != 0 {
-                return Error(
-                    "the checker decides a division only of an unsigned number by a constant power of two",
-                )
+            if !checked || by == 0 || s.signed && b[63] == bdd.YES {
+                return Error("the checker decides a division only by a constant above zero")
             }
-            let mut digits = 0u64
-            while by >> digits != 1 {
-                digits += 1
-            }
-            let out = if op == ir.Div {
-                bdd.moved(a, digits, false, bdd.NO)
+            let (size, sign) = if s.signed {
+                let other = bdd.negated(mut t, a)
+                (bdd.select(mut t, a[63], other, a), a[63])
             } else {
-                bdd.cut(a, digits, bdd.NO)
+                (clone(a), bdd.NO)
             }
-            Ok((take out, bdd.NO))
+            let (quotient, rest) = bdd.divided(mut t, size, by)
+            let out = if op == ir.Div {
+                take quotient
+            } else {
+                take rest
+            }
+            let other = bdd.negated(mut t, out)
+            Ok((bdd.select(mut t, sign, other, out), bdd.NO))
         }
         ir.Shl | ir.Shr => {
             let up = op == ir.Shl
@@ -200,7 +278,15 @@ fn binary(
             }
             Ok((take out, fails))
         }
-        ir.Min | ir.Max => Error("the checker does not decide a minimum or maximum"),
+        ir.Min | ir.Max => {
+            let less = bdd.less(mut t, a, b, s.signed)
+            let first = if op == ir.Min {
+                less
+            } else {
+                bdd.not(mut t, less)
+            }
+            Ok((bdd.select(mut t, first, a, b), bdd.NO))
+        }
     }
 }
 
@@ -216,37 +302,111 @@ fn compare(mut t: bdd.Table, op: ir.CompareOp, s: Scalar, a: bdd.Word, b: bdd.Wo
     }
 }
 
-fn instruction(mut t: bdd.Table, mut m: Meaning, cond: u32, i: ir.Inst) -> Result[(), String] {
-    let (to, w) = match i {
-        ir.Const(result: r, bits: bits) => (r, bdd.constant(bits)),
+// The words a runtime routine the compiler makes in place gives for `args`, and when it fails.
+fn routine(
+    mut t: bdd.Table,
+    b: ir.Body,
+    k: u64,
+    args: List[bdd.Word],
+) -> Result[(List[bdd.Word], u32), String] {
+    if machine.inline_narrow(b, k) {
+        return Ok(([clone(args[0])], bdd.less(mut t, args[1], args[0], false)))
+    }
+    if machine.inline_mul_wide(b, k) {
+        let (take low, take high) = bdd.wide_product(mut t, args[0], args[1], false)
+        return Ok(([take high, take low], bdd.NO))
+    }
+    let Some(op) = machine.inline_bit_count(b, k) else {
+        return Error("the function calls another one")
+    }
+    let a = view args[0]
+    let mut out = bdd.constant(0)
+    match op {
+        machine.SwapBytes => for i in 0u64 .. 64 {
+            out[i] = a[56 - i / 8 * 8 + i % 8]
+        },
+        machine.Popcnt => for bit in a {
+            let (next, _) = bdd.sum(mut t, out, bdd.constant(0), bit, 64)
+            out = take next
+        },
+        machine.Clz | machine.Ctz => {
+            out = bdd.constant(64)
+            for i in 0u64 .. 64 {
+                let (at, n) = if op == machine.Clz {
+                    (i, 63 - i)
+                } else {
+                    (63 - i, 63 - i)
+                }
+                out = bdd.select(mut t, a[at], bdd.constant(n), out)
+            }
+        }
+        _ => return Error("the function calls another one"),
+    }
+    Ok(([take out], bdd.NO))
+}
+
+// What instruction `k` makes, and where control still is after it.
+fn instruction(
+    mut t: bdd.Table,
+    b: ir.Body,
+    mut m: Meaning,
+    cond: u32,
+    k: u64,
+) -> Result[u32, String] {
+    let i = b.insts[k]
+    let mut code = direct.OVERFLOW
+    let mut fails = bdd.NO
+    match i {
+        ir.Const(result: r, bits: bits) => {
+            m.values[ir.value_name(r)] = Some(bdd.constant(bits))
+        }
         ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
             let s = scalar_of(ty)
             let left = operand(mut t, m, cond, l, s)?
             let right = operand(mut t, m, cond, x, s)?
-            let (out, fails) = binary(mut t, op, s, f != None, left, right)?
-            if bdd.and(mut t, cond, fails) != bdd.NO {
-                return Error(
-                    "the function can fail, and the checker decides only code that always succeeds",
-                )
+            let (out, wrong) = binary(mut t, op, s, f != None, left, right)?
+            m.values[ir.value_name(r)] = Some(take out)
+            fails = wrong
+            if op == ir.Div || op == ir.Rem {
+                code = direct.DIVISION
             }
-            (r, take out)
         }
         ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
             let s = scalar_of(ty)
             let left = operand(mut t, m, cond, l, s)?
             let right = operand(mut t, m, cond, x, s)?
             let bit = compare(mut t, op, s, left, right)
-            (r, bdd.cut([bit], 1, bdd.NO))
+            m.values[ir.value_name(r)] = Some(bdd.cut([bit], 1, bdd.NO))
         }
-        ir.Call(..) => return Error("the function calls another one"),
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let mut args: List[bdd.Word] = []
+            for a in int.widen(row.args.start) .. ir.end(row.args) {
+                let ir.ByValue(v) = b.args[a] else {
+                    return Error("the function calls another one")
+                }
+                ir.push(mut args, value_of(m, v)?)
+            }
+            let (out, wrong) = routine(mut t, b, k, args)?
+            for n in 0u64 .. list.len(out) {
+                let v = b.pool[int.widen(row.results.start) + n]
+                m.values[ir.value_name(v)] = Some(clone(out[n]))
+            }
+            fails = wrong
+        }
         ir.Literal(..) => return Error("the function uses a static record"),
         ir.Tick(..) => return Error("the function counts steps"),
         ir.Place(..) | ir.Read(..) | ir.Locate(..) | ir.Store(..) | ir.Drop(..) => {
             return Error("the function uses memory")
         }
     }
-    m.values[ir.value_name(to)] = Some(take w)
-    Ok(())
+    let gone = bdd.and(mut t, cond, fails)
+    if gone == bdd.NO {
+        return Ok(cond)
+    }
+    leave(mut t, b, mut m, gone, code, b.origins[k].site, ir.fail_of(b, i))?
+    let stays = bdd.not(mut t, fails)
+    Ok(bdd.and(mut t, cond, stays))
 }
 
 fn follow(
@@ -299,7 +459,7 @@ fn successors(b: ir.Body, t: ir.Terminator) -> List[ir.EdgeId] {
     take out
 }
 
-// The number of edges into each block from blocks control can get to without a failure.
+// The number of edges into each block from blocks control can get to. A failure takes none.
 fn arrivals(b: ir.Body) -> List[u64] {
     let mut count: List[u64] = []
     let mut seen: List[bool] = []
@@ -320,8 +480,15 @@ fn arrivals(b: ir.Body) -> List[u64] {
     take count
 }
 
-// The word `b` returns for `arguments`, or zero when it returns none.
-fn meaning(mut t: bdd.Table, b: ir.Body, arguments: List[bdd.Word]) -> Result[bdd.Word, String] {
+// The word `b` returns for `arguments`, or zero when it returns none or fails, and the statuses
+// it may leave with.
+fn meaning(
+    mut t: bdd.Table,
+    b: ir.Body,
+    arguments: List[bdd.Word],
+    data: x86_model.Data,
+    records: Records,
+) -> Result[(bdd.Word, List[bdd.Word]), String] {
     if b.packed != 0 {
         return Error("the function works on vectors")
     }
@@ -334,8 +501,17 @@ fn meaning(mut t: bdd.Table, b: ir.Body, arguments: List[bdd.Word]) -> Result[bd
         entered: [],
         waiting: arrivals(b),
         result: bdd.constant(0),
+        statuses: [],
         returned: bdd.NO,
+        data: clone(data),
+        records: clone(records),
     )
+    ir.push(mut m.statuses, bdd.constant(0))
+    for (place, _) in records.places {
+        if list.len(records_at(records, place)) > list.len(m.statuses) {
+            ir.push(mut m.statuses, bdd.constant(0))
+        }
+    }
     for _ in 0u32 .. b.values {
         ir.push(mut m.values, None)
     }
@@ -351,18 +527,18 @@ fn meaning(mut t: bdd.Table, b: ir.Body, arguments: List[bdd.Word]) -> Result[bd
     let mut done = 0u64
     while let Some(i) = list.pop(mut ready) {
         done += 1
-        let cond = m.entered[i]
+        let mut cond = m.entered[i]
         let block = b.blocks[i]
         if t.full {
             return Error(LIMIT)
         }
         // A block no input gets to still counts as an arrival at the ones after it.
-        if cond != bdd.NO {
-            for k in int.widen(block.insts.start) .. ir.end(block.insts) {
-                instruction(mut t, mut m, cond, b.insts[k])?
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if cond != bdd.NO {
+                cond = instruction(mut t, b, mut m, cond, k)?
             }
         }
-        terminator(mut t, b, mut m, cond, block.term)?
+        terminator(mut t, b, mut m, cond, i)?
         for e in successors(b, block.term) {
             let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
             if m.waiting[to] == 0 && !list.contains(ready, to) {
@@ -385,7 +561,7 @@ fn meaning(mut t: bdd.Table, b: ir.Body, arguments: List[bdd.Word]) -> Result[bd
     if m.returned != bdd.YES {
         return Error("the lowered body does not return for every input")
     }
-    Ok(replace(mut m.result, []))
+    Ok((replace(mut m.result, []), replace(mut m.statuses, [])))
 }
 
 const LIMIT: String = "deciding what the function computes takes more than the checker's limit"
@@ -395,8 +571,9 @@ fn terminator(
     b: ir.Body,
     mut m: Meaning,
     cond: u32,
-    term: ir.Terminator,
+    at: u64,
 ) -> Result[(), String] {
+    let term = b.blocks[at].term
     if cond == bdd.NO {
         for e in successors(b, term) {
             m.waiting[int.widen(b.edges[int.widen(e.id)].target.id)] -= 1
@@ -439,9 +616,13 @@ fn terminator(
             m.returned = bdd.or(mut t, m.returned, cond)
             Ok(())
         }
-        ir.Raise(..) | ir.Propagate => {
-            Error("the function can fail, and the checker decides only code that always succeeds")
-        }
+        ir.Raise(cause: cause, cleanup: cleanup) => match cause {
+            ir.Bounds | ir.Unwrap(None) => {
+                leave(mut t, b, mut m, cond, direct.cause_code(cause), b.raises[at], cleanup)
+            }
+            _ => Error("the function can fail with details it keeps in memory"),
+        },
+        ir.Propagate => Error("the function passes on another one's failure"),
         ir.Unreachable => Error("the lowered body can reach a place it says it can't"),
     }
 }
@@ -460,8 +641,9 @@ fn arm(
     follow(mut t, b, mut m, cond, e)
 }
 
-// Decides whether `code`, entered at its first byte, implements `b` for `params`.
-pub fn decide(b: ir.Body, params: List[Scalar], code: Bytes) -> Verdict {
+// Decides whether `code`, entered at its first byte and followed by `records`, implements `b` for
+// `params`.
+pub fn decide(b: ir.Body, params: List[Scalar], code: Bytes, records: Records) -> Verdict {
     if list.len(params) > machine.ARGS {
         return Unresolved(why: "the function takes arguments on the stack")
     }
@@ -470,6 +652,7 @@ pub fn decide(b: ir.Body, params: List[Scalar], code: Bytes) -> Verdict {
         Error(u) => return Unresolved(why: "at offset \(u.at): \(u.why)"),
     }
     let mut t = bdd.table()
+    let data = x86_model.placed(mut t, list.len(code), records.len)
     let mut entry = x86_model.unbound(mut t)
     let mut arguments: List[bdd.Word] = []
     for i in 0u64 .. list.len(params) {
@@ -479,11 +662,11 @@ pub fn decide(b: ir.Body, params: List[Scalar], code: Bytes) -> Verdict {
         ir.push(mut arguments, take w)
     }
     let kept = ir.dup(entry.registers)
-    let expected = match meaning(mut t, b, arguments) {
-        Ok(w) => w,
+    let (expected, statuses) = match meaning(mut t, b, arguments, data, records) {
+        Ok(take both) => both,
         Error(why) => return Unresolved(why: clone(why)),
     }
-    let left = match x86_model.run(mut t, insns, take entry) {
+    let left = match x86_model.run(mut t, insns, data, take entry) {
         Ok(s) => s,
         Error(u) => return Unresolved(why: "at offset \(u.at): \(u.why)"),
     }
@@ -491,18 +674,26 @@ pub fn decide(b: ir.Body, params: List[Scalar], code: Bytes) -> Verdict {
         return Unresolved(why: "the code does not return for every input")
     }
     let mut wrong: Option[(String, bdd.Word, bdd.Word, u32)] = None
-    for r in 0u8 .. 16 {
+    let checked: List[
+        u8,
+    ] = [machine.RDX, machine.RAX, machine.RBX, machine.RBP, machine.RSP, 12, 13, 14, 15]
+    for r in checked {
         let i: u64 = int.widen(r)
         let (what, want) = if r == machine.RAX {
             ("result", clone(expected))
         } else if r == machine.RDX {
-            ("failure status in rdx", bdd.constant(0))
-        } else if is_kept(r) {
-            ("register \(x86_model.register_name(r)), which the caller keeps,", clone(kept[i]))
+            ("failure status in rdx", clone(statuses[0]))
         } else {
-            continue
+            // A compiled caller expects these back unchanged.
+            ("register \(x86_model.register_name(r)), which the caller keeps,", clone(kept[i]))
         }
-        let same = bdd.equal(mut t, left.registers[i], want)
+        let mut same = bdd.equal(mut t, left.registers[i], want)
+        if r == machine.RDX {
+            for other in statuses {
+                let also = bdd.equal(mut t, left.registers[i], other)
+                same = bdd.or(mut t, same, also)
+            }
+        }
         let differ = bdd.not(mut t, same)
         if differ != bdd.NO && wrong == None {
             wrong = Some((clone(what), take want, clone(left.registers[i]), differ))
@@ -526,16 +717,11 @@ pub fn decide(b: ir.Body, params: List[Scalar], code: Bytes) -> Verdict {
     }
     Established(Evidence(
         method: clone(METHOD),
-        scope: "every argument and every register at entry",
+        scope: "every argument, every register at entry and every address of the code",
         assumptions: [
             "an argument narrower than its register is extended by the caller, as compiled callers do",
             "the lowered body is what the source means",
             "this checker, its instruction model and the processor agree",
         ],
     ))
-}
-
-// The registers a compiled caller expects back unchanged.
-fn is_kept(r: u8) -> bool {
-    r == machine.RBX || r == machine.RBP || r == machine.RSP || r >= 12
 }

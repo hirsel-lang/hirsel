@@ -225,16 +225,30 @@ You can edit it in two ways:
   `near` to `short` on a branch whose label is in reach. This works on any function, with calls,
   loops and failure sites. The compiler makes its own code again with that choice, and moves
   the rest to match.
-- **Write other code**, up to a whole new algorithm. The compiler compares it with the lowered body
-  for every value of the arguments and of the registers, and requires the same result, the
-  same success status and the same preserved registers and stack. It either establishes this,
-  gives an input for which the code differs, or says which part it can't decide. Undecided code
-  is refused.
+- **Write other code**, up to a whole new algorithm. It doesn't have to be code the compiler could
+  make. The compiler decodes its bytes and compares them with the lowered body for every value of
+  the arguments and of the registers. It requires the same result, the same failure from the same
+  place, and the same preserved registers and stack. It either proves this, gives an input for
+  which the code differs, or says which part it can't decide. Undecided code is refused.
 
-New code has these limits. The function takes integers and `Bool`s and returns one, calls
-nothing, reads no memory and has no loop. The code uses only registers and forward jumps. An
-instruction outside the checker's model is refused, and so is code that needs a processor
-feature beyond the target's. A proof from another tool is not accepted yet.
+New code has these limits:
+
+- **The function** takes its arguments in registers, as integers and `Bool`s, and returns one. It
+  calls nothing, reads and writes no memory, and has no loop. It may fail through checked
+  arithmetic, a narrowing conversion, a division by zero or the unwrap of a `None`. A failure
+  with details of its own, such as that of `assert`, is not supported.
+- **The code** uses the general registers and forward jumps, with no memory, stack or calls.
+  It can use moves, `lea`, arithmetic, logic, shifts, rotates, multiplication, `cmov`, `setcc`,
+  bit tests, bit scans, `bswap` and `xchg`. Any other instruction is refused, including
+  division and those that need a processor feature beyond the target's.
+- **The proof** has a fixed amount of work. A product of two wide unknown values, or a division by
+  a large constant, can need more, and is then undecided.
+- **The records** after `; data` in `function.s` say where a failure came from, and have to stay as
+  they are. New code leaves a failure with `rax` 0 and `rdx` the address of its record times 256
+  plus the cause: 1 for overflow, 8 for division by zero. `lea rdx, [rel .D1]` gives the address of
+  the record at `.D1`.
+
+A proof from another tool is not accepted.
 
 ```console
 $ hirsel optimize extract app bits.is_power_of_two --release -o draft

@@ -324,6 +324,20 @@ What remains in the trusted computing base:
   and runs `CheckedIR.Decode.decodeEvidence` during elaboration.
 - The Lean 4.35 kernel and `lake` build driver.
 
+[Selected assembly](spec/cli.md#selected-assembly) has a trusted base of its own, and uses
+nothing above. The compiler proves the selected bytes equal to the lowered body itself, for
+every input. That proof trusts:
+
+- `equivalence`, `bdd` and `x86_model`, which hold the meaning of the lowered body, the decision
+  procedure and the meaning of each instruction, and the processor's agreement with the last
+- the lowering from source to that body, as every build does
+- callers that extend a narrow argument to its register, as compiled callers do
+- the rest of the link. The build compares the function's code and its failure records with the
+  finished executable, and nothing else
+
+A theorem about machine code from another prover is not accepted. That would need its statement
+to be the same whole claim about the same bytes, body and ABI, checked again during the build.
+
 ## Workspace Packages
 
 `verify_cli.py` builds a member of a workspace other than the compiler (for
