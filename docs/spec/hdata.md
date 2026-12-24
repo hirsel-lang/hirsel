@@ -418,6 +418,7 @@ The [`Program` and `Export` schemas][pkg-schema] declare the following fields.
 | `module` | `Option[String]` | Module of the [entry function](programs.md#prog-3-entry). Defaults to `main`. |
 | `function` | `Option[String]` | Entry function identifier. Defaults to `main`. An operation that needs an entry refuses a missing or invalid entry. |
 | `grants` | `Option[List[Grant]]` | [Execution grants](#grants) for the selected package. `Some([])` explicitly supplies an empty list. |
+| `settings` | `Option[Map[String, Setting]]` | [Hosts and ports](#program-settings) that a build or run gives. |
 | `exports` | `Option[Map[String, Export]]` | Additional [recipe exports](launch.md#release-recipe-and-host-assembly). Each key is a nonempty export name other than `main`. |
 | `driver` | `Option[Dependency]` | Driver package supplying this application's outer program (a `Path`, `Toolchain`, or `Published` binding with its authority ceiling; outside canonical library content). |
 | `entry` | `Option[Entry]` | Driver entry choice (`Process`, `Hosted(key, produce)`, or `ExportsOnly`; defaults to `Process`). Only a package with an `Open` dependency declares it. |
@@ -591,7 +592,30 @@ defines the meaning and validity of each rule.
 | `Listen`, `UdpBind`, `UdpSend` | `cidr: String`, `first_port: u16`, `last_port: u16`. |
 | `Connect` | The same three fields plus `public_only: Option[bool]`. |
 | `UnixRoot`, `UnixListen`, `UnixConnect`, `UnixBind`, `UnixSend` | `label: String`, `path: String`. |
-| `Resolve`, `Tls`, `TlsClient` | One positional `String`. |
+| `Resolve`, `Tls`, `TlsClient` | One positional `String`, which may name [program settings](#program-settings). |
+
+#### Program settings
+
+`Program.settings` declares the hosts and ports that the program's network rules leave open.
+A `Host` is one exact lower-case DNS name. A `Port` is one port from 1 through 65535.
+A setting's name is lower-case letters, digits and `_`, and starts with a letter.
+
+```hdata
+Program(
+    settings: Some([("host", Host), ("port", Port)]),
+    grants: Some([
+        Net(Resolve("{host}")),
+        Net(Tls("{host} {port} System")),
+        Net(Resolve("*.storage.example")),
+    ]),
+)
+```
+
+`{NAME}` stands for the whole host or the whole port range of a `Resolve`, `Tls` or
+`TlsClient` rule. No other part of a rule and no other grant can name a setting.
+[`--set program.NAME=VALUE`](cli.md#fixing-hosts-ports-and-directories-in-a-build) gives the
+value, and every other rule stays as the manifest writes it. A `Port` value `8443` makes the
+range `8443-8443`. `hirsel check` checks the rules without values.
 
 ### Foreign modules
 

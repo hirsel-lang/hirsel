@@ -882,6 +882,160 @@ fn app_grants(h: Host) -> Result[(), String] waits {
     Ok(())
 }
 
+// One package with two programs: `show` reads a directory and names the host its network rules
+// leave open, and `plain` keeps neither. A build fixes both values without touching the sources.
+fn app_settings(h: Host) -> Result[(), String] waits {
+    let dir = "front/settings"
+    put(
+        h, "\(dir)/hirsel.hdata",
+        #|pkg_v1.Package(
+        #|    name: "local/settings",
+        #|    version: "1.0.0",
+        #|    min_hirsel: "0.6.0",
+        #|    charge: ChargeV1,
+        #|    sources: [("main.hirsel", "main")],
+        #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        #|    program: Some(Program(
+        #|        settings: Some([("host", Host)]),
+        #|        grants: Some([
+        #|            Stdout,
+        #|            ReadOnlyDir("data"),
+        #|            Net(Resolve("{host}")),
+        #|            Net(Resolve("*.storage.example")),
+        #|            Net(Tls("{host} 443-443 System")),
+        #|            Net(Tls("*.storage.example 443-443 System")),
+        #|        ]),
+        #|    )),
+        #|)
+        ,
+    )?
+    put(
+        h, "\(dir)/main.hirsel",
+        #|pub fn main(out: Stdout, data: Dir, _net: Net) -> Result[(), Exit] waits {
+        #|    let mut text = string.new()
+        #|    std.file.read_string(data, mut text, "name") ?=> |_| Exit(status: 1)
+        #|    let _ = stdout.write(out, text)
+        #|    Ok(())
+        #|}
+        #|
+        #|pub fn plain(out: Stdout) -> Result[(), Exit] waits {
+        #|    let _ = stdout.write(out, "plain")
+        #|    Ok(())
+        #|}
+        ,
+    )?
+    put(
+        h, "\(dir)/app.hirsel",
+        #|pub fn compose() -> app.App {
+        #|    let show = app.program("show", ".")
+        #|    let plain = app.program_entry("plain", ".", "main.plain")
+        #|    app.new("settings", [
+        #|        app.entry(show),
+        #|        app.entry(plain),
+        #|        app.program_grants(plain, ["Stdout"]),
+        #|    ])
+        #|}
+        ,
+    )?
+    for root in ["data", "one", "two"] {
+        put(h, "\(dir)/\(root)/name", root)?
+    }
+    let work = tool.command.success(
+        "working directory",
+        node(h, "process.stdout.write(process.cwd())", [])?,
+    )?
+    let _ = cli(h, dir, ["lock", ".", "--offline"])?
+    let manifest = text(h, "\(dir)/hirsel.hdata")?
+    let lock = text(h, "\(dir)/hirsel.lock")?
+    let host: List[String] = ["--set", "program.show.host=api.staging.example"]
+    let given = scoped fn(verb: String, more: List[String]) -> List[String] {
+        let mut words: List[String] = [clone(verb), "app.hirsel"]
+        for word in host {
+            list.push(mut words, clone(word))
+        }
+        for word in more {
+            list.push(mut words, clone(word))
+        }
+        take words
+    }
+    for root in ["one", "two"] {
+        let to = "\(work)/\(dir)/\(root)"
+        let moved = "show.data=\(to)"
+        let _ = cli(h, dir, given("build", ["--rebind-dir", clone(moved), "-o", "out-\(root)"]))?
+        let program = node(h, EXECUTE, [clone(dir), "./out-\(root)/show/show"])?
+        tool.verdict.equal("built with \(root)", tool.command.success(root, take program)?, root)?
+        let policy = cli(h, dir, ["inspect", "--binary", "out-\(root)/show/show"])?
+        for row in [
+            "ReadOnlyDir=\(to) (root)",
+            "Resolve=api.staging.example;*.storage.example (root)",
+            "Tls api.staging.example 443-443 System",
+            "Tls *.storage.example 443-443 System",
+        ] {
+            tool.verdict.expect(
+                string.contains(policy, row), "the program lacks `\(row)`: \(policy)",
+            )?
+        }
+        let plan = cli(h, dir, given("inspect", ["--rebind-dir", clone(moved), "--json"]))?
+        let values = match string.split_once(plan, "\"build_values\":") {
+            Some((_, rest)) => string.from(rest),
+            None => return Error("the App plan has no build_values"),
+        }
+        for value in ["api.staging.example", clone(to)] {
+            tool.verdict.expect(string.contains(values, value), "build_values lacks \(value)")?
+        }
+    }
+    tool.verdict.equal("run", cli(h, dir, given("run", ["--member", "show"]))?, "data")?
+    // Above the workspace, `-o` starts at the caller's folder, and a root is never relative.
+    let above: List[
+        String,
+    ] = [
+        "build",
+        "settings/app.hirsel",
+        clone(host[0]),
+        clone(host[1]),
+        "-o",
+        "above",
+        "--rebind-dir",
+    ]
+    let mut whole = clone(above)
+    list.push(mut whole, "show.data=\(work)/\(dir)/one")
+    let _ = cli(h, "front", whole)?
+    let program = node(h, EXECUTE, ["front", "./above/show/show"])?
+    tool.verdict.equal("built from above", tool.command.success("above", take program)?, "one")?
+    let mut relative = clone(above)
+    list.push(mut relative, "show.data=settings/one")
+    let reply = run(h, "hirsel", "front", relative)?
+    if reply.code == 0 || !string.contains(reply.err, "needs an absolute path") {
+        return Error("build with a relative root: \(refusal(reply))")
+    }
+    let refused: List[
+        (List[String], String),
+    ] = [
+        (["build", "app.hirsel", "-o", "no"], "--set program.show.host=VALUE"),
+        (["dev", "app.hirsel", "--member", "show", "--no-reload"], "dev cannot start show"),
+        (
+            given("build", ["--set", "program.plain.host=api.staging.example", "-o", "no"]),
+            "no grant this program keeps names this setting",
+        ),
+        (
+            ["build", "app.hirsel", "--set", "program.show.host=*.staging.example", "-o", "no"],
+            "exact lower-case DNS name",
+        ),
+        (
+            given("build", ["--rebind-dir", "show.other=\(work)", "-o", "no"]),
+            "has no Dir parameter `other`",
+        ),
+    ]
+    for (words, reason) in refused {
+        let reply = run(h, "hirsel", dir, words)?
+        if reply.code == 0 || !string.contains("\(reply.out)\(reply.err)", reason) {
+            return Error("\(words[0]) wants `\(reason)`: \(refusal(reply))")
+        }
+    }
+    tool.verdict.equal("manifest", text(h, "\(dir)/hirsel.hdata")?, manifest)?
+    tool.verdict.equal("lock", text(h, "\(dir)/hirsel.lock")?, lock)
+}
+
 fn app_test(h: Host) -> Result[(), String] waits {
     hosted(doc.json.parse(cli(h, "front/app", ["test", "app.hirsel", "--all", "--json"])?)?)
 }
@@ -1233,6 +1387,7 @@ fn front(h: Host, release: bool) -> Result[(), String] waits {
         ("app-pack", app_pack(h)),
         ("app-inspect", app_inspect(h)),
         ("app-grants", app_grants(h)),
+        ("app-settings", app_settings(h)),
         ("app-dev", served(h, "front/app", "/", "", ["dev", "app.hirsel"])),
         ("app-login", app_step(h, ["login", "../state", "--local"])),
         ("app-deploy", app_step(h, ["deploy", "app.hirsel"])),

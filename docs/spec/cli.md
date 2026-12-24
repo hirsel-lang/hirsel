@@ -1970,6 +1970,37 @@ and rebound tests neither reuse nor publish a cached pass. Each
 invocation links a private executable for the new root. Neither it nor the replacement
 path is stored in a cache or sent to one.
 
+### Fixing hosts, ports and directories in a build
+
+A build can fix values that the manifest leaves to it. They become part of the executable,
+which then takes no such option at startup:
+
+- `--set program.NAME=VALUE` gives a host or port that the manifest declares in
+  [`Program.settings`](hdata.md#program-settings). `run` takes it too.
+- `--rebind-dir PARAM=ABS_PATH` gives the `Dir` parameter `PARAM` of the entry another root.
+  The grant keeps its kind and its rights.
+
+For an App, the name starts with the member's key, as in `--set program.api.host=VALUE` and
+`--rebind-dir api.data=/srv/api`. `hirsel run` of an App takes values for the entry it starts.
+`hirsel inspect app.hirsel` with the same options shows the values under `build_values`, and
+`hirsel inspect --binary` shows the finished rules and roots of an executable.
+
+A build refuses:
+
+- a kept rule whose setting has no value
+- a value for a setting that the manifest does not declare or that no kept grant of the
+  program names
+- a value of the wrong form, and a name given twice
+- a directory path that is relative or has a `.`, `..` or empty part
+- another root for an `InstalledDir` or `ScopedDir` grant
+- the root of another directory grant of the program
+- these options with `--grant`, `--dir`, `--remote`, `--emit`, `--recipe`, `--inputs`,
+  `--workspace` or `--built-program`
+
+The values are part of the program's identity, so builds with different values never share a
+cached executable. The manifest and lock stay as they are. `hirsel dev` takes none of these
+values and refuses a member that keeps a rule with an open setting.
+
 ### Remote cache
 
 A request can also use a remote cache, configured in
