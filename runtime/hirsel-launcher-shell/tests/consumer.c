@@ -174,6 +174,52 @@ static void early_signal(W dir, Result exe, int sig) {
 }
 #endif
 
+// A terminal signals the launcher's whole process group. Each signal reaches the profiler
+// once, and the third ends it with everything it started.
+static void profiler_signals(W dir) {
+    int in[2], out[2], status;
+    char byte;
+    assert(!rename("libexec/hirsel/helper","libexec/hirsel/prof"));
+    assert(!pipe2(in,O_CLOEXEC) && !pipe2(out,O_CLOEXEC));
+    pid_t launcher = fork();
+    assert(launcher >= 0);
+    if (!launcher) {
+        assert(!setpgid(0,0) && dup2(in[0],0) == 0 && dup2(out[1],1) == 1);
+        assert(signal(SIGINT,SIG_DFL) != SIG_ERR);
+        List name = TEXT("libexec/hirsel/prof");
+        CALL(7,dir,ARG(name),0500);
+        W file = ok();
+        struct stat s;
+        assert(!fstat((int)file,&s));
+        W info[] = {r.b,r.c,s.st_size,0};
+        List meta = {info,4,4};
+        name = Z("libexec/hirsel/prof");
+        List empty = Z(""), prof = Z("prof"), flag = Z("-c");
+        List script = Z("exec 3<&0; trap 'printf i' INT; { read -r x <&3; } & printf 1; while :; do wait; done");
+        List *spec[] = {&name,&empty,&prof,&flag,&script};
+        List specs = {spec,5,5};
+        CALL(10,file,dir,dir,ARG(specs),ARG(meta));
+        pid_t program = (int)ok();
+        while (waitpid(program,&status,0) != program) assert(errno == EINTR);
+        _exit(WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    }
+    close(in[0]);
+    close(out[1]);
+    assert(read(out[0],&byte,1) == 1 && byte == '1');
+    for (int i=0;i<2;i++) {
+        assert(!kill(-launcher,SIGINT));
+        assert(read(out[0],&byte,1) == 1 && byte == 'i');
+    }
+    assert(!kill(-launcher,SIGINT));
+    assert(waitpid(launcher,&status,0) == launcher);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == SIGKILL);
+    // A signal that arrived twice would have printed again.
+    assert(!read(out[0],&byte,1));
+    close(in[1]);
+    close(out[0]);
+    assert(!rename("libexec/hirsel/prof","libexec/hirsel/helper"));
+}
+
 static void processes(W dir, Result fixture) {
 #ifdef __x86_64__
     refuse_clone3();
@@ -329,6 +375,7 @@ static void processes(W dir, Result fixture) {
     reap(1,"result");
     assert(!stat("fleet-state/effect",&s) && s.st_size == 8);
     close((int)file);
+    profiler_signals(dir);
 }
 
 static W startup_report(W status) {

@@ -61,6 +61,7 @@ target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD"
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" inflight "$OUTPUT" target/prof-workloads
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" targets "$OUTPUT" target/prof-image spin.hprof memory.hprof
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" snapshots "$OUTPUT/linux-x86_64/libexec/hirsel/prof"
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" terminal "$EXTRACTED_X86_KIT/hirsel"
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" sources "$OUTPUT/linux-x86_64/libexec/hirsel/prof" target/release-prof/hirsel "$SPIN_PACKAGE"
 ```
 

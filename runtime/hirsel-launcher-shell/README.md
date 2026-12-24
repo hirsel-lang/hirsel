@@ -280,6 +280,10 @@ and stderr to the caller's descriptors 3 and 4. Boot moves descriptor 3 aside be
 toolchain takes its place. A closed or unwritable descriptor, or one that is the launcher's
 standard output, is refused before spawn.
 
+The child leads its own session, and the launcher forwards SIGHUP, SIGINT, SIGQUIT and SIGTERM
+to it where their action is the default. The Linux launcher does the same for
+`libexec/hirsel/prof`, and at the third signal kills that helper's process group.
+
 ## Private Linux reactor test controls
 
 The test launcher accepts the following pair together, separate from guest
