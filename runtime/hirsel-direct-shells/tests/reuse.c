@@ -696,31 +696,11 @@ static uint8_t completed_reservations(Context *ctx, const HirselCoreProcessConfi
 // Reuse that touches a fresh guest page would fault in every window instead.
 static unsigned fault_windows = 1;
 
-// A recording shell fills a buffer of its own with an event for each start. Touch
-// that buffer first, so the count below still covers every other page.
-static void settle_recorder(void) {
-    if (!getenv("HIRSEL_PROFILE_TASKS")) return;
-    FILE *maps = fopen("/proc/self/maps", "r");
-    assert(maps);
-    char line[4352], mode[5];
-    unsigned found = 0;
-    while (fgets(line, sizeof line, maps)) {
-        Word low, high;
-        assert(sscanf(line, "%lx-%lx %4s", &low, &high, mode) == 3);
-        if (high - low < (64UL << 20) || strcmp(mode, "rw-p")) continue;
-        for (; low < high; low += 4096) __atomic_fetch_or((char *)low, 0, __ATOMIC_RELAXED);
-        ++found;
-    }
-    fclose(maps);
-    assert(found == 1);
-}
-
 static void concurrent_spawn_reuse(Context *ctx) {
     enum { Conc = 32, Rounds = 20 };
     HirselCoreTask *tasks[Conc];
     HirselCoreValueLayout word = {8, 8, 8, NULL};
     HirselCoreTaskLayout layout = {word, word};
-    settle_recorder();
     // Warm up the pages these tasks use in cached slabs, and 32 cached stacks. A slab
     // faults in a page at its first use, and may serve several classes before that.
     for (unsigned w = 0; w < 40; ++w) {
