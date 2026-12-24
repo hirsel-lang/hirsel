@@ -737,6 +737,22 @@ fn leaves_owner(
     false
 }
 
+// Whether the block `x` ended by moving out a whole local, which it then does not release.
+fn moved_whole(
+    m: source.syntax.Module,
+    c: check.Checked,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> bool {
+    match source.syntax.expr(m, x) {
+        Block(tail: Some(y), ..) => {
+            c.kind[int.widen(y.index)] == check.LOCAL && option.is_some(row_for(w.taken, y.index))
+                || moved_whole(m, c, w, y)
+        },
+        _ => false,
+    }
+}
+
 fn take_local(
     m: source.syntax.Module,
     c: check.Checked,
@@ -763,6 +779,9 @@ fn take_local(
         return Error(Layout(t))
     }
     let value = local_value(m, c, ids, mut w, x, check.NONE)?
+    if owns_error(m, c, ids, w, x) {
+        return pass_error(c, ids, mut w, x, value, output)
+    }
     if output == check.NONE {
         return Ok(snapshot(mut w, layout, value))
     }
@@ -889,7 +908,8 @@ fn expression_to(
     } else {
         None
     }
-    if w.normal && !opens_late(m, x) && !copied_out(m, c, ids, w, x) {
+    let copies = w.normal && copied_out(m, c, ids, w, x)
+    if w.normal && !opens_late(m, x) && !copies {
         open_subjects(m, c, ids, mut w, x)?
     }
     let before = list.len(w.ended)
@@ -903,8 +923,13 @@ fn expression_to(
         expression_value(m, c, ids, mut w, x, output)?
     }
     if w.normal && !w.terminated {
+        // What reads the value must know it as it was lowered.
+        if copies != copied_out(m, c, ids, w, x) && !(copies && moved_whole(m, c, w, x)) {
+            return Error(Expression(x.index))
+        }
         end_operands(m, c, mut w, x, before)
         value = settled(m, c, ids, mut w, x, value, output, mark)
+        value = keep_beyond(c, ids, mut w, x, value)?
         if read_operand_held(ids, x) {
             hold_read(m, c, ids, mut w, x, value)?
         }
@@ -1065,7 +1090,9 @@ fn may_show(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
     match c.tys[int.widen(t)] {
         types.OptionOf(part) => may_show(m, c, part),
         types.ResultOf(ok: a, err: b) => may_show(m, c, a) || may_show(m, c, b),
-        types.TupleOf(head: a, rest: b) => may_show(m, c, a) || may_show(m, c, b),
+        types.TupleOf(head: a, rest: b) => {
+            may_show(m, c, a) || b != types.NO_TYPE && may_show(m, c, b)
+        },
         _ => {
             !types.plain(m, c.tys, c.field_ty, t)
                 && (
@@ -1097,9 +1124,12 @@ fn value_lent(
         return false
     }
     let shown = shown_by(m, c, ids, w, x)
+    let unknown = list.contains(shown, check.NONE)
     for at in mark .. list.len(w.owned_text) {
         let owner = w.owned_text[at]
-        if row_for(w.settled, owner) == Some(LENT) || list.contains(shown, owner) {
+        if row_for(w.settled, owner) == Some(LENT)
+            || list.contains(shown, owner)
+            || unknown && !is_ending(w, owner) {
             return true
         }
     }
@@ -1462,10 +1492,21 @@ fn mark_moves(m: source.syntax.Module, c: check.Checked, mut ids: Indices, j: u6
                 if tail_owner(m, c, stmts, y) {
                     mark_moved(m, c, mut ids, y, c.types[int.widen(y.index)])
                 }
+                if let types.ResultOf(
+                    ..,
+                ) = c.tys[
+                    int.widen(c.types[int.widen(y.index)])
+                ] && c.kind[int.widen(y.index)] == check.LOCAL
+                    && binds_in(m, c, stmts, c.target[int.widen(y.index)]) {
+                    ir.map_insert(mut ids.moves, y.index, true)
+                }
             }
             for s in check.low(stmts) .. check.high(stmts) {
                 match m.stmts[s] {
                     Let(value: v, ty: written, ..) => {
+                        if ids.normal && c.binds[s] != check.NONE {
+                            ir.map_insert(mut ids.named, c.binds[s], v)
+                        }
                         let lends = match written {
                             Some(ty) => check.direct_view(m, ty),
                             None => false,
@@ -1513,11 +1554,15 @@ fn mark_moves(m: source.syntax.Module, c: check.Checked, mut ids: Indices, j: u6
                 let body = m.arms[a].body
                 let arm = ids.normal
                     && (check.spelled(m, token, "match") || check.spelled(m, token, "if"))
-                if arm {
+                if ids.normal {
                     let mut locals: List[u32] = ir.empty_list()
                     patterns.bound(m, c, p, mut locals)
                     for local in locals {
-                        ir.map_insert(mut ids.matched, local, v)
+                        if arm {
+                            ir.map_insert(mut ids.matched, local, v)
+                        } else {
+                            ir.map_insert(mut ids.named, local, v)
+                        }
                     }
                 }
                 if arm && copied(m, c, c.types[int.widen(body.index)]) {
@@ -1569,30 +1614,6 @@ fn binds_local(
     for k in check.low(fields) .. check.high(fields) {
         if binds_local(m, c, m.pat_fields[k].pattern, key) {
             return true
-        }
-    }
-    false
-}
-
-// Whether a branch in a block's tail names an owner that dies with the block.
-fn tail_owner(
-    m: source.syntax.Module,
-    c: check.Checked,
-    stmts: source.syntax.Range,
-    y: source.syntax.ExprId,
-) -> bool {
-    let at: u64 = int.widen(y.index)
-    if c.kind[at] == check.LOCAL {
-        return false
-    }
-    let mut leaves: List[u32] = ir.empty_list()
-    moved_leaves(m, c, y, c.types[at], mut leaves)
-    for leaf in leaves {
-        let key = c.target[int.widen(leaf)]
-        for s in check.low(stmts) .. check.high(stmts) {
-            if let Let(..) = m.stmts[s] && c.binds[s] == key {
-                return true
-            }
         }
     }
     false

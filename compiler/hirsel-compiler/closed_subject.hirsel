@@ -23,6 +23,11 @@ fn reads_from(reads: List[u32], first: u32) -> bool {
     false
 }
 
+// Whether `reads` names a local at `first` or further in, and nothing unknown.
+fn reads_named(reads: List[u32], first: u32) -> bool {
+    reads_from(reads, first) && !list.contains(reads, check.NONE)
+}
+
 fn add_reads(mut all: List[u32], more: List[u32]) {
     for local in more {
         if !list.contains(all, local) {
@@ -78,10 +83,19 @@ fn shown_reads(
     let called = c.kind[i] == check.FUNCTION
         && (anchored(m, c.target[i]) || lends_result(m, c, ids, c.target[i]))
     let built = c.kind[i] == check.VARIANT || c.kind[i] == check.RECORD
-    if !called && !built && fresh_value(m, c, ids, w, x, true) {
+    // A temporary given to an owner made before the branches is still a new value.
+    let made = fresh_value(m, c, ids, w, x, true) || ir.map_contains(w.lent_values, x.index)
+    if !called && !built && made {
         return ir.empty_list()
     }
     match source.syntax.expr(m, x) {
+        // One that owns only its error reads what its success was made of.
+        Name(..) if c.kind[i] == check.LOCAL && owns_error(m, c, ids, w, x) => {
+            match ir.map_get(ids.named, c.target[i]) {
+                Some(made) => value_reads(m, c, ids, w, made),
+                None => [check.NONE],
+            }
+        },
         // One that is moved out as a whole reads nothing it leaves behind.
         Name(
             ..,
@@ -96,7 +110,17 @@ fn shown_reads(
         // A variant without fields reads nothing.
         Name(..) | Field(..) if c.kind[i] == check.VARIANT => ir.empty_list(),
         Field(base: y, ..) | Index(base: y, ..) => part_reads(m, c, ids, w, y),
-        Try(value: y, ..) => value_reads(m, c, ids, w, y),
+        Try(value: y, ..) | TryMap(value: y, ..) => value_reads(m, c, ids, w, y),
+        Tuple(items: args, ..) | Elements(items: args, ..) => {
+            let mut parts: List[u32] = ir.empty_list()
+            for k in check.low(args) .. check.high(args) {
+                add_reads(mut parts, value_reads(m, c, ids, w, m.args[k].value))
+            }
+            parts
+        },
+        Call(args: args, ..) if args.len != 0 && views_first(c.kind[i]) => {
+            part_reads(m, c, ids, w, m.args[check.low(args)].value)
+        },
         Call(args: args, ..) if called || built => {
             let lenders: List[u64] = if called {
                 anchor_params(m, c.target[i])
@@ -257,7 +281,7 @@ fn mark_given(
     let kind = c.kind[int.widen(x.index)]
     ir.map_insert(mut ids.given_views, x.index, true)
     let parts: List[source.syntax.ExprId] = match source.syntax.expr(m, x) {
-        Field(base: y, ..) | Index(base: y, ..) | Try(value: y, ..) => [y],
+        Field(base: y, ..) | Index(base: y, ..) | Try(value: y, ..) | TryMap(value: y, ..) => [y],
         Tuple(items: args, ..) => {
             let mut items: List[source.syntax.ExprId] = ir.empty_list()
             for k in check.low(args) .. check.high(args) {
@@ -328,7 +352,7 @@ fn copies_given(
             for s in check.low(stmts) .. check.high(stmts) {
                 if let Let(..) = m.stmts[s] {
                     if c.binds[s] != check.NONE {
-                        return reads_from(reads, c.binds[s])
+                        return reads_named(reads, c.binds[s])
                     }
                 }
             }
@@ -337,7 +361,7 @@ fn copies_given(
         Match(arms: arms, ..) => {
             ends_named(m, c, ids, w, x)
                 && match first_bound(m, c, m.arms[check.low(arms)].pattern) {
-                    Some(first) => reads_from(reads, first),
+                    Some(first) => reads_named(reads, first),
                     None => false,
                 }
         },
@@ -387,7 +411,7 @@ fn ends_taken(
         return false
     }
     match first_bound(m, c, p) {
-        Some(first) => reads_from(reads, first),
+        Some(first) => reads_named(reads, first),
         None => false,
     }
 }
@@ -601,8 +625,30 @@ fn end_unread(
     }
 }
 
-// The matches in `x` whose value reads the subject that they own, from a place where some
-// paths have no such subject. `split` says that `x` itself is on such a path.
+// An owner that the scope around some branches makes for what one of them may give away.
+type Site {
+    // The match, the temporary (`temporary_site`) or the part (`part_site`) that it holds.
+    at: u32,
+    // The expression that makes it. Expressions are numbered as they run.
+    made: u32,
+    row: u32,
+    size: u64,
+}
+
+// What the value of an expression may read, see `lent_subjects`.
+type Sites {
+    // The first expression that has not run yet, or `NONE` for the first of `root`.
+    from: u32,
+    root: source.syntax.ExprId,
+    // The locals already looked at.
+    seen: List[u32],
+    // Expressions of a loop around the values it gives. A name bound there ends with each turn.
+    turns: List[(u32, u32)],
+    found: List[Site],
+}
+
+// The owners that the value of `x` reads, from a place where some paths have none of them: the
+// subjects that matches own, and temporaries. `split` says that `x` itself is on such a path.
 fn lent_subjects(
     m: source.syntax.Module,
     c: check.Checked,
@@ -610,52 +656,277 @@ fn lent_subjects(
     w: Writer,
     x: source.syntax.ExprId,
     split: bool,
-    mut out: List[(u32, u32, u64)],
+    mut out: Sites,
 ) {
     let t = c.types[int.widen(x.index)]
     if t == types.NEVER || types.plain(m, c.tys, c.field_ty, t) {
         return
     }
-    let mut own: List[(u32, u32, u64)] = ir.empty_list()
-    own_subjects(m, c, ids, w, x, split, mut own)
-    let mut inner: List[(u32, u32, u64)] = ir.empty_list()
+    let before = list.len(out.found)
+    own_subjects(m, c, ids, w, x, split, mut out.found)
+    let owns = list.len(out.found) != before
+    let lends = split && (may_show(m, c, t) || !fresh_owner_expr(m, c, ids, w, x, true))
     let mut parted = split
+    let mut viewed = false
+    let mut turns = false
     match source.syntax.expr(m, x) {
-        Match(arms: arms, ..) => {
+        Match(subject: s, arms: arms, token: token) => {
             parted = split || arms.len > 1
+            // What a `let` pattern leaves unread ends with its block.
+            if lends
+                && (
+                    !check.spelled(m, token, "let")
+                        || arms_read(m, c, ids, w, arms, check.high(arms), false)
+                ) {
+                lent_subjects(m, c, ids, w, s, true, mut out)
+            }
         },
-        If(..) | Loop(..) => {
+        If(..) => {
             parted = true
+        },
+        Loop(..) => {
+            parted = true
+            turns = true
         },
         Block(..) => {
             parted = split || list.len(check.block_ends(m, x)) > 1
         },
+        Moved(..) => {
+            viewed = lends
+        },
         _ => (),
     }
+    let inner = list.len(out.found)
     if let Some(ends) = passed_on(m, x) {
         for y in ends {
             // A copy reads no subject, and a `match` on every path opens its own.
-            if !copied_out(m, c, ids, w, y) && (parted || !opens_late(m, y)) {
-                lent_subjects(m, c, ids, w, y, parted, mut inner)
+            if copied_out(m, c, ids, w, y) || !parted && opens_late(m, y) {
+                continue
+            }
+            if turns {
+                let first = check.first_expression(m, x)
+                ir.push(mut out.turns, (first, check.first_expression(m, y)))
+            }
+            if viewed {
+                lent_base(m, c, ids, w, y, mut out)
+            } else {
+                lent_subjects(m, c, ids, w, y, parted, mut out)
+            }
+            if turns {
+                let _ = ir.pop(mut out.turns)
             }
         }
+    } else if lends {
+        lent_operands(m, c, ids, w, x, mut out)
     }
     // The subject of an `if let` ends after those inside it, even if no value reads it.
-    if list.is_empty(own) && !list.is_empty(inner) {
+    if !owns && list.len(out.found) != inner {
         if let Match(subject: s, arms: arms, token: token) = source.syntax.expr(m, x) {
             if check.spelled(m, token, "if") {
                 if let Some((row, size)) = lent_subject(m, c, ids, w, s, arms, true) {
-                    ir.push(mut own, (x.index, row, size))
+                    ir.push(mut out.found, Site(at: x.index, made: s.index, row: row, size: size))
                 }
             }
         }
     }
-    for site in own {
-        ir.push(mut out, site)
+}
+
+// `lent_subjects` for what the operation `x` made its value of.
+fn lent_operands(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    mut out: Sites,
+) {
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    match source.syntax.expr(m, x) {
+        Name(..) if kind == check.LOCAL => lent_local(m, c, ids, w, c.target[i], mut out),
+        Field(base: y, ..) if kind == check.FIELD || kind == check.VIEW_FIELD => {
+            lent_base(m, c, ids, w, y, mut out)
+        },
+        Index(base: y, ..) => lent_base(m, c, ids, w, y, mut out),
+        Moved(operand: y, mode: mode, ..) if mode == source.syntax.TAKE => {
+            lent_subjects(m, c, ids, w, y, true, mut out)
+        },
+        Try(value: y, ..) | TryMap(value: y, ..) => lent_subjects(m, c, ids, w, y, true, mut out),
+        Tuple(items: args, ..) | Elements(items: args, ..) => {
+            for k in check.low(args) .. check.high(args) {
+                lent_subjects(m, c, ids, w, m.args[k].value, true, mut out)
+            }
+        },
+        Call(args: args, ..) => {
+            let lending = lending_args(m, c, ids, x, args)
+            for k in check.low(args) .. check.high(args) {
+                let y = m.args[k].value
+                if m.args[k].mode == source.syntax.MUT || !list.contains(lending, y) {
+                    continue
+                }
+                if only_lends(m, c, x, k, k - check.low(args)) {
+                    lent_base(m, c, ids, w, y, mut out)
+                } else {
+                    lent_subjects(m, c, ids, w, y, true, mut out)
+                }
+            }
+        },
+        _ => (),
     }
-    for site in inner {
-        ir.push(mut out, site)
+}
+
+// Whether the call `x` leaves its argument `k`, at `at` among all, with its owner.
+fn only_lends(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    at: u64,
+    k: u64,
+) -> bool {
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    if kind == check.VARIANT || kind == check.RECORD {
+        let index = if c.arg_field[at] == check.NONE {
+            ir.narrow::[u64, u32](k)
+        } else {
+            c.arg_field[at]
+        }
+        let arm = if kind == check.VARIANT {
+            c.target[i]
+        } else {
+            0u32
+        }
+        return view_part(m, c, c.types[i], arm, index)
     }
+    (
+        kind == check.FUNCTION
+            || kind == check.CALL_VALUE
+            || reads_in_place(kind)
+            || views_first(kind)
+    )
+        && !takes_operand(c, i, k)
+}
+
+// `lent_subjects` for a value that reads `x`, and `x` itself if it is a temporary.
+fn lent_base(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    mut out: Sites,
+) {
+    lent_subjects(m, c, ids, w, x, true, mut out)
+    let t = c.types[int.widen(x.index)]
+    if !types.owns(m, c.tys, c.field_ty, t, 0)
+        || owned_callable(c, t)
+        || !fresh_owner_expr(m, c, ids, w, x, true) {
+        return
+    }
+    if let Some(layout) = declared(c, ids, t) {
+        let site = Site(at: temporary_site(x), made: x.index, row: layout.row, size: layout.size)
+        ir.push(mut out.found, site)
+    }
+}
+
+// `lent_subjects` for what `local` was made of, if that is still to run.
+fn lent_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    local: u32,
+    mut out: Sites,
+) {
+    if list.contains(out.seen, local) {
+        return
+    }
+    ir.push(mut out.seen, local)
+    let x = match ir.map_get(ids.named, local) {
+        Some(y) => y,
+        None => match ir.map_get(ids.matched, local) {
+            Some(y) => y,
+            None => return,
+        },
+    }
+    if out.from == check.NONE {
+        out.from = check.first_expression(m, out.root)
+    }
+    if x.index < out.from || x.index > out.root.index {
+        return
+    }
+    for (first, value) in out.turns {
+        if x.index >= first && x.index < value {
+            return
+        }
+    }
+    lent_subjects(m, c, ids, w, x, true, mut out)
+}
+
+// Where `w.beyond` keeps the owner of the temporary `x`.
+fn temporary_site(x: source.syntax.ExprId) -> u32 {
+    x.index + 1073741824
+}
+
+// Give the value `v` of `x` to the owner made for it before the branches, if there is one.
+// What reads `x` then finds a value that it does not own.
+fn keep_beyond(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    v: u32,
+) -> Result[u32, Issue] {
+    let Some((at, flag)) = ir.map_get(w.beyond, temporary_site(x)) else {
+        return Ok(v)
+    }
+    let t = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    end_outer(mut w, temporary_site(x))?
+    let from = declared_place(mut w, 1, v, layout.row)
+    transfer(mut w, at, from)
+    set_flag(mut w, flag, 1)?
+    ir.map_insert(mut w.lent_values, x.index, true)
+    Ok(address_of(mut w, at, layout.row))
+}
+
+// Release the subject of the match `x` and the temporaries it reads, which a pattern refused,
+// where they have owners made before the branches.
+fn end_refused(
+    m: source.syntax.Module,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[(), Issue] {
+    end_outer(mut w, x.index)?
+    let Match(subject: s, ..) = source.syntax.expr(m, x) else {
+        return Ok(())
+    }
+    if map.len(w.beyond) == 0 {
+        return Ok(())
+    }
+    let first = check.first_expression(m, s)
+    let mut flags: List[u32] = ir.empty_list()
+    for (site, (_, flag)) in w.beyond {
+        let made = if site >= temporary_site(source.syntax.ExprId(index: 0)) {
+            site - temporary_site(source.syntax.ExprId(index: 0))
+        } else {
+            site
+        }
+        if made >= first && made <= s.index {
+            ir.push(mut flags, flag)
+        }
+    }
+    let all = ir.dup(w.owned_text)
+    for back in 0u64 .. list.len(all) {
+        if let Some(flag) = row_for(w.move_guards, all[list.len(all) - 1 - back]) {
+            if list.contains(flags, flag) {
+                let _ = end_flagged(mut w, flag)?
+            }
+        }
+    }
+    Ok(())
 }
 
 // End the subject of the match at `x`, held in `owners`, with the arm `a`: an arm that may take a
@@ -701,7 +972,7 @@ fn own_subjects(
     w: Writer,
     x: source.syntax.ExprId,
     split: bool,
-    mut out: List[(u32, u32, u64)],
+    mut out: List[Site],
 ) {
     let Match(subject: s, arms: arms, token: token) = source.syntax.expr(m, x) else {
         return
@@ -712,13 +983,13 @@ fn own_subjects(
     }
     if split || taken || !check.spelled(m, token, "match") {
         if let Some((row, size)) = lent_subject(m, c, ids, w, s, arms, taken) {
-            ir.push(mut out, (x.index, row, size))
+            ir.push(mut out, Site(at: x.index, made: s.index, row: row, size: size))
         }
     }
     for k in check.low(arms) .. check.high(arms) {
         let p = m.arms[k].pattern
         if opens_resource(m, c, ids, p) && reads_bound(m, c, ids, w, p, m.arms[k].body) {
-            lent_parts(m, c, ids, p, mut out)
+            lent_parts(m, c, ids, p, s.index, mut out)
         }
     }
 }
@@ -769,20 +1040,22 @@ fn opens_arm(
         || c.pat_kind[at] == patterns.P_TAG && c.pat_target[at] != 0 && owns_error(m, c, ids, w, s)
 }
 
-// The owners that `p` binds when it takes a resource apart.
+// The owners that `p` binds when it takes a resource that `made` gives apart.
 fn lent_parts(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
     p: source.syntax.PatId,
-    mut out: List[(u32, u32, u64)],
+    made: u32,
+    mut out: List[Site],
 ) {
     let at: u64 = int.widen(p.index)
     if c.pat_kind[at] == patterns.P_BIND {
         let t = c.pat_ty[at]
         if types.owns(m, c.tys, c.field_ty, t, 0) {
             if let Some(layout) = declared(c, ids, t) {
-                ir.push(mut out, (part_site(p), layout.row, layout.size))
+                let site = Site(at: part_site(p), made: made, row: layout.row, size: layout.size)
+                ir.push(mut out, site)
             }
         }
         return
@@ -793,7 +1066,7 @@ fn lent_parts(
         _ => return,
     }
     for k in check.low(fields) .. check.high(fields) {
-        lent_parts(m, c, ids, m.pat_fields[k].pattern, mut out)
+        lent_parts(m, c, ids, m.pat_fields[k].pattern, made, mut out)
     }
 }
 
@@ -871,9 +1144,45 @@ fn open_subjects(
     mut w: Writer,
     x: source.syntax.ExprId,
 ) -> Result[(), Issue] {
-    let mut sites: List[(u32, u32, u64)] = ir.empty_list()
+    let from = match source.syntax.expr(m, x) {
+        Match(subject: s, ..) if opens_late(m, x) => s.index + 1,
+        _ => check.NONE,
+    }
+    let mut sites = Sites(
+        from: from,
+        root: x,
+        seen: ir.empty_list(),
+        turns: ir.empty_list(),
+        found: ir.empty_list(),
+    )
     lent_subjects(m, c, ids, w, x, false, mut sites)
-    open_sites(mut w, sites)
+    if list.is_empty(sites.found) {
+        return Ok(())
+    }
+    // Owners end in reverse order, so what every path makes before those is held like them.
+    let again = match source.syntax.expr(m, x) {
+        If(..) | Loop(..) => false,
+        _ => true,
+    }
+    if again {
+        ir.truncate(mut sites.found, 0)
+        ir.truncate(mut sites.seen, 0)
+        lent_subjects(m, c, ids, w, x, true, mut sites)
+    }
+    let mut ordered: List[Site] = ir.empty_list()
+    for site in sites.found {
+        if from != check.NONE && site.made < from {
+            continue
+        }
+        let mut k = list.len(ordered)
+        ir.push(mut ordered, site)
+        while k > 0 && ordered[k - 1].made > site.made {
+            ordered[k] = ordered[k - 1]
+            k -= 1
+        }
+        ordered[k] = site
+    }
+    open_sites(mut w, ordered)
 }
 
 // Whether `x` is a `match`, which opens these owners once it holds its subject. Owners end in
@@ -895,7 +1204,7 @@ fn open_own(
     x: source.syntax.ExprId,
     mark: u64,
 ) -> Result[(), Issue] {
-    let mut sites: List[(u32, u32, u64)] = ir.empty_list()
+    let mut sites: List[Site] = ir.empty_list()
     if let Match(subject: s, arms: arms, ..) = source.syntax.expr(m, x) {
         for k in check.low(arms) .. check.high(arms) {
             let mut locals: List[u32] = ir.empty_list()
@@ -927,19 +1236,21 @@ fn open_arms(
     Ok(())
 }
 
-fn open_sites(mut w: Writer, sites: List[(u32, u32, u64)]) -> Result[(), Issue] {
-    for (site, row, size) in sites {
-        if ir.map_contains(w.beyond, site) {
+fn open_sites(mut w: Writer, sites: List[Site]) -> Result[(), Issue] {
+    for site in sites {
+        if ir.map_contains(w.beyond, site.at) {
             continue
         }
-        let at = declared_slot(mut w, row, size)
-        let v = address_of(mut w, at, row)
-        track_place_owner(mut w, check.NONE, v, at, row)?
+        let at = declared_slot(mut w, site.row, site.size)
+        let v = address_of(mut w, at, site.row)
+        track_place_owner(mut w, check.NONE, v, at, site.row)?
         let Some(flag) = row_for(w.move_guards, v) else {
-            return Error(Expression(site))
+            return Error(Expression(site.made))
         }
         set_flag(mut w, flag, 0)?
-        ir.map_insert(mut w.beyond, site, (at, flag))
+        // What the branches give may read it, also a new value that holds a loan.
+        bind_row(mut w.settled, v, LENT)
+        ir.map_insert(mut w.beyond, site.at, (at, flag))
     }
     Ok(())
 }
@@ -1110,7 +1421,8 @@ fn name_shown(
     }
 }
 
-// The unnamed owners that the value of `x` may still read through locals.
+// The unnamed owners that the value of `x` may still read through locals. `check.NONE` stands
+// for any owner.
 fn shown_by(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1123,6 +1435,7 @@ fn shown_by(
     show_locals(m, c, ids, x, mut locals)
     for local in locals {
         if local == check.NONE {
+            add_reads(mut all, [check.NONE])
             for (_, owners) in w.shown {
                 add_reads(mut all, owners)
             }
@@ -1174,13 +1487,14 @@ fn show_locals(
     }
     match source.syntax.expr(m, x) {
         Name(..) | Field(..) if c.kind[i] == check.VARIANT => (),
-        Literal(..) => (),
+        Literal(..) | Format(..) => (),
         Name(..) => if c.kind[i] == check.LOCAL {
             add_reads(mut out, [c.target[i]])
         },
         Field(base: y, ..)
             | Index(base: y, ..)
             | Try(value: y, ..)
+            | TryMap(value: y, ..)
             | Ascribe(value: y, ..)
             | Moved(operand: y, ..)
             | Bound(body: y, ..)
@@ -1254,6 +1568,11 @@ fn leave_block(
                 end_temporaries(mut w, before, held, row)
                 add_reads(mut lent, list.slice(w.owned_text, before, list.len(w.owned_text)))
             }
+            let unknown = shows
+                && (
+                    list.contains(lent, check.NONE)
+                        || list.contains(value_reads(m, c, ids, w, y), check.NONE)
+                )
             let mut stay: List[u32] = ir.empty_list()
             let mut rest: List[u32] = ir.empty_list()
             for at in mark .. list.len(w.owned_text) {
@@ -1262,6 +1581,11 @@ fn leave_block(
                     bind_row(mut w.settled, owner, LENT)
                     ir.push(mut stay, owner)
                 } else {
+                    // A value cannot read an owner that ends here.
+                    let open = option.is_none(row_for(w.settled, owner)) && at >= before
+                    if w.normal && shows && !is_ending(w, owner) && (unknown || open) {
+                        return Error(Expression(y.index))
+                    }
                     ir.push(mut rest, owner)
                 }
             }
