@@ -5858,7 +5858,7 @@ pub type TieredRefusal: shareable + cross = Memory | Export | Scan | Shared
   - The walk keeps one reached-frame identity per distinct reached frame in an unsettled pack and one level per reached unsettled page. In `charge-v1` these cost 42 bytes per reached-list slot and 25 bytes per page-level map slot, or 67 bytes for an occupied page slot in both. Charge the full container capacities, including spare slots and overlapping old and new storage on growth. The pack maps add a header marker and a reached-list entry per touched pack. AP21's stamp map is charged separately.
   - Before matching PACK_INDEX rows, the walk releases the header markers and page levels. It sorts each pack's reached list in place, checks the index, and releases that list. These allocations use the running task's byte limit. A shortfall returns `Full(Allocation)`.
   - At a cut, an edge into a settled pack ends the descent with the class check (§11.12 "Settled packs"). R4 settles nothing.
-  - The offline walker (`store-capture-check.hirsel`) checks each Cold edge against its PACK_INDEX with a single-edge scan.
+  - The offline check (`store-capture-check.hirsel`) matches every row of a listed class-3/4 pack's PACK_INDEX with the frame it names as its envelope pass reads the pack (§15.6), then checks each Cold edge against its frame.
   - **Every listed class-3/4 pack is present.** R4 checks that each listed class-3/4 pack's file exists (a directory lookup, no read). An absent one is `Unsupported(0x0023)`, the refusal any image listing a class-3/4 pack gets before M3b-S4 (`store-list-read.hirsel:185`).
   - A frame that matches its own PACK_INDEX but not its incoming edge is `Store(Corrupt(_))`, with `to` still holding `EXPORT`.
 - **PREPARED is bound by its completion witness.** `write_prepared` writes and syncs `PREPARED` under its final name. The witness is the SHA-256 the runner records only after `write_prepared` returns. The release row and the cutover request carry it, and `accept_cutover` compares it with the kept import's digest. A `PREPARED` with no recorded witness is an interrupted prepare: the runner removes it before preparing again, and OLD never validates a file without a named digest. A prefix (a cut before an intended 0x0085 frame) has another digest and never binds. Memory prepares add no I/O (§3.5a).
@@ -6831,10 +6831,15 @@ checkpoint. A held writer lock refuses with exit 75. Check never opens a writer.
    pack sequences. Require listed, retired and class-2 sequences to be disjoint. Read the listed
    and class-2 packs in sequence order, one at a time, in 65,536-byte chunks. Check frame
    envelopes, classes, stamp bounds and extension limits. For a listed pack, match the row's
-   frame and payload byte counts.
+   frame and payload byte counts. For a class-3 or class-4 pack, match every PACK_INDEX row's
+   offset, length and stamp with the frame at its place; a difference is `Corrupt(Checksum)` at
+   the pack's first PACK_INDEX frame. Record the first frame boundary met in each 65,536 bytes
+   of the packs laid end to end.
 2. **Reachability.** Walk the four list roots and every branch and pin's collections, streams,
-   catalog and keyed roots. Check accepted frame boundaries, AP20 pointer identity, class,
-   domain, level and page edge order. Stream BLOB values through the same chunk reader.
+   catalog and keyed roots. Check accepted frame boundaries, following frame heads from the
+   nearest recorded boundary, then AP20 pointer identity, class, domain, level and page edge
+   order. Each frame is read from its pack again, so the check's reads stay within a fixed
+   multiple of the Store. Stream BLOB values through a reader of at most 65,536 bytes.
    In the first walk a visited stamp stops descent and sets its repeat bit on a second arrival.
    Reserve 16 bytes per distinct repeated stamp before a second walk. Clear the visited bits,
    record each repeated stamp's first location, then require later arrivals to use that
@@ -6867,6 +6872,7 @@ figure. There is no row, stamp or suffix byte term.
 | deltas | 32 × next_table | |
 | catalog | 32 per catalog record plus the sum of rounded name lengths | |
 | bitmaps | | 2 × ⌈next_stamp/8⌉ |
+| marks | | 2 × (⌊listed pack bytes / 65,536⌋ + 1 + reached list pages), rounded up to 8 |
 | branches | | 24 × (⌊meta/143⌋ + 1) |
 | chunk | One rounded input chunk for the journal reader | Two rounded chunks for a journal reader and the direct pack its current frame names |
 | catalog record | 8 × 1,048,576 for one whole catalog record, read from its cell or its BLOB and decoded by the one catalog decoder (§2.4 "Catalog identifiers", §14.2) | |

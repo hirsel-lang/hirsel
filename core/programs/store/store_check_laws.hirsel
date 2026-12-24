@@ -247,3 +247,226 @@ fn check_detects(d: Dir, c: Clock) -> Result[(), Error] waits {
     }
     Ok(())
 }
+
+fn check_finds(d: Dir, c: Clock, path: String, at: u64, what: String) -> Result[(), Error] waits {
+    match scrub_directory(d, c) {
+        Error(Corrupt(found)) if found.file == path && found.offset == at => match found.why {
+            Checksum => Ok(()),
+            _ => fail("offline check: \(what) in \(path) at \(at) has the wrong reason"),
+        },
+        Error(
+            Corrupt(found),
+        ) => fail(
+            "offline check: \(what) in \(path) at \(at) reported in \(found.file) at \(found.offset)",
+        ),
+        Error(take problem) => Error(take problem),
+        Ok(_) => fail("offline check: \(what) in \(path) at \(at) went unreported"),
+    }
+}
+
+// The offline check of a stopped Tiered Directory names the pack and offset of
+// a damaged page or BLOB, of a damaged PACK_INDEX, of a well-sealed index row
+// that names its frame by another stamp, and of a frame that agrees with its
+// row but not with its parent.
+@test
+fn check_detects_tiered_damage(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let options = l96_tiered_options(200135528u64, 65536, 500)?
+    let mut db = open_funded(tasks, dir, c, r, l70_source_plan(options, 260 + 32 + 2000 + 2 * 96))?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    l96_put_bytes(mut db, rows, 0, l96_blob_value(1, 32))?
+    l96_put_bytes(mut db, rows, 1, l96_blob_value(2, 2000))?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    let _ = checkpoint(mut db)?
+    let id = db.store
+    let mut packs: List[(u64, u64, u8)] = list.new()
+    let mut classes: List[u8] = list.new()
+    let mut listed = std.omap.range(
+        manifest.pack_locations(disk_state(db).packs).packs.values,
+        Unbounded,
+        Unbounded,
+    )
+    while let Some((seq, pack)) = std.omap.next(mut listed) forever {
+        if pack.class >= 3 {
+            list.push(mut packs, (seq, pack.index, pack.class))
+            list.push(mut classes, pack.class)
+        }
+    }
+    close(take db)?
+    if !list.contains(classes, 3u8) || !list.contains(classes, 4u8) {
+        fail("offline check: the table seals a class-3 and a class-4 pack")
+    }
+    let _ = scrub_directory(dir, c)?
+    for (seq, index_at, class) in packs {
+        let path = manifest.paged_pack_path(seq)?
+        let whole = manifest.disk_read_paged_file(dir, path, 67108864)?
+        for (at, what) in [(72u64, "a damaged frame"), (index_at, "a damaged index")] {
+            let mut raw: Bytes = clone(whole)
+            raw[at + 16] = raw[at + 16] ^ 1u8
+            manifest.disk_write_synced(dir, path, raw)?
+            check_finds(dir, c, path, at, what)?
+        }
+        manifest.disk_write_synced(dir, path, whole)?
+        let _ = scrub_restamp_index_row(dir, id, seq, index_at)?
+        check_finds(dir, c, path, index_at, "a misnamed frame")?
+        // Restamp the frame to agree with its row, so only its parent differs.
+        let mut raw = manifest.disk_read_paged_file(dir, path, 67108864)?
+        let stamp_at = if class == 3 {
+            96u64
+        } else {
+            88u64
+        }
+        let stamp = format.read_le(raw, stamp_at, 8)
+        list.set_word_le(mut raw, stamp_at, stamp - 1)
+        let width = format.read_le(raw, 76, 4)
+        let sealed = types
+            .capacity(format.disk_check(
+            format.DiskContext(store: id, role: 3, seq: seq),
+            72,
+            list.slice(raw, 72, 80),
+            list.slice(raw, 88, 88 + width),
+        ))?
+        list.set_word_le(mut raw, 80, sealed)
+        manifest.disk_write_synced(dir, path, raw)?
+        check_finds(dir, c, path, 72, "a frame its parent does not name")?
+        manifest.disk_write_synced(dir, path, whole)?
+    }
+    let _ = scrub_directory(dir, c)?
+    Ok(())
+}
+
+const CHECK_READS_ROW: u64 = 1000
+
+// One stopped Directory of `count` Tiered rows, checked once: the bytes its
+// packs hold, and the bytes read between the two root barriers.
+fn check_read_growth(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    count: u64,
+    rounds: u64,
+) -> Result[(u64, u64), Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(5538),
+        524288u64,
+        268435456u64,
+        None,
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, l70_open_options(536870912)?)?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    for batch in 0 .. count / 50 {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            Some(100000000u64),
+            (copy_env(rows), copy_env(batch)),
+            fn(mut tx, env) -> Result[(), Error] {
+                for key in env.1 * 50 .. (env.1 + 1) * 50 {
+                    let mut value: Bytes = list.with_capacity(CHECK_READS_ROW)
+                    list.fill(mut value, CHECK_READS_ROW, 71u8)
+                    list.set_word_le(mut value, 0, key)
+                    put(mut tx, env.0, key, value)?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("offline check reads: the fixture refused its rows")
+        }
+    }
+    let _ = checkpoint(mut db)?
+    // Each round rewrites every 97th row, so later packs hold leaves from the
+    // whole key range.
+    for round in 0 .. rounds {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            Some(100000000u64),
+            (copy_env(rows), copy_env(round), copy_env(count)),
+            fn(mut tx, env) -> Result[(), Error] {
+                let mut key = env.1 * 31 % 97
+                while key < env.2 limit env.2 {
+                    let mut value: Bytes = list.with_capacity(CHECK_READS_ROW)
+                    list.fill(mut value, CHECK_READS_ROW, 72u8)
+                    list.set_word_le(mut value, 0, key)
+                    put(mut tx, env.0, key, value)?
+                    key += 97
+                }
+                Ok(())
+            },
+        )? else {
+            fail("offline check reads: the fixture refused its rewrites")
+        }
+        let _ = checkpoint(mut db)?
+    }
+    let mut frames = 0u64
+    let mut listed = std.omap.range(
+        manifest.pack_locations(disk_state(db).packs).packs.values,
+        Unbounded,
+        Unbounded,
+    )
+    while let Some((_, pack)) = std.omap.next(mut listed) forever {
+        if pack.class >= 3 {
+            frames += int.widen(pack.frames)
+        }
+    }
+    close(take db)?
+    let (_, record) = read_page_manifest_file(dir)?
+    let stored = cold_open_pack_bytes(dir, record.next_pack)?
+    drop(take dir)
+    let m = cold_fork_mount(tasks, c, sim_disk_unmount(take root, take server), 5539)?
+    host.sync_dir(m.root) ?=> Io
+    let checked = scrub_directory(m.dir, c)?
+    host.sync_dir(m.root) ?=> Io
+    if rounds == 0 && checked.pages < frames {
+        fail("offline check reads: the walk missed a Tiered page")
+    }
+    let trace = cold_fork_unmount(take m)
+    let mut read = 0u64
+    let mut barriers = 0u64
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                barriers += 1
+            },
+            FileRead(_, _, width) if barriers == 1 => {
+                read += width
+            },
+            _ => (),
+        }
+    }
+    Ok((stored, read))
+}
+
+// The offline check reads each pack whole once and each reached frame twice,
+// with the heads before it, so its reads keep to a fixed multiple of the Store:
+// for one checkpoint's packs, for four times the rows, and for leaves scattered
+// over many packs.
+@test
+fn check_reads_grow_with_the_store(tasks: Tasks, c: Clock, r: Random) -> Result[(), Error] waits {
+    for (count, rounds) in [(2500u64, 0u64), (10000u64, 0u64), (10000u64, 12u64)] {
+        let (stored, read) = check_read_growth(tasks, c, r, count, rounds)?
+        if read > 4 * stored {
+            fail(
+                "offline check of \(count) Tiered rows after \(rounds) rewrites read \(read) bytes of a \(stored)-byte Store",
+            )
+        }
+    }
+    Ok(())
+}

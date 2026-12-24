@@ -115,9 +115,28 @@ pkg fn check_open_pack(d: Dir, path: String) -> Result[HostFile, store.Error] wa
     }
 }
 
+// One frame boundary per span of the packs laid end to end, as its distance
+// from the span's start: the first the envelope pass met there. A lookup walks
+// frame heads from it, so it never crosses more than one span.
+const MARK_SPAN: u64 = 65536
+
+const UNMARKED: u16 = 65535
+
+pkg fn check_marks(slots: u64) -> List[u16] {
+    list.filled(slots, UNMARKED)
+}
+
+fn mark_boundary(mut marks: List[u16], at: u64) {
+    let slot = at / MARK_SPAN
+    if slot < list.len(marks) && marks[slot] == UNMARKED {
+        marks[slot] = int.truncate(at % MARK_SPAN)
+    }
+}
+
 pkg fn check_envelope(
     p: PreparedState,
     mut pack: CheckPack,
+    mut marks: List[u16],
     target: Option[Dir],
     mut spent: u64,
 ) -> Result[(), store.Error] waits {
@@ -138,30 +157,33 @@ pkg fn check_envelope(
         return Error(format.disk_fault(path, 0, Header))
     }
     let index_at = pack.size
-    let mut scanned = manifest.pack_scan_indexed(pack.class, p.manifest.next_stamp, index_at)
-    let mut zstd = manifest.zstd_slot()
+    let mut reading = manifest.scrub_input(
+        take input,
+        string.from(path),
+        header.context,
+        manifest.pack_scan_indexed(pack.class, p.manifest.next_stamp, index_at),
+        list.new(),
+    )?
     let mut at = 72u64
-    while at < format.journal_input_size(input) limit format.journal_input_size(input) {
-        let frame = match manifest.read_pack_frame(
-            mut input,
-            path,
-            header.context,
-            mut scanned,
+    loop forever {
+        match manifest.scrub_frame(
+            mut reading,
+            int.widen(pack.frames),
+            pack.payload_bytes,
             at,
-            false,
-            mut zstd,
             mut spent,
         ) {
-            Ok(found) => found,
+            Ok(Some(next)) => {
+                mark_boundary(mut marks, pack.base + at)
+                at = next
+            },
+            Ok(None) => break,
             Error(Unsupported(kind)) => return Error(format.disk_fault(path, at, Kind(kind))),
             Error(take problem) => return Error(take problem),
         }
-        at += 16 + frame.size
     }
-    if !manifest.pack_scan_finished(scanned, int.widen(pack.frames), pack.payload_bytes, at) {
-        return Error(format.disk_fault(path, at, Malformed))
-    }
-    let copy_to = format.take_journal_copy(take input)
+    let manifest.ScrubInput(input: take scanned, ..) = take reading
+    let copy_to = format.take_journal_copy(take scanned)
     if let Some(take finished) = take copy_to {
         let mut output = take finished
         manifest.disk_io(host.sync(mut output))?
@@ -214,14 +236,17 @@ pkg fn check_pack_slot(
     Ok(lo)
 }
 
-// The envelope pass checked the complete chain. Follow heads from a known
+// The envelope pass checked the complete chain, and for a Tiered pack that
+// its PACK_INDEX names exactly the chain's frames. Follow heads from a known
 // boundary to rule out a frame-shaped byte string inside another payload.
 pkg fn check_at_head(
-    mut input: format.JournalInput,
-    mut pack: CheckPack,
+    mut file: HostFile,
+    mut walk: CheckWalk,
+    slot: u64,
     path: String,
     ptr: page_layout.PagePtr,
 ) -> Result[(), store.Error] waits {
+    let pack = walk.packs[slot]
     if ptr.offset >= pack.size {
         return Error(format.disk_fault(path, ptr.offset, Dangling(ptr.stamp)))
     }
@@ -230,10 +255,19 @@ pkg fn check_at_head(
     } else {
         72u64
     }
+    let goal = pack.base + ptr.offset
+    let span = goal / MARK_SPAN
+    if span < list.len(walk.marks) && walk.marks[span] != UNMARKED {
+        let mark = span * MARK_SPAN + int.widen(walk.marks[span])
+        // A mark below the pack's first frame is an earlier pack's.
+        if mark <= goal && mark >= pack.base + 72 {
+            at = order.max(at, mark - pack.base)
+        }
+    }
     while at < ptr.offset limit ptr.offset {
         let head = manifest.disk_read_pack_frame_head(
             path,
-            manifest.journal_prefix(mut input, path, at, 16)?,
+            manifest.read_disk_bytes(mut file, path, at, 16)?,
             at,
             pack.class,
         )?
@@ -242,8 +276,24 @@ pkg fn check_at_head(
     if at != ptr.offset {
         return Error(format.disk_fault(path, ptr.offset, Dangling(ptr.stamp)))
     }
-    pack.head = at
+    walk.packs[slot].head = at
     Ok(())
+}
+
+// An input whose chunk ends with the frame, so a small frame costs its own
+// bytes.
+pkg fn check_frame_input(
+    take file: HostFile,
+    wire: u64,
+) -> Result[format.JournalInput, store.Error] waits {
+    format.open_journal_input_sized(
+        take file,
+        false,
+        None,
+        scoped fn(_size: u64) -> Result[Bytes, store.Error] {
+            manifest.disk_read_buffer(order.min(16 + wire, format.REPLAY_CHUNK_BYTES))
+        },
+    )
 }
 
 pkg type CheckVisits {
@@ -271,6 +321,7 @@ pkg fn check_bitmap(size: u64) -> Bytes {
 
 pkg type CheckWalk {
     packs: List[CheckPack],
+    marks: List[u16],
     visits: CheckVisits,
     locations: List[(u64, u64)],
     locate: bool,
