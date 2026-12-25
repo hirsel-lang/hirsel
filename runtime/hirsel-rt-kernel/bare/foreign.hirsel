@@ -1,53 +1,133 @@
-struct Thunk { invoke: fn(u64) -> u64 }
+type ForeignOwner {
+    next: u64,
+    ordinal: u64,
+    pointer: u64,
+    kind: u64,
+    busy: u64,
+}
+
+type ForeignArg {
+    value: u64,
+    pointer: u64,
+}
+
+type ForeignPath {
+    offset: u64,
+    count: u64,
+}
+
+type ForeignTest {
+    offset: u64,
+    width: u64,
+    expected: u64,
+    dataful: u64,
+    first: u64,
+    last: u64,
+    base: u64,
+}
+
+type ForeignInvocation {
+    invoke: fn(u64) -> u64,
+    args: u64,
+    tag: u64,
+    value: u64,
+}
+
+type ForeignJob {
+    call: ForeignInvocation,
+    state: u64,
+    cancel: u64,
+    ctx: u64,
+    next: u64,
+}
+
+type ForeignStack {
+    call: ForeignInvocation,
+    sp: u64,
+    tls: u64,
+}
+
+type ForeignParam {
+    kind: u64,
+    directory: u8,
+}
+
+type ForeignKind {
+    invoke: fn(u64) -> u64,
+    waits: u8,
+    lane: u32,
+}
+
+type ForeignCall {
+    invoke: fn(u64) -> u64,
+    params: u64,
+    count: u64,
+    kind: u64,
+    tag: u8,
+    waits: u8,
+    releases: u8,
+    instance: u32,
+    lane: u64,
+}
 
 // An invocation owns its pinned frame until the original worker resumes or
 // the helper publishes completion. No task can unwind through the C stack.
 @private_kernel
 fn invoke_foreign(job: u64) noalloc {
-    let thunk = rt.borrow(Thunk, job)
+    let call = rt.borrow_mut(ForeignInvocation, job)
     rt.fp_reset()
-    let bits = thunk.invoke(rt.load64(job + 8))
+    let bits = call.invoke(call.args)
     rt.fp_reset()
-    let tag = rt.load64(job + 16)
+    let tag = call.tag
     let mut value = bits
-    if tag == 1 && (bits & 0x7fffffff) > 0x7f800000 { value = 0x7fc00000 }
-    if tag == 2 && (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 { value = 0x7ff8000000000000 }
-    rt.store64(job + 24, value)
+    if tag == 1 && (bits & 0x7fffffff) > 0x7f800000 {
+        value = 0x7fc00000
+    }
+    if tag == 2 && (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 {
+        value = 0x7ff8000000000000
+    }
+    call.value = value
 }
 
 @private_kernel
 fn enter_foreign() noalloc {
     let job = rt.tls_get()
-    rt.tls_set(rt.load64(job + 40))
+    let stack = rt.borrow(ForeignStack, job)
+    rt.tls_set(stack.tls)
     invoke_foreign(job)
-    rt.switch_stack(job + 40, rt.load64(job + 32))
+    rt.switch_stack(job + rt.offset_of(ForeignStack, tls), stack.sp)
     stop(102)
 }
 
 @private_kernel
 pub fn hirsel_core_foreign_stack(thunk: fn(u64) -> u64, args: u64, tag: u8) -> u64 noalloc {
-    let job = rt.stack_alloc(48, 8)
-    let mut op = rt.borrow_mut(Thunk, job)
-    op.invoke = thunk
-    rt.store64(job + 8, args)
-    rt.store64(job + 16, rt.u64(tag))
-    rt.store64(job + 40, rt.tls_get())
-    let stack = pages(8388608 + guard_size())
-    if protect(stack, guard_size()) != 0 { stop_memory() }
-    let top = stack + 8388608 + guard_size()
+    let job = rt.stack_alloc(bytes[ForeignStack], 8)
+    let op = rt.borrow_mut(ForeignStack, job)
+    op.call.invoke = thunk
+    op.call.args = args
+    op.call.tag = rt.u64(tag)
+    op.tls = rt.tls_get()
+    let size = 8388608 + guard_size()
+    let stack = pages(size)
+    if protect(stack, guard_size()) != 0 {
+        stop_memory()
+    }
+    let top = stack + size
     let mut start = rt.borrow_mut(Start, top - resume_offset())
     start.run = enter_foreign
     rt.tls_set(job)
-    rt.switch_stack(job + 32, top - switch_size())
-    unmap(stack, 8388608 + guard_size())
-    rt.load64(job + 24)
+    rt.switch_stack(job + rt.offset_of(ForeignStack, sp), top - switch_size())
+    unmap(stack, size)
+    op.call.value
 }
 
 // A root's foreign calls that wait run on at most four helper threads, in
 // order. A job is queued at 0, done at 1, cancelled at 2 and running at 3,
 // all under the pool's lock.
 @private_kernel
-fn foreign_pool(root: u64) -> u64 noalloc { root + rt.offset_of(Context, foreign_pool) }
+fn foreign_pool(root: u64) -> u64 noalloc {
+    root + rt.offset_of(Context, foreign_pool)
+}
 
 @private_kernel
 fn foreign_helper(pool: u64) -> u64 noalloc {
@@ -59,13 +139,20 @@ fn foreign_helper(pool: u64) -> u64 noalloc {
         let job = fp.head
         if job != 0 {
             unlink_job(pool, job)
-            rt.store64(job + 32, 3)
+            let op = rt.borrow_mut(ForeignJob, job)
+            op.state = 3
             unlock(pool)
             let cancelled = job_cancelled(job)
-            if !cancelled { invoke_foreign(job) }
+            if !cancelled {
+                invoke_foreign(job)
+            }
             lock(pool)
-            rt.store64(job + 32, if cancelled { 2 } else { 1 })
-            wake(rt.load64(job + 48))
+            op.state = if cancelled {
+                2
+            } else {
+                1
+            }
+            wake(op.ctx)
         } else if fp.closing != 0 {
             live = false
         } else {
@@ -83,7 +170,7 @@ fn foreign_helper(pool: u64) -> u64 noalloc {
 
 @private_kernel
 fn job_cancelled(job: u64) -> bool noalloc {
-    let cancel = rt.load64(job + 40)
+    let cancel = rt.borrow(ForeignJob, job).cancel
     cancel != 0 && rt.atomic_load8(cancel, Acquire) != 0
 }
 
@@ -94,11 +181,18 @@ fn unlink_job(pool: u64, job: u64) noalloc {
     let mut at = fp.head
     while at != job {
         prev = at
-        at = rt.load64(at + 56)
+        at = rt.borrow(ForeignJob, at).next
     }
-    let next = rt.load64(job + 56)
-    if prev == 0 { fp.head = next } else { rt.store64(prev + 56, next) }
-    if next == 0 { fp.tail = prev }
+    let next = rt.borrow(ForeignJob, job).next
+    if prev == 0 {
+        fp.head = next
+    } else {
+        let prior = rt.borrow_mut(ForeignJob, prev)
+        prior.next = next
+    }
+    if next == 0 {
+        fp.tail = prev
+    }
     fp.jobs = fp.jobs - 1
 }
 
@@ -108,67 +202,119 @@ fn submit_job(ctx: u64, pool: u64, job: u64) noalloc {
     let ticket_addr = pool + rt.offset_of(ForeignHelperPool, ticket)
     lock(pool)
     let tail = fp.tail
-    rt.store64(job + 56, 0)
-    if tail == 0 { fp.head = job } else { rt.store64(tail + 56, job) }
+    let queued = rt.borrow_mut(ForeignJob, job)
+    queued.next = 0
+    if tail == 0 {
+        fp.head = job
+    } else {
+        let prior = rt.borrow_mut(ForeignJob, tail)
+        prior.next = job
+    }
     fp.tail = job
     let jobs = fp.jobs + 1
     fp.jobs = jobs
     let count = fp.count
     let grow = jobs > fp.idle && count < 4
     if grow {
-        let rc = c.pthread_create(pool + rt.offset_of(ForeignHelperPool, threads) + 8 * count, 0, foreign_helper, pool)
-        if rc != 0i32 { stop_unstarted(rt.borrow(Context, ctx).config, 0, rt.u64(rc)) }
+        let rc = c.pthread_create(
+            pool + rt.offset_of(ForeignHelperPool, threads) + bytes[u64] * count,
+            0,
+            foreign_helper,
+            pool,
+        )
+        if rc != 0i32 {
+            stop_unstarted(rt.borrow(Context, ctx).config, 0, rt.u64(rc))
+        }
         fp.count = count + 1
-    } else { let old = rt.atomic_fetch_add32(ticket_addr, 1, Release) }
+    } else {
+        let old = rt.atomic_fetch_add32(ticket_addr, 1, Release)
+    }
     unlock(pool)
-    if !grow { wake_one(ticket_addr) }
+    if !grow {
+        wake_one(ticket_addr)
+    }
 }
 
 @private_kernel
 fn finish_helpers(pool: u64) noalloc {
     let count = rt.borrow(ForeignHelperPool, pool).count
-    if count != 0 { close_threads(pool) }
+    if count != 0 {
+        close_threads(pool)
+    }
     let mut i = 0
     while i < count {
-        if c.pthread_join(rt.load64(pool + rt.offset_of(ForeignHelperPool, threads) + 8 * i), 0) != 0i32 { stop(102) }
+        if c.pthread_join(
+            rt.load64(pool + rt.offset_of(ForeignHelperPool, threads) + bytes[u64] * i),
+            0,
+        )
+            != 0i32 {
+            stop(102)
+        }
         i = i + 1
     }
 }
 
 @private_kernel
-fn wait_foreign(ctx: u64, thunk: fn(u64) -> u64, args: u64, tag: u8, out: u64, site: u64, shield: bool) -> u8 noalloc {
+fn wait_foreign(
+    ctx: u64,
+    thunk: fn(u64) -> u64,
+    args: u64,
+    tag: u8,
+    out: u64,
+    site: u64,
+    shield: bool,
+) -> u8 noalloc {
     let cx = rt.borrow(Context, ctx)
     let pool = foreign_pool(cx.root)
-    let job = rt.stack_alloc(64, 8)
-    let mut op = rt.borrow_mut(Thunk, job)
-    op.invoke = thunk
-    rt.store64(job + 8, args)
-    rt.store64(job + 16, rt.u64(tag))
-    rt.store64(job + 32, 0)
-    rt.store64(job + 40, if shield || cx.finalizer_state != 0 { 0 } else { ctx + rt.offset_of(Context, cancel_flag) })
-    rt.store64(job + 48, ctx)
+    let job = rt.stack_alloc(bytes[ForeignJob], 8)
+    let op = rt.borrow_mut(ForeignJob, job)
+    op.call.invoke = thunk
+    op.call.args = args
+    op.call.tag = rt.u64(tag)
+    op.state = 0
+    op.cancel = if shield || cx.finalizer_state != 0 {
+        0
+    } else {
+        ctx + rt.offset_of(Context, cancel_flag)
+    }
+    op.ctx = ctx
     submit_job(ctx, pool, job)
     lock(pool)
-    while rt.load64(job + 32) == 0 || rt.load64(job + 32) == 3 {
-        if rt.load64(job + 32) == 0 && job_cancelled(job) {
+    while op.state == 0 || op.state == 3 {
+        if op.state == 0 && job_cancelled(job) {
             unlink_job(pool, job)
-            rt.store64(job + 32, 2)
+            op.state = 2
         } else {
             unlock(pool)
-            if parks(ctx) { park(ctx) } else { turn(ctx) }
+            if parks(ctx) {
+                park(ctx)
+            } else {
+                turn(ctx)
+            }
             lock(pool)
         }
     }
     unlock(pool)
-    if rt.load64(job + 32) == 2 { hirsel_core_check_cancel(ctx, site) } else {
-        rt.store64(out, rt.load64(job + 24))
+    if op.state == 2 {
+        hirsel_core_check_cancel(ctx, site)
+    } else {
+        rt.store64(out, op.call.value)
         0u8
     }
 }
 
 @private_kernel
-pub fn hirsel_core_foreign_wait(ctx: u64, thunk: fn(u64) -> u64, args: u64, tag: u8, out: u64, site: u64) -> u8 noalloc {
-    if hirsel_core_check_cancel(ctx, site) != 0u8 { 1u8 } else {
+pub fn hirsel_core_foreign_wait(
+    ctx: u64,
+    thunk: fn(u64) -> u64,
+    args: u64,
+    tag: u8,
+    out: u64,
+    site: u64,
+) -> u8 noalloc {
+    if hirsel_core_check_cancel(ctx, site) != 0u8 {
+        1u8
+    } else {
         wait_foreign(ctx, thunk, args, tag, out, site, false)
     }
 }
@@ -178,70 +324,67 @@ pub fn hirsel_core_foreign_wait(ctx: u64, thunk: fn(u64) -> u64, args: u64, tag:
 @private_kernel
 fn owner_link(root: u64, ordinal: u64) -> u64 noalloc {
     let mut link = root + rt.offset_of(Context, foreign) + rt.offset_of(ForeignRegistry, owners)
-    while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != ordinal { link = rt.load64(link) }
+    while rt.load64(link) != 0 && rt.borrow(ForeignOwner, rt.load64(link)).ordinal != ordinal {
+        link = rt.load64(link) + rt.offset_of(ForeignOwner, next)
+    }
     link
 }
 
+// foreign handle released
+const foreign_released: Inline[u64, 3] = [0x206e676965726f66, 0x7220656c646e6168, 0x64657361656c65]
+
+// foreign handle in use
+const foreign_busy: Inline[u64, 3] = [0x206e676965726f66, 0x6920656c646e6168, 0x657375206e]
+
+// foreign handle of another kind
+const foreign_wrong_kind: Inline[
+    u64,
+    4,
+] = [0x206e676965726f66, 0x6f20656c646e6168, 0x6568746f6e612066, 0x646e696b2072]
+
+// foreign pointer already held
+const foreign_already_held: Inline[
+    u64,
+    4,
+] = [0x206e676965726f66, 0x207265746e696f70, 0x2079646165726c61, 0x646c6568]
+
+// foreign call needs a host Dir
+const foreign_needs_dir: Inline[
+    u64,
+    4,
+] = [0x206e676965726f66, 0x65656e206c6c6163, 0x736f682061207364, 0x7269442074]
+
+// foreign instance discarded
+const foreign_discarded: Inline[
+    u64,
+    4,
+] = [0x206e676965726f66, 0x65636e6174736e69, 0x6472616373696420, 0x6465]
+
+// foreign handle of another instance
+const foreign_wrong_instance: Inline[
+    u64,
+    5,
+] = [0x206e676965726f66, 0x6f20656c646e6168, 0x6568746f6e612066, 0x6e6174736e692072, 0x6563]
+
 @private_kernel
 fn ffi_error(ctx: u64, site: u64, reason: u64) -> u8 noalloc {
-    let p = block(ctx, 0, 40, 8, 0)
-    let mut n = 0
     if reason == 2 {
-        // foreign handle released
-        n = 23
-        rt.store64(p + 0, 0x206e676965726f66)
-        rt.store64(p + 8, 0x7220656c646e6168)
-        rt.store64(p + 16, 0x64657361656c65)
+        hirsel_core_raise_string(ctx, site, rt.global(foreign_released), 23, 0)
+    } else if reason == 3 {
+        hirsel_core_raise_string(ctx, site, rt.global(foreign_busy), 21, 0)
+    } else if reason == 4 {
+        hirsel_core_raise_string(ctx, site, rt.global(foreign_wrong_kind), 30, 0)
+    } else if reason == 5 {
+        hirsel_core_raise_string(ctx, site, rt.global(foreign_already_held), 28, 0)
+    } else if reason == 6 {
+        hirsel_core_raise_string(ctx, site, rt.global(foreign_needs_dir), 29, 0)
+    } else if reason == 7 {
+        hirsel_core_raise_string(ctx, site, rt.global(foreign_discarded), 26, 0)
+    } else if reason == 8 {
+        hirsel_core_raise_string(ctx, site, rt.global(foreign_wrong_instance), 34, 0)
+    } else {
+        stop(102)
     }
-    if reason == 3 {
-        // foreign handle in use
-        n = 21
-        rt.store64(p + 0, 0x206e676965726f66)
-        rt.store64(p + 8, 0x6920656c646e6168)
-        rt.store64(p + 16, 0x657375206e)
-    }
-    if reason == 4 {
-        // foreign handle of another kind
-        n = 30
-        rt.store64(p + 0, 0x206e676965726f66)
-        rt.store64(p + 8, 0x6f20656c646e6168)
-        rt.store64(p + 16, 0x6568746f6e612066)
-        rt.store64(p + 24, 0x646e696b2072)
-    }
-    if reason == 5 {
-        // foreign pointer already held
-        n = 28
-        rt.store64(p + 0, 0x206e676965726f66)
-        rt.store64(p + 8, 0x207265746e696f70)
-        rt.store64(p + 16, 0x2079646165726c61)
-        rt.store64(p + 24, 0x646c6568)
-    }
-    if reason == 6 {
-        // foreign call needs a host Dir
-        n = 29
-        rt.store64(p + 0, 0x206e676965726f66)
-        rt.store64(p + 8, 0x65656e206c6c6163)
-        rt.store64(p + 16, 0x736f682061207364)
-        rt.store64(p + 24, 0x7269442074)
-    }
-    if reason == 7 {
-        // foreign instance discarded
-        n = 26
-        rt.store64(p + 0, 0x206e676965726f66)
-        rt.store64(p + 8, 0x65636e6174736e69)
-        rt.store64(p + 16, 0x6472616373696420)
-        rt.store64(p + 24, 0x6465)
-    }
-    if reason == 8 {
-        // foreign handle of another instance
-        n = 34
-        rt.store64(p + 0, 0x206e676965726f66)
-        rt.store64(p + 8, 0x6f20656c646e6168)
-        rt.store64(p + 16, 0x6568746f6e612066)
-        rt.store64(p + 24, 0x6e6174736e692072)
-        rt.store64(p + 32, 0x6563)
-    }
-    hirsel_core_raise_string(ctx, site, p, n, 40)
     1u8
 }
 
@@ -250,18 +393,30 @@ fn preflight(root: u64, params: u64, args: u64, count: u64, releasing: bool) -> 
     let mut i = 0
     let mut error = 0
     while i < count && error == 0 {
-        let kind = rt.load64(params + i * 16)
-        if rt.load8(params + i * 16 + 8) != 0 { error = 6 }
-        else if kind != 0 {
-            let id = rt.load64(args + i * 16)
+        let param = rt.borrow(ForeignParam, params + i * bytes[ForeignParam])
+        let kind = param.kind
+        if param.directory != 0u8 {
+            error = 6
+        } else if kind != 0 {
+            let id = rt.borrow(ForeignArg, args + i * bytes[ForeignArg]).value
             let row = rt.load64(owner_link(root, id))
-            if row == 0 { error = 2 }
-            else if rt.load64(row + 24) != kind { error = 4 }
-            else if rt.load64(row + 32) != 0 { error = if releasing { 1 } else { 3 } }
-            else {
+            if row == 0 {
+                error = 2
+            } else if rt.borrow(ForeignOwner, row).kind != kind {
+                error = 4
+            } else if rt.borrow(ForeignOwner, row).busy != 0 {
+                error = if releasing {
+                    1
+                } else {
+                    3
+                }
+            } else {
                 let mut j = 0
                 while j < i {
-                    if rt.load64(params + j * 16) != 0 && rt.load64(args + j * 16) == id { error = 3 }
+                    if rt.borrow(ForeignParam, params + j * bytes[ForeignParam]).kind != 0
+                        && rt.borrow(ForeignArg, args + j * bytes[ForeignArg]).value == id {
+                        error = 3
+                    }
                     j = j + 1
                 }
             }
@@ -275,10 +430,15 @@ fn preflight(root: u64, params: u64, args: u64, count: u64, releasing: bool) -> 
 fn mark_handles(root: u64, params: u64, args: u64, count: u64, busy: u64) noalloc {
     let mut i = 0
     while i < count {
-        if rt.load64(params + i * 16) != 0 {
-            let row = rt.load64(owner_link(root, rt.load64(args + i * 16)))
-            rt.store64(row + 32, busy)
-            if busy != 0 { rt.store64(args + i * 16 + 8, rt.load64(row + 16)) }
+        if rt.borrow(ForeignParam, params + i * bytes[ForeignParam]).kind != 0 {
+            let row = rt
+                .load64(owner_link(root, rt.borrow(ForeignArg, args + i * bytes[ForeignArg]).value))
+            let owner = rt.borrow_mut(ForeignOwner, row)
+            owner.busy = busy
+            if busy != 0 {
+                let arg = rt.borrow_mut(ForeignArg, args + i * bytes[ForeignArg])
+                arg.pointer = owner.pointer
+            }
         }
         i = i + 1
     }
@@ -288,16 +448,23 @@ fn mark_handles(root: u64, params: u64, args: u64, count: u64, busy: u64) noallo
 fn deliver_owner(root: u64, row: u64, kind: u64, pointer: u64) -> u64 noalloc {
     let fr = rt.borrow_mut(ForeignRegistry, root + rt.offset_of(Context, foreign))
     let mut prev = fr.owners
-    while prev != 0 && rt.load64(prev + 16) != pointer { prev = rt.load64(prev) }
-    if prev != 0 { 0 } else {
+    while prev != 0 && rt.borrow(ForeignOwner, prev).pointer != pointer {
+        prev = rt.borrow(ForeignOwner, prev).next
+    }
+    if prev != 0 {
+        0
+    } else {
         let id = fr.serial + 1
-        if id == 0 { stop(102) }
+        if id == 0 {
+            stop(102)
+        }
         fr.serial = id
-        rt.store64(row, fr.owners)
-        rt.store64(row + 8, id)
-        rt.store64(row + 16, pointer)
-        rt.store64(row + 24, kind)
-        rt.store64(row + 32, 0)
+        let owner = rt.borrow_mut(ForeignOwner, row)
+        owner.next = fr.owners
+        owner.ordinal = id
+        owner.pointer = pointer
+        owner.kind = kind
+        owner.busy = 0
         fr.owners = row
         id
     }
@@ -307,17 +474,19 @@ fn deliver_owner(root: u64, row: u64, kind: u64, pointer: u64) -> u64 noalloc {
 pub fn hirsel_core_foreign_call(ctx: u64, call: u64, args: u64, out: u64, site: u64) -> u8 noalloc {
     let root = rt.borrow(Context, ctx).root
     let guard = root + rt.offset_of(Context, foreign) + rt.offset_of(ForeignRegistry, lock)
-    let thunk = rt.borrow(Thunk, call)
-    let params = rt.load64(call + 8)
-    let count = rt.load64(call + 16)
-    let kind = rt.load64(call + 24)
-    let tag = rt.u8(rt.load8(call + 32))
-    let waiting = rt.load8(call + 33) != 0
-    let releasing = rt.load8(call + 34) != 0
+    let thunk = rt.borrow(ForeignCall, call)
+    let params = thunk.params
+    let count = thunk.count
+    let kind = thunk.kind
+    let tag = thunk.tag
+    let waiting = thunk.waits != 0u8
+    let releasing = thunk.releases != 0u8
     let mut status = 0u8
-    if rt.load32(call + 36) != 0 { status = ffi_error(ctx, site, 8) }
-    else if waiting && !releasing && hirsel_core_check_cancel(ctx, site) != 0u8 { status = 1u8 }
-    else {
+    if thunk.instance != 0u32 {
+        status = ffi_error(ctx, site, 8)
+    } else if waiting && !releasing && hirsel_core_check_cancel(ctx, site) != 0u8 {
+        status = 1u8
+    } else {
         lock(guard)
         let mut reason = preflight(root, params, args, count, releasing)
         while reason == 1 {
@@ -327,23 +496,33 @@ pub fn hirsel_core_foreign_call(ctx: u64, call: u64, args: u64, out: u64, site: 
             reason = preflight(root, params, args, count, releasing)
         }
         if reason == 0 {
-            let row = if kind == 0 { 0 } else { block(ctx, 0, 40, 8, 0) }
+            let row = if kind == 0 {
+                0
+            } else {
+                block(ctx, 0, bytes[ForeignOwner], 8, 0)
+            }
             mark_handles(root, params, args, count, 1)
             if releasing {
-                let link = owner_link(root, rt.load64(args))
+                let link = owner_link(root, rt.borrow(ForeignArg, args).value)
                 let old = rt.load64(link)
-                rt.store64(link, rt.load64(old))
+                rt.store64(link, rt.borrow(ForeignOwner, old).next)
                 discard(old)
             }
             unlock(guard)
             let bits = rt.stack_alloc(8, 8)
-            if waiting { status = wait_foreign(ctx, thunk.invoke, args, tag, bits, site, releasing) }
-            else { rt.store64(bits, hirsel_core_foreign_stack(thunk.invoke, args, tag)) }
+            if waiting {
+                status = wait_foreign(ctx, thunk.invoke, args, tag, bits, site, releasing)
+            } else {
+                rt.store64(bits, hirsel_core_foreign_stack(thunk.invoke, args, tag))
+            }
             lock(guard)
-            if !releasing { mark_handles(root, params, args, count, 0) }
+            if !releasing {
+                mark_handles(root, params, args, count, 0)
+            }
             if kind != 0 {
-                if status != 0u8 || rt.load64(bits) == 0 { discard(row) }
-                else {
+                if status != 0u8 || rt.load64(bits) == 0 {
+                    discard(row)
+                } else {
                     let id = deliver_owner(root, row, kind, rt.load64(bits))
                     if id == 0 {
                         discard(row)
@@ -352,10 +531,14 @@ pub fn hirsel_core_foreign_call(ctx: u64, call: u64, args: u64, out: u64, site: 
                     rt.store64(bits, id)
                 }
             }
-            if status == 0u8 && reason == 0 { rt.store64(out, rt.load64(bits)) }
+            if status == 0u8 && reason == 0 {
+                rt.store64(out, rt.load64(bits))
+            }
         }
         unlock(guard)
-        if reason != 0 { status = ffi_error(ctx, site, reason) }
+        if reason != 0 {
+            status = ffi_error(ctx, site, reason)
+        }
     }
     status
 }
@@ -366,23 +549,37 @@ fn release_foreign(ctx: u64, id: u64) noalloc {
     let guard = root + rt.offset_of(Context, foreign) + rt.offset_of(ForeignRegistry, lock)
     lock(guard)
     let mut link = owner_link(root, id)
-    while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 32) != 0 {
+    while rt.load64(link) != 0 && rt.borrow(ForeignOwner, rt.load64(link)).busy != 0 {
         unlock(guard)
         turn(ctx)
         lock(guard)
         link = owner_link(root, id)
     }
     let row = rt.load64(link)
-    if row != 0 { rt.store64(link, rt.load64(row)) }
+    if row != 0 {
+        rt.store64(link, rt.borrow(ForeignOwner, row).next)
+    }
     unlock(guard)
     if row != 0 {
-        let kind = rt.load64(row + 24)
-        let thunk = rt.borrow(Thunk, kind)
-        if rt.load8(kind + 8) != 0 {
+        let kind = rt.borrow(ForeignOwner, row).kind
+        let thunk = rt.borrow(ForeignKind, kind)
+        if thunk.waits != 0u8 {
             let result = rt.stack_alloc(8, 8)
-            let status = wait_foreign(ctx, thunk.invoke, row + 8, 0u8, result, 0, true)
+            let status = wait_foreign(
+                ctx,
+                thunk.invoke,
+                row + rt.offset_of(ForeignOwner, ordinal),
+                0u8,
+                result,
+                0,
+                true,
+            )
         } else {
-            let result = hirsel_core_foreign_stack(thunk.invoke, row + 8, 0u8)
+            let result = hirsel_core_foreign_stack(
+                thunk.invoke,
+                row + rt.offset_of(ForeignOwner, ordinal),
+                0u8,
+            )
         }
         discard(row)
     }
@@ -390,18 +587,35 @@ fn release_foreign(ctx: u64, id: u64) noalloc {
 
 @private_kernel
 fn active_handle(value: u64, test: u64) -> bool noalloc {
-    let slot = value + rt.load64(test)
-    let width = rt.load64(test + 8)
-    let raw = if width == 1 { rt.load8(slot) } else if width == 2 { rt.load16(slot) } else if width == 4 { rt.load32(slot) } else { rt.load64(slot) }
-    let dataful = rt.load64(test + 24)
+    let check = rt.borrow(ForeignTest, test)
+    let slot = value + check.offset
+    let width = check.width
+    let raw = if width == 1 {
+        rt.load8(slot)
+    } else if width == 2 {
+        rt.load16(slot)
+    } else if width == 4 {
+        rt.load32(slot)
+    } else {
+        rt.load64(slot)
+    }
+    let dataful = check.dataful
     let mut tag = raw
     if dataful != 0xffffffffffffffff {
-        let mask = if width == 8 { 0xffffffffffffffff } else { (1 << (width * 8)) - 1 }
-        let rel = (raw - rt.load64(test + 48)) & mask
-        let first = rt.load64(test + 32)
-        tag = if rel <= rt.load64(test + 40) - first { first + rel } else { dataful }
+        let mask = if width == 8 {
+            0xffffffffffffffff
+        } else {
+            (1 << (width * 8)) - 1
+        }
+        let rel = (raw - check.base) & mask
+        let first = check.first
+        tag = if rel <= check.last - first {
+            first + rel
+        } else {
+            dataful
+        }
     }
-    tag == rt.load64(test + 16)
+    tag == check.expected
 }
 
 @private_kernel
@@ -412,21 +626,26 @@ pub fn hirsel_core_foreign_cleanup(ctx: u64, value: u64, paths: u64, words: u64)
         let mut path = paths
         let mut best = 0
         while path < paths + words * 8 {
-            let slot = value + rt.load64(path)
-            let end = path + 16 + 56 * rt.load64(path + 8)
-            path = path + 16
+            let header = rt.borrow(ForeignPath, path)
+            let slot = value + header.offset
+            let end = path + bytes[ForeignPath] + bytes[ForeignTest] * header.count
+            path = path + bytes[ForeignPath]
             let mut active = true
             while path < end {
                 active = active && active_handle(value, path)
-                path = path + 56
+                path = path + bytes[ForeignTest]
             }
             if active {
                 let id = rt.load64(slot)
-                if id > best && (before == 0 || id < before) { best = id }
+                if id > best && (before == 0 || id < before) {
+                    best = id
+                }
             }
         }
         more = best != 0
-        if more { release_foreign(ctx, best) }
+        if more {
+            release_foreign(ctx, best)
+        }
         before = best
     }
 }
@@ -434,16 +653,23 @@ pub fn hirsel_core_foreign_cleanup(ctx: u64, value: u64, paths: u64, words: u64)
 @private_kernel
 fn finish_foreign(ctx: u64) noalloc {
     let fr = rt.borrow(ForeignRegistry, ctx + rt.offset_of(Context, foreign))
-    while fr.owners != 0 { release_foreign(ctx, rt.load64(fr.owners + 8)) }
+    while fr.owners != 0 {
+        release_foreign(ctx, rt.borrow(ForeignOwner, fr.owners).ordinal)
+    }
 }
 
-struct InstanceOps { release: fn(u64, u64, u64), finish: fn(u64) }
+type InstanceOps {
+    release: fn(u64, u64, u64),
+    finish: fn(u64)
+}
 
 @private_kernel
 pub fn hirsel_core_instance_attach(ctx: u64, ops: u64) -> bool noalloc {
     let cx = rt.borrow_mut(Context, ctx)
     let ok = ops != 0 && ctx == rt.tls_get() && cx.instance_ops == 0
-    if ok { cx.instance_ops = ops }
+    if ok {
+        cx.instance_ops = ops
+    }
     ok
 }
 

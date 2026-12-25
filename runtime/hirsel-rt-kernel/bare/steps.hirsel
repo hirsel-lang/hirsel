@@ -1,3 +1,27 @@
+type StepAccount {
+    parent: u64,
+    balance: u64,
+    refs: u64,
+    limit: u64,
+    id: u64,
+    exhausted: u64,
+}
+
+type WorkCursor {
+    end: u64,
+    units: u64,
+    shift: u64,
+    site: u64,
+    settled: u64,
+    bulk: u64,
+}
+
+type CauseNode {
+    cause: Cause,
+    next: u64,
+    detail_length: u64,
+}
+
 // The task owns its drawn window. A suspended task returns every unused
 // step so a sibling can draw from the same account on its turn.
 // step_tail holds the part of this turn not yet drawn into step_window.
@@ -6,10 +30,13 @@
 fn available_steps(b: u64) -> u64 noalloc {
     if b == 0 {
         0xffffffffffffffff
-    } else if rt.load64(b + 40) != 0 {
-        0
     } else {
-        rt.load64(b + 8)
+        let entry = rt.borrow(StepAccount, b)
+        if entry.exhausted != 0 {
+            0
+        } else {
+            entry.balance
+        }
     }
 }
 
@@ -30,7 +57,8 @@ fn flush_steps(ctx: u64) noalloc {
     let b = cx.step_account
     let n = cx.step_window
     if b != 0 {
-        rt.store64(b + 8, rt.load64(b + 8) + n)
+        let current = rt.borrow_mut(StepAccount, b)
+        current.balance = current.balance + n
     }
     cx.step_tail = cx.step_tail + n
     cx.step_window = 0
@@ -48,23 +76,30 @@ fn draw_steps(ctx: u64) noalloc {
         left
     }
     if b != 0 {
-        rt.store64(b + 8, rt.load64(b + 8) - n)
+        let current = rt.borrow_mut(StepAccount, b)
+        current.balance = current.balance - n
     }
     cx.step_tail = tail - n
     cx.step_window = n
 }
 
 @private_kernel
+fn init_account(p: u64, parent: u64, limit: u64, drawn: u64, refs: u64) noalloc {
+    let entry = rt.borrow_mut(StepAccount, p)
+    entry.parent = parent
+    entry.balance = limit - drawn
+    entry.refs = refs
+    entry.limit = limit
+    entry.id = hirsel_core_dest_id()
+    entry.exhausted = 0
+}
+
+@private_kernel
 fn account(ctx: u64, parent: u64, n: u64) -> u64 noalloc {
-    let p = block(ctx, 0, 48, 8, 0)
-    rt.store64(p, parent)
-    rt.store64(p + 8, n)
-    rt.store64(p + 16, 1)
-    rt.store64(p + 24, n)
-    rt.store64(p + 32, hirsel_core_dest_id())
-    rt.store64(p + 40, 0)
+    let p = block(ctx, 0, bytes[StepAccount], 8, 0)
+    init_account(p, parent, n, 0, 1)
     if parent != 0 {
-        hirsel_core_share(parent + 16, true)
+        hirsel_core_share(parent + rt.offset_of(StepAccount, refs), true)
     }
     p
 }
@@ -74,10 +109,11 @@ fn account(ctx: u64, parent: u64, n: u64) -> u64 noalloc {
 @private_kernel
 fn release_account(root: u64) noalloc {
     let mut b = root
-    while b != 0 && hirsel_core_arc_decrement_for_replay(b + 16) {
-        let parent = rt.load64(b)
+    while b != 0 && hirsel_core_arc_decrement_for_replay(b + rt.offset_of(StepAccount, refs)) {
+        let parent = rt.borrow(StepAccount, b).parent
         if parent != 0 {
-            rt.store64(parent + 8, rt.load64(parent + 8) + rt.load64(b + 8))
+            let outer = rt.borrow_mut(StepAccount, parent)
+            outer.balance = outer.balance + rt.borrow(StepAccount, b).balance
         }
         discard(b)
         b = parent
@@ -92,17 +128,18 @@ fn move_accounts(ctx: u64) noalloc {
     let mut link = ctx + rt.offset_of(Context, step_account)
     let mut holders = 1
     let mut b = rt.load64(link)
-    while b != 0 && rt.load64(b + 16) == 0 {
-        let p = block(ctx, 0, 48, 8, 0)
-        rt.copy(p, b, 48)
-        rt.store64(p + 16, holders)
+    while b != 0 && rt.borrow(StepAccount, b).refs == 0 {
+        let p = block(ctx, 0, bytes[StepAccount], 8, 0)
+        let entry = rt.borrow_mut(StepAccount, p)
+        rt.copy(p, b, bytes[StepAccount])
+        entry.refs = holders
         rt.store64(link, p)
         holders = 2
-        link = p
-        b = rt.load64(p)
+        link = p + rt.offset_of(StepAccount, parent)
+        b = entry.parent
     }
     if b != 0 && holders == 2 {
-        hirsel_core_share(b + 16, true)
+        hirsel_core_share(b + rt.offset_of(StepAccount, refs), true)
     }
 }
 
@@ -113,13 +150,14 @@ fn inherit_steps(ctx: u64, child: u64, unit: bool) noalloc {
         move_accounts(ctx)
         flush_steps(ctx)
         let b = cx.step_account
+        let current = rt.borrow_mut(StepAccount, b)
         let cc = rt.borrow_mut(Context, child)
         if unit {
             let grant = available_steps(b) >> 1
-            rt.store64(b + 8, rt.load64(b + 8) - grant)
+            current.balance = current.balance - grant
             cc.step_account = account(ctx, b, grant)
         } else {
-            hirsel_core_share(b + 16, true)
+            hirsel_core_share(b + rt.offset_of(StepAccount, refs), true)
             cc.step_account = b
         }
         cc.step_window = 0
@@ -128,7 +166,7 @@ fn inherit_steps(ctx: u64, child: u64, unit: bool) noalloc {
     }
 }
 
-// `slot` is 48 bytes of the scope's frame. The window goes back to the parent and the
+// The scope owns the account in its frame. The window goes back to the parent and the
 // first one of the new account is drawn in the same step.
 @private_kernel
 pub fn hirsel_core_step_enter_at(ctx: u64, slot: u64, requested: u64, site: u64) -> bool noalloc {
@@ -142,7 +180,8 @@ pub fn hirsel_core_step_enter_at(ctx: u64, slot: u64, requested: u64, site: u64)
     }
     if room >= requested {
         if parent != 0 {
-            rt.store64(parent + 8, rt.load64(parent + 8) + window - requested)
+            let outer = rt.borrow_mut(StepAccount, parent)
+            outer.balance = outer.balance + window - requested
         }
         let tail = cx.step_tail + window
         let drawn = if requested > tail {
@@ -150,12 +189,7 @@ pub fn hirsel_core_step_enter_at(ctx: u64, slot: u64, requested: u64, site: u64)
         } else {
             requested
         }
-        rt.store64(slot, parent)
-        rt.store64(slot + 8, requested - drawn)
-        rt.store64(slot + 16, 0)
-        rt.store64(slot + 24, requested)
-        rt.store64(slot + 32, hirsel_core_dest_id())
-        rt.store64(slot + 40, 0)
+        init_account(slot, parent, requested, drawn, 0)
         cx.step_account = slot
         cx.step_tail = tail - drawn
         cx.step_window = drawn
@@ -185,12 +219,14 @@ pub fn hirsel_core_step_leave(ctx: u64) noalloc {
     flush_steps(ctx)
     let cx = rt.borrow_mut(Context, ctx)
     let b = cx.step_account
-    let parent = rt.load64(b)
+    let current = rt.borrow(StepAccount, b)
+    let parent = current.parent
     cx.step_account = parent
-    if rt.load64(b + 16) != 0 {
+    if current.refs != 0 {
         release_account(b)
     } else if parent != 0 {
-        rt.store64(parent + 8, rt.load64(parent + 8) + rt.load64(b + 8))
+        let outer = rt.borrow_mut(StepAccount, parent)
+        outer.balance = outer.balance + current.balance
     }
     draw_steps(ctx)
 }
@@ -198,15 +234,11 @@ pub fn hirsel_core_step_leave(ctx: u64) noalloc {
 @private_kernel
 fn exhausted(ctx: u64, site: u64) -> u8 noalloc {
     let b = rt.borrow(Context, ctx).step_account
-    rt.store64(b + 40, 1)
+    let current = rt.borrow_mut(StepAccount, b)
+    current.exhausted = 1
     hirsel_core_raise(
         ctx,
-        Cause(
-            data: rt.load64(b + 24),
-            length: rt.load64(b + 32),
-            cap: 0x8000000000000007,
-            site: site,
-        ),
+        Cause(data: current.limit, length: current.id, cap: 0x8000000000000007, site: site),
     )
     1u8
 }
@@ -246,14 +278,15 @@ pub fn hirsel_core_step_catch(ctx: u64) -> Pair noalloc {
     let mut caught = 0
     let mut site = 0
     if p != 0 {
-        site = rt.load64(p + 24)
+        site = rt.borrow(CauseNode, p).cause.site
         caught = 1
         while p != 0 {
-            if rt.load64(p + 16) != 0x8000000000000007
-                || rt.load64(p + 8) != rt.load64(cx.step_account + 32) {
+            let node = rt.borrow(CauseNode, p)
+            if node.cause.cap != 0x8000000000000007
+                || node.cause.length != rt.borrow(StepAccount, cx.step_account).id {
                 caught = 0
             }
-            p = rt.load64(p + 32)
+            p = node.next
         }
     }
     if caught != 0 {
@@ -274,7 +307,8 @@ fn pay_row(ctx: u64, cost: u64, site: u64) -> u8 noalloc {
         exhausted(ctx, site)
     } else {
         if b != 0 {
-            rt.store64(b + 8, rt.load64(b + 8) - cost)
+            let current = rt.borrow_mut(StepAccount, b)
+            current.balance = current.balance - cost
         }
         0u8
     }
@@ -334,15 +368,16 @@ pub fn hirsel_core_work_steps(
 
 @private_kernel
 fn offer(ctx: u64, cursor: u64) noalloc {
-    let units = rt.load64(cursor + 8)
-    let shift = rt.load64(cursor + 16)
-    let limit = rt.load64(cursor + 32) + rt.borrow(Context, ctx).step_tail
+    let row = rt.borrow_mut(WorkCursor, cursor)
+    let units = row.units
+    let shift = row.shift
+    let limit = row.settled + rt.borrow(Context, ctx).step_tail
     let end = if limit > (0xffffffffffffffff >> shift) || (limit << shift) > units {
         units
     } else {
         limit << shift
     }
-    rt.store64(cursor, end)
+    row.end = end
     draw_steps(ctx)
 }
 
@@ -358,11 +393,12 @@ pub fn hirsel_core_work_begin(
     let cost = row_cost(n, shift, weight)
     let status = pay_row(ctx, cost, site)
     if status == 0u8 {
-        rt.store64(cursor + 8, n)
-        rt.store64(cursor + 16, shift & 63)
-        rt.store64(cursor + 24, site)
-        rt.store64(cursor + 32, 0)
-        rt.store64(cursor + 40, cost - weight)
+        let work = rt.borrow_mut(WorkCursor, cursor)
+        work.units = n
+        work.shift = shift & 63
+        work.site = site
+        work.settled = 0
+        work.bulk = cost - weight
         settle_steps(ctx, weight)
         offer(ctx, cursor)
     }
@@ -371,7 +407,7 @@ pub fn hirsel_core_work_begin(
 
 @private_kernel
 pub fn hirsel_core_work_next(ctx: u64, cursor: u64, finish: u64) -> u8 noalloc {
-    hirsel_core_work_progress(ctx, cursor, rt.load64(cursor), finish)
+    hirsel_core_work_progress(ctx, cursor, rt.borrow(WorkCursor, cursor).end, finish)
 }
 
 @private_kernel
@@ -388,16 +424,17 @@ pub fn hirsel_core_work_open(
 
 @private_kernel
 pub fn hirsel_core_work_progress(ctx: u64, cursor: u64, done: u64, finish: u64) -> u8 noalloc {
-    let bulk = rt.load64(cursor + 40)
-    let paid = done >> rt.load64(cursor + 16)
-    let reached = if finish != 0 || done == rt.load64(cursor + 8) || paid > bulk {
+    let row = rt.borrow_mut(WorkCursor, cursor)
+    let bulk = row.bulk
+    let paid = done >> row.shift
+    let reached = if finish != 0 || done == row.units || paid > bulk {
         bulk
     } else {
         paid
     }
     flush_steps(ctx)
-    settle_steps(ctx, reached - rt.load64(cursor + 32))
-    rt.store64(cursor + 32, reached)
+    settle_steps(ctx, reached - row.settled)
+    row.settled = reached
     offer(ctx, cursor)
     0u8
 }
