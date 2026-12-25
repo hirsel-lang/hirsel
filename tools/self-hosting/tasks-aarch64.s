@@ -1,5 +1,7 @@
 // The placer replaces the trap with adrp x16 and patches the next low
 // twelve bits only after it has authenticated the shell and its imports.
+.equ STATE, 0x400000
+.equ ARM_HWCAP_FROM_BASE, 1016
 .macro IMPORT
     brk #1
     ldr x16, [x16]
@@ -41,8 +43,8 @@
     cbz x10, .Lhwdone\@
     cmp x10, #16                    // AT_HWCAP
     b.ne .Lhwaux\@
-    mov x10, #0x400000
-    sub x10, x10, #1016             // native.ARM_HWCAP
+    mov x10, #STATE
+    sub x10, x10, #ARM_HWCAP_FROM_BASE // native.ARM_HWCAP
     str x11, [x10]
 .Lhwdone\@:
 .endm
@@ -337,7 +339,7 @@
     b.ne .Ltrefused
     sub x24, x1, #8
     ldr x9, [x19], #8
-    mov x20, #0x400000
+    mov x20, #STATE
     sub x20, x20, #4096
     sub x21, x20, x9
     mov x22, #0x100000
@@ -370,7 +372,7 @@
     str x9, [x11], #8
     subs x10, x10, #8
     b.ne 1b
-2:  mov x9, #0x400000
+2:  mov x9, #STATE
     sub x9, x9, #4096
     str x24, [x9]
     HWCAP x24
@@ -428,7 +430,7 @@
     cbz x9, 1f
     ldr x10, [x1, #24]
     ldr x1, [x10]
-1:  mov x9, #0x400000
+1:  mov x9, #STATE
     sub x9, x9, #4096
     ldr x0, [x9]
     str x2, [sp, #-16]!
@@ -1182,7 +1184,7 @@
     brk #0
 .Lsroot:
     ENTER_TASK
-    mov x9, #0x400000
+    mov x9, #STATE
     sub x9, x9, #4096
     ldr x0, [x9]
     str x2, [sp, #-16]!

@@ -1,0 +1,860 @@
+// Cross-layer layout-uniqueness and parity laws for the 4 KiB native state page.
+// compiler/hirsel-compiler/native_state.hirsel is the single source of truth; every
+// compiler emitter, assembly file, runtime reader, and C test must stay consistent
+// with it, and every coexisting slot must be pairwise disjoint, aligned, and in bounds.
+
+type SpSlot {
+    name: String,
+    offset: u64,
+    size: u64,
+    align: u64,
+    scope: String,
+}
+
+fn sp_is_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn sp_hex_val(b: u8) -> u64 {
+    if b >= 48 && b <= 57 {
+        int.widen(b - 48)
+    } else if b >= 65 && b <= 70 {
+        int.widen(b - 55)
+    } else {
+        int.widen(b - 87)
+    }
+}
+
+fn sp_is_ident(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46
+}
+
+fn sp_lower_ascii(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn sp_strip_comment(line: String, hash_comments: bool) -> String {
+    let raw = string.as_bytes(line)
+    let n = list.len(raw)
+    let mut in_str = false
+    let mut esc = false
+    let mut i = 0u64
+    while i < n {
+        let b = raw[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92 {
+                esc = true
+            } else if b == 34 {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == 34 {
+            in_str = true
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n && raw[i + 1] == 47 {
+            return clone(string.slice(line, 0, i))
+        }
+        if hash_comments && b == 35 {
+            return clone(string.slice(line, 0, i))
+        }
+        i += 1
+    }
+    clone(line)
+}
+
+fn sp_parse_uint(tok: String) -> Result[u64, String] {
+    if string.starts_with(tok, "0x") || string.starts_with(tok, "0X") {
+        let hex = string.slice(tok, 2, string.byte_len(tok))
+        let raw = string.as_bytes(hex)
+        if list.len(raw) == 0 {
+            return Error("empty hex literal \(tok)")
+        }
+        let mut v = 0u64
+        for b in raw {
+            if !sp_is_hex(b) {
+                return Error("bad hex literal \(tok)")
+            }
+            v = v * 16 + sp_hex_val(b)
+        }
+        return Ok(v)
+    }
+    match int.parse::[u64](tok) {
+        Ok(v) => Ok(v),
+        Error(_) => Error("bad integer literal \(tok)"),
+    }
+}
+
+fn sp_tokenize(expr: String) -> Result[List[String], String] {
+    let raw = string.as_bytes(expr)
+    let n = list.len(raw)
+    let mut out: List[String] = []
+    let mut i = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            i += 1
+        } else if b == 43 || b == 45 || b == 42 || b == 47 || b == 40 || b == 41 {
+            list.push(mut out, clone(string.slice(expr, i, i + 1)))
+            i += 1
+        } else if sp_is_ident(b) {
+            let start = i
+            while i < n && sp_is_ident(raw[i]) {
+                i += 1
+            }
+            list.push(mut out, clone(string.slice(expr, start, i)))
+        } else {
+            return Error("unexpected character in expression: \(expr)")
+        }
+    }
+    Ok(take out)
+}
+
+fn sp_parse_atom(toks: List[String], mut pos: u64, env: Map[String, u64]) -> Result[u64, String] {
+    if pos >= list.len(toks) {
+        return Error("unexpected end of expression")
+    }
+    let tok = clone(toks[pos])
+    pos += 1
+    if tok == "(" {
+        let v = sp_parse_add(toks, mut pos, env)?
+        if pos >= list.len(toks) || toks[pos] != ")" {
+            return Error("missing closing parenthesis")
+        }
+        pos += 1
+        return Ok(v)
+    }
+    let raw = string.as_bytes(tok)
+    if list.len(raw) > 0 && raw[0] >= 48 && raw[0] <= 57 {
+        return sp_parse_uint(tok)
+    }
+    match map.get(env, tok) {
+        Some(v) => Ok(v),
+        None => Error("unknown identifier \(tok)"),
+    }
+}
+
+fn sp_parse_mul(toks: List[String], mut pos: u64, env: Map[String, u64]) -> Result[u64, String] {
+    let mut left = sp_parse_atom(toks, mut pos, env)?
+    while pos < list.len(toks) && (toks[pos] == "*" || toks[pos] == "/") {
+        let op = clone(toks[pos])
+        pos += 1
+        let right = sp_parse_atom(toks, mut pos, env)?
+        if op == "*" {
+            left = left * right
+        } else {
+            if right == 0 {
+                return Error("division by zero")
+            }
+            left = left / right
+        }
+    }
+    Ok(left)
+}
+
+fn sp_parse_add(toks: List[String], mut pos: u64, env: Map[String, u64]) -> Result[u64, String] {
+    let mut left = sp_parse_mul(toks, mut pos, env)?
+    while pos < list.len(toks) && (toks[pos] == "+" || toks[pos] == "-") {
+        let op = clone(toks[pos])
+        pos += 1
+        let right = sp_parse_mul(toks, mut pos, env)?
+        if op == "+" {
+            left = left + right
+        } else {
+            if left < right {
+                return Error("underflow in \(left) - \(right)")
+            }
+            left = left - right
+        }
+    }
+    Ok(left)
+}
+
+fn sp_eval_expr(expr: String, env: Map[String, u64]) -> Result[u64, String] {
+    let toks = sp_tokenize(expr)?
+    let mut pos = 0u64
+    let v = sp_parse_add(toks, mut pos, env)?
+    if pos != list.len(toks) {
+        return Error("trailing token \(toks[pos]) in expression: \(expr)")
+    }
+    Ok(v)
+}
+
+fn sp_parse_pub_const(text: String, name: String, env: Map[String, u64]) -> Result[u64, String] {
+    let prefix = "pub const \(name): u64 = "
+    for raw_line in text_lines(text) {
+        let line = string.trim(sp_strip_comment(raw_line, false))
+        if let Some(rhs) = string.strip_prefix(line, prefix) {
+            return sp_eval_expr(string.trim(rhs), env)
+        }
+    }
+    Error("missing `\(prefix)`")
+}
+
+fn sp_split_csv(body: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut start = 0u64
+    while let Some((part, next)) = string.next_split(body, start, ",") {
+        list.push(mut out, clone(string.trim(part)))
+        start = next
+    }
+    take out
+}
+
+fn sp_load_canonical(d: Dir) -> Result[(Map[String, u64], List[SpSlot]), String] waits {
+    let mut env: Map[String, u64] = map.new()
+    let native_text = read_text(d, "compiler/hirsel-compiler/native.hirsel")?
+    let base = sp_parse_pub_const(native_text, "BASE", env)?
+    map.insert(mut env, "BASE", base)
+    let plan_text = read_text(d, "compiler/hirsel-source/plan.hirsel")?
+    let map_header = sp_parse_pub_const(plan_text, "MAP_HEADER", env)?
+    map.insert(mut env, "source.plan.MAP_HEADER", map_header)
+
+    let state_text = read_text(d, "compiler/hirsel-compiler/native_state.hirsel")?
+    for raw_line in text_lines(state_text) {
+        let line = string.trim(sp_strip_comment(raw_line, false))
+        if let Some(rest) = string.strip_prefix(line, "pub const ") {
+            let Some((name, after)) = string.split_once(rest, ": u64 = ") else {
+                continue
+            }
+            let val = sp_eval_expr(string.trim(after), env)?
+            if map.contains(env, name) {
+                return Error("duplicate canonical const \(name)")
+            }
+            map.insert(mut env, clone(name), val)
+        }
+    }
+
+    let Some(state_base) = map.get(env, "STATE") else {
+        return Error("native_state.hirsel is missing STATE")
+    }
+    let mut slots: List[SpSlot] = []
+    for raw_line in text_lines(state_text) {
+        let line = string.trim(sp_strip_comment(raw_line, false))
+        let Some(rest) = string.strip_prefix(line, "state_slot(") else {
+            continue
+        }
+        let Some(close) = string.find(rest, 0, ")") else {
+            return Error("unterminated state_slot(...) in native_state.hirsel: \(line)")
+        }
+        let parts = sp_split_csv(string.slice(rest, 0, close))
+        if list.len(parts) != 5 {
+            return Error("expected 5 fields in state_slot: \(line)")
+        }
+        let quoted = parts[0]
+        if !string.starts_with(quoted, "\"") || !string.ends_with(quoted, "\"") {
+            return Error("expected quoted slot name in \(line)")
+        }
+        let name = clone(string.slice(quoted, 1, string.byte_len(quoted) - 1))
+        let addr_ident = parts[1]
+        if addr_ident != name {
+            return Error("state_slot \(name) references \(addr_ident) instead of \(name)")
+        }
+        let addr = sp_eval_expr(addr_ident, env)?
+        if addr < state_base {
+            return Error("state_slot \(name) address \(addr) is below STATE \(state_base)")
+        }
+        let size = sp_eval_expr(parts[2], env)?
+        let align = sp_eval_expr(parts[3], env)?
+        let scope = clone(parts[4])
+        if scope != "SharedRw" && scope != "X86_64LinuxRw" && scope != "Aarch64LinuxSealed" {
+            return Error("unknown state slot scope \(scope) for \(name)")
+        }
+        list.push(
+            mut slots,
+            SpSlot(
+                name: take name,
+                offset: addr - state_base,
+                size: size,
+                align: align,
+                scope: take scope,
+            ),
+        )
+    }
+    if list.len(slots) < 30 {
+        return Error("parsed too few state slots from native_state.hirsel: \(list.len(slots))")
+    }
+    Ok((take env, take slots))
+}
+
+fn sp_scopes_coexist(a: String, b: String) -> bool {
+    if a == "Aarch64LinuxSealed" && b == "Aarch64LinuxSealed" {
+        true
+    } else if a == "Aarch64LinuxSealed" || b == "Aarch64LinuxSealed" {
+        false
+    } else {
+        true
+    }
+}
+
+fn sp_verify_slots(slots: List[SpSlot], page_bytes: u64) -> Result[(), String] {
+    let n = list.len(slots)
+    for i in 0u64 .. n {
+        let s = slots[i]
+        if s.size == 0 {
+            return Error("state slot \(s.name) has zero size")
+        }
+        if s.align == 0 || (s.align & (s.align - 1)) != 0 {
+            return Error("state slot \(s.name) has non-power-of-two alignment \(s.align)")
+        }
+        if s.offset % s.align != 0 {
+            return Error("state slot \(s.name) offset \(s.offset) is not \(s.align)-byte aligned")
+        }
+        if s.offset > page_bytes || s.size > page_bytes - s.offset {
+            return Error(
+                "state slot \(s.name) [\(s.offset), \(s.offset + s.size)) exceeds \(page_bytes)B page",
+            )
+        }
+        for j in i + 1 .. n {
+            let other = slots[j]
+            if s.name == other.name {
+                return Error("duplicate state slot name \(s.name)")
+            }
+            if sp_scopes_coexist(s.scope, other.scope) {
+                let a_end = s.offset + s.size
+                let b_end = other.offset + other.size
+                if s.offset < b_end && other.offset < a_end {
+                    return Error(
+                        "state slots \(s.name) [\(s.offset), \(a_end)) and \(other.name) [\(other.offset), \(b_end)) overlap",
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sp_require_const(env: Map[String, u64], name: String) -> Result[u64, String] {
+    match map.get(env, name) {
+        Some(v) => Ok(v),
+        None => Error("canonical native_state.hirsel is missing \(name)"),
+    }
+}
+
+fn sp_find_slot(slots: List[SpSlot], name: String) -> Option[SpSlot] {
+    for s in slots {
+        if s.name == name {
+            return Some(clone(s))
+        }
+    }
+    None
+}
+
+// Finds any 6-digit hex literal in [0x3ff000, 0x3fffff], excluding 0x3fffff (22-bit mask).
+fn sp_find_state_hex_literal(code: String) -> Option[String] {
+    let raw = string.as_bytes(code)
+    let n = list.len(raw)
+    let mut i = 0u64
+    while i + 8 <= n {
+        if raw[i] == 48
+            && sp_lower_ascii(raw[i + 1]) == 120
+            && raw[i + 2] == 51
+            && sp_lower_ascii(raw[i + 3]) == 102
+            && sp_lower_ascii(raw[i + 4]) == 102
+            && sp_is_hex(raw[i + 5])
+            && sp_is_hex(raw[i + 6])
+            && sp_is_hex(raw[i + 7]) {
+            let prev_ok = i == 0 || !sp_is_ident(raw[i - 1])
+            let next_ok = i + 8 == n || !sp_is_hex(raw[i + 8])
+            if prev_ok && next_ok {
+                let lit = clone(string.slice(code, i, i + 8))
+                if sp_lower_ascii(raw[i + 5]) != 102
+                    || sp_lower_ascii(raw[i + 6]) != 102
+                    || sp_lower_ascii(raw[i + 7]) != 102 {
+                    return Some(take lit)
+                }
+            }
+        }
+        i += 1
+    }
+    None
+}
+
+// Finds any raw little-endian x86 address bytes `\xHH\xfH\x3f\x00` encoding 0x003ff000..0x003fffff.
+fn sp_find_state_le_bytes(code: String) -> Option[String] {
+    let raw = string.as_bytes(code)
+    let n = list.len(raw)
+    let mut i = 0u64
+    while i + 16 <= n {
+        if raw[i] == 92
+            && sp_lower_ascii(raw[i + 1]) == 120
+            && sp_is_hex(raw[i + 2])
+            && sp_is_hex(raw[i + 3])
+            && raw[i + 4] == 92
+            && sp_lower_ascii(raw[i + 5]) == 120
+            && sp_lower_ascii(raw[i + 6]) == 102
+            && sp_is_hex(raw[i + 7])
+            && raw[i + 8] == 92
+            && sp_lower_ascii(raw[i + 9]) == 120
+            && raw[i + 10] == 51
+            && sp_lower_ascii(raw[i + 11]) == 102
+            && raw[i + 12] == 92
+            && sp_lower_ascii(raw[i + 13]) == 120
+            && raw[i + 14] == 48
+            && raw[i + 15] == 48 {
+            return Some(clone(string.slice(code, i, i + 16)))
+        }
+        i += 1
+    }
+    None
+}
+
+@test
+fn canonical_state_page_layout_is_disjoint_aligned_and_within_page(
+    d: Dir,
+) -> Result[(), String] waits {
+    let (env, slots) = sp_load_canonical(d)?
+    let page_bytes = sp_require_const(env, "STATE_PAGE_BYTES")?
+    let state_base = sp_require_const(env, "STATE")?
+    let base = sp_require_const(env, "BASE")?
+    if page_bytes != 4096 {
+        return Error("expected STATE_PAGE_BYTES == 4096, got \(page_bytes)")
+    }
+    if state_base != 0x3ff000 {
+        return Error("expected STATE == 0x3ff000, got \(state_base)")
+    }
+    if state_base + page_bytes != base {
+        return Error("STATE + STATE_PAGE_BYTES != BASE")
+    }
+    sp_verify_slots(slots, page_bytes)?
+
+    // Coupling invariants between derived constants and slots.
+    let assert_addr = sp_require_const(env, "ASSERTION")?
+    let assert_hdr = sp_require_const(env, "ASSERTION_HEADER_BYTES")?
+    let assert_words = sp_require_const(env, "ASSERTION_TEXT_WORDS")?
+    let assert_text = sp_require_const(env, "ASSERTION_TEXT")?
+    let assert_bytes = sp_require_const(env, "ASSERTION_BYTES")?
+    if assert_text != assert_addr + assert_hdr {
+        return Error("ASSERTION_TEXT != ASSERTION + ASSERTION_HEADER_BYTES")
+    }
+    if assert_bytes != assert_hdr + 8 * assert_words {
+        return Error("ASSERTION_BYTES != ASSERTION_HEADER_BYTES + 8 * ASSERTION_TEXT_WORDS")
+    }
+    let cause_chain = sp_require_const(env, "CAUSE_CHAIN")?
+    let cause_req = sp_require_const(env, "CAUSE_REQ")?
+    if cause_req != cause_chain + 16 {
+        return Error("CAUSE_REQ != CAUSE_CHAIN + 16")
+    }
+    let entry_stack = sp_require_const(env, "ENTRY_STACK")?
+    let vdso_clock = sp_require_const(env, "VDSO_CLOCK")?
+    if entry_stack + 8 != vdso_clock {
+        return Error("ENTRY_STACK + 8 != VDSO_CLOCK")
+    }
+    let arm_hwcap = sp_require_const(env, "ARM_HWCAP")?
+    let arm_from_base = sp_require_const(env, "ARM_HWCAP_FROM_BASE")?
+    if arm_from_base != page_bytes - (arm_hwcap - state_base) {
+        return Error("ARM_HWCAP_FROM_BASE mismatch")
+    }
+    let empty_map_bytes = sp_require_const(env, "EMPTY_MAP_BYTES")?
+    let map_header = sp_require_const(env, "source.plan.MAP_HEADER")?
+    if empty_map_bytes != map_header {
+        return Error("EMPTY_MAP_BYTES != source.plan.MAP_HEADER")
+    }
+
+    // Every x86 CPUID probe slot must be registered and disjoint from ASSERTION.
+    let Some(assert_slot) = sp_find_slot(slots, "ASSERTION") else {
+        return Error("ASSERTION missing from native_state_slots()")
+    }
+    for probe in ["FIELD_PROBE", "CRC_PROBE", "SSSE3_PROBE", "SHA_PROBE", "AVX2_PROBE"] {
+        let Some(ps) = sp_find_slot(slots, probe) else {
+            return Error("\(probe) missing from native_state_slots()")
+        }
+        if ps.offset < assert_slot.offset + assert_slot.size
+            && assert_slot.offset < ps.offset + ps.size {
+            return Error("\(probe) aliases ASSERTION")
+        }
+    }
+
+    // Negative self-tests: verifier must reject aliasing, OOB, misalignment, zero size, duplicates.
+    let alias_bug: List[
+        SpSlot,
+    ] = [
+        SpSlot(name: "FIELD_PROBE", offset: 3104, size: 4, align: 4, scope: "X86_64LinuxRw"),
+        SpSlot(name: "CRC_PROBE", offset: 3108, size: 4, align: 4, scope: "X86_64LinuxRw"),
+        SpSlot(name: "ASSERTION", offset: 3104, size: 768, align: 8, scope: "SharedRw"),
+    ]
+    if let Ok(()) = sp_verify_slots(alias_bug, page_bytes) {
+        return Error("verifier failed to reject FIELD_PROBE/CRC_PROBE aliasing ASSERTION")
+    }
+    let oob_bug: List[
+        SpSlot,
+    ] = [SpSlot(name: "OOB", offset: 4092, size: 8, align: 4, scope: "SharedRw")]
+    if let Ok(()) = sp_verify_slots(oob_bug, page_bytes) {
+        return Error("verifier failed to reject out-of-bounds state slot")
+    }
+    let misalign_bug: List[
+        SpSlot,
+    ] = [SpSlot(name: "MISALIGN", offset: 3066, size: 4, align: 4, scope: "SharedRw")]
+    if let Ok(()) = sp_verify_slots(misalign_bug, page_bytes) {
+        return Error("verifier failed to reject misaligned state slot")
+    }
+    let dup_bug: List[
+        SpSlot,
+    ] = [
+        SpSlot(name: "DUP", offset: 0, size: 8, align: 8, scope: "SharedRw"),
+        SpSlot(name: "DUP", offset: 8, size: 8, align: 8, scope: "SharedRw"),
+    ]
+    if let Ok(()) = sp_verify_slots(dup_bug, page_bytes) {
+        return Error("verifier failed to reject duplicate state slot name")
+    }
+    let zero_bug: List[
+        SpSlot,
+    ] = [SpSlot(name: "EMPTY", offset: 0, size: 0, align: 8, scope: "SharedRw")]
+    if let Ok(()) = sp_verify_slots(zero_bug, page_bytes) {
+        return Error("verifier failed to reject zero-sized state slot")
+    }
+    Ok(())
+}
+
+@test
+fn compiler_emits_no_hardcoded_state_page_addresses_or_probe_bytes(
+    d: Dir,
+) -> Result[(), String] waits {
+    let skip: List[
+        String,
+    ] = [
+        "native_state.hirsel",
+        "native_linux.hirsel",
+        "native_heap.hirsel",
+        "native_task_code.hirsel",
+        "native_darwin.hirsel",
+    ]
+    let from = std.dir.narrow(d, "compiler/hirsel-compiler")
+        ?=> |_| "cannot open compiler/hirsel-compiler"
+    let mut walker = std.dir.walk(from, None)
+    while let Some(
+        entry,
+    ) = (std.dir.next(mut walker) ?=> |_| "cannot walk compiler/hirsel-compiler") {
+        match entry.kind {
+            File => {},
+            _ => continue,
+        }
+        if !string.ends_with(entry.name, ".hirsel") {
+            continue
+        }
+        if list.contains(skip, entry.name) {
+            continue
+        }
+        let path = "compiler/hirsel-compiler/\(entry.name)"
+        let text = read_text(d, path)?
+        let lines = text_lines(text)
+        for idx in 0u64 .. list.len(lines) {
+            let code = sp_strip_comment(lines[idx], false)
+            if let Some(found) = sp_find_state_le_bytes(code) {
+                return Error(
+                    "\(path):\(idx + 1) hardcodes raw state-page probe bytes \(found); use native_state.hirsel constants",
+                )
+            }
+            if let Some(found) = sp_find_state_hex_literal(code) {
+                return Error(
+                    "\(path):\(idx + 1) hardcodes raw state-page address \(found); use native_state.hirsel constants",
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sp_check_asm_file(
+    d: Dir,
+    path: String,
+    expected_state: Option[u64],
+    hash_comments: bool,
+    required: List[String],
+    canonical: Map[String, u64],
+    canonical_state: u64,
+) -> Result[(), String] waits {
+    let text = read_text(d, path)?
+    let mut asm_env: Map[String, u64] = map.new()
+    let mut seen: List[String] = []
+    let lines = text_lines(text)
+    for idx in 0u64 .. list.len(lines) {
+        let code = sp_strip_comment(lines[idx], hash_comments)
+        let trimmed = string.trim(code)
+        if let Some(rest) = string.strip_prefix(trimmed, ".equ ") {
+            let Some((raw_name, raw_expr)) = string.split_once(rest, ",") else {
+                return Error("\(path):\(idx + 1) malformed .equ: \(trimmed)")
+            }
+            let name = string.trim(raw_name)
+            let expr = string.trim(raw_expr)
+            if let Ok(val) = sp_eval_expr(expr, asm_env) {
+                map.insert(mut asm_env, clone(name), val)
+                list.push(mut seen, clone(name))
+                if name == "STATE" {
+                    match expected_state {
+                        Some(want) => if val != want {
+                            return Error("\(path):\(idx + 1) .equ STATE = \(val), expected \(want)")
+                        },
+                        None => return Error("\(path):\(idx + 1) unexpected fixed .equ STATE"),
+                    }
+                } else if name == "ARM_HWCAP_FROM_BASE" {
+                    let want = sp_require_const(canonical, "ARM_HWCAP_FROM_BASE")?
+                    if val != want {
+                        return Error(
+                            "\(path):\(idx + 1) .equ ARM_HWCAP_FROM_BASE = \(val), canonical is \(want)",
+                        )
+                    }
+                } else if let Some(canon_val) = map.get(canonical, name) {
+                    if canon_val >= canonical_state {
+                        let canon_off = canon_val - canonical_state
+                        let ok = if val >= canonical_state {
+                            val == canon_val
+                        } else {
+                            val == canon_off
+                        }
+                        if !ok {
+                            return Error(
+                                "\(path):\(idx + 1) .equ \(name) = \(val), canonical offset is \(canon_off) (addr \(canon_val))",
+                            )
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if let Some(found) = sp_find_state_hex_literal(code) {
+            return Error(
+                "\(path):\(idx + 1) uses raw state-page address \(found) instead of .equ STATE",
+            )
+        }
+    }
+    for req in required {
+        if !list.contains(seen, req) {
+            return Error("\(path) is missing required .equ \(req)")
+        }
+    }
+    Ok(())
+}
+
+fn sp_expect_number_after(
+    d: Dir,
+    path: String,
+    phrase: String,
+    want: u64,
+) -> Result[(), String] waits {
+    let text = read_text(d, path)?
+    let Some(found) = string.find(text, 0, phrase) else {
+        return Error("\(path) is missing `\(phrase)`")
+    }
+    let start = found + string.byte_len(phrase)
+    let raw = string.as_bytes(text)
+    let mut end = start
+    while end < list.len(raw) && (sp_is_ident(raw[end])) {
+        end += 1
+    }
+    let got = sp_parse_uint(string.slice(text, start, end))?
+    if got != want {
+        return Error("\(path) has `\(phrase)\(got)`, expected \(want)")
+    }
+    Ok(())
+}
+
+@test
+fn assembly_and_runtime_state_page_offsets_match_canonical_layout(
+    d: Dir,
+) -> Result[(), String] waits {
+    let (canonical, _) = sp_load_canonical(d)?
+    let state_base = sp_require_const(canonical, "STATE")?
+    let base = sp_require_const(canonical, "BASE")?
+
+    sp_check_asm_file(
+        d,
+        "compiler/hirsel-compiler/native_heap.s",
+        Some(state_base),
+        true,
+        [
+            "STATE",
+            "LIMIT",
+            "BOUND",
+            "EPOCH",
+            "WORKER_CHUNKS",
+            "FREE",
+            "CAUSE_REQ",
+            "ROOT_LIMIT",
+            "MT_FLAG",
+            "BOOT_TID",
+            "MT_WORKERS",
+            "WORKER_TIDS",
+            "WORKER_STATES",
+            "ENTRY_STACK",
+            "CACHE",
+            "FREED",
+            "LOOK",
+            "WHEN",
+            "AWAY",
+            "MAPPED",
+            "OBSERVE",
+            "POINTS",
+        ],
+        canonical,
+        state_base,
+    )?
+    sp_check_asm_file(
+        d,
+        "tools/self-hosting/linux-x86_64.s",
+        Some(state_base),
+        true,
+        [
+            "STATE",
+            "EPOCH",
+            "WORKER_CHUNKS",
+            "CAUSE_CHAIN",
+            "FAIL_TEXT",
+            "STACK_FLOOR",
+            "MT_FLAG",
+            "BOOT_TID",
+            "PAR_CPUS",
+            "PAR_HOOK",
+            "MT_WORKERS",
+            "WORKER_TIDS",
+            "WORKER_STATES",
+            "VDSO_CLOCK",
+            "ASSERTION",
+            "ASSERTION_TEXT",
+            "STOP_LATCH",
+        ],
+        canonical,
+        state_base,
+    )?
+    sp_check_asm_file(
+        d,
+        "tools/self-hosting/tasks-x86_64.s",
+        Some(state_base),
+        true,
+        ["STATE"],
+        canonical,
+        state_base,
+    )?
+    sp_check_asm_file(
+        d,
+        "tools/self-hosting/linux-aarch64.s",
+        Some(base),
+        false,
+        [
+            "STATE",
+            "ARM_HWCAP_FROM_BASE",
+            "CAUSE_REQ",
+            "FAIL_TEXT",
+            "ROOT_LIMIT",
+            "STACK_FLOOR",
+            "OBSERVE",
+            "ASSERTION",
+            "ASSERTION_TEXT",
+            "CACHE",
+            "FREED",
+            "LOOK",
+            "WHEN",
+            "AWAY",
+            "MAPPED",
+            "POINTS",
+        ],
+        canonical,
+        state_base,
+    )?
+    sp_check_asm_file(
+        d,
+        "tools/self-hosting/tasks-aarch64.s",
+        Some(base),
+        false,
+        ["STATE", "ARM_HWCAP_FROM_BASE"],
+        canonical,
+        state_base,
+    )?
+    sp_check_asm_file(
+        d,
+        "tools/self-hosting/darwin-aarch64.s",
+        None,
+        false,
+        [
+            "CAUSE_REQ",
+            "FAIL_TEXT",
+            "ROOT_LIMIT",
+            "STACK_FLOOR",
+            "OBSERVE",
+            "ASSERTION",
+            "ASSERTION_TEXT",
+            "CACHE",
+            "FREED",
+            "LOOK",
+            "WHEN",
+            "AWAY",
+            "MAPPED",
+            "POINTS",
+        ],
+        canonical,
+        state_base,
+    )?
+
+    // Runtime launcher trace reader (x86-64 Linux).
+    let trace_path = "runtime/hirsel-launcher-shell/linux/trace.hirsel"
+    sp_expect_number_after(d, trace_path, "let base = ", state_base)?
+    for (
+        local,
+        slot,
+    ) in [
+        ("limit", "LIMIT"),
+        ("mt_flag", "MT_FLAG"),
+        ("boot_tid", "BOOT_TID"),
+        ("mt_workers", "MT_WORKERS"),
+        ("worker_tids", "WORKER_TIDS"),
+        ("worker_states", "WORKER_STATES"),
+    ] {
+        let off = sp_require_const(canonical, slot)? - state_base
+        sp_expect_number_after(d, trace_path, "let \(local) = ", off)?
+    }
+
+    // LSP longlived limit probe.
+    let limit_addr = sp_require_const(canonical, "LIMIT")?
+    sp_expect_number_after(
+        d,
+        "tools/tests/lsp-stdio/longlived/main.hirsel",
+        "const CHARGE_AT: u64 = ",
+        limit_addr,
+    )?
+
+    // C native heap & memory_point tests.
+    let free_list_c = "runtime/hirsel-direct-shells/tests/native_free_list.c"
+    sp_expect_number_after(d, free_list_c, "static Word *const state = (Word *)", state_base)?
+    for (
+        c_name,
+        slot,
+    ) in [
+        ("LIMIT_W", "LIMIT"),
+        ("BOUND_W", "BOUND"),
+        ("FREE_W", "FREE"),
+        ("OBSERVE_W", "OBSERVE"),
+        ("MT_FLAG_W", "MT_FLAG"),
+        ("BOOT_TID_W", "BOOT_TID"),
+        ("WORKERS_W", "MT_WORKERS"),
+        ("WORKER_TIDS_W", "WORKER_TIDS"),
+        ("WORKER_STATES_W", "WORKER_STATES"),
+    ] {
+        let off = sp_require_const(canonical, slot)? - state_base
+        sp_expect_number_after(d, free_list_c, "\(c_name) = ", off)?
+    }
+
+    let points_c = "runtime/hirsel-direct-shells/tests/native_points.c"
+    sp_expect_number_after(d, points_c, "static Word *const state = (Word *)", state_base)?
+    for (
+        c_name,
+        slot,
+    ) in [
+        ("POINTS", "POINTS"),
+        ("DISPATCHING", "MT_FLAG"),
+        ("BOOT", "BOOT_TID"),
+        ("WORKERS", "MT_WORKERS"),
+    ] {
+        let off = sp_require_const(canonical, slot)? - state_base
+        sp_expect_number_after(d, points_c, "\(c_name) = ", off)?
+    }
+    Ok(())
+}

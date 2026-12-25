@@ -5,6 +5,13 @@
 // zerofill region __hirsel_region[0..0x300000) (sealed PROT_READ before entry), and
 // writable runtime state lives at __hirsel_region[0x300000..0x310000).
 .arch armv8-a+crypto
+.equ CAUSE_REQ, 2224
+.equ FAIL_TEXT, 2240
+.equ ROOT_LIMIT, 2248
+.equ STACK_FLOOR, 2256
+.equ OBSERVE, 2304
+.equ ASSERTION, 3104
+.equ ASSERTION_TEXT, ASSERTION+64
 
 .macro load_static reg
     adrp \reg, __hirsel_region
@@ -251,7 +258,7 @@
     str x9, [x10, #24]
     mvn x11, x9
     add x11, x11, #288
-    str x11, [x10, #2248]
+    str x11, [x10, #ROOT_LIMIT]
 1:
     // Only standalone program entry owns the process environment.
     tbz x20, #2, .Lready
@@ -271,7 +278,7 @@
     cbnz w14, .Lcompare
     load_state x15
     adr x10, .Lstart
-    str x10, [x15, #2304]
+    str x10, [x15, #OBSERVE]
 .Lready:
     mov x0, #0
     mov x1, #STACK_MAPPED
@@ -293,8 +300,8 @@
     sub x9, x9, #STACK_ALLOWANCE
     sub x10, x9, #STACK_MARGIN
     load_state x11
-    str x9, [x11, #2256]            // native.STACK_FLOOR
-    str x10, [x11, #2264]
+    str x9, [x11, #STACK_FLOOR]     // native.STACK_FLOOR
+    str x10, [x11, #(STACK_FLOOR + 8)]
     mov x0, x25
     mov x28, #-1
     bl __hirsel_entry
@@ -331,20 +338,20 @@
     load_state x12
     cmp x10, #5
     b.ne 2f
-    ldr x13, [x12, #2240]           // native.FAIL_TEXT
+    ldr x13, [x12, #FAIL_TEXT]      // native.FAIL_TEXT
     cbz x13, .Lcause
     ldp x23, x24, [x13]
     b .Lnamed
 2:  cmp x10, #4
     b.ne 3f
-    ldr x13, [x12, #2240]
+    ldr x13, [x12, #FAIL_TEXT]
     cbz x13, .Lcause
     ldp x22, x25, [x13]
     b .Lcause
 3:  cmp x10, #6
     b.ne .Lcause
-    add x22, x12, #3168             // native.ASSERTION + 64
-    ldr x25, [x12, #3104]
+    add x22, x12, #ASSERTION_TEXT   // native.ASSERTION + 64
+    ldr x25, [x12, #ASSERTION]
 .Lcause:
     adr x23, .Lcauses
 1:  ldrb w24, [x23], #1
@@ -465,7 +472,7 @@
 // The allocation class describes aligned payload traffic, not RSS.
 .macro observe retire, kept=0
     load_state x15
-    ldr x15, [x15, #2304]
+    ldr x15, [x15, #OBSERVE]
     cbz x15, .Lskip\@
     sub sp, sp, #64
     // The body of a member under keep returns into the member, so its caller is in the frame.
@@ -535,8 +542,8 @@
     b.cc .Lretry\@
     ldr x10, [x9, #24]
     mvn x10, x10
-    str x7, [x9, #2224]
-    str x10, [x9, #2232]
+    str x7, [x9, #CAUSE_REQ]
+    str x10, [x9, #(CAUSE_REQ + 8)]
     b \denied
 .Lretry\@:
     cmp x6, #64, lsl #12
@@ -784,7 +791,7 @@
     ldp x7, x8, [x8]
     b .Louter\@
 .Lcharge\@:
-    ldr x8, [x19, #2248]
+    ldr x8, [x19, #ROOT_LIMIT]
     cbz x8, .Lcompare\@
     add x7, x7, x8
     add x7, x7, #1
@@ -1024,8 +1031,8 @@
     load_state x9
     ldr x10, [x9, #24]
     mvn x10, x10
-    str x5, [x9, #2224]
-    str x10, [x9, #2232]
+    str x5, [x9, #CAUSE_REQ]
+    str x10, [x9, #(CAUSE_REQ + 8)]
 .endm
 
 .section .text.list_reserve,"ax"
@@ -3929,7 +3936,7 @@
 3:  cbz x2, 4f
     ldp x1, x2, [x2]
     b 3b
-4:  ldr x2, [x9, #2248]
+4:  ldr x2, [x9, #ROOT_LIMIT]
     stp x1, x2, [x19, #POINT_COUNTER]
     ldp x1, x2, [x9]
     sub x1, x2, x1

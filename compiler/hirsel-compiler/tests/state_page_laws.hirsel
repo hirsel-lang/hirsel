@@ -1,0 +1,322 @@
+// Layout-uniqueness, emitted x86-64 machine-code, and runtime disjointness laws for
+// compiler/hirsel-compiler/native_state.hirsel.
+
+fn sp_state_page_refs_bytes(code: Bytes) -> List[u64] {
+    let mut found: List[u64] = list.new()
+    let lo = native.STATE
+    let hi = native.STATE + native.STATE_PAGE_BYTES
+    let Ok(insns) = direct_check.decode(code) else {
+        fail("undecodable x86 member")
+    }
+    for insn in insns {
+        // mov r32, imm32 (not 10-byte movabs): 4-byte immediate sits at the end.
+        if insn.opcode >= 0xB8 && insn.opcode <= 0xBF && insn.len >= 5 && insn.len <= 6 {
+            let imm: u64 = int.widen(list.word_le::[u32](code, insn.at + insn.len - 4))
+            if imm >= lo && imm < hi {
+                list.push(mut found, imm)
+            }
+        }
+        // cmp dword ptr [disp32], imm8: 83 3c 25 <disp32> <imm8>
+        if insn.opcode == 0x83
+            && insn.len == 8
+            && code[insn.at + 1] == 0x3C
+            && code[insn.at + 2] == 0x25 {
+            let disp: u64 = int.widen(list.word_le::[u32](code, insn.at + 3))
+            if disp >= lo && disp < hi {
+                list.push(mut found, disp)
+            }
+        }
+        // mov dword ptr [disp32], r32: 89 04 25 <disp32>
+        if insn.opcode == 0x89
+            && insn.len == 7
+            && code[insn.at + 1] == 0x04
+            && code[insn.at + 2] == 0x25 {
+            let disp: u64 = int.widen(list.word_le::[u32](code, insn.at + 3))
+            if disp >= lo && disp < hi {
+                list.push(mut found, disp)
+            }
+        }
+    }
+    take found
+}
+
+fn sp_state_page_refs(m: member.Member) -> List[u64] {
+    let mut found: List[u64] = list.new()
+    for sec in m.sections {
+        if sec.role != member.Code {
+            continue
+        }
+        let code = clone(list.slice(m.bytes, sec.start, sec.start + sec.len))
+        for addr in sp_state_page_refs_bytes(code) {
+            list.push(mut found, addr)
+        }
+    }
+    take found
+}
+
+fn sp_assert_probe_refs(refs: List[u64], want_addr: u64, min_refs: u64) {
+    assert(list.len(refs) >= min_refs)
+    let assert_lo = native.ASSERTION
+    let assert_hi = native.ASSERTION + native.ASSERTION_BYTES
+    for addr in refs {
+        if addr == native.STATE {
+            continue
+        }
+        assert(addr == want_addr)
+        assert(addr < assert_lo || addr >= assert_hi)
+    }
+}
+
+fn sp_assert_probe_member(mem: member.Member, want_addr: u64, min_refs: u64) {
+    sp_assert_probe_refs(sp_state_page_refs(mem), want_addr, min_refs)
+}
+
+@test
+fn native_state_page_slots_are_disjoint_aligned_and_within_page() -> Result[(), ()] {
+    let slots = native.native_state_slots()
+    assert(result.is_ok(native.check_state_page_layout(slots)))
+
+    // Reject FIELD_PROBE/CRC_PROBE aliasing ASSERTION [3104, 3872).
+    let alias_bug: List[
+        native.StateSlot,
+    ] = [
+        native.StateSlot(
+            name: "FIELD_PROBE",
+            offset: native.ASSERTION - native.STATE,
+            size: 4,
+            align: 4,
+            scope: native.X86_64LinuxRw,
+        ),
+        native.StateSlot(
+            name: "CRC_PROBE",
+            offset: native.ASSERTION - native.STATE + 4,
+            size: 4,
+            align: 4,
+            scope: native.X86_64LinuxRw,
+        ),
+        native.StateSlot(
+            name: "ASSERTION",
+            offset: native.ASSERTION - native.STATE,
+            size: native.ASSERTION_BYTES,
+            align: 8,
+            scope: native.SharedRw,
+        ),
+    ]
+    assert(result.is_err(native.check_state_page_layout(alias_bug)))
+
+    // Out-of-bounds, misaligned, zero-sized, and duplicate names must all be rejected.
+    assert(result
+        .is_err(native
+        .check_state_page_layout([
+        native.StateSlot(
+            name: "OOB",
+            offset: native.STATE_PAGE_BYTES - 4,
+            size: 8,
+            align: 4,
+            scope: native.SharedRw,
+        ),
+    ])))
+    assert(result
+        .is_err(native
+        .check_state_page_layout([
+        native.StateSlot(
+            name: "MISALIGN",
+            offset: 3066,
+            size: 4,
+            align: 4,
+            scope: native.X86_64LinuxRw,
+        ),
+    ])))
+    assert(result
+        .is_err(native
+        .check_state_page_layout([
+        native.StateSlot(name: "EMPTY", offset: 0, size: 0, align: 8, scope: native.SharedRw),
+    ])))
+    assert(result
+        .is_err(native
+        .check_state_page_layout([
+        native.StateSlot(name: "DUP", offset: 0, size: 8, align: 8, scope: native.SharedRw),
+        native.StateSlot(name: "DUP", offset: 8, size: 8, align: 8, scope: native.SharedRw),
+    ])))
+    // Non-coexisting scopes (AArch64 sealed page vs x86-64 RW page) may share an offset.
+    assert(result
+        .is_ok(native
+        .check_state_page_layout([
+        native.StateSlot(
+            name: "SHA_PROBE",
+            offset: native.SHA_PROBE - native.STATE,
+            size: 4,
+            align: 4,
+            scope: native.X86_64LinuxRw,
+        ),
+        native.StateSlot(
+            name: "ARM_HWCAP",
+            offset: native.ARM_HWCAP - native.STATE,
+            size: 8,
+            align: 8,
+            scope: native.Aarch64LinuxSealed,
+        ),
+    ])))
+    Ok(())
+}
+
+@test
+fn emitted_x86_probes_use_canonical_disjoint_slots() -> Result[(), ()] {
+    // Compile a real x86-64 Linux program referencing every CPUID-probing runtime routine
+    // and inline SIMD lookup so standalone_target emits and links all of them.
+    let probe_src =
+        #|fn exercise(data: Bytes, idx: Simd[u8, 32]) -> u64 {
+        #|    let a: u64 = int.widen(crc32.update_bytes(0, data))
+        #|    let b = crc64nvme.update(a, data)
+        #|    let mut h1: Inline[u32, 5] = [1, 2, 3, 4, 5]
+        #|    sha1.blocks(mut h1, data)
+        #|    let mut h256: Inline[u32, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        #|    sha256.blocks(mut h256, data, 0, 1)
+        #|    let mut h512: Inline[u64, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        #|    sha512.blocks(mut h512, data, 0, 1)
+        #|    let t: Simd[u8, 16] = simd.from([9u8, 8, 7, 6, 5, 4, 3, 2, 1, 10, 11, 12, 13, 14, 15, 16])
+        #|    let g: u64 = if simd.any(simd.swizzle(t, idx)) { 1 } else { 0 }
+        #|    let copied = clone(data)
+        #|    b ^ g ^ int.widen(h1[0]) ^ int.widen(h256[0]) ^ h512[0] ^ list.len(copied)
+        #|}
+        #|fn main() -> i64 {
+        #|    let v = exercise(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", simd.splat(2u8))
+        #|    int.narrow(v & 1)
+        #|}
+        #|
+    let (m, c) = st_check_source(probe_src)?
+    let mut sx = native.session()
+    if let Error(
+        why,
+    ) = native.standalone_target(mut sx, m, c, ir.empty_list(), member.X86_64Linux) {
+        fail(why)
+    }
+    let Some(xlink) = native.checked_link(sx) else {
+        fail("missing x86 link for probe program")
+    }
+    let expected: List[
+        (String, u64),
+    ] = [
+        ("crc32", native.CRC_PROBE),
+        ("crc64nvme", native.CRC_PROBE),
+        ("sha1_compress", native.SHA_PROBE),
+        ("sha256_blocks", native.SHA_PROBE),
+        ("sha512_blocks", native.AVX2_PROBE),
+        ("move_bytes", native.AVX2_PROBE),
+    ]
+    let mut checked = 0u64
+    for (name, want_addr) in expected {
+        let target_origin = member.Runtime(direct.FIRST_RUNTIME + int.narrow(runtime_index(name)))
+        let mut hit = false
+        for mem in xlink.members {
+            if mem.header.origin == target_origin {
+                sp_assert_probe_member(mem, want_addr, 1)
+                hit = true
+            }
+        }
+        assert(hit)
+        checked += 1
+    }
+    assert(checked == list.len(expected))
+
+    // Also decode x86_field_run directly (used by core p256/rsa verify) and verify FIELD_PROBE.
+    sp_assert_probe_refs(
+        sp_state_page_refs_bytes(native.x86_field_run(false)),
+        native.FIELD_PROBE,
+        1,
+    )
+
+    // Also verify inline SSSE3_PROBE emitted by x86_64.vec_lookup via simd.swizzle.
+    let mut saw_ssse3 = 0u64
+    for mem in xlink.members {
+        match mem.header.origin {
+            member.Function(_) => {
+                let refs = sp_state_page_refs(mem)
+                for addr in refs {
+                    if addr == native.SSSE3_PROBE {
+                        saw_ssse3 += 1
+                    }
+                    assert(
+                        addr < native.ASSERTION
+                            || addr >= native.ASSERTION + native.ASSERTION_BYTES,
+                    )
+                }
+            }
+            _ => {},
+        }
+    }
+    assert(saw_ssse3 >= 3)
+    Ok(())
+}
+
+@test
+fn x86_cpuid_probes_and_isolate_assertions_stay_disjoint() -> Result[(), ()] {
+    // Payload >= 256B drives the x86 PCLMULQDQ folding path in crc32/crc64nvme and
+    // multi-block paths in SHA1/SHA256/SHA512.
+    let mut payload: Bytes = list.with_capacity(256)
+    for i in 0u64 .. 256 {
+        list.push(mut payload, int.truncate((i * 37 + 11) & 0xFF))
+    }
+    let p256_key =
+        b"\x04\x29\x27\xb1\x05\x12\xba\xe3\xed\xdc\xfe\x46\x78\x28\x12\x8b\xad\x29\x03\x26\x99\x19\xf7\x08\x60\x69\xc8\xc4\xdf\x6c\x73\x28\x38\xc7\x78\x79\x64\xea\xac\x00\xe5\x92\x1f\xb1\x49\x8a\x60\xf4\x60\x67\x66\xb3\xd9\x68\x50\x01\x55\x8d\x1a\x97\x4e\x73\x41\x51\x3e"
+    let p256_msg = b"\x33\x39\x34\x39\x34\x30\x31\x32\x31\x35"
+    let p256_sig =
+        b"\xbf\xab\x30\x98\x25\x28\x47\xb3\x28\xfa\xdf\x2f\x89\xb9\x5c\x85\x1a\x7f\x0e\xb3\x90\x76\x33\x78\xf3\x7e\x90\x11\x9d\x5b\xa3\xdd\xbd\xd6\x4e\x23\x4e\x83\x2b\x10\x67\xc2\xd0\x58\xcc\xb4\x4d\x97\x81\x95\xcc\xeb\xb6\x5c\x2a\xaf\x1e\x2d\xa9\xb8\xb4\x98\x7e\x3b"
+    let swizzle_tbl: Simd[
+        u8,
+        16,
+    ] = simd.from([9u8, 8, 7, 6, 5, 4, 3, 2, 1, 10, 11, 12, 13, 14, 15, 16])
+    let swizzle_idx: Simd[u8, 32] = simd.splat(3u8)
+
+    // Baseline before any isolated assertion failures.
+    let c32_0 = crc32.update_bytes(0, payload)
+    let c64_0 = crc64nvme.update(0, payload)
+    assert(p256.verify(p256_key, p256_msg, p256_sig))
+    let s1_0 = sha1.hash(payload)
+    let s256_0 = sha256.hash(payload)
+    let s512_0 = sha512.hash(payload)
+    let sw_0 = simd.swizzle(swizzle_tbl, swizzle_idx)
+
+    // Interleave probe execution with isolated comparison assertion failures (both even
+    // and odd assertion detail lengths) so isolate's ASSERTION save/restore cannot
+    // overwrite FIELD_PROBE/CRC_PROBE or vice versa.
+    for round in 0u64 .. 8 {
+        let lhs = 12345u64 + round
+        let rhs = 67890u64 + round * 17
+        let Ok(Error(causes)) = isolate(
+            scoped fn() {
+                assert(crc32.update_bytes(0, payload) == c32_0)
+                assert(crc64nvme.update(0, payload) == c64_0)
+                assert(p256.verify(p256_key, p256_msg, p256_sig))
+                assert(lhs == rhs)
+            },
+        ) else {
+            fail("expected isolated comparison assertion failure")
+        }
+        let mut saw_fail = false
+        for cause in causes {
+            if let Fail(_) = cause.kind {
+                saw_fail = true
+            }
+        }
+        assert(saw_fail)
+
+        // Probe caches and results must remain completely uncorrupted after isolate.
+        assert(crc32.update_bytes(0, payload) == c32_0)
+        assert(crc64nvme.update(0, payload) == c64_0)
+        assert(p256.verify(p256_key, p256_msg, p256_sig))
+        assert(sha1.hash(payload) == s1_0)
+        assert(sha256.hash(payload) == s256_0)
+        assert(sha512.hash(payload) == s512_0)
+        assert(simd.bitmask(simd.eq(simd.swizzle(swizzle_tbl, swizzle_idx), sw_0)) == 0xffffffff)
+
+        // Large Bytes copy exercises move_bytes AVX2_PROBE path too.
+        let mut big: Bytes = list.with_capacity(1024)
+        for _ in 0u64 .. 4 {
+            list.append(mut big, payload)
+        }
+        let copied = clone(big)
+        assert(list.len(copied) == 1024 && copied[0] == payload[0] && copied[1023] == payload[255])
+    }
+    Ok(())
+}

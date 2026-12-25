@@ -1,6 +1,7 @@
 # Linux LP64 native adapters. No linked objects: `hirsel self-host linux-runtime` encodes
 # these as ordinary members. Each IMPORT must be bound by the verified placer.
 .intel_syntax noprefix
+.equ STATE, 0x3ff000
 .macro IMPORT
     call [rip+0]
 .endm
@@ -387,7 +388,7 @@
 
 .section .text.task_test_start
     # Save initial argc/argv pointer (r12 from shell_start) in writable STATE[0].
-    mov eax, 0x3ff000
+    mov eax, STATE
     mov [rax], r12
     sub rsp, 384
     xor eax, eax
@@ -426,7 +427,7 @@
     ENTER_TASK
     mov r15, [rsi+24]
     mov rsi, [r15]
-    mov eax, 0x3ff000
+    mov eax, STATE
     mov rdi, [rax]
     sub rsp, 16
     mov [rsp], rdx

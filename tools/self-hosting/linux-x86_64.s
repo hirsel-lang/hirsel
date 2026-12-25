@@ -1,6 +1,24 @@
 # Each section is one native member. Internal branches use rel32. No external relocations.
 .intel_syntax noprefix
 
+.equ STATE, 0x3ff000
+.equ EPOCH, 40
+.equ WORKER_CHUNKS, 56
+.equ CAUSE_CHAIN, 2208
+.equ FAIL_TEXT, 2240
+.equ STACK_FLOOR, 2256
+.equ MT_FLAG, 2312
+.equ BOOT_TID, 2320
+.equ PAR_CPUS, 2328
+.equ PAR_HOOK, 2336
+.equ MT_WORKERS, 2344
+.equ WORKER_TIDS, 2368
+.equ WORKER_STATES, 2624
+.equ VDSO_CLOCK, STATE+3096
+.equ ASSERTION, STATE+3104
+.equ ASSERTION_TEXT, ASSERTION+64
+.equ STOP_LATCH, STATE+4048
+
 # Every routine returns with rbx, r12, r13 and r15 as it found them. `keep` saves the ones it
 # changes, before any frame, and each way out restores them.
 .macro keep regs:vararg
@@ -528,8 +546,7 @@
 1:
 .endm
 
-# The last free word before EMPTY_MAP holds the stop latch.
-.equ STOP_LATCH, 0x3fffd0
+# STOP_LATCH sits right after EMPTY_MAP and before MAP_SEED.
 .section .text.process_grant,"ax"
     push rbp
     mov rbp, rsp
@@ -1194,7 +1211,7 @@
     mov rbp, rsp
     sub rsp, 16
     and rsp, -16
-    mov r11d, 0x3ffc18
+    mov r11d, VDSO_CLOCK
     mov rax, [r11]
     test rax, rax
     jnz .Lmono_known
@@ -3240,8 +3257,8 @@
     cause 1, 0x776f6c667265764f, 8    # Overflow
     cause 2, 0x6d6954664f74754f, 9    # OutOfTime
     cause 3, 0x73646e756f42, 6        # Bounds
-    mov eax, 0x3ff000
-    mov rax, [rax+2240]               # native.FAIL_TEXT
+    mov eax, STATE
+    mov rax, [rax+FAIL_TEXT]          # native.FAIL_TEXT
     cmp edx, 4
     jne .Lnot_unwrap
     test rax, rax
@@ -3272,7 +3289,7 @@
     mov [rsp+8], rax
     movabs rax, 0x736122286c696146
     mov edx, 14
-    mov r9d, 0x3ffc60
+    mov r9d, ASSERTION_TEXT
     mov r10, [r9-64]
     jmp .Lcause_word
 .Lother_cause:
@@ -4341,8 +4358,8 @@
     finish
 
 .section .text.parallel_cpus,"ax"
-    mov ecx, 0x3ff000
-    mov rax, [rcx + 2328]
+    mov ecx, STATE
+    mov rax, [rcx + PAR_CPUS]
     cmp rax, 2
     jae .Lcpus_ret
     mov eax, 1
@@ -4356,9 +4373,9 @@
     ja .Linit_zero
     test rsi, rsi
     jz .Linit_zero
-    mov ecx, 0x3ff000
-    mov [rcx + 2328], rdi
-    mov [rcx + 2336], rsi
+    mov ecx, STATE
+    mov [rcx + PAR_CPUS], rdi
+    mov [rcx + PAR_HOOK], rsi
     mov rax, rdi
     finish
 .Linit_zero:
@@ -4368,8 +4385,8 @@
 # work_hook(op, text) hands the operation, text and length to the launcher,
 # which reads a limit of 1 as a note rather than a dispatch.
 .section .text.work_hook,"ax"
-    mov ecx, 0x3ff000
-    mov r9, [rcx + 2336]
+    mov ecx, STATE
+    mov r9, [rcx + PAR_HOOK]
     test r9, r9
     jz .Lwork_done
     push rbx
@@ -4496,12 +4513,12 @@
     finish
 
 .section .text.parallel_dispatch,"ax"
-    mov ecx, 0x3ff000
-    mov r8, [rcx + 2328]
-    mov r9, [rcx + 2336]
+    mov ecx, STATE
+    mov r8, [rcx + PAR_CPUS]
+    mov r9, [rcx + PAR_HOOK]
     test r9, r9
     jz .Ldisp_err_fast
-    mov r10, [rcx + 2312]
+    mov r10, [rcx + MT_FLAG]
     test r10, r10
     jnz .Ldisp_err_fast
     cmp rdx, 2
@@ -4544,19 +4561,19 @@
     ja .Ldisp_mmap_fail
     mov [rbp - 64], rax
     mov rbx, rax
-    mov ecx, 0x3ff000
+    mov ecx, STATE
     xor eax, eax
     mov rax, qword ptr fs:[rax]
-    mov [rcx + 2320], rax
+    mov [rcx + BOOT_TID], rax
     mov rdx, [rbp - 56]
-    mov [rcx + 2344], rdx
+    mov [rcx + MT_WORKERS], rdx
     xor r12, r12
     lea r13, [rbp - 616]
     xor eax, eax
 .Ldisp_init_loop:
     cmp r12, rdx
     jae .Ldisp_init_done
-    mov [rcx + 8*r12 + 2368], rax
+    mov [rcx + 8*r12 + WORKER_TIDS], rax
     mov r8, r12
     shl r8, 12
     add r8, rbx
@@ -4565,8 +4582,8 @@
     and r10, 63
     or r10, 0xc0
     shl r10, 56
-    mov [r8 + 40], r10
-    mov [rcx + 8*r12 + 2624], r8
+    mov [r8 + EPOCH], r10
+    mov [rcx + 8*r12 + WORKER_STATES], r8
     mov r9, r12
     shl r9, 4
     mov [r13 + r9], rax
@@ -4574,21 +4591,21 @@
     add r12, 1
     jmp .Ldisp_init_loop
 .Ldisp_init_done:
-    mov qword ptr [rcx + 2312], 1
+    mov qword ptr [rcx + MT_FLAG], 1
     # The stack floor is the calling thread's. A worker has a stack of its own.
-    mov rax, [rcx + 2256]
+    mov rax, [rcx + STACK_FLOOR]
     mov [rbp - 624], rax
-    mov qword ptr [rcx + 2256], 0
+    mov qword ptr [rcx + STACK_FLOOR], 0
     # So are its open cause list, the flags beside it and the text of its last failure. What a
     # worker allocates is gone once it is joined, so none of it may reach the list or the text.
-    mov rax, [rcx + 2208]
+    mov rax, [rcx + CAUSE_CHAIN]
     mov [rbp - 632], rax
-    mov qword ptr [rcx + 2208], 0
-    mov rax, [rcx + 2216]
+    mov qword ptr [rcx + CAUSE_CHAIN], 0
+    mov rax, [rcx + CAUSE_CHAIN + 8]
     mov [rbp - 648], rax
-    mov rax, [rcx + 2240]
+    mov rax, [rcx + FAIL_TEXT]
     mov [rbp - 640], rax
-    mov qword ptr [rcx + 2240], 0
+    mov qword ptr [rcx + FAIL_TEXT], 0
     mov rdi, rdx
     shl rdi, 15
     add rdi, 352
@@ -4599,30 +4616,30 @@
     mov rax, r14
     call rax
     movzx r15d, al
-    mov ecx, 0x3ff000
+    mov ecx, STATE
     mov rax, [rbp - 624]
-    mov [rcx + 2256], rax
+    mov [rcx + STACK_FLOOR], rax
     mov rax, [rbp - 632]
-    mov [rcx + 2208], rax
+    mov [rcx + CAUSE_CHAIN], rax
     mov rax, [rbp - 648]
-    mov [rcx + 2216], rax
+    mov [rcx + CAUSE_CHAIN + 8], rax
     mov rax, [rbp - 640]
-    mov [rcx + 2240], rax
-    mov qword ptr [rcx + 2312], 0
-    mov qword ptr [rcx + 2344], 0
+    mov [rcx + FAIL_TEXT], rax
+    mov qword ptr [rcx + MT_FLAG], 0
+    mov qword ptr [rcx + MT_WORKERS], 0
     mov r14, [rbp - 56]
     xor r12, r12
     xor eax, eax
 .Ldisp_clean_loop:
     cmp r12, r14
     jae .Ldisp_clean_done
-    mov ecx, 0x3ff000
-    mov [rcx + 8*r12 + 2368], rax
-    mov [rcx + 8*r12 + 2624], rax
+    mov ecx, STATE
+    mov [rcx + 8*r12 + WORKER_TIDS], rax
+    mov [rcx + 8*r12 + WORKER_STATES], rax
     mov r8, r12
     shl r8, 12
     add r8, rbx
-    mov r13, [r8 + 56]
+    mov r13, [r8 + WORKER_CHUNKS]
 .Ldisp_chunk_loop:
     test r13, r13
     jz .Ldisp_chunk_done
@@ -4643,8 +4660,8 @@
     syscall
     test r15, r15
     jnz .Ldisp_unmap_results
-    mov ecx, 0x3ff000
-    mov r8, [rcx + 40]
+    mov ecx, STATE
+    mov r8, [rcx + EPOCH]
     mov r9, [rbp - 48]
     mov r9, [r9]
     lea r13, [rbp - 616]
@@ -4839,8 +4856,8 @@
     mov [rbp - 72], rsi
     xor eax, eax
     mov rax, qword ptr fs:[rax]
-    mov ecx, 0x3ff000
-    mov [rcx + 8*r12 + 2368], rax
+    mov ecx, STATE
+    mov [rcx + 8*r12 + WORKER_TIDS], rax
     lea rdi, [rbp - 56]
     mov rsi, r12
     call .+5
@@ -4923,9 +4940,9 @@
     syscall
 .Lbridge_unreg:
     mov r12, [rbp - 64]
-    mov ecx, 0x3ff000
+    mov ecx, STATE
     xor eax, eax
-    mov [rcx + 8*r12 + 2368], rax
+    mov [rcx + 8*r12 + WORKER_TIDS], rax
     mov rax, rbx
     mov r12, [rbp - 32]
     mov r13, [rbp - 40]

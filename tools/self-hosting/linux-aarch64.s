@@ -3,6 +3,14 @@
 // the next 64 KiB boundary even on kernels with smaller pages.
 .arch armv8-a+crypto
 .equ STATE, 0x400000
+.equ ARM_HWCAP_FROM_BASE, 1016
+.equ CAUSE_REQ, 2224
+.equ FAIL_TEXT, 2240
+.equ ROOT_LIMIT, 2248
+.equ STACK_FLOOR, 2256
+.equ OBSERVE, 2304
+.equ ASSERTION, 3104
+.equ ASSERTION_TEXT, ASSERTION+64
 
 // Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
 // bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
@@ -86,8 +94,8 @@
     cbz x10, .Lhwdone\@
     cmp x10, #16                    // AT_HWCAP
     b.ne .Lhwaux\@
-    mov x10, #0x400000
-    sub x10, x10, #1016             // native.ARM_HWCAP
+    mov x10, #STATE
+    sub x10, x10, #ARM_HWCAP_FROM_BASE // native.ARM_HWCAP
     str x11, [x10]
 .Lhwdone\@:
 .endm
@@ -243,7 +251,7 @@
     str x9, [x10, #24]
     mvn x11, x9
     add x11, x11, #288
-    str x11, [x10, #2248]
+    str x11, [x10, #ROOT_LIMIT]
 1:
     // Only standalone program entry owns the process environment.
     tbz x20, #2, .Lready
@@ -263,7 +271,7 @@
     cbnz w14, .Lcompare
     mov x15, #STATE
     adr x10, .Lstart
-    str x10, [x15, #2304]
+    str x10, [x15, #OBSERVE]
 .Lready:
     mov x0, #0
     mov x1, #STACK_MAPPED
@@ -288,8 +296,8 @@
     sub x9, x9, #STACK_ALLOWANCE
     sub x10, x9, #STACK_MARGIN
     mov x11, #STATE
-    str x9, [x11, #2256]            // native.STACK_FLOOR
-    str x10, [x11, #2264]
+    str x9, [x11, #STACK_FLOOR]     // native.STACK_FLOOR
+    str x10, [x11, #(STACK_FLOOR + 8)]
     mov x0, x25
     mov x28, #-1
     .inst 0x94000000
@@ -327,20 +335,20 @@
     mov x12, #STATE
     cmp x10, #5
     b.ne 2f
-    ldr x13, [x12, #2240]           // native.FAIL_TEXT
+    ldr x13, [x12, #FAIL_TEXT]      // native.FAIL_TEXT
     cbz x13, .Lcause
     ldp x1, x2, [x13]
     b .Lreport
 2:  cmp x10, #4
     b.ne 3f
-    ldr x13, [x12, #2240]
+    ldr x13, [x12, #FAIL_TEXT]
     cbz x13, .Lcause
     ldp x11, x12, [x13]
     b .Lcause
 3:  cmp x10, #6
     b.ne .Lcause
-    add x11, x12, #3168             // native.ASSERTION + 64
-    ldr x12, [x12, #3104]
+    add x11, x12, #ASSERTION_TEXT   // native.ASSERTION + 64
+    ldr x12, [x12, #ASSERTION]
 .Lcause:
     adr x1, .Lcauses
 1:  ldrb w2, [x1], #1
@@ -455,7 +463,7 @@
 // x11 survives, because free_list keeps its header there across a release.
 .macro observe retire, kept=0
     mov x15, #STATE
-    ldr x15, [x15, #2304]
+    ldr x15, [x15, #OBSERVE]
     cbz x15, .Lskip\@
     sub sp, sp, #64
     // The body of a member under keep returns into the member, so its caller is in the frame.
@@ -523,8 +531,8 @@
     b.cc .Lretry\@
     ldr x10, [x9, #24]
     mvn x10, x10
-    str x7, [x9, #2224]
-    str x10, [x9, #2232]
+    str x7, [x9, #CAUSE_REQ]
+    str x10, [x9, #(CAUSE_REQ + 8)]
     b \denied
 .Lretry\@:
     cmp x6, #64, lsl #12
@@ -745,7 +753,7 @@
     ldp x7, x8, [x8]
     b .Louter\@
 .Lcharge\@:
-    ldr x8, [x19, #2248]
+    ldr x8, [x19, #ROOT_LIMIT]
     cbz x8, .Lcompare\@
     add x7, x7, x8
     add x7, x7, #1
@@ -1016,8 +1024,8 @@
     mov x9, #STATE
     ldr x10, [x9, #24]
     mvn x10, x10
-    str x5, [x9, #2224]
-    str x10, [x9, #2232]
+    str x5, [x9, #CAUSE_REQ]
+    str x10, [x9, #(CAUSE_REQ + 8)]
 .endm
 
 .section .text.list_reserve,"ax"
@@ -4621,7 +4629,7 @@
 3:  cbz x2, 4f
     ldp x1, x2, [x2]
     b 3b
-4:  ldr x2, [x9, #2248]
+4:  ldr x2, [x9, #ROOT_LIMIT]
     stp x1, x2, [x10, #POINT_COUNTER]
     ldp x1, x2, [x9]
     sub x1, x2, x1

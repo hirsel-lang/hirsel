@@ -3,8 +3,16 @@
 .equ LIMIT, STATE+24
 .equ BOUND, STATE+32
 .equ EPOCH, STATE+40
+.equ WORKER_CHUNKS, 56
 .equ FREE, STATE+64
 .equ CAUSE_REQ, STATE+2224
+.equ ROOT_LIMIT, 2248
+.equ MT_FLAG, 2312
+.equ BOOT_TID, 2320
+.equ MT_WORKERS, 2344
+.equ WORKER_TIDS, 2368
+.equ WORKER_STATES, 2624
+.equ ENTRY_STACK, 3088
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
 # Payloads through 2048 bytes have a class per 16 bytes, larger ones eight per doubling.
@@ -109,26 +117,26 @@
 # Clobbers only \dst, \t1, \t2, \t3.
 .macro load_state dst, t1, t2, t3
     mov \dst, STATE
-    mov \t1, [\dst + 2312]
+    mov \t1, [\dst + MT_FLAG]
     test \t1, \t1
     je .Lstate_ok\@
     xor \t1, \t1
     mov \t1, qword ptr fs:[\t1]
-    cmp [\dst + 2320], \t1
+    cmp [\dst + BOOT_TID], \t1
     je .Lstate_ok\@
-    mov \t2, [\dst + 2344]
+    mov \t2, [\dst + MT_WORKERS]
     xor \t3, \t3
 .Lstate_scan\@:
     cmp \t3, \t2
     jae .Lstate_miss\@
-    cmp [\dst + 8*\t3 + 2368], \t1
+    cmp [\dst + 8*\t3 + WORKER_TIDS], \t1
     je .Lstate_hit\@
     add \t3, 1
     jmp .Lstate_scan\@
 .Lstate_miss\@:
     ud2
 .Lstate_hit\@:
-    mov \dst, [\dst + 8*\t3 + 2624]
+    mov \dst, [\dst + 8*\t3 + WORKER_STATES]
 .Lstate_ok\@:
 .endm
 
@@ -166,15 +174,15 @@
     jnc .Ladmitted\@
     mov r11, [rdi + 24]
     not r11
-    mov [rdi + 2224], \charge
-    mov [rdi + 2232], r11
+    mov [rdi + CAUSE_REQ - STATE], \charge
+    mov [rdi + CAUSE_REQ - STATE + 8], r11
     jmp \denied
 .Lalloc_ovf\@:
     load_state rdi, rdx, rcx, rax
     mov r11, [rdi + 24]
     not r11
-    mov qword ptr [rdi + 2224], -1
-    mov [rdi + 2232], r11
+    mov qword ptr [rdi + CAUSE_REQ - STATE], -1
+    mov [rdi + CAUSE_REQ - STATE + 8], r11
     jmp \denied
 .Ladmitted\@:
     cmp rsi, LARGE_LIMIT
@@ -300,10 +308,10 @@
     mov edx, STATE
     cmp rdi, rdx
     je .Lmmap_main\@
-    mov r8, [rdi + 56]
+    mov r8, [rdi + WORKER_CHUNKS]
     mov [rax], r8
     mov [rax + 8], rsi
-    mov [rdi + 56], rax
+    mov [rdi + WORKER_CHUNKS], rax
     add rsi, rax
     add rax, 16
     mov [rdi], rax
@@ -452,7 +460,7 @@
     mov rdx, [rdx + 8]
     jmp .Louter\@
 .Lcharge\@:
-    mov rdx, [r12 + 2248]
+    mov rdx, [r12 + ROOT_LIMIT]
     test rdx, rdx
     je .Lcompare\@
     lea rcx, [rcx + rdx + 1]
@@ -548,7 +556,7 @@
     sub rdi, 16
     mov rax, [rdi]
     mov r11d, STATE
-    mov rdx, [r11 + 2312]
+    mov rdx, [r11 + MT_FLAG]
     test rdx, rdx
     je .Lrel_own\@
     mov rcx, rax
@@ -791,7 +799,7 @@
 .section .text.list_reserve,"ax"
     # With room for them, the items go in place and no register is saved.
     mov eax, STATE
-    mov rax, [rax + 2312]
+    mov rax, [rax + MT_FLAG]
     test rax, rax
     jne .Lres_mt
 .Lres_go:
@@ -901,8 +909,8 @@
     load_state rdi, rdx, rcx, rsi
     mov r11, [rdi + 24]
     not r11
-    mov [rdi + 2224], rax
-    mov [rdi + 2232], r11
+    mov [rdi + CAUSE_REQ - STATE], rax
+    mov [rdi + CAUSE_REQ - STATE + 8], r11
     jmp .Ldenied
 .Lgrown:
     finish .Ldenied, rbx, r12, r13, r15
@@ -940,7 +948,7 @@
     mov r11d, STATE
     lea rdi, [r9 - 16]
     mov rcx, [r11 + OBSERVE - STATE]
-    or rcx, [r11 + 2312]
+    or rcx, [r11 + MT_FLAG]
     or rcx, [rdi + 8]
     jne .Lheader_slow
     movzx eax, byte ptr [rdi]
@@ -1134,7 +1142,7 @@
 .section .text.points_open,"ax"
     push rdi
     mov eax, STATE
-    mov rsi, [rax + 3088]
+    mov rsi, [rax + ENTRY_STACK]
 .Lpoints_args:
     mov rax, [rsi]
     add rsi, 8
@@ -1284,12 +1292,12 @@
     mov rcx, [rsi + POINTS]
     test rcx, rcx
     je .Lpoints_off\@
-    mov rax, [rsi + 2312]
+    mov rax, [rsi + MT_FLAG]
     test rax, rax
     je .Lpoints_boot\@
     xor eax, eax
     mov rax, qword ptr fs:[rax]
-    cmp [rsi + 2320], rax
+    cmp [rsi + BOOT_TID], rax
     je .Lpoints_boot\@
     mov eax, 1
     mov [rcx + POINT_SKIPPED], rax
@@ -1348,17 +1356,17 @@
     jmp .Lpoint_bound
 .Lpoint_root:
     mov [rcx + POINT_COUNTER], rax
-    mov rax, [rsi + 2248]
+    mov rax, [rsi + ROOT_LIMIT]
     mov [rcx + POINT_LIMIT], rax
     mov rax, [rsi + 8]
     sub rax, [rsi]
     mov [rcx + POINT_REST], rax
     mov rax, [rsi + CACHE + 8]
     mov [rcx + POINT_KEPT], rax
-    mov rax, [rsi + 2312]
+    mov rax, [rsi + MT_FLAG]
     test rax, rax
     je .Lpoint_alone
-    mov rax, [rsi + 2344]
+    mov rax, [rsi + MT_WORKERS]
 .Lpoint_alone:
     mov [rcx + POINT_OTHERS], rax
     xor r8d, r8d
