@@ -170,8 +170,8 @@ pkg fn reuse_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     if let Some(f_cur) = view known.flow {
         let fused = match view owned {
-            Some(w) => fuse_comparisons(w, f_cur),
-            None => fuse_comparisons(b, f_cur),
+            Some(w) => fuse_comparisons(w, f_cur, mut s),
+            None => fuse_comparisons(b, f_cur, mut s),
         }
         if let Some(take fw) = take fused {
             let mut clean = match without_unreached(fw, mut known) {
@@ -2555,6 +2555,22 @@ type FuseSite: plain =
         shared: ir.EdgeId,
     )
     | FuseValue(p: u64, mid: u64, x: ir.ValueId, plan: FusedPlan, shared: ir.EdgeId, slot: u64)
+    | FuseRange(
+        p: u64,
+        mid: u64,
+        at: ir.ValueId,
+        n: ir.ValueId,
+        count: u64,
+        op: ir.CompareOp,
+        fine: ir.EdgeId,
+        bad: ir.EdgeId,
+    )
+
+type FuseRangeFacts {
+    facts: Facts,
+    idom: List[u64],
+    to: List[u64]
+}
 
 fn fuse_width_mask(ty: ir.Int) -> u64 {
     match ty {
@@ -2976,10 +2992,194 @@ fn fuse_plan_negated(plan: FusedPlan) -> bool {
     }
 }
 
-// Fuses two-branch range checks (`lo <= x && x <= hi` -> wrapping `u64(x - lo) <= u64(hi - lo)`)
-// and 1-bit-diff / contiguous equality disjunctions (`x == c || x == d`) across pure single-pred
+fn fuse_range_pure_block(b: ir.Body, mid: u64) -> bool {
+    let blk = b.blocks[mid]
+    if blk.params.len != 0 || blk.insts.len > 6 {
+        return false
+    }
+    for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+        match b.insts[k] {
+            ir.Const(..) | ir.Compare(..) => {}
+            ir.Binary(
+                op: ir.BitAnd | ir.BitOr | ir.BitXor | ir.Add | ir.Sub | ir.Mul,
+                fail: None,
+                ..,
+            ) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn fuse_collect_range_facts(b: ir.Body, f: PrFlow, mut s: Sums) -> FuseRangeFacts {
+    let nv: u64 = int.widen(b.values)
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, nv)
+    for i in 0u64 .. list.len(b.insts) {
+        if let ir.Const(result: r, bits: bits) = b.insts[i] {
+            let v = ir.value_name(r)
+            s.root[v] = PR_NONE
+            s.offset[v] = bits
+        }
+    }
+    let idom = split_idoms(f, list.len(b.blocks))
+    let mut facts = no_facts(b)
+    let mut none: Option[Asker] = None
+    for t in f.order {
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            learn(b, s, to, mut facts, i, mut none)
+            reuse_check_sub(b, f, idom, s, to, mut facts, i, t)
+        }
+    }
+    FuseRangeFacts(facts: take facts, idom: take idom, to: take to)
+}
+
+// Matches a two-guard `range_within` diamond (`count <= n && at <= n - count`) and proves
+// `at <= u64::MAX - count` at block `p` so it can collapse into a single nonwrapping
+// `at + count <= n` check preserving the shared failure edge.
+fn fuse_match_range_arm(
+    b: ir.Body,
+    f: PrFlow,
+    mut s: Sums,
+    def_inst: List[u64],
+    const_val: List[Option[u64]],
+    consumed: List[bool],
+    mut rf: Option[FuseRangeFacts],
+    p: u64,
+    cmp1: FuseCmp,
+    p_to_b_yes: bool,
+    e_to_b: ir.EdgeId,
+    e_bad: ir.EdgeId,
+) -> Option[FuseSite] {
+    if cmp1.ty != ir.U64 {
+        return None
+    }
+    let op1 = if p_to_b_yes {
+        cmp1.op
+    } else {
+        ir.opposite(cmp1.op)
+    }
+    let count = match op1 {
+        ir.Ge if cmp1.c >= 1 => cmp1.c,
+        ir.Gt if cmp1.c < 18446744073709551615 => cmp1.c + 1,
+        _ => return None,
+    }
+    let edge_to_b = b.edges[int.widen(e_to_b.id)]
+    if edge_to_b.args.len != 0 {
+        return None
+    }
+    let mid: u64 = int.widen(edge_to_b.target.id)
+    if mid == 0
+        || mid == p
+        || f.exc[mid]
+        || consumed[mid]
+        || list.len(f.preds[mid]) != 1
+        || int.widen(b.edges[int.widen(e_bad.id)].target.id) == mid
+        || !fuse_range_pure_block(b, mid) {
+        return None
+    }
+    let ir.Branch(condition: cond2, yes: e_m_yes, no: e_m_no) = b.blocks[mid].term else {
+        return None
+    }
+    let match_no = fuse_same_edge(b, e_bad, e_m_no)
+    let match_yes = fuse_same_edge(b, e_bad, e_m_yes)
+    let (m_to_fine_yes, e_fine) = if match_no && !match_yes {
+        (true, e_m_yes)
+    } else if match_yes && !match_no {
+        (false, e_m_no)
+    } else {
+        return None
+    }
+    if int.widen(b.edges[int.widen(e_fine.id)].target.id) == mid {
+        return None
+    }
+    let idx2 = def_inst[ir.value_name(cond2)]
+    if idx2 == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op2_raw, ty: ir.U64, left: l2, right: r2, ..) = b.insts[idx2] else {
+        return None
+    }
+    let op2 = if m_to_fine_yes {
+        op2_raw
+    } else {
+        ir.opposite(op2_raw)
+    }
+    let (cmp_op, at, limit) = match op2 {
+        ir.Le => (ir.Le, l2, r2),
+        ir.Ge => (ir.Le, r2, l2),
+        ir.Lt => (ir.Lt, l2, r2),
+        ir.Gt => (ir.Lt, r2, l2),
+        _ => return None,
+    }
+    let sub_idx = def_inst[ir.value_name(limit)]
+    if sub_idx == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: sub_ty,
+        left: sub_l,
+        right: sub_r,
+        fail: None,
+        ..,
+    ) = b.insts[sub_idx] else {
+        return None
+    }
+    if (sub_ty != ir.I64 && sub_ty != ir.U64)
+        || sub_l != cmp1.x
+        || const_val[ir.value_name(sub_r)] != Some(count) {
+        return None
+    }
+    let max_at = 18446744073709551615u64 - count
+    let at_name = ir.value_name(at)
+    let ok = match const_val[at_name] {
+        Some(a) => a <= max_at,
+        None => {
+            let mid_start: u64 = int.widen(b.blocks[mid].insts.start)
+            let mid_end = ir.end(b.blocks[mid].insts)
+            let at_def = def_inst[at_name]
+            if at_def != PR_NONE && at_def >= mid_start && at_def < mid_end {
+                false
+            } else {
+                if option.is_none(view rf) {
+                    rf = Some(fuse_collect_range_facts(b, f, mut s))
+                }
+                match view rf {
+                    Some(info) => {
+                        let at_idx = info.facts.at[at_name]
+                        if at_idx != PR_NONE && at_idx >= mid_start && at_idx < mid_end {
+                            false
+                        } else {
+                            most(b, f, info.idom, s, info.to, info.facts, at_name, p) <= max_at
+                        }
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
+    if !ok {
+        return None
+    }
+    Some(FuseRange(
+        p: p,
+        mid: mid,
+        at: at,
+        n: cmp1.x,
+        count: count,
+        op: cmp_op,
+        fine: e_fine,
+        bad: e_bad,
+    ))
+}
+
+// Fuses two-branch range checks (`lo <= x && x <= hi` -> wrapping `u64(x - lo) <= u64(hi - lo)`),
+// 1-bit-diff / contiguous equality disjunctions (`x == c || x == d`), and proven nonwrapping
+// `range_within` double guards (`c <= n && at <= n - c` -> `at + c <= n`) across pure single-pred
 // blocks without speculating memory reads, traps, or differentiated block parameters.
-fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
+fn fuse_comparisons(b: ir.Body, f: PrFlow, mut s: Sums) -> Option[ir.Body] {
     let nv: u64 = int.widen(b.values)
     let mut def_inst: List[u64] = ir.empty_list()
     ir.fill(mut def_inst, nv, PR_NONE)
@@ -2992,7 +3192,7 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
                 def_inst[v] = i
                 const_val[v] = Some(bits)
             }
-            ir.Compare(result: r, ..) => {
+            ir.Compare(result: r, ..) | ir.Binary(op: ir.Sub, fail: None, result: r, ..) => {
                 def_inst[ir.value_name(r)] = i
             }
             _ => {}
@@ -3001,6 +3201,7 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     let mut consumed: List[bool] = ir.empty_list()
     ir.fill(mut consumed, list.len(b.blocks), false)
     let mut found: List[FuseSite] = ir.empty_list()
+    let mut rf: Option[FuseRangeFacts] = None
     for p in f.order {
         if consumed[p] {
             continue
@@ -3011,7 +3212,7 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         let Some(cmp1) = fuse_extract_cmp(b, def_inst, const_val, cond1) else {
             continue
         }
-        let site = match fuse_match_arm(
+        let mut site = match fuse_match_arm(
             b,
             f,
             def_inst,
@@ -3037,12 +3238,44 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
                 e_p_yes,
             ),
         }
-        if let Some(s) = site {
-            let mid = match s {
-                FuseBranch(mid: m, ..) | FuseValue(mid: m, ..) => m,
+        if option.is_none(site) {
+            site = match fuse_match_range_arm(
+                b,
+                f,
+                mut s,
+                def_inst,
+                const_val,
+                consumed,
+                mut rf,
+                p,
+                cmp1,
+                true,
+                e_p_yes,
+                e_p_no,
+            ) {
+                Some(r) => Some(r),
+                None => fuse_match_range_arm(
+                    b,
+                    f,
+                    mut s,
+                    def_inst,
+                    const_val,
+                    consumed,
+                    mut rf,
+                    p,
+                    cmp1,
+                    false,
+                    e_p_no,
+                    e_p_yes,
+                ),
+            }
+        }
+        if let Some(matched) = site {
+            let mid = match matched {
+                FuseBranch(mid: m, ..) | FuseValue(mid: m, ..) | FuseRange(mid: m, ..) => m,
             }
             consumed[mid] = true
-            ir.push(mut found, s)
+            ir.push(mut found, matched)
         }
     }
     if list.is_empty(found) {
@@ -3051,10 +3284,10 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     let mut w = ir.dup(b)
     let has_origins = !list.is_empty(w.origins)
     for site in found {
-        let (p, mid, x) = match site {
-            FuseBranch(p: p, mid: mid, x: x, ..) | FuseValue(p: p, mid: mid, x: x, ..) => {
-                (p, mid, x)
-            }
+        let (p, mid) = match site {
+            FuseBranch(p: p, mid: mid, ..)
+                | FuseValue(p: p, mid: mid, ..)
+                | FuseRange(p: p, mid: mid, ..) => (p, mid),
         }
         let start = list.len(w.insts)
         let mut origin = ir.origin(0, false, 0)
@@ -3076,7 +3309,7 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
                 w.blocks[p].insts = pk_range(start, list.len(w.insts))
                 w.blocks[p].term = ir.Jump(shared)
             }
-            FuseBranch(plan: plan, other: other, shared: shared, ..) => {
+            FuseBranch(x: x, plan: plan, other: other, shared: shared, ..) => {
                 if fuse_plan_negated(plan) {
                     let cond = fuse_emit_val(mut w, x, fuse_negate(plan), origin, has_origins)
                     w.blocks[p].insts = pk_range(start, list.len(w.insts))
@@ -3087,7 +3320,7 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
                     w.blocks[p].term = ir.Branch(condition: cond, yes: other, no: shared)
                 }
             }
-            FuseValue(plan: plan, shared: shared, slot: slot, ..) => {
+            FuseValue(x: x, plan: plan, shared: shared, slot: slot, ..) => {
                 let cond = fuse_emit_val(mut w, x, plan, origin, has_origins)
                 w.blocks[p].insts = pk_range(start, list.len(w.insts))
                 let r_shared = b.edges[int.widen(shared.id)]
@@ -3101,6 +3334,66 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
                 }
                 let e = fresh_edge(mut w, int.widen(r_shared.target.id), args)
                 w.blocks[p].term = ir.Jump(e)
+            }
+            FuseRange(at: at, n: n, count: count, op: op, fine: fine, bad: bad, ..) => {
+                let cond = match const_val[ir.value_name(at)] {
+                    Some(a) => {
+                        let c_end = fuse_fresh_val(mut w)
+                        let r = fuse_fresh_val(mut w)
+                        fuse_push_inst(
+                            mut w,
+                            ir.Const(result: c_end, bits: a + count),
+                            origin,
+                            has_origins,
+                        )
+                        fuse_push_inst(
+                            mut w,
+                            ir.Compare(
+                                op: mirrored(op),
+                                ty: ir.U64,
+                                result: r,
+                                left: n,
+                                right: c_end,
+                            ),
+                            origin,
+                            has_origins,
+                        )
+                        r
+                    }
+                    None => {
+                        let c_val = fuse_fresh_val(mut w)
+                        let end = fuse_fresh_val(mut w)
+                        let r = fuse_fresh_val(mut w)
+                        fuse_push_inst(
+                            mut w,
+                            ir.Const(result: c_val, bits: count),
+                            origin,
+                            has_origins,
+                        )
+                        fuse_push_inst(
+                            mut w,
+                            ir.Binary(
+                                op: ir.Add,
+                                ty: ir.I64,
+                                result: end,
+                                left: at,
+                                right: c_val,
+                                fail: None,
+                            ),
+                            origin,
+                            has_origins,
+                        )
+                        fuse_push_inst(
+                            mut w,
+                            ir.Compare(op: op, ty: ir.U64, result: r, left: end, right: n),
+                            origin,
+                            has_origins,
+                        )
+                        r
+                    }
+                }
+                w.blocks[p].insts = pk_range(start, list.len(w.insts))
+                w.blocks[p].term = ir.Branch(condition: cond, yes: fine, no: bad)
             }
         }
     }

@@ -2753,3 +2753,144 @@ fn interval_known_bits_and_identities_decide_guards_and_fold_zeros() {
     )
     assert(ran.result == Some([1]) && ran.leaked == 0)
 }
+
+@test
+fn combine_nonwrapping_range_within_guards_and_wrap_safety() {
+    let src =
+        #|fn widened_u16_sub1(raw: Bytes, off: Bytes) -> u64 noalloc {
+        #|    let slot: u16 = list.word_le(off, 0)
+        #|    let at: u64 = int.widen(slot)
+        #|    list.word_le(raw, at - 1)
+        #|}
+        #|fn masked_prefix_word(raw: Bytes, fields: u64) -> u64 noalloc {
+        #|    let p = (fields >> 32) & 65535
+        #|    list.word_be(raw, 24 + p - 8)
+        #|}
+        #|fn const_offset_word(raw: Bytes) -> u64 noalloc {
+        #|    list.word_le(raw, 16)
+        #|}
+        #|fn unbounded_u64_word(raw: Bytes, at: u64) -> u64 noalloc {
+        #|    list.word_le(raw, at)
+        #|}
+        #|fn near_max_unproven(raw: Bytes, at: u64) -> u64 noalloc {
+        #|    if at > int.U64_MAX - 7 { return 0 }
+        #|    list.word_le(raw, at)
+        #|}
+        #|fn near_max_proven(raw: Bytes, at: u64) -> u64 noalloc {
+        #|    if at > int.U64_MAX - 8 { return 0 }
+        #|    list.word_le(raw, at)
+        #|}
+        #|
+    let raw = cost_bodies(src)
+    let done = led_loops(raw)
+    // widened_u16_sub1: 1 branch for off[0..2] + 1 combined branch for raw[at-1..at+7] = 2.
+    assert(
+        count_ir_branches(done[0])
+            == 2, "widened_u16_sub1 should combine raw range_within: \(count_ir_branches(done[0]))",
+    )
+    // masked_prefix_word: single combined branch for raw[p+16..p+24].
+    assert(
+        count_ir_branches(done[1])
+            == 1, "masked_prefix_word should have 1 branch: \(count_ir_branches(done[1]))",
+    )
+    // const_offset_word: single branch comparing len against 24.
+    assert(
+        count_ir_branches(done[2])
+            == 1, "const_offset_word should have 1 branch: \(count_ir_branches(done[2]))",
+    )
+    // unbounded_u64_word: offset can wrap `at + 8`, MUST keep both guards.
+    assert(
+        count_ir_branches(done[3])
+            == 2, "unbounded_u64_word must keep 2 branches: \(count_ir_branches(done[3]))",
+    )
+    // near_max_unproven: at <= U64_MAX - 7 can still wrap `at + 8`, MUST keep 1 + 2 = 3 branches.
+    assert(
+        count_ir_branches(done[4])
+            == 3, "near_max_unproven must keep 2 word guards: \(count_ir_branches(done[4]))",
+    )
+    // near_max_proven: at <= U64_MAX - 8 cannot wrap `at + 8`, combines to 1 + 1 = 2 branches.
+    assert(
+        count_ir_branches(done[5])
+            == 2, "near_max_proven should combine word guard: \(count_ir_branches(done[5]))",
+    )
+    for b in done {
+        let plan = plan_of(b)
+        assert(direct_check.plan(b, plan) == Ok(()))
+        let _ = arm_plan_of(b)
+    }
+
+    // Exercise exact runtime behavior across valid boundaries, short buffers, underflow, and wrap.
+    let runtime_src =
+        #|fn widened_u16_sub1(raw: Bytes, off: Bytes) -> u64 noalloc {
+        #|    let slot: u16 = list.word_le(off, 0)
+        #|    let at: u64 = int.widen(slot)
+        #|    list.word_le(raw, at - 1)
+        #|}
+        #|fn masked_prefix_word(raw: Bytes, fields: u64) -> u64 noalloc {
+        #|    let p = (fields >> 32) & 65535
+        #|    list.word_be(raw, 24 + p - 8)
+        #|}
+        #|fn unbounded_u64_word(raw: Bytes, at: u64) -> u64 noalloc {
+        #|    list.word_le(raw, at)
+        #|}
+        #|fn near_max_unproven(raw: Bytes, at: u64) -> u64 noalloc {
+        #|    if at > int.U64_MAX - 7 { return 99 }
+        #|    list.word_le(raw, at)
+        #|}
+        #|fn make_buf(n: u64) -> Bytes {
+        #|    let mut b: Bytes = list.new()
+        #|    for i in 0 .. n {
+        #|        list.push(mut b, int.truncate(i + 1))
+        #|    }
+        #|    b
+        #|}
+        #|fn make_u16(v: u64) -> Bytes {
+        #|    [int.truncate(v & 255), int.truncate((v >> 8) & 255)]
+        #|}
+        #|fn entry(case: u64) -> u64 {
+        #|    // 0: last valid word (len=10, offset=3 -> at-1=2, 2+8==10)
+        #|    if case == 0 { return widened_u16_sub1(make_buf(10), make_u16(3)) }
+        #|    // 1: 1-byte overrun (len=10, offset=4 -> at-1=3, 3+8==11 > 10) -> Bounds
+        #|    if case == 1 { return widened_u16_sub1(make_buf(10), make_u16(4)) }
+        #|    // 2: empty buffer (len=0, offset=1 -> at-1=0, 0+8==8 > 0) -> Bounds
+        #|    if case == 2 { return widened_u16_sub1(make_buf(0), make_u16(1)) }
+        #|    // 3: short buffer (len=7, offset=1 -> at-1=0, 0+8==8 > 7) -> Bounds
+        #|    if case == 3 { return widened_u16_sub1(make_buf(7), make_u16(1)) }
+        #|    // 4: prior checked subtraction underflow (offset=0 -> 0-1) -> Overflow
+        #|    if case == 4 { return widened_u16_sub1(make_buf(16), make_u16(0)) }
+        #|    // 5: masked_prefix_word last valid (p=0 -> offset 16, len=24)
+        #|    if case == 5 { return masked_prefix_word(make_buf(24), 0) }
+        #|    // 6: masked_prefix_word 1-byte overrun (p=0 -> offset 16, len=23) -> Bounds
+        #|    if case == 6 { return masked_prefix_word(make_buf(23), 0) }
+        #|    // 7: offset near u64::MAX (U64_MAX - 2, +8 wraps to 5 <= 16) -> MUST raise Bounds
+        #|    if case == 7 { return unbounded_u64_word(make_buf(16), int.U64_MAX - 2) }
+        #|    // 8: offset == U64_MAX - 7 (+8 wraps to 0 <= 16) -> MUST raise Bounds
+        #|    if case == 8 { return unbounded_u64_word(make_buf(16), int.U64_MAX - 7) }
+        #|    // 9: near_max_unproven at U64_MAX - 7 (+8 wraps to 0 <= 16) -> MUST raise Bounds
+        #|    if case == 9 { return near_max_unproven(make_buf(16), int.U64_MAX - 7) }
+        #|    // 10: offset == U64_MAX -> MUST raise Bounds
+        #|    unbounded_u64_word(make_buf(16), int.U64_MAX)
+        #|}
+        #|
+    let (m, _, r_bodies) = wf_lower(runtime_src)
+    let opt = led_loops(r_bodies)
+    let entry_id = wf_fn_index(m, "entry")
+    let bounds_code: u64 = int.widen(direct.cause_code(ir.Bounds))
+    // Last valid word (bytes 3..10 LE): 0x0a09080706050403
+    let mut vm0 = rn_vm()
+    assert(rn_body(mut vm0, opt, entry_id, [0]) == Some([0x0a09080706050403u64]))
+    // Masked prefix last valid (bytes 17..24 BE): 0x1112131415161718
+    let mut vm5 = rn_vm()
+    assert(rn_body(mut vm5, opt, entry_id, [5]) == Some([0x1112131415161718u64]))
+    // Bounds failures: overrun, empty, short, prefix overrun, wrap-near-u64-max
+    let bounds_cases: List[u64] = [1, 2, 3, 6, 7, 8, 9, 10]
+    for c in bounds_cases {
+        let mut vm = rn_vm()
+        assert(rn_body(mut vm, opt, entry_id, [c]) == None, "case \(c) must trap")
+        assert(vm.status == bounds_code, "case \(c) expected Bounds, got \(vm.status)")
+    }
+    // Prior checked subtraction must still raise Overflow, not Bounds
+    let mut vm4 = rn_vm()
+    assert(rn_body(mut vm4, opt, entry_id, [4]) == None)
+    assert(vm4.status == OVER, "case 4 expected Overflow, got \(vm4.status)")
+}
