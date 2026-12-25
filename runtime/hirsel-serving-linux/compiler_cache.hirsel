@@ -1,0 +1,205 @@
+@private_kernel
+fn worker_hash_reset(hash: u64) noalloc {
+    let h = rt.borrow_mut(WorkerHash, hash)
+    rt.copy(hash, rt.global(worker_hash_start), 32)
+    h.total = 0
+}
+
+@private_kernel
+fn worker_hash(hash: u64, data: u64, n: u64) noalloc {
+    let h = rt.borrow_mut(WorkerHash, hash)
+    let carry = hash + rt.offset_of(WorkerHash, carry)
+    let held = h.total & 63
+    let mut p = data
+    let mut left = n
+    h.total = h.total + n
+    if held != 0 {
+        let part = if left < 64 - held {
+            left
+        } else {
+            64 - held
+        }
+        rt.copy(carry + held, p, part)
+        if held + part == 64 {
+            c_void.hirsel_core_sha256_blocks(hash, carry, 1)
+        }
+        p = p + part
+        left = left - part
+    }
+    let whole = left & 0xffffffffffffffc0
+    if whole != 0 {
+        c_void.hirsel_core_sha256_blocks(hash, p, whole >> 6)
+    }
+    if left != whole {
+        rt.copy(carry, p + whole, left - whole)
+    }
+}
+
+// Finish `hash` and write its digest's 32 bytes to `out`.
+@private_kernel
+fn worker_digest(hash: u64, out: u64) noalloc {
+    let total = rt.borrow(WorkerHash, hash).total
+    let held = total & 63
+    let block = rt.stack_alloc(128, 8)
+    let size = if held < 56 {
+        64
+    } else {
+        128
+    }
+    rt.zero(block, 128)
+    if held != 0 {
+        rt.copy(block, hash + rt.offset_of(WorkerHash, carry), held)
+    }
+    rt.store8(block + held, 128)
+    rt.store64(block + size - 8, rt.reverse64(total << 3))
+    c_void.hirsel_core_sha256_blocks(hash, block, size >> 6)
+    let mut i = 0
+    while i < 32 {
+        let pair = rt.reverse64(rt.load64(hash + i))
+        rt.store64(out + i, (pair >> 32) | (pair << 32))
+        i = i + 8
+    }
+}
+
+@private_kernel
+fn worker_same(a: u64, b: u64) -> bool noalloc {
+    let mut i = 0
+    while i < 32 && rt.load64(a + i) == rt.load64(b + i) {
+        i = i + 8
+    }
+    i == 32
+}
+
+// The key a reply is kept under: the operation, the target, the toolchain file's digest,
+// every limit the worker is given and the request's digest. That last one covers the
+// closure, the sources, the names, the signature, the input and the call's own two limits.
+@private_kernel
+fn worker_name(s: u64, job: u64, out: u64) noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let hash = rt.stack_alloc(bytes[WorkerHash], 8)
+    let head = rt.stack_alloc(bytes[WorkerKeyHeader], 8)
+    rt.store64(head + rt.offset_of(WorkerKeyHeader, operation), rt.borrow(WorkerJob, job).op)
+    rt.store64(head + rt.offset_of(WorkerKeyHeader, arm64), rt.linux_arm64())
+    worker_hash_reset(hash)
+    worker_hash(hash, head, bytes[WorkerKeyHeader])
+    worker_hash(hash, s + rt.offset_of(WorkerService, kit), 32)
+    worker_hash(hash, service.limits, bytes[WorkerLimits])
+    worker_hash(hash, job + rt.offset_of(WorkerJob, key), 32)
+    worker_digest(hash, out)
+}
+
+@private_kernel
+fn worker_drop(object: u64) noalloc {
+    let r = rt.borrow_mut(WorkerReply, object)
+    r.refs = r.refs - 1
+    if r.refs == 0 {
+        if r.seat != 0 {
+            let seat = rt.borrow_mut(WorkerSeat, r.seat)
+            seat.taken = 0
+        } else {
+            let freed = rt.syscall(11, object, r.size)
+        }
+    }
+}
+
+// The kept reply for this request, or 0. Nothing is kept before the toolchain is known.
+@private_kernel
+fn worker_find(s: u64, job: u64) -> u64 noalloc {
+    let service = rt.borrow_mut(WorkerService, s)
+    let name = rt.stack_alloc(32, 8)
+    let mut found = 0
+    if service.known != 0 {
+        worker_name(s, job, name)
+        let mut i = 0
+        while i < 1024 && found == 0 {
+            let row = service.kept + i * bytes[WorkerKept]
+            let k = rt.borrow_mut(WorkerKept, row)
+            if k.reply != 0 && worker_same(row + rt.offset_of(WorkerKept, key), name) {
+                service.tick = service.tick + 1
+                k.used = service.tick
+                found = k.reply
+            }
+            i = i + 1
+        }
+    }
+    found
+}
+
+// A free row with `size` more bytes within `output_bytes`, or 0. This drops the least
+// recently used replies, but never one a caller still holds, and none when dropping all it
+// may would not make room.
+@private_kernel
+fn worker_room(s: u64, size: u64) -> u64 noalloc {
+    let service = rt.borrow_mut(WorkerService, s)
+    let l = rt.borrow(WorkerLimits, service.limits)
+    let mut idle = 0
+    let mut i = 0
+    while i < 1024 {
+        let k = rt.borrow(WorkerKept, service.kept + i * bytes[WorkerKept])
+        if k.reply != 0 && rt.borrow(WorkerReply, k.reply).refs == 1 {
+            idle = idle + rt.borrow(WorkerReply, k.reply).size
+        }
+        i = i + 1
+    }
+    let mut free = 0
+    let mut more = service.held - idle + size <= l.output_bytes
+    while more {
+        let mut oldest = 0
+        let mut used = 0 - 1
+        free = 0
+        i = 0
+        while i < 1024 {
+            let row = service.kept + i * bytes[WorkerKept]
+            let k = rt.borrow(WorkerKept, row)
+            if k.reply == 0 {
+                if free == 0 {
+                    free = row
+                }
+            } else if k.used < used && rt.borrow(WorkerReply, k.reply).refs == 1 {
+                used = k.used
+                oldest = row
+            }
+            i = i + 1
+        }
+        more = (free == 0 || service.held + size > l.output_bytes) && oldest != 0
+        if more {
+            let k = rt.borrow_mut(WorkerKept, oldest)
+            service.held = service.held - rt.borrow(WorkerReply, k.reply).size
+            worker_drop(k.reply)
+            k.reply = 0
+        }
+    }
+    free
+}
+
+// Copy a leader's reply into memory of its own and keep it. 0 when there is no room. The
+// caller holds the result as well as the row.
+@private_kernel
+fn worker_keep_reply(s: u64, job: u64) -> u64 noalloc {
+    let service = rt.borrow_mut(WorkerService, s)
+    let j = rt.borrow(WorkerJob, job)
+    let size = (bytes[WorkerReply] + j.got + 4095) & 0xfffffffffffff000
+    let row = worker_room(s, size)
+    let mut object = 0
+    if row != 0 {
+        let at = rt.syscall(9, 0, size, 3, 34, 0 - 1, 0)
+        if !bad(at) {
+            object = at
+        }
+    }
+    if object != 0 {
+        let r = rt.borrow_mut(WorkerReply, object)
+        let k = rt.borrow_mut(WorkerKept, row)
+        r.refs = 2
+        r.size = size
+        r.reply = object + bytes[WorkerReply]
+        r.end = j.got
+        rt.copy(r.reply, j.reply, j.got)
+        service.held = service.held + size
+        service.tick = service.tick + 1
+        k.reply = object
+        k.used = service.tick
+        worker_name(s, job, row + rt.offset_of(WorkerKept, key))
+    }
+    object
+}

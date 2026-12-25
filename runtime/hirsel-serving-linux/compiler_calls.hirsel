@@ -1,0 +1,210 @@
+@private_kernel
+fn worker_free_seat(job: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    j.data = 0
+    if j.seat != 0 {
+        let seat = rt.borrow_mut(WorkerSeat, j.seat)
+        seat.taken = 0
+        j.seat = 0
+    }
+}
+
+// The oldest call that follows `leader`, or 0.
+@private_kernel
+fn worker_follower(s: u64, leader: u64) -> u64 noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let mut found = 0
+    let mut first = 0 - 1
+    let mut i = 0
+    while i < service.count {
+        let job = service.jobs + i * bytes[WorkerJob]
+        let j = rt.borrow(WorkerJob, job)
+        if following_job(j.phase) && j.leader == leader && j.order < first {
+            first = j.order
+            found = job
+        }
+        i = i + 1
+    }
+    found
+}
+
+// A queued or serving call with this call's key that nothing has refused, or 0.
+@private_kernel
+fn worker_leader(s: u64, job: u64) -> u64 noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let key = rt.offset_of(WorkerJob, key)
+    let mut found = 0
+    let mut i = 0
+    while i < service.count && found == 0 {
+        let at = service.jobs + i * bytes[WorkerJob]
+        let j = rt.borrow(WorkerJob, at)
+        if at != job
+            && j.op == 5
+            && (in_phase(j.phase, Queued) || serving_job(j.phase))
+            && j.verdict == 0
+            && worker_same(at + key, job + key) {
+            found = at
+        }
+        i = i + 1
+    }
+    found
+}
+
+// Read and hash a follower's own request, now that its reply is certain or on its way.
+@private_kernel
+fn worker_check_request(s: u64, job: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    j.phase = VerifyFollower
+    j.left = j.word
+    j.deadline = worker_deadline(s)
+    worker_hash_reset(job + rt.offset_of(WorkerJob, hash))
+}
+
+// Wait for `leader`. The request stays unread until the leader's own has agreed with the
+// key, because until then this call may have to send its request to a worker itself.
+@private_kernel
+fn worker_follow(s: u64, job: u64, leader: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    j.phase = AwaitLeader
+    j.leader = leader
+    if rt.borrow(WorkerJob, leader).agreed != 0 {
+        worker_check_request(s, job)
+    }
+}
+
+// A leader leaves without an answer for its followers. The oldest leads them in its place,
+// unless a newer call with their key already does.
+@private_kernel
+fn worker_succeed(s: u64, job: u64) noalloc {
+    let mut next = worker_follower(s, job)
+    if next != 0 {
+        let mut leader = worker_leader(s, job)
+        while next != 0 {
+            if leader == 0 {
+                let j = rt.borrow_mut(WorkerJob, next)
+                j.phase = Queued
+                j.leader = 0
+                leader = next
+            } else {
+                worker_follow(s, next, leader)
+            }
+            next = worker_follower(s, job)
+        }
+    }
+}
+
+@private_kernel
+fn worker_kill(job: u64, tag: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    if j.verdict == 0 {
+        j.verdict = tag
+        let killed = rt.syscall(424, rt.u64(rt.borrow(ServingChild, j.seat).pidfd), 9, 0, 0)
+    }
+    j.phase = AwaitExit
+    worker_close(job + rt.offset_of(WorkerJob, input))
+}
+
+@private_kernel
+fn worker_end(s: u64, job: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let service = rt.borrow_mut(WorkerService, s)
+    let leader = j.leader
+    if j.op == 5 && (in_phase(j.phase, Queued) || serving_job(j.phase)) {
+        worker_succeed(s, job)
+    }
+    worker_free_seat(job)
+    worker_close(job + rt.offset_of(WorkerJob, call))
+    worker_close(job + rt.offset_of(WorkerJob, producer))
+    if j.held != 0 {
+        worker_drop(j.held)
+        j.held = 0
+    }
+    j.phase = Vacant
+    j.leader = 0
+    service.live = service.live - 1
+    // Nobody is left to want a worker whose own caller has gone too.
+    if leader != 0 && worker_follower(s, leader) == 0 {
+        let l = rt.borrow(WorkerJob, leader)
+        if l.gone != 0 && l.running != 0 {
+            worker_kill(leader, 8)
+        }
+    }
+}
+
+@private_kernel
+fn worker_reply(s: u64, job: u64, reply: u64, n: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    worker_close(job + rt.offset_of(WorkerJob, producer))
+    j.phase = Replying
+    j.reply = reply
+    j.at = 0
+    j.end = n
+    j.deadline = worker_deadline(s)
+}
+
+// Give a finished reply to a call. One that is still sending its request gets it later.
+@private_kernel
+fn worker_give(s: u64, job: u64, object: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let r = rt.borrow_mut(WorkerReply, object)
+    r.refs = r.refs + 1
+    j.held = object
+    j.leader = 0
+    if verifying_job(j.phase) {
+        j.phase = VerifyKept
+    } else {
+        worker_reply(s, job, r.reply, r.end)
+    }
+}
+
+// Send one call this answer, without a worker's reply, so its seat is free at once.
+@private_kernel
+fn worker_tell(s: u64, job: u64, tag: u64, text: u64, n: u64) noalloc {
+    let reply = job + rt.offset_of(WorkerJob, text)
+    worker_free_seat(job)
+    rt.store8(reply + rt.offset_of(WorkerResponse, tag), tag)
+    rt.store64(reply + rt.offset_of(WorkerResponse, length), n)
+    if n != 0 {
+        rt.copy(reply + bytes[WorkerResponse], text, n)
+    }
+    if rt.borrow(WorkerJob, job).gone != 0 {
+        worker_end(s, job)
+    } else {
+        worker_reply(s, job, reply, n + bytes[WorkerResponse])
+    }
+}
+
+// Answer a call. The followers of a leader that agreed get the same answer, and others
+// have a worker of their own to try.
+@private_kernel
+fn worker_answer(s: u64, job: u64, tag: u64, text: u64, n: u64) noalloc {
+    if rt.borrow(WorkerJob, job).agreed != 0 {
+        let mut next = worker_follower(s, job)
+        while next != 0 {
+            let j = rt.borrow_mut(WorkerJob, next)
+            j.leader = 0
+            worker_tell(s, next, tag, text, n)
+            next = worker_follower(s, job)
+        }
+    } else {
+        worker_succeed(s, job)
+    }
+    worker_tell(s, job, tag, text, n)
+}
+
+// The first refusal decides. A running worker is answered for once it has been reaped.
+@private_kernel
+fn worker_stop(s: u64, job: u64, tag: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    if j.running != 0 {
+        worker_kill(job, tag)
+    } else if tag == 11 {
+        worker_answer(s, job, 9, rt.global(worker_unstarted), 29)
+    } else if tag == 12 {
+        worker_answer(s, job, 10, rt.global(worker_unmatched), 30)
+    } else if tag == 10 {
+        worker_answer(s, job, tag, rt.global(worker_framing), 26)
+    } else {
+        worker_answer(s, job, tag, 0, 0)
+    }
+}

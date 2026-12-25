@@ -136,7 +136,7 @@ compiler, run the custody, replay, framing, peer and lease laws.
 
 ```bash
 "$RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 \
-    runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel \
+    runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-linux-custody/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel \
     runtime/hirsel-rt-tls/bare/sha256.hirsel \
     runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel \
     runtime/hirsel-launcher-shell/native/resolve_names.hirsel runtime/hirsel-job-launcher/*.hirsel \

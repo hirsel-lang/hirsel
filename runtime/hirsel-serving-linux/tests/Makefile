@@ -12,7 +12,8 @@ OUT := $(shell mkdir -p target && mktemp -d target/custody-XXXXXXXX)
 endif
 R := $(OUT)/rt/rt-build
 KIT := $(dir $(HIRSEL))
-COMMON := runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel \
+COMMON := runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-linux-custody/*.hirsel \
+    runtime/hirsel-rt-host/native/linux_amd64.hirsel \
     runtime/hirsel-rt-tls/bare/sha256.hirsel runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel \
     runtime/hirsel-launcher-shell/native/resolve_names.hirsel
 
@@ -55,6 +56,12 @@ serving-layout-guard:
 	    exit 1
 	else
 	    test $$? = 1
+	fi
+	@files=$$(ls runtime/hirsel-{serving-linux,job-broker,job-launcher,prof-native,confine}/*.hirsel)
+	if grep -Pzl 'rt\.syscall\(\s*(?:436|157,\s*(?:1|4|36|38)|72,\s*[^,]+,\s*103[34])\s*,' $$files \
+	    || grep -Pzl 'rt\.syscall\(\s*319\s*,' $$(grep -vx runtime/hirsel-confine/verify.hirsel <<<"$$files"); then
+	    echo "Raw close_range, memfd, seal or prctl call. Use runtime/hirsel-linux-custody." >&2
+	    exit 1
 	fi
 
 .PHONY: packed

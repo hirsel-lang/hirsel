@@ -91,7 +91,8 @@ link() {
             sed -n '/^.globl hirsel_sigreturn/,/^.macro slot/{/^.macro slot/!p;}' \
                 runtime/kit/prepared_entry_arm64_linux.s | aarch64-linux-gnu-as -o "$d/sys.o"
             "${rt[@]}" --emit=obj \
-                runtime/hirsel-serving-linux/{abi,activation,child,delegation,compiler_service,compiler_launch}.hirsel \
+                runtime/hirsel-serving-linux/{abi,activation,child,delegation,compiler_{layout,cache,calls,worker,stream,service,launch}}.hirsel \
+                runtime/hirsel-linux-custody/*.hirsel \
                 >"$d/compiler.o"
             objects+=("$d/sys.o" "$d/compiler.o")
         fi

@@ -87,7 +87,7 @@ checks the result against the declared bound itself, so its callers cannot meet 
 From the checkout root, with `RT_BUILD` from `hirsel build hirsel-runtime-build`:
 
 ```bash
-shared=(runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel
+shared=(runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-linux-custody/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel
     runtime/hirsel-rt-tls/bare/sha256.hirsel
     runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel
     runtime/hirsel-launcher-shell/native/resolve_names.hirsel runtime/hirsel-job-launcher/*.hirsel)

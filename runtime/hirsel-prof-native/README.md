@@ -7,8 +7,8 @@ From this directory, with an absolute path to the bare compiler, run
 
 ```sh
 set -eo pipefail
-cat ./*.hirsel | "$RT_BUILD" --runtime-build --emit=obj >prof.o
-cat ./*.hirsel | "$RT_BUILD" --runtime-build --emit=archive >prof.a
+cat ./*.hirsel ../hirsel-linux-custody/descriptors.hirsel | "$RT_BUILD" --runtime-build --emit=obj >prof.o
+cat ./*.hirsel ../hirsel-linux-custody/descriptors.hirsel | "$RT_BUILD" --runtime-build --emit=archive >prof.a
 ```
 
 Run the [native test driver](../hirsel-native-tests/README.md) in `profile`

@@ -1,0 +1,347 @@
+@private_kernel
+fn worker_limit(which: u64, value: u64, hard: u64) -> bool noalloc {
+    let pair = rt.stack_alloc(bytes[ServingLimits], 8)
+    let mut ok = rt.syscall(302, 0, which, 0, pair) == 0
+    let ceiling = rt.borrow(ServingLimits, pair).hard
+    rt.store64(
+        pair + rt.offset_of(ServingLimits, soft),
+        if value < ceiling {
+            value
+        } else {
+            ceiling
+        },
+    )
+    rt.store64(
+        pair + rt.offset_of(ServingLimits, hard),
+        if hard < ceiling {
+            hard
+        } else {
+            ceiling
+        },
+    )
+    ok && rt.syscall(302, 0, which, pair, 0) == 0
+}
+
+// The child joins its leaf at clone, so the caps hold before exec. The empty environment
+// but for the seal makes the worker install its system call filter before it reads.
+@private_kernel
+fn worker_exec(s: u64, seat: u64, parent: u64, image: u64, argv: u64, table: u64) noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let l = rt.borrow(WorkerLimits, service.limits)
+    let group = rt.borrow(ServingChild, seat).group
+    let text = rt.stack_alloc(24, 8)
+    let n = worker_decimal(text, l.memory_bytes)
+    let top = directory(0 - 100, rt.global(worker_root))
+    let capped = service.root == 0
+        || (
+            write_control(group, rt.global(worker_mem_max), text, n)
+                && write_control(group, rt.global(worker_swap_max), rt.global(worker_none), 1)
+                && write_control(group, rt.global(worker_task_max), rt.global(one), 1)
+        )
+    if capped
+        && !bad(top)
+        && rt.syscall(81, top) == 0
+        && worker_limit(0, l.cpu_seconds, l.cpu_seconds + 1)
+        && worker_limit(1, 0, 0)
+        && worker_limit(3, l.memory_bytes, l.memory_bytes)
+        && worker_limit(4, 0, 0)
+        && worker_limit(7, 64, 64) {
+        let error = exec_child(parent, image, argv, service.env, table)
+    }
+    let failed = rt.syscall(231, 127)
+}
+
+// The worker image an operation runs: 4 reads source, 5 evaluates, the others check.
+@private_kernel
+fn worker_image(s: u64, op: u64) -> u64 noalloc {
+    let service = rt.borrow(WorkerService, s)
+    if op == 4 {
+        service.read_image
+    } else if op == 5 {
+        service.evaluate_image
+    } else {
+        service.check_image
+    }
+}
+
+@private_kernel
+fn worker_spawn(s: u64, job: u64) -> bool noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let j = rt.borrow_mut(WorkerJob, job)
+    let l = rt.borrow(WorkerLimits, service.limits)
+    let pipes = rt.stack_alloc(bytes[Inline[ServingPair, 3]], 8)
+    let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
+    let argv = rt.stack_alloc(24, 8)
+    let leaf = j.seat + rt.offset_of(WorkerSeat, leaf)
+    rt.zero(pipes, bytes[Inline[ServingPair, 3]])
+    rt.zero(table, bytes[ServingDescriptors])
+    rt.store64(argv, rt.global(worker_zero))
+    rt.store64(
+        argv + bytes[u64] * 1,
+        if j.op == 4 {
+            rt.global(worker_read)
+        } else if j.op == 5 {
+            rt.global(worker_evaluate)
+        } else {
+            rt.global(worker_check)
+        },
+    )
+    rt.store64(argv + bytes[u64] * 2, 0)
+    let seat = rt.borrow_mut(WorkerSeat, j.seat)
+    if seat.buffer == 0 {
+        let data = rt.syscall(9, 0, l.output_bytes + bytes[WorkerBuffer], 3, 0x4022, 0 - 1, 0)
+        if !bad(data) {
+            seat.buffer = data
+        }
+    }
+    let mut ok = seat.buffer != 0
+    if ok {
+        j.data = seat.buffer
+        j.reply = j.data + rt.offset_of(WorkerBuffer, reply)
+    }
+    let mut i = 0
+    while ok && i < 3 {
+        ok = rt.syscall(293, pipes + bytes[ServingPair] * i, 0x80000) == 0
+        // The worker reads its input and writes the other two.
+        let ours = if i == 0 {
+            4
+        } else {
+            0
+        }
+        if ok {
+            ok = worker_nonblocking(rt.load32(pipes + bytes[ServingPair] * i + ours))
+            rt.store32(
+                table + bytes[u32] * i,
+                rt.load32(
+                    pipes + bytes[ServingPair] * i + rt.offset_of(ServingPair, second) - ours,
+                ),
+            )
+        }
+        i = i + 1
+    }
+    // A leaf that outlived its worker keeps the seat unusable until it drains.
+    ok = ok && (service.root == 0 || recover(service.root, leaf))
+    if ok {
+        let parent = rt.syscall(39)
+        let pid = clone_leaf(j.seat, service.root, leaf, 0)
+        if pid == 0 {
+            worker_exec(s, j.seat, parent, worker_image(s, j.op), argv, table)
+        }
+        ok = !bad(pid)
+    }
+    i = 0
+    while i < 3 {
+        let ours = if i == 0 {
+            4
+        } else {
+            0
+        }
+        let theirs = rt.load32(
+            pipes + bytes[ServingPair] * i + rt.offset_of(ServingPair, second) - ours,
+        )
+        let mine = rt.load32(pipes + bytes[ServingPair] * i + ours)
+        if theirs != 0 {
+            close_fd(theirs)
+        }
+        if mine != 0 {
+            if ok {
+                if i == 0 {
+                    j.input = mine
+                } else if i == 1 {
+                    j.output = mine
+                } else {
+                    j.errors = mine
+                }
+            } else {
+                close_fd(mine)
+            }
+        }
+        i = i + 1
+    }
+    j.running = if ok {
+        1
+    } else {
+        0
+    }
+    ok
+}
+
+// The header is the operation, the thirteen limits and the request length.
+@private_kernel
+fn worker_header(s: u64, job: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let header = rt.borrow_mut(WorkerRequest, j.data)
+    header.operation = j.op
+    rt.copy(
+        j.data + rt.offset_of(WorkerRequest, limits),
+        rt.borrow(WorkerService, s).limits,
+        bytes[WorkerLimits],
+    )
+    header.length = j.left
+    j.at = 0
+    j.end = bytes[WorkerRequest]
+    j.phase = RequestBytes
+}
+
+@private_kernel
+fn worker_kit(s: u64) -> bool noalloc {
+    let service = rt.borrow_mut(WorkerService, s)
+    let hash = rt.stack_alloc(bytes[WorkerHash], 8)
+    worker_hash_reset(hash)
+    let mut at = 0
+    let mut more = service.known == 0
+    while more {
+        let n = rt.syscall(17, service.toolchain, service.scratch, 65536, at)
+        if n == 0 {
+            worker_digest(hash, s + rt.offset_of(WorkerService, kit))
+            service.known = 1
+            more = false
+        } else if bad(n) {
+            more = n == 0 - 4
+        } else {
+            worker_hash(hash, service.scratch, n)
+            at = at + n
+        }
+    }
+    service.known != 0
+}
+
+// The request length is known. Refuse it, or start the worker. Every worker but the source
+// reader takes the toolchain file ahead of its header.
+@private_kernel
+fn worker_begin(s: u64, job: u64) noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let j = rt.borrow_mut(WorkerJob, job)
+    j.left = j.word
+    if j.left > worker_bound(service.limits, j.op) {
+        worker_stop(s, job, 3)
+    } else if j.op == 1 {
+        worker_answer(s, job, 0, service.limits, bytes[WorkerLimits])
+    } else if j.op == 5 && !worker_kit(s) {
+        worker_stop(s, job, 11)
+    } else if worker_spawn(s, job) {
+        worker_hash_reset(job + rt.offset_of(WorkerJob, hash))
+        if j.op == 4 {
+            worker_header(s, job)
+        } else {
+            j.phase = Toolchain
+        }
+    } else {
+        worker_answer(s, job, 9, rt.global(worker_unstarted), 29)
+    }
+}
+
+@private_kernel
+fn worker_oom_killed(group: u64) -> bool noalloc {
+    let data = rt.stack_alloc(1024, 8)
+    let fd = opened(group, rt.global(worker_events), 0)
+    let mut killed = false
+    if !bad(fd) {
+        let n = rt.syscall(17, fd, data, 1024, 0)
+        let mut i = 0
+        while n <= 1024 && i + 11 <= n {
+            if equal(data + i, rt.global(worker_oom), 10) && rt.load8(data + i + 10) != 48 {
+                killed = true
+            }
+            i = i + 1
+        }
+        close_fd(fd)
+    }
+    killed
+}
+
+// A leader's worker answered a request that agreed. Keep the reply if the guest ended or
+// the request could never run, and give it to everyone who waited. Tag 0 is a value, 2 an
+// unsupported request, 11 diagnostics, 12 and 13 the call's own limits and 14 a trap. The
+// others say how this worker fared and not what the request means. A reply that is not kept
+// stays where the worker put it and holds the seat until the last caller has it.
+@private_kernel
+fn worker_share(s: u64, job: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let l = rt.borrow(WorkerLimits, rt.borrow(WorkerService, s).limits)
+    let tag = rt.u64(rt.borrow(WorkerResponse, j.reply).tag)
+    let mut object = if tag == 0 || tag == 2 || (tag >= 11 && tag <= 14) {
+        worker_keep_reply(s, job)
+    } else {
+        0
+    }
+    if object != 0 {
+        worker_free_seat(job)
+    } else {
+        object = j.data
+        let r = rt.borrow_mut(WorkerReply, object)
+        r.refs = 1
+        r.size = l.output_bytes + bytes[WorkerBuffer]
+        r.seat = j.seat
+        r.reply = j.reply
+        r.end = j.got
+        j.data = 0
+        j.seat = 0
+    }
+    let mut next = worker_follower(s, job)
+    while next != 0 {
+        worker_give(s, next, object)
+        next = worker_follower(s, job)
+    }
+    if j.gone != 0 {
+        worker_end(s, job)
+    } else {
+        worker_give(s, job, object)
+    }
+    worker_drop(object)
+}
+
+// Reap an exited worker, remove its leaf and answer for it.
+@private_kernel
+fn worker_collect(s: u64, job: u64) noalloc {
+    let service = rt.borrow_mut(WorkerService, s)
+    let j = rt.borrow_mut(WorkerJob, job)
+    let l = rt.borrow(WorkerLimits, service.limits)
+    let info = rt.stack_alloc(bytes[ServingSignal], 8)
+    let pidfd = rt.u64(rt.borrow(ServingChild, j.seat).pidfd)
+    let rc = c.hirsel_core_host_reap(pidfd, info, 1)
+    if rc != 0
+        || rt.u64(rt.borrow(ServingSignal, info).pid) == rt.borrow(ServingChild, j.seat).pid {
+        let group = rt.borrow(ServingChild, j.seat).group
+        let mut oom = false
+        close_fd(pidfd)
+        if service.root != 0 {
+            oom = worker_oom_killed(group)
+            close_fd(group)
+            let leaf = j.seat + rt.offset_of(WorkerSeat, leaf)
+            if rt.syscall(263, service.root, leaf, 512) != 0 {
+                service.clean = 0
+            }
+        }
+        j.running = 0
+        j.phase = AwaitExit
+        worker_close(job + rt.offset_of(WorkerJob, input))
+        worker_close(job + rt.offset_of(WorkerJob, output))
+        worker_close(job + rt.offset_of(WorkerJob, errors))
+        let status = rt.u64(rt.borrow(ServingSignal, info).status)
+        let left = rc == 0 && rt.u64(rt.borrow(ServingSignal, info).code) == 1
+        let exhausted = equal(job + rt.offset_of(WorkerJob, tail), rt.global(worker_exhausted), 21)
+        let whole = j.got >= bytes[WorkerResponse]
+            && rt.u64(rt.borrow(WorkerResponse, j.reply).tag) <= 17
+            && rt.load64(j.reply + rt.offset_of(WorkerResponse, length))
+                == j.got - bytes[WorkerResponse]
+        if j.verdict != 0 {
+            worker_stop(s, job, j.verdict)
+        } else if oom || (left && (status == 71 || (status == 102 && exhausted))) {
+            worker_answer(s, job, 6, 0, 0)
+        } else if rc == 0 && !left && status == 24 {
+            worker_answer(s, job, 4, 0, 0)
+        } else if left && status == 127 {
+            worker_answer(s, job, 9, rt.global(worker_unstarted), 29)
+        } else if left && status == 103 {
+            worker_answer(s, job, 9, rt.global(worker_unconfined), 34)
+        } else if left && status == 0 && whole && j.agreed != 0 {
+            worker_share(s, job)
+        } else if left && status == 0 && whole {
+            worker_succeed(s, job)
+            worker_reply(s, job, j.reply, j.got)
+        } else {
+            worker_answer(s, job, 10, rt.global(worker_broken), 44)
+        }
+    }
+}

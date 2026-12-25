@@ -1,0 +1,383 @@
+@private_kernel
+fn worker_now() -> u64 noalloc {
+    let at = rt.stack_alloc(bytes[ServingClock], 8)
+    let read = rt.syscall(228, 1, at)
+    rt.borrow(ServingClock, at).seconds * 1000000000 + rt.borrow(ServingClock, at).nanos
+}
+
+@private_kernel
+fn worker_decimal(dst: u64, value: u64) -> u64 noalloc {
+    let mut x = value
+    let mut p = dst
+    let mut i = 0
+    while i < 16 {
+        let power = rt.load64(rt.global(worker_powers) + bytes[u64] * i)
+        let mut digit = 0
+        while x >= power {
+            x = x - power
+            digit = digit + 1
+        }
+        if p != dst || digit != 0 || i == 15 {
+            rt.store8(p, 48 + digit)
+            p = p + 1
+        }
+        i = i + 1
+    }
+    rt.store8(p, 0)
+    p - dst
+}
+
+@private_kernel
+fn worker_nonblocking(fd: u64) -> bool noalloc {
+    rt.syscall(72, fd, 4, 2048) == 0
+}
+
+@private_kernel
+fn worker_close(slot: u64) noalloc {
+    let fd = rt.load64(slot)
+    if fd != 0 {
+        close_fd(fd)
+        rt.store64(slot, 0)
+    }
+}
+
+// Bytes moved, 0 at the end of the stream or on failure, or the maximum when it would wait.
+@private_kernel
+fn worker_moved(rc: u64) -> u64 noalloc {
+    if rc == 0 - 11 || rc == 0 - 4 {
+        0 - 1
+    } else if bad(rc) {
+        0
+    } else {
+        rc
+    }
+}
+
+@private_kernel
+fn worker_receive(fd: u64, dst: u64, n: u64) -> u64 noalloc {
+    worker_moved(c.hirsel_core_host_recv(fd, dst, n, 64))
+}
+
+// A coarse bound on one request. The worker checks each length and count exactly.
+@private_kernel
+fn worker_bound(limits: u64, op: u64) -> u64 noalloc {
+    let l = rt.borrow(WorkerLimits, limits)
+    // A history row's framing never exceeds its text.
+    let rows = 2 * l.history_bytes + 256 * l.packages + 4096
+    if op == 1 {
+        0
+    } else if op == 2 {
+        l.total_bytes + rows
+    } else if op == 3 {
+        rows
+    } else {
+        l.raw_bytes + 4096
+    }
+}
+
+@private_kernel
+fn worker_deadline(s: u64) -> u64 noalloc {
+    worker_now() + rt.borrow(WorkerLimits, rt.borrow(WorkerService, s).limits).wall_ms * 1000000
+}
+
+// Read up to `want` bytes of a length or a key into `dst`. 2 once it is whole.
+@private_kernel
+fn worker_length(job: u64, fd: u64, dst: u64, want: u64) -> u64 noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let n = worker_receive(fd, dst + j.have, want - j.have)
+    if n == 0 || n == 0 - 1 {
+        n
+    } else {
+        j.have = j.have + n
+        if j.have == want {
+            j.have = 0
+            2
+        } else {
+            1
+        }
+    }
+}
+
+@private_kernel
+fn worker_chunk(job: u64, fd: u64) -> u64 noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let n = worker_receive(
+        fd,
+        j.data,
+        if j.left < 65536 {
+            j.left
+        } else {
+            65536
+        },
+    )
+    if n != 0 && n != 0 - 1 {
+        j.at = 0
+        j.end = n
+        j.left = j.left - n
+    }
+    n
+}
+
+// True when the request that was hashed is the one its key names.
+@private_kernel
+fn worker_agrees(job: u64) -> bool noalloc {
+    let digest = rt.stack_alloc(32, 8)
+    worker_digest(job + rt.offset_of(WorkerJob, hash), digest)
+    worker_same(digest, job + rt.offset_of(WorkerJob, key))
+}
+
+// A leader's whole request has passed. If it agrees, its followers may send theirs.
+@private_kernel
+fn worker_agree(s: u64, job: u64) noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let leader = rt.borrow_mut(WorkerJob, job)
+    if worker_agrees(job) {
+        leader.agreed = 1
+        let mut i = 0
+        while i < service.count {
+            let at = service.jobs + i * bytes[WorkerJob]
+            let j = rt.borrow(WorkerJob, at)
+            if in_phase(j.phase, AwaitLeader) && j.leader == job {
+                worker_check_request(s, at)
+            }
+            i = i + 1
+        }
+    } else {
+        worker_stop(s, job, 12)
+    }
+}
+
+// Read a follower's request, at most 1 MiB in a turn, so one long request does not hold up
+// the others.
+@private_kernel
+fn worker_absorb(s: u64, job: u64) noalloc {
+    let scratch = rt.borrow(WorkerService, s).scratch
+    let j = rt.borrow_mut(WorkerJob, job)
+    let mut turns = 16
+    while turns != 0 && j.left != 0 {
+        let n = worker_receive(
+            j.call,
+            scratch,
+            if j.left < 65536 {
+                j.left
+            } else {
+                65536
+            },
+        )
+        turns = turns - 1
+        if n == 0 - 1 {
+            turns = 0
+        } else if n == 0 {
+            worker_end(s, job)
+            turns = 0
+        } else {
+            worker_hash(job + rt.offset_of(WorkerJob, hash), scratch, n)
+            j.left = j.left - n
+        }
+    }
+    if verifying_job(j.phase) && j.left == 0 {
+        if !worker_agrees(job) {
+            worker_tell(s, job, 10, rt.global(worker_unmatched), 30)
+        } else if in_phase(j.phase, VerifyKept) {
+            let r = rt.borrow(WorkerReply, j.held)
+            worker_reply(s, job, r.reply, r.end)
+        } else {
+            j.phase = AwaitReply
+        }
+    }
+}
+
+// Move input as far as it goes without waiting. Library frames pass through unchanged
+// and are read only for their credits.
+@private_kernel
+fn worker_feed(s: u64, job: u64) noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let j = rt.borrow_mut(WorkerJob, job)
+    let mut more = true
+    while more && serving_job(j.phase) && !in_phase(j.phase, AwaitExit) {
+        if j.at < j.end {
+            let n = worker_moved(rt.syscall(1, j.input, j.data + j.at, j.end - j.at))
+            if n == 0 - 1 {
+                more = false
+            } else if n == 0 {
+                // The worker stopped reading. Its exit decides the answer.
+                j.at = j.end
+                j.phase = CloseInput
+            } else {
+                j.at = j.at + n
+            }
+        } else if in_phase(j.phase, CloseInput) {
+            worker_close(job + rt.offset_of(WorkerJob, input))
+            j.phase = AwaitExit
+        } else if j.owed != 0 {
+            j.owed = 0
+            let credit = rt.stack_alloc(8, 8)
+            rt.store8(credit, 1)
+            if c.hirsel_core_host_sendto(j.producer, credit, 1, 64, 0, 0) == 0 - 11 {
+                worker_stop(s, job, 10)
+            }
+        } else if in_phase(j.phase, RequestLength) && j.op == 5 {
+            // Its length came with its key.
+            worker_begin(s, job)
+        } else if in_phase(j.phase, RequestLength) {
+            let n = worker_length(job, j.call, job + rt.offset_of(WorkerJob, word), 8)
+            if n == 0 {
+                worker_end(s, job)
+            } else if n == 2 {
+                worker_begin(s, job)
+            }
+            more = n != 0 - 1
+        } else if in_phase(j.phase, Toolchain) {
+            let offset = job + rt.offset_of(WorkerJob, prefix)
+            let n = rt.syscall(40, j.input, service.toolchain, offset, 65536)
+            if n == 0 - 11 {
+                more = false
+            } else if n == 0 {
+                worker_header(s, job)
+            } else if bad(n) && n != 0 - 4 {
+                worker_stop(s, job, 11)
+            }
+        } else if in_phase(j.phase, RequestBytes) {
+            if j.left == 0 {
+                j.phase = if j.op != 3 {
+                    CloseInput
+                } else if j.admitted != 0 {
+                    FrameLength
+                } else {
+                    Admission
+                }
+            } else {
+                let n = worker_chunk(job, j.call)
+                if n == 0 {
+                    j.phase = CloseInput
+                } else if n != 0 - 1 && j.op == 5 {
+                    worker_hash(job + rt.offset_of(WorkerJob, hash), j.data, n)
+                    if j.left == 0 {
+                        worker_agree(s, job)
+                    }
+                }
+                more = n != 0 - 1
+            }
+        } else if in_phase(j.phase, Admission) {
+            if j.admitted != 0 {
+                j.phase = FrameLength
+            }
+            more = j.admitted != 0
+        } else if in_phase(j.phase, FrameLength) {
+            let n = worker_length(job, j.producer, job + rt.offset_of(WorkerJob, word), 4)
+            if n == 0 {
+                j.phase = CloseInput
+            } else if n == 2 {
+                let code = rt.load32(job + rt.offset_of(WorkerJob, word))
+                rt.store32(j.data, code)
+                j.at = 0
+                j.end = 4
+                if code == 0 {
+                    j.owed = 1
+                } else if code == 0xffffffff {
+                    j.phase = CloseInput
+                } else if code <= 65536 {
+                    j.left = code
+                    j.phase = FrameBytes
+                } else {
+                    j.end = 0
+                    worker_stop(s, job, 10)
+                }
+            }
+            more = n != 0 - 1
+        } else {
+            let n = worker_chunk(job, j.producer)
+            if n == 0 {
+                j.phase = CloseInput
+            } else if n != 0 - 1 && j.left == 0 {
+                j.owed = 1
+                j.phase = FrameLength
+            }
+            more = n != 0 - 1
+        }
+    }
+}
+
+// Hold the reply until the worker exits. Library input's admission byte precedes it.
+@private_kernel
+fn worker_drain(s: u64, job: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let l = rt.borrow(WorkerLimits, rt.borrow(WorkerService, s).limits)
+    let room = l.output_bytes + 10
+    let mut more = true
+    while more && j.output != 0 && j.verdict == 0 {
+        let first = j.op == 3 && j.admitted == 0 && j.got == 0
+        let want = if first {
+            1
+        } else {
+            room - j.got
+        }
+        let n = worker_moved(rt.syscall(0, j.output, j.reply + j.got, want))
+        if n == 0 - 1 {
+            more = false
+        } else if n == 0 {
+            worker_close(job + rt.offset_of(WorkerJob, output))
+        } else if first && rt.u64(rt.borrow(WorkerResponse, j.reply).tag) == 255 {
+            j.admitted = 1
+            j.owed = 1
+        } else {
+            j.got = j.got + n
+            if j.got == room {
+                worker_stop(s, job, 7)
+            }
+        }
+    }
+    let scratch = rt.stack_alloc(4096, 8)
+    let tail = job + rt.offset_of(WorkerJob, tail)
+    more = true
+    while more && j.errors != 0 && j.verdict == 0 {
+        let n = worker_moved(rt.syscall(0, j.errors, scratch, 4096))
+        if n == 0 - 1 {
+            more = false
+        } else if n == 0 {
+            worker_close(job + rt.offset_of(WorkerJob, errors))
+        } else {
+            // The last 21 bytes tell whether the run stopped for host memory.
+            let kept = if n < 21 {
+                21 - n
+            } else {
+                0
+            }
+            let mut i = 0
+            while i < kept {
+                rt.store8(tail + i, rt.load8(tail + n + i))
+                i = i + 1
+            }
+            rt.copy(tail + kept, scratch + n - (21 - kept), 21 - kept)
+            j.noise = j.noise + n
+            if j.noise > l.diagnostics_bytes {
+                worker_stop(s, job, 7)
+            }
+        }
+    }
+}
+
+@private_kernel
+fn worker_send(s: u64, job: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let mut more = true
+    while more {
+        let n = worker_moved(c.hirsel_core_host_sendto(
+            j.call,
+            j.reply + j.at,
+            j.end - j.at,
+            64,
+            0,
+            0,
+        ))
+        if n == 0 - 1 {
+            more = false
+        } else {
+            j.at = j.at + n
+            if n == 0 || j.at == j.end {
+                worker_end(s, job)
+                more = false
+            }
+        }
+    }
+}
