@@ -386,11 +386,8 @@ def _pins_known_to(seed: Path, shells: Shells) -> Shells:
 PROGRAM_TREES = ("tools/hirsel-precompile", "tools/pack-host", "tools/prof", "tools/serving-units",
                  "tools/toolchain-dist")
 # Every tree a kit without programs is built from, and the tools that stage it. Each program has its own key.
-KIT_TREES = ("compiler", "config/schema", "core", "docs", "proofs/checked-ir", "proofs/gate/check", "runtime",
-             "tools/compiler-cycle", "tools/compiler_cycle", "tools/distribution", "tools/lib/atomic.py",
-             "tools/lib/hashutil.py", "tools/native-toolchain", "tools/sdk-bindings", "tools/sdk-compute",
-             "tools/sdk-dist", "tools/self-hosting", "tools/toolchain-dist/images",
-             "tools/toolchain-dist/release-trust")
+# The list beside a tree names its parts that a kit must hold unchanged to judge a checkout (tools/hirsel-ci).
+KIT_TREES = tuple(json.loads(Path(__file__).with_name("kit-inputs.json").read_text()))
 
 
 def kit_key(compiler: str, root: Path = ROOT, remote_client: bytes | None = None) -> str | None:

@@ -255,8 +255,9 @@ every Secret its tests declare, the package is `uncovered`. Secret tests always 
 
 ### Compiler and library changes
 
-A change to `core/core`, a toolchain library, `compiler/`, `runtime/`, `config/schema/` or
-`tools/self-hosting/` can only be judged by a kit built from it. Stage that kit inside the checkout and
+A change to a toolchain library, or to a part that `tools/compiler_cycle/kit-inputs.json` lists beside
+its tree (such as `compiler/`, `runtime/` or `tools/sdk-dist/`), can only be judged by a kit built from
+it. Stage that kit inside the checkout and
 build the runner with it:
 
 ```bash
