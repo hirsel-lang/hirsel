@@ -6,21 +6,36 @@ fn octet_words(n: u64) -> u64 {
     (n + 7) / 8
 }
 
-// Join up to eight bytes into one word.
-fn octet_word(mut l: Lower, octets: List[ir.ValueId], from: u64, to: u64) -> ir.ValueId {
+fn packed_inline_word(
+    mut l: Lower,
+    el: u32,
+    items: List[ir.ValueId],
+    from: u64,
+    to: u64,
+) -> ir.ValueId {
+    let w = types.inline_packed_width(el)
+    let width_bits = w * 8
+    let mask = (1u64 << width_bits) - 1
+    let signed = types.is_signed(el)
     let mut known = 0u64
     let mut word: Option[ir.ValueId] = None
     for i in from .. to {
-        let shift = (i - from) * 8
-        if let Some(bits) = const_value(l, octets[i]) {
-            known = known | (bits & 255) << shift
+        let shift = (i - from) * width_bits
+        if let Some(bits) = const_value(l, items[i]) {
+            known = known | (bits & mask) << shift
             continue
         }
+        let clean = if signed {
+            let m = constant(mut l, mask)
+            wrap(mut l, ir.BitAnd, items[i], m)
+        } else {
+            items[i]
+        }
         let part = if shift == 0 {
-            octets[i]
+            clean
         } else {
             let by = constant(mut l, shift)
-            binary_op(mut l, ir.Shl, types.U64, octets[i], by)
+            binary_op(mut l, ir.Shl, types.U64, clean, by)
         }
         word = Some(
             match word {
@@ -39,18 +54,25 @@ fn octet_word(mut l: Lower, octets: List[ir.ValueId], from: u64, to: u64) -> ir.
     }
 }
 
-fn pack_octets(mut l: Lower, octets: List[ir.ValueId]) -> List[ir.ValueId] {
-    let n = list.len(octets)
-    let mut out: List[ir.ValueId] = list.with_capacity(octet_words(n))
-    for k in 0u64 .. octet_words(n) {
-        let end = if k * 8 + 8 < n {
-            k * 8 + 8
+fn pack_inline(mut l: Lower, el: u32, items: List[ir.ValueId]) -> List[ir.ValueId] {
+    let n = list.len(items)
+    let w = types.inline_packed_width(el)
+    let per = 8 / w
+    let nwords = types.inline_words_count(el, n)
+    let mut out: List[ir.ValueId] = list.with_capacity(nwords)
+    for k in 0u64 .. nwords {
+        let end = if k * per + per < n {
+            k * per + per
         } else {
             n
         }
-        ir.push(mut out, octet_word(mut l, octets, k * 8, end))
+        ir.push(mut out, packed_inline_word(mut l, el, items, k * per, end))
     }
     out
+}
+
+fn pack_octets(mut l: Lower, octets: List[ir.ValueId]) -> List[ir.ValueId] {
+    pack_inline(mut l, types.U8, octets)
 }
 
 // The words an inline array of type `ty` holds, given its elements' words in order.
@@ -61,10 +83,10 @@ fn inline_words(
     take values: Option[List[ir.ValueId]],
 ) -> Option[List[ir.ValueId]] {
     let items = values?
-    if types.octets(c.tys, ty) == None {
-        return Some(items)
+    if let Some((el, _)) = types.inline_parts(c.tys, ty) && types.inline_packed_width(el) != 0 {
+        return Some(pack_inline(mut l, el, items))
     }
-    Some(pack_octets(mut l, items))
+    Some(items)
 }
 
 // The words of a constant of type `ty`; `None` if `bits` do not fill it.
@@ -90,37 +112,75 @@ fn constant_words(
     Some(out)
 }
 
-fn unpack_octets(mut l: Lower, words: List[ir.ValueId], n: u64) -> List[ir.ValueId] {
+fn unpack_inline(mut l: Lower, words: List[ir.ValueId], el: u32, n: u64) -> List[ir.ValueId] {
+    let w = types.inline_packed_width(el)
+    let per = 8 / w
+    let width_bits = w * 8
+    let mask = (1u64 << width_bits) - 1
+    let signed = types.is_signed(el)
     let mut out: List[ir.ValueId] = list.with_capacity(n)
     for i in 0u64 .. n {
-        ir.push(mut out, live_bits(mut l, words[i / 8], i % 8 * 8, 255))
+        let raw = live_bits(mut l, words[i / per], i % per * width_bits, mask)
+        let item = if signed {
+            truncate(mut l, raw, el)
+        } else {
+            raw
+        }
+        ir.push(mut out, item)
     }
     out
 }
 
-fn repeat_octet(mut l: Lower, octet: ir.ValueId, n: u64) -> List[ir.ValueId] {
-    let ones = 0x0101010101010101u64
-    let whole = match const_value(l, octet) {
-        Some(bits) => constant(mut l, int.wrapping_mul(bits & 255, ones)),
+fn unpack_octets(mut l: Lower, words: List[ir.ValueId], n: u64) -> List[ir.ValueId] {
+    unpack_inline(mut l, words, types.U8, n)
+}
+
+fn repeat_packed_inline(mut l: Lower, el: u32, item: ir.ValueId, n: u64) -> List[ir.ValueId] {
+    if n == 0 {
+        return ir.empty_list()
+    }
+    let w = types.inline_packed_width(el)
+    let per = 8 / w
+    let width_bits = w * 8
+    let mask = (1u64 << width_bits) - 1
+    let ones = if w == 1 {
+        0x0101010101010101u64
+    } else if w == 2 {
+        0x0001000100010001u64
+    } else {
+        0x0000000100000001u64
+    }
+    let whole = match const_value(l, item) {
+        Some(bits) => constant(mut l, int.wrapping_mul(bits & mask, ones)),
         None => {
+            let clean = if types.is_signed(el) {
+                let m = constant(mut l, mask)
+                wrap(mut l, ir.BitAnd, item, m)
+            } else {
+                item
+            }
             let every = constant(mut l, ones)
-            wrap(mut l, ir.Mul, octet, every)
+            wrap(mut l, ir.Mul, clean, every)
         }
     }
-    let mut out: List[ir.ValueId] = list.with_capacity(octet_words(n))
-    ir.fill(mut out, n / 8, whole)
-    if n % 8 != 0 {
-        let keep = (1u64 << n % 8 * 8) - 1
+    let mut out: List[ir.ValueId] = list.with_capacity(types.inline_words_count(el, n))
+    ir.fill(mut out, n / per, whole)
+    if n % per != 0 {
+        let keep = (1u64 << n % per * width_bits) - 1
         let last = match const_value(l, whole) {
             Some(bits) => constant(mut l, bits & keep),
             None => {
-                let mask = constant(mut l, keep)
-                wrap(mut l, ir.BitAnd, whole, mask)
+                let m = constant(mut l, keep)
+                wrap(mut l, ir.BitAnd, whole, m)
             }
         }
         ir.push(mut out, last)
     }
     out
+}
+
+fn repeat_octet(mut l: Lower, octet: ir.ValueId, n: u64) -> List[ir.ValueId] {
+    repeat_packed_inline(mut l, types.U8, octet, n)
 }
 
 fn part_address(mut l: Lower, ptr: ir.ValueId, at: u64, width: u64) -> ir.AddressId {
@@ -174,10 +234,20 @@ fn stored_item(
     el: u32,
     at: ir.ValueId,
 ) -> List[ir.ValueId] {
-    if el == types.U8 {
-        return element(m, c, mut l, el, at)
+    if types.inline_packed_width(el) != 0 {
+        let a = packed_address(mut l, at, el)
+        return [load(mut l, a)]
     }
     read_words(mut l, at, 0, words(m, c, el))
+}
+
+fn store_inline_item(mut l: Lower, at: ir.ValueId, el: u32, xs: List[ir.ValueId]) {
+    if types.inline_packed_width(el) != 0 {
+        let a = packed_address(mut l, at, el)
+        emit(mut l, ir.Store(address: a, value: xs[0]))
+    } else {
+        store_words(mut l, at, 0, xs)
+    }
 }
 
 // Element `idx` of the `n` in the inline array at `base`; `Bounds` unless `idx < n`.
