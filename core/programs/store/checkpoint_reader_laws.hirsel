@@ -1,0 +1,525 @@
+// Laws of the checkpoint reader, its cursor and cut hydration (S-03.2), run
+// over a lazy Directory store whose files are opened through a counting port.
+
+type CkrStore {
+    root: Dir,
+    port: Task[()],
+    counts: Latest[(u64, u64)],
+    parent: String,
+    db: Db,
+    dir: Dir,
+    tree: Arc[pages.DirectoryTree],
+    collections: Arc[page_layout.Page],
+    leading: Bytes,
+    high: Bytes
+}
+
+// Small packs, which the reader buffers whole after repeated reads.
+fn ckr_pages() -> AdmShape {
+    AdmShape(pack_bytes: 65536, bulk_rows: 3072, bulk_value: ADM_HOT_VALUE)
+}
+
+fn ckr_blobs() -> AdmShape {
+    AdmShape(pack_bytes: 65536, bulk_rows: 96, bulk_value: 8192)
+}
+
+fn ckr_open(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    shape: AdmShape,
+) -> Result[CkrStore, Error] waits {
+    let mut parent = string.with_capacity(64)
+    let backing = std.dir.create_temp(d, mut parent) ?=> Io
+    let counts = latest.new(arc.new((0u64, 0u64)))
+    let (root, port) = provide.dir(bytes 2097152u64)
+    let served = task.spawn(
+        tasks,
+        bytes 16777216u64,
+        FdCountProxy(backing, port: take port, counts: latest.handle(counts)),
+        fd_count_proxy_run,
+    )
+    std.dir.create_dir(root, "store") ?=> Io
+    adm_build(tasks, host.open_dir(root, "store") ?=> Io, c, r, shape)?
+    let mut options = adm_options(shape)
+    options.create = false
+    let mut db = open_funded(tasks, host.open_dir(root, "store") ?=> Io, c, r, options)?
+    let tables = adm_reopened(mut db)?
+    let snap = snapshot(db)
+    let Some(tree) = view snap.roots.collections.checkpoint else {
+        fail("checkpoint reader laws: reopen did not stay lazy")
+    }
+    Ok(CkrStore(
+        root: take root,
+        port: take served,
+        counts: take counts,
+        parent: take parent,
+        dir: log_directory(db)?,
+        tree: arc.share(tree),
+        collections: arc.share(snap.roots.collections.root),
+        leading: catalog.prefix(tables.bulk.id)?,
+        high: catalog.prefix(tables.bulk.id + 1)?,
+        db: take db,
+    ))
+}
+
+fn ckr_close(d: Dir, take s: CkrStore) -> Result[(), Error] waits {
+    let CkrStore(root: take root, port: take port, parent, db: take db, dir: take dir, ..) = take s
+    drop(take dir)
+    close(take db)?
+    drop(take root)
+    let _ = task.join(take port)
+    std.dir.remove_all(d, parent) ?=> Io
+    Ok(())
+}
+
+fn ckr_files(s: CkrStore) -> u64 {
+    latest.read(s.counts).0
+}
+
+fn ckr_slot() -> Latest[pages.CheckpointReadCache] {
+    latest.new(arc.new(pages.empty_checkpoint_read_cache()))
+}
+
+fn ckr_cursor(
+    s: CkrStore,
+    tree: pages.DirectoryTree,
+    low: Bytes,
+    reverse: bool,
+    take slot: Option[Latest[pages.CheckpointReadCache]],
+) -> Result[manifest.CheckpointCursor, Error] waits {
+    manifest.checkpoint_cursor_cached(
+        s.dir,
+        tree,
+        s.collections,
+        s.leading,
+        low,
+        s.high,
+        reverse,
+        take slot,
+    )
+}
+
+fn ckr_row(shape: AdmShape, key: u64, found: Option[(Bytes, Bytes)]) {
+    let Some((raw_key, row)) = found else {
+        fail("checkpoint cursor ended before row \(key)")
+    }
+    let mut want: Bytes = list.new()
+    for i in 0u64 .. 8 {
+        list.push(mut want, int.truncate(key >> (56 - 8 * i)))
+    }
+    let size = list.len(row)
+    if list.slice(raw_key, list.len(raw_key) - 8, list.len(raw_key)) != want
+        || size < shape.bulk_value
+        || list.slice(row, size - shape.bulk_value, size)
+            != adm_value(key, shape.bulk_value, 71u8) {
+        fail("checkpoint cursor returned a wrong row at \(key)")
+    }
+}
+
+// Reads every row, comparing each with the value the fixture wrote.
+fn ckr_scan(
+    s: CkrStore,
+    shape: AdmShape,
+    tree: pages.DirectoryTree,
+    reverse: bool,
+    take slot: Option[Latest[pages.CheckpointReadCache]],
+) -> Result[(), Error] waits {
+    let mut cursor = ckr_cursor(s, tree, s.leading, reverse, take slot)?
+    for i in 0 .. shape.bulk_rows {
+        let key = if reverse {
+            shape.bulk_rows - 1 - i
+        } else {
+            i
+        }
+        ckr_row(shape, key, manifest.checkpoint_next(s.dir, mut cursor)?)
+    }
+    if manifest.checkpoint_next(s.dir, mut cursor)? != None {
+        fail("checkpoint cursor returned a row past the table")
+    }
+    manifest.close_checkpoint_cursor(take cursor)
+}
+
+// Once a cursor publishes, neither it nor its reader may keep the cache it
+// replaced: the law holds the only other reference and must be able to take
+// the superseded value, and the metadata under it when that changed too. The
+// cursor starts from a warm cache, so its reader has a handle to go stale.
+@test
+fn checkpoint_cursor_releases_each_superseded_cache(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    for shape in [ckr_pages(), ckr_blobs(), adm_inline()] {
+        let s = ckr_open(d, tasks, c, r, shape)?
+        for reverse in [false, true] {
+            let slot = ckr_slot()
+            let mut warm = ckr_cursor(s, s.tree, s.leading, !reverse, Some(latest.handle(slot)))?
+            for _ in 0 .. 8u64 {
+                let _ = manifest.checkpoint_next(s.dir, mut warm)?
+            }
+            manifest.close_checkpoint_cursor(take warm)?
+            if latest.read(slot).cached_bytes == 0 {
+                fail("the warm cursor cached nothing")
+            }
+            let mut cursor = ckr_cursor(s, s.tree, s.leading, reverse, Some(latest.handle(slot)))?
+            let mut flushes = 0u64
+            let mut held = latest.read(slot)
+            for i in 0 .. shape.bulk_rows {
+                let key = if reverse {
+                    shape.bulk_rows - 1 - i
+                } else {
+                    i
+                }
+                ckr_row(shape, key, manifest.checkpoint_next(s.dir, mut cursor)?)
+                let now = latest.read(slot)
+                if now.cached_bytes == held.cached_bytes {
+                    continue
+                }
+                flushes += 1
+                let before = replace(mut held, arc.share(now))
+                let same_meta = map.len(before.meta.nodes) == map.len(now.meta.nodes)
+                    && map.len(before.meta.packs_raw) == map.len(now.meta.packs_raw)
+                let Ok(take old) = arc.try_unwrap(take before) else {
+                    fail("flush \(flushes) at row \(key) left the superseded cache held")
+                }
+                let pages.CheckpointReadCache(meta: take meta, ..) = take old
+                if !same_meta {
+                    let Ok(_) = arc.try_unwrap(take meta) else {
+                        fail("flush \(flushes) at row \(key) left superseded metadata held")
+                    }
+                }
+            }
+            manifest.close_checkpoint_cursor(take cursor)?
+            if flushes < 2 {
+                fail("the scan published \(flushes) times; the law needs a multi-batch scan")
+            }
+            ckr_scan(s, shape, s.tree, reverse, Some(latest.handle(slot)))?
+            ckr_scan(s, shape, s.tree, reverse, None)?
+        }
+        ckr_close(d, take s)?
+    }
+    Ok(())
+}
+
+fn ckr_hydration(s: CkrStore, plain: bool) -> Result[manifest.CutHydration, Error] waits {
+    let DiskDb(state) = view s.db.mode else {
+        fail("checkpoint reader laws: no disk state")
+    }
+    let Some(lazy) = view state.lazy else {
+        fail("checkpoint reader laws: the store is resident")
+    }
+    let Some(record) = view lazy.checkpoint else {
+        fail("checkpoint reader laws: the store is resident")
+    }
+    let mut roots = types.capacity(pages.state_roots(types.capacity(current_state(s.db))?))?
+    if plain {
+        for i in 0 .. list.len(roots) {
+            roots[i].collections.checkpoint = Some(arc.new(manifest.law_unindexed(s.tree)))
+        }
+    }
+    manifest.begin_hydration(
+        s.dir,
+        s.db.store,
+        record,
+        roots,
+        arc.new(pages.empty_checkpoint_read_cache()),
+        map.new(),
+        65536,
+    )
+}
+
+fn ckr_release(mut walk: manifest.CutHydration) {
+    let mut done = false
+    for _ in 0 .. 4096u64 {
+        done = manifest.release_hydration_cache(mut walk, 320)
+        if done {
+            break
+        }
+    }
+    if !done || !manifest.law_hydration_drained(walk) {
+        fail("hydration teardown left buffers behind")
+    }
+}
+
+fn ckr_hydrate(s: CkrStore, plain: bool) -> Result[Map[u64, Arc[page_layout.Page]], Error] waits {
+    let mut walk = ckr_hydration(s, plain)?
+    while !manifest.hydration_units(mut walk, 64)? forever {}
+    if !manifest.law_hydration_inventory(walk) {
+        fail("a full hydration lost count of its buffers")
+    }
+    ckr_release(mut walk)
+    let manifest.HydratedCut(loaded: take loaded, ..) = manifest.finish_hydration(take walk)?
+    Ok(take loaded)
+}
+
+fn ckr_same_pages(a: Map[u64, Arc[page_layout.Page]], b: Map[u64, Arc[page_layout.Page]]) -> bool {
+    if map.len(a) != map.len(b) {
+        return false
+    }
+    for (stamp, page) in a {
+        let Some(other) = map.get(b, stamp) else {
+            return false
+        }
+        if page_layout.payload(page_layout.image_of(page))
+            != page_layout.payload(page_layout.image_of(other)) {
+            return false
+        }
+    }
+    true
+}
+
+type CkrStep: key = CkrDone | CkrRefused | CkrRaised
+
+// Runs one bounded step in its own unit. Some page code raises Capacity and
+// ends the unit, which then must close every file the step had open.
+fn ckr_bounded[X: send](
+    tasks: Tasks,
+    s: CkrStore,
+    budget: u64,
+    idle: u64,
+    name: String,
+    take job: X,
+    f: fn(take X) -> Result[CkrStep, Error] waits,
+) -> CkrStep waits {
+    let running = task.spawn(tasks, bytes 33554432, take job, f)
+    let step = match task.join(take running) {
+        Ok(Ok(seen)) => seen,
+        Ok(Error(e)) => fail("\(name) at \(budget) bytes: \(refusal_text(e))"),
+        Error(Failed(causes)) => match manifest.raised_capacity(causes) {
+            Some(_) => CkrRaised,
+            None => fail("\(name) at \(budget) bytes: \(task.causes_text(causes))"),
+        },
+        Error(Cancelled(_)) => fail("\(name) at \(budget) bytes was cancelled"),
+    }
+    // The port answers in order, so any answer to this follows every close.
+    match host.stat(s.dir, "barrier") {
+        Ok(_) | Error(NotFound) => (),
+        Error(_) => fail("the counting port refused a stat"),
+    }
+    let left = ckr_files(s)
+    if left != idle {
+        fail("\(name) at \(budget) bytes left \(left - idle) files open")
+    }
+    step
+}
+
+fn ckr_step(run: Result[Result[(), Error], Capacity]) -> Result[CkrStep, Error] {
+    match run {
+        Ok(Ok(())) => Ok(CkrDone),
+        Ok(Error(Full(_))) | Error(_) => Ok(CkrRefused),
+        Ok(Error(e)) => Error(clone(e)),
+    }
+}
+
+type CkrOpen: send {
+    dir: Dir,
+    tree: pages.DirectoryTree,
+    budget: u64
+}
+
+fn ckr_open_step(take job: CkrOpen) -> Result[CkrStep, Error] waits {
+    let run = bound bytes job.budget {
+        ckr_open_sound(job.dir, job.tree)
+    }
+    ckr_step(run)
+}
+
+fn ckr_open_sound(d: Dir, tree: pages.DirectoryTree) -> Result[(), Error] waits {
+    let (sound, _) = manifest.law_open_reader(d, tree)?
+    if !sound {
+        fail("an open lost a buffer or node")
+    }
+    Ok(())
+}
+
+type CkrScan: send {
+    dir: Dir,
+    cursor: manifest.CheckpointCursor,
+    shape: AdmShape,
+    budget: u64
+}
+
+fn ckr_scan_step(take job: CkrScan) -> Result[CkrStep, Error] waits {
+    let CkrScan(dir: take dir, cursor: take owned, shape, budget) = take job
+    let mut cursor = take owned
+    let run = bound bytes budget {
+        ckr_steps(dir, shape, mut cursor)
+    }
+    manifest.close_checkpoint_cursor(take cursor)?
+    ckr_step(run)
+}
+
+type CkrHydrate: send {
+    walk: manifest.CutHydration,
+    counts: Latest[(u64, u64)],
+    idle: u64,
+    budget: u64
+}
+
+fn ckr_hydrate_step(take job: CkrHydrate) -> Result[CkrStep, Error] waits {
+    let CkrHydrate(walk: take owned, counts: take counts, idle, budget) = take job
+    let mut walk = take owned
+    let run = bound bytes budget {
+        ckr_walk(mut walk)
+    }
+    if !manifest.law_hydration_inventory(walk) {
+        fail("hydration at \(budget) bytes lost a buffer or node")
+    }
+    let released = bound bytes 0 {
+        ckr_release(mut walk)
+    }
+    if let Error(_) = released {
+        fail("hydration teardown allocated")
+    }
+    if latest.read(counts).0 != idle + manifest.law_hydration_open_packs(walk) {
+        fail("hydration at \(budget) bytes dropped an open file")
+    }
+    let _ = manifest.finish_hydration(take walk)?
+    ckr_step(run)
+}
+
+// Whatever byte budget refuses an open, a scan or a hydration, no file stays
+// open and no buffer or node leaves the teardown lists, and the same store and
+// cache slot then serve everything. Teardown itself allocates nothing.
+@test
+fn checkpoint_reader_refusals_keep_files_and_inventory(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    for shape in [ckr_pages(), ckr_blobs()] {
+        let s = ckr_open(d, tasks, c, r, shape)?
+        let whole = ckr_hydrate(s, false)?
+        let idle = ckr_files(s)
+        // No cached head: the open reads the checkpoint head itself.
+        let bare = manifest.law_uncached(s.tree)
+        let mut returned = [0u64, 0u64, 0u64]
+        let mut passed = [0u64, 0u64, 0u64]
+        let mut budget = 64u64
+        while budget < 16777216 limit 256 {
+            let slot = ckr_slot()
+            let cursor = ckr_cursor(s, bare, s.leading, false, Some(latest.handle(slot)))?
+            let steps = [
+                ckr_bounded(
+                    tasks,
+                    s,
+                    budget,
+                    idle,
+                    "open",
+                    CkrOpen(dir: s.dir, tree: clone(bare), budget),
+                    ckr_open_step,
+                ),
+                ckr_bounded(
+                    tasks,
+                    s,
+                    budget,
+                    idle,
+                    "scan",
+                    CkrScan(dir: s.dir, cursor: take cursor, shape, budget),
+                    ckr_scan_step,
+                ),
+                ckr_bounded(
+                    tasks,
+                    s,
+                    budget,
+                    idle,
+                    "hydration",
+                    CkrHydrate(
+                        walk: ckr_hydration(s, false)?,
+                        counts: latest.handle(s.counts),
+                        idle,
+                        budget,
+                    ),
+                    ckr_hydrate_step,
+                ),
+            ]
+            for i in 0 .. 3u64 {
+                match steps[i] {
+                    CkrDone => {
+                        passed[i] += 1
+                    },
+                    CkrRefused => {
+                        returned[i] += 1
+                    },
+                    CkrRaised => (),
+                }
+            }
+            ckr_scan(s, shape, bare, false, Some(latest.handle(slot)))?
+            budget += budget / 4
+        }
+        for i in 0 .. 3u64 {
+            if returned[i] == 0 || passed[i] == 0 {
+                fail("step \(i): \(returned[i]) returned refusals and \(passed[i]) passes")
+            }
+        }
+        if !ckr_same_pages(whole, ckr_hydrate(s, false)?) {
+            fail("hydration after refusals differs")
+        }
+        ckr_close(d, take s)?
+    }
+    Ok(())
+}
+
+fn ckr_steps(
+    dir: Dir,
+    shape: AdmShape,
+    mut cursor: manifest.CheckpointCursor,
+) -> Result[(), Error] waits {
+    for key in 0 .. shape.bulk_rows / 2 {
+        ckr_row(shape, key, manifest.checkpoint_next(dir, mut cursor)?)
+    }
+    Ok(())
+}
+
+fn ckr_walk(mut walk: manifest.CutHydration) -> Result[(), Error] waits {
+    while !manifest.hydration_units(mut walk, 16)? forever {}
+    Ok(())
+}
+
+// A tree read by pointer alone gives the rows and pages the index gives. It
+// binds no cache slot, and a fault names the pack that was read, never pack 0.
+@test
+fn checkpoint_without_an_index_reads_the_same_tree(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    for shape in [ckr_pages(), ckr_blobs()] {
+        let s = ckr_open(d, tasks, c, r, shape)?
+        let plain = manifest.law_unindexed(s.tree)
+        let idle = ckr_files(s)
+        for reverse in [false, true] {
+            let slot = ckr_slot()
+            ckr_scan(s, shape, plain, reverse, Some(latest.handle(slot)))?
+            ckr_scan(s, shape, plain, reverse, None)?
+            ckr_scan(s, shape, s.tree, reverse, None)?
+            let held = latest.read(slot)
+            if held.index.pack != 0 || held.cached_bytes != 0 {
+                fail("a tree without an index bound the read cache")
+            }
+        }
+        if !ckr_same_pages(ckr_hydrate(s, false)?, ckr_hydrate(s, true)?) {
+            fail("hydration without an index differs")
+        }
+        let missing = 999999u64
+        let lost = manifest.paged_pack_path(missing)?
+        let (dangling, absent) = manifest.law_fault_files(s.dir, plain, s.tree.root, missing)?
+        if dangling != manifest.paged_pack_path(s.tree.root.pack)? || absent != lost {
+            fail("faults without an index name \(dangling) and \(absent)")
+        }
+        let (_, indexed) = manifest.law_fault_files(s.dir, s.tree, s.tree.root, missing)?
+        if indexed != lost {
+            fail("an indexed fault names \(indexed)")
+        }
+        if ckr_files(s) != idle {
+            fail("the reads left \(ckr_files(s) - idle) files open")
+        }
+        ckr_close(d, take s)?
+    }
+    Ok(())
+}

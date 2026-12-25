@@ -133,7 +133,10 @@ fn checkpoint_frame_file(
     let name = paged_pack_path(expected.pack)?
     check_frame_row(name, indexed, expected, class)?
     let (take file, size) = open_frame_pack(d, name)?
-    check_frame_extent(name, expected, size)?
+    if let Error(take e) = check_frame_extent(name, expected, size) {
+        let _ = host.close(take file)
+        return Error(take e)
+    }
     Ok(take file)
 }
 
@@ -167,7 +170,13 @@ fn open_frame_pack(d: Dir, name: String) -> Result[(HostFile, u64), store.Error]
         Error(NotFound) => return Error(format.disk_fault(name, 0, Absent)),
         Error(e) => return Error(Io(e)),
     }
-    let size = disk_io(host.stat_file(mut file))?.size
+    let size = match disk_io(host.stat_file(mut file)) {
+        Ok(info) => info.size,
+        Error(take e) => {
+            let _ = host.close(take file)
+            return Error(take e)
+        },
+    }
     Ok((take file, size))
 }
 
@@ -267,7 +276,7 @@ fn checkpoint_leaf(
     loop forever {
         if ptr.stamp >= tree.next_stamp {
             return Error(format.disk_fault(
-                source.path,
+                reader_fault_path(source, ptr.pack)?,
                 tree.index.node.offset,
                 Dangling(ptr.stamp),
             ))
@@ -335,7 +344,11 @@ fn checkpoint_value_reader(
                 mut zstd,
             )?
             let TieredValue(row) = view frame.payload else {
-                return Error(format.disk_fault(source.path, body.offset, Malformed))
+                return Error(format.disk_fault(
+                    reader_fault_path(source, body.pack)?,
+                    body.offset,
+                    Malformed,
+                ))
             }
             Ok(Some(clone(row)))
         },
@@ -397,7 +410,13 @@ fn checkpoint_leaf_cached(
     let mut expected: Option[u8] = None
     loop forever {
         if ptr.stamp >= tree.next_stamp {
-            let path = paged_pack_path(tree.index.pack)?
+            let path = paged_pack_path(
+                if tree.index.pack != 0 {
+                    tree.index.pack
+                } else {
+                    ptr.pack
+                },
+            )?
             return Error(format.disk_fault(path, tree.index.node.offset, Dangling(ptr.stamp)))
         }
         let page: Arc[page_layout.Page] = if domain == Collection {
@@ -721,7 +740,11 @@ fn checkpoint_collection_reader(
         return Ok(None)
     }
     let Some(PageEdge(child)) = page_layout.owning_edge(image, slot) else {
-        return Error(format.disk_fault(source.path, parent.offset, Malformed))
+        return Error(format.disk_fault(
+            reader_fault_path(source, parent.pack)?,
+            parent.offset,
+            Malformed,
+        ))
     }
     if child.stamp == 0 {
         return Ok(None)
@@ -745,7 +768,7 @@ fn checkpoint_rank(
     loop forever {
         if ptr.stamp >= tree.next_stamp {
             return Error(format.disk_fault(
-                source.path,
+                reader_fault_path(source, ptr.pack)?,
                 tree.index.node.offset,
                 Dangling(ptr.stamp),
             ))
@@ -959,24 +982,36 @@ pkg fn flush_checkpoint_pin_session(
         let mut r = take opened
         if let Some(slot) = view session.cache_slot {
             reader_publish_cache(mut r, slot, false, take new_frames)
-            session.shared = Some(latest.read(slot))
+            let current = latest.read(slot)
+            session.shared = if !current.retired && current.index.pack != 0 {
+                Some(take current)
+            } else {
+                None
+            }
         }
         return close_checkpoint_reader(take r)
     }
     if let Some(slot) = view session.cache_slot {
         if map.len(new_frames) != 0 {
             let held = latest.read(slot)
-            pages.publish_checkpoint_read_cache(
-                slot,
-                false,
-                held.store,
-                held.index,
-                held.meta.head,
-                map.new(),
-                map.new(),
-                take new_frames,
-            )
-            session.shared = Some(latest.read(slot))
+            if !held.retired && held.index.pack != 0 {
+                pages.publish_checkpoint_read_cache(
+                    slot,
+                    false,
+                    held.store,
+                    held.index,
+                    held.meta.head,
+                    map.new(),
+                    map.new(),
+                    take new_frames,
+                )
+            }
+            let current = latest.read(slot)
+            session.shared = if !current.retired && current.index.pack != 0 {
+                Some(take current)
+            } else {
+                None
+            }
         }
     }
     Ok(())
@@ -1070,9 +1105,7 @@ pkg fn checkpoint_pin_in_session(
     }
     let name = paged_pack_path(identity.pack)?
     let need_reopen = match view session.reader {
-        Some(
-            r,
-        ) => !types.same(r.id.hi, r.id.lo, tree.store.hi, tree.store.lo) || r.root != tree.index,
+        Some(r) => !reader_matches_tree(r, tree),
         None => true,
     }
     if need_reopen {

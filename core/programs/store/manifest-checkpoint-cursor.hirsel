@@ -11,8 +11,6 @@ pkg opaque type CheckpointCursor: send {
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
     shared: Option[Arc[pages.CheckpointReadCache]],
     local: Map[(u64, u64), Arc[format.TieredFrame]],
-    dirty_frames: u64,
-    path: String,
     low: Bytes,
     high: Option[Bytes],
     reverse: bool,
@@ -93,18 +91,32 @@ fn cursor_flush_cache(mut cursor: CheckpointCursor, force: bool) {
     let Some(slot) = view cursor.cache_slot else {
         return ()
     }
+    if cursor.tree.index.pack == 0 {
+        map.clear(mut cursor.local)
+        cursor.shared = None
+        return ()
+    }
     let has_dirty_bulk = match view cursor.reader {
-        Some(r) => list.len(r.dirty_packs) != 0,
+        Some(r) => reader_has_dirty_packs(r),
         None => false,
     }
-    if !force && !has_dirty_bulk && cursor.dirty_frames < CURSOR_PUBLISH_BATCH {
+    if !force && !has_dirty_bulk && map.len(cursor.local) < CURSOR_PUBLISH_BATCH {
         return ()
     }
     let new_frames = replace(mut cursor.local, map.new())
-    cursor.dirty_frames = 0
     if let Some(mut reader) = cursor.reader {
         reader_publish_cache(mut reader, slot, true, take new_frames)
-        cursor.shared = Some(latest.read(slot))
+        let current = latest.read(slot)
+        cursor
+            .shared = if pages.checkpoint_read_cache_matches(
+            current,
+            cursor.tree.store,
+            cursor.tree.index,
+        ) {
+            Some(take current)
+        } else {
+            None
+        }
     } else if map.len(new_frames) != 0 {
         let held = latest.read(slot)
         if pages.checkpoint_read_cache_matches(held, cursor.tree.store, cursor.tree.index) {
@@ -118,13 +130,27 @@ fn cursor_flush_cache(mut cursor: CheckpointCursor, force: bool) {
                 map.new(),
                 take new_frames,
             )
-            cursor.shared = Some(latest.read(slot))
+            let current = latest.read(slot)
+            cursor
+                .shared = if pages.checkpoint_read_cache_matches(
+                current,
+                cursor.tree.store,
+                cursor.tree.index,
+            ) {
+                Some(take current)
+            } else {
+                None
+            }
+        } else {
+            cursor.shared = None
         }
     }
 }
 
 fn cursor_close_reader(mut cursor: CheckpointCursor) -> Result[(), store.Error] waits {
     cursor_flush_cache(mut cursor, true)
+    cursor.shared = None
+    map.clear(mut cursor.local)
     if let Some(take opened) = replace(mut cursor.reader, None) {
         return close_checkpoint_reader(take opened)
     }
@@ -156,7 +182,7 @@ fn push_checkpoint_position(
     cursor_ensure_reader(d, mut cursor)?
     let image = match cursor.reader {
         Some(mut opened) => recovery_page_image_named(mut opened, ptr, Collection, path)?,
-        None => return Error(format.disk_fault(cursor.path, 0, Absent)),
+        None => return Error(format.disk_fault(path, ptr.offset, Absent)),
     }
     let level = page_layout.level(image)
     if level >= 65 || (option.is_some(height) && height != Some(level)) {
@@ -166,15 +192,13 @@ fn push_checkpoint_position(
         Ok(take attached) => take attached,
         Error(_) => return Error(format.disk_fault(path, ptr.offset, Malformed)),
     }
-    if option.is_some(cursor.cache_slot) {
+    if option.is_some(cursor.cache_slot) && cursor.tree.index.pack != 0 {
         let frame = arc
             .new(format.TieredFrame(
             identity: format.tiered_frame_id(TieredPage(ptr)),
             payload: TieredImage(arc.share(page)),
         ))
-        if pages.record_decoded(mut cursor.local, frame) {
-            cursor.dirty_frames += 1
-        }
+        let _ = pages.record_decoded(mut cursor.local, frame)
         cursor_flush_cache(mut cursor, false)
     }
     push_hot_position(mut cursor, Some(ptr), take page)
@@ -226,10 +250,20 @@ pkg fn checkpoint_cursor_mode(
     take cache_slot: Option[Latest[pages.CheckpointReadCache]],
     allow_bulk: bool,
 ) -> Result[CheckpointCursor, store.Error] waits {
-    let path = paged_pack_path(tree.index.pack)?
-    let shared: Option[Arc[pages.CheckpointReadCache]] = match view cache_slot {
-        Some(slot) => Some(latest.read(slot)),
-        None => None,
+    let shared: Option[Arc[pages.CheckpointReadCache]] = if tree.index.pack == 0 {
+        None
+    } else {
+        match view cache_slot {
+            Some(slot) => {
+                let held = latest.read(slot)
+                if pages.checkpoint_read_cache_matches(held, tree.store, tree.index) {
+                    Some(take held)
+                } else {
+                    None
+                }
+            },
+            None => None,
+        }
     }
     let mut cursor = CheckpointCursor(
         tree: clone(tree),
@@ -237,8 +271,6 @@ pkg fn checkpoint_cursor_mode(
         cache_slot: take cache_slot,
         shared: take shared,
         local: map.new(),
-        dirty_frames: 0,
-        path: take path,
         low: list.new(),
         high: None,
         reverse,
@@ -389,7 +421,11 @@ pkg fn checkpoint_next(
                 }
                 let loaded = match cursor.reader {
                     Some(mut opened) => reader_load_blob(mut opened, body),
-                    None => Error(format.disk_fault(cursor.path, 0, Absent)),
+                    None => Error(format.disk_fault(
+                        paged_pack_path(body.pack)?,
+                        body.offset,
+                        Absent,
+                    )),
                 }
                 let blob_arc = match take loaded {
                     Ok(take b) => take b,
@@ -398,15 +434,13 @@ pkg fn checkpoint_next(
                         return Error(take e)
                     },
                 }
-                if option.is_some(cursor.cache_slot) {
+                if option.is_some(cursor.cache_slot) && cursor.tree.index.pack != 0 {
                     let frame = arc
                         .new(format.TieredFrame(
                         identity: format.tiered_frame_id(TieredBlob(body)),
                         payload: TieredValue(arc.share(blob_arc)),
                     ))
-                    if pages.record_decoded(mut cursor.local, frame) {
-                        cursor.dirty_frames += 1
-                    }
+                    let _ = pages.record_decoded(mut cursor.local, frame)
                     cursor_flush_cache(mut cursor, false)
                 }
                 checkpoint_copy(blob_arc)?

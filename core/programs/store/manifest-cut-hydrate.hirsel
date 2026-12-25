@@ -1,5 +1,6 @@
 pkg type CutHydration: send {
     reader: CheckpointReader,
+    shared: Option[Arc[pages.CheckpointReadCache]],
     empty: Arc[page_layout.Page],
     stack: List[(Arc[page_layout.Page], u64)],
     loaded: Map[u64, Arc[page_layout.Page]],
@@ -43,18 +44,27 @@ pkg fn begin_hydration(
     types.capacity(map.try_reserve(mut ready, frames))?
     types.capacity(map.try_reserve(mut charged, frames))?
     types.capacity(list.try_reserve(mut release, frames))?
+    let matched_shared: Option[Arc[pages.CheckpointReadCache]] = match view backing {
+        Some(
+            tree,
+        ) if pages.checkpoint_read_cache_matches(
+            shared,
+            tree.store,
+            tree.index,
+        ) => Some(take shared),
+        _ => None,
+    }
+    let reader_shared: Option[Arc[pages.CheckpointReadCache]] = match view matched_shared {
+        Some(held) => Some(arc.share(held)),
+        None => None,
+    }
     let reader = match view backing {
-        Some(tree) => open_checkpoint_reader_with_cache(d, tree, Some(take shared), true)?,
-        None => open_checkpoint_reader_mode(
-            d,
-            id,
-            option.unwrap(record.checkpoint),
-            record.next_stamp,
-            true,
-        )?,
+        Some(tree) => open_checkpoint_reader_with_cache(d, tree, take reader_shared, true)?,
+        None => open_checkpoint_reader_option(d, id, record.checkpoint, record.next_stamp, true)?,
     }
     Ok(CutHydration(
         reader: take reader,
+        shared: take matched_shared,
         empty: page_layout.empty(0, 0, Collection),
         stack: take stack,
         loaded: take ready,
@@ -76,7 +86,7 @@ pkg fn hydration_units(mut walk: CutHydration, units: u64) -> Result[bool, store
         }
         let image = page_layout.image_of(page)
         let stamp = page_layout.stamp(image)
-        let cached = match view walk.reader.shared {
+        let cached = match view walk.shared {
             Some(shared) => Some(view shared.decoded),
             None => None,
         }
@@ -122,7 +132,7 @@ pkg fn hydration_units(mut walk: CutHydration, units: u64) -> Result[bool, store
                 slot += 1
                 if let ColdBlob(ptr) = edge {
                     if !map.contains(walk.blobs, ptr.stamp) {
-                        let found = match view walk.reader.shared {
+                        let found = match view walk.shared {
                             Some(shared) => pages.decoded_blob(shared.decoded, ptr),
                             None => None,
                         }
@@ -143,7 +153,7 @@ pkg fn hydration_units(mut walk: CutHydration, units: u64) -> Result[bool, store
             }
         }
         if !descend {
-            let cache = clone(walk.reader.shared)
+            let cache = clone(walk.shared)
             let decoded = match view cache {
                 Some(shared) => Some(view shared.decoded),
                 None => None,
@@ -198,6 +208,7 @@ pkg fn catch_up_hydration(
 // Bulk reads have already closed their files. Retire the buffers in
 // batches before closing the remaining handles and swapping holder roots.
 pkg fn release_hydration_cache(mut walk: CutHydration, units: u64) -> bool {
+    walk.shared = None
     if !list.is_empty(walk.blob_keys) {
         for _ in 0 .. order.min(units, 2048) {
             let Some(stamp) = list.pop(mut walk.blob_keys) else {
@@ -207,20 +218,32 @@ pkg fn release_hydration_cache(mut walk: CutHydration, units: u64) -> bool {
         }
         return false
     }
-    let packs = order.min(list.len(walk.reader.dirty_packs), order.min(units, 48))
-    for _ in 0 .. packs {
-        let Some(seq) = list.pop(mut walk.reader.dirty_packs) else {
-            break
+    if map.len(walk.blobs) != 0 {
+        let mut remaining = order.min(units, 2048)
+        while remaining != 0 && map.len(walk.blobs) != 0 limit 32 {
+            let batch = order.min(remaining, 64)
+            let mut keys: Inline[u64, 64] = [0; 64]
+            let mut count = 0u64
+            for (stamp, _) in walk.blobs {
+                if count >= batch {
+                    break
+                }
+                keys[count] = stamp
+                count += 1
+            }
+            if count == 0 {
+                break
+            }
+            for i in 0 .. count {
+                let _ = map.remove(mut walk.blobs, keys[i])
+            }
+            remaining -= count
         }
-        let _ = map.remove(mut walk.reader.packs, seq)
-    }
-    for _ in 0 .. order.min(units - packs, 1024) {
-        let Some(key) = list.pop(mut walk.reader.dirty_nodes) else {
-            break
+        if map.len(walk.blobs) != 0 {
+            return false
         }
-        let _ = map.remove(mut walk.reader.nodes, key)
     }
-    list.is_empty(walk.reader.dirty_packs) && list.is_empty(walk.reader.dirty_nodes)
+    reader_drain_buffered_cache(mut walk.reader, units)
 }
 
 pkg type HydratedCut: send {
