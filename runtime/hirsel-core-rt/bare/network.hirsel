@@ -46,12 +46,30 @@ fn unix_root_row(rows: u64, count: u64, label: u64, n: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn root_slot(slots: u64, mask: u64, label: u64, n: u64) -> u64 noalloc {
+    let mut i = grant_hash(label, n) & mask
+    let mut r = rt.load64(slots + 8 * i)
+    let mut found = false
+    while r != 0 && !found {
+        let u = rt.borrow(NetUnixRule, r)
+        found = u.label_len == n && equal(u.text, label, n)
+        if !found {
+            i = (i + 1) & mask
+            r = rt.load64(slots + 8 * i)
+        }
+    }
+    slots + 8 * i
+}
+
+@private_kernel
 fn net_grant(rows: u64, count: u64) -> bool noalloc {
     let mut ok = net_rule_layout_ok()
         && count <= 0x1745d1745d1745d
         && valid_span(rows, count * bytes[NetIpRule])
     let mut i = 0
     let mut rules = 0
+    let mut roots = 0
+    let mut leaves = false
     while ok && i < count {
         let r = rows + i * bytes[NetIpRule]
         let ip = rt.borrow(NetIpRule, r)
@@ -82,13 +100,14 @@ fn net_grant(rows: u64, count: u64) -> bool noalloc {
                 && core_utf8(u.text, u.label_len)
                 && core_utf8(u.text + u.label_len, u.text_len - u.label_len)
             if ok && kind == 5 {
+                roots = roots + 1
                 ok = u.direction == 0u8
-                    && unix_root_row(rows, i, u.text, u.label_len) == 0
                     && (
                         rt.load8(u.text + u.label_len) == 47
                             || (u.text_len == u.label_len + 1 && rt.load8(u.text + u.label_len) == 46)
                     )
             } else if ok {
+                leaves = true
                 ok = u.direction <= 3u8 && safe_leaf(u.text + u.label_len, u.text_len - u.label_len)
             }
         } else {
@@ -116,14 +135,30 @@ fn net_grant(rows: u64, count: u64) -> bool noalloc {
         }
         i = i + 1
     }
-    i = 0
-    while ok && i < count {
-        let r = rows + bytes[NetUnixRule] * i
-        let u = rt.borrow(NetUnixRule, r)
-        if u.kind == 4u8 {
-            ok = unix_root_row(rows, count, u.text, u.label_len) != 0
+    if ok && rules != 0 && (leaves || roots != 0) {
+        let cap = grant_slots(roots)
+        let local = rt.stack_alloc(4096, 8)
+        let slots = if cap <= 512 { local } else { core_pages(cap * 8) }
+        if cap <= 512 { rt.zero(slots, cap * 8) }
+        ok = slots != 0 && roots != 0
+        let mut kind = 5
+        while ok && kind >= 4 {
+            i = 0
+            while ok && i < count {
+                let r = rows + bytes[NetUnixRule] * i
+                let u = rt.borrow(NetUnixRule, r)
+                if rt.u64(u.kind) == kind {
+                    let slot = root_slot(slots, cap - 1, u.text, u.label_len)
+                    if kind == 5 {
+                        ok = rt.load64(slot) == 0
+                        rt.store64(slot, r)
+                    } else { ok = rt.load64(slot) != 0 }
+                }
+                i = i + 1
+            }
+            kind = kind - 1
         }
-        i = i + 1
+        if cap > 512 { release(slots, cap * 8) }
     }
     ok && rules != 0
 }
@@ -259,39 +294,78 @@ fn ip_address(addr: u64, family: u64, hi: u64, lo: u64, port: u64) -> u64 noallo
     }
 }
 
+// Select the first permitted interval at or after start, clipped to
+// [start, end). Rules may overlap and need not be in port order.
+@private_kernel
+fn bind_interval(input: u64, role: u64, family: u64, hi: u64, lo: u64, start: u64, end: u64, cursor: u64) -> u64 noalloc {
+    let os = rt.borrow(OsConfig, input)
+    let mut first = end
+    let mut last = end
+    let mut i = if cursor == 0 { 0 } else { rt.load64(cursor) }
+    while i < os.net_rules_len && (cursor == 0 || first == end) {
+        let r = os.net_rules + i * bytes[NetIpRule]
+        let ip = rt.borrow(NetIpRule, r)
+        let a = rt.u64(ip.first)
+        let b = rt.u64(ip.last) + 1
+        if rt.u64(ip.kind) == role && rt.u64(ip.family) == family && b > start && a < end && covers_ip(r, hi, lo) {
+            let low = if a < start { start } else { a }
+            let high = if b > end { end } else { b }
+            if low < first || (low == first && high > last) {
+                first = low
+                last = high
+            }
+        }
+        i = i + 1
+    }
+    if cursor != 0 { rt.store64(cursor, i) }
+    first | (last << 32)
+}
+
 @private_kernel
 fn bind_ip(state: u64, fd: u64, role: u64, family: u64, hi: u64, lo: u64, port: u64, addr: u64, size: u64) -> u64 noalloc {
-    let t = rt.borrow(TapeRun, state)
-    let os = rt.borrow(OsConfig, t.input)
+    let input = rt.borrow(TapeRun, state).input
+    let os = rt.borrow(OsConfig, input)
     let mut unrestricted = port != 0
+    let mut sorted = true
+    let mut previous = 0
     let mut i = 0
     while !unrestricted && i < os.net_rules_len {
         let r = os.net_rules + i * bytes[NetIpRule]
         let ip = rt.borrow(NetIpRule, r)
-        unrestricted = rt.u64(ip.kind) == role
-            && rt.u64(ip.family) == family
-            && covers_ip(r, hi, lo)
-            && ip.first <= 1u16
-            && ip.last == 65535u16
+        if rt.u64(ip.kind) == role && rt.u64(ip.family) == family && covers_ip(r, hi, lo) {
+            unrestricted = ip.first <= 1u16 && ip.last == 65535u16
+            sorted = sorted && rt.u64(ip.first) >= previous
+            previous = rt.u64(ip.first)
+        }
         i = i + 1
     }
-    if unrestricted { hirsel_core_host_bind(fd, addr, size) }
-    else {
+    if unrestricted {
+        hirsel_core_host_bind(fd, addr, size)
+    } else {
         let seed = rt.stack_alloc(8, 8)
         let mut err = 0 - 5
         if hirsel_core_host_getrandom(seed, 8, 0) == 8 {
             let busy = if core_family() == 2 { 98 } else { 48 }
             err = 0 - busy
-            let mut candidate = rt.load16(seed)
-            if candidate == 0 { candidate = 1 }
-            i = 0
-            while rt.sys_errno(err) == busy && i < 65535 {
-                if allows_ip(state, role, family, hi, lo, candidate) {
-                    rt.store16(addr + 2, swap(candidate) >> 16)
+            let mut start = rt.load16(seed)
+            if start == 0 { start = 1 }
+            rt.store64(seed, 0)
+            let cursor = if sorted { seed } else { 0 }
+            let mut next = start
+            let mut end = 65536
+            while rt.sys_errno(err) == busy && next < end {
+                let span = bind_interval(input, role, family, hi, lo, next, end, cursor)
+                next = span & 0xffffffff
+                while rt.sys_errno(err) == busy && next < (span >> 32) {
+                    rt.store16(addr + 2, swap(next) >> 16)
                     err = hirsel_core_host_bind(fd, addr, size)
+                    next = next + 1
                 }
-                candidate = if candidate == 65535 { 1 } else { candidate + 1 }
-                i = i + 1
+                if next == end && end == 65536 {
+                    next = 1
+                    end = start
+                    rt.store64(seed, 0)
+                }
             }
         }
         err

@@ -5,8 +5,30 @@ fn loader_limit() -> u64 noalloc {
 }
 
 @private_kernel
+fn loader_has_zero(x: u64) -> bool noalloc {
+    ((x - 0x0101010101010101) & (x ^ 0xffffffffffffffff) & 0x8080808080808080) != 0
+}
+
+@private_kernel
+fn loader_bytes_ok(data: u64, n: u64, key: bool) -> bool noalloc {
+    let mut i = 0
+    let mut ok = true
+    while ok && n - i >= 8 {
+        let w = rt.load64(data + i)
+        ok = !loader_has_zero(w) && (!key || !loader_has_zero(w ^ 0x3d3d3d3d3d3d3d3d))
+        i = i + 8
+    }
+    while ok && i < n {
+        let b = rt.load8(data + i)
+        ok = b != 0 && (!key || b != 61)
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
 fn loader_put(body: u64, at: u64, data: u64, n: u64) -> u64 noalloc {
-    if at > loader_limit() - 4 || n > loader_limit() - 4 - at || !loader_clean(data, n) {
+    if at > loader_limit() - 4 || n > loader_limit() - 4 - at || !loader_bytes_ok(data, n, false) {
         loader_limit() + 1
     } else {
         rt.store32(body + at, n)
@@ -35,16 +57,12 @@ fn loader_before(a: u64, b: u64) -> bool noalloc {
 @private_kernel
 fn loader_variable(body: u64, at: u64, key: u64, value: u64, len: u64) -> u64 noalloc {
     let n = rt.load32(key)
-    let mut i = 0
-    while i < n && rt.load8(key + 4 + i) != 61 {
-        i = i + 1
-    }
-    if i != n
+    if !loader_bytes_ok(key + 4, n, true)
         || n == 0
         || at > loader_limit() - 5
         || n > loader_limit() - at - 5
         || len > loader_limit() - at - 5 - n
-        || !loader_clean(value, len) {
+        || !loader_bytes_ok(value, len, false) {
         loader_limit() + 1
     } else {
         rt.store32(body + at, n + len + 1)
@@ -112,57 +130,122 @@ fn loader_environment(body: u64, start: u64, profile: u64, env: u64) -> u64 noal
     }
 }
 
-// A bundled helper receives the variables that the caller names and nothing else. The fixed
-// keys are the reserved prefixes, and a caller key `*` stands for every other name.
+@private_kernel
+fn loader_key_slot(slots: u64, mask: u64, data: u64, len: u64, wildcard: bool) -> u64 noalloc {
+    let mut hash = len
+    let mut i = 0
+    while len - i >= 8 {
+        hash = (hash ^ rt.load64(data + i)) * 0x9e3779b185ebca87
+        hash = hash ^ (hash >> 32)
+        i = i + 8
+    }
+    while i < len {
+        hash = (hash ^ rt.load8(data + i)) * 0x9e3779b185ebca87
+        hash = hash ^ (hash >> 32)
+        i = i + 1
+    }
+    hash = (hash ^ (hash >> 16)) * 0x9e3779b185ebca87
+    i = (hash >> 32) & mask
+    let mut other = rt.load64(slots + 8 * i)
+    let mut found = false
+    while other != 0 && !found {
+        found = if wildcard {
+            rt.load64(other + 8) == len && loader_equal(rt.load64(other), data, len)
+        } else {
+            rt.load32(other) == len && loader_equal(other + 4, data, len)
+        }
+        if !found {
+            i = (i + 1) & mask
+            other = rt.load64(slots + 8 * i)
+        }
+    }
+    i
+}
+
+// With * the slots hold supplied rows. Otherwise index the caller policy
+// and consume each matching slot at most once.
 @private_kernel
 fn loader_passed(body: u64, start: u64, profile: u64, env: u64) -> u64 noalloc {
     let p = rt.borrow(LoaderProfile, profile)
     let n = rt.load64(env + 8)
     let mut pos = start + 8
+    let mut wildcard = false
+    let mut count = 0
+    let mut key = p.caller + 4
     let mut i = 0
+    if pos <= loader_limit() && n != 0 {
+        if n > (loader_limit() - pos) / 6 {
+            pos = loader_limit() + 1
+        } else {
+            count = rt.load32(p.caller)
+        }
+    }
+    while i < count && !wildcard {
+        wildcard = rt.load32(key) == 1 && rt.load8(key + 4) == 42
+        key = key + 4 + rt.load32(key)
+        i = i + 1
+    }
+    if wildcard {
+        count = n
+    }
+    let mut cap = 2
+    while cap < count * 2 {
+        cap = cap * 2
+    }
+    let local = rt.stack_alloc(8192, 8)
+    let size = cap * 9
+    let mut slots = local
+    if size <= 8192 {
+        rt.zero(slots, size)
+    } else {
+        slots = c.hirsel_core_host_mmap(0, size, 3, loader_anon(), 0 - 1, 0)
+        if rt.sys_errno(slots) != 0 {
+            pos = loader_limit() + 1
+        }
+    }
+    if !wildcard && pos <= loader_limit() {
+        key = p.caller + 4
+        i = 0
+        while i < count {
+            let slot = loader_key_slot(slots, cap - 1, key + 4, rt.load32(key), false)
+            rt.store64(slots + 8 * slot, key)
+            key = key + 4 + rt.load32(key)
+            i = i + 1
+        }
+    }
+    i = 0
     while i < n && pos <= loader_limit() {
         let row = rt.load64(env) + 48 * i
         let data = rt.load64(row)
         let len = rt.load64(row + 8)
-        let mut ok = len != 0 && loader_clean(data, len)
-        let mut at = 0
-        while at < len {
-            ok = ok && rt.load8(data + at) != 61
-            at = at + 1
-        }
-        at = 0
-        while at < i {
-            let other = rt.load64(env) + 48 * at
-            ok = ok && !(rt.load64(other + 8) == len && loader_equal(rt.load64(other), data, len))
-            at = at + 1
-        }
-        let mut key = p.fixed + 4
-        at = 0
-        while at < rt.load32(p.fixed) {
-            let size = rt.load32(key)
-            ok = ok && !(size <= len && loader_equal(key + 4, data, size))
-            let value = key + 4 + size
-            key = value + 4 + rt.load32(value)
-            at = at + 1
-        }
-        let mut listed = false
-        key = p.caller + 4
-        at = 0
-        while at < rt.load32(p.caller) {
-            listed = listed
-                || loader_matches(key, row)
-                || (rt.load32(key) == 1 && rt.load8(key + 4) == 42)
-            key = key + 4 + rt.load32(key)
-            at = at + 1
-        }
         let value = row + 24
         let room = loader_limit() - 5
-        if ok
-            && listed
+        let mut ok = len != 0
             && pos <= room
             && len <= room - pos
             && rt.load64(value + 8) <= room - pos - len
-            && loader_clean(rt.load64(value), rt.load64(value + 8)) {
+            && loader_bytes_ok(data, len, true)
+        if ok {
+            let slot = loader_key_slot(slots, cap - 1, data, len, wildcard)
+            if wildcard {
+                ok = rt.load64(slots + 8 * slot) == 0
+                rt.store64(slots + 8 * slot, row)
+            } else {
+                let used = slots + cap * 8 + slot
+                ok = rt.load64(slots + 8 * slot) != 0 && rt.load8(used) == 0
+                rt.store8(used, 1)
+            }
+        }
+        key = p.fixed + 4
+        let mut at = 0
+        while ok && at < rt.load32(p.fixed) {
+            let prefix = rt.load32(key)
+            ok = !(prefix <= len && loader_equal(key + 4, data, prefix))
+            key = key + 4 + prefix
+            key = key + 4 + rt.load32(key)
+            at = at + 1
+        }
+        if ok && loader_bytes_ok(rt.load64(value), rt.load64(value + 8), false) {
             rt.store32(body + pos, len + rt.load64(value + 8) + 1)
             rt.copy(body + pos + 4, data, len)
             rt.store8(body + pos + 4 + len, 61)
@@ -174,6 +257,9 @@ fn loader_passed(body: u64, start: u64, profile: u64, env: u64) -> u64 noalloc {
             pos = loader_limit() + 1
         }
         i = i + 1
+    }
+    if size > 8192 && rt.sys_errno(slots) == 0 {
+        let released = c.hirsel_core_host_munmap(slots, size)
     }
     if pos <= loader_limit() {
         rt.store64(body + start, n)

@@ -38,7 +38,7 @@ struct DerivedBinding {
     inline_secret: Inline[u8, 33],
 }
 
-struct Environment { next: u64, name: u64, size: u64, borrowed: u64, value: u64, length: u64, capacity: u64, hash: u64, left: u64, right: u64 }
+struct Environment { next: u64, name: u64, size: u64, borrowed: u64, value: u64, length: u64, capacity: u64, hash: u32, utf8_valid: bool, left: u64, right: u64 }
 pub const hirsel_core_os_compiler_table: Inline[u64,2] = [hirsel_core_compiler_verify_image, hirsel_core_publication_receive]
 const recipe_domain: Inline[u64,4] = [0x722e6c6573726968, 0x722d657361656c65, 0x31762e6570696365, 0x37]
 const inherited_slot: u64 = 0
@@ -402,7 +402,14 @@ fn env_key(p: u64, n: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn env_hash(p: u64, n: u64) -> u64 noalloc {
+fn grant_slots(n: u64) -> u64 noalloc {
+    let mut cap = 2
+    while cap < 2 * n { cap = cap * 2 }
+    cap
+}
+
+@private_kernel
+fn grant_hash(p: u64, n: u64) -> u64 noalloc {
     let mut hash = n
     let mut i = 0
     while i + 8 <= n {
@@ -415,21 +422,92 @@ fn env_hash(p: u64, n: u64) -> u64 noalloc {
         hash = hash ^ (hash >> 32)
         i = i + 1
     }
-    hash
+    hash = (hash ^ (hash >> 16)) * 0x9e3779b185ebca87
+    hash ^ (hash >> 32)
 }
 
 // The hash's bits, lowest first, choose the branch at each node.
 @private_kernel
 fn env_index(state: u64, at: u64) noalloc {
     let item = rt.borrow_mut(Environment, at)
-    item.hash = env_hash(item.name, item.size)
-    let mut path = item.hash
+    let mut path = grant_hash(item.name, item.size)
+    item.hash = rt.u32(path)
+    item.utf8_valid = item.value != 0 && core_utf8(item.value, item.length)
     let mut link = state + rt.offset_of(TapeRun, resources) + rt.offset_of(TapeResources, names)
     while rt.load64(link) != 0 {
         link = rt.load64(link) + rt.offset_of(Environment, left) + 8 * (path & 1)
         path = path >> 1
     }
     rt.store64(link, at)
+}
+
+// Live rows use their next words as the index of present names. Embedded
+// rows are individually owned and still link through next.
+@private_kernel
+fn env_less(a: u64, b: u64) -> bool noalloc {
+    let x = rt.borrow(Environment, a)
+    let y = rt.borrow(Environment, b)
+    hirsel_core_compare_bytes(x.name, x.size, y.name, y.size) < 0i8
+}
+
+@private_kernel
+fn env_sift(base: u64, root: u64, n: u64) noalloc {
+    let mut i = root
+    let stride = bytes[Environment]
+    let value = rt.load64(base + stride * i)
+    let mut child = 2 * i + 1
+    while child < n {
+        if child + 1 < n && env_less(rt.load64(base + stride * child), rt.load64(base + stride * (child + 1))) {
+            child = child + 1
+        }
+        let other = rt.load64(base + stride * child)
+        if env_less(value, other) {
+            rt.store64(base + stride * i, other)
+            i = child
+            child = 2 * i + 1
+        } else { child = n }
+    }
+    rt.store64(base + stride * i, value)
+}
+
+@private_kernel
+fn env_sort(base: u64, n: u64) noalloc {
+    let mut i = n / 2
+    while i != 0 {
+        i = i - 1
+        env_sift(base, i, n)
+    }
+    i = n
+    while i > 1 {
+        i = i - 1
+        let last = base + bytes[Environment] * i
+        let top = rt.load64(base)
+        rt.store64(base, rt.load64(last))
+        rt.store64(last, top)
+        env_sift(base, 0, i)
+    }
+}
+
+// A live launch has a free 1 MiB tape block. Three bytes per pattern
+// offset fit even the densest distinct set of names in a 1 MiB list.
+@private_kernel
+fn env_unique(slots: u64, capacity: u64, p: u64, n: u64, start: u64, size: u64) -> bool noalloc {
+    let mut i = ((grant_hash(p + start, size) & 0xffffffff) * capacity) >> 32
+    let mut slot = slots + 3 * i
+    let mut prior = rt.load32(slot) & 0xffffff
+    let mut ok = true
+    while prior != 0 && ok {
+        let end = prior - 1 + size
+        ok = end > n || (end < n && rt.load8(p + end) != 44) || !equal(p + prior - 1, p + start, size)
+        i = if i + 1 == capacity { 0 } else { i + 1 }
+        slot = slots + 3 * i
+        prior = rt.load32(slot) & 0xffffff
+    }
+    if ok {
+        rt.store16(slot, start + 1)
+        rt.store8(slot + 2, (start + 1) >> 16)
+    }
+    ok
 }
 
 @private_kernel
@@ -439,49 +517,92 @@ fn bind_environment(state: u64) -> bool noalloc {
     let p = os.env_patterns
     let n = os.env_patterns_len
     let key = rt.stack_alloc(4096, 8)
-    let mut ok = n > 0 && n <= 1048576 && valid_span(p, n)
+    let mut ok = n > 0 && n <= 1048576 && valid_span(p, n) && t.charge <= os.root_limit
+    let mut count = 1
+    let mut i = 0
+    while ok && i < n {
+        if rt.load8(p + i) == 44 { count = count + 1 }
+        i = i + 1
+    }
+    let slots = t.block + 64
+    let max_slots = (1048576 - 1) / 3
+    let capacity = if count * 2 < max_slots { count * 2 } else { max_slots }
+    let values = slots + ((capacity * 3 + 7) & (0 - 8))
+    let cache = values + count * 16 <= slots + 1048576
+    rt.zero(slots, capacity * 3 + 1)
     let mut start = 0
+    let mut cost = 0
+    let mut value_bytes = 0
+    let mut at = values
     while ok && start <= n {
-        let mut i = start
+        i = start
         while i < n && rt.load8(p + i) != 44 { i = i + 1 }
         let size = i - start
-        ok = env_key(p + start, size)
-        let mut link = state + rt.offset_of(TapeRun, resources) + rt.offset_of(TapeResources, environment)
-        let mut before = false
-        while ok && rt.load64(link) != 0 && !before {
-            let prev = rt.borrow(Environment, rt.load64(link))
-            let order = hirsel_core_compare_bytes(p + start, size, prev.name, prev.size)
-            ok = order != 0i8
-            before = order < 0i8
-            if !before { link = rt.load64(link) }
-        }
+        ok = env_key(p + start, size) && env_unique(slots, capacity, p, n, start, size)
         if ok {
             copy_name(key, p + start, size)
             let value = c.getenv(key)
             let mut len = 0
-            let room = os.root_limit - t.charge
+            let room = os.root_limit - t.charge - cost
             while value != 0 && len < room && rt.load8(value + len) != 0 { len = len + 1 }
-            let cost = bytes[Environment] + size + len
-            let at = if cost <= room { core_pages(cost) } else { 0 }
-            ok = at != 0
-            if ok {
-                t.charge = t.charge + cost
-                let item = rt.borrow_mut(Environment, at)
-                item.next = rt.load64(link)
-                item.name = at + bytes[Environment]
-                item.size = size
-                rt.copy(item.name, key, size)
-                if value != 0 {
-                    item.value = item.name + size
-                    item.length = len
-                    rt.copy(item.value, value, len)
-                }
-                rt.store64(link, at)
-                env_index(state, at)
+            ok = bytes[Environment] + size + len <= room
+            cost = cost + bytes[Environment] + size + len
+            value_bytes = value_bytes + len
+            if cache {
+                rt.store64(at, value)
+                rt.store64(at + 8, len)
+                at = at + 16
             }
         }
         start = i + 1
     }
+    let base = if ok { core_pages(cost) } else { 0 }
+    ok = base != 0
+    if ok {
+        t.resources.environment = base
+        t.resources.environment_bytes = cost
+        t.charge = t.charge + cost
+        let mut data = base + count * bytes[Environment]
+        at = base
+        start = 0
+        let mut saved = values
+        while ok && start <= n {
+            i = start
+            while i < n && rt.load8(p + i) != 44 { i = i + 1 }
+            let item = rt.borrow_mut(Environment, at)
+            item.name = data
+            item.size = i - start
+            rt.copy(data, p + start, item.size)
+            data = data + item.size
+            let mut value = 0
+            if cache {
+                value = rt.load64(saved)
+                item.length = rt.load64(saved + 8)
+                saved = saved + 16
+            } else {
+                copy_name(key, item.name, item.size)
+                value = c.getenv(key)
+                while value != 0 && item.length < value_bytes && rt.load8(value + item.length) != 0 {
+                    item.length = item.length + 1
+                }
+                ok = value == 0 || rt.load8(value + item.length) == 0
+            }
+            if ok && value != 0 {
+                item.value = data
+                rt.copy(data, value, item.length)
+                data = data + item.length
+                value_bytes = value_bytes - item.length
+                rt.store64(base + t.resources.present * bytes[Environment], at)
+                t.resources.present = t.resources.present + 1
+            }
+            env_index(state, at)
+            at = at + bytes[Environment]
+            start = i + 1
+        }
+        ok = ok && data == base + cost
+        env_sort(base, t.resources.present)
+    }
+    if cache { rt.zero(values, count * 16) }
     ok
 }
 
@@ -556,6 +677,11 @@ fn drop_bindings(state: u64) noalloc {
         p = next
     }
     p = t.resources.environment
+    if t.resources.environment_bytes != 0 {
+        rt.wipe(p, t.resources.environment_bytes)
+        release(p, t.resources.environment_bytes)
+        p = 0
+    }
     while p != 0 {
         let item = rt.borrow(Environment, p)
         let next = item.next
@@ -581,6 +707,11 @@ fn env_list(ctx: u64, handle: u64, index: u64, count: bool) -> Outcome noalloc {
         let mut p = t.resources.environment
         let mut n = 0
         result = success(0, 0)
+        if t.resources.environment_bytes != 0 {
+            n = t.resources.present
+            if index < n { result = success(rt.load64(p + index * bytes[Environment]) + rt.offset_of(Environment, name), 0) }
+            p = 0
+        }
         while p != 0 {
             let item = rt.borrow(Environment, p)
             if item.value != 0 {
@@ -603,14 +734,14 @@ pub fn hirsel_core_env_get(ctx: u64, handle: u64, name: u64, site: u64) -> Outco
         let key = rt.load64(name)
         let size = rt.load64(name + 8)
         if valid_span(key, size) {
-            let hash = env_hash(key, size)
+            let hash = grant_hash(key, size)
             let mut path = hash
             let mut p = rt.borrow(TapeRun, state).resources.names
             while p != 0 {
                 let item = rt.borrow(Environment, p)
-                if item.hash == hash && item.size == size && equal(item.name, key, size) {
+                if item.hash == rt.u32(hash) && item.size == size && equal(item.name, key, size) {
                     if item.value == 0 { result = success(0, 0) }
-                    else if core_utf8(item.value, item.length) { result = success(p + rt.offset_of(Environment, value), 0) }
+                    else if item.utf8_valid { result = success(p + rt.offset_of(Environment, value), 0) }
                     else { result = denied() }
                     p = 0
                 } else {
