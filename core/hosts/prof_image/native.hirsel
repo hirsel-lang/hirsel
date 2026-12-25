@@ -366,30 +366,51 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         hprof_format.meta_set(mut meta, "cpu_drain_start_ns", "\(start)", true)
         hprof_format.meta_set(mut meta, "cpu_drain_end_ns", "\(pinned)", true)
     }
-    if r.recorder != 0 {
-        return rolling_exit(
-            d,
-            r,
-            pid,
-            start,
-            end,
-            dev,
-            inode,
-            std.json.finish_builder(take cmd),
-            option.unwrap(take flight),
-            arm,
-            ordinal,
-            hz,
-            perf_bytes,
-            unreported,
-            take meta,
-            take fallback,
-        )
+    let mut input = assembly_input(
+        "run",
+        pid,
+        start,
+        end,
+        record.Identity(
+            dev_major: ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000),
+            dev_minor: (dev & 255) | ((dev >> 12) & 0xffffff00),
+            inode: inode,
+        ),
+    )
+    input.target = if arm {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
     }
-    let mut events: List[CaptureEvent] = []
+    input.cmdline = std.json.finish_builder(take cmd)
+    if !list.is_empty(r.run_debug) || (attach && matching_debug(d)) {
+        input.sidecar_file = "debug"
+    }
+    input.fallback = take fallback
+    input.meta = take meta
+    input.flight = take flight
+    input.samples_unreported = unreported
+    input.aux = read_aux_manifest(d)?
+    if r.recorder != 0 {
+        let cpu = rolling_cpu(d, r, end, ordinal == 0, hz, perf_bytes)?
+        let rolled = if ordinal == 0 {
+            input.mode = "rolling"
+            with_recording(
+                d,
+                RollingBundle(input: take input, cpu: take cpu, final_cut: true),
+                "observations",
+            )?
+        } else {
+            hprof_format.meta_set(mut input.meta, "rolling_window", "1", true)
+            hprof_format.meta_set(mut input.meta, "runtime_trace_complete", "0", true)
+            rolling_input(take input, take cpu)
+        }
+        let (p, _) = assemble_profile(d, rolled)?
+        return Ok(hprof_format.encode(p))
+    }
     for event in supervisor.event_list(sampling, r.replay)? {
         list.push(
-            mut events,
+            mut input.events,
             CaptureEvent(name: clone(event.name), unit: clone(event.unit), precise: 0),
         )
     }
@@ -404,92 +425,50 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     } else {
         false
     }
-    let bundle = CaptureBundle(
-        mode: if r.replay {
-            "replay"
-        } else if attach {
-            "attach"
-        } else {
-            "run"
-        },
-        pid: pid,
-        start_ns: if observed_run || r.mem_rate != 0 {
-            start
-        } else {
-            window_start
-        },
-        end_ns: if observed_run || r.mem_rate != 0 {
-            if ordinal == 0 {
-                pinned
-            } else {
-                end
-            }
-        } else {
-            end
-        },
-        freq_hz: hz,
-        main_dev_major: ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000),
-        main_dev_minor: (dev & 255) | ((dev >> 12) & 0xffffff00),
-        main_inode: inode,
-        target: if arm {
-            "aarch64-unknown-linux-gnu"
-        } else {
-            "x86_64-unknown-linux-gnu"
-        },
-        clock: "CLOCK_MONOTONIC",
-        cmdline: std.json.finish_builder(take cmd),
-        main_exe_file: "main.exe",
-        sidecar_file: if !list.is_empty(r.run_debug) || (attach && matching_debug(d)) {
-            "debug"
-        } else {
-            ""
-        },
-        fallback: take fallback,
-        scope_requested: if r.replay || r.no_cpu {
-            ""
-        } else if r.kernel {
+    if observed_run {
+        input.runtime = Some(recording.read(d, "observations", false)?)
+    }
+    if r.replay {
+        input.mode = "replay"
+    } else if attach {
+        input.mode = "attach"
+    }
+    if !observed_run && r.mem_rate == 0 {
+        input.start_ns = window_start
+    } else if ordinal == 0 {
+        input.end_ns = pinned
+    }
+    if !r.replay && !r.no_cpu {
+        input.scope_requested = if r.kernel {
             "user_and_kernel"
         } else {
             "user_only"
-        },
-        events: take events,
-        kallsyms_file: "",
-        obs_file: if observed_run {
-            "observations"
-        } else {
-            ""
-        },
-        tasks: r.tasks || observed_run,
-        runtime_samples: requested && hz != 0,
-        seed_mappings: r.replay,
-        mem_mode: "",
-        mem_live: !r.replay,
-        meta: take meta,
-        snapshot: take snap,
-        slab: None,
-        flight: take flight,
-        perf_file: if !requested || hz == 0 {
-            ""
-        } else {
-            "perf.bin"
-        },
-        perf_bytes: perf_bytes,
-        samples_unreported: unreported,
-        aux: read_aux_manifest(d)?,
-    )
-    let heap = if r.mem_rate == 0 {
-        HeapNone
-    } else if ordinal != 0 {
-        HeapFile(clone("heap.cut"), heap_bytes, true)
-    } else {
-        HeapFile(clone("heap"), heap_bytes, false)
+        }
     }
-    let program = if loaded == 0 {
-        None
-    } else {
-        Some((std.utf8.lossy_range(r.input, 0, list.len(r.input)), loaded))
+    input.freq_hz = hz
+    input.runtime_samples = requested && hz != 0
+    input.seed_mappings = r.replay
+    input.mem_live = !r.replay
+    input.snapshot = take snap
+    if requested && hz != 0 {
+        input.perf = Some(StreamingFile("perf.bin", perf_bytes))
     }
-    let (take captured, take notes) = assemble_capture(d, take bundle, r.mem_rate, heap, program)?
+    if r.mem_rate != 0 {
+        input.heap = Some(DirectHeap(
+            path: if ordinal == 0 {
+                "heap"
+            } else {
+                "heap.cut"
+            },
+            bytes: heap_bytes,
+            is_cut: ordinal != 0,
+            rate: r.mem_rate,
+        ))
+    }
+    if loaded != 0 {
+        input.loaded = Some((std.utf8.lossy_range(r.input, 0, list.len(r.input)), loaded))
+    }
+    let (take captured, take notes) = assemble_profile(d, input)?
     let mut p = take captured
     if r.mem_exact {
         mark_exact(mut p, ordinal == 0)?
@@ -662,21 +641,59 @@ pub fn add_execution_counts(mut p: hprof_format.Hprof, raw: Bytes, end: u64) -> 
 
 const DIRECT_HEAP_CHUNK: u64 = 163840
 
-type DirectHeap = HeapNone | HeapBytes(Bytes) | HeapFile(String, u64, bool)
+const DIRECT_RECORD_BYTES: u64 = 40
 
-type DirectEvent {
-    ts: u64,
+// The allocator's record stream of one capture, whole or cut off at a pin.
+type DirectHeap {
+    path: String,
+    bytes: u64,
+    is_cut: bool,
+    rate: u64,
+}
+
+type DirectAlloc {
     address: u64,
     size: u64,
-    class: u64,
     pc: u64,
+    is_heap: bool,
+    truncated: bool,
+    unavailable: bool,
 }
+
+type DirectResidency {
+    rss: Option[u64],
+    resident: Option[u64],
+    high: Option[u64],
+}
+
+// One 40-byte record of the allocator's stream, after its time.
+type DirectRecord =
+    Alloc(DirectAlloc)
+    | Free(address: u64)
+    | CallerFrames(first: u64, second: u64)
+    | ObsHeader(scope: u64, limit: Option[u64])
+    | ChargePeak(charged: u64)
+    | SlackDelta(added: u64, freed: u64)
+    | BudgetRefused(scope: u64, requested: u64, available: u64)
+    | ReleaseFramePush(address: u64, parent: Option[u64])
+    | ReleaseFramePop(address: u64, parent: u64)
+    | ResidentSample(DirectResidency)
+    | FooterAllocTotals(allocs: u64, frees: u64, state_lost: u64)
+    | FooterReleaseTotals(pushes: u64, pops: u64, bytes: u64)
+    | FooterRootExit(suspensions: u64, charged: u64)
+    | BoundEnter(scope: u64, limit: u64, parent: u64)
+    | BoundExit(scope: u64)
+    | BoundUsage(scope: u64, remaining: u64)
+
+const RELEASE_FRAME_BYTES: u64 = 48
+
+const MAX_CALLERS: u64 = 64
 
 type DirectLive {
     si: u64,
     size: u64,
     start: u64,
-    total: u64,
+    total: Option[u64],
 }
 
 type ResidentRead {
@@ -686,8 +703,7 @@ type ResidentRead {
     resident: Option[u64],
 }
 
-type DirectMetrics {
-    version: u64,
+type BudgetMetrics {
     charged: u64,
     charged_ts: u64,
     slack: u64,
@@ -696,445 +712,429 @@ type DirectMetrics {
     refused: u64,
     requested: u64,
     available: u64,
+    // The open scopes' positions in the profile.
     scopes: Map[u64, u64],
+}
+
+type ReleaseWorklist {
     frames: Map[u64, u64],
-    retired: Map[u64, bool],
+    retired: Map[u64, ()],
     pushes: u64,
     pops: u64,
     peak_frames: u64,
     suspensions: u64,
+}
+
+type ResidencyMetrics {
     rss_peak: Option[ResidentRead],
     rss_last: Option[ResidentRead],
-    resident_peak: Option[ResidentRead],
+    // When the most payload was resident, and how much.
+    resident_peak: Option[(u64, u64)],
     reads: u64,
     failed: u64,
     unreadable: u64,
     high: Option[u64],
-    lost: u64,
-    state_lost: u64,
-    truncated: u64,
-    unavailable: u64,
-    allocated: u64,
-    freed: u64,
-    frees: u64,
-    attributed: u64,
-    resolved: List[bool],
-    footer: u64,
 }
 
-fn direct_metrics() -> DirectMetrics {
-    DirectMetrics(
-        version: 1,
-        charged: 0,
-        charged_ts: 0,
-        slack: 0,
-        peak_slack: 0,
-        slack_ts: 0,
-        refused: 0,
-        requested: 0,
-        available: 0,
-        scopes: map.new(),
-        frames: map.new(),
-        retired: map.new(),
-        pushes: 0,
-        pops: 0,
-        peak_frames: 0,
-        suspensions: 0,
-        rss_peak: None,
-        rss_last: None,
-        resident_peak: None,
-        reads: 0,
-        failed: 0,
-        unreadable: 0,
-        high: None,
-        lost: 0,
-        state_lost: 0,
-        truncated: 0,
-        unavailable: 0,
-        allocated: 0,
-        freed: 0,
-        frees: 0,
-        attributed: 0,
-        resolved: [],
-        footer: 0,
-    )
+type FooterPhase: key = NoFooter | SawAllocTotals | SawReleaseTotals | Complete
+
+// A callsite's live blocks now, and as they were at the peak numbered `peak`. A site that no record
+// touched since the last peak still holds what it held then.
+type DirectSite {
+    live: PeakMember,
+    at_peak: PeakMember,
+    peak: u64,
+    attributed: bool,
 }
 
-fn direct_resident(mut m: DirectMetrics, ev: DirectEvent, retained: u64) -> Result[(), String] {
-    let resident = if ev.size == int.U64_MAX {
-        m.failed += 1
-        None
-    } else {
-        if ev.size > retained {
-            return Error("resident payload exceeds live allocations")
-        }
-        Some(ev.size)
-    }
-    let sample = ResidentRead(ts: ev.ts, rss: ev.address, retained: retained, resident: resident)
-    if let Some(n) = resident {
-        if let Some(old) = view m.resident_peak {
-            if n > option.unwrap(old.resident) {
-                m.resident_peak = Some(clone(sample))
-            }
-        } else {
-            m.resident_peak = Some(clone(sample))
-        }
-    }
-    if ev.pc != int.U64_MAX && ev.pc > option.unwrap_or(m.high, 0) {
-        m.high = Some(ev.pc)
-    }
-    if ev.address == int.U64_MAX {
-        m.unreadable += 1
-    } else {
-        m.reads += 1
-        if let Some(old) = view m.rss_peak {
-            if ev.address > old.rss {
-                m.rss_peak = Some(clone(sample))
-            }
-        } else {
-            m.rss_peak = Some(clone(sample))
-        }
-        m.rss_last = Some(clone(sample))
-    }
-    Ok(())
-}
-
-fn direct_observation(
-    mut b: prof_import.ProfileBuilder,
-    mut st: DirectState,
-    ev: DirectEvent,
-) -> Result[(), String] {
-    let tag = ev.class
-    let addr = ev.address
-    if tag == 258 {
-        if ev.pc != 2 || st.metrics.version != 1 {
-            return Error("unsupported memory observation")
-        }
-        st.metrics.version = ev.pc
-        st.metrics.charged_ts = ev.ts
-        st.metrics.slack_ts = ev.ts
-    }
-    // Launch argument and grant buffers can be sampled before the root payer exists.
-    if tag == 265 {
-        return direct_resident(mut st.metrics, ev, st.retained)
-    }
-    if st.metrics.version != 2 {
-        return Error("missing memory observation header")
-    }
-    if tag == 258 || tag == 269 {
-        let i = list.len(b.hprof.budget_scopes)
-        let parent = match option.copied(map.get(st.metrics.scopes, ev.pc)) {
-            Some(pos) => Some(pos + 1),
-            None => None,
-        }
-        list.push(
-            mut b.hprof.budget_scopes,
-            hprof_format.BudgetScopeRow(
-                scope_id: i + 1,
-                parent_id: parent,
-                scope_kind: if tag == 258 {
-                    "root"
-                } else {
-                    "bound"
-                },
-                task_id: 0,
-                callsite_id: None,
-                enter_ts: ev.ts,
-                exit_ts: None,
-                limit_val: if tag == 258 && ev.size == 0 {
-                    None
-                } else {
-                    Some(ev.size)
-                },
-                peak_val: Some(0),
-                refused: false,
-            ),
-        )
-        map.insert(mut st.metrics.scopes, addr, i)
-    } else if tag == 259 || tag == 268 {
-        if ev.pc > st.metrics.charged {
-            st.metrics.charged = ev.pc
-            st.metrics.charged_ts = ev.ts
-            b.hprof.budget_scopes[0].peak_val = Some(ev.pc)
-        }
-        if tag == 268 {
-            if st.metrics.footer != 267
-                || ev.size != st.metrics.suspensions
-                || st.metrics.pushes != st.metrics.pops
-                || map.len(st.metrics.retired) != 0 {
-                return Error("incomplete release worklist")
-            }
-            b.hprof.budget_scopes[0].exit_ts = Some(ev.ts)
-            st.metrics.footer = tag
-        }
-    } else if tag == 270 || tag == 271 || tag == 261 {
-        if tag == 261 {
-            st.metrics.refused += 1
-            st.metrics.requested = ev.size
-            st.metrics.available = ev.pc
-        }
-        if let Some(i) = option.copied(map.get(st.metrics.scopes, addr)) {
-            if tag == 270 {
-                b.hprof.budget_scopes[i].exit_ts = Some(ev.ts)
-                let _ = map.remove(mut st.metrics.scopes, addr)
-            } else if tag == 261 {
-                b.hprof.budget_scopes[i].refused = true
-            } else {
-                let limit = option.unwrap(b.hprof.budget_scopes[i].limit_val)
-                if ev.size > limit {
-                    return Error("invalid memory budget")
-                }
-                let used = limit - ev.size
-                if used > option.unwrap(b.hprof.budget_scopes[i].peak_val) {
-                    b.hprof.budget_scopes[i].peak_val = Some(used)
-                }
-            }
-        }
-    } else if tag == 260 {
-        let Some(n) = int.checked_add(st.metrics.slack, ev.size) else {
-            return Error("region slack overflow")
-        }
-        if ev.pc > n {
-            return Error("negative region slack")
-        }
-        st.metrics.slack = n - ev.pc
-        if st.metrics.slack > st.metrics.peak_slack {
-            st.metrics.peak_slack = st.metrics.slack
-            st.metrics.slack_ts = ev.ts
-        }
-    } else if tag >= 262 && tag <= 264 {
-        let Some(entry) = map.get(st.live, addr) else {
-            return Error("release frame without allocation")
-        }
-        if ev.size != 48 || entry.size != ev.size {
-            return Error("wrong release frame size")
-        }
-        if tag == 263 {
-            if map.remove(mut st.metrics.frames, addr) != Some(ev.pc) {
-                return Error("unmatched release frame")
-            }
-            map.insert(mut st.metrics.retired, addr, true)
-            st.metrics.pops += 1
-        } else {
-            if map.contains(st.metrics.frames, addr)
-                || map.contains(st.metrics.retired, addr)
-                || (tag == 264 && !map.contains(st.metrics.frames, ev.pc))
-                || (tag == 262 && ev.pc != 0) {
-                return Error("invalid release frame parent")
-            }
-            if tag == 264 {
-                st.metrics.suspensions += 1
-            }
-            map.insert(mut st.metrics.frames, addr, ev.pc)
-            st.metrics.pushes += 1
-            st.metrics.peak_frames = order.max(st.metrics.peak_frames, map.len(st.metrics.frames))
-        }
-    } else if tag == 266 {
-        if st.metrics.footer != 0 || addr < st.alloc_count || ev.size < st.metrics.frees {
-            return Error("invalid allocator totals")
-        }
-        let Some(lost) = int.checked_add(addr - st.alloc_count, ev.size - st.metrics.frees) else {
-            return Error("allocator loss overflow")
-        }
-        st.metrics.lost = lost
-        st.metrics.state_lost = ev.pc
-        st.metrics.footer = tag
-    } else if tag == 267 {
-        if st.metrics.footer != 266
-            || addr != st.metrics.pushes
-            || ev.size != st.metrics.pops
-            || ev.pc != 48 * st.metrics.peak_frames {
-            return Error("release frame totals disagree with trace")
-        }
-        st.metrics.footer = tag
-    } else {
-        return Error("unknown memory observation")
-    }
-    Ok(())
-}
-
-fn memory_count(mut b: prof_import.ProfileBuilder, key: String, n: u64) {
-    hprof_format.meta_set(mut b.hprof.meta, key, "\(n)", true)
-}
-
-fn direct_quality(mut b: prof_import.ProfileBuilder, st: DirectState) {
-    let m = view st.metrics
-    for (
-        key,
-        value,
-    ) in [
-        ("metric_version", m.version),
-        ("mem_records", st.records),
-        ("mem_records_lost", m.lost),
-        ("mem_state_lost", m.state_lost),
-        ("mem_unmatched", st.records - st.alloc_count - m.frees),
-        ("mem_stacks", st.alloc_count),
-        ("mem_stacks_truncated", m.truncated),
-        ("mem_unwind_failed", m.unavailable),
-        ("mem_allocated_bytes", m.allocated),
-        ("mem_freed_bytes", m.freed),
-        ("mem_frees", m.frees),
-        ("mem_live_count", st.alloc_count - m.frees),
-        ("mem_attributed_bytes", m.attributed),
-    ] {
-        memory_count(mut b, key, value)
-    }
-    if m.allocated != 0 {
-        memory_count(
-            mut b,
-            "mem_attributed_ppm",
-            round_u64(float.from_int(m.attributed) * 1000000.0 / float.from_int(m.allocated)),
-        )
-    }
-    if m.version == 1 {
-        hprof_format.meta_set(
-            mut b.hprof.meta,
-            "mem_absent_metrics",
-            "charged_bytes,slack_bytes,budget_near_misses,rss",
-            false,
-        )
-        return
-    }
-    for (
-        key,
-        value,
-    ) in [
-        ("release_worklist_pushes", m.pushes),
-        ("release_worklist_pops", m.pops),
-        ("release_worklist_live_frames", map.len(m.frames)),
-        ("release_worklist_frames_max", m.peak_frames),
-        ("release_worklist_bytes_max", 48 * m.peak_frames),
-        ("release_worklist_bytes_total", 48 * m.pushes),
-        ("release_worklist_suspends", m.suspensions),
-        ("peak_charged_bytes", m.charged),
-        ("peak_slack_bytes", m.peak_slack),
-        ("slack_bytes", m.slack),
-        ("budget_refusals", m.refused),
-        ("rss_reads", m.reads),
-        ("rss_read_failures", m.unreadable),
-        ("rss_mincore_failures", m.failed),
-        (
-            "mem_complete",
-            if m.footer == 268 {
-                1u64
-            } else {
-                0u64
-            },
-        ),
-    ] {
-        memory_count(mut b, key, value)
-    }
-    if m.refused != 0 {
-        memory_count(mut b, "budget_last_requested", m.requested)
-        memory_count(mut b, "budget_last_available", m.available)
-    }
-    let _ = push_peak_snapshot(mut b, "charged_bytes", None, m.charged_ts, m.charged, None)
-    let _ = push_peak_snapshot(mut b, "slack_bytes", None, m.slack_ts, m.peak_slack, None)
-    if let Some(high) = m.high {
-        memory_count(mut b, "process_max_rss_bytes", high)
-    }
-    if let Some(peak) = view m.resident_peak {
-        let n = option.unwrap(peak.resident)
-        memory_count(mut b, "peak_resident_bytes", n)
-        let _ = push_peak_snapshot(mut b, "resident_bytes", None, peak.ts, n, Some(n))
-    } else {
-        hprof_format.meta_set(mut b.hprof.meta, "resident_status", "unavailable", false)
-    }
-    if m.reads == 0 {
-        hprof_format.meta_set(mut b.hprof.meta, "rss_status", "unavailable", false)
-    }
-    for (key, item) in [("peak", clone(m.rss_peak)), ("last", clone(m.rss_last))] {
-        if let Some(reading) = item {
-            memory_count(mut b, "rss_\(key)_bytes", reading.rss)
-            memory_count(mut b, "rss_\(key)_ns", reading.ts)
-            if key == "peak" || reading.ts != option.unwrap(clone(m.rss_peak)).ts {
-                let _ = push_peak_snapshot(
-                    mut b,
-                    "retained_bytes",
-                    None,
-                    reading.ts,
-                    reading.retained,
-                    reading.resident,
-                )
-            }
-        }
-    }
+// One allocation stack, as a run of `chain_words`, innermost first. `next` is another of the same hash.
+type DirectChain {
+    at: u64,
+    len: u64,
+    si: u64,
+    next: Option[u64],
 }
 
 type DirectState {
-    metrics: DirectMetrics,
     seed: u64,
     rate: u64,
     end: u64,
+    observed: bool,
+    footer: FooterPhase,
+    budget: BudgetMetrics,
+    worklist: ReleaseWorklist,
+    residency: ResidencyMetrics,
     live: Map[u64, DirectLive],
     tombstones: u64,
     pc_frames: Map[u64, List[SampleFrame]],
-    stack_sites: Map[Bytes, (u64, u64)],
+    chains: List[DirectChain],
+    chain_words: List[u64],
+    chain_heads: Map[u64, u64],
     pending_callers: List[u64],
     site_pos: Map[u64, u64],
-    site_live: List[PeakMember],
+    sites: List[DirectSite],
     frame_cache: image.FrameCache,
     totals: List[AllocTotal],
     total_index: Map[(u64, bool), u64],
     retained: u64,
+    peaks: u64,
     peak_ts: u64,
     peak_size: u64,
-    peak_epoch: u64,
-    peak_stream_events: u64,
-    epoch: u64,
-    stream_events: u64,
-    records: u64,
-    alloc_count: u64,
+    allocs: u64,
+    frees: u64,
+    allocated: u64,
+    freed: u64,
+    attributed: u64,
+    truncated: u64,
+    unavailable: u64,
+    lost: u64,
+    state_lost: u64,
     previous: u64,
 }
 
 fn new_direct_state(seed: u64, rate: u64, end: u64) -> DirectState {
     DirectState(
-        metrics: direct_metrics(),
         seed: seed,
         rate: rate,
         end: end,
+        observed: false,
+        footer: NoFooter,
+        budget: BudgetMetrics(
+            charged: 0,
+            charged_ts: 0,
+            slack: 0,
+            peak_slack: 0,
+            slack_ts: 0,
+            refused: 0,
+            requested: 0,
+            available: 0,
+            scopes: map.new(),
+        ),
+        worklist: ReleaseWorklist(
+            frames: map.new(),
+            retired: map.new(),
+            pushes: 0,
+            pops: 0,
+            peak_frames: 0,
+            suspensions: 0,
+        ),
+        residency: ResidencyMetrics(
+            rss_peak: None,
+            rss_last: None,
+            resident_peak: None,
+            reads: 0,
+            failed: 0,
+            unreadable: 0,
+            high: None,
+        ),
         live: map.new(),
         tombstones: 0,
         pc_frames: map.new(),
-        stack_sites: map.new(),
-        pending_callers: list.new(),
+        chains: [],
+        chain_words: [],
+        chain_heads: map.new(),
+        pending_callers: [],
         site_pos: map.new(),
-        site_live: list.new(),
+        sites: [],
         frame_cache: image.new_frame_cache(),
-        totals: list.new(),
+        totals: [],
         total_index: map.new(),
         retained: 0,
+        peaks: 0,
         peak_ts: 0,
         peak_size: 0,
-        peak_epoch: 0,
-        peak_stream_events: 0,
-        epoch: 0,
-        stream_events: 0,
-        records: 0,
-        alloc_count: 0,
+        allocs: 0,
+        frees: 0,
+        allocated: 0,
+        freed: 0,
+        attributed: 0,
+        truncated: 0,
+        unavailable: 0,
+        lost: 0,
+        state_lost: 0,
         previous: 0,
     )
 }
 
-fn push_u64_le(mut out: Bytes, v: u64) {
-    list.push(mut out, int.truncate(v))
-    list.push(mut out, int.truncate(v >> 8))
-    list.push(mut out, int.truncate(v >> 16))
-    list.push(mut out, int.truncate(v >> 24))
-    list.push(mut out, int.truncate(v >> 32))
-    list.push(mut out, int.truncate(v >> 40))
-    list.push(mut out, int.truncate(v >> 48))
-    list.push(mut out, int.truncate(v >> 56))
+fn direct_word(buf: Bytes, at: u64) -> Result[u64, String] {
+    match object.word_at(buf, at, U64Le) {
+        Some(w) => Ok(w),
+        None => Error("unexpected end of capture"),
+    }
 }
 
-fn direct_stack_key(pc0: u64, callers: List[u64]) -> Bytes {
-    let mut key: Bytes = list.with_capacity((1 + list.len(callers)) * 8)
-    push_u64_le(mut key, pc0)
-    for i in 0u64 .. list.len(callers) {
-        push_u64_le(mut key, callers[i])
+// U64_MAX stands for a reading that failed.
+fn direct_reading(w: u64) -> Option[u64] noalloc {
+    if w == int.U64_MAX {
+        None
+    } else {
+        Some(w)
     }
-    take key
+}
+
+fn decode_direct_record(buf: Bytes, at: u64) -> Result[DirectRecord, String] {
+    let address = direct_word(buf, at + 8)?
+    let size = direct_word(buf, at + 16)?
+    let class = direct_word(buf, at + 24)?
+    let pc = direct_word(buf, at + 32)?
+    if class >= 265 && class <= 267 {
+        return Ok(
+            if class == 265 {
+                ResidentSample(DirectResidency(
+                    rss: direct_reading(address),
+                    resident: direct_reading(size),
+                    high: direct_reading(pc),
+                ))
+            } else if class == 266 {
+                FooterAllocTotals(allocs: address, frees: size, state_lost: pc)
+            } else {
+                FooterReleaseTotals(pushes: address, pops: size, bytes: pc)
+            },
+        )
+    }
+    if address == 0 {
+        return Error("invalid allocation event")
+    }
+    if class >= 262 && class <= 264 && size != RELEASE_FRAME_BYTES {
+        return Error("wrong release frame size")
+    }
+    match class {
+        256 => Ok(Free(address: address)),
+        257 => Ok(CallerFrames(first: size, second: pc)),
+        258 => {
+            if pc != 2 {
+                return Error("unsupported memory observation")
+            }
+            Ok(ObsHeader(
+                scope: address,
+                limit: if size == 0 {
+                    None
+                } else {
+                    Some(size)
+                },
+            ))
+        },
+        259 => Ok(ChargePeak(charged: pc)),
+        260 => Ok(SlackDelta(added: size, freed: pc)),
+        261 => Ok(BudgetRefused(scope: address, requested: size, available: pc)),
+        262 => {
+            if pc != 0 {
+                return Error("invalid release frame parent")
+            }
+            Ok(ReleaseFramePush(address: address, parent: None))
+        },
+        263 => Ok(ReleaseFramePop(address: address, parent: pc)),
+        264 => Ok(ReleaseFramePush(address: address, parent: Some(pc))),
+        268 => Ok(FooterRootExit(suspensions: size, charged: pc)),
+        269 => Ok(BoundEnter(scope: address, limit: size, parent: pc)),
+        270 => Ok(BoundExit(scope: address)),
+        271 => Ok(BoundUsage(scope: address, remaining: size)),
+        _ => {
+            if (class & 511) > 255 || class >= 1536 {
+                return Error("unknown allocation class")
+            }
+            if pc == 0 {
+                return Error("invalid native allocation")
+            }
+            Ok(Alloc(DirectAlloc(
+                address: address,
+                size: size,
+                pc: pc,
+                is_heap: (class & 255) == 255,
+                truncated: (class & 512) != 0,
+                unavailable: (class & 1024) != 0 || pc == 1,
+            )))
+        },
+    }
+}
+
+fn direct_resident(
+    mut m: ResidencyMetrics,
+    ts: u64,
+    r: DirectResidency,
+    retained: u64,
+) -> Result[(), String] {
+    if let Some(n) = r.resident {
+        if n > retained {
+            return Error("resident payload exceeds live allocations")
+        }
+        let is_peak = match m.resident_peak {
+            Some((_, old)) => n > old,
+            None => true,
+        }
+        if is_peak {
+            m.resident_peak = Some((ts, n))
+        }
+    } else {
+        m.failed += 1
+    }
+    if let Some(high) = r.high {
+        if high > option.unwrap_or(m.high, 0) {
+            m.high = Some(high)
+        }
+    }
+    let Some(rss) = r.rss else {
+        m.unreadable += 1
+        return Ok(())
+    }
+    m.reads += 1
+    let read = ResidentRead(ts: ts, rss: rss, retained: retained, resident: r.resident)
+    let is_peak = match view m.rss_peak {
+        Some(old) => rss > old.rss,
+        None => true,
+    }
+    if is_peak {
+        m.rss_peak = Some(clone(read))
+    }
+    m.rss_last = Some(take read)
+    Ok(())
+}
+
+fn direct_scope(
+    mut b: prof_import.ProfileBuilder,
+    mut m: BudgetMetrics,
+    ts: u64,
+    scope: u64,
+    kind: String,
+    limit: Option[u64],
+    parent: Option[u64],
+) {
+    let i = list.len(b.hprof.budget_scopes)
+    list.push(
+        mut b.hprof.budget_scopes,
+        hprof_format.BudgetScopeRow(
+            scope_id: i + 1,
+            parent_id: parent,
+            scope_kind: clone(kind),
+            task_id: 0,
+            callsite_id: None,
+            enter_ts: ts,
+            exit_ts: None,
+            limit_val: limit,
+            peak_val: Some(0),
+            refused: false,
+        ),
+    )
+    map.insert(mut m.scopes, scope, i)
+}
+
+fn direct_charge(mut b: prof_import.ProfileBuilder, mut m: BudgetMetrics, ts: u64, charged: u64) {
+    if charged > m.charged {
+        m.charged = charged
+        m.charged_ts = ts
+        b.hprof.budget_scopes[0].peak_val = Some(charged)
+    }
+}
+
+fn direct_slack(mut m: BudgetMetrics, ts: u64, added: u64, freed: u64) -> Result[(), String] {
+    let Some(n) = int.checked_add(m.slack, added) else {
+        return Error("region slack overflow")
+    }
+    if freed > n {
+        return Error("negative region slack")
+    }
+    m.slack = n - freed
+    if m.slack > m.peak_slack {
+        m.peak_slack = m.slack
+        m.slack_ts = ts
+    }
+    Ok(())
+}
+
+fn direct_usage(mut row: hprof_format.BudgetScopeRow, remaining: u64) -> Result[(), String] {
+    let Some(used) = int.checked_sub(option.unwrap_or(row.limit_val, 0), remaining) else {
+        return Error("invalid memory budget")
+    }
+    if used > option.unwrap_or(row.peak_val, 0) {
+        row.peak_val = Some(used)
+    }
+    Ok(())
+}
+
+fn check_release_frame(live: Map[u64, DirectLive], address: u64) -> Result[(), String] {
+    let Some(entry) = map.get(live, address) else {
+        return Error("release frame without allocation")
+    }
+    if entry.size != RELEASE_FRAME_BYTES {
+        return Error("wrong release frame size")
+    }
+    Ok(())
+}
+
+fn push_release_frame(
+    mut w: ReleaseWorklist,
+    address: u64,
+    parent: Option[u64],
+) -> Result[(), String] {
+    let known = match parent {
+        Some(p) => map.contains(w.frames, p),
+        None => true,
+    }
+    if !known || map.contains(w.frames, address) || map.contains(w.retired, address) {
+        return Error("invalid release frame parent")
+    }
+    if option.is_some(parent) {
+        w.suspensions += 1
+    }
+    map.insert(mut w.frames, address, option.unwrap_or(parent, 0))
+    w.pushes += 1
+    w.peak_frames = order.max(w.peak_frames, map.len(w.frames))
+    Ok(())
+}
+
+fn pop_release_frame(mut w: ReleaseWorklist, address: u64, parent: u64) -> Result[(), String] {
+    if map.remove(mut w.frames, address) != Some(parent) {
+        return Error("unmatched release frame")
+    }
+    map.insert(mut w.retired, address, ())
+    w.pops += 1
+    Ok(())
+}
+
+// SplitMix64's output step.
+fn mix64(x: u64) -> u64 noalloc {
+    let a = int.wrapping_mul(x ^ (x >> 30), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94d049bb133111ebu64)
+    b ^ (b >> 31)
+}
+
+// The chance that an allocation is in the sample.
+fn sampled_with(rate: u64, size: u64) -> f64 {
+    if rate == 1 || size == 0 {
+        return 1.0
+    }
+    -std.float.expm1(float.from_int(size) * std.float.log1p(-1.0 / float.from_int(rate)))
+}
+
+// Whether the stream's allocation `id` is in the sample.
+fn direct_sampled(seed: u64, id: u64, probability: f64) -> bool {
+    if float.lt(probability, 1.0) {
+        let draw = mix64(int.wrapping_add(seed, int.wrapping_mul(id, 0x9e3779b97f4a7c15u64)))
+        return float.lt(float.from_int(draw >> 12) / 4503599627370496.0, probability)
+    }
+    true
+}
+
+fn chain_hash(pc: u64, callers: List[u64]) -> u64 noalloc {
+    let mut h = mix64(pc)
+    for c in callers {
+        h = mix64(int.wrapping_add(h ^ c, 0x9e3779b97f4a7c15u64))
+    }
+    h
+}
+
+fn find_chain(st: DirectState, hash: u64, pc: u64) -> Option[u64] {
+    let mut at = option.copied(map.get(st.chain_heads, hash))
+    while let Some(i) = at {
+        let c = st.chains[i]
+        if c.len == list.len(st.pending_callers) + 1
+            && st.chain_words[c.at] == pc
+            && list.slice(st.chain_words, c.at + 1, c.at + c.len) == st.pending_callers {
+            return Some(c.si)
+        }
+        at = c.next
+    }
+    None
 }
 
 fn direct_resolve_pc(
@@ -1143,9 +1143,13 @@ fn direct_resolve_pc(
     mut st: DirectState,
     ts: u64,
     raw_pc: u64,
-) -> Result[List[SampleFrame], String] {
+    mut out: List[SampleFrame],
+) -> Result[(), String] {
     if let Some(cached) = map.get(st.pc_frames, raw_pc) {
-        return Ok(clone(cached))
+        for f in cached {
+            list.push(mut out, clone(f))
+        }
+        return Ok(())
     }
     let mut frames: List[SampleFrame] = []
     // PERF_RECORD_EXIT may already have retired the executable.
@@ -1202,8 +1206,186 @@ fn direct_resolve_pc(
             SampleFrame(mapping_id: mapping, rel_pc: Some(relative), symbol: clone(sym)),
         )
     }
-    map.insert(mut st.pc_frames, raw_pc, clone(frames))
-    Ok(take frames)
+    for f in frames {
+        list.push(mut out, clone(f))
+    }
+    map.insert(mut st.pc_frames, raw_pc, take frames)
+    Ok(())
+}
+
+// The site of an allocation at `pc` below the pending callers, which it consumes.
+fn direct_site(
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    main: image.Image,
+    mut st: DirectState,
+    ts: u64,
+    pc: u64,
+) -> Result[u64, String] {
+    let hash = chain_hash(pc, st.pending_callers)
+    if let Some(si) = find_chain(st, hash, pc) {
+        list.clear(mut st.pending_callers)
+        return Ok(si)
+    }
+    let at = list.len(st.chain_words)
+    list.push(mut st.chain_words, pc)
+    list.append(mut st.chain_words, st.pending_callers)
+    list.clear(mut st.pending_callers)
+    let len = list.len(st.chain_words) - at
+    let mut frames: List[SampleFrame] = []
+    for i in at .. at + len {
+        let word = st.chain_words[i]
+        direct_resolve_pc(b, main, mut st, ts, word, mut frames)?
+    }
+    let site = callsite_of(mut b, mut notes, frames)
+    let si = match option.copied(map.get(st.site_pos, site)) {
+        Some(x) => x,
+        None => {
+            let x = list.len(st.sites)
+            list.push(
+                mut st.sites,
+                DirectSite(
+                    live: PeakMember(site: site, size: 0, count: 0),
+                    at_peak: PeakMember(site: site, size: 0, count: 0),
+                    peak: st.peaks,
+                    attributed: std.list.any(
+                        frames,
+                        scoped fn(f: SampleFrame) -> bool {
+                            option.is_some(f.symbol.function)
+                        },
+                    ),
+                ),
+            )
+            map.insert(mut st.site_pos, site, x)
+            x
+        },
+    }
+    let next = option.copied(map.get(st.chain_heads, hash))
+    map.insert(mut st.chain_heads, hash, list.len(st.chains))
+    list.push(mut st.chains, DirectChain(at: at, len: len, si: si, next: next))
+    Ok(si)
+}
+
+fn keep_peak(mut s: DirectSite, peaks: u64) {
+    if s.peak != peaks {
+        s.at_peak.size = s.live.size
+        s.at_peak.count = s.live.count
+        s.peak = peaks
+    }
+}
+
+fn direct_total(mut st: DirectState, site: u64, is_heap: bool) -> u64 {
+    let key = (site, is_heap)
+    if let Some(i) = option.copied(map.get(st.total_index, key)) {
+        return i
+    }
+    let i = list.len(st.totals)
+    list.push(
+        mut st.totals,
+        AllocTotal(
+            site: site,
+            kind: if is_heap {
+                "heap"
+            } else {
+                "arena"
+            },
+            count: 0,
+            size: 0,
+            estimated_count: 0.0,
+            estimated_bytes: 0.0,
+            freed: 0.0,
+            lifetime: 0.0,
+        ),
+    )
+    map.insert(mut st.total_index, key, i)
+    i
+}
+
+fn count_alloc(mut t: AllocTotal, probability: f64, size: u64) -> Result[(), String] {
+    let Some(total) = int.checked_add(t.size, size) else {
+        return Error("allocation bytes exceed u64")
+    }
+    t.count += 1
+    t.size = total
+    t.estimated_count = t.estimated_count + 1.0 / probability
+    t.estimated_bytes = t.estimated_bytes + float.from_int(size) / probability
+    Ok(())
+}
+
+fn direct_alloc(
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    main: image.Image,
+    mut st: DirectState,
+    ts: u64,
+    a: DirectAlloc,
+) -> Result[(), String] {
+    if a.truncated {
+        st.truncated += 1
+    }
+    if a.unavailable {
+        st.unavailable += 1
+    }
+    if map.contains(st.live, a.address) {
+        return Error("invalid native allocation")
+    }
+    let si = direct_site(mut b, mut notes, main, mut st, ts, a.pc)?
+    let Some(allocated) = int.checked_add(st.allocated, a.size) else {
+        return Error("allocation traffic exceeds u64")
+    }
+    let Some(retained) = int.checked_add(st.retained, a.size) else {
+        return Error("retained bytes overflow")
+    }
+    st.allocated = allocated
+    st.retained = retained
+    st.allocs += 1
+    if st.sites[si].attributed {
+        st.attributed += a.size
+    }
+    let probability = sampled_with(st.rate, a.size)
+    let total = if direct_sampled(st.seed, st.allocs, probability) {
+        let i = direct_total(mut st, st.sites[si].live.site, a.is_heap)
+        count_alloc(mut st.totals[i], probability, a.size)?
+        Some(i)
+    } else {
+        None
+    }
+    map.insert(mut st.live, a.address, DirectLive(si: si, size: a.size, start: ts, total: total))
+    keep_peak(mut st.sites[si], st.peaks)
+    st.sites[si].live.size += a.size
+    st.sites[si].live.count += 1
+    if retained > st.peak_size {
+        st.peaks += 1
+        st.peak_ts = ts
+        st.peak_size = retained
+    }
+    Ok(())
+}
+
+fn direct_free(mut st: DirectState, ts: u64, address: u64) -> Result[(), String] {
+    list.clear(mut st.pending_callers)
+    let Some(entry) = map.remove(mut st.live, address) else {
+        return Error("unmatched native free")
+    }
+    st.tombstones += 1
+    if st.tombstones >= 4096 && st.tombstones >= map.len(st.live) {
+        compact_direct_live(mut st.live)
+        st.tombstones = 0
+    }
+    if map.contains(st.worklist.frames, address) {
+        return Error("free of active release frame")
+    }
+    let _ = map.remove(mut st.worklist.retired, address)
+    st.frees += 1
+    st.freed += entry.size
+    st.retained -= entry.size
+    keep_peak(mut st.sites[entry.si], st.peaks)
+    st.sites[entry.si].live.size -= entry.size
+    st.sites[entry.si].live.count -= 1
+    if let Some(i) = entry.total {
+        count_free(mut st.totals[i], sampled_with(st.rate, entry.size), entry.start, ts)
+    }
+    Ok(())
 }
 
 fn compact_direct_live(mut live: Map[u64, DirectLive]) {
@@ -1215,246 +1397,281 @@ fn compact_direct_live(mut live: Map[u64, DirectLive]) {
     live = take fresh
 }
 
-fn compact_peak_live(mut live: Map[u64, (u64, u64)]) {
-    let mut fresh: Map[u64, (u64, u64)] = map.new()
-    map.reserve(mut fresh, map.len(live) + 16)
-    for (addr, entry) in live {
-        map.insert(mut fresh, addr, entry)
+fn pend_caller(mut callers: List[u64], pc: u64) {
+    if pc != 0 && list.len(callers) < MAX_CALLERS {
+        list.push(mut callers, pc)
     }
-    live = take fresh
 }
 
-fn decode_direct_event(buf: Bytes, pos: u64) -> Result[DirectEvent, String] {
-    let Some(ts) = object.word_at(buf, pos, U64Le) else {
-        return Error("unexpected end of capture")
-    }
-    let Some(address) = object.word_at(buf, pos + 8, U64Le) else {
-        return Error("unexpected end of capture")
-    }
-    let Some(size) = object.word_at(buf, pos + 16, U64Le) else {
-        return Error("unexpected end of capture")
-    }
-    let Some(class) = object.word_at(buf, pos + 24, U64Le) else {
-        return Error("unexpected end of capture")
-    }
-    let Some(pc) = object.word_at(buf, pos + 32, U64Le) else {
-        return Error("unexpected end of capture")
-    }
-    Ok(DirectEvent(ts: ts, address: address, size: size, class: class, pc: pc))
-}
-
-// The chance that an allocation is in the sample.
-fn sampled_with(rate: u64, size: u64) -> f64 {
-    if rate == 1 || size == 0 {
-        return 1.0
-    }
-    -std.float.expm1(float.from_int(size) * std.float.log1p(-1.0 / float.from_int(rate)))
-}
-
+// Reads the record at `at`. False when it lies after the end of the capture.
 fn direct_step(
     mut b: prof_import.ProfileBuilder,
     mut notes: SourceNotes,
     main: image.Image,
     mut st: DirectState,
-    ev: DirectEvent,
+    buf: Bytes,
+    at: u64,
 ) -> Result[bool, String] {
-    if ev.ts < st.previous || (ev.address == 0 && (ev.class < 265 || ev.class > 267)) {
+    let ts = direct_word(buf, at)?
+    if ts < st.previous {
         return Error("invalid allocation event")
     }
-    if ev.ts > st.end {
-        list.clear(mut st.pending_callers)
+    if ts > st.end {
         return Ok(false)
     }
-    st.previous = ev.ts
-    st.stream_events += 1
-    if ev.class >= 258 && ev.class <= 271 {
-        direct_observation(mut b, mut st, ev)?
-        return Ok(true)
+    st.previous = ts
+    let rec = decode_direct_record(buf, at)?
+    // Launch argument and grant buffers can be sampled before the root payer exists.
+    let stands_alone = match rec {
+        Alloc(_) => true,
+        Free(..) => true,
+        CallerFrames(..) => true,
+        ObsHeader(..) => true,
+        ResidentSample(_) => true,
+        _ => st.observed,
     }
-    if ev.class == 257 {
-        if ev.size != 0 && list.len(st.pending_callers) < 64 {
-            list.push(mut st.pending_callers, ev.size)
-        }
-        if ev.pc != 0 && list.len(st.pending_callers) < 64 {
-            list.push(mut st.pending_callers, ev.pc)
-        }
-        return Ok(true)
+    if !stands_alone {
+        return Error("missing memory observation header")
     }
-    st.epoch += 1
-    st.records += 1
-    if ev.class == 256 {
-        list.clear(mut st.pending_callers)
-        let Some(entry) = map.remove(mut st.live, ev.address) else {
-            return Error("unmatched native free")
-        }
-        st.tombstones += 1
-        if st.tombstones >= 4096 && st.tombstones >= map.len(st.live) {
-            compact_direct_live(mut st.live)
-            st.tombstones = 0
-        }
-        if map.contains(st.metrics.frames, ev.address) {
-            return Error("free of active release frame")
-        }
-        let _ = map.remove(mut st.metrics.retired, ev.address)
-        st.metrics.frees += 1
-        st.metrics.freed += entry.size
-        st.retained -= entry.size
-        st.site_live[entry.si].size -= entry.size
-        st.site_live[entry.si].count -= 1
-        if entry.total != int.U64_MAX {
-            let probability = sampled_with(st.rate, entry.size)
-            count_free(mut st.totals[entry.total], probability, entry.start, ev.ts)
-        }
-        return Ok(true)
-    }
-    if (ev.class & 511) > 255 || ev.class >= 1536 {
-        return Error("unknown allocation class")
-    }
-    if (ev.class & 512) != 0 {
-        st.metrics.truncated += 1
-    }
-    if (ev.class & 1024) != 0 || ev.pc == 1 {
-        st.metrics.unavailable += 1
-    }
-    if map.contains(st.live, ev.address) || ev.pc == 0 {
-        return Error("invalid native allocation")
-    }
-    let stack_key = direct_stack_key(ev.pc, st.pending_callers)
-    let (site, si) = match option.copied(map.get(st.stack_sites, stack_key)) {
-        Some(pair) => {
-            list.clear(mut st.pending_callers)
-            pair
+    match rec {
+        Alloc(a) => direct_alloc(mut b, mut notes, main, mut st, ts, a)?,
+        Free(address: address) => direct_free(mut st, ts, address)?,
+        CallerFrames(first: first, second: second) => {
+            pend_caller(mut st.pending_callers, first)
+            pend_caller(mut st.pending_callers, second)
         },
-        None => {
-            let mut frames: List[SampleFrame] = []
-            for sf in direct_resolve_pc(b, main, mut st, ev.ts, ev.pc)? {
-                list.push(mut frames, clone(sf))
+        ObsHeader(scope: scope, limit: limit) => {
+            if st.observed {
+                return Error("unsupported memory observation")
             }
-            let n_callers = list.len(st.pending_callers)
-            for ci in 0u64 .. n_callers {
-                let caller_pc = st.pending_callers[ci]
-                for sf in direct_resolve_pc(b, main, mut st, ev.ts, caller_pc)? {
-                    list.push(mut frames, clone(sf))
-                }
-            }
-            list.clear(mut st.pending_callers)
-            let s = callsite_of(mut b, mut notes, frames)
-            let idx = match option.copied(map.get(st.site_pos, s)) {
-                Some(x) => x,
-                None => {
-                    let x = list.len(st.site_live)
-                    let mut attributed = false
-                    for frame in frames {
-                        if option.is_some(frame.symbol.function) {
-                            attributed = true
-                        }
-                    }
-                    list.push(mut st.metrics.resolved, attributed)
-                    list.push(mut st.site_live, PeakMember(site: s, size: 0, count: 0))
-                    map.insert(mut st.site_pos, s, x)
-                    x
-                },
-            }
-            map.insert(mut st.stack_sites, take stack_key, (s, idx))
-            (s, idx)
+            st.observed = true
+            st.budget.charged_ts = ts
+            st.budget.slack_ts = ts
+            direct_scope(mut b, mut st.budget, ts, scope, "root", limit, None)
         },
-    }
-    let Some(allocated) = int.checked_add(st.metrics.allocated, ev.size) else {
-        return Error("allocation traffic exceeds u64")
-    }
-    st.metrics.allocated = allocated
-    if st.metrics.resolved[si] {
-        st.metrics.attributed += ev.size
-    }
-    st.alloc_count += 1
-    let id = st.alloc_count
-    let is_heap = (ev.class & 255) == 255
-    let probability = sampled_with(st.rate, ev.size)
-    let is_sampled = if st.rate == 1 || ev.size == 0 {
-        true
-    } else {
-        let draw = std.digest.sha256_hex(string.as_bytes("\(st.seed):\(id)"))
-        let bits = result.unwrap(int.parse_uint(string.slice(draw, 0, 13), 16))
-        float.lt(float.from_int(bits) / 4503599627370496.0, probability)
-    }
-    let total_slot = if is_sampled {
-        let key = (site, is_heap)
-        let ti = match option.copied(map.get(st.total_index, key)) {
-            Some(t) => t,
-            None => {
-                let t = list.len(st.totals)
-                let kind = if is_heap {
-                    clone("heap")
-                } else {
-                    clone("arena")
-                }
-                list.push(
-                    mut st.totals,
-                    AllocTotal(
-                        site: site,
-                        kind: take kind,
-                        count: 0,
-                        size: 0,
-                        estimated_count: 0.0,
-                        estimated_bytes: 0.0,
-                        freed: 0.0,
-                        lifetime: 0.0,
-                    ),
-                )
-                map.insert(mut st.total_index, key, t)
-                t
-            },
-        }
-        st.totals[ti].count += 1
-        let Some(nb) = int.checked_add(st.totals[ti].size, ev.size) else {
-            return Error("allocation bytes exceed u64")
-        }
-        st.totals[ti].size = nb
-        st.totals[ti].estimated_count = st.totals[ti].estimated_count + 1.0 / probability
-        st.totals[ti]
-            .estimated_bytes = st.totals[ti].estimated_bytes + float.from_int(ev.size) / probability
-        ti
-    } else {
-        int.U64_MAX
-    }
-    map.insert(
-        mut st.live,
-        ev.address,
-        DirectLive(si: si, size: ev.size, start: ev.ts, total: total_slot),
-    )
-    let Some(sb) = int.checked_add(st.site_live[si].size, ev.size) else {
-        return Error("peak bytes exceed u64")
-    }
-    st.site_live[si].size = sb
-    st.site_live[si].count += 1
-    let Some(next) = int.checked_add(st.retained, ev.size) else {
-        return Error("retained bytes overflow")
-    }
-    st.retained = next
-    if st.retained > st.peak_size {
-        st.peak_ts = ev.ts
-        st.peak_size = st.retained
-        st.peak_epoch = st.epoch
-        st.peak_stream_events = st.stream_events
+        ResidentSample(r) => direct_resident(mut st.residency, ts, r, st.retained)?,
+        ChargePeak(charged: charged) => direct_charge(mut b, mut st.budget, ts, charged),
+        SlackDelta(added: added, freed: freed) => direct_slack(mut st.budget, ts, added, freed)?,
+        BudgetRefused(scope: scope, requested: requested, available: available) => {
+            st.budget.refused += 1
+            st.budget.requested = requested
+            st.budget.available = available
+            if let Some(i) = option.copied(map.get(st.budget.scopes, scope)) {
+                b.hprof.budget_scopes[i].refused = true
+            }
+        },
+        BoundEnter(scope: scope, limit: limit, parent: parent) => {
+            let row = match option.copied(map.get(st.budget.scopes, parent)) {
+                Some(i) => Some(i + 1),
+                None => None,
+            }
+            direct_scope(mut b, mut st.budget, ts, scope, "bound", Some(limit), row)
+        },
+        BoundExit(scope: scope) => {
+            if let Some(i) = map.remove(mut st.budget.scopes, scope) {
+                b.hprof.budget_scopes[i].exit_ts = Some(ts)
+            }
+        },
+        BoundUsage(scope: scope, remaining: remaining) => {
+            if let Some(i) = option.copied(map.get(st.budget.scopes, scope)) {
+                direct_usage(mut b.hprof.budget_scopes[i], remaining)?
+            }
+        },
+        ReleaseFramePush(address: address, parent: parent) => {
+            check_release_frame(st.live, address)?
+            push_release_frame(mut st.worklist, address, parent)?
+        },
+        ReleaseFramePop(address: address, parent: parent) => {
+            check_release_frame(st.live, address)?
+            pop_release_frame(mut st.worklist, address, parent)?
+        },
+        FooterAllocTotals(allocs: allocs, frees: frees, state_lost: state_lost) => {
+            if st.footer != NoFooter || allocs < st.allocs || frees < st.frees {
+                return Error("invalid allocator totals")
+            }
+            let Some(lost) = int.checked_add(allocs - st.allocs, frees - st.frees) else {
+                return Error("allocator loss overflow")
+            }
+            st.lost = lost
+            st.state_lost = state_lost
+            st.footer = SawAllocTotals
+        },
+        FooterReleaseTotals(pushes: pushes, pops: pops, bytes: held) => {
+            if st.footer != SawAllocTotals
+                || pushes != st.worklist.pushes
+                || pops != st.worklist.pops
+                || held != RELEASE_FRAME_BYTES * st.worklist.peak_frames {
+                return Error("release frame totals disagree with trace")
+            }
+            st.footer = SawReleaseTotals
+        },
+        FooterRootExit(suspensions: suspensions, charged: charged) => {
+            direct_charge(mut b, mut st.budget, ts, charged)
+            if st.footer != SawReleaseTotals
+                || suspensions != st.worklist.suspensions
+                || st.worklist.pushes != st.worklist.pops
+                || map.len(st.worklist.retired) != 0 {
+                return Error("incomplete release worklist")
+            }
+            b.hprof.budget_scopes[0].exit_ts = Some(ts)
+            st.footer = Complete
+        },
     }
     Ok(true)
 }
 
-fn collect_live_members(
-    site_live: List[PeakMember],
+// Reads a run of whole records. False when one lies after the end of the capture.
+fn direct_steps(
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    main: image.Image,
+    mut st: DirectState,
+    records: Bytes,
+) -> Result[bool, String] {
+    let mut at = 0u64
+    while at < list.len(records) {
+        if !direct_step(mut b, mut notes, main, mut st, records, at)? {
+            return Ok(false)
+        }
+        at += DIRECT_RECORD_BYTES
+    }
+    Ok(true)
+}
+
+fn memory_count(mut b: prof_import.ProfileBuilder, key: String, n: u64) {
+    hprof_format.meta_set(mut b.hprof.meta, key, "\(n)", true)
+}
+
+fn direct_quality(mut b: prof_import.ProfileBuilder, st: DirectState) {
+    for (key, value) in [
+        (
+            "metric_version",
+            if st.observed {
+                2u64
+            } else {
+                1u64
+            },
+        ),
+        ("mem_records", st.allocs + st.frees),
+        ("mem_records_lost", st.lost),
+        ("mem_state_lost", st.state_lost),
+        ("mem_unmatched", 0u64),
+        ("mem_stacks", st.allocs),
+        ("mem_stacks_truncated", st.truncated),
+        ("mem_unwind_failed", st.unavailable),
+        ("mem_allocated_bytes", st.allocated),
+        ("mem_freed_bytes", st.freed),
+        ("mem_frees", st.frees),
+        ("mem_live_count", st.allocs - st.frees),
+        ("mem_attributed_bytes", st.attributed),
+    ] {
+        memory_count(mut b, key, value)
+    }
+    if st.allocated != 0 {
+        memory_count(
+            mut b,
+            "mem_attributed_ppm",
+            round_u64(float.from_int(st.attributed) * 1000000.0 / float.from_int(st.allocated)),
+        )
+    }
+    if !st.observed {
+        hprof_format.meta_set(
+            mut b.hprof.meta,
+            "mem_absent_metrics",
+            "charged_bytes,slack_bytes,budget_near_misses,rss",
+            false,
+        )
+        return
+    }
+    let w = view st.worklist
+    let m = view st.budget
+    let r = view st.residency
+    for (
+        key,
+        value,
+    ) in [
+        ("release_worklist_pushes", w.pushes),
+        ("release_worklist_pops", w.pops),
+        ("release_worklist_live_frames", map.len(w.frames)),
+        ("release_worklist_frames_max", w.peak_frames),
+        ("release_worklist_bytes_max", RELEASE_FRAME_BYTES * w.peak_frames),
+        ("release_worklist_bytes_total", RELEASE_FRAME_BYTES * w.pushes),
+        ("release_worklist_suspends", w.suspensions),
+        ("peak_charged_bytes", m.charged),
+        ("peak_slack_bytes", m.peak_slack),
+        ("slack_bytes", m.slack),
+        ("budget_refusals", m.refused),
+        ("rss_reads", r.reads),
+        ("rss_read_failures", r.unreadable),
+        ("rss_mincore_failures", r.failed),
+        (
+            "mem_complete",
+            if st.footer == Complete {
+                1u64
+            } else {
+                0u64
+            },
+        ),
+    ] {
+        memory_count(mut b, key, value)
+    }
+    if m.refused != 0 {
+        memory_count(mut b, "budget_last_requested", m.requested)
+        memory_count(mut b, "budget_last_available", m.available)
+    }
+    let _ = push_peak_snapshot(mut b, "charged_bytes", None, m.charged_ts, m.charged, None)
+    let _ = push_peak_snapshot(mut b, "slack_bytes", None, m.slack_ts, m.peak_slack, None)
+    if let Some(high) = r.high {
+        memory_count(mut b, "process_max_rss_bytes", high)
+    }
+    if let Some((ts, n)) = r.resident_peak {
+        memory_count(mut b, "peak_resident_bytes", n)
+        let _ = push_peak_snapshot(mut b, "resident_bytes", None, ts, n, Some(n))
+    } else {
+        hprof_format.meta_set(mut b.hprof.meta, "resident_status", "unavailable", false)
+    }
+    let (Some(peak), Some(last)) = (r.rss_peak, r.rss_last) else {
+        hprof_format.meta_set(mut b.hprof.meta, "rss_status", "unavailable", false)
+        return
+    }
+    for (key, reading) in [("peak", peak), ("last", last)] {
+        memory_count(mut b, "rss_\(key)_bytes", reading.rss)
+        memory_count(mut b, "rss_\(key)_ns", reading.ts)
+        if key == "peak" || reading.ts != peak.ts {
+            let _ = push_peak_snapshot(
+                mut b,
+                "retained_bytes",
+                None,
+                reading.ts,
+                reading.retained,
+                reading.resident,
+            )
+        }
+    }
+}
+
+// The sites that held `expected` bytes between them, now or at the last peak.
+fn direct_members(
+    st: DirectState,
+    at_peak: bool,
     expected: u64,
 ) -> Result[List[PeakMember], String] {
-    let mut members: List[PeakMember] = list.new()
+    let mut members: List[PeakMember] = []
     let mut total = 0u64
-    for i in 0u64 .. list.len(site_live) {
-        if site_live[i].count == 0 {
+    for s in st.sites {
+        let m = if at_peak && s.peak == st.peaks {
+            s.at_peak
+        } else {
+            s.live
+        }
+        if m.count == 0 {
             continue
         }
-        let Some(t) = int.checked_add(total, site_live[i].size) else {
+        let Some(t) = int.checked_add(total, m.size) else {
             return Error("peak bytes exceed u64")
         }
         total = t
-        list.push(mut members, clone(site_live[i]))
+        list.push(mut members, clone(m))
     }
     if total != expected {
         return Error("inconsistent native allocation peak")
@@ -1468,62 +1685,6 @@ fn collect_live_members(
     Ok(take members)
 }
 
-fn direct_peak_step(
-    stack_sites: Map[Bytes, (u64, u64)],
-    mut pending_callers: List[u64],
-    mut peak_live: Map[u64, (u64, u64)],
-    mut tombstones: u64,
-    mut peak_sites: List[PeakMember],
-    ev: DirectEvent,
-) -> Result[(), String] {
-    if ev.class >= 258 && ev.class <= 271 {
-        return Ok(())
-    }
-    if ev.class == 257 {
-        if ev.size != 0 && list.len(pending_callers) < 64 {
-            list.push(mut pending_callers, ev.size)
-        }
-        if ev.pc != 0 && list.len(pending_callers) < 64 {
-            list.push(mut pending_callers, ev.pc)
-        }
-        return Ok(())
-    }
-    if ev.class == 256 {
-        list.clear(mut pending_callers)
-        let Some((si, size)) = map.remove(mut peak_live, ev.address) else {
-            return Error("inconsistent native allocation peak")
-        }
-        tombstones += 1
-        if tombstones >= 4096 && tombstones >= map.len(peak_live) {
-            compact_peak_live(mut peak_live)
-            tombstones = 0
-        }
-        peak_sites[si].size -= size
-        peak_sites[si].count -= 1
-        return Ok(())
-    }
-    let stack_key = direct_stack_key(ev.pc, pending_callers)
-    list.clear(mut pending_callers)
-    let Some((_, si)) = option.copied(map.get(stack_sites, stack_key)) else {
-        return Error("inconsistent native allocation peak")
-    }
-    map.insert(mut peak_live, ev.address, (si, ev.size))
-    let Some(sb) = int.checked_add(peak_sites[si].size, ev.size) else {
-        return Error("peak bytes exceed u64")
-    }
-    peak_sites[si].size = sb
-    peak_sites[si].count += 1
-    Ok(())
-}
-
-fn init_peak_sites(site_live: List[PeakMember]) -> List[PeakMember] {
-    let mut out: List[PeakMember] = list.with_capacity(list.len(site_live))
-    for i in 0u64 .. list.len(site_live) {
-        list.push(mut out, PeakMember(site: site_live[i].site, size: 0, count: 0))
-    }
-    take out
-}
-
 fn emit_direct_snapshot(
     mut b: prof_import.ProfileBuilder,
     ts: u64,
@@ -1531,15 +1692,15 @@ fn emit_direct_snapshot(
     members: List[PeakMember],
 ) {
     let sid = push_peak_snapshot(mut b, "retained_bytes", None, ts, total, None)
-    for i in 0u64 .. list.len(members) {
+    for m in members {
         list.push(
             mut b.hprof.peak_callsites,
             hprof_format.PeakCallsiteRow(
                 snapshot_id: sid,
-                callsite_id: members[i].site,
-                live_bytes: members[i].size,
+                callsite_id: m.site,
+                live_bytes: m.size,
                 resident_bytes: None,
-                live_count: members[i].count,
+                live_count: m.count,
             ),
         )
     }
@@ -1548,10 +1709,17 @@ fn emit_direct_snapshot(
 fn direct_finish(
     mut b: prof_import.ProfileBuilder,
     mut notes: SourceNotes,
-    mut st: DirectState,
-    peak_members: List[PeakMember],
-    end_members: List[PeakMember],
-) {
+    take st: DirectState,
+) -> Result[(), String] {
+    if st.allocs - st.frees != map.len(st.live) || st.allocated - st.freed != st.retained {
+        return Error("unbalanced native allocation lifetimes")
+    }
+    let peak_members = if st.peak_size == 0 {
+        []
+    } else {
+        direct_members(st, true, st.peak_size)?
+    }
+    let end_members = direct_members(st, false, st.retained)?
     let _ = callsite_of(mut b, mut notes, [])
     emit_direct_snapshot(mut b, st.peak_ts, st.peak_size, peak_members)
     emit_direct_snapshot(mut b, st.end, st.retained, end_members)
@@ -1561,8 +1729,8 @@ fn direct_finish(
             std.order.then(order.compare(x.site, y.site), order.compare(x.kind, y.kind))
         },
     )
-    for i in 0u64 .. list.len(st.totals) {
-        append_alloc(mut b, st.totals[i])
+    for t in st.totals {
+        append_alloc(mut b, t)
     }
     hprof_format.meta_set(mut b.hprof.meta, "mem_mode", "sampled", false)
     direct_quality(mut b, st)
@@ -1572,6 +1740,7 @@ fn direct_finish(
     hprof_format.meta_set(mut b.hprof.meta, "mem_provider", "direct_allocator", false)
     hprof_format.meta_set(mut b.hprof.meta, "live_bytes", "\(st.retained)", true)
     hprof_format.meta_set(mut b.hprof.meta, "peak_live_bytes", "\(st.peak_size)", true)
+    Ok(())
 }
 
 // Version 1 streams have no footer. Their writer stops the program rather than lose a record.
@@ -1591,6 +1760,14 @@ fn mark_exact(mut p: hprof_format.Hprof, whole: bool) -> Result[(), String] {
     Ok(())
 }
 
+fn direct_start(header: Bytes, len: u64, rate: u64, end: u64) -> Result[DirectState, String] {
+    let seed = direct_word(header, 0)?
+    if len == 8 {
+        return Error("missing native allocation observations")
+    }
+    Ok(new_direct_state(seed, rate, end))
+}
+
 fn direct_memory(
     mut b: prof_import.ProfileBuilder,
     mut notes: SourceNotes,
@@ -1600,56 +1777,9 @@ fn direct_memory(
     end: u64,
 ) -> Result[(), String] {
     let len = list.len(raw)
-    if len < 8 {
-        return Error("unexpected end of capture")
-    }
-    let Some(seed) = object.word_at(raw, 0, U64Le) else {
-        return Error("unexpected end of capture")
-    }
-    if len == 8 {
-        return Error("missing native allocation observations")
-    }
-    let mut st = new_direct_state(seed, rate, end)
-    let mut pos = 8u64
-    while pos < len {
-        let ev = decode_direct_event(raw, pos)?
-        if !direct_step(mut b, mut notes, main, mut st, ev)? {
-            break
-        }
-        pos += 40
-    }
-    if st.alloc_count - st.metrics.frees != map.len(st.live)
-        || st.metrics.allocated - st.metrics.freed != st.retained {
-        return Error("unbalanced native allocation lifetimes")
-    }
-    map.clear(mut st.live)
-    let end_members = collect_live_members(st.site_live, st.retained)?
-    let peak_members = if st.peak_size == 0 {
-        list.new()
-    } else if st.peak_epoch == st.epoch {
-        clone(end_members)
-    } else {
-        let mut peak_live: Map[u64, (u64, u64)] = map.new()
-        let mut peak_tombstones = 0u64
-        let mut peak_sites = init_peak_sites(st.site_live)
-        let mut peak_pending: List[u64] = list.new()
-        let mut ppos = 8u64
-        for _ in 0u64 .. st.peak_stream_events {
-            let ev = decode_direct_event(raw, ppos)?
-            direct_peak_step(
-                st.stack_sites,
-                mut peak_pending,
-                mut peak_live,
-                mut peak_tombstones,
-                mut peak_sites,
-                ev,
-            )?
-            ppos += 40
-        }
-        collect_live_members(peak_sites, st.peak_size)?
-    }
-    direct_finish(mut b, mut notes, mut st, peak_members, end_members)
-    Ok(())
+    let mut st = direct_start(raw, len, rate, end)?
+    let _ = direct_steps(mut b, mut notes, main, mut st, list.slice(raw, 8, len))?
+    direct_finish(mut b, mut notes, take st)
 }
 
 fn read_chunk_at(
@@ -1682,96 +1812,21 @@ fn direct_memory_open(
     rate: u64,
     end: u64,
 ) -> Result[(), String] waits {
-    if limit < 8 {
-        return Error("unexpected end of capture")
-    }
-    let mut hdr: Bytes = list.with_capacity(8)
-    let got_hdr = read_chunk_at(mut f, 0, 8, mut hdr)?
-    if got_hdr < 8 {
-        return Error("unexpected end of capture")
-    }
-    let Some(seed) = object.word_at(hdr, 0, U64Le) else {
-        return Error("unexpected end of capture")
-    }
-    if limit == 8 {
-        return Error("missing native allocation observations")
-    }
-    let mut st = new_direct_state(seed, rate, end)
     let mut buf: Bytes = list.with_capacity(DIRECT_HEAP_CHUNK)
+    let _ = read_chunk_at(mut f, 0, order.min(limit, 8), mut buf)?
+    let mut st = direct_start(buf, limit, rate, end)?
     let mut off = 8u64
-    let mut stopped = false
-    while off < limit && !stopped {
-        let rem = limit - off
-        let want = if rem > DIRECT_HEAP_CHUNK {
-            DIRECT_HEAP_CHUNK
-        } else {
-            rem
-        }
-        let avail = read_chunk_at(mut f, off, want, mut buf)?
-        if avail == 0 {
-            break
-        }
-        let mut pos = 0u64
-        while pos + 40 <= avail {
-            let ev = decode_direct_event(buf, pos)?
-            if !direct_step(mut b, mut notes, main, mut st, ev)? {
-                stopped = true
-                break
-            }
-            pos += 40
-        }
-        if !stopped && pos != avail {
+    while off < limit {
+        let got = read_chunk_at(mut f, off, order.min(limit - off, DIRECT_HEAP_CHUNK), mut buf)?
+        if got == 0 {
             return Error("unexpected end of capture")
         }
-        off += avail
-    }
-    if st.alloc_count - st.metrics.frees != map.len(st.live)
-        || st.metrics.allocated - st.metrics.freed != st.retained {
-        return Error("unbalanced native allocation lifetimes")
-    }
-    map.clear(mut st.live)
-    let end_members = collect_live_members(st.site_live, st.retained)?
-    let peak_members = if st.peak_size == 0 {
-        list.new()
-    } else if st.peak_epoch == st.epoch {
-        clone(end_members)
-    } else {
-        let mut peak_live: Map[u64, (u64, u64)] = map.new()
-        let mut peak_tombstones = 0u64
-        let mut peak_sites = init_peak_sites(st.site_live)
-        let mut peak_pending: List[u64] = list.new()
-        let peak_limit = 8 + st.peak_stream_events * 40
-        let mut poff = 8u64
-        while poff < peak_limit {
-            let rem = peak_limit - poff
-            let want = if rem > DIRECT_HEAP_CHUNK {
-                DIRECT_HEAP_CHUNK
-            } else {
-                rem
-            }
-            let avail = read_chunk_at(mut f, poff, want, mut buf)?
-            if avail < want {
-                return Error("unexpected end of capture")
-            }
-            let mut pos = 0u64
-            while pos < avail {
-                let ev = decode_direct_event(buf, pos)?
-                direct_peak_step(
-                    st.stack_sites,
-                    mut peak_pending,
-                    mut peak_live,
-                    mut peak_tombstones,
-                    mut peak_sites,
-                    ev,
-                )?
-                pos += 40
-            }
-            poff += avail
+        if !direct_steps(mut b, mut notes, main, mut st, list.slice(buf, 0, got))? {
+            break
         }
-        collect_live_members(peak_sites, st.peak_size)?
+        off += got
     }
-    direct_finish(mut b, mut notes, mut st, peak_members, end_members)
-    Ok(())
+    direct_finish(mut b, mut notes, take st)
 }
 
 // The program's code as it was mapped when its address 0 was at `loaded`.
@@ -1808,152 +1863,124 @@ fn program_mappings(
 
 fn direct_memory_file(
     d: Dir,
-    path: String,
-    held: u64,
-    is_cut: bool,
+    heap: DirectHeap,
     mut b: prof_import.ProfileBuilder,
     mut notes: SourceNotes,
     main: image.Image,
-    rate: u64,
     end: u64,
 ) -> Result[(), String] waits {
-    let mut f = std.file.open(d, path, Read) ?=> |_| "could not read file: \(path)"
-    let st = std.file.stat(mut f) ?=> |_| "could not read file: \(path)"
-    if st.size != held {
-        std.file.close(take f) ?=> |_| "could not close file: \(path)"
-        return Error(altered_file("allocation record file", held, st.size))
+    let mut f = std.file.open(d, heap.path, Read) ?=> |_| "could not read file: \(heap.path)"
+    let st = std.file.stat(mut f) ?=> |_| "could not read file: \(heap.path)"
+    if st.size != heap.bytes {
+        std.file.close(take f) ?=> |_| "could not close file: \(heap.path)"
+        return Error(altered_file("allocation record file", heap.bytes, st.size))
     }
-    let limit = if is_cut {
+    let limit = if heap.is_cut {
         if st.size < 48 {
-            std.file.close(take f) ?=> |_| "could not close file: \(path)"
+            std.file.close(take f) ?=> |_| "could not close file: \(heap.path)"
             return Ok(())
         }
         8 + (st.size - 8) / 40 * 40
     } else {
         st.size
     }
-    let res = direct_memory_open(mut f, limit, mut b, mut notes, main, rate, end)
+    let res = direct_memory_open(mut f, limit, mut b, mut notes, main, heap.rate, end)
     let closed = std.file.close(take f)
     res?
-    closed ?=> |_| "could not close file: \(path)"
+    closed ?=> |_| "could not close file: \(heap.path)"
     Ok(())
 }
 
-fn rolling_exit(
+// The kernel records that a rolling launch keeps: how many it dropped and until when, then each
+// behind its kind and length.
+fn rolling_cpu(
     d: Dir,
     r: supervisor.Request,
-    pid: u32,
-    start: u64,
     end: u64,
-    dev: u64,
-    inode: u64,
-    cmd: String,
-    take flight: FlightData,
-    arm: bool,
-    ordinal: u64,
+    at_exit: bool,
     hz: u64,
     perf_bytes: u64,
-    unreported: u64,
-    take meta: List[hprof_format.MetaEntry],
-    take fallback: String,
-) -> Result[Bytes, String] waits {
-    let mut records: List[RawPerfRecord] = []
-    let mut evicted = 0u64
-    let mut through = 0u64
-    if hz != 0 {
-        let raw = read_dir_bytes(d, "perf.bin")?
-        if list.len(raw) != perf_bytes {
-            return Error(altered_file("kernel sample file", perf_bytes, list.len(raw)))
-        }
-        let mut c = std.cursor.new(raw)
-        evicted = cap_u64(mut c)?
-        through = cap_u64(mut c)?
-        while std.cursor.remaining(c) != 0 {
-            let kind: u64 = int.widen(cap_u32(mut c)?)
-            // Samples, and the kinds `hirsel_core_prof_retain` pins.
-            if kind != 9 && (kind > 13 || (0x249e >> kind) & 1 == 0) {
-                return Error("the recorder keeps no kernel record of kind \(kind)")
-            }
-            let misc: u64 = int.widen(
-                std.cursor.take_le::[u16](mut c) ?=> |_| "short rolling perf header",
-            )
-            let len: u64 = int.widen(
-                std.cursor.take_le::[u16](mut c) ?=> |_| "short rolling perf header",
-            )
-            if len < 32 || len - 8 > std.cursor.remaining(c) {
-                return Error("short rolling record")
-            }
-            let payload = clone(
-                std.cursor.take_bytes(mut c, len - 8) ?=> |_| "short rolling record",
-            )
-            let Some(time) = object.word_at(
-                payload,
-                if kind == 9 {
-                    16u64
-                } else {
-                    len - 24
-                },
-                U64Le,
-            ) else {
-                return Error("missing perf time")
-            }
-            if ordinal == 0 && time > end {
-                return Error("kernel record is timed after the program ended")
-            }
-            let seq = list.len(records)
-            list.push(
-                mut records,
-                RawPerfRecord(
-                    time: time,
-                    kind: kind,
-                    misc: misc,
-                    // One ring carries both the samples and the mappings, so a loss in it is
-                    // counted as samples, as in `prof run`.
-                    lifetime: kind != 9 && kind != 2 && kind != 13,
-                    seq: seq,
-                    payload: take payload,
-                ),
-            )
-        }
-    }
-    let bundle = RollingBundle(
-        final_cut: true,
-        pid: pid,
-        start_ns: start,
-        expected_runtime_bytes: r.recorder - r.cpu_budget,
-        cpu_requested_hz: if hz == 0 {
+) -> Result[RollingCpu, String] waits {
+    let mut cpu = RollingCpu(
+        requested_hz: if hz == 0 {
             r.hz
         } else {
             hz
         },
-        cpu_recorder_bytes: r.cpu_budget,
-        cpu_enabled: hz != 0,
-        cpu_is_linux: true,
-        cpu_evicted: evicted,
-        cpu_evicted_through_ns: through,
-        cpu_pin_ns: end,
-        main_dev_major: ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000),
-        main_dev_minor: (dev & 255) | ((dev >> 12) & 0xffffff00),
-        main_inode: inode,
-        target: if arm {
-            "aarch64-unknown-linux-gnu"
-        } else {
-            "x86_64-unknown-linux-gnu"
-        },
-        clock: "CLOCK_MONOTONIC",
-        cmdline: clone(cmd),
-        main_exe_file: "main.exe",
-        sidecar_file: "",
-        cpu_fallback_reason: take fallback,
-        flight: take flight,
-        perf_records: take records,
-        samples_unreported: unreported,
-        aux_images: read_rolling_aux_manifest(d)?,
+        recorder_bytes: r.cpu_budget,
+        enabled: hz != 0,
+        is_linux: true,
+        evicted: 0,
+        evicted_through_ns: 0,
+        pin_ns: end,
+        cut_ns: end,
+        whole_run: at_exit,
+        runtime_bytes: r.recorder - r.cpu_budget,
+        raw: [],
+        records: [],
     )
-    if ordinal != 0 {
-        return rolling_profile(d, take bundle, None, end, take meta)
+    if hz == 0 {
+        return Ok(take cpu)
     }
-    assemble_rolling(d, take bundle, "observations", take meta)
+    let raw = read_dir_bytes(d, "perf.bin")?
+    if list.len(raw) != perf_bytes {
+        return Error(altered_file("kernel sample file", perf_bytes, list.len(raw)))
+    }
+    find_rolling_records(mut cpu, raw)?
+    cpu.raw = take raw
+    Ok(take cpu)
+}
+
+fn find_rolling_records(mut cpu: RollingCpu, raw: Bytes) -> Result[(), String] {
+    let mut c = std.cursor.new(raw)
+    cpu.evicted = cap_u64(mut c)?
+    cpu.evicted_through_ns = cap_u64(mut c)?
+    while std.cursor.remaining(c) != 0 {
+        let kind: u64 = int.widen(cap_u32(mut c)?)
+        // Samples, and the kinds `hirsel_core_prof_retain` pins.
+        if kind != 9 && (kind > 13 || (0x249e >> kind) & 1 == 0) {
+            return Error("the recorder keeps no kernel record of kind \(kind)")
+        }
+        let misc: u64 = int.widen(
+            std.cursor.take_le::[u16](mut c) ?=> |_| "short rolling perf header",
+        )
+        let framed: u64 = int.widen(
+            std.cursor.take_le::[u16](mut c) ?=> |_| "short rolling perf header",
+        )
+        if framed < 32 || framed - 8 > std.cursor.remaining(c) {
+            return Error("short rolling record")
+        }
+        let len = framed - 8
+        let at = list.len(raw) - std.cursor.remaining(c)
+        let _ = std.cursor.take_bytes(mut c, len) ?=> |_| "short rolling record"
+        let Some(time) = object.word_at(
+            raw,
+            if kind == 9 {
+                at + 16
+            } else {
+                at + len - 16
+            },
+            U64Le,
+        ) else {
+            return Error("missing perf time")
+        }
+        let seq = list.len(cpu.records)
+        list.push(
+            mut cpu.records,
+            RawPerfRecord(
+                time: time,
+                kind: kind,
+                misc: misc,
+                // One ring carries both the samples and the mappings, so a loss in it is
+                // counted as samples, as in `prof run`.
+                lifetime: kind != 9 && kind != 2 && kind != 13,
+                seq: seq,
+                at: at,
+                len: len,
+            ),
+        )
+    }
+    Ok(())
 }
 
 pub fn select_debug_candidates(d: Dir) -> Result[Bytes, String] waits {
@@ -2207,24 +2234,6 @@ fn read_aux_manifest(d: Dir) -> Result[List[CaptureAux], String] waits {
     Ok(take out)
 }
 
-fn read_rolling_aux_manifest(d: Dir) -> Result[List[AuxImageSpec], String] waits {
-    let items = read_aux_manifest(d)?
-    let mut out: List[AuxImageSpec] = []
-    for item in items {
-        list.push(
-            mut out,
-            AuxImageSpec(
-                dev_major: item.dev_major,
-                dev_minor: item.dev_minor,
-                inode: item.inode,
-                path: clone(item.path),
-                staged_file: clone(item.staged_file),
-            ),
-        )
-    }
-    Ok(take out)
-}
-
 pub fn workspace_path(file: String) -> Option[String] {
     if !string.ends_with(file, ".hirsel")
         || string.starts_with(file, "/")
@@ -2406,7 +2415,8 @@ pub fn allocation_profile_with_rate(
     let mut b = prof_import.new_builder(1)
     let mut notes = new_source_notes()
     direct_memory(mut b, mut notes, img, rate, data, end)?
-    Ok(clone(b.hprof))
+    let prof_import.ProfileBuilder(hprof: take p, ..) = take b
+    Ok(take p)
 }
 
 // Refuses a program whose image or debug file cannot be read, before it starts.

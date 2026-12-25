@@ -10,21 +10,35 @@ fn cur_opt_u64(mut c: std.cursor.Cursor) -> Result[Option[u64], String] {
     }
 }
 
-pub type RawPerfRecord {
+// Where one kept kernel record is in the recorder's bytes. A rolling recorder has a ring for each
+// processor, so `rolling_input` puts them in order.
+type RawPerfRecord {
     time: u64,
     kind: u64,
     misc: u64,
     lifetime: bool,
     seq: u64,
-    payload: Bytes,
+    at: u64,
+    len: u64,
 }
 
-pub type AuxImageSpec {
-    dev_major: u64,
-    dev_minor: u64,
-    inode: u64,
-    path: String,
-    staged_file: String,
+// The CPU half of a rolling recorder.
+type RollingCpu {
+    requested_hz: u64,
+    recorder_bytes: u64,
+    enabled: bool,
+    is_linux: bool,
+    evicted: u64,
+    evicted_through_ns: u64,
+    // When the rings were read, at or after the cut.
+    pin_ns: u64,
+    cut_ns: u64,
+    // Whether the cut is at the program's end.
+    whole_run: bool,
+    // What the launch gave the recorder of tasks.
+    runtime_bytes: u64,
+    raw: Bytes,
+    records: List[RawPerfRecord],
 }
 
 pub type FlightData {
@@ -37,34 +51,6 @@ pub type FlightData {
     events: List[hprof_format.ProducerEventRow],
     // For each event, the unfinished span's alarm length. Only the event history keeps it.
     alarms: List[Option[u64]],
-}
-
-pub type RollingBundle {
-    final_cut: bool,
-    pid: u32,
-    start_ns: u64,
-    expected_runtime_bytes: u64,
-    cpu_requested_hz: u64,
-    cpu_recorder_bytes: u64,
-    cpu_enabled: bool,
-    cpu_is_linux: bool,
-    cpu_evicted: u64,
-    cpu_evicted_through_ns: u64,
-    cpu_pin_ns: u64,
-    main_dev_major: u64,
-    main_dev_minor: u64,
-    main_inode: u64,
-    target: String,
-    clock: String,
-    cmdline: String,
-    main_exe_file: String,
-    sidecar_file: String,
-    cpu_fallback_reason: String,
-    flight: FlightData,
-    perf_records: List[RawPerfRecord],
-    // Lost samples that no record reports.
-    samples_unreported: u64,
-    aux_images: List[AuxImageSpec],
 }
 
 // The producer observer block a rolling cut and a capture bundle share.
@@ -143,132 +129,225 @@ pub fn take_flight(mut c: std.cursor.Cursor) -> Result[FlightData, String] {
     ))
 }
 
-pub fn decode_bundle(take raw: Bytes) -> Result[RollingBundle, String] {
+// A bundle and whether it must be of the program's exit. The kernel records' bytes are left to
+// whoever read them.
+type RollingBundle {
+    input: AssemblyInput,
+    cpu: RollingCpu,
+    final_cut: bool,
+}
+
+fn decode_bundle(raw: Bytes) -> Result[RollingBundle, String] {
     let mut c = std.cursor.new(raw)
     std.cursor.expect_magic(mut c, b"HROLL001")
         ?=> |_| "unsupported rolling bundle header, expected HROLL001"
-    let final_cut = std.cursor.take_bool(mut c) ?=> |_| "invalid rolling bundle flag"
-    let pid = std.cursor.take_le::[u32](mut c) ?=> |_| "truncated rolling bundle"
-    let start_ns = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let expected_runtime_bytes = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let cpu_requested_hz = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let cpu_recorder_bytes = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let cpu_enabled = std.cursor.take_bool(mut c) ?=> |_| "invalid rolling bundle flag"
-    let cpu_is_linux = std.cursor.take_bool(mut c) ?=> |_| "invalid rolling bundle flag"
-    let cpu_evicted = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let cpu_evicted_through_ns = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let cpu_pin_ns = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let main_dev_major = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let main_dev_minor = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let main_inode = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-    let target = clone(
-        std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-            ?=> |_| "invalid or truncated rolling bundle text",
-    )
-    let clock = clone(
-        std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-            ?=> |_| "invalid or truncated rolling bundle text",
-    )
-    let cmdline = clone(
-        std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-            ?=> |_| "invalid or truncated rolling bundle text",
-    )
-    let main_exe_file = clone(
-        std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-            ?=> |_| "invalid or truncated rolling bundle text",
-    )
-    let sidecar_file = clone(
-        std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-            ?=> |_| "invalid or truncated rolling bundle text",
-    )
-    let cpu_fallback_reason = clone(
-        std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-            ?=> |_| "invalid or truncated rolling bundle text",
-    )
-
-    let flight = take_flight(mut c)?
-
-    // Raw perf records
-    let pr_count = std.cursor.take_len(mut c, U32Le, int.U64_MAX) ?=> |_| "truncated rolling bundle"
-    let mut perf_records: List[RawPerfRecord] = []
-    for pi in 0u64 .. pr_count {
-        let time = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-        let kind = std.cursor.take_len(mut c, U32Le, int.U64_MAX) ?=> |_| "truncated rolling bundle"
-        let misc = std.cursor.take_len(mut c, U16Le, int.U64_MAX) ?=> |_| "truncated rolling bundle"
-        let lifetime = std.cursor.take_bool(mut c) ?=> |_| "invalid rolling bundle flag"
-        let payload = clone(
-            std.cursor.take_frame(mut c, U32Le, int.U64_MAX)
-                ?=> |_| "truncated rolling bundle bytes",
+    let final_cut = cap_bool(mut c)?
+    let pid = cap_u32(mut c)?
+    let start_ns = cap_u64(mut c)?
+    let runtime_bytes = cap_u64(mut c)?
+    let requested_hz = cap_u64(mut c)?
+    let recorder_bytes = cap_u64(mut c)?
+    let enabled = cap_bool(mut c)?
+    let is_linux = cap_bool(mut c)?
+    let evicted = cap_u64(mut c)?
+    let evicted_through_ns = cap_u64(mut c)?
+    let pin_ns = cap_u64(mut c)?
+    let mut input = assembly_input("rolling", pid, start_ns, pin_ns, cap_identity(mut c)?)
+    input.target = cap_text(mut c)?
+    input.clock = cap_text(mut c)?
+    input.cmdline = cap_text(mut c)?
+    input.main_exe_file = cap_text(mut c)?
+    input.sidecar_file = cap_text(mut c)?
+    input.fallback = cap_text(mut c)?
+    input.flight = Some(take_flight(mut c)?)
+    let count = cap_len(mut c)?
+    let mut records: List[RawPerfRecord] = []
+    for seq in 0u64 .. count {
+        let time = cap_u64(mut c)?
+        let kind: u64 = int.widen(cap_u32(mut c)?)
+        let misc: u64 = int.widen(std.cursor.take_le::[u16](mut c) ?=> |_| "truncated capture data")
+        let lifetime = cap_bool(mut c)?
+        let len = list.len(
+            std.cursor.take_frame(mut c, U32Le, int.U64_MAX) ?=> |_| "truncated capture data",
         )
         list.push(
-            mut perf_records,
+            mut records,
             RawPerfRecord(
                 time: time,
                 kind: kind,
                 misc: misc,
                 lifetime: lifetime,
-                seq: pi,
-                payload: take payload,
+                seq: seq,
+                at: list.len(raw) - std.cursor.remaining(c) - len,
+                len: len,
             ),
         )
     }
-
-    // Auxiliary images
-    let aux_count = std.cursor.take_len(mut c, U32Le, int.U64_MAX)
-        ?=> |_| "truncated rolling bundle"
-    let mut aux_images: List[AuxImageSpec] = []
-    for _ in 0u64 .. aux_count {
-        let maj = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-        let min = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-        let ino = std.cursor.take_le::[u64](mut c) ?=> |_| "truncated rolling bundle"
-        let path = clone(
-            std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-                ?=> |_| "invalid or truncated rolling bundle text",
-        )
-        let staged = clone(
-            std.cursor.take_text(mut c, U32Le, int.U64_MAX)
-                ?=> |_| "invalid or truncated rolling bundle text",
-        )
-        list.push(
-            mut aux_images,
-            AuxImageSpec(
-                dev_major: maj,
-                dev_minor: min,
-                inode: ino,
-                path: take path,
-                staged_file: take staged,
-            ),
-        )
-    }
+    input.aux = cap_aux(mut c)?
     if std.cursor.remaining(c) != 0 {
         return Error("trailing bytes in rolling bundle")
     }
     Ok(RollingBundle(
+        input: take input,
+        cpu: RollingCpu(
+            requested_hz: requested_hz,
+            recorder_bytes: recorder_bytes,
+            enabled: enabled,
+            is_linux: is_linux,
+            evicted: evicted,
+            evicted_through_ns: evicted_through_ns,
+            pin_ns: pin_ns,
+            cut_ns: pin_ns,
+            whole_run: false,
+            runtime_bytes: runtime_bytes,
+            raw: [],
+            records: take records,
+        ),
         final_cut: final_cut,
-        pid: pid,
-        start_ns: start_ns,
-        expected_runtime_bytes: expected_runtime_bytes,
-        cpu_requested_hz: cpu_requested_hz,
-        cpu_recorder_bytes: cpu_recorder_bytes,
-        cpu_enabled: cpu_enabled,
-        cpu_is_linux: cpu_is_linux,
-        cpu_evicted: cpu_evicted,
-        cpu_evicted_through_ns: cpu_evicted_through_ns,
-        cpu_pin_ns: cpu_pin_ns,
-        main_dev_major: main_dev_major,
-        main_dev_minor: main_dev_minor,
-        main_inode: main_inode,
-        target: take target,
-        clock: take clock,
-        cmdline: take cmdline,
-        main_exe_file: take main_exe_file,
-        sidecar_file: take sidecar_file,
-        cpu_fallback_reason: take cpu_fallback_reason,
-        flight: take flight,
-        perf_records: take perf_records,
-        samples_unreported: 0,
-        aux_images: take aux_images,
     ))
+}
+
+// The input for a bundle with what the program recorded of its tasks, which says when the cut was.
+fn with_recording(
+    d: Dir,
+    take bundle: RollingBundle,
+    path: String,
+) -> Result[AssemblyInput, String] waits {
+    let RollingBundle(input: take given, cpu: take window, final_cut: at_exit) = take bundle
+    let mut input = take given
+    let mut cpu = take window
+    let obs = recording.read(d, path, true)?
+    let Some(snapshot) = obs.snapshot else {
+        return Error("missing rolling snapshot metadata")
+    }
+    if (snapshot.trigger == "exit") != at_exit {
+        return Error("unexpected rolling snapshot trigger")
+    }
+    cpu.cut_ns = snapshot.at
+    input.end_ns = obs.end_ns
+    input.runtime = Some(take obs)
+    Ok(rolling_input(take input, take cpu))
+}
+
+fn rolling_input(take given: AssemblyInput, take window: RollingCpu) -> AssemblyInput {
+    let mut input = take given
+    let mut cpu = take window
+    if cpu.requested_hz == 0 {
+        cpu.enabled = false
+    }
+    std.list.sort_stable(
+        mut cpu.records,
+        scoped fn(a: RawPerfRecord, b: RawPerfRecord) -> Order {
+            std.order.then(
+                order.compare(a.time, b.time),
+                std.order.then(
+                    order.compare(a.kind == 9, b.kind == 9),
+                    order.compare(a.seq, b.seq),
+                ),
+            )
+        },
+    )
+    input.events = [
+        CaptureEvent(
+            name: if cpu.enabled {
+                "cpu-clock"
+            } else {
+                "runtime"
+            },
+            unit: "nanoseconds",
+            precise: 0,
+        ),
+    ]
+    if cpu.enabled {
+        input.freq_hz = cpu.requested_hz
+        if cpu.is_linux {
+            input.scope_requested = "user_only"
+        }
+    }
+    if cpu.cut_ns != cpu.pin_ns || cpu.evicted != 0 {
+        input.samples_unreported = 0
+    }
+    input.perf = Some(RollingRecords(take cpu))
+    take input
+}
+
+// What the profile says of the rolling recorder. `partial` is whether something kept it from
+// sampling as asked.
+fn rolling_cpu_meta(
+    mut b: prof_import.ProfileBuilder,
+    cpu: RollingCpu,
+    start_ns: u64,
+    complete: bool,
+    partial: bool,
+    samples_lost: u64,
+    lifetime_lost: u64,
+) -> Result[(), String] {
+    if cpu.requested_hz == 0 {
+        hprof_format.meta_set(mut b.hprof.meta, "cpu_status", "disabled", false)
+        hprof_format.meta_set(mut b.hprof.meta, "cpu_enabled", "0", true)
+        return Ok(())
+    }
+    let stored = option.unwrap_or(hprof_format.meta_u64(b.hprof, "recorder_bytes")?, 0)
+    let charged = option.unwrap_or(hprof_format.meta_u64(b.hprof, "recorder_charged_bytes")?, 0)
+    if (complete && stored != cpu.runtime_bytes)
+        || charged > stored
+        || cpu.cut_ns < start_ns
+        || cpu.cut_ns > cpu.pin_ns {
+        return Error("rolling CPU snapshot does not match launch budget or clock")
+    }
+    let samples = list.len(b.hprof.cpu_samples)
+    let status = if !cpu.enabled {
+        "unavailable"
+    } else if partial || samples_lost != 0 {
+        "partial"
+    } else if samples == 0 {
+        "empty"
+    } else {
+        "sampled"
+    }
+    hprof_format.meta_set(mut b.hprof.meta, "cpu_status", status, false)
+    let mut counts: List[(String, u64)] = [
+        (
+            "cpu_enabled",
+            if cpu.enabled {
+                1u64
+            } else {
+                0
+            },
+        ),
+        ("cpu_requested_hz", cpu.requested_hz),
+        ("cpu_recorder_bytes", cpu.recorder_bytes),
+        ("cpu_samples_evicted", cpu.evicted),
+        ("cpu_samples_dropped", samples_lost),
+        ("cpu_pin_ns", cpu.pin_ns),
+    ]
+    if cpu.is_linux {
+        list.push(mut counts, ("recorder_bytes", add_recorded(stored, cpu.recorder_bytes)?))
+        list.push(
+            mut counts,
+            ("recorder_charged_bytes", add_recorded(charged, cpu.recorder_bytes)?),
+        )
+        if cpu.enabled {
+            list.push(mut counts, ("cpu_lifetime_dropped", lifetime_lost))
+        }
+    }
+    if cpu.evicted > 0 {
+        list.push(mut counts, ("cpu_evicted_through_ns", cpu.evicted_through_ns))
+    }
+    if samples > 0 {
+        let mut first = int.U64_MAX
+        let mut last = 0u64
+        for s in b.hprof.cpu_samples {
+            first = std.order.min(first, s.ts_ns)
+            last = std.order.max(last, s.ts_ns)
+        }
+        list.push(mut counts, ("cpu_first_ns", first))
+        list.push(mut counts, ("cpu_last_ns", last))
+    }
+    for (key, value) in counts {
+        hprof_format.meta_set(mut b.hprof.meta, key, "\(value)", true)
+    }
+    Ok(())
 }
 
 // Readers add these figures up in many groupings. A capture whose figures together stay
@@ -917,61 +996,6 @@ fn record_runtime_event(
     Ok(())
 }
 
-fn gap_boundary(gaps: List[hprof_format.RuntimeGapRow], st: u64, en: u64) -> Option[String] {
-    let mut found_any = false
-    let mut any_evicted = false
-    for gi in 0u64 .. list.len(gaps) {
-        let g = view gaps[gi]
-        if hprof_format.gap_covers(g.category, "tasks") && g.last_ns >= st && g.first_ns <= en {
-            found_any = true
-            if g.cause == "evicted" {
-                any_evicted = true
-            }
-        }
-    }
-    if !found_any {
-        None
-    } else if any_evicted {
-        Some("evicted")
-    } else {
-        Some("event_loss")
-    }
-}
-
-// A closed interval overlapping a tasks gap
-// keeps its endpoints but names the boundary it cannot vouch for.
-fn qualify_timings(mut p: hprof_format.Hprof) {
-    prof_import.qualify_stage_gaps(mut p)
-    prof_import.qualify_unit_gaps(mut p)
-    let mut has_task_gap = false
-    for gi in 0u64 .. list.len(p.runtime_gaps) {
-        if hprof_format.gap_covers(p.runtime_gaps[gi].category, "tasks") {
-            has_task_gap = true
-            break
-        }
-    }
-    if !has_task_gap {
-        return
-    }
-    for si in 0u64 .. list.len(p.task_slices) {
-        if let Some(en) = p.task_slices[si].end_ns {
-            p.task_slices[si]
-                .boundary = gap_boundary(p.runtime_gaps, p.task_slices[si].start_ns, en)
-        }
-    }
-    for hi in 0u64 .. list.len(p.host_stack_intervals) {
-        if let Some(en) = p.host_stack_intervals[hi].end_ns {
-            p.host_stack_intervals[hi]
-                .boundary = gap_boundary(p.runtime_gaps, p.host_stack_intervals[hi].start_ns, en)
-        }
-    }
-    for ii in 0u64 .. list.len(p.io_ops) {
-        if let Some(en) = p.io_ops[ii].end_ns {
-            p.io_ops[ii].boundary = gap_boundary(p.runtime_gaps, p.io_ops[ii].start_ns, en)
-        }
-    }
-}
-
 fn flag(v: bool) -> String {
     if v {
         clone("1")
@@ -995,8 +1019,16 @@ pub fn ingest_obs(
         None => false,
     }
     let mut detailed = 0u64
+    let mut retained_total = 0u64
+    let mut evicted_total = 0u64
+    let mut attempted_total = 0u64
     for ord in 0u64 .. list.len(obs.writers) {
         let w = view obs.writers[ord]
+        let attempts = add_recorded(w.records, w.counters)?
+        attempted_total = add_recorded(attempted_total, attempts)?
+        evicted_total = add_recorded(evicted_total, w.evicted)?
+        retained_total = add_recorded(retained_total, w.retained)?
+        retained_total = add_recorded(retained_total, w.retained_counters)?
         let sequence = if w.pooled {
             None
         } else {
@@ -1016,7 +1048,7 @@ pub fn ingest_obs(
                 lost: w.lost,
                 memory_emitted: w.memory,
                 evicted: w.evicted,
-                attempts: w.records + w.counters,
+                attempts: attempts,
                 retired: retired,
                 sequence: sequence,
                 observed_ns: obs.end_ns,
@@ -1060,7 +1092,6 @@ pub fn ingest_obs(
             }
         }
     }
-    qualify_timings(mut b.hprof)
 
     // Fold writer evidence into run metadata.
     let mut retired = if live {
@@ -1069,16 +1100,10 @@ pub fn ingest_obs(
         detailed
     }
     let mut active = detailed - retired
-    let mut retained_total = 0u64
-    let mut evicted_total = 0u64
-    let mut attempted_total = 0u64
     let mut ret_lo: Option[u64] = None
     let mut ret_hi: Option[u64] = None
     for i in 0u64 .. list.len(obs.writers) {
         let w = view obs.writers[i]
-        retained_total += w.retained + w.retained_counters
-        evicted_total += w.evicted
-        attempted_total += w.records + w.counters
         if let Some(lo) = w.first_ns {
             ret_lo = Some(
                 match ret_lo {
@@ -1107,8 +1132,11 @@ pub fn ingest_obs(
         || hprof_format.meta_get(b.hprof, "memory_enabled") == Some("1")
     hprof_format.meta_set(mut b.hprof.meta, "memory_enabled", flag(recorded), true)
     if let Some(hdr) = obs.snapshot {
-        retired += hdr.pooled - hdr.active
-        active += hdr.active
+        let Some(idle) = int.checked_sub(hdr.pooled, hdr.active) else {
+            return Error("the snapshot has more active pooled writers than pooled ones")
+        }
+        retired = add_recorded(retired, idle)?
+        active = add_recorded(active, hdr.active)?
         hprof_format.meta_set(mut b.hprof.meta, "snapshot_trigger", clone(hdr.trigger), false)
         hprof_format.meta_set(mut b.hprof.meta, "unit_time_basis", "cumulative_since_start", false)
         hprof_format.meta_set(mut b.hprof.meta, "gap_bounds", "conservative", false)
@@ -1123,7 +1151,7 @@ pub fn ingest_obs(
             hprof_format.meta_set(mut b.hprof.meta, "trigger_begin_ns", "\(hdr.begin)", true)
         }
     }
-    let workers = active + retired
+    let workers = add_recorded(active, retired)?
     hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_expected", "\(workers)", true)
     hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_observed", "\(workers)", true)
     hprof_format.meta_set(mut b.hprof.meta, "runtime_workers_active", "\(active)", true)
@@ -1138,19 +1166,19 @@ pub fn ingest_obs(
     for gi in 0u64 .. list.len(b.hprof.runtime_gaps) {
         let g = view b.hprof.runtime_gaps[gi]
         if g.cause == "lost" {
-            dropped_total += g.count
+            dropped_total = add_recorded(dropped_total, g.count)?
         } else if g.cause == "omitted" {
-            omitted_total += g.count
+            omitted_total = add_recorded(omitted_total, g.count)?
         }
         if g.cause != "evicted" {
             if hprof_format.counts_as_task(g.category) {
-                tasks_lost += g.count
+                tasks_lost = add_recorded(tasks_lost, g.count)?
             } else if hprof_format.counts_as_join(g.category) {
-                joins_lost += g.count
+                joins_lost = add_recorded(joins_lost, g.count)?
             } else if g.category == "memory" {
-                mem_lost += g.count
+                mem_lost = add_recorded(mem_lost, g.count)?
             } else if g.category == "cpu" {
-                cpu_lost += g.count
+                cpu_lost = add_recorded(cpu_lost, g.count)?
             }
         }
     }
@@ -1213,97 +1241,115 @@ pub fn ingest_flight(mut b: prof_import.ProfileBuilder, fl: FlightData) {
     }
 }
 
-// Groups interval rows by the OS thread they ran on.
-fn rows_by_tid(tids: List[u32]) -> (Map[u32, u64], List[List[u64]]) {
-    let mut slot_of: Map[u32, u64] = map.new()
-    let mut slots: List[List[u64]] = list.new()
-    for i in 0u64 .. list.len(tids) {
-        let slot = match option.copied(map.get(slot_of, tids[i])) {
-            Some(slot) => slot,
-            None => {
-                let slot = list.len(slots)
-                map.insert(mut slot_of, tids[i], slot)
-                list.push(mut slots, list.new())
-                slot
-            },
+// From `from`, until the next row of the same thread: the task of the one call open on the
+// thread, or None while no call or more than one is open.
+type SoleTask {
+    tid: u32,
+    from: u64,
+    task: Option[u64],
+}
+
+// A call's thread, the time of one of its ends, whether it opens there, and its task.
+type CallEdge = (u32, u64, bool, u64)
+
+fn push_call(
+    mut edges: List[CallEdge],
+    tid: u32,
+    start: u64,
+    end: Option[u64],
+    boundary: Option[String],
+    task: u64,
+) {
+    if let (Some(end), None) = (end, boundary) {
+        if start < end {
+            list.push(mut edges, (tid, start, true, task))
+            list.push(mut edges, (tid, end, false, task))
         }
-        list.push(mut slots[slot], i)
     }
-    (slot_of, slots)
+}
+
+fn sole_tasks(take calls: List[CallEdge]) -> List[SoleTask] {
+    let mut edges = take calls
+    std.list.sort_ordered(mut edges)
+    let mut out: List[SoleTask] = []
+    let mut open = 0u64
+    // The open calls' tasks added up, so the task itself while one call is open.
+    let mut tasks = 0u64
+    for i in 0u64 .. list.len(edges) {
+        let (tid, at, opens, task) = edges[i]
+        if opens {
+            open += 1
+            tasks = int.wrapping_add(tasks, task)
+        } else {
+            open -= 1
+            tasks = int.wrapping_sub(tasks, task)
+        }
+        if i + 1 < list.len(edges) && edges[i + 1].0 == tid && edges[i + 1].1 == at {
+            continue
+        }
+        list.push(
+            mut out,
+            SoleTask(
+                tid: tid,
+                from: at,
+                task: if open == 1 {
+                    Some(tasks)
+                } else {
+                    None
+                },
+            ),
+        )
+    }
+    out
+}
+
+fn begins_by(row: SoleTask, at: (u32, u64)) -> bool noalloc {
+    row.tid < at.0 || (row.tid == at.0 && row.from <= at.1)
+}
+
+fn sole_task_at(rows: List[SoleTask], tid: u32, ts: u64) -> Option[u64] {
+    let after = std.list.partition_point(rows, (tid, ts), begins_by)
+    if after == 0 || rows[after - 1].tid != tid {
+        return None
+    }
+    rows[after - 1].task
 }
 
 // A sample inside exactly one
 // unqualified host call (host stacks) or running slice (any stack) on its
 // live thread belongs to that call's task.
 pub fn attribute_host_samples(mut p: hprof_format.Hprof) {
-    let mut host_tids: List[u32] = list.new()
-    for hi in 0u64 .. list.len(p.host_stack_intervals) {
-        list.push(mut host_tids, p.host_stack_intervals[hi].tid)
+    let mut edges: List[CallEdge] = []
+    for h in p.host_stack_intervals {
+        push_call(mut edges, h.tid, h.start_ns, h.end_ns, h.boundary, h.task_id)
     }
-    let (host_slot, host_rows) = rows_by_tid(host_tids)
-    let mut run_tids: List[u32] = list.new()
-    for ri in 0u64 .. list.len(p.task_slices) {
-        list.push(mut run_tids, p.task_slices[ri].tid)
+    let hosts = sole_tasks(take edges)
+    let mut edges: List[CallEdge] = []
+    for r in p.task_slices {
+        if r.state == "running" {
+            push_call(mut edges, r.tid, r.start_ns, r.end_ns, r.boundary, r.task_id)
+        }
     }
-    let (run_slot, run_rows) = rows_by_tid(run_tids)
+    let running = sole_tasks(take edges)
     for si in 0u64 .. list.len(p.cpu_samples) {
-        let s_ts_ns = p.cpu_samples[si].ts_ns
-        let thread_idx = p.cpu_samples[si].thread_id - 1
-        if thread_idx >= list.len(p.threads) {
+        let s = view p.cpu_samples[si]
+        let ts = s.ts_ns
+        let Some(th) = list.get(p.threads, s.thread_id - 1) else {
             continue
         }
-        let th = view p.threads[thread_idx]
-        let live = th.start_ns <= s_ts_ns
-            && match th.end_ns {
-                Some(en) => en >= s_ts_ns,
-                None => true,
-            }
-        if !live {
+        if th.start_ns > ts || option.unwrap_or(th.end_ns, ts) < ts {
             continue
         }
         let tid = th.tid
-        if p.cpu_samples[si].stack_root == "host" {
-            if let Some(slot) = map.get(host_slot, tid) {
-                let mut count = 0u64
-                let mut matched_task = 0u64
-                let rows = view host_rows[slot]
-                for k in 0u64 .. list.len(rows) {
-                    let h = view p.host_stack_intervals[rows[k]]
-                    if option.is_none(h.boundary) && s_ts_ns >= h.start_ns {
-                        if let Some(en) = h.end_ns {
-                            if s_ts_ns < en {
-                                count += 1
-                                matched_task = h.task_id
-                            }
-                        }
-                    }
-                }
-                if count == 1 {
-                    p.cpu_samples[si].task_id = Some(matched_task)
-                    continue
-                }
-            }
+        let caller = if s.stack_root == "host" {
+            sole_task_at(hosts, tid, ts)
+        } else {
+            None
         }
-        if option.is_none(p.cpu_samples[si].task_id) {
-            if let Some(slot) = map.get(run_slot, tid) {
-                let mut count = 0u64
-                let mut matched_task = 0u64
-                let rows = view run_rows[slot]
-                for k in 0u64 .. list.len(rows) {
-                    let r = view p.task_slices[rows[k]]
-                    if option.is_none(r.boundary) && r.state == "running" && s_ts_ns >= r.start_ns {
-                        if let Some(en) = r.end_ns {
-                            if s_ts_ns < en {
-                                count += 1
-                                matched_task = r.task_id
-                            }
-                        }
-                    }
-                }
-                if count == 1 {
-                    p.cpu_samples[si].task_id = Some(matched_task)
-                }
-            }
+        if option.is_some(caller) {
+            p.cpu_samples[si].task_id = caller
+        } else if option.is_none(s.task_id) {
+            p.cpu_samples[si].task_id = sole_task_at(running, tid, ts)
         }
     }
 }
@@ -1365,7 +1411,7 @@ type WriterGaps {
 
 fn gaps_by_writer(
     gaps: List[hprof_format.RuntimeGapRow],
-) -> (Map[(Option[u64], u32), u64], List[WriterGaps]) {
+) -> Result[(Map[(Option[u64], u32), u64], List[WriterGaps]), String] {
     let mut known: Map[(Option[u64], u32), u64] = map.new()
     let mut held: List[WriterGaps] = []
     for g in gaps {
@@ -1379,18 +1425,18 @@ fn gaps_by_writer(
             )
         }
         if g.cause == "evicted" {
-            held[at].evicted += g.count
+            held[at].evicted = add_recorded(held[at].evicted, g.count)?
         } else {
-            held[at].unstored += g.count
+            held[at].unstored = add_recorded(held[at].unstored, g.count)?
         }
         if g.cause == "lost" {
-            held[at].lost += g.count
+            held[at].lost = add_recorded(held[at].lost, g.count)?
         } else if g.cause == "omitted" {
-            held[at].omitted += g.count
+            held[at].omitted = add_recorded(held[at].omitted, g.count)?
         }
         held[at].last_ns = std.order.max(held[at].last_ns, g.last_ns)
     }
-    (known, held)
+    Ok((known, held))
 }
 
 fn validate_rolling_evidence(p: hprof_format.Hprof) -> Result[(), String] {
@@ -1452,20 +1498,19 @@ fn validate_rolling_evidence(p: hprof_format.Hprof) -> Result[(), String] {
     let mut first_ns: Option[u64] = None
     let mut last_ns: Option[u64] = None
 
-    let (known, mut held) = gaps_by_writer(p.runtime_gaps)
+    let (known, mut held) = gaps_by_writer(p.runtime_gaps)?
     for f in p.loss_footers {
         if option.is_some(f.sequence) {
             detailed += 1
         } else {
             pools += 1
         }
-        attempts += f.attempts
-        evicted += f.evicted
-        if f.attempts < f.evicted + f.lost {
+        attempts = add_recorded(attempts, f.attempts)?
+        evicted = add_recorded(evicted, f.evicted)?
+        let Some(w_retained) = int.checked_sub(f.attempts, add_recorded(f.evicted, f.lost)?) else {
             return Error("inconsistent rolling profile evidence")
         }
-        let w_retained = f.attempts - f.evicted - f.lost
-        retained += w_retained
+        retained = add_recorded(retained, w_retained)?
         if let Some(lo) = f.retained_first_ns {
             first_ns = Some(
                 match first_ns {
@@ -1498,8 +1543,8 @@ fn validate_rolling_evidence(p: hprof_format.Hprof) -> Result[(), String] {
                 return Error("inconsistent rolling profile evidence")
             }
             held[at].closed = true
-            dropped += held[at].lost
-            omitted += held[at].omitted
+            dropped = add_recorded(dropped, held[at].lost)?
+            omitted = add_recorded(omitted, held[at].omitted)?
         } else if f.lost != 0 || f.evicted != 0 {
             return Error("inconsistent rolling profile evidence")
         }
@@ -1516,15 +1561,15 @@ fn validate_rolling_evidence(p: hprof_format.Hprof) -> Result[(), String] {
         0u64
     }
     if w_exp != w_obs
-        || w_obs != detailed + w_pool
-        || w_obs != w_act + w_ret
+        || Some(w_obs) != int.checked_add(detailed, w_pool)
+        || Some(w_obs) != int.checked_add(w_act, w_ret)
         || pools != pools_expected
         || attempts != ev_att
         || retained != ev_ret
         || evicted != ev_evi
         || dropped != ev_drp
         || omitted != ev_omi
-        || dropped + omitted != ev_lst
+        || add_recorded(dropped, omitted)? != ev_lst
         || first_ns != meta_first
         || last_ns != meta_last {
         return Error("inconsistent rolling profile evidence")
@@ -1626,7 +1671,7 @@ fn validate_rolling_cpu_evidence(p: hprof_format.Hprof) -> Result[(), String] {
         || hi != meta_hi
         || charged < 1
         || charged > budget
-        || freq_hz != hz_val * enabled
+        || Some(freq_hz) != int.checked_mul(hz_val, enabled)
         || primary != expected_primary
         || samples_lost != dropped_val {
         return Error("inconsistent rolling CPU evidence")

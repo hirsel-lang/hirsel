@@ -1,24 +1,49 @@
 // Checked Hirsel CPU perf-record importer shared by rolling cuts and captures:
 // active mappings and threads, image resolution, the CFI/DWARF stack unwinder,
-// callsite interning with source notes, and the rolling `build_rolling_hprof` entry.
+// and callsite interning with source notes.
 
-type LoadedAux {
-    dev_major: u64,
-    dev_minor: u64,
-    inode: u64,
-    path: String,
-    img: image.Image,
+// A staged image is read when a stack first reaches it, as a program maps many that no sample
+// is in.
+type AuxState = Pending | Loaded(image.Image) | Unusable
+
+type AuxImage {
+    file: CaptureAux,
+    state: AuxState,
 }
 
 // The images a capture resolves mappings to: the main executable (slot 1) and
-// each loaded auxiliary image (slot index + 2). `slab` names the auxiliary
+// each auxiliary image (slot index + 2). `slab` names the auxiliary
 // entry holding a slab host's anonymous text, matched by size at `page`.
 type ImageSet {
     main: image.Image,
     main_id: record.Identity,
-    aux: List[LoadedAux],
+    aux: List[AuxImage],
     slab: Option[u64],
     page: u64,
+}
+
+// The image in `slot`, once it is read.
+fn image_in(imgs: ImageSet, slot: u64) -> Option[View[image.Image]] in imgs {
+    if slot == 0 {
+        return None
+    }
+    if slot == 1 {
+        return Some(view imgs.main)
+    }
+    match imgs.aux[slot - 2].state {
+        Loaded(img) => Some(view img),
+        _ => None,
+    }
+}
+
+fn is_pending(imgs: ImageSet, slot: u64) -> bool noalloc {
+    if slot < 2 {
+        return false
+    }
+    match imgs.aux[slot - 2].state {
+        Pending => true,
+        _ => false,
+    }
 }
 
 type ActiveMap {
@@ -32,6 +57,7 @@ type ActiveMap {
     inode: u64,
     // image index: 0 = None, 1 = main, 2+ = aux[idx - 2]
     img_slot: u64,
+    // Known once that image is read.
     virtual_start: Option[u64],
 }
 
@@ -47,36 +73,184 @@ type ActiveThread {
     name: String,
 }
 
+// What a function of the main program says about the stack above it.
+type StackMark {
+    host: bool,
+    foreign: bool,
+    boundary: bool,
+}
+
 // The process's open mappings, disjoint and sorted by start, and its live
 // threads with their position in `threads`.
 type Tracker {
     maps: List[ActiveMap],
     threads: List[ActiveThread],
     thread_pos: Map[u32, u64],
+    // By image slot less one.
     frame_caches: List[image.FrameCache],
+    // By address in the main program.
+    marks: Map[u64, StackMark],
+    // The mapping rows of images still to be read, each with its slot.
+    unread_rows: List[(u64, u64)],
+    // The places and stack pointers of the stack being unwound.
+    visited: List[(u64, u64)],
 }
 
 fn new_tracker() -> Tracker {
-    Tracker(maps: list.new(), threads: list.new(), thread_pos: map.new(), frame_caches: list.new())
+    Tracker(
+        maps: list.new(),
+        threads: list.new(),
+        thread_pos: map.new(),
+        frame_caches: [image.new_frame_cache()],
+        marks: map.new(),
+        unread_rows: list.new(),
+        visited: list.new(),
+    )
 }
 
-fn cached_frames_for_slot(
-    mut frame_caches: List[image.FrameCache],
-    main_img: image.Image,
-    aux_imgs: List[LoadedAux],
+fn stack_mark(mut tr: Tracker, main: image.Image, address: u64) -> StackMark {
+    if let Some(mark) = option.copied(map.get(tr.marks, address)) {
+        return mark
+    }
+    let mark = match image.physical_name(main, address) {
+        Some(
+            name,
+        ) => StackMark(
+            host: demangle.host_fiber_invocation(name),
+            foreign: name == "enter_foreign",
+            boundary: demangle.fiber_boundary(name),
+        ),
+        None => StackMark(host: false, foreign: false, boundary: false),
+    }
+    map.insert(mut tr.marks, address, mark)
+    mark
+}
+
+// Where a program counter is: its mapping, and its address in the image mapped there. Slot 0 is
+// no image.
+type Place {
+    mapping_id: Option[u64],
+    rel_pc: Option[u64],
     slot: u64,
     address: u64,
-) -> Result[List[image.Symbolized], String] {
-    while list.len(frame_caches) < slot {
-        list.push(mut frame_caches, image.new_frame_cache())
+}
+
+// The error is the slot of an image to read first.
+fn place_of(tr: Tracker, imgs: ImageSet, pc: u64) -> Result[Place, u64] {
+    let Some(mi) = find_active_map(tr.maps, pc) else {
+        return Ok(Place(mapping_id: None, rel_pc: None, slot: 0, address: 0))
     }
-    let cidx = slot - 1
-    if slot == 1 {
-        image.frames_cached(main_img, mut frame_caches[cidx], address)
-    } else {
-        let aimg = view aux_imgs[slot - 2].img
-        image.frames_cached(aimg, mut frame_caches[cidx], address)
+    let am = view tr.maps[mi]
+    if is_pending(imgs, am.img_slot) {
+        return Error(am.img_slot)
     }
+    let rel = pc - am.start
+    let mut place = Place(mapping_id: Some(am.id), rel_pc: Some(rel), slot: 0, address: 0)
+    if let Some(base) = am.virtual_start {
+        if let Some(address) = int.checked_add(base, rel) {
+            place.slot = am.img_slot
+            place.address = address
+        }
+    }
+    Ok(place)
+}
+
+fn locate(
+    d: Dir,
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut imgs: ImageSet,
+    pc: u64,
+) -> Place waits {
+    loop {
+        match place_of(tr, imgs, pc) {
+            Ok(place) => return place,
+            Error(slot) => read_image(d, mut b, mut tr, mut imgs, slot),
+        }
+    }
+}
+
+fn has_image(tr: Tracker, imgs: ImageSet, pc: u64) -> Result[bool, u64] {
+    let Some(mi) = find_active_map(tr.maps, pc) else {
+        return Ok(false)
+    }
+    let slot = tr.maps[mi].img_slot
+    if is_pending(imgs, slot) {
+        return Error(slot)
+    }
+    Ok(option.is_some(image_in(imgs, slot)))
+}
+
+// Reads a staged image and gives it to the mappings of it. The profile says why one cannot be
+// used, and its mappings then have no image.
+fn read_image(
+    d: Dir,
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut imgs: ImageSet,
+    slot: u64,
+) waits {
+    let at = slot - 2
+    match load_aux_image(d, imgs.aux[at].file, imgs.main.arch) {
+        Ok(take img) => {
+            for (of, row) in tr.unread_rows {
+                if of == slot {
+                    b.hprof.mappings[row - 1].build_id = clone(img.build_id)
+                    b.hprof.mappings[row - 1].image_digest = Some(clone(img.digest))
+                }
+            }
+            for i in 0u64 .. list.len(tr.maps) {
+                if tr.maps[i].img_slot == slot {
+                    let base = image.virtual_start(
+                        img,
+                        image.Mapping(
+                            start: tr.maps[i].start,
+                            end: tr.maps[i].end,
+                            offset: tr.maps[i].offset,
+                            path: clone(tr.maps[i].path),
+                        ),
+                    )
+                    tr.maps[i].virtual_start = base
+                }
+            }
+            imgs.aux[at].state = Loaded(take img)
+        },
+        Error(why) => {
+            hprof_format.meta_set(
+                mut b.hprof.meta, "aux_unresolved.\(imgs.aux[at].file.path)",
+                why,
+                false,
+            )
+            imgs.aux[at].state = Unusable
+        },
+    }
+}
+
+fn bare_frame(place: Place) -> SampleFrame {
+    SampleFrame(mapping_id: place.mapping_id, rel_pc: place.rel_pc, symbol: default_symbolized())
+}
+
+// The function at `place` and those inlined there, or a frame that names none.
+fn push_symbols(
+    mut frames: List[SampleFrame],
+    mut tr: Tracker,
+    img: image.Image,
+    place: Place,
+) -> Result[(), String] {
+    while list.len(tr.frame_caches) < place.slot {
+        list.push(mut tr.frame_caches, image.new_frame_cache())
+    }
+    let syms = image.frames_cached(img, mut tr.frame_caches[place.slot - 1], place.address)?
+    if list.is_empty(syms) {
+        list.push(mut frames, bare_frame(place))
+    }
+    for sym in syms {
+        list.push(
+            mut frames,
+            SampleFrame(mapping_id: place.mapping_id, rel_pc: place.rel_pc, symbol: clone(sym)),
+        )
+    }
+    Ok(())
 }
 
 fn read_dir_bytes(d: Dir, p: String) -> Result[Bytes, String] waits {
@@ -205,7 +379,7 @@ fn lookup_thread_name(tr: Tracker, tid: u32) -> String {
 fn match_image_slot(imgs: ImageSet, m: record.Mapping) -> u64 {
     if m.path == "[vdso]" {
         for i in 0u64 .. list.len(imgs.aux) {
-            if imgs.aux[i].path == "[vdso]" {
+            if imgs.aux[i].file.path == "[vdso]" {
                 return i + 2
             }
         }
@@ -223,13 +397,15 @@ fn match_image_slot(imgs: ImageSet, m: record.Mapping) -> u64 {
     }
     if let Some(si) = imgs.slab {
         let im = image.Mapping(start: m.start, end: m.end, offset: m.offset, path: clone(m.path))
-        if image.installs(imgs.aux[si].img, im, imgs.page) {
-            return si + 2
+        if let Some(slab) = image_in(imgs, si + 2) {
+            if image.installs(slab, im, imgs.page) {
+                return si + 2
+            }
         }
     }
     if let Some(mid) = id {
         for i in 0u64 .. list.len(imgs.aux) {
-            let a = view imgs.aux[i]
+            let a = view imgs.aux[i].file
             if a.inode != 0
                 && a.dev_major == mid.dev_major
                 && a.dev_minor == mid.dev_minor
@@ -247,12 +423,12 @@ fn match_image_slot(imgs: ImageSet, m: record.Mapping) -> u64 {
 
 fn names_another(imgs: ImageSet, path: String, own: Option[u64]) -> bool {
     if let Some(i) = own {
-        if imgs.aux[i].path == path {
+        if imgs.aux[i].file.path == path {
             return false
         }
     }
     for i in 0u64 .. list.len(imgs.aux) {
-        if imgs.aux[i].inode != 0 && imgs.aux[i].path == path {
+        if imgs.aux[i].file.inode != 0 && imgs.aux[i].file.path == path {
             return true
         }
     }
@@ -266,19 +442,16 @@ fn push_mapping_row(
     slot: u64,
     time_ns: u64,
 ) -> ActiveMap {
-    let img_map = image.Mapping(start: m.start, end: m.end, offset: m.offset, path: clone(m.path))
     let mut vstart: Option[u64] = None
     let mut bid: Option[String] = None
     let mut dig: Option[String] = None
-    if slot == 1 {
-        vstart = image.virtual_start(imgs.main, img_map)
-        bid = clone(imgs.main.build_id)
-        dig = Some(clone(imgs.main.digest))
-    } else if slot >= 2 {
-        let aimg = view imgs.aux[slot - 2].img
-        vstart = image.virtual_start(aimg, img_map)
-        bid = clone(aimg.build_id)
-        dig = Some(clone(aimg.digest))
+    if let Some(img) = image_in(imgs, slot) {
+        vstart = image.virtual_start(
+            img,
+            image.Mapping(start: m.start, end: m.end, offset: m.offset, path: clone(m.path)),
+        )
+        bid = clone(img.build_id)
+        dig = Some(clone(img.digest))
     }
     let id = list.len(b.hprof.mappings) + 1
     list.push(
@@ -307,6 +480,21 @@ fn push_mapping_row(
         img_slot: slot,
         virtual_start: vstart,
     )
+}
+
+fn open_mapping(
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    imgs: ImageSet,
+    m: record.Mapping,
+    slot: u64,
+    time_ns: u64,
+) -> ActiveMap {
+    let opened = push_mapping_row(mut b, imgs, m, slot, time_ns)
+    if is_pending(imgs, slot) {
+        list.push(mut tr.unread_rows, (slot, opened.id))
+    }
+    take opened
 }
 
 fn active_mapping_record(a: ActiveMap) -> record.Mapping {
@@ -356,15 +544,17 @@ fn apply_mapping(
     while hi < n && tr.maps[hi].start < m.end {
         hi += 1
     }
-    let mut left: Option[ActiveMap] = None
+    // What replaces the mappings in `lo .. hi`: the new one, and what it leaves of them.
+    let mut fresh: List[ActiveMap] = []
     let mut right: Option[ActiveMap] = None
     for k in lo .. hi {
-        let prev = view tr.maps[k]
+        let prev = clone(tr.maps[k])
         close_mapping_row(mut b, prev.id, time_ns)
         if prev.start < m.start {
             let mut part = active_mapping_record(prev)
             part.end = m.start
-            left = Some(push_mapping_row(mut b, imgs, part, prev.img_slot, time_ns))
+            let row = open_mapping(mut b, mut tr, imgs, part, prev.img_slot, time_ns)
+            list.push(mut fresh, take row)
         }
         if prev.end > m.end {
             let mut part = active_mapping_record(prev)
@@ -373,26 +563,29 @@ fn apply_mapping(
             }
             part.offset = off
             part.start = m.end
-            right = Some(push_mapping_row(mut b, imgs, part, prev.img_slot, time_ns))
+            right = Some(open_mapping(mut b, mut tr, imgs, part, prev.img_slot, time_ns))
         }
     }
-    let slot = match_image_slot(imgs, m)
-    let added = push_mapping_row(mut b, imgs, m, slot, time_ns)
-    let mut next: List[ActiveMap] = list.with_capacity(n + 3)
-    for k in 0u64 .. lo {
-        list.push(mut next, clone(tr.maps[k]))
+    let added = open_mapping(mut b, mut tr, imgs, m, match_image_slot(imgs, m), time_ns)
+    list.push(mut fresh, take added)
+    if let Some(take row) = take right {
+        list.push(mut fresh, take row)
     }
-    if let Some(l) = left {
-        list.push(mut next, clone(l))
+    let mut at_k = lo
+    for row in fresh {
+        if at_k < hi {
+            tr.maps[at_k] = clone(row)
+        } else {
+            std.list.insert(mut tr.maps, at_k, clone(row))
+        }
+        at_k += 1
     }
-    list.push(mut next, take added)
-    if let Some(r) = right {
-        list.push(mut next, clone(r))
+    if at_k < hi {
+        for k in hi .. n {
+            list.swap(mut tr.maps, at_k + (k - hi), k)
+        }
+        list.truncate(mut tr.maps, n - (hi - at_k))
     }
-    for k in hi .. n {
-        list.push(mut next, clone(tr.maps[k]))
-    }
-    tr.maps = take next
     Ok(())
 }
 
@@ -413,8 +606,8 @@ const COPIED_CALLERS: u64 = 16
 // The step from a frame whose registers are unknown, by the kernel's list of return addresses.
 // A runtime entry keeps no frame record and never changes the frame pointer, so its body saves the
 // one of the runtime function that called it. The list lacks the return to that function alone.
-fn main_frame_record_step(img: image.Image, address: u64) -> cfi.Step {
-    if image.in_runtime_entry(img, address) {
+fn frame_record_step(img: image.Image, is_main: bool, address: u64) -> cfi.Step {
+    if is_main && image.in_runtime_entry(img, address) {
         return cfi.FrameRecord
     }
     cfi.frame_record_step(img.unwind, address)
@@ -499,15 +692,68 @@ fn stack_start(tr: Tracker, main_img: image.Image, pc: u64) -> bool {
     demangle.stack_end(name) && image.physical_name(main_img, address - 1) != Some(name)
 }
 
+// The caller frame's place in the kernel's list of return addresses.
+fn after_listed(
+    regs: cfi.Registers,
+    next: cfi.Registers,
+    stack_base: u64,
+    stack: Bytes,
+    callers: List[u64],
+    pos: u64,
+) -> u64 {
+    if next.fp == regs.fp {
+        return pos
+    }
+    option.unwrap_or(cfi.after_frame_record(regs, next, stack_base, stack, callers, pos), pos)
+}
+
+// Where a call that returns to `pc` was made.
+fn call_site(pc: u64) -> u64 noalloc {
+    if pc > 0 {
+        pc - 1
+    } else {
+        0
+    }
+}
+
+type Unwound {
+    frames: List[SampleFrame],
+    root: String,
+    status: String,
+}
+
+// Why a stack is not unwound: an image it reaches is still to be read, or the capture is damaged.
+type Interrupted = Unread(u64) | Damaged(String)
+
+// Unwinds a sample's stack, reading the images it reaches that no stack reached before.
+fn unwound(
+    d: Dir,
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut imgs: ImageSet,
+    init_pc: u64,
+    captured: Option[cfi.Registers],
+    stack: Bytes,
+    listed: List[u64],
+) -> Result[Unwound, String] waits {
+    loop {
+        match unwind_sample_stack(mut tr, imgs, init_pc, captured, stack, listed) {
+            Ok(take found) => return Ok(take found),
+            Error(Unread(slot)) => read_image(d, mut b, mut tr, mut imgs, slot),
+            Error(Damaged(take why)) => return Error(take why),
+        }
+    }
+}
+
 fn unwind_sample_stack(
     mut tr: Tracker,
-    main_img: image.Image,
-    aux_imgs: List[LoadedAux],
+    imgs: ImageSet,
     init_pc: u64,
     captured: Option[cfi.Registers],
     stack_bytes: Bytes,
     listed: List[u64],
-) -> Result[(List[SampleFrame], String, String), String] {
+) -> Result[Unwound, Interrupted] {
+    let main_img = view imgs.main
     let mut callers = clone(listed)
     let mut frames: List[SampleFrame] = list.new()
     let mut pc = init_pc
@@ -517,7 +763,6 @@ fn unwind_sample_stack(
         None => 0u64,
     }
     let mut caller_pos = 0u64
-    let mut caller_len = list.len(callers)
     let mut copied = false
     let mut above: List[Bytes] = []
     // Whether the words above the last frame record were on top of the stack of its caller.
@@ -525,183 +770,85 @@ fn unwind_sample_stack(
     let calls_push = main_img.arch != object.Aarch64
     let mut host = false
     let mut fallback = false
-    let mut visited_pcs: List[u64] = list.new()
-    let mut visited_sps: List[u64] = list.new()
-    let mut root = clone("failed")
-    let mut status = clone("eval_error")
+    let mut root = "failed"
+    let mut status = "eval_error"
     let mut step_guard = 0u64
+    list.clear(mut tr.visited)
 
     while step_guard < 512 {
         step_guard += 1
-        let map_idx = find_active_map(tr.maps, pc)
-        let mut map_id_opt: Option[u64] = None
-        let mut rel_pc_opt: Option[u64] = None
-        let mut slot = 0u64
-        let mut addr_opt: Option[u64] = None
-        if let Some(mi) = map_idx {
-            let am = tr.maps[mi]
-            map_id_opt = Some(am.id)
-            let rel = pc - am.start
-            rel_pc_opt = Some(rel)
-            if am.img_slot > 0 {
-                if let Some(vs) = am.virtual_start {
-                    if let Some(addr) = int.checked_add(vs, rel) {
-                        slot = am.img_slot
-                        addr_opt = Some(addr)
-                    }
-                }
-            }
-        }
-
-        if slot == 0 {
-            list.push(
-                mut frames,
-                SampleFrame(
-                    mapping_id: map_id_opt,
-                    rel_pc: rel_pc_opt,
-                    symbol: default_symbolized(),
-                ),
-            )
-            root = clone("failed")
-            status = clone("unknown_mapping")
+        let place = place_of(tr, imgs, pc) ?=> |slot| Unread(slot)
+        let Some(img) = image_in(imgs, place.slot) else {
+            list.push(mut frames, bare_frame(place))
+            status = "unknown_mapping"
             break
         }
-        let Some(address) = addr_opt else {
-            list.push(
-                mut frames,
-                SampleFrame(
-                    mapping_id: map_id_opt,
-                    rel_pc: rel_pc_opt,
-                    symbol: default_symbolized(),
-                ),
-            )
-            root = clone("failed")
-            status = clone("unknown_mapping")
-            break
-        }
+        let address = place.address
+        push_symbols(mut frames, mut tr, img, place) ?=> |why| Damaged(why)
 
-        let syms = cached_frames_for_slot(mut tr.frame_caches, main_img, aux_imgs, slot, address)?
-        if list.len(syms) == 0 {
-            list.push(
-                mut frames,
-                SampleFrame(
-                    mapping_id: map_id_opt,
-                    rel_pc: rel_pc_opt,
-                    symbol: default_symbolized(),
-                ),
-            )
-        } else {
-            for si in 0u64 .. list.len(syms) {
-                list.push(
-                    mut frames,
-                    SampleFrame(
-                        mapping_id: map_id_opt,
-                        rel_pc: rel_pc_opt,
-                        symbol: clone(syms[si]),
-                    ),
-                )
-            }
-        }
-
-        let is_main = slot == 1
-        let phys_name = if is_main {
-            image.physical_name(main_img, address)
-        } else {
-            let aimg = view aux_imgs[slot - 2].img
-            image.physical_name(aimg, address)
-        }
+        let is_main = place.slot == 1
         if is_main {
-            if let Some(pn) = phys_name {
-                if demangle.host_fiber_invocation(pn) {
-                    host = true
-                }
-                if pn == "enter_foreign" && pc != init_pc {
-                    if let Some(regs) = regs_opt {
-                        if let Some(
-                            (take chain, take words),
-                        ) = copied_callers(regs, stack_base, stack_bytes) {
-                            callers = take chain
-                            above = take words
-                            copied = true
-                            caller_len = list.len(callers)
-                            caller_pos = 1
-                            on_top = calls_push
-                            pc = callers[0] - 1
-                            regs_opt = None
-                            continue
-                        }
+            let mark = stack_mark(mut tr, main_img, address)
+            if mark.host {
+                host = true
+            }
+            if mark.foreign && pc != init_pc {
+                if let Some(regs) = regs_opt {
+                    if let Some(
+                        (take chain, take words),
+                    ) = copied_callers(regs, stack_base, stack_bytes) {
+                        callers = take chain
+                        above = take words
+                        copied = true
+                        caller_pos = 1
+                        on_top = calls_push
+                        pc = callers[0] - 1
+                        regs_opt = None
+                        continue
                     }
                 }
-                if !host && demangle.fiber_boundary(pn) {
-                    root = clone("fiber")
-                    status = clone("fiber_root")
-                    break
-                }
+            }
+            if !host && mark.boundary {
+                root = "fiber"
+                status = "fiber_root"
+                break
             }
         }
 
         let step = match regs_opt {
             Some(regs) => {
-                let mut seen = false
-                for vi in 0u64 .. list.len(visited_pcs) {
-                    if visited_pcs[vi] == pc && visited_sps[vi] == regs.sp {
-                        seen = true
-                        break
-                    }
-                }
-                if seen {
-                    root = clone("failed")
-                    status = clone("eval_error")
+                if list.contains(tr.visited, (pc, regs.sp)) {
                     break
                 }
-                list.push(mut visited_pcs, pc)
-                list.push(mut visited_sps, regs.sp)
-                let raw_step = if is_main {
-                    image.unwind_step(
-                        main_img,
-                        address,
-                        regs,
-                        stack_base,
-                        stack_bytes,
-                        pc == regs.pc,
-                    )
-                } else {
-                    let aimg = view aux_imgs[slot - 2].img
-                    image.unwind_step(aimg, address, regs, stack_base, stack_bytes, pc == regs.pc)
-                }
-                match raw_step {
+                list.push(mut tr.visited, (pc, regs.sp))
+                match image.unwind_step(
+                    img,
+                    address,
+                    regs,
+                    stack_base,
+                    stack_bytes,
+                    pc == regs.pc,
+                ) {
                     cfi.Caller(next) => {
-                        if next.fp != regs.fp {
-                            if let Some(
-                                npos,
-                            ) = cfi.after_frame_record(
-                                regs,
-                                next,
-                                stack_base,
-                                stack_bytes,
-                                callers,
-                                caller_pos,
-                            ) {
-                                caller_pos = npos
-                            }
-                        }
+                        caller_pos = after_listed(
+                            regs,
+                            next,
+                            stack_base,
+                            stack_bytes,
+                            callers,
+                            caller_pos,
+                        )
                         cfi.Caller(next)
                     },
                     cfi.FramePointerFallback(next) => {
-                        if next.fp != regs.fp {
-                            if let Some(
-                                npos,
-                            ) = cfi.after_frame_record(
-                                regs,
-                                next,
-                                stack_base,
-                                stack_bytes,
-                                callers,
-                                caller_pos,
-                            ) {
-                                caller_pos = npos
-                            }
-                        }
+                        caller_pos = after_listed(
+                            regs,
+                            next,
+                            stack_base,
+                            stack_bytes,
+                            callers,
+                            caller_pos,
+                        )
                         cfi.FramePointerFallback(next)
                     },
                     cfi.Truncated => {
@@ -709,13 +856,8 @@ fn unwind_sample_stack(
                             Some(fp) => fp >= regs.sp && (fp % 8) == 0,
                             None => false,
                         }
-                        if caller_pos < caller_len && fp_ok {
-                            if is_main {
-                                main_frame_record_step(main_img, address)
-                            } else {
-                                let aimg = view aux_imgs[slot - 2].img
-                                cfi.frame_record_step(aimg.unwind, address)
-                            }
+                        if caller_pos < list.len(callers) && fp_ok {
+                            frame_record_step(img, is_main, address)
                         } else {
                             cfi.Truncated
                         }
@@ -733,44 +875,32 @@ fn unwind_sample_stack(
                         continue
                     }
                 }
-                if option.is_some(captured) {
-                    if is_main {
-                        main_frame_record_step(main_img, address)
-                    } else {
-                        let aimg = view aux_imgs[slot - 2].img
-                        cfi.frame_record_step(aimg.unwind, address)
-                    }
-                } else {
-                    root = clone("failed")
-                    status = clone("eval_error")
+                if option.is_none(captured) {
                     break
                 }
+                frame_record_step(img, is_main, address)
             },
         }
 
         match step {
             cfi.FrameRecord => {
-                if caller_pos >= caller_len {
-                    root = clone("truncated")
-                    status = clone("truncated_stack")
+                if caller_pos >= list.len(callers) {
+                    root = "truncated"
+                    status = "truncated_stack"
                     break
                 }
+                let ip = callers[caller_pos]
                 // The start of a stack stands for its first function in the runtime's copy.
-                let first = copied && stack_start(tr, main_img, callers[caller_pos])
+                let first = copied && stack_start(tr, main_img, ip)
                 on_top = copied
                     && (calls_push || (is_main && image.record_on_top(main_img, address)))
                 if !first && is_main && image.in_runtime_entry(main_img, address) {
                     // One function is missing here, so an address the list ends with or that no
                     // image holds is no caller.
-                    let past = callers[caller_pos]
-                    let known = past != 0
-                        && match find_active_map(tr.maps, past - 1) {
-                            Some(mi) => tr.maps[mi].img_slot > 0,
-                            None => false,
-                        }
+                    let known = ip != 0 && (has_image(tr, imgs, ip - 1) ?=> |slot| Unread(slot))
                     if !known {
-                        root = clone("truncated")
-                        status = clone("truncated_stack")
+                        root = "truncated"
+                        status = "truncated_stack"
                         break
                     }
                     list.push(
@@ -778,11 +908,8 @@ fn unwind_sample_stack(
                         labelled_frame(hprof_format.MISSING_RUNTIME_FRAME, "runtime"),
                     )
                 }
-                let ip = callers[caller_pos]
                 caller_pos += 1
                 if ip == 0 {
-                    root = clone("failed")
-                    status = clone("eval_error")
                     break
                 }
                 pc = if first {
@@ -793,67 +920,44 @@ fn unwind_sample_stack(
                 regs_opt = None
             },
             cfi.Caller(caller) => {
-                let next_pc = if caller.pc > 0 {
-                    caller.pc - 1
-                } else {
-                    0u64
-                }
-                let entry_root = if is_main {
-                    image.in_entry(main_img, address)
-                } else {
-                    let aimg = view aux_imgs[slot - 2].img
-                    image.in_entry(aimg, address)
-                }
-                if entry_root {
-                    let next_has_img = match find_active_map(tr.maps, next_pc) {
-                        Some(mi) => tr.maps[mi].img_slot > 0,
-                        None => false,
-                    }
-                    if !next_has_img {
-                        root = clone("host")
-                        status = clone("ok")
-                        break
-                    }
+                let next_pc = call_site(caller.pc)
+                if image.in_entry(img, address)
+                    && !(has_image(tr, imgs, next_pc) ?=> |slot| Unread(slot)) {
+                    root = "host"
+                    status = "ok"
+                    break
                 }
                 pc = next_pc
                 regs_opt = Some(caller)
             },
             cfi.FramePointerFallback(caller) => {
                 fallback = true
-                pc = if caller.pc > 0 {
-                    caller.pc - 1
-                } else {
-                    0u64
-                }
+                pc = call_site(caller.pc)
                 regs_opt = Some(caller)
             },
             cfi.Root => {
-                root = clone("host")
-                status = clone("ok")
+                root = "host"
+                status = "ok"
                 break
             },
             cfi.Truncated => {
-                root = clone("truncated")
-                status = clone("truncated_stack")
+                root = "truncated"
+                status = "truncated_stack"
                 break
             },
             cfi.MissingCfi => {
-                root = clone("failed")
-                status = clone("missing_cfi")
+                status = "missing_cfi"
                 break
             },
-            cfi.EvalError => {
-                root = clone("failed")
-                status = clone("eval_error")
-                break
-            },
+            cfi.EvalError => break,
         }
     }
 
     if fallback {
-        return Ok((take frames, clone("failed"), clone("missing_cfi")))
+        root = "failed"
+        status = "missing_cfi"
     }
-    Ok((take frames, take root, take status))
+    Ok(Unwound(frames: take frames, root: take root, status: take status))
 }
 
 type SourceFile {
@@ -963,80 +1067,94 @@ fn callsite_of(
 // Names the line that started each task, from the recorded return address.
 fn place_task_starts(
     mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
     mut notes: SourceNotes,
     main: image.Image,
 ) -> Result[(), String] {
-    let mut cache = image.new_frame_cache()
-    let digest = Some(clone(main.digest))
-    let starts = clone(b.task_starts)
-    for (task, after) in starts {
+    let mut placed: Map[u64, Option[u64]] = map.new()
+    for i in 0u64 .. list.len(b.task_starts) {
+        let (task, after) = b.task_starts[i]
         if after == 0 {
             continue
         }
-        let pc = after - 1
-        let Some(
-            mi,
-        ) = std.list.position(
-            b.hprof.mappings,
-            scoped fn(m: hprof_format.MappingRow) -> bool {
-                m.start_addr <= pc && pc < m.end_addr && m.image_digest == digest
+        let frame = match option.copied(map.get(placed, after)) {
+            Some(known) => known,
+            None => {
+                let found = start_frame(mut b, mut tr, mut notes, main, after - 1)?
+                map.insert(mut placed, after, found)
+                found
             },
-        ) else {
-            continue
         }
-        let m = clone(b.hprof.mappings[mi])
-        let Some(
-            base,
-        ) = image.virtual_start(
-            main,
-            image.Mapping(
-                start: m.start_addr,
-                end: m.end_addr,
-                offset: m.file_offset,
-                path: clone(m.path),
-            ),
-        ) else {
-            continue
-        }
-        let rel = pc - m.start_addr
-        let Some(address) = int.checked_add(base, rel) else {
-            continue
-        }
-        for s in image.frames_cached(main, mut cache, address)? {
-            let (Some(f), Some(file), Some(at)) = (s.function, s.file, s.line) else {
-                continue
-            }
-            if f.kind != "hirsel" {
-                continue
-            }
-            let line: u32 = int.truncate(at)
-            let function = prof_import.intern_function(
-                mut b,
-                f.def_path,
-                f.instance,
-                f.name,
-                f.kind,
-            )
-            let col: Option[u32] = match s.col {
-                Some(v) => Some(int.truncate(v)),
-                None => None,
-            }
-            let frame = prof_import.intern_frame(
-                mut b,
-                Some(m.id),
-                Some(rel),
-                Some(function),
-                Some(clone(file)),
-                Some(line),
-                col,
-                s.inlined,
-            )
-            note_source(mut notes, file, line, s.source_digest)
-            b.hprof.tasks[task - 1].start_frame = Some(frame)
-            break
+        if option.is_some(frame) {
+            b.hprof.tasks[task - 1].start_frame = frame
         }
     }
     Ok(())
+}
+
+fn start_frame(
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut notes: SourceNotes,
+    main: image.Image,
+    pc: u64,
+) -> Result[Option[u64], String] {
+    let digest = Some(clone(main.digest))
+    let Some(
+        mi,
+    ) = std.list.position(
+        b.hprof.mappings,
+        scoped fn(m: hprof_format.MappingRow) -> bool {
+            m.start_addr <= pc && pc < m.end_addr && m.image_digest == digest
+        },
+    ) else {
+        return Ok(None)
+    }
+    let m = clone(b.hprof.mappings[mi])
+    let Some(
+        base,
+    ) = image.virtual_start(
+        main,
+        image.Mapping(
+            start: m.start_addr,
+            end: m.end_addr,
+            offset: m.file_offset,
+            path: clone(m.path),
+        ),
+    ) else {
+        return Ok(None)
+    }
+    let rel = pc - m.start_addr
+    let Some(address) = int.checked_add(base, rel) else {
+        return Ok(None)
+    }
+    for s in image.frames_cached(main, mut tr.frame_caches[0], address)? {
+        let (Some(f), Some(file), Some(at)) = (s.function, s.file, s.line) else {
+            continue
+        }
+        if f.kind != "hirsel" {
+            continue
+        }
+        let line: u32 = int.truncate(at)
+        let function = prof_import.intern_function(mut b, f.def_path, f.instance, f.name, f.kind)
+        let col: Option[u32] = match s.col {
+            Some(v) => Some(int.truncate(v)),
+            None => None,
+        }
+        let frame = prof_import.intern_frame(
+            mut b,
+            Some(m.id),
+            Some(rel),
+            Some(function),
+            Some(clone(file)),
+            Some(line),
+            col,
+            s.inlined,
+        )
+        note_source(mut notes, file, line, s.source_digest)
+        return Ok(Some(frame))
+    }
+    Ok(None)
 }
 
 fn push_cpu_sample(
@@ -1076,91 +1194,85 @@ fn push_cpu_sample(
 
 // Only a sample whose place is known is unwound. A contradictory one keeps its
 // period under one label, and a guest's address names nothing here.
+//
+// `stack` is what was copied of the thread's stack, which `samp` leaves out.
 fn push_perf_sample(
+    d: Dir,
     mut b: prof_import.ProfileBuilder,
     mut tr: Tracker,
     mut notes: SourceNotes,
-    imgs: ImageSet,
-    ks: procfs.KernelSymbols,
-    kernel_requested: bool,
+    mut imgs: ImageSet,
+    scope: PerfScope,
     time: u64,
     thread: u64,
-    cpu: Option[u32],
+    event: String,
     samp: record.Sample,
-) -> Result[(), String] {
+    stack: Bytes,
+) -> Result[(), String] waits {
     let side = perf_policy.address_side(
         imgs.main.arch,
         option.is_some(find_active_map(tr.maps, samp.pc)),
         samp.pc,
     )
-    let class = perf_policy.classify(samp.mode, side, kernel_requested)
-    let place: (List[SampleFrame], String, String) = match class {
+    let class = perf_policy.classify(samp.mode, side, scope.kernel_requested)
+    let place = match class {
         (hprof_format.KernelClass, _) => {
-            let mut frames: List[SampleFrame] = []
-            let mut root = clone("kernel")
-            let mut status = clone("not_attempted")
+            let mut entered = Unwound(frames: [], root: "kernel", status: "not_attempted")
             // A thread that entered the kernel from the program still has the stack it came from.
             if let Some(user) = samp.registers {
                 if option.is_some(find_active_map(tr.maps, user.pc)) {
-                    let (
-                        take below,
-                        take user_root,
-                        take user_status,
-                    ) = unwind_sample_stack(
+                    entered = unwound(
+                        d,
+                        mut b,
                         mut tr,
-                        imgs.main,
-                        imgs.aux,
+                        mut imgs,
                         user.pc,
                         samp.registers,
-                        samp.stack,
+                        stack,
                         samp.callers,
                     )?
-                    frames = take below
-                    root = take user_root
-                    status = take user_status
                 }
             }
             std.list.insert(
-                mut frames,
+                mut entered.frames,
                 0,
-                labelled_frame(procfs.kernel_label(ks, samp.pc), "kernel"),
+                labelled_frame(procfs.kernel_label(scope.kernel, samp.pc), "kernel"),
             )
-            (take frames, take root, take status)
+            take entered
         },
         (
             hprof_format.ContradictoryClass,
             _
-        ) => ([labelled_frame("[contradictory]", "unknown")], "contradictory", "not_attempted"),
+        ) => Unwound(
+            frames: [labelled_frame("[contradictory]", "unknown")],
+            root: "contradictory",
+            status: "not_attempted",
+        ),
         (
             hprof_format.UnknownClass,
             hprof_format.ModeEvidence
-        ) => (
-            [SampleFrame(mapping_id: None, rel_pc: None, symbol: default_symbolized())],
-            "unknown",
-            "not_attempted",
+        ) => Unwound(
+            frames: [SampleFrame(mapping_id: None, rel_pc: None, symbol: default_symbolized())],
+            root: "unknown",
+            status: "not_attempted",
         ),
-        _ => unwind_sample_stack(
-            mut tr,
-            imgs.main,
-            imgs.aux,
-            samp.pc,
-            samp.registers,
-            samp.stack,
-            samp.callers,
-        )?,
+        _ => unwound(d, mut b, mut tr, mut imgs, samp.pc, samp.registers, stack, samp.callers)?,
     }
-    let (frames, root, status) = place
-    let site = callsite_of(mut b, mut notes, frames)
+    let site = callsite_of(mut b, mut notes, place.frames)
+    let cpu: Option[u32] = match samp.cpu {
+        Some(v) => Some(int.truncate(v)),
+        None => None,
+    }
     push_cpu_sample(
         mut b,
         time,
         thread,
         cpu,
         samp.pc,
-        samp.event.name,
+        event,
         samp.period,
-        root,
-        status,
+        place.root,
+        place.status,
         class,
         site,
     )
@@ -1176,13 +1288,35 @@ fn runs_on(arch: object.Arch, target: String) -> bool {
     }
 }
 
-fn hold_period(mut held: Map[String, u64], samp: record.Sample) -> Result[(), String] {
-    let sum = add_recorded(
-        option.unwrap_or(option.copied(map.get(held, samp.event.name)), 0),
-        samp.period,
-    )?
-    map.insert(mut held, clone(samp.event.name), sum)
+// What the samples of each event stand for, by the event's place in the capture.
+type PeriodTotals {
+    read: List[u64],
+    // Outside the window that is kept.
+    outside: List[u64],
+    kept: List[u64],
+}
+
+fn new_period_totals(events: u64) -> PeriodTotals {
+    let mut zero: List[u64] = []
+    for _ in 0u64 .. events {
+        list.push(mut zero, 0)
+    }
+    PeriodTotals(read: clone(zero), outside: clone(zero), kept: take zero)
+}
+
+fn add_period(mut totals: List[u64], event: u64, period: u64) -> Result[(), String] {
+    totals[event] = add_recorded(totals[event], period)?
     Ok(())
+}
+
+fn event_total(events: List[CaptureEvent], totals: List[u64], name: String) -> Result[u64, String] {
+    let mut sum = 0u64
+    for i in 0u64 .. list.len(events) {
+        if events[i].name == name {
+            sum = add_recorded(sum, totals[i])?
+        }
+    }
+    Ok(sum)
 }
 
 fn remove_measurement(mut p: hprof_format.Hprof, key: String) {
@@ -1196,53 +1330,46 @@ fn remove_measurement(mut p: hprof_format.Hprof, key: String) {
 
 fn reconcile_periods(
     mut p: hprof_format.Hprof,
-    seen: Map[String, u64],
-    outside: Map[String, u64],
-    start: u64,
-    end: u64,
-    evicted: u64,
-    through: u64,
+    events: List[CaptureEvent],
+    totals: PeriodTotals,
+    scope: PerfScope,
 ) -> Result[(), String] {
+    let (start, end) = (scope.start, scope.end)
     let origin = option.unwrap_or(hprof_format.meta_u64(p, "cpu_drain_start_ns")?, start)
     let pin = option.unwrap_or(hprof_format.meta_u64(p, "cpu_drain_end_ns")?, end)
     let shortened = start != origin || end != pin
-    let retained_start = if evicted == 0 {
+    let retained_start = if scope.evicted == 0 {
         start
     } else {
-        std.order.min(end, std.order.max(start, through))
+        std.order.min(end, std.order.max(start, scope.through))
     }
-    let mut retained: Map[String, u64] = map.new()
-    for sample in p.cpu_samples {
-        let sum = option.unwrap_or(option.copied(map.get(retained, sample.event)), 0)
-        map.insert(mut retained, clone(sample.event), add_recorded(sum, sample.period)?)
-    }
-    let mut events: List[String] = []
+    let mut stated: List[String] = []
     for m in p.meta {
         if let Some(event) = string.strip_prefix(m.key, "cpu_period_sampled.") {
-            list.push(mut events, clone(event))
+            list.push(mut stated, clone(event))
         }
     }
-    for event in events {
+    for event in stated {
         let sampled = "cpu_period_sampled.\(event)"
         let taken = option.unwrap_or(hprof_format.meta_u64(p, sampled)?, 0)
-        let sum = option.unwrap_or(option.copied(map.get(seen, event)), 0)
-        if sum > taken || (sum < taken && evicted == 0) {
+        let sum = event_total(events, totals.read, event)?
+        if sum > taken || (sum < taken && scope.evicted == 0) {
             return Error(
                 "the \(event) samples stand for \(sum), but the launcher took samples for \(taken)",
             )
         }
-        let kept = option.unwrap_or(option.copied(map.get(retained, event)), 0)
-        let skipped = option.unwrap_or(option.copied(map.get(outside, event)), 0)
+        let kept = event_total(events, totals.kept, event)?
+        let skipped = event_total(events, totals.outside, event)?
         let drained = taken - skipped
         if kept > drained {
             return Error("retained periods exceed the drained window")
         }
         hprof_format.meta_set(mut p.meta, sampled, "\(kept)", true)
         hprof_format.meta_set(mut p.meta, "cpu_period_retained.\(event)", "\(kept)", true)
-        if evicted == 0 || through <= end {
+        if scope.evicted == 0 || scope.through <= end {
             hprof_format.meta_set(mut p.meta, "cpu_period_drained.\(event)", "\(drained)", true)
         }
-        if shortened || evicted != 0 || skipped != 0 {
+        if shortened || scope.evicted != 0 || skipped != 0 {
             remove_measurement(mut p, "cpu_period_counted.\(event)")
             remove_measurement(mut p, "cpu_period_estimated.\(event)")
             remove_measurement(mut p, "cpu_throttled.\(event)")
@@ -1280,404 +1407,4 @@ fn labelled_frame(label: String, kind: String) -> SampleFrame {
             inlined: false,
         ),
     )
-}
-
-pub fn build_rolling_hprof(
-    d: Dir,
-    bundle_path: String,
-    obs_path: String,
-) -> Result[Bytes, String] waits {
-    let bundle_raw = read_dir_bytes(d, bundle_path)?
-    let bundle = decode_bundle(take bundle_raw)?
-    assemble_rolling(d, take bundle, obs_path, [])
-}
-
-fn assemble_rolling(
-    d: Dir,
-    take bundle: RollingBundle,
-    obs_path: String,
-    take meta: List[hprof_format.MetaEntry],
-) -> Result[Bytes, String] waits {
-    let obs = recording.read(d, obs_path, true)?
-    let Some(snapshot) = clone(obs.snapshot) else {
-        return Error("missing rolling snapshot metadata")
-    }
-    let cut = snapshot.at
-    if (snapshot.trigger == "exit") != bundle.final_cut {
-        return Error("unexpected rolling snapshot trigger")
-    }
-
-    rolling_profile(d, take bundle, Some(take obs), cut, take meta)
-}
-
-fn rolling_profile(
-    d: Dir,
-    take bundle: RollingBundle,
-    take runtime: Option[recording.Recording],
-    cut: u64,
-    take meta: List[hprof_format.MetaEntry],
-) -> Result[Bytes, String] waits {
-    // Load main image and provenance
-    let main_bytes = read_dir_bytes(d, bundle.main_exe_file)?
-    let main_obj = object.parse(main_bytes)?
-    let mut sidecar_sha: Option[String] = None
-    let main_source = if string.byte_len(bundle.sidecar_file) > 0 {
-        let raw_dbg = read_dir_bytes(d, bundle.sidecar_file)?
-        let dbg_bytes = image.unwrap_debug_bundle(raw_dbg)?
-        if image.verify_detached_debug(main_obj, main_bytes, dbg_bytes)? {
-            sidecar_sha = Some(std.digest.sha256_hex(dbg_bytes))
-            image.DetachedDwarf(take dbg_bytes)
-        } else {
-            image.local_symbols(main_bytes)
-        }
-    } else {
-        image.local_symbols(main_bytes)
-    }
-    let tier = symbol_tier_str(main_source)
-    let main_img = image.from_object(main_obj, main_bytes, main_source, true)?
-    let main_id = record.Identity(
-        dev_major: bundle.main_dev_major,
-        dev_minor: bundle.main_dev_minor,
-        inode: bundle.main_inode,
-    )
-    let arch = main_img.arch
-    if !runs_on(arch, bundle.target) {
-        return Error(
-            "the program's image is not for the \(bundle.target) it is said to have run on",
-        )
-    }
-
-    // Load any auxiliary images staged by the supervisor
-    let mut aux_imgs: List[LoadedAux] = list.new()
-    for ai in 0u64 .. list.len(bundle.aux_images) {
-        let spec = bundle.aux_images[ai]
-        if let Ok(ab) = read_dir_bytes(d, spec.staged_file) {
-            let src = image.local_symbols(ab)
-            if let Ok(aimg) = image.parse(ab, src, false, Some(main_img.arch)) {
-                list.push(
-                    mut aux_imgs,
-                    LoadedAux(
-                        dev_major: spec.dev_major,
-                        dev_minor: spec.dev_minor,
-                        inode: spec.inode,
-                        path: clone(spec.path),
-                        img: take aimg,
-                    ),
-                )
-            }
-        }
-    }
-
-    let imgs = ImageSet(
-        main: take main_img,
-        main_id: main_id,
-        aux: take aux_imgs,
-        slab: None,
-        page: 0,
-    )
-    let mut notes = new_source_notes()
-    let no_symbols = procfs.KernelSymbols(entries: list.new())
-    let mut b = prof_import.new_builder(bundle.pid)
-    b.hprof.meta = take meta
-    let complete = option.is_some(runtime)
-    let mut snap_end = cut
-    if let Some(obs) = runtime {
-        snap_end = obs.end_ns
-        ingest_obs(mut b, obs, bundle.start_ns, false)?
-    } else {
-        hprof_format.meta_set(mut b.hprof.meta, "rolling_window", "1", true)
-        hprof_format.meta_set(mut b.hprof.meta, "runtime_trace_complete", "0", true)
-    }
-    ingest_flight(mut b, bundle.flight)
-
-    let mut fallback = clone(bundle.cpu_fallback_reason)
-    let mut samples_lost = if cut == bundle.cpu_pin_ns && bundle.cpu_evicted == 0 {
-        bundle.samples_unreported
-    } else {
-        0
-    }
-    let mut freq_hz = 0u64
-    let mut primary_event = clone("runtime")
-    let mut primary_unit = clone("nanoseconds")
-
-    if bundle.cpu_requested_hz == 0 {
-        hprof_format.meta_set(mut b.hprof.meta, "cpu_status", "disabled", false)
-        hprof_format.meta_set(mut b.hprof.meta, "cpu_enabled", "0", true)
-    } else {
-        let stored_rt = match hprof_format.meta_u64(b.hprof, "recorder_bytes")? {
-            Some(v) => v,
-            None => 0u64
-        }
-        let charged_rt = match hprof_format.meta_u64(b.hprof, "recorder_charged_bytes")? {
-            Some(v) => v,
-            None => 0u64
-        }
-        if (complete && stored_rt != bundle.expected_runtime_bytes)
-            || charged_rt > stored_rt
-            || cut < bundle.start_ns
-            || cut > bundle.cpu_pin_ns {
-            return Error("rolling CPU snapshot does not match launch budget or clock")
-        }
-        if bundle.cpu_is_linux {
-            hprof_format.meta_set(
-                mut b.hprof.meta,
-                "recorder_bytes", "\(add_recorded(stored_rt, bundle.cpu_recorder_bytes)?)",
-                true,
-            )
-            hprof_format.meta_set(
-                mut b.hprof.meta,
-                "recorder_charged_bytes", "\(add_recorded(charged_rt, bundle.cpu_recorder_bytes)?)",
-                true,
-            )
-        }
-        let mut tr = new_tracker()
-        let mut lifetime_lost = 0u64
-        let mut held: Map[String, u64] = map.new()
-        let mut outside: Map[String, u64] = map.new()
-        if bundle.cpu_enabled && bundle.cpu_is_linux {
-            let mut ordered = clone(bundle.perf_records)
-            std.list.sort_stable(
-                mut ordered,
-                scoped fn(a: RawPerfRecord, b: RawPerfRecord) -> Order {
-                    let time_order = order.compare(a.time, b.time)
-                    if time_order != Equal {
-                        return time_order
-                    }
-                    std.order.then(
-                        order.compare(a.kind == 9, b.kind == 9),
-                        order.compare(a.seq, b.seq),
-                    )
-                },
-            )
-            let cpu_ev = record.event_cpu_clock()
-            for pi in 0u64 .. list.len(ordered) {
-                let raw_rec = ordered[pi]
-                if raw_rec.time > cut && raw_rec.kind != 9 {
-                    continue
-                }
-                if raw_rec.time < bundle.start_ns {
-                    return Error("kernel record is timed before the capture started")
-                }
-                if let Some(
-                    rec,
-                ) = perf_policy.decode_perf_record(
-                    raw_rec.kind,
-                    raw_rec.misc,
-                    raw_rec.payload,
-                    cpu_ev,
-                    arch,
-                )? {
-                    match rec.kind {
-                        record.LostKind(n) => {
-                            if raw_rec.lifetime {
-                                let Some(sum) = int.checked_add(lifetime_lost, n) else {
-                                    return Error("lifetime losses exceed u64")
-                                }
-                                lifetime_lost = sum
-                                close_all_mappings(mut b, mut tr, rec.time)
-                                close_all_threads(mut b, mut tr, rec.time)
-                            } else {
-                                let Some(sum) = int.checked_add(samples_lost, n) else {
-                                    return Error("profile loss exceeds u64")
-                                }
-                                samples_lost = sum
-                            }
-                        },
-                        record.MappingKind(m) => {
-                            if rec.pid == int.widen(bundle.pid) {
-                                apply_mapping(mut b, mut tr, imgs, m, rec.time)?
-                            }
-                        },
-                        record.CommKind(name, exec) => {
-                            if rec.pid == int.widen(bundle.pid) {
-                                if exec {
-                                    close_all_mappings(mut b, mut tr, rec.time)
-                                }
-                                let tid32: u32 = int.truncate(rec.tid)
-                                let _ = open_or_update_thread(mut b, mut tr, tid32, name, rec.time)
-                            }
-                        },
-                        record.ForkKind(parent_tid) => {
-                            if rec.pid == int.widen(bundle.pid) {
-                                let ptid32: u32 = int.truncate(parent_tid)
-                                let pname = lookup_thread_name(tr, ptid32)
-                                let tid32: u32 = int.truncate(rec.tid)
-                                let _ = open_or_update_thread(mut b, mut tr, tid32, pname, rec.time)
-                            }
-                        },
-                        record.ExitKind => {
-                            if rec.pid == int.widen(bundle.pid) {
-                                let tid32: u32 = int.truncate(rec.tid)
-                                close_single_thread(mut b, mut tr, tid32, rec.time)
-                            }
-                        },
-                        record.SampleKind(samp) => {
-                            hold_period(mut held, samp)?
-                            if raw_rec.time > cut {
-                                hold_period(mut outside, samp)?
-                                continue
-                            }
-                            if bundle.cpu_evicted > 0
-                                && raw_rec.time < bundle.cpu_evicted_through_ns {
-                                continue
-                            }
-                            if rec.pid == int.widen(bundle.pid) {
-                                let tid32: u32 = int.truncate(rec.tid)
-                                let th_id = open_or_update_thread(
-                                    mut b,
-                                    mut tr,
-                                    tid32,
-                                    "",
-                                    rec.time,
-                                )
-                                let cpu32: Option[u32] = match samp.cpu {
-                                    Some(c) => Some(int.truncate(c)),
-                                    None => None
-                                }
-                                push_perf_sample(
-                                    mut b,
-                                    mut tr,
-                                    mut notes,
-                                    imgs,
-                                    no_symbols,
-                                    false,
-                                    rec.time,
-                                    th_id,
-                                    cpu32,
-                                    samp,
-                                )?
-                            }
-                        },
-                    }
-                }
-            }
-            reconcile_periods(
-                mut b.hprof,
-                held,
-                outside,
-                bundle.start_ns,
-                cut,
-                bundle.cpu_evicted,
-                bundle.cpu_evicted_through_ns,
-            )?
-            hprof_format.meta_set(
-                mut b.hprof.meta,
-                "cpu_lifetime_dropped", "\(lifetime_lost)",
-                true,
-            )
-            if lifetime_lost > 0 {
-                if string.byte_len(fallback) != 0 {
-                    string.push(mut fallback, ". ")
-                }
-                string.push(mut fallback, "perf lost mapping or thread records")
-            }
-            hprof_format.meta_set(mut b.hprof.meta, "cpu_scope_requested", "user_only", false)
-        }
-        close_all_mappings(mut b, mut tr, cut)
-        close_all_threads(mut b, mut tr, cut)
-        attribute_host_samples(mut b.hprof)
-
-        if bundle.cpu_enabled {
-            freq_hz = bundle.cpu_requested_hz
-            primary_event = clone("cpu-clock")
-            primary_unit = clone("nanoseconds")
-        }
-        let sample_count = list.len(b.hprof.cpu_samples)
-        let cpu_status = if !bundle.cpu_enabled {
-            "unavailable"
-        } else if string.byte_len(fallback) != 0 || samples_lost != 0 {
-            "partial"
-        } else if sample_count == 0 {
-            "empty"
-        } else {
-            "sampled"
-        }
-        hprof_format.meta_set(mut b.hprof.meta, "cpu_status", clone(cpu_status), false)
-        hprof_format.meta_set(
-            mut b.hprof.meta,
-            "cpu_enabled",
-            if bundle.cpu_enabled {
-                "1"
-            } else {
-                "0"
-            },
-            true,
-        )
-        hprof_format.meta_set(
-            mut b.hprof.meta,
-            "cpu_requested_hz", "\(bundle.cpu_requested_hz)",
-            true,
-        )
-        hprof_format.meta_set(
-            mut b.hprof.meta,
-            "cpu_recorder_bytes", "\(bundle.cpu_recorder_bytes)",
-            true,
-        )
-        hprof_format.meta_set(
-            mut b.hprof.meta,
-            "cpu_samples_evicted", "\(bundle.cpu_evicted)",
-            true,
-        )
-        hprof_format.meta_set(mut b.hprof.meta, "cpu_samples_dropped", "\(samples_lost)", true)
-        if bundle.cpu_evicted > 0 {
-            hprof_format.meta_set(
-                mut b.hprof.meta,
-                "cpu_evicted_through_ns", "\(bundle.cpu_evicted_through_ns)",
-                true,
-            )
-        }
-        hprof_format.meta_set(mut b.hprof.meta, "cpu_pin_ns", "\(bundle.cpu_pin_ns)", true)
-        if sample_count > 0 {
-            let mut clo = b.hprof.cpu_samples[0].ts_ns
-            let mut chi = clo
-            for si in 1u64 .. sample_count {
-                let ts = b.hprof.cpu_samples[si].ts_ns
-                if ts < clo {
-                    clo = ts
-                }
-                if ts > chi {
-                    chi = ts
-                }
-            }
-            hprof_format.meta_set(mut b.hprof.meta, "cpu_first_ns", "\(clo)", true)
-            hprof_format.meta_set(mut b.hprof.meta, "cpu_last_ns", "\(chi)", true)
-        }
-    }
-
-    place_task_starts(mut b, mut notes, imgs.main)?
-    if let Some(sc) = sidecar_sha {
-        hprof_format.meta_set(mut b.hprof.meta, "sidecar_sha256", sc, false)
-    }
-    let Some(duration_ns) = int.checked_sub(snap_end, bundle.start_ns) else {
-        return Error("monotonic clock regressed")
-    }
-    let build_id_str = match imgs.main.build_id {
-        Some(bid) => clone(bid),
-        None => clone(""),
-    }
-    let finalized = prof_import.finalize(
-        take b,
-        prof_import.RunMetaInput(
-            capture_mode: if complete {
-                "rolling"
-            } else {
-                "run"
-            },
-            target: clone(bundle.target),
-            cmdline: clone(bundle.cmdline),
-            build_id: take build_id_str,
-            image_digest: clone(imgs.main.digest),
-            symbol_tier: take tier,
-            clock: clone(bundle.clock),
-            primary_event: take primary_event,
-            primary_unit: take primary_unit,
-            freq_hz: freq_hz,
-            fallback_reason: take fallback,
-            start_ns: bundle.start_ns,
-            duration_ns: duration_ns,
-            samples_lost: samples_lost,
-        ),
-    )?
-    validate_hprof(finalized)?
-    Ok(hprof_format.encode(finalized))
 }

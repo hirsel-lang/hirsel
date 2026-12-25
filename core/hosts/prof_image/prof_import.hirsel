@@ -929,47 +929,111 @@ pub fn gap_overlaps(
     false
 }
 
-pub fn qualify_unit_gaps(mut p: hprof_format.Hprof) {
+// The windows of the gaps that hide records of `kind`, merged and in time order. `cause`
+// keeps the gaps of that cause alone.
+fn gap_windows(
+    gaps: List[hprof_format.RuntimeGapRow],
+    kind: String,
+    cause: Option[String],
+) -> List[(u64, u64)] {
+    let mut windows: List[(u64, u64)] = []
+    for g in gaps {
+        let wanted = match cause {
+            Some(only) => g.cause == only,
+            None => true,
+        }
+        if wanted && g.first_ns <= g.last_ns && hprof_format.gap_covers(g.category, kind) {
+            list.push(mut windows, (g.first_ns, g.last_ns))
+        }
+    }
+    std.list.sort_ordered(mut windows)
+    let mut merged: List[(u64, u64)] = []
+    for (first, last) in windows {
+        let n = list.len(merged)
+        if n > 0 && first <= merged[n - 1].1 {
+            merged[n - 1].1 = std.order.max(merged[n - 1].1, last)
+        } else {
+            list.push(mut merged, (first, last))
+        }
+    }
+    merged
+}
+
+fn window_ends_before(window: (u64, u64), at: u64) -> bool noalloc {
+    window.1 < at
+}
+
+fn meets_window(windows: List[(u64, u64)], start: u64, end: u64) -> bool noalloc {
+    let i = std.list.partition_point(windows, start, window_ends_before)
+    i < list.len(windows) && windows[i].0 <= end
+}
+
+// A closed interval that meets a gap keeps its ends but not its duration: the gap may hide
+// records from inside it. Each kind of interval answers to the gaps that hide its records.
+fn qualify_gaps(mut p: hprof_format.Hprof) {
     if list.is_empty(p.runtime_gaps) {
         return
     }
+    let marks = gap_windows(p.runtime_gaps, "mark", None)
+    for i in 0u64 .. list.len(p.stage_intervals) {
+        let row = view p.stage_intervals[i]
+        if let (None, Some(start), Some(end)) = (row.boundary, row.start_ns, row.end_ns) {
+            if start < end && meets_window(marks, start, end) {
+                p.stage_intervals[i].boundary = Some("gap")
+                p.stage_intervals[i].duration_ns = None
+            }
+        }
+    }
+    let units = gap_windows(p.runtime_gaps, "unit", None)
     for i in 0u64 .. list.len(p.unit_state_slices) {
         if let Some(end) = p.unit_state_slices[i].end_ns {
-            let start = p.unit_state_slices[i].start_ns
-            if gap_overlaps(p.runtime_gaps, "unit", start, end) {
+            if meets_window(units, p.unit_state_slices[i].start_ns, end) {
                 p.unit_state_slices[i].duration_ns = None
             }
         }
     }
-}
-
-// A closed begin..end stage interval spanning a timing-mark gap on any writer
-// is marked `gap` with no duration so it contributes to no summary.
-pub fn qualify_stage_gaps(mut p: hprof_format.Hprof) {
-    let mut has_mark_gap = false
-    for gi in 0u64 .. list.len(p.runtime_gaps) {
-        if hprof_format.gap_covers(p.runtime_gaps[gi].category, "mark") {
-            has_mark_gap = true
-            break
-        }
-    }
-    if !has_mark_gap {
+    let tasks = gap_windows(p.runtime_gaps, "tasks", None)
+    if list.is_empty(tasks) {
         return
     }
-    for si in 0u64 .. list.len(p.stage_intervals) {
-        if option.is_some(p.stage_intervals[si].boundary) {
-            continue
+    let evicted = gap_windows(p.runtime_gaps, "tasks", Some("evicted"))
+    for i in 0u64 .. list.len(p.task_slices) {
+        let row = view p.task_slices[i]
+        if let Some(boundary) = task_gap(tasks, evicted, row.boundary, row.start_ns, row.end_ns) {
+            p.task_slices[i].boundary = Some(boundary)
         }
-        let Some(st) = p.stage_intervals[si].start_ns else {
-            continue
+    }
+    for i in 0u64 .. list.len(p.host_stack_intervals) {
+        let row = view p.host_stack_intervals[i]
+        if let Some(boundary) = task_gap(tasks, evicted, row.boundary, row.start_ns, row.end_ns) {
+            p.host_stack_intervals[i].boundary = Some(boundary)
         }
-        let Some(en) = p.stage_intervals[si].end_ns else {
-            continue
+    }
+    for i in 0u64 .. list.len(p.io_ops) {
+        let row = view p.io_ops[i]
+        if let Some(boundary) = task_gap(tasks, evicted, row.boundary, row.start_ns, row.end_ns) {
+            p.io_ops[i].boundary = Some(boundary)
         }
-        if st < en && gap_overlaps(p.runtime_gaps, "mark", st, en) {
-            p.stage_intervals[si].boundary = Some("gap")
-            p.stage_intervals[si].duration_ns = None
-        }
+    }
+}
+
+// The boundary a gap in the task records gives an interval that has none.
+fn task_gap(
+    tasks: List[(u64, u64)],
+    evicted: List[(u64, u64)],
+    boundary: Option[String],
+    start: u64,
+    end: Option[u64],
+) -> Option[String] {
+    let (None, Some(end)) = (boundary, end) else {
+        return None
+    }
+    if !meets_window(tasks, start, end) {
+        None
+    } else if meets_window(evicted, start, end) {
+        Some("evicted")
+    } else {
+        Some("event_loss")
     }
 }
 
@@ -1062,14 +1126,8 @@ pub fn ingest_join(
                 b.hprof.stage_intervals[idx].byte_count = bcount
                 b.hprof.stage_intervals[idx].reason = reason
                 b.hprof.stage_intervals[idx].end_sample = sample
-                if open.start_ns < rec.ts
-                    && gap_overlaps(b.hprof.runtime_gaps, "mark", open.start_ns, rec.ts) {
-                    b.hprof.stage_intervals[idx].duration_ns = None
-                    b.hprof.stage_intervals[idx].boundary = Some("gap")
-                } else {
-                    b.hprof.stage_intervals[idx].duration_ns = Some(dur)
-                    b.hprof.stage_intervals[idx].boundary = None
-                }
+                b.hprof.stage_intervals[idx].duration_ns = Some(dur)
+                b.hprof.stage_intervals[idx].boundary = None
             } else {
                 let iid = list.len(b.hprof.stage_intervals) + 1
                 list.push(
@@ -1178,7 +1236,6 @@ pub fn ingest_join(
             return Error("invalid runtime gap window")
         }
         let gid = list.len(b.hprof.runtime_gaps) + 1
-        let is_mark = category == "mark"
         list.push(
             mut b.hprof.runtime_gaps,
             hprof_format.RuntimeGapRow(
@@ -1192,9 +1249,6 @@ pub fn ingest_join(
                 category: category,
             ),
         )
-        if is_mark {
-            qualify_stage_gaps(mut b.hprof)
-        }
     } else if rec.kind == 29 && wn == 5 {
         // UnitTime
         let state = obs_unit_state_name(w[1])?
@@ -1405,32 +1459,32 @@ pub fn finalize(
     take init_b: ProfileBuilder,
     run: RunMetaInput,
 ) -> Result[hprof_format.Hprof, String] {
-    let mut b = take init_b
-    qualify_stage_gaps(mut b.hprof)
-    qualify_unit_gaps(mut b.hprof)
-    let (take functions, take lines) = cpu_summaries(b.hprof)?
-    b.hprof.fn_cpu_summary = take functions
-    b.hprof.line_cpu_summary = take lines
-    let counts = sample_counts(b.hprof)
-    hprof_format.meta_set(mut b.hprof.meta, "hprof_version", "1", true)
-    hprof_format.meta_set(mut b.hprof.meta, "capture_mode", run.capture_mode, false)
-    hprof_format.meta_set(mut b.hprof.meta, "target", run.target, false)
-    hprof_format.meta_set(mut b.hprof.meta, "cmdline", run.cmdline, false)
-    hprof_format.meta_set(mut b.hprof.meta, "build_id", run.build_id, false)
-    hprof_format.meta_set(mut b.hprof.meta, "image_digest", run.image_digest, false)
-    hprof_format.meta_set(mut b.hprof.meta, "symbol_tier", run.symbol_tier, false)
-    hprof_format.meta_set(mut b.hprof.meta, "clock", run.clock, false)
-    hprof_format.meta_set(mut b.hprof.meta, "primary_event", run.primary_event, false)
-    hprof_format.meta_set(mut b.hprof.meta, "primary_unit", run.primary_unit, false)
-    hprof_format.meta_set(mut b.hprof.meta, "freq_hz", "\(run.freq_hz)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "fallback_reason", run.fallback_reason, false)
-    hprof_format.meta_set(mut b.hprof.meta, "start_ns", "\(run.start_ns)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "duration_ns", "\(run.duration_ns)", true)
+    let ProfileBuilder(hprof: take built, ..) = take init_b
+    let mut p = take built
+    qualify_gaps(mut p)
+    let (take functions, take lines) = cpu_summaries(p)?
+    p.fn_cpu_summary = take functions
+    p.line_cpu_summary = take lines
+    let counts = sample_counts(p)
+    hprof_format.meta_set(mut p.meta, "hprof_version", "1", true)
+    hprof_format.meta_set(mut p.meta, "capture_mode", run.capture_mode, false)
+    hprof_format.meta_set(mut p.meta, "target", run.target, false)
+    hprof_format.meta_set(mut p.meta, "cmdline", run.cmdline, false)
+    hprof_format.meta_set(mut p.meta, "build_id", run.build_id, false)
+    hprof_format.meta_set(mut p.meta, "image_digest", run.image_digest, false)
+    hprof_format.meta_set(mut p.meta, "symbol_tier", run.symbol_tier, false)
+    hprof_format.meta_set(mut p.meta, "clock", run.clock, false)
+    hprof_format.meta_set(mut p.meta, "primary_event", run.primary_event, false)
+    hprof_format.meta_set(mut p.meta, "primary_unit", run.primary_unit, false)
+    hprof_format.meta_set(mut p.meta, "freq_hz", "\(run.freq_hz)", true)
+    hprof_format.meta_set(mut p.meta, "fallback_reason", run.fallback_reason, false)
+    hprof_format.meta_set(mut p.meta, "start_ns", "\(run.start_ns)", true)
+    hprof_format.meta_set(mut p.meta, "duration_ns", "\(run.duration_ns)", true)
     for (key, n) in counts.meta {
-        hprof_format.meta_set(mut b.hprof.meta, key, "\(n)", true)
+        hprof_format.meta_set(mut p.meta, key, "\(n)", true)
     }
-    hprof_format.meta_set(mut b.hprof.meta, "samples_lost", "\(run.samples_lost)", true)
-    if option.is_some(hprof_format.meta_get(b.hprof, "cpu_scope_requested")) {
+    hprof_format.meta_set(mut p.meta, "samples_lost", "\(run.samples_lost)", true)
+    if option.is_some(hprof_format.meta_get(p, "cpu_scope_requested")) {
         let achieved = if counts.user > 0 && counts.kernel > 0 {
             "user_and_kernel"
         } else if counts.user > 0 {
@@ -1440,25 +1494,25 @@ pub fn finalize(
         } else {
             "none"
         }
-        hprof_format.meta_set(mut b.hprof.meta, "cpu_scope_achieved", achieved, false)
+        hprof_format.meta_set(mut p.meta, "cpu_scope_achieved", achieved, false)
     }
-    if option.is_none(hprof_format.meta_get(b.hprof, "cpu_enabled")) {
+    if option.is_none(hprof_format.meta_get(p, "cpu_enabled")) {
         let cpu = if run.primary_event != "runtime" {
             "1"
         } else {
             "0"
         }
-        hprof_format.meta_set(mut b.hprof.meta, "cpu_enabled", cpu, true)
+        hprof_format.meta_set(mut p.meta, "cpu_enabled", cpu, true)
     }
-    if option.is_none(hprof_format.meta_get(b.hprof, "runtime_events"))
-        && list.is_empty(b.hprof.tasks)
-        && list.is_empty(b.hprof.task_slices)
-        && option.is_none(hprof_format.meta_get(b.hprof, "runtime_trace_complete")) {
+    if option.is_none(hprof_format.meta_get(p, "runtime_events"))
+        && list.is_empty(p.tasks)
+        && list.is_empty(p.task_slices)
+        && option.is_none(hprof_format.meta_get(p, "runtime_trace_complete")) {
         for key in ["tasks_enabled", "joins_enabled", "memory_enabled"] {
-            if option.is_none(hprof_format.meta_get(b.hprof, key)) {
-                hprof_format.meta_set(mut b.hprof.meta, key, "0", true)
+            if option.is_none(hprof_format.meta_get(p, key)) {
+                hprof_format.meta_set(mut p.meta, key, "0", true)
             }
         }
     }
-    Ok(clone(b.hprof))
+    Ok(take p)
 }
