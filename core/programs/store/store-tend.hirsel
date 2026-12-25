@@ -244,12 +244,16 @@ type BgEmitJob: send {
     cut_plan: manifest.PagedCutLayout,
     buffers: manifest.PackBuffers,
     cleaning: manifest.IndexCleaning,
-    notify: Sender[()]
+    notify: Sender[()],
+    clock: Option[Clock],
 }
 
 type BgEmitOut: send {
     layout: manifest.PagedCutLayout,
-    record: Bytes
+    record: Bytes,
+    bg_start_ns: u64,
+    bg_end_ns: u64,
+    bg_steps: u64,
 }
 
 type CutWork =
@@ -377,7 +381,13 @@ fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
         buffers: take buffers,
         cleaning,
         notify: take notify,
+        clock,
     ) = take job
+    let bg_start_ns = match clock {
+        Some(c) => host.mono_ns(c),
+        None => 0u64,
+    }
+    let mut bg_steps = 0u64
     let mut layout = take cut_plan
     let mut output = take buffers
     let mut at = manifest.cut_emission()
@@ -387,6 +397,7 @@ fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
             done,
         ) = manifest.write_page_cut_units(d, id, take layout, mut output, mut at, 64u64)?
         layout = take next_layout
+        bg_steps = int.saturating_add(bg_steps, 1u64)
         if done {
             break
         }
@@ -394,13 +405,24 @@ fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
     let manifest.PackBuffers(out: take record, ..) = take output
     let mut writer = manifest.start_index(d, id, layout, cleaning)?
     loop forever {
+        bg_steps = int.saturating_add(bg_steps, 1u64)
         if manifest.index_units(mut writer, mut layout, 256u64)? {
             break
         }
     }
     manifest.finish_index(take writer, mut layout)?
+    let bg_end_ns = match clock {
+        Some(c) => host.mono_ns(c),
+        None => 0u64,
+    }
     drop(take notify)
-    Ok(BgEmitOut(layout: take layout, record: take record))
+    Ok(BgEmitOut(
+        layout: take layout,
+        record: take record,
+        bg_start_ns: bg_start_ns,
+        bg_end_ns: bg_end_ns,
+        bg_steps: bg_steps,
+    ))
 }
 
 // Cancel and join any in-flight background emit worker before dropping flight
@@ -521,6 +543,9 @@ fn pin_cut(
         )
     }
     note_relief_progress(mut db)
+    if cut_trace_active(db) {
+        record_cut_phase(db, generation, CutPin, started, host.mono_ns(db.clock), 1u64, 0u64)
+    }
     Ok(CutFlight(
         work: take initial,
         delta: take delta,
@@ -964,10 +989,15 @@ fn plan_quantum(
             tiered,
             emission: take emission,
         ) => {
+            let emit_t0 = if cut_trace_active(db) {
+                host.mono_ns(db.clock)
+            } else {
+                0u64
+            }
             let mut output = take buffers
             let mut written = tiered
             let mut at = take emission
-            match emit_quantum(
+            let emitted = emit_quantum(
                 db,
                 plan,
                 take cut_plan,
@@ -975,7 +1005,19 @@ fn plan_quantum(
                 mut written,
                 mut at,
                 order.min(units, 96),
-            ) {
+            )
+            if cut_trace_active(db) {
+                record_cut_phase(
+                    db,
+                    flight.generation,
+                    CutInlineEmit,
+                    emit_t0,
+                    host.mono_ns(db.clock),
+                    1u64,
+                    0u64,
+                )
+            }
+            match take emitted {
                 Ok(
                     (take layout, false),
                 ) => Ok(WorkEmit(
@@ -1003,6 +1045,11 @@ fn plan_quantum(
             }
         },
         WorkBgEmit(plan: take plan, attempt: take attempt, worker: take worker, done: _) => {
+            let join_t0 = if cut_trace_active(db) {
+                host.mono_ns(db.clock)
+            } else {
+                0u64
+            }
             let emit_outcome: Result[BgEmitOut, Error] = match task.join(take worker) {
                 Ok(take res) => take res,
                 Error(Failed(causes)) => match manifest.raised_capacity(causes) {
@@ -1011,15 +1058,45 @@ fn plan_quantum(
                 },
                 Error(_) => Error(Full(Allocation(Capacity(requested: 0, available: 0)))),
             }
+            if cut_trace_active(db) {
+                record_cut_phase(
+                    db,
+                    flight.generation,
+                    CutBgJoin,
+                    join_t0,
+                    host.mono_ns(db.clock),
+                    1u64,
+                    0u64,
+                )
+            }
             match take emit_outcome {
                 Ok(
-                    BgEmitOut(layout: take layout, record: take record),
-                ) => Ok(WorkRetire(
-                    plan: take plan,
-                    attempt: take attempt,
-                    layout: take layout,
-                    record: take record,
-                )),
+                    BgEmitOut(
+                        layout: take layout,
+                        record: take record,
+                        bg_start_ns,
+                        bg_end_ns,
+                        bg_steps,
+                    ),
+                ) => {
+                    if cut_trace_active(db) && bg_start_ns > 0u64 {
+                        record_cut_phase(
+                            db,
+                            flight.generation,
+                            CutBgEmit,
+                            bg_start_ns,
+                            bg_end_ns,
+                            bg_steps,
+                            0u64,
+                        )
+                    }
+                    Ok(WorkRetire(
+                        plan: take plan,
+                        attempt: take attempt,
+                        layout: take layout,
+                        record: take record,
+                    ))
+                },
                 Error(
                     take problem,
                 ) => attempt_refused(mut db, take plan, take attempt, take problem),
@@ -1033,6 +1110,11 @@ fn plan_quantum(
             writer: take writer,
             ready,
         ) => {
+            let idx_t0 = if cut_trace_active(db) {
+                host.mono_ns(db.clock)
+            } else {
+                0u64
+            }
             let mut candidate = take layout
             let progress = match take writer {
                 None => {
@@ -1065,6 +1147,17 @@ fn plan_quantum(
                     }
                 },
             }
+            if cut_trace_active(db) {
+                record_cut_phase(
+                    db,
+                    flight.generation,
+                    CutIndex,
+                    idx_t0,
+                    host.mono_ns(db.clock),
+                    1u64,
+                    0u64,
+                )
+            }
             match take progress {
                 Ok(
                     Some((take next, done)),
@@ -1096,13 +1189,34 @@ fn plan_quantum(
             record: take record,
         ) => {
             if option.is_some(db.tend.releasing) {
+                let rel_t0 = if cut_trace_active(db) {
+                    host.mono_ns(db.clock)
+                } else {
+                    0u64
+                }
                 release_quantum(mut db, units)
+                if cut_trace_active(db) {
+                    record_cut_phase(
+                        db,
+                        flight.generation,
+                        CutReclaim,
+                        rel_t0,
+                        host.mono_ns(db.clock),
+                        1u64,
+                        0u64,
+                    )
+                }
                 return Ok(WorkRetire(
                     plan: take plan,
                     attempt: take attempt,
                     layout: take layout,
                     record: take record,
                 ))
+            }
+            let retire_t0 = if cut_trace_active(db) {
+                host.mono_ns(db.clock)
+            } else {
+                0u64
             }
             let prepared = match retire_cut(
                 db,
@@ -1117,15 +1231,46 @@ fn plan_quantum(
                     take problem,
                 ) => return attempt_refused(mut db, take plan, take attempt, take problem),
             }
+            if cut_trace_active(db) {
+                record_cut_phase(
+                    db,
+                    flight.generation,
+                    CutRetire,
+                    retire_t0,
+                    host.mono_ns(db.clock),
+                    1u64,
+                    list.len(prepared.manifest),
+                )
+            }
             // The writer alone syncs the durable pack directory before MANIFEST publish.
-            if let Error(
-                take problem,
-            ) = manifest.sync_pack_directory(log_directory(db)?, prepared.manifest) {
+            let sync_t0 = if cut_trace_active(db) {
+                host.mono_ns(db.clock)
+            } else {
+                0u64
+            }
+            let synced = manifest.sync_pack_directory(log_directory(db)?, prepared.manifest)
+            if cut_trace_active(db) {
+                record_cut_phase(
+                    db,
+                    flight.generation,
+                    CutPackSync,
+                    sync_t0,
+                    host.mono_ns(db.clock),
+                    1u64,
+                    0u64,
+                )
+            }
+            if let Error(take problem) = take synced {
                 return Error(cut_io_error(mut db, take problem))
             }
             Ok(WorkPublish(plan: take plan, prepared: take prepared))
         },
         WorkPublish(plan: take plan, prepared: take prepared) => {
+            let prep_t0 = if cut_trace_active(db) {
+                host.mono_ns(db.clock)
+            } else {
+                0u64
+            }
             let mut basis = take plan
             if !pager.tiered_cut_stage_empty(basis.staged)
                 && flight.changes != db.accounting.changes {
@@ -1192,8 +1337,36 @@ fn plan_quantum(
                 basis.base.locations,
                 pager.tiered_cut_roots(basis.staged),
             )?
+            if cut_trace_active(db) {
+                record_cut_phase(
+                    db,
+                    flight.generation,
+                    CutPublishPrep,
+                    prep_t0,
+                    host.mono_ns(db.clock),
+                    1u64,
+                    0u64,
+                )
+            }
             // The writer alone orders and syncs durable MANIFEST publication.
-            if let Error(take problem) = manifest.publish_manifest_slots(d, prepared.manifest) {
+            let msync_t0 = if cut_trace_active(db) {
+                host.mono_ns(db.clock)
+            } else {
+                0u64
+            }
+            let published = manifest.publish_manifest_slots(d, prepared.manifest)
+            if cut_trace_active(db) {
+                record_cut_phase(
+                    db,
+                    flight.generation,
+                    CutManifestSync,
+                    msync_t0,
+                    host.mono_ns(db.clock),
+                    1u64,
+                    list.len(prepared.manifest),
+                )
+            }
+            if let Error(take problem) = take published {
                 return Error(cut_io_error(mut db, take problem))
             }
             if prof.enabled() {
@@ -1298,6 +1471,11 @@ fn try_start_bg_emit_in_flight(mut db: Db) -> Result[bool, Error] waits {
         buffers: take buffers,
         cleaning,
         notify: take notify,
+        clock: if cut_trace_active(db) {
+            Some(db.clock)
+        } else {
+            None
+        },
     )
     let tasks = disk_state(db).tasks
     let spawned = match task.try_spawn(tasks, bytes wanted, take job, bg_cut_emit_worker) {
@@ -1771,6 +1949,11 @@ fn removals_owed(db: Db) -> u64 {
 // removal plans, and always at least one. It unlinks each name no live lease
 // covers and holds the others for the next install.
 fn remove_quantum(mut db: Db, rows: u64) -> Result[u64, Error] waits {
+    let rem_t0 = if cut_trace_active(db) {
+        host.mono_ns(db.clock)
+    } else {
+        0u64
+    }
     prune_lazy_lease(mut db)
     let d = log_directory(db)?
     let mut name = string.new()
@@ -1798,6 +1981,17 @@ fn remove_quantum(mut db: Db, rows: u64) -> Result[u64, Error] waits {
         list.clear(mut db.tend.removals)
         db.tend.removed = 0
     }
+    if done > 0u64 && cut_trace_active(db) {
+        record_cut_phase(
+            db,
+            db.accounting.checkpointed,
+            CutReclaim,
+            rem_t0,
+            host.mono_ns(db.clock),
+            done,
+            0u64,
+        )
+    }
     Ok(done)
 }
 
@@ -1810,12 +2004,29 @@ fn cut_quantum(
     units: u64,
 ) -> Result[Option[Ticket], Error] waits {
     let mut flying = take flight
+    let generation = flying.generation
     let work = replace(mut flying.work, WorkParticipants)
     if let WorkInstall(..) = work {
+        let inst_t0 = if cut_trace_active(db) {
+            host.mono_ns(db.clock)
+        } else {
+            0u64
+        }
         flying.work = take work
         db.tend.prior_steps = flying.steps + 1 + flying.bg_steps
         let installed = install_cut(mut db, take flying, mut emitted_out)?
         set_cut_owed(mut db, None)
+        if cut_trace_active(db) {
+            record_cut_phase(
+                db,
+                generation,
+                CutInstall,
+                inst_t0,
+                host.mono_ns(db.clock),
+                1u64,
+                0u64,
+            )
+        }
         return Ok(Some(installed))
     }
     let finished_frames = match work {
@@ -1825,6 +2036,15 @@ fn cut_quantum(
     let loading = match work {
         WorkHydrate(..) | WorkRelease(..) | WorkLoad(..) => true,
         _ => false
+    }
+    let is_plan_phase = match work {
+        WorkEmit(..) | WorkBgEmit(..) | WorkIndex(..) | WorkRetire(..) | WorkPublish(..) => false,
+        _ => true,
+    }
+    let plan_t0 = if is_plan_phase && cut_trace_active(db) {
+        host.mono_ns(db.clock)
+    } else {
+        0u64
     }
     let next_work = match take work {
         WorkHydrate(cursor: take cursor) => {
@@ -1863,6 +2083,9 @@ fn cut_quantum(
             }
         },
         take next => plan_quantum(mut db, mut flying, take next, write_seal, units)?,
+    }
+    if is_plan_phase && cut_trace_active(db) {
+        record_cut_phase(db, generation, CutPlan, plan_t0, host.mono_ns(db.clock), 1u64, 0u64)
     }
     if !loading {
         flying.steps += 1
@@ -1970,8 +2193,28 @@ fn drive_cut_with_limit(
         fail("store: a pinned cut ends at its install")
     }
     let installed = host.mono_ns(db.clock)
-    while option.is_some(db.tend.releasing) forever {
-        release_quantum(mut db, db.limits.frame)
+    if option.is_some(db.tend.releasing) {
+        let rel_t0 = if cut_trace_active(db) {
+            host.mono_ns(db.clock)
+        } else {
+            0u64
+        }
+        let mut rel_steps = 0u64
+        while option.is_some(db.tend.releasing) forever {
+            release_quantum(mut db, db.limits.frame)
+            rel_steps = int.saturating_add(rel_steps, 1u64)
+        }
+        if cut_trace_active(db) {
+            record_cut_phase(
+                db,
+                db.accounting.checkpointed,
+                CutReclaim,
+                rel_t0,
+                host.mono_ns(db.clock),
+                rel_steps,
+                0u64,
+            )
+        }
     }
     let attempts = removals_owed(db)
     // Bounded by the names the install queued; each quantum unlinks one or more.
@@ -2484,7 +2727,23 @@ pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]] wai
             }
         },
         TendRemoval if option.is_some(db.tend.releasing) => {
+            let rel_t0 = if cut_trace_active(db) {
+                host.mono_ns(db.clock)
+            } else {
+                0u64
+            }
             release_quantum(mut db, limits.rows)
+            if cut_trace_active(db) {
+                record_cut_phase(
+                    db,
+                    db.accounting.checkpointed,
+                    CutReclaim,
+                    rel_t0,
+                    host.mono_ns(db.clock),
+                    1u64,
+                    0u64,
+                )
+            }
             Cut(Remove)
         },
         TendRemoval => match remove_quantum(mut db, limits.rows) {

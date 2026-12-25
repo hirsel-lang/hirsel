@@ -74,7 +74,8 @@ pkg type TieredPointDelivery: send {
     failure: Option[(format.TieredTarget, store.Error)],
     grant: Option[Arc[TieredReaderGrant]],
     // The frames this demand loaded from packs, not found in the cache.
-    faults: u64
+    faults: u64,
+    trace: Option[journal.PagerServiceTrace],
 }
 
 // PagerWarm asks for the warm hint body, and PagerWarmup is answered once
@@ -96,17 +97,25 @@ pkg type PagerCommand: send = (TieredPagerMessage, Sender[()])
 
 pkg type PagerPort: send {
     inbox: Sender[PagerCommand],
-    bell: Sender[()]
+    bell: Sender[()],
+    trace: Option[journal.PagerTraceClient],
 }
 
 pkg fn share_port(port: PagerPort) -> PagerPort noalloc {
-    PagerPort(inbox: channel.sender(port.inbox), bell: channel.sender(port.bell))
+    PagerPort(
+        inbox: channel.sender(port.inbox),
+        bell: channel.sender(port.bell),
+        trace: match port.trace {
+            Some(c) => Some(journal.share_pager_trace_client(c)),
+            None => None,
+        },
+    )
 }
 
 pkg fn pager_channel(slots: u64) -> (PagerPort, Receiver[PagerCommand], Receiver[()]) {
     let (inbox, commands): (Sender[PagerCommand], Receiver[PagerCommand]) = channel.new(slots)
     let (bell, wake): (Sender[()], Receiver[()]) = channel.new(1)
-    (PagerPort(inbox: take inbox, bell: take bell), take commands, take wake)
+    (PagerPort(inbox: take inbox, bell: take bell, trace: None), take commands, take wake)
 }
 
 pkg fn send_pager(
@@ -220,6 +229,20 @@ pkg fn pager_reader_grant(
     channel.receive(granted) ?=> |_| Io(Closed)
 }
 
+fn pager_key_tail_u64(raw: Bytes) -> u64 noalloc {
+    let n = list.len(raw)
+    if n < 8u64 {
+        return 0u64
+    }
+    let off = n - 8u64
+    let mut out = 0u64
+    for i in 0u64 .. 8u64 {
+        let b: u64 = int.widen(raw[off + i])
+        out = (out << 8u64) | b
+    }
+    out
+}
+
 pkg fn tiered_point_delivery(
     requests: PagerPort,
     take demand: TieredPointDemand,
@@ -238,6 +261,46 @@ pkg fn tiered_point_delivery(
             Ok(channel.new(1))
         },
     )?
+    if let Some(client) = view requests.trace {
+        let key_tag = pager_key_tail_u64(demand.key)
+        let enqueue_ns = host.mono_ns(client.clock)
+        send_pager(requests, PagerPoint(take demand, take answer)) ?=> |_| Io(Closed)
+        let res = channel.receive(delivered) ?=> |_| Io(Closed)
+        let receive_ns = host.mono_ns(client.clock)
+        let mut out = res?
+        if let Some(svc) = replace(mut out.trace, None) {
+            journal.record_pager_op(
+                client,
+                journal.PagerOpTrace(
+                    service_seq: svc.service_seq,
+                    key_tag: key_tag,
+                    enqueue_ns: enqueue_ns,
+                    start_ns: svc.start_ns,
+                    complete_ns: svc.complete_ns,
+                    receive_ns: receive_ns,
+                    frames_requested: svc.frames_requested,
+                    cache_hits: svc.cache_hits,
+                    cache_misses: svc.cache_misses,
+                    evictions: svc.evictions,
+                    bytes_wire: svc.bytes_wire,
+                    bytes_logical: svc.bytes_logical,
+                    compressed_frames: svc.compressed_frames,
+                    plain_frames: svc.plain_frames,
+                    path_ns: svc.path_ns,
+                    lookup_ns: svc.lookup_ns,
+                    open_ns: svc.open_ns,
+                    read_ns: svc.read_ns,
+                    close_ns: svc.close_ns,
+                    verify_probe_ns: svc.verify_probe_ns,
+                    verify_decode_ns: svc.verify_decode_ns,
+                    compressed_verify_decode_ns: svc.compressed_verify_decode_ns,
+                    plain_verify_decode_ns: svc.plain_verify_decode_ns,
+                    admit_ns: svc.admit_ns,
+                ),
+            )
+        }
+        return Ok(take out)
+    }
     send_pager(requests, PagerPoint(take demand, take answer)) ?=> |_| Io(Closed)
     channel.receive(delivered) ?=> |_| Io(Closed)
 }

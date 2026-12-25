@@ -16,7 +16,7 @@ const READER_TASK_BYTES: u64 = 4194304u64
 
 const CLIENT_UNIT_BYTES: u64 = 16777216u64
 
-const OBSERVER_UNIT_BYTES: u64 = 4194304u64
+const READ_SAMPLE_BYTES: u64 = 256u64
 
 const SEED_BATCH_ROWS: u64 = 128u64
 
@@ -191,65 +191,6 @@ fn dir_state(dir: Dir) -> (u64, u64, i64, i64) waits {
     (packs, pack_bytes, mtime_a, mtime_b)
 }
 
-fn manifest_poll(dir: Dir) -> (i64, i64, bool) waits {
-    let mut mtime_a: i64 = 0
-    if let Ok(st) = std.dir.stat(dir, "MANIFEST.a") {
-        mtime_a = st.modified_ns
-    }
-    let mut mtime_b: i64 = 0
-    if let Ok(st) = std.dir.stat(dir, "MANIFEST.b") {
-        mtime_b = st.modified_ns
-    }
-    let has_tmp = result.is_ok(std.dir.stat(dir, "MANIFEST.tmp"))
-    (mtime_a, mtime_b, has_tmp)
-}
-
-type CutObserverArgs: cross {
-    dir: Dir,
-    clock: Clock,
-    ready: core.Client[core.Client[()]],
-}
-
-fn run_cut_observer(take a: CutObserverArgs) -> Result[(List[CutSpan], u64), String] waits {
-    let (
-        take stop_tx,
-        take stop_rx,
-    ): (
-        core.Client[()],
-        Inbox[()],
-    ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("cut observer stop conn failed")
-    conn.send(a.ready, take stop_tx) ?=> |_| string.from("cut observer ready send failed")
-    let mut spans: List[CutSpan] = list.new()
-    let (mut last_a, mut last_b, _) = manifest_poll(a.dir)
-    let mut prev_ns = core.host.mono_ns(a.clock)
-    let mut active_start: Option[u64] = None
-    let mut manifest_flips = 0u64
-    loop {
-        if let Ok(()) = conn.try_receive(stop_rx) {
-            break
-        }
-        std.clock.sleep_ns(a.clock, 500000u64)
-        let now = core.host.mono_ns(a.clock)
-        let (ma, mb, has_tmp) = manifest_poll(a.dir)
-        let flipped = ma != last_a || mb != last_b
-        if has_tmp && option.is_none(active_start) {
-            active_start = Some(prev_ns)
-        }
-        if flipped {
-            manifest_flips += 1u64
-            let s = option.unwrap_or(active_start, prev_ns)
-            list.push(mut spans, CutSpan(start_ns: s, end_ns: now))
-            active_start = None
-            last_a = ma
-            last_b = mb
-        } else if !has_tmp {
-            active_start = None
-        }
-        prev_ns = now
-    }
-    Ok((take spans, manifest_flips))
-}
-
 type ReadReq: cross {
     op_idx: u64,
     key: u64,
@@ -262,8 +203,10 @@ type ReadReply: cross {
     val_len: u64,
     val_hash: u64,
     dequeue_ns: u64,
+    first_enter_ns: u64,
+    last_enter_ns: u64,
     done_ns: u64,
-    pager_wait_ns: u64,
+    attempt_rerun_span_ns: u64,
     pin_fetch_ns: u64,
     faults: u64,
     reruns: u64,
@@ -280,22 +223,27 @@ type ReadWorkerState: send {
 }
 
 fn run_reader_worker(take st: ReadWorkerState) -> Result[(), String] waits {
+    let attempts = cell.new(0u64)
+    let first_enter = cell.new(0u64)
+    let last_enter = cell.new(0u64)
+    let full = st.full_telemetry
+    let clk = st.clock
+    let table = clone(st.table)
     loop {
         let Ok(req) = conn.receive(st.reqs) else {
             return Ok(())
         }
-        let dequeue_ns = if st.full_telemetry {
-            core.host.mono_ns(st.clock)
+        let dequeue_ns = if full {
+            core.host.mono_ns(clk)
         } else {
             0u64
         }
-        let attempts = cell.new(0u64)
-        let first_enter = cell.new(0u64)
-        let last_enter = cell.new(0u64)
-        let full = st.full_telemetry
-        let clk = st.clock
+        if full {
+            cell.set(attempts, 0u64)
+            cell.set(first_enter, 0u64)
+            cell.set(last_enter, 0u64)
+        }
         let key = req.key
-        let table = clone(st.table)
         let looked = store.look_scoped(
             st.reader,
             st.snap,
@@ -305,10 +253,10 @@ fn run_reader_worker(take st: ReadWorkerState) -> Result[(), String] waits {
                     let n = cell.get(attempts)
                     let t_now = core.host.mono_ns(clk)
                     if n == 0u64 {
-                        let _ = cell.replace(first_enter, t_now)
+                        cell.set(first_enter, t_now)
                     }
-                    let _ = cell.replace(last_enter, t_now)
-                    let _ = cell.replace(attempts, n + 1u64)
+                    cell.set(last_enter, t_now)
+                    cell.set(attempts, n + 1u64)
                 }
                 let Some(val) = store.fetch(tx, table, key)? else {
                     return Error(Missing("bench_data row"))
@@ -327,23 +275,33 @@ fn run_reader_worker(take st: ReadWorkerState) -> Result[(), String] waits {
             Ok(v) => v,
             Error(e) => return Error("reader fetch failed: \(store.refusal_text(e))"),
         }
-        let done_ns = if st.full_telemetry {
-            core.host.mono_ns(st.clock)
+        let done_ns = if full {
+            core.host.mono_ns(clk)
         } else {
             0u64
         }
-        let reruns = if st.full_telemetry {
+        let f_enter = if full {
+            cell.get(first_enter)
+        } else {
+            0u64
+        }
+        let l_enter = if full {
+            cell.get(last_enter)
+        } else {
+            0u64
+        }
+        let reruns = if full {
             int.saturating_sub(cell.get(attempts), 1u64)
         } else {
             0u64
         }
-        let pager_wait_ns = if st.full_telemetry {
-            int.saturating_sub(cell.get(last_enter), cell.get(first_enter))
+        let attempt_rerun_span_ns = if full {
+            int.saturating_sub(l_enter, f_enter)
         } else {
             0u64
         }
-        let pin_fetch_ns = if st.full_telemetry {
-            int.saturating_sub(done_ns, cell.get(last_enter))
+        let pin_fetch_ns = if full {
+            int.saturating_sub(done_ns, l_enter)
         } else {
             0u64
         }
@@ -355,8 +313,10 @@ fn run_reader_worker(take st: ReadWorkerState) -> Result[(), String] waits {
                 val_len: val_len,
                 val_hash: val_hash,
                 dequeue_ns: dequeue_ns,
+                first_enter_ns: f_enter,
+                last_enter_ns: l_enter,
                 done_ns: done_ns,
-                pager_wait_ns: pager_wait_ns,
+                attempt_rerun_span_ns: attempt_rerun_span_ns,
                 pin_fetch_ns: pin_fetch_ns,
                 faults: faults,
                 reruns: reruns,
@@ -402,7 +362,7 @@ fn run_reader_client(take a: ReaderClientArgs) -> Result[ReaderClientOut, String
     ) = conn.new(4u64, bytes 65536u64) ?=> |_| string.from("reader rep conn failed")
     conn.send(a.ready, (take start_tx, take rep_tx)) ?=> |_| string.from("reader ready send failed")
     let _ = conn.receive(start_rx) ?=> |_| string.from("reader client start cancelled")
-    let full = a.cfg.telemetry == Full
+    let full = a.cfg.telemetry != Minimal
     let mut acc = digest_zero()
     let mut hits = 0u64
     let mut misses = 0u64
@@ -449,9 +409,11 @@ fn run_reader_client(take a: ReaderClientArgs) -> Result[ReaderClientOut, String
                     value_bytes: rep.val_len,
                     submit_ns: submit_ns,
                     dequeue_ns: rep.dequeue_ns,
+                    first_enter_ns: rep.first_enter_ns,
+                    last_enter_ns: rep.last_enter_ns,
                     done_ns: rep.done_ns,
                     reply_ns: reply_ns,
-                    pager_wait_ns: rep.pager_wait_ns,
+                    attempt_rerun_span_ns: rep.attempt_rerun_span_ns,
                     pin_fetch_ns: rep.pin_fetch_ns,
                     faults: rep.faults,
                     reruns: rep.reruns,
@@ -522,7 +484,7 @@ fn run_writer_client(take a: WriterClientArgs) -> Result[WriterClientOut, String
     conn.send(a.ready, (take start_tx, take stop_tx))
         ?=> |_| string.from("writer ready send failed")
     let _ = conn.receive(start_rx) ?=> |_| string.from("writer start cancelled")
-    let full = a.cfg.telemetry == Full
+    let full = a.cfg.telemetry != Minimal
     let mut samples: List[CommitSample] = list.new()
     let mut seq = 0u64
     let mut stop_seen = false
@@ -721,20 +683,40 @@ pub fn run_arm(
     let (
         wait_events,
         wait_counts,
+        pager_events,
+        cut_events,
+        cut_counts,
         backing,
     ): (
         Option[Inbox[store.journal.WaitEvent]],
         Option[Inbox[store.journal.WaitCounts]],
+        Option[Inbox[store.journal.PagerOpTrace]],
+        Option[Inbox[store.journal.CutPhaseTrace]],
+        Option[Inbox[store.journal.WaitCounts]],
         runner.Backing,
     ) = if cfg.telemetry == Full {
-        let (
-            take trace,
-            take ev,
-            take cnt,
-        ) = store.journal.capture_wait(16384u64) ?=> |_| string.from("capture_wait failed")
-        (Some(take ev), Some(take cnt), runner.disk_backing_wait_trace(store_dir, take trace))
+        let wait_cap = order.max(32768u64, cfg.min_writer_commits * 32u64)
+        let pager_cap = cfg.rows + cfg.ops * 2u64 + 16384u64
+        let cut_cap = 65536u64
+        let store.journal.WaitDetailCapture(
+            output: take trace,
+            wait_events: take w_ev,
+            wait_counts: take w_cnt,
+            pager_events: take p_ev,
+            cut_events: take c_ev,
+            cut_counts: take c_cnt,
+        ) = store.journal.capture_wait_detail(wait_cap, pager_cap, cut_cap)
+            ?=> |_| string.from("capture_wait_detail failed")
+        (
+            Some(take w_ev),
+            Some(take w_cnt),
+            Some(take p_ev),
+            Some(take c_ev),
+            Some(take c_cnt),
+            runner.disk_backing_wait_trace(store_dir, take trace),
+        )
     } else {
-        (None, None, runner.disk_backing(store_dir))
+        (None, None, None, None, None, runner.disk_backing(store_dir))
     }
 
     let mut session_sizes = runner.wire_defaults(65536u64, std.http_origin.native_origin())
@@ -867,7 +849,7 @@ pub fn run_arm(
     let mut client_tasks: List[Task[Result[ReaderClientOut, String]]] = list.with_capacity(readers)
     let mut start_senders: List[core.Client[()]] = list.with_capacity(readers + 1u64)
 
-    let full_tel = cfg.telemetry == Full
+    let full_tel = cfg.telemetry != Minimal
     let mut w_id = 0u64
     while let Some((take rd, take snap)) = list.pop(mut opened_readers) {
         let (
@@ -886,7 +868,7 @@ pub fn run_arm(
         ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("reader ready conn failed")
         let ct = task.spawn_unit(
             tasks,
-            bytes CLIENT_UNIT_BYTES,
+            bytes CLIENT_UNIT_BYTES + cfg.ops / readers * READ_SAMPLE_BYTES,
             ReaderClientArgs(
                 worker_id: w_id,
                 readers: readers,
@@ -948,30 +930,6 @@ pub fn run_arm(
     ) = conn.receive(w_ready_rx) ?=> |_| string.from("writer client failed before ready")
     list.push(mut start_senders, take w_go_tx)
 
-    let (
-        obs_stop_tx,
-        obs_task,
-    ): (Option[core.Client[()]], Option[Task[Result[(List[CutSpan], u64), String]]]) = if full_tel {
-        let (
-            take ready_tx,
-            take ready_rx,
-        ): (
-            core.Client[core.Client[()]],
-            Inbox[core.Client[()]],
-        ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("observer ready conn failed")
-        let t = task.spawn_unit(
-            tasks,
-            bytes OBSERVER_UNIT_BYTES,
-            CutObserverArgs(dir: store_dir, clock: clock, ready: take ready_tx),
-            run_cut_observer,
-        )
-        let take stop_tx = conn.receive(ready_rx)
-            ?=> |_| string.from("cut observer failed before ready")
-        (Some(take stop_tx), Some(take t))
-    } else {
-        (None, None)
-    }
-
     let window_t0 = core.host.mono_ns(clock)
     while let Some(take tx) = list.pop(mut start_senders) {
         let _ = conn.send(tx, ())
@@ -1006,20 +964,6 @@ pub fn run_arm(
     let writer_end_ns = core.host.mono_ns(clock)
     let window_end_ns = order.max(read_end_ns, writer_end_ns)
 
-    let (
-        cut_spans,
-        observer_flips,
-    ): (List[CutSpan], u64) = match (take obs_stop_tx, take obs_task) {
-        (Some(take tx), Some(take t)) => {
-            let _ = conn.send(tx, ())
-            match task.join(take t) {
-                Ok(Ok(take pair)) => take pair,
-                _ => (list.new(), 0u64),
-            }
-        },
-        _ => (list.new(), 0u64),
-    }
-
     let (packs_after, pack_bytes_after, ma_after, mb_after) = dir_state(store_dir)
     let pack_delta = int.saturating_sub(packs_after, packs_before)
     let manifest_changed = if ma_after != ma_before || mb_after != mb_before {
@@ -1027,7 +971,7 @@ pub fn run_arm(
     } else {
         0u64
     }
-    let cuts_completed = order.max(observer_flips, order.max(pack_delta, manifest_changed))
+    let fallback_cuts = order.max(pack_delta, manifest_changed)
 
     while let Some(take wt) = list.pop(mut worker_tasks) {
         let joined = task.join(take wt) ?=> |_| string.from("reader worker task panicked")
@@ -1047,6 +991,14 @@ pub fn run_arm(
     let wait_summary = match (take wait_events, take wait_counts) {
         (Some(take ev), Some(take cnt)) => summarize_wait_events(ev, cnt),
         _ => zero_wait_summary(),
+    }
+    let (take all_pager_ops, pager_offered, pager_lost) = match take pager_events {
+        Some(take ev) => drain_pager_events(ev),
+        _ => (list.new(), 0u64, 0u64),
+    }
+    let (take all_cut_events, cut_offered, cut_lost) = match (take cut_events, take cut_counts) {
+        (Some(take ev), Some(take cnt)) => drain_cut_events(ev, cnt),
+        _ => (list.new(), 0u64, 0u64),
     }
 
     let verify_t0 = core.host.mono_ns(clock)
@@ -1073,7 +1025,8 @@ pub fn run_arm(
         target_cache,
         setup_ns,
         capture_ns,
-        int.saturating_sub(window_end_ns, window_t0),
+        window_t0,
+        window_end_ns,
         int.saturating_sub(read_end_ns, window_t0),
         int.saturating_sub(writer_end_ns, window_t0),
         int.saturating_sub(verify_t1, verify_t0),
@@ -1083,17 +1036,22 @@ pub fn run_arm(
         total_reruns,
         total_bytes_read,
         writer_commits,
-        cuts_completed,
+        fallback_cuts,
         packs_before,
         packs_after,
         pack_bytes_before,
         pack_bytes_after,
         wait_summary,
+        take all_pager_ops,
+        pager_offered,
+        pager_lost,
+        take all_cut_events,
+        cut_offered,
+        cut_lost,
         total_digest,
         oracle,
         writer_verified,
         take all_read_samples,
         take writer_samples,
-        take cut_spans,
     ))
 }

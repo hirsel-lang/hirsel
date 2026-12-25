@@ -118,6 +118,60 @@ type DirectoryTieredPagerStart: send {
     writer: Receiver[PagerCommand],
     notices: Sender[()],
     shared_bytes: u64,
+    trace_clock: Option[Clock],
+}
+
+type PagerTimingAccum {
+    clock: Clock,
+    frames_requested: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    evictions: u64,
+    bytes_wire: u64,
+    bytes_logical: u64,
+    compressed_frames: u64,
+    plain_frames: u64,
+    path_ns: u64,
+    lookup_ns: u64,
+    open_ns: u64,
+    read_ns: u64,
+    close_ns: u64,
+    verify_probe_ns: u64,
+    verify_decode_ns: u64,
+    compressed_verify_decode_ns: u64,
+    plain_verify_decode_ns: u64,
+    admit_ns: u64,
+}
+
+fn new_pager_timing(clock: Clock) -> PagerTimingAccum {
+    PagerTimingAccum(
+        clock: clock,
+        frames_requested: 0u64,
+        cache_hits: 0u64,
+        cache_misses: 0u64,
+        evictions: 0u64,
+        bytes_wire: 0u64,
+        bytes_logical: 0u64,
+        compressed_frames: 0u64,
+        plain_frames: 0u64,
+        path_ns: 0u64,
+        lookup_ns: 0u64,
+        open_ns: 0u64,
+        read_ns: 0u64,
+        close_ns: 0u64,
+        verify_probe_ns: 0u64,
+        verify_decode_ns: 0u64,
+        compressed_verify_decode_ns: 0u64,
+        plain_verify_decode_ns: 0u64,
+        admit_ns: 0u64,
+    )
+}
+
+fn pager_now(timing: Option[PagerTimingAccum]) -> u64 noalloc {
+    match timing {
+        Some(acc) => host.mono_ns(acc.clock),
+        None => 0u64,
+    }
 }
 
 pkg fn start_directory_tiered_pager_link(
@@ -127,6 +181,18 @@ pkg fn start_directory_tiered_pager_link(
     dir: Dir,
     funding: TieredPagerFunding,
 ) -> Result[TieredPagerLink, store.Error] {
+    start_directory_tiered_pager_link_traced(tasks, owner, opened, dir, funding, None, None)
+}
+
+pkg fn start_directory_tiered_pager_link_traced(
+    tasks: Tasks,
+    owner: store.StoreId,
+    opened: store.OpenToken,
+    dir: Dir,
+    funding: TieredPagerFunding,
+    clock: Option[Clock],
+    take trace: Option[core.Client[journal.PagerOpTrace]],
+) -> Result[TieredPagerLink, store.Error] {
     let Some(shared) = int.checked_sub(funding.cache_bytes, funding.writer_pin_bytes) else {
         return Error(Missing("cache_bytes"))
     }
@@ -134,7 +200,7 @@ pkg fn start_directory_tiered_pager_link(
         return Error(Missing("cache_bytes"))
     }
     let (
-        take requests,
+        mut requests,
         take incoming,
         take wake,
     ) = manifest.disk_allocation(
@@ -142,6 +208,14 @@ pkg fn start_directory_tiered_pager_link(
             Ok(pager_channel(funding.queue_slots))
         },
     )?
+    let trace_clock = if option.is_some(trace) {
+        clock
+    } else {
+        None
+    }
+    if let (Some(c), Some(take events)) = (clock, take trace) {
+        requests.trace = Some(journal.PagerTraceClient(clock: c, events: take events))
+    }
     let (
         take writer,
         take writer_slot,
@@ -167,12 +241,13 @@ pkg fn start_directory_tiered_pager_link(
         writer: take writer_slot,
         notices: take notify,
         shared_bytes: shared,
+        trace_clock: trace_clock,
     )
     match task.try_spawn(tasks, bytes task_limit, take launch, run_directory_tiered_pager) {
         Ok(
             take worker,
         ) => Ok(TieredPagerLink(
-            writer: PagerPort(inbox: take writer, bell: channel.sender(requests.bell)),
+            writer: PagerPort(inbox: take writer, bell: channel.sender(requests.bell), trace: None),
             requests: take requests,
             notices: take notices,
             worker: take worker,
@@ -191,17 +266,21 @@ fn run_directory_tiered_pager(take launch: DirectoryTieredPagerStart) waits {
         writer: take writer,
         notices: take notify,
         shared_bytes: shared,
+        trace_clock: trace_clock,
     ) = take launch
     let mut private_cache = new_tiered_cache(shared)
     let mut pack_paths: Map[u64, String] = map.new()
+    let mut handled_points = 0u64
     loop forever {
         if let Ok((take command, _)) = channel.try_receive(writer) {
-            dir_tiered_pager_handle(
+            let _ = dir_tiered_pager_handle(
                 dir,
                 mut private_cache,
                 mut pack_paths,
                 owner,
                 opened,
+                None,
+                0u64,
                 take command,
             )
             // try_send-drop-ok: capacity-1 doorbell; a full bell already signals completion
@@ -209,14 +288,18 @@ fn run_directory_tiered_pager(take launch: DirectoryTieredPagerStart) waits {
         }
         match channel.try_receive(incoming) {
             Ok((take command, _)) => {
-                dir_tiered_pager_handle(
+                if dir_tiered_pager_handle(
                     dir,
                     mut private_cache,
                     mut pack_paths,
                     owner,
                     opened,
+                    trace_clock,
+                    int.saturating_add(handled_points, 1u64),
                     take command,
-                )
+                ) {
+                    handled_points = int.saturating_add(handled_points, 1u64)
+                }
                 continue
             },
             Error(Closed) => break,
@@ -234,8 +317,10 @@ fn dir_tiered_pager_handle(
     mut pack_paths: Map[u64, String],
     owner: store.StoreId,
     opened: store.OpenToken,
+    trace_clock: Option[Clock],
+    service_seq: u64,
     take command: TieredPagerMessage,
-) waits {
+) -> bool waits {
     match take command {
         PagerRead(demand, answer) => {
             let delivered = dir_tiered_pager_frame_cached_path(
@@ -246,17 +331,72 @@ fn dir_tiered_pager_handle(
                 demand,
             )
             let _ = channel.send(answer, take delivered)
+            false
         },
         PagerPoint(demand, answer) => {
+            if let Some(c) = trace_clock {
+                let start_ns = host.mono_ns(c)
+                let mut timing: Option[PagerTimingAccum] = Some(new_pager_timing(c))
+                let delivered = dir_tiered_pager_point_with_paths(
+                    dir,
+                    mut private_cache,
+                    mut pack_paths,
+                    owner,
+                    demand,
+                    mut timing,
+                )
+                let complete_ns = host.mono_ns(c)
+                let (
+                    counted,
+                    take payload,
+                ): (bool, Result[TieredPointDelivery, store.Error]) = match take delivered {
+                    Ok(mut out) => {
+                        if let Some(acc) = timing {
+                            out
+                                .trace = Some(journal.PagerServiceTrace(
+                                service_seq: service_seq,
+                                start_ns: start_ns,
+                                complete_ns: complete_ns,
+                                frames_requested: acc.frames_requested,
+                                cache_hits: acc.cache_hits,
+                                cache_misses: acc.cache_misses,
+                                evictions: acc.evictions,
+                                bytes_wire: acc.bytes_wire,
+                                bytes_logical: acc.bytes_logical,
+                                compressed_frames: acc.compressed_frames,
+                                plain_frames: acc.plain_frames,
+                                path_ns: acc.path_ns,
+                                lookup_ns: acc.lookup_ns,
+                                open_ns: acc.open_ns,
+                                read_ns: acc.read_ns,
+                                close_ns: acc.close_ns,
+                                verify_probe_ns: acc.verify_probe_ns,
+                                verify_decode_ns: acc.verify_decode_ns,
+                                compressed_verify_decode_ns: acc.compressed_verify_decode_ns,
+                                plain_verify_decode_ns: acc.plain_verify_decode_ns,
+                                admit_ns: acc.admit_ns,
+                            ))
+                        }
+                        (true, Ok(take out))
+                    },
+                    Error(take problem) => (false, Error(take problem)),
+                }
+                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+                let _ = channel.try_send(answer, take payload)
+                return counted
+            }
+            let mut no_timing: Option[PagerTimingAccum] = None
             let delivered = dir_tiered_pager_point_with_paths(
                 dir,
                 mut private_cache,
                 mut pack_paths,
                 owner,
                 demand,
+                mut no_timing,
             )
             // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
             let _ = channel.try_send(answer, take delivered)
+            false
         },
         PagerReserve(amount, answer) => {
             let reserved = tiered_cache_reserve_reader(
@@ -265,34 +405,48 @@ fn dir_tiered_pager_handle(
             )
             // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
             let _ = channel.try_send(answer, take reserved)
+            false
         },
         PagerIndex(request, answer) => {
             let delivered = read_local_index_frame(dir, owner, request)
             let _ = channel.send(answer, take delivered)
+            false
         },
         PagerWitness(_, answer) => {
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(answer, Error(Foreign))
+            false
         },
-        PagerFill(_, _) => (),
+        PagerFill(_, _) => false,
         PagerWarm(answer) => {
             // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
             let _ = channel.try_send(answer, None)
+            false
         },
         PagerWarmup(take answer) => {
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(answer, Warmup(packs: 0, requested: 0, skipped: 0))
+            false
         },
     }
 }
 
 fn close_scoped_pack_fds(
     mut fds: List[(u64, Result[HostFile, IoError])],
+    mut timing: Option[PagerTimingAccum],
 ) -> Result[(), store.Error] waits {
     let mut first_err: Result[(), store.Error] = Ok(())
     while let Some((_, take entry)) = list.pop(mut fds) forever {
         if let Ok(take file) = take entry {
+            let close_t0 = pager_now(timing)
             let closed = manifest.disk_io(host.close(take file))
+            if let Some(mut acc) = timing {
+                acc
+                    .close_ns = int.saturating_add(
+                    acc.close_ns,
+                    int.saturating_sub(host.mono_ns(acc.clock), close_t0),
+                )
+            }
             if result.is_ok(first_err) && result.is_err(closed) {
                 first_err = take closed
             }
@@ -308,7 +462,15 @@ pkg fn dir_tiered_pager_point(
     demand: TieredPointDemand,
 ) -> Result[TieredPointDelivery, store.Error] waits {
     let mut pack_paths: Map[u64, String] = map.new()
-    dir_tiered_pager_point_with_paths(dir, mut private_cache, mut pack_paths, owner, demand)
+    let mut no_timing: Option[PagerTimingAccum] = None
+    dir_tiered_pager_point_with_paths(
+        dir,
+        mut private_cache,
+        mut pack_paths,
+        owner,
+        demand,
+        mut no_timing,
+    )
 }
 
 fn dir_tiered_pager_point_with_paths(
@@ -317,6 +479,7 @@ fn dir_tiered_pager_point_with_paths(
     mut pack_paths: Map[u64, String],
     owner: store.StoreId,
     demand: TieredPointDemand,
+    mut timing: Option[PagerTimingAccum],
 ) -> Result[TieredPointDelivery, store.Error] waits {
     let mut fds: List[(u64, Result[HostFile, IoError])] = list.new()
     let outcome = dir_tiered_pager_point_scoped(
@@ -326,8 +489,9 @@ fn dir_tiered_pager_point_with_paths(
         mut fds,
         owner,
         demand,
+        mut timing,
     )
-    let closed = close_scoped_pack_fds(mut fds)
+    let closed = close_scoped_pack_fds(mut fds, mut timing)
     let delivered = outcome?
     closed?
     Ok(take delivered)
@@ -340,6 +504,7 @@ fn dir_tiered_pager_point_scoped(
     mut fds: List[(u64, Result[HostFile, IoError])],
     owner: store.StoreId,
     demand: TieredPointDemand,
+    mut timing: Option[PagerTimingAccum],
 ) -> Result[TieredPointDelivery, store.Error] waits {
     let loaded = private_cache.loads
     let mut walk = point_walk(demand)?
@@ -353,6 +518,7 @@ fn dir_tiered_pager_point_scoped(
             owner,
             demand,
             edges,
+            mut timing,
         )?
         point_follow(mut walk, demand, take read)?
     }
@@ -368,6 +534,7 @@ fn dir_tiered_pager_point_scoped(
             owner,
             demand,
             edges,
+            mut timing,
         ) {
             Ok(take ready) => take ready,
             Error(take problem) => {
@@ -383,6 +550,7 @@ fn dir_tiered_pager_point_scoped(
                     owner,
                     demand,
                     walk.wanted,
+                    mut timing,
                 )?
             },
         }
@@ -398,19 +566,23 @@ fn dir_tiered_pager_read_edges_scoped(
     owner: store.StoreId,
     demand: TieredPointDemand,
     edges: List[format.TieredTarget],
+    mut timing: Option[PagerTimingAccum],
 ) -> Result[List[Result[Arc[format.TieredFrame], store.Error]], store.Error] waits {
     let mut fetched: List[Result[Arc[format.TieredFrame], store.Error]] = list.new()
     types.capacity(list.try_reserve(mut fetched, list.len(edges)))?
     for edge in edges {
         let target = tiered_pager_demand_target(demand, edge)
         let delivered = match take target {
-            Ok(ready) => dir_tiered_pager_frame_scoped(
+            Ok(
+                ready,
+            ) => dir_tiered_pager_frame_scoped(
                 dir,
                 mut pager_cache,
                 mut pack_paths,
                 mut fds,
                 owner,
                 ready,
+                mut timing,
             ),
             Error(take problem) => {
                 if prof.enabled() {
@@ -444,6 +616,7 @@ fn dir_tiered_pager_frame_cached_path(
     demand: TieredPagerTarget,
 ) -> Result[Arc[format.TieredFrame], store.Error] waits {
     let mut fds: List[(u64, Result[HostFile, IoError])] = list.new()
+    let mut no_timing: Option[PagerTimingAccum] = None
     let outcome = dir_tiered_pager_frame_scoped(
         dir,
         mut private_cache,
@@ -451,8 +624,9 @@ fn dir_tiered_pager_frame_cached_path(
         mut fds,
         owner,
         demand,
+        mut no_timing,
     )
-    let closed = close_scoped_pack_fds(mut fds)
+    let closed = close_scoped_pack_fds(mut fds, mut no_timing)
     let frame = outcome?
     closed?
     Ok(take frame)
@@ -475,6 +649,7 @@ fn dir_tiered_pager_frame_scoped(
     mut fds: List[(u64, Result[HostFile, IoError])],
     owner: store.StoreId,
     demand: TieredPagerTarget,
+    mut timing: Option[PagerTimingAccum],
 ) -> Result[Arc[format.TieredFrame], store.Error] waits {
     let expected = format.tiered_frame_id(demand.edge)
     if prof.enabled() {
@@ -500,7 +675,15 @@ fn dir_tiered_pager_frame_scoped(
         }
         return Error(format.disk_fault(path, expected.offset, why))
     }
+    let path_t0 = pager_now(timing)
     if let Some(cached_path) = map.get(pack_paths, expected.pack) {
+        if let Some(mut acc) = timing {
+            acc
+                .path_ns = int.saturating_add(
+                acc.path_ns,
+                int.saturating_sub(host.mono_ns(acc.clock), path_t0),
+            )
+        }
         return dir_tiered_pager_frame_named(
             dir,
             mut private_cache,
@@ -509,6 +692,7 @@ fn dir_tiered_pager_frame_scoped(
             demand,
             expected,
             cached_path,
+            mut timing,
         )
     }
     let path = manifest.paged_pack_path(expected.pack)?
@@ -518,6 +702,13 @@ fn dir_tiered_pager_frame_scoped(
     if let Ok(()) = map.try_reserve(mut pack_paths, 1) {
         map.insert(mut pack_paths, expected.pack, take path)
         let cached_path = option.unwrap(map.get(pack_paths, expected.pack))
+        if let Some(mut acc) = timing {
+            acc
+                .path_ns = int.saturating_add(
+                acc.path_ns,
+                int.saturating_sub(host.mono_ns(acc.clock), path_t0),
+            )
+        }
         return dir_tiered_pager_frame_named(
             dir,
             mut private_cache,
@@ -526,6 +717,14 @@ fn dir_tiered_pager_frame_scoped(
             demand,
             expected,
             cached_path,
+            mut timing,
+        )
+    }
+    if let Some(mut acc) = timing {
+        acc
+            .path_ns = int.saturating_add(
+            acc.path_ns,
+            int.saturating_sub(host.mono_ns(acc.clock), path_t0),
         )
     }
     dir_tiered_pager_frame_named(
@@ -536,6 +735,7 @@ fn dir_tiered_pager_frame_scoped(
         demand,
         expected,
         path,
+        mut timing,
     )
 }
 
@@ -547,9 +747,25 @@ fn dir_tiered_pager_frame_named(
     demand: TieredPagerTarget,
     expected: format.TieredFrameId,
     path: String,
+    mut timing: Option[PagerTimingAccum],
 ) -> Result[Arc[format.TieredFrame], store.Error] waits {
-    match lookup_pack_frame(mut private_cache, demand.object, path, demand.edge) {
-        Ok(Some(take found)) => return Ok(take found),
+    let lookup_t0 = pager_now(timing)
+    let found = lookup_pack_frame(mut private_cache, demand.object, path, demand.edge)
+    if let Some(mut acc) = timing {
+        acc
+            .lookup_ns = int.saturating_add(
+            acc.lookup_ns,
+            int.saturating_sub(host.mono_ns(acc.clock), lookup_t0),
+        )
+        acc.frames_requested = int.saturating_add(acc.frames_requested, 1u64)
+        if let Ok(Some(_)) = view found {
+            acc.cache_hits = int.saturating_add(acc.cache_hits, 1u64)
+        } else if let Ok(None) = view found {
+            acc.cache_misses = int.saturating_add(acc.cache_misses, 1u64)
+        }
+    }
+    match take found {
+        Ok(Some(take hit)) => return Ok(take hit),
         Ok(None) => (),
         Error(take problem) => {
             if prof.enabled() {
@@ -563,8 +779,26 @@ fn dir_tiered_pager_frame_named(
             return Error(take problem)
         },
     }
-    let raw = dir_tiered_pager_local_bytes_scoped(mut fds, dir, path, expected)?
-    let page = match manifest.read_tiered_frame(
+    let raw = dir_tiered_pager_local_bytes_scoped(mut fds, dir, path, expected, mut timing)?
+    // Times one extra wire checksum so a traced run can split verification from
+    // decode. The read below still does its own check.
+    if let Some(mut acc) = timing {
+        let probe_t0 = host.mono_ns(acc.clock)
+        let _ = types
+            .capacity(format.disk_check(
+            format.DiskContext(store: owner, role: 3, seq: expected.pack),
+            expected.offset,
+            list.slice(raw, 0, 16),
+            list.slice(raw, 16, list.len(raw)),
+        ))?
+        acc
+            .verify_probe_ns = int.saturating_add(
+            acc.verify_probe_ns,
+            int.saturating_sub(host.mono_ns(acc.clock), probe_t0),
+        )
+    }
+    let vd_t0 = pager_now(timing)
+    let checked = manifest.read_tiered_frame(
         path,
         owner,
         demand.edge,
@@ -572,7 +806,23 @@ fn dir_tiered_pager_frame_named(
         expected.offset,
         demand.next_stamp,
         mut private_cache.zstd,
-    ) {
+    )
+    if let Some(mut acc) = timing {
+        let dt = int.saturating_sub(host.mono_ns(acc.clock), vd_t0)
+        acc.verify_decode_ns = int.saturating_add(acc.verify_decode_ns, dt)
+        if expected.wire < expected.logical {
+            acc.compressed_frames = int.saturating_add(acc.compressed_frames, 1u64)
+            acc
+                .compressed_verify_decode_ns = int.saturating_add(
+                acc.compressed_verify_decode_ns,
+                dt,
+            )
+        } else {
+            acc.plain_frames = int.saturating_add(acc.plain_frames, 1u64)
+            acc.plain_verify_decode_ns = int.saturating_add(acc.plain_verify_decode_ns, dt)
+        }
+    }
+    let page = match take checked {
         Ok(take checked_page) => {
             if prof.enabled() {
                 prof.count(
@@ -596,7 +846,31 @@ fn dir_tiered_pager_frame_named(
             return Error(take problem)
         },
     }
-    let _ = admit_pack_frame(mut private_cache, demand.object, page)
+    if let Some(mut acc) = timing {
+        let admit_t0 = host.mono_ns(acc.clock)
+        let cache_key = tiered_cache_key(expected)
+        let entries_before = map.len(private_cache.entries)
+        let had = map.contains(private_cache.entries, cache_key)
+        let _ = admit_pack_frame(mut private_cache, demand.object, page)
+        let entries_after = map.len(private_cache.entries)
+        let added = if !had && map.contains(private_cache.entries, cache_key) {
+            1u64
+        } else {
+            0u64
+        }
+        acc
+            .evictions = int.saturating_add(
+            acc.evictions,
+            int.saturating_sub(entries_before + added, entries_after),
+        )
+        acc
+            .admit_ns = int.saturating_add(
+            acc.admit_ns,
+            int.saturating_sub(host.mono_ns(acc.clock), admit_t0),
+        )
+    } else {
+        let _ = admit_pack_frame(mut private_cache, demand.object, page)
+    }
     Ok(take page)
 }
 
@@ -605,6 +879,7 @@ fn dir_tiered_pager_local_bytes_scoped(
     dir: Dir,
     path: String,
     expected: format.TieredFrameId,
+    mut timing: Option[PagerTimingAccum],
 ) -> Result[Bytes, store.Error] waits {
     let mut found_idx: Option[u64] = None
     for i in 0 .. list.len(fds) {
@@ -615,7 +890,15 @@ fn dir_tiered_pager_local_bytes_scoped(
     }
     let mut one_shot: Option[HostFile] = None
     if option.is_none(found_idx) {
+        let open_t0 = pager_now(timing)
         let opened = host.open(dir, path, Read)
+        if let Some(mut acc) = timing {
+            acc
+                .open_ns = int.saturating_add(
+                acc.open_ns,
+                int.saturating_sub(host.mono_ns(acc.clock), open_t0),
+            )
+        }
         if let Ok(()) = list.try_reserve(mut fds, 1) {
             let idx = list.len(fds)
             list.push(mut fds, (expected.pack, take opened))
@@ -625,7 +908,9 @@ fn dir_tiered_pager_local_bytes_scoped(
                 Ok(take file) => {
                     one_shot = Some(take file)
                 },
-                Error(NotFound) => return Error(format.disk_fault(
+                Error(
+                    NotFound,
+                ) => return Error(format.disk_fault(
                     path,
                     expected.offset,
                     Dangling(expected.stamp),
@@ -646,8 +931,26 @@ fn dir_tiered_pager_local_bytes_scoped(
         )
     }
     let obtained = if let Some(mut file) = take one_shot {
+        let read_t0 = pager_now(timing)
         let res = manifest.read_disk_bytes(mut file, path, expected.offset, 16 + expected.wire)
+        if let Some(mut acc) = timing {
+            acc
+                .read_ns = int.saturating_add(
+                acc.read_ns,
+                int.saturating_sub(host.mono_ns(acc.clock), read_t0),
+            )
+            acc.bytes_wire = int.saturating_add(acc.bytes_wire, 16 + expected.wire)
+            acc.bytes_logical = int.saturating_add(acc.bytes_logical, expected.logical)
+        }
+        let close_t0 = pager_now(timing)
         let closed = manifest.disk_io(host.close(take file))
+        if let Some(mut acc) = timing {
+            acc
+                .close_ns = int.saturating_add(
+                acc.close_ns,
+                int.saturating_sub(host.mono_ns(acc.clock), close_t0),
+            )
+        }
         match take res {
             Ok(take raw) => {
                 closed?
@@ -658,9 +961,25 @@ fn dir_tiered_pager_local_bytes_scoped(
     } else {
         let idx = option.unwrap(found_idx)
         match fds[idx].1 {
-            Ok(
-                mut file,
-            ) => manifest.read_disk_bytes(mut file, path, expected.offset, 16 + expected.wire),
+            Ok(mut file) => {
+                let read_t0 = pager_now(timing)
+                let res = manifest.read_disk_bytes(
+                    mut file,
+                    path,
+                    expected.offset,
+                    16 + expected.wire,
+                )
+                if let Some(mut acc) = timing {
+                    acc
+                        .read_ns = int.saturating_add(
+                        acc.read_ns,
+                        int.saturating_sub(host.mono_ns(acc.clock), read_t0),
+                    )
+                    acc.bytes_wire = int.saturating_add(acc.bytes_wire, 16 + expected.wire)
+                    acc.bytes_logical = int.saturating_add(acc.bytes_logical, expected.logical)
+                }
+                take res
+            },
             Error(
                 NotFound,
             ) => Error(format.disk_fault(path, expected.offset, Dangling(expected.stamp))),

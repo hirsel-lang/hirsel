@@ -22,9 +22,95 @@ pub type WaitCounts: cross {
     lost: u64,
 }
 
+pub type PagerOpTrace: cross {
+    service_seq: u64,
+    key_tag: u64,
+    enqueue_ns: u64,
+    start_ns: u64,
+    complete_ns: u64,
+    receive_ns: u64,
+    frames_requested: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    evictions: u64,
+    bytes_wire: u64,
+    bytes_logical: u64,
+    compressed_frames: u64,
+    plain_frames: u64,
+    path_ns: u64,
+    lookup_ns: u64,
+    open_ns: u64,
+    read_ns: u64,
+    close_ns: u64,
+    verify_probe_ns: u64,
+    verify_decode_ns: u64,
+    compressed_verify_decode_ns: u64,
+    plain_verify_decode_ns: u64,
+    admit_ns: u64,
+}
+
+pkg type PagerServiceTrace: send + cross {
+    service_seq: u64,
+    start_ns: u64,
+    complete_ns: u64,
+    frames_requested: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    evictions: u64,
+    bytes_wire: u64,
+    bytes_logical: u64,
+    compressed_frames: u64,
+    plain_frames: u64,
+    path_ns: u64,
+    lookup_ns: u64,
+    open_ns: u64,
+    read_ns: u64,
+    close_ns: u64,
+    verify_probe_ns: u64,
+    verify_decode_ns: u64,
+    compressed_verify_decode_ns: u64,
+    plain_verify_decode_ns: u64,
+    admit_ns: u64,
+}
+
+pub type CutPhaseKind: key + shareable + cross =
+    CutPin
+    | CutPlan
+    | CutBgEmit
+    | CutBgJoin
+    | CutInlineEmit
+    | CutIndex
+    | CutRetire
+    | CutPackSync
+    | CutPublishPrep
+    | CutManifestSync
+    | CutInstall
+    | CutReclaim
+
+pub type CutPhaseTrace: cross {
+    generation: u64,
+    phase: CutPhaseKind,
+    start_ns: u64,
+    end_ns: u64,
+    steps: u64,
+    bytes_written: u64,
+}
+
 pub opaque type WaitOutput: cross {
     events: core.Client[WaitEvent],
     counts: core.Client[WaitCounts],
+    pager_events: Option[core.Client[PagerOpTrace]],
+    cut_events: Option[core.Client[CutPhaseTrace]],
+    cut_counts: Option[core.Client[WaitCounts]],
+}
+
+pub type WaitDetailCapture {
+    output: WaitOutput,
+    wait_events: Inbox[WaitEvent],
+    wait_counts: Inbox[WaitCounts],
+    pager_events: Inbox[PagerOpTrace],
+    cut_events: Inbox[CutPhaseTrace],
+    cut_counts: Inbox[WaitCounts],
 }
 
 /// The two reserved count slots are independent of the lossy event inbox.
@@ -34,7 +120,88 @@ pub fn capture_wait(
 ) -> Result[(WaitOutput, Inbox[WaitEvent], Inbox[WaitCounts]), Capacity] {
     let (to, events): (core.Client[WaitEvent], Inbox[WaitEvent]) = conn.new(cap, bytes 0)?
     let (totals, counts): (core.Client[WaitCounts], Inbox[WaitCounts]) = conn.new(2, bytes 0)?
-    Ok((WaitOutput(events: take to, counts: take totals), take events, take counts))
+    Ok((
+        WaitOutput(
+            events: take to,
+            counts: take totals,
+            pager_events: None,
+            cut_events: None,
+            cut_counts: None,
+        ),
+        take events,
+        take counts,
+    ))
+}
+
+/// Bounded local capture of durable-wait events plus opt-in internal pager
+/// service timings and separated checkpoint/cut phase timings. Zero overhead
+/// when callers use `open` or plain `capture_wait`.
+pub fn capture_wait_detail(
+    wait_cap: u64,
+    pager_cap: u64,
+    cut_cap: u64,
+) -> Result[WaitDetailCapture, Capacity] {
+    let (to, events): (core.Client[WaitEvent], Inbox[WaitEvent]) = conn.new(wait_cap, bytes 0)?
+    let (totals, counts): (core.Client[WaitCounts], Inbox[WaitCounts]) = conn.new(2, bytes 0)?
+    let (
+        p_to,
+        p_events,
+    ): (core.Client[PagerOpTrace], Inbox[PagerOpTrace]) = conn.new(pager_cap, bytes 0)?
+    let (
+        c_to,
+        c_events,
+    ): (core.Client[CutPhaseTrace], Inbox[CutPhaseTrace]) = conn.new(cut_cap, bytes 0)?
+    let (c_totals, c_counts): (core.Client[WaitCounts], Inbox[WaitCounts]) = conn.new(2, bytes 0)?
+    Ok(WaitDetailCapture(
+        output: WaitOutput(
+            events: take to,
+            counts: take totals,
+            pager_events: Some(take p_to),
+            cut_events: Some(take c_to),
+            cut_counts: Some(take c_totals),
+        ),
+        wait_events: take events,
+        wait_counts: take counts,
+        pager_events: take p_events,
+        cut_events: take c_events,
+        cut_counts: take c_counts,
+    ))
+}
+
+pkg type PagerTraceClient: send {
+    clock: Clock,
+    events: core.Client[PagerOpTrace],
+}
+
+pkg fn split_pager_trace(
+    take output: WaitOutput,
+) -> (Option[core.Client[PagerOpTrace]], WaitOutput) {
+    let WaitOutput(
+        events: take events,
+        counts: take counts,
+        pager_events: take pager_events,
+        cut_events: take cut_events,
+        cut_counts: take cut_counts,
+    ) = take output
+    (
+        take pager_events,
+        WaitOutput(
+            events: take events,
+            counts: take counts,
+            pager_events: None,
+            cut_events: take cut_events,
+            cut_counts: take cut_counts,
+        ),
+    )
+}
+
+pkg fn share_pager_trace_client(c: PagerTraceClient) -> PagerTraceClient noalloc {
+    PagerTraceClient(clock: c.clock, events: conn.client(c.events))
+}
+
+pkg fn record_pager_op(c: PagerTraceClient, event: PagerOpTrace) {
+    // try_send-drop-ok: bounded lossy telemetry inbox; service_seq shows each gap.
+    let _ = conn.try_send(c.events, event)
 }
 
 pkg type WaitWriter: cross {
@@ -45,13 +212,20 @@ pkg type WaitWriter: cross {
 pkg type HeadWaitWriter {
     output: WaitOutput,
     totals: core.Cell[WaitCounts],
+    cut_totals: core.Cell[WaitCounts],
 }
 
 pkg fn wait_writers(take output: WaitOutput) -> (HeadWaitWriter, WaitWriter) {
-    let other = WaitOutput(events: conn.client(output.events), counts: conn.client(output.counts))
+    let other = WaitOutput(
+        events: conn.client(output.events),
+        counts: conn.client(output.counts),
+        pager_events: None,
+        cut_events: None,
+        cut_counts: None,
+    )
     let zero = WaitCounts(offered: 0, lost: 0)
     (
-        HeadWaitWriter(output: take output, totals: cell.new(zero)),
+        HeadWaitWriter(output: take output, totals: cell.new(zero), cut_totals: cell.new(zero)),
         WaitWriter(output: take other, totals: zero),
     )
 }
@@ -59,6 +233,17 @@ pkg fn wait_writers(take output: WaitOutput) -> (HeadWaitWriter, WaitWriter) {
 pkg fn finish_wait_capture(output: WaitOutput, totals: WaitCounts) {
     // try_send-drop-ok: each of the two producers has one reserved count slot.
     let _ = conn.try_send(output.counts, totals)
+}
+
+pkg fn finish_cut_capture(output: WaitOutput, totals: WaitCounts) {
+    if let Some(counts) = view output.cut_counts {
+        // try_send-drop-ok: reserved count slot for cut producer.
+        let _ = conn.try_send(counts, totals)
+    }
+}
+
+pkg fn cut_trace_active_output(output: WaitOutput) -> bool noalloc {
+    option.is_some(output.cut_events)
 }
 
 pkg fn record_wait_event(output: WaitOutput, mut totals: WaitCounts, event: WaitEvent) {
@@ -72,4 +257,16 @@ pkg fn record_head_wait(writer: HeadWaitWriter, event: WaitEvent) {
     let mut totals = cell.get(writer.totals)
     record_wait_event(writer.output, mut totals, event)
     cell.set(writer.totals, totals)
+}
+
+pkg fn record_head_cut(writer: HeadWaitWriter, event: CutPhaseTrace) {
+    let Some(events) = view writer.output.cut_events else {
+        return
+    }
+    let mut totals = cell.get(writer.cut_totals)
+    totals.offered = int.saturating_add(totals.offered, 1u64)
+    if let Error(_) = conn.try_send(events, event) {
+        totals.lost = int.saturating_add(totals.lost, 1u64)
+    }
+    cell.set(writer.cut_totals, totals)
 }
