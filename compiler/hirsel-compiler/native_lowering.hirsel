@@ -1130,8 +1130,162 @@ fn validate_held(
     Some(new_slot)
 }
 
-// Validate every fact in `outside` against `saved`, returning `Some((remapped_outside, remapped))`
-// when all facts match. Also fills `embedded` with any `EMBEDDED` new function indices.
+fn const_label(
+    saved: SavedFacts,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    mut lidx: check.LoweringIndex,
+    old_slot: u64,
+) -> String {
+    if old_slot < list.len(saved.const_ids) && old_slot < list.len(saved.const_raws) {
+        if let Some(
+            k,
+        ) = resolve_const_slot(
+            m,
+            mut lidx,
+            mut cache,
+            saved.const_raws[old_slot],
+            saved.const_ids[old_slot],
+        ) && k < list.len(m.constants) {
+            let d = m.constants[k]
+            let unit = view m.units[int.widen(d.unit)].name
+            let name = check.token_text(m, d.name)
+            if string.is_empty(unit) {
+                return ir.cat2("constant:", name)
+            }
+            return ir.cat4("constant:", unit, ".", name)
+        }
+    }
+    ir.cat2("constant#", ir.int_text(old_slot))
+}
+
+fn is_root_fn(c: check.Checked, id: u32) -> bool {
+    if c.entry == Some(id) {
+        return true
+    }
+    for (row, _) in c.test_dispatch {
+        if row == id {
+            return true
+        }
+    }
+    false
+}
+
+fn store_miss_reason(s: Session) -> ReuseReason {
+    match view s.store_reason {
+        Some(why) => ir.dup(why),
+        None => NoSavedState,
+    }
+}
+
+fn classify_miss(
+    s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+    mut p: lower.Program,
+    base: Option[Digest],
+    mut lidx: check.LoweringIndex,
+    mut marks: check.TypeMarks,
+) -> ReuseReason {
+    let Some(current_base) = base else {
+        return store_miss_reason(s)
+    }
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    if i >= n {
+        if option.is_none(view batch.next.prior)
+            || map.is_empty(s.inputs.proofs) && list.is_empty(s.inputs.fn_proofs) {
+            return store_miss_reason(s)
+        }
+        let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
+            return New
+        }
+        let Some(saved) = map.get(s.inputs.proofs, lk) else {
+            return New
+        }
+        let Some(body) = helper_body_key(m, c, p, mut lidx, i) else {
+            return OwnInputChanged
+        }
+        if saved.base != current_base {
+            return ReadChanged("build_base")
+        }
+        if saved.own_key != body {
+            return OwnInputChanged
+        }
+        return PageMissing(digest_prefix(saved.fingerprint))
+    }
+    if !cache.has_saved || option.is_none(view batch.next.prior) {
+        return store_miss_reason(s)
+    }
+    let Some(old_i) = old_fn_slot(cache, i) else {
+        return if is_root_fn(c, id) {
+            NewRoot
+        } else {
+            New
+        }
+    }
+    let Some(saved) = view s.inputs.fn_proofs[old_i] else {
+        return if is_root_fn(c, id) {
+            NewRoot
+        } else {
+            New
+        }
+    }
+    if saved.base != current_base {
+        return match view s.store_reason {
+            Some(CompilerChanged) => CompilerChanged,
+            _ => ReadChanged("build_base"),
+        }
+    }
+    if !cache.type_decls_ok {
+        return ReadChanged("type_decls")
+    }
+    if saved.indexed && saved.own_raw != id {
+        return ReadChanged("function_index")
+    }
+    if saved.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 {
+        return ReadChanged("uncacheable")
+    }
+    if !check_own_key(m, c, p, mut lidx, i, saved.own_mode, saved.own_key) {
+        return OwnInputChanged
+    }
+    if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+        if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
+            return ReadChanged("statics_pool")
+        }
+    }
+    let mut embedded: List[u64] = ir.empty_list()
+    if let Error(
+        take why,
+    ) = validate_outside(
+        s.inputs.facts,
+        lower.planned_calls(s.inputs.probes),
+        lower.planned_calls(batch.next.probes),
+        mut cache,
+        mut batch.next.facts,
+        m,
+        c,
+        mut p,
+        mut lidx,
+        saved.outside,
+        [],
+        mut embedded,
+    ) {
+        return take why
+    }
+    if let Some(expected_site) = view saved.site {
+        if !site_matches(cache, m, c, i, string.as_bytes(expected_site), embedded, mut marks) {
+            return ReadChanged("source_sites")
+        }
+    }
+    PageMissing(digest_prefix(saved.fingerprint))
+}
+
+// Validate every fact in `outside` against `saved`, returning `Ok((remapped_outside, remapped))`
+// when all facts match, or `Error(ReuseReason)` naming the first changed fact.
 fn validate_outside(
     saved: SavedFacts,
     prev_bodies: check.BodyRows,
@@ -1145,7 +1299,7 @@ fn validate_outside(
     outside: List[u64],
     packed: Bytes,
     mut embedded: List[u64],
-) -> Option[(List[u64], bool)] {
+) -> Result[(List[u64], bool), ReuseReason] {
     let len = if list.is_empty(packed) {
         list.len(outside)
     } else {
@@ -1162,13 +1316,30 @@ fn validate_outside(
         let kind: u8 = ir.narrow(entry >> 32)
         let old_id = entry & 0xFFFF_FFFFu64
         let new_id = if kind == lower.CONSTANT_VALUE {
-            validate_const(saved, mut cache, mut next_facts, m, c, mut lidx, old_id)?
+            match validate_const(saved, mut cache, mut next_facts, m, c, mut lidx, old_id) {
+                Some(slot) => slot,
+                None => return Error(ReadChanged(const_label(
+                    saved,
+                    mut cache,
+                    m,
+                    mut lidx,
+                    old_id,
+                ))),
+            }
         } else if kind == lower.TARGETS {
-            validate_target(saved, mut cache, mut next_facts, m, c, p, mut lidx, old_id)?
+            match validate_target(saved, mut cache, mut next_facts, m, c, p, mut lidx, old_id) {
+                Some(slot) => slot,
+                None => return Error(ReadChanged("targets")),
+            }
         } else if kind == lower.HELD_PAYLOADS {
-            validate_held(saved, mut cache, mut next_facts, m, c, p, mut lidx, old_id)?
+            match validate_held(saved, mut cache, mut next_facts, m, c, p, mut lidx, old_id) {
+                Some(slot) => slot,
+                None => return Error(ReadChanged("held_payloads")),
+            }
         } else {
-            let new_f = new_fn_slot(cache, old_id)?
+            let Some(new_f) = new_fn_slot(cache, old_id) else {
+                return Error(ReadChanged("removed_function"))
+            }
             let ok = if kind == lower.SIGNATURE {
                 validate_sig(saved, mut cache, mut next_facts, m, c, mut lidx, old_id, new_f)
             } else if kind == lower.EMBEDDED {
@@ -1200,13 +1371,32 @@ fn validate_outside(
                 false
             }
             if !ok {
-                return None
+                let target_name = fn_label(m, c, new_f)
+                if kind == lower.RECURSION {
+                    return Error(GroupChanged(target_name))
+                }
+                let prefix = if kind == lower.SIGNATURE {
+                    "signature:"
+                } else if kind == lower.EMBEDDED {
+                    "inline:"
+                } else if kind == lower.CONVENTION {
+                    "convention:"
+                } else if kind == lower.RESULT_WORDS {
+                    "result_words:"
+                } else if kind == lower.LEAF {
+                    "leaf:"
+                } else if kind == lower.NAMED_VALUE {
+                    "named_value:"
+                } else {
+                    "fact:"
+                }
+                return Error(ReadChanged(ir.cat2(prefix, target_name)))
             }
             new_f
         }
         if new_id != old_id {
             if !list.is_empty(packed) {
-                return None
+                return Error(ReadChanged("outside_remap"))
             }
             if !remapped {
                 remapped = true
@@ -1220,7 +1410,7 @@ fn validate_outside(
             ir.push(mut out, entry)
         }
     }
-    Some((take out, remapped))
+    Ok((take out, remapped))
 }
 
 fn site_matches(
@@ -1280,14 +1470,27 @@ fn replay_member_discovery(
     base: Option[Digest],
     mut lidx: check.LoweringIndex,
     mut marks: check.TypeMarks,
-) -> Option[(member.Member, List[u32])] {
-    let current_base = base?
+) -> Result[(member.Member, List[u32]), ReuseReason] {
+    let Some(current_base) = base else {
+        return Error(store_miss_reason(s))
+    }
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
     if i >= n {
         return replay_helper_discovery(s, mut batch, m, c, id, mut p, current_base, mut lidx)
     }
-    let old_i = old_fn_slot(cache, i)?
+    if !cache.has_saved || option.is_none(view batch.next.prior) {
+        return Error(store_miss_reason(s))
+    }
+    let Some(old_i) = old_fn_slot(cache, i) else {
+        return Error(
+            if is_root_fn(c, id) {
+                NewRoot
+            } else {
+                New
+            },
+        )
+    }
     if cache.preserve_fact_slots && !s.inputs.carry {
         if let Some(raw) = proof_bytes(s.inputs.facts, old_i) {
             return replay_packed(
@@ -1306,23 +1509,37 @@ fn replay_member_discovery(
         }
     }
     let Some(saved) = view s.inputs.fn_proofs[old_i] else {
-        return None
+        return Error(
+            if is_root_fn(c, id) {
+                NewRoot
+            } else {
+                New
+            },
+        )
     }
-    if saved.base != current_base || !cache.type_decls_ok {
-        return None
+    if saved.base != current_base {
+        return Error(
+            match view s.store_reason {
+                Some(CompilerChanged) => CompilerChanged,
+                _ => ReadChanged("build_base"),
+            },
+        )
+    }
+    if !cache.type_decls_ok {
+        return Error(ReadChanged("type_decls"))
     }
     if saved.indexed && saved.own_raw != id {
-        return None
+        return Error(ReadChanged("function_index"))
     }
     if saved.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 {
-        return None
+        return Error(ReadChanged("uncacheable"))
     }
     if !check_own_key(m, c, p, mut lidx, i, saved.own_mode, saved.own_key) {
-        return None
+        return Error(OwnInputChanged)
     }
     if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
         if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
-            return None
+            return Error(ReadChanged("statics_pool"))
         }
     }
     let mut embedded: List[u64] = ir.empty_list()
@@ -1345,7 +1562,7 @@ fn replay_member_discovery(
     )?
     if let Some(expected_site) = view saved.site {
         if !site_matches(cache, m, c, i, string.as_bytes(expected_site), embedded, mut marks) {
-            return None
+            return Error(ReadChanged("source_sites"))
         }
     }
     let h_start = list.len(p.helpers)
@@ -1356,13 +1573,13 @@ fn replay_member_discovery(
             take resolved,
         ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.edges) else {
             forget_helpers(mut p, mut batch, h_start)
-            return None
+            return Error(ReadChanged("callee_refs"))
         }
         take resolved
     }
     if lower.bounds_current(p, edges, saved.queries) != premises.Match {
         forget_helpers(mut p, mut batch, h_start)
-        return None
+        return Error(ReadChanged("bounds"))
     }
     let callees = if cache.same_layout && saved.fn_only_callees {
         ir.dup(saved.raw_callees)
@@ -1371,13 +1588,13 @@ fn replay_member_discovery(
             take resolved,
         ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.callees) else {
             forget_helpers(mut p, mut batch, h_start)
-            return None
+            return Error(ReadChanged("callee_refs"))
         }
         take resolved
     }
     let Some(take item) = stored_member(mut batch, id, saved.fingerprint, callees) else {
         forget_helpers(mut p, mut batch, h_start)
-        return None
+        return Error(PageMissing(digest_prefix(saved.fingerprint)))
     }
     ir.map_insert(mut batch.next.slots, id, (saved.fingerprint, ir.dup(callees)))
     if cache.same_layout && !remapped && saved.own_raw == id {
@@ -1421,7 +1638,7 @@ fn replay_member_discovery(
         ))
     }
     mark_replayed(mut batch, m, n, p, id)
-    Some((take item, take edges))
+    Ok((take item, take edges))
 }
 
 fn mark_replayed(mut batch: Batch, m: source.syntax.Module, n: u64, p: lower.Program, id: u32) {
@@ -1430,6 +1647,7 @@ fn mark_replayed(mut batch: Batch, m: source.syntax.Module, n: u64, p: lower.Pro
     let last_row = list.len(batch.next.rows) - 1
     batch.next.rows[last_row].reused = true
     batch.next.rows[last_row].replayed = true
+    record_reused_sample(mut batch, m, n, p, id)
 }
 
 fn replay_helper_discovery(
@@ -1441,31 +1659,42 @@ fn replay_helper_discovery(
     mut p: lower.Program,
     current_base: Digest,
     mut lidx: check.LoweringIndex,
-) -> Option[(member.Member, List[u32])] {
+) -> Result[(member.Member, List[u32]), ReuseReason] {
+    if option.is_none(view batch.next.prior)
+        || map.is_empty(s.inputs.proofs) && list.is_empty(s.inputs.fn_proofs) {
+        return Error(store_miss_reason(s))
+    }
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
-    let lk = member_lowering_id(m, c, p, mut lidx, i)?
-    let Some(saved) = map.get(s.inputs.proofs, lk) else {
-        return None
+    let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
+        return Error(New)
     }
-    let body = helper_body_key(m, c, p, mut lidx, i)?
-    if saved.base != current_base || saved.own_key != body {
-        return None
+    let Some(saved) = map.get(s.inputs.proofs, lk) else {
+        return Error(New)
+    }
+    let Some(body) = helper_body_key(m, c, p, mut lidx, i) else {
+        return Error(OwnInputChanged)
+    }
+    if saved.base != current_base {
+        return Error(ReadChanged("build_base"))
+    }
+    if saved.own_key != body {
+        return Error(OwnInputChanged)
     }
     let h_start = list.len(p.helpers)
     let Some(take edges) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.edges) else {
         forget_helpers(mut p, mut batch, h_start)
-        return None
+        return Error(ReadChanged("callee_refs"))
     }
     let Some(
         take callees,
     ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.callees) else {
         forget_helpers(mut p, mut batch, h_start)
-        return None
+        return Error(ReadChanged("callee_refs"))
     }
     let Some(take item) = stored_member(mut batch, id, saved.fingerprint, callees) else {
         forget_helpers(mut p, mut batch, h_start)
-        return None
+        return Error(PageMissing(digest_prefix(saved.fingerprint)))
     }
     ir.map_insert(mut batch.next.slots, id, (saved.fingerprint, take callees))
     ir.map_insert(mut batch.next.proofs, lk, ir.dup(saved))
@@ -1474,7 +1703,7 @@ fn replay_helper_discovery(
     let last_row = list.len(batch.next.rows) - 1
     batch.next.rows[last_row].reused = true
     batch.next.rows[last_row].replayed = true
-    Some((take item, take edges))
+    Ok((take item, take edges))
 }
 
 fn helper_body_key(
@@ -1824,8 +2053,7 @@ fn fn_replay_checks_out(
     if cache.preserve_fact_slots && !s.inputs.carry {
         if let Some(raw) = proof_bytes(s.inputs.facts, old_i) {
             let mut embedded: List[u64] = []
-            return option
-                .is_some(packed_reads(
+            return match packed_reads(
                 s,
                 mut batch,
                 mut cache,
@@ -1836,7 +2064,10 @@ fn fn_replay_checks_out(
                 raw,
                 i,
                 mut embedded,
-            ))
+            ) {
+                Ok(_) => true,
+                Error(_) => false,
+            }
         }
     }
     let Some(saved) = view s.inputs.fn_proofs[old_i] else {
@@ -1851,8 +2082,8 @@ fn fn_replay_checks_out(
         }
     }
     let mut embedded: List[u64] = ir.empty_list()
-    option
-        .is_some(validate_outside(
+    result
+        .is_ok(validate_outside(
         s.inputs.facts,
         lower.planned_calls(s.inputs.probes),
         lower.planned_calls(batch.next.probes),
@@ -1967,7 +2198,7 @@ fn prepare_carried_fns(
                 continue
             }
             let mut embedded: List[u64] = ir.empty_list()
-            let Some(
+            let Ok(
                 (take remapped_outside, remapped),
             ) = validate_outside(
                 saved_facts,

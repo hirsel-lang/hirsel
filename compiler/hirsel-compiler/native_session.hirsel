@@ -5,6 +5,156 @@ pub type Definition: key =
     | EntryWrapper
     | EntryReport(u32)
 
+pub type ReuseReason: key =
+    OwnInputChanged
+    | ReadChanged(String)
+    | GroupChanged(String)
+    | NewRoot
+    | New
+    | PageMissing(String)
+    | PageDamaged(String)
+    | NoSavedState
+    | CompilerChanged
+
+pub type RecomputeSummary: key {
+    reason: ReuseReason,
+    count: u64,
+    first: String
+}
+
+pub fn reuse_reason_unexplained(r: ReuseReason) -> bool {
+    match r {
+        PageMissing(_) | PageDamaged(_) | CompilerChanged => true,
+        _ => false,
+    }
+}
+
+pub fn reuse_reason_kind(r: ReuseReason) -> String {
+    match r {
+        OwnInputChanged => "OwnInputChanged",
+        ReadChanged(_) => "ReadChanged",
+        GroupChanged(_) => "GroupChanged",
+        NewRoot => "NewRoot",
+        New => "New",
+        PageMissing(_) => "PageMissing",
+        PageDamaged(_) => "PageDamaged",
+        NoSavedState => "NoSavedState",
+        CompilerChanged => "CompilerChanged",
+    }
+}
+
+pub fn reuse_reason_detail(r: ReuseReason) -> Option[String] {
+    match r {
+        ReadChanged(fact) => Some(ir.dup(fact)),
+        GroupChanged(item) => Some(ir.dup(item)),
+        PageMissing(page) => Some(ir.dup(page)),
+        PageDamaged(page) => Some(ir.dup(page)),
+        _ => None,
+    }
+}
+
+pub fn reuse_reason_text(r: ReuseReason) -> String {
+    match r {
+        OwnInputChanged => "own input changed",
+        ReadChanged(fact) => ir.cat2("read changed: ", fact),
+        GroupChanged(item) => ir.cat2("group changed: ", item),
+        NewRoot => "new root",
+        New => "new item",
+        PageMissing(page) => ir.cat3("saved page ", page, " missing"),
+        PageDamaged(page) => ir.cat3("saved page ", page, " damaged"),
+        NoSavedState => "no saved state",
+        CompilerChanged => "compiler changed",
+    }
+}
+
+fn definition_label(d: Definition) -> String {
+    match d {
+        Named(unit, name) => if string.is_empty(unit) {
+            ir.dup(name)
+        } else {
+            ir.cat3(unit, ".", name)
+        },
+        Lifted(k) => ir.cat2("lifted#", ir.int_text(k)),
+        Helper(action, ty) => {
+            let a: u64 = int.widen(action)
+            let t: u64 = int.widen(ty)
+            ir.cat4("helper#", ir.int_text(a), ":", ir.int_text(t))
+        },
+        EntryWrapper => "entry_wrapper",
+        EntryReport(ty) => {
+            let t: u64 = int.widen(ty)
+            ir.cat2("entry_report:", ir.int_text(t))
+        },
+    }
+}
+
+fn fn_label(m: source.syntax.Module, c: check.Checked, f: u64) -> String {
+    if f < list.len(m.functions) {
+        let func = m.functions[f]
+        let unit = view m.units[int.widen(func.unit)].name
+        let name = check.token_text(m, func.name)
+        if string.is_empty(unit) {
+            return name
+        }
+        return ir.cat3(unit, ".", name)
+    }
+    if f < list.len(c.signatures) {
+        return ir.cat2("lifted#", ir.int_text(f - list.len(m.functions)))
+    }
+    ir.cat2("fn#", ir.int_text(f))
+}
+
+fn digest_prefix(d: Digest) -> String {
+    let digits = "0123456789abcdef"
+    let w = d[0]
+    let mut out = ""
+    for shift in [28u32, 24u32, 20u32, 16u32, 12u32, 8u32, 4u32, 0u32] {
+        let nib: u64 = int.widen((w >> shift) & 15u32)
+        ir.put_text(mut out, ir.slice_text(digits, nib, nib + 1))
+    }
+    out
+}
+
+fn record_recomputed(
+    mut batch: Batch,
+    m: source.syntax.Module,
+    n: u64,
+    p: lower.Program,
+    id: u32,
+    reason: ReuseReason,
+) {
+    let label = definition_label(definition(m, n, p, int.widen(id)))
+    if list.len(batch.next.recomputed) < 64 {
+        ir.push(mut batch.next.recomputed, (ir.dup(label), ir.dup(reason)))
+    }
+    for k in 0u64 .. list.len(batch.next.reasons) {
+        if batch.next.reasons[k].reason == reason {
+            batch.next.reasons[k].count += 1
+            return
+        }
+    }
+    ir.push(
+        mut batch.next.reasons,
+        RecomputeSummary(reason: ir.dup(reason), count: 1, first: take label),
+    )
+}
+
+fn record_reused_sample(
+    mut batch: Batch,
+    m: source.syntax.Module,
+    n: u64,
+    p: lower.Program,
+    id: u32,
+) {
+    if list.len(batch.next.reused_sample) >= 16 {
+        return
+    }
+    let d = definition(m, n, p, int.widen(id))
+    if let Named(unit: _, name: _) = view d {
+        ir.push(mut batch.next.reused_sample, definition_label(d))
+    }
+}
+
 type Digest = Inline[u32, 8]
 
 type LoweringKey: key + codec = FnKey(Digest) | HelperKey(action: u8, ty: Digest)
@@ -179,7 +329,10 @@ pub type Inputs {
     served: List[u32],
     // Those of them whose code an earlier link of this compiler checked.
     checked: List[u32],
-    reused: u64
+    reused: u64,
+    recomputed: List[(String, ReuseReason)],
+    reasons: List[RecomputeSummary],
+    reused_sample: List[String]
 }
 
 type Batch {
@@ -394,7 +547,30 @@ pub type Session {
     static_bytes: Option[u64],
     work: Work,
     marks: Marks,
-    spans: Spans
+    spans: Spans,
+    needed_bodies: List[bool],
+    store_reason: Option[ReuseReason]
+}
+
+pub fn take_needed_bodies(mut s: Session) -> List[bool] {
+    replace(mut s.needed_bodies, ir.empty_list())
+}
+
+pub fn set_store_reason(mut s: Session, reason: ReuseReason) {
+    s.store_reason = Some(ir.dup(reason))
+}
+
+pub fn has_lowering(l: Lowering) -> bool {
+    !list.is_empty(l.names)
+}
+
+pub fn reused_named(s: Session, name: String) -> bool {
+    for row in view s.inputs.rows {
+        if row.reused && definition_label(ir.dup(row.definition)) == name {
+            return true
+        }
+    }
+    false
 }
 
 pub fn checked_link(s: Session) -> Option[View[layout.Link]] in s {
@@ -450,6 +626,9 @@ fn inputs(object: bool) -> Inputs {
         served: ir.empty_list(),
         checked: ir.empty_list(),
         reused: 0,
+        recomputed: ir.empty_list(),
+        reasons: ir.empty_list(),
+        reused_sample: ir.empty_list(),
     )
 }
 
@@ -485,6 +664,8 @@ pub fn session() -> Session {
         work: Work(full: false, rewritten: 0, kept: 0),
         marks: unmarked(),
         spans: no_spans(),
+        needed_bodies: ir.empty_list(),
+        store_reason: None,
     )
 }
 

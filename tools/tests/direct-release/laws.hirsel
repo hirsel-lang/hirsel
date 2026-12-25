@@ -670,6 +670,7 @@ fn release_unproven_closures_leave_other_bodies_replayed(
     matches_clean(edit, clean)
     // At least each `list` and a helper for its record.
     assert(edit.lowering >= 80 && edit.reused > 0 && edit.bytes != base.bytes)
+    assert(edit.deferred_loads == 0 && list.is_empty(edit.lost_reuse))
     Ok(())
 }
 
@@ -1245,6 +1246,19 @@ fn number(reply: String, path: String) -> Result[u64, String] {
     }
 }
 
+fn text_at(reply: String, path: String) -> Result[String, String] {
+    region reg {
+        let value = std.json.parse(reg, reply) ?=> |_| "invalid JSON"
+        let Some(node) = std.json.pointer(value, path) else {
+            return Error("missing \(path)")
+        }
+        let Some(s) = std.json.as_text(node) else {
+            return Error("missing \(path)")
+        }
+        return Ok(clone(s))
+    }
+}
+
 // A check reply without its `invocation`, which describes the request and not the sources, and
 // whether that says the report was reused.
 fn report_of(reply: String) -> Result[(String, bool), String] {
@@ -1665,5 +1679,283 @@ fn release_test_plan_follows_sources_manifest_and_options(
     // The same sources with only the module's one example selected.
     assert(planned(x, [b"--doc"])? == 1)
     assert(planned(x, [])? == 3)
+    Ok(())
+}
+
+const SCALING_REUSE_MANIFEST: String =
+    "pkg_v1.Package(name: \"local/scaling_reuse\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\"), (\"leaf.hirsel\", \"leaf\"), (\"shared.hirsel\", \"shared\")], dependencies: [], program: Some(Program(module: Some(\"main\"), grants: Some([Stdout]))))\n"
+
+fn write_scaling_reuse(
+    d: Dir,
+    leaf_val: u64,
+    dep: String,
+    offset: u64,
+    b_val: u64,
+    call_assist: bool,
+) -> Result[(), String] waits {
+    let extra = if call_assist {
+        " + shared.assist(1)"
+    } else {
+        ""
+    }
+    let leaf = "pkg fn lone(n: u64) -> u64 { if n == 0 { \(leaf_val) + shared.\(dep)\(extra) } else { 1 + lone(n - 1) } }\n"
+    let shared = "pkg const OFFSET: u64 = \(offset)\npkg const A: u64 = 10\npkg const B: u64 = \(b_val)\npkg fn assist(n: u64) -> u64 {\n    let mut xs: List[String] = []\n    for k in 0u64 .. n { list.push(mut xs, \"word\") }\n    let ys = clone(xs)\n    list.len(ys)\n}\n"
+    let mut main = string.new()
+    for i in 0u64 .. 64 {
+        string.push(
+            mut main, "fn f\(i)(n: u64) -> u64 { if n == 0 { \(i) + shared.OFFSET } else { 2 + f\(i)(n - 1) } }\n",
+        )
+    }
+    for g in [0u64, 32u64] {
+        string.push(mut main, "fn group\(g)() -> u64 {\n    let mut sum = 0u64\n")
+        for i in g .. g + 32 {
+            string.push(mut main, "    sum += f\(i)(1)\n")
+        }
+        if g == 0 {
+            string.push(mut main, "    sum += shared.assist(1)\n")
+        }
+        string.push(mut main, "    sum\n}\n")
+    }
+    string.push(
+        mut main,
+        "pub fn main(out: Stdout) -> Result[(), Exit] waits {\n    let mut sum = leaf.lone(7)\n    sum += group0()\n    sum += group32()\n    stdout.write_line(out, \"\\(sum)\") ?=> |_| Exit(status: 74)\n    Ok(())\n}\n",
+    )
+    std.file.write(d, "leaf.hirsel", string.as_bytes(leaf)) ?=> |_| "cannot write leaf"
+    std.file.write(d, "shared.hirsel", string.as_bytes(shared)) ?=> |_| "cannot write shared"
+    std.file.write(d, "main.hirsel", string.as_bytes(main)) ?=> |_| "cannot write main"
+    Ok(())
+}
+
+fn scaling_oracle(leaf_val: u64, dep_val: u64, offset: u64, call_assist: bool) -> String {
+    let extra = if call_assist {
+        1u64
+    } else {
+        0u64
+    }
+    let total = 2144u64 + 64u64 * offset + 1u64 + 7u64 + leaf_val + dep_val + extra
+    "\(total)\n"
+}
+
+fn scaling_build(
+    x: Exec,
+    plain: Dir,
+    profile: String,
+    store: String,
+    release: bool,
+    step: String,
+) -> Result[Image, String] waits {
+    build_member(
+        x,
+        plain,
+        "plain",
+        profile,
+        0,
+        step,
+        "image",
+        mode_arguments("scaling_reuse", store, "image", release, []),
+    )
+}
+
+@test
+fn release_and_dev_incremental_reuse_holds_across_edit_shapes(
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let plain = host.open_dir(root, "plain") ?=> |_| "missing plain directory"
+    match std.dir.remove_all(plain, "scaling_reuse") {
+        Ok(_) | Error(NotFound) => {},
+        Error(_) => return Error("cannot clear scaling_reuse"),
+    }
+    std.dir.create_dir_all(plain, "scaling_reuse") ?=> |_| "cannot create scaling_reuse"
+    let d = host.open_dir(plain, "scaling_reuse") ?=> |_| "cannot open scaling_reuse"
+    std.file.write(d, "hirsel.hdata", string.as_bytes(SCALING_REUSE_MANIFEST))
+        ?=> |_| "cannot write manifest"
+    write_scaling_reuse(d, 21, "A", 10, 10, false)?
+    let _ = invoke(x, "hirsel", "plain", [b"lock", b"scaling_reuse"], 0)?
+    for release in [false, true] {
+        let mode = if release {
+            "rel"
+        } else {
+            "dev"
+        }
+        let store = "warm-\(mode)"
+        write_scaling_reuse(d, 21, "A", 10, 10, false)?
+        let seed = scaling_build(x, plain, "hirsel", clone(store), release, "sr-\(mode)-seed")?
+        assert(seed.stdout == scaling_oracle(21, 10, 10, false))
+        assert(seed.deferred_loads == 0 && list.is_empty(seed.lost_reuse))
+        assert(list.len(seed.reasons) == 1 && seed.reasons[0].0 == "NoSavedState")
+        let noop = scaling_build(x, plain, "hirsel", clone(store), release, "sr-\(mode)-noop")?
+        warm_hit(noop, seed)
+        assert(noop.relinked == 0 && noop.stdout == seed.stdout)
+        write_scaling_reuse(d, 22, "A", 10, 10, false)?
+        let body = scaling_build(x, plain, "hirsel", clone(store), release, "sr-\(mode)-body")?
+        let body_clean = scaling_build(
+            x,
+            plain,
+            "clean", "fresh-body-\(mode)",
+            release, "sr-\(mode)-body-clean",
+        )?
+        matches_clean(body, body_clean)
+        assert(body.stdout == scaling_oracle(22, 10, 10, false) && body.stdout == body_clean.stdout)
+        assert(body.rechecked == 1 && body.compiled == 1)
+        assert(body.reused + 1 == body_clean.compiled && body.lowering >= 64)
+        assert(body.deferred_loads == 0 && list.is_empty(body.lost_reuse))
+        assert(
+            list.len(body.recomputed) == 1
+                && body.recomputed[0].0 == "leaf.hirsel.lone"
+                && body.recomputed[0].1 == "OwnInputChanged",
+        )
+        assert(
+            list.contains(body.reused_sample, "main.hirsel.group0")
+                && list.contains(body.reused_sample, "main.hirsel.f0"),
+        )
+        assert(body.relinked == 1)
+        if release {
+            assert(body.proofs_decoded < body.accepted)
+        }
+        write_scaling_reuse(d, 22, "A", 11, 10, false)?
+        let dep = scaling_build(x, plain, "hirsel", clone(store), release, "sr-\(mode)-dep")?
+        let dep_clean = scaling_build(
+            x,
+            plain,
+            "clean", "fresh-dep-\(mode)",
+            release, "sr-\(mode)-dep-clean",
+        )?
+        matches_clean(dep, dep_clean)
+        assert(dep.stdout == scaling_oracle(22, 10, 11, false) && dep.stdout == dep_clean.stdout)
+        assert(dep.rechecked >= 64 && dep.compiled >= 64 && dep.reused > 0 && dep.lowering > 0)
+        assert(dep.deferred_loads == 0 && list.is_empty(dep.lost_reuse))
+        assert(list.contains(dep.reused_sample, "main.hirsel.group0"))
+        write_scaling_reuse(d, 22, "B", 11, 10, false)?
+        let swap_dep = scaling_build(x, plain, "hirsel", clone(store), release, "sr-\(mode)-swap")?
+        let swap_clean = scaling_build(
+            x,
+            plain,
+            "clean", "fresh-swap-\(mode)",
+            release, "sr-\(mode)-swap-clean",
+        )?
+        matches_clean(swap_dep, swap_clean)
+        assert(swap_dep.stdout == dep.stdout && swap_dep.stdout == swap_clean.stdout)
+        assert(swap_dep.rechecked == 1 && swap_dep.compiled == 0)
+        assert(swap_dep.reused == swap_clean.compiled && swap_dep.lowering >= 64)
+        assert(swap_dep.deferred_loads == 0 && list.is_empty(swap_dep.lost_reuse))
+        assert(list.contains(swap_dep.reused_sample, "main.hirsel.group0"))
+        write_scaling_reuse(d, 22, "B", 11, 11, false)?
+        let edit_b = scaling_build(x, plain, "hirsel", clone(store), release, "sr-\(mode)-editb")?
+        let edit_b_clean = scaling_build(
+            x,
+            plain,
+            "clean", "fresh-editb-\(mode)",
+            release, "sr-\(mode)-editb-clean",
+        )?
+        matches_clean(edit_b, edit_b_clean)
+        assert(
+            edit_b.stdout == scaling_oracle(22, 11, 11, false)
+                && edit_b.stdout == edit_b_clean.stdout,
+        )
+        assert(edit_b.rechecked == 1 && edit_b.compiled == 1)
+        assert(edit_b.reused + 1 == edit_b_clean.compiled && edit_b.lowering >= 64)
+        assert(edit_b.deferred_loads == 0 && list.is_empty(edit_b.lost_reuse))
+        assert(list.contains(edit_b.reused_sample, "main.hirsel.group0"))
+        std.file.write(d, "leaf.hirsel", b"pkg fn lone(n: u64) -> u64 { true }\n")
+            ?=> |_| "cannot write invalid leaf"
+        let refused = invoke(
+            x,
+            "hirsel",
+            "plain",
+            mode_arguments("scaling_reuse", clone(store), "image", release, []),
+            1,
+        )?
+        assert(text_at(refused, "/diagnostics/0/rule")? == "LANG-11")
+        assert(number(refused, "/result/rechecked")? == 1)
+        write_scaling_reuse(d, 23, "B", 11, 11, false)?
+        let repair = scaling_build(x, plain, "hirsel", clone(store), release, "sr-\(mode)-repair")?
+        let repair_clean = scaling_build(
+            x,
+            plain,
+            "clean", "fresh-repair-\(mode)",
+            release, "sr-\(mode)-repair-clean",
+        )?
+        matches_clean(repair, repair_clean)
+        assert(
+            repair.stdout == scaling_oracle(23, 11, 11, false)
+                && repair.stdout == repair_clean.stdout,
+        )
+        assert(repair.rechecked == 1 && repair.compiled == 1)
+        assert(repair.reused + 1 == repair_clean.compiled && repair.lowering >= 64)
+        assert(repair.deferred_loads == 0 && list.is_empty(repair.lost_reuse))
+        assert(list.contains(repair.reused_sample, "main.hirsel.group0"))
+        if release {
+            write_scaling_reuse(d, 23, "B", 11, 11, true)?
+            let batch = scaling_build(x, plain, "hirsel", clone(store), true, "sr-rel-batch")?
+            let batch_clean = scaling_build(
+                x,
+                plain,
+                "clean",
+                "fresh-batch-rel",
+                true,
+                "sr-rel-batch-clean",
+            )?
+            matches_clean(batch, batch_clean)
+            assert(
+                batch.stdout == scaling_oracle(23, 11, 11, true)
+                    && batch.stdout == batch_clean.stdout,
+            )
+            assert(batch.deferred_loads == 1 && list.is_empty(batch.lost_reuse))
+            assert(batch.proofs_decoded < batch.accepted)
+            assert(
+                batch.compiled >= 1
+                    && batch.compiled <= 2
+                    && batch.reused >= 64
+                    && batch.lowering >= 64,
+            )
+            assert(list.contains(batch.reused_sample, "main.hirsel.group0"))
+            write_scaling_reuse(d, 24, "B", 11, 11, true)?
+            let with_report = invoke(
+                x,
+                "hirsel",
+                "plain",
+                [
+                    b"build",
+                    b"scaling_reuse",
+                    b"--release",
+                    b"--frozen",
+                    b"--report-phases",
+                    b"-o",
+                    b"image",
+                    b"--code-store",
+                    clone(string.as_bytes(store)),
+                ],
+                0,
+            )?
+            assert(string.contains(with_report, "count deferred_loads 0"))
+            assert(string.contains(with_report, "checked 1, reused 104 · compiled 1, reused 81"))
+            assert(string.contains(
+                with_report,
+                "reason own input changed 1 (first: leaf.hirsel.lone)",
+            ))
+            assert(!string.contains(with_report, "lost reuse:"))
+            write_scaling_reuse(d, 25, "B", 11, 11, true)?
+            let quiet = invoke(
+                x,
+                "hirsel",
+                "plain",
+                [
+                    b"build",
+                    b"scaling_reuse",
+                    b"--release",
+                    b"--frozen",
+                    b"-o",
+                    b"image",
+                    b"--code-store",
+                    clone(string.as_bytes(store)),
+                ],
+                0,
+            )?
+            assert(!string.contains(quiet, "count deferred_loads"))
+            assert(!string.contains(quiet, "reason "))
+            assert(!string.contains(quiet, "lost reuse:"))
+        }
+    }
     Ok(())
 }

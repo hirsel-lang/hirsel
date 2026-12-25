@@ -381,6 +381,8 @@ pkg fn worker_lower_program(p: lower.Program, shared: bool) -> lower.Program {
         named: ir.empty_list(),
         leaves: ir.empty_list(),
         single: worker_list(p.single, shared),
+        unread_embeds: worker_list(p.unread_embeds, shared),
+        needed_bodies: ir.empty_list(),
         function_ids: ir.dup(p.function_ids),
         table_ids: ir.dup(p.table_ids),
         read: worker_list(p.read, shared),
@@ -480,6 +482,7 @@ fn remap_wave_fn(f: u32, h_base: u64, remap: List[u32]) -> u32 {
 }
 
 fn compile_wave_fused(
+    s: Session,
     m: source.syntax.Module,
     c: check.Checked,
     mut p: lower.Program,
@@ -681,6 +684,7 @@ fn compile_wave_fused(
         if track_batch {
             batch.next.lowered += 1
             push_bare(mut batch, m, n, p, id)
+            record_recomputed(mut batch, m, n, p, id, store_miss_reason(s))
         }
         ir.push(mut members, take item)
     }
@@ -732,6 +736,7 @@ fn compile_waves(
             }
             if wave_end - next >= PAR_WAVE_MIN_JOBS
                 && compile_wave_fused(
+                    s,
                     m,
                     c,
                     mut p,
@@ -772,10 +777,13 @@ fn compile_waves(
                 }
             }
             let selected = map.contains(own, id)
+            let mut miss_reason: ReuseReason = if selected {
+                ReadChanged("assembly_request")
+            } else {
+                store_miss_reason(s)
+            }
             if !selected {
-                if let Some(
-                    (take hit, take edges),
-                ) = replay_member_discovery(
+                match replay_member_discovery(
                     s,
                     mut batch,
                     mut cache,
@@ -787,18 +795,29 @@ fn compile_waves(
                     mut lidx,
                     mut marks,
                 ) {
-                    while list.len(seen) < n + list.len(p.helpers) {
-                        ir.push(mut seen, false)
-                    }
-                    for f in edges {
-                        enqueue(mut seen, mut pending, f)?
-                    }
-                    ir.push(mut members, take hit)
-                    lap(mut at, mut batch.spans.discover)
-                    continue
+                    Ok((take hit, take edges)) => {
+                        while list.len(seen) < n + list.len(p.helpers) {
+                            ir.push(mut seen, false)
+                        }
+                        for f in edges {
+                            enqueue(mut seen, mut pending, f)?
+                        }
+                        ir.push(mut members, take hit)
+                        lap(mut at, mut batch.spans.discover)
+                        continue
+                    },
+                    Error(take why) => {
+                        miss_reason = take why
+                    },
                 }
             }
             lap(mut at, mut batch.spans.discover)
+            if check.any_unread(c) && i < nf {
+                collect_needed_for_lower(m, c, lower.planned_calls(batch.next.probes), mut p, i)
+                if lower.has_needed_bodies(p.needed_bodies) {
+                    return Error(check.LEFT_OUT)
+                }
+            }
             begin_work(m, c, i)
             worklog.pass("lower")
             let core = match lower.core(m, c, id, mut p) {
@@ -824,22 +843,34 @@ fn compile_waves(
             }
             lap(mut at, mut batch.spans.facts)
             let item = match take cached {
-                Some(take hit) => hit,
+                Some(take hit) => {
+                    if track_batch {
+                        let last_row = list.len(batch.next.rows) - 1
+                        batch.next.rows[last_row].reused = true
+                        record_reused_sample(mut batch, m, n, p, id)
+                    }
+                    hit
+                },
                 // Serial encoding grows each buffer geometrically. Keep only the
                 // used rows across the walk, as the worker wire already does.
-                None => ir.dup(
-                    compile_body_job(
-                        m,
-                        c,
-                        core.body,
-                        id,
-                        target,
-                        codegen(batch),
-                        launcher,
-                        mut batch.spans.passes,
-                        mut scratch,
-                    )?,
-                ),
+                None => {
+                    if track_batch {
+                        record_recomputed(mut batch, m, n, p, id, miss_reason)
+                    }
+                    ir.dup(
+                        compile_body_job(
+                            m,
+                            c,
+                            core.body,
+                            id,
+                            target,
+                            codegen(batch),
+                            launcher,
+                            mut batch.spans.passes,
+                            mut scratch,
+                        )?,
+                    )
+                },
             }
             worklog.end()
             lap(mut at, mut batch.spans.compile)
@@ -892,6 +923,9 @@ fn compile_waves(
         mut cache,
         track_batch,
     )?
+    if lower.has_needed_bodies(p.needed_bodies) {
+        return Error(check.LEFT_OUT)
+    }
     mark_lowered(mut batch.marks)
     let mut ordered = take slots
     compile_batch_parallel(
@@ -1703,6 +1737,30 @@ fn cold_members(
     take ready
 }
 
+fn collect_needed_for_lower(
+    m: source.syntax.Module,
+    c: check.Checked,
+    rows: check.BodyRows,
+    mut p: lower.Program,
+    i: u64,
+) {
+    let nf = list.len(m.functions)
+    if i >= nf {
+        return
+    }
+    if check.left_unread(m, c, i) {
+        lower.need_body(mut p.needed_bodies, nf, i)
+    }
+    if !list.is_empty(p.unread_embeds) && check.has_row(rows, i) {
+        let (take named, _) = check.named_calls(rows, i)
+        for callee in named {
+            if callee < nf && callee < list.len(p.unread_embeds) && p.unread_embeds[callee] {
+                lower.need_body(mut p.needed_bodies, nf, callee)
+            }
+        }
+    }
+}
+
 fn lower_slots(
     s: Session,
     base: Option[Digest],
@@ -1754,15 +1812,18 @@ fn lower_slots(
             }
         }
         let selected = map.contains(own, id)
+        let mut miss_reason: ReuseReason = if selected {
+            ReadChanged("assembly_request")
+        } else {
+            store_miss_reason(s)
+        }
         let mut prepared = if selected {
             None
         } else {
             take_cold(mut ready, id, n, mut p, batch.target)
         }
         if option.is_none(view prepared) && !selected {
-            if let Some(
-                (take hit, take edges),
-            ) = replay_member_discovery(
+            match replay_member_discovery(
                 s,
                 mut batch,
                 mut cache,
@@ -1774,15 +1835,20 @@ fn lower_slots(
                 mut lidx,
                 mut marks,
             ) {
-                while list.len(seen) < n + list.len(p.helpers) {
-                    ir.push(mut seen, false)
-                }
-                for f in edges {
-                    enqueue(mut seen, mut pending, f)?
-                }
-                ir.push(mut slots, ReadyMember(take hit))
-                lap(mut at, mut batch.spans.discover)
-                continue
+                Ok((take hit, take edges)) => {
+                    while list.len(seen) < n + list.len(p.helpers) {
+                        ir.push(mut seen, false)
+                    }
+                    for f in edges {
+                        enqueue(mut seen, mut pending, f)?
+                    }
+                    ir.push(mut slots, ReadyMember(take hit))
+                    lap(mut at, mut batch.spans.discover)
+                    continue
+                },
+                Error(take why) => {
+                    miss_reason = take why
+                },
             }
             lap(mut at, mut batch.spans.discover)
             if let Some(
@@ -1801,6 +1867,16 @@ fn lower_slots(
                     base,
                     own,
                 )
+                if check.any_unread(c) {
+                    let planned = lower.planned_calls(batch.next.probes)
+                    for u in unproven {
+                        collect_needed_for_lower(m, c, planned, mut p, int.widen(u))
+                    }
+                    if lower.has_needed_bodies(p.needed_bodies) {
+                        lower_err = Some(check.LEFT_OUT)
+                        break
+                    }
+                }
                 if list.len(unproven) >= PAR_WAVE_MIN_JOBS {
                     let p_start = list.len(p.helpers)
                     let mut reached = ir.dup(seen)
@@ -1853,6 +1929,7 @@ fn lower_slots(
                 ..,
             ),
         ) = take prepared {
+            let compiled_here = option.is_some(view opt_item)
             let resolved = match take opt_item {
                 Some(take item) => Some(take item),
                 None => stored_member(mut batch, id, digest, callees),
@@ -1867,6 +1944,25 @@ fn lower_slots(
                 if track_batch {
                     batch.next.lowered += 1
                     push_bare(mut batch, m, n, p, id)
+                    if compiled_here {
+                        let why = classify_miss(
+                            s,
+                            mut batch,
+                            mut cache,
+                            m,
+                            c,
+                            id,
+                            mut p,
+                            base,
+                            mut lidx,
+                            mut marks,
+                        )
+                        record_recomputed(mut batch, m, n, p, id, why)
+                    } else {
+                        let last_row = list.len(batch.next.rows) - 1
+                        batch.next.rows[last_row].reused = true
+                        record_reused_sample(mut batch, m, n, p, id)
+                    }
                 }
                 ir.map_insert(mut batch.next.slots, id, (digest, take callees))
                 save_member_discovery(
@@ -1889,6 +1985,13 @@ fn lower_slots(
                 lap(mut at, mut batch.spans.facts)
                 ir.push(mut slots, ReadyMember(take item))
                 continue
+            }
+        }
+        if check.any_unread(c) && i < list.len(m.functions) {
+            collect_needed_for_lower(m, c, lower.planned_calls(batch.next.probes), mut p, i)
+            if lower.has_needed_bodies(p.needed_bodies) {
+                lower_err = Some(check.LEFT_OUT)
+                break
             }
         }
         begin_work(m, c, i)
@@ -1945,8 +2048,16 @@ fn lower_slots(
         }
         lap(mut at, mut batch.spans.facts)
         if let Some(take item) = take cached {
+            if track_batch {
+                let last_row = list.len(batch.next.rows) - 1
+                batch.next.rows[last_row].reused = true
+                record_reused_sample(mut batch, m, n, p, id)
+            }
             ir.push(mut slots, ReadyMember(take item))
         } else {
+            if track_batch {
+                record_recomputed(mut batch, m, n, p, id, miss_reason)
+            }
             let lower.Core(body: take body, ..) = take core
             ir.push(mut slots, CompileMember(id, take body))
         }
