@@ -2669,3 +2669,121 @@ fn http_connection_request_simulated_partial_io(tasks: Tasks, seed_grant: Env) w
     assert(support.simulated(tasks, seed, route_body_limits_simulated))
     assert(support.simulated(tasks, seed, stream_allowance_message))
 }
+
+fn split_close_peer(
+    take listener: Listener,
+    c: Clock,
+    deadline: u64,
+    take head_parsed: Receiver[()],
+) -> bool waits {
+    let mut site = take listener
+    let until = At(c, deadline)
+    let (take sock, _) = result.unwrap(host.accept(mut site, until))
+    let (take r, take w) = net.split(take sock)
+    let mut input = take r
+    let mut output = take w
+    let mut req: Bytes = list.with_capacity(512)
+    let mut head = std.http1.head()
+    let mut got_body = false
+    while !got_body {
+        let room = list.capacity(req) - list.len(req)
+        if room == 0 {
+            return false
+        }
+        let n = match host.recv_bounded(mut input, mut req, room, until) {
+            Ok(0) => return false,
+            Ok(n) => n,
+            Error(_) => return false,
+        }
+        let _ = n
+        if std.http1.request(req, mut head) == Complete && list.len(req) >= head.end + 2 {
+            got_body = true
+        }
+    }
+    let reply_head = b"HTTP/1.1 201 Created\r\nContent-Length: 3\r\nConnection: close\r\n\r\n"
+    if let Error(_) = std.http.write_wire(mut output, reply_head, b"", c, deadline) {
+        return false
+    }
+    if let Error(_) = channel.receive_until(head_parsed, until) {
+        return false
+    }
+    // The client must not half-close its write half before reading the response body.
+    let quiet = match host.recv_ready(
+        mut input,
+        At(c, std.clock.deadline_after_ms(host.mono_ns(c), 20)),
+    ) {
+        Error(TimedOut) => true,
+        _ => false,
+    }
+    if !quiet {
+        return false
+    }
+    if let Error(_) = std.http.write_wire(mut output, b"\"1\"", b"", c, deadline) {
+        return false
+    }
+    let mut tail: Bytes = list.with_capacity(1)
+    match host.recv_bounded(mut input, mut tail, 1, until) {
+        Ok(0) => true,
+        _ => false,
+    }
+}
+
+fn http_client_close_keeps_write_half_during_download(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> bool waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 2000)
+    let (head_tx, head_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let peer = task.spawn(
+        tasks,
+        bytes 131072,
+        take listener,
+        c,
+        deadline,
+        take head_rx,
+        split_close_peer,
+    )
+    let mut fields: List[std.http_client.Header] = list.with_capacity(1)
+    list.push(mut fields, std.http_client.Header(name: "Connection", value: Public(b"close")))
+    let request = std.http_client.Request(
+        method: "POST",
+        target: "/old",
+        headers: take fields,
+        body: Fixed(2),
+    )
+    let mut client = result.unwrap(std.http_client.dial(n, addr, "a", c, request, deadline))
+    result.unwrap(std.http_client.write(mut client, b"{}"))
+    result.unwrap(std.http_client.finish_request(mut client, 4096))
+    let status = std.http_client.status(std.http_client.head(client))
+    let alive_before = std.http_client.keeps_alive(client)
+    result.unwrap(channel.send(head_tx, ()))
+    let mut body: Bytes = list.with_capacity(16)
+    loop {
+        let n_read = result.unwrap(std.http_client.read(mut client, mut body))
+        if n_read == 0 {
+            break
+        }
+    }
+    let alive_after = std.http_client.keeps_alive(client)
+    let reuse_after = std.http_client.reusable(client)
+    let peer_ok = result.unwrap(task.join(take peer))
+    std.http_client.close(take client)
+    peer_ok && status == 201 && !alive_before && !alive_after && !reuse_after && body == b"\"1\""
+}
+
+@test
+fn http_client_close_does_not_half_close_before_body(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    seed_grant: Env,
+) waits {
+    assert(http_client_close_keeps_write_half_during_download(n, c, tasks))
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        http_client_close_keeps_write_half_during_download,
+    ))
+}
