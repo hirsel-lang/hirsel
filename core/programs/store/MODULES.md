@@ -733,20 +733,12 @@ The four H outcomes:
 
 ### 6.4 Service trackers and directive validity (v3.1)
 
-`RegisterLane` (with `pending` and `stalled`), `HoldTracker` (`observed_rows`, `tickets`, `active_settles`, `stall_polls`, `next_settle_id`, `last_reg_ns`) and `StreamService` keep v2's field lists. `SlotPlace` keeps `{store, epoch, fenced, settled_from, answers}` (`store-stream-task.hirsel:30-42`). The slot attach also passes the recovered frame limits (`1b1fc30f`), and L8 carries that through. Four behaviour changes:
+`ServiceSlot.place` owns the attachment. Its `SlotPlace` holds the store, epoch, answer client and phase. Only `Serving` carries a poll deadline and an optional `ActiveSettle`. A leased Place acquires its settlement cursor and stalled tickets on admission. The link needs urgent service for a janitor or an active settle. Only `LinkOpen` remembers whether the pool has accepted that urgency.
 
-1. **Completion reports are bound to the place.** `ReportSettled`, `ReportFenced` and `ReportDetached` carry the place's `store` id as well as slot and epoch (`store-stream-slot.hirsel:42`). Their senders (`store-object-journal.hirsel:377-389,426-435`, `store-object-writer.hirsel:576-578`, `store-object-export.hirsel:83,89`, `object-writer-settle.hirsel`) pass the store id of the attachment they settle. A report changes nothing unless `slot < len(slots)` and `slots[slot].place == Some(p)` with `p.store` and `p.epoch` equal to the report's. A late report for store A cannot fence or clear store B at the same numbered epoch. The host stream split edits these senders in place; the files themselves move in L9 and L13 as §3.5 places them.
-2. **`ReportSettled` is validated, then takes one of two branches.** Validation needs, besides check 1: an `ActiveSettle` with `id == settle_id`, `active.slot == slot`, `active.store == p.store`, `active.epoch == p.epoch` and `!p.fenced`. A report that fails validation is stale and changes nothing: not the cursor, the record or any hold.
-   - **Negative** (`!was_applied`): remove the `ActiveSettle` only. No token is unheld, because the claimant's H may still win.
-   - **Applied:** remove the `ActiveSettle`, set `settled_from = max(settled_from, new_from_seq)`, and, if the register lane is live, `Unhold` exactly `active.tokens`: the fixed token set taken from the pre-settle register GET that issued this settle (`STORE-SPEC.md:4434-4435,4443`).
-3. **A settle record lives only while its directive can still arrive.** Invariant: an `ActiveSettle(id)` exists only while `SlotSettle(id)` has been delivered or is its slot's `unsent` answer. `stream_answer` becomes a service operation (`stream_answer(mut s, slot, take answer)`). `ActiveSettle(id)` is retired, without unholding its tokens, when:
-   - an unsent `SlotSettle(id)` is overwritten by a later answer (`store-stream-task.hirsel:326-336`);
-   - delivery of `SlotSettle(id)` hits `Closed`;
-   - the slot is reaped (`stream_reap_closed_slots`, `store-stream-poll.hirsel:244-254`, which clears `unsent` directly);
-   - the slot is reallocated to a new place (`stream_new_slot`, `store-stream-task.hirsel:249-286`).
-
-   After retirement the `(store, epoch)` is eligible again (`stream_has_active_settle`, `store-stream-poll.hirsel:351-363`). The next completed **register** GET issues a fresh settle with a new id and a token set taken from that GET (M1); a Place head GET carries no register token set (`store-stream-poll.hirsel:535-540`). A late report for the old id fails validation and is ignored. Flushing one slot on a later wake is not relied on to recover a discarded directive.
-4. **Wake order:** each wake starts by flushing acks. The single service alarm is armed at the earliest idle, stall-poll or rule-(a) deadline.
+1. **Reports identify an attachment.** The lane, slot number, store and epoch must match. A late report for store A cannot fence or clear store B at the same epoch. Only the transition from `Serving` to `Fenced` can answer `ReportFenced`, end the link and issue `ClearEpoch`. Detach can still release a fenced attachment.
+2. **Settlement completes once.** A matching `ReportSettled` takes the active settle and clears any pending `SlotSettle`. An older id leaves the newer directive intact. A negative result leaves the holds in place because the claimant's H may still win. An applied result advances an admitted Place's cursor to `max(settled_from, new_from_seq)`. If the register lane is live, it unholds exactly the tokens from the register GET that issued the settle.
+3. **Discarded directives release their settle.** Overwriting an unsent directive, losing its answer connection or detaching the Place retires the settle without unholding tokens. A later register GET can request a new settle with a fresh id and token set.
+4. **A fenced attachment still occupies its slot.** Removal sends `SlotLatched(Superseded)` to a serving Place and retains the attachment only while a final answer is pending. A service latch skips fenced and removed Places. Each wake flushes pending answers before processing new work. The service alarm uses the earliest idle, stall-poll or rule-(a) deadline.
 
 ---
 
