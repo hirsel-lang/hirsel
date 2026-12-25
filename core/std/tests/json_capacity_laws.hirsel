@@ -1098,9 +1098,66 @@ fn check_push_modes[T: codec](format: std.json.Format[T], value: T, want: String
 
     // Case 3: full static prefix (spare == 0)
     let mut full = string.from("pfx:")
+    assert(list.capacity(string.as_bytes(full)) == string.byte_len(full))
     result.unwrap(std.json.push_typed(mut full, format, value))
     assert(string.is_utf8(string.as_bytes(full)))
     assert(full == "\(prefix)\(want)")
+}
+
+fn sink_boundaries(n: Net, c: Clock, _tasks: Tasks) -> bool waits {
+    let format: std.json.Format[BoundarySingle] = result.unwrap(std.json.typed())
+    let (take listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let mut listening = take listener
+    for size in [191u64, 192u64, 193u64, 1023u64, 1024u64, 1025u64, 1537u64] {
+        let value = BoundarySingle(lead: repeated_ascii(b'x', size - 11))
+        let want = "{\"lead\":\"\(value.lead)\"}"
+        assert(string.byte_len(want) == size)
+        assert(result.unwrap(std.json.text(value)) == want)
+        check_push_modes(format, value, want)
+        check_zero_alloc_stream(format, value, want)
+
+        if size <= 192 {
+            assert(response_typed_fits(format, value, 192))
+        } else {
+            assert(!response_typed_fits(format, value, 192))
+        }
+        if size == 1537 {
+            assert(response_typed_fits(format, value, 1544))
+            assert(!response_typed_fits(format, value, 1543))
+        }
+        let reply = result.unwrap(std.http.response_typed(200, format, value))
+        let deadline = host.mono_ns(c) + 1000000000
+        let until = At(c, deadline)
+        let (take r, _) = net.split(result.unwrap(host.connect(n, addr, until)))
+        let (take socket, _) = result.unwrap(host.accept(mut listening, until))
+        let (_, take w) = net.split(take socket)
+        let mut reader = take r
+        let mut writer = take w
+        let mut head: Bytes = list.with_capacity(512)
+        result
+            .unwrap(std.http.write_stream_response(
+            mut writer,
+            mut head,
+            reply,
+            1,
+            false,
+            c,
+            deadline,
+            None,
+        ))
+        let _ = take writer
+        let mut wire: Bytes = list.with_capacity(4096)
+        while result.unwrap(host.recv_bounded(mut reader, mut wire, 4096, until)) != 0 {}
+        let mut parsed = std.http1.head()
+        assert(std.http1.response(wire, mut parsed) == Complete)
+        assert(list.slice(wire, parsed.end, list.len(wire)) == string.as_bytes(want))
+    }
+    true
+}
+
+@test
+fn typed_output_sinks_agree_at_both_buffer_boundaries(tasks: Tasks) waits {
+    network.simulated_whole(tasks, sink_boundaries)
 }
 
 @test
@@ -1125,9 +1182,37 @@ fn differential_utf8_and_single_pass_modes_match_stream() {
     check_push_modes(camel, value, clone(want_camel))
 }
 
+fn same_write_error(actual: std.json.TypedWriteError, expected: std.json.TypedWriteError) -> bool {
+    match (actual, expected) {
+        (NonFinite, NonFinite) | (DepthLimit, DepthLimit) => true,
+        _ => false,
+    }
+}
+
+fn check_rollback[T: codec](format: std.json.Format[T], value: T, error: std.json.TypedWriteError) {
+    for spare in [0u64, 1u64, 20u64, 512u64] {
+        let prefix = "keep-é-🌲:"
+        let mut out = string.with_capacity(string.byte_len(prefix) + spare)
+        string.push(mut out, prefix)
+        let cap = list.capacity(string.as_bytes(out))
+        let Error(actual) = std.json.push_typed(mut out, format, value) else {
+            fail("expected typed write error")
+        }
+        assert(
+            same_write_error(actual, error)
+                && out == prefix
+                && list.capacity(string.as_bytes(out)) == cap,
+        )
+    }
+    let mut empty = string.new()
+    let Error(actual) = std.json.push_typed(mut empty, format, value) else {
+        fail("expected fast write error")
+    }
+    assert(same_write_error(actual, error) && string.is_empty(empty))
+}
+
 @test
 fn partial_write_into_spare_rolls_back_on_nonfinite_depth_and_capacity() {
-    // 1. NonFinite rollback with generous spare capacity
     let fail_fmt: std.json.Format[
         FailingAfterPlain,
     ] = result.unwrap(std.json.interop(RejectUnknown))
@@ -1136,16 +1221,8 @@ fn partial_write_into_spare_rolls_back_on_nonfinite_depth_and_capacity() {
         second_plain: "written-before-nan",
         bad_real: 0.0 / 0.0,
     )
-    let mut spare_nan = string.with_capacity(256)
-    string.push(mut spare_nan, "prefix-é:")
-    let cap_nan = list.capacity(string.as_bytes(spare_nan))
-    let Error(NonFinite) = std.json.push_typed(mut spare_nan, fail_fmt, bad) else {
-        fail("expected NonFinite")
-    }
-    assert(spare_nan == "prefix-é:")
-    assert(list.capacity(string.as_bytes(spare_nan)) == cap_nan)
+    check_rollback(fail_fmt, bad, NonFinite)
 
-    // 2. DepthLimit rollback with generous spare capacity
     let depth_fmt: std.json.Format[RollbackDepth] = result.unwrap(std.json.typed())
     let mut nested: RollbackDepth = Leaf
     for _ in 0u64 .. 33u64 {
@@ -1153,57 +1230,42 @@ fn partial_write_into_spare_rolls_back_on_nonfinite_depth_and_capacity() {
         list.push(mut items, take nested)
         nested = Layer(take items)
     }
-    let mut spare_depth = string.with_capacity(512)
-    string.push(mut spare_depth, "depth-🌲:")
-    let cap_depth = list.capacity(string.as_bytes(spare_depth))
-    let Error(DepthLimit) = std.json.push_typed(mut spare_depth, depth_fmt, nested) else {
-        fail("expected DepthLimit")
-    }
-    assert(spare_depth == "depth-🌲:")
-    assert(list.capacity(string.as_bytes(spare_depth)) == cap_depth)
+    check_rollback(depth_fmt, nested, DepthLimit)
 
-    // 3. NonFinite rollback when partial writes also overflow spare before failing
-    let mut small_nan = string.with_capacity(24)
-    string.push(mut small_nan, "p:")
-    let cap_small = list.capacity(string.as_bytes(small_nan))
-    let Error(NonFinite) = std.json.push_typed(mut small_nan, fail_fmt, bad) else {
-        fail("expected NonFinite after spare overflow")
-    }
-    assert(small_nan == "p:")
-    assert(list.capacity(string.as_bytes(small_nan)) == cap_small)
-
-    // 4. Capacity refusal after partial write into insufficient spare
     let ok_rec = FailingAfterPlain(
         first_plain: 42,
         second_plain: "written-before-overflow",
         bad_real: 1.5,
     )
-    let refused = isolate(
-        fn() -> Result[(), Capacity] {
-            let prefix = string.from("keep-é:")
-            let room = 20u64
-            let need = string.byte_len(prefix) + room
-            let mut held: Bytes = list.with_capacity(need)
-            let pad = list.capacity(held) - need
-            list.fill(mut held, pad, b'-')
-            list.append(mut held, string.as_bytes(prefix))
-            let mut spare_cap = result.unwrap(string.from_utf8(take held))
-            bound bytes 0 {
-                let _ = std.json.push_typed(mut spare_cap, fail_fmt, ok_rec)
-            }
-        },
-    )
-    let Ok(Error(causes)) = take refused else {
-        fail("expected Capacity refusal")
-    }
-    let mut saw_capacity = false
-    for cause in causes {
-        let Capacity(_) = cause.kind else {
-            fail("unexpected failure kind")
+    let prefix = "keep-é:"
+    let added = string.byte_len(stream_typed(fail_fmt, ok_rec))
+    let needed = string.byte_len(prefix) + added
+    let charge = ((needed + 7) / 8) * 8
+    for spare in [0u64, 20u64] {
+        let cap = string.byte_len(prefix) + spare
+        assert(needed > 2 * cap)
+        let refused = isolate(
+            fn() -> Result[(), Capacity] {
+                let mut out = string.with_capacity(cap)
+                string.push(mut out, prefix)
+                bound bytes 0 {
+                    let _ = std.json.push_typed(mut out, fail_fmt, ok_rec)
+                }
+            },
+        )
+        let Ok(Error(causes)) = take refused else {
+            fail("expected Capacity refusal")
         }
-        saw_capacity = true
+        let mut saw_capacity = false
+        for cause in causes {
+            let Capacity(c) = cause.kind else {
+                fail("unexpected failure kind")
+            }
+            assert(c.requested == charge && c.available == 0)
+            saw_capacity = true
+        }
+        assert(saw_capacity)
     }
-    assert(saw_capacity)
 }
 
 @test

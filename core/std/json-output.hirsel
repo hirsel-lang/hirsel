@@ -33,7 +33,7 @@ pub fn encode_typed[T: codec](
 ) -> Result[u64, TypedWriteError] {
     let length = value_length(format.binary, format.plan.profile, format.naming, value)?
     start(length)
-    let mut s = writing(format.plan.profile, format.naming, WHOLE)
+    let mut s = writing(format.plan.profile, format.naming, Streaming(0))
     visit(
         value,
         mut s,
@@ -53,21 +53,18 @@ const GROWN_BYTES: u64 = 1024
 
 /// The JSON of one value, for a body that owns it. Above GROWN_BYTES it takes exactly its length.
 pkg fn typed_bytes[T: codec](format: Format[T], value: T) -> Result[Bytes, TypedWriteError] {
-    let mut s = writing(format.plan.profile, format.naming, GROWN_BYTES)
-    s.own = Some(string.with_capacity(SMALL_BYTES))
-    checked_visit(
-        format.binary,
-        value,
-        mut s,
-        TypedWriter(emit: scoped fn(_part: Output) {}, pass: CheckAndWrite),
-    )?
-    if !s.measuring {
-        if let Some(take raw) = replace(mut s.own, None) {
-            return Ok(string.into_bytes(take raw))
-        }
+    let mut s = writing(
+        format.plan.profile,
+        format.naming,
+        Buffered(string.with_capacity(SMALL_BYTES), GROWN_BYTES),
+    )
+    checked_visit(format.binary, value, mut s)?
+    let Writing(sink: take sink, ..) = take s
+    let length = match take sink {
+        Buffered(take raw, _) => return Ok(string.into_bytes(take raw)),
+        Measure(n, _) => n,
+        Streaming(_) => fail("expected buffered JSON"),
     }
-    let length = s.length
-    s.own = None
     let mut out = string.with_capacity(length)
     append_value(mut out, format.plan.profile, format.naming, value)
     Ok(string.into_bytes(take out))
@@ -95,37 +92,31 @@ fn push_value[T: codec](
         }
         return Ok(())
     }
-    let spare = int.saturating_sub(cap, entry_len)
-    if spare > 0 {
-        let mut s = writing(profile, naming, cap)
-        s.own = Some(replace(mut out, string.new()))
-        let res = checked_visit(
-            binary,
-            value,
-            mut s,
-            TypedWriter(emit: scoped fn(_part: Output) {}, pass: CheckAndWrite),
-        )
-        let mut held = option.unwrap(replace(mut s.own, None))
-        if let Error(e) = res {
-            string.truncate(mut held, entry_len)
-            out = take held
-            return Error(e)
-        }
-        if !s.measuring {
-            out = take held
-            return Ok(())
-        }
-        let added = s.length - entry_len
-        string.truncate(mut held, entry_len)
-        out = take held
-        string.reserve(mut out, added)
-        append_value(mut out, profile, naming, value)
-        return Ok(())
+    let held = replace(mut out, string.new())
+    let sink = if cap > entry_len {
+        Buffered(take held, cap)
+    } else {
+        Measure(entry_len, take held)
     }
-    let length = value_length(binary, profile, naming, value)?
-    if let None = int.checked_add(entry_len, length) {
-        return Error(LengthOverflow)
+    let mut s = writing(profile, naming, take sink)
+    let res = checked_visit(binary, value, mut s)
+    let Writing(sink: take finished, ..) = take s
+    let length = match take finished {
+        Buffered(take raw, _) => {
+            out = take raw
+            if result.is_err(res) {
+                string.truncate(mut out, entry_len)
+            }
+            return res
+        },
+        Measure(total, take raw) => {
+            out = take raw
+            total - entry_len
+        },
+        Streaming(_) => fail("expected buffered JSON"),
     }
+    string.truncate(mut out, entry_len)
+    res?
     string.reserve(mut out, length)
     append_value(mut out, profile, naming, value)
     Ok(())
@@ -147,22 +138,20 @@ fn value_length[T: codec](
     naming: Naming,
     value: T,
 ) -> Result[u64, TypedWriteError] {
-    let mut s = writing(profile, naming, 0)
-    checked_visit(
-        binary,
-        value,
-        mut s,
-        TypedWriter(emit: scoped fn(_part: Output) {}, pass: CheckAndWrite),
-    )?
-    Ok(s.length)
+    let mut s = writing(profile, naming, Measure(0, string.new()))
+    checked_visit(binary, value, mut s)?
+    let Measure(length, _) = s.sink else {
+        fail("expected measured JSON")
+    }
+    Ok(length)
 }
 
 fn checked_visit[T: codec](
     binary: codec.Codec[T],
     value: T,
     mut s: Writing,
-    w: TypedWriter,
 ) -> Result[(), TypedWriteError] {
+    let w = TypedWriter(emit: scoped fn(_part: Output) {}, pass: CheckAndWrite)
     if let Error(e) = visit(value, mut s, w) {
         codec.encoded_len(binary, value) ?=> |_| LengthOverflow
         return Error(e)
@@ -170,30 +159,41 @@ fn checked_visit[T: codec](
     Ok(())
 }
 
-const WHOLE: u64 = 18446744073709551615
+type OutputSink = Measure(u64, String) | Buffered(String, u64) | Streaming(u64)
 
 type Writing {
     external: bool,
     camel: bool,
-    measuring: bool,
-    limit: u64,
     comma: bool,
     depth: u64,
-    length: u64,
-    own: Option[String],
+    sink: OutputSink,
 }
 
-fn writing(profile: Profile, naming: Naming, limit: u64) -> Writing noalloc {
+fn writing(profile: Profile, naming: Naming, take sink: OutputSink) -> Writing noalloc {
     Writing(
         external: profile != Strict,
         camel: naming == CamelCase,
-        measuring: limit == 0,
-        limit,
         comma: false,
         depth: 0,
-        length: 0,
-        own: None,
+        sink: take sink,
     )
+}
+
+fn prepare_part(mut sink: OutputSink, n: u64) -> Result[(), TypedWriteError] noalloc {
+    let (total, take held) = match sink {
+        Measure(mut length, _) => return output_count(mut length, n),
+        Streaming(_) => return Ok(()),
+        Buffered(mut raw, limit) => {
+            let mut size = string.byte_len(raw)
+            if n <= limit - size {
+                return Ok(())
+            }
+            output_count(mut size, n)?
+            (size, replace(mut raw, string.new()))
+        },
+    }
+    sink = Measure(total, take held)
+    Ok(())
 }
 
 // SEM-10 resolves `visit` to the traversal of T: one of the functions below, or the one
@@ -213,12 +213,29 @@ fn visit_field[T: codec](
     visit_field(x, name, wire, renamed, mut s, w)
 }
 
-fn member_len(comma: bool, name_len: u64) -> u64 noalloc {
-    let mut n = name_len + 3
-    if comma {
-        n += 1
+fn put_parts(
+    mut s: Writing,
+    w: TypedWriter,
+    before: String,
+    name: String,
+    after: String,
+) -> Result[(), TypedWriteError] {
+    let n = string.byte_len(before) + string.byte_len(name) + string.byte_len(after)
+    prepare_part(mut s.sink, n)?
+    match s.sink {
+        Buffered(mut raw, _) => {
+            string.push(mut raw, before)
+            string.push(mut raw, name)
+            string.push(mut raw, after)
+        },
+        Streaming(mut length) => {
+            output_literal(w, mut length, before)?
+            output_literal(w, mut length, name)?
+            output_literal(w, mut length, after)?
+        },
+        Measure(_, _) => {},
     }
-    n
+    Ok(())
 }
 
 fn visit_field_value[T: codec](
@@ -229,63 +246,22 @@ fn visit_field_value[T: codec](
     mut s: Writing,
     w: TypedWriter,
 ) -> Result[(), TypedWriteError] {
-    if !(s.external && (renamed || s.camel)) {
-        if s.measuring {
-            output_count(mut s.length, member_len(s.comma, string.byte_len(name)))?
-        } else if option.is_some(s.own) {
-            put_member(mut s, name)?
-        } else {
-            put_member_parts(mut s, w, name, wire, renamed)?
+    if s.external && (renamed || s.camel) {
+        if s.comma {
+            put_ascii(mut s, w, ',')?
         }
+        put_name(mut s, w, name, wire, renamed)?
+        put_ascii(mut s, w, ':')?
     } else {
-        put_member_parts(mut s, w, name, wire, renamed)?
+        let before = if s.comma {
+            ",\""
+        } else {
+            "\""
+        }
+        put_parts(mut s, w, before, name, "\":")?
     }
     visit(x, mut s, w)?
     s.comma = true
-    Ok(())
-}
-
-fn put_member_parts(
-    mut s: Writing,
-    w: TypedWriter,
-    name: String,
-    wire: String,
-    renamed: bool,
-) -> Result[(), TypedWriteError] {
-    if s.comma {
-        put_ascii(mut s, w, ',')?
-    }
-    put_name(mut s, w, name, wire, renamed)?
-    put_ascii(mut s, w, ':')
-}
-
-fn put_member(mut s: Writing, name: String) -> Result[(), TypedWriteError] {
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE {
-            if s.comma {
-                string.push(mut raw, ",\"")
-            } else {
-                string.push_char(mut raw, '"')
-            }
-            string.push(mut raw, name)
-            string.push(mut raw, "\":")
-            return Ok(())
-        }
-        let n = member_len(s.comma, string.byte_len(name))
-        if n <= s.limit - string.byte_len(raw) {
-            if s.comma {
-                string.push(mut raw, ",\"")
-            } else {
-                string.push_char(mut raw, '"')
-            }
-            string.push(mut raw, name)
-            string.push(mut raw, "\":")
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, n)
-    }
     Ok(())
 }
 
@@ -308,19 +284,15 @@ fn visit_field_option[T: codec](
 }
 
 fn put_ascii(mut s: Writing, w: TypedWriter, c: char) -> Result[(), TypedWriteError] {
-    if s.measuring {
-        return output_count(mut s.length, 1)
-    }
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE || string.byte_len(raw) < s.limit {
+    prepare_part(mut s.sink, 1)?
+    match s.sink {
+        Buffered(mut raw, _) => {
             string.push_char(mut raw, c)
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, 1)
+        },
+        Streaming(mut length) => output_byte(w, mut length, int.truncate(char.to_u32(c)))?,
+        Measure(_, _) => {},
     }
-    output_byte(w, mut s.length, int.truncate(char.to_u32(c)))
+    Ok(())
 }
 
 fn put_ascii_byte(mut s: Writing, w: TypedWriter, b: u8) -> Result[(), TypedWriteError] {
@@ -328,24 +300,15 @@ fn put_ascii_byte(mut s: Writing, w: TypedWriter, b: u8) -> Result[(), TypedWrit
 }
 
 fn put_literal(mut s: Writing, w: TypedWriter, text: String) -> Result[(), TypedWriteError] {
-    if s.measuring {
-        return output_count(mut s.length, string.byte_len(text))
-    }
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE {
+    prepare_part(mut s.sink, string.byte_len(text))?
+    match s.sink {
+        Buffered(mut raw, _) => {
             string.push(mut raw, text)
-            return Ok(())
-        }
-        let n = string.byte_len(text)
-        if n <= s.limit - string.byte_len(raw) {
-            string.push(mut raw, text)
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, n)
+        },
+        Streaming(mut length) => output_literal(w, mut length, text)?,
+        Measure(_, _) => {},
     }
-    output_run(w, mut s.length, string.as_bytes(text))
+    Ok(())
 }
 
 fn put_ascii_glyphs(
@@ -353,57 +316,35 @@ fn put_ascii_glyphs(
     w: TypedWriter,
     g: json.glyphs.Glyphs,
 ) -> Result[(), TypedWriteError] {
-    if s.measuring {
-        return output_count(mut s.length, g.len)
-    }
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE || g.len <= s.limit - string.byte_len(raw) {
+    prepare_part(mut s.sink, g.len)?
+    match s.sink {
+        Buffered(mut raw, _) => {
             for i in 0 .. g.len {
                 let code: u32 = int.widen(g.data[i])
                 string.push_char(mut raw, option.unwrap(char.from_u32(code)))
             }
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, g.len)
+        },
+        Streaming(mut length) => output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))?,
+        Measure(_, _) => {},
     }
-    output_run(w, mut s.length, bytebuf.view_inline(g.data, 0, g.len))
+    Ok(())
 }
 
 fn put_string(mut s: Writing, w: TypedWriter, text: String) -> Result[(), TypedWriteError] {
     let b = string.as_bytes(text)
-    if s.measuring {
-        let size = json.glyphs.quoted_size(b, 0)?
-        return output_count(mut s.length, size)
+    let room = match s.sink {
+        Measure(mut length, _) => return output_count(mut length, json.glyphs.quoted_size(b, 0)?),
+        Streaming(mut length) => return write_quoted(w, mut length, b),
+        Buffered(raw, limit) => limit - string.byte_len(raw),
     }
-    if let Some(mut raw) = s.own {
-        let n = list.len(b)
-        let first = json_scan.next_quote_escape(b, 0, n)
-        if first == n {
-            let size = n + 2
-            if s.limit == WHOLE || size <= s.limit - string.byte_len(raw) {
-                string.push_char(mut raw, '"')
-                string.push(mut raw, text)
-                string.push_char(mut raw, '"')
-                return Ok(())
-            }
-            s.length = string.byte_len(raw)
-            s.measuring = true
-            return output_count(mut s.length, size)
-        }
-        if s.limit != WHOLE {
-            let room = s.limit - string.byte_len(raw)
-            let most = int.saturating_add(int.saturating_mul(n, 6), 2)
-            if most > room {
-                let size = json.glyphs.quoted_size(b, 0)?
-                if size > room {
-                    s.length = string.byte_len(raw)
-                    s.measuring = true
-                    return output_count(mut s.length, size)
-                }
-            }
-        }
+    let n = list.len(b)
+    let first = json_scan.next_quote_escape(b, 0, n)
+    if first == n {
+        prepare_part(mut s.sink, n + 2)?
+    } else if int.saturating_add(int.saturating_mul(n, 6), 2) > room {
+        prepare_part(mut s.sink, json.glyphs.quoted_size(b, 0)?)?
+    }
+    if let Buffered(mut raw, _) = s.sink {
         string.push_char(mut raw, '"')
         if first != 0 {
             string.push(mut raw, string.slice(text, 0, first))
@@ -420,9 +361,8 @@ fn put_string(mut s: Writing, w: TypedWriter, text: String) -> Result[(), TypedW
             }
         }
         string.push_char(mut raw, '"')
-        return Ok(())
     }
-    write_quoted(w, mut s.length, b)
+    Ok(())
 }
 
 fn put_name(
@@ -444,24 +384,7 @@ fn put_name(
         }
         return put_ascii(mut s, w, '"')
     }
-    let n = string.byte_len(name) + 2
-    if s.measuring {
-        return output_count(mut s.length, n)
-    }
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE || n <= s.limit - string.byte_len(raw) {
-            string.push_char(mut raw, '"')
-            string.push(mut raw, name)
-            string.push_char(mut raw, '"')
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, n)
-    }
-    output_byte(w, mut s.length, b'"')?
-    output_run(w, mut s.length, string.as_bytes(name))?
-    output_byte(w, mut s.length, b'"')
+    put_parts(mut s, w, "\"", name, "\"")
 }
 
 fn open_value(mut s: Writing) -> Result[(), TypedWriteError] noalloc {
@@ -519,21 +442,7 @@ fn visit_open_variant(
         } else {
             "\":["
         }
-        let n = string.byte_len(name) + 2 + string.byte_len(tail)
-        if s.measuring {
-            return output_count(mut s.length, n)
-        }
-        if let Some(mut raw) = s.own {
-            if s.limit == WHOLE || n <= s.limit - string.byte_len(raw) {
-                string.push(mut raw, "{\"")
-                string.push(mut raw, name)
-                string.push(mut raw, tail)
-                return Ok(())
-            }
-            s.length = string.byte_len(raw)
-            s.measuring = true
-            return output_count(mut s.length, n)
-        }
+        return put_parts(mut s, w, "{\"", name, tail)
     }
     put_ascii(mut s, w, '{')?
     put_name(mut s, w, name, wire, renamed)?
@@ -704,21 +613,17 @@ fn visit_bytes(x: Bytes, mut s: Writing, w: TypedWriter) -> Result[(), TypedWrit
     let n = list.len(x)
     check_count(n)?
     let size = ((n + 2) / 3) * 4 + 2
-    if s.measuring {
-        return output_count(mut s.length, size)
-    }
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE || size <= s.limit - string.byte_len(raw) {
+    prepare_part(mut s.sink, size)?
+    match s.sink {
+        Buffered(mut raw, _) => {
             string.push_char(mut raw, '"')
             string.push_base64(mut raw, x)
             string.push_char(mut raw, '"')
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, size)
+        },
+        Streaming(mut length) => write_base64(w, mut length, x)?,
+        Measure(_, _) => {},
     }
-    write_base64(w, mut s.length, x)
+    Ok(())
 }
 
 fn visit_bool(x: bool, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
@@ -740,11 +645,9 @@ fn visit_char(x: char, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteE
     } else {
         char.utf8_len(x) + 2
     }
-    if s.measuring {
-        return output_count(mut s.length, width)
-    }
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE || width <= s.limit - string.byte_len(raw) {
+    prepare_part(mut s.sink, width)?
+    match s.sink {
+        Buffered(mut raw, _) => {
             string.push_char(mut raw, '"')
             if cp < 0x80 {
                 let b: u8 = int.narrow(cp)
@@ -761,20 +664,20 @@ fn visit_char(x: char, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteE
                 string.push_char(mut raw, x)
             }
             string.push_char(mut raw, '"')
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, width)
+        },
+        Streaming(mut length) => {
+            let g = json.glyphs.character(x)
+            output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))?
+        },
+        Measure(_, _) => {},
     }
-    let g = json.glyphs.character(x)
-    output_run(w, mut s.length, bytebuf.view_inline(g.data, 0, g.len))
+    Ok(())
 }
 
 fn put_decimal_stream(
     n: u64,
     negative: bool,
-    mut s: Writing,
+    mut length: u64,
     w: TypedWriter,
 ) -> Result[(), TypedWriteError] {
     let mut digits: Inline[u8, 64] = [0; 64]
@@ -783,7 +686,7 @@ fn put_decimal_stream(
         start -= 1
         digits[start] = b'-'
     }
-    output_run(w, mut s.length, bytebuf.view_inline(digits, start, 64))
+    output_run(w, mut length, bytebuf.view_inline(digits, start, 64))
 }
 
 fn push_unsigned_digits(mut raw: String, x: u64, quoted: bool) {
@@ -828,85 +731,59 @@ fn put_unsigned(
     mut s: Writing,
     w: TypedWriter,
 ) -> Result[(), TypedWriteError] {
+    if let Streaming(mut length) = s.sink {
+        if quoted {
+            let g = json.glyphs.unsigned(x, true)
+            return output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))
+        }
+        if x < 10 {
+            return output_byte(w, mut length, b'0' + int.narrow(x))
+        }
+        return put_decimal_stream(x, false, mut length, w)
+    }
     let extra: u64 = if quoted {
         2
     } else {
         0
     }
-    if s.measuring {
-        return output_count(mut s.length, float.decimal_len(x) + extra)
+    prepare_part(mut s.sink, float.decimal_len(x) + extra)?
+    if let Buffered(mut raw, _) = s.sink {
+        push_unsigned_digits(mut raw, x, quoted)
     }
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE {
-            push_unsigned_digits(mut raw, x, quoted)
-            return Ok(())
-        }
-        let n = float.decimal_len(x) + extra
-        if n <= s.limit - string.byte_len(raw) {
-            push_unsigned_digits(mut raw, x, quoted)
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, n)
-    }
-    if quoted {
-        let g = json.glyphs.unsigned(x, true)
-        return output_run(w, mut s.length, bytebuf.view_inline(g.data, 0, g.len))
-    }
-    if x < 10 {
-        return output_byte(w, mut s.length, b'0' + int.narrow(x))
-    }
-    put_decimal_stream(x, false, mut s, w)
+    Ok(())
 }
 
 fn put_signed(x: i64, quoted: bool, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
+    if let Streaming(mut length) = s.sink {
+        if quoted {
+            let g = json.glyphs.signed(x, true)
+            return output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))
+        }
+        if x < 0 {
+            return put_decimal_stream(json.glyphs.negative_magnitude(x), true, mut length, w)
+        }
+        let magnitude: u64 = int.narrow(x)
+        if magnitude < 10 {
+            return output_byte(w, mut length, b'0' + int.narrow(magnitude))
+        }
+        return put_decimal_stream(magnitude, false, mut length, w)
+    }
     let mut width: u64 = if quoted {
         2
     } else {
         0
     }
-    if s.measuring {
-        let magnitude: u64 = if x < 0 {
-            width += 1
-            json.glyphs.negative_magnitude(x)
-        } else {
-            int.narrow(x)
-        }
-        return output_count(mut s.length, float.decimal_len(magnitude) + width)
+    let magnitude: u64 = if x < 0 {
+        width += 1
+        json.glyphs.negative_magnitude(x)
+    } else {
+        int.narrow(x)
     }
-    if let Some(mut raw) = s.own {
-        if s.limit == WHOLE {
-            push_signed_digits(mut raw, x, quoted)
-            return Ok(())
-        }
-        let magnitude: u64 = if x < 0 {
-            width += 1
-            json.glyphs.negative_magnitude(x)
-        } else {
-            int.narrow(x)
-        }
-        let n = float.decimal_len(magnitude) + width
-        if n <= s.limit - string.byte_len(raw) {
-            push_signed_digits(mut raw, x, quoted)
-            return Ok(())
-        }
-        s.length = string.byte_len(raw)
-        s.measuring = true
-        return output_count(mut s.length, n)
+    prepare_part(mut s.sink, float.decimal_len(magnitude) + width)?
+    if let Buffered(mut raw, _) = s.sink {
+        push_signed_digits(mut raw, x, quoted)
     }
-    if quoted {
-        let g = json.glyphs.signed(x, true)
-        return output_run(w, mut s.length, bytebuf.view_inline(g.data, 0, g.len))
-    }
-    if x < 0 {
-        return put_decimal_stream(json.glyphs.negative_magnitude(x), true, mut s, w)
-    }
-    let magnitude: u64 = int.narrow(x)
-    if magnitude < 10 {
-        return output_byte(w, mut s.length, b'0' + int.narrow(magnitude))
-    }
-    put_decimal_stream(magnitude, false, mut s, w)
+    Ok(())
 }
 
 fn visit_u8(x: u8, mut s: Writing, w: TypedWriter) -> Result[(), TypedWriteError] {
