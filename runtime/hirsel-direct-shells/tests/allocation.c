@@ -43,6 +43,79 @@ static void *allocate(Context *ctx) {
     return a.pointer;
 }
 
+static void *foreign_miss_worker(void *arg) {
+    void *p = arg;
+    Context *other = hirsel_core_context_new(65536);
+    hirsel_core_task_bind(other);
+    assert(!hirsel_core_free_small(other, p, SIZE));
+    hirsel_core_free_miss(other, p, SIZE);
+    hirsel_core_context_free(other);
+    return NULL;
+}
+
+static void verify_free_small_miss(Context *ctx, uint64_t room, bool expect_fast_hit) {
+    // Null handling: no-op, budget unchanged.
+    hirsel_core_free_miss(ctx, NULL, SIZE);
+    hirsel_core_free_miss(NULL, NULL, SIZE);
+    assert(hirsel_core_frame_admit(ctx, room, false).pointer);
+    hirsel_core_frame_refund(ctx, room);
+
+    // 1. Local small release (fast hit when unobserved) and non-small miss (>512 B).
+    void *small = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(small);
+    bool fast = hirsel_core_free_small(ctx, small, SIZE);
+    if (expect_fast_hit) assert(fast);
+    if (!fast) hirsel_core_free_miss(ctx, small, SIZE);
+
+    void *wide = hirsel_core_alloc(ctx, NULL, 2048, 8, 2048, false, 0).pointer;
+    assert(wide);
+    assert(!hirsel_core_free_small(ctx, wide, 2048));
+    hirsel_core_free_miss(ctx, wide, 2048);
+
+    // 2. Closed-payer release: free_small misses, free_miss refunds exactly once.
+    assert(hirsel_core_limit_enter(ctx, 1024).pointer);
+    void *escaped = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(escaped);
+    hirsel_core_limit_exit(ctx);
+    assert(!hirsel_core_free_small(ctx, escaped, SIZE));
+    hirsel_core_free_miss(ctx, escaped, SIZE);
+    hirsel_core_refunds_drain(ctx);
+    Allocation check = hirsel_core_frame_admit(ctx, room + 1, false);
+    assert(!check.pointer && check.capacity.available == room);
+
+    // 3. Cross-task / foreign-inbox release via free_small miss -> free_miss.
+    void *remote = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(remote);
+    pthread_t t;
+    assert(!pthread_create(&t, NULL, foreign_miss_worker, remote));
+    assert(!pthread_join(t, NULL));
+    hirsel_core_refunds_drain(ctx);
+    check = hirsel_core_frame_admit(ctx, room + 1, false);
+    assert(!check.pointer && check.capacity.available == room);
+
+    // 4. Lent-frame unlinking + non-lent free while lent_frames != 0.
+    uint8_t frame_buf[SIZE];
+    assert(hirsel_core_admit_lent_frame(ctx, frame_buf, SIZE, SIZE, false).pointer == frame_buf);
+    void *other_small = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(other_small);
+    assert(!hirsel_core_free_small(ctx, other_small, SIZE));
+    hirsel_core_free_miss(ctx, other_small, SIZE);
+    assert(!hirsel_core_free_small(ctx, frame_buf, SIZE));
+    hirsel_core_free_miss(ctx, frame_buf, SIZE);
+
+    // Lent list is empty again, and budget is restored exactly once.
+    void *after = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(after);
+    fast = hirsel_core_free_small(ctx, after, SIZE);
+    if (expect_fast_hit) assert(fast);
+    if (!fast) hirsel_core_free_miss(ctx, after, SIZE);
+
+    check = hirsel_core_frame_admit(ctx, room + 1, false);
+    assert(!check.pointer && check.capacity.available == room);
+    assert(hirsel_core_frame_admit(ctx, room, false).pointer);
+    hirsel_core_frame_refund(ctx, room);
+}
+
 static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     assert(config && out);
     uint64_t room = hirsel_core_test_sweep_begin(1, 0);
@@ -93,6 +166,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *config, Hir
     assert(!a.pointer && a.capacity.available == room);
     assert(hirsel_core_frame_admit(ctx, room, false).pointer);
     hirsel_core_frame_refund(ctx, room);
+    verify_free_small_miss(ctx, room, false);
     return 0;
 }
 
@@ -789,6 +863,9 @@ static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *conf
     observed = false;
     verify_blocks();
     hirsel_core_task_bind(ctx);
+    Allocation probe = hirsel_core_frame_admit(ctx, (1UL << 20) + 1, false);
+    assert(!probe.pointer);
+    verify_free_small_miss(ctx, probe.capacity.available, true);
     return 0;
 }
 
