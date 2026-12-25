@@ -4668,15 +4668,19 @@
     mov x3, #0
     mov x8, #56
     svc #0
+    tbnz x0, #63, .Lpoint_resident
     mov x11, x0
     add x1, x10, #(POINT_RESIDENT + 8)
     mov x2, #64
     mov x8, #63
     svc #0
-    str x0, [x10, #POINT_RESIDENT]
+    mov x12, x0
     mov x0, x11
     mov x8, #57
     svc #0
+    mov x0, x12
+.Lpoint_resident:
+    str x0, [x10, #POINT_RESIDENT]
     ldr x3, [x10, #POINT_CACHES]
     lsl x3, x3, #6
     add x2, x3, #(POINT_ROWS + 8)
