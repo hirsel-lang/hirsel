@@ -153,7 +153,7 @@ fn record_leased_step(mut db: Db, take step: Option[transfer.LeaseStep]) {
         return ()
     }
     write_disk(
-        mut db.disk,
+        mut db.mode,
         take captured,
         scoped fn(mut state: DiskState, take published: transfer.LeaseStep) {
             transfer.record_step(mut state.transfer, take published)
@@ -183,7 +183,7 @@ fn object_sender_clone(state: DiskState) -> Sender[object_writer.JournalMsg] {
 }
 
 fn object_writer_healthy(db: Db) -> Result[(), Error] {
-    if let Some(connection) = db.disk {
+    if let DiskDb(connection) = db.mode {
         if let ObjectJournal(obj) = connection.backend {
             return (obj.ops.healthy)(obj.state)
         }
@@ -192,7 +192,7 @@ fn object_writer_healthy(db: Db) -> Result[(), Error] {
 }
 
 fn object_writer_open(db: Db) -> bool {
-    if let Some(connection) = db.disk {
+    if let DiskDb(connection) = db.mode {
         return match connection.backend {
             ObjectJournal(_) => true,
             DirJournal(_) => false,
@@ -236,22 +236,22 @@ fn disk_directory(state: DiskState) -> Option[Dir] {
 }
 
 fn file_seq(db: Db) -> u64 {
-    match db.disk {
-        Some(state) => match state.backend {
+    match db.mode {
+        DiskDb(state) => match state.backend {
             DirJournal(directory) => journal.segment_seq(directory),
             ObjectJournal(obj) => (obj.ops.segment_seq)(obj.state),
         },
-        None => 1,
+        _ => 1,
     }
 }
 
 fn file_end(db: Db) -> u64 {
-    match db.disk {
-        Some(state) => match state.backend {
+    match db.mode {
+        DiskDb(state) => match state.backend {
             DirJournal(directory) => journal.segment_end(directory),
             ObjectJournal(obj) => (obj.ops.segment_end)(obj.state),
         },
-        None => 72,
+        _ => 72,
     }
 }
 
@@ -380,7 +380,7 @@ fn journal_receive(db: Db) -> JournalAck waits {
 // The caller seals this Directory Store's groups with `submit_journal_group`.
 // False for a Store with no Directory journal.
 pub fn manage_journal_groups(mut db: Db) -> bool {
-    if let Some(mut state) = db.disk {
+    if let DiskDb(mut state) = db.mode {
         if let DirJournal(mut directory) = state.backend {
             journal.manage_groups(mut directory)
             return true
@@ -448,7 +448,7 @@ fn handoff(
         stage_dir_followers(mut db, sequence)
     }
     edit_disk(
-        mut db.disk,
+        mut db.mode,
         scoped fn(mut state: DiskState) {
             edit_accounting(
                 mut state,
@@ -626,7 +626,7 @@ fn wait_for_frame_room(mut db: Db, frame: Option[format.DraftFrame]) -> Result[(
 
 // The worker sends one Journaled ack after each successful group sync.
 fn durable_groups(mut db: Db, t: Ticket) -> Result[u64, Error] waits {
-    if !types.same(db.store.hi, db.store.lo, t.store.hi, t.store.lo) || t.open != open_number(db) {
+    if !types.same(db.store.hi, db.store.lo, t.store.hi, t.store.lo) || t.open != open_token(db) {
         return Error(Foreign)
     }
     if object_writer_open(db) && covered(db, t.mark) {
@@ -680,7 +680,7 @@ fn journal_ack(mut db: Db, take ack: JournalAck) -> Result[(), Error] {
         publish_acknowledged_followers(mut db.followers, n)
     }
     write_disk(
-        mut db.disk,
+        mut db.mode,
         take ack,
         scoped fn(mut state: DiskState, take incoming: JournalAck) -> Result[(), Error] {
             match take incoming {
@@ -878,9 +878,9 @@ fn note_journal_failure[T](mut db: Db, reply: Result[T, Error]) {
 }
 
 fn journal_poison(db: Db) -> Option[IoError] {
-    match db.disk {
-        Some(state) => queue_accounting(state).poison,
-        None => None,
+    match db.mode {
+        DiskDb(state) => queue_accounting(state).poison,
+        _ => None,
     }
 }
 
@@ -890,7 +890,7 @@ fn drain_close_journal(mut db: Db) -> Result[(), Error] waits {
     }
     let last_frame = Ticket(
         store: db.store,
-        open: open_number(db),
+        open: open_token(db),
         mark: Journal(db.frame_seq, 0, 0),
     )
     durable(mut db, last_frame)
@@ -934,7 +934,7 @@ fn close_with(take db: Db, parks: bool, cut_directory: bool) -> Result[(), Error
     if !is_disk(owned) {
         return Ok(())
     }
-    let drain_id = open_number(owned)
+    let drain_id = disk_open_epoch(open_token(owned))
     if prof.enabled() {
         prof.mark(
             types.PROF_STAGE_DRAIN,
@@ -987,8 +987,8 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
         failure = Some(take e)
     }
     if let None = failure {
-        let action: CloseAction = match owned.disk {
-            Some(state) => match state.backend {
+        let action: CloseAction = match owned.mode {
+            DiskDb(state) => match state.backend {
                 DirJournal(
                     directory,
                 ) => CloseDirectory(journal.dir_accounting(directory).uncovered),
@@ -1001,7 +1001,7 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
                     }
                 },
             },
-            None => CloseNone,
+            _ => CloseNone,
         }
         match action {
             CloseAttached(
@@ -1034,15 +1034,13 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
         owned.journal_failure_reported = true
     }
     teardown_hook(owned)
-    let connection = replace(mut owned.disk, None)
+    let DiskDb(
+        DiskState(backend: take backend, tiered: take tiered, lazy: take lazy, ..),
+    ) = replace(mut owned.mode, MemoryDb) else {
+        fail("store: a disk store is required")
+    }
     pages.release_heads(mut owned.holders)
     list.clear(mut owned.followers)
-    let DiskState(
-        backend: take backend,
-        tiered: take tiered,
-        lazy: take lazy,
-        ..,
-    ) = option.unwrap(take connection)
     if let Some(take lazy_state) = take lazy {
         latest.publish(lazy_state.read_cache, arc.new(pages.retired_checkpoint_read_cache()))
         pages.retire_lazy_load(lazy_state.load)
@@ -1070,7 +1068,7 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
 }
 
 fn close_ack(db: Db) -> Option[JournalAck] {
-    let Some(state) = view db.disk else {
+    let DiskDb(state) = view db.mode else {
         return None
     }
     match try_journal_receive(state) {
@@ -1082,7 +1080,7 @@ fn close_ack(db: Db) -> Option[JournalAck] {
 /// The acknowledgements already consumed by this open, including its durable
 /// prefix when a later group has failed. Does not poll, sync or check health.
 pub fn ticket_acknowledged(db: Db, t: Ticket) -> Result[bool, Error] {
-    if !types.same(db.store.hi, db.store.lo, t.store.hi, t.store.lo) || t.open != open_number(db) {
+    if !types.same(db.store.hi, db.store.lo, t.store.hi, t.store.lo) || t.open != open_token(db) {
         return Error(Foreign)
     }
     if !is_disk(db) {
@@ -1108,9 +1106,9 @@ fn acknowledge_groups(mut db: Db) -> Result[(), Error] {
     }
     let mut ended = false
     loop forever {
-        let pending = match db.disk {
-            Some(state) => try_journal_receive(state),
-            None => return Ok(()),
+        let pending = match db.mode {
+            DiskDb(state) => try_journal_receive(state),
+            _ => return Ok(()),
         }
         match take pending {
             Ok(take ack) => journal_ack(mut db, take ack) ?=> durable_latch_error,

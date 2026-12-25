@@ -1,15 +1,16 @@
 pub type StorageKind: send = Directory() | Bucket(s3.Bucket)
 
+type DbMode = MemoryDb | CheckedMemoryDb(Dir) | DiskDb(DiskState) | OverlayDb(OverlayMark)
+
 pub opaque type Db {
     directory_default: u64,
-    checked_directory: Option[Dir],
     store: StoreId,
     pager: pager.PagerState,
     indexes: indexes.IndexOwner,
     schema: catalog.SchemaState,
     skip_test_teardown: bool,
     journal_failure_reported: bool,
-    disk: Option[DiskState],
+    mode: DbMode,
     clock: Clock,
     holders: pages.HolderTable,
     followers: List[BranchFollower],
@@ -19,8 +20,8 @@ pub opaque type Db {
     call_streams: txn.CallStreamState,
     // STORE-SPEC §1.8 "Sweep schedule": a sweep run whose `at` is below it examines nothing.
     stream_sweep_due: u64,
-    // The earliest deletable time over the running sweep cycle; 0 once it deleted or refused.
-    stream_sweep_earliest: u64,
+    // The earliest deletable time over the running sweep cycle; None once it deleted or refused.
+    stream_sweep_earliest: Option[u64],
     // Index drift seen since open (§I.3) & attention_mark's part (store-attention.hirsel).
     attention_seq: u64,
     // The projector pins' roots, rebuilt on each pin change; every Snapshot and
@@ -28,7 +29,6 @@ pub opaque type Db {
     projectors: List[DeclaredProjector],
     tend: TendState,
     workspace: Option[Sender[WorkspaceAsk]],
-    overlay: Option[OverlayMark],
     turn_batch: TurnBatch,
 }
 
@@ -192,7 +192,7 @@ fn record_memory_cut(mut db: Db, live_bytes: u64) -> Ticket {
     db.accounting.checkpointed += 1
     db.accounting.resident = live_bytes
     db.accounting.settled = db.accounting.changes
-    Ticket(store: db.store, open: open_number(db), mark: Cut(db.accounting.checkpointed))
+    Ticket(store: db.store, open: open_token(db), mark: Cut(db.accounting.checkpointed))
 }
 
 fn branch_slot(db: Db, id: u32) -> Result[u64, u64] {
@@ -232,7 +232,7 @@ pub type Mark = Journal(u64, u32, u64) | Cut(u64)
 
 pub type Ticket {
     store: StoreId,
-    open: u64,
+    open: OpenToken,
     mark: Mark
 }
 
@@ -272,7 +272,7 @@ pub type Limits: shareable + send {
 
 pub opaque type Resume: send {
     store: StoreId,
-    open: u64,
+    open: OpenToken,
     capture_id: Option[Unique],
     branch: u32,
     version: u64,
@@ -289,20 +289,24 @@ pub type Page[K, V]: send {
 
 pub type Resumed[K, V]: send = Paged(Page[K, V]) | Moved(u64)
 
+type SnapshotBacking: shareable + send =
+    PlainSnapshot
+    | DirectorySnapshot(Dir)
+    | LeasedSnapshot(Arc[pages.CaptureLease])
+    | SharedSnapshot(capture.SharedReadHandle, Option[Dir])
+
 pub opaque type Snapshot: shareable + send {
-    directory: Option[Dir],
+    backing: SnapshotBacking,
     domain: u64,
     // The commit time of `head`, where the Snapshot's maker knew it.
     clock: Option[u64],
-    lease: Option[Arc[pages.CaptureLease]],
     store: StoreId,
-    open: u64,
+    open: OpenToken,
     branch: u32,
     head: u64,
     roots: pages.Roots,
     watermark: u64,
-    bases: pages.TailBases,
-    shared: Option[capture.SharedReadHandle]
+    bases: pages.TailBases
 }
 
 /// Mix a SplitMix64 seed after adding the generator stride with wrapping arithmetic.
@@ -346,7 +350,6 @@ fn memory_at(c: Clock, id: StoreId, o: OpenPlan) -> Db {
 
 fn empty_db(c: Clock, id: StoreId, o: OpenPlan) -> Db {
     Db(
-        checked_directory: None,
         directory_default: history.size_or(
             directory_grant(o.resident_limit, o.head_directory_bytes),
             18446744073709551615u64,
@@ -357,7 +360,7 @@ fn empty_db(c: Clock, id: StoreId, o: OpenPlan) -> Db {
         schema: catalog.schema_state(0, 1),
         skip_test_teardown: false,
         journal_failure_reported: false,
-        disk: None,
+        mode: MemoryDb,
         clock: c,
         holders: pages.empty_holders(),
         followers: list.new(),
@@ -376,12 +379,11 @@ fn empty_db(c: Clock, id: StoreId, o: OpenPlan) -> Db {
             ),
         ),
         stream_sweep_due: 0,
-        stream_sweep_earliest: 0,
+        stream_sweep_earliest: None,
         attention_seq: 0,
         projectors: list.new(),
         tend: tend_state(),
         workspace: None,
-        overlay: None,
         turn_batch: empty_turn_batch(),
     )
 }
@@ -391,7 +393,10 @@ pub fn fence_level(db: Db) -> u32 {
 }
 
 pub fn is_disk(db: Db) -> bool {
-    option.is_some(db.disk)
+    match view db.mode {
+        DiskDb(_) => true,
+        _ => false,
+    }
 }
 
 pub fn identity(db: Db) -> StoreId {
@@ -583,7 +588,7 @@ pub fn follow(mut db: Db, b: Branch) -> Result[Latest[Snapshot], Error] waits {
     if is_disk(db) {
         let ticket = Ticket(
             store: db.store,
-            open: open_number(db),
+            open: open_token(db),
             mark: Journal(db.frame_seq, head, pages.holder_heads(db.holders)[i].head),
         )
         durable(mut db, ticket)?
@@ -984,23 +989,23 @@ pub type SyncNotices: send = ChannelSync(Receiver[()]) | UnitSync(Inbox[()])
 /// failure, and the channel closes when the journal worker ends. A store without a
 /// journal returns None; its tickets are durable when committed.
 pub fn sync_notices(mut db: Db) -> Option[SyncNotices] {
-    match db.disk {
-        Some(mut state) => match state.backend {
+    match db.mode {
+        DiskDb(mut state) => match state.backend {
             DirJournal(mut directory) => match journal.dir_sync_notices(mut directory) {
                 Some(take inbox) => Some(UnitSync(take inbox)),
                 None => None,
             },
             ObjectJournal(mut obj) => (obj.ops.sync_notices)(mut obj.state),
         },
-        None => None
+        _ => None,
     }
 }
 
 fn covered(db: Db, mark: Mark) -> bool {
     match mark {
-        Journal(n, _, _) => match db.disk {
-            Some(state) => queue_accounting(state).journaled >= n,
-            None => n == 0
+        Journal(n, _, _) => match view db.mode {
+            DiskDb(state) => queue_accounting(state).journaled >= n,
+            _ => n == 0,
         },
         Cut(n) => db.accounting.checkpointed >= n
     }
@@ -1072,9 +1077,25 @@ pub opaque type Index[J, K, V, P]: shareable + send {
     public: bool
 }
 
+type PageRowCursor: send =
+    NoPageCursor
+    | CollectionPageCursor(pages.CollectionCursor)
+    | SharedPageCursor(capture.SharedCursor)
+
+fn page_row_cursor(
+    take cursor: Option[pages.CollectionCursor],
+    take shared_cursor: Option[capture.SharedCursor],
+) -> PageRowCursor {
+    match (take cursor, take shared_cursor) {
+        (Some(take c), None) => CollectionPageCursor(take c),
+        (None, Some(take sc)) => SharedPageCursor(take sc),
+        (None, None) => NoPageCursor,
+        (Some(_), Some(_)) => fail("store: cursor cannot be both paged and shared"),
+    }
+}
+
 type PageRows[K, V]: send {
-    cursor: Option[pages.CollectionCursor],
-    shared_cursor: Option[capture.SharedCursor],
+    cursor: PageRowCursor,
     data: pages.PageTree,
     decoder: RowDecoder[K, V]
 }
@@ -1699,7 +1720,7 @@ fn cut_io_error(mut db: Db, take problem: Error) -> Error {
     match take problem {
         Io(e) => {
             edit_disk(
-                mut db.disk,
+                mut db.mode,
                 scoped fn(mut state: DiskState) -> Error {
                     edit_accounting(
                         mut state,
