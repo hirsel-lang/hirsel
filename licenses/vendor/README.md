@@ -10,7 +10,7 @@ is pinned separately in the lock files.
 | assets | [assets](https://github.com/hirsel-lang/assets/tree/d50cc373f48ea020f9faa0a8ac842f881a8c355e) |
 | aws_sigv4 | [aws_sigv4](https://github.com/hirsel-lang/aws_sigv4/tree/427c7582460506d63bef034f1f01390d16ca527b) |
 | bitpack | [bitpack](https://github.com/hirsel-lang/bitpack/tree/1f33848e7f2552d5308958957f74b801f6893886) |
-| acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/aab68b61c1c04d707923ef3570caecec8ec36b21) |
+| acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/f62023293f2e613d462ad1b28fb1ac7638cd7622) |
 | doc | [doc](https://github.com/hirsel-lang/doc/tree/614891f7b7a63f4c99582b07303bb5fb4e657eb4) |
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
@@ -18,11 +18,11 @@ is pinned separately in the lock files.
 | h2 | [h2](https://github.com/hirsel-lang/h2/tree/ae9c17198604f56b5bf67595329164b71bc7a783) |
 | h3 | [h3](https://github.com/hirsel-lang/h3/tree/8a99cdb642855294e1c80d7f782ebb797e46caca) |
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
-| multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/907b2a1f0ce7dc9938ba3a381f7bb99e74925815) |
+| multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/6e9effb5954eeef83d7c46252aa458f50c7d87e7) |
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/71ea2ff0265343feeb082c98fd4a319d38a96486) |
 | quic | [quic](https://github.com/hirsel-lang/quic/tree/1079e242892562dd95a70fc0dacae1229def8595) |
-| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/99eb68603854fdeff4808f31b9e2f5c1d4e53776) |
+| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/565dd647de823212593c5c71d8879d3b1e03abfd) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/cd6ebccec8a992a8874b7c78b78b0daec5641994) |
 
 The Git notice covers the library’s checked SHA-1 implementation. The
