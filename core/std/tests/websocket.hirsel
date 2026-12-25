@@ -1007,3 +1007,905 @@ fn caught[R](r: Result[Result[R, Causes], Capacity]) -> Option[Capacity] {
         _ => None,
     }
 }
+
+fn ws_prng_next(mut state: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+fn ws_prng_bytes(mut state: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, int.truncate(ws_prng_next(mut state)))
+    }
+    take out
+}
+
+fn ws_prng_mask(mut state: u64) -> Inline[u8, 4] {
+    let v = ws_prng_next(mut state)
+    [int.truncate(v), int.truncate(v >> 8), int.truncate(v >> 16), int.truncate(v >> 24)]
+}
+
+fn ws_prng_utf8(mut state: u64, scalars: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(scalars * 3)
+    for _ in 0u64 .. scalars {
+        let kind = ws_prng_next(mut state) % 4u64
+        if kind == 0 {
+            let b: u8 = int.truncate(0x20u64 + (ws_prng_next(mut state) % 95u64))
+            list.push(mut out, b)
+        } else if kind == 1 {
+            let cp = 0x80u64 + (ws_prng_next(mut state) % 0x780u64)
+            list.push(mut out, int.truncate(0xc0u64 | (cp >> 6)))
+            list.push(mut out, int.truncate(0x80u64 | (cp & 0x3fu64)))
+        } else if kind == 2 {
+            let mut cp = 0x800u64 + (ws_prng_next(mut state) % 0xf000u64)
+            if cp >= 0xd800u64 && cp <= 0xdfffu64 {
+                cp += 0x800u64
+            }
+            list.push(mut out, int.truncate(0xe0u64 | (cp >> 12)))
+            list.push(mut out, int.truncate(0x80u64 | ((cp >> 6) & 0x3fu64)))
+            list.push(mut out, int.truncate(0x80u64 | (cp & 0x3fu64)))
+        } else {
+            let cp = 0x10000u64 + (ws_prng_next(mut state) % 0xfffffu64)
+            list.push(mut out, int.truncate(0xf0u64 | (cp >> 18)))
+            list.push(mut out, int.truncate(0x80u64 | ((cp >> 12) & 0x3fu64)))
+            list.push(mut out, int.truncate(0x80u64 | ((cp >> 6) & 0x3fu64)))
+            list.push(mut out, int.truncate(0x80u64 | (cp & 0x3fu64)))
+        }
+    }
+    take out
+}
+
+fn ws_ref_push_frame(
+    mut out: Bytes,
+    fin: bool,
+    rsv: u8,
+    opcode: u8,
+    masked: bool,
+    mask: Inline[u8, 4],
+    body: Bytes,
+) {
+    let b0: u8 = (
+        if fin {
+            0x80u8
+        } else {
+            0u8
+        }
+    )
+        | ((rsv & 7u8) << 4)
+        | (opcode & 0x0fu8)
+    list.push(mut out, b0)
+    let mbit: u8 = if masked {
+        0x80u8
+    } else {
+        0u8
+    }
+    let n = list.len(body)
+    if n < 126 {
+        list.push(mut out, mbit | int.truncate(n))
+    } else if n <= 65535 {
+        list.push(mut out, mbit | 126u8)
+        list.push(mut out, int.truncate(n >> 8))
+        list.push(mut out, int.truncate(n))
+    } else {
+        list.push(mut out, mbit | 127u8)
+        for i in 0u64 .. 8 {
+            list.push(mut out, int.truncate(n >> ((7u64 - i) * 8u64)))
+        }
+    }
+    if masked {
+        for i in 0u64 .. 4 {
+            list.push(mut out, mask[i])
+        }
+        for i in 0u64 .. n {
+            list.push(mut out, body[i] ^ mask[i % 4])
+        }
+    } else {
+        list.append(mut out, body)
+    }
+}
+
+fn ws_event_payload(take e: std.websocket.Event) -> (u16, Bytes) {
+    match e {
+        Text(take b) => (1u16, take b),
+        Message(take b) => (2u16, take b),
+        Ping(c) => {
+            let mut b: Bytes = list.new()
+            std.websocket.control(c, mut b)
+            (9u16, take b)
+        },
+        Pong(c) => {
+            let mut b: Bytes = list.new()
+            std.websocket.control(c, mut b)
+            (10u16, take b)
+        },
+        Closed(c) => {
+            let mut b: Bytes = list.new()
+            std.websocket.control(c, mut b)
+            (8u16, take b)
+        },
+        Reject(code) => (code, list.new()),
+        Need => (0u16, list.new()),
+        Ended => (65535u16, list.new()),
+    }
+}
+
+fn ws_decode_stream_checked(
+    role: std.websocket.Role,
+    max_frame: u64,
+    wire: Bytes,
+    exp_kinds: List[u16],
+    exp_bodies: List[Bytes],
+    exp_frames: u64,
+    expect_closed: bool,
+    mode: u64,
+    seed: u64,
+) {
+    let mut rng = seed
+    let mut d = std.websocket.decoder(role, max_frame)
+    let mut got_kinds: List[u16] = list.new()
+    let mut got_bodies: List[Bytes] = list.new()
+    let total = list.len(wire)
+    let mut pos = 0u64
+    let mut ended = false
+    while pos < total {
+        let step = if mode == 0 {
+            total - pos
+        } else if mode == 1 {
+            1u64
+        } else if mode == 2 {
+            2u64
+        } else {
+            ws_prng_next(mut rng) % 23u64
+        }
+        let end = order.min(total, pos + step)
+        let chunk = list.slice(wire, pos, end)
+        let mut at = 0u64
+        let mut guard = 0u64
+        loop {
+            guard += 1
+            assert(guard <= 4096)
+            let before = at
+            let ev = std.websocket.next(mut d, chunk, mut at)
+            let (k, b) = ws_event_payload(take ev)
+            if k == 0u16 {
+                assert(at == list.len(chunk))
+                break
+            }
+            if k == 65535u16 {
+                assert(ended)
+                break
+            }
+            assert(k == 1u16 || k == 2u16 || k == 8u16 || k == 9u16 || k == 10u16)
+            list.push(mut got_kinds, k)
+            list.push(mut got_bodies, take b)
+            if k == 8u16 {
+                ended = true
+            }
+            if at == list.len(chunk) && before == at && k == 65535u16 {
+                break
+            }
+        }
+        pos = end
+    }
+    assert(list.len(got_kinds) == list.len(exp_kinds))
+    for i in 0u64 .. list.len(exp_kinds) {
+        assert(got_kinds[i] == exp_kinds[i])
+        assert(got_bodies[i] == exp_bodies[i])
+    }
+    assert(std.websocket.frame_count(d) == exp_frames)
+    assert(!std.websocket.incomplete(d))
+    if expect_closed {
+        let mut tail_at = 0u64
+        assert(event(std.websocket.next(mut d, b"\x82\x00", mut tail_at)) == 65535u16)
+    }
+}
+
+fn ws_decode_reject_code(
+    role: std.websocket.Role,
+    max_frame: u64,
+    wire: Bytes,
+    one_byte: bool,
+) -> u16 {
+    let mut d = std.websocket.decoder(role, max_frame)
+    let total = list.len(wire)
+    if !one_byte {
+        let mut at = 0u64
+        let mut steps = 0u64
+        loop {
+            steps += 1
+            assert(steps <= 4096)
+            let k = event(std.websocket.next(mut d, wire, mut at))
+            if k == 0u16 {
+                return 0u16
+            }
+            if k >= 1000u16 && k < 65535u16 {
+                let mut at2 = 0u64
+                assert(event(std.websocket.next(mut d, b"\x82\x00", mut at2)) == 65535u16)
+                return k
+            }
+            if k == 8u16 || k == 65535u16 {
+                return k
+            }
+        }
+    }
+    for i in 0u64 .. total {
+        let chunk = list.slice(wire, i, i + 1)
+        let mut at = 0u64
+        let mut steps = 0u64
+        loop {
+            steps += 1
+            assert(steps <= 64)
+            let k = event(std.websocket.next(mut d, chunk, mut at))
+            if k == 0u16 {
+                break
+            }
+            if k >= 1000u16 && k < 65535u16 {
+                let mut at2 = 0u64
+                assert(event(std.websocket.next(mut d, b"\x82\x00", mut at2)) == 65535u16)
+                return k
+            }
+            if k == 8u16 || k == 65535u16 {
+                return k
+            }
+        }
+    }
+    0u16
+}
+
+fn ws_is_valid_close_code(code: u16) -> bool {
+    (code >= 1000 && code <= 1003)
+        || (code >= 1007 && code <= 1014)
+        || (code >= 3000 && code < 5000)
+}
+
+@test
+fn ws_rfc6455_differential_stream_fuzz() {
+    let mut rng = 0x6455a1b2c3d4u64
+    let valid_codes: Inline[u16, 8] = [1000, 1001, 1002, 1007, 1011, 1014, 3000, 4999]
+
+    for trial in 0u64 .. 24 {
+        let is_server = trial % 2 == 0
+        let role: std.websocket.Role = if is_server {
+            Server
+        } else {
+            Client
+        }
+        let mut ref_wire: Bytes = list.new()
+        let mut enc_wire: Bytes = list.new()
+        let mut srv_enc = std.websocket.server_encoder(4096)
+        let mut cli_enc = std.websocket.client_encoder(4096)
+        let mut exp_kinds: List[u16] = list.new()
+        let mut exp_bodies: List[Bytes] = list.new()
+        let mut frame_total = 0u64
+        let msg_count = 3u64 + (ws_prng_next(mut rng) % 4u64)
+
+        for m in 0u64 .. msg_count {
+            let is_text = ws_prng_next(mut rng) % 2 == 0
+            let full = if is_text {
+                let sc = ws_prng_next(mut rng) % 90u64
+                ws_prng_utf8(mut rng, sc)
+            } else {
+                let n = if m == 0 && trial % 4 == 0 {
+                    126u64 + (ws_prng_next(mut rng) % 160u64)
+                } else {
+                    ws_prng_next(mut rng) % 140u64
+                }
+                ws_prng_bytes(mut rng, n)
+            }
+            let total_len = list.len(full)
+            let frags = 1u64 + (ws_prng_next(mut rng) % 5u64)
+            let mut offset = 0u64
+            for f in 0u64 .. frags {
+                let fin = f + 1 == frags
+                let op: u8 = if f == 0 {
+                    if is_text {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                } else {
+                    0u8
+                }
+                let next_off = if fin {
+                    total_len
+                } else if offset >= total_len {
+                    total_len
+                } else if ws_prng_next(mut rng) % 5 == 0 {
+                    offset
+                } else {
+                    offset + (ws_prng_next(mut rng) % (total_len - offset + 1))
+                }
+                let frag = clone(list.slice(full, offset, next_off))
+                offset = next_off
+                let mask = ws_prng_mask(mut rng)
+                ws_ref_push_frame(mut ref_wire, fin, 0, op, is_server, mask, frag)
+                if is_server {
+                    assert(
+                        std.websocket.encode_client(mut cli_enc, mut enc_wire, fin, op, frag, mask)
+                            == Ok(()),
+                    )
+                } else {
+                    assert(
+                        std.websocket.encode_server(mut srv_enc, mut enc_wire, fin, op, frag)
+                            == Ok(()),
+                    )
+                }
+                frame_total += 1
+
+                if !fin && ws_prng_next(mut rng) % 2 == 0 {
+                    let ctrl_op: u8 = if ws_prng_next(mut rng) % 2 == 0 {
+                        9u8
+                    } else {
+                        10u8
+                    }
+                    let clen = ws_prng_next(mut rng) % 126u64
+                    let cbody = ws_prng_bytes(mut rng, clen)
+                    let cmask = ws_prng_mask(mut rng)
+                    ws_ref_push_frame(mut ref_wire, true, 0, ctrl_op, is_server, cmask, cbody)
+                    if is_server {
+                        assert(
+                            std.websocket.encode_client(
+                                mut cli_enc,
+                                mut enc_wire,
+                                true,
+                                ctrl_op,
+                                cbody,
+                                cmask,
+                            )
+                                == Ok(()),
+                        )
+                    } else {
+                        assert(
+                            std.websocket.encode_server(
+                                mut srv_enc,
+                                mut enc_wire,
+                                true,
+                                ctrl_op,
+                                cbody,
+                            )
+                                == Ok(()),
+                        )
+                    }
+                    frame_total += 1
+                    list.push(mut exp_kinds, int.widen(ctrl_op))
+                    list.push(mut exp_bodies, take cbody)
+                }
+            }
+            list.push(
+                mut exp_kinds,
+                if is_text {
+                    1u16
+                } else {
+                    2u16
+                },
+            )
+            list.push(mut exp_bodies, take full)
+        }
+
+        let do_close = trial % 3 == 0
+        if do_close {
+            let mut close_body: Bytes = list.new()
+            if trial % 6 == 0 {
+                let code = valid_codes[ws_prng_next(mut rng) % 8]
+                list.push(mut close_body, int.truncate(code >> 8))
+                list.push(mut close_body, int.truncate(code))
+                let rsc = ws_prng_next(mut rng) % 20u64
+                let reason = ws_prng_utf8(mut rng, rsc)
+                if list.len(reason) <= 123 {
+                    list.append(mut close_body, reason)
+                }
+            }
+            let cmask = ws_prng_mask(mut rng)
+            ws_ref_push_frame(mut ref_wire, true, 0, 8, is_server, cmask, close_body)
+            if is_server {
+                assert(
+                    std.websocket.encode_client(
+                        mut cli_enc,
+                        mut enc_wire,
+                        true,
+                        8,
+                        close_body,
+                        cmask,
+                    )
+                        == Ok(()),
+                )
+            } else {
+                assert(
+                    std.websocket.encode_server(mut srv_enc, mut enc_wire, true, 8, close_body)
+                        == Ok(()),
+                )
+            }
+            frame_total += 1
+            list.push(mut exp_kinds, 8u16)
+            list.push(mut exp_bodies, take close_body)
+        }
+
+        assert(ref_wire == enc_wire)
+        let mut wire_with_tail = clone(ref_wire)
+        if do_close {
+            ws_ref_push_frame(
+                mut wire_with_tail,
+                true,
+                0,
+                2,
+                is_server,
+                ws_prng_mask(mut rng),
+                b"ignored-after-close",
+            )
+        }
+        ws_decode_stream_checked(
+            role,
+            4096,
+            wire_with_tail,
+            exp_kinds,
+            exp_bodies,
+            frame_total,
+            do_close,
+            0,
+            10 + trial,
+        )
+        ws_decode_stream_checked(
+            role,
+            4096,
+            wire_with_tail,
+            exp_kinds,
+            exp_bodies,
+            frame_total,
+            do_close,
+            1,
+            100 + trial,
+        )
+        ws_decode_stream_checked(
+            role,
+            4096,
+            wire_with_tail,
+            exp_kinds,
+            exp_bodies,
+            frame_total,
+            do_close,
+            2,
+            200 + trial,
+        )
+        ws_decode_stream_checked(
+            role,
+            4096,
+            wire_with_tail,
+            exp_kinds,
+            exp_bodies,
+            frame_total,
+            do_close,
+            3,
+            300 + trial,
+        )
+    }
+
+    let payload64k = ws_prng_bytes(mut rng, 65536)
+    let mask64k = ws_prng_mask(mut rng)
+    let mut wire64k: Bytes = list.new()
+    ws_ref_push_frame(mut wire64k, true, 0, 2, true, mask64k, payload64k)
+    let mut enc64k = std.websocket.client_encoder(65536)
+    let mut enc64k_wire: Bytes = list.new()
+    assert(
+        std.websocket.encode_client(mut enc64k, mut enc64k_wire, true, 2, payload64k, mask64k)
+            == Ok(()),
+    )
+    assert(wire64k == enc64k_wire)
+    let mut exp_k64: List[u16] = list.new()
+    list.push(mut exp_k64, 2u16)
+    let mut exp_b64: List[Bytes] = list.new()
+    list.push(mut exp_b64, take payload64k)
+    ws_decode_stream_checked(Server, 65536, wire64k, exp_k64, exp_b64, 1, false, 3, 999)
+}
+
+@test
+fn ws_rfc6455_header_opcode_rsv_mask_smuggling_oracle() {
+    let mut rng = 0xbad06455u64
+    let mask: Inline[u8, 4] = [0x12, 0x34, 0x56, 0x78]
+    let roles: Inline[std.websocket.Role, 2] = [Server, Client]
+
+    for role in roles {
+        let expect_masked = role == Server
+        for fragmented in [false, true] {
+            for op_u64 in 0u64 .. 16 {
+                let op: u8 = int.truncate(op_u64)
+                for fin in [false, true] {
+                    for rsv_u64 in 0u64 .. 8 {
+                        let rsv: u8 = int.truncate(rsv_u64)
+                        for masked in [false, true] {
+                            let valid_op = op == 0
+                                || op == 1
+                                || op == 2
+                                || op == 8
+                                || op == 9
+                                || op == 10
+                            let ctrl = op >= 8
+                            let legal = rsv == 0
+                                && masked == expect_masked
+                                && valid_op
+                                && (!ctrl || fin)
+                                && (op != 0 || fragmented)
+                                && ((op != 1 && op != 2) || !fragmented)
+                            if legal {
+                                continue
+                            }
+                            let mut wire: Bytes = list.new()
+                            if fragmented {
+                                ws_ref_push_frame(mut wire, false, 0, 2, expect_masked, mask, b"a")
+                            }
+                            ws_ref_push_frame(mut wire, fin, rsv, op, masked, mask, b"")
+                            assert(ws_decode_reject_code(role, 256, wire, false) == 1002u16)
+                            if rsv <= 1 && (op == 0 || op == 1 || op == 3 || op == 8 || op == 9) {
+                                assert(ws_decode_reject_code(role, 256, wire, true) == 1002u16)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for ctrl_op in [8u8, 9u8, 10u8] {
+            for bad_tag in [126u8, 127u8] {
+                let mut wire: Bytes = list.new()
+                list.push(mut wire, 0x80u8 | ctrl_op)
+                list.push(
+                    mut wire,
+                    bad_tag
+                        | if expect_masked {
+                            0x80u8
+                        } else {
+                            0u8
+                        },
+                )
+                list.fill(mut wire, 12, 0u8)
+                assert(ws_decode_reject_code(role, 65536, wire, false) == 1002u16)
+                assert(ws_decode_reject_code(role, 65536, wire, true) == 1002u16)
+            }
+        }
+
+        let mbit: u8 = if expect_masked {
+            0x80u8
+        } else {
+            0u8
+        }
+        for bad16 in 0u64 .. 126 {
+            let mut wire: Bytes = list.with_capacity(8)
+            list.push(mut wire, 0x82u8)
+            list.push(mut wire, mbit | 126u8)
+            list.push(mut wire, int.truncate(bad16 >> 8))
+            list.push(mut wire, int.truncate(bad16))
+            list.fill(mut wire, 4, 0u8)
+            assert(ws_decode_reject_code(role, 65536, wire, false) == 1002u16)
+            if bad16 == 0 || bad16 == 125 {
+                assert(ws_decode_reject_code(role, 65536, wire, true) == 1002u16)
+            }
+        }
+
+        let bad64_edges: Inline[u64, 10] = [0, 1, 125, 126, 127, 255, 256, 1024, 65534, 65535]
+        for bad64 in bad64_edges {
+            let mut wire: Bytes = list.with_capacity(14)
+            list.push(mut wire, 0x82u8)
+            list.push(mut wire, mbit | 127u8)
+            for i in 0u64 .. 8 {
+                list.push(mut wire, int.truncate(bad64 >> ((7u64 - i) * 8u64)))
+            }
+            list.fill(mut wire, 4, 0u8)
+            assert(ws_decode_reject_code(role, 65536, wire, false) == 1002u16)
+            if bad64 == 0 || bad64 == 65535 {
+                assert(ws_decode_reject_code(role, 65536, wire, true) == 1002u16)
+            }
+        }
+        for _ in 0u64 .. 32 {
+            let bad64 = ws_prng_next(mut rng) % 65536u64
+            let mut wire: Bytes = list.with_capacity(14)
+            list.push(mut wire, 0x82u8)
+            list.push(mut wire, mbit | 127u8)
+            for i in 0u64 .. 8 {
+                list.push(mut wire, int.truncate(bad64 >> ((7u64 - i) * 8u64)))
+            }
+            list.fill(mut wire, 4, 0u8)
+            assert(ws_decode_reject_code(role, 65536, wire, false) == 1002u16)
+        }
+
+        let msb_edges: Inline[
+            u64,
+            4,
+        ] = [
+            0x8000000000000000u64,
+            0x8000000000010000u64,
+            0x8000000000000001u64,
+            0xffffffffffffffffu64,
+        ]
+        for msb in msb_edges {
+            let mut wire: Bytes = list.with_capacity(14)
+            list.push(mut wire, 0x82u8)
+            list.push(mut wire, mbit | 127u8)
+            for i in 0u64 .. 8 {
+                list.push(mut wire, int.truncate(msb >> ((7u64 - i) * 8u64)))
+            }
+            list.fill(mut wire, 4, 0u8)
+            assert(ws_decode_reject_code(role, 65536, wire, false) == 1002u16)
+            assert(ws_decode_reject_code(role, 65536, wire, true) == 1002u16)
+        }
+        for _ in 0u64 .. 32 {
+            let msb = 0x8000000000000000u64 | ws_prng_next(mut rng)
+            let mut wire: Bytes = list.with_capacity(14)
+            list.push(mut wire, 0x82u8)
+            list.push(mut wire, mbit | 127u8)
+            for i in 0u64 .. 8 {
+                list.push(mut wire, int.truncate(msb >> ((7u64 - i) * 8u64)))
+            }
+            list.fill(mut wire, 4, 0u8)
+            assert(ws_decode_reject_code(role, 65536, wire, false) == 1002u16)
+        }
+
+        let mut over_single: Bytes = list.new()
+        ws_ref_push_frame(mut over_single, true, 0, 2, expect_masked, mask, list.filled(65, 0x41u8))
+        assert(ws_decode_reject_code(role, 64, over_single, false) == 1009u16)
+        assert(ws_decode_reject_code(role, 64, over_single, true) == 1009u16)
+
+        let mut over_frag: Bytes = list.new()
+        ws_ref_push_frame(mut over_frag, false, 0, 2, expect_masked, mask, list.filled(40, 0x41u8))
+        ws_ref_push_frame(mut over_frag, true, 0, 0, expect_masked, mask, list.filled(25, 0x42u8))
+        assert(ws_decode_reject_code(role, 64, over_frag, false) == 1009u16)
+        assert(ws_decode_reject_code(role, 64, over_frag, true) == 1009u16)
+    }
+}
+
+@test
+fn ws_rfc6455_close_code_and_reason_exhaustive_oracle() {
+    let mask: Inline[u8, 4] = [0x37, 0xfa, 0x21, 0x3d]
+    let mut frame_unmasked: Bytes = list.filled(4, 0u8)
+    frame_unmasked[0] = 0x88u8
+    frame_unmasked[1] = 0x02u8
+    let mut frame_masked: Bytes = list.filled(8, 0u8)
+    frame_masked[0] = 0x88u8
+    frame_masked[1] = 0x82u8
+    frame_masked[2] = mask[0]
+    frame_masked[3] = mask[1]
+    frame_masked[4] = mask[2]
+    frame_masked[5] = mask[3]
+
+    for code_u64 in 0u64 .. 65536 {
+        let code: u16 = int.truncate(code_u64)
+        let hi: u8 = int.truncate(code >> 8)
+        let lo: u8 = int.truncate(code)
+        let expected: u16 = if ws_is_valid_close_code(code) {
+            8u16
+        } else {
+            1002u16
+        }
+        if code_u64 % 2 == 0 {
+            frame_unmasked[2] = hi
+            frame_unmasked[3] = lo
+            assert(first(frame_unmasked, Client, 256) == expected)
+        } else {
+            frame_masked[6] = hi ^ mask[0]
+            frame_masked[7] = lo ^ mask[1]
+            assert(first(frame_masked, Server, 256) == expected)
+        }
+    }
+
+    for b_u64 in 0u64 .. 256 {
+        let mut one: Bytes = list.with_capacity(3)
+        list.push(mut one, 0x88u8)
+        list.push(mut one, 0x01u8)
+        list.push(mut one, int.truncate(b_u64))
+        assert(first(one, Client, 256) == 1002u16)
+    }
+
+    let boundary_codes: Inline[
+        u16,
+        16,
+    ] = [
+        0,
+        999,
+        1000,
+        1003,
+        1004,
+        1005,
+        1006,
+        1007,
+        1014,
+        1015,
+        1016,
+        2999,
+        3000,
+        4999,
+        5000,
+        65535,
+    ]
+    for code in boundary_codes {
+        let mut body: Bytes = list.with_capacity(2)
+        list.push(mut body, int.truncate(code >> 8))
+        list.push(mut body, int.truncate(code))
+        let mut se = std.websocket.server_encoder(256)
+        let mut ce = std.websocket.client_encoder(256)
+        let mut out_s: Bytes = list.new()
+        let mut out_c: Bytes = list.new()
+        if ws_is_valid_close_code(code) {
+            assert(std.websocket.encode_server(mut se, mut out_s, true, 8, body) == Ok(()))
+            assert(std.websocket.encode_client(mut ce, mut out_c, true, 8, body, mask) == Ok(()))
+        } else {
+            assert(std.websocket.encode_server(mut se, mut out_s, true, 8, body) == Error(1002))
+            assert(
+                std.websocket.encode_client(mut ce, mut out_c, true, 8, body, mask) == Error(1002),
+            )
+        }
+    }
+
+    let bad_reasons: Inline[
+        Bytes,
+        10,
+    ] = [
+        b"\x80",
+        b"\xc0\x80",
+        b"\xc1\xbf",
+        b"\xe0\x80\x80",
+        b"\xed\xa0\x80",
+        b"\xed\xbf\xbf",
+        b"\xf0\x80\x80\x80",
+        b"\xf4\x90\x80\x80",
+        b"\xe2\x82",
+        b"ok\xf0\x9f\x98",
+    ]
+    for reason in bad_reasons {
+        let mut body: Bytes = list.with_capacity(2 + list.len(reason))
+        list.append(mut body, b"\x03\xe8")
+        list.append(mut body, reason)
+        let mut se = std.websocket.server_encoder(256)
+        let mut ce = std.websocket.client_encoder(256)
+        let mut dummy: Bytes = list.new()
+        assert(std.websocket.encode_server(mut se, mut dummy, true, 8, body) == Error(1007))
+        assert(std.websocket.encode_client(mut ce, mut dummy, true, 8, body, mask) == Error(1007))
+
+        let roles: Inline[std.websocket.Role, 2] = [Server, Client]
+        for role in roles {
+            let mut wire: Bytes = list.new()
+            ws_ref_push_frame(mut wire, true, 0, 8, role == Server, mask, body)
+            assert(ws_decode_reject_code(role, 256, wire, false) == 1007u16)
+            assert(ws_decode_reject_code(role, 256, wire, true) == 1007u16)
+        }
+    }
+}
+
+@test
+fn ws_rfc6455_split_utf8_and_random_wire_fuzz() {
+    let mut rng = 0x0f786455u64
+    let mask: Inline[u8, 4] = [0x9a, 0xbc, 0xde, 0xf1]
+    let bad_utf8: Inline[
+        Bytes,
+        14,
+    ] = [
+        b"\xc0\x80",
+        b"\xc0\xaf",
+        b"\xc1\xbf",
+        b"\xe0\x80\x80",
+        b"\xe0\x9f\xbf",
+        b"\xed\xa0\x80",
+        b"\xed\xad\xbf",
+        b"\xed\xb0\x80",
+        b"\xed\xbf\xbf",
+        b"\xf0\x80\x80\x80",
+        b"\xf0\x8f\xbf\xbf",
+        b"\xf4\x90\x80\x80",
+        b"\x80",
+        b"\xe2\x82",
+    ]
+
+    for bad in bad_utf8 {
+        let mut full: Bytes = list.with_capacity(6 + list.len(bad) + 2)
+        list.append(mut full, b"\xe2\x82\xac")
+        list.append(mut full, bad)
+        if list.len(bad) > 2 || bad[0] != 0xe2 {
+            list.append(mut full, b"xy")
+        }
+        let n = list.len(full)
+        let roles: Inline[std.websocket.Role, 2] = [Server, Client]
+        for cut in 1u64 .. n {
+            for role in roles {
+                let masked = role == Server
+                let mut wire: Bytes = list.new()
+                ws_ref_push_frame(
+                    mut wire,
+                    false,
+                    0,
+                    1,
+                    masked,
+                    mask,
+                    clone(list.slice(full, 0, cut)),
+                )
+                ws_ref_push_frame(mut wire, true, 0, 9, masked, mask, b"ping")
+                ws_ref_push_frame(mut wire, false, 0, 0, masked, mask, b"")
+                ws_ref_push_frame(mut wire, true, 0, 10, masked, mask, b"pong")
+                ws_ref_push_frame(
+                    mut wire,
+                    true,
+                    0,
+                    0,
+                    masked,
+                    mask,
+                    clone(list.slice(full, cut, n)),
+                )
+                assert(ws_decode_reject_code(role, 256, wire, false) == 1007u16)
+                if cut == 1 || cut == 3 || cut + 1 == n {
+                    assert(ws_decode_reject_code(role, 256, wire, true) == 1007u16)
+                }
+            }
+
+            let mut se = std.websocket.server_encoder(256)
+            let mut out: Bytes = list.new()
+            let r1 = std.websocket.encode_server(
+                mut se,
+                mut out,
+                false,
+                1,
+                clone(list.slice(full, 0, cut)),
+            )
+            if r1 == Ok(()) {
+                assert(
+                    std.websocket.encode_server(
+                        mut se,
+                        mut out,
+                        true,
+                        0,
+                        clone(list.slice(full, cut, n)),
+                    )
+                        == Error(1007),
+                )
+            } else {
+                assert(r1 == Error(1007))
+            }
+        }
+    }
+
+    for trial in 0u64 .. 400 {
+        let role: std.websocket.Role = if trial % 2 == 0 {
+            Server
+        } else {
+            Client
+        }
+        let max_frame: u64 = if trial % 3 == 0 {
+            64u64
+        } else {
+            1024u64
+        }
+        let n = ws_prng_next(mut rng) % 200u64
+        let raw = ws_prng_bytes(mut rng, n)
+        let mut d = std.websocket.decoder(role, max_frame)
+        let mut pos = 0u64
+        let mut terminated = false
+        while pos < n {
+            let step = ws_prng_next(mut rng) % 19u64
+            let end = order.min(n, pos + step)
+            let chunk = list.slice(raw, pos, end)
+            let mut at = 0u64
+            let mut steps = 0u64
+            loop {
+                steps += 1
+                assert(steps <= 512)
+                let ev = std.websocket.next(mut d, chunk, mut at)
+                let k = event(ev)
+                if k == 0u16 {
+                    assert(!terminated)
+                    assert(at == list.len(chunk))
+                    break
+                }
+                if k == 65535u16 {
+                    assert(terminated)
+                    break
+                }
+                if k == 8u16 || (k >= 1000u16 && k < 65535u16) {
+                    terminated = true
+                    let mut at2 = 0u64
+                    assert(event(std.websocket.next(mut d, b"\x82\x00", mut at2)) == 65535u16)
+                    break
+                }
+            }
+            pos = end
+        }
+    }
+}

@@ -362,3 +362,839 @@ fn handshake_push_partial_shift_compacts_in_place() {
     assert(mlast.msg_type == 0x0b && mlast.body == b"\x55\x66\x77\x88")
     assert(!std.tls_record.handshake_pending(buf))
 }
+
+fn tls_prng_next(mut state: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+fn tls_prng_bytes(mut state: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut out, int.truncate(tls_prng_next(mut state)))
+    }
+    take out
+}
+
+fn tls13_nonce(iv: Bytes, seq: u64) -> Bytes {
+    let mut nonce = clone(iv)
+    for i in 0u64 .. 8 {
+        let shift = (7u64 - i) * 8u64
+        nonce[4u64 + i] = nonce[4u64 + i] ^ int.truncate(seq >> shift)
+    }
+    take nonce
+}
+
+fn tls13_seal(cipher: u16, key: Bytes, nonce: Bytes, aad: Bytes, inner: Bytes) -> Bytes {
+    if cipher == std.tls_record.SUITE_CHACHA20_POLY1305_SHA256 {
+        result.unwrap(std.tls_aead.chacha20_poly1305_seal(key, nonce, aad, inner))
+    } else {
+        result.unwrap(std.tls_aead.aes_gcm_seal(key, nonce, aad, inner))
+    }
+}
+
+fn tls13_open(
+    cipher: u16,
+    key: Bytes,
+    nonce: Bytes,
+    aad: Bytes,
+    ct: Bytes,
+) -> Result[Bytes, std.tls_aead.AeadError] {
+    if cipher == std.tls_record.SUITE_CHACHA20_POLY1305_SHA256 {
+        std.tls_aead.chacha20_poly1305_open(key, nonce, aad, ct)
+    } else {
+        std.tls_aead.aes_gcm_open(key, nonce, aad, ct)
+    }
+}
+
+fn verify_plaintext_chunked(
+    wire: Bytes,
+    expected_types: List[u8],
+    expected_bodies: List[Bytes],
+    mode: u64,
+    seed: u64,
+) {
+    let mut rng = seed
+    let mut rx: Bytes = list.new()
+    let mut at = 0u64
+    let mut pos = 0u64
+    let total = list.len(wire)
+    let mut rec_idx = 0u64
+    while pos < total {
+        let step = if mode == 1 {
+            1u64
+        } else if mode == 2 {
+            2u64
+        } else {
+            tls_prng_next(mut rng) % 29u64
+        }
+        let end = order.min(total, pos + step)
+        if end > pos {
+            list.append(mut rx, list.slice(wire, pos, end))
+        }
+        pos = end
+        loop {
+            let parsed = result.unwrap(std.tls_record.next_record(rx, at, false, false))
+            match parsed {
+                None => break,
+                Some(rec) => {
+                    assert(rec_idx < list.len(expected_types))
+                    assert(rec.content_type == expected_types[rec_idx])
+                    assert(list.slice(rx, rec.body_start, rec.body_end) == expected_bodies[rec_idx])
+                    at = rec.next
+                    rec_idx += 1
+                },
+            }
+        }
+    }
+    assert(rec_idx == list.len(expected_types))
+    assert(at == total)
+    assert(option.is_none(result.unwrap(std.tls_record.next_record(rx, at, false, false))))
+}
+
+@test
+fn tls_record_plaintext_chunked_roundtrip_fuzz() {
+    let mut rng = 0x51a7b3c9d001u64
+    let types: Inline[
+        u8,
+        3,
+    ] = [std.tls_record.HANDSHAKE, std.tls_record.ALERT, std.tls_record.CHANGE_CIPHER_SPEC]
+    let edge_lens: Inline[u64, 11] = [0, 1, 2, 3, 5, 16, 17, 255, 1024, 4096, 16384]
+    let mut wire: Bytes = list.new()
+    let mut exp_types: List[u8] = list.new()
+    let mut exp_bodies: List[Bytes] = list.new()
+    for i in 0u64 .. 11 {
+        let ct = types[i % 3]
+        let body = tls_prng_bytes(mut rng, edge_lens[i])
+        assert(result.is_ok(std.tls_record.encode_plaintext_record(ct, body, mut wire)))
+        list.push(mut exp_types, ct)
+        list.push(mut exp_bodies, take body)
+    }
+    for _ in 0u64 .. 40 {
+        let ct = types[tls_prng_next(mut rng) % 3]
+        let n = tls_prng_next(mut rng) % 320u64
+        let body = tls_prng_bytes(mut rng, n)
+        assert(result.is_ok(std.tls_record.encode_plaintext_record(ct, body, mut wire)))
+        list.push(mut exp_types, ct)
+        list.push(mut exp_bodies, take body)
+    }
+    verify_plaintext_chunked(wire, exp_types, exp_bodies, 2, 11)
+    verify_plaintext_chunked(wire, exp_types, exp_bodies, 3, 29)
+
+    let mut small_wire: Bytes = list.new()
+    let mut small_types: List[u8] = list.new()
+    let mut small_bodies: List[Bytes] = list.new()
+    for _ in 0u64 .. 24 {
+        let ct = types[tls_prng_next(mut rng) % 3]
+        let n = tls_prng_next(mut rng) % 48u64
+        let body = tls_prng_bytes(mut rng, n)
+        assert(result.is_ok(std.tls_record.encode_plaintext_record(ct, body, mut small_wire)))
+        list.push(mut small_types, ct)
+        list.push(mut small_bodies, take body)
+    }
+    verify_plaintext_chunked(small_wire, small_types, small_bodies, 1, 7)
+
+    let mut hs_stream: Bytes = list.new()
+    let mut hs_types: List[u8] = list.new()
+    let mut hs_bodies: List[Bytes] = list.new()
+    for i in 0u64 .. 32 {
+        let mtype: u8 = int.truncate((tls_prng_next(mut rng) % 255u64) + 1u64)
+        let mlen: u64 = if i == 0 {
+            0u64
+        } else if i == 1 {
+            1u64
+        } else if i == 2 {
+            256u64
+        } else {
+            tls_prng_next(mut rng) % 140u64
+        }
+        let body = tls_prng_bytes(mut rng, mlen)
+        list.push(mut hs_stream, mtype)
+        list.push(mut hs_stream, int.truncate(mlen >> 16))
+        list.push(mut hs_stream, int.truncate(mlen >> 8))
+        list.push(mut hs_stream, int.truncate(mlen))
+        list.append(mut hs_stream, body)
+        list.push(mut hs_types, mtype)
+        list.push(mut hs_bodies, take body)
+    }
+    for mode in [1u64, 2u64, 3u64] {
+        let mut hb = std.tls_record.handshake_buffer()
+        let mut pos = 0u64
+        let mut got = 0u64
+        let mut chunk_rng = 0x7711u64 + mode
+        let total = list.len(hs_stream)
+        while pos < total {
+            let step = if mode == 1 {
+                1u64
+            } else if mode == 2 {
+                2u64
+            } else {
+                (tls_prng_next(mut chunk_rng) % 19u64) + 1u64
+            }
+            let end = order.min(total, pos + step)
+            assert(result
+                .is_ok(std.tls_record.handshake_push(mut hb, list.slice(hs_stream, pos, end))))
+            pos = end
+            loop {
+                match result.unwrap(std.tls_record.handshake_next(mut hb)) {
+                    None => break,
+                    Some(msg) => {
+                        assert(got < list.len(hs_types))
+                        assert(msg.msg_type == hs_types[got])
+                        assert(msg.body == hs_bodies[got])
+                        got += 1
+                    },
+                }
+            }
+        }
+        assert(got == list.len(hs_types))
+        assert(!std.tls_record.handshake_pending(hb))
+    }
+
+    let mut hb_err = std.tls_record.handshake_buffer()
+    assert(
+        match std.tls_record.handshake_push(mut hb_err, b"\x01\x01\x00\x00") {
+            Ok(()) => match std.tls_record.handshake_next(mut hb_err) {
+                Error(DecodeError) => true,
+                _ => false,
+            },
+            _ => false,
+        },
+    )
+    let mut hb_cap = std.tls_record.handshake_buffer()
+    let big_chunk = list.filled(40000, 0xaau8)
+    assert(result.is_ok(std.tls_record.handshake_push(mut hb_cap, big_chunk)))
+    assert(
+        match std.tls_record.handshake_push(mut hb_cap, list.filled(30000, 0xbbu8)) {
+            Error(DecodeError) => true,
+            _ => false,
+        },
+    )
+}
+
+fn verify_encrypted_chunked(
+    cipher: u16,
+    key: Bytes,
+    iv: Bytes,
+    wire: Bytes,
+    expected_types: List[u8],
+    expected_bodies: List[Bytes],
+    expected_ccs: List[u64],
+    rotate_at: u64,
+    key2: Bytes,
+    iv2: Bytes,
+    mode: u64,
+    seed: u64,
+) {
+    let mut rng = seed
+    let mut st = result.unwrap(std.tls_record.record_state(cipher, true, false))
+    let mut rx: Bytes = list.new()
+    let mut at = 0u64
+    let mut pos = 0u64
+    let total = list.len(wire)
+    let mut app_idx = 0u64
+    let mut ccs_seen = 0u64
+    let mut rotated = false
+    while pos < total {
+        let step = if mode == 1 {
+            1u64
+        } else if mode == 2 {
+            2u64
+        } else {
+            tls_prng_next(mut rng) % 37u64
+        }
+        let end = order.min(total, pos + step)
+        if end > pos {
+            list.append(mut rx, list.slice(wire, pos, end))
+        }
+        pos = end
+        loop {
+            let parsed = result.unwrap(std.tls_record.next_record(rx, at, true, false))
+            match parsed {
+                None => break,
+                Some(rec) => {
+                    if rec.content_type == std.tls_record.CHANGE_CIPHER_SPEC {
+                        let ccs_body = list.slice(rx, rec.body_start, rec.body_end)
+                        assert(std.tls_record.valid_ccs(ccs_body, true, false))
+                        assert(ccs_seen < list.len(expected_ccs))
+                        assert(expected_ccs[ccs_seen] == app_idx)
+                        ccs_seen += 1
+                    } else {
+                        assert(rec.content_type == std.tls_record.APPLICATION_DATA)
+                        assert(app_idx < list.len(expected_types))
+                        if !rotated && app_idx == rotate_at {
+                            std.tls_record.rotate_recv_key(mut st)
+                            rotated = true
+                        }
+                        let seq = result.unwrap(std.tls_record.take_recv_seq(mut st))
+                        let active_key = if rotated {
+                            view key2
+                        } else {
+                            view key
+                        }
+                        let active_iv = if rotated {
+                            view iv2
+                        } else {
+                            view iv
+                        }
+                        let nonce = tls13_nonce(active_iv, seq)
+                        let aad = list.slice(rx, at, rec.body_start)
+                        let ct = list.slice(rx, rec.body_start, rec.body_end)
+                        let plain = result.unwrap(tls13_open(cipher, active_key, nonce, aad, ct))
+                        let inner = result.unwrap(std.tls_record.unpad_inner(plain))
+                        assert(inner.content_type == expected_types[app_idx])
+                        assert(list.slice(plain, 0, inner.length) == expected_bodies[app_idx])
+                        app_idx += 1
+                    }
+                    at = rec.next
+                },
+            }
+        }
+    }
+    assert(app_idx == list.len(expected_types))
+    assert(ccs_seen == list.len(expected_ccs))
+    assert(at == total)
+    assert(option.is_none(result.unwrap(std.tls_record.next_record(rx, at, true, false))))
+}
+
+@test
+fn tls_record_encrypted_aead_chunked_roundtrip_fuzz() {
+    let mut rng = 0x8446c1f00001u64
+    let suites: Inline[
+        (u16, u64),
+        3,
+    ] = [
+        (std.tls_record.SUITE_AES_128_GCM_SHA256, 16u64),
+        (std.tls_record.SUITE_AES_256_GCM_SHA384, 32u64),
+        (std.tls_record.SUITE_CHACHA20_POLY1305_SHA256, 32u64),
+    ]
+    let inner_types: Inline[
+        u8,
+        4,
+    ] = [std.tls_record.APPLICATION_DATA, std.tls_record.HANDSHAKE, std.tls_record.ALERT, 0xffu8]
+    for (cipher, key_len) in suites {
+        let key1 = tls_prng_bytes(mut rng, key_len)
+        let iv1 = tls_prng_bytes(mut rng, 12)
+        let key2 = tls_prng_bytes(mut rng, key_len)
+        let iv2 = tls_prng_bytes(mut rng, 12)
+        let mut send_st = result.unwrap(std.tls_record.record_state(cipher, false, false))
+        let mut wire: Bytes = list.new()
+        let mut exp_types: List[u8] = list.new()
+        let mut exp_bodies: List[Bytes] = list.new()
+        let mut exp_ccs: List[u64] = list.new()
+        let rotate_at = 10u64
+
+        for i in 0u64 .. 22 {
+            if i == 3 || i == 12 {
+                assert(result
+                    .is_ok(std.tls_record.encode_plaintext_record(
+                    std.tls_record.CHANGE_CIPHER_SPEC,
+                    b"\x01",
+                    mut wire,
+                )))
+                list.push(mut exp_ccs, i)
+            }
+            if i == rotate_at {
+                std.tls_record.rotate_send_key(mut send_st)
+            }
+            let seq = result.unwrap(std.tls_record.take_send_seq(mut send_st))
+            let (payload_len, pad_len) = if i == 0 {
+                (0u64, 0u64)
+            } else if i == 1 {
+                (0u64, 31u64)
+            } else if i == 2 {
+                (1u64, 0u64)
+            } else if i == 3 {
+                (15u64, 17u64)
+            } else if i == 4 {
+                (16u64, 16u64)
+            } else if i == 5 {
+                (31u64, 1u64)
+            } else if i == 6 {
+                (64u64, 63u64)
+            } else if i == 20 {
+                (std.tls_record.MAX_PLAINTEXT, 0u64)
+            } else if i == 21 {
+                (std.tls_record.MAX_PLAINTEXT - 40u64, 40u64)
+            } else {
+                let p = tls_prng_next(mut rng) % 180u64
+                let z = tls_prng_next(mut rng) % 64u64
+                (p, z)
+            }
+            let ct = inner_types[i % 4]
+            let payload = tls_prng_bytes(mut rng, payload_len)
+            let mut inner: Bytes = list.with_capacity(payload_len + 1 + pad_len)
+            list.append(mut inner, payload)
+            list.push(mut inner, ct)
+            list.fill(mut inner, pad_len, 0u8)
+
+            let active_key = if i >= rotate_at {
+                view key2
+            } else {
+                view key1
+            }
+            let active_iv = if i >= rotate_at {
+                view iv2
+            } else {
+                view iv1
+            }
+            let nonce = tls13_nonce(active_iv, seq)
+            let mut aad: Bytes = list.with_capacity(5)
+            assert(result
+                .is_ok(std.tls_record.encode_outer_header(
+                list.len(inner) + std.tls_record.TAG_LEN,
+                mut aad,
+            )))
+            let sealed = tls13_seal(cipher, active_key, nonce, aad, inner)
+            list.append(mut wire, aad)
+            list.append(mut wire, sealed)
+            list.push(mut exp_types, ct)
+            list.push(mut exp_bodies, take payload)
+        }
+        verify_encrypted_chunked(
+            cipher,
+            key1,
+            iv1,
+            wire,
+            exp_types,
+            exp_bodies,
+            exp_ccs,
+            rotate_at,
+            key2,
+            iv2,
+            2,
+            101 + int.widen(cipher),
+        )
+        verify_encrypted_chunked(
+            cipher,
+            key1,
+            iv1,
+            wire,
+            exp_types,
+            exp_bodies,
+            exp_ccs,
+            rotate_at,
+            key2,
+            iv2,
+            3,
+            202 + int.widen(cipher),
+        )
+
+        let mut tiny_wire: Bytes = list.new()
+        let mut tiny_types: List[u8] = list.new()
+        let mut tiny_bodies: List[Bytes] = list.new()
+        let mut tiny_ccs: List[u64] = list.new()
+        let mut tiny_st = result.unwrap(std.tls_record.record_state(cipher, false, false))
+        for j in 0u64 .. 6 {
+            let seq = result.unwrap(std.tls_record.take_send_seq(mut tiny_st))
+            let payload = tls_prng_bytes(mut rng, (j * 13u64) % 41u64)
+            let pad = j * 3u64
+            let ct = inner_types[j % 4]
+            let mut inner: Bytes = list.with_capacity(list.len(payload) + 1 + pad)
+            list.append(mut inner, payload)
+            list.push(mut inner, ct)
+            list.fill(mut inner, pad, 0u8)
+            let nonce = tls13_nonce(iv1, seq)
+            let mut aad: Bytes = list.with_capacity(5)
+            assert(result
+                .is_ok(std.tls_record.encode_outer_header(
+                list.len(inner) + std.tls_record.TAG_LEN,
+                mut aad,
+            )))
+            let sealed = tls13_seal(cipher, key1, nonce, aad, inner)
+            list.append(mut tiny_wire, aad)
+            list.append(mut tiny_wire, sealed)
+            list.push(mut tiny_types, ct)
+            list.push(mut tiny_bodies, take payload)
+        }
+        verify_encrypted_chunked(
+            cipher,
+            key1,
+            iv1,
+            tiny_wire,
+            tiny_types,
+            tiny_bodies,
+            tiny_ccs,
+            99,
+            key2,
+            iv2,
+            1,
+            303 + int.widen(cipher),
+        )
+    }
+}
+
+@test
+fn tls_record_wire_mutation_and_boundary_oracle() {
+    let mut rng = 0xdeadbeef0013u64
+
+    for ct_u64 in 0u64 .. 256 {
+        let ct: u8 = int.truncate(ct_u64)
+        let mut pt_rec: Bytes = list.with_capacity(6)
+        list.push(mut pt_rec, ct)
+        list.append(mut pt_rec, b"\x03\x03\x00\x01\xaa")
+        let pt_ok = ct == std.tls_record.CHANGE_CIPHER_SPEC
+            || ct == std.tls_record.ALERT
+            || ct == std.tls_record.HANDSHAKE
+        match std.tls_record.next_record(pt_rec, 0, false, false) {
+            Ok(Some(rec)) => assert(pt_ok && rec.content_type == ct && rec.next == 6),
+            Error(UnexpectedMessage) => assert(!pt_ok),
+            _ => fail("unexpected plaintext content type verdict"),
+        }
+
+        let mut enc_rec: Bytes = list.with_capacity(22)
+        list.push(mut enc_rec, ct)
+        list.append(mut enc_rec, b"\x03\x03\x00\x11")
+        list.fill(mut enc_rec, 17, 0x55)
+        let enc_ok = ct == std.tls_record.APPLICATION_DATA
+            || ct == std.tls_record.CHANGE_CIPHER_SPEC
+        match std.tls_record.next_record(enc_rec, 0, true, false) {
+            Ok(Some(rec)) => assert(enc_ok && rec.content_type == ct && rec.next == 22),
+            Error(UnexpectedMessage) => assert(!enc_ok),
+            _ => fail("unexpected encrypted content type verdict"),
+        }
+    }
+
+    let edge_versions: Inline[
+        (u8, u8),
+        11,
+    ] = [
+        (0, 0),
+        (2, 0),
+        (3, 0),
+        (3, 1),
+        (3, 2),
+        (3, 3),
+        (3, 4),
+        (3, 255),
+        (4, 3),
+        (255, 3),
+        (255, 255),
+    ]
+    for (major, minor) in edge_versions {
+        let mut pt_hdr: Bytes = list.with_capacity(6)
+        list.push(mut pt_hdr, std.tls_record.HANDSHAKE)
+        list.push(mut pt_hdr, major)
+        list.push(mut pt_hdr, minor)
+        list.append(mut pt_hdr, b"\x00\x01\xaa")
+        match std.tls_record.next_record(pt_hdr, 0, false, false) {
+            Ok(Some(_)) => assert(major == 3 && minor == 3),
+            Error(ProtocolVersion) => assert(!(major == 3 && minor == 3)),
+            _ => fail("unexpected plaintext version verdict"),
+        }
+        match std.tls_record.next_record(pt_hdr, 0, false, true) {
+            Ok(Some(_)) => assert(major == 3 && (minor == 3 || minor == 1)),
+            Error(ProtocolVersion) => assert(!(major == 3 && (minor == 3 || minor == 1))),
+            _ => fail("unexpected plaintext tls10 version verdict"),
+        }
+
+        let mut enc_hdr: Bytes = list.with_capacity(22)
+        list.push(mut enc_hdr, std.tls_record.APPLICATION_DATA)
+        list.push(mut enc_hdr, major)
+        list.push(mut enc_hdr, minor)
+        list.append(mut enc_hdr, b"\x00\x11")
+        list.fill(mut enc_hdr, 17, 0x33)
+        for allow10 in [false, true] {
+            match std.tls_record.next_record(enc_hdr, 0, true, allow10) {
+                Ok(Some(_)) => assert(major == 3 && minor == 3),
+                Error(ProtocolVersion) => assert(!(major == 3 && minor == 3)),
+                _ => fail("unexpected encrypted version verdict"),
+            }
+        }
+    }
+
+    let boundary_lens: Inline[
+        u64,
+        13,
+    ] = [0, 1, 15, 16, 17, 16383, 16384, 16385, 16639, 16640, 16641, 32768, 65535]
+    for blen in boundary_lens {
+        let mut pt_hdr: Bytes = list.with_capacity(5)
+        list.push(mut pt_hdr, std.tls_record.HANDSHAKE)
+        list.push(mut pt_hdr, 3)
+        list.push(mut pt_hdr, 3)
+        list.push(mut pt_hdr, int.truncate(blen >> 8))
+        list.push(mut pt_hdr, int.truncate(blen))
+        match std.tls_record.next_record(pt_hdr, 0, false, false) {
+            Error(RecordOverflow) => assert(blen > std.tls_record.MAX_PLAINTEXT),
+            Ok(None) => assert(blen > 0 && blen <= std.tls_record.MAX_PLAINTEXT),
+            Ok(Some(rec)) => assert(blen == 0 && rec.body_start == 5 && rec.body_end == 5),
+            _ => fail("unexpected plaintext length boundary verdict"),
+        }
+
+        let mut enc_hdr: Bytes = list.with_capacity(5)
+        list.push(mut enc_hdr, std.tls_record.APPLICATION_DATA)
+        list.push(mut enc_hdr, 3)
+        list.push(mut enc_hdr, 3)
+        list.push(mut enc_hdr, int.truncate(blen >> 8))
+        list.push(mut enc_hdr, int.truncate(blen))
+        match std.tls_record.next_record(enc_hdr, 0, true, false) {
+            Error(RecordOverflow) => assert(blen > std.tls_record.MAX_CIPHERTEXT),
+            Error(BadRecordMac) => assert(blen < std.tls_record.TAG_LEN + 1),
+            Ok(
+                None,
+            ) => assert(
+                blen >= std.tls_record.TAG_LEN + 1 && blen <= std.tls_record.MAX_CIPHERTEXT,
+            ),
+            _ => fail("unexpected encrypted length boundary verdict"),
+        }
+
+        let mut out_hdr: Bytes = list.new()
+        let enc_res = std.tls_record.encode_outer_header(blen, mut out_hdr)
+        if blen >= std.tls_record.TAG_LEN + 1 && blen <= std.tls_record.MAX_CIPHERTEXT {
+            assert(result.is_ok(enc_res) && list.len(out_hdr) == 5)
+        } else {
+            assert(
+                match enc_res {
+                    Error(RecordOverflow) => true,
+                    _ => false,
+                },
+            )
+        }
+    }
+
+    let mut pt_over: Bytes = list.new()
+    assert(
+        match std.tls_record.encode_plaintext_record(
+            std.tls_record.HANDSHAKE,
+            list.filled(std.tls_record.MAX_PLAINTEXT + 1, 0x11u8),
+            mut pt_over,
+        ) {
+            Error(RecordOverflow) => true,
+            _ => false,
+        },
+    )
+
+    assert(
+        match std.tls_record.unpad_inner(b"") {
+            Error(UnexpectedMessage) => true,
+            _ => false,
+        },
+    )
+    for zlen in [1u64, 2u64, 16u64, 255u64, 16384u64, 16385u64] {
+        assert(
+            match std.tls_record.unpad_inner(list.filled(zlen, 0u8)) {
+                Error(UnexpectedMessage) => true,
+                _ => false,
+            },
+        )
+    }
+    for over_len in [16386u64, 16640u64] {
+        let mut over = list.filled(over_len, 0u8)
+        over[0] = std.tls_record.APPLICATION_DATA
+        assert(
+            match std.tls_record.unpad_inner(over) {
+                Error(RecordOverflow) => true,
+                _ => false,
+            },
+        )
+        assert(
+            match std.tls_record.unpad_inner(list.filled(over_len, 0u8)) {
+                Error(RecordOverflow) => true,
+                _ => false,
+            },
+        )
+    }
+    for ct_u64 in 0u64 .. 256 {
+        let ct: u8 = int.truncate(ct_u64)
+        let pad_len = tls_prng_next(mut rng) % 19u64
+        let mut buf: Bytes = list.with_capacity(6 + pad_len)
+        list.append(mut buf, b"\x00\xab\x00\xcd")
+        list.push(mut buf, ct)
+        list.fill(mut buf, pad_len, 0u8)
+        let inner = result.unwrap(std.tls_record.unpad_inner(buf))
+        if ct == 0 {
+            assert(inner.content_type == 0xcd && inner.length == 3)
+        } else {
+            assert(inner.content_type == ct && inner.length == 4)
+        }
+    }
+    let mut max_inner = list.filled(std.tls_record.MAX_PLAINTEXT, 0x00u8)
+    list.push(mut max_inner, std.tls_record.APPLICATION_DATA)
+    let max_unpadded = result.unwrap(std.tls_record.unpad_inner(max_inner))
+    assert(
+        max_unpadded.content_type == std.tls_record.APPLICATION_DATA
+            && max_unpadded.length == std.tls_record.MAX_PLAINTEXT,
+    )
+
+    for lvl_u64 in 0u64 .. 256 {
+        let lvl: u8 = int.truncate(lvl_u64)
+        let mut a: Bytes = list.new()
+        std.tls_record.encode_alert(lvl, 42, mut a)
+        match std.tls_record.parse_alert(a) {
+            Ok(
+                parsed,
+            ) => assert(
+                (lvl == std.tls_record.ALERT_WARNING || lvl == std.tls_record.ALERT_FATAL)
+                    && parsed.level == lvl
+                    && parsed.description == 42,
+            ),
+            Error(
+                IllegalParameter,
+            ) => assert(lvl != std.tls_record.ALERT_WARNING && lvl != std.tls_record.ALERT_FATAL),
+            _ => fail("unexpected alert level verdict"),
+        }
+    }
+    for bad_alert in [b"", b"\x02", b"\x02\x0a\x00"] {
+        assert(
+            match std.tls_record.parse_alert(bad_alert) {
+                Error(DecodeError) => true,
+                _ => false,
+            },
+        )
+    }
+}
+
+@test
+fn tls_record_aead_bitflip_and_nonce_boundary_fuzz() {
+    let mut rng = 0xc0ffee8446u64
+    let suites: Inline[
+        (u16, u64),
+        3,
+    ] = [
+        (std.tls_record.SUITE_AES_128_GCM_SHA256, 16u64),
+        (std.tls_record.SUITE_AES_256_GCM_SHA384, 32u64),
+        (std.tls_record.SUITE_CHACHA20_POLY1305_SHA256, 32u64),
+    ]
+    for (cipher, key_len) in suites {
+        let key = tls_prng_bytes(mut rng, key_len)
+        let iv = tls_prng_bytes(mut rng, 12)
+        let seq = 0x0102030405060708u64
+        let nonce = tls13_nonce(iv, seq)
+        let payload = tls_prng_bytes(mut rng, 73)
+        let mut inner: Bytes = list.with_capacity(81)
+        list.append(mut inner, payload)
+        list.push(mut inner, std.tls_record.APPLICATION_DATA)
+        list.fill(mut inner, 7, 0u8)
+        let mut aad: Bytes = list.with_capacity(5)
+        assert(result
+            .is_ok(std.tls_record.encode_outer_header(
+            list.len(inner) + std.tls_record.TAG_LEN,
+            mut aad,
+        )))
+        let sealed = tls13_seal(cipher, key, nonce, aad, inner)
+        let mut record: Bytes = list.with_capacity(5 + list.len(sealed))
+        list.append(mut record, aad)
+        list.append(mut record, sealed)
+
+        let rec_len = list.len(record)
+        for pos in 0u64 .. rec_len {
+            let mut mutated = clone(record)
+            let bit: u8 = 1u8 << int.truncate(pos % 8u64)
+            mutated[pos] = mutated[pos] ^ bit
+            match std.tls_record.next_record(mutated, 0, true, false) {
+                Error(_) => {},
+                Ok(None) => assert(pos == 3 || pos == 4),
+                Ok(Some(rec)) => {
+                    let m_aad = list.slice(mutated, 0, rec.body_start)
+                    let m_ct = list.slice(mutated, rec.body_start, rec.body_end)
+                    assert(
+                        match tls13_open(cipher, key, nonce, m_aad, m_ct) {
+                            Error(BadTag) => true,
+                            _ => false,
+                        },
+                    )
+                },
+            }
+        }
+
+        for wrong_seq in [
+            0u64,
+            seq - 1,
+            seq + 1,
+            seq ^ 1u64,
+            seq ^ 0x8000000000000000u64,
+            0xffffffffffffffffu64,
+        ] {
+            let bad_nonce = tls13_nonce(iv, wrong_seq)
+            assert(
+                match tls13_open(cipher, key, bad_nonce, aad, sealed) {
+                    Error(BadTag) => true,
+                    _ => false,
+                },
+            )
+        }
+        let mut wrong_key = clone(key)
+        wrong_key[0] = wrong_key[0] ^ 0x01
+        assert(
+            match tls13_open(cipher, wrong_key, nonce, aad, sealed) {
+                Error(BadTag) => true,
+                _ => false,
+            },
+        )
+    }
+
+    assert(
+        std.tls_record.confidentiality_limit(std.tls_record.SUITE_AES_128_GCM_SHA256)
+            == Some(std.tls_record.AES_GCM_LIMIT),
+    )
+    assert(
+        std.tls_record.confidentiality_limit(std.tls_record.SUITE_AES_256_GCM_SHA384)
+            == Some(std.tls_record.AES_GCM_LIMIT),
+    )
+    assert(
+        std.tls_record.confidentiality_limit(std.tls_record.SUITE_CHACHA20_POLY1305_SHA256)
+            == Some(std.tls_record.CHACHA20_LIMIT),
+    )
+    assert(option.is_none(std.tls_record.confidentiality_limit(0x0000)))
+    assert(
+        match std.tls_record.record_state(0xffff, true, false) {
+            Error(HandshakeFailure) => true,
+            _ => false,
+        },
+    )
+    let mut seq_st = result
+        .unwrap(std.tls_record.record_state(std.tls_record.SUITE_AES_128_GCM_SHA256, true, false))
+    for i in 0u64 .. 512 {
+        assert(result.unwrap(std.tls_record.take_send_seq(mut seq_st)) == i)
+        assert(result.unwrap(std.tls_record.take_recv_seq(mut seq_st)) == i)
+    }
+    std.tls_record.rotate_send_key(mut seq_st)
+    std.tls_record.rotate_recv_key(mut seq_st)
+    assert(result.unwrap(std.tls_record.take_send_seq(mut seq_st)) == 0)
+    assert(result.unwrap(std.tls_record.take_recv_seq(mut seq_st)) == 0)
+
+    for _ in 0u64 .. 400 {
+        let len = tls_prng_next(mut rng) % 160u64
+        let raw = tls_prng_bytes(mut rng, len)
+        let at_mode = tls_prng_next(mut rng) % 4u64
+        let at = if at_mode == 0 {
+            0u64
+        } else if at_mode == 1 {
+            len
+        } else if at_mode == 2 {
+            len + 7u64
+        } else {
+            tls_prng_next(mut rng) % (len + 1u64)
+        }
+        let _ = std.tls_record.next_record(raw, at, false, false)
+        let _ = std.tls_record.next_record(raw, at, false, true)
+        let _ = std.tls_record.next_record(raw, at, true, false)
+        let _ = std.tls_record.unpad_inner(raw)
+        let _ = std.tls_record.parse_alert(raw)
+        let _ = std.tls_record.parse_post_handshake(
+            int.truncate(tls_prng_next(mut rng)),
+            raw,
+            tls_prng_next(mut rng) % 2 == 0,
+            tls_prng_next(mut rng) % 2 == 0,
+        )
+        let _ = std.tls_record.valid_ccs(raw, true, false)
+        let _ = std.tls_record.channel_binding(raw)
+        let mut hb = std.tls_record.handshake_buffer()
+        if list.len(raw) > 0 {
+            if result.is_ok(std.tls_record.handshake_push(mut hb, raw)) {
+                let _ = std.tls_record.handshake_next(mut hb)
+            }
+        }
+    }
+    assert(option
+        .is_none(result
+        .unwrap(std.tls_record.next_record(
+        b"\x17\x03\x03\x00\x11",
+        0xffffffffffffffffu64,
+        true,
+        false,
+    ))))
+}
