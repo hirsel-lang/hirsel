@@ -206,6 +206,114 @@ fn has_unknown_object_query(query: Map[String, String]) -> bool {
     false
 }
 
+type Operation =
+    GetBucketVersioning
+    | GetBucketLifecycle
+    | GetBucketLocation
+    | ListMultipartUploads
+    | ListObjectsV2
+    | HeadBucket
+    | Unimplemented
+    | UploadPart(String, u64)
+    | CompleteMultipartUpload(String)
+    | AbortMultipartUpload(String)
+    | CreateMultipartUpload
+    | PutObject
+    | DeleteObjectVersion(String)
+    | DeleteObject
+    | GetObject
+    | HeadObject
+
+fn bucket_probe(op: Operation) -> bool {
+    match view op {
+        HeadBucket | GetBucketLocation => true,
+        _ => false,
+    }
+}
+
+fn operation_info(op: Operation) -> (String, Permission, OpClass) {
+    match view op {
+        GetBucketVersioning => (string.from("GetBucketVersioning"), PermInspect, ClassB),
+        GetBucketLifecycle => (string.from("GetBucketLifecycle"), PermInspect, ClassB),
+        GetBucketLocation => (string.from("GetBucketLocation"), PermRead, ClassB),
+        ListMultipartUploads => (string.from("ListMultipartUploads"), PermRead, ClassA),
+        ListObjectsV2 => (string.from("ListObjectsV2"), PermRead, ClassA),
+        HeadBucket => (string.from("HeadBucket"), PermRead, ClassB),
+        Unimplemented => (string.from("Unimplemented"), PermInspect, OtherOp),
+        UploadPart(_, _) => (string.from("UploadPart"), PermWrite, ClassA),
+        CompleteMultipartUpload(_) => (string.from("CompleteMultipartUpload"), PermWrite, ClassA),
+        AbortMultipartUpload(_) => (string.from("AbortMultipartUpload"), PermWrite, ClassA),
+        CreateMultipartUpload => (string.from("CreateMultipartUpload"), PermWrite, ClassA),
+        PutObject => (string.from("PutObject"), PermWrite, ClassA),
+        DeleteObjectVersion(_) => (string.from("DeleteObjectVersion"), PermDeleteVersion, ClassA),
+        DeleteObject => (string.from("DeleteObject"), PermDelete, ClassA),
+        GetObject => (string.from("GetObject"), PermRead, ClassB),
+        HeadObject => (string.from("HeadObject"), PermRead, ClassB),
+    }
+}
+
+fn route_operation(
+    req_method: String,
+    req_headers: Map[String, String],
+    target: s3.sim_wire.Target,
+) -> Operation {
+    if target.key == "" {
+        if req_method == "GET" && map.contains(target.query, "versioning") {
+            GetBucketVersioning
+        } else if req_method == "GET" && map.contains(target.query, "lifecycle") {
+            GetBucketLifecycle
+        } else if req_method == "GET" && map.contains(target.query, "location") {
+            GetBucketLocation
+        } else if req_method == "GET" && map.contains(target.query, "uploads") {
+            ListMultipartUploads
+        } else if req_method == "GET"
+            && map.get(target.query, "list-type") == Some("2")
+            && !has_unknown_bucket_query(target.query) {
+            ListObjectsV2
+        } else if req_method == "HEAD" && map.len(target.query) == 0u64 {
+            HeadBucket
+        } else {
+            Unimplemented
+        }
+    } else if has_unknown_object_query(target.query) {
+        Unimplemented
+    } else if req_method == "PUT" && map.contains(req_headers, "x-amz-copy-source") {
+        Unimplemented
+    } else if let Some(uid) = map.get(target.query, "uploadId") {
+        if req_method == "PUT" {
+            let part_number = match map.get(target.query, "partNumber") {
+                Some(raw) => s3.sim_wire.or_else(s3.sim_wire.u64_field(raw), 0u64),
+                None => 0u64,
+            }
+            UploadPart(string.from(uid), part_number)
+        } else if req_method == "POST" {
+            CompleteMultipartUpload(string.from(uid))
+        } else if req_method == "DELETE" {
+            AbortMultipartUpload(string.from(uid))
+        } else {
+            Unimplemented
+        }
+    } else if req_method == "POST" && map.contains(target.query, "uploads") {
+        CreateMultipartUpload
+    } else if req_method == "PUT" && map.len(target.query) == 0u64 {
+        PutObject
+    } else if req_method == "DELETE" {
+        if let Some(vid) = map.get(target.query, "versionId") {
+            DeleteObjectVersion(string.from(vid))
+        } else if map.len(target.query) == 0u64 {
+            DeleteObject
+        } else {
+            Unimplemented
+        }
+    } else if req_method == "GET" && map.len(target.query) == 0u64 {
+        GetObject
+    } else if req_method == "HEAD" && map.len(target.query) == 0u64 {
+        HeadObject
+    } else {
+        Unimplemented
+    }
+}
+
 pub fn dispatch(
     mut engine: Engine,
     take req: WireRequest,
@@ -294,69 +402,9 @@ pub fn dispatch(
         },
     }
 
-    let (
-        op_name,
-        perm,
-        scope_key,
-        op_class,
-        unimplemented,
-    ): (String, Permission, String, OpClass, bool) = if target.key == "" {
-        if req_method == "GET" && map.contains(target.query, "versioning") {
-            (string.from("GetBucketVersioning"), PermInspect, string.new(), ClassB, false)
-        } else if req_method == "GET" && map.contains(target.query, "lifecycle") {
-            (string.from("GetBucketLifecycle"), PermInspect, string.new(), ClassB, false)
-        } else if req_method == "GET" && map.contains(target.query, "location") {
-            (string.from("GetBucketLocation"), PermRead, string.new(), ClassB, false)
-        } else if req_method == "GET" && map.contains(target.query, "uploads") {
-            let mut pfx = string.new()
-            if let Some(raw) = map.get(target.query, "prefix") {
-                let _ = s3.sim_wire.decode(mut pfx, raw)
-            }
-            (string.from("ListMultipartUploads"), PermRead, take pfx, ClassA, false)
-        } else if req_method == "GET"
-            && map.get(target.query, "list-type") == Some("2")
-            && !has_unknown_bucket_query(target.query) {
-            let mut pfx = string.new()
-            if let Some(raw) = map.get(target.query, "prefix") {
-                let _ = s3.sim_wire.decode(mut pfx, raw)
-            }
-            (string.from("ListObjectsV2"), PermRead, take pfx, ClassA, false)
-        } else if req_method == "HEAD" && map.len(target.query) == 0u64 {
-            (string.from("HeadBucket"), PermRead, string.new(), ClassB, false)
-        } else {
-            (string.from("Unimplemented"), PermInspect, string.new(), OtherOp, true)
-        }
-    } else if has_unknown_object_query(target.query) {
-        (string.from("Unimplemented"), PermInspect, clone(target.key), OtherOp, true)
-    } else if req_method == "PUT" && map.contains(req_headers, "x-amz-copy-source") {
-        (string.from("Unimplemented"), PermWrite, clone(target.key), OtherOp, true)
-    } else if map.contains(target.query, "uploadId") {
-        if req_method == "PUT" {
-            (string.from("UploadPart"), PermWrite, clone(target.key), ClassA, false)
-        } else if req_method == "POST" {
-            (string.from("CompleteMultipartUpload"), PermWrite, clone(target.key), ClassA, false)
-        } else if req_method == "DELETE" {
-            (string.from("AbortMultipartUpload"), PermWrite, clone(target.key), ClassA, false)
-        } else {
-            (string.from("Unimplemented"), PermWrite, clone(target.key), OtherOp, true)
-        }
-    } else if req_method == "POST" && map.contains(target.query, "uploads") {
-        (string.from("CreateMultipartUpload"), PermWrite, clone(target.key), ClassA, false)
-    } else if req_method == "PUT" && map.len(target.query) == 0u64 {
-        (string.from("PutObject"), PermWrite, clone(target.key), ClassA, false)
-    } else if req_method == "DELETE" && map.contains(target.query, "versionId") {
-        (string.from("DeleteObjectVersion"), PermDeleteVersion, clone(target.key), ClassA, false)
-    } else if req_method == "DELETE" && map.len(target.query) == 0u64 {
-        (string.from("DeleteObject"), PermDelete, clone(target.key), ClassA, false)
-    } else if req_method == "GET" && map.len(target.query) == 0u64 {
-        (string.from("GetObject"), PermRead, clone(target.key), ClassB, false)
-    } else if req_method == "HEAD" && map.len(target.query) == 0u64 {
-        (string.from("HeadObject"), PermRead, clone(target.key), ClassB, false)
-    } else {
-        (string.from("Unimplemented"), PermRead, clone(target.key), OtherOp, true)
-    }
-
-    if unimplemented {
+    let op = route_operation(req_method, req_headers, target)
+    let (op_name, perm, op_class) = operation_info(op)
+    if let Unimplemented = view op {
         let mut resp = s3_error(501u16, "NotImplemented")
         map.insert(mut resp.headers, string.from(s3.sim.PROOF_FIELD), take proof)
         record_ledger(
@@ -375,12 +423,29 @@ pub fn dispatch(
         return Ok(take resp)
     }
 
-    let allowed = if let Some(lease) = map.get(engine.fork_leases, access_key) {
-        fork_allowed(lease, host.mono_ns(engine.clock), bucket, scope_key, op_name, req_headers)
-    } else if op_name == "HeadBucket" || op_name == "GetBucketLocation" {
-        principal_has_bucket_access(engine.config.principals[principal_idx], bucket)
-    } else {
-        principal_authorized(engine.config.principals[principal_idx], bucket, scope_key, perm)
+    let listing = match view op {
+        ListObjectsV2 | ListMultipartUploads => true,
+        _ => false,
+    }
+    let mut scope_key = clone(target.key)
+    if listing {
+        if let Some(raw) = map.get(target.query, "prefix") {
+            if !s3.sim_wire.decode(mut scope_key, raw) {
+                let mut resp = s3_error(400u16, "InvalidArgument")
+                map.insert(mut resp.headers, string.from(s3.sim.PROOF_FIELD), take proof)
+                return Ok(take resp)
+            }
+        }
+    }
+    let allowed = match view engine.config.principals[principal_idx].authority {
+        Leased(
+            lease,
+        ) => fork_allowed(lease, host.mono_ns(engine.clock), bucket, scope_key, op, req_headers),
+        Prefixes(grants) => if bucket_probe(op) {
+            principal_has_bucket_access(grants, bucket)
+        } else {
+            principal_authorized(grants, bucket, scope_key, perm)
+        },
     }
     if !allowed {
         let mut resp = s3_error(403u16, "AccessDenied")
@@ -401,7 +466,7 @@ pub fn dispatch(
         return Ok(take resp)
     }
 
-    let hold_method = if op_name == "ListObjectsV2" || op_name == "ListMultipartUploads" {
+    let hold_method = if listing {
         string.from("LIST")
     } else {
         clone(req_method)
@@ -464,7 +529,7 @@ pub fn dispatch(
 
     // Injected delay can cross the lease deadline. The engine is the sole
     // issuer of effects and checks again immediately before dispatch.
-    if let Some(lease) = map.get(engine.fork_leases, access_key) {
+    if let Leased(lease) = view engine.config.principals[principal_idx].authority {
         if host.mono_ns(engine.clock) >= lease.until {
             let mut denied = s3_error(403u16, "AccessDenied")
             map.insert(mut denied.headers, string.from(s3.sim.PROOF_FIELD), take proof)
@@ -472,12 +537,15 @@ pub fn dispatch(
         }
     }
     let fault = pop_fault(mut engine)
-    let restricted_write = match map.get(engine.fork_leases, access_key) {
-        Some(lease) => match view lease.role {
-            Scratch(_) => op_name == "PutObject" || op_name == "CompleteMultipartUpload",
+    let restricted_write = match view engine.config.principals[principal_idx].authority {
+        Leased(lease) => match view lease.role {
+            Scratch(_) => match view op {
+                PutObject | CompleteMultipartUpload(_) => true,
+                _ => false,
+            },
             _ => false,
         },
-        None => false,
+        Prefixes(_) => false,
     }
     let mut resp: WireResponse = match fault {
         IgnoreConditions if restricted_write => s3_error(403u16, "AccessDenied"),
@@ -488,80 +556,60 @@ pub fn dispatch(
             r.reset_after = true
             take r
         },
-        _ => {
-            if op_name == "GetBucketVersioning" {
-                handle_versioning_get(engine.config.protection)
-            } else if op_name == "GetBucketLifecycle" {
-                handle_lifecycle_get(engine.config.protection)
-            } else if op_name == "GetBucketLocation" {
-                handle_location_get(engine.config.aws_region)
-            } else if op_name == "HeadBucket" {
-                wire_response_text(200u16, "")
-            } else if op_name == "ListObjectsV2" {
-                handle_list_objects_v2(mut engine, bucket, target.query)?
-            } else if op_name == "ListMultipartUploads" {
-                handle_list_uploads(mut engine, bucket, target.query)?
-            } else if op_name == "CreateMultipartUpload" {
-                handle_create_upload(mut engine, bucket, target.key, req_headers)?
-            } else if op_name == "UploadPart" {
-                let uid = match map.get(target.query, "uploadId") {
-                    Some(v) => string.from(v),
-                    None => string.new(),
-                }
-                let pnum = match map.get(target.query, "partNumber") {
-                    Some(raw) => s3.sim_wire.or_else(s3.sim_wire.u64_field(raw), 0u64),
-                    None => 0u64,
-                }
-                handle_upload_part(mut engine, bucket, target.key, uid, pnum, take req_body)?
-            } else if op_name == "CompleteMultipartUpload" {
-                let uid = match map.get(target.query, "uploadId") {
-                    Some(v) => string.from(v),
-                    None => string.new(),
-                }
-                handle_complete_upload(
-                    mut engine,
-                    bucket,
-                    target.key,
-                    uid,
-                    req_headers,
-                    req_body,
-                    fault,
-                )?
-            } else if op_name == "AbortMultipartUpload" {
-                let uid = match map.get(target.query, "uploadId") {
-                    Some(v) => string.from(v),
-                    None => string.new(),
-                }
-                handle_abort_upload(mut engine, bucket, target.key, uid)?
-            } else if op_name == "PutObject" {
-                commit_put_object(
-                    mut engine,
-                    bucket,
-                    target.key,
-                    req_headers,
-                    take req_body,
-                    fault,
-                )?
-            } else if op_name == "DeleteObjectVersion" {
-                let raw_vid = match map.get(target.query, "versionId") {
-                    Some(v) => string.from(v),
-                    None => string.new(),
-                }
+        _ => match view op {
+            GetBucketVersioning => handle_versioning_get(engine.config.protection),
+            GetBucketLifecycle => handle_lifecycle_get(engine.config.protection),
+            GetBucketLocation => handle_location_get(engine.config.aws_region),
+            HeadBucket => wire_response_text(200u16, ""),
+            ListObjectsV2 => handle_list_objects_v2(mut engine, bucket, scope_key, target.query)?,
+            ListMultipartUploads => handle_list_uploads(
+                mut engine,
+                bucket,
+                scope_key,
+                target.query,
+            )?,
+            CreateMultipartUpload => handle_create_upload(
+                mut engine,
+                bucket,
+                target.key,
+                req_headers,
+            )?,
+            UploadPart(
+                uid,
+                pnum,
+            ) => handle_upload_part(mut engine, bucket, target.key, uid, pnum, take req_body)?,
+            CompleteMultipartUpload(
+                uid,
+            ) => handle_complete_upload(
+                mut engine,
+                bucket,
+                target.key,
+                uid,
+                req_headers,
+                req_body,
+                fault,
+            )?,
+            AbortMultipartUpload(uid) => handle_abort_upload(mut engine, bucket, target.key, uid)?,
+            PutObject => commit_put_object(
+                mut engine,
+                bucket,
+                target.key,
+                req_headers,
+                take req_body,
+                fault,
+            )?,
+            DeleteObjectVersion(raw_vid) => {
                 let mut vid = string.new()
                 if !s3.sim_wire.decode(mut vid, raw_vid) {
                     s3_error(400u16, "InvalidArgument")
                 } else {
                     handle_delete_version(mut engine, bucket, target.key, vid)?
                 }
-            } else if op_name == "DeleteObject" {
-                handle_delete_plain(mut engine, bucket, target.key)?
-            } else if op_name == "GetObject" {
-                handle_get_or_head(mut engine, bucket, target.key, req_headers, false)?
-            } else if op_name == "HeadObject" {
-                handle_get_or_head(mut engine, bucket, target.key, req_headers, true)?
-            } else {
-                s3_error(501u16, "NotImplemented")
-            }
+            },
+            DeleteObject => handle_delete_plain(mut engine, bucket, target.key)?,
+            GetObject => handle_get_or_head(mut engine, bucket, target.key, req_headers, false)?,
+            HeadObject => handle_get_or_head(mut engine, bucket, target.key, req_headers, true)?,
+            Unimplemented => s3_error(501u16, "NotImplemented"),
         },
     }
 
@@ -641,7 +689,7 @@ pub fn expire_noncurrent(
                 let mut rows = store.range(tx, e.tables.versions, Unbounded, Unbounded)?
                 while let Some((take vk, take vrow)) = store.next_in(tx, mut rows)? {
                     let ok = ObjectKey(bucket: string.from(vk.bucket), key: clone(vk.key))
-                    if vrow.marker {
+                    if let DeleteMarker = view vrow.kind {
                         list.push(mut markers_by_key, (take vk, take ok))
                     } else if past_retention(e.retention_ms, vrow.retired_ms, e.now_ms) {
                         list.push(mut to_delete, take vk)
@@ -750,7 +798,7 @@ type FullDump: send {
     versions: List[(VersionKey, VersionRow)],
     uploads: List[(UploadKey, UploadRow)],
     parts: List[(PartKey, PartRow)],
-    meta: Option[BucketMeta],
+    meta: BucketMeta,
 }
 
 type RewindApplyEnv {
@@ -796,7 +844,7 @@ pub fn rewind(mut engine: Engine, snapshot_name: String) -> Result[(), EngineErr
                     list.push(mut pts, (take k, take v))
                 }
             }
-            let m = store.cell_fetch(tx, tables.meta)?
+            let m = read_meta_tx(tx, tables.meta)?
             Ok(FullDump(
                 objects: take objs,
                 versions: take vers,
@@ -874,9 +922,7 @@ pub fn rewind(mut engine: Engine, snapshot_name: String) -> Result[(), EngineErr
             for (k, v) in e.snap_data.parts {
                 store.put(mut tx, e.tables.parts, clone(k), clone(v))?
             }
-            if let Some(m) = view e.snap_data.meta {
-                store.cell_set(mut tx, e.tables.meta, clone(m))?
-            }
+            store.cell_set(mut tx, e.tables.meta, clone(e.snap_data.meta))?
             Ok(())
         },
     )
@@ -926,7 +972,7 @@ fn collect_branch_blobs(
             {
                 let mut r2 = store.range(tx, t.versions, Unbounded, Unbounded)?
                 while let Some((_, take vrow)) = store.next_in(tx, mut r2)? {
-                    if let Some(Blob(bid)) = view vrow.payload {
+                    if let Retired(payload: Blob(bid), ..) = view vrow.kind {
                         list.push(mut ids, string.from(bid))
                     }
                 }

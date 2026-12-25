@@ -14,7 +14,7 @@ pub opaque type Engine {
     tmp_dir: Dir,
     clock: Clock,
     config: Config,
-    fork_leases: Map[String, ForkLease],
+    random: Random,
     faults: List[s3.sim.Fault],
     holds: List[HoldRule],
     active_hold_counts: Map[HoldCountKey, u64],
@@ -27,7 +27,6 @@ pub opaque type Engine {
     ledger_bytes: u64,
     ledger_total: u64,
     next_req_seq: u64,
-    next_blob_local: u64,
 }
 
 fn declare_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
@@ -126,35 +125,6 @@ pub fn open(
         return Error(take e)
     }
 
-    let init_outcome = store.run(
-        mut db,
-        None,
-        clone(tables.meta),
-        fn(mut tx: store.Tx, meta_cell: store.Cell[BucketMeta]) -> Result[u64, store.Error] {
-            let mut m = match store.cell_fetch(tx, meta_cell)? {
-                Some(take existing) => take existing,
-                None => empty_meta(),
-            }
-            m.next_blob = int.saturating_add(m.next_blob, 1024u64)
-            let start_blob = m.next_blob
-            store.cell_set(mut tx, meta_cell, m)?
-            Ok(start_blob)
-        },
-    )
-    let next_blob_local = match init_outcome {
-        Ok(Committed(done)) => {
-            sync_ticket(mut db, config.fsync, done.ticket)?
-            done.value
-        },
-        Ok(_) => {
-            let _ = store.close(take db)
-            return Error(InvalidConfig(string.from("failed to initialize bucket metadata")))
-        },
-        Error(take e) => {
-            let _ = store.close(take db)
-            return Error(Store(take e))
-        },
-    }
     let main = store.main_branch(db)
     Ok(Engine(
         db: take db,
@@ -164,7 +134,7 @@ pub fn open(
         tmp_dir: tmp_dir,
         clock: clock,
         config: take config,
-        fork_leases: map.new(),
+        random,
         faults: list.new(),
         holds: list.new(),
         active_hold_counts: map.new(),
@@ -177,7 +147,6 @@ pub fn open(
         ledger_bytes: 0u64,
         ledger_total: 0u64,
         next_req_seq: 1u64,
-        next_blob_local: next_blob_local,
     ))
 }
 
@@ -516,11 +485,8 @@ fn retire_current_tx(
         meta.next_seq += 1
         let vrow = VersionRow(
             version: clone(old.version),
-            marker: false,
-            etag: clone(old.etag),
-            size: old.size,
             retired_ms: now_ms,
-            payload: Some(clone(old.payload)),
+            kind: Retired(etag: clone(old.etag), size: old.size, payload: clone(old.payload)),
         )
         store.put(
             mut tx,
@@ -570,14 +536,7 @@ fn check_write_conditions_tx(
                         mut tx,
                         tables.versions,
                         VersionKey(bucket: string.from(bucket), key: clone(key_bytes), seq: seq),
-                        VersionRow(
-                            version: take ver,
-                            marker: true,
-                            etag: string.new(),
-                            size: 0u64,
-                            retired_ms: now_ms,
-                            payload: None,
-                        ),
+                        VersionRow(version: take ver, kind: DeleteMarker, retired_ms: now_ms),
                     )?
                 }
                 return Ok(Some((409u16, string.from("ConditionalRequestConflict"))))
@@ -618,9 +577,7 @@ fn commit_put_object(
     let size = list.len(body)
     let digest = sha256.hash(body)
     let staged_blob: Option[String] = if size > INLINE_MAX_BYTES {
-        let blob_seq = engine.next_blob_local
-        engine.next_blob_local += 1
-        let id = make_blob_id(blob_seq, digest)
+        let id = make_blob_id(engine.random)
         write_blob(engine.blobs_dir, id, body, engine.config.fsync)?
         Some(take id)
     } else {
@@ -928,14 +885,7 @@ fn handle_delete_plain(
                     mut tx,
                     e.tables.versions,
                     VersionKey(bucket: string.from(e.bucket), key: clone(e.key_bytes), seq: seq),
-                    VersionRow(
-                        version: clone(vid),
-                        marker: true,
-                        etag: string.new(),
-                        size: 0u64,
-                        retired_ms: e.now_ms,
-                        payload: None,
-                    ),
+                    VersionRow(version: clone(vid), kind: DeleteMarker, retired_ms: e.now_ms),
                 )?
                 take vid
             } else {
@@ -1073,14 +1023,9 @@ type ListObjectsEnv {
 fn handle_list_objects_v2(
     mut engine: Engine,
     bucket: String,
+    prefix: String,
     query: Map[String, String],
 ) -> Result[WireResponse, EngineError] waits {
-    let mut prefix = string.new()
-    if let Some(raw) = map.get(query, "prefix") {
-        if !s3.sim_wire.decode(mut prefix, raw) {
-            return Ok(s3_error(400u16, "InvalidArgument"))
-        }
-    }
     let mut delimiter = string.new()
     if let Some(raw) = map.get(query, "delimiter") {
         if !s3.sim_wire.decode(mut delimiter, raw) {
@@ -1118,7 +1063,7 @@ fn handle_list_objects_v2(
     let env = ListObjectsEnv(
         objects: clone(engine.tables.objects),
         bucket: string.from(bucket),
-        prefix: take prefix,
+        prefix: string.from(prefix),
         delimiter: take delimiter,
         start_after: take start_after,
         continuation_token: take continuation_token,

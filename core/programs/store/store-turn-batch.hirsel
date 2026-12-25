@@ -157,6 +157,24 @@ fn flush_turn_batch_inner(
     if !db.turn_batch.active {
         return Ok(())
     }
+    let (
+        take streams,
+        stamp,
+        take publication,
+    ) = manifest.disk_allocation(
+        scoped fn() -> Result[(pages.PageTree, u64, CommitPublication), Error] {
+            let mut streams = pages.share_page_tree(
+                pages.holder_heads(db.holders)[0u64].roots.streams,
+            )
+            let stamp = prepare_turn_streams(
+                db.turn_batch.stream_edits,
+                mut streams,
+                pages.holder_next_node(db.holders),
+            )?
+            let publication = prepare_turn_follower(db, streams, stamp)
+            Ok((take streams, stamp, take publication))
+        },
+    )?
     let dir_journal = db.turn_batch.dir_journal
     let staged_frames = db.turn_batch.staged_frames
     let staged_bytes = db.turn_batch.staged_bytes
@@ -192,12 +210,17 @@ fn flush_turn_batch_inner(
             )
         }
     }
-    let stream_res = flush_turn_streams(mut db)
-    let follower_res = if result.is_ok(stream_res) && db.turn_batch.follower_dirty {
-        flush_turn_follower(mut db)
-    } else {
-        Ok(())
-    }
+    pages.edit_head_streams(
+        mut db.holders,
+        0u64,
+        scoped fn(mut tree: pages.PageTree) {
+            tree.root = arc.share(streams.root)
+        },
+    )
+    pages.set_next_node(mut db.holders, stamp)
+    record_commit_follower(mut db, take publication)
+    map.clear(mut db.turn_batch.stream_index)
+    list.clear(mut db.turn_batch.stream_edits)
     db.turn_batch.active = false
     db.turn_batch.dir_journal = false
     db.turn_batch.has_followers = false
@@ -206,11 +229,6 @@ fn flush_turn_batch_inner(
     db.turn_batch.staged_last_seq = 0u64
     db.turn_batch.follower_dirty = false
     if prof.enabled() {
-        let reason = if result.is_ok(stream_res) && result.is_ok(follower_res) {
-            prof.REASON_COMMIT
-        } else {
-            prof.REASON_ABANDONED
-        }
         prof.mark(
             prof.STAGE_STORE,
             prof.EDGE_END,
@@ -218,107 +236,73 @@ fn flush_turn_batch_inner(
             prof.value(db.turn_batch.serial),
             int.widen(staged_frames),
             staged_bytes,
-            reason,
+            prof.REASON_COMMIT,
         )
         begin_seal_wait(db)
     }
-    stream_res?
-    follower_res?
     if run_relief && staged_bytes > 0u64 {
         relieve_journal(mut db)?
     }
     Ok(())
 }
 
-fn flush_turn_streams(mut db: Db) -> Result[(), Error] {
-    let count = list.len(db.turn_batch.stream_edits)
-    if count == 0u64 {
-        return Ok(())
-    }
-    let prefix = count - map.len(db.turn_batch.stream_index)
+fn prepare_turn_streams(
+    edits: List[TurnStreamEdit],
+    mut streams: pages.PageTree,
+    stamp: u64,
+) -> Result[u64, Error] {
+    let count = list.len(edits)
     let mut rows = pages.new_data_rows()
     if count > 2 {
-        list.reserve(mut rows.rest, count - 2)
+        types.capacity(list.try_reserve(mut rows.rest, count - 2))?
     }
-    for i in 0u64 .. count {
-        let key = replace(mut db.turn_batch.stream_edits[i].key, list.new())
-        if i >= prefix {
-            let _ = map.remove(mut db.turn_batch.stream_index, key)
+    for edit in edits {
+        if !edit.cancelled {
+            pages.push_data_row(
+                mut rows,
+                format.DataOp(
+                    key: clone(edit.key),
+                    value: clone(edit.value),
+                    trim: None,
+                    prior: None,
+                ),
+            )
         }
-        if db.turn_batch.stream_edits[i].cancelled {
-            let _ = replace(mut db.turn_batch.stream_edits[i].value, None)
-            continue
-        }
-        let value = replace(mut db.turn_batch.stream_edits[i].value, None)
-        pages.push_data_row(
-            mut rows,
-            format.DataOp(key: take key, value: take value, trim: None, prior: None),
-        )
     }
-    list.clear(mut db.turn_batch.stream_edits)
     if pages.data_row_count(rows) == 0u64 {
-        return Ok(())
+        return Ok(stamp)
     }
     let order = types.capacity(pages.data_order(rows))?
-    let first = catalog.stamp_after(pages.holder_next_node(db.holders))?
-    let mut next_stamp = first
-    let mut planned = txn.plan_stream_pages(
-        pages.holder_heads(db.holders)[0u64].roots.streams,
-        rows,
-        order,
-        mut next_stamp,
-    )?
-    let mut stream_reserve = page_layout.empty_inline_reserve()
-    (
-        types
-            .capacity(pages.edit_head_streams(
-            mut db.holders,
-            0u64,
-            scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
-                txn.reserve_stream_pages(mut tree, planned, mut stream_reserve)
-            },
-        ))
-    )?
-    pages.edit_head_streams(
-        mut db.holders,
-        0u64,
-        scoped fn(mut tree: pages.PageTree) {
-            txn.install_stream_pages(mut tree, planned, mut stream_reserve, rows)
-        },
-    )
-    if next_stamp > first {
-        pages.set_next_node(mut db.holders, next_stamp - 1u64)
-    }
-    Ok(())
+    let mut next_stamp = catalog.stamp_after(stamp)?
+    let planned = txn.plan_stream_pages(streams, rows, order, mut next_stamp)?
+    let mut reserve = page_layout.empty_inline_reserve()
+    types.capacity(txn.reserve_stream_pages(mut streams, planned, mut reserve))?
+    txn.install_stream_pages(mut streams, planned, mut reserve, rows)
+    Ok(next_stamp - 1u64)
 }
 
-fn flush_turn_follower(mut db: Db) -> Result[(), Error] {
-    let Some(slot) = branch_follower_slot(db.followers, 0u32) else {
-        return Ok(())
+fn prepare_turn_follower(db: Db, streams: pages.PageTree, stamp: u64) -> CommitPublication {
+    if !db.turn_batch.follower_dirty {
+        return NoSnapshot
     }
-    let head = pages.holder_heads(db.holders)[0u64].head
-    let at = pages.holder_heads(db.holders)[0u64].at
-    let stamp = pages.holder_next_node(db.holders)
-    let has_open = option.is_some(db.followers[slot].unsealed)
-    let pub_plan = manifest.disk_allocation(
-        scoped fn() -> Result[CommitPublication, Error] {
-            let captured = snapshot_from(
-                db,
-                0u64,
-                head,
-                pages.holder_heads(db.holders)[0u64].roots,
-                int.saturating_add(stamp, 1u64),
-                Some(at),
-            )
-            if has_open {
-                Ok(UpdateUnsealed(slot, take captured))
-            } else {
-                Ok(NewSnapshot(slot, arc.new(take captured)))
-            }
-        },
-    )?
-    record_commit_follower(mut db, take pub_plan)
-    Ok(())
+    let Some(slot) = branch_follower_slot(db.followers, 0u32) else {
+        return NoSnapshot
+    }
+    let head = pages.holder_heads(db.holders)[0u64]
+    let mut captured = snapshot_from(
+        db,
+        0u64,
+        head.head,
+        head.roots,
+        int.saturating_add(stamp, 1u64),
+        Some(head.at),
+    )
+    captured.roots.streams = pages.share_page_tree(streams)
+    if option.is_some(db.followers[slot].unsealed) {
+        UpdateUnsealed(slot, take captured)
+    } else {
+        NewSnapshot(slot, arc.new(take captured))
+    }
 }
 
 fn reserve_turn_stream_edits(mut tb: TurnBatch, extra: u64) -> Result[(), Capacity] {

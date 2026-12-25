@@ -39,6 +39,8 @@ type SlotPlace {
     fenced: bool,
     leased: bool,
     settled_from: u64,
+    tickets: List[StallTicket],
+    next_poll_ns: Option[u64],
     answers: Client[journal.SlotAck]
 }
 
@@ -62,8 +64,6 @@ fn stream_detached_link(urgent: bool) -> ServiceLink {
 
 // A slot's frame inbox and report lanes (SlotReporter). Its lanes stay until
 // read empty after its Place lets go, so a reaped slot keeps its last reports.
-// `asked` is the settle id the slot has yet to answer, 0 when none: one at a
-// time keeps the steps lane within STREAM_SLOT_STEPS.
 type ServiceSlot {
     inbox: Option[Inbox[SlotMsg]],
     steps: Option[Inbox[SlotReport]],
@@ -73,48 +73,24 @@ type ServiceSlot {
     place: Option[SlotPlace],
     held: Option[SlotMsg],
     unsent: Option[journal.SlotAck],
-    asked: u64,
     janitor: bool,
     link_place: String,
     link_pool: Option[String],
     link: ServiceLink
 }
 
-// A stalled Place's outstanding tickets (§12.11.4): its slot, its (store,
-// epoch), the batch seq carrying its frames, and the last ticket sequence
-// among those frames (kept per batch seq for cutoff verdicts).
 type StallTicket {
-    slot: u64,
-    store: store.StoreId,
-    epoch: u64,
     batch_seq: u64,
     through: u64
-}
-
-// First-observation monotonic timestamp of a Held row (§12.11.6 rule a).
-type ObservedRow {
-    store: store.StoreId,
-    epoch: u64,
-    token: format.LaneToken,
-    first_seen_ns: u64
 }
 
 // An in-flight unhold settle requested from X's head task, pinned to the
 // fixed token set observed before the settle was issued (§12.11.6 M1).
 type ActiveSettle {
     id: u64,
-    slot: u64,
     store: store.StoreId,
     epoch: u64,
     tokens: List[format.LaneToken]
-}
-
-// Next stall head-poll deadline (`hold_ms / 4`) for a stalled Place.
-type StallPoll {
-    slot: u64,
-    store: store.StoreId,
-    epoch: u64,
-    next_poll_ns: u64
 }
 
 // A park entry (§12.11.16): the Place, its claim and the tag of
@@ -168,15 +144,10 @@ type StreamService {
     slots: List[ServiceSlot],
     rings: Inbox[u32],
     control: Receiver[ServiceControl],
-    // The slots of the created batch whose ack is undecided, with each
-    // slice's last ticket sequence, in `lane.pending` order.
-    waiting: List[(u64, u64)],
-    tickets: List[StallTicket],
     prefixes: Map[store.StoreId, String],
     removed: Map[store.StoreId, bool],
-    observed_rows: List[ObservedRow],
-    active_settles: List[ActiveSettle],
-    stall_polls: List[StallPoll],
+    first_seen_ns: Map[format.LaneToken, u64],
+    active_settles: Map[u64, ActiveSettle],
     next_settle_id: u64,
     last_reg_ns: u64,
     tasks: Tasks,
@@ -285,13 +256,10 @@ fn stream_service_task(take input: StreamServiceInput) -> StreamServiceEnd waits
         slots: list.new(),
         rings: take rings,
         control: take control,
-        waiting: list.new(),
-        tickets: list.new(),
         prefixes: take prefixes,
         removed: map.new(),
-        observed_rows: list.new(),
-        active_settles: list.new(),
-        stall_polls: list.new(),
+        first_seen_ns: map.new(),
+        active_settles: map.new(),
         next_settle_id: 1,
         last_reg_ns: now,
         tasks,
@@ -602,7 +570,6 @@ fn stream_new_slot(
         place: None,
         held: None,
         unsent: None,
-        asked: 0,
         janitor: reserved,
         link_place: take place,
         link_pool: take pool,
@@ -673,32 +640,37 @@ fn stream_slot_closed(mut slot: ServiceSlot) -> bool {
 }
 
 fn stream_retire_slot_settles(mut s: StreamService, slot: u64) {
-    let mut i = 0u64
-    while i < list.len(s.active_settles) limit list.len(s.active_settles) {
-        if s.active_settles[i].slot == slot {
-            let _ = list.remove(mut s.active_settles, i)
-        } else {
-            i += 1
+    if let Some(_) = map.remove(mut s.active_settles, slot) {
+        stream_set_link_urgent(mut s, slot, false)
+        if let Some(SlotSettle(_, _, _)) = s.slots[slot].unsent {
+            s.slots[slot].unsent = None
         }
     }
 }
 
+fn stream_release_attachment(mut s: StreamService, slot: u64) {
+    let (store, epoch) = match s.slots[slot].place {
+        Some(place) => (place.store, place.epoch),
+        None => return (),
+    }
+    stream_detach_place(mut s, slot, store, epoch)
+}
+
 fn stream_reap_slot(mut s: StreamService, slot: u64) {
-    stream_retire_slot_settles(mut s, slot)
-    s.slots[slot].asked = 0
+    stream_release_attachment(mut s, slot)
     s.slots[slot].inbox = None
-    s.slots[slot].place = None
-    s.slots[slot].unsent = None
     stream_end_slot_link(mut s, slot)
 }
 
 // A settle ask that never reached its Place frees the slot's ask.
 fn stream_discard_answer(mut s: StreamService, slot: u64, answer: journal.SlotAck) {
     if let SlotSettle(id, _, _) = answer {
-        let _ = stream_take_active_settle(mut s, id)
-        if s.slots[slot].asked == id {
-            s.slots[slot].asked = 0
-            stream_set_link_urgent(mut s, slot, false)
+        let current = match map.get(s.active_settles, slot) {
+            Some(active) => active.id == id,
+            None => false,
+        }
+        if current {
+            stream_retire_slot_settles(mut s, slot)
         }
     }
 }
@@ -800,7 +772,6 @@ fn stream_gather(
                     // An earlier attachment's last reports go first, so each
                     // attachment starts with its own STREAM_SLOT_STEPS.
                     let _ = stream_slot_reports(mut s, i)?
-                    s.slots[i].asked = 0
                     let store = store.StoreId(hi, lo)
                     if map.contains(s.removed, store) {
                         // try_send-drop-ok: requester-owned reply; failure means it gave up
@@ -808,7 +779,8 @@ fn stream_gather(
                         stream_reap_slot(mut s, i)
                         break
                     }
-                    let _ = map.try_reserve(mut s.prefixes, 1)
+                    types.capacity(map.try_reserve(mut s.prefixes, 1))?
+                    stream_release_attachment(mut s, i)
                     map.insert(mut s.prefixes, store, take place_prefix)
                     s.slots[i]
                         .place = Some(SlotPlace(
@@ -817,6 +789,8 @@ fn stream_gather(
                         fenced: false,
                         leased: false,
                         settled_from: 0,
+                        tickets: list.new(),
+                        next_poll_ns: None,
                         answers: take answers,
                     ))
                     let answer: journal.SlotAck = match s.lane.latched {
@@ -827,7 +801,6 @@ fn stream_gather(
                 },
                 SlotLease(take ask, take answers, take reply) => {
                     let _ = stream_slot_reports(mut s, i)?
-                    s.slots[i].asked = 0
                     if let Some(cause) = s.lane.latched {
                         // try_send-drop-ok: requester-owned reply; failure means it gave up
                         let _ = conn.try_send(reply, LeaseLatched(cause, take answers))
@@ -844,7 +817,8 @@ fn stream_gather(
                         continue
                     }
                     let SlotLeaseAsk(store, claim, prefix: take place_prefix) = take ask
-                    let _ = map.try_reserve(mut s.prefixes, 1)
+                    types.capacity(map.try_reserve(mut s.prefixes, 1))?
+                    stream_release_attachment(mut s, i)
                     map.insert(mut s.prefixes, store, take place_prefix)
                     s.slots[i]
                         .place = Some(SlotPlace(
@@ -853,6 +827,8 @@ fn stream_gather(
                         fenced: false,
                         leased: true,
                         settled_from: 0,
+                        tickets: list.new(),
+                        next_poll_ns: None,
                         answers: take answers,
                     ))
                     // try_send-drop-ok: requester-owned reply; failure means it gave up
@@ -1059,10 +1035,19 @@ fn stream_service_batch(
     )
     let mut slices: List[format.BatchSlice] = list.new()
     types.capacity(list.try_reserve(mut slices, list.len(ordered)))?
-    types.capacity(list.try_reserve(mut s.waiting, list.len(ordered)))?
+    let mut waiting: List[(u64, u64)] = list.new()
+    types.capacity(list.try_reserve(mut waiting, list.len(ordered)))?
     for take e in take ordered {
         let BatchEntry(slot, through, slice: take slice) = take e
-        list.push(mut s.waiting, (slot, through))
+        if let Some(mut place) = s.slots[slot].place {
+            if place.store != slice.store || place.epoch != slice.epoch || place.fenced {
+                return Error(Io(Closed))
+            }
+            types.capacity(list.try_reserve(mut place.tickets, 1))?
+        } else {
+            return Error(Io(Closed))
+        }
+        list.push(mut waiting, (slot, through))
         list.push(mut slices, take slice)
     }
     let batch_inc = s.lane.inc
@@ -1082,7 +1067,7 @@ fn stream_service_batch(
                     s.last_reg_ns,
                 )?
                 s.gc.batches_since_checkpoint += 1
-                stream_service_decided(mut s, decided)
+                stream_service_decided(mut s, waiting, decided)
                 stream_process_reg(mut s, s3.deadline_after_ms(s.client, s.op_ms))?
                 if !stream_is_latched(s.lane)
                     && s.gc.batches_since_checkpoint >= s.plan.limits.index_every {
@@ -1112,49 +1097,21 @@ fn stream_service_batch(
     }
 }
 
-fn stream_service_decided(mut s: StreamService, decided: List[SliceDecision]) {
-    let waiting = replace(mut s.waiting, list.new())
+fn stream_service_decided(
+    mut s: StreamService,
+    waiting: List[(u64, u64)],
+    decided: List[SliceDecision],
+) {
+    assert(list.len(waiting) == list.len(decided))
     for i in 0 .. list.len(decided) {
-        if i >= list.len(waiting) {
-            break
-        }
         let (slot, through) = waiting[i]
         if decided[i].acked {
             stream_answer(mut s, slot, SlotAcked(through, decided[i].seq))
-        } else {
-            stream_ticket_stall(
-                mut s,
-                slot,
-                decided[i].store,
-                decided[i].epoch,
-                decided[i].seq,
-                through,
-            )
+        } else if let Some(mut place) = s.slots[slot].place {
+            assert(place.store == decided[i].store && place.epoch == decided[i].epoch)
+            list.push(mut place.tickets, StallTicket(batch_seq: decided[i].seq, through))
         }
     }
-}
-
-fn stream_ticket_stall(
-    mut s: StreamService,
-    slot: u64,
-    store: store.StoreId,
-    epoch: u64,
-    batch_seq: u64,
-    through: u64,
-) {
-    for i in 0 .. list.len(s.tickets) {
-        if s.tickets[i].slot == slot
-            && types.same(s.tickets[i].store.hi, s.tickets[i].store.lo, store.hi, store.lo)
-            && s.tickets[i].epoch == epoch
-            && s.tickets[i].batch_seq == batch_seq {
-            s.tickets[i].through = order.max(s.tickets[i].through, through)
-            return
-        }
-    }
-    if let Error(_) = list.try_reserve(mut s.tickets, 1) {
-        return
-    }
-    list.push(mut s.tickets, StallTicket(slot, store, epoch, batch_seq, through))
 }
 
 // Finds the active non-fenced slot serving (store, epoch).
