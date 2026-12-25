@@ -326,7 +326,6 @@ fn h3_status_fields(
 type H3PlaceRequest {
     body_max: Option[u64],
     response: EdgeResponsePolicy,
-    inert: bool,
     received: u64,
     req: H3RequestBodyPhase,
     req_head: Bytes,
@@ -339,18 +338,12 @@ type H3PendingPlace {
     serial: u64,
     opening: FrontHead,
     request: H3PlaceRequest,
-}
-
-type H3PlaceLeg {
-    id: LegId,
-    session: Option[u64],
-    read_credit: u64,
-    port: Sender[FrontEvent],
+    inert: bool,
 }
 
 type H3StreamState =
     H3StreamResolving(H3PendingPlace)
-    | H3StreamActive(H3PlaceLeg, H3PlaceRequest)
+    | H3StreamActive(MuxStreamLeg, H3PlaceRequest)
     | H3StreamDraining(LegId, Sender[FrontEvent])
     | H3StreamAborted
     | H3StreamDirect
@@ -369,12 +362,6 @@ type H3Stream {
     pending_written: Option[(u64, u64)],
 }
 
-type H3StopPhase: key =
-    H3NotStopping
-    | H3DrainingPhase1(u64, u64)
-    | H3DrainingPhase2(u64, Option[u64])
-    | H3Closing(u64)
-
 type H3Conn {
     handle: quic.ConnectionHandle,
     id: u32,
@@ -387,7 +374,7 @@ type H3Conn {
     early_requests: std.set.Set[u64],
     head_deadlines: Map[u64, u64],
     blocked_deadlines: Map[(u64, u64), u64],
-    stop_phase: H3StopPhase,
+    stop_phase: MuxStopPhase,
     // The streams whose leg waits for room at its Place, by leg serial.
     paused: Map[u64, u64],
     read_scratch: Bytes,
@@ -741,13 +728,13 @@ fn h3_flush_req_bytes(
             if let Some(
                 (take part, _),
             ) = front_mux_pop_req_slice(mut request.req_head, mut leg.read_credit) {
-                h3_send_part(mut lanes, leg, session, take part)
+                let _ = mux_send_part(mut lanes, leg, session, take part)
                 continue
             }
             if let Some(
                 (take part, _),
             ) = front_mux_pop_req_slice(mut request.req_body, mut leg.read_credit) {
-                h3_send_part(mut lanes, leg, session, take part)
+                let _ = mux_send_part(mut lanes, leg, session, take part)
                 continue
             }
             if let H3ReqReadable(framing) = request.req {
@@ -777,7 +764,7 @@ fn h3_flush_req_bytes(
                             front_mux_append_chunked_piece(mut request.req_body, conn.read_scratch)
                         } else {
                             leg.read_credit -= take_n
-                            h3_send_part(
+                            let _ = mux_send_part(
                                 mut lanes,
                                 leg,
                                 session,
@@ -835,14 +822,13 @@ fn h3_start_resolving(
     let request = H3PlaceRequest(
         body_max,
         response: take response,
-        inert,
         received: 0u64,
         req: h3_request_phase(chunked_req, end_stream),
         req_head: take req_head,
         req_body: list.new(),
         coding: take coding,
     )
-    let pending = H3PendingPlace(serial, opening: take opening, request: take request)
+    let pending = H3PendingPlace(serial, opening: take opening, request: take request, inert)
     let s = h3_new_stream(id, is_head, H3StreamResolving(take pending), take guard)
     h3_insert_stream(mut conn, take s)
     match view m.routing {
@@ -1115,6 +1101,7 @@ fn h3_consume_place_response(
     mut s: H3Stream,
     data: Bytes,
     request: H3PlaceRequest,
+    inert: bool,
 ) -> bool {
     let resp_policy = if !h3_headers_sent(s.resp) {
         Some(clone(request.response))
@@ -1134,7 +1121,7 @@ fn h3_consume_place_response(
         s.is_head,
         request.coding,
         resp_policy,
-        request.inert,
+        inert,
         mut s.resp_buf,
         mut s.gzip,
         mut active_gzip,
@@ -1188,7 +1175,7 @@ fn h3_finish_place_stream(
     let mut s = take held
     let previous = replace(mut s.state, H3StreamDirect)
     s.state = match take previous {
-        H3StreamActive(H3PlaceLeg(id, port: take port, ..), _) => {
+        H3StreamActive(MuxStreamLeg(id, port: take port, ..), _) => {
             h3_drop_upload(mut conn, mut lanes, id)
             H3StreamDraining(id, take port)
         },
@@ -1232,10 +1219,10 @@ fn h3_abort_conn_legs(mut m: H3FrontMachine, take conn: Box[H3Conn]) {
         let H3Stream(state: take state, ..) = box.unbox(take s)
         match take state {
             H3StreamActive(
-                H3PlaceLeg(id, port: take port, ..),
+                MuxStreamLeg(id, port: take port, ..),
                 _,
-            ) => h3_leg_gone(mut m.lanes, take port, id),
-            H3StreamDraining(id, take port) => h3_leg_gone(mut m.lanes, take port, id),
+            ) => mux_leg_gone(mut m.lanes, take port, id),
+            H3StreamDraining(id, take port) => mux_leg_gone(mut m.lanes, take port, id),
             _ => {},
         }
     }
@@ -1358,7 +1345,7 @@ fn h3_handle_quic_events(mut m: H3FrontMachine, take raw: List[quic.Event]) wait
                 early_requests: std.set.new(),
                 head_deadlines: map.new(),
                 blocked_deadlines: map.new(),
-                stop_phase: H3NotStopping,
+                stop_phase: NotStopping,
                 paused: map.new(),
                 read_scratch: list.new(),
             )
@@ -1494,7 +1481,7 @@ fn h3_begin_stop(mut m: H3FrontMachine, deadline: u64) {
             continue
         }
         let mut conn = take held
-        if conn.stop_phase == H3NotStopping {
+        if conn.stop_phase == NotStopping {
             let _ = h3.begin_shutdown(mut conn.h3, mut m.ep)
             let pto_raw = quic.pto_ns(m.ep, conn.handle)
             let pto = if pto_raw == 0u64 {
@@ -1503,7 +1490,7 @@ fn h3_begin_stop(mut m: H3FrontMachine, deadline: u64) {
                 pto_raw
             }
             let wait = order.min(order.min(pto, H3_STOP_PHASE1_MAX_NS), budget / 2u64)
-            conn.stop_phase = H3DrainingPhase1(int.saturating_add(now, wait), deadline)
+            conn.stop_phase = mux_begin_stop(now, wait, deadline)
         }
         map.insert(mut m.conns, cid, take conn)
     }
@@ -1553,8 +1540,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                     sid,
                     scoped fn(mut s: Box[H3Stream]) {
                         if let H3StreamActive(mut leg, _) = s.state {
-                            leg.session = Some(session)
-                            leg.read_credit = int.saturating_add(leg.read_credit, grant)
+                            mux_grant(mut leg, session, grant)
                         }
                     },
                 )
@@ -1593,6 +1579,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                                     mut s,
                                     data,
                                     request,
+                                    leg.inert,
                                 )
                                 if !ok {
                                     let _ = h3.reset_stream(
@@ -1601,7 +1588,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                                         s.id,
                                         h3.wire.H3_INTERNAL_ERROR,
                                     )
-                                    let H3PlaceLeg(id: leg_id, port: take port, ..) = take leg
+                                    let MuxStreamLeg(id: leg_id, port: take port, ..) = take leg
                                     front_mux_drop_gzip(mut s.gzip, mut conn.active_gzip)
                                     h3_release_response(mut s.resp)
                                     s.pending_chunk = None
@@ -1617,7 +1604,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                                     )
                                 } else {
                                     if list.len(s.send_buf) <= H3_STREAM_OUT_MAX {
-                                        h3_send_written(
+                                        mux_send_written(
                                             mut m.lanes,
                                             leg.id,
                                             leg.port,
@@ -1652,6 +1639,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                                     mut s,
                                     data,
                                     request,
+                                    leg.inert,
                                 )
                                 H3StreamActive(take leg, take request)
                             },
@@ -1747,48 +1735,35 @@ fn h3_on_time(mut m: H3FrontMachine) -> bool waits {
         }
         let mut conn = take held
         match conn.stop_phase {
-            H3NotStopping => {
+            NotStopping => {
                 let _ = h3.begin_shutdown(mut conn.h3, mut m.ep)
                 let _ = h3.finish_shutdown(mut conn.h3, mut m.ep)
-                conn.stop_phase = H3DrainingPhase2(hard_limit, None)
+                conn.stop_phase = DrainingPhase2(hard_limit, FRONT_NEVER_NS)
             },
-            H3DrainingPhase1(phase2_at, hard) => {
-                if now >= hard {
+            DrainingPhase1(_, hard) => {
+                if mux_finish_due(mut conn.stop_phase, now) {
                     let _ = h3.finish_shutdown(mut conn.h3, mut m.ep)
-                    quic.close(mut m.ep, conn.handle, h3.wire.H3_NO_ERROR, b"")
-                    conn.stop_phase = H3Closing(hard)
-                } else if now >= phase2_at {
-                    let _ = h3.finish_shutdown(mut conn.h3, mut m.ep)
-                    conn.stop_phase = H3DrainingPhase2(hard, None)
-                }
-            },
-            H3DrainingPhase2(hard, close_at) => {
-                if now >= hard {
-                    quic.close(mut m.ep, conn.handle, h3.wire.H3_NO_ERROR, b"")
-                    conn.stop_phase = H3Closing(hard)
-                } else if h3.quiescent(conn.h3) && map.len(conn.streams) == 0u64 {
-                    match close_at {
-                        None => {
-                            let pto = quic.pto_ns(m.ep, conn.handle)
-                            let linger = order.min(
-                                order.max(pto, H3_STOP_QUIESCE_MIN_NS),
-                                H3_STOP_QUIESCE_MAX_NS,
-                            )
-                            conn
-                                .stop_phase = H3DrainingPhase2(
-                                hard,
-                                Some(order.min(hard, int.saturating_add(now, linger))),
-                            )
-                        },
-                        Some(at) if now >= at => {
-                            quic.close(mut m.ep, conn.handle, h3.wire.H3_NO_ERROR, b"")
-                            conn.stop_phase = H3Closing(hard)
-                        },
-                        Some(_) => {},
+                    if now >= hard {
+                        quic.close(mut m.ep, conn.handle, h3.wire.H3_NO_ERROR, b"")
+                        conn.stop_phase = FlushingGoaway(hard)
                     }
                 }
             },
-            H3Closing(_) => {},
+            DrainingPhase2(hard, quiet) => {
+                let settled = h3.quiescent(conn.h3) && map.len(conn.streams) == 0u64
+                if now >= hard || (settled && now >= quiet) {
+                    quic.close(mut m.ep, conn.handle, h3.wire.H3_NO_ERROR, b"")
+                    conn.stop_phase = FlushingGoaway(hard)
+                } else if settled && quiet == FRONT_NEVER_NS {
+                    let pto = quic.pto_ns(m.ep, conn.handle)
+                    let linger = order.min(
+                        order.max(pto, H3_STOP_QUIESCE_MIN_NS),
+                        H3_STOP_QUIESCE_MAX_NS,
+                    )
+                    conn.stop_phase = DrainingPhase2(hard, int.saturating_add(now, linger))
+                }
+            },
+            FlushingGoaway(_) => {},
         }
         map.insert(mut m.conns, cid, take conn)
     }
@@ -1891,7 +1866,7 @@ fn h3_all_closed_or_closing_drained(m: H3FrontMachine) -> bool {
     }
     for (_, conn) in m.conns {
         match conn.stop_phase {
-            H3Closing(_) => {},
+            FlushingGoaway(_) => {},
             _ => return false,
         }
     }

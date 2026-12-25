@@ -1,11 +1,6 @@
 type LegId = (u64, u64, u64)
 
-type RouteLeg: send {
-    id: LegId,
-    opening: FrontHead,
-    orders: ClientReadSink,
-    writes: ClientWriteSink,
-}
+type AdmitLeg: send = RouteLeg(id: LegId, opening: FrontHead, writes: ClientWriteSink)
 
 type FrontLegRefusal: send = Full | InvalidTarget
 
@@ -1295,38 +1290,64 @@ fn front_leg_room(group: FrontGroup) -> bool noalloc {
 
 fn front_refuse_leg(
     mut group: FrontGroup,
-    leg: LegId,
-    writes: ClientWriteSink,
-    take answer: ClientWriteOrder,
+    id: LegId,
+    take writes: ClientWriteSink,
+    end: MuxLegEnd,
 ) {
-    if let Some(take parcel) = write_parcel(writes, take answer) {
-        let _ = front_client_order(mut group, leg, DueAnswer, take parcel)
+    let parcel = match take writes {
+        H2Write(
+            conn,
+            stream,
+            take owner,
+        ) => ToFront(take owner, H2Cmd(conn, H2LegClosed(stream, end))),
+        H3Write(conn, stream, take inbox) => ToH3(take inbox, H3LegClosed(conn, stream, end)),
+        H1Write(conn, serial, take owner) => {
+            let answer = match end {
+                MuxLegInvalid => RefuseLeg(InvalidTarget),
+                MuxLegBusy => RefuseLeg(Full),
+                _ => LegStopped,
+            }
+            ToFront(take owner, H1WriteOrder(conn, serial, take answer))
+        },
+        DirectWrite => return,
     }
+    let _ = front_client_order(mut group, id, DueAnswer, take parcel)
 }
 
-fn admit_front_leg(mut group: FrontGroup, take leg: RouteLeg, out: Sender[FrontIn]) -> bool waits {
-    let RouteLeg(id, opening: take opening, orders: take orders, writes: take writes) = take leg
-    if option.is_some(front_leg_connection(group, id)) {
+fn admit_front_leg(mut group: FrontGroup, take leg: AdmitLeg, out: Sender[FrontIn]) -> bool waits {
+    let RouteLeg(id, opening: take head, writes: take writes) = take leg
+    let mut opening = take head
+    let h1 = match writes {
+        H1Write(..) => true,
+        _ => false,
+    }
+    let duplicate = option.is_some(front_leg_connection(group, id))
+    if h1 && duplicate {
         return false
     }
+    let room = front_leg_room(group)
+    if !h1 && (duplicate || !room) {
+        front_refuse_leg(mut group, id, take writes, MuxLegBusy)
+        return true
+    }
     let Some(route_key) = leg_route_key(group.index, opening.method, opening.uri) else {
-        front_refuse_leg(mut group, id, writes, RefuseLeg(InvalidTarget))
+        front_refuse_leg(mut group, id, take writes, MuxLegInvalid)
         return true
     }
-    if !front_leg_room(group) {
-        front_refuse_leg(mut group, id, writes, RefuseLeg(Full))
+    if !room {
+        front_refuse_leg(mut group, id, take writes, MuxLegBusy)
         return true
     }
-    let FrontHead(
-        peer: take peer,
-        method: take method,
-        uri: take uri,
-        accepted,
-        trace,
-        credential: take credential,
-        early: take early,
-        ..,
-    ) = take opening
+    opening.route_key = route_key
+    let orders = match writes {
+        H1Write(conn, serial, owner) => {
+            opening.caller = None
+            H1Read(conn, serial, channel.sender(owner))
+        },
+        H2Write(conn, stream, owner) => H2Read(conn, stream, channel.sender(owner)),
+        H3Write(conn, stream, inbox) => H3Read(conn, stream, channel.sender(inbox)),
+        DirectWrite => return false,
+    }
     group.clients.last_connection += 1u64
     let connection = group.clients.last_connection
     group.table.last_session += 1u64
@@ -1338,81 +1359,7 @@ fn admit_front_leg(mut group: FrontGroup, take leg: RouteLeg, out: Sender[FrontI
     )
     map.insert(mut group.table.sessions, session, connection)
     map.insert(mut group.clients.legs, id, connection)
-    send_front_input(
-        mut group,
-        out,
-        announce_front(
-            FrontHead(
-                peer: take peer,
-                method: take method,
-                uri: take uri,
-                route_key,
-                accepted,
-                trace,
-                caller: None,
-                credential: take credential,
-                early: take early,
-            ),
-            session,
-        ),
-    )
-}
-
-fn admit_front_mux_leg(
-    mut group: FrontGroup,
-    take leg: MuxRouteLeg,
-    out: Sender[FrontIn],
-) -> bool waits {
-    let MuxRouteLeg(id, opening: take opening, peer: take mux_peer) = take leg
-    if !front_leg_room(group) || option.is_some(front_leg_connection(group, id)) {
-        mux_peer_send_refused(mut group, id, take mux_peer, MuxLegBusy)
-        return true
-    }
-    let Some(route_key) = leg_route_key(group.index, opening.method, opening.uri) else {
-        mux_peer_send_refused(mut group, id, take mux_peer, MuxLegInvalid)
-        return true
-    }
-    let FrontHead(
-        peer: take peer,
-        method: take method,
-        uri: take uri,
-        accepted,
-        trace,
-        caller: take caller,
-        credential: take credential,
-        early: take early,
-        ..,
-    ) = take opening
-    group.clients.last_connection += 1u64
-    let connection = group.clients.last_connection
-    group.table.last_session += 1u64
-    let session = group.table.last_session
-    let (take read_sink, take write_sink) = mux_peer_sinks(take mux_peer)
-    map.insert(
-        mut group.clients.connections,
-        connection,
-        relayed_front_connection(session, take read_sink, take write_sink, id),
-    )
-    map.insert(mut group.table.sessions, session, connection)
-    map.insert(mut group.clients.legs, id, connection)
-    send_front_input(
-        mut group,
-        out,
-        announce_front(
-            FrontHead(
-                peer: take peer,
-                method: take method,
-                uri: take uri,
-                route_key,
-                accepted,
-                trace,
-                caller: take caller,
-                credential: take credential,
-                early: take early,
-            ),
-            session,
-        ),
-    )
+    send_front_input(mut group, out, announce_front(take opening, session))
 }
 
 // Abort an active HTTP/2 or HTTP/3 stream leg: tell the Place `Closed(session, Lost)` and
@@ -1584,12 +1531,9 @@ fn on_placeless_event(mut group: FrontGroup, take ev: FrontEvent) waits {
         H1LegDone(id, _) => {
             let _ = stop_front_client(mut group, id)
         },
-        RelayOpen(take leg) => {
-            front_refuse_leg(mut group, leg.id, leg.writes, LegStopped)
-        },
-        MuxLegOpen(take leg) => {
-            let MuxRouteLeg(id, peer: take peer, ..) = box.unbox(take leg)
-            mux_peer_send_refused(mut group, id, take peer, MuxLegStopped)
+        RelayOpen(take leg) | MuxLegOpen(take leg) => {
+            let RouteLeg(id, writes: take writes, ..) = box.unbox(take leg)
+            front_refuse_leg(mut group, id, take writes, MuxLegStopped)
         },
         MuxLegAbort(
             leg,

@@ -96,12 +96,6 @@ type MuxPeer: send =
     MuxH2Peer(u64, u32, Sender[FrontEvent])
     | MuxH3Peer(u32, u64, Sender[H3FrontInbox])
 
-type MuxRouteLeg: send {
-    id: LegId,
-    opening: FrontHead,
-    peer: MuxPeer,
-}
-
 type MuxLegEnd: key + send =
     MuxLegDone
     | MuxLegBusy
@@ -109,6 +103,116 @@ type MuxLegEnd: key + send =
     | MuxLegUnknown
     | MuxLegInvalid
     | MuxLegLost
+
+type MuxStreamLeg {
+    id: LegId,
+    port: Sender[FrontEvent],
+    own_target: bool,
+    inert: bool,
+    session: Option[u64],
+    read_credit: u64,
+}
+
+fn mux_stream_leg(
+    id: LegId,
+    take port: Sender[FrontEvent],
+    own_target: bool,
+    inert: bool,
+) -> MuxStreamLeg {
+    MuxStreamLeg(id, port: take port, own_target, inert, session: None, read_credit: 0u64)
+}
+
+fn mux_grant(mut leg: MuxStreamLeg, session: u64, grant: u64) noalloc {
+    leg.session = Some(session)
+    leg.read_credit = int.saturating_add(leg.read_credit, grant)
+}
+
+fn mux_open_leg(
+    id: LegId,
+    take answer: PlaceAnswer,
+    take opening: FrontHead,
+    take writes: ClientWriteSink,
+    own_target: bool,
+    inert: bool,
+) -> Result[MuxStreamLeg, MuxLegEnd] {
+    let port = match take answer {
+        PlaceLive(take to, _) => take to,
+        PlaceBusy => return Error(MuxLegBusy),
+        PlaceStopped => return Error(MuxLegStopped),
+        PlaceUnknown => return Error(MuxLegUnknown),
+    }
+    let leg = RouteLeg(id, take opening, take writes)
+    match channel.try_send(port, MuxLegOpen(box.new(take leg))) {
+        Ok(()) => Ok(mux_stream_leg(id, take port, own_target, inert)),
+        Error(Full(_)) => Error(MuxLegBusy),
+        Error(Closed(_)) => Error(MuxLegStopped),
+    }
+}
+
+fn mux_send_part(mut lanes: FrontLanes, leg: MuxStreamLeg, session: u64, take part: Bytes) -> bool {
+    let parcel = ToFront(channel.sender(leg.port), ReadPart(session, take part))
+    lanes_deliver(mut lanes, PlaceLane(leg.id), DueLeg, take parcel)
+}
+
+fn mux_send_written(
+    mut lanes: FrontLanes,
+    leg: LegId,
+    port: Sender[FrontEvent],
+    session: u64,
+    count: u64,
+) {
+    let parcel = ToFront(channel.sender(port), ToPlace(box.new(Written(session, count))))
+    let _ = lanes_deliver(mut lanes, PlaceLane(leg), DueLeg, take parcel)
+}
+
+fn mux_abort_leg(
+    mut lanes: FrontLanes,
+    leg: LegId,
+    take port: Sender[FrontEvent],
+    take peer: MuxPeer,
+) -> bool {
+    lanes_drop_parts(mut lanes, leg)
+    lanes_deliver(
+        mut lanes,
+        PlaceLane(leg),
+        DueLeg,
+        ToFront(take port, MuxLegAbort(leg, take peer)),
+    )
+}
+
+fn mux_leg_gone(mut lanes: FrontLanes, take port: Sender[FrontEvent], leg: LegId) {
+    lanes_drop_parts(mut lanes, leg)
+    let _ = lanes_deliver(mut lanes, PlaceLane(leg), DueEnd, ToFront(take port, RelayGone(leg)))
+}
+
+type MuxStopPhase: key =
+    NotStopping
+    | DrainingPhase1(u64, u64)
+    | DrainingPhase2(u64, u64)
+    | FlushingGoaway(u64)
+
+fn mux_begin_stop(now: u64, wait: u64, hard: u64) -> MuxStopPhase noalloc {
+    DrainingPhase1(order.min(int.saturating_add(now, wait), hard), hard)
+}
+
+fn mux_finish_due(mut phase: MuxStopPhase, now: u64) -> bool noalloc {
+    if let DrainingPhase1(at, hard) = phase {
+        if now >= at {
+            phase = DrainingPhase2(hard, FRONT_NEVER_NS)
+            return true
+        }
+    }
+    false
+}
+
+fn mux_stop_wake(phase: MuxStopPhase) -> u64 noalloc {
+    match phase {
+        NotStopping => FRONT_NEVER_NS,
+        DrainingPhase1(at, _) => at,
+        DrainingPhase2(hard, quiet) => order.min(hard, quiet),
+        FlushingGoaway(until) => until,
+    }
+}
 
 fn front_mux_leg_reply(end: MuxLegEnd) -> FrontDirectReply {
     match end {
@@ -120,39 +224,12 @@ fn front_mux_leg_reply(end: MuxLegEnd) -> FrontDirectReply {
     }
 }
 
-fn mux_peer_send_refused(mut group: FrontGroup, leg: LegId, take peer: MuxPeer, end: MuxLegEnd) {
-    let parcel = match take peer {
-        MuxH2Peer(
-            conn,
-            stream,
-            take owner,
-        ) => ToFront(take owner, H2Cmd(conn, H2LegClosed(stream, end))),
-        MuxH3Peer(conn, stream, take inbox) => ToH3(take inbox, H3LegClosed(conn, stream, end)),
-    }
-    let _ = front_client_order(mut group, leg, DueAnswer, take parcel)
-}
-
 fn mux_peer_send_work_done(mut group: FrontGroup, leg: LegId, due: FrontDue, take peer: MuxPeer) {
     let parcel = match take peer {
         MuxH2Peer(conn, stream, take owner) => ToFront(take owner, H2Cmd(conn, H2WorkDone(stream))),
         MuxH3Peer(conn, stream, take inbox) => ToH3(take inbox, H3WorkDone(conn, stream)),
     }
     let _ = front_client_order(mut group, leg, due, take parcel)
-}
-
-fn mux_peer_sinks(take peer: MuxPeer) -> (ClientReadSink, ClientWriteSink) {
-    match take peer {
-        MuxH2Peer(
-            conn,
-            stream,
-            take owner,
-        ) => (H2Read(conn, stream, channel.sender(owner)), H2Write(conn, stream, take owner)),
-        MuxH3Peer(
-            conn,
-            stream,
-            take inbox,
-        ) => (H3Read(conn, stream, channel.sender(inbox)), H3Write(conn, stream, take inbox)),
-    }
 }
 
 fn front_mux_append_u16_decimal(mut out: Bytes, v: u16) {
