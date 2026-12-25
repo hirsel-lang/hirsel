@@ -128,6 +128,7 @@ type ReuseOutcome {
     link: layout.Link,
     lowered: u64,
     replayed: u64,
+    decoded: u64,
     reused_by_name: Map[String, bool],
     checkpoint: check.Checkpoint,
     members: native.Members,
@@ -195,6 +196,7 @@ fn reuse_build(
         link: take link,
         lowered,
         replayed,
+        decoded: code.inputs.decoded_rows,
         reused_by_name: take reused_by_name,
         checkpoint: take next_check,
         members: take next_members,
@@ -569,5 +571,228 @@ fn adding_an_unused_function_replays_all_existing_bodies_with_identical_image() 
         assert_reused_state("\(mode) line shift", after_shift.reused_by_name, "sig_caller", true)
         assert_reused_state("\(mode) line shift", after_shift.reused_by_name, "pick_wide", false)
         assert_reused_state("\(mode) line shift", after_shift.reused_by_name, "pick_caller", false)
+    }
+}
+
+fn page_program(value: u64) -> String {
+    let mut text = ""
+    let mut body = "pub fn main() -> Result[(), Exit] { let mut n = 0u64\n"
+    for i in 0u64 .. 160 {
+        let v = if i == 0 {
+            value
+        } else {
+            i
+        }
+        string.push(
+            mut text, "fn part\(i)(x: u64) -> u64 { if x == 0 { \(v) } else { 1 + part\(i)(x - 1) } }\n",
+        )
+        string.push(mut body, "n += part\(i)(1)\n")
+    }
+    "\(text)\(body)Error(Exit(status: int.truncate(n))) }\n"
+}
+
+fn restart_pages(
+    take saved: native.Lowering,
+    damage: u64,
+    mut pages: List[Bytes],
+) -> native.Lowering {
+    let count = native.lowering_page_count(saved)
+    let mut parts: List[(Inline[u8, 32], Bytes)] = []
+    for k in 0u64 .. count {
+        let mut data = match native.lowering_part(saved, k) {
+            Some(native.WriteLowering(take raw, _)) => take raw,
+            Some(native.ReuseLowering(hash, len)) => {
+                assert(k < list.len(pages))
+                assert(list.len(pages[k]) == len && std.sha256.hash(pages[k]) == hash)
+                clone(pages[k])
+            },
+            None => fail("missing lowering page"),
+        }
+        if k == list.len(pages) {
+            list.push(mut pages, clone(data))
+        } else {
+            pages[k] = clone(data)
+        }
+        let hash = std.sha256.hash(data)
+        if k == 1 {
+            if damage == 1 {
+                data = []
+            } else if damage == 2 {
+                let last = list.len(data) - 1
+                data[last] ^= 1
+            }
+        }
+        list.push(mut parts, (hash, take data))
+    }
+    let (take header, take plan, take image) = native.split_lowering(take saved)
+    let mut out = native.open_lowering(take header, take plan, take image)
+    for take part in take parts {
+        let (hash, take data) = take part
+        native.accept_lowering_page(mut out, hash, take data)
+    }
+    take out
+}
+
+@test
+fn lowering_pages_replay_only_authenticated_rows() {
+    let text = page_program(0)
+    for release in [true, false] {
+        let seed = reuse_build(
+            text,
+            release,
+            check.no_checkpoint(),
+            native.empty_members(),
+            native.no_lowering(),
+        )
+        for damage in 0u64 .. 3 {
+            let edited = page_program(99)
+            assert(native.lowering_page_count(seed.lowering) >= 3)
+            let mut pages: List[Bytes] = []
+            let saved = restart_pages(clone(seed.lowering), damage, mut pages)
+            let next = reuse_build(
+                edited,
+                release,
+                clone(seed.checkpoint),
+                clone(seed.members),
+                take saved,
+            )
+            inc_assert_parity(next.link, reuse_clean_link(edited, release))
+            assert(next.decoded == 0)
+            let mut carried = 0u64
+            let mut made = 0u64
+            for k in 0u64 .. native.lowering_page_count(next.lowering) {
+                match native.lowering_part(next.lowering, k) {
+                    Some(native.ReuseLowering(_, _)) => {
+                        carried += 1
+                    },
+                    Some(native.WriteLowering(_, rows)) => {
+                        made += rows
+                    },
+                    None => fail("missing lowering page"),
+                }
+            }
+            assert(carried > 0)
+            assert_reused_state("edit", next.reused_by_name, "part0", false)
+            assert_reused_state("unaffected page", next.reused_by_name, "part130", true)
+            if damage == 0 {
+                assert(next.lowered == 1 && made == 1)
+            } else {
+                assert(next.lowered >= 49 && next.lowered <= 50)
+                assert(made == next.lowered)
+            }
+        }
+    }
+}
+
+fn lowering_edit_source(n: u64, step: u64) -> String {
+    let left = if step == 0 {
+        21u64
+    } else {
+        22u64
+    }
+    let right = if step == 4 {
+        42u64
+    } else {
+        22u64
+    }
+    let offset = if step < 2 {
+        10u64
+    } else {
+        11u64
+    }
+    let callee = if step == 3 || step == 4 {
+        "right"
+    } else {
+        "left"
+    }
+    let mut text = "const OFFSET: u64 = \(offset)\n"
+    string.push(
+        mut text, "fn left(x: u64) -> u64 { if x == 0 { \(left) } else { 1 + left(x - 1) } }\n",
+    )
+    string.push(
+        mut text, "fn right(x: u64) -> u64 { if x == 0 { \(right) } else { 1 + right(x - 1) } }\n",
+    )
+    string.push(mut text, "fn lone(x: u64) -> u64 { \(callee)(x) }\n")
+    let mut main = "pub fn main() -> Result[(), Exit] { let mut n = lone(7)\n"
+    for group in 0u64 .. n / 32 {
+        let mut body = "fn group\(group)() -> u64 { let mut sum = 0u64\n"
+        for j in 0u64 .. 32 {
+            let i = group * 32 + j
+            string.push(
+                mut text, "fn f\(i)(x: u64) -> u64 { if x == 0 { \(i) + OFFSET } else { 2 + f\(i)(x - 1) } }\n",
+            )
+            string.push(mut body, "sum += f\(i)(1)\n")
+        }
+        string.push(mut text, "\(body)sum }\n")
+        string.push(mut main, "n += group\(group)()\n")
+    }
+    "\(text)\(main)Error(Exit(status: int.truncate(n))) }\n"
+}
+
+@test
+fn lowering_pages_match_fresh_images_across_edit_sequences() {
+    for n in [64u64, 4096u64] {
+        for release in [true, false] {
+            let mut pages: List[Bytes] = []
+            let mut prior = reuse_build(
+                lowering_edit_source(n, 0),
+                release,
+                check.no_checkpoint(),
+                native.empty_members(),
+                native.no_lowering(),
+            )
+            for step in 1u64 .. 6 {
+                let ReuseOutcome(
+                    checkpoint: take cp,
+                    members: take members,
+                    lowering: take saved,
+                    ..,
+                ) = take prior
+                let text = lowering_edit_source(n, step)
+                prior = reuse_build(
+                    text,
+                    release,
+                    take cp,
+                    take members,
+                    restart_pages(take saved, 0, mut pages),
+                )
+                inc_assert_parity(prior.link, reuse_clean_link(text, release))
+                assert(prior.decoded == 0)
+                assert_reused_state("untouched group", prior.reused_by_name, "f63", step != 2)
+            }
+        }
+    }
+}
+
+@test
+fn lowering_keys_sparse_and_dense_agree_on_recursive_owners() {
+    let mut m = read_single("fn main() -> i64 { 42 }\n")
+    let Ok(mut c) = check.check(mut m) else {
+        fail("check")
+    }
+    let a: u32 = int.narrow(list.len(c.tys))
+    list.push(mut c.tys, types.ArcOf(a + 1))
+    list.push(mut c.tys, types.ResultOf(ok: a + 2, err: a))
+    list.push(mut c.tys, types.BoxOf(a))
+    for root in [a, a + 1, a + 2] {
+        let mut dense = check.lowering_index(m, c, [], true, false)
+        let mut sparse = check.lowering_index(m, c, [], true, true)
+        assert(
+            check.lowering_type_digest_counted(m, c, mut dense, root)
+                == check.lowering_type_digest_counted(m, c, mut sparse, root),
+        )
+        let mut d = check.worker_lowering_index(dense, c, false, 64)
+        let mut s = check.worker_lowering_index(sparse, c, false, 1)
+        for t in [a, a + 1, a + 2] {
+            let key = check.lowering_type_digest_counted(m, c, mut d, t)
+            assert(key == check.lowering_type_digest_counted(m, c, mut s, t))
+            assert(
+                check.resolve_type_id(m, c, mut d, key.0)
+                    == check.resolve_type_id(m, c, mut s, key.0),
+            )
+        }
+        let name = option.unwrap(check.fn_canonical_id(dense, 0))
+        assert(check.fn_canonical_id(sparse, 0) == Some(name))
+        assert(check.resolve_fn_id(mut d, name) == check.resolve_fn_id(mut s, name))
     }
 }

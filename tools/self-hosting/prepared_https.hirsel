@@ -1499,7 +1499,9 @@ type CheckpointPages: codec {
     // The rows of a member's check without its tests, and the proofs of both checks.
     alone: List[Blob],
     proofs: List[Blob],
-    // The pages of one `Lowering`.
+    catalog: List[Blob],
+    plan: List[Blob],
+    image: List[Blob],
     lowered: List[Blob]
 }
 
@@ -1999,16 +2001,10 @@ fn saved_lowering(
 ) -> native.Lowering waits {
     if let CheckpointProofs(pages) = view row.pages && pages.guard == next.guard {
         compile_stats.enter(mut timed)
-        let saved = read_pages(store, pages.lowered)
-        if let Some(data) = view saved {
-            compile_stats.handled(mut timed, list.len(pages.lowered), list.len(data))
-        }
+        let saved = read_lowering(store, pages, mut timed)
         compile_stats.leave(mut timed, "code_read")
-        if let Some(take data) = take saved {
-            let codec: std.codec.Codec[native.Lowering] = std.codec.of()
-            if let Ok(take parsed) = std.codec.decode(codec, data) {
-                return take parsed
-            }
+        if let Some(take facts) = take saved {
+            return take facts
         }
     }
     native.no_lowering()
@@ -2260,11 +2256,11 @@ fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
 fn add_proofs(
     mut objects: Objects,
     take checkpoint: check.Checkpoint,
-    facts: native.Lowering,
+    take facts: native.Lowering,
     alone: Bytes,
-    old: List[Blob],
     held: HeldCheck,
     mut notes: String,
+    mut timed: compile_stats.Sections,
 ) -> RevisionPages {
     if list.is_empty(checkpoint.proofs) {
         return NoPages
@@ -2348,12 +2344,9 @@ fn add_proofs(
         }
     }
     pages.alone = add_chunks(mut objects, alone, 0)
-    let lowering: std.codec.Codec[native.Lowering] = std.codec.of()
-    let mut data: Bytes = []
-    if let Error(_) = std.codec.encode(lowering, mut data, facts) {
+    if !add_lowering(mut objects, mut pages, take facts, mut timed) {
         return NoPages
     }
-    pages.lowered = add_pages(mut objects, data, old)
     let size = bytes_held(pages.bodies)
         + bytes_held(pages.files)
         + bytes_held(pages.checked)
@@ -2363,12 +2356,101 @@ fn add_proofs(
         + bytes_held(pages.cold)
         + size_proofs
         + list.len(alone)
-        + list.len(data)
+        + bytes_held(pages.catalog)
+        + bytes_held(pages.plan)
+        + bytes_held(pages.image)
+        + bytes_held(pages.lowered)
     if size > check.CHECKPOINT_BYTES {
         note_unsaved_check(mut notes, size)
         return NoPages
     }
     CheckpointProofs(take pages)
+}
+
+fn add_lowering(
+    mut objects: Objects,
+    mut pages: CheckpointPages,
+    take saved: native.Lowering,
+    mut timed: compile_stats.Sections,
+) -> bool {
+    for k in 0u64 .. native.lowering_page_count(saved) {
+        match native.lowering_part(saved, k) {
+            Some(native.ReuseLowering(hash, len)) => {
+                list.push(mut pages.lowered, (hash, len))
+                timed.carried_pages += 1
+            },
+            Some(native.WriteLowering(take raw, count)) => {
+                if list.len(raw) + 1024 > HISTORY_OBJECT_BYTES {
+                    return false
+                }
+                list.push(mut pages.lowered, add_object(mut objects, take raw))
+                timed.regenerated_rows += count
+            },
+            None => return false,
+        }
+    }
+    let (take catalog, take plan, take image) = native.split_lowering(take saved)
+    let header: std.codec.Codec[native.LoweringCatalog] = std.codec.of()
+    let probes: std.codec.Codec[lower.Probes] = std.codec.of()
+    let layout: std.codec.Codec[native.SavedImage] = std.codec.of()
+    let mut data: Bytes = []
+    if let Error(_) = std.codec.encode(header, mut data, catalog) {
+        return false
+    }
+    pages.catalog = store_chunks(mut objects, replace(mut data, []))
+    if let Error(_) = std.codec.encode(probes, mut data, plan) {
+        return false
+    }
+    pages.plan = store_chunks(mut objects, replace(mut data, []))
+    if let Some(table) = view image {
+        if let Error(_) = std.codec.encode(layout, mut data, table) {
+            return false
+        }
+        pages.image = store_chunks(mut objects, take data)
+    }
+    true
+}
+
+fn read_lowering(
+    store: self_host.BuildCache,
+    pages: CheckpointPages,
+    mut timed: compile_stats.Sections,
+) -> Option[native.Lowering] waits {
+    if list.is_empty(pages.catalog) {
+        return None
+    }
+    let header: std.codec.Codec[native.LoweringCatalog] = std.codec.of()
+    let probes: std.codec.Codec[lower.Probes] = std.codec.of()
+    let layout: std.codec.Codec[native.SavedImage] = std.codec.of()
+    let data = read_pages(store, pages.catalog)?
+    compile_stats.handled(mut timed, list.len(pages.catalog), list.len(data))
+    let Ok(take catalog) = std.codec.decode(header, data) else {
+        return None
+    }
+    let rows = read_pages(store, pages.plan)?
+    compile_stats.handled(mut timed, list.len(pages.plan), list.len(rows))
+    let Ok(take plan) = std.codec.decode(probes, rows) else {
+        return None
+    }
+    let mut image: Option[native.SavedImage] = None
+    if !list.is_empty(pages.image) {
+        if let Some(take raw) = read_pages(store, pages.image) {
+            compile_stats.handled(mut timed, list.len(pages.image), list.len(raw))
+            if let Ok(take table) = std.codec.decode(layout, raw) {
+                image = Some(take table)
+            }
+        }
+    }
+    let mut saved = native.open_lowering(take catalog, take plan, take image)
+    if native.lowering_page_count(saved) != list.len(pages.lowered) {
+        return None
+    }
+    for page in pages.lowered {
+        let raw = option.unwrap_or(read_object(store, page), [])
+        compile_stats.handled(mut timed, 1, list.len(raw))
+        native.accept_lowering_page(mut saved, page.0, take raw)
+    }
+    Some(take saved)
 }
 
 fn write_record(

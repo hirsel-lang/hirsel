@@ -171,38 +171,12 @@ const MOST_PAGE_BYTES: u64 = 65536
 // Cuts `data` where its own bytes say so, so that an edit changes the pages it falls in and
 // none behind them, though what follows moved. A page is a sixty-fourth of `data` on average,
 // within the limits above, and from a quarter of that to four times it.
-//
-// `old` is what this made of earlier data. Bytes that were a page then are one again, unless they
-// ended that data, so the pages come out the same whatever `old` holds, only sooner.
-fn add_pages(mut objects: Objects, data: Bytes, old: List[Blob]) -> List[Blob] {
+fn add_pages(mut objects: Objects, data: Bytes) -> List[Blob] {
     let n = list.len(data)
     let page = page_bytes(n)
-    let mut places: Map[Inline[u8, 32], u64] = map.new()
-    let mut size = 0u64
-    for i in 0u64 .. list.len(old) {
-        size += old[i].1
-        map.insert(mut places, old[i].0, i)
-    }
-    let known = if page_bytes(size) == page {
-        list.len(old)
-    } else {
-        0
-    }
     let mut pages: List[Blob] = []
     let mut start = 0u64
-    // The page of `old` to expect at `start`.
-    let mut next = 0u64
     while start < n {
-        if next + 1 < known && old[next].1 <= n - start {
-            let part = list.slice(data, start, start + old[next].1)
-            if std.sha256.hash(part) == old[next].0 {
-                map.insert(mut objects, old[next].0, clone(part))
-                list.push(mut pages, old[next])
-                start += old[next].1
-                next += 1
-                continue
-            }
-        }
         let last = order.min(start + page * 4, n)
         let mut end = order.min(start + page / 4, n)
         // Holds the last 64 bytes. The product spreads them over its high bits.
@@ -215,7 +189,6 @@ fn add_pages(mut objects: Objects, data: Bytes, old: List[Blob]) -> List[Blob] {
             }
         }
         let made = add_object(mut objects, clone(list.slice(data, start, end)))
-        next = option.unwrap_or(option.copied(map.get(places, made.0)), next) + 1
         list.push(mut pages, made)
         start = end
     }
@@ -230,28 +203,12 @@ fn page_bytes(n: u64) -> u64 {
     page
 }
 
-fn earlier_lowering(
-    store: self_host.BuildCache,
-    identity: Bytes,
-    mut timed: compile_stats.Sections,
-) -> List[Blob] waits {
-    let (_, take rows) = read_index(store, false, mut timed)
-    for row in rows {
-        if row.identity == identity {
-            if let CheckpointProofs(pages) = view row.pages && !list.is_empty(pages.lowered) {
-                return clone(pages.lowered)
-            }
-        }
-    }
-    []
-}
-
 fn component_pages(mut objects: Objects, state: standalone.ComponentState) -> List[Blob] {
     let codec: std.codec.Codec[standalone.ComponentState] = std.codec.of()
     let mut raw: Bytes = []
     if let Ok(n) = std.codec.encoded_len(codec, state) && n <= 4194304 {
         if result.is_ok(std.codec.encode(codec, mut raw, state)) {
-            return add_pages(mut objects, raw, [])
+            return add_pages(mut objects, raw)
         }
     }
     []
@@ -939,6 +896,9 @@ fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
             charge_blobs(mut live, mut size, pages.names)
             charge_blobs(mut live, mut size, pages.alone)
             charge_blobs(mut live, mut size, pages.proofs)
+            charge_blobs(mut live, mut size, pages.catalog)
+            charge_blobs(mut live, mut size, pages.plan)
+            charge_blobs(mut live, mut size, pages.image)
             charge_blobs(mut live, mut size, pages.lowered)
         },
     }
@@ -1137,6 +1097,13 @@ fn commit_revision(
         }
     }
     let mut row = take row
+    if let CheckpointProofs(pages) = view row.pages {
+        for page in pages.lowered {
+            if !map.contains(objects, page.0) && !object_exists(dir, blob_name(page.0)) {
+                return Error("a retained lowering page was evicted")
+            }
+        }
+    }
     join_programs(dir, objects, mut row, take others, known)
     list.insert(mut candidates, 0, take row)
     let mut dropped = old_checks(mut candidates)
@@ -1267,6 +1234,9 @@ fn empty_pages() -> CheckpointPages {
         expanded: 0,
         alone: [],
         proofs: [],
+        catalog: [],
+        plan: [],
+        image: [],
         lowered: [],
     )
 }
@@ -1358,13 +1328,6 @@ fn save_using(
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
     compile_stats.enter(mut timed)
-    let old = if root == BUILD_CHECK {
-        []
-    } else {
-        earlier_lowering(store, identity, mut timed)
-    }
-    compile_stats.leave(mut timed, "history_read")
-    compile_stats.enter(mut timed)
     let (take members, take facts) = take saved
     let mut objects: Objects = map.new()
     let mut row = Revision(
@@ -1414,9 +1377,17 @@ fn save_using(
         UncheckedRevision => NoPages,
         CheckpointRevision(
             take checkpoint,
-            lowering,
+            take lowering,
             alone,
-        ) => add_proofs(mut objects, take checkpoint, lowering, alone, old, held, mut notes),
+        ) => add_proofs(
+            mut objects,
+            take checkpoint,
+            take lowering,
+            alone,
+            held,
+            mut notes,
+            mut timed,
+        ),
         TestRevision(tag, seen, base) => {
             let codec: std.codec.Codec[native.ProgramProofs] = std.codec.of()
             let mut data: Bytes = []
@@ -1430,21 +1401,19 @@ fn save_using(
             program.pages = replace(mut code, [])
             TestPrograms([take program])
         },
-        LoweredRevision(guard, lowering) => {
-            let codec: std.codec.Codec[native.Lowering] = std.codec.of()
-            let mut data: Bytes = []
-            std.codec.encode(codec, mut data, lowering) ?=> |_| "cannot encode native lowering"
-            let lowered = add_pages(mut objects, data, old)
+        LoweredRevision(guard, take lowering) => {
             let mut pages = empty_pages()
             pages.guard = guard
-            pages.lowered = take lowered
+            if !add_lowering(mut objects, mut pages, take lowering, mut timed) {
+                return Error("cannot encode native lowering")
+            }
             CheckpointProofs(take pages)
         },
         SessionRevision(bodies) => {
             let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
             let mut data: Bytes = []
             std.codec.encode(codec, mut data, bodies) ?=> |_| "cannot encode native checkpoint"
-            SessionPages(add_pages(mut objects, data, []))
+            SessionPages(add_pages(mut objects, data))
         },
     }
     drop(take held)
