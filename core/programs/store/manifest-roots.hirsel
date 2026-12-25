@@ -1,0 +1,193 @@
+// Checkpoint graph: new nodes contribute their child edges once; root edges
+// change at the cut. Removing a last edge cascades without walking live subtrees.
+pkg type DiskLoaded: send {
+    store: store.StoreId,
+    manifest: PageManifest,
+    all: List[pages.Roots],
+    lists: PagedLists,
+    locations: PageLocations
+}
+
+pkg type TargetLimits {
+    resident: u64,
+    pack: u64,
+    checkpoint: u64,
+    journal: u64,
+    frame: u64,
+    tiered_reserve: u64,
+    has_tiered: bool
+}
+
+pkg fn capture_tail_bases(pins: List[pages.Pin]) -> Result[pages.TailBases, store.Error] {
+    disk_allocation(
+        scoped fn() -> Result[pages.TailBases, store.Error] {
+            Ok(pages.tail_bases(pins))
+        },
+    )
+}
+
+// Charge each hot page and blob once across roots from one open Store. Visit
+// live heads first, then snapshots newest first, to attribute only the backing
+// retained exclusively by older generations. The caller owns the stamp set.
+pkg fn generation_images(
+    held: pages.PageRoots,
+    mut seen: Map[u64, ()],
+) -> Result[u64, store.Error] {
+    let mut total = 0u64
+    total = int.saturating_add(total, pages.page_image_charge(held.collections.root, mut seen)?)
+    total = int.saturating_add(total, pages.page_image_charge(held.streams.root, mut seen)?)
+    total = int.saturating_add(total, pages.page_image_charge(held.catalog.root, mut seen)?)
+    if let Some(keyed) = held.keyed {
+        for slot in 0 .. pages.KEYED_TREE_COUNT {
+            total = int.saturating_add(
+                total,
+                pages.page_image_charge(pages.keyed_tree_slot(keyed, slot).root, mut seen)?,
+            )
+        }
+    }
+    Ok(total)
+}
+
+pkg fn resident_images(
+    roots: List[pages.PageRoots],
+    lists: Option[View[PagedLists]],
+) -> Result[u64, store.Error] {
+    let mut seen: Map[u64, ()] = map.new()
+    let mut total = 0u64
+    for held in roots {
+        total = int.saturating_add(total, generation_images(held, mut seen)?)
+    }
+    if let Some(published) = lists {
+        total = int.saturating_add(total, pages.page_image_charge(published.packs, mut seen)?)
+        total = int.saturating_add(total, pages.page_image_charge(published.deferred, mut seen)?)
+        total = int.saturating_add(total, pages.page_image_charge(published.lineage, mut seen)?)
+    }
+    Ok(total)
+}
+
+pkg fn branch_root_bytes(name: String, roots: pages.Roots) -> u64 {
+    pages.branch_record_bytes(name) + keyed_root_record_bytes(roots.keyed)
+}
+
+pkg fn pin_root_bytes(name: String, roots: pages.Roots) -> u64 {
+    pages.pin_record_bytes(name) + keyed_root_record_bytes(roots.keyed)
+}
+
+pkg fn pin_owner_tag(owner: pages.PinOwner) -> u64 {
+    match owner {
+        ApplicationPin => 1,
+        ProjectorPin => 2,
+        ImportPin => 3,
+    }
+}
+
+pkg fn pin_order(a: String, a_owner: pages.PinOwner, b: String, b_owner: pages.PinOwner) -> Order {
+    let names = order.compare(a, b)
+    if names == Equal {
+        order.compare(pin_owner_tag(a_owner), pin_owner_tag(b_owner))
+    } else {
+        names
+    }
+}
+
+fn remember_roots(
+    mut owners: Map[IncomingEdge, u64],
+    kind: u8,
+    owner: u64,
+    roots: pages.LocatedRoots,
+) {
+    if roots.collections.stamp != 0 {
+        map.insert(mut owners, HolderSource(kind, owner, 0), roots.collections.stamp)
+    }
+    if roots.streams.stamp != 0 {
+        map.insert(mut owners, HolderSource(kind, owner, 1), roots.streams.stamp)
+    }
+    if roots.catalog.stamp != 0 {
+        map.insert(mut owners, HolderSource(kind, owner, 2), roots.catalog.stamp)
+    }
+    for slot in 0 .. list.len(roots.keyed) {
+        let stamp = roots.keyed[slot].stamp
+        if stamp != 0 {
+            map.insert(mut owners, HolderSource(kind, owner, int.narrow(3 + slot)), stamp)
+        }
+    }
+}
+
+pkg fn located_owners(manifest: PageManifest) -> Map[IncomingEdge, u64] {
+    let mut owners: Map[IncomingEdge, u64] = map.new()
+    for tip in manifest.branches {
+        remember_roots(mut owners, 0, int.widen(tip.id), tip.roots)
+    }
+    for serial in 0 .. list.len(manifest.pins) {
+        remember_roots(mut owners, 1, serial, manifest.pins[serial].roots)
+    }
+    take owners
+}
+
+// The branches and then the pins, in the manifest's order, which is `all`'s.
+pkg fn manifest_state(m: PageManifest, all: List[pages.Roots]) -> Result[pages.State, Capacity] {
+    let mut owners: Option[Map[IncomingEdge, u64]] = None
+    load_manifest_state(m, all, mut owners)
+}
+
+pkg fn directory_state(
+    m: PageManifest,
+    all: List[pages.Roots],
+) -> Result[(pages.State, Map[IncomingEdge, u64]), Capacity] {
+    let mut owners: Option[Map[IncomingEdge, u64]] = Some(map.new())
+    let state = load_manifest_state(m, all, mut owners)?
+    Ok((take state, option.unwrap(take owners)))
+}
+
+fn load_manifest_state(
+    m: PageManifest,
+    all: List[pages.Roots],
+    mut owners: Option[Map[IncomingEdge, u64]],
+) -> Result[pages.State, Capacity] {
+    let mut tips: List[pages.Tip] = list.with_capacity(list.len(m.branches))
+    let mut k = 0u64
+    for b in m.branches {
+        if let Some(mut rows) = owners {
+            remember_roots(mut rows, 0, int.widen(b.id), b.roots)
+        }
+        list.push(
+            mut tips,
+            pages.Tip(
+                id: b.id,
+                name: string.from(b.name),
+                parent: b.parent,
+                forked_at: b.forked_at,
+                roots: pages.share_roots(all[k]),
+                head: b.version,
+                at: b.at,
+            ),
+        )
+        k += 1
+    }
+    let mut pins: List[pages.Pin] = list.with_capacity(list.len(m.pins))
+    for held in m.pins {
+        let serial = list.len(pins)
+        if let Some(mut rows) = owners {
+            remember_roots(mut rows, 1, serial, held.roots)
+        }
+        list.push(
+            mut pins,
+            pages.Pin(
+                owner: held.owner,
+                name: string.from(held.name),
+                branch: held.branch,
+                version: held.version,
+                serial: serial,
+                roots: pages.share_roots(all[k]),
+                watermark: held.watermark,
+            ),
+        )
+        k += 1
+    }
+    Ok(pages.State(
+        tips: take tips,
+        pins: take pins,
+        next_branch: m.next_branch,
+        next_table: m.next_table,
+    ))
+}

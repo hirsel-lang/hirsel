@@ -1,0 +1,343 @@
+pkg fn journal_prefix(
+    mut input: format.JournalInput,
+    path: String,
+    offset: u64,
+    width: u64,
+) -> Result[Bytes, store.Error] waits {
+    if offset > format.journal_input_size(input)
+        || width > format.journal_input_size(input) - offset {
+        return Error(format.disk_fault(path, offset, Truncated))
+    }
+    let mut spent = 0u64
+    journal_read_prefix(mut input, path, offset, width, mut spent)
+}
+
+fn journal_read_prefix(
+    mut input: format.JournalInput,
+    path: String,
+    offset: u64,
+    width: u64,
+    mut spent: u64,
+) -> Result[Bytes, store.Error] waits {
+    let mut raw = disk_allocation(
+        scoped fn() -> Result[Bytes, store.Error] {
+            Ok(list.with_capacity(width))
+        },
+    )?
+    while list.len(raw) < width limit width {
+        let start = journal_chunk(mut input, path, offset + list.len(raw))?
+        let part = order.min(
+            width - list.len(raw),
+            list.len(format.journal_input_chunk(input)) - start,
+        )
+        list.append(mut raw, list.slice(format.journal_input_chunk(input), start, start + part))
+        spent = int.saturating_add(spent, part)
+    }
+    Ok(take raw)
+}
+
+pkg type JournalChunkPayload: key = ChunkSlice(u64, u64) | ChunkZstd
+
+pkg type JournalChunkStep =
+    ChunkNeed(u64)
+    | ChunkSkip(u16, u64)
+    | ChunkEvent(u16, u64, JournalChunkPayload)
+
+pkg type JournalFrameKeep: key = KeepNone | KeepCommits | KeepEvents
+
+pkg fn journal_is_torn_tail(
+    final_item: bool,
+    at: u64,
+    durable_end: u64,
+    why: store.Why,
+) -> bool noalloc {
+    final_item && at >= durable_end && format.journal_torn(why)
+}
+
+pkg fn step_journal_chunk(
+    file: String,
+    context: format.DiskContext,
+    chunk: Bytes,
+    chunk_base: u64,
+    file_size: u64,
+    durable_end: u64,
+    at: u64,
+    verify_checksum: bool,
+    decode_zstd: bool,
+    max_logical: u64,
+    mut binding: Bytes,
+    mut zstd: JournalZstdScratch,
+) -> Result[JournalChunkStep, store.Error] {
+    let chunk_len = list.len(chunk)
+    if at < chunk_base || at - chunk_base + 16 > chunk_len {
+        return Ok(ChunkNeed(16))
+    }
+    let fpos = at - chunk_base
+    let frame = disk_read_frame_head(file, list.slice(chunk, fpos, fpos + 16), at)?
+    if frame.kind == format.COMMIT_ZSTD1_KIND && frame.size > ZSTD1_WIRE_MAX {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    if frame.size > file_size - at - 16 {
+        return Error(format.disk_fault(file, at, Truncated))
+    }
+    if fpos + 16 + frame.size > chunk_len {
+        return Ok(ChunkNeed(16 + frame.size))
+    }
+    let end = at + 16 + frame.size
+    if at < durable_end && end > durable_end {
+        return Error(format.disk_fault(file, at, Truncated))
+    }
+    if verify_checksum
+        && format.check_frame_in_chunk(mut binding, chunk, context, at, fpos, frame.size)
+            != frame.checksum {
+        return Error(format.disk_fault(file, at, Checksum))
+    }
+    disk_check_frame_kind(file, context, frame.kind, frame.flags, at, 0)?
+    if !format.journal_event_kind(frame.kind) {
+        return Ok(ChunkSkip(frame.kind, end))
+    }
+    if frame.kind == format.COMMIT_ZSTD1_KIND {
+        if decode_zstd {
+            decode_commit_zstd1_into(
+                file,
+                at,
+                mut zstd.slot,
+                list.slice(chunk, fpos + 16, fpos + 16 + frame.size),
+                max_logical,
+                mut zstd.out,
+            )?
+        }
+        return Ok(ChunkEvent(0x0011, end, ChunkZstd))
+    }
+    Ok(ChunkEvent(frame.kind, end, ChunkSlice(fpos + 16, fpos + 16 + frame.size)))
+}
+
+fn journal_prefix_with(
+    mut input: format.JournalInput,
+    path: String,
+    offset: u64,
+    width: u64,
+    refill: scoped fn(mut format.JournalInput, u64) -> Result[u64, store.Error] waits,
+) -> Result[Bytes, store.Error] waits {
+    if offset > format.journal_input_size(input)
+        || width > format.journal_input_size(input) - offset {
+        return Error(format.disk_fault(path, offset, Truncated))
+    }
+    let mut raw = disk_read_buffer(width)?
+    while list.len(raw) < width limit width {
+        let start = refill(mut input, offset + list.len(raw))?
+        let chunk = format.journal_input_chunk(input)
+        let part = order.min(width - list.len(raw), list.len(chunk) - start)
+        list.append(mut raw, list.slice(chunk, start, start + part))
+    }
+    Ok(take raw)
+}
+
+pkg fn journal_prefix_borrowed(
+    mut input: format.JournalInput,
+    mut file: HostFile,
+    path: String,
+    offset: u64,
+    width: u64,
+) -> Result[Bytes, store.Error] waits {
+    journal_prefix_with(
+        mut input,
+        path,
+        offset,
+        width,
+        scoped fn(mut inp: format.JournalInput, off: u64) -> Result[u64, store.Error] waits {
+            format.refill_journal_chunk_borrowed(mut inp, mut file, path, off, disk_read_buffer)
+        },
+    )
+}
+
+fn journal_stream_frame_with(
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    offset: u64,
+    keep: JournalFrameKeep,
+    max_logical: u64,
+    max_raw_retain: Option[u64],
+    mut zstd: ZstdSlot,
+    refill: scoped fn(mut format.JournalInput, u64) -> Result[u64, store.Error] waits,
+) -> Result[format.JournalFrame, store.Error] waits {
+    let head = journal_prefix_with(mut input, path, offset, 16, refill)?
+    let frame = disk_read_frame_head(path, head, offset)?
+    let size_limit = format.journal_input_size(input)
+    if frame.size > size_limit - offset - 16 {
+        return Error(format.disk_fault(path, offset, Truncated))
+    }
+    let compressed = frame.kind == format.COMMIT_ZSTD1_KIND
+    if compressed && frame.size > ZSTD1_WIRE_MAX {
+        return Error(format.disk_fault(path, offset, Malformed))
+    }
+    let want_event = match keep {
+        KeepNone => false,
+        KeepCommits => format.is_commit_kind(frame.kind),
+        KeepEvents => format.journal_event_kind(frame.kind),
+    }
+    let oversized = match max_raw_retain {
+        Some(
+            limit,
+        ) => (frame.kind == 0x0011 || frame.kind == format.ACTIVATION_KIND) && frame.size > limit,
+        None => false,
+    }
+    let retained = !oversized && (compressed || want_event)
+    let mut check = disk_allocation(
+        scoped fn() -> Result[std.check.Xxh3, store.Error] {
+            types.capacity(format.disk_check_start(context, offset, head))
+        },
+    )?
+    let mut payload = disk_read_buffer(
+        if retained {
+            frame.size
+        } else {
+            0u64
+        },
+    )?
+    let end = offset + 16 + frame.size
+    let mut at = offset + 16
+    while at < end limit end {
+        let start = refill(mut input, at)?
+        let chunk = format.journal_input_chunk(input)
+        let part = order.min(end - at, list.len(chunk) - start)
+        std.check.add(mut check, chunk, start, start + part)
+        if retained {
+            list.append(mut payload, list.slice(chunk, start, start + part))
+        }
+        at += part
+    }
+    if std.check.finish(check) != frame.checksum {
+        return Error(format.disk_fault(path, offset, Checksum))
+    }
+    disk_check_frame_kind(path, context, frame.kind, frame.flags, offset, 0)?
+    if compressed {
+        if want_event {
+            let decoded = decode_commit_zstd1(path, offset, mut zstd, payload, max_logical)?
+            return Ok(format.JournalFrame(end, kind: 0x0011, payload: Some(take decoded)))
+        }
+        let _ = admit_commit_zstd1(path, offset, payload, max_logical)?
+        return Ok(format.JournalFrame(end, kind: 0x0011, payload: None))
+    }
+    Ok(format.JournalFrame(
+        end,
+        kind: frame.kind,
+        payload: if retained {
+            Some(take payload)
+        } else {
+            None
+        },
+    ))
+}
+
+pkg fn journal_read_frame(
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    offset: u64,
+) -> Result[format.JournalFrame, store.Error] waits {
+    let mut zstd = zstd_slot()
+    journal_read_frame_zstd(mut input, path, context, offset, mut zstd)
+}
+
+pkg fn journal_read_frame_zstd(
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    offset: u64,
+    mut zstd: ZstdSlot,
+) -> Result[format.JournalFrame, store.Error] waits {
+    journal_stream_frame_with(
+        mut input,
+        path,
+        context,
+        offset,
+        KeepEvents,
+        page_layout.ZSTD1_LOGICAL_MAX,
+        None,
+        mut zstd,
+        scoped fn(mut inp: format.JournalInput, off: u64) -> Result[u64, store.Error] waits {
+            journal_chunk(mut inp, path, off)
+        },
+    )
+}
+
+pkg fn journal_read_frame_borrowed(
+    mut input: format.JournalInput,
+    mut file: HostFile,
+    path: String,
+    context: format.DiskContext,
+    offset: u64,
+    keep: JournalFrameKeep,
+    max_logical: u64,
+    max_raw_retain: Option[u64],
+    mut zstd: ZstdSlot,
+) -> Result[format.JournalFrame, store.Error] waits {
+    journal_stream_frame_with(
+        mut input,
+        path,
+        context,
+        offset,
+        keep,
+        max_logical,
+        max_raw_retain,
+        mut zstd,
+        scoped fn(mut inp: format.JournalInput, off: u64) -> Result[u64, store.Error] waits {
+            format.refill_journal_chunk_borrowed(mut inp, mut file, path, off, disk_read_buffer)
+        },
+    )
+}
+
+fn disk_stream_payload_counted(
+    mut input: format.JournalInput,
+    path: String,
+    context: format.DiskContext,
+    offset: u64,
+    head: Bytes,
+    frame: format.DiskFrameHead,
+    keep: u64,
+    mut spent: u64,
+) -> Result[Bytes, store.Error] waits {
+    if frame.size > format.journal_input_size(input) - offset - 16 {
+        return Error(format.disk_fault(path, offset, Truncated))
+    }
+    let mut check = disk_allocation(
+        scoped fn() -> Result[std.check.Xxh3, store.Error] {
+            types.capacity(format.disk_check_start(context, offset, head))
+        },
+    )?
+    let mut payload = disk_allocation(
+        scoped fn() -> Result[Bytes, store.Error] {
+            Ok(list.with_capacity(keep))
+        },
+    )?
+    let end = offset + 16 + frame.size
+    let mut at = offset + 16
+    while at < end limit end {
+        let start = journal_chunk(mut input, path, at)?
+        let part = order.min(end - at, list.len(format.journal_input_chunk(input)) - start)
+        std.check.add(mut check, format.journal_input_chunk(input), start, start + part)
+        if list.len(payload) < keep {
+            let capture = order.min(part, keep - list.len(payload))
+            list.append(
+                mut payload,
+                list.slice(format.journal_input_chunk(input), start, start + capture),
+            )
+        }
+        at += part
+        spent = int.saturating_add(spent, part)
+    }
+    if std.check.finish(check) != frame.checksum {
+        return Error(format.disk_fault(path, offset, Checksum))
+    }
+    Ok(take payload)
+}
+
+fn journal_chunk(
+    mut input: format.JournalInput,
+    path: String,
+    offset: u64,
+) -> Result[u64, store.Error] waits {
+    format.refill_journal_chunk(mut input, path, offset)
+}

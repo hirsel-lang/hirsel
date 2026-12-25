@@ -1,0 +1,435 @@
+// Checks HEADER of a stream object read from `key`, with the expected role.
+pkg fn stream_read_header(
+    key: String,
+    raw: Bytes,
+    sid: host_stream.Id,
+    role: u8,
+) -> Result[format.StreamObjectHead, store.Error] {
+    if list.len(raw) < 72 {
+        return Error(format.disk_fault(key, 0, Truncated))
+    }
+    let ctx = format.DiskContext(
+        store: store.StoreId(hi: format.read_le(raw, 32, 8), lo: format.read_le(raw, 40, 8)),
+        role: raw[28],
+        seq: format.read_le(raw, 56, 8),
+    )
+    check_object_header(key, ctx, raw, 0)?
+    if ctx.role != role || !types.same(ctx.store.hi, ctx.store.lo, sid.hi, sid.lo) {
+        return Error(format.disk_fault(key, 0, Header))
+    }
+    Ok(format.StreamObjectHead(ctx, inc: format.read_le(raw, 48, 8), authority_kind: raw[29]))
+}
+
+// Decodes `reg`. `seen_rev` is the highest rev this reader has seen: a lower
+// one is an old body seen again (§12.11.3 rule 1).
+pkg fn stream_register_decode(
+    raw: Bytes,
+    sid: host_stream.Id,
+    seen_rev: u64,
+) -> Result[format.StreamRegister, store.Error] {
+    let mut rows: List[format.RegRow] = list.new()
+    stream_register_decode_reuse(raw, sid, seen_rev, mut rows)
+}
+
+pkg fn stream_register_decode_reuse(
+    raw: Bytes,
+    sid: host_stream.Id,
+    seen_rev: u64,
+    mut rows: List[format.RegRow],
+) -> Result[format.StreamRegister, store.Error] {
+    let head = stream_read_header("reg", raw, sid, format.ROLE_REGISTER)?
+    if head.ctx.seq != 0 {
+        return Error(format.disk_fault("reg", 0, Header))
+    }
+    let frame = history_frame("reg", head.ctx, raw, 72, 0x0103)?
+    if frame.end != list.len(raw) {
+        return Error(format.disk_fault("reg", frame.end, Malformed))
+    }
+    let p = list.slice(raw, frame.payload, frame.end)
+    let size = list.len(p)
+    if size < format.REG_FIXED_BYTES
+        || (size - format.REG_FIXED_BYTES) % format.REG_ROW_BYTES != 0 {
+        return Error(format.disk_fault("reg", 72, Malformed))
+    }
+    let n = format.read_le(p, 106, 4)
+    if format.REG_FIXED_BYTES + format.REG_ROW_BYTES * n != size || p[48] > 1 || p[65] > 1 {
+        return Error(format.disk_fault("reg", 72, Malformed))
+    }
+    let rev = format.read_le(p, 0, 8)
+    let reg_sid = host_stream.Id(hi: format.read_le(p, 8, 8), lo: format.read_le(p, 16, 8))
+    let inc = format.read_le(p, 24, 8)
+    if !format.stream_same(reg_sid, sid) || inc != head.inc || rev == 0 {
+        return Error(format.disk_fault("reg", 72, Malformed))
+    }
+    if rev < seen_rev {
+        return Error(format.disk_fault("reg", 0, Regressed))
+    }
+    let reg_index = if p[65] == 1 {
+        Some(format.RegIndex(
+            k: format.read_le(p, 66, 8),
+            len: format.read_le(p, 74, 8),
+            digest: format.read_le(p, 82, 8),
+            covers_inc: format.read_le(p, 90, 8),
+            covers_seq: format.read_le(p, 98, 8),
+        ))
+    } else {
+        for i in 66u64 .. 106 {
+            if p[i] != 0 {
+                return Error(format.disk_fault("reg", 72, Malformed))
+            }
+        }
+        None
+    }
+    list.clear(mut rows)
+    if list.capacity(rows) < n {
+        rows = types.capacity(
+            bound bytes (bytes[format.RegRow] * n + 64) {
+                list.with_capacity(n)
+            },
+        )?
+    }
+    let mut cursor = format.REG_FIXED_BYTES
+    for _ in 0 .. n {
+        let state = p[cursor + 48]
+        if state > 1 {
+            return Error(format.disk_fault("reg", 72, Malformed))
+        }
+        list.push(
+            mut rows,
+            format.RegRow(
+                store: store.StoreId(
+                    hi: format.read_le(p, cursor, 8),
+                    lo: format.read_le(p, cursor + 8, 8),
+                ),
+                epoch: format.read_le(p, cursor + 16, 8),
+                token: format.LaneToken(
+                    hi: format.read_le(p, cursor + 24, 8),
+                    lo: format.read_le(p, cursor + 32, 8),
+                ),
+                rev_hold: format.read_le(p, cursor + 40, 8),
+                abandoned: state == 1,
+            ),
+        )
+        cursor += format.REG_ROW_BYTES
+    }
+    Ok(format.StreamRegister(
+        rev,
+        sid: reg_sid,
+        inc,
+        holder: store.HolderId(hi: format.read_le(p, 32, 8), lo: format.read_le(p, 40, 8)),
+        collecting: p[48] == 1,
+        low_inc: format.read_le(p, 49, 8),
+        low_seq: format.read_le(p, 57, 8),
+        index: reg_index,
+        rows: replace(mut rows, list.new()),
+    ))
+}
+
+// Decodes what a batch key holds from its first bytes: INDEX (which needs
+// `byte_len` bytes; a shorter `raw` returns `Rows` with no rows read and the
+// caller reads up to `byte_len`) or TERM.
+pkg fn stream_batch_head(
+    key: String,
+    raw: Bytes,
+    sid: host_stream.Id,
+    inc: u64,
+    seq: u64,
+) -> Result[format.BatchBody, store.Error] {
+    let head = stream_read_header(key, raw, sid, format.ROLE_BATCH)?
+    if head.inc != inc || head.ctx.seq != seq {
+        return Error(format.disk_fault(key, 0, Header))
+    }
+    if list.len(raw) < 88 {
+        return Error(format.disk_fault(key, 72, Truncated))
+    }
+    let kind = format.read_le(raw, 72, 2)
+    if kind == 0x0102 {
+        let frame = history_frame(key, head.ctx, raw, 72, 0x0102)?
+        let p = list.slice(raw, frame.payload, frame.end)
+        if frame.end != list.len(raw)
+            || list.len(p) != format.STREAM_TERM_BYTES
+            || format.read_le(p, 0, 8) != sid.hi
+            || format.read_le(p, 8, 8) != sid.lo
+            || format.read_le(p, 16, 8) != inc
+            || format.read_le(p, 24, 8) != seq {
+            return Error(format.disk_fault(key, 72, Malformed))
+        }
+        return Ok(Term(inc, seq))
+    }
+    if kind != 0x0101 {
+        return Error(format.disk_fault(key, 72, Malformed))
+    }
+    if list.len(raw) < format.STREAM_INDEX_PREFIX {
+        return Error(format.disk_fault(key, 72, Truncated))
+    }
+    let byte_len = format.read_le(raw, 88, 4)
+    let n = format.read_le(raw, 100, 4)
+    if byte_len != format.STREAM_INDEX_PREFIX + format.STREAM_INDEX_ROW_BYTES * n
+        || n > format.STREAM_MAX_SLOTS {
+        return Error(format.disk_fault(key, 72, Malformed))
+    }
+    if list.len(raw) < byte_len {
+        return Ok(Rows(format.BatchIndex(
+            byte_len,
+            seen_rev: format.read_le(raw, 92, 8),
+            rows: list.new(),
+        )))
+    }
+    let frame = history_frame(key, head.ctx, list.slice(raw, 0, byte_len), 72, 0x0101)?
+    let p = list.slice(raw, frame.payload, frame.end)
+    let mut rows: List[format.BatchRow] = types.capacity(
+        bound bytes (88 * n + 64) {
+            list.with_capacity(n)
+        },
+    )?
+    let mut cursor = 16u64
+    let mut slice_at = byte_len
+    for i in 0 .. n {
+        let store = store.StoreId(
+            hi: format.read_le(p, cursor, 8),
+            lo: format.read_le(p, cursor + 8, 8),
+        )
+        let offset = format.read_le(p, cursor + 24, 4)
+        let len = format.read_le(p, cursor + 28, 4)
+        if offset != slice_at || (i > 0 && !format.stream_store_below(rows[i - 1].store, store)) {
+            return Error(format.disk_fault(key, 72, Malformed))
+        }
+        let mut digest: Inline[u8, 32] = [0; 32]
+        for j in 0u64 .. 32 {
+            digest[j] = p[cursor + 36 + j]
+        }
+        list.push(
+            mut rows,
+            format.BatchRow(
+                store: store,
+                epoch: format.read_le(p, cursor + 16, 8),
+                offset,
+                len,
+                frames: format.read_le(p, cursor + 32, 4),
+                digest,
+            ),
+        )
+        slice_at = offset + len
+        cursor += format.STREAM_INDEX_ROW_BYTES
+    }
+    Ok(Rows(format.BatchIndex(byte_len, seen_rev: format.read_le(p, 4, 8), rows: take rows)))
+}
+
+// A full read checks FOOTER's body digest over HEADER through the last slice.
+pkg fn stream_batch_check(
+    key: String,
+    raw: Bytes,
+    sid: host_stream.Id,
+    inc: u64,
+    seq: u64,
+) -> Result[format.BatchIndex, store.Error] {
+    let Rows(take found) = stream_batch_head(key, raw, sid, inc, seq)? else {
+        return Error(format.disk_fault(key, 72, Malformed))
+    }
+    let mut body_end = found.byte_len
+    for i in 0 .. list.len(found.rows) {
+        body_end = found.rows[i].offset + found.rows[i].len
+    }
+    if list.len(raw) < body_end + 16 + format.STREAM_FOOTER_BYTES {
+        return Error(format.disk_fault(key, body_end, Truncated))
+    }
+    let ctx = format.DiskContext(store: format.stream_identity(sid), role: format.ROLE_BATCH, seq)
+    let frame = history_frame(key, ctx, raw, body_end, 0x0105)?
+    if frame.end != list.len(raw) || frame.end - frame.payload != format.STREAM_FOOTER_BYTES {
+        return Error(format.disk_fault(key, body_end, Malformed))
+    }
+    let body = std.sha256.hash(list.slice(raw, 0, body_end))
+    for j in 0u64 .. 32 {
+        if body[j] != raw[frame.payload + j] {
+            return Error(format.disk_fault(key, body_end, Checksum))
+        }
+    }
+    Ok(take found)
+}
+
+pkg fn stream_xindex_decode(
+    key: String,
+    raw: Bytes,
+    sid: host_stream.Id,
+    meta: format.RegIndex,
+) -> Result[format.XIndex, store.Error] {
+    if list.len(raw) != meta.len {
+        return Error(format.disk_fault(key, 0, Truncated))
+    }
+    if std.check.xxh3(raw, 0, list.len(raw)) != meta.digest {
+        return Error(format.disk_fault(key, 0, Checksum))
+    }
+    let head = stream_read_header(key, raw, sid, format.ROLE_XINDEX)?
+    if head.ctx.seq != meta.k {
+        return Error(format.disk_fault(key, 0, Header))
+    }
+    let frame = history_frame(key, head.ctx, raw, 72, 0x0104)?
+    if frame.end != list.len(raw) {
+        return Error(format.disk_fault(key, frame.end, Malformed))
+    }
+    let p = list.slice(raw, frame.payload, frame.end)
+    let size = list.len(p)
+    if size < 40 {
+        return Error(format.disk_fault(key, 72, Malformed))
+    }
+    let low_inc = format.read_le(p, 0, 8)
+    let low_seq = format.read_le(p, 8, 8)
+    let covers_inc = format.read_le(p, 16, 8)
+    let covers_seq = format.read_le(p, 24, 8)
+    if covers_inc != meta.covers_inc || covers_seq != meta.covers_seq {
+        return Error(format.disk_fault(key, 72, Malformed))
+    }
+    let entry_count = format.read_le(p, 32, 4)
+    let mut cursor = 36u64
+    let mut x_entries: List[format.XIndexEntry] = list.new()
+    types.capacity(list.try_reserve(mut x_entries, entry_count))?
+    for _ in 0 .. entry_count {
+        if size - cursor < 28 {
+            return Error(format.disk_fault(key, 72, Malformed))
+        }
+        let store = store.StoreId(
+            hi: format.read_le(p, cursor, 8),
+            lo: format.read_le(p, cursor + 8, 8),
+        )
+        let epoch = format.read_le(p, cursor + 16, 8)
+        let bc = format.read_le(p, cursor + 24, 4)
+        cursor += 28
+        if size - cursor < 16 * bc {
+            return Error(format.disk_fault(key, 72, Malformed))
+        }
+        let mut batches: List[(u64, u64)] = list.new()
+        types.capacity(list.try_reserve(mut batches, bc))?
+        for _ in 0 .. bc {
+            let bi = format.read_le(p, cursor, 8)
+            let bs = format.read_le(p, cursor + 8, 8)
+            cursor += 16
+            list.push(mut batches, (bi, bs))
+        }
+        list.push(mut x_entries, format.XIndexEntry(store: store, epoch, batches: take batches))
+    }
+    if size - cursor < 4 {
+        return Error(format.disk_fault(key, 72, Malformed))
+    }
+    let pin_count = format.read_le(p, cursor, 4)
+    cursor += 4
+    let mut pins: List[format.StreamPin] = list.new()
+    types.capacity(list.try_reserve(mut pins, pin_count))?
+    for _ in 0 .. pin_count {
+        if size - cursor < 36 {
+            return Error(format.disk_fault(key, 72, Malformed))
+        }
+        let store = store.StoreId(
+            hi: format.read_le(p, cursor, 8),
+            lo: format.read_le(p, cursor + 8, 8),
+        )
+        let pin_inc = format.read_le(p, cursor + 16, 8)
+        let pin_seq = format.read_le(p, cursor + 24, 8)
+        let plen = format.read_le(p, cursor + 32, 4)
+        cursor += 36
+        if size - cursor < plen {
+            return Error(format.disk_fault(key, 72, Malformed))
+        }
+        let pfx_bytes = clone(list.slice(p, cursor, cursor + plen))
+        let Ok(take pfx) = string.from_utf8(take pfx_bytes) else {
+            return Error(format.disk_fault(key, 72, Malformed))
+        }
+        cursor += plen
+        list.push(
+            mut pins,
+            format.StreamPin(store: store, pin_inc, pin_seq, prefix: take pfx, first_pinned_ns: 0),
+        )
+    }
+    if cursor != size {
+        return Error(format.disk_fault(key, 72, Malformed))
+    }
+    Ok(format.XIndex(
+        k: meta.k,
+        low_inc,
+        low_seq,
+        covers_inc,
+        covers_seq,
+        entries: take x_entries,
+        pins: take pins,
+    ))
+}
+
+pkg const ORIGIN_PAYLOAD_BYTES: u64 = 49
+
+pkg fn history_frame(
+    path: String,
+    ctx: format.DiskContext,
+    raw: Bytes,
+    at: u64,
+    kind: u16,
+) -> Result[format.DiskFrame, store.Error] {
+    let frame = disk_frame_bytes(path, ctx, raw, at)?
+    if frame.kind != kind {
+        if frame.flags == 1 && disk_kind_limit(frame.kind) == None {
+            return Error(Unsupported(int.widen(frame.kind)))
+        }
+        return Error(format.disk_fault(path, at, Malformed))
+    }
+    if frame.flags != 1 {
+        return Error(format.disk_fault(path, at, Flags))
+    }
+    Ok(frame)
+}
+
+// The objects@1 head's own frame kinds (ORIGIN), then host stream.
+fn history_kind_limit(kind: u16) -> Option[u64] noalloc {
+    if kind == format.TOMBSTONE_KIND {
+        return Some(format.TOMBSTONE_PAYLOAD_BYTES)
+    }
+    if kind == format.ERASE_GATE_KIND {
+        return Some(format.ERASE_GATE_BYTES)
+    }
+    if kind == 0x00E0 {
+        return Some(ORIGIN_PAYLOAD_BYTES)
+    }
+    format.stream_kind_limit(kind)
+}
+
+pkg fn history_object_context(
+    path: String,
+    id: store.StoreId,
+    role: u8,
+    reference: pages.HistoryRef,
+    raw: Bytes,
+) -> Result[format.DiskContext, store.Error] {
+    if list.len(raw) < 72 {
+        return Error(format.disk_fault(path, 0, Truncated))
+    }
+    let stored_id = store.StoreId(hi: format.read_le(raw, 32, 8), lo: format.read_le(raw, 40, 8))
+    if raw[28] != role
+        || format.read_le(raw, 48, 8) != reference.epoch
+        || format.read_le(raw, 56, 8) != reference.seq
+        || !types.same(stored_id.hi, stored_id.lo, id.hi, id.lo) {
+        return Error(format.disk_fault(path, 0, Header))
+    }
+    let ctx = format.DiskContext(store: id, role, seq: reference.seq)
+    check_object_header(path, ctx, raw, role)?
+    Ok(ctx)
+}
+
+fn check_object_header(
+    path: String,
+    ctx: format.DiskContext,
+    raw: Bytes,
+    role: u8,
+) -> Result[(), store.Error] {
+    let header = history_frame(path, ctx, raw, 0, 0x0001)?
+    if header.end != 72
+        || list.slice(raw, 16, 24) != string.as_bytes("HIRSTORE")
+        || result.is_err(format.header_pack_class(raw, role))
+        || format.read_le(raw, 64, 8) != 0 {
+        return Error(format.disk_fault(path, 0, Header))
+    }
+    let disk_version = format.read_le(raw, 24, 4)
+    if disk_version != format.DISK_FORMAT {
+        return Error(NewStore(FormatWord(disk_version, format.DISK_FORMAT)))
+    }
+    if raw[29] != 1 && raw[29] != 2 {
+        return Error(Unsupported(int.widen(raw[29])))
+    }
+    Ok(())
+}

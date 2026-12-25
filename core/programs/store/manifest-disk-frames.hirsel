@@ -1,0 +1,490 @@
+pkg fn disk_kind_limit(kind: u16) -> Option[u64] noalloc {
+    match kind {
+        0x0001 => Some(56),
+        0x0011 => Some(16777280),
+        0x0012 => Some(8),
+        0x0013 => Some(281),
+        0x0014 => Some(16777280),
+        0x0015 => Some(16777280),
+        0x0021 => Some(8384),
+        0x0022 => Some(16711688),
+        0x0023 => Some(format.PACK_INDEX_LIMIT),
+        0x0031 => Some(MANIFEST_LIMIT),
+        0x0040 => Some(format.CLAIM_BYTES),
+        0x0070 => Some(4),
+        0x0071 => Some(RESTORE_ORIGIN_PAYLOAD),
+        0x0072 => Some(HORIZON_PAYLOAD_LIMIT),
+        0x0073 => Some(BASES_PAYLOAD_LIMIT),
+        0x0074 => Some(RETIRED_PAYLOAD_LIMIT),
+        0x0076 => Some(format.GENERATION_HEAD_PAYLOAD_BYTES),
+        0x0077 => Some(format.SWAP_RECEIPT_PAYLOAD_LIMIT),
+        0x0080 => Some(200),
+        0x0081 => Some(1048832),
+        0x0082 => Some(2097480),
+        0x0083 => Some(20),
+        0x0084 => Some(16715784),
+        0x0085 => Some(16715784),
+        0x0086 => Some(1048832),
+        0x0087 => Some(16715784),
+        0x0088 => Some(1048832),
+        0x0089 => Some(16715784),
+        0x008B => Some(1048832),
+        _ => history_kind_limit(kind)
+    }
+}
+
+// A frame head outside a Tiered pack, where bit 1 is always Flags.
+pkg fn disk_read_frame_head(
+    file: String,
+    raw: Bytes,
+    at: u64,
+) -> Result[format.DiskFrameHead, store.Error] {
+    disk_read_pack_frame_head(file, raw, at, 0)
+}
+
+// A frame head in a pack of `class`, whose header says which frames may be
+// Zstd1 (STORE-FORMAT §5.1).
+pkg fn disk_read_pack_frame_head(
+    file: String,
+    raw: Bytes,
+    at: u64,
+    class: u8,
+) -> Result[format.DiskFrameHead, store.Error] {
+    Ok(decode_frame_head(raw, class) ?=> |why| format.disk_fault(file, at, why))
+}
+
+fn decode_frame_head(raw: Bytes, class: u8) -> Result[format.DiskFrameHead, store.Why] noalloc {
+    let kind: u16 = list.word_le(raw, 0)
+    let flags: u16 = list.word_le(raw, 2)
+    let size = format.read_le(raw, 4, 4)
+    if kind == 0 || format.kind_in_reserved_sentinel_band(kind) {
+        return Error(Kind(int.widen(kind)))
+    }
+    // Incompatible-epoch kinds (0x8000..=0xFEFF) are never skippable.
+    if format.kind_in_reserved_epoch_band(kind) && (flags & 1 == 0) {
+        return Error(Kind(int.widen(kind)))
+    }
+    // Bit 0 is MUST and bit 1 Zstd1, which only a class-3 PAGE or class-4
+    // BLOB may carry, and only beside MUST (STORE-FORMAT §5.1).
+    if flags & format.FLAGS_RESERVED_MASK != 0
+        || (flags & 2 != 0 && (flags & 1 == 0 || !zstd1_eligible(kind, class))) {
+        return Error(Flags)
+    }
+    match disk_kind_limit(kind) {
+        Some(limit) => if size > limit {
+            return Error(Malformed)
+        },
+        None => if flags & 1 == 0 && size > 65536 {
+            return Error(Malformed)
+        }
+    }
+    Ok(format.DiskFrameHead(kind: kind, flags: flags, size: size, checksum: list.word_le(raw, 8)))
+}
+
+// The successor's HEADER ends segment `seq` at `end` (STORE-SPEC §3.3b). Bytes
+// past it are a torn tail unless replay would apply the frame that starts
+// there: then the successor is stale, and following it would hide commits.
+pkg fn refuse_frame_past_end(
+    mut file: HostFile,
+    id: store.StoreId,
+    seq: u64,
+    end: u64,
+) -> Result[(), store.Error] waits {
+    let size = disk_io(host.stat_file(mut file))?.size
+    if size < end || size - end < 16 {
+        return Ok(())
+    }
+    let path = journal_path(seq, "")?
+    let head = read_disk_bytes(mut file, path, end, 16)?
+    let frame = match disk_read_frame_head(path, head, end) {
+        Ok(found) => found,
+        Error(Corrupt(_)) | Error(Unsupported(_)) => return Ok(()),
+        Error(take problem) => return Error(take problem),
+    }
+    if !format.journal_event_kind(frame.kind) || frame.size > size - end - 16 {
+        return Ok(())
+    }
+    let context = format.DiskContext(store: id, role: 2, seq: seq)
+    let mut check = types.capacity(format.disk_check_start(context, end, head))?
+    let mut done = 0u64
+    while done < frame.size limit frame.size {
+        let part = order.min(4096u64, frame.size - done)
+        let raw = read_disk_bytes(mut file, path, end + 16 + done, part)?
+        std.check.add(mut check, raw, 0, part)
+        done += part
+    }
+    if std.check.finish(check) != frame.checksum {
+        return Ok(())
+    }
+    Error(format.disk_fault(path, end, Order))
+}
+
+pkg fn refuse_segment_past_end(
+    d: Dir,
+    id: store.StoreId,
+    seq: u64,
+    end: u64,
+) -> Result[(), store.Error] waits {
+    let mut file = disk_io(host.open(d, journal_path(seq, "")?, Read))?
+    let checked = refuse_frame_past_end(mut file, id, seq, end)
+    let closed = disk_io(host.close(take file))
+    checked?
+    closed
+}
+
+pkg fn disk_check_frame_kind(
+    file: String,
+    ctx: format.DiskContext,
+    kind: u16,
+    flags: u16,
+    at: u64,
+    class: u8,
+) -> Result[(), store.Error] {
+    if format.kind_in_reserved_sentinel_band(kind) {
+        return Error(format.disk_fault(file, at, Kind(int.widen(kind))))
+    }
+    if format.kind_in_reserved_epoch_band(kind) {
+        if flags & 1 != 0 {
+            return Error(Unsupported(int.widen(kind)))
+        }
+        return Error(format.disk_fault(file, at, Kind(int.widen(kind))))
+    }
+    if (
+        (
+            kind == 0x0040
+                || kind == 0x0070
+                || kind == 0x0071
+                || kind == 0x0072
+                || kind == format.SWAP_RECEIPT_KIND
+        )
+            && ctx.role != 1
+    )
+        || (kind == 0x0073 && ctx.role != ROLE_BASES)
+        || (kind == 0x0074 && ctx.role != ROLE_RETIRED)
+        || (kind == format.GENERATION_HEAD_KIND && ctx.role != format.ROLE_GENERATION_HEAD)
+        || (kind == 0x0080 && ctx.role != 5)
+        || (((kind >= 0x0081 && kind <= 0x0085) || kind == 0x008B) && ctx.role != 6) {
+        return Error(format.disk_fault(file, at, Malformed))
+    }
+    if let None = disk_kind_limit(kind) {
+        if flags & 1 != 0 {
+            return Error(Unsupported(int.widen(kind)))
+        }
+    }
+    if kind == 0x0001 && at != 0 {
+        return Error(format.disk_fault(file, at, Header))
+    }
+    if kind == format.TOMBSTONE_KIND
+        || kind == format.ERASE_GATE_KIND
+        || kind == 0x00E0
+        || (kind >= 0x0100 && kind <= 0x0105)
+        || (
+            (
+                kind == 0x0011
+                    || kind == format.COMMIT_ZSTD1_KIND
+                    || kind == 0x0013
+                    || kind == format.ACTIVATION_KIND
+            )
+                && ctx.role != 2
+        )
+        || (kind == 0x0012 && ctx.role != 4)
+        || ((kind >= 0x0021 && kind <= 0x0023) && ctx.role != 3)
+        || (kind == 0x0031 && ctx.role != 1) {
+        return Error(format.disk_fault(file, at, Kind(int.widen(kind))))
+    }
+    if (
+        kind == 0x0013
+            || kind == format.COMMIT_ZSTD1_KIND
+            || kind == format.ACTIVATION_KIND
+            || kind == 0x0023
+            || kind == format.GENERATION_HEAD_KIND
+            || kind == format.SWAP_RECEIPT_KIND
+    )
+        && flags != 1 {
+        return Error(format.disk_fault(file, at, Flags))
+    }
+    if flags & 2 != 0 && !zstd1_eligible(kind, class) {
+        return Error(format.disk_fault(file, at, Flags))
+    }
+    Ok(())
+}
+
+// A Zstd1 frame is a class-3 PAGE or a class-4 BLOB (STORE-FORMAT §5.1).
+pkg fn zstd1_eligible(kind: u16, class: u8) -> bool noalloc {
+    (kind == 0x0021 && class == 3) || (kind == 0x0022 && class == 4)
+}
+
+pkg fn disk_read_frame(
+    file: String,
+    ctx: format.DiskContext,
+    raw: Bytes,
+    at: u64,
+    class: u8,
+) -> Result[format.DiskFrame, store.Error] {
+    let frame = disk_pack_frame_bytes(file, ctx, raw, at, class)?
+    disk_check_frame_kind(file, ctx, frame.kind, frame.flags, at, class)?
+    Ok(frame)
+}
+
+pkg fn disk_frame_bytes(
+    file: String,
+    ctx: format.DiskContext,
+    raw: Bytes,
+    at: u64,
+) -> Result[format.DiskFrame, store.Error] {
+    disk_pack_frame_bytes(file, ctx, raw, at, 0)
+}
+
+pkg fn disk_pack_frame_bytes(
+    file: String,
+    ctx: format.DiskContext,
+    raw: Bytes,
+    at: u64,
+    class: u8,
+) -> Result[format.DiskFrame, store.Error] {
+    if at > list.len(raw) || list.len(raw) - at < 16 {
+        return Error(format.disk_fault(file, at, Truncated))
+    }
+    let head = list.slice(raw, at, at + 16)
+    let frame = disk_read_pack_frame_head(file, head, at, class)?
+    if frame.size > list.len(raw) - at - 16 {
+        return Error(format.disk_fault(file, at, Truncated))
+    }
+    let end = at + 16 + frame.size
+    let payload = list.slice(raw, at + 16, end)
+    let check = types.capacity(format.disk_check(ctx, at, head, payload))?
+    if check != frame.checksum {
+        return Error(format.disk_fault(file, at, Checksum))
+    }
+    Ok(format.DiskFrame(kind: frame.kind, flags: frame.flags, payload: at + 16, end: end))
+}
+
+pkg fn disk_read_header(
+    file: String,
+    raw: Bytes,
+    role: u8,
+    seq: Option[u64],
+    expected_id: Option[store.StoreId],
+) -> Result[format.DiskHeader, store.Error] {
+    if list.len(raw) < 72 {
+        return Error(format.disk_fault(file, 0, Truncated))
+    }
+    let ctx = format.DiskContext(
+        store: store.StoreId(hi: format.read_le(raw, 32, 8), lo: format.read_le(raw, 40, 8)),
+        role: role,
+        seq: format.read_le(raw, 56, 8),
+    )
+    let frame = disk_read_frame(file, ctx, raw, 0, 0)?
+    if frame.kind != 1 || frame.end != 72 {
+        return Error(format.disk_fault(file, 0, Header))
+    }
+    let magic = list.slice(raw, 16, 24)
+    let class = match format.header_pack_class(raw, role) {
+        Ok(class) => class,
+        Error(()) => return Error(format.disk_fault(file, 0, Header)),
+    }
+    if magic != string.as_bytes("HIRSTORE")
+        || format.header_role_reserved(role)
+        || format.header_role_reserved(raw[28])
+        || raw[28] != role {
+        return Error(format.disk_fault(file, 0, Header))
+    }
+    let disk_version = format.read_le(raw, 24, 4)
+    if disk_version != format.DISK_FORMAT {
+        return Error(NewStore(FormatWord(disk_version, format.DISK_FORMAT)))
+    }
+    if raw[29] != 0 {
+        return Error(Unsupported(int.widen(raw[29])))
+    }
+    let epoch = format.read_le(raw, 48, 8)
+    if epoch != 0 {
+        return Error(Unsupported(epoch))
+    }
+    if let Some(expected) = seq {
+        if expected != ctx.seq {
+            return Error(format.disk_fault(file, 0, Header))
+        }
+    }
+    if let Some(expected) = expected_id {
+        if !types.same(expected.hi, expected.lo, ctx.store.hi, ctx.store.lo) {
+            return Error(format.disk_fault(file, 0, Header))
+        }
+    }
+    let previous = format.read_le(raw, 64, 8)
+    if role != 2 && previous != 0 {
+        return Error(format.disk_fault(file, 0, Header))
+    }
+    Ok(format.DiskHeader(context: ctx, prev_end: previous, class))
+}
+
+pkg fn check_expected_store(
+    expected: Option[store.StoreId],
+    found: store.StoreId,
+) -> Result[(), store.Error] noalloc {
+    if let Some(wanted) = expected {
+        if !types.same(wanted.hi, wanted.lo, found.hi, found.lo) {
+            return Error(Foreign)
+        }
+    }
+    Ok(())
+}
+
+// `raw` may hold several frames. The offset in the authenticity check
+// remains absolute within the pack even when a range starts there. The order
+// is STORE-FORMAT §5.4: head, flags, the wire check, then zstd admission and
+// decoding into `zstd`'s reusable decoder, then the logical checksum, edge and
+// stamp. Implicit allocations run isolated, after the decode.
+pkg fn read_tiered_frame(
+    path: String,
+    id: store.StoreId,
+    target: format.TieredTarget,
+    raw: Bytes,
+    start: u64,
+    next_stamp: u64,
+    mut zstd: ZstdSlot,
+) -> Result[Arc[format.TieredFrame], store.Error] {
+    let expected = format.tiered_frame_id(target)
+    let offset = expected.offset
+    if offset < 72
+        || start > offset
+        || offset - start > list.len(raw)
+        || list.len(raw) - (offset - start) < 16 {
+        return Error(format.disk_fault(path, offset, Dangling(expected.stamp)))
+    }
+    let at = offset - start
+    let head = list.slice(raw, at, at + 16)
+    let kind: u16 = list.word_le(head, 0)
+    let flags: u16 = list.word_le(head, 2)
+    let size = format.read_le(head, 4, 4)
+    let expected_wire = format.frame_kind_wire(expected.kind)
+    let Some(maximum) = disk_kind_limit(expected_wire) else {
+        fail("store: unknown Tiered frame kind")
+    }
+    let minimum = if expected.kind != PageFrame {
+        8u64
+    } else if flags & 2 != 0 {
+        int.widen(page_layout.ZSTD1_WIRE_MIN)
+    } else {
+        24u64
+    }
+    if expected.logical > maximum
+        || kind != expected_wire
+        || size != expected.wire
+        || size < minimum
+        || size > maximum
+        || size > list.len(raw) - at - 16 {
+        return Error(format.disk_fault(path, offset, Checksum))
+    }
+    if flags & 65532 != 0 || flags & 3 == 2 {
+        return Error(format.disk_fault(path, offset, Flags))
+    }
+    if (flags & 2 != 0) != (expected.wire < expected.logical) {
+        return Error(format.disk_fault(path, offset, Checksum))
+    }
+    let payload = list.slice(raw, at + 16, at + 16 + size)
+    let context = format.DiskContext(store: id, role: 3, seq: expected.pack)
+    let bound_check: u64 = list.word_le(head, 8)
+    if types.capacity(format.disk_check(context, offset, head, payload))? != bound_check {
+        return Error(format.disk_fault(path, offset, Checksum))
+    }
+    let skip = if kind == 0x0021 {
+        0u64
+    } else {
+        8u64
+    }
+    let stored: u64 = if kind == 0x0021 {
+        0
+    } else {
+        list.word_le(payload, 0)
+    }
+    if flags & 2 == 0 {
+        let body = list.slice(payload, skip, size)
+        return disk_allocation(
+            scoped fn() -> Result[Arc[format.TieredFrame], store.Error] {
+                let found = verify_tiered_frame_body(path, target, size, stored, body, next_stamp)?
+                tiered_frame_of_owned(path, target, found, clone(body))
+            },
+        )
+    }
+    let mut decoded: Bytes = list.new()
+    decode_zstd1(
+        path,
+        offset,
+        mut zstd,
+        list.slice(payload, skip, size),
+        expected.logical - skip,
+        mut decoded,
+    )?
+    let found = verify_tiered_frame_body(path, target, size, stored, decoded, next_stamp)?
+    let decoded_cell: core.Cell[Bytes] = cell.new(take decoded)
+    disk_allocation(
+        scoped fn() -> Result[Arc[format.TieredFrame], store.Error] {
+            tiered_frame_of_owned(path, target, found, cell.replace(decoded_cell, list.new()))
+        },
+    )
+}
+
+// §5.4(f): the logical body's checksum, the referring edge and the stamp,
+// then the cached frame. A BLOB's stamp is `stored`, outside its body.
+fn verify_tiered_frame_body(
+    path: String,
+    target: format.TieredTarget,
+    wire: u64,
+    stored: u64,
+    body: Bytes,
+    next_stamp: u64,
+) -> Result[format.TieredFrameId, store.Error] {
+    let expected = format.tiered_frame_id(target)
+    let offset = expected.offset
+    let (skip, stamp) = if expected.kind == PageFrame {
+        (0u64, list.word_le(body, 8))
+    } else {
+        (8u64, stored)
+    }
+    let found = format.TieredFrameId(
+        pack: expected.pack,
+        offset: offset,
+        kind: expected.kind,
+        logical: skip + list.len(body),
+        wire,
+        checksum: std.check.xxh3(body, 0, list.len(body)),
+        stamp: stamp,
+    )
+    format.verify_tiered_edge(path, target, found)?
+    if stamp == 0 || stamp >= next_stamp {
+        return Error(format.disk_fault(path, offset, Malformed))
+    }
+    Ok(found)
+}
+
+fn tiered_frame_of_owned(
+    path: String,
+    target: format.TieredTarget,
+    found: format.TieredFrameId,
+    take body: Bytes,
+) -> Result[Arc[format.TieredFrame], store.Error] {
+    let offset = found.offset
+    let payload: format.TieredPayload = match target {
+        TieredPage(ptr) => {
+            let image = decode_located_page(path, offset, take body, Collection)?
+            for slot in 0u64 .. page_layout.count(image) {
+                if let Some(PageEdge(child_ptr)) = page_layout.owning_edge(image, slot) {
+                    format.page_edge_order(path, ptr, child_ptr)?
+                }
+            }
+            TieredImage(
+                page_layout.attach_cold(take image)
+                    ?=> |_| format.disk_fault(path, offset, Malformed),
+            )
+        },
+        TieredBlob(_) => TieredValue(arc.new(take body)),
+    }
+    Ok(arc.new(format.TieredFrame(identity: found, payload: take payload)))
+}
+
+pkg fn fold_page(frame: format.TieredFrame) -> View[Arc[page_layout.Page]] in frame {
+    let TieredImage(page) = view frame.payload else {
+        fail("store: expected a PAGE on the fold's path")
+    }
+    page
+}
