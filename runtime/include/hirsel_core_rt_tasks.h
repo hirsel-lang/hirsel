@@ -104,8 +104,26 @@ typedef struct { HirselCoreTask *task; uint64_t requested; uint64_t available; u
 uint32_t hirsel_core_cores_available(const HirselCoreCores *);
 HirselCoreCoresSplit hirsel_core_cores_split(HirselCoreContext *, const HirselCoreCores *, uint32_t n);
 void hirsel_core_cores_drop(HirselCoreContext *, HirselCoreCores *);
+HirselCoreSpawnUnit hirsel_core_spawn_unit(HirselCoreContext *, uint64_t tasks, uint64_t bytes, void *input,
+    const void *entry, uint64_t site);
 HirselCoreSpawnUnit hirsel_core_spawn_unit_on(HirselCoreContext *, uint64_t tasks, const HirselCoreCores *,
     uint64_t bytes, void *input, const void *entry, uint64_t site);
+/* Connection channels carry cross values between units. cross is (bytes, owner
+   rows, row count); room bounds the charged content bytes in flight. wait false
+   polls. Receive kind: 0 item, 1 Closed, 3 Empty, 256 failed or cancelled, or
+   2 | (requested << 16) when the receiver lacks capacity, with available set. */
+typedef struct { uint8_t kind, status; } HirselCoreConnSend;
+typedef struct { uint64_t kind, available; } HirselCoreConnReceive;
+HirselCoreChannelNew hirsel_core_conn_new(HirselCoreContext *, uint64_t capacity, uint64_t room, const void *cross,
+    uint64_t logical, uint64_t site);
+HirselCoreChannel *hirsel_core_conn_client(HirselCoreChannel *);
+HirselCoreConnSend hirsel_core_conn_send(HirselCoreContext *, HirselCoreChannel *, void *input, uint64_t site, bool wait);
+HirselCoreConnReceive hirsel_core_conn_receive(HirselCoreContext *, HirselCoreChannel *, void *destination,
+    uint64_t site, bool wait);
+HirselCoreConnReceive hirsel_core_conn_receive_until(HirselCoreContext *, HirselCoreChannel *, void *destination,
+    uint8_t present, uint64_t clock, uint64_t deadline, uint64_t site);
+void hirsel_core_client_drop(HirselCoreContext *, HirselCoreChannel *);
+uint8_t hirsel_core_inbox_drop(HirselCoreContext *, HirselCoreChannel *);
 /* Scheduler events include REFUND (foreign refund or hand-over), CHECK_CANCEL
    (no request) and CAPACITY (requested, available). Only Full, Empty, no-request
    check, failed Arc unwrap and Capacity count as polls. */

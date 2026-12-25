@@ -205,27 +205,93 @@ uint8_t hirsel_core_check_cancel(HirselCoreContext *, uint64_t site);
    Main takes one uint64_t per parameter. entry_grant returns zero when missing.
    Args uses the same u64 operand convention; args_len/get also take context. */
 uint64_t hirsel_core_entry_grant(const HirselCoreProcessConfig *, uint8_t kind, size_t index);
-/* NET-6 configuration. dir: 0 Connect, 1 Listen, 2 Tls, 3 Resolve. Address
-   rules use family (0 V4, 1 V6), hi, lo and bits. Tls and Resolve use
-   comma-separated patterns. Tls also uses trust (0 System, 1 Roots) and
-   roots for the SHA-256 pin; dir 8 is TlsClient, a Tls row whose trust is
-   always 1 (TLS-9). Resolve uses only patterns and patterns_len.
-   NET-12 extends dir with 4 Unix and 5 UnixRoot (launch input only). For
-   those rows, patterns contains the concatenated label and path, and hi
-   gives the label's byte count. A Unix row's family is its direction
-   (0 Connect, 1 Listen, 2 Bind, 3 Send). NET-15 extends address directions
-   with 6 UdpBind and 7 UdpSend. */
+/* NET-6/12/15/18 configuration. Tagged union (88 bytes, kind@0):
+   - HirselCoreNetIpRule: CONNECT(0), LISTEN(1), UDP_BIND(6), UDP_SEND(7).
+   - HirselCoreNetUnixRule: UNIX(4), UNIX_ROOT(5) (launch input only); text holds
+     concatenated label (label_len bytes) and path.
+   - HirselCoreNetTlsRule: TLS(2), TLS_CLIENT(8, trust always ROOTS).
+   - HirselCoreNetResolveRule: RESOLVE(3). */
+enum {
+    HIRSEL_CORE_NET_CONNECT = 0,
+    HIRSEL_CORE_NET_LISTEN = 1,
+    HIRSEL_CORE_NET_TLS = 2,
+    HIRSEL_CORE_NET_RESOLVE = 3,
+    HIRSEL_CORE_NET_UNIX = 4,
+    HIRSEL_CORE_NET_UNIX_ROOT = 5,
+    HIRSEL_CORE_NET_UDP_BIND = 6,
+    HIRSEL_CORE_NET_UDP_SEND = 7,
+    HIRSEL_CORE_NET_TLS_CLIENT = 8
+};
+enum { HIRSEL_CORE_NET_V4 = 0, HIRSEL_CORE_NET_V6 = 1 };
+enum { HIRSEL_CORE_NET_REACH_ANY = 0, HIRSEL_CORE_NET_REACH_PUBLIC = 1 };
+enum {
+    HIRSEL_CORE_NET_UNIX_CONNECT = 0,
+    HIRSEL_CORE_NET_UNIX_LISTEN = 1,
+    HIRSEL_CORE_NET_UNIX_BIND = 2,
+    HIRSEL_CORE_NET_UNIX_SEND = 3
+};
+enum { HIRSEL_CORE_NET_TLS_SYSTEM = 0, HIRSEL_CORE_NET_TLS_ROOTS = 1 };
 typedef struct {
-    uint8_t dir, family;
+    uint8_t kind, family, _reserved0[6];
     uint64_t hi, lo;
-    uint8_t bits;
-    uint8_t reach; /* NET-18: 0 Any, 1 Public (Connect only) */
+    uint8_t bits, reach;
     uint16_t first, last;
+    uint8_t _reserved1[58];
+} HirselCoreNetIpRule;
+typedef struct {
+    uint8_t kind, direction, _reserved0[6];
+    size_t label_len;
+    uint8_t _reserved1[16];
+    const uint8_t *text;
+    size_t text_len;
+    uint8_t _reserved2[40];
+} HirselCoreNetUnixRule;
+typedef struct {
+    uint8_t kind, _reserved0[25];
+    uint16_t first, last;
+    uint8_t _reserved1[2];
     const uint8_t *patterns;
     size_t patterns_len;
-    uint8_t trust;
-    uint8_t roots[32];
+    uint8_t trust, roots[32], _reserved2[7];
+} HirselCoreNetTlsRule;
+typedef struct {
+    uint8_t kind, _reserved0[31];
+    const uint8_t *patterns;
+    size_t patterns_len;
+    uint8_t _reserved1[40];
+} HirselCoreNetResolveRule;
+typedef union {
+    uint8_t kind;
+    HirselCoreNetIpRule ip;
+    HirselCoreNetUnixRule unix_rule;
+    HirselCoreNetTlsRule tls;
+    HirselCoreNetResolveRule resolve;
 } HirselCoreNetRule;
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(HirselCoreNetRule) == 88, "HirselCoreNetRule size");
+_Static_assert(sizeof(HirselCoreNetIpRule) == 88, "HirselCoreNetIpRule size");
+_Static_assert(sizeof(HirselCoreNetUnixRule) == 88, "HirselCoreNetUnixRule size");
+_Static_assert(sizeof(HirselCoreNetTlsRule) == 88, "HirselCoreNetTlsRule size");
+_Static_assert(sizeof(HirselCoreNetResolveRule) == 88, "HirselCoreNetResolveRule size");
+_Static_assert(offsetof(HirselCoreNetIpRule, hi) == 8, "HirselCoreNetIpRule.hi");
+_Static_assert(offsetof(HirselCoreNetIpRule, lo) == 16, "HirselCoreNetIpRule.lo");
+_Static_assert(offsetof(HirselCoreNetIpRule, bits) == 24, "HirselCoreNetIpRule.bits");
+_Static_assert(offsetof(HirselCoreNetIpRule, reach) == 25, "HirselCoreNetIpRule.reach");
+_Static_assert(offsetof(HirselCoreNetIpRule, first) == 26, "HirselCoreNetIpRule.first");
+_Static_assert(offsetof(HirselCoreNetIpRule, last) == 28, "HirselCoreNetIpRule.last");
+_Static_assert(offsetof(HirselCoreNetUnixRule, direction) == 1, "HirselCoreNetUnixRule.direction");
+_Static_assert(offsetof(HirselCoreNetUnixRule, label_len) == 8, "HirselCoreNetUnixRule.label_len");
+_Static_assert(offsetof(HirselCoreNetUnixRule, text) == 32, "HirselCoreNetUnixRule.text");
+_Static_assert(offsetof(HirselCoreNetUnixRule, text_len) == 40, "HirselCoreNetUnixRule.text_len");
+_Static_assert(offsetof(HirselCoreNetTlsRule, first) == 26, "HirselCoreNetTlsRule.first");
+_Static_assert(offsetof(HirselCoreNetTlsRule, last) == 28, "HirselCoreNetTlsRule.last");
+_Static_assert(offsetof(HirselCoreNetTlsRule, patterns) == 32, "HirselCoreNetTlsRule.patterns");
+_Static_assert(offsetof(HirselCoreNetTlsRule, patterns_len) == 40, "HirselCoreNetTlsRule.patterns_len");
+_Static_assert(offsetof(HirselCoreNetTlsRule, trust) == 48, "HirselCoreNetTlsRule.trust");
+_Static_assert(offsetof(HirselCoreNetTlsRule, roots) == 49, "HirselCoreNetTlsRule.roots");
+_Static_assert(offsetof(HirselCoreNetResolveRule, patterns) == 32, "HirselCoreNetResolveRule.patterns");
+_Static_assert(offsetof(HirselCoreNetResolveRule, patterns_len) == 40, "HirselCoreNetResolveRule.patterns_len");
+#endif
 typedef struct { const HirselCoreNetRule *data; size_t len; } HirselCoreNetRules;
 typedef struct HirselCoreDirectoryOperations HirselCoreDirectoryOperations;
 extern const HirselCoreDirectoryOperations hirsel_core_os_directory_ops;
@@ -237,7 +303,10 @@ typedef struct HirselCoreCredOperations HirselCoreCredOperations;
 extern const HirselCoreCredOperations hirsel_core_os_cred_ops;
 typedef struct HirselCoreEnvOperations HirselCoreEnvOperations;
 extern const HirselCoreEnvOperations hirsel_core_os_env_ops;
-typedef struct HirselCoreCompilerOperations HirselCoreCompilerOperations;
+typedef struct HirselCoreCompilerOperations {
+    const void *table;
+    uint8_t source_pin[32], guest_pin[32];
+} HirselCoreCompilerOperations;
 extern const HirselCoreCompilerOperations hirsel_core_os_compiler_ops;
 typedef struct HirselCoreStdinSecretOperations HirselCoreStdinSecretOperations;
 extern const HirselCoreStdinSecretOperations hirsel_core_os_stdin_secret_ops;

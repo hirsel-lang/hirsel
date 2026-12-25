@@ -22,24 +22,6 @@ HirselCoreHostOutcome hirsel_core_argon2id(HirselCoreContext *, uint64_t handle,
    receipt, keys. */
 HirselCoreHostOutcome hirsel_core_tls_accept_with_tickets(HirselCoreContext *, uint64_t stream,
     const uint64_t *args, uint64_t site);
-HirselCoreSpawnUnit hirsel_core_spawn_unit(HirselCoreContext *, uint64_t tasks, uint64_t bytes, void *input,
-    const void *entry, uint64_t site);
-/* Connection channels carry cross values between units. cross is (bytes, owner
-   rows, row count); room bounds the charged content bytes in flight. wait false
-   polls. Receive kind: 0 item, 1 Closed, 3 Empty, 256 failed or cancelled, or
-   2 | (requested << 16) when the receiver lacks capacity, with available set. */
-typedef struct { uint8_t kind, status; } HirselCoreConnSend;
-typedef struct { uint64_t kind, available; } HirselCoreConnReceive;
-HirselCoreChannelNew hirsel_core_conn_new(HirselCoreContext *, uint64_t capacity, uint64_t room, const void *cross,
-    uint64_t logical, uint64_t site);
-HirselCoreChannel *hirsel_core_conn_client(HirselCoreChannel *);
-HirselCoreConnSend hirsel_core_conn_send(HirselCoreContext *, HirselCoreChannel *, void *input, uint64_t site, bool wait);
-HirselCoreConnReceive hirsel_core_conn_receive(HirselCoreContext *, HirselCoreChannel *, void *destination,
-    uint64_t site, bool wait);
-HirselCoreConnReceive hirsel_core_conn_receive_until(HirselCoreContext *, HirselCoreChannel *, void *destination,
-    uint8_t present, uint64_t clock, uint64_t deadline, uint64_t site);
-void hirsel_core_client_drop(HirselCoreContext *, HirselCoreChannel *);
-uint8_t hirsel_core_inbox_drop(HirselCoreContext *, HirselCoreChannel *);
 /* Offers other runnable tasks a turn. */
 bool hirsel_core_direct_yield(HirselCoreContext *);
 /* Foreign calls. resolve returns null when the library or symbol is missing.

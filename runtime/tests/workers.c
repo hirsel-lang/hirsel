@@ -23,24 +23,24 @@ static Run run, saved;
 static int reverse, diverge, accepted;
 static pthread_barrier_t barrier;
 
-static byte work(void *slot, word id, void *ctx, void *raw) {
+static byte work(void *slot, word id, HirselCoreContext *ctx, void *raw) {
     Run *r = raw;
     Observation *seen = &r->observations[id-1];
     int wait = pthread_barrier_wait(&barrier);
     assert(!wait || wait == PTHREAD_BARRIER_SERIAL_THREAD);
     usleep(1000 * (reverse ? 5-id : id));
-    hirsel_outcome now = hirsel_core_host_clock(ctx,11,r->clock,0,0,0);
-    if (now.error || now.status) return 1;
+    HirselCoreHostOutcome now = hirsel_core_host_clock(ctx,11,r->clock,NULL,0,0);
+    if (now.error.tag || now.status) return 1;
     seen->now = now.value;
-    hirsel_buffer random = {seen->random,0,16};
-    hirsel_outcome filled = hirsel_core_host_io(ctx,18,r->random,&random,0,0);
-    if (filled.status || filled.error || random.len != 16) return 1;
+    HirselCoreBuffer random = {seen->random,0,16};
+    HirselCoreHostOutcome filled = hirsel_core_host_io(ctx,18,r->random,&random,0,0);
+    if (filled.status || filled.error.tag || random.len != 16) return 1;
     byte frame[] = {11,0,0,0,1,0,8,0,0,0,0,0,0,0,0};
     frame[7] = id;
-    hirsel_outcome a;
-#define EVENT(tag,obj,arg,old) do { \
-    a = hirsel_core_worker_event(slot,tag,obj,arg,old,tag == HIRSEL_HANDOVER ? frame : NULL,tag == HIRSEL_HANDOVER ? sizeof frame : 0); \
-    if (a.status || a.error) return 1; \
+    HirselCoreHostOutcome a;
+#define EVENT(kind,obj,arg,old) do { \
+    a = hirsel_core_worker_event(slot,kind,obj,arg,old,kind == HIRSEL_HANDOVER ? frame : NULL,kind == HIRSEL_HANDOVER ? sizeof frame : 0); \
+    if (a.status || a.error.tag) return 1; \
     seen->steps[seen->count++] = a.written; \
 } while(0)
     EVENT(HIRSEL_TIMER,id,seen->now + 100000,0);
@@ -67,9 +67,9 @@ static byte work(void *slot, word id, void *ctx, void *raw) {
     return 0;
 }
 
-static byte root(void *ctx, word *cfg, byte *out) {
+static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     (void)out;
-    word *grants = (void *)cfg[3];
+    const word *grants = cfg->grants;
     run.clock = grants[1];
     run.random = grants[2];
     word before = **(word **)ctx;
@@ -114,8 +114,8 @@ static void change_edge(int relink) {
 }
 
 int main(void) {
-    hirsel_requirement grants[] = {{9,0},{2,0},{3,0}};
-    hirsel_os_config config = {.root_limit=1048576, .parameters=grants, .parameters_len=3,
+    HirselCoreEntryRequirement grants[] = {{9,0},{2,0},{3,0}};
+    HirselCoreOsConfig config = {.root_limit=1048576, .parameters=grants, .parameters_len=3,
         .grant_mask=(1<<9)|(1<<2)|(1<<3), .workers=4};
     byte revision[32] = {5}, build[32] = {6};
     assert(!pthread_barrier_init(&barrier,NULL,4));

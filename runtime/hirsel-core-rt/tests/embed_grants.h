@@ -20,7 +20,7 @@ _Static_assert(sizeof(EmbedInputs) == 72 && sizeof(InputDir) == 24, "v4 input AB
 
 // One nested path through every path operation. want is the error of a read, and change that
 // of a change. rename_dir takes no symlink whatever the grant.
-static void linked_name(void *ctx, word dir, const char *link, word want, word change) {
+static void linked_name(HirselCoreContext *ctx, word dir, const char *link, word want, word change) {
     char path[5][64];
     Buffer name[5];
     static const char *leaf[] = {"inner","nest","made","file","moved"};
@@ -29,27 +29,27 @@ static void linked_name(void *ctx, word dir, const char *link, word want, word c
         name[i] = (Buffer){(byte *)path[i],(word)n,0};
     }
     enum { INNER, NEST, MADE, FILE_, MOVED };
-    assert((uint32_t)hirsel_core_host_stat(ctx,46,dir,&name[INNER],0,0).outcome.error == want);
+    assert(hirsel_core_host_stat(ctx,46,dir,&name[INNER],0,0).outcome.error.tag == want);
     Outcome r = hirsel_core_host_op(ctx,0,dir,&name[INNER],0,0);
-    assert((uint32_t)r.error == want && (want || !hirsel_core_host_op(ctx,3,r.value,NULL,0,0).error));
-    assert((uint32_t)hirsel_core_host_op(ctx,43,dir,&name[NEST],0,0).error == want);
-    assert((uint32_t)hirsel_core_host_op(ctx,44,dir,&name[NEST],0,0).error == want);
-    assert((uint32_t)hirsel_core_host_op(ctx,6,dir,&name[MADE],0,0).error == change);
+    assert(r.error.tag == want && (want || !hirsel_core_host_op(ctx,3,r.value,NULL,0,0).error.tag));
+    assert(hirsel_core_host_op(ctx,43,dir,&name[NEST],0,0).error.tag == want);
+    assert(hirsel_core_host_op(ctx,44,dir,&name[NEST],0,0).error.tag == want);
+    assert(hirsel_core_host_op(ctx,6,dir,&name[MADE],0,0).error.tag == change);
     r = hirsel_core_host_op(ctx,0,dir,&name[FILE_],3,0);
-    assert((uint32_t)r.error == change && (change || !hirsel_core_host_op(ctx,3,r.value,NULL,0,0).error));
-    assert((uint32_t)hirsel_core_host_rename(ctx,dir,&name[FILE_],&name[MOVED],0).error == change);
-    assert((uint32_t)hirsel_core_host_rename_dir(ctx,dir,&name[NEST],&name[FILE_],0).error == 2);
-    assert((uint32_t)hirsel_core_host_op(ctx,8,dir,&name[MOVED],0,0).error == change);
-    assert((uint32_t)hirsel_core_host_op(ctx,9,dir,&name[MADE],0,0).error == change);
+    assert(r.error.tag == change && (change || !hirsel_core_host_op(ctx,3,r.value,NULL,0,0).error.tag));
+    assert(hirsel_core_host_rename(ctx,dir,&name[FILE_],&name[MOVED],0).error.tag == change);
+    assert(hirsel_core_host_rename_dir(ctx,dir,&name[NEST],&name[FILE_],0).error.tag == 2);
+    assert(hirsel_core_host_op(ctx,8,dir,&name[MOVED],0,0).error.tag == change);
+    assert(hirsel_core_host_op(ctx,9,dir,&name[MADE],0,0).error.tag == change);
 }
 
-static void linked_names(void *ctx, word dir, bool writable) {
+static void linked_names(HirselCoreContext *ctx, word dir, bool writable) {
     static const char *in[] = {"in","chain","sub/self"}, *out[] = {"up","back","dip","loop"};
     for (int i = 0; i < 3; ++i) linked_name(ctx,dir,in[i],0,writable ? 0 : 2);
     for (int i = 0; i < 4; ++i) linked_name(ctx,dir,out[i],2,2);
     Buffer final = TEXT("in");
-    assert((uint32_t)hirsel_core_host_op(ctx,43,dir,&final,0,0).error == 2);
-    assert((uint32_t)hirsel_core_host_op(ctx,44,dir,&final,0,0).error == 2);
+    assert(hirsel_core_host_op(ctx,43,dir,&final,0,0).error.tag == 2);
+    assert(hirsel_core_host_op(ctx,44,dir,&final,0,0).error.tag == 2);
 }
 
 // Links that stay inside root, then ones that leave it.
@@ -79,34 +79,34 @@ static void link_tree(const char *root, bool make) {
 }
 
 static unsigned entered;
-static byte grant_entry(void *ctx, word *cfg, byte *out) {
+static byte grant_entry(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     ++entered;
-    word *g = (word *)cfg[3];
-    assert(cfg[4] == 9 || cfg[4] == 13);
-    for (word i = 0; i < cfg[4]; ++i) assert(g[i]);
-    int typed = cfg[4] == 13;
+    const word *g = cfg->grants;
+    assert(cfg->grants_len == 9 || cfg->grants_len == 13);
+    for (word i = 0; i < cfg->grants_len; ++i) assert(g[i]);
+    int typed = cfg->grants_len == 13;
     word clock = g[typed ? 6 : 4], random = g[typed ? 7 : 5], net = g[typed ? 5 : 7];
-    assert(hirsel_core_host_clock(ctx,11,clock,0,0,0).value);
+    assert(hirsel_core_host_clock(ctx,11,clock,NULL,0,0).value);
     byte bytes[32];
     Buffer draw = {bytes,0,sizeof bytes};
-    assert(hirsel_core_host_io(ctx,18,clock,&draw,0,0).error == 2 && !draw.len);
-    assert(!hirsel_core_host_io(ctx,18,random,&draw,0,0).error && draw.len == sizeof bytes);
+    assert(hirsel_core_host_io(ctx,18,clock,&draw,0,0).error.tag == 2 && !draw.len);
+    assert(!hirsel_core_host_io(ctx,18,random,&draw,0,0).error.tag && draw.len == sizeof bytes);
     assert(hirsel_core_net_permits_connect(ctx,net,0,0,0x7f000001,1,0).value == 1);
     assert(!hirsel_core_net_permits_connect(ctx,net,0,0,0x7f000002,1,0).value);
     assert(!hirsel_core_net_permits_connect(ctx,net,0,0,0x7f000001,2,0).value);
-    assert(hirsel_core_net_permits_connect(ctx,clock,0,0,0x7f000001,1,0).error == 2);
+    assert(hirsel_core_net_permits_connect(ctx,clock,0,0,0x7f000001,1,0).error.tag == 2);
     Buffer target;
-    hirsel_core_launch_target(ctx,(word)&target);
+    hirsel_core_launch_target(ctx,&target);
     assert(target.len == strlen("aarch64-apple-ios") && !memcmp(target.data,"aarch64-apple-ios",target.len));
     Buffer marker = TEXT("created");
     if (typed) {
-        assert(hirsel_core_host_op(ctx,6,g[1],&marker,0,0).error == 2);
-        assert(!hirsel_core_host_op(ctx,6,g[2],&marker,0,0).error);
+        assert(hirsel_core_host_op(ctx,6,g[1],&marker,0,0).error.tag == 2);
+        assert(!hirsel_core_host_op(ctx,6,g[2],&marker,0,0).error.tag);
         if (entered == 2) linked_names(ctx,g[1],false);
         else linked_names(ctx,g[0],true);
         int restart = entered == 3;
         assert(hirsel_core_args_len(ctx,g[9]) == (restart ? 1u : 2u));
-        Buffer *arg = hirsel_core_args_get(ctx,g[9],0);
+        const Buffer *arg = hirsel_core_args_get(ctx,g[9],0);
         if (restart) {
             assert(arg && arg->len == 7 && !memcmp(arg->data,"restart",7));
         } else {
@@ -115,16 +115,16 @@ static byte grant_entry(void *ctx, word *cfg, byte *out) {
             assert(arg && arg->len == 8 && !memcmp(arg->data,"snapshot",8));
         }
         Buffer key = TEXT("AMBIENT");
-        assert(hirsel_core_env_get(ctx,g[4],&key,0).error == 1);
+        assert(hirsel_core_env_get(ctx,g[4],&key,0).error.tag == 1);
         key = TEXT("SELECTED");
         Outcome get = hirsel_core_env_get(ctx,g[4],&key,0);
         if (restart) {
-            assert(get.error == 1 && !hirsel_core_env_len(ctx,g[4],0).value);
+            assert(get.error.tag == 1 && !hirsel_core_env_len(ctx,g[4],0).value);
         } else {
-            Buffer *value = (Buffer *)get.value;
-            assert(!get.error && value && value->len == 8 && !memcmp(value->data,"original",8));
+            const Buffer *value = (const Buffer *)get.value;
+            assert(!get.error.tag && value && value->len == 8 && !memcmp(value->data,"original",8));
             key = TEXT("BINARY");
-            assert(hirsel_core_env_get(ctx,g[4],&key,0).error == 2);
+            assert(hirsel_core_env_get(ctx,g[4],&key,0).error.tag == 2);
         }
         byte mac[][32] = {
             {0x86,0x28,0x7a,0x11,0x73,0x45,0x6b,0xd7,0x3d,0xd5,0xc1,0x6b,0x3b,0x65,0xbd,0x67,
@@ -134,9 +134,9 @@ static byte grant_entry(void *ctx, word *cfg, byte *out) {
         };
         Buffer message = TEXT("message"), tag = {mac[restart],32,0};
         assert(hirsel_core_secret_verify_hmac_sha256(ctx,g[3],&message,&tag,0).value == 1);
-        assert(hirsel_core_secret_hmac_sha256(ctx,g[3],&message,bytes,0).error == 2);
+        assert(hirsel_core_secret_hmac_sha256(ctx,g[3],&message,bytes,0).error.tag == 2);
     } else {
-        assert(!hirsel_core_host_op(ctx,6,g[0],&marker,0,0).error);
+        assert(!hirsel_core_host_op(ctx,6,g[0],&marker,0,0).error.tag);
     }
     return launch(ctx,cfg,out);
 }
@@ -148,7 +148,7 @@ static void embed_grants(void) {
     char *store = realpath("store",NULL), *cache = realpath("cache",NULL);
     assert(store && cache);
     View target = SPAN("aarch64-apple-ios");
-    hirsel_requirement base[] = {{0,0},{10,0},{8,0},{5,0},{2,0},{3,0},{9,0},{1,0},{19,0}};
+    HirselCoreEntryRequirement base[] = {{0,0},{10,0},{8,0},{5,0},{2,0},{3,0},{9,0},{1,0},{19,0}};
     EmbedInputs inputs = {.size=sizeof inputs,.abi=4};
     Config cfg = {.size=sizeof cfg,.abi=4,.fp={fp,32},.digest={fp,32},.limit=65536,.credit=128,
                   .timeout=1000,.grants=SPAN(BASE_GRANTS),.bases=SPAN("config=/tmp\ncache=/tmp\ndata=/tmp\nstate=/tmp\n"),
@@ -179,10 +179,10 @@ static void embed_grants(void) {
     assert(!hirsel_embed_v4_stop(active,&report) && !rmdir("store/created"));
 #undef START
 
-    hirsel_requirement typed[] = {{0,0},{0,1},{0,2},{11,0},{7,0},{1,0},{2,0},{3,0},{9,0},{10,0},{8,0},{5,0},{19,0}};
+    HirselCoreEntryRequirement typed[] = {{0,0},{0,1},{0,2},{11,0},{7,0},{1,0},{2,0},{3,0},{9,0},{10,0},{8,0},{5,0},{19,0}};
     View names[13] = {SPAN("store_dir"),SPAN("data_dir"),SPAN("cache_dir"),SPAN("api_key")};
-    hirsel_os_config os = {.root_limit=65536,.parameters=typed,.parameters_len=13,.target=target};
-    assert(!__hirsel_default_embed(NULL,(word *)&os,names,NULL,grant_entry,json,sizeof json-1,0));
+    HirselCoreOsConfig os = {.root_limit=65536,.parameters=typed,.parameters_len=13,.target=target};
+    assert(!__hirsel_default_embed(NULL,&os,names,NULL,grant_entry,json,sizeof json-1,0));
     memset(typed,0,sizeof typed);
     memset(names,0,sizeof names);
     char *grants = NULL;

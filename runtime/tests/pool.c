@@ -11,22 +11,7 @@
 
 typedef uint64_t word;
 typedef uint8_t byte;
-typedef struct { word size, align, logical, clean; } Layout;
-typedef struct { byte (*bridge)(void *, word *, word *); word adapter; Layout x, r; word crossing[10]; } Spawn;
-typedef struct { word task, requested, available; byte status; } Unit;
-typedef struct { byte kind; word causes; byte status; } Join;
-typedef struct { word publisher, reader, available; } Posted;
-typedef struct { word first, second; } Pair;
-extern Unit hirsel_core_spawn_unit(void *, word, word, void *, const Spawn *, word);
-extern Pair hirsel_core_try_join(void *, word, void *);
-extern Join hirsel_core_join(void *, word, void *, word);
-extern Pair hirsel_core_shared_new(void *, const word *, const word *, word);
-extern void hirsel_core_shared_release(void *, word);
-extern Posted hirsel_core_posted_new(void *, word);
-extern Pair hirsel_core_posted_read(word);
-extern word hirsel_core_posted_publish(void *, word, word);
-extern void hirsel_core_posted_publisher_drop(void *, word);
-extern void hirsel_core_posted_reader_drop(void *, word);
+typedef struct { byte (*bridge)(HirselCoreContext *, word *, word *); word adapter; HirselCoreValueLayout x, r; word crossing[10]; } Spawn;
 
 static struct { word clock[4], random[4], versions[4], last; byte digest[32]; } run, expected;
 static pthread_barrier_t start;
@@ -36,17 +21,17 @@ static byte arrival[4], recorded[4];
 static int arrivals;
 static pthread_t threads[4];
 static word clock_key, random_key;
-static Posted cell;
+static HirselCorePostedNew cell;
 static int reverse, diverge, accepted, entered;
 
-static word shared(void *ctx, word value) {
+static void *shared(HirselCoreContext *ctx, word value) {
     word cross[5] = {8};
-    Pair node = hirsel_core_shared_new(ctx,&value,cross,48);
-    assert(node.first);
-    return node.first;
+    HirselCoreSharedNew node = hirsel_core_shared_new(ctx,&value,cross,48);
+    assert(node.node);
+    return node.node;
 }
 
-static byte body(void *ctx, word *dst, word *src) {
+static byte body(HirselCoreContext *ctx, word *dst, word *src) {
     word i = *src;
     threads[i] = pthread_self();
     int rc = pthread_barrier_wait(&start);
@@ -58,61 +43,62 @@ static byte body(void *ctx, word *dst, word *src) {
     while (reverse && recorded[3-arrivals] != i) assert(!pthread_cond_wait(&ready,&gate));
     arrival[arrivals++] = i;
     assert(!pthread_cond_broadcast(&ready) && !pthread_mutex_unlock(&gate));
-    hirsel_outcome now = hirsel_core_host_clock(ctx,11,clock_key,0,0,100+i);
+    HirselCoreHostOutcome now = hirsel_core_host_clock(ctx,11,clock_key,NULL,0,100+i);
     run.clock[i] = now.value;
-    hirsel_buffer buf = {(byte *)&run.random[i],0,8};
-    hirsel_outcome draw = hirsel_core_host_io(ctx,18,random_key,&buf,0,200+i);
-    if (now.status || now.error || draw.status || draw.error || buf.len != 8) return 1;
+    HirselCoreBuffer buf = {(byte *)&run.random[i],0,8};
+    HirselCoreHostOutcome draw = hirsel_core_host_io(ctx,18,random_key,&buf,0,200+i);
+    if (now.status || now.error.tag || draw.status || draw.error.tag || buf.len != 8) return 1;
     word value = run.random[i] ^ now.value ^ (diverge == 1 && i == 2);
     *dst = hirsel_core_posted_publish(ctx,cell.publisher,shared(ctx,value));
     return 0;
 }
 
-static byte queued(void *ctx, word *dst, word *src) {
+static byte queued(HirselCoreContext *ctx, word *dst, word *src) {
     (void)ctx;
     *dst = *src + 1;
     return 0;
 }
 
-static byte root(void *ctx, word *cfg, byte *out) {
+static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     (void)out;
     entered++;
     arrivals = 0;
-    word *g = (word *)cfg[3], tasks[4];
+    const word *g = cfg->grants;
+    HirselCoreTask *tasks[4];
     clock_key = g[1];
     random_key = g[2];
     cell = hirsel_core_posted_new(ctx,shared(ctx,0));
     assert(cell.publisher);
     Spawn entry = {body,0,{8,8,8,0},{8,8,8,0},{8,0,0,0,0,8}};
     for (word i=0;i<4;i++) {
-        Unit u = hirsel_core_spawn_unit(ctx,g[0],8192,&i,&entry,10+i);
+        HirselCoreSpawnUnit u = hirsel_core_spawn_unit(ctx,g[0],8192,&i,&entry,10+i);
         assert(u.task && !u.status);
         tasks[i] = u.task;
-        if (i == 0) assert(hirsel_core_try_join(ctx,u.task,&run.versions[i]).first == 3);
+        if (i == 0) assert(hirsel_core_try_join(ctx,u.task,&run.versions[i]).kind == 3);
     }
     for (word i=0;i<4;i++) {
-        Join j = hirsel_core_join(ctx,tasks[i],&run.versions[i],30+i);
+        HirselCoreJoin j = hirsel_core_join(ctx,tasks[i],&run.versions[i],30+i);
         if (!diverge) assert(!j.kind && !j.status);
     }
     for (int i=0;i<4;i++) for (int j=0;j<i;j++) assert(!pthread_equal(threads[i],threads[j]));
     assert(arrivals == 4);
     if (reverse) for (int i=0;i<4;i++) assert(arrival[i] == recorded[3-i]);
     entry.bridge = queued;
-    word extra[12];
+    HirselCoreTask *extra[12];
     for (word i=0;i<12;i++) {
-        Unit u = hirsel_core_spawn_unit(ctx,g[0],8192,&i,&entry,40+i);
+        HirselCoreSpawnUnit u = hirsel_core_spawn_unit(ctx,g[0],8192,&i,&entry,40+i);
         assert(u.task && !u.status);
         extra[i] = u.task;
     }
     for (word i=0;i<12;i++) {
         word result = 0;
-        Join j = hirsel_core_join(ctx,extra[11-i],&result,60+i);
+        HirselCoreJoin j = hirsel_core_join(ctx,extra[11-i],&result,60+i);
         assert(!j.kind && !j.status && result == 12-i);
     }
-    Pair last = hirsel_core_posted_read(cell.reader);
-    if (last.second) {
-        run.last = ((word *)last.second)[1];
-        hirsel_core_shared_release(ctx,last.second);
+    HirselCorePostedSnapshot last = hirsel_core_posted_read(cell.reader);
+    if (last.node) {
+        run.last = ((word *)last.node)[1];
+        hirsel_core_shared_release(ctx,last.node);
     }
     hirsel_core_posted_publisher_drop(ctx,cell.publisher);
     hirsel_core_posted_reader_drop(ctx,cell.reader);
@@ -124,7 +110,7 @@ static byte root(void *ctx, word *cfg, byte *out) {
             mask |= 1UL << run.versions[i];
             if (run.versions[i] == 5) assert(run.last == (run.random[i] ^ run.clock[i]));
         }
-        assert(mask == 60 && last.first == 5);
+        assert(mask == 60 && last.version == 5);
     }
     return 0;
 }
@@ -166,8 +152,8 @@ int main(int argc, char **argv) {
         assert(strlen(argv[1]) == 64);
         for (int i=0;i<32;i++) assert(sscanf(argv[1]+2*i,"%2hhx",pin+i)==1);
     }
-    hirsel_requirement grants[] = {{9,0},{2,0},{3,0}};
-    hirsel_os_config config = {.root_limit=1048576,.parameters=grants,.parameters_len=3,
+    HirselCoreEntryRequirement grants[] = {{9,0},{2,0},{3,0}};
+    HirselCoreOsConfig config = {.root_limit=1048576,.parameters=grants,.parameters_len=3,
         .grant_mask=(1<<9)|(1<<2)|(1<<3),.workers=4};
     byte revision[32] = {5}, build[32] = {6};
     assert(!pthread_barrier_init(&start,NULL,4));

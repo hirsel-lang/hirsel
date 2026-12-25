@@ -583,9 +583,9 @@ static void joins(void) {
     assert(!getsockname(listeners[1], (void *)&loopback, &size));
     tcp_port = ntohs(loopback.sin_port);
     const HirselCoreNetRule rules[] = {
-        {.dir = 0, .lo = INADDR_LOOPBACK, .bits = 32, .first = tcp_port, .last = tcp_port},
-        {.dir = 4, .hi = 4, .patterns = (const uint8_t *)"peerpeer.sock", .patterns_len = 13},
-        {.dir = 5, .hi = 4, .patterns = (const uint8_t *)"peer.", .patterns_len = 5},
+        {.ip = {.kind = HIRSEL_CORE_NET_CONNECT, .lo = INADDR_LOOPBACK, .bits = 32, .first = tcp_port, .last = tcp_port}},
+        {.unix_rule = {.kind = HIRSEL_CORE_NET_UNIX, .label_len = 4, .text = (const uint8_t *)"peerpeer.sock", .text_len = 13}},
+        {.unix_rule = {.kind = HIRSEL_CORE_NET_UNIX_ROOT, .label_len = 4, .text = (const uint8_t *)"peer.", .text_len = 5}},
     };
     const HirselCoreEntryRequirement net = {.kind = 1};
     const HirselCoreOsConfig launch = {.root_limit = 8 << 20, .grant_mask = 1 << 1,

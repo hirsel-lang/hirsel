@@ -34,12 +34,15 @@ void hirsel_data_decode_component(void *call,void *out) { (void)call; (void)out;
 static Word pool;
 static const uint8_t member[32] = {4}, signature[32] = {5};
 static unsigned runs;
-static uint8_t root(void *ctx, Word *cfg, uint8_t *out) {
+static uint8_t root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     (void)out;
-    Word *handles = (Word *)cfg[3];
-    assert(ctx && cfg[4] == 2 && handles[0] == pool && handles[1] && handles[1] != pool);
+    const Word *handles = cfg->grants;
+    assert(ctx && cfg->grants_len == 2 && handles[0] == pool && handles[1] && handles[1] != pool);
     ++runs;
     return 0;
+}
+static Word resolve_pool(HirselCoreView v) {
+    return hirsel_pack_open_pool((Name){(const char *)v.data, v.len});
 }
 static Word load(Frame *f) {
     uint8_t key[32];
@@ -56,12 +59,13 @@ static Word load(Frame *f) {
 
 int main(void) {
     Name names[] = {{"a\0b",3},{"a",1}};
+    HirselCoreView views[] = {{(const uint8_t *)"a\0b",3},{(const uint8_t *)"a",1}};
     pool = hirsel_pack_open_pool(names[0]);
     Word other = hirsel_pack_open_pool(names[1]);
     assert(pool && other && pool != other && hirsel_pack_open_pool(names[0]) == pool);
-    const struct { Name *names; Word n; Word (*resolve)(Name); } loaders = {names,2,hirsel_pack_open_pool};
-    hirsel_requirement requirements[] = {{16,0},{16,1}};
-    hirsel_os_config os = {.root_limit=65536,.parameters=requirements,.parameters_len=2,.loaders=&loaders};
+    const HirselCoreLoaderGrants loaders = {views,2,resolve_pool};
+    HirselCoreEntryRequirement requirements[] = {{16,0},{16,1}};
+    HirselCoreOsConfig os = {.root_limit=65536,.parameters=requirements,.parameters_len=2,.loaders=&loaders};
     assert(!hirsel_core_os_run(&os,NULL,root) && runs == 1);
     uint8_t tape_pin[32] = {1};
     assert(!setenv("HIRSEL_RECORD","loader.htb",1));
