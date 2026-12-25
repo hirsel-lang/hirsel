@@ -1582,6 +1582,175 @@ fn check_fuzz_wire(
     }
 }
 
+// RFC 8878 section 5: an offset past the decoded output reads the dictionary while that output
+// is at most Window_Size bytes. Any other offset reaches at most Window_Size bytes back.
+fn reach_model(
+    dict: Bytes,
+    before: Bytes,
+    window: u64,
+    offset: u64,
+    n: u64,
+    tail: Bytes,
+) -> Option[Bytes] {
+    let size = list.len(before)
+    let reachable = if offset <= size {
+        offset <= window
+    } else {
+        size <= window && offset <= size + list.len(dict)
+    }
+    if !reachable {
+        return None()
+    }
+    let mut all: Bytes = list.with_capacity(list.len(dict) + size + n + list.len(tail))
+    list.append(mut all, dict)
+    list.append(mut all, before)
+    for _ in 0u64 .. n {
+        let b = all[list.len(all) - offset]
+        list.push(mut all, b)
+    }
+    list.append(mut all, tail)
+    let mut out: Bytes = list.new()
+    list.append(mut out, list.slice(all, list.len(dict), list.len(all)))
+    Some(take out)
+}
+
+// One frame: `prefix` in raw blocks, then a block of `lits`, one match and `tail`.
+fn reach_wire(
+    wd: u8,
+    window: u64,
+    prefix: Bytes,
+    lits: Bytes,
+    offset: u64,
+    ml_sym: u64,
+    tail: Bytes,
+) -> Bytes {
+    let mut wire: Bytes = list.new()
+    list.append(mut wire, b"\x28\xb5\x2f\xfd\x00")
+    list.push(mut wire, wd)
+    let mut at: u64 = 0
+    while at < list.len(prefix) {
+        let hi = smaller(list.len(prefix), at + window)
+        push_block(mut wire, 0, false, list.slice(prefix, at, hi))
+        at = hi
+    }
+    let value = offset + 3
+    let mut code: u64 = 0
+    while value >> (code + 1) != 0 {
+        code += 1
+    }
+    let mut bits: Bytes = list.new()
+    let (acc, nb) = push_bits(mut bits, 0, 0, value - (1u64 << code), code)
+    let (last, left) = push_bits(mut bits, acc, nb, 1, 1)
+    if left > 0 {
+        list.push(mut bits, int.truncate(last & 0xff))
+    }
+    let mut all_lits: Bytes = list.new()
+    list.append(mut all_lits, lits)
+    list.append(mut all_lits, tail)
+    let block = build_rle_compressed_block(all_lits, 1, list.len(lits), code, ml_sym, bits)
+    push_block(mut wire, 2, true, block)
+    take wire
+}
+
+@test
+fn window_reach_matches_rfc8878_model() {
+    let mut seed: u64 = 0x3c6ef372fe94f82b
+    let max_out: u64 = 8192
+    let dict = make_fuzz_input(0, 1500, mut seed)
+    let noise = make_fuzz_input(0, 4096, mut seed)
+    let one_shot = result.unwrap(dictionary(dict))
+    let windows: Inline[(u8, u64), 2] = [(0, 1024), (1, 1152)]
+    for (wd, window) in windows {
+        let mut framed = decoder(window, max_out, Some(result.unwrap(dictionary(dict))))
+        let mut stepped = decoder(4096, max_out, Some(result.unwrap(dictionary(dict))))
+        let mut out: Bytes = list.with_capacity(max_out + 16)
+        let mut chunk: Bytes = list.with_capacity(97)
+        let sizes: Inline[
+            u64,
+            7,
+        ] = [16, window - 1, window, window + 1, window + 40, 2 * window, 2 * window + 7]
+        for size in sizes {
+            let offsets: Inline[
+                u64,
+                10,
+            ] = [
+                1,
+                window - 1,
+                window,
+                window + 1,
+                size,
+                size + 1,
+                size + 20,
+                size + list.len(dict) - 1,
+                size + list.len(dict),
+                size + list.len(dict) + 1,
+            ]
+            let lit_lens: Inline[u64, 3] = [0, 1, 15]
+            let ml_syms: Inline[u64, 2] = [0, 31]
+            let tails: Inline[u64, 2] = [0, 40]
+            for offset in offsets {
+                for ll in lit_lens {
+                    for ml_sym in ml_syms {
+                        for tail_len in tails {
+                            let before = list.slice(noise, 0, size)
+                            let tail = list.slice(noise, 4000, 4000 + tail_len)
+                            let wire = reach_wire(
+                                wd,
+                                window,
+                                list.slice(noise, 0, size - ll),
+                                list.slice(noise, size - ll, size),
+                                offset,
+                                ml_sym,
+                                tail,
+                            )
+                            let want = reach_model(dict, before, window, offset, ml_sym + 3, tail)
+                            list.clear(mut out)
+                            list.append(mut out, b"keep")
+                            let whole = decode_with(one_shot, mut out, wire, max_out, window)
+                            match want {
+                                Some(expected) => {
+                                    result.unwrap(whole)
+                                    assert(list.slice(out, 4, list.len(out)) == expected)
+                                    list.truncate(mut out, 4)
+                                    result.unwrap(decode_frame(mut framed, mut out, wire))
+                                    assert(list.slice(out, 4, list.len(out)) == expected)
+                                    result
+                                        .unwrap(stream_decode_reuse(
+                                        mut stepped,
+                                        mut out,
+                                        mut chunk,
+                                        wire,
+                                        max_out,
+                                        53,
+                                    ))
+                                    assert(out == expected)
+                                },
+                                None() => {
+                                    expect_err(whole, Corrupt())
+                                    assert(out == b"keep")
+                                    expect_err(decode_frame(mut framed, mut out, wire), Corrupt())
+                                    assert(out == b"keep")
+                                    expect_zerr(
+                                        stream_decode_reuse(
+                                            mut stepped,
+                                            mut out,
+                                            mut chunk,
+                                            wire,
+                                            max_out,
+                                            53,
+                                        ),
+                                        Corrupt(),
+                                    )
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @test
 fn adversarial_rfc8878_wire_fuzz_oracle() {
     let mut seed: u64 = 0xbb67ae8584caa73b
@@ -1844,57 +2013,6 @@ fn adversarial_rfc8878_wire_fuzz_oracle() {
     let oo_blk = build_rle_compressed_block(empty_b, 150, 0, 0, 4, b"\x01")
     push_block(mut out_over, 2, true, oo_blk)
     expect_all_err(out_over, max_win, max_out, BlockOversize())
-
-    let raw_dict_b = make_fuzz_input(2, 256, mut seed)
-    let mut d_bits: Bytes = list.new()
-    list.push(mut d_bits, 0x4f)
-    list.push(mut d_bits, 0x04)
-    let d_blk = build_rle_compressed_block(empty_b, 1, 0, 10, 4, d_bits)
-    let mut d_ok_wire: Bytes = list.new()
-    list.append(mut d_ok_wire, b"\x28\xb5\x2f\xfd\x00\x00")
-    push_block_hdr(mut d_ok_wire, 1023, 1, false)
-    list.push(mut d_ok_wire, 0x41)
-    push_block(mut d_ok_wire, 2, true, d_blk)
-    let mut d_exp: Bytes = list.with_capacity(1030)
-    list.fill(mut d_exp, 1023, 0x41)
-    list.append(mut d_exp, list.slice(raw_dict_b, 179, 186))
-    let dict_ok1 = result.unwrap(dictionary(raw_dict_b))
-    let dict_ok2 = result.unwrap(dictionary(raw_dict_b))
-    let dict_ok3 = result.unwrap(dictionary(raw_dict_b))
-    let mut d_out: Bytes = list.new()
-    result.unwrap(decode_with(dict_ok1, mut d_out, d_ok_wire, 2048, 1024))
-    assert(d_out == d_exp)
-    let mut d_dec = decoder(1024, 2048, Some(dict_ok2))
-    list.clear(mut d_out)
-    result.unwrap(decode_frame(mut d_dec, mut d_out, d_ok_wire))
-    assert(d_out == d_exp)
-    let mut d_sdec = decoder(1024, 2048, Some(dict_ok3))
-    list.clear(mut d_out)
-    let d_step = result
-        .unwrap(decode_step(mut d_sdec, mut d_out, d_ok_wire, 0, list.len(d_ok_wire)))
-    assert(d_step.stop == Done && d_out == d_exp)
-
-    let mut d_bad_wire: Bytes = list.new()
-    list.append(mut d_bad_wire, b"\x28\xb5\x2f\xfd\x00\x00")
-    push_block_hdr(mut d_bad_wire, 1024, 1, false)
-    list.push(mut d_bad_wire, 0x41)
-    push_block(mut d_bad_wire, 2, true, d_blk)
-    let dict_bad1 = result.unwrap(dictionary(raw_dict_b))
-    let dict_bad2 = result.unwrap(dictionary(raw_dict_b))
-    let dict_bad3 = result.unwrap(dictionary(raw_dict_b))
-    list.clear(mut d_out)
-    list.append(mut d_out, b"keep")
-    expect_err(decode_with(dict_bad1, mut d_out, d_bad_wire, 2048, 1024), Corrupt())
-    assert(d_out == b"keep")
-    let mut d_bdec = decoder(1024, 2048, Some(dict_bad2))
-    expect_err(decode_frame(mut d_bdec, mut d_out, d_bad_wire), Corrupt())
-    assert(d_out == b"keep")
-    let mut d_bsdec = decoder(1024, 2048, Some(dict_bad3))
-    let mut d_chunk: Bytes = list.with_capacity(2048)
-    expect_zerr(
-        decode_step(mut d_bsdec, mut d_chunk, d_bad_wire, 0, list.len(d_bad_wire)),
-        Corrupt(),
-    )
 
     let lv3 = option.unwrap(checked_level(3))
     let mut valid_csum: Bytes = list.new()
