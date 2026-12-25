@@ -23,8 +23,8 @@ type Fse: send {
 
 type Huffman: send {
     log: u64,
-    // Indexed by the next 11 bits: the top byte is the symbol, the low byte its code length.
-    entries: Inline[u16, 2048]
+    // Indexed by the next 11 bits: little-endian (code length, symbol) byte pairs.
+    x1: Inline[u8, 4096]
 }
 
 type Tables: send {
@@ -68,7 +68,7 @@ fn empty_tables() -> Tables noalloc {
         literals: empty_fse(),
         offsets: empty_fse(),
         matches: empty_fse(),
-        huffman: Huffman(log: 0, entries: [0; 2048]),
+        huffman: Huffman(log: 0, x1: [0; 4096]),
         repeats: [1, 4, 8],
     )
 }
@@ -225,69 +225,90 @@ fn build_fse_seq(
     let size = 1u64 << accuracy
     let last = int.wrapping_sub(size, 1)
     let count = values.len
+    let mut symbols: Inline[u8, 512] = [0; 512]
     let mut next: Inline[u64, 64] = [0; 64]
     let mut total: u64 = 0
+    let mut high = size
     let mut symbol: u64 = 0
     while symbol < count {
         let v = values.values[symbol]
-        let states = if v == 0 {
-            1
+        if v == 0 {
+            if high == 0 {
+                return Error(Corrupt())
+            }
+            high = int.wrapping_sub(high, 1)
+            symbols[high & 511] = int.truncate(symbol)
+            next[symbol] = 1
+            total = int.saturating_add(total, 1)
         } else {
-            int.wrapping_sub(v, 1)
+            let states = int.wrapping_sub(v, 1)
+            next[symbol] = states
+            total = int.saturating_add(total, states)
         }
-        next[symbol] = states
-        total = int.saturating_add(total, states)
         symbol = int.wrapping_add(symbol, 1)
     }
     if total != size {
         return Error(Corrupt())
     }
-    let mut high = size
-    symbol = 0
-    while symbol < count {
-        if values.values[symbol] == 0 {
-            high = int.wrapping_sub(high, 1)
-            table.entries[high & 511] = symbol
-        }
-        symbol = int.wrapping_add(symbol, 1)
-    }
     let step = int.wrapping_add(int.wrapping_add(size >> 1, size >> 3), 3)
     let mut position: u64 = 0
     symbol = 0
-    while symbol < count {
-        let mut left = values.values[symbol]
-        while left > 1 {
-            table.entries[position & 511] = symbol
-            position = int.wrapping_add(position, step) & last
-            while position >= high {
+    if high == size {
+        while symbol < count {
+            let mut left = values.values[symbol]
+            let sym_u8: u8 = int.truncate(symbol)
+            while left > 1 {
+                symbols[position & 511] = sym_u8
                 position = int.wrapping_add(position, step) & last
+                left = int.wrapping_sub(left, 1)
             }
-            left = int.wrapping_sub(left, 1)
+            symbol = int.wrapping_add(symbol, 1)
         }
-        symbol = int.wrapping_add(symbol, 1)
-    }
-    let vals = if which == 0 {
-        LL_FSE_VAL
-    } else if which == 1 {
-        OF_FSE_VAL
     } else {
-        ML_FSE_VAL
+        while symbol < count {
+            let mut left = values.values[symbol]
+            let sym_u8: u8 = int.truncate(symbol)
+            while left > 1 {
+                symbols[position & 511] = sym_u8
+                position = int.wrapping_add(position, step) & last
+                while position >= high {
+                    position = int.wrapping_add(position, step) & last
+                }
+                left = int.wrapping_sub(left, 1)
+            }
+            symbol = int.wrapping_add(symbol, 1)
+        }
     }
-    let spare = int.wrapping_sub(63, accuracy)
-    let mut i: u64 = 0
-    while i < size {
-        let sym = table.entries[i & 511] & 63
-        let state = next[sym]
-        next[sym] = int.wrapping_add(state, 1)
-        let bits = int.wrapping_sub(int.widen(int.leading_zeros(state)), spare) & 63
-        let base = int.wrapping_sub(state << bits, size)
-        let top = int.wrapping_add(base, int.wrapping_sub(1u64 << bits, 1))
-        table.entries[i & 511] = vals[sym] | bits | (base << 46) | (top << 55)
-        i = int.wrapping_add(i, 1)
+    if which == 0 {
+        fill_fse_seq(view LL_FSE_VAL, view symbols, accuracy, mut next, mut table)
+    } else if which == 1 {
+        fill_fse_seq(view OF_FSE_VAL, view symbols, accuracy, mut next, mut table)
+    } else {
+        fill_fse_seq(view ML_FSE_VAL, view symbols, accuracy, mut next, mut table)
     }
     table.log = accuracy
     table.present = true
     Ok(())
+}
+
+fn fill_fse_seq(
+    vals: View[Inline[u64, 64]],
+    symbols: View[Inline[u8, 512]],
+    accuracy: u64,
+    mut next: Inline[u64, 64],
+    mut table: Fse,
+) noalloc {
+    let size = 1u64 << accuracy
+    let mut i: u64 = 0
+    while i < size {
+        let sym: u64 = int.widen(symbols[i & 511]) & 63
+        let state = next[sym]
+        next[sym] = int.wrapping_add(state, 1)
+        let bits = int.wrapping_sub(accuracy, int.widen(FSE_LOG2[state & 1023])) & 15
+        let base = int.wrapping_sub(state << bits, size)
+        table.entries[i & 511] = vals[sym] | FSE_BITS_TOP[bits] | (base << 46) | (base << 55)
+        i = int.wrapping_add(i, 1)
+    }
 }
 
 fn build_fse_weights(
@@ -299,7 +320,7 @@ fn build_fse_weights(
     let mask_pos = int.wrapping_sub(size, 1)
     let mut symbols: Inline[u8, 64] = [0; 64]
     let mut high = size
-    let mut next: Inline[u16, 256] = [0; 256]
+    let mut next: Inline[u8, 256] = [0; 256]
     let mut symbol: u64 = 0
     let mut total: u64 = 0
     let count = values.len
@@ -538,11 +559,21 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
         if w > 0 {
             let n = 1u64 << int.wrapping_add(spare, int.wrapping_sub(w, 1))
             let first = next[w]
-            let entry: u16 = int.truncate((i << 8) | int.wrapping_sub(acc1, w))
-            let mut j: u64 = 0
-            while j < n {
-                tree.entries[int.wrapping_add(first, j)] = entry
-                j = int.wrapping_add(j, 1)
+            let e64 = (i << 8) | int.wrapping_sub(acc1, w)
+            let mut pos = first << 1
+            let stop = int.wrapping_add(first, n) << 1
+            if n >= 4 {
+                let rep4 = int.wrapping_mul(e64, 0x0001000100010001u64)
+                while pos < stop {
+                    inline.set_word_le(mut tree.x1, pos, rep4)
+                    pos = int.wrapping_add(pos, 8)
+                }
+            } else {
+                let entry: u16 = int.truncate(e64)
+                while pos < stop {
+                    inline.set_word_le(mut tree.x1, pos, entry)
+                    pos = int.wrapping_add(pos, 2)
+                }
             }
             next[w] = int.wrapping_add(first, n)
         }
@@ -602,26 +633,29 @@ fn code_rounds(s: Codes) -> u64 noalloc {
     }
 }
 
-// Read five codes with one load; the caller owns 8 bytes at out[to..].
 fn five_codes(
     data: Bytes,
-    entries: View[Inline[u16, 2048]],
+    x1: View[Inline[u8, 4096]],
     at: u64,
     to: u64,
     mut out: Bytes,
 ) -> u64 noalloc {
     let end = int.wrapping_add(at, 7) >> 3
-    // The low bit is never decoded, so its final place counts the bits consumed.
     let mut c = (list.word_le(data, int.wrapping_sub(end, 8)) | 1) << (int.wrapping_sub(0, at) & 7)
-    let e0: u64 = int.widen(entries[c >> 53])
+    let u0: u16 = inline.word_le(x1, (c >> 53) << 1)
+    let e0: u64 = int.widen(u0)
     c = c << (e0 & 63)
-    let e1: u64 = int.widen(entries[c >> 53])
+    let u1: u16 = inline.word_le(x1, (c >> 53) << 1)
+    let e1: u64 = int.widen(u1)
     c = c << (e1 & 63)
-    let e2: u64 = int.widen(entries[c >> 53])
+    let u2: u16 = inline.word_le(x1, (c >> 53) << 1)
+    let e2: u64 = int.widen(u2)
     c = c << (e2 & 63)
-    let e3: u64 = int.widen(entries[c >> 53])
+    let u3: u16 = inline.word_le(x1, (c >> 53) << 1)
+    let e3: u64 = int.widen(u3)
     c = c << (e3 & 63)
-    let e4: u64 = int.widen(entries[c >> 53])
+    let u4: u16 = inline.word_le(x1, (c >> 53) << 1)
+    let e4: u64 = int.widen(u4)
     c = c << (e4 & 63)
     let w = (e0 >> 8)
         | (e1 & 0xff00)
@@ -632,7 +666,6 @@ fn five_codes(
     int.wrapping_sub(end << 3, int.widen(int.trailing_zeros(c)))
 }
 
-// Decode the rest of a stream into out[lo..hi]; it must end exactly at its start.
 fn finish_codes(
     data: Bytes,
     tree: View[Huffman],
@@ -646,11 +679,10 @@ fn finish_codes(
     let mut at = s.at
     let mut i = lo
     while i + 8 <= hi && at >= origin + 57 {
-        at = five_codes(data, view tree.entries, at, i, mut out)
+        at = five_codes(data, view tree.x1, at, i, mut out)
         i += 5
     }
     while i < hi {
-        // Bits before the start read as zeros, and a code that needs them is refused.
         let end = (at + 7) >> 3
         let mut c: u64 = 0
         let mut p = if end >= start + 8 {
@@ -665,7 +697,8 @@ fn finish_codes(
         c = c << (int.wrapping_sub(0, at) & 7)
         let mut n: u64 = 0
         while n < 5 && i < hi {
-            let entry: u64 = int.widen(tree.entries[c >> 53])
+            let u: u16 = inline.word_le(view tree.x1, (c >> 53) << 1)
+            let entry: u64 = int.widen(u)
             let bits = entry & 63
             if bits > at - origin {
                 return Error(Corrupt())
@@ -683,8 +716,147 @@ fn finish_codes(
     Ok(())
 }
 
-// Four streams fill out[..size] in quarters. Reading them in turn, five codes each,
-// lets their dependency chains overlap.
+fn huffman_four_x1_fast(
+    data: Bytes,
+    x1: View[Inline[u8, 4096]],
+    mut s: Inline[Codes, 4],
+    quarter: u64,
+    start_k: u64,
+    rounds_in: u64,
+    mut out: Bytes,
+) -> u64 noalloc {
+    if list.len(data) < 8 || list.len(out) < 8 {
+        return start_k
+    }
+    let q2 = quarter << 1
+    let q3 = int.wrapping_add(q2, quarter)
+    let mut a = s[0].at
+    let mut b = s[1].at
+    let mut c = s[2].at
+    let mut d = s[3].at
+    let mut k = start_k
+    let mut rounds = rounds_in
+    while rounds != 0 {
+        let ea = int.wrapping_add(a, 7) >> 3
+        let mut ca = (list.word_le(data, int.wrapping_sub(ea, 8)) | 1)
+            << (int.wrapping_sub(0, a) & 7)
+        a = ea << 3
+        let eb = int.wrapping_add(b, 7) >> 3
+        let mut cb = (list.word_le(data, int.wrapping_sub(eb, 8)) | 1)
+            << (int.wrapping_sub(0, b) & 7)
+        b = eb << 3
+        let ec = int.wrapping_add(c, 7) >> 3
+        let mut cc = (list.word_le(data, int.wrapping_sub(ec, 8)) | 1)
+            << (int.wrapping_sub(0, c) & 7)
+        c = ec << 3
+        let ed = int.wrapping_add(d, 7) >> 3
+        let mut cd = (list.word_le(data, int.wrapping_sub(ed, 8)) | 1)
+            << (int.wrapping_sub(0, d) & 7)
+        d = ed << 3
+
+        let u0a: u16 = inline.word_le(x1, (ca >> 53) << 1)
+        let e0a: u64 = int.widen(u0a)
+        ca = ca << (e0a & 63)
+        let u0b: u16 = inline.word_le(x1, (cb >> 53) << 1)
+        let e0b: u64 = int.widen(u0b)
+        cb = cb << (e0b & 63)
+        let u0c: u16 = inline.word_le(x1, (cc >> 53) << 1)
+        let e0c: u64 = int.widen(u0c)
+        cc = cc << (e0c & 63)
+        let u0d: u16 = inline.word_le(x1, (cd >> 53) << 1)
+        let e0d: u64 = int.widen(u0d)
+        cd = cd << (e0d & 63)
+        let mut wa = e0a >> 8
+        let mut wb = e0b >> 8
+        let mut wc = e0c >> 8
+        let mut wd = e0d >> 8
+
+        let u1a: u16 = inline.word_le(x1, (ca >> 53) << 1)
+        let e1a: u64 = int.widen(u1a)
+        ca = ca << (e1a & 63)
+        let u1b: u16 = inline.word_le(x1, (cb >> 53) << 1)
+        let e1b: u64 = int.widen(u1b)
+        cb = cb << (e1b & 63)
+        let u1c: u16 = inline.word_le(x1, (cc >> 53) << 1)
+        let e1c: u64 = int.widen(u1c)
+        cc = cc << (e1c & 63)
+        let u1d: u16 = inline.word_le(x1, (cd >> 53) << 1)
+        let e1d: u64 = int.widen(u1d)
+        cd = cd << (e1d & 63)
+        wa = wa | (e1a & 0xff00)
+        wb = wb | (e1b & 0xff00)
+        wc = wc | (e1c & 0xff00)
+        wd = wd | (e1d & 0xff00)
+
+        let u2a: u16 = inline.word_le(x1, (ca >> 53) << 1)
+        let e2a: u64 = int.widen(u2a)
+        ca = ca << (e2a & 63)
+        let u2b: u16 = inline.word_le(x1, (cb >> 53) << 1)
+        let e2b: u64 = int.widen(u2b)
+        cb = cb << (e2b & 63)
+        let u2c: u16 = inline.word_le(x1, (cc >> 53) << 1)
+        let e2c: u64 = int.widen(u2c)
+        cc = cc << (e2c & 63)
+        let u2d: u16 = inline.word_le(x1, (cd >> 53) << 1)
+        let e2d: u64 = int.widen(u2d)
+        cd = cd << (e2d & 63)
+        wa = wa | ((e2a & 0xff00) << 8)
+        wb = wb | ((e2b & 0xff00) << 8)
+        wc = wc | ((e2c & 0xff00) << 8)
+        wd = wd | ((e2d & 0xff00) << 8)
+
+        let u3a: u16 = inline.word_le(x1, (ca >> 53) << 1)
+        let e3a: u64 = int.widen(u3a)
+        ca = ca << (e3a & 63)
+        let u3b: u16 = inline.word_le(x1, (cb >> 53) << 1)
+        let e3b: u64 = int.widen(u3b)
+        cb = cb << (e3b & 63)
+        let u3c: u16 = inline.word_le(x1, (cc >> 53) << 1)
+        let e3c: u64 = int.widen(u3c)
+        cc = cc << (e3c & 63)
+        let u3d: u16 = inline.word_le(x1, (cd >> 53) << 1)
+        let e3d: u64 = int.widen(u3d)
+        cd = cd << (e3d & 63)
+        wa = wa | ((e3a & 0xff00) << 16)
+        wb = wb | ((e3b & 0xff00) << 16)
+        wc = wc | ((e3c & 0xff00) << 16)
+        wd = wd | ((e3d & 0xff00) << 16)
+
+        let u4a: u16 = inline.word_le(x1, (ca >> 53) << 1)
+        let e4a: u64 = int.widen(u4a)
+        ca = ca << (e4a & 63)
+        let u4b: u16 = inline.word_le(x1, (cb >> 53) << 1)
+        let e4b: u64 = int.widen(u4b)
+        cb = cb << (e4b & 63)
+        let u4c: u16 = inline.word_le(x1, (cc >> 53) << 1)
+        let e4c: u64 = int.widen(u4c)
+        cc = cc << (e4c & 63)
+        let u4d: u16 = inline.word_le(x1, (cd >> 53) << 1)
+        let e4d: u64 = int.widen(u4d)
+        cd = cd << (e4d & 63)
+        wa = wa | ((e4a & 0xff00) << 24)
+        wb = wb | ((e4b & 0xff00) << 24)
+        wc = wc | ((e4c & 0xff00) << 24)
+        wd = wd | ((e4d & 0xff00) << 24)
+
+        list.set_word_le(mut out, k, wa)
+        list.set_word_le(mut out, int.wrapping_add(k, quarter), wb)
+        list.set_word_le(mut out, int.wrapping_add(k, q2), wc)
+        list.set_word_le(mut out, int.wrapping_add(k, q3), wd)
+        a = int.wrapping_sub(a, int.widen(int.trailing_zeros(ca)))
+        b = int.wrapping_sub(b, int.widen(int.trailing_zeros(cb)))
+        c = int.wrapping_sub(c, int.widen(int.trailing_zeros(cc)))
+        d = int.wrapping_sub(d, int.widen(int.trailing_zeros(cd)))
+        k = int.wrapping_add(k, 5)
+        rounds = int.wrapping_sub(rounds, 1)
+    }
+    s[0].at = a
+    s[1].at = b
+    s[2].at = c
+    s[3].at = d
+    k
+}
+
 fn huffman_four(
     data: Bytes,
     tree: View[Huffman],
@@ -708,22 +880,7 @@ fn huffman_four(
         if rounds == 0 {
             break
         }
-        let mut a = s[0].at
-        let mut b = s[1].at
-        let mut c = s[2].at
-        let mut d = s[3].at
-        while rounds != 0 {
-            a = five_codes(data, view tree.entries, a, k, mut out)
-            b = five_codes(data, view tree.entries, b, int.wrapping_add(k, quarter), mut out)
-            c = five_codes(data, view tree.entries, c, int.wrapping_add(k, 2 * quarter), mut out)
-            d = five_codes(data, view tree.entries, d, int.wrapping_add(k, 3 * quarter), mut out)
-            k = int.wrapping_add(k, 5)
-            rounds = int.wrapping_sub(rounds, 1)
-        }
-        s[0].at = a
-        s[1].at = b
-        s[2].at = c
-        s[3].at = d
+        k = huffman_four_x1_fast(data, view tree.x1, mut s, quarter, k, rounds, mut out)
     }
     finish_codes(data, tree, s[0], k, quarter, mut out)?
     finish_codes(data, tree, s[1], quarter + k, 2 * quarter, mut out)?
@@ -786,9 +943,10 @@ fn read_literals_inner(
         let start_bytes = section(data, mut c, size)?
         return Ok((true, start_bytes, c.pos))
     }
+    let want = smaller(size + 16, list.capacity(out))
     let cur_len = list.len(out)
-    if cur_len < size {
-        assert(list.fill_within(mut out, size - cur_len, 0))
+    if cur_len < want {
+        assert(list.fill_within(mut out, want - cur_len, 0))
     }
     if kind == 1 {
         let byte: u8 = int.narrow(word(data, mut c, 1)?)
@@ -1029,33 +1187,49 @@ fn buffered_stripe(mut state: Xxh64) -> () noalloc {
     )
 }
 
-fn write_bytes_blocks(mut state: Xxh64, data: Bytes, start: u64, end: u64) -> u64 noalloc {
+fn write_bytes_blocks(
+    mut state: Xxh64,
+    data: Bytes,
+    start: u64,
+    end: u64,
+    p1: u64,
+    p2: u64,
+) -> u64 noalloc {
     if int.wrapping_sub(end, start) < 32 {
         return start
     }
+    let slice = list.slice(data, start, end)
+    let slen = list.len(slice)
     let mut v0 = state.lanes[0]
     let mut v1 = state.lanes[1]
     let mut v2 = state.lanes[2]
     let mut v3 = state.lanes[3]
-    let mut at = start
-    let limit = int.wrapping_sub(end, 32)
-    while at <= limit {
-        let a: u64 = list.word_le(data, at)
-        let b: u64 = list.word_le(data, int.wrapping_add(at, 8))
-        let c: u64 = list.word_le(data, int.wrapping_add(at, 16))
-        let d: u64 = list.word_le(data, int.wrapping_add(at, 24))
-        let x0 = int.wrapping_add(v0, int.wrapping_mul(a, PRIME2))
-        v0 = int.wrapping_mul(int.rotate_left(x0, 31), PRIME1)
-        let x1 = int.wrapping_add(v1, int.wrapping_mul(b, PRIME2))
-        v1 = int.wrapping_mul(int.rotate_left(x1, 31), PRIME1)
-        let x2 = int.wrapping_add(v2, int.wrapping_mul(c, PRIME2))
-        v2 = int.wrapping_mul(int.rotate_left(x2, 31), PRIME1)
-        let x3 = int.wrapping_add(v3, int.wrapping_mul(d, PRIME2))
-        v3 = int.wrapping_mul(int.rotate_left(x3, 31), PRIME1)
-        at = int.wrapping_add(at, 32)
+    let mut i: u64 = 0
+    while int.wrapping_add(i, 32) <= slen {
+        let a: u64 = list.word_le(slice, i)
+        v0 = int.wrapping_mul(
+            int.rotate_left(int.wrapping_add(v0, int.wrapping_mul(a, p2)), 31),
+            p1,
+        )
+        let b: u64 = list.word_le(slice, int.wrapping_add(i, 8))
+        v1 = int.wrapping_mul(
+            int.rotate_left(int.wrapping_add(v1, int.wrapping_mul(b, p2)), 31),
+            p1,
+        )
+        let c: u64 = list.word_le(slice, int.wrapping_add(i, 16))
+        v2 = int.wrapping_mul(
+            int.rotate_left(int.wrapping_add(v2, int.wrapping_mul(c, p2)), 31),
+            p1,
+        )
+        let d: u64 = list.word_le(slice, int.wrapping_add(i, 24))
+        v3 = int.wrapping_mul(
+            int.rotate_left(int.wrapping_add(v3, int.wrapping_mul(d, p2)), 31),
+            p1,
+        )
+        i = int.wrapping_add(i, 32)
     }
     state.lanes = [v0, v1, v2, v3]
-    at
+    int.wrapping_add(start, i)
 }
 
 pkg fn xxh_add(mut state: Xxh64, data: Bytes) -> () noalloc {
@@ -1079,7 +1253,7 @@ pkg fn xxh_add(mut state: Xxh64, data: Bytes) -> () noalloc {
         buffered_stripe(mut state)
         state.used = 0
     }
-    at = write_bytes_blocks(mut state, data, at, end)
+    at = write_bytes_blocks(mut state, data, at, end, PRIME1, PRIME2)
     while at < end {
         state.mem[state.used] = data[at]
         state.used += 1

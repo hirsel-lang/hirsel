@@ -1,3 +1,11 @@
+fn copy_tables(mut dst: Tables, src: View[Tables]) noalloc {
+    dst.literals = src.literals
+    dst.offsets = src.offsets
+    dst.matches = src.matches
+    dst.huffman = src.huffman
+    dst.repeats = src.repeats
+}
+
 fn id_width(descriptor: u64) -> u64 noalloc {
     let flag = descriptor & 3
     if flag == 3 {
@@ -190,7 +198,21 @@ fn copy_overlap_short(mut out: Bytes, src: u64, dst: u64, distance: u64, left: u
 }
 
 fn copy_match_in_out(mut out: Bytes, src: u64, dst: u64, distance: u64, left: u64) noalloc {
-    if dst + left + 8 <= list.len(out) {
+    let out_len = list.len(out)
+    if distance >= 16 && int.wrapping_add(int.wrapping_add(dst, left), 16) <= out_len {
+        if left > 64 && distance >= left {
+            list.copy_within(mut out, src, dst, left)
+            return
+        }
+        let mut i: u64 = 0
+        while i < left {
+            let v: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, i))
+            list.set_lanes(mut out, int.wrapping_add(dst, i), v)
+            i = int.wrapping_add(i, 16)
+        }
+        return
+    }
+    if int.wrapping_add(int.wrapping_add(dst, left), 8) <= out_len {
         if distance >= 8 {
             if left <= 8 {
                 let w: u64 = list.word_le(out, src)
@@ -202,10 +224,6 @@ fn copy_match_in_out(mut out: Bytes, src: u64, dst: u64, distance: u64, left: u6
                 list.set_word_le(mut out, dst, w0)
                 let w1: u64 = list.word_le(out, int.wrapping_add(src, 8))
                 list.set_word_le(mut out, int.wrapping_add(dst, 8), w1)
-                return
-            }
-            if left > 128 && distance >= left {
-                list.copy_within(mut out, src, dst, left)
                 return
             }
             let mut i: u64 = 0
@@ -296,18 +314,12 @@ type Reading {
     m: u64
 }
 
-// Sequences read but not yet copied. An offset of 1, 2 or 3 names a repeat.
-type Batch {
-    // 17 bits each: the literal length from bit 6, the match length less 3 from bit 23.
-    lengths: Inline[u64, 64],
-    offsets: Inline[u64, 64]
-}
-
 type Room {
     origin: u64,
     window: u64,
     lits: u64,
-    out: u64
+    out: u64,
+    floor: u64
 }
 
 type Copying {
@@ -315,39 +327,51 @@ type Copying {
     dst: u64
 }
 
-// Read up to `count` sequences, and the states after each, while whole words hold their
-// bits. One that runs past the stream's start is the last, with its position below it.
-fn read_sequences(
+const ZERO16: FrozenBytes = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+type FastOut {
+    ll: u64,
+    ml: u64,
+    distance: u64,
+    pending: bool
+}
+
+fn decode_sequences_fast(
     data: Bytes,
-    literals: View[Inline[u64, 512]],
-    offsets: View[Inline[u64, 512]],
-    matches: View[Inline[u64, 512]],
-    floor: u64,
+    mut tables: Tables,
+    lits: Bytes,
+    mut out: Bytes,
+    room: Room,
     count: u64,
     mut st: Reading,
-    mut batch: Batch,
+    mut cp: Copying,
+    mut brk: FastOut,
 ) -> u64 noalloc {
+    if list.len(data) < 8 || list.len(lits) < 16 || list.len(out) < 16 {
+        return 0
+    }
     let mut at = st.bits >> 3
     let mut rem = st.bits & 7
     let mut l = st.l
     let mut o = st.o
     let mut m = st.m
-    let mut w: u64 = 0
-    let mut n: u64 = 0
-    while n < count {
+    let mut used = cp.used
+    let mut dst = cp.dst
+    let mut r0 = tables.repeats[0]
+    let mut r1 = tables.repeats[1]
+    let mut r2 = tables.repeats[2]
+    let mut left = count
+    while left != 0 {
         let top = int.wrapping_add(at, rem >> 3)
-        if top < floor {
+        if top < room.floor {
             break
         }
-        if rem < 31 {
-            at = int.wrapping_sub(top, 7)
-            rem = 56 | (rem & 7)
-            w = list.word_le(data, at)
-        }
+        at = int.wrapping_sub(top, 7)
+        rem = 56 | (rem & 7)
+        let mut w: u64 = list.word_le(data, at)
         rem = int.wrapping_sub(rem, o >> 6) & 63
         let span = (o >> 12) & 0xffffffff
         let offset = int.wrapping_add(span, (w >> rem) & int.wrapping_sub(span, 1))
-        batch.offsets[n & 63] = offset
         let mut lens = l | m
         if (lens >> 40) & 31 != 0 {
             if rem < 32 {
@@ -361,135 +385,195 @@ fn read_sequences(
             let literal_extra = (w >> rem) & int.wrapping_sub(1u64 << ((l >> 40) & 31), 1)
             lens = int.wrapping_add(lens, (match_extra << 23) | (literal_extra << 6))
         }
-        batch.lengths[n & 63] = lens
         if rem < 26 {
             at = int.wrapping_sub(int.wrapping_add(at, rem >> 3), 7)
             rem = 56 | (rem & 7)
             w = list.word_le(data, at)
         }
         rem = int.wrapping_sub(rem, l) & 63
-        l = literals[((w >> rem) | (l >> 46)) & (l >> 55)]
+        l = tables.literals.entries[((w >> rem) | (l >> 46)) & (l >> 55)]
         rem = int.wrapping_sub(rem, m) & 63
-        m = matches[((w >> rem) | (m >> 46)) & (m >> 55)]
+        m = tables.matches.entries[((w >> rem) | (m >> 46)) & (m >> 55)]
         rem = int.wrapping_sub(rem, o) & 63
-        o = offsets[((w >> rem) | (o >> 46)) & (o >> 55)]
-        n = int.wrapping_add(n, 1)
-    }
-    st.bits = int.wrapping_add(at << 3, rem)
-    st.l = l
-    st.o = o
-    st.m = m
-    n
-}
-
-// Copy sequences from `first` until one is close, or near a buffer's end. Returns its
-// index, with its offset replaced by its distance.
-fn copy_sequences(
-    lits: Bytes,
-    mut out: Bytes,
-    room: Room,
-    mut repeats: Inline[u64, 3],
-    mut batch: Batch,
-    first: u64,
-    count: u64,
-    mut st: Copying,
-) -> u64 noalloc {
-    let mut i = first
-    let mut used = st.used
-    let mut dst = st.dst
-    while i < count {
-        let lens = batch.lengths[i & 63]
+        o = tables.offsets.entries[((w >> rem) | (o >> 46)) & (o >> 55)]
         let literal_length = (lens >> 6) & 0x1ffff
-        let offset = batch.offsets[i & 63]
-        let newest = repeats[0]
+        let match_length = int.wrapping_add((lens >> 23) & 0x1ffff, 3)
         let distance = if offset > 3 {
             let d = int.wrapping_sub(offset, 3)
-            repeats[2] = repeats[1]
-            repeats[1] = newest
-            repeats[0] = d
+            r2 = r1
+            r1 = r0
+            r0 = d
             d
         } else if offset == 1 {
-            if literal_length == 0 {
-                let d = repeats[1]
-                repeats[1] = newest
-                repeats[0] = d
-                d
+            let z = literal_length == 0
+            let d = if z {
+                r1
             } else {
-                newest
+                r0
             }
+            let nr1 = if z {
+                r0
+            } else {
+                r1
+            }
+            r0 = d
+            r1 = nr1
+            d
         } else {
-            let mut which = offset
-            if literal_length != 0 {
-                which = int.wrapping_sub(offset, 1)
+            let which = if literal_length != 0 {
+                int.wrapping_sub(offset, 1)
+            } else {
+                offset
             }
-            let second = repeats[1]
-            let mut d = second
-            if which != 1 {
-                d = int.wrapping_sub(newest, 1)
-                if which == 2 {
-                    d = repeats[2]
-                }
-                repeats[2] = second
+            let d2 = if which == 2 {
+                r2
+            } else {
+                int.wrapping_sub(r0, 1)
             }
-            repeats[1] = newest
-            repeats[0] = d
+            let d = if which == 1 {
+                r1
+            } else {
+                d2
+            }
+            r2 = if which == 1 {
+                r2
+            } else {
+                r1
+            }
+            r1 = r0
+            r0 = d
             d
         }
-        let match_length = int.wrapping_add((lens >> 23) & 0x1ffff, 3)
         let match_at = int.wrapping_add(dst, literal_length)
         let next = int.wrapping_add(match_at, match_length)
-        if next <= room.out {
+        if next <= room.out && distance <= int.wrapping_sub(match_at, room.origin) {
             if int.wrapping_sub(distance, 16) <= room.window {
-                if distance <= int.wrapping_sub(match_at, room.origin) {
-                    if literal_length > 0 {
-                        let after = int.wrapping_add(used, literal_length)
-                        if after > room.lits {
-                            batch.offsets[i & 63] = distance
-                            break
-                        }
-                        let v: Simd[u8, 16] = list.lanes(lits, used)
-                        list.set_lanes(mut out, dst, v)
-                        if literal_length > 16 {
-                            copy_literals_on(mut out, dst, lits, used, literal_length)
-                        }
-                        used = after
+                if literal_length <= 64 && match_length <= 64 {
+                    let after = int.wrapping_add(used, literal_length)
+                    if after > room.lits {
+                        brk.ll = literal_length
+                        brk.ml = match_length
+                        brk.distance = distance
+                        brk.pending = true
+                        break
                     }
+                    let v: Simd[u8, 16] = list.lanes(lits, used)
+                    list.set_lanes(mut out, dst, v)
+                    if literal_length > 16 {
+                        let v1: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, 16))
+                        list.set_lanes(mut out, int.wrapping_add(dst, 16), v1)
+                        if literal_length > 32 {
+                            let v2: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, 32))
+                            list.set_lanes(mut out, int.wrapping_add(dst, 32), v2)
+                            if literal_length > 48 {
+                                let v3: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, 48))
+                                list.set_lanes(mut out, int.wrapping_add(dst, 48), v3)
+                            }
+                        }
+                    }
+                    used = after
                     dst = next
                     let src = int.wrapping_sub(match_at, distance)
                     let a: Simd[u8, 16] = list.lanes(out, src)
                     list.set_lanes(mut out, match_at, a)
                     if match_length > 16 {
-                        copy_match_on(mut out, src, match_at, match_length)
+                        let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 16))
+                        list.set_lanes(mut out, int.wrapping_add(match_at, 16), b)
+                        if match_length > 32 {
+                            let c0: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 32))
+                            list.set_lanes(mut out, int.wrapping_add(match_at, 32), c0)
+                            if match_length > 48 {
+                                let c1: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 48))
+                                list.set_lanes(mut out, int.wrapping_add(match_at, 48), c1)
+                            }
+                        }
                     }
-                    i = int.wrapping_add(i, 1)
+                    left = int.wrapping_sub(left, 1)
+                    continue
+                }
+            } else if distance >= 8 && distance < 16 {
+                if literal_length <= 32 && match_length <= 16 {
+                    let after = int.wrapping_add(used, literal_length)
+                    if after > room.lits {
+                        brk.ll = literal_length
+                        brk.ml = match_length
+                        brk.distance = distance
+                        brk.pending = true
+                        break
+                    }
+                    let v: Simd[u8, 16] = list.lanes(lits, used)
+                    list.set_lanes(mut out, dst, v)
+                    if literal_length > 16 {
+                        let v1: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, 16))
+                        list.set_lanes(mut out, int.wrapping_add(dst, 16), v1)
+                    }
+                    used = after
+                    dst = next
+                    let src = int.wrapping_sub(match_at, distance)
+                    let w0: u64 = list.word_le(out, src)
+                    list.set_word_le(mut out, match_at, w0)
+                    if match_length > 8 {
+                        let w1: u64 = list.word_le(out, int.wrapping_add(src, 8))
+                        list.set_word_le(mut out, int.wrapping_add(match_at, 8), w1)
+                    }
+                    left = int.wrapping_sub(left, 1)
                     continue
                 }
             }
         }
-        batch.offsets[i & 63] = distance
+        brk.ll = literal_length
+        brk.ml = match_length
+        brk.distance = distance
+        brk.pending = true
         break
     }
-    st.used = used
-    st.dst = dst
-    i
+    st.bits = int.wrapping_add(at << 3, rem)
+    st.l = l
+    st.o = o
+    st.m = m
+    tables.repeats[0] = r0
+    tables.repeats[1] = r1
+    tables.repeats[2] = r2
+    cp.used = used
+    cp.dst = dst
+    int.wrapping_sub(count, left)
 }
 
-// The rest of `n` bytes from 16 or more back, whose first 16 are there.
-fn copy_match_on(mut out: Bytes, src: u64, dst: u64, n: u64) noalloc {
-    let mut at: u64 = 16
-    while at < n {
-        let v: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, at))
-        list.set_lanes(mut out, int.wrapping_add(dst, at), v)
-        at = int.wrapping_add(at, 16)
-    }
-}
-
-fn copy_literals_on(mut out: Bytes, dst: u64, lits: Bytes, used: u64, n: u64) noalloc {
-    let mut at: u64 = 16
-    while at < n {
-        let v: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, at))
-        list.set_lanes(mut out, int.wrapping_add(dst, at), v)
-        at = int.wrapping_add(at, 16)
+fn resolve_offset(mut repeats: Inline[u64, 3], offset: u64, literal_length: u64) -> u64 noalloc {
+    let newest = repeats[0]
+    if offset > 3 {
+        let d = int.wrapping_sub(offset, 3)
+        repeats[2] = repeats[1]
+        repeats[1] = newest
+        repeats[0] = d
+        d
+    } else if offset == 1 {
+        if literal_length == 0 {
+            let d = repeats[1]
+            repeats[1] = newest
+            repeats[0] = d
+            d
+        } else {
+            newest
+        }
+    } else {
+        let which = if literal_length != 0 {
+            int.wrapping_sub(offset, 1)
+        } else {
+            offset
+        }
+        let second = repeats[1]
+        let mut d = second
+        if which != 1 {
+            d = int.wrapping_sub(newest, 1)
+            if which == 2 {
+                d = repeats[2]
+            }
+            repeats[2] = second
+        }
+        repeats[1] = newest
+        repeats[0] = d
+        d
     }
 }
 
@@ -545,103 +629,109 @@ fn decode_sequences_into(
             o: tables.offsets.entries[off_state & 511],
             m: tables.matches.entries[ml & 511],
         )
-        let limits = Room(
-            origin: contig_origin,
-            window: int.wrapping_sub(window, 16),
-            lits: if list.len(lits) < 16 {
-                0
-            } else {
-                smaller(lit_len, list.len(lits) - 16)
-            },
-            out: if out_len < 32 || window < 16 {
-                0
-            } else {
-                smaller(end_dst, out_len - 32)
-            },
-        )
-        // A sequence spends at most 89 bits, so from byte 19 no load starts below byte 0.
+        let fast_lits = if list.len(lits) >= 16 {
+            lits
+        } else {
+            bytebuf.as_bytes(ZERO16)
+        }
+        let fast_lit_room = if list.len(lits) >= 16 {
+            smaller(lit_len, list.len(lits) - 16)
+        } else {
+            0
+        }
+        let fast_out_room = if out_len < 32 || window < 16 || (list.len(lits) < 16 && lit_len > 0) {
+            0
+        } else {
+            smaller(end_dst, out_len - 16)
+        }
         let floor = if start < 19 {
             19
         } else {
             start
         }
-        let mut batch = Batch(lengths: [0; 64], offsets: [0; 64])
+        let limits = Room(
+            origin: contig_origin,
+            window: int.wrapping_sub(window, 16),
+            lits: fast_lit_room,
+            out: fast_out_room,
+            floor: floor,
+        )
         let mut todo = count
         while todo > 0 {
-            let mut n = read_sequences(
-                data,
-                tables.literals.entries,
-                tables.offsets.entries,
-                tables.matches.entries,
-                floor,
-                smaller(todo - 1, 64),
-                mut st,
-                mut batch,
-            )
-            if st.bits < start * 8 {
-                return Error(Corrupt())
-            }
-            if n < 64 {
-                b = reverse_at(stream, st.bits - start * 8)
-                sequence_bits(stream, mut b, tables, todo - n == 1, mut st, mut batch, n)?
-                st.bits = start * 8 + b.left
-                n += 1
-            }
-            todo -= n
-            let mut i: u64 = 0
-            while i < n {
-                i = copy_sequences(
-                    lits,
+            let mut literal_length: u64 = 0
+            let mut match_length: u64 = 0
+            let mut distance: u64 = 0
+            if todo > 1 {
+                let mut brk = FastOut(ll: 0, ml: 0, distance: 0, pending: false)
+                let done = decode_sequences_fast(
+                    data,
+                    mut tables,
+                    fast_lits,
                     mut out,
                     limits,
-                    mut tables.repeats,
-                    mut batch,
-                    i,
-                    n,
+                    todo - 1,
+                    mut st,
                     mut at,
+                    mut brk,
                 )
-                if i < n {
-                    let literal_length = (batch.lengths[i] >> 6) & 0x1ffff
-                    let match_length = ((batch.lengths[i] >> 23) & 0x1ffff) + 3
-                    let distance = batch.offsets[i]
-                    i += 1
-                    if distance == 0 || literal_length > lit_len - at.used {
-                        return Error(Corrupt())
-                    }
-                    if at.dst + literal_length + match_length > end_dst {
-                        let produced = at.dst - out_base
-                        f.size = start_frame_size + produced
-                        check_room(f, produced, literal_length + match_length, room)?
-                    }
-                    copy_lits_into(mut out, at.dst, lits, at.used, literal_length)
-                    at.used += literal_length
-                    at.dst += literal_length
-                    if distance <= at.dst - contig_origin && distance <= window {
-                        copy_match_in_out(
-                            mut out,
-                            at.dst - distance,
-                            at.dst,
-                            distance,
-                            match_length,
-                        )
-                    } else {
-                        emit_match_external(
-                            mut out,
-                            at.dst,
-                            out_base,
-                            contig_origin,
-                            has_history,
-                            history,
-                            dict,
-                            start_frame_size,
-                            window,
-                            distance,
-                            match_length,
-                        )?
-                    }
-                    at.dst += match_length
+                if st.bits < start * 8 {
+                    return Error(Corrupt())
                 }
+                todo -= done
+                if brk.pending {
+                    literal_length = brk.ll
+                    match_length = brk.ml
+                    distance = brk.distance
+                } else {
+                    b = reverse_at(stream, st.bits - start * 8)
+                    let (
+                        ll_s,
+                        ml_s,
+                        off_s,
+                    ) = sequence_bits_one(stream, mut b, tables, todo == 1, mut st)?
+                    st.bits = start * 8 + b.left
+                    literal_length = ll_s
+                    match_length = ml_s
+                    distance = resolve_offset(mut tables.repeats, off_s, ll_s)
+                }
+            } else {
+                b = reverse_at(stream, st.bits - start * 8)
+                let (ll_s, ml_s, off_s) = sequence_bits_one(stream, mut b, tables, true, mut st)?
+                st.bits = start * 8 + b.left
+                literal_length = ll_s
+                match_length = ml_s
+                distance = resolve_offset(mut tables.repeats, off_s, ll_s)
             }
+            todo -= 1
+            if distance == 0 || literal_length > lit_len - at.used {
+                return Error(Corrupt())
+            }
+            if at.dst + literal_length + match_length > end_dst {
+                let produced = at.dst - out_base
+                f.size = start_frame_size + produced
+                check_room(f, produced, literal_length + match_length, room)?
+            }
+            copy_lits_into(mut out, at.dst, lits, at.used, literal_length)
+            at.used += literal_length
+            at.dst += literal_length
+            if distance <= at.dst - contig_origin && distance <= window {
+                copy_match_in_out(mut out, at.dst - distance, at.dst, distance, match_length)
+            } else {
+                emit_match_external(
+                    mut out,
+                    at.dst,
+                    out_base,
+                    contig_origin,
+                    has_history,
+                    history,
+                    dict,
+                    start_frame_size,
+                    window,
+                    distance,
+                    match_length,
+                )?
+            }
+            at.dst += match_length
         }
         if st.bits != start * 8 {
             return Error(Corrupt())
@@ -675,23 +765,21 @@ fn reverse_at(data: Bytes, left: u64) -> Reverse noalloc {
     Reverse(left: left, pos: at, buffer: buffer, valid: part)
 }
 
-fn sequence_bits(
+fn sequence_bits_one(
     stream: Bytes,
     mut b: Reverse,
     tables: View[Tables],
     last: bool,
     mut st: Reading,
-    mut batch: Batch,
-    n: u64,
-) -> Result[(), ZstdError] noalloc {
+) -> Result[(u64, u64, u64), ZstdError] noalloc {
     let l = st.l
     let o = st.o
     let m = st.m
     let code = (o >> 6) & 31
-    batch.offsets[n] = (1u64 << code) + backward(stream, mut b, code)?
+    let offset = (1u64 << code) + backward(stream, mut b, code)?
     let match_extra = backward(stream, mut b, (m >> 40) & 31)?
     let literal_extra = backward(stream, mut b, (l >> 40) & 31)?
-    batch.lengths[n] = int.wrapping_add(l | m, (match_extra << 23) | (literal_extra << 6))
+    let lens = int.wrapping_add(l | m, (match_extra << 23) | (literal_extra << 6))
     if !last {
         let ll = ((l >> 46) & 511) | backward(stream, mut b, l & 63)?
         let ml = ((m >> 46) & 511) | backward(stream, mut b, m & 63)?
@@ -700,7 +788,7 @@ fn sequence_bits(
         st.o = tables.offsets.entries[off_state & 511]
         st.m = tables.matches.entries[ml & 511]
     }
-    Ok(())
+    Ok(((lens >> 6) & 0x1ffff, ((lens >> 23) & 0x1ffff) + 3, offset))
 }
 
 // Parse and decode a compressed block's literals for one-shot decode, growing
@@ -749,9 +837,9 @@ fn read_literals_one_shot(
             return Error(ContentSize())
         }
     }
-    if kind != 0 && list.capacity(scratch_lits) < size {
+    if kind != 0 && list.capacity(scratch_lits) < size + 16 {
         list.clear(mut scratch_lits)
-        list.reserve(mut scratch_lits, size)
+        list.reserve(mut scratch_lits, size + 16)
     }
     c.pos = saved_pos
     read_literals_inner(data, mut c, mut tables, block_limit, output_room, mut scratch_lits, false)
@@ -977,7 +1065,7 @@ fn decode_frame_direct(
             if id != 0 && saved.id != id {
                 return Error(Corrupt())
             }
-            d.state.scratch.tables[0] = saved.tables
+            copy_tables(mut d.state.scratch.tables[0], view saved.tables)
             saved.content
         },
         None() => {
@@ -1075,8 +1163,14 @@ fn decode_frame_direct(
             check_room(frame, 0, size, room)?
             if size != 0 {
                 if kind == 0 {
-                    assert(list.fill_within(mut out, size, 0))
-                    list.copy_from_slice(mut out, out_base, payload)
+                    let _ = bytebuf.within(
+                        mut out,
+                        size,
+                        scoped fn(mut t) -> Result[(), ()] noalloc {
+                            assert(bytebuf.append(t, payload))
+                            Ok(())
+                        },
+                    )
                 } else {
                     assert(list.fill_within(mut out, size, payload[0]))
                 }
