@@ -275,6 +275,10 @@ fn walk_fields(
         Bind(..) if kind == patterns.P_TAG => return Ok(()),
         _ => return Error(Expression(site)),
     }
+    let tuple_parts = match map.get(w.tuple_subjects, value) {
+        Some(parts) => Some(ir.dup(parts)),
+        None => None,
+    }
     for k in check.low(fields) .. check.high(fields) {
         let part = m.pat_fields[k].pattern
         let at: u64 = int.widen(part.index)
@@ -302,57 +306,62 @@ fn walk_fields(
         if empty_type(ty) && c.pat_kind[at] != patterns.P_BIND {
             continue
         }
-        let Some(parent) = declared(c, ids, c.pat_ty[index]) else {
-            return Error(Layout(c.pat_ty[index]))
-        }
-        let whole = payload_place(mut w, value, parent.row)
-        let from = known_payload(w, value, whole)
-        // A mut binding without take lends the stored payload in place. When the matched
-        // value is an owned temporary, transfer or share its drop guard so a later `take`
-        // out of the mut binding clears cleanup instead of double-dropping the payload.
-        if !selecting && !empty_type(ty) && lent_payload(m, c, part) {
-            let local = c.pat_target[at]
-            let address = field_place(c, ids, mut w, from, arm, c.pat_field[k], ty)?
-            if w.normal
-                && split_owner
-                && types.owns(m, c.tys, c.field_ty, ty, 0)
-                && !view_part(m, c, c.pat_ty[index], arm, c.pat_field[k]) {
-                let Some(layout) = declared(c, ids, ty) else {
-                    return Error(Layout(ty))
+        let v = if let Some(parts) = view tuple_parts {
+            parts[int.widen(c.pat_field[k])]
+        } else {
+            let Some(parent) = declared(c, ids, c.pat_ty[index]) else {
+                return Error(Layout(c.pat_ty[index]))
+            }
+            let whole = payload_place(mut w, value, parent.row)
+            let from = known_payload(w, value, whole)
+            // A mut binding without take lends the stored payload in place. When the matched
+            // value is an owned temporary, transfer or share its drop guard so a later `take`
+            // out of the mut binding clears cleanup instead of double-dropping the payload.
+            if !selecting && !empty_type(ty) && lent_payload(m, c, part) {
+                let local = c.pat_target[at]
+                let address = field_place(c, ids, mut w, from, arm, c.pat_field[k], ty)?
+                if w.normal
+                    && split_owner
+                    && types.owns(m, c.tys, c.field_ty, ty, 0)
+                    && !view_part(m, c, c.pat_ty[index], arm, c.pat_field[k]) {
+                    let Some(layout) = declared(c, ids, ty) else {
+                        return Error(Layout(ty))
+                    }
+                    let home = declared_slot(mut w, layout.row, layout.size)
+                    transfer(mut w, home, address)
+                    let whole = address_of(mut w, home, layout.row)
+                    let held = own_part(mut w, part, local, whole, home, layout.row)?
+                    let Some(slot) = row_for(w.origins, held) else {
+                        return Error(Expression(site))
+                    }
+                    bind(mut w, local, ir.dup(slot))
+                    continue
                 }
-                let home = declared_slot(mut w, layout.row, layout.size)
-                transfer(mut w, home, address)
-                let whole = address_of(mut w, home, layout.row)
-                let held = own_part(mut w, part, local, whole, home, layout.row)?
-                let Some(slot) = row_for(w.origins, held) else {
-                    return Error(Expression(site))
+                let single_payload = list.len(
+                    types.payload(m, c.tys, c.field_ty, c.pat_ty[index], arm),
+                ) == 1
+                if w.normal
+                    && !split_owner
+                    && single_payload
+                    && types.owns(m, c.tys, c.field_ty, ty, 0)
+                    && pattern_takes_owner(m, c, ids, part) {
+                    if let Some(flag) = row_for(w.move_guards, value) {
+                        bind_row(mut w.move_flags, local, flag)
+                    }
                 }
-                bind(mut w, local, ir.dup(slot))
+                bind(mut w, local, address)
                 continue
             }
-            let single_payload = list.len(types.payload(m, c.tys, c.field_ty, c.pat_ty[index], arm))
-                == 1
-            if w.normal
-                && !split_owner
-                && single_payload
-                && types.owns(m, c.tys, c.field_ty, ty, 0)
-                && pattern_takes_owner(m, c, ids, part) {
-                if let Some(flag) = row_for(w.move_guards, value) {
-                    bind_row(mut w.move_flags, local, flag)
+            if empty_type(ty) {
+                // A bound payload has a place even when its ABI value is empty.
+                let Some(layout) = inline_layout(c, ids, ty) else {
+                    return Error(Layout(ty))
                 }
+                let address = field_place(c, ids, mut w, from, arm, c.pat_field[k], ty)?
+                address_of(mut w, address, layout.row)
+            } else {
+                part_value(m, c, ids, mut w, c.pat_ty[index], from, arm, c.pat_field[k], ty)?
             }
-            bind(mut w, local, address)
-            continue
-        }
-        let v = if empty_type(ty) {
-            // A bound payload has a place even when its ABI value is empty.
-            let Some(layout) = inline_layout(c, ids, ty) else {
-                return Error(Layout(ty))
-            }
-            let address = field_place(c, ids, mut w, from, arm, c.pat_field[k], ty)?
-            address_of(mut w, address, layout.row)
-        } else {
-            part_value(m, c, ids, mut w, c.pat_ty[index], from, arm, c.pat_field[k], ty)?
         }
         // A single owned payload in this arm can share its enclosing
         // temporary's move guard when bound with `take`.
@@ -375,7 +384,7 @@ fn walk_fields(
             let Some(layout) = declared(c, ids, ty) else {
                 return Error(Layout(ty))
             }
-            let whole = snapshot(mut w, layout, v)
+            let whole = move_snapshot(mut w, layout, v)
             let Some(home) = row_for(w.origins, whole) else {
                 return Error(Expression(site))
             }
@@ -733,6 +742,26 @@ fn test_pattern(
         start(mut w, yes, 0)
         return Ok(())
     }
+    if let Some(raw_parts) = map.get(w.tuple_subjects, value) {
+        let parts = ir.dup(raw_parts)
+        let source.syntax.TuplePattern(items: fs, ..) = source.syntax.pattern_of(m, p) else {
+            return Error(Expression(site))
+        }
+        for k in check.low(fs) .. check.high(fs) {
+            let part = m.pat_fields[k].pattern
+            let at: u64 = int.widen(part.index)
+            if c.pat_kind[at] == patterns.P_WILD || c.pat_kind[at] == patterns.P_BIND {
+                continue
+            }
+            let ty = c.pat_ty[at]
+            if empty_type(ty) {
+                continue
+            }
+            let v = parts[int.widen(c.pat_field[k])]
+            test_pattern(m, c, ids, mut w, part, v, fail, site)?
+        }
+        return Ok(())
+    }
     let Some(parent) = declared(c, ids, c.pat_ty[index]) else {
         return Error(Layout(c.pat_ty[index]))
     }
@@ -863,6 +892,56 @@ fn without_error(c: check.Checked, mut w: Writer, p: source.syntax.PatId, owners
     }
 }
 
+fn tuple_arm_ok(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    let at: u64 = int.widen(p.index)
+    let kind = c.pat_kind[at]
+    if kind == patterns.P_WILD {
+        return true
+    }
+    if kind == patterns.P_ALT {
+        let source.syntax.Alt(items: items) = source.syntax.pattern_of(m, p) else {
+            return false
+        }
+        for k in check.low(items) .. check.high(items) {
+            if !tuple_arm_ok(m, c, m.pat_fields[k].pattern) {
+                return false
+            }
+        }
+        return true
+    }
+    if kind != patterns.P_RECORD {
+        return false
+    }
+    let source.syntax.TuplePattern(items: fs, ..) = source.syntax.pattern_of(m, p) else {
+        return false
+    }
+    for k in check.low(fs) .. check.high(fs) {
+        let part = m.pat_fields[k].pattern
+        let pat_at: u64 = int.widen(part.index)
+        let ty = c.pat_ty[pat_at]
+        if empty_type(ty) && c.pat_kind[pat_at] == patterns.P_BIND {
+            return false
+        }
+        if !empty_type(ty) && lent_payload(m, c, part) {
+            return false
+        }
+    }
+    true
+}
+
+fn tuple_arms_ok(
+    m: source.syntax.Module,
+    c: check.Checked,
+    arms: source.syntax.Range,
+) -> bool {
+    for k in check.low(arms) .. check.high(arms) {
+        if !tuple_arm_ok(m, c, m.arms[k].pattern) {
+            return false
+        }
+    }
+    true
+}
+
 fn match_value(
     m: source.syntax.Module,
     c: check.Checked,
@@ -960,16 +1039,37 @@ fn match_value(
         return Error(Layout(t))
     }
     let outside = list.len(w.owned_text)
-    let mut ptr = if through {
-        holder_payload(m, c, ids, mut w, subject)?
-    } else {
-        expression(m, c, ids, mut w, subject)?
+    let mut ptr = 0u32
+    let mut owned = false
+    let mut virtual_tuple = false
+    if w.normal
+        && !through
+        && keyword == "match"
+        && !owned_subject(m, c, ids, w, subject)
+        && !owns_error(m, c, ids, w, subject)
+        && tuple_arms_ok(m, c, arms) {
+        if let source.syntax.Tuple(items: args, ..) = source.syntax.expr(m, subject) {
+            let mut parts: List[u32] = ir.empty_list()
+            for k in check.low(args) .. check.high(args) {
+                ir.push(mut parts, expression(m, c, ids, mut w, m.args[k].value)?)
+            }
+            ptr = 2147483648u32 + ir.narrow(map.len(w.tuple_subjects))
+            ir.map_insert(mut w.tuple_subjects, ptr, take parts)
+            virtual_tuple = true
+        }
     }
-    share_guard(c, mut w, subject, ptr)
-    let owned = w.normal && !through && owned_subject(m, c, ids, w, subject)
+    if !virtual_tuple {
+        ptr = if through {
+            holder_payload(m, c, ids, mut w, subject)?
+        } else {
+            expression(m, c, ids, mut w, subject)?
+        }
+        share_guard(c, mut w, subject, ptr)
+        owned = w.normal && !through && owned_subject(m, c, ids, w, subject)
+    }
     open_own(m, c, ids, mut w, x, outside)?
     let held_at = list.len(w.owned_text)
-    if !through {
+    if !through && !virtual_tuple {
         ptr = hold_subject(m, c, ids, mut w, x, subject, ptr, owned)?
     }
     let owners = ir.dup(list.slice(w.owned_text, held_at, list.len(w.owned_text)))
