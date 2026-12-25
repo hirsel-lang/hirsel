@@ -155,13 +155,52 @@ pub fn new_batch_plan() -> BatchPlan noalloc {
     BatchPlan(padded_payload: 0, rows: 0, foreign: list.new(), foreign_count: 0)
 }
 
+// The local origin is never stored, so a zero slot terminates a probe.
+fn foreign_slot(table: Bytes, origin: Bytes) -> u64 noalloc {
+    let mask = list.len(table) / 32 - 1
+    let mut slot = std.check.xxh3(origin, 0, 32) & mask
+    loop {
+        let at = slot * 32
+        if zero(table, at, at + 32)
+            || list.compare_bytes(list.slice(table, at, at + 32), origin) == Equal {
+            return at
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
 fn has_foreign(plan: BatchPlan, origin: Bytes) -> bool noalloc {
+    if plan.foreign_count > 4 {
+        let at = foreign_slot(plan.foreign, origin)
+        return !zero(plan.foreign, at, at + 32)
+    }
     for i in 0u64 .. plan.foreign_count {
         if list.compare_bytes(list.slice(plan.foreign, i * 32, i * 32 + 32), origin) == Equal {
             return true
         }
     }
     false
+}
+
+fn add_foreign(mut plan: BatchPlan, origin: Bytes) {
+    if plan.foreign_count < 4 {
+        list.append(mut plan.foreign, origin)
+        return
+    }
+    if plan.foreign_count * 64 >= list.len(plan.foreign) {
+        let mut table: Bytes = []
+        list.fill(mut table, plan.foreign_count * 128, 0)
+        for i in 0u64 .. list.len(plan.foreign) / 32 {
+            let item = list.slice(plan.foreign, i * 32, i * 32 + 32)
+            if !zero(item, 0, 32) {
+                let at = foreign_slot(table, item)
+                list.copy_from_slice(mut table, at, item)
+            }
+        }
+        plan.foreign = take table
+    }
+    let at = foreign_slot(plan.foreign, origin)
+    list.copy_from_slice(mut plan.foreign, at, origin)
 }
 
 pub fn try_add_batch_entry(
@@ -211,7 +250,7 @@ pub fn try_add_batch_entry(
     plan.padded_payload = next_pay
     plan.rows = next_rows
     if is_new_foreign {
-        list.append(mut plan.foreign, origin)
+        add_foreign(mut plan, origin)
         plan.foreign_count = next_foreign
     }
     true
@@ -244,14 +283,8 @@ pub fn signed_auth_span(meta: SignedIndexMeta) -> (u64, u64) noalloc {
     (meta.auth_at, meta.auth_end)
 }
 
-fn canonical_signed_head() -> Bytes {
-    let mut h: Bytes = list.new()
-    list.fill(mut h, HEAD, 0)
-    list.copy_from_slice(mut h, 0, b"HIRSELPK")
-    h[8] = 2
-    h[16] = 5
-    take h
-}
+const SIGNED_HEAD: String =
+    "HIRSELPK\x02\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00"
 
 fn matches_inline32(a: Inline[u8, 32], b: Bytes, at: u64) -> bool noalloc {
     for i in 0u64 .. 32 {
@@ -329,11 +362,11 @@ pub fn inspect_signed_index(
     max_origins: u64,
 ) -> Result[SignedIndexMeta, HeaderRefusal] {
     let idx_len = list.len(index)
-    if idx_len > total_len {
+    if idx_len < TAIL || idx_len > total_len {
         return Error(Integrity)
     }
     let base = total_len - idx_len
-    if !valid_index_range(base, total_len) {
+    if base < HEAD {
         return Error(Integrity)
     }
     let tail_at = idx_len - TAIL
@@ -345,7 +378,7 @@ pub fn inspect_signed_index(
     if rows_at != base {
         return Error(Integrity)
     }
-    let head = canonical_signed_head()
+    let head = string.as_bytes(SIGNED_HEAD)
     let mut chk = std.check.start()
     std.check.add(mut chk, head, 0, HEAD)
     std.check.add(mut chk, index, 0, tail_at + 56)
@@ -364,13 +397,23 @@ pub fn inspect_signed_index(
         || !zero(index, tail_at + 20, tail_at + 24) {
         return Error(Integrity)
     }
-    let fano_at = rows * ROW
-    let orig_at = fano_at + (4u64 << bits)
-    let hashes_at = orig_at + origins * 32
-    let index_end = hashes_at + rows * 32
-    if index_end > tail_at {
+    if rows > tail_at / ROW {
         return Error(Integrity)
     }
+    let fano_at = rows * ROW
+    let fanout = 4u64 << bits
+    if fanout > tail_at - fano_at {
+        return Error(Integrity)
+    }
+    let orig_at = fano_at + fanout
+    if origins > (tail_at - orig_at) / 32 {
+        return Error(Integrity)
+    }
+    let hashes_at = orig_at + origins * 32
+    if rows > (tail_at - hashes_at) / 32 {
+        return Error(Integrity)
+    }
+    let index_end = hashes_at + rows * 32
     let mut sha = std.sha256.start()
     std.sha256.add(mut sha, head, 0, HEAD)
     std.sha256.add(mut sha, index, 0, index_end)
@@ -505,31 +548,56 @@ pub fn verify_signed_row_bytes(
 
 // A detached Depot range is untrusted until both the index and the exact
 // record bytes have been authenticated. Never use a peer's choice of key.
-pub type Record { index: Bytes, total: u64, payload: Bytes }
+pub type Record {
+    index: Bytes,
+    total: u64,
+    payload: Bytes
+}
 
 pub fn verify_record(record: Record, name: Bytes, signer: Bytes) -> bool {
-    if list.len(name) != 32 || list.len(signer) != 32 || list.len(record.index) > 33554432 { return false }
+    if list.len(name) != 32 || list.len(signer) != 32 || list.len(record.index) > 33554432 {
+        return false
+    }
     let index = view record.index
-    let Ok(meta) = inspect_signed_index(index, record.total, 65536, 65536) else { return false }
+    let Ok(meta) = inspect_signed_index(index, record.total, 65536, 65536) else {
+        return false
+    }
+    let mut found: Option[u64] = None
     for i in 0u64 .. meta.rows {
         let row = i * ROW
+        let key = list.slice(index, row + 8, row + 40)
         if index[row] == 5 {
             let hash = meta.hashes_at + i * 32
-            if list.slice(index, row + 8, row + 40) != list.slice(index, hash, hash + 32) { return false }
-        } else if index[row] != 1 { return false }
+            if key != list.slice(index, hash, hash + 32) {
+                return false
+            }
+        } else if index[row] != 1 {
+            return false
+        } else if u16_le(index, row + 2) == 0 && key == name {
+            found = Some(i)
+        }
     }
-    let mut local: Bytes = []
-    list.fill(mut local, 32, 0)
-    let Some(row) = find_signed_row(index, meta, 1, name, local) else { return false }
-    if !verify_signed_row_bytes(index, meta, row, record.payload) { return false }
+    let Some(row) = found else {
+        return false
+    }
+    if !verify_signed_row_bytes(index, meta, row, record.payload) {
+        return false
+    }
     let auth = list.slice(index, meta.auth_at, meta.auth_end)
     // This consumer expects exactly one configured signing key.
-    let Some(entries) = repro.parse_authenticators(auth, 1) else { return false }
+    let Some(entries) = repro.parse_authenticators(auth, 1) else {
+        return false
+    }
     let entry = entries[0]
-    if entry.algorithm != repro.AUTH_ED25519 || !matches_inline32(entry.key_id, signer, 0)
-        || entry.end - entry.start != 64 { return false }
+    if entry.algorithm != repro.AUTH_ED25519
+        || !matches_inline32(entry.key_id, signer, 0)
+        || entry.end - entry.start != 64 {
+        return false
+    }
     let message = repro.signed_message(meta.root)
-    let mut raw: Bytes = []
-    for i in 0u64 .. repro.SIGNED_MESSAGE_BYTES { list.push(mut raw, message[i]) }
-    ed25519.verify(signer, raw, list.slice(auth, entry.start, entry.end))
+    ed25519.verify(
+        signer,
+        bytebuf.view_inline(message, 0, repro.SIGNED_MESSAGE_BYTES),
+        list.slice(auth, entry.start, entry.end),
+    )
 }

@@ -11,6 +11,23 @@ fn depot_authenticates_identity_and_every_stored_byte(r: Random) -> Result[(), S
         key,
         r,
     )?
+    let total = list.len(data)
+    let mut record = depot.pack_index.Record(
+        index: clone(list.slice(data, 32, total)),
+        total,
+        payload: b"artifact",
+    )
+    assert(depot.pack_index.verify_record(record, name, public))
+    assert(!depot.pack_index.verify_record(record, other, public))
+    assert(!depot.pack_index.verify_record(record, name, other))
+    record.payload[0] ^= 1
+    assert(!depot.pack_index.verify_record(record, name, public))
+    record.payload[0] ^= 1
+    for at in [0u64, 8u64, 64u64, 100u64, 148u64, list.len(record.index) - 73] {
+        record.index[at] ^= 1
+        assert(!depot.pack_index.verify_record(record, name, public))
+        record.index[at] ^= 1
+    }
     assert(packs.record(data, public, name) == Some(b"artifact"))
     assert(packs.record(data, other, name) == None)
     assert(packs.record(data, public, other) == None)
@@ -881,4 +898,83 @@ fn remote_worker_unpacks_more_files_than_its_open_file_limit(
     let _ = task.join(take disk)
     drop(take hand)
     Ok(())
+}
+
+@test
+fn catalog_reuse_requires_verified_bytes_and_matching_conditions(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let mut seed: Bytes = []
+    list.fill(mut seed, 32, 17)
+    let public = cli.ed25519_core.ed25519_public_key(seed)
+    let sign = scoped fn(message: Bytes) -> Bytes {
+        cli.ed25519_core.ed25519_sign(seed, public, message)
+    }
+    let scope = std.sha256.hex(b"scope")
+    let path = result.unwrap(client.catalog_path(public, scope))
+    let create: List[(String, String)] = [("if-none-match", "*")]
+    let get = request("GET", path, [], [])
+    let Error(404) = store.handle(d, public, 4096, get) else {
+        fail("missing catalog")
+    }
+    let mut rows: List[cli.depot_pack.Listed] = []
+    let mut tag = ""
+    for payload in [b"first", b"second"] {
+        let pack = cli.depot_pack.seal_pack(
+            [cli.depot_pack.Entry(name: cli.depot_pack.digest(payload), payload: clone(payload))],
+            public,
+            sign,
+        )
+        let digest = std.sha256.hex(pack)
+        list.push(
+            mut rows,
+            cli.depot_pack.Listed(
+                digest: cli.depot_pack.digest(pack),
+                size: list.len(pack),
+                index: option.unwrap(cli.depot_pack.index_start(pack)),
+            ),
+        )
+        let catalog = cli.depot_pack.seal_catalog(rows, public, sign)
+        let condition = if tag == "" {
+            clone(create)
+        } else {
+            [("if-match", clone(tag))]
+        }
+        let update = request("PUT", path, clone(catalog), condition)
+        let Error(409) = store.handle(d, public, 4096, update) else {
+            fail("missing new pack")
+        }
+        let wrong = request("PUT", "/m/p/\(scope)", clone(pack), create)
+        let Error(400) = store.handle(d, public, 4096, wrong) else {
+            fail("wrong digest")
+        }
+        let put = request("PUT", "/m/p/\(digest)", clone(pack), create)
+        assert(result.unwrap(store.handle(d, public, 4096, put)).status == 201)
+        let saved = result.unwrap(store.handle(d, public, 4096, update))
+        tag = "\"\(std.sha256.hex(catalog))\""
+        assert(saved.status == 201 && saved.headers[0].1 == tag)
+        let read = result.unwrap(store.handle(d, public, 4096, get))
+        assert(read.status == 200 && read.body == catalog)
+        let again = request("PUT", path, clone(catalog), create)
+        let Error(412) = store.handle(d, public, 4096, again) else {
+            fail("duplicate create")
+        }
+        let unchanged = request("GET", path, [], [("if-none-match", clone(tag))])
+        assert(result.unwrap(store.handle(d, public, 4096, unchanged)).status == 304)
+        result.unwrap(std.file.remove(d, "p-\(digest)"))
+    }
+    let valid = cli.depot_pack.seal_catalog(rows, public, sign)
+    let mut damaged = clone(valid)
+    damaged[list.len(valid) - 73] ^= 1
+    result.unwrap(std.file.replace(d, "c-\(packs.builder_id(public))-\(scope)", damaged))
+    let condition: List[(String, String)] = [("if-match", "\"\(std.sha256.hex(damaged))\"")]
+    let identical = request("PUT", path, take damaged, condition)
+    let Error(422) = store.handle(d, public, 4096, identical) else {
+        fail("trusted an unsigned replacement")
+    }
+    let repair = request("PUT", path, take valid, condition)
+    let Error(409) = store.handle(d, public, 4096, repair) else {
+        fail("reused an invalid catalog")
+    }
+    result.unwrap(std.dir.remove_all(root, name))
 }

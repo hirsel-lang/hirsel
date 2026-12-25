@@ -112,18 +112,17 @@ pub fn handle(
     limit: u64,
     req: wire.Request,
 ) -> Result[wire.Reply, u16] waits {
-    let body = shared.new(clone(req.body))
-    backed(
+    dispatch(
         signer,
         limit,
         req,
-        body,
+        req.body,
         scoped fn(
             name: String,
             op: Operation,
         ) -> Result[Option[(Shared[Bytes], String)], u16] waits {
             if let Commit(_, _) = op {
-                std.file.replace(d, name, body) ?=> |_| 500u16
+                std.file.replace(d, name, req.body) ?=> |_| 500u16
                 return Ok(None)
             }
             let Some(take data) = read(d, name, limit)? else {
@@ -133,6 +132,15 @@ pub fn handle(
         },
         scoped fn(data: Shared[Bytes]) -> Result[packs.Proof, u16] waits {
             Ok(packs.prove(packs.Claim(body: shared.share(data), signer: clone(signer))))
+        },
+        scoped fn() -> Result[packs.Proof, u16] waits {
+            Ok(packs.Proof(
+                digest: std.sha256.hex(req.body),
+                index: match packs.verify(req.body, signer, false) {
+                    Some(info) => Some(info.index),
+                    None => None,
+                },
+            ))
         },
     )
 }
@@ -148,6 +156,28 @@ pkg fn backed(
     body: Shared[Bytes],
     access: scoped fn(String, Operation) -> Result[Option[(Shared[Bytes], String)], u16] waits,
     prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
+) -> Result[wire.Reply, u16] waits {
+    dispatch(
+        signer,
+        limit,
+        req,
+        body,
+        access,
+        prove,
+        scoped fn() -> Result[packs.Proof, u16] waits {
+            prove(body)
+        },
+    )
+}
+
+fn dispatch(
+    signer: Bytes,
+    limit: u64,
+    req: wire.Request,
+    body: Bytes,
+    access: scoped fn(String, Operation) -> Result[Option[(Shared[Bytes], String)], u16] waits,
+    prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
+    incoming: scoped fn() -> Result[packs.Proof, u16] waits,
 ) -> Result[wire.Reply, u16] waits {
     if list.len(body) > limit {
         return Error(413)
@@ -168,26 +198,35 @@ pkg fn backed(
     }
     let catalog = option.is_none(expected)
     let mut version: Option[String] = None
-    let mut held: List[packs.Listing] = []
+    let mut previous: Option[Shared[Bytes]] = None
     if let Some((take data, take etag)) = access(name, Fetch(clone(expected)))? {
         version = Some(take etag)
         if !catalog && req.method != "GET" {
             return Error(412)
         }
-        let tag = match expected {
-            Some(hash) => "\"\(hash)\"",
-            None => "\"\(std.sha256.hex(data))\"",
-        }
         if req.method == "GET" {
+            let tag = match expected {
+                Some(hash) => "\"\(hash)\"",
+                None => "\"\(std.sha256.hex(data))\"",
+            }
             return get(req, data, tag)
         }
-        if map.get(req.fields, "if-match") != Some(view tag) {
+        let Some(tag) = map.get(req.fields, "if-match") else {
             return Error(412)
         }
-        if let Some(take known) = packs.verify(data, signer, true) {
-            let packs.Verified(listings: take listings, ..) = take known
-            held = take listings
+        let digest = std.sha256.hex(data)
+        if tag != "\"\(digest)\"" {
+            return Error(412)
         }
+        // Identical bytes need one authentication for both versions. A backing
+        // version alone cannot authenticate a different catalog.
+        if list.slice(data, 0, list.len(data)) == body {
+            if option.is_none(packs.verify(body, signer, true)) {
+                return Error(422)
+            }
+            return commit(name, version, digest, access)
+        }
+        previous = Some(take data)
     } else {
         if req.method == "GET" {
             return Error(404)
@@ -203,8 +242,12 @@ pkg fn backed(
         // The catalog this one replaces was admitted with its packs checked, and the write
         // below is conditional on it. Only packs it does not list need reading.
         let mut admitted: Map[String, (u64, u64)] = map.new()
-        for listing in held {
-            map.insert(mut admitted, clone(listing.digest), (listing.size, listing.index))
+        if let Some(data) = view previous {
+            if let Some(known) = packs.verify(data, signer, true) {
+                for listing in known.listings {
+                    map.insert(mut admitted, clone(listing.digest), (listing.size, listing.index))
+                }
+            }
         }
         for listing in info.listings {
             if let Some((size, index)) = map.get(admitted, listing.digest) {
@@ -227,7 +270,7 @@ pkg fn backed(
         }
         std.sha256.hex(body)
     } else {
-        let proof = prove(body)?
+        let proof = incoming()?
         if name != "\(prefix)p-\(proof.digest)" {
             return Error(400)
         }
@@ -236,7 +279,16 @@ pkg fn backed(
         }
         clone(proof.digest)
     }
-    let _ = access(name, Commit(version, clone(digest)))?
+    commit(name, version, digest, access)
+}
+
+fn commit(
+    name: String,
+    version: Option[String],
+    digest: String,
+    access: scoped fn(String, Operation) -> Result[Option[(Shared[Bytes], String)], u16] waits,
+) -> Result[wire.Reply, u16] waits {
+    let _ = access(name, Commit(clone(version), clone(digest)))?
     let mut answer = wire.reply(201)
     list.push(mut answer.headers, ("ETag", "\"\(digest)\""))
     Ok(take answer)

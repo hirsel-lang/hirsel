@@ -4,6 +4,7 @@ const RAM_LIMIT: u64 = 4294967296
 
 type Entry {
     seal: String,
+    digest: Option[String],
     size: u64,
     body: Option[Shared[Bytes]],
     frequency: u8,
@@ -44,7 +45,7 @@ pub opaque type View: send {
     disk: u64,
 }
 
-/// One step of the cache's owner. None of them reads, writes or hashes a body.
+/// A cache-owner step. Requests supply the digest with the seal to keep hashing off the owner.
 pub type Op: send =
     Find(key: String, expected: Option[String], limit: u64)
     | Loaded(key: String, seal: String, body: Shared[Bytes])
@@ -213,6 +214,7 @@ fn admit(
     ghost: bool,
     key: String,
     seal: String,
+    take digest: Option[String],
     size: u64,
     take body: Option[Shared[Bytes]],
 ) {
@@ -225,7 +227,7 @@ fn admit(
     map.insert(
         mut t.entries,
         clone(key),
-        Entry(size, seal: clone(seal), body: take body, frequency: 0),
+        Entry(size, seal: clone(seal), digest: take digest, body: take body, frequency: 0),
     )
     t.used += size
 }
@@ -295,7 +297,7 @@ pub fn open(
             continue
         }
         let ghost = room(mut index, key, stat.size, Some(dir)) ?=> |_| "cannot trim cache directory"
-        admit(mut index, ghost, key, seal, stat.size, None)
+        admit(mut index, ghost, key, seal, None, stat.size, None)
     }
     Ok((
         Cache(
@@ -331,13 +333,24 @@ fn touch(mut t: Tier, key: String) {
 }
 
 // The copy is charged to the owner. A shared body would stay charged to the connections' limit.
-fn remember(mut ram: Tier, key: String, seal: String, body: Shared[Bytes]) waits {
+fn remember(mut ram: Tier, key: String, proof: String, body: Shared[Bytes]) waits {
     let size = list.len(body)
-    if size <= ram.budget && !map.contains(ram.entries, key) {
-        let ghost = result.unwrap(room(mut ram, key, size, None))
-        let kept: Bytes = clone(list.slice(body, 0, size))
-        admit(mut ram, ghost, key, seal, size, Some(shared.new(take kept)))
+    if size > ram.budget || map.contains(ram.entries, key) {
+        return
     }
+    let digest = if let Some((_, raw)) = string.split_once(proof, ":") {
+        clone(raw)
+    } else {
+        // Direct Fill/Loaded callers can supply just a disk seal.
+        let raw = std.sha256.hex(body)
+        if checksum(key, raw) != proof {
+            return
+        }
+        take raw
+    }
+    let ghost = result.unwrap(room(mut ram, key, size, None))
+    let kept: Bytes = clone(list.slice(body, 0, size))
+    admit(mut ram, ghost, key, "", Some(take digest), size, Some(shared.new(take kept)))
 }
 
 // Returns the written temporary file. An error means one may remain.
@@ -381,7 +394,7 @@ pkg fn fill(
     }
     let _ = ask(Fill(
         key: clone(key),
-        seal: checksum(key, digest),
+        seal: "\(checksum(key,digest)):\(digest)",
         body: shared.share(body),
         file: take file,
     ))?
@@ -392,7 +405,7 @@ fn keep(mut c: Cache, key: String, seal: String, size: u64, file: String) waits 
     if c.writable && size <= c.disk.budget && !map.contains(c.disk.entries, key) {
         if let Ok(ghost) = room(mut c.disk, key, size, Some(c.dir)) {
             if result.is_ok(host.rename(c.dir, file, "\(key).\(seal)")) {
-                admit(mut c.disk, ghost, key, seal, size, None)
+                admit(mut c.disk, ghost, key, seal, None, size, None)
                 return
             }
         }
@@ -450,7 +463,11 @@ pub fn apply(mut c: Cache, take op: Op) -> Found waits {
         Fill(key, seal, body, file) => {
             remember(mut c.ram, key, seal, body)
             if let Some(name) = file {
-                keep(mut c, key, seal, list.len(body), name)
+                if let Some((disk_seal, _)) = string.split_once(seal, ":") {
+                    keep(mut c, key, disk_seal, list.len(body), name)
+                } else {
+                    keep(mut c, key, seal, list.len(body), name)
+                }
             }
         },
         Unwritable => {
@@ -483,10 +500,7 @@ fn resident(
 ) -> Option[(u64, Option[Shared[Bytes]])] {
     let entry = map.get(t.entries, key)?
     // The body was hashed when it entered RAM. Only the requested digest needs comparing.
-    let wanted = match expected {
-        None => true,
-        Some(digest) => checksum(key, digest) == entry.seal,
-    }
+    let wanted = option.is_none(expected) || entry.digest == expected
     if let Some(body) = view entry.body {
         if entry.size <= limit && wanted {
             return Some((entry.size, Some(shared.share(body))))
@@ -515,7 +529,11 @@ pkg fn lookup(
         let body = shared.new(take data)
         let digest = prove(body)?.digest
         if (expected == None || expected == Some(clone(digest))) && checksum(key, digest) == seal {
-            let _ = ask(Loaded(key: clone(key), seal: clone(seal), body: shared.share(body)))?
+            let _ = ask(Loaded(
+                key: clone(key),
+                seal: "\(seal):\(digest)",
+                body: shared.share(body),
+            ))?
             return Ok(Some(take body))
         }
     }
