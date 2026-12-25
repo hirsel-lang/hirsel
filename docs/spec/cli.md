@@ -2249,13 +2249,43 @@ already recorded. Paths in the workspace count relative to it, so two checkouts 
 same digest. `--approve` with any other digest is refused with `approval_mismatch`. It allows this
 invocation and records nothing.
 
+In non-interactive CI, `--approve` takes one exact `sha256:...` digest per `(program, target,
+canonical authority rows)`, where the rows include every `Foreign` archive hash and system library
+for that target. There is no `@file`, digest set, wildcard or auto-trust from the checkout: the
+trusted CI matrix selects one reviewed digest per app, target and authority variant from a
+protected workflow definition or operator-controlled CI variable outside `hirsel.hdata` and
+dependency locks. Obtain digests for human review from `--json`
+`result.review.{program,target,digest,rows}` on each actual target; never approve by echoing that
+same run's output. An absent or mismatched pin fails closed (`approval_required` or
+`approval_mismatch`) and surfaces the review. Omit `--approve` when no approval is needed. Reuse a
+digest across commands only when they produce identical reviews. Source-only edits and relocated
+checkouts keep the same digest; any change to the exact canonical rows — even narrowing — changes
+the digest and requires review, unlike remembered interactive ceilings.
+
+```yaml
+strategy:
+  matrix:
+    include:
+      - os: ubuntu-latest
+        target: x86_64-unknown-linux-gnu
+        approve: sha256:<reviewed-linux-x86_64-digest>
+      - os: macos-15
+        target: aarch64-apple-darwin
+        approve: sha256:<reviewed-macos-arm64-digest>
+steps:
+  - run: hirsel run tool --locked --approve "${{ matrix.approve }}"
+```
+
 `run` and `build` of a package's directory, outside an App, ask by the same rules, with these
 differences:
 
-- The workspace is the package's own directory, and the program goes by `NAME@MAJOR` of its package.
+- The workspace is the nearest enclosing workspace root (stopping at `--workspace-root` when given),
+  or the package's own directory for a standalone package, and the program goes by `NAME@MAJOR` of
+  its package.
 - Relative directories, `Exec` policies and key files of a program that `run` starts are the ones in
-  the caller's working directory, and the review shows the absolute path of a directory. So
-  `Dir(".")` asks when the command is given from outside the workspace.
+  the caller's working directory; paths inside the workspace count relative to it, and those outside
+  show their real path. So `Dir(".")` counts as `.` from the workspace root and asks when the
+  command is given from outside the workspace.
 - The rows hold the values that `--set` and `--rebind-dir` give.
 - A grant that `--grant` approves is not asked about, except that `run` of a program with
   `HostExec` still asks and lists every `Secret` supplied via `--grant` in the review. Where

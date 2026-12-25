@@ -3538,3 +3538,209 @@ fn dev_removes_the_helpers_of_a_program_it_never_started(root: Dir, x: Exec) wai
     cli.same("staged", "\(cli.exists(s, "rt/hirsel/stages/lock"))", "true")
     cli.same("directories left", shell(s, STAGES).out, "")
 }
+
+/// oracle: docs/spec/cli.md, "Approving what an App asks for": a workspace member's workspace is
+/// its enclosing workspace root, so `--approve` digests survive checkout relocation and source-only
+/// edits, while swapping target, Foreign archive hash, program name, outside path, or any authority
+/// row (including narrowing) fails closed.
+/// bug: `hirsel run` resolves `reach.workspace` to the member directory instead of the workspace
+/// root (leaking checkout paths into `--approve`), or accepts a mismatched target, archive hash,
+/// program name, outside directory, or narrowed authority row.
+@test
+fn a_workspace_member_approval_survives_relocation_and_fails_closed_on_protected_changes(
+    root: Dir,
+    x: Exec,
+) waits {
+    let s = cli.site(root, x, "member-approval-relocation")
+    let module_a = cache_laws.seven_module()
+    let pin_a = std.sha256.hex(module_a)
+    let mut module_b = clone(module_a)
+    module_b[list.len(module_b) - 2] = 8
+    let pin_b = std.sha256.hex(module_b)
+    let put_checkout = scoped fn(prefix: String, grants: String, pkg_name: String) waits {
+        cli.put(s, "\(prefix)/hirsel.hdata", "pkg_v1.Workspace(members: [\"kit\", \"tool\"])\n")
+        cli.put(
+            s, "\(prefix)/kit/hirsel.hdata", "pkg_v1.Package(name: \"local/kit\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"raw.hirsel\", \"raw\"), (\"lib.hirsel\", \"lib\")], dependencies: [], foreign: Some([(\"raw\", Wasm(symbols: \"fx_\", file: \"box.wasm\", sha256: \"\(pin_a)\"))]))\n",
+        )
+        cli.put_bytes(s, "\(prefix)/kit/box.wasm", module_a)
+        cli.put(
+            s, "\(prefix)/kit/raw.hirsel",
+            "pub fn seven(f: Foreign[lib.Box]) -> Result[u64, foreign.GuestStop]\n",
+        )
+        cli.put(
+            s, "\(prefix)/kit/lib.hirsel",
+            "pub opaque type Box {}\n\npub fn lucky(f: Foreign[Box]) -> u64 {\n    result.unwrap_or(raw.seven(f), 0)\n}\n",
+        )
+        cli.put(
+            s, "\(prefix)/tool/hirsel.hdata", "pkg_v1.Package(name: \"\(pkg_name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"kit\", Path(package: \"local/kit\", major: 1, path: \"../kit\", authority: [Foreign]))], program: Some(Program(grants: Some([\(grants)]))))\n",
+        )
+        cli.put(s, "\(prefix)/assets/note.txt", "ok\n")
+    }
+    let dir_only_main =
+        "pub fn main(_root: Dir, _assets: Dir, out: Stdout) -> Result[(), Exit] waits {\n    let _ = stdout.write(out, \"ok\\n\")\n    Ok(())\n}\n"
+    let foreign_main =
+        "pub fn main(_root: Dir, _assets: Dir, f: Foreign[kit.lib.Box], out: Stdout) -> Result[(), Exit] waits {\n    assert(kit.lib.lucky(f) == 7)\n    let _ = stdout.write(out, \"ok\\n\")\n    Ok(())\n}\n"
+    let a = "checkout-a/repo"
+    let b = "checkout-b/nested/repo"
+    for prefix in [clone(a), clone(b)] {
+        put_checkout(prefix, "Dir(\".\"), Dir(\"assets\"), Stdout", "local/tool")
+        cli.put(s, "\(prefix)/tool/main.hirsel", dir_only_main)
+        let _ = cli.pass(s, "lock \(prefix)")
+    }
+    let hirsel = "XDG_STATE_HOME=\(cli.root_path(root))/member-approval-relocation/state \(cli.image_path(root))"
+    // Without `.git`, workspace-interior `Dir(".")` and `Dir("assets")` need no approval in either checkout.
+    for cmd in [
+        "cd \(a) && \(hirsel) run tool --locked", "cd \(b) && \(hirsel) run tool --locked", "cd \(a)/tool && \(hirsel) run . --locked",
+    ] {
+        let ran = shell(s, cmd)
+        cli.same("\(cmd) \(ran.err)", "\(ran.status) \(ran.out)", "0 ok\n")
+    }
+    let unneeded = shell(
+        s, "cd \(a) && \(hirsel) run tool --locked --approve sha256:00 --json 3>/dev/null 4>/dev/null",
+    )
+    cli.same("unneeded --approve \(unneeded.err)", "\(unneeded.status)", "1")
+    cli.contains("unneeded --approve", unneeded.out, "\"approval_mismatch\"")
+    // With `.git` present and a Foreign archive, both checkouts produce the exact same digest.
+    let full_grants = "Dir(\".\"), Dir(\"assets\"), Foreign(\"local/kit@1/lib/Box\"), Stdout"
+    for prefix in [clone(a), clone(b)] {
+        put_checkout(prefix, full_grants, "local/tool")
+        cli.put(s, "\(prefix)/tool/main.hirsel", foreign_main)
+        cli.put(s, "\(prefix)/.git/HEAD", "ref: refs/heads/main\n")
+        cli.put(s, "\(prefix)/assets/.git/HEAD", "ref: refs/heads/main\n")
+        let _ = cli.pass(s, "lock \(prefix)")
+    }
+    let asked_a = shell(s, "cd \(a) && \(hirsel) run tool --locked --json 3>/dev/null 4>/dev/null")
+    cli.same("asked_a \(asked_a.err)", "\(asked_a.status)", "1")
+    cli.contains("asked_a required", asked_a.out, "\"approval_required\"")
+    cli.contains("asked_a canonical root", asked_a.out, "{\"name\":\"path\",\"value\":\".\"}")
+    cli.contains("asked_a canonical sub", asked_a.out, "{\"name\":\"path\",\"value\":\"assets\"}")
+    if string.contains(asked_a.out, "checkout-a") {
+        fail("checkout path leaked into canonical review:\n\(asked_a.out)")
+    }
+    let digest_a = review_digest(asked_a)
+    let asked_b = shell(s, "cd \(b) && \(hirsel) run tool --locked --json 3>/dev/null 4>/dev/null")
+    cli.same("asked_b \(asked_b.err)", "\(asked_b.status)", "1")
+    let digest_b = review_digest(asked_b)
+    cli.same("relocated checkout digest", digest_b, digest_a)
+    let approved_b = shell(s, "cd \(b) && \(hirsel) run tool --locked --approve \(digest_a)")
+    cli.same(
+        "relocated --approve \(approved_b.err)", "\(approved_b.status) \(approved_b.out)",
+        "0 ok\n",
+    )
+    // Source-only edit keeps the exact same digest.
+    let edited = shell(
+        s, "echo '// source-only edit' >> \(b)/tool/main.hirsel && cd \(b) && \(hirsel) run tool --locked --approve \(digest_a)",
+    )
+    cli.same("source edit --approve \(edited.err)", "\(edited.status) \(edited.out)", "0 ok\n")
+    // Remembering via terminal and forgetting via member path both key on the workspace root.
+    let remembered = shell(
+        s, "cd \(a) && echo remember | script -qec '\(hirsel) run tool --locked' /dev/null",
+    )
+    cli.same("remember \(remembered.err)", "\(remembered.status)", "0")
+    let after_remember = shell(s, "cd \(a) && \(hirsel) run tool --locked")
+    cli.same(
+        "after remember \(after_remember.err)", "\(after_remember.status) \(after_remember.out)",
+        "0 ok\n",
+    )
+    let forgot = shell(s, "cd \(a) && \(hirsel) approval forget tool")
+    cli.same("forget \(forgot.err)", "\(forgot.status)", "0")
+    cli.contains("forget count", forgot.out, "Forgot 1 approval.")
+    let after_forget = shell(
+        s, "cd \(a) && \(hirsel) run tool --locked --json 3>/dev/null 4>/dev/null",
+    )
+    cli.same("after forget \(after_forget.err)", "\(after_forget.status)", "1")
+    cli.contains("after forget", after_forget.out, "\"approval_required\"")
+    // Build review pins target and Foreign rows, fails closed against run digest and foreign target.
+    let build_host = shell(s, "cd \(a) && \(hirsel) build tool --locked --json")
+    cli.same("build_host \(build_host.err)", "\(build_host.status)", "1")
+    cli.contains("build_host target", build_host.out, "\"target\":\"")
+    let build_digest = review_digest(build_host)
+    assert(build_digest != digest_a)
+    let cross_cmd = shell(
+        s, "cd \(a) && \(hirsel) build tool --locked --approve \(digest_a) --json",
+    )
+    cli.same("cross_cmd \(cross_cmd.err)", "\(cross_cmd.status)", "1")
+    cli.contains("cross_cmd mismatch", cross_cmd.out, "\"approval_mismatch\"")
+    let other_target = if string.contains(build_host.out, "aarch64-apple-darwin") {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        "aarch64-apple-darwin"
+    }
+    let wrong_target = shell(
+        s, "cd \(a) && \(hirsel) build tool --locked --target \(other_target) --approve \(build_digest) --json",
+    )
+    assert(wrong_target.status != 0)
+    // Fail closed on swapped Foreign archive hash.
+    cli.put_bytes(s, "\(b)/kit/box.wasm", module_b)
+    cli.put(
+        s, "\(b)/kit/hirsel.hdata", "pkg_v1.Package(name: \"local/kit\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"raw.hirsel\", \"raw\"), (\"lib.hirsel\", \"lib\")], dependencies: [], foreign: Some([(\"raw\", Wasm(symbols: \"fx_\", file: \"box.wasm\", sha256: \"\(pin_b)\"))]))\n",
+    )
+    let wrong_archive = shell(
+        s, "cd \(b) && \(hirsel) run tool --approve \(digest_a) --json 3>/dev/null 4>/dev/null",
+    )
+    cli.same("wrong_archive \(wrong_archive.err)", "\(wrong_archive.status)", "1")
+    cli.contains("wrong_archive mismatch", wrong_archive.out, "\"approval_mismatch\"")
+    assert(review_digest(wrong_archive) != digest_a)
+    put_checkout(b, full_grants, "local/tool")
+    // Fail closed on swapped program name.
+    put_checkout(b, full_grants, "local/other")
+    let _ = cli.pass(s, "lock \(b)")
+    let wrong_program = shell(
+        s, "cd \(b) && \(hirsel) run tool --approve \(digest_a) --json 3>/dev/null 4>/dev/null",
+    )
+    cli.same("wrong_program \(wrong_program.err)", "\(wrong_program.status)", "1")
+    cli.contains("wrong_program mismatch", wrong_program.out, "\"approval_mismatch\"")
+    assert(review_digest(wrong_program) != digest_a)
+    put_checkout(b, full_grants, "local/tool")
+    let _ = cli.pass(s, "lock \(b)")
+    // Fail closed when invoked from outside the workspace (Dir(".") resolves outside workspace).
+    cli.put(s, "assets/note.txt", "outside\n")
+    let from_outside = shell(
+        s, "\(hirsel) run \(a)/tool --approve \(digest_a) --json 3>/dev/null 4>/dev/null",
+    )
+    cli.same("from_outside \(from_outside.err)", "\(from_outside.status)", "1")
+    cli.contains("from_outside mismatch", from_outside.out, "\"approval_mismatch\"")
+    cli.contains("from_outside path", from_outside.out, "member-approval-relocation")
+    assert(review_digest(from_outside) != digest_a)
+    // Fail closed on swapped genuine outside-workspace directory path.
+    cli.put(s, "ext-a/kept", "")
+    cli.put(s, "ext-b/kept", "")
+    let ext_main =
+        "pub fn main(_root: Dir, _assets: Dir, _ext: Dir, f: Foreign[kit.lib.Box], out: Stdout) -> Result[(), Exit] waits {\n    assert(kit.lib.lucky(f) == 7)\n    let _ = stdout.write(out, \"ok\\n\")\n    Ok(())\n}\n"
+    put_checkout(
+        a,
+        "Dir(\".\"), Dir(\"assets\"), Dir(\"../../ext-a\"), Foreign(\"local/kit@1/lib/Box\"), Stdout",
+        "local/tool",
+    )
+    cli.put(s, "\(a)/tool/main.hirsel", ext_main)
+    let ext_a_asked = shell(s, "cd \(a) && \(hirsel) run tool --json 3>/dev/null 4>/dev/null")
+    cli.same("ext_a_asked \(ext_a_asked.err)", "\(ext_a_asked.status)", "1")
+    cli.contains("ext_a path", ext_a_asked.out, "ext-a")
+    let ext_a_digest = review_digest(ext_a_asked)
+    let ext_a_ran = shell(s, "cd \(a) && \(hirsel) run tool --approve \(ext_a_digest)")
+    cli.same("ext_a_ran \(ext_a_ran.err)", "\(ext_a_ran.status) \(ext_a_ran.out)", "0 ok\n")
+    put_checkout(
+        a,
+        "Dir(\".\"), Dir(\"assets\"), Dir(\"../../ext-b\"), Foreign(\"local/kit@1/lib/Box\"), Stdout",
+        "local/tool",
+    )
+    cli.put(s, "\(a)/tool/main.hirsel", ext_main)
+    let ext_b_swapped = shell(
+        s, "cd \(a) && \(hirsel) run tool --approve \(ext_a_digest) --json 3>/dev/null 4>/dev/null",
+    )
+    cli.same("ext_b_swapped \(ext_b_swapped.err)", "\(ext_b_swapped.status)", "1")
+    cli.contains("ext_b_swapped mismatch", ext_b_swapped.out, "\"approval_mismatch\"")
+    assert(review_digest(ext_b_swapped) != ext_a_digest)
+    // Fail closed even when narrowing an authority row (Dir(".") -> ReadOnlyDir(".")).
+    put_checkout(
+        b,
+        "ReadOnlyDir(\".\"), Dir(\"assets\"), Foreign(\"local/kit@1/lib/Box\"), Stdout",
+        "local/tool",
+    )
+    let narrowed = shell(
+        s, "cd \(b) && \(hirsel) run tool --approve \(digest_a) --json 3>/dev/null 4>/dev/null",
+    )
+    cli.same("narrowed \(narrowed.err)", "\(narrowed.status)", "1")
+    cli.contains("narrowed mismatch", narrowed.out, "\"approval_mismatch\"")
+    assert(review_digest(narrowed) != digest_a)
+}

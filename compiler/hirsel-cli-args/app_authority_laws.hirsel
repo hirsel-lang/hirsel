@@ -587,3 +587,260 @@ fn configurations_without_a_package_resolve_their_declared_ceilings() -> Result[
     assert(typo.message == "unknown grant Clok" && typo.sites[0].line == 5)
     Ok(())
 }
+
+/// oracle: docs/spec/cli.md, "Approving what an App asks for": `--approve` digests are portable
+/// across relocated checkouts of a workspace and fail closed on target, Foreign archive, program
+/// name, outside path, or any row change including narrowing.
+/// bug: Checkout paths leak into canonical rows for workspace paths, or `--approve` accepts a
+/// swapped target, archive hash, program name, outside path, or narrowed row.
+@test
+fn a_review_digest_is_relocation_stable_and_fails_closed_on_every_protected_dimension() -> Result[
+    (),
+    String,
+] {
+    let dir_grant = scoped fn(kind: String, path: String) -> app_grants.ResolvedGrant {
+        app_grants.ResolvedGrant(
+            index: 0,
+            kind: clone(kind),
+            parameter: None,
+            values: [("path", clone(path))],
+            rights: [],
+            origin: Manifest,
+        )
+    }
+    let foreign_row = scoped fn(
+        subject: String,
+        target: String,
+        archive: String,
+    ) -> app_authority.Row {
+        app_authority.Row(
+            subject: clone(subject),
+            kind: "Foreign",
+            facts: [
+                ("interface", "local/kit@1/lib/Box"),
+                ("target", clone(target)),
+                ("archive", "sha256:\(archive)"),
+                ("thread", "Any"),
+                ("source", "local source"),
+            ],
+            via: ["local/kit@1"],
+        )
+    }
+    let build_review = scoped fn(
+        workspace: String,
+        home: Option[String],
+        program: String,
+        target: String,
+        archive: String,
+        holds_git: bool,
+        outside_path: String,
+        outside_kind: String,
+        extra_grants: String,
+    ) -> Result[app_authority.Review, String] {
+        let mut rows: List[app_authority.Row] = []
+        for (
+            rel,
+            real,
+            git,
+        ) in [
+            (".", clone(workspace), holds_git),
+            ("assets", "\(workspace)/assets", holds_git),
+            (clone(outside_path), clone(outside_path), false),
+        ] {
+            let kind = if rel == outside_path {
+                clone(outside_kind)
+            } else {
+                "Dir"
+            }
+            let at = app_authority.place(workspace, home, real)
+            if let Some(take row) = app_authority.dir_row(program, dir_grant(kind, rel), at, git) {
+                list.push(mut rows, take row)
+            }
+        }
+        list.push(mut rows, foreign_row(clone(program), clone(target), archive))
+        if !string.is_empty(extra_grants) {
+            for g in read_grants(extra_grants)? {
+                if let Some(take row) = app_authority.grant_row(program, g) {
+                    list.push(mut rows, take row)
+                }
+            }
+        }
+        Ok(app_authority.Review(
+            program: clone(program),
+            target: clone(target),
+            rows: take rows,
+            listed: [],
+        ))
+    }
+    let hash_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let hash_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let net_wide = "Net(Connect(cidr: \"10.0.0.0/8\", first_port: 80, last_port: 90))"
+    let net_narrow = "Net(Connect(cidr: \"10.1.0.0/16\", first_port: 80, last_port: 80))"
+    let checkouts: List[
+        String,
+    ] = ["/tmp/checkout-a/repo", "/tmp/checkout-b/nested/repo", "/home/runner/work/repo/repo"]
+    let mut baseline: Option[app_authority.Review] = None
+    let mut baseline_digest = ""
+    for checkout in checkouts {
+        let root_place = app_authority.place(checkout, Some("/home/runner"), checkout)
+        let sub_place = app_authority.place(checkout, Some("/home/runner"), "\(checkout)/assets")
+        let Inside(".") = root_place else {
+            fail("expected Inside(\".\") for workspace root")
+        }
+        let Inside("assets") = sub_place else {
+            fail("expected Inside(\"assets\") for workspace subdir")
+        }
+        assert(option
+            .is_none(app_authority.dir_row(
+            "local/tool@1",
+            dir_grant("Dir", "."),
+            root_place,
+            false,
+        )))
+        assert(option
+            .is_none(app_authority.dir_row(
+            "local/tool@1",
+            dir_grant("Dir", "assets"),
+            sub_place,
+            false,
+        )))
+        let review = build_review(
+            clone(checkout),
+            Some("/home/runner"),
+            "local/tool@1",
+            "x86_64-unknown-linux-gnu",
+            hash_a,
+            true,
+            "/srv/ext",
+            "Dir", "Env([\"A\", \"B\"]), \(net_wide)",
+        )?
+        assert(app_authority.fact(review.rows[0], "path") == Some("."))
+        assert(app_authority.fact(review.rows[1], "path") == Some("assets"))
+        assert(app_authority.fact(review.rows[2], "path") == Some("/srv/ext"))
+        let sum = app_authority.digest(review)
+        if string.is_empty(baseline_digest) {
+            baseline_digest = take sum
+            baseline = Some(take review)
+        } else {
+            assert(sum == baseline_digest)
+        }
+    }
+    let base = option.unwrap(take baseline)
+    // Workspace at HOME or root contains nothing of its own.
+    let Outside(
+        "/home/runner/work",
+    ) = app_authority.place("/home/runner", Some("/home/runner"), "/home/runner/work") else {
+        fail("expected Outside for HOME workspace")
+    }
+    let Outside("/srv") = app_authority.place("/", Some("/home/runner"), "/srv") else {
+        fail("expected Outside for root workspace")
+    }
+    // Swapping target, Foreign archive hash, program name, or outside path must fail closed.
+    let swapped: List[
+        app_authority.Review,
+    ] = [
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/tool@1",
+            "aarch64-apple-darwin",
+            hash_a,
+            true,
+            "/srv/ext",
+            "Dir", "Env([\"A\", \"B\"]), \(net_wide)",
+        )?,
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/tool@1",
+            "x86_64-unknown-linux-gnu",
+            hash_b,
+            true,
+            "/srv/ext",
+            "Dir", "Env([\"A\", \"B\"]), \(net_wide)",
+        )?,
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/other@1",
+            "x86_64-unknown-linux-gnu",
+            hash_a,
+            true,
+            "/srv/ext",
+            "Dir", "Env([\"A\", \"B\"]), \(net_wide)",
+        )?,
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/tool@1",
+            "x86_64-unknown-linux-gnu",
+            hash_a,
+            true,
+            "/srv/other",
+            "Dir", "Env([\"A\", \"B\"]), \(net_wide)",
+        )?,
+    ]
+    for mutated in swapped {
+        assert(app_authority.digest(mutated) != baseline_digest)
+    }
+    // Narrowing is covered by interactive ceilings, but exact CI `--approve` pins fail closed.
+    let narrowed_cases: List[
+        app_authority.Review,
+    ] = [
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/tool@1",
+            "x86_64-unknown-linux-gnu",
+            hash_a,
+            true,
+            "/srv/ext/sub",
+            "Dir", "Env([\"A\", \"B\"]), \(net_wide)",
+        )?,
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/tool@1",
+            "x86_64-unknown-linux-gnu",
+            hash_a,
+            true,
+            "/srv/ext",
+            "ReadOnlyDir", "Env([\"A\", \"B\"]), \(net_wide)",
+        )?,
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/tool@1",
+            "x86_64-unknown-linux-gnu",
+            hash_a,
+            true,
+            "/srv/ext",
+            "Dir", "Env([\"A\"]), \(net_wide)",
+        )?,
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/tool@1",
+            "x86_64-unknown-linux-gnu",
+            hash_a,
+            true,
+            "/srv/ext",
+            "Dir", "Env([\"A\", \"B\"]), \(net_narrow)",
+        )?,
+        build_review(
+            "/tmp/checkout-a/repo",
+            Some("/home/runner"),
+            "local/tool@1",
+            "x86_64-unknown-linux-gnu",
+            hash_a,
+            false,
+            "/srv/ext",
+            "Dir", "Env([\"A\", \"B\"]), \(net_wide)",
+        )?,
+    ]
+    for narrowed in narrowed_cases {
+        assert(list.is_empty(app_authority.widening(base.rows, narrowed)))
+        assert(app_authority.digest(narrowed) != baseline_digest)
+    }
+    Ok(())
+}
