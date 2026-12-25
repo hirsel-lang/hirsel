@@ -25,29 +25,23 @@ All code in this suite is original Hirsel adapted to Hirsel's structured concurr
 
 ## Focused Correctness Runs & Replay
 
-Normal smoke run (8 deterministic correctness laws; skips opt-in `stress` group):
+Run all 10 deterministic async stress correctness laws (including the scaled virtual-time and 3-core multicore campaigns):
 
 ```sh
-hirsel test core/core/tests --all --filter async_stress_laws/ --grant Tasks
-```
-
-Opt-in heavy correctness campaigns (`group: Some("stress")`, virtual-time stress + 3-core multicore campaign):
-
-```sh
-hirsel test core/core/tests --all --group stress --filter async_stress_laws/ --grant Tasks --grant Cores=3
+hirsel test core/core/tests --all --filter async_stress_laws/ --grant Tasks --grant Cores=3 --grant Env
 ```
 
 Adversarial deterministic simulation (catches schedule-dependent races and starvation):
 
 ```sh
-hirsel test core/core/tests --all --filter async_stress_laws/ --grant Tasks \
+hirsel test core/core/tests --all --filter async_stress_laws/ --grant Tasks --grant Cores=3 --grant Env \
   --sim --seeds 5 --sim-strategy adversarial --sim-fail-on-starvation
 ```
 
 Heavy virtual-clock adversarial simulation:
 
 ```sh
-hirsel test core/core/tests --all --group stress --filter async_stress_laws/async_stress_heavy_virtual --grant Tasks \
+hirsel test core/core/tests --all --exact local/coretests@1/async_stress_laws/async_stress_heavy_virtual --grant Tasks --grant Env \
   --sim --seeds 3 --sim-strategy adversarial --sim-fail-on-starvation
 ```
 

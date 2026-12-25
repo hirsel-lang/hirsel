@@ -12,7 +12,7 @@ Run them from the checkout root with a CLI staged from this checkout, since the 
 its core and standard library:
 
     hirsel test core/std/tests --all --grant Tasks --grant Cores=1 --grant Clock --grant Random --grant Env --grant Net --grant Fs --grant 'Secret:token=file:granted_secret tls_send(alpha.test) kdf'
-    hirsel test core/core/tests --all --grant Tasks --grant Clock --grant Random --grant Env --grant Net --grant 'Secret:token=file:granted_secret tls_send(alpha.test) kdf' --grant 'Cred:issuer=synthetic-v1'
+    hirsel test core/core/tests --all --grant Tasks --grant Cores=3 --grant Clock --grant Random --grant Env --grant Net --grant 'Secret:token=file:granted_secret tls_send(alpha.test) kdf' --grant 'Cred:issuer=synthetic-v1'
     hirsel test core --all --grant Tasks --grant Clock --grant Random --grant Env --grant Net
 
 `--filter map_laws/` selects the laws of one module, and `--exact` selects one law.
