@@ -939,7 +939,14 @@ static void verify_blocks(void) {
     verify_slab_reuse();
 }
 
-// Only a run without a watcher takes and returns slots by the short path.
+// Only a run without a watcher takes and returns slots by the short path. The archive's
+// bare kernel has no short path, so its hirsel_core_free_small always misses.
+#ifdef NO_EMITTERS
+enum { SHORT_PATH = 0 };
+#else
+enum { SHORT_PATH = 1 };
+#endif
+
 static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     assert(config && out);
     observed = false;
@@ -947,7 +954,7 @@ static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *conf
     hirsel_core_task_bind(ctx);
     Allocation probe = hirsel_core_frame_admit(ctx, (1UL << 20) + 1, false);
     assert(!probe.pointer);
-    verify_free_small_miss(ctx, probe.capacity.available, true);
+    verify_free_small_miss(ctx, probe.capacity.available, SHORT_PATH);
     return 0;
 }
 
