@@ -96,6 +96,58 @@ fn word(text: String) -> String {
     string.lossy_utf8(list.slice(raw, 0, end))
 }
 
+fn normalize_callee(raw: String) -> String {
+    let trimmed = string.trim(raw)
+    let no_at = match string.split_once(trimmed, "@") {
+        Some((base, _)) => clone(base),
+        None => clone(trimmed),
+    }
+    let no_plus = match string.split_once(no_at, "+") {
+        Some((base, _)) => clone(base),
+        None => clone(no_at),
+    }
+    match string.split_once(no_plus, "-") {
+        Some((base, _)) => clone(base),
+        None => clone(no_plus),
+    }
+}
+
+fn banned_callee(base: String) -> bool {
+    list.contains(["memcmp", "bcmp", "strcmp", "strncmp", "memchr", "strlen", "strstr"], base)
+        || (
+            string.starts_with(base, "__")
+                && (string.contains(base, "div") || string.contains(base, "mod"))
+        )
+}
+
+fn branch_target(line: String) -> Option[String] {
+    let (_, code) = string.split_once(line, ":\t")?
+    let op = word(code)
+    if !list.contains(["call", "callq", "jmp", "jmpq", "bl", "b"], op) {
+        return None
+    }
+    let (_, after) = string.split_once(code, "<")?
+    let (sym, _) = string.split_once(after, ">")?
+    Some(normalize_callee(sym))
+}
+
+fn audit_line(name: String, line: String, mut faults: List[String]) {
+    if let Some((_, target)) = string.split_once(line, ": R_") {
+        let (_, callee) = option.unwrap(string.split_once(target, "\t"))
+        let base = normalize_callee(callee)
+        if banned_callee(base) {
+            list.push(mut faults, "\(name) calls \(base)")
+        }
+    } else if let Some(base) = branch_target(line) {
+        if banned_callee(base) {
+            list.push(mut faults, "\(name) calls \(base)")
+        }
+    }
+    if let Some(op) = slow(line) {
+        list.push(mut faults, "\(name) runs \(op)")
+    }
+}
+
 // The faults in one objdump -dr listing. Adds the entries of secret_code it saw to `seen`.
 fn audit_listing(listing: String, mut seen: List[String]) -> List[String] {
     let mut faults: List[String] = []
@@ -121,26 +173,45 @@ fn audit_listing(listing: String, mut seen: List[String]) -> List[String] {
                 }
             }
         } else if name != "" {
-            if let Some((_, target)) = string.split_once(line, ": R_") {
-                let (_, callee) = option.unwrap(string.split_once(target, "\t"))
-                let base = match string.split_once(callee, "-") {
-                    Some((base, _)) => clone(base),
-                    None => clone(callee),
-                }
-                if list.contains(["memcmp", "bcmp", "strcmp", "strncmp"], base)
-                    || (
-                        string.starts_with(base, "__")
-                            && (string.contains(base, "div") || string.contains(base, "mod"))
-                    ) {
-                    list.push(mut faults, "\(name) calls \(base)")
-                }
-            }
-            if let Some(op) = slow(line) {
-                list.push(mut faults, "\(name) runs \(op)")
-            }
+            audit_line(name, line, mut faults)
         }
     }
     faults
+}
+
+fn elf_load_segments(dump: String) -> Result[List[(u64, u64, u64)], String] {
+    let mut segments: List[(u64, u64, u64)] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(dump, at, "\n") {
+        at = next
+        let trimmed = string.trim(line)
+        if !string.starts_with(trimmed, "LOAD ") {
+            continue
+        }
+        let mut fields: List[String] = []
+        let mut pos = 0u64
+        while let Some((tok, nxt)) = string.next_split(trimmed, pos, " ") {
+            pos = nxt
+            if !string.is_empty(tok) {
+                list.push(mut fields, clone(tok))
+            }
+        }
+        verify(list.len(fields) >= 5, "malformed LOAD segment: \(trimmed)")?
+        let offset = hex_address(fields[1])?
+        let vaddr = hex_address(fields[2])?
+        let filesz = hex_address(fields[4])?
+        list.push(mut segments, (offset, vaddr, filesz))
+    }
+    Ok(take segments)
+}
+
+fn elf_vma(segments: List[(u64, u64, u64)], file_offset: u64) -> Result[u64, String] {
+    for (offset, vaddr, filesz) in segments {
+        if file_offset >= offset && file_offset < offset + filesz {
+            return Ok(vaddr + (file_offset - offset))
+        }
+    }
+    Error("no ELF LOAD segment covers file offset \(file_offset)")
 }
 
 fn is_arm(h: Host, dir: String) -> Result[bool, String] waits {
@@ -155,7 +226,7 @@ fn audit_code(h: Host, dir: String) -> Result[(), String] waits {
     }
     let mut seen: List[String] = []
     let mut faults: List[String] = []
-    for unit in ["capabilities", "platform"] {
+    for unit in ["capabilities", "platform", "core", "kernel"] {
         let listing = capture(
             h,
             dir,
@@ -196,14 +267,15 @@ fn issuer_program(
         "-o",
         "issuer",
     ]
-    let mut tool: List[String] = ["objdump", "-D", "-b", "binary", "-m", "i386:x86-64"]
+    let mut tool: List[String] = ["objdump", "-drw"]
     let mut key = "traffic"
     if arm {
         extend(mut cmd, ["--target", "aarch64-unknown-linux-gnu", "--runtime", "\(dir)/sim.shell"])
-        tool = ["aarch64-linux-gnu-objdump", "-D", "-b", "binary", "-m", "aarch64"]
+        tool = ["aarch64-linux-gnu-objdump", "-drw"]
         key = "stack_traffic"
     }
     let report = text(h, work, cmd)?
+    let segments = elf_load_segments(text(h, work, ["readelf", "-Wl", "issuer"])?)?
     let mut ranges: List[(String, u64, u64)] = []
     region r {
         let doc = std.json.parse(r, report) ?=> |_| "invalid frame report"
@@ -217,7 +289,7 @@ fn issuer_program(
             if string.starts_with(name, "core.cred_intake.compare_")
                 || string.starts_with(name, "core.ct.") {
                 let code = std.json.object_field(frame, key) ?=> |_| "\(name) has no \(key)"
-                let base = prof_number(code, "file_offset")?
+                let base = elf_vma(segments, prof_number(code, "file_offset")?)?
                 list.push(mut ranges, (clone(name), base, base + prof_number(code, "code_bytes")?))
             }
         }
@@ -237,9 +309,7 @@ fn issuer_program(
         let mut at = 0u64
         while let Some((line, next)) = string.next_split(listing, at, "\n") {
             at = next
-            if let Some(op) = slow(line) {
-                list.push(mut faults, "\(name) runs \(op)")
-            }
+            audit_line(name, line, mut faults)
         }
     }
     verify(kernels == 2, "the issuer program has \(kernels) kernels that compare credentials")?
@@ -321,6 +391,8 @@ fn constant_time(
                     "issuer",
                 ],
             )?
+        } else {
+            report(h, "Valgrind secret-taint check skipped on arm64 (\(dir))")?
         }
         audit_code(h, dir)?
     }

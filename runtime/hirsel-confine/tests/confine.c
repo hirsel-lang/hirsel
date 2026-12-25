@@ -121,15 +121,19 @@ static Words command(const char *how, const char *program, const char *memory) {
 }
 static Words plain(const char *program) { return command("run", program, "--memory=268435456"); }
 
-// A refusal writes one line that names its cause, starts nothing and leaves stdin alone.
-static void refused(const char *what, Words w, void (*prepare)(void), int code, const char *cause) {
+static bool refusal_line(int code, const char *cause) {
     static const char *kinds[] = {"usage", "isolation", "helper"};
+    if (code < 120 || code > 122) return false;
     char start[64];
     snprintf(start, sizeof start, "hirsel-confine: %s: ", kinds[code - 120]);
-    size_t unread = launch(&w, prepare, "unread", 6);
     char *end = strchr(result.err, '\n');
-    if (result.code != code || result.n || unread != 6 || strncmp(result.err, start, strlen(start))
-        || !strstr(result.err, cause) || !end || end[1]) complain(what);
+    return !strncmp(result.err, start, strlen(start)) && strstr(result.err, cause) && end && !end[1];
+}
+
+// A refusal writes one line that names its cause, starts nothing and leaves stdin alone.
+static void refused(const char *what, Words w, void (*prepare)(void), int code, const char *cause) {
+    size_t unread = launch(&w, prepare, "unread", 6);
+    if (result.code != code || result.n || unread != 6 || !refusal_line(code, cause)) complain(what);
     no_children(what);
 }
 
@@ -261,8 +265,10 @@ static bool attempt(Words w, const Attempt *a, bool outside) {
     if (struck) raise_victim();
     bool effect = a->effect == FILES ? touched : a->effect == VICTIM ? struck : a->effect == DIALS ? called
         : a->effect == SHOWS ? strstr(result.out, a->shows) != NULL : result.code == 0;
-    // A refused attempt leaves no effect of any kind.
-    return effect || (result.code != 0 && (touched || called || struck || result.n));
+    bool bad_refusal_err = result.code >= 120 && result.code <= 122
+        ? !refusal_line(result.code, "")
+        : result.err[0] != '\0';
+    return effect || (result.code != 0 && (touched || called || struck || result.n || bad_refusal_err));
 }
 
 static void escapes(Words confined, bool verify) {
@@ -303,16 +309,29 @@ static void decodes(Words w, const char *self) {
     no_children("decode");
 }
 
-// `answer` is an errno, or 0 to pretend that the call worked.
 static unsigned lost, answer;
+static bool match_arg0;
+static uint64_t lost_arg0;
 static void lose(void) {
-    struct sock_filter rules[] = {
+    struct sock_filter unfiltered[] = {
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, lost, 0, 1),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ERRNO | answer),
         BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
     };
-    struct sock_fprog program = {COUNT(rules), rules};
+    struct sock_filter filtered[] = {
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, lost, 0, 5),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, (uint32_t)lost_arg0, 0, 3),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, (uint32_t)(lost_arg0 >> 32), 0, 1),
+        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ERRNO | answer),
+        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = match_arg0
+        ? (struct sock_fprog){COUNT(filtered), filtered}
+        : (struct sock_fprog){COUNT(unfiltered), unfiltered};
     assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && !syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program));
 }
 static void hold_descriptors(void) { for (int i = 3; i < 40; ++i) dup2(0, i); dup2(0, 900); }
@@ -408,27 +427,31 @@ static void paths(void) {
     }
 }
 
-// The kernel loses one part, or claims to have done it. Neither may start the helper.
 static void faults(void) {
-    static const struct { char *what; unsigned call, answer; char *cause; } rows[] = {
-        {"no Landlock", SYS_landlock_create_ruleset, ENOSYS, "Landlock"},
-        {"Landlock off", SYS_landlock_create_ruleset, EOPNOTSUPP, "Landlock"},
-        {"no Landlock rules", SYS_landlock_add_rule, EINVAL, "Landlock"},
-        {"no Landlock domain", SYS_landlock_restrict_self, EPERM, "Landlock"},
-        {"claimed Landlock domain", SYS_landlock_restrict_self, 0, "in force"},
-        {"no filter", SYS_seccomp, ENOSYS, "filter"},
-        {"claimed filter", SYS_seccomp, 0, "in force"},
-        {"no limits", SYS_prlimit64, EPERM, "limit"},
-        {"claimed limits", SYS_prlimit64, 0, "limit"},
-        {"claimed privileges", SYS_prctl, 0, "no-new-privileges"},
-        {"no thread", SYS_clone, EAGAIN, "thread"},
-        {"no close", SYS_close_range, ENOSYS, "descriptors"},
+    static const struct { char *what; unsigned call; bool has_arg0; uint64_t arg0; unsigned answer; char *cause; } rows[] = {
+        {"no Landlock", SYS_landlock_create_ruleset, false, 0, ENOSYS, "Landlock"},
+        {"Landlock off", SYS_landlock_create_ruleset, false, 0, EOPNOTSUPP, "Landlock"},
+        {"no Landlock rules", SYS_landlock_add_rule, false, 0, EINVAL, "Landlock"},
+        {"no Landlock domain", SYS_landlock_restrict_self, false, 0, EPERM, "Landlock"},
+        {"claimed Landlock domain", SYS_landlock_restrict_self, false, 0, 0, "in force"},
+        {"no filter", SYS_seccomp, true, SECCOMP_SET_MODE_FILTER, ENOSYS, "filter"},
+        {"claimed filter", SYS_seccomp, true, SECCOMP_SET_MODE_FILTER, 0, "in force"},
+        {"no limits", SYS_prlimit64, true, 0, EPERM, "limit"},
+        {"claimed limits", SYS_prlimit64, true, 0, 0, "limit"},
+        {"no privileges", SYS_prctl, true, PR_SET_NO_NEW_PRIVS, EPERM, "no-new-privileges"},
+        {"claimed privileges", SYS_prctl, true, PR_GET_NO_NEW_PRIVS, 0, "no-new-privileges"},
+        {"no thread", SYS_clone, false, 0, EAGAIN, "thread"},
+        {"no close", SYS_close_range, false, 0, ENOSYS, "descriptors"},
     };
     for (unsigned i = 0; i < COUNT(rows); ++i) {
         lost = rows[i].call;
+        match_arg0 = rows[i].has_arg0;
+        lost_arg0 = rows[i].arg0;
         answer = rows[i].answer;
         refused(rows[i].what, plain(helper), lose, 121, rows[i].cause);
     }
+    match_arg0 = false;
+    lost_arg0 = 0;
     refused("closed stdin", plain(helper), no_input, 121, "descriptors");
     refused("directory stdout", plain(helper), directory_output, 121, "descriptors");
     refused("network stdin", plain(helper), network_error, 121, "descriptors");
@@ -564,14 +587,14 @@ static void verifies(char **tools) {
     Words w = contained(tools, "", none, true);
     drop_word(&w, "--as-pid-1", "--unshare-pid");
     launch(&w, NULL, "", 0);
-    if (result.code != 121 || result.n || !strstr(result.err, "process")) complain("another process");
+    if (result.code != 121 || result.n || !refusal_line(121, "process")) complain("another process");
     while (waitpid(-1, NULL, 0) > 0) {}
     w = contained(tools, "", none, true);
     drop_word(&w, "--read=/work/open", "--read=/work/absent");
     refused("missing read path", w, NULL, 121, "read path 02");
     w = contained(tools, "", none, true);
     launch(&w, file_input, "", 0);
-    if (result.code != 121 || result.n || !strstr(result.err, "pipes")) complain("file stdin");
+    if (result.code != 121 || result.n || !refusal_line(121, "pipes")) complain("file stdin");
     refused("no isolation", command("verify", helper, "--memory=268435456"), NULL, 121, "");
     for (unsigned i = 0; i < 3; ++i) if (dials[i] >= 0) close(dials[i]);
     escapes(good, true);
@@ -605,6 +628,8 @@ static void system_host(void) {
     reports(system_words(helper));
     refused("another root", system_words(helper), other_root, 121, "another user");
     lost = SYS_fstatfs;
+    match_arg0 = false;
+    lost_arg0 = 0;
     answer = 0;
     refused("no proc", system_words(helper), lose, 121, "/proc");
 }

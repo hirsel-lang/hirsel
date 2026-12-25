@@ -18,14 +18,26 @@ extern word XXH3_64bits(const void *, size_t);
 
 #include "xxh3.h"
 
-static void digest(const byte *p, size_t n) {
-    byte padded[10432] = {0}, expected[32];
+static void sha256_init_state(uint32_t h[8]) {
+    const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    memcpy(h, iv, sizeof iv);
+}
+
+static size_t sha256_pad(byte *dst, const byte *p, size_t n) {
     size_t end = (n + 72) & ~(size_t)63;
-    memcpy(padded, p, n);
-    padded[n] = 128;
-    for (int i = 0; i < 8; i++) padded[end - 1 - i] = (n * 8) >> (8 * i);
-    uint32_t h[] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    memset(dst, 0, end);
+    memcpy(dst, p, n);
+    dst[n] = 128;
+    for (int i = 0; i < 8; i++) dst[end - 1 - i] = (n * 8) >> (8 * i);
+    return end;
+}
+
+static void digest(const byte *p, size_t n) {
+    byte padded[10432], expected[32];
+    size_t end = sha256_pad(padded, p, n);
+    uint32_t h[8];
+    sha256_init_state(h);
     hirsel_core_sha256_blocks(h, padded, end / 64);
     for (int i = 0; i < 8; i++) h[i] = __builtin_bswap32(h[i]);
     uint64_t ctx[32];
@@ -34,6 +46,66 @@ static void digest(const byte *p, size_t n) {
     nettle_sha256.update(ctx, n, p);
     nettle_sha256.digest(ctx, sizeof expected, expected);
     assert(!memcmp(h, expected, sizeof expected));
+}
+
+static void check_sha256_stream_and_unaligned(void) {
+    byte raw[2048 + 16];
+    byte padbuf[2200 + 16];
+    for (size_t i = 0; i < sizeof raw; i++) raw[i] = (byte)((i * 131 + (i >> 3) + 17) ^ 0x5a);
+    const size_t lengths[] = {0, 1, 7, 8, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 257, 513, 1345};
+    const size_t block_chunks[] = {1, 2, 3, 5, 1, 7, 2};
+    const size_t nettle_chunks[] = {1, 3, 7, 17, 63, 64, 65, 129};
+    for (size_t off = 0; off < 16; off++) {
+        const byte *src = raw + off;
+        for (size_t li = 0; li < sizeof lengths / sizeof *lengths; li++) {
+            size_t n = lengths[li];
+            byte *padded = padbuf + off;
+            size_t end = sha256_pad(padded, src, n);
+            size_t blocks = end / 64;
+            uint32_t h_one[8], h_stream[8];
+            sha256_init_state(h_one);
+            hirsel_core_sha256_blocks(h_one, padded, blocks);
+            sha256_init_state(h_stream);
+            hirsel_core_sha256_blocks(h_stream, padded, 0);
+            size_t done = 0, ci = 0;
+            while (done < blocks) {
+                size_t take = block_chunks[ci % (sizeof block_chunks / sizeof *block_chunks)];
+                if (take > blocks - done) take = blocks - done;
+                hirsel_core_sha256_blocks(h_stream, padded + done * 64, take);
+                done += take;
+                ci++;
+            }
+            assert(!memcmp(h_one, h_stream, sizeof h_one));
+            for (int i = 0; i < 8; i++) h_stream[i] = __builtin_bswap32(h_stream[i]);
+            uint64_t ctx[32];
+            byte expected[32];
+            nettle_sha256.init(ctx);
+            size_t pos = 0, ni = 0;
+            while (pos < n) {
+                size_t take = nettle_chunks[ni % (sizeof nettle_chunks / sizeof *nettle_chunks)];
+                if (take > n - pos) take = n - pos;
+                nettle_sha256.update(ctx, take, src + pos);
+                pos += take;
+                ni++;
+            }
+            nettle_sha256.digest(ctx, sizeof expected, expected);
+            assert(!memcmp(h_stream, expected, sizeof expected));
+        }
+        uint32_t c_one = hirsel_core_crc32(0, src, 513);
+        uint32_t c_stream = 0;
+        uint32_t cc_one = hirsel_core_crc32c(0, src, 513);
+        uint32_t cc_stream = 0;
+        size_t pos = 0, ni = 0;
+        while (pos < 513) {
+            size_t take = nettle_chunks[ni % (sizeof nettle_chunks / sizeof *nettle_chunks)];
+            if (take > 513 - pos) take = 513 - pos;
+            c_stream = hirsel_core_crc32(c_stream, src + pos, take);
+            cc_stream = hirsel_core_crc32c(cc_stream, src + pos, take);
+            pos += take;
+            ni++;
+        }
+        assert(c_stream == c_one && cc_stream == cc_one);
+    }
 }
 
 int main(void) {
@@ -87,6 +159,7 @@ int main(void) {
     for (int i = 0; i < 10240; i++) p[i] = (i * 197 + (i >> 5)) ^ 0xa5;
     for (size_t n = 0; n <= 10240; n++) assert(hash(p, n) == XXH3_64bits(p, n));
     for (size_t n = 0; n <= 129; n++) digest(p, n);
+    check_sha256_stream_and_unaligned();
     const byte digits[] = "123456789";
     assert(hirsel_core_crc32(hirsel_core_crc32(0, digits, 4), digits + 4, 5) == 0xcbf43926);
     assert(hirsel_core_crc32c(0, digits, 9) == 0xe3069283);

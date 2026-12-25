@@ -47,12 +47,51 @@ static uint8_t entry(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_ready_take(ctx, token, false));
     assert(!hirsel_core_ready_take(ctx, token, false));
     if (is(phase, "journal")) {
-        Buffer journal = {"j-17", 4, 0};
+        bool stdio = hirsel_core_args_len(ctx, args) == 2
+            && is(hirsel_core_args_get(ctx, args, 1), "stdio");
+        assert(stdio || hirsel_core_args_len(ctx, args) == 1);
+        if (stdio) {
+            Word input = hirsel_core_entry_grant(cfg, 6, 0);
+            assert(ok(hirsel_core_host_io(ctx, 32, input, &buf, 0, 0)) == 1 && is(&buf, "x"));
+            buf.len = 0;
+        }
+        Buffer ignored = {"j-bad", 5, 0}, journal = {"j-17", 4, 0};
+        Word bad = ok(hirsel_core_host_op(ctx, 0, dir, &ignored, 1, 0));
+        ok(hirsel_core_host_at(ctx, 38, bad, 0, &data, 0));
+        ok(hirsel_core_host_op(ctx, 16, bad, 0, 0, 0));
+        hirsel_core_hostfile_drop(ctx, bad);
         Word f = ok(hirsel_core_host_op(ctx, 0, dir, &journal, 1, 0));
         ok(hirsel_core_host_at(ctx, 38, f, 0, &data, 0));
+        ok(hirsel_core_host_at(ctx, 38, f, 4095, &data, 0));
         ok(hirsel_core_host_at(ctx, 38, f, 4096, &data, 0));
         ok(hirsel_core_host_op(ctx, 16, f, 0, 0, 0));
         hirsel_core_hostfile_drop(ctx, f);
+        if (stdio) ok(hirsel_core_host_io(ctx, 12, stream, &done, 0, 0));
+        return 0;
+    }
+    if (is(phase, "pack")) {
+        bool stdio = hirsel_core_args_len(ctx, args) == 2
+            && is(hirsel_core_args_get(ctx, args, 1), "stdio");
+        assert(stdio || hirsel_core_args_len(ctx, args) == 1);
+        if (stdio) {
+            Word input = hirsel_core_entry_grant(cfg, 6, 0);
+            assert(ok(hirsel_core_host_io(ctx, 32, input, &buf, 0, 0)) == 1 && is(&buf, "x"));
+            buf.len = 0;
+        }
+        Buffer ignored = {"p001", 4, 0}, pack = {"p-001", 5, 0}, edge = {"p-", 2, 0};
+        Word bad = ok(hirsel_core_host_op(ctx, 0, dir, &ignored, 1, 0));
+        ok(hirsel_core_host_at(ctx, 38, bad, 0, &data, 0));
+        ok(hirsel_core_host_op(ctx, 16, bad, 0, 0, 0));
+        hirsel_core_hostfile_drop(ctx, bad);
+        Word f = ok(hirsel_core_host_op(ctx, 0, dir, &pack, 1, 0));
+        ok(hirsel_core_host_at(ctx, 38, f, 0, &data, 0));
+        ok(hirsel_core_host_op(ctx, 16, f, 0, 0, 0));
+        hirsel_core_hostfile_drop(ctx, f);
+        Word g = ok(hirsel_core_host_op(ctx, 0, dir, &edge, 1, 0));
+        ok(hirsel_core_host_at(ctx, 38, g, 0, &data, 0));
+        ok(hirsel_core_host_op(ctx, 16, g, 0, 0, 0));
+        hirsel_core_hostfile_drop(ctx, g);
+        ok(hirsel_core_host_io(ctx, 12, stream, &done, 0, 0));
         return 0;
     }
     int disk = is(phase, "disk");

@@ -1,6 +1,10 @@
 const OBSERVE: u8 = 0
 
+const JOURNAL_APPEND: u8 = 1
+
 const JOURNAL_POSITIONED: u8 = 2
+
+const PACK_WRITE: u8 = 3
 
 const MANIFEST_WRITE: u8 = 4
 
@@ -129,7 +133,10 @@ fn disk_plan(h: Host, path: String, root: String, rule: u8) -> Bytes waits {
     list.append(mut plan, inline.as_list(digest))
     list.put_word_le(mut plan, device)
     list.put_word_le(mut plan, inode)
-    let deferred = rule == JOURNAL_POSITIONED || rule == RENAME_SLOT
+    let deferred = rule == JOURNAL_APPEND
+        || rule == JOURNAL_POSITIONED
+        || rule == PACK_WRITE
+        || rule == RENAME_SLOT
     list.push(mut plan, rule)
     list.push(
         mut plan,
@@ -169,7 +176,8 @@ fn resume_hold(h: Host, dir: String, name: String, event: Bytes) waits {
 fn disk_receipts(h: Host, dir: String, plan: Bytes) -> List[u64] waits {
     assert(receipt(h, 8) == list.slice(plan, 4, 12))
     let rule = plan[60]
-    let journal = rule == JOURNAL_POSITIONED
+    let journal = rule == JOURNAL_APPEND || rule == JOURNAL_POSITIONED
+    let pack = rule == PACK_WRITE
     let mut inodes: List[u64] = []
     let mut before: Bytes = []
     let mut selected = false
@@ -207,26 +215,30 @@ fn disk_receipts(h: Host, dir: String, plan: Bytes) -> List[u64] waits {
         let action = event[3]
         assert(inode != 0 && event[4] == 0 && errno == 0)
         if journal {
-            assert(i < 3 && role == 2 && name == "j-17")
+            assert(i < 4 && role == 2 && name == "j-17")
             assert(
                 op
-                    == if i < 2 {
+                    == if i < 3 {
                         1
                     } else {
                         4
                     },
             )
+            assert(ordinal == [1u64, 2u64, 3u64, 1u64][i])
+            if i < 3 {
+                assert(offset == [0i64, 4095i64, 4096i64][i])
+            }
+        } else if pack {
+            assert(i < 4 && role == 3)
             assert(
-                ordinal
-                    == if i == 1 {
-                        2
+                name
+                    == if i < 2 {
+                        "p-001"
                     } else {
-                        1
+                        "p-"
                     },
             )
-            if i == 1 {
-                assert(offset == 4096)
-            }
+            assert(op == [1u8, 4u8, 1u8, 4u8][i] && ordinal == [1u64, 1u64, 2u64, 2u64][i])
         } else {
             assert(i < 4 && ordinal == 1)
             assert(op == [1u8, 4u8, 3u8, 5u8][i] && role == [4u8, 4u8, 5u8, 1u8][i])
@@ -264,13 +276,14 @@ fn disk_receipts(h: Host, dir: String, plan: Bytes) -> List[u64] waits {
                     phase == 1
                         && (
                             (rule == MANIFEST_WRITE && op == 1 && role == 4)
+                                || (rule == PACK_WRITE && op == 1 && role == 3 && ordinal == 1)
                                 || (rule == RENAME_SLOT && op == 3 && role == 5)
                                 || (
                                     journal
                                         && op == 1
                                         && role == 2
                                         && offset == 4096
-                                        && ordinal == 2
+                                        && ordinal == 3
                                 )
                         ),
                 )
@@ -287,9 +300,7 @@ fn disk_receipts(h: Host, dir: String, plan: Bytes) -> List[u64] waits {
     assert(selected == (rule != OBSERVE))
     assert(
         sequence
-            == if journal {
-                6
-            } else if rule == CUT_BEFORE {
+            == if rule == CUT_BEFORE {
                 5
             } else if rule == CUT_AFTER {
                 6
@@ -303,12 +314,23 @@ fn disk_receipts(h: Host, dir: String, plan: Bytes) -> List[u64] waits {
 fn disk_laws(h: Host) waits {
     let w = view h.work
     let disk = "\(w)/disk"
-    for rule in [OBSERVE, MANIFEST_WRITE, RENAME_SLOT, CUT_BEFORE, CUT_AFTER, JOURNAL_POSITIONED] {
+    for rule in [
+        OBSERVE,
+        JOURNAL_APPEND,
+        JOURNAL_POSITIONED,
+        PACK_WRITE,
+        MANIFEST_WRITE,
+        RENAME_SLOT,
+        CUT_BEFORE,
+        CUT_AFTER,
+    ] {
         let dir = "\(w)/case-\(rule)"
         result.unwrap(std.dir.create_dir(h.root, dir))
         let plan = disk_plan(h, disk, dir, rule)
-        let verb = if rule == JOURNAL_POSITIONED {
+        let verb = if rule == JOURNAL_APPEND || rule == JOURNAL_POSITIONED {
             "journal"
+        } else if rule == PACK_WRITE {
+            "pack"
         } else {
             "disk"
         }
@@ -323,11 +345,18 @@ fn disk_laws(h: Host) waits {
                 0
             },
         )
-        if rule == JOURNAL_POSITIONED {
+        if rule == JOURNAL_APPEND || rule == JOURNAL_POSITIONED {
             let mut data = b"abc"
-            list.fill(mut data, 4093, 0u8)
+            list.fill(mut data, 4092, 0u8)
+            list.push(mut data, b'a')
             list.append(mut data, b"abc")
             assert(load(h, "\(dir)/j-17") == data)
+            assert(load(h, "\(dir)/j-bad") == b"abc")
+        } else if rule == PACK_WRITE {
+            assert(load(h, "\(dir)/p-001") == b"abc")
+            assert(load(h, "\(dir)/p-") == b"abc")
+            assert(load(h, "\(dir)/p001") == b"abc")
+            assert(load(h, "\(w)/out") == b"DONE")
         } else {
             let filename = if rule == CUT_BEFORE {
                 "MANIFEST.tmp"
@@ -439,12 +468,12 @@ fn fault_pipes(h: Host) waits {
             ""
         }
         let words = if profile == "disk" {
-            "\(prefix)Lit(\"--hirsel-fault-disk=stdio\"),Lit(\"disk\")"
+            "[\(prefix)Lit(\"--hirsel-fault-disk=stdio\"),Lit(\"disk\")],[\(prefix)Lit(\"--hirsel-fault-disk=stdio\"),Lit(\"journal\"),Lit(\"stdio\")],[\(prefix)Lit(\"--hirsel-fault-disk=stdio\"),Lit(\"pack\"),Lit(\"stdio\")]"
         } else {
-            "Lit(\"--hirsel-fault-fixture=stdio\")"
+            "[Lit(\"--hirsel-fault-fixture=stdio\")]"
         }
         string.push(
-            mut policy, "(\"\(profile)\",Profile(image:\"\(base)/\(image)\",argv0:\"\(profile)\",args:[[\(words)]],env:[],dirs:[(\"work\",\"\(base)/store\")])),",
+            mut policy, "(\"\(profile)\",Profile(image:\"\(base)/\(image)\",argv0:\"\(profile)\",args:[\(words)],env:[],dirs:[(\"work\",\"\(base)/store\")])),",
         )
     }
     string.push(mut policy, "])")
@@ -491,5 +520,12 @@ fn fault_pipes(h: Host) waits {
         0,
     )
     assert(load(h, "\(root)/MANIFEST.a") == b"abc")
+    assert(load(h, "\(root)/p-001") == b"abc")
+    assert(load(h, "\(root)/p-") == b"abc")
+    let mut jdata = b"abc"
+    list.fill(mut jdata, 4092, 0u8)
+    list.push(mut jdata, b'a')
+    list.append(mut jdata, b"abc")
+    assert(load(h, "\(root)/j-17") == jdata)
     note(h, "Exec pipes: Linux \(arch) disk and native W2 passed")
 }

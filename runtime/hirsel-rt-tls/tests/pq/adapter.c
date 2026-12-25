@@ -17,6 +17,27 @@ uint64_t hpq_digest(uint64_t mode, IN(msg), OUT(out)) {
     return 1;
 }
 
+uint64_t hpq_digest_at(
+    uint64_t mode,
+    IN(msg),
+    uint64_t msg_off,
+    uint64_t msg_n,
+    OUT(out),
+    uint64_t out_off,
+    uint64_t out_n
+) {
+    if (msg_off > msg_len || msg_n > msg_len - msg_off) return 0;
+    if (out_off > out_len || out_n > out_len - out_off) return 0;
+    const uint8_t *mp = msg + msg_off;
+    uint8_t *op = out + out_off;
+    if (mode == 256 && out_n == 32) hirsel_core_sha3_256(mp, msg_n, op);
+    else if (mode == 512 && out_n == 64) hirsel_core_sha3_512(mp, msg_n, op);
+    else if (mode == 128) hirsel_core_shake128(mp, msg_n, op, out_n);
+    else if (mode == 0) hirsel_core_shake256(mp, msg_n, op, out_n);
+    else return 0;
+    return 1;
+}
+
 uint64_t hpq_keygen(IN(seed), OUT(ek), OUT(dk)) {
     if (seed_len != 64 || ek_len != 1184 || dk_len != 2400) return 0;
     hirsel_core_mlkem768_keygen(seed, ek, dk);

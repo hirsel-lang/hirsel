@@ -11,7 +11,9 @@ fn eof(mut pipe: ReadHalf) waits {
 }
 
 fn events(mut tx: WriteHalf, mut ack: ReadHalf, plan: Bytes, mode: String) waits {
-    let hold = if mode == "immediate" {
+    let journal = mode == "journal-append" || mode == "journal-positioned"
+    let pack = mode == "pack"
+    let hold = if mode == "immediate" || pack {
         0u64
     } else {
         4u64
@@ -19,21 +21,49 @@ fn events(mut tx: WriteHalf, mut ack: ReadHalf, plan: Bytes, mode: String) waits
     for i in 0u64 .. 8 {
         let event = read(mut ack, 74)
         let name = read(mut ack, int.widen(event[5]))
-        assert(event[0] == [1u8, 4u8, 3u8, 5u8][i / 2])
-        assert(event[1] == [4u8, 4u8, 5u8, 1u8][i / 2])
+        let slot = i / 2
+        if journal {
+            assert(event[0] == [1u8, 1u8, 1u8, 4u8][slot])
+            assert(event[1] == 2u8)
+            assert(name == b"j-17")
+            let ord: u64 = list.word_le(event, 22)
+            assert(ord == [1u64, 2u64, 3u64, 1u64][slot])
+            if slot < 3 {
+                let offset: i64 = list.word_le(event, 46)
+                assert(offset == [0i64, 4095i64, 4096i64][slot])
+            }
+        } else if pack {
+            assert(event[0] == [1u8, 4u8, 1u8, 4u8][slot])
+            assert(event[1] == 3u8)
+            assert(
+                name
+                    == if slot < 2 {
+                        b"p-001"
+                    } else {
+                        b"p-"
+                    },
+            )
+            let ord: u64 = list.word_le(event, 22)
+            assert(ord == [1u64, 1u64, 2u64, 2u64][slot])
+        } else {
+            assert(event[0] == [1u8, 4u8, 3u8, 5u8][slot])
+            assert(event[1] == [4u8, 4u8, 5u8, 1u8][slot])
+        }
         assert(event[2] == 1 + int.narrow(i % 2))
         assert(list.slice(event, 6, 14) == list.slice(plan, 4, 12))
         assert(list.word_le(event, 14) == i + 1)
         if i == hold && mode != "unarmed" {
-            assert(
-                event[3] == 1
-                    && name
+            assert(event[3] == 1)
+            if !journal && !pack {
+                assert(
+                    name
                         == if i == 0 {
                             b"MANIFEST.tmp"
                         } else {
                             b"MANIFEST.a"
                         },
-            )
+                )
+            }
             if mode == "bad-resume" {
                 result.unwrap(std.net.send_all(mut tx, b"\x00", b"", Never))
                 break
@@ -45,13 +75,16 @@ fn events(mut tx: WriteHalf, mut ack: ReadHalf, plan: Bytes, mode: String) waits
     }
 }
 
-fn disk_launch(arm64: bool, output: Stdio) -> Launch {
+fn disk_launch(arm64: bool, phase: Bytes, output: Stdio) -> Launch {
     let mut command: List[Bytes] = []
     if arm64 {
         command = [b"-L", b"/usr/aarch64-linux-gnu", b"../disk"]
     }
     list.push(mut command, b"--hirsel-fault-disk=stdio")
-    list.push(mut command, b"disk")
+    list.push(mut command, clone(phase))
+    if phase != b"disk" {
+        list.push(mut command, b"stdio")
+    }
     Launch(
         program: "disk",
         args: take command,
@@ -65,7 +98,7 @@ fn disk_launch(arm64: bool, output: Stdio) -> Launch {
 fn refused_layout(e: Exec, arm64: bool, plan: Bytes) waits {
     let Ok(
         Spawned(take child, Some(take input), None, Some(take receipts)),
-    ) = exec.spawn(e, disk_launch(arm64, Discard)) else {
+    ) = exec.spawn(e, disk_launch(arm64, b"disk", Discard)) else {
         fail("could not launch discarded-output case")
     }
     let mut p = take child
@@ -81,9 +114,16 @@ fn refused_layout(e: Exec, arm64: bool, plan: Bytes) waits {
 }
 
 fn disk(e: Exec, arm64: bool, plan: Bytes, mode: String) waits {
+    let phase = if mode == "journal-append" || mode == "journal-positioned" {
+        b"journal"
+    } else if mode == "pack" {
+        b"pack"
+    } else {
+        b"disk"
+    }
     let Ok(
         Spawned(take child, Some(take input), Some(take output), Some(take receipts)),
-    ) = exec.spawn(e, disk_launch(arm64, Piped)) else {
+    ) = exec.spawn(e, disk_launch(arm64, phase, Piped)) else {
         fail("could not launch disk fixture")
     }
     let mut p = take child
@@ -102,6 +142,15 @@ fn disk(e: Exec, arm64: bool, plan: Bytes, mode: String) waits {
     } else if mode == "immediate" {
         request[60] = 4
         request[62] = 0
+    } else if mode == "journal-append" {
+        request[60] = 1
+        request[62] = 1
+    } else if mode == "journal-positioned" {
+        request[60] = 2
+        request[62] = 1
+    } else if mode == "pack" {
+        request[60] = 3
+        request[62] = 1
     }
     result.unwrap(std.net.send_all(mut tx, request, b"", Never))
     if !bad_plan {
@@ -117,7 +166,12 @@ fn disk(e: Exec, arm64: bool, plan: Bytes, mode: String) waits {
         }
     }
     let _ = take tx
-    let success = mode == "immediate" || mode == "unarmed" || mode == "deferred"
+    let success = mode == "immediate"
+        || mode == "unarmed"
+        || mode == "deferred"
+        || mode == "journal-append"
+        || mode == "journal-positioned"
+        || mode == "pack"
     if success {
         assert(read(mut rx, 4) == b"DONE")
     }
@@ -171,7 +225,18 @@ pub fn main(argv: Args, e: Exec) -> Result[(), Exit] waits {
     let plan = result.unwrap(std.hex.decode_string(option.unwrap(args.get(argv, 0))))
     let arm64 = args.get(argv, 1) == Some("arm64")
     refused_layout(e, arm64, plan)
-    for mode in ["image", "root", "bad-arm", "unarmed", "immediate", "deferred", "bad-resume"] {
+    for mode in [
+        "image",
+        "root",
+        "bad-arm",
+        "unarmed",
+        "immediate",
+        "deferred",
+        "bad-resume",
+        "journal-append",
+        "journal-positioned",
+        "pack",
+    ] {
         disk(e, arm64, plan, mode)
     }
     w2(e)

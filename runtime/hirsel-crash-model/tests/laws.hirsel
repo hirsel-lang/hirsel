@@ -265,10 +265,418 @@ fn fault_trace(f: Foreign[Host], seed: u64) -> (u64, u64) waits {
 
 @test
 fn seeded_fault_replay(f: Foreign[Host]) waits {
-    assert(fault_trace(f, 0) == (7u64, 5u64))
+    let first = fault_trace(f, 0)
+    assert(first == (7u64, 5u64))
+    let mut distinct = 1u64
     for seed in 1 .. 8u64 {
-        assert(fault_trace(f, seed) == fault_trace(f, seed))
+        let got = fault_trace(f, seed)
+        assert(got == fault_trace(f, seed))
+        if got != first {
+            distinct += 1
+        }
     }
+    assert(distinct >= 2)
+}
+
+fn prng_step(mut state: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state
+}
+
+fn oracle_read(f: Foreign[Host], s: FileSystem, name: Bytes) -> Option[Bytes] waits {
+    let r = issue(f, s, 0, 0, 0, name, [], 0)
+    if r.tag == 1 {
+        return None
+    }
+    assert(r.tag == 0 && r.value > 0)
+    let id = r.value
+    let got = issue(f, s, 1, 0, id, [], [], 4096)
+    assert(got.tag == 0)
+    let _ = step(f, s, 3, id, [])
+    Some(clone(list.slice(got.data, 0, got.value)))
+}
+
+fn bytes_equal_range(a: Bytes, b: Bytes, at: u64, n: u64) -> bool {
+    if at + n > list.len(a) || at + n > list.len(b) {
+        return false
+    }
+    for i in 0 .. n {
+        if a[at + i] != b[at + i] {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_recovered_bytes(
+    rec: Bytes,
+    stable: Bytes,
+    live: Bytes,
+    truncated: bool,
+    direct: bool,
+    damaged: bool,
+    dseed: u64,
+) -> bool {
+    if !damaged || truncated || live == stable {
+        return rec == stable
+    }
+    let old_len = list.len(stable)
+    let live_len = list.len(live)
+    let rec_len = list.len(rec)
+    if direct && (dseed & 0x4000000000000000u64) != 0 {
+        let mut expected = clone(stable)
+        let mut idx = 0u64
+        let mut at = 0u64
+        while at < live_len {
+            let n = if live_len - at < 512 {
+                live_len - at
+            } else {
+                512u64
+            }
+            let dirty = at + n > old_len || !bytes_equal_range(stable, live, at, n)
+            if dirty {
+                if idx < 62 && ((dseed >> idx) & 1u64) != 0 {
+                    while list.len(expected) < at + n {
+                        list.push(mut expected, 0u8)
+                    }
+                    for j in 0 .. n {
+                        expected[at + j] = live[at + j]
+                    }
+                }
+                idx += 1
+            }
+            at += 512
+        }
+        return rec == expected
+    }
+    if rec_len < old_len || rec_len > live_len {
+        return false
+    }
+    let mut at = 0u64
+    while at < old_len {
+        let n = if old_len - at < 512 {
+            old_len - at
+        } else {
+            512u64
+        }
+        let matches_old = bytes_equal_range(rec, stable, at, n)
+        let matches_live = at + n <= live_len && bytes_equal_range(rec, live, at, n)
+        if !matches_old && !matches_live {
+            return false
+        }
+        at += 512
+    }
+    let mut saw_zero_tail = false
+    for i in old_len .. rec_len {
+        if saw_zero_tail {
+            if rec[i] != 0u8 {
+                return false
+            }
+        } else if rec[i] != live[i] {
+            if rec[i] == 0u8 {
+                saw_zero_tail = true
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+type CrashOracle {
+    dir_stable: List[u64],
+    dir_live: List[u64],
+    nodes_stable: List[Bytes],
+    nodes_live: List[Bytes],
+    nodes_trunc: List[bool],
+    nodes_direct: List[bool],
+    pend_src: List[u64],
+    pend_dst: List[u64],
+    pend_ino: List[u64],
+    pend_old: List[u64],
+}
+
+fn run_crash_trial(
+    f: Foreign[Host],
+    seed: u64,
+    damaged: bool,
+    dseed: u64,
+    mut ops_seen: List[bool],
+) -> (List[Option[Bytes]], CrashOracle) waits {
+    let names: List[Bytes] = [b"a", b"b", b"c"]
+    let s = start(f, 0)
+    let mut o = CrashOracle(
+        dir_stable: [0u64, 0u64, 0u64],
+        dir_live: [0u64, 0u64, 0u64],
+        nodes_stable: [b""],
+        nodes_live: [b""],
+        nodes_trunc: [false],
+        nodes_direct: [false],
+        pend_src: [],
+        pend_dst: [],
+        pend_ino: [],
+        pend_old: [],
+    )
+    let mut rng = seed + 1
+    let mut steps = 0u64
+    while steps < 12 {
+        steps += 1
+        let draw = prng_step(mut rng)
+        let kind = draw % 7
+        let slot = (draw >> 8) % 3
+        let tag: u8 = int.truncate(33 + ((draw >> 16) % 90))
+        if list.len(o.pend_src) >= 7 {
+            let _ = step(f, s, 17, 0, [])
+            o.dir_stable = clone(o.dir_live)
+            o.pend_src = []
+            o.pend_dst = []
+            o.pend_ino = []
+            o.pend_old = []
+            ops_seen[5] = true
+            continue
+        }
+        if kind == 0 {
+            let id = open(f, s, names[slot], 5)
+            let sectors = 1 + ((draw >> 24) % 3)
+            let payload = list.filled(sectors * 512, tag)
+            put(f, s, id, payload)
+            let _ = step(f, s, 3, id, [])
+            if o.dir_live[slot] == 0 {
+                let ino = list.len(o.nodes_stable)
+                list.push(mut o.nodes_stable, clone(payload))
+                list.push(mut o.nodes_live, clone(payload))
+                list.push(mut o.nodes_trunc, false)
+                list.push(mut o.nodes_direct, true)
+                o.dir_live[slot] = ino
+                list.push(mut o.pend_src, 3u64)
+                list.push(mut o.pend_dst, slot)
+                list.push(mut o.pend_ino, ino)
+                list.push(mut o.pend_old, 0u64)
+            } else {
+                let ino = o.dir_live[slot]
+                if !list.is_empty(o.nodes_stable[ino]) {
+                    o.nodes_trunc[ino] = true
+                }
+                o.nodes_direct[ino] = true
+                o.nodes_live[ino] = clone(payload)
+                o.nodes_stable[ino] = clone(payload)
+            }
+            ops_seen[0] = true
+        } else if kind == 1 {
+            let existing = o.dir_live[slot] != 0
+            let mode: u8 = if existing && ((draw >> 24) & 1u64) == 0 {
+                4u8
+            } else {
+                2u8
+            }
+            let id = open(f, s, names[slot], mode)
+            let size = if existing && o.nodes_direct[o.dir_live[slot]] {
+                (1 + ((draw >> 25) % 3)) * 512
+            } else {
+                1 + ((draw >> 25) % 600)
+            }
+            let payload = list.filled(size, tag)
+            put(f, s, id, payload)
+            let _ = step(f, s, 3, id, [])
+            if !existing {
+                let ino = list.len(o.nodes_stable)
+                list.push(mut o.nodes_stable, b"")
+                list.push(mut o.nodes_live, clone(payload))
+                list.push(mut o.nodes_trunc, false)
+                list.push(mut o.nodes_direct, false)
+                o.dir_live[slot] = ino
+                list.push(mut o.pend_src, 3u64)
+                list.push(mut o.pend_dst, slot)
+                list.push(mut o.pend_ino, ino)
+                list.push(mut o.pend_old, 0u64)
+            } else {
+                let ino = o.dir_live[slot]
+                if mode == 2u8 {
+                    let mut buf = clone(o.nodes_live[ino])
+                    list.append(mut buf, payload)
+                    o.nodes_live[ino] = take buf
+                } else {
+                    let mut buf = clone(o.nodes_live[ino])
+                    while list.len(buf) < size {
+                        list.push(mut buf, 0u8)
+                    }
+                    for j in 0 .. size {
+                        buf[j] = tag
+                    }
+                    o.nodes_live[ino] = take buf
+                }
+            }
+            ops_seen[0] = true
+        } else if kind == 2 {
+            let id = open(f, s, names[slot], 1)
+            let _ = step(f, s, 3, id, [])
+            if o.dir_live[slot] == 0 {
+                let ino = list.len(o.nodes_stable)
+                list.push(mut o.nodes_stable, b"")
+                list.push(mut o.nodes_live, b"")
+                list.push(mut o.nodes_trunc, false)
+                list.push(mut o.nodes_direct, false)
+                o.dir_live[slot] = ino
+                list.push(mut o.pend_src, 3u64)
+                list.push(mut o.pend_dst, slot)
+                list.push(mut o.pend_ino, ino)
+                list.push(mut o.pend_old, 0u64)
+            } else {
+                let ino = o.dir_live[slot]
+                if !list.is_empty(o.nodes_stable[ino]) {
+                    o.nodes_trunc[ino] = true
+                }
+                o.nodes_live[ino] = b""
+            }
+            ops_seen[1] = true
+        } else if kind == 3 && o.dir_live[slot] != 0 {
+            let _ = step(f, s, 8, 0, names[slot])
+            let ino = o.dir_live[slot]
+            o.dir_live[slot] = 0
+            list.push(mut o.pend_src, slot)
+            list.push(mut o.pend_dst, 3u64)
+            list.push(mut o.pend_ino, ino)
+            list.push(mut o.pend_old, 0u64)
+            ops_seen[2] = true
+        } else if kind == 4 && o.dir_live[slot] != 0 {
+            let dst = (slot + 1 + ((draw >> 24) % 2)) % 3
+            let mut pair = clone(names[slot])
+            list.push(mut pair, 0u8)
+            list.append(mut pair, names[dst])
+            let _ = step(f, s, 14, 0, pair)
+            let ino = o.dir_live[slot]
+            let old = o.dir_live[dst]
+            o.dir_live[slot] = 0
+            o.dir_live[dst] = ino
+            list.push(mut o.pend_src, slot)
+            list.push(mut o.pend_dst, dst)
+            list.push(mut o.pend_ino, ino)
+            list.push(mut o.pend_old, old)
+            ops_seen[3] = true
+        } else if kind == 5 && o.dir_live[slot] != 0 {
+            let id = open(f, s, names[slot], 0)
+            let _ = step(f, s, 16, id, [])
+            let _ = step(f, s, 3, id, [])
+            let ino = o.dir_live[slot]
+            o.nodes_stable[ino] = clone(o.nodes_live[ino])
+            o.nodes_trunc[ino] = false
+            ops_seen[4] = true
+        } else if kind == 6 {
+            let _ = step(f, s, 17, 0, [])
+            o.dir_stable = clone(o.dir_live)
+            o.pend_src = []
+            o.pend_dst = []
+            o.pend_ino = []
+            o.pend_old = []
+            ops_seen[5] = true
+        }
+    }
+    if damaged {
+        damage(s, dseed)
+    }
+    phase(s, 2)
+    let mut snap: List[Option[Bytes]] = []
+    for name in names {
+        list.push(mut snap, oracle_read(f, s, name))
+    }
+    (take snap, take o)
+}
+
+fn snapshot_matches_oracle(
+    snap: List[Option[Bytes]],
+    o: CrashOracle,
+    damaged: bool,
+    dseed: u64,
+) -> bool {
+    let k = list.len(o.pend_src)
+    let limit = if damaged {
+        1u64 << k
+    } else {
+        1u64
+    }
+    for mask in 0 .. limit {
+        let mut cand = clone(o.dir_stable)
+        let mut valid_dir = true
+        for j in 0 .. k {
+            if ((mask >> j) & 1u64) != 0 {
+                let src = o.pend_src[j]
+                let dst = o.pend_dst[j]
+                let ino = o.pend_ino[j]
+                let old = o.pend_old[j]
+                if (src != 3 && cand[src] != ino) || (dst != 3 && cand[dst] != old) {
+                    valid_dir = false
+                    break
+                }
+                if src != 3 {
+                    cand[src] = 0
+                }
+                if dst != 3 {
+                    cand[dst] = ino
+                }
+            }
+        }
+        if !valid_dir {
+            continue
+        }
+        let mut all_ok = true
+        for slot in 0 .. 3u64 {
+            let ino = cand[slot]
+            match view snap[slot] {
+                None => {
+                    if ino != 0 {
+                        all_ok = false
+                    }
+                },
+                Some(got) => {
+                    if ino == 0
+                        || !valid_recovered_bytes(
+                            clone(got),
+                            o.nodes_stable[ino],
+                            o.nodes_live[ino],
+                            o.nodes_trunc[ino],
+                            o.nodes_direct[ino],
+                            damaged,
+                            dseed,
+                        ) {
+                        all_ok = false
+                    }
+                },
+            }
+        }
+        if all_ok {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn seeded_crash_consistency_oracle(f: Foreign[Host]) waits {
+    let mut ops_seen: List[bool] = [false, false, false, false, false, false]
+    let mut unique_snaps: List[List[Option[Bytes]]] = []
+    for trial in 0 .. 18u64 {
+        let damaged = trial >= 4
+        let dseed = if trial < 4 {
+            0u64
+        } else if trial < 12 {
+            0x4000000000000000u64 | (trial - 4)
+        } else {
+            trial * 37 + 5
+        }
+        let (snap, oracle) = run_crash_trial(f, trial * 131 + 7, damaged, dseed, mut ops_seen)
+        assert(snapshot_matches_oracle(snap, oracle, damaged, dseed))
+        let (replay, _) = run_crash_trial(f, trial * 131 + 7, damaged, dseed, mut ops_seen)
+        assert(snap == replay)
+        if !list.contains(unique_snaps, snap) {
+            list.push(mut unique_snaps, take snap)
+        }
+    }
+    for hit in ops_seen {
+        assert(hit)
+    }
+    assert(list.len(unique_snaps) >= 6)
 }
 
 @test

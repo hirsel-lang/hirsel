@@ -21,6 +21,14 @@ fn address(mut rx: ReadHalf) -> Addr waits {
     net.localhost(int.narrow(port))
 }
 
+fn pattern_bytes(n: u64, shift: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut out, int.truncate((i + shift) % 251))
+    }
+    take out
+}
+
 fn exchange(
     n: Net,
     mut origin: Listener,
@@ -29,37 +37,64 @@ fn exchange(
     mut rx: ReadHalf,
     arm: bool,
     reset: bool,
+    req_len: u64,
+    cut_offset: u64,
+    tail: Bytes,
+    half_close: bool,
+    bidirectional: bool,
 ) waits {
     let (cr, cw) = net.split(result.unwrap(host.connect(n, addr, Never)))
     let mut reader = take cr
-    let mut writer = take cw
+    let mut w = take cw
     let (conn, _) = result.unwrap(host.accept(mut origin, Never))
     let (sr, sw) = net.split(take conn)
     let mut request = take sr
     let mut response = take sw
-    result.unwrap(std.net.send_all(mut writer, b"request", b"", Never))
-    assert(read(mut request, 7) == b"request")
-    // Cross several buffers, then truncate a declared eight-byte record at four.
-    let mut prefix: Bytes = []
-    for i in 0u64 .. 65539 {
-        list.push(mut prefix, int.truncate(i % 251))
+    let first_req = pattern_bytes(req_len, 11)
+    result.unwrap(std.net.send_all(mut w, first_req, b"", Never))
+    assert(read(mut request, req_len) == first_req)
+    if bidirectional {
+        let ping = pattern_bytes(257, 73)
+        result.unwrap(std.net.send_all(mut response, ping, b"", Never))
+        assert(read(mut reader, 257) == ping)
+        let second_req = pattern_bytes(4099, 137)
+        result.unwrap(std.net.send_all(mut w, second_req, b"", Never))
+        assert(read(mut request, 4099) == second_req)
     }
-    list.append(mut prefix, b"\x17\x03\x03\x00\x08")
-    result.unwrap(std.net.send_all(mut response, prefix, b"tail", Never))
+    let writer: Option[WriteHalf] = if half_close {
+        let _ = take w
+        let mut req_end: Bytes = list.with_capacity(1)
+        assert(result.unwrap(host.recv_bounded(mut request, mut req_end, 1, Never)) == 0)
+        None
+    } else {
+        Some(take w)
+    }
+    let mut prefix = pattern_bytes(cut_offset, 0)
+    if !list.is_empty(tail) {
+        list.append(mut prefix, b"\x17\x03\x03\x00\x08")
+    }
+    if !list.is_empty(prefix) || !list.is_empty(tail) {
+        result.unwrap(std.net.send_all(mut response, prefix, tail, Never))
+    }
     if arm {
         result.unwrap(std.net.send_all(mut tx, b"R", b"", Never))
         assert(read(mut rx, 6) == b"ARMED\n")
     }
     let _ = take response
     let _ = take request
-    assert(read(mut reader, list.len(prefix)) == prefix)
-    assert(read(mut reader, 4) == b"tail")
+    if !list.is_empty(prefix) {
+        assert(read(mut reader, list.len(prefix)) == prefix)
+    }
+    if !list.is_empty(tail) {
+        assert(read(mut reader, list.len(tail)) == tail)
+    }
     let mut end: Bytes = list.with_capacity(1)
     match host.recv_bounded(mut reader, mut end, 1, Never) {
         Error(Reset) => assert(reset),
         Ok(0) => assert(!reset),
         _ => fail("expected reset or FIN after exact prefix"),
     }
+    let _ = take writer
 }
 
 fn run(e: Exec, n: Net, arm64: bool, mode: String) waits {
@@ -89,10 +124,32 @@ fn run(e: Exec, n: Net, arm64: bool, mode: String) waits {
     let mut rx = take output
     let mut err = take errors
     let proxy = address(mut rx)
-    for i in 0u64 .. 3 {
-        let arm = mode == "manual" && i == 1
+    let cases: List[
+        (u64, u64, Bytes, bool, bool),
+    ] = [
+        (7u64, 0u64, b"", false, false),
+        (7u64, 1u64, b"x", true, false),
+        (16384u64, 16384u64, b"tail", false, true),
+        (7u64, 65539u64, b"tail", false, false),
+    ]
+    for i in 0u64 .. list.len(cases) {
+        let (req_len, cut_offset, tail, half_close, bidirectional) = cases[i]
+        let arm = mode == "manual" && (i == 1 || i == 3)
         let reset = arm || mode == "always" || (mode == "once" && i == 0)
-        exchange(n, mut origin, proxy, mut tx, mut rx, arm, reset)
+        exchange(
+            n,
+            mut origin,
+            proxy,
+            mut tx,
+            mut rx,
+            arm,
+            reset,
+            req_len,
+            cut_offset,
+            clone(tail),
+            half_close,
+            bidirectional,
+        )
     }
     // EOF must stop both idle and actively forwarding instances.
     if mode == "manual" {

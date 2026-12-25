@@ -32,6 +32,38 @@ static int receive_size(uint16_t bound) {
     return 0;
 }
 
+static void udp_packet(byte *row, word pos, word n, uint8_t last_octet, uint16_t dst_port) {
+    memset(row, 0, 48);
+    memcpy(row + 8, &pos, 8);
+    memcpy(row + 16, &n, 8);
+    row[26] = 127;
+    row[29] = last_octet;
+    memcpy(row + 42, &dst_port, 2);
+}
+
+static void check_udp_batch(void *ctx, word socket) {
+    hirsel_buffer payload = VIEW("alpha-beta--gamma");
+    byte rows[4 * 48];
+    udp_packet(rows + 0 * 48, 0, 5, 1, port);
+    udp_packet(rows + 1 * 48, 6, 4, 1, port);
+    udp_packet(rows + 2 * 48, 10, 0, 1, port);
+    udp_packet(rows + 3 * 48, 12, 5, 1, port);
+    hirsel_buffer batch = {rows, 4, 0};
+    hirsel_outcome sent = hirsel_core_host_udp_send(ctx, socket, &payload, &batch, 0, 0, 0, 1);
+    assert(!sent.error && sent.value == 4 && sent.written == 4);
+    const char *want[] = {"alpha", "beta", "", "gamma"};
+    const ssize_t want_len[] = {5, 4, 0, 5};
+    char buf[16];
+    for (int i = 0; i < 4; i++) {
+        ssize_t got = recv(receiver, buf, sizeof buf, MSG_DONTWAIT);
+        assert(got == want_len[i] && (!got || !memcmp(buf, want[i], (size_t)got)));
+    }
+    assert(recv(receiver, buf, sizeof buf, MSG_DONTWAIT) < 0);
+    udp_packet(rows + 1 * 48, 15, 4, 1, port);
+    assert(hirsel_core_host_udp_send(ctx, socket, &payload, &batch, 0, 0, 0, 1).error == 2);
+    assert(recv(receiver, buf, sizeof buf, MSG_DONTWAIT) < 0);
+}
+
 static byte root(void *ctx, word *cfg, byte *out) {
     (void)out;
     runs++;
@@ -102,10 +134,12 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(recv(receiver,received,4,MSG_DONTWAIT) < 0);
     packets.len=1;
     assert(SEND().value == 1 && recv(receiver,received,4,MSG_DONTWAIT) == 4 && !memcmp(received,"sent",4));
+    check_udp_batch(ctx, udp.value);
     hirsel_core_socket_drop(ctx,udp.value);
     assert(SEND().error == 2);
     udp.value = hirsel_core_host_udp_open(ctx,net,false,options,1).value;
     assert(udp.value && SEND().value == 1 && recv(receiver,received,4,MSG_DONTWAIT) == 4);
+    check_udp_batch(ctx, udp.value);
     hirsel_buffer label=VIEW("r"), path=VIEW("socket"), escape=VIEW("../socket"), other=VIEW("other");
     assert(hirsel_core_host_listen_unix(ctx,net,&label,&escape,8,0).error == 2);
     assert(hirsel_core_host_listen_unix(ctx,net,&label,&other,8,0).error == 2);
