@@ -438,7 +438,9 @@ fn check_past_broken(
     settled: Map[String, bool],
     member: u64,
     include_tests: bool,
+    report_ids: List[String],
     std_bytes: Bytes,
+    mut reads: check.SourceReads,
     mut broken: List[(String, String)],
 ) -> Result[Option[check.AuditCheckOutput], String] waits {
     let mut reference: Option[check_revision.Reference] = None
@@ -477,7 +479,19 @@ fn check_past_broken(
     }
     if let Ok(
         _,
-    ) = check_graph(d, mut reference, overrides, ws, libraries, kept, None, [], std_bytes) {
+    ) = check_trial_graph(
+        d,
+        mut reference,
+        overrides,
+        ws,
+        libraries,
+        kept,
+        map.new(),
+        [],
+        [],
+        std_bytes,
+        mut reads,
+    ) {
         return Ok(None)
     }
     let mut failed: Map[String, bool] = map.new()
@@ -485,16 +499,18 @@ fn check_past_broken(
     for id in kept {
         if let Error(
             take why,
-        ) = check_graph(
+        ) = check_trial_graph(
             d,
             mut reference,
             overrides,
             ws,
             libraries,
             [clone(id)],
-            None,
+            map.new(),
+            [],
             [],
             std_bytes,
+            mut reads,
         ) {
             map.insert(mut failed, clone(id), true)
             list.push(mut reasons, (clone(id), take why))
@@ -520,8 +536,156 @@ fn check_past_broken(
         }
     }
     Ok(Some(
-        check_graph(d, mut reference, overrides, ws, libraries, roots, None, bounds, std_bytes)?,
+        check_trial_graph(
+            d,
+            mut reference,
+            overrides,
+            ws,
+            libraries,
+            roots,
+            map.new(),
+            bounds,
+            report_ids,
+            std_bytes,
+            mut reads,
+        )?,
     ))
+}
+
+fn same_binding_dep(a: pkg_resolve.DepEntry, b: pkg_resolve.DepEntry) -> bool {
+    a.alias == b.alias
+        && a.kind == b.kind
+        && a.package_name == b.package_name
+        && a.major == b.major
+        && a.path == b.path
+        && a.root == b.root
+        && a.locator == b.locator
+        && a.reference == b.reference
+        && a.inherited == b.inherited
+}
+
+fn same_binding_list(a: List[pkg_resolve.DepEntry], b: List[pkg_resolve.DepEntry]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for k in 0u64 .. list.len(a) {
+        if !same_binding_dep(a[k], b[k]) {
+            return false
+        }
+    }
+    true
+}
+
+fn member_reaches_unsettled(
+    ws: pkg_resolve.DepWorkspace,
+    libraries: Map[String, Library],
+    settled: Map[String, bool],
+    root_idx: u64,
+    include_tests: bool,
+) -> Result[bool, String] {
+    let mut pending: List[String] = [clone(ws.members[root_idx].id)]
+    let mut seen: Map[String, bool] = map.new()
+    let mut at = 0u64
+    while at < list.len(pending) {
+        let id = clone(pending[at])
+        at += 1
+        if map.contains(seen, id) {
+            continue
+        }
+        map.insert(mut seen, clone(id), true)
+        if let Some(i) = option.copied(map.get(ws.by_id, id)) {
+            for edge in member_edges(ws, ws.members[i], include_tests && i == root_idx)? {
+                list.push(mut pending, clone(edge.id))
+            }
+        } else if let Some(lib) = map.get(libraries, id) {
+            if !map.contains(settled, id) {
+                return Ok(true)
+            }
+            for b in lib.bindings {
+                list.push(mut pending, clone(b.id))
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn merge_audit_output(
+    found: check.AuditCheckOutput,
+    mut masks: Map[String, u32],
+    mut seen: Map[String, bool],
+    mut violations: List[check.AuditViolationInfo],
+) {
+    for card in found.cards {
+        let prior = option.unwrap_or(option.copied(map.get(masks, card.id)), 0u32)
+        map.insert(mut masks, clone(card.id), prior | card.kinds_mask)
+    }
+    for item in found.violations {
+        if !map.contains(seen, item.message) {
+            map.insert(mut seen, clone(item.message), true)
+            list.push(mut violations, clone(item))
+        }
+    }
+}
+
+fn check_member_with_fallback(
+    d: Dir,
+    overrides: Map[String, Bytes],
+    ws: pkg_resolve.DepWorkspace,
+    libraries: Map[String, Library],
+    settled: Map[String, bool],
+    member: u64,
+    with_tests: bool,
+    report_ids: List[String],
+    std_bytes: Bytes,
+    mut reads: check.SourceReads,
+    mut broken: List[(String, String)],
+    mut masks: Map[String, u32],
+    mut seen: Map[String, bool],
+    mut violations: List[check.AuditViolationInfo],
+) -> Result[(), dep_edit_core.Refusal] waits {
+    let mut reference: Option[check_revision.Reference] = None
+    let mut tested: Map[u64, bool] = map.new()
+    if with_tests {
+        map.insert(mut tested, member, true)
+    }
+    let checked = check_trial_graph(
+        d,
+        mut reference,
+        overrides,
+        ws,
+        libraries,
+        [clone(ws.members[member].id)],
+        tested,
+        [],
+        report_ids,
+        std_bytes,
+        mut reads,
+    )
+    let found = match checked {
+        Ok(take found) => take found,
+        Error(why) => {
+            let past = check_past_broken(
+                d,
+                overrides,
+                ws,
+                libraries,
+                settled,
+                member,
+                with_tests,
+                report_ids,
+                std_bytes,
+                mut reads,
+                mut broken,
+            )
+                ?=> |why| dep_edit_core.failed("package_check_failed", why)
+            let Some(take found) = past else {
+                return Error(dep_edit_core.failed("package_check_failed", why))
+            }
+            take found
+        },
+    }
+    merge_audit_output(found, mut masks, mut seen, mut violations)
+    Ok(())
 }
 
 /// Names on stderr each library a trial could not compile and left alone.
@@ -536,13 +700,15 @@ fn with_broken(take out: render.Output, broken: List[(String, String)]) -> rende
     take shown
 }
 
-/// Resolves the workspace as `manifests` would leave it, checks every declared member and
-/// derives the locks. A test edit derives only the test lock.
+/// Resolves the workspace as `manifests` would leave it, checks affected members and ceilings,
+/// and derives the locks. A test edit derives only the test lock.
 fn trial(
     site: driver.Site,
     t: Dir,
     tools: Result[Dir, String],
+    old_ws: pkg_resolve.DepWorkspace,
     manifests: List[pkg_resolve.Edit],
+    focus_ids: List[String],
     tests: bool,
     opts: EditOptions,
     store: Option[Dir],
@@ -647,53 +813,277 @@ fn trial(
     let mut violations: List[check.AuditViolationInfo] = []
     let mut masks: Map[String, u32] = map.new()
     let mut seen: Map[String, bool] = map.new()
-    let mut reference: Option[check_revision.Reference] = None
-    for i in 0u64 .. list.len(ws.members) {
-        if reaches_open(ws, i) {
+    let mut focus_set: Map[String, bool] = map.new()
+    for id in focus_ids {
+        map.insert(mut focus_set, clone(id), true)
+    }
+    let member_count = list.len(ws.members)
+    let mut open_member: List[bool] = list.with_capacity(member_count)
+    let mut binding_changed: List[bool] = list.with_capacity(member_count)
+    for i in 0u64 .. member_count {
+        let is_open = reaches_open(ws, i)
+        list.push(mut open_member, is_open)
+        if is_open {
+            list.push(mut binding_changed, false)
             continue
         }
-        let mut api: Option[source.api.Surface] = None
-        let checked = check_member(
+        let changed = match option.copied(map.get(old_ws.by_id, ws.members[i].id)) {
+            None => true,
+            Some(old_i) => {
+                let deps_same = same_binding_list(ws.members[i].deps, old_ws.members[old_i].deps)
+                let tests_same = !with_tests
+                    || same_binding_list(ws.members[i].test_deps, old_ws.members[old_i].test_deps)
+                if !deps_same || !tests_same {
+                    true
+                } else {
+                    member_reaches_unsettled(ws, libraries, settled, i, with_tests)
+                        ?=> |why| dep_edit_core.failed("package_check_failed", why)
+                }
+            },
+        }
+        list.push(mut binding_changed, changed)
+    }
+    let mut propagated = true
+    while propagated {
+        propagated = false
+        for i in 0u64 .. member_count {
+            if open_member[i] || binding_changed[i] {
+                continue
+            }
+            let edges = member_edges(ws, ws.members[i], with_tests)
+                ?=> |why| dep_edit_core.failed("package_check_failed", why)
+            for edge in edges {
+                if let Some(j) = option.copied(map.get(ws.by_id, edge.id)) {
+                    if binding_changed[j] {
+                        binding_changed[i] = true
+                        propagated = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let mut affected: List[u64] = []
+    let mut ceiling_only: List[(String, Edge)] = []
+    let mut ceiling_members: List[u64] = []
+    for i in 0u64 .. member_count {
+        if open_member[i] {
+            continue
+        }
+        if binding_changed[i] {
+            list.push(mut affected, i)
+            continue
+        }
+        let Some(old_i) = option.copied(map.get(old_ws.by_id, ws.members[i].id)) else {
+            continue
+        }
+        let mut old_masks: Map[(String, String), u32] = map.new()
+        for dep in old_ws.members[old_i].deps {
+            map.insert(mut old_masks, ("dependencies", clone(dep.alias)), dep.authority_mask)
+        }
+        if with_tests {
+            for dep in old_ws.members[old_i].test_deps {
+                map.insert(
+                    mut old_masks,
+                    ("tests.dependencies", clone(dep.alias)),
+                    dep.authority_mask,
+                )
+            }
+        }
+        let edges = member_edges(ws, ws.members[i], with_tests)
+            ?=> |why| dep_edit_core.failed("package_check_failed", why)
+        let mut added_member = false
+        for edge in edges {
+            let Some(mask) = edge.ceiling else {
+                continue
+            }
+            let prior = option.copied(map.get(old_masks, (clone(edge.field), clone(edge.alias))))
+            if prior != Some(mask) || map.contains(focus_set, edge.id) {
+                list.push(mut ceiling_only, (clone(ws.members[i].manifest_rel), clone(edge)))
+                if !added_member {
+                    list.push(mut ceiling_members, i)
+                    added_member = true
+                }
+            }
+        }
+    }
+    if list.is_empty(affected) && list.is_empty(ceiling_only) {
+        return Ok(Trial(
+            edits: take edits,
+            lock: take lock,
+            pruned: take pruned,
+            violations: take violations,
+            masks: take masks,
+            broken: take broken,
+        ))
+    }
+    let mut reads = check.source_reads_cached(false, check.empty_parse_cache())
+    let mut reference: Option[check_revision.Reference] = None
+    if !list.is_empty(affected) {
+        let mut depended_on: Map[u64, bool] = map.new()
+        let mut walk_pending: List[u64] = clone(affected)
+        let mut walk_seen: Map[u64, bool] = map.new()
+        let mut at = 0u64
+        while at < list.len(walk_pending) {
+            let i = walk_pending[at]
+            at += 1
+            if map.contains(walk_seen, i) {
+                continue
+            }
+            map.insert(mut walk_seen, i, true)
+            let edges = member_edges(ws, ws.members[i], with_tests)
+                ?=> |why| dep_edit_core.failed("package_check_failed", why)
+            for edge in edges {
+                if let Some(j) = option.copied(map.get(ws.by_id, edge.id)) {
+                    map.insert(mut depended_on, j, true)
+                    list.push(mut walk_pending, j)
+                }
+            }
+        }
+        let mut roots: List[String] = []
+        let mut root_set: Map[String, bool] = map.new()
+        let mut unified_tested: Map[u64, bool] = map.new()
+        let mut separate_tests: List[u64] = []
+        for i in affected {
+            let id = clone(ws.members[i].id)
+            if !map.contains(root_set, id) {
+                map.insert(mut root_set, clone(id), true)
+                list.push(mut roots, take id)
+            }
+            if with_tests
+                && (
+                    !list.is_empty(ws.members[i].test_sources)
+                        || !list.is_empty(ws.members[i].test_deps)
+                ) {
+                if !map.contains(depended_on, i) {
+                    map.insert(mut unified_tested, i, true)
+                } else {
+                    list.push(mut separate_tests, i)
+                }
+            }
+        }
+        for (_, edge) in ceiling_only {
+            if !map.contains(root_set, edge.id) {
+                map.insert(mut root_set, clone(edge.id), true)
+                list.push(mut roots, clone(edge.id))
+            }
+        }
+        match check_trial_graph(
             d,
             mut reference,
             overrides,
             ws,
             libraries,
-            i,
-            with_tests,
+            roots,
+            unified_tested,
+            ceiling_only,
+            focus_ids,
             std_bytes,
-            mut api,
-        )
-        let found = match checked {
-            Ok(take found) => take found,
-            Error(why) => {
-                let past = check_past_broken(
-                    d,
-                    overrides,
-                    ws,
-                    libraries,
-                    settled,
-                    i,
-                    with_tests,
-                    std_bytes,
-                    mut broken,
-                )
-                    ?=> |why| dep_edit_core.failed("package_check_failed", why)
-                let Some(take found) = past else {
-                    return Error(dep_edit_core.failed("package_check_failed", why))
+            mut reads,
+        ) {
+            Ok(take found) => {
+                merge_audit_output(found, mut masks, mut seen, mut violations)
+                for i in separate_tests {
+                    check_member_with_fallback(
+                        d,
+                        overrides,
+                        ws,
+                        libraries,
+                        settled,
+                        i,
+                        true,
+                        focus_ids,
+                        std_bytes,
+                        mut reads,
+                        mut broken,
+                        mut masks,
+                        mut seen,
+                        mut violations,
+                    )?
                 }
-                take found
+            },
+            Error(_) => {
+                for i in affected {
+                    check_member_with_fallback(
+                        d,
+                        overrides,
+                        ws,
+                        libraries,
+                        settled,
+                        i,
+                        with_tests,
+                        focus_ids,
+                        std_bytes,
+                        mut reads,
+                        mut broken,
+                        mut masks,
+                        mut seen,
+                        mut violations,
+                    )?
+                }
+                for i in ceiling_members {
+                    check_member_with_fallback(
+                        d,
+                        overrides,
+                        ws,
+                        libraries,
+                        settled,
+                        i,
+                        with_tests,
+                        focus_ids,
+                        std_bytes,
+                        mut reads,
+                        mut broken,
+                        mut masks,
+                        mut seen,
+                        mut violations,
+                    )?
+                }
             },
         }
-        for card in found.cards {
-            let prior = option.unwrap_or(option.copied(map.get(masks, card.id)), 0u32)
-            map.insert(mut masks, clone(card.id), prior | card.kinds_mask)
-        }
-        for item in found.violations {
-            if !map.contains(seen, item.message) {
-                map.insert(mut seen, clone(item.message), true)
-                list.push(mut violations, clone(item))
+    } else {
+        let mut roots: List[String] = []
+        let mut root_set: Map[String, bool] = map.new()
+        for (_, edge) in ceiling_only {
+            if !map.contains(root_set, edge.id) {
+                map.insert(mut root_set, clone(edge.id), true)
+                list.push(mut roots, clone(edge.id))
             }
+        }
+        match check_trial_graph(
+            d,
+            mut reference,
+            overrides,
+            ws,
+            libraries,
+            roots,
+            map.new(),
+            ceiling_only,
+            focus_ids,
+            std_bytes,
+            mut reads,
+        ) {
+            Ok(take found) => merge_audit_output(found, mut masks, mut seen, mut violations),
+            Error(_) => {
+                for i in ceiling_members {
+                    check_member_with_fallback(
+                        d,
+                        overrides,
+                        ws,
+                        libraries,
+                        settled,
+                        i,
+                        with_tests,
+                        focus_ids,
+                        std_bytes,
+                        mut reads,
+                        mut broken,
+                        mut masks,
+                        mut seen,
+                        mut violations,
+                    )?
+                }
+            },
         }
     }
     Ok(Trial(
@@ -1340,7 +1730,22 @@ fn add(
         ceilings: take whole,
     )
     let mut placed = pkg_resolve.place(ws, offers, choice, captured)?
-    let mut result = trial(site, t, tools, placed.edits, opts.tests, opts, store, mut acquired)?
+    let mut focus_ids: List[String] = []
+    for item in placed.items {
+        list.push(mut focus_ids, clone(item.id))
+    }
+    let mut result = trial(
+        site,
+        t,
+        tools,
+        ws,
+        placed.edits,
+        focus_ids,
+        opts.tests,
+        opts,
+        store,
+        mut acquired,
+    )?
     let several = list.len(offers) > 1
     let mut reached = 0u32
     for item in offers {
@@ -1540,7 +1945,9 @@ fn remove(
         site,
         t,
         tools,
+        ws,
         [(clone(m.manifest_rel), Some(take before), take after)],
+        [],
         opts.tests,
         opts,
         store,

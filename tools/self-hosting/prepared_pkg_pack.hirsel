@@ -637,6 +637,40 @@ fn pack_identity(d: Dir, path: String) -> Result[Option[(u64, u64, i64)], String
     }
 }
 
+type PackOutput =
+    Inside(parent: String, leaf: String)
+    | Outside(path: String, parent: String, leaf: String)
+
+fn split_outside_file(raw: String) -> Option[(String, String)] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    if n == 0 || b[n - 1] == b'/' {
+        return None
+    }
+    let mut cut = n
+    for i in 0u64 .. n {
+        if b[i] == 0u8 {
+            return None
+        }
+        if b[i] == b'/' {
+            cut = i
+        }
+    }
+    if cut == n {
+        return None
+    }
+    let leaf = clone(string.slice(raw, cut + 1, n))
+    if string.is_empty(leaf) || leaf == "." || leaf == ".." {
+        return None
+    }
+    let parent = if cut == 0 {
+        "/"
+    } else {
+        clone(string.slice(raw, 0, cut))
+    }
+    Some((take parent, take leaf))
+}
+
 // Whether `output` names or is a manifest, a captured file, a lock or a package entry.
 fn pack_output_aliases(
     site: driver.Site,
@@ -644,7 +678,7 @@ fn pack_output_aliases(
     lock: String,
     store: Option[String],
     pool: Map[String, DecodedContent],
-    output: String,
+    output: PackOutput,
 ) -> Result[bool, String] waits {
     let mut inputs: List[String] = [clone(lock), join_rel(ws.root_rel, "hirsel.hdata")]
     for m in ws.members {
@@ -676,10 +710,28 @@ fn pack_output_aliases(
             }
         }
     }
-    let found = pack_identity(site.cwd, output)?
+    let (rel_output, found) = match view output {
+        Inside(parent: parent, leaf: leaf) => {
+            let rel = join_rel(clone(parent), clone(leaf))
+            let id = pack_identity(site.cwd, clone(rel))?
+            (Some(take rel), id)
+        },
+        Outside(
+            path: path,
+            parent: parent,
+            leaf: leaf,
+        ) => match driver_call.open_readonly_dir(clone(parent)) {
+            Ok((parent_dir, _, _)) => (None, pack_identity(parent_dir, clone(leaf))?),
+            Error(NotFound) => (None, None),
+            Error(e) => return Error("\(path): \(io_err_msg(e))"),
+        },
+    }
     for path in inputs {
-        if (path == output && option.is_none(site.above))
-            || (option.is_some(found) && pack_identity(site.root, path)? == found) {
+        let same_rel = match view rel_output {
+            Some(rel) => path == rel && option.is_none(site.above),
+            None => false,
+        }
+        if same_rel || (option.is_some(found) && pack_identity(site.root, path)? == found) {
             return Ok(true)
         }
     }
@@ -771,12 +823,30 @@ pub fn serve_pack(
         )
     }
 
-    let Some((out_parent, out_leaf)) = split_rel_file(clone(output_given)) else {
-        return pack_error(
-            Class(Invalid()),
-            "invalid_input", "\(output_given): path must be relative to the current working directory (Dir=.)",
-            json,
-        )
+    let pack_output = match self_host.workspace_relative(d, clone(output_given)) {
+        Ok(rel) => match split_rel_file(rel) {
+            Some((out_parent, out_leaf)) => Inside(parent: take out_parent, leaf: take out_leaf),
+            None => match split_outside_file(clone(output_given)) {
+                Some(
+                    (parent, leaf),
+                ) => Outside(path: clone(output_given), parent: take parent, leaf: take leaf),
+                None => return pack_error(
+                    Class(Invalid()),
+                    "invalid_input", "\(output_given): invalid output file path",
+                    json,
+                ),
+            },
+        },
+        Error(_) => match split_outside_file(clone(output_given)) {
+            Some(
+                (parent, leaf),
+            ) => Outside(path: clone(output_given), parent: take parent, leaf: take leaf),
+            None => return pack_error(
+                Class(Invalid()),
+                "invalid_input", "\(output_given): invalid output file path",
+                json,
+            ),
+        },
     }
 
     let site = match driver.package_site(d, given) {
@@ -858,14 +928,7 @@ pub fn serve_pack(
         Ok(take inputs) => take inputs,
         Error(why) => return pack_error(why.exit, why.code, why.message, json),
     }
-    match pack_output_aliases(
-        site,
-        ws,
-        lock_rel,
-        package_store_opt,
-        pool,
-        join_rel(out_parent, out_leaf),
-    ) {
+    match pack_output_aliases(site, ws, lock_rel, package_store_opt, pool, clone(pack_output)) {
         Ok(false) => {},
         Ok(
             true,
@@ -1035,11 +1098,28 @@ pub fn serve_pack(
         Error(take why) => return pack_error(Class(Invalid()), "internal", why, json),
     }
 
-    if let Error(take why) = pack_ensure_dir(d, clone(out_parent)) {
-        return pack_error(Class(Invalid()), "filesystem", "\(output_given): \(why)", json)
-    }
-    if let Error(take why) = atomic_write_rel(d, out_parent, out_leaf, clone(archive_bytes)) {
-        return pack_error(Class(Invalid()), "filesystem", "\(output_given): \(why)", json)
+    match pack_output {
+        Inside(parent: out_parent, leaf: out_leaf) => {
+            if let Error(take why) = pack_ensure_dir(d, clone(out_parent)) {
+                return pack_error(Class(Invalid()), "filesystem", "\(output_given): \(why)", json)
+            }
+            if let Error(
+                take why,
+            ) = atomic_write_rel(d, out_parent, out_leaf, clone(archive_bytes)) {
+                return pack_error(Class(Invalid()), "filesystem", "\(output_given): \(why)", json)
+            }
+        },
+        Outside(path: out_path, ..) => {
+            if let Error(
+                e,
+            ) = self_host.write_outside(d, out_path, clone(archive_bytes), self_host.OUTPUT_FILE) {
+                return pack_error(
+                    Class(Invalid()),
+                    "filesystem", "\(output_given): \(io_err_msg(e))",
+                    json,
+                )
+            }
+        },
     }
 
     if let Some(store_given) = package_store_opt {

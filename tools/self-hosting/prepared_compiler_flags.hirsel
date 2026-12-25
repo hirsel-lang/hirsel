@@ -1044,6 +1044,131 @@ type Partition {
     artifact: Option[prepared_run.RemoteArtifact],
 }
 
+fn remote_build_grant_kind_error(kind: String) -> Option[String] {
+    if kind == "HostExec"
+        || kind == "Disclose"
+        || kind == "Exec"
+        || kind == "InstalledExec"
+        || kind == "Foreign" {
+        return Some("remote release refuses host policies and foreign code")
+    }
+    if kind == "Env"
+        || kind == "Process"
+        || kind == "Cred"
+        || kind == "Secret"
+        || kind == "Cores"
+        || kind == "Compiler"
+        || kind == "Telemetry" {
+        return Some("unsupported remote grant \(kind)")
+    }
+    None
+}
+
+fn remote_build_grant_check(grants: List[String]) -> Result[(), String] {
+    for g in grants {
+        let kind = if let Some((head, _)) = string.split_once(g, "=") {
+            clone(head)
+        } else if let Some((head, _)) = string.split_once(g, ":") {
+            clone(head)
+        } else {
+            clone(g)
+        }
+        if let Some(take why) = remote_build_grant_kind_error(kind) {
+            return Error(take why)
+        }
+    }
+    Ok(())
+}
+
+/// Whether `request` (already stripped of `--approve`) will be refused by `serve_remote`
+/// before any remote build starts, so plain approval should let `serve_remote` report that
+/// refusal directly instead of demanding `--approve` first. Returns `false` when eligibility
+/// cannot be disproved (for example, before a lock exists), keeping approval fail-closed.
+pub fn remote_build_ineligible(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    default_target: String,
+    manifest_grant_kinds: List[String],
+) -> bool waits {
+    if prepared_run.offline(launcher) {
+        return true
+    }
+    match compiler_flags_core.serve_remote_build_pure(commands, request, false, false) {
+        compiler_flags_core.RemoteBuild => (),
+        _ => return true,
+    }
+    let mut kept: List[parse.Given] = []
+    let mut limit: Option[u64] = None
+    for opt in request.options {
+        let flag = table.option_name(commands[request.command], opt.option)
+        if flag == "--remote" {
+            continue
+        } else if flag == "--set" {
+            let value = option.unwrap_or(clone(opt.value), "")
+            if let Some(n) = string.strip_prefix(value, "host.remote.batch_bytes=") {
+                match packed.assemble_dedicated.batch_limit(limit, n) {
+                    Ok(count) => {
+                        limit = Some(count)
+                    },
+                    Error(_) => return true,
+                }
+            } else {
+                list.push(mut kept, clone(opt))
+            }
+        } else if flag == "--debug-report-bytes" || flag == "--store" || flag == "--metrics" {
+            return true
+        } else {
+            list.push(mut kept, clone(opt))
+        }
+    }
+    let local = parse.Request(
+        native: clone(request.native),
+        command: request.command,
+        options: take kept,
+        positional: clone(request.positional),
+        arguments: clone(request.arguments),
+        program: clone(request.program),
+        app_programs: clone(request.app_programs),
+    )
+    let target = option.unwrap_or(
+        compiler_flags_core.option_value(commands, local, "--target"),
+        clone(default_target),
+    )
+    if target != "x86_64-unknown-linux-gnu" {
+        return true
+    }
+    let Ok(
+        build,
+    ) = compiler_flags_core.package_build(commands, local, check.ENTRY_CHARGE, target) else {
+        return true
+    }
+    if build.native.workers != None
+        || build.native.instance_limit != None
+        || !list.is_empty(local.arguments) {
+        return true
+    }
+    if let Error(_) = remote_build_grant_check(build.grants) {
+        return true
+    }
+    if list.is_empty(build.grants) {
+        for kind in manifest_grant_kinds {
+            if option.is_some(remote_build_grant_kind_error(kind)) {
+                return true
+            }
+        }
+    }
+    let path = option.unwrap_or(clone(local.positional), ".")
+    if let Ok((capture, member, standard)) = capture_sources(d, t, launcher, path, build.packages) {
+        if let Error(_) = check.remote_program(capture, member, standard) {
+            return true
+        }
+    }
+    false
+}
+
 // `turn` holds this request's turn at the pool until its caller has stored the executable.
 fn remote_build(
     d: Dir,
@@ -1068,6 +1193,7 @@ fn remote_build(
         || !list.is_empty(request.arguments) {
         return Error("remote release requires one executable without worker or instance overrides")
     }
+    remote_build_grant_check(build.grants)?
     let path = option.unwrap_or(clone(request.positional), ".")
     let (capture, member, standard) = capture_sources(d, t, launcher, path, build.packages)?
     let (
@@ -1086,11 +1212,6 @@ fn remote_build(
     )?
     let mut found = take found
     if option.is_none(found) {
-        for g in build.grants {
-            if string.starts_with(g, "Exec=") || string.starts_with(g, "InstalledExec=") {
-                return Error("remote release refuses host policies and foreign code")
-            }
-        }
         check.remote_program(capture, member, standard)?
         match prepared_run.remote_artifact_turn(artifact)? {
             compiler_flags_core.Shared(take image) => {
