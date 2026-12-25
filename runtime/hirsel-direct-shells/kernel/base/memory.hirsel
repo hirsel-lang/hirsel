@@ -1517,16 +1517,23 @@ fn discard(p: u64) noalloc {
     }
 }
 
+// The payer record: room, outstanding, the owner's refund flag, closed, lock, owner context,
+// posted refunds, parent, provider cells, slab, and the unit whose running tasks move the
+// balances without the lock (0 until known, 2 once closed).
+// Finalizers without a byte grant share this read-only payer. It admits nothing, so nothing
+// writes it, and the parent 1 marks it.
+const zero_payer_slot: Inline[u64, 11] = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2]
+
 @private_kernel
 fn funded_from(owner: u64, ctx: u64, n: u64, parent: u64) -> u64 noalloc {
     // The root task's initial payer precedes any parent slab. Spawned task
     // payers and nested payers borrow unobserved slab slots whose pins survive
     // the allocating task until final refund.
     let p = if owner == 0 {
-        acquire_pages(rt.borrow(DirectContext, ctx).root, 80)
+        acquire_pages(rt.borrow(DirectContext, ctx).root, 88)
     } else {
         let u = slab_owner(owner)
-        let s = rt.load64(small_head(u, 80))
+        let s = rt.load64(small_head(u, 88))
         let mut slot = 0
         if s != 0 {
             slot = rt.load64(s + 16)
@@ -1536,7 +1543,7 @@ fn funded_from(owner: u64, ctx: u64, n: u64, parent: u64) -> u64 noalloc {
             rt.store64(slot, s)
             s
         } else {
-            slot = take_slot(u, 80)
+            slot = take_slot(u, 88)
             rt.load64(slot)
         }
         rt.store64(slot + 8, 0)
@@ -1548,10 +1555,23 @@ fn funded_from(owner: u64, ctx: u64, n: u64, parent: u64) -> u64 noalloc {
         rt.store64(slot + 104, slab)
         slot + 32
     }
+    let unit = if owner == 0 {
+        let u = rt.borrow(DirectContext, ctx).unit_root
+        if u == 0 {
+            ctx
+        } else {
+            u
+        }
+    } else if parent != 0 {
+        rt.borrow(DirectContext, ctx).unit_root
+    } else {
+        0
+    }
     rt.store64(p, n)
     rt.store64(p + 16, ctx + rt.offset_of(DirectContext, refund_flag))
     rt.store64(p + 40, ctx)
     rt.store64(p + 56, parent)
+    rt.store64(p + 80, unit)
     p
 }
 
@@ -1581,26 +1601,33 @@ fn admit_charge(ctx: u64, p: u64, n: u64, overflow: bool, kind: u64) -> bool noa
         && (cx.sweep.owner == 0 || !injected(ctx, n))
     // @memory if !fits { memory_refused(p, n, room, overflow) }
     if fits {
-        let shared = cx.owns_pool != 0 && cx.block_observer != 0
-        if shared {
-            lock(p + 32)
-        }
-        rt.store64(p, room - n)
-        // @memory memory_budget(ctx, p, room - n)
-        let outstanding = rt.load64(p + 8) + n
-        rt.store64(p + 8, outstanding)
-        if p == cx.root_payer {
-            let amount = outstanding + cx.charge.frame
-            if amount > cx.charge.peak {
-                cx.charge.peak = amount
+        if n != 0 {
+            if rt.load64(p + 80) == 0 && ctx == rt.load64(p + 40) {
+                rt.atomic_store64(p + 80, cx.unit_root, Release)
             }
-            if amount > cx.charge.phase_peak {
-                cx.charge.phase_peak = amount
+            let shared = cx.owns_pool != 0 && cx.block_observer != 0
+            if shared {
+                lock(p + 32)
             }
-            // @memory memory_charge(ctx)
-        }
-        if shared {
-            unlock(p + 32)
+            rt.store64(p, room - n)
+            // @memory memory_budget(ctx, p, room - n)
+            let outstanding = rt.load64(p + 8) + n
+            rt.store64(p + 8, outstanding)
+            if p == cx.root_payer {
+                let amount = outstanding + cx.charge.frame
+                if amount > cx.charge.peak {
+                    cx.charge.peak = amount
+                }
+                if amount > cx.charge.phase_peak {
+                    cx.charge.phase_peak = amount
+                }
+                // @memory memory_charge(ctx)
+            }
+            if shared {
+                unlock(p + 32)
+            }
+        } else if rt.load64(p + 80) == 0 && rt.load64(p + 56) != 1 && ctx == rt.load64(p + 40) {
+            rt.atomic_store64(p + 80, cx.unit_root, Release)
         }
     }
     fits
@@ -1614,18 +1641,20 @@ fn take_charge(ctx: u64, n: u64) -> u64 noalloc {
     let p = cx.payer
     let room = rt.load64(p)
     if n <= room && plain(ctx) {
-        rt.store64(p, room - n)
-        let outstanding = rt.load64(p + 8) + n
-        rt.store64(p + 8, outstanding)
-        if p == cx.root_payer {
-            let amount = outstanding + cx.charge.frame
-            if amount > cx.charge.phase_peak {
-                cx.charge.phase_peak = amount
-                if amount > cx.charge.peak {
-                    cx.charge.peak = amount
+        if n != 0 {
+            rt.store64(p, room - n)
+            let outstanding = rt.load64(p + 8) + n
+            rt.store64(p + 8, outstanding)
+            if p == cx.root_payer {
+                let amount = outstanding + cx.charge.frame
+                if amount > cx.charge.phase_peak {
+                    cx.charge.phase_peak = amount
+                    if amount > cx.charge.peak {
+                        cx.charge.peak = amount
+                    }
                 }
+                // @memory memory_charge(ctx)
             }
-            // @memory memory_charge(ctx)
         }
         p
     } else {
@@ -1640,7 +1669,13 @@ fn debit(p: u64, n: u64, overflow: bool) -> Allocation noalloc {
 
 @private_kernel
 fn debit_kind(p: u64, n: u64, overflow: bool, kind: u64) -> Allocation noalloc {
-    if admit_charge(rt.load64(p + 40), p, n, overflow, kind) {
+    let owner = rt.load64(p + 40)
+    let ctx = if owner != 0 {
+        owner
+    } else {
+        rt.tls_get()
+    }
+    if admit_charge(ctx, p, n, overflow, kind) {
         Allocation(ptr: p, requested: 0, available: 0)
     } else {
         Allocation(
@@ -1679,7 +1714,7 @@ pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
         if seen != 0 {
             let cx = rt.borrow(DirectContext, ctx)
             let mut p = cx.payer
-            while p != 0 {
+            while p != 0 && rt.load64(p + 56) != 1 {
                 lock(p + 32)
                 drain_slot(p)
                 unlock(p + 32)
@@ -1688,6 +1723,23 @@ pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
                 } else {
                     rt.load64(p + 56)
                 }
+            }
+            let mut fs = cx.finalizer_state
+            while fs != 0 {
+                if rt.load64(fs) != 0 {
+                    let mut sp = rt.load64(fs + 8)
+                    while sp != 0 && rt.load64(sp + 56) != 1 {
+                        lock(sp + 32)
+                        drain_slot(sp)
+                        unlock(sp + 32)
+                        sp = if sp == cx.root_payer {
+                            0
+                        } else {
+                            rt.load64(sp + 56)
+                        }
+                    }
+                }
+                fs = rt.load64(fs + 40)
             }
             if seen > 1 {
                 drain_slab_inboxes(cx.unit_root)
@@ -1707,6 +1759,7 @@ fn settle(first: u64, amount: u64, close: bool) noalloc {
         if closing {
             closing = false
             drain_slot(p)
+            rt.atomic_store64(p + 80, 2, Release)
             rt.atomic_store64(p + 24, 1, Release)
             n = rt.load64(p)
             rt.store64(p, 0)
@@ -1736,7 +1789,7 @@ fn settle(first: u64, amount: u64, close: bool) noalloc {
         if dead {
             let slab = rt.load64(p + 72)
             if slab == 0 {
-                release_pages(p, 80)
+                release_pages(p, 88)
             } else {
                 recycle_slot(slab, p - 32)
             }
@@ -1754,12 +1807,19 @@ fn settle(first: u64, amount: u64, close: bool) noalloc {
 @private_kernel
 fn owner_credit(p: u64, n: u64) -> bool noalloc {
     let ctx = rt.tls_get()
-    let owned = ctx != 0
-        && ctx == rt.load64(p + 40)
-        && rt.atomic_load64(p + 24, Acquire) == 0
+    let unit = if ctx != 0 && (ctx & 1) == 0 {
+        rt.borrow(DirectContext, ctx).unit_root
+    } else {
+        0
+    }
+    let owned = unit != 0
         && (
-            rt.borrow(DirectContext, ctx).owns_pool == 0
-                || rt.borrow(DirectContext, ctx).block_observer == 0
+            unit == rt.load64(p + 80)
+                || (ctx == rt.load64(p + 40) && rt.atomic_load64(p + 24, Acquire) == 0)
+        )
+        && (
+            rt.borrow(DirectContext, unit).owns_pool == 0
+                || rt.borrow(DirectContext, unit).block_observer == 0
         )
     if owned {
         let outstanding = rt.load64(p + 8)
@@ -1768,7 +1828,7 @@ fn owner_credit(p: u64, n: u64) -> bool noalloc {
         }
         rt.store64(p + 8, outstanding - n)
         rt.store64(p, rt.load64(p) + n)
-        // @memory if p == rt.borrow(DirectContext, ctx).root_payer { memory_charge(ctx) }
+        // @memory memory_payer(p)
     }
     owned
 }
@@ -1978,6 +2038,7 @@ pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
     if rt.load64(p + 8) == 0 {
         // Without an open charge no other task knows the slot, so it needs no lock.
         let room = rt.load64(p)
+        rt.store64(p + 80, 2)
         recycle_slot(rt.load64(p + 72), p - 32)
         hirsel_core_refund(parent, room)
     } else {
@@ -2106,11 +2167,19 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
         }
         // @observe trace_block(ctx, slot + 32, n)
         slot = slot + 32
-        rt.zero(slot, 32)
-        let mut at = 32
-        while at < n {
-            rt.zero(slot + at, 32)
-            at = at + 32
+        if n <= 32 {
+            rt.zero(slot, 32)
+        } else if n <= 64 {
+            rt.zero(slot, 64)
+        } else if n <= 96 {
+            rt.zero(slot, 96)
+        } else {
+            rt.zero(slot, 96)
+            let mut at = 96
+            while at < n {
+                rt.zero(slot + at, 32)
+                at = at + 32
+            }
         }
     }
     slot
@@ -2207,6 +2276,9 @@ fn learns_plain(ctx: u64) -> bool noalloc {
         && unwatched(ctx)
     if learns {
         let cx = rt.borrow_mut(DirectContext, ctx)
+        if cx.root_payer != 0 && rt.load64(cx.root_payer + 80) == 0 {
+            rt.atomic_store64(cx.root_payer + 80, cx.unit_root, Release)
+        }
         cx.plain_blocks = 1
     }
     learns
@@ -2231,8 +2303,13 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
             let payer = rt.load64(p - 8)
             if quiet
                 && payer != 0
-                && tls == rt.load64(payer + 40)
-                && rt.atomic_load64(payer + 24, Acquire) == 0
+                && (
+                    rt.borrow(DirectContext, tls).unit_root == rt.load64(payer + 80)
+                        || (
+                            tls == rt.load64(payer + 40)
+                                && rt.atomic_load64(payer + 24, Acquire) == 0
+                        )
+                )
                 && charge <= rt.load64(payer + 8) {
                 rt.store64(payer + 8, rt.load64(payer + 8) - charge)
                 rt.store64(payer, rt.load64(payer) + charge)
@@ -2287,10 +2364,8 @@ pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
                         payer != 0
                             && (
                                 payer == rt.borrow(DirectContext, ctx).payer
-                                    || (
-                                        ctx == rt.load64(payer + 40)
-                                            && rt.atomic_load64(payer + 24, Acquire) == 0
-                                    )
+                                    || rt.borrow(DirectContext, ctx).unit_root
+                                        == rt.load64(payer + 80)
                             )
                             && charge <= rt.load64(payer + 8)
                     )
@@ -2317,18 +2392,13 @@ pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
     let mut freed = false
     if cx.lent_frames == 0 && rt.load64(p - 24) == 0 {
         let s = rt.load64(p - 32)
-        if cx.unit_root == rt.load64(s + 40) && plain(ctx) {
+        let unit = cx.unit_root
+        if unit == rt.load64(s + 40) && plain(ctx) {
             freed = charge == 0
             if !freed {
                 let payer = rt.load64(p - 8)
                 if payer != 0
-                    && (
-                        payer == cx.payer
-                            || (
-                                ctx == rt.load64(payer + 40)
-                                    && rt.atomic_load64(payer + 24, Acquire) == 0
-                            )
-                    )
+                    && (payer == cx.payer || unit == rt.load64(payer + 80))
                     && charge <= rt.load64(payer + 8) {
                     rt.store64(payer + 8, rt.load64(payer + 8) - charge)
                     rt.store64(payer, rt.load64(payer) + charge)
@@ -2367,25 +2437,27 @@ pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocat
             available: n,
         )
     } else {
-        rt.store64(p, n - charge)
-        // @memory memory_budget(ctx, p, n - charge)
-        if p == cx.root_payer {
-            let shared = cx.owns_pool != 0 && cx.block_observer != 0
-            if shared {
-                lock(p + 32)
-            }
-            let frames = cx.charge.frame + charge
-            cx.charge.frame = frames
-            let amount = rt.load64(p + 8) + frames
-            if amount > cx.charge.peak {
-                cx.charge.peak = amount
-            }
-            if amount > cx.charge.phase_peak {
-                cx.charge.phase_peak = amount
-            }
-            // @memory memory_charge(ctx)
-            if shared {
-                unlock(p + 32)
+        if charge != 0 {
+            rt.store64(p, n - charge)
+            // @memory memory_budget(ctx, p, n - charge)
+            if p == cx.root_payer {
+                let shared = cx.owns_pool != 0 && cx.block_observer != 0
+                if shared {
+                    lock(p + 32)
+                }
+                let frames = cx.charge.frame + charge
+                cx.charge.frame = frames
+                let amount = rt.load64(p + 8) + frames
+                if amount > cx.charge.peak {
+                    cx.charge.peak = amount
+                }
+                if amount > cx.charge.phase_peak {
+                    cx.charge.phase_peak = amount
+                }
+                // @memory memory_charge(ctx)
+                if shared {
+                    unlock(p + 32)
+                }
             }
         }
         Allocation(ptr: ctx, requested: 0, available: 0)
@@ -2394,20 +2466,22 @@ pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocat
 
 @private_kernel
 pub fn hirsel_core_frame_refund(ctx: u64, n: u64) noalloc {
-    let cx = rt.borrow_mut(DirectContext, ctx)
-    let p = cx.payer
-    if p == cx.root_payer {
-        let shared = cx.owns_pool != 0 && cx.block_observer != 0
-        if shared {
-            lock(p + 32)
+    if n != 0 {
+        let cx = rt.borrow_mut(DirectContext, ctx)
+        let p = cx.payer
+        if p == cx.root_payer {
+            let shared = cx.owns_pool != 0 && cx.block_observer != 0
+            if shared {
+                lock(p + 32)
+            }
+            cx.charge.frame = cx.charge.frame - n
+            // @memory memory_charge(ctx)
+            if shared {
+                unlock(p + 32)
+            }
         }
-        cx.charge.frame = cx.charge.frame - n
-        // @memory memory_charge(ctx)
-        if shared {
-            unlock(p + 32)
-        }
+        rt.store64(p, rt.load64(p) + n)
     }
-    rt.store64(p, rt.load64(p) + n)
 }
 
 @private_kernel

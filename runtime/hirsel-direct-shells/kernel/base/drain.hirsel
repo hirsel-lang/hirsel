@@ -179,27 +179,36 @@ fn new_resource(
     grant: u64,
     private_data: bool,
 ) -> Allocation noalloc {
+    let pad = if a <= 8 {
+        0
+    } else {
+        a - 8
+    }
     let overflow = storage + 32 < storage
         || storage + 32 + grant < grant
         || n > 0x7fffffffffffffbf
         || a > 0x7fffffffffffffff
-    let r = hirsel_core_alloc(ctx, 0, n + a + 64, 8, storage + 32 + grant, overflow, 0u8)
+    let r = hirsel_core_alloc(ctx, 0, n + pad + 64, 8, storage + 32 + grant, overflow, 0u8)
     if r.ptr == 0 {
         r
     } else {
-        let p = aligned(r.ptr + 64, a)
+        let p = if a <= 8 {
+            r.ptr + 64
+        } else {
+            aligned(r.ptr + 64, a)
+        }
         rt.store64(p - 8, r.ptr)
-        rt.store64(r.ptr, funded(ctx, grant, rt.borrow(DirectContext, ctx).payer))
-        rt.store64(r.ptr + 8, 0)
         rt.store64(
-            r.ptr + 16,
-            if private_data {
-                n
+            r.ptr,
+            if grant == 0 {
+                rt.global(zero_payer_slot)
             } else {
-                0
+                funded(ctx, grant, rt.borrow(DirectContext, ctx).payer)
             },
         )
-        rt.store64(r.ptr + 24, 0)
+        if private_data {
+            rt.store64(r.ptr + 16, n)
+        }
         rt.store64(r.ptr + 32, 32)
         Allocation(ptr: p, requested: 0, available: 0)
     }
@@ -233,35 +242,73 @@ pub fn hirsel_core_resource_origin(p: u64, recipe: u64) noalloc {
 }
 
 @private_kernel
+fn finalizer_begin_slow(ctx: u64, state: u64, payer: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    rt.store64(
+        state + 48,
+        if cx.causes == 0 {
+            0
+        } else {
+            last_link(ctx) - rt.offset_of(CauseNode, next)
+        },
+    )
+    cx.finalizer_state = state
+    cx.payer = payer
+    if payer != 0 && rt.load64(payer + 56) != 1 {
+        rt.store64(payer + 40, ctx)
+        rt.store64(payer + 16, ctx + rt.offset_of(DirectContext, refund_flag))
+        rt.atomic_store64(payer + 80, cx.unit_root, Release)
+    }
+}
+
+@private_kernel
 pub fn hirsel_core_finalizer_begin(ctx: u64, p: u64) noalloc {
     let cx = rt.borrow_mut(DirectContext, ctx)
     let state = rt.load64(p - 8)
     rt.store64(state + 8, cx.payer)
     rt.store64(state + 40, cx.finalizer_state)
-    let link = last_link(ctx)
-    rt.store64(
-        state + 48,
-        if link == ctx + rt.offset_of(DirectContext, causes) {
-            0
-        } else {
-            link - rt.offset_of(CauseNode, next)
-        },
-    )
-    cx.finalizer_state = state
-    cx.payer = rt.load64(state)
-    rt.store64(rt.load64(state) + 40, ctx)
-    rt.store64(rt.load64(state) + 16, ctx + rt.offset_of(DirectContext, refund_flag))
+    let payer = rt.load64(state)
+    if cx.causes == 0 && payer != 0 && rt.load64(payer + 56) == 1 {
+        rt.store64(state + 48, 0)
+        cx.finalizer_state = state
+        cx.payer = payer
+    } else {
+        finalizer_begin_slow(ctx, state, payer)
+    }
+}
+
+@private_kernel
+fn finalizer_end_funded(ctx: u64, state: u64, payer: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    if (rt.load64(payer + 64) | cx.owned_cells) != 0 {
+        withdraw_scope(ctx, payer)
+    }
+    cx.payer = rt.load64(state + 8)
+    cx.finalizer_state = rt.load64(state + 40)
+    rt.store64(state, 0)
+    if rt.load64(payer + 8) == 0 {
+        let room = rt.load64(payer)
+        let parent = rt.load64(payer + 56)
+        rt.store64(payer + 80, 2)
+        recycle_slot(rt.load64(payer + 72), payer - 32)
+        hirsel_core_refund(parent, room)
+    } else {
+        settle(payer, 0, true)
+    }
 }
 
 @private_kernel
 pub fn hirsel_core_finalizer_end(ctx: u64, p: u64) noalloc {
     let cx = rt.borrow_mut(DirectContext, ctx)
     let state = rt.load64(p - 8)
-    withdraw_scope(ctx, rt.load64(state))
-    cx.payer = rt.load64(state + 8)
-    cx.finalizer_state = rt.load64(state + 40)
-    settle(rt.load64(state), 0, true)
-    rt.store64(state, 0)
+    let payer = rt.load64(state)
+    if payer != 0 && rt.load64(payer + 56) == 1 {
+        cx.payer = rt.load64(state + 8)
+        cx.finalizer_state = rt.load64(state + 40)
+        rt.store64(state, 0)
+    } else {
+        finalizer_end_funded(ctx, state, payer)
+    }
 }
 
 // A test build's check of a dropped value runs on its own memory scope and without a step
@@ -321,8 +368,17 @@ pub fn hirsel_core_resource_free(p: u64, storage: u64) noalloc {
     if rt.load64(state + 16) != 0 {
         rt.wipe(p, rt.load64(state + 16))
     }
-    if rt.load64(state) != 0 {
-        settle(rt.load64(state), 0, true)
+    let payer = rt.load64(state)
+    if payer != 0 && rt.load64(payer + 56) != 1 {
+        if rt.load64(payer + 8) == 0 {
+            let room = rt.load64(payer)
+            let parent = rt.load64(payer + 56)
+            rt.store64(payer + 80, 2)
+            recycle_slot(rt.load64(payer + 72), payer - 32)
+            hirsel_core_refund(parent, room)
+        } else {
+            settle(payer, 0, true)
+        }
     }
     hirsel_core_free(state, storage + rt.load64(state + 32))
 }

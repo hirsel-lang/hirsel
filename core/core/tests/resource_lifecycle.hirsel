@@ -1,0 +1,658 @@
+const STACK: u64 = 16384
+
+fn spare_bytes(tasks: Tasks) -> u64 {
+    let Error((cap, _)) = task.try_spawn(
+        tasks,
+        bytes 1000000000,
+        0u64,
+        fn(take x: u64) -> u64 {
+            x
+        },
+    ) else {
+        fail("unexpected admission")
+    }
+    cap.available
+}
+
+resource type ZeroToken: send {
+    id: u64,
+    delivered: bool,
+    dropped: Sender[u64],
+} drop(t) {
+    if !t.delivered {
+        result.unwrap(channel.try_send(t.dropped, t.id))
+    }
+}
+
+resource type FundedToken: send grant bytes 256 {
+    id: u64,
+    alloc_inside: bool,
+    log: Sender[u64],
+} drop(t) {
+    if t.alloc_inside {
+        let mut xs: List[u64] = list.with_capacity(4)
+        list.push(mut xs, t.id)
+        result.unwrap(channel.try_send(t.log, xs[0]))
+    } else {
+        result.unwrap(channel.try_send(t.log, t.id))
+    }
+}
+
+resource type FinalizerConnWaiter: send {
+    ready: Client[u64],
+    ack: Inbox[u64],
+} drop(w) {
+    result.unwrap(conn.send(w.ready, 1u64))
+    let v = result.unwrap(conn.receive(w.ack))
+    assert(v == 99u64)
+}
+
+resource type ZeroAllocAttempt {
+    tag: u64,
+} drop(z) {
+    let mut xs: List[u64] = list.with_capacity(4)
+    list.push(mut xs, z.tag)
+}
+
+resource type ZeroWiden {
+    child: Task[()],
+    log: Sender[u64],
+} drop(w) {
+    let Error(cap) = task.widen(mut w.child, bytes 64) else {
+        fail("a finalizer without a byte grant has nothing to lend")
+    }
+    result.unwrap(channel.try_send(w.log, cap.available))
+}
+
+resource type ZeroBoundCheck {
+    log: Sender[u64],
+} drop(z) {
+    let res = bound bytes 0 {
+        42u64
+    }
+    let ok = match res {
+        Ok(v) => v,
+        Error(_) => 0u64,
+    }
+    result.unwrap(channel.try_send(z.log, ok))
+}
+
+resource type FinalizerWaiter: send {
+    tag: u64,
+    started: Sender[u64],
+    release: Receiver[u64],
+    done: Sender[u64],
+} drop(w) {
+    result.unwrap(channel.try_send(w.started, w.tag))
+    let _ = channel.receive(w.release)
+    result.unwrap(channel.try_send(w.done, w.tag))
+}
+
+resource type NestedOuter: send {
+    tag: u64,
+    inner: FundedToken,
+    log: Sender[u64],
+} drop(o) {
+    result.unwrap(channel.try_send(o.log, o.tag))
+}
+
+fn make_zero_token(id: u64, dropped: Sender[u64]) -> ZeroToken {
+    result.unwrap(ZeroToken(id: id, delivered: false, dropped: channel.sender(dropped)))
+}
+
+fn make_funded_token(id: u64, alloc_inside: bool, log: Sender[u64]) -> FundedToken {
+    result.unwrap(FundedToken(id: id, alloc_inside: alloc_inside, log: channel.sender(log)))
+}
+
+fn produce_alive(
+    take tx: Sender[ZeroToken],
+    take dropped: Sender[u64],
+    take gate: Receiver[u64],
+    count: u64,
+) -> u64 waits {
+    for i in 1u64 .. count + 1 {
+        let tok = make_zero_token(i, dropped)
+        result.unwrap(channel.send(tx, take tok))
+    }
+    let _ = channel.receive(gate)
+    count
+}
+
+fn produce_exit_early(
+    take tx: Sender[ZeroToken],
+    take dropped: Sender[u64],
+    count: u64,
+) -> u64 waits {
+    for i in 1u64 .. count + 1 {
+        let tok = make_zero_token(1000u64 + i, dropped)
+        result.unwrap(channel.send(tx, take tok))
+    }
+    count
+}
+
+fn produce_funded_alive(
+    take tx: Sender[FundedToken],
+    take log: Sender[u64],
+    take gate: Receiver[u64],
+    count: u64,
+    alloc_inside: bool,
+) -> u64 waits {
+    for i in 1u64 .. count + 1 {
+        let tok = make_funded_token(i, alloc_inside, log)
+        result.unwrap(channel.send(tx, take tok))
+    }
+    let _ = channel.receive(gate)
+    count
+}
+
+fn produce_funded_exit_early(
+    take tx: Sender[FundedToken],
+    take log: Sender[u64],
+    count: u64,
+    alloc_inside: bool,
+) -> u64 waits {
+    for i in 1u64 .. count + 1 {
+        let tok = make_funded_token(2000u64 + i, alloc_inside, log)
+        result.unwrap(channel.send(tx, take tok))
+    }
+    count
+}
+
+@test
+fn same_unit_open_and_closed_payer_conservation(tasks: Tasks) waits {
+    let before = spare_bytes(tasks)
+
+    let (dtx, drx) = channel.new::[u64](512)
+    let (tx, rx) = channel.new::[ZeroToken](8)
+    let (gtx, grx) = channel.new::[u64](1)
+    let p_alive = task.spawn(
+        tasks,
+        bytes STACK,
+        take tx,
+        channel.sender(dtx),
+        take grx,
+        64u64,
+        produce_alive,
+    )
+    let mut sum_alive = 0u64
+    for _ in 0u64 .. 64 {
+        let mut tok = result.unwrap(channel.receive(rx))
+        sum_alive += tok.id
+        tok.delivered = true
+    }
+    result.unwrap(channel.send(gtx, 1u64))
+    assert(result.unwrap(task.join(take p_alive)) == 64)
+    assert(sum_alive == 64 * 65 / 2)
+
+    let (tx2, rx2) = channel.new::[ZeroToken](64)
+    let p_early = task.spawn(
+        tasks,
+        bytes STACK,
+        take tx2,
+        channel.sender(dtx),
+        32u64,
+        produce_exit_early,
+    )
+    assert(result.unwrap(task.join(take p_early)) == 32)
+    let mut dropped_early = 0u64
+    for _ in 0u64 .. 32 {
+        let tok = result.unwrap(channel.receive(rx2))
+        drop(take tok)
+        dropped_early += 1
+    }
+    drop(take dtx)
+    let mut log_count = 0u64
+    let mut log_sum = 0u64
+    while let Ok(id) = channel.receive(drx) {
+        log_count += 1
+        log_sum += id
+    }
+    assert(dropped_early == 32 && log_count == 32 && log_sum == 32 * 1000 + 32 * 33 / 2)
+
+    let (ltx, lrx) = channel.new::[u64](512)
+    let (ftx, frx) = channel.new::[FundedToken](8)
+    let (fgtx, fgrx) = channel.new::[u64](1)
+    let pf_alive = task.spawn(
+        tasks,
+        bytes STACK,
+        take ftx,
+        channel.sender(ltx),
+        take fgrx,
+        32u64,
+        true,
+        produce_funded_alive,
+    )
+    for _ in 0u64 .. 32 {
+        let tok = result.unwrap(channel.receive(frx))
+        drop(take tok)
+    }
+    result.unwrap(channel.send(fgtx, 1u64))
+    assert(result.unwrap(task.join(take pf_alive)) == 32)
+
+    let (ftx2, frx2) = channel.new::[FundedToken](32)
+    let pf_early = task.spawn(
+        tasks,
+        bytes STACK,
+        take ftx2,
+        channel.sender(ltx),
+        16u64,
+        false,
+        produce_funded_exit_early,
+    )
+    assert(result.unwrap(task.join(take pf_early)) == 16)
+    for _ in 0u64 .. 16 {
+        let tok = result.unwrap(channel.receive(frx2))
+        drop(take tok)
+    }
+    drop(take ltx)
+    let mut f_count = 0u64
+    let mut f_sum = 0u64
+    while let Ok(id) = channel.receive(lrx) {
+        f_count += 1
+        f_sum += id
+    }
+    assert(f_count == 48)
+    assert(f_sum == 32 * 33 / 2 + 16 * 2000 + 16 * 17 / 2)
+
+    drop(take gtx)
+    drop(take fgtx)
+    drop(take rx)
+    drop(take rx2)
+    drop(take frx)
+    drop(take frx2)
+    drop(take drx)
+    drop(take lrx)
+    assert(spare_bytes(tasks) == before)
+}
+
+fn cancel_holder(
+    take started: Sender[u64],
+    take release: Receiver[u64],
+    take done: Sender[u64],
+    take parked: Receiver[u64],
+) waits {
+    let _w = result
+        .unwrap(FinalizerWaiter(
+        tag: 77u64,
+        started: take started,
+        release: take release,
+        done: take done,
+    ))
+    let _ = channel.receive(parked)
+}
+
+fn cancel_producer(
+    take tx: Sender[ZeroToken],
+    take dropped: Sender[u64],
+    base: u64,
+    count: u64,
+) -> u64 waits {
+    let mut sent = 0u64
+    for i in 0u64 .. count {
+        let tok = make_zero_token(base + i, dropped)
+        match channel.send(tx, take tok) {
+            Ok(_) => {
+                sent += 1
+            },
+            Error(_) => {
+                return sent
+            },
+        }
+    }
+    sent
+}
+
+@test
+fn cancellation_exactly_once_and_nested_finalizers(tasks: Tasks) waits {
+    let before = spare_bytes(tasks)
+
+    let (stx, srx) = channel.new::[u64](2)
+    let (rtx, rrx) = channel.new::[u64](2)
+    let (dtx, drx) = channel.new::[u64](2)
+    let (ptx, prx) = channel.new::[u64](1)
+    let mut h = task.spawn(
+        tasks,
+        bytes STACK,
+        take stx,
+        take rrx,
+        take dtx,
+        take prx,
+        cancel_holder,
+    )
+    drop(take ptx)
+    assert(result.unwrap(channel.receive(srx)) == 77)
+    task.cancel(mut h)
+    result.unwrap(channel.send(rtx, 1u64))
+    let _ = task.join(take h)
+    assert(result.unwrap(channel.receive(drx)) == 77)
+    let Error(Closed) = channel.try_receive(drx) else {
+        fail("expected closed")
+    }
+
+    let (ltx, lrx) = channel.new::[u64](8)
+    {
+        let _nested = result
+            .unwrap(NestedOuter(
+            tag: 10u64,
+            inner: make_funded_token(20u64, true, ltx),
+            log: channel.sender(ltx),
+        ))
+    }
+    drop(take ltx)
+    assert(result.unwrap(channel.receive(lrx)) == 10)
+    assert(result.unwrap(channel.receive(lrx)) == 20)
+    let Error(Closed) = channel.try_receive(lrx) else {
+        fail("expected closed")
+    }
+
+    let (ctx_tx, ctx_rx) = channel.new::[ZeroToken](4)
+    let (drop_tx, drop_rx) = channel.new::[u64](1024)
+    let mut workers: List[Task[u64]] = list.with_capacity(8)
+    for p in 0u64 .. 8 {
+        list.push(
+            mut workers,
+            task.spawn(
+                tasks,
+                bytes STACK,
+                channel.sender(ctx_tx),
+                channel.sender(drop_tx),
+                p * 100u64 + 1,
+                32u64,
+                cancel_producer,
+            ),
+        )
+    }
+    drop(take ctx_tx)
+    let mut delivered = 0u64
+    let mut cancelled = 0u64
+    let mut seen: Map[u64, u64] = map.new()
+    for i in 0u64 .. 8 {
+        if i % 2 == 1 {
+            task.cancel(mut workers[i])
+        }
+    }
+    for _ in 0u64 .. 48 {
+        match channel.receive(ctx_rx) {
+            Ok(take tok) => {
+                let mut t = take tok
+                delivered += 1
+                assert(!map.contains(seen, t.id))
+                map.insert(mut seen, t.id, 1u64)
+                t.delivered = true
+            },
+            Error(_) => break,
+        }
+    }
+    drop(take ctx_rx)
+    while let Some(take w) = list.pop(mut workers) {
+        if let Error(_) = task.join(take w) {
+            cancelled += 1
+        }
+    }
+    drop(take workers)
+    drop(take drop_tx)
+    let mut dropped_count = 0u64
+    while let Ok(id) = channel.receive(drop_rx) {
+        assert(!map.contains(seen, id))
+        map.insert(mut seen, id, 1u64)
+        dropped_count += 1
+    }
+    assert(delivered == 48 && dropped_count > 0 && cancelled > 0)
+    // Each producer makes consecutive ids, so a token that was neither delivered nor
+    // finalized leaves a gap.
+    let mut accounted = 0u64
+    for p in 0u64 .. 8 {
+        let mut id = p * 100 + 1
+        while map.contains(seen, id) {
+            id += 1
+            accounted += 1
+        }
+    }
+    assert(accounted == delivered + dropped_count)
+
+    drop(take srx)
+    drop(take rtx)
+    drop(take drx)
+    drop(take lrx)
+    drop(take drop_rx)
+    drop(take seen)
+    assert(spare_bytes(tasks) == before)
+}
+
+fn zero_grant_oom_helper() -> u64 {
+    let _z = result.unwrap(ZeroAllocAttempt(tag: 9u64))
+    1u64
+}
+
+@test
+fn zero_grant_budget_and_oom_isolation(tasks: Tasks) waits {
+    let before = spare_bytes(tasks)
+    assert(support.cause(isolate(zero_grant_oom_helper)) == "Capacity")
+
+    let (ltx, lrx) = channel.new::[u64](2)
+    {
+        let _ok = result.unwrap(ZeroBoundCheck(log: channel.sender(ltx)))
+    }
+    drop(take ltx)
+    assert(result.unwrap(channel.receive(lrx)) == 42)
+    drop(take lrx)
+
+    let (wtx, wrx) = channel.new::[u64](1)
+    let (hold_tx, hold_rx) = channel.new::[u64](1)
+    {
+        let child = task.spawn(
+            tasks,
+            bytes STACK,
+            take hold_rx,
+            fn(take gate: Receiver[u64]) waits {
+                let _ = channel.receive(gate)
+            },
+        )
+        let _w = result.unwrap(ZeroWiden(child: take child, log: take wtx))
+    }
+    assert(result.unwrap(channel.receive(wrx)) == 0)
+    drop(take wrx)
+    drop(take hold_tx)
+
+    let tight = bound bytes 4096 {
+        let mut sum = 0u64
+        for i in 0u64 .. 128 {
+            let (tx, rx) = channel.new::[u64](2)
+            let tok = make_funded_token(i, true, tx)
+            drop(take tok)
+            drop(take tx)
+            sum += result.unwrap(channel.receive(rx))
+        }
+        sum
+    }
+    assert(result.unwrap(tight) == 128 * 127 / 2)
+    assert(spare_bytes(tasks) == before)
+}
+
+fn cross_unit_shard(
+    tasks: Tasks,
+    shard: u64,
+    count: u64,
+    take log_out: Client[u64],
+    take hand_out: Client[Client[List[u64]]],
+    take remote_ack: Client[u64],
+) -> u64 waits {
+    let before = spare_bytes(tasks)
+    let (buf_tx, buf_rx) = result.unwrap(conn.new::[List[u64]](4, bytes 1024))
+    result.unwrap(conn.send(hand_out, take buf_tx))
+    let (ztx, zrx) = channel.new::[ZeroToken](8)
+    let (ftx, frx) = channel.new::[FundedToken](8)
+    let (dtx, drx) = channel.new::[u64](256)
+    let (ltx, lrx) = channel.new::[u64](256)
+    let (gtx, grx) = channel.new::[u64](1)
+
+    let p1 = task.spawn(
+        tasks,
+        bytes STACK,
+        channel.sender(ztx),
+        channel.sender(dtx),
+        take grx,
+        count,
+        produce_alive,
+    )
+    let p2 = task.spawn(
+        tasks,
+        bytes STACK,
+        take ztx,
+        channel.sender(dtx),
+        count,
+        produce_exit_early,
+    )
+    let (fgtx, fgrx) = channel.new::[u64](1)
+    let p3 = task.spawn(
+        tasks,
+        bytes STACK,
+        take ftx,
+        channel.sender(ltx),
+        take fgrx,
+        count,
+        true,
+        produce_funded_alive,
+    )
+
+    let mut seen_z = 0u64
+    let mut sum = 0u64
+    while let Ok(take tok) = channel.receive(zrx) {
+        let mut t = take tok
+        if seen_z % 2 == 0 {
+            t.delivered = true
+        }
+        sum += t.id
+        seen_z += 1
+        if seen_z == count {
+            result.unwrap(channel.send(gtx, 1u64))
+        }
+    }
+    let mut seen_f = 0u64
+    while let Ok(take tok) = channel.receive(frx) {
+        sum += tok.id
+        seen_f += 1
+        if seen_f == count / 2 {
+            result.unwrap(channel.send(fgtx, 1u64))
+        }
+    }
+    assert(result.unwrap(task.join(take p1)) == count)
+    assert(result.unwrap(task.join(take p2)) == count)
+    assert(result.unwrap(task.join(take p3)) == count)
+    drop(take dtx)
+    drop(take ltx)
+    drop(take gtx)
+    drop(take fgtx)
+
+    let mut dropped_z = 0u64
+    while let Ok(_) = channel.receive(drx) {
+        dropped_z += 1
+    }
+    let mut funded_done = 0u64
+    while let Ok(_) = channel.receive(lrx) {
+        funded_done += 1
+    }
+    assert(seen_z == 2 * count && dropped_z == count && seen_f == count && funded_done == count)
+
+    while let Ok(take buf) = conn.receive(buf_rx) {
+        assert(list.len(buf) == 32)
+        drop(take buf)
+        result.unwrap(conn.send(remote_ack, 99u64))
+    }
+
+    drop(take buf_rx)
+    drop(take zrx)
+    drop(take frx)
+    drop(take drx)
+    drop(take lrx)
+    assert(spare_bytes(tasks) == before)
+    result.unwrap(conn.send(log_out, shard + sum))
+    sum
+}
+
+@test
+fn cross_unit_multicore_resource_lifecycle(tasks: Tasks, c: Cores) waits {
+    let before = spare_bytes(tasks)
+    let before_cores = cores.available(c)
+    assert(before_cores >= 3)
+
+    let (ltx, lrx) = result.unwrap(conn.new::[u64](16, bytes 0))
+    let (htx, hrx) = result.unwrap(conn.new::[Client[List[u64]]](4, bytes 0))
+    let (rtx, rrx) = result.unwrap(conn.new::[u64](4, bytes 0))
+    let (atx, arx) = result.unwrap(conn.new::[u64](4, bytes 0))
+
+    let count = 32u64
+    let mut shards: List[Task[u64]] = list.with_capacity(3)
+    for s in 0u64 .. 3 {
+        list.push(
+            mut shards,
+            task.spawn_unit_on(
+                tasks,
+                c,
+                bytes 262144,
+                tasks,
+                s,
+                count,
+                conn.client(ltx),
+                conn.client(htx),
+                conn.client(atx),
+                cross_unit_shard,
+            ),
+        )
+    }
+    drop(take htx)
+    drop(take atx)
+
+    let btx0 = result.unwrap(conn.receive(hrx))
+    let btx1 = result.unwrap(conn.receive(hrx))
+    let btx2 = result.unwrap(conn.receive(hrx))
+    drop(take btx1)
+    drop(take btx2)
+    drop(take hrx)
+
+    let mut payload: List[u64] = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut payload, i)
+    }
+    let waiter = result.unwrap(FinalizerConnWaiter(ready: conn.client(rtx), ack: take arx))
+    let sender_fiber = task.spawn(
+        tasks,
+        bytes STACK,
+        take rrx,
+        take btx0,
+        take payload,
+        fn(
+            take ready_rx: Inbox[u64],
+            take buf_tx: Client[List[u64]],
+            take buf: List[u64],
+        ) -> u64 waits {
+            assert(result.unwrap(conn.receive(ready_rx)) == 1u64)
+            result.unwrap(conn.send(buf_tx, take buf))
+            1u64
+        },
+    )
+    drop(take waiter)
+    assert(result.unwrap(task.join(take sender_fiber)) == 1u64)
+
+    drop(take ltx)
+    drop(take rtx)
+
+    let mut expected = 0u64
+    let mut idx = 0u64
+    while let Some(take h) = list.pop(mut shards) {
+        let s = 2u64 - idx
+        expected += result.unwrap(task.join(take h)) + s
+        idx += 1
+    }
+    drop(take shards)
+    let mut reported = 0u64
+    let mut reported_count = 0u64
+    while let Ok(v) = conn.receive(lrx) {
+        reported += v
+        reported_count += 1
+    }
+    assert(reported_count == 3 && reported == expected)
+    assert(cores.available(c) == before_cores)
+    drop(take lrx)
+    assert(spare_bytes(tasks) == before)
+}
