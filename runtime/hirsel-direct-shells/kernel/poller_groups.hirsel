@@ -1,0 +1,193 @@
+// A UDP group has one descriptor, and `drain` admits one reader of it. A member that
+// finds its queue empty reads for the whole group. While members are parked, one watch
+// covers them all, and the thread that harvests it reads without the poll lock.
+//
+// Two SeqCst handshakes keep wakes. A reader raises a queue's depth and then looks for
+// a ticket, while a member publishes its ticket and then looks at the depth. A reader
+// clears `drain` and then looks for parked members, while a member counts itself in
+// `idle` and then looks at `drain`. So either the member sees the packet, or a reader or
+// an armed watch sees the member. A ticket implies a reactor, so opening one needs no
+// further care.
+@private_kernel
+fn group_deliver(p: u64, member: u64, answer: u64) -> bool noalloc {
+    let m = rt.borrow(IoMember, member)
+    let ticket = m.ticket
+    if ticket != 0 {
+        group_unpark(member)
+        poll_deliver(p, ticket, answer)
+    }
+    ticket != 0
+}
+
+@private_kernel
+fn group_unpark(member: u64) noalloc {
+    rt.atomic_store64(member + rt.offset_of(IoMember, ticket), 0, SeqCst)
+    let group = rt.load64(member + rt.offset_of(IoMember, group))
+    let prior = rt.atomic_fetch_sub64(group + rt.offset_of(IoGroup, idle), 1, SeqCst)
+}
+
+@private_kernel
+fn group_fail(p: u64, group: u64, answer: u64, all: bool) noalloc {
+    let g = rt.borrow(IoGroup, group)
+    let mut i = 0
+    while i < g.members {
+        if group_deliver(p, g.first + i * bytes[IoMember], answer) && !all {
+            i = g.members
+        }
+        i = i + 1
+    }
+}
+
+// The kernel cancels a watch whose submitting thread exits. That one is armed again.
+@private_kernel
+fn group_ready(p: u64, group: u64, answer: u64) noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    rt.atomic_store64(group + rt.offset_of(IoGroup, armed), 0, SeqCst)
+    if rt.sys_errno(answer) != 0 && rt.sys_errno(answer) != 125 {
+        group_fail(p, group, answer, true)
+    }
+    if rt.atomic_load64(group + rt.offset_of(IoGroup, idle), SeqCst) != 0
+        && rt.atomic_cas64(group + rt.offset_of(IoGroup, drain), 0, 1, SeqCst) == 0 {
+        rt.store64(group + rt.offset_of(IoGroup, fired), state.fired)
+        state.fired = group
+    }
+}
+
+@private_kernel
+fn group_arm(p: u64, group: u64) noalloc {
+    if rt.atomic_load64(group + rt.offset_of(IoGroup, idle), SeqCst) != 0
+        && rt.load64(group + rt.offset_of(IoGroup, armed)) == 0
+        && rt.atomic_load64(group + rt.offset_of(IoGroup, drain), SeqCst) == 0 {
+        let state = rt.borrow_mut(DirectPoll, p)
+        let ticket = group + rt.offset_of(IoGroup, ticket)
+        let fd = rt.load64(group + rt.offset_of(IoGroup, fd))
+        let rc = poll_watch(p, 1, fd, ticket)
+        if rc == 0 {
+            rt.store64(ticket + rt.offset_of(IoTicket, token), state.token)
+            rt.store64(ticket + rt.offset_of(IoTicket, member), group)
+            rt.atomic_store64(group + rt.offset_of(IoGroup, armed), 1, SeqCst)
+            poll_submitted(p, fd, poll_identity(p))
+            if poll_flush(p + bytes[DirectPoll]) != 0 {
+                stop(102)
+            }
+        } else {
+            group_fail(p, group, rc, true)
+        }
+    }
+}
+
+@private_kernel
+fn group_finish(p: u64, group: u64, error: u64) noalloc {
+    let g = rt.borrow_mut(IoGroup, group)
+    let mut member = g.woken
+    g.woken = 0
+    while member > 1 {
+        let m = rt.borrow_mut(IoMember, member)
+        let next = m.woken
+        m.woken = 0
+        if rt.atomic_load64(member + rt.offset_of(IoMember, state), SeqCst) != 0 {
+            let woke = group_deliver(p, member, 1)
+        }
+        member = next
+    }
+    if error != 0 {
+        group_fail(p, group, error, false)
+    }
+    rt.atomic_store64(group + rt.offset_of(IoGroup, drain), 0, SeqCst)
+    group_arm(p, group)
+}
+
+// Every thread that harvests events leaves the poll lock here.
+@private_kernel
+fn poll_leave(p: u64) noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    while state.fired != 0 {
+        let group = state.fired
+        state.fired = rt.load64(group + rt.offset_of(IoGroup, fired))
+        poll_unlock(p)
+        let error = c.hirsel_core_group_drain(group)
+        lock(p)
+        group_finish(p, group, error)
+    }
+    poll_unlock(p)
+}
+
+@private_kernel
+fn group_park(ctx: u64, ticket: u64, member: u64) -> u64 noalloc {
+    let location = poll_location(ctx)
+    let group = rt.load64(member + rt.offset_of(IoMember, group))
+    let mut rc = 0
+    if rt.atomic_load64(location, Acquire) == 0 {
+        rc = hirsel_core_direct_reactor(ctx, 0, 0)
+    }
+    if rc == 0 {
+        let p = rt.atomic_load64(location, Acquire)
+        lock(p)
+        rc = poll_start(p)
+        if rc == 0 {
+            let groups = p + rt.offset_of(DirectPoll, groups)
+            if rt.atomic_load64(group + rt.offset_of(IoGroup, poller), Acquire) == 0 {
+                rt.store64(group + rt.offset_of(IoGroup, next), rt.atomic_load64(groups, Relaxed))
+                rt.atomic_store64(groups, group, Release)
+                claim_backend(ctx)
+                rt.atomic_store64(group + rt.offset_of(IoGroup, poller), p, Release)
+            }
+            rt.store64(ticket + rt.offset_of(IoTicket, owner), ctx)
+            let attached = rt.atomic_fetch_add64(p + rt.offset_of(DirectPoll, attached), 1, Release)
+            rt.atomic_store64(member + rt.offset_of(IoMember, ticket), ticket, SeqCst)
+            let idle = rt.atomic_fetch_add64(group + rt.offset_of(IoGroup, idle), 1, SeqCst)
+            if rt.atomic_load64(member + rt.offset_of(IoMember, state), SeqCst) != 0 {
+                let woke = group_deliver(p, member, 1)
+            } else {
+                group_arm(p, group)
+            }
+        }
+        poll_unlock(p)
+    }
+    rc
+}
+
+// Ends a member's read of the socket when a parked sibling has a packet.
+@private_kernel
+pub fn hirsel_core_group_wake(group: u64) noalloc {
+    let p = rt.atomic_load64(group + rt.offset_of(IoGroup, poller), Acquire)
+    lock(p)
+    group_finish(p, group, 0)
+    poll_unlock(p)
+}
+
+@private_kernel
+pub fn hirsel_core_group_arm(group: u64) noalloc {
+    let p = rt.atomic_load64(group + rt.offset_of(IoGroup, poller), Acquire)
+    lock(p)
+    group_arm(p, group)
+    poll_unlock(p)
+}
+
+// The last member has gone, so nothing parks or arms again. A watch can still hold the
+// descriptor, and the thread that harvested one can still be reading.
+@private_kernel
+pub fn hirsel_core_group_close(group: u64) noalloc {
+    let p = rt.atomic_load64(group + rt.offset_of(IoGroup, poller), Acquire)
+    if p != 0 {
+        lock(p)
+        let mut link = p + rt.offset_of(DirectPoll, groups)
+        let mut current = rt.atomic_load64(link, Relaxed)
+        while current != group {
+            if current == 0 {
+                stop(102)
+            }
+            link = current + rt.offset_of(IoGroup, next)
+            current = rt.load64(link)
+        }
+        rt.atomic_store64(link, rt.load64(group + rt.offset_of(IoGroup, next)), Release)
+        poll_detach(p, group + rt.offset_of(IoGroup, ticket))
+        while rt.atomic_load64(group + rt.offset_of(IoGroup, drain), SeqCst) != 0 {
+            poll_leave(p)
+            yield_worker()
+            lock(p)
+        }
+        rt.atomic_store64(group + rt.offset_of(IoGroup, poller), 0, Release)
+        poll_leave(p)
+    }
+}

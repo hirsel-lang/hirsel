@@ -1,0 +1,377 @@
+@private_kernel
+fn poll_register(
+    ctx: u64,
+    ticket: u64,
+    fd: u64,
+    action: u64,
+    queue_ptr: u64,
+    member: u64,
+) -> u64 noalloc {
+    let location = poll_location(ctx)
+    let mut rc = 0
+    if rt.atomic_load64(location, Acquire) == 0 {
+        rc = hirsel_core_direct_reactor(ctx, 0, 0)
+    }
+    if rc == 0 {
+        let p = rt.atomic_load64(location, Acquire)
+        let r = p + bytes[DirectPoll]
+        let state = rt.borrow_mut(DirectPoll, p)
+        let w = rt.borrow_mut(IoTicket, ticket)
+        lock(p)
+        let named = fd >> 57 == 1
+        let row = if named {
+            c.hirsel_core_socket_waits(ctx, fd)
+        } else {
+            0
+        }
+        if w.token != 0 || w.previous != 0 {
+            rc = 0
+        } else if named && row == 0 {
+            // The caller finds the socket closed when it looks for itself.
+            rc = 1
+        } else if named && readiness_only(r) {
+            rc = poll_attach(p, ctx, ticket, row, fd, action, queue_ptr, member)
+            if rc == 0 && w.token != 0 && !polls_itself(ctx) {
+                rc = poll_start(p)
+                if rc != 0 {
+                    poll_detach(p, ticket)
+                }
+            }
+        } else {
+            let number = if named {
+                rt.load64(row + 24)
+            } else {
+                fd
+            }
+            rc = poll_watch(p, action, number, ticket)
+            if rc == 0 {
+                w.token = state.token
+                poll_joined(p, ctx, ticket, queue_ptr, member)
+                poll_submitted(p, number, poll_identity(p))
+                // The caller has just found the descriptor not ready. The next wait on
+                // the backend reports it if that changed. Simulated and recorded runs
+                // ask here, so that a ready descriptor takes no extra turn.
+                let mut ask = test_sim(ctx) != 0
+                // @record ask = true
+                if ask {
+                    let n = poll_batch(p)
+                } else if poll_flush(r) != 0 {
+                    stop(102)
+                }
+                if w.token != 0 && !polls_itself(ctx) {
+                    rc = poll_start(p)
+                    if rc != 0 {
+                        poll_detach(p, ticket)
+                    }
+                }
+            }
+        }
+        poll_leave(p)
+    }
+    rc
+}
+
+@private_kernel
+fn poll_joined(p: u64, ctx: u64, ticket: u64, queue_ptr: u64, member: u64) noalloc {
+    let w = rt.borrow_mut(IoTicket, ticket)
+    w.owner = if queue_ptr == 0 {
+        ctx
+    } else {
+        rt.borrow(DirectContext, ctx).unit_root
+    }
+    w.queue = queue_ptr
+    w.member = member
+    let prior = rt.atomic_fetch_add64(p + rt.offset_of(DirectPoll, attached), 1, Release)
+}
+
+@private_kernel
+fn poll_identity(p: u64) -> u64 noalloc {
+    let token = rt.borrow(DirectPoll, p).token
+    rt.load64(c.hirsel_core_reactor_find(p + bytes[DirectPoll], token, 8))
+}
+
+@private_kernel
+fn poll_submitted(p: u64, fd: u64, identity: u64) noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    state.fd = fd
+    state.identity = identity
+    if state.report != 0 {
+        poll_reuse(state.report, state.watches, state.identity, fd)
+    }
+    state.submitted = state.submitted + 1
+}
+
+// A simulated run takes a turn for each wait, so without a poll thread its one task polls.
+@private_kernel
+fn polls_itself(ctx: u64) -> bool noalloc {
+    !threaded() && test_sim(ctx) != 0
+}
+
+@private_kernel
+fn poll_detach(p: u64, ticket: u64) noalloc {
+    let w = rt.borrow_mut(IoTicket, ticket)
+    if w.token >> 63 != 0 {
+        poll_leave_socket(ticket)
+    } else if w.token != 0 {
+        let r = p + bytes[DirectPoll]
+        let slot = c.hirsel_core_reactor_find(r, w.token, 8)
+        // The terminal record remains reactor-owned. Detach the borrow
+        // before issuing cancellation, including if the event is ready.
+        rt.store64(slot + 32, 0)
+        let rc = c.hirsel_core_reactor_cancel(r, w.token)
+        if rc != 0 {
+            stop(102)
+        }
+        w.token = 0
+        if readiness_only(r) {
+            poll_settle(p)
+        } else {
+            let n = poll_batch(p)
+        }
+    }
+    poll_unlink(p, ticket)
+}
+
+@private_kernel
+pub fn hirsel_core_io_unwatch(ctx: u64, ticket: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if p != 0 {
+        lock(p)
+        poll_detach(p, ticket)
+        poll_leave(p)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_io_watch(
+    ctx: u64,
+    ticket: u64,
+    fd: u64,
+    action: u64,
+    inbox: u64,
+    member: u64,
+) -> u64 noalloc {
+    poll_register(ctx, ticket, fd, action, inbox, member)
+}
+
+@private_kernel
+pub fn hirsel_core_io_take(ctx: u64, inbox: u64, refresh: bool, wake: bool) -> u64 noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    let mut member = 0
+    if p != 0 {
+        lock(p)
+        // A program's own poll must see what is ready now. A scheduler pass that
+        // only wakes waiters need not ask, because in a live run some thread waits
+        // on the backend or looks at it between turns.
+        let mut ask = refresh && (!wake || test_sim(ctx) != 0)
+        // @record ask = refresh
+        if ask {
+            let n = poll_batch(p)
+        }
+        let ticket = rt.load64(inbox)
+        if ticket != 0 {
+            member = rt.load64(ticket + rt.offset_of(IoTicket, member))
+            poll_unlink(p, ticket)
+        }
+        poll_leave(p)
+    }
+    member
+}
+
+@private_kernel
+fn direct_poll_wait(ctx: u64, name: u64, action: u64, clock: u64, deadline: u64) -> u64 noalloc {
+    let mut fd = name
+    if name >> 57 == 1 {
+        let row = c.hirsel_core_socket_waits(ctx, name)
+        fd = if row == 0 {
+            0xffffffffffffffff
+        } else {
+            rt.load64(row + 24)
+        }
+    }
+    if fd == 0xffffffffffffffff && name != fd {
+        1
+    } else if fd > 0x7fffffff {
+        0 - 9
+    } else {
+        let events = if action == 1 {
+            1
+        } else {
+            4
+        }
+        let entry = (fd & 0xffffffff) | (events << 32)
+        let pfd = [entry]
+        let mut rc = 0
+        let mut done = false
+        while !done {
+            if hirsel_core_cancel_visible(ctx) != 0u8 {
+                rc = 0
+                done = true
+            } else {
+                let mut rest = 0xffffffffffffffff
+                if deadline != 0xffffffffffffffff {
+                    let now = host_nanos(1)
+                    if now >= deadline {
+                        rc = 0
+                        done = true
+                    } else {
+                        rest = if deadline - now >= 60000000000 {
+                            60000000000
+                        } else {
+                            deadline - now
+                        }
+                    }
+                }
+                if !done {
+                    rt.store64(rt.ptr(pfd), entry)
+                    let n = wait_descriptors(rt.ptr(pfd), 1, rest)
+                    if n == (0 - 4) {
+                        done = false
+                    } else if rt.sys_errno(n) != 0 {
+                        rc = n
+                        done = true
+                    } else if n > 0 {
+                        // @observe trace_wake(ctx, 0, 3)
+                        let rev = rt.load16(rt.ptr(pfd) + 6)
+                        rc = if (rev & 0x20) != 0 {
+                            0 - 9
+                        } else {
+                            rev
+                        }
+                        done = true
+                    }
+                }
+            }
+        }
+        rc
+    }
+}
+
+// When a task that starts to wait now gives back its unused stack pages. The next
+// call faults them in again, so only a wait of 16 seconds is long enough. Rounded up
+// to a multiple of 17 ms, so that tasks that went idle together share a wake-up.
+// Test and recorded runs keep their order of steps and never do this.
+@private_kernel
+fn trim_enabled(ctx: u64, virtual: u64) -> bool noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let mut trims = resets_in_place() && virtual == 0 && cx.task != 0 && cx.test_run == 0
+    // @record trims = false
+    trims
+}
+
+// `fd` is a descriptor or the designation of a listener or stream. A descriptor that has
+// such a row must be waited on by its designation, because a watch on its number would
+// replace the socket's registration. A closed designation answers 1 at once.
+// `member` is the IoMember that a UDP group's reader waits on, or zero.
+// `outside` marks a wait whose answer comes from work the run cannot be quiet around.
+// A zero clock reads the deadline as host monotonic time and needs no Clock grant.
+@private_kernel
+pub fn hirsel_core_io_wait(
+    ctx: u64,
+    fd: u64,
+    action: u64,
+    clock: u64,
+    deadline: u64,
+    member: u64,
+    outside: bool,
+) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    if (action == 1 || action == 2)
+        && member == 0
+        && (clock == 0 || clock == 3)
+        && ctx == cx.root
+        && cx.task == 0
+        && rt.load64(queue(ctx)) == 0
+        && rt.load64(idle_task(ctx)) == 0
+        && (cx.test_run == 0 || (!threaded() && test_sim(ctx) == 0))
+        && cx.shared_sets == 0
+        && rt.atomic_load64(poll_location(ctx), Acquire) == 0 {
+        direct_poll_wait(ctx, fd, action, clock, deadline)
+    } else {
+        let ticket = rt.stack_alloc(bytes[IoTicket], 8)
+        rt.zero(ticket, bytes[IoTicket])
+        let mut rc = if member == 0 {
+            poll_register(ctx, ticket, fd, action, 0, 0)
+        } else {
+            group_park(ctx, ticket, member)
+        }
+        if rc == 0 {
+            let p = rt.atomic_load64(poll_location(ctx), Acquire)
+            let virtual = pin_timer(ctx, clock)
+            let timer = rt.stack_alloc(24, 8)
+            if virtual != 0 {
+                arm(virtual, timer, deadline, 0)
+            }
+            let live_mono = virtual == 0
+                && test_sim(ctx) == 0
+                && (clock == 0 || (clock == 3 && granted(ctx, clock)))
+            let mut trim = 0xffffffffffffffff
+            let mut now_ns = 0
+            let mut have_now = false
+            if rt.atomic_load64(ticket, Acquire) == 0
+                && hirsel_core_cancel_visible(ctx) == 0u8
+                && trim_enabled(ctx, virtual) {
+                now_ns = host_nanos(1)
+                have_now = true
+                trim = (now_ns + 16000000000) | 0xffffff
+            }
+            while rt.atomic_load64(ticket, Acquire) == 0
+                && hirsel_core_cancel_visible(ctx) == 0u8
+                && (virtual == 0 || !clock_withdrawn(virtual))
+                && (
+                    deadline == 0xffffffffffffffff
+                        || (
+                            if have_now && live_mono {
+                                now_ns
+                            } else if clock == 0 {
+                                host_nanos(1)
+                            } else {
+                                timer_read(ctx, virtual, clock, 11u8)
+                            }
+                        )
+                            < deadline
+                ) {
+                have_now = false
+                let first = trim < deadline
+                park_wait(
+                    ctx,
+                    ticket,
+                    virtual,
+                    if first {
+                        trim
+                    } else {
+                        deadline
+                    },
+                    outside,
+                )
+                if first && rt.atomic_load64(ticket, Acquire) == 0 && host_nanos(1) >= trim {
+                    trim_own_stack(ctx)
+                    trim = 0xffffffffffffffff
+                }
+                if polls_itself(ctx) {
+                    lock(p)
+                    let n = poll_batch(p)
+                    poll_leave(p)
+                }
+            }
+            if virtual != 0 {
+                retire(virtual, timer)
+                hirsel_core_provider_unpin(virtual)
+            }
+            // Only completed delivery can bypass the lock. A wake in
+            // progress joins cancellation and timeout on the locked path.
+            if member == 0 && rt.atomic_load64(ticket, Acquire) == 2 {
+                rc = rt.load64(ticket + rt.offset_of(IoTicket, result))
+            } else {
+                lock(p)
+                if member != 0 && rt.load64(member + rt.offset_of(IoMember, ticket)) == ticket {
+                    group_unpark(member)
+                }
+                poll_detach(p, ticket)
+                rc = rt.load64(ticket + rt.offset_of(IoTicket, result))
+                poll_leave(p)
+            }
+        }
+        rc
+    }
+}

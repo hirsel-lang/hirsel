@@ -1,0 +1,210 @@
+// Whether the run's dispatcher may sleep on the backend. A pool has several
+// dispatchers, a UDP group's intake must drain while they all run, and a
+// simulator never sleeps, so there the helper always watches it.
+@private_kernel
+fn poll_direct(p: u64) -> bool noalloc {
+    let root = rt.borrow(DirectPoll, p).root
+    rt.borrow(DirectPoll, p).waker != 0
+        && rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire) == 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, groups), Acquire) == 0
+        && test_sim(root) == 0
+}
+
+// Deliver the events that a wait outside the lock returned.
+@private_kernel
+fn take_rows(p: u64, rows: u64, n: u64) noalloc {
+    lock(p)
+    if readiness_only(p + bytes[DirectPoll]) {
+        poll_rows(p, rows, n)
+    } else {
+        if c.hirsel_core_reactor_events(p + bytes[DirectPoll], rows, n) != 0 {
+            stop(102)
+        }
+        let more = poll_batch(p)
+    }
+    poll_leave(p)
+}
+
+// A busy dispatcher looks at the backend after one full step window, or after 16
+// short turns. So ready tasks cannot keep a descriptor waiting without bound.
+@private_kernel
+fn poll_turn(root: u64, used: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(root), Acquire)
+    if p != 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), Acquire) != 0
+        && poll_direct(p) {
+        let state = rt.borrow_mut(DirectPoll, p)
+        state.spent = state.spent + 4096 + used
+        if state.spent >= 65536 {
+            state.spent = 0
+            poll_harvest(p)
+        }
+    }
+}
+
+@private_kernel
+fn write_wake(fd: u64) noalloc {
+    let mut rc = c.hirsel_core_host_write(fd, rt.ptr([1]), 8)
+    while rc == (0 - 4) {
+        rc = c.hirsel_core_host_write(fd, rt.ptr([1]), 8)
+    }
+    if rc != 8 {
+        stop(102)
+    }
+}
+
+// The run stops being poll_direct, so the helper has to look again.
+@private_kernel
+fn claim_backend(ctx: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if p != 0 && rt.borrow(DirectPoll, p).waker != 0 {
+        write_wake(interrupt_writer(p + bytes[DirectPoll]))
+    }
+}
+
+// The notifier that finds bit 1 in a ticket writes the counter once, and the
+// sleeper stays until it has read that write. So neither the reactor nor its
+// descriptors can go away under a late notifier.
+@private_kernel
+fn end_backend_sleep(ctx: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    write_wake(rt.borrow(DirectPoll, p).waker)
+}
+
+// Waits for the backend, the waker or a signal, and keeps the events in `rows`
+// until the dispatcher is awake. Returns whether any of them came in time.
+@private_kernel
+fn poll_backend(p: u64, ns: u64) -> bool noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    let mut woken = state.ready != 0
+    if !woken {
+        let r = p + bytes[DirectPoll]
+        let ready = readiness_only(r)
+        let cap = if ready {
+            256
+        } else {
+            64
+        }
+        let n = if ready {
+            wait_readiness(r, p + rt.offset_of(DirectPoll, rows), 256, ns)
+        } else {
+            wait_backend(r, p + rt.offset_of(DirectPoll, rows), ns)
+        }
+        if n <= cap {
+            state.ready = n
+        } else if n != (0 - 4) {
+            stop(102)
+        }
+        woken = n != 0
+    }
+    woken
+}
+
+@private_kernel
+fn sleep_until(p: u64, at: u64) noalloc {
+    let now = if at == 0xffffffffffffffff {
+        0
+    } else {
+        host_nanos(1)
+    }
+    if now < at {
+        let woken = poll_backend(
+            p,
+            if now == 0 {
+                at
+            } else {
+                at - now
+            },
+        )
+    }
+}
+
+// False means the caller parks on the ticket alone.
+@private_kernel
+fn park_on_backend(ctx: u64, signal: u64, ticket: u64, at: u64) -> bool noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    let direct = p != 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), Acquire) != 0
+        && poll_direct(p)
+    if direct {
+        recheck_parking()
+        let state = rt.borrow_mut(DirectPoll, p)
+        let marked = ticket | 3
+        if rt.atomic_load64(p + rt.offset_of(DirectPoll, watching), SeqCst) != 0 {
+            write_wake(interrupt_writer(p + bytes[DirectPoll]))
+        }
+        if rt.atomic_cas32(signal, ticket, marked, AcqRel) == ticket {
+            park_trimming(rt.borrow(DirectContext, ctx).root, p, signal, marked, at)
+            if rt.atomic_cas32(signal, marked, ticket & 0xfffffffc, AcqRel) != marked {
+                let count = [0]
+                let mut rc = c.hirsel_core_host_read(state.waker, rt.ptr(count), 8)
+                while rc == (0 - 4) {
+                    rc = c.hirsel_core_host_read(state.waker, rt.ptr(count), 8)
+                }
+                if rc != 8 {
+                    stop(102)
+                }
+            }
+        }
+        let n = state.ready
+        if n != 0 {
+            state.ready = 0
+            state.spent = 0
+            take_rows(p, p + rt.offset_of(DirectPoll, rows), n)
+        }
+    }
+    direct
+}
+
+// The helper watches the backend unless the run's dispatcher does. A change
+// either way kicks it, and it reads the kick before it looks again.
+@private_kernel
+fn poll_thread(p: u64) -> u64 noalloc {
+    let r = p + bytes[DirectPoll]
+    let closing = p + rt.offset_of(DirectPoll, closing)
+    let watching = p + rt.offset_of(DirectPoll, watching)
+    let kicks = rt.borrow(Reactor, r).interrupt_fd
+    let rows = rt.stack_alloc(4096, 8)
+    let ready = readiness_only(r)
+    let cap = if ready {
+        256
+    } else {
+        64
+    }
+    let count = [0]
+    let mut live = true
+    while live {
+        let watch = !poll_direct(p)
+        rt.atomic_store64(watching, rt.u64(watch), SeqCst)
+        let n = if watch {
+            if ready {
+                wait_readiness(r, rows, 256, 0xffffffffffffffff)
+            } else {
+                wait_backend(r, rows, 0xffffffffffffffff)
+            }
+        } else {
+            let pair = [kicks | (1 << 32)]
+            let rc = wait_descriptors(rt.ptr(pair), 1, 0xffffffffffffffff)
+            if rc == 1 {
+                rt.store64(rows + 4, 2)
+            }
+            rc
+        }
+        if n <= cap {
+            let mut i = 0
+            while i < n {
+                if rt.load64(rows + 12 * i + 4) == 2 {
+                    let drained = c.hirsel_core_host_read(kicks, rt.ptr(count), 8)
+                }
+                i = i + 1
+            }
+            live = rt.atomic_load64(closing, Acquire) == 0
+            if live && watch {
+                take_rows(p, rows, n)
+            }
+        } else if n != (0 - 4) {
+            stop(102)
+        }
+    }
+    0
+}
