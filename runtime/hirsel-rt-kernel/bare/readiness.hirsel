@@ -1,13 +1,35 @@
-struct ReadyBacking { readers: u64, stacks: u64, frames: u64 }
-struct ReadyRow { next: u64, owner: u64, token: u64, arrival: u64, visible: u64, stack: u64, frame: u64 }
+type ReadyBacking {
+    readers: u64,
+    stacks: u64,
+    frames: u64
+}
+
+type ReadyRow {
+    next: u64,
+    owner: u64,
+    token: u64,
+    arrival: u64,
+    visible: u64,
+    stack: u64,
+    frame: u64
+}
 
 @private_kernel
-fn ready_registry() -> u64 noalloc { kernel_state() + rt.offset_of(KernelState, ready_lock) }
+fn ready_lock(state: u64) -> u64 noalloc {
+    state + rt.offset_of(KernelState, ready_lock)
+}
+
+@private_kernel
+fn ready_head(state: u64) -> u64 noalloc {
+    state + rt.offset_of(KernelState, readers)
+}
 
 @private_kernel
 fn ready_link(registry: u64, token: u64) -> u64 noalloc {
-    let mut link = registry + 8
-    while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 16) != token { link = rt.load64(link) }
+    let mut link = ready_head(registry)
+    while rt.load64(link) != 0 && rt.borrow(ReadyRow, rt.load64(link)).token != token {
+        link = rt.load64(link) + rt.offset_of(ReadyRow, next)
+    }
     link
 }
 
@@ -16,45 +38,67 @@ fn ready_link(registry: u64, token: u64) -> u64 noalloc {
 @private_kernel
 pub fn hirsel_core_ready_arm(ctx: u64, stack: bool, frame: bool) -> u64 noalloc {
     let token = hirsel_core_dest_id()
-    if token >= 0x8000000000000000 { stop(102) }
+    if token >= 0x8000000000000000 {
+        stop(102)
+    }
     let p = block(ctx, 0, bytes[ReadyRow], 8, 0)
-    rt.store64(p + 8, ctx)
-    rt.store64(p + 16, token)
-    rt.zero(p + 24, 16)
-    rt.store64(p + 40, if stack { 1 } else { 0 })
-    rt.store64(p + 48, if frame { 1 } else { 0 })
-    let registry = ready_registry()
-    lock(registry)
-    rt.store64(p, rt.load64(registry + 8))
-    rt.atomic_store64(registry + 8, p, Release)
-    unlock(registry)
+    let row = rt.borrow_mut(ReadyRow, p)
+    row.owner = ctx
+    row.token = token
+    row.arrival = 0
+    row.visible = 0
+    row.stack = if stack {
+        1
+    } else {
+        0
+    }
+    row.frame = if frame {
+        1
+    } else {
+        0
+    }
+    let registry = kernel_state()
+    lock(ready_lock(registry))
+    row.next = rt.borrow(KernelState, registry).readers
+    rt.atomic_store64(ready_head(registry), p, Release)
+    unlock(ready_lock(registry))
     token
 }
 
 @private_kernel
 pub fn hirsel_core_ready(token: u64) noalloc {
     if token != 0 && token < 0x8000000000000000 {
-        let registry = ready_registry()
-        lock(registry)
+        let registry = kernel_state()
+        lock(ready_lock(registry))
         let p = rt.load64(ready_link(registry, token))
-        if p != 0 && rt.load64(p + 24) == 0 {
-            rt.store64(p + 24, hirsel_core_dest_id())
-            if rt.load64(rt.load64(rt.load64(p + 8) + 520) + 528) == 0 { rt.store64(p + 32, 1) }
+        if p != 0 && rt.borrow(ReadyRow, p).arrival == 0 {
+            let row = rt.borrow_mut(ReadyRow, p)
+            row.arrival = hirsel_core_dest_id()
+            let unit = rt.borrow(Context, row.owner).unit_root
+            if rt.borrow(Context, unit).hold_ready == 0 {
+                row.visible = 1
+            }
         }
-        unlock(registry)
+        unlock(ready_lock(registry))
     }
 }
 
 @private_kernel
 pub fn hirsel_core_ready_take(ctx: u64, token: u64, cancel: bool) -> bool noalloc {
-    let registry = ready_registry()
-    lock(registry)
+    let registry = kernel_state()
+    lock(ready_lock(registry))
     let link = ready_link(registry, token)
     let p = rt.load64(link)
-    let found = p != 0 && rt.load64(p + 8) == ctx && (cancel || rt.load64(p + 32) != 0)
-    if found { rt.atomic_store64(link, rt.load64(p), Release) }
-    unlock(registry)
-    if found { discard(p) }
+    let found = p != 0
+        && rt.borrow(ReadyRow, p).owner == ctx
+        && (cancel || rt.borrow(ReadyRow, p).visible != 0)
+    if found {
+        rt.atomic_store64(link, rt.borrow(ReadyRow, p).next, Release)
+    }
+    unlock(ready_lock(registry))
+    if found {
+        discard(p)
+    }
     found
 }
 
@@ -62,58 +106,76 @@ pub fn hirsel_core_ready_take(ctx: u64, token: u64, cancel: bool) -> bool noallo
 // its lock alone. Its own readers were armed before it could be freed.
 @private_kernel
 fn retire_readers(ctx: u64) noalloc {
-    let registry = ready_registry()
-    if rt.atomic_load64(registry + 8, Acquire) != 0 {
-        lock(registry)
-        let mut link = registry + 8
+    let registry = kernel_state()
+    if rt.atomic_load64(ready_head(registry), Acquire) != 0 {
+        lock(ready_lock(registry))
+        let mut link = ready_head(registry)
         while rt.load64(link) != 0 {
             let p = rt.load64(link)
-            if rt.load64(p + 8) == ctx {
-                rt.atomic_store64(link, rt.load64(p), Release)
+            if rt.borrow(ReadyRow, p).owner == ctx {
+                rt.atomic_store64(link, rt.borrow(ReadyRow, p).next, Release)
                 discard(p)
-            } else { link = p }
+            } else {
+                link = p + rt.offset_of(ReadyRow, next)
+            }
         }
-        unlock(registry)
+        unlock(ready_lock(registry))
     }
 }
 
 @private_kernel
 pub fn hirsel_core_test_hold(step: u8) -> bool noalloc {
-    let registry = ready_registry()
-    let unit = rt.load64(rt.tls_get() + 520)
-    lock(registry)
+    let registry = kernel_state()
+    let unit = rt.borrow(Context, rt.tls_get()).unit_root
+    lock(ready_lock(registry))
     let mut oldest = 0
-    if step <= 1u8 { rt.store64(unit + 528, if step == 0u8 { 1 } else { 0 }) }
-    let mut p = rt.load64(registry + 8)
-    while p != 0 {
-        if rt.load64(rt.load64(p + 8) + 520) == unit && rt.load64(p + 24) != 0 && rt.load64(p + 32) == 0 {
-            if step == 1u8 { rt.store64(p + 32, 1) }
-            if oldest == 0 || rt.load64(p + 24) < rt.load64(oldest + 24) { oldest = p }
+    if step <= 1u8 {
+        let owner = rt.borrow_mut(Context, unit)
+        owner.hold_ready = if step == 0u8 {
+            1
+        } else {
+            0
         }
-        p = rt.load64(p)
     }
-    if step == 2u8 && oldest != 0 { rt.store64(oldest + 32, 1) }
-    unlock(registry)
+    let mut p = rt.borrow(KernelState, registry).readers
+    while p != 0 {
+        let row = rt.borrow_mut(ReadyRow, p)
+        if rt.borrow(Context, row.owner).unit_root == unit && row.arrival != 0 && row.visible == 0 {
+            if step == 1u8 {
+                row.visible = 1
+            }
+            if oldest == 0 || row.arrival < rt.borrow(ReadyRow, oldest).arrival {
+                oldest = p
+            }
+        }
+        p = row.next
+    }
+    if step == 2u8 && oldest != 0 {
+        let row = rt.borrow_mut(ReadyRow, oldest)
+        row.visible = 1
+    }
+    unlock(ready_lock(registry))
     step <= 1u8 || (step == 2u8 && oldest != 0)
 }
 
 @private_kernel
 pub fn hirsel_core_test_ready_wait_backing() -> ReadyBacking noalloc {
-    let registry = ready_registry()
-    let root = rt.load64(rt.tls_get() + 344)
-    lock(registry)
-    let mut p = rt.load64(registry + 8)
+    let registry = kernel_state()
+    let root = rt.borrow(Context, rt.tls_get()).root
+    lock(ready_lock(registry))
+    let mut p = rt.borrow(KernelState, registry).readers
     let mut readers = 0
     let mut stacks = 0
     let mut frames = 0
     while p != 0 {
-        if rt.load64(rt.load64(p + 8) + 344) == root {
+        let row = rt.borrow(ReadyRow, p)
+        if rt.borrow(Context, row.owner).root == root {
             readers = readers + 1
-            stacks = stacks + rt.load64(p + 40)
-            frames = frames + rt.load64(p + 48)
+            stacks = stacks + row.stack
+            frames = frames + row.frame
         }
-        p = rt.load64(p)
+        p = row.next
     }
-    unlock(registry)
+    unlock(ready_lock(registry))
     ReadyBacking(readers: readers, stacks: stacks, frames: frames)
 }
