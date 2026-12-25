@@ -112,9 +112,18 @@
 .Lskip_trace\@:
 .endm
 
-# Resolve the current thread's heap state page into \dst (STATE on the boot
-# thread, or the worker's private 4 KiB state page when MT_FLAG != 0).
-# Clobbers only \dst, \t1, \t2, \t3.
+# A worker finds its page by its thread pointer. The first worker's page has room for 128 hints,
+# each the address of an entry of WORKER_TIDS, open addressed by a hash of that pointer. A
+# hint serves only while its entry holds the pointer, so one left by a finished worker is passed
+# over. The page is new and zero for each dispatch.
+.equ HINTS, 3072
+.equ HINT_MASK, 127*8
+.equ HINT_HASH, 0x61c88647
+.equ HINT_SHIFT, 34
+
+# \dst is the heap state of the current thread: STATE on the boot thread, else the worker's own
+# page. A thread that is neither traps. Clobbers only \dst, \t1, \t2 and \t3. Only
+# \t1 may be rax: the reference check does not read the short forms of `and` and `cmp` with it.
 .macro load_state dst, t1, t2, t3
     mov \dst, STATE
     mov \t1, [\dst + MT_FLAG]
@@ -124,19 +133,32 @@
     mov \t1, qword ptr fs:[\t1]
     cmp [\dst + BOOT_TID], \t1
     je .Lstate_ok\@
-    mov \t2, [\dst + MT_WORKERS]
-    xor \t3, \t3
-.Lstate_scan\@:
-    cmp \t3, \t2
-    jae .Lstate_miss\@
-    cmp [\dst + 8*\t3 + WORKER_TIDS], \t1
+    mov \dst, [\dst + WORKER_STATES]
+    imul \t3, \t1, HINT_HASH
+    shr \t3, HINT_SHIFT
+.Lstate_probe\@:
+    and \t3, HINT_MASK
+    mov \t2, [\dst + \t3 + HINTS]
+    test \t2, \t2
+    je .Lstate_new\@
+    cmp [\t2], \t1
     je .Lstate_hit\@
-    add \t3, 1
-    jmp .Lstate_scan\@
-.Lstate_miss\@:
+    add \t3, 8
+    jmp .Lstate_probe\@
+    # The first lookup of a worker, or one whose hint another overwrote at the same moment.
+.Lstate_new\@:
+    mov \t2, STATE + WORKER_TIDS
+.Lstate_scan\@:
+    cmp [\t2], \t1
+    je .Lstate_found\@
+    add \t2, 8
+    cmp \t2, STATE + WORKER_STATES
+    jne .Lstate_scan\@
     ud2
+.Lstate_found\@:
+    mov [\dst + \t3 + HINTS], \t2
 .Lstate_hit\@:
-    mov \dst, [\dst + 8*\t3 + WORKER_STATES]
+    mov \dst, [\t2 + WORKER_STATES - WORKER_TIDS]
 .Lstate_ok\@:
 .endm
 
@@ -260,10 +282,10 @@
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
 .macro allocate charge, denied, caller=0, zero=1
+    load_state rdi, rax, rcx, rdx
     add rsi, 15
     jc .Lalloc_ovf\@
     and rsi, -16
-    load_state rdi, rdx, rcx, rax
 .Ladmit\@:
     mov r11, [rdi + 24]
     add r11, \charge
@@ -274,7 +296,6 @@
     mov [rdi + CAUSE_REQ - STATE + 8], r11
     jmp \denied
 .Lalloc_ovf\@:
-    load_state rdi, rdx, rcx, rax
     mov r11, [rdi + 24]
     not r11
     mov qword ptr [rdi + CAUSE_REQ - STATE], -1
@@ -394,6 +415,7 @@
     je .Lmmap_do\@
     mov esi, 4194304
 .Lmmap_do\@:
+    push rdi
     xor edi, edi
     mov edx, 3
     mov r10d, 0x4022
@@ -401,17 +423,18 @@
     xor r9d, r9d
     mov eax, 9
     syscall
+    pop rdi
     movabs rcx, -4096
     cmp rax, rcx
     ja .Lrefused\@
-    load_state rdi, rdx, rcx, r8
     # Keep a thread's first bump arena on 4 KiB pages so small binaries do not fault a 2 MiB
     # page on their first allocation; subsequent arenas opt into 2 MiB pages.
     mov rcx, [rdi + MAPPED]
     test rcx, rcx
     je .Lfirst_arena\@
+    push rdi
     advise_huge
-    load_state rdi, rdx, rcx, r8
+    pop rdi
 .Lfirst_arena\@:
     mov rcx, [rdi]
     sub rcx, [rdi + 8]
@@ -481,7 +504,7 @@
     jmp .Lreused\@
     # A refusal may be for want of what the cache still maps.
 .Lrefused\@:
-    load_state r8, rdx, rcx, r9
+    mov r8, rdi
     mov rdx, [r8 + CACHE]
     test rdx, rdx
     je 99f
@@ -501,6 +524,7 @@
     mov [rdi + 16], rsi
     mov [rdi + 48], r8
     mov rsi, r8
+    push rdi
     xor edi, edi
     mov edx, 3
     mov r10d, 0x4022
@@ -508,10 +532,10 @@
     xor r9d, r9d
     mov eax, 9
     syscall
+    pop rdi
     movabs rcx, -4096
     cmp rax, rcx
     ja .Lrefused\@
-    load_state rdi, rdx, rcx, r8
     mov r8, [rdi + 48]
     mov rsi, [rdi + 16]
     mov [rax], r8
@@ -539,7 +563,11 @@
 .endm
 
 # rdx is the count at FREED and r11 the state. The heap must hold 1 << \times times its charge.
+# A worker gives nothing back: its whole heap is unmapped when the dispatch ends.
 .macro give_back times=2
+    mov eax, STATE
+    cmp r11, rax
+    jne .Lgiven\@
     lea rax, [rdx + LOOK_STEP]
     mov [r11 + LOOK], rax
     cmp rdx, RETURN_STEP
@@ -878,7 +906,7 @@
 
 .section .text.list_new,"ax"
     # A header has a fixed class and no charge, so a returned one needs no admission.
-    load_state rdi, rdx, rcx, rax
+    load_state rdi, rax, rcx, rdx
     mov rax, [rdi + HEADER_FREE]
     test rax, rax
     je .Lnew_header
@@ -1048,11 +1076,11 @@
 .Lgrown:
     finish .Ldenied, rbx, r12, r13, r15
 .Lres_mt:
-    load_state r9, r10, r11, rax
+    load_state r9, rax, r10, r11
     mov eax, STATE
     cmp r9, rax
-    je .Lres_go
     mov rax, [rdi - 16]
+    je .Lres_boot
     mov r10, rax
     shr r10, 62
     cmp r10, 3
@@ -1065,6 +1093,11 @@
     je .Lres_go
 .Lres_trap:
     ud2
+    # A worker's header has bit 63 set and is not the boot thread's to change either.
+.Lres_boot:
+    test rax, rax
+    jns .Lres_go
+    jmp .Lres_trap
 
 .section .text.free,"ax"
     release give=1

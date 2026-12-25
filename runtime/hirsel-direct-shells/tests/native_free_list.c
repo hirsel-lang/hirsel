@@ -22,8 +22,8 @@
  * 4. Multi-threaded fallback (boot-owned block skipped, worker-owned block freed to worker heap).
  * 5. Tracing enabled (both buffer and header trace records emitted on fd 198).
  *
- * Then the mappings the boot thread keeps, 4 and 8 workers at once on a boot heap they cannot
- * write, and each misuse that must trap. Assembled with HIRSEL_DEBUG_HEAP the heap also traps
+ * Then the mappings the boot thread keeps and the pages it returns, how a worker's page is found,
+ * 4 and 8 workers at once on a boot heap they cannot write, and each misuse that must trap. Assembled with HIRSEL_DEBUG_HEAP the heap also traps
  * on a double free and on a write to a free block. */
 __asm__(".section .text.free_list,\"ax\"\n"
         "free_list:\n"
@@ -64,6 +64,8 @@ enum {
     FREED_W = 2080 / 8,
     WHEN_W = 2096 / 8,
     AWAY_W = 2104 / 8,
+    HINTS_W = 3072 / 8,
+    HINTS = 128,
 };
 
 #ifdef HIRSEL_DEBUG_HEAP
@@ -152,6 +154,11 @@ static Word *worker_page(Word id) {
     return (Word *)(pages + 4096 * id);
 }
 
+/* Heap 0 is the boot thread's. */
+static Word *heap_page(Word id) {
+    return id ? worker_page(id) : state;
+}
+
 static Word self(void) {
     Word tid;
     __asm__("movq %%fs:0, %0" : "=r"(tid));
@@ -237,7 +244,8 @@ static Word class_bytes(Word c) {
 
 struct Block {
     Word at, class;
-    int live, seen;
+    enum { FREED, LIVE, EITHER } live;
+    int seen;
 };
 
 static int by_address(const void *a, const void *b) {
@@ -252,22 +260,28 @@ static struct Block *block_at(struct Block *blocks, Word n, Word at) {
     return b;
 }
 
-/* Reads a worker's chunks from end to end. Every block there is the worker's, and either one
- * of `held` or on the list of its class, once. The charge is what `held` was charged. */
+/* Reads a worker's chunks, or the one arena of the boot heap, from end to end. Every block there
+ * is the heap's, and either one of `held` or on the list of its class, once. The charge is what
+ * `held` was charged. */
 static void audit(Word id, const struct Object *held, Word count) {
-    const Word *s = worker_page(id);
+    const Word *s = heap_page(id);
+    const Word arena[2] = {0, ARENA};
     struct Block *blocks = 0;
     Word n = 0, room = 0;
-    for (const Word *chunk = (Word *)s[CHUNKS_W]; chunk; chunk = (Word *)chunk[0]) {
-        Word end = (Word)chunk + chunk[1];
+    for (const Word *chunk = id ? (Word *)s[CHUNKS_W] : arena; chunk; chunk = (Word *)chunk[0]) {
+        const Word base = id ? (Word)chunk : s[1] - ARENA;
+        Word end = base + chunk[1];
         const int current = s[1] == end;
         if (current) end = s[0];
-        Word at = (Word)chunk + 16;
+        Word at = id ? base + 16 : base;
         while (at < end && *(Word *)at) {
             const Word head = *(Word *)at;
-            const struct Block b = {at, head & 255, head >> 63, 0};
+            /* Only the hardened heap marks which of the boot thread's blocks are free. */
+            const struct Block b = {at, head & 255,
+                                    id ? head >> 63 : DEAD ? !(head & DEAD) : EITHER, 0};
             assert(b.class <= LAST_CLASS);
-            if (b.live || b.class < RETURN_CLASS) assert((head >> 56 & 127) == (64 | id));
+            if (!id) assert(head >> 56 == 0);
+            else if (b.live || b.class < RETURN_CLASS) assert((head >> 56 & 127) == (64 | id));
             if (DEAD) assert(b.live == ((head & DEAD) == 0));
             if (n == room) {
                 room = room ? 2 * room : 1024;
@@ -285,7 +299,7 @@ static void audit(Word id, const struct Object *held, Word count) {
     for (Word c = 0; n && c <= LAST_CLASS; c++) {
         for (const Word *p = (Word *)s[FREE_W + c]; p; p = (Word *)p[1]) {
             const struct Block *b = block_at(blocks, n, (Word)p);
-            assert(!b->live && b->class == c);
+            assert(b->live != LIVE && b->class == c);
             /* Under the tag and above the class are the bytes given back. */
             const Word back = (p[0] & ~DEAD) << 8 >> 16;
             assert(back <= class_bytes(c) && (c >= RETURN_CLASS || !back));
@@ -305,7 +319,7 @@ static void audit(Word id, const struct Object *held, Word count) {
         if (!items) continue;
         assert(items[-1] == o->charge);
         if ((items[-2] & 255) == 255) {
-            assert(items[-2] >> 56 == (192 | id));
+            assert(items[-2] >> 56 == (id ? 192 | id : 0));
             continue;
         }
         assert(block_at(blocks, n, (Word)(items - 2))->live);
@@ -319,16 +333,15 @@ static void audit(Word id, const struct Object *held, Word count) {
 
 enum { MANY = 64 };
 
-/* Frees large blocks until whole pages of them go back to the system. */
-static void return_pages(Word id) {
-    Word *s = worker_page(id);
+/* Frees large blocks until pages go back to the system, or far more than that takes. */
+static void free_large(Word id) {
+    Word *s = heap_page(id);
     struct Object big[MANY];
     s[WHEN_W] = 1; /* As if the last return were long ago. */
     for (Word round = 0; round < 12 && !s[AWAY_W]; round++) {
         for (Word i = 0; i < MANY; i++) big[i] = take(SLAB_LIMIT, 1, i << 32 | 1);
         for (Word i = 0; i < MANY; i++) drop(big + i);
     }
-    assert(s[AWAY_W]);
     audit(id, 0, 0);
 }
 
@@ -407,10 +420,10 @@ static void *contending(void *raw) {
         if (held[i].at) drop(held + i);
     audit(id, held, SLOTS);
     reuse_every_class(id);
-    return_pages(id);
+    /* The dispatch unmaps a worker's heap, so none of it goes back before. */
+    free_large(id);
+    assert(!worker_page(id)[AWAY_W]);
     reuse_every_class(id);
-    reuse_returned(id);
-    audit(id, 0, 0);
     pthread_barrier_wait(&done);
     return 0;
 }
@@ -532,6 +545,19 @@ static void kept_mappings(void) {
     empty_boot();
 }
 
+/* The boot thread returns whole pages, and counts them until each is used again. */
+static void returned_pages(void) {
+    reset_state(state);
+    state[EPOCH_W] = 0x100;
+    reuse_every_class(0);
+    free_large(0);
+    assert(state[AWAY_W]);
+    reuse_every_class(0);
+    reuse_returned(0);
+    audit(0, 0, 0);
+    empty_boot();
+}
+
 /* What a child that must trap leaves for its parent. */
 static struct Fate {
     int armed, passed;
@@ -550,6 +576,37 @@ static void become(Word id) {
     state[WORKER_TIDS_W] = self();
     state[WORKER_STATES_W] = (Word)worker_page(id);
     state[MT_FLAG_W] = 1;
+}
+
+static Word owner_of(struct Out got) {
+    assert(got.status == 0);
+    return ((Word *)got.value)[-2] >> 56;
+}
+
+/* A worker finds its own page whichever hints others hold, and after its thread turns to the
+ * work of another. */
+static void find_page(void) {
+    open_worker(1);
+    open_worker(2);
+    reset_state(state);
+    become(1);
+    state[WORKERS_W] = 2;
+    state[WORKER_TIDS_W + 1] = 1;
+    state[WORKER_STATES_W + 1] = (Word)worker_page(2);
+    Word *hints = worker_page(1) + HINTS_W;
+    for (Word empty = 0; empty < HINTS; empty++) {
+        for (Word i = 0; i < HINTS; i++) hints[i] = (Word)(state + WORKER_TIDS_W + 1);
+        hints[empty] = 0;
+        assert(owner_of(map_alloc(16, 0)) == 193);
+        assert(owner_of(list_new()) == 193);
+    }
+    memset(hints, 0, 8 * HINTS);
+    assert(owner_of(map_alloc(16, 0)) == 193);
+    state[WORKER_TIDS_W] = 0;
+    state[WORKER_TIDS_W + 1] = self();
+    assert(owner_of(map_alloc(16, 0)) == 194);
+    assert(owner_of(list_new()) == 194);
+    reset_state(state);
 }
 
 static void become_boot(void) {
@@ -571,6 +628,15 @@ static void unregistered(void) {
     state[MT_FLAG_W] = 1;
     assert(!pthread_create(&thread, 0, ask, 0));
     assert(!pthread_join(thread, 0));
+}
+
+/* The hint of a worker that is done names no page. */
+static void finished(void) {
+    become(1);
+    map_alloc(16, 0);
+    state[WORKER_TIDS_W] = 0;
+    arm();
+    map_alloc(16, 0);
 }
 
 static void low_next(Word size) {
@@ -635,6 +701,23 @@ static void reserve_foreign(void) {
     Word *theirs = (Word *)list_new().value;
     list_reserve(theirs, 8, 1, 8, 4);
     become(1);
+    arm();
+    list_reserve(theirs, 8, 1, 8, 4);
+}
+
+static void reserve_other_worker(void) {
+    become(1);
+    Word *theirs = (Word *)list_new().value;
+    become(2);
+    arm();
+    list_reserve(theirs, 8, 1, 8, 4);
+}
+
+static void boot_reserves_worker(void) {
+    become(1);
+    Word *theirs = (Word *)list_new().value;
+    list_reserve(theirs, 8, 1, 8, 4);
+    become_boot();
     arm();
     list_reserve(theirs, 8, 1, 8, 4);
 }
@@ -737,10 +820,8 @@ static void late_growth(void) {
 
 /* The pages that a free block gave back read as zero, not as 0xDD. */
 static void late_returned(void) {
-    open_worker(1);
-    become(1);
-    return_pages(1);
-    for (Word *p = (Word *)worker_page(1)[FREE_W + LAST_CLASS]; p; p = (Word *)p[1])
+    free_large(0);
+    for (Word *p = (Word *)state[FREE_W + LAST_CLASS]; p; p = (Word *)p[1])
         if ((p[0] & ~DEAD) >> 8) ((uint8_t *)p)[SLAB_LIMIT / 2] = 1;
     arm();
     for (Word i = 0; i < MANY; i++) map_alloc(SLAB_LIMIT, 0);
@@ -754,6 +835,7 @@ static void misuse(void) {
     } cases[] = {
 #define CASE(f) {#f, f}
         CASE(unregistered),
+        CASE(finished),
         CASE(low_next_small),
         CASE(low_next_stepped),
         CASE(low_next_header),
@@ -762,6 +844,8 @@ static void misuse(void) {
         CASE(other_worker_list),
         CASE(worker_on_boot),
         CASE(reserve_foreign),
+        CASE(reserve_other_worker),
+        CASE(boot_reserves_worker),
         CASE(worker_twice),
 #ifdef HIRSEL_DEBUG_HEAP
         CASE(twice_empty),
@@ -805,7 +889,7 @@ static void misuse(void) {
         if (cases[i].run == other_worker_small || cases[i].run == other_worker_large
             || cases[i].run == other_worker_list || cases[i].run == worker_on_boot)
             for (Word id = 1; id < 3; id++)
-                trapped &= !memcmp(fate->pages[id], worker_page(id), 4096);
+                trapped &= !memcmp(fate->pages[id], worker_page(id), 8 * HINTS_W);
         if (!trapped || !fate->armed || fate->passed) {
             fprintf(stderr, "%s: wait status %#x, armed %d, passed %d\n", cases[i].name, status,
                     fate->armed, fate->passed);
@@ -1002,6 +1086,8 @@ int main(void) {
 
     open_workers();
     kept_mappings();
+    returned_pages();
+    find_page();
     contend(4);
     contend(8);
     misuse();
