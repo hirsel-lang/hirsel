@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "held.c"
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -237,6 +238,7 @@ static __attribute__((noinline)) uint8_t sparse_frame(Word ctx, Word *result, Wo
     __asm__ volatile("" : "=m"(frame));
     assert(!frame[0]);
     frame[0] = (unsigned char)(*input + 1);
+    mark_held((void *)frame);
     *result = (Word)&frame[0];
     return 0;
 }
@@ -293,15 +295,9 @@ static void cache_teardown(Word *input) {
     assert(!hirsel_core_os_run(input, 0, cache_burst));
     assert(created == width && joined == width);
     assert(!pthread_barrier_destroy(&ready));
-    Word page = (Word)sysconf(_SC_PAGESIZE);
-    unsigned char resident;
-    for (unsigned i = 0; i < width; ++i) {
-        for (unsigned j = 0; j < 24; ++j) {
-            Word addr = retired[i][j];
-            assert(addr && mincore((void *)(addr - addr % page), page, &resident) == -1);
-            assert(errno == ENOMEM);
-        }
-    }
+    for (unsigned i = 0; i < width; ++i)
+        for (unsigned j = 0; j < 24; ++j)
+            assert(retired[i][j] && !still_held((void *)retired[i][j]));
 }
 
 static void trade(Word ctx, Word i) {

@@ -10,6 +10,9 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __x86_64__
+#include "held.c"
+#endif
 
 typedef HirselCoreContext Context;
 typedef HirselCoreAllocation Allocation;
@@ -906,12 +909,14 @@ static size_t slabs_holding(uint64_t **blocks, size_t count) {
     return slabs;
 }
 
+static void mark_blocks(uint64_t **blocks, size_t from, size_t to) {
 #ifdef __x86_64__
-static bool mapped(uint64_t *p) {
-    unsigned char vec;
-    return !mincore((void *)page_of(p), 1, &vec) || errno != ENOMEM;
-}
+    for (size_t i = from; i < to; ++i)
+        if (i == from || page_of(blocks[i]) != page_of(blocks[i - 1])) mark_held(blocks[i]);
+#else
+    (void)blocks; (void)from; (void)to;
 #endif
+}
 
 // A full slab whose returned slots reach an eighth hands them out before another slab is
 // mapped, whichever thread returned them. One with every slot back leaves its class.
@@ -927,6 +932,7 @@ static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
         if (made - run > 1 && blocks[made] - blocks[made - 1] != blocks[run + 1] - blocks[run])
             starts[i++] = run = made;
     }
+    mark_blocks(blocks, 0, made);
     size_t slots = starts[1] - starts[0];
     uint64_t *low = blocks[starts[0]], *high = blocks[starts[1] - 1];
     struct Batch batch = {blocks, starts[0], starts[0] + returned, 1, n, NULL};
@@ -939,7 +945,7 @@ static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
     }
     if (returned == slots && (remote || CLASSES == 1)) {
 #ifdef __x86_64__
-        assert(!mapped(low));
+        assert(!still_held(low));
 #endif
     } else if (returned == slots) {
         size_t other = n == 512 ? 1024 : 512;
@@ -958,7 +964,7 @@ static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
         if (i < starts[0] || i >= starts[0] + returned) free_stamped(blocks[i], n, i);
     hirsel_core_context_free(ctx);
 #ifdef __x86_64__
-    for (size_t i = 0; i < 3; ++i) assert(!mapped(blocks[starts[i]]));
+    for (size_t i = 0; i < 3; ++i) assert(!still_held(blocks[starts[i]]));
 #endif
     return slots;
 }
@@ -1018,6 +1024,7 @@ static void verify_close_during_returns(const size_t *slots) {
         n = slab_payloads[round % CLASSES];
         size_t count = 5 * slots[round % CLASSES], more = slots[round % CLASSES];
         for (size_t i = 0; i < count; ++i) blocks[i] = stamped(ctx, n, i);
+        mark_blocks(blocks, 0, count);
         pthread_barrier_t start;
         assert(!pthread_barrier_init(&start, NULL, FREERS + 1));
         pthread_t threads[FREERS];
@@ -1028,6 +1035,7 @@ static void verify_close_during_returns(const size_t *slots) {
         }
         pthread_barrier_wait(&start);
         for (size_t i = count; i < count + more; ++i) blocks[i] = stamped(ctx, n, i);
+        mark_blocks(blocks, count, count + more);
         for (size_t i = count; i < count + more - 1; ++i) free_stamped(blocks[i], n, i);
         hirsel_core_context_free(ctx);
         for (size_t i = 0; i < FREERS; ++i) assert(!pthread_join(threads[i], NULL));
@@ -1035,14 +1043,23 @@ static void verify_close_during_returns(const size_t *slots) {
         spared[0] = blocks[0];
         spared[1] = blocks[count + more - 1];
 #ifdef __x86_64__
+        assert(still_held(spared[0]) && still_held(spared[1]));
+        void *taken = NULL;
         for (size_t i = 0; i < count + more + SPARED; ++i) {
             uint64_t *p = i < SPARED ? before[i] : blocks[i - SPARED];
             bool beside = false;
             for (size_t k = 0; k < SPARED; ++k)
                 beside |= (uintptr_t)p - (uintptr_t)spared[k] + SLAB < 2 * SLAB;
-            // The first threads map pages of their own, perhaps at a slab's address.
-            assert(!round || !p || beside || !mapped(p));
+            if (!p || beside) continue;
+            // Put a stranger's page where the first slab was, as a sanitizer may.
+            if (!taken) {
+                taken = mmap((void *)page_of(p), 4096, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+                assert(taken != MAP_FAILED ? taken == (void *)page_of(p) : errno == EEXIST);
+            }
+            assert(!still_held(p));
         }
+        if (taken && taken != MAP_FAILED) assert(!munmap(taken, 4096));
 #else
         (void)before;
 #endif
@@ -1142,6 +1159,13 @@ static void verify_context_aba_reuse(const size_t *slots) {
         uint64_t zero_stamp = 0x90000ULL + round;
         uint64_t *zero_blk = stamped(old_ctx, HEADER, zero_stamp);
 #endif
+#ifdef __x86_64__
+        mark_held(full_blk);
+        mark_held(fast_blk);
+#ifndef NO_EMITTERS
+        mark_held(zero_blk);
+#endif
+#endif
         hirsel_core_context_free(old_ctx);
 
         // With TLS cleared to 0 after context_free, freeing a closed active-slab slot must
@@ -1187,10 +1211,10 @@ static void verify_context_aba_reuse(const size_t *slots) {
         // When `observed` is true, `save_report` maps a retained JSON report buffer
         // after `close_slabs` and may reuse a freshly-unmapped slab address.
         if (!observed) {
-            assert(!mapped(full_blk));
-            assert(!mapped(fast_blk));
+            assert(!still_held(full_blk));
+            assert(!still_held(fast_blk));
 #ifndef NO_EMITTERS
-            assert(!mapped(zero_blk));
+            assert(!still_held(zero_blk));
 #endif
         }
 #endif
@@ -1219,6 +1243,7 @@ static void verify_active_slab_cl0_churn(const size_t *slots) {
         Context *ctx = block_context(room);
         hirsel_core_task_bind(ctx);
         for (size_t i = 0; i < remote_count; ++i) remote_blocks[i] = stamped(ctx, n, i);
+        mark_blocks(remote_blocks, 0, remote_count);
 
         pthread_barrier_t start;
         assert(!pthread_barrier_init(&start, NULL, CHURN_FREERS + 1));
@@ -1271,8 +1296,8 @@ static void verify_active_slab_cl0_churn(const size_t *slots) {
         // When `observed` is true, `save_report` maps a retained JSON report buffer
         // after `close_slabs` and may reuse a freshly-unmapped slab address.
         if (!observed) {
-            assert(!mapped(remote_blocks[0]));
-            assert(!mapped(remote_blocks[remote_count - 1]));
+            assert(!still_held(remote_blocks[0]));
+            assert(!still_held(remote_blocks[remote_count - 1]));
         }
 #endif
     }
@@ -1340,13 +1365,14 @@ int main(int argc, char **argv) {
     Context *ctx = hirsel_core_context_new(4096);
     hirsel_core_task_bind(ctx);
     void *last = allocate(ctx);
+#ifdef __x86_64__
+    mark_held(last);
+#endif
     hirsel_core_context_free(ctx);
     assert(*(unsigned char *)last == 0x55);
     hirsel_core_free(last, SIZE);
 #ifdef __x86_64__
-    unsigned char vec;
-    void *page = (void *)((uintptr_t)last & ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1));
-    assert(mincore(page, 1, &vec) == -1 && errno == ENOMEM);
+    assert(!still_held(last));
 #endif
     puts("counts, exhaustion, remote refunds and slab retirement passed");
 }

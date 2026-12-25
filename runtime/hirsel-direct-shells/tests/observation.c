@@ -10,6 +10,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __x86_64__
+#include "held.c"
+#endif
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, uint8_t *);
@@ -162,15 +165,15 @@ static void retired_batch(void) {
     Word ctx = hirsel_core_context_new(65536);
     hirsel_core_task_bind(ctx);
     fill_batch(ctx);
+#ifdef __x86_64__
+    for (Word i = 0; i < SLOTS; ++i) mark_held((void *)blocks[i]);
+#endif
     hirsel_core_context_free(ctx);
     for (Word i = 0; i < SLOTS; ++i)
         assert(*(uint8_t *)(blocks[i] + sizes[i % 3] - 1) == 0x55);
     return_batch();
 #ifdef __x86_64__
-    Word mask = (Word)sysconf(_SC_PAGESIZE) - 1;
-    unsigned char vec;
-    for (Word i = 0; i < SLOTS; ++i)
-        assert(mincore((void *)(blocks[i] & ~mask), 1, &vec) == -1 && errno == ENOMEM);
+    for (Word i = 0; i < SLOTS; ++i) assert(!still_held((void *)blocks[i]));
 #endif
 }
 
@@ -309,6 +312,7 @@ int main(int argc, char **argv) {
         input[5] = 1UL << 63;
         input[39] = (Word)argv[5];
     }
+    if (getenv("HIRSEL_TEST_EXITS")) input[5] |= 1UL << 58;
     uint8_t status;
     bool region_test = !strcmp(argv[1], "regions");
     bool slab_test = !strcmp(argv[1], "slabs");
