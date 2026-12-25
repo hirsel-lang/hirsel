@@ -1,0 +1,966 @@
+// Scalable pure-Hirsel async stress benchmark and verifier.
+// Grounded in pinned primary public sources (original Hirsel adaptations, no copied code):
+// - Tokio tokio-1.53.2 (ff0c4068a4ba5f3af0fe3c5657ba42879b6ea599):
+//   benches/rt_multi_threaded.rs (chained_spawn, spawn_many_remote_busy1)
+//   benches/sync_mpsc.rs (contention_bounded_full)
+//   tokio/tests/task_join_set.rs (alternating, abort_tasks, try_join_next_with_id)
+//   tokio/tests/time_pause.rs (paused_time_is_deterministic)
+// - Go go1.27.5 (f5502b774a978526436e7e00b1ddcdd37467d183):
+//   src/runtime/chan_test.go (TestChan bounded MPSC accounting)
+//   src/time/tick_test.go (TestLongAdjustTimers)
+// - CAF benchmarks (bf9621e4e6da368a65019eaeeb1634cc61bd9af9):
+//   src/caf/actor_creation.cpp, src/caf/mailbox_performance.cpp, src/caf/mixed_case.cpp
+//
+// Modes:
+//   smoke
+//   heavy
+//   chained local|unit DEPTH ROUNDS
+//   fanin clean|cancel PRODUCERS MSGS CAP ROUNDS
+//   slot-churn WIDTH TOTAL REINSERT_MOD ROUNDS
+//   timer-ties WAITERS BUCKETS CANCEL_MOD ROUNDS
+//   fork-join DEPTH ROUNDS
+//   mixed-ring RINGS RING_SIZE HOPS CPU_WORK ROUNDS
+
+const STACK: u64 = 16384
+
+const UNIT_STACK: u64 = 32768
+
+const NEVER_BYTES: u64 = 18446744073709551615
+
+const USAGE: u8 = 2u8
+
+const WRITE: u8 = 74u8
+
+fn number(argv: Args, i: u64) -> Option[u64] {
+    let Some(w) = args.get(argv, i) else {
+        return None
+    }
+    let b = string.as_bytes(w)
+    match std.int.parse_decimal_span(b, 0, list.len(b), int.U64_MAX) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn unused_bytes() -> u64 {
+    match task.give_back(bytes NEVER_BYTES) {
+        Ok(()) => fail("gave back more than available"),
+        Error(c) => c.available,
+    }
+}
+
+fn next_rand(state: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(state, 6364136223846793005u64), 1442695040888963407u64)
+}
+
+fn mix(acc: u64, value: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(acc, 1315423911u64), value ^ (acc >> 17))
+}
+
+// --- 1. Chained spawn (Tokio rt_multi_threaded.rs::rt_multi_chained_spawn) ---
+
+fn chain_local(tasks: Tasks, depth: u64, acc: u64) -> u64 waits {
+    if depth <= 1 {
+        return acc + 1
+    }
+    let child_budget = (depth - 1) * 512u64
+    let h = task.spawn(tasks, bytes child_budget, tasks, depth - 1, acc + depth, chain_local)
+    result.unwrap(task.join(take h))
+}
+
+fn chain_unit(tasks: Tasks, depth: u64, acc: u64) -> u64 waits {
+    if depth <= 1 {
+        return acc + 1
+    }
+    let child_budget = (depth - 1) * 4096u64
+    let h = task.spawn_unit(tasks, bytes child_budget, tasks, depth - 1, acc + depth, chain_unit)
+    result.unwrap(task.join(take h))
+}
+
+type ChainOut: plain {
+    ops: u64,
+    checksum: u64,
+    total_ns: u64,
+}
+
+fn run_chained(tasks: Tasks, c: Clock, unit: bool, depth: u64, rounds: u64) -> ChainOut waits {
+    assert(depth >= 1 && rounds >= 1)
+    let want_round = depth * (depth + 1) / 2
+    let before = unused_bytes()
+    let mut checksum = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let got = if unit {
+            chain_unit(tasks, depth, 0u64)
+        } else {
+            chain_local(tasks, depth, 0u64)
+        }
+        if got != want_round {
+            fail("chained spawn sum mismatch: got \(got), want \(want_round)")
+        }
+        checksum = int.wrapping_add(checksum, got)
+    }
+    let total_ns = host.mono_ns(c) - start
+    if unused_bytes() != before {
+        fail("chained spawn leaked byte budget")
+    }
+    ChainOut(ops: depth * rounds, checksum, total_ns)
+}
+
+// --- 2. Fan-in backpressure + optional mid-flight cancellation (Tokio sync_mpsc + Go TestChan + CAF mailbox) ---
+
+resource type AccountedToken: send {
+    id: u64,
+    delivered: bool,
+    dropped: Sender[u64],
+} drop(t) {
+    if !t.delivered {
+        result.unwrap(channel.try_send(t.dropped, t.id))
+    }
+}
+
+fn make_token(id: u64, dropped: Sender[u64]) -> AccountedToken {
+    result.unwrap(AccountedToken(id: id, delivered: false, dropped: channel.sender(dropped)))
+}
+
+fn consume_token(take t: AccountedToken) -> u64 {
+    let mut tok = take t
+    let id = tok.id
+    tok.delivered = true
+    id
+}
+
+fn fanin_clean_producer(p: u64, msgs: u64, take tx: Sender[u64]) waits {
+    let base = p * 1000000u64
+    for seq in 0u64 .. msgs {
+        result.unwrap(channel.send(tx, base + seq))
+    }
+}
+
+fn fanin_cancel_producer(
+    p: u64,
+    msgs: u64,
+    take tx: Sender[AccountedToken],
+    take dropped: Sender[u64],
+) waits {
+    let base = p * 1000000u64
+    for seq in 0u64 .. msgs {
+        let tok = make_token(base + seq + 1, dropped)
+        match channel.send(tx, take tok) {
+            Ok(()) => (),
+            Error(Closed(take back)) => {
+                drop(take back)
+                return
+            },
+        }
+    }
+}
+
+type FaninOut: plain {
+    ops: u64,
+    delivered: u64,
+    cancelled: u64,
+    checksum: u64,
+    total_ns: u64,
+}
+
+fn run_fanin(
+    tasks: Tasks,
+    c: Clock,
+    cancel_mode: bool,
+    producers: u64,
+    msgs: u64,
+    cap: u64,
+    rounds: u64,
+) -> FaninOut waits {
+    assert(producers >= 2 && producers % 2 == 0 && msgs >= 1 && cap >= 1 && rounds >= 1)
+    let mut total_delivered = 0u64
+    let mut total_cancelled = 0u64
+    let mut checksum = 0u64
+    let (_, h) = provide.clock(0, 0)
+    let mut hand = take h
+    let before = unused_bytes()
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        if !cancel_mode {
+            let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(cap)
+            let mut workers: List[Task[()]] = list.with_capacity(producers)
+            for p in 0u64 .. producers {
+                list.push(
+                    mut workers,
+                    task.spawn(
+                        tasks,
+                        bytes STACK,
+                        p,
+                        msgs,
+                        channel.sender(tx),
+                        fanin_clean_producer,
+                    ),
+                )
+            }
+            drop(take tx)
+            let mut next_seq: List[u64] = []
+            list.fill(mut next_seq, producers, 0u64)
+            let mut got = 0u64
+            let mut round_sum = 0u64
+            while let Ok(v) = channel.receive(rx) {
+                let p = v / 1000000u64
+                let seq = v % 1000000u64
+                if p >= producers || seq != next_seq[p] {
+                    fail("fanin clean sequence violation")
+                }
+                next_seq[p] = seq + 1
+                got += 1
+                round_sum = int.wrapping_add(round_sum, v)
+            }
+            while let Some(take w) = list.pop(mut workers) {
+                result.unwrap(task.join(take w))
+            }
+            let want_msgs = producers * msgs
+            let want_sum = msgs * 1000000u64 * (producers * (producers - 1) / 2)
+                + producers * (msgs * (msgs - 1) / 2)
+            if got != want_msgs || round_sum != want_sum {
+                fail("fanin clean accounting mismatch")
+            }
+            total_delivered += got
+            checksum = int.wrapping_add(checksum, round_sum)
+        } else {
+            let (tx, rx): (Sender[AccountedToken], Receiver[AccountedToken]) = channel.new(cap)
+            let (drop_tx, drop_rx): (Sender[u64], Receiver[u64]) = channel.new(producers * 2 + 8)
+            let mut workers: List[Task[()]] = list.with_capacity(producers)
+            for p in 0u64 .. producers {
+                list.push(
+                    mut workers,
+                    task.spawn(
+                        tasks,
+                        bytes STACK,
+                        p,
+                        msgs,
+                        channel.sender(tx),
+                        channel.sender(drop_tx),
+                        fanin_cancel_producer,
+                    ),
+                )
+            }
+            drop(take tx)
+            assert(clock.idle(mut hand) == None)
+            assert(channel.depth(rx) == cap)
+
+            let mut survivors: List[Task[()]] = list.with_capacity(producers / 2)
+            let mut p_idx = producers
+            let mut cancelled_now = 0u64
+            while let Some(take w) = list.pop(mut workers) {
+                p_idx -= 1
+                if p_idx % 2 == 1 {
+                    let mut m = take w
+                    task.cancel(mut m)
+                    let Error(Cancelled(_)) = task.join(take m) else {
+                        fail("fanin blocked producer survived cancel")
+                    }
+                    cancelled_now += 1
+                } else {
+                    list.push(mut survivors, take w)
+                }
+            }
+            assert(cancelled_now == producers / 2)
+
+            let mut last_seq: List[u64] = []
+            list.fill(mut last_seq, producers, 0u64)
+            let mut even_delivered = 0u64
+            let mut round_even_sum = 0u64
+            while let Ok(take tok) = channel.receive(rx) {
+                let id = consume_token(take tok)
+                let p = (id - 1) / 1000000u64
+                let seq = (id - 1) % 1000000u64 + 1
+                if p >= producers || seq != last_seq[p] + 1 {
+                    fail("fanin cancel sequence violation")
+                }
+                last_seq[p] = seq
+                if p % 2 == 0 {
+                    even_delivered += 1
+                    round_even_sum = int.wrapping_add(round_even_sum, id)
+                }
+            }
+            while let Some(take s) = list.pop(mut survivors) {
+                result.unwrap(task.join(take s))
+            }
+            drop(take drop_tx)
+
+            let want_even = (producers / 2) * msgs
+            if even_delivered != want_even {
+                fail("fanin cancel lost survivor messages")
+            }
+            let mut dropped_now = 0u64
+            while let Ok(did) = channel.try_receive(drop_rx) {
+                let p = (did - 1) / 1000000u64
+                let seq = (did - 1) % 1000000u64 + 1
+                if p >= producers || p % 2 != 1 || seq != last_seq[p] + 1 {
+                    fail("fanin cancel dropped token mismatch")
+                }
+                dropped_now += 1
+            }
+            let Error(Closed) = channel.try_receive(drop_rx) else {
+                fail("fanin drop log stayed open")
+            }
+            if dropped_now == 0 || dropped_now > producers / 2 {
+                fail("fanin cancel dropped token count out of range")
+            }
+            total_delivered += even_delivered
+            total_cancelled += cancelled_now
+            checksum = int.wrapping_add(checksum, round_even_sum)
+        }
+    }
+    let total_ns = host.mono_ns(c) - start
+    let after = unused_bytes()
+    if after != before {
+        fail("fanin leaked byte budget: before=\(before) after=\(after)")
+    }
+    FaninOut(
+        ops: total_delivered + total_cancelled,
+        delivered: total_delivered,
+        cancelled: total_cancelled,
+        checksum,
+        total_ns,
+    )
+}
+
+// --- 3. TaskSet sliding-window slot reuse & ABA churn (Tokio task_join_set.rs) ---
+
+fn slot_work(take id: u64) -> u64 {
+    id * 3u64 + 7u64
+}
+
+type SlotOut: plain {
+    ops: u64,
+    reinsertions: u64,
+    checksum: u64,
+    total_ns: u64,
+}
+
+fn run_slot_churn(
+    tasks: Tasks,
+    c: Clock,
+    width: u64,
+    total: u64,
+    reinsert_mod: u64,
+    rounds: u64,
+) -> SlotOut waits {
+    assert(width >= 1 && total >= width && reinsert_mod >= 2 && rounds >= 1)
+    let want_sum = 3u64 * (total * (total - 1) / 2) + 7u64 * total
+    let before = unused_bytes()
+    let mut total_reinsertions = 0u64
+    let mut checksum = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let mut set = result.unwrap(task.set::[u64](width))
+        let mut live: List[u64] = list.with_capacity(width)
+        let mut seen: List[bool] = []
+        list.fill(mut seen, total, false)
+        let mut spawned = 0u64
+        let mut completed = 0u64
+        let mut max_id = 0u64
+        let mut round_sum = 0u64
+        while completed < total {
+            while task.len(set) < width && spawned < total {
+                let h = task.spawn(tasks, bytes 2048, spawned, slot_work)
+                let id = task.add(mut set, take h)
+                if spawned > 0 && id <= max_id {
+                    fail("TaskSet registration id not monotonic")
+                }
+                max_id = id
+                list.push(mut live, id)
+                spawned += 1
+            }
+            if completed % reinsert_mod == 0 && !list.is_empty(live) {
+                let victim = list.swap_remove(mut live, 0)
+                if let Some(take extracted) = task.remove(mut set, victim) {
+                    if option.is_some(task.remove(mut set, victim)) {
+                        fail("stale TaskSet id removed twice")
+                    }
+                    let fresh = task.add(mut set, take extracted)
+                    if fresh <= max_id {
+                        fail("reinserted TaskSet id not monotonic")
+                    }
+                    max_id = fresh
+                    list.push(mut live, fresh)
+                    if option.is_some(task.remove(mut set, victim)) {
+                        fail("ABA stale id removed active slot")
+                    }
+                    total_reinsertions += 1
+                }
+            }
+            let (did, take outcome) = match task.try_next(mut set) {
+                Some((id, take res)) => (id, take res),
+                None => match task.next(mut set, Never) {
+                    Done(id, take res) => (id, take res),
+                    _ => fail("missing TaskSet completion"),
+                },
+            }
+            let Ok(val) = take outcome else {
+                fail("slot worker failed")
+            }
+            let item = (val - 7u64) / 3u64
+            if item >= total || seen[item] {
+                fail("duplicate or out-of-range TaskSet completion")
+            }
+            seen[item] = true
+            round_sum += val
+            completed += 1
+            for i in 0u64 .. list.len(live) {
+                if live[i] == did {
+                    let _ = list.swap_remove(mut live, i)
+                    break
+                }
+            }
+        }
+        let Empty = task.next(mut set, Never) else {
+            fail("extra TaskSet completion")
+        }
+        if round_sum != want_sum {
+            fail("slot churn checksum mismatch")
+        }
+        checksum = int.wrapping_add(checksum, round_sum)
+    }
+    let total_ns = host.mono_ns(c) - start
+    if unused_bytes() != before {
+        fail("slot churn leaked byte budget")
+    }
+    SlotOut(ops: total * rounds, reinsertions: total_reinsertions, checksum, total_ns)
+}
+
+// --- 4. Virtual-clock timer ties & mid-tie cancellation (Go tick_test.go + Tokio time_pause.rs) ---
+
+resource type TimerWitness: send {
+    log: Sender[u64],
+    id: u64,
+} drop(w) {
+    result.unwrap(channel.try_send(w.log, w.id))
+}
+
+fn timer_tie_worker(c: Clock, deadline: u64, id: u64, take log: Sender[u64]) -> u64 waits {
+    let _w = result.unwrap(TimerWitness(log: take log, id: id))
+    match host.wait_until(c, deadline) {
+        Ok(()) => id + 1,
+        Error(Aborted) => {
+            task.check_cancel()
+            0
+        },
+    }
+}
+
+type TimerOut: plain {
+    ops: u64,
+    woken: u64,
+    cancelled: u64,
+    checksum: u64,
+    total_ns: u64,
+}
+
+fn run_timer_ties(
+    tasks: Tasks,
+    real_c: Clock,
+    waiters: u64,
+    buckets: u64,
+    cancel_mod: u64,
+    rounds: u64,
+) -> TimerOut waits {
+    assert(waiters >= 2 && buckets >= 1 && cancel_mod >= 2 && rounds >= 1)
+    let (vc, vh) = provide.clock(0, 0)
+    let mut hand = take vh
+    let before = unused_bytes()
+    let mut total_woken = 0u64
+    let mut total_cancelled = 0u64
+    let mut checksum = 0u64
+    let start = host.mono_ns(real_c)
+    for round in 0u64 .. rounds {
+        let base = host.mono_ns(vc)
+        let (log_tx, log_rx): (Sender[u64], Receiver[u64]) = channel.new(waiters + 8)
+        let mut handles: List[(bool, Task[u64])] = list.with_capacity(waiters)
+        let mut want_woken_sum = 0u64
+        let mut want_cancelled = 0u64
+        let mut want_woken = 0u64
+        let mut rng = 20261225u64 + round * 997u64
+        for i in 0u64 .. waiters {
+            rng = next_rand(rng)
+            let deadline = base + (rng % buckets + 1u64) * 100u64
+            let cancel_me = i % cancel_mod == 0
+            let h = task.spawn(
+                tasks,
+                bytes 4096,
+                vc,
+                deadline,
+                i,
+                channel.sender(log_tx),
+                timer_tie_worker,
+            )
+            if cancel_me {
+                want_cancelled += 1
+            } else {
+                want_woken += 1
+                want_woken_sum += i + 1
+            }
+            list.push(mut handles, (cancel_me, take h))
+        }
+        drop(take log_tx)
+        assert(option.is_some(clock.idle(mut hand)))
+
+        let mut kept: List[Task[u64]] = list.with_capacity(want_woken)
+        let mut cancelled_now = 0u64
+        while let Some((cancel_me, take h)) = list.pop(mut handles) {
+            if cancel_me {
+                let mut m = take h
+                task.cancel(mut m)
+                let Error(Cancelled(_)) = task.join(take m) else {
+                    fail("timer tie cancel missed")
+                }
+                cancelled_now += 1
+            } else {
+                list.push(mut kept, take h)
+            }
+        }
+        if cancelled_now != want_cancelled {
+            fail("timer tie cancelled count mismatch")
+        }
+
+        while let Some(next_t) = clock.idle(mut hand) {
+            clock.advance_to(mut hand, next_t)
+        }
+        let mut woken_now = 0u64
+        let mut woken_sum = 0u64
+        while let Some(take h) = list.pop(mut kept) {
+            woken_sum += result.unwrap(task.join(take h))
+            woken_now += 1
+        }
+        if woken_now != want_woken || woken_sum != want_woken_sum {
+            fail("timer tie woken accounting mismatch")
+        }
+        let mut witness_n = 0u64
+        while let Ok(_) = channel.try_receive(log_rx) {
+            witness_n += 1
+        }
+        if witness_n != waiters || option.is_some(clock.idle(mut hand)) {
+            fail("timer tie leaked witness or timer")
+        }
+        total_woken += woken_now
+        total_cancelled += cancelled_now
+        checksum = int.wrapping_add(checksum, woken_sum)
+    }
+    let total_ns = host.mono_ns(real_c) - start
+    let after = unused_bytes()
+    if after != before {
+        fail("timer ties leaked byte budget: before=\(before) after=\(after)")
+    }
+    TimerOut(
+        ops: waiters * rounds,
+        woken: total_woken,
+        cancelled: total_cancelled,
+        checksum,
+        total_ns,
+    )
+}
+
+// --- 5. Binary fork-join task tree (CAF actor_creation.cpp) ---
+
+fn fork_node(tasks: Tasks, depth: u64, node_id: u64) -> (u64, u64) waits {
+    if depth <= 1 {
+        return (1u64, node_id)
+    }
+    let child_budget = ((1u64 << (depth - 1)) - 1u64) * 1024u64
+    let left = task.spawn(tasks, bytes child_budget, tasks, depth - 1, node_id * 2u64, fork_node)
+    let right = task.spawn(
+        tasks,
+        bytes child_budget,
+        tasks,
+        depth - 1,
+        node_id * 2u64 + 1u64,
+        fork_node,
+    )
+    let (lc, ls) = result.unwrap(task.join(take left))
+    let (rc, rs) = result.unwrap(task.join(take right))
+    (1u64 + lc + rc, node_id + ls + rs)
+}
+
+type TreeOut: plain {
+    nodes_per_round: u64,
+    ops: u64,
+    checksum: u64,
+    total_ns: u64,
+}
+
+fn run_fork_join(tasks: Tasks, c: Clock, depth: u64, rounds: u64) -> TreeOut waits {
+    assert(depth >= 1 && depth <= 14 && rounds >= 1)
+    let nodes_per_round = (1u64 << depth) - 1u64
+    let want_sum = nodes_per_round * (nodes_per_round + 1) / 2
+    let before = unused_bytes()
+    let mut checksum = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let (nodes, sum) = fork_node(tasks, depth, 1u64)
+        if nodes != nodes_per_round || sum != want_sum {
+            fail("fork-join tree count or sum mismatch")
+        }
+        checksum = int.wrapping_add(checksum, sum)
+    }
+    let total_ns = host.mono_ns(c) - start
+    if unused_bytes() != before {
+        fail("fork-join leaked byte budget")
+    }
+    TreeOut(nodes_per_round, ops: nodes_per_round * rounds, checksum, total_ns)
+}
+
+// --- 6. Mixed token rings + concurrent CPU work (CAF mixed_case.cpp + Tokio remote_busy) ---
+
+fn ring_relay(take back: Client[Client[u64]], take next: Client[u64]) waits {
+    let (tx, rx) = result.unwrap(conn.new::[u64](2, bytes 0))
+    result.unwrap(conn.send(back, take tx))
+    while let Ok(tok) = conn.receive(rx) {
+        if tok == 0 {
+            let _ = conn.send(next, 0u64)
+            return
+        }
+        result.unwrap(conn.send(next, tok + 1u64))
+    }
+}
+
+fn cpu_compute(seed: u64, work: u64) -> u64 {
+    let mut acc = seed + 1u64
+    for i in 0u64 .. work {
+        acc = int.wrapping_add(int.wrapping_mul(acc, 1103515245u64), i + 12345u64)
+    }
+    acc
+}
+
+fn run_one_ring(
+    tasks: Tasks,
+    ring_id: u64,
+    ring_size: u64,
+    hops: u64,
+    cpu_work: u64,
+) -> (u64, u64) waits {
+    let (head_tx, head_rx) = result.unwrap(conn.new::[u64](2, bytes 0))
+    let mut prev_tx = conn.client(head_tx)
+    let mut links: List[Task[()]] = list.with_capacity(ring_size)
+    for i in 0u64 .. ring_size {
+        let (back_tx, back_rx) = result.unwrap(conn.new::[Client[u64]](1, bytes 0))
+        let h = if i % 4 == 0 {
+            task.spawn_unit(tasks, bytes UNIT_STACK, take back_tx, take prev_tx, ring_relay)
+        } else {
+            task.spawn(tasks, bytes STACK, take back_tx, take prev_tx, ring_relay)
+        }
+        let node_tx = result.unwrap(conn.receive(back_rx))
+        list.push(mut links, take h)
+        prev_tx = take node_tx
+    }
+    let cpu = task.spawn_unit(tasks, bytes UNIT_STACK, ring_id, cpu_work, cpu_compute)
+    let mut tok = 1u64
+    for _ in 0u64 .. hops {
+        result.unwrap(conn.send(prev_tx, tok))
+        tok = result.unwrap(conn.receive(head_rx))
+    }
+    result.unwrap(conn.send(prev_tx, 0u64))
+    if result.unwrap(conn.receive(head_rx)) != 0u64 {
+        fail("ring shutdown sentinel corrupted")
+    }
+    drop(take prev_tx)
+    drop(take head_tx)
+    while let Some(take l) = list.pop(mut links) {
+        result.unwrap(task.join(take l))
+    }
+    let cpu_val = result.unwrap(task.join(take cpu))
+    let want_tok = 1u64 + hops * ring_size
+    if tok != want_tok {
+        fail("ring hop count mismatch")
+    }
+    (tok - 1u64, cpu_val)
+}
+
+type RingOut: plain {
+    ops: u64,
+    cpu_checksum: u64,
+    checksum: u64,
+    total_ns: u64,
+}
+
+fn run_mixed_ring(
+    tasks: Tasks,
+    c: Clock,
+    rings: u64,
+    ring_size: u64,
+    hops: u64,
+    cpu_work: u64,
+    rounds: u64,
+) -> RingOut waits {
+    assert(rings >= 1 && ring_size >= 2 && hops >= 1 && rounds >= 1)
+    let want_cpu_round = {
+        let mut expected = 0u64
+        for r in 0u64 .. rings {
+            expected = expected ^ cpu_compute(r, cpu_work)
+        }
+        expected
+    }
+    let before = unused_bytes()
+    let mut total_ops = 0u64
+    let mut total_cpu = 0u64
+    let mut checksum = 0u64
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. rounds {
+        let mut set = result.unwrap(task.set::[(u64, u64)](rings))
+        let ring_budget = (ring_size + 4) * (UNIT_STACK + 4096)
+        for r in 0u64 .. rings {
+            let h = task.spawn_unit(
+                tasks,
+                bytes ring_budget,
+                tasks,
+                r,
+                ring_size,
+                hops,
+                cpu_work,
+                run_one_ring,
+            )
+            let _ = task.add(mut set, take h)
+        }
+        let mut round_ops = 0u64
+        let mut round_cpu = 0u64
+        for _ in 0u64 .. rings {
+            let Done(_, Ok((ops_r, cpu_r))) = task.next(mut set, Never) else {
+                fail("mixed ring worker failed")
+            }
+            round_ops += ops_r
+            round_cpu = round_cpu ^ cpu_r
+        }
+        if round_ops != rings * ring_size * hops || round_cpu != want_cpu_round {
+            fail("mixed ring accounting or cpu checksum mismatch")
+        }
+        total_ops += round_ops
+        total_cpu = int.wrapping_add(total_cpu, round_cpu)
+        checksum = mix(checksum, round_ops ^ round_cpu)
+    }
+    let total_ns = host.mono_ns(c) - start
+    if unused_bytes() != before {
+        fail("mixed ring leaked byte budget")
+    }
+    RingOut(ops: total_ops, cpu_checksum: total_cpu, checksum, total_ns)
+}
+
+pub fn main(argv: Args, t: Tasks, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: USAGE))
+    }
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    if mode == "smoke" {
+        let r1 = run_chained(t, c, false, 64, 4)
+        let r2 = run_chained(t, c, true, 16, 2)
+        let r3 = run_fanin(t, c, false, 8, 64, 4, 2)
+        let r4 = run_fanin(t, c, true, 8, 32, 2, 2)
+        let r5 = run_slot_churn(t, c, 16, 256, 7, 2)
+        let r6 = run_timer_ties(t, c, 64, 4, 3, 2)
+        let r7 = run_fork_join(t, c, 6, 2)
+        let r8 = run_mixed_ring(t, c, 2, 8, 8, 4096, 2)
+        let total_ops = r1.ops + r2.ops + r3.ops + r4.ops + r5.ops + r6.ops + r7.ops + r8.ops
+        let total_cancelled = r4.cancelled + r6.cancelled
+        let total_ns = r1.total_ns
+            + r2.total_ns
+            + r3.total_ns
+            + r4.total_ns
+            + r5.total_ns
+            + r6.total_ns
+            + r7.total_ns
+            + r8.total_ns
+        let mut digest = 1u64
+        digest = mix(digest, r1.checksum)
+        digest = mix(digest, r2.checksum)
+        digest = mix(digest, r3.checksum)
+        digest = mix(digest, r4.checksum)
+        digest = mix(digest, r5.checksum)
+        digest = mix(digest, r6.checksum)
+        digest = mix(digest, r7.checksum)
+        digest = mix(digest, r8.checksum)
+        std.json.builder_field_str(mut j, "mode", "smoke")
+        std.json.builder_field_u64(mut j, "kernels", 8)
+        std.json.builder_field_u64(mut j, "ops", total_ops)
+        std.json.builder_field_u64(mut j, "cancelled", total_cancelled)
+        std.json.builder_field_u64(mut j, "checksum", digest)
+        std.json.builder_field_u64(mut j, "total_ns", total_ns)
+    } else if mode == "heavy" {
+        let r1 = run_chained(t, c, false, 256, 8)
+        let r2 = run_chained(t, c, true, 64, 4)
+        let r3 = run_fanin(t, c, false, 16, 1024, 8, 4)
+        let r4 = run_fanin(t, c, true, 16, 512, 4, 4)
+        let r5 = run_slot_churn(t, c, 64, 4096, 7, 4)
+        let r6 = run_timer_ties(t, c, 512, 8, 3, 4)
+        let r7 = run_fork_join(t, c, 10, 4)
+        let r8 = run_mixed_ring(t, c, 4, 16, 64, 16384, 2)
+        let total_ops = r1.ops + r2.ops + r3.ops + r4.ops + r5.ops + r6.ops + r7.ops + r8.ops
+        let total_cancelled = r4.cancelled + r6.cancelled
+        let total_ns = r1.total_ns
+            + r2.total_ns
+            + r3.total_ns
+            + r4.total_ns
+            + r5.total_ns
+            + r6.total_ns
+            + r7.total_ns
+            + r8.total_ns
+        let mut digest = 1u64
+        digest = mix(digest, r1.checksum)
+        digest = mix(digest, r2.checksum)
+        digest = mix(digest, r3.checksum)
+        digest = mix(digest, r4.checksum)
+        digest = mix(digest, r5.checksum)
+        digest = mix(digest, r6.checksum)
+        digest = mix(digest, r7.checksum)
+        digest = mix(digest, r8.checksum)
+        std.json.builder_field_str(mut j, "mode", "heavy")
+        std.json.builder_field_u64(mut j, "kernels", 8)
+        std.json.builder_field_u64(mut j, "ops", total_ops)
+        std.json.builder_field_u64(mut j, "cancelled", total_cancelled)
+        std.json.builder_field_u64(mut j, "checksum", digest)
+        std.json.builder_field_u64(mut j, "chained_local_ns", r1.total_ns)
+        std.json.builder_field_u64(mut j, "chained_unit_ns", r2.total_ns)
+        std.json.builder_field_u64(mut j, "fanin_clean_ns", r3.total_ns)
+        std.json.builder_field_u64(mut j, "fanin_cancel_ns", r4.total_ns)
+        std.json.builder_field_u64(mut j, "slot_churn_ns", r5.total_ns)
+        std.json.builder_field_u64(mut j, "timer_ties_ns", r6.total_ns)
+        std.json.builder_field_u64(mut j, "fork_join_ns", r7.total_ns)
+        std.json.builder_field_u64(mut j, "mixed_ring_ns", r8.total_ns)
+        std.json.builder_field_u64(mut j, "total_ns", total_ns)
+    } else if mode == "chained" {
+        let (
+            Some(kind),
+            Some(depth),
+            Some(rounds),
+        ) = (args.get(argv, 1), number(argv, 2), number(argv, 3)) else {
+            return Error(Exit(status: USAGE))
+        }
+        let unit = if kind == "unit" {
+            true
+        } else if kind == "local" {
+            false
+        } else {
+            return Error(Exit(status: USAGE))
+        }
+        let r = run_chained(t, c, unit, depth, rounds)
+        std.json.builder_field_str(mut j, "mode", "chained")
+        std.json.builder_field_str(mut j, "kind", kind)
+        std.json.builder_field_u64(mut j, "depth", depth)
+        std.json.builder_field_u64(mut j, "rounds", rounds)
+        std.json.builder_field_u64(mut j, "ops", r.ops)
+        std.json.builder_field_u64(mut j, "checksum", r.checksum)
+        std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+    } else if mode == "fanin" {
+        let (
+            Some(variant),
+            Some(producers),
+            Some(msgs),
+            Some(cap),
+            Some(rounds),
+        ) = (
+            args.get(argv, 1),
+            number(argv, 2),
+            number(argv, 3),
+            number(argv, 4),
+            number(argv, 5),
+        ) else {
+            return Error(Exit(status: USAGE))
+        }
+        let cancel_mode = if variant == "cancel" {
+            true
+        } else if variant == "clean" {
+            false
+        } else {
+            return Error(Exit(status: USAGE))
+        }
+        let r = run_fanin(t, c, cancel_mode, producers, msgs, cap, rounds)
+        std.json.builder_field_str(mut j, "mode", "fanin")
+        std.json.builder_field_str(mut j, "variant", variant)
+        std.json.builder_field_u64(mut j, "producers", producers)
+        std.json.builder_field_u64(mut j, "msgs", msgs)
+        std.json.builder_field_u64(mut j, "cap", cap)
+        std.json.builder_field_u64(mut j, "rounds", rounds)
+        std.json.builder_field_u64(mut j, "ops", r.ops)
+        std.json.builder_field_u64(mut j, "delivered", r.delivered)
+        std.json.builder_field_u64(mut j, "cancelled", r.cancelled)
+        std.json.builder_field_u64(mut j, "checksum", r.checksum)
+        std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+    } else if mode == "slot-churn" {
+        let (
+            Some(width),
+            Some(total),
+            Some(reinsert_mod),
+            Some(rounds),
+        ) = (number(argv, 1), number(argv, 2), number(argv, 3), number(argv, 4)) else {
+            return Error(Exit(status: USAGE))
+        }
+        let r = run_slot_churn(t, c, width, total, reinsert_mod, rounds)
+        std.json.builder_field_str(mut j, "mode", "slot-churn")
+        std.json.builder_field_u64(mut j, "width", width)
+        std.json.builder_field_u64(mut j, "total", total)
+        std.json.builder_field_u64(mut j, "rounds", rounds)
+        std.json.builder_field_u64(mut j, "ops", r.ops)
+        std.json.builder_field_u64(mut j, "reinsertions", r.reinsertions)
+        std.json.builder_field_u64(mut j, "checksum", r.checksum)
+        std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+    } else if mode == "timer-ties" {
+        let (
+            Some(waiters),
+            Some(buckets),
+            Some(cancel_mod),
+            Some(rounds),
+        ) = (number(argv, 1), number(argv, 2), number(argv, 3), number(argv, 4)) else {
+            return Error(Exit(status: USAGE))
+        }
+        let r = run_timer_ties(t, c, waiters, buckets, cancel_mod, rounds)
+        std.json.builder_field_str(mut j, "mode", "timer-ties")
+        std.json.builder_field_u64(mut j, "waiters", waiters)
+        std.json.builder_field_u64(mut j, "buckets", buckets)
+        std.json.builder_field_u64(mut j, "rounds", rounds)
+        std.json.builder_field_u64(mut j, "ops", r.ops)
+        std.json.builder_field_u64(mut j, "woken", r.woken)
+        std.json.builder_field_u64(mut j, "cancelled", r.cancelled)
+        std.json.builder_field_u64(mut j, "checksum", r.checksum)
+        std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+    } else if mode == "fork-join" {
+        let (Some(depth), Some(rounds)) = (number(argv, 1), number(argv, 2)) else {
+            return Error(Exit(status: USAGE))
+        }
+        let r = run_fork_join(t, c, depth, rounds)
+        std.json.builder_field_str(mut j, "mode", "fork-join")
+        std.json.builder_field_u64(mut j, "depth", depth)
+        std.json.builder_field_u64(mut j, "rounds", rounds)
+        std.json.builder_field_u64(mut j, "nodes_per_round", r.nodes_per_round)
+        std.json.builder_field_u64(mut j, "ops", r.ops)
+        std.json.builder_field_u64(mut j, "checksum", r.checksum)
+        std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+    } else if mode == "mixed-ring" {
+        let (
+            Some(rings),
+            Some(ring_size),
+            Some(hops),
+            Some(cpu_work),
+            Some(rounds),
+        ) = (
+            number(argv, 1),
+            number(argv, 2),
+            number(argv, 3),
+            number(argv, 4),
+            number(argv, 5),
+        ) else {
+            return Error(Exit(status: USAGE))
+        }
+        let r = run_mixed_ring(t, c, rings, ring_size, hops, cpu_work, rounds)
+        std.json.builder_field_str(mut j, "mode", "mixed-ring")
+        std.json.builder_field_u64(mut j, "rings", rings)
+        std.json.builder_field_u64(mut j, "ring_size", ring_size)
+        std.json.builder_field_u64(mut j, "hops", hops)
+        std.json.builder_field_u64(mut j, "rounds", rounds)
+        std.json.builder_field_u64(mut j, "ops", r.ops)
+        std.json.builder_field_u64(mut j, "cpu_checksum", r.cpu_checksum)
+        std.json.builder_field_u64(mut j, "checksum", r.checksum)
+        std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+    } else {
+        return Error(Exit(status: USAGE))
+    }
+    std.json.end_object(mut j)
+    stdout.write(out, "\(std.json.finish_builder(take j))\n") ?=> |_| Exit(status: WRITE)
+    Ok(())
+}

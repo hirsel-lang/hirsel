@@ -134,7 +134,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 
 | Name | Measures |
 |---|---|
-| `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, replies alone and under contention, step bounds, ordered fan-out, and one child's output read by `exchange` and by `output` |
+| `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, replies alone and under contention, step bounds, ordered fan-out, async stress kernels (chained spawn, bounded fan-in + cancel, `TaskSet` slot churn, timer ties, fork-join tree, mixed rings), and one child's output read by `exchange` and by `output` |
 | `store` | Inserts, scans, point reads, and reads while other units read, with the reader local or in its own unit |
 | `network` | Wire requests over loopback |
 | `app` | Place requests to a running server |
@@ -157,6 +157,13 @@ In `runtime`, the engines of these rows are variants of one loop or fan-out, so 
 | `steps-codec` | The same, with a record encoded and decoded for each number |
 | `fanout` | `std.task.map` over 4,096 items at widths 1, 4 and 8 |
 | `fanout-stop` | Collect 2,048 items with `std.task.map`, then use `std.task.all` to cancel the next batch on its first error |
+| `async-chained` | Nested spawn-join chains (`local` depth 256 vs `unit` depth 64) |
+| `async-fanin` | Bounded MPSC channel backpressure (`clean` full drain vs `cancel` mid-flight cancellation of blocked producers with linear-token conservation) |
+| `async-slot-churn` | `TaskSet` sliding-window slot reuse and stale-ID ABA removal checks |
+| `async-timer-ties` | Virtual-clock tied deadline buckets with mid-tie cancellation and drop witnesses |
+| `async-fork-join` | Binary fork-join task tree (`2^10 - 1` nodes per round) |
+| `async-mixed-ring-time` | Concurrent token rings over `conn` plus background CPU units on four CPUs |
+| `async-stress-heavy` | Combined 8-kernel async stress campaign on four CPUs (companion smoke row `async-stress-smoke`; see [`workloads/runtime/async_stress/README.md`](workloads/runtime/async_stress/README.md) for sources and replay) |
 
 A change that moves `steps-sum` and not `steps-codec` is in the code of the loop. These rows
 count `instructions:u` on one CPU, and the same names with `-time` measure wall time. The
