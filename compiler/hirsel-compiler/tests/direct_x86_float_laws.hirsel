@@ -1613,3 +1613,565 @@ fn spilled_and_signed_narrow_reads_stay_on_gpr_path() {
         }
     }
 }
+
+fn xf_mem_addr(
+    code: Bytes,
+    start_pc: u64,
+    m: u64,
+    xx: u64,
+    bx: u64,
+    regs: List[u64],
+) -> (u64, u64) {
+    let mut pc = start_pc
+    let mode = m >> 6
+    let rm = m & 7
+    let mut addr = 0u64
+    let mut bare = false
+    if rm == 4 {
+        let sib = xf_byte(code, pc)
+        pc += 1
+        let scale = sib >> 6
+        let idx = ((sib >> 3) & 7) | (xx << 3)
+        let base = (sib & 7) | (bx << 3)
+        if mode == 0 && (sib & 7) == 5 {
+            bare = true
+        } else {
+            addr = regs[base]
+        }
+        if idx != 4 {
+            addr = int.wrapping_add(addr, int.wrapping_shl(regs[idx], ir.narrow(scale)))
+        }
+    } else {
+        addr = regs[rm | (bx << 3)]
+    }
+    if mode == 1 {
+        let raw = xf_byte(code, pc)
+        pc += 1
+        let disp = if raw >= 0x80 {
+            raw | 0xFFFFFFFFFFFFFF00
+        } else {
+            raw
+        }
+        addr = int.wrapping_add(addr, disp)
+    } else if mode == 2 || bare {
+        let raw = xf_le(code, pc, 4)
+        pc += 4
+        let disp = if raw >= 0x80000000 {
+            raw | 0xFFFFFFFF00000000
+        } else {
+            raw
+        }
+        addr = int.wrapping_add(addr, disp)
+    }
+    (addr, pc)
+}
+
+fn xf_run_store_seq(code: Bytes, regs: List[u64]) -> (u64, u64, List[u64]) {
+    let mut gpr = clone(regs)
+    let mut xmm: List[u64] = []
+    for r in 0u64 .. 16 {
+        list.push(mut xmm, regs[16 + r])
+    }
+    let mut pf = false
+    let mut stored_addr = 0u64
+    let mut stored_val = 0u64
+    let mut stores = 0u64
+    let mut pc = 0u64
+    let mut steps = 0u64
+    while pc < list.len(code) {
+        steps += 1
+        assert(steps <= 64)
+        let mut legacy = 0u64
+        let mut b = xf_byte(code, pc)
+        if b == 0x66 || b == 0xF2 || b == 0xF3 {
+            legacy = b
+            pc += 1
+            b = xf_byte(code, pc)
+        }
+        let mut w = false
+        let mut rx = 0u64
+        let mut xx = 0u64
+        let mut bx = 0u64
+        if b >= 0x40 && b <= 0x4F {
+            w = b & 8 != 0
+            rx = (b >> 2) & 1
+            xx = (b >> 1) & 1
+            bx = b & 1
+            pc += 1
+            b = xf_byte(code, pc)
+        }
+        if b == 0xC3 {
+            break
+        } else if b == 0x0F {
+            let op = xf_byte(code, pc + 1)
+            let m = xf_byte(code, pc + 2)
+            let reg = ((m >> 3) & 7) | (rx << 3)
+            pc += 3
+            if op == 0xD6 && legacy == 0x66 {
+                assert(m >> 6 != 3)
+                let (addr, next_pc) = xf_mem_addr(code, pc, m, xx, bx, gpr)
+                pc = next_pc
+                stored_addr = addr
+                stored_val = xmm[reg]
+                stores += 1
+            } else {
+                assert(m >> 6 == 3)
+                let rm = (m & 7) | (bx << 3)
+                if op == 0x28 && legacy == 0 {
+                    xmm[reg] = xmm[rm]
+                } else if op == 0x6E && legacy == 0x66 {
+                    xmm[reg] = xf_low(w, gpr[rm])
+                } else if op == 0x7E && legacy == 0x66 {
+                    gpr[rm] = xf_low(w, xmm[reg])
+                } else if op == 0x2E && legacy == 0x66 {
+                    pf = fp_nan(true, xmm[reg]) || fp_nan(true, xmm[rm])
+                } else if legacy == 0xF2 && (op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E) {
+                    xmm[reg] = xf_arith(true, op, xmm[reg], xmm[rm])
+                } else {
+                    fail("unmodelled 0F \(op)")
+                }
+            }
+        } else if b == 0x31 {
+            let m = xf_byte(code, pc + 1)
+            assert(m >> 6 == 3)
+            let reg = ((m >> 3) & 7) | (rx << 3)
+            let rm = (m & 7) | (bx << 3)
+            pc += 2
+            gpr[rm] = xf_low(w, gpr[rm] ^ gpr[reg])
+        } else if b == 0x89 {
+            let m = xf_byte(code, pc + 1)
+            let reg = ((m >> 3) & 7) | (rx << 3)
+            pc += 2
+            if m >> 6 == 3 {
+                gpr[(m & 7) | (bx << 3)] = xf_low(w, gpr[reg])
+            } else {
+                let (addr, next_pc) = xf_mem_addr(code, pc, m, xx, bx, gpr)
+                pc = next_pc
+                stored_addr = addr
+                stored_val = gpr[reg]
+                stores += 1
+            }
+        } else if b >= 0xB8 && b <= 0xBF {
+            let r = (b & 7) | (bx << 3)
+            let n = if w {
+                8u64
+            } else {
+                4
+            }
+            gpr[r] = xf_le(code, pc + 1, n)
+            pc += 1 + n
+        } else if b == 0x7B {
+            let rel = xf_byte(code, pc + 1)
+            pc += 2
+            if !pf {
+                pc += rel
+            }
+        } else {
+            fail("unmodelled op \(b) at \(pc)")
+        }
+    }
+    assert(stores == 1)
+    (stored_addr, stored_val, take xmm)
+}
+
+fn xf_sum_addr(regs: List[u64], x: machine.Sum) -> u64 {
+    let base = if x.base == machine.NO_REG {
+        0u64
+    } else {
+        regs[int.widen(x.base)]
+    }
+    let idx = if x.index == machine.NO_REG {
+        0u64
+    } else {
+        int.wrapping_shl(regs[int.widen(x.index)], int.widen(x.shift))
+    }
+    let off_i64: i64 = int.widen(x.offset)
+    let off: u64 = int.truncate(off_i64)
+    int.wrapping_add(int.wrapping_add(base, idx), off)
+}
+
+fn xf_row_at(rows: List[member.CodeRow], offset: u64) -> u32 {
+    let mut at = 0u32
+    for row in rows {
+        if row.insn <= offset {
+            at = row.at
+        }
+    }
+    at
+}
+
+@test
+fn direct_xmm_float_store_fuses_dead_gpr_and_canonicalizes_nans() {
+    let cases: List[
+        (machine.FloatOp, u8, u8, u8, machine.Sum, List[u8]),
+    ] = [
+        (
+            machine.FSub,
+            machine.R9,
+            24,
+            27,
+            machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: 0x18),
+            [0x66u8, 0x0F, 0xD6, 0x46, 0x18],
+        ),
+        (
+            machine.FAdd,
+            machine.R8,
+            18,
+            machine.XMM15,
+            machine.Sum(base: machine.R12, index: machine.R11, shift: 2, offset: 0x1234),
+            [0x66u8, 0x43, 0x0F, 0xD6, 0x84, 0x9C, 0x34, 0x12, 0x00, 0x00],
+        ),
+        (
+            machine.FMul,
+            machine.RAX,
+            25,
+            30,
+            machine.Sum(base: machine.NO_REG, index: machine.R10, shift: 3, offset: 0x100),
+            [0x66u8, 0x42, 0x0F, 0xD6, 0x04, 0xD5, 0x00, 0x01, 0x00, 0x00],
+        ),
+        (
+            machine.FDiv,
+            machine.R11,
+            20,
+            21,
+            machine.Sum(base: machine.R12, index: machine.NO_REG, shift: 0, offset: -256),
+            [0x66u8, 0x41, 0x0F, 0xD6, 0x84, 0x24, 0x00, 0xFF, 0xFF, 0xFF],
+        ),
+        (
+            machine.FAdd,
+            machine.R9,
+            24,
+            24,
+            machine.Sum(base: machine.R13, index: machine.NO_REG, shift: 0, offset: 0),
+            [0x66u8, 0x41, 0x0F, 0xD6, 0x45, 0x00],
+        ),
+    ]
+    let samples: List[
+        (u64, u64),
+    ] = [
+        (float.to_bits64(6.5), float.to_bits64(2.25)),
+        (0x8000000000000000u64, 0x8000000000000000u64),
+        (float.to_bits64(0.0), float.to_bits64(0.0)),
+        (0x7FF0000000000000u64, 0x7FF0000000000000u64),
+        (0xFFF8000000000123u64, float.to_bits64(1.0)),
+        (0x7FF0000000000001u64, float.to_bits64(3.0)),
+    ]
+    for (fo, d, l, r, sum, want_bytes) in cases {
+        for via_field in [false, true] {
+            if via_field
+                && (sum.index != machine.NO_REG || sum.offset < 0 || sum.base == machine.NO_REG) {
+                continue
+            }
+            let mut ops: List[
+                machine.Op,
+            ] = [machine.Float(op: fo, wide: true, dst: d, left: l, right: r)]
+            if via_field {
+                list.push(mut ops, machine.Field(base: sum.base, offset: int.truncate(sum.offset)))
+                list.push(mut ops, machine.Store(src: d))
+            } else {
+                list.push(mut ops, machine.StoreAt(src: d, at: sum, width: 8))
+            }
+            if d == machine.R11 {
+                list.push(mut ops, machine.Imm(dst: machine.R11, bits: 0))
+            }
+            list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+            list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+            list.push(mut ops, machine.Ret)
+            let mut p = frame_plan(0, 0)
+            p.blocks[0].ops = []
+            p.blocks[1].ops = take ops
+            let code = code_of(encoded(p, 0, 0))
+            let insns = decoded(code)
+            let mut movq_store = 0u64
+            let mut movq_to_gpr = 0u64
+            let mut movq_to_xmm = 0u64
+            let mut ucomisd = 0u64
+            for insn in insns {
+                if insn.opcode == 0x0FD6 {
+                    movq_store += 1
+                } else if insn.opcode == 0x0F7E {
+                    movq_to_gpr += 1
+                } else if insn.opcode == 0x0F6E {
+                    movq_to_xmm += 1
+                } else if insn.opcode == 0x0F2E {
+                    ucomisd += 1
+                }
+            }
+            if movq_store != 1 || movq_to_gpr != 0 || movq_to_xmm != 1 || ucomisd != 1 {
+                fail(
+                    "counts: store=\(movq_store) to_gpr=\(movq_to_gpr) to_xmm=\(movq_to_xmm) ucomisd=\(ucomisd) via_field=\(via_field)",
+                )
+            }
+            assert(xf_has_bytes(code, want_bytes))
+            for (lhs, rhs) in samples {
+                let mut regs: List[u64] = []
+                list.fill(mut regs, 32, 0)
+                regs[int.widen(machine.RSI)] = 0x10000
+                regs[int.widen(machine.R10)] = 0x20
+                regs[int.widen(machine.R11)] = 0x30
+                regs[int.widen(machine.R12)] = 0x20000
+                regs[int.widen(machine.R13)] = 0x30000
+                for k in 18u64 .. 32 {
+                    regs[k] = 0x4000000000000000 + k
+                }
+                regs[int.widen(l)] = lhs
+                if r != l {
+                    regs[int.widen(r)] = rhs
+                }
+                let want_val = xf_want(fo, true, lhs, regs[int.widen(r)])
+                let want_addr = xf_sum_addr(regs, sum)
+                let (got_addr, got_val, got_xmm) = xf_run_store_seq(code, regs)
+                assert(got_addr == want_addr && got_val == want_val)
+                for k in 2u64 .. 16 {
+                    assert(got_xmm[k] == regs[16 + k])
+                }
+            }
+        }
+    }
+}
+
+@test
+fn direct_xmm_float_store_rejects_live_aliased_raw_and_term_cases() {
+    let base_sum = machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: 0x18)
+    let neg_cases: List[List[machine.Op]] = [
+        // Live destination read after store (returned in RAX).
+        [
+            machine.Float(op: machine.FAdd, wide: true, dst: machine.RAX, left: 18, right: 19),
+            machine.Field(base: machine.RSI, offset: 0x18),
+            machine.Store(src: machine.RAX),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        // Live destination read by a second store.
+        [
+            machine.Float(op: machine.FSub, wide: true, dst: machine.R9, left: 24, right: 25),
+            machine.StoreAt(src: machine.R9, at: base_sum, width: 8),
+            machine.Field(base: machine.RSI, offset: 0x20),
+            machine.Store(src: machine.R9),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        // Destination used as Field base address.
+        [
+            machine.Float(op: machine.FMul, wide: true, dst: machine.RSI, left: 18, right: 19),
+            machine.Field(base: machine.RSI, offset: 0x18),
+            machine.Store(src: machine.RSI),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        // Destination used as StoreAt base address.
+        [
+            machine.Float(op: machine.FAdd, wide: true, dst: machine.R9, left: 18, right: 19),
+            machine.StoreAt(
+                src: machine.R9,
+                at: machine.Sum(base: machine.R9, index: machine.R11, shift: 3, offset: 8),
+                width: 8,
+            ),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        // Destination used as StoreAt index address.
+        [
+            machine.Float(op: machine.FDiv, wide: true, dst: machine.R11, left: 18, right: 19),
+            machine.StoreAt(
+                src: machine.R11,
+                at: machine.Sum(base: machine.R12, index: machine.R11, shift: 3, offset: 8),
+                width: 8,
+            ),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        // Intervening Term must block fusion.
+        [
+            machine.Float(op: machine.FAdd, wide: true, dst: machine.R9, left: 18, right: 19),
+            machine.Term,
+            machine.StoreAt(src: machine.R9, at: base_sum, width: 8),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        // Intervening real op must block fusion.
+        [
+            machine.Float(op: machine.FAdd, wide: true, dst: machine.R9, left: 18, right: 19),
+            machine.Imm(dst: machine.R8, bits: 1),
+            machine.StoreAt(src: machine.R9, at: base_sum, width: 8),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        // Non-arithmetic / f32 / GPR-input / narrow store stay unfused.
+        [
+            machine.Float(op: machine.FAdd, wide: false, dst: machine.R9, left: 18, right: 19),
+            machine.StoreAt(src: machine.R9, at: base_sum, width: 8),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        [
+            machine.Float(op: machine.FSqrt, wide: true, dst: machine.R9, left: 18, right: 18),
+            machine.StoreAt(src: machine.R9, at: base_sum, width: 8),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        [
+            machine.Float(
+                op: machine.FAdd,
+                wide: true,
+                dst: machine.R9,
+                left: machine.R8,
+                right: 19,
+            ),
+            machine.StoreAt(src: machine.R9, at: base_sum, width: 8),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+        [
+            machine.Float(op: machine.FAdd, wide: true, dst: machine.R9, left: 18, right: 19),
+            machine.StoreAt(src: machine.R9, at: base_sum, width: 4),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+    ]
+    for ops in neg_cases {
+        let mut p = frame_plan(0, 0)
+        p.blocks[0].ops = []
+        p.blocks[1].ops = clone(ops)
+        let insns = decoded(code_of(encoded(p, 0, 0)))
+        let mut movq_store = 0u64
+        let mut movq_to_gpr = 0u64
+        for insn in insns {
+            if insn.opcode == 0x0FD6 {
+                movq_store += 1
+            } else if insn.opcode == 0x0F7E {
+                movq_to_gpr += 1
+            }
+        }
+        assert(movq_store == 0 && movq_to_gpr == 1)
+    }
+
+    // Raw payload copy/store must not canonicalize or emit 0x0FD6.
+    let raw_b = load(
+        "graph v1\nvalues 3\naddr a0 = v0 field 0\nb0(v0, v1):\n  address a0\n  store a0, v1\n  v2 = const 0\n  return v2\n",
+    )
+    let (raw_p, _) = native_test_plan(raw_b)
+    for insn in decoded(code_of(encoded(raw_p, 0, 0))) {
+        assert(insn.opcode != 0x0FD6 && insn.opcode != 0x0F2E)
+    }
+
+    // Short branch spanning four fused 40-byte sequences (160 B > 127 B) must not fail Reach.
+    let mut reach = frame_plan(16, 0)
+    let mut rops: List[
+        machine.Op,
+    ] = [machine.Test(machine.RDI), machine.Branch(cond: machine.Equal, to: 2)]
+    for _ in 0u64 .. 4 {
+        list.push(
+            mut rops,
+            machine.Float(op: machine.FAdd, wide: true, dst: machine.R9, left: 24, right: 25),
+        )
+        list.push(
+            mut rops,
+            machine.StoreAt(
+                src: machine.R9,
+                at: machine.Sum(base: machine.R12, index: machine.R11, shift: 2, offset: 0x1234),
+                width: 8,
+            ),
+        )
+    }
+    list.push(mut rops, machine.Jump(to: 2))
+    reach.blocks[1].ops = take rops
+    list.push(
+        mut reach.blocks,
+        machine.MBlock(
+            kind: machine.Body(block: 1),
+            ops: [
+                machine.Imm(dst: machine.RAX, bits: 0),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+    )
+    let _ = decoded(code_of(encoded(reach, 0, 0)))
+}
+
+@test
+fn direct_xmm_float_store_preserves_store_origin_and_native_check() {
+    let dead_src =
+        "graph v1\nvalues 9\naddr a0 = v0 field 0\naddr a1 = v0 field 1\naddr a2 = v0 field 2\nb0(v0):\n  address a0\n  v1 = read a0\n  address a1\n  v2 = read a1\n  v3 = call rt.f64_mul (v1, v1)\n  v4 = call rt.f64_mul (v2, v2)\n  v5 = call rt.f64_add (v3, v4)\n  address a2\n  store a2, v5\n  v6 = const 0\n  return v6\n"
+    let mut dead_b = load(dead_src)
+    dead_b.origins = []
+    for k in 0u64 .. list.len(dead_b.insts) {
+        list.push(mut dead_b.origins, ir.origin(0, false, ir.narrow(100 + k)))
+    }
+    let mut add_place = 0u32
+    let mut store_place = 0u32
+    for k in 0u64 .. list.len(dead_b.insts) {
+        match dead_b.insts[k] {
+            ir.Call(..) => {
+                add_place = ir.written_at(dead_b.origins[k])
+            }
+            ir.Store(..) => {
+                store_place = ir.written_at(dead_b.origins[k])
+            }
+            _ => {}
+        }
+    }
+    assert(add_place != 0 && store_place != 0 && add_place != store_place)
+    let Ok((take dp, _, take dfacts)) = direct.native_selection(dead_b) else {
+        fail("native selection refused dead f64 store")
+    }
+    assert(direct_check.native_plan(dead_b, dp) == Ok(()))
+    let Ok(take dm) = x86_64.encode_native(dead_b, dfacts, take dp, 0) else {
+        fail("native encoding refused dead f64 store")
+    }
+    let insns = decoded(code_of(dm))
+    let mut add_at: Option[u64] = None
+    let mut store_at: Option[u64] = None
+    let mut movq_to_gpr = 0u64
+    for insn in insns {
+        if insn.opcode == 0x0F58 {
+            add_at = Some(insn.at)
+        } else if insn.opcode == 0x0FD6 {
+            store_at = Some(insn.at)
+        } else if insn.opcode == 0x0F7E && code_of(dm)[insn.at] == 0x66 {
+            movq_to_gpr += 1
+        }
+    }
+    let Some(a_off) = add_at else {
+        fail("missing addsd")
+    }
+    let Some(s_off) = store_at else {
+        fail("missing direct movq store")
+    }
+    assert(movq_to_gpr == 0)
+    assert(xf_row_at(dm.exec.source.rows, a_off) == add_place)
+    assert(xf_row_at(dm.exec.source.rows, s_off) == store_place)
+
+    // Live variant returns v5 after storing it: must NOT fuse to 0x0FD6.
+    let live_src =
+        "graph v1\nvalues 9\naddr a0 = v0 field 0\naddr a1 = v0 field 1\naddr a2 = v0 field 2\nb0(v0):\n  address a0\n  v1 = read a0\n  address a1\n  v2 = read a1\n  v3 = call rt.f64_mul (v1, v1)\n  v4 = call rt.f64_mul (v2, v2)\n  v5 = call rt.f64_add (v3, v4)\n  address a2\n  store a2, v5\n  return v5\n"
+    let live_b = load(live_src)
+    let Ok((take lp, _, take lfacts)) = direct.native_selection(live_b) else {
+        fail("native selection refused live f64 store")
+    }
+    assert(direct_check.native_plan(live_b, lp) == Ok(()))
+    let Ok(take lm) = x86_64.encode_native(live_b, lfacts, take lp, 0) else {
+        fail("native encoding refused live f64 store")
+    }
+    let mut live_d6 = 0u64
+    let mut live_gpr = 0u64
+    for insn in decoded(code_of(lm)) {
+        if insn.opcode == 0x0FD6 {
+            live_d6 += 1
+        } else if insn.opcode == 0x0F7E && code_of(lm)[insn.at] == 0x66 {
+            live_gpr += 1
+        }
+    }
+    assert(live_d6 == 0 && live_gpr >= 1)
+}

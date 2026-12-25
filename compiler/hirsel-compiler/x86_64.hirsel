@@ -178,7 +178,9 @@ fn xmm_field_op(mut a: Asm, opcode: u8, xmm: u8, base: u8, off: u32) -> Result[(
         2
     }
     start(mut a)
-    if opcode != 0x10 && opcode != 0x11 {
+    if opcode == 0xD6 {
+        byte(mut a, 0x66)?
+    } else if opcode != 0x10 && opcode != 0x11 {
         byte(mut a, 0xF3)?
     }
     if base >= 8 || xmm >= 8 {
@@ -942,6 +944,101 @@ pkg fn float_code(op: machine.FloatOp, wide: bool, d: u8, l: u8, r: u8) -> (Byte
     let mut a = assembler(0, Cached)
     let _ = float_insns(mut a, op, wide, d, l, r)
     (clone(a.bytes), clone(a.insns))
+}
+
+// An f64 arithmetic operation whose GPR destination is stored immediately and
+// dies at that store, so the result stays in xmm0 until stored directly.
+type FloatStore {
+    op: machine.FloatOp,
+    dst: u8,
+    left: u8,
+    right: u8,
+    at: machine.Sum,
+    store: u64,
+}
+
+fn past_meta(ops: List[machine.Op], k: u64) -> u64 {
+    let mut i = k
+    while i < list.len(ops) {
+        match ops[i] {
+            machine.Origin(..) | machine.Expect(..) | machine.Define(..) => {
+                i += 1
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+fn float_store(ops: List[machine.Op], j: u64) -> Option[FloatStore] {
+    let machine.Float(op: fo, wide: true, dst: d, left: l, right: r) = ops[j] else {
+        return None
+    }
+    match fo {
+        machine.FAdd | machine.FSub | machine.FMul | machine.FDiv => {}
+        _ => return None,
+    }
+    if d >= 16 || l <= machine.XMM1 || l > machine.XMM15 || r <= machine.XMM1 || r > machine.XMM15 {
+        return None
+    }
+    let k = past_meta(ops, j + 1)
+    if k >= list.len(ops) {
+        return None
+    }
+    match ops[k] {
+        machine.StoreAt(src: s, at: x, width: 8) => {
+            if s != d
+                || (x.base == machine.NO_REG && x.index == machine.NO_REG)
+                || sum_regs(x) & reg_bit(d) != 0 {
+                return None
+            }
+            Some(FloatStore(op: fo, dst: d, left: l, right: r, at: x, store: k))
+        }
+        machine.Field(base: base, offset: off) => {
+            if off > 2147483647 || base >= 16 || base == d {
+                return None
+            }
+            let s_at = past_meta(ops, k + 1)
+            if s_at >= list.len(ops) {
+                return None
+            }
+            let machine.Store(src: s) = ops[s_at] else {
+                return None
+            }
+            if s != d {
+                return None
+            }
+            let x = machine.Sum(
+                base: base,
+                index: machine.NO_REG,
+                shift: 0,
+                offset: int.truncate(off),
+            )
+            Some(FloatStore(op: fo, dst: d, left: l, right: r, at: x, store: s_at))
+        }
+        _ => None,
+    }
+}
+
+fn emit_float_store(
+    mut a: Asm,
+    ops: List[machine.Op],
+    origins: List[ir.Origin],
+    j: u64,
+    f: FloatStore,
+) -> Result[(), EncodeFault] {
+    float_insns(mut a, f.op, true, machine.XMM0, f.left, f.right)?
+    ucomis(mut a, true, 0, 0)?
+    let ordered = skip(mut a, 0x7B)?
+    mov_imm(mut a, true, f.dst, 0x7ff8000000000000)?
+    xmm_move(mut a, 0x6E, true, 0, f.dst)?
+    land(mut a, ordered)
+    for m in j + 1 .. f.store {
+        if let machine.Origin(inst: k) = ops[m] {
+            member.mark_row(mut a.rows, list.len(a.bytes), member.inst_place(origins, k))
+        }
+    }
+    sum_op(mut a, (true, false, [0x0Fu8, 0xD6u8]), 0, f.at)
 }
 
 fn float_flags(mut a: Asm, wide: bool, l: u8, r: u8) -> Result[(), EncodeFault] {
@@ -2376,6 +2473,20 @@ fn encode_entry(
                     resume = end
                     zero = None
                     continue
+                }
+                if let Some(f) = float_store(blk.ops, j) {
+                    if list.is_empty(ins) {
+                        ins = live_ins(p)
+                    }
+                    if live_at(p, ins, mut walked, i, f.store + 1) & reg_bit(f.dst) == 0 {
+                        emit_float_store(mut a, blk.ops, origins, j, f)?
+                        held = None
+                        copied = None
+                        stored = None
+                        resume = f.store + 1
+                        zero = None
+                        continue
+                    }
                 }
             }
             if let Some(run) = fill_run(blk.ops, j, zero) && frame == None && field == None {
