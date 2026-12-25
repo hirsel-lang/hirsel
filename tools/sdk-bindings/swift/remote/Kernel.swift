@@ -522,6 +522,7 @@ public struct ClientState: Sendable {
 
         guard let credit else { return }
         var fates: [Fate] = []
+        var head: UInt64 = 0
         for index in intents.indices where !intents[index].settling {
             let intent = intents[index]
             // A previously sent intent is retried only by the loss transition.
@@ -552,11 +553,7 @@ public struct ClientState: Sendable {
                 continue
             }
             guard spentCalls < credit.calls, cost <= credit.byte_count - spentBytes else {
-                let demand = WindowWant(calls: 1, byte_count: cost, head_bytes: UInt32(cost))
-                if window != demand {
-                    window = demand
-                    send(.window(creditEpoch, demand, spentCalls, spentBytes, []), &effects)
-                }
+                head = cost
                 break
             }
             let frame: Frame
@@ -568,6 +565,7 @@ public struct ClientState: Sendable {
                     id = availableLane(at: keyedNow)
                 } else {
                     if !inFlight.values.contains(.clock) { _ = effect(.clock, &effects) }
+                    head = cost
                     break
                 }
                 var lane = lanes[id]!
@@ -598,6 +596,17 @@ public struct ClientState: Sendable {
             }
         }
         if !fates.isEmpty { try publishLocal(fates) }
+        let demand = WindowWant(calls: 1, byte_count: head == 0 ? UInt64(frameLimit) : head, head_bytes: UInt32(head))
+        let keepCalls = max(UInt64(credit.share_calls), head == 0 ? 0 : 1)
+        let keepBytes = max(credit.share_bytes, head)
+        let calls = credit.calls - spentCalls
+        let bytes = credit.byte_count - spentBytes
+        if window != demand || calls > keepCalls || bytes > keepBytes {
+            if calls > keepCalls { spentCalls += calls - keepCalls }
+            if bytes > keepBytes { spentBytes += bytes - keepBytes }
+            window = demand
+            send(.window(creditEpoch, demand, spentCalls, spentBytes, []), &effects)
+        }
     }
 
     private mutating func refuse(_ index: Int, _ reason: String) -> Fate {

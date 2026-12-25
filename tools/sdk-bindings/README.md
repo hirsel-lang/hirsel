@@ -15,9 +15,11 @@ the step schema embedded with the browser and Node assets in `web.hirsel`.
 ## Consumer checks
 
 Follow the [standalone SDK and distribution checks](../sdk-dist/README.md).
-The `rust_kernel_publication` law checks the published Rust kernel files and the
-Place crate's relative dependency. No check compiles the generated Rust. The Node
-corpus replays the generated JavaScript client against Runner.
+Run `hirsel test --all tools/sdk-bindings --grant Tasks` for the Rust and Swift
+publication laws. In the generated `hirsel-client-<hash>` directory, `cargo test`
+or `swift test` exercises credit returns on standalone and piggybacked grants.
+The Rust tests also cover peer Close frames during failed writes and flushes.
+The Node corpus replays the generated JavaScript client against Runner.
 
 `hirsel sdk ts` for a Compute module refuses to write a scalar loader, the
 index and codec together, of 32,768 bytes or more.

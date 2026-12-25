@@ -92,7 +92,7 @@ private final class WebSocketTransport: FrameTransport {
 
     func send(_ bytes: Data) async throws {
         do { try await socket.send(.data(bytes)) }
-        catch { throw TransportFailure.closed(closeCode(socket), fromPeer: true) }
+        catch { throw TransportFailure.terminalPending }
     }
 
     func receive(limit: Int) async throws -> Data {
