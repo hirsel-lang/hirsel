@@ -112,47 +112,30 @@ fn within(n: u64, start: u64, size: u64) -> bool {
     start <= n && size <= n - start
 }
 
-fn resolve_dep_dir(
-    compiler_rel: String,
-    pkg_subdir: String,
-    dep_path: String,
-) -> Result[String, String] {
-    let mut stack: List[String] = list.new()
-    if !string.is_empty(pkg_subdir) {
-        list.push(mut stack, clone(pkg_subdir))
-    }
-    let b = string.as_bytes(dep_path)
-    let n = list.len(b)
-    let mut start = 0u64
-    for i in 0u64 .. n + 1 {
-        if i == n || b[i] == b'/' {
-            if i > start {
-                let seg = clone(string.slice(dep_path, start, i))
-                if seg == "." {
-                    // no-op
-                } else if seg == ".." {
-                    if list.is_empty(stack) {
-                        return Error("dependency path escapes `\(compiler_rel)`: \(dep_path)")
-                    }
-                    let _ = list.pop(mut stack)
-                } else {
-                    list.push(mut stack, take seg)
-                }
+fn queue_dependencies(
+    mut pending: List[(String, String)],
+    owner: String,
+    deps: List[(String, String)],
+) -> Result[(), String] {
+    for (alias, path) in deps {
+        let dir = resolve_rel_dir(owner, path)?
+        let mut known = false
+        for (bound, package) in pending {
+            if dir == package && alias == bound {
+                known = true
+                break
             }
-            start = i + 1
+            if dir == package || alias == bound {
+                return Error(
+                    "conflicting flat dependency: \(alias) at \(dir) and \(bound) at \(package)",
+                )
+            }
+        }
+        if !known {
+            list.push(mut pending, (clone(alias), take dir))
         }
     }
-    if list.is_empty(stack) {
-        return Error("dependency path resolves to root `\(compiler_rel)`")
-    }
-    let mut out = string.new()
-    for i in 0u64 .. list.len(stack) {
-        if i > 0 {
-            string.push(mut out, "/")
-        }
-        string.push(mut out, stack[i])
-    }
-    Ok(take out)
+    Ok(())
 }
 
 fn entry_less(a: ManifestEntry, b: ManifestEntry) -> bool {
@@ -206,12 +189,10 @@ fn compute_manifest_digest(entries: List[ManifestEntry]) -> Bytes {
 
 fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapshot, String] waits {
     let mut entries: List[ManifestEntry] = list.new()
-    let mut manifest_seen: List[String] = list.new()
     for extra in ["hirsel.hdata", "hirsel.lock"] {
         let rel = "\(compiler_rel)/\(extra)"
         let data = read_regular_bounded(d, clone(rel), SOURCE_FILE_LIMIT_BYTES)?
         let digest_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(data)))
-        list.push(mut manifest_seen, clone(extra))
         list.push(
             mut entries,
             ManifestEntry(
@@ -231,7 +212,6 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
     )?
     let pkg_cfg_len = list.len(pkg_cfg_raw)
     let pkg_cfg_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(pkg_cfg_raw)))
-    list.push(mut manifest_seen, clone(pkg_cfg_logical))
     list.push(
         mut entries,
         ManifestEntry(
@@ -254,13 +234,12 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
     let mut dependency_units: List[DependencyUnit] = list.new()
     let mut seen_logical: List[String] = list.new()
 
-    for dep in deps {
-        let alias = view dep.0
-        // The launcher owns the VM and evaluation module. C1 only emits closed bodies.
-        if alias == "evaluator" {
-            continue
-        }
-        let dep_subdir = resolve_dep_dir(compiler_rel, "hirsel-compiler", dep.1)?
+    let mut pending: List[(String, String)] = [("", "hirsel-compiler")]
+    let mut cursor = 0u64
+    queue_dependencies(mut pending, "hirsel-compiler", deps)?
+    while cursor + 1 < list.len(pending) {
+        cursor += 1
+        let (alias, dep_subdir) = clone(pending[cursor])
         let dep_cfg_logical = "\(dep_subdir)/hirsel.hdata"
         let dep_cfg_raw = read_regular_bounded(
             d, "\(compiler_rel)/\(dep_cfg_logical)",
@@ -268,34 +247,23 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
         )?
         let dep_cfg_len = list.len(dep_cfg_raw)
         let dep_cfg_hex = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(dep_cfg_raw)))
-        let mut already = false
-        for prev in manifest_seen {
-            if prev == dep_cfg_logical {
-                already = true
-            }
-        }
-        if !already {
-            list.push(mut manifest_seen, clone(dep_cfg_logical))
-            list.push(
-                mut entries,
-                ManifestEntry(
-                    role: "manifest",
-                    logical_path: clone(dep_cfg_logical),
-                    unit: "",
-                    bytes: dep_cfg_len,
-                    sha256: take dep_cfg_hex,
-                ),
-            )
-        }
+        list.push(
+            mut entries,
+            ManifestEntry(
+                role: "manifest",
+                logical_path: clone(dep_cfg_logical),
+                unit: "",
+                bytes: dep_cfg_len,
+                sha256: take dep_cfg_hex,
+            ),
+        )
         let dep_doc = match source.hdata.read(take dep_cfg_raw, source.hdata.limits()) {
             Ok(take doc) => take doc,
             Error(_) => return Error("failed to parse \(compiler_rel)/\(dep_cfg_logical)"),
         }
         let dep_root = source.hdata.root()
         let nested = hdata_read_path_deps(dep_doc, dep_root)?
-        if !list.is_empty(nested) {
-            return Error("\(dep_cfg_logical): path dependency has dependencies of its own")
-        }
+        queue_dependencies(mut pending, dep_subdir, nested)?
         let dep_sources = hdata_read_sources(dep_doc, dep_root)?
         for src in dep_sources {
             let logical = "\(dep_subdir)/\(src.0)"
@@ -337,9 +305,6 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
 
     let mut main_units: List[(String, Bytes)] = list.new()
     for src in main_sources {
-        if src.1 == "evaluation" {
-            continue
-        }
         let logical = "hirsel-compiler/\(src.0)"
         for prev in seen_logical {
             if prev == logical {
@@ -362,7 +327,7 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
         list.push(mut main_units, (file_unit("", src.1, src.0), take data))
     }
 
-    let (take units, take unreached) = split_reached(take dependency_units, main_units, false)
+    let (take units, take unreached) = split_reached(take dependency_units, main_units, true)
     let mut units = take units
     for take unit in main_units {
         list.push(mut units, take unit)

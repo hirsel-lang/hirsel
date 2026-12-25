@@ -52,14 +52,6 @@ HDATA
     # A seed without the launcher's manifest knows only the sources that it was built from, and it
     # names those files. Hand it each other row through the CLI manifest, which it reads. It names
     # the three files excepted here in two parts. This step can go once the pinned seed has the manifest.
-    # Older seeds take all compiler modules into C1, including the launcher's eval engine.
-    # Keep the complete package for helpers such as the LSP, which use the workspace.
-    cp -R "$scratch/compiler/hirsel-compiler" "$scratch/compiler/compiler-library"
-    for manifest in "$scratch"/compiler/{,*/}hirsel.hdata; do
-        edit "$manifest" 's|hirsel-compiler"|compiler-library"|g'
-    done
-    edit "$scratch/compiler/hirsel-compiler/hirsel.hdata" '/", "evaluation"),/d; /("evaluator", Path(/d'
-    (cd "$scratch" && "$seed" lock compiler --offline --package-store core/vendor)
     cli=compiler/hirsel-cli-args
     rows=tools/self-hosting/launcher.hdata
     grep -qF "$rows" "$seed" || while IFS=: read -r file module; do

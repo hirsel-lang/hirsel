@@ -76,19 +76,19 @@ fn put(mut out: Output, display: String, json: String) -> Result[(), Stop] {
 }
 
 fn render(
-    p: Prepared,
+    p: hirsel_compiler.EvalPlan,
     take value: evaluator.hook_ops.Value,
     limit: u64,
 ) -> Result[(String, String), Stop] {
     let mut v = take value
     let mut out = Output(display: "", json: "", left: limit)
     let root = v.root
-    walk(p, mut v, root, p.root, 0, mut out)?
+    walk(p, mut v, root, hirsel_compiler.eval_root(p), 0, mut out)?
     Ok((replace(mut out.display, ""), replace(mut out.json, "")))
 }
 
-fn scalar(t: u32, bits: u64, mut out: Output) -> Result[(), Stop] {
-    if t == types.CHAR {
+fn scalar(shape: hirsel_compiler.EvalShape, bits: u64, mut out: Output) -> Result[(), Stop] {
+    if shape == hirsel_compiler.Character {
         let Some(ch) = char.from_u32(int.truncate::[u64, u32](bits)) else {
             return Error(Stopped(Malformed(bits)))
         }
@@ -96,16 +96,16 @@ fn scalar(t: u32, bits: u64, mut out: Output) -> Result[(), Stop] {
         string.push_char(mut s, ch)
         return put(mut out, quote_hirsel_display(s, b'\''), std.json.quote(s))
     }
-    if t == types.F32 || t == types.F64 {
-        if t == types.F32 && bits == 0x80000000 || t == types.F64 && bits == 0x8000000000000000 {
+    if let Floating(size) = shape {
+        if size == 4 && bits == 0x80000000 || size == 8 && bits == 0x8000000000000000 {
             return put(mut out, "-0.0", "-0.0")
         }
-        let s = if t == types.F32 {
+        let s = if size == 4 {
             "\(float.from_bits32(int.truncate::[u64, u32](bits)))"
         } else {
             "\(float.from_bits64(bits))"
         }
-        let mask = if t == types.F32 {
+        let mask = if size == 4 {
             0x7f800000u64
         } else {
             0x7ff0000000000000u64
@@ -115,14 +115,14 @@ fn scalar(t: u32, bits: u64, mut out: Output) -> Result[(), Stop] {
         }
         return put(mut out, s, s)
     }
-    let s = if t == types.BOOL {
+    let s = if shape == hirsel_compiler.Boolean {
         if bits == 0 {
             "false"
         } else {
             "true"
         }
-    } else if types.is_signed(t) {
-        let high = 1u64 << (types.width(t) - 1)
+    } else if let Integer(width: width, signed: true) = shape {
+        let high = 1u64 << (width - 1)
         let mask = high | (high - 1)
         if bits & high == 0 {
             "\(bits & mask)"
@@ -136,7 +136,7 @@ fn scalar(t: u32, bits: u64, mut out: Output) -> Result[(), Stop] {
 }
 
 fn walk(
-    p: Prepared,
+    p: hirsel_compiler.EvalPlan,
     mut v: evaluator.hook_ops.Value,
     at: evaluator.hook_ops.Cell,
     t: u32,
@@ -146,10 +146,11 @@ fn walk(
     if depth > 128 || out.left == 0 {
         return Error(OutputLimit)
     }
-    if t == types.UNIT {
+    let (row, shape) = hirsel_compiler.eval_shape(p, t)
+    if shape == hirsel_compiler.UnitValue {
         return put(mut out, "()", "null")
     }
-    if t == types.STRING {
+    if shape == hirsel_compiler.TextValue {
         let n = evaluator.hook_ops.value_len(v, at) ?=> |r| Stopped(r)
         if n > out.left / 2 {
             return Error(OutputLimit)
@@ -157,27 +158,13 @@ fn walk(
         let s = evaluator.hook_ops.value_text(v, at) ?=> |r| Stopped(r)
         return put(mut out, quote_hirsel_display(s, b'"'), std.json.quote(s))
     }
-    if types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.CHAR {
-        let width = if t == types.BOOL {
-            1u64
-        } else if t == types.CHAR || t == types.F32 {
-            4u64
-        } else {
-            types.width(t) / 8
-        }
-        let bits = evaluator.hook_ops.value_bits(v, at, width) ?=> |r| Stopped(r)
-        return scalar(t, bits, mut out)
-    }
-    let c = view p.checked
-    let code = view p.body.code
-    let row: u64 = int.widen(option.unwrap_or(option.copied(map.get(p.body.rows, t)), 0u32))
-    match c.tys[int.widen(t)] {
-        CallableOf(..) | StaticFnOf(_) => return put(mut out, "<fn>", "\"<fn>\""),
-        ListOf(_) | InlineOf(..) => {
-            let (item, n) = match c.tys[int.widen(t)] {
-                ListOf(e) => (e, evaluator.hook_ops.value_len(v, at) ?=> |r| Stopped(r)),
-                InlineOf(element: e, count: n) => (e, n),
-                _ => return Error(Stopped(Malformed(row))),
+    let code = hirsel_compiler.eval_code(p)
+    let tags = match shape {
+        Function => return put(mut out, "<fn>", "\"<fn>\""),
+        Sequence(item: item, count: count) => {
+            let n = match count {
+                None => evaluator.hook_ops.value_len(v, at) ?=> |r| Stopped(r),
+                Some(n) => n,
             }
             if n > out.left / 2 {
                 return Error(OutputLimit)
@@ -192,26 +179,13 @@ fn walk(
             }
             return put(mut out, "]", "]")
         },
-        RecordOf(i) if check.is_core_deque(p.m, i) => {
+        Deque(item: item, ring: ring_row, slot: slot_row) => {
             let ring = evaluator.hook_ops.value_field(code, v, at, row, 0, 0) ?=> |r| Stopped(r)
             let start = evaluator.hook_ops.value_field(code, v, at, row, 0, 1) ?=> |r| Stopped(r)
             let count = evaluator.hook_ops.value_field(code, v, at, row, 0, 2) ?=> |r| Stopped(r)
             let head = evaluator.hook_ops.value_bits(v, start, 8) ?=> |r| Stopped(r)
             let n = evaluator.hook_ops.value_bits(v, count, 8) ?=> |r| Stopped(r)
             let cap = evaluator.hook_ops.value_len(v, ring) ?=> |r| Stopped(r)
-            let list_ty = c.field_ty[check.low(p.m.records[int.widen(i)].fields)]
-            let ListOf(slot) = c.tys[int.widen(list_ty)] else {
-                return Error(Stopped(Malformed(row)))
-            }
-            let OptionOf(item) = c.tys[int.widen(slot)] else {
-                return Error(Stopped(Malformed(row)))
-            }
-            let Some(ring_row) = map.get(p.body.rows, list_ty) else {
-                return Error(Stopped(Malformed(row)))
-            }
-            let Some(slot_row) = map.get(p.body.rows, slot) else {
-                return Error(Stopped(Malformed(row)))
-            }
             if n > cap || (n > 0 && head >= cap) {
                 return Error(Stopped(Malformed(row)))
             }
@@ -220,21 +194,15 @@ fn walk(
                 if j != 0 {
                     put(mut out, ", ", ",")?
                 }
-                let pos = evaluator.hook_ops.value_item(
-                    code,
-                    v,
-                    ring,
-                    int.widen(ring_row),
-                    (head + j) % cap,
-                )
+                let pos = evaluator.hook_ops.value_item(code, v, ring, ring_row, (head + j) % cap)
                     ?=> |r| Stopped(r)
-                let child = evaluator.hook_ops.value_field(code, v, pos, int.widen(slot_row), 1, 0)
+                let child = evaluator.hook_ops.value_field(code, v, pos, slot_row, 1, 0)
                     ?=> |r| Stopped(r)
                 walk(p, mut v, child, item, depth + 1, mut out)?
             }
             return put(mut out, "]", "]")
         },
-        MapOf(k: k, v: val) => {
+        Dictionary(key: k, value: val) => {
             let n = evaluator.hook_ops.value_len(v, at) ?=> |r| Stopped(r)
             put(mut out, "{", "[")?
             let mut first = true
@@ -256,10 +224,19 @@ fn walk(
             }
             return put(mut out, "}", "]")
         },
-        _ => {},
+        Product(n) => n,
+        _ => {
+            let width = match shape {
+                Boolean => 1u64,
+                Character => 4u64,
+                Floating(size) => size,
+                Integer(width: w, ..) => w / 8,
+                _ => return Error(Stopped(Malformed(row))),
+            }
+            let bits = evaluator.hook_ops.value_bits(v, at, width) ?=> |r| Stopped(r)
+            return scalar(shape, bits, mut out)
+        },
     }
-    let m = view p.m
-    let tags = types.tags(m, c.tys, t)
     let arm = if tags > 0 {
         evaluator.hook_ops.value_tag(code, mut v, at, row) ?=> |r| Stopped(r)
     } else {
@@ -268,45 +245,18 @@ fn walk(
     if tags > 0 && arm >= int.widen(tags) {
         return Error(Stopped(Malformed(row)))
     }
-    let mut fields = source.syntax.Range(start: 0, len: 0)
-    let mut record = false
-    let name = match c.tys[int.widen(t)] {
-        TupleOf(..) => "",
-        RecordOf(i) => {
-            let rec = view m.records[int.widen(i)]
-            let name = check.token_text(m, rec.name)
-            if rec.sealed && rec.unit != p.unit {
-                return put(mut out, "<\(name)>", "\"<\(name)>\"")
-            }
-            fields = rec.fields
-            record = true
-            take name
-        },
-        SumOf(i) => {
-            let sum = view m.sums[int.widen(i)]
-            if sum.sealed && sum.unit != p.unit {
-                let name = check.token_text(m, sum.name)
-                return put(mut out, "<\(name)>", "\"<\(name)>\"")
-            }
-            let variant = view m.variants[check.low(sum.variants) + arm]
-            fields = variant.fields
-            check.token_text(m, variant.name)
-        },
-        OptionOf(_) => if arm == 0 {
-            "None"
-        } else {
-            "Some"
-        },
-        ResultOf(..) => if arm == 0 {
-            "Ok"
-        } else {
-            "Error"
-        },
-        _ => return Error(Stopped(Malformed(row))),
+    let Some(fields) = hirsel_compiler.eval_fields(p, t, arm) else {
+        return Error(Stopped(Malformed(row)))
     }
-    let items = types.payload(m, c.tys, c.field_ty, t, int.narrow(arm))
-    let named = record
-        || fields.len != 0 && m.fields[check.low(fields)].name != source.syntax.NO_TOKEN
+    let (name, items, labels) = match take fields {
+        Hidden(name) => return put(mut out, "<\(name)>", "\"<\(name)>\""),
+        Fields(
+            name: take name,
+            items: take items,
+            labels: take labels,
+        ) => (take name, take items, take labels),
+    }
+    let named = labels != None
     let array = !named && (tags == 0 || list.len(items) > 1)
     if tags != 0 && list.is_empty(items) {
         return put(mut out, name, std.json.quote(name))
@@ -331,8 +281,8 @@ fn walk(
         if i != 0 {
             put(mut out, ", ", ",")?
         }
-        if named {
-            let label = check.token_text(m, m.fields[check.low(fields) + i].name)
+        if let Some(keys) = view labels {
+            let label = view keys[i]
             put(mut out, "\(label): ", "\(std.json.quote(label)):")?
         }
         let child = evaluator.hook_ops.value_field(code, v, at, row, arm, i) ?=> |r| Stopped(r)

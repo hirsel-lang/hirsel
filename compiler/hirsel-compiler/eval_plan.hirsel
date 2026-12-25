@@ -1,0 +1,240 @@
+fn eval_unit_paths(m: source.syntax.Module) -> List[String] {
+    let mut paths: List[String] = list.with_capacity(list.len(m.units))
+    for u in m.units {
+        let mut p = ir.dup(m.packages[int.widen(u.package)].id)
+        for part in u.module {
+            ir.put_text(mut p, "/")
+            ir.put_text(mut p, part)
+        }
+        ir.push(mut paths, take p)
+    }
+    take paths
+}
+
+fn closed_issue_message(m: source.syntax.Module, c: check.Checked, issue: closed.Issue) -> String {
+    match issue {
+        closed.Admission(pack_export.Code(msg)) => ir.cat2("eval refused: ", msg),
+        closed.Admission(
+            pack_export.MissingBody(_),
+        ) => "eval refused: missing function body in closed graph",
+        closed.Admission(
+            pack_export.MissingPath(_),
+        ) => "eval refused: missing unit path in closed graph",
+        closed.Entry(_) => "eval refused: invalid evaluator entry signature",
+        closed.Layout(_) => "eval refused: unsupported value layout in closed evaluator",
+        closed.Mode(_) => "eval refused: unsupported parameter mode in closed evaluator",
+        closed.Expression(x) => {
+            let why = "eval refused: expression is not supported in the closed evaluator"
+            match closed.expression_place(m, c, x) {
+                Some(place) => ir.cat3(why, " at ", place),
+                None => clone(why),
+            }
+        },
+        closed.Unbound(_) => "eval refused: a name the closed evaluator cannot reach",
+        closed.Host(_) => "eval refused: unsupported host operation in closed evaluator",
+    }
+}
+
+pub type EvalIssue =
+    Input(String)
+    | Syntax(text: Bytes, units: List[source.syntax.Unit], fault: source.syntax.Fault)
+    | Rejected(module: source.syntax.Module, reason: check.Refusal)
+    | Admission(String)
+
+pub opaque type EvalPlan {
+    m: source.syntax.Module,
+    checked: check.Checked,
+    body: closed.EvalBody,
+    root: u32,
+    unit: u32,
+}
+
+pub fn prepare_eval(
+    source: String,
+    is_module: bool,
+    take member: Option[check.MemberInput],
+    standard: Bytes,
+    limit: u64,
+) -> Result[EvalPlan, EvalIssue] {
+    let unit = match view member {
+        Some(base) => list.len(base.units),
+        None => 0u64,
+    }
+    let input = check.eval_input(take member, string.as_bytes(source), standard)
+        ?=> |why| Input(take why)
+    let mut next = check.eval_reads(unit, is_module)
+    let mut m = match check.read_member(input, limit, check.source_reads(false), mut next) {
+        Ok(take m) => take m,
+        Error(
+            take fault,
+        ) => return Error(Syntax(
+            text: ir.dup(input.text),
+            units: ir.dup(input.units),
+            fault: take fault,
+        )),
+    }
+    let mut entry = check.NONE
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if int.widen(f.unit) == unit && (!is_module || check.spelled(m, f.name, "main")) {
+            if f.params.len != 0 || f.generics.len != 0 {
+                return Error(Admission("eval requires a non-generic main() with no arguments"))
+            }
+            entry = ir.narrow(i)
+            break
+        }
+    }
+    if entry == check.NONE {
+        return Error(Admission("eval requires a main() function"))
+    }
+    let mut c = match check.check_entry(mut m, Some(check.eval_library_entry(input))) {
+        Ok(take c) => take c,
+        Error(take r) => return Error(Rejected(module: take m, reason: take r)),
+    }
+    check.clear_lent(mut c)
+    let root = c.signatures[int.widen(entry)].result
+    let body = closed.evaluation(m, c, eval_unit_paths(m), entry)
+        ?=> |issue| Admission(closed_issue_message(m, c, issue))
+    Ok(EvalPlan(m: take m, checked: take c, body: take body, root: root, unit: ir.narrow(unit)))
+}
+
+pub fn eval_code(p: EvalPlan) -> View[Bytes] in p {
+    view p.body.code
+}
+
+pub fn eval_root(p: EvalPlan) -> u32 {
+    p.root
+}
+
+pub type EvalShape: key =
+    UnitValue
+    | TextValue
+    | Character
+    | Boolean
+    | Floating(u64)
+    | Integer(width: u64, signed: bool)
+    | Function
+    | Sequence(item: u32, count: Option[u64])
+    | Deque(item: u32, ring: u64, slot: u64)
+    | Dictionary(key: u32, value: u32)
+    | Product(u32)
+    | InvalidShape
+
+pub fn eval_shape(p: EvalPlan, t: u32) -> (u64, EvalShape) {
+    if t == types.UNIT {
+        return (0, UnitValue)
+    }
+    if t == types.STRING {
+        return (0, TextValue)
+    }
+    if t == types.CHAR {
+        return (0, Character)
+    }
+    if t == types.BOOL {
+        return (0, Boolean)
+    }
+    if types.is_float(t) {
+        return (
+            0,
+            Floating(
+                if t == types.F32 {
+                    4
+                } else {
+                    8
+                },
+            ),
+        )
+    }
+    if types.is_integer(t) {
+        return (0, Integer(width: types.width(t), signed: types.is_signed(t)))
+    }
+    let c = view p.checked
+    let row: u64 = int.widen(option.unwrap_or(option.copied(map.get(p.body.rows, t)), 0u32))
+    let shape = match c.tys[int.widen(t)] {
+        CallableOf(..) | StaticFnOf(_) => Function,
+        ListOf(e) => Sequence(item: e, count: None),
+        InlineOf(element: e, count: n) => Sequence(item: e, count: Some(n)),
+        RecordOf(i) if check.is_core_deque(p.m, i) => {
+            let list_ty = c.field_ty[check.low(p.m.records[int.widen(i)].fields)]
+            let ListOf(slot) = c.tys[int.widen(list_ty)] else {
+                return (row, InvalidShape)
+            }
+            let OptionOf(item) = c.tys[int.widen(slot)] else {
+                return (row, InvalidShape)
+            }
+            let Some(ring_row) = map.get(p.body.rows, list_ty) else {
+                return (row, InvalidShape)
+            }
+            let Some(slot_row) = map.get(p.body.rows, slot) else {
+                return (row, InvalidShape)
+            }
+            Deque(item: item, ring: int.widen(ring_row), slot: int.widen(slot_row))
+        },
+        MapOf(k: k, v: val) => Dictionary(key: k, value: val),
+        _ => Product(types.tags(p.m, c.tys, t)),
+    }
+    (row, take shape)
+}
+
+pub type EvalFields =
+    Hidden(String)
+    | Fields(name: String, items: List[u32], labels: Option[List[String]])
+
+pub fn eval_fields(p: EvalPlan, t: u32, arm: u64) -> Option[EvalFields] {
+    let m = view p.m
+    let c = view p.checked
+    let mut fields = source.syntax.Range(start: 0, len: 0)
+    let mut record = false
+    let name = match c.tys[int.widen(t)] {
+        TupleOf(..) => "",
+        RecordOf(i) => {
+            let rec = view m.records[int.widen(i)]
+            let name = check.token_text(m, rec.name)
+            if rec.sealed && rec.unit != p.unit {
+                return Some(Hidden(take name))
+            }
+            fields = rec.fields
+            record = true
+            take name
+        },
+        SumOf(i) => {
+            let sum = view m.sums[int.widen(i)]
+            if sum.sealed && sum.unit != p.unit {
+                let name = check.token_text(m, sum.name)
+                return Some(Hidden(take name))
+            }
+            let variant = view m.variants[check.low(sum.variants) + arm]
+            fields = variant.fields
+            check.token_text(m, variant.name)
+        },
+        OptionOf(_) => if arm == 0 {
+            "None"
+        } else {
+            "Some"
+        },
+        ResultOf(..) => if arm == 0 {
+            "Ok"
+        } else {
+            "Error"
+        },
+        _ => return None,
+    }
+    let items = types.payload(m, c.tys, c.field_ty, t, int.narrow(arm))
+    let named = record
+        || fields.len != 0 && m.fields[check.low(fields)].name != source.syntax.NO_TOKEN
+    let mut labels: List[String] = []
+    if named {
+        for i in 0u64 .. list.len(items) {
+            list.push(mut labels, check.token_text(m, m.fields[check.low(fields) + i].name))
+        }
+    }
+    Some(Fields(
+        name: take name,
+        items: take items,
+        labels: if named {
+            Some(take labels)
+        } else {
+            None
+        },
+    ))
+}
