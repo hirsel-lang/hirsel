@@ -310,6 +310,83 @@ static void release_diamond(Context *ctx, bool atomic) {
     assert(!hirsel_core_release(ctx, middle, &desc, 0));
 }
 
+typedef struct DrainProbe {
+    uint64_t id;
+    uint64_t expected_site;
+    bool should_fail;
+    struct DrainProbe *child;
+    struct DrainProbe *reenter;
+} DrainProbe;
+
+static uint64_t drain_freed_order[8];
+static size_t drain_freed_count;
+
+static bool probe_clean(Context *ctx, void *data, uint64_t *cursor, HirselCoreWorklist *work) {
+    DrainProbe *node = data;
+    assert(*(const uint64_t *)((const char *)work + 32) == node->expected_site);
+    if (*cursor == 0) {
+        *cursor = 1;
+        if (node->reenter) {
+            bool inner_failed = hirsel_core_release_buffer(
+                ctx, node->reenter, sizeof(DrainProbe), node->reenter, probe_clean,
+                node->reenter->expected_site);
+            if (inner_failed) *((uint8_t *)work + 40) = 1;
+        }
+        if (node->child) {
+            hirsel_core_release_buffer_enqueue(work, node->child, sizeof(DrainProbe), node->child,
+                                               probe_clean, 0);
+            return false;
+        }
+    }
+    if (node->should_fail) *((uint8_t *)work + 40) = 1;
+    assert(drain_freed_count < 8);
+    drain_freed_order[drain_freed_count++] = node->id;
+    return true;
+}
+
+static DrainProbe *probe_new(Context *ctx, uint64_t id, uint64_t site, bool fail,
+                             DrainProbe *child, DrainProbe *reenter) {
+    Allocation a = hirsel_core_alloc(ctx, NULL, sizeof(DrainProbe), 8, sizeof(DrainProbe), false, 0);
+    assert(a.pointer);
+    DrainProbe *node = a.pointer;
+    node->id = id;
+    node->expected_site = site;
+    node->should_fail = fail;
+    node->child = child;
+    node->reenter = reenter;
+    return node;
+}
+
+static void verify_drain_reentrant_and_failure(void) {
+    Context *ctx = hirsel_core_context_new(1UL << 20);
+    hirsel_core_task_bind(ctx);
+
+    drain_freed_count = 0;
+    DrainProbe *leaf = probe_new(ctx, 1, 0x1234, true, NULL, NULL);
+    assert(hirsel_core_release_buffer(ctx, leaf, sizeof(DrainProbe), leaf, probe_clean, 0x1234));
+    assert(drain_freed_count == 1 && drain_freed_order[0] == 1);
+
+    drain_freed_count = 0;
+    DrainProbe *side_child = probe_new(ctx, 12, 0x2222, true, NULL, NULL);
+    DrainProbe *side_root = probe_new(ctx, 11, 0x2222, false, side_child, NULL);
+    DrainProbe *main_child = probe_new(ctx, 22, 0x1111, false, NULL, NULL);
+    DrainProbe *main_root = probe_new(ctx, 21, 0x1111, false, main_child, side_root);
+    assert(hirsel_core_release_buffer(ctx, main_root, sizeof(DrainProbe), main_root, probe_clean, 0x1111));
+    assert(drain_freed_count == 4 && drain_freed_order[0] == 12 && drain_freed_order[1] == 11 &&
+           drain_freed_order[2] == 22 && drain_freed_order[3] == 21);
+
+    drain_freed_count = 0;
+    DrainProbe *ok_side = probe_new(ctx, 31, 0x3333, false, NULL, NULL);
+    DrainProbe *ok_main = probe_new(ctx, 41, 0x4444, false, NULL, ok_side);
+    assert(!hirsel_core_release_buffer(ctx, ok_main, sizeof(DrainProbe), ok_main, probe_clean, 0x4444));
+    assert(drain_freed_count == 2 && drain_freed_order[0] == 31 && drain_freed_order[1] == 41);
+
+    Allocation check = hirsel_core_frame_admit(ctx, 1UL << 20, false);
+    assert(check.pointer);
+    hirsel_core_frame_refund(ctx, 1UL << 20);
+    hirsel_core_context_free(ctx);
+}
+
 enum { RESERVE = 4 << 20, DEPTH = 31, REPORT_BYTES = 32 + 256 };
 
 static void measured_sequence(Context *ctx) {
@@ -380,7 +457,7 @@ static void verify_alloc_observer(bool memory) {
     uint64_t frames[DEPTH], live_size = 0, peak = 0, pushes = 0, pops = 0, suspended = 0;
     uint64_t *sizes = calloc(count, sizeof(uint64_t));
     assert(sizes);
-    uint64_t roots = 0, since_root = 0;
+    uint64_t roots = 0, since_root = 0, frame_allocs = 0;
     int observed = 0, reserved = 0, touched = 0, refused = 0, slack = 0, charged = 0, checked = 0;
     int saw_arena = 0, saw_heap = 0, saw_free = 0, saw_stack = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -457,16 +534,18 @@ static void verify_alloc_observer(bool memory) {
             live_size += size;
             for (size_t j = 0; j < live_n; ++j) assert(live[j] != addr);
             live[live_n++] = addr;
+            if (cls == 1 && size == 48 && !saw_arena) frame_allocs++;
             if (cls == 1 && size == 96) saw_arena++;
             if (cls == 255 && size == 300000) saw_heap++;
         }
     }
     assert(saw_arena >= 1 && saw_heap >= 1 && saw_free >= 2 + BLOCKS);
-    assert(observed == (memory ? 2 : 0));
+    assert(frame_allocs == (memory ? DEPTH + 10 : DEPTH + 5));
+    assert(observed == (memory ? 4 : 0));
     if (memory) {
         assert(reserved == 1 && touched == 1 && refused == 1 && slack == 2);
         assert(roots == 5 && peak == DEPTH && pushes == DEPTH + 10);
-        assert(suspended == pushes - roots && checked == 2);
+        assert(suspended == pushes - roots && checked == 4);
     }
     free(sizes);
     (void)saw_stack;
@@ -1020,6 +1099,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     verify_alloc_observer(memory);
+    verify_drain_reentrant_and_failure();
     verify_blocks();
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;
