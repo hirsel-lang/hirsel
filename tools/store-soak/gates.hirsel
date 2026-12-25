@@ -4,6 +4,9 @@ const RESIDENT: u64 = 5
 
 const HEADROOM: u64 = 24576
 
+// A dry run ends before an hourly slope exists. Its warm-up stays below this.
+const DRY_GROWTH: f64 = 8388608.0
+
 type Metric {
     key: String,
     cap: f64,
@@ -15,10 +18,16 @@ fn metrics() -> List[Metric] {
         Metric(key: "private_pss_bytes", cap: 2147483648.0, resolution: 4096.0),
         Metric(key: "private_rss_bytes", cap: 2147483648.0, resolution: 4096.0),
         Metric(key: "vmas", cap: 4096.0, resolution: 1.0),
-        Metric(key: "space_amplification", cap: 128.0, resolution: 0.05),
+        Metric(key: "space_amplification", cap: 4.0, resolution: 0.05),
         Metric(key: "p99_ms", cap: 1000.0, resolution: 1.0),
         Metric(key: "resident_bytes", cap: 805306368.0, resolution: 4096.0),
+        Metric(key: "pack_files", cap: 512.0, resolution: 8.0),
     ]
+}
+
+// Counters of the workload paths a healthy run must keep taking.
+fn exercised() -> List[String] {
+    ["background_cuts", "cold_reruns", "snapshot_rereads"]
 }
 
 type Point {
@@ -40,6 +49,8 @@ type Run {
     last: f64,
     hours: u64,
     points: List[Point],
+    work: (List[u64], List[u64]),
+    memory: (List[f64], List[f64]),
     complete: bool
 }
 
@@ -58,12 +69,22 @@ fn empty_run() -> Run {
         last: 0.0,
         hours: 0,
         points: [],
+        work: ([], []),
+        memory: ([], []),
         complete: false,
     )
 }
 
 fn metric_values(p: std.json.Json, name: String) -> Result[List[f64], String] {
-    for k in ["open_snapshots", "pins", "leases", "retired_packs", "m_files", "debris"] {
+    for k in [
+        "open_snapshots",
+        "pins",
+        "leases",
+        "retired_packs",
+        "direct_packs",
+        "m_files",
+        "debris",
+    ] {
         if integer(p, k)? != 0 {
             return Error("N4 Place \(name) quiescent resources: \(k)")
         }
@@ -86,12 +107,15 @@ fn metric_values(p: std.json.Json, name: String) -> Result[List[f64], String] {
     Ok(take values)
 }
 
-fn recovery(mut run: Run, event: std.json.Json) -> Result[(), String] {
-    let kind = label(event, "event")?
-    let before = integer(event, "before_pid")?
+fn replaced(
+    event: std.json.Json,
+    kind: String,
+    name: String,
+    old: u64,
+) -> Result[(u64, bool), String] {
     let after = integer(event, "after_pid")?
-    if before != run.place_b || after == before || after == 0 {
-        return Error("N4 \(kind) recovery does not replace Place B")
+    if integer(event, "before_pid")? != old || after == old || after == 0 {
+        return Error("N4 \(kind) recovery does not replace Place \(name)")
     }
     let state1 = field(event, "witness")?
     let recovered = std.json.bool_field(state1, "recovered_unacknowledged")
@@ -101,6 +125,40 @@ fn recovery(mut run: Run, event: std.json.Json) -> Result[(), String] {
         || integer(state1, "acked_loss")? != 0 {
         return Error("N4 \(kind) recovery is not clean")
     }
+    Ok((after, recovered))
+}
+
+fn finished(run: Run, row: std.json.Json) -> Result[(), String] {
+    let ends = field(row, "reopened")?
+    for (name, old) in [("A", run.process.0), ("B", run.place_b)] {
+        let event = field(ends, name)?
+        let (after, recovered) = replaced(event, "reopen", name, old)?
+        let place = field(event, "place")?
+        let _ = metric_values(place, name)?
+        if recovered || integer(place, "pid")? != after {
+            return Error("N4 Place \(name) did not reopen from a clean close")
+        }
+    }
+    for i in 0u64 .. list.len(run.work.0) {
+        if run.work.1[i] <= run.work.0[i] {
+            return Error("N4 Place A stopped exercising \(exercised()[i])")
+        }
+    }
+    if run.mode == "dry" {
+        for i in 0u64 .. 2 {
+            let grown = run.memory.1[i] - run.memory.0[i]
+            if float.gt(grown, DRY_GROWTH) {
+                return Error("N4 Place A \(metrics()[i].key) grew \(fixed(grown/MIB)) MiB")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recovery(mut run: Run, event: std.json.Json) -> Result[(), String] {
+    let kind = label(event, "event")?
+    let (after, recovered) = replaced(event, kind, "B", run.place_b)?
+    let state1 = field(event, "witness")?
     match kind {
         "sigkill" => {
             let op = integer(event, "inflight_op")?
@@ -140,6 +198,10 @@ fn sample(mut run: Run, row: std.json.Json, calibrated: bool) -> Result[(), Stri
     }
     let values = metric_values(a, "A")?
     let _ = metric_values(b, "B")?
+    let mut work: List[u64] = []
+    for path in exercised() {
+        list.push(mut work, integer(a, path)?)
+    }
     let process = (integer(a, "pid")?, integer(a, "start_tick")?)
     let fa = object(a, "fds")?
     let fb = object(b, "fds")?
@@ -153,7 +215,11 @@ fn sample(mut run: Run, row: std.json.Json, calibrated: bool) -> Result[(), Stri
         run.stores = clone(stores)
         run.process = process
         run.fds = clone(fds)
+        run.work.0 = clone(work)
+        run.memory.0 = [values[0], values[1]]
     }
+    run.work.1 = take work
+    run.memory.1 = [values[0], values[1]]
     if process != run.process {
         return Error("N4 Place A restarted")
     }
@@ -221,6 +287,7 @@ fn observe(mut run: Run, row: std.json.Json, calibrated: bool) -> Result[(), Str
             "N4 expected \(run.required.0) sigkill and \(run.required.1) enospc events, observed \(run.crashes) and \(run.pressure)",
         )
     }
+    finished(run, row)?
     run.complete = true
     Ok(())
 }

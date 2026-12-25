@@ -1,11 +1,33 @@
-// An independent witness checks the rows, log and commit chain on each dump.
+// An independent witness checks every collection on each dump.
 // The fixed logical working set makes comparable post-reclaim samples possible.
 type SoakHandles: shareable + send {
     rows: Table[u64, u64],
-    blobs: Table[u64, Bytes],
+    cold: Table[u64, Bytes],
+    blobs: Blobs[u64],
     events: Log[u64],
     meta: Table[u64, u64],
     by_value: Index[u64, u64, u64, ()]
+}
+
+const SOAK_COLD_ROWS: u64 = 1024
+
+const SOAK_COLD_WORDS: u64 = 1024
+
+// Past the writer pins and one Reader this leaves less than the cold table, so
+// a full read evicts pages and the next transactions fault them back in.
+const SOAK_CACHE_BYTES: u64 = 58720256
+
+type SoakTally {
+    cuts: u64,
+    scans: u64,
+    held: Option[SoakHeld]
+}
+
+// A Snapshot kept across later commits and cuts, with its first image.
+type SoakHeld {
+    snap: Snapshot,
+    image: String,
+    reread: Option[Task[Result[String, Error]]]
 }
 
 fn soak_bucket(_k: u64, value: u64) -> Result[List[u64], Capacity] {
@@ -25,13 +47,20 @@ fn soak_schema(mut d: Declare) -> Result[SoakHandles, Error] {
         std.codec.key_u64(),
     )?
     let rows = finish(mut d, take data)?
-    let blob = declare_table_with(mut d, "blobs", std.codec.key_u64(), std.codec.of_bytes())?
-    let blobs = finish(mut d, take blob)?
+    let large = declare_table_with(mut d, "cold", std.codec.key_u64(), std.codec.of_bytes())?
+    let cold = finish(mut d, take large)?
+    let blobs = declare_blobs(
+        mut d,
+        "blobs",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 16384),
+    )?
     let mark = declare_table_with(mut d, "meta", std.codec.key_u64(), std.codec.of_u64())?
     let meta = finish(mut d, take mark)?
     let events = declare_log(mut d, "events", std.codec.of_u64(), Forever)?
     Ok(SoakHandles(
         rows: take rows,
+        cold: take cold,
         blobs: take blobs,
         events: take events,
         meta: take meta,
@@ -46,12 +75,53 @@ fn soak_value(value: Option[u64]) -> u64 {
     }
 }
 
+// Each key keeps one size, so replacing a value leaves the logical size alone.
 fn soak_payload(op: u64) -> Bytes {
-    let mut payload: Bytes = list.with_capacity(12288)
-    for i in 0u64 .. 12288 {
+    let size = 12288 + op % 8 * 511
+    let mut payload: Bytes = list.with_capacity(size)
+    for i in 0u64 .. size {
         list.push(mut payload, int.narrow((op + i * 17) % 251))
     }
     take payload
+}
+
+fn soak_cold(key: u64, version: u64) -> Bytes {
+    let mut payload: Bytes = list.with_capacity(SOAK_COLD_WORDS * 8)
+    list.put_word_le(mut payload, version)
+    let mut word = int.wrapping_add(int.wrapping_mul(key, 1099511628211u64), version)
+    for _ in 1u64 .. SOAK_COLD_WORDS {
+        word = int.wrapping_add(
+            int.wrapping_mul(word, 6364136223846793005u64),
+            1442695040888963407u64,
+        )
+        list.put_word_le(mut payload, word)
+    }
+    take payload
+}
+
+fn soak_replace_blob(mut tx: Tx, b: Blobs[u64], op: u64) -> Result[(), Error] {
+    let payload = soak_payload(op)
+    let upload = blob_begin(mut tx, b)?
+    let mut at = 0u64
+    while at < list.len(payload) forever {
+        let end = order.min(at + 4096, list.len(payload))
+        let _ = blob_append(mut tx, b, upload, clone(list.slice(payload, at, end)))?
+        at = end
+    }
+    let _ = blob_attach(mut tx, b, op % 8, upload)?
+    let _ = blob_sweep(mut tx, b, 0, 8)?
+    Ok(())
+}
+
+fn soak_replace_cold(mut tx: Tx, cold: Table[u64, Bytes], key: u64, op: u64) -> Result[(), Error] {
+    let Some(old) = fetch(tx, cold, key)? else {
+        fail("cold row is missing")
+    }
+    if old != soak_cold(key, list.word_le(old, 0)) {
+        fail("cold row changed in storage")
+    }
+    let _ = put(mut tx, cold, key, soak_cold(key, op))?
+    Ok(())
 }
 
 fn soak_tx(mut tx: Tx, job: (SoakHandles, u64)) -> Result[u64, Error] {
@@ -68,7 +138,10 @@ fn soak_tx(mut tx: Tx, job: (SoakHandles, u64)) -> Result[u64, Error] {
     if op % 4 == 0 {
         let _ = delete(mut tx, h.rows, (op + 17) % 64)?
     }
-    put(mut tx, h.blobs, op % 8, soak_payload(op))?
+    soak_replace_blob(mut tx, h.blobs, op)?
+    let key = op * 37 % SOAK_COLD_ROWS
+    soak_replace_cold(mut tx, h.cold, key, op)?
+    soak_replace_cold(mut tx, h.cold, (key + SOAK_COLD_ROWS / 2) % SOAK_COLD_ROWS, op)?
     let seq = append(mut tx, h.events, op)?
     if seq >= 31 {
         trim_before(mut tx, h.events, seq - 31)?
@@ -78,58 +151,266 @@ fn soak_tx(mut tx: Tx, job: (SoakHandles, u64)) -> Result[u64, Error] {
     Ok(chain)
 }
 
-fn soak_numbers(out: Stdout, tag: String, width: u64, values: Inline[u64, 9]) waits {
+fn soak_numbers(out: Stdout, tag: String, values: List[u64]) waits {
     let mut line = string.from(tag)
-    for i in 0u64 .. width {
+    for value in values {
         string.push(mut line, " ")
-        string.push(mut line, "\(values[i])")
+        string.push(mut line, "\(value)")
     }
     string.push(mut line, "\n")
     result.unwrap(stdout.write(out, line))
 }
 
 fn soak_pair(out: Stdout, tag: String, first: u64, second: u64) waits {
-    soak_numbers(out, tag, 2, [first, second, 0, 0, 0, 0, 0, 0, 0])
+    soak_numbers(out, tag, [first, second])
 }
 
-fn soak_digest(payload: Bytes) -> String {
-    let digest = std.sha256.hash(payload)
-    let mut raw: Bytes = list.with_capacity(32)
-    for i in 0u64 .. 32 {
-        list.push(mut raw, digest[i])
-    }
-    let mut text = string.new()
-    string.push(mut text, "\(raw:x)")
-    text
+fn soak_line(mut image: String, tag: String, key: u64, value: String) {
+    string.push(mut image, tag)
+    string.push(mut image, " ")
+    string.push(mut image, "\(key)")
+    string.push(mut image, " ")
+    string.push(mut image, value)
+    string.push(mut image, "\n")
 }
 
-fn soak_dump(db: Db, handles: SoakHandles, out: Stdout) -> Result[(), Error] waits {
-    let rd = reader(db)?
-    let snap = snapshot(db)
-    soak_pair(
-        out,
-        "META",
-        soak_value(get(rd, snap, handles.meta, 0u64)?),
-        soak_value(get(rd, snap, handles.meta, 1u64)?),
-    )
-    let mut rows = scan(rd, snap, handles.rows, Unbounded, Unbounded)?
+fn soak_image(rd: Reader, snap: Snapshot, h: SoakHandles) -> Result[String, Error] waits {
+    let mut image = string.from("META ")
+    string.push(mut image, "\(soak_value(get(rd,snap,h.meta,0u64)?))")
+    string.push(mut image, " ")
+    string.push(mut image, "\(soak_value(get(rd,snap,h.meta,1u64)?))")
+    string.push(mut image, "\n")
+    let mut rows = scan(rd, snap, h.rows, Unbounded, Unbounded)?
     while let Some((key, value)) = next(rd, mut rows)? forever {
-        soak_pair(out, "ROW", key, value)
+        soak_line(mut image, "ROW", key, "\(value)")
     }
-    let mut blobs = scan(rd, snap, handles.blobs, Unbounded, Unbounded)?
-    while let Some((key, take value)) = next(rd, mut blobs)? forever {
-        let mut line = string.from("BLOB ")
-        string.push(mut line, "\(key)")
-        string.push(mut line, " ")
-        string.push(mut line, soak_digest(value))
-        string.push(mut line, "\n")
-        result.unwrap(stdout.write(out, line))
+    for tag in 0u64 .. 8 {
+        let mut found = find(rd, snap, h.by_value, Included(tag), Included(tag))?
+        while let Some((key, _)) = next(rd, mut found)? forever {
+            soak_line(mut image, "INDEX", key, "\(tag)")
+        }
     }
-    let mut events = log_scan(rd, snap, handles.events, Unbounded, Unbounded)?
+    let mut cold = scan(rd, snap, h.cold, Unbounded, Unbounded)?
+    let mut hash = std.sha256.start()
+    let mut wanted = 0u64
+    while let Some((key, take value)) = next(rd, mut cold)? forever {
+        if key != wanted {
+            fail("cold table has the wrong keys")
+        }
+        wanted += 1
+        std.sha256.add(mut hash, value, 0, list.len(value))
+        if wanted % 128 == 0 {
+            soak_line(mut image, "COLD", key / 128, std.sha256.hex_of(std.sha256.finish(hash)))
+            hash = std.sha256.start()
+        }
+    }
+    for key in 0u64 .. 8 {
+        let Some(info) = blob_info(rd, snap, h.blobs, key)? else {
+            continue
+        }
+        let mut payload: Bytes = list.with_capacity(info.size)
+        for part in 0u64 .. info.chunks {
+            let Some(chunk) = blob_read(rd, snap, h.blobs, info, part)? else {
+                fail("blob chunk is missing")
+            }
+            list.append(mut payload, chunk)
+        }
+        soak_line(mut image, "BLOB", key, std.sha256.hex(payload))
+    }
+    let mut events = log_scan(rd, snap, h.events, Unbounded, Unbounded)?
     while let Some((seq, op)) = next(rd, mut events)? forever {
-        soak_pair(out, "EVENT", seq, op)
+        soak_line(mut image, "EVENT", seq, "\(op)")
     }
+    Ok(take image)
+}
+
+fn soak_dump(db: Db, h: SoakHandles, out: Stdout) -> Result[(), Error] waits {
+    let image = soak_image(reader(db)?, snapshot(db), h)?
+    result.unwrap(stdout.write(out, image))
     result.unwrap(stdout.write(out, "END\n"))
+    Ok(())
+}
+
+fn soak_reread(
+    take rd: Reader,
+    take snap: Snapshot,
+    take h: SoakHandles,
+) -> Result[String, Error] waits {
+    soak_image(rd, snap, h)
+}
+
+// Every sixteen operations keep a Snapshot over eight commits, then read it on
+// another task while eight more commit and cut.
+fn soak_hold(
+    mut db: Db,
+    h: SoakHandles,
+    tasks: Tasks,
+    mut tally: SoakTally,
+    op: u64,
+) -> Result[(), Error] waits {
+    if op % 16 == 0 {
+        soak_release(mut db, h, mut tally)?
+        let snap = snapshot(db)
+        let image = soak_image(reader(db)?, snap, h)?
+        tally.held = Some(SoakHeld(snap, image: take image, reread: None))
+    } else if op % 16 == 8 {
+        if let Some(SoakHeld(take snap, take image, ..)) = replace(mut tally.held, None) {
+            let rd = reader(db)?
+            let running = task.spawn(
+                tasks,
+                bytes 67108864,
+                take rd,
+                clone(snap),
+                clone(h),
+                soak_reread,
+            )
+            tally.held = Some(SoakHeld(snap, image: take image, reread: Some(take running)))
+        }
+    }
+    Ok(())
+}
+
+fn soak_release(mut db: Db, h: SoakHandles, mut tally: SoakTally) -> Result[(), Error] waits {
+    let Some(take held) = replace(mut tally.held, None) else {
+        return Ok(())
+    }
+    let SoakHeld(snap, image, reread: take reread) = take held
+    let again = match take reread {
+        Some(take running) => match task.join(take running) {
+            Ok(take outcome) => (take outcome)?,
+            Error(_) => fail("snapshot reader task stopped"),
+        },
+        None => soak_image(reader(db)?, snap, h)?,
+    }
+    if again != image {
+        fail("held snapshot changed under later commits")
+    }
+    tally.scans += 1
+    Ok(())
+}
+
+fn soak_tend(mut db: Db) -> Result[bool, Error] waits {
+    match tend(mut db, Limits(rows: 64, byte_limit: 262144, postings: 256)) {
+        Ok(debt) => {
+            Ok(idle(debt))
+        },
+        Error(Store(problem)) => Error(problem),
+        Error(_) => fail("tend stopped outside the Store"),
+    }
+}
+
+// The file of a pack one cut retires waits for a later cut, once no Snapshot
+// reads the old inventory. The quiescent gate refuses a Store that keeps any.
+fn soak_settle(mut db: Db) -> Result[(), Error] waits {
+    for _ in 0u64 .. 8 {
+        soak_prune(mut db)
+        soak_cut(mut db)?
+        let mut quanta = 0u64
+        while !soak_tend(mut db)? limit 4096 {
+            quanta += 1
+            if quanta == 4096 {
+                fail("Store maintenance never drained")
+            }
+        }
+        if list.len(manifest.pack_carried(disk_state(db).packs)) == 0 {
+            break
+        }
+    }
+    Ok(())
+}
+
+fn soak_prune(mut db: Db) {
+    edit_disk(
+        mut db.mode,
+        scoped fn(mut state: DiskState) {
+            pager.prune_leases(mut state.tiered)
+            manifest.prune_pack_scrubs(mut state.packs)
+        },
+    )
+}
+
+fn soak_abandon(mut db: Db, h: SoakHandles) waits {
+    let b: Blobs[u64] = clone(h.blobs)
+    let Committed(
+        staged,
+    ) = soak_stage(
+        "stage abandoned upload",
+        run(
+            mut db,
+            Some(10000000),
+            copy_env(b),
+            fn(mut tx: Tx, blobs: Blobs[u64]) -> Result[(), Error] {
+                let upload = blob_begin(mut tx, blobs)?
+                let _ = blob_append(mut tx, blobs, upload, list.filled(4096, 7u8))?
+                let _ = blob_append(mut tx, blobs, upload, list.filled(4096, 9u8))?
+                Ok(())
+            },
+        ),
+    ) else {
+        fail("abandoned upload did not commit")
+    }
+    soak_stage("sync abandoned upload", durable(mut db, staged.ticket))
+    let Committed(
+        swept,
+    ) = soak_stage(
+        "sweep abandoned upload",
+        run(
+            mut db,
+            Some(10000000),
+            copy_env(b),
+            fn(mut tx: Tx, blobs: Blobs[u64]) -> Result[u64, Error] {
+                blob_sweep(mut tx, blobs, 18446744073709551615u64, 64)
+            },
+        ),
+    ) else {
+        fail("blob sweep did not commit")
+    }
+    if swept.value != 4 {
+        fail("blob sweep missed the abandoned upload")
+    }
+    soak_stage("sync blob sweep", durable(mut db, swept.ticket))
+}
+
+fn soak_tiers(mut db: Db, install: bool) -> Result[(), Error] waits {
+    let mut found = 0u64
+    let entries = catalog_entries(reader(db)?, snapshot(db))?
+    for entry in entries {
+        if !list.contains(["rows", "by_value", "cold", "blobs"], entry.name) {
+            continue
+        }
+        found += 1
+        if install {
+            set_residency(mut db, entry.id, Tiered(compress: false))?
+        } else if !entry.tiered {
+            fail("a Tiered collection returned to Memory")
+        }
+    }
+    if found != 4 {
+        fail("Tiered collections are missing")
+    }
+    Ok(())
+}
+
+fn soak_fill(mut db: Db, h: SoakHandles) -> Result[(), Error] waits {
+    for batch in 0u64 .. SOAK_COLD_ROWS / 64 {
+        let job: (Table[u64, Bytes], u64) = (clone(h.cold), batch * 64)
+        let Committed(
+            written,
+        ) = run(
+            mut db,
+            Some(10000000),
+            copy_env(job),
+            fn(mut tx: Tx, job: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+                for key in job.1 .. job.1 + 64 {
+                    let _ = put(mut tx, job.0, key, soak_cold(key, 0))?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("cold table fill did not commit")
+        }
+        durable(mut db, written.ticket)?
+    }
     Ok(())
 }
 
@@ -191,17 +472,13 @@ fn soak_cycle(mut db: Db, h: SoakHandles) waits {
     }
     soak_stage("rebuild index", rebuild_index(mut db, h.by_value))
     while let Some(_) = soak_stage("build index step", index_build_step(mut db, 64)) forever {}
-    soak_stage("cut", soak_cut(mut db))
+    soak_abandon(mut db, h)
+    soak_stage("settle", soak_settle(mut db))
+    soak_stage("check residency", soak_tiers(mut db, false))
 }
 
-fn soak_measure(mut db: Db, dir: Dir, out: Stdout) -> Result[(), Error] waits {
-    edit_disk(
-        mut db.disk,
-        scoped fn(mut state: DiskState) {
-            pager.prune_leases(mut state.tiered)
-            manifest.prune_pack_scrubs(mut state.packs)
-        },
-    )
+fn soak_measure(mut db: Db, dir: Dir, tally: SoakTally, out: Stdout) -> Result[(), Error] waits {
+    soak_prune(mut db)
     let state = disk_state(db)
     let a = accounts(db)
     // An idle cut can keep the current inventory in the compaction list.
@@ -226,7 +503,6 @@ fn soak_measure(mut db: Db, dir: Dir, out: Stdout) -> Result[(), Error] waits {
     soak_numbers(
         out,
         "MEASURE",
-        9,
         [
             a.logical,
             a.resident,
@@ -237,13 +513,25 @@ fn soak_measure(mut db: Db, dir: Dir, out: Stdout) -> Result[(), Error] waits {
             disk.prev_first,
             disk.first_live,
             file_seq(db),
+            tally.cuts,
+            a.rerun_attempts,
+            tally.scans,
         ],
     )
     for seq in manifest.pack_carried(state.packs) {
-        soak_numbers(out, "RETIRED", 1, [seq, 0, 0, 0, 0, 0, 0, 0, 0])
+        soak_numbers(out, "RETIRED", [seq])
     }
     for seq in export_lease_pack_sequences(manifest.pack_locations(state.packs)) {
-        soak_numbers(out, "PACK", 1, [seq, 0, 0, 0, 0, 0, 0, 0, 0])
+        soak_numbers(out, "PACK", [seq])
+    }
+    // Blob chunks the journal introduced. No inventory lists them before the next cut.
+    let mut direct = std.omap.range(
+        manifest.direct_packs(state.packs).rows.values,
+        Unbounded,
+        Unbounded,
+    )
+    while let Some((seq, _)) = std.omap.next(mut direct) forever {
+        soak_numbers(out, "DIRECT", [seq])
     }
     result.unwrap(stdout.write(out, "END\n"))
     Ok(())
@@ -318,8 +606,8 @@ fn soak_error(site: String, problem: Error) -> Never {
 
 fn soak_enospc(problem: Error) -> bool {
     match problem {
-        Io(Other(28)) => true,
-        Poisoned(Other(28)) => true,
+        Io(NoSpace) => true,
+        Poisoned(NoSpace) => true,
         _ => false,
     }
 }
@@ -332,29 +620,43 @@ fn soak_command(
     out: Stdout,
     command: u8,
     op: u64,
+    tasks: Tasks,
+    mut tally: SoakTally,
 ) -> Result[(), Error] waits {
     if command == 1u8 {
+        let installed = db.accounting.checkpointed
+        // Leave the last operation uncovered: an exhausted volume must refuse its cut.
+        for _ in 0u64 .. 4 {
+            if soak_tend(mut db)? {
+                break
+            }
+        }
         let job: (SoakHandles, u64) = (clone(h), op)
         let Committed(written) = run(mut db, Some(10000000), copy_env(job), soak_tx)? else {
             fail("soak transaction did not commit")
         }
         // Used by the supervisor to inject a crash with a known in-flight ID.
-        soak_numbers(out, "INFLIGHT", 1, [op, 0, 0, 0, 0, 0, 0, 0, 0])
+        soak_numbers(out, "INFLIGHT", [op])
         let mut go: Bytes = list.with_capacity(1)
         if result.unwrap(stdin.read(input, mut go, Never)) != 1 || go[0] != 1u8 {
             fail("missing durability request")
         }
         durable(mut db, written.ticket)?
+        // A cut that tend started may finish in the commit that relieves the journal.
+        tally.cuts += db.accounting.checkpointed - installed
         soak_pair(out, "ACK", op, written.value)
-    } else if command == 2u8 {
+        return soak_hold(mut db, h, tasks, mut tally, op)
+    }
+    soak_release(mut db, h, mut tally)?
+    if command == 2u8 {
         soak_dump(db, h, out)?
     } else if command == 3u8 {
         soak_cycle(mut db, h)
         result.unwrap(stdout.write(out, "CYCLE\n"))
     } else if command == 4u8 {
-        soak_measure(mut db, d, out)?
+        soak_measure(mut db, d, tally, out)?
     } else if command == 5u8 {
-        soak_cut(mut db)?
+        soak_settle(mut db)?
         result.unwrap(stdout.write(out, "CUT\n"))
     } else {
         fail("unknown soak command")
@@ -374,6 +676,9 @@ pub fn soak_place(
     let create = option.unwrap(args.get(argv, 0)) == "create"
     let mut options = writer_opening(Directory, 805306368, default_settings())
     options.settings.create = Some(create)
+    options.settings.cache_bytes = Some(SOAK_CACHE_BYTES)
+    options.settings.writer_pin_bytes = Some(MIN_WRITER_PINS)
+    options.settings.checkpoint_bytes = Some(262144)
     let mut db = match open_authority(tasks, log_authority(d), c, r, options) {
         Ok(take opened) => take opened,
         Error(_) => fail("soak Store open failed"),
@@ -389,8 +694,12 @@ pub fn soak_place(
     result.unwrap(durable(mut db, schema_cut))
     if create {
         while let Some(_) = result.unwrap(index_build_step(mut db, 64)) forever {}
-        result.unwrap(soak_cut(mut db))
+        soak_stage("tier collections", soak_tiers(mut db, true))
+        soak_stage("fill cold table", soak_fill(mut db, h))
+        soak_stage("cut filled Store", soak_cut(mut db))
     }
+    soak_stage("check residency", soak_tiers(mut db, false))
+    let mut tally = SoakTally(cuts: 0, scans: 0, held: None)
     let mut ready = string.from("READY ")
     let id = identity(db)
     let mut raw: Bytes = list.with_capacity(16)
@@ -412,7 +721,7 @@ pub fn soak_place(
         } else {
             0u64
         }
-        match soak_command(mut db, h, d, input, out, command, op) {
+        match soak_command(mut db, h, d, input, out, command, op, tasks, mut tally) {
             Ok(()) => (),
             Error(problem) => {
                 if soak_enospc(problem) {
@@ -425,6 +734,7 @@ pub fn soak_place(
             },
         }
     }
+    soak_stage("release held snapshot", soak_release(mut db, h, mut tally))
     result.unwrap(close(take db))
     Ok(())
 }

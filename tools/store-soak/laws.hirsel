@@ -11,7 +11,7 @@ fn fixture(mode: String, hours: u64) -> Run {
             mut run.points,
             Point(
                 seconds: float.from_int(3600 * hour),
-                values: [10000.0, 20000.0, 32.0, 1.25, 4.0, 8192.0],
+                values: [10000.0, 20000.0, 32.0, 1.25, 4.0, 8192.0, 60.0],
             ),
         )
     }
@@ -98,7 +98,7 @@ fn seeded_slope_and_kernel_counters_are_independent() {
 }
 
 fn place(id: u64, fd: u64, pins: u64) -> String {
-    "{\"pid\":\(id),\"device\":\(id),\"cgroup\":\"group-\(id)\",\"store_id\":\"\(id)\",\"fds\":{\"pipe\":\(fd)},\"closed_fds\":[],\"start_tick\":42,\"cgroup_events\":{\"oom_kill\":0},\"pins\":\(pins),\"leases\":0,\"open_snapshots\":0,\"retired_packs\":0,\"debris\":0,\"m_files\":0,\"resident_bytes\":8192,\"vmas\":10,\"p99_ms\":4,\"private_pss_bytes\":32,\"private_rss_bytes\":64,\"space_amplification\":1}"
+    "{\"pid\":\(id),\"device\":\(id),\"cgroup\":\"group-\(id)\",\"store_id\":\"\(id)\",\"fds\":{\"pipe\":\(fd)},\"closed_fds\":[],\"start_tick\":42,\"cgroup_events\":{\"oom_kill\":0},\"pins\":\(pins),\"leases\":0,\"open_snapshots\":0,\"retired_packs\":0,\"direct_packs\":0,\"debris\":0,\"m_files\":0,\"resident_bytes\":8192,\"vmas\":10,\"p99_ms\":4,\"background_cuts\":1,\"cold_reruns\":1,\"snapshot_rereads\":1,\"private_pss_bytes\":32,\"private_rss_bytes\":64,\"space_amplification\":1,\"pack_files\":60}"
 }
 
 fn sample_row(a: String, b: String, at: u64) -> String {
@@ -123,7 +123,20 @@ const AT: String = "2026-01-01T00:00:00.000Z"
 const START: String =
     "{\"kind\":\"start\",\"place_b\":4,\"identity\":{},\"profile\":{\"mode\":\"dry\",\"required_events\":{\"sigkill\":1,\"enospc\":1}}}"
 
-const COMPLETE: String = "{\"kind\":\"complete\"}"
+const REOPENED: String =
+    "\"verified_exit\":0,\"debris_after_reclaim\":0,\"witness\":{\"last_op\":90,\"acked_loss\":0,\"recovered_unacknowledged\":false}"
+
+fn complete_row() -> String {
+    "{\"kind\":\"complete\",\"reopened\":{\"A\":{\"before_pid\":1,\"after_pid\":11,\(REOPENED),\"place\":\(place(11,1,0))},\"B\":{\"before_pid\":2,\"after_pid\":12,\(REOPENED),\"place\":\(place(12,1,0))}}}"
+}
+
+fn later_row() -> String {
+    let mut a = place(1, 1, 0)
+    for path in exercised() {
+        a = forge(a, "\"\(path)\":1", "\"\(path)\":2")
+    }
+    "{\"kind\":\"sample\",\"elapsed_s\":2,\"hour\":0,\"places\":{\"A\":\(a),\"B\":\(place(2,1,0))},\"events\":[]}"
+}
 
 fn receive(mut run: Run, raw: String) -> Result[(), String] {
     region r {
@@ -140,7 +153,7 @@ fn exact_checks_cover_both_places_and_crash_counts() {
     let mut run = empty_run()
     result.unwrap(receive(mut run, START))
     assert(
-        receive(mut run, COMPLETE)
+        receive(mut run, complete_row())
             == Error("N4 expected 1 sigkill and 1 enospc events, observed 0 and 0"),
     )
     assert(
@@ -155,7 +168,63 @@ fn exact_checks_cover_both_places_and_crash_counts() {
     assert(receive(mut run, sample_row(a, b, 0)) == Error("N4 sample times are out of order"))
     assert(receive(mut run, sample_row(place(3, 1, 0), b, 1)) == Error("N4 Place A restarted"))
     assert(receive(mut run, sample_row(a, place(2, 2, 0), 1)) == Error("N4 descriptors changed"))
-    result.unwrap(receive(mut run, COMPLETE))
+    result.unwrap(receive(mut run, later_row()))
+    result.unwrap(receive(mut run, complete_row()))
+}
+
+@test
+fn completion_requires_continued_work_and_clean_reopens() {
+    let more = later_row()
+    let done = complete_row()
+    let mut cases: List[(String, String, String)] = []
+    for path in exercised() {
+        list.push(
+            mut cases,
+            (
+                forge(more, "\"\(path)\":2", "\"\(path)\":1"),
+                clone(done), "N4 Place A stopped exercising \(path)",
+            ),
+        )
+    }
+    // From 32 and 64 bytes: 8 MiB of growth passes and one more byte does not.
+    for (first, key) in [(32u64, "private_pss_bytes"), (64u64, "private_rss_bytes")] {
+        let leaked = forge(more, "\"\(key)\":\(first)", "\"\(key)\":\(first+8388609)")
+        list.push(mut cases, (leaked, clone(done), "N4 Place A \(key) grew 8.000 MiB"))
+        let mut run = empty_run()
+        result.unwrap(receive(mut run, START))
+        result.unwrap(receive(mut run, sample_row(place(1, 1, 0), place(2, 1, 0), 0)))
+        let warm = forge(more, "\"\(key)\":\(first)", "\"\(key)\":\(first+8388608)")
+        result.unwrap(receive(mut run, warm))
+        result.unwrap(receive(mut run, done))
+    }
+    let unclean = "did not reopen from a clean close"
+    for (
+        old,
+        new,
+        reason,
+    ) in [
+        ("\"reopened\"", "\"skipped\"", "missing reopened"),
+        ("\"before_pid\":1,", "\"before_pid\":3,", "N4 reopen recovery does not replace Place A"),
+        ("\"after_pid\":12", "\"after_pid\":2", "N4 reopen recovery does not replace Place B"),
+        ("\"verified_exit\":0", "\"verified_exit\":1", "N4 reopen recovery is not clean"),
+        ("\"acked_loss\":0", "\"acked_loss\":1", "N4 reopen recovery is not clean"),
+        (
+            "\"recovered_unacknowledged\":false",
+            "\"recovered_unacknowledged\":true", "N4 Place A \(unclean)",
+        ),
+        ("\"pid\":12", "\"pid\":13", "N4 Place B \(unclean)"),
+        ("\"debris\":0", "\"debris\":1", "N4 Place A quiescent resources: debris"),
+    ] {
+        list.push(mut cases, (clone(more), forge(done, old, new), clone(reason)))
+    }
+    for (sampled, ended, reason) in cases {
+        let mut run = empty_run()
+        result.unwrap(receive(mut run, START))
+        result.unwrap(receive(mut run, sample_row(place(1, 1, 0), place(2, 1, 0), 0)))
+        result.unwrap(receive(mut run, sampled))
+        assert(receive(mut run, ended) == Error(clone(reason)))
+        assert(!run.complete)
+    }
 }
 
 @test
@@ -165,9 +234,10 @@ fn forged_place_rows_fail_their_own_gate() {
         ("\"p99_ms\":4", "\"p99_ms\":1000.5", "p99_ms outside absolute ceiling"),
         (
             "\"space_amplification\":1",
-            "\"space_amplification\":128.5",
+            "\"space_amplification\":4.5",
             "space_amplification outside absolute ceiling",
         ),
+        ("\"pack_files\":60", "\"pack_files\":513", "pack_files outside absolute ceiling"),
         ("\"oom_kill\":0", "\"oom_kill\":1", "closed descriptors or cgroup OOM"),
         (
             "\"closed_fds\":[]",
@@ -178,6 +248,7 @@ fn forged_place_rows_fail_their_own_gate() {
         ("\"pins\":0", "\"pins\":1", "quiescent resources: pins"),
         ("\"leases\":0", "\"leases\":1", "quiescent resources: leases"),
         ("\"retired_packs\":0", "\"retired_packs\":1", "quiescent resources: retired_packs"),
+        ("\"direct_packs\":0", "\"direct_packs\":1", "quiescent resources: direct_packs"),
         ("\"m_files\":0", "\"m_files\":1", "quiescent resources: m_files"),
         ("\"debris\":0", "\"debris\":1", "quiescent resources: debris"),
     ]
@@ -197,7 +268,7 @@ fn forged_place_rows_fail_their_own_gate() {
     let edge = forge(
         forge(clean, "\"p99_ms\":4", "\"p99_ms\":1000"),
         "\"space_amplification\":1",
-        "\"space_amplification\":128",
+        "\"space_amplification\":4",
     )
     let mut run = empty_run()
     result.unwrap(receive(mut run, START))
@@ -330,9 +401,10 @@ fn linked_receipts_require_completion_and_reject_substitution(root: Dir) waits {
     assert(audit(d, "check", false, mut run) == Error("N4 run has no completion receipt"))
     run = empty_run()
     assert(audit(d, "check", true, mut run) == Ok("N4 check: 1 healthy samples"))
-    let _ = result.unwrap(emit(d, AT, mut b, COMPLETE))
+    let _ = result.unwrap(emit(d, AT, mut b, later_row()))
+    let _ = result.unwrap(emit(d, AT, mut b, complete_row()))
     run = empty_run()
-    assert(audit(d, "check", false, mut run) == Ok("N4 check: 1 healthy samples"))
+    assert(audit(d, "check", false, mut run) == Ok("N4 check: 2 healthy samples"))
     assert(save(d, "envelope", "{}") == Ok(()))
     assert(save(d, "envelope", "changed") == Error("freeze requires a fresh envelope path"))
     assert(load(d, "envelope") == Ok("{}\n"))
@@ -341,6 +413,21 @@ fn linked_receipts_require_completion_and_reject_substitution(root: Dir) waits {
     run = empty_run()
     assert(audit(d, "chain", false, mut run) == Error("receipt chain failed at 00000002.json"))
     result.unwrap(std.dir.remove_all(root, name))
+}
+
+fn verify_row(dump: String) -> String {
+    "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\(std.json.quote(dump))}"
+}
+
+fn cold_lines(h: History) -> String {
+    let mut lines = string.new()
+    for group in 0u64 .. 8 {
+        if group > 0 {
+            string.push(mut lines, "\n")
+        }
+        string.push(mut lines, "COLD \(group) \(cold_digest(h,group))")
+    }
+    take lines
 }
 
 @test
@@ -356,18 +443,17 @@ fn history_rejects_bad_ack_and_distinguishes_both_recovery_outcomes(root: Dir) w
             == Error("durable acknowledgement has a different commit chain"),
     )
     assert(handle(d, d, AT, mut s, begin) == Error("previous operation is unresolved"))
-    let empty = "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\"META 0 0\"}"
+    let mut cold = history()
+    let empty = verify_row("META 0 0\n\(cold_lines(cold))")
     let lost = result.unwrap(handle(d, d, AT, mut s, empty))
     assert(string.contains(lost, "\"recovered_unacknowledged\":false"))
     assert(handle(d, d, AT, mut s, begin) == Ok("2"))
-    let recovered = result
-        .unwrap(handle(
-        d,
-        d,
-        AT,
-        mut s,
-        "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\"META 2 2\\nROW 2 7\\nBLOB 2 48651e4eedb76f55fbfb22cdfec66638450821f3d22d4d4d751fc6eff11e2ecd\\nEVENT 0 2\"}",
-    ))
+    cold.cold[74] = 2
+    cold.cold[586] = 2
+    let kept = verify_row(
+        "META 2 2\nROW 2 7\nINDEX 2 7\nBLOB 2 be3b5c833f35ab08b5ae690c81466d30db2d3802f84a3771729a480b3bf1c490\nEVENT 0 2\n\(cold_lines(cold))",
+    )
+    let recovered = result.unwrap(handle(d, d, AT, mut s, kept))
     assert(string.contains(recovered, "\"recovered_unacknowledged\":true"))
     if let Ok(_) = handle(d, d, AT, mut s, empty) {
         fail("lost a recovered write")
@@ -391,7 +477,7 @@ fn bounded_history_matches_the_commit_and_trim_vector() {
     assert(h.chain == 15610041479950262521)
     assert(
         std.sha256.hex(string.as_bytes(state(h)))
-            == "129788115b75277b7d9db9048896dd8fab8367a3fc422e78e3b1ed1fff4ffe0b",
+            == "8a4e67adf15f5b2af534030bdf0e12ec90fcda7e3867913d5a38bc7ea2277983",
     )
 }
 
@@ -432,11 +518,11 @@ fn receipt_transfer_preserves_scope_and_waits_for_a_verified_terminal_record(roo
 
 @test
 fn schedules_keep_coincident_faults_and_the_final_sample() {
-    let dry = result.unwrap(plan("dry", 17, 55))
-    assert(string.contains(dry, "\"timeline\":[0,17,34,51,55,68,85,102,119,120]"))
-    assert(string.contains(dry, "\"crash_s\":[55],\"pressure_s\":[55]"))
-    assert(result.is_err(plan("dry", 4, 35)))
-    assert(result.is_err(plan("dry", 5, 111)))
+    let dry = result.unwrap(plan("dry", 17, 30))
+    assert(string.contains(dry, "\"timeline\":[0,17,30,34,51,60]"))
+    assert(string.contains(dry, "\"crash_s\":[30],\"pressure_s\":[30]"))
+    assert(result.is_err(plan("dry", 4, 20)))
+    assert(result.is_err(plan("dry", 5, 56)))
     for mode in ["control", "measured"] {
         let days = if mode == "control" {
             1u64
@@ -469,7 +555,7 @@ fn post_reclaim_samples_match_live_files_and_nearest_rank_p99() {
     for i in 0u64 .. 100 {
         list.push(mut times, 100 - i)
     }
-    let raw = "{\"name\":\"B\",\"dump\":\"MEASURE 4 8192 0 0 2 3 2 3 8\\nPACK 7\\nRETIRED 8\",\"files\":[\"p-7\",\"p-8\",\"p-7.tmp\",\"MANIFEST.tmp\",\"j-2.end\",\"j-3\",\"j-8.end\",\"j-9\",\"m-5\",\"j-00\"],\"allocated_bytes\":32,\"latencies\":\(result.unwrap(as_json(times)))}"
+    let raw = "{\"name\":\"B\",\"dump\":\"MEASURE 4 8192 0 0 2 3 2 3 8 5 6 7\\nPACK 7\\nDIRECT 9\\nRETIRED 8\",\"files\":[\"p-7\",\"p-8\",\"p-9\",\"p-10\",\"p-7.tmp\",\"MANIFEST.tmp\",\"j-2.end\",\"j-3\",\"j-8.end\",\"j-9\",\"m-5\",\"j-00\"],\"allocated_bytes\":32,\"latencies\":\(result.unwrap(as_json(times)))}"
     region r {
         let input = result.unwrap(std.json.parse(r, raw))
         let answer = result.unwrap(measurement(input))
@@ -477,10 +563,15 @@ fn post_reclaim_samples_match_live_files_and_nearest_rank_p99() {
         assert(integer(actual, "leases") == Ok(5))
         assert(integer(actual, "retired_packs") == Ok(1))
         assert(integer(actual, "m_files") == Ok(1))
-        assert(integer(actual, "debris") == Ok(5))
+        assert(integer(actual, "pack_files") == Ok(2))
+        assert(integer(actual, "direct_packs") == Ok(1))
+        assert(integer(actual, "background_cuts") == Ok(5))
+        assert(integer(actual, "cold_reruns") == Ok(6))
+        assert(integer(actual, "snapshot_rereads") == Ok(7))
+        assert(integer(actual, "debris") == Ok(6))
         assert(string.contains(
             answer,
-            "\"debris_paths\":[\"MANIFEST.tmp\",\"j-2.end\",\"j-9\",\"p-7.tmp\",\"p-8\"]",
+            "\"debris_paths\":[\"MANIFEST.tmp\",\"j-2.end\",\"j-9\",\"p-10\",\"p-7.tmp\",\"p-8\"]",
         ))
         assert(float.eq(result.unwrap(number(actual, "space_amplification")), 8.0))
         assert(float.eq(result.unwrap(number(actual, "p99_ms")), 99.0))
@@ -504,13 +595,31 @@ fn place_dumps_refuse_duplicate_keys_and_invalid_rows(root: Dir) waits {
     s.a.sent = 1
     advance(mut s.a)
     let blob = "BLOB 1 \(s.a.blobs[1])"
-    let valid = "META 1 1\nROW 1 4\nEVENT 0 1\n\(blob)"
-    let control = "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\(std.json.quote(valid))}"
-    assert(result.is_ok(handle(root, root, AT, mut s, control)))
-    for line in ["ROW 1 4", "EVENT 0 1", clone(blob), "UNKNOWN 0 1", "ROW 0 -1"] {
+    let valid = "META 1 1\nROW 1 4\nINDEX 1 4\nEVENT 0 1\n\(blob)\n\(cold_lines(s.a))"
+    assert(result.is_ok(handle(root, root, AT, mut s, verify_row(valid))))
+    for (
+        old,
+        new,
+    ) in [
+        ("INDEX 1 4", "INDEX 1 5"),
+        ("INDEX 1 4\n", ""),
+        ("INDEX 1 4", "INDEX 1 4\nINDEX 2 4"),
+        ("COLD 7", "COLD 8"),
+        ("\nCOLD 3 ", "\nCOLD 3 0"),
+    ] {
+        assert(result.is_err(handle(root, root, AT, mut s, verify_row(forge(valid, old, new)))))
+    }
+    for line in [
+        "ROW 1 4",
+        "INDEX 1 4",
+        "COLD 0 0",
+        "EVENT 0 1",
+        clone(blob),
+        "UNKNOWN 0 1",
+        "ROW 0 -1",
+    ] {
         let dump = "\(valid)\n\(line)"
-        let raw = "{\"kind\":\"verify\",\"name\":\"A\",\"dump\":\(std.json.quote(dump))}"
-        assert(result.is_err(handle(root, root, AT, mut s, raw)))
+        assert(result.is_err(handle(root, root, AT, mut s, verify_row(dump))))
     }
 }
 

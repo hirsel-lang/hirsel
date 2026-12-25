@@ -16,7 +16,7 @@ mkdir -p "$BIN" "$RUN_PARENT"
 
 The last command creates a fresh `positive/` directory and must exit 1 with the private-memory slope diagnostic. It exits 2 when the control cannot run or the evaluator accepts the leak. Verify the six samples and rejection with the monitor. The supervisor repeats this check before starting a run.
 
-Use Bash to stage the checkout's Store and the Place in a fresh workspace. Set `BUNDLE` to an installed Hirsel distribution containing the launcher and Store helpers.
+Use Bash to stage the checkout's Store and the Place in a fresh workspace. Set `BUNDLE` to a kit with the launcher and the Store tool. `tools/compiler-cycle kit "$BUNDLE" store_tool` builds one from the checkout.
 
 ```sh
 (cd "$RUN_PARENT" && "$BIN/soak" proof positive)
@@ -38,7 +38,7 @@ mkdir -p "$PRESSURE"
 sudo mount -t tmpfs -o size=128m,mode=0700,uid="$(id -u)",gid="$(id -g)",nosuid,nodev,noexec soak-pressure "$PRESSURE"
 "$HIRSEL" build tools/store-soak --frozen --no-debug-bundle \
   --entry local/store_soak@1/main/policy --dir target --grant Stderr -o target/soak-policy
-target/soak-policy "$RUN_PARENT" "$PRESSURE" "$BUNDLE"
+target/soak-policy "$RUN_PARENT" "$PRESSURE" "$BUNDLE"  # append /usr/bin/gnu where uutils owns /usr/bin/stat
 grant=$(cat target/soak.grant)
 "$HIRSEL" build tools/store-soak --frozen --no-debug-bundle \
   --entry local/store_soak@1/main/supervise --dir "$RUN_PARENT" --dir "$PRESSURE" \
@@ -51,7 +51,7 @@ systemd-run --user --unit=hirsel-store-soak-dry --wait --pipe --collect \
 (cd "$RUN_PARENT" && "$BIN/soak" check dry/receipts)
 ```
 
-The dry run takes about two minutes after warm-up. It runs a crash with one unacknowledged operation in flight and natural ENOSPC during a checkpoint. The final arguments are the fresh run directory name, driver revision and mode. Append two integers after `dry` to set the sample interval and crash offset in seconds. Preserve each fault copy and both external acknowledgement ledgers under the run's `evidence/` directory. Use a fresh mount or empty Place B directory for the next run.
+The dry run takes about a minute after warm-up. It kills Place B with one unacknowledged operation in flight and fills its volume until a checkpoint gets ENOSPC. The final arguments are the fresh run directory name, driver revision and mode. Append two integers after `dry` to set the sample interval and crash offset in seconds. Preserve each fault copy and both external acknowledgement ledgers under the run's `evidence/` directory. Use a fresh mount or empty Place B directory for the next run.
 
 Use `control` with a new run directory and remove `--wait --pipe` to run 24 hours independently of SSH. The detached unit emits its logs through `journalctl --user -u UNIT`.
 
@@ -78,6 +78,9 @@ The client pulls every 30 seconds, checks the receipt chain after each successfu
 
 After 24 hours, run `"$BIN/soak" freeze control/receipts envelopes.json` from the run parent. Use `measured envelopes.json` to start a 72-hour run with the same executable, host and workload. Compare complete measured receipts with `"$BIN/soak" evaluate measured/receipts envelopes.json` from the run parent. Each full day includes two-hourly Place B crashes, isolated pressure at hour 12 and a sample every hour.
 
-The corresponding Store contents are checked against a separately maintained model, including the commit chain, bounded logical rows, SHA-256 of observed blob bytes, and trimmed events. At each quiescent point the sampler uses Linux anonymous PSS and private clean, dirty and huge-page RSS from `smaps_rollup`. It records the full PSS and RSS alongside them. Allocated Store bytes exclude preserved copies. The limit on Store resident charge is 768 MiB. The declared absolute runtime ceilings are 2 GiB private PSS and RSS, 4,096 VMAs, 128× allocated-to-logical Store bytes and 1,000 ms rolling p99. Frozen noisy limits come from hours 3 through 24. The memory slope ceiling is 1 MiB/h. Exact checks run at each post-drain sample.
+Each operation writes a row with a declared secondary index, replaces a multi-chunk blob, rewrites two rows of an 8 MiB cold table and trims a Memory-resident event log. The rows, index, cold table and blobs are Tiered, and the cold table does not fit the page cache beside the writer's pins, so old rows are read back from packs. Each operation also runs a few `tend` quanta. Every sixteenth operation takes a snapshot, which a task reads again eight operations later while commits continue.
 
-Both Stores use the Directory backend with a Memory-resident log. Place A also exercises the Store branch follower on a temporary fork each cycle; Place B takes the crash and pressure checks of Directory recovery. The Bucket host-stream janitor needs a separate workload with an attached Bucket authority and stream slot.
+The Store contents are checked against a separately maintained model: the commit chain, the rows, the index entries, a digest of each cold group, the SHA-256 of each blob and the trimmed events. Every run ends by closing both Places, running `hirsel store verify` on a copy of each Store, reopening them and measuring again. The run passes only if both reopen with no recovered work and Place A kept installing background cuts, reading cold pages and rereading snapshots after its first sample.
+At each quiescent point the sampler uses Linux anonymous PSS and private clean, dirty and huge-page RSS from `smaps_rollup`. It records the full PSS and RSS alongside them. Allocated Store bytes exclude preserved copies. The limit on Store resident charge is 768 MiB. The declared absolute runtime ceilings are 2 GiB private PSS and RSS, 4,096 VMAs, 4× allocated-to-logical Store bytes, 512 pack files and 1,000 ms rolling p99. Frozen noisy limits come from hours 3 through 24. The memory slope ceiling is 1 MiB/h. Exact checks run at each post-drain sample.
+
+Both Stores use the Directory backend. Place A also exercises the Store branch follower on a temporary fork each cycle; Place B takes the crash and pressure checks of Directory recovery. The Bucket host-stream janitor needs a separate workload with an attached Bucket authority and stream slot.
