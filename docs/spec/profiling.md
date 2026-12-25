@@ -252,11 +252,12 @@ the profiler tries smaller rings down to 64 pages before sampling, keeping
 the same stacks, frequency and event selection. Rolling captures use their
 own recorder budget.
 
-An event samples far above its rate for the first millisecond on each CPU, so a small ring
-must be emptied at once. On Linux the profiler empties the rings of a launch every millisecond into
-memory of its own, twice the size of a ring, and holds the last millisecond there until every CPU has
-published. It also asks for a 0.1 ms time slice, which needs no privilege. Since Linux 6.12 that
-lets it run soon after it wakes even on a CPU that the program keeps busy.
+A burst can fill a small ring during the first millisecond on a CPU. Linux
+wakes the profiler when any ring reaches its quarter-full watermark. The
+profiler uses a 10 ms poll timeout while sampling. It drains
+the rings into staging memory twice the size of each ring and holds the last
+millisecond until every CPU has published. It requests a 0.1 ms time slice
+so Linux 6.12 and later can schedule it promptly on busy CPUs.
 
 When present, the `perf_buffers` JSON value in `run_meta` appears as an
 object in summary quality. It reports the data bytes per ring, peak
@@ -698,15 +699,25 @@ default. Set it with `--set host.prof.mem_rate=BYTES`. An allocation of `n`
 bytes is included with probability `1 - (1 - 1/rate)^n`, and `run_meta`
 records the rate as `host.prof.mem_rate`. The estimate weights its count and
 bytes by the inverse of that probability, and its freed count and lifetimes
-likewise. `--mem=exact` records every observed
-backing lifetime and tracks the peak membership in bounded runtime storage.
-The offline importer unwinds the captured registers and stack bytes with
-the same CFI evaluator as CPU profiles, then aggregates by callsite.
+likewise. `--mem=exact` records every backing lifetime at rate one.
 
-Both modes record every allocation and free on Linux, so `--mem` is slow for a program that
-allocates a lot, and `--mem=sampled` is no faster. An allocation and its free take about 3 µs more.
-A program that did nothing else, 400,000 of them, ran 80 to 160 times slower: 8 to 14 ms without
-`--mem` and 1.1 to 1.5 s with it. Take CPU and time figures from a capture without `--mem`.
+On Linux the launcher gives the target a shared heap file and the requested
+rate. The first two 64-bit words hold the seed and the published byte offset.
+Each 40-byte record holds a timestamp, address, size, class and value. For
+rates above one, the first record is class 272 with address 1, size equal to
+the rate and value 0. The target draws a geometric byte interval before
+walking callers. It records only selected allocations, their callers,
+matching frees and release frames. The importer weights each selected
+allocation once. Without class 272 the importer samples a complete stream.
+Rate one keeps every allocation in either mode.
+
+The target publishes a complete allocation and its callers together after
+writing them to shared memory. A live cut records the published offset and
+reads only that prefix, even as the file grows. A signal can interrupt an
+unpublished record. Earlier publications survive termination without a
+final flush. Where the target cannot map the stream it writes to the
+descriptor directly. Measure CPU and elapsed time separately when allocation
+instrumentation would affect the workload.
 
 Memory uses metric version 2. `charged_bytes` counts MEM-19 reservations
 from the root, including bounds, tasks, grants and startup. `retained_bytes`
@@ -727,20 +738,22 @@ saw open, however little of its limit it used, and marks each one that refused
 an admission. Reports list refused scopes first, then those that came closest
 to their limit, up to `--limit`. A still-open scope has a null exit timestamp.
 
-Exact capture records the callers of each allocation. The program writes every
-record before it goes on, so none waits in a buffer that could fill. Records
-missing from the runtime's totals are reported in `mem_records_lost`.
-Dropping allocation or free events marks callsite aggregation inexact.
-The final runtime peak counters are independent of those transport losses.
+On Linux x86-64, `prof run --mem` selects a diagnostic runtime. Its final
+class 266 and 267 records give process-wide allocation, free and release
+worklist totals, including activity omitted by sampling. Intentional
+omissions do not count as `mem_records_lost`. The importer checks exact
+release traces against those totals only when every lifetime was recorded.
+For a target-sampled stream it uses the process totals when available.
 
-On Linux x86-64, `prof run --mem` selects a separately linked diagnostic
-runtime. Ordinary and CPU-only builds omit its hooks and storage. The
-importer replays every aligned payload allocation and free in both modes, so
-`prof peak-mem` gives the exact live bytes of each source position at the peak
-and at the end. The rate applies only to the allocation rows, which count all
-traffic. `--mem=exact` counts every allocation there too, at rate one, and
-refuses another rate. Its `callsites_exact` is true when no record was lost and
-the capture is not a snapshot of a running program.
+At rate one, `prof peak-mem` gives the live bytes of each source position
+at the peak and at the end. Exact mode refuses any other rate and sets
+`callsites_exact` when no record was lost and the capture covers the
+whole run. With class 272, `mem_target_sampled`, `live_bytes_estimated`
+and `peak_live_bytes_estimated` are 1. Live and peak bytes sum the
+inverse-probability estimates of retained allocations. The estimated peak
+can occur at a different time from the actual peak. Counts in the sampled
+lifetime stream describe observed blocks. `mem_process_allocations` and
+`mem_process_frees` give the totals when the footer is present.
 
 A position is the innermost frame that has a file and line. Storage that a
 list, map or text operation allocates counts at the line that called it. An
@@ -765,8 +778,7 @@ without a runtime admission have no individual observation.
 `release_worklist_pushes` includes the root of each drain. A suspension
 pushes a child. Each live frame requests 48 bytes. Native drops that
 resume through dead child slots or private rows use no heap frames.
-Graph depth therefore does not predict the peak. The importer checks
-the frame trace against allocation lifetimes and the producer's totals.
+Graph depth therefore does not predict the peak.
 A snapshot taken during a drain can have live frames. A finished drain
 has none. `mem_complete` indicates receipt of the final totals,
 `mem_records_lost` counts missing lifetime records and `mem_state_lost`

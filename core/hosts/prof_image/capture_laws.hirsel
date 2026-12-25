@@ -873,9 +873,16 @@ fn staged_files(t: Syn, shape: Shape, take heap: Bytes) -> List[(String, Bytes)]
         perf_stream(t, shape)
     }
     let ran = t.end - SYN_START
+    let mut heap = take heap
+    if !list.is_empty(heap) {
+        let mut mapped = clone(list.slice(heap, 0, 8))
+        list.put_word_le(mut mapped, list.len(heap) + 8)
+        list.append(mut mapped, list.slice(heap, 8, list.len(heap)))
+        heap = take mapped
+    }
     let mut facts: Bytes = []
-    put_all(mut facts, 8, [0x100000005u64, SYN_PID, SYN_START, t.end, 2049, 11, 5, 0, 0])
-    put_all(mut facts, 8, [1u64 << 32, list.len(perf), list.len(heap), 0])
+    put_all(mut facts, 8, [0x100000006u64, SYN_PID, SYN_START, t.end, 2049, 11, 5, 0, 0])
+    put_all(mut facts, 8, [1u64 << 32, list.len(perf), list.len(heap), 0, 1])
     put_all(mut facts, 8, [1u64, 262144, 4096, 0, 0, 0, 997])
     // A rolling program is sampled by the clock alone.
     let counted = if rolls(shape.form) {
@@ -948,35 +955,39 @@ fn read_back(
     form: String,
     events: List[String],
 ) -> Result[hprof_format.Hprof, String] waits {
-    let mut request = result.unwrap(supervisor.parse(["run", "main"]))
+    let Capture(c) = result.unwrap(supervisor.parse(["run", "main"])) else {
+        fail("expected capture")
+    }
+    let mut request = take c
+    let mut cpu = supervisor.cpu_settings(request)
     for (name, _) in files {
         if name == "heap" {
-            request.mem_rate = 1
+            request.memory = MemSampled(1)
         }
     }
     write_all(d, take files)
     // A window kept until the program's exit, or cut while it runs.
     if form == "exit" || form == "cut" {
-        request.recorder = 2097152
-        request.event = "cpu-clock"
-        request.cpu_budget = 1048576
+        request.target = Rolling(recorder: 2097152, cpu_budget: 1048576)
+        cpu.event = "cpu-clock"
+        request.cpu = CpuEnabled(take cpu)
         let ordinal = if form == "cut" {
             1u64
         } else {
             0
         }
-        return hprof_format.decode(prof_rolling.native_capture(d, request, ordinal)?)
+        return prof_rolling.native_capture(d, request, ordinal, None)
     }
     if form == "rolling" {
         return hprof_format.decode(prof_rolling.build_rolling_hprof(d, "bundle", "obs")?)
     }
-    let raw = if form == "staged" {
-        request.event = clone("")
-        string.join(mut request.event, events, ",")
-        prof_rolling.native_capture(d, request, 0)?
-    } else {
-        prof_rolling.build_capture_output(d, "bundle")?
+    if form == "staged" {
+        cpu.event = ""
+        string.join(mut cpu.event, events, ",")
+        request.cpu = CpuEnabled(take cpu)
+        return prof_rolling.native_capture(d, request, 0, Some(d))
     }
+    let raw = prof_rolling.build_capture_output(d, "bundle")?
     let mut c = std.cursor.new(raw)
     result.unwrap(std.cursor.expect_magic(mut c, b"HCAPOUT1"))
     hprof_format.decode(result.unwrap(std.cursor.take_frame(mut c, U64Le, int.U64_MAX)))
@@ -1729,7 +1740,7 @@ fn dropped_samples_are_counted_once_in_every_form(tasks: Tasks) waits {
         let mut files = syn_files(t, shape)
         // The launcher's count of losses the kernel left no record of.
         let more = if files[4].0 == "facts" {
-            put_at(mut files[4].1, 160, 8, 5)
+            put_at(mut files[4].1, 168, 8, 5)
             5u64
         } else {
             0
@@ -1744,9 +1755,13 @@ fn window_files(d: Dir) waits {
     let t = full_syn(1)
     let samples = drained(t, false)
     let at = samples[1].ts
-    let mut files = staged_files(t, shape_of("staged"), [])
+    let mut heap: Bytes = []
+    put_all(mut heap, 8, [5u64, SYN_START, 10, 16, 1, SYN_TEXT + 1])
+    let mut files = staged_files(t, shape_of("staged"), take heap)
+    // The target has already appended an invalid record beyond the pinned prefix.
+    put_all(mut files[7].1, 8, [SYN_START, 77, 0, 256, 0])
     put_at(mut files[4].1, 72, 8, 0)
-    put_at(mut files[4].1, 160, 8, 37)
+    put_at(mut files[4].1, 168, 8, 37)
     let mut cuts: Bytes = []
     put_all(mut cuts, 8, [at - 1, 1, at, 4])
     list.push(mut files, ("cuts", take cuts))
@@ -1756,6 +1771,7 @@ fn window_files(d: Dir) waits {
         .parse([
         "exec",
         "main",
+        "--mem=exact",
         "--out",
         "a",
         "--pmu",
@@ -1767,10 +1783,12 @@ fn window_files(d: Dir) waits {
         "--set",
         "prof.scenario=warm",
     ]))
+    let Capture(c) = request else {
+        fail("expected capture")
+    }
     for ordinal in [1u64, 2u64] {
-        let p = result
-            .unwrap(hprof_format
-            .decode(result.unwrap(prof_rolling.native_capture(d, request, ordinal))))
+        let p = result.unwrap(prof_rolling.native_capture(d, c, ordinal, None))
+        assert(hprof_format.meta_u64(p, "live_bytes") == Ok(Some(16)))
         let expected = if ordinal == 1 {
             samples[0].period
         } else {
@@ -1807,14 +1825,14 @@ fn a_retained_suffix_cannot_rank_the_whole_run(tasks: Tasks) waits {
     assert(
         !list.is_empty(result.unwrap(prof_query.query_top(full, None, false, false, "*", 10)).rows),
     )
-    let total = le_at(good[4].1, 176, 8)
+    let total = le_at(good[4].1, 184, 8)
     t.samples = drained(t, false)
     let evicted = std.list.remove(mut t.samples, 0)
     let mut files = staged_files(t, shape_of("exit"), [])
     put_at(mut files[3].1, 0, 8, 1)
     put_at(mut files[3].1, 8, 8, evicted.ts)
-    put_at(mut files[4].1, 176, 8, total)
-    put_at(mut files[4].1, 200, 8, total)
+    put_at(mut files[4].1, 184, 8, total)
+    put_at(mut files[4].1, 208, 8, total)
     let p = result.unwrap(imported(tasks, take files, "exit", t.events))
     assert(list.len(p.cpu_samples) > 20)
     assert(
@@ -1835,10 +1853,10 @@ fn a_retained_suffix_cannot_rank_the_whole_run(tasks: Tasks) waits {
 fn capture_reports_loss_read_throttle_and_unavailable_pmus(tasks: Tasks) waits {
     let t = full_syn(1)
     let mut files = staged_files(t, shape_of("staged"), [])
-    put_at(mut files[4].1, 144, 8, 95)
-    put_at(mut files[4].1, 184, 8, 2)
-    put_at(mut files[4].1, 248, 8, 1)
-    put_at(mut files[4].1, 256, 8, 65)
+    put_at(mut files[4].1, 152, 8, 95)
+    put_at(mut files[4].1, 192, 8, 2)
+    put_at(mut files[4].1, 256, 8, 1)
+    put_at(mut files[4].1, 264, 8, 65)
     let p = result.unwrap(imported(tasks, clone(files), "staged", ["cycles", "instructions"]))
     assert(hprof_format.meta_get(p, "cpu_loss_read.cpu-clock") == Some("unavailable"))
     assert(hprof_format.meta_u64(p, "cpu_throttled_ns.cpu-clock") == Ok(Some(65)))
@@ -1850,10 +1868,11 @@ fn capture_reports_loss_read_throttle_and_unavailable_pmus(tasks: Tasks) waits {
         ))
         assert(hprof_format.meta_u64(p, "cpu_period_counted.\(event)") == Ok(None))
     }
-    list.truncate(mut files[4].1, 120)
+    list.truncate(mut files[4].1, 128)
     put_at(mut files[4].1, 80, 8, 0)
     put_at(mut files[4].1, 104, 8, 2)
-    put_at(mut files[4].1, 112, 8, 13)
+    put_at(mut files[4].1, 112, 8, 2)
+    put_at(mut files[4].1, 120, 8, 13)
     files[3].1 = []
     let off = result.unwrap(imported(tasks, take files, "staged", ["cycles"]))
     assert(hprof_format.meta_get(off, "cpu_status") == Some("unavailable"))

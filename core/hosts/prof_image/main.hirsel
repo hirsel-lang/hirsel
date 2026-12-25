@@ -116,6 +116,10 @@ fn symbolize_trace_with_dir(
 }
 
 fn run_symbolize(d: Dir, argv: List[String]) -> Result[String, String] waits {
+    symbolize_files(d, d, argv)
+}
+
+fn symbolize_files(d: Dir, binary: Dir, argv: List[String]) -> Result[String, String] waits {
     if list.len(argv) < 3 {
         return Error("usage: prof-image symbolize <panic-log> <executable> [--debug <sidecar>]")
     }
@@ -133,7 +137,7 @@ fn run_symbolize(d: Dir, argv: List[String]) -> Result[String, String] waits {
         Error(_) => return Error("panic log exceeds \(panic_trace.MAX_PANIC_LOG_BYTES) bytes"),
     }
     let trace = panic_trace.validate_panic_log_bytes(take raw)?
-    symbolize_trace_with_dir(d, exec_path, trace, dbg_path)
+    symbolize_trace_with_dir(binary, exec_path, trace, dbg_path)
 }
 
 fn read_bounded_stdin(input: Stdin) -> Result[String, String] waits {
@@ -724,11 +728,12 @@ fn parse_pct_x100(raw: String) -> Option[u64] noalloc {
 }
 
 pub fn run_query(d: Dir, words: List[String]) -> Result[String, String] waits {
-    run_query_at(d, words, None, None)
+    run_query_at(d, d, words, None, None)
 }
 
 fn run_query_at(
     d: Dir,
+    other: Dir,
     words: List[String],
     archive: Option[String],
     second: Option[String],
@@ -872,7 +877,7 @@ fn run_query_at(
         if !code {
             return Error("--debug requires --code")
         }
-        prof_query.resolve_code(mut p, read_file_bytes(d, path)?)?
+        prof_query.resolve_code(mut p, read_file_bytes(other, path)?)?
     }
     let saved = option.unwrap_or(clone(archive), clone(words[2]))
     if sub == "causes" || sub == "summary" {
@@ -885,7 +890,7 @@ fn run_query_at(
         let Some(head_path) = target_arg else {
             return Error("diff requires head.hprof")
         }
-        let head = hprof_format.decode(read_file_bytes(d, head_path)?)?
+        let head = hprof_format.decode(read_file_bytes(other, head_path)?)?
         prof_rolling.validate_hprof(head)?
         return prof_query.comparison(
             p,
@@ -1138,6 +1143,16 @@ fn write_error(err: Stderr, msg: String) -> Result[(), Exit] waits {
 
 pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
     let mut words = collect_args(argv)
+    let (d, other) = if list.len(words) >= 4 && words[0] == "roots" {
+        let first = reader_dir(d, words[1]) ?=> |_| Exit(status: 74)
+        let second = reader_dir(d, words[2]) ?=> |_| Exit(status: 74)
+        for _ in 0u64 .. 3u64 {
+            let _ = list.remove(mut words, 0)
+        }
+        (first, Some(second))
+    } else {
+        (d, None)
+    }
     let mut cwd = ""
     if list.len(words) > 1 && string.starts_with(words[1], "cwd=/") {
         cwd = string.from(option.unwrap(string.strip_prefix(words[1], "cwd=")))
@@ -1170,25 +1185,6 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
             Error(msg) => write_error(err, msg),
         }
     }
-    if list.len(words) > 1 && words[0] == "sources" {
-        let mut raw: Bytes = []
-        let mut buf: Bytes = list.with_capacity(65536)
-        loop {
-            list.clear(mut buf)
-            if (stdin.read(input, mut buf, Never) ?=> |_| Exit(status: 74)) == 0 {
-                break
-            }
-            list.append(mut raw, buf)
-        }
-        return match join_sources(d, raw, list.slice(words, 1, list.len(words))) {
-            Ok((data, report)) => {
-                stderr.write(err, report) ?=> |_| Exit(status: 74)
-                stdout.write_bytes(out, data) ?=> |_| Exit(status: 74)
-                Ok(())
-            },
-            Error(msg) => write_error(err, msg),
-        }
-    }
     if list.len(words) == 1 && words[0] == "flight" {
         return match supervisor.flight_worker(input, out) {
             Ok(()) => Ok(()),
@@ -1204,44 +1200,36 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
             Error(msg) => write_error(err, msg),
         }
     }
-    if list.len(words) > 1
-        && (words[0] == "offline" || words[0] == "finish")
-        && words[1] == "memory" {
-        return match memory_report(d, words) {
-            Ok(points) => {
-                stdout.write(out, points.lines) ?=> |_| Exit(status: 74)
-                match points.broken {
-                    Some(why) => write_error(err, why),
-                    None => Ok(()),
+    if !list.is_empty(words) {
+        if let Some(rpc) = reader_rpc(words[0]) {
+            if list.len(words) > 1 && (rpc == Offline || rpc == Archive) && words[1] == "memory" {
+                return match memory_report(d, words, rpc == Archive) {
+                    Ok(points) => {
+                        stdout.write(out, points.lines) ?=> |_| Exit(status: 74)
+                        match points.broken {
+                            Some(why) => write_error(err, why),
+                            None => Ok(()),
+                        }
+                    },
+                    Error(msg) => write_error(err, msg),
                 }
-            },
-            Error(msg) => write_error(err, msg),
-        }
-    }
-    if list.len(words) > 0
-        && (
-            words[0] == "plan"
-                || words[0] == "offline"
-                || words[0] == "mach-plan"
-                || string.starts_with(words[0], "heap=")
-                || string.starts_with(words[0], "saved=")
-                || words[0] == "finish"
-                || words[0] == "counts"
-                || words[0] == "observer"
-                || string.starts_with(words[0], "cut=")
-        ) {
-        return match native_command(d, words, err, cwd) {
-            Ok(raw) => {
-                stdout.write_bytes(out, raw) ?=> |_| Exit(status: 74)
-                Ok(())
-            },
-            // The launcher asks for the refusal document next.
-            Error(
-                _,
-            ) if words[0] == "plan"
-                && supervisor
-                    .structured(list.slice(words, 1, list.len(words))) => Error(Exit(status: 2)),
-            Error(msg) => write_error(err, msg),
+            }
+            return match native_command(d, other, rpc, words, err, cwd) {
+                Ok(raw) => {
+                    stdout.write_bytes(out, raw) ?=> |_| Exit(status: 74)
+                    Ok(())
+                },
+                Error(
+                    _,
+                ) if rpc == Plan
+                    && supervisor
+                        .structured(list.slice(
+                        words,
+                        1,
+                        list.len(words),
+                    )) => Error(Exit(status: 2)),
+                Error(msg) => write_error(err, msg),
+            }
         }
     }
     if list.len(words) > 0 && (words[0] == "export-pprof" || words[0] == "export-folded") {
@@ -1332,12 +1320,8 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
 }
 
 // The launcher starts plan and result readers in /proc/sys/kernel.
-fn capture_plan(d: Dir, words: List[String]) -> Result[Bytes, String] waits {
-    let mut r = supervisor.parse(words)?
-    if let Ok(ceiling) = read_file_string(d, supervisor.RATE_CEILING) {
-        r.hz = supervisor.admit_rate(r, ceiling)?
-    }
-    supervisor.plan(r)
+fn capture_plan(d: Dir, command: supervisor.Command) -> Result[Bytes, String] waits {
+    supervisor.plan_at(command, result.ok(read_file_string(d, supervisor.RATE_CEILING)))
 }
 
 fn run_result(
@@ -1355,13 +1339,18 @@ fn run_result(
         }
         list.append(mut build, buf)
     }
-    let refused = match capture_plan(d, list.slice(words, 1, list.len(words))) {
-        Ok(_) => None,
-        Error(msg) => Some(take msg),
-    }
-    let path = match supervisor.parse(list.slice(words, 1, list.len(words))) {
-        Ok(r) => Some(saved_path(cwd, r.output)?),
-        Error(_) => None,
+    let (path, refused) = match supervisor.parse(list.slice(words, 1, list.len(words))) {
+        Ok(command) => {
+            let Capture(r) = view command else {
+                return Error("expected capture")
+            }
+            let refused = match capture_plan(d, command) {
+                Ok(_) => None,
+                Error(msg) => Some(take msg),
+            }
+            (Some(saved_path(cwd, r.output)?), take refused)
+        },
+        Error(msg) => (None, Some(take msg)),
     }
     supervisor.saved_reply(
         path,
@@ -1374,43 +1363,77 @@ fn run_result(
 // The macOS launcher's checks before and after the program runs. `words` holds
 // the check, the program's path under `d`, and the command.
 pub fn mach_command(d: Dir, words: List[String]) -> Result[Bytes, String] waits {
+    if list.is_empty(words) {
+        return Error("missing mach command")
+    }
+    let Some(rpc) = reader_rpc(words[0]) else {
+        return Error("invalid mach command")
+    }
+    mach_reader(d, words, rpc)
+}
+
+fn mach_reader(d: Dir, words: List[String], rpc: ReaderRpc) -> Result[Bytes, String] waits {
     if list.len(words) < 2 {
         return Error("missing executable path")
     }
-    let r = supervisor.parse(list.slice(words, 2, list.len(words)))?
+    let command = supervisor.parse(list.slice(words, 2, list.len(words)))?
+    let Capture(r) = view command else {
+        return Error("expected allocation capture")
+    }
+    let cpu = supervisor.cpu_settings(r)
     if r.tasks {
         return Error(linux_only("`--tasks`"))
     }
-    if r.op != "exec"
-        || r.mem_rate == 0
-        || !string.is_empty(r.runner)
-        || r.duration != 0
-        || !list.is_empty(r.second)
-        || r.hz != 997 && !r.no_cpu
-        || r.kernel
-        || r.stack != 8192
-        || r.event != "cycles" {
+    let Exec = r.target else {
         return Error("Darwin exec requires --mem and supports allocation sampling only")
     }
-    let _ = supervisor.plan(r)?
-    if let Some(path) = string.strip_prefix(words[0], "heap=") {
+    if r.memory == MemDisabled
+        || !string.is_empty(r.runner)
+        || r.duration != 0
+        || !list.is_empty(r.source_root)
+        || cpu.hz != 997 && cpu.hz != 0
+        || cpu.kernel
+        || cpu.stack != 8192
+        || cpu.event != "cycles" {
+        return Error("Darwin exec requires --mem and supports allocation sampling only")
+    }
+    let _ = supervisor.plan(command)?
+    if let Heap(path) = rpc {
         return prof_rolling.mach_memory(d, r, words[1], clone(path))
     }
     prof_rolling.check_mach_image(d, words[1])?
     Ok([])
 }
 
-fn memory_report(d: Dir, words: List[String]) -> Result[memory_points.Points, String] waits {
-    let r = supervisor.parse(list.slice(words, 1, list.len(words)))?
+fn reader_dir(d: Dir, path: String) -> Result[Dir, String] waits {
+    if string.is_empty(path) {
+        return Ok(d)
+    }
+    Ok(std.dir.narrow(d, path) ?=> |_| "cannot open profiler input directory")
+}
+
+fn operand(raw: Bytes, leaf: bool) -> Result[String, String] {
+    let path = string.from_utf8(clone(raw)) ?=> |_| "invalid input path"
+    if leaf {
+        if let Some((_, name)) = string.rsplit_once(path, "/") {
+            return Ok(clone(name))
+        }
+    }
+    Ok(take path)
+}
+
+fn memory_report(
+    d: Dir,
+    words: List[String],
+    leaf: bool,
+) -> Result[memory_points.Points, String] waits {
+    let Query(r) = supervisor.parse(list.slice(words, 1, list.len(words)))? else {
+        return Error("expected memory query")
+    }
     if !list.is_empty(r.args) {
         return Error("unexpected memory argument")
     }
-    let path = if words[0] == "offline" {
-        string.from_utf8(clone(r.input)) ?=> |_| "invalid input path"
-    } else {
-        "main.exe"
-    }
-    memory_points.read(read_file_bytes(d, path)?)
+    memory_points.read(read_file_bytes(d, operand(r.input, leaf)?)?)
 }
 
 pub fn export_file(d: Dir, path: String, args: List[String]) -> Result[Bytes, String] waits {
@@ -1447,177 +1470,200 @@ pub fn export_file(d: Dir, path: String, args: List[String]) -> Result[Bytes, St
     prof_export.folded_metric(p, true)
 }
 
-// The profile with its source lines, and what the command says about it.
-fn join_sources(
-    d: Dir,
-    raw: Bytes,
-    command: List[String],
-) -> Result[(Bytes, String), String] waits {
-    let r = supervisor.parse(command)?
-    let data = prof_rolling.discover_sources(d, raw)?
-    if !supervisor.reports_quality(r) {
-        return Ok((take data, ""))
-    }
-    let p = hprof_format.decode(data)?
-    let mut report = capture_report(p)?
-    let missing = option.unwrap_or(hprof_format.meta_u64(p, "source_sites_missing")?, 0)
-    if missing > 0 {
-        string.push(mut report, "hirsel: \(missing) sampled source lines have no matching source\n")
-    }
-    Ok((take data, take report))
-}
-
 // What captures on Linux only, and what to do instead on macOS.
 fn linux_only(what: String) -> String {
     "\(what) isn't available on macOS yet: make the profile on Linux, and read it here with any other `hirsel prof` command. To see what a program allocates on this Mac, build it and run the profiler in the folder that holds `hirsel` by its path: `FOLDER/toolchain/libexec/hirsel/prof exec PROGRAM --mem --out FILE.hprof`"
 }
 
+type ReaderRpc: key =
+    Plan
+    | Offline
+    | Archive
+    | MachPlan
+    | Heap(String)
+    | Finish
+    | Cut(u64)
+    | Saved(u64)
+    | Counts
+    | Observer
+    | Invalid
+
+fn reader_rpc(word: String) -> Option[ReaderRpc] {
+    match word {
+        "plan" => Some(Plan),
+        "offline" => Some(Offline),
+        "archive" => Some(Archive),
+        "mach-plan" => Some(MachPlan),
+        "finish" => Some(Finish),
+        "counts" => Some(Counts),
+        "observer" => Some(Observer),
+        _ => {
+            if let Some(path) = string.strip_prefix(word, "heap=") {
+                return Some(Heap(clone(path)))
+            }
+            if let Some(value) = string.strip_prefix(word, "cut=") {
+                return Some(
+                    match int.parse_uint(value, 10) {
+                        Ok(n) if n != 0 => Cut(n),
+                        _ => Invalid,
+                    },
+                )
+            }
+            if let Some(value) = string.strip_prefix(word, "saved=") {
+                return Some(
+                    match int.parse_uint(value, 10) {
+                        Ok(n) => Saved(n),
+                        _ => Invalid,
+                    },
+                )
+            }
+            None
+        },
+    }
+}
+
 fn native_command(
     d: Dir,
+    other: Option[Dir],
+    rpc: ReaderRpc,
     words: List[String],
     err: Stderr,
     cwd: String,
 ) -> Result[Bytes, String] waits {
-    if words[0] == "plan" {
-        return capture_plan(d, list.slice(words, 1, list.len(words)))
+    match rpc {
+        MachPlan | Heap(_) => return mach_reader(d, words, rpc),
+        Invalid => return Error("invalid profiler request"),
+        Offline if list.len(words) > 1
+            && words[1] == "replay" => return Error(linux_only("`prof replay`")),
+        _ => {},
     }
-    if words[0] == "mach-plan" || string.starts_with(words[0], "heap=") {
-        return mach_command(d, words)
+    let command = supervisor.parse(list.slice(words, 1, list.len(words)))?
+    if rpc == Plan {
+        return capture_plan(d, command)
     }
-    // Only the macOS launcher hands these to the reader, before anything is built.
-    if words[0] == "offline" && list.len(words) > 1 && words[1] == "replay" {
-        return Error(linux_only("`prof replay`"))
-    }
-    let r = supervisor.parse(list.slice(words, 1, list.len(words)))?
-    if string.starts_with(words[0], "saved=") {
-        let path = saved_path(cwd, r.output)?
-        let cuts = int.parse_uint(option.unwrap(string.strip_prefix(words[0], "saved=")), 10)
-            ?=> |_| "invalid cut count"
-        if r.json {
-            return Ok(string.into_bytes(prof_rolling.saved_json(path, cuts)))
+    let Capture(r) = view command else {
+        if rpc != Offline && rpc != Archive {
+            return Error("expected capture")
         }
-        for i in 0u64 .. cuts {
-            stderr.write(err, "Reopen: \(prof_query.reopen("\(path).\(i + 1)"))\n")
-                ?=> |_| "cannot report saved cut"
-        }
-        stderr.write(err, "Reopen: \(prof_query.reopen(path))\n")
-            ?=> |_| "cannot report saved profile"
-        return Ok([])
+        return offline_command(d, option.unwrap_or(other, d), rpc == Archive, command, err, cwd)
     }
-    if words[0] == "counts" {
-        return prof_rolling.count_addresses(d, r)
-    }
-    if words[0] == "offline" && r.op == "run" {
-        return Error(linux_only(
+    let ordinal = match rpc {
+        Saved(cuts) => {
+            let path = saved_path(cwd, r.output)?
+            if r.json {
+                return Ok(string.into_bytes(prof_rolling.saved_json(path, cuts)))
+            }
+            for i in 0u64 .. cuts {
+                stderr.write(err, "Reopen: \(prof_query.reopen("\(path).\(i + 1)"))\n")
+                    ?=> |_| "cannot report saved cut"
+            }
+            stderr.write(err, "Reopen: \(prof_query.reopen(path))\n")
+                ?=> |_| "cannot report saved profile"
+            return Ok([])
+        },
+        Counts => return prof_rolling.count_addresses(d, r),
+        Offline => return Error(linux_only(
             if r.tasks {
                 "`--tasks`"
             } else {
                 "`prof run`"
             },
-        ))
+        )),
+        Observer => {
+            let image = read_file_bytes(d, "main.exe")?
+            if std.list.find_bytes(image, 0, b"HIRSEL_PROFILE_TASKS\x00") == None {
+                return Error(
+                    "this program cannot record tasks; build and run it with `hirsel prof run --tasks`",
+                )
+            }
+            return Ok([])
+        },
+        Finish => 0u64,
+        Cut(n) => n,
+        _ => return Error("invalid capture operation"),
     }
-    if words[0] == "observer" {
-        let image = read_file_bytes(d, "main.exe")?
-        if std.list.find_bytes(image, 0, b"HIRSEL_PROFILE_TASKS\x00") == None {
-            return Error(
-                "this program cannot record tasks; build and run it with `hirsel prof run --tasks`",
+    let p = prof_rolling.native_capture(d, r, ordinal, other)?
+    if supervisor.reports_quality(r) {
+        let mut report = capture_report(p)?
+        let missing = option.unwrap_or(hprof_format.meta_u64(p, "source_sites_missing")?, 0)
+        if missing > 0 {
+            string.push(
+                mut report, "hirsel: \(missing) sampled source lines have no matching source\n",
             )
         }
-        return Ok([])
+        if !string.is_empty(report) {
+            stderr.write(err, report) ?=> |_| "cannot report capture quality"
+        }
     }
-    if r.op == "exec" || r.op == "attach" || r.op == "run" {
-        let ordinal = if let Some(value) = string.strip_prefix(words[0], "cut=") {
-            let n = int.parse_uint(value, 10) ?=> |_| "invalid cut"
-            if n == 0 {
-                return Error("invalid cut")
+    Ok(hprof_format.encode(p))
+}
+
+fn offline_command(
+    d: Dir,
+    other: Dir,
+    leaf: bool,
+    command: supervisor.Command,
+    err: Stderr,
+    cwd: String,
+) -> Result[Bytes, String] waits {
+    let r = match command {
+        Symbolize(
+            s,
+        ) => return Ok(string.into_bytes(
+            symbolize_files(
+                d,
+                other,
+                ["symbolize", operand(s.trace, leaf)?, operand(s.image, leaf)?],
+            )?,
+        )),
+        Snapshot(s) => {
+            let p = hprof_format.decode(read_file_bytes(d, operand(s.input, leaf)?)?)?
+            let saved = saved_path(cwd, s.input)?
+            if !s.json {
+                stderr.write(err, "Reopen: \(prof_query.reopen(saved))\n")
+                    ?=> |_| "cannot report snapshot"
             }
-            n
-        } else {
-            0u64
-        }
-        let raw = prof_rolling.native_capture(d, r, ordinal)?
-        // With a source root, the step that joins the source lines reports.
-        if supervisor.reports_quality(r) && list.is_empty(r.second) {
-            let report = capture_report(hprof_format.decode(raw)?)?
-            if !string.is_empty(report) {
-                stderr.write(err, report) ?=> |_| "cannot report capture quality"
-            }
-        }
-        return Ok(take raw)
+            return prof_rolling.saved_snapshot(p, saved)
+        },
+        Export(x) => return export_file(d, operand(x.query.input, leaf)?, x.query.args),
+        Query(q) => q,
+        Diff(x) => x.base,
+        Annotate(x) => x.query,
+        _ => return Error("expected saved profile"),
     }
-    let offline = words[0] == "offline"
-    let path = if offline {
-        string.from_utf8(clone(r.input)) ?=> |_| "invalid input path"
-    } else {
-        "main.exe"
-    }
-    if r.op == "symbolize" {
-        let binary = if offline {
-            string.from_utf8(clone(r.second)) ?=> |_| "invalid executable path"
-        } else {
-            "debug"
-        }
-        return Ok(string.into_bytes(run_symbolize(d, ["symbolize", clone(path), take binary])?))
-    }
-    if r.op == "snapshot" {
-        if !list.is_empty(r.args) {
-            return Error("unexpected snapshot argument")
-        }
-        let p = hprof_format.decode(read_file_bytes(d, path)?)?
-        let saved = saved_path(cwd, r.input)?
-        if !r.json {
-            stderr.write(err, "Reopen: \(prof_query.reopen(saved))\n")
-                ?=> |_| "cannot report snapshot"
-        }
-        return prof_rolling.saved_snapshot(p, saved)
-    }
-    if r.op == "export" {
-        return export_file(d, path, r.args)
-    }
+    let path = operand(r.input, leaf)?
     let timeline = r.op == "view" || r.op == "timeline"
     let mut query: List[String] = if timeline {
         [clone(r.op), clone(path)]
     } else {
         ["query", clone(r.op), clone(path)]
     }
-    if r.op == "diff" {
-        list.push(
-            mut query,
-            if offline {
-                string.from_utf8(clone(r.second)) ?=> |_| "invalid diff path"
-            } else {
-                "debug"
-            },
-        )
-    }
-    if r.op == "annotate" && !list.is_empty(r.second) {
-        list.push(mut query, "--debug")
-        list.push(
-            mut query,
-            if offline {
-                string.from_utf8(clone(r.second)) ?=> |_| "invalid debug path"
-            } else {
-                "debug"
-            },
-        )
+    let mut second: Option[String] = None
+    match command {
+        Diff(x) => {
+            list.push(mut query, "--")
+            list.push(mut query, operand(x.head, leaf)?)
+            second = Some(saved_path(cwd, x.head)?)
+        },
+        Annotate(x) => {
+            if let Some(debug) = x.debug {
+                list.push(mut query, "--debug")
+                list.push(mut query, operand(debug, leaf)?)
+            }
+        },
+        _ => {},
     }
     for arg in r.args {
         list.push(mut query, clone(arg))
     }
     let archive = Some(saved_path(cwd, r.input)?)
-    let second = if r.op == "diff" {
-        Some(saved_path(cwd, r.second)?)
-    } else {
-        None
-    }
     if (r.op == "summary" || r.op == "causes" || r.op == "costs" || r.op == "stages") && !r.json {
         list.push(mut query, "--text")
-        return Ok(string.into_bytes(run_query_at(d, query, archive, second)?))
     }
     let value = if timeline {
         run_timeline_cmd(d, query, r.op == "view")?
     } else {
-        run_query_at(d, query, archive, second)?
+        run_query_at(d, other, query, archive, second)?
     }
     if r.json && list.contains(r.args, "--text") {
         return Error("--text conflicts with --json")

@@ -33,22 +33,7 @@ fn memory_blocks(s: u64) -> u64 noalloc {
 
 @private_kernel
 fn memory_write(tag: u64, address: u64, size: u64, value: u64) noalloc {
-    let rec = rt.stack_alloc(40, 8)
-    rt.store64(rec, host_nanos(alloc_trace_clock()))
-    rt.store64(rec + 8, address)
-    rt.store64(rec + 16, size)
-    rt.store64(rec + 24, tag)
-    rt.store64(rec + 32, value)
-    let mut off = 0
-    while off < 40 {
-        let n = alloc_trace_write(rec + off, 40 - off)
-        if rt.sys_errno(n) != 4 {
-            if rt.sys_errno(n) != 0 || n == 0 {
-                stop(74)
-            }
-            off = off + n
-        }
-    }
+    trace_record(alloc_stream(kernel_state()), tag, address, size, value)
 }
 
 @private_kernel
@@ -71,7 +56,9 @@ fn memory_frame(p: u64, tag: u64) noalloc {
                 m.high = m.frames
             }
         }
-        memory_write(tag, p, 48, rt.load64(p))
+        if trace_member(alloc_stream(ks), p, false) {
+            memory_write(tag, p, 48, rt.load64(p))
+        }
         unlock(mutex)
     }
 }

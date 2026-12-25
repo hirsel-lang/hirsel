@@ -143,7 +143,7 @@ fn sampling_totals(
 }
 
 // The launcher's `launch.hirsel` writes this word first.
-const FACTS_LAYOUT: u64 = 0x100000005
+const FACTS_LAYOUT: u64 = 0x100000006
 
 // A toolchain staged in parts can pair this reader with an older launcher.
 fn facts_words(raw: Bytes) -> Result[std.cursor.Cursor, String] in raw {
@@ -179,7 +179,22 @@ fn unavailable_pmu(
     Ok(take message)
 }
 
-pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Bytes, String] waits {
+pub fn native_capture(
+    d: Dir,
+    r: supervisor.CaptureCommand,
+    ordinal: u64,
+    sources: Option[Dir],
+) -> Result[hprof_format.Hprof, String] waits {
+    let settings = supervisor.cpu_settings(r)
+    let attach = match r.target {
+        Attach(..) => true,
+        _ => false
+    }
+    let replay = match r.target {
+        Replay => true,
+        _ => false
+    }
+    let rate = supervisor.rate(r.memory)
     let raw = read_dir_bytes(d, "facts")?
     let mut c = facts_words(raw)?
     let pid: u32 = int.truncate(cap_u64(mut c)?)
@@ -195,8 +210,9 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     let perf_bytes = cap_u64(mut c)?
     let heap_bytes = cap_u64(mut c)?
     let loaded = cap_u64(mut c)?
+    let perf_status = cap_u64(mut c)?
     let mut meta = clone(r.meta)
-    if ordinal == 0 && r.op != "attach" {
+    if ordinal == 0 && !attach {
         if !valid_end(ended) {
             return Error("the launcher recorded no valid end for the program")
         }
@@ -204,25 +220,28 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     } else if ended != 0 {
         return Error("the launcher recorded an end for a program that was still running")
     }
-    if heap_bytes != 0 && r.mem_rate == 0 {
+    if heap_bytes != 0 && rate == 0 {
         return Error("the launcher recorded allocations that were not asked for")
     }
-    let mut sampling = clone(r.event)
+    let mut sampling = clone(settings.event)
     let mut fallback = ""
-    let mut hz = r.hz
+    let mut hz = settings.hz
     let mut unreported = 0u64
-    let requested = !r.no_cpu && !r.replay && r.hz != 0
-    if requested && std.cursor.remaining(c) == 16 {
+    let requested = settings.hz != 0
+    if perf_status > 2 || requested != (perf_status != 0) {
+        return Error("inconsistent perf status")
+    }
+    if perf_status == 2 {
         let refused = cap_u64(mut c)?
         if refused != 0 {
-            let _ = unavailable_pmu(mut meta, r.event, refused)?
+            let _ = unavailable_pmu(mut meta, settings.event, refused)?
         }
         fallback = unavailable_pmu(mut meta, "cpu-clock", cap_u64(mut c)?)?
         hprof_format.meta_set(mut meta, "cpu_enabled", "0", true)
         hprof_format.meta_set(mut meta, "cpu_status", "unavailable", false)
-        hprof_format.meta_set(mut meta, "cpu_requested_hz", "\(r.hz)", true)
+        hprof_format.meta_set(mut meta, "cpu_requested_hz", "\(settings.hz)", true)
         hz = 0
-    } else if requested {
+    } else if perf_status == 1 {
         let layout = perf_buffers(
             cap_u64(mut c)?,
             cap_u64(mut c)?,
@@ -234,7 +253,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         let refused = cap_u64(mut c)?
         if refused != 0 {
             sampling = "cpu-clock"
-            fallback = unavailable_pmu(mut meta, r.event, refused)?
+            fallback = unavailable_pmu(mut meta, settings.event, refused)?
         }
         hz = cap_u64(mut c)?
         if hz == 0 {
@@ -245,7 +264,6 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     if std.cursor.remaining(c) != 0 {
         return Error("trailing capture facts")
     }
-    let attach = r.op == "attach"
     let mut snap: Option[CaptureSnapshot] = None
     if attach {
         let maps = record.parse_mappings(read_dir_bytes(d, "maps")?)?
@@ -267,7 +285,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         }
     } else {
         // A replay is named by its tape, not by where the image was retained.
-        if !r.replay || list.is_empty(r.args) {
+        if !replay || list.is_empty(r.args) {
             std.json.builder_string(mut cmd, std.utf8.lossy_range(r.input, 0, list.len(r.input)))
         }
         for arg in r.args {
@@ -276,7 +294,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     }
     std.json.end_array(mut cmd)
     let mut flight: Option[FlightData] = None
-    if !attach && !r.replay {
+    if !attach && !replay {
         let flight_bytes = read_dir_bytes(d, "flight")?
         let mut reader = std.cursor.new(flight_bytes)
         let data = take_flight(mut reader)?
@@ -289,10 +307,10 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         mut meta,
         hprof_format.MetaEntry(key: "profiler_cpu_ns", value: "\(cpu)", is_u64: true),
     )
-    if r.replay {
+    if replay {
         hprof_format.meta_set(mut meta, "timing_source", "sealed_replay", false)
     }
-    if r.no_cpu {
+    if !requested && !replay {
         hprof_format.meta_set(mut meta, "cpu_enabled", "0", true)
         hprof_format.meta_set(mut meta, "cpu_status", "disabled", false)
     }
@@ -391,8 +409,8 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     input.flight = take flight
     input.samples_unreported = unreported
     input.aux = read_aux_manifest(d)?
-    if r.recorder != 0 {
-        let cpu = rolling_cpu(d, r, end, ordinal == 0, hz, perf_bytes)?
+    if let Rolling(recorder: recorder, cpu_budget: budget) = r.target {
+        let cpu = rolling_cpu(d, settings.hz, recorder, budget, end, ordinal == 0, hz, perf_bytes)?
         let rolled = if ordinal == 0 {
             input.mode = "rolling"
             with_recording(
@@ -406,19 +424,24 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
             rolling_input(take input, take cpu)
         }
         let (p, _) = assemble_profile(d, rolled)?
-        return Ok(hprof_format.encode(p))
+        return Ok(take p)
     }
-    for event in supervisor.event_list(sampling, r.replay)? {
+    for event in supervisor.event_list(sampling, replay)? {
         list.push(
             mut input.events,
             CaptureEvent(name: clone(event.name), unit: clone(event.unit), precise: 0),
         )
     }
     // A program built without the task recorder leaves no recording.
-    let observed_run = if (r.op == "run" || (r.op == "exec" && r.tasks)) && ordinal == 0 {
+    let observe = match r.target {
+        Run(_) => true,
+        Exec => r.tasks,
+        _ => false,
+    }
+    let observed_run = if observe && ordinal == 0 {
         match std.dir.stat(d, "observations") {
             Ok(Stat(kind: File, ..)) => true,
-            Error(NotFound) if r.op == "run" && !r.tasks => false,
+            Error(NotFound) if !r.tasks => false,
             Error(NotFound) => return Error("the program recorded no tasks"),
             _ => return Error("cannot inspect runtime observations"),
         }
@@ -428,18 +451,18 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     if observed_run {
         input.runtime = Some(recording.read(d, "observations", false)?)
     }
-    if r.replay {
+    if replay {
         input.mode = "replay"
     } else if attach {
         input.mode = "attach"
     }
-    if !observed_run && r.mem_rate == 0 {
+    if !observed_run && rate == 0 {
         input.start_ns = window_start
     } else if ordinal == 0 {
         input.end_ns = pinned
     }
-    if !r.replay && !r.no_cpu {
-        input.scope_requested = if r.kernel {
+    if requested {
+        input.scope_requested = if settings.kernel {
             "user_and_kernel"
         } else {
             "user_only"
@@ -447,22 +470,19 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     }
     input.freq_hz = hz
     input.runtime_samples = requested && hz != 0
-    input.seed_mappings = r.replay
-    input.mem_live = !r.replay
+    input.seed_mappings = replay
+    input.mem_live = !replay
     input.snapshot = take snap
     if requested && hz != 0 {
         input.perf = Some(StreamingFile("perf.bin", perf_bytes))
     }
-    if r.mem_rate != 0 {
-        input.heap = Some(DirectHeap(
-            path: if ordinal == 0 {
-                "heap"
-            } else {
-                "heap.cut"
-            },
+    if rate != 0 {
+        input
+            .heap = Some(DirectHeap(
+            path: "heap",
             bytes: heap_bytes,
             is_cut: ordinal != 0,
-            rate: r.mem_rate,
+            rate: rate,
         ))
     }
     if loaded != 0 {
@@ -470,10 +490,10 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     }
     let (take captured, take notes) = assemble_profile(d, input)?
     let mut p = take captured
-    if r.mem_exact {
+    if r.memory == MemExact {
         mark_exact(mut p, ordinal == 0)?
     }
-    if r.op == "attach" && list.is_empty(p.codegen_remarks) && hirsel_program(d)? {
+    if attach && list.is_empty(p.codegen_remarks) && hirsel_program(d)? {
         hprof_format.meta_set(mut p.meta, "compiler_remarks", "missing", false)
     }
     if !list.is_empty(r.counts) {
@@ -485,10 +505,10 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         }
         add_execution_counts(mut p, raw, end)?
     }
-    if r.op == "run" || ((r.op == "exec" || r.op == "attach") && !list.is_empty(r.second)) {
-        return Ok(encode_capture_output(hprof_format.encode(p), notes))
+    if let Some(root) = sources {
+        attach_sources(root, mut p, notes)?
     }
-    Ok(hprof_format.encode(p))
+    Ok(take p)
 }
 
 // Whether the debug file that the launcher found beside an attached program is that program's.
@@ -586,7 +606,7 @@ pub fn resolve_counts(
     Ok(take out)
 }
 
-pub fn count_addresses(d: Dir, r: supervisor.Request) -> Result[Bytes, String] waits {
+pub fn count_addresses(d: Dir, r: supervisor.CaptureCommand) -> Result[Bytes, String] waits {
     let debug = if list.is_empty(r.run_debug) {
         ""
     } else {
@@ -684,6 +704,7 @@ type DirectRecord =
     | BoundEnter(scope: u64, limit: u64, parent: u64)
     | BoundExit(scope: u64)
     | BoundUsage(scope: u64, remaining: u64)
+    | TargetSampled(rate: u64)
 
 const RELEASE_FRAME_BYTES: u64 = 48
 
@@ -692,6 +713,7 @@ const MAX_CALLERS: u64 = 64
 type DirectLive {
     si: u64,
     size: u64,
+    weighted: u64,
     start: u64,
     total: Option[u64],
 }
@@ -760,6 +782,9 @@ type DirectState {
     rate: u64,
     end: u64,
     observed: bool,
+    target_sampled: bool,
+    records: u64,
+    process_counts: Option[(u64, u64)],
     footer: FooterPhase,
     budget: BudgetMetrics,
     worklist: ReleaseWorklist,
@@ -798,6 +823,9 @@ fn new_direct_state(seed: u64, rate: u64, end: u64) -> DirectState {
         rate: rate,
         end: end,
         observed: false,
+        target_sampled: false,
+        records: 0,
+        process_counts: None,
         footer: NoFooter,
         budget: BudgetMetrics(
             charged: 0,
@@ -929,6 +957,10 @@ fn decode_direct_record(buf: Bytes, at: u64) -> Result[DirectRecord, String] {
         269 => Ok(BoundEnter(scope: address, limit: size, parent: pc)),
         270 => Ok(BoundExit(scope: address)),
         271 => Ok(BoundUsage(scope: address, remaining: size)),
+        272 if address == 1
+            && size > 1
+            && size <= 1099511627776
+            && pc == 0 => Ok(TargetSampled(rate: size)),
         _ => {
             if (class & 511) > 255 || class >= 1536 {
                 return Error("unknown allocation class")
@@ -953,9 +985,10 @@ fn direct_resident(
     ts: u64,
     r: DirectResidency,
     retained: u64,
+    estimated: bool,
 ) -> Result[(), String] {
     if let Some(n) = r.resident {
-        if n > retained {
+        if !estimated && n > retained {
             return Error("resident payload exceeds live allocations")
         }
         let is_peak = match m.resident_peak {
@@ -978,7 +1011,16 @@ fn direct_resident(
         return Ok(())
     }
     m.reads += 1
-    let read = ResidentRead(ts: ts, rss: rss, retained: retained, resident: r.resident)
+    let read = ResidentRead(
+        ts: ts,
+        rss: rss,
+        retained: retained,
+        resident: if estimated {
+            None
+        } else {
+            r.resident
+        },
+    )
     let is_peak = match view m.rss_peak {
         Some(old) => rss > old.rss,
         None => true,
@@ -1330,29 +1372,38 @@ fn direct_alloc(
         return Error("invalid native allocation")
     }
     let si = direct_site(mut b, mut notes, main, mut st, ts, a.pc)?
-    let Some(allocated) = int.checked_add(st.allocated, a.size) else {
+    let probability = sampled_with(st.rate, a.size)
+    let weighted = if st.target_sampled {
+        round_u64(float.from_int(a.size) / probability)
+    } else {
+        a.size
+    }
+    let Some(allocated) = int.checked_add(st.allocated, weighted) else {
         return Error("allocation traffic exceeds u64")
     }
-    let Some(retained) = int.checked_add(st.retained, a.size) else {
+    let Some(retained) = int.checked_add(st.retained, weighted) else {
         return Error("retained bytes overflow")
     }
     st.allocated = allocated
     st.retained = retained
     st.allocs += 1
     if st.sites[si].attributed {
-        st.attributed += a.size
+        st.attributed += weighted
     }
-    let probability = sampled_with(st.rate, a.size)
-    let total = if direct_sampled(st.seed, st.allocs, probability) {
+    let total = if st.target_sampled || direct_sampled(st.seed, st.allocs, probability) {
         let i = direct_total(mut st, st.sites[si].live.site, a.is_heap)
         count_alloc(mut st.totals[i], probability, a.size)?
         Some(i)
     } else {
         None
     }
-    map.insert(mut st.live, a.address, DirectLive(si: si, size: a.size, start: ts, total: total))
+    map.insert(
+        mut st.live,
+        a.address,
+        DirectLive(si: si, size: a.size, weighted: weighted, start: ts, total: total),
+    )
     keep_peak(mut st.sites[si], st.peaks)
-    st.sites[si].live.size += a.size
+    st.sites[si].live.size += weighted
     st.sites[si].live.count += 1
     if retained > st.peak_size {
         st.peaks += 1
@@ -1377,10 +1428,10 @@ fn direct_free(mut st: DirectState, ts: u64, address: u64) -> Result[(), String]
     }
     let _ = map.remove(mut st.worklist.retired, address)
     st.frees += 1
-    st.freed += entry.size
-    st.retained -= entry.size
+    st.freed += entry.weighted
+    st.retained -= entry.weighted
     keep_peak(mut st.sites[entry.si], st.peaks)
-    st.sites[entry.si].live.size -= entry.size
+    st.sites[entry.si].live.size -= entry.weighted
     st.sites[entry.si].live.count -= 1
     if let Some(i) = entry.total {
         count_free(mut st.totals[i], sampled_with(st.rate, entry.size), entry.start, ts)
@@ -1421,9 +1472,10 @@ fn direct_step(
     }
     st.previous = ts
     let rec = decode_direct_record(buf, at)?
+    st.records += 1
     // Launch argument and grant buffers can be sampled before the root payer exists.
     let stands_alone = match rec {
-        Alloc(_) => true,
+        TargetSampled(..) | Alloc(_) => true,
         Free(..) => true,
         CallerFrames(..) => true,
         ObsHeader(..) => true,
@@ -1434,6 +1486,12 @@ fn direct_step(
         return Error("missing memory observation header")
     }
     match rec {
+        TargetSampled(rate: rate) => {
+            if st.records != 1 || rate != st.rate {
+                return Error("invalid target sampling header")
+            }
+            st.target_sampled = true
+        },
         Alloc(a) => direct_alloc(mut b, mut notes, main, mut st, ts, a)?,
         Free(address: address) => direct_free(mut st, ts, address)?,
         CallerFrames(first: first, second: second) => {
@@ -1449,7 +1507,9 @@ fn direct_step(
             st.budget.slack_ts = ts
             direct_scope(mut b, mut st.budget, ts, scope, "root", limit, None)
         },
-        ResidentSample(r) => direct_resident(mut st.residency, ts, r, st.retained)?,
+        ResidentSample(
+            r,
+        ) => direct_resident(mut st.residency, ts, r, st.retained, st.target_sampled)?,
         ChargePeak(charged: charged) => direct_charge(mut b, mut st.budget, ts, charged),
         SlackDelta(added: added, freed: freed) => direct_slack(mut st.budget, ts, added, freed)?,
         BudgetRefused(scope: scope, requested: requested, available: available) => {
@@ -1477,6 +1537,7 @@ fn direct_step(
                 direct_usage(mut b.hprof.budget_scopes[i], remaining)?
             }
         },
+        ReleaseFramePush(..) | ReleaseFramePop(..) if st.target_sampled => {},
         ReleaseFramePush(address: address, parent: parent) => {
             check_release_frame(st.live, address)?
             push_release_frame(mut st.worklist, address, parent)?
@@ -1489,16 +1550,30 @@ fn direct_step(
             if st.footer != NoFooter || allocs < st.allocs || frees < st.frees {
                 return Error("invalid allocator totals")
             }
-            let Some(lost) = int.checked_add(allocs - st.allocs, frees - st.frees) else {
-                return Error("allocator loss overflow")
+            st.process_counts = Some((allocs, frees))
+            if !st.target_sampled {
+                let Some(lost) = int.checked_add(allocs - st.allocs, frees - st.frees) else {
+                    return Error("allocator loss overflow")
+                }
+                st.lost = lost
             }
-            st.lost = lost
             st.state_lost = state_lost
             st.footer = SawAllocTotals
         },
         FooterReleaseTotals(pushes: pushes, pops: pops, bytes: held) => {
-            if st.footer != SawAllocTotals
-                || pushes != st.worklist.pushes
+            if st.footer != SawAllocTotals {
+                return Error("unexpected release frame totals")
+            }
+            if st.target_sampled {
+                if held % RELEASE_FRAME_BYTES != 0
+                    || pushes != pops
+                    || held / RELEASE_FRAME_BYTES > pushes {
+                    return Error("invalid release frame totals")
+                }
+                st.worklist.pushes = pushes
+                st.worklist.pops = pops
+                st.worklist.peak_frames = held / RELEASE_FRAME_BYTES
+            } else if pushes != st.worklist.pushes
                 || pops != st.worklist.pops
                 || held != RELEASE_FRAME_BYTES * st.worklist.peak_frames {
                 return Error("release frame totals disagree with trace")
@@ -1507,8 +1582,11 @@ fn direct_step(
         },
         FooterRootExit(suspensions: suspensions, charged: charged) => {
             direct_charge(mut b, mut st.budget, ts, charged)
+            if st.target_sampled {
+                st.worklist.suspensions = suspensions
+            }
             if st.footer != SawReleaseTotals
-                || suspensions != st.worklist.suspensions
+                || (!st.target_sampled && suspensions != st.worklist.suspensions)
                 || st.worklist.pushes != st.worklist.pops
                 || map.len(st.worklist.retired) != 0 {
                 return Error("incomplete release worklist")
@@ -1566,6 +1644,15 @@ fn direct_quality(mut b: prof_import.ProfileBuilder, st: DirectState) {
         ("mem_attributed_bytes", st.attributed),
     ] {
         memory_count(mut b, key, value)
+    }
+    if let Some((allocs, frees)) = st.process_counts {
+        memory_count(mut b, "mem_process_allocations", allocs)
+        memory_count(mut b, "mem_process_frees", frees)
+    }
+    if st.target_sampled {
+        memory_count(mut b, "mem_target_sampled", 1)
+        memory_count(mut b, "live_bytes_estimated", 1)
+        memory_count(mut b, "peak_live_bytes_estimated", 1)
     }
     if st.allocated != 0 {
         memory_count(
@@ -1811,13 +1898,19 @@ fn direct_memory_open(
     main: image.Image,
     rate: u64,
     end: u64,
+    header: u64,
 ) -> Result[(), String] waits {
-    let mut buf: Bytes = list.with_capacity(DIRECT_HEAP_CHUNK)
+    let mut buf: Bytes = list.with_capacity(8)
     let _ = read_chunk_at(mut f, 0, order.min(limit, 8), mut buf)?
-    let mut st = direct_start(buf, limit, rate, end)?
-    let mut off = 8u64
+    let mut st = direct_start(buf, limit - header + 8, rate, end)?
+    let mut off = header
+    buf = list.with_capacity(DIRECT_HEAP_CHUNK)
     while off < limit {
-        let got = read_chunk_at(mut f, off, order.min(limit - off, DIRECT_HEAP_CHUNK), mut buf)?
+        let want = order.min(limit - off, DIRECT_HEAP_CHUNK)
+        if want < DIRECT_HEAP_CHUNK {
+            buf = list.with_capacity(want)
+        }
+        let got = read_chunk_at(mut f, off, want, mut buf)?
         if got == 0 {
             return Error("unexpected end of capture")
         }
@@ -1871,20 +1964,15 @@ fn direct_memory_file(
 ) -> Result[(), String] waits {
     let mut f = std.file.open(d, heap.path, Read) ?=> |_| "could not read file: \(heap.path)"
     let st = std.file.stat(mut f) ?=> |_| "could not read file: \(heap.path)"
-    if st.size != heap.bytes {
+    if heap.bytes > st.size || heap.bytes < 16 || (heap.bytes - 16) % DIRECT_RECORD_BYTES != 0 {
         std.file.close(take f) ?=> |_| "could not close file: \(heap.path)"
         return Error(altered_file("allocation record file", heap.bytes, st.size))
     }
-    let limit = if heap.is_cut {
-        if st.size < 48 {
-            std.file.close(take f) ?=> |_| "could not close file: \(heap.path)"
-            return Ok(())
-        }
-        8 + (st.size - 8) / 40 * 40
-    } else {
-        st.size
+    if heap.is_cut && heap.bytes == 16 {
+        std.file.close(take f) ?=> |_| "could not close file: \(heap.path)"
+        return Ok(())
     }
-    let res = direct_memory_open(mut f, limit, mut b, mut notes, main, heap.rate, end)
+    let res = direct_memory_open(mut f, heap.bytes, mut b, mut notes, main, heap.rate, end, 16)
     let closed = std.file.close(take f)
     res?
     closed ?=> |_| "could not close file: \(heap.path)"
@@ -1895,7 +1983,9 @@ fn direct_memory_file(
 // behind its kind and length.
 fn rolling_cpu(
     d: Dir,
-    r: supervisor.Request,
+    requested: u64,
+    recorder: u64,
+    budget: u64,
     end: u64,
     at_exit: bool,
     hz: u64,
@@ -1903,11 +1993,11 @@ fn rolling_cpu(
 ) -> Result[RollingCpu, String] waits {
     let mut cpu = RollingCpu(
         requested_hz: if hz == 0 {
-            r.hz
+            requested
         } else {
             hz
         },
-        recorder_bytes: r.cpu_budget,
+        recorder_bytes: budget,
         enabled: hz != 0,
         is_linux: true,
         evicted: 0,
@@ -1915,7 +2005,7 @@ fn rolling_cpu(
         pin_ns: end,
         cut_ns: end,
         whole_run: at_exit,
-        runtime_bytes: r.recorder - r.cpu_budget,
+        runtime_bytes: recorder - budget,
         raw: [],
         records: [],
     )
@@ -2258,23 +2348,49 @@ pub fn discover_sources(d: Dir, raw: Bytes) -> Result[Bytes, String] waits {
         std.cursor.take_bytes(mut c, len) ?=> |_| "short source request",
     )?
     let count = cap_len(mut c)?
-    let before = list.len(p.source_snippets)
-    let mut asked = 0u64
-    let mut verified = 0u64
-    let mut stale = 0u64
-    for _ in 0u64 .. count {
+    let mut notes = new_source_notes()
+    for i in 0u64 .. count {
         let file = cap_text(mut c)?
-        let expected = if cap_bool(mut c)? {
+        let digest = if cap_bool(mut c)? {
             Some(cap_text(mut c)?)
         } else {
             None
         }
-        let conflict = cap_bool(mut c)?
+        let stale = cap_bool(mut c)?
+        list.push(mut notes.files, SourceFile(file: take file, digest: take digest, stale: stale))
         let n = cap_len(mut c)?
-        let mut lines: Map[u32, bool] = map.new()
         for _ in 0u64 .. n {
-            map.insert(mut lines, cap_u32(mut c)?, true)
+            list.push(mut notes.lines, (i, cap_u32(mut c)?))
         }
+    }
+    if std.cursor.remaining(c) != 0 {
+        return Error("trailing source request data")
+    }
+    attach_sources(d, mut p, notes)?
+    Ok(hprof_format.encode(p))
+}
+
+fn attach_sources(
+    d: Dir,
+    mut p: hprof_format.Hprof,
+    notes: SourceNotes,
+) -> Result[(), String] waits {
+    let before = list.len(p.source_snippets)
+    let mut asked = 0u64
+    let mut verified = 0u64
+    let mut stale = 0u64
+    let mut per_file: List[Map[u32, bool]] = []
+    for _ in notes.files {
+        list.push(mut per_file, map.new())
+    }
+    for (i, line) in notes.lines {
+        map.insert(mut per_file[i], line, true)
+    }
+    for i in 0u64 .. list.len(notes.files) {
+        let file = view notes.files[i].file
+        let expected = view notes.files[i].digest
+        let conflict = notes.files[i].stale
+        let lines = view per_file[i]
         asked += map.len(lines)
         let Some(path) = workspace_path(file) else {
             continue
@@ -2331,15 +2447,12 @@ pub fn discover_sources(d: Dir, raw: Bytes) -> Result[Bytes, String] waits {
             }
         }
     }
-    if std.cursor.remaining(c) != 0 {
-        return Error("trailing source request data")
-    }
     hprof_format.meta_set(mut p.meta, "source_lines", "\(list.len(p.source_snippets))", true)
     hprof_format.meta_set(mut p.meta, "source_verified_lines", "\(verified)", true)
     hprof_format.meta_set(mut p.meta, "source_stale", "\(stale)", true)
     let missing = asked - (list.len(p.source_snippets) - before)
     hprof_format.meta_set(mut p.meta, "source_sites_missing", "\(missing)", true)
-    Ok(hprof_format.encode(p))
+    Ok(())
 }
 
 pub fn read_cut(data: Bytes, ordinal: u64, start: u64, end: u64) -> Result[(u64, String), String] {
@@ -2428,7 +2541,7 @@ pub fn check_mach_image(d: Dir, exe_file: String) -> Result[(), String] waits {
 // `exe_file` is where `d` holds the program that `r` names.
 pub fn mach_memory(
     d: Dir,
-    r: supervisor.Request,
+    r: supervisor.CaptureCommand,
     exe_file: String,
     path: String,
 ) -> Result[Bytes, String] waits {
@@ -2476,7 +2589,16 @@ pub fn mach_memory(
         }
     }
     let mut notes = new_source_notes()
-    let mem_res = direct_memory_open(mut f, len - 32, mut b, mut notes, main, r.mem_rate, end)
+    let mem_res = direct_memory_open(
+        mut f,
+        len - 32,
+        mut b,
+        mut notes,
+        main,
+        supervisor.rate(r.memory),
+        end,
+        8,
+    )
     let _ = std.file.close(take f)
     mem_res?
     let mut cmd = std.json.builder()
@@ -2505,7 +2627,7 @@ pub fn mach_memory(
             samples_lost: 0,
         ),
     )?
-    if r.mem_exact {
+    if r.memory == MemExact {
         mark_exact(mut p, true)?
     }
     validate_hprof(p)?

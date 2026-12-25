@@ -906,7 +906,7 @@ The native host binds this `u64` at startup. Default: 997, or one below a tenth 
 
 ## `host.prof.stack_bytes`
 
-The native host binds this `u64` at startup. Default: 32768. Linux CPU stack snapshots take 8 through 65408 bytes in multiples of eight. Other providers refuse this setting.
+The native host binds this `u64` at startup. Default: 8192. Linux CPU stack snapshots take 8 through 65408 bytes in multiples of eight. Other providers refuse this setting.
 
 <a id="host-prof-rss-ms"></a>
 
