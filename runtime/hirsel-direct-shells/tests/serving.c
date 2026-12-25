@@ -123,14 +123,16 @@ static bool open_end(int fd) {
 }
 
 static const unsigned char fields[] = {
-    65, 1, 0, 0, 0, 0, 0, 0,  1,                     // n_place 321, explicit
-    32, 0, 0, 0,  0x7f, [44] = 0xff,                 // revision
+    1, 0, 0, 0,  65, 1, 0, 0, 0, 0, 0, 0,             // explicit, n_place 321
+    32, 0, 0, 0,  0x7f, [47] = 0xff,                  // revision
     0, 0, 0, 0,  5, 0, 0, 0, 'l', 'i', 'n', 'u', 'x', // no digests, target
-    1,  12, 0, 0, 0, 0, 0, 0, 0,                     // wake, idle
+    1, 0, 0, 0,  12, 0, 0, 0, 0, 0, 0, 0,             // idle
     1, 0, 0, 0,  0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 1,  1, 0, 0, 0, 0, 0, 0, 0,
-    77, 0, 0, 0, 0, 0, 0, 0,  2, 0, 0, 0, 0, 0xfe,   // witness, envelope
-    7, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0,      // generation, supervision, seated, places
-    0, 0, 0, 0,  8, 0, 0, 0,                         // retention, window
+    77, 0, 0, 0, 0, 0, 0, 0,                          // witness
+    1, 0, 0, 0,  2, 0, 0, 0,  0, 0xfe,                // envelope
+    7, 0, 0, 0, 0, 0, 0, 0,                           // generation
+    0, 0, 0, 0,  1,  0, 0, 0, 0,  0,                  // seat, wake, supervision, places
+    0, 0, 0, 0,  8, 0, 0, 0,                          // retention, window
 };
 
 static uint8_t serve(Word ctx, Word cfg, Word ignored) {

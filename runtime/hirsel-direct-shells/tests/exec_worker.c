@@ -48,10 +48,14 @@ static int terminal(void) {
         send_all(1,line,n);
     }
     assert(signal(SIGHUP,SIG_IGN) != SIG_ERR);
-    pid_t leader = getpid(), child = fork();
+    int done[2];
+    assert(!pipe(done));
+    pid_t child = fork();
     assert(child >= 0);
     if (child) return 17;
-    while (getppid() == leader) usleep(1000);
+    assert(!close(done[1]));
+    char eof;
+    assert(read(done[0], &eof, 1) == 0 && !close(done[0]));
     send_all(1,"L",1);
     for (;;) pause();
 }

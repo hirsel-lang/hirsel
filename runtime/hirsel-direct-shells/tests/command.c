@@ -587,8 +587,14 @@ static uint8_t interactive(Word ctx, Word cfg, Word out) {
     assert(!wait_for(ctx, proc));
     restored();
 
-    proc = ok(start(ctx, SHELL, "stty raw -echo; echo dropped; sleep 100", front, pipes));
-    for (struct termios now; !tcgetattr(0, &now) && now.c_lflag & ECHO;) usleep(1000);
+    assert(!mkfifo("raw_ready", 0600));
+    proc = ok(start(ctx, SHELL, "stty raw -echo; echo dropped; : > raw_ready; exec sleep 100", front, pipes));
+    int ready = open("raw_ready", O_RDONLY);
+    assert(ready >= 0);
+    char ch;
+    assert(read(ready, &ch, 1) == 0 && !close(ready) && !unlink("raw_ready"));
+    struct termios now;
+    assert(!tcgetattr(0, &now) && !(now.c_lflag & ECHO));
     hirsel_core_media_drop(ctx, proc);
     restored();
 

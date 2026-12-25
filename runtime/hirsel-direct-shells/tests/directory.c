@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 #include <string.h>
 #include "../../tests/openat2.h"
@@ -1923,11 +1924,23 @@ static uint8_t posix_metadata(Word ctx, Word cfg, Word out) {
     describes(ctx, dir, "a/pipe");
     describes(ctx, dir, "dangling");
 
-    // A coarse kernel clock can give two changes one time.
-    assert(!lstat("root/f", &before) && !usleep(20000));
-    rewritten("two\n");
-    assert(!utimensat(AT_FDCWD, "root/f", (struct timespec[]){{.tv_nsec = UTIME_OMIT}, before.st_mtim}, 0));
-    assert(!lstat("root/f", &after) && after.st_size == before.st_size);
+    // A coarse kernel clock can give two changes one time; retry until ctime advances.
+    assert(!lstat("root/f", &before));
+    struct timespec deadline;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &deadline));
+    deadline.tv_sec += 2;
+    for (;;) {
+        rewritten("two\n");
+        assert(!utimensat(AT_FDCWD, "root/f", (struct timespec[]){{.tv_nsec = UTIME_OMIT}, before.st_mtim}, 0));
+        assert(!lstat("root/f", &after));
+        if (nanoseconds(after.st_ctim) != nanoseconds(before.st_ctim)) break;
+        struct timespec now;
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        assert(now.tv_sec < deadline.tv_sec
+            || (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec));
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    assert(after.st_size == before.st_size);
     assert(nanoseconds(after.st_mtim) == nanoseconds(before.st_mtim));
     assert(describes(ctx, dir, "f") != first);
 

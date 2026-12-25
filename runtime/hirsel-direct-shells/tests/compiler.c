@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -14,8 +15,10 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 // The program side is the Direct runtime and the launcher side is the real supervisor,
@@ -661,7 +664,9 @@ static void join(Word ctx, Word task) {
 }
 
 static Word virtual_time;
-static atomic_uint asked, answered;
+static atomic_uint answered;
+static int ask_pipe[2];
+static pid_t idle_tid;
 
 static uint8_t sleeper(Word ctx, Word *result, Word *input) {
     *result = 0;
@@ -681,12 +686,56 @@ static uint8_t expires(Word ctx, Word *result, Word *input) {
 static uint8_t replied(Word ctx, Word *result, Word *input) {
     char byte;
     *result = 0;
-    atomic_fetch_add(&asked, 1);
+    assert(write(ask_pipe[1], "", 1) == 1);
     take(ctx, *input, &byte, 1);
     return 0;
 }
 
-// Answers on the call and then the producer, each long after its task began to wait.
+static void wait_parked(pid_t tid) {
+    char stat_path[64], sys_path[64], buf[256];
+    snprintf(stat_path, sizeof stat_path, "/proc/self/task/%d/stat", (int)tid);
+    snprintf(sys_path, sizeof sys_path, "/proc/self/task/%d/syscall", (int)tid);
+    struct timespec deadline;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &deadline));
+    deadline.tv_sec += 5;
+    for (unsigned n = 0;; ++n) {
+        int fd = open(stat_path, O_RDONLY);
+        assert(fd >= 0);
+        ssize_t len = read(fd, buf, sizeof buf - 1);
+        assert(len > 0 && !close(fd));
+        buf[len] = 0;
+        char *rp = strrchr(buf, ')');
+        if (rp && rp[1] == ' ' && rp[2] == 'S') {
+            fd = open(sys_path, O_RDONLY);
+            assert(fd >= 0);
+            len = read(fd, buf, sizeof buf - 1);
+            assert(len > 0 && !close(fd));
+            buf[len] = 0;
+            long nr = strtol(buf, NULL, 10);
+            if (nr == SYS_futex || nr == SYS_ppoll || nr == SYS_epoll_pwait
+#ifdef SYS_poll
+                || nr == SYS_poll
+#endif
+#ifdef SYS_epoll_wait
+                || nr == SYS_epoll_wait
+#endif
+#ifdef SYS_epoll_pwait2
+                || nr == SYS_epoll_pwait2
+#endif
+            ) {
+                return;
+            }
+        }
+        struct timespec now;
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        assert(now.tv_sec < deadline.tv_sec
+            || (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec));
+        if (n < 64) sched_yield();
+        else nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+}
+
+// Answers on the call and then the producer, each after its task is parked waiting.
 static void *slow(void *unused) {
     char tag, room[CMSG_SPACE(2 * sizeof(int))];
     struct iovec part = {&tag, 1};
@@ -696,8 +745,8 @@ static void *slow(void *unused) {
     assert(CMSG_FIRSTHDR(&m)->cmsg_len == CMSG_LEN(sizeof ends));
     memcpy(ends, CMSG_DATA(CMSG_FIRSTHDR(&m)), sizeof ends);
     for (unsigned i = 0; i < 2; ++i) {
-        while (atomic_load(&asked) == i) usleep(1000);
-        usleep(100000);
+        assert(read(ask_pipe[0], &tag, 1) == 1);
+        wait_parked(idle_tid);
         atomic_store(&answered, i + 1);
         assert(write(ends[i], "", 1) == 1);
     }
@@ -830,13 +879,15 @@ int main(int argc, char **argv) {
     designate();
     assert(!start(1, alone) && runs == 2);
     designate();
+    assert(!pipe(ask_pipe));
+    idle_tid = (pid_t)syscall(SYS_gettid);
     pthread_t far;
     assert(!pthread_create(&far, NULL, slow, NULL));
     Word params[] = {15, 0, 1, 0}, rule[11] = {0, 0, INADDR_LOOPBACK, 32 | (1UL << 16) | (65535UL << 32)};
     Word input[40] = {[0] = 1 << 20, [5] = 1 << 15 | 2, [7] = (Word)params, [8] = 2, [9] = (Word)rule, [10] = 1};
     View names[] = {{"judge", 5}, {"net", 3}};
     assert(!hirsel_core_os_run(input, names, idle) && runs == 3);
-    assert(!pthread_join(far, NULL) && !close(channel[1]));
+    assert(!pthread_join(far, NULL) && !close(channel[1]) && !close(ask_pipe[0]) && !close(ask_pipe[1]));
     int image = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     int kit = memfd_create("toolchain", MFD_CLOEXEC);
     assert(image >= 0 && kit >= 0);

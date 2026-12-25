@@ -83,23 +83,20 @@ pub fn hirsel_core_channel_sender(p: u64) -> u64 noalloc {
     p
 }
 
-// Connections use the sender head for their separate room waiters.
-@private_kernel
-fn channel_head(p: u64, send: bool) -> u64 noalloc {
-    if send {
-        p + 104
-    } else {
-        p + 88
-    }
-}
-
 // The caller holds the ring lock and passes the result to unlock_ring. `unit` is
 // the unit whose running task makes this call, or zero. Its dispatcher looks at
 // every task again after that task's turn, so its own waiters need no notice.
+// Connections use the sender head (p + 104) for their separate room waiters.
 @private_kernel
 fn channel_wake(p: u64, send: bool, all: bool, unit: u64) -> u64 noalloc {
     let mut owed = 0
-    let mut at = rt.load64(channel_head(p, send))
+    let mut at = rt.load64(
+        if send {
+            p + 104
+        } else {
+            p + 88
+        },
+    )
     while at != 0 {
         let next = rt.load64(at)
         if rt.atomic_load64(at + 24, Acquire) == 0 {
@@ -124,7 +121,7 @@ fn channel_wake(p: u64, send: bool, all: bool, unit: u64) -> u64 noalloc {
 
 @private_kernel
 fn unlock_ring(p: u64, owed: u64) noalloc {
-    unlock(p + 64)
+    spin_unlock(p + 64)
     if owed != 0 {
         notify_pool(owed)
     }
@@ -137,10 +134,14 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
     let ticket = rt.stack_alloc(56, 8)
     rt.zero(ticket, 56)
     rt.store64(ticket + 8, ctx)
-    let head = channel_head(p, send)
+    let head = if send {
+        p + 104
+    } else {
+        p + 88
+    }
     dlist_push(head, ticket, 48)
     // @observe let stopped = trace_stop(ctx, 2, if send { 2 } else { 1 })
-    unlock(p + 64)
+    spin_unlock(p + 64)
     let mut again = true
     while again {
         if clock == 0 && deadline != 0xffffffffffffffff {
@@ -156,7 +157,7 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
             && test_sim(ctx) == 0
             && (deadline == 0xffffffffffffffff || clock != 0 || now() < deadline)
     }
-    lock(p + 64)
+    spin_lock(p + 64)
     // @observe trace_run(ctx)
     dlist_unlink(head, ticket, 48)
     rt.atomic_load64(ticket + 24, Acquire) != 0
@@ -164,13 +165,36 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
 
 @private_kernel
 fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u64) -> u8 noalloc {
-    lock(p + 64)
+    spin_lock(p + 64)
     if rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
         || hirsel_core_cancel_visible(ctx) == 0u8 {
-        let result = ring_transfer(p, data, send)
-        channel_finish(ctx, p, send, data, clock, deadline, result, result == 1u8)
+        let mut result = ring_transfer(p, data, send)
+        let mut owed = 0
+        if result == 1u8 {
+            let signalled = park_channel(ctx, p, send, clock, deadline)
+            if signalled {
+                if hirsel_core_cancel_visible(ctx) == 0u8 {
+                    result = ring_transfer(p, data, send)
+                } else {
+                    owed = channel_wake(p, send, false, rt.borrow(DirectContext, ctx).unit_root)
+                }
+            }
+        }
+        if result == 0u8 {
+            progress(ctx)
+            let other = if send {
+                p + 88
+            } else {
+                p + 104
+            }
+            if rt.load64(other) != 0 {
+                owed = channel_wake(p, !send, false, rt.borrow(DirectContext, ctx).unit_root)
+            }
+        }
+        unlock_ring(p, owed)
+        result
     } else {
-        unlock(p + 64)
+        spin_unlock(p + 64)
         1u8
     }
 }
@@ -183,24 +207,25 @@ fn channel_finish(
     data: u64,
     clock: u64,
     deadline: u64,
-    first: u8,
-    wait: bool,
 ) -> u8 noalloc {
-    let mut result = first
+    let mut result = 1u8
     let mut owed = 0
-    if wait {
-        let signalled = park_channel(ctx, p, send, clock, deadline)
-        if signalled {
-            if hirsel_core_cancel_visible(ctx) == 0u8 {
-                result = ring_transfer(p, data, send)
-            } else {
-                owed = channel_wake(p, send, false, rt.borrow(DirectContext, ctx).unit_root)
-            }
+    let signalled = park_channel(ctx, p, send, clock, deadline)
+    if signalled {
+        if hirsel_core_cancel_visible(ctx) == 0u8 {
+            result = ring_transfer(p, data, send)
+        } else {
+            owed = channel_wake(p, send, false, rt.borrow(DirectContext, ctx).unit_root)
         }
     }
     if result == 0u8 {
         progress(ctx)
-        if rt.load64(channel_head(p, !send)) != 0 {
+        let other = if send {
+            p + 88
+        } else {
+            p + 104
+        }
+        if rt.load64(other) != 0 {
             owed = channel_wake(p, !send, false, rt.borrow(DirectContext, ctx).unit_root)
         }
     }
@@ -211,7 +236,7 @@ fn channel_finish(
 @private_kernel
 fn release_channel(p: u64) noalloc {
     progress(rt.tls_get())
-    lock(p + 64)
+    spin_lock(p + 64)
     let last = hirsel_core_arc_decrement_for_replay(p)
     let mut owed = 0
     if !last && rt.atomic_load64(p, Acquire) == 1 {
@@ -300,12 +325,17 @@ fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
 
 @private_kernel
 fn try_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
-    lock(p + 64)
+    spin_lock(p + 64)
     let result = ring_transfer(p, data, send)
     let mut owed = 0
     if result == 0u8 {
         progress(rt.tls_get())
-        if rt.load64(channel_head(p, !send)) != 0 {
+        let other = if send {
+            p + 88
+        } else {
+            p + 104
+        }
+        if rt.load64(other) != 0 {
             owed = channel_wake(p, !send, false, 0)
         }
     }
@@ -327,7 +357,7 @@ pub fn hirsel_core_try_receive(p: u64, dest: u64) -> u8 noalloc {
 // and then its hold.
 @private_kernel
 pub fn hirsel_core_receiver_close(p: u64) noalloc {
-    lock(p + 64)
+    spin_lock(p + 64)
     let mut owed = 0
     rt.store64(p + 8, 0)
     if rt.load64(p + 72) != 0 {
@@ -466,7 +496,7 @@ pub fn hirsel_core_receive_until(
             }
             // @record result = hirsel_core_try_receive(p, data)
             // @live-begin
-            lock(p + 64)
+            spin_lock(p + 64)
             result = ring_transfer(p, data, false)
             // @live-end
             waiting = result == 1u8
@@ -489,7 +519,18 @@ pub fn hirsel_core_receive_until(
             // @record result = channel_wait(ctx, p, false, data, virtual, at)
             // @record }
             // @live-begin
-            result = channel_finish(ctx, p, false, data, virtual, at, result, waiting)
+            if waiting {
+                result = channel_finish(ctx, p, false, data, virtual, at)
+            } else {
+                let mut owed = 0
+                if result == 0u8 {
+                    progress(ctx)
+                    if rt.load64(p + 104) != 0 {
+                        owed = channel_wake(p, true, false, rt.borrow(DirectContext, ctx).unit_root)
+                    }
+                }
+                unlock_ring(p, owed)
+            }
             // @live-end
             waiting = waiting && result == 1u8
         }
@@ -562,7 +603,7 @@ pub fn hirsel_core_conn_send(
             status = hirsel_core_poll_cancel(ctx, site)
         }
         if status == 0u8 {
-            lock(p + 64)
+            spin_lock(p + 64)
             // A refund that the receiver posted before this room or close comes first.
             if rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) != 0 {
                 hirsel_core_refunds_drain(ctx)
@@ -612,10 +653,10 @@ pub fn hirsel_core_conn_send(
         }
     }
     if rt.load64(ticket + rt.offset_of(RoomWait, state)) != 0 {
-        lock(p + 64)
+        spin_lock(p + 64)
         dlist_unlink(p + 104, ticket, rt.offset_of(RoomWait, prev))
         wake_room(p)
-        unlock(p + 64)
+        spin_unlock(p + 64)
     }
     // @observe if kind != 0u8 || status != 0u8 { trace_refused(0) }
     SendOutcome(
@@ -670,7 +711,7 @@ fn receive_item(
             hirsel_core_raise_builtin(ctx, 1u8, site)
             r.kind = 256
         } else {
-            lock(p + 64)
+            spin_lock(p + 64)
             // A refund that a sender posted before this item or close comes first.
             if rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) != 0 {
                 hirsel_core_refunds_drain(ctx)
