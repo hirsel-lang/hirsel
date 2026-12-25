@@ -124,12 +124,14 @@ fn fork_known(
         ?=> |_| PlaceStore(Invalid("a live fork without its job"))
     let tag = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
     if let Some(bucket) = pst(store.fetch(tx, t.bucket_fork_sources, tag))? {
-        if let ParentPending(find, lapsed) = view bucket.origin {
-            rst(settle_cut_parent(mut tx, t, tag, bucket, job, find, lapsed))?
-        } else if let Some(NumbersExhausted) = pst(store.fetch(tx, t.fork_numbers, tag))? {
-            rst(end_fork(mut tx, t, place, runner.fork_refused_reply(Conflict)))?
-        } else {
-            return Ok(None)
+        match view bucket.state {
+            SourceParentPending(find, lapsed) => {
+                rst(settle_cut_parent(mut tx, t, tag, bucket, job, find, lapsed))?
+            },
+            SourcePinned(number: Some(NumbersExhausted), ..) => {
+                rst(end_fork(mut tx, t, place, runner.fork_refused_reply(Conflict)))?
+            },
+            _ => return Ok(None),
         }
         return pst(store.fetch(tx, t.fork_results, at))
     }
@@ -229,9 +231,8 @@ fn fork_in_tx(
             bytebuf.view_inline(asked.nonce, 0, 16),
             BucketForkSource(
                 destination: clone(place),
-                origin: CutAsked(clone(asked)),
-                refusal: None,
-                pinned: None,
+                reader: None,
+                state: SourceCutAsked(clone(asked)),
             ),
         ))?
     } else if let Some((at, _, fleet)) = view node {
@@ -378,8 +379,12 @@ fn release_queued_fork(mut tx: store.Tx, t: Tables, place: String) -> Result[(),
         let artifact = st(store.fetch(tx, t.directory_forks, nonce))?
         if let Some(work) = view artifact {
             let class = st(store.fetch(tx, t.place_configs, job.handoff.grant.id))? ?=> |_| Retiring
+            let pinned = match view work.stage {
+                DirPinned(..) | DirVerified(..) => true,
+                DirCapturing | DirCaptured(..) => false,
+            }
             let discard = match class.line.retire {
-                DeleteDisposal => option.is_some(work.pinned),
+                DeleteDisposal => pinned,
                 KeepDisposal => false,
             }
             queue_fork_cleanup(mut tx, t, nonce, work, discard)?
@@ -419,6 +424,12 @@ fn check_fork_budget(fork: Option[operator.ForkBudget], used: Usage) -> Result[(
     Ok(())
 }
 
+type DirectoryForkStage: codec + send =
+    DirCapturing
+    | DirCaptured(u64)
+    | DirPinned(u64, store.ForkRestorePlan)
+    | DirVerified(u64, store.ForkRestorePlan, ForkSeat)
+
 type DirectoryFork: codec + send {
     tenant: String,
     source: launcher.Child,
@@ -427,23 +438,26 @@ type DirectoryFork: codec + send {
     capture: u64,
     reseal: u64,
     resident: u64,
-    captured_head: Option[u64],
-    pinned: Option[store.ForkRestorePlan],
-    verified: Option[ForkSeat],
+    stage: DirectoryForkStage,
 }
 
 fn directory_fork_command(work: DirectoryFork, job: ForkJob, generation: u64) -> launcher.Request {
     let nonce = job.handoff.intent.attempt
     let raw = bytebuf.view_inline(nonce, 0, 16)
-    if option.is_none(work.captured_head) {
-        return Command(
-            clone(work.source),
-            HostCaptureForkDirectory(work.expected.hi, work.expected.lo, clone(raw), work.capture),
-        )
-    }
-    let step: runner.DirectoryForkStep = match view work.pinned {
-        Some(plan) => RecoverFork(clone(plan)),
-        None => SelectFork(work.expected, clone(job.handoff.intent.at), nonce),
+    let step: runner.DirectoryForkStep = match view work.stage {
+        DirCapturing => {
+            return Command(
+                clone(work.source),
+                HostCaptureForkDirectory(
+                    work.expected.hi,
+                    work.expected.lo,
+                    clone(raw),
+                    work.capture,
+                ),
+            )
+        },
+        DirCaptured(_) => SelectFork(work.expected, clone(job.handoff.intent.at), nonce),
+        DirPinned(_, plan) | DirVerified(_, plan, _) => RecoverFork(clone(plan)),
     }
     directory_worker_command(work, job, generation, take step)
 }
@@ -537,12 +551,15 @@ fn drive_directory_fork(
                     || prior.target.incarnation != job.incarnation {
                     return Error(Exists)
                 }
-                if let Some(plan) = view prior.pinned {
-                    if option.is_some(prior.verified)
-                        || !result.is_ok(approved_fork_point(line, w.grant.template, plan.point)) {
-                        return Ok(None)
-                    }
-                    return Ok(Some((clone(prior), take job)))
+                match view prior.stage {
+                    DirVerified(..) => return Ok(None),
+                    DirPinned(_, plan) => {
+                        if !result.is_ok(approved_fork_point(line, w.grant.template, plan.point)) {
+                            return Ok(None)
+                        }
+                        return Ok(Some((clone(prior), take job)))
+                    },
+                    DirCapturing | DirCaptured(_) => (),
                 }
             }
             let Some(name) = view w.intent.source else {
@@ -577,9 +594,7 @@ fn drive_directory_fork(
                 capture: job.capture_bytes,
                 reseal: job.reseal_bytes,
                 resident: place_planned_bytes(source),
-                captured_head: None,
-                pinned: None,
-                verified: None,
+                stage: DirCapturing,
             )
             st(store.put(mut tx, t.directory_forks, e.3, clone(work)))?
             Ok(Some((take work, take job)))
@@ -604,7 +619,10 @@ fn directory_capture_refused(mut h: Host, holder: launcher.Child, tag: Bytes, re
             let Some(take artifact) = st(store.fetch(tx, t.directory_forks, e.2))? else {
                 return Ok(())
             }
-            if artifact.source != e.1 || option.is_some(artifact.captured_head) {
+            let DirCapturing = view artifact.stage else {
+                return Ok(())
+            }
+            if artifact.source != e.1 {
                 return Ok(())
             }
             let Some((job, resolving)) = directory_job(tx, t, artifact.target.name)? else {
@@ -642,7 +660,10 @@ fn directory_captured(
             let Some(found) = st(store.fetch(tx, t.directory_forks, e.2))? else {
                 return Ok(None)
             }
-            if found.source != e.1 || found.expected != e.3 || option.is_some(found.captured_head) {
+            let DirCapturing = view found.stage else {
+                return Ok(None)
+            }
+            if found.source != e.1 || found.expected != e.3 {
                 return Ok(None)
             }
             let Some((job, _)) = directory_job(tx, t, found.target.name)? else {
@@ -675,7 +696,7 @@ fn directory_captured(
                 }
             }
             let mut work = take found
-            work.captured_head = Some(e.4)
+            work.stage = DirCaptured(e.4)
             st(store.put(mut tx, t.directory_forks, e.2, clone(work)))?
             Ok(Some((take work, take job)))
         },
@@ -765,7 +786,7 @@ fn directory_fork_ran(
             let Some(saved) = st(store.fetch(tx, t.directory_forks, e.1))? else {
                 return Ok(RanNothing)
             }
-            if option.is_none(saved.captured_head) || option.is_some(saved.verified) {
+            if let DirCapturing | DirVerified(..) = view saved.stage {
                 return Ok(RanNothing)
             }
             let Some((job, resolving)) = directory_job(tx, t, saved.target.name)? else {
@@ -780,8 +801,10 @@ fn directory_fork_ran(
             let mut work = take saved
             match view e.2.outcome {
                 ForkSelected(plan) => {
-                    if option.is_some(work.pinned)
-                        || plan.point.token.parent != work.expected
+                    let DirCaptured(head) = view work.stage else {
+                        return Ok(RanNothing)
+                    }
+                    if plan.point.token.parent != work.expected
                         || plan.point.token.capture_attempt != job.handoff.intent.attempt
                         || plan.attempt != job.handoff.intent.attempt
                         || plan.child == work.expected
@@ -803,12 +826,12 @@ fn directory_fork_ran(
                         end_fork(mut tx, t, work.target.name, reason)?
                         return Ok(RanNothing)
                     }
-                    work.pinned = Some(clone(plan))
+                    work.stage = DirPinned(head, clone(plan))
                     st(store.put(mut tx, t.directory_forks, e.1, clone(work)))?
                     Ok(RanNext(directory_fork_command(work, job, e.2.generation)))
                 },
                 ForkVerified(plan, raw) => {
-                    let Some(pinned) = view work.pinned else {
+                    let DirPinned(head, pinned) = view work.stage else {
                         return Ok(RanNothing)
                     }
                     if plan_bytes(plan) != plan_bytes(pinned)
@@ -845,13 +868,13 @@ fn directory_fork_ran(
                     ) else {
                         return Ok(RanNothing)
                     }
-                    work.verified = Some(take verified)
+                    work.stage = DirVerified(head, clone(pinned), take verified)
                     let place = clone(work.target.name)
                     st(store.put(mut tx, t.directory_forks, e.1, work))?
                     Ok(RanVerified(take place))
                 },
                 ForkNeedsCapture => {
-                    let Some(plan) = view work.pinned else {
+                    let DirPinned(_, plan) = view work.stage else {
                         return Ok(RanNothing)
                     }
                     if !result
@@ -866,7 +889,7 @@ fn directory_fork_ran(
                     )))
                 },
                 PinnedForkRefusal(plan, why) => {
-                    let Some(pinned) = view work.pinned else {
+                    let DirPinned(_, pinned) = view work.stage else {
                         return Ok(RanNothing)
                     }
                     if plan_bytes(plan) != plan_bytes(pinned)
@@ -884,12 +907,14 @@ fn directory_fork_ran(
                 },
                 ForkRefusal(why) => {
                     let reason = runner.fork_refused_reply(why)
-                    if option.is_none(work.pinned) && runner.definitive_fork_refusal(reason) {
-                        if resolving {
-                            settle_cut_resolve(mut tx, t, work.target.name, reason)?
-                            return Ok(RanNothing)
+                    if let DirCaptured(_) = view work.stage {
+                        if runner.definitive_fork_refusal(reason) {
+                            if resolving {
+                                settle_cut_resolve(mut tx, t, work.target.name, reason)?
+                                return Ok(RanNothing)
+                            }
+                            end_fork(mut tx, t, work.target.name, reason)?
                         }
-                        end_fork(mut tx, t, work.target.name, reason)?
                     }
                     Ok(RanNothing)
                 },

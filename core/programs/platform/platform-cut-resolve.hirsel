@@ -1,8 +1,12 @@
+type ResolveState: codec + send =
+    ResolveSelecting
+    | ResolveStaging(operator.CutStage)
+    | ResolveDone(Bytes)
+
 type CutResolve: codec + send {
     job: ForkJob,
     mode: places.CutMode,
-    pin: Option[operator.CutPinQuery],
-    answer: Option[Bytes],
+    state: ResolveState,
 }
 
 fn resolve_key(name: String) -> Bytes {
@@ -34,7 +38,7 @@ fn directory_job(
     let Some(open) = st(store.fetch(tx, t.cut_resolves, resolve_key(name)))? else {
         return Ok(None)
     }
-    if option.is_some(open.answer) || option.is_some(open.pin) {
+    let ResolveSelecting = view open.state else {
         return Ok(None)
     }
     Ok(Some((clone(open.job), true)))
@@ -126,14 +130,15 @@ fn cut_known(
     let nonce = resolve_key(name)
     let open = pst(store.fetch(tx, t.cut_resolves, nonce))?
         ?=> |_| PlaceStore(Invalid("a cut receipt without its row"))
-    if let Some(answer) = view open.answer {
-        if answer == runner.fork_refused_reply(SourceMissing) {
-            return Ok(CutMissed(clone(open.job.handoff)))
-        }
-        return Ok(CutKnown(clone(answer)))
-    }
-    if option.is_some(open.pin) {
-        return Ok(CutKnown(place_tag(PLACE_BUSY)))
+    match view open.state {
+        ResolveDone(answer) => {
+            if answer == runner.fork_refused_reply(SourceMissing) {
+                return Ok(CutMissed(clone(open.job.handoff)))
+            }
+            return Ok(CutKnown(clone(answer)))
+        },
+        ResolveStaging(_) => return Ok(CutKnown(place_tag(PLACE_BUSY))),
+        ResolveSelecting => (),
     }
     if !enrolled {
         if let Some(work) = pst(store.fetch(tx, t.directory_forks, nonce))? {
@@ -235,9 +240,7 @@ fn cut_started(
             capture: job.capture_bytes,
             reseal: 0,
             resident: place_planned_bytes(source),
-            captured_head: None,
-            pinned: None,
-            verified: None,
+            stage: DirCapturing,
         )
         pst(store.put(mut tx, t.directory_forks, nonce, clone(work)))?
         started = CutStarted(take work, clone(job))
@@ -252,7 +255,7 @@ fn cut_started(
         mut tx,
         t.cut_resolves,
         nonce,
-        CutResolve(job: take job, mode: clone(mode), pin: None, answer: None),
+        CutResolve(job: take job, mode: clone(mode), state: ResolveSelecting),
     ))?
     Ok(take started)
 }
@@ -276,27 +279,22 @@ fn resolve_directory_point(
     settle_cut_resolve(mut tx, t, name, answer)
 }
 
-fn save_bucket_source(
+fn refuse_bucket_source(
     mut tx: store.Tx,
     t: Tables,
-    tag: Bytes,
-    work: BucketForkSource,
+    destination: String,
+    lapsed: bool,
+    why: Bytes,
 ) -> Result[(), Refused] {
-    let Some(why) = view work.refusal else {
-        return st(store.put(mut tx, t.bucket_fork_sources, tag, clone(work)))
+    if option.is_some(st(store.fetch(tx, t.cut_resolves, resolve_key(destination)))?) {
+        return settle_cut_resolve(mut tx, t, destination, why)
     }
-    if option.is_some(st(store.fetch(tx, t.cut_resolves, resolve_key(work.destination)))?) {
-        return settle_cut_resolve(mut tx, t, work.destination, why)
+    let answer = if lapsed && why == runner.fork_refused_reply(SourceMissing) {
+        runner.fork_refused_reply(CutExpired)
+    } else {
+        clone(why)
     }
-    let answer = match view work.origin {
-        Parent(
-            _,
-            true,
-        ) if why
-            == runner.fork_refused_reply(SourceMissing) => runner.fork_refused_reply(CutExpired),
-        _ => clone(why),
-    }
-    end_fork(mut tx, t, work.destination, answer)
+    end_fork(mut tx, t, destination, answer)
 }
 
 fn settle_cut_resolve(
@@ -308,15 +306,13 @@ fn settle_cut_resolve(
     let Some(take open) = st(store.fetch(tx, t.cut_resolves, resolve_key(name)))? else {
         return Ok(())
     }
-    if option.is_some(open.answer) {
-        return Ok(())
-    }
-    if option.is_none(open.pin) {
-        release_resolve_charges(mut tx, t, open.job)?
+    match view open.state {
+        ResolveDone(_) => return Ok(()),
+        ResolveSelecting => release_resolve_charges(mut tx, t, open.job)?,
+        ResolveStaging(_) => (),
     }
     let mut done = take open
-    done.pin = None
-    done.answer = Some(clone(answer))
+    done.state = ResolveDone(clone(answer))
     st(store.put(mut tx, t.cut_resolves, resolve_key(name), done))
 }
 
@@ -345,7 +341,7 @@ fn probe_cut_disposition(mut h: Host) waits {
     let tag = match next_cut_resolution(h, h.scheduler.resolve_after) {
         Ok(Some((take key, row))) => {
             h.scheduler.resolve_after = Some(clone(key))
-            if option.is_some(row.answer) {
+            if let ResolveDone(_) = view row.state {
                 return
             }
             take key
@@ -368,7 +364,7 @@ fn probe_cut_disposition(mut h: Host) waits {
             let Some(row) = st(store.fetch(tx, e.0.cut_resolves, e.1))? else {
                 return Ok(())
             }
-            if option.is_some(row.answer) {
+            if let ResolveDone(_) = view row.state {
                 return Ok(())
             }
             if !fork_still_approved(tx, e.0, row.job)? {
@@ -400,11 +396,13 @@ fn probe_cut_disposition(mut h: Host) waits {
 fn release_resolve_charges(mut tx: store.Tx, t: Tables, job: ForkJob) -> Result[(), Refused] {
     let tenant = view job.handoff.grant.tenant
     let nonce = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
-    let _ = st(store.delete(mut tx, t.bucket_fork_sources, nonce))?
     if let Some(work) = st(store.fetch(tx, t.directory_forks, nonce))? {
+        let _ = st(store.delete(mut tx, t.bucket_fork_sources, nonce))?
         return queue_fork_cleanup(mut tx, t, nonce, work, false)
     }
-    if !queue_bucket_cleanup(mut tx, t, nonce, job)? {
+    let queued = queue_bucket_cleanup(mut tx, t, nonce, job)?
+    let _ = st(store.delete(mut tx, t.bucket_fork_sources, nonce))?
+    if !queued {
         let mut u = usage_of(tx, t, tenant)?
         u.fork_workers -= 1
         u.fork_capture_bytes -= job.capture_bytes

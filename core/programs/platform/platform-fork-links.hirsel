@@ -14,17 +14,13 @@ type ForkPart {
     cut: List[String],
 }
 
-type ForkCheck =
-    Serve(
-        journal_wire.ForkRole,
-        List[String],
-        List[String],
-        Option[String],
-        Option[(String, List[String])],
-        Inline[u8, 16],
-    )
-    | Deny(bool)
-    | Drop
+type ForkRoleKind =
+    CheckRead(u64, Option[String])
+    | CheckPlan(u64, Option[String])
+    | CheckFound(u64, Option[String], List[String])
+    | CheckCutPlan(Option[String], String, List[String])
+
+type ForkCheck = Serve(ForkRoleKind, List[String], Inline[u8, 16]) | Deny(bool) | Drop
 
 const FORK_PART_BYTES: u64 = journal_wire.FRAME_BYTES - 80
 
@@ -158,7 +154,10 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
     let Some(saved) = st(store.get(rd, store.snapshot(h.db), h.t.bucket_fork_sources, tag))? else {
         return Ok(Drop)
     }
-    let pinned = option.is_some(saved.pinned)
+    let pinned = match view saved.state {
+        SourcePinned(..) => true,
+        _ => false,
+    }
     if offer.generation != h.node.incarnation {
         return Ok(Deny(pinned))
     }
@@ -167,84 +166,71 @@ fn fork_check(h: Host, offer: ForkOffer) -> Result[ForkCheck, Refused] waits {
         let Some(_) = bucket_selection(h, saved)? else {
             return Ok(Drop)
         }
-        let Parent(p, _) = view saved.origin else {
+        let SourceParent(p, _) = view saved.state else {
             return Ok(Drop)
         }
-        let Some((source, _, _, _)) = p.holder else {
+        let Some((source, _, _, _)) = parent_holder(p.progress) else {
             return Ok(Drop)
         }
         if offer.place != source || !reads {
             return Ok(Deny(false))
         }
-        let none: List[String] = list.new()
-        return Ok(Serve(
-            Read(source),
-            clone(offer.closure),
-            take none,
-            fork_pool(h),
-            None,
-            p.query.attempt,
-        ))
+        return Ok(Serve(CheckRead(source, fork_pool(h)), clone(offer.closure), p.query.attempt))
+    }
+    let SourcePinned(origin: pinned_origin, plan: pinned_plan, ..) = view saved.state else {
+        return Ok(Drop)
     }
     let Some(work) = founder_work(h, tag, false)? else {
         return Ok(Drop)
     }
     let f = view work.founder
-    if option.is_some(f.published) || option.is_some(f.founded) || option.is_some(f.failed) {
-        return Ok(Drop)
-    }
-    match view f.keys {
-        None => {
+    match view f.stage {
+        FounderPlanning => {
             if offer.place != 0 || !reads {
                 return Ok(Deny(true))
             }
-            let none: List[String] = list.new()
-            match (view work.origin, view saved.origin) {
+            match (view work.origin, pinned_origin) {
                 (
                     Holder(_, parent, _),
-                    Parent(p, _),
+                    PinnedParent(p, _),
                 ) => Ok(Serve(
-                    Plan(parent),
+                    CheckPlan(parent, fork_pool(h)),
                     clone(offer.closure),
-                    take none,
-                    fork_pool(h),
-                    None,
                     p.query.attempt,
                 )),
                 (
                     Staged(root),
-                    CutOpened(find, opened),
+                    PinnedCut(find, opened),
                 ) => Ok(Serve(
-                    CutPlan,
+                    CheckCutPlan(clone(work.pool), string.from(root), clone(opened.names)),
                     clone(offer.closure),
-                    take none,
-                    clone(work.pool),
-                    Some((string.from(root), clone(opened.names))),
                     find.nonce,
                 )),
                 _ => Ok(Drop),
             }
         },
-        Some(keys) => {
-            if f.pool != work.pool {
+        FounderPlanned(keys: keys, pool: f_pool, ..) => {
+            if f_pool != work.pool {
                 return Ok(Drop)
             }
             if offer.place == 0
                 || work.held != Some(offer.place)
-                || f.place != offer.place
+                || f.place != Some(offer.place)
                 || !charges_all(f.charged, keys)
                 || reads {
                 return Ok(Deny(true))
             }
             Ok(Serve(
-                Found(offer.place),
+                CheckFound(offer.place, clone(work.pool), clone(keys.pool)),
                 clone(keys.place),
-                clone(keys.pool),
-                clone(work.pool),
-                None,
-                (option.unwrap(clone(saved.pinned))).attempt,
+                pinned_plan.attempt,
             ))
         },
+        FounderCutPublishing(..)
+            | FounderCutDrained(..)
+            | FounderFounded(..)
+            | FounderOrdered(..)
+            | FounderFailed(..) => Ok(Drop),
     }
 }
 
@@ -260,39 +246,82 @@ fn refuse_fork(
         return Ok(())
     }
     if !pinned {
-        if option.is_some(saved.pinned) || option.is_some(saved.refusal) {
-            return Ok(())
+        let lapsed = match view saved.state {
+            SourcePinned(..) => return Ok(()),
+            SourceParent(_, l) => l,
+            SourceParentPending(_, l) => l,
+            SourceCutAsked(_) => false,
         }
-        let mut work = take saved
-        work.refusal = Some(runner.fork_refused_reply(why))
         let made = store.run(
             mut h.db,
             None,
-            (store.copy_env(h.t), clone(tag), take work),
-            fn(mut tx: store.Tx, e: (Tables, Bytes, BucketForkSource)) -> Result[(), Refused] {
-                save_bucket_source(mut tx, e.0, e.1, e.2)
+            (
+                store.copy_env(h.t),
+                string.from(saved.destination),
+                lapsed,
+                runner.fork_refused_reply(why),
+            ),
+            fn(mut tx: store.Tx, e: (Tables, String, bool, Bytes)) -> Result[(), Refused] {
+                refuse_bucket_source(mut tx, e.0, e.1, e.2, e.3)
             },
         )
         return decided(mut h, take made)
     }
-    let Some(founder) = st(store.get(rd, snap, h.t.bucket_founders, tag))? else {
+    let SourcePinned(founder: founder, ..) = view saved.state else {
         return Ok(())
     }
-    if option.is_some(founder.founded) || option.is_some(founder.failed) {
+    if let FounderFounded(..) | FounderOrdered(..) | FounderFailed(..) = view founder.stage {
         return Ok(())
     }
-    let mut f = take founder
-    f.failed = Some(clone(why))
     let made = store.run(
         mut h.db,
         None,
-        (store.copy_env(h.t), clone(tag), take f, clone(why), string.from(saved.destination)),
+        (store.copy_env(h.t), clone(tag), clone(why), string.from(saved.destination)),
         fn(
             mut tx: store.Tx,
-            e: (Tables, Bytes, BucketFounder, places.ForkRefused, String),
+            e: (Tables, Bytes, places.ForkRefused, String),
         ) -> Result[(), Refused] {
-            st(store.put(mut tx, e.0.bucket_founders, e.1, clone(e.2)))?
-            refuse_bucket_founder(mut tx, e.0, e.4, clone(e.3))
+            let Some(take source) = st(store.fetch(tx, e.0.bucket_fork_sources, e.1))? else {
+                return Ok(())
+            }
+            let BucketForkSource(
+                destination: take destination,
+                reader: take reader,
+                state: take state,
+            ) = take source
+            let SourcePinned(
+                origin: take origin,
+                plan: take plan,
+                founder: take f,
+                number: take number,
+            ) = take state else {
+                return Ok(())
+            }
+            if let FounderFounded(..) | FounderOrdered(..) | FounderFailed(..) = view f.stage {
+                return Ok(())
+            }
+            let BucketFounder(place: f_place, charged: take f_charged, ..) = take f
+            let failed = BucketFounder(
+                place: f_place,
+                charged: take f_charged,
+                stage: FounderFailed(clone(e.2)),
+            )
+            st(store.put(
+                mut tx,
+                e.0.bucket_fork_sources,
+                e.1,
+                BucketForkSource(
+                    destination: take destination,
+                    reader: take reader,
+                    state: SourcePinned(
+                        origin: take origin,
+                        plan: take plan,
+                        founder: take failed,
+                        number: take number,
+                    ),
+                ),
+            ))?
+            refuse_bucket_founder(mut tx, e.0, e.3, clone(e.2))
         },
     )
     decided(mut h, take made)
@@ -335,10 +364,23 @@ fn serve_fork(mut h: Host, mut requests: List[launcher.Request]) -> journal_wire
         Error(_) => Drop,
     }
     match take check {
-        Serve(role, take names, take pool_names, take pool, take cut, attempt) => {
-            let pinned = match role {
-                Read(_) => false,
+        Serve(take kind, take names, attempt) => {
+            let pinned = match view kind {
+                CheckRead(..) => false,
                 _ => true,
+            }
+            let (
+                pool_names,
+                pool,
+                cut,
+            ): (List[String], Option[String], Option[(String, List[String])]) = match view kind {
+                CheckRead(_, pool) | CheckPlan(_, pool) => (list.new(), clone(pool), None),
+                CheckFound(_, pool, pool_keys) => (clone(pool_keys), clone(pool), None),
+                CheckCutPlan(
+                    pool,
+                    root,
+                    cut_keys,
+                ) => (list.new(), clone(pool), Some((string.from(root), clone(cut_keys)))),
             }
             let Some(take parts) = fork_parts(names, pool_names, pool, cut) else {
                 end_fork_transfer(mut h, pinned, Some(Unsupported), "fork terms", mut requests)
@@ -348,18 +390,32 @@ fn serve_fork(mut h: Host, mut requests: List[launcher.Request]) -> journal_wire
                 return Idle
             }
             let mut held = take offer
+            let role: journal_wire.ForkRole = match take kind {
+                CheckRead(place, take pool) => Read(place, take pool),
+                CheckPlan(place, take pool) => Plan(place, take pool),
+                CheckFound(place, take pool, _) => Found(
+                    place,
+                    match take pool {
+                        Some(
+                            take root,
+                        ) => Some(journal_wire.ForkPoolPart(root: take root, part: list.new())),
+                        None => None,
+                    },
+                ),
+                CheckCutPlan(
+                    take pool,
+                    take root,
+                    _,
+                ) => CutPlan(
+                    take pool,
+                    journal_wire.ForkCutPart(root: take root, part: list.new()),
+                ),
+            }
             let terms = journal_wire.ForkTerms(
                 attempt,
                 generation: held.generation,
-                role,
-                pool: take pool,
-                cut: match take cut {
-                    Some((take root, _)) => Some(take root),
-                    None => None
-                },
-                cut_part: list.new(),
+                role: take role,
                 part: list.new(),
-                pool_part: list.new(),
                 last: false,
             )
             held.serving = Some(take terms)
@@ -392,12 +448,33 @@ fn next_fork_part(mut h: Host, transfer: u64) -> journal_wire.Answer {
         h.journal.fork = Some(take held)
         return Idle
     }
-    let mut next = take terms
+    let journal_wire.ForkTerms(
+        attempt: attempt,
+        generation: generation,
+        role: take role,
+        ..,
+    ) = take terms
     let ForkPart(place: take place, pool: take pool, cut: take cut) = list.remove(mut held.parts, 0)
-    next.part = take place
-    next.pool_part = take pool
-    next.cut_part = take cut
-    next.last = list.len(held.parts) == 0
+    let next_role: journal_wire.ForkRole = match take role {
+        Read(p, take pool_root) => Read(p, take pool_root),
+        Plan(p, take pool_root) => Plan(p, take pool_root),
+        Found(
+            p,
+            Some(journal_wire.ForkPoolPart(root: take root, ..)),
+        ) => Found(p, Some(journal_wire.ForkPoolPart(root: take root, part: take pool))),
+        Found(p, None) => Found(p, None),
+        CutPlan(
+            take pool_root,
+            journal_wire.ForkCutPart(root: take root, ..),
+        ) => CutPlan(take pool_root, journal_wire.ForkCutPart(root: take root, part: take cut)),
+    }
+    let next = journal_wire.ForkTerms(
+        attempt,
+        generation,
+        role: take next_role,
+        part: take place,
+        last: list.len(held.parts) == 0,
+    )
     h.journal.fork = Some(take held)
     ServeFork(transfer, take next)
 }
@@ -408,16 +485,18 @@ fn fork_verdict(
     refused: Option[journal_wire.ForkLinkRefusal],
     mut requests: List[launcher.Request],
 ) waits {
-    let (role, sent) = match view h.journal.fork {
+    let (pinned, sent) = match view h.journal.fork {
         Some(offer) if offer.transfer == transfer => match view offer.serving {
-            Some(terms) => (clone(terms.role), list.len(offer.parts) == 0),
+            Some(terms) => (
+                match view terms.role {
+                    Read(..) => false,
+                    _ => true,
+                },
+                list.len(offer.parts) == 0,
+            ),
             None => return,
         },
         _ => return,
-    }
-    let pinned = match role {
-        Read(_) => false,
-        _ => true,
     }
     match refused {
         None if sent => {

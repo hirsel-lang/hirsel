@@ -1,40 +1,57 @@
+type FounderCutInspection: codec + send {
+    output: store.CutOutput,
+    digest: Inline[u8, 32],
+}
+
+type FounderStage: codec + send =
+    FounderPlanning
+    | FounderPlanned(keys: store.FounderKeys, pool: Option[String], output: Option[store.CutOutput])
+    | FounderCutPublishing(output: store.CutOutput, claim: store.Claim)
+    | FounderCutDrained(output: store.CutOutput, claim: store.Claim)
+    | FounderFounded(
+        claim: store.Claim,
+        describe: Bytes,
+        seat: ForkSeat,
+        inspection: Option[FounderCutInspection],
+    )
+    | FounderOrdered(
+        claim: store.Claim,
+        describe: Bytes,
+        seat: ForkSeat,
+        inspection: Option[FounderCutInspection],
+        order: Bytes,
+    )
+    | FounderFailed(places.ForkRefused)
+
 type BucketFounder: codec + send {
-    keys: Option[store.FounderKeys],
-    pool: Option[String],
-    place: u64,
+    place: Option[u64],
     charged: store.FounderKeys,
-    output: Option[store.CutOutput],
-    published: Option[store.Claim],
-    drained: bool,
-    inspection: Option[Inline[u8, 32]],
-    founded: Option[(store.Claim, Bytes)],
-    failed: Option[places.ForkRefused],
-    seat: Option[ForkSeat],
-    order: Option[Bytes],
+    stage: FounderStage,
 }
 
 fn opened_founder() -> BucketFounder {
     BucketFounder(
-        keys: None,
-        pool: None,
-        place: 0,
-        output: None,
-        published: None,
-        drained: false,
-        inspection: None,
+        place: None,
         charged: store.FounderKeys(place: list.new(), pool: list.new()),
-        founded: None,
-        failed: None,
-        seat: None,
-        order: None,
+        stage: FounderPlanning,
     )
+}
+
+fn founder_output(stage: FounderStage) -> Option[store.CutOutput] {
+    match view stage {
+        FounderPlanned(output: o, ..) => clone(o),
+        FounderCutPublishing(output: o, ..) | FounderCutDrained(output: o, ..) => Some(clone(o)),
+        FounderFounded(inspection: Some(i), ..)
+            | FounderOrdered(inspection: Some(i), ..) => Some(clone(i.output)),
+        _ => None,
+    }
 }
 
 fn founded_seat(h: Host, tag: Bytes, describe: Bytes) -> Result[Option[ForkSeat], Refused] waits {
     let rd = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let saved = st(store.get(rd, snap, h.t.bucket_fork_sources, tag))? ?=> |_| Unknown
-    let Some(plan) = view saved.pinned else {
+    let SourcePinned(origin: origin, plan: plan, ..) = view saved.state else {
         return Ok(None)
     }
     let job = st(store.get(rd, snap, h.t.fork_jobs, saved.destination))? ?=> |_| Unknown
@@ -43,15 +60,14 @@ fn founded_seat(h: Host, tag: Bytes, describe: Bytes) -> Result[Option[ForkSeat]
         || !result.is_ok(approved_fork_point(line, job.handoff.grant.template, plan.point)) {
         return Ok(None)
     }
-    let source: ForkSeen = match view saved.origin {
-        Parent(..) => {
+    let source: ForkSeen = match origin {
+        PinnedParent(..) => {
             let Some((incarnation, _)) = job.source else {
                 return Ok(None)
             }
             SeenParent(incarnation)
         },
-        CutOpened(_, o) => SeenPin(o.generation),
-        _ => return Ok(None),
+        PinnedCut(_, o) => SeenPin(o.generation),
     }
     let target = group_of(saved.destination, job.incarnation)
     Ok(verified_fork_seat(line, job, source, target, plan, describe))
@@ -62,32 +78,36 @@ fn bucket_finish(
     t: Tables,
     tag: Bytes,
 ) -> Result[Option[operator.ForkFinish], Refused] {
-    let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
-        return Ok(None)
-    }
     let Some(source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
         return Ok(None)
     }
-    let Some(plan) = view source.pinned else {
+    let SourcePinned(
+        plan: plan,
+        founder: founder,
+        number: Some(IssuedNumber(q, Some(_))),
+        ..,
+    ) = view source.state else {
         return Ok(None)
     }
-    let Some(founder) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+    let FounderFounded(
+        claim: claim,
+        seat: seat,
+        inspection: inspection,
+        ..,
+    ) = view founder.stage else {
         return Ok(None)
     }
-    let Some((claim, _)) = view founder.founded else {
-        return Ok(None)
-    }
-    let Some(seat) = view founder.seat else {
-        return Ok(None)
-    }
-    if option.is_some(founder.failed) || founder.place != q.place {
+    if founder.place != Some(q.place) {
         return Ok(None)
     }
     Ok(Some(operator.ForkFinish(
         reservation: clone(q),
         plan: plan_bytes(plan),
         predecessor: clone(claim),
-        inspection: clone(founder.inspection),
+        inspection: match view inspection {
+            Some(i) => Some(i.digest),
+            None => None,
+        },
         receipt: seat.receipt,
     )))
 }
@@ -104,28 +124,91 @@ fn record_fork_order(
     if bucket_finish(tx, t, tag)? != Some(clone(body)) {
         return Ok(None)
     }
-    let Some(take found) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+    let Some(take source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
         return Ok(None)
     }
-    if option.is_some(found.order) {
+    let BucketForkSource(
+        destination: take destination,
+        reader: take reader,
+        state: take state,
+    ) = take source
+    let SourcePinned(
+        origin: take origin,
+        plan: take plan,
+        founder: take found,
+        number: take number,
+    ) = take state else {
         return Ok(None)
     }
-    let source = st(store.fetch(tx, t.bucket_fork_sources, tag))? ?=> |_| Unknown
+    let BucketFounder(
+        place: found_place,
+        charged: take found_charged,
+        stage: take found_stage,
+    ) = take found
+    let FounderFounded(
+        claim: take claim,
+        describe: take describe,
+        seat: take seat,
+        inspection: take inspection,
+    ) = take found_stage else {
+        return Ok(None)
+    }
+    let dest_name = clone(destination)
     let refusal: places.ForkRefused = match why {
         None => {
-            let mut f = take found
-            f.order = Some(clone(proof))
-            st(store.put(mut tx, t.bucket_founders, tag, f))?
-            return Ok(Some(string.from(source.destination)))
+            let updated_founder = BucketFounder(
+                place: found_place,
+                charged: take found_charged,
+                stage: FounderOrdered(
+                    claim: take claim,
+                    describe: take describe,
+                    seat: take seat,
+                    inspection: take inspection,
+                    order: clone(proof),
+                ),
+            )
+            st(store.put(
+                mut tx,
+                t.bucket_fork_sources,
+                tag,
+                BucketForkSource(
+                    destination: take destination,
+                    reader: take reader,
+                    state: SourcePinned(
+                        origin: take origin,
+                        plan: take plan,
+                        founder: take updated_founder,
+                        number: take number,
+                    ),
+                ),
+            ))?
+            return Ok(Some(take dest_name))
         },
         Some(SeatUnavailable) => return Ok(None),
         Some(SeatDenied) => Denied,
         Some(SeatConflict) => Conflict,
     }
-    let mut f = take found
-    f.failed = Some(clone(refusal))
-    st(store.put(mut tx, t.bucket_founders, tag, f))?
-    refuse_bucket_founder(mut tx, t, source.destination, refusal)?
+    let failed_founder = BucketFounder(
+        place: found_place,
+        charged: take found_charged,
+        stage: FounderFailed(clone(refusal)),
+    )
+    st(store.put(
+        mut tx,
+        t.bucket_fork_sources,
+        tag,
+        BucketForkSource(
+            destination: take destination,
+            reader: take reader,
+            state: SourcePinned(
+                origin: take origin,
+                plan: take plan,
+                founder: take failed_founder,
+                number: take number,
+            ),
+        ),
+    ))?
+    refuse_bucket_founder(mut tx, t, dest_name, refusal)?
     Ok(None)
 }
 
@@ -241,20 +324,33 @@ fn charge_founder(
     pool: Option[String],
     prefix: String,
 ) -> Result[bool, Refused] {
-    let Some(take row) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+    let Some(take source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
         return Ok(false)
     }
-    let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
+    let BucketForkSource(
+        destination: take destination,
+        reader: take reader,
+        state: take state,
+    ) = take source
+    let SourcePinned(
+        origin: take origin,
+        plan: take plan,
+        founder: take row,
+        number: Some(IssuedNumber(q, Some(proof))),
+    ) = take state else {
+        return Ok(false)
+    }
+    let FounderPlanned(keys: saved_keys, pool: saved_pool, ..) = view row.stage else {
         return Ok(false)
     }
     if q.place != place
-        || (row.place != 0 && row.place != place)
-        || row.keys != Some(clone(keys))
-        || row.pool != pool {
+        || (option.is_some(row.place) && row.place != Some(place))
+        || saved_keys != keys
+        || saved_pool != pool {
         return Ok(false)
     }
     let mut debt = take row
-    debt.place = place
+    debt.place = Some(place)
     charge_more(mut debt.charged.place, keys.place)
     charge_more(mut debt.charged.pool, keys.pool)
     if let Error(
@@ -272,12 +368,41 @@ fn charge_founder(
             ForkTooLarge => Full(ForkPhysicalBytes),
             _ => Denied
         }
-        debt.failed = Some(clone(refusal))
-        st(store.put(mut tx, t.bucket_founders, tag, debt))?
-        refuse_bucket_founder(mut tx, t, q.group, refusal)?
+        let group = string.from(q.group)
+        debt.stage = FounderFailed(clone(refusal))
+        st(store.put(
+            mut tx,
+            t.bucket_fork_sources,
+            tag,
+            BucketForkSource(
+                destination: take destination,
+                reader: take reader,
+                state: SourcePinned(
+                    origin: take origin,
+                    plan: take plan,
+                    founder: take debt,
+                    number: Some(IssuedNumber(q, Some(proof))),
+                ),
+            ),
+        ))?
+        refuse_bucket_founder(mut tx, t, group, refusal)?
         return Ok(false)
     }
-    st(store.put(mut tx, t.bucket_founders, tag, debt))?
+    st(store.put(
+        mut tx,
+        t.bucket_fork_sources,
+        tag,
+        BucketForkSource(
+            destination: take destination,
+            reader: take reader,
+            state: SourcePinned(
+                origin: take origin,
+                plan: take plan,
+                founder: take debt,
+                number: Some(IssuedNumber(q, Some(proof))),
+            ),
+        ),
+    ))?
     Ok(true)
 }
 
@@ -304,13 +429,12 @@ fn founder_work(
     let Some(saved) = st(store.get(rd, snap, h.t.bucket_fork_sources, tag))? else {
         return Ok(None)
     }
-    let Some(founder) = st(store.get(rd, snap, h.t.bucket_founders, tag))? else {
-        return Ok(None)
-    }
-    let Some(plan) = view saved.pinned else {
-        return Ok(None)
-    }
-    if option.is_some(saved.refusal) {
+    let SourcePinned(
+        origin: pinned_origin,
+        plan: plan,
+        founder: founder,
+        number: number,
+    ) = view saved.state else {
         return Ok(None)
     }
     let Some(job) = st(store.get(rd, snap, h.t.fork_jobs, saved.destination))? else {
@@ -318,8 +442,7 @@ fn founder_work(
     }
     let line = approved_fork_line(h, job.handoff.grant)?
     let tenant = string.from(job.handoff.grant.tenant)
-    let number = st(store.get(rd, snap, h.t.fork_numbers, tag))?
-    let (held, tag_pool) = match view number {
+    let (held, tag_pool) = match number {
         Some(IssuedNumber(q, Some(_))) => (Some(q.place), clone(q.pool)),
         Some(IssuedNumber(q, None)) => (None, clone(q.pool)),
         _ => (None, journal_pool_offer(h, tenant)),
@@ -327,24 +450,28 @@ fn founder_work(
     let Ok(pool) = journal_pool_root(h, tag_pool) else {
         return Ok(None)
     }
-    let (origin, resident) = match view saved.origin {
-        Parent(p, _) => {
-            let Some(child) = view p.issued else {
+    let is_planning = match view founder.stage {
+        FounderPlanning => true,
+        _ => false,
+    }
+    let (origin, resident) = match pinned_origin {
+        PinnedParent(p, _) => {
+            let Some(child) = parent_issued(p.progress) else {
                 return Ok(None)
             }
-            let Some((place, _, _, _)) = p.holder else {
+            let Some((place, _, _, _)) = parent_holder(p.progress) else {
                 return Ok(None)
             }
             let Serving(gen) = child.role else {
                 return Ok(None)
             }
             if !plan_reply && serving_ready(h, p.query.group) != Some(gen) {
-                let Some(IssuedNumber(q, Some(_))) = view number else {
+                let Some(IssuedNumber(q, Some(_))) = number else {
                     return Ok(None)
                 }
                 if q.incarnation != h.node.incarnation
                     || enrolled(h) != Some(q.node)
-                    || option.is_none(founder.keys) {
+                    || is_planning {
                     return Ok(None)
                 }
             }
@@ -353,26 +480,32 @@ fn founder_work(
                 fleet: clone(p.query.fleet),
                 scope: clone(p.query.scope),
             )
-            (Holder(clone(child), place, take identity), place_planned_bytes(source))
+            (Holder(take child, place, take identity), place_planned_bytes(source))
         },
-        CutOpened(f, o) => {
+        PinnedCut(f, o) => {
             if journal_pool_offer(h, job.handoff.grant.tenant) != f.tenant {
                 return Ok(None)
             }
             let root = journal_cut_root(h, f, o.generation)?
             (Staged(take root), o.resident)
         },
-        _ => return Ok(None),
     }
     let image = fork_assembly(line, job) ?=> |_| Unknown
-    let payload = founder_job(origin, founder.output, plan, job, resident, clone(pool))
+    let payload = founder_job(
+        origin,
+        founder_output(founder.stage),
+        plan,
+        job,
+        resident,
+        clone(pool),
+    )
     Ok(Some(FounderWork(
         origin: take origin,
         target: group_of(saved.destination, job.incarnation),
         tenant: take tenant,
         image: take image,
         job: take payload,
-        founder: take founder,
+        founder: clone(founder),
         held,
         pool,
     )))
@@ -397,41 +530,78 @@ fn dispatch_founder(
         pool: pool,
     ) = work
     let f = view founder
-    if option.is_some(f.published) && !f.drained && option.is_none(h.journal.drain) {
-        h.journal.drain = Some((clone(tag), f.place))
+    if let FounderCutPublishing(..) = view f.stage {
+        if let Some(p) = f.place {
+            if option.is_none(h.journal.drain) {
+                h.journal.drain = Some((clone(tag), p))
+            }
+        }
     }
-    if option.is_some(f.published) || option.is_some(f.founded) || option.is_some(f.failed) {
-        return Ok(())
-    }
-    let (place, keys) = match view f.keys {
-        None => {
+    let (place, keys) = match view f.stage {
+        FounderPlanning => {
             let none: List[String] = list.new()
             (0u64, take none)
         },
-        Some(keys) => {
+        FounderPlanned(keys: keys, pool: f_pool, ..) => {
             let Some(p) = held else {
                 return Ok(())
             }
-            if f.pool != pool {
+            if f_pool != pool {
                 let made = store.run(
                     mut h.db,
                     None,
-                    (store.copy_env(h.t), clone(tag), clone(pool)),
+                    (store.copy_env(h.t.bucket_fork_sources), clone(tag), clone(pool)),
                     fn(
                         mut tx: store.Tx,
-                        e: (Tables, Bytes, Option[String]),
+                        e: (store.Table[Bytes, BucketForkSource], Bytes, Option[String]),
                     ) -> Result[bool, Refused] {
-                        let Some(take row) = st(store.fetch(tx, e.0.bucket_founders, e.1))? else {
+                        let Some(take source) = st(store.fetch(tx, e.0, e.1))? else {
                             return Ok(false)
                         }
-                        if option.is_none(row.keys) || row.pool == e.2 {
+                        let BucketForkSource(
+                            destination: take destination,
+                            reader: take reader,
+                            state: take state,
+                        ) = take source
+                        let SourcePinned(
+                            origin: take origin,
+                            plan: take plan,
+                            founder: take row,
+                            number: take number,
+                        ) = take state else {
                             return Ok(false)
                         }
-                        let mut again = take row
-                        again.keys = None
-                        again.output = None
-                        again.pool = None
-                        st(store.put(mut tx, e.0.bucket_founders, e.1, again))?
+                        let FounderPlanned(pool: saved_pool, ..) = view row.stage else {
+                            return Ok(false)
+                        }
+                        if saved_pool == e.2 {
+                            return Ok(false)
+                        }
+                        let BucketFounder(
+                            place: row_place,
+                            charged: take row_charged,
+                            ..,
+                        ) = take row
+                        let again = BucketFounder(
+                            place: row_place,
+                            charged: take row_charged,
+                            stage: FounderPlanning,
+                        )
+                        st(store.put(
+                            mut tx,
+                            e.0,
+                            e.1,
+                            BucketForkSource(
+                                destination: take destination,
+                                reader: take reader,
+                                state: SourcePinned(
+                                    origin: take origin,
+                                    plan: take plan,
+                                    founder: take again,
+                                    number: take number,
+                                ),
+                            ),
+                        ))?
                         Ok(true)
                     },
                 )
@@ -441,7 +611,7 @@ fn dispatch_founder(
                 let none: List[String] = list.new()
                 (0u64, take none)
             } else {
-                if f.place != p || !charges_all(f.charged, keys) {
+                if f.place != Some(p) || !charges_all(f.charged, keys) {
                     let Some(seed) = pinned_seed(h) else {
                         return Ok(())
                     }
@@ -470,6 +640,11 @@ fn dispatch_founder(
                 (p, clone(keys.place))
             }
         },
+        FounderCutPublishing(..)
+            | FounderCutDrained(..)
+            | FounderFounded(..)
+            | FounderOrdered(..)
+            | FounderFailed(..) => return Ok(()),
     }
     let read_pool = match place {
         0 => fork_pool_text(h),
@@ -551,8 +726,18 @@ fn record_founder(
         std.codec.decode(co, list.slice(raw, 32, list.len(raw))) ?=> |_| Unknown
     }
     let mut f = clone(work.founder)
-    if option.is_some(f.published) || option.is_some(f.founded) || option.is_some(f.failed) {
-        return Ok(false)
+    let planned_output: Option[store.CutOutput] = match view f.stage {
+        FounderPlanning => None,
+        FounderPlanned(output: o, ..) => clone(o),
+        FounderCutPublishing(..)
+            | FounderCutDrained(..)
+            | FounderFounded(..)
+            | FounderOrdered(..)
+            | FounderFailed(..) => return Ok(false),
+    }
+    let is_planned = match view f.stage {
+        FounderPlanned(..) => true,
+        _ => false,
     }
     let mut refused: Option[places.ForkRefused] = None
     match take outcome {
@@ -563,7 +748,7 @@ fn record_founder(
             let co: std.codec.Codec[runner.BucketFounderJob] = std.codec.of()
             let job = std.codec.decode(co, work.job) ?=> |_| Unknown
             if place != 0
-                || option.is_some(f.keys)
+                || is_planned
                 || output.plan != store.fork_plan_digest(job.plan)
                 || option.is_none(job.pool)
                 || job.reseal != 0
@@ -571,69 +756,71 @@ fn record_founder(
                 return Ok(false)
             }
             if list.len(keys.place) + list.len(keys.pool) > s3.LINK_KEYS_MAX {
-                f.failed = Some(Full(ForkPhysicalBytes))
+                f.stage = FounderFailed(Full(ForkPhysicalBytes))
                 refused = Some(Full(ForkPhysicalBytes))
             } else {
-                f.output = Some(take output)
-                f.keys = Some(take keys)
-                f.pool = clone(work.pool)
+                f
+                    .stage = FounderPlanned(
+                    keys: take keys,
+                    pool: clone(work.pool),
+                    output: Some(take output),
+                )
             }
         },
         CutPublished(take claim) => {
             let Staged(_) = view work.origin else {
                 return Ok(false)
             }
-            if place == 0 || place != f.place || option.is_none(f.output) {
+            let Some(take output) = take planned_output else {
                 return Ok(false)
             }
-            f.published = Some(take claim)
+            if place == 0 || f.place != Some(place) {
+                return Ok(false)
+            }
+            f.stage = FounderCutPublishing(output: take output, claim: take claim)
         },
         BucketWriteKeys(take keys) => {
             let Holder(..) = view work.origin else {
                 return Ok(false)
             }
-            if place != 0 || option.is_some(f.keys) || list.len(keys.place) == 0 {
+            if place != 0 || is_planned || list.len(keys.place) == 0 {
                 return Ok(false)
             }
             if option.is_none(work.pool) && list.len(keys.pool) != 0 {
                 return Ok(false)
             }
-            f.keys = Some(take keys)
-            f.pool = clone(work.pool)
+            f.stage = FounderPlanned(keys: take keys, pool: clone(work.pool), output: None)
         },
         BucketFounded(claim, describe) => {
             let Holder(..) = view work.origin else {
                 return Ok(false)
             }
-            if place == 0 || place != f.place {
+            if place == 0 || f.place != Some(place) {
                 return Ok(false)
             }
             match founded_seat(h, tag, clone(describe))? {
                 Some(take seat) => {
-                    f.seat = Some(take seat)
-                    f.founded = Some((claim, describe))
+                    f.stage = FounderFounded(claim, describe, seat: take seat, inspection: None)
                 },
                 None => {
-                    f.failed = Some(Unverified)
+                    f.stage = FounderFailed(Unverified)
                     refused = Some(Unverified)
                 },
             }
         },
         ReadPinnedSource => {
-            if place == 0 || place != f.place {
+            if place == 0 || f.place != Some(place) {
                 return Ok(false)
             }
-            f.keys = None
-            f.output = None
-            f.pool = None
+            f.stage = FounderPlanning
         },
         BucketFoundationRefused(why) => {
-            if (place == 0 && option.is_some(f.keys))
-                || (place != 0 && place != f.place)
+            if (place == 0 && is_planned)
+                || (place != 0 && f.place != Some(place))
                 || !runner.terminal_fork_refusal(why) {
                 return Ok(false)
             }
-            f.failed = Some(clone(why))
+            f.stage = FounderFailed(clone(why))
             refused = Some(why)
         },
     }
@@ -648,10 +835,23 @@ fn record_founder(
             mut tx: store.Tx,
             e: (Tables, Bytes, BucketFounder, Option[places.ForkRefused], String),
         ) -> Result[(), Refused] {
-            if let Some(_) = view e.2.published {
-                let Some(output) = view e.2.output else {
-                    return Error(Unknown)
-                }
+            let Some(take source) = st(store.fetch(tx, e.0.bucket_fork_sources, e.1))? else {
+                return Ok(())
+            }
+            let BucketForkSource(
+                destination: take destination,
+                reader: take reader,
+                state: take state,
+            ) = take source
+            let SourcePinned(
+                origin: take origin,
+                plan: take plan,
+                number: take number,
+                ..,
+            ) = take state else {
+                return Ok(())
+            }
+            if let FounderCutPublishing(output: output, ..) = view e.2.stage {
                 let Some(take previous) = st(store.fetch(tx, e.0.fork_jobs, e.4))? else {
                     return Ok(())
                 }
@@ -666,7 +866,21 @@ fn record_founder(
                 st(store.put(mut tx, e.0.usage, tenant, usage))?
                 st(store.put(mut tx, e.0.fork_jobs, e.4, job))?
             }
-            st(store.put(mut tx, e.0.bucket_founders, e.1, clone(e.2)))?
+            st(store.put(
+                mut tx,
+                e.0.bucket_fork_sources,
+                e.1,
+                BucketForkSource(
+                    destination: take destination,
+                    reader: take reader,
+                    state: SourcePinned(
+                        origin: take origin,
+                        plan: take plan,
+                        founder: clone(e.2),
+                        number: take number,
+                    ),
+                ),
+            ))?
             if let Some(why) = view e.3 {
                 refuse_bucket_founder(mut tx, e.0, e.4, clone(why))?
             }
@@ -705,15 +919,19 @@ fn next_founder(h: Host, after: Option[Bytes]) -> Result[Option[Bytes], Refused]
         None => Unbounded,
     }
     let snap = store.snapshot(h.db)
-    let mut scan = st(store.scan(rd, snap, h.t.bucket_founders, first, Unbounded))?
-    if let Some((tag, _)) = st(store.next(rd, mut scan))? {
-        return Ok(Some(take tag))
+    let mut scan = st(store.scan(rd, snap, h.t.bucket_fork_sources, first, Unbounded))?
+    while let Some((tag, row)) = st(store.next(rd, mut scan))? forever {
+        if let SourcePinned(..) = view row.state {
+            return Ok(Some(take tag))
+        }
     }
-    let mut again = st(store.scan(rd, snap, h.t.bucket_founders, Unbounded, Unbounded))?
-    let Some((tag, _)) = st(store.next(rd, mut again))? else {
-        return Ok(None)
+    let mut again = st(store.scan(rd, snap, h.t.bucket_fork_sources, Unbounded, Unbounded))?
+    while let Some((tag, row)) = st(store.next(rd, mut again))? forever {
+        if let SourcePinned(..) = view row.state {
+            return Ok(Some(take tag))
+        }
     }
-    Ok(Some(take tag))
+    Ok(None)
 }
 
 fn schedule_bucket_founder(mut h: Host, mut out: List[launcher.Request]) waits {

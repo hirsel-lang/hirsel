@@ -4,15 +4,15 @@ type ForkNumber: codec + send =
     | NumbersExhausted
 
 fn forget_fork_number(mut tx: store.Tx, t: Tables, tag: Bytes) -> Result[(), Refused] {
-    let _ = st(store.delete(mut tx, t.fork_numbers, tag))?
     let _ = st(store.delete(mut tx, t.bucket_fork_sources, tag))?
-    let _ = st(store.delete(mut tx, t.bucket_founders, tag))?
     Ok(())
 }
 
 fn withdraw_fork_number(mut tx: store.Tx, t: Tables, tag: Bytes) -> Result[(), Refused] {
-    if let Some(IssuedNumber(..)) = st(store.fetch(tx, t.fork_numbers, tag))? {
-        return Ok(())
+    if let Some(source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? {
+        if let SourcePinned(number: Some(IssuedNumber(..)), ..) = view source.state {
+            return Ok(())
+        }
     }
     forget_fork_number(mut tx, t, tag)
 }
@@ -20,11 +20,11 @@ fn withdraw_fork_number(mut tx: store.Tx, t: Tables, tag: Bytes) -> Result[(), R
 fn fork_number_authorized(
     tx: store.Tx,
     t: Tables,
-    source: BucketForkSource,
+    origin: PinnedOrigin,
     job: ForkJob,
     point: store.RestorePoint,
 ) -> Result[bool, Refused] {
-    if let CutOpened(_, o) = view source.origin {
+    if let PinnedCut(_, o) = view origin {
         if o.point != point {
             return Ok(false)
         }
@@ -47,18 +47,29 @@ type ForkNumberAction: send =
 fn fork_number_action(
     mut tx: store.Tx,
     t: Tables,
-    source: BucketForkSource,
     tag: Bytes,
     inc: u64,
     stream: Option[(String, u64, u64)],
     custody: Option[(String, Bytes)],
 ) -> Result[Option[ForkNumberAction], Refused] {
-    let Some(plan) = view source.pinned else {
+    let Some(take source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
         return Ok(None)
     }
-    let job = st(store.fetch(tx, t.fork_jobs, source.destination))?
-    let number = st(store.fetch(tx, t.fork_numbers, tag))?
-    let candidate = match number {
+    let BucketForkSource(
+        destination: take destination,
+        reader: take reader,
+        state: take state,
+    ) = take source
+    let SourcePinned(
+        origin: take origin,
+        plan: take plan,
+        founder: take founder,
+        number: take number,
+    ) = take state else {
+        return Ok(None)
+    }
+    let job = st(store.fetch(tx, t.fork_jobs, destination))?
+    let candidate = match view number {
         Some(IssuedNumber(prior, proof)) => {
             if let Some(sig) = view proof {
                 if option.is_none(job) {
@@ -66,7 +77,7 @@ fn fork_number_action(
                 }
             }
             if let Some(j) = view job {
-                if !fork_number_authorized(tx, t, source, j, plan.point)? {
+                if !fork_number_authorized(tx, t, origin, j, plan.point)? {
                     return Ok(None)
                 }
             }
@@ -81,13 +92,13 @@ fn fork_number_action(
                 next.incarnation = inc
                 next.stream = (string.from(root), hi, lo)
             } else if option.is_some(proof) {
-                let Some(f) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+                if option.is_none(job) {
                     return Ok(None)
                 }
-                if option.is_some(f.order) || option.is_none(job) {
+                if let FounderOrdered(..) = view founder.stage {
                     return Ok(None)
                 }
-                if option.is_none(f.inspection) {
+                if let FounderCutDrained(..) = view founder.stage {
                     if let Some(take check) = bucket_inspection(tx, t, tag)? {
                         return Ok(Some(InspectOrder(take check)))
                     }
@@ -108,20 +119,20 @@ fn fork_number_action(
     let Some(j) = view job else {
         return Ok(None)
     }
-    if !fork_number_authorized(tx, t, source, j, plan.point)? {
+    if !fork_number_authorized(tx, t, origin, j, plan.point)? {
         return Ok(None)
     }
     let Some((root, hi, lo)) = view stream else {
         return Ok(None)
     }
-    let birth = named_birth(source.destination) ?=> |_| Invalid("a fork without a birth")
+    let birth = named_birth(destination) ?=> |_| Invalid("a fork without a birth")
     let signed = operator.PlaceIdentity(namespace_generation: j.handoff.grant.signed, birth)
-    let (fleet, node, cut) = match view source.origin {
-        Parent(
+    let (fleet, node, cut) = match view origin {
+        PinnedParent(
             parent,
             _,
         ) => (clone(parent.query.fleet), parent.query.node, (None : Option[operator.ForkCut])),
-        CutOpened(find, opened) => {
+        PinnedCut(find, opened) => {
             if custody != Some((string.from(j.handoff.grant.tenant), clone(find.tenant))) {
                 return Ok(None)
             }
@@ -135,18 +146,25 @@ fn fork_number_action(
                 )),
             )
         },
-        CutAsked(_) | ParentPending(..) => return Ok(None),
     }
     let Some(
         (at, request, place),
-    ) = place_attempt(
-        fleet,
-        node,
-        source.destination,
-        signed.namespace_generation,
-        candidate,
-    ) else {
-        st(store.put(mut tx, t.fork_numbers, tag, NumbersExhausted))?
+    ) = place_attempt(fleet, node, destination, signed.namespace_generation, candidate) else {
+        st(store.put(
+            mut tx,
+            t.bucket_fork_sources,
+            tag,
+            BucketForkSource(
+                destination: take destination,
+                reader: take reader,
+                state: SourcePinned(
+                    origin: take origin,
+                    plan: take plan,
+                    founder: take founder,
+                    number: Some(NumbersExhausted),
+                ),
+            ),
+        ))?
         return Ok(None)
     }
     let q = operator.ForkReservation(
@@ -154,7 +172,7 @@ fn fork_number_action(
         fleet: take fleet,
         request,
         place,
-        group: string.from(source.destination),
+        group: string.from(destination),
         group_incarnation: signed.namespace_generation,
         candidate: at,
         node,
@@ -171,7 +189,21 @@ fn fork_number_action(
             _ => list.new(),
         },
     )
-    st(store.put(mut tx, t.fork_numbers, tag, IssuedNumber(clone(q), None)))?
+    st(store.put(
+        mut tx,
+        t.bucket_fork_sources,
+        tag,
+        BucketForkSource(
+            destination: take destination,
+            reader: take reader,
+            state: SourcePinned(
+                origin: take origin,
+                plan: take plan,
+                founder: take founder,
+                number: Some(IssuedNumber(clone(q), None)),
+            ),
+        ),
+    ))?
     Ok(Some(AskNumber(take q)))
 }
 
@@ -182,12 +214,14 @@ fn fork_seat_need(mut h: Host, after: Option[Bytes]) -> Result[operator.Answer, 
     let Some(seed) = pinned_seed(h) else {
         return Ok(ForkSeatNeedAnswer(None, Some(take tag)))
     }
-    let (fleet, node) = match view source.origin {
-        Parent(p, _) => (clone(p.query.fleet), p.query.node),
-        CutOpened(f, _) => (clone(f.fleet), f.node),
-        _ => return Ok(ForkSeatNeedAnswer(None, Some(take tag))),
+    let SourcePinned(origin: origin, ..) = view source.state else {
+        return Ok(ForkSeatNeedAnswer(None, Some(take tag)))
     }
-    if seed.fleet_key != fleet || enrolled(h) != Some(node) || option.is_none(source.pinned) {
+    let (fleet, node) = match origin {
+        PinnedParent(p, _) => (clone(p.query.fleet), p.query.node),
+        PinnedCut(f, _) => (clone(f.fleet), f.node),
+    }
+    if seed.fleet_key != fleet || enrolled(h) != Some(node) {
         return Ok(ForkSeatNeedAnswer(None, Some(take tag)))
     }
     let made = store.run(
@@ -195,7 +229,6 @@ fn fork_seat_need(mut h: Host, after: Option[Bytes]) -> Result[operator.Answer, 
         None,
         (
             store.copy_env(h.t),
-            store.copy_env(source),
             clone(tag),
             h.node.incarnation,
             store.copy_env(h.journal.plan),
@@ -203,16 +236,9 @@ fn fork_seat_need(mut h: Host, after: Option[Bytes]) -> Result[operator.Answer, 
         ),
         fn(
             mut tx: store.Tx,
-            e: (
-                Tables,
-                BucketForkSource,
-                Bytes,
-                u64,
-                Option[(String, u64, u64)],
-                Option[(String, Bytes)],
-            ),
+            e: (Tables, Bytes, u64, Option[(String, u64, u64)], Option[(String, Bytes)]),
         ) -> Result[Option[ForkNumberAction], Refused] {
-            fork_number_action(mut tx, e.0, e.1, e.2, e.3, e.4, e.5)
+            fork_number_action(mut tx, e.0, e.1, e.2, e.3, e.4)
         },
     )
     let work = decided(mut h, take made)?
@@ -286,7 +312,20 @@ fn fork_reserve_reply(
         ) -> Result[(), Refused] {
             let t = view e.0
             let q = view e.2
-            let Some(IssuedNumber(saved, proof)) = st(store.fetch(tx, t.fork_numbers, e.1))? else {
+            let Some(take source) = st(store.fetch(tx, t.bucket_fork_sources, e.1))? else {
+                return Ok(())
+            }
+            let BucketForkSource(
+                destination: take destination,
+                reader: take reader,
+                state: take state,
+            ) = take source
+            let SourcePinned(
+                origin: take origin,
+                plan: take plan,
+                founder: take founder_in,
+                number: Some(IssuedNumber(saved, proof)),
+            ) = take state else {
                 return Ok(())
             }
             let mut expected = clone(saved)
@@ -305,22 +344,44 @@ fn fork_reserve_reply(
             }
             match e.3 {
                 ForkHeld => {
-                    if saved != q && option.is_some(q.cut) {
-                        if let Some(take previous) = st(store.fetch(tx, t.bucket_founders, e.1))? {
-                            let mut founder = take previous
-                            founder.inspection = None
-                            founder.seat = None
-                            founder.founded = None
-                            founder.order = None
-                            st(store.put(mut tx, t.bucket_founders, e.1, founder))?
+                    let BucketFounder(
+                        place: f_place,
+                        charged: take f_charged,
+                        stage: take f_stage,
+                    ) = take founder_in
+                    let next_stage = if saved != q && option.is_some(q.cut) {
+                        match take f_stage {
+                            FounderFounded(claim: take claim, inspection: Some(insp), ..)
+                                | FounderOrdered(
+                                    claim: take claim,
+                                    inspection: Some(insp),
+                                    ..,
+                                ) => FounderCutDrained(output: insp.output, claim: take claim),
+                            take other => take other,
                         }
+                    } else {
+                        take f_stage
                     }
+                    let founder = BucketFounder(
+                        place: f_place,
+                        charged: take f_charged,
+                        stage: take next_stage,
+                    )
                     if saved != q || option.is_none(proof) {
                         st(store.put(
                             mut tx,
-                            t.fork_numbers,
+                            t.bucket_fork_sources,
                             e.1,
-                            IssuedNumber(clone(q), Some(clone(e.4))),
+                            BucketForkSource(
+                                destination: take destination,
+                                reader: take reader,
+                                state: SourcePinned(
+                                    origin: take origin,
+                                    plan: take plan,
+                                    founder: take founder,
+                                    number: Some(IssuedNumber(clone(q), Some(clone(e.4)))),
+                                ),
+                            ),
                         ))?
                     }
                 },
@@ -332,7 +393,21 @@ fn fork_reserve_reply(
                     if option.is_none(st(store.fetch(tx, t.fork_jobs, q.group))?) {
                         forget_fork_number(mut tx, t, e.1)?
                     } else {
-                        st(store.put(mut tx, t.fork_numbers, e.1, Candidate(q.candidate + 1u32)))?
+                        st(store.put(
+                            mut tx,
+                            t.bucket_fork_sources,
+                            e.1,
+                            BucketForkSource(
+                                destination: take destination,
+                                reader: take reader,
+                                state: SourcePinned(
+                                    origin: take origin,
+                                    plan: take plan,
+                                    founder: take founder_in,
+                                    number: Some(Candidate(q.candidate + 1u32)),
+                                ),
+                            ),
+                        ))?
                     }
                 },
                 _ => (),
@@ -361,9 +436,13 @@ fn fork_abort_reply(
         None,
         (store.copy_env(h.t), clone(tag), store.copy_env(q)),
         fn(mut tx: store.Tx, e: (Tables, Bytes, operator.ForkReservation)) -> Result[(), Refused] {
-            let Some(
-                IssuedNumber(saved, Some(_)),
-            ) = st(store.fetch(tx, e.0.fork_numbers, e.1))? else {
+            let Some(source) = st(store.fetch(tx, e.0.bucket_fork_sources, e.1))? else {
+                return Ok(())
+            }
+            let SourcePinned(
+                number: Some(IssuedNumber(saved, Some(_))),
+                ..,
+            ) = view source.state else {
                 return Ok(())
             }
             if saved == e.2 && option.is_none(st(store.fetch(tx, e.0.fork_jobs, saved.group))?) {

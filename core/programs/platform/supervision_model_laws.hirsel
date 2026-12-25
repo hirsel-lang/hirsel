@@ -36,13 +36,15 @@ type Facts: key {
 
 type Eff: key = Promoted(u64) | Drained(u64) | Refused(u64) | Killed(u64)
 
+type FenceMirror: key = MirrorUnfenced | MirrorFenced | MirrorDraining
+
 type Mirror: key {
     selected: List[(launcher.Group, u64)],
     expected: List[(launcher.Child, Bytes)],
     proofs: List[(launcher.Child, Bytes)],
     children: List[(launcher.Child, Bytes)],
-    claims: List[(launcher.Group, List[launcher.Role])],
-    fenced: bool,
+    claims: List[(launcher.Group, GroupClaim)],
+    fence: FenceMirror,
     deferred: List[launcher.Attempt],
     cuts: List[(launcher.CutoverKey, Bytes, Option[Bytes])],
     queue: List[(launcher.Child, u8)],
@@ -366,21 +368,34 @@ fn raise(m: Mirror) -> State {
     for (g, cut) in m.selected {
         map.insert(mut s.selected, clone(g), cut)
     }
-    for (c, b) in m.expected {
-        map.insert(mut s.opens.expected, clone(c), dec(b))
-    }
     for (c, b) in m.proofs {
-        map.insert(mut s.opens.proofs, clone(c), dec(b))
+        map.insert(mut s.opens, clone(c), ProofHeld(dec(b)))
+    }
+    for (c, b) in m.expected {
+        expect_open(mut s.opens, clone(c), dec(b))
     }
     for (c, b) in m.children {
         map.insert(mut s.children, clone(c), dec(b))
     }
-    for (g, roles) in m.claims {
-        map.insert(mut s.claims, clone(g), clone(roles))
+    for (g, claim) in m.claims {
+        map.insert(mut s.claims, clone(g), claim)
     }
-    s.fenced = m.fenced
-    for a in m.deferred {
-        map.insert(mut s.deferred, a, true)
+    s.fence = match m.fence {
+        MirrorUnfenced => Unfenced,
+        MirrorFenced => {
+            let mut deferred: std.set.Set[launcher.Attempt] = std.set.new()
+            for a in m.deferred {
+                let _ = std.set.insert(mut deferred, a)
+            }
+            Fencing(take deferred)
+        },
+        MirrorDraining => {
+            let mut deferred: std.set.Set[launcher.Attempt] = std.set.new()
+            for a in m.deferred {
+                let _ = std.set.insert(mut deferred, a)
+            }
+            Draining(take deferred)
+        },
     }
     for (key, raw, answer) in m.cuts {
         let saved: Option[runner.HostReply] = match answer {
@@ -403,58 +418,77 @@ fn raise(m: Mirror) -> State {
 }
 
 fn lower(s: State) -> Mirror {
-    let mut m = Mirror(
-        selected: list.new(),
-        expected: list.new(),
-        proofs: list.new(),
-        children: list.new(),
-        claims: list.new(),
-        fenced: s.fenced,
-        deferred: list.new(),
-        cuts: list.new(),
-        queue: list.new(),
-        pending: list.new(),
-    )
+    let fence: FenceMirror = match view s.fence {
+        Unfenced => MirrorUnfenced,
+        Fencing(_) => MirrorFenced,
+        Draining(_) => MirrorDraining,
+    }
+    let mut selected: List[(launcher.Group, u64)] = list.new()
+    let mut expected: List[(launcher.Child, Bytes)] = list.new()
+    let mut proofs: List[(launcher.Child, Bytes)] = list.new()
+    let mut children: List[(launcher.Child, Bytes)] = list.new()
+    let mut claims: List[(launcher.Group, GroupClaim)] = list.new()
+    let mut deferred_out: List[launcher.Attempt] = list.new()
+    let mut cuts: List[(launcher.CutoverKey, Bytes, Option[Bytes])] = list.new()
+    let mut queue: List[(launcher.Child, u8)] = list.new()
+    let mut pending: List[Row] = list.new()
     for (g, cut) in s.selected {
-        list.push(mut m.selected, (clone(g), cut))
+        list.push(mut selected, (clone(g), cut))
     }
-    for (c, o) in s.opens.expected {
-        list.push(mut m.expected, (clone(c), enc(o)))
-    }
-    for (c, r) in s.opens.proofs {
-        list.push(mut m.proofs, (clone(c), enc(r)))
+    for (c, open) in s.opens {
+        match view open {
+            AwaitingOpen(o) => list.push(mut expected, (clone(c), enc(o))),
+            ProofHeld(r) => list.push(mut proofs, (clone(c), enc(r))),
+            ProofAndAwaiting(r, o) => {
+                list.push(mut proofs, (clone(c), enc(r)))
+                list.push(mut expected, (clone(c), enc(o)))
+            },
+        }
     }
     for (c, row) in s.children {
-        list.push(mut m.children, (clone(c), enc(row)))
+        list.push(mut children, (clone(c), enc(row)))
     }
-    for (g, roles) in s.claims {
-        list.push(mut m.claims, (clone(g), clone(roles)))
+    for (g, claim) in s.claims {
+        list.push(mut claims, (clone(g), claim))
     }
-    for (a, kept) in s.deferred {
-        if !kept {
-            fail("supervision model: a deferred release that is not held")
-        }
-        list.push(mut m.deferred, a)
+    match view s.fence {
+        Unfenced => (),
+        Fencing(deferred) | Draining(deferred) => {
+            for (a, _) in std.set.entries(deferred) {
+                list.push(mut deferred_out, a)
+            }
+        },
     }
     for (key, cut) in s.cuts {
         let answer: Option[Bytes] = match cut.answer {
             Some(r) => Some(enc(r)),
             None => None,
         }
-        list.push(mut m.cuts, (clone(key), clone(cut.command), take answer))
+        list.push(mut cuts, (clone(key), clone(cut.command), take answer))
     }
     for (c, signal) in s.queue {
-        list.push(mut m.queue, (clone(c), code_of(signal)))
+        list.push(mut queue, (clone(c), code_of(signal)))
     }
     for (op, exec) in s.pending {
         let row = Row(op: op, signal: code_of(exec.signal), exited: exec.exited)
-        let mut at = list.len(m.pending)
-        while at > 0u64 && m.pending[at - 1u64].op > op {
+        let mut at = list.len(pending)
+        while at > 0u64 && pending[at - 1u64].op > op {
             at -= 1u64
         }
-        list.insert(mut m.pending, at, row)
+        list.insert(mut pending, at, row)
     }
-    take m
+    Mirror(
+        selected: take selected,
+        expected: take expected,
+        proofs: take proofs,
+        children: take children,
+        claims: take claims,
+        fence: fence,
+        deferred: take deferred_out,
+        cuts: take cuts,
+        queue: take queue,
+        pending: take pending,
+    )
 }
 
 fn effects(s: Sup) -> List[Effect] {
@@ -928,7 +962,7 @@ fn inputs_touch_only_their_part(prev: Sup, o: Obs, next: Sup) -> bool {
             part.claims = clone(a.claims)
         },
         Coll(..) => {
-            part.fenced = a.fenced
+            part.fence = a.fence
             part.deferred = clone(a.deferred)
         },
         CutIn(..) => {
@@ -1534,4 +1568,42 @@ fn supervision_turn_closed() -> Result[(), ()] {
         supervision_model(),
         std.model.Bounds(depth: 64, states: 20000, step_steps: 400000, step_bytes: 4194304),
     )
+}
+
+@test
+fn supervision_collection_draining_stays_fenced_past_256() -> Result[(), ()] {
+    let mut s = initial()
+    let Fenced(true) = collection(mut s, Begin) else {
+        fail("expected Fenced(true) on Begin")
+    }
+    for i in 0u64 .. 260u64 {
+        let Drop(freed, more) = collection(mut s, Release(launcher.Attempt(hi: 1u64, lo: i))) else {
+            fail("expected deferred release")
+        }
+        assert(list.len(freed) == 0u64 && !more)
+    }
+    let Drop(first, true) = collection(mut s, End) else {
+        fail("expected first drain batch with more=true")
+    }
+    assert(list.len(first) == 256u64)
+    assert(fenced(s))
+    let Fenced(true) = collection(mut s, Query) else {
+        fail("expected Fenced(true) while draining")
+    }
+    let Drop(
+        interleaved,
+        false,
+    ) = collection(mut s, Release(launcher.Attempt(hi: 1u64, lo: 999u64))) else {
+        fail("expected release during draining to defer")
+    }
+    assert(list.len(interleaved) == 0u64)
+    let Drop(rest, false) = collection(mut s, End) else {
+        fail("expected final drain batch with more=false")
+    }
+    assert(list.len(rest) == 5u64)
+    assert(!fenced(s))
+    let Fenced(false) = collection(mut s, Query) else {
+        fail("expected Fenced(false) after drain completed")
+    }
+    Ok(())
 }

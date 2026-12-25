@@ -1,22 +1,48 @@
-type BucketForkSource: codec + send {
-    destination: String,
-    origin: ForkOrigin,
-    refusal: Option[Bytes],
-    pinned: Option[store.ForkRestorePlan],
-}
+type ParentProgress: codec + send =
+    ParentQuerying
+    | ParentHeld((u64, u64, u64, u64), Option[launcher.Child])
+    | ParentSettled((u64, u64, u64, u64), launcher.Child, store.ForkObservation)
 
 type ParentSource: codec + send {
     query: operator.ForkSourceQuery,
-    holder: Option[(u64, u64, u64, u64)],
-    issued: Option[launcher.Child],
-    settled: Option[store.ForkObservation],
+    progress: ParentProgress,
 }
 
-type ForkOrigin: codec + send =
-    Parent(ParentSource, bool)
-    | ParentPending(operator.CutFind, bool)
-    | CutAsked(operator.CutFind)
-    | CutOpened(operator.CutFind, operator.CutOpened)
+type PinnedOrigin: codec + send =
+    PinnedParent(ParentSource, bool)
+    | PinnedCut(operator.CutFind, operator.CutOpened)
+
+type SourceState: codec + send =
+    SourceParent(ParentSource, bool)
+    | SourceParentPending(operator.CutFind, bool)
+    | SourceCutAsked(operator.CutFind)
+    | SourcePinned(
+        origin: PinnedOrigin,
+        plan: store.ForkRestorePlan,
+        founder: BucketFounder,
+        number: Option[ForkNumber],
+    )
+
+type BucketForkSource: codec + send {
+    destination: String,
+    reader: Option[launcher.Child],
+    state: SourceState,
+}
+
+fn parent_holder(p: ParentProgress) -> Option[(u64, u64, u64, u64)] {
+    match p {
+        ParentQuerying => None,
+        ParentHeld(holder, _) | ParentSettled(holder, ..) => Some(holder),
+    }
+}
+
+fn parent_issued(p: ParentProgress) -> Option[launcher.Child] {
+    match view p {
+        ParentQuerying => None,
+        ParentHeld(_, issued) => clone(issued),
+        ParentSettled(_, issued, _) => Some(clone(issued)),
+    }
+}
 
 fn queue_fork_source(
     mut tx: store.Tx,
@@ -76,12 +102,8 @@ fn queue_fork_source(
         tag,
         BucketForkSource(
             destination: string.from(w.destination),
-            origin: Parent(
-                ParentSource(query: take query, holder: None, issued: None, settled: None),
-                lapsed,
-            ),
-            refusal: None,
-            pinned: None,
+            reader: None,
+            state: SourceParent(ParentSource(query: take query, progress: ParentQuerying), lapsed),
         ),
     ))
 }
@@ -93,12 +115,12 @@ fn current_source_query(
     let Some(seed) = pinned_seed(h) else {
         return Error(Unknown)
     }
-    let Parent(parent, _) = view saved.origin else {
-        return Error(Unknown)
+    let (parent, pinned_founder): (ParentSource, Option[BucketFounder]) = match view saved.state {
+        SourceParent(p, _) => (clone(p), None),
+        SourcePinned(origin: PinnedParent(p, _), founder: f, ..) => (clone(p), Some(clone(f))),
+        _ => return Error(Unknown),
     }
-    if parent.query.fleet != seed.fleet_key
-        || enrolled(h) != Some(parent.query.node)
-        || option.is_some(saved.refusal) {
+    if parent.query.fleet != seed.fleet_key || enrolled(h) != Some(parent.query.node) {
         return Error(Unknown)
     }
     let rd = st(store.reader(h.db))?
@@ -108,17 +130,13 @@ fn current_source_query(
     let Some((inc, expected)) = job.source else {
         return Error(Unknown)
     }
-    if let Some(plan) = view saved.pinned {
-        let tag = bytebuf.view_inline(plan.attempt, 0, 16)
-        let founder = st(store.get(rd, snap, h.t.bucket_founders, tag))? ?=> |_| Unknown
-        if option.is_some(founder.keys)
-            || option.is_some(founder.failed)
-            || option.is_some(founder.founded) {
+    if let Some(founder) = view pinned_founder {
+        let FounderPlanning = view founder.stage else {
             return Error(Unknown)
         }
         if let Some(gen) = serving_ready(h, parent.query.group) {
             if parent.query.incarnation == h.node.incarnation
-                && parent.issued == Some(child_of(parent.query.group, inc, gen)) {
+                && parent_issued(parent.progress) == Some(child_of(parent.query.group, inc, gen)) {
                 return Error(Unknown)
             }
         }
@@ -212,123 +230,148 @@ fn fork_source_observed(
         return Error(Denied("stale Fleet fork source"))
     }
     let source = group_row(h, q.group)? ?=> |_| Unknown
-    let Parent(before, _) = view prior.origin else {
-        return Error(Unknown)
+    let (before, is_pinned, lapsed): (ParentSource, bool, bool) = match view prior.state {
+        SourceParent(p, l) => (clone(p), false, l),
+        SourcePinned(origin: PinnedParent(p, l), ..) => (clone(p), true, l),
+        _ => return Error(Unknown),
     }
-    if option.is_some(prior.pinned) {
-        let why: Option[places.ForkRefused] = match state {
-            ForkSourceMissing => Some(SourceMissing),
-            ForkNoHistory => Some(NoHistory),
-            _ => None,
-        }
-        if let Some(reason) = why {
+    let refusal: Option[places.ForkRefused] = match state {
+        ForkSourceMissing => Some(SourceMissing),
+        ForkNoHistory => Some(NoHistory),
+        _ => None,
+    }
+    if let Some(reason) = refusal {
+        if is_pinned {
             refuse_fork(mut h, tag, true, reason)?
             return Ok(ForkSourceObservedAnswer)
         }
-    }
-    let mut work = clone(prior)
-    let mut issue: Option[launcher.Child] = None
-    match state {
-        ForkSourceMissing => {
-            work.refusal = Some(runner.fork_refused_reply(SourceMissing))
-        },
-        ForkNoHistory => {
-            work.refusal = Some(runner.fork_refused_reply(NoHistory))
-        },
-        ForkSourceUnavailable | ForkSourceBusy => return Ok(ForkSourceObservedAnswer),
-        ForkHolder(place, node, incarnation, epoch) => {
-            let request = operator.place_request(
-                q.fleet,
-                q.node,
-                q.group,
-                q.group_incarnation,
-                q.allocation_attempt,
-            )
-            if place != operator.place_number(request) || epoch == 0 {
-                return Error(Unknown)
-            }
-            if let Parent(mut parent, _) = work.origin {
-                let holder = (place, node, incarnation, epoch)
-                if let Some(old) = before.holder {
-                    if old.3 > epoch || (old.3 == epoch && old != holder) {
-                        return Error(Unknown)
-                    }
-                }
-                if before.holder != Some(holder) || before.query.incarnation != q.incarnation {
-                    parent.settled = None
-                    parent.issued = None
-                }
-                parent.holder = Some(holder)
-                if node == q.node && incarnation == h.node.incarnation {
-                    if let Some(gen) = serving_ready(h, q.group) {
-                        let child = child_of(q.group, source.incarnation, gen)
-                        if parent.issued != Some(clone(child)) {
-                            parent.settled = None
-                        }
-                        if option.is_some(prior.pinned) {
-                            parent.issued = Some(take child)
-                        } else {
-                            parent.issued = Some(clone(child))
-                            issue = Some(take child)
-                        }
-                    } else {
-                        wake_cause(mut h, q.group, Arrival, now, mut out)?
-                    }
-                }
-            }
-        },
-    }
-    if let ForkHolder(..) = state {
-        if let Some((_, take cmd)) = bucket_selection(h, work)? {
-            let Parent(parent, _) = view work.origin else {
-                return Error(Unknown)
-            }
-            let Some(holder) = view parent.issued else {
-                return Error(Unknown)
-            }
-            if option.is_none(st(store.get(rd, store.snapshot(h.db), h.t.bucket_readers, tag))?) {
-                let made = store.run(
-                    mut h.db,
-                    None,
-                    (store.copy_env(h.t.bucket_readers), clone(tag), clone(holder)),
-                    fn(
-                        mut tx: store.Tx,
-                        e: (store.Table[Bytes, launcher.Child], Bytes, launcher.Child),
-                    ) -> Result[(), Refused] {
-                        st(store.put(mut tx, e.0, e.1, clone(e.2)))
-                    },
-                )
-                decided(mut h, take made)?
-            }
-            list.push(mut out, take cmd)
-        }
-    }
-    let mut round = q.round
-    if let Parent(mut parent, _) = work.origin {
-        parent.query.incarnation = q.incarnation
-        if parent.holder != before.holder
-            || parent.issued != before.issued
-            || work.refusal != prior.refusal
-            || parent.query.incarnation != before.query.incarnation {
-            round = int.checked_add(q.round, 1u64) ?=> |_| Busy(0u64)
-            parent.query.round = round
-        }
-    }
-    if round != q.round {
         let saved = store.run(
             mut h.db,
             None,
-            (store.copy_env(h.t), clone(tag), take work),
-            fn(mut tx: store.Tx, e: (Tables, Bytes, BucketForkSource)) -> Result[(), Refused] {
-                save_bucket_source(mut tx, e.0, e.1, e.2)
+            (
+                store.copy_env(h.t),
+                string.from(prior.destination),
+                lapsed,
+                runner.fork_refused_reply(reason),
+            ),
+            fn(mut tx: store.Tx, e: (Tables, String, bool, Bytes)) -> Result[(), Refused] {
+                refuse_bucket_source(mut tx, e.0, e.1, e.2, e.3)
             },
         )
         decided(mut h, take saved)?
-        match state {
-            ForkSourceMissing => note_bucket_fork_refusal(mut h, "source", SourceMissing, 0),
-            ForkNoHistory => note_bucket_fork_refusal(mut h, "source", NoHistory, 0),
-            _ => (),
+        note_bucket_fork_refusal(mut h, "source", reason, 0)
+        return Ok(ForkSourceObservedAnswer)
+    }
+    let ForkHolder(place, node, incarnation, epoch) = state else {
+        return Ok(ForkSourceObservedAnswer)
+    }
+    let request = operator.place_request(
+        q.fleet,
+        q.node,
+        q.group,
+        q.group_incarnation,
+        q.allocation_attempt,
+    )
+    if place != operator.place_number(request) || epoch == 0 {
+        return Error(Unknown)
+    }
+    let holder = (place, node, incarnation, epoch)
+    let before_holder = parent_holder(before.progress)
+    let before_issued = parent_issued(before.progress)
+    if let Some(old) = before_holder {
+        if old.3 > epoch || (old.3 == epoch && old != holder) {
+            return Error(Unknown)
         }
+    }
+    let mut progress = if before_holder != Some(holder)
+        || before.query.incarnation != q.incarnation {
+        ParentHeld(holder, None)
+    } else {
+        match clone(before.progress) {
+            ParentQuerying => ParentHeld(holder, None),
+            take kept => take kept,
+        }
+    }
+    let mut issue: Option[launcher.Child] = None
+    if node == q.node && incarnation == h.node.incarnation {
+        if let Some(gen) = serving_ready(h, q.group) {
+            let child = child_of(q.group, source.incarnation, gen)
+            if parent_issued(progress) != Some(clone(child)) {
+                progress = ParentHeld(holder, Some(clone(child)))
+            }
+            if !is_pinned {
+                issue = Some(take child)
+            }
+        } else {
+            wake_cause(mut h, q.group, Arrival, now, mut out)?
+        }
+    }
+    let next_holder = parent_holder(progress)
+    let next_issued = parent_issued(progress)
+    let mut next_query = clone(before.query)
+    next_query.incarnation = q.incarnation
+    let mut round = q.round
+    if next_holder != before_holder
+        || next_issued != before_issued
+        || q.incarnation != before.query.incarnation {
+        round = int.checked_add(q.round, 1u64) ?=> |_| Busy(0u64)
+        next_query.round = round
+    }
+    let BucketForkSource(
+        destination: take prior_destination,
+        reader: take prior_reader_in,
+        state: take prior_state,
+    ) = take prior
+    let prior_reader = clone(prior_reader_in)
+    let next_parent = ParentSource(query: take next_query, progress: take progress)
+    let mut work = BucketForkSource(
+        destination: take prior_destination,
+        reader: take prior_reader_in,
+        state: match take prior_state {
+            SourceParent(_, l) => SourceParent(take next_parent, l),
+            SourcePinned(
+                origin: PinnedParent(_, l),
+                plan: take plan,
+                founder: take founder,
+                number: take number,
+            ) => SourcePinned(
+                origin: PinnedParent(take next_parent, l),
+                plan: take plan,
+                founder: take founder,
+                number: take number,
+            ),
+            _ => return Error(Unknown),
+        },
+    )
+    let mut selection_cmd: Option[launcher.Request] = None
+    if let Some((_, take cmd)) = bucket_selection(h, work)? {
+        let SourceParent(parent, _) = view work.state else {
+            return Error(Unknown)
+        }
+        let Some(holder_child) = parent_issued(parent.progress) else {
+            return Error(Unknown)
+        }
+        if option.is_none(work.reader) {
+            work.reader = Some(take holder_child)
+        }
+        selection_cmd = Some(take cmd)
+    }
+    if round != q.round || work.reader != prior_reader {
+        let saved = store.run(
+            mut h.db,
+            None,
+            (store.copy_env(h.t.bucket_fork_sources), clone(tag), take work),
+            fn(
+                mut tx: store.Tx,
+                e: (store.Table[Bytes, BucketForkSource], Bytes, BucketForkSource),
+            ) -> Result[(), Refused] {
+                st(store.put(mut tx, e.0, e.1, e.2))
+            },
+        )
+        decided(mut h, take saved)?
+    }
+    if let Some(take cmd) = take selection_cmd {
+        list.push(mut out, take cmd)
     }
     if let Some(take child) = take issue {
         list.push(
@@ -336,7 +379,7 @@ fn fork_source_observed(
             Command(take child, HostSettleForFork(q.expected.hi, q.expected.lo, clone(tag), round)),
         )
     }
-    if option.is_some(prior.pinned) {
+    if is_pinned {
         dispatch_founder(mut h, tag, mut out)?
     }
     Ok(ForkSourceObservedAnswer)
@@ -352,63 +395,82 @@ fn accept_fork_observation(
     let rd = st(store.reader(h.db))?
     let prior = st(store.get(rd, store.snapshot(h.db), h.t.bucket_fork_sources, tag))?
         ?=> |_| Unknown
-    if option.is_some(prior.pinned) {
+    if let SourcePinned(..) = view prior.state {
         return Ok(())
     }
-    let epoch = {
-        let Parent(before, _) = view prior.origin else {
+    let (holder, issued, before, lapsed) = {
+        let SourceParent(before, lapsed) = view prior.state else {
             return Error(Unknown)
         }
-        let Some((_, node, inc, epoch)) = before.holder else {
+        let ParentHeld(holder, Some(issued)) = view before.progress else {
             return Error(Unknown)
         }
+        let (_, node, inc, _) = holder
         let Serving(gen) = child.role else {
             return Error(Unknown)
         }
-        if before.issued != Some(clone(child))
+        if issued != child
             || serving_ready(h, before.query.group) != Some(gen)
             || before.query.incarnation != h.node.incarnation
             || node != before.query.node
             || inc != h.node.incarnation
-            || option.is_some(before.settled)
             || before.query.round != round {
             return Error(Unknown)
         }
         if current_source_query(h, prior)? != before.query {
             return Error(Unknown)
         }
-        epoch
+        (holder, clone(issued), clone(before), lapsed)
     }
-    let mut work = take prior
+    let epoch = holder.3
+    let BucketForkSource(destination: take prior_dest, reader: take prior_reader, ..) = take prior
+    let ParentSource(query: take before_query, ..) = take before
     match reply {
         Ok(raw) => {
-            if let Parent(mut parent, _) = work.origin {
-                let co: std.codec.Codec[store.ForkObservation] = std.codec.of()
-                let observed = std.codec.decode(co, raw) ?=> |_| Unknown
-                if !store.fork_observed_at(observed, parent.query.expected, epoch) {
-                    return Error(Unknown)
-                }
-                parent.settled = Some(take observed)
-            } else {
+            let co: std.codec.Codec[store.ForkObservation] = std.codec.of()
+            let observed = std.codec.decode(co, raw) ?=> |_| Unknown
+            if !store.fork_observed_at(observed, before_query.expected, epoch) {
                 return Error(Unknown)
             }
+            let updated = BucketForkSource(
+                destination: take prior_dest,
+                reader: take prior_reader,
+                state: SourceParent(
+                    ParentSource(
+                        query: take before_query,
+                        progress: ParentSettled(holder, issued, take observed),
+                    ),
+                    lapsed,
+                ),
+            )
+            let made = store.run(
+                mut h.db,
+                None,
+                (store.copy_env(h.t.bucket_fork_sources), clone(tag), take updated),
+                fn(
+                    mut tx: store.Tx,
+                    e: (store.Table[Bytes, BucketForkSource], Bytes, BucketForkSource),
+                ) -> Result[(), Refused] {
+                    st(store.put(mut tx, e.0, e.1, e.2))
+                },
+            )
+            decided(mut h, take made)
         },
         Error(why) => {
             if !runner.definitive_fork_refusal(why) {
                 return Ok(())
             }
-            work.refusal = Some(clone(why))
+            let made = store.run(
+                mut h.db,
+                None,
+                (store.copy_env(h.t), take prior_dest, lapsed, clone(why)),
+                fn(mut tx: store.Tx, e: (Tables, String, bool, Bytes)) -> Result[(), Refused] {
+                    refuse_bucket_source(mut tx, e.0, e.1, e.2, e.3)
+                },
+            )
+            decided(mut h, take made)
         },
     }
-    let made = store.run(
-        mut h.db,
-        None,
-        (store.copy_env(h.t), clone(tag), take work),
-        fn(mut tx: store.Tx, e: (Tables, Bytes, BucketForkSource)) -> Result[(), Refused] {
-            save_bucket_source(mut tx, e.0, e.1, e.2)
-        },
-    )
-    decided(mut h, take made)
 }
 
 fn bucket_fork_settled(
@@ -427,25 +489,16 @@ fn bucket_selection(
     h: Host,
     work: BucketForkSource,
 ) -> Result[Option[(runner.BucketForkSelection, launcher.Request)], Refused] waits {
-    let Parent(parent, _) = view work.origin else {
+    let SourceParent(parent, _) = view work.state else {
         return Ok(None)
     }
-    let Some(observed) = view parent.settled else {
-        return Ok(None)
-    }
-    let Some(child) = view parent.issued else {
-        return Ok(None)
-    }
-    let Some((place, _, _, epoch)) = parent.holder else {
+    let ParentSettled((place, _, _, epoch), child, observed) = view parent.progress else {
         return Ok(None)
     }
     let Serving(serving) = child.role else {
         return Ok(None)
     }
     if serving_ready(h, parent.query.group) != Some(serving) {
-        return Ok(None)
-    }
-    if option.is_some(work.pinned) || option.is_some(work.refusal) {
         return Ok(None)
     }
     let q = current_source_query(h, work)?
@@ -545,26 +598,33 @@ fn pin_bucket_point(
         let co: std.codec.Codec[runner.BucketForkSelectionResult] = std.codec.of()
         std.codec.decode(co, list.slice(raw, 32, list.len(raw))) ?=> |_| Unknown
     }
-    let mut work = take saved
-    let mut refused: Option[places.ForkRefused] = None
+    let SourceParent(take parent_in, lapsed) = clone(saved.state) else {
+        return Ok(false)
+    }
+    let mut refused: Option[(places.ForkRefused, Bytes)] = None
     let mut resolved: Option[(places.CutId, store.RestorePoint)] = None
+    let mut updated_state: Option[SourceState] = None
+    let mut pinned = false
     match take outcome {
         SettleAgain => {
-            if let Parent(mut parent, _) = work.origin {
-                parent.settled = None
-                parent.issued = None
-                parent.query.round = int.checked_add(parent.query.round, 1u64) ?=> |_| Busy(0u64)
-            } else {
+            let ParentSource(
+                query: take mut next_query,
+                progress: ParentSettled(holder, ..),
+            ) = take parent_in else {
                 return Ok(false)
             }
+            next_query.round = int.checked_add(next_query.round, 1u64) ?=> |_| Busy(0u64)
+            updated_state = Some(SourceParent(
+                ParentSource(query: take next_query, progress: ParentHeld(holder, None)),
+                lapsed,
+            ))
         },
         SelectionRefused(why) => {
             let reason = runner.fork_refused_reply(why)
             if !runner.definitive_fork_refusal(reason) {
                 return Ok(false)
             }
-            refused = Some(take why)
-            work.refusal = Some(take reason)
+            refused = Some((take why, take reason))
         },
         BucketPoint(take point) => {
             if point.token.parent != select.source
@@ -573,11 +633,10 @@ fn pin_bucket_point(
                 || point.token.boundary.source_kind != store.place_manifest.RESTORE_SOURCE_PLACE {
                 return Ok(false)
             }
-            let (job, resolving) = selection_job(rd, store.snapshot(h.db), h.t, work.destination)?
+            let (job, resolving) = selection_job(rd, store.snapshot(h.db), h.t, saved.destination)?
             let line = approved_fork_line(h, job.handoff.grant)?
             if point.activation == 0 {
-                refused = Some(NoHistory)
-                work.refusal = Some(runner.fork_refused_reply(NoHistory))
+                refused = Some((NoHistory, runner.fork_refused_reply(NoHistory)))
             } else if let Error(
                 why,
             ) = approved_fork_point(line, job.handoff.grant.template, point) {
@@ -585,55 +644,82 @@ fn pin_bucket_point(
                     Denied => SourceMissing,
                     take exact => take exact,
                 }
-                work.refusal = Some(runner.fork_refused_reply(refusal))
-                refused = Some(take refusal)
+                refused = Some((clone(refusal), runner.fork_refused_reply(refusal)))
             } else {
                 match runner.fork_point_cut(job.handoff.intent.at, point) {
                     Error(why) => {
-                        work.refusal = Some(runner.fork_refused_reply(why))
-                        refused = Some(take why)
+                        refused = Some((clone(why), runner.fork_refused_reply(why)))
                     },
                     Ok(cut) if resolving => {
                         resolved = Some((cut, take point))
                     },
                     Ok(_) => {
                         let child = st(store.fork_restore_identity(h.random, select.source))?
-                        work
-                            .pinned = Some(store.ForkRestorePlan(
+                        let plan = store.ForkRestorePlan(
                             point: take point,
                             child,
                             attempt: select.attempt,
+                        )
+                        updated_state = Some(SourcePinned(
+                            origin: PinnedParent(take parent_in, lapsed),
+                            plan: take plan,
+                            founder: opened_founder(),
+                            number: None,
                         ))
+                        pinned = true
                     },
                 }
             }
         },
     }
-    let saved = store.run(
+    if let Some((cut, take point)) = take resolved {
+        let ran = store.run(
+            mut h.db,
+            None,
+            (store.copy_env(h.t), clone(tag), take saved, cut, take point),
+            fn(
+                mut tx: store.Tx,
+                e: (Tables, Bytes, BucketForkSource, places.CutId, store.RestorePoint),
+            ) -> Result[(), Refused] {
+                settle_bucket_resolve(mut tx, e.0, e.1, e.2, e.3, e.4)
+            },
+        )
+        decided(mut h, take ran)?
+        return Ok(false)
+    }
+    let BucketForkSource(destination: take saved_dest, reader: take saved_reader, ..) = take saved
+    if let Some((why, take reason)) = take refused {
+        let ran = store.run(
+            mut h.db,
+            None,
+            (store.copy_env(h.t), take saved_dest, lapsed, take reason),
+            fn(mut tx: store.Tx, e: (Tables, String, bool, Bytes)) -> Result[(), Refused] {
+                refuse_bucket_source(mut tx, e.0, e.1, e.2, e.3)
+            },
+        )
+        decided(mut h, take ran)?
+        note_bucket_fork_refusal(mut h, "selection", why, 0)
+        return Ok(false)
+    }
+    let Some(take next_state) = take updated_state else {
+        return Ok(false)
+    }
+    let work = BucketForkSource(
+        destination: take saved_dest,
+        reader: take saved_reader,
+        state: take next_state,
+    )
+    let ran = store.run(
         mut h.db,
         None,
-        (store.copy_env(h.t), clone(tag), take work, take resolved),
+        (store.copy_env(h.t.bucket_fork_sources), clone(tag), take work),
         fn(
             mut tx: store.Tx,
-            e: (Tables, Bytes, BucketForkSource, Option[(places.CutId, store.RestorePoint)]),
-        ) -> Result[bool, Refused] {
-            if let Some((cut, point)) = view e.3 {
-                settle_bucket_resolve(mut tx, e.0, e.1, e.2, cut, point)?
-                return Ok(false)
-            }
-            save_bucket_source(mut tx, e.0, e.1, e.2)?
-            if option.is_none(e.2.pinned) {
-                return Ok(false)
-            }
-            if option.is_none(st(store.fetch(tx, e.0.bucket_founders, e.1))?) {
-                st(store.put(mut tx, e.0.bucket_founders, e.1, opened_founder()))?
-            }
-            Ok(true)
+            e: (store.Table[Bytes, BucketForkSource], Bytes, BucketForkSource),
+        ) -> Result[(), Refused] {
+            st(store.put(mut tx, e.0, e.1, e.2))
         },
     )
-    let pinned = decided(mut h, take saved)?
-    if let Some(why) = take refused {
-        note_bucket_fork_refusal(mut h, "selection", why, 0)
-    }
+    decided(mut h, take ran)?
     Ok(pinned)
 }

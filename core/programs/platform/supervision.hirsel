@@ -86,13 +86,26 @@ type PendingExec {
     exited: bool
 }
 
+type StoreHolder: key = ServingHolder(u64) | ControlHolder(u64)
+
+type GroupClaim: key = InstallClaim(u64) | SingleClaim(StoreHolder) | OverlapClaim(StoreHolder, u64)
+
+type FenceState =
+    Unfenced
+    | Fencing(std.set.Set[launcher.Attempt])
+    | Draining(std.set.Set[launcher.Attempt])
+
+type OpenState =
+    AwaitingOpen(Opening)
+    | ProofHeld(runner.PlaceReady)
+    | ProofAndAwaiting(runner.PlaceReady, Opening)
+
 pub opaque type State {
     selected: Map[launcher.Group, u64],
-    opens: Openings,
+    opens: Map[launcher.Child, OpenState],
     children: Map[launcher.Child, launcher.ChildState],
-    claims: Map[launcher.Group, List[launcher.Role]],
-    fenced: bool,
-    deferred: Map[launcher.Attempt, bool],
+    claims: Map[launcher.Group, GroupClaim],
+    fence: FenceState,
     cuts: Map[launcher.CutoverKey, HeldCut],
     queue: Map[launcher.Child, Signal],
     pending: Map[u64, PendingExec]
@@ -101,11 +114,10 @@ pub opaque type State {
 pub fn initial() -> State {
     State(
         selected: map.new(),
-        opens: no_openings(),
+        opens: map.new(),
         children: map.new(),
         claims: map.new(),
-        fenced: false,
-        deferred: map.new(),
+        fence: Unfenced,
         cuts: map.new(),
         queue: map.new(),
         pending: map.new(),
@@ -255,8 +267,16 @@ pub fn turn(take state: State, input: Input, now: u64) -> (State, List[Effect]) 
                     list.push(mut out, AcceptStore(op, allowed))
                 },
                 Delivered(c) => {
-                    let allowed: Option[u64] = match map.remove(mut s.opens.proofs, c) {
-                        Some(take frame) => Some(frame.ingress_sockets),
+                    let allowed: Option[u64] = match map.remove(mut s.opens, c) {
+                        Some(ProofHeld(take frame)) => Some(frame.ingress_sockets),
+                        Some(ProofAndAwaiting(take frame, take expected)) => {
+                            map.insert(mut s.opens, clone(c), AwaitingOpen(take expected))
+                            Some(frame.ingress_sockets)
+                        },
+                        Some(AwaitingOpen(take expected)) => {
+                            map.insert(mut s.opens, clone(c), AwaitingOpen(take expected))
+                            None
+                        },
                         None => None,
                     }
                     if let Some(_) = allowed {
@@ -264,7 +284,9 @@ pub fn turn(take state: State, input: Input, now: u64) -> (State, List[Effect]) 
                     }
                     list.push(mut out, AcceptStore(op, allowed))
                 },
-                Reopen(c) => list.push(mut out, ReplayOpen(op, map.contains(s.opens.proofs, c))),
+                Reopen(
+                    c,
+                ) => list.push(mut out, ReplayOpen(op, option.is_some(open_proof(s.opens, c)))),
             }
         },
         SelectFront(
@@ -435,132 +457,176 @@ pub fn validate_open(expected: Opening, ready: runner.PlaceReady) -> Result[(), 
     Ok(())
 }
 
-pub opaque type Openings {
-    expected: Map[launcher.Child, Opening],
-    proofs: Map[launcher.Child, runner.PlaceReady]
+fn expect_open(
+    mut opens: Map[launcher.Child, OpenState],
+    take c: launcher.Child,
+    take expected: Opening,
+) {
+    let next: OpenState = match map.remove(mut opens, c) {
+        Some(ProofHeld(take ready))
+            | Some(ProofAndAwaiting(take ready, _)) => ProofAndAwaiting(take ready, take expected),
+        _ => AwaitingOpen(take expected),
+    }
+    map.insert(mut opens, take c, take next)
 }
 
-pub fn no_openings() -> Openings {
-    Openings(expected: map.new(), proofs: map.new())
+fn forget_open(mut opens: Map[launcher.Child, OpenState], c: launcher.Child) {
+    let _ = map.remove(mut opens, c)
 }
 
-pub fn expect_open(mut opens: Openings, take c: launcher.Child, take expected: Opening) {
-    map.insert(mut opens.expected, take c, take expected)
-}
-
-pub fn forget_open(mut opens: Openings, c: launcher.Child) {
-    let _ = map.remove(mut opens.expected, c)
-    let _ = map.remove(mut opens.proofs, c)
-}
-
-pub fn ready_frame(
-    mut opens: Openings,
+fn ready_frame(
+    mut opens: Map[launcher.Child, OpenState],
     c: launcher.Child,
     ready: runner.PlaceReady,
 ) -> Result[(), String] {
-    let _ = map.remove(mut opens.proofs, c)
-    let Some(take expected) = map.remove(mut opens.expected, c) else {
-        return Error("unexpected second PlaceOpened")
+    let expected = match map.remove(mut opens, c) {
+        Some(AwaitingOpen(take expected))
+            | Some(ProofAndAwaiting(_, take expected)) => take expected,
+        _ => return Error("unexpected second PlaceOpened"),
     }
     validate_open(expected, ready)?
     if let Serving(_) | Reader(_) = c.role {
-        map.insert(mut opens.proofs, clone(c), clone(ready))
+        map.insert(mut opens, clone(c), ProofHeld(clone(ready)))
     }
     Ok(())
 }
 
-pub fn open_proof(
-    opens: Openings,
+fn open_proof(
+    opens: Map[launcher.Child, OpenState],
     c: launcher.Child,
 ) -> Option[View[runner.PlaceReady]] in opens noalloc {
-    map.get(opens.proofs, c)
+    match map.get(opens, c) {
+        Some(ProofHeld(ready)) | Some(ProofAndAwaiting(ready, _)) => Some(ready),
+        _ => None,
+    }
 }
 
 pub fn retained_ready(s: State, c: launcher.Child) -> Option[View[runner.PlaceReady]] in s noalloc {
     open_proof(s.opens, c)
 }
 
-pub fn claim_store(mut s: State, child: launcher.Child, old: Option[u64]) -> bool {
-    match child.role {
-        Serving(_) => (),
-        StoreControl(_) => (),
-        Install(_) => (),
-        _ => return true,
+fn holder_gen(h: StoreHolder) -> u64 noalloc {
+    match h {
+        ServingHolder(gen) | ControlHolder(gen) => gen,
     }
-    let allowed = match map.get(s.claims, child.group) {
-        None => true,
-        Some(roles) if list.len(roles) == 1u64 => match (child.role, old, roles[0u64]) {
-            (Serving(_), Some(gen), Serving(g)) => g == gen,
-            (Serving(_), Some(gen), StoreControl(g)) => g == gen,
-            _ => false,
-        },
+}
+
+fn holder_matches(h: StoreHolder, role: launcher.Role) -> bool noalloc {
+    match (h, role) {
+        (ServingHolder(a), Serving(b)) => a == b,
+        (ControlHolder(a), StoreControl(b)) => a == b,
         _ => false,
     }
-    if allowed {
-        let mut roles = match map.remove(mut s.claims, child.group) {
-            Some(take previous) => take previous,
-            None => list.new(),
-        }
-        list.push(mut roles, clone(child.role))
-        map.insert(mut s.claims, clone(child.group), take roles)
+}
+
+pub fn claim_store(mut s: State, child: launcher.Child, old: Option[u64]) -> bool {
+    let incoming: Option[GroupClaim] = match child.role {
+        Serving(gen) => Some(SingleClaim(ServingHolder(gen))),
+        StoreControl(gen) => Some(SingleClaim(ControlHolder(gen))),
+        Install(gen) => Some(InstallClaim(gen)),
+        _ => return true,
     }
-    allowed
+    let Some(first) = incoming else {
+        return true
+    }
+    match map.get(s.claims, child.group) {
+        None => {
+            map.insert(mut s.claims, clone(child.group), first)
+            true
+        },
+        Some(SingleClaim(held)) => match (child.role, old) {
+            (Serving(next), Some(gen)) if holder_gen(held) == gen => {
+                map.insert(mut s.claims, clone(child.group), OverlapClaim(held, next))
+                true
+            },
+            _ => false,
+        },
+        Some(InstallClaim(_)) | Some(OverlapClaim(..)) => false,
+    }
 }
 
 pub fn release_claim(mut s: State, child: launcher.Child) {
-    let Some(take held) = map.remove(mut s.claims, child.group) else {
+    let Some(held) = map.remove(mut s.claims, child.group) else {
         return
     }
-    let mut roles = take held
-    for i in 0 .. list.len(roles) {
-        if roles[i] == child.role {
-            let last = list.len(roles) - 1u64
-            list.swap(mut roles, i, last)
-            let _ = list.pop(mut roles)
-            break
-        }
+    let remaining: Option[GroupClaim] = match held {
+        InstallClaim(gen) => if child.role == Install(gen) {
+            None
+        } else {
+            Some(InstallClaim(gen))
+        },
+        SingleClaim(holder) => if holder_matches(holder, child.role) {
+            None
+        } else {
+            Some(SingleClaim(holder))
+        },
+        OverlapClaim(first, serving) => if holder_matches(first, child.role) {
+            Some(SingleClaim(ServingHolder(serving)))
+        } else if child.role == Serving(serving) {
+            Some(SingleClaim(first))
+        } else {
+            Some(OverlapClaim(first, serving))
+        },
     }
-    if list.len(roles) != 0u64 {
-        map.insert(mut s.claims, clone(child.group), take roles)
+    if let Some(kept) = remaining {
+        map.insert(mut s.claims, clone(child.group), kept)
     }
 }
 
 pub fn fenced(s: State) -> bool noalloc {
-    s.fenced
+    match view s.fence {
+        Unfenced => false,
+        Fencing(_) | Draining(_) => true,
+    }
 }
 
 pub fn collection(mut s: State, action: CollectionInput) -> CollectionDecision {
     match action {
         Begin => {
-            s.fenced = true;
+            let next: FenceState = match replace(mut s.fence, Unfenced) {
+                Unfenced => Fencing(std.set.new()),
+                Fencing(take deferred) | Draining(take deferred) => Fencing(take deferred),
+            }
+            s.fence = take next
             Fenced(true)
         },
-        Query => Fenced(s.fenced),
-        Release(a) => {
-            if s.fenced {
-                map.insert(mut s.deferred, a, true)
+        Query => Fenced(fenced(s)),
+        Release(a) => match replace(mut s.fence, Unfenced) {
+            Unfenced => Drop([a], false),
+            Fencing(take mut deferred) => {
+                let _ = std.set.insert(mut deferred, a)
+                s.fence = Fencing(take deferred)
                 Drop(list.new(), false)
-            } else {
-                Drop([a], false)
-            }
+            },
+            Draining(take mut deferred) => {
+                let _ = std.set.insert(mut deferred, a)
+                s.fence = Draining(take deferred)
+                Drop(list.new(), false)
+            },
         },
-        End => {
-            s.fenced = false
-            let mut freed: List[launcher.Attempt] = list.new()
-            for (a, _) in s.deferred {
-                list.push(mut freed, a)
-                if list.len(freed) == 256u64 {
-                    break
+        End => match replace(mut s.fence, Unfenced) {
+            Unfenced => Drop(list.new(), false),
+            Fencing(take mut deferred) | Draining(take mut deferred) => {
+                let mut freed: List[launcher.Attempt] = list.new()
+                for (a, _) in std.set.entries(deferred) {
+                    list.push(mut freed, a)
+                    if list.len(freed) == 256u64 {
+                        break
+                    }
                 }
-            }
-            for a in freed {
-                let _ = map.remove(mut s.deferred, a)
-            }
-            Drop(take freed, map.len(s.deferred) != 0u64)
+                for a in freed {
+                    let _ = std.set.remove(mut deferred, a)
+                }
+                if std.set.is_empty(deferred) {
+                    Drop(take freed, false)
+                } else {
+                    s.fence = Draining(take deferred)
+                    Drop(take freed, true)
+                }
+            },
         },
         Reset => {
-            s.fenced = false
-            s.deferred = map.new()
+            s.fence = Unfenced
             DropAll
         },
     }
