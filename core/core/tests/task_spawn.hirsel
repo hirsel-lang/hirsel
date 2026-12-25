@@ -1555,3 +1555,487 @@ fn a_wake_inside_a_unit_is_never_lost(tasks: Tasks) waits {
     assert(rally(tasks, 2000) == 2000)
     assert(result.unwrap(task.join(take helper)) == 2000)
 }
+
+resource type ShieldedPark {
+    c: Clock,
+    until: u64,
+} drop(p) {
+    host.sleep_until(p.c, p.until)
+}
+
+fn slow_shielded_child(c: Clock, until: u64) waits {
+    let _park = result.unwrap(ShieldedPark(c: c, until: until))
+    host.sleep_until(c, 100)
+}
+
+type DropKind: key = SingleTask | SingleUnit | GroupedSet | GroupedUnits | TaskList
+
+fn spawn_shielded_child(tasks: Tasks, c: Clock, until: u64, unit: bool) -> Task[()] {
+    if unit {
+        task.spawn_unit(tasks, bytes 8192, c, until, slow_shielded_child)
+    } else {
+        task.spawn(tasks, bytes 4096, c, until, slow_shielded_child)
+    }
+}
+
+fn drop_shielded_owner(tasks: Tasks, c: Clock, kind: DropKind, cancel: bool) waits {
+    let wake = if cancel {
+        200u64
+    } else {
+        1u64
+    }
+    match kind {
+        SingleTask => {
+            let _child = spawn_shielded_child(tasks, c, 50u64, false)
+            host.sleep_until(c, wake)
+            fail("normal failure")
+        },
+        SingleUnit => {
+            let _child = spawn_shielded_child(tasks, c, 50u64, true)
+            host.sleep_until(c, wake)
+            fail("normal failure")
+        },
+        GroupedSet => {
+            let mut s = result.unwrap(task.set::[()](2))
+            let _ = task.add(mut s, spawn_shielded_child(tasks, c, 50u64, false))
+            let _ = task.add(mut s, spawn_shielded_child(tasks, c, 70u64, false))
+            host.sleep_until(c, wake)
+            fail("normal failure")
+        },
+        GroupedUnits => {
+            let mut s = result.unwrap(task.set::[()](2))
+            let _ = task.add(mut s, spawn_shielded_child(tasks, c, 50u64, true))
+            let _ = task.add(mut s, spawn_shielded_child(tasks, c, 70u64, false))
+            host.sleep_until(c, wake)
+            fail("normal failure")
+        },
+        TaskList => {
+            let _children: List[
+                Task[()],
+            ] = [
+                spawn_shielded_child(tasks, c, 50u64, false),
+                spawn_shielded_child(tasks, c, 70u64, false),
+            ]
+            host.sleep_until(c, wake)
+            fail("normal failure")
+        },
+    }
+}
+
+@test
+fn cancelled_owner_drop_parks_for_shielded_child(tasks: Tasks) waits {
+    for kind in [SingleTask, SingleUnit, GroupedSet, GroupedUnits, TaskList] {
+        let multi = kind == GroupedSet || kind == GroupedUnits || kind == TaskList
+        for cancel in [true, false] {
+            let (c, h) = provide.clock(0, 0)
+            let mut hand = take h
+            result.unwrap(
+                bound bytes 524288 {
+                    let before = spare_bytes(tasks)
+                    let mut parent = task.spawn(
+                        tasks,
+                        bytes 65536,
+                        tasks,
+                        c,
+                        kind,
+                        cancel,
+                        drop_shielded_owner,
+                    )
+                    if cancel {
+                        assert(clock.idle(mut hand) == Some(100))
+                        task.cancel(mut parent)
+                    } else {
+                        assert(clock.idle(mut hand) == Some(1))
+                        clock.advance_to(mut hand, 1)
+                    }
+                    assert(clock.idle(mut hand) == Some(50))
+                    clock.advance_to(mut hand, 50)
+                    if multi {
+                        assert(clock.idle(mut hand) == Some(70))
+                        clock.advance_to(mut hand, 70)
+                    }
+                    match task.join(take parent) {
+                        Error(Cancelled(chain)) => {
+                            assert(cancel)
+                            let mut count = 0u64
+                            for cause in chain {
+                                let Cancelled = cause.kind else {
+                                    fail("unexpected cause")
+                                }
+                                count += 1
+                            }
+                            assert(count == 1)
+                        },
+                        Error(Failed(chain)) => {
+                            assert(!cancel)
+                            let mut count = 0u64
+                            for cause in chain {
+                                let Fail(message) = cause.kind else {
+                                    fail("unexpected cause")
+                                }
+                                assert(message == "normal failure")
+                                count += 1
+                            }
+                            assert(count == 1)
+                        },
+                        Ok(()) => fail("missing outcome"),
+                    }
+                    assert(clock.idle(mut hand) == None)
+                    assert(spare_bytes(tasks) == before)
+                },
+            )
+        }
+    }
+}
+
+fn cancel_during_drop_owner(
+    tasks: Tasks,
+    c: Clock,
+    take go: Receiver[()],
+    take tx: Sender[u64],
+    grouped: bool,
+) waits {
+    if grouped {
+        let mut s = result.unwrap(task.set::[()](2))
+        let _ = task.add(mut s, spawn_shielded_child(tasks, c, 50u64, false))
+        let _ = task.add(mut s, spawn_shielded_child(tasks, c, 70u64, false))
+        result.unwrap(channel.receive(go))
+        drop(take s)
+    } else {
+        let child = spawn_shielded_child(tasks, c, 50u64, false)
+        result.unwrap(channel.receive(go))
+        drop(take child)
+    }
+    result.unwrap(channel.try_send(tx, 1))
+    task.check_cancel()
+    result.unwrap(channel.try_send(tx, 2))
+}
+
+@test
+fn owner_cancelled_mid_drop_parks_and_keeps_pending_cancel(tasks: Tasks) waits {
+    for grouped in [false, true] {
+        let (c, h) = provide.clock(0, 0)
+        let mut hand = take h
+        result.unwrap(
+            bound bytes 524288 {
+                let before = spare_bytes(tasks)
+                {
+                    let (start, go): (Sender[()], Receiver[()]) = channel.new(1)
+                    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(2)
+                    let mut parent = task.spawn(
+                        tasks,
+                        bytes 65536,
+                        tasks,
+                        c,
+                        take go,
+                        take tx,
+                        grouped,
+                        cancel_during_drop_owner,
+                    )
+                    assert(clock.idle(mut hand) == Some(100))
+                    result.unwrap(channel.try_send(start, ()))
+                    assert(clock.idle(mut hand) == Some(50))
+                    task.cancel(mut parent)
+                    assert(clock.idle(mut hand) == Some(50))
+                    clock.advance_to(mut hand, 50)
+                    if grouped {
+                        assert(clock.idle(mut hand) == Some(70))
+                        clock.advance_to(mut hand, 70)
+                    }
+                    let Error(Cancelled(chain)) = task.join(take parent) else {
+                        fail("pending cancellation lost after mid-drop cancel")
+                    }
+                    let mut count = 0u64
+                    for cause in chain {
+                        let Cancelled = cause.kind else {
+                            fail("unexpected cause")
+                        }
+                        count += 1
+                    }
+                    assert(count == 1)
+                    assert(result.unwrap(channel.try_receive(rx)) == 1)
+                    let Error(Closed) = channel.try_receive(rx) else {
+                        fail("check_cancel did not observe mid-drop cancellation")
+                    }
+                    assert(clock.idle(mut hand) == None)
+                }
+                assert(spare_bytes(tasks) == before)
+            },
+        )
+    }
+}
+
+fn explicit_drop_while_cancelled(
+    tasks: Tasks,
+    c: Clock,
+    take tx: Sender[u64],
+    grouped: bool,
+) waits {
+    if grouped {
+        let mut s = result.unwrap(task.set::[()](2))
+        let _ = task.add(mut s, task.spawn(tasks, bytes 4096, c, 50u64, slow_shielded_child))
+        let _ = task.add(mut s, task.spawn(tasks, bytes 4096, c, 70u64, slow_shielded_child))
+        let Error(Aborted) = host.wait_until(c, 200) else {
+            fail("expected abort")
+        }
+        drop(take s)
+    } else {
+        let child = task.spawn(tasks, bytes 4096, c, 50u64, slow_shielded_child)
+        let Error(Aborted) = host.wait_until(c, 200) else {
+            fail("expected abort")
+        }
+        drop(take child)
+    }
+    result.unwrap(channel.try_send(tx, 1))
+    task.check_cancel()
+    result.unwrap(channel.try_send(tx, 2))
+}
+
+resource type OuterTaskShield {
+    c: Clock,
+    tx: Sender[u64],
+    child: Option[Task[()]],
+} drop(s) {
+    drop(replace(mut s.child, None))
+    result.unwrap(channel.try_send(s.tx, 1))
+    host.sleep_until(s.c, 80)
+    result.unwrap(channel.try_send(s.tx, 2))
+}
+
+resource type OuterSetShield {
+    c: Clock,
+    tx: Sender[u64],
+    set: Option[TaskSet[()]],
+} drop(s) {
+    drop(replace(mut s.set, None))
+    result.unwrap(channel.try_send(s.tx, 1))
+    host.sleep_until(s.c, 80)
+    result.unwrap(channel.try_send(s.tx, 2))
+}
+
+fn nested_shield_owner(tasks: Tasks, c: Clock, take tx: Sender[u64], grouped: bool) waits {
+    if grouped {
+        let mut s = result.unwrap(task.set::[()](2))
+        let _ = task.add(mut s, task.spawn(tasks, bytes 4096, c, 50u64, slow_shielded_child))
+        let _ = task.add(mut s, task.spawn(tasks, bytes 4096, c, 70u64, slow_shielded_child))
+        let _outer = result.unwrap(OuterSetShield(c: c, tx: take tx, set: Some(take s)))
+        host.sleep_until(c, 200)
+    } else {
+        let child = task.spawn(tasks, bytes 4096, c, 50u64, slow_shielded_child)
+        let _outer = result.unwrap(OuterTaskShield(c: c, tx: take tx, child: Some(take child)))
+        host.sleep_until(c, 200)
+    }
+}
+
+@test
+fn cancelled_owner_preserves_pending_cancel_and_outer_shield_after_drop(tasks: Tasks) waits {
+    for grouped in [false, true] {
+        let (c, h) = provide.clock(0, 0)
+        let mut hand = take h
+        result.unwrap(
+            bound bytes 524288 {
+                let before = spare_bytes(tasks)
+                {
+                    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(2)
+                    let mut parent = task.spawn(
+                        tasks,
+                        bytes 65536,
+                        tasks,
+                        c,
+                        take tx,
+                        grouped,
+                        explicit_drop_while_cancelled,
+                    )
+                    assert(clock.idle(mut hand) == Some(100))
+                    task.cancel(mut parent)
+                    assert(clock.idle(mut hand) == Some(50))
+                    clock.advance_to(mut hand, 50)
+                    if grouped {
+                        assert(clock.idle(mut hand) == Some(70))
+                        clock.advance_to(mut hand, 70)
+                    }
+                    let Error(Cancelled(chain)) = task.join(take parent) else {
+                        fail("pending cancellation lost after explicit drop")
+                    }
+                    let mut count = 0u64
+                    for cause in chain {
+                        let Cancelled = cause.kind else {
+                            fail("unexpected cause")
+                        }
+                        count += 1
+                    }
+                    assert(count == 1)
+                    assert(result.unwrap(channel.try_receive(rx)) == 1)
+                    let Error(Closed) = channel.try_receive(rx) else {
+                        fail("check_cancel did not observe pending cancellation")
+                    }
+                    assert(clock.idle(mut hand) == None)
+                }
+                assert(spare_bytes(tasks) == before)
+            },
+        )
+
+        let (c2, h2) = provide.clock(0, 0)
+        let mut hand2 = take h2
+        result.unwrap(
+            bound bytes 524288 {
+                let before = spare_bytes(tasks)
+                {
+                    let (tx2, rx2): (Sender[u64], Receiver[u64]) = channel.new(2)
+                    let mut shielded = task.spawn(
+                        tasks,
+                        bytes 65536,
+                        tasks,
+                        c2,
+                        take tx2,
+                        grouped,
+                        nested_shield_owner,
+                    )
+                    assert(clock.idle(mut hand2) == Some(100))
+                    task.cancel(mut shielded)
+                    assert(clock.idle(mut hand2) == Some(50))
+                    clock.advance_to(mut hand2, 50)
+                    if grouped {
+                        assert(clock.idle(mut hand2) == Some(70))
+                        clock.advance_to(mut hand2, 70)
+                    }
+                    assert(clock.idle(mut hand2) == Some(80))
+                    assert(result.unwrap(channel.try_receive(rx2)) == 1)
+                    clock.advance_to(mut hand2, 80)
+                    let Error(Cancelled(chain2)) = task.join(take shielded) else {
+                        fail("pending cancellation lost after outer shield")
+                    }
+                    let mut count2 = 0u64
+                    for cause in chain2 {
+                        let Cancelled = cause.kind else {
+                            fail("unexpected cause")
+                        }
+                        count2 += 1
+                    }
+                    assert(count2 == 1)
+                    assert(result.unwrap(channel.try_receive(rx2)) == 2)
+                    let Error(Closed) = channel.try_receive(rx2) else {
+                        fail("unexpected extra signal")
+                    }
+                    assert(clock.idle(mut hand2) == None)
+                }
+                assert(spare_bytes(tasks) == before)
+            },
+        )
+    }
+}
+
+fn unshielded_sleeper(c: Clock, take tx: Sender[u64]) waits {
+    host.sleep_until(c, 100)
+    result.unwrap(channel.try_send(tx, 99))
+}
+
+type OrdinaryWait: key = Join | JoinUntil | SetNext
+
+fn waiting_join_or_next(tasks: Tasks, c: Clock, take tx: Sender[u64], op: OrdinaryWait) waits {
+    let child = task.spawn(tasks, bytes 4096, c, take tx, unshielded_sleeper)
+    match op {
+        Join => {
+            let _ = task.join(take child)
+        },
+        JoinUntil => {
+            let _ = task.join_until(take child, At(c, 50))
+        },
+        SetNext => {
+            let mut s = result.unwrap(task.set::[()](1))
+            let _ = task.add(mut s, take child)
+            let _ = task.next(mut s, Never)
+        },
+    }
+}
+
+@test
+fn cancelled_owner_ordinary_join_and_next_still_interrupt(tasks: Tasks) waits {
+    for op in [Join, JoinUntil, SetNext] {
+        let (c, h) = provide.clock(0, 0)
+        let mut hand = take h
+        let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+        let mut parent = task.spawn(tasks, bytes 65536, tasks, c, take tx, op, waiting_join_or_next)
+        let expected_idle = if op == JoinUntil {
+            50u64
+        } else {
+            100u64
+        }
+        assert(clock.idle(mut hand) == Some(expected_idle))
+        task.cancel(mut parent)
+        assert(clock.idle(mut hand) == None)
+        let Error(Cancelled(chain)) = task.join(take parent) else {
+            fail("ordinary join/join_until/next was not interrupted by cancellation")
+        }
+        let mut count = 0u64
+        for cause in chain {
+            let Cancelled = cause.kind else {
+                fail("unexpected cause")
+            }
+            count += 1
+        }
+        assert(count == 1)
+        let Error(Closed) = channel.try_receive(rx) else {
+            fail("child ran past cancellation")
+        }
+    }
+}
+
+fn cancelled_with_completed_failing_result(tasks: Tasks, c: Clock, grouped: bool) waits {
+    if grouped {
+        let mut s = result.unwrap(task.set::[UnjoinedResult](1))
+        let _ = task.add(mut s, task.spawn(tasks, bytes 4096, 1u64, finish_unjoined))
+        host.sleep_until(c, 200)
+    } else {
+        let _child = task.spawn(tasks, bytes 4096, 1u64, finish_unjoined)
+        host.sleep_until(c, 200)
+    }
+}
+
+@test
+fn cancelled_owner_drop_preserves_unjoined_result_failure_cause(tasks: Tasks) waits {
+    for grouped in [false, true] {
+        let (c, h) = provide.clock(0, 0)
+        let mut hand = take h
+        result.unwrap(
+            bound bytes 524288 {
+                let before = spare_bytes(tasks)
+                {
+                    let mut parent = task.spawn(
+                        tasks,
+                        bytes 65536,
+                        tasks,
+                        c,
+                        grouped,
+                        cancelled_with_completed_failing_result,
+                    )
+                    assert(clock.idle(mut hand) == Some(200))
+                    task.cancel(mut parent)
+                    let Error(Cancelled(chain)) = task.join(take parent) else {
+                        fail("missing cancelled outcome")
+                    }
+                    let mut saw_cancel = false
+                    let mut saw_fail = false
+                    let mut count = 0u64
+                    for cause in chain {
+                        match cause.kind {
+                            Cancelled => {
+                                assert(!saw_cancel && !saw_fail)
+                                saw_cancel = true
+                            },
+                            Fail(message) => {
+                                assert(saw_cancel && message == "unjoined result")
+                                saw_fail = true
+                            },
+                            _ => fail("unexpected cause"),
+                        }
+                        count += 1
+                    }
+                    assert(count == 2 && saw_cancel && saw_fail)
+                    assert(clock.idle(mut hand) == None)
+                }
+                assert(spare_bytes(tasks) == before)
+            },
+        )
+    }
+}
