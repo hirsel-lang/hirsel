@@ -49,7 +49,7 @@ fn flag_value(
     take value
 }
 
-type References {
+type ReferenceGraph {
     known: Map[String, bool],
     names: List[String],
     public_items: List[String],
@@ -58,7 +58,7 @@ type References {
     main: Option[String],
 }
 
-fn collect_edges(info: Inspection, reverse: bool, mut graph: References) {
+fn collect_edges(info: Inspection, reverse: bool, mut graph: ReferenceGraph) {
     let m = view info.module
     let c = view info.checked
     for i in 0u64 .. list.len(m.functions) {
@@ -98,37 +98,42 @@ fn collect_edges(info: Inspection, reverse: bool, mut graph: References) {
 }
 
 fn inspect_references(
-    graph: References,
+    graph: ReferenceGraph,
     package: String,
-    query: Option[String],
-    transitive: bool,
-    library: bool,
+    query: ReferenceQuery,
 ) -> Result[List[String], String] {
     let mut pending: List[String] = []
     let mut seen: Map[String, bool] = map.new()
-    if let Some(q) = query {
-        let target = if map.contains(graph.known, q) {
-            clone(q)
-        } else {
-            "\(package)/\(q)"
-        }
-        if !map.contains(graph.known, target) {
-            return Error("unknown definition \(q)")
-        }
-        if let Some(rows) = map.get(graph.edges, target) {
-            pending = clone(rows)
-        }
-    } else if let Some(main) = graph.main && !library {
-        pending = clone(graph.tests)
-        list.push(mut pending, clone(main))
-    } else {
-        pending = clone(graph.public_items)
+    let (walk, want_seen) = match query {
+        Dependents(name: q, transitive: transitive) => {
+            let target = if map.contains(graph.known, q) {
+                clone(q)
+            } else {
+                "\(package)/\(q)"
+            }
+            if !map.contains(graph.known, target) {
+                return Error("unknown definition \(q)")
+            }
+            if let Some(rows) = map.get(graph.edges, target) {
+                pending = clone(rows)
+            }
+            (transitive, true)
+        },
+        Unused(library: library) => {
+            if let Some(main) = graph.main && !library {
+                pending = clone(graph.tests)
+                list.push(mut pending, clone(main))
+            } else {
+                pending = clone(graph.public_items)
+            }
+            (true, false)
+        },
     }
     while let Some(take name) = list.pop(mut pending) {
         if map.contains(seen, name) {
             continue
         }
-        if transitive || option.is_none(query) {
+        if walk {
             if let Some(rows) = map.get(graph.edges, name) {
                 for row in rows {
                     list.push(mut pending, clone(row))
@@ -139,7 +144,7 @@ fn inspect_references(
     }
     let mut names: List[String] = []
     for name in graph.names {
-        if map.contains(seen, name) == option.is_some(query) {
+        if map.contains(seen, name) == want_seen {
             list.push(mut names, clone(name))
         }
     }
@@ -394,27 +399,19 @@ fn binary_answer(
     Ok(render.Output(status: 0, out: take out, err: ""))
 }
 
-// What `inspect` prints: a package's interface, or the definitions a reference query finds.
-type Question {
-    dependents: Option[String],
-    unused: bool,
-    transitive: bool,
-    library: bool,
-    selection: interface_view.Selection,
-}
+type ReferenceQuery = Unused(library: bool) | Dependents(name: String, transitive: bool)
+
+type Question = Interface(selection: interface_view.Selection) | References(query: ReferenceQuery)
 
 fn question(commands: List[table.Command], request: parse.Request) -> Result[Question, String] {
-    let asked = Question(
-        dependents: flag_value(commands, request, "--dependents"),
-        unused: parse.has_option(commands, request, "--unused"),
-        transitive: parse.has_option(commands, request, "--transitive"),
-        library: parse.has_option(commands, request, "--library"),
-        selection: interface_view.selection(commands, request)?,
-    )
-    let references = asked.unused || option.is_some(asked.dependents)
-    if (asked.unused && option.is_some(asked.dependents))
-        || (asked.library && !asked.unused)
-        || (asked.transitive && option.is_none(asked.dependents))
+    let dependents = flag_value(commands, request, "--dependents")
+    let unused = parse.has_option(commands, request, "--unused")
+    let transitive = parse.has_option(commands, request, "--transitive")
+    let library = parse.has_option(commands, request, "--library")
+    let references = unused || option.is_some(dependents)
+    if (unused && option.is_some(dependents))
+        || (library && !unused)
+        || (transitive && option.is_none(dependents))
         || (references && parse.has_option(commands, request, "--interface")) {
         return Error("conflicting inspect modes")
     }
@@ -440,7 +437,13 @@ fn question(commands: List[table.Command], request: parse.Request) -> Result[Que
             }
         }
     }
-    Ok(take asked)
+    if unused {
+        Ok(References(query: Unused(library)))
+    } else if let Some(take name) = take dependents {
+        Ok(References(query: Dependents(name: take name, transitive)))
+    } else {
+        Ok(Interface(selection: interface_view.selection(commands, request)?))
+    }
 }
 
 /// Checks the core sources of `--source-core`, which the request names with `--libraries`.
@@ -501,13 +504,12 @@ fn inspect_package(
     if let Error(why) = matching_core(t, commands, request) {
         return inspect_failure(why, json)
     }
-    let answer = if asked.unused || option.is_some(asked.dependents) {
-        reference_answer(d, t, e, path, packages, asked, json)
-    } else {
-        match operand_interface(d, t, e, path, packages) {
-            Ok(result) => interface_view.show(result, asked.selection, json),
+    let answer = match asked {
+        References(query: query) => reference_answer(d, t, e, path, packages, query, json),
+        Interface(selection: selection) => match operand_interface(d, t, e, path, packages) {
+            Ok(result) => interface_view.show(result, selection, json),
             Error(why) => Error(clone(why)),
-        }
+        },
     }
     match take answer {
         Ok(take output) => take output,
@@ -665,10 +667,13 @@ fn reference_answer(
     e: driver_call.Backend,
     path: String,
     packages: compiler_flags_core.PackageSource,
-    asked: Question,
+    query: ReferenceQuery,
     json: bool,
 ) -> Result[render.Output, String] waits {
-    let unused = asked.unused
+    let unused = match query {
+        Unused(..) => true,
+        Dependents(..) => false,
+    }
     let dir = open_operand(d, path) ?=> |_| "cannot open \(path)"
     let (
         ws,
@@ -690,7 +695,7 @@ fn reference_answer(
             roots = take dirs
         }
     }
-    let mut graph = References(
+    let mut graph = ReferenceGraph(
         known: map.new(),
         names: [],
         public_items: [],
@@ -721,13 +726,7 @@ fn reference_answer(
         }
         collect_edges(info, !unused, mut graph)
     }
-    let names = inspect_references(
-        graph,
-        package,
-        asked.dependents,
-        asked.transitive,
-        asked.library,
-    )?
+    let names = inspect_references(graph, package, query)?
     let mut out = ""
     if json {
         let mut values: List[String] = []
