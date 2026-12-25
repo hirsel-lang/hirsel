@@ -1,7 +1,7 @@
 /-
-  The store interface model (hand-written, trusted; the KC4 differential checks it against the
-  real store on the reference evaluator). Only what a transaction body sees: its CallInfo and
-  the typed contents of the tables its handle record names.
+  The store interface model (hand-written, trusted; no check compares it with the real store).
+  Only what a transaction body sees: its CallInfo and the typed contents of the tables its
+  handle record names.
 
   Modelling assumptions S1..S5; every theorem that relies on one says so:
   * S1: an aborted transaction (an `Error` return or a cause) keeps no write.

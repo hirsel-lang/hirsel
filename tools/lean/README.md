@@ -24,52 +24,14 @@ VEIL_DIR=/tmp/ref-veil proofs_check fleet --module FleetRefinement
 ```
 
 The suites use the Lean and Lake version in `lean-toolchain`, the same as `proofs/core-ir`, and
-`lakefile.toml` turns every warning into an error. `Statements.lean` restates the full type of each
-headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build.
+`lakefile.toml` turns every warning into an error. `EvolutionStatements.lean` and
+`FleetStatements.lean` restate the headline theorems and list the axioms they may use, so a
+weakened or removed theorem fails the build.
 
 The `lean-Evolution` cell of `formal-proofs.yml` builds the modules that need no extraction,
-`Hirsel.lean`, `Store.lean`, `EvolutionProofs.lean` and `EvolutionStatements.lean`, via
-`proofs/gate/check lean --module Evolution`.
-
-The extraction proofs apply to the generated definitions. The comparisons test the
-extractor and its prelude against Hirsel:
-
-- **Triggers.** Five theorems cover stale attempts, the next issued attempt, and
-  stability of terminal outcomes over arbitrarily long committed histories. They
-  cover the trigger operations exercised by `check_trigger_model`. `Store.lean` names
-  the transaction and codec assumptions. The logical `TriggerKey` contains the resolved
-  store and branch. Rows carry decoded fields, definitions and revision bytes. The
-  prelude models catalog interning and lookup, row encoding and decoding, and the
-  maximum index scan over each table. The native build runs those operations on the
-  real store and resolves every scanned key and row from the committed snapshot.
-  Missing references and invalid encodings fail the comparison.
-  `request_cancel` is `read_with_key`, the extracted `mark_cancel` and the client queue's
-  `withdraw` (`TriggersCancel.lean`). `withdraw` and the marker update that ends
-  `release_turn` scan the ready table in key order, which the store model lacks, so they
-  stay outside; assumption Q1 is that they write only the queue's ready and turn tables. The
-  prelude models the rest of `release_turn`, which deletes the queue turn the consumed row
-  holds. The traces hold no queued rows, so the comparison does not reach it. The simulator, scheduler, and
-  host effects stay outside the proof.
-- **Ordered maps.** The extracted read-only operations preserve the projected root
-  across any number of snapshots. The model retains the tree contents and root
-  metadata. Holder counts, allocation charges, capacity and ownership-sensitive
-  update operations are outside this projection.
-- **History register.** For a candidate of at least 112 bytes, with representable
-  readback length and representable base length plus optional frame, the extracted
-  `store@1/history/history_claim_same` accepts exactly the candidate with the saved
-  bytes spliced into [8,16), [48,56) and [80,112), followed by the optional 65-byte
-  origin. The native build checks exact, truncated and single-byte edits at every
-  position with and without the frame for base lengths 112, 120 and 257. The proof
-  rejects both omitting the frame length and skipping its first byte. Object
-  transport and retries stay outside the proof.
-- **Live head.** The extracted `store@1/maintenance/live_head_selected` returns true exactly
-  when the capture and the head agree on all five scope fields and all eleven root stamps,
-  and the head has at most seven keyed roots. The proof rejects dropping the `open`
-  comparison and dropping a keyed slot. How `root_stamps` reads the stamps from the trees
-  stays outside the proof, and so does what the store does with the answer.
-- **Sequence rewrites.** The compiled `transfer.sequence_successor` is proved
-  against the `CheckedIR.Sequence` model in `proofs/checked-ir` (claim
-  `hirsel.claim.store.sequence_successor.v1`).
+`Hirsel.lean`, `Store.lean`, `EvolutionProofs.lean` and `EvolutionStatements.lean`. A bare
+`lake build` here builds the same four. The Fleet register is the only proof over extracted
+definitions.
 
 ## Fleet register
 
