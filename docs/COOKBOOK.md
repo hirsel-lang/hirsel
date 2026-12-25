@@ -590,7 +590,7 @@ Values sent through `conn.send` or moved into `task.spawn_unit` follow one trans
 | `Bytes`, `String`, `List[T: plain + cross]` | Copied, charged to the receiving unit's limit | Independent storage in each unit ([CONC-15](spec/tasks.md#conc-15-units)) |
 | `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Live zero-copy holder; payload stays charged to its home unit | Replays: foreign `Shared[Bytes]` and nested-owner `Shared[T]` payloads unpack from `BLOB_STREAM` into per-unit stand-in nodes ([recording](recording.md#replay-of-a-run-with-helpers)) |
 | Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units | Split TCP sockets after transfer inside the receiving unit; world-simulated `UdpSocket` crosses too |
-| `ReadHalf` / `WriteHalf`, TLS sockets, or `provide.net` / `Cell::Port` virtual stream sockets/listeners | Refused with `UnitSocket` | Run stop ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
+| `ReadHalf` / `WriteHalf`, TLS sockets, or virtual `Net` (`provide.net`) sockets/listeners | Refused with `UnitSocket` | Run stop ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
 
 ### Transport-owner unit handing plain TCP sockets to workers
 

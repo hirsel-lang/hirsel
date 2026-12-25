@@ -1,9 +1,10 @@
 # Hirsel primer
 
 Hirsel is a systems language with value semantics, local mutation, and explicit
-capabilities. CI checks the `hirsel` blocks below. A `// refused: RULE, why`
-comment marks a line the compiler rejects. Run `hirsel explain OWN-7` for a rule,
-`hirsel explain --list` for all rule IDs and `hirsel explain index` for everything else.
+capabilities. New to Hirsel? Start with [First day](FIRST-DAY.md). CI checks
+the `hirsel` blocks below; `// refused: RULE, why` marks a rejected line. Run
+`hirsel explain OWN-7` for a rule, `hirsel explain --list` for all rules, and
+`hirsel explain index` for the task map.
 
 ## 1. A first program
 
@@ -30,7 +31,8 @@ Outcome: success.
 
 Every effect enters as a parameter (`main` writes via `Stdout`). `main` may wait with or
 without `waits`. It returns `Result[(), E]`: `Ok(())` exits 0, `Error(Exit(status: n))`
-exits `n` silently, and any other `Error(e)` exits 1 after printing `error: ` and `e` on stderr.
+exits `n` silently (`0` and `101..103` map to 1), and other `Error(e)` values print
+`error: ` and `e` on stderr and exit 1.
 
 ## 2. What is not there
 
@@ -224,18 +226,22 @@ fn quarter(n: u64) -> Result[u64, ParseError] { half(n); Ok(0) }   // refused: L
 Discard a `Result` explicitly with `let _ = e`. A **failure** is not a value: integer
 overflow, out-of-bounds indexing, `fail("msg")`, `option.unwrap(None)`, and a refused
 allocation (`Capacity`) clean every scope and end the task. A failure in `main`'s task
-exits 101 and prints the cause chain. `isolate(fn() -> R { .. })` catches a failure in a
-non-waiting closure as `Ok(Error(causes))` without undoing prior mutations.
+exits 101 and prints the cause chain. `isolate(fn() -> R { .. })` returns
+`Result[Result[R, Causes], Capacity]`: outer `Error` means cause-cell admission failed,
+while a failure in the non-waiting closure returns `Ok(Error(causes))` without undoing
+prior mutations.
 
 ## 7. Memory: `bound bytes`, `bound steps`, `bytes[T]`, `region`, `@compact`, `Inline`, and `Simd`
 
 Every charged allocation counts against a logical byte limit (provider host buffers stay
 outside unless specified). `bound bytes n { .. }` runs under sublimit `n` and returns
 `Result[T, Capacity]`: `Error` means `n` was not admitted, while over-budget allocation inside
-raises `Capacity` (caught by `isolate`). `bound steps n { .. }` caps back-edges and calls (`bound steps <= n { .. }` clamps to the
-enclosing budget), returning `Result[T, OutOfTime]`. `bytes[T]` gives `T`'s compile-time logical size under
-`charge-v1` for `const` and generic code alongside `charge.*`. `region r { .. }` frees all at
-once on exit; no value naming `r` may escape.
+raises `Capacity` (caught by `isolate`). `bound steps n { .. }` caps back-edges and calls
+(`bound steps <= n { .. }` clamps to the enclosing budget), returning `Result[T, OutOfTime]`.
+
+`bytes[T]` gives `T`'s compile-time logical size under `charge-v1` for `const` and generic
+code alongside `charge.*`. `region r { .. }` frees all at once on exit; no value naming `r`
+may escape.
 
 ```hirsel
 fn one(limit: u64) -> Result[u64, Capacity] {
@@ -306,7 +312,7 @@ values between units:
 | `Bytes`, `String`, `List[T: plain + cross]` | Copied and charged to the receiving unit |
 | `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Live zero-copy holder; payload stays charged to its home unit ([replay note](recording.md#replay-of-a-run-with-helpers)) |
 | Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units |
-| `ReadHalf` / `WriteHalf`, TLS, or `provide.net` / `Cell::Port` virtual stream sockets | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
+| `ReadHalf` / `WriteHalf`, TLS, or virtual `Net` (`provide.net`) sockets/listeners | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
 
 ```hirsel
 fn unit_len(take xs: List[u64]) -> u64 { list.len(xs) }
@@ -332,15 +338,15 @@ fn greets(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "hi\n
 `assert(cond)` fails with `Fail("assert")`. Return a callee's error with `?`
 so the runner prints it. [Testing idioms](COOKBOOK.md#9-testing).
 
-In `hirsel.hdata`, [`tests.grants`](spec/hdata.md#tests) takes `[Stdout]` for
-`greets`; [`program.grants`](spec/hdata.md#program) takes
-`Some([Stdout])` for a main function that needs it:
+In `hirsel.hdata`, [`tests.grants`](spec/hdata.md#tests) declares `[Stdout]` for `greets`
+(approve it at run time with `hirsel test --all --grant Stdout`);
+[`program.grants`](spec/hdata.md#program) takes `Some([Stdout])` for `main`:
 
 ```hdata
 pkg_v1.Package(
     name: "local/app",
     version: "1.0.0",
-    min_hirsel: "0.5.0",
+    min_hirsel: "0.6.0",
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
@@ -349,43 +355,37 @@ pkg_v1.Package(
 )
 ```
 
-`local/*` names are workspace-only; published libraries use scoped names (`hirsel.ai/sqlite`), SemVer, SHA-256 roots in `hirsel.lock` v2, and per-dependency `authority` ceilings checked by `hirsel audit`. Each `sources` entry maps a file to a namespace; tests call `pub` items by path (`main.twice(21)`).
+`local/*` names are workspace-only; published libraries use scoped names (`hirsel.ai/sqlite`), SemVer, SHA-256 roots in `hirsel.lock`, and per-dependency `authority` ceilings checked by `hirsel audit`. Each `sources` entry maps a file to a namespace; tests call `pub` items by path (`main.twice(21)`).
 
 List dependent-misuse cases in `tests.refusals` (e.g. `refusals: Some(["refusals/private-read.hirsel"])`). `hirsel test` checks each as a dependent package seeing only `pub` items and matching `// expect: refuse RULE at LINE:COL` ([PROG-4](spec/programs.md#refusal-cases)).
 
 ## 10. The loop
 
 ```sh
-hirsel new app && cd app
-hirsel check --json
-hirsel explain OWN-7
-hirsel fix
-hirsel fmt .
-hirsel test --all
-hirsel run
-hirsel build --release --set build.root_limit=1048576 -o program
+hirsel new app && cd app # scaffold
+hirsel check --json # diagnostics
+hirsel explain OWN-7 # rule help
+hirsel fix # safe fixes
+hirsel fmt . # format
+hirsel test --all # pass --grant KIND if needed
+hirsel run # prints Hello, Hirsel!
+hirsel build --release --set build.root_limit=1048576 -o program # native binary
 ```
 
-Read rule IDs and sites in the v2 envelope's top-level `diagnostics`. See
-`hirsel help <command> --json` for options and the machine contract. Use
-`hirsel eval <expr>` for a pure expression. [CLI reference](spec/cli.md).
+Read rule IDs in the v2 envelope's top-level `diagnostics`. Use `hirsel help <command> --json`
+for options and `hirsel eval <expr>` for a pure expression. [CLI reference](spec/cli.md).
 
 ### Find an existing operation
 
-Run `hirsel explain index` for the task map: the guide, library and command for
-each common job. Search installed guides, rules and symbols with
-`hirsel docs search "<topic>"` and open a hit with `hirsel docs show <ID>`. Read
-signatures with `hirsel inspect --std --filter <text>` (or `--core`), and find
-registry packages with `hirsel search <query> --registry` and `hirsel info <target>`
-before writing a library. [Capability map](../core/std/CAPABILITIES.md).
+Run `hirsel explain index` for the task map, `hirsel docs search "<topic>"` and
+`hirsel docs show <ID>` for installed guides and rules, `hirsel inspect --std --filter <text>`
+(or `--core`) for signatures, and `hirsel search <query> --registry` / `hirsel info <target>`
+for registry packages. [Capability map](../core/std/CAPABILITIES.md).
 
 ### Places
 
-A Place has durable state and named entries. `hirsel new notes --place` creates
-one and `hirsel dev` in the package directory serves it locally. Declare multi-member
-composition and deployment policy in `app.hirsel` (with authority ceilings in `hirsel.hdata`).
-A `Places` capability admits calls to
-configured places. `places.ensure_from(p, key, seed, parent_key, expected_source, at, intent)`
-accepts `Latest`, `Version(u64)`, `At(u64)`, or `Cut(CutId)` as the `ForkAt`
-selector. Resolve a cut with `places.resolve_cut`.
+A Place pairs durable state (`store`) with named entries. `hirsel new notes --place`
+scaffolds one and `hirsel dev` serves it locally. Declare multi-member composition and
+deployment policy in `app.hirsel` (authority ceilings stay in `hirsel.hdata`). Fork and
+manage places through `Places`.
 [Place guide](PLACES.md) · [First day](FIRST-DAY.md) · [Cookbook](COOKBOOK.md)

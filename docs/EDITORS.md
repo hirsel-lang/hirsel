@@ -1,55 +1,26 @@
 # Editor setup
 
-Install Hirsel and run `hirsel --version` to check that the executable is on
-PATH. `hirsel lsp` serves the Language Server Protocol over standard input and
-output. Editor clients start the command when you open a Hirsel file.
+Install Hirsel and run `hirsel --version` to verify that the executable is on `PATH`. `hirsel lsp` serves the Language Server Protocol over standard input and output; editor clients start it when you open a Hirsel file.
 
 ## VS Code and Cursor
 
-[Build from source](https://github.com/hirsel-lang/editors/tree/main/vscode#build-from-source)
+1. In VS Code, search for `hirsel.hirsel` in the Extensions view ([VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=hirsel.hirsel)). In Cursor, install the same ID from [Open VSX](https://open-vsx.org/extension/hirsel/hirsel).
+2. To install a release offline, download `hirsel-VERSION.vsix` from the Assets section of an `editor-vVERSION` release on [GitHub Releases](https://github.com/hirsel-lang/hirsel/releases), then run **Extensions: Install from VSIX...** from the command palette.
+3. To build the extension locally instead, follow [Build from source](https://github.com/hirsel-lang/editors/tree/main/vscode#build-from-source).
 
-In VS Code, look for the extension ID `hirsel.hirsel` in the Extensions view.
-Cursor users can look for the same ID in Open VSX.
-[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=hirsel.hirsel) ·
-[Open VSX](https://open-vsx.org/extension/hirsel/hirsel)
+Open a `.hirsel` or `.hdata` file in a workspace. `hirsel lsp` provides diagnostics, hover, completion, signature help, go-to-definition, references, document symbols and highlights, rename, semantic tokens, inlay hints, formatting, code actions, and `.hdata` schema validation for workspace members. For a root `app.hirsel` or other `.hirsel` file outside a member's `sources`, `hirsel lsp` does not check App composition; run `hirsel inspect app.hirsel --json` for the checked App plan. A standalone `.hirsel` file with no enclosing `hirsel.hdata` is checked against `std` on its own.
 
-To install a release directly, download `hirsel-VERSION.vsix` from the Assets
-section of an `editor-vVERSION` release. In either editor, run **Extensions:
-Install from VSIX...** from the command palette and select the file.
-[GitHub Releases](https://github.com/hirsel-lang/hirsel/releases)
-
-Open a `.hirsel` or `.hdata` file in a workspace. `hirsel lsp` provides semantic
-diagnostics, hover, go-to-definition, references, rename, semantic tokens, inlay
-hints, code actions, and `.hdata` schema validation for workspace members; for an
-unowned file such as a root `app.hirsel`, it reports syntax diagnostics only. Use
-`hirsel inspect app.hirsel --json` on the command line for the checked App
-composition plan. The Hirsel status bar item shows the language
-server state. Click it to open the Hirsel output channel. The extension searches
-PATH, `~/.local/bin`, `~/.cargo/bin`, then `~/.hirsel/bin` on Linux and macOS.
-To select a specific executable, set
-`hirsel.executable` to its absolute path in your user settings.
-
-A client may send `{"shadowedArms": true}` as `initializationOptions` to have the
-server warn about match arms that can never run. The server warns about an arm
-when an earlier unguarded arm has the same variant with only names or `_` inside
-it, or when an earlier unguarded arm is `_`. The warning points at both arms. It
-stays silent for guarded arms, ranges and literals compared with each other, and
-constructors that may have no values, such as `Error` on `Result[T, Never]` or a
-payload of a type parameter. It also stays silent in a definition with a refusal.
-The option is off by default and never changes what `hirsel check` accepts or
-reports.
+The Hirsel status bar item shows the language server state; click it to open the Hirsel output channel. The extension searches `PATH`, `~/.local/bin`, `~/.cargo/bin`, then `~/.hirsel/bin` on Linux and macOS. To select a specific executable, set `hirsel.executable` to its absolute path in your user settings.
 
 ## Neovim
 
-Use Neovim 0.11 or later. From a clone of
-[hirsel-lang/editors](https://github.com/hirsel-lang/editors), build the
-Tree-sitter parsers with Git, Python 3.11 or later and a C compiler.
+Use Neovim 0.11 or later. From a clone of [hirsel-lang/editors](https://github.com/hirsel-lang/editors), build the Tree-sitter parsers with Git, Python 3.11 or later, and a C compiler:
 
 ```sh
 nvim/scripts/install-parser.sh
 ```
 
-In `init.lua`, add the adapter to your runtime path and enable the server.
+In `init.lua`, add the adapter to your runtime path and enable the server:
 
 ```lua
 vim.opt.runtimepath:prepend("/path/to/editors/nvim")
@@ -62,46 +33,43 @@ vim.api.nvim_create_autocmd("FileType", {
 vim.lsp.enable("hirsel")
 ```
 
-Open a `.hirsel` or `.hdata` file under the project's `hirsel.hdata`.
-The adapter also documents format on save.
-[Neovim adapter](https://github.com/hirsel-lang/editors/tree/main/nvim)
+Open a `.hirsel` or `.hdata` file under the project's `hirsel.hdata`. Run `:checkhealth vim.lsp` (or hover a symbol with `K`) to confirm `hirsel` is attached to the buffer. The [Neovim adapter](https://github.com/hirsel-lang/editors/tree/main/nvim) also documents format on save.
 
 ## Zed
 
-Install Rust with rustup and make `hirsel` available on Zed's PATH. In Zed, run
-**zed: install dev extension** from the command palette and select the `zed` directory
-in a clone of [hirsel-lang/editors](https://github.com/hirsel-lang/editors).
-Zed builds the extension and fetches the pinned Tree-sitter parsers. Open a
-`.hirsel` or `.hdata` file to start the server.
-[Zed adapter](https://github.com/hirsel-lang/editors/tree/main/zed)
+Install Rust with rustup and make `hirsel` available on Zed's `PATH`. In Zed, run **zed: install dev extension** from the command palette and select the `zed` directory in a clone of [hirsel-lang/editors](https://github.com/hirsel-lang/editors). Zed builds the extension and fetches the pinned Tree-sitter parsers.
 
-## Semantic merge check
+Open a `.hirsel` or `.hdata` file to start the server, and hover a symbol or check the status bar language server indicator to confirm `hirsel` is running. See the [Zed adapter](https://github.com/hirsel-lang/editors/tree/main/zed) for details.
 
-After a merge, an editor can ask the language server what a textual merge cannot see. The
-check runs even when Git merged cleanly. Send the custom request `hirsel/merge` with
-`textDocument` (any file of the merged project), the `base`, `left` and `right` directories
-(relative to the project, or absolute inside the workspace; check them out with
-`git worktree add`) and an optional `apply` boolean. The open project, including unsaved
-buffers, is the merged result.
+## LSP client options and custom requests
 
-The reply's `report` lists conflicts. Each one names its sites, the binding each side intended
-and the binding the merge produced. It covers:
+The sections below document `hirsel lsp` protocol options for editor integrations. For command-line semantic merge checks without an LSP client, run `hirsel merge BASE LEFT RIGHT [MERGED] [--apply] [--json]`.
+
+### Shadowed match arms (`shadowedArms`)
+
+A client may send `{"shadowedArms": true}` in `initializationOptions` to have the server warn about match arms that can never run. The server warns about an arm when an earlier unguarded arm has the same variant with only names or `_` inside it, or when an earlier unguarded arm is `_`. The warning points at both arms.
+
+It stays silent for guarded arms, ranges and literals compared with each other, constructors that may have no values (such as `Error` on `Result[T, Never]`), and all generic functions. It also stays silent in a definition with a refusal. The option is off by default and never changes what `hirsel check` accepts or reports.
+
+### Semantic merge check (`hirsel/merge`)
+
+After a merge, an editor client can ask `hirsel lsp` what a textual merge cannot see, even when Git merged cleanly. Send the custom request `hirsel/merge` with:
+
+- `textDocument`: any file of the merged project;
+- `base`, `left`, and `right`: directory paths for the base and both parents (relative to the project or absolute inside the workspace; check them out with `git worktree add`);
+- `apply` (optional boolean): request a validated workspace edit instead of a preview only.
+
+The open project, including unsaved buffers, is treated as the merged result.
+
+The reply's `report` lists semantic conflicts. Each conflict names its sites, the binding each side intended, and the binding the merge produced:
 
 - a reference captured by a local the other side renamed or added;
 - a definition one side deleted and the other edited;
 - competing renames or moves;
-- changed signatures, authority and contracts;
+- changed signatures, authority, and contracts;
 - merged code that no longer checks;
 - text from neither parent.
 
-Calls into a definition the other side changed only in its body are listed as `interactions`.
-`checker_reuse` measures checker work only. The report never claims that two definitions behave
-the same because their hashes match.
+Calls into a definition the other side changed only in its body are listed as `interactions`. `checker_reuse` measures checker work only; the report never claims that two definitions behave the same because their hashes match.
 
-When every conflict has one mechanical repair, the server checks the repaired tree in
-isolation. The intended bindings must hold, authority must not change, no new conflict may
-appear, and the tests that reach a changed definition must pass. Repaired text that comes from
-neither parent widens this to every test. The request only previews the repair. With
-`apply: true`, a validated repair comes back as `edit`, a versioned workspace edit the editor
-applies. The edit is withheld when a file changed since it was read, or when the repair is
-generated, ambiguous, failed or cancelled. `$/cancelRequest` stops the check.
+When every conflict has one mechanical repair, the server checks the repaired tree in isolation: intended bindings must hold, authority must not change, no new conflict may appear, and tests reaching a changed definition must pass (repaired text from neither parent widens validation to every test). Without `apply: true`, the request only previews the repair. With `apply: true`, a validated repair returns `edit`, a versioned workspace edit the editor applies. The server withholds `edit` when a file changed since it was read, when a target file is marked `@generated` or `DO NOT EDIT`, or when the repair is ambiguous, fails validation, or is cancelled. `$/cancelRequest` stops the check.

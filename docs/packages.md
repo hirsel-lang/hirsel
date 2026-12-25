@@ -23,17 +23,26 @@ user_v1.Config(
 )
 ```
 
-`hirsel update` moves bindings you already have. With no argument it re-reads every binding and selects the newest root that every edge accepts. `hirsel update hirsel.ai/archive@1.0.3` moves every member that binds `hirsel.ai/archive@1` to that exact release together. When `hirsel add` refuses a version because another member pins the current one, it prints the `hirsel update` command that moves them all.
+Use `hirsel update` to advance existing bindings:
 
-A Git binding that names a branch or tag moves with `hirsel update`. One that names only a commit stays there, and `hirsel update` prints the `hirsel add` command that changes it. `hirsel add` takes a branch, a tag or a full 40-digit commit, never a shortened one.
+```sh
+hirsel update
+hirsel update hirsel.ai/archive@1.0.3
+```
+
+With no argument, `hirsel update` re-reads each binding and selects the newest root every edge accepts. Naming an exact release updates every workspace member that binds `hirsel.ai/archive@1` together — when `hirsel add` refuses a version because another member pins the current one, it prints the exact `hirsel update` command to run.
+
+Git bindings on a branch or tag advance with `hirsel update`. A commit-pinned binding stays fixed, and `hirsel update` prints the `hirsel add` command to repin it. `hirsel add` accepts a branch, a tag, or a full commit hash (40 hex digits for SHA-1, 64 for SHA-256), never a shortened prefix.
+
+### Test-only dependencies
+
+Run `hirsel add SOURCE --test` from the package directory to add a binding to [`tests.dependencies`](spec/hdata.md#tests). For example, if `../support` is a member of your workspace, `hirsel add ../support --test --as probe` makes `probe` available only in the files listed in `tests.sources`, even when they share a module with production files. Use `hirsel remove probe --test` to drop the binding.
+
+Commit `hirsel.hdata` and [`hirsel.test.lock`](spec/packages.md#8-hirsellock) together. Both commands leave the production lock unchanged.
 
 ## Pack a library offline
 
-Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hdata` and creates the `bytesize` directory. Packaging and publishing require a scoped name, and publishing also requires scope enrollment. Set `min_hirsel` to the oldest toolchain the package supports; package encoding 7 requires at least `"0.6.0"` for packing and publishing:
-
-```hdata
-min_hirsel: "0.6.0",
-```
+Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hdata` and creates `bytesize/`. Packaging and publishing require a scoped name, and publishing also requires scope enrollment.
 
 ```sh
 hirsel new example.com/bytesize --lib
@@ -45,15 +54,23 @@ hirsel inspect ../bytesize.hpkg --interface
 hirsel prepare-closure ../bytesize.hpkg --output ../bytesize.closure --max-bytes 10000000 --max-packages 10
 ```
 
-`hirsel check` validates your source, `hirsel test --all` runs the manifest's suites under their configured grants and limits, and `hirsel pack` bundles the library and its exact dependency closure from local inputs. Keep the `.hpkg` extension so `hirsel inspect` recognizes the archive and prints its public API (run `hirsel inspect . --interface` to preview declarations before packing).
+For existing libraries, set `min_hirsel` to `"0.6.0"` or later in `hirsel.hdata` (`hirsel new` writes `"0.6.0"` on `0.6.0+`); package encoding 7 requires Hirsel 0.6.0+:
 
-`hirsel prepare-closure` verifies the archive, exits `0` quietly, and writes the verified bytes to `../bytesize.closure` (`cmp ../bytesize.hpkg ../bytesize.closure` confirms byte equality). Pass that closure to `compiler.closure` for [guest compilation](/docs/spec/packing/#guest-source). `--max-bytes` caps the complete transfer size, and `--max-packages` counts the root package plus its dependencies.
+```hdata
+min_hirsel: "0.6.0",
+```
+
+`hirsel check` validates your source, `hirsel test --all` runs the manifest's suites under their configured grants and limits, and `hirsel pack` bundles the library and its exact dependency closure from local inputs. Run `hirsel inspect . --interface` to preview declarations before packing, and keep the `.hpkg` extension so `hirsel inspect` recognizes the archive and prints its public API.
+
+`hirsel prepare-closure` verifies the archive, exits `0` quietly, and writes the verified bytes to `../bytesize.closure`; `cmp ../bytesize.hpkg ../bytesize.closure` confirms byte equality. Pass that closure to `compiler.closure` for [guest compilation](spec/packing.md#guest-source). `--max-bytes` caps both the stored archive file and the sum of its expanded contents; `--max-packages` counts the root package plus each unique dependency once.
 
 To depend on a packed library offline, copy its `.hpkg` into the consumer workspace and run `hirsel add ./bytesize.hpkg`, keeping its scoped name.
 
 ## Auditing package authority
 
-Each external dependency has an authority ceiling in `hirsel.hdata`. An omitted ceiling counts as empty, and a pure library passes with `authority: []`. If `hirsel add` reports exit `4` (`needs_allow`) because a package reaches authority, inspect the printed consent card and rerun with `--allow KIND,...`. Run [`hirsel audit`](/docs/spec/cli/#auditing-dependencies) to check what each external dependency can reach against the ceiling you declared, or pass `--since REV` in CI to fail with exit `2` if a branch grants any export in your own workspace a new capability kind. A project using only bundled `std` passes with zero rows.
+Each external dependency declares an authority ceiling in `hirsel.hdata`. An omitted ceiling counts as empty, and a pure library passes with `authority: []`. When `hirsel add` exits `4` (`needs_allow`) because a package reaches a capability kind, review the printed consent card and rerun with `--allow KIND,...`.
+
+Run [`hirsel audit`](spec/cli-tools.md#auditing-dependencies) to check every external dependency against its declared ceiling; a project using only bundled `std` passes with zero rows. In CI, pass `--since REV` to fail with exit `2` if a branch adds a capability kind to a workspace export, drops a public `noalloc` promise, violates a ceiling, or produces an incomplete comparison.
 
 ```sh
 hirsel audit
@@ -62,9 +79,15 @@ hirsel audit --json
 
 ## Enrolling a scope and publishing
 
-Place `README.md` or `USAGE.md` in the library directory before packing or publishing; both files share a 64 KiB payload limit including framing. Hirsel hashes documentation under a separate digest, so editing your README leaves the library's code root unchanged.
+Enroll a scope once before publishing to it, and follow any domain proof prompt Hirsel prints:
 
-Once your scope is enrolled, publish one package or a whole workspace in dependency order. See the [registry specification](/docs/spec/registry/) and [packages specification](/docs/spec/packages/).
+```sh
+hirsel registry enroll example.com --generate-owner --generate-recovery
+```
+
+To include package docs, place `README.md` or `USAGE.md` in the library directory before packing or publishing; both files share a 64 KiB payload limit including framing. Hirsel hashes documentation under a separate digest, so editing your README leaves the library's code root unchanged.
+
+Once your scope is enrolled, publish one package or a whole workspace in dependency order (see the [registry specification](spec/registry.md) and [packages specification](spec/packages.md)):
 
 ```sh
 hirsel publish

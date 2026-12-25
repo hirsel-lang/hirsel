@@ -1,20 +1,22 @@
 # First day with Hirsel
 
-Run `hirsel help` to see the commands in your installation. If it lists `hirsel explain index`, run that for the [task map](index.md). Read the installed guides offline with `hirsel docs show guide/first-day` and `hirsel docs show guide/cookbook` (or `hirsel explain first-day` and `hirsel explain cookbook` without the bundle).
+Start here to install Hirsel, build a CLI program that reads a file under explicit grants, audit a library from `pkg.hirsel.ai`, and launch a local Place. Once installed, read this guide offline with `hirsel docs show guide/first-day` (and the [Cookbook](COOKBOOK.md) with `hirsel docs show guide/cookbook`; see the [task map](index.md) for everything else).
 
 ## Install
 
-Install [Hirsel `v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2`) or ARM64 with glibc 2.28 or later (musl is unsupported). For macOS (Apple Silicon `v0.4.2-pre` standalone workflow) or Windows 11 WSL2, see [Which release do I install?](FAQ.md#which-release-do-i-install).
+Install [Hirsel `v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2-pre) on Linux x86-64 (`x86-64-v2`) or ARM64 with glibc 2.28+; musl is unsupported. On macOS or Windows 11 WSL2, follow [Which release do I install?](FAQ.md#which-release-do-i-install).
 
 ```sh
 curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
 ```
 
-Open a new terminal and check the installed version.
+Open a new terminal and check the installed version:
 
 ```sh
 hirsel version
 ```
+
+This prints your installed release version (for example, `0.5.2-pre`).
 
 ## Run an application
 
@@ -28,17 +30,9 @@ hirsel run
 
 You should see `Hello, Hirsel!`. Edit `main.hirsel` and run the same checks to try a change.
 
-### Grant a capability to a test
-
-If a test takes `out: Stdout`, change `grants: []` to `grants: [Stdout]` inside the existing `tests: Some(Tests(...))` in `hirsel.hdata`. A named test can override those grants through [`tests.runs`](spec/hdata.md#tests).
-
-`hirsel check` reports CAP-4 when a declared test suite or per-test override lacks a required grant. A manifest only declares what a test needs. Approve it when you run the tests, once per kind: `hirsel test --all --grant Stdout`. Without the flag the run refuses with `missing --grant Stdout`.
-
 ## Read a file
 
-Replace `main.hirsel`, empty `tests.hirsel`, and remove the manifest's `program` field
-to grant capabilities on the command line. `Args` starts with the first argument after
-`--`. `Dir` confines access to paths under the directory passed to `--dir`.
+Replace `main.hirsel` with the program below, remove the `program:` line from `hirsel.hdata` so capabilities are granted on the command line, and update `tests:` as shown (`tests.hirsel` is no longer listed in `tests.sources` and can be deleted). `Args` starts with the first argument after `--`, and `Dir` confines access to paths under the directory passed to `--dir`.
 
 ```hirsel
 pub fn main(argv: Args, files: Dir, out: Stdout) -> Result[(), Exit] waits {
@@ -64,11 +58,13 @@ fn reads_utf8(files: Dir, out: Stdout) -> Result[(), ()] waits {
 }
 ```
 
-In `hirsel.hdata`, update the `tests` block. Each test gets a new, empty directory, which `hirsel` removes when the test ends. Putting `Dir(".")` in `grants` lets your tests use it. It does not hold the package's own files; declare a `ReadOnlyDir` for those.
+In `hirsel.hdata`, replace the `tests:` field so the test suite declares `Stdout` and `Dir(".")` (each test receives a fresh empty directory removed when the test ends; declare `ReadOnlyDir` to read package files):
 
 ```hdata
 tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [Stdout, Dir(".")], runs: [])),
 ```
+
+Run the program and its test:
 
 ```sh
 printf 'hello\n' > note.txt
@@ -76,11 +72,13 @@ hirsel run --dir . --grant Stdout -- note.txt
 hirsel test --all --grant Stdout --grant Fs
 ```
 
-`--grant Fs` approves a test's `Dir`, `ReadOnlyDir` or other local directory.
+`hirsel run` prints `hello`, and `hirsel test --all` passes `reads_utf8`.
+
+`hirsel check` reports `CAP-4` when a test suite or per-test override in [`tests.runs`](spec/hdata.md#tests) lacks a required grant. A manifest only declares what tests need; you still approve each kind on the command line (`--grant Stdout`, plus `--grant Fs` for `Dir`, `ReadOnlyDir`, or other local directories), or `hirsel test` refuses with `missing --grant Stdout`.
 
 ## Add a library
 
-From `hello`, add the decimal library and review the resulting authority.
+From `hello`, add the decimal library and audit its authority:
 
 ```sh
 hirsel add hirsel.ai/decimal@1.0.3
@@ -88,59 +86,57 @@ hirsel audit
 hirsel test --all --grant Stdout --grant Fs
 ```
 
-Hirsel resolves this package through the preview registry. Naming an exact version lets you select a release before the registry's automatic-selection wait ends. Commit both `hirsel.hdata` and `hirsel.lock` with the change.
-
-### Add a test-only dependency
-
-Run `hirsel add SOURCE --test` from the package directory to add a binding to
-[`tests.dependencies`](spec/hdata.md#tests). For example, if `../support` is a
-member of your workspace, `hirsel add ../support --test --as probe` makes
-`probe` available only in the files listed in `tests.sources`. This holds even
-when they share a module with production files. Use `hirsel remove probe --test`
-to drop the binding.
-
-Commit `hirsel.hdata` and [`hirsel.test.lock`](spec/packages.md#8-hirsellock)
-together. Both commands leave the production lock unchanged.
+`hirsel audit` prints `verdict: pure` for `hirsel.ai/decimal@1.0.3`, and `reads_utf8` still passes. Naming an exact version selects a release before the preview registry's automatic-selection cooldown ends. Commit both `hirsel.hdata` and `hirsel.lock`. For test-only dependencies (`hirsel add SOURCE --test`), see [Test-only dependencies](packages.md#test-only-dependencies).
 
 ## Develop a Place
 
-From the directory containing `hello`, create a second project. A Place keeps durable state and serves an interface over HTTP.
+Create a second project beside `hello`. A Place keeps durable state and serves an interface over HTTP.
 
 ```sh
+cd ..
 hirsel new notes --place && cd notes
 hirsel dev
 ```
 
-Open the loopback sign-in link that `hirsel dev` prints and add a note. `hirsel dev` generates the
-web SDK, rebuilds as you save edits and keeps the last working build serving if
-an edit fails. If `hirsel dev` refuses a schema edit or a query stops returning results,
-see [Change a table or query](PLACES.md#change-a-table-or-query). Press Ctrl-C in
-the `hirsel dev` terminal to stop it. To extend the starter, [add a recovered transaction](place-store.md#add-a-recovered-transaction).
+Open the loopback sign-in link that `hirsel dev` prints and add a note. `hirsel dev` generates the web SDK, rebuilds as you save edits, and keeps the last working build serving if an edit fails. If `hirsel dev` refuses a schema edit or a query stops returning results, see [Change a table or query](PLACES.md#change-a-table-or-query). Press Ctrl-C in the `hirsel dev` terminal to stop it. To extend the starter, [add a recovered transaction](place-store.md#add-a-recovered-transaction).
 
 ## Deploy a Place
 
-Follow [Deploy a Place](DEPLOY.md) to package the web assets and set the HTTPS route. `app.hirsel` declares an App release and its members. Deploy saves each App release on the host as a deployment revision. Use a running host and set `HIRSEL_CONTEXT` to the context name or absolute pin file.
+Deploying requires a running Hirsel host and a saved host context name in `HIRSEL_CONTEXT` (context file paths are not supported by `op decide` yet). Follow [Deploy a Place](DEPLOY.md) to pair a host, package the web assets, and set the HTTPS route.
+
+On `main` (upcoming `v0.6.0-pre`), `app.hirsel` declares the App release and its members. Plan the deployment, inspect the saved plan, and approve it:
 
 ```sh
-hirsel data check hirsel.hdata --json
+hirsel inspect app.hirsel --json
 hirsel deploy . --context "$HIRSEL_CONTEXT" --plan --json > deploy-plan.json
 hirsel op inspect @deploy-plan.json
-hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
+hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT"
 ```
 
-Review the plan before approving it, and review each later held stage before deciding it.
-
-This version has no `--wait` for `hirsel op decide`, so leave it out of the last command. It approves the first or a later release of a group. It cannot approve a change of Place classes, only [refuse](spec/cli.md#deciding-a-held-deployment) it.
+Review the plan before approving it, and review each later held stage before deciding it. After `op decide` submits your approval, watch the operation with `hirsel op get <ID> --context "$HIRSEL_CONTEXT" --wait`, using the operation ID from `op inspect`. `op decide` approves a first or later release of a group; it cannot approve a change of Place classes, only [refuse](spec/cli.md#deciding-a-held-deployment) it.
 
 ## Publish a library
 
-To share an archive or prepare a dependency closure for guest compilation, see [Pack a library offline](packages.md#pack-a-library-offline).
-
-Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hdata`. Set `min_hirsel: "0.6.0"` or later before packing or publishing. For an enrolled scope, make your publisher or owner key available to the CLI.
+Create a library with a scoped package name (this writes `example.com/mylib` into `hirsel.hdata` and creates `mylib/`):
 
 ```sh
+hirsel new example.com/mylib --lib
+cd mylib
 hirsel test --all
+```
+
+On `main` (upcoming `v0.6.0-pre`, package encoding 7), packing and publishing require `min_hirsel: "0.6.0"` or later (`hirsel new` writes `"0.6.0"` on `0.6.0+`; `v0.5.2-pre` uses its own version floor).
+
+If your scope is not enrolled yet, enroll it once and follow any domain proof prompt (or supply existing public owner keys with `--owner`):
+
+```sh
+hirsel registry enroll example.com --generate-owner --generate-recovery
+```
+
+With an enrolled scope and your owner or publisher key available, publish the package:
+
+```sh
 hirsel publish
 ```
 
-Before publishing to an unclaimed scope, enroll it explicitly with `hirsel registry enroll SCOPE --generate-owner --generate-recovery`, or supply existing public owner keys with `--owner`. Follow the proof instructions if Hirsel asks you to verify control of the scope. See the [registry CLI reference](spec/cli.md#registry-publication-and-routing) for enrollment, recovery and signing details.
+For offline `.hpkg` archives and guest compilation closures, see [Pack a library offline](packages.md#pack-a-library-offline). For recovery files, CI publishing, and key rotation, see the [registry CLI reference](spec/cli.md#registry-publication-and-routing).
