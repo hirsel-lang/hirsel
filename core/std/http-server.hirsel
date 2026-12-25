@@ -128,7 +128,6 @@ fn receive_head(
 ) -> Result[u64, NetError] waits {
     let allowance = order.min(8192, cfg.pipeline_max + 1)
     let n = host.recv_bounded(mut r, mut b, allowance, At(c, deadline))?
-    // A client that fills the buffer sends its requests together, and more follows.
     if list.len(b) == list.capacity(b) {
         widen_input(mut b, cfg)
     }
@@ -145,8 +144,7 @@ fn receive_arrived(
     receive_head(mut r, mut b, c, host.mono_ns(c) + 1, cfg)
 }
 
-// Without a byte of a request there is nothing to answer: a client just sending one would take
-// a 408 as the answer to it.
+// A 408 before the first byte would look like a reply to the next request.
 fn head_expired(mut r: ReadHalf, mut b: Bytes, c: Clock, cfg: Config) -> HeadResult waits {
     if list.len(b) == 0 {
         match receive_arrived(mut r, mut b, c, cfg) {
@@ -195,7 +193,6 @@ fn read_head(
     mut claim_rx: Option[Receiver[ClaimReply]],
 ) -> HeadResult waits {
     let c = wire.clock
-    // Read again after each wait. Between requests that arrived together it is `start`.
     let mut now = if first {
         host.mono_ns(c)
     } else {
@@ -213,9 +210,13 @@ fn read_head(
                 Some(ms) => order.min(idle, clock.deadline_after_ms(start, ms)),
                 None => idle,
             }
-            let received = match receive_head(mut wire.reader, mut b, c, awake, cfg) {
-                Error(TimedOut) => receive_arrived(mut wire.reader, mut b, c, cfg),
-                other => other,
+            let received = if awake == start {
+                receive_arrived(mut wire.reader, mut b, c, cfg)
+            } else {
+                match receive_head(mut wire.reader, mut b, c, awake, cfg) {
+                    Error(TimedOut) => receive_arrived(mut wire.reader, mut b, c, cfg),
+                    other => other,
+                }
             }
             match received {
                 Ok(0) => return PeerClosed,
@@ -244,8 +245,7 @@ fn read_head(
             HeadRefused(status) => return Rejected(status),
             HeadNeeds => {},
         }
-        // The rest of the batch may have arrived behind a partial head. Its replies then go out
-        // together.
+        // A partial head may now be complete, so its reply can join the batch.
         if wire.held != 0 {
             if let Ok(more) = receive_arrived(mut wire.reader, mut b, c, cfg) {
                 if more != 0 {
@@ -1164,6 +1164,8 @@ type ConnPool[S: send]: send {
     idle: Option[IdleJob[S]],
     claim_rx: Option[Receiver[ClaimReply]],
     segments: Option[List[String]],
+    // The last fixed registration whose exact method and path produced these segments.
+    matched: Option[u64],
     // Made when the connection first holds a reply.
     start: Option[HandlerStart],
 }
@@ -1837,6 +1839,7 @@ fn handle[S: send, E: send, P: shareable + send](
     mut trace: Option[RequestTrace],
     mut pool: ConnPool[S],
     mut worker: Option[HandlerWorker[S, E]],
+    resumed: bool,
     turn: u64,
     meta: http_connection_fields.RequestHead,
     frame: Framing,
@@ -1856,11 +1859,6 @@ fn handle[S: send, E: send, P: shareable + send](
     mut moved: Option[SocketMove],
 ) -> (Step, Box[WireBody]) waits {
     let mut b = take wire_body
-    if option.is_some(worker) {
-        if let Error(_) = (bound bytes cfg.handler_bytes {}) {
-            worker = None
-        }
-    }
     let mut normalized: List[String] = match replace(mut pool.segments, None) {
         Some(take kept) => take kept,
         None => list.new(),
@@ -1871,14 +1869,30 @@ fn handle[S: send, E: send, P: shareable + send](
         None => fail("missing head"),
     }
     let verb = part(backing, method_span)
-    let direct_path = if option.is_none(body_policy) {
-        router.select_direct(routes, verb, part(backing, meta.path))
+    let path = part(backing, meta.path)
+    let repeated = match replace(mut pool.matched, None) {
+        Some(i) => {
+            let entry = router.registered_entry(routes, i)
+            if verb == string.as_bytes(entry.name.method)
+                && path == string.as_bytes(entry.name.registered) {
+                Some(i)
+            } else {
+                None
+            }
+        },
+        None => None,
+    }
+    let direct_path = if option.is_none(repeated) && option.is_none(body_policy) {
+        router.select_direct(routes, verb, path)
     } else {
         None
     }
-    if option.is_none(direct_path) {
+    if option.is_some(worker) && result.is_err(bound bytes cfg.handler_bytes {}) {
+        worker = None
+    }
+    if option.is_none(direct_path) && option.is_none(repeated) {
         let decoded = bound bytes cfg.handler_bytes {
-            router.replace_segments(mut normalized, part(b.input, meta.path))
+            router.replace_segments(mut normalized, path)
         }
         match decoded {
             Ok(Ok(())) => {},
@@ -1895,7 +1909,9 @@ fn handle[S: send, E: send, P: shareable + send](
     }
     let star = part(b.input, meta.path) == b"*"
     let suppress = verb == b"HEAD"
-    let selected: Option[View[router.Entry[S]]] = if let Some(found) = direct_path {
+    let selected: Option[View[router.Entry[S]]] = if let Some(i) = repeated {
+        Some(router.registered_entry(routes, i))
+    } else if let Some(found) = direct_path {
         Some(router.registered_entry(routes, found.key))
     } else if star {
         None
@@ -2129,6 +2145,15 @@ fn handle[S: send, E: send, P: shareable + send](
         }
         return (settle(mut b, take prepared, cfg, entry, mut note), take b)
     }
+    // Only keep the decoded spelling of an exact registration on a fixed router.
+    // A hit still pays for the storage and passes through admission on every head.
+    let keep_match = used <= 512
+        && option.is_none(plan)
+        && (
+            option.is_some(repeated)
+                || verb == string.as_bytes(entry.name.method)
+                    && path == string.as_bytes(entry.name.registered)
+        )
     let IdleJob(
         job: take block,
         commands: take commands,
@@ -2209,6 +2234,11 @@ fn handle[S: send, E: send, P: shareable + send](
                 note = Some(Selected(arc.share(entry.name), entry.route.steps, StepAdmission(n)))
                 return (reject(mut b, 500), take b)
             },
+        }
+    } else if (meta.close || resumed) && option.is_none(worker) {
+        match task.try_spawn(tasks, bytes bytes_left, take work, invoke, None, handle_in_child) {
+            Ok(take child) => Ok(take child),
+            Error((cap, _)) => Error(cap),
         }
     } else {
         match dispatch_handler(tasks, take work, invoke, replace(mut worker, None)) {
@@ -2576,10 +2606,20 @@ fn handle[S: send, E: send, P: shareable + send](
     }
     let decision = settle(mut b, take prepared, cfg, entry, mut note)
     if handler_done && option.is_some(job.ends) {
-        if let Keep(..) = decision {
+        if (
+            match decision {
+                Keep(..) | RepliedAndClose(Completed) => true,
+                _ => false,
+            }
+        ) {
             let request = option.unwrap(replace(mut job.request, None))
             let JobRequest(normalized: take segments, ..) = take request
-            pool.segments = router.rest_segments(take segments)
+            if keep_match {
+                pool.matched = Some(index)
+                pool.segments = Some(take segments)
+            } else {
+                pool.segments = router.rest_segments(take segments)
+            }
             job.reply = None
             job.switch = None
             job.binding = Unattempted
