@@ -255,7 +255,7 @@ catalog-run:
 	publish_release() {
 	    "$$helpers/fleet_ask" publish "$$revision" approve <release
 	}
-	refusal="hirsel.ai/s3@2 sha256:96e98f3efe04596996f86bdf5e290aff9f61e25cff21a322e4a1bf1eda38346f is not one of the group's package roots, and --frozen does not fetch (source via:runner@1)"
+	refusal="hirsel.ai/s3@2 sha256:46e0c32c85cd8f76ddcbd014c033f8b71a01b6ce65b453576a3bee05d1fa391d is not one of the group's package roots, and --frozen does not fetch (source via:runner@1)"
 	plan_release missing missing
 	if publish_release >missing.log; then exit 1; fi
 	grep -Fq "$$refusal" missing.log
