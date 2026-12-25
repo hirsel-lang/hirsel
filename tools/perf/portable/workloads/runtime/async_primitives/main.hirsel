@@ -1,0 +1,1834 @@
+const TASK_BUDGET: u64 = 2048
+
+const WORKER_BUDGET: u64 = 16384
+
+const UNIT_BUDGET: u64 = 65536
+
+const NEVER_BYTES: u64 = 18446744073709551615
+
+const MAX_TASKS: u64 = 8192
+
+const MAX_ROUNDS: u64 = 4096
+
+const MAX_PRODUCERS: u64 = 128
+
+const MAX_MSGS: u64 = 65536
+
+const MAX_CAP: u64 = 16384
+
+const MAX_PAYLOAD_BYTES: u64 = 1048576
+
+const MAX_HOPS: u64 = 100000
+
+const USAGE: u8 = 2u8
+
+const WRITE: u8 = 74u8
+
+pub type Command: key =
+    Smoke
+    | TaskLifecycle(String, u64, u64)
+    | LiveWaves(u64, u64, u64)
+    | ChannelHandoff(String, u64, u64, u64, u64)
+    | TimerLifecycle(String, u64, u64, u64, u64)
+    | PayloadHandoff(String, u64, u64, u64)
+
+fn parse_u64(s: String) -> Option[u64] {
+    if string.is_empty(s) {
+        return None
+    }
+    let b = string.as_bytes(s)
+    match std.int.parse_decimal_span(b, 0, list.len(b), int.U64_MAX) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+pub fn parse_command(argv: List[String]) -> Result[Command, u8] {
+    let n = list.len(argv)
+    if n == 0 {
+        return Error(USAGE)
+    }
+    let mode = argv[0]
+    if mode == "smoke" {
+        if n != 1 {
+            return Error(USAGE)
+        }
+        return Ok(Smoke)
+    }
+    if mode == "task-lifecycle" {
+        if n != 4 {
+            return Error(USAGE)
+        }
+        let variant = clone(argv[1])
+        let (Some(count), Some(rounds)) = (parse_u64(argv[2]), parse_u64(argv[3])) else {
+            return Error(USAGE)
+        }
+        if variant != "create"
+            && variant != "park-wake"
+            && variant != "join-ready"
+            && variant != "spawn-join" {
+            return Error(USAGE)
+        }
+        if count == 0 || count > MAX_TASKS || rounds == 0 || rounds > MAX_ROUNDS {
+            return Error(USAGE)
+        }
+        return Ok(TaskLifecycle(variant, count, rounds))
+    }
+    if mode == "live-waves" {
+        if n != 4 {
+            return Error(USAGE)
+        }
+        let (
+            Some(live),
+            Some(total),
+            Some(rounds),
+        ) = (parse_u64(argv[1]), parse_u64(argv[2]), parse_u64(argv[3])) else {
+            return Error(USAGE)
+        }
+        if live == 0 || live > MAX_TASKS || total < live || total > 65536 || total % live != 0 {
+            return Error(USAGE)
+        }
+        if rounds == 0 || rounds > MAX_ROUNDS {
+            return Error(USAGE)
+        }
+        let waves_per_round = total / live
+        if waves_per_round * rounds < 2 {
+            return Error(USAGE)
+        }
+        return Ok(LiveWaves(live, total, rounds))
+    }
+    if mode == "channel-handoff" {
+        if n != 6 {
+            return Error(USAGE)
+        }
+        let variant = clone(argv[1])
+        let (
+            Some(producers),
+            Some(msgs),
+            Some(cap),
+            Some(rounds),
+        ) = (parse_u64(argv[2]), parse_u64(argv[3]), parse_u64(argv[4]), parse_u64(argv[5])) else {
+            return Error(USAGE)
+        }
+        if variant != "plain"
+            && variant != "token-clone"
+            && variant != "clone-drop"
+            && variant != "cancel-drain" {
+            return Error(USAGE)
+        }
+        if producers < 2
+            || producers > MAX_PRODUCERS
+            || producers % 2 != 0
+            || msgs == 0
+            || msgs > MAX_MSGS
+            || cap == 0
+            || cap > MAX_CAP
+            || rounds == 0
+            || rounds > MAX_ROUNDS {
+            return Error(USAGE)
+        }
+        if variant == "cancel-drain" && msgs <= cap {
+            return Error(USAGE)
+        }
+        return Ok(ChannelHandoff(variant, producers, msgs, cap, rounds))
+    }
+    if mode == "timer-lifecycle" {
+        if n != 6 {
+            return Error(USAGE)
+        }
+        let variant = clone(argv[1])
+        let (
+            Some(waiters),
+            Some(buckets),
+            Some(cancel_mod),
+            Some(rounds),
+        ) = (parse_u64(argv[2]), parse_u64(argv[3]), parse_u64(argv[4]), parse_u64(argv[5])) else {
+            return Error(USAGE)
+        }
+        if variant != "register" && variant != "wake-tied" && variant != "cancel-armed" {
+            return Error(USAGE)
+        }
+        if waiters < 2
+            || waiters > MAX_TASKS
+            || buckets == 0
+            || buckets > waiters
+            || cancel_mod < 2
+            || cancel_mod > waiters
+            || rounds == 0
+            || rounds > MAX_ROUNDS {
+            return Error(USAGE)
+        }
+        return Ok(TimerLifecycle(variant, waiters, buckets, cancel_mod, rounds))
+    }
+    if mode == "payload-handoff" {
+        if n != 5 {
+            return Error(USAGE)
+        }
+        let variant = clone(argv[1])
+        let (
+            Some(payload_bytes),
+            Some(hops),
+            Some(rounds),
+        ) = (parse_u64(argv[2]), parse_u64(argv[3]), parse_u64(argv[4])) else {
+            return Error(USAGE)
+        }
+        if variant != "local-channel"
+            && variant != "unit-conn-copy"
+            && variant != "unit-conn-shared" {
+            return Error(USAGE)
+        }
+        if payload_bytes < 8
+            || payload_bytes > MAX_PAYLOAD_BYTES
+            || hops == 0
+            || hops > MAX_HOPS
+            || rounds == 0
+            || rounds > MAX_ROUNDS {
+            return Error(USAGE)
+        }
+        return Ok(PayloadHandoff(variant, payload_bytes, hops, rounds))
+    }
+    Error(USAGE)
+}
+
+fn unused_bytes() -> u64 {
+    match task.give_back(bytes NEVER_BYTES) {
+        Ok(()) => fail("gave back more than available"),
+        Error(c) => c.available,
+    }
+}
+
+fn next_rand(state: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(state, 6364136223846793005u64), 1442695040888963407u64)
+}
+
+fn mix(acc: u64, value: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(acc, 1315423911u64), value ^ (acc >> 17))
+}
+
+fn leaf_id(take id: u64) -> u64 {
+    id
+}
+
+fn park_wake_worker(count: u64, take rx: Receiver[u64], take tx: Sender[u64]) waits {
+    result.unwrap(channel.send(tx, 0u64))
+    for _ in 0u64 .. count {
+        let v = result.unwrap(channel.receive(rx))
+        result.unwrap(channel.send(tx, v + 1u64))
+    }
+}
+
+pub type TaskLifecycleOut: plain {
+    ops: u64,
+    spawned: u64,
+    joined: u64,
+    park_wakes: u64,
+    live_peak: u64,
+    checksum: u64,
+    setup_ns: u64,
+    work_ns: u64,
+    settle_ns: u64,
+    total_ns: u64,
+    budget_leaked_bytes: u64,
+    bounded_ok: bool,
+}
+
+pub fn run_task_lifecycle(
+    tasks: Tasks,
+    c: Clock,
+    variant: String,
+    count: u64,
+    rounds: u64,
+) -> TaskLifecycleOut waits {
+    let before = unused_bytes()
+    let mut setup_ns = 0u64
+    let mut work_ns = 0u64
+    let mut settle_ns = 0u64
+    let mut checksum = 0u64
+    let mut spawned = 0u64
+    let mut joined = 0u64
+    let mut park_wakes = 0u64
+    let mut live_peak = 0u64
+
+    if variant == "create" {
+        let want_round = count * (count + 1u64) / 2u64
+        live_peak = count
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let mut handles: List[Task[u64]] = list.with_capacity(count)
+            let t1 = host.mono_ns(c)
+            for i in 0u64 .. count {
+                list.push(mut handles, task.spawn(tasks, bytes TASK_BUDGET, i + 1u64, leaf_id))
+            }
+            let t2 = host.mono_ns(c)
+            let mut round_sum = 0u64
+            while let Some(take h) = list.pop(mut handles) {
+                round_sum += result.unwrap(task.join(take h))
+            }
+            if round_sum != want_round {
+                fail("task-lifecycle create sum mismatch")
+            }
+            let t3 = host.mono_ns(c)
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            spawned += count
+            joined += count
+            checksum = int.wrapping_add(checksum, round_sum)
+        }
+    } else if variant == "park-wake" {
+        let want_round = count * (count + 3u64) / 2u64
+        live_peak = 1u64
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let (ping_tx, ping_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+            let (pong_tx, pong_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+            let worker = task.spawn(
+                tasks,
+                bytes WORKER_BUDGET,
+                count,
+                take ping_rx,
+                take pong_tx,
+                park_wake_worker,
+            )
+            if result.unwrap(channel.receive(pong_rx)) != 0u64 {
+                fail("task-lifecycle park-wake ready sentinel corrupted")
+            }
+            let t1 = host.mono_ns(c)
+            let mut round_sum = 0u64
+            for i in 0u64 .. count {
+                result.unwrap(channel.send(ping_tx, i + 1u64))
+                let got = result.unwrap(channel.receive(pong_rx))
+                if got != i + 2u64 {
+                    fail("task-lifecycle park-wake reply mismatch")
+                }
+                round_sum += got
+            }
+            let t2 = host.mono_ns(c)
+            drop(take ping_tx)
+            result.unwrap(task.join(take worker))
+            if channel.depth(pong_rx) != 0u64 || round_sum != want_round {
+                fail("task-lifecycle park-wake settle mismatch")
+            }
+            drop(take pong_rx)
+            let t3 = host.mono_ns(c)
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            spawned += 1u64
+            joined += 1u64
+            park_wakes += 2u64 * count
+            checksum = int.wrapping_add(checksum, round_sum)
+        }
+    } else if variant == "join-ready" {
+        let (_, vh) = provide.clock(0, 0)
+        let mut hand = take vh
+        let before_join = unused_bytes()
+        let want_round = count * (count + 1u64) / 2u64
+        live_peak = count
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let mut handles: List[Task[u64]] = list.with_capacity(count)
+            for i in 0u64 .. count {
+                list.push(mut handles, task.spawn(tasks, bytes TASK_BUDGET, i + 1u64, leaf_id))
+            }
+            if option.is_some(clock.idle(mut hand)) {
+                fail("task-lifecycle join-ready observed unexpected timer")
+            }
+            let t1 = host.mono_ns(c)
+            let mut round_sum = 0u64
+            while let Some(take h) = list.pop(mut handles) {
+                round_sum += result.unwrap(task.join(take h))
+            }
+            let t2 = host.mono_ns(c)
+            if round_sum != want_round {
+                fail("task-lifecycle join-ready sum mismatch")
+            }
+            drop(take handles)
+            let t3 = host.mono_ns(c)
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            spawned += count
+            joined += count
+            checksum = int.wrapping_add(checksum, round_sum)
+        }
+        let after_join = unused_bytes()
+        if after_join != before_join {
+            fail(
+                "task-lifecycle join-ready leaked byte budget: before=\(before_join) after=\(after_join)",
+            )
+        }
+        drop(take hand)
+        return TaskLifecycleOut(
+            ops: count * rounds,
+            spawned,
+            joined,
+            park_wakes,
+            live_peak,
+            checksum,
+            setup_ns,
+            work_ns,
+            settle_ns,
+            total_ns: setup_ns + work_ns + settle_ns,
+            budget_leaked_bytes: 0u64,
+            bounded_ok: true,
+        )
+    } else if variant == "spawn-join" {
+        let want_round = count * (count + 1u64) / 2u64
+        live_peak = 1u64
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let t1 = host.mono_ns(c)
+            let mut round_sum = 0u64
+            for i in 0u64 .. count {
+                let h = task.spawn(tasks, bytes TASK_BUDGET, i + 1u64, leaf_id)
+                round_sum += result.unwrap(task.join(take h))
+            }
+            let t2 = host.mono_ns(c)
+            if round_sum != want_round {
+                fail("task-lifecycle spawn-join sum mismatch")
+            }
+            let t3 = host.mono_ns(c)
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            spawned += count
+            joined += count
+            checksum = int.wrapping_add(checksum, round_sum)
+        }
+    } else {
+        fail("unknown task-lifecycle variant")
+    }
+
+    let after = unused_bytes()
+    if after != before {
+        fail("task-lifecycle leaked byte budget: before=\(before) after=\(after)")
+    }
+    TaskLifecycleOut(
+        ops: count * rounds,
+        spawned,
+        joined,
+        park_wakes,
+        live_peak,
+        checksum,
+        setup_ns,
+        work_ns,
+        settle_ns,
+        total_ns: setup_ns + work_ns + settle_ns,
+        budget_leaked_bytes: 0u64,
+        bounded_ok: true,
+    )
+}
+
+pub type LiveWavesOut: plain {
+    live: u64,
+    total: u64,
+    waves: u64,
+    rounds: u64,
+    ops: u64,
+    first_wave_ops: u64,
+    later_wave_ops: u64,
+    live_peak: u64,
+    checksum: u64,
+    setup_ns: u64,
+    work_ns: u64,
+    spawn_phase_ns: u64,
+    join_phase_ns: u64,
+    first_wave_ns: u64,
+    later_waves_ns: u64,
+    settle_ns: u64,
+    total_ns: u64,
+    budget_leaked_bytes: u64,
+    bounded_ok: bool,
+}
+
+pub fn run_live_waves(
+    tasks: Tasks,
+    c: Clock,
+    live: u64,
+    total: u64,
+    rounds: u64,
+) -> LiveWavesOut waits {
+    let waves = total / live
+    let want_round = total * (total + 1u64) / 2u64
+    let before = unused_bytes()
+    let mut setup_ns = 0u64
+    let mut spawn_phase_ns = 0u64
+    let mut join_phase_ns = 0u64
+    let mut first_wave_ns = 0u64
+    let mut later_waves_ns = 0u64
+    let mut settle_ns = 0u64
+    let mut checksum = 0u64
+    let mut first_recorded = false
+
+    for _ in 0u64 .. rounds {
+        let t0 = host.mono_ns(c)
+        let mut handles: List[Task[u64]] = list.with_capacity(live)
+        let mut round_sum = 0u64
+        let mut id = 0u64
+        let t1 = host.mono_ns(c)
+        setup_ns += t1 - t0
+
+        for _ in 0u64 .. waves {
+            let w0 = host.mono_ns(c)
+            for _ in 0u64 .. live {
+                id += 1u64
+                list.push(mut handles, task.spawn(tasks, bytes TASK_BUDGET, id, leaf_id))
+            }
+            let w1 = host.mono_ns(c)
+            while let Some(take h) = list.pop(mut handles) {
+                round_sum += result.unwrap(task.join(take h))
+            }
+            let w2 = host.mono_ns(c)
+            spawn_phase_ns += w1 - w0
+            join_phase_ns += w2 - w1
+            let wave_dt = w2 - w0
+            if !first_recorded {
+                first_wave_ns = wave_dt
+                first_recorded = true
+            } else {
+                later_waves_ns += wave_dt
+            }
+        }
+
+        let s0 = host.mono_ns(c)
+        if id != total || round_sum != want_round || !list.is_empty(handles) {
+            fail("live-waves accounting mismatch")
+        }
+        drop(take handles)
+        let s1 = host.mono_ns(c)
+        settle_ns += s1 - s0
+        checksum = int.wrapping_add(checksum, round_sum)
+    }
+
+    let after = unused_bytes()
+    if after != before {
+        fail("live-waves leaked byte budget: before=\(before) after=\(after)")
+    }
+    let work_ns = spawn_phase_ns + join_phase_ns
+    LiveWavesOut(
+        live,
+        total,
+        waves,
+        rounds,
+        ops: total * rounds,
+        first_wave_ops: live,
+        later_wave_ops: total * rounds - live,
+        live_peak: live,
+        checksum,
+        setup_ns,
+        work_ns,
+        spawn_phase_ns,
+        join_phase_ns,
+        first_wave_ns,
+        later_waves_ns,
+        settle_ns,
+        total_ns: setup_ns + work_ns + settle_ns,
+        budget_leaked_bytes: 0u64,
+        bounded_ok: true,
+    )
+}
+
+resource type AccountedToken: send {
+    id: u64,
+    delivered: bool,
+    dropped: Sender[u64],
+} drop(t) {
+    if !t.delivered {
+        result.unwrap(channel.try_send(t.dropped, t.id))
+    }
+}
+
+fn make_token(id: u64, dropped: Sender[u64]) -> AccountedToken {
+    result.unwrap(AccountedToken(id: id, delivered: false, dropped: channel.sender(dropped)))
+}
+
+fn consume_token(take t: AccountedToken) -> u64 {
+    let mut tok = take t
+    let id = tok.id
+    tok.delivered = true
+    id
+}
+
+fn plain_producer(p: u64, msgs: u64, take tx: Sender[u64]) waits {
+    let base = p * 1000000u64
+    for seq in 0u64 .. msgs {
+        result.unwrap(channel.send(tx, base + seq + 1u64))
+    }
+}
+
+fn token_producer(
+    p: u64,
+    msgs: u64,
+    take tx: Sender[AccountedToken],
+    take dropped: Sender[u64],
+) waits {
+    let base = p * 1000000u64
+    for seq in 0u64 .. msgs {
+        let tok = make_token(base + seq + 1u64, dropped)
+        match channel.send(tx, take tok) {
+            Ok(()) => (),
+            Error(Closed(take back)) => {
+                drop(take back)
+                return
+            },
+        }
+    }
+}
+
+pub type ChannelHandoffOut: plain {
+    ops: u64,
+    delivered: u64,
+    cloned: u64,
+    cancelled: u64,
+    dropped: u64,
+    live_peak: u64,
+    checksum: u64,
+    setup_ns: u64,
+    work_ns: u64,
+    settle_ns: u64,
+    total_ns: u64,
+    budget_leaked_bytes: u64,
+    bounded_ok: bool,
+}
+
+pub fn run_channel_handoff(
+    tasks: Tasks,
+    c: Clock,
+    variant: String,
+    producers: u64,
+    msgs: u64,
+    cap: u64,
+    rounds: u64,
+) -> ChannelHandoffOut waits {
+    let before = unused_bytes()
+    let mut setup_ns = 0u64
+    let mut work_ns = 0u64
+    let mut settle_ns = 0u64
+    let mut delivered = 0u64
+    let mut cloned = 0u64
+    let mut cancelled = 0u64
+    let mut dropped = 0u64
+    let mut checksum = 0u64
+    let mut live_peak = 0u64
+
+    if variant == "plain" {
+        live_peak = producers
+        let want_msgs = producers * msgs
+        let want_sum = msgs * 1000000u64 * (producers * (producers - 1u64) / 2u64)
+            + producers * (msgs * (msgs + 1u64) / 2u64)
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(cap)
+            let mut workers: List[Task[()]] = list.with_capacity(producers)
+            for p in 0u64 .. producers {
+                list.push(
+                    mut workers,
+                    task.spawn(
+                        tasks,
+                        bytes WORKER_BUDGET,
+                        p,
+                        msgs,
+                        channel.sender(tx),
+                        plain_producer,
+                    ),
+                )
+            }
+            drop(take tx)
+            let mut next_seq: List[u64] = []
+            list.fill(mut next_seq, producers, 0u64)
+            let t1 = host.mono_ns(c)
+
+            let mut got = 0u64
+            let mut round_sum = 0u64
+            while let Ok(v) = channel.receive(rx) {
+                let p = (v - 1u64) / 1000000u64
+                let seq = (v - 1u64) % 1000000u64 + 1u64
+                if p >= producers || seq != next_seq[p] + 1u64 {
+                    fail("channel-handoff plain sequence violation")
+                }
+                next_seq[p] = seq
+                got += 1u64
+                round_sum = int.wrapping_add(round_sum, v)
+            }
+            let t2 = host.mono_ns(c)
+
+            while let Some(take w) = list.pop(mut workers) {
+                result.unwrap(task.join(take w))
+            }
+            if got != want_msgs || round_sum != want_sum {
+                fail("channel-handoff plain accounting mismatch")
+            }
+            drop(take rx)
+            let t3 = host.mono_ns(c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            delivered += got
+            checksum = int.wrapping_add(checksum, round_sum)
+        }
+    } else if variant == "token-clone" {
+        live_peak = producers
+        let want_msgs = producers * msgs
+        let want_sum = msgs * 1000000u64 * (producers * (producers - 1u64) / 2u64)
+            + producers * (msgs * (msgs + 1u64) / 2u64)
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let (tx, rx): (Sender[AccountedToken], Receiver[AccountedToken]) = channel.new(cap)
+            let (drop_tx, drop_rx): (Sender[u64], Receiver[u64]) = channel.new(producers + 4u64)
+            let mut workers: List[Task[()]] = list.with_capacity(producers)
+            for p in 0u64 .. producers {
+                list.push(
+                    mut workers,
+                    task.spawn(
+                        tasks,
+                        bytes WORKER_BUDGET,
+                        p,
+                        msgs,
+                        channel.sender(tx),
+                        channel.sender(drop_tx),
+                        token_producer,
+                    ),
+                )
+            }
+            drop(take tx)
+            let mut next_seq: List[u64] = []
+            list.fill(mut next_seq, producers, 0u64)
+            let t1 = host.mono_ns(c)
+
+            let mut got = 0u64
+            let mut round_sum = 0u64
+            while let Ok(take tok) = channel.receive(rx) {
+                let v = consume_token(take tok)
+                let p = (v - 1u64) / 1000000u64
+                let seq = (v - 1u64) % 1000000u64 + 1u64
+                if p >= producers || seq != next_seq[p] + 1u64 {
+                    fail("channel-handoff token-clone sequence violation")
+                }
+                next_seq[p] = seq
+                got += 1u64
+                round_sum = int.wrapping_add(round_sum, v)
+            }
+            let t2 = host.mono_ns(c)
+
+            while let Some(take w) = list.pop(mut workers) {
+                result.unwrap(task.join(take w))
+            }
+            drop(take drop_tx)
+            let Error(Closed) = channel.try_receive(drop_rx) else {
+                fail("channel-handoff token-clone observed unexpected drop")
+            }
+            if got != want_msgs || round_sum != want_sum {
+                fail("channel-handoff token-clone accounting mismatch")
+            }
+            drop(take rx)
+            drop(take drop_rx)
+            let t3 = host.mono_ns(c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            delivered += got
+            cloned += got
+            checksum = int.wrapping_add(checksum, round_sum)
+        }
+    } else if variant == "clone-drop" {
+        live_peak = 0u64
+        let per_round = producers * msgs
+        for r in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(cap)
+            let t1 = host.mono_ns(c)
+
+            let mut count_now = 0u64
+            for _ in 0u64 .. per_round {
+                let dup = channel.sender(tx)
+                drop(take dup)
+                count_now += 1u64
+            }
+            let t2 = host.mono_ns(c)
+
+            if channel.depth(rx) != 0u64 {
+                fail("channel-handoff clone-drop non-empty channel")
+            }
+            let sentinel = r + 1u64
+            result.unwrap(channel.try_send(tx, sentinel))
+            let Ok(got_s) = channel.try_receive(rx) else {
+                fail("channel-handoff clone-drop sentinel lost")
+            }
+            if got_s != sentinel || count_now != per_round {
+                fail("channel-handoff clone-drop sentinel mismatch")
+            }
+            drop(take tx)
+            let Error(Closed) = channel.try_receive(rx) else {
+                fail("channel-handoff clone-drop did not close")
+            }
+            drop(take rx)
+            let t3 = host.mono_ns(c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            cloned += count_now
+            dropped += count_now
+            checksum = int.wrapping_add(checksum, count_now + sentinel)
+        }
+    } else if variant == "cancel-drain" {
+        live_peak = producers
+        let (_, vh) = provide.clock(0, 0)
+        let mut hand = take vh
+        let before_cancel = unused_bytes()
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let (tx, rx): (Sender[AccountedToken], Receiver[AccountedToken]) = channel.new(cap)
+            let (
+                drop_tx,
+                drop_rx,
+            ): (Sender[u64], Receiver[u64]) = channel.new(producers * 2u64 + 8u64)
+            let mut workers: List[Task[()]] = list.with_capacity(producers)
+            for p in 0u64 .. producers {
+                list.push(
+                    mut workers,
+                    task.spawn(
+                        tasks,
+                        bytes WORKER_BUDGET,
+                        p,
+                        msgs,
+                        channel.sender(tx),
+                        channel.sender(drop_tx),
+                        token_producer,
+                    ),
+                )
+            }
+            drop(take tx)
+            if option.is_some(clock.idle(mut hand)) || channel.depth(rx) != cap {
+                fail("channel-handoff cancel-drain did not saturate channel")
+            }
+            let t1 = host.mono_ns(c)
+
+            let mut survivors: List[Task[()]] = list.with_capacity(producers / 2u64)
+            let mut p_idx = producers
+            let mut cancelled_now = 0u64
+            while let Some(take w) = list.pop(mut workers) {
+                p_idx -= 1u64
+                if p_idx % 2u64 == 1u64 {
+                    let mut m = take w
+                    task.cancel(mut m)
+                    let Error(Cancelled(_)) = task.join(take m) else {
+                        fail("channel-handoff cancel-drain blocked producer survived cancel")
+                    }
+                    cancelled_now += 1u64
+                } else {
+                    list.push(mut survivors, take w)
+                }
+            }
+            let mut last_seq: List[u64] = []
+            list.fill(mut last_seq, producers, 0u64)
+            let mut even_delivered = 0u64
+            let mut round_even_sum = 0u64
+            while let Ok(take tok) = channel.receive(rx) {
+                let id = consume_token(take tok)
+                let p = (id - 1u64) / 1000000u64
+                let seq = (id - 1u64) % 1000000u64 + 1u64
+                if p >= producers || seq != last_seq[p] + 1u64 {
+                    fail("channel-handoff cancel-drain sequence violation")
+                }
+                last_seq[p] = seq
+                if p % 2u64 == 0u64 {
+                    even_delivered += 1u64
+                    round_even_sum = int.wrapping_add(round_even_sum, id)
+                }
+            }
+            let t2 = host.mono_ns(c)
+
+            while let Some(take s) = list.pop(mut survivors) {
+                result.unwrap(task.join(take s))
+            }
+            drop(take drop_tx)
+            let want_even = (producers / 2u64) * msgs
+            if cancelled_now != producers / 2u64 || even_delivered != want_even {
+                fail("channel-handoff cancel-drain survivor accounting mismatch")
+            }
+            let mut dropped_now = 0u64
+            while let Ok(did) = channel.try_receive(drop_rx) {
+                let p = (did - 1u64) / 1000000u64
+                let seq = (did - 1u64) % 1000000u64 + 1u64
+                if p >= producers || p % 2u64 != 1u64 || seq != last_seq[p] + 1u64 {
+                    fail("channel-handoff cancel-drain dropped token mismatch")
+                }
+                dropped_now += 1u64
+            }
+            let Error(Closed) = channel.try_receive(drop_rx) else {
+                fail("channel-handoff cancel-drain drop log stayed open")
+            }
+            if dropped_now == 0u64 || dropped_now > producers / 2u64 {
+                fail("channel-handoff cancel-drain dropped token count out of range")
+            }
+            drop(take rx)
+            drop(take drop_rx)
+            let t3 = host.mono_ns(c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            delivered += even_delivered
+            cloned += even_delivered
+            cancelled += cancelled_now
+            dropped += dropped_now
+            checksum = int.wrapping_add(checksum, round_even_sum)
+        }
+        let after_cancel = unused_bytes()
+        if after_cancel != before_cancel {
+            fail(
+                "channel-handoff cancel-drain leaked byte budget: before=\(before_cancel) after=\(after_cancel)",
+            )
+        }
+        drop(take hand)
+        return ChannelHandoffOut(
+            ops: delivered + cancelled,
+            delivered,
+            cloned,
+            cancelled,
+            dropped,
+            live_peak,
+            checksum,
+            setup_ns,
+            work_ns,
+            settle_ns,
+            total_ns: setup_ns + work_ns + settle_ns,
+            budget_leaked_bytes: 0u64,
+            bounded_ok: true,
+        )
+    } else {
+        fail("unknown channel-handoff variant")
+    }
+
+    let after = unused_bytes()
+    if after != before {
+        fail("channel-handoff leaked byte budget: before=\(before) after=\(after)")
+    }
+    let ops = if variant == "clone-drop" {
+        cloned
+    } else if variant == "cancel-drain" {
+        delivered + cancelled
+    } else {
+        delivered
+    }
+    ChannelHandoffOut(
+        ops,
+        delivered,
+        cloned,
+        cancelled,
+        dropped,
+        live_peak,
+        checksum,
+        setup_ns,
+        work_ns,
+        settle_ns,
+        total_ns: setup_ns + work_ns + settle_ns,
+        budget_leaked_bytes: 0u64,
+        bounded_ok: true,
+    )
+}
+
+resource type TimerWitness: send {
+    log: Sender[u64],
+    id: u64,
+} drop(w) {
+    result.unwrap(channel.try_send(w.log, w.id))
+}
+
+fn timer_worker(c: Clock, deadline: u64, id: u64, take log: Sender[u64]) -> u64 waits {
+    let _w = result.unwrap(TimerWitness(log: take log, id: id))
+    match host.wait_until(c, deadline) {
+        Ok(()) => id + 1u64,
+        Error(Aborted) => {
+            task.check_cancel()
+            0u64
+        },
+    }
+}
+
+pub type TimerLifecycleOut: plain {
+    ops: u64,
+    registered: u64,
+    woken: u64,
+    cancelled: u64,
+    witnesses: u64,
+    live_peak: u64,
+    checksum: u64,
+    setup_ns: u64,
+    work_ns: u64,
+    settle_ns: u64,
+    total_ns: u64,
+    budget_leaked_bytes: u64,
+    bounded_ok: bool,
+}
+
+pub fn run_timer_lifecycle(
+    tasks: Tasks,
+    real_c: Clock,
+    variant: String,
+    waiters: u64,
+    buckets: u64,
+    cancel_mod: u64,
+    rounds: u64,
+) -> TimerLifecycleOut waits {
+    let (vc, vh) = provide.clock(0, 0)
+    let mut hand = take vh
+    let before = unused_bytes()
+    let mut setup_ns = 0u64
+    let mut work_ns = 0u64
+    let mut settle_ns = 0u64
+    let mut registered = 0u64
+    let mut woken = 0u64
+    let mut cancelled = 0u64
+    let mut witnesses = 0u64
+    let mut checksum = 0u64
+
+    for round in 0u64 .. rounds {
+        let base = host.mono_ns(vc)
+        let mut deadlines: List[u64] = list.with_capacity(waiters)
+        let mut rng = 20261225u64 + round * 997u64
+        for _ in 0u64 .. waiters {
+            rng = next_rand(rng)
+            list.push(mut deadlines, base + (rng % buckets + 1u64) * 100u64)
+        }
+
+        if variant == "register" {
+            let t0 = host.mono_ns(real_c)
+            let (log_tx, log_rx): (Sender[u64], Receiver[u64]) = channel.new(waiters + 8u64)
+            let mut handles: List[Task[u64]] = list.with_capacity(waiters)
+            let want_sum = waiters * (waiters + 1u64) / 2u64
+            let t1 = host.mono_ns(real_c)
+
+            for i in 0u64 .. waiters {
+                list.push(
+                    mut handles,
+                    task.spawn(
+                        tasks,
+                        bytes 4096,
+                        vc,
+                        deadlines[i],
+                        i,
+                        channel.sender(log_tx),
+                        timer_worker,
+                    ),
+                )
+            }
+            drop(take log_tx)
+            if !option.is_some(clock.idle(mut hand)) {
+                fail("timer-lifecycle register expected armed timers")
+            }
+            let t2 = host.mono_ns(real_c)
+
+            while let Some(next_t) = clock.idle(mut hand) {
+                clock.advance_to(mut hand, next_t)
+            }
+            let mut woken_sum = 0u64
+            let mut woken_now = 0u64
+            while let Some(take h) = list.pop(mut handles) {
+                woken_sum += result.unwrap(task.join(take h))
+                woken_now += 1u64
+            }
+            let mut witness_n = 0u64
+            while let Ok(_) = channel.try_receive(log_rx) {
+                witness_n += 1u64
+            }
+            if woken_now != waiters
+                || woken_sum != want_sum
+                || witness_n != waiters
+                || option.is_some(clock.idle(mut hand)) {
+                fail("timer-lifecycle register settle mismatch")
+            }
+            drop(take log_rx)
+            let t3 = host.mono_ns(real_c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            registered += waiters
+            woken += woken_now
+            witnesses += witness_n
+            checksum = int.wrapping_add(checksum, woken_sum)
+        } else if variant == "wake-tied" {
+            let t0 = host.mono_ns(real_c)
+            let (log_tx, log_rx): (Sender[u64], Receiver[u64]) = channel.new(waiters + 8u64)
+            let mut handles: List[Task[u64]] = list.with_capacity(waiters)
+            let want_sum = waiters * (waiters + 1u64) / 2u64
+            for i in 0u64 .. waiters {
+                list.push(
+                    mut handles,
+                    task.spawn(
+                        tasks,
+                        bytes 4096,
+                        vc,
+                        deadlines[i],
+                        i,
+                        channel.sender(log_tx),
+                        timer_worker,
+                    ),
+                )
+            }
+            drop(take log_tx)
+            if !option.is_some(clock.idle(mut hand)) {
+                fail("timer-lifecycle wake-tied expected armed timers")
+            }
+            let t1 = host.mono_ns(real_c)
+
+            while let Some(next_t) = clock.idle(mut hand) {
+                clock.advance_to(mut hand, next_t)
+            }
+            let mut woken_sum = 0u64
+            let mut woken_now = 0u64
+            while let Some(take h) = list.pop(mut handles) {
+                woken_sum += result.unwrap(task.join(take h))
+                woken_now += 1u64
+            }
+            let t2 = host.mono_ns(real_c)
+
+            let mut witness_n = 0u64
+            while let Ok(_) = channel.try_receive(log_rx) {
+                witness_n += 1u64
+            }
+            if woken_now != waiters
+                || woken_sum != want_sum
+                || witness_n != waiters
+                || option.is_some(clock.idle(mut hand)) {
+                fail("timer-lifecycle wake-tied settle mismatch")
+            }
+            drop(take log_rx)
+            let t3 = host.mono_ns(real_c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            registered += waiters
+            woken += woken_now
+            witnesses += witness_n
+            checksum = int.wrapping_add(checksum, woken_sum)
+        } else if variant == "cancel-armed" {
+            let t0 = host.mono_ns(real_c)
+            let (log_tx, log_rx): (Sender[u64], Receiver[u64]) = channel.new(waiters + 8u64)
+            let mut handles: List[(bool, Task[u64])] = list.with_capacity(waiters)
+            let mut want_woken_sum = 0u64
+            let mut want_cancelled = 0u64
+            let mut want_woken = 0u64
+            for i in 0u64 .. waiters {
+                let cancel_me = i % cancel_mod == 0u64
+                let h = task.spawn(
+                    tasks,
+                    bytes 4096,
+                    vc,
+                    deadlines[i],
+                    i,
+                    channel.sender(log_tx),
+                    timer_worker,
+                )
+                if cancel_me {
+                    want_cancelled += 1u64
+                } else {
+                    want_woken += 1u64
+                    want_woken_sum += i + 1u64
+                }
+                list.push(mut handles, (cancel_me, take h))
+            }
+            drop(take log_tx)
+            if !option.is_some(clock.idle(mut hand)) {
+                fail("timer-lifecycle cancel-armed expected armed timers")
+            }
+            let mut kept: List[Task[u64]] = list.with_capacity(want_woken)
+            let t1 = host.mono_ns(real_c)
+
+            let mut cancelled_now = 0u64
+            while let Some((cancel_me, take h)) = list.pop(mut handles) {
+                if cancel_me {
+                    let mut m = take h
+                    task.cancel(mut m)
+                    let Error(Cancelled(_)) = task.join(take m) else {
+                        fail("timer-lifecycle cancel-armed missed cancel")
+                    }
+                    cancelled_now += 1u64
+                } else {
+                    list.push(mut kept, take h)
+                }
+            }
+            let t2 = host.mono_ns(real_c)
+
+            if cancelled_now != want_cancelled {
+                fail("timer-lifecycle cancel-armed count mismatch")
+            }
+            while let Some(next_t) = clock.idle(mut hand) {
+                clock.advance_to(mut hand, next_t)
+            }
+            let mut woken_now = 0u64
+            let mut woken_sum = 0u64
+            while let Some(take h) = list.pop(mut kept) {
+                woken_sum += result.unwrap(task.join(take h))
+                woken_now += 1u64
+            }
+            let mut witness_n = 0u64
+            while let Ok(_) = channel.try_receive(log_rx) {
+                witness_n += 1u64
+            }
+            if woken_now != want_woken
+                || woken_sum != want_woken_sum
+                || witness_n != waiters
+                || option.is_some(clock.idle(mut hand)) {
+                fail("timer-lifecycle cancel-armed settle mismatch")
+            }
+            drop(take log_rx)
+            let t3 = host.mono_ns(real_c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            registered += waiters
+            woken += woken_now
+            cancelled += cancelled_now
+            witnesses += witness_n
+            checksum = int.wrapping_add(checksum, woken_sum)
+        } else {
+            fail("unknown timer-lifecycle variant")
+        }
+    }
+
+    drop(take hand)
+    let after = unused_bytes()
+    if after != before {
+        fail("timer-lifecycle leaked byte budget: before=\(before) after=\(after)")
+    }
+    let ops = if variant == "cancel-armed" {
+        cancelled
+    } else {
+        waiters * rounds
+    }
+    TimerLifecycleOut(
+        ops,
+        registered,
+        woken,
+        cancelled,
+        witnesses,
+        live_peak: waiters,
+        checksum,
+        setup_ns,
+        work_ns,
+        settle_ns,
+        total_ns: setup_ns + work_ns + settle_ns,
+        budget_leaked_bytes: 0u64,
+        bounded_ok: true,
+    )
+}
+
+type CrossFrame: cross {
+    seq: u64,
+    data: Bytes,
+}
+
+type SharedFrame: cross {
+    seq: u64,
+    data: Shared[Bytes],
+}
+
+fn make_payload(n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut b, int.truncate((i * 13u64 + 19u64) % 251u64))
+    }
+    b
+}
+
+fn local_relay(
+    payload_bytes: u64,
+    take rx: Receiver[CrossFrame],
+    take tx: Sender[CrossFrame],
+) waits {
+    while let Ok(take frame) = channel.receive(rx) {
+        let mut f = take frame
+        if list.len(f.data) != payload_bytes {
+            fail("local-channel relay payload length mismatch")
+        }
+        f.seq += 1u64
+        result.unwrap(channel.send(tx, take f))
+    }
+}
+
+fn unit_copy_relay(
+    payload_bytes: u64,
+    take ready: Client[Client[CrossFrame]],
+    take back: Client[CrossFrame],
+) waits {
+    let (to_tx, to_rx) = result.unwrap(conn.new::[CrossFrame](1u64, bytes (payload_bytes + 64u64)))
+    result.unwrap(conn.send(ready, take to_tx))
+    while let Ok(take frame) = conn.receive(to_rx) {
+        let mut f = take frame
+        if list.len(f.data) != payload_bytes {
+            fail("unit-conn-copy relay payload length mismatch")
+        }
+        f.seq += 1u64
+        result.unwrap(conn.send(back, take f))
+    }
+}
+
+fn unit_shared_relay(
+    payload_bytes: u64,
+    take ready: Client[Client[SharedFrame]],
+    take back: Client[SharedFrame],
+) waits {
+    let (to_tx, to_rx) = result.unwrap(conn.new::[SharedFrame](1u64, bytes 0u64))
+    result.unwrap(conn.send(ready, take to_tx))
+    while let Ok(take frame) = conn.receive(to_rx) {
+        let mut f = take frame
+        if list.len(f.data) != payload_bytes {
+            fail("unit-conn-shared relay payload length mismatch")
+        }
+        f.seq += 1u64
+        result.unwrap(conn.send(back, take f))
+    }
+}
+
+pub type PayloadHandoffOut: plain {
+    ops: u64,
+    transfers: u64,
+    bytes_moved: u64,
+    live_peak: u64,
+    checksum: u64,
+    setup_ns: u64,
+    work_ns: u64,
+    settle_ns: u64,
+    total_ns: u64,
+    budget_leaked_bytes: u64,
+    bounded_ok: bool,
+}
+
+pub fn run_payload_handoff(
+    tasks: Tasks,
+    c: Clock,
+    variant: String,
+    payload_bytes: u64,
+    hops: u64,
+    rounds: u64,
+) -> PayloadHandoffOut waits {
+    let before = unused_bytes()
+    let mut setup_ns = 0u64
+    let mut work_ns = 0u64
+    let mut settle_ns = 0u64
+    let mut checksum = 0u64
+    let last_idx = payload_bytes - 1u64
+
+    if variant == "local-channel" {
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let buf = make_payload(payload_bytes)
+            let want_first = buf[0]
+            let want_last = buf[last_idx]
+            let (to_tx, to_rx): (Sender[CrossFrame], Receiver[CrossFrame]) = channel.new(1u64)
+            let (back_tx, back_rx): (Sender[CrossFrame], Receiver[CrossFrame]) = channel.new(1u64)
+            let relay = task.spawn(
+                tasks,
+                bytes WORKER_BUDGET,
+                payload_bytes,
+                take to_rx,
+                take back_tx,
+                local_relay,
+            )
+            result.unwrap(channel.send(to_tx, CrossFrame(seq: 0u64, data: take buf)))
+            let mut frame = result.unwrap(channel.receive(back_rx))
+            if frame.seq != 1u64 || list.len(frame.data) != payload_bytes {
+                fail("local-channel warmup handshake mismatch")
+            }
+            let t1 = host.mono_ns(c)
+
+            let mut round_acc = 0u64
+            for i in 0u64 .. hops {
+                let sent_seq = i * 2u64 + 1u64
+                frame.seq = sent_seq
+                result.unwrap(channel.send(to_tx, take frame))
+                frame = result.unwrap(channel.receive(back_rx))
+                if frame.seq != sent_seq + 1u64 {
+                    fail("local-channel hop seq mismatch")
+                }
+                let tag: u64 = int.widen(frame.data[0]) + int.widen(frame.data[last_idx]) * 256u64
+                round_acc = int.wrapping_add(round_acc, frame.seq ^ tag)
+            }
+            let t2 = host.mono_ns(c)
+
+            drop(take to_tx)
+            result.unwrap(task.join(take relay))
+            if list.len(frame.data) != payload_bytes
+                || frame.data[0] != want_first
+                || frame.data[last_idx] != want_last {
+                fail("local-channel payload corrupted")
+            }
+            drop(take back_rx)
+            drop(take frame)
+            let t3 = host.mono_ns(c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            checksum = int.wrapping_add(checksum, round_acc)
+        }
+    } else if variant == "unit-conn-copy" {
+        let unit_limit = UNIT_BUDGET + payload_bytes * 4u64
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let buf = make_payload(payload_bytes)
+            let want_first = buf[0]
+            let want_last = buf[last_idx]
+            let (
+                back_tx,
+                back_rx,
+            ) = result.unwrap(conn.new::[CrossFrame](1u64, bytes (payload_bytes + 64u64)))
+            let (
+                ready_tx,
+                ready_rx,
+            ) = result.unwrap(conn.new::[Client[CrossFrame]](1u64, bytes 0u64))
+            let relay = task.spawn_unit(
+                tasks,
+                bytes unit_limit,
+                payload_bytes,
+                take ready_tx,
+                take back_tx,
+                unit_copy_relay,
+            )
+            let to_tx = result.unwrap(conn.receive(ready_rx))
+            result.unwrap(conn.send(to_tx, CrossFrame(seq: 0u64, data: take buf)))
+            let mut frame = result.unwrap(conn.receive(back_rx))
+            if frame.seq != 1u64 || list.len(frame.data) != payload_bytes {
+                fail("unit-conn-copy warmup handshake mismatch")
+            }
+            let t1 = host.mono_ns(c)
+
+            let mut round_acc = 0u64
+            for i in 0u64 .. hops {
+                let sent_seq = i * 2u64 + 1u64
+                frame.seq = sent_seq
+                result.unwrap(conn.send(to_tx, take frame))
+                frame = result.unwrap(conn.receive(back_rx))
+                if frame.seq != sent_seq + 1u64 {
+                    fail("unit-conn-copy hop seq mismatch")
+                }
+                let tag: u64 = int.widen(frame.data[0]) + int.widen(frame.data[last_idx]) * 256u64
+                round_acc = int.wrapping_add(round_acc, frame.seq ^ tag)
+            }
+            let t2 = host.mono_ns(c)
+
+            drop(take to_tx)
+            drop(take ready_rx)
+            result.unwrap(task.join(take relay))
+            if list.len(frame.data) != payload_bytes
+                || frame.data[0] != want_first
+                || frame.data[last_idx] != want_last {
+                fail("unit-conn-copy payload corrupted")
+            }
+            drop(take back_rx)
+            drop(take frame)
+            let t3 = host.mono_ns(c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            checksum = int.wrapping_add(checksum, round_acc)
+        }
+    } else if variant == "unit-conn-shared" {
+        for _ in 0u64 .. rounds {
+            let t0 = host.mono_ns(c)
+            let raw = make_payload(payload_bytes)
+            let want_first = raw[0]
+            let want_last = raw[last_idx]
+            let sbuf = shared.new(take raw)
+            let (back_tx, back_rx) = result.unwrap(conn.new::[SharedFrame](1u64, bytes 0u64))
+            let (
+                ready_tx,
+                ready_rx,
+            ) = result.unwrap(conn.new::[Client[SharedFrame]](1u64, bytes 0u64))
+            let relay = task.spawn_unit(
+                tasks,
+                bytes UNIT_BUDGET,
+                payload_bytes,
+                take ready_tx,
+                take back_tx,
+                unit_shared_relay,
+            )
+            let to_tx = result.unwrap(conn.receive(ready_rx))
+            result.unwrap(conn.send(to_tx, SharedFrame(seq: 0u64, data: take sbuf)))
+            let mut frame = result.unwrap(conn.receive(back_rx))
+            if frame.seq != 1u64 || list.len(frame.data) != payload_bytes {
+                fail("unit-conn-shared warmup handshake mismatch")
+            }
+            let t1 = host.mono_ns(c)
+
+            let mut round_acc = 0u64
+            for i in 0u64 .. hops {
+                let sent_seq = i * 2u64 + 1u64
+                frame.seq = sent_seq
+                result.unwrap(conn.send(to_tx, take frame))
+                frame = result.unwrap(conn.receive(back_rx))
+                if frame.seq != sent_seq + 1u64 {
+                    fail("unit-conn-shared hop seq mismatch")
+                }
+                let tag: u64 = int.widen(frame.data[0]) + int.widen(frame.data[last_idx]) * 256u64
+                round_acc = int.wrapping_add(round_acc, frame.seq ^ tag)
+            }
+            let t2 = host.mono_ns(c)
+
+            drop(take to_tx)
+            drop(take ready_rx)
+            result.unwrap(task.join(take relay))
+            if list.len(frame.data) != payload_bytes
+                || frame.data[0] != want_first
+                || frame.data[last_idx] != want_last {
+                fail("unit-conn-shared payload corrupted")
+            }
+            drop(take back_rx)
+            drop(take frame)
+            let t3 = host.mono_ns(c)
+
+            setup_ns += t1 - t0
+            work_ns += t2 - t1
+            settle_ns += t3 - t2
+            checksum = int.wrapping_add(checksum, round_acc)
+        }
+    } else {
+        fail("unknown payload-handoff variant")
+    }
+
+    let after = unused_bytes()
+    if after != before {
+        fail("payload-handoff leaked byte budget: before=\(before) after=\(after)")
+    }
+    let transfers = 2u64 * hops * rounds
+    PayloadHandoffOut(
+        ops: transfers,
+        transfers,
+        bytes_moved: transfers * payload_bytes,
+        live_peak: 1u64,
+        checksum,
+        setup_ns,
+        work_ns,
+        settle_ns,
+        total_ns: setup_ns + work_ns + settle_ns,
+        budget_leaked_bytes: 0u64,
+        bounded_ok: true,
+    )
+}
+
+pub type SmokeOut: plain {
+    controls: u64,
+    ops: u64,
+    checksum: u64,
+    setup_ns: u64,
+    work_ns: u64,
+    settle_ns: u64,
+    total_ns: u64,
+    budget_leaked_bytes: u64,
+    bounded_ok: bool,
+}
+
+pub fn run_smoke(tasks: Tasks, c: Clock) -> SmokeOut waits {
+    let t1 = run_task_lifecycle(tasks, c, "create", 32, 2)
+    let t2 = run_task_lifecycle(tasks, c, "park-wake", 32, 2)
+    let t3 = run_task_lifecycle(tasks, c, "join-ready", 32, 2)
+    let t4 = run_task_lifecycle(tasks, c, "spawn-join", 32, 2)
+    let w1 = run_live_waves(tasks, c, 1, 64, 2)
+    let w2 = run_live_waves(tasks, c, 16, 64, 2)
+    let c1 = run_channel_handoff(tasks, c, "plain", 4, 16, 4, 2)
+    let c2 = run_channel_handoff(tasks, c, "token-clone", 4, 16, 4, 2)
+    let c3 = run_channel_handoff(tasks, c, "clone-drop", 4, 16, 4, 2)
+    let c4 = run_channel_handoff(tasks, c, "cancel-drain", 4, 16, 4, 2)
+    let m1 = run_timer_lifecycle(tasks, c, "register", 32, 4, 3, 2)
+    let m2 = run_timer_lifecycle(tasks, c, "wake-tied", 32, 4, 3, 2)
+    let m3 = run_timer_lifecycle(tasks, c, "cancel-armed", 32, 4, 3, 2)
+    let p1 = run_payload_handoff(tasks, c, "local-channel", 64, 32, 2)
+    let p2 = run_payload_handoff(tasks, c, "unit-conn-copy", 64, 32, 2)
+    let p3 = run_payload_handoff(tasks, c, "unit-conn-shared", 64, 32, 2)
+
+    if w1.checksum != w2.checksum {
+        fail("smoke live-waves checksum divergence")
+    }
+    if c1.checksum != c2.checksum {
+        fail("smoke channel-handoff plain vs token-clone checksum divergence")
+    }
+    if p1.checksum != p2.checksum || p1.checksum != p3.checksum {
+        fail("smoke payload-handoff checksum divergence")
+    }
+
+    let ops = t1.ops
+        + t2.ops
+        + t3.ops
+        + t4.ops
+        + w1.ops
+        + w2.ops
+        + c1.ops
+        + c2.ops
+        + c3.ops
+        + c4.ops
+        + m1.ops
+        + m2.ops
+        + m3.ops
+        + p1.ops
+        + p2.ops
+        + p3.ops
+    let setup_ns = t1.setup_ns
+        + t2.setup_ns
+        + t3.setup_ns
+        + t4.setup_ns
+        + w1.setup_ns
+        + w2.setup_ns
+        + c1.setup_ns
+        + c2.setup_ns
+        + c3.setup_ns
+        + c4.setup_ns
+        + m1.setup_ns
+        + m2.setup_ns
+        + m3.setup_ns
+        + p1.setup_ns
+        + p2.setup_ns
+        + p3.setup_ns
+    let work_ns = t1.work_ns
+        + t2.work_ns
+        + t3.work_ns
+        + t4.work_ns
+        + w1.work_ns
+        + w2.work_ns
+        + c1.work_ns
+        + c2.work_ns
+        + c3.work_ns
+        + c4.work_ns
+        + m1.work_ns
+        + m2.work_ns
+        + m3.work_ns
+        + p1.work_ns
+        + p2.work_ns
+        + p3.work_ns
+    let settle_ns = t1.settle_ns
+        + t2.settle_ns
+        + t3.settle_ns
+        + t4.settle_ns
+        + w1.settle_ns
+        + w2.settle_ns
+        + c1.settle_ns
+        + c2.settle_ns
+        + c3.settle_ns
+        + c4.settle_ns
+        + m1.settle_ns
+        + m2.settle_ns
+        + m3.settle_ns
+        + p1.settle_ns
+        + p2.settle_ns
+        + p3.settle_ns
+    let mut digest = 1u64
+    for x in [
+        t1.checksum,
+        t2.checksum,
+        t3.checksum,
+        t4.checksum,
+        w1.checksum,
+        w2.checksum,
+        c1.checksum,
+        c2.checksum,
+        c3.checksum,
+        c4.checksum,
+        m1.checksum,
+        m2.checksum,
+        m3.checksum,
+        p1.checksum,
+        p2.checksum,
+        p3.checksum,
+    ] {
+        digest = mix(digest, x)
+    }
+    let leaked = t1.budget_leaked_bytes
+        + t2.budget_leaked_bytes
+        + t3.budget_leaked_bytes
+        + t4.budget_leaked_bytes
+        + w1.budget_leaked_bytes
+        + w2.budget_leaked_bytes
+        + c1.budget_leaked_bytes
+        + c2.budget_leaked_bytes
+        + c3.budget_leaked_bytes
+        + c4.budget_leaked_bytes
+        + m1.budget_leaked_bytes
+        + m2.budget_leaked_bytes
+        + m3.budget_leaked_bytes
+        + p1.budget_leaked_bytes
+        + p2.budget_leaked_bytes
+        + p3.budget_leaked_bytes
+    if leaked != 0u64 {
+        fail("smoke leaked byte budget")
+    }
+    let bounded = t1.bounded_ok
+        && t2.bounded_ok
+        && t3.bounded_ok
+        && t4.bounded_ok
+        && w1.bounded_ok
+        && w2.bounded_ok
+        && c1.bounded_ok
+        && c2.bounded_ok
+        && c3.bounded_ok
+        && c4.bounded_ok
+        && m1.bounded_ok
+        && m2.bounded_ok
+        && m3.bounded_ok
+        && p1.bounded_ok
+        && p2.bounded_ok
+        && p3.bounded_ok
+    if !bounded {
+        fail("smoke boundedness check failed")
+    }
+    SmokeOut(
+        controls: 16u64,
+        ops,
+        checksum: digest,
+        setup_ns,
+        work_ns,
+        settle_ns,
+        total_ns: setup_ns + work_ns + settle_ns,
+        budget_leaked_bytes: leaked,
+        bounded_ok: bounded,
+    )
+}
+
+fn collect_argv(argv: Args) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut i = 0u64
+    while let Some(w) = args.get(argv, i) {
+        list.push(mut out, string.from(w))
+        i += 1u64
+    }
+    out
+}
+
+pub fn main(argv: Args, t: Tasks, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let cmd = match parse_command(collect_argv(argv)) {
+        Ok(take x) => take x,
+        Error(status) => return Error(Exit(status: status)),
+    }
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    match cmd {
+        Smoke => {
+            let r = run_smoke(t, c)
+            std.json.builder_field_str(mut j, "mode", "smoke")
+            std.json.builder_field_u64(mut j, "controls", r.controls)
+            std.json.builder_field_u64(mut j, "ops", r.ops)
+            std.json.builder_field_u64(mut j, "checksum", r.checksum)
+            std.json.builder_field_u64(mut j, "setup_ns", r.setup_ns)
+            std.json.builder_field_u64(mut j, "work_ns", r.work_ns)
+            std.json.builder_field_u64(mut j, "settle_ns", r.settle_ns)
+            std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+            std.json.builder_field_u64(mut j, "budget_leaked_bytes", r.budget_leaked_bytes)
+            std.json.builder_field_bool(mut j, "bounded_ok", r.bounded_ok)
+        },
+        TaskLifecycle(variant, count, rounds) => {
+            let r = run_task_lifecycle(t, c, clone(variant), count, rounds)
+            std.json.builder_field_str(mut j, "mode", "task-lifecycle")
+            std.json.builder_field_str(mut j, "variant", variant)
+            std.json.builder_field_u64(mut j, "count", count)
+            std.json.builder_field_u64(mut j, "rounds", rounds)
+            std.json.builder_field_u64(mut j, "ops", r.ops)
+            std.json.builder_field_u64(mut j, "spawned", r.spawned)
+            std.json.builder_field_u64(mut j, "joined", r.joined)
+            std.json.builder_field_u64(mut j, "park_wakes", r.park_wakes)
+            std.json.builder_field_u64(mut j, "live_peak", r.live_peak)
+            std.json.builder_field_u64(mut j, "checksum", r.checksum)
+            std.json.builder_field_u64(mut j, "setup_ns", r.setup_ns)
+            std.json.builder_field_u64(mut j, "work_ns", r.work_ns)
+            std.json.builder_field_u64(mut j, "settle_ns", r.settle_ns)
+            std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+            std.json.builder_field_u64(mut j, "budget_leaked_bytes", r.budget_leaked_bytes)
+            std.json.builder_field_bool(mut j, "bounded_ok", r.bounded_ok)
+        },
+        LiveWaves(live, total, rounds) => {
+            let r = run_live_waves(t, c, live, total, rounds)
+            std.json.builder_field_str(mut j, "mode", "live-waves")
+            std.json.builder_field_u64(mut j, "live", r.live)
+            std.json.builder_field_u64(mut j, "total", r.total)
+            std.json.builder_field_u64(mut j, "waves", r.waves)
+            std.json.builder_field_u64(mut j, "rounds", r.rounds)
+            std.json.builder_field_u64(mut j, "ops", r.ops)
+            std.json.builder_field_u64(mut j, "first_wave_ops", r.first_wave_ops)
+            std.json.builder_field_u64(mut j, "later_wave_ops", r.later_wave_ops)
+            std.json.builder_field_u64(mut j, "live_peak", r.live_peak)
+            std.json.builder_field_u64(mut j, "checksum", r.checksum)
+            std.json.builder_field_u64(mut j, "setup_ns", r.setup_ns)
+            std.json.builder_field_u64(mut j, "work_ns", r.work_ns)
+            std.json.builder_field_u64(mut j, "spawn_phase_ns", r.spawn_phase_ns)
+            std.json.builder_field_u64(mut j, "join_phase_ns", r.join_phase_ns)
+            std.json.builder_field_u64(mut j, "first_wave_ns", r.first_wave_ns)
+            std.json.builder_field_u64(mut j, "later_waves_ns", r.later_waves_ns)
+            std.json.builder_field_u64(mut j, "settle_ns", r.settle_ns)
+            std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+            std.json.builder_field_u64(mut j, "budget_leaked_bytes", r.budget_leaked_bytes)
+            std.json.builder_field_bool(mut j, "bounded_ok", r.bounded_ok)
+        },
+        ChannelHandoff(variant, producers, msgs, cap, rounds) => {
+            let r = run_channel_handoff(t, c, clone(variant), producers, msgs, cap, rounds)
+            std.json.builder_field_str(mut j, "mode", "channel-handoff")
+            std.json.builder_field_str(mut j, "variant", variant)
+            std.json.builder_field_u64(mut j, "producers", producers)
+            std.json.builder_field_u64(mut j, "msgs", msgs)
+            std.json.builder_field_u64(mut j, "cap", cap)
+            std.json.builder_field_u64(mut j, "rounds", rounds)
+            std.json.builder_field_u64(mut j, "ops", r.ops)
+            std.json.builder_field_u64(mut j, "delivered", r.delivered)
+            std.json.builder_field_u64(mut j, "cloned", r.cloned)
+            std.json.builder_field_u64(mut j, "cancelled", r.cancelled)
+            std.json.builder_field_u64(mut j, "dropped", r.dropped)
+            std.json.builder_field_u64(mut j, "live_peak", r.live_peak)
+            std.json.builder_field_u64(mut j, "checksum", r.checksum)
+            std.json.builder_field_u64(mut j, "setup_ns", r.setup_ns)
+            std.json.builder_field_u64(mut j, "work_ns", r.work_ns)
+            std.json.builder_field_u64(mut j, "settle_ns", r.settle_ns)
+            std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+            std.json.builder_field_u64(mut j, "budget_leaked_bytes", r.budget_leaked_bytes)
+            std.json.builder_field_bool(mut j, "bounded_ok", r.bounded_ok)
+        },
+        TimerLifecycle(variant, waiters, buckets, cancel_mod, rounds) => {
+            let r = run_timer_lifecycle(t, c, clone(variant), waiters, buckets, cancel_mod, rounds)
+            std.json.builder_field_str(mut j, "mode", "timer-lifecycle")
+            std.json.builder_field_str(mut j, "variant", variant)
+            std.json.builder_field_u64(mut j, "waiters", waiters)
+            std.json.builder_field_u64(mut j, "buckets", buckets)
+            std.json.builder_field_u64(mut j, "cancel_mod", cancel_mod)
+            std.json.builder_field_u64(mut j, "rounds", rounds)
+            std.json.builder_field_u64(mut j, "ops", r.ops)
+            std.json.builder_field_u64(mut j, "registered", r.registered)
+            std.json.builder_field_u64(mut j, "woken", r.woken)
+            std.json.builder_field_u64(mut j, "cancelled", r.cancelled)
+            std.json.builder_field_u64(mut j, "witnesses", r.witnesses)
+            std.json.builder_field_u64(mut j, "live_peak", r.live_peak)
+            std.json.builder_field_u64(mut j, "checksum", r.checksum)
+            std.json.builder_field_u64(mut j, "setup_ns", r.setup_ns)
+            std.json.builder_field_u64(mut j, "work_ns", r.work_ns)
+            std.json.builder_field_u64(mut j, "settle_ns", r.settle_ns)
+            std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+            std.json.builder_field_u64(mut j, "budget_leaked_bytes", r.budget_leaked_bytes)
+            std.json.builder_field_bool(mut j, "bounded_ok", r.bounded_ok)
+        },
+        PayloadHandoff(variant, payload_bytes, hops, rounds) => {
+            let r = run_payload_handoff(t, c, clone(variant), payload_bytes, hops, rounds)
+            std.json.builder_field_str(mut j, "mode", "payload-handoff")
+            std.json.builder_field_str(mut j, "variant", variant)
+            std.json.builder_field_u64(mut j, "payload_bytes", payload_bytes)
+            std.json.builder_field_u64(mut j, "hops", hops)
+            std.json.builder_field_u64(mut j, "rounds", rounds)
+            std.json.builder_field_u64(mut j, "ops", r.ops)
+            std.json.builder_field_u64(mut j, "transfers", r.transfers)
+            std.json.builder_field_u64(mut j, "bytes_moved", r.bytes_moved)
+            std.json.builder_field_u64(mut j, "live_peak", r.live_peak)
+            std.json.builder_field_u64(mut j, "checksum", r.checksum)
+            std.json.builder_field_u64(mut j, "setup_ns", r.setup_ns)
+            std.json.builder_field_u64(mut j, "work_ns", r.work_ns)
+            std.json.builder_field_u64(mut j, "settle_ns", r.settle_ns)
+            std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+            std.json.builder_field_u64(mut j, "budget_leaked_bytes", r.budget_leaked_bytes)
+            std.json.builder_field_bool(mut j, "bounded_ok", r.bounded_ok)
+        },
+    }
+    std.json.end_object(mut j)
+    stdout.write(out, "\(std.json.finish_builder(take j))\n") ?=> |_| Exit(status: WRITE)
+    Ok(())
+}

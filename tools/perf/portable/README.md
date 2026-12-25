@@ -164,6 +164,11 @@ In `runtime`, the engines of these rows are variants of one loop or fan-out, so 
 | `async-fork-join` | Binary fork-join task tree (`2^10 - 1` nodes per round) |
 | `async-mixed-ring-time` | Concurrent token rings over `conn` plus background CPU units on four CPUs |
 | `async-stress-heavy` | Combined 8-kernel async stress campaign on four CPUs (companion smoke row `async-stress-smoke`; see [`workloads/runtime/async_stress/README.md`](workloads/runtime/async_stress/README.md) for sources and replay) |
+| `async-prim-task` | Task lifetime controls: synchronous `create`, zero-spawn `park-wake`, pre-completed `join-ready`, and sequential `spawn-join` (companion smoke `async-prim-smoke`, refusal check `async-prim-refusal`; see [`workloads/runtime/async_primitives/README.md`](workloads/runtime/async_primitives/README.md)) |
+| `async-prim-waves` | Fixed total local tasks (`16,384`) varying live task high-water (`live-1` through `live-1024`), separating cold first wave from warm later waves and spawn vs join phases |
+| `async-prim-channel` | Bounded cap-4 channel handoff controls: `plain` `u64`, `token-clone` (`AccountedToken` per-message `Sender` clone/drop), isolated `clone-drop`, and `cancel-drain` |
+| `async-prim-timer` | Virtual-clock timer controls: `register` (spawn + arm), `wake-tied` (advance + wake already-armed), and `cancel-armed` (cancel already-armed timers) |
+| `async-prim-handoff` | Same-payload 64-byte handoff across `local-channel`, `unit-conn-copy`, and zero-copy `unit-conn-shared` (`async-prim-handoff-4k` repeats at 4,096 bytes) |
 
 A change that moves `steps-sum` and not `steps-codec` is in the code of the loop. These rows
 count `instructions:u` on one CPU, and the same names with `-time` measure wall time. The
