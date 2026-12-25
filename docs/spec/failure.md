@@ -115,7 +115,11 @@ operation; an operation not in the table follows FAIL-3.
 
 On every exit edge of a scope (block end, `break`, `continue`, `return`, `?`, failure and
 cancellation), the views of the exited scopes end first, and views of scopes not exited
-stay; then owning slots are cleaned, innermost scope first and each scope's slots in reverse
+stay. Before the first drop, request cancellation of all live unjoined `Task[R]` slots
+and all remaining members of live `TaskSet[R]` slots being cleaned on this edge
+([CONC-8](tasks.md#conc-8-abandoned-handles)). A moved slot or a value carried out
+by the edge receives no request. The waits are shielded and occur at each handle's
+turn in the cleanup order. Clean owning slots innermost scope first and each scope's slots in reverse
 declaration order (the slots a pattern binds are declared in pattern order). A live slot is
 cleaned, a maybe slot is cleaned when its flag is set, and a moved slot is not touched.
 Cleaning a value runs its finalizer if it has one, then cleans its record and tuple fields

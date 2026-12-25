@@ -229,6 +229,13 @@ fn needs_unwind(m: source.syntax.Module, c: check.Checked) -> bool {
     false
 }
 
+// Failures enter before cancellation. A drop in an unwind continues directly
+// at the next release, until a step bound decides whether the unwind goes on.
+type Cleanup {
+    enter: u32,
+    release: u32,
+}
+
 fn fail_block(mut l: Lower) -> ir.BlockId {
     if let Some(b) = l.fail {
         return b
@@ -237,9 +244,9 @@ fn fail_block(mut l: Lower) -> ir.BlockId {
     if l.unwind && depth > 0 {
         while list.len(l.cleanup) < depth {
             let id = block(mut l, 0)
-            ir.push(mut l.cleanup, id)
+            ir.push(mut l.cleanup, Cleanup(enter: id, release: check.NONE))
         }
-        return ir.BlockId(id: l.cleanup[depth - 1])
+        return ir.BlockId(id: l.cleanup[depth - 1].enter)
     }
     match l.propagate {
         Some(b) => b,
@@ -665,6 +672,108 @@ fn release_can_fail(m: source.syntax.Module, c: check.Checked, h: Held) -> bool 
     }
 }
 
+fn carried_owner(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    h: Held,
+    carry: Option[source.syntax.ExprId],
+) -> bool {
+    match carry {
+        Some(x) => temporary(h) && may_view(m, c, mut l, x, h),
+        None => false,
+    }
+}
+
+fn task_owner(c: check.Checked, h: Held) -> Option[bool] {
+    let t = held_type(c, h)?
+    match c.tys[int.widen(t)] {
+        types.TaskOf(_) => Some(false),
+        types.TaskSetOf(_) => Some(true),
+        _ => None,
+    }
+}
+
+fn cancel_held(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    h: Held,
+    set: bool,
+    carry: Option[source.syntax.ExprId],
+) {
+    if emptied(m, c, mut l, h) || carried_owner(m, c, mut l, h, carry) {
+        return
+    }
+    let done = block(mut l, 0)
+    let handle = match h {
+        Owner(local) => {
+            let ptr = binding(l, local).ptr
+            if ptr != check.NONE {
+                read_word(mut l, ir.ValueId(id: ptr), 0)
+            } else {
+                let slot = binding(l, local).slot
+                let at = slot_address(mut l, slot)
+                load(mut l, at)
+            }
+        }
+        Spill(slot: s, ..) => {
+            let at = slot_address(mut l, s)
+            load(mut l, at)
+        }
+        ErrorSlot(slot: s, ..) => {
+            let tag = slot_address(mut l, s)
+            let failed = load(mut l, tag)
+            let error = block(mut l, 0)
+            branch(mut l, failed, error, done)
+            l.cur = Some(error)
+            let at = slot_address(mut l, s - 1)
+            load(mut l, at)
+        }
+        FieldAt(ptr: p, offset: off, ..) => read_word(mut l, p, ir.narrow(off)),
+        Temp(values: v, ..) => v[0],
+        _ => return,
+    }
+    let live = block(mut l, 0)
+    branch(mut l, handle, live, done)
+    l.cur = Some(live)
+    if set {
+        let input = scratch_words(mut l, 1)
+        store_word(mut l, input, 0, handle)
+        let zero = constant(mut l, 0)
+        let site = task_site(mut l)
+        let _ = tls_io(mut l, "completion", 255, 3, zero, input, site)
+    } else {
+        let _ = runtime1(mut l, "task_cancel", handle, 0, false)
+    }
+    jump0(mut l, done)
+    l.cur = Some(done)
+}
+
+fn cancel_leaving(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    mark: u64,
+    carry: Option[source.syntax.ExprId],
+    unwind: bool,
+) {
+    let mut i = list.len(l.scope)
+    if !l.program.tasks || l.cur == None || i <= mark + 1 {
+        return
+    }
+    while i > mark {
+        i -= 1
+        if let StepScope(_) = l.scope[i] && unwind {
+            break
+        }
+        if let Some(set) = task_owner(c, l.scope[i]) {
+            let h = ir.dup(l.scope[i])
+            cancel_held(m, c, mut l, h, set, carry)
+        }
+    }
+}
+
 // FAIL-9 puts a pending designation before the remaining outer owners. The
 // temporaries that `carry` may view stay, pending too, and leave with it.
 fn drop_leaving(
@@ -676,6 +785,7 @@ fn drop_leaving(
     values: List[ir.ValueId],
     carry: Option[source.syntax.ExprId],
 ) {
+    cancel_leaving(m, c, mut l, mark, carry, false)
     let depth = l.depth
     let mut i = list.len(l.scope)
     let mut pending: List[Held] = ir.empty_list()
@@ -692,11 +802,7 @@ fn drop_leaving(
         if emptied(m, c, mut l, h) {
             continue
         }
-        let carried = match carry {
-            Some(x) => temporary(h) && may_view(m, c, mut l, x, h),
-            None => false,
-        }
-        if carried {
+        if carried_owner(m, c, mut l, h, carry) {
             if l.unwind {
                 ir.push(mut pending, take h)
             }
@@ -717,6 +823,13 @@ fn drop_leaving(
             let cleaning = l.cleaning
             l.cur = Some(discard)
             l.cleaning = true
+            if l.program.tasks {
+                for p in pending {
+                    if let Some(set) = task_owner(c, p) {
+                        cancel_held(m, c, mut l, p, set, None)
+                    }
+                }
+            }
             for p in pending {
                 release_cleaning(m, c, mut l, p, None)
             }
@@ -769,7 +882,49 @@ fn close_result(
     }
 }
 
+// Split the entry only where a cleanup has a task to cancel. A deeper
+// unwind has already cancelled this slice when it reaches the same drops.
+fn cleanup_release(c: check.Checked, mut l: Lower, depth: u64) -> u32 {
+    let top = depth - 1
+    if l.cleanup[top].release == check.NONE {
+        let mut id = l.cleanup[top].enter
+        if l.program.tasks && depth > 1 {
+            let mut i = depth
+            while i > 0 {
+                i -= 1
+                if let StepScope(_) = l.scope[i] {
+                    break
+                }
+                if task_owner(c, l.scope[i]) != None {
+                    id = block(mut l, 0)
+                    break
+                }
+            }
+        }
+        l.cleanup[top].release = id
+    }
+    l.cleanup[top].release
+}
+
 fn pop_hold(m: source.syntax.Module, c: check.Checked, mut l: Lower) -> Held {
+    let n = list.len(l.scope)
+    if n > 0 && list.len(l.cleanup) == n {
+        let entry = l.cleanup[n - 1].enter
+        let release = cleanup_release(c, mut l, n)
+        if entry != release {
+            let saved = l.cur
+            let outer = l.fail
+            let cleaning = l.cleaning
+            l.cur = Some(entry)
+            l.cleaning = true
+            l.fail = Some(ir.BlockId(id: release))
+            cancel_leaving(m, c, mut l, 0, None, true)
+            jump0(mut l, release)
+            l.fail = outer
+            l.cleaning = cleaning
+            l.cur = saved
+        }
+    }
     let Some(take h) = list.pop(mut l.scope) else {
         fail("missing owner")
     }
@@ -777,11 +932,11 @@ fn pop_hold(m: source.syntax.Module, c: check.Checked, mut l: Lower) -> Held {
         propagate_past(m, c, mut l, h)
     }
     if list.len(l.cleanup) > list.len(l.scope) {
-        let Some(id) = list.pop(mut l.cleanup) else {
+        let Some(cleanup) = list.pop(mut l.cleanup) else {
             fail("missing cleanup")
         }
         let saved = l.cur
-        l.cur = Some(id)
+        l.cur = Some(cleanup.release)
         let next = fail_block(mut l)
         let previous = l.cleaning
         l.cleaning = true
@@ -792,10 +947,19 @@ fn pop_hold(m: source.syntax.Module, c: check.Checked, mut l: Lower) -> Held {
             l.cur = Some(caught)
             jump1(mut l, catch, got[1])
         } else {
+            let outer = l.fail
+            let depth = least(l.depth, list.len(l.scope))
+            let rest = if outer == None && l.unwind && depth > 0 {
+                cleanup_release(c, mut l, depth)
+            } else {
+                next.id
+            }
+            l.fail = Some(ir.BlockId(id: rest))
             release_cleaning(m, c, mut l, h, None)
+            l.fail = outer
+            jump0(mut l, rest)
         }
         l.cleaning = previous
-        jump0(mut l, next.id)
         l.cur = saved
     }
     if let Owner(local) = h {
@@ -887,9 +1051,15 @@ fn drop_value(
     }
     if l.program.tasks {
         if let types.TaskSetOf(_) = c.tys[int.widen(t)] {
+            let live = block(mut l, 0)
+            let done = block(mut l, 0)
+            branch(mut l, v[0], live, done)
+            l.cur = Some(live)
             let site = task_site(mut l)
             let zero = constant(mut l, 0)
             let _ = tls_io(mut l, "completion", 255, 7, zero, v[0], site)
+            jump0(mut l, done)
+            l.cur = Some(done)
             return
         }
         if let types.TaskOf(_) = c.tys[int.widen(t)] {

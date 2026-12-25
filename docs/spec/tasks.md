@@ -320,6 +320,12 @@ fn spin(n: u64) -> u64 { let mut i: u64 = 0; while i < n { task.check_cancel(); 
 
 ### CONC-8: Abandoned handles
 
+Before cleaning the owners of an exiting block, request cancellation of every live
+unjoined `Task[R]` held directly in its slots and every remaining member of its live
+`TaskSet[R]` slots. Issue all these requests before waiting for any child, including
+on early return and unwind. Then clean the slots in reverse declaration order
+([FAIL-8](failure.md#fail-8-exit-edge-cleanup)). The children may finish in any order.
+
 Cleaning an unjoined `Task[R]` cancels the child, waits for it to end with cancellation
 shielded, then drops its result or its cause chain. The wait, the custody transfer of the
 result and its refund are recorded events (CONC-10). Cancellation therefore reaches every

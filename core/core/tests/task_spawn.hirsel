@@ -861,6 +861,147 @@ fn full_set_unwind(tasks: Tasks) waits {
     }
 }
 
+resource type SlowCleanup: send {
+    clock: Clock,
+    log: Sender[u64],
+    id: u64,
+} drop(item) {
+    host.sleep_until(item.clock, host.mono_ns(item.clock) + 100000000)
+    result.unwrap(channel.try_send(item.log, item.id))
+}
+
+fn await_cancel(clock: Clock, take ready: Sender[()], take log: Sender[u64], id: u64) waits {
+    let guard = result.unwrap(SlowCleanup(clock, take log, id))
+    result.unwrap(channel.try_send(ready, ()))
+    host.sleep_until(clock, host.mono_ns(clock) + 5000000000)
+    fail("child was never cancelled")
+}
+
+type ExitPath: plain = EndBlock | EarlyReturn | Propagate | BreakLoop | Unwind | MixedSets
+
+fn abandon_four(
+    tasks: Tasks,
+    clock: Clock,
+    take log: Sender[u64],
+    path: ExitPath,
+) -> Option[u64] waits {
+    let (to, ready): (Sender[()], Receiver[()]) = channel.new(4)
+    loop {
+        {
+            let mut first = result.unwrap(task.set::[()](1))
+            let mut second = result.unwrap(task.set::[()](1))
+            let a = task.spawn(
+                tasks,
+                bytes 65536,
+                clock,
+                channel.sender(to),
+                channel.sender(log),
+                1u64,
+                await_cancel,
+            )
+            let b = task.spawn(
+                tasks,
+                bytes 65536,
+                clock,
+                channel.sender(to),
+                channel.sender(log),
+                2u64,
+                await_cancel,
+            )
+            let c = task.spawn(
+                tasks,
+                bytes 65536,
+                clock,
+                channel.sender(to),
+                channel.sender(log),
+                4u64,
+                await_cancel,
+            )
+            let d = task.spawn(
+                tasks,
+                bytes 65536,
+                clock,
+                channel.sender(to),
+                channel.sender(log),
+                8u64,
+                await_cancel,
+            )
+            for _ in 0u64 .. 4 {
+                result.unwrap(channel.receive(ready))
+            }
+            result.unwrap(channel.try_send(log, host.mono_ns(clock)))
+            match path {
+                EarlyReturn => return Some(1),
+                Propagate => {
+                    let none: Option[u64] = None
+                    let _ = none?
+                }
+                BreakLoop => break,
+                Unwind => fail("owner"),
+                MixedSets => {
+                    let _ = result.unwrap(task.add(mut first, take a))
+                    let _ = result.unwrap(task.add(mut second, take b))
+                }
+                EndBlock => (),
+            }
+        }
+        break
+    }
+    Some(0)
+}
+
+@test
+fn block_exit_cancels_before_waiting(tasks: Tasks, clock: Clock) waits {
+    for path in [EndBlock, EarlyReturn, Propagate, BreakLoop, Unwind, MixedSets] {
+        let (log, rx): (Sender[u64], Receiver[u64]) = channel.new(5)
+        let p = task.spawn(tasks, bytes 1048576, tasks, clock, take log, path, abandon_four)
+        let outcome = task.join(take p)
+        let elapsed = host.mono_ns(clock) - result.unwrap(channel.try_receive(rx))
+        match (path, take outcome) {
+            (Unwind, Error(Failed(cs))) => {
+                let mut count = 0u64
+                for cause in cs {
+                    let Fail(message) = cause.kind else {
+                        fail("wrong cause")
+                    }
+                    assert(message == "owner")
+                    count += 1
+                }
+                assert(count == 1)
+            }
+            (EarlyReturn, Ok(Some(1))) | (Propagate, Ok(None)) => (),
+            (EndBlock, Ok(Some(0))) | (BreakLoop, Ok(Some(0))) | (MixedSets, Ok(Some(0))) => (),
+            _ => fail("unexpected exit"),
+        }
+        let mut seen = 0u64
+        for _ in 0u64 .. 4 {
+            seen = seen | result.unwrap(channel.try_receive(rx))
+        }
+        let Error(Closed) = channel.try_receive(rx) else {
+            fail("child leaked or cleaned twice")
+        }
+        assert(seen == 15)
+        assert(elapsed >= 100000000 && elapsed < 240000000, "cleanup took \(elapsed) ns")
+    }
+}
+
+fn return_one(tasks: Tasks, take gate: Receiver[u64]) -> Task[u64] waits {
+    let kept = task.spawn(tasks, bytes 4096, take gate, echo)
+    let joined = task.spawn(tasks, bytes 4096, 2u64, add_seven)
+    let a = task.spawn(tasks, bytes 4096, 3u64, add_seven)
+    let b = task.spawn(tasks, bytes 4096, 4u64, add_seven)
+    assert(result.unwrap(task.join(take joined)) == 9)
+    take kept
+}
+
+@test
+fn block_exit_preserves_the_returned_handle(tasks: Tasks) waits {
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let kept = return_one(tasks, take rx)
+    result.unwrap(channel.try_send(tx, 42))
+    assert(result.unwrap(task.join(take kept)) == 42)
+}
+
 fn unit_tick(mono: Clock, take gate: Client[()]) -> u64 waits {
     result.unwrap(conn.send(gate, ()))
     host.sleep_until(mono, 5)
@@ -935,6 +1076,31 @@ resource type FailedDrop: send {
 
 fn make_drop(take n: u64) -> FailedDrop {
     result.unwrap(FailedDrop(id: n))
+}
+
+fn abandon_locals(take tasks: Tasks) waits {
+    let (_, h) = provide.clock(0, 0)
+    let mut hand = take h
+    let a = task.spawn(tasks, bytes 1024, 1u64, make_drop)
+    let b = task.spawn(tasks, bytes 1024, 2u64, make_drop)
+    assert(clock.idle(mut hand) == None)
+    fail("owner")
+}
+
+@test
+fn block_exit_keeps_reverse_result_failures(tasks: Tasks) waits {
+    let h = task.spawn(tasks, bytes 65536, tasks, abandon_locals)
+    let Error(Failed(chain)) = task.join(take h) else {
+        fail("missing chain")
+    }
+    let mut messages: List[String] = []
+    for cause in chain {
+        let Fail(message) = cause.kind else {
+            fail("wrong cause")
+        }
+        list.push(mut messages, clone(message))
+    }
+    assert(messages == ["owner", "second", "first"])
 }
 
 fn abandon_results(take tasks: Tasks) waits {
