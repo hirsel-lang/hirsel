@@ -43,6 +43,29 @@ fn pack_lanes(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -> 
     out
 }
 
+fn extract_lane(
+    mut l: Lower,
+    shape: types.VectorLayout,
+    packet: List[ir.ValueId],
+    i: u64,
+) -> ir.ValueId {
+    if shape.alignment == 8 {
+        return packet[i]
+    }
+    let per = 8 / shape.alignment
+    let scalar = if shape.lane == types.F32 {
+        types.U32
+    } else {
+        shape.lane
+    }
+    let mut part = packet[i / per]
+    if i % per != 0 {
+        let shift = constant(mut l, (i % per) * 8 * shape.alignment)
+        part = binary_op(mut l, ir.Shr, types.U64, part, shift)
+    }
+    truncate(mut l, part, scalar)
+}
+
 fn unpack_lanes(
     mut l: Lower,
     shape: types.VectorLayout,
@@ -594,10 +617,20 @@ fn packet_call(
         None => types.U8,
     }
     let whole = vector_covers(op, input_lane)
-        || op == "bitmask" && size != 2
-        || op == "dot" && size >= 4
+        || op == "bitmask"
+        || op == "sum"
+        || op == "reduce_min"
+        || op == "reduce_max"
+        || op == "dot"
         || op == "from_bits"
-    let packed = whole || op == "swizzle"
+        || op == "pack_saturating"
+        || op == "widen"
+        || op == "widen_low"
+        || op == "widen_high"
+        || op == "narrow"
+        || op == "narrow_pair"
+        || op == "from_int" && types.simd_parts(c.tys, input) != None && input_lane == types.I32
+    let packed = whole || op == "swizzle" || op == "extract"
     let mut operands: List[List[ir.ValueId]] = ir.empty_list()
     for i in first .. check.high(args) {
         let x = m.args[i].value
@@ -629,7 +662,12 @@ fn packet_call(
     }
     let xs = view operands[0]
     if op == "extract" {
-        return single_result(xs[c.bits[int.widen(m.args[first + 1].value.index)]])
+        let Some((lane, count)) = types.simd_parts(c.tys, input) else {
+            return refuse(m, e, "expected a vector")
+        }
+        let shape = types.vector_layout(lane, count)
+        let idx = c.bits[int.widen(m.args[first + 1].value.index)]
+        return single_result(extract_lane(mut l, shape, xs, idx))
     }
     if op == "any" {
         let mut half = slice(xs, 0, 2)
@@ -648,33 +686,47 @@ fn packet_call(
         if op == "bitmask" {
             return single_result(vector_bitmask(mut l, shape, xs))
         }
+        if op == "sum" || op == "reduce_min" || op == "reduce_max" {
+            return single_result(vector_reduce(mut l, op, shape, xs))
+        }
         if op == "dot" {
             let products = vector2(mut l, lane_op("mul", shape, true), xs, operands[1])
-            let items = unpack_lanes(mut l, shape, products)
-            return single_result(reduce_packet(mut l, op, result, [take items]))
+            return single_result(vector_reduce(mut l, "sum", shape, products))
+        }
+        if op == "pack_saturating" {
+            let Some((out_lane, _)) = types.simd_parts(c.tys, result) else {
+                return refuse(m, e, "expected a packet result")
+            }
+            let name = if out_lane == types.I8 {
+                "packss_i16"
+            } else if out_lane == types.U8 {
+                "packus_i16"
+            } else if out_lane == types.I16 {
+                "packss_i32"
+            } else {
+                "packus_i32"
+            }
+            return Ok(Some(vector_pack_pair(mut l, name, xs, operands[1])))
+        }
+        if op == "widen" || op == "widen_low" || op == "widen_high" {
+            return Ok(Some(vector_widen_f32(mut l, op, xs)))
+        }
+        if op == "narrow" {
+            return Ok(Some(vector_call(mut l, "narrow_f64", [xs[0], xs[1], xs[2], xs[3]], 2)))
+        }
+        if op == "narrow_pair" {
+            return Ok(Some(vector_pack_pair(mut l, "narrow_f64", xs, operands[1])))
+        }
+        if op == "from_int" {
+            let Some((out_lane, _)) = types.simd_parts(c.tys, result) else {
+                return refuse(m, e, "expected a packet result")
+            }
+            return Ok(Some(vector_from_i32(mut l, out_lane, xs)))
         }
         return Ok(Some(vector_operation(mut l, op, lane, shape, operands)))
     }
     if op == "swizzle" {
         return Ok(Some(byte_lookup(mut l, operands)))
-    }
-    if op == "bitmask" {
-        let Some((lane, _)) = types.simd_parts(c.tys, input) else {
-            return refuse(m, e, "expected integer lanes")
-        }
-        let zero = constant(mut l, 0)
-        let mut word = zero
-        for i in 0u64 .. list.len(xs) {
-            let top = constant(mut l, 1u64 << (types.width(lane) - 1))
-            let sign = wrap(mut l, ir.BitAnd, xs[i], top)
-            let bit = constant(mut l, 1u64 << i)
-            let part = select(mut l, sign, bit, zero)
-            word = wrap(mut l, ir.BitOr, word, part)
-        }
-        return single_result(word)
-    }
-    if op == "sum" || op == "reduce_min" || op == "reduce_max" || op == "dot" {
-        return single_result(reduce_packet(mut l, op, result, operands))
     }
     if op == "to_int" {
         let Some((ok, _)) = types.result_parts(c.tys, result) else {
@@ -714,17 +766,6 @@ fn packet_call(
         }
         for item in xs {
             ir.push(mut out, float_from_int(mut l, from, lane, item))
-        }
-    } else if op == "pack_saturating" || op == "narrow_pair" {
-        for input_lanes in operands {
-            for x in input_lanes {
-                let item = if op == "narrow_pair" {
-                    scalar_float(mut l, types.F64, "narrow", [x])
-                } else {
-                    clamp_integer_lane(mut l, lane, x)
-                }
-                ir.push(mut out, item)
-            }
         }
     } else if op == "shuffle" {
         let Elements(items: indices, ..) = source.syntax.expr(m, m.args[first + 2].value) else {
@@ -883,46 +924,6 @@ fn packet_lane(
         return Some(select(mut l, test, mask, zero))
     }
     None
-}
-
-fn clamp_integer_lane(mut l: Lower, lane: u32, x: ir.ValueId) -> ir.ValueId {
-    let (lo, hi) = if types.is_signed(lane) {
-        (signed_min(lane), unsigned_max(lane) >> 1)
-    } else {
-        (0u64, unsigned_max(lane))
-    }
-    let low = constant(mut l, lo)
-    let high = constant(mut l, hi)
-    let below = compare(mut l, ir.Lt, types.I64, x, low)
-    let above = compare(mut l, ir.Gt, types.I64, x, high)
-    let bottom = select(mut l, below, low, x)
-    select(mut l, above, high, bottom)
-}
-
-fn reduce_packet(mut l: Lower, op: String, lane: u32, args: List[List[ir.ValueId]]) -> ir.ValueId {
-    let mut items = ir.dup(args[0])
-    let mut n = list.len(items)
-    while n > 1 {
-        n /= 2
-        for i in 0u64 .. n {
-            let pair: List[ir.ValueId] = [items[i * 2], items[i * 2 + 1]]
-            items[i] = if op == "reduce_min" || op == "reduce_max" {
-                ieee_value(
-                    mut l,
-                    if op == "reduce_min" {
-                        18
-                    } else {
-                        19
-                    },
-                    lane,
-                    pair,
-                )
-            } else {
-                scalar_float(mut l, lane, "add", take pair)
-            }
-        }
-    }
-    items[0]
 }
 
 fn packet_to_int(mut l: Lower, from: u32, to: u32, xs: List[ir.ValueId]) -> List[ir.ValueId] {

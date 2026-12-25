@@ -561,3 +561,481 @@ fn move_bytes_moves_every_length_with_and_without_wide_registers() -> Result[(),
     assert(wide)
     Ok(())
 }
+
+type SameCpu {
+    regs: List[u64],
+    vectors: List[u8],
+    mem: Bytes,
+    a_off: u64,
+    b_off: u64,
+    n: u64,
+    probe: u64,
+    dirty: bool,
+    wide: bool,
+    zero: bool,
+    below: bool
+}
+
+fn same_read(c: SameCpu, addr: u64, width: u64) -> u64 {
+    if addr == 0x3FFC0C {
+        assert(width == 4 && c.probe != 0)
+        return c.probe
+    }
+    if addr == MOVE_BASE {
+        return MOVE_BASE + 0x1000 + c.a_off
+    }
+    if addr == MOVE_BASE + 8 {
+        return c.n
+    }
+    if addr == MOVE_BASE + 16 {
+        return MOVE_BASE + 0x1000 + c.b_off
+    }
+    if addr == MOVE_BASE + 24 {
+        return c.n
+    }
+    let mut v = 0u64
+    for k in 0u64 .. width {
+        let at = addr - (MOVE_BASE + 0x1000) + k
+        let in_a = at >= c.a_off && at < c.a_off + c.n
+        let in_b = at >= c.b_off && at < c.b_off + c.n
+        assert(in_a || in_b)
+        v = v | (int.widen(c.mem[at]) << (8 * k))
+    }
+    v
+}
+
+fn same_exec(code: Bytes, mut c: SameCpu) {
+    let mut pc = 0u64
+    for _ in 0u64 .. 100000 {
+        if code[pc] == 0xC5 {
+            let b1 = code[pc + 1]
+            let op = code[pc + 2]
+            if b1 == 0xF8 && op == 0x77 {
+                c.dirty = false
+                pc += 3
+                continue
+            }
+            assert(c.probe == 3)
+            c.dirty = true
+            c.wide = true
+            let vvvv: u64 = int.widen((~(b1 >> 3)) & 15)
+            let m = code[pc + 3]
+            if op == 0x6F {
+                let (reg, addr, len) = copy_operand(code, pc + 3, 0, c.regs)
+                for k in 0u64 .. 32 {
+                    c.vectors[32 * reg + k] = int.truncate(same_read(c, addr + k, 1))
+                }
+                pc += 3 + len
+            } else if op == 0x74 {
+                let (reg, addr, len) = copy_operand(code, pc + 3, 0, c.regs)
+                for k in 0u64 .. 32 {
+                    let rhs: u8 = int.truncate(same_read(c, addr + k, 1))
+                    c.vectors[32 * reg + k] = if c.vectors[32 * vvvv + k] == rhs {
+                        0xFF
+                    } else {
+                        0
+                    }
+                }
+                pc += 3 + len
+            } else if op == 0xDB {
+                assert(m >> 6 == 3)
+                let dst: u64 = int.widen((m >> 3) & 7)
+                let rm: u64 = int.widen(m & 7)
+                for k in 0u64 .. 32 {
+                    c.vectors[32 * dst + k] = c.vectors[32 * vvvv + k] & c.vectors[32 * rm + k]
+                }
+                pc += 4
+            } else if op == 0xD7 {
+                assert(m >> 6 == 3)
+                let dst: u64 = int.widen((m >> 3) & 7)
+                let rm: u64 = int.widen(m & 7)
+                let mut bits = 0u64
+                for k in 0u64 .. 32 {
+                    if (c.vectors[32 * rm + k] & 0x80) != 0 {
+                        bits = bits | (1u64 << k)
+                    }
+                }
+                c.regs[dst] = bits
+                pc += 4
+            } else {
+                fail("unexpected VEX op \(op)")
+            }
+            continue
+        }
+        if code[pc] == 0xF3 {
+            assert(!c.dirty)
+            let mut p = pc + 1
+            let mut rex = 0u8
+            if code[p] >> 4 == 4 {
+                rex = code[p]
+                p += 1
+            }
+            assert(code[p] == 0x0F && code[p + 1] == 0x6F)
+            let (reg, addr, len) = copy_operand(code, p + 2, rex, c.regs)
+            for k in 0u64 .. 16 {
+                c.vectors[32 * reg + k] = int.truncate(same_read(c, addr + k, 1))
+            }
+            pc = p + 2 + len
+            continue
+        }
+        if code[pc] == 0x66 {
+            assert(!c.dirty && code[pc + 1] == 0x0F)
+            let op = code[pc + 2]
+            let m = code[pc + 3]
+            assert(m >> 6 == 3)
+            let dst: u64 = int.widen((m >> 3) & 7)
+            let rm: u64 = int.widen(m & 7)
+            if op == 0x74 {
+                for k in 0u64 .. 16 {
+                    c.vectors[32 * dst + k] = if c.vectors[32 * dst + k] == c.vectors[32 * rm + k] {
+                        0xFF
+                    } else {
+                        0
+                    }
+                }
+            } else if op == 0xDB {
+                for k in 0u64 .. 16 {
+                    c.vectors[32 * dst + k] = c.vectors[32 * dst + k] & c.vectors[32 * rm + k]
+                }
+            } else if op == 0xD7 {
+                let mut bits = 0u64
+                for k in 0u64 .. 16 {
+                    if (c.vectors[32 * rm + k] & 0x80) != 0 {
+                        bits = bits | (1u64 << k)
+                    }
+                }
+                c.regs[dst] = bits
+            } else {
+                fail("unexpected SSE op \(op)")
+            }
+            pc += 4
+            continue
+        }
+        let mut rex = 0u8
+        if code[pc] >> 4 == 4 {
+            rex = code[pc]
+            pc += 1
+        }
+        let (width, mask) = if rex & 8 != 0 {
+            (8u64, 0xFFFFFFFFFFFFFFFFu64)
+        } else {
+            (4, 0xFFFFFFFF)
+        }
+        let op = code[pc]
+        pc += 1
+        let long = op == 0x0F && code[pc] >> 4 == 8
+        if op == 0xC3 {
+            return
+        } else if op == 0xE9 || op == 0xEB || long || op >> 4 == 7 {
+            let which = if long {
+                pc += 1
+                code[pc - 1] & 15
+            } else {
+                op & 15
+            }
+            let taken = op == 0xE9
+                || op == 0xEB
+                || (
+                    match which {
+                        2 => c.below,
+                        3 => !c.below,
+                        4 => c.zero,
+                        5 => !c.zero,
+                        6 => c.below || c.zero,
+                        7 => !c.below && !c.zero,
+                        _ => fail("unexpected branch \(which)")
+                    }
+                )
+            let (d, len) = if op == 0xE9 || long {
+                (int.widen::[i32, i64](list.word_le(code, pc)), 4u64)
+            } else {
+                (int.widen::[i8, i64](int.truncate(code[pc])), 1)
+            }
+            pc += len
+            if taken {
+                pc = int.narrow(int.narrow::[u64, i64](pc) + d)
+            }
+        } else if op >> 3 == 0xB8 >> 3 {
+            assert(width == 4)
+            c.regs[int.widen(op & 7 | (rex & 1) << 3)] = int.widen(list.word_le::[u32](code, pc))
+            pc += 4
+        } else if op == 0xF7 {
+            let m = code[pc]
+            assert(m >> 6 == 3 && ((m >> 3) & 7) == 4)
+            pc += 1
+            let rm: u64 = int.widen(m & 7 | (rex & 1) << 3)
+            let prod = int.wrapping_mul(c.regs[0], c.regs[rm])
+            c.regs[0] = prod
+            c.regs[2] = 0
+        } else if op == 0x0F || op == 0x8D || (op == 0x8B || op == 0x39) && code[pc] >> 6 != 3 {
+            if op == 0x0F {
+                assert(code[pc] == 0xB6)
+                pc += 1
+            }
+            let (reg, addr, len) = copy_operand(code, pc, rex, c.regs)
+            pc += len
+            if op == 0x39 {
+                let a = same_read(c, addr, width) & mask
+                let b = c.regs[reg] & mask
+                let v = int.wrapping_sub(a, b) & mask
+                c.zero = v == 0
+                c.below = a < b
+            } else {
+                c.regs[reg] = if op == 0x8D {
+                    addr & mask
+                } else if op == 0x8B {
+                    same_read(c, addr, width)
+                } else {
+                    same_read(c, addr, 1)
+                }
+            }
+        } else {
+            let m = code[pc]
+            assert(m >> 6 == 3)
+            pc += 1
+            let r: u64 = int.widen(m & 7 | (rex & 1) << 3)
+            let s: u64 = int.widen((m >> 3) & 7 | ((rex >> 2) & 1) << 3)
+            let a = c.regs[r] & mask
+            let mut b = c.regs[s] & mask
+            let mut what = op
+            if op == 0x83 || op == 0x81 {
+                what = 8 * (m >> 3 & 7) + 1
+                if op == 0x83 {
+                    b = int.truncate(int.widen::[i8, i64](int.truncate(code[pc]))) & mask
+                    pc += 1
+                } else {
+                    b = int.widen(list.word_le::[u32](code, pc)) & mask
+                    pc += 4
+                }
+            }
+            let (v, keep) = match what {
+                0x01 => (int.wrapping_add(a, b) & mask, true),
+                0x29 => (int.wrapping_sub(a, b) & mask, true),
+                0x39 => (int.wrapping_sub(a, b) & mask, false),
+                0x31 => (a ^ b, true),
+                0x85 => (a & b, false),
+                0x89 => (b, true),
+                _ => fail("unexpected instruction \(op) at \(pc)")
+            }
+            if keep {
+                c.regs[r] = v
+            }
+            if what != 0x89 {
+                c.zero = v == 0
+                c.below = (what == 0x29 || what == 0x39) && a < b
+            }
+        }
+    }
+    fail("same_bytes did not terminate")
+}
+
+@test
+fn same_bytes_and_utf8_valid_avx2_and_sse2_decode_and_match_scalar() -> Result[(), ()] {
+    for closed in [false, true] {
+        let same_m = result.unwrap(native.same_bytes_member(closed))
+        let utf8_m = result.unwrap(native.utf8_valid_member(closed))
+        assert(x86_needs(same_m) == 0 && x86_needs(utf8_m) == 0)
+        for mem in [same_m, utf8_m] {
+            let Ok(insns) = direct_check.decode(mem.bytes) else {
+                fail("undecodable runtime member")
+            }
+            let mut has_vex = false
+            let mut has_vzeroupper = false
+            for insn in insns {
+                if mem.bytes[insn.at] == 0xC5 {
+                    has_vex = true
+                    if mem.bytes[insn.at + 1] == 0xF8 && mem.bytes[insn.at + 2] == 0x77 {
+                        has_vzeroupper = true
+                    }
+                }
+            }
+            assert(has_vex == !closed && has_vzeroupper == !closed)
+        }
+    }
+    let mut wide = false
+    let mut lens: List[u64] = [255, 256, 257, 320, 511, 513]
+    for n in 0u64 .. 161 {
+        list.push(mut lens, n)
+    }
+    for (closed, probe) in [(true, 0u64), (false, 1u64), (false, 3u64)] {
+        let m = result.unwrap(native.same_bytes_member(closed))
+        for n in lens {
+            let mut base: Bytes = list.new()
+            let mut x = 17u32
+            for _ in 0u64 .. n {
+                x = int.wrapping_add(int.wrapping_mul(x, 1103515245), 12345)
+                list.push(mut base, int.truncate(x >> 16))
+            }
+            let spots: List[u64] = if n == 0 {
+                [0u64]
+            } else {
+                [0u64, n / 2, n - 1, n]
+            }
+            for diff_at in spots {
+                let mut mem: Bytes = list.new()
+                list.push(mut mem, 0xA5)
+                list.push(mut mem, 0x5A)
+                list.push(mut mem, 0x3C)
+                let a_off = list.len(mem)
+                for b in view base {
+                    list.push(mut mem, b)
+                }
+                list.push(mut mem, 0xEE)
+                list.push(mut mem, 0xDD)
+                let b_off = list.len(mem)
+                for b in view base {
+                    list.push(mut mem, b)
+                }
+                list.push(mut mem, 0xCC)
+                if diff_at < n {
+                    mem[b_off + diff_at] = mem[b_off + diff_at] ^ 1
+                }
+                let mut regs: List[u64] = list.new()
+                for r in 0u64 .. 16 {
+                    list.push(mut regs, copy_reg_start(r))
+                }
+                let kept = clone(regs)
+                regs[int.widen(machine.RDI)] = MOVE_BASE
+                regs[int.widen(machine.RSI)] = MOVE_BASE + 16
+                regs[int.widen(machine.RDX)] = 1
+                let mut c = SameCpu(
+                    regs: take regs,
+                    vectors: [0u8; 192],
+                    mem: take mem,
+                    a_off: a_off,
+                    b_off: b_off,
+                    n: n,
+                    probe: probe,
+                    dirty: false,
+                    wide: false,
+                    zero: false,
+                    below: false,
+                )
+                same_exec(m.bytes, mut c)
+                let want = if diff_at < n {
+                    0u64
+                } else {
+                    1
+                }
+                assert(!c.dirty && c.regs[0] == want && c.regs[2] == 0)
+                for r in [3u64, 4u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
+                    assert(c.regs[r] == kept[r])
+                }
+                wide = wide || c.wide
+            }
+        }
+    }
+    assert(wide)
+    Ok(())
+}
+
+@test
+fn x86_v3_emits_vex_packed_instructions_and_full_v3_gate() -> Result[(), ()] {
+    let src =
+        #|fn v3_kernels(
+        #|    a: Simd[u32, 4],
+        #|    b: Simd[u32, 4],
+        #|    c: Simd[i64, 2],
+        #|    d: Simd[i64, 2],
+        #|    p: Simd[i32, 4],
+        #|    q: Simd[i32, 4],
+        #|    tbl: Simd[u8, 16],
+        #|    idx: Simd[u8, 16],
+        #|    x: Simd[f32, 4],
+        #|    y: Simd[f32, 4],
+        #|    s: u8,
+        #|) -> u64 {
+        #|    let m32 = simd.wrapping_mul(a, b)
+        #|    let gt64 = simd.lt(d, c)
+        #|    let pack16: Simd[u16, 8] = simd.pack_saturating(p, q)
+        #|    let sw = simd.swizzle(tbl, idx)
+        #|    let sp: Simd[u8, 16] = simd.splat(s)
+        #|    let lo = simd.min(x, y)
+        #|    let hi = simd.max(x, y)
+        #|    let w = simd.widen_low(lo)
+        #|    let n = simd.narrow_pair(w, simd.widen_high(hi))
+        #|    simd.bitmask(m32)
+        #|        ^ simd.bitmask(gt64)
+        #|        ^ simd.bitmask(pack16)
+        #|        ^ simd.bitmask(simd.wrapping_mul(sw, sp))
+        #|        ^ simd.bitmask(simd.eq(n, lo))
+        #|}
+        #|fn main() -> i64 {
+        #|    let r = v3_kernels(
+        #|        simd.splat(3u32),
+        #|        simd.splat(7u32),
+        #|        simd.splat(5i64),
+        #|        simd.splat(2i64),
+        #|        simd.splat(100i32),
+        #|        simd.splat(70000i32),
+        #|        simd.splat(9u8),
+        #|        simd.splat(1u8),
+        #|        simd.splat(1.5f32),
+        #|        simd.splat(2.5f32),
+        #|        5u8,
+        #|    )
+        #|    int.truncate(r)
+        #|}
+        #|
+    let (m, c) = st_check_source(src)?
+    let mut sx = native.session()
+    sx.x86_v3 = true
+    if let Error(
+        why,
+    ) = native.standalone_target(mut sx, m, c, ir.empty_list(), member.X86_64Linux) {
+        fail(why)
+    }
+    let Some(xlink) = native.checked_link(sx) else {
+        fail("missing x86-64-v3 link")
+    }
+    // Startup gate must verify CPUID leaves (including XGETBV).
+    let start = view xlink.members[0].bytes
+    let Ok(start_insns) = direct_check.decode(start) else {
+        fail("undecodable x86-64-v3 start")
+    }
+    let mut cpuid_count = 0u64
+    let mut xgetbv_count = 0u64
+    for insn in start_insns {
+        if insn.opcode == 0x0FA2 {
+            cpuid_count += 1
+        }
+        if insn.opcode == 0x0F01 {
+            xgetbv_count += 1
+        }
+    }
+    assert(cpuid_count >= 4 && xgetbv_count >= 1)
+    let mut saw_vpmulld = false
+    let mut saw_vpcmpgtq = false
+    let mut saw_vpackusdw = false
+    let mut saw_vpshufb = false
+    let mut saw_vbroadcast = false
+    for mem in xlink.members {
+        for sec in mem.sections {
+            if sec.role != member.Code {
+                continue
+            }
+            let code = clone(list.slice(mem.bytes, sec.start, sec.start + sec.len))
+            let Ok(insns) = direct_check.decode(code) else {
+                fail("undecodable x86-64-v3 member")
+            }
+            for insn in insns {
+                if code[insn.at] == 0xC4 && (code[insn.at + 1] & 0x1F) == 2 {
+                    let vop = code[insn.at + 3]
+                    if vop == 0x40 {
+                        saw_vpmulld = true
+                    } else if vop == 0x37 {
+                        saw_vpcmpgtq = true
+                    } else if vop == 0x2B {
+                        saw_vpackusdw = true
+                    } else if vop == 0x00 {
+                        saw_vpshufb = true
+                    } else if vop == 0x78 || vop == 0x79 || vop == 0x58 || vop == 0x59 {
+                        saw_vbroadcast = true
+                    }
+                }
+            }
+        }
+    }
+    assert(saw_vpmulld && saw_vpcmpgtq && saw_vpackusdw && saw_vpshufb && saw_vbroadcast)
+    Ok(())
+}

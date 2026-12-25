@@ -100,14 +100,84 @@ fn shift_lane(x: u64, count: u64, bits: u64, signed: bool) -> u64 {
     }
 }
 
+// A value held in signed `bits`-bit range.
+fn clamped_signed(v: i64, bits: u64) -> u64 {
+    let hi: i64 = (1i64 << ir.narrow(bits - 1)) - 1
+    let lo: i64 = 0 - (1i64 << ir.narrow(bits - 1))
+    let clamped = if v > hi {
+        hi
+    } else if v < lo {
+        lo
+    } else {
+        v
+    }
+    int.truncate::[i64, u64](clamped) & ((1u64 << bits) - 1)
+}
+
+// A signed value held in unsigned `bits`-bit range [0, 2^bits - 1].
+fn clamped_unsigned(v: i64, bits: u64) -> u64 {
+    let hi: i64 = (1i64 << ir.narrow(bits)) - 1
+    let clamped = if v > hi {
+        hi
+    } else if v < 0 {
+        0
+    } else {
+        v
+    }
+    int.truncate(clamped)
+}
+
 // A sum held in 16 signed bits.
 fn clamped_short(sum: i64) -> u64 {
-    if sum > 32767 {
-        0x7FFF
-    } else if sum < -32768 {
-        0x8000
+    clamped_signed(sum, 16)
+}
+
+fn narrow_half(x: Quad, from_bits: u64, mode: u64) -> u64 {
+    let to_bits = from_bits / 2
+    let mut out = 0u64
+    for i in 0u64 .. 128 / from_bits {
+        let v = lane_of(x, from_bits, i)
+        let narrowed = if mode == 0 {
+            v & ((1u64 << to_bits) - 1)
+        } else if mode == 1 {
+            clamped_signed(sext(v, from_bits), to_bits)
+        } else {
+            clamped_unsigned(sext(v, from_bits), to_bits)
+        }
+        out |= narrowed << (i * to_bits)
+    }
+    out
+}
+
+fn neon_fminmax(d: bool, is_min: bool, x: u64, y: u64) -> u64 {
+    if fp_nan(d, x) || fp_nan(d, y) {
+        return if d {
+            0x7FF8000000000000
+        } else {
+            0x7FC00000
+        }
+    }
+    let p = fp_wide(d, x)
+    let q = fp_wide(d, y)
+    if float.eq(p, q) {
+        return if is_min {
+            x | y
+        } else {
+            x & y
+        }
+    }
+    if is_min {
+        if float.lt(p, q) {
+            x
+        } else {
+            y
+        }
     } else {
-        int.truncate(sum)
+        if float.lt(q, p) {
+            x
+        } else {
+            y
+        }
     }
 }
 
@@ -178,8 +248,20 @@ fn three_same(w: u32, bits: u64, x: u64, y: u64) -> Option[u64] {
     if field(w, 11, 5) < 24 {
         return match code {
             16 => Some(int.wrapping_add(x, y)),
+            33 if bits <= 16 => {
+                let lim = (1u64 << bits) - 1
+                let s = x + y
+                Some(
+                    if s > lim {
+                        lim
+                    } else {
+                        s
+                    },
+                )
+            }
             37 => Some(int.saturating_sub(x, y)),
-            1 if bits == 16 => Some(clamped_short(sext(x, 16) + sext(y, 16))),
+            1 if bits <= 16 => Some(clamped_signed(sext(x, bits) + sext(y, bits), bits)),
+            5 if bits <= 16 => Some(clamped_signed(sext(x, bits) - sext(y, bits), bits)),
             46 if !d => Some(gap(x, y)),
             48 => Some(int.wrapping_sub(x, y)),
             19 if !d => Some(int.wrapping_mul(x, y)),
@@ -197,6 +279,8 @@ fn three_same(w: u32, bits: u64, x: u64, y: u64) -> Option[u64] {
     match (code, less) {
         (26, false) => Some(fp_two(d, 2, x, y)),
         (26, true) => Some(fp_two(d, 3, x, y)),
+        (30, false) => Some(neon_fminmax(d, false, x, y)),
+        (30, true) => Some(neon_fminmax(d, true, x, y)),
         (59, false) => Some(fp_two(d, 0, x, y)),
         (63, false) => Some(fp_two(d, 1, x, y)),
         (28, false) => Some(all_ones(ordered && float.eq(p, q))),
@@ -271,6 +355,18 @@ fn quad_exec(mut c: Cpu, w: u32) -> bool {
         return true
     }
     let one: Option[Quad] = match w & 0xFFFFFC00 {
+        0x4E010400 => {
+            let v = (x.lo & 0xFF) * 0x0101010101010101
+            Some(Quad(lo: v, hi: v))
+        }
+        0x4E010C00 => {
+            let v = (xr(c, rn) & 0xFF) * 0x0101010101010101
+            Some(Quad(lo: v, hi: v))
+        }
+        0x4E020400 => {
+            let v = (x.lo & 0xFFFF) * 0x0001000100010001
+            Some(Quad(lo: v, hi: v))
+        }
         0x4E020C00 => {
             let v = (xr(c, rn) & 0xFFFF) * 0x0001000100010001
             Some(Quad(lo: v, hi: v))
@@ -289,6 +385,50 @@ fn quad_exec(mut c: Cpu, w: u32) -> bool {
         0x6F08A400 => Some(widened(x, true, false)),
         0x0F08A400 => Some(widened(x, false, true)),
         0x4F08A400 => Some(widened(x, true, true)),
+        0x0F20A400 => Some(Quad(
+            lo: int.truncate(sext(x.lo & LOW32, 32)),
+            hi: int.truncate(sext(x.lo >> 32, 32)),
+        )),
+        0x0E212800 => Some(Quad(lo: narrow_half(x, 16, 0), hi: 0)),
+        0x0E214800 => Some(Quad(lo: narrow_half(x, 16, 1), hi: 0)),
+        0x4E214800 => Some(Quad(lo: old.lo, hi: narrow_half(x, 16, 1))),
+        0x2E212800 => Some(Quad(lo: narrow_half(x, 16, 2), hi: 0)),
+        0x6E212800 => Some(Quad(lo: old.lo, hi: narrow_half(x, 16, 2))),
+        0x0E614800 => Some(Quad(lo: narrow_half(x, 32, 1), hi: 0)),
+        0x4E614800 => Some(Quad(lo: old.lo, hi: narrow_half(x, 32, 1))),
+        0x2E612800 => Some(Quad(lo: narrow_half(x, 32, 2), hi: 0)),
+        0x6E612800 => Some(Quad(lo: old.lo, hi: narrow_half(x, 32, 2))),
+        0x0E617800 => Some(Quad(
+            lo: host_canonical64(float.widen(host_single(x.lo & LOW32))),
+            hi: host_canonical64(float.widen(host_single(x.lo >> 32))),
+        )),
+        0x4E617800 => Some(Quad(
+            lo: host_canonical64(float.widen(host_single(x.hi & LOW32))),
+            hi: host_canonical64(float.widen(host_single(x.hi >> 32))),
+        )),
+        0x0E616800 => Some(Quad(
+            lo: host_canonical32(float.narrow(float.from_bits64(x.lo)))
+                | (host_canonical32(float.narrow(float.from_bits64(x.hi))) << 32),
+            hi: 0,
+        )),
+        0x4E616800 => Some(Quad(
+            lo: old.lo,
+            hi: host_canonical32(float.narrow(float.from_bits64(x.lo)))
+                | (host_canonical32(float.narrow(float.from_bits64(x.hi))) << 32),
+        )),
+        0x4E21D800 => {
+            let mut out: List[u64] = list.new()
+            for i in 0u64 .. 4 {
+                let s: f32 = float.from_int(sext(lane_of(x, 32, i), 32))
+                list.push(mut out, int.widen(float.to_bits32(s)))
+            }
+            Some(quad_of(32, out))
+        }
+        0x4E61D800 => {
+            let a: f64 = float.from_int(int.truncate::[u64, i64](x.lo))
+            let b: f64 = float.from_int(int.truncate::[u64, i64](x.hi))
+            Some(Quad(lo: float.to_bits64(a), hi: float.to_bits64(b)))
+        }
         0x6E202800 => Some(paired(x, x, 8, 16)),
         0x6E602800 => Some(paired(x, x, 16, 32)),
         0x6EA02800 => Some(paired(x, x, 32, 64)),
@@ -478,13 +618,21 @@ fn packed_operations() -> List[Packed] {
     for name in ["mul_i32", "gt_i32", "low_i32", "high_i32", "even_i32", "odd_i32"] {
         list.push(mut out, Packed(name: clone(name), bits: 32, vectors: 2, words: 0, vector: true))
     }
-    for name in ["add", "sub", "eq", "usubs", "gt"] {
+    for name in ["add", "sub", "eq", "uadds", "sadds", "usubs", "ssubs", "gt"] {
         for bits in [8u64, 16u64] {
             list.push(
                 mut out,
                 Packed(name: "\(name)_i\(bits)", bits: bits, vectors: 2, words: 0, vector: true),
             )
         }
+    }
+    list.push(mut out, Packed(name: "mul_i8", bits: 8, vectors: 2, words: 0, vector: true))
+    list.push(mut out, Packed(name: "gt_i64", bits: 64, vectors: 2, words: 0, vector: true))
+    for name in ["packss_i16", "packus_i16"] {
+        list.push(mut out, Packed(name: clone(name), bits: 16, vectors: 2, words: 0, vector: true))
+    }
+    for name in ["packss_i32", "packus_i32"] {
+        list.push(mut out, Packed(name: clone(name), bits: 32, vectors: 2, words: 0, vector: true))
     }
     for name in ["mul_i16", "mulhi_i16", "madd_i16"] {
         list.push(mut out, Packed(name: clone(name), bits: 16, vectors: 2, words: 0, vector: true))
@@ -493,6 +641,7 @@ fn packed_operations() -> List[Packed] {
         list.push(mut out, Packed(name: clone(name), bits: 8, vectors: 2, words: 0, vector: true))
     }
     list.push(mut out, Packed(name: "mask_i8", bits: 8, vectors: 1, words: 0, vector: false))
+    list.push(mut out, Packed(name: "mask_i16", bits: 16, vectors: 1, words: 0, vector: false))
     for name in ["add", "sub", "eq"] {
         list.push(
             mut out,
@@ -513,6 +662,21 @@ fn packed_operations() -> List[Packed] {
             Packed(name: "\(name)_f64", bits: 64, vectors: 2, words: 0, vector: true),
         )
     }
+    for name in ["min", "max"] {
+        list.push(
+            mut out,
+            Packed(name: "\(name)_f32", bits: 32, vectors: 2, words: 0, vector: true),
+        )
+        list.push(
+            mut out,
+            Packed(name: "\(name)_f64", bits: 64, vectors: 2, words: 0, vector: true),
+        )
+    }
+    list.push(mut out, Packed(name: "widen_low_f32", bits: 32, vectors: 1, words: 0, vector: true))
+    list.push(mut out, Packed(name: "widen_high_f32", bits: 32, vectors: 1, words: 0, vector: true))
+    list.push(mut out, Packed(name: "narrow_f64", bits: 64, vectors: 2, words: 0, vector: true))
+    list.push(mut out, Packed(name: "from_i32_f32", bits: 32, vectors: 1, words: 0, vector: true))
+    list.push(mut out, Packed(name: "from_i32_f64", bits: 32, vectors: 1, words: 0, vector: true))
     for name in ["shl", "shr", "sar"] {
         list.push(
             mut out,
@@ -540,6 +704,8 @@ fn packed_operations() -> List[Packed] {
             Packed(name: "\(name)_f64", bits: 64, vectors: 1, words: 0, vector: true),
         )
     }
+    list.push(mut out, Packed(name: "splat_i8", bits: 8, vectors: 0, words: 1, vector: true))
+    list.push(mut out, Packed(name: "splat_i16", bits: 16, vectors: 0, words: 1, vector: true))
     list.push(mut out, Packed(name: "splat_i32", bits: 32, vectors: 0, words: 1, vector: true))
     list.push(mut out, Packed(name: "splat_i64", bits: 64, vectors: 0, words: 1, vector: true))
     list.push(mut out, Packed(name: "mask_i32", bits: 32, vectors: 1, words: 0, vector: false))
@@ -572,6 +738,29 @@ fn packed_lanes(p: Packed, a: Quad, b: Quad, n: u64) -> Quad {
         "ones" => return Quad(lo: ~0u64, hi: ~0u64),
         "splat_i64" => return Quad(lo: n, hi: n),
         "mask_i64" => return Quad(lo: (a.lo >> 63) | ((a.hi >> 63) << 1), hi: 0),
+        "packss_i16" => return Quad(lo: narrow_half(a, 16, 1), hi: narrow_half(b, 16, 1)),
+        "packus_i16" => return Quad(lo: narrow_half(a, 16, 2), hi: narrow_half(b, 16, 2)),
+        "packss_i32" => return Quad(lo: narrow_half(a, 32, 1), hi: narrow_half(b, 32, 1)),
+        "packus_i32" => return Quad(lo: narrow_half(a, 32, 2), hi: narrow_half(b, 32, 2)),
+        "widen_low_f32" => return Quad(
+            lo: host_canonical64(float.widen(host_single(a.lo & LOW32))),
+            hi: host_canonical64(float.widen(host_single(a.lo >> 32))),
+        ),
+        "widen_high_f32" => return Quad(
+            lo: host_canonical64(float.widen(host_single(a.hi & LOW32))),
+            hi: host_canonical64(float.widen(host_single(a.hi >> 32))),
+        ),
+        "narrow_f64" => return Quad(
+            lo: host_canonical32(float.narrow(float.from_bits64(a.lo)))
+                | (host_canonical32(float.narrow(float.from_bits64(a.hi))) << 32),
+            hi: host_canonical32(float.narrow(float.from_bits64(b.lo)))
+                | (host_canonical32(float.narrow(float.from_bits64(b.hi))) << 32),
+        ),
+        "from_i32_f64" => {
+            let p: f64 = float.from_int(sext(a.lo & LOW32, 32))
+            let q: f64 = float.from_int(sext(a.lo >> 32, 32))
+            return Quad(lo: float.to_bits64(p), hi: float.to_bits64(q))
+        }
         _ => {}
     }
     let mut out: List[u64] = list.new()
@@ -626,7 +815,33 @@ fn packed_lanes(p: Packed, a: Quad, b: Quad, n: u64) -> Quad {
                         all_ones(r == 1)
                     }
                 }
-                None => {
+                None => if p.name == "from_i32_f32" {
+                    let s: f32 = float.from_int(sext(x, 32))
+                    int.widen(float.to_bits32(s))
+                } else if string.starts_with(p.name, "min_") || string.starts_with(p.name, "max_") {
+                    let is_max = string.starts_with(p.name, "max_")
+                    if d {
+                        let pf = float.from_bits64(x)
+                        let qf = float.from_bits64(y)
+                        host_canonical64(
+                            if is_max {
+                                std.float.max(pf, qf)
+                            } else {
+                                std.float.min(pf, qf)
+                            },
+                        )
+                    } else {
+                        let pf = host_single(x)
+                        let qf = host_single(y)
+                        host_canonical32(
+                            if is_max {
+                                std.float.max_f32(pf, qf)
+                            } else {
+                                std.float.min_f32(pf, qf)
+                            },
+                        )
+                    }
+                } else {
                     let root = string.starts_with(p.name, "sqrt")
                     if d {
                         let f = float.from_bits64(x)
@@ -647,7 +862,7 @@ fn packed_lanes(p: Packed, a: Quad, b: Quad, n: u64) -> Quad {
                             },
                         )
                     }
-                }
+                },
             }
         } else {
             match p.name {
@@ -657,12 +872,23 @@ fn packed_lanes(p: Packed, a: Quad, b: Quad, n: u64) -> Quad {
                 "andnot" => ~x & y,
                 "add_i8" | "add_i16" | "add_i32" | "add_i64" => int.wrapping_add(x, y),
                 "sub_i8" | "sub_i16" | "sub_i32" | "sub_i64" => int.wrapping_sub(x, y),
+                "uadds_i8" | "uadds_i16" => {
+                    let lim = (1u64 << bits) - 1
+                    let s = x + y
+                    if s > lim {
+                        lim
+                    } else {
+                        s
+                    }
+                }
+                "sadds_i8" | "sadds_i16" => clamped_signed(sext(x, bits) + sext(y, bits), bits),
                 "usubs_i8" | "usubs_i16" => if x > y {
                     x - y
                 } else {
                     0
                 },
-                "mul_i16" | "mul_i32" => int.wrapping_mul(x, y),
+                "ssubs_i8" | "ssubs_i16" => clamped_signed(sext(x, bits) - sext(y, bits), bits),
+                "mul_i8" | "mul_i16" | "mul_i32" => int.wrapping_mul(x, y),
                 "mulhi_i16" => int.truncate((sext(x, 16) * sext(y, 16)) >> 16),
                 "look_i8" | "pick_i8" => if y < 16 {
                     lane_of(a, 8, y)
@@ -670,7 +896,10 @@ fn packed_lanes(p: Packed, a: Quad, b: Quad, n: u64) -> Quad {
                     0
                 },
                 "eq_i8" | "eq_i16" | "eq_i32" | "eq_i64" => all_ones(x == y),
-                "gt_i8" | "gt_i16" | "gt_i32" => all_ones(sext(x, bits) > sext(y, bits)),
+                "gt_i8"
+                    | "gt_i16"
+                    | "gt_i32"
+                    | "gt_i64" => all_ones(signed_lane(x, bits) > signed_lane(y, bits)),
                 "shl_i16" | "shl_i32" | "shl_i64" => if n < bits {
                     x << n
                 } else {
@@ -683,7 +912,7 @@ fn packed_lanes(p: Packed, a: Quad, b: Quad, n: u64) -> Quad {
                 },
                 "sar_i16" | "sar_i32" => shifted_down(x, bits, n),
                 "sign_i64" => all_ones(x >> 63 == 1),
-                "splat_i32" => n,
+                "splat_i8" | "splat_i16" | "splat_i32" => n,
                 "low_i32" => lane_of(
                     if i % 2 == 0 {
                         a
@@ -718,7 +947,7 @@ fn packed_lanes(p: Packed, a: Quad, b: Quad, n: u64) -> Quad {
                         2 * (i % 2) + odd,
                     )
                 }
-                "mask_i8" | "mask_i32" => 0,
+                "mask_i8" | "mask_i16" | "mask_i32" => 0,
                 _ => fail("no scalar form of \(p.name)"),
             }
         }
@@ -813,8 +1042,21 @@ fn packed_text(p: Packed, around: Around, count: Option[u64]) -> String {
         return text
     }
     string.push(mut text, "  v50, v51 = call rt.v128_\(p.name) (\(args))\n")
-    if string.contains(p.name, "_f")
-        && list.contains(["add", "sub", "mul", "div", "sqr"], string.slice(p.name, 0, 3)) {
+    if string.starts_with(p.name, "widen_") {
+        string.push(
+            mut text,
+            "  v52, v53 = call rt.v128_canonical_f64 (v50, v51)\n  return v52, v53\n",
+        )
+    } else if p.name == "narrow_f64" {
+        string.push(
+            mut text,
+            "  v52, v53 = call rt.v128_canonical_f32 (v50, v51)\n  return v52, v53\n",
+        )
+    } else if string.contains(p.name, "_f")
+        && list.contains(
+            ["add", "sub", "mul", "div", "sqr", "min", "max"],
+            string.slice(p.name, 0, 3),
+        ) {
         string.push(
             mut text, "  v52, v53 = call rt.v128_canonical_f\(p.bits) (v50, v51)\n  return v52, v53\n",
         )
@@ -834,7 +1076,25 @@ fn packed_link(text: String) -> layout.Link {
 }
 
 fn packed_cases(p: Packed) -> List[(Quad, Quad)] {
-    let words = if p.bits == 64 {
+    let words: List[u64] = if string.starts_with(p.name, "from_i32") {
+        [0, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x12345678, 0x89ABCDEF]
+    } else if p.name == "packss_i16" || p.name == "packus_i16" {
+        [0, 1, 127, 128, 255, 256, 0x7FFF, 0x8000, 0xFF80, 0xFF7F, 0xFFFF]
+    } else if p.name == "packss_i32" || p.name == "packus_i32" {
+        [
+            0,
+            1,
+            32767,
+            32768,
+            65535,
+            65536,
+            0x7FFFFFFF,
+            0x80000000,
+            0xFFFF8000,
+            0xFFFF7FFF,
+            0xFFFFFFFF,
+        ]
+    } else if p.bits == 64 {
         if string.contains(p.name, "_f") {
             doubles()
         } else {

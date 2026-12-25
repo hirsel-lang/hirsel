@@ -83,8 +83,15 @@ fn vector_splat(mut l: Lower, shape: types.VectorLayout, x: ir.ValueId) -> List[
     if let Some(k) = const_value(l, x) {
         return vector_each(mut l, shape, k & lane)
     }
-    if shape.alignment == 4 {
-        let pair = vector_call(mut l, "splat_i32", [x], 2)
+    if shape.alignment == 1 || shape.alignment == 2 || shape.alignment == 4 {
+        let name = if shape.alignment == 1 {
+            "splat_i8"
+        } else if shape.alignment == 2 {
+            "splat_i16"
+        } else {
+            "splat_i32"
+        }
+        let pair = vector_call(mut l, name, [x], 2)
         for _ in 0u64 .. shape.size / 16 {
             ir.extend(mut out, pair)
         }
@@ -113,16 +120,16 @@ fn vector_covers(op: String, lane: u32) -> bool {
     let size = types.width(lane) / 8
     if types.is_float(lane) {
         return match op {
-            "add" | "sub" | "mul" | "div" | "sqrt" | "neg" | "abs" => true,
+            "add" | "sub" | "mul" | "div" | "min" | "max" | "sqrt" | "neg" | "abs" => true,
             "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "is_nan" | "is_finite" => true,
             _ => false,
         }
     }
     match op {
         "wrapping_add" | "wrapping_sub" | "eq" | "ne" | "from_bits" | "select" => true,
-        "lt" | "le" | "gt" | "ge" => size < 8,
-        "wrapping_mul" => size == 2 || size == 4,
-        "saturating_sub" => size < 4 && !types.is_signed(lane),
+        "lt" | "le" | "gt" | "ge" => true,
+        "wrapping_mul" => size == 1 || size == 2 || size == 4,
+        "saturating_add" | "saturating_sub" => size < 4,
         "madd_i16" | "mulhi_i16" | "madd_saturating_u8_i8" | "sad_u8" => true,
         _ => false,
     }
@@ -159,7 +166,12 @@ fn vector_operation(
     let xs = view args[0]
     let float = types.is_float(lane)
     match op {
-        "add" | "sub" | "mul" | "div" => vector2(mut l, lane_op(op, shape, true), xs, args[1]),
+        "add"
+            | "sub"
+            | "mul"
+            | "div"
+            | "min"
+            | "max" => vector2(mut l, lane_op(op, shape, true), xs, args[1]),
         "sqrt" => vector1(mut l, lane_op(op, shape, true), xs),
         "from_bits" => vector1(mut l, lane_op("canonical", shape, true), xs),
         "neg" => {
@@ -184,7 +196,34 @@ fn vector_operation(
         "wrapping_add" => vector2(mut l, lane_op("add", shape, false), xs, args[1]),
         "wrapping_sub" => vector2(mut l, lane_op("sub", shape, false), xs, args[1]),
         "wrapping_mul" => vector2(mut l, lane_op("mul", shape, false), xs, args[1]),
-        "saturating_sub" => vector2(mut l, lane_op("usubs", shape, false), xs, args[1]),
+        "saturating_add" => vector2(
+            mut l,
+            lane_op(
+                if types.is_signed(lane) {
+                    "sadds"
+                } else {
+                    "uadds"
+                },
+                shape,
+                false,
+            ),
+            xs,
+            args[1],
+        ),
+        "saturating_sub" => vector2(
+            mut l,
+            lane_op(
+                if types.is_signed(lane) {
+                    "ssubs"
+                } else {
+                    "usubs"
+                },
+                shape,
+                false,
+            ),
+            xs,
+            args[1],
+        ),
         "madd_i16" | "mulhi_i16" => vector2(mut l, op, xs, args[1]),
         "madd_saturating_u8_i8" => {
             let name = if weights_fit(l, args[1]) {
@@ -255,14 +294,104 @@ fn vector_order(
 
 fn vector_bitmask(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -> ir.ValueId {
     let name = lane_op("mask", shape, false)
-    let mut mask = one(vector_call(mut l, name, [xs[0], xs[1]], 1))
+    let mut out = one(vector_call(mut l, name, [xs[0], xs[1]], 1))
     for i in 1u64 .. list.len(xs) / 2 {
         let part = one(vector_call(mut l, name, [xs[2 * i], xs[2 * i + 1]], 1))
         let up = constant(mut l, i * 16 / shape.alignment)
         let moved = binary_op(mut l, ir.Shl, types.U64, part, up)
-        mask = wrap(mut l, ir.BitOr, mask, moved)
+        out = wrap(mut l, ir.BitOr, out, moved)
     }
-    mask
+    out
+}
+
+// Exact pairwise binary-tree float reduction.
+fn vector_reduce(
+    mut l: Lower,
+    op: String,
+    shape: types.VectorLayout,
+    xs: List[ir.ValueId],
+) -> ir.ValueId {
+    let verb = if op == "reduce_min" {
+        "min"
+    } else if op == "reduce_max" {
+        "max"
+    } else {
+        "add"
+    }
+    let name = lane_op(verb, shape, true)
+    if shape.alignment == 8 {
+        let cur = if list.len(xs) == 4 {
+            let even = vector_call(mut l, "low_low", [xs[0], xs[1], xs[2], xs[3]], 2)
+            let odd = vector_call(mut l, "high_high", [xs[0], xs[1], xs[2], xs[3]], 2)
+            vector2(mut l, name, even, odd)
+        } else {
+            ir.dup(xs)
+        }
+        let hi = vector_call(mut l, "high_low", [cur[0], cur[1], cur[0], cur[1]], 2)
+        let res = vector2(mut l, name, cur, hi)
+        return res[0]
+    }
+    let cur = if list.len(xs) == 4 {
+        let even = vector_call(mut l, "even_i32", [xs[0], xs[1], xs[2], xs[3]], 2)
+        let odd = vector_call(mut l, "odd_i32", [xs[0], xs[1], xs[2], xs[3]], 2)
+        vector2(mut l, name, even, odd)
+    } else {
+        ir.dup(xs)
+    }
+    let even2 = vector_call(mut l, "even_i32", [cur[0], cur[1], cur[0], cur[1]], 2)
+    let odd2 = vector_call(mut l, "odd_i32", [cur[0], cur[1], cur[0], cur[1]], 2)
+    let r2 = vector2(mut l, name, even2, odd2)
+    let hi2 = vector_call(mut l, "odd_i32", [r2[0], r2[1], r2[0], r2[1]], 2)
+    let res = vector2(mut l, name, r2, hi2)
+    truncate(mut l, res[0], types.U32)
+}
+
+fn vector_pack_pair(
+    mut l: Lower,
+    name: String,
+    a: List[ir.ValueId],
+    b: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    if list.len(a) == 2 {
+        return vector_call(mut l, name, [a[0], a[1], b[0], b[1]], 2)
+    }
+    let mut out = vector_call(mut l, name, [a[0], a[1], a[2], a[3]], 2)
+    ir.extend(mut out, vector_call(mut l, name, [b[0], b[1], b[2], b[3]], 2))
+    out
+}
+
+fn vector_widen_f32(mut l: Lower, op: String, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if op == "widen" {
+        let mut out = vector_call(mut l, "widen_low_f32", [xs[0], xs[1]], 2)
+        ir.extend(mut out, vector_call(mut l, "widen_high_f32", [xs[0], xs[1]], 2))
+        return out
+    }
+    if list.len(xs) == 2 {
+        let name = if op == "widen_high" {
+            "widen_high_f32"
+        } else {
+            "widen_low_f32"
+        }
+        return vector_call(mut l, name, [xs[0], xs[1]], 2)
+    }
+    let base: u64 = if op == "widen_high" {
+        2
+    } else {
+        0
+    }
+    let mut out = vector_call(mut l, "widen_low_f32", [xs[base], xs[base + 1]], 2)
+    ir.extend(mut out, vector_call(mut l, "widen_high_f32", [xs[base], xs[base + 1]], 2))
+    out
+}
+
+fn vector_from_i32(mut l: Lower, out_lane: u32, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if out_lane == types.F32 {
+        return vector1(mut l, "from_i32_f32", xs)
+    }
+    let mut out = vector_call(mut l, "from_i32_f64", [xs[0], xs[1]], 2)
+    let hi = vector_call(mut l, "high_low", [xs[0], xs[1], xs[0], xs[1]], 2)
+    ir.extend(mut out, vector_call(mut l, "from_i32_f64", [hi[0], hi[1]], 2))
+    out
 }
 
 // `<<`, `>>`, `&`, `|` or `^` on whole vectors; None for the shift no operation does.
