@@ -10,7 +10,7 @@ pub opaque type LoweringRoot: codec {
     function_count: u64,
     graph_names: bool,
     facts: SavedFacts,
-    proofs: Map[LoweringKey, SavedDiscovery],
+    proofs: Map[LoweringKey, HelperDiscovery],
 }
 
 pub type LoweringPart = ReuseLowering(Inline[u8, 32], u64) | WriteLowering(Bytes, u64)
@@ -110,9 +110,9 @@ fn same_facts(raw: Bytes, f: SavedFacts, i: u64) -> bool {
         && fact_digest(raw, 8) == f.fn_results[i]
 }
 
-// The fixed prefix of SavedDiscovery ends just before the count of outside reads.
+// The fixed prefix of FnDiscovery ends just before the count of outside reads.
 // The ordered reads and call lists are consumed in place, without decoding the proof.
-const OUTSIDE_AT: u64 = 105
+const OUTSIDE_AT: u64 = 102
 
 // The page and the root's name table are authenticated together. Encode
 // names by their intern number so the same digest is stored only once.
@@ -145,29 +145,25 @@ fn write_octets(mut raw: Bytes, data: Bytes) {
     ir.extend(mut raw, data)
 }
 
-fn pack_discovery(mut raw: Bytes, row: SavedDiscovery) {
+fn pack_discovery(mut raw: Bytes, row: FnDiscovery) {
     append_digest(mut raw, row.base)
     append_digest(mut raw, row.own_key)
     append_digest(mut raw, row.fingerprint)
-    ir.put_word_le(mut raw, row.own_raw)
-    ir.put_bytes2(mut raw, row.own_mode, row.outside_flags)
-    for flag in [row.indexed, row.fn_only_edges, row.fn_only_callees] {
-        ir.push(
-            mut raw,
-            if flag {
-                1u8
-            } else {
-                0u8
-            },
-        )
-    }
+    ir.put_word_le(mut raw, option.unwrap_or(row.pinned_slot, 0u32))
+    ir.put_bytes2(
+        mut raw,
+        row.own_mode,
+        if row.pinned_slot == None {
+            0u8
+        } else {
+            1u8
+        },
+    )
     wr32(mut raw, list.len(row.outside))
     for entry in row.outside {
         ir.push(mut raw, entry.kind)
         ir.put_word_le(mut raw, entry.slot)
     }
-    write_ids(mut raw, row.raw_edges)
-    write_ids(mut raw, row.raw_callees)
     write_ids(mut raw, row.queries)
     if let Some(pool) = row.pool_digest {
         wr32(mut raw, 1)
@@ -185,15 +181,13 @@ fn pack_discovery(mut raw: Bytes, row: SavedDiscovery) {
     write_octets(mut raw, row.callees)
 }
 
-fn unpack_discovery(facts: SavedFacts, raw: Bytes) -> Option[SavedDiscovery] {
+fn unpack_discovery(facts: SavedFacts, raw: Bytes) -> Option[FnDiscovery] {
     let count = count_at(raw, OUTSIDE_AT)
     let mut outside: List[FactRead] = list.with_capacity(count)
     for k in 0u64 .. count {
         ir.push(mut outside, packed_fact(facts, raw, k)?)
     }
-    let edges = after_list(raw, OUTSIDE_AT, READ_WIDTH)
-    let callees = after_list(raw, edges, 4)
-    let queries = after_list(raw, callees, 4)
+    let queries = after_list(raw, OUTSIDE_AT, READ_WIDTH)
     let pool = after_list(raw, queries, 4)
     let site = after_list(raw, pool, 32)
     let mut refs = site + 4
@@ -207,12 +201,11 @@ fn unpack_discovery(facts: SavedFacts, raw: Bytes) -> Option[SavedDiscovery] {
         refs = end
     }
     let targets = after_list(raw, refs, 1)
-    Some(SavedDiscovery(
+    Some(FnDiscovery(
         base: digest_at(raw, 0),
         own_mode: raw[100],
         own_key: digest_at(raw, 32),
         outside: take outside,
-        outside_flags: raw[101],
         pool_digest: if count_at(raw, pool) == 1 {
             Some(digest_at(raw, pool + 4))
         } else {
@@ -221,20 +214,18 @@ fn unpack_discovery(facts: SavedFacts, raw: Bytes) -> Option[SavedDiscovery] {
         queries: packed_list(raw, queries),
         site: take text,
         edges: ir.dup(ir.slice_list(raw, refs + 4, targets)),
-        raw_edges: packed_list(raw, edges),
-        fn_only_edges: raw[103] != 0,
         fingerprint: digest_at(raw, 64),
         callees: ir.dup(ir.slice_list(raw, targets + 4, list.len(raw))),
-        raw_callees: packed_list(raw, callees),
-        fn_only_callees: raw[104] != 0,
-        indexed: raw[102] != 0,
-        own_raw: ir.word_le::[u32](raw, 96),
+        pinned_slot: packed_slot(raw),
     ))
 }
 
 fn valid_discovery(raw: Bytes) -> bool {
     let mut at = OUTSIDE_AT
-    for width in [READ_WIDTH, 4u64, 4u64, 4u64] {
+    if list.len(raw) < OUTSIDE_AT || raw[101] > 1 {
+        return false
+    }
+    for width in [READ_WIDTH, 4u64] {
         if at + 4 > list.len(raw) {
             return false
         }
@@ -429,7 +420,7 @@ pub fn open_lowering(
     if shared {
         facts.names = ir.dup(check.plan_names(lower.planned_calls(probes)))
     }
-    let mut rows: List[Option[SavedDiscovery]] = list.with_capacity(list.len(facts.names))
+    let mut rows: List[Option[FnDiscovery]] = list.with_capacity(list.len(facts.names))
     for _ in facts.names {
         ir.push(mut rows, None)
     }
@@ -467,10 +458,12 @@ fn unpack_discoveries(mut s: Session, cache: FactCache, mut batch: Batch) {
     }
 }
 
+fn packed_slot(raw: Bytes) -> Option[u32] {
+    pinned_slot(raw[101] != 0, ir.word_le::[u32](raw, 96))
+}
+
 fn packed_header(raw: Bytes, base: Digest, id: u32) -> bool {
-    digest_at(raw, 0) == base
-        && ir.word_le::[u32](raw, 96) == id
-        && raw[101] & lower.OUTSIDE_UNCACHEABLE == 0
+    digest_at(raw, 0) == base && slot_matches(packed_slot(raw), id)
 }
 
 fn packed_list(raw: Bytes, at: u64) -> List[u32] {
@@ -493,19 +486,14 @@ fn packed_reads(
     raw: Bytes,
     i: u64,
     mut embedded: List[u64],
-) -> Result[(u64, u64, u64, u64), ReuseReason] {
+) -> Result[(u64, u64), ReuseReason] {
     if !check_own_key(m, c, p, mut lidx, i, raw[100], digest_at(raw, 32)) {
         return Error(OwnInputChanged)
     }
-    let edges = after_list(raw, OUTSIDE_AT, READ_WIDTH)
-    let callees = after_list(raw, edges, 4)
-    let queries = after_list(raw, callees, 4)
+    let queries = after_list(raw, OUTSIDE_AT, READ_WIDTH)
     let pool = after_list(raw, queries, 4)
-    if raw[101] & lower.OUTSIDE_READS_POOL != 0
-        && (
-            count_at(raw, pool) != 1
-                || digest_at(raw, pool + 4) != check.statics_pool_digest(c, mut lidx)
-        ) {
+    if count_at(raw, pool) == 1
+        && digest_at(raw, pool + 4) != check.statics_pool_digest(c, mut lidx) {
         return Error(ReadChanged("statics_pool"))
     }
     let (
@@ -528,7 +516,7 @@ fn packed_reads(
     if remapped {
         return Error(ReadChanged("outside_remap"))
     }
-    Ok((edges, callees, queries, after_list(raw, pool, 32)))
+    Ok((queries, after_list(raw, pool, 32)))
 }
 
 fn replay_packed(
@@ -550,17 +538,12 @@ fn replay_packed(
     if digest_at(raw, 0) != base {
         return Error(ReadChanged("build_base"))
     }
-    if raw[101] & lower.OUTSIDE_UNCACHEABLE != 0 {
-        return Error(ReadChanged("uncacheable"))
-    }
-    if ir.word_le::[u32](raw, 96) != id {
+    if !slot_matches(packed_slot(raw), id) {
         return Error(ReadChanged("function_index"))
     }
     let i: u64 = int.widen(id)
     let mut embedded: List[u64] = []
     let (
-        e,
-        f,
         q,
         site,
     ) = packed_reads(s, mut batch, mut cache, m, c, mut p, mut lidx, raw, i, mut embedded)?
@@ -574,26 +557,22 @@ fn replay_packed(
     }
     let h_start = list.len(p.helpers)
     let mut calls: List[List[u32]] = []
-    for (flag, at) in [(103u64, e), (104u64, f)] {
+    for _ in 0u64 .. 2 {
         let end = after_list(raw, refs, 1)
-        if raw[flag] != 0 {
-            ir.push(mut calls, packed_list(raw, at))
-        } else {
-            let Some(
-                take resolved,
-            ) = resolve_saved_refs(
-                m,
-                c,
-                mut p,
-                mut batch,
-                mut lidx,
-                ir.slice_list(raw, refs + 4, end),
-            ) else {
-                forget_helpers(mut p, mut batch, h_start)
-                return Error(ReadChanged("callee_refs"))
-            }
-            ir.push(mut calls, take resolved)
+        let Some(
+            take resolved,
+        ) = resolve_saved_refs(
+            m,
+            c,
+            mut p,
+            mut batch,
+            mut lidx,
+            ir.slice_list(raw, refs + 4, end),
+        ) else {
+            forget_helpers(mut p, mut batch, h_start)
+            return Error(ReadChanged("callee_refs"))
         }
+        ir.push(mut calls, take resolved)
         refs = end
     }
     if lower.bounds_current(p, calls[0], packed_list(raw, q)) != premises.Match {

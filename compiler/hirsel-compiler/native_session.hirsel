@@ -172,6 +172,10 @@ const REF_SOURCE: u8 = 3
 
 const REF_LITERAL: u8 = 4
 
+// Helpers are allocated in lowering order. The reachable walk can visit their
+// edges in a different order. Only such rows need a permutation of edge places.
+const REF_ORDER: u8 = 5
+
 const REF_BYTES: u64 = 34
 
 fn put_ref(mut out: Bytes, kind: u8, action: u8, id: Digest) {
@@ -302,8 +306,8 @@ pub type Inputs {
     prior: Option[(MemberKey, Members)],
     slots: Map[u32, (Digest, List[u32])],
     facts: SavedFacts,
-    fn_proofs: List[Option[SavedDiscovery]],
-    proofs: Map[LoweringKey, SavedDiscovery],
+    fn_proofs: List[Option[FnDiscovery]],
+    proofs: Map[LoweringKey, HelperDiscovery],
     // What each static record was and where it was placed, for a session that shares members.
     literals: List[(Digest, u32)],
     // The number each function had.
@@ -348,7 +352,7 @@ type Batch {
     shared: List[(u64, u64)],
     kept_proofs: List[(u64, u64)],
     carried_kept: List[(u64, u64, Digest)],
-    carried_remapped: List[(u64, SavedDiscovery)],
+    carried_remapped: List[(u64, FnDiscovery)],
     marks: Marks,
     spans: Spans,
     helper_slots: Map[(u8, u32), u64],
@@ -1231,6 +1235,30 @@ fn save_refs(
 ) -> Option[Bytes] {
     let n = list.len(c.signatures)
     let mut out: Bytes = list.with_capacity(list.len(ids) * REF_BYTES)
+    let mut last = 0u32
+    let mut ordered = true
+    for id in ids {
+        if int.widen(id) >= n && id < LITERAL_SLOT {
+            if id < last {
+                ordered = false
+            }
+            last = id
+        }
+    }
+    if !ordered {
+        let mut places: List[(u32, u32)] = []
+        for i in 0u64 .. list.len(ids) {
+            if int.widen(ids[i]) >= n && ids[i] < LITERAL_SLOT {
+                ir.push(mut places, (ids[i], ir.narrow(i)))
+            }
+        }
+        list.sort_ordered(mut places)
+        ir.push(mut out, REF_ORDER)
+        wr32(mut out, list.len(places))
+        for (_, place) in places {
+            ir.put_word_le(mut out, place)
+        }
+    }
     for id in ids {
         if id >= SOURCE_SLOT {
             let raw = check.numbered_source(c, int.widen::[u32, u64](id ^ SOURCE_SLOT))?
@@ -1268,13 +1296,33 @@ fn resolve_saved_refs(
     refs: Bytes,
 ) -> Option[List[u32]] {
     let n = list.len(c.signatures)
-    let count = list.len(refs) / REF_BYTES
-    if count * REF_BYTES != list.len(refs) {
+    let mut order = 0u64
+    let mut start = 0u64
+    if !list.is_empty(refs) && refs[0] == REF_ORDER {
+        if list.len(refs) < 5 {
+            return None
+        }
+        order = count_at(refs, 1)
+        start = 5 + order * 4
+        if start > list.len(refs) {
+            return None
+        }
+    }
+    let count = (list.len(refs) - start) / REF_BYTES
+    if start + count * REF_BYTES != list.len(refs) || order > count {
         return None
     }
     let mut out: List[u32] = list.with_capacity(count)
-    for k in 0u64 .. count {
-        let at = k * REF_BYTES
+    for k in 0u64 .. order + count {
+        let place = if k < order {
+            count_at(refs, 5 + k * 4)
+        } else {
+            k - order
+        }
+        if place >= count {
+            return None
+        }
+        let at = start + place * REF_BYTES
         let action = refs[at + 1]
         let named = digest_at(refs, at + 2)
         let kind = refs[at]
@@ -1294,7 +1342,9 @@ fn resolve_saved_refs(
         } else {
             return None
         }
-        ir.push(mut out, id)
+        if k >= order {
+            ir.push(mut out, id)
+        }
     }
     Some(take out)
 }
@@ -1627,7 +1677,7 @@ fn publish(
     // A saved row that this link did not take over is not its code, so its page does not count.
     let mut known: Map[Digest, bool] = map.new()
     let mut prior = replace(mut ready.prior, None)
-    if let Some((_, members)) = view prior && s.stored && !ready.carry {
+    if let Some((_, members)) = view prior && s.stored && !s.inputs.carry {
         if keep_dense(mut ready, members, s.features) {
             prior = None
         }
@@ -1679,7 +1729,7 @@ fn carry_proofs(
     members: Members,
     mut wanted: List[(u32, Digest)],
     take carried_kept: List[(u64, u64, Digest)],
-    take carried_remapped: List[(u64, SavedDiscovery)],
+    take carried_remapped: List[(u64, FnDiscovery)],
 ) {
     let mut held: Map[Digest, bool] = map.new()
     for (_, digest) in wanted {
@@ -2109,24 +2159,29 @@ type FactRead: plain + codec {
     slot: u32
 }
 
-type SavedDiscovery: codec {
+type HelperDiscovery: codec {
+    base: Digest,
+    own_key: Digest,
+    fingerprint: Digest,
+    pinned_slot: Option[u32],
+    edges: Bytes,
+    callees: Bytes,
+}
+
+// Keep the canonical references once. They resolve in the receiving
+// layout, including for a function omitted from a test selection.
+type FnDiscovery: codec {
     base: Digest,
     own_mode: u8,
     own_key: Digest,
     outside: List[FactRead],
-    outside_flags: u8,
     pool_digest: Option[Digest],
     queries: List[u32],
     site: Option[String],
     edges: Bytes,
-    raw_edges: List[u32],
-    fn_only_edges: bool,
     fingerprint: Digest,
     callees: Bytes,
-    raw_callees: List[u32],
-    fn_only_callees: bool,
-    indexed: bool,
-    own_raw: u32,
+    pinned_slot: Option[u32],
 }
 
 pub opaque type Lowering: codec {
@@ -2134,8 +2189,8 @@ pub opaque type Lowering: codec {
     saved_image: Option[SavedImage],
     probes: lower.Probes,
     facts: SavedFacts,
-    fn_proofs: List[Option[SavedDiscovery]],
-    proofs: Map[LoweringKey, SavedDiscovery],
+    fn_proofs: List[Option[FnDiscovery]],
+    proofs: Map[LoweringKey, HelperDiscovery],
 }
 
 /// Lowering proofs shared by selections of a test program.
@@ -2144,8 +2199,8 @@ pub opaque type ProgramProofs: codec {
     guard: Digest,
     probes: lower.Probes,
     facts: SavedFacts,
-    fn_proofs: List[Option[SavedDiscovery]],
-    proofs: Map[LoweringKey, SavedDiscovery],
+    fn_proofs: List[Option[FnDiscovery]],
+    proofs: Map[LoweringKey, HelperDiscovery],
 }
 
 /// How many programs of one member keep what their last image left.
@@ -2201,8 +2256,8 @@ fn resumes(s: Session, c: check.Checked) -> bool {
 }
 
 fn count_saved_proofs(
-    fn_proofs: List[Option[SavedDiscovery]],
-    helpers: Map[LoweringKey, SavedDiscovery],
+    fn_proofs: List[Option[FnDiscovery]],
+    helpers: Map[LoweringKey, HelperDiscovery],
 ) -> u64 {
     let mut n = map.len(helpers)
     for row in view fn_proofs {

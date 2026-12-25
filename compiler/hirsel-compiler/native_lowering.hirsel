@@ -1,6 +1,16 @@
 // Selective lowering reuse backed by per-body recorded `lower_outside` reads and flat `fn_proofs`.
 
-const OWN_NONE: u8 = 0
+fn pinned_slot(indexed: bool, id: u32) -> Option[u32] {
+    if indexed {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn slot_matches(pin: Option[u32], id: u32) -> bool {
+    pin == None || pin == Some(id)
+}
 
 const OWN_PROOF: u8 = 1
 
@@ -1223,6 +1233,9 @@ fn classify_miss(
         if saved.base != current_base {
             return ReadChanged("build_base")
         }
+        if !slot_matches(saved.pinned_slot, id) {
+            return ReadChanged("function_index")
+        }
         if saved.own_key != body {
             return OwnInputChanged
         }
@@ -1254,16 +1267,13 @@ fn classify_miss(
     if !cache.type_decls_ok {
         return ReadChanged("type_decls")
     }
-    if saved.indexed && saved.own_raw != id {
+    if !slot_matches(saved.pinned_slot, id) {
         return ReadChanged("function_index")
-    }
-    if saved.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 {
-        return ReadChanged("uncacheable")
     }
     if !check_own_key(m, c, p, mut lidx, i, saved.own_mode, saved.own_key) {
         return OwnInputChanged
     }
-    if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+    if saved.pool_digest != None {
         if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
             return ReadChanged("statics_pool")
         }
@@ -1613,16 +1623,13 @@ fn replay_member_discovery(
     if !cache.type_decls_ok {
         return Error(ReadChanged("type_decls"))
     }
-    if saved.indexed && saved.own_raw != id {
+    if !slot_matches(saved.pinned_slot, id) {
         return Error(ReadChanged("function_index"))
-    }
-    if saved.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 {
-        return Error(ReadChanged("uncacheable"))
     }
     if !check_own_key(m, c, p, mut lidx, i, saved.own_mode, saved.own_key) {
         return Error(OwnInputChanged)
     }
-    if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+    if saved.pool_digest != None {
         if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
             return Error(ReadChanged("statics_pool"))
         }
@@ -1651,38 +1658,26 @@ fn replay_member_discovery(
         }
     }
     let h_start = list.len(p.helpers)
-    let edges = if cache.same_layout && saved.fn_only_edges {
-        ir.dup(saved.raw_edges)
-    } else {
-        let Some(
-            take resolved,
-        ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.edges) else {
-            forget_helpers(mut p, mut batch, h_start)
-            return Error(ReadChanged("callee_refs"))
-        }
-        take resolved
+    let Some(take edges) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.edges) else {
+        forget_helpers(mut p, mut batch, h_start)
+        return Error(ReadChanged("callee_refs"))
     }
     if lower.bounds_current(p, edges, saved.queries) != premises.Match {
         forget_helpers(mut p, mut batch, h_start)
         return Error(ReadChanged("bounds"))
     }
-    let callees = if cache.same_layout && saved.fn_only_callees {
-        ir.dup(saved.raw_callees)
-    } else {
-        let Some(
-            take resolved,
-        ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.callees) else {
-            forget_helpers(mut p, mut batch, h_start)
-            return Error(ReadChanged("callee_refs"))
-        }
-        take resolved
+    let Some(
+        take callees,
+    ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.callees) else {
+        forget_helpers(mut p, mut batch, h_start)
+        return Error(ReadChanged("callee_refs"))
     }
     let Some(take item) = stored_member(mut batch, id, saved.fingerprint, callees) else {
         forget_helpers(mut p, mut batch, h_start)
         return Error(PageMissing(digest_prefix(saved.fingerprint)))
     }
     ir.map_insert(mut batch.next.slots, id, (saved.fingerprint, ir.dup(callees)))
-    if cache.same_layout && !remapped && saved.own_raw == id {
+    if cache.same_layout && !remapped {
         ir.push(mut batch.kept_proofs, (i, old_i))
     } else if i < list.len(batch.next.fn_proofs) {
         let next_outside = if remapped {
@@ -1690,37 +1685,9 @@ fn replay_member_discovery(
         } else {
             ir.dup(saved.outside)
         }
-        let fn_only_e = all_fn_refs(edges, n)
-        let fn_only_c = all_fn_refs(callees, n)
-        batch.next.fn_proofs[
-            i
-        ] = Some(SavedDiscovery(
-            base: saved.base,
-            own_mode: saved.own_mode,
-            own_key: saved.own_key,
-            outside: take next_outside,
-            outside_flags: saved.outside_flags,
-            pool_digest: saved.pool_digest,
-            queries: ir.dup(saved.queries),
-            site: ir.dup(saved.site),
-            edges: ir.dup(saved.edges),
-            raw_edges: if fn_only_e {
-                ir.dup(edges)
-            } else {
-                ir.empty_list()
-            },
-            fn_only_edges: fn_only_e,
-            fingerprint: saved.fingerprint,
-            callees: ir.dup(saved.callees),
-            raw_callees: if fn_only_c {
-                take callees
-            } else {
-                ir.empty_list()
-            },
-            fn_only_callees: fn_only_c,
-            indexed: saved.indexed,
-            own_raw: id,
-        ))
+        let mut next = ir.dup(saved)
+        next.outside = take next_outside
+        batch.next.fn_proofs[i] = Some(take next)
     }
     mark_replayed(mut batch, m, n, p, id)
     Ok((take item, take edges))
@@ -1762,6 +1729,9 @@ fn replay_helper_discovery(
     }
     if saved.base != current_base {
         return Error(ReadChanged("build_base"))
+    }
+    if !slot_matches(saved.pinned_slot, id) {
+        return Error(ReadChanged("function_index"))
     }
     if saved.own_key != body {
         return Error(OwnInputChanged)
@@ -1973,24 +1943,13 @@ fn save_member_discovery(
         ir.map_insert(
             mut batch.next.proofs,
             lk,
-            SavedDiscovery(
+            HelperDiscovery(
                 base: current_base,
-                own_mode: OWN_NONE,
                 own_key: digest,
-                outside: ir.empty_list(),
-                outside_flags: 0u8,
-                pool_digest: None,
-                queries: ir.empty_list(),
-                site: None,
                 edges: take saved_edges,
-                raw_edges: ir.empty_list(),
-                fn_only_edges: false,
                 fingerprint: fingerprint,
                 callees: take saved_callees,
-                raw_callees: ir.empty_list(),
-                fn_only_callees: false,
-                indexed: indexed,
-                own_raw: id,
+                pinned_slot: pinned_slot(indexed, id),
             ),
         )
         return
@@ -2035,36 +1994,20 @@ fn save_member_discovery(
     } else {
         None
     }
-    let fn_only_e = all_fn_refs(edges, n)
-    let fn_only_c = all_fn_refs(callees, n)
     batch.next.fn_proofs[
         i
-    ] = Some(SavedDiscovery(
+    ] = Some(FnDiscovery(
         base: current_base,
         own_mode: own_mode,
         own_key: own_key,
         outside: take outside,
-        outside_flags: outside_flags,
         pool_digest: pool_digest,
         queries: ir.dup(queries),
         site: take site,
         edges: take saved_edges,
-        raw_edges: if fn_only_e {
-            ir.dup(edges)
-        } else {
-            ir.empty_list()
-        },
-        fn_only_edges: fn_only_e,
         fingerprint: fingerprint,
         callees: take saved_callees,
-        raw_callees: if fn_only_c {
-            take callees
-        } else {
-            ir.empty_list()
-        },
-        fn_only_callees: fn_only_c,
-        indexed: indexed,
-        own_raw: id,
+        pinned_slot: pinned_slot(indexed, id),
     ))
 }
 
@@ -2090,7 +2033,7 @@ fn fn_proof_header_holds(
         let Some(saved) = map.get(s.inputs.proofs, lk) else {
             return false
         }
-        return saved.base == current_base && (!saved.indexed || saved.own_raw == id)
+        return saved.base == current_base && slot_matches(saved.pinned_slot, id)
     }
     let Some(old_i) = old_fn_slot(cache, i) else {
         return false
@@ -2103,10 +2046,7 @@ fn fn_proof_header_holds(
     let Some(saved) = view s.inputs.fn_proofs[old_i] else {
         return false
     }
-    saved.base == current_base
-        && cache.type_decls_ok
-        && (!saved.indexed || saved.own_raw == id)
-        && saved.outside_flags & lower.OUTSIDE_UNCACHEABLE == 0
+    saved.base == current_base && cache.type_decls_ok && slot_matches(saved.pinned_slot, id)
 }
 
 fn fn_replay_checks_out(
@@ -2163,7 +2103,7 @@ fn fn_replay_checks_out(
     if !check_own_key(m, c, p, mut lidx, i, saved.own_mode, saved.own_key) {
         return false
     }
-    if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+    if saved.pool_digest != None {
         if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
             return false
         }
@@ -2191,7 +2131,7 @@ fn fn_replay_checks_out(
 fn intern_ghost_fn(
     saved: SavedFacts,
     mut next_facts: SavedFacts,
-    mut next_fn_proofs: List[Option[SavedDiscovery]],
+    mut next_fn_proofs: List[Option[FnDiscovery]],
     mut ghost_map: Map[u64, u64],
     old_f: u64,
 ) -> Option[u64] {
@@ -2267,16 +2207,17 @@ fn prepare_carried_fns(
         let Some(saved) = view s.inputs.fn_proofs[old_i] else {
             continue
         }
-        if saved.base != current_base || saved.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 {
+        if saved.base != current_base {
             continue
         }
-        if saved.outside_flags & lower.OUTSIDE_READS_POOL != 0 {
+        if saved.pool_digest != None {
             if saved.pool_digest != Some(check.statics_pool_digest(c, mut lidx)) {
                 continue
             }
         }
         if let Some(new_i) = new_fn_slot(cache, old_i) {
-            if new_i >= list.len(batch.next.fn_proofs)
+            if !slot_matches(saved.pinned_slot, ir.narrow(new_i))
+                || new_i >= list.len(batch.next.fn_proofs)
                 || kept_slots[new_i]
                 || option.is_some(view batch.next.fn_proofs[new_i]) {
                 continue
@@ -2316,18 +2257,13 @@ fn prepare_carried_fns(
                     continue
                 }
             }
-            if cache.same_layout && !remapped && saved.own_raw == ir.narrow(new_i) {
+            if cache.same_layout && !remapped {
                 ir.push(mut batch.carried_kept, (new_i, old_i, saved.fingerprint))
             } else {
                 let mut cloned = ir.dup(saved)
                 if remapped {
                     cloned.outside = take remapped_outside
                 }
-                cloned.own_raw = ir.narrow(new_i)
-                cloned.fn_only_edges = false
-                cloned.raw_edges = ir.empty_list()
-                cloned.fn_only_callees = false
-                cloned.raw_callees = ir.empty_list()
                 ir.push(mut batch.carried_remapped, (new_i, take cloned))
             }
             continue
@@ -2493,10 +2429,7 @@ fn prepare_carried_fns(
         }
         let mut cloned = ir.dup(saved)
         cloned.outside = take next_outside
-        cloned.fn_only_edges = false
-        cloned.raw_edges = ir.empty_list()
-        cloned.fn_only_callees = false
-        cloned.raw_callees = ir.empty_list()
+        cloned.pinned_slot = pinned_slot(saved.pinned_slot != None, ir.narrow(ghost_slot))
         ir.push(mut batch.carried_remapped, (ghost_slot, take cloned))
     }
 }
@@ -2507,12 +2440,21 @@ fn put_proof_digest(mut out: Bytes, d: Digest) {
     }
 }
 
-fn encode_saved_proof_entry(facts: SavedFacts, row: SavedDiscovery) -> (Bytes, Bytes) {
+fn put_slot_key(mut key: Bytes, pin: Option[u32]) {
+    if let Some(id) = pin {
+        ir.push(mut key, 1u8)
+        ir.put_word_le(mut key, id)
+    } else {
+        ir.push(mut key, 0u8)
+    }
+}
+
+fn encode_saved_proof_entry(facts: SavedFacts, row: FnDiscovery) -> (Bytes, Bytes) {
     let mut key: Bytes = []
     put_proof_digest(mut key, row.base)
     ir.push(mut key, row.own_mode)
     put_proof_digest(mut key, row.own_key)
-    ir.push(mut key, row.outside_flags)
+    put_slot_key(mut key, row.pinned_slot)
     match row.pool_digest {
         Some(d) => {
             ir.push(mut key, 1u8)
@@ -2620,7 +2562,15 @@ pub fn saved_proof_entries(inputs: Inputs) -> List[(Bytes, Bytes)] {
         }
     }
     for (_, row) in inputs.proofs {
-        ir.push(mut out, encode_saved_proof_entry(inputs.facts, row))
+        let mut key: Bytes = []
+        put_proof_digest(mut key, row.base)
+        put_proof_digest(mut key, row.own_key)
+        put_slot_key(mut key, row.pinned_slot)
+        let mut value: Bytes = []
+        put_proof_digest(mut value, row.fingerprint)
+        ir.put_word_le(mut value, list.len(row.edges))
+        ir.put_word_le(mut value, list.len(row.callees))
+        ir.push(mut out, (take key, take value))
     }
     take out
 }

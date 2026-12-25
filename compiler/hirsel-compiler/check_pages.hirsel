@@ -90,14 +90,16 @@ const PAGE_ROWS: u64 = 256
 
 type LoanPages {
     record: bool,
-    retained: List[Option[PageRange]],
+    // Keep a dictionary per range. Expand a contract directly into its
+    // consumer, without an intermediate per-function copy.
+    retained: List[Option[(bool, PageRange)]],
     base: u64,
-    saved: List[Option[source.borrow_contract.BorrowContract]],
+    dirty: List[bool],
     reads: List[List[u32]]
 }
 
 fn no_loans() -> LoanPages {
-    LoanPages(record: false, retained: [], base: 0, saved: [], reads: [])
+    LoanPages(record: false, retained: [], base: 0, dirty: [], reads: [])
 }
 
 fn read_loans(
@@ -107,6 +109,7 @@ fn read_loans(
     end: u64,
     answers: List[Digest],
     mut dirty: List[bool],
+    mut propagate: bool,
     mut out: List[List[u32]],
 ) -> bool {
     let mut at = 0u64
@@ -127,6 +130,12 @@ fn read_loans(
                 return false
             }
             if answers[fact - base] != page.table[id].1 {
+                // A direct edit already failed the comparison of every
+                // reader. Only a caller with unchanged text needs another
+                // pass to find readers of its inferred contract.
+                if j != 0 && !dirty[i] {
+                    propagate = true
+                }
                 dirty[i] = true
             }
             if j == 0 {
@@ -172,7 +181,7 @@ fn depends_on_dirty(root: PageRoot, p: u64, dirty: List[bool]) -> bool {
     false
 }
 
-fn compare_range(root: PageRoot, p: u64, bodies: List[Digest], dirty: List[bool]) -> u8 {
+fn compare_range(root: PageRoot, p: u64, bodies: List[Digest]) -> u8 {
     let range = view root.ranges[p]
     let first = p * PAGE_ROWS
     if first >= root.count
@@ -193,7 +202,7 @@ fn compare_range(root: PageRoot, p: u64, bodies: List[Digest], dirty: List[bool]
             return 1
         }
         let i = id - root.base
-        if !list.is_empty(dirty) && dirty[i] || !matches_at(raw, at, bodies[i]) {
+        if !matches_at(raw, at, bodies[i]) {
             return 1
         }
         at += 32
@@ -201,7 +210,7 @@ fn compare_range(root: PageRoot, p: u64, bodies: List[Digest], dirty: List[bool]
     2
 }
 
-fn compare_ranges(root: PageRoot, bodies: List[Digest], dirty: List[bool]) -> Bytes {
+fn compare_ranges(root: PageRoot, bodies: List[Digest]) -> Bytes {
     let n = list.len(root.ranges)
     let workers = native.par_width(n, Some(8))
     let mut states: Bytes = list.with_capacity(n)
@@ -212,7 +221,7 @@ fn compare_ranges(root: PageRoot, bodies: List[Digest], dirty: List[bool]) -> By
                 let mut chunk: Bytes = []
                 let mut p = w
                 while p < n {
-                    list.push(mut chunk, compare_range(root, p, bodies, dirty))
+                    list.push(mut chunk, compare_range(root, p, bodies))
                     p += workers
                 }
                 take chunk
@@ -225,7 +234,7 @@ fn compare_ranges(root: PageRoot, bodies: List[Digest], dirty: List[bool]) -> By
         }
     }
     for p in 0u64 .. n {
-        list.push(mut states, compare_range(root, p, bodies, dirty))
+        list.push(mut states, compare_range(root, p, bodies))
     }
     take states
 }
@@ -251,11 +260,10 @@ fn opening_loans(
     out.base = root.base
     let mut dirty: List[bool] = []
     for i in 0u64 .. n {
-        list.push(mut out.saved, None)
         list.push(mut dirty, false)
     }
     compile_stats.enter(mut timed)
-    let mut states = compare_ranges(root, next.bodies, dirty)
+    let mut states = compare_ranges(root, next.bodies)
     for range in view root.ranges {
         compile_stats.handled(mut timed, 1, list.len(range.reads))
     }
@@ -273,7 +281,6 @@ fn opening_loans(
                     valid = false
                     break
                 }
-                out.saved[i] = Some(ir.dup(range.contracts[key]))
             }
             if valid {
                 continue
@@ -286,7 +293,8 @@ fn opening_loans(
     }
     compile_stats.leave(mut timed, "borrow_values")
     compile_stats.enter(mut timed)
-    let mut more = list.contains(states, 0u8) || list.contains(states, 1u8)
+    let mut propagate = list.contains(states, 0u8)
+    let mut more = propagate || list.contains(states, 1u8)
     while more {
         more = false
         for p in 0u64 .. list.len(states) {
@@ -296,11 +304,20 @@ fn opening_loans(
             let first = p * PAGE_ROWS
             let end = order.min(first + PAGE_ROWS, n)
             if states[p] != 3 {
-                if states[p] == 2 && !depends_on_dirty(root, p, dirty) {
+                if states[p] == 2 && (!propagate || !depends_on_dirty(root, p, dirty)) {
                     continue
                 }
                 let valid = if let Some(page) = decode_reads(root.ranges[p].reads) {
-                    read_loans(page, root.base, first, end, next.bodies, mut dirty, mut out.reads)
+                    read_loans(
+                        page,
+                        root.base,
+                        first,
+                        end,
+                        next.bodies,
+                        mut dirty,
+                        mut more,
+                        mut out.reads,
+                    )
                 } else {
                     false
                 }
@@ -313,7 +330,6 @@ fn opening_loans(
                     continue
                 }
                 states[p] = 3
-                more = true
             }
             for i in first .. end {
                 if dirty[i] {
@@ -328,11 +344,29 @@ fn opening_loans(
                 }
             }
         }
+        propagate = more
     }
     for p in 0u64 .. list.len(states) {
         if states[p] == 2 {
-            list.push(mut out.retained, Some(ir.dup(root.ranges[p])))
+            list.push(mut out.retained, Some((true, ir.dup(root.ranges[p]))))
             compile_stats.handled(mut timed, root.ranges[p].count, 0)
+        } else if states[p] == 3 {
+            let range = view root.ranges[p]
+            list.push(
+                mut out.retained,
+                Some((
+                    false,
+                    PageRange(
+                        loaded: None,
+                        detail: None,
+                        first: range.first,
+                        count: range.count,
+                        reads: [],
+                        values: ir.dup(range.values),
+                        contracts: ir.dup(range.contracts),
+                    ),
+                )),
+            )
         } else {
             list.push(mut out.retained, None)
         }
@@ -340,10 +374,10 @@ fn opening_loans(
     compile_stats.leave(mut timed, "borrow_table_matches")
     for i in 0u64 .. n {
         if dirty[i] {
-            out.saved[i] = None
             out.reads[i] = []
         }
     }
+    out.dirty = take dirty
     take out
 }
 
@@ -365,7 +399,7 @@ fn seal_loans(
         let end = order.min(first + PAGE_ROWS, n)
         let p = first / PAGE_ROWS
         if p < list.len(loans.retained) {
-            if let Some(take kept) = replace(mut loans.retained[p], None) {
+            if let Some((true, take kept)) = replace(mut loans.retained[p], None) {
                 list.push(mut root.ranges, take kept)
                 first = end
                 continue
@@ -414,6 +448,7 @@ fn seal_loans(
         first = end
     }
     next.region = take root
+    loans = no_loans()
     compile_stats.leave(mut timed, "borrow_save")
 }
 
@@ -450,7 +485,7 @@ fn verify_checked_pages(c: Ctx, r: Recording, mut timed: compile_stats.Sections)
     }
     compile_stats.enter(mut timed)
     let answers = body_answers(c, r.next)
-    let states = compare_ranges(root, answers, [])
+    let states = compare_ranges(root, answers)
     let mut verified: Bytes = list.with_capacity(n)
     for p in 0u64 .. list.len(states) {
         let range = view root.ranges[p]
@@ -731,7 +766,7 @@ fn header_contributions(
         return []
     }
     compile_stats.enter(mut timed)
-    let state = compare_range(root, 0, [next.context], [])
+    let state = compare_range(root, 0, [next.context])
     compile_stats.handled(mut timed, 1, list.len(root.ranges[0].reads))
     compile_stats.leave(mut timed, "header_reads")
     if state != 2 {

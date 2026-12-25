@@ -346,15 +346,15 @@ fn join_check(
     if let Some(size) = stats.unsaved {
         prepared_run.note_unsaved_check(mut shared.notes, size)
     }
-    compile_stats.join(
-        mut shared.stats,
-        take stats,
-        if part == TestCheck {
-            "tests"
-        } else {
-            "program"
-        },
-    )
+    let name = if part == TestCheck {
+        "tests"
+    } else {
+        "program"
+    }
+    if let Some(bodies) = stats.met {
+        list.push(mut shared.checks, (clone(name), bodies, stats.proof_digest))
+    }
+    compile_stats.join(mut shared.stats, take stats, name)
     counts.rechecked = compile_stats.rechecked_bodies(shared.stats)
     counts.bodies_reused = compile_stats.reused_bodies(shared.stats, counts.rechecked)
 }
@@ -1253,6 +1253,8 @@ fn settle_reads(
 // What a member's checks proved: `alone` the one without its tests, `tests` the one with them. The
 // rows of both are places in `bytes`. A check starts from its own rows, because only the same
 // program finds every name as it was.
+type PendingRows = NoRows | ProgramRows | TestRows(Bytes)
+
 type SharedProofs {
     loaded: bool,
     unsaved: bool,
@@ -1265,9 +1267,10 @@ type SharedProofs {
     // The rows of `alone`, to save.
     packed: Bytes,
     // The rows that the check with the tests starts from, until it has read them.
-    next: Bytes,
+    next: PendingRows,
     // What the header passes of the check without the tests found.
     headers: check.Handover,
+    checks: List[(String, u64, Option[Inline[u32, 8]])],
     // The phases of the checks so far, each from where the last ended, and their account.
     phases: List[(String, u64)],
     stats: compile_stats.CheckStats,
@@ -1287,8 +1290,9 @@ fn no_shared_proofs(observe: bool, started: u64) -> SharedProofs {
         alone: check.no_checkpoint(),
         tests: check.no_checkpoint(),
         packed: [],
-        next: [],
+        next: NoRows,
         headers: check.no_handover(),
+        checks: [],
         phases: [],
         stats: compile_stats.no_check_stats(),
         sections: compile_stats.sections_from(observe, started),
@@ -1323,11 +1327,19 @@ fn unpack_rows(data: Bytes) -> check.Checkpoint {
     }
 }
 
+fn pending_rows(mut shared: SharedProofs) -> Option[check.Checkpoint] {
+    match replace(mut shared.next, NoRows) {
+        NoRows => None,
+        ProgramRows => Some(unpack_rows(shared.packed)),
+        TestRows(take data) => Some(unpack_rows(data)),
+    }
+}
+
 // The proofs the check of `part` starts from. For the tests, those of the check without them serve
 // better only when that check made more anew than there are proofs of tests.
 fn lend_proofs(mut shared: SharedProofs, part: CheckPart) -> check.Checkpoint {
-    if !list.is_empty(shared.next) {
-        let mut ready = unpack_rows(replace(mut shared.next, []))
+    if let Some(take rows) = pending_rows(mut shared) {
+        let mut ready = take rows
         ready.blob = replace(mut shared.bytes, [])
         return take ready
     }
@@ -1394,27 +1406,153 @@ fn settle_proofs(
         // Reading the tests needs room, and rows take several times that of their encoding.
         let mut next = lend_proofs(mut shared, TestCheck)
         shared.bytes = replace(mut next.blob, [])
-        shared.next = pack_rows(mut next)
+        // The freshly checked program is already packed for publication.
+        // Reuse that encoding if it is also the starting point for the tests.
+        shared.next = if shared.lent_alone {
+            ProgramRows
+        } else {
+            TestRows(pack_rows(mut next))
+        }
     } else {
         shared.tests = replace(mut made, check.no_checkpoint())
     }
+}
+
+// The authenticated row separately binds the capture root and the actual
+// writer. Include the override pin, library and the full selection here.
+fn check_request_key(
+    cache: WatchCheckCache,
+    library: Library,
+    member: String,
+    requested: Option[String],
+    limit: Option[u64],
+    programs: List[compiler_flags_core.AppProgram],
+) -> Option[Bytes] {
+    let codec: std.codec.Codec[
+        (Bytes, Bytes, String, Option[String], Option[u64], List[compiler_flags_core.AppProgram]),
+    ] = std.codec.of()
+    let mut key: Bytes = []
+    if let Error(
+        _,
+    ) = std.codec.encode(
+        codec,
+        mut key,
+        (
+            cache_pin(cache),
+            library_digest(library),
+            clone(member),
+            clone(requested),
+            limit,
+            clone(programs),
+        ),
+    ) {
+        return None
+    }
+    Some(standalone.sha256_bytes(key))
+}
+
+fn accepted_check(
+    key: Option[Bytes],
+    outcome: PackageOutcome,
+    shared: SharedProofs,
+) -> Option[prepared_run.CheckArtifact] {
+    let Some(key) = view key else {
+        return None
+    }
+    let Accepted(counts, _) = view outcome else {
+        return None
+    }
+    if !list.is_empty(counts.advice)
+        || counts.notes != ""
+        || shared.notes != ""
+        || list.is_empty(shared.checks) {
+        return None
+    }
+    Some(prepared_run.CheckArtifact(
+        key: clone(key),
+        files: counts.files,
+        source_bytes: counts.source_bytes,
+        definitions: counts.checked_definitions,
+        bodies: shared.stats.met?,
+        checks: clone(shared.checks),
+    ))
+}
+
+fn kept_check_row(
+    name: String,
+    bodies: u64,
+    digest: Option[Inline[u32, 8]],
+) -> compile_stats.CheckRow {
+    compile_stats.CheckRow(
+        name: clone(name),
+        reused: bodies,
+        rechecked: 0,
+        attempts: 0,
+        proofs_decoded: 0,
+        proof_bytes: 0,
+        proof_digest: digest,
+    )
+}
+
+fn restored_check(
+    cache: WatchCheckCache,
+    root: String,
+    key: Bytes,
+    source: self_host.Content,
+    started: u64,
+    mut sections: compile_stats.Sections,
+) -> Option[PackageOutcome] waits {
+    let store = member_store(cache, None)?
+    if !owned_store(store) {
+        return None
+    }
+    compile_stats.enter(mut sections)
+    let held = prepared_run.exact_check(store, root, key, mut sections)
+    compile_stats.leave(mut sections, "history_read")
+    let Some(saved) = view held else {
+        return None
+    }
+    if let Error(why) = store_source(cache, source) {
+        return Some(Failed(65, take why))
+    }
+    let mut counts = unit_counts([], root)
+    counts.files = saved.files
+    counts.source_bytes = saved.source_bytes
+    counts.checked_definitions = saved.definitions
+    counts.bodies_reused = Some(saved.bodies)
+    let observed = sections.enabled
+    finish_restored(mut counts, replace(mut sections, compile_stats.sections(false)), started, None)
+    if observed {
+        let mut checks: List[compile_stats.CheckRow] = []
+        for (name, bodies, digest) in saved.checks {
+            list.push(mut checks, kept_check_row(name, bodies, digest))
+        }
+        counts
+            .invalidation = Some(compile_stats.Invalidation(
+            total: kept_check_row("", saved.bodies, None),
+            reasons: [],
+            paths: [],
+            checks: take checks,
+        ))
+    }
+    Some(Accepted(take counts, []))
 }
 
 fn keep_proofs(
     cache: WatchCheckCache,
     owner: String,
     root: String,
+    take accepted: Option[prepared_run.CheckArtifact],
     mut shared: SharedProofs,
 ) waits {
-    let mut proofs = if list.is_empty(shared.next) {
-        replace(mut shared.tests, check.no_checkpoint())
-    } else {
-        unpack_rows(replace(mut shared.next, []))
+    let mut proofs = match pending_rows(mut shared) {
+        Some(take ready) => take ready,
+        None => replace(mut shared.tests, check.no_checkpoint()),
     }
     if list.is_empty(proofs.proofs) {
         proofs = replace(mut shared.alone, check.no_checkpoint())
     }
-    if !shared.unsaved || list.is_empty(proofs.bodies) {
+    if !shared.unsaved && option.is_none(view accepted) || list.is_empty(proofs.bodies) {
         return
     }
     proofs.blob = replace(mut shared.bytes, [])
@@ -1429,13 +1567,12 @@ fn keep_proofs(
         native.no_lowering(),
         replace(mut shared.packed, []),
     )
-    let _ = prepared_run.save_revision(
+    let _ = prepared_run.save_checked(
         store,
         identity,
         root,
-        None,
-        (prepared_run.no_pages(), take facts),
-        None,
+        take facts,
+        take accepted,
         mut shared.notes,
         mut shared.stats.sections,
     )
