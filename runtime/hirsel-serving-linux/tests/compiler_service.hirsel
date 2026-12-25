@@ -1,12 +1,261 @@
+// SHA-256 of no bytes (FIPS 180-4).
+const law_empty: Inline[
+    u64,
+    4,
+] = [0x141cfc9842c4b0e3, 0x24b96f99c8f4fb9a, 0x4c939b64e441ae27, 0x55b852781b9995a4]
+
+@private_kernel
+fn law_check(ok: bool, code: u64) noalloc {
+    if !ok {
+        let stop = rt.syscall(231, code)
+    }
+}
+
+@private_kernel
+fn law_digest(data: u64, n: u64, out: u64) noalloc {
+    let hash = rt.stack_alloc(bytes[WorkerHash], 8)
+    worker_hash_reset(hash)
+    worker_hash(hash, data, n)
+    worker_digest(hash, out)
+}
+
+// The refusal of a request that is not the one its key names, at `reply`.
+@private_kernel
+fn law_refused(reply: u64) -> bool noalloc {
+    let text = reply + bytes[WorkerResponse]
+    let mut same = rt.load8(reply) == 10
+        && rt.load64(reply + rt.offset_of(WorkerResponse, length)) == 30
+    let mut i = 0
+    while i < 30 {
+        same = same && rt.load8(text + i) == rt.load8(rt.global(worker_unmatched) + i)
+        i = i + 1
+    }
+    same
+}
+
+// Start a call in the first record. `peer` is the caller's end of its stream.
+@private_kernel
+fn law_call(s: u64, key: u64, n: u64) -> u64 noalloc {
+    let service = rt.borrow_mut(WorkerService, s)
+    let job = service.jobs
+    let pair = rt.stack_alloc(8, 8)
+    law_check(rt.syscall(53, 1, 1, 0, pair) == 0, 40)
+    rt.zero(job, bytes[WorkerJob])
+    let j = rt.borrow_mut(WorkerJob, job)
+    j.phase = KeyLength
+    j.op = 5
+    j.call = rt.load32(pair)
+    j.deadline = worker_deadline(s)
+    service.live = 1
+    let peer = rt.load32(pair + 4)
+    let head = rt.stack_alloc(40, 8)
+    rt.store64(head, n + 32)
+    rt.copy(head + 8, key, 32)
+    law_check(rt.syscall(1, peer, head, 40) == 40, 41)
+    peer
+}
+
+// Send `n` bytes under `key`, whose reply is kept. Nothing comes back before the last byte.
+// Then an honest caller gets the kept reply, and any other the refusal.
+@private_kernel
+fn law_kept(s: u64, kept: u64, key: u64, body: u64, n: u64, honest: bool) noalloc {
+    let service = rt.borrow(WorkerService, s)
+    let job = service.jobs
+    let j = rt.borrow(WorkerJob, job)
+    let got = rt.stack_alloc(64, 8)
+    let peer = law_call(s, key, n)
+    if n != 0 {
+        law_check(rt.syscall(1, peer, body, n - 1) == n - 1 || n == 1, 42)
+        worker_key(s, job)
+        law_check(in_phase(j.phase, VerifyKept), 43)
+        law_check(worker_receive(peer, got, 64) == 0 - 1, 44)
+        law_check(rt.syscall(1, peer, body + n - 1, 1) == 1, 45)
+        worker_absorb(s, job)
+    } else {
+        worker_key(s, job)
+    }
+    law_check(in_phase(j.phase, Replying), 46)
+    worker_send(s, job)
+    let size = worker_receive(peer, got, 64)
+    if honest {
+        law_check(size == 17 && rt.load8(got) == 0 && rt.load64(got + 9) == 0x7065636e6f74706b, 47)
+    } else {
+        law_check(size == 30 + bytes[WorkerResponse] && law_refused(got), 48)
+    }
+    law_check(worker_receive(peer, got, 64) == 0, 49)
+    law_check(service.live == 0 && rt.borrow(WorkerReply, kept).refs == 1, 50)
+    let closed = rt.syscall(3, peer)
+}
+
+// An empty request under `key`, first as a leader's and then as its follower's.
+@private_kernel
+fn law_empty_request(s: u64, key: u64, idle: u64, honest: bool) noalloc {
+    let service = rt.borrow_mut(WorkerService, s)
+    let job = service.jobs
+    let next = job + bytes[WorkerJob]
+    let leader = rt.borrow_mut(WorkerJob, job)
+    let j = rt.borrow_mut(WorkerJob, next)
+    rt.zero(job, 2 * bytes[WorkerJob])
+    leader.op = 5
+    leader.data = service.scratch
+    worker_hash_reset(job + rt.offset_of(WorkerJob, hash))
+    rt.copy(job + rt.offset_of(WorkerJob, key), key, 32)
+    worker_header(s, job)
+    if honest {
+        law_check(leader.agreed == 1 && in_phase(leader.phase, RequestBytes), 51)
+    } else {
+        law_check(leader.agreed == 0 && in_phase(leader.phase, Replying), 52)
+        law_check(law_refused(leader.reply), 53)
+    }
+
+    leader.phase = AwaitExit
+    leader.agreed = 1
+    leader.call = idle
+    leader.deadline = worker_deadline(s)
+    j.op = 5
+    j.call = idle
+    rt.copy(next + rt.offset_of(WorkerJob, key), key, 32)
+    service.live = 2
+    worker_follow(s, next, job)
+    worker_turn(s)
+    // Nothing else wakes this turn before the time limit.
+    law_check(worker_now() + 5000000000 < leader.deadline, 58)
+    if honest {
+        law_check(in_phase(j.phase, AwaitReply), 54)
+    } else {
+        law_check(in_phase(j.phase, Replying) && law_refused(j.reply), 55)
+    }
+    service.live = 0
+}
+
+// A key is only a claim. No reply leaves before the whole request has been hashed and agrees
+// with it, however little of a request there is.
+@private_kernel
+fn law_forged_keys() noalloc {
+    let s = rt.stack_alloc(bytes[WorkerService], 8)
+    let limits = rt.stack_alloc(bytes[WorkerLimits], 8)
+    let object = rt.stack_alloc(bytes[WorkerReply], 8)
+    let reply = rt.stack_alloc(24, 8)
+    let key = rt.stack_alloc(32, 8)
+    let pair = rt.stack_alloc(8, 8)
+    rt.zero(s, bytes[WorkerService])
+    rt.zero(limits, bytes[WorkerLimits])
+    let l = rt.borrow_mut(WorkerLimits, limits)
+    l.raw_bytes = 65536
+    l.wall_ms = 10000
+    let arena = rt.syscall(9, 0, 262144, 3, 34, 0 - 1, 0)
+    law_check(!bad(arena) && rt.syscall(53, 1, 1, 0, pair) == 0, 56)
+    let idle = rt.load32(pair)
+    let service = rt.borrow_mut(WorkerService, s)
+    service.channel = idle
+    service.stop = idle
+    service.limits = limits
+    service.known = 1
+    service.count = 2
+    service.scratch = arena
+    service.kept = arena + 65536
+    service.jobs = arena + 131072
+    service.polls = arena + 139264
+    service.tokens = arena + 143360
+    let body = arena + 147456
+
+    rt.store8(reply, 0)
+    rt.store64(reply + 1, 8)
+    rt.store64(reply + 9, 0x7065636e6f74706b)
+    let r = rt.borrow_mut(WorkerReply, object)
+    r.refs = 1
+    r.size = 0
+    r.seat = 0
+    r.reply = reply
+    r.end = 17
+    let row = rt.borrow_mut(WorkerKept, service.kept)
+    let mut i = 0
+    while i < 8192 {
+        rt.store8(body + i, i * 131 + (i >> 8) + 17)
+        i = i + 1
+    }
+
+    let mut size = 0
+    while size <= 4096 {
+        law_digest(body, size, key)
+        law_check(size != 0 || worker_same(key, rt.global(law_empty)), 57)
+        let j = rt.borrow_mut(WorkerJob, service.jobs)
+        j.op = 5
+        rt.copy(service.jobs + rt.offset_of(WorkerJob, key), key, 32)
+        worker_name(s, service.jobs, service.kept + rt.offset_of(WorkerKept, key))
+        row.reply = object
+        law_kept(s, object, key, body, size, true)
+        law_kept(s, object, key, body, size + 1, false)
+        if size != 0 {
+            law_kept(s, object, key, body, 0, false)
+            law_kept(s, object, key, body, size - 1, false)
+            let mut bit = 0
+            while bit < size * 8 {
+                let at = body + (bit >> 3)
+                let was = rt.load8(at)
+                rt.store8(at, was ^ (1 << (bit & 7)))
+                law_kept(s, object, key, body, size, false)
+                rt.store8(at, was)
+                bit = bit + 1 + size * 8 / 64
+            }
+        }
+        size = if size < 2 {
+            size + 1
+        } else if size == 2 {
+            55
+        } else if size < 57 || size == 63 || size == 64 {
+            size + 1
+        } else if size == 57 {
+            63
+        } else if size == 65 {
+            4096
+        } else {
+            4097
+        }
+    }
+
+    law_empty_request(s, rt.global(law_empty), idle, true)
+    law_empty_request(s, key, idle, false)
+    let closed = rt.syscall(3, idle) | rt.syscall(3, rt.load32(pair + 4))
+    let unmapped = rt.syscall(11, arena, 262144)
+}
+
 // The supervisor image of runtime/hirsel-direct-shells/tests/compiler.c. Descriptor 0 holds
 // the limits, 3 the program's stream, 4 the worker image, 5 an optional cgroup directory
 // and 6 the toolchain.
 @private_kernel
 pub fn hirsel_core_compiler_service_tests(argc: u64, argv: u64, envp: u64) -> i32 noalloc {
+    law_forged_keys()
     let limits = rt.stack_alloc(104, 8)
     let n = rt.syscall(0, 0, limits, 104)
-    let root = if bad(rt.syscall(72, 5, 1)) { 0 } else { 5 }
-    let image = if bad(rt.syscall(72, 4, 1)) { 0 } else { 4 }
-    let toolchain = if bad(rt.syscall(72, 6, 1)) { 0 } else { 6 }
-    if n == 104 && hirsel_core_compiler_service(3, worker_signals(), root, image, toolchain, image, image, limits) { 0i32 } else { 1i32 }
+    let root = if bad(rt.syscall(72, 5, 1)) {
+        0
+    } else {
+        5
+    }
+    let image = if bad(rt.syscall(72, 4, 1)) {
+        0
+    } else {
+        4
+    }
+    let toolchain = if bad(rt.syscall(72, 6, 1)) {
+        0
+    } else {
+        6
+    }
+    if n == 104
+        && hirsel_core_compiler_service(
+            3,
+            worker_signals(),
+            root,
+            image,
+            toolchain,
+            image,
+            image,
+            limits,
+        ) {
+        0i32
+    } else {
+        1i32
+    }
 }

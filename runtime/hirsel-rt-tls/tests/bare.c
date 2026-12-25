@@ -108,7 +108,58 @@ static void check_sha256_stream_and_unaligned(void) {
     }
 }
 
+struct ht_connection {
+    ht_result drain, step;
+    int steps;
+};
+
+static ht_result law_drain(ht_connection *c, ht_output out) {
+    (void)out;
+    return c->drain;
+}
+
+static ht_result law_step(ht_connection *c, ht_input in, ht_output out) {
+    (void)in, (void)out;
+    c->steps++;
+    return c->step;
+}
+
+// Whatever sizes a provider reports, `hirsel_core_tls_advance` passes on only sizes within
+// its caller's spans, and never offers the handshake a span outside them.
+static void check_tls_spans(void) {
+    const size_t sizes[] = {0, 1, 2, 63, 64, 65, 16384, SIZE_MAX / 2, SIZE_MAX - 64, SIZE_MAX - 63,
+                            SIZE_MAX - 1, SIZE_MAX};
+    const size_t count = sizeof sizes / sizeof *sizes;
+    byte in[2], out[64];
+    for (int status = HT_NEED_INPUT; status <= HT_ERROR; status++)
+        for (size_t i = 0; i < count; i++)
+            for (size_t j = 0; j < count; j++)
+                for (size_t k = 0; k < count; k++) {
+                    size_t held = sizes[i], wire = sizes[j], used = sizes[k];
+                    ht_connection c = {
+                        .drain = {.status = status, .wire_produced = held},
+                        .step = {.status = HT_NEED_INPUT, .consumed = used, .wire_produced = wire},
+                    };
+                    ht_result r = hirsel_core_tls_advance(&c, (ht_input){in, sizeof in},
+                                                          (ht_output){out, sizeof out}, law_drain, law_step);
+                    bool stepped = status == HT_READY && held < sizeof out;
+                    bool broken = held > sizeof out ||
+                                  (stepped && (wire > sizeof out - held || used > sizeof in));
+                    assert(c.steps == stepped);
+                    if (broken) {
+                        assert(r.status == HT_ERROR && !r.consumed && !r.wire_produced);
+                    } else if (stepped) {
+                        assert(r.status == HT_NEED_INPUT && r.consumed == used);
+                        assert(r.wire_produced == held + wire);
+                    } else {
+                        assert(r.status == (status == HT_READY ? HT_NEED_OUTPUT : (ht_status)status));
+                        assert(!r.consumed && r.wire_produced == held);
+                    }
+                }
+}
+
 int main(void) {
+    check_tls_spans();
     byte data[10241];
     byte *p = data + 1;
     for (int i = 0; i < 10240; i++) p[i] = i % 251;

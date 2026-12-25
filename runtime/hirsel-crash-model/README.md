@@ -6,7 +6,7 @@ The W2 Direct shell for Store and Runner campaigns comes from
 Build the [native test driver](../hirsel-native-tests/README.md) and put
 `rt-build` in its tools directory. Pass an absolute path to a Hirsel CLI
 with foreign header inspection and Foreign test grants.
-The `crash` mode requires an executed pass for each of the 14 laws. To keep
+The `crash` mode requires an executed pass for each law it names. To keep
 just the staged package, ABI header and provider objects, use `crash-build`
 and read the output path on stderr.
 
