@@ -790,6 +790,43 @@ static void concurrent_spawn_reuse(Context *ctx) {
     hirsel_core_limit_exit(ctx);
 }
 
+// Exercise nested limit payers and escaping charges once the 96-byte tiny slab is open.
+static uint8_t tiny_slab_payers(Context *ctx, void *result, void *input) {
+    (void)input;
+    void *fill[72];
+    for (unsigned i = 0; i < 72; ++i) {
+        fill[i] = hirsel_core_alloc(ctx, NULL, 64, 8, 64, false, 0).pointer;
+        assert(fill[i]);
+    }
+    // Now tiny_slab is open; first limit_enter takes from tiny_slab via take_slot fallback,
+    // subsequent iterations reuse popped free-list slots in funded_from.
+    assert(hirsel_core_limit_enter(ctx, 4096).pointer);
+    void *escaped[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(hirsel_core_limit_enter(ctx, 512).pointer);
+        escaped[i] = hirsel_core_alloc(ctx, NULL, 64, 8, 256, false, 0).pointer;
+        assert(escaped[i]);
+        HirselCoreAllocation over = hirsel_core_frame_admit(ctx, 257, false);
+        assert(!over.pointer && over.capacity.available == 256 && over.capacity.requested == 257);
+        hirsel_core_limit_exit(ctx);
+    }
+    // Reuse recycled non-escaping payers while the 4 escaping payers remain pinned.
+    for (unsigned i = 0; i < 16; ++i) {
+        assert(hirsel_core_limit_enter(ctx, 256).pointer);
+        assert(hirsel_core_frame_admit(ctx, 256, false).pointer);
+        hirsel_core_frame_refund(ctx, 256);
+        hirsel_core_limit_exit(ctx);
+    }
+    assert(!hirsel_core_frame_admit(ctx, 3073, false).pointer);
+    for (unsigned i = 0; i < 4; ++i) hirsel_core_free(escaped[i], 256);
+    assert(hirsel_core_frame_admit(ctx, 4096, false).pointer);
+    hirsel_core_frame_refund(ctx, 4096);
+    hirsel_core_limit_exit(ctx);
+    for (unsigned i = 0; i < 72; ++i) hirsel_core_free(fill[i], 64);
+    *(Word *)result = 1;
+    return 0;
+}
+
 enum { Held = 440 };
 static Word *held[Held];
 
@@ -903,6 +940,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     idle_stack(ctx, true);
     stack_isolation(ctx);
     concurrent_spawn_reuse(ctx);
+    assert(join(ctx, spawn(ctx, tiny_slab_payers, 0)) == 1);
     freed_by_another_task(ctx);
     live_stacks(ctx);
     return 0;
