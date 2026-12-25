@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -515,6 +516,34 @@ static uint8_t recorded(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t named_packets(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Buffer root = {"test", 4, 4}, path = {"packet.sock", 11, 11};
+    Word endpoint[] = {(Word)&root, (Word)&path};
+    Word sender = ok(hirsel_core_host_io(ctx, 247, 2, NULL, 0, 0));
+    Word old = 0;
+    for (unsigned generation = 0; generation < 2; generation++) {
+        Word receiver = ok(hirsel_core_host_io(ctx, 247, 2, endpoint, 1, 0));
+        for (unsigned i = 0; i < 3; i++) {
+            uint8_t bytes[] = {generation, i, 42}, got[2];
+            Buffer data = {bytes, sizeof bytes, sizeof bytes}, dst = {got, 0, sizeof got};
+            Word send[] = {(Word)&root, (Word)&path, (Word)&data, 0, 0, 0};
+            Word receive[] = {(Word)&dst, 0, 0, 0};
+            ok(hirsel_core_host_io(ctx, 247, sender, send, 4, 0));
+            Outcome r = hirsel_core_host_io(ctx, 247, receiver, receive, 5, 0);
+            assert(ok(r) == sizeof bytes && r.written == sizeof got && dst.len == sizeof got);
+            assert(!memcmp(got, bytes, sizeof got));
+        }
+        assert(!unlink("packet.sock"));
+        if (old) hirsel_core_socket_drop(ctx, old);
+        old = receiver;
+    }
+    hirsel_core_socket_drop(ctx, old);
+    hirsel_core_socket_drop(ctx, sender);
+    return 0;
+}
+
 int main(void) {
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input, 0, run));
@@ -529,6 +558,15 @@ int main(void) {
     live[7] = (Word)timed;
     live[8] = 3;
     assert(!hirsel_core_os_run(live, 0, recorded));
+    Word unix_rules[][11] = {
+        {5, 4, 0, 0, (Word)"test/proc/self/cwd", 18},
+        {4 | (2 << 8), 4, 0, 0, (Word)"testpacket.sock", 15},
+        {4 | (3 << 8), 4, 0, 0, (Word)"testpacket.sock", 15}
+    };
+    live[9] = (Word)unix_rules;
+    live[10] = 3;
+    assert(!hirsel_core_os_run(live, 0, named_packets));
+    puts("Named datagrams follow rebinds and preserve truncated lengths");
     puts("Direct UDP rejects unauthorized DSCP batches before issue and preserves ECN");
     puts("Served ConnectUnix alarm, grants, deadline, stream I/O, release and reply validation passed");
     puts("Served ListenUnix and AcceptUnix grants, refusal, exhaustion, stream and release passed");

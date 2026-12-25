@@ -4,7 +4,35 @@ const link_meetings: Inline[u64,2] = [0, 0]
 struct LinkMeeting {
     next: u64, token: Inline[u64,2], expiry: u64, side: u64, refs: u64, room: u64
 }
-struct LinkQueue { first: u64, last: u64, count: u64, used: u64, closed: u64 }
+type LinkQueue {
+    first: u64,
+    last: u64,
+    count: u64,
+    used: u64,
+    closed: u64,
+    reader: u64,
+    writer: u64,
+    spare: u64
+}
+
+@private_kernel
+fn link_notify(slot: u64) noalloc {
+    let ticket = rt.load64(slot)
+    if ticket != 0 {
+        rt.store64(slot, 0)
+        c_void.hirsel_core_link_wake(rt.load64(ticket), ticket + 8)
+    }
+}
+
+@private_kernel
+fn link_finish(queue: u64) noalloc {
+    let q = rt.borrow_mut(LinkQueue, queue)
+    q.closed = 1
+    link_notify(queue + rt.offset_of(LinkQueue, reader))
+    link_notify(queue + rt.offset_of(LinkQueue, writer))
+    c_void.free(q.spare)
+    q.spare = 0
+}
 
 @private_kernel
 fn link_drain(queue: u64) noalloc {
@@ -17,7 +45,7 @@ fn link_drain(queue: u64) noalloc {
     q.last = 0
     q.count = 0
     q.used = 0
-    q.closed = 1
+    link_finish(queue)
 }
 
 @private_kernel
@@ -74,6 +102,7 @@ fn link_meet(token: u64, side: u64, room: u64) -> u64 noalloc {
             m.refs = 2
             if room < m.room {
                 m.room = room
+                link_notify(link_queue(found, m.side, true) + rt.offset_of(LinkQueue, writer))
             }
         }
     } else {
@@ -123,8 +152,7 @@ fn link_queue_close(pair: u64, side: u64, mask: u64, drop: bool) noalloc {
         link_drain(link_queue(pair, side, false))
     }
     if (mask & 2) != 0 {
-        let q = rt.borrow_mut(LinkQueue, link_queue(pair, side, true))
-        q.closed = 1
+        link_finish(link_queue(pair, side, true))
     }
     if drop {
         let m = rt.borrow_mut(LinkMeeting, pair)
@@ -152,10 +180,16 @@ fn link_push(queue: u64, room: u64, buf: u64) -> u64 noalloc {
     } else if q.count >= 256 || q.used > room - n {
         10
     } else {
-        let p = c.calloc(1, 16 + n)
+        let mut p = q.spare
+        q.spare = 0
+        if p == 0 || rt.load64(p + 8) < n {
+            c_void.free(p)
+            p = c.calloc(1, 16 + n)
+        }
         if p == 0 {
             5
         } else {
+            rt.store64(p, 0)
             rt.store64(p + 8, n)
             if n != 0 {
                 rt.copy(p + 16, rt.load64(buf), n)
@@ -168,6 +202,7 @@ fn link_push(queue: u64, room: u64, buf: u64) -> u64 noalloc {
             q.last = p
             q.count = q.count + 1
             q.used = q.used + n
+            link_notify(queue + rt.offset_of(LinkQueue, reader))
             0
         }
     }
@@ -180,6 +215,8 @@ fn link_local(ctx: u64, end: u64, buf: u64, sending: bool, site: u64) -> Outcome
     let queue = link_queue(pair, e.side, sending)
     let table = rt.global(link_meetings)
     let mut code = 10
+    let ticket = rt.stack_alloc(32, 8)
+    let slot = queue + if sending { rt.offset_of(LinkQueue, writer) } else { rt.offset_of(LinkQueue, reader) }
     let mut frame = 0
     while code == 10 && c.hirsel_core_poll_cancel(ctx, site) == 0u8 {
         link_lock(table)
@@ -198,14 +235,22 @@ fn link_local(ctx: u64, end: u64, buf: u64, sending: bool, site: u64) -> Outcome
             }
             q.count = q.count - 1
             q.used = q.used - rt.load64(frame + 8)
+            link_notify(queue + rt.offset_of(LinkQueue, writer))
             code = 0
         } else if q.closed != 0 {
             code = 3
         }
-        link_unlock(table)
         if code == 10 {
-            link_pause(ctx, 0, 0)
+            let deadline = if m.expiry == 0 { 0xffffffffffffffff } else { m.expiry }
+            rt.store64(ticket, ctx)
+            rt.zero(ticket + 8, 24)
+            rt.store64(slot, ticket)
+            link_unlock(table)
+            c_void.hirsel_core_link_park(ctx, ticket + 8, deadline)
+            link_lock(table)
+            rt.store64(slot, 0)
         }
+        link_unlock(table)
     }
     if code == 10 {
         cancelled()
@@ -213,7 +258,15 @@ fn link_local(ctx: u64, end: u64, buf: u64, sending: bool, site: u64) -> Outcome
         link_status(code)
     } else {
         let r = link_output(ctx, buf, frame + 16, rt.load64(frame + 8))
-        c_void.free(frame)
+        link_lock(table)
+        let q = rt.borrow_mut(LinkQueue, queue)
+        if q.closed == 0 && q.used + rt.load64(frame + 8) <= rt.borrow(LinkMeeting, pair).room {
+            c_void.free(q.spare)
+            q.spare = frame
+        } else {
+            c_void.free(frame)
+        }
+        link_unlock(table)
         r
     }
 }

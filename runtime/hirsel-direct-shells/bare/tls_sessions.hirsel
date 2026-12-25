@@ -19,19 +19,25 @@ type TlsCache {
     rows: Inline[u64, 256]
 }
 
-// A connection's own session holds the resumption master secret. A retained
-// one holds a ticket's PSK, with the ticket's `size` bytes after the row.
-// `until` is the earliest certificate end in the verified chain, as tls_date
-// writes it. `algorithm` and `peer` describe the leaf that was verified.
 type TlsSession {
-    next: u64,
     cache: u64,
     scope: Inline[u64, 4],
     suite: u64,
     secret: Inline[u64, 6],
-    until: u64,
+    certificate_end_ms: u64,
+    algorithm: u64,
+    peer: Inline[u64, 4]
+}
+
+// Ticket bytes follow this header. Only the derived PSK enters the cache.
+type TlsCachedTicket {
+    next: u64,
+    scope: Inline[u64, 4],
+    suite: u64,
+    secret: Inline[u64, 6],
     algorithm: u64,
     peer: Inline[u64, 4],
+    certificate_end_ms: u64,
     received: u64,
     expires: u64,
     age_add: u64,
@@ -80,8 +86,16 @@ fn tls_cache_unlock(cache: u64) noalloc {
 @private_kernel
 fn tls_free_session(session: u64) noalloc {
     if session != 0 {
-        let s = rt.borrow(TlsSession, session)
-        rt.wipe(session, bytes[TlsSession] + s.size)
+        rt.wipe(session, bytes[TlsSession])
+        c_void.free(session)
+    }
+}
+
+@private_kernel
+fn tls_free_ticket(session: u64) noalloc {
+    if session != 0 {
+        let s = rt.borrow(TlsCachedTicket, session)
+        rt.wipe(session, bytes[TlsCachedTicket] + s.size)
         c_void.free(session)
     }
 }
@@ -91,7 +105,7 @@ fn tls_free_sessions(first: u64) noalloc {
     let mut p = first
     while p != 0 {
         let next = rt.load64(p)
-        tls_free_session(p)
+        tls_free_ticket(p)
         p = next
     }
 }
@@ -99,18 +113,18 @@ fn tls_free_sessions(first: u64) noalloc {
 // Unlink the row's expired sessions onto `dead`. With a scope, also unlink
 // and return its newest live session. The caller holds the lock.
 @private_kernel
-fn tls_sweep(cache: u64, row: u64, scope: u64, at: u64, today: u64, dead: u64) -> u64 noalloc {
+fn tls_sweep(cache: u64, row: u64, scope: u64, at: u64, dead: u64) -> u64 noalloc {
     let q = rt.borrow_mut(TlsCache, cache)
     let mut link = cache + rt.offset_of(TlsCache, rows) + row * 8
     let mut found = 0
     while rt.load64(link) != 0 {
         let p = rt.load64(link)
-        let s = rt.borrow_mut(TlsSession, p)
-        let live = s.received <= at && at < s.expires && today != 0 && today <= s.until
+        let s = rt.borrow_mut(TlsCachedTicket, p)
+        let live = s.received <= at && at < s.expires
         let chosen = live
             && found == 0
             && scope != 0
-            && same(p + rt.offset_of(TlsSession, scope), scope, 32)
+            && same(p + rt.offset_of(TlsCachedTicket, scope), scope, 32)
         if live && !chosen {
             if s.expires < q.soonest {
                 q.soonest = s.expires
@@ -118,7 +132,7 @@ fn tls_sweep(cache: u64, row: u64, scope: u64, at: u64, today: u64, dead: u64) -
             link = p
         } else {
             rt.store64(link, s.next)
-            q.used = q.used - bytes[TlsSession] - s.size
+            q.used = q.used - bytes[TlsCachedTicket] - s.size
             if chosen {
                 s.next = 0
                 found = p
@@ -138,9 +152,8 @@ fn tls_take_session(session: u64) -> u64 noalloc {
     let dead = rt.stack_alloc(8, 8)
     rt.store64(dead, 0)
     let at = tls_ticket_time()
-    let today = tls_today()
     tls_cache_lock(cache)
-    let found = tls_sweep(cache, rt.load8(scope), scope, at, today, dead)
+    let found = tls_sweep(cache, rt.load8(scope), scope, at, dead)
     tls_cache_unlock(cache)
     tls_free_sessions(rt.load64(dead))
     found
@@ -149,9 +162,8 @@ fn tls_take_session(session: u64) -> u64 noalloc {
 @private_kernel
 fn tls_retain(cache: u64, session: u64) noalloc {
     let q = rt.borrow_mut(TlsCache, cache)
-    let s = rt.borrow_mut(TlsSession, session)
-    let charge = bytes[TlsSession] + s.size
-    let today = tls_today()
+    let s = rt.borrow_mut(TlsCachedTicket, session)
+    let charge = bytes[TlsCachedTicket] + s.size
     let dead = rt.stack_alloc(8, 8)
     rt.store64(dead, 0)
     tls_cache_lock(cache)
@@ -159,7 +171,7 @@ fn tls_retain(cache: u64, session: u64) noalloc {
         q.soonest = 0xffffffffffffffff
         let mut row = 0
         while row < 256 {
-            let none = tls_sweep(cache, row, 0, s.received, today, dead)
+            let none = tls_sweep(cache, row, 0, s.received, dead)
             row = row + 1
         }
     }
@@ -170,7 +182,7 @@ fn tls_retain(cache: u64, session: u64) noalloc {
     } else {
         let link = cache
             + rt.offset_of(TlsCache, rows)
-            + rt.load8(session + rt.offset_of(TlsSession, scope)) * 8
+            + rt.load8(session + rt.offset_of(TlsCachedTicket, scope)) * 8
         s.next = rt.load64(link)
         rt.store64(link, session)
         q.used = q.used + charge
@@ -265,7 +277,7 @@ fn tls_new_session(
             if p != 0 {
                 let s = rt.borrow_mut(TlsSession, p)
                 s.cache = cache
-                s.until = 0xffffffffffffffff
+                s.certificate_end_ms = 0xffffffffffffffff
                 if hash_bytes(32, rt.load64(offers), rt.load64(offers + 8), text + 56)
                     && hash_bytes(32, text, 88 + size, p + rt.offset_of(TlsSession, scope)) {
                     r = result(p, 0, 0)
@@ -281,7 +293,7 @@ fn tls_new_session(
 @private_kernel
 fn tls_drop_offer(stream: u64) noalloc {
     let s = rt.borrow_mut(TlsStream, stream)
-    tls_free_session(s.offer)
+    tls_free_ticket(s.offer)
     s.offer = 0
 }
 
@@ -295,7 +307,7 @@ fn tls_offer_size(stream: u64) -> u64 noalloc {
         6
     }
     if s.offer != 0 {
-        let offer = rt.borrow(TlsSession, s.offer)
+        let offer = rt.borrow(TlsCachedTicket, s.offer)
         n = n + 15 + offer.size + digest_size(offer.suite)
     }
     n
@@ -309,13 +321,13 @@ fn tls_write_offer(stream: u64, p: u64) -> u64 noalloc {
     if s.offer == 0 {
         0
     } else {
-        let offer = rt.borrow(TlsSession, s.offer)
+        let offer = rt.borrow(TlsCachedTicket, s.offer)
         let n = digest_size(offer.suite)
         let size = offer.size
         tls_extension(p, 41, 11 + size + n)
         big_endian(p + 4, 2, 6 + size)
         big_endian(p + 6, 2, size)
-        rt.copy(p + 8, s.offer + bytes[TlsSession], size)
+        rt.copy(p + 8, s.offer + bytes[TlsCachedTicket], size)
         big_endian(
             p + 8 + size,
             4,
@@ -330,8 +342,8 @@ fn tls_write_offer(stream: u64, p: u64) -> u64 noalloc {
 @private_kernel
 fn tls_bind_offer(stream: u64, end: u64) -> bool noalloc {
     let s = rt.borrow(TlsStream, stream)
-    let n = digest_size(rt.borrow(TlsSession, s.offer).suite)
-    tls_binder(stream, n, s.offer + rt.offset_of(TlsSession, secret), end - n - 3, end - n)
+    let n = digest_size(rt.borrow(TlsCachedTicket, s.offer).suite)
+    tls_binder(stream, n, s.offer + rt.offset_of(TlsCachedTicket, secret), end - n - 3, end - n)
 }
 
 // Take the server's answer to the offer. `ext` is its pre_shared_key, or zero.
@@ -344,7 +356,7 @@ fn tls_offer_taken(stream: u64, ext: u64) -> bool noalloc {
     } else {
         s.offer != 0
             && number(ext, 4) == 0x00020000
-            && digest_size(rt.borrow(TlsSession, s.offer).suite) == digest_size(s.suite)
+            && digest_size(rt.borrow(TlsCachedTicket, s.offer).suite) == digest_size(s.suite)
     }
 }
 
@@ -353,14 +365,19 @@ fn tls_offer_taken(stream: u64, ext: u64) -> bool noalloc {
 fn tls_resume(io: u64, request: u64, master: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow(TlsStream, a.stream)
-    let offer = rt.borrow(TlsSession, s.offer)
+    let offer = rt.borrow(TlsCachedTicket, s.offer)
     let mut ok = tls_finished(io, false)
     let used = s.used
     ok = ok && tls_finished(io, true) && tls_keys(a.stream, master, true, used)
     if ok {
-        tls_note_peer(a.stream, request, offer.algorithm, s.offer + rt.offset_of(TlsSession, peer))
+        tls_note_peer(
+            a.stream,
+            request,
+            offer.algorithm,
+            s.offer + rt.offset_of(TlsCachedTicket, peer),
+        )
         let keep = rt.borrow_mut(TlsSession, s.session)
-        keep.until = offer.until
+        keep.certificate_end_ms = offer.certificate_end_ms
     }
     ok
 }
@@ -412,11 +429,24 @@ fn tls_store_ticket(stream: u64, p: u64, n: u64, retain: bool) -> bool noalloc {
     let life = number(p, 4)
     let at = tls_ticket_time()
     if ok && retain && s.session != 0 && life != 0 && at != 0xffffffffffffffff {
-        let next = c.calloc(1, bytes[TlsSession] + size)
+        let next = c.calloc(1, bytes[TlsCachedTicket] + size)
         if next != 0 {
-            let row = rt.borrow_mut(TlsSession, next)
+            let row = rt.borrow_mut(TlsCachedTicket, next)
             let width = digest_size(s.suite)
-            rt.copy(next, s.session, bytes[TlsSession])
+            let live = rt.borrow(TlsSession, s.session)
+            row.algorithm = live.algorithm
+            row.suite = live.suite
+            row.certificate_end_ms = live.certificate_end_ms
+            rt.copy(
+                next + rt.offset_of(TlsCachedTicket, scope),
+                s.session + rt.offset_of(TlsSession, scope),
+                32,
+            )
+            rt.copy(
+                next + rt.offset_of(TlsCachedTicket, peer),
+                s.session + rt.offset_of(TlsSession, peer),
+                32,
+            )
             row.received = at
             row.expires = at
                 + (
@@ -427,9 +457,10 @@ fn tls_store_ticket(stream: u64, p: u64, n: u64, retain: bool) -> bool noalloc {
                     }
                 )
                     * 1000
+            row.expires = shared_min(row.expires, row.certificate_end_ms)
             row.age_add = number(p + 4, 4)
             row.size = size
-            rt.copy(next + bytes[TlsSession], ticket, size)
+            rt.copy(next + bytes[TlsCachedTicket], ticket, size)
             if expand_label(
                 2,
                 width,
@@ -438,12 +469,12 @@ fn tls_store_ticket(stream: u64, p: u64, n: u64, retain: bool) -> bool noalloc {
                 10,
                 p + 9,
                 nonce,
-                next + rt.offset_of(TlsSession, secret),
+                next + rt.offset_of(TlsCachedTicket, secret),
                 width,
             ) {
-                tls_retain(row.cache, next)
+                tls_retain(live.cache, next)
             } else {
-                tls_free_session(next)
+                tls_free_ticket(next)
             }
         }
     }

@@ -16,6 +16,8 @@ struct PromptLine {
 }
 extern fn hirsel_core_prompt_line(ctx: u64, line: u64, clock: u64, at: u64, site: u64) -> Outcome noalloc
 extern fn _exit(status: i32) noalloc
+extern fn hirsel_core_link_park(ctx: u64, word: u64, deadline: u64) noalloc
+extern fn hirsel_core_link_wake(ctx: u64, word: u64) noalloc
 extern fn hirsel_core_place_links(ctx: u64, size: u64) -> u64 noalloc
 extern fn hirsel_core_serving_admit(ctx: u64, entry: u64, rights: u64, fields: u64, length: u64, allowance: u64) -> bool noalloc
 extern fn hirsel_core_place_tail(ctx: u64, handle: u64, fd: u64, base: u64, n: u64, dst: u64, mask: u64) -> u64 noalloc
@@ -54,7 +56,7 @@ extern fn hirsel_core_shared_note(channel: u64, note: u64) -> bool noalloc
 extern fn hirsel_core_shared_local(ctx: u64, op: u64, p: u64, room: u64) -> u64 noalloc
 extern fn hirsel_core_reactor_tcp_info(fd: u64, data: u64) -> u64 noalloc
 struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64, completion: u64, prev: u64, waiter: u64, wake: u64, timer: u64, deadline: u64 }
-struct SharedTicket { next: u64, prev: u64, head: u64, member: u64, unit: u64, port: u64, call: u64 }
+struct SharedTicket { next: u64, prev: u64, head: u64, member: u64, unit: u64, port: u64, call: u64, embedded: bool }
 extern fn hirsel_core_shared_take(ctx: u64, head: u64) -> u64 noalloc
 extern fn hirsel_core_shared_request(ctx: u64, port: u64, at: u64, withdraw: bool) -> bool noalloc
 extern fn hirsel_core_port_reclaim(ctx: u64, port: u64) noalloc
@@ -73,7 +75,7 @@ struct ExecPlan { channel: u64, cwd: u64, body: u64, length: u64, token: u64, no
 // A secret record is one designation: the common header, its policy, then this
 // view. The record that admitted the bytes continues with their backing, the
 // caches and the bytes, and stays allocated until the last view of them drops.
-struct SecretView { flags: u64, backing: u64, charge: u64 }
+struct SecretView { flags: u64, backing: u64, charge: u64, slots: PolicySlots }
 
 // `record` names the admitting record, whose designation is the backing's id.
 // `layout` is zero for Bytes.

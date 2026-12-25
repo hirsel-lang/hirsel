@@ -238,6 +238,52 @@ static uint8_t kept(Word ctx, Word cfg, Word ignored) {
 
 // Only a start whose launcher sent a Places stream takes incoming links.
 static bool intake;
+static int link_peer;
+
+static void frames(Word ctx, Word entry) {
+    unsigned char stamp[64], bytes[8192], received[8192];
+    Bytes out = {stamp, 0, sizeof stamp};
+    Word args[] = {sizeof bytes, (Word)&out}, handle;
+    Outcome accepted = hirsel_core_host_io(ctx, 240, entry, (Word)args, 3, 0);
+    assert(!accepted.status && !accepted.error && !accepted.value && out.len == 18);
+    memcpy(&handle, stamp, sizeof handle);
+    const Word lengths[] = {8192, 0, 17, 4097};
+    for (size_t i = 0; i < sizeof lengths / sizeof *lengths; i++) {
+        Word n = lengths[i], header;
+        memset(bytes, 13 + i, n);
+        Bytes send = {bytes, n, n}, reply = {received, 0, sizeof received};
+        Outcome sent = hirsel_core_host_io(ctx, 240, handle, (Word)&send, 0, 0);
+        assert(!sent.status && !sent.error && !sent.value);
+        assert(recv(link_peer, &header, 8, MSG_WAITALL) == 8 && header == n);
+        assert(!n || recv(link_peer, received, n, MSG_WAITALL) == (ssize_t)n);
+        assert(!memcmp(received, bytes, n));
+        assert(write(link_peer, &header, 8) == 8 && write(link_peer, bytes, n) == (ssize_t)n);
+        memset(received, 0, sizeof received);
+        Outcome got = hirsel_core_host_io(ctx, 240, handle, (Word)&reply, 1, 0);
+        assert(!got.status && !got.error && !got.value && reply.len == n && !memcmp(received, bytes, n));
+    }
+    assert(!hirsel_core_host_io(ctx, 240, handle, 3, 2, 0).value);
+}
+
+static void offer_link(int fd) {
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    link_peer = fcntl(pair[1], F_DUPFD, 40);
+    assert(link_peer >= 0);
+    unsigned char offer[28] = {20, [8]=129, [9]=1, [18]=2};
+    struct iovec vec = {offer, sizeof offer};
+    union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(int))]; } rights = {0};
+    struct msghdr msg = {.msg_iov=&vec, .msg_iovlen=1, .msg_control=rights.data, .msg_controllen=sizeof rights};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), pair, sizeof(int));
+    assert(sendmsg(fd, &msg, 0) == sizeof offer);
+    close(pair[0]);
+    close(pair[1]);
+}
+
 static uint8_t links(Word ctx, Word cfg, Word ignored) {
     (void)cfg, (void)ignored;
     entered++;
@@ -246,6 +292,7 @@ static uint8_t links(Word ctx, Word cfg, Word ignored) {
     Word args[] = {100, (Word)&out};
     assert(!enter(ctx, &factory) && factory);
     Word entry = hirsel_core_serving_entry(ctx, 4);
+    if (intake) frames(ctx, entry);
     Outcome r = hirsel_core_host_io(ctx, 240, entry, (Word)args, 3, 0);
     assert(!r.status && !r.error && r.value == (intake ? 3 : 5));
     return hirsel_core_place_leave(ctx);
@@ -309,12 +356,14 @@ int main(void) {
     int places[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, places));
     int kept = fcntl(places[0], F_DUPFD, 30);
+    offer_link(places[1]);
     close(places[0]), close(places[1]);
     char text[24];
     snprintf(text, sizeof text, "%d:7", kept);
     assert(!setenv("HIRSEL_PLACES", text, 1));
     intake = true;
     launch(links, "4", "1", plain, 0);
+    close(link_peer);
 
     launch(serve, "5", "1", plain, 103);
     launch(serve, "4", NULL, plain, 103);

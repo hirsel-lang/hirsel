@@ -34,7 +34,7 @@ fn tls_read_message(io: u64, encrypted: bool) -> u64 noalloc {
         if tls_transcript_reserve(a.stream, s.used + 4 + n)
             && tls_pull(io, encrypted, s.transcript + s.used + 4, n) {
             let p = s.transcript + s.used
-            s.message = p + 4
+            s.message_offset = s.used + 4
             s.size = n
             s.used = s.used + 4 + n
             tag = rt.load8(p)
@@ -73,12 +73,12 @@ fn tls_keys(stream: u64, master: u64, application: bool, used: u64) -> bool noal
     let digest = rt.stack_alloc(48, 8)
     let read = stream + rt.offset_of(TlsStream, read_key)
     let write = stream + rt.offset_of(TlsStream, write_key)
-    let client = if s.server == 0 {
+    let client = if s.role == 0 {
         write
     } else {
         read
     }
-    let server = if s.server == 0 {
+    let server = if s.role == 0 {
         read
     } else {
         write
@@ -163,7 +163,7 @@ fn tls_finished(io: u64, send: bool) -> bool noalloc {
         ok = tls_read_message(io, true) == 20
             && s.left == 0
             && s.size == n
-            && equal_tag(tmp + 96, s.message, n)
+            && equal_tag(tmp + 96, s.transcript + s.message_offset, n)
     }
     rt.wipe(tmp, 144)
     ok
@@ -197,10 +197,10 @@ fn tls_group_index(group: u64) -> u64 noalloc {
 @private_kernel
 fn tls_receipt(stream: u64, auth: u64, resumed: bool) -> u64 noalloc {
     let s = rt.borrow(TlsStream, stream)
-    let session = if s.legacy == 0 {
+    let session = if s.protocol == 0x304 {
         0x304 | ((0x1301 + s.suite) << 32)
     } else {
-        0x303 | (s.legacy << 32)
+        0x303 | (s.tls12_suite << 32)
     }
     let flags = if resumed {
         1 << 56
@@ -359,7 +359,7 @@ fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u6
         ok = public || draw(seed, 96)
         rt.store8(p + 34, 0)
         let mut q = p + 35
-        let legacy = s.legacy != 0
+        let legacy = s.offer_tls12
         big_endian(
             q,
             2,
@@ -497,10 +497,10 @@ fn tls_read_reply(io: u64, table: u64) -> bool noalloc {
     let s = rt.borrow_mut(TlsStream, a.stream)
     let mut ok = tls_read_message(io, false) == 2 && s.size >= 40
     if ok {
-        let p = s.message
+        let p = s.transcript + s.message_offset
         let session = rt.load8(p + 34)
         ok = rt.load16(p) == 0x0303
-            && (session == 0 || (s.legacy != 0 && session <= 32 && s.size >= 40 + session))
+            && (session == 0 || (s.offer_tls12 && session <= 32 && s.size >= 40 + session))
             && rt.load8(p + 37 + session) == 0
             && tls_extensions(p + 38 + session, p + s.size, table)
         let suite = if ok {
@@ -508,7 +508,7 @@ fn tls_read_reply(io: u64, table: u64) -> bool noalloc {
         } else {
             0
         }
-        if ok && s.legacy != 0 && rt.load64(table + 344) == 0 {
+        if ok && s.offer_tls12 && rt.load64(table + 344) == 0 {
             ok = tls12_reply(io, suite, table)
         } else if ok && (session != 0 || s.left != 0) {
             ok = false
@@ -549,7 +549,7 @@ fn tls_hash_hello(stream: u64, n: u64) -> bool noalloc {
             i = i + 1
         }
         s.used = s.used - gap
-        s.message = s.message - gap
+        s.message_offset = s.message_offset - gap
     }
     ok
 }
@@ -568,15 +568,15 @@ fn tls_retry(io: u64, table: u64, offers: u64, state: u64, random: u64) -> bool 
         ok = ok && len >= 3 && number(cookie + 2, 2) == len - 2
         size = size + 4 + len
     }
-    let reply = s.message
+    let reply = s.transcript + s.message_offset
     ok = ok && s.size == size && tls_hash_hello(a.stream, reply - 4 - s.transcript)
     if ok {
         if cookie != 0 {
-            cookie = s.message + (cookie - reply)
+            cookie = s.transcript + s.message_offset + (cookie - reply)
         }
         s.group = group
         if s.offer != 0
-            && digest_size(rt.borrow(TlsSession, s.offer).suite) != digest_size(s.suite) {
+            && digest_size(rt.borrow(TlsCachedTicket, s.offer).suite) != digest_size(s.suite) {
             tls_drop_offer(a.stream)
         }
         ok = tls_client_hello(io, offers, state, random, cookie)
@@ -594,15 +594,14 @@ fn tls_client_exchange(io: u64, offers: u64, state: u64, master: u64) -> bool no
     let mut ok = draw(random, 32)
         && tls_client_hello(io, offers, state, random, 0)
         && tls_read_reply(io, table)
-    if ok && same(s.message + 2, rt.global(tls_retry_random), 32) {
+    if ok && same(s.transcript + s.message_offset + 2, rt.global(tls_retry_random), 32) {
         ok = tls_retry(io, table, offers, state, random)
             && tls_read_reply(io, table)
-            && !same(s.message + 2, rt.global(tls_retry_random), 32)
+            && !same(s.transcript + s.message_offset + 2, rt.global(tls_retry_random), 32)
     }
-    if ok && s.legacy > 1 {
+    if ok && s.protocol == 0x303 {
         ok = tls_select_alpn(a.stream, offers, rt.load64(table + 128))
     } else if ok {
-        s.legacy = 0
         let share = rt.load64(table + 408)
         let len = number(share, 2)
         let psk = rt.load64(table + 328)
@@ -639,7 +638,7 @@ fn tls_client_exchange(io: u64, offers: u64, state: u64, master: u64) -> bool no
                     if s.offer == 0 {
                         0
                     } else {
-                        s.offer + rt.offset_of(TlsSession, secret)
+                        s.offer + rt.offset_of(TlsCachedTicket, secret)
                     },
                 )
         }

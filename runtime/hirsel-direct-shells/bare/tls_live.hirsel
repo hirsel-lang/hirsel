@@ -64,20 +64,6 @@ fn tls_transcript_reserve(stream: u64, need: u64) -> bool noalloc {
             let old = s.transcript
             if old != 0 {
                 rt.copy(next, old, s.transcript_cap)
-                if s.message >= old && s.message <= old + s.used {
-                    s.message = next + (s.message - old)
-                }
-                if s.offers != 0 {
-                    let mut i = 0
-                    while i < s.count {
-                        let item = s.offers + s.count * 8 + i * 24
-                        let ptr = rt.load64(item)
-                        if ptr >= old && ptr <= old + s.used {
-                            rt.store64(item, next + (ptr - old))
-                        }
-                        i = i + 1
-                    }
-                }
                 rt.wipe(old, s.transcript_cap)
                 c_void.free(old)
             }
@@ -97,9 +83,9 @@ fn tls_free_handshake(stream: u64) noalloc {
         s.transcript = 0
         s.transcript_cap = 0
     }
-    if s.offers != 0 {
-        c_void.free(s.offers)
-        s.offers = 0
+    if s.offer_views != 0 {
+        c_void.free(s.offer_views)
+        s.offer_views = 0
     }
     tls_drop_offer(stream)
 }
@@ -155,11 +141,9 @@ fn tls_begin(ctx: u64, row: u64, server: bool) -> u64 noalloc {
         s.fd = rt.load64(row + 24)
         s.key = rt.load64(row + 120) & 0xfffffffffffffffc
         s.outer = outer
-        s.server = if server {
-            1
-        } else {
-            0
-        }
+        s.role = rt.u64(server)
+        s.peer_verified = !server
+        s.protocol = 0x304
         s.transcript = c.calloc(1, 8192)
         if s.transcript == 0 {
             tls_release(stream, outer)
@@ -229,11 +213,15 @@ fn tls_encrypted_extensions(io: u64, offers: u64) -> bool noalloc {
     let s = rt.borrow(TlsStream, a.stream)
     let table = rt.stack_alloc(512, 8)
     let mut ok = tls_read_message(io, true) == 8
-        && tls_extensions(s.message, s.message + s.size, table)
+        && tls_extensions(
+            s.transcript + s.message_offset,
+            s.transcript + s.message_offset + s.size,
+            table,
+        )
     if ok {
         ok = tls_select_alpn(a.stream, offers, rt.load64(table + 128))
-        let mut p = s.message + 2
-        while ok && p < s.message + s.size {
+        let mut p = s.transcript + s.message_offset + 2
+        while ok && p < s.transcript + s.message_offset + s.size {
             let tag = number(p, 2)
             ok = (tag == 0 && s.name_len != 0 && number(p + 2, 2) == 0) || tag == 10 || tag == 16
             p = p + 4 + number(p + 2, 2)
@@ -281,8 +269,12 @@ fn tls_client_auth(
     let mut scheme = kind
     if asked {
         if s.size >= 3
-            && rt.load8(s.message) == 0
-            && tls_extensions(s.message + 1, s.message + s.size, table)
+            && rt.load8(s.transcript + s.message_offset) == 0
+            && tls_extensions(
+                s.transcript + s.message_offset + 1,
+                s.transcript + s.message_offset + s.size,
+                table,
+            )
             && rt.load64(table + 104) != 0 {
             scheme = tls_sign_scheme(kind, rt.load64(table + 104))
             tag = tls_read_message(io, true)
@@ -297,14 +289,14 @@ fn tls_client_auth(
         && tls_verify_context(a.stream, true, context)
         && tls_read_signed(io, true, leaf) == 15
         && s.size >= 4
-        && tls_scheme_allowed(cert.scheme, number(s.message, 2))
-        && number(s.message + 2, 2) == s.size - 4
+        && tls_scheme_allowed(cert.scheme, number(s.transcript + s.message_offset, 2))
+        && number(s.transcript + s.message_offset + 2, 2) == s.size - 4
         && tls_verify(
             leaf,
-            number(s.message, 2),
+            number(s.transcript + s.message_offset, 2),
             context,
             98 + digest_size(s.suite),
-            s.message + 4,
+            s.transcript + s.message_offset + 4,
             s.size - 4,
         )
         && tls_finished(io, false)
@@ -370,7 +362,7 @@ fn tls_client(
         }
         s.group = tls_group(t.profile)
         if !presenting && s.group == 29 {
-            s.legacy = 1
+            s.offer_tls12 = true
         }
         if rt.load8(key) == 2 {
             s.name_len = size - 1
@@ -384,7 +376,7 @@ fn tls_client(
         let ok = (s.outer != 0 || c.hirsel_core_host_recv(s.fd, peek, 1, 2) != 1)
             && tls_client_exchange(io, offers, state, master)
             && (
-                if s.legacy != 0 {
+                if s.protocol == 0x303 {
                     tls12_client(io, request, key, size)
                 } else {
                     tls_encrypted_extensions(io, offers)
@@ -401,7 +393,7 @@ fn tls_client(
             && (s.outer == 0 || tls_in_time(io))
         if ok {
             // A TLS 1.2 server leaves the offer unanswered.
-            let resumed = s.legacy == 0 && s.offer != 0
+            let resumed = s.protocol == 0x304 && s.offer != 0
             tls_free_handshake(stream)
             if t.profile != 0 {
                 rt.store64(request + 72, tls_receipt(stream, t.trust + 1, resumed))

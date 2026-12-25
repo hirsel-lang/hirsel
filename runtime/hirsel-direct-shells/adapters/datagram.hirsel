@@ -76,7 +76,19 @@ fn packet_open(ctx: u64, net: u64, p: u64, bind: bool, site: u64) -> Outcome noa
     } else if live && apple() {
         unsupported_member()
     } else {
-        let alloc = c.hirsel_core_alloc(ctx, 0, 56, 8, 8, false, 0u8)
+        let alloc = c.hirsel_core_alloc(
+            ctx,
+            0,
+            if live {
+                bytes[PacketPin]
+            } else {
+                56
+            },
+            8,
+            8,
+            false,
+            0u8,
+        )
         let row = if alloc.ptr != 0 && live {
             socket_reserve(socket_table(ctx))
         } else {
@@ -118,6 +130,7 @@ fn packet_open(ctx: u64, net: u64, p: u64, bind: bool, site: u64) -> Outcome noa
                         bound
                     } else {
                         rt.atomic_store64(row + 24, fd, Release)
+                        rt.zero(alloc.ptr, bytes[PacketPin])
                         rt.store64(row + 112, alloc.ptr)
                         result(socket_publish(row), 0, 0)
                     }
@@ -178,13 +191,103 @@ fn packet_row(ctx: u64, key: u64, out: u64) -> u64 noalloc {
     }
 }
 
+type PacketPin {
+    lock: u64,
+    busy: bool,
+    fd: u64,
+    root: u64,
+    dir: u64,
+    device: u64,
+    inode: u64,
+    size: u64,
+    name: Inline[u64, 14]
+}
+
+@private_kernel
+fn packet_unpin(cache: u64) noalloc {
+    let pin = rt.borrow_mut(PacketPin, cache)
+    if pin.fd != 0 {
+        let closed = c.hirsel_core_host_close(pin.fd - 1)
+        pin.fd = 0
+    }
+}
+
+// Lend the descriptor exclusively across a possible wait. A cache hit must
+// still name the same socket under the granted directory. Nested names need
+// the full beneath walk, since any parent may have changed.
+@private_kernel
+fn packet_pin(ctx: u64, row: u64, p: u64, borrowed: u64) -> u64 noalloc {
+    let path = rt.load64(p + 8)
+    let name = rt.load64(path)
+    let n = rt.load64(path + 8)
+    let root = rt.load64(p)
+    let net = rt.load64(row + 40)
+    let cfg = config_of(ctx)
+    let input = rt.load64(cfg + 48)
+    let mut i = 0
+    while i < n && rt.load8(name + i) != 47 {
+        i = i + 1
+    }
+    if i != n || input == 0 || !live_network(ctx, net) {
+        pin_endpoint(ctx, net, root, path, 3, n)
+    } else {
+        let source = unix_root(input, root, path, 3)
+        let cache = rt.load64(row + 112)
+        let pin = rt.borrow_mut(PacketPin, cache)
+        let text = cache + rt.offset_of(PacketPin, name)
+        let stat = rt.stack_alloc(256, 8)
+        c_void.hirsel_core_mutex_lock(cache)
+        let hit = !pin.busy
+            && pin.fd != 0
+            && source != 0
+            && pin.root == source
+            && pin.size == n
+            && same(text, name, n)
+            && leaf_info(pin.dir, text, stat) == 0
+            && pin.device == rt.load64(stat)
+            && pin.inode == rt.load64(stat + 8)
+        let fd = if pin.busy {
+            pin_endpoint(ctx, net, root, path, 3, n)
+        } else if hit {
+            pin.fd - 1
+        } else {
+            packet_unpin(cache)
+            let opened = pin_endpoint(ctx, net, root, path, 3, n)
+            let mut dir = rt.load64(cfg + 136)
+            while dir != 0 && rt.load64(dir + 8) != source {
+                dir = rt.load64(dir)
+            }
+            pin.root = 0
+            if dir != 0
+                && rt.sys_errno(opened) == 0
+                && c.hirsel_core_host_fstat(opened, stat) == 0 {
+                pin.root = source
+                pin.dir = rt.load64(dir + 16)
+                pin.device = rt.load64(stat)
+                pin.inode = rt.load64(stat + 8)
+                pin.size = n
+                rt.copy(text, name, n)
+                rt.store8(text + n, 0)
+            }
+            opened
+        }
+        if !pin.busy && pin.root != 0 && rt.sys_errno(fd) == 0 {
+            pin.fd = fd + 1
+            pin.busy = true
+            rt.store64(borrowed, cache)
+        }
+        c_void.hirsel_core_mutex_unlock(cache)
+        fd
+    }
+}
+
 @private_kernel
 fn live_packet(ctx: u64, row: u64, p: u64, mode: u8, io: u64, site: u64) -> Outcome noalloc {
     let fd = rt.load64(row + 24)
     let named = mode == 2u8 || mode == 4u8
+    let borrowed = [0u64]
     let pin = if named {
-        let path = rt.load64(p + 8)
-        pin_endpoint(ctx, rt.load64(row + 40), rt.load64(p), path, 3, rt.load64(path + 8))
+        packet_pin(ctx, row, p, rt.ptr(borrowed))
     } else {
         0
     }
@@ -204,54 +307,67 @@ fn live_packet(ctx: u64, row: u64, p: u64, mode: u8, io: u64, site: u64) -> Outc
             let buf = rt.load64(io)
             let receive = mode == 5u8
             let msg = rt.stack_alloc(80, 8)
-            let mut again = true
-            while again {
-                again = false
-                answer = wait_ready(
-                    ctx,
-                    fd,
-                    if receive {
-                        1
+            let kind = rt.u8(rt.load64(io + 8))
+            let clock = rt.load64(io + 16)
+            let at = rt.load64(io + 24)
+            answer = net_entry(ctx, kind, clock, at, site)
+            if !receive {
+                datagram_header(
+                    msg,
+                    if named {
+                        addr
                     } else {
-                        4
+                        0
                     },
-                    rt.u8(rt.load64(io + 8)),
-                    rt.load64(io + 16),
-                    rt.load64(io + 24),
-                    site,
+                    size,
+                    rt.load64(buf),
+                    rt.load64(buf + 8),
                 )
-                if answer.status == 0u8 && answer.error == 0 {
-                    let rc = if receive {
-                        c.hirsel_core_host_recv(fd, tail_ptr(buf), spare(buf), 96)
-                    } else {
-                        datagram_header(
-                            msg,
-                            if named {
-                                addr
-                            } else {
-                                0
-                            },
-                            size,
-                            rt.load64(buf),
-                            rt.load64(buf + 8),
-                        )
-                        c.hirsel_core_host_sendmsg(fd, msg, 64)
-                    }
-                    let e = rt.sys_errno(rc)
-                    if e == 4 || e == 11 {
-                        again = true
-                    } else if e != 0 {
-                        answer = net_error(e)
-                    } else if receive {
-                        let n = shared_min(rc, spare(buf))
-                        advance(buf, n)
-                        answer = result(rc, 0, n)
-                    }
+            }
+            let mut again = true
+            while again && answer.status == 0u8 && answer.error == 0 {
+                let rc = if receive {
+                    c.hirsel_core_host_recv(fd, tail_ptr(buf), spare(buf), 96)
+                } else {
+                    c.hirsel_core_host_sendmsg(fd, msg, 64)
+                }
+                let e = rt.sys_errno(rc)
+                again = e == 4 || e == 11
+                if e == 11 {
+                    answer = wait_ready(
+                        ctx,
+                        fd,
+                        if receive {
+                            1
+                        } else {
+                            4
+                        },
+                        kind,
+                        clock,
+                        at,
+                        site,
+                    )
+                } else if e == 4 {
+                    answer = net_cancel(ctx, true, site)
+                } else if e != 0 {
+                    answer = net_error(e)
+                } else if receive {
+                    let n = shared_min(rc, spare(buf))
+                    advance(buf, n)
+                    answer = result(rc, 0, n)
                 }
             }
         }
         if named {
-            let closed = c.hirsel_core_host_close(pin)
+            let cache = rt.load64(rt.ptr(borrowed))
+            if cache == 0 {
+                let closed = c.hirsel_core_host_close(pin)
+            } else {
+                c_void.hirsel_core_mutex_lock(cache)
+                let saved = rt.borrow_mut(PacketPin, cache)
+                saved.busy = false
+                c_void.hirsel_core_mutex_unlock(cache)
+            }
         }
         answer
     }

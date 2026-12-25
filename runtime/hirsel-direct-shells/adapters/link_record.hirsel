@@ -49,10 +49,11 @@ fn link_unseal(fd: u64, data: u64, n: u64) -> bool noalloc {
 // Sealed records retain their slot and payload charge until the peer
 // consumes the right. Concurrent reads can only underestimate new bytes.
 @private_kernel
-fn link_settle(end: u64) noalloc {
+fn link_settle(end: u64) -> u64 noalloc {
     let e = rt.borrow_mut(LinkEnd, end)
+    let mut unread = 0
     if e.count != 0 {
-        let unread = link_unread(e.right - 1)
+        unread = link_queued(e.right - 1)
         let mut more = true
         while more && e.count != 0 {
             let row = end + bytes[LinkEnd] + 16 * e.first
@@ -65,6 +66,7 @@ fn link_settle(end: u64) noalloc {
             }
         }
     }
+    unread
 }
 
 @private_kernel
@@ -76,7 +78,7 @@ fn link_write_frame(ctx: u64, end: u64, buf: u64, site: u64) -> Outcome noalloc 
     let msg = rt.stack_alloc(160, 8)
     let header = rt.stack_alloc(16, 8)
     let mut r = link_status(0)
-    link_settle(end)
+    let mut before = link_settle(end)
     while r.status == 0u8 && r.value == 0 && (e.count >= 256 || e.held > e.room - n) {
         if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
             r = cancelled()
@@ -84,10 +86,11 @@ fn link_write_frame(ctx: u64, end: u64, buf: u64, site: u64) -> Outcome noalloc 
             r = link_status(3)
         } else {
             link_pause(ctx, 0, 0)
-            link_settle(end)
+            before = link_settle(end)
         }
     }
-    let right = if r.status == 0u8 && r.value == 0 && n > 4096 {
+    // Keep an immutable right for frames larger than the inline window.
+    let right = if r.status == 0u8 && r.value == 0 && n > 65536 {
         link_seal(data, n)
     } else {
         0
@@ -111,12 +114,20 @@ fn link_write_frame(ctx: u64, end: u64, buf: u64, site: u64) -> Outcome noalloc 
         if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
             r = cancelled()
         } else {
-            let before = if e.count != 0 {
-                link_unread(fd)
-            } else {
-                0
-            }
-            let rc = if sent < 8 {
+            let rc = if sent < 8 && right == 0 && n != 0 {
+                let prefix = [header + sent, 8 - sent]
+                let tail = [data, n]
+                pair_header(msg, rt.ptr(prefix), rt.ptr(tail))
+                c.hirsel_core_host_sendmsg(
+                    fd,
+                    msg,
+                    if apple() {
+                        0x80080
+                    } else {
+                        0x4040
+                    },
+                )
+            } else if sent < 8 {
                 c.hirsel_core_host_send(
                     fd,
                     header + sent,
@@ -135,10 +146,11 @@ fn link_write_frame(ctx: u64, end: u64, buf: u64, site: u64) -> Outcome noalloc 
             if rc > 0 && rc <= size - sent {
                 sent = sent + rc
                 if e.count != 0 {
-                    let after = link_unread(fd)
+                    let after = link_queued(fd)
                     if after > before && after <= 0xffffffff {
                         e.written = e.written + after - before
                     }
+                    before = after
                 }
             } else if link_again(rc) {
                 link_pause(ctx, fd, 4)
@@ -167,8 +179,6 @@ fn link_write_frame(ctx: u64, end: u64, buf: u64, site: u64) -> Outcome noalloc 
 fn link_reset_read(end: u64) noalloc {
     let e = rt.borrow_mut(LinkEnd, end)
     link_dispose(end + rt.offset_of(LinkEnd, incoming))
-    c_void.free(e.staged)
-    e.staged = 0
     e.header = 0
     e.used = 0
 }
@@ -214,7 +224,15 @@ fn link_read_frame(ctx: u64, end: u64, buf: u64, site: u64) -> Outcome noalloc {
                         || sealed != (e.incoming != 0) {
                         r = link_status(3)
                     } else if n != 0 {
-                        e.staged = c.calloc(1, n)
+                        if n > e.capacity {
+                            c_void.free(e.staged)
+                            e.staged = c.calloc(1, n)
+                            e.capacity = if e.staged == 0 {
+                                0
+                            } else {
+                                n
+                            }
+                        }
                         if e.staged == 0 {
                             r = link_status(5)
                         } else if !sealed {

@@ -1,3 +1,5 @@
+#include <openssl/opensslv.h>
+#if OPENSSL_VERSION_NUMBER < 0x30500000L
 // OpenSSL 3 provider glue. Keep this provider private to BridgeHybrid1
 // contexts. libssl owns the transcript, HKDF, Finished and record layer.
 #include "../../../hirsel-rt-tls/native/pq.h"
@@ -217,3 +219,4 @@ int ht_hybrid_init(const OSSL_CORE_HANDLE *handle, const OSSL_DISPATCH *in,
     *out = methods;
     return 1;
 }
+#endif
