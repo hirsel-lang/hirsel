@@ -163,6 +163,24 @@ pub opaque type Signal: send {
     to: Sender[wire_client.Incoming]
 }
 
+pub type ClientDestination: send =
+    ResolvedDestination(wire_client.Destination)
+    | UrlDestination(Net, String, Trust, tls.TlsProfile, Clock, Random, std.wsock.Config, u64)
+
+fn destination_random(d: ClientDestination) -> Random noalloc {
+    match d {
+        ResolvedDestination(target) => target.random,
+        UrlDestination(_, _, _, _, _, random, _, _) => random,
+    }
+}
+
+fn destination_timeout(d: ClientDestination) -> u64 noalloc {
+    match d {
+        ResolvedDestination(target) => target.within_ms,
+        UrlDestination(_, _, _, _, _, _, _, within) => within,
+    }
+}
+
 pub opaque type Client {
     conn: Option[wire_client.Conn],
     mailbox: Option[wire_client.Mailbox],
@@ -171,7 +189,7 @@ pub opaque type Client {
     expired: bool,
     last_close_code: Option[u16],
     tasks: Tasks,
-    destination: wire_client.Destination,
+    destination: ClientDestination,
     auth: credential.Session,
     caller: runner.Caller,
     keys: List[Bytes],
@@ -589,7 +607,7 @@ fn new_client(
         expired: false,
         last_close_code: close_code,
         tasks,
-        destination: take d,
+        destination: ResolvedDestination(take d),
         auth: take auth,
         caller: take caller,
         keys: clone(keys),
@@ -735,7 +753,7 @@ fn consume(
         Woke(g) => Ok(g == 0u64),
         Gone => {
             disconnect(mut c, visit)
-            reconnect(mut c, c.destination.within_ms)?
+            reconnect(mut c, destination_timeout(c.destination))?
             tend(mut c, visit)
             Ok(false)
         },
@@ -806,9 +824,12 @@ fn reconnect_session(mut c: Client, within_ms: u64) -> Result[bool, CallError] w
         )
     }
     c.noting = Some(take noting)
+    let ResolvedDestination(target) = view c.destination else {
+        return Error(Unbound(None))
+    }
     let conn = wire_client.establish(
         c.tasks,
-        c.destination,
+        target,
         c.keys,
         mut c.auth,
         expired,
@@ -825,7 +846,7 @@ fn reconnect_session(mut c: Client, within_ms: u64) -> Result[bool, CallError] w
         c
             .lanes = lanes_at(
             list.len(c.lanes),
-            c.destination.random,
+            destination_random(c.destination),
             conn.stream,
             0u64,
             conn.stream.t,
@@ -1165,7 +1186,8 @@ fn reject(mut c: Client, lane: u64, take f: Flight, take why: CallError) {
         },
         _ => {
             let stream = c.lanes[lane].stream
-            c.lanes[lane].stream = wire_client.mint_stream(c.destination.random, stream.t)
+            c.lanes[lane]
+                .stream = wire_client.mint_stream(destination_random(c.destination), stream.t)
             c.lanes[lane].next_p = 0u64
             match f.address {
                 Learned(on, p) if f.kind == Transact && f.caller.issuer != 1u8 => Some((on, p)),
@@ -1197,11 +1219,11 @@ fn await_held(mut c: Client, lane: u64, visit: EventVisitor) -> Finished waits {
         }
         if let None = c.conn {
             let left = (int.saturating_sub(until, host.mono_ns(c.clock)) + 999999u64) / 1000000u64
-            match reconnect(mut c, order.min(left, c.destination.within_ms)) {
+            match reconnect(mut c, order.min(left, destination_timeout(c.destination))) {
                 Ok(()) => (),
                 Error(why) if retry_open(why) => {
                     let mut draw: Bytes = list.with_capacity(8u64)
-                    host.random(c.destination.random, mut draw)
+                    host.random(destination_random(c.destination), mut draw)
                     let delay = (list.word_le(draw, 0u64) % backoff_ms + 1u64) * 1000000u64
                     let remaining = int.saturating_sub(until, host.mono_ns(c.clock))
                     std.clock.sleep_ns(c.clock, order.min(delay, remaining))
@@ -1298,7 +1320,7 @@ fn wait_until(
                 }
                 reconnect(
                     mut c,
-                    order.min((left + 999999u64) / 1000000u64, c.destination.within_ms),
+                    order.min((left + 999999u64) / 1000000u64, destination_timeout(c.destination)),
                 )?
             },
             Error(take why) => return Error(take why),
@@ -1446,14 +1468,17 @@ pub fn edge_names_entry() -> Callee[runner.EdgeNames, Result[(), runner.EdgeName
 pub fn client_offline(
     tasks: Tasks,
     budget: WorkerBudget,
-    take d: wire_client.Destination,
+    take d: ClientDestination,
     keys: List[Bytes],
     take source: credential.Credential,
 ) -> Result[Client, CallError] {
     let auth = credential.session(tasks, budget, take source) ?=> Underfunded
     let (take wake_tx, take inbox_rx): wire_client.Mailbox = channel.new(64u64)
     let sig = channel.sender(wake_tx)
-    let clock = d.clock
+    let clock = match d {
+        ResolvedDestination(target) => target.clock,
+        UrlDestination(_, _, _, _, clock, _, _, _) => clock,
+    }
     let empty_caller = store.Caller(issuer: 0u8, subject: list.new())
     let empty_stream = store.StreamId(t: 0u64, n: 0u64)
     let empty_window = wire_client.ClientWindow(
@@ -1498,24 +1523,33 @@ pub fn client_offline(
     ))
 }
 
-pub fn client_destination(c: Client) -> wire_client.Destination {
-    wire_client.copy_destination(c.destination)
+pub fn client_destination(c: Client) -> ClientDestination {
+    match c.destination {
+        ResolvedDestination(target) => ResolvedDestination(wire_client.copy_destination(target)),
+        UrlDestination(
+            net,
+            url,
+            trust,
+            profile,
+            clock,
+            random,
+            socket,
+            within,
+        ) => UrlDestination(
+            net,
+            clone(url),
+            clone(trust),
+            profile,
+            clock,
+            random,
+            clone(socket),
+            within,
+        ),
+    }
 }
 
 pub fn client_keys(c: Client) -> List[Bytes] {
     clone(c.keys)
-}
-
-pub fn client_set_route(mut c: Client, take route: wire_client.Route) {
-    c
-        .destination = wire_client.Destination(
-        route: take route,
-        clock: c.destination.clock,
-        random: c.destination.random,
-        socket: clone(c.destination.socket),
-        within_ms: c.destination.within_ms,
-        idle_ms: c.destination.idle_ms,
-    )
 }
 
 pub fn client_begin_token(mut c: Client) -> Result[Option[credential.Token], CallError] waits {
@@ -1560,6 +1594,7 @@ pub fn client_handshake_failed(
 pub fn client_attach(
     mut c: Client,
     take handshaked: wire_client.Handshaked,
+    take destination: wire_client.Destination,
 ) -> Result[bool, CallError] waits {
     c.last_close_code = wire_client.handshaked_close_code(handshaked)
     let _ = credential.welcomed(mut c.auth) ?=> |_| Unbound(None)
@@ -1579,11 +1614,12 @@ pub fn client_attach(
     let conn = wire_client.attach_handshaked(
         c.tasks,
         take handshaked,
-        c.destination,
+        destination,
         mut c.mailbox,
         Some(take notes),
     )
         ?=> |e| open_error(Transport(e), c.last_close_code)
+    c.destination = ResolvedDestination(take destination)
     let had_caller = c.caller.issuer != 0u8
     let moved = had_caller && conn.caller != c.caller
     if !had_caller || moved {
@@ -1654,7 +1690,7 @@ pub fn client_position_for(c: Client, version: u64) -> Option[store.Position] {
 }
 
 pub fn client_mint_stream(c: Client) -> store.StreamId {
-    wire_client.mint_stream(c.destination.random, c.lanes[0u64].stream.t)
+    wire_client.mint_stream(destination_random(c.destination), c.lanes[0u64].stream.t)
 }
 
 pub fn client_close(take c: Client) waits {

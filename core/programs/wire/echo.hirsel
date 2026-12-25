@@ -1,7 +1,4 @@
-type Notice: send =
-    Frame(std.websocket.Event, u64)
-    | Timer(std.wsock.Due, u64)
-    | Failed(std.wsock.Error)
+type Notice: send = Frame(std.websocket.Event, u64) | WakeTimer | Timeout | Failed(std.wsock.Error)
 
 fn reader(
     take initial: std.wsock.Reader,
@@ -33,7 +30,14 @@ fn reader(
             },
             Error(Network(TimedOut)) => {
                 let due = std.wsock.due(mut time, now)
-                if let Error(_) = channel.send(output_tx, Timer(due, now)) {
+                if let Error(_) = channel.send(
+                    output_tx,
+                    if due == Expired {
+                        Timeout
+                    } else {
+                        WakeTimer
+                    },
+                ) {
                     return take input
                 }
                 if due == Expired {
@@ -48,11 +52,41 @@ fn reader(
     }
 }
 
-fn close_code(code: u16) -> std.websocket.Control {
+fn close_code(code: u16) -> std.websocket.Control noalloc {
     let mut payload = std.websocket.Control(data: [0; 125], len: 2)
     payload.data[0] = int.truncate(code >> 8)
     payload.data[1] = int.truncate(code)
     payload
+}
+
+type EchoPhase = EchoOpen | PingDue | CloseDue(std.websocket.Control) | CloseWriting | CloseSent
+
+fn accepting(phase: EchoPhase) -> bool noalloc {
+    match phase {
+        EchoOpen | PingDue => true,
+        _ => false,
+    }
+}
+
+fn sent(phase: EchoPhase) -> bool noalloc {
+    match phase {
+        CloseSent => true,
+        _ => false,
+    }
+}
+
+fn apply_due(mut phase: EchoPhase, due: std.wsock.Due) -> bool noalloc {
+    match due {
+        Expired => return false,
+        SendPing if accepting(phase) => {
+            phase = PingDue
+        },
+        SendClose if accepting(phase) => {
+            phase = CloseDue(close_code(1001))
+        },
+        _ => (),
+    }
+    true
 }
 
 pkg fn exchange(
@@ -89,32 +123,21 @@ pkg fn exchange(
         reader,
     )
     let mut alarm: Option[Task[()]] = None
-    let mut closing = false
-    let mut closed = false
+    let mut phase = EchoOpen
     let mut reader_done = false
-    let mut closing_frame = false
-    let mut ping = false
-    let mut close: Option[std.websocket.Control] = None
     let mut write_end = 0u64
     let mut held: Option[(u8, Bytes)] = None
     loop {
-        match std.wsock.due(mut time, host.mono_ns(clock)) {
-            Expired => break,
-            SendPing => {
-                ping = true
-            },
-            SendClose => {
-                close = Some(close_code(1001));
-                closing = true
-            },
-            Wait => {}
+        if !apply_due(mut phase, std.wsock.due(mut time, host.mono_ns(clock))) {
+            break
+        }
+        let wait_for_input = match phase {
+            EchoOpen | CloseSent => true,
+            _ => false,
         }
         let notice: Option[
             Notice,
-        ] = if std.wsock.drained(writer)
-            && !ping
-            && (option.is_none(close))
-            && (option.is_none(held)) {
+        ] = if std.wsock.drained(writer) && wait_for_input && option.is_none(held) {
             match channel.receive(rx) {
                 Ok(take n) => Some(take n),
                 Error(_) => break
@@ -131,13 +154,13 @@ pkg fn exchange(
             Some(Frame(take frame, received)) => {
                 std.wsock.activity(mut time, received)
                 match frame {
-                    Text(take b) => if !closing {
+                    Text(take b) => if accepting(phase) {
                         held = Some((1, take b))
                     },
-                    Message(take b) => if !closing {
+                    Message(take b) => if accepting(phase) {
                         held = Some((2, take b))
                     },
-                    Ping(payload) => if !closing {
+                    Ping(payload) => if accepting(phase) {
                         if std.wsock.drained(writer) {
                             write_end = std.clock.deadline_after_ms(host.mono_ns(clock), write_ms)
                         }
@@ -147,18 +170,16 @@ pkg fn exchange(
                     Closed(payload) => {
                         reader_done = true
                         std.wsock.closing(mut time, received, true)
-                        if !closing {
-                            close = Some(payload)
+                        if accepting(phase) {
+                            phase = CloseDue(payload)
                         }
-                        closing = true
                     },
                     Reject(code) => {
                         reader_done = true
                         std.wsock.closing(mut time, received, false)
-                        if !closing {
-                            close = Some(close_code(code))
+                        if accepting(phase) {
+                            phase = CloseDue(close_code(code))
                         }
-                        closing = true
                     },
                     Ended => {
                         reader_done = true;
@@ -167,24 +188,20 @@ pkg fn exchange(
                     Need => {}
                 }
             },
-            Some(Timer(due, when)) => {
-                if due == Expired {
+            // The reader only wakes the writer. Its timer can expire after the
+            // writer has already sent this idle period's probe during a flush.
+            Some(WakeTimer) => {
+                if !apply_due(mut phase, std.wsock.due(mut time, host.mono_ns(clock))) {
                     break
                 }
-                if due == SendPing && !closing {
-                    ping = true
-                }
-                if due == SendClose && !closing {
-                    std.wsock.closing(mut time, when, false)
-                    close = Some(close_code(1001))
-                    closing = true
-                }
             },
+            Some(Timeout) => break,
             Some(Failed(Protocol(code))) => {
                 reader_done = true
                 std.wsock.closing(mut time, host.mono_ns(clock), false)
-                close = Some(close_code(code))
-                closing = true
+                if accepting(phase) {
+                    phase = CloseDue(close_code(code))
+                }
             },
             Some(Failed(_)) => {
                 reader_done = true;
@@ -192,33 +209,32 @@ pkg fn exchange(
             },
             None => {}
         }
-        if closing && (option.is_none(alarm)) {
+        if !accepting(phase) && option.is_none(alarm) {
+            held = None
             let end = match std.wsock.until(time, clock, Never) {
                 At(_, deadline) => deadline,
                 Never => host.mono_ns(clock)
             }
-            let handle = std.clock.alarm(tasks, clock, end, tx, Timer(Expired, end))
+            let handle = std.clock.alarm(tasks, clock, end, tx, Timeout)
             alarm = Some(take handle)
         }
-        if std.wsock.due(mut time, host.mono_ns(clock)) == Expired {
-            break
-        }
-        if std.wsock.drained(writer) && !closed {
+        if std.wsock.drained(writer) && !sent(phase) {
             let mut frame: Bytes = list.new()
-            let encoded = match replace(mut close, None) {
-                Some(payload) => {
+            let encoded = match phase {
+                CloseDue(payload) => {
                     let mut payload_bytes: Bytes = list.new()
                     std.websocket.control(payload, mut payload_bytes)
-                    closing_frame = true
+                    phase = CloseWriting
                     std.wsock.encode(mut output, mut frame, true, 8, payload_bytes)?
                     true
                 },
-                None => if ping && !closing {
-                    ping = false
+                PingDue => {
+                    phase = EchoOpen
                     let payload_bytes: Bytes = list.new()
                     std.wsock.encode(mut output, mut frame, true, 9, payload_bytes)?
                     true
-                } else if !closing {
+                },
+                EchoOpen => {
                     match replace(mut held, None) {
                         Some((opcode, take payload_bytes)) => {
                             match respond(opcode, take payload_bytes) {
@@ -228,17 +244,15 @@ pkg fn exchange(
                                 },
                                 Error(code) => {
                                     std.wsock.closing(mut time, host.mono_ns(clock), false)
-                                    close = Some(close_code(code))
-                                    closing = true
+                                    phase = CloseDue(close_code(code))
                                     false
                                 },
                             }
                         },
                         None => false
                     }
-                } else {
-                    false
-                }
+                },
+                CloseWriting | CloseSent => false,
             }
             if encoded {
                 result.unwrap(std.wsock.stage(mut writer, take frame))
@@ -258,31 +272,15 @@ pkg fn exchange(
                 mut output,
                 std.wsock.until(time, clock, At(clock, poll)),
             ) {
-                Ok(done) => if done && closing_frame {
+                Ok(true) => if let CloseWriting = phase {
                     std.wsock.close_sent(mut time)
-                    closed = true
-                    closing_frame = false
-                    if reader_done {
-                        break
-                    }
+                    phase = CloseSent
                 },
-                Error(Network(TimedOut)) => {
-                    match std.wsock.due(mut time, host.mono_ns(clock)) {
-                        Expired => break,
-                        SendPing => {
-                            ping = true
-                        },
-                        SendClose => {
-                            close = Some(close_code(1001))
-                            closing = true
-                        },
-                        Wait => {}
-                    }
-                },
+                Ok(false) | Error(Network(TimedOut)) => (),
                 Error(_) => break
             }
         }
-        if closed && reader_done {
+        if sent(phase) && reader_done {
             break
         }
     }
@@ -291,7 +289,7 @@ pkg fn exchange(
     }
     let joined = task.join(take child)
     if let Ok(take returned) = take joined {
-        if closed {
+        if sent(phase) {
             let end = match std.wsock.until(time, clock, Never) {
                 At(_, deadline) => deadline,
                 Never => host.mono_ns(clock)

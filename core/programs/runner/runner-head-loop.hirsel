@@ -93,22 +93,45 @@ fn next_head_requested(batch: HeadBatch) -> bool {
     }
 }
 
+type HeadActivity: key = HeadBusy | HeadQuiet | HeadSettled
+
+type HeadSource: key = InboxOpen | InboxDrained
+
+type HeadTurn: key = PreferInbox | PreferWaiter
+
+type JournalWindow = Unmeasured | Absorbing(u64)
+
+type HeadAdmission: key = SessionAdmission | QueueAdmission | ControlAdmission
+
+fn admission_closed(state: HeadLoop, kind: HeadAdmission) -> bool noalloc {
+    state.closed
+        || option.is_some(state.pause)
+        || match kind {
+            SessionAdmission => false,
+            QueueAdmission => state.resuming,
+            ControlAdmission => option.is_some(state.hold),
+        }
+}
+
+fn writes_delayed(state: HeadLoop) -> bool noalloc {
+    option.is_some(state.pause) || state.resuming
+}
+
 type HeadLoop {
     demand: Option[CallerDemand],
     closed: bool,
-    settled: bool,
+    activity: HeadActivity,
     live_sessions: u64,
     pause: Option[WritePause],
     hold: Option[Bytes],
     held_write: bool,
     resuming: bool,
-    idle: bool,
-    ended: bool,
+    source: HeadSource,
     reported: Option[((u64, u64), (u64, u64, u64, u64, u64, u64))],
     mailbox_reported: Option[u64],
     mailbox_next_ns: u64,
     waiting: Deque[HeadBatch],
-    take_waiter: bool,
+    turn: HeadTurn,
     clocked: bool,
     // Journal frame boundaries of the last two submissions. A gate or a
     // cumulative ack can retire either or both without another SyncWake.
@@ -116,8 +139,7 @@ type HeadLoop {
     submitted: u64,
     wake_through: u64,
     // Inputs that were ready when the journal became free and still join its group.
-    absorb: u64,
-    absorbing: bool,
+    window: JournalWindow,
     closed_group: bool,
     clock_due: bool,
     serving: u64,
@@ -174,25 +196,23 @@ fn head_loop(serving: u64) -> HeadLoop {
     HeadLoop(
         demand: None,
         closed: false,
-        settled: false,
+        activity: HeadBusy,
         live_sessions: 0u64,
         pause: None,
         hold: None,
         held_write: false,
         resuming: false,
-        idle: false,
-        ended: false,
+        source: InboxOpen,
         reported: None,
         mailbox_reported: None,
         mailbox_next_ns: 0u64,
         waiting: deque.new(),
-        take_waiter: false,
+        turn: PreferInbox,
         clocked: false,
         previous: 0u64,
         submitted: 0u64,
         wake_through: 0u64,
-        absorb: 0u64,
-        absorbing: false,
+        window: Unmeasured,
         closed_group: false,
         clock_due: false,
         serving,
@@ -305,7 +325,9 @@ fn next_head_turn(
     mut state: HeadLoop,
 ) -> (bool, Option[HeadInput]) waits {
     let mut turn = false
-    let next: Option[HeadInput] = if state.take_waiter && deque.len(state.waiting) != 0u64 {
+    let next: Option[
+        HeadInput,
+    ] = if state.turn == PreferWaiter && deque.len(state.waiting) != 0u64 {
         turn = true
         None
     } else {
@@ -320,9 +342,14 @@ fn next_head_turn(
             },
         }
     }
-    state.take_waiter = !state.take_waiter
-    if state.absorbing && (turn || option.is_some(next)) {
-        state.absorb = int.saturating_sub(state.absorb, 1u64)
+    state.turn = match state.turn {
+        PreferWaiter => PreferInbox,
+        PreferInbox => PreferWaiter
+    }
+    if let Absorbing(left) = state.window {
+        if turn || option.is_some(next) {
+            state.window = Absorbing(int.saturating_sub(left, 1u64))
+        }
     }
     (turn, take next)
 }
@@ -379,95 +406,23 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
             input,
             mut state,
         )?
-        let mut trigger_progress = false
-        if upkeep_ran {
-            let ordered = latest.read(orders)
-            if ordered.finish {
-                gate(mut head)?;
-                return Ok(HeadDone(false))
-            }
-            if ordered.closed && !state.closed {
-                state.closed = true
-                close_head_admission(mut head)?
-            }
-            let mut drain_active = false
-            if let Some(control) = drain {
-                if let Some(_) = drain_window(latest.read(control.window)) {
-                    drain_active = true
-                    end_write_pause(mut head.db, mut state.pause, control, AttemptBusy)
-                    if let Some(take scheduled) = replace(mut head.trigger_drive, None) {
-                        let stop_fn = scheduled.stop_fn
-                        tables = Some(stop_fn(take scheduled))
-                    }
-                } else if let Some(ms) = control.idle {
-                    let eligible = option.is_none(state.pause)
-                        && option.is_none(head_awake(head, state.hold, ms)?)
-                    if eligible != state.idle {
-                        state.idle = eligible
-                        let _ = channel.send(control.events, HeadIdle(state.idle))
-                    }
-                }
-                expire_head_pause(mut head.db, mut head.waiting, control, mut state)
-                if !state.closed && closing_at(control.window, control.clock) {
-                    state.closed = true
-                    close_head_admission(mut head)?
-                }
-                report_head_settled(head.group, head.held, control, mut state)
-            }
-            // A continuously ready inbox must not starve a staged cut or its refusal.
-            if option.is_some(staged)
-                && (option.is_none(state.pause) || !generation_in_flight(head)) {
-                if let Some(control) = drain {
-                    if let Some(ports) = generations {
-                        if option.is_none(state.pause) || !rerun_parked(mut head, drain)? {
-                            switch_generation(mut head, mut state, control, ports, mut staged)?
-                        }
-                        continue
-                    }
-                }
-            }
-            if option.is_none(state.pause) && !state.closed {
-                if !state.ended && interleave_projector(mut head)? {
-                    continue
-                }
-                if state.resuming {
-                    if next_waiting(mut head, drain)? {
-                        continue
-                    }
-                    state.resuming = list.len(head.waiting) != 0u64
-                }
-                trigger_progress = if option.is_some(head.trigger_drive) {
-                    let advance = match view head.r.trigger_ops {
-                        Some(ops) => Some(ops.advance),
-                        None => None,
-                    }
-                    match advance {
-                        Some(advance) => (advance)(mut head)?,
-                        None => false,
-                    }
-                } else {
-                    false
-                }
-                if head.cut {
-                    return Ok(HeadDone(false))
-                }
-                if state.clock_due {
-                    state.clock_due = false
-                    clock_tick(mut head)?
-                    continue
-                }
-            }
-            schedule_head_upkeep(
-                head.db,
-                head.upkeep,
-                head.desk.pins_active,
-                head.ports.place_calls,
+        let trigger_progress = if upkeep_ran {
+            match head_advance_turn(
                 timeline,
-                drain_active,
-                option.is_some(head.trigger_drive),
-                trigger_progress,
+                mut head,
+                orders,
+                drain,
+                mut tables,
                 mut state,
-            )
+                generations,
+                mut staged,
+            )? {
+                HeadStopped => return Ok(HeadDone(false)),
+                HeadRestart => continue,
+                HeadAdvanced(progress) => progress,
+            }
+        } else {
+            false
         }
         let (turn, take next) = next_head_turn(inbox, mut input, mut state)
         if head.r.event_width != 0u64 && held_events(head.held) != 0u64 {
@@ -503,711 +458,917 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
                 state.upkeep_due = true
             },
         }
-        match take next {
-            Some(CloseSession(take request)) => {
-                let closing = (request.id, request.cause)
-                if let Error(take problem) = close_session(mut head, box.unbox(take request)) {
-                    failed_cleanup = Some(closing)
-                    return Error(take problem)
-                }
-                state.live_sessions -= 1u64
-                continue
-            },
-            Some(OpenSession(take request)) => {
-                if open_session(
+        if let Some(take event) = take next {
+            let stop = match take event {
+                StageGeneration => {
+                    if let Some(from) = generations {
+                        if let Some(control) = drain {
+                            stage_generation(mut head, mut state, control, from, mut staged)
+                        } else if let Ok(take unserved) = channel.try_receive(from.staged) {
+                            refuse_generation(take unserved, GenerationBusy)
+                        }
+                    }
+                    None
+                },
+                take other => head_session_event(
                     mut head,
-                    take request,
-                    state.closed || option.is_some(state.pause),
-                )? {
-                    state.live_sessions += 1u64
-                }
-                continue
-            },
-            Some(CrossHeadAnonymousHello(row_id, req_id, take caller, take to_serve)) => {
-                let sample = stream_time_payload(head_stream_time(head.db))
-                send_cross_bind_answer(
-                    to_serve,
-                    row_id,
-                    req_id,
-                    CrossBindOk(take caller, None, None, Some(sample)),
-                )
-                continue
-            },
-            Some(ReadStreamTime(to, bookmark)) => {
-                // A plausible bound can name a commit still awaiting release. Order its
-                // admission after that release so the publisher cannot serve an older image.
-                if let Some(at) = bookmark {
-                    let branch = store.main_branch(head.db)
-                    if at.store == branch.store
-                        && at.branch == branch.id
-                        && at.version <= store.main_commit_version(head.db)
-                        && unreleased(head) {
-                        gate(mut head)?
-                        if head.cut {
-                            return Ok(HeadDone(false))
-                        }
-                    }
-                }
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(to, head_stream_time(head.db))
-                continue
-            },
-            Some(ReadStreamLatest(take ask)) => {
-                if let Ok(latest) = store.stream_latest(head.db, ask.name) {
-                    // try_send-drop-ok: requester-owned reply; failure means it gave up
-                    let _ = channel.try_send(ask.to, latest)
-                }
-                continue
-            },
-            Some(ClaimOrderedQueue(take claim)) => {
-                let closed = state.closed || state.resuming || option.is_some(state.pause)
-                claim_ordered_queue(mut head, box.unbox(take claim), closed)?
-                continue
-            },
-            Some(QueueCursor(take requests)) => {
-                accept_queue_cursors(mut head.db, take requests)?
-                continue
-            },
-            Some(CheckQueueWrite(take request)) => {
-                check_queue_write(mut head.db, box.unbox(take request))?
-                continue
-            },
-            Some(CrossHeadClaimQueue(take claim)) => {
-                let closed = state.closed || state.resuming || option.is_some(state.pause)
-                claim_cross_ordered_queue(mut head, box.unbox(take claim), closed)?
-                continue
-            },
-            Some(CrossHeadQueueCursorsBatch(take batches, take first)) => {
-                accept_cross_queue_cursors_batch(mut head, take batches)?
-                if let Some(take requests) = take first {
-                    enqueue_requests(mut state, box.unbox(take requests), mailbox_to)
-                }
-                continue
-            },
-            Some(CrossHeadCheckQueueWrite(take req)) => {
-                check_cross_queue_write(mut head, box.unbox(take req))?
-                continue
-            },
-            Some(CrossHeadOwnerLeft(row_id)) => {
-                reclaim_cross_row_queues(mut head.ports, row_id)
-                continue
-            },
-            Some(HoldReaderCapture(take accepted_hold)) => {
-                let ReaderHoldAdmission(request: take request) = box.unbox(take accepted_hold)
-                let _ = store.request_reader_hold(mut head.db, request)
-                continue
-            },
-            Some(RunRequests(take requests)) => {
-                enqueue_requests(mut state, take requests, mailbox_to)
-                continue
-            },
-            Some(OwnerLeft(owner)) => {
-                reclaim_queue_claims_with_ports(mut head.db, mut head.ports, Some(owner))?
-                forget_port(mut head.ports, owner)
-                refresh_waiting(mut head.waiting, false)
-                continue
-            },
-            Some(StartCutover(take boxed)) => {
-                let starting = option.is_none(state.pause)
-                let work = box.unbox(take boxed)
-                let host_result = channel.sender(work.result_to)
-                if let Some(control) = drain {
-                    if state.closed
-                        || option.is_some(staged)
-                        || option.is_some(drain_window(latest.read(control.window))) {
-                        // try_send-drop-ok: requester-owned reply; failure means it gave up
-                        let _ = channel.try_send(host_result, Error(AttemptBusy))
-                    } else if let Error(
-                        take why,
-                    ) = start_write_pause(mut state.pause, take work, control) {
-                        // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-                        let _ = channel.try_send(host_result, Error(take why))
-                    } else {
-                        if starting {
-                            state.held_write = list.len(head.waiting) != 0u64
-                        }
-                        for i in 0 .. list.len(head.waiting) {
-                            head.waiting[i].held_by_pause = true
-                        }
-                    }
-                } else {
-                    // try_send-drop-ok: requester-owned reply; failure means it gave up
-                    let _ = channel.try_send(host_result, Error(AttemptBusy))
-                }
-                continue
-            },
-            Some(AbortCutover(attempt, retry_of, ends, done)) => {
-                let releasing = ends
-                    && (
-                        match state.hold {
-                            Some(held) => abort_matches(held, attempt, retry_of),
-                            None => false,
-                        }
-                    )
-                if releasing {
-                    state.hold = None
-                }
-                store.release_export(mut head.db, attempt)
-                if let Some(previous) = retry_of {
-                    store.release_export(mut head.db, previous)
-                }
-                if let Some(control) = drain {
-                    let current = match state.pause {
-                        Some(active) => abort_matches(active.attempt, attempt, retry_of),
-                        None => false,
-                    }
-                    if current {
-                        end_write_pause(mut head.db, mut state.pause, control, AttemptBusy)
-                        refresh_waiting(mut head.waiting, true)
-                        state.resuming = true
-                    }
-                }
-                // try_send-drop-ok: requester-owned ack; failure means it gave up
-                let _ = channel.try_send(done, ())
-                continue
-            },
-            Some(HoldDeploy(attempt, done)) => {
-                let stopping = match drain {
-                    Some(control) => option.is_some(drain_window(latest.read(control.window))),
-                    None => true,
-                }
-                let open = !state.closed && !stopping
-                if open {
-                    state.hold = Some(clone(attempt))
-                }
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(done, open)
-                continue
-            },
-            Some(ExportCommand(take command)) => {
-                let ExportCommand(
-                    scratch: scratch,
-                    attempt: take attempt,
-                    retry: retry,
-                    answer: take host_result,
-                ) = box.unbox(take command)
-                let allowed: Result[
-                    (),
-                    store.DeployError,
-                ] = if option.is_none(drain) || state.closed || option.is_some(staged) {
-                    Error(AttemptBusy)
-                } else if retry {
-                    retry_export(mut state.pause, attempt)
-                } else if option.is_some(state.pause) {
-                    Error(AttemptBusy)
-                } else {
-                    Ok(())
-                }
-                let exported: Result[store.ExportCopy, store.DeployError] = match take allowed {
-                    Ok(()) => match activation_version(head.db) {
-                        Ok(
-                            version,
-                        ) => store.begin_export_copy(mut head.db, scratch, take attempt, version),
-                        Error(take why) => Error(Store(take why)),
-                    },
-                    Error(take why) => Error(take why),
-                }
-                if let Error(Store(Poisoned(e))) = exported {
-                    return Error(Poisoned(e))
-                }
-                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-                let _ = channel.try_send(host_result, take exported)
-                continue
-            },
-            Some(SnapshotCommand(take host_result)) => {
-                while let Some(take queued) = deque.pop_front(mut state.waiting) {
-                    let mut batch = take queued
-                    while list.len(batch.items) != 0u64 {
-                        let item = next_head_item(mut batch)
-                        if prof.enabled() {
-                            prof.mark(
-                                prof.STAGE_HEAD_QUEUE,
-                                prof.EDGE_END,
-                                prof.ENTITY_REQUEST,
-                                head_in_id(item),
-                                1u64,
-                                0u64,
-                                prof.REASON_NONE,
-                            )
-                        }
-                        head_arrival(
-                            mut head,
-                            take item,
-                            batch.to,
-                            state.closed,
-                            option.is_some(state.pause) || state.resuming,
-                        )?
-                    }
-                }
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(host_result, head_snapshot(head.db))
-                continue
-            },
-            Some(DeskCommand(pin, target, take host_result)) => {
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(host_result, head_desk(mut head, pin, target))
-                continue
-            },
-            Some(HistoryConnectCommand(take command)) => {
-                history_query_attach(
-                    mut head.desk,
-                    head.r.activation,
-                    head.out,
-                    box.unbox(take command),
-                )
-                continue
-            },
-            Some(HistoryCommand(take work)) => {
-                let HistoryWork(
-                    request,
-                    funded: take funded,
-                    answer: take answer,
-                ) = box.unbox(take work)
-                let cutting = state.closed
-                    || option.is_some(state.pause)
-                    || option.is_some(state.hold)
-                let serving = if let Some(active) = view head.desk.history {
-                    active.scope.activation
-                } else if store.is_disk(head.db) {
-                    match activation_version(head.db) {
-                        Ok(version) => version,
-                        Error(_) => int.U64_MAX,
-                    }
-                } else {
-                    head.r.activation
-                }
-                if let Some(mut history) = head.desk.history {
-                    history_query_drain(mut history, head.r.activation)
-                }
-                let response = history_control(
-                    mut head.desk,
-                    head.db,
-                    serving,
-                    cutting,
-                    request,
-                    take funded,
-                )
-                // try_send-drop-ok: a lost acknowledgement leaves the supervisor grant charged
-                let _ = channel.try_send(answer, take response)
-                if head.desk.timeline_active != timeline {
-                    return Ok(HistoryChanged)
-                }
-                continue
-            },
-            Some(EventMetaCommand(want, most, take host_result)) => {
-                let cutting = state.closed
-                    || option.is_some(state.pause)
-                    || option.is_some(state.hold)
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(host_result, event_meta_read(head.r, want, most, cutting))
-                continue
-            },
-            Some(LiveWriterCommand(take op)) => {
-                handle_live_writer(
-                    mut head,
-                    box.unbox(take op),
-                    state.closed || option.is_some(state.pause),
-                )?
-                continue
-            },
-            Some(CallPermission(take op)) => {
-                let result = check_call_control(
-                    head.r,
+                    mut state,
+                    mut failed_cleanup,
+                    mailbox_to,
+                    timeline,
                     drain,
-                    state.closed || option.is_some(state.pause) || option.is_some(state.hold),
-                    op.control,
-                    op.entering,
-                )
-                let _ = channel.send(op.answer, take result)
-                continue
-            },
-            Some(FrontPolicyCommit(take op)) => {
-                let closed = state.closed
-                    || option.is_some(state.pause)
-                    || option.is_some(state.hold)
-                let reply = commit_front_policy(mut head, drain, closed, op)?
-                let _ = channel.send(op.answer, Reply(PlaceCallAnswer(op.ticket, take reply)))
-                continue
-            },
-            Some(FrontPrepare(take op)) => {
-                let closed = state.closed
-                    || option.is_some(state.pause)
-                    || option.is_some(state.hold)
-                let plan = front_prepare(head.db, head.r, head.out, drain, closed, op)
-                let _ = channel.send(op.answer, take plan)
-                continue
-            },
-            Some(CallPrepare(take op)) => {
-                let result = prepare_call_worker(
-                    head.r,
-                    drain,
-                    state.closed || option.is_some(state.pause) || option.is_some(state.hold),
-                    op.control,
-                    op.arg,
-                )
-                let CallPrepareWork(held: take mark, answer: take to, ..) = box.unbox(take op)
-                if let Ok(_) = view result {
-                    list.push(mut head.ports.place_calls, take mark)
-                }
-                let _ = channel.send(to, take result)
-                continue
-            },
-            Some(ForkCaptureFence(take answer)) => {
-                // try_send-drop-ok: requester-owned reply
-                let _ = channel.try_send(answer, store.identity(head.db))
-                continue
-            },
-            Some(SettleForkCommand(expected, take answer)) => {
-                let settled: Result[
-                    store.ForkObservation,
-                    store.DeployError,
-                ] = if state.closed || option.is_some(state.pause) {
-                    Error(AttemptBusy)
-                } else if let Some(settle) = head.ports.settle_for_fork {
-                    settle(mut head.db, expected)
-                } else if store.identity(head.db) != expected {
-                    Error(Store(Foreign))
-                } else {
-                    Error(UnsupportedResidency)
-                }
-                if let Error(Store(Poisoned(e))) = settled {
-                    return Error(Poisoned(e))
-                }
-                // try_send-drop-ok: requester-owned reply
-                let _ = channel.try_send(answer, take settled)
-                continue
-            },
-            Some(BackupCommand(take command)) => {
-                let BackupCommand(
-                    target,
-                    attempt: take attempt,
-                    fork,
-                    existing,
-                    answer: take host_result,
-                ) = box.unbox(take command)
-                let backed: Result[
-                    BackupWork,
-                    store.DeployError,
-                ] = if state.closed || option.is_some(state.pause) {
-                    Error(AttemptBusy)
-                } else {
-                    prepare_host_backup(mut head.db, target, take attempt, fork, existing)
-                }
-                if let Error(Store(Poisoned(e))) = backed {
-                    return Error(Poisoned(e))
-                }
-                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-                let _ = channel.try_send(host_result, take backed)
-                continue
-            },
-            Some(ReleaseExport(attempt, done)) => {
-                store.release_export(mut head.db, attempt)
-                // try_send-drop-ok: requester-owned ack; failure means it gave up
-                let _ = channel.try_send(done, ())
-                continue
-            },
-            Some(AdvanceRowExport(scratch, attempt, limit_ms, done)) => {
-                let Some(control) = view drain else {
-                    // try_send-drop-ok: requester-owned reply; failure means it gave up
-                    let _ = channel.try_send(done, Error(AttemptBusy))
-                    continue
-                }
-                if state.closed
-                    || option.is_some(staged)
-                    || option.is_some(state.pause)
-                    || option.is_some(drain_window(latest.read(control.window))) {
-                    // try_send-drop-ok: requester-owned reply; failure means it gave up
-                    let _ = channel.try_send(done, Error(AttemptBusy))
-                    continue
-                }
-                if let Some(ms) = limit_ms {
-                    let until = std.clock.deadline_after_ms(host.mono_ns(control.clock), ms)
-                    let timer = std.clock.alarm(
-                        control.tasks,
-                        control.clock,
-                        until,
-                        control.head_to,
-                        PauseDeadline(until),
-                    )
-                    state
-                        .pause = Some(WritePause(
-                        rows: true,
-                        deadline: until,
-                        attempt: clone(attempt),
-                        deadline_task: take timer,
-                        work: None,
-                    ))
-                    state.held_write = list.len(head.waiting) != 0
-                    for i in 0 .. list.len(head.waiting) {
-                        head.waiting[i].held_by_pause = true
-                    }
-                    let _ = channel.send(control.events, WritesPaused)
-                }
-                let advanced = store.advance_export(mut head.db, scratch, attempt)
-                let release = match advanced {
-                    Ok(Tail(_)) => false,
-                    _ => true
-                }
-                if release && option.is_some(state.pause) {
-                    let _ = resume_row_writes(mut head, mut state, control, attempt)
-                }
-                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-                let _ = channel.try_send(done, take advanced)
-                continue
-            },
-            Some(ResumeRowWrites(attempt, done)) => {
-                let resumed = match view drain {
-                    Some(control) => resume_row_writes(mut head, mut state, control, attempt),
-                    None => false,
-                }
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(done, resumed)
-                continue
-            },
-            Some(ApplyRowRound(take boxed)) => {
-                let RowApplication(
-                    attempt: take attempt,
-                    checked: take checked,
-                    settlement: take approved,
-                    image: take image,
-                    done: take done,
-                ) = box.unbox(take boxed)
-                let applied = apply_row_round(mut head.db, attempt, take checked, image, approved)
-                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-                let _ = channel.try_send(done, take applied)
-                continue
-            },
-            Some(ReserveImport(take command)) => {
-                let ReserveImport(
-                    checked: take checked,
-                    image: take image,
-                    fates: take fates,
-                    answer: take host_result,
-                ) = box.unbox(take command)
-                let reserved = reserve_host_import(mut head.db, take checked, image, fates)
-                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-                let _ = channel.try_send(host_result, take reserved)
-                continue
-            },
-            Some(KeepImport(take command)) => {
-                let KeepImport(
-                    built: take built,
-                    answer: take host_result,
-                ) = box.unbox(take command)
-                let kept = keep_host_import(mut head.db, take built)
-                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-                let _ = channel.try_send(host_result, take kept)
-                continue
-            },
-            Some(RetireCaller(take caller)) => {
-                retire_head_caller(mut head, caller, option.is_some(state.pause))?
-                continue
-            },
-            Some(HintFront(take front, generation, send_hints)) => {
-                send_front_watermark(front, generation, store.main_commit_version(head.db))
-                head.ports.front = Some((take front, generation, send_hints))
-                continue
-            },
-            Some(StageGeneration) => {
-                if let Some(from) = generations {
-                    if let Some(control) = drain {
-                        stage_generation(mut head, mut state, control, from, mut staged)
-                    } else if let Ok(take unserved) = channel.try_receive(from.staged) {
-                        refuse_generation(take unserved, GenerationBusy)
-                    }
-                }
-                continue
-            },
-            Some(SyncWake) => {
-                state.wake_through = store.submitted_journal_frame(head.db)
-                release_held(mut head, false)?;
-                continue
-            },
-            Some(ParkWake) => {
-                if !state.closed && option.is_none(state.pause) {
-                    let _ = resume_recovery(mut head)?
-                }
-                continue
-            },
-            Some(RecoveryTick) => {
-                if !state.closed && option.is_none(state.pause) {
-                    let _ = resume_recovery(mut head)?
-                    advance_recovery(mut head)?
-                }
-                continue
-            },
-            Some(StoreUnhealthy) => continue,
-            Some(InboxEnded) => {
-                state.ended = true;
-                continue
-            },
-            Some(CheckHeadIdle) => {
-                if let Some(control) = drain {
-                    let awake = match control.idle {
-                        Some(ms) if !state.closed && option.is_none(state.pause) => {
-                            head_awake(head, state.hold, ms)?
-                        },
-                        _ => Some(Control),
-                    }
-                    idle_vote(control.events, true, awake)
-                }
-                continue
-            },
-            Some(TriggerWake(at)) => {
-                if let Some(take drive) = replace(mut head.trigger_drive, None) {
-                    let mut owned = take drive
-                    if prof.enabled() {
-                        let now_ms = host.wall_ms(owned.clock)
-                        if now_ms > at {
-                            let late_ns = int.saturating_mul(now_ms - at, 1000000u64)
-                            prof.mark(
-                                prof.STAGE_TIMER_LATE,
-                                prof.EDGE_POINT,
-                                prof.ENTITY_TRIGGER,
-                                at,
-                                1u64,
-                                late_ns,
-                                prof.REASON_NONE,
-                            )
-                            prof.count(prof.COUNTER_TIMER_LATE_NS, prof.ENTITY_TRIGGER, at, late_ns)
-                        }
-                    }
-                    let clear_fn = owned.clear_timer_fn
-                    clear_fn(mut owned, at)
-                    head.trigger_drive = Some(take owned)
-                }
-                continue
-            },
-            Some(ClockWake(_)) => {
-                state.clock_due = true;
-                continue
-            },
-            Some(TriggerMessage(take message)) => {
-                if option.is_some(head.trigger_drive) {
-                    let deliver = match view head.r.trigger_ops {
-                        Some(ops) => Some(ops.message),
-                        None => None,
-                    }
-                    if let Some(deliver) = deliver {
-                        let stopped = state.closed || option.is_some(state.pause)
-                        (deliver)(mut head, take message, stopped, drain)?
-                    }
-                }
-                continue
-            },
-            Some(TriggerDone(a, take outcome)) => {
-                if option.is_some(head.trigger_drive) {
-                    let finish = match view head.r.trigger_ops {
-                        Some(ops) => Some(ops.done),
-                        None => None,
-                    }
-                    if let Some(finish) = finish {
-                        (finish)(mut head, a, take outcome, state.closed)?
-                    }
-                }
-                continue
-            },
-            Some(_) => continue,
-            None => (),
+                    option.is_some(staged),
+                    take other,
+                )?,
+            }
+            if let Some(take wait) = take stop {
+                return Ok(take wait)
+            }
+            continue
         }
         if !upkeep_ran {
             state.upkeep_due = true
             continue
         }
-        // Ready parked calls rerun before any call not yet started, a write pause included.
-        if rerun_parked(mut head, drain)? {
-            continue
+        if let Some(
+            take wait,
+        ) = head_quiesce(
+            mut head,
+            inbox,
+            orders,
+            drain,
+            mut state,
+            generations,
+            mut staged,
+            credit_pending,
+            trigger_progress,
+        )? {
+            return Ok(take wait)
         }
+    }
+}
+
+type HeadAdvance = HeadStopped | HeadRestart | HeadAdvanced(bool)
+
+fn head_advance_turn[G: send, H: shareable + inert + send, A: send](
+    timeline: bool,
+    mut head: Head[G, H],
+    orders: Latest[PlaceOrder],
+    drain: Option[HeadDrain],
+    mut tables: Option[triggers.Tables],
+    mut state: HeadLoop,
+    generations: Option[Generations[G, H, A]],
+    mut staged: Option[Box[StagedGeneration[G, H]]],
+) -> Result[HeadAdvance, store.Error] waits {
+    let mut trigger_progress = false
+    let ordered = latest.read(orders)
+    if ordered.finish {
+        gate(mut head)?;
+        return Ok(HeadStopped)
+    }
+    if ordered.closed && !state.closed {
+        state.closed = true
+        close_head_admission(mut head)?
+    }
+    let mut drain_active = false
+    if let Some(control) = drain {
+        if let Some(_) = drain_window(latest.read(control.window)) {
+            drain_active = true
+            end_write_pause(mut head.db, mut state.pause, control, AttemptBusy)
+            if let Some(take scheduled) = replace(mut head.trigger_drive, None) {
+                let stop_fn = scheduled.stop_fn
+                tables = Some(stop_fn(take scheduled))
+            }
+        } else if let Some(ms) = control.idle {
+            let eligible = option.is_none(state.pause)
+                && option.is_none(head_awake(head, state.hold, ms)?)
+            if state.activity != HeadSettled && eligible != (state.activity == HeadQuiet) {
+                state.activity = if eligible {
+                    HeadQuiet
+                } else {
+                    HeadBusy
+                }
+                let _ = channel.send(control.events, HeadIdle(eligible))
+            }
+        }
+        expire_head_pause(mut head.db, mut head.waiting, control, mut state)
+        if !state.closed && closing_at(control.window, control.clock) {
+            state.closed = true
+            close_head_admission(mut head)?
+        }
+        report_head_settled(head.group, head.held, control, mut state)
+    }
+    // A continuously ready inbox must not starve a staged cut or its refusal.
+    if option.is_some(staged) && (option.is_none(state.pause) || !generation_in_flight(head)) {
         if let Some(control) = drain {
-            if option.is_some(staged) {
-                if let Some(ports) = generations {
+            if let Some(ports) = generations {
+                if option.is_none(state.pause) || !rerun_parked(mut head, drain)? {
                     switch_generation(mut head, mut state, control, ports, mut staged)?
                 }
-                continue
+                return Ok(HeadRestart)
             }
-            if pause_has_work(state.pause) {
-                if pause_progress(mut head, mut state.pause, control, state.held_write)? {
-                    let _ = send_input(head.out, Halt)
-                    let _ = channel.send(control.events, RetirePlace)
-                    head_await_finish(inbox, orders)
-                    return Ok(HeadDone(true))
+        }
+    }
+    if !admission_closed(state, SessionAdmission) {
+        if state.source == InboxOpen && interleave_projector(mut head)? {
+            return Ok(HeadRestart)
+        }
+        if state.resuming {
+            if next_waiting(mut head, drain)? {
+                return Ok(HeadRestart)
+            }
+            state.resuming = list.len(head.waiting) != 0u64
+        }
+        trigger_progress = if option.is_some(head.trigger_drive) {
+            let advance = match view head.r.trigger_ops {
+                Some(ops) => Some(ops.advance),
+                None => None,
+            }
+            match advance {
+                Some(advance) => (advance)(mut head)?,
+                None => false,
+            }
+        } else {
+            false
+        }
+        if head.cut {
+            return Ok(HeadStopped)
+        }
+        if state.clock_due {
+            state.clock_due = false
+            clock_tick(mut head)?
+            return Ok(HeadRestart)
+        }
+    }
+    schedule_head_upkeep(
+        head.db,
+        head.upkeep,
+        head.desk.pins_active,
+        head.ports.place_calls,
+        timeline,
+        drain_active,
+        option.is_some(head.trigger_drive),
+        trigger_progress,
+        mut state,
+    )
+    Ok(HeadAdvanced(trigger_progress))
+}
+
+fn head_quiesce[G: send, H: shareable + inert + send, A: send](
+    mut head: Head[G, H],
+    inbox: Receiver[HeadInput],
+    orders: Latest[PlaceOrder],
+    drain: Option[HeadDrain],
+    mut state: HeadLoop,
+    generations: Option[Generations[G, H, A]],
+    mut staged: Option[Box[StagedGeneration[G, H]]],
+    credit_pending: bool,
+    trigger_progress: bool,
+) -> Result[Option[HeadWait], store.Error] waits {
+    // Ready parked calls rerun before any call not yet started, a write pause included.
+    if rerun_parked(mut head, drain)? {
+        return Ok(None)
+    }
+    if let Some(control) = drain {
+        if option.is_some(staged) {
+            if let Some(ports) = generations {
+                switch_generation(mut head, mut state, control, ports, mut staged)?
+            }
+            return Ok(None)
+        }
+        if pause_has_work(state.pause) {
+            if pause_progress(mut head, mut state.pause, control, state.held_write)? {
+                let _ = send_input(head.out, Halt)
+                let _ = channel.send(control.events, RetirePlace)
+                head_await_finish(inbox, orders)
+                return Ok(Some(HeadDone(true)))
+            }
+            if option.is_none(state.pause) {
+                refresh_waiting(mut head.waiting, true);
+                state.resuming = true
+            }
+            return Ok(None)
+        }
+    }
+    if !admission_closed(state, SessionAdmission) && next_waiting(mut head, drain)? {
+        return Ok(None)
+    }
+    if head.r.event_width != 0u64 && held_events(head.held) != 0u64 {
+        gate(mut head)?;
+        return Ok(None)
+    }
+    if !state.clocked {
+        let _ = store.submit_journal_group(mut head.db, false)?
+        if list.len(head.group) > 0u64 {
+            close_group(mut head)?
+            if !head.wakes {
+                release_held(mut head, true)?
+            }
+            state.closed_group = true
+        }
+    }
+    if state.closed_group {
+        state.closed_group = false
+        if !admission_closed(state, SessionAdmission) {
+            advance_recovery(mut head)?
+        }
+        return Ok(None)
+    }
+    // The Log's coalesced wake can beat either ack across connections, and
+    // Store can submit a frame before any group here waits for it. Drain ready
+    // work first, then wait only through the woken prefix, one ticket at a
+    // time so a later failure cannot hide an earlier reply.
+    if state.clocked && list.len(head.held) != 0u64 {
+        if let Some(first) = held_ticket(head.held[0u64]) {
+            if ticket_frame(first) <= state.wake_through
+                || store.ticket_acknowledged(head.db, first)? {
+                store.durable(mut head.db, first)?
+                release_held(mut head, false)?
+                return Ok(None)
+            }
+        }
+    }
+    if state.clocked && !credit_pending && can_seal(head.last, head.held, state) {
+        state.window = Absorbing(0u64)
+        return Ok(None)
+    }
+    if list.len(head.held) != 0u64 {
+        if head.wakes {
+            return Ok(Some(AwaitHeld))
+        }
+        release_held(mut head, true)?
+        return Ok(None)
+    }
+    if option.is_some(head.last) {
+        return Ok(Some(AwaitHeld))
+    }
+    if option.is_none(state.pause) && advance_stream_retirement(mut head)? {
+        return Ok(None)
+    }
+    if option.is_none(state.pause)
+        && !state.closed
+        && state.source == InboxOpen
+        && advance_maintenance(mut head)? {
+        return Ok(None)
+    }
+    if trigger_progress {
+        return Ok(None)
+    }
+    if state.source == InboxDrained && list.len(head.parked) == 0u64 {
+        return Ok(Some(HeadDone(false)))
+    }
+    return Ok(Some(AwaitInput))
+}
+
+fn head_session_event[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut state: HeadLoop,
+    mut failed_cleanup: Option[(SessionId, CloseCause)],
+    mailbox_to: Option[(Clock, Sender[HostOut])],
+    timeline: bool,
+    drain: Option[HeadDrain],
+    staging: bool,
+    take event: HeadInput,
+) -> Result[Option[HeadWait], store.Error] waits {
+    match take event {
+        CloseSession(take request) => {
+            let closing = (request.id, request.cause)
+            if let Error(take problem) = close_session(mut head, box.unbox(take request)) {
+                failed_cleanup = Some(closing)
+                return Error(take problem)
+            }
+            state.live_sessions -= 1u64
+            Ok(None)
+        },
+        OpenSession(take request) => {
+            if open_session(mut head, take request, admission_closed(state, SessionAdmission))? {
+                state.live_sessions += 1u64
+            }
+            Ok(None)
+        },
+        CrossHeadAnonymousHello(row_id, req_id, take caller, take to_serve) => {
+            let sample = stream_time_payload(head_stream_time(head.db))
+            send_cross_bind_answer(
+                to_serve,
+                row_id,
+                req_id,
+                CrossBindOk(take caller, None, None, Some(sample)),
+            )
+            Ok(None)
+        },
+        ReadStreamTime(to, bookmark) => {
+            // A plausible bound can name a commit still awaiting release. Order its
+            // admission after that release so the publisher cannot serve an older image.
+            if let Some(at) = bookmark {
+                let branch = store.main_branch(head.db)
+                if at.store == branch.store
+                    && at.branch == branch.id
+                    && at.version <= store.main_commit_version(head.db)
+                    && unreleased(head) {
+                    gate(mut head)?
+                    if head.cut {
+                        return Ok(Some(HeadDone(false)))
+                    }
                 }
-                if option.is_none(state.pause) {
-                    refresh_waiting(mut head.waiting, true);
+            }
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(to, head_stream_time(head.db))
+            Ok(None)
+        },
+        ReadStreamLatest(take ask) => {
+            if let Ok(latest) = store.stream_latest(head.db, ask.name) {
+                // try_send-drop-ok: requester-owned reply; failure means it gave up
+                let _ = channel.try_send(ask.to, latest)
+            }
+            Ok(None)
+        },
+        ClaimOrderedQueue(take claim) => {
+            let closed = admission_closed(state, QueueAdmission)
+            claim_ordered_queue(mut head, box.unbox(take claim), closed)?
+            Ok(None)
+        },
+        QueueCursor(take requests) => {
+            accept_queue_cursors(mut head.db, take requests)?
+            Ok(None)
+        },
+        CheckQueueWrite(take request) => {
+            check_queue_write(mut head.db, box.unbox(take request))?
+            Ok(None)
+        },
+        CrossHeadClaimQueue(take claim) => {
+            let closed = admission_closed(state, QueueAdmission)
+            claim_cross_ordered_queue(mut head, box.unbox(take claim), closed)?
+            Ok(None)
+        },
+        CrossHeadQueueCursorsBatch(take batches, take first) => {
+            accept_cross_queue_cursors_batch(mut head, take batches)?
+            if let Some(take requests) = take first {
+                enqueue_requests(mut state, box.unbox(take requests), mailbox_to)
+            }
+            Ok(None)
+        },
+        CrossHeadCheckQueueWrite(take req) => {
+            check_cross_queue_write(mut head, box.unbox(take req))?
+            Ok(None)
+        },
+        CrossHeadOwnerLeft(row_id) => {
+            reclaim_cross_row_queues(mut head.ports, row_id)
+            Ok(None)
+        },
+        HoldReaderCapture(take accepted_hold) => {
+            let ReaderHoldAdmission(request: take request) = box.unbox(take accepted_hold)
+            let _ = store.request_reader_hold(mut head.db, request)
+            Ok(None)
+        },
+        RunRequests(take requests) => {
+            enqueue_requests(mut state, take requests, mailbox_to)
+            Ok(None)
+        },
+        OwnerLeft(owner) => {
+            reclaim_queue_claims_with_ports(mut head.db, mut head.ports, Some(owner))?
+            forget_port(mut head.ports, owner)
+            refresh_waiting(mut head.waiting, false)
+            Ok(None)
+        },
+        take other => head_desk_event(mut head, mut state, timeline, drain, staging, take other),
+    }
+}
+
+fn head_deploy_event[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut state: HeadLoop,
+    drain: Option[HeadDrain],
+    staging: bool,
+    take event: HeadInput,
+) -> Result[Option[HeadWait], store.Error] waits {
+    match take event {
+        StartCutover(take boxed) => {
+            let starting = option.is_none(state.pause)
+            let work = box.unbox(take boxed)
+            let host_result = channel.sender(work.result_to)
+            if let Some(control) = drain {
+                if state.closed
+                    || staging
+                    || option.is_some(drain_window(latest.read(control.window))) {
+                    // try_send-drop-ok: requester-owned reply; failure means it gave up
+                    let _ = channel.try_send(host_result, Error(AttemptBusy))
+                } else if let Error(
+                    take why,
+                ) = start_write_pause(mut state.pause, take work, control) {
+                    // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+                    let _ = channel.try_send(host_result, Error(take why))
+                } else {
+                    if starting {
+                        state.held_write = list.len(head.waiting) != 0u64
+                    }
+                    for i in 0 .. list.len(head.waiting) {
+                        head.waiting[i].held_by_pause = true
+                    }
+                }
+            } else {
+                // try_send-drop-ok: requester-owned reply; failure means it gave up
+                let _ = channel.try_send(host_result, Error(AttemptBusy))
+            }
+            Ok(None)
+        },
+        AbortCutover(attempt, retry_of, ends, done) => {
+            let releasing = ends
+                && (
+                    match state.hold {
+                        Some(held) => abort_matches(held, attempt, retry_of),
+                        None => false,
+                    }
+                )
+            if releasing {
+                state.hold = None
+            }
+            store.release_export(mut head.db, attempt)
+            if let Some(previous) = retry_of {
+                store.release_export(mut head.db, previous)
+            }
+            if let Some(control) = drain {
+                let current = match state.pause {
+                    Some(active) => abort_matches(active.attempt, attempt, retry_of),
+                    None => false,
+                }
+                if current {
+                    end_write_pause(mut head.db, mut state.pause, control, AttemptBusy)
+                    refresh_waiting(mut head.waiting, true)
                     state.resuming = true
                 }
-                continue
             }
-        }
-        if option.is_none(state.pause) && !state.closed && next_waiting(mut head, drain)? {
-            continue
-        }
-        if head.r.event_width != 0u64 && held_events(head.held) != 0u64 {
-            gate(mut head)?;
-            continue
-        }
-        if !state.clocked {
-            let _ = store.submit_journal_group(mut head.db, false)?
-            if list.len(head.group) > 0u64 {
-                close_group(mut head)?
-                if !head.wakes {
-                    release_held(mut head, true)?
+            // try_send-drop-ok: requester-owned ack; failure means it gave up
+            let _ = channel.try_send(done, ())
+            Ok(None)
+        },
+        HoldDeploy(attempt, done) => {
+            let stopping = match drain {
+                Some(control) => option.is_some(drain_window(latest.read(control.window))),
+                None => true,
+            }
+            let open = !state.closed && !stopping
+            if open {
+                state.hold = Some(clone(attempt))
+            }
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(done, open)
+            Ok(None)
+        },
+        ExportCommand(take command) => {
+            let ExportCommand(
+                scratch: scratch,
+                attempt: take attempt,
+                retry: retry,
+                answer: take host_result,
+            ) = box.unbox(take command)
+            let allowed: Result[
+                (),
+                store.DeployError,
+            ] = if option.is_none(drain) || state.closed || staging {
+                Error(AttemptBusy)
+            } else if retry {
+                retry_export(mut state.pause, attempt)
+            } else if option.is_some(state.pause) {
+                Error(AttemptBusy)
+            } else {
+                Ok(())
+            }
+            let exported: Result[store.ExportCopy, store.DeployError] = match take allowed {
+                Ok(()) => match activation_version(head.db) {
+                    Ok(
+                        version,
+                    ) => store.begin_export_copy(mut head.db, scratch, take attempt, version),
+                    Error(take why) => Error(Store(take why)),
+                },
+                Error(take why) => Error(take why),
+            }
+            if let Error(Store(Poisoned(e))) = exported {
+                return Error(Poisoned(e))
+            }
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(host_result, take exported)
+            Ok(None)
+        },
+        take other => head_store_event(mut head, mut state, drain, staging, take other),
+    }
+}
+
+fn head_desk_event[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut state: HeadLoop,
+    timeline: bool,
+    drain: Option[HeadDrain],
+    staging: bool,
+    take event: HeadInput,
+) -> Result[Option[HeadWait], store.Error] waits {
+    match take event {
+        SnapshotCommand(take host_result) => {
+            while let Some(take queued) = deque.pop_front(mut state.waiting) {
+                let mut batch = take queued
+                while list.len(batch.items) != 0u64 {
+                    let item = next_head_item(mut batch)
+                    if prof.enabled() {
+                        prof.mark(
+                            prof.STAGE_HEAD_QUEUE,
+                            prof.EDGE_END,
+                            prof.ENTITY_REQUEST,
+                            head_in_id(item),
+                            1u64,
+                            0u64,
+                            prof.REASON_NONE,
+                        )
+                    }
+                    head_arrival(
+                        mut head,
+                        take item,
+                        batch.to,
+                        state.closed,
+                        writes_delayed(state),
+                    )?
                 }
-                state.closed_group = true
             }
-        }
-        if state.closed_group {
-            state.closed_group = false
-            if !state.closed && option.is_none(state.pause) {
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(host_result, head_snapshot(head.db))
+            Ok(None)
+        },
+        DeskCommand(pin, target, take host_result) => {
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(host_result, head_desk(mut head, pin, target))
+            Ok(None)
+        },
+        HistoryConnectCommand(take command) => {
+            history_query_attach(
+                mut head.desk,
+                head.r.activation,
+                head.out,
+                box.unbox(take command),
+            )
+            Ok(None)
+        },
+        HistoryCommand(take work) => {
+            let HistoryWork(
+                request,
+                funded: take funded,
+                answer: take answer,
+            ) = box.unbox(take work)
+            let cutting = admission_closed(state, ControlAdmission)
+            let serving = if let Some(active) = view head.desk.history {
+                active.scope.activation
+            } else if store.is_disk(head.db) {
+                match activation_version(head.db) {
+                    Ok(version) => version,
+                    Error(_) => int.U64_MAX,
+                }
+            } else {
+                head.r.activation
+            }
+            if let Some(mut history) = head.desk.history {
+                history_query_drain(mut history, head.r.activation)
+            }
+            let response = history_control(
+                mut head.desk,
+                head.db,
+                serving,
+                cutting,
+                request,
+                take funded,
+            )
+            // try_send-drop-ok: a lost acknowledgement leaves the supervisor grant charged
+            let _ = channel.try_send(answer, take response)
+            if head.desk.timeline_active != timeline {
+                return Ok(Some(HistoryChanged))
+            }
+            Ok(None)
+        },
+        EventMetaCommand(want, most, take host_result) => {
+            let cutting = admission_closed(state, ControlAdmission)
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(host_result, event_meta_read(head.r, want, most, cutting))
+            Ok(None)
+        },
+        take other => head_deploy_event(mut head, mut state, drain, staging, take other),
+    }
+}
+
+fn head_call_event[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut state: HeadLoop,
+    drain: Option[HeadDrain],
+    take event: HeadInput,
+) -> Result[Option[HeadWait], store.Error] waits {
+    match take event {
+        LiveWriterCommand(take op) => {
+            handle_live_writer(
+                mut head,
+                box.unbox(take op),
+                admission_closed(state, SessionAdmission),
+            )?
+            Ok(None)
+        },
+        CallPermission(take op) => {
+            let result = check_call_control(
+                head.r,
+                drain,
+                admission_closed(state, ControlAdmission),
+                op.control,
+                op.entering,
+            )
+            let _ = channel.send(op.answer, take result)
+            Ok(None)
+        },
+        FrontPolicyCommit(take op) => {
+            let closed = admission_closed(state, ControlAdmission)
+            let reply = commit_front_policy(mut head, drain, closed, op)?
+            let _ = channel.send(op.answer, Reply(PlaceCallAnswer(op.ticket, take reply)))
+            Ok(None)
+        },
+        FrontPrepare(take op) => {
+            let closed = admission_closed(state, ControlAdmission)
+            let plan = front_prepare(head.db, head.r, head.out, drain, closed, op)
+            let _ = channel.send(op.answer, take plan)
+            Ok(None)
+        },
+        CallPrepare(take op) => {
+            let result = prepare_call_worker(
+                head.r,
+                drain,
+                admission_closed(state, ControlAdmission),
+                op.control,
+                op.arg,
+            )
+            let CallPrepareWork(held: take mark, answer: take to, ..) = box.unbox(take op)
+            if let Ok(_) = view result {
+                list.push(mut head.ports.place_calls, take mark)
+            }
+            let _ = channel.send(to, take result)
+            Ok(None)
+        },
+        take other => head_wake_event(mut head, mut state, drain, take other),
+    }
+}
+
+fn head_store_event[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut state: HeadLoop,
+    drain: Option[HeadDrain],
+    staging: bool,
+    take event: HeadInput,
+) -> Result[Option[HeadWait], store.Error] waits {
+    match take event {
+        ForkCaptureFence(take answer) => {
+            // try_send-drop-ok: requester-owned reply
+            let _ = channel.try_send(answer, store.identity(head.db))
+            Ok(None)
+        },
+        SettleForkCommand(expected, take answer) => {
+            let settled: Result[
+                store.ForkObservation,
+                store.DeployError,
+            ] = if admission_closed(state, SessionAdmission) {
+                Error(AttemptBusy)
+            } else if let Some(settle) = head.ports.settle_for_fork {
+                settle(mut head.db, expected)
+            } else if store.identity(head.db) != expected {
+                Error(Store(Foreign))
+            } else {
+                Error(UnsupportedResidency)
+            }
+            if let Error(Store(Poisoned(e))) = settled {
+                return Error(Poisoned(e))
+            }
+            // try_send-drop-ok: requester-owned reply
+            let _ = channel.try_send(answer, take settled)
+            Ok(None)
+        },
+        BackupCommand(take command) => {
+            let BackupCommand(
+                target,
+                attempt: take attempt,
+                fork,
+                existing,
+                answer: take host_result,
+            ) = box.unbox(take command)
+            let backed: Result[
+                BackupWork,
+                store.DeployError,
+            ] = if admission_closed(state, SessionAdmission) {
+                Error(AttemptBusy)
+            } else {
+                prepare_host_backup(mut head.db, target, take attempt, fork, existing)
+            }
+            if let Error(Store(Poisoned(e))) = backed {
+                return Error(Poisoned(e))
+            }
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(host_result, take backed)
+            Ok(None)
+        },
+        ReleaseExport(attempt, done) => {
+            store.release_export(mut head.db, attempt)
+            // try_send-drop-ok: requester-owned ack; failure means it gave up
+            let _ = channel.try_send(done, ())
+            Ok(None)
+        },
+        AdvanceRowExport(scratch, attempt, limit_ms, done) => {
+            let Some(control) = view drain else {
+                // try_send-drop-ok: requester-owned reply; failure means it gave up
+                let _ = channel.try_send(done, Error(AttemptBusy))
+                return Ok(None)
+            }
+            if state.closed
+                || staging
+                || option.is_some(state.pause)
+                || option.is_some(drain_window(latest.read(control.window))) {
+                // try_send-drop-ok: requester-owned reply; failure means it gave up
+                let _ = channel.try_send(done, Error(AttemptBusy))
+                return Ok(None)
+            }
+            if let Some(ms) = limit_ms {
+                let until = std.clock.deadline_after_ms(host.mono_ns(control.clock), ms)
+                let timer = std.clock.alarm(
+                    control.tasks,
+                    control.clock,
+                    until,
+                    control.head_to,
+                    PauseDeadline(until),
+                )
+                state
+                    .pause = Some(WritePause(
+                    rows: true,
+                    deadline: until,
+                    attempt: clone(attempt),
+                    deadline_task: take timer,
+                    work: None,
+                ))
+                state.held_write = list.len(head.waiting) != 0
+                for i in 0 .. list.len(head.waiting) {
+                    head.waiting[i].held_by_pause = true
+                }
+                let _ = channel.send(control.events, WritesPaused)
+            }
+            let advanced = store.advance_export(mut head.db, scratch, attempt)
+            let release = match advanced {
+                Ok(Tail(_)) => false,
+                _ => true
+            }
+            if release && option.is_some(state.pause) {
+                let _ = resume_row_writes(mut head, mut state, control, attempt)
+            }
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(done, take advanced)
+            Ok(None)
+        },
+        ResumeRowWrites(attempt, done) => {
+            let resumed = match view drain {
+                Some(control) => resume_row_writes(mut head, mut state, control, attempt),
+                None => false,
+            }
+            // try_send-drop-ok: requester-owned reply; failure means it gave up
+            let _ = channel.try_send(done, resumed)
+            Ok(None)
+        },
+        ApplyRowRound(take boxed) => {
+            let RowApplication(
+                attempt: take attempt,
+                checked: take checked,
+                settlement: take approved,
+                image: take image,
+                done: take done,
+            ) = box.unbox(take boxed)
+            let applied = apply_row_round(mut head.db, attempt, take checked, image, approved)
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(done, take applied)
+            Ok(None)
+        },
+        ReserveImport(take command) => {
+            let ReserveImport(
+                checked: take checked,
+                image: take image,
+                fates: take fates,
+                answer: take host_result,
+            ) = box.unbox(take command)
+            let reserved = reserve_host_import(mut head.db, take checked, image, fates)
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(host_result, take reserved)
+            Ok(None)
+        },
+        KeepImport(take command) => {
+            let KeepImport(built: take built, answer: take host_result) = box.unbox(take command)
+            let kept = keep_host_import(mut head.db, take built)
+            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+            let _ = channel.try_send(host_result, take kept)
+            Ok(None)
+        },
+        take other => head_call_event(mut head, mut state, drain, take other),
+    }
+}
+
+fn head_wake_event[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut state: HeadLoop,
+    drain: Option[HeadDrain],
+    take event: HeadInput,
+) -> Result[Option[HeadWait], store.Error] waits {
+    match take event {
+        RetireCaller(take caller) => {
+            retire_head_caller(mut head, caller, option.is_some(state.pause))?
+            Ok(None)
+        },
+        HintFront(take front, generation, send_hints) => {
+            send_front_watermark(front, generation, store.main_commit_version(head.db))
+            head.ports.front = Some((take front, generation, send_hints))
+            Ok(None)
+        },
+        SyncWake => {
+            state.wake_through = store.submitted_journal_frame(head.db)
+            release_held(mut head, false)?;
+            Ok(None)
+        },
+        ParkWake => {
+            if !admission_closed(state, SessionAdmission) {
+                let _ = resume_recovery(mut head)?
+            }
+            Ok(None)
+        },
+        RecoveryTick => {
+            if !admission_closed(state, SessionAdmission) {
+                let _ = resume_recovery(mut head)?
                 advance_recovery(mut head)?
             }
-            continue
-        }
-        // The Log's coalesced wake can beat either ack across connections, and
-        // Store can submit a frame before any group here waits for it. Drain ready
-        // work first, then wait only through the woken prefix, one ticket at a
-        // time so a later failure cannot hide an earlier reply.
-        if state.clocked && list.len(head.held) != 0u64 {
-            if let Some(first) = held_ticket(head.held[0u64]) {
-                if ticket_frame(first) <= state.wake_through
-                    || store.ticket_acknowledged(head.db, first)? {
-                    store.durable(mut head.db, first)?
-                    release_held(mut head, false)?
-                    continue
+            Ok(None)
+        },
+        StoreUnhealthy => return Ok(None),
+        InboxEnded => {
+            state.source = InboxDrained;
+            Ok(None)
+        },
+        CheckHeadIdle => {
+            if let Some(control) = drain {
+                let awake = match control.idle {
+                    Some(ms) if !admission_closed(state, SessionAdmission) => {
+                        head_awake(head, state.hold, ms)?
+                    },
+                    _ => Some(Control),
+                }
+                idle_vote(control.events, true, awake)
+            }
+            Ok(None)
+        },
+        TriggerWake(at) => {
+            if let Some(take drive) = replace(mut head.trigger_drive, None) {
+                let mut owned = take drive
+                if prof.enabled() {
+                    let now_ms = host.wall_ms(owned.clock)
+                    if now_ms > at {
+                        let late_ns = int.saturating_mul(now_ms - at, 1000000u64)
+                        prof.mark(
+                            prof.STAGE_TIMER_LATE,
+                            prof.EDGE_POINT,
+                            prof.ENTITY_TRIGGER,
+                            at,
+                            1u64,
+                            late_ns,
+                            prof.REASON_NONE,
+                        )
+                        prof.count(prof.COUNTER_TIMER_LATE_NS, prof.ENTITY_TRIGGER, at, late_ns)
+                    }
+                }
+                let clear_fn = owned.clear_timer_fn
+                clear_fn(mut owned, at)
+                head.trigger_drive = Some(take owned)
+            }
+            Ok(None)
+        },
+        ClockWake(_) => {
+            state.clock_due = true;
+            Ok(None)
+        },
+        TriggerMessage(take message) => {
+            if option.is_some(head.trigger_drive) {
+                let deliver = match view head.r.trigger_ops {
+                    Some(ops) => Some(ops.message),
+                    None => None,
+                }
+                if let Some(deliver) = deliver {
+                    let stopped = admission_closed(state, SessionAdmission)
+                    (deliver)(mut head, take message, stopped, drain)?
                 }
             }
-        }
-        if state.clocked && !credit_pending && can_seal(head.last, head.held, state) {
-            state.absorbing = true
-            state.absorb = 0u64
-            continue
-        }
-        if list.len(head.held) != 0u64 {
-            if head.wakes {
-                return Ok(AwaitHeld)
+            Ok(None)
+        },
+        TriggerDone(a, take outcome) => {
+            if option.is_some(head.trigger_drive) {
+                let finish = match view head.r.trigger_ops {
+                    Some(ops) => Some(ops.done),
+                    None => None,
+                }
+                if let Some(finish) = finish {
+                    (finish)(mut head, a, take outcome, state.closed)?
+                }
             }
-            release_held(mut head, true)?
-            continue
-        }
-        if option.is_some(head.last) {
-            return Ok(AwaitHeld)
-        }
-        if option.is_none(state.pause) && advance_stream_retirement(mut head)? {
-            continue
-        }
-        if option.is_none(state.pause)
-            && !state.closed
-            && !state.ended
-            && advance_maintenance(mut head)? {
-            continue
-        }
-        if trigger_progress {
-            continue
-        }
-        if state.ended && list.len(head.parked) == 0u64 {
-            return Ok(HeadDone(false))
-        }
-        return Ok(AwaitInput)
+            Ok(None)
+        },
+        _ => Ok(None),
     }
 }
 
@@ -1278,11 +1439,13 @@ fn absorb_ready(inbox: Receiver[HeadInput], input: Option[HeadInput], mut state:
     if unread == 0u64 && deque.len(state.waiting) == 0u64 {
         return false
     }
-    if !state.absorbing {
-        state.absorbing = true
-        state.absorb = 2u64 * unread + deque.len(state.waiting)
+    match state.window {
+        Absorbing(left) => left != 0u64,
+        Unmeasured => {
+            state.window = Absorbing(2u64 * unread + deque.len(state.waiting))
+            true
+        },
     }
-    state.absorb != 0u64
 }
 
 // A keyed claim or an event can close a group before its records are
@@ -1555,7 +1718,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
     let mut cached_owner = TurnOwner(number: 0u64, queue: None)
     let mut ran_any = false
     while list.len(batch.items) != 0u64 {
-        if head.cut || state.closed || option.is_some(state.pause) || state.resuming {
+        if head.cut || admission_closed(state, QueueAdmission) {
             break
         }
         if ran_any && state.project_left == 0u64 {
@@ -1586,7 +1749,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
             take item,
             batch.to,
             state.closed,
-            option.is_some(state.pause) || state.resuming,
+            writes_delayed(state),
             has_sink,
             mut cached_owner,
         )
@@ -1655,7 +1818,7 @@ fn run_requests_turn_inner[G: send, H: shareable + inert + send, M](
     count: u64,
 ) -> Result[(), store.Error] waits {
     let mut batch = take incoming
-    let hold = option.is_some(state.pause) || state.resuming
+    let hold = writes_delayed(state)
     let has_sink = option.is_some(head.tel.t)
     if count == 1u64 || state.closed || hold {
         let item = next_head_item(mut batch)

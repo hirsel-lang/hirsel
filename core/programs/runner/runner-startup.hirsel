@@ -60,20 +60,34 @@ pub type SupervisionEvidence: codec + key + shareable + cross {
     prior_retired: bool,
 }
 
+pub type ServingImages: codec + shareable + send =
+    NoImages
+    | Executable(Inline[u8, 32])
+    | ExecutableAndAssets(Inline[u8, 32], Inline[u8, 32])
+
+pub type ServingSupervision: codec + shareable + send {
+    domain: (u64, u64),
+    group: String,
+    incarnation: u64,
+    prior_retired: bool,
+}
+
+pub type ServingRole: codec + shareable + send =
+    Unseated(bool, Option[ServingSupervision])
+    | SeatedReader
+    | SeatedWriter(Option[ServingSupervision])
+
 pub type ServingFields: codec + shareable + send {
-    n_place: u64,
-    n_place_explicit: bool,
+    n_place: Option[u64],
     revision: Bytes,
-    image_digests: Bytes,
+    images: ServingImages,
     target: String,
-    wake: bool,
-    idle_ms: u64,
+    idle_ms: Option[u64],
     store_id: Option[(u64, u64)],
     witness: u64,
-    move_envelope: Bytes,
+    move_envelope: Option[Bytes],
     generation: u64,
-    supervision: Option[SupervisionEvidence],
-    seated: bool,
+    role: ServingRole,
     has_places: bool,
     retention: Bytes,
     source_window: u32,
@@ -126,7 +140,52 @@ type ServingInputs[G: send, H: shareable + inert + send]: send {
 }
 
 fn reader_assignment(fields: ServingFields) -> bool noalloc {
-    fields.seated && !fields.wake
+    match fields.role {
+        SeatedReader => true,
+        _ => false,
+    }
+}
+
+fn serving_seated(fields: ServingFields) -> bool noalloc {
+    match fields.role {
+        Unseated(..) => false,
+        _ => true,
+    }
+}
+
+fn serving_wake(fields: ServingFields) -> bool noalloc {
+    match fields.role {
+        Unseated(wake, _) => wake,
+        SeatedReader => false,
+        SeatedWriter(_) => true,
+    }
+}
+
+fn serving_supervision(
+    fields: ServingFields,
+) -> Option[View[ServingSupervision]] in fields noalloc {
+    match view fields.role {
+        Unseated(_, Some(proof)) | SeatedWriter(Some(proof)) => Some(proof),
+        _ => None,
+    }
+}
+
+fn serving_evidence(fields: ServingFields) -> Option[SupervisionEvidence] {
+    let proof = serving_supervision(fields)?
+    Some(SupervisionEvidence(
+        domain: proof.domain,
+        group: clone(proof.group),
+        incarnation: proof.incarnation,
+        generation: fields.generation,
+        prior_retired: proof.prior_retired,
+    ))
+}
+
+fn serving_claim(fields: ServingFields) -> Result[Option[store.ClaimAuth], store.Error] {
+    match view fields.move_envelope {
+        None => Ok(None),
+        Some(raw) => decode_claim_auth(raw),
+    }
 }
 
 fn decode_serving_fields(raw: Bytes) -> Result[ServingFields, StartError] {
@@ -135,21 +194,15 @@ fn decode_serving_fields(raw: Bytes) -> Result[ServingFields, StartError] {
     }
     let codec: std.codec.Codec[ServingFields] = std.codec.of()
     let fields = std.codec.decode(codec, raw) ?=> |_| Missing("serving fields")
-    let digests = list.len(fields.image_digests)
-    if digests != 0u64 && digests != 32u64 && digests != 64u64 {
-        return Error(Missing("image digests"))
-    }
     if fields.source_window == 0u32 || fields.source_window > 32u32 {
         return Error(Missing("source exchange window"))
     }
-    if let Some(proof) = view fields.supervision {
-        if reader_assignment(fields)
-            || proof.domain == (0u64, 0u64)
+    if let Some(proof) = serving_supervision(fields) {
+        if proof.domain == (0u64, 0u64)
             || proof.group == ""
             || list.len(string.as_bytes(proof.group)) > 127u64
             || proof.incarnation == 0u64
-            || proof.generation == 0u64
-            || proof.generation != fields.generation {
+            || fields.generation == 0u64 {
             return Error(Missing("serving supervision"))
         }
     }
@@ -207,31 +260,35 @@ fn release_image(fields: ServingFields) -> ReleaseImage {
 }
 
 fn standalone_fields(launch: LaunchEnv) -> ServingFields {
-    let envelope: Bytes = match launch.move_envelope {
-        Some(payload) => launch_bytes(payload),
-        None => list.new(),
+    let envelope = match launch.move_envelope {
+        Some(payload) => Some(launch_bytes(payload)),
+        None => None,
     }
-    let mut image_digests = launch_bytes(launch.digest)
-    if list.len(image_digests) != 0u64 {
-        list.append(mut image_digests, launch_assets())
+    let images = match digest_inline(launch_bytes(launch.digest)) {
+        None => NoImages,
+        Some(exe) => match digest_inline(launch_assets()) {
+            Some(assets) => ExecutableAndAssets(exe, assets),
+            None => Executable(exe),
+        },
+    }
+    let role = if seat_text_len(0u64) == 0u64 {
+        Unseated(launch.wake, None)
+    } else if launch.wake {
+        SeatedWriter(None)
+    } else {
+        SeatedReader
     }
     ServingFields(
         n_place: launch.n_place,
-        n_place_explicit: launch.n_place_explicit,
         revision: launch_bytes(launch.revision),
-        image_digests: take image_digests,
+        images: take images,
         target: owned_launch_target(launch.target),
-        wake: launch.wake,
-        idle_ms: match launch.idle {
-            Some(value) => value,
-            None => 0u64
-        },
+        idle_ms: launch.idle,
         store_id: launch.store_id,
         witness: launch.witness,
         move_envelope: take envelope,
         generation: 1u64,
-        supervision: None,
-        seated: seat_text_len(0u64) != 0u64,
+        role: take role,
         has_places: launch_has_places(),
         retention: launch_bytes(launch.retention),
         source_window: 8u32,
@@ -858,11 +915,7 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
     if let Some(take problem) = serving_grant_refusal(made, cfg) {
         return Error(Open(take problem))
     }
-    let n_place = if startup.fields.n_place_explicit {
-        startup.fields.n_place
-    } else {
-        cfg.n_place
-    }
+    let n_place = option.unwrap_or(startup.fields.n_place, cfg.n_place)
     if place != cfg.place || registered_under != n_place {
         return Error(Missing("installed registration"))
     }

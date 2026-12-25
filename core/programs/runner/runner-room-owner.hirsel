@@ -36,6 +36,8 @@ type RoomRequest: send {
     bounds: RoomBounds,
 }
 
+type RoomPenPhase: key + send = PenActive | PenLeaving | PenFreed
+
 type RoomPen: send {
     sub: u32,
     instance: u64,
@@ -44,14 +46,10 @@ type RoomPen: send {
     bounds: RoomBounds,
     carrier: Option[Box[RoomCarrier]],
     state: Bytes,
-    state_pending: bool,
-    state_present: bool,
-    state_admission: u64,
-    state_epoch: u32,
+    change: RoomChange,
     lost: u32,
     dirty: bool,
-    leaving: bool,
-    freed: bool,
+    phase: RoomPenPhase,
 }
 
 type RoomOwner: send {
@@ -193,14 +191,8 @@ fn room_owner_join(
         .new(RoomCarrier(
         room_slot,
         instance: generation,
-        admission: 0u64,
-        publish_epoch: 0u32,
         state: take carried_state,
-        state_pending: false,
-        state_present: false,
-        lost: 0u32,
-        lost_under: 0u64,
-        leave: false,
+        op: RoomUpdate(RoomUnchanged, 0u32, 0u64),
     ))
     let grant = RoomGrant(
         sub,
@@ -228,14 +220,10 @@ fn room_owner_join(
         bounds,
         carrier: Some(take carrier),
         state: take state,
-        state_pending: false,
-        state_present: false,
-        state_admission: 0u64,
-        state_epoch: 0u32,
+        change: RoomUnchanged,
         lost: 0u32,
         dirty: false,
-        leaving: false,
-        freed: false,
+        phase: PenActive,
     )
     let _ = list.set(mut owner.pens, available, Some(box.new(take pen)))
     // try_send-drop-ok: the relay inbox reserves relay_tokens per owner, one per token the owner
@@ -251,21 +239,21 @@ fn room_post_pen(mut pen: RoomPen, id: RoomSession, relay: Sender[RoomRelayIn]) 
         return
     }
     let mut carrier = take reserved
-    carrier.state_pending = pen.state_pending
-    carrier.state_present = pen.state_present
-    carrier.admission = pen.state_admission
-    carrier.publish_epoch = pen.state_epoch
-    carrier.lost = pen.lost
-    carrier.lost_under = match pen.membership {
-        Some((_, adm)) => adm,
-        None => 0u64
-    }
-    carrier.leave = pen.leaving
     list.clear(mut carrier.state)
-    if pen.state_pending && pen.state_present {
-        list.append(mut carrier.state, pen.state)
+    let change = replace(mut pen.change, RoomUnchanged)
+    carrier.op = match pen.phase {
+        PenActive => {
+            if let RoomSet(_, _) = change {
+                list.append(mut carrier.state, pen.state)
+            }
+            let under = match pen.membership {
+                Some((_, adm)) => adm,
+                None => 0u64,
+            }
+            RoomUpdate(change, pen.lost, under)
+        },
+        PenLeaving | PenFreed => RoomLeave,
     }
-    pen.state_pending = false
     pen.lost = 0u32
     pen.dirty = false
     // try_send-drop-ok: the relay inbox reserves relay_tokens per owner, one per token the owner
@@ -278,7 +266,7 @@ fn room_owner_post(mut owner: RoomOwner, i: u64) {
     }
     let mut pen = take reserved
     room_post_pen(mut pen, owner.id, owner.link.relay)
-    if !pen.leaving || !pen.freed || option.is_none(pen.carrier) {
+    if pen.phase != PenFreed || option.is_none(pen.carrier) {
         let _ = list.set(mut owner.pens, i, Some(take pen))
     }
 }
@@ -288,8 +276,8 @@ fn room_owner_leave(mut owner: RoomOwner, sub: u32) {
         return
     }
     let mut pen = option.unwrap(list.set(mut owner.pens, i, None))
-    if !pen.leaving {
-        pen.leaving = true
+    if pen.phase == PenActive {
+        pen.phase = PenLeaving
         pen.dirty = true
     }
     let _ = list.set(mut owner.pens, i, Some(take pen))
@@ -306,7 +294,7 @@ fn room_drop_stale_pen(mut pen: RoomPen, grant: Option[RoomGrant]) {
             }
         }
         pen.membership = None
-        pen.state_pending = false
+        pen.change = RoomUnchanged
         pen.lost = 0u32
     }
 }
@@ -328,7 +316,7 @@ fn room_owner_regrant(mut owner: RoomOwner) {
         let mut pen = take reserved
         let grant = selected_room_grant(register, at, pen.sub)
         room_drop_stale_pen(mut pen, grant)
-        if !pen.leaving {
+        if pen.phase == PenActive {
             pen.dirty = true
         }
         let _ = list.set(mut owner.pens, i, Some(take pen))
@@ -360,7 +348,7 @@ fn room_owner_drain(mut owner: RoomOwner) {
                 let index: u64 = int.widen(room_seat.member.room_slot)
                 if let Some(take reserved) = list.set(mut owner.pens, index, None) {
                     let mut pen = take reserved
-                    pen.freed = true
+                    pen.phase = PenFreed
                     let _ = list.set(mut owner.pens, index, Some(take pen))
                     room_owner_post(mut owner, index)
                 }
@@ -402,7 +390,7 @@ fn room_pen_grant(
     pen: RoomPen,
     allowed: fn(Grant) -> bool,
 ) -> Option[(RoomGrant, u64)] {
-    if pen.leaving {
+    if pen.phase != PenActive {
         return None
     }
     let current = room_grant_at(owner.link.round_read, owner.grants, pen.sub)?
@@ -457,14 +445,13 @@ fn room_owner_set(mut owner: RoomOwner, sub: u32, state: Option[Bytes]) -> Resul
     }
     let mut pen = option.unwrap(list.set(mut owner.pens, index, None))
     list.clear(mut pen.state)
-    pen.state_pending = true
-    pen.state_present = false
-    if let Some(value) = state {
-        list.append(mut pen.state, value)
-        pen.state_present = true
+    pen.change = match state {
+        Some(value) => {
+            list.append(mut pen.state, value)
+            RoomSet(adm, current.publish_epoch)
+        },
+        None => RoomClear(adm, current.publish_epoch),
     }
-    pen.state_admission = adm
-    pen.state_epoch = current.publish_epoch
     pen.dirty = true
     let _ = list.set(mut owner.pens, index, Some(take pen))
     room_owner_post(mut owner, index)
@@ -570,7 +557,7 @@ fn room_owner_accept(
     room_drop_stale_pen(mut pen, selected)
     let mut accepted = false
     if let Some(grant) = selected {
-        if !pen.leaving {
+        if pen.phase == PenActive {
             let mut adm = match pen.membership {
                 Some((_, token)) => token,
                 None => 0u64
