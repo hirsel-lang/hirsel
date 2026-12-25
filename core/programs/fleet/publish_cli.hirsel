@@ -1150,22 +1150,23 @@ fn client_refusal(e: platform.operator.ClientError) -> PublishRefusal {
     }
 }
 
-fn current_revision(
-    client: platform.operator.OperatorClient,
-    candidates: List[String],
-    until: Until,
-) -> Result[Option[Bytes], PublishRefusal] waits {
-    for text in candidates {
-        let digest = std.hex.decode_string(text) ?=> |_| (65u8, "invalid previous revision")
-        match platform.operator.revision_status(client, digest, until) {
-            Ok(status) => if status.current {
-                return Ok(Some(take digest))
-            },
-            Error(Refusal(..)) | Error(Conflict(_)) => (),
-            Error(e) => return Error(client_refusal(e)),
-        }
+/// The members of `digest` when the host calls it current.
+fn current_members(
+    digest: Bytes,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[Option[List[platform.operator.DeploymentReceipt]], PublishRefusal] waits {
+    match send(DeploymentStatusAsk(clone(digest))) {
+        Some(DeploymentStatusAnswer(id, current, take members)) if id == digest => if current {
+            Ok(Some(take members))
+        } else {
+            Ok(None)
+        },
+        Some(ErrorAnswer(UnknownRequestClass, _)) | Some(ErrorAnswer(InvalidClass, _)) => Ok(None),
+        Some(ErrorAnswer(ConflictClass, why)) => Error((CHANGED_CATALOG, clone(why))),
+        Some(ErrorAnswer(BusyClass, why)) => Error((75u8, clone(why))),
+        Some(ErrorAnswer(_, why)) => Error((1u8, clone(why))),
+        _ => Error((75u8, "no operator answers on STATE/operator.sock")),
     }
-    Ok(None)
 }
 
 fn empty_subject(name: String) -> platform.operator.Precondition {
@@ -1179,20 +1180,37 @@ fn empty_subject(name: String) -> platform.operator.Precondition {
     )
 }
 
-fn initial_release_plan(
+fn observed_subjects(
+    release: Release,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[List[platform.operator.Precondition], PublishRefusal] waits {
+    let mut subjects: List[platform.operator.Precondition] = []
+    for member in release.members {
+        match send(ObserveGroupAsk(clone(member.name))) {
+            Some(PreconditionAnswer(take subject)) => list.push(mut subjects, take subject),
+            Some(ErrorAnswer(ConflictClass, why)) => return Error((CHANGED_CATALOG, clone(why))),
+            Some(ErrorAnswer(_, why)) => return Error((1, clone(why))),
+            _ => return Error((75, "no operator answers on STATE/operator.sock")),
+        }
+    }
+    Ok(take subjects)
+}
+
+/// `subjects` holds the state that each member of `release` was seen in, in the same order.
+fn release_plan(
     release: Release,
     previous: Option[Bytes],
+    subjects: List[platform.operator.Precondition],
 ) -> Result[platform.operator.DeploymentPlan, PublishRefusal] {
     let mut roots: List[platform.operator.DeploymentMember] = []
     for i in 0u64 .. list.len(release.members) {
-        let member = view release.members[i]
         list.push(
             mut roots,
             release_root(
-                member,
+                release.members[i],
                 release.digests[i],
                 release.asset_digests[i],
-                empty_subject(member.name),
+                subjects[i],
                 previous,
             )
                 ?=> |why| (65u8, clone(why)),
@@ -1207,91 +1225,109 @@ fn initial_release_plan(
     ))
 }
 
-fn revision_all_settled(members: List[platform.operator.DeploymentReceipt]) -> bool {
-    if list.is_empty(members) {
-        return false
-    }
+/// Whether the host still works on a member. It accepts no successor until every operation ends.
+fn revision_open(members: List[platform.operator.DeploymentReceipt]) -> bool {
     for row in members {
-        match row.phase {
-            Some(InstalledPhase(..)) | Some(RetiredPhase) => (),
-            _ => return false,
-        }
-    }
-    true
-}
-
-fn release_plan(
-    release: Release,
-    previous: Option[Bytes],
-    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
-) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
-    let mut roots: List[platform.operator.DeploymentMember] = []
-    for i in 0u64 .. list.len(release.members) {
-        let member = view release.members[i]
-        let subject = match send(ObserveGroupAsk(clone(member.name))) {
-            Some(PreconditionAnswer(take subject)) => take subject,
-            Some(ErrorAnswer(ConflictClass, why)) => return Error((CHANGED_CATALOG, clone(why))),
-            Some(ErrorAnswer(_, why)) => return Error((1, clone(why))),
-            _ => return Error((75, "no operator answers on STATE/operator.sock")),
-        }
-        list.push(
-            mut roots,
-            release_root(member, release.digests[i], release.asset_digests[i], subject, previous)
-                ?=> |why| (65u8, clone(why)),
-        )
-    }
-    Ok(platform.operator.DeploymentPlan(
-        name: clone(release.name),
-        previous: clone(previous),
-        parallel: 1,
-        roots: take roots,
-        installation: None,
-    ))
-}
-
-/// Resolves the live plan, resuming an in-progress current revision when the same release is
-/// re-submitted (e.g. after approving CreationStage with `op decide`).
-fn resolve_plan(
-    client: platform.operator.OperatorClient,
-    catalog: platform.operator.CatalogStore,
-    release: Release,
-    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
-    until: Until,
-) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
-    let previous = current_revision(client, release.previous, until)?
-    if option.is_none(previous) {
-        let initial = initial_release_plan(release, None)?
-        let initial_digest = platform.operator.revision_digest(catalog, initial)
-        match platform.operator.revision_status(client, initial_digest, until) {
-            Ok(status) if status.current => {
-                if !revision_all_settled(status.members) {
-                    return Ok(take initial)
-                }
-                return release_plan(release, Some(take initial_digest), send)
-            },
-            Error(Conflict(why)) => return Error((CHANGED_CATALOG, clone(why))),
-            Error(Refusal(..)) | Ok(_) => (),
-            Error(e) => return Error(client_refusal(e)),
-        }
-        // Check whether a candidate in `release.previous` was already superseded by this release.
-        for text in release.previous {
-            let prior = std.hex.decode_string(text) ?=> |_| (65u8, "invalid previous revision")
-            let candidate = release_plan(release, Some(clone(prior)), send)?
-            let cand_digest = platform.operator.revision_digest(catalog, candidate)
-            match platform.operator.revision_status(client, cand_digest, until) {
-                Ok(status) if status.current => {
-                    if !revision_all_settled(status.members) {
-                        return Ok(take candidate)
-                    }
-                    return release_plan(release, Some(take cand_digest), send)
-                },
-                Error(Conflict(why)) => return Error((CHANGED_CATALOG, clone(why))),
-                Error(Refusal(..)) | Ok(_) => (),
-                Error(e) => return Error(client_refusal(e)),
+        if let Some(phase) = view row.phase {
+            if !platform.operator.terminal(phase) {
+                return true
             }
         }
     }
-    release_plan(release, previous, send)
+    false
+}
+
+/// The saved plan of `digest`, when it is a plan of this same release. Saving it changed what the
+/// host reports for its groups, so only the host still knows what the plan was made from.
+fn saved_plan(
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    digest: Bytes,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[Option[platform.operator.DeploymentPlan], PublishRefusal] waits {
+    let saved = match send(InstallationIntentAsk(clone(digest))) {
+        Some(InstallationIntentAnswer(take plan)) => take plan,
+        Some(ErrorAnswer(ConflictClass, why)) => return Error((CHANGED_CATALOG, clone(why))),
+        Some(ErrorAnswer(_, why)) => return Error((1, clone(why))),
+        _ => return Error((75, "no operator answers on STATE/operator.sock")),
+    }
+    let mut subjects: List[platform.operator.Precondition] = []
+    for root in saved.roots {
+        match platform.operator.decode_ask(root.begin) {
+            Some(RegisterAsk(_, _, _, _, _, subject, _)) => list.push(mut subjects, clone(subject)),
+            Some(BeginAsk(_, subject, ..)) => list.push(mut subjects, clone(subject)),
+            _ => return Ok(None),
+        }
+    }
+    if list.len(subjects) != list.len(release.members) {
+        return Ok(None)
+    }
+    let plan = release_plan(release, saved.previous, subjects)?
+    if platform.operator.revision_digest(catalog, plan) != digest {
+        return Ok(None)
+    }
+    Ok(Some(take plan))
+}
+
+/// The plan that puts `release` on the host. While the current revision is an unfinished one of the
+/// same release, that is its saved plan. Otherwise it is a successor of the current revision.
+/// `known` names the revisions that may be current, the likeliest first.
+fn resolve_plan(
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    known: List[Bytes],
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
+    let mut unregistered: List[platform.operator.Precondition] = []
+    for member in release.members {
+        list.push(mut unregistered, empty_subject(member.name))
+    }
+    let initial = release_plan(release, None, unregistered)?
+    let mut candidates = clone(known)
+    list.push(mut candidates, platform.operator.revision_digest(catalog, initial))
+    let observed = observed_subjects(release, send)?
+    // A client that was not told about its last revision still knows what that one replaced. A
+    // group that registered and never ran had no state before that revision.
+    let mut before = clone(observed)
+    for i in 0u64 .. list.len(before) {
+        if before[i].predecessor == Some(0) && list.is_empty(before[i].assembly) {
+            before[i] = empty_subject(release.members[i].name)
+        }
+    }
+    for prior in known {
+        for subjects in [clone(observed), clone(before)] {
+            let plan = release_plan(release, Some(clone(prior)), subjects)?
+            list.push(mut candidates, platform.operator.revision_digest(catalog, plan))
+        }
+    }
+    for digest in candidates {
+        let Some(members) = current_members(digest, send)? else {
+            continue
+        }
+        if revision_open(members) {
+            if let Some(take plan) = saved_plan(catalog, release, digest, send)? {
+                return Ok(take plan)
+            }
+        }
+        return release_plan(release, Some(clone(digest)), observed)
+    }
+    release_plan(release, None, observed)
+}
+
+fn known_revisions(release: Release, wanted: String) -> Result[List[Bytes], PublishRefusal] {
+    let mut known: List[Bytes] = []
+    if let Ok(digest) = std.hex.decode_string(wanted) {
+        if list.len(digest) == 32 {
+            list.push(mut known, take digest)
+        }
+    }
+    for text in release.previous {
+        let digest = std.hex.decode_string(text) ?=> |_| (65u8, "invalid previous revision")
+        if !list.contains(known, digest) {
+            list.push(mut known, take digest)
+        }
+    }
+    Ok(take known)
 }
 
 type Consent: key = Review | Blanket | Reviewed(Bytes)
@@ -1859,7 +1895,7 @@ fn context_publish_answer(
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     until: Until,
 ) -> Result[(String, u8), PublishRefusal] waits {
-    let plan = resolve_plan(client, catalog, release, send, until)?
+    let plan = resolve_plan(catalog, release, known_revisions(release, wanted)?, send)?
     let digest = std.hex.encode(platform.operator.revision_digest(catalog, plan))
     if plan_only {
         return Ok((planned_output(catalog, plan), 0u8))
@@ -1941,8 +1977,7 @@ fn publish_answer(
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     until: Until,
 ) -> Result[(String, u8), PublishRefusal] waits {
-    let previous = current_revision(client, release.previous, until)?
-    let plan = release_plan(release, previous, send)?
+    let plan = resolve_plan(catalog, release, known_revisions(release, wanted)?, send)?
     let digest = std.hex.encode(platform.operator.revision_digest(catalog, plan))
     if wanted == "-" {
         return Ok(("\(digest)\n", 0))

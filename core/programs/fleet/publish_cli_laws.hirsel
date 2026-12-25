@@ -402,27 +402,31 @@ fn context_publish_never_grants_implicit_approval() waits {
     }
 }
 
-@test
-fn replay_rejoins_open_revision_and_detects_settled_members() {
-    let json =
-        "{\"name\":\"demo\",\"previous\":[],\"members\":[{\"name\":\"web\",\"tenant\":\"web\",\"trusted\":false,\"listen\":\"127.0.0.1:0\",\"package\":\".\",\"packages\":[],\"memory\":67108864,\"grants\":[],\"dirs\":[],\"withheld\":[],\"args\":[],\"files\":[{\"path\":\"main.hirsel\",\"len\":3}]}]}"
-    let release = result.unwrap(read_release(release_input(json, b"abc")))
-    let catalog = platform.operator.CatalogStore(hi: 11, lo: 37)
-    let first = result.unwrap(initial_release_plan(release, None))
-    let second = result.unwrap(initial_release_plan(release, None))
-    assert(
-        platform.operator.revision_digest(catalog, first)
-            == platform.operator.revision_digest(catalog, second),
-    )
-    assert(!revision_all_settled([]))
-    let held = held_plan([], [])
-    let open = platform.operator.DeploymentReceipt(
-        name: "web",
+/// A new member is `Proposed` until its creation is approved. That approval registers its group, and
+/// the host may hold the same operation again after assembly.
+type Stage: key = Unsent | Proposed | HeldStage | InstalledStage | FailedStage
+
+/// The host rules that a client meets when it saves a revision and asks about it.
+type ModelHost {
+    groups: Map[String, platform.operator.Precondition],
+    plans: Map[Bytes, platform.operator.DeploymentPlan],
+    members: Map[Bytes, List[platform.operator.DeploymentReceipt]],
+    head: Option[Bytes],
+}
+
+fn model_receipt(name: String, stage: Stage) -> platform.operator.DeploymentReceipt {
+    platform.operator.DeploymentReceipt(
+        name: clone(name),
         request: [1u8; 16],
         intent_digest: [],
         held_digest: None,
         approved_digest: None,
-        phase: Some(AwaitDecision(clone(held.facts))),
+        phase: match stage {
+            Unsent => None,
+            Proposed | HeldStage => Some(AwaitDecision(clone(held_plan([], []).facts))),
+            InstalledStage => Some(InstalledPhase(1, [5u8; 32], platform.operator.no_report())),
+            FailedStage => Some(FailedPhase(InvalidClass, "no", platform.operator.no_report())),
+        },
         predecessor: None,
         candidate: None,
         selected: None,
@@ -431,23 +435,216 @@ fn replay_rejoins_open_revision_and_detects_settled_members() {
         job: None,
         dispatch_failure: None,
     )
-    let done = platform.operator.DeploymentReceipt(
-        name: "web",
-        request: [1u8; 16],
-        intent_digest: [],
-        held_digest: None,
-        approved_digest: None,
-        phase: Some(RetiredPhase),
-        predecessor: None,
-        candidate: None,
-        selected: None,
-        readiness: MemberReady,
-        blocked: [],
-        job: None,
-        dispatch_failure: None,
-    )
-    assert(!revision_all_settled([open]))
-    assert(revision_all_settled([done]))
+}
+
+fn model_answer(h: ModelHost, ask: platform.operator.Ask) -> Option[platform.operator.Answer] {
+    match ask {
+        ObserveGroupAsk(name) => Some(PreconditionAnswer(clone(map.get(h.groups, name)?))),
+        DeploymentStatusAsk(digest) => match map.get(h.members, digest) {
+            Some(
+                rows,
+            ) => Some(DeploymentStatusAnswer(
+                clone(digest),
+                h.head == Some(clone(digest)),
+                clone(rows),
+            )),
+            None => Some(ErrorAnswer(UnknownRequestClass, "unknown deployment revision")),
+        },
+        InstallationIntentAsk(digest) => match map.get(h.plans, digest) {
+            Some(plan) => Some(InstallationIntentAnswer(clone(plan))),
+            None => Some(ErrorAnswer(UnknownRequestClass, "unknown deployment revision")),
+        },
+        _ => None,
+    }
+}
+
+/// Saves `plan` as the host does, then takes each member as far as `stages` says.
+fn model_save(
+    mut h: ModelHost,
+    catalog: platform.operator.CatalogStore,
+    plan: platform.operator.DeploymentPlan,
+    stages: List[Stage],
+) -> Result[Bytes, String] {
+    let digest = platform.operator.revision_digest(catalog, plan)
+    if h.head == Some(clone(digest)) {
+        return Ok(take digest)
+    }
+    if let Some(head) = view h.head {
+        for row in option.unwrap(map.get(h.members, head)) {
+            if let Some(phase) = view row.phase {
+                if !platform.operator.terminal(phase) {
+                    return Error(
+                        if h.head == plan.previous {
+                            "open"
+                        } else {
+                            "changed"
+                        },
+                    )
+                }
+            }
+        }
+    }
+    if h.head != plan.previous {
+        return Error("changed")
+    }
+    let mut rows: List[platform.operator.DeploymentReceipt] = []
+    for i in 0u64 .. list.len(plan.roots) {
+        let (name, creates) = match platform.operator.decode_ask(plan.roots[i].begin) {
+            Some(RegisterAsk(_, spec, ..)) => (clone(spec.name), true),
+            Some(BeginAsk(_, target, ..)) => (clone(target.name), false),
+            _ => fail("a root creates or updates a member"),
+        }
+        list.push(mut rows, model_receipt(name, stages[i]))
+        if stages[i] == Unsent || stages[i] == Proposed {
+            continue
+        }
+        let mut group = clone(option.unwrap(map.get(h.groups, name)))
+        if creates {
+            group.generation += 1
+            group.predecessor = Some(0)
+            group.policy_digest = [6u8; 32]
+        }
+        if stages[i] == InstalledStage {
+            group.predecessor = Some(option.unwrap(group.predecessor) + 1)
+            group.assembly = clone(bytebuf.view_inline(std.sha256.hash(digest), 0, 32))
+        }
+        map.insert(mut h.groups, take name, take group)
+    }
+    map.insert(mut h.plans, clone(digest), clone(plan))
+    map.insert(mut h.members, clone(digest), take rows)
+    h.head = Some(clone(digest))
+    Ok(take digest)
+}
+
+fn model_release(body: Bytes) -> Release {
+    let member = fn(name: String) -> String {
+        "{\"name\":\"\(name)\",\"tenant\":\"t\",\"trusted\":false,\"listen\":\"127.0.0.1:0\",\"package\":\".\",\"packages\":[],\"memory\":67108864,\"grants\":[],\"dirs\":[],\"withheld\":[],\"args\":[],\"files\":[{\"path\":\"main.hirsel\",\"len\":3}]}"
+    }
+    let json = "{\"name\":\"demo\",\"previous\":[],\"members\":[\(member("web")),\(member("api"))]}"
+    let mut files = clone(body)
+    list.append(mut files, body)
+    result.unwrap(read_release(release_input(json, files)))
+}
+
+/// Every way a client can come back to a release: to a new name or one that was retired before, as
+/// a creation or an update, with each member at each stage, and with or without the digest of the
+/// revision it saved. The host must never be asked to replace a revision it still works on.
+@test
+fn a_client_that_comes_back_rejoins_the_open_revision_or_follows_a_finished_one() waits {
+    let catalog = platform.operator.CatalogStore(hi: 11, lo: 37)
+    let stages: List[Stage] = [Unsent, Proposed, HeldStage, InstalledStage, FailedStage]
+    let older = model_release(b"old")
+    let release = model_release(b"new")
+    let edited = model_release(b"two")
+    for generation in [0u64, 3u64] {
+        for updates in [false, true] {
+            for web in stages {
+                for api in stages {
+                    let mut host = ModelHost(
+                        groups: map.new(),
+                        plans: map.new(),
+                        members: map.new(),
+                        head: None,
+                    )
+                    for name in ["web", "api"] {
+                        let mut group = empty_subject(name)
+                        group.generation = generation
+                        map.insert(mut host.groups, clone(name), take group)
+                    }
+                    let mut told: List[Bytes] = []
+                    if updates {
+                        let plan = result
+                            .unwrap(resolve_plan(
+                            catalog,
+                            older,
+                            told,
+                            scoped fn(
+                                ask: platform.operator.Ask,
+                            ) -> Option[platform.operator.Answer] waits {
+                                model_answer(host, ask)
+                            },
+                        ))
+                        // `api` never ran, so the update finds one member live and one new.
+                        list.push(
+                            mut told,
+                            result
+                                .unwrap(model_save(
+                                mut host,
+                                catalog,
+                                plan,
+                                [InstalledStage, Unsent],
+                            )),
+                        )
+                    }
+                    let first = result
+                        .unwrap(resolve_plan(
+                        catalog,
+                        release,
+                        told,
+                        scoped fn(
+                            ask: platform.operator.Ask,
+                        ) -> Option[platform.operator.Answer] waits {
+                            model_answer(host, ask)
+                        },
+                    ))
+                    let digest = result.unwrap(model_save(mut host, catalog, first, [web, api]))
+                    let held = fn(stage: Stage) -> bool {
+                        stage == Proposed || stage == HeldStage
+                    }
+                    let open = held(web) || held(api)
+                    for informed in [true, false] {
+                        let known: List[Bytes] = if informed {
+                            [clone(digest)]
+                        } else {
+                            clone(told)
+                        }
+                        let again = result
+                            .unwrap(resolve_plan(
+                            catalog,
+                            release,
+                            known,
+                            scoped fn(
+                                ask: platform.operator.Ask,
+                            ) -> Option[platform.operator.Answer] waits {
+                                model_answer(host, ask)
+                            },
+                        ))
+                        let mut after = clone(host)
+                        let saved = model_save(mut after, catalog, again, [web, api])
+                        // Only the digest finds a revision after one of its updates installed, or
+                        // one that created a retired name again.
+                        let moved = web == InstalledStage || api == InstalledStage
+                        if open && (informed || generation == 0 && !(updates && moved)) {
+                            assert(saved == Ok(clone(digest)))
+                        } else if informed {
+                            assert(result.is_ok(saved) && again.previous == Some(clone(digest)))
+                        } else {
+                            assert(saved != Error("open"))
+                        }
+                    }
+                    let other = result
+                        .unwrap(resolve_plan(
+                        catalog,
+                        edited,
+                        [clone(digest)],
+                        scoped fn(
+                            ask: platform.operator.Ask,
+                        ) -> Option[platform.operator.Answer] waits {
+                            model_answer(host, ask)
+                        },
+                    ))
+                    let saved = model_save(mut host, catalog, other, [web, api])
+                    assert(
+                        if open {
+                            saved == Error("open")
+                        } else {
+                            result.is_ok(saved)
+                        },
+                    )
+                }
+            }
+        }
+    }
 }
 
 @test

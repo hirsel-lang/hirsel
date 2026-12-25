@@ -5,57 +5,97 @@ fn packed_toolchain(ctx: Context) -> Hash {
     std.digest.domain_hash(b"hirsel.packed-toolchain.v1", inputs)
 }
 
+type RequestHead = (Hash, u64, u64, Hash, u64, Hash, Hash, packed.cli.Limits)
+
+fn reserved(size: u64) -> Result[Bytes, String] {
+    let mut raw: Bytes = []
+    list.try_reserve(mut raw, size) ?=> |_| "packed request exceeds the worker's memory"
+    Ok(take raw)
+}
+
+// The encoding of a packed.cli.PackedRequest without roots, then the recipe bundle. The bodies
+// fill a large part of this worker's memory, so each is copied once, into a buffer that never grows.
+fn framed_request(
+    head: RequestHead,
+    sizes: List[u64],
+    frame: Bytes,
+    body: scoped fn(u64) -> Result[Bytes, String],
+) -> Result[Bytes, String] {
+    let c: std.codec.Codec[RequestHead] = std.codec.of()
+    let mut size = std.codec.encoded_len(c, head) ?=> |_| "cannot encode packed request"
+    size += 12 + list.len(frame)
+    for n in sizes {
+        size = int.saturating_add(size, int.saturating_add(n, 4))
+    }
+    let mut raw = reserved(size)?
+    std.codec.encode(c, mut raw, head) ?=> |_| "cannot encode packed request"
+    std.codec.put_u32(mut raw, int.narrow(list.len(sizes)))
+    for i in 0u64 .. list.len(sizes) {
+        let data = body(i)?
+        if list.len(data) != sizes[i] {
+            return Error("a body differs from its recipe length")
+        }
+        std.codec.put_bytes(mut raw, data) ?=> |_| "cannot encode packed request"
+    }
+    std.codec.put_u32(mut raw, 0u32)
+    std.codec.put_bytes(mut raw, frame) ?=> |_| "cannot encode recipe bundle"
+    Ok(take raw)
+}
+
 fn packed_request(ctx: Context, r: Ready) -> Result[Bytes, String] waits {
     let c = candidate(ctx.root, r.root)?
     let mut d = admission.publication.debit(publication_limits(), r.root)
-    let mut bodies: List[Bytes] = []
     let mut unpacked: Option[(u64, admission.publication.Pack)] = None
+    let mut sizes: List[u64] = []
     for pair in c.recipe.bodies {
-        if pair.pack == 0 {
-            let raw = admission.publication.member(c, 0, pair.body)
-                ?=> |e| admission.publication.publication_error(e)
-            list.push(mut bodies, clone(raw))
-            continue
-        }
-        let current = match view unpacked {
-            Some((id, _)) => id,
-            None => 0u64
-        }
-        if current != pair.pack {
-            let obj = view c.recipe.packs[pair.pack - 1]
-            let data = admission.publication.member(c, 0, obj)
-                ?=> |e| admission.publication.publication_error(e)
-            let raw = admission.publication.inflate_pack(data, obj.hash, mut d)
-                ?=> |e| admission.publication.publication_error(e)
-            let pack = admission.publication.decode_pack(take raw, mut d)
-                ?=> |e| admission.publication.publication_error(e)
-            unpacked = Some((pair.pack, take pack))
-        }
-        let Some((_, pack)) = view unpacked else {
-            return Error("missing recipe pack")
-        }
-        let at = admission.publication.pack_entry(pack, pair.body.hash)
-            ?=> |e| admission.publication.publication_error(e)
-        let raw = admission.publication.unpack_body(pack, at, pair.body, mut d)
-            ?=> |e| admission.publication.publication_error(e)
-        list.push(mut bodies, take raw)
+        list.push(mut sizes, pair.body.len)
     }
-    let request = packed.cli.PackedRequest(
-        recipe: r.root,
-        recipe_len: r.size,
-        decoded_bytes: DECODED,
-        toolchain: packed_toolchain(ctx),
-        policy: 0,
-        compiler: ctx.packed_compiler,
-        coreir: ctx.toolchain,
-        limits: packed_limits(),
-        bodies: take bodies,
-        roots: [],
+    framed_request(
+        (
+            r.root,
+            r.size,
+            DECODED,
+            packed_toolchain(ctx),
+            0,
+            ctx.packed_compiler,
+            ctx.toolchain,
+            packed_limits(),
+        ),
+        sizes,
+        bundle(c, r.root),
+        scoped fn(i: u64) -> Result[Bytes, String] {
+            let pair = view c.recipe.bodies[i]
+            if pair.pack == 0 {
+                let raw = admission.publication.member(c, 0, pair.body)
+                    ?=> |e| admission.publication.publication_error(e)
+                return Ok(clone(raw))
+            }
+            let current = match view unpacked {
+                Some((id, _)) => id,
+                None => 0u64
+            }
+            if current != pair.pack {
+                unpacked = None
+                let obj = view c.recipe.packs[pair.pack - 1]
+                let data = admission.publication.member(c, 0, obj)
+                    ?=> |e| admission.publication.publication_error(e)
+                let raw = admission.publication.inflate_pack(data, obj.hash, mut d)
+                    ?=> |e| admission.publication.publication_error(e)
+                let pack = admission.publication.decode_pack(take raw, mut d)
+                    ?=> |e| admission.publication.publication_error(e)
+                unpacked = Some((pair.pack, take pack))
+            }
+            let Some((_, pack)) = view unpacked else {
+                return Error("missing recipe pack")
+            }
+            let at = admission.publication.pack_entry(pack, pair.body.hash)
+                ?=> |e| admission.publication.publication_error(e)
+            Ok(
+                admission.publication.unpack_body(pack, at, pair.body, mut d)
+                    ?=> |e| admission.publication.publication_error(e),
+            )
+        },
     )
-    let mut raw: Bytes = []
-    std.codec.encode(std.codec.of(), mut raw, request) ?=> |_| "cannot encode packed request"
-    std.codec.put_bytes(mut raw, bundle(c, r.root)) ?=> |_| "cannot encode recipe bundle"
-    Ok(take raw)
 }
 
 fn packed_limits() -> packed.cli.Limits {
@@ -100,9 +140,12 @@ fn describe_image(
         digest,
         n_place: r.width,
     )
-    let mut input: Bytes = []
-    std.codec.encode(std.codec.of(), mut input, request) ?=> |_| "cannot encode Describe request"
-    let raw = ctx.packed(r.deadline, "describe-packed", input)?
+    let c: std.codec.Codec[packed.cli.DescribeRequest] = std.codec.of()
+    let size = std.codec.encoded_len(c, request) ?=> |_| "cannot encode Describe request"
+    let mut input = reserved(size)?
+    std.codec.encode(c, mut input, request) ?=> |_| "cannot encode Describe request"
+    drop(take request)
+    let raw = ctx.packed(r.deadline, "describe-packed", take input)?
     let reply: packed.cli.DescribeReply = read(raw)?
     match take reply {
         Described(take result) => {
@@ -117,7 +160,12 @@ fn describe_image(
     }
 }
 
-fn packed_call(p: Programs, until: u64, verb: String, data: Bytes) -> Result[Bytes, String] waits {
+fn packed_call(
+    p: Programs,
+    until: u64,
+    verb: String,
+    take data: Bytes,
+) -> Result[Bytes, String] waits {
     let Some(base) = std.path.parent(p.cli) else {
         return Error("missing compiler directory")
     }
@@ -147,6 +195,7 @@ fn packed_call(p: Programs, until: u64, verb: String, data: Bytes) -> Result[Byt
     let end = At(p.clock, until)
     net.send_all(mut input, data, b"", end) ?=> |_| "packed compiler input lost"
     drop(take input)
+    drop(take data)
     let mut reply: Bytes = []
     let mut chunk: Bytes = list.with_capacity(65536)
     loop {
