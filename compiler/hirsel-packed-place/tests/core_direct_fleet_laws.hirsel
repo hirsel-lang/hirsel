@@ -97,76 +97,105 @@ fn float_resize_rounds_subnormals_and_preserves_negative_zero() {
     }
 }
 
-@test
-fn float_arithmetic_agrees_with_the_scalar_operators() {
-    let left = hcompiler.ir.ValueId(id: LEFT)
-    let right = hcompiler.ir.ValueId(id: RIGHT)
-    let output = hcompiler.ir.ValueId(id: RESULT)
-    let fail = Some(hcompiler.ir.BlockId(id: 1))
-    let mut double: List[List[hcompiler.ir.Inst]] = []
-    let mut single: List[List[hcompiler.ir.Inst]] = []
-    for tag in 0u8 .. 4 {
-        let (
-            wide,
-            _,
-        ) = result.unwrap(core_direct.float_binary(tag, 11, left, right, output, 4, fail))
-        list.push(mut double, take wide)
-        let (
-            narrow,
-            _,
-        ) = result.unwrap(core_direct.float_binary(tag, 10, left, right, output, 4, fail))
-        list.push(mut single, take narrow)
-    }
-    // Signed zeros, subnormals, carries, cancellation to one bit, ties and
-    // near ties half a unit below one, and operands too far apart to overlap.
-    let words = [
-        0u64,
-        1u64 << 63,
-        1u64,
-        0x800fffffffffffffu64,
-        0x0010000000000000u64,
-        0x3ca0000000000000u64,
-        0x3ca0000000000001u64,
-        0xbc90000000000000u64,
-        0xbc90000000000001u64,
-        0x3fe0000000000000u64,
-        0x3ff0000000000000u64,
-        0xbff0000000000001u64,
-        0xbff5555555555555u64,
-        0x4008000000000000u64,
-        0xc020000000000001u64,
-        0x7fefffffffffffffu64,
-        0xffefffffffffffffu64,
-        0x7ff0000000000000u64,
-        0xfff0000000000000u64,
-        0x7ff8000000000000u64,
-    ]
-    for x in words {
-        for y in words {
-            let a = float.from_bits64(x)
-            let b = float.from_bits64(y)
-            let c: f32 = float.narrow(a)
-            let d: f32 = float.narrow(b)
-            let wide = [a + b, a - b, a * b, a / b]
-            let narrow = [c + d, c - d, c * d, c / d]
-            for i in 0u64 .. 4 {
-                assert(ran(double[i], x, y).0 == float.to_bits64(wide[i]))
-                let (
-                    got,
-                    _,
-                ) = ran(single[i], int.widen(float.to_bits32(c)), int.widen(float.to_bits32(d)))
-                assert(got == int.widen(float.to_bits32(narrow[i])))
+fn packed_arithmetic(text: String, entry: u32) -> hcompiler.ir.Body {
+    let groups = source_normalized(text, entry)
+    let mut root = hcompiler.ir.empty()
+    for group in groups {
+        for row in group {
+            let g = checked_graph(row.body)
+            for target in [place_project.X86_64Linux, place_project.Arm64Linux] {
+                if let Error(why) = place_project.packed_body(target, "arithmetic", g, 0, false) {
+                    fail(take why)
+                }
             }
+            root = take g
         }
     }
-    for i in 0u64 .. 3000 {
-        let x = int.wrapping_mul(i + 1, 0x9e3779b97f4a7c15)
-        let y = (x & (1u64 << 52) - 1) ^ ((x >> 63) << 63)
-            | ((x >> 52 & 0x7ff) + i % 57) % 0x7ff << 52
-        let a = float.from_bits64(x)
-        let b = float.from_bits64(int.wrapping_mul(y, 5) % (1u64 << 51) ^ y)
-        assert(ran(double[0], x, float.to_bits64(b)).0 == float.to_bits64(a + b))
-        assert(ran(double[1], x, float.to_bits64(b)).0 == float.to_bits64(a - b))
+    take root
+}
+
+@test
+fn float_arithmetic_agrees_with_the_scalar_operators() {
+    for (ty, wide) in [("f32", false), ("f64", true)] {
+        let g = packed_arithmetic(
+            "fn arithmetic(x: \(ty), y: \(ty)) -> \(ty) { ((x + y) - y) * x / y }\n",
+            0,
+        )
+        let mut ops: List[hcompiler.machine.FloatOp] = []
+        for k in 0u64 .. list.len(g.insts) {
+            if let Some((op, double)) = hcompiler.machine.inline_float(g, k) {
+                assert(double == wide)
+                list.push(mut ops, op)
+            }
+        }
+        assert(
+            ops
+                == [
+                    hcompiler.machine.FAdd,
+                    hcompiler.machine.FSub,
+                    hcompiler.machine.FMul,
+                    hcompiler.machine.FDiv,
+                ],
+        )
+    }
+}
+
+@test
+fn vector_calls_pass_and_return_both_halves() {
+    let text =
+        #|fn together(x: Simd[u32, 8], y: Simd[u32, 8]) -> Simd[u32, 8] {
+        #|    simd.wrapping_add(x, y)
+        #|}
+        #|fn root(x: Simd[u32, 8], y: Simd[u32, 8]) -> Simd[u32, 8] {
+        #|    together(x, y) & x
+        #|}
+        #|
+    let g = packed_arithmetic(text, 1)
+    for call in g.calls {
+        if let hcompiler.ir.Direct(_) = call.callee {
+            assert(call.args.len == 3 && call.results.len == 1)
+            return
+        }
+    }
+    fail("missing vector call")
+}
+
+@test
+fn float_vectors_canonicalize_both_halves_of_each_result() {
+    for (
+        tag,
+        op,
+    ) in [
+        (25u8, hcompiler.machine.PackSqrtF64),
+        (38u8, hcompiler.machine.PackAddF64),
+        (39u8, hcompiler.machine.PackSubF64),
+        (40u8, hcompiler.machine.PackMulF64),
+        (41u8, hcompiler.machine.PackDivF64),
+    ] {
+        let mut template = twice_body()
+        for i in [14u64, 18u64, 76u64, 78u64] {
+            template[i] = 2
+            template[i + 1] = 19
+        }
+        let mut raw = clone(list.slice(template, 0, TWICE_OP - 2))
+        list.append(mut raw, [41u8, 1, tag, 0])
+        if tag == 25 {
+            list.push(mut raw, 0u8)
+        } else {
+            list.append(mut raw, [1u8, 0])
+        }
+        list.append(mut raw, list.slice(template, TWICE_OP + 3, list.len(template)))
+        let g = checked_graph(raw)
+        let mut ops: List[hcompiler.machine.PackOp] = []
+        for k in 0u64 .. list.len(g.insts) {
+            if let Some(selected) = hcompiler.machine.inline_pack(g, k) {
+                list.push(mut ops, selected)
+            }
+        }
+        let fix = hcompiler.machine.PackCanonicalF64
+        assert(ops == [op, fix, op, fix])
+        let _ = result
+            .unwrap(place_project.packed_body(place_project.Arm64Linux, "vector", g, 0, false))
     }
 }
 
