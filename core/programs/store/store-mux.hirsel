@@ -505,12 +505,11 @@ fn handle_call_miss_in_session(
     mut pin_session: manifest.CheckpointPinSession,
 ) -> Result[MissDecision, Error] waits {
     let mut call = take carry
-    if let SeekCheckpoint(tree, domain) = view state.seek {
+    if let AttemptLatched(LatchedCheckpointMiss(miss)) = view state.record.phase {
         deliver_checkpoint_miss_in_session(
             log_directory(db)?,
-            tree,
-            domain,
-            state,
+            miss,
+            state.touched_bytes,
             mut call.pins,
             mut pin_session,
         )?
@@ -527,18 +526,20 @@ fn handle_call_miss(
     mut revoked: bool,
 ) -> Result[MissDecision, Error] waits {
     let mut call = take carry
-    if let SeekCheckpoint(tree, domain) = view state.seek {
+    if let AttemptLatched(LatchedCheckpointMiss(miss)) = view state.record.phase {
         deliver_checkpoint_miss(
             log_directory(db)?,
-            tree,
-            domain,
-            state,
+            miss,
+            state.touched_bytes,
             mut call.pins,
             store_read_cache(db),
         )?
         return Ok(MissRetried(take call))
     }
-    let source = call_page_source_on(db, i, state.miss_source)?
+    let AttemptLatched(LatchedTieredMiss(miss)) = view state.record.phase else {
+        return Error(Missed)
+    }
+    let source = call_page_source_on(db, i, miss.source)?
     let root = call_pin_root(db, i)
     let room = pager.reserve_parked(mut db.pager)
     if call.attempts >= 3 || call.crowded || !room {
@@ -645,10 +646,12 @@ fn drive_served(
         let Some(state) = pager.call_attempt_finish(take attempt) else {
             return decide_traced(mut db, take complete, take metered, take span)
         }
-        if let None = state.stopped {
+        if let AttemptRunning(_) = view state.record.phase {
             return decide_traced(mut db, take complete, take metered, take span)
         }
-        if let Some(AttemptMiss(_)) = state.stopped {
+        if let AttemptLatched(
+            LatchedTieredMiss(_) | LatchedCheckpointMiss(_),
+        ) = state.record.phase {
             serve_before(pager.checkpoint_keep_lent(mut call.pins, lent))?
         }
         match retry_served_attempt(
@@ -700,23 +703,25 @@ fn retry_served_attempt(
         Ok(drafted) => drafted.remaining_steps,
         Error(take refusal) => return Ok(DecideAttempt(Error(take refusal))),
     }
-    let checkpoint_miss = match (view state.stopped, view state.seek) {
-        (Some(AttemptMiss(_)), SeekCheckpoint(_, _)) => true,
+    let checkpoint_miss = match view state.record.phase {
+        AttemptLatched(LatchedCheckpointMiss(_)) => true,
         _ => false,
     }
-    if let Some(AttemptFold(_) | AttemptHydrate | AttemptMiss(_)) = state.stopped {
+    if let AttemptLatched(
+        AttemptFold(_) | AttemptHydrate | LatchedTieredMiss(_) | LatchedCheckpointMiss(_),
+    ) = state.record.phase {
         count_rerun(mut db, available.steps - remaining)
         available.steps = remaining
         if remaining == 0 {
             return Ok(DecideAttempt(Error(DraftStopped(OutOfSteps(total_steps)))))
         }
     }
-    let refused = match state.stopped {
-        None => fail("store: retry needs a stopped attempt"),
-        Some(AttemptPinLimit(problem)) => Cache(problem),
-        Some(AttemptAllocation(problem)) => Allocation(problem),
+    let refused = match state.record.phase {
+        AttemptRunning(_) => fail("store: retry needs a stopped attempt"),
+        AttemptLatched(AttemptPinLimit(problem)) => Cache(problem),
+        AttemptLatched(AttemptAllocation(problem)) => Allocation(problem),
         // The fold cut runs before the rerun and does not count as an attempt.
-        Some(AttemptFold(_)) => match cut_install(mut db, NoHolderChange) {
+        AttemptLatched(AttemptFold(_)) => match cut_install(mut db, NoHolderChange) {
             Ok(_) => {
                 call.attempts -= 1
                 return Ok(RetryNow(take call))
@@ -724,13 +729,13 @@ fn retry_served_attempt(
             Error(Full(problem)) => problem,
             Error(take problem) => return Error(Before(take problem, None)),
         },
-        Some(AttemptHydrate) => {
+        AttemptLatched(AttemptHydrate) => {
             serve_before(hydrate_checkpoint_holders(mut db))?
             call.attempts -= 1
             return Ok(RetryNow(take call))
         },
-        Some(
-            AttemptMiss(_),
+        AttemptLatched(
+            LatchedTieredMiss(_) | LatchedCheckpointMiss(_),
         ) => match serve_before(handle_call_miss(mut db, 0, take state, take call, mut revoked))? {
             MissRetried(take retry) => {
                 let mut next_call = take retry

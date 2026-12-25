@@ -1,0 +1,192 @@
+fn attempt_law_tree(pack: u64) -> pages.DirectoryTree {
+    pages.DirectoryTree(
+        store: law_pack_writer(),
+        index: page_layout.CheckpointRoot(
+            pack,
+            node: page_layout.CheckpointExtent(offset: 64, width: 128, digest: [5u8; 32]),
+        ),
+        next_stamp: 99,
+        root: page_layout.PagePtr(pack, offset: 64, len: 128, wire: 128, checksum: 1, stamp: 1),
+        cache: None,
+        lease: None,
+    )
+}
+
+fn attempt_law_miss(attempt: core.Cell[pager.TieredTouchSet], stamp: u64) {
+    assert(!pager.tiered_touch(attempt, stamp, 1033, Some(l70_cache_target(stamp))))
+}
+
+@test
+fn store_tiered_attempt_laws_seek_sequences() -> Result[(), Error] {
+    let mut random = 0x5022u64
+    for trial in 0 .. 128u64 {
+        random = tb_mix_step(random)
+        let budget: pager.PinBudget = match trial % 4 {
+            0 => ResidentOnly,
+            1 => Bounded(0),
+            2 => Bounded(1049),
+            _ => Bounded(65536),
+        }
+        let attempt = pager.tiered_attempt(budget, 3)
+        pager.tiered_gather(attempt, true)
+        pager.tiered_seek(attempt, SeekCheckpoint(attempt_law_tree(7), Collection))
+        pager.tiered_seek(attempt, SeekKey(types.key_word(trial)))
+        pager.tiered_reading(attempt, ValuesAt)
+        pager.tiered_scanning(attempt, true, Some(types.key_word(1)))
+        pager.tiered_seek(attempt, SeekOperation)
+        pager.tiered_seek(attempt, SeekUpper)
+        let upper = random % 2 == 0
+        if !upper {
+            pager.tiered_seek(attempt, SeekOperation)
+        }
+        attempt_law_miss(attempt, 1)
+        if trial % 4 == 1 {
+            let refused = pager.tiered_finish(take attempt)
+            let AttemptLatched(AttemptPinLimit(limit)) = refused.record.phase else {
+                fail("a zero-byte bounded attempt must refuse its first charge")
+            }
+            assert(limit.available == 0 && limit.requested == 1049)
+            continue
+        }
+        let mut expected: List[u64] = list.new()
+        for i in 0 .. 1 + random % 9 {
+            random = tb_mix_step(random)
+            pager.tiered_seek(attempt, SeekKey(types.key_word(random)))
+            pager.tiered_reading(attempt, ValuesFrom)
+            pager.tiered_seek(attempt, SeekOperation)
+            pager.tiered_seek(attempt, SeekUpper)
+            pager.tiered_seek(attempt, SeekKey(types.key_word(i + 100)))
+            attempt_law_miss(attempt, i + 2)
+            if trial % 4 == 3 {
+                list.push(mut expected, i + 100)
+            }
+        }
+        pager.tiered_seek(attempt, SeekKey(types.key_word(random)))
+        pager.tiered_reading(attempt, ValuesAt)
+        match random % 4 {
+            0 => pager.tiered_seek(attempt, SeekOperation),
+            1 => pager.tiered_seek(attempt, SeekUpper),
+            2 => {
+                pager.tiered_seek(attempt, SeekOperation)
+                pager.tiered_seek(attempt, SeekUpper)
+            },
+            _ => pager.tiered_seek(attempt, SeekCheckpoint(attempt_law_tree(8), Collection)),
+        }
+        attempt_law_miss(attempt, 20)
+        assert(pager.tiered_blocked(attempt))
+        let state = pager.tiered_finish(take attempt)
+        let AttemptLatched(LatchedTieredMiss(miss)) = view state.record.phase else {
+            fail("later operations replaced the first Tiered miss")
+        }
+        match view miss.read.key {
+            UpperKey => assert(upper),
+            OperationKey => assert(!upper),
+            ExplicitKey(_) => fail("running seek leaked into the latch"),
+        }
+        let charge = if trial % 4 == 0 {
+            0u64
+        } else {
+            1049 * (1 + list.len(expected))
+        }
+        assert(state.touched_bytes == charge)
+        let fallback = types.key_word(
+            if upper {
+                900u64
+            } else {
+                800u64
+            },
+        )
+        let mut pending: Option[(format.TieredTarget, Error)] = None
+        let (
+            demand,
+            _,
+        ) = pager.tiered_miss_demand(
+            std.omap.new(),
+            99,
+            0,
+            take state,
+            Some(view fallback),
+            TieredPoint,
+            None,
+            mut pending,
+        )?
+        assert(demand.key == fallback && format.tiered_frame_id(demand.target).stamp == 1)
+        let (PointDescent, ValuesNone) = (view demand.descent, view demand.values) else {
+            fail("a new seek inherited the previous scan or value mode")
+        }
+        assert(list.len(demand.paths) == list.len(expected))
+        for i in 0 .. list.len(expected) {
+            assert(demand.paths[i].key == types.key_word(expected[i]))
+            assert(format.tiered_frame_id(demand.paths[i].target).stamp == i + 2)
+            let ValuesNone = view demand.paths[i].values else {
+                fail("stale batched value mode")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn store_tiered_attempt_laws_checkpoint_transitions() waits {
+    for window in 0 .. 6u64 {
+        let attempt = pager.tiered_attempt(Bounded(65536), window)
+        pager.tiered_seek(attempt, SeekKey(types.key_word(10)))
+        pager.tiered_seek(attempt, SeekCheckpoint(attempt_law_tree(7), Collection))
+        attempt_law_miss(attempt, 1)
+        pager.tiered_gather_ahead(attempt)
+        for i in 0 .. window + 1 {
+            pager.tiered_seek(attempt, SeekOperation)
+            pager.tiered_seek(attempt, SeekCheckpoint(attempt_law_tree(7), Collection))
+            attempt_law_miss(attempt, i + 2)
+        }
+        assert(pager.tiered_blocked(attempt))
+        let state = pager.tiered_finish(take attempt)
+        let AttemptLatched(LatchedCheckpointMiss(miss)) = view state.record.phase else {
+            fail("a checkpoint window lost its first miss")
+        }
+        assert(miss.tree.index.pack == 7 && miss.domain == Collection)
+        assert(format.tiered_frame_id(miss.target).stamp == 1)
+        assert(state.touched_bytes == 1049 * window && list.len(miss.frames) == window)
+        for i in 0 .. window {
+            assert(format.tiered_frame_id(miss.frames[i]).stamp == i + 2)
+        }
+        let grant = arc
+            .new(pager.TieredReaderGrant(
+            store: law_pack_writer(),
+            opened: MemoryOpen,
+            pin_bytes: window * 4096,
+        ))
+        let root = pager.TieredPinRoot(
+            domain: MemoryOpen,
+            branch: 0,
+            generation: 1,
+            root_stamp: 1,
+            tails: list.new(),
+        )
+        let result = read.retry_tiered_read_with(
+            NoPager,
+            std.omap.new(),
+            99,
+            0,
+            grant,
+            root,
+            types.key_word(0),
+            None,
+            TieredPoint,
+            scoped fn(
+                probe: core.Cell[pager.TieredTouchSet],
+                _visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+            ) -> Result[(), Error] {
+                pager.tiered_gather(probe, true)
+                pager.tiered_seek(probe, SeekCheckpoint(attempt_law_tree(7), Collection))
+                attempt_law_miss(probe, 1)
+                pager.tiered_seek(probe, SeekKey(types.key_word(2)))
+                assert(pager.tiered_blocked(probe))
+                Ok(())
+            },
+        )
+        let Error(Missed) = result else {
+            fail("checkpoint miss reached the Tiered pager")
+        }
+    }
+}

@@ -235,12 +235,10 @@ fn read_tiered_point_witnessed[R](
         PointAbsent => decode_row(None),
         PointInline(value) => decode_row(Some(view value)),
         PointDirect(blob) => {
-            if let PinPointHit(take res, _) = try_tiered_direct_pin_hit(
-                pins.frames,
-                root_grant.pin_bytes,
-                blob,
-                decode_row,
-            ) {
+            if let PinPointHit(
+                take res,
+                _,
+            ) = try_tiered_direct_pin_hit(pins.frames, root_grant.pin_bytes, blob, decode_row) {
                 if let Some(w) = view witness {
                     return decide_cold(w, packs, None, take res)
                 }
@@ -269,13 +267,10 @@ fn read_tiered_point_witnessed[R](
         },
         PointCold(edge) => {
             let key = list.slice(logical, 4, list.len(logical))
-            if let PinPointHit(take res, used_cold) = try_tiered_point_pin_hit(
-                pins.frames,
-                root_grant.pin_bytes,
-                edge,
-                key,
-                decode_row,
-            ) {
+            if let PinPointHit(
+                take res,
+                used_cold,
+            ) = try_tiered_point_pin_hit(pins.frames, root_grant.pin_bytes, edge, key, decode_row) {
                 if used_cold {
                     if let Some(w) = view witness {
                         return decide_cold(w, packs, None, take res)
@@ -567,7 +562,7 @@ fn tiered_read_attempt(
     } else {
         pager.tiered_window(pins)
     }
-    pager.reader_attempt(grant.pin_bytes, window)
+    pager.tiered_attempt(pager.reader_budget(grant.pin_bytes), window)
 }
 
 // What a finished read attempt leaves its retry loop: pin the missed page
@@ -589,17 +584,16 @@ fn tiered_attempt_after(
     mut pins: pager.TieredPins,
     mut pending: Option[(format.TieredTarget, store.Error)],
 ) -> AttemptAfter waits {
-    match state.stopped {
-        Some(AttemptMiss(target)) => {
-            if root_grant.pin_bytes == 0 {
+    match state.record.phase {
+        AttemptLatched(LatchedTieredMiss(miss)) => {
+            if let ResidentOnly = state.budget {
                 return Stopped(Missing("pin_bytes"), ResidentRead)
             }
-            let failed = format.tiered_frame_id(target)
-            let fallback = match state.seek {
-                SeekKey(_) => None,
-                SeekUpper => upper,
-                SeekOperation => Some(view key),
-                SeekCheckpoint(_, _) => fail("unexpected checkpoint target on a Tiered read"),
+            let failed = format.tiered_frame_id(miss.target)
+            let fallback = match miss.read.key {
+                ExplicitKey(_) => None,
+                UpperKey => upper,
+                OperationKey => Some(view key),
             }
             if let Error(
                 problem,
@@ -620,11 +614,16 @@ fn tiered_attempt_after(
             }
             Rerun
         },
-        Some(AttemptPinLimit(problem)) => Stopped(Full(Cache(problem)), ResidentRead),
-        Some(AttemptAllocation(problem)) => Stopped(Full(Allocation(problem)), ResidentRead),
-        Some(AttemptFold(_)) => fail("store: a read attempt cannot wait for a fold"),
-        Some(AttemptHydrate) => fail("store: a tiered reader attempt cannot hydrate a checkpoint"),
-        None => Settled(
+        AttemptLatched(AttemptPinLimit(problem)) => Stopped(Full(Cache(problem)), ResidentRead),
+        AttemptLatched(
+            AttemptAllocation(problem),
+        ) => Stopped(Full(Allocation(problem)), ResidentRead),
+        AttemptLatched(AttemptFold(_)) => fail("store: a read attempt cannot wait for a fold"),
+        AttemptLatched(
+            AttemptHydrate,
+        ) => fail("store: a tiered reader attempt cannot hydrate a checkpoint"),
+        AttemptLatched(LatchedCheckpointMiss(_)) => Stopped(Missed, ResidentRead),
+        AttemptRunning(_) => Settled(
             if state.cold {
                 ColdRead
             } else {
@@ -929,9 +928,10 @@ type PinScanNode =
     | PinScanDone
     | PinScanMiss
 
-type PinScanFast[K, V] =
-    PinScanHit(Result[Option[(Bytes, (K, V))], store.Error], bool)
-    | PinScanFallback
+type PinScanFast[
+    K,
+    V,
+] = PinScanHit(Result[Option[(Bytes, (K, V))], store.Error], bool) | PinScanFallback
 
 fn pin_resolve_page(
     frames: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
@@ -981,14 +981,9 @@ fn pin_scan_descend(
     high: Option[View[Bytes]],
     reverse: bool,
 ) -> PinScanNode {
-    let Some(take page) = pin_resolve_page(
-        frames,
-        pin_limit,
-        mut charged,
-        mut used_cold,
-        edge,
-        expected,
-    ) else {
+    let Some(
+        take page,
+    ) = pin_resolve_page(frames, pin_limit, mut charged, mut used_cold, edge, expected) else {
         return PinScanMiss
     }
     let image = page_layout.image_of(page)
@@ -1039,11 +1034,11 @@ fn pin_scan_descend(
             high,
             reverse,
         ) {
-            PinScanRow(take leaf_page, leaf_slot, take leaf_edge) => return PinScanRow(
+            PinScanRow(
                 take leaf_page,
                 leaf_slot,
                 take leaf_edge,
-            ),
+            ) => return PinScanRow(take leaf_page, leaf_slot, take leaf_edge),
             PinScanMiss => return PinScanMiss,
             PinScanDone => (),
         }
@@ -1063,10 +1058,10 @@ fn pin_decode_scan_row_suffix[K, V, R: shareable + send](
     decoder: RowDecoder[K, R],
     decode: fn(R, u32, Bytes) -> Result[V, store.Error],
 ) -> PinScanFast[K, V] {
-    let (take value_res, row_cold): (Result[V, store.Error], bool) = match page_inline.read_row(
-        page,
-        slot,
-    ) {
+    let (
+        take value_res,
+        row_cold,
+    ): (Result[V, store.Error], bool) = match page_inline.read_row(page, slot) {
         Some(ResidentValue(data)) => (decode(decoder.readers, decoder.table, data), used_cold),
         Some(ExternalValue(blob)) => {
             let facts = format.tiered_frame_id(TieredBlob(blob))
@@ -1159,8 +1154,9 @@ fn try_snapshot_scan_pin_hit[K, V, R: shareable + send](
     if list.len(low) < 4 || list.word_be(low, 0) != collection {
         return PinScanFallback
     }
-    let cold_high_base: Option[View[Bytes]] = if list.len(high) >= 4
-        && list.word_be(high, 0) == collection {
+    let cold_high_base: Option[
+        View[Bytes],
+    ] = if list.len(high) >= 4 && list.word_be(high, 0) == collection {
         Some(list.slice(high, 4, list.len(high)))
     } else if list.len(high) >= 4 && list.word_be(high, 0) < collection {
         return PinScanHit(Ok(None), false)
@@ -1173,14 +1169,9 @@ fn try_snapshot_scan_pin_hit[K, V, R: shareable + send](
             let prev_suffix = list.slice(prev, 4, list.len(prev))
             let mut charged = 0u64
             let mut used_cold = false
-            if let Some(take page) = pin_resolve_page(
-                frames,
-                pin_limit,
-                mut charged,
-                mut used_cold,
-                hint,
-                Some(0),
-            ) {
+            if let Some(
+                take page,
+            ) = pin_resolve_page(frames, pin_limit, mut charged, mut used_cold, hint, Some(0)) {
                 let image = page_layout.image_of(page)
                 let n = page_layout.count(image)
                 if !reverse {
@@ -1243,7 +1234,10 @@ fn try_snapshot_scan_pin_hit[K, V, R: shareable + send](
         }
     }
     // Fast path 2: full root-to-leaf descent hitting 100% in `pins.frames`.
-    let (take start, take stop) = match snapshot_scan_step_bounds(low, high, previous_key, reverse) {
+    let (
+        take start,
+        take stop,
+    ) = match snapshot_scan_step_bounds(low, high, previous_key, reverse) {
         Ok(take pair) => take pair,
         Error(_) => return PinScanFallback,
     }
@@ -1254,8 +1248,9 @@ fn try_snapshot_scan_pin_hit[K, V, R: shareable + send](
         return PinScanFallback
     }
     let cold_low = list.slice(start, 4, list.len(start))
-    let cold_high: Option[View[Bytes]] = if list.len(stop) >= 4
-        && list.word_be(stop, 0) == collection {
+    let cold_high: Option[
+        View[Bytes],
+    ] = if list.len(stop) >= 4 && list.word_be(stop, 0) == collection {
         Some(list.slice(stop, 4, list.len(stop)))
     } else {
         None
@@ -1323,7 +1318,10 @@ pkg fn snapshot_scan_step[K, V, R: shareable + send](
     // The cursor's window grows with its own demands across next calls, and
     // the frames it pinned stay in the Reader's map (§13.3).
     let mut pins = take_reader_pins(r, root, grant.pin_bytes, demands)
-    if let PinScanHit(take res, used_cold) = try_snapshot_scan_pin_hit(
+    if let PinScanHit(
+        take res,
+        used_cold,
+    ) = try_snapshot_scan_pin_hit(
         pins.frames,
         grant.pin_bytes,
         tree,
