@@ -212,8 +212,8 @@ fn prepare_release(
                 let (controlled, waking, at_s) = call_env.12
                 let w = st(store.fetch(tx, call_env.10.wake, call_env.5))? ?=> |_| Unknown
                 let mut queued_stream: Option[(u64, u64)] = None
-                let (old_gen, prior_due, woke): (u64, Option[Option[u64]], bool) = match w.wake {
-                    Dirty(gen) if !controlled && call_env.9 == Some(gen) => (gen, None, false),
+                let (old_gen, mode, woke): (u64, DeployMode, bool) = match w.wake {
+                    Dirty(gen) if !controlled && call_env.9 == Some(gen) => (gen, Warm, false),
                     Clean(due) if controlled && option.is_none(call_env.9) => {
                         let (_, gen, _) = mark_dirty(mut tx, call_env.10, call_env.5)?
                         let (plan, due_stream) = clone(call_env.14)
@@ -224,12 +224,12 @@ fn prepare_release(
                             call_env.5,
                             due_stream,
                         )?
-                        (gen, Some(due), false)
+                        (gen, Control(due), false)
                     },
                     Clean(_) if waking => {
                         let (marked, gen, _) = mark_dirty(mut tx, call_env.10, call_env.5)?
                         pin_start(mut tx, call_env.10, marked, gen, marked.assembly, at_s)?
-                        (gen, None, true)
+                        (gen, Warm, true)
                     },
                     _ => return Error(Busy(w.gen)),
                 }
@@ -252,7 +252,7 @@ fn prepare_release(
                 if let Some(revision) = call_env.2 {
                     if let Some(limit) = call_env.8.memory {
                         if revision.root_limit > limit
-                            || call_env.8.place_root_limit > limit - revision.root_limit {
+                            || group_root_limit(call_env.8) > limit - revision.root_limit {
                             if controlled {
                                 return Error(Denied("Refused(Memory)"))
                             }
@@ -271,18 +271,13 @@ fn prepare_release(
                     old_assembly: clone(call_env.8.assembly),
                     assets: clone(call_env.13),
                     old_assets: clone(call_env.8.assets),
-                    old_binding: None,
                     old_claim: claim_for_generation(call_env.8, old_gen),
-                    cold_due: prior_due,
-                    binding: None,
+                    mode: mode,
                     called: clone(call_env.15.1),
                     new_retained: retains(call_env.8, call_env.1),
-                    release: list.new(),
                     old: old_gen,
                     outcome: take outcome,
                     cutover_pause_ms: call_env.11,
-                    row_history: None,
-                    describe: list.new(),
                     retry_of: None,
                     fetch_ns: call_env.3,
                     assemble_ns: call_env.0.0,
@@ -392,7 +387,7 @@ fn deploy_wakes(h: Host, name: String, g: GroupRow) -> Result[bool, Refused] wai
     if option.is_some(v.control)
         || option.is_some(v.run)
         || option.is_some(v.class_install)
-        || option.is_some(g.config) {
+        || group_is_place(g) {
         return Ok(false)
     }
     if option.is_some(fleet_bucket(h))
@@ -753,7 +748,12 @@ fn prep_description(
                     return
                 }
                 let matches = if repair_control(h, name, p.assembly) {
-                    old_binding.identity == g.place_binding && old_binding.n_place == g.place_n
+                    match view g.place {
+                        Some(PlaceGroup(code: PinnedPlace(binding, n, ..), ..)) => {
+                            old_binding.identity == binding && old_binding.n_place == n
+                        },
+                        _ => false,
+                    }
                 } else {
                     match view g.open_binding {
                         Some(
@@ -1417,7 +1417,7 @@ fn handle_row_reply(
 // A live seat may still need a phase loan to install or close. Its successor
 // cannot reserve its root until the launcher has retired that execution.
 fn bounded_seated_child(g: GroupRow, backing: LaunchSeat) -> bool {
-    option.is_some(g.config) && option.is_some(g.memory) && option.is_some(backing.seat)
+    group_is_place(g) && option.is_some(g.memory) && option.is_some(backing.seat)
 }
 
 fn prep_pending(
@@ -1567,9 +1567,6 @@ fn prep_pending(
                 }
                 let c = w.gen + 1u64
                 st(store.put(mut tx, call_env.4.wake, call_env.1, WakeRow(wake: Dirty(a), gen: c)))?
-                d.release = clone(call_env.5.release)
-                d.describe = clone(call_env.5.describe)
-                d.old_binding = clone(call_env.5.old_binding)
                 let Ok(description) = runner.decode_description(call_env.5.describe) else {
                     return Error(Missing("preview description"))
                 }
@@ -1580,18 +1577,22 @@ fn prep_pending(
                 binding.called = clone(d.called)
                 binding.permissions = clone(call_env.6)
                 binding.schemas = offer_schemas(binding.permissions, description)
-                d.binding = Some(take binding)
-                d.row_history = clone(call_env.5.rows)
+                let rows = clone(call_env.5.rows)
+                let retried = option.is_some(d.retry_of) || option.is_some(rows)
                 d
                     .outcome = Pending(PreparedCut(
                     attempt: call_env.5.attempt,
                     digest32: inline_hash(call_env.0) ?=> |_| Missing("prepared digest"),
                     activation: call_env.2,
                     candidate: c,
+                    binding: take binding,
+                    old_binding: clone(call_env.5.old_binding),
+                    release: clone(call_env.5.release),
+                    describe: clone(call_env.5.describe),
+                    row_history: take rows,
                 ))
                 d.preview = clone(call_env.5.preview)
                 pin_start(mut tx, call_env.4, g, c, d.assembly, call_env.3)?
-                let retried = option.is_some(d.retry_of) || option.is_some(d.row_history)
                 let pause_ms = d.cutover_pause_ms
                 let cfg = config_of(tx, call_env.4)?
                 put_deploy(mut tx, call_env.4, call_env.1, d, StoreClass)?
@@ -1732,8 +1733,8 @@ fn deploy_owner(name: String, incarnation: u64, gen: u64, control: bool) -> laun
     child_of(name, incarnation, gen)
 }
 
-fn drift_failure(d: DeployRow, old_ended: bool) -> Option[String] {
-    if let Some(history) = view d.row_history {
+fn drift_failure(d: DeployRow, p: PreparedCut, old_ended: bool) -> Option[String] {
+    if let Some(history) = view p.row_history {
         if history.used >= history.rounds {
             return Some(hot_lookup(history))
         }

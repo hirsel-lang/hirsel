@@ -16,6 +16,26 @@ pub type RecordedClaim: codec + key + send {
     attempt: store.AttemptId
 }
 
+pub type PlaceCode: codec + send =
+    PinnedPlace(binding: Bytes, n: u64, has_seed: bool, called: Option[List[launcher.Binding]])
+    | PublishedPlace(Bytes)
+
+pub type PlaceGroup: codec + send {
+    config: PlacesId,
+    key: Bytes,
+    seed: Bytes,
+    birth_receipt: Option[Bytes] = None,
+    root_limit: u64,
+    code: PlaceCode,
+}
+
+pub type RetainedRelease: codec + send {
+    assembly: Bytes,
+    activation: Option[u64] = None,
+    assets: Option[Bytes] = None,
+    asset_manifest: Option[operator.AssetManifest] = None,
+}
+
 pub type GroupRow: codec + send {
     tenant: String,
     author: Author,
@@ -25,7 +45,7 @@ pub type GroupRow: codec + send {
     assembly: Bytes,
     assets: Option[Bytes],
     activation: u64,
-    retained: List[Bytes],
+    retained: Option[RetainedRelease] = None,
     recovery: Option[Recovery],
     store_id: Option[(u64, u64)],
     store_claim: Option[RecordedClaim],
@@ -37,40 +57,58 @@ pub type GroupRow: codec + send {
     record: Option[operator.Record],
     packages: List[Bytes],
     source: Option[Bytes],
-    removed class: Option[ClassedId],
-    // The namespace this group owns as a root, or lives in as a Place; zero for neither.
     generation: u64 = 0u64,
-    config: Option[PlacesId] = None,
-    place_key: Bytes was class_key = b"",
-    place_seed: Bytes was class_seed = b"",
-    place_template: Option[Bytes] was class_template,
-    birth_receipt: Option[Bytes],
-    place_root_limit: u64 was class_root_limit,
-    place_has_seed: bool was class_has_seed,
+    place: Option[PlaceGroup] = None,
     room: Option[runner.ResolvedRoom],
-    place_binding: Bytes was class_binding,
-    place_n: u64 was class_n_place,
     open_binding: Option[Binding],
     desired: Bytes,
     recipe: Bytes,
     desired_digest: Bytes,
-    place_called: Option[List[launcher.Binding]] was class_called = None,
     affinity: Option[operator.GroupAffinity] = None,
     net_allowances: Option[operator.NetAllowances] = None,
     core_allowances: Option[operator.CoreAllowances] = None,
     readers: Option[operator.Readers] = None,
-    // The `deploy.assets` manifest of the installed release; a rollback to it stages it again.
     asset_manifest: Option[operator.AssetManifest] = None,
-    // The staged asset generation of the retained previous release, rooted with its assembly
-    // so a rollback to it restages without an upload.
-    retained_assets: Option[Bytes] = None,
     stream_listen: String = "",
-    retained_asset_manifest: Option[operator.AssetManifest] = None,
-    retained_activation: Option[u64] = None,
-    removed issuer: Option[String],
-    removed grant_revision: u64,
-    removed reservation: Option[GrantReservation],
-    removed accounts: Option[List[GrantUse]],
+}
+
+fn group_config(g: GroupRow) -> Option[PlacesId] {
+    match view g.place {
+        Some(p) => Some(clone(p.config)),
+        None => None,
+    }
+}
+
+fn group_is_place(g: GroupRow) -> bool {
+    option.is_some(g.place)
+}
+
+fn group_template(g: GroupRow) -> Option[Bytes] {
+    match view g.place {
+        Some(PlaceGroup(code: PublishedPlace(template), ..)) => Some(clone(template)),
+        _ => None,
+    }
+}
+
+fn group_root_limit(g: GroupRow) -> u64 {
+    match view g.place {
+        Some(p) => p.root_limit,
+        None => 0u64,
+    }
+}
+
+fn group_place_key(g: GroupRow) -> Bytes {
+    match view g.place {
+        Some(p) => clone(p.key),
+        None => list.new(),
+    }
+}
+
+fn group_place_seed(g: GroupRow) -> Bytes {
+    match view g.place {
+        Some(p) => clone(p.seed),
+        None => list.new(),
+    }
 }
 
 // Shapes only stored rows still name, so the tombstones above resolve.
@@ -166,12 +204,8 @@ type LiveLimits: codec + send {
 type Meta: codec + send {
     dirty: u64,
     next_incarnation: u64,
-    next_attempt: u64
-}
-
-type DueKey {
-    at: u64,
-    name: String
+    next_attempt: u64,
+    next_due: u64 = 1u64,
 }
 
 pub type Now: send {
@@ -834,10 +868,6 @@ fn mark_dirty(
     }
     let next = w.gen + 1u64
     st(store.put(mut tx, t.wake, name, WakeRow(wake: Dirty(next), gen: next)))?
-    st(store.put(mut tx, t.dirty, name, next))?
-    if let Some(at) = due {
-        let _ = st(store.delete(mut tx, t.due, DueKey(at: at, name: string.from(name))))?
-    }
     meta.dirty += 1u64
     st(store.put(mut tx, t.meta, 0u64, meta))?
     u.live += 1u64
@@ -886,7 +916,6 @@ fn remark(mut tx: store.Tx, t: Tables, name: String) -> Result[(GroupRow, u64), 
     }
     let next = w.gen + 1u64
     st(store.put(mut tx, t.wake, name, WakeRow(wake: Dirty(next), gen: next)))?
-    st(store.put(mut tx, t.dirty, name, next))?
     Ok((g, next))
 }
 
@@ -910,10 +939,6 @@ fn mark_clean(
         return Ok(false)
     }
     st(store.put(mut tx, t.wake, name, WakeRow(wake: Clean(next_due), gen: w.gen)))?
-    let _ = st(store.delete(mut tx, t.dirty, name))?
-    if let Some(at) = next_due {
-        st(store.put(mut tx, t.due, DueKey(at: at, name: string.from(name)), 0u8))?
-    }
     let mut meta = meta_of(tx, t)?
     meta.dirty -= 1u64
     st(store.put(mut tx, t.meta, 0u64, meta))?
@@ -937,10 +962,10 @@ fn launch_dirty(
             hold_group(mut h, unread_group(name), Missing("every listener"))
             return Ok(())
         }
-        if option.is_some(g.place_template) {
+        if option.is_some(group_template(g)) {
             if let Some(d) = class_deploy_row(h, name)? {
                 if let Undecided(..) = d.outcome {
-                    if option.is_some(d.cold_due) {
+                    if deploy_is_control(d.mode) {
                         if option.is_some(vol_read(h, name).control) {
                             return Ok(())
                         }
@@ -1239,10 +1264,10 @@ fn wake_registered(
     }
     check_start_affinity(h, name, g)?
     let unseated_child = option.is_some(fleet_bucket(h))
-        && option.is_some(g.config)
+        && group_is_place(g)
         && option.is_none(group_place(h, name)?)
     if option.is_some(fleet_bucket(h))
-        && option.is_none(g.config)
+        && !group_is_place(g)
         && option.is_none(g.store_id)
         && option.is_none(group_place(h, name)?) {
         return Ok(())
@@ -1289,7 +1314,7 @@ fn wake_registered(
             Ok(())
         }
     }
-    if let Some(id) = g.config {
+    if let Some(id) = group_config(g) {
         let c = places_config_row(h, id)? ?=> |_| Retiring
         if option.is_some(c.pending) {
             if operator {
@@ -1650,7 +1675,7 @@ fn activate_genesis(
     version: u64,
 ) -> Result[(), Refused] {
     record_child_activation(mut tx, t, mut g, version)?
-    let Some(class) = view g.config else {
+    let Some(class) = group_config(g) else {
         return Ok(())
     }
     let mut row = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Unknown
@@ -1715,7 +1740,7 @@ fn stop_or_ack(c: launcher.Child, p: launcher.Phase, mut out: List[launcher.Requ
 fn dirty_names(h: Host) -> (List[String], bool) waits {
     let read_handle = result.unwrap(store.reader(h.db))
     let mut names: List[String] = list.new()
-    let mut rows = match store.scan(
+    let mut rows = match store.find(
         read_handle,
         store.snapshot(h.db),
         h.t.dirty,

@@ -15,6 +15,13 @@ type DeploymentRevision: codec + send {
     installation: Option[InstallState] = None,
 }
 
+type DeploymentTarget: codec + send {
+    selection: Option[operator.DeploymentSelection],
+    recipe: Bytes,
+    assets: Option[operator.AssetManifest] = None,
+    generation: Option[Bytes] = None,
+}
+
 type DeploymentMemberRow: codec + send {
     parked: Option[Bytes] = None,
     app_key: String,
@@ -24,26 +31,11 @@ type DeploymentMemberRow: codec + send {
     dependencies: List[operator.DeploymentDependency],
     job: bool,
     already_at: bool,
-    predecessor: Option[operator.DeploymentSelection],
-    predecessor_recipe: Bytes,
-    candidate: Option[operator.DeploymentSelection],
-    candidate_recipe: Bytes,
+    predecessor: DeploymentTarget,
+    candidate: DeploymentTarget,
     approval: Option[operator.DeploymentApproval],
     job_result: Option[operator.DeploymentJobResult],
     dispatch_failure: Option[operator.DeploymentFailure],
-    // The `deploy.assets` manifests of the predecessor and candidate releases, which a
-    // rollback to either stages again.
-    predecessor_assets: Option[operator.AssetManifest] = None,
-    candidate_assets: Option[operator.AssetManifest] = None,
-    predecessor_generation: Option[Bytes] = None,
-    candidate_generation: Option[Bytes] = None,
-}
-
-type DeploymentTarget {
-    selection: Option[operator.DeploymentSelection],
-    recipe: Bytes,
-    assets: Option[operator.AssetManifest],
-    generation: Option[Bytes],
 }
 
 type DeploymentError: send =
@@ -121,19 +113,9 @@ fn deployment_history(
 
 fn deployment_target(member: DeploymentMemberRow, head: bool) -> DeploymentTarget {
     if head {
-        DeploymentTarget(
-            selection: clone(member.predecessor),
-            recipe: clone(member.predecessor_recipe),
-            assets: clone(member.predecessor_assets),
-            generation: clone(member.predecessor_generation),
-        )
+        clone(member.predecessor)
     } else {
-        DeploymentTarget(
-            selection: clone(member.candidate),
-            recipe: clone(member.candidate_recipe),
-            assets: clone(member.candidate_assets),
-            generation: clone(member.candidate_generation),
-        )
+        clone(member.candidate)
     }
 }
 
@@ -143,7 +125,7 @@ fn deployment_installed(
     t: Tables,
     member: DeploymentMemberRow,
 ) -> Result[bool, Refused] waits {
-    let Some(sel) = view member.candidate else {
+    let Some(sel) = view member.candidate.selection else {
         return Ok(false)
     }
     let indexed = st(store.get(reader, snap, t.activations, (sel.incarnation, sel.activation)))?
@@ -412,7 +394,7 @@ fn deployment_validate_routes(
     let mut cursor = st(store.scan(rd, snap, h.t.groups, Unbounded, Unbounded))
         ?=> |e| DeploymentStore(take e)
     while let Some((name, g)) = st(store.next(rd, mut cursor)) ?=> |e| DeploymentStore(take e) {
-        if option.is_none(g.config) {
+        if !group_is_place(g) {
             deployment_route(
                 mut routes,
                 name,
@@ -499,20 +481,10 @@ fn deployment_new_member(
     if let Some(why) = class_refusal(spec.classes, spec.fronts) {
         return Error(DeploymentInvalid(take why))
     }
-    let (
-        predecessor,
-        predecessor_recipe,
-        predecessor_assets,
-        predecessor_generation,
-    ): (
-        Option[operator.DeploymentSelection],
-        Bytes,
-        Option[operator.AssetManifest],
-        Option[Bytes],
-    ) = match group_row(h, subject.name) ?=> |e| DeploymentStore(take e) {
+    let predecessor = match group_row(h, subject.name) ?=> |e| DeploymentStore(take e) {
         Some(g) => {
             if create
-                || option.is_some(g.config)
+                || group_is_place(g)
                 || option.is_some(g.retiring)
                 || registering(h, subject.name) {
                 return Error(DeploymentConflict("\(subject.name) is not an available member"))
@@ -524,11 +496,11 @@ fn deployment_new_member(
                 return Error(DeploymentConflict("the release changes an existing group binding"))
             }
             let rec: Bytes = clone(g.recipe)
-            (
-                Some(deployment_selection(h, subject.name, g)?),
-                take rec,
-                clone(g.asset_manifest),
-                clone(g.assets),
+            DeploymentTarget(
+                selection: Some(deployment_selection(h, subject.name, g)?),
+                recipe: take rec,
+                assets: clone(g.asset_manifest),
+                generation: clone(g.assets),
             )
         },
         None => {
@@ -538,7 +510,7 @@ fn deployment_new_member(
             if let Some((kind, why)) = registration_policy_refusal(h, spec) {
                 return Error(DeploymentRegistration(kind, take why))
             }
-            (None, list.new(), None, None)
+            DeploymentTarget(selection: None, recipe: list.new(), assets: None, generation: None)
         },
     }
     let publication = origin_submission(saved)
@@ -551,16 +523,20 @@ fn deployment_new_member(
         _ => list.new(),
     }
     let mut already_at = false
-    let mut candidate: Option[operator.DeploymentSelection] = None
-    let mut candidate_generation: Option[Bytes] = None
+    let mut candidate = DeploymentTarget(
+        selection: None,
+        recipe: take candidate_recipe,
+        assets: clone(spec.assets),
+        generation: None,
+    )
     if !root.job && !publication {
         if let BeginAsk(_, _, input, foreign, exec, _, _) = fields {
             if let Ok(Some(g)) = group_row(h, subject.name) {
                 if option
                     .is_some(group_already_at(h, subject.name, g, input, foreign, exec, spec)) {
                     already_at = true
-                    candidate = clone(predecessor)
-                    candidate_generation = clone(predecessor_generation)
+                    candidate.selection = clone(predecessor.selection)
+                    candidate.generation = clone(predecessor.generation)
                 }
             }
         }
@@ -575,16 +551,10 @@ fn deployment_new_member(
         job: root.job,
         already_at: already_at,
         predecessor: take predecessor,
-        predecessor_recipe: take predecessor_recipe,
         candidate: take candidate,
-        candidate_recipe: take candidate_recipe,
         approval: None,
         job_result: None,
         dispatch_failure: None,
-        predecessor_assets: take predecessor_assets,
-        candidate_assets: clone(spec.assets),
-        predecessor_generation: take predecessor_generation,
-        candidate_generation: take candidate_generation,
     ))
 }
 
@@ -756,7 +726,7 @@ fn deployment_save(
                     all_matched = false
                     break
                 }
-                let candidate = view member.candidate
+                let candidate = view member.candidate.selection
                 let selected = deployment_selected(h, member.name)?
                 match (view candidate, view selected) {
                     (Some(a), Some(b)) if deployment_same_release(a, b) => (),
@@ -933,7 +903,7 @@ fn deployment_satisfies(
             return Ok(edge.optional && operator.terminal(phase))
         }
     }
-    let Some(candidate) = view root.candidate else {
+    let Some(candidate) = view root.candidate.selection else {
         return Error(DeploymentStore(Missing("installed deployment revision candidate")))
     }
     let Some(selection) = deployment_selected(h, root.name)? else {
@@ -1103,7 +1073,7 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
         }
         let candidate: Option[operator.DeploymentSelection] = match phase {
             Some(PreparingPhase(_)) => None,
-            _ => clone(member.candidate),
+            _ => clone(member.candidate.selection),
         }
         let blocked = deployment_blocked(h, revision, member)?
         let approved: Option[Bytes] = match member.approval {
@@ -1119,7 +1089,7 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
                 held_digest: take held,
                 approved_digest: take approved,
                 phase: take phase,
-                predecessor: clone(member.predecessor),
+                predecessor: clone(member.predecessor.selection),
                 candidate: take candidate,
                 selected: take actual,
                 readiness: readiness,
@@ -1225,7 +1195,7 @@ fn deployment_record_job(
     }
     let row = deployment_request(h, id)?
         ?=> |_| DeploymentConflict("the job has no operator operation")
-    if let Some(candidate) = member.candidate {
+    if let Some(candidate) = member.candidate.selection {
         if option.is_none(candidate.generation) || plan_bytes(candidate) != plan_bytes(selection) {
             return Error(DeploymentConflict("job evidence names a different candidate"))
         }
@@ -1272,9 +1242,10 @@ fn deployment_deploy_receipt(
         return Ok(())
     }
     let mut member = found
-    if let Some(prior) = replace(mut member.predecessor, None) {
+    if let Some(prior) = replace(mut member.predecessor.selection, None) {
         member
-            .predecessor = Some(operator.DeploymentSelection(
+            .predecessor
+            .selection = Some(operator.DeploymentSelection(
             incarnation: prior.incarnation,
             activation: prior.activation,
             assembly: clone(prior.assembly),
@@ -1284,13 +1255,14 @@ fn deployment_deploy_receipt(
     if let ColdInstalled(..) = d.outcome {
         return st(store.put(mut tx, t.deployment_members, request, member))
     }
-    member.candidate = None
-    member.candidate_generation = None
+    member.candidate.selection = None
+    member.candidate.generation = None
     if let Some(p) = current_cut(d.outcome) {
         let g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
-        member.candidate_generation = clone(d.assets)
+        member.candidate.generation = clone(d.assets)
         member
-            .candidate = Some(operator.DeploymentSelection(
+            .candidate
+            .selection = Some(operator.DeploymentSelection(
             incarnation: g.incarnation,
             activation: p.activation,
             assembly: clone(d.assembly),
@@ -1313,7 +1285,7 @@ fn deployment_installed_receipt(
         return Ok(())
     }
     let mut member = found
-    if option.is_none(member.candidate) {
+    if option.is_none(member.candidate.selection) {
         if let Some(RegisterAsk(_, _, _, _, _, _, _)) = decode_deploy(row.begin) {
             st(store.put(mut tx, t.deployment_genesis, row.group.incarnation, clone(id)))?
         }
@@ -1322,13 +1294,14 @@ fn deployment_installed_receipt(
             _ => None
         }
         member
-            .candidate = Some(operator.DeploymentSelection(
+            .candidate
+            .selection = Some(operator.DeploymentSelection(
             incarnation: row.group.incarnation,
             activation: activation,
             assembly: clone(assembly),
             generation: generation,
         ))
-        member.candidate_generation = clone(row.assets)
+        member.candidate.generation = clone(row.assets)
         st(store.put(mut tx, t.deployment_members, id, member))?
     }
     Ok(())
@@ -1346,12 +1319,13 @@ fn deployment_genesis_receipt(
     let found = st(store.fetch(tx, t.deployment_members, id))?
         ?=> |_| Missing("deployment revision genesis member")
     let mut member = found
-    let Some(candidate) = replace(mut member.candidate, None) else {
+    let Some(candidate) = replace(mut member.candidate.selection, None) else {
         return Error(Missing("deployment revision genesis candidate"))
     }
     if candidate.assembly == g.assembly {
         member
-            .candidate = Some(operator.DeploymentSelection(
+            .candidate
+            .selection = Some(operator.DeploymentSelection(
             incarnation: g.incarnation,
             activation: g.activation,
             assembly: clone(g.assembly),
@@ -1477,9 +1451,7 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
                 )),
             },
             Some(g) => {
-                if option.is_some(g.config)
-                    || option.is_some(g.retiring)
-                    || registering(h, member.name) {
+                if group_is_place(g) || option.is_some(g.retiring) || registering(h, member.name) {
                     return Error(DeploymentConflict("\(member.name) is not an available member"))
                 }
                 if !restorable {
@@ -1501,12 +1473,16 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
                         if g.activation == sel.activation && g.assembly == sel.assembly {
                             RollbackUnchanged("already at activation \(sel.activation)")
                         } else {
+                            let retained_match = match view g.retained {
+                                Some(
+                                    kept,
+                                ) => option.is_some(kept.assets)
+                                    && kept.activation == Some(sel.activation),
+                                None => false,
+                            }
                             let held = option.is_none(target.assets)
                                 || option.is_some(target.generation)
-                                || (
-                                    option.is_some(g.retained_assets)
-                                        && g.retained_activation == Some(sel.activation)
-                                )
+                                || retained_match
                             if list.len(sel.assembly) == 0u64 || !held {
                                 return Error(DeploymentConflict(
                                     "root \(member.name) has no retained release at activation \(sel.activation)",

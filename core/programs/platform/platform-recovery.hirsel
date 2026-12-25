@@ -14,7 +14,7 @@ pub type OfferSchema: codec + send {
 }
 
 pub type Recovery: codec + send =
-    Unmatched(launcher.Attempt, u64, Bytes, Option[u64])
+    Unmatched(launcher.Attempt, u64, Bytes, Option[u64], Option[Bytes])
     | Adopted(launcher.Attempt, u64, Bytes)
 
 fn put_activation(k: (u64, u64), out: std.codec.KeySink) {
@@ -454,13 +454,13 @@ fn opens_cutover(h: Host, name: String, ready: runner.PlaceReady) -> Result[bool
     }
     match class_deploy_row(h, name)? {
         Some(
-            DeployRow(outcome: Pending(p), binding: binding, ..),
+            DeployRow(outcome: Pending(p), ..),
         ) => Ok(
             hash_is(p.digest32, read.prepared)
                 && read.store_hi == ready.store_hi
                 && read.store_lo == ready.store_lo
-                && matches_binding(binding, read)
-                && permission_open(binding, ready),
+                && matches_binding(Some(clone(p.binding)), read)
+                && permission_open(Some(clone(p.binding)), ready),
         ),
         _ => Ok(false),
     }
@@ -480,9 +480,13 @@ fn pick_release(
     installed: bool,
     adopting: bool,
 ) -> Option[bool] {
+    let Some(cut) = latest_cut(d) else {
+        return None
+    }
     let old = (!adopting || roots_release(g, d.old_assembly))
-        && matches_binding(d.old_binding, read)
-    let new = (!adopting || roots_release(g, d.assembly)) && matches_binding(d.binding, read)
+        && matches_binding(clone(cut.old_binding), read)
+    let new = (!adopting || roots_release(g, d.assembly))
+        && matches_binding(Some(clone(cut.binding)), read)
     if old && new {
         Some(installed)
     } else if new {
@@ -496,7 +500,7 @@ fn pick_release(
 
 fn recovery_attempt(mark: Recovery) -> launcher.Attempt {
     match mark {
-        Unmatched(attempt, _, _, _) => attempt,
+        Unmatched(attempt, _, _, _, _) => attempt,
         Adopted(attempt, _, _) => attempt
     }
 }
@@ -557,13 +561,7 @@ fn report_recovery(
                     return Ok(false)
                 }
                 let attempt = outcome_attempt(d.outcome)
-                let mark = Unmatched(
-                    attempt,
-                    call_env.4,
-                    clone(call_env.5.binding),
-                    call_env.5.n_place,
-                )
-                match d.outcome {
+                match clone(d.outcome) {
                     Undecided(probe, p) => {
                         if !absence_is_final(call_env.2, call_env.5, d.old_claim) {
                             if let ProbeNew = probe {
@@ -577,7 +575,7 @@ fn report_recovery(
                         if installed {
                             index_release(mut tx, call_env.6, g, p.activation, d.assembly)?
                         }
-                        let picked = if option.is_some(d.cold_due) {
+                        let picked = if deploy_is_control(d.mode) {
                             Some(installed)
                         } else if call_env.2 {
                             Some(
@@ -600,15 +598,26 @@ fn report_recovery(
                             select_upgrade(mut tx, call_env.6, call_env.1, mut g, d.request, new)?
                             g.recovery = None
                         } else {
-                            retain_release(mut g, d.assembly)
-                            g.recovery = Some(take mark)
+                            let candidate = if roots_release(g, d.assembly) {
+                                None
+                            } else {
+                                Some(clone(d.assembly))
+                            }
+                            g
+                                .recovery = Some(Unmatched(
+                                attempt,
+                                call_env.4,
+                                clone(call_env.5.binding),
+                                call_env.5.n_place,
+                                candidate,
+                            ))
                         }
                         st(store.put(mut tx, call_env.6.groups, call_env.1, g))?
                         if installed {
                             d.outcome = Installed(p)
                             put_deploy(mut tx, call_env.6, call_env.1, d, StoreClass)?
                         } else {
-                            if let Some(due) = d.cold_due {
+                            if let Control(due) = d.mode {
                                 let _ = mark_clean(mut tx, call_env.6, call_env.1, active, due)?
                             }
                             d.outcome = Failed("not installed after recovery", WithCut(p))
@@ -655,7 +664,7 @@ fn report_recovery(
                                         ) => call_env.3.activation != call_env.4
                                             || call_env.3.assembly != assembly
                                             || call_env.3.generation != generation,
-                                        Unmatched(_, _, _, _) => false,
+                                        Unmatched(_, _, _, _, _) => false,
                                     },
                                 )
                             }
@@ -673,14 +682,25 @@ fn report_recovery(
                             st(store.put(mut tx, call_env.6.groups, call_env.1, g))?
                             Ok(true)
                         } else {
-                            if let Unmatched(_, at, identity, n_place) = prior {
-                                if at == call_env.4
-                                    && identity == call_env.5.binding
-                                    && n_place == call_env.5.n_place {
-                                    return Ok(false)
-                                }
+                            let kept_candidate: Option[Bytes] = match prior {
+                                Unmatched(_, at, identity, n_place, candidate) => {
+                                    if at == call_env.4
+                                        && identity == call_env.5.binding
+                                        && n_place == call_env.5.n_place {
+                                        return Ok(false)
+                                    }
+                                    clone(candidate)
+                                },
+                                Adopted(_, _, _) => None,
                             }
-                            g.recovery = Some(take mark)
+                            g
+                                .recovery = Some(Unmatched(
+                                attempt,
+                                call_env.4,
+                                clone(call_env.5.binding),
+                                call_env.5.n_place,
+                                kept_candidate,
+                            ))
                             st(store.put(mut tx, call_env.6.groups, call_env.1, g))?
                             Ok(false)
                         }
@@ -718,7 +738,7 @@ fn failing_last(h: Host, name: String, outcome: String) -> String waits {
         return string.from(outcome)
     }
     let recovery: Option[Recovery] = clone(g.recovery)
-    let Some(Unmatched(attempt, version, identity, n_place)) = take recovery else {
+    let Some(Unmatched(attempt, version, identity, n_place, _)) = take recovery else {
         return string.from(outcome)
     }
     let Ok(
@@ -739,15 +759,19 @@ fn failing_last(h: Host, name: String, outcome: String) -> String waits {
         string.push(mut message, "does not decode")
     }
     string.push(mut message, "; candidates: ")
+    let (old_binding, new_binding) = match latest_cut(d) {
+        Some(cut) => (clone(cut.old_binding), Some(clone(cut.binding))),
+        None => (None, None),
+    }
     let old = roots_release(g, d.old_assembly)
     if old {
-        push_candidate(mut message, d.old_assembly, d.old_binding)
+        push_candidate(mut message, d.old_assembly, old_binding)
     }
     if d.old_assembly != d.assembly && roots_release(g, d.assembly) {
         if old {
             string.push(mut message, ", ")
         }
-        push_candidate(mut message, d.assembly, d.binding)
+        push_candidate(mut message, d.assembly, new_binding)
     }
     string.push(mut message, "; last start: ")
     string.push(mut message, outcome)
@@ -782,16 +806,19 @@ fn verified_recovery_open(
         || ready.version != run.selected.activation {
         return Ok(false)
     }
+    let Some(cut) = latest_cut(deploy) else {
+        return Ok(false)
+    }
     Ok(
         (
             run.selected.assembly == deploy.assembly
                 && run.selected.generation == launch_generation(deploy.assets)
-                && matches_binding(deploy.binding, read)
+                && matches_binding(Some(clone(cut.binding)), read)
         )
             || (
                 run.selected.assembly == deploy.old_assembly
                     && run.selected.generation == launch_generation(deploy.old_assets)
-                    && matches_binding(deploy.old_binding, read)
+                    && matches_binding(clone(cut.old_binding), read)
             ),
     )
 }
@@ -1247,7 +1274,7 @@ fn launch_idle(v: Vol) -> bool {
 fn recovered_cut(incarnation: u64, d: DeployRow, p: PreparedCut, cold: bool, kept: bool) -> Cut {
     Cut(
         transfer: DrainSockets,
-        mode: cut_mode_of(option.is_some(d.cold_due), cold),
+        mode: cut_mode_of(deploy_is_control(d.mode), cold),
         attempt: p.attempt,
         incarnation: incarnation,
         old: d.old,
@@ -1256,7 +1283,7 @@ fn recovered_cut(incarnation: u64, d: DeployRow, p: PreparedCut, cold: bool, kep
         old_state: OldLive,
         held: kept,
         recovered: true,
-        release: clone(d.release),
+        release: clone(p.release),
         progress: CutOpen,
         retry_count: 0u64,
         ack_old: false,
@@ -1679,7 +1706,7 @@ fn recover_children(
                 },
                 _ => false,
             }
-            if option.is_none(d.cold_due) || !active {
+            if !deploy_is_control(d.mode) || !active {
                 stop_or_ack(c, s.phase, mut out)
                 continue
             }
@@ -1746,8 +1773,8 @@ fn recover_children(
             Clean(_) => false
         }
         let pending = clone(rows.deploy)
-        let candidate = match pending {
-            Some(DeployRow(outcome: Pending(p), ..)) if p.candidate == gen => Some(p),
+        let candidate = match view pending {
+            Some(DeployRow(outcome: Pending(p), ..)) if p.candidate == gen => Some(clone(p)),
             _ => None,
         }
         if authoritative {
@@ -1756,7 +1783,7 @@ fn recover_children(
             if let Some(d) = view pending {
                 if let Pending(p) = view d.outcome {
                     if d.old == gen
-                        && option.is_none(d.cold_due)
+                        && !deploy_is_control(d.mode)
                         && option.is_none(cut_of(h, name)) {
                         let kept = list.any(
                             held,
@@ -1764,7 +1791,7 @@ fn recover_children(
                                 launcher.same_child(k.old, c) && same_attempt(k.attempt, p.attempt)
                             },
                         )
-                        if kept && option.is_some(group.config) && option.is_some(group.memory) {
+                        if kept && group_is_place(group) && option.is_some(group.memory) {
                             let cold = match launch_seat(h, name, group.incarnation) {
                                 Ok(backing) => bounded_seated_child(group, backing),
                                 Error(_) => true,
@@ -1825,7 +1852,7 @@ fn recover_children(
                 name,
                 c.group.incarnation,
                 d.old,
-                option.is_some(d.cold_due),
+                deploy_is_control(d.mode),
             )
             let mut kept = false
             for k in held {
@@ -1969,9 +1996,13 @@ fn resume_cuts(
         }
         let awaiting_old = run_gen(h, name) == Some(d.old)
             || vol_read(h, name).control == Some(d.old)
+        let (prior_old_binding, prior_rows) = match latest_cut(d) {
+            Some(cut) => (clone(cut.old_binding), clone(cut.row_history)),
+            None => (None, None),
+        }
         let p = Prep(
             handover: false,
-            control: option.is_some(d.cold_due),
+            control: deploy_is_control(d.mode),
             attempt: outcome_attempt(d.outcome),
             retry_of: prior_attempt(d),
             incarnation: g.incarnation,
@@ -1993,16 +2024,16 @@ fn resume_cuts(
             preview: clone(d.preview),
             scanned: false,
             required_entries: list.new(),
-            old_binding: clone(d.old_binding),
+            old_binding: take prior_old_binding,
             called: clone(d.called),
             held: runner.fate.none(),
-            rows: clone(d.row_history),
+            rows: take prior_rows,
         )
         if awaiting_old {
             list.push(
                 mut out,
                 Command(
-                    deploy_owner(name, g.incarnation, d.old, option.is_some(d.cold_due)),
+                    deploy_owner(name, g.incarnation, d.old, deploy_is_control(d.mode)),
                     abort_command(outcome_attempt(d.outcome), prior_attempt(d)),
                 ),
             )
@@ -2023,7 +2054,7 @@ fn resume_cuts(
                 continue
             },
         }
-        let owner = deploy_owner(name, g.incarnation, d.old, option.is_some(d.cold_due))
+        let owner = deploy_owner(name, g.incarnation, d.old, deploy_is_control(d.mode))
         let kept = list.any(
             held,
             fn(k: launcher.CutoverKey) -> bool {
@@ -2086,11 +2117,11 @@ fn resumed_cutover(
         name,
         g.incarnation,
         d.old,
-        option.is_some(d.cold_due),
+        deploy_is_control(d.mode),
         p.attempt,
         bytebuf.view_inline(p.digest32, 0, 32),
         d.cutover_pause_ms,
-        option.is_some(d.retry_of) || option.is_some(d.row_history),
+        option.is_some(d.retry_of) || option.is_some(p.row_history),
         clone(seat.horizon),
         clone(d.recipe),
         launch_generation(d.assets),
@@ -2116,7 +2147,7 @@ fn resume_cut(
             ?=> |e| CutBlock(read: RETENTION_READ, why: e)
         // A held cutover may already have installed, so only its answer may end it.
         if !kept {
-            match entries_registered(h, name, d.binding) {
+            match entries_registered(h, name, Some(clone(p.binding))) {
                 Ok(()) => (),
                 Error(Denied(why)) => {
                     fail_deploy(mut h, name, p.attempt, why)
@@ -2124,7 +2155,7 @@ fn resume_cut(
                     list.push(
                         mut out,
                         Command(
-                            deploy_owner(name, g.incarnation, d.old, option.is_some(d.cold_due)),
+                            deploy_owner(name, g.incarnation, d.old, deploy_is_control(d.mode)),
                             abort_command(p.attempt, None),
                         ),
                     )
@@ -2141,7 +2172,7 @@ fn resume_cut(
         let cut = recovered_cut(g.incarnation, d, p, cold, kept)
         set_cut(mut h, name, Some(cut))
         let cutover = resumed_cutover(name, g, d, p, seat)
-        if option.is_some(d.cold_due) || cold {
+        if deploy_is_control(d.mode) || cold {
             list.push(mut out, take cutover)
         } else {
             let launch = serving_launch(
@@ -2170,8 +2201,9 @@ fn resume_cut(
                     let found_d = st(store.fetch(tx, call_env.1.deploys, call_env.0))?
                         ?=> |_| Missing("deploy")
                     let mut row = found_d
-                    let Pending(saved) = view row.outcome else {
-                        return Error(Missing("pending deploy"))
+                    let saved = match view row.outcome {
+                        Pending(saved) => clone(saved),
+                        _ => return Error(Missing("pending deploy")),
                     }
                     if !same_attempt(saved.attempt, call_env.2) {
                         return Error(Missing("cutover attempt"))
@@ -2221,7 +2253,7 @@ fn retry_cut_resume(
     let seat = launch_seat(h, name, g.incarnation) ?=> |e| CutBlock(read: RETENTION_READ, why: e)
     // A held cutover may already have installed, so only its answer may end it.
     if !cut.held {
-        match entries_registered(h, name, d.binding) {
+        match entries_registered(h, name, Some(clone(p.binding))) {
             Ok(()) => (),
             Error(Denied(why)) => {
                 abort_cut(mut h, name, g, take cut, why, now, mut out)

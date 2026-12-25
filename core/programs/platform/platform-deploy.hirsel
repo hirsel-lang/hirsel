@@ -580,11 +580,12 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
                     let Some(found_d) = st(store.fetch(tx, call_env.1.deploys, call_env.0))? else {
                         return Ok(())
                     }
-                    let Pending(p) = view found_d.outcome else {
-                        return Ok(())
+                    let next = match view found_d.outcome {
+                        Pending(p) => clone(p),
+                        _ => return Ok(()),
                     }
                     let mut row = found_d
-                    row.outcome = Undecided(ProbeNew, p)
+                    row.outcome = Undecided(ProbeNew, next)
                     put_deploy(mut tx, call_env.1, call_env.0, row, StoreClass)
                 },
             )
@@ -819,28 +820,22 @@ fn commit_cut(
                 let grp = st(store.fetch(tx, call_env.2.groups, call_env.0))? ?=> |_| Unknown
                 let mut d = st(store.fetch(tx, call_env.2.deploys, call_env.0))?
                     ?=> |_| Missing("deploy")
-                let Pending(p) = view d.outcome else {
-                    return Error(Missing("pending deploy"))
+                let saved = match view d.outcome {
+                    Pending(p) => clone(p),
+                    _ => return Error(Missing("pending deploy")),
                 }
-                if !same_attempt(p.attempt, call_env.3) || p.candidate != call_env.1 {
+                if !same_attempt(saved.attempt, call_env.3) || saved.candidate != call_env.1 {
                     return Error(Missing("cutover candidate"))
                 }
-                d.outcome = Installed(p)
+                d.outcome = Installed(saved)
                 w.wake = Dirty(call_env.1)
                 st(store.put(mut tx, call_env.2.wake, call_env.0, w))?
-                st(store.put(mut tx, call_env.2.dirty, call_env.0, call_env.1))?
                 let installed = install_new(mut tx, call_env.2, call_env.0, take grp, take d)?
-                let template_held = match view installed.place_template {
-                    Some(recipe) => match view installed.config {
-                        Some(
-                            class,
-                        ) => class_holds(
-                            st(store.fetch(tx, call_env.2.place_configs, class))?,
-                            recipe,
-                        ),
-                        None => false,
-                    },
-                    None => true,
+                let template_held = match view installed.place {
+                    Some(
+                        PlaceGroup(config: class, code: PublishedPlace(recipe), ..),
+                    ) => class_holds(st(store.fetch(tx, call_env.2.place_configs, class))?, recipe),
+                    _ => true,
                 }
                 Ok((take installed, template_held))
             },
@@ -967,13 +962,14 @@ fn fail_deploy(
             fn(mut tx, call_env) -> Result[(), Refused] {
                 let mut d = st(store.fetch(tx, call_env.2.deploys, call_env.0))?
                     ?=> |_| Missing("deploy")
-                let Pending(p) = view d.outcome else {
-                    return Error(Missing("pending deploy"))
+                let saved = match view d.outcome {
+                    Pending(p) => clone(p),
+                    _ => return Error(Missing("pending deploy")),
                 }
-                if !same_attempt(p.attempt, call_env.3) {
+                if !same_attempt(saved.attempt, call_env.3) {
                     return Error(Missing("cutover attempt"))
                 }
-                d.outcome = Failed(string.from(call_env.1), WithCut(p))
+                d.outcome = Failed(string.from(call_env.1), WithCut(saved))
                 put_deploy(mut tx, call_env.2, call_env.0, d, abort_class(call_env.1))
             },
         )
@@ -1032,14 +1028,15 @@ fn drift(
             fn(mut tx, call_env) -> Result[Option[DeployRow], Refused] {
                 let mut d = st(store.fetch(tx, call_env.1.deploys, call_env.0))?
                     ?=> |_| Missing("deploy")
-                let Pending(p) = view d.outcome else {
-                    return Error(Missing("pending deploy"))
+                let saved = match view d.outcome {
+                    Pending(p) => clone(p),
+                    _ => return Error(Missing("pending deploy")),
                 }
                 if !pending_matches(d, call_env.2) {
                     return Error(Missing("deploy"))
                 }
-                if let Some(take why) = drift_failure(d, cut_old_ended(call_env.2)) {
-                    d.outcome = Failed(take why, WithCut(p))
+                if let Some(take why) = drift_failure(d, saved, cut_old_ended(call_env.2)) {
+                    d.outcome = Failed(take why, WithCut(saved))
                     let mut class = abort_class("drift")
                     if let Some(request) = view d.request {
                         if let Some(
@@ -1051,7 +1048,7 @@ fn drift(
                     put_deploy(mut tx, call_env.1, call_env.0, d, class)?
                     return Ok(None)
                 }
-                d.retry_of = Some(WithCut(p))
+                d.retry_of = Some(WithCut(saved))
                 d.outcome = Preparing(fresh_attempt(mut tx, call_env.1)?)
                 put_deploy(mut tx, call_env.1, call_env.0, clone(d), StoreClass)?
                 Ok(Some(d))
@@ -1085,11 +1082,20 @@ fn drift(
     if !is_control {
         list.push(mut out, Command(child_of(name, g.incarnation, cut.old), hold_command(attempt)))
     }
+    let prior_cut = latest_cut(retry)
+    let prior_rows = match view prior_cut {
+        Some(cut) => clone(cut.row_history),
+        None => None,
+    }
+    let (prior_describe, prior_release, prior_old_binding) = match take prior_cut {
+        Some(cut) => (clone(cut.describe), clone(cut.release), clone(cut.old_binding)),
+        None => (list.new(), list.new(), None),
+    }
     list.push(
         mut out,
         Command(
             deploy_owner(name, g.incarnation, cut.old, is_control),
-            HostExport(attempt_bytes(attempt), option.is_none(retry.row_history)),
+            HostExport(attempt_bytes(attempt), option.is_none(prior_rows)),
         ),
     )
     let retry_held = match view retry.request {
@@ -1123,18 +1129,18 @@ fn drift(
         root_limit: 0u64,
         reviewed_sizing: None,
         stage: Exporting,
-        describe: clone(retry.describe),
-        release: clone(retry.release),
+        describe: take prior_describe,
+        release: take prior_release,
         helper: None,
         discarded: discarded,
         old_exported: list.new(),
         preview: clone(retry.preview),
         scanned: false,
         required_entries: list.new(),
-        old_binding: clone(retry.old_binding),
+        old_binding: take prior_old_binding,
         called: clone(retry.called),
         held: retry_held,
-        rows: clone(retry.row_history),
+        rows: take prior_rows,
     )
     let mut v = vol_read(h, name)
     v.cut = None
@@ -1160,13 +1166,14 @@ fn undecided(
             fn(mut tx, call_env) -> Result[(), Refused] {
                 let mut d = st(store.fetch(tx, call_env.1.deploys, call_env.0))?
                     ?=> |_| Missing("deploy")
-                let Pending(p) = view d.outcome else {
-                    return Error(Missing("pending deploy"))
+                let saved = match view d.outcome {
+                    Pending(p) => clone(p),
+                    _ => return Error(Missing("pending deploy")),
                 }
-                if !same_attempt(p.attempt, call_env.2) {
+                if !same_attempt(saved.attempt, call_env.2) {
                     return Error(Missing("cutover attempt"))
                 }
-                d.outcome = Undecided(ProbeNew, p)
+                d.outcome = Undecided(ProbeNew, saved)
                 put_deploy(mut tx, call_env.1, call_env.0, d, StoreClass)
             },
         )
@@ -1306,7 +1313,7 @@ fn admission_refusal(
     if let Some(_) = g.retiring {
         return Some((UnknownGroupClass, "the group is retiring"))
     }
-    if option.is_some(g.place_template) {
+    if option.is_some(group_template(g)) {
         return Some((DeniedClass, "the Hub chooses the open class child's template"))
     }
     if !sorted_unique(foreign) || !sorted_unique(exec) {

@@ -13,11 +13,13 @@ pub type PlaceRequestRow: codec + send {
     state: WantState
 }
 
-pub type FleetDue: codec + send =
-    DueWant(String)
-    | DueRegister(String)
-    | WantStream(u64)
-    | DueRetire(operator.PlaceIdentity)
+fn next_due_seq(mut tx: store.Tx, t: Tables) -> Result[u64, Refused] {
+    let mut meta = meta_of(tx, t)?
+    let seq = meta.next_due
+    meta.next_due = int.checked_add(seq, 1u64) ?=> |_| Busy(0u64)
+    st(store.put(mut tx, t.meta, 0u64, meta))?
+    Ok(seq)
+}
 
 fn place_attempt(
     pinned_key: Bytes,
@@ -60,28 +62,8 @@ fn spend_request(
     take next
 }
 
-fn due_push(mut tx: store.Tx, t: Tables, take entry: FleetDue) -> Result[u64, Refused] {
-    let seq = match st(store.cell_fetch(tx, t.fleet_due_next))? {
-        Some(n) => n,
-        None => 1u64,
-    }
-    st(store.cell_set(mut tx, t.fleet_due_next, seq + 1u64))?
-    st(store.put(mut tx, t.fleet_due, seq, entry))?
-    Ok(seq)
-}
-
-fn due_drop(mut tx: store.Tx, t: Tables, row: PlaceRequestRow) -> Result[(), Refused] {
-    if let WantAsking(seq) = row.state {
-        let _ = st(store.delete(mut tx, t.fleet_due, seq))?
-    }
-    Ok(())
-}
-
 fn drop_place_request(mut tx: store.Tx, t: Tables, group: String) -> Result[(), Refused] {
-    if let Some(row) = st(store.fetch(tx, t.place_requests, group))? {
-        due_drop(mut tx, t, row)?
-        let _ = st(store.delete(mut tx, t.place_requests, group))?
-    }
+    let _ = st(store.delete(mut tx, t.place_requests, group))?
     Ok(())
 }
 
@@ -120,10 +102,7 @@ fn want_place_in_tx(
     let incarnation = place_signed(tx, t, g.generation, birth)?.namespace_generation
     let mut row = match st(store.fetch(tx, t.place_requests, name))? {
         Some(prior) if prior.group_incarnation == incarnation => prior,
-        found => {
-            if let Some(stale) = found {
-                due_drop(mut tx, t, stale)?
-            }
+        _ => {
             match place_attempt(fkey, node, name, incarnation, 0u32) {
                 Some(
                     (attempt, take request, place),
@@ -154,7 +133,7 @@ fn want_place_in_tx(
         },
         _ => (),
     }
-    let seq = due_push(mut tx, t, DueWant(string.from(name)))?
+    let seq = next_due_seq(mut tx, t)?
     row.state = WantAsking(seq)
     st(store.put(mut tx, t.place_requests, name, row))
 }
@@ -208,21 +187,15 @@ fn place_need(h: Host, after: u64) -> Result[operator.Answer, Refused] waits {
     }
     let snap = store.snapshot(h.db)
     let reader = st(store.reader(h.db))?
-    let mut due = st(store.scan(reader, snap, h.t.fleet_due, Excluded(after), Unbounded))?
-    while let Some((seq, entry)) = st(store.next(reader, mut due))? {
-        let DueWant(name) = entry else {
-            continue
-        }
-        let Some(row) = st(store.get(reader, snap, h.t.place_requests, name))? else {
-            continue
-        }
-        if row.state != WantAsking(seq) {
+    let mut due = st(store.find(reader, snap, h.t.place_requests_due, Excluded(after), Unbounded))?
+    while let Some((name, row)) = st(store.next(reader, mut due))? {
+        let WantAsking(seq) = row.state else {
             continue
         }
         let Some(g) = st(store.get(reader, snap, h.t.groups, name))? else {
             continue
         }
-        let Some(config) = view g.config else {
+        let Some(config) = group_config(g) else {
             continue
         }
         let Some(birth) = named_birth(name) else {
@@ -289,16 +262,11 @@ fn place_refusal_recorded(
         let snap = store.snapshot(h.db)
         let reader = st(store.reader(h.db))?
         let first: store.Bound[u64] = Unbounded
-        let mut due = st(store.scan(reader, snap, h.t.fleet_due, first, Unbounded))?
-        while let Some((seq, entry)) = st(store.next(reader, mut due))? {
-            let DueWant(name) = entry else {
-                continue
-            }
-            if let Some(row) = st(store.get(reader, snap, h.t.place_requests, name))? {
-                if row.state == WantAsking(seq) && row.request == refusal.request {
-                    named = Some(string.from(name))
-                    break
-                }
+        let mut due = st(store.find(reader, snap, h.t.place_requests_due, first, Unbounded))?
+        while let Some((name, row)) = st(store.next(reader, mut due))? {
+            if row.request == refusal.request {
+                named = Some(string.from(name))
+                break
             }
         }
     }
@@ -327,7 +295,6 @@ fn place_refusal_recorded(
                 if row.request != env.2.request {
                     return Ok(false)
                 }
-                due_drop(mut tx, env.1, row)?
                 let next = match env.2.why {
                     Taken => spend_request(env.3, env.4, env.0, take row, WantRefused(Taken)),
                     why => {
@@ -389,7 +356,6 @@ fn refuse_own_order(mut h: Host, a: Assignment, err: Refused, now: Now) waits {
                 if floored == None || floored < Some(floor) {
                     st(store.put(mut tx, env.1.genesis_floors, env.2, floor))?
                 }
-                due_drop(mut tx, env.1, row)?
                 let next = spend_request(env.4, env.5, env.0, take row, WantDeclined)
                 st(store.put(mut tx, env.1.place_requests, env.0, next))?
                 Ok(true)
@@ -411,11 +377,17 @@ fn registration_due(h: Host, after: u64) -> Result[operator.Answer, Refused] wai
     }
     let snap = store.snapshot(h.db)
     let reader = st(store.reader(h.db))?
-    let mut due = st(store.scan(reader, snap, h.t.fleet_due, Excluded(after), Unbounded))?
-    while let Some((seq, entry)) = st(store.next(reader, mut due))? {
-        if let DueRegister(name) = entry {
-            let row = registration_of_group(h, reader, snap, name)?
-            return Ok(RegistrationDueAnswer(Some((seq, take row))))
+    let mut due = st(store.find(
+        reader,
+        snap,
+        h.t.assignment_register_due,
+        Excluded(after),
+        Unbounded,
+    ))?
+    while let Some((name, row)) = st(store.next(reader, mut due))? {
+        if let Some(seq) = row.register_due {
+            let reg = registration_of_group(h, reader, snap, name)?
+            return Ok(RegistrationDueAnswer(Some((seq, take reg))))
         }
     }
     Ok(RegistrationDueAnswer(None))
@@ -429,8 +401,19 @@ fn registration_done(mut h: Host, seq: u64) -> Result[operator.Answer, Refused] 
             None,
             (store.copy_env(t), seq),
             fn(mut tx, env) -> Result[Option[String], Refused] {
-                if let Some(DueRegister(name)) = st(store.fetch(tx, env.0.fleet_due, env.1))? {
-                    let _ = st(store.delete(mut tx, env.0.fleet_due, env.1))?
+                let found = {
+                    let mut rows = store.lookup(
+                        tx,
+                        env.0.assignment_register_due,
+                        Included(env.1),
+                        Included(env.1),
+                    )
+                        ?=> |e| Store(take e)
+                    st(store.next_indexed(mut rows))?
+                }
+                if let Some((name, mut row)) = take found {
+                    row.register_due = None
+                    st(store.put(mut tx, env.0.assignments, name, row))?
                     return Ok(Some(take name))
                 }
                 Ok(None)

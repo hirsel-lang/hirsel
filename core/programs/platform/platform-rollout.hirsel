@@ -5,7 +5,7 @@ fn class_targets(h: Host, name: String, rollout: Option[ClassSelection]) -> bool
     let Ok(Some(g)) = group_row(h, name) else {
         return false
     }
-    let Some(class) = view g.config else {
+    let Some(class) = group_config(g) else {
         return false
     }
     match places_config_row(h, class) {
@@ -38,14 +38,14 @@ fn class_first_start(
     take prior: GroupRow,
 ) -> Result[GroupRow, Refused] {
     let mut g = take prior
-    if option.is_some(g.place_template) {
+    let Some(mut place) = replace(mut g.place, None) else {
         return Ok(take g)
     }
-    let class_id: Option[PlacesId] = clone(g.config)
-    let Some(class) = take class_id else {
+    if let PublishedPlace(_) = place.code {
+        g.place = Some(place)
         return Ok(take g)
     }
-    let c = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Retiring
+    let c = st(store.fetch(tx, t.place_configs, place.config))? ?=> |_| Retiring
     if option.is_some(c.pending) {
         return Error(Busy(0u64))
     }
@@ -53,11 +53,15 @@ fn class_first_start(
         return Error(Missing("approved Place image"))
     }
     g.assembly = clone(built.assembly)
-    g.place_root_limit = built.selection.root_limit
-    g.place_binding = clone(built.selection.binding)
-    g.place_n = built.n_place
-    g.place_has_seed = built.selection.has_seed
-    g.place_called = clone(built.selection.called)
+    place.root_limit = built.selection.root_limit
+    place
+        .code = PinnedPlace(
+        binding: clone(built.selection.binding),
+        n: built.n_place,
+        has_seed: built.selection.has_seed,
+        called: clone(built.selection.called),
+    )
+    g.place = Some(place)
     g.memory = c.line.memory
     g.net_allowances = clone(c.line.net_allowances)
     g.core_allowances = clone(c.line.ceiling.cores)
@@ -169,7 +173,7 @@ fn roll_class_child_in(
     let Ok(Some(g)) = store.get(reader, snap, h.t.groups, name) else {
         return
     }
-    let Some(class) = view g.config else {
+    let Some(class) = group_config(g) else {
         return
     }
     if option.is_some(g.retiring) {
@@ -244,7 +248,7 @@ fn template_failure(
     name: String,
     g: GroupRow,
 ) -> Result[Option[String], Refused] waits {
-    let Some(class) = view g.config else {
+    let Some(class) = group_config(g) else {
         return Ok(None)
     }
     let reader = st(store.reader(h.db))?
@@ -267,7 +271,7 @@ fn class_rollouts(
     let reader = st(store.reader(h.db))?
     let mut out: List[operator.ClassRollout] = list.new()
     let generation = match st(store.get(reader, snap, h.t.groups, hub))? {
-        Some(g) if option.is_none(g.config) => g.generation,
+        Some(g) if !group_is_place(g) => g.generation,
         _ => 0u64,
     }
     if generation == 0u64 {
@@ -358,14 +362,13 @@ fn fleet_class_start(
     take g: GroupRow,
     first: bool,
 ) -> Result[GroupRow, Refused] {
-    if option.is_some(g.place_template) {
+    if option.is_some(group_template(g)) {
         return Ok(take g)
     }
     if first {
         return class_first_start(mut tx, t, name, take g)
     }
-    let class_id: Option[PlacesId] = clone(g.config)
-    if let Some(class) = take class_id {
+    if let Some(class) = group_config(g) {
         let c = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Retiring
         if !c.open {
             return Ok(take g)
@@ -405,10 +408,10 @@ fn start_cold_class_install(
     mut out: List[launcher.Request],
 ) -> Result[bool, Refused] waits {
     let g = group_row(h, name)? ?=> |_| Unknown
-    if option.is_some(g.place_template) {
+    if option.is_some(group_template(g)) {
         return Ok(false)
     }
-    let Some(class) = view g.config else {
+    let Some(class) = group_config(g) else {
         return Ok(false)
     }
     if option.is_some(g.retiring) {
@@ -490,7 +493,11 @@ fn start_cold_class_install(
                     (marked, next)
                 }
                 let id = selected.store_id ?=> |_| Missing("class install StoreId")
-                if selected.activation == 0u64 || list.len(selected.place_binding) != 32u64 {
+                let predecessor = match view selected.place {
+                    Some(PlaceGroup(code: PinnedPlace(binding, ..), ..)) => clone(binding),
+                    _ => list.new(),
+                }
+                if selected.activation == 0u64 || list.len(predecessor) != 32u64 {
                     return Error(Denied(
                         "the previous Place template has no verified Store predecessor",
                     ))
@@ -500,7 +507,7 @@ fn start_cold_class_install(
                     due: due,
                     store_id: id,
                     activation: selected.activation,
-                    predecessor: clone(selected.place_binding),
+                    predecessor: take predecessor,
                     claim: start_claim(selected),
                 )
                 let d = DeployRow(
@@ -511,21 +518,15 @@ fn start_cold_class_install(
                     recipe: None,
                     image: clone(env.2.digest),
                     old_assembly: clone(selected.assembly),
-                    // Class rollouts carry no asset manifest, so a staged root opens in workdir if present.
                     assets: None,
                     old_assets: clone(selected.assets),
-                    old_binding: None,
                     old_claim: claim_for_generation(selected, gen),
-                    cold_due: None,
-                    binding: None,
+                    mode: Warm,
                     called: list.new(),
                     new_retained: retains(selected, env.2.assembly),
-                    release: list.new(),
                     old: gen,
                     outcome: ColdInstalling(fresh_attempt(mut tx, env.0)?, take cold),
                     cutover_pause_ms: 0u64,
-                    row_history: None,
-                    describe: list.new(),
                     retry_of: None,
                     fetch_ns: None,
                     assemble_ns: None,
@@ -585,10 +586,14 @@ fn send_class_install(
 }
 
 fn matches_cold_predecessor(g: GroupRow, row: DeployRow, cold: ColdInstall) -> bool {
+    let binding = match view g.place {
+        Some(PlaceGroup(code: PinnedPlace(binding, ..), ..)) => binding,
+        _ => return false,
+    }
     g.assembly == row.old_assembly
         && g.store_id == Some(cold.store_id)
         && g.activation == cold.activation
-        && g.place_binding == cold.predecessor
+        && binding == cold.predecessor
         && start_claim(g) == cold.claim
 }
 
@@ -738,13 +743,17 @@ fn repair_target(
     let Some((hi, lo)) = group.store_id else {
         return Error(Missing("child Store"))
     }
+    let Some(
+        PlaceGroup(root_limit, code: PinnedPlace(binding: prior_binding, n: prior_n, ..), ..),
+    ) = view group.place else {
+        return Error(Denied("no current pinned rollout"))
+    }
     if option.is_some(line.pending)
         || !line.open
-        || option.is_some(group.place_template)
         || option.is_some(group.retiring)
         || option.is_some(hub.retiring)
         || option.is_some(group.recovery)
-        || list.len(group.place_binding) != 32
+        || list.len(prior_binding) != 32
         || group.activation == 0
         || (group.assembly == built.assembly && group.core_allowances == line.line.ceiling.cores) {
         return Error(Denied("no current pinned rollout"))
@@ -761,7 +770,7 @@ fn repair_target(
         store: operator.CatalogStore(hi, lo),
         activation: group.activation,
         predecessor: clone(group.assembly),
-        prior_binding: clone(group.place_binding),
+        prior_binding: clone(prior_binding),
         assembly: clone(built.assembly),
         image: clone(built.digest),
         recipe: clone(recipe),
@@ -769,8 +778,8 @@ fn repair_target(
             clone(built.selection),
             built.n_place,
             clone(built.target),
-            group.place_n,
-            group.place_root_limit,
+            prior_n,
+            root_limit,
             installed_policy(child, group),
             clone(line.line.ceiling),
             clone(line.line.memory),
@@ -782,7 +791,7 @@ fn repair_target(
 
 fn current_repair_target(h: Host, child: String) -> Result[operator.RolloutTarget, Refused] waits {
     let group = group_row(h, child)? ?=> |_| Unknown
-    let Some(id) = view group.config else {
+    let Some(id) = group_config(group) else {
         return Error(Unknown)
     }
     let hub = group_row(h, id.root)? ?=> |_| Unknown
@@ -810,7 +819,7 @@ fn note_repair(
         return Ok(())
     }
     let group = st(store.fetch(tx, t.groups, child))? ?=> |_| Unknown
-    let Some(id) = view group.config else {
+    let Some(id) = group_config(group) else {
         return Ok(())
     }
     let hub = st(store.fetch(tx, t.groups, id.root))? ?=> |_| Unknown
@@ -887,7 +896,7 @@ fn start_repair(
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
     let g = group_row(h, name)? ?=> |_| Unknown
-    let Some(id) = view g.config else {
+    let Some(id) = group_config(g) else {
         return Error(Unknown)
     }
     let class = places_config_row(h, id)? ?=> |_| Unknown

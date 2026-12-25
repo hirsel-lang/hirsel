@@ -39,12 +39,12 @@ pub type PlaceNamespace: codec + send {
     revision: u64
 }
 
-pub type PlaceState: codec + key + send = PlaceLive | PlaceRetired
+pub type PlaceState: codec + key + send = PlaceLive | PlaceRetiring(u64) | PlaceRetired
 
 /// `creator` is the birth that asked for this one, and `None` the namespace root.
 /// A retired record stays, so its key, charges and lineage keep one meaning.
-/// `owed` is the due retirement the Fleet controller has not recorded yet. Until
-/// it has, the birth keeps its key.
+/// `PlaceRetiring(seq)` is the due retirement the Fleet controller has not
+/// recorded yet. Until it has, the birth keeps its key.
 pub type PlaceRecord: codec + send {
     param: String,
     key: Bytes,
@@ -52,8 +52,7 @@ pub type PlaceRecord: codec + send {
     creator: Option[Inline[u8, 41]],
     operation: Inline[u8, 16],
     retained: u64,
-    state: PlaceState,
-    owed: Option[u64]
+    state: PlaceState
 }
 
 type PlacesReceipt: codec + send {
@@ -71,6 +70,7 @@ type PlaceSpend: codec + send {
 pub type PlaceTables {
     namespaces: store.Table[u64, PlaceNamespace],
     records: store.Table[operator.PlaceIdentity, PlaceRecord],
+    retiring: store.Index[u64, operator.PlaceIdentity, PlaceRecord, ()],
     keys: store.Table[(u64, String, Bytes), Inline[u8, 41]],
     receipts: store.Table[(u64, Inline[u8, 16]), PlacesReceipt],
     spend: store.Table[(operator.PlaceIdentity, String), PlaceSpend]
@@ -88,15 +88,34 @@ pub type PlaceStop: send =
 
 type PlaceFound: send = FoundLive(Inline[u8, 41]) | FoundNone
 
+fn place_retiring_seq(
+    _at: operator.PlaceIdentity,
+    row: PlaceRecord,
+) -> Result[List[u64], Capacity] {
+    match row.state {
+        PlaceRetiring(seq) => Ok([seq]),
+        _ => Ok(list.new()),
+    }
+}
+
 fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
+    store.evolve(mut d, "platform.place_records", store.read_list(0, []), (), restore_place_record)?
     let namespaces: store.TableDecl[
         u64,
         PlaceNamespace,
     ] = store.declare_table(mut d, "platform.place_namespaces")?
-    let records: store.TableDecl[
+    let mut records: store.TableDecl[
         operator.PlaceIdentity,
         PlaceRecord,
     ] = store.declare_table(mut d, "platform.place_records")?
+    let retiring = store.index(
+        mut d,
+        mut records,
+        "retiring",
+        Many,
+        place_retiring_seq,
+        std.codec.key_u64(),
+    )?
     let keys: store.TableDecl[
         (u64, String, Bytes),
         Inline[u8, 41],
@@ -112,6 +131,7 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
     Ok(PlaceTables(
         namespaces: store.finish(mut d, take namespaces)?,
         records: store.finish(mut d, take records)?,
+        retiring: take retiring,
         keys: store.finish(mut d, take keys)?,
         receipts: store.finish(mut d, take receipts)?,
         spend: store.finish(mut d, take spend)?,
@@ -536,7 +556,6 @@ fn assign_place(
             operation,
             retained,
             state: PlaceLive,
-            owed: None,
         ),
     ))?
     pst(store.put(mut tx, t.places.keys, (id.generation, string.from(id.param), clone(key)), birth))
@@ -573,15 +592,15 @@ fn release_place(
     row.held -= 1u64
     let mut space = pst(store.fetch(tx, t.places.namespaces, id.generation))? ?=> |_| PlaceDenied
     if option.is_some(space.fleet) {
-        record.owed = Some(rst(due_push(mut tx, t, DueRetire(at)))?)
+        record.state = PlaceRetiring(rst(next_due_seq(mut tx, t))?)
     } else {
         let _ = pst(store.delete(
             mut tx,
             t.places.keys,
             (id.generation, string.from(id.param), clone(record.key)),
         ))?
+        record.state = PlaceRetired
     }
-    record.state = PlaceRetired
     pst(store.put(mut tx, t.places.records, at, record))?
     pst(drop_place_calls(mut tx, t, birth))?
     space.revision += 1u64
@@ -774,7 +793,7 @@ fn places_caller(h: Host, child: launcher.Child) -> Result[PlacesCaller, u8] wai
     if row.generation == 0u64 {
         return Error(4u8)
     }
-    let Some(seat) = view row.config else {
+    let Some(place) = view row.place else {
         let reader = store.reader(h.db) ?=> |_| 5u8
         let found = store.get(reader, store.snapshot(h.db), h.t.places.namespaces, row.generation)
             ?=> |_| 5u8
@@ -792,17 +811,18 @@ fn places_caller(h: Host, child: launcher.Child) -> Result[PlacesCaller, u8] wai
             },
         ))
     }
+    let seat = view place.config
     let birth = named_birth(name) ?=> |_| 4u8
     let line = places_config_row(h, seat) ?=> |_| 5u8
     let Some(config) = view line else {
         return Error(3u8)
     }
-    let bindings = match (view config.line.code, view row.place_template) {
-        (Pinned(_), None) => match view row.place_called {
+    let bindings = match (view config.line.code, view place.code) {
+        (Pinned(_), PinnedPlace(called, ..)) => match view called {
             Some(slots) => clone(slots),
             None => list.new(),
         },
-        (Published(roots, _), Some(recipe)) => {
+        (Published(roots, _), PublishedPlace(recipe)) => {
             let Some(i) = held_template(config, recipe) else {
                 return Error(4u8)
             }

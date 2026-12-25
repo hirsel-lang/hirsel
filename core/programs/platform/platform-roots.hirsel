@@ -66,11 +66,16 @@ fn catalog_roots(h: Host, now_s: u64) -> Result[List[Bytes], String] waits {
                     if list.len(g.assembly) > 0u64 {
                         list.push(mut roots, clone(g.assembly))
                     }
-                    for kept in g.retained {
-                        list.push(mut roots, clone(kept))
+                    if let Some(kept) = view g.retained {
+                        if list.len(kept.assembly) > 0u64 && kept.assembly != g.assembly {
+                            list.push(mut roots, clone(kept.assembly))
+                        }
+                        push_generation(mut roots, kept.assets)
+                    }
+                    if let Some(candidate) = recovery_candidate(g.recovery) {
+                        list.push(mut roots, take candidate)
                     }
                     push_generation(mut roots, g.assets)
-                    push_generation(mut roots, g.retained_assets)
                     if let Some(mark) = view g.recovery {
                         let deploy = store.get(read_handle, snap, h.t.deploys, name)
                             ?=> |_| "deploys"
@@ -232,27 +237,34 @@ fn fenced(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
     }
 }
 
-fn retains(g: GroupRow, assembly: Bytes) -> bool {
-    for root in g.retained {
-        if root == assembly {
-            return true
-        }
+fn recovery_candidate(recovery: Option[Recovery]) -> Option[Bytes] {
+    match recovery {
+        Some(Unmatched(_, _, _, _, candidate)) => clone(candidate),
+        _ => None,
     }
-    false
+}
+
+fn retains(g: GroupRow, assembly: Bytes) -> bool {
+    match view g.retained {
+        Some(kept) => kept.assembly == assembly,
+        None => false,
+    }
 }
 
 fn roots_release(g: GroupRow, assembly: Bytes) -> bool {
-    g.assembly == assembly || retains(g, assembly)
+    g.assembly == assembly
+        || retains(g, assembly)
+        || recovery_candidate(g.recovery) == Some(clone(assembly))
 }
 
-// `g.retained` protects code from collection. A release can be selected only as the current
-// one or as the one `retained_activation` names, with its own root and no contradicting manifest.
 fn selectable_assets(g: GroupRow, activation: u64, root: Bytes) -> Option[operator.ReleaseAssets] {
     if activation == g.activation && root == g.assembly {
         return release_assets(g.assets, g.asset_manifest)
     }
-    if g.retained_activation == Some(activation) && roots_release(g, root) {
-        return release_assets(g.retained_assets, g.retained_asset_manifest)
+    if let Some(kept) = view g.retained {
+        if kept.activation == Some(activation) && (kept.assembly == root || g.assembly == root) {
+            return release_assets(kept.assets, kept.asset_manifest)
+        }
     }
     None
 }
@@ -289,16 +301,13 @@ fn manifest_proved(assets: Option[Bytes], manifest: Option[operator.AssetManifes
 
 fn retain_release(mut g: GroupRow, assembly: Bytes) {
     if !roots_release(g, assembly) {
-        list.push(mut g.retained, clone(assembly))
-    }
-}
-
-fn drop_retained(mut g: GroupRow, assembly: Bytes) {
-    for i in 0 .. list.len(g.retained) {
-        if g.retained[i] == assembly {
-            let _ = list.remove(mut g.retained, i)
-            return
-        }
+        g
+            .retained = Some(RetainedRelease(
+            assembly: clone(assembly),
+            activation: None,
+            assets: None,
+            asset_manifest: None,
+        ))
     }
 }
 
@@ -339,10 +348,13 @@ fn select_release(
     } else {
         clone(d.old_assets)
     }
-    g.open_binding = if new {
-        clone(d.binding)
-    } else {
-        clone(d.old_binding)
+    g.open_binding = match latest_cut(d) {
+        Some(cut) => if new {
+            Some(clone(cut.binding))
+        } else {
+            clone(cut.old_binding)
+        },
+        None => None,
     }
     g.activation = activation
     if new {
@@ -350,8 +362,8 @@ fn select_release(
             select_input(mut g, tx, t, request)?
         }
         if let Some(selection) = d.class_rollout {
-            if let Some(class) = view g.config {
-                let approved = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Retiring
+            if let Some(mut place) = replace(mut g.place, None) {
+                let approved = st(store.fetch(tx, t.place_configs, place.config))? ?=> |_| Retiring
                 let Some(built) = view approved.image else {
                     return Error(Unknown)
                 }
@@ -359,35 +371,41 @@ fn select_release(
                     || built.assembly != d.assembly {
                     return Error(Denied("the pinned target changed"))
                 }
-                g.place_n = built.n_place
                 g.core_allowances = clone(approved.line.ceiling.cores)
+                place.root_limit = selection.root_limit
+                place
+                    .code = PinnedPlace(
+                    binding: clone(selection.binding),
+                    n: built.n_place,
+                    has_seed: selection.has_seed,
+                    called: clone(selection.called),
+                )
+                g.place = Some(place)
             }
-            g.place_root_limit = selection.root_limit
-            g.place_binding = clone(selection.binding)
-            g.place_has_seed = selection.has_seed
-            g.place_called = clone(selection.called)
         }
     }
     let active: Bytes = clone(g.assembly)
-    drop_retained(mut g, active)
-    let prior_activation = replace(mut g.retained_activation, None)
-    let prior_assets = replace(mut g.retained_assets, None)
-    let prior_manifest = replace(mut g.retained_asset_manifest, None)
+    let prior_retained = replace(mut g.retained, None)
     if held_new && !new {
         forget_input(mut g)
-        if prior_assets == d.old_assets {
-            g.asset_manifest = clone(prior_manifest)
+        if let Some(prior) = view prior_retained {
+            if prior.assets == d.old_assets {
+                g.asset_manifest = clone(prior.asset_manifest)
+            }
         }
     }
-    let previous: Option[
-        (Bytes, Option[u64], Option[Bytes], Option[operator.AssetManifest]),
-    ] = if new && !held_new {
+    let previous: Option[RetainedRelease] = if new && !held_new {
         let prev_act = if installed_activation != 0u64 && installed_activation != activation {
             Some(installed_activation)
         } else {
             None
         }
-        Some((clone(d.old_assembly), prev_act, clone(d.old_assets), take installed_manifest))
+        Some(RetainedRelease(
+            assembly: clone(d.old_assembly),
+            activation: prev_act,
+            assets: clone(d.old_assets),
+            asset_manifest: take installed_manifest,
+        ))
     } else if !new && installed {
         let new_act = match d.outcome {
             Installed(p)
@@ -405,45 +423,49 @@ fn select_release(
             },
             _ => None,
         }
-        Some((
-            clone(d.assembly),
-            new_act,
-            clone(d.assets),
-            deploy_request_assets(tx, t, d.request)?,
+        Some(RetainedRelease(
+            assembly: clone(d.assembly),
+            activation: new_act,
+            assets: clone(d.assets),
+            asset_manifest: deploy_request_assets(tx, t, d.request)?,
         ))
     } else {
-        if !new && !d.new_retained {
-            drop_retained(mut g, d.assembly)
-        }
-        let mut root: Option[Bytes] = None
-        if let Some(at) = prior_activation {
-            if let Some(indexed) = st(store.fetch(tx, t.activations, (g.incarnation, at)))? {
-                if roots_release(g, indexed) {
-                    root = Some(indexed)
+        match take prior_retained {
+            Some(kept) => {
+                let keep_assembly = kept.assembly != active
+                    && (new || d.new_retained || kept.assembly != d.assembly)
+                let mut root: Option[Bytes] = None
+                if let Some(at) = kept.activation {
+                    if let Some(
+                        indexed,
+                    ) = st(store.fetch(tx, t.activations, (g.incarnation, at)))? {
+                        if indexed == active || (keep_assembly && indexed == kept.assembly) {
+                            root = Some(indexed)
+                        }
+                    }
                 }
-            }
-        }
-        let kept = list.len(g.retained)
-        if option.is_none(root) && kept > 0u64 {
-            root = Some(clone(g.retained[kept - 1u64]))
-        }
-        match take root {
-            Some(
-                take prior,
-            ) => Some((take prior, prior_activation, take prior_assets, take prior_manifest)),
+                if option.is_none(root) && keep_assembly {
+                    root = Some(clone(kept.assembly))
+                }
+                match take root {
+                    Some(
+                        take assembly,
+                    ) => Some(RetainedRelease(
+                        assembly: take assembly,
+                        activation: kept.activation,
+                        assets: clone(kept.assets),
+                        asset_manifest: clone(kept.asset_manifest),
+                    )),
+                    None => None,
+                }
+            },
             None => None,
         }
     }
-    g.retained = list.new()
-    if let Some((take root, prev_act, take assets, take manifest)) = take previous {
-        let distinct = root != active
-        if distinct {
-            list.push(mut g.retained, take root)
-        }
-        if distinct || option.is_some(prev_act) {
-            g.retained_activation = prev_act
-            g.retained_assets = take assets
-            g.retained_asset_manifest = take manifest
+    if let Some(kept) = take previous {
+        let distinct = kept.assembly != active
+        if distinct || option.is_some(kept.activation) {
+            g.retained = Some(kept)
         }
     }
     index_release(mut tx, t, g, activation, g.assembly)

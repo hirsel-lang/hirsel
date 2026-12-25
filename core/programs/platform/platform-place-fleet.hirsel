@@ -6,8 +6,7 @@
 // answer asks again under the same operation. A retirement is owed durably, and
 // its key stays taken until the controller has recorded it.
 
-/// Requests in memory are numbered above every durable due sequence.
-const FLEET_ASK_FIRST: u64 = 9223372036854775808
+type AskSeq: key + send = Durable(u64) | Volatile(u64)
 
 const FLEET_ASKS: u64 = 256
 
@@ -50,12 +49,12 @@ type OwedEnding: send {
 type FleetPlaces {
     next: u64,
     asks: Map[u64, FleetAsk],
-    sent: Map[u64, SentAsk],
+    sent: Map[AskSeq, SentAsk],
     endings: List[OwedEnding]
 }
 
 type NextAsk: send {
-    sequence: u64,
+    sequence: AskSeq,
     generation: u64,
     operation: Inline[u8, 16],
     action: operator.PlacesAction,
@@ -65,7 +64,25 @@ type NextAsk: send {
 type FleetOutcome: send = FleetReply(Bytes) | FleetPage(Bytes, List[PlaceLine])
 
 fn no_fleet_places() -> FleetPlaces {
-    FleetPlaces(next: FLEET_ASK_FIRST, asks: map.new(), sent: map.new(), endings: list.new())
+    FleetPlaces(next: 1u64, asks: map.new(), sent: map.new(), endings: list.new())
+}
+
+fn ask_cursor(seq: AskSeq) -> u64 noalloc {
+    match seq {
+        Durable(n) => n * 2u64,
+        Volatile(n) => n * 2u64 - 1u64,
+    }
+}
+
+fn ask_from_cursor(cursor: u64) -> Option[AskSeq] noalloc {
+    if cursor == 0u64 {
+        return None
+    }
+    if cursor % 2u64 == 0u64 {
+        Some(Durable(cursor / 2u64))
+    } else {
+        Some(Volatile((cursor + 1u64) / 2u64))
+    }
 }
 
 /// A namespace holds one key space in Fleet, so each key carries its parameter.
@@ -232,8 +249,8 @@ fn removal_answered(
     let at = place_identity(id.generation, birth)
     let record = pst(store.get(reader, store.snapshot(h.db), h.t.places.records, at))?
     let owed = match record {
-        Some(held) => held.owed,
-        None => None,
+        Some(PlaceRecord(state: PlaceRetiring(seq), ..)) => Some(seq),
+        _ => None,
     }
     let Some(sequence) = owed else {
         return Ok(Some(place_tag(PLACE_OK)))
@@ -266,19 +283,16 @@ fn retire_operation(birth: Inline[u8, 41]) -> Inline[u8, 16] {
 fn following_retirement(h: Host, after: u64) -> Result[Option[NextAsk], Refused] waits {
     let snap = store.snapshot(h.db)
     let reader = st(store.reader(h.db))?
-    let mut due = st(store.scan(reader, snap, h.t.fleet_due, Excluded(after), Unbounded))?
-    while let Some((sequence, entry)) = st(store.next(reader, mut due))? {
-        let DueRetire(at) = entry else {
-            continue
-        }
-        let Some(record) = st(store.get(reader, snap, h.t.places.records, at))? else {
+    let mut due = st(store.find(reader, snap, h.t.places.retiring, Excluded(after), Unbounded))?
+    while let Some((at, record)) = st(store.next(reader, mut due))? {
+        let PlaceRetiring(sequence) = record.state else {
             continue
         }
         let Ok(take key) = fleet_place_key(record.param, record.key) else {
             continue
         }
         return Ok(Some(NextAsk(
-            sequence,
+            sequence: Durable(sequence),
             generation: at.namespace_generation,
             operation: retire_operation(at.birth),
             action: RetirePlace(take key, at.birth),
@@ -288,15 +302,25 @@ fn following_retirement(h: Host, after: u64) -> Result[Option[NextAsk], Refused]
     Ok(None)
 }
 
-fn following_ask(h: Host, after: u64) -> Result[Option[NextAsk], Refused] waits {
-    if after < FLEET_ASK_FIRST {
-        if let Some(take owed) = following_retirement(h, after)? {
-            return Ok(Some(take owed))
-        }
+fn following_ask(h: Host, after: Option[AskSeq]) -> Result[Option[NextAsk], Refused] waits {
+    let volatile_after = match after {
+        None => {
+            if let Some(take owed) = following_retirement(h, 0u64)? {
+                return Ok(Some(take owed))
+            }
+            0u64
+        },
+        Some(Durable(seq)) => {
+            if let Some(take owed) = following_retirement(h, seq)? {
+                return Ok(Some(take owed))
+            }
+            0u64
+        },
+        Some(Volatile(seq)) => seq,
     }
     let mut found: Option[u64] = None
     for (sequence, _) in h.fleet_places.asks {
-        if sequence > after && (option.is_none(found) || Some(sequence) < found) {
+        if sequence > volatile_after && (option.is_none(found) || Some(sequence) < found) {
             found = Some(sequence)
         }
     }
@@ -307,7 +331,7 @@ fn following_ask(h: Host, after: u64) -> Result[Option[NextAsk], Refused] waits 
         return Ok(None)
     }
     Ok(Some(NextAsk(
-        sequence,
+        sequence: Volatile(sequence),
         generation: held.id.generation,
         operation: held.operation,
         action: clone(held.action),
@@ -385,9 +409,9 @@ fn places_need(mut h: Host, after: u64, now: Now) -> Result[operator.Answer, Ref
         Some(seed) => clone(seed.fleet_key),
         None => return Ok(PlacesNeedAnswer(None)),
     }
-    let mut from = after
+    let mut from = ask_from_cursor(after)
     while let Some(next) = following_ask(h, from)? {
-        from = next.sequence
+        from = Some(next.sequence)
         let mut wait = FLEET_RETRY_NS
         if let Some(sent) = map.get(h.fleet_places.sent, next.sequence) {
             if sent.next > now.mono_ns {
@@ -411,12 +435,12 @@ fn places_need(mut h: Host, after: u64, now: Now) -> Result[operator.Answer, Ref
                 wait,
             ),
         )
-        return Ok(PlacesNeedAnswer(Some((next.sequence, take ask, take signature))))
+        return Ok(PlacesNeedAnswer(Some((ask_cursor(next.sequence), take ask, take signature))))
     }
     Ok(PlacesNeedAnswer(None))
 }
 
-fn send_again(mut h: Host, sequence: u64) {
+fn send_again(mut h: Host, sequence: AskSeq) {
     if let Some(take sent) = map.remove(mut h.fleet_places.sent, sequence) {
         let mut due = take sent
         due.next = 0u64
@@ -479,7 +503,7 @@ fn places_answered(
     if !fleet_signed(h, operator.places_answer_message(ask, answer), signature) {
         return Error(Denied("Places answer signature"))
     }
-    let mut found: Option[(u64, u64)] = None
+    let mut found: Option[(AskSeq, u64)] = None
     for (sequence, sent) in h.fleet_places.sent {
         if sent.ask == ask {
             found = Some((sequence, sent.generation))
@@ -502,12 +526,9 @@ fn places_answered(
             }
         },
         PlacesPending => (),
-        _ => {
-            if sequence < FLEET_ASK_FIRST {
-                retirement_answered(mut h, sequence, answer, mut out)?
-            } else {
-                fleet_ask_answered(mut h, sequence, ask, answer, mut out)
-            }
+        _ => match sequence {
+            Durable(seq) => retirement_answered(mut h, seq, answer, mut out)?,
+            Volatile(seq) => fleet_ask_answered(mut h, seq, ask, answer, mut out),
         },
     }
     node_view(mut h)
@@ -537,7 +558,7 @@ fn retirement_answered(
     }
     decided(mut h, take made)?
     synced(mut h)?
-    let _ = map.remove(mut h.fleet_places.sent, sequence)
+    let _ = map.remove(mut h.fleet_places.sent, Durable(sequence))
     let mut kept: List[OwedEnding] = list.new()
     for held in h.fleet_places.endings {
         if held.sequence == sequence {
@@ -554,18 +575,19 @@ fn retirement_answered(
 }
 
 fn retirement_settled(mut tx: store.Tx, t: Tables, sequence: u64) -> Result[(), Refused] {
-    let Some(DueRetire(at)) = st(store.fetch(tx, t.fleet_due, sequence))? else {
-        return Ok(())
+    let found = {
+        let mut rows = store.lookup(tx, t.places.retiring, Included(sequence), Included(sequence))
+            ?=> |e| Store(take e)
+        st(store.next_indexed(mut rows))?
     }
-    let _ = st(store.delete(mut tx, t.fleet_due, sequence))?
-    let Some(mut record) = st(store.fetch(tx, t.places.records, at))? else {
+    let Some((at, mut record)) = take found else {
         return Ok(())
     }
     let key = (at.namespace_generation, string.from(record.param), clone(record.key))
     if st(store.fetch(tx, t.places.keys, key))? == Some(at.birth) {
         let _ = st(store.delete(mut tx, t.places.keys, key))?
     }
-    record.owed = None
+    record.state = PlaceRetired
     st(store.put(mut tx, t.places.records, at, record))
 }
 
@@ -576,7 +598,7 @@ fn fleet_ask_answered(
     answer: operator.PlacesResult,
     mut out: List[launcher.Request],
 ) waits {
-    let _ = map.remove(mut h.fleet_places.sent, sequence)
+    let _ = map.remove(mut h.fleet_places.sent, Volatile(sequence))
     let Some(held) = map.remove(mut h.fleet_places.asks, sequence) else {
         return
     }
@@ -633,7 +655,7 @@ fn assigned_here(
 ) -> Result[(), PlaceStop] waits {
     match birth_state(h, generation, birth)? {
         Some(PlaceLive) => Ok(()),
-        Some(PlaceRetired) => Error(PlaceBusy),
+        Some(PlaceRetiring(_) | PlaceRetired) => Error(PlaceBusy),
         None if option.is_some(seated) => Error(PlaceStore(Unknown)),
         None => Ok(()),
     }
@@ -752,7 +774,7 @@ fn expire_fleet_asks(mut h: Host, mut out: List[launcher.Request]) {
         }
     }
     for sequence in late {
-        let _ = map.remove(mut h.fleet_places.sent, sequence)
+        let _ = map.remove(mut h.fleet_places.sent, Volatile(sequence))
         let Some(held) = map.remove(mut h.fleet_places.asks, sequence) else {
             continue
         }
