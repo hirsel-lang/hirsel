@@ -209,10 +209,17 @@ fn pause_progress[G: send, H: shareable + inert + send](
     waiting: bool,
 ) -> Result[bool, store.Error] waits {
     let deadline = match pause {
-        Some(active) => active.deadline,
-        None => return Ok(false)
+        Some(active) if option.is_some(active.work) => active.deadline,
+        _ => return Ok(false),
     }
-    if !store.cutover_settled(mut head.db)? {
+    let settled = match store.cutover_settled(mut head.db) {
+        Ok(done) => done,
+        Error(take why) => {
+            end_write_pause(mut head.db, mut pause, control, AttemptBusy)
+            return Error(take why)
+        },
+    }
+    if !settled {
         let now = host.mono_ns(control.clock)
         host.sleep_until(
             control.clock,
@@ -221,7 +228,10 @@ fn pause_progress[G: send, H: shareable + inert + send](
         return Ok(false)
     }
     if unreleased(head) {
-        gate(mut head)?
+        if let Error(take why) = gate(mut head) {
+            end_write_pause(mut head.db, mut pause, control, AttemptBusy)
+            return Error(take why)
+        }
     }
     let mut active = option.unwrap(replace(mut pause, None))
     let work = replace(mut active.work, None)
@@ -250,7 +260,8 @@ fn pause_progress[G: send, H: shareable + inert + send](
     )
     match take committed {
         Ok(version) => {
-            let _ = replace(mut pause, None)
+            let WritePause(deadline_task: take timer, ..) = take active
+            let _ = task.cancel_join(take timer)
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(host_result, Ok((version, waiting)))
             Ok(true)
@@ -267,6 +278,9 @@ fn pause_progress[G: send, H: shareable + inert + send](
             Ok(false)
         },
         Error(Store(Poisoned(e))) => {
+            latest.publish(control.cut.root, arc.share(control.cut.stopped))
+            pause = Some(take active)
+            end_write_pause(mut head.db, mut pause, control, AttemptBusy)
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(host_result, Error(Store(Poisoned(e))))
             Error(Poisoned(e))

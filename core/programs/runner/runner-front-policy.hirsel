@@ -200,7 +200,7 @@ type EdgeRequestPolicy: send {
     body_until: Until,
     peer_header: Option[String],
     response: EdgeResponsePolicy,
-    guard: Option[Sender[()]],
+    guard: Option[EdgeGuard],
 }
 
 fn edge_request_policy(
@@ -354,29 +354,53 @@ type EdgeQuotaRequest: send {
     now: u64,
     rate: Option[EdgeRate],
     concurrent: Option[u64],
-    ended: Option[Receiver[()]],
-    reply: Sender[Result[(), u16]],
+    reply: Sender[Result[Option[EdgeGuard], u16]],
+}
+
+resource type EdgeGuard: send {
+    released: Sender[()],
+} drop(guard) {
+    // try_send-drop-ok: one slot per outstanding guard, closed only after directory exit.
+    let _ = channel.try_send(guard.released, ())
 }
 
 type EdgeActive {
-    key: Arc[EdgeQuotaKey],
+    live: u64,
+    release: Sender[()],
     ended: Receiver[()],
 }
 
+type EdgeExpiry: ordered + shareable + send {
+    at: u64,
+    serial: u64,
+}
+
 type EdgeBucket {
-    key: Arc[EdgeQuotaKey],
-    client: Ip,
     at: u64,
     debt: u64,
     refill: u64,
+    expiry: EdgeExpiry,
+}
+
+type EdgeQuota {
+    active: Option[EdgeActive],
+    clients: Map[Ip, EdgeBucket],
+    expires: std.omap.OMap[EdgeExpiry, Ip],
+    stamps: u64,
+    serial: u64,
 }
 
 type EdgeCounters {
-    buckets: List[EdgeBucket],
-    active: List[EdgeActive],
+    now: u64,
+    quotas: Map[EdgeQuotaKey, EdgeQuota],
+    sweep: Deque[Arc[EdgeQuotaKey]],
 }
 
-const EDGE_COUNTERS_MAX: u64 = 4096u64
+const EDGE_QUOTA_MAX: u64 = 4096u64
+
+fn edge_counters() -> EdgeCounters {
+    EdgeCounters(now: 0u64, quotas: map.new(), sweep: deque.new())
+}
 
 fn edge_request_slot(
     routing: Option[FrontRouting],
@@ -384,23 +408,20 @@ fn edge_request_slot(
     p: CompiledEdgePolicy,
     ip: Ip,
     now: u64,
-) -> Result[Option[Sender[()]], u16] waits {
+) -> Result[Option[EdgeGuard], u16] waits {
     if option.is_none(p.rate) && option.is_none(p.concurrent_max) {
         return Ok(None)
     }
     let Some(directory) = view routing else {
         return Error(503u16)
     }
-    let (to, from): (Sender[Result[(), u16]], Receiver[Result[(), u16]]) = channel.new(1u64)
     let (
-        take guard,
-        take watch,
-    ): (Option[Sender[()]], Option[Receiver[()]]) = if option.is_none(p.concurrent_max) {
-        (None, None)
-    } else {
-        let (live, closed): (Sender[()], Receiver[()]) = channel.new(1u64)
-        (Some(take live), Some(take closed))
-    }
+        to,
+        from,
+    ): (
+        Sender[Result[Option[EdgeGuard], u16]],
+        Receiver[Result[Option[EdgeGuard], u16]],
+    ) = channel.new(1u64)
     let key = EdgeQuotaKey(group: clone(group), prefix: clone(p.prefix))
     let request = EdgeQuotaRequest(
         key: arc.new(take key),
@@ -408,97 +429,152 @@ fn edge_request_slot(
         now,
         rate: clone(p.rate),
         concurrent: p.concurrent_max,
-        ended: take watch,
         reply: take to,
     )
     if let Error(_) = channel.try_send(directory.orders, AdmitEdge(take request)) {
         return Error(503u16)
     }
     match channel.receive(from) {
-        Ok(Ok(())) => Ok(take guard),
-        Ok(Error(status)) => Error(status),
+        Ok(take answer) => take answer,
         Error(_) => Error(503u16),
     }
 }
 
-fn claim_edge_slot(mut counters: EdgeCounters, mut request: EdgeQuotaRequest) -> Result[(), u16] {
-    if let Some(cap) = request.concurrent {
-        let mut live = 0u64
-        let mut i = 0u64
-        while i < list.len(counters.active) {
-            if let Error(Closed) = channel.try_receive(counters.active[i].ended) {
-                let _ = std.list.swap_remove(mut counters.active, i)
-                continue
-            }
-            if same_edge_quota(counters.active[i].key, request.key) {
-                live += 1u64
-            }
-            i += 1u64
-        }
-        if live >= cap || list.len(counters.active) >= EDGE_COUNTERS_MAX {
-            return Error(503u16)
-        }
-        if let Error(_) = list.try_reserve(mut counters.active, 1u64) {
-            return Error(503u16)
+fn edge_reclaim(mut quota: EdgeQuota, now: u64) {
+    if let Some(mut active) = quota.active {
+        if let Ok(()) = channel.try_receive(active.ended) {
+            active.live -= 1u64
         }
     }
-    if let Some(rate) = request.rate {
-        let unit = rate.window_ms * 1000000u64
-        let capacity = int.saturating_mul(rate.burst + 1u64, unit)
-        let mut found: Option[u64] = None
-        let mut clients = 0u64
-        let mut i = 0u64
-        while i < list.len(counters.buckets) {
-            let at = counters.buckets[i].at
-            let now = order.max(at, request.now)
-            let paid = int.saturating_mul(now - at, counters.buckets[i].refill)
-            if paid >= counters.buckets[i].debt {
-                let _ = std.list.swap_remove(mut counters.buckets, i)
-                continue
-            }
-            counters.buckets[i].at = now
-            counters.buckets[i].debt -= paid
-            if same_edge_quota(counters.buckets[i].key, request.key) {
-                clients += 1u64
-                if counters.buckets[i].client == request.client {
-                    found = Some(i)
-                }
-            }
-            i += 1u64
-        }
-        if let Some(index) = found {
-            if counters.buckets[index].debt > capacity - unit {
-                return Error(429u16)
-            }
-            counters.buckets[index].debt += unit
-            counters.buckets[index].refill = rate.requests
-        } else {
-            if clients >= rate.clients_max || list.len(counters.buckets) >= EDGE_COUNTERS_MAX {
-                return Error(429u16)
-            }
-            if let Error(_) = list.try_reserve(mut counters.buckets, 1u64) {
-                return Error(503u16)
-            }
-            list.push(
-                mut counters.buckets,
-                EdgeBucket(
-                    key: arc.share(request.key),
-                    client: request.client,
-                    at: request.now,
-                    debt: unit,
-                    refill: rate.requests,
-                ),
-            )
-        }
+    let oldest: Option[(EdgeExpiry, Ip)] = match std.omap.first(quota.expires) {
+        Some((expiry, ip)) if expiry.at <= now => Some((expiry, ip)),
+        _ => None,
     }
-    if let Some(take ended) = replace(mut request.ended, None) {
-        list.push(mut counters.active, EdgeActive(key: arc.share(request.key), ended: take ended))
+    if let Some((expiry, ip)) = oldest {
+        quota.expires = std.omap.remove(mut quota.stamps, quota.expires, expiry)
+        let _ = map.remove(mut quota.clients, ip)
     }
+}
+
+fn edge_rate_charge(mut quota: EdgeQuota, client: Ip, rate: EdgeRate, now: u64) -> Result[(), u16] {
+    let unit = rate.window_ms * 1000000u64
+    let capacity = int.saturating_mul(rate.burst + 1u64, unit)
+    let mut debt = 0u64
+    if let Some(old) = map.get(quota.clients, client) {
+        debt = int.saturating_sub(old.debt, int.saturating_mul(now - old.at, old.refill))
+    }
+    if debt > capacity - unit {
+        return Error(429u16)
+    }
+    if debt == 0u64 {
+        let after = EdgeExpiry(at: now, serial: quota.serial)
+        let live = std.omap.count(quota.expires, Excluded(after), Unbounded)
+        if live >= order.min(rate.clients_max, EDGE_QUOTA_MAX) {
+            return Error(429u16)
+        }
+        map.try_reserve(mut quota.clients, 1u64) ?=> |_| 503u16
+    }
+    if let Some(old) = map.remove(mut quota.clients, client) {
+        quota.expires = std.omap.remove(mut quota.stamps, quota.expires, old.expiry)
+    }
+    debt += unit
+    quota.serial += 1u64
+    let expiry = EdgeExpiry(
+        at: int.saturating_add(now, 1u64 + (debt - 1u64) / rate.requests),
+        serial: quota.serial,
+    )
+    let (take index, _) = std.omap.insert(mut quota.stamps, quota.expires, expiry, client)
+    quota.expires = take index
+    map.insert(mut quota.clients, client, EdgeBucket(at: now, debt, refill: rate.requests, expiry))
     Ok(())
 }
 
-fn same_edge_quota(left: EdgeQuotaKey, right: EdgeQuotaKey) -> bool {
-    left == right
+fn edge_claim_quota(
+    mut quota: EdgeQuota,
+    now: u64,
+    request: EdgeQuotaRequest,
+) -> Result[Option[EdgeGuard], u16] {
+    let mut guard: Option[EdgeGuard] = None
+    if let Some(cap) = request.concurrent {
+        if option.is_none(quota.active) {
+            let (release, ended): (Sender[()], Receiver[()]) = channel.new(EDGE_QUOTA_MAX)
+            quota.active = Some(EdgeActive(live: 0u64, release: take release, ended: take ended))
+        }
+        if let Some(mut active) = quota.active {
+            if let Ok(()) = channel.try_receive(active.ended) {
+                active.live -= 1u64
+            }
+            if active.live >= EDGE_QUOTA_MAX || active.live - channel.depth(active.ended) >= cap {
+                return Error(503u16)
+            }
+            let held = EdgeGuard(released: channel.sender(active.release)) ?=> |_| 503u16
+            active.live += 1u64
+            guard = Some(take held)
+        }
+    }
+    if let Some(rate) = request.rate {
+        edge_reclaim(mut quota, now)
+        edge_rate_charge(mut quota, request.client, rate, now)?
+    }
+    Ok(take guard)
+}
+
+fn claim_edge_slot(
+    mut counters: EdgeCounters,
+    request: EdgeQuotaRequest,
+) -> Result[Option[EdgeGuard], u16] {
+    let previous = counters.now
+    if let Some(take key) = deque.pop_front(mut counters.sweep) {
+        let empty = map.update(
+            mut counters.quotas,
+            key,
+            scoped fn(mut quota: EdgeQuota) -> bool {
+                edge_reclaim(mut quota, previous)
+                let live = match quota.active {
+                    Some(active) => active.live - channel.depth(active.ended),
+                    None => 0u64,
+                }
+                live == 0u64 && map.is_empty(quota.clients)
+            },
+        )
+        if empty == Some(true) {
+            let _ = map.remove(mut counters.quotas, key)
+        } else {
+            deque.push_back(mut counters.sweep, take key)
+        }
+    }
+    if !map.contains(counters.quotas, request.key) {
+        map.try_reserve(mut counters.quotas, 1u64) ?=> |_| 503u16
+        let key = EdgeQuotaKey(group: clone(request.key.group), prefix: clone(request.key.prefix))
+        map.insert(
+            mut counters.quotas,
+            take key,
+            EdgeQuota(
+                active: None,
+                clients: map.new(),
+                expires: std.omap.new(),
+                stamps: 0,
+                serial: 0,
+            ),
+        )
+        deque.push_back(mut counters.sweep, arc.share(request.key))
+    }
+    let now = order.max(previous, request.now)
+    let answer = option
+        .unwrap(map.update(
+        mut counters.quotas,
+        request.key,
+        scoped fn(mut quota: EdgeQuota) -> Result[Option[EdgeGuard], u16] {
+            edge_claim_quota(mut quota, now, request)
+        },
+    ))
+    match answer {
+        Error(503u16) => {},
+        _ => {
+            counters.now = now
+        },
+    }
+    take answer
 }
 
 fn edge_cache_field(name: Bytes) -> bool {

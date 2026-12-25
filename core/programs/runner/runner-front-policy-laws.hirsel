@@ -4,33 +4,80 @@ fn edge_law_key(group: Bytes, prefix: Option[String]) -> Arc[EdgeQuotaKey] {
 
 fn edge_law_claim(
     mut counters: EdgeCounters,
-    reply_tx: Sender[Result[(), u16]],
+    reply_tx: Sender[Result[Option[EdgeGuard], u16]],
     key: Arc[EdgeQuotaKey],
     client: Ip,
     now: u64,
     rate: Option[EdgeRate],
     concurrent: Option[u64],
-) -> Result[Option[Sender[()]], u16] {
-    let (take guard, take watch): (Option[Sender[()]], Option[Receiver[()]]) = match concurrent {
-        Some(_) => {
-            let (live, closed): (Sender[()], Receiver[()]) = channel.new(1u64)
-            (Some(take live), Some(take closed))
-        },
-        None => (None, None),
-    }
-    let mut request = EdgeQuotaRequest(
+) -> Result[Option[EdgeGuard], u16] {
+    let request = EdgeQuotaRequest(
         key: arc.share(key),
         client,
         now,
         rate,
         concurrent,
-        ended: take watch,
         reply: channel.sender(reply_tx),
     )
-    match claim_edge_slot(mut counters, mut request) {
-        Ok(()) => Ok(take guard),
-        Error(status) => Error(status),
+    claim_edge_slot(mut counters, request)
+}
+
+fn edge_law_bucket(c: EdgeCounters, key: EdgeQuotaKey, client: Ip) -> View[EdgeBucket] in c {
+    option.unwrap(map.get(option.unwrap(map.get(c.quotas, key)).clients, client))
+}
+
+@test
+fn edge_noisy_tenant_isolated() -> Result[(), String] {
+    let (
+        to,
+        _rx,
+    ): (
+        Sender[Result[Option[EdgeGuard], u16]],
+        Receiver[Result[Option[EdgeGuard], u16]],
+    ) = channel.new(1u64)
+    let mut counters = edge_counters()
+    let loud = edge_law_key(b"loud", None)
+    let quiet = edge_law_key(b"quiet", None)
+    let rate = EdgeRate(
+        requests: 1u64,
+        window_ms: 1000u64,
+        burst: 0u64,
+        clients_max: EDGE_QUOTA_MAX + 1u64,
+    )
+    let mut guards: List[EdgeGuard] = list.new()
+    for i in 0u64 .. EDGE_QUOTA_MAX {
+        let client = V4(10u8, 0u8, int.narrow(i / 256u64), int.narrow(i % 256u64))
+        let Ok(
+            Some(take guard),
+        ) = edge_law_claim(
+            mut counters,
+            to,
+            loud,
+            client,
+            0u64,
+            Some(rate),
+            Some(EDGE_QUOTA_MAX),
+        ) else {
+            return Error("quota exhausted early")
+        }
+        list.push(mut guards, take guard)
     }
+    let ip = V4(10u8, 1u8, 0u8, 0u8)
+    let Error(429u16) = edge_law_claim(mut counters, to, loud, ip, 0u64, Some(rate), None) else {
+        return Error("missing per-tenant client cap")
+    }
+    let Error(
+        503u16,
+    ) = edge_law_claim(mut counters, to, loud, ip, 0u64, None, Some(EDGE_QUOTA_MAX)) else {
+        return Error("missing per-tenant concurrency cap")
+    }
+    let Ok(
+        Some(_),
+    ) = edge_law_claim(mut counters, to, quiet, ip, 0u64, Some(rate), Some(1u64)) else {
+        return Error("other tenant could not claim a slot")
+    }
+    drop(take guards)
+    Ok(())
 }
 
 @test
@@ -38,11 +85,14 @@ fn edge_rate_burst_boundaries() -> Result[(), String] {
     let (
         take reply_tx,
         _reply_rx,
-    ): (Sender[Result[(), u16]], Receiver[Result[(), u16]]) = channel.new(1u64)
+    ): (
+        Sender[Result[Option[EdgeGuard], u16]],
+        Receiver[Result[Option[EdgeGuard], u16]],
+    ) = channel.new(1u64)
     let key = edge_law_key(b"app", Some("/burst"))
     let client = V4(10u8, 0u8, 0u8, 1u8)
     for burst in 0u64 ..= 2u64 {
-        let mut counters = EdgeCounters(buckets: list.new(), active: list.new())
+        let mut counters = edge_counters()
         let rate = EdgeRate(requests: 1u64, window_ms: 1000u64, burst, clients_max: 4u64)
         for i in 0u64 .. burst + 1u64 {
             if let Error(
@@ -65,12 +115,15 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
     let (
         take reply_tx,
         _reply_rx,
-    ): (Sender[Result[(), u16]], Receiver[Result[(), u16]]) = channel.new(1u64)
+    ): (
+        Sender[Result[Option[EdgeGuard], u16]],
+        Receiver[Result[Option[EdgeGuard], u16]],
+    ) = channel.new(1u64)
     let key = edge_law_key(b"app", Some("/refill"))
     let client_a = V4(10u8, 0u8, 0u8, 1u8)
     let client_b = V4(10u8, 0u8, 0u8, 2u8)
 
-    let mut c1 = EdgeCounters(buckets: list.new(), active: list.new())
+    let mut c1 = edge_counters()
     let r1 = EdgeRate(requests: 2u64, window_ms: 1u64, burst: 1u64, clients_max: 4u64)
     if let Error(_) = edge_law_claim(mut c1, reply_tx, key, client_a, 0u64, Some(r1), None) {
         return Error("r1 request 1 failed")
@@ -90,7 +143,7 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
         return Error("r1 admitted immediately at dt + 1")
     }
 
-    let mut c2 = EdgeCounters(buckets: list.new(), active: list.new())
+    let mut c2 = edge_counters()
     let r2 = EdgeRate(requests: 3u64, window_ms: 1u64, burst: 0u64, clients_max: 1u64)
     if let Error(_) = edge_law_claim(mut c2, reply_tx, key, client_a, 0u64, Some(r2), None) {
         return Error("r2 request 1 failed")
@@ -107,7 +160,7 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
         return Error("r2 refused client_b at exact eviction dt with \(code)")
     }
 
-    let mut c3 = EdgeCounters(buckets: list.new(), active: list.new())
+    let mut c3 = edge_counters()
     let r3 = EdgeRate(requests: 1u64, window_ms: 1u64, burst: 0u64, clients_max: 2u64)
     if let Error(_) = edge_law_claim(mut c3, reply_tx, key, client_a, 5000000u64, Some(r3), None) {
         return Error("r3 initial request failed")
@@ -115,13 +168,13 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
     if let Ok(_) = edge_law_claim(mut c3, reply_tx, key, client_a, 1000000u64, Some(r3), None) {
         return Error("r3 admitted on backward clock")
     }
-    if list.len(c3.buckets) != 1u64
-        || c3.buckets[0u64].at != 5000000u64
-        || c3.buckets[0u64].debt != 1000000u64 {
+    if map.len(option.unwrap(map.get(c3.quotas, key)).clients) != 1u64
+        || edge_law_bucket(c3, key, client_a).at != 5000000u64
+        || edge_law_bucket(c3, key, client_a).debt != 1000000u64 {
         return Error("r3 backward clock mutated bucket state")
     }
 
-    let mut c4 = EdgeCounters(buckets: list.new(), active: list.new())
+    let mut c4 = edge_counters()
     let r4_slow = EdgeRate(requests: 1u64, window_ms: 1u64, burst: 1u64, clients_max: 2u64)
     let r4_fast = EdgeRate(requests: 4u64, window_ms: 1u64, burst: 1u64, clients_max: 2u64)
     if let Error(_) = edge_law_claim(mut c4, reply_tx, key, client_a, 0u64, Some(r4_slow), None) {
@@ -133,7 +186,7 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
     if let Ok(_) = edge_law_claim(mut c4, reply_tx, key, client_a, 250000u64, Some(r4_fast), None) {
         return Error("r4 used new refill before admission")
     }
-    if c4.buckets[0u64].refill != 1u64 {
+    if edge_law_bucket(c4, key, client_a).refill != 1u64 {
         return Error("r4 429 overwrote stored refill")
     }
     if let Error(
@@ -141,7 +194,7 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
     ) = edge_law_claim(mut c4, reply_tx, key, client_a, 1000000u64, Some(r4_fast), None) {
         return Error("r4 admission after slow decay failed")
     }
-    if c4.buckets[0u64].refill != 4u64 {
+    if edge_law_bucket(c4, key, client_a).refill != 4u64 {
         return Error("r4 admission did not refresh refill")
     }
     if let Error(
@@ -150,7 +203,7 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
         return Error("r4 refreshed refill did not apply")
     }
 
-    let mut c5 = EdgeCounters(buckets: list.new(), active: list.new())
+    let mut c5 = edge_counters()
     let r5 = EdgeRate(requests: 1u64, window_ms: 10u64, burst: 0u64, clients_max: 4u64)
     let Ok(
         take g1,
@@ -161,7 +214,10 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
         Error(429u16) => (),
         _ => return Error("c5 expected 429 for client_a"),
     }
-    if list.len(c5.active) != 1u64 {
+    let Some(active) = view option.unwrap(map.get(c5.quotas, key)).active else {
+        return Error("missing active quota")
+    }
+    if active.live - channel.depth(active.ended) != 1u64 {
         return Error("c5 429 leaked an active concurrency slot")
     }
     let Ok(
@@ -174,7 +230,7 @@ fn edge_rate_refill_and_concurrency_boundaries() -> Result[(), String] {
         Error(503u16) => (),
         _ => return Error("c5 expected 503 at cap"),
     }
-    if list.len(c5.buckets) != 2u64 {
+    if map.len(option.unwrap(map.get(c5.quotas, key)).clients) != 2u64 {
         return Error("c5 503 mutated rate buckets")
     }
     drop(take g1)
@@ -233,9 +289,13 @@ fn edge_ref_step(
                 live += 1u64
             }
         }
-        if live >= op.conc_cap || list.len(active_keys) >= EDGE_COUNTERS_MAX {
+        if live >= order.min(op.conc_cap, EDGE_QUOTA_MAX) {
             return Error(503u16)
         }
+    }
+    let mut effective = now
+    for b in buckets {
+        effective = order.max(effective, b.at)
     }
     let unit = op.window_ms * 1000000u64
     let capacity = int.saturating_mul(op.burst + 1u64, unit)
@@ -243,7 +303,7 @@ fn edge_ref_step(
     let mut found: Option[u64] = None
     let mut clients = 0u64
     for b in buckets {
-        let cur_now = order.max(b.at, now)
+        let cur_now = effective
         let paid = int.saturating_mul(cur_now - b.at, b.refill)
         if paid >= b.debt {
             continue
@@ -271,7 +331,7 @@ fn edge_ref_step(
         buckets[idx].debt += unit
         buckets[idx].refill = op.requests
     } else {
-        if clients >= op.clients_max || list.len(buckets) >= EDGE_COUNTERS_MAX {
+        if clients >= order.min(op.clients_max, EDGE_QUOTA_MAX) {
             return Error(429u16)
         }
         list.push(
@@ -279,7 +339,7 @@ fn edge_ref_step(
             EdgeRefBucket(
                 key_id: op.key_id,
                 client_id: op.client_id,
-                at: now,
+                at: effective,
                 debt: unit,
                 refill: op.requests,
             ),
@@ -295,28 +355,24 @@ fn edge_ref_matches(
     counters: EdgeCounters,
     ref_buckets: List[EdgeRefBucket],
 ) -> Result[(), String] {
-    if list.len(counters.buckets) != list.len(ref_buckets) {
-        return Error(
-            "bucket count mismatch: prod=\(list.len(counters.buckets)) ref=\(list.len(ref_buckets))",
-        )
-    }
-    for rb in ref_buckets {
-        let want_key = edge_ref_key(rb.key_id)
-        let want_ip = edge_ref_ip(rb.client_id)
-        let mut matched = false
-        for pb in counters.buckets {
-            if same_edge_quota(pb.key, want_key) && pb.client == want_ip {
-                if pb.at != rb.at || pb.debt != rb.debt || pb.refill != rb.refill {
-                    return Error(
-                        "bucket state mismatch for (\(rb.key_id),\(rb.client_id)): prod=(\(pb.at),\(pb.debt),\(pb.refill)) ref=(\(rb.at),\(rb.debt),\(rb.refill))",
-                    )
-                }
-                matched = true
-                break
+    let mut count = 0u64
+    for (_, quota) in counters.quotas {
+        for (_, bucket) in quota.clients {
+            if bucket.expiry.at > counters.now {
+                count += 1u64
             }
         }
-        if !matched {
-            return Error("missing bucket (\(rb.key_id),\(rb.client_id)) in production state")
+        assert(map.len(quota.clients) == std.omap.len(quota.expires))
+    }
+    if count != list.len(ref_buckets) {
+        return Error("live bucket count mismatch")
+    }
+    for rb in ref_buckets {
+        let key = edge_ref_key(rb.key_id)
+        let bucket = edge_law_bucket(counters, key, edge_ref_ip(rb.client_id))
+        let paid = int.saturating_mul(rb.at - bucket.at, bucket.refill)
+        if int.saturating_sub(bucket.debt, paid) != rb.debt || bucket.refill != rb.refill {
+            return Error("incorrect bucket debt or refill rate")
         }
     }
     Ok(())
@@ -347,9 +403,12 @@ fn edge_ref_trial(ops: List[EdgeRefOp]) -> Result[(), String] {
     let (
         take reply_tx,
         _reply_rx,
-    ): (Sender[Result[(), u16]], Receiver[Result[(), u16]]) = channel.new(1u64)
-    let mut counters = EdgeCounters(buckets: list.new(), active: list.new())
-    let mut guards: List[Sender[()]] = list.new()
+    ): (
+        Sender[Result[Option[EdgeGuard], u16]],
+        Receiver[Result[Option[EdgeGuard], u16]],
+    ) = channel.new(1u64)
+    let mut counters = edge_counters()
+    let mut guards: List[EdgeGuard] = list.new()
     let mut ref_buckets: List[EdgeRefBucket] = list.new()
     let mut ref_active_keys: List[u64] = list.new()
     let mut now = 10000000u64

@@ -17,21 +17,11 @@ const PROCESS: u64 = 18446744073709551615
 pub type Batch {
     raw: Bytes,
     w: otlp.Writer,
-    pending: bool,
     drain_at: (u64, u64)
 }
 
 pub fn batch(size: u64) -> Batch {
-    Batch(
-        raw: list.with_capacity(size / 4),
-        w: otlp.writer(size - size / 4),
-        pending: false,
-        drain_at: (0, 0),
-    )
-}
-
-pub fn drainable(b: Batch) -> bool {
-    !b.pending
+    Batch(raw: list.with_capacity(size / 4), w: otlp.writer(size - size / 4), drain_at: (0, 0))
 }
 
 pub type Clocks {
@@ -43,57 +33,43 @@ pub fn unix_ns(c: Clocks, stamp: u64) -> u64 {
     int.saturating_sub(c.wall_ns, int.saturating_sub(c.stamp_now, stamp))
 }
 
+pub type SinkStats {
+    ordinary: u64,
+    failed: u64,
+    high: u64
+}
+
+pub type Region {
+    transfer: u64,
+    sinks: List[SinkStats]
+}
+
 pub type Own {
-    transfers: List[u64],
-    base: List[u64],
-    width: List[u64],
-    dropped: List[u64],
-    high: List[u64],
+    regions: List[Region],
     rejected: u64,
     failed: u64
 }
 
 pub fn own() -> Own {
-    Own(
-        transfers: list.new(),
-        base: list.new(),
-        width: list.new(),
-        dropped: list.new(),
-        high: list.new(),
-        rejected: 0,
-        failed: 0,
-    )
+    Own(regions: list.new(), rejected: 0, failed: 0)
 }
 
-pub fn place(o: Own, r: u64, sink: u64) -> Option[u64] {
-    if r >= list.len(o.width) || sink >= o.width[r] {
-        return None
+pub fn new_region(transfer: u64, width: u64) -> Region {
+    let mut sinks: List[SinkStats] = list.with_capacity(width)
+    for _ in 0 .. width {
+        list.push(mut sinks, SinkStats(ordinary: 0, failed: 0, high: 0))
     }
-    Some(o.base[r] + sink)
+    Region(transfer, sinks: take sinks)
 }
 
 fn track(s: TelemetrySource, mut o: Own) {
     let slots = telemetry.cell(s, PROCESS, PROCESS, 0)
     for r in 0 .. slots {
         let transfer = telemetry.cell(s, r, PROCESS, 0)
-        if r >= list.len(o.transfers) {
-            let sinks = telemetry.cell(s, r, PROCESS, 2)
-            list.push(mut o.transfers, 0u64)
-            list.push(mut o.base, list.len(o.high))
-            list.push(mut o.width, sinks)
-            for _ in 0 .. sinks {
-                list.push(mut o.dropped, 0u64)
-                list.push(mut o.dropped, 0u64)
-                list.push(mut o.high, 0u64)
-            }
-        }
-        if o.transfers[r] != transfer {
-            o.transfers[r] = transfer
-            for i in o.base[r] .. o.base[r] + o.width[r] {
-                o.dropped[i * 2] = 0
-                o.dropped[i * 2 + 1] = 0
-                o.high[i] = 0
-            }
+        if r >= list.len(o.regions) {
+            list.push(mut o.regions, new_region(transfer, telemetry.cell(s, r, PROCESS, 2)))
+        } else if o.regions[r].transfer != transfer {
+            o.regions[r] = new_region(transfer, telemetry.cell(s, r, PROCESS, 2))
         }
     }
 }
@@ -297,7 +273,7 @@ pub fn logs(mut w: otlp.Writer, raw: Bytes, from: u64, c: Clocks, service: Strin
 }
 
 fn losses(mut o: Own, raw: Bytes, from: u64, slot: u64, sink: u64) {
-    let Some(i) = place(o, slot, sink) else {
+    if slot >= list.len(o.regions) || sink >= list.len(o.regions[slot].sinks) {
         return
     }
     let mut at = from
@@ -308,8 +284,10 @@ fn losses(mut o: Own, raw: Bytes, from: u64, slot: u64, sink: u64) {
         if r.kind == LOSS && r.len >= 16 {
             let ordinary: u64 = list.word_le(raw, r.body)
             let failed: u64 = list.word_le(raw, r.body + 8)
-            o.dropped[i * 2] = int.saturating_add(o.dropped[i * 2], ordinary)
-            o.dropped[i * 2 + 1] = int.saturating_add(o.dropped[i * 2 + 1], failed)
+            o.regions[slot].sinks[sink]
+                .ordinary = int.saturating_add(o.regions[slot].sinks[sink].ordinary, ordinary)
+            o.regions[slot].sinks[sink]
+                .failed = int.saturating_add(o.regions[slot].sinks[sink].failed, failed)
         }
         at = r.next
     }
@@ -322,28 +300,28 @@ const OWN_CELLS: u64 = 5
 fn own_cell(
     mut w: otlp.Writer,
     read: scoped fn(u64, u64, u64) -> u64,
-    o: Own,
+    stats: SinkStats,
     r: u64,
     sink: u64,
-    at: u64,
     i: u64,
     p: otlp.Point,
 ) {
     if i == 0 {
-        let used = read(r, sink, 4)
-        let high = if used > o.high[at] {
-            used
-        } else {
-            o.high[at]
-        }
-        otlp.number(mut w, "hirsel.telemetry.ring_high_water", p, high, "", true)
+        otlp.number(mut w, "hirsel.telemetry.ring_high_water", p, stats.high, "", true)
     } else if i == 1 {
         otlp.number(mut w, "hirsel.telemetry.open_lost", p, read(r, sink, 0), "", false)
     } else if i == 2 {
         otlp.number(mut w, "hirsel.telemetry.cell_lost", p, read(r, sink, 1), "", false)
     } else {
         let class = i - 3
-        let total = int.saturating_add(o.dropped[at * 2 + class], read(r, sink, 2 + class))
+        let total = int.saturating_add(
+            if class == 0 {
+                stats.ordinary
+            } else {
+                stats.failed
+            },
+            read(r, sink, 2 + class),
+        )
         otlp.number(
             mut w,
             "hirsel.telemetry.dropped",
@@ -359,10 +337,32 @@ fn own_cell(
     }
 }
 
+pub type Group: key = AtSink(u64, u64) | AtRegion(u64) | AtUnit
+
 pub type From {
-    slot: u64,
-    sink: u64,
+    group: Group,
     item: u64
+}
+
+fn next_region(o: Own, start: u64) -> Group {
+    for slot in start .. list.len(o.regions) {
+        if o.regions[slot].transfer != 0 {
+            return first_in_region(o, slot, 0)
+        }
+    }
+    AtUnit
+}
+
+fn first_in_region(o: Own, slot: u64, sink: u64) -> Group {
+    if sink < list.len(o.regions[slot].sinks) {
+        AtSink(slot, sink)
+    } else {
+        AtRegion(slot)
+    }
+}
+
+pub fn first_metric(o: Own) -> From {
+    From(group: next_region(o, 0), item: 0)
 }
 
 pub type MetricCut {
@@ -381,125 +381,95 @@ pub fn metrics(
     c: Clocks,
     service: String,
 ) -> MetricCut {
-    let slots = list.len(o.transfers)
     let frame = otlp.begin(mut w, service)
     let envelope_fits = !w.full
     let mut cut = MetricCut(next: None, items: 0, lost: 0)
-    let mut slot = from.slot
-    let mut sink = from.sink
+    let mut group = from.group
     let mut i = from.item
-    while slot <= slots {
-        let unit = slot == slots
-        let transfer = if unit {
-            otlp.UNIT
-        } else {
-            o.transfers[slot]
+    loop {
+        let (process, sink_id, counters, end) = match group {
+            AtUnit => ((None : Option[u64]), (None : Option[u64]), 0u64, 3u64),
+            AtRegion(slot) => (Some(o.regions[slot].transfer), None, 0u64, 2u64),
+            AtSink(slot, sink) => {
+                let n = read(slot, sink, 6)
+                let high = order.max(o.regions[slot].sinks[sink].high, read(slot, sink, 4))
+                o.regions[slot].sinks[sink].high = high
+                (Some(o.regions[slot].transfer), Some(sink), n, OWN_CELLS + n + read(slot, sink, 7))
+            },
         }
-        let width = if unit {
-            0u64
-        } else {
-            o.width[slot]
-        }
-        while transfer != 0 && sink <= width {
-            let region_point = sink == width
-            let mut end = if unit {
-                3u64
-            } else {
-                2u64
-            }
-            let mut counters = 0u64
-            let at = if unit {
-                0u64
-            } else {
-                o.base[slot] + sink
-            }
-            if !region_point {
-                counters = read(slot, sink, 6)
-                let histograms = read(slot, sink, 7)
-                end = OWN_CELLS + counters + histograms
-                let used = read(slot, sink, 4)
-                if used > o.high[at] {
-                    o.high[at] = used
-                }
-            }
-            let p = otlp.Point(
-                start_ns,
-                time_ns: c.wall_ns,
-                process: transfer,
-                sink: if region_point {
-                    otlp.UNIT
-                } else {
-                    sink
-                },
-            )
-            while i < end {
-                let mark = otlp.position(w)
-                if unit {
-                    unit_metric(mut w, read, o, i, p)
-                } else if region_point {
-                    if i == 0 {
-                        otlp.number(
-                            mut w,
-                            "hirsel.telemetry.no_sink",
-                            p,
-                            read(slot, PROCESS, 3),
-                            "",
-                            false,
-                        )
+        let p = otlp.Point(start_ns, time_ns: c.wall_ns, process, sink: sink_id)
+        while i < end {
+            let mark = otlp.position(w)
+            match group {
+                AtUnit => unit_metric(mut w, read, o, i, p),
+                AtRegion(slot) => {
+                    let name = if i == 0 {
+                        "hirsel.telemetry.no_sink"
                     } else {
-                        otlp.number(
-                            mut w,
-                            "hirsel.telemetry.discarded",
-                            p,
-                            read(slot, PROCESS, 4),
-                            "",
-                            false,
-                        )
+                        "hirsel.telemetry.discarded"
                     }
-                } else if i < OWN_CELLS {
-                    own_cell(mut w, read, o, slot, sink, at, i, p)
-                } else if i < OWN_CELLS + counters {
-                    let value = read(slot, sink, 8 + i - OWN_CELLS)
-                    if value != 0 {
-                        let mut name = string.from("cell.")
-                        string.push(mut name, "\(i - OWN_CELLS)")
-                        otlp.number(mut w, name, p, value, "", false)
-                    }
-                } else {
-                    let h = i - OWN_CELLS - counters
-                    let base = 8 + counters + h * 67
-                    list.clear(mut cells)
-                    let mut count = 0u64
-                    for k in 0u64 .. 67 {
-                        let x = read(slot, sink, base + k)
-                        let _ = list.push_within(mut cells, x)
-                        if k > 0 {
-                            count += x
+                    otlp.number(mut w, name, p, read(slot, PROCESS, 3 + i), "", false)
+                },
+                AtSink(
+                    slot,
+                    sink,
+                ) if i
+                    < OWN_CELLS => own_cell(
+                    mut w,
+                    read,
+                    o.regions[slot].sinks[sink],
+                    slot,
+                    sink,
+                    i,
+                    p,
+                ),
+                AtSink(slot, sink) => {
+                    if i < OWN_CELLS + counters {
+                        let value = read(slot, sink, 8 + i - OWN_CELLS)
+                        if value != 0 {
+                            let mut name = string.from("cell.")
+                            string.push(mut name, "\(i - OWN_CELLS)")
+                            otlp.number(mut w, name, p, value, "", false)
+                        }
+                    } else {
+                        let h = i - OWN_CELLS - counters
+                        let base = 8 + counters + h * 67
+                        list.clear(mut cells)
+                        let mut count = 0u64
+                        for k in 0u64 .. 67 {
+                            let x = read(slot, sink, base + k)
+                            let _ = list.push_within(mut cells, x)
+                            if k > 0 {
+                                count += x
+                            }
+                        }
+                        if count != 0 {
+                            otlp.histogram(mut w, name_text(h), p, cells)
                         }
                     }
-                    if count != 0 {
-                        otlp.histogram(mut w, name_text(h), p, cells)
-                    }
-                }
-                if w.full {
-                    otlp.undo(mut w, mark)
-                    if cut.items != 0 {
-                        otlp.finish(mut w, frame)
-                        cut.next = Some(From(slot, sink, item: i))
-                        return cut
-                    }
-                    cut.lost += 1
-                    w.full = !envelope_fits
-                } else if otlp.position(w) != mark {
-                    cut.items += 1
-                }
-                i += 1
+                },
             }
-            sink += 1
-            i = 0
+            if w.full {
+                otlp.undo(mut w, mark)
+                if cut.items != 0 {
+                    otlp.finish(mut w, frame)
+                    cut.next = Some(From(group, item: i))
+                    return cut
+                }
+                cut.lost += 1
+                w.full = !envelope_fits
+            } else if otlp.position(w) != mark {
+                cut.items += 1
+            }
+            i += 1
         }
-        slot += 1
-        sink = 0
+        group = match group {
+            AtUnit => {
+                break
+            },
+            AtSink(slot, sink) => first_in_region(o, slot, sink + 1),
+            AtRegion(slot) => next_region(o, slot + 1),
+        }
         i = 0
     }
     if cut.items != 0 {
@@ -604,7 +574,6 @@ fn head_of(r: std.http_client.Response) -> (u16, Option[u64]) {
 }
 
 fn deliver(mut l: Link, c: Clock, mut b: Batch, mut o: Own, path: String, items: u64) waits {
-    b.pending = true
     let mut d = delivery()
     let mut going = true
     while going {
@@ -627,23 +596,22 @@ fn deliver(mut l: Link, c: Clock, mut b: Batch, mut o: Own, path: String, items:
             },
         }
     }
-    b.pending = false
 }
 
 // Give each active sink one chunk per round. Keep the cursor between batches
 // so even a batch with room for one chunk cannot starve the next sink.
 pub fn fill(mut b: Batch, mut o: Own, drain: scoped fn(u64, u64, mut Inline[u8, 4096]) -> u64) {
-    if !drainable(b) {
-        return
-    }
     list.clear(mut b.raw)
-    let slots = list.len(o.transfers)
-    let sinks = list.len(o.high)
+    let slots = list.len(o.regions)
+    let mut sinks = 0u64
+    for r in 0 .. slots {
+        sinks += list.len(o.regions[r].sinks)
+    }
     let mut remaining = sinks
     while remaining > 0 && list.capacity(b.raw) - list.len(b.raw) >= 4096 {
         let (slot, sink) = b.drain_at
-        let width = o.width[slot]
-        if o.transfers[slot] == 0 || width == 0 {
+        let width = list.len(o.regions[slot].sinks)
+        if o.regions[slot].transfer == 0 || width == 0 {
             b.drain_at = ((slot + 1) % slots, 0)
             let skipped = width - sink
             remaining = int.saturating_sub(remaining, skipped)
@@ -765,7 +733,7 @@ fn run(
             at = cut.next
         }
         if host.mono_ns(c) >= metrics_at {
-            let mut from: Option[From] = Some(From(slot: 0, sink: 0, item: 0))
+            let mut from: Option[From] = Some(first_metric(o))
             while let Some(here) = from {
                 let cut = metrics(
                     mut b.w,

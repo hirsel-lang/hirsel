@@ -22,107 +22,95 @@ pub type ServeLifecycle: shareable + cross {
 
 pub type PubRoundState: shareable + cross {
     round: u64,
-    halted: bool,
 }
 
-// Fail-closed wrapper around `Head`'s affine `posted.Publisher[ReleaseWatermark]`.
-// Unless disarmed on clean normal shutdown, dropping it (error, poison, trap) publishes
-// `halted = true` so `Serve` immediately stops releasing replies.
 resource type WatermarkPublisher: send {
     pub_handle: core.Publisher[ReleaseWatermark],
-    halted_sentinel: Shared[ReleaseWatermark],
-    durable_version: u64,
-    generation: u64,
-    owner_fence_epoch: u64,
-    halted: bool,
-    armed: bool,
+    current: ReleaseWatermark,
+    on_drop: Option[Shared[ReleaseWatermark]],
 } drop(w) {
-    if w.armed && !w.halted {
-        let _ = posted.publish(w.pub_handle, shared.share(w.halted_sentinel))
+    if let Some(halt) = view w.on_drop {
+        let _ = posted.publish(w.pub_handle, shared.share(halt))
     }
+}
+
+fn halted_watermark(current: ReleaseWatermark) -> Shared[ReleaseWatermark] {
+    let mut halt = current
+    halt.halted = true
+    shared.new(halt)
 }
 
 fn new_watermark_register(
     generation: u64,
 ) -> Result[(WatermarkPublisher, core.Reader[ReleaseWatermark]), Capacity] {
-    let initial = ReleaseWatermark(
+    let current = ReleaseWatermark(
         durable_version: 0u64,
         generation,
         owner_fence_epoch: 0u64,
         halted: false,
     )
-    let halted_sentinel = shared
-        .new(ReleaseWatermark(
-        durable_version: 0u64,
-        generation,
-        owner_fence_epoch: 0u64,
-        halted: true,
-    ))
-    let (take pub_handle, take reader) = posted.new(shared.new(initial))
+    let (take pub_handle, take reader) = posted.new(shared.new(current))
     let wrapped = WatermarkPublisher(
         pub_handle: take pub_handle,
-        halted_sentinel: take halted_sentinel,
-        durable_version: 0u64,
-        generation,
-        owner_fence_epoch: 0u64,
-        halted: false,
-        armed: true,
+        current,
+        on_drop: Some(halted_watermark(current)),
     )
         ?=> |(cap, _)| cap
     Ok((take wrapped, take reader))
 }
 
+fn watermark_update(mut w: WatermarkPublisher) {
+    w.on_drop = Some(halted_watermark(w.current))
+    let _ = posted.publish(w.pub_handle, shared.new(w.current))
+}
+
 fn watermark_publish_version(mut w: WatermarkPublisher, version: u64) {
-    if version < w.durable_version && w.durable_version != 0u64 {
-        return
+    if !w.current.halted && version > w.current.durable_version {
+        w.current.durable_version = version
+        watermark_update(mut w)
     }
-    w.durable_version = order.max(w.durable_version, version)
-    let next = ReleaseWatermark(
-        durable_version: w.durable_version,
-        generation: w.generation,
-        owner_fence_epoch: w.owner_fence_epoch,
-        halted: w.halted,
-    )
-    let _ = posted.publish(w.pub_handle, shared.new(next))
 }
 
 fn watermark_bump_fence(mut w: WatermarkPublisher) -> u64 {
-    w.owner_fence_epoch += 1u64
-    let next = ReleaseWatermark(
-        durable_version: w.durable_version,
-        generation: w.generation,
-        owner_fence_epoch: w.owner_fence_epoch,
-        halted: w.halted,
-    )
-    let _ = posted.publish(w.pub_handle, shared.new(next))
-    w.owner_fence_epoch
+    if !w.current.halted {
+        w.current.owner_fence_epoch += 1u64
+        watermark_update(mut w)
+    }
+    w.current.owner_fence_epoch
 }
 
 fn watermark_halt(mut w: WatermarkPublisher) {
-    if !w.halted {
-        w.halted = true
-        let next = ReleaseWatermark(
-            durable_version: w.durable_version,
-            generation: w.generation,
-            owner_fence_epoch: w.owner_fence_epoch,
-            halted: true,
-        )
-        let _ = posted.publish(w.pub_handle, shared.new(next))
+    if let Some(take halt) = replace(mut w.on_drop, None) {
+        w.current.halted = true
+        let _ = posted.publish(w.pub_handle, take halt)
     }
 }
 
 fn watermark_disarm(take w: WatermarkPublisher) {
     let mut held = take w
-    held.armed = false
-    let WatermarkPublisher(
-        pub_handle: _,
-        halted_sentinel: _,
-        durable_version: _,
-        generation: _,
-        owner_fence_epoch: _,
-        halted: _,
-        armed: _,
-    ) = take held
+    held.on_drop = None
+    let WatermarkPublisher(pub_handle: _, current: _, on_drop: _) = take held
+}
+
+@test
+fn watermark_halt_keeps_durable_fence() -> Result[(), ()] {
+    for explicit in [false, true] {
+        let (take publisher, take reader) = result.unwrap(new_watermark_register(7u64))
+        let mut w = take publisher
+        watermark_publish_version(mut w, 41u64)
+        let _ = watermark_bump_fence(mut w)
+        watermark_publish_version(mut w, 42u64)
+        let _ = watermark_bump_fence(mut w)
+        if explicit {
+            watermark_halt(mut w)
+            watermark_publish_version(mut w, 43u64)
+        }
+        let _ = take w
+        let got = posted.read(reader)
+        assert(got.value.halted && got.value.generation == 7u64)
+        assert(got.value.durable_version == 42u64 && got.value.owner_fence_epoch == 2u64)
+    }
+    Ok(())
 }
 
 fn new_lifecycle_register() -> (core.Publisher[ServeLifecycle], core.Reader[ServeLifecycle]) {
@@ -167,7 +155,7 @@ fn publish_serve_lifecycle(
 }
 
 fn new_pub_round_register() -> (core.Publisher[PubRoundState], core.Reader[PubRoundState]) {
-    posted.new(shared.new(PubRoundState(round: 0u64, halted: false)))
+    posted.new(shared.new(PubRoundState(round: 0u64)))
 }
 
 const SERVE_TO_HEAD_CAP: u64 = 65u64
@@ -1473,7 +1461,7 @@ fn pre_issue_queue_deliveries(
     mut queued: List[QueueDelivery],
 ) -> Result[(), store.Error] {
     let fence_epoch = match view ports.posted_watermark {
-        Some(w) => w.owner_fence_epoch,
+        Some(w) => w.current.owner_fence_epoch,
         None => 0u64,
     }
     let mut i = 0u64

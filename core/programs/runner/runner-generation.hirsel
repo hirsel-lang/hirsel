@@ -79,11 +79,11 @@ type Generations[G: send, H: shareable + inert + send, A: send]: send {
     http_claims: Option[HttpClaimStore[G]],
 }
 
-type GenerationRetire[G: send]: send {
-    handle: u64,
-    sessions: Option[SessionSwitch[G]],
-    applied: Sender[()],
-}
+type GenerationRetire[
+    G: send,
+]: send =
+    GenerationRetire(handle: u64, sessions: Option[SessionSwitch[G]], applied: Sender[()])
+    | UnpublishedRetire(u64)
 
 type PublisherGeneration[G: send, H: shareable + inert + send]: send {
     registry: Registry[G, H],
@@ -97,7 +97,17 @@ type PublisherGenerations[
 ] = Receiver[Box[PublisherGeneration[G, H]]]
 
 fn retire_generation[G: send](take retire: GenerationRetire[G]) waits {
-    let GenerationRetire(handle, sessions: take serving, applied: take applied) = take retire
+    let (handle, take serving, take applied) = match take retire {
+        UnpublishedRetire(previous) => {
+            release_bindings(previous)
+            return
+        },
+        GenerationRetire(
+            handle,
+            sessions: take serving,
+            applied: take applied,
+        ) => (handle, take serving, take applied),
+    }
     match take serving {
         Some(
             LocalSessions(
@@ -288,6 +298,45 @@ fn generation_in_flight[G: send, H: shareable + inert + send](head: Head[G, H]) 
     }
 }
 
+fn publish_generation[G: send, H: shareable + inert + send, A: send](
+    mut head: Head[G, H],
+    ports: Generations[G, H, A],
+    handle: u64,
+    clock: Clock,
+    deadline: u64,
+    take published: Receiver[Sender[()]],
+    take http: Option[HttpPlan[A]],
+    take grants: Option[(Sender[Registry[G, H]], Registry[G, H])],
+) -> Result[Sender[()], store.Error] waits {
+    let Ok(take applied) = channel.receive_until(published, At(clock, deadline)) else {
+        return Error(Lost)
+    }
+    // The activation commits outside a write group. Release its snapshot before
+    // Regenerate so changed queries and new subscribers see the same durable cut.
+    upkeep_release(mut head)?
+    if let Error(_) = generation_grants(head.r, handle) {
+        return Error(Lost)
+    }
+    // The serving task takes the successor before the sessions regenerate, so
+    // the front moves to it before the replaced generation can be released.
+    if let Some(take plan) = take http {
+        if let Some((rebind, link)) = ports.http {
+            if let Some(claims_store) = view ports.http_claims {
+                (link.register)(claims_store, handle, head.r.t.keyed)
+            }
+            (rebind.ops.send)(rebind, head.db, (link.data)(head.r), take plan)?
+        }
+    }
+    // Queue the grant projection before Serve can announce the switch on
+    // its FIFO to ingress. A refused candidate never enters this slot.
+    if let Some((take to, take registry)) = take grants {
+        if let Error(_) = channel.send(to, take registry) {
+            return Error(Lost)
+        }
+    }
+    Ok(take applied)
+}
+
 fn switch_generation[G: send, H: shareable + inert + send, A: send](
     mut head: Head[G, H],
     mut state: HeadLoop,
@@ -415,62 +464,60 @@ fn switch_generation[G: send, H: shareable + inert + send, A: send](
             }
             // try_send-drop-ok: requester-owned reply; failure means it gave up
             let _ = channel.try_send(answer, Ok(version))
-            // The host's dispatch finds this generation only after it published the
-            // checkout and routes. No Registry moves and no write resumes before that.
-            let Ok(
-                take applied,
-            ) = channel.receive_until(published, At(control.clock, deadline)) else {
-                return Error(Lost)
-            }
-            // The activation commits outside a write group. Release its snapshot before
-            // Regenerate so changed queries and new subscribers see the same durable cut.
-            upkeep_release(mut head)?
-            if let Error(_) = generation_grants(next, handle) {
-                return Error(Lost)
-            }
             head.r = take next
             head.r.activation = handle
             if let Some(mut history) = head.desk.history {
                 history.scope.activation = version
             }
             restamp_triggers(mut head, take stamp)
-            // The serving task takes the successor before the sessions regenerate, so
-            // the front moves to it before the replaced generation can be released.
-            if let Some(take plan) = take http {
-                if let Some((rebind, link)) = ports.http {
-                    if let Some(claims_store) = view ports.http_claims {
-                        (link.register)(claims_store, handle, head.r.t.keyed)
-                    }
-                    (rebind.ops.send)(rebind, head.db, (link.data)(head.r), take plan)?
-                }
-            }
-            // Queue the grant projection before Serve can announce the switch on
-            // its FIFO to ingress. A refused candidate never enters this slot.
-            if let Some((take to, take registry)) = take grants {
-                if let Error(_) = channel.send(to, take registry) {
-                    return Error(Lost)
-                }
+            let previous = replace(mut state.serving, handle)
+            let publication = publish_generation(
+                mut head,
+                ports,
+                handle,
+                control.clock,
+                deadline,
+                take published,
+                take http,
+                take grants,
+            )
+            let applied = match take publication {
+                Ok(take ack) => take ack,
+                Error(take why) => {
+                    state.closed = true
+                    let retired: GenerationRetire[G] = UnpublishedRetire(previous)
+                    retire_generation(take retired)
+                    resume_generation_writes(mut head, mut state, control)
+                    return Error(take why)
+                },
             }
             let retired = GenerationRetire(
-                handle: replace(mut state.serving, handle),
+                handle: previous,
                 sessions: take serving,
                 applied: take applied,
             )
-            match channel.send(
+            let switched: Result[
+                (),
+                store.Error,
+            ] = match channel.send(
                 ports.publisher,
                 box.new(PublisherGeneration(registry: take queries, handle, retire: take retired)),
             ) {
-                Ok(()) => {
-                    let _ = send_input(head.out, Regenerate)
+                Ok(()) => match send_input(head.out, Regenerate) {
+                    Ok(()) => transfer_parked_claims(mut head),
+                    Error(_) => Error(Lost),
                 },
-                Error(Closed(take unsent)) => {
-                    let PublisherGeneration(retire: take kept, ..) = box.unbox(take unsent)
-                    retire_generation(take kept)
+                Error(Closed(_)) => {
+                    let retired: GenerationRetire[G] = UnpublishedRetire(previous)
+                    retire_generation(take retired)
+                    Error(Lost)
                 },
             }
-            transfer_parked_claims(mut head)?
+            if result.is_err(switched) {
+                state.closed = true
+            }
             resume_generation_writes(mut head, mut state, control)
-            Ok(())
+            take switched
         },
         Error(InstallUncertain(take problem)) => {
             // try_send-drop-ok: requester-owned reply; failure means it gave up
