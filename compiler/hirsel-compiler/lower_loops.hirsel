@@ -60,11 +60,13 @@ type Bound: plain {
     limit: u64
 }
 
+type LoopStep: plain = FixedStep(u64) | InvariantStep(u64)
+
 // A loop that runs while `count + lead <= limit`, `count` being parameter `at` of its head.
 type Counted: plain {
     at: u64,
     count: u64,
-    step: u64,
+    step: LoopStep,
     lead: u64,
     limit: u64,
     // The edge that stays in the loop.
@@ -1214,46 +1216,89 @@ fn counted_noted(
     if at == PR_NONE {
         return None
     }
+    let mut fixed = true
     let mut step = 0u64
     for e in q.back {
         let next = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + at])
         if s.root[next] != count || step != 0 && s.offset[next] != step {
-            return None
+            fixed = false
+            break
         }
         step = s.offset[next]
     }
-    if step == 0 {
+    if fixed {
+        if step == 0 {
+            return None
+        }
+        if step > LOOP_REACH {
+            if option.is_some(view notes) {
+                note_decision(
+                    mut notes,
+                    place_of(b, cmp_i),
+                    "direct_check",
+                    "missed",
+                    "loops",
+                    "loop_reach_exceeded",
+                    Profitability,
+                    evidence_cap("step", step, LOOP_REACH),
+                    4,
+                    0,
+                    0,
+                    "reduce loop step or raise LOOP_REACH",
+                    "loops.reach_cap",
+                    "counted_loop",
+                )
+            }
+            return None
+        }
+        return Some(Counted(
+            at: at,
+            count: count,
+            step: FixedStep(step),
+            lead: lead,
+            limit: large,
+            stay: stay,
+            wraps: step > 1 || !strict,
+        ))
+    }
+    if b.task_base != 0 || list.len(q.back) != 1 || ty != ir.U64 || strict || lead != 0 {
         return None
     }
-    if step > LOOP_REACH {
-        if option.is_some(view notes) {
-            note_decision(
-                mut notes,
-                place_of(b, cmp_i),
-                "direct_check",
-                "missed",
-                "loops",
-                "loop_reach_exceeded",
-                Profitability,
-                evidence_cap("step", step, LOOP_REACH),
-                4,
-                0,
-                0,
-                "reduce loop step or raise LOOP_REACH",
-                "loops.reach_cap",
-                "counted_loop",
-            )
-        }
+    let next = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + at])
+    let next_def = u.def[next]
+    if next_def == PR_NONE {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.U64,
+        left: add_l,
+        right: add_r,
+        fail: Some(_),
+        ..,
+    ) = b.insts[next_def] else {
+        return None
+    }
+    let lv = ir.value_name(add_l)
+    let rv = ir.value_name(add_r)
+    let step_val = if lv == count {
+        rv
+    } else if rv == count {
+        lv
+    } else {
+        return None
+    }
+    if u.within[step_val] || s.root[step_val] == PR_NONE {
         return None
     }
     Some(Counted(
         at: at,
         count: count,
-        step: step,
-        lead: lead,
+        step: InvariantStep(step_val),
+        lead: 0,
         limit: large,
         stay: stay,
-        wraps: step > 1 || !strict,
+        wraps: true,
     ))
 }
 
@@ -1323,6 +1368,8 @@ type Front {
     // The greatest count, and in a task the limit the copy's head tests for it.
     last: u64,
     bound: u64,
+    floor: u64,
+    tested_floor: u64,
     // Where the loop starts when a test refuses its range or the copy ends.
     home: u64,
     origin: ir.Origin
@@ -1381,6 +1428,8 @@ fn fresh_front(b: ir.Body, q: Turning) -> Front {
         params: ir.empty_list(),
         last: PR_NONE,
         bound: PR_NONE,
+        floor: 0,
+        tested_floor: 0,
         home: q.head,
         origin: if head.insts.len == 0 {
             ir.origin(0, false, 0)
@@ -1468,7 +1517,7 @@ fn try_split(
     }
     if t == q.head {
         if let Some((stream, work)) = lane_work(b, s, q, u, c, g, walked, settled) {
-            test_due(b, s, u, mut g, mut w)
+            test_due(b, s, u, c, mut g, mut w)
             vector_prefix(b, s, u, c, stream, work, mut g, mut w)
             if option.is_some(view notes) {
                 let reason = match work {
@@ -1506,9 +1555,16 @@ fn try_split(
     }
     // The count passes its limit without wrapping, or the copy would go round again.
     if c.wraps {
-        owe(mut g, Line(from: PR_NONE, scale: 1, offset: c.step + c.lead), PR_NONE)
+        match c.step {
+            FixedStep(step) => {
+                owe(mut g, Line(from: PR_NONE, scale: 1, offset: step + c.lead), PR_NONE)
+            }
+            InvariantStep(step_val) => {
+                owe(mut g, Line(from: step_val, scale: 1, offset: c.lead), PR_NONE)
+            }
+        }
     }
-    test_due(b, s, u, mut g, mut w)
+    test_due(b, s, u, c, mut g, mut w)
     if t != q.head || !wide_moves(b, s, q, u, c, walked, mut g, mut w, mut notes) {
         let params = clone(g.params)
         let into = fresh_edge(mut w, list.len(w.blocks) + 1, params)
@@ -1540,7 +1596,7 @@ fn wide_moves(
     mut w: ir.Body,
     mut notes: Option[Asker],
 ) -> bool {
-    if c.step != 1 {
+    let FixedStep(1) = c.step else {
         return false
     }
     let first: u64 = int.widen(b.blocks[q.head].params.start)
@@ -1821,7 +1877,7 @@ fn front_constant(mut w: ir.Body, mut g: Front, bits: u64) -> u64 {
 
 fn front_word(mut w: ir.Body, mut g: Front, op: ir.BinaryOp, l: u64, x: u64) -> u64 {
     let r = fresh_value(mut w)
-    let ty = if op == ir.Shr || op == ir.Shl {
+    let ty = if op == ir.Shr || op == ir.Shl || op == ir.Div {
         ir.U64
     } else {
         ir.I64
@@ -1957,6 +2013,9 @@ fn counted_line(
     v: u64,
     depth: u64,
 ) -> Option[Line] {
+    if let InvariantStep(step_val) = c.step && v == step_val {
+        return Some(Line(from: step_val, scale: 0, offset: 0))
+    }
     let root = s.root[v]
     let offset = s.offset[v]
     if offset > LOOP_REACH {
@@ -2016,9 +2075,21 @@ fn bound_of(
     c: Counted,
     g: Front,
     i: u64,
-) -> Option[(Line, u64, bool)] {
+) -> Option[(Line, u64, bool, u64)] {
     if let ir.Binary(op: ir.Sub, ty: ir.U64, left: l, right: x, fail: Some(_), ..) = b.insts[i] {
-        return bound_by(b, s, u, c, g, ir.value_name(x), ir.value_name(l), 0, true)
+        if let Some(
+            (line, limit, holds),
+        ) = bound_by(b, s, u, c, g, ir.value_name(x), ir.value_name(l), 0, true) {
+            return Some((line, limit, holds, 0))
+        }
+        let sub = ir.value_name(x)
+        if ir.value_name(l) == c.count
+            && s.root[sub] == PR_NONE
+            && s.offset[sub] > 0
+            && s.offset[sub] <= LOOP_REACH {
+            return Some((Line(from: PR_NONE, scale: 0, offset: 0), PR_NONE, true, s.offset[sub]))
+        }
+        return None
     }
     let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[i] else {
         return None
@@ -2034,8 +2105,8 @@ fn bound_of(
         } else {
             0
         }
-        if let Some(found) = bound_by(b, s, u, c, g, small, large, more, !fails) {
-            return Some(found)
+        if let Some((line, limit, holds)) = bound_by(b, s, u, c, g, small, large, more, !fails) {
+            return Some((line, limit, holds, 0))
         }
         // `small <= from - const`, as emitted by `range_within(at, count, len)`.
         if u.def[large] != PR_NONE {
@@ -2050,7 +2121,7 @@ fn bound_of(
                 let sub = ir.value_name(x)
                 if s.root[sub] == PR_NONE && s.offset[sub] <= LOOP_REACH {
                     if let Some(
-                        found,
+                        (line, limit, holds),
                     ) = bound_by(
                         b,
                         s,
@@ -2062,7 +2133,7 @@ fn bound_of(
                         more + s.offset[sub],
                         !fails,
                     ) {
-                        return Some(found)
+                        return Some((line, limit, holds, 0))
                     }
                 }
             }
@@ -2080,7 +2151,7 @@ fn bound_of(
                 let add = ir.value_name(x)
                 if s.root[add] == PR_NONE && s.offset[add] <= LOOP_REACH {
                     if let Some(
-                        found,
+                        (line, limit, holds),
                     ) = bound_by(
                         b,
                         s,
@@ -2092,7 +2163,27 @@ fn bound_of(
                         more + s.offset[add],
                         !fails,
                     ) {
-                        return Some(found)
+                        return Some((line, limit, holds, 0))
+                    }
+                }
+            }
+            if let ir.Binary(
+                op: ir.Sub,
+                left: inner,
+                right: x,
+                fail: sub_fail,
+                ty: ty,
+                ..,
+            ) = b.insts[
+                u.def[small]
+            ] && (ty == ir.U64 || ty == ir.I64 && sub_fail == None)
+                && ir.value_name(inner) == c.count {
+                let sub = ir.value_name(x)
+                if s.root[sub] == PR_NONE && s.offset[sub] > 0 && s.offset[sub] <= more {
+                    if let Some(
+                        (line, limit, holds),
+                    ) = bound_by(b, s, u, c, g, c.count, large, more - s.offset[sub], !fails) {
+                        return Some((line, limit, holds, s.offset[sub]))
                     }
                 }
             }
@@ -2113,7 +2204,12 @@ fn bound_of(
         }
         if ty == ir.I64 || ty == ir.U64 {
             let left = s.offset[small] + more
-            return bound_by(b, s, u, c, g, ir.value_name(x), ir.value_name(from), left, !fails)
+            if let Some(
+                (line, limit, holds),
+            ) = bound_by(b, s, u, c, g, ir.value_name(x), ir.value_name(from), left, !fails) {
+                return Some((line, limit, holds, 0))
+            }
+            return None
         }
     }
     None
@@ -2178,9 +2274,14 @@ fn owe(mut g: Front, line: Line, limit: u64) {
 }
 
 // Tests every bound still owed, at the greatest count and without wrapping.
-fn test_due(b: ir.Body, s: Sums, u: Turned, mut g: Front, mut w: ir.Body) {
+fn test_due(b: ir.Body, s: Sums, u: Turned, c: Counted, mut g: Front, mut w: ir.Body) {
     let due = replace(mut g.due, ir.empty_list())
     let mut all = PR_NONE
+    if g.floor > g.tested_floor {
+        let floor = front_constant(mut w, mut g, g.floor)
+        front_less(mut w, mut g, floor, ir.value_name(g.params[c.at]), mut all)
+        g.tested_floor = g.floor
+    }
     for x in due {
         let line = x.line
         let mut room = 0u64
@@ -2196,7 +2297,9 @@ fn test_due(b: ir.Body, s: Sums, u: Turned, mut g: Front, mut w: ir.Body) {
         }
         if line.from != PR_NONE {
             let from = carry(b, s, u, mut g, mut w, line.from)
-            front_less(mut w, mut g, from, room, mut all)
+            if x.limit != PR_NONE || line.offset > 0 {
+                front_less(mut w, mut g, from, room, mut all)
+            }
             room = front_word(mut w, mut g, ir.Sub, room, from)
         }
         if line.scale == 1 {
@@ -2247,7 +2350,7 @@ fn lead(
                     if !certain {
                         return true
                     }
-                    test_due(b, s, u, mut g, mut w)
+                    test_due(b, s, u, c, mut g, mut w)
                 }
                 if at.root >= SLOT_ROOTS {
                     if word.offset != 0 {
@@ -2269,8 +2372,11 @@ fn lead(
             if t == q.head {
                 return true
             }
-            if let Some((line, limit, holds)) = bound_of(b, s, u, c, g, i) {
+            if let Some((line, limit, holds, floor)) = bound_of(b, s, u, c, g, i) {
                 owe(mut g, line, limit)
+                if floor > g.floor {
+                    g.floor = floor
+                }
                 settled[i] = Some(holds)
             }
             true
@@ -2280,10 +2386,15 @@ fn lead(
                 return first_sum(b, s, q, c, r, ty, mut g, mut w)
             }
             if op == ir.Sub {
-                let Some((line, limit, _)) = bound_of(b, s, u, c, g, i) else {
+                let Some((line, limit, _, floor)) = bound_of(b, s, u, c, g, i) else {
                     return false
                 }
-                owe(mut g, line, limit)
+                if line.scale != 0 || line.from != PR_NONE || line.offset != 0 {
+                    owe(mut g, line, limit)
+                }
+                if floor > g.floor {
+                    g.floor = floor
+                }
                 settled[i] = Some(true)
                 return true
             }
@@ -2345,49 +2456,76 @@ fn start_count(
     } else {
         LOOP_TURNS
     }
-    let more = c.step * (turns - 1)
-    if s.root[c.limit] == PR_NONE && s.offset[c.limit] < c.lead + more {
-        return false
+    match c.step {
+        InvariantStep(step_val) => {
+            if b.task_base != 0 || c.lead != 0 {
+                return false
+            }
+            if s.root[c.limit] == PR_NONE && s.offset[c.limit] < turns - 1 {
+                return false
+            }
+            let count = ir.value_name(g.params[c.at])
+            let limit = carry(b, s, u, mut g, mut w, c.limit)
+            let one = front_constant(mut w, mut g, 1)
+            let mut ok = PR_NONE
+            front_less(mut w, mut g, count, limit, mut ok)
+            front_less(mut w, mut g, one, step_val, mut ok)
+            front_test(mut w, mut g, ok)
+            let span = front_word(mut w, mut g, ir.Sub, limit, count)
+            let div = front_constant(mut w, mut g, turns - 1)
+            let max_step = front_word(mut w, mut g, ir.Div, span, div)
+            let mut enough = PR_NONE
+            front_less(mut w, mut g, step_val, max_step, mut enough)
+            front_test(mut w, mut g, enough)
+            g.last = limit
+            return true
+        }
+        FixedStep(step) => {
+            let more = step * (turns - 1)
+            if s.root[c.limit] == PR_NONE && s.offset[c.limit] < c.lead + more {
+                return false
+            }
+            let count = ir.value_name(g.params[c.at])
+            let limit = carry(b, s, u, mut g, mut w, c.limit)
+            let least = front_constant(mut w, mut g, c.lead + more)
+            let mut all = PR_NONE
+            if b.task_base != 0 {
+                // A short range in a task goes no further than the first test. The second refuses a
+                // length that wrapped.
+                let length = front_word(mut w, mut g, ir.Sub, limit, count)
+                let long = fresh_value(mut w)
+                ir.push(
+                    mut g.insts,
+                    ir.Compare(
+                        op: ir.Le,
+                        ty: ir.I64,
+                        result: long,
+                        left: value_of(least),
+                        right: value_of(length),
+                    ),
+                )
+                front_test(mut w, mut g, ir.value_name(long))
+                front_less(mut w, mut g, count, limit, mut all)
+            } else {
+                front_less(mut w, mut g, least, limit, mut all)
+                let top = front_word(mut w, mut g, ir.Sub, limit, least)
+                front_less(mut w, mut g, count, top, mut all)
+            }
+            front_test(mut w, mut g, all)
+            let lead = front_constant(mut w, mut g, c.lead)
+            let mut last = front_word(mut w, mut g, ir.Sub, limit, lead)
+            if b.task_base != 0 {
+                stop_at_tick(c, step, last, lead, mut g, mut w)
+                return true
+            }
+            if step > 1 && step & (step - 1) == 0 {
+                let span = front_word(mut w, mut g, ir.Sub, last, count)
+                let mask = front_constant(mut w, mut g, step - 1)
+                let short = front_word(mut w, mut g, ir.BitAnd, span, mask)
+                last = front_word(mut w, mut g, ir.Sub, last, short)
+            }
+            g.last = last
+            true
+        }
     }
-    let count = ir.value_name(g.params[c.at])
-    let limit = carry(b, s, u, mut g, mut w, c.limit)
-    let least = front_constant(mut w, mut g, c.lead + more)
-    let mut all = PR_NONE
-    if b.task_base != 0 {
-        // A short range in a task goes no further than the first test. The second refuses a
-        // length that wrapped.
-        let length = front_word(mut w, mut g, ir.Sub, limit, count)
-        let long = fresh_value(mut w)
-        ir.push(
-            mut g.insts,
-            ir.Compare(
-                op: ir.Le,
-                ty: ir.I64,
-                result: long,
-                left: value_of(least),
-                right: value_of(length),
-            ),
-        )
-        front_test(mut w, mut g, ir.value_name(long))
-        front_less(mut w, mut g, count, limit, mut all)
-    } else {
-        front_less(mut w, mut g, least, limit, mut all)
-        let top = front_word(mut w, mut g, ir.Sub, limit, least)
-        front_less(mut w, mut g, count, top, mut all)
-    }
-    front_test(mut w, mut g, all)
-    let lead = front_constant(mut w, mut g, c.lead)
-    let mut last = front_word(mut w, mut g, ir.Sub, limit, lead)
-    if b.task_base != 0 {
-        stop_at_tick(c, last, lead, mut g, mut w)
-        return true
-    }
-    if c.step > 1 && c.step & (c.step - 1) == 0 {
-        let span = front_word(mut w, mut g, ir.Sub, last, count)
-        let mask = front_constant(mut w, mut g, c.step - 1)
-        let short = front_word(mut w, mut g, ir.BitAnd, span, mask)
-        last = front_word(mut w, mut g, ir.Sub, last, short)
-    }
-    g.last = last
-    true
 }
