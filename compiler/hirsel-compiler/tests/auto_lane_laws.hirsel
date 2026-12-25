@@ -603,3 +603,448 @@ fn check_list_loans() {
     }
     assert(differences)
 }
+
+type XmmMulRun {
+    xmm: List[List[u32]],
+    movaps: u64,
+    shufps_88: u64,
+    pshufd_d8: u64,
+}
+
+fn xmm_mul_exec(code: Bytes, init: List[List[u32]]) -> XmmMulRun {
+    let mut xmm: List[List[u32]] = clone(init)
+    let mut pc = 0u64
+    let mut movaps = 0u64
+    let mut shufps_88 = 0u64
+    let mut pshufd_d8 = 0u64
+    while pc < list.len(code) {
+        let mut legacy = 0u8
+        if code[pc] == 0x66 || code[pc] == 0xF2 || code[pc] == 0xF3 {
+            legacy = code[pc]
+            pc += 1
+        }
+        let mut rx = 0u64
+        let mut bx = 0u64
+        if code[pc] >= 0x40 && code[pc] <= 0x4F {
+            let rex = code[pc]
+            assert((rex & 0x0A) == 0)
+            rx = int.widen((rex >> 2) & 1)
+            bx = int.widen(rex & 1)
+            pc += 1
+        }
+        assert(code[pc] == 0x0F)
+        let op = code[pc + 1]
+        let m = code[pc + 2]
+        assert(m >> 6 == 3)
+        let dst = int.widen((m >> 3) & 7) | (rx << 3)
+        let src = int.widen(m & 7) | (bx << 3)
+        pc += 3
+        if op == 0x28 {
+            assert(legacy == 0)
+            xmm[dst] = clone(xmm[src])
+            movaps += 1
+        } else if op == 0x70 {
+            assert(legacy == 0x66)
+            let imm = code[pc]
+            pc += 1
+            let s = clone(xmm[src])
+            let mut out: List[u32] = []
+            for k in 0u8 .. 4u8 {
+                let pick: u64 = int.widen((imm >> (2u8 * k)) & 3u8)
+                list.push(mut out, s[pick])
+            }
+            xmm[dst] = take out
+            if imm == 0xD8 {
+                pshufd_d8 += 1
+            } else {
+                assert(imm == 0xF5)
+            }
+        } else if op == 0xF4 {
+            assert(legacy == 0x66)
+            let a = clone(xmm[dst])
+            let b = clone(xmm[src])
+            let p0 = int.widen::[u32, u64](a[0]) * int.widen::[u32, u64](b[0])
+            let p2 = int.widen::[u32, u64](a[2]) * int.widen::[u32, u64](b[2])
+            xmm[
+                dst
+            ] = [int.truncate(p0), int.truncate(p0 >> 32), int.truncate(p2), int.truncate(p2 >> 32)]
+        } else if op == 0xC6 {
+            // Unprefixed SHUFPS only: 0x66 would decode as SHUFPD on 64-bit lanes.
+            assert(legacy == 0)
+            let imm = code[pc]
+            pc += 1
+            assert(imm == 0x88)
+            let a = clone(xmm[dst])
+            let b = clone(xmm[src])
+            xmm[
+                dst
+            ] = [
+                a[int.widen(imm & 3u8)],
+                a[int.widen((imm >> 2u8) & 3u8)],
+                b[int.widen((imm >> 4u8) & 3u8)],
+                b[int.widen((imm >> 6u8) & 3u8)],
+            ]
+            shufps_88 += 1
+        } else {
+            fail("unexpected opcode in multiply_lanes: \(op)")
+        }
+    }
+    XmmMulRun(xmm: take xmm, movaps: movaps, shufps_88: shufps_88, pshufd_d8: pshufd_d8)
+}
+
+fn isolate_pack_mul_x86(d: u8, l: u8, r: u8) -> Bytes {
+    let mut base = frame_plan(0, 0)
+    base.blocks[1].ops = [machine.Ret]
+    let base_code = code_of(encoded(base, 0, 0))
+    let mut p = frame_plan(0, 0)
+    p.blocks[1]
+        .ops = [
+        machine.Pack(op: machine.PackMulI32, count: None, dst: 16 + d, left: 16 + l, right: 16 + r),
+        machine.Ret,
+    ]
+    let full = code_of(encoded(p, 0, 0))
+    let _ = decoded(full)
+    let mut pre = 0u64
+    while pre < list.len(base_code) && pre < list.len(full) && base_code[pre] == full[pre] {
+        pre += 1
+    }
+    let suf = list.len(base_code) - pre
+    assert(list.len(full) > list.len(base_code))
+    assert(
+        list.slice(full, list.len(full) - suf, list.len(full))
+            == list.slice(base_code, pre, list.len(base_code)),
+    )
+    let seq = clone(list.slice(full, pre, list.len(full) - suf))
+    let _ = decoded(seq)
+    seq
+}
+
+@test
+fn x86_multiply_lanes_executes_all_register_aliases_and_high_regs() {
+    let tuples: List[(u8, u8, u8)] = [
+        // dst == a (low, high, and scratch right = xmm15)
+        (2, 2, 3),
+        (8, 8, 9),
+        (12, 12, 14),
+        (3, 3, 15),
+        (10, 10, 15),
+        // dst == b (low, high, scratch left = xmm0, and xmm15)
+        (3, 2, 3),
+        (9, 8, 9),
+        (14, 12, 14),
+        (3, 0, 3),
+        (11, 0, 11),
+        (4, 15, 4),
+        // squares (a == b, dst != a and dst == a == b)
+        (4, 2, 2),
+        (10, 8, 8),
+        (2, 0, 0),
+        (13, 15, 15),
+        (0, 9, 9),
+        (2, 2, 2),
+        (9, 9, 9),
+        (14, 14, 14),
+        (0, 0, 0),
+        // all distinct (low, high, mixed, scratch dst/inputs)
+        (4, 2, 3),
+        (10, 8, 9),
+        (14, 2, 12),
+        (0, 2, 3),
+        (0, 8, 9),
+        (5, 0, 15),
+        (11, 0, 15),
+        (0, 0, 15),
+    ]
+    let pairs: List[
+        (List[u32], List[u32]),
+    ] = [
+        ([3u32, 7u32, 11u32, 13u32], [17u32, 19u32, 23u32, 29u32]),
+        (
+            [0x80000001u32, 0xFFFFFFFFu32, 0x7FFFFFFFu32, 0x00010001u32],
+            [0x80000003u32, 0xFFFFFFFFu32, 0x00010003u32, 0xFFFF0001u32],
+        ),
+        (
+            [0xDEADBEEFu32, 0x00000000u32, 0xCAFEBABEu32, 0x80000000u32],
+            [0x12345679u32, 0xFFFFFFFFu32, 0x9E3779B1u32, 0x00000003u32],
+        ),
+        (
+            [0x13579BDFu32, 0x2468ACE1u32, 0x80000005u32, 0xFFFFFFFDu32],
+            [0xFEDCBA97u32, 0x00010000u32, 0x80000001u32, 0x00000001u32],
+        ),
+    ]
+    for (d, l, r) in tuples {
+        let code = isolate_pack_mul_x86(d, l, r)
+        assert(list.len(code) <= 40)
+        let in_place = (d >= 2 && d <= 14 && (d == l || d == r)) || l == 0
+        for (va, vb) in pairs {
+            let mut init: List[List[u32]] = []
+            for k in 0u32 .. 16u32 {
+                let base = 0xA1000000u32 + k * 0x01010101u32
+                list.push(mut init, [base, base + 1u32, base + 2u32, base + 3u32])
+            }
+            init[int.widen(l)] = clone(va)
+            let rhs = if l == r {
+                clone(va)
+            } else {
+                clone(vb)
+            }
+            init[int.widen(r)] = clone(rhs)
+            let ran = xmm_mul_exec(code, init)
+            assert(ran.shufps_88 == 1 && ran.pshufd_d8 == 1)
+            assert(
+                ran.movaps
+                    == (
+                        if in_place {
+                            0
+                        } else {
+                            1
+                        }
+                    ),
+            )
+            for lane in 0u64 .. 4u64 {
+                let want = int.wrapping_mul(va[lane], rhs[lane])
+                assert(ran.xmm[int.widen(d)][lane] == want)
+            }
+            // Non-scratch registers other than `d` must remain untouched.
+            for k in 2u64 .. 15u64 {
+                if k != int.widen(d) {
+                    assert(ran.xmm[k] == init[k])
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_scale_auto_vector_emits_two_shuffles_and_preserves_direct_check() {
+    let bodies = cost_bodies(AUTO_LANES)
+    let scale = auto_body(bodies[2])
+    assert(packs(scale, machine.PackMulI32) == 2)
+    let Ok((take p, _, take live)) = direct.native_selection(scale) else {
+        fail("selection refused")
+    }
+    assert(direct_check.native_plan(scale, p) == Ok(()))
+    let obj = result.unwrap(x86_64.encode_native(scale, live, take p, 0))
+    assert(direct_check.references([clone(obj)], 0) == Ok(()))
+    let code = code_of(obj)
+    let insns = decoded(code)
+    let mut shufps_88 = 0u64
+    let mut pshufd_d8 = 0u64
+    let mut punpckldq = 0u64
+    for insn in insns {
+        if insn.opcode == 0x0FC6 {
+            assert(code[insn.at] != 0x66)
+            if code[insn.at + insn.len - 1] == 0x88 {
+                shufps_88 += 1
+            }
+        } else if insn.opcode == 0x0F70 && code[insn.at + insn.len - 1] == 0xD8 {
+            pshufd_d8 += 1
+        } else if insn.opcode == 0x0F62 {
+            punpckldq += 1
+        }
+    }
+    assert(shufps_88 == 2 && pshufd_d8 == 2 && punpckldq == 0)
+}
+
+fn native_scale_u32(mut xs: List[u32], by: u32) {
+    for i in 0u64 .. list.len(xs) {
+        xs[i] = int.wrapping_mul(xs[i], by)
+    }
+}
+
+// Leaf function holding 10 live Simd[u32, 4] values across multiplies so the allocator uses high
+// XMM registers (xmm8..xmm14) on x86-64 without spilling across a call.
+fn high_xmm_mul_leaf(xs: List[u32], mut dst: List[u32]) {
+    let v0: Simd[u32, 4] = list.lanes(xs, 0)
+    let v1: Simd[u32, 4] = list.lanes(xs, 4)
+    let v2: Simd[u32, 4] = list.lanes(xs, 8)
+    let v3: Simd[u32, 4] = list.lanes(xs, 12)
+    let v4: Simd[u32, 4] = list.lanes(xs, 16)
+    let v5: Simd[u32, 4] = list.lanes(xs, 20)
+    let v6: Simd[u32, 4] = list.lanes(xs, 24)
+    let v7: Simd[u32, 4] = list.lanes(xs, 28)
+    let v8: Simd[u32, 4] = list.lanes(xs, 32)
+    let v9: Simd[u32, 4] = list.lanes(xs, 36)
+    let p0 = simd.wrapping_mul(v0, v1)
+    let p1 = simd.wrapping_mul(v2, v3)
+    let p2 = simd.wrapping_mul(v4, v5)
+    let p3 = simd.wrapping_mul(v6, v7)
+    let p4 = simd.wrapping_mul(v8, v9)
+    let q0 = simd.wrapping_mul(p0, v8)
+    let q1 = simd.wrapping_mul(v9, p1)
+    let q2 = simd.wrapping_mul(p2, p2)
+    let q3 = simd.wrapping_mul(p3, v0)
+    let q4 = simd.wrapping_mul(p4, v1)
+    let s0 = simd.wrapping_mul(v7, v7)
+    list.set_lanes(mut dst, 0, q0)
+    list.set_lanes(mut dst, 4, q1)
+    list.set_lanes(mut dst, 8, q2)
+    list.set_lanes(mut dst, 12, q3)
+    list.set_lanes(mut dst, 16, q4)
+    list.set_lanes(mut dst, 20, s0)
+    list.set_lanes(mut dst, 24, simd.wrapping_mul(v2, v6))
+    list.set_lanes(mut dst, 28, simd.wrapping_mul(v3, v5))
+    list.set_lanes(mut dst, 32, simd.wrapping_mul(v4, v9))
+}
+
+fn simd_lanes4(v: Simd[u32, 4]) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(4)
+    list.put_lanes(mut out, v, 4)
+    out
+}
+
+fn check_simd_mul_lanes(a: Simd[u32, 4], b: Simd[u32, 4], ea: List[u32], eb: List[u32]) {
+    let got = simd_lanes4(simd.wrapping_mul(a, b))
+    for k in 0u64 .. 4u64 {
+        assert(got[k] == int.wrapping_mul(ea[k], eb[k]))
+    }
+}
+
+@test
+fn native_simd_mul_u32_lanes_and_tail_guards() {
+    // 1. Direct 4-lane Simd[u32, 4] products: unequal factors, high bits, wrapping, squares,
+    //    live input preservation, and 10 live vectors to exercise high XMM registers xmm8..xmm14.
+    let v0_raw: List[u32] = [3u32, 7u32, 11u32, 13u32]
+    let v1_raw: List[u32] = [17u32, 19u32, 23u32, 29u32]
+    let v2_raw: List[u32] = [0x80000001u32, 0xFFFFFFFFu32, 0x7FFFFFFFu32, 0x00010001u32]
+    let v3_raw: List[u32] = [0x80000003u32, 0xFFFFFFFFu32, 0x00010003u32, 0xFFFF0001u32]
+    let v4_raw: List[u32] = [0xDEADBEEFu32, 0x00000000u32, 0xCAFEBABEu32, 0x80000000u32]
+    let v5_raw: List[u32] = [0x12345679u32, 0xFFFFFFFFu32, 0x9E3779B1u32, 0x00000003u32]
+    let v6_raw: List[u32] = [0x13579BDFu32, 0x2468ACE1u32, 0x80000005u32, 0xFFFFFFFDu32]
+    let v7_raw: List[u32] = [0xFEDCBA97u32, 0x00010000u32, 0x80000001u32, 0x00000001u32]
+    let v0: Simd[u32, 4] = list.lanes(v0_raw, 0)
+    let v1: Simd[u32, 4] = list.lanes(v1_raw, 0)
+    let v2: Simd[u32, 4] = list.lanes(v2_raw, 0)
+    let v3: Simd[u32, 4] = list.lanes(v3_raw, 0)
+    let v4: Simd[u32, 4] = list.lanes(v4_raw, 0)
+    let v5: Simd[u32, 4] = list.lanes(v5_raw, 0)
+    let v6: Simd[u32, 4] = list.lanes(v6_raw, 0)
+    let v7: Simd[u32, 4] = list.lanes(v7_raw, 0)
+    let mut acc0 = simd.wrapping_mul(v0, v1)
+    let mut acc1 = simd.wrapping_mul(v2, v3)
+    let acc2 = simd.wrapping_mul(v4, v5)
+    let acc3 = simd.wrapping_mul(v6, v7)
+    // In-place chains and squares while v0..v7 remain live across all operations.
+    acc0 = simd.wrapping_mul(acc0, v2)
+    acc1 = simd.wrapping_mul(v3, acc1)
+    let sq2 = simd.wrapping_mul(v2, v2)
+    let sq6 = simd.wrapping_mul(v6, v6)
+    let mut self_sq = v4
+    self_sq = simd.wrapping_mul(self_sq, self_sq)
+    // Keep v0..v7 and acc2/acc3 live after all multiplies to force high XMM homes.
+    check_simd_mul_lanes(v0, v1, v0_raw, v1_raw)
+    check_simd_mul_lanes(v2, v3, v2_raw, v3_raw)
+    check_simd_mul_lanes(v4, v5, v4_raw, v5_raw)
+    check_simd_mul_lanes(v6, v7, v6_raw, v7_raw)
+    let g0 = simd_lanes4(acc0)
+    let g1 = simd_lanes4(acc1)
+    let g2 = simd_lanes4(acc2)
+    let g3 = simd_lanes4(acc3)
+    let gs2 = simd_lanes4(sq2)
+    let gs6 = simd_lanes4(sq6)
+    let gs4 = simd_lanes4(self_sq)
+    for k in 0u64 .. 4u64 {
+        let want0 = int.wrapping_mul(int.wrapping_mul(v0_raw[k], v1_raw[k]), v2_raw[k])
+        let want1 = int.wrapping_mul(v3_raw[k], int.wrapping_mul(v2_raw[k], v3_raw[k]))
+        let want2 = int.wrapping_mul(v4_raw[k], v5_raw[k])
+        let want3 = int.wrapping_mul(v6_raw[k], v7_raw[k])
+        let wantsq2 = int.wrapping_mul(v2_raw[k], v2_raw[k])
+        let wantsq6 = int.wrapping_mul(v6_raw[k], v6_raw[k])
+        let wantsq4 = int.wrapping_mul(v4_raw[k], v4_raw[k])
+        assert(
+            g0[k] == want0
+                && g1[k] == want1
+                && g2[k] == want2
+                && g3[k] == want3
+                && gs2[k] == wantsq2
+                && gs6[k] == wantsq6
+                && gs4[k] == wantsq4,
+        )
+    }
+
+    // 2. Call-free leaf with 10 live vectors to exercise high XMM registers (xmm8..xmm14).
+    let mut leaf_in: List[u32] = list.with_capacity(40)
+    for i in 0u64 .. 40u64 {
+        let base: u32 = match i % 4 {
+            0 => 0x80000001u32,
+            1 => 0xFFFFFFFFu32,
+            2 => 0x7FFFFFFFu32,
+            _ => 0x00010003u32,
+        }
+        list.push(
+            mut leaf_in,
+            int.wrapping_add(base, int.wrapping_mul(int.truncate(i), 0x9E3779B1u32)),
+        )
+    }
+    let mut leaf_out: List[u32] = []
+    list.fill(mut leaf_out, 36, 0xA5A5A5A5u32)
+    high_xmm_mul_leaf(leaf_in, mut leaf_out)
+    for k in 0u64 .. 4u64 {
+        let p2 = int.wrapping_mul(leaf_in[16 + k], leaf_in[20 + k])
+        assert(
+            leaf_out[k]
+                == int.wrapping_mul(int.wrapping_mul(leaf_in[k], leaf_in[4 + k]), leaf_in[32 + k]),
+        )
+        assert(
+            leaf_out[4 + k]
+                == int.wrapping_mul(
+                    leaf_in[36 + k],
+                    int.wrapping_mul(leaf_in[8 + k], leaf_in[12 + k]),
+                ),
+        )
+        assert(leaf_out[8 + k] == int.wrapping_mul(p2, p2))
+        assert(
+            leaf_out[12 + k]
+                == int.wrapping_mul(int.wrapping_mul(leaf_in[24 + k], leaf_in[28 + k]), leaf_in[k]),
+        )
+        assert(
+            leaf_out[16 + k]
+                == int.wrapping_mul(
+                    int.wrapping_mul(leaf_in[32 + k], leaf_in[36 + k]),
+                    leaf_in[4 + k],
+                ),
+        )
+        assert(leaf_out[20 + k] == int.wrapping_mul(leaf_in[28 + k], leaf_in[28 + k]))
+        assert(leaf_out[24 + k] == int.wrapping_mul(leaf_in[8 + k], leaf_in[24 + k]))
+        assert(leaf_out[28 + k] == int.wrapping_mul(leaf_in[12 + k], leaf_in[20 + k]))
+        assert(leaf_out[32 + k] == int.wrapping_mul(leaf_in[16 + k], leaf_in[36 + k]))
+    }
+
+    // 3. Auto-vectorized scale loop across non-multiple-of-4 tail lengths and wrapping factors.
+    for n in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 9u64, 13u64, 16u64, 17u64, 33u64] {
+        for by in [3u32, 0x9E3779B1u32, 0x80000003u32, 0xFFFFFFFFu32] {
+            let mut xs: List[u32] = list.with_capacity(n + 4)
+            let mut want: List[u32] = list.with_capacity(n)
+            for i in 0u64 .. n {
+                let v: u32 = int.wrapping_add(
+                    int.wrapping_mul(int.truncate(i), 0x45D9F3Bu32),
+                    if i % 2 == 0 {
+                        0x80000001u32
+                    } else {
+                        0x00010003u32
+                    },
+                )
+                list.push(mut xs, v)
+                list.push(mut want, int.wrapping_mul(v, by))
+            }
+            native_scale_u32(mut xs, by)
+            assert(list.len(xs) == n)
+            for i in 0u64 .. n {
+                assert(xs[i] == want[i])
+            }
+        }
+    }
+
+    // 3. Verify exact scale workload answer 3^200 mod 2^32 == 2868424865 across all lanes + tail.
+    let mut ramp: List[u32] = list.with_capacity(13)
+    for i in 0u64 .. 13 {
+        list.push(mut ramp, int.truncate(i))
+    }
+    for _ in 0u32 .. 200u32 {
+        native_scale_u32(mut ramp, 3u32)
+    }
+    let pow3_200 = 2868424865u32
+    for i in 0u64 .. 13 {
+        assert(ramp[i] == int.wrapping_mul(int.truncate(i), pow3_200))
+    }
+}
