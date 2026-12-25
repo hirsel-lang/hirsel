@@ -56,7 +56,7 @@ theorem implements_of {subject : Body} {selector : String} {arity : Nat} {result
       ∀ (M : Host) (base sp back : U64) (regs : Regs) (m : Contents),
         Entry M (code.map (BitVec.ofNat 8)) base sp back args regs m →
         Exec M (steps args) (Returned sp back r.toBitVec clobbers regs m) regs m) :
-    Implements subject selector arity result code := by
+    Implements subject selector (.words arity) result code := by
   intro b holds
   unfold fits at holds
   obtain ⟨machine, holds⟩ := Bool.and_eq_true_iff.1 holds
@@ -65,6 +65,7 @@ theorem implements_of {subject : Body} {selector : String} {arity : Nat} {result
   split at holds
   · cases holds
   rename_i ev found
+  dsimp only at holds
   split at holds
   · cases holds
   rename_i vb valid
@@ -83,7 +84,7 @@ theorem failing_refused {b : EvidenceBundle} {selector : String} {arity : Nat} {
     {kind : FailKind} (found : Decode.findDefinition b selector = .ok ev)
     (valid : validateDefinition ev selector (List.replicate arity "u64") result = .ok vb)
     (count : args.length = arity) (fails : evalValid vb args = .failed kind) :
-    ¬ Admits b selector arity result code := by
+    ¬ Admits b selector (.words arity) result code := by
   rintro ⟨_, _, _, _, c⟩
   obtain ⟨ev', vb', r, found', valid', returned, _⟩ := c.returns args count
   cases found.symm.trans found'

@@ -1,12 +1,13 @@
 # Machine code that may replace a checked definition
 
-`HirselMachine` states when exact x86-64 bytes may stand in for a scalar definition of Hirsel's
-checked IR, and proves it for a replacement of `member.is_power_of_two` and one of the
-[example](example)'s `order.total`. The processor is [Rattle](https://github.com/anthropics/rattle)'s: its decoder and instruction semantics run the
-bytes. The reference is `CheckedIR.evalValid` on the definition that a build's evidence holds.
+`HirselMachine` states when exact x86-64 bytes may stand in for a definition of Hirsel's
+checked IR. Examples cover `member.is_power_of_two`, [order.total](example) and a
+[borrowed byte search](#a-borrowed-byte-search). The processor is [Rattle](https://github.com/anthropics/rattle)'s: its decoder and instruction semantics run the
+bytes. The reference runs on the definition that a build's evidence holds, with `CheckedIR.evalValid`
+for scalar functions and `CheckedIR.Borrow.Returns` for scans.
 
-Read two files: [`Refinement.lean`](HirselMachine/Refinement.lean) says what replacing means, and
-[`Contract.lean`](HirselMachine/Contract.lean) is the claim. The rest is proof.
+For the scalar case, [`Refinement.lean`](HirselMachine/Refinement.lean) says what replacing means, and
+[`Contract.lean`](HirselMachine/Contract.lean) is the claim.
 
 ## The replacement
 
@@ -35,7 +36,7 @@ constant test for zero. With `p = x - 1`, it returns whether `p < (x xor p)`, un
 vacuous. `buildContract`, in [`Build.lean`](HirselMachine/Build.lean), applies the contract to one
 build's evidence, and adds that the code this build placed is not the replacement.
 
-The statement fits any leaf that takes up to six `u64` words, returns one, never fails, and needs
+The scalar statement fits any leaf that takes up to six `u64` words, returns one, never fails, and needs
 no frame and no writable memory. Other definitions need a wider `Entry` and `Returned`.
 
 ### Decoding
@@ -71,14 +72,14 @@ Timing is not covered.
 
 [`Admission.lean`](HirselMachine/Admission.lean) has two statements:
 
-- `Implements subject selector arity result code` is what you prove, once. `subject` is what the
+- `Implements subject selector inputs result code` is what you prove, once. `subject` is what the
   definition computes, without the places in its source file.
-- `Admits bundle selector arity result code` is what a build needs, about its own evidence. Hirsel
+- `Admits bundle selector inputs result code` is what a build needs, about its own evidence. Hirsel
   applies your theorem to that evidence and has the kernel evaluate `fits`: the target is right, the
-  whole definition is valid, places included, and it computes `subject`. So the proof holds
-  unchanged after the function moves in its file. No definition that can fail has an `Admits`, so
+  definition meets the input convention and computes `subject`. So the proof holds
+  unchanged after the function moves in its file. No admitted execution can fail, so
   the place of a failure never matters. `failing_refused`, in
-  [`Implements.lean`](HirselMachine/Implements.lean), proves that.
+  [`Implements.lean`](HirselMachine/Implements.lean), proves that for scalar definitions.
 
 `implements_of`, also there, needs two things: what `subject` returns, and that the code returns the
 same. [`Admitted.lean`](HirselMachine/Admitted.lean) proves both for the replacement above. For code of
@@ -110,12 +111,6 @@ own. The others are the lemmas in [`Shared.lean`](HirselMachine/Shared.lean) and
 [`Rules.lean`](HirselMachine/Rules.lean) that proofs about different functions use, with all they rest
 on: Rattle's decoder and instruction semantics, and the checked evaluator. No name there is about one function or
 one build's evidence.
-
-| | `is_power_of_two` | `order.total` |
-| --- | --- | --- |
-| Whole export | 68.6 MB | 68.0 MB |
-| Shared, once for both, in two files | 67.0 MB, or 5.2 MB compressed | the same bytes |
-| Only in this proof | 1.6 MB, or 0.2 MB compressed | 1.0 MB, or 0.1 MB compressed |
 
 `pack` checks that the export starts with the shared one. Then it writes the shared files to the user
 cache and the others beside `power.proof`, and `power.proof` lists them.
@@ -183,6 +178,74 @@ hirsel build proofs/machine/example --release --grant Stdout --selection total.s
 ```
 
 The program prints 35 and 18446744060824649730, the largest total.
+
+## A borrowed byte search
+
+[`scan.find`](scan/scan.hirsel) checks the range with `list.slice`. The replaceable leaf
+`scan.first(xs: Bytes, byte: u8) -> u64 noalloc` searches that slice. It returns a relative
+index, with the length for a miss. The wrapper converts that to an absolute index or `None`.
+Invalid ranges still raise `Bounds` in the wrapper.
+
+- [Borrow.lean](../checked-ir/CheckedIR/Borrow.lean) interprets the checked blocks, edges,
+  addresses and local slot. It keeps payload offsets separate from integers. A successful
+  derivation cannot take a raise, call or charge tick. The proof covers a leaf with zero
+  task base, no allocation and no ticks. It does not remove a caller's charges.
+- [ScanIR.lean](HirselMachine/ScanIR.lean) loads the extracted body. Induction on the remaining
+  bytes proves a finite return at `List.idxOf`. The second bounds test succeeds on each loop
+  iteration. `first_spec` shows every earlier byte differs and characterizes the miss.
+- [Borrow.lean](HirselMachine/Borrow.lean) binds the same list to the machine. RDI points to
+  the aligned data pointer and length words at offsets 0 and 8. RSI holds the zero-extended
+  needle. The payload can have any alignment. An empty span needs no readable payload.
+  The caller guarantees a stable borrow and ordinary low user addresses.
+- [Access.lean](HirselMachine/Access.lean) requires each executed instruction to decode at
+  the current RIP in the selected bytes. It checks memory operands even when the value
+  would be ignored. Only the two live header words, one in-range byte at a time, and the
+  return address may be read. Stores have no allowed form. Each step still runs Rattle's
+  instruction cycle. [Scan.lean](HirselMachine/Scan.lean) proves termination by consuming
+  one byte per back edge. RAX returns the index, RDX is zero, the stack is popped, preserved
+  registers and the direction flag survive and memory is unchanged.
+- [ScanWitness.lean](HirselMachine/ScanWitness.lean) constructs entries with no writable
+  bytes, shows an outcome exists and checks the repeated-hit and one-past-end cases.
+  [ScanAdmitted.lean](HirselMachine/ScanAdmitted.lean) joins the checked and machine results.
+  The statement uses `.bytes` for this ABI and `.words n` for scalar arguments.
+
+From the repository root with a proof-equipped x86-64 Linux kit and GNU binutils, assemble
+the replacement into the draft as bytes. The local assembler accepts this spelling for
+memory instructions it cannot encode from text.
+
+```bash
+hirsel optimize extract proofs/machine/scan scan.first --release --grant Stdout -o draft
+as --64 -o scan.o proofs/machine/HirselMachine/scan.s
+objcopy -O binary -j .text scan.o scan.bin
+sed -i '/^scan.first:/q' draft/function.s
+od -An -v -tx1 scan.bin | awk '{
+  printf "    .byte 0x%s", $1
+  for (i=2; i<=NF; i++) printf ", 0x%s", $i
+  print ""
+}' >> draft/function.s
+cp draft/evidence.json proofs/machine/HirselMachine/scan.json
+cd proofs/machine
+touch HirselMachine/ScanIR.lean
+lake build HirselMachine.ScanAdmitted
+lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > ../../shared.ndjson
+lake env leanexport HirselMachine.ScanAdmitted -- $(cat shared-roots) HirselMachine.scan_runs \
+  HirselMachine.ScanWitness.reaches HirselMachine.ScanWitness.last_refused \
+  HirselMachine.ScanWitness.overread_refused HirselMachine.first_spec \
+  HirselMachine.scanAdmitted > ../../scan.ndjson
+cd ../..
+hirsel optimize pack scan.ndjson --shared shared.ndjson -o scan.proof
+hirsel optimize select draft --proof scan.proof -o scan.selection
+hirsel build proofs/machine/scan --release --grant Stdout --selection scan.selection \
+  --proof scan.proof -o selected
+./selected
+```
+
+With no arguments the program checks 64 starting offsets, lengths around word and vector
+boundaries, multiple hits, misses and a failing range. It prints `ok`. For a separate timing
+comparison, build the same caller with no selection. Pass `scan 4096 100000` to both images
+and `std 4096 100000` to the ordinary one. These put the only hit at the end of each span and
+vary the starting offset. The standard library already uses a wide path for long inputs.
+Code size and correctness alone do not establish a speedup.
 
 ## Checking it
 

@@ -30,7 +30,7 @@ private theorem subject_total (price first second : UInt64) :
     evalList, Env.bindMany, Env.set, sliceList, IntTy.isSigned, IntTy.unsignedMax, IntTy.width,
     total, low, count, left, right, l64, r64, l', r', lr]
 
-theorem totalAdmitted : Implements totalSubject "order.total" 3 "u64"
+theorem totalAdmitted : Implements totalSubject "order.total" (.words 3) "u64"
     [137, 248, 129, 230, 255, 255, 255, 127, 129, 226, 255, 255, 255, 127, 1, 214, 72, 15, 175, 198,
       49, 210, 195] := by
   refine implements_of 64 [.rsi] (fun _ => 7) (by decide) (by decide) (by decide)

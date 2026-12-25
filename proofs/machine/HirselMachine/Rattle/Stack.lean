@@ -61,15 +61,15 @@ open Insn
 variable {s : WpEnv} {a : IntRegs} {x : InstrState} {r : Regs}
 
 /-- Eight aligned bytes are in one page, and are accessed at once. -/
-theorem Runs.slot {la : U64} {kind bytes Q} (o : Ordinary s.config r) (plain : Plain x.saved.user)
+theorem Runs.slot {la : U64} {kind bytes Q seg} (flat : Segmentation.longModeBase r seg = 0#64) (o : Ordinary s.config r) (plain : Plain x.saved.user)
     (restarts : s.Restarts x) (held : PointsTo s.space s.footprint x.mem kind la.toNat bytes)
     (size : bytes.length = 8) (aligned : la.toNat % 8 = 0) (low : la.toNat < 2 ^ 47)
     (k : ∀ loc, loc = s.space.loc kind la.toNat bytes.length → loc.length = 8 →
       (∀ cpu, Physical.tears cpu .ordinary (loc.headD 0) loc.length = .ret false) → Q loc r x) :
-    s.Runs (Sem.locate .ss la 8 kind) r x Q := by
+    s.Runs (Sem.locate seg la 8 kind) r x Q := by
   have span : Span la 8 := ⟨by omega, by omega⟩
   have ⟨a, (found : s.space.lookup kind la.toNat = some a), _⟩ := held.head (by omega)
-  refine .bind (.done (o.linearAligned (.flat rfl span) span) ?_)
+  refine .bind (.done (o.linearAligned (.flat flat span) span) ?_)
   refine .bind (.done (o.programAccess _) ?_)
   rw [Physical.locate, show min 8 (pageBytes - la.toNat % pageBytes) = 8 by unfold pageBytes; omega,
     ite_eq_left (by rfl), Physical.locateLines, ite_eq_left (leb_iff.2 (by unfold lineBytes; omega))]
@@ -103,10 +103,11 @@ variable {sp v : U64} (plain : Plain x.saved.user) (restarts : s.Restarts x)
   (aligned : sp.toNat % 8 = 0) (low : sp.toNat < 2 ^ 47)
 include plain restarts aligned low
 
-theorem Runs.loadSlot {Q} (o : Ordinary s.config r)
+theorem Runs.loadSlot {Q seg} (flat : Segmentation.longModeBase r seg = 0#64)
+    (o : Ordinary s.config r)
     (held : PointsTo s.space s.footprint x.mem .read sp.toNat v.toBytes) (k : Q v r x) :
-    s.Runs (Sem.locate .ss sp 8 .read) r x fun loc r y => s.Runs (Sem.load 64 loc) r y Q := by
-  refine .slot o plain restarts held rfl aligned low fun loc here eight whole => ?_
+    s.Runs (Sem.locate seg sp 8 .read) r x fun loc r y => s.Runs (Sem.load 64 loc) r y Q := by
+  refine .slot flat o plain restarts held rfl aligned low fun loc here eight whole => ?_
   refine .bind (.done rfl (.lift ?_))
   rw [Physical.load, Physical.split, whole]
   have permitted : s.space.Permits .read loc := here ▸ fun _ inside =>
@@ -132,7 +133,7 @@ theorem Computes.ret {Q} (rsp : a.gpr.get .rsp = sp) (near : v.toNat < 2 ^ 47)
   rw [noShadow]
   refine .bind (.done (stackOffset o) (.bind ?_))
   rw [BitVec.add_zero]
-  refine .mono (.loadSlot plain restarts aligned low o held ?_) fun _ _ _ => .bind
+  refine .mono (.loadSlot plain restarts aligned low rfl o held ?_) fun _ _ _ => .bind
   refine .bind (.done (moveStack o) ?_)
   have same : { (intRegs r.user).set .rsp (r.gpr.get .rsp + 8#64) with rip := v } =
       { intRegs r.user with

@@ -34,7 +34,7 @@ private theorem subject_value (x : UInt64) :
       evalUnsignedCompare, takeEdge, evalList, Env.bindMany, Env.set, sliceList, IntTy.isSigned,
       reference, hne, h0, h1, hand]
 
-theorem admitted : Implements powerSubject "member.is_power_of_two" 1 "bool"
+theorem admitted : Implements powerSubject "member.is_power_of_two" (.words 1) "bool"
     [72, 141, 119, 255, 72, 49, 247, 49, 192, 49, 210, 72, 57, 254, 15, 146, 192, 195] := by
   refine implements_of 64 [.rsi, .rdi] (fun _ => 7) (by decide) (by decide) (by decide)
     fun args one => ?_

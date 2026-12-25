@@ -240,7 +240,7 @@ You can edit it in two ways:
   place, and the same preserved registers and stack. It either proves this, gives an input for
   which the code differs, or says which part it can't decide. Undecided code is refused.
 
-New code has these limits:
+The built-in equivalence check has these limits.
 
 - **The function** takes its arguments in registers, as integers and `Bool`s, and returns one. It
   calls nothing, reads and writes no memory, and has no loop. It may fail through checked
@@ -276,15 +276,20 @@ what this one does:
 
 ```lean
 load_subject subject "evidence.json" "bits.is_power_of_two"
-theorem mine : HirselMachine.Implements subject "bits.is_power_of_two" 1 "bool" [72, 141, …]
+theorem mine : HirselMachine.Implements subject "bits.is_power_of_two" (.words 1) "bool" [72, 141, …]
 ```
 
 `load_subject` reads what the function computes from the draft's `evidence.json`. `FILE` is what
 `hirsel optimize pack` makes of the Lean export of the whole proof.
 [Machine code that may replace a checked definition](../../proofs/machine/README.md) defines
-`Implements` and shows how to write and export a proof. One is about a function that takes up to six
-`u64`s, returns one number or `Bool` in a register, never fails and calls nothing. The code has the
-limits above, apart from the amount of work.
+`Implements` and shows how to write and export a proof. Two input conventions are supported.
+
+- `.words n` takes up to six `u64`s, returns a number or `Bool` in a register and never fails.
+- `.bytes` takes a borrowed `Bytes` and a `u8` in a non-waiting `noalloc` leaf. The result is the
+  first matching index, or the length on a miss. A Hirsel wrapper checks any slice bounds.
+  The [scan example](../../proofs/machine/README.md#a-borrowed-byte-search) proves a loop with
+  in-range loads. A new implementation of this kernel requires `--proof`. The built-in check
+  cannot establish it.
 
 Hirsel applies the theorem to the function as it is compiled now, and has the result checked with the
 proof: that the definition is valid, that it computes what the theorem is about, and that the bytes

@@ -345,7 +345,11 @@ With `--proof`, a Lean theorem takes the place of `equivalence`, `bdd` and `x86_
 own theorem is `HirselMachine.Implements` of what a function computes and of the selected bytes. The
 build adds the function's own evidence and a theorem that applies the proof to it. The added theorem
 has to state `HirselMachine.Admits` of exactly that evidence and those bytes. The pinned Doppio checks
-the proof and what the build added, together. The build pins the export of the
+the proof and what the build added, together. For a borrowed byte scan, the proof includes a
+finite execution of the checked loop, agreement with the first matching index or the length,
+and a check of every decoded memory operand against the borrowed header, payload or return
+address. The caller supplies the header and a stable span. The machine theorem covers the leaf.
+The build pins the export of the
 module that defines both, so a proof can't give those names, or any other in the statement,
 a meaning of its own. That theorem trusts:
 
