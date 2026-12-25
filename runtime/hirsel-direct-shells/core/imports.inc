@@ -1,3 +1,5 @@
+extern fn hirsel_core_mutex_lock(p: u64) noalloc
+extern fn hirsel_core_mutex_unlock(p: u64) noalloc
 extern fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8) -> u64 noalloc
 extern fn hirsel_core_secret_share(ctx: u64, id: u64) -> u64 noalloc
 extern fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcome noalloc
@@ -8,6 +10,7 @@ extern fn hirsel_core_tls_check_verified(ctx: u64, fields: u64, n: u64) -> bool 
 extern fn hirsel_core_cancel_visible(ctx: u64) -> u8 noalloc
 extern fn hirsel_core_call_wake(waiter: u64, word: u64) noalloc
 extern fn hirsel_core_index_get(slot: u64, key: u64, owner: u64) -> u64 noalloc
+extern fn hirsel_core_index_lock(slot: u64, mutex: u64, extra: u64) noalloc
 extern fn hirsel_core_index_push(slot: u64, head: u64, node: u64, owner: u64) noalloc
 extern fn hirsel_core_index_unlink(slot: u64, link: u64) noalloc
 extern fn hirsel_core_call_index(ctx: u64) -> u64 noalloc

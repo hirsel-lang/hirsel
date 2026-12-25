@@ -9,19 +9,34 @@ pub fn hirsel_core_null_walk() noalloc { stop(102) }
 
 @private_kernel
 fn lock(p: u64) noalloc {
-    while rt.atomic_cas64(p, 0, 1, Acquire) != 0 {
+    if rt.atomic_cas64(p, 0, 1, Acquire) != 0 {
         let mut spins = 0
-        while spins < 64 && rt.atomic_load64(p, Relaxed) != 0 {
+        let mut held = false
+        while !held && spins < 32 && rt.atomic_load64(p, Relaxed) != 2 {
+            rt.spin_hint()
+            held = rt.atomic_load64(p, Relaxed) == 0 && rt.atomic_cas64(p, 0, 1, Acquire) == 0
             spins = spins + 1
         }
-        if spins == 64 {
-            yield_worker()
+        if !held {
+            while rt.atomic_exchange64(p, 2, Acquire) != 0 {
+                park_worker(p, 2)
+            }
         }
     }
 }
 
 @private_kernel
-fn unlock(p: u64) noalloc { rt.atomic_store64(p, 0, Release) }
+fn unlock(p: u64) noalloc {
+    if rt.atomic_exchange64(p, 0, Release) == 2 {
+        wake_one(p)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_mutex_lock(p: u64) noalloc { lock(p) }
+
+@private_kernel
+pub fn hirsel_core_mutex_unlock(p: u64) noalloc { unlock(p) }
 
 @private_kernel
 fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
@@ -37,22 +52,27 @@ fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
 // of which each thread uses one at a time. The slab class allows a quarter more
 // for the blocks 1024 units share. Its next two slots bound the unused part of
 // the last slab batch.
-struct PageBin { mutex: u64, count: u64, scrub: u64, slots: Inline[u64,16] }
+struct PageBin { mutex: u64, count: u64, scrub: u64, slots: Inline[u64,16], padding: Inline[u64,5] }
 
-// @live-begin
 // The run-wide counters of the root context, past the end of a child context.
-struct RootCounters { watched: u64, generation: u64 }
+type RootCounters {
+    watched: u64,
+    generation: u64,
+    padding: Inline[u64, 6],
+    tasks: u64,
+    task_padding: Inline[u64, 7],
+    idle: u64,
+    idle_padding: Inline[u64, 7],
+    runnable: u64,
+    runnable_padding: Inline[u64, 7]
+}
 
 @private_kernel
-fn root_counters(root: u64) -> u64 noalloc { binding_head(root) + 8 }
-// @live-end
+fn root_counters(root: u64) -> u64 noalloc { aligned(binding_head(root) + 8, 64) }
 
 @private_kernel
 fn page_bin(root: u64, index: u64) -> u64 noalloc {
-    // @record binding_head(root) + 8 + index * bytes[PageBin]
-    // @live-begin
     root_counters(root) + bytes[RootCounters] + index * bytes[PageBin]
-    // @live-end
 }
 
 @private_kernel
@@ -95,6 +115,13 @@ fn page_class(n: u64) -> u64 noalloc {
 fn take_mapping(root: u64, index: u64) -> u64 noalloc {
     let bin = page_bin(root, index)
     lock(bin)
+    let p = take_locked(root, index, bin)
+    unlock(bin)
+    p
+}
+
+@private_kernel
+fn take_locked(root: u64, index: u64, bin: u64) -> u64 noalloc {
     let count = rt.load64(bin + 8)
     let mut p = 0
     if count != 0 {
@@ -109,7 +136,6 @@ fn take_mapping(root: u64, index: u64) -> u64 noalloc {
             p = rt.load64(slots + (count - 1) * 8)
         }
     }
-    unlock(bin)
     p
 }
 
@@ -209,13 +235,26 @@ fn map_slab(root: u64) -> u64 noalloc {
     let bin = page_bin(root, 2)
     let batch = bin + rt.offset_of(PageBin, slots) + 8
     lock(bin)
-    let mut p = rt.load64(batch)
-    if p == rt.load64(batch + 8) {
+    let mut p = take_locked(root, 2, bin)
+    if p != 0 {
+        unlock(bin)
+        rt.zero(p, 128)
+    } else if rt.load64(batch) != rt.load64(batch + 8) {
+        p = rt.load64(batch)
+        rt.store64(batch, p + 16384)
+        unlock(bin)
+    } else {
+        unlock(bin)
         p = pages(1310720)
-        rt.store64(batch + 8, p + 1310720)
+        lock(bin)
+        let spare = rt.load64(batch) != rt.load64(batch + 8)
+        if !spare {
+            rt.store64(batch, p + 16384)
+            rt.store64(batch + 8, p + 1310720)
+        }
+        unlock(bin)
+        if spare { unmap(p + 16384, 1310720 - 16384) }
     }
-    rt.store64(batch, p + 16384)
-    unlock(bin)
     p
 }
 
@@ -268,9 +307,9 @@ fn observed_size(s: u64, slot: u64) -> u64 noalloc {
     s + 128 + (((slot - s) >> shift) << 1)
 }
 
-// The first 64 bytes hold pins, the owner's pins on fresh slots, local list, cursor,
-// observation, owner, inbox and stride. The next 64 hold the ring's next and
-// previous slabs, the head and the visits, all under slab_lock. The next 128 hold
+// The first 64 bytes hold the owner's pins on fresh slots, local list, cursor,
+// observation, owner and stride. The next 64 hold the ring's next and
+// previous slabs, the head and visits under slab_lock, then the remote inbox and pins. The next 128 hold
 // one observed size per 256-byte interval, as starts are at least 256 apart. The
 // 128-byte stride takes 256 bytes, one size per 128-byte interval. The six bits
 // above a size number the interval between memory points that allocated it. Slots
@@ -279,13 +318,9 @@ fn observed_size(s: u64, slot: u64) -> u64 noalloc {
 @private_kernel
 fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
     let root = rt.load64(ctx + 344)
-    let cached = take_mapping(root, 2)
-    let s = if cached == 0 { map_slab(root) } else {
-        rt.zero(cached, 128)
-        cached
-    }
+    let s = map_slab(root)
     // Reserve the owner's pin and enough for any class (at most 125 slots).
-    rt.store64(s, 128)
+    rt.store64(s + 104, 128)
     rt.store64(s + 8, 128)
     rt.store64(s + 24, if stride == 128 { 384 } else { 256 })
     let obs = rt.load64(ctx + 152)
@@ -298,7 +333,7 @@ fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
 
 @private_kernel
 fn release_slab(s: u64, pins: u64) noalloc {
-    if rt.atomic_fetch_sub64(s, pins, AcqRel) == pins {
+    if rt.atomic_fetch_sub64(s + 104, pins, AcqRel) == pins {
         let obs = rt.load64(s + 32)
         if obs != 0 { release_block(obs, 0, 0, 16384, 0) }
         release_pages(s, 16384)
@@ -319,14 +354,14 @@ fn reuse_point(slots: u64) -> u64 noalloc { (slots + 7) >> 3 }
 // the mapping.
 @private_kernel
 fn return_slot(s: u64, slot: u64) noalloc {
-    let mut inbox = rt.atomic_load64(s + 48, Acquire)
+    let mut inbox = rt.atomic_load64(s + 96, Acquire)
     let mut published = false
     let mut fresh = 0
     while !published && inbox != 1 {
         let first = inbox_first(inbox)
         fresh = rt.load64(s + 8)
         rt.store64(slot, first)
-        let prior = rt.atomic_cas64(s + 48, inbox, inbox - first + slot + 0x200000000000000, AcqRel)
+        let prior = rt.atomic_cas64(s + 96, inbox, inbox - first + slot + 0x200000000000000, AcqRel)
         published = prior == inbox
         inbox = prior
     }
@@ -346,9 +381,10 @@ fn visit_slab(s: u64) noalloc {
     lock(guard)
     let visits = rt.load64(s + 88) + 1
     rt.store64(s + 88, visits)
-    let inbox = rt.atomic_load64(s + 48, Acquire)
+    let inbox = rt.atomic_load64(s + 96, Acquire)
     let empty = (inbox >> 57) == 128 - rt.load64(s + 8)
     let done = empty && visits == 2
+    if inbox == 1 { wake_one(s + 88) }
     if done { unlink_slab(s) } else if !empty && inbox != 1 {
         unlink_slab(s)
         link_slab(rt.load64(rt.load64(s + 80)), s)
@@ -379,10 +415,10 @@ fn unlink_slab(s: u64) noalloc {
 @private_kernel
 fn reopen_slab(ctx: u64, s: u64) -> bool noalloc {
     let slots = 128 - rt.load64(s + 8)
-    let mut inbox = rt.atomic_load64(s + 48, Acquire)
+    let mut inbox = rt.atomic_load64(s + 96, Acquire)
     let mut taken = false
     while !taken && (inbox >> 57) != slots {
-        let prior = rt.atomic_cas64(s + 48, inbox, 0, AcqRel)
+        let prior = rt.atomic_cas64(s + 96, inbox, 0, AcqRel)
         taken = prior == inbox
         if !taken { inbox = prior }
     }
@@ -420,7 +456,7 @@ fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
     rt.store64(head, active)
     rt.store64(s + 40, ctx + 2)
     rt.store64(s + 80, head)
-    let returned = rt.atomic_fetch_add64(s + 48, 2, AcqRel) >> 57
+    let returned = rt.atomic_fetch_add64(s + 96, 2, AcqRel) >> 57
     let slots = 128 - rt.load64(s + 8)
     // Slots returned since the refill began came without a visit.
     let visited = returned >= reuse_point(slots)
@@ -440,7 +476,7 @@ fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
 fn collect_slots(s: u64, closing: bool) noalloc {
     if closing && rt.load64(s + 64) != 0 { close_ring(s) }
     let inbox = rt.atomic_exchange64(
-        s + 48,
+        s + 96,
         if closing {
             1
         } else {
@@ -473,7 +509,7 @@ fn close_ring(active: u64) noalloc {
     lock(guard)
     let mut s = rt.load64(active + 64)
     while s != active {
-        rt.store64(s + 16, rt.atomic_exchange64(s + 48, 1, AcqRel))
+        rt.store64(s + 16, rt.atomic_exchange64(s + 96, 1, AcqRel))
         s = rt.load64(s + 64)
     }
     s = rt.load64(active + 64)
@@ -482,15 +518,20 @@ fn close_ring(active: u64) noalloc {
         let slots = 128 - rt.load64(s + 8)
         let due = if returned == slots { 2 } else if returned >= reuse_point(slots) { 1 } else { 0 }
         while rt.load64(s + 88) != due {
+            let visits = rt.load64(s + 88)
             unlock(guard)
-            yield_worker()
+            park_worker(s + 88, visits)
             lock(guard)
         }
-        let next = rt.load64(s + 64)
-        release_slab(s, rt.load64(s + 8) + returned)
-        s = next
+        s = rt.load64(s + 64)
     }
     unlock(guard)
+    s = rt.load64(active + 64)
+    while s != active {
+        let next = rt.load64(s + 64)
+        release_slab(s, rt.load64(s + 8) + (rt.load64(s + 16) >> 57))
+        s = next
+    }
 }
 
 @private_kernel
@@ -528,7 +569,7 @@ fn take_slot(ctx: u64, n: u64) -> u64 noalloc {
         } else {
             let offset = rt.load64(s + 24)
             let next = offset + rt.load64(s + 56)
-            if next > 16384 || rt.atomic_load64(s + 48, Acquire) != 0 { refill_slot(ctx, head, n) } else {
+            if next > 16384 || rt.atomic_load64(s + 96, Acquire) != 0 { refill_slot(ctx, head, n) } else {
                 rt.store64(s + 24, next)
                 rt.store64(s + 8, rt.load64(s + 8) - 1)
                 rt.store64(s + offset, s)
@@ -544,7 +585,7 @@ fn refill_slot(ctx: u64, head: u64, n: u64) -> u64 noalloc {
     let s = rt.load64(head)
     if s == 0 {
         rt.store64(head, fresh_slab(ctx, if n <= 224 { 256 } else { wide_stride(n) }))
-    } else if rt.atomic_load64(s + 48, Acquire) != 0 {
+    } else if rt.atomic_load64(s + 96, Acquire) != 0 {
         collect_slots(s, false)
     } else if n <= 96 && head == ctx + 192 {
         rt.store64(ctx + 624, fresh_slab(ctx, 128))
@@ -880,7 +921,7 @@ fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
 // only slabs whose inbox is closed.
 @private_kernel
 fn recycle_slot(s: u64, slot: u64) noalloc {
-    if rt.tls_get() == rt.load64(s + 40) && rt.atomic_load64(s + 48, Acquire) != 1 {
+    if rt.tls_get() == rt.load64(s + 40) && rt.atomic_load64(s + 96, Acquire) != 1 {
         rt.store64(slot, rt.load64(s + 16))
         rt.store64(s + 16, slot)
     } else {
@@ -1143,6 +1184,7 @@ fn init_context(ctx: u64, owner: u64, root: u64, amount: u64) noalloc {
 fn new_context(amount: u64) -> u64 noalloc {
     let ctx = pages(page_bin(0, 14))
     init_context(ctx, 0, ctx, amount)
+    rt.store64(runnable(ctx), 1)
     default_foreign(ctx)
     let tag = rt.tls_get()
     rt.store64(ctx + 368, if (tag & 1) != 0 { tag - 1 } else { 16777216 })
@@ -1204,14 +1246,14 @@ fn free_context(ctx: u64, exits: bool) noalloc {
             0
         }
         if pool != 0 {
-            stop_workers(pool, rt.load64(pool + 24))
+            stop_workers(pool, rt.load64(pool + rt.offset_of(Pool, count)))
         }
         let poller = rt.atomic_load64(poll_location(ctx), Acquire)
         if poller != 0 {
             poll_destroy(poller)
         }
         if pool != 0 {
-            free_pool(pool, rt.load64(pool + 24))
+            free_pool(pool, rt.load64(pool + rt.offset_of(Pool, count)))
         }
         drop_adopted_bindings(ctx)
         drop_providers(ctx)
@@ -1339,7 +1381,7 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
                 rt.store64(slot, s)
             } else {
                 let next = rt.load64(s + 24) + rt.load64(s + 56)
-                if next <= 16384 && rt.atomic_load64(s + 48, Acquire) == 0 {
+                if next <= 16384 && rt.atomic_load64(s + 96, Acquire) == 0 {
                     slot = s + rt.load64(s + 24)
                     rt.store64(s + 24, next)
                     rt.store64(s + 8, rt.load64(s + 8) - 1)
@@ -1396,7 +1438,7 @@ pub fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, o
             } else {
                 let offset = rt.load64(s + 24)
                 let next = offset + rt.load64(s + 56)
-                if next <= 16384 && rt.atomic_load64(s + 48, Acquire) == 0 {
+                if next <= 16384 && rt.atomic_load64(s + 96, Acquire) == 0 {
                     rt.store64(s + 24, next)
                     rt.store64(s + 8, rt.load64(s + 8) - 1)
                     slot = s + offset
@@ -1485,7 +1527,7 @@ fn free_apart(p: u64, charge: u64) noalloc {
     }
     if !direct { discard(p) } else {
         // @observe trace_free(p)
-        if ctx == rt.load64(s + 40) && rt.atomic_load64(s + 48, Acquire) != 1 {
+        if ctx == rt.load64(s + 40) && rt.atomic_load64(s + 96, Acquire) != 1 {
             rt.store64(slot, rt.load64(s + 16))
             rt.store64(s + 16, slot)
         } else {
@@ -1504,7 +1546,7 @@ pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
         let s = rt.load64(p - 32)
         let payer = rt.load64(p - 8)
         if rt.load64(p - 24) == 0 && ctx == rt.load64(s + 40)
-            && rt.atomic_load64(s + 48, Acquire) != 1 && plain(ctx)
+            && rt.atomic_load64(s + 96, Acquire) != 1 && plain(ctx)
             && (charge == 0 || (payer != 0 && (payer == rt.load64(ctx)
                 || (ctx == rt.load64(payer + 40) && rt.atomic_load64(payer + 24, Acquire) == 0))
                 && charge <= rt.load64(payer + 8))) {
@@ -1529,7 +1571,7 @@ pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
     let mut freed = false
     if rt.load64(ctx + 256) == 0 && rt.load64(p - 24) == 0 {
         let s = rt.load64(p - 32)
-        if ctx == rt.load64(s + 40) && rt.atomic_load64(s + 48, Acquire) != 1 && plain(ctx) {
+        if ctx == rt.load64(s + 40) && rt.atomic_load64(s + 96, Acquire) != 1 && plain(ctx) {
             freed = charge == 0
             if !freed {
                 let payer = rt.load64(p - 8)

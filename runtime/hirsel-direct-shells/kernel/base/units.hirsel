@@ -79,7 +79,7 @@ fn park_dispatcher(root: u64, signal: u64, ticket: u64, at: u64) noalloc {
 // Once the pool runs the root, the thread that started it waits here for the
 // root's end and passes such wakes on. A dedicated unit waits on its own +192,
 // so a wake reaches only the unit it names. Interchangeable pool workers wait
-// on the pool's +12, so one runnable unit can wake exactly one of them.
+// on the pool's signal, so one runnable unit can wake exactly one of them.
 @private_kernel
 fn wait_signal(ctx: u64) -> u64 noalloc {
     rt.load64(ctx + 344) + 180
@@ -96,13 +96,13 @@ fn notify_dispatchers(ctx: u64) noalloc {
         notify_root(root)
     }
     if pool != 0 {
-        lock(pool + 40)
-        let mut t = rt.load64(pool + 48)
+        lock(pool + rt.offset_of(Pool, clocks))
+        let mut t = rt.load64(pool + rt.offset_of(Pool, virtual_head))
         while t != 0 {
             notify_unit(rt.load64(t + 16))
             t = rt.load64(t + 120)
         }
-        unlock(pool + 40)
+        unlock(pool + rt.offset_of(Pool, clocks))
     }
 }
 
@@ -115,18 +115,18 @@ fn notify_pool(pool: u64) noalloc {
 fn wake_pool(pool: u64, pair: bool) noalloc {
     // @observe trace_pool(0, 1)
     rt.fence(SeqCst)
-    if rt.atomic_load64(pool + 56, SeqCst) == 0 {
+    if rt.atomic_load64(pool + rt.offset_of(Pool, searching), SeqCst) == 0 {
         // The low bit reserves one wake among the registered sleepers. A
         // relay can publish several times before the first sleeper runs.
-        let mut idle = rt.atomic_load64(pool + 32, SeqCst)
+        let mut idle = rt.atomic_load64(pool + rt.offset_of(Pool, idle), SeqCst)
         while idle != 0 && (idle & 1) == 0 {
-            let prior = rt.atomic_cas64(pool + 32, idle, idle + 1, SeqCst)
+            let prior = rt.atomic_cas64(pool + rt.offset_of(Pool, idle), idle, idle + 1, SeqCst)
             if prior == idle {
                 // @observe trace_signal(pool, if pair && idle >= 4 { 2 } else { 1 })
-                let old = rt.atomic_fetch_add32(pool + 12, 1, Release)
-                wake_one(pool + 12)
+                let old = rt.atomic_fetch_add32(pool + rt.offset_of(Pool, signal), 1, Release)
+                wake_one(pool + rt.offset_of(Pool, signal))
                 if pair && idle >= 4 {
-                    wake_one(pool + 12)
+                    wake_one(pool + rt.offset_of(Pool, signal))
                 }
                 idle = 0
             } else {
@@ -299,11 +299,39 @@ fn dedicated_main(t: u64) -> u64 noalloc {
 // bits 16..19 hold its state, and the upper bits identify the turn.
 // A thief takes the claim under the previous owner's lock. Producers
 // recheck the complete word there before touching any queue links.
-// State bits 16 ready, 17 running, 18 pending wake, 19 waiting.
+// State bits 16 ready, 17 running, 18 pending wake (timed if waiting), 19 waiting.
 
-// Per-worker cache lines. Ready and injected are FIFOs of whole units.
-// The 32-entry inbox spills directly to ready, never dropping a wake.
 // Only timers are heap indexed. Virtual clocks have no host deadline.
+type TimerHeap {
+    mutex: u64,
+    heap: u64,
+    timers: u64,
+    capacity: u64,
+    first: u64,
+    covered: u64,
+    keeper: u64,
+    padding: u64
+}
+
+type Pool {
+    root: u64,
+    reserved: u64,
+    stopping: u64,
+    count: u64,
+    read_padding: Inline[u64, 4],
+    signal: u64,
+    signal_padding: Inline[u64, 7],
+    idle: u64,
+    searching: u64,
+    idle_padding: Inline[u64, 6],
+    clocks: u64,
+    virtual_head: u64,
+    clock_padding: Inline[u64, 6],
+    timers: TimerHeap
+}
+
+// Ready and injected are FIFOs of whole units. The 32-entry inbox
+// spills directly to ready, never dropping a wake.
 type Worker {
     mutex: u64,
     pool: u64,
@@ -315,28 +343,28 @@ type Worker {
     last: u64,
     depth: u64,
     alternate: u64,
-    heap: u64,
-    timers: u64,
-    capacity: u64,
     // @observe profile: TraceWorker,
-    first: u64,
-    covered: u64,
-    keeper: u64
+    padding: Inline[u64, 6]
+}
+
+@private_kernel
+fn pool_timers(pool: u64) -> u64 noalloc {
+    pool + rt.offset_of(Pool, timers)
 }
 
 @private_kernel
 fn worker_at(pool: u64, i: u64) -> u64 noalloc {
-    pool + 64 + bytes[Worker] * i
+    pool + bytes[Pool] + aligned(bytes[Worker], 64) * i
 }
 
 @private_kernel
 fn ready_map(pool: u64) -> u64 noalloc {
-    worker_at(pool, rt.load64(pool + 24))
+    worker_at(pool, rt.load64(pool + rt.offset_of(Pool, count)))
 }
 
 @private_kernel
 fn pool_bytes(count: u64) -> u64 noalloc {
-    64 + count * bytes[Worker] + 8 * (17 + ((count + 63) >> 6))
+    bytes[Pool] + count * aligned(bytes[Worker], 64) + 8 * (17 + ((count + 63) >> 6))
 }
 
 // The common case uses a single ready word. Larger pools add two
@@ -365,7 +393,7 @@ fn ready_summary(parent: u64, index: u64, child: u64) noalloc {
 @private_kernel
 fn mark_ready(pool: u64, id: u64, present: bool) noalloc {
     let base = ready_map(pool)
-    if rt.load64(pool + 24) <= 64 {
+    if rt.load64(pool + rt.offset_of(Pool, count)) <= 64 {
         ready_bit(base, id, present)
     } else {
         let leaf = base + 136 + (id >> 6) * 8
@@ -392,7 +420,7 @@ fn donor(pool: u64) -> u64 noalloc {
     let base = ready_map(pool)
     let top = rt.atomic_load64(base, Acquire)
     let mut found = 0
-    if top != 0 && rt.load64(pool + 24) <= 64 {
+    if top != 0 && rt.load64(pool + rt.offset_of(Pool, count)) <= 64 {
         found = worker_at(pool, first_set(top))
     } else if top != 0 {
         let group = first_set(top)
@@ -461,7 +489,7 @@ fn publish_unit(pool: u64, worker: u64, t: u64) noalloc {
     notify_pool(pool)
 }
 
-// Worker zero owns all timed claims. Its lock serializes firing with withdrawal.
+// Timed claims move to worker zero. Firing and withdrawal lock the worker before the heap.
 // Only the deadline escapes the lock, never a pointer to a suspended task.
 @private_kernel
 fn set_timer(heap: u64, i: u64, t: u64) noalloc {
@@ -480,27 +508,35 @@ fn timer_up(heap: u64, index: u64, t: u64) noalloc {
 }
 
 @private_kernel
-fn add_timer(w: u64, t: u64, at: u64) noalloc {
-    let a = rt.borrow_mut(Worker, w)
-    if a.timers + 1 >= a.capacity {
-        let size = if a.capacity == 0 {
-            4096
-        } else {
-            a.capacity * 16
-        }
-        let fresh = pages(size)
-        if a.heap != 0 {
-            rt.copy(fresh, a.heap, a.capacity * 8)
-            unmap(a.heap, a.capacity * 8)
+fn grow_timers(timers: u64, size: u64) noalloc {
+    let fresh = pages(size)
+    let mut discard = fresh
+    let mut extent = size
+    lock(timers)
+    let a = rt.borrow_mut(TimerHeap, timers)
+    if a.capacity * 8 < size && a.timers + 1 >= a.capacity {
+        discard = a.heap
+        extent = a.capacity * 8
+        if discard != 0 {
+            rt.copy(fresh, discard, extent)
         }
         a.heap = fresh
         a.capacity = size >> 3
     }
+    unlock(timers)
+    if discard != 0 {
+        unmap(discard, extent)
+    }
+}
+
+@private_kernel
+fn add_timer(w: u64, t: u64, at: u64) noalloc {
+    let a = rt.borrow_mut(TimerHeap, w)
     rt.store64(t + 200, at)
     a.timers = a.timers + 1
     timer_up(a.heap, a.timers, t)
     rt.atomic_store64(
-        w + rt.offset_of(Worker, first),
+        w + rt.offset_of(TimerHeap, first),
         rt.load64(rt.load64(a.heap + 8) + 200),
         Release,
     )
@@ -508,7 +544,7 @@ fn add_timer(w: u64, t: u64, at: u64) noalloc {
 
 @private_kernel
 fn remove_timer(w: u64, t: u64) noalloc {
-    let a = rt.borrow_mut(Worker, w)
+    let a = rt.borrow_mut(TimerHeap, w)
     let mut i = rt.load64(t + 208)
     if i != 0 {
         let last = rt.load64(a.heap + a.timers * 8)
@@ -537,13 +573,18 @@ fn remove_timer(w: u64, t: u64) noalloc {
         } else {
             rt.load64(rt.load64(a.heap + 8) + 200)
         }
-        rt.atomic_store64(w + rt.offset_of(Worker, first), at, Release)
+        rt.atomic_store64(w + rt.offset_of(TimerHeap, first), at, Release)
     }
 }
 
 @private_kernel
-fn wake_waiting(w: u64, t: u64) noalloc {
-    remove_timer(w, t)
+fn wake_waiting(w: u64, t: u64, claim: u64) noalloc {
+    if (claim & (1 << 18)) != 0 {
+        let timers = pool_timers(rt.borrow(Worker, w).pool)
+        lock(timers)
+        remove_timer(timers, t)
+        unlock(timers)
+    }
     post_unit(w, t, true)
 }
 
@@ -571,33 +612,40 @@ fn notify_ready(ctx: u64, returning: u64) -> u64 noalloc {
     let unit = rt.load64(ctx + 520)
     let task = rt.load64(unit + 232)
     let pool = rt.atomic_load64(rt.load64(ctx + 344) + 248, Acquire)
-    let mut owed = 0
     if pool == 0 || task == 0 {
         notify_root(ctx)
+        0
     } else if rt.load64(task + 112) != 0 {
         notify_parked(task + 192)
+        0
     } else {
-        let mut retry = true
-        while retry {
-            let claim = rt.atomic_load64(task + 192, Acquire)
-            let w = worker_at(pool, claim & 65535)
-            lock(w)
-            retry = rt.atomic_load64(task + 192, Acquire) != claim
-            let parked = !retry && (claim & (1 << 19)) != 0
-            // The completing worker goes straight back to this queue.
-            // A sole joiner needs no competing wake on another core.
-            let local = w == returning
-                && rt.load64(w + rt.offset_of(Worker, ready)) == 0
-                && rt.load64(w + rt.offset_of(Worker, injected)) == 0
-            if parked {
-                wake_waiting(w, task)
-            } else if !retry && (claim & (1 << 17)) != 0 {
-                rt.atomic_store64(task + 192, claim | (1 << 18), Release)
-            }
-            unlock(w)
-            if parked && !local {
-                owed = pool
-            }
+        notify_claim(pool, task, returning)
+    }
+}
+
+@private_kernel
+fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
+    let mut owed = 0
+    let mut retry = true
+    while retry {
+        let claim = rt.atomic_load64(task + 192, Acquire)
+        let w = worker_at(pool, claim & 65535)
+        lock(w)
+        retry = rt.atomic_load64(task + 192, Acquire) != claim
+        let parked = !retry && (claim & (1 << 19)) != 0
+        // The completing worker goes straight back to this queue.
+        // A sole joiner needs no competing wake on another core.
+        let local = w == returning
+            && rt.load64(w + rt.offset_of(Worker, ready)) == 0
+            && rt.load64(w + rt.offset_of(Worker, injected)) == 0
+        if parked {
+            wake_waiting(w, task, claim)
+        } else if !retry && (claim & (1 << 17)) != 0 {
+            rt.atomic_store64(task + 192, claim | (1 << 18), Release)
+        }
+        unlock(w)
+        if parked && !local {
+            owed = pool
         }
     }
     owed
@@ -615,7 +663,7 @@ fn virtual_link(t: u64) -> u64 noalloc {
 fn unlink_virtual(pool: u64, t: u64) noalloc {
     let prev = rt.atomic_load64(virtual_link(t), Acquire)
     if prev != 0 {
-        lock(pool + 40)
+        lock(pool + rt.offset_of(Pool, clocks))
         let link = rt.atomic_load64(virtual_link(t), Acquire)
         let next = rt.load64(t + 120)
         rt.store64(link, next)
@@ -623,7 +671,7 @@ fn unlink_virtual(pool: u64, t: u64) noalloc {
             rt.atomic_store64(virtual_link(next), link, Release)
         }
         rt.atomic_store64(virtual_link(t), 0, Release)
-        unlock(pool + 40)
+        unlock(pool + rt.offset_of(Pool, clocks))
     }
 }
 
@@ -649,16 +697,16 @@ fn link_virtual(pool: u64, t: u64, at: u64) -> u64 noalloc {
         // @live-end
         // @record let virtual = has_virtual(t)
         if virtual {
-            lock(pool + 40)
-            let next = rt.load64(pool + 48)
-            rt.atomic_store64(virtual_link(t), pool + 48, Release)
+            lock(pool + rt.offset_of(Pool, clocks))
+            let next = rt.load64(pool + rt.offset_of(Pool, virtual_head))
+            rt.atomic_store64(virtual_link(t), pool + rt.offset_of(Pool, virtual_head), Release)
             rt.store64(t + 120, next)
             if next != 0 {
                 rt.atomic_store64(virtual_link(next), t + 120, Release)
             }
-            rt.store64(pool + 48, t)
+            rt.store64(pool + rt.offset_of(Pool, virtual_head), t)
             deadline = idle_deadline(t + 128, deadline)
-            unlock(pool + 40)
+            unlock(pool + rt.offset_of(Pool, clocks))
         }
     }
     deadline
@@ -669,31 +717,42 @@ fn suspend_unit(w: u64, t: u64, idle: u64) noalloc {
     let pool = rt.load64(w + rt.offset_of(Worker, pool))
     let unit = rt.load64(rt.load64(t + 16) + 520)
     let mut deadline = link_virtual(pool, t, idle)
-    lock(w)
-    let claim = rt.atomic_load64(t + 192, Acquire)
-    if deadline != 0 && (claim & (1 << 18)) != 0 {
-        deadline = idle_deadline(t + 128, 0xffffffffffffffff)
-    }
-    if deadline == 0 {
-        post_unit(w, t, false)
-    } else {
+    let timers = pool_timers(pool)
+    let mut retry = true
+    while retry {
+        retry = false
+        lock(w)
+        let claim = rt.atomic_load64(t + 192, Acquire)
+        if deadline != 0 && (claim & (1 << 18)) != 0 {
+            deadline = idle_deadline(t + 128, 0xffffffffffffffff)
+        }
         let waiting = (claim & 0xfffffffffff9ffff) | (1 << 19)
-        if deadline == 0xffffffffffffffff {
+        let mut size = 0
+        if deadline == 0 {
+            post_unit(w, t, false)
+        } else if deadline == 0xffffffffffffffff {
             rt.atomic_store64(t + 192, waiting, Release)
         } else {
-            // Transfer while holding both locks. No transfer goes out of zero.
-            let timers = worker_at(pool, 0)
-            if timers != w {
-                lock(timers)
+            lock(timers)
+            let a = rt.borrow(TimerHeap, timers)
+            if a.timers + 1 >= a.capacity {
+                size = if a.capacity == 0 {
+                    4096
+                } else {
+                    a.capacity * 16
+                }
+                retry = true
+            } else {
+                add_timer(timers, t, deadline)
+                rt.atomic_store64(t + 192, (waiting & 0xffffffffffff0000) | (1 << 18), Release)
             }
-            add_timer(timers, t, deadline)
-            rt.atomic_store64(t + 192, waiting & 0xffffffffffff0000, Release)
-            if timers != w {
-                unlock(timers)
-            }
+            unlock(timers)
+        }
+        unlock(w)
+        if retry {
+            grow_timers(timers, size)
         }
     }
-    unlock(w)
     // Another worker may already have run the unit to its end.
     if has_idling(rt.load64(pool)) {
         recheck_idling(rt.load64(pool), unit)
@@ -705,11 +764,18 @@ fn next_unit(w: u64, worker: u64) -> u64 noalloc {
     let a = rt.borrow_mut(Worker, w)
     lock(w)
     let mut t = 0
-    if a.timers != 0 {
-        let first = rt.load64(a.heap + 8)
-        let at = rt.load64(first + 200)
-        if at <= host_nanos(1) {
-            wake_waiting(w, first)
+    if a.index == 0 {
+        let timers = pool_timers(a.pool)
+        let first = first_timer(timers)
+        if first != 0 && first <= host_nanos(1) {
+            lock(timers)
+            let heap = rt.borrow(TimerHeap, timers)
+            if heap.timers != 0 && first_timer(timers) <= first {
+                let ready = rt.load64(heap.heap + 8)
+                remove_timer(timers, ready)
+                post_unit(w, ready, true)
+            }
+            unlock(timers)
         }
     }
     if a.injected != 0 && (a.ready == 0 || a.alternate == 0) {
@@ -782,7 +848,7 @@ fn run_unit(w: u64, t: u64) noalloc {
 
 @private_kernel
 fn first_timer(timers: u64) -> u64 noalloc {
-    rt.atomic_load64(timers + rt.offset_of(Worker, first), Acquire)
+    rt.atomic_load64(timers + rt.offset_of(TimerHeap, first), Acquire)
 }
 
 // An earlier insertion can take over without waking the previous keeper.
@@ -792,11 +858,11 @@ fn cover_timer(timers: u64, w: u64) -> u64 noalloc {
     let mut at = 0xffffffffffffffff
     if first_timer(timers) != 0 {
         lock(timers)
-        let a = rt.borrow_mut(Worker, timers)
+        let a = rt.borrow_mut(TimerHeap, timers)
         let first = first_timer(timers)
         if first != 0 && (a.keeper == 0 || first < a.covered) {
             a.keeper = w
-            rt.atomic_store64(timers + rt.offset_of(Worker, covered), first, Release)
+            rt.atomic_store64(timers + rt.offset_of(TimerHeap, covered), first, Release)
             at = first
         }
         unlock(timers)
@@ -807,20 +873,20 @@ fn cover_timer(timers: u64, w: u64) -> u64 noalloc {
 @private_kernel
 fn release_timer(timers: u64, w: u64) noalloc {
     lock(timers)
-    let a = rt.borrow_mut(Worker, timers)
+    let a = rt.borrow_mut(TimerHeap, timers)
     if a.keeper == w {
         a.keeper = 0
-        rt.atomic_store64(timers + rt.offset_of(Worker, covered), 0, Release)
+        rt.atomic_store64(timers + rt.offset_of(TimerHeap, covered), 0, Release)
     }
     unlock(timers)
 }
 
 @private_kernel
 fn find_unit(w: u64, pool: u64, index: u64) -> u64 noalloc {
-    let timers = worker_at(pool, 0)
+    let timers = pool_timers(pool)
     let first = first_timer(timers)
-    let mut t = if w != timers && first != 0 && first <= host_nanos(1) {
-        next_unit(timers, index)
+    let mut t = if index != 0 && first != 0 && first <= host_nanos(1) {
+        next_unit(worker_at(pool, 0), index)
     } else {
         0
     }
@@ -842,7 +908,7 @@ fn find_unit(w: u64, pool: u64, index: u64) -> u64 noalloc {
 // one from a publisher that keeps running instead of draining the queue beside it.
 @private_kernel
 fn lone_unit(pool: u64, bits: u64) -> bool noalloc {
-    if rt.load64(pool + 24) <= 64 && (bits & (bits - 1)) != 0 {
+    if rt.load64(pool + rt.offset_of(Pool, count)) <= 64 && (bits & (bits - 1)) != 0 {
         false
     } else {
         let w = donor(pool)
@@ -873,13 +939,19 @@ fn lone_unit(pool: u64, bits: u64) -> bool noalloc {
 @private_kernel
 fn begin_search(pool: u64) -> bool noalloc {
     let mut admitted = false
-    let mut searching = rt.atomic_load64(pool + 56, SeqCst)
+    let mut searching = rt.atomic_load64(pool + rt.offset_of(Pool, searching), SeqCst)
     let mut again = true
     while again {
-        let active = rt.load64(pool + 24) - (rt.atomic_load64(pool + 32, Acquire) >> 1)
+        let active = rt.load64(pool + rt.offset_of(Pool, count)) -
+            (rt.atomic_load64(pool + rt.offset_of(Pool, idle), Acquire) >> 1)
         again = active >= 2 && 2 * searching < active
         if again {
-            let prior = rt.atomic_cas64(pool + 56, searching, searching + 1, SeqCst)
+            let prior = rt.atomic_cas64(
+                pool + rt.offset_of(Pool, searching),
+                searching,
+                searching + 1,
+                SeqCst,
+            )
             admitted = prior == searching
             again = !admitted
             searching = prior
@@ -894,18 +966,18 @@ fn ready_after_wake(pool: u64) -> bool noalloc {
     // switching stacks. Let a lone active worker claim a short handoff
     // first, while bounding the wait and checking host_nanos in small
     // batches so concurrent producers pay minimal spin overhead.
-    let count = rt.load64(pool + 24)
+    let count = rt.load64(pool + rt.offset_of(Pool, count))
     let map = ready_map(pool)
     let mut bits = rt.atomic_load64(map, Acquire)
     if bits != 0
         && count <= 64
         && lone_unit(pool, bits)
-        && (rt.atomic_load64(pool + 32, Acquire) >> 1) + 1 == count {
+        && (rt.atomic_load64(pool + rt.offset_of(Pool, idle), Acquire) >> 1) + 1 == count {
         let start = host_nanos(1)
         let mut spins = 0
         while bits != 0
             && lone_unit(pool, bits)
-            && (rt.atomic_load64(pool + 32, Acquire) >> 1) + 1 == count
+            && (rt.atomic_load64(pool + rt.offset_of(Pool, idle), Acquire) >> 1) + 1 == count
             && (spins < 16 || host_nanos(1) - start < 1500) {
             bits = rt.atomic_load64(map, Acquire)
             spins = if spins < 16 {
@@ -922,12 +994,12 @@ fn ready_after_wake(pool: u64) -> bool noalloc {
 fn worker_main(w: u64) -> u64 noalloc {
     let a = rt.borrow(Worker, w)
     let pool = a.pool
-    let timers = worker_at(pool, 0)
+    let timers = pool_timers(pool)
     // @observe let stats = rt.borrow_mut(TraceWorker, trace_worker(w))
     // @observe stats.tid = rt.syscall(186)
     // @observe stats.cpu = host_nanos(3)
     let mut active = false
-    while rt.atomic_load64(pool + 16, Acquire) == 0 {
+    while rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) == 0 {
         let mut t = if active {
             find_unit(w, pool, a.index)
         } else {
@@ -935,7 +1007,7 @@ fn worker_main(w: u64) -> u64 noalloc {
         }
         // @observe if t != 0 { trace_search(w, 0) }
         if t == 0 && active && first_timer(timers) == 0 {
-            let count = rt.load64(pool + 24)
+            let count = rt.load64(pool + rt.offset_of(Pool, count))
             if begin_search(pool) {
                 // @observe trace_stage(w, 2)
                 let map = ready_map(pool)
@@ -950,8 +1022,9 @@ fn worker_main(w: u64) -> u64 noalloc {
                         || rt.atomic_load64(own_injected, Acquire) != 0 {
                         t = next_unit(w, a.index)
                         waiting = false
-                    } else if rt.atomic_load64(pool + 16, Acquire) != 0
-                        || (rt.atomic_load64(pool + 32, Acquire) >> 1) + 2 > count {
+                    } else if rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) != 0
+                        || (rt.atomic_load64(pool + rt.offset_of(Pool, idle), Acquire) >> 1) + 2
+                            > count {
                         waiting = false
                     } else {
                         let bits = rt.atomic_load64(map, Acquire)
@@ -982,7 +1055,11 @@ fn worker_main(w: u64) -> u64 noalloc {
                     }
                 }
                 // @observe trace_stage(w, 0)
-                let searchers = rt.atomic_fetch_sub64(pool + 56, 1, SeqCst)
+                let searchers = rt.atomic_fetch_sub64(
+                    pool + rt.offset_of(Pool, searching),
+                    1,
+                    SeqCst,
+                )
                 if t == 0
                     && (
                         rt.atomic_load64(own_ready, SeqCst) != 0
@@ -999,20 +1076,21 @@ fn worker_main(w: u64) -> u64 noalloc {
         if t == 0 {
             // Sample before registering so even a wake before the
             // wait syscall obliges a worker to retire the reservation.
-            let ticket = rt.atomic_load32(pool + 12, Acquire)
-            let previous = rt.atomic_fetch_add64(pool + 32, 2, SeqCst)
+            let ticket = rt.atomic_load32(pool + rt.offset_of(Pool, signal), Acquire)
+            let previous = rt.atomic_fetch_add64(pool + rt.offset_of(Pool, idle), 2, SeqCst)
             let wake = cover_timer(timers, w)
             // @observe stats.outcome = 2
             // @observe trace_unused(w)
             if rt.atomic_load64(ready_map(pool), Acquire) == 0
                 // @observe && trace_empty_recheck(w)
-                && rt.atomic_load64(pool + 16, Acquire) == 0 {
-                if ((previous + 2) >> 1) == rt.load64(pool + 24) && first_timer(timers) == 0 {
+                && rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) == 0 {
+                if ((previous + 2) >> 1) == rt.load64(pool + rt.offset_of(Pool, count))
+                    && first_timer(timers) == 0 {
                     check_deadlock(rt.load64(pool))
                 }
                 // @observe stats.outcome = 4
                 // @observe trace_stage(w, 3)
-                park_trimming(rt.load64(pool), 0, pool + 12, ticket, wake)
+                park_trimming(rt.load64(pool), 0, pool + rt.offset_of(Pool, signal), ticket, wake)
                 // @observe trace_woken(w, ticket)
             }
             // @observe trace_search(w, stats.outcome)
@@ -1026,9 +1104,13 @@ fn worker_main(w: u64) -> u64 noalloc {
             // @observe trace_stage(w, 0)
             // Retire before checking for more work. A racing post
             // either gets a fresh wake or is covered by this check.
-            let old = rt.atomic_fetch_sub64(pool + 32, 2, SeqCst)
+            let old = rt.atomic_fetch_sub64(pool + rt.offset_of(Pool, idle), 2, SeqCst)
             if (old & 1) != 0 {
-                let pending = rt.atomic_fetch_and64(pool + 32, 0xfffffffffffffffe, SeqCst)
+                let pending = rt.atomic_fetch_and64(
+                    pool + rt.offset_of(Pool, idle),
+                    0xfffffffffffffffe,
+                    SeqCst,
+                )
                 let bits = rt.atomic_load64(ready_map(pool), Acquire)
                 if (pending & 1) != 0 && bits != 0 {
                     // Leaving a deep idle state can take a core longer than a
@@ -1044,7 +1126,7 @@ fn worker_main(w: u64) -> u64 noalloc {
         if t != 0 {
             let first = first_timer(timers)
             if first != 0 {
-                let covered = rt.atomic_load64(timers + rt.offset_of(Worker, covered), Acquire)
+                let covered = rt.atomic_load64(timers + rt.offset_of(TimerHeap, covered), Acquire)
                 if covered == 0 || first < covered {
                     notify_pool(pool)
                 }
@@ -1063,7 +1145,7 @@ fn worker_main(w: u64) -> u64 noalloc {
 fn start_pool(root: u64, count: u64) -> u64 noalloc {
     let pool = pages(pool_bytes(count))
     rt.store64(pool, root)
-    rt.store64(pool + 24, count)
+    rt.store64(pool + rt.offset_of(Pool, count), count)
     let mut i = 0
     let mut error = 0
     while i < count && error == 0 {
@@ -1113,8 +1195,8 @@ fn pool_for(ctx: u64) -> u64 noalloc {
 
 @private_kernel
 fn stop_workers(pool: u64, started: u64) noalloc {
-    rt.atomic_store64(pool + 16, 1, Release)
-    notify_workers(pool + 12)
+    rt.atomic_store64(pool + rt.offset_of(Pool, stopping), 1, Release)
+    notify_workers(pool + rt.offset_of(Pool, signal))
     let mut i = 0
     while i < started {
         join_thread(rt.borrow(Worker, worker_at(pool, i)).thread)
@@ -1124,16 +1206,12 @@ fn stop_workers(pool: u64, started: u64) noalloc {
 
 @private_kernel
 fn free_pool(pool: u64, started: u64) noalloc {
-    let mut i = 0
-    while i < started {
-        let a = rt.borrow(Worker, worker_at(pool, i))
-        if a.heap != 0 {
-            unmap(a.heap, a.capacity * 8)
-        }
-        i = i + 1
+    let a = rt.borrow(TimerHeap, pool_timers(pool))
+    if a.heap != 0 {
+        unmap(a.heap, a.capacity * 8)
     }
     // @observe trace_worker_finish(pool, started)
-    unmap(pool, pool_bytes(rt.load64(pool + 24)))
+    unmap(pool, pool_bytes(rt.load64(pool + rt.offset_of(Pool, count))))
 }
 
 @private_kernel

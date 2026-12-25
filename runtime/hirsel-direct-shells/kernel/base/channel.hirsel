@@ -95,16 +95,26 @@ pub fn hirsel_core_channel_sender(p: u64) -> u64 noalloc {
     p
 }
 
+// Connections use the sender head for their separate room waiters.
+@private_kernel
+fn channel_head(p: u64, send: bool) -> u64 noalloc {
+    if send {
+        p + 104
+    } else {
+        p + 88
+    }
+}
+
 // The caller holds the ring lock and passes the result to unlock_ring. `unit` is
 // the unit whose running task makes this call, or zero. Its dispatcher looks at
 // every task again after that task's turn, so its own waiters need no notice.
 @private_kernel
 fn channel_wake(p: u64, send: bool, all: bool, unit: u64) -> u64 noalloc {
     let mut owed = 0
-    let mut at = rt.load64(p + 88)
+    let mut at = rt.load64(channel_head(p, send))
     while at != 0 {
         let next = rt.load64(at)
-        if rt.atomic_load64(at + 24, Acquire) == 0 && (all || (rt.load64(at + 16) != 0) == send) {
+        if rt.atomic_load64(at + 24, Acquire) == 0 {
             let ctx = rt.load64(at + 8)
             // @observe trace_wake(ctx, rt.tls_get(), 1)
             rt.atomic_store64(at + 24, 1, Release)
@@ -139,10 +149,8 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
     let ticket = rt.stack_alloc(56, 8)
     rt.zero(ticket, 56)
     rt.store64(ticket + 8, ctx)
-    if send {
-        rt.store64(ticket + 16, 1)
-    }
-    dlist_push(p + 88, ticket, 48)
+    let head = channel_head(p, send)
+    dlist_push(head, ticket, 48)
     // @observe let stopped = trace_stop(ctx, 2, if send { 2 } else { 1 })
     unlock(p + 64)
     let mut again = true
@@ -162,34 +170,48 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
     }
     lock(p + 64)
     // @observe trace_run(ctx)
-    dlist_unlink(p + 88, ticket, 48)
+    dlist_unlink(head, ticket, 48)
     rt.atomic_load64(ticket + 24, Acquire) != 0
 }
 
 @private_kernel
 fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u64) -> u8 noalloc {
     lock(p + 64)
-    let mut result = 1u8
-    let mut owed = 0
-    // A drop can mask a request, so the full check matters only once one is made.
     if rt.atomic_load8(ctx + 176, Acquire) == 0 || hirsel_core_cancel_visible(ctx) == 0u8 {
-        result = ring_transfer(p, data, send)
-        if result == 1u8 {
-            let signalled = park_channel(ctx, p, send, clock, deadline)
-            // Claim a signalled value or space before removing the waiter
-            // from arbitration. Pass on a wake lost to cancellation.
-            if signalled {
-                if hirsel_core_cancel_visible(ctx) == 0u8 {
-                    result = ring_transfer(p, data, send)
-                } else {
-                    owed = channel_wake(p, send, false, rt.load64(ctx + 520))
-                }
+        let result = ring_transfer(p, data, send)
+        channel_finish(ctx, p, send, data, clock, deadline, result, result == 1u8)
+    } else {
+        unlock(p + 64)
+        1u8
+    }
+}
+
+@private_kernel
+fn channel_finish(
+    ctx: u64,
+    p: u64,
+    send: bool,
+    data: u64,
+    clock: u64,
+    deadline: u64,
+    first: u8,
+    wait: bool,
+) -> u8 noalloc {
+    let mut result = first
+    let mut owed = 0
+    if wait {
+        let signalled = park_channel(ctx, p, send, clock, deadline)
+        if signalled {
+            if hirsel_core_cancel_visible(ctx) == 0u8 {
+                result = ring_transfer(p, data, send)
+            } else {
+                owed = channel_wake(p, send, false, rt.load64(ctx + 520))
             }
         }
     }
     if result == 0u8 {
         progress(ctx)
-        if rt.load64(p + 88) != 0 {
+        if rt.load64(channel_head(p, !send)) != 0 {
             owed = channel_wake(p, !send, false, rt.load64(ctx + 520))
         }
     }
@@ -294,7 +316,7 @@ fn try_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
     let mut owed = 0
     if result == 0u8 {
         progress(rt.tls_get())
-        if rt.load64(p + 88) != 0 {
+        if rt.load64(channel_head(p, !send)) != 0 {
             owed = channel_wake(p, !send, false, 0)
         }
     }
@@ -450,40 +472,41 @@ pub fn hirsel_core_receive_until(
         if status == 0u8 && virtual != 0 && clock_withdrawn(virtual) {
             status = bounds(ctx, site)
         }
+        waiting = false
         if status == 0u8 {
-            result = hirsel_core_try_receive(p, data)
-        }
-        waiting = status == 0u8 && result == 1u8
-        if waiting && timed {
-            // @record if virtual == 0 && !recorded {
-            // @record tape_sleep_issue(ctx, deadline, false, site)
-            // @record recorded = task_tape(ctx) != 0
-            // @record }
-            // @record let time = sleep_sample(ctx, virtual, clock, 11u8, deadline)
-            // @live-begin
-            let time = if clock == 0 {
-                now()
+            let at = if timed {
+                deadline
             } else {
-                timer_read(ctx, virtual, clock, 11u8)
+                0xffffffffffffffff
             }
+            // @record result = hirsel_core_try_receive(p, data)
+            // @live-begin
+            lock(p + 64)
+            result = ring_transfer(p, data, false)
             // @live-end
-            waiting = time < deadline
-        }
-        // @record if waiting && recorded { suspend_wait(ctx, deadline, 0) } else
-        if waiting {
-            result = channel_wait(
-                ctx,
-                p,
-                false,
-                data,
-                virtual,
-                if timed {
-                    deadline
-                } else {
-                    0xffffffffffffffff
-                },
-            )
             waiting = result == 1u8
+            if waiting && timed {
+                // @record if virtual == 0 && !recorded {
+                // @record tape_sleep_issue(ctx, deadline, false, site)
+                // @record recorded = task_tape(ctx) != 0
+                // @record }
+                // @record let time = sleep_sample(ctx, virtual, clock, 11u8, deadline)
+                // @live-begin
+                let time = if clock == 0 {
+                    now()
+                } else {
+                    timer_read(ctx, virtual, clock, 11u8)
+                }
+                // @live-end
+                waiting = time < deadline
+            }
+            // @record if waiting && recorded { suspend_wait(ctx, deadline, 0) } else if waiting {
+            // @record result = channel_wait(ctx, p, false, data, virtual, at)
+            // @record }
+            // @live-begin
+            result = channel_finish(ctx, p, false, data, virtual, at, result, waiting)
+            // @live-end
+            waiting = waiting && result == 1u8
         }
     }
     // @record if recorded { tape_receive_done(ctx, result, status) }
@@ -655,6 +678,7 @@ fn receive_item(
     let mut r = Pair(first: 3, second: 0)
     let mut waiting = true
     while waiting {
+        waiting = false
         if wait && hirsel_core_poll_cancel(ctx, site) != 0u8 {
             r.first = 256
         } else if virtual != 0 && clock_withdrawn(virtual) {
@@ -688,32 +712,23 @@ fn receive_item(
             } else if rt.atomic_load64(p, Acquire) == 1 {
                 r.first = 1
             }
-            unlock(p + 64)
-        }
-        waiting = wait && r.first == 3
-        if waiting && timed {
-            let time = if clock == 0 {
-                now()
-            } else {
-                timer_read(ctx, virtual, clock, 11u8)
+            waiting = wait && r.first == 3
+            if waiting && timed {
+                let time = if clock == 0 {
+                    now()
+                } else {
+                    timer_read(ctx, virtual, clock, 11u8)
+                }
+                waiting = time < deadline
             }
-            waiting = time < deadline
-        }
-        if waiting {
-            lock(p + 64)
             let mut owed = 0
-            if hirsel_core_channel_depth(p) == 0 && rt.atomic_load64(p, Acquire) != 1 {
-                let signalled = park_channel(
-                    ctx,
-                    p,
-                    false,
-                    virtual,
-                    if timed {
-                        deadline
-                    } else {
-                        0xffffffffffffffff
-                    },
-                )
+            if waiting {
+                let at = if timed {
+                    deadline
+                } else {
+                    0xffffffffffffffff
+                }
+                let signalled = park_channel(ctx, p, false, virtual, at)
                 if signalled && hirsel_core_cancel_visible(ctx) != 0u8 {
                     owed = channel_wake(p, false, false, rt.load64(ctx + 520))
                 }

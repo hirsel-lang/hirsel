@@ -51,18 +51,22 @@ fn withdraw_scope(ctx: u64, payer: u64) noalloc {
     while at != 0 {
         let next = rt.load64(at)
         let family = rt.load64(at + 8)
+        let mut retired = 0
         lock(root + 352)
         hirsel_core_index_remove(provider_index(root), rt.load64(at + 64))
         if family == 2 {
             close_clock(at, 2)
-            wake_hands(root, at)
             wake = true
         } else if family == 0x636f7265 {
-            withdraw_port(ctx, at)
+            retired = withdraw_port(ctx, at)
         } else {
             rt.atomic_store64(at + 56, 2, Release)
         }
         unlock(root + 352)
+        if family == 2 {
+            wake_hands(root, at)
+        }
+        free_requests(retired)
         hirsel_core_refund(account, rt.load64(at - 16))
         rt.store64(at - 16, 0)
         rt.store64(at - 8, 0)
@@ -80,7 +84,8 @@ fn withdraw_scope(ctx: u64, payer: u64) noalloc {
 // still owns its row and uses the header. A shared member owns its row without
 // one, so take that row off the list.
 @private_kernel
-fn withdraw_port(ctx: u64, p: u64) noalloc {
+fn withdraw_port(ctx: u64, p: u64) -> u64 noalloc {
+    let mut retired = 0
     let cell = rt.borrow_mut(Cell, p)
     rt.atomic_store64(
         p + rt.offset_of(Cell, closed),
@@ -102,7 +107,8 @@ fn withdraw_port(ctx: u64, p: u64) noalloc {
         let at = cell.held
         hirsel_core_index_unlink(calls, p + rt.offset_of(Cell, held))
         if rt.borrow(RequestRow, at).reply == 0 {
-            hirsel_core_free(at, 0)
+            rt.store64(at, retired)
+            retired = at
         }
     }
     if cell.kind == 5 {
@@ -117,6 +123,17 @@ fn withdraw_port(ctx: u64, p: u64) noalloc {
             }
             i = i + 32
         }
+    }
+    retired
+}
+
+@private_kernel
+fn free_requests(head: u64) noalloc {
+    let mut at = head
+    while at != 0 {
+        let next = rt.load64(at)
+        hirsel_core_free(at, 0)
+        at = next
     }
 }
 
@@ -277,7 +294,9 @@ fn unlink_request(head: u64, row: u64) noalloc {
 // Take back the rows a sealed port owns: notices and withdrawn calls that no
 // server will read. The registry lock is held.
 @private_kernel
-fn purge_sealed(ctx: u64, p: u64) noalloc {
+fn purge_sealed(ctx: u64, p: u64) -> Pair noalloc {
+    let mut retired = 0
+    let mut states = 0
     let cell = rt.borrow_mut(Cell, p)
     let mut at = cell.pending
     while at != 0 {
@@ -287,14 +306,16 @@ fn purge_sealed(ctx: u64, p: u64) noalloc {
             if row.dst != 0 {
                 if cell.kind == 6 {
                     let state = rt.load64(row.dst + 24)
-                    hirsel_core_free(state, rt.load64(state - 16))
+                    rt.store64(state, states)
+                    states = state
                 } else {
                     cell.length = cell.length - bytes[DirHandle]
                 }
                 rt.zero(row.dst, bytes[DirHandle])
             }
             unlink_request(p + rt.offset_of(Cell, pending), at)
-            hirsel_core_free(at, 0)
+            rt.store64(at, retired)
+            retired = at
         }
         at = next
     }
@@ -303,11 +324,13 @@ fn purge_sealed(ctx: u64, p: u64) noalloc {
         at = rt.load64(link)
         if rt.borrow(RequestRow, at).reply == 0 {
             hirsel_core_index_unlink(hirsel_core_call_index(ctx), link)
-            hirsel_core_free(at, 0)
+            rt.store64(at, retired)
+            retired = at
         } else {
             link = at
         }
     }
+    Pair(first: retired, second: states)
 }
 
 // Return a sealed port's room to its payer once no caller, staged byte or
@@ -333,9 +356,16 @@ fn reclaim_port(ctx: u64, p: u64) noalloc {
         let mut slots = 0
         let mut payer = 0
         let mut room = 0
+        let mut fresh = 0
+        let mut capacity = 0
+        let mut retired = Pair(first: 0, second: 0)
         lock(mutex)
         if rt.atomic_load64(state, Acquire) == 1 {
-            purge_sealed(ctx, p)
+            retired = purge_sealed(ctx, p)
+        }
+        let mut retry = true
+        while retry && rt.atomic_load64(state, Acquire) == 1 {
+            retry = false
             let mut kept = 0
             let mut i = 0
             if cell.kind == 5 {
@@ -356,30 +386,52 @@ fn reclaim_port(ctx: u64, p: u64) noalloc {
                 && cell.boot == 0
                 && cell.length == kept
                 && cell.a != kept {
-                slots = cell.slots
-                cell.slots = 0
-                if kept != 0 {
-                    cell.slots = block(ctx, 0, kept, 8, 0)
-                    let mut to = cell.slots
-                    i = 0
-                    while i < cell.b {
-                        if rt.borrow(DirHandle, slots + i).peer != 0 {
-                            rt.copy(to, slots + i, bytes[DirHandle])
-                            to = to + bytes[DirHandle]
-                        }
-                        i = i + bytes[DirHandle]
+                if kept != 0 && kept != capacity {
+                    unlock(mutex)
+                    if fresh != 0 {
+                        discard(fresh)
                     }
+                    fresh = block(ctx, 0, kept, 8, 0)
+                    capacity = kept
+                    lock(mutex)
+                    retry = true
+                } else {
+                    slots = cell.slots
+                    cell.slots = 0
+                    if kept != 0 {
+                        cell.slots = fresh
+                        fresh = 0
+                        let mut to = cell.slots
+                        i = 0
+                        while i < cell.b {
+                            if rt.borrow(DirHandle, slots + i).peer != 0 {
+                                rt.copy(to, slots + i, bytes[DirHandle])
+                                to = to + bytes[DirHandle]
+                            }
+                            i = i + bytes[DirHandle]
+                        }
+                    }
+                    if cell.kind == 5 || cell.kind == 7 {
+                        cell.b = kept
+                    }
+                    room = cell.a - kept
+                    cell.a = kept
+                    payer = rt.load64(p - 8)
+                    rt.store64(p - 16, rt.load64(p - 16) - room)
                 }
-                if cell.kind == 5 || cell.kind == 7 {
-                    cell.b = kept
-                }
-                room = cell.a - kept
-                cell.a = kept
-                payer = rt.load64(p - 8)
-                rt.store64(p - 16, rt.load64(p - 16) - room)
             }
         }
         unlock(mutex)
+        if fresh != 0 {
+            discard(fresh)
+        }
+        free_requests(retired.first)
+        let mut pending = retired.second
+        while pending != 0 {
+            let next = rt.load64(pending)
+            hirsel_core_free(pending, rt.load64(pending - 16))
+            pending = next
+        }
         if slots != 0 {
             discard(slots)
         }
@@ -669,7 +721,15 @@ fn serve_request(
                 retire(timer, ticket)
             }
             progress(ctx)
-            lock(rt.load64(ctx + 344) + 352)
+            let mutex = rt.load64(ctx + 344) + 352
+            let mut saved = 0
+            lock(mutex)
+            if row.id != 0 && rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff {
+                unlock(mutex)
+                saved = block(ctx, 0, bytes[RequestRow], 8, 0)
+                rt.zero(saved, bytes[RequestRow])
+                lock(mutex)
+            }
             if kind == 5 && rt.load64(words) == 18 {
                 rt.store64(reply + 40, row.id)
             }
@@ -690,11 +750,10 @@ fn serve_request(
                     let link = hirsel_core_index_get(slot, row.id, 0)
                     if link != 0 && rt.load64(link) == at {
                         // The server can still inspect the operation after withdrawal. No borrowed pointers survive.
-                        let saved = block(ctx, 0, bytes[RequestRow], 8, 0)
-                        rt.zero(saved, bytes[RequestRow])
                         rt.copy(saved, at, rt.offset_of(RequestRow, data))
                         rt.store64(link, saved)
                         set_incoming(slot, row.next, saved)
+                        saved = 0
                     }
                 }
                 if aborts && status == 1u8 {
@@ -718,7 +777,10 @@ fn serve_request(
             if rt.load64(ctx + 472) != 0 {
                 test_port_answer(ctx, p, rt.load64(p + 64), kind, at, status)
             }
-            unlock(rt.load64(ctx + 344) + 352)
+            unlock(mutex)
+            if saved != 0 {
+                discard(saved)
+            }
             reclaim_port(ctx, p)
         }
     }

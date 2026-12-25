@@ -1,3 +1,5 @@
+extern fn hirsel_core_mutex_lock(p: u64) noalloc
+extern fn hirsel_core_mutex_unlock(p: u64) noalloc
 extern fn hirsel_core_memory_controls() -> bool noalloc
 extern fn hirsel_core_place_ref_new(ctx: u64, provider: u64, slot: u64, claim: u64, n: u64) -> Outcome noalloc
 extern fn hirsel_core_place_ref_root(ctx: u64, handle: u64, fd: u64) -> u64 noalloc
@@ -104,6 +106,7 @@ struct IoGroup { drain: u64, woken: u64, idle: u64, armed: u64, fired: u64, next
 extern fn hirsel_core_aes_mode() -> u64 noalloc
 extern fn hirsel_core_field_mode() -> u64 noalloc
 extern fn hirsel_core_index_get(slot: u64, key: u64, owner: u64) -> u64 noalloc
+extern fn hirsel_core_index_lock(slot: u64, mutex: u64, extra: u64) noalloc
 extern fn hirsel_core_index_push(slot: u64, head: u64, node: u64, owner: u64) noalloc
 extern fn hirsel_core_index_unlink(slot: u64, link: u64) noalloc
 extern fn hirsel_core_index_add(slot: u64, key: u64, value: u64, owner: u64) noalloc

@@ -6,6 +6,30 @@ extern fn kevent64(q: i32, changes: u64, n: i32, events: u64, max: i32, flags: u
 fn socket_darwin() -> bool noalloc { true }
 
 @private_kernel
+fn prepare_change(
+    e: u64,
+    ident: u64,
+    filter: u64,
+    flags: u64,
+    notes: u64,
+    data: u64,
+    token: u64,
+) noalloc {
+    rt.store64(e, ident)
+    rt.store16(e + 8, filter)
+    rt.store16(e + 10, flags | 64)
+    rt.store32(e + 12, notes)
+    rt.store64(e + 16, data)
+    rt.store64(e + 24, token)
+    rt.zero(e + 32, 16)
+}
+
+@private_kernel
+fn receipt(e: u64) -> u64 noalloc {
+    if (rt.load16(e + 10) & 0x4000) == 0 { 0 - 5 } else { 0 - rt.load64(e + 16) }
+}
+
+@private_kernel
 fn change64(
     q: u64,
     ident: u64,
@@ -16,21 +40,71 @@ fn change64(
     token: u64,
 ) -> u64 noalloc {
     let e = rt.stack_alloc(96, 8)
-    rt.zero(e, 96)
-    rt.store64(e, ident)
-    rt.store16(e + 8, filter)
-    rt.store16(e + 10, flags | 64)
-    rt.store32(e + 12, notes)
-    rt.store64(e + 16, data)
-    rt.store64(e + 24, token)
+    prepare_change(e, ident, filter, flags, notes, data, token)
     let n = status(c.kevent64(rt.i32(q), e, 1i32, e + 48, 1i32, 0u32, 0))
-    if rt.sys_errno(n) != 0 {
-        n
-    } else if n != 1 || (rt.load16(e + 58) & 0x4000) == 0 {
-        0 - 5
-    } else {
-        0 - rt.load64(e + 64)
+    if rt.sys_errno(n) != 0 { n } else if n != 1 { 0 - 5 } else { receipt(e + 48) }
+}
+
+// Each direct submission must be armed before the helper can sleep. Rearms
+// during dispatch and deletes during shutdown can share a receipt array.
+@private_kernel
+fn flush_changes(r: u64) -> u64 noalloc {
+    let count = rt.load64(r + 272)
+    let mut rc = 0
+    if count != 0 {
+        let changes = r + 512
+        let replies = rt.stack_alloc(480, 8)
+        let q = rt.load64(r + 200)
+        let n = status(c.kevent64(rt.i32(q), changes, rt.i32(count), replies, rt.i32(count), 0u32, 0))
+        rt.store64(r + 272, 0)
+        let mut i = 0
+        while i < count {
+            let e = changes + i * 48
+            let err = if rt.sys_errno(n) != 0 { n } else if i >= n { 0 - 5 } else { receipt(replies + i * 48) }
+            if err != 0 {
+                if (rt.load16(e + 10) & 2) != 0 {
+                    if err != 0 - 2 && rc == 0 { rc = err }
+                } else {
+                    let failed = settle(r, rt.load64(e), rt.load16(e + 8), err)
+                }
+            }
+            i = i + 1
+        }
     }
+    rc
+}
+
+@private_kernel
+fn filter_change(
+    r: u64,
+    ident: u64,
+    filter: u64,
+    flags: u64,
+    notes: u64,
+    data: u64,
+    token: u64,
+) -> u64 noalloc {
+    if rt.load64(r + 280) == 0 {
+        change64(rt.load64(r + 200), ident, filter, flags, notes, data, token)
+    } else {
+        let count = rt.load64(r + 272)
+        let rc = if count == 10 { flush_changes(r) } else { 0 }
+        if rc == 0 {
+            let i = rt.load64(r + 272)
+            prepare_change(r + 512 + 48 * i, ident, filter, flags, notes, data, token)
+            rt.store64(r + 272, i + 1)
+        }
+        rc
+    }
+}
+
+@private_kernel
+fn dispatch64(r: u64, out: u64, limit: u64) -> u64 noalloc {
+    rt.store64(r + 280, 1)
+    let n = hirsel_core_reactor_dispatch(r, out, limit)
+    let flushed = flush_changes(r)
+    rt.store64(r + 280, 0)
+    n
 }
 
 @private_kernel
@@ -163,7 +237,7 @@ fn install_filter(r: u64, s: u64) -> u64 noalloc {
     } else {
         0
     }
-    change64(rt.load64(r + 200), rt.load64(s + 16), filter, 17, notes, data, rt.load64(s))
+    filter_change(r, rt.load64(s + 16), filter, 17, notes, data, rt.load64(s))
 }
 
 // The queue cannot watch a named FIFO on stdin. Word 264 says that a slot waits for one,
@@ -193,7 +267,7 @@ pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
         }
     } else if other_waiter(r, s) != 0 {
         0
-    } else if filter == 0xffff && ident == 0 && named_fifo(0) {
+    } else if filter == 0xffff && ident == 0 && stdin_fifo() {
         arm_fifo(r)
     } else {
         install_filter(r, s)
@@ -228,11 +302,11 @@ pub fn hirsel_core_reactor_cancel(r: u64, token: u64) -> u64 noalloc {
                 if f == 0xffff && rt.load64(s + 16) == 0 && fifo_watch(r) {
                     if other == 0 { rt.atomic_store64(r + 264, 0, Release) }
                 } else if other == 0 {
-                    rc = change64(rt.load64(r + 200), rt.load64(s + 16), f, 2, 0, 0, 0)
+                    rc = filter_change(r, rt.load64(s + 16), f, 2, 0, 0, 0)
                     if rc == 0 - 2 {
                         rc = 0
                     }
-                } else {
+                } else if rt.load64(r + 280) != 2 {
                     rc = install_filter(r, other)
                 }
             }
@@ -307,7 +381,8 @@ pub fn hirsel_core_reactor_turn(r: u64, out: u64, limit: u64, block: u64) -> u64
     if limit == 0 || block > 1 { 0 - 22 }
     else if rt.load64(r + 192) == 2 { 0 - 9 }
     else {
-        let mut n = hirsel_core_reactor_dispatch(r, out, limit)
+        let mut n = dispatch64(r, out, limit)
+        if n == 0 && rt.load64(r + 232) != 0 { n = dispatch64(r, out, limit) }
         if n == 0 && rt.load64(r + 192) == 0 {
             let buf = rt.stack_alloc(3072, 8)
             let q = rt.load64(r + 200)
@@ -321,7 +396,7 @@ pub fn hirsel_core_reactor_turn(r: u64, out: u64, limit: u64, block: u64) -> u64
                     deliver64(r, buf + i * 48)
                     i = i + 1
                 }
-                n = hirsel_core_reactor_dispatch(r, out, limit)
+                n = dispatch64(r, out, limit)
             } else if count != 0 - 4 { n = count }
         }
         n
@@ -335,6 +410,7 @@ pub fn hirsel_core_reactor_pending(r: u64) -> u64 noalloc { rt.load64(r + 216) }
 pub fn hirsel_core_reactor_stop(r: u64) -> u64 noalloc {
     if rt.load64(r + 192) != 0 { 0 - 37 }
     else {
+        rt.store64(r + 280, 2)
         let mut s = r + 1024
         let end = s + rt.load64(r + 184) * 128
         let mut rc = 0
@@ -344,6 +420,9 @@ pub fn hirsel_core_reactor_stop(r: u64) -> u64 noalloc {
             }
             s = s + 128
         }
+        let flushed = flush_changes(r)
+        rt.store64(r + 280, 0)
+        if rc == 0 { rc = flushed }
         if rc == 0 { rt.store64(r + 192, 1) }
         rc
     }
