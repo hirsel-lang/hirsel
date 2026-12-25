@@ -351,9 +351,9 @@ only the units request. Both discovery and execution cap the affinity width
 at two, respecting a lower `HIRSEL_JOBS` or `HIRSEL_MAX_JOBS`. The worker uses one unit
 when the parallel runtime is unavailable.
 
-`launcher run` accepts this static worker only with the running CLI's shell
-and compiler identity. The same sealed descriptor checks apply as for PIE
-programs. Pass `-- --hirsel-dir=toolchain /absolute/path --` after the image.
+`launcher run` accepts only PIE executables (`ET_DYN`) with a verified GNU
+build ID; it refuses static `ET_EXEC` workers. Run the static worker directly
+with `--hirsel-dir=toolchain /absolute/path --`.
 
 Use the platform C ABI below. Unmarked words and addresses are u64.
 

@@ -15,27 +15,30 @@ const cred_iv: Inline[
 const resolver_hex: Inline[u64, 2] = [0x3736353433323130, 0x6665646362613938]
 
 @private_kernel
-fn resolver_permits(cfg: u64, name: u64, n: u64) -> bool noalloc {
+fn resolver_permits(cfg: u64, cfg_len: u64, name: u64, n: u64) -> bool noalloc {
     let key = rt.stack_alloc(256, 8)
     let k = resolve_name(name, n, key)
-    let rows = cfg + (rt.load64(cfg + 72) - 0x100000)
-    let mut i = 0
     let mut allowed = false
-    while (rt.load64(cfg + 40) & 2) != 0
-        && k != 0
-        && rt.load8(key) == 2
-        && !allowed
-        && i < rt.load64(cfg + 80) {
-        let row = rows + i * 88
-        if rt.load8(row) == 3 {
-            allowed = resolve_patterns(
-                cfg + (rt.load64(row + 32) - 0x100000),
-                rt.load64(row + 40),
-                key,
-                k,
-            )
+    if cfg_len >= 320 && (rt.load64(cfg + 40) & 2) != 0 && k != 0 && rt.load8(key) == 2 {
+        let addr = rt.load64(cfg + 72)
+        let count = rt.load64(cfg + 80)
+        if addr >= 0x100000
+            && count <= cfg_len / 88
+            && image_range(cfg_len, addr - 0x100000, count * 88) {
+            let rows = cfg + (addr - 0x100000)
+            let mut i = 0
+            while !allowed && i < count {
+                let row = rows + i * 88
+                if rt.load8(row) == 3 {
+                    let pat = rt.load64(row + 32)
+                    let size = rt.load64(row + 40)
+                    if pat >= 0x100000 && image_range(cfg_len, pat - 0x100000, size) {
+                        allowed = resolve_patterns(cfg + (pat - 0x100000), size, key, k)
+                    }
+                }
+                i = i + 1
+            }
         }
-        i = i + 1
     }
     allowed
 }
@@ -158,14 +161,24 @@ fn cred_digest(source: u64, n: u64, out: u64) -> bool noalloc {
 
 // The frame names no host. Its digest selects this image's own source.
 @private_kernel
-fn cred_permits(cfg: u64, digest: u64, name: u64) -> bool noalloc {
+fn cred_permits(cfg: u64, cfg_len: u64, digest: u64, name: u64) -> bool noalloc {
     let found = rt.stack_alloc(32, 8)
-    let mut ok = rt.load64(cfg + 208) == 1 && resolver_takes(cfg, 14)
+    let mut ok = cfg_len >= 320 && rt.load64(cfg + 208) == 1 && resolver_takes(cfg, 14)
     if ok {
-        let row = cfg + (rt.load64(cfg + 200) - 0x100000)
-        let source = cfg + (rt.load64(row + 16) - 0x100000)
-        let n = rt.load64(row + 24)
-        ok = sts_name(source, n, name) && cred_digest(source, n, found) && same(found, digest, 32)
+        let row_addr = rt.load64(cfg + 200)
+        ok = row_addr >= 0x100000 && image_range(cfg_len, row_addr - 0x100000, 48)
+        if ok {
+            let row = cfg + (row_addr - 0x100000)
+            let src_addr = rt.load64(row + 16)
+            let n = rt.load64(row + 24)
+            ok = src_addr >= 0x100000 && image_range(cfg_len, src_addr - 0x100000, n)
+            if ok {
+                let source = cfg + (src_addr - 0x100000)
+                ok = sts_name(source, n, name)
+                    && cred_digest(source, n, found)
+                    && same(found, digest, 32)
+            }
+        }
     }
     ok
 }
@@ -195,14 +208,14 @@ fn resolver_query(state: u64, tag: u64, fd: u64, p: u64, len: u64) noalloc {
         resolver_error(fd, 2, 0)
     } else if tag == 2 && len == 48 {
         let name = rt.stack_alloc(256, 8)
-        if cred_permits(rt.load64(state + 16), p + 16, name) {
+        if cred_permits(rt.load64(state + 16), rt.load64(state + 56), p + 16, name) {
             resolver_lookup(fd, name, 64)
         } else {
             resolver_error(fd, 2, 0)
         }
     } else if tag != 1 || len < 25 || rt.load8(p + 24) != len - 25 {
         resolver_error(fd, 3, 71)
-    } else if !resolver_permits(rt.load64(state + 16), p + 25, len - 25) {
+    } else if !resolver_permits(rt.load64(state + 16), rt.load64(state + 56), p + 25, len - 25) {
         resolver_error(fd, 2, 0)
     } else if rt.load64(state + 48) != 0 {
         place_answers(fd, rt.load64(state + 16), rt.load64(p + 16))
@@ -259,13 +272,20 @@ fn resolver_worker(state: u64) -> u64 noalloc {
     while resolver_frame(state) {}
     close_fd(rt.load64(state + 24))
     unmap_args(rt.load64(state), rt.load64(state + 8))
-    unmap_args(state, 56)
+    unmap_args(state, 64)
     0
 }
 
 @private_kernel
-fn start_resolver(image: u64, n: u64, cfg: u64, env: u64, place: bool) -> u64 noalloc {
-    let state = map_args(56)
+fn start_resolver(
+    image: u64,
+    n: u64,
+    cfg: u64,
+    cfg_len: u64,
+    env: u64,
+    place: bool,
+) -> u64 noalloc {
+    let state = map_args(64)
     let pair = rt.stack_alloc(8, 8)
     let thread = rt.stack_alloc(8, 8)
     let mut rc = 0 - 5
@@ -276,6 +296,7 @@ fn start_resolver(image: u64, n: u64, cfg: u64, env: u64, place: bool) -> u64 no
             rt.store64(state, image)
             rt.store64(state + 8, n)
             rt.store64(state + 16, cfg)
+            rt.store64(state + 56, cfg_len)
             if place {
                 rt.store64(state + 48, 1)
             }
@@ -301,7 +322,7 @@ fn start_resolver(image: u64, n: u64, cfg: u64, env: u64, place: bool) -> u64 no
             }
         }
         if failed(rc) {
-            unmap_args(state, 56)
+            unmap_args(state, 64)
         }
     }
     rc
@@ -317,24 +338,32 @@ fn unmap_args(argv: u64, size: u64) noalloc {
     let released = rt.syscall(11, argv, size)
 }
 
-// The caller authenticates the opened image and supplies its size before
-// mapping. A running resolver owns this mapping until its peer closes.
 @private_kernel
-fn image_resolver(exe: u64, n: u64, env: u64, place: bool, compiler: u64) -> u64 noalloc {
+fn image_resolver_checked(
+    exe: u64,
+    n: u64,
+    env: u64,
+    place: bool,
+    standalone: bool,
+    compiler: u64,
+) -> u64 noalloc {
     let image = rt.syscall(9, 0, n, 1, 2, exe, 0)
     if failed(image) {
         image
     } else {
         let length = rt.stack_alloc(8, 8)
+        rt.store64(length, 0)
         let cfg = image_grants(image, n, length)
-        if compiler != 0 && cfg != 0 && resolver_takes(cfg, 15) {
+        let cfg_len = rt.load64(length)
+        let allowed = cfg != 0 && (!standalone || standalone_grants_ok(cfg, cfg_len))
+        if compiler != 0 && allowed && resolver_takes(cfg, 15) {
             rt.store64(compiler, 1)
         }
         // A program with HostExec (mask bit 27) takes no launcher state and makes its own lookups.
-        let fd = if cfg != 0
+        let fd = if allowed
             && (rt.load64(cfg + 40) & (1 << 27)) == 0
-            && resolver_rows(cfg, rt.load64(length)) != 0 {
-            start_resolver(image, n, cfg, env, place)
+            && resolver_rows(cfg, cfg_len) != 0 {
+            start_resolver(image, n, cfg, cfg_len, env, place)
         } else {
             0
         }
@@ -343,4 +372,11 @@ fn image_resolver(exe: u64, n: u64, env: u64, place: bool, compiler: u64) -> u64
         }
         fd
     }
+}
+
+// The caller authenticates the opened image and supplies its size before
+// mapping. A running resolver owns this mapping until its peer closes.
+@private_kernel
+fn image_resolver(exe: u64, n: u64, env: u64, place: bool, compiler: u64) -> u64 noalloc {
+    image_resolver_checked(exe, n, env, place, false, compiler)
 }

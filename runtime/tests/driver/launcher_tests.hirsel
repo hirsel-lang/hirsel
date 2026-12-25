@@ -66,15 +66,16 @@ fn launcher_package(b: Build) -> Result[(), String] waits {
     run(
         h,
         cwd,
+        ["gcc", "-Wall", "-Wextra", "-Werror", "-fPIE", "-c", "resolver.c", "-o", "\(out)/probe.o"],
+    )?
+    run(
+        h,
+        cwd,
         [
             "gcc",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
             "-fPIE",
             "-pie",
-            "-Wl,--build-id=0x0000000000000000000000000000000000000000",
-            "resolver.c",
+            "-Wl,--build-id=0x0000000000000000000000000000000000000000", "\(out)/probe.o",
             "-o", "\(out)/probe",
         ],
     )
@@ -464,12 +465,55 @@ fn launcher_resolve(h: Host, cli: String, out: String) -> Result[(), String] wai
     verify(raw == b"resolver ready\n", "expected a standalone lookup")?
     let reply = capture(h, out, [clone(cli), "launcher", "run", "./lookup"], b"")?
     verify(reply == b"resolver ready\n", "expected a launcher-provided lookup")?
+    let lookup_pin = std.sha256.hex(get(h, "\(out)/lookup")?)
+    let pinned = capture(
+        h,
+        out,
+        [clone(cli), "launcher", "run", "./lookup", "--", "--hirsel-digest=\(lookup_pin)"],
+        b"",
+    )?
+    verify(pinned == b"resolver ready\n", "expected matching --hirsel-digest pin to run")?
+    let wrong_pin = "0000000000000000000000000000000000000000000000000000000000000000"
+    let bad_pin = invoke(
+        h,
+        out,
+        [clone(cli), "launcher", "run", "./lookup", "--", "--hirsel-digest=\(wrong_pin)"],
+        b"",
+    )?
+    verify(
+        bad_pin.code == 1
+            && list.is_empty(bad_pin.data)
+            && string.contains(
+                string.lossy_utf8(bad_pin.diagnostics),
+                "executable SHA-256 digest does not match --hirsel-digest",
+            ),
+        "expected mismatched --hirsel-digest pin to refuse",
+    )?
     report(h, "resolver ready")?
     launcher_client(h, out, "lookup", "client")?
     let checked = capture(h, out, [clone(cli), "launcher", "run", "./client"], b"")?
     verify(
         checked == b"resolver ceiling enforced\n",
         "expected resolver identity and scope checks",
+    )?
+    run(
+        h,
+        out,
+        [
+            "objcopy",
+            "--add-section",
+            ".hirsel_atom_data=atoms",
+            "--add-section",
+            ".hirsel_host_names=names",
+            "probe",
+            "unmapped-client",
+        ],
+    )?
+    stamp_probe_build_id(h, "\(out)/unmapped-client")?
+    let unmapped = invoke(h, out, [clone(cli), "launcher", "run", "./unmapped-client"], b"")?
+    verify(
+        unmapped.code == 1 && list.is_empty(unmapped.data),
+        "expected non-PT_LOAD .hirsel_atom_data image to be refused",
     )?
     report(h, "resolver ceiling enforced")?
     launcher_compiler(h, cli, out)?
@@ -580,7 +624,20 @@ fn launcher_stop(h: Host, cli: String, out: String) -> Result[(), String] waits 
     report(h, "compiler supervisor stopped")
 }
 
-// Give the independent wire client the same grant table as the real image.
+fn stamp_probe_build_id(h: Host, path: String) -> Result[(), String] waits {
+    let mut raw = get(h, path)?
+    let mut note: Bytes = [4u8, 0, 0, 0, 20, 0, 0, 0, 3, 0, 0, 0]
+    list.append(mut note, b"GNU\0")
+    list.fill(mut note, 20, 0u8)
+    let Some(at) = std.list.find_slice(raw, note) else {
+        return Error("missing probe build ID")
+    }
+    let digest = std.sha256.hash(raw)
+    list.copy_from_slice(mut raw, at + 16, list.slice(inline.as_list(digest), 0, 20))
+    put(h, path, raw)
+}
+
+// Give the independent wire client the same grant table as the real image in a real PT_LOAD.
 fn launcher_client(
     h: Host,
     out: String,
@@ -600,30 +657,25 @@ fn launcher_client(
             "extracted",
         ],
     )?
+    save(
+        h, "\(out)/atoms.S",
+        ".section .hirsel_atom_data,\"aw\",@progbits\n.incbin \"atoms\"\n.section .hirsel_host_names,\"\",@progbits\n.incbin \"names\"\n.section .note.GNU-stack,\"\",@progbits\n",
+    )?
     run(
         h,
         out,
         [
-            "objcopy",
-            "--add-section",
-            ".hirsel_atom_data=atoms",
-            "--add-section",
-            ".hirsel_host_names=names",
-            "probe",
+            "gcc",
+            "-fPIE",
+            "-pie",
+            "-Wl,--build-id=0x0000000000000000000000000000000000000000",
+            "probe.o",
+            "atoms.S",
+            "-o",
             clone(client),
         ],
     )?
-    let path = "\(out)/\(client)"
-    let mut raw = get(h, path)?
-    let mut note: Bytes = [4u8, 0, 0, 0, 20, 0, 0, 0, 3, 0, 0, 0]
-    list.append(mut note, b"GNU\0")
-    list.fill(mut note, 20, 0u8)
-    let Some(at) = std.list.find_slice(raw, note) else {
-        return Error("missing probe build ID")
-    }
-    let digest = std.sha256.hash(raw)
-    list.copy_from_slice(mut raw, at + 16, list.slice(inline.as_list(digest), 0, 20))
-    put(h, path, raw)
+    stamp_probe_build_id(h, "\(out)/\(client)")
 }
 
 fn launcher_credential(h: Host, cli: String, out: String) -> Result[(), String] waits {
@@ -4688,25 +4740,16 @@ fn launcher_worker(b: Build, cli: String) -> Result[(), String] waits {
     let args: List[String] = ["--hirsel-dir=toolchain", "/proc/self/cwd/compiler", "--"]
     let mut launch: List[String] = [clone(cli), "launcher", "run", "worker", "--"]
     extend(mut launch, args)
-    verify(capture(h, work, launch, b"")? == b"two units\n", "expected two bound units")?
-    let image = get(h, "\(work)/worker")?
-    for (name, at) in worker_changes(image)? {
-        let mut changed = clone(image)
-        changed[at] = changed[at] ^ 1
-        put(h, "\(work)/changed", changed)?
-        run(h, work, ["chmod", "700", "changed"])?
-        let mut start: List[String] = [clone(cli), "launcher", "run", "changed", "--"]
-        extend(mut start, args)
-        let reply = invoke(h, work, start, b"")?
-        verify(
-            reply.code == 1
-                && list.is_empty(reply.data)
-                && string.contains(
-                    string.lossy_utf8(reply.diagnostics),
-                    "standalone hirsel launcher run requires an x86-64 ELF PIE executable",
-                ), "the launcher did not refuse a worker with a changed \(name)",
-        )?
-    }
+    let refused = invoke(h, work, launch, b"")?
+    verify(
+        refused.code == 1
+            && list.is_empty(refused.data)
+            && string.contains(
+                string.lossy_utf8(refused.diagnostics),
+                "standalone hirsel launcher run requires an x86-64 ELF PIE executable",
+            ),
+        "launcher run did not refuse static ET_EXEC worker",
+    )?
     let mut direct: List[String] = ["env", "-i", "./worker"]
     extend(mut direct, args)
     verify(capture(h, work, direct, b"")? == b"two units\n", "expected two units without env")?
@@ -4732,22 +4775,6 @@ fn launcher_worker(b: Build, cli: String) -> Result[(), String] waits {
     )?
     verify(wrong.code == 103 && list.is_empty(wrong.data), "worker accepted a foreign directory")?
     report(h, "Bound worker discovery, private slot, width and directory checks passed")
-}
-
-// One byte in each part of the file that the system loader reads before the worker runs.
-fn worker_changes(image: Bytes) -> Result[List[(String, u64)], String] {
-    let mut found: List[(String, u64)] = [("program header count", 56)]
-    for i in 0u64 .. int.widen(list.word_le::[u16](image, 56)) {
-        let row = 64 + 56 * i
-        let at = list.word_le::[u64](image, row + 8)
-        match list.word_le::[u32](image, row) {
-            2 => list.push(mut found, ("dynamic section", at)),
-            3 => list.push(mut found, ("loader path", at + 1)),
-            _ => {},
-        }
-    }
-    verify(list.len(found) == 3, "expected one loader path and one dynamic section")?
-    Ok(take found)
 }
 
 fn controller_cases(h: Host, root: String) -> Result[(), String] waits {

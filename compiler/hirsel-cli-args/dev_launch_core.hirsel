@@ -416,6 +416,9 @@ pub type ElfLaunchInfo {
     valid_elf: bool,
     has_launch_section: bool,
     has_host_names: bool,
+    has_atom_data: bool,
+    e_type: u64,
+    e_machine: u64,
     launch_data: Bytes,
     atom_data: Bytes,
     build_note: Option[u64],
@@ -435,12 +438,74 @@ fn cstr_equals(buf: Bytes, start: u64, end: u64, want: String) -> bool {
     buf[start + wlen] == 0u8
 }
 
+fn elf_load_backed(
+    image: Bytes,
+    phoff: u64,
+    phnum: u64,
+    addr: u64,
+    off: u64,
+    len: u64,
+    allow_exec: bool,
+) -> bool {
+    for i in 0u64 .. phnum {
+        let ph = phoff + i * 56u64
+        if list.word_le::[u32](image, ph) == 1u32 {
+            let flags: u64 = int.widen(list.word_le::[u32](image, ph + 4u64))
+            let p_off = read_u64_le(image, ph + 8u64)
+            let p_vaddr = read_u64_le(image, ph + 16u64)
+            let p_filesz = read_u64_le(image, ph + 32u64)
+            let p_memsz = read_u64_le(image, ph + 40u64)
+            let perms = if allow_exec {
+                (flags & 4u64) != 0u64
+            } else {
+                (flags & 5u64) == 4u64
+            }
+            if perms
+                && p_filesz <= p_memsz
+                && off >= p_off
+                && len <= p_filesz
+                && off - p_off <= p_filesz - len
+                && addr >= p_vaddr
+                && addr - p_vaddr == off - p_off {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn elf_note_backed(image: Bytes, phoff: u64, phnum: u64, addr: u64, off: u64, len: u64) -> bool {
+    let mut has_pt_note = false
+    for i in 0u64 .. phnum {
+        let ph = phoff + i * 56u64
+        if list.word_le::[u32](image, ph) == 4u32 {
+            has_pt_note = true
+            let p_off = read_u64_le(image, ph + 8u64)
+            let p_vaddr = read_u64_le(image, ph + 16u64)
+            let p_filesz = read_u64_le(image, ph + 32u64)
+            let p_memsz = read_u64_le(image, ph + 40u64)
+            if p_filesz == p_memsz
+                && off >= p_off
+                && len <= p_filesz
+                && off - p_off <= p_filesz - len
+                && addr >= p_vaddr
+                && addr - p_vaddr == off - p_off {
+                return true
+            }
+        }
+    }
+    !has_pt_note
+}
+
 pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
     let n = list.len(image)
     let empty = ElfLaunchInfo(
         valid_elf: false,
         has_launch_section: false,
         has_host_names: false,
+        has_atom_data: false,
+        e_type: 0u64,
+        e_machine: 0u64,
         launch_data: list.new(),
         atom_data: list.new(),
         build_note: None,
@@ -454,25 +519,51 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
     if image[4u64] != 2u8 || image[5u64] != 1u8 {
         return empty
     }
+    let e_type = read_u16_le(image, 16u64)
+    let e_machine = read_u16_le(image, 18u64)
+    let phoff = read_u64_le(image, 32u64)
+    let phentsize = read_u16_le(image, 54u64)
+    let phnum = read_u16_le(image, 56u64)
+    if phoff == 0u64 || phentsize != 56u64 || phnum == 0u64 {
+        return empty
+    }
+    let ph_total = phnum * 56u64
+    if phoff > n || ph_total > n - phoff {
+        return empty
+    }
+    let mut max_end = 64u64
+    if phoff + ph_total > max_end {
+        max_end = phoff + ph_total
+    }
+    for i in 0u64 .. phnum {
+        let ph = phoff + i * 56u64
+        let p_off = read_u64_le(image, ph + 8u64)
+        let p_filesz = read_u64_le(image, ph + 32u64)
+        if p_off > n || p_filesz > n - p_off {
+            return empty
+        }
+        if p_off + p_filesz > max_end {
+            max_end = p_off + p_filesz
+        }
+    }
     let shoff = read_u64_le(image, 40u64)
     let shentsize = read_u16_le(image, 58u64)
     let shnum = read_u16_le(image, 60u64)
     let shstrndx = read_u16_le(image, 62u64)
-    if shoff == 0u64 || shentsize < 64u64 || shnum == 0u64 || shstrndx >= shnum {
-        return ElfLaunchInfo(
-            valid_elf: true,
-            has_launch_section: false,
-            has_host_names: false,
-            launch_data: list.new(),
-            atom_data: list.new(),
-            build_note: None,
-        )
+    if shoff == 0u64 || shentsize != 64u64 || shnum == 0u64 || shstrndx >= shnum {
+        return empty
     }
-    let sh_total = shnum * shentsize
+    let sh_total = shnum * 64u64
     if shoff > n || sh_total > n - shoff {
         return empty
     }
-    let str_hdr = shoff + shstrndx * shentsize
+    if shoff + sh_total > max_end {
+        max_end = shoff + sh_total
+    }
+    let str_hdr = shoff + shstrndx * 64u64
+    if list.word_le::[u32](image, str_hdr + 4u64) != 3u32 {
+        return empty
+    }
     let str_off = read_u64_le(image, str_hdr + 24u64)
     let str_size = read_u64_le(image, str_hdr + 32u64)
     if str_off > n || str_size > n - str_off {
@@ -482,41 +573,74 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
 
     let mut has_launch = false
     let mut has_host_names = false
+    let mut has_atom_data = false
     let mut launch_data: Bytes = list.new()
     let mut atom_data: Bytes = list.new()
     let mut build_note: Option[u64] = None
     for i in 0u64 .. shnum {
-        let hdr = shoff + i * shentsize
+        let hdr = shoff + i * 64u64
         let name_off: u64 = int.widen(list.word_le::[u32](image, hdr))
-        if name_off >= str_size {
-            continue
-        }
+        let sec_type: u64 = int.widen(list.word_le::[u32](image, hdr + 4u64))
+        let sec_flags = read_u64_le(image, hdr + 8u64)
+        let sec_addr = read_u64_le(image, hdr + 16u64)
         let sec_off = read_u64_le(image, hdr + 24u64)
         let sec_size = read_u64_le(image, hdr + 32u64)
+        if sec_type != 8u64 {
+            if sec_off > n || sec_size > n - sec_off {
+                return empty
+            }
+            if sec_off + sec_size > max_end {
+                max_end = sec_off + sec_size
+            }
+        }
+        if name_off >= str_size {
+            return empty
+        }
         if cstr_equals(image, str_off + name_off, str_end, ".hirsel_launch") {
-            if sec_off <= n && sec_size <= n - sec_off {
-                has_launch = true
-                launch_data = clone(list.slice(image, sec_off, sec_off + sec_size))
+            if has_launch
+                || sec_type != 1u64
+                || (sec_flags & 6u64) != 2u64
+                || !elf_load_backed(image, phoff, phnum, sec_addr, sec_off, sec_size, false) {
+                return empty
             }
+            has_launch = true
+            launch_data = clone(list.slice(image, sec_off, sec_off + sec_size))
         } else if cstr_equals(image, str_off + name_off, str_end, ".hirsel_host_names") {
-            if sec_off <= n && sec_size <= n - sec_off {
-                has_host_names = true
+            if has_host_names || sec_type != 1u64 {
+                return empty
             }
+            has_host_names = true
         } else if cstr_equals(image, str_off + name_off, str_end, ".note.gnu.build-id") {
-            if build_note != None || sec_size != 36 || list.word_le::[u32](image, hdr + 4) != 7 {
+            if build_note != None
+                || sec_type != 7u64
+                || (sec_flags & 6u64) != 2u64
+                || sec_size != 36u64
+                || !elf_note_backed(image, phoff, phnum, sec_addr, sec_off, 36u64)
+                || !elf_load_backed(image, phoff, phnum, sec_addr, sec_off, 36u64, true) {
                 return empty
             }
             build_note = Some(sec_off)
         } else if cstr_equals(image, str_off + name_off, str_end, ".hirsel_atom_data") {
-            if sec_off <= n && sec_size <= n - sec_off {
-                atom_data = clone(list.slice(image, sec_off, sec_off + sec_size))
+            if has_atom_data
+                || sec_type != 1u64
+                || (sec_flags & 6u64) != 2u64
+                || !elf_load_backed(image, phoff, phnum, sec_addr, sec_off, sec_size, false) {
+                return empty
             }
+            has_atom_data = true
+            atom_data = clone(list.slice(image, sec_off, sec_off + sec_size))
         }
+    }
+    if max_end != n || (has_launch && has_atom_data && list.len(launch_data) != 8u64) {
+        return empty
     }
     ElfLaunchInfo(
         valid_elf: true,
         has_launch_section: has_launch,
         has_host_names: has_host_names,
+        has_atom_data: has_atom_data,
+        e_type: e_type,
+        e_machine: e_machine,
         launch_data: take launch_data,
         atom_data: take atom_data,
         build_note,
@@ -580,6 +704,17 @@ fn resolver_needs_host(node: std.json.Json) -> bool {
     }
 }
 
+fn standalone_services_error(required: List[String]) -> String {
+    let mut names = string.new()
+    for i in 0u64 .. list.len(required) {
+        if i > 0u64 {
+            string.push(mut names, ", ")
+        }
+        string.push(mut names, required[i])
+    }
+    "standalone hirsel launcher run cannot supply ungranted host launcher services (\(names)); run under the host launcher"
+}
+
 pub fn check_launch_services(launch_data: Bytes) -> Result[(), String] {
     if list.len(launch_data) < 8u64 {
         return Error("launcher run requires a built Hirsel executable")
@@ -632,27 +767,180 @@ pub fn check_launch_services(launch_data: Bytes) -> Result[(), String] {
         }
     }
     if !list.is_empty(required) {
-        let mut names = string.new()
-        for i in 0u64 .. list.len(required) {
-            if i > 0u64 {
-                string.push(mut names, ", ")
-            }
-            string.push(mut names, required[i])
+        return Error(standalone_services_error(required))
+    }
+    Ok(())
+}
+
+fn atom_grant_pool(arm64: bool, data: Bytes) -> Option[u64] {
+    let n = list.len(data)
+    let page = if arm64 {
+        65536u64
+    } else {
+        4096u64
+    }
+    if n < page + 8u64 {
+        return None
+    }
+    let mut left = read_u64_le(data, page)
+    let mut at = page + 8u64
+    while left >= 24u64 && at + 8u64 <= n {
+        let size: u64 = int.widen(list.word_le::[u32](data, at))
+        at += 8u64 + ((size + 7u64) & 0xfffffffffffffff8u64)
+        left -= 24u64
+    }
+    if left != 0u64 || at > n || n - at < 320u64 {
+        return None
+    }
+    Some(at)
+}
+
+fn atom_rows_check(
+    data: Bytes,
+    base: u64,
+    rem: u64,
+    rows_addr: u64,
+    count: u64,
+    takes: bool,
+) -> Result[bool, String] {
+    if count == 0u64 {
+        return Ok(false)
+    }
+    if !takes || rows_addr < 0x100000u64 || count > rem / 48u64 {
+        return Error("malformed .hirsel_atom_data grant table")
+    }
+    let off = rows_addr - 0x100000u64
+    if off > rem || count * 48u64 > rem - off {
+        return Error("malformed .hirsel_atom_data grant table")
+    }
+    let mut sealed = false
+    for i in 0u64 .. count {
+        let row = base + off + i * 48u64
+        let src_addr = read_u64_le(data, row + 16u64)
+        let src_len = read_u64_le(data, row + 24u64)
+        if src_addr < 0x100000u64 {
+            return Error("malformed .hirsel_atom_data grant table")
         }
-        return Error(
-            "standalone hirsel launcher run cannot supply ungranted host launcher services (\(names)); run under the host launcher",
-        )
+        let src_off = src_addr - 0x100000u64
+        if src_off > rem || src_len > rem - src_off {
+            return Error("malformed .hirsel_atom_data grant table")
+        }
+        if src_len >= 7u64
+            && list.slice(data, base + src_off, base + src_off + 7u64) == b"sealed:" {
+            sealed = true
+        }
+    }
+    Ok(sealed)
+}
+
+fn check_atom_grants(arm64: bool, data: Bytes) -> Result[(), String] {
+    let Some(at) = atom_grant_pool(arm64, data) else {
+        return Ok(())
+    }
+    let rem = list.len(data) - at
+    if read_u64_le(data, at + 48u64) != 0x200000001u64 {
+        return Ok(())
+    }
+    let params = read_u64_le(data, at + 64u64)
+    if params > (rem - 320u64) / 32u64
+        || read_u64_le(data, at + 56u64) != 0x100140u64 + params * 16u64 {
+        return Error("malformed .hirsel_atom_data grant table")
+    }
+    let mut takes_net = false
+    let mut takes_secret = false
+    let mut takes_cred = false
+    let mut needs_places = false
+    for i in 0u64 .. params {
+        let kind = read_u64_le(data, at + 320u64 + (params + i) * 16u64)
+        if kind == 1u64 {
+            takes_net = true
+        } else if kind == 11u64 {
+            takes_secret = true
+        } else if kind == 14u64 {
+            takes_cred = true
+        } else if kind == 17u64 || kind == 18u64 || kind == 21u64 {
+            needs_places = true
+        }
+    }
+    if (read_u64_le(data, at + 40u64) & 2u64) != 0u64 {
+        let net_addr = read_u64_le(data, at + 72u64)
+        let net_count = read_u64_le(data, at + 80u64)
+        if !takes_net || net_addr < 0x100000u64 || net_count > rem / 88u64 {
+            return Error("malformed .hirsel_atom_data grant table")
+        }
+        let net_off = net_addr - 0x100000u64
+        if net_off > rem || net_count * 88u64 > rem - net_off {
+            return Error("malformed .hirsel_atom_data grant table")
+        }
+        for i in 0u64 .. net_count {
+            let row = at + net_off + i * 88u64
+            if data[row] == 3u8 {
+                let pat_addr = read_u64_le(data, row + 32u64)
+                let pat_len = read_u64_le(data, row + 40u64)
+                if pat_addr < 0x100000u64
+                    || pat_addr - 0x100000u64 > rem
+                    || pat_len > rem - (pat_addr - 0x100000u64) {
+                    return Error("malformed .hirsel_atom_data grant table")
+                }
+            }
+        }
+    }
+    let secret_sealed = atom_rows_check(
+        data,
+        at,
+        rem,
+        read_u64_le(data, at + 128u64),
+        read_u64_le(data, at + 136u64),
+        takes_secret,
+    )?
+    let cred_count = read_u64_le(data, at + 208u64)
+    if cred_count > 1u64 {
+        return Error("malformed .hirsel_atom_data grant table")
+    }
+    let cred_sealed = atom_rows_check(
+        data,
+        at,
+        rem,
+        read_u64_le(data, at + 200u64),
+        cred_count,
+        takes_cred,
+    )?
+    let mut required: List[String] = list.new()
+    if needs_places {
+        list.push(mut required, "Places harness")
+    }
+    if secret_sealed || cred_sealed {
+        list.push(mut required, "host sealed secrets")
+    }
+    if !list.is_empty(required) {
+        return Error(standalone_services_error(required))
     }
     Ok(())
 }
 
 pub fn validate_launch_image(image_bytes: Bytes) -> Result[ElfLaunchInfo, String] {
+    if list.len(image_bytes) >= 64u64
+        && image_bytes[0u64] == 0x7fu8
+        && image_bytes[1u64] == b'E'
+        && image_bytes[2u64] == b'L'
+        && image_bytes[3u64] == b'F'
+        && image_bytes[4u64] == 2u8
+        && image_bytes[5u64] == 1u8 {
+        let e_type = read_u16_le(image_bytes, 16u64)
+        let e_machine = read_u16_le(image_bytes, 18u64)
+        if e_type != 3u64 || (e_machine != 62u64 && e_machine != 183u64) {
+            return Error("standalone hirsel launcher run requires an x86-64 ELF PIE executable")
+        }
+    }
     let info = inspect_elf_sections(image_bytes)
-    if !info.valid_elf || (!info.has_launch_section && !info.has_host_names) {
+    if !info.valid_elf || (!info.has_launch_section && !info.has_atom_data) {
         return Error("launcher run requires a built Hirsel executable")
     }
     if info.has_launch_section {
         check_launch_services(info.launch_data)?;
+    }
+    if info.has_atom_data {
+        check_atom_grants(info.e_machine == 183u64, info.atom_data)?;
     }
     Ok(take info)
 }
@@ -662,28 +950,16 @@ const COMPILER_GRANT_KIND: u64 = 15
 /// Whether a built image's grant table names a Compiler. The launcher reads the same table.
 pub fn image_compiles(image: Bytes, info: ElfLaunchInfo) -> bool {
     let data = view info.atom_data
-    let n = list.len(data)
-    // The table follows the relocations, which start one target page in.
-    let page = if n != 0 && read_u16_le(image, 18u64) == 183u64 {
-        65536u64
-    } else {
-        4096u64
-    }
-    if n < page + 8u64 {
+    let Some(at) = atom_grant_pool(read_u16_le(image, 18u64) == 183u64, data) else {
         return false
     }
-    let mut left = read_u64_le(data, page)
-    let mut at = page + 8u64
-    while left >= 24u64 && at + 8u64 <= n {
-        let size: u64 = int.widen(list.word_le::[u32](data, at))
-        at += 8u64 + (size + 7u64) / 8u64 * 8u64
-        left -= 24u64
-    }
-    if left != 0u64 || at + 320u64 > n {
+    let rem = list.len(data) - at
+    if read_u64_le(data, at + 48u64) != 0x200000001u64 {
         return false
     }
     let params = read_u64_le(data, at + 64u64)
-    if params > n || 320u64 + params * 32u64 > n - at {
+    if params > (rem - 320u64) / 32u64
+        || read_u64_le(data, at + 56u64) != 0x100140u64 + params * 16u64 {
         return false
     }
     for i in 0u64 .. params {
@@ -696,12 +972,49 @@ pub fn image_compiles(image: Bytes, info: ElfLaunchInfo) -> bool {
 
 const COMPILER_SETTINGS_PREFIX: String = "--hirsel-compiler-settings="
 
-/// Take `--hirsel-compiler-settings=FILE` from the operator's leading `--hirsel-` words. Every
-/// other word is kept, so a later occurrence reaches the program.
-pub fn take_compiler_settings(
+const DIGEST_PIN_PREFIX: String = "--hirsel-digest="
+
+pub type LauncherOptions {
+    compiler_settings: Option[String],
+    digest_pin: Option[Bytes],
     arguments: List[String],
-) -> Result[(Option[String], List[String]), String] {
+}
+
+fn hex_nibble(b: u8) -> Option[u8] {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10u8)
+    } else {
+        None
+    }
+}
+
+pub fn parse_sha256_hex(hex: String) -> Option[Bytes] {
+    let raw = string.as_bytes(hex)
+    if list.len(raw) != 64u64 {
+        return None
+    }
+    let mut out: Bytes = list.with_capacity(32u64)
+    let mut i = 0u64
+    while i < 64u64 {
+        let Some(hi) = hex_nibble(raw[i]) else {
+            return None
+        }
+        let Some(lo) = hex_nibble(raw[i + 1u64]) else {
+            return None
+        }
+        list.push(mut out, (hi << 4u8) | lo)
+        i += 2u64
+    }
+    Some(take out)
+}
+
+/// Take leading `--hirsel-compiler-settings=FILE` and `--hirsel-digest=SHA256` options from
+/// the operator's leading `--hirsel-` words. Later occurrences reach the program.
+pub fn take_launcher_options(arguments: List[String]) -> Result[LauncherOptions, String] {
     let mut path: Option[String] = None
+    let mut digest_pin: Option[Bytes] = None
     let mut kept: List[String] = list.with_capacity(list.len(arguments))
     let mut leading = true
     for arg in arguments {
@@ -717,10 +1030,24 @@ pub fn take_compiler_settings(
                 path = Some(clone(value))
                 continue
             }
+            if let Some(value) = string.strip_prefix(arg, DIGEST_PIN_PREFIX) {
+                if digest_pin != None {
+                    return Error("image digest assigned twice")
+                }
+                let Some(take parsed) = parse_sha256_hex(clone(value)) else {
+                    return Error("--hirsel-digest requires 64 lowercase hexadecimal characters")
+                }
+                digest_pin = Some(take parsed)
+                continue
+            }
         }
         list.push(mut kept, clone(arg))
     }
-    Ok((take path, take kept))
+    Ok(LauncherOptions(
+        compiler_settings: take path,
+        digest_pin: take digest_pin,
+        arguments: take kept,
+    ))
 }
 
 fn json_limits(fields: IndexedSpan[std.json.Member], keys: List[String]) -> List[Option[u64]] {
