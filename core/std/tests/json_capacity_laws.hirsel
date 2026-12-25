@@ -982,3 +982,265 @@ fn member_prefix_modes_omission_callbacks_and_errors() {
     }
     assert(starts == 0 && sends == 0)
 }
+
+type SweepVariant: codec = Empty | Solo(u32) | Pair(String, i64)
+
+type SweepLeaf: codec {
+    flag: bool,
+    unit: (),
+    glyph: char,
+    small_real: f32,
+    wide_real: f64,
+}
+
+type SweepRecord: codec {
+    @wire("wire\"name\n") wire_label: String,
+    camel_text: String,
+    controls: String,
+    unicode_mix: String,
+    chars: List[char],
+    payload: Bytes,
+    max_u64: u64,
+    min_i64: i64,
+    maybe_present: Option[String],
+    maybe_absent: Option[u64],
+    variants: List[SweepVariant],
+    leaf: SweepLeaf,
+}
+
+type RollbackDepth: codec = Leaf | Layer(List[RollbackDepth])
+
+type NdjsonKind: codec = Opened | Moved(u32) | Closed
+
+type NdjsonRow: codec {
+    id: u64,
+    label: String,
+    note: Option[String],
+    kind: NdjsonKind,
+}
+
+fn all_controls_string() -> String {
+    let mut raw: Bytes = list.with_capacity(40)
+    for b in 0u64 .. 32u64 {
+        list.push(mut raw, int.narrow(b))
+    }
+    list.push(mut raw, b'"')
+    list.push(mut raw, b'\\')
+    list.push(mut raw, b'Z')
+    result.unwrap(string.from_utf8(take raw))
+}
+
+fn sweep_record() -> SweepRecord {
+    let mut payload: Bytes = list.new()
+    for i in 0u64 .. 35u64 {
+        list.push(mut payload, int.narrow((i * 13 + 5) & 255))
+    }
+    SweepRecord(
+        wire_label: "plain-wire-value",
+        camel_text: "hello \"world\" \\ path",
+        controls: all_controls_string(),
+        unicode_mix: "ASCII é € 🌲 \"quoted\" \\ \u{0000}\u{001F} end",
+        chars: ['\u{0000}', '\n', '\u{001F}', '"', '\\', 'A', 'é', '€', '🌲'],
+        payload: take payload,
+        max_u64: 18446744073709551615u64,
+        min_i64: -9223372036854775808i64,
+        maybe_present: Some("present-🌲"),
+        maybe_absent: None,
+        variants: [Empty, Solo(42u32), Pair("nested\"🌲", -7i64)],
+        leaf: SweepLeaf(
+            flag: true,
+            unit: (),
+            glyph: '🌲',
+            small_real: 1.5f32,
+            wide_real: -0.000125f64,
+        ),
+    )
+}
+
+fn check_push_modes[T: codec](format: std.json.Format[T], value: T, want: String) {
+    let n = string.byte_len(want)
+    assert(string.is_utf8(string.as_bytes(want)))
+
+    // Case 1: empty out (cap == 0) single-pass
+    let mut empty = string.new()
+    result.unwrap(std.json.push_typed(mut empty, format, value))
+    assert(string.is_utf8(string.as_bytes(empty)))
+    assert(empty == want)
+
+    // Case 2a: exact spare under bound bytes 0 (single-pass, zero allocs)
+    let prefix = string.from("pfx:")
+    assert(push_prefixed_exact(clone(prefix), format, value, n) == Some("\(prefix)\(want)"))
+
+    // Case 2b: over-spare under bound bytes 0 (single-pass, zero allocs)
+    let mut over = string.with_capacity(string.byte_len(prefix) + n + 64)
+    string.push(mut over, prefix)
+    result.unwrap(
+        bound bytes 0 {
+            result.unwrap(std.json.push_typed(mut over, format, value))
+        },
+    )
+    assert(string.is_utf8(string.as_bytes(over)))
+    assert(over == "\(prefix)\(want)")
+
+    // Case 2c: under-spare with growth allowed (bounded single-pass -> reserve -> append)
+    let under_room = n - 1
+    let mut held: Bytes = list.with_capacity(string.byte_len(prefix) + under_room)
+    let pad = list.capacity(held) - (string.byte_len(prefix) + under_room)
+    list.fill(mut held, pad, b'-')
+    list.append(mut held, string.as_bytes(prefix))
+    let mut under = result.unwrap(string.from_utf8(take held))
+    result.unwrap(std.json.push_typed(mut under, format, value))
+    assert(string.is_utf8(string.as_bytes(under)))
+    assert(string.slice(under, pad, string.byte_len(under)) == "\(prefix)\(want)")
+
+    // Case 2d: under-spare under bound bytes 0 refused with Capacity
+    assert(push_prefixed_exact(clone(prefix), format, value, under_room) == None)
+
+    // Case 3: full static prefix (spare == 0)
+    let mut full = string.from("pfx:")
+    result.unwrap(std.json.push_typed(mut full, format, value))
+    assert(string.is_utf8(string.as_bytes(full)))
+    assert(full == "\(prefix)\(want)")
+}
+
+@test
+fn differential_utf8_and_single_pass_modes_match_stream() {
+    let value = sweep_record()
+
+    let strict: std.json.Format[SweepRecord] = result.unwrap(std.json.typed())
+    let want_strict = stream_typed(strict, value)
+    check_push_modes(strict, value, clone(want_strict))
+    let from_text = result.unwrap(std.json.text(value))
+    assert(string.is_utf8(string.as_bytes(from_text)))
+    assert(from_text == want_strict)
+
+    let declared: std.json.Format[SweepRecord] = result.unwrap(std.json.interop(RejectUnknown))
+    let want_declared = stream_typed(declared, value)
+    check_push_modes(declared, value, clone(want_declared))
+
+    let camel: std.json.Format[
+        SweepRecord,
+    ] = result.unwrap(std.json.interop_with(RejectUnknown, CamelCase))
+    let want_camel = stream_typed(camel, value)
+    check_push_modes(camel, value, clone(want_camel))
+}
+
+@test
+fn partial_write_into_spare_rolls_back_on_nonfinite_depth_and_capacity() {
+    // 1. NonFinite rollback with generous spare capacity
+    let fail_fmt: std.json.Format[
+        FailingAfterPlain,
+    ] = result.unwrap(std.json.interop(RejectUnknown))
+    let bad = FailingAfterPlain(
+        first_plain: 42,
+        second_plain: "written-before-nan",
+        bad_real: 0.0 / 0.0,
+    )
+    let mut spare_nan = string.with_capacity(256)
+    string.push(mut spare_nan, "prefix-é:")
+    let cap_nan = list.capacity(string.as_bytes(spare_nan))
+    let Error(NonFinite) = std.json.push_typed(mut spare_nan, fail_fmt, bad) else {
+        fail("expected NonFinite")
+    }
+    assert(spare_nan == "prefix-é:")
+    assert(list.capacity(string.as_bytes(spare_nan)) == cap_nan)
+
+    // 2. DepthLimit rollback with generous spare capacity
+    let depth_fmt: std.json.Format[RollbackDepth] = result.unwrap(std.json.typed())
+    let mut nested: RollbackDepth = Leaf
+    for _ in 0u64 .. 33u64 {
+        let mut items: List[RollbackDepth] = list.new()
+        list.push(mut items, take nested)
+        nested = Layer(take items)
+    }
+    let mut spare_depth = string.with_capacity(512)
+    string.push(mut spare_depth, "depth-🌲:")
+    let cap_depth = list.capacity(string.as_bytes(spare_depth))
+    let Error(DepthLimit) = std.json.push_typed(mut spare_depth, depth_fmt, nested) else {
+        fail("expected DepthLimit")
+    }
+    assert(spare_depth == "depth-🌲:")
+    assert(list.capacity(string.as_bytes(spare_depth)) == cap_depth)
+
+    // 3. NonFinite rollback when partial writes also overflow spare before failing
+    let mut small_nan = string.with_capacity(24)
+    string.push(mut small_nan, "p:")
+    let cap_small = list.capacity(string.as_bytes(small_nan))
+    let Error(NonFinite) = std.json.push_typed(mut small_nan, fail_fmt, bad) else {
+        fail("expected NonFinite after spare overflow")
+    }
+    assert(small_nan == "p:")
+    assert(list.capacity(string.as_bytes(small_nan)) == cap_small)
+
+    // 4. Capacity refusal after partial write into insufficient spare
+    let ok_rec = FailingAfterPlain(
+        first_plain: 42,
+        second_plain: "written-before-overflow",
+        bad_real: 1.5,
+    )
+    let refused = isolate(
+        fn() -> Result[(), Capacity] {
+            let prefix = string.from("keep-é:")
+            let room = 20u64
+            let need = string.byte_len(prefix) + room
+            let mut held: Bytes = list.with_capacity(need)
+            let pad = list.capacity(held) - need
+            list.fill(mut held, pad, b'-')
+            list.append(mut held, string.as_bytes(prefix))
+            let mut spare_cap = result.unwrap(string.from_utf8(take held))
+            bound bytes 0 {
+                let _ = std.json.push_typed(mut spare_cap, fail_fmt, ok_rec)
+            }
+        },
+    )
+    let Ok(Error(causes)) = take refused else {
+        fail("expected Capacity refusal")
+    }
+    let mut saw_capacity = false
+    for cause in causes {
+        let Capacity(_) = cause.kind else {
+            fail("unexpected failure kind")
+        }
+        saw_capacity = true
+    }
+    assert(saw_capacity)
+}
+
+@test
+fn repeated_push_typed_ndjson_is_exact_and_valid_utf8() {
+    let format: std.json.Format[NdjsonRow] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut out = string.new()
+    let mut want = string.new()
+    for i in 0u64 .. 2000u64 {
+        let kind = match i % 3 {
+            0 => Opened,
+            1 => Moved(int.narrow(i)),
+            _ => Closed,
+        }
+        let has_note = i % 2 == 0
+        let row = NdjsonRow(
+            id: i,
+            label: "row-\(i)",
+            note: if has_note {
+                Some("note \"\(i)\" 🌲")
+            } else {
+                None
+            },
+            kind: kind,
+        )
+        result.unwrap(std.json.push_typed(mut out, format, row))
+        string.push_char(mut out, '\n')
+
+        string.push(mut want, "{\"id\":\(i),\"label\":\"row-\(i)\"")
+        if has_note {
+            string.push(mut want, ",\"note\":\"note \\\"\(i)\\\" 🌲\"")
+        }
+        match i % 3 {
+            0 => string.push(mut want, ",\"kind\":\"Opened\"}\n"),
+            1 => string.push(mut want, ",\"kind\":{\"Moved\":\(i)}}\n"),
+            _ => string.push(mut want, ",\"kind\":\"Closed\"}\n"),
+        }
+    }
+    assert(string.is_utf8(string.as_bytes(out)))
+    assert(out == want)
+}
