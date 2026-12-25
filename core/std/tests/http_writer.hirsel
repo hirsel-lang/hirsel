@@ -106,6 +106,303 @@ fn cached_date_follows_the_wall_clock() {
     assert(list.len(out) == 0)
 }
 
+// Public append_date writes only the 37-byte Date line (never the extra blank
+// line stored for response_head) and preserves any held prefix and error order
+// across 36..39 bytes of spare capacity.
+@test
+fn append_date_preserves_prefix_and_37_byte_contract() {
+    let expected = b"Date: Tue, 29 Feb 2000 00:00:00 GMT\r\n"
+    assert(list.len(expected) == 37)
+    let (c, hand) = provide.clock(0, 951782400000)
+    let mut wall = take hand
+    let mut warm = std.http_writer.date_cache()
+    let mut scratch: Bytes = list.with_capacity(64)
+    result.unwrap(std.http_writer.append_date(mut scratch, c, 0, mut warm))
+    assert(scratch == expected)
+    for spare in [36u64, 37u64, 38u64, 39u64] {
+        let mut out: Bytes = list.with_capacity(128)
+        let cap = list.capacity(out)
+        let prefix_len = cap - spare
+        assert(prefix_len > 0)
+        list.fill(mut out, prefix_len, b'p')
+        let got = std.http_writer.append_date(mut out, c, 500000000, mut warm)
+        if spare == 36 {
+            assert(
+                match got {
+                    Error(HeadTooLarge(need)) => need == prefix_len + 37,
+                    _ => false,
+                },
+            )
+            assert(list.len(out) == prefix_len)
+        } else {
+            result.unwrap(got)
+            assert(list.len(out) == prefix_len + 37)
+            assert(list.slice(out, prefix_len, list.len(out)) == expected)
+            let fin = std.http_writer.head_text(mut out, "\r\n")
+            if spare < 39 {
+                assert(
+                    match fin {
+                        Error(HeadTooLarge(need)) => need == prefix_len + 39,
+                        _ => false,
+                    },
+                )
+                assert(list.len(out) == prefix_len + 37)
+            } else {
+                result.unwrap(fin)
+                assert(list.len(out) == prefix_len + 39)
+                assert(list.slice(out, prefix_len + 37, list.len(out)) == b"\r\n")
+            }
+        }
+    }
+    // Cold cache with a nonzero prefix also refuses at 36 spare and writes exact 37 bytes at 37.
+    for spare in [36u64, 37u64] {
+        let mut cold = std.http_writer.date_cache()
+        let mut out: Bytes = list.with_capacity(128)
+        let cap = list.capacity(out)
+        let prefix_len = cap - spare
+        list.fill(mut out, prefix_len, b'q')
+        let got = std.http_writer.append_date(mut out, c, 0, mut cold)
+        if spare == 36 {
+            assert(
+                match got {
+                    Error(HeadTooLarge(need)) => need == prefix_len + 37,
+                    _ => false,
+                },
+            )
+            assert(list.len(out) == prefix_len)
+        } else {
+            result.unwrap(got)
+            assert(list.len(out) == prefix_len + 37)
+            assert(list.slice(out, prefix_len, list.len(out)) == expected)
+        }
+    }
+    // Second rollover and invalid wall time keep a held prefix intact on error.
+    let mut out: Bytes = list.with_capacity(128)
+    list.fill(mut out, 19, b'r')
+    clock.advance_to(mut wall, 1000000000)
+    clock.set_wall(mut wall, 951782401000)
+    result.unwrap(std.http_writer.append_date(mut out, c, 1000000000, mut warm))
+    assert(list.slice(out, 19, list.len(out)) == b"Date: Tue, 29 Feb 2000 00:00:01 GMT\r\n")
+    list.truncate(mut out, 19)
+    clock.advance_to(mut wall, 2000000000)
+    clock.set_wall(mut wall, 253402300800000)
+    assert(
+        match std.http_writer.append_date(mut out, c, 2000000000, mut warm) {
+            Error(DateInvalid) => true,
+            _ => false,
+        },
+    )
+    assert(list.len(out) == 19)
+}
+
+fn date_boundary_reply(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    match std.http.path(req) {
+        b"/warm" => Ok(Reply(std.http.response(200, b"ok", false)?)),
+        b"/pad" => {
+            let mut reply = std.http.response(200, list.new(), false)?
+            std.http.header(mut reply, b"X-Pad", std.http.query(req))?
+            Ok(Reply(take reply))
+        },
+        b"/trailer" => {
+            let mut names: List[Bytes] = list.with_capacity(1)
+            list.push(mut names, std.http.copy_bytes(b"X-Sum"))
+            let plan = result
+                .unwrap(std.http.trailer_plan(names, std.http.TrailerLimits(bytes: 64, fields: 1)))
+            let write: std.http.TrailerWriter = fn(
+                mut _buf: Bytes,
+                flush: scoped fn(Bytes) -> bool waits,
+                mut sink: std.http.TrailerSink,
+            ) -> bool waits {
+                if !flush(b"hi") {
+                    return false
+                }
+                result.unwrap(std.http.terminal(mut sink, b"X-Sum", b"42"))
+                true
+            }
+            Ok(Reply(std.http.response_trailered(200, take plan, take write)?))
+        },
+        _ => Ok(Reply(std.http.response(404, list.new(), true)?)),
+    }
+}
+
+fn parse_reply_at(wire: Bytes, offset: u64) -> (std.http1.Head, u64) {
+    let tail = list.slice(wire, offset, list.len(wire))
+    let mut head = std.http1.head()
+    assert(std.http1.response(tail, mut head) == Complete)
+    let len_bytes = reply_field(tail, head, b"content-length")
+    let body_len = if list.len(len_bytes) == 0 {
+        0u64
+    } else {
+        result.unwrap(std.int.parse_uint(result.unwrap(string.from_utf8(len_bytes)), 10))
+    }
+    let next = offset + head.end + body_len
+    (take head, next)
+}
+
+// Covers response_head warm-cache 36..39 spare boundaries (exact HeadTooLarge
+// amounts), pipelined replies written after a nonzero held prefix, and Trailer
+// fallthrough ordering on a warm DateCache.
+fn response_head_warm_date_cases(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let probe: Bytes = list.with_capacity(256)
+    let cap = list.capacity(probe)
+    let (err, capture) = provide.stderr(bytes 4096, None)
+    let log = task.spawn(tasks, bytes 16384, take capture, 3u64, collect_lines)
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/warm", std.router.raw(date_boundary_reply)))
+    result.unwrap(std.router.add(mut routes, "GET", "/pad", std.router.raw(date_boundary_reply)))
+    result
+        .unwrap(std.router.add(mut routes, "GET", "/trailer", std.router.raw(date_boundary_reply)))
+    let mut cfg = request_config()
+    cfg.out_cap = cap
+    let (server, addr) = listen_requests(n, c, tasks, err, take cfg, take routes, ())
+    let warm_req = b"GET /warm HTTP/1.1\r\nHost: a\r\n\r\n"
+    for (
+        spare,
+        expect_status,
+    ) in [(36u64, 500u16), (37u64, 500u16), (38u64, 500u16), (39u64, 200u16)] {
+        let mut wire = std.http.copy_bytes(warm_req)
+        list.append(mut wire, b"GET /pad?")
+        let mut pad: Bytes = list.new()
+        list.fill(mut pad, cap - 64 - spare, b'a')
+        list.append(mut wire, pad)
+        list.append(mut wire, b" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        let reply = exchange_pipelined(n, c, tasks, addr, take wire, 1024)
+        let (h1, next) = parse_reply_at(reply, 0)
+        assert(h1.status == 200)
+        assert(list.slice(reply, h1.end, next) == b"ok")
+        let second = list.slice(reply, next, list.len(reply))
+        let mut h2 = std.http1.head()
+        assert(std.http1.response(second, mut h2) == Complete)
+        assert(h2.status == expect_status)
+        if expect_status == 200 {
+            assert(h2.end == cap)
+            assert(list.len(reply_field(second, h2, b"date")) == 29)
+            assert(list.slice(second, h2.end - 4, h2.end) == b"\r\n\r\n")
+        }
+    }
+    // Four pipelined replies: replies 2..4 append into the held scratch buffer
+    // at nonzero starting offsets on a warm DateCache.
+    let mut pipe = std.http.copy_bytes(warm_req)
+    list.append(mut pipe, warm_req)
+    list.append(mut pipe, warm_req)
+    list.append(mut pipe, b"GET /warm HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    let pipe_wire = exchange_pipelined(n, c, tasks, addr, take pipe, 1024)
+    let mut at = 0u64
+    for _ in 0u64 .. 4 {
+        let (h, next) = parse_reply_at(pipe_wire, at)
+        assert(h.status == 200)
+        let part = list.slice(pipe_wire, at, next)
+        assert(list.len(reply_field(part, h, b"date")) == 29)
+        assert(list.slice(part, h.end, list.len(part)) == b"ok")
+        at = next
+    }
+    assert(at == list.len(pipe_wire))
+    // Trailers present on a warm DateCache fall through so Date is followed by
+    // Trailer and a single terminating blank line.
+    let mut tr = std.http.copy_bytes(warm_req)
+    list.append(
+        mut tr,
+        b"GET /trailer HTTP/1.1\r\nHost: a\r\nTE: trailers\r\nConnection: close\r\n\r\n",
+    )
+    let tr_wire = exchange_pipelined(n, c, tasks, addr, take tr, 1024)
+    let (h1, next) = parse_reply_at(tr_wire, 0)
+    assert(h1.status == 200)
+    let tr_reply = list.slice(tr_wire, next, list.len(tr_wire))
+    let mut h2 = std.http1.head()
+    assert(std.http1.response(tr_reply, mut h2) == Complete)
+    assert(h2.status == 200)
+    assert(list.len(reply_field(tr_reply, h2, b"date")) == 29)
+    assert(reply_field(tr_reply, h2, b"trailer") == b"x-sum")
+    assert(list.slice(tr_reply, h2.end, list.len(tr_reply)) == b"2\r\nhi\r\n0\r\nx-sum: 42\r\n\r\n")
+    let logged = result.unwrap(task.join(take log))
+    let _ = std.task.cancel_join(take server)
+    let want_log = "GET /pad knob=out_cap limit=\(cap) amount=\(cap + 1)\nGET /pad knob=out_cap limit=\(cap) amount=\(cap + 2)\nGET /pad knob=out_cap limit=\(cap) amount=\(cap + 1)\n"
+    assert(logged == want_log)
+    true
+}
+
+@test
+fn response_head_warm_date_boundaries_pipelining_and_trailers(tasks: Tasks, seed_grant: Env) waits {
+    assert(coalesced_wire_with_draws(tasks, 4096, response_head_warm_date_cases))
+    assert(support.simulated(tasks, support.seed(seed_grant, 1), response_head_warm_date_cases))
+}
+
+fn read_one_http_reply(
+    mut input: ReadHalf,
+    c: Clock,
+    deadline: u64,
+) -> (Bytes, std.http1.Head) waits {
+    let until = At(c, deadline)
+    let mut buf: Bytes = list.with_capacity(512)
+    let mut head = std.http1.head()
+    loop {
+        if std.http1.response(buf, mut head) == Complete {
+            let len_bytes = reply_field(buf, head, b"content-length")
+            let body_len = if list.len(len_bytes) == 0 {
+                0u64
+            } else {
+                result.unwrap(std.int.parse_uint(result.unwrap(string.from_utf8(len_bytes)), 10))
+            }
+            if list.len(buf) >= head.end + body_len {
+                return (take buf, take head)
+            }
+        }
+        let n = result.unwrap(host.recv_bounded(mut input, mut buf, 512, until))
+        if n == 0 {
+            assert(std.http1.response(buf, mut head) == Complete)
+            return (take buf, take head)
+        }
+    }
+}
+
+// Covers cold fill, warm fast-path hit, second rollover, and invalid wall time
+// through response_head on one kept connection.
+@test
+fn response_head_date_rollover_and_invalid_wall_time(n: Net, tasks: Tasks) waits {
+    let (c, hand) = provide.clock(0, 951782400000)
+    let mut wall = take hand
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/warm", std.router.raw(date_boundary_reply)))
+    let (
+        server,
+        addr,
+    ) = listen_requests(n, c, tasks, discard_diagnostics(), request_config(), take routes, ())
+    let deadline = std.clock.deadline_after_ms(0, 10000)
+    let (take r, take w) = net.split(result.unwrap(host.connect(n, addr, At(c, deadline))))
+    let mut input = take r
+    let mut output = take w
+    let req = b"GET /warm HTTP/1.1\r\nHost: a\r\n\r\n"
+    for (
+        at_ms,
+        wall_ms,
+        want_date,
+    ) in [
+        (0u64, 951782400000u64, b"Tue, 29 Feb 2000 00:00:00 GMT"),
+        (500u64, 951782400500u64, b"Tue, 29 Feb 2000 00:00:00 GMT"),
+        (1000u64, 951782401000u64, b"Tue, 29 Feb 2000 00:00:01 GMT"),
+        (1500u64, 951782401500u64, b"Tue, 29 Feb 2000 00:00:01 GMT"),
+    ] {
+        clock.advance_to(mut wall, at_ms * 1000000)
+        clock.set_wall(mut wall, wall_ms)
+        result.unwrap(std.http.write_wire(mut output, req, b"", c, deadline))
+        let (wire, head) = read_one_http_reply(mut input, c, deadline)
+        assert(head.status == 200)
+        assert(reply_field(wire, head, b"date") == want_date)
+        assert(list.slice(wire, head.end, list.len(wire)) == b"ok")
+    }
+    clock.advance_to(mut wall, 2000000000)
+    clock.set_wall(mut wall, 253402300800000)
+    result.unwrap(std.http.write_wire(mut output, req, b"", c, deadline))
+    let (_, bad_head) = read_one_http_reply(mut input, c, deadline)
+    assert(bad_head.status == 500)
+    let _ = std.task.cancel_join(take server)
+}
+
 // RFC 9112 3.2.2: the authority of an absolute-form target wins over Host.
 @test
 fn absolute_target_authority_wins() {
