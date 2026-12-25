@@ -195,6 +195,8 @@ type Indices {
     moves: Map[u32, bool],
     // Arguments that a built-in only reads, see `reads_in_place`.
     read_operands: Map[u32, bool],
+    // The payload a core operation reads each of its holder operands as.
+    lent_payloads: Map[u32, u32],
     byte_uses: Map[u32, ByteUses],
     rows: List[RowOrigin],
     // The rows of the walked functions, by their number among all `function_count`.
@@ -530,58 +532,61 @@ fn makes_shared(m: source.syntax.Module, site: u64) -> bool {
     }
 }
 
-fn check_holder_reads(
+// The operations on an Arc, Rc, Shared or Box itself, which none of them reads through.
+fn holder_operation(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
+    let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, x) else {
+        return false
+    }
+    let Some((q, _)) = check.intrinsic_member(m, f) else {
+        return false
+    }
+    check.spelled(m, q, "arc")
+        || check.spelled(m, q, "rc")
+        || check.spelled(m, q, "shared")
+        || check.spelled(m, q, "box")
+}
+
+// The type inside holder `t` and every holder in it.
+fn innermost_payload(c: check.Checked, t: u32) -> u32 {
+    let mut item = t
+    while held_payload(c, item) != types.NO_TYPE {
+        item = held_payload(c, item)
+    }
+    item
+}
+
+// The type the operation reading `x` takes it as.
+fn operand_type(c: check.Checked, ids: Indices, x: source.syntax.ExprId) -> u32 {
+    option.unwrap_or(ir.map_get(ids.lent_payloads, x.index), c.types[int.widen(x.index)])
+}
+
+// Settle how the call at `site` reads each holder it is lent. A core operation takes the
+// payload its parameter names, so the holder is noted here and lent as that payload where
+// the operand is lowered, whatever the operation is.
+fn note_holder_reads(
     m: source.syntax.Module,
     c: check.Checked,
+    mut ids: Indices,
     site: u64,
     args: source.syntax.Range,
-    normal: bool,
 ) -> Result[(), Issue] {
+    let normal = ids.normal
     let kind = c.kind[site]
     if kind == check.RECORD || kind == check.CORE_RECORD {
         return Ok(())
     }
+    let x = source.syntax.ExprId(index: ir.narrow(site))
+    // A normal body clones a shared payload in place.
     if normal
-        && (
-            intrinsic_site(m, c, source.syntax.ExprId(index: ir.narrow(site)))
-                || kind == check.FLOAT_CALL
-        ) {
+        && (kind == check.CLONE || kind == check.HANDLE_CALL && check.payload_clone(m, x.index)) {
         return Ok(())
     }
-    // A normal body clones or lends a shared payload in place.
-    // Comparing bytes reads either side through its holder.
-    if normal
-        && (
-            kind == check.CLONE
-                || kind == check.COMPARE_BYTES
-                || kind == check.HANDLE_CALL && check.payload_clone(m, ir.narrow(site))
-        ) {
+    let library = normal && (intrinsic_site(m, c, x) || kind == check.FLOAT_CALL)
+    if library && holder_operation(m, x) {
         return Ok(())
-    }
-    if normal
-        && (
-            kind == check.LIST_LEN
-                || kind == check.LIST_IS_EMPTY
-                || kind == check.LIST_CAPACITY
-                || kind == check.LIST_GET
-                || kind == check.LIST_SLICE
-        ) {
-        let t0 = c.types[int.widen(check.arg(m, args, 0).value.index)]
-        if held_list(c, t0)
-            || kind != check.LIST_CAPACITY
-                && (held_map(c, t0) || held_payload(c, t0) == types.STRING) {
-            return Ok(())
-        }
-    }
-    if normal && kind == check.LIST_APPEND {
-        // An append copies plain items out of the held list or text.
-        let from = held_payload(c, c.types[int.widen(check.arg(m, args, 1).value.index)])
-        if from != types.NO_TYPE && types.plain(m, c.tys, c.field_ty, list_item(c, from)) {
-            return Ok(())
-        }
     }
     // A sent holder moves into the channel whole.
-    let task = match source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(site))) {
+    let task = match source.syntax.expr(m, x) {
         Call(callee: f, ..) if normal => task_op(m, f),
         _ => None,
     }
@@ -594,7 +599,7 @@ fn check_holder_reads(
     }
     for k in check.low(args) .. check.high(args) {
         let a = m.args[k]
-        if a.mode != source.syntax.PLAIN {
+        if a.mode != source.syntax.PLAIN || !held_place(c, a.value) {
             continue
         }
         let t = c.types[int.widen(a.value.index)]
@@ -620,69 +625,76 @@ fn check_holder_reads(
             // A normal call through a function value lends a held payload
             // as a direct call does.
             value_param(m, c, site, k - check.low(args))
-        } else if normal
-            && (
-                kind == check.LIST_PUSH && k == check.low(args) + 1
-                    || (kind == check.LIST_SET || kind == check.LIST_INSERT)
-                        && k == check.low(args) + 2
-            ) {
-            // A pushed or set holder moves into the list whole, so nothing reads it.
-            list_item(c, edited_type(c, m.args[check.low(args)].value))
-        } else if normal && kind == check.REPLACE && k == check.low(args) + 1 {
-            // The new holder moves into the place whole.
-            c.types[site]
-        } else if normal && (kind == check.BOX_NEW || makes_shared(m, site)) {
-            // A holder made around another one takes it whole.
-            held_payload(c, c.types[site])
-        } else if normal && kind == check.MAP_INSERT && k > check.low(args) {
-            // An inserted key or value holder moves into the map whole.
-            match types.map_parts(c.tys, edited_type(c, m.args[check.low(args)].value)) {
-                Some((key_ty, _)) if k == check.low(args) + 1 => key_ty,
-                Some((_, val_ty)) => val_ty,
-                None => types.NO_TYPE,
-            }
-        } else if normal
-            && (
-                kind == check.MAP_GET
-                    || kind == check.MAP_CALL
-                        && (
-                            c.target[site] == check.MAP_OP_CONTAINS
-                                || c.target[site] == check.MAP_OP_REMOVE
-                                || c.target[site] == check.MAP_OP_UPDATE
-                        )
-            ) {
-            if k == check.low(args) && held_map(c, t) {
-                held_payload(c, t)
-            } else if k == check.low(args) + 1 {
-                let raw_map = c.types[int.widen(m.args[check.low(args)].value.index)]
-                let map_ty = if held_map(c, raw_map) {
-                    held_payload(c, raw_map)
-                } else {
-                    raw_map
-                }
-                if let Some((key_ty, _)) = types.map_parts(c.tys, map_ty) {
-                    key_ty
-                } else {
-                    types.NO_TYPE
-                }
-            } else {
-                types.NO_TYPE
-            }
-        } else if normal && kind == check.MAP_CALL && c.target[site] == check.MAP_OP_STRONG {
-            held_payload(c, t)
         } else if let Some(op) = spawn {
             // A holder the worker takes moves into its task whole.
             spawned_type(m, c, args, op, k)
+        } else if normal {
+            core_parameter(m, c, site, args, k)
         } else {
             types.NO_TYPE
         }
-        if held_place(c, a.value)
-            && param != t
-            && !(normal && option.is_none(spawn) && holds(c, t, param)) {
+        if param == t {
+            continue
+        }
+        if !normal || option.is_some(spawn) || !holds(c, t, param) {
             return Error(Expression(a.value.index))
+        }
+        let called = kind == check.CALL_VALUE
+            || kind == check.FUNCTION && !pack_export.cell_primitive(m, c.target[site])
+        if !called {
+            ir.map_insert(mut ids.lent_payloads, a.value.index, param)
+            // The holder stays held while its payload is read.
+            mark_read(m, c, mut ids, kind, a.value)
+            if !empty_type(param) && option.is_none(declared(c, ids, param)) {
+                scalar_pointer(m, c, mut ids, param)?
+            }
         }
     }
     Ok(())
+}
+
+// The type a core operation takes its plain argument `k` as. One that is stored or given
+// back has the type of the place it goes to; any other is read, so its parameter is no holder.
+fn core_parameter(
+    m: source.syntax.Module,
+    c: check.Checked,
+    site: u64,
+    args: source.syntax.Range,
+    k: u64,
+) -> u32 {
+    let kind = c.kind[site]
+    let nth = k - check.low(args)
+    let first = m.args[check.low(args)].value
+    if kind == check.LIST_PUSH && nth == 1
+        || (kind == check.LIST_SET || kind == check.LIST_INSERT) && nth == 2
+        || kind == check.FILL_SLICE && nth == 1 {
+        // A pushed or set holder moves into the list whole, so nothing reads it.
+        return list_item(c, edited_type(c, first))
+    }
+    if kind == check.REPLACE && nth == 1 || kind == check.ORDER {
+        return c.types[site]
+    }
+    if kind == check.BOX_NEW || makes_shared(m, site) {
+        // A holder made around another one takes it whole.
+        return held_payload(c, c.types[site])
+    }
+    let map_key = kind == check.MAP_INSERT
+        || kind == check.MAP_GET
+        || kind == check.MAP_CALL
+            && (
+                c.target[site] == check.MAP_OP_CONTAINS
+                    || c.target[site] == check.MAP_OP_REMOVE
+                    || c.target[site] == check.MAP_OP_UPDATE
+            )
+    if map_key && nth > 0 {
+        let map_ty = innermost_payload(c, c.types[int.widen(first.index)])
+        return match types.map_parts(c.tys, map_ty) {
+            Some((key_ty, _)) if nth == 1 => key_ty,
+            Some((_, val_ty)) => val_ty,
+            None => types.NO_TYPE,
+        }
+    }
+    innermost_payload(c, c.types[int.widen(m.args[k].value.index)])
 }
 
 // The member and expression whose layout is being measured.
@@ -799,6 +811,7 @@ fn indices(
         named: map.new(),
         moves: map.new(),
         read_operands: map.new(),
+        lent_payloads: map.new(),
         byte_uses: map.new(),
         rows: [Reserved, Reserved],
         functions: map.new(),
@@ -1351,7 +1364,7 @@ fn index_expression(
                 }
             }
             if !(ids.normal && (consumed || arc_direct || box_direct)) {
-                check_holder_reads(m, c, j, args, ids.normal)?
+                note_holder_reads(m, c, mut ids, j, args)?
             }
         },
         Field(
