@@ -45,6 +45,9 @@ Pass it to a `key_sink.write_*` operation or to `codec.emit_key_with` for a comp
 `encoded_key_len(k, x)` counts the emitted bytes without allocating.
 `encode_key_bounded(k, mut out, x, max)` uses that same count and returns
 `InsufficientSpace(required)` without changing the destination when either limit is short.
+`encode_key_inline(k, mut buf, mut used, x)` appends fixed-width key emissions into `buf[used ..]`
+without allocating, spilling the accumulated prefix and remaining emissions to a returned heap
+buffer on raw bytes or overflow without re-running the encoder.
 A descending key inverts the bytes as they are written. `encode_key` returns unit and `decode_key` returns
 `Result[T, DecodeError]`.
 

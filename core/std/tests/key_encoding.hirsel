@@ -158,3 +158,136 @@ fn write_bytes_edge_cases() {
         assert(!(ddenc != naive_bytes_key(raw, false) || !same_encoding(kdd, ddv)))
     }
 }
+
+@codec_value
+fn spin_mix(x: u64) -> u64 {
+    let mut acc = x
+    for i in 0u64 .. 400 {
+        acc = (acc ^ (i + 1)) ^ 0x9e3779b97f4a7c15u64
+    }
+    acc
+}
+
+fn custom_spill_write(x: (u64, u32), out: std.codec.KeySink) {
+    std.key_sink.write_u64(spin_mix(x.0), out)
+    std.key_sink.write_u32(x.1, out)
+}
+
+fn custom_spill_read(b: Bytes, mut at: u64) -> Result[(u64, u32), std.codec.DecodeError] {
+    let a = std.codec.take_key_u64(b, mut at)?
+    let c = std.codec.take_key_u32(b, mut at)?
+    Ok((a, c))
+}
+
+fn custom_spill_schema(mut s: std.codec.Schema) -> Result[(), std.codec.EncodeError] {
+    std.codec.schema_tuple(mut s, 2)?
+    std.codec.schema_key(mut s, std.codec.key_u64())?
+    std.codec.schema_key(mut s, std.codec.key_u32())
+}
+
+fn check_inline_matches[T](k: std.codec.Key[T], prefix: u32, x: T, expect_inline: bool) -> bool {
+    let mut expected: Bytes = list.with_capacity(16)
+    list.put_word_be(mut expected, prefix)
+    std.codec.encode_key(k, mut expected, x)
+    let mut scratch: Inline[u8, 12] = [0; 12]
+    inline.set_word_be(mut scratch, 0, prefix)
+    let mut used: u64 = 4
+    if expect_inline {
+        let ran = bound bytes 0 {
+            let spilled = std.codec.encode_key_inline(k, mut scratch, mut used, x)
+            option.is_none(spilled)
+        }
+        let Ok(true) = ran else {
+            return false
+        }
+        bytebuf.view_inline(scratch, 0, used) == expected
+    } else {
+        let Some(spilled) = std.codec.encode_key_inline(k, mut scratch, mut used, x) else {
+            return false
+        }
+        spilled == expected
+    }
+}
+
+@test
+fn encode_key_inline_paths() {
+    let prefix = 0x01020304u32
+    assert(check_inline_matches(std.codec.key_of::[()](), prefix, (), true))
+    assert(check_inline_matches(std.codec.key_bool(), prefix, true, true))
+    assert(check_inline_matches(std.codec.key_u8(), prefix, 0x7fu8, true))
+    assert(check_inline_matches(std.codec.key_u16(), prefix, 0x1234u16, true))
+    assert(check_inline_matches(std.codec.key_u32(), prefix, 0x12345678u32, true))
+    assert(check_inline_matches(std.codec.key_u64(), prefix, 0x0102030405060708u64, true))
+    assert(check_inline_matches(std.codec.key_i64(), prefix, -9223372036854775808i64, true))
+    assert(check_inline_matches(std.codec.key_i64(), prefix, -1i64, true))
+    assert(check_inline_matches(std.codec.key_i64(), prefix, 9223372036854775807i64, true))
+    assert(check_inline_matches(std.codec.key_of::[(u32, u32)](), prefix, (1u32, 2u32), true))
+    assert(check_inline_matches(
+        std.codec.key_of::[std.codec.Desc[u64]](),
+        prefix,
+        std.codec.Desc(value: 0x1122334455667788u64),
+        true,
+    ))
+    assert(check_inline_matches(
+        std.codec.key_of::[std.codec.Desc[i64]](),
+        prefix,
+        std.codec.Desc(value: -42i64),
+        true,
+    ))
+    assert(check_inline_matches(
+        std.codec.key_of::[std.codec.Desc[Bytes]](),
+        prefix,
+        std.codec.Desc(value: clone(b"\x00A")),
+        true,
+    ))
+    // Raw emissions and >12B composites spill cleanly.
+    assert(check_inline_matches(std.codec.key_bytes(), prefix, clone(b""), false))
+    assert(check_inline_matches(std.codec.key_bytes(), prefix, clone(b"\x00"), false))
+    assert(check_inline_matches(std.codec.key_bytes(), prefix, clone(b"a\x00b\x00"), false))
+    assert(check_inline_matches(std.codec.key_string(), prefix, "short", false))
+    assert(check_inline_matches(std.codec.key_of::[(u64, u8)](), prefix, (9u64, 1u8), false))
+    assert(check_inline_matches(std.codec.key_of::[(u64, u64)](), prefix, (9u64, 10u64), false))
+    assert(check_inline_matches(
+        std.codec.key_of::[(u64, Bytes)](),
+        prefix,
+        (9u64, clone(b"a\x00b")),
+        false,
+    ))
+    assert(check_inline_matches(
+        std.codec.key_of::[std.codec.Desc[Bytes]](),
+        prefix,
+        std.codec.Desc(value: clone(b"0123456789")),
+        false,
+    ))
+}
+
+@test
+fn encode_key_inline_custom_spill_runs_once() {
+    let custom = std.codec.key_make(custom_spill_write, custom_spill_read, custom_spill_schema)
+    let prefix = 0x11223344u32
+    let x = (7u64, 0x55667788u32)
+    let mut expected: Bytes = list.with_capacity(16)
+    list.put_word_be(mut expected, prefix)
+    std.codec.encode_key(custom, mut expected, x)
+
+    // 400 loop steps in spin_mix: one run fits within 650 steps; a second replay would exceed 800.
+    let too_tight = bound steps 350 {
+        let mut scratch: Inline[u8, 12] = [0; 12]
+        inline.set_word_be(mut scratch, 0, prefix)
+        let mut used: u64 = 4
+        std.codec.encode_key_inline(custom, mut scratch, mut used, x)
+    }
+    let Error(_) = too_tight else {
+        fail("expected spin_mix to exceed 350 steps")
+    }
+    let once = bound steps 650 {
+        let mut scratch: Inline[u8, 12] = [0; 12]
+        inline.set_word_be(mut scratch, 0, prefix)
+        let mut used: u64 = 4
+        std.codec.encode_key_inline(custom, mut scratch, mut used, x)
+    }
+    let Ok(Some(spilled)) = once else {
+        fail("expected single-invocation spill")
+    }
+    assert(spilled == expected)
+}
