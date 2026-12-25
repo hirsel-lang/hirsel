@@ -116,8 +116,8 @@ fn want_unread(mut h: Host, name: String) {
 fn store_retry_timer(h: Host, mono: Option[u64]) -> Option[u64] {
     let mut earliest = min_mono(mono, h.store_retries.retry_at)
     for (_, v) in h.vol {
-        if let Some(cut) = view v.cut {
-            earliest = min_mono(earliest, cut.retry_at)
+        if let Some(Cut(progress: CutDeferred(_, at), ..)) = view v.cut {
+            earliest = min_mono(earliest, Some(at))
         }
         earliest = min_mono(earliest, v.prep_retry_at)
         if let Some(pending) = view v.retire_pending {
@@ -169,9 +169,9 @@ fn launch_or_retry(
 }
 
 fn cut_is_open(cut: Cut) -> bool {
-    match cut.pending {
+    match cut.progress {
         CutOpen => true,
-        _ => false,
+        CutWaitingOld(_) | CutDeferred(..) => false,
     }
 }
 
@@ -179,23 +179,22 @@ fn defer_cut(
     mut h: Host,
     name: String,
     take pending_cut: Cut,
-    take decision: CutPending,
+    take decision: CutDecision,
     now: Now,
 ) {
     let mut cut = take pending_cut
-    cut.pending = take decision
     cut.retry_count = int.saturating_add(cut.retry_count, 1u64)
-    cut
-        .retry_at = Some(int.saturating_add(
-        now.mono_ns,
-        store_retry_delay_ns(h.policy, cut.retry_count),
-    ))
+    let retry_at = int.saturating_add(now.mono_ns, store_retry_delay_ns(h.policy, cut.retry_count))
+    cut.progress = CutDeferred(take decision, retry_at)
     set_cut(mut h, name, Some(take cut))
 }
 
 fn ack_held_ends(name: String, cut: Cut, mut out: List[launcher.Request]) {
     if cut.ack_old {
-        list.push(mut out, Acknowledge(deploy_owner(name, cut.incarnation, cut.old, cut.control)))
+        list.push(
+            mut out,
+            Acknowledge(deploy_owner(name, cut.incarnation, cut.old, cut_is_control(cut))),
+        )
     }
     if cut.ack_new {
         list.push(mut out, Acknowledge(child_of(name, cut.incarnation, cut.candidate)))
@@ -447,11 +446,9 @@ fn retry_pending_vol_ops(mut h: Host, now: Now, mut out: List[launcher.Request])
     let mut due_retires: List[launcher.Group] = list.new()
     let mut due_cleans: List[(String, u64, Option[u64], u64)] = list.new()
     for (name, v) in h.vol {
-        if let Some(cut) = view v.cut {
-            if let Some(at) = cut.retry_at {
-                if at <= now.mono_ns && !cut_is_open(cut) {
-                    list.push(mut due_cuts, string.from(name))
-                }
+        if let Some(Cut(progress: CutDeferred(_, at), ..)) = view v.cut {
+            if at <= now.mono_ns {
+                list.push(mut due_cuts, string.from(name))
             }
         }
         if let Some(at) = v.prep_retry_at {
@@ -478,12 +475,12 @@ fn retry_pending_vol_ops(mut h: Host, now: Now, mut out: List[launcher.Request])
             continue
         }
         let mut cut = take held_cut
-        let decision = replace(mut cut.pending, CutOpen)
-        cut.retry_at = None
+        let CutDeferred(take decision, _) = replace(mut cut.progress, CutOpen) else {
+            continue
+        }
         let parked = replace(mut cut.deposed, list.new())
         set_cut(mut h, name, Some(clone(cut)))
         match take decision {
-            CutOpen => set_cut(mut h, name, Some(take cut)),
             CutCommit => commit_cut(mut h, name, take cut, now, mut out),
             CutUndecided => undecided(mut h, name, take cut, now, mut out),
             CutAbort(take why) => match group_row(h, name) {
@@ -623,36 +620,38 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
         return
     }
     progressed = progressed || list.len(read) != 0u64
-    let mut scan = unread
-    if list.len(read) != 0u64 {
-        let mut more = option.unwrap_or(
-            take scan,
-            CutScan(unread: Some(list.new()), held: list.new(), idle: list.new()),
-        )
-        for g in read {
-            if let Some(mut names) = more.unread {
-                list.push(mut names, string.from(g.name))
-            }
-            for k in g.held {
-                list.push(mut more.held, clone(k))
-            }
-        }
-        scan = Some(take more)
-    }
-    if let Some(scan) = scan {
-        resume_cuts(mut h, scan.held, scan.unread, mut out)
-        for name in scan.idle {
-            if resume_waits(h, name) {
-                start_after_resume(mut h, name)
-            } else if launch_idle(vol_read(h, name)) {
-                if let Ok(Some(WakeRow(wake: Clean(_), ..))) = wake_row(h, name) {
-                    let _ = wake_cause(mut h, name, Arrival, now, mut out)
-                } else {
-                    launch_or_retry(mut h, name, true, now.mono_ns, mut out)
+    if !is_local(h) {
+        let mut scan = unread
+        if list.len(read) != 0u64 {
+            let mut more = option.unwrap_or(
+                take scan,
+                CutScan(unread: Some(list.new()), held: list.new(), idle: list.new()),
+            )
+            for g in read {
+                if let Some(mut names) = more.unread {
+                    list.push(mut names, string.from(g.name))
+                }
+                for k in g.held {
+                    list.push(mut more.held, clone(k))
                 }
             }
+            scan = Some(take more)
         }
-        progressed = progressed || option.is_none(h.store_retries.cut_scan)
+        if let Some(scan) = scan {
+            resume_cuts(mut h, scan.held, scan.unread, mut out)
+            for name in scan.idle {
+                if resume_waits(h, name) {
+                    start_after_resume(mut h, name)
+                } else if launch_idle(vol_read(h, name)) {
+                    if let Ok(Some(WakeRow(wake: Clean(_), ..))) = wake_row(h, name) {
+                        let _ = wake_cause(mut h, name, Arrival, now, mut out)
+                    } else {
+                        launch_or_retry(mut h, name, true, now.mono_ns, mut out)
+                    }
+                }
+            }
+            progressed = progressed || option.is_none(h.store_retries.cut_scan)
+        }
     }
     for g in read {
         for e in g.events {
@@ -718,12 +717,12 @@ fn finish_ended_cut(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
-    if (cut.cold || cut.control) && option.is_some(cut.old_end) && option.is_none(cut.retry_at) {
-        if let CutCommit = cut.pending {
+    if cut_is_cold_or_control(cut) && option.is_some(cut_old_end(cut)) {
+        if let CutWaitingOld(CutCommit) = cut.progress {
             commit_cut(mut h, name, take cut, now, mut out)
             return
         }
-        if let CutUndecided = cut.pending {
+        if let CutWaitingOld(CutUndecided) = cut.progress {
             undecided(mut h, name, take cut, now, mut out)
             return
         }
@@ -732,11 +731,11 @@ fn finish_ended_cut(
         set_cut(mut h, name, Some(take cut))
         return
     }
-    if (cut.control || cut.cold) && option.is_some(cut.old_end) && !cut.held {
+    if cut_is_cold_or_control(cut) && option.is_some(cut_old_end(cut)) && !cut.held {
         undecided(mut h, name, take cut, now, mut out)
-    } else if !cut.held && cut.old_ended && cut.opened {
+    } else if !cut.held && cut_old_ended(cut) && cut_opened(cut) {
         commit_cut(mut h, name, take cut, now, mut out)
-    } else if !cut.held && cut.old_ended && option.is_some(cut.candidate_end) {
+    } else if !cut.held && cut_old_ended(cut) && option.is_some(cut_candidate_end(cut)) {
         undecided(mut h, name, take cut, now, mut out)
     } else {
         set_cut(mut h, name, Some(take cut))
@@ -772,16 +771,19 @@ fn commit_cut(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
-    if (cut.cold || cut.control) && option.is_none(cut.old_end) {
+    if cut_is_cold_or_control(cut) && option.is_none(cut_old_end(cut)) {
         if let DrainSockets = cut.transfer {
-            list.push(mut out, Stop(deploy_owner(name, cut.incarnation, cut.old, cut.control)))
+            list.push(
+                mut out,
+                Stop(deploy_owner(name, cut.incarnation, cut.old, cut_is_control(cut))),
+            )
         }
         let mut waiting = take cut
-        waiting.pending = CutCommit
+        waiting.progress = CutWaitingOld(CutCommit)
         set_cut(mut h, name, Some(take waiting))
         return
     }
-    let control_launch: Option[(LiveLimits, LaunchSeat)] = if cut.control || cut.cold {
+    let control_launch: Option[(LiveLimits, LaunchSeat)] = if cut_is_cold_or_control(cut) {
         let limits = match host_config(h) {
             Ok(c) => c,
             Error(err) => {
@@ -877,7 +879,7 @@ fn commit_cut(
         start_selected(mut v, take launch, mut out)
     }
     if routable && option.is_none(v.claim) {
-        if hub_cut && cut.opened {
+        if hub_cut && cut_opened(cut) {
             list.push(mut out, Command(clone(installed_child), HostStoreAccepted))
         }
         list.push(mut out, SelectServing(clone(installed_child), candidate))
@@ -886,7 +888,7 @@ fn commit_cut(
     }
     list.push(mut out, cutover_ack(name, cut))
     ack_held_ends(name, cut, mut out)
-    let ready = cut.opened && routable
+    let ready = cut_opened(cut) && routable
     let phase = if ready {
         Ready(now.mono_ns)
     } else {
@@ -925,7 +927,7 @@ fn commit_cut(
     ))
     clear_parked_bytes(mut h, name)
     vol_put(mut h, name, take v)
-    if let Some(e) = cut.candidate_end {
+    if let Some(e) = cut_candidate_end(cut) {
         if installed.incarnation == cut.incarnation {
             apply_end(mut h, name, installed, candidate, e, now, mut out)
         }
@@ -992,17 +994,20 @@ fn discard_cut(
     list.push(
         mut out,
         Command(
-            deploy_owner(name, g.incarnation, cut.old, cut.control),
+            deploy_owner(name, g.incarnation, cut.old, cut_is_control(cut)),
             abort_command(cut.attempt, None),
         ),
     )
-    if !cut.control && !cut.cold && option.is_none(cut.candidate_end) {
+    if let LiveCut(_, None) = cut.mode {
         list.push(mut out, Stop(child_of(name, g.incarnation, cut.candidate)))
     }
+    let is_control = cut_is_control(cut)
+    let old_end = cut_old_end(cut)
+    let old = cut.old
     set_cut(mut h, name, None)
-    if !cut.control {
-        if let Some(e) = cut.old_end {
-            apply_end(mut h, name, g, cut.old, e, now, mut out)
+    if !is_control {
+        if let Some(e) = old_end {
+            apply_end(mut h, name, g, old, e, now, mut out)
         }
     } else if option.is_none(vol_read(h, name).control) {
         retry_queue(mut h, now, mut out)
@@ -1033,7 +1038,7 @@ fn drift(
                 if !pending_matches(d, call_env.2) {
                     return Error(Missing("deploy"))
                 }
-                if let Some(take why) = drift_failure(d, call_env.2.old_ended) {
+                if let Some(take why) = drift_failure(d, cut_old_ended(call_env.2)) {
                     d.outcome = Failed(take why, WithCut(p))
                     let mut class = abort_class("drift")
                     if let Some(request) = view d.request {
@@ -1068,21 +1073,22 @@ fn drift(
     }
     list.push(mut out, cutover_ack(name, cut))
     ack_held_ends(name, cut, mut out)
-    let discarded = match cut.candidate_end {
-        None if !cut.control && !cut.cold => Some(cut.candidate),
-        _ => None
+    let discarded = match cut.mode {
+        LiveCut(_, None) => Some(cut.candidate),
+        _ => None,
     }
     if let Some(c) = discarded {
         list.push(mut out, Stop(child_of(name, g.incarnation, c)))
     }
     let attempt = outcome_attempt(retry.outcome)
-    if !cut.control {
+    let is_control = cut_is_control(cut)
+    if !is_control {
         list.push(mut out, Command(child_of(name, g.incarnation, cut.old), hold_command(attempt)))
     }
     list.push(
         mut out,
         Command(
-            deploy_owner(name, g.incarnation, cut.old, cut.control),
+            deploy_owner(name, g.incarnation, cut.old, is_control),
             HostExport(attempt_bytes(attempt), option.is_none(retry.row_history)),
         ),
     )
@@ -1103,7 +1109,7 @@ fn drift(
     }
     let p = Prep(
         handover: false,
-        control: cut.control,
+        control: is_control,
         attempt: attempt,
         retry_of: prior_attempt(retry),
         incarnation: g.incarnation,
@@ -1120,8 +1126,6 @@ fn drift(
         describe: clone(retry.describe),
         release: clone(retry.release),
         helper: None,
-        aborting: false,
-        hold_asked: !cut.control,
         discarded: discarded,
         old_exported: list.new(),
         preview: clone(retry.preview),
@@ -1130,7 +1134,6 @@ fn drift(
         old_binding: clone(retry.old_binding),
         called: clone(retry.called),
         held: retry_held,
-        holding: false,
         rows: clone(retry.row_history),
     )
     let mut v = vol_read(h, name)
@@ -1213,7 +1216,7 @@ fn cutover_result(
         return
     }
     let mut cut = take pending
-    if cut.control != control
+    if cut_is_control(cut) != control
         || gen != cut.old
         || attempt.hi != cut.attempt.hi
         || attempt.lo != cut.attempt.lo
@@ -1221,8 +1224,8 @@ fn cutover_result(
         return
     }
     if cut.held {
-        cut.ack_old = cut.ack_old || option.is_some(cut.old_end)
-        cut.ack_new = cut.ack_new || option.is_some(cut.candidate_end)
+        cut.ack_old = cut.ack_old || option.is_some(cut_old_end(cut))
+        cut.ack_new = cut.ack_new || option.is_some(cut_candidate_end(cut))
     }
     cut.held = false
     if let ExportingSockets(_) = cut.transfer {
@@ -1240,13 +1243,15 @@ fn cutover_result(
         PlaceDrift => drift(mut h, name, g, take cut, now, mut out),
         PlaceRefused(why) => abort_cut(mut h, name, g, take cut, why, now, mut out),
         PlaceUncertain => {
-            if (cut.cold || cut.control) && option.is_none(cut.old_end) {
+            if cut_is_cold_or_control(cut) && option.is_none(cut_old_end(cut)) {
                 // An uncertain reply can precede the physical owner's Ended.
                 list.push(mut out, Stop(clone(c)))
-                cut.pending = CutUndecided
+                cut.progress = CutWaitingOld(CutUndecided)
                 set_cut(mut h, name, Some(take cut))
             } else {
-                cut.old_ended = true
+                if let OldLive = cut.old_state {
+                    cut.old_state = OldUncertain
+                }
                 finish_ended_cut(mut h, name, take cut, now, mut out)
             }
         },

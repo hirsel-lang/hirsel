@@ -334,19 +334,20 @@ fn only_live_store_holder(v: Vol, role: launcher.Role) -> bool {
     }
     let cut_other = match view v.cut {
         Some(cut) => {
-            let old_live = !cut.old_ended
+            let is_control = cut_is_control(cut)
+            let old_live = !cut_old_ended(cut)
                 && match role {
-                    StoreControl(gen) => !(cut.control && cut.old == gen),
-                    Serving(gen) => !(!cut.control && cut.old == gen),
+                    StoreControl(gen) => !(is_control && cut.old == gen),
+                    Serving(gen) => !(!is_control && cut.old == gen),
                     _ => true,
                 }
-            let cand_live = !cut.control
-                && !cut.cold
-                && option.is_none(cut.candidate_end)
-                && match role {
+            let cand_live = match cut.mode {
+                LiveCut(_, None) => match role {
                     Serving(gen) => cut.candidate != gen,
                     _ => true,
-                }
+                },
+                _ => false,
+            }
             old_live || cand_live
         },
         None => false,
@@ -1053,8 +1054,8 @@ fn placed_rest(
     let preparing = prep_of(h, name)
     if let Some(take p) = take preparing {
         if !p.control && p.old == gen {
-            if is_holding(p) {
-                let hold_reply = p.hold_asked
+            if let Holding(hold_asked) = p.stage {
+                let hold_reply = hold_asked
                     && match reply {
                         PlaceHeld(_) | PlaceRefused(_) => true,
                         _ => false,
@@ -1093,7 +1094,9 @@ fn cut_or_run_placed(
                     ) => if gen == cut.candidate
                         && ready.version == cut.activation
                         && ready.release == cut.release {
-                        cut.opened = true
+                        if let LiveCut(_, end) = cut.mode {
+                            cut.mode = LiveCut(true, end)
+                        }
                         set_cut(mut h, name, Some(take cut))
                     },
                     PlaceDeposed(by, origin) => if gen == cut.candidate || gen == cut.old {
@@ -1108,7 +1111,9 @@ fn cut_or_run_placed(
                 match reply {
                     PlaceOpened(ready) => {
                         if ready.version == cut.activation && ready.release == cut.release {
-                            cut.opened = true
+                            if let LiveCut(_, end) = cut.mode {
+                                cut.mode = LiveCut(true, end)
+                            }
                             finish_ended_cut(mut h, name, take cut, now, mut out)
                         }
                     },
@@ -1242,22 +1247,17 @@ fn launch_idle(v: Vol) -> bool {
 fn recovered_cut(incarnation: u64, d: DeployRow, p: PreparedCut, cold: bool, kept: bool) -> Cut {
     Cut(
         transfer: DrainSockets,
-        control: option.is_some(d.cold_due),
-        cold: cold,
+        mode: cut_mode_of(option.is_some(d.cold_due), cold),
         attempt: p.attempt,
         incarnation: incarnation,
         old: d.old,
         candidate: p.candidate,
         activation: p.activation,
-        old_end: None,
-        old_ended: false,
-        opened: false,
-        candidate_end: None,
+        old_state: OldLive,
         held: kept,
         recovered: true,
         release: clone(d.release),
-        pending: CutOpen,
-        retry_at: None,
+        progress: CutOpen,
         retry_count: 0u64,
         ack_old: false,
         ack_new: false,
@@ -1290,7 +1290,7 @@ fn reconcile(
     if h.binds_sent {
         h.binding = map.new()
     }
-    if !h.binds_sent {
+    if !h.binds_sent && !is_local(h) {
         hold_certs(mut h)
     }
     if !h.binds_sent || unbound {
@@ -1337,6 +1337,7 @@ fn reconcile(
         v.reprobe = false
         v.cause = None
         v.deposed = None
+        v.activated_due = None
         v.owed = list.new()
         vol_put(mut h, name, take v)
     }
@@ -1347,20 +1348,24 @@ fn reconcile(
     if h.failed {
         return
     }
-    let mut unread: List[String] = list.new()
-    for g in h.store_retries.groups {
-        // A child already suspended needs no second reading to stop it.
-        if place_key_named(g.name) && !list.is_empty(g.children) && list.is_empty(g.suspended) {
-            list.push(mut unread, string.from(g.name))
+    if !is_local(h) {
+        let mut unread: List[String] = list.new()
+        for g in h.store_retries.groups {
+            // A child already suspended needs no second reading to stop it.
+            if place_key_named(g.name) && !list.is_empty(g.children) && list.is_empty(g.suspended) {
+                list.push(mut unread, string.from(g.name))
+            }
         }
+        for name in unread {
+            check_permission_again(mut h, name, None)
+        }
+        resume_cuts(mut h, held, None, mut out)
+        settle_unstarted_requests(mut h)
     }
-    for name in unread {
-        check_permission_again(mut h, name, None)
-    }
-    resume_cuts(mut h, held, None, mut out)
-    settle_unstarted_requests(mut h)
     start_dirty(mut h, start_dirty_group, now, mut out)
-    roll_live_class(mut h, None, mut out)
+    if !is_local(h) {
+        roll_live_class(mut h, None, mut out)
+    }
     scheduler_reconcile(mut h, mut out)
     for g in readable {
         let _ = wake_cause(mut h, g.name, Arrival, now, mut out)
@@ -1370,11 +1375,13 @@ fn reconcile(
         want_unread(mut h, g.name)
     }
     due_wakes(mut h, now, mut out)
-    if h.policy.certs {
-        let _ = wake_cause(mut h, CERTS_GROUP, Arrival, now, mut out)
+    if !is_local(h) {
+        if h.policy.certs {
+            let _ = wake_cause(mut h, CERTS_GROUP, Arrival, now, mut out)
+        }
+        h.link.running = false
+        start_link(mut h, now.mono_ns, mut out)
     }
-    h.link.running = false
-    start_link(mut h, now.mono_ns, mut out)
 }
 
 type GroupRows {
@@ -1960,6 +1967,8 @@ fn resume_cuts(
                 continue
             },
         }
+        let awaiting_old = run_gen(h, name) == Some(d.old)
+            || vol_read(h, name).control == Some(d.old)
         let p = Prep(
             handover: false,
             control: option.is_some(d.cold_due),
@@ -1975,12 +1984,10 @@ fn resume_cuts(
             n_place: 0u64,
             root_limit: 0u64,
             reviewed_sizing: None,
-            stage: Aborting("interrupted before the cutover", InvalidClass),
+            stage: Aborting("interrupted before the cutover", InvalidClass, awaiting_old, false),
             describe: list.new(),
             release: list.new(),
             helper: None,
-            aborting: run_gen(h, name) == Some(d.old) || vol_read(h, name).control == Some(d.old),
-            hold_asked: false,
             discarded: None,
             old_exported: list.new(),
             preview: clone(d.preview),
@@ -1989,10 +1996,9 @@ fn resume_cuts(
             old_binding: clone(d.old_binding),
             called: clone(d.called),
             held: runner.fate.none(),
-            holding: false,
             rows: clone(d.row_history),
         )
-        if p.aborting {
+        if awaiting_old {
             list.push(
                 mut out,
                 Command(

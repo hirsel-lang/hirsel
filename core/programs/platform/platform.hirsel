@@ -217,7 +217,13 @@ type Run {
     planned_bytes: u64,
 }
 
-type CutPending = CutOpen | CutCommit | CutUndecided | CutAbort(String) | CutDrift
+type CutDecision = CutCommit | CutUndecided | CutAbort(String) | CutDrift
+
+type CutProgress = CutOpen | CutWaitingOld(CutDecision) | CutDeferred(CutDecision, u64)
+
+type CutMode = LiveCut(bool, Option[launcher.End]) | ColdCut | ControlCut
+
+type CutOldState = OldLive | OldUncertain | OldEnded(launcher.End)
 
 type PendingRetire {
     group: launcher.Group,
@@ -299,26 +305,73 @@ type CutWaits {
 
 type Cut {
     transfer: Transfer,
-    control: bool,
-    cold: bool,
+    mode: CutMode,
     attempt: launcher.Attempt,
     incarnation: u64,
     old: u64,
     candidate: u64,
     activation: u64,
-    old_end: Option[launcher.End],
-    old_ended: bool,
-    opened: bool,
-    candidate_end: Option[launcher.End],
+    old_state: CutOldState,
     held: bool,
     recovered: bool,
     release: Bytes,
-    pending: CutPending,
-    retry_at: Option[u64],
+    progress: CutProgress,
     retry_count: u64,
     ack_old: bool,
     ack_new: bool,
     deposed: List[(u64, store.Claim, Option[store.Origin])],
+}
+
+fn cut_mode_of(control: bool, cold: bool) -> CutMode noalloc {
+    if control {
+        ControlCut
+    } else if cold {
+        ColdCut
+    } else {
+        LiveCut(false, None)
+    }
+}
+
+fn cut_is_control(cut: Cut) -> bool noalloc {
+    match cut.mode {
+        ControlCut => true,
+        LiveCut(..) | ColdCut => false,
+    }
+}
+
+fn cut_is_cold_or_control(cut: Cut) -> bool noalloc {
+    match cut.mode {
+        ColdCut | ControlCut => true,
+        LiveCut(..) => false,
+    }
+}
+
+fn cut_old_ended(cut: Cut) -> bool noalloc {
+    match cut.old_state {
+        OldLive => false,
+        OldUncertain | OldEnded(_) => true,
+    }
+}
+
+fn cut_old_end(cut: Cut) -> Option[launcher.End] noalloc {
+    match cut.old_state {
+        OldEnded(e) => Some(e),
+        OldLive | OldUncertain => None,
+    }
+}
+
+fn cut_candidate_end(cut: Cut) -> Option[launcher.End] noalloc {
+    match cut.mode {
+        LiveCut(_, end) => end,
+        ColdCut | ControlCut => None,
+    }
+}
+
+fn cut_opened(cut: Cut) -> bool noalloc {
+    match cut.mode {
+        LiveCut(opened, _) => opened,
+        ColdCut | ControlCut => false,
+    }
 }
 
 type Vol {
@@ -429,7 +482,10 @@ fn ensure_serving_cache(mut h: Host) {
     }
 }
 
+type HostMode = FullHost | LocalHost
+
 pub opaque type Host {
+    mode: HostMode,
     db: store.Db,
     random: Random,
     policy: Policy,
@@ -596,7 +652,7 @@ fn cutover_command(
 }
 
 fn cutover_ack(name: String, cut: Cut) -> launcher.Request {
-    CutoverAck(deploy_owner(name, cut.incarnation, cut.old, cut.control), cut.attempt)
+    CutoverAck(deploy_owner(name, cut.incarnation, cut.old, cut_is_control(cut)), cut.attempt)
 }
 
 pub fn wake_row(h: Host, name: String) -> Result[Option[WakeRow], Refused] waits {
@@ -640,6 +696,17 @@ fn accepted_selection(
     clone(selected)
 }
 
+fn is_local(h: Host) -> bool noalloc {
+    match h.mode {
+        LocalHost => true,
+        FullHost => false,
+    }
+}
+
+pub fn set_local_mode(mut h: Host) {
+    h.mode = LocalHost
+}
+
 fn set_run(mut h: Host, name: String, take r: Option[Run]) {
     if run_gen(h, name)
         != (
@@ -656,9 +723,7 @@ fn set_run(mut h: Host, name: String, take r: Option[Run]) {
     }
     let mut v = vol_read(h, name)
     v.run = take r
-    if clearing {
-        v.activated_due = None
-    }
+    v.activated_due = None
     vol_put(mut h, name, take v)
 }
 
@@ -743,7 +808,11 @@ fn config_of(tx: store.Tx, t: Tables) -> Result[LiveLimits, Refused] {
     }
 }
 
-fn mark_dirty(mut tx: store.Tx, t: Tables, name: String) -> Result[(GroupRow, u64), Refused] {
+fn mark_dirty(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+) -> Result[(GroupRow, u64, Option[u64]), Refused] {
     let g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
     let w = st(store.fetch(tx, t.wake, name))? ?=> |_| Unknown
     let Clean(due) = w.wake else {
@@ -773,7 +842,7 @@ fn mark_dirty(mut tx: store.Tx, t: Tables, name: String) -> Result[(GroupRow, u6
     st(store.put(mut tx, t.meta, 0u64, meta))?
     u.live += 1u64
     st(store.put(mut tx, t.usage, g.tenant, u))?
-    Ok((g, next))
+    Ok((g, next, due))
 }
 
 fn probe_pair(
@@ -995,7 +1064,9 @@ fn launch_dirty(
         if let Some(found) = prep_of(h, name) {
             let mut p = found
             p.old = gen
-            p.hold_asked = false
+            if let Holding(_) = p.stage {
+                p.stage = Holding(false)
+            }
             set_prep(mut h, name, Some(take p))
         }
     }
@@ -1033,6 +1104,7 @@ fn launch_dirty(
     v.reprobe = false
     v.cause = None
     v.deposed = None
+    v.activated_due = None
     vol_put(mut h, name, take v)
     if probe {
         h.probes += 1u64
@@ -1067,8 +1139,11 @@ fn activate(
                 store.copy_env(stream_plan),
                 stream_due,
             ),
-            fn(mut tx, call_env) -> Result[(GroupRow, u64, Option[(u64, u64)]), Refused] {
-                let (prior, gen) = mark_dirty(mut tx, call_env.2, call_env.0)?
+            fn(
+                mut tx,
+                call_env,
+            ) -> Result[(GroupRow, u64, Option[u64], Option[(u64, u64)]), Refused] {
+                let (prior, gen, prior_due) = mark_dirty(mut tx, call_env.2, call_env.0)?
                 let g = if gen == 1u64 {
                     class_first_start(mut tx, call_env.2, call_env.0, take prior)?
                 } else {
@@ -1082,11 +1157,11 @@ fn activate(
                     call_env.0,
                     call_env.4,
                 )?
-                Ok((g, gen, queued_stream))
+                Ok((g, gen, prior_due, queued_stream))
             },
         )
     }
-    let (g, gen, queued_stream) = decided_route_neutral(mut h, take made)?
+    let (g, gen, prior_due, queued_stream) = decided_route_neutral(mut h, take made)?
     if let Some((place, seq)) = queued_stream {
         due_stream_recorded(mut h, place, seq)
     }
@@ -1119,6 +1194,11 @@ fn activate(
             planned_bytes: place_planned_bytes(g),
         )),
     )
+    if is_local(h) {
+        let mut v = vol_read(h, name)
+        v.activated_due = Some(prior_due)
+        vol_put(mut h, name, take v)
+    }
     dequeue(mut h, name)
     Ok(())
 }
@@ -1183,7 +1263,7 @@ fn wake_registered(
         return if operator {
             Error(Busy(0u64))
         } else {
-            if option.is_some(v.control) || cut.control {
+            if option.is_some(v.control) || cut_is_control(cut) {
                 enqueue(mut h, name, now.wall_ms)
             }
             Ok(())
@@ -1314,6 +1394,7 @@ fn apply_end(
         None => None
     }
     v.run = None
+    v.activated_due = None
     v
         .last_exit = Some(operator.WorkloadExit(
         generation: gen,
@@ -1505,10 +1586,11 @@ fn ended(
             let mut cut = take outstanding
             let is_candidate = !control && gen == cut.candidate
             if is_candidate {
-                cut.candidate_end = Some(e)
-            } else if cut.control == control && gen == cut.old {
-                cut.old_end = Some(e)
-                cut.old_ended = true
+                if let LiveCut(opened, _) = cut.mode {
+                    cut.mode = LiveCut(opened, Some(e))
+                }
+            } else if cut_is_control(cut) == control && gen == cut.old {
+                cut.old_state = OldEnded(e)
             } else {
                 list.push(mut out, Acknowledge(clone(c)))
                 return
@@ -1694,13 +1776,15 @@ pub fn event(mut h: Host, take e: launcher.Event, now: Now) -> List[launcher.Req
         HandoverClaimRetained(c, id, _) => claim_decided(mut h, c, id, Retained, mut out),
         HandoverRefused(c, id, _) => handover_refused(mut h, c, id, now, mut out),
         Inventory(children, readable, held) => {
-            if let Error(_) = begin_call_session(mut h, mut out) {
-                fail_catalog(mut h)
-                return list.new()
-            }
-            if let Error(_) = app_restore(mut h) {
-                fail_catalog(mut h)
-                return list.new()
+            if !is_local(h) {
+                if let Error(_) = begin_call_session(mut h, mut out) {
+                    fail_catalog(mut h)
+                    return list.new()
+                }
+                if let Error(_) = app_restore(mut h) {
+                    fail_catalog(mut h)
+                    return list.new()
+                }
             }
             reconcile(mut h, children, readable, held, now, mut out)
         },

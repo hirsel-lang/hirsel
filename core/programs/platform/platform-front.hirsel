@@ -277,7 +277,7 @@ fn append_birth_routes_in(
     let mut configs = st(store.scan(reader, snap, h.t.place_configs, Unbounded, Unbounded))?
     let mut origins: Map[Bytes, u64] = map.new()
     while let Some((id, config)) = st(store.next(reader, mut configs))? {
-        let suffix = match view config.origin {
+        let suffix = match class_origin_name(config.line.origin) {
             Some(name) => string.from(name),
             None => continue,
         }
@@ -419,6 +419,9 @@ fn turned(mut h: Host, take out: List[launcher.Request]) -> List[launcher.Reques
             if map.len(h.reader_runs) != 0 {
                 withdraw_readers(mut h, mut reqs)
             }
+            if is_local(h) {
+                list.clear(mut h.cut_waits.lines)
+            }
             evict_quiescent(mut h)
             take reqs
         },
@@ -427,6 +430,9 @@ fn turned(mut h: Host, take out: List[launcher.Request]) -> List[launcher.Reques
 }
 
 fn sync_edge_routes(mut h: Host, force: bool, mut out: List[launcher.Request]) waits {
+    if is_local(h) {
+        return
+    }
     withdraw_sites(mut h, mut out)
     if (!force && !h.binds_sent) || map.len(h.binding) != 0u64 || h.store_retries.binds {
         return
@@ -691,19 +697,35 @@ fn bind_request(name: String, g: GroupRow) -> launcher.Request {
     Bind(group_of(name, g.incarnation), string.from(g.listen), string.from(g.stream_listen))
 }
 
+type SlotPlacement: send = PlacingSlots(List[Option[u64]], u64) | PlacedSlots(List[Option[u64]])
+
+type ManagedSlots: send {
+    opening: List[runner.FrontExport],
+    placement: SlotPlacement,
+}
+
+type FrontPhase: send =
+    FrontReserved(Option[Bytes])
+    | FrontDecided(runner.WireDecision, Option[Bytes])
+    | FrontUpgraded(runner.WireDecision)
+    | FrontAttached(runner.WireDecision, Option[ManagedSlots])
+
 pub opaque type FrontOpen: send {
     scope: ServiceScope,
     issuer: launcher.Child,
     admission: places.Admission,
     owner: places.Owner,
     challenge: runner.WireChallenge,
-    proof: Option[runner.WireDecision],
-    opening: List[runner.FrontExport],
-    slots: List[Option[u64]],
-    placed: u64,
-    response: Option[Bytes],
-    upgraded: bool,
-    attached: bool,
+    phase: FrontPhase,
+}
+
+fn front_proof(open: FrontOpen) -> Option[runner.WireDecision] {
+    match view open.phase {
+        FrontReserved(_) => None,
+        FrontDecided(proof, _) | FrontUpgraded(proof) | FrontAttached(proof, _) => {
+            Some(clone(proof))
+        },
+    }
 }
 
 fn front_release_matches(row: PlacesRow, group: GroupRow, release: Bytes) -> bool {
@@ -745,7 +767,7 @@ fn approved_service(
     let Some(class) = clone(group.config) else {
         return Error(Unknown)
     }
-    let wake = match view row.ceiling.front {
+    let wake = match view row.line.ceiling.front {
         Some(WireOnly(wake, ..)) if runner.wire_audience(peer, service.surface) => wake,
         Some(BrowserAssets(wake, ..)) if browser_audience(peer, service.surface) => wake,
         _ => return Error(Denied("inactive service or wrong audience")),
@@ -786,7 +808,7 @@ pub fn front_open_wire(
         take credential,
     ) = runner.wire_upgrade(head, peer) ?=> |_| Denied("invalid Wire upgrade")
     let mut open = front_reserve(mut h, peer, now_ms, deadline_ms)?
-    open.response = Some(take reply)
+    open.phase = FrontReserved(Some(take reply))
     Ok((take open, take credential))
 }
 
@@ -834,13 +856,7 @@ fn front_reserve(
             generation,
             deadline_ms,
         ),
-        proof: None,
-        opening: list.new(),
-        slots: list.new(),
-        placed: 0u64,
-        response: None,
-        upgraded: false,
-        attached: false,
+        phase: FrontReserved(None),
     ))
 }
 
@@ -898,7 +914,7 @@ fn front_current_with(
     if !list.contains(service.owners, open.owner) || now_ms >= open.challenge.deadline_ms {
         return Error(Denied("opening expired or ended"))
     }
-    if let Some(decision) = view open.proof {
+    if let Some(decision) = front_proof(open) {
         if now_ms >= decision.expires_ms
             || service_grant(service, decision.instance) != Some(decision.rights) {
             return Error(Denied("grant expired or ended"))
@@ -944,11 +960,10 @@ fn front_dispatch_cached(
     now_ms: u64,
 ) -> Result[(), Refused] waits {
     let _ = front_current_cached(mut h, open, now_ms)?
-    let Some(proof) = view open.proof else {
-        return Error(Unknown)
-    }
-    if !open.attached {
-        return Error(Denied("Wire not attached"))
+    let proof = match view open.phase {
+        FrontReserved(_) => return Error(Unknown),
+        FrontDecided(..) | FrontUpgraded(_) => return Error(Denied("Wire not attached")),
+        FrontAttached(proof, _) => proof,
     }
     if let Some(frame) = view input {
         if !runner.wire_input_allowed(proof.rights, frame)
@@ -974,18 +989,22 @@ pub fn front_decide(
     let Serving(gen) = source.role else {
         return Error(Denied("expected serving issuer"))
     }
+    let (prior, response): (Option[runner.WireDecision], Option[Bytes]) = match view open.phase {
+        FrontReserved(response) => (None, clone(response)),
+        FrontDecided(proof, response) => (Some(clone(proof)), clone(response)),
+        FrontUpgraded(_) | FrontAttached(..) => return Error(Denied("unmatched Hub decision")),
+    }
     if !launcher.same_child(source, open.issuer)
         || expected != slot
         || serving_ready(h, source.group.name) != Some(gen)
-        || open.attached
         || open.owner.generation != 0u64
-        || !runner.wire_decision_matches(open.challenge, decision, open.proof, now.wall_ms) {
+        || !runner.wire_decision_matches(open.challenge, decision, prior, now.wall_ms) {
         return Error(Denied("unmatched Hub decision"))
     }
     let (group, wake) = front_current_cached(mut h, open, now.wall_ms)?
     let selected = front_selection(h, open, decision)?
     let cold = open.challenge.generation == 0u64
-    if cold && (!wake || option.is_some(open.proof)) {
+    if cold && (!wake || option.is_some(prior)) {
         return Error(Denied("wake decision already consumed"))
     }
     let next = places.Owner(
@@ -995,7 +1014,7 @@ pub fn front_decide(
     )
     let _ = front_owner_change(mut h, open.scope, ReplaceOwner(open.owner, next, decision.rights))?
     open.owner = next
-    open.proof = Some(take selected)
+    open.phase = FrontDecided(take selected, take response)
     let mut out: List[launcher.Request] = list.new()
     if cold {
         let Waking = wake_for_arrival(mut h, open.scope.birth, group, now, mut out) else {
@@ -1021,17 +1040,28 @@ pub fn front_upgrade_response(
     now_ms: u64,
 ) -> Result[Bytes, Refused] waits {
     let _ = front_current(h, open, now_ms)?
-    let Some(proof) = view open.proof else {
-        return Error(Denied("no final decision"))
+    let (take proof, take response) = match replace(mut open.phase, FrontReserved(None)) {
+        FrontReserved(take r) => {
+            open.phase = FrontReserved(take r)
+            return Error(Denied("no final decision"))
+        },
+        FrontDecided(take proof, take response) => (take proof, take response),
+        take other => {
+            open.phase = take other
+            return Error(Denied("invalid upgrade"))
+        },
     }
-    if open.upgraded
-        || open.owner.generation == 0u64
+    if open.owner.generation == 0u64
         || proof.challenge != open.challenge
         || connection != open.challenge.peer.connection {
+        open.phase = FrontDecided(take proof, take response)
         return Error(Denied("invalid upgrade"))
     }
-    let reply = replace(mut open.response, None) ?=> |_| Unknown
-    open.upgraded = true
+    let Some(take reply) = take response else {
+        open.phase = FrontDecided(take proof, None)
+        return Error(Unknown)
+    }
+    open.phase = FrontUpgraded(take proof)
     Ok(take reply)
 }
 
@@ -1043,26 +1073,34 @@ pub fn front_hello(
     now_ms: u64,
 ) -> Result[runner.WireDecision, Refused] waits {
     let _ = front_current(h, open, now_ms)?
-    let Some(proof) = view open.proof else {
-        return Error(Denied("no final decision"))
+    let proof = match view open.phase {
+        FrontReserved(_) => return Error(Denied("no final decision")),
+        FrontUpgraded(proof) => clone(proof),
+        FrontDecided(..) | FrontAttached(..) => return Error(Denied("invalid Wire opening")),
     }
-    if !open.upgraded
-        || open.attached
-        || open.owner.generation == 0u64
+    if open.owner.generation == 0u64
         || proof.challenge != open.challenge
         || peer != open.challenge.peer
         || !runner.wire_hello_allowed(proof.rights, hello) {
         return Error(Denied("invalid Wire opening"))
     }
-    if let ByHub(_) = view open.admission {
-        let Hello(wants, _, None, _) = view hello else {
-            return Error(Denied("unsupported managed bookmark"))
-        }
-        open.opening = clone(proof.permitted)
-        open.slots = front_slots(proof, wants)
+    let managed = match view open.admission {
+        ByHub(_) => {
+            let Hello(wants, _, None, _) = view hello else {
+                return Error(Denied("unsupported managed bookmark"))
+            }
+            let slots = front_slots(proof, wants)
+            let placement = if list.is_empty(slots) {
+                PlacedSlots(take slots)
+            } else {
+                PlacingSlots(take slots, 0u64)
+            }
+            Some(ManagedSlots(opening: clone(proof.permitted), placement: take placement))
+        },
+        ChildManaged => None,
     }
-    open.attached = true
-    Ok(clone(proof))
+    open.phase = FrontAttached(clone(proof), take managed)
+    Ok(take proof)
 }
 
 pub fn front_dispatch(
@@ -1072,11 +1110,10 @@ pub fn front_dispatch(
     now_ms: u64,
 ) -> Result[(), Refused] waits {
     let _ = front_current(h, open, now_ms)?
-    let Some(proof) = view open.proof else {
-        return Error(Unknown)
-    }
-    if !open.attached {
-        return Error(Denied("Wire not attached"))
+    let proof = match view open.phase {
+        FrontReserved(_) => return Error(Unknown),
+        FrontDecided(..) | FrontUpgraded(_) => return Error(Denied("Wire not attached")),
+        FrontAttached(proof, _) => proof,
     }
     if let Some(frame) = view input {
         if !runner.wire_input_allowed(proof.rights, frame)
@@ -1128,9 +1165,11 @@ pub fn front_child_decide(
 ) -> Result[(), Refused] waits {
     let (group, _) = front_current(h, open, now_ms)?
     let gen = open.challenge.generation
+    let FrontReserved(response) = view open.phase else {
+        return Error(Denied("unmatched child decision"))
+    }
     if open.admission != ChildManaged
         || gen == 0u64
-        || option.is_some(open.proof)
         || !launcher.same_child(source, child_of(open.scope.birth, group.incarnation, gen))
         || !runner.wire_decision_matches(open.challenge, decision, None, now_ms) {
         return Error(Denied("unmatched child decision"))
@@ -1138,7 +1177,8 @@ pub fn front_child_decide(
     let next = places.Owner(instance: decision.instance, generation: gen, owner: open.owner.owner)
     let _ = front_owner_change(mut h, open.scope, ReplaceOwner(open.owner, next, decision.rights))?
     open.owner = next
-    open.proof = Some(clone(decision))
+    let saved_response = clone(response)
+    open.phase = FrontDecided(clone(decision), take saved_response)
     Ok(())
 }
 
@@ -1157,20 +1197,23 @@ pub fn front_renew(
     let Serving(gen) = source.role else {
         return Error(Denied("expected serving issuer"))
     }
+    let FrontAttached(prior, managed) = view open.phase else {
+        return Error(Denied("unmatched renewal"))
+    }
     let deadline = decision.challenge.deadline_ms
     let mut challenge = clone(open.challenge)
     challenge.deadline_ms = deadline
-    if !open.attached
-        || !launcher.same_child(source, open.issuer)
+    if !launcher.same_child(source, open.issuer)
         || expected != slot
         || serving_ready(h, source.group.name) != Some(gen)
         || deadline <= open.challenge.deadline_ms
         || deadline - now_ms > h.policy.admission_ms
-        || !runner.wire_decision_matches(challenge, decision, open.proof, now_ms) {
+        || !runner.wire_decision_matches(challenge, decision, Some(clone(prior)), now_ms) {
         return Error(Denied("unmatched renewal"))
     }
     let selected = front_selection(h, open, decision)?
+    let kept = clone(managed)
     open.challenge = take challenge
-    open.proof = Some(take selected)
+    open.phase = FrontAttached(take selected, take kept)
     Ok(())
 }

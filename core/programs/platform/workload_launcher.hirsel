@@ -69,16 +69,15 @@ pub type Report: send =
     // The stream ended, or the child does not read its answers.
     | PlacesClosed(u64)
 
-type Step = Resolving | Starting | Running | Draining
+type Step = Resolving(bool) | Starting(List[Report]) | Running | Draining
+
+type WakeReport = WakePending | WakeReported(Option[u64]) | WakeInvalid
 
 type Run {
     child: launcher.Child,
     launch: launcher.Launch,
     step: Step,
-    stopped: bool,
-    early: List[Report],
-    wake: Option[Option[u64]],
-    finished: bool,
+    wake: WakeReport,
     answer: Option[Bytes],
     exit: Option[(launcher.Status, Option[u64])],
     closed: bool,
@@ -360,11 +359,8 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
                 Run(
                     child: clone(child),
                     launch: take launch,
-                    step: Resolving,
-                    stopped,
-                    early: list.new(),
-                    wake: None,
-                    finished: false,
+                    step: Resolving(stopped),
+                    wake: WakePending,
                     answer: None,
                     exit: None,
                     closed: true,
@@ -573,7 +569,7 @@ fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Ac
         return
     }
     let mut run = take held
-    if run.stopped {
+    if let Resolving(true) = view run.step {
         put_run(mut l, op, take run)
         abandon(mut l, op, mut out)
         return
@@ -595,7 +591,7 @@ fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Ac
         let _ = turn(mut l, Open(0, Expect(clone(run.child), expected)))
     }
     let process = process_of(run.launch, n_place)
-    run.step = Starting
+    run.step = Starting(list.new())
     run.closed = false
     if option.is_some(run.launch.places) {
         map.insert(
@@ -623,10 +619,12 @@ fn started(mut l: State, op: u64, mut out: List[Action]) {
     for effect in effects {
         match effect {
             Promote(_) => {
-                run.step = Running
+                let prior = replace(mut run.step, Running)
                 supervision.record(mut l.supervisor, StartedChild(clone(run.child)))
                 tell(mut out, Launched(clone(run.child), Started))
-                early = replace(mut run.early, list.new())
+                if let Starting(take queued) = take prior {
+                    early = take queued
+                }
             },
             DrainUnconfirmed(_, signal) => {
                 run.step = Draining
@@ -729,7 +727,10 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
         }
     }
     let report = if exited_zero(status) {
-        run.wake
+        match run.wake {
+            WakeReported(due) => Some(due),
+            WakePending | WakeInvalid => None,
+        }
     } else {
         None
     }
@@ -774,13 +775,13 @@ fn signal_child(mut l: State, c: launcher.Child, kill: bool, mut out: List[Actio
         return
     }
     let mut run = take held
-    match run.step {
+    match view run.step {
         Running | Draining => list.push(mut out, SignalProcess(op, kill)),
-        Resolving => {
-            run.stopped = true
+        Resolving(_) => {
+            run.step = Resolving(true)
             let _ = turn(mut l, Signalled(op, signal))
         },
-        Starting => for effect in turn(mut l, Signalled(op, signal)) {
+        Starting(_) => for effect in turn(mut l, Signalled(op, signal)) {
             if let SignalChild(_, _) = effect {
                 list.push(mut out, SignalProcess(op, true))
             }
@@ -853,22 +854,32 @@ fn replied(mut l: State, op: u64, take reply: runner.HostReply, mut out: List[Ac
         return
     }
     let mut run = take held
-    if let Starting = run.step {
-        list.push(mut run.early, ChildReplied(op, take reply))
-        put_run(mut l, op, take run)
-        return
+    match replace(mut run.step, Running) {
+        Starting(take held_early) => {
+            let mut early = take held_early
+            list.push(mut early, ChildReplied(op, take reply))
+            run.step = Starting(take early)
+            put_run(mut l, op, take run)
+            return
+        },
+        take other => {
+            run.step = take other
+        },
     }
     let child = clone(run.child)
-    if run.finished {
-        run.wake = None
-        put_run(mut l, op, take run)
-        return
-    }
-    if let WakeReport(due) = reply {
-        run.finished = true
-        run.wake = Some(due)
-        put_run(mut l, op, take run)
-        return
+    match run.wake {
+        WakeReported(_) | WakeInvalid => {
+            run.wake = WakeInvalid
+            put_run(mut l, op, take run)
+            return
+        },
+        WakePending => {
+            if let WakeReport(due) = reply {
+                run.wake = WakeReported(due)
+                put_run(mut l, op, take run)
+                return
+            }
+        },
     }
     put_run(mut l, op, take run)
     match take reply {
@@ -916,8 +927,7 @@ fn close_stream(mut l: State, op: u64, clean: bool, mut out: List[Action]) {
         let mut run = take held
         run.closed = true
         if !clean {
-            run.finished = true
-            run.wake = None
+            run.wake = WakeInvalid
         }
         put_run(mut l, op, take run)
         settle(mut l, op, mut out)
@@ -1067,12 +1077,18 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             // The Catalog hears of a child before anything it asks.
             if let Some(take held) = take_run(mut l, op) {
                 let mut run = take held
-                if let Starting = run.step {
-                    list.push(mut run.early, PlacesFrame(op, take frame))
-                    put_run(mut l, op, take run)
-                } else {
-                    put_run(mut l, op, take run)
-                    places_frame(mut l, op, frame, mut out)
+                match replace(mut run.step, Running) {
+                    Starting(take held_early) => {
+                        let mut early = take held_early
+                        list.push(mut early, PlacesFrame(op, take frame))
+                        run.step = Starting(take early)
+                        put_run(mut l, op, take run)
+                    },
+                    take other => {
+                        run.step = take other
+                        put_run(mut l, op, take run)
+                        places_frame(mut l, op, frame, mut out)
+                    },
                 }
             }
         },

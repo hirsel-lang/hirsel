@@ -215,7 +215,7 @@ fn prepare_release(
                 let (old_gen, prior_due, woke): (u64, Option[Option[u64]], bool) = match w.wake {
                     Dirty(gen) if !controlled && call_env.9 == Some(gen) => (gen, None, false),
                     Clean(due) if controlled && option.is_none(call_env.9) => {
-                        let (_, gen) = mark_dirty(mut tx, call_env.10, call_env.5)?
+                        let (_, gen, _) = mark_dirty(mut tx, call_env.10, call_env.5)?
                         let (plan, due_stream) = clone(call_env.14)
                         queued_stream = note_start_stream_need(
                             mut tx,
@@ -227,7 +227,7 @@ fn prepare_release(
                         (gen, Some(due), false)
                     },
                     Clean(_) if waking => {
-                        let (marked, gen) = mark_dirty(mut tx, call_env.10, call_env.5)?
+                        let (marked, gen, _) = mark_dirty(mut tx, call_env.10, call_env.5)?
                         pin_start(mut tx, call_env.10, marked, gen, marked.assembly, at_s)?
                         (gen, None, true)
                     },
@@ -353,13 +353,11 @@ fn prepare_release(
         stage: if option.is_some(control) {
             Describing
         } else {
-            Holding
+            Holding(hold_asked)
         },
         describe: list.new(),
         release: list.new(),
         helper: take helper,
-        aborting: false,
-        hold_asked,
         discarded: None,
         old_exported: list.new(),
         preview: take shown,
@@ -368,7 +366,6 @@ fn prepare_release(
         old_binding: None,
         called: clone(called),
         held: take held,
-        holding: false,
         rows: None,
     )
     set_prep(mut h, name, Some(take p))
@@ -466,7 +463,7 @@ fn holds_old(h: Host, name: String, gen: u64) -> bool {
 
 fn is_holding(p: Prep) -> bool noalloc {
     match p.stage {
-        Holding => true,
+        Holding(_) => true,
         _ => false,
     }
 }
@@ -481,12 +478,12 @@ fn hold_placed(
         return
     }
     let mut p = found
-    if !is_holding(p) {
+    let Holding(hold_asked) = p.stage else {
         return
     }
     match reply {
         PlaceHeld(true) => {
-            p.hold_asked = true
+            p.stage = Holding(true)
             let Ok(Some(g)) = group_row(h, name) else {
                 prep_fail(
                     mut h,
@@ -518,21 +515,21 @@ fn hold_placed(
             )
         },
         PlaceHeld(false) => {
-            p.hold_asked = false
+            p.stage = Holding(false)
         },
-        PlaceRefused(why) => if p.hold_asked {
-            p.hold_asked = false
+        PlaceRefused(why) => if hold_asked {
+            p.stage = Holding(false)
             if why != "the child has no live endpoint" {
                 prep_fail(mut h, name, take p, "hold: \(why)", false, mut out)
                 return
             }
         },
-        PlaceOpened(_) => if !p.hold_asked && serves_ready(h, name, p.old) {
+        PlaceOpened(_) => if !hold_asked && serves_ready(h, name, p.old) {
             list.push(
                 mut out,
                 Command(child_of(name, p.incarnation, p.old), hold_command(p.attempt)),
             )
-            p.hold_asked = true
+            p.stage = Holding(true)
         },
         _ => (),
     }
@@ -565,7 +562,18 @@ fn prep_fail(
     old_live: bool,
     mut out: List[launcher.Request],
 ) waits {
-    prep_fail_as(mut h, name, take p, why, InvalidClass, old_live, mut out)
+    prep_abort(mut h, name, take p, why, InvalidClass, old_live, false, mut out)
+}
+
+fn prep_hold(
+    mut h: Host,
+    name: String,
+    take p: Prep,
+    why: String,
+    old_live: bool,
+    mut out: List[launcher.Request],
+) waits {
+    prep_abort(mut h, name, take p, why, InvalidClass, old_live, true, mut out)
 }
 
 fn prep_fail_as(
@@ -577,46 +585,68 @@ fn prep_fail_as(
     old_live: bool,
     mut out: List[launcher.Request],
 ) waits {
+    prep_abort(mut h, name, take p, why, class, old_live, false, mut out)
+}
+
+fn prep_abort(
+    mut h: Host,
+    name: String,
+    take p: Prep,
+    why: String,
+    class: operator.Class,
+    old_live: bool,
+    holding: bool,
+    mut out: List[launcher.Request],
+) waits {
     let mut q = take p
-    let held = match q.stage {
-        Aborting(_, _) => q.aborting,
-        _ => q.hold_asked
-    }
-    let keep_why = match q.stage {
-        Aborting(_, _) => true,
-        _ => false
-    }
-    q.aborting = (held || q.control) && old_live
-    if q.aborting && !keep_why {
-        list.push(
-            mut out,
-            Command(
-                deploy_owner(name, q.incarnation, q.old, q.control),
-                abort_command(q.attempt, q.retry_of),
-            ),
-        )
-    }
-    if !keep_why {
-        if let Some(c) = q.helper {
-            list.push(mut out, Stop(clone(c)))
-        }
-        q.stage = Aborting(string.from(why), clone(class))
+    match q.stage {
+        Aborting(w, c, awaiting_old, held_for_decision) => {
+            q
+                .stage = Aborting(
+                string.from(w),
+                c,
+                (awaiting_old || q.control) && old_live,
+                held_for_decision,
+            )
+        },
+        other => {
+            let held = match other {
+                Holding(asked) => asked,
+                _ => true,
+            }
+            let awaiting_old = (held || q.control) && old_live
+            if awaiting_old {
+                list.push(
+                    mut out,
+                    Command(
+                        deploy_owner(name, q.incarnation, q.old, q.control),
+                        abort_command(q.attempt, q.retry_of),
+                    ),
+                )
+            }
+            if let Some(c) = q.helper {
+                list.push(mut out, Stop(clone(c)))
+            }
+            q.stage = Aborting(string.from(why), clone(class), awaiting_old, holding)
+        },
     }
     prep_finish(mut h, name, take q)
 }
 
 fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
-    let waiting = match p.helper {
-        Some(_) => true,
-        None => p.aborting
-    }
-    let failed: Option[(String, operator.Class)] = match p.stage {
-        Aborting(w, class) => Some((string.from(w), clone(class))),
+    let failed: Option[(String, operator.Class, bool, bool)] = match p.stage {
+        Aborting(w, class, awaiting_old, holding) => {
+            Some((string.from(w), clone(class), awaiting_old, holding))
+        },
         _ => None
     }
-    let Some((why, class)) = failed else {
+    let Some((why, class, awaiting_old, holding)) = failed else {
         set_prep(mut h, name, Some(take p));
         return
+    }
+    let waiting = match p.helper {
+        Some(_) => true,
+        None => awaiting_old
     }
     if waiting {
         set_prep(mut h, name, Some(take p));
@@ -626,7 +656,6 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
     let made = {
         let t = view h.t
         let shown = view p.preview
-        let holding = p.holding
         let id = store.identity(h.db)
         let catalog = operator.CatalogStore(hi: id.hi, lo: id.lo)
         store.run(
@@ -806,8 +835,7 @@ fn answered(
                     return
                 }
                 if sizing_incomplete(p.preview.sizing) {
-                    p.holding = true
-                    prep_fail(
+                    prep_hold(
                         mut h,
                         name,
                         take p,
@@ -918,7 +946,7 @@ fn helper_done(
             true,
             mut out,
         ),
-        Aborting(_, _) => prep_finish(mut h, name, take p),
+        Aborting(..) => prep_finish(mut h, name, take p),
         _ => if option.is_none(p.rows) {
             set_prep(mut h, name, Some(take p))
         } else {
@@ -943,8 +971,7 @@ fn prepare_reported(
         if option.is_some(active_upgrade(h, name)) {
             prep_fail(mut h, name, take p, "the trigger report is unsettled", true, mut out)
         } else {
-            p.holding = true
-            prep_fail(mut h, name, take p, "held for the operator's decision", true, mut out)
+            prep_hold(mut h, name, take p, "held for the operator's decision", true, mut out)
         }
     } else if succeeded {
         let Ok(
@@ -1161,9 +1188,9 @@ fn prep_placed(
             PlaceRefused(why) => prep_fail(mut h, name, take q, "import: \(why)", true, mut out),
             _ => set_prep(mut h, name, Some(take q)),
         },
-        Aborting(_, _) => match reply {
+        Aborting(why, class, _, holding) => match reply {
             PlaceAborted => {
-                q.aborting = false
+                q.stage = Aborting(string.from(why), class, false, holding)
                 prep_finish(mut h, name, take q)
             },
             _ => set_prep(mut h, name, Some(take q)),
@@ -1282,7 +1309,7 @@ fn handle_row_reply(
     mut out: List[launcher.Request],
 ) waits {
     let mut p = take prep
-    if let Aborting(_, _) = p.stage {
+    if let Aborting(..) = p.stage {
         return
     }
     let helper: Option[launcher.Child] = clone(p.helper)
@@ -1433,9 +1460,7 @@ fn prep_pending(
         cold = requested_cores(requested.begin, installed)
             != operator.dedicated(installed.core_allowances)
         if prepared_needs_decision(requested, p.preview) {
-            let mut held_prep = take p
-            held_prep.holding = true
-            prep_fail(mut h, name, take held_prep, "prepared decision required", true, mut out)
+            prep_hold(mut h, name, take p, "prepared decision required", true, mut out)
             return
         }
         if !policy_delivered {
@@ -1459,16 +1484,7 @@ fn prep_pending(
             return
         }
         if repair_needs_decision(h, name, deploying.repair, p.preview) {
-            let mut held_prep = take p
-            held_prep.holding = true
-            prep_fail(
-                mut h,
-                name,
-                take held_prep,
-                "migration requires an operator decision",
-                true,
-                mut out,
-            )
+            prep_hold(mut h, name, take p, "migration requires an operator decision", true, mut out)
             return
         }
     }
@@ -1601,22 +1617,17 @@ fn prep_pending(
             Some(_) => ExportingSockets(None),
             None => DrainSockets,
         },
-        control: p.control,
-        cold: cold,
+        mode: cut_mode_of(p.control, cold),
         attempt: p.attempt,
         incarnation: g.incarnation,
         old: p.old,
         candidate: c,
         activation: activation,
-        old_end: None,
-        old_ended: false,
-        opened: false,
-        candidate_end: None,
+        old_state: OldLive,
         held: false,
         recovered: false,
         release: clone(p.release),
-        pending: CutOpen,
-        retry_at: None,
+        progress: CutOpen,
         retry_count: 0u64,
         ack_old: false,
         ack_new: false,
@@ -1665,7 +1676,7 @@ fn prep_pending(
 }
 
 type Stage =
-    Holding
+    Holding(bool)
     | Describing
     | Snapshotting(Bytes)
     | Previewing(u64)
@@ -1682,7 +1693,7 @@ type Stage =
     | RowRestart
     | Imported(u64, Bytes)
     | WaitingHorizon(u64, Bytes, operator.HorizonRelease)
-    | Aborting(String, operator.Class)
+    | Aborting(String, operator.Class, bool, bool)
 
 type Prep {
     handover: bool,
@@ -1703,8 +1714,6 @@ type Prep {
     describe: Bytes,
     release: Bytes,
     helper: Option[launcher.Child],
-    aborting: bool,
-    hold_asked: bool,
     discarded: Option[u64],
     old_exported: List[runner.Exported],
     preview: operator.Preview,
@@ -1713,7 +1722,6 @@ type Prep {
     old_binding: Option[Binding],
     called: List[launcher.Binding],
     held: places.Fates,
-    holding: bool,
     rows: Option[RowHistory]
 }
 

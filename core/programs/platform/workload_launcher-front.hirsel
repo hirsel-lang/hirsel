@@ -70,18 +70,34 @@ type FrontSlot {
     ending: bool
 }
 
+type OpenFlight =
+    FlightOpening
+    | FlightReserved(FrontExchange)
+    | FlightClassified(FrontExchange)
+    | FlightBrowserReading(FrontExchange)
+    | FlightUpgraded(FrontExchange)
+    | FlightHello(FrontExchange)
+    | FlightReading(FrontExchange)
+
+type FlightPhase = FlightOpen(OpenFlight, bool) | FlightClosed(Option[FrontExchange])
+
 type FrontFlight {
     conn: u64,
     serial: u64,
     birth: String,
-    exchange: Option[FrontExchange],
-    open: bool,
-    aborting: bool,
-    classified: bool,
-    upgraded: bool,
-    hello: bool,
-    reading: bool,
-    browser: bool
+    phase: FlightPhase
+}
+
+fn open_flight_exchange(state: OpenFlight) -> Option[FrontExchange] {
+    match view state {
+        FlightOpening => None,
+        FlightReserved(exchange)
+            | FlightClassified(exchange)
+            | FlightBrowserReading(exchange)
+            | FlightUpgraded(exchange)
+            | FlightHello(exchange)
+            | FlightReading(exchange) => Some(clone(exchange)),
+    }
 }
 
 type FrontState {
@@ -330,12 +346,21 @@ fn abort_flight(mut l: State, id: u64, mut out: List[Action]) {
         return
     }
     let mut flight = take held
-    if flight.open && !flight.aborting {
-        flight.aborting = true
-        list.push(
-            mut out,
-            OrderIngress(front_socket_order(INGRESS_ABORT, flight.conn, flight.serial, list.new())),
-        )
+    let prior = replace(mut flight.phase, FlightClosed(None))
+    flight.phase = match take prior {
+        FlightOpen(take state, false) => {
+            list.push(
+                mut out,
+                OrderIngress(front_socket_order(
+                    INGRESS_ABORT,
+                    flight.conn,
+                    flight.serial,
+                    list.new(),
+                )),
+            )
+            FlightOpen(take state, true)
+        },
+        take other => take other,
     }
     map.insert(mut l.front.flights, id, take flight)
 }
@@ -368,19 +393,29 @@ fn release_front(mut l: State, id: u64, mut out: List[Action]) {
         return
     }
     let mut flight = take held
-    if !flight.open {
-        if let Some(exchange) = flight.exchange {
-            let _ = map.remove(mut l.front.exchange_flights, exchange)
-            finish_exchange(mut l, exchange)
-        }
-        return
-    }
-    if !flight.aborting {
-        flight.aborting = true
-        list.push(
-            mut out,
-            OrderIngress(front_socket_order(INGRESS_ABORT, flight.conn, flight.serial, list.new())),
-        )
+    match replace(mut flight.phase, FlightClosed(None)) {
+        FlightClosed(maybe_exchange) => {
+            if let Some(exchange) = maybe_exchange {
+                let _ = map.remove(mut l.front.exchange_flights, exchange)
+                finish_exchange(mut l, exchange)
+            }
+            return
+        },
+        FlightOpen(take state, false) => {
+            flight.phase = FlightOpen(take state, true)
+            list.push(
+                mut out,
+                OrderIngress(front_socket_order(
+                    INGRESS_ABORT,
+                    flight.conn,
+                    flight.serial,
+                    list.new(),
+                )),
+            )
+        },
+        FlightOpen(take state, true) => {
+            flight.phase = FlightOpen(take state, true)
+        },
     }
     map.insert(mut l.front.flights, id, take flight)
 }
@@ -479,17 +514,23 @@ fn reserve_front(
     generation: u64,
     mut out: List[Action],
 ) {
-    let Some((is_open, has_exchange, birth_matches)) = (
+    let Some(can_reserve) = (
         {
             match map.get(l.front.flights, id) {
-                Some(f) => Some((f.open, option.is_some(f.exchange), f.birth == g.name)),
+                Some(f) => Some(
+                    f.birth == g.name
+                        && match view f.phase {
+                            FlightOpen(FlightOpening, _) => true,
+                            _ => false,
+                        },
+                ),
                 None => None,
             }
         }
     ) else {
         return
     }
-    if !is_open || has_exchange || !birth_matches {
+    if !can_reserve {
         release_front(mut l, id, mut out)
         return
     }
@@ -529,7 +570,11 @@ fn reserve_front(
     if let Some(take held_flight) = map.remove(mut l.front.flights, id) {
         let mut flight = take held_flight
         map.insert(mut l.front.exchange_flights, clone(exchange), id)
-        flight.exchange = Some(take exchange)
+        let prior = replace(mut flight.phase, FlightClosed(None))
+        flight.phase = match take prior {
+            FlightOpen(_, aborting) => FlightOpen(FlightReserved(take exchange), aborting),
+            take other => take other,
+        }
         map.insert(mut l.front.flights, id, take flight)
     }
     front_tell(mut out, FrontReserved(id))
@@ -555,10 +600,15 @@ fn wake_front(
         release_front(mut l, id, mut out)
         return
     }
-    let Some((is_open, take maybe_exchange)) = (
+    let Some(take maybe_exchange) = (
         {
             match map.get(l.front.flights, id) {
-                Some(f) => Some((f.open, clone(f.exchange))),
+                Some(f) => Some(
+                    match view f.phase {
+                        FlightOpen(state, _) => open_flight_exchange(state),
+                        FlightClosed(_) => None,
+                    },
+                ),
                 None => None,
             }
         }
@@ -566,10 +616,6 @@ fn wake_front(
         return
     }
     let Some(take exchange) = take maybe_exchange else {
-        release_front(mut l, id, mut out)
-        return
-    }
-    if !is_open {
         release_front(mut l, id, mut out)
         return
     }
@@ -624,10 +670,15 @@ fn classify_front(
         release_front(mut l, id, mut out)
         return
     }
-    let Some((is_open, is_classified, take maybe_exchange)) = (
+    let Some(take maybe_exchange) = (
         {
             match map.get(l.front.flights, id) {
-                Some(f) => Some((f.open, f.classified, clone(f.exchange))),
+                Some(f) => Some(
+                    match view f.phase {
+                        FlightOpen(FlightReserved(exchange), _) => Some(clone(exchange)),
+                        _ => None,
+                    },
+                ),
                 None => None,
             }
         }
@@ -635,10 +686,6 @@ fn classify_front(
         return
     }
     let Some(take exchange) = take maybe_exchange else {
-        release_front(mut l, id, mut out)
-        return
-    }
-    if !is_open || is_classified {
         release_front(mut l, id, mut out)
         return
     }
@@ -687,7 +734,13 @@ fn classify_front(
     map.insert(mut l.front.slots, take exchange, take slot)
     if let Some(take held_flight) = map.remove(mut l.front.flights, id) {
         let mut flight = take held_flight
-        flight.classified = true
+        let prior = replace(mut flight.phase, FlightClosed(None))
+        flight.phase = match take prior {
+            FlightOpen(FlightReserved(take ex), aborting) => {
+                FlightOpen(FlightClassified(take ex), aborting)
+            },
+            take other => take other,
+        }
         map.insert(mut l.front.flights, id, take flight)
     }
     front_tell(mut out, FrontClassified(id))
@@ -698,21 +751,32 @@ fn upgrade_front(mut l: State, id: u64, head: Bytes, mut out: List[Action]) {
         return
     }
     let mut flight = take held
-    if !flight.open || !flight.classified || flight.upgraded || flight.browser {
-        map.insert(mut l.front.flights, id, take flight)
-        return
+    match replace(mut flight.phase, FlightClosed(None)) {
+        FlightOpen(FlightClassified(take exchange), aborting) => {
+            flight.phase = FlightOpen(FlightUpgraded(take exchange), aborting)
+            let order = front_socket_order(INGRESS_UPGRADE, flight.conn, flight.serial, head)
+            map.insert(mut l.front.flights, id, take flight)
+            list.push(mut out, OrderIngress(take order))
+        },
+        take other => {
+            flight.phase = take other
+            map.insert(mut l.front.flights, id, take flight)
+        },
     }
-    flight.upgraded = true
-    let order = front_socket_order(INGRESS_UPGRADE, flight.conn, flight.serial, head)
-    map.insert(mut l.front.flights, id, take flight)
-    list.push(mut out, OrderIngress(take order))
 }
 
 fn admit_front(mut l: State, id: u64, selected: launcher.Selection, mut out: List[Action]) {
-    let Some((is_open, has_hello, take maybe_exchange)) = (
+    let Some(take maybe_exchange) = (
         {
             match map.get(l.front.flights, id) {
-                Some(f) => Some((f.open, f.hello, clone(f.exchange))),
+                Some(f) => Some(
+                    match view f.phase {
+                        FlightOpen(FlightHello(exchange) | FlightReading(exchange), _) => {
+                            Some(clone(exchange))
+                        },
+                        _ => None,
+                    },
+                ),
                 None => None,
             }
         }
@@ -720,10 +784,6 @@ fn admit_front(mut l: State, id: u64, selected: launcher.Selection, mut out: Lis
         return
     }
     let Some(take exchange) = take maybe_exchange else {
-        release_front(mut l, id, mut out)
-        return
-    }
-    if !is_open || !has_hello {
         release_front(mut l, id, mut out)
         return
     }
@@ -762,10 +822,15 @@ fn admit_front(mut l: State, id: u64, selected: launcher.Selection, mut out: Lis
 }
 
 fn output_front(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List[Action]) {
-    let Some((can_output, take maybe_exchange)) = (
+    let Some(take maybe_exchange) = (
         {
             match map.get(l.front.flights, id) {
-                Some(f) => Some((f.open && f.hello && !f.reading && !f.browser, clone(f.exchange))),
+                Some(f) => Some(
+                    match view f.phase {
+                        FlightOpen(FlightHello(exchange), _) => Some(clone(exchange)),
+                        _ => None,
+                    },
+                ),
                 None => None,
             }
         }
@@ -773,10 +838,6 @@ fn output_front(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List[
         return
     }
     let Some(take exchange) = take maybe_exchange else {
-        release_front(mut l, id, mut out)
-        return
-    }
-    if !can_output {
         release_front(mut l, id, mut out)
         return
     }
@@ -798,19 +859,26 @@ fn output_front(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List[
         return
     }
     let mut flight = take held
-    flight.reading = true
+    let prior = replace(mut flight.phase, FlightClosed(None))
+    flight.phase = match take prior {
+        FlightOpen(FlightHello(take ex), aborting) => FlightOpen(FlightReading(take ex), aborting),
+        take other => take other,
+    }
     let order = front_socket_timed_order(INGRESS_OUTPUT, flight.conn, flight.serial, expires, body)
     map.insert(mut l.front.flights, id, take flight)
     list.push(mut out, OrderIngress(take order))
 }
 
 fn browser_reply(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List[Action]) {
-    let Some((can_reply, take maybe_exchange)) = (
+    let Some(take maybe_exchange) = (
         {
             match map.get(l.front.flights, id) {
-                Some(f) => {
-                    Some((f.open && f.classified && !f.upgraded && !f.reading, clone(f.exchange)))
-                },
+                Some(f) => Some(
+                    match view f.phase {
+                        FlightOpen(FlightClassified(exchange), _) => Some(clone(exchange)),
+                        _ => None,
+                    },
+                ),
                 None => None,
             }
         }
@@ -818,10 +886,6 @@ fn browser_reply(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List
         return
     }
     let Some(take exchange) = take maybe_exchange else {
-        release_front(mut l, id, mut out)
-        return
-    }
-    if !can_reply {
         release_front(mut l, id, mut out)
         return
     }
@@ -840,8 +904,13 @@ fn browser_reply(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List
         return
     }
     let mut flight = take held
-    flight.browser = true
-    flight.reading = true
+    let prior = replace(mut flight.phase, FlightClosed(None))
+    flight.phase = match take prior {
+        FlightOpen(FlightClassified(take ex), aborting) => {
+            FlightOpen(FlightBrowserReading(take ex), aborting)
+        },
+        take other => take other,
+    }
     let order = front_socket_timed_order(INGRESS_BROWSER, flight.conn, flight.serial, expires, body)
     map.insert(mut l.front.flights, id, take flight)
     list.push(mut out, OrderIngress(take order))
@@ -867,13 +936,12 @@ fn drive_front_end(mut l: State, pub_key: FrontPublication, operation: u64, mut 
             slot.ending = true
             let flight_open = match flight_for_exchange(l, exchange) {
                 Some(id) => match map.get(l.front.flights, id) {
-                    Some(flight) => {
-                        if flight.open {
+                    Some(flight) => match view flight.phase {
+                        FlightOpen(..) => {
                             list.push(mut to_abort, id)
                             true
-                        } else {
-                            false
-                        }
+                        },
+                        FlightClosed(_) => false,
                     },
                     None => false,
                 },
@@ -921,7 +989,9 @@ fn drive_front_end(mut l: State, pub_key: FrontPublication, operation: u64, mut 
         if let Some(id) = map.remove(mut l.front.exchange_flights, exchange) {
             if let Some(take held_flight) = map.remove(mut l.front.flights, id) {
                 let mut flight = take held_flight
-                flight.exchange = None
+                if let FlightClosed(_) = view flight.phase {
+                    flight.phase = FlightClosed(None)
+                }
                 map.insert(mut l.front.flights, id, take flight)
             }
         }
@@ -1017,19 +1087,7 @@ fn front_opening(mut l: State, conn: u64, serial: u64, rest: Bytes, mut out: Lis
     map.insert(
         mut l.front.flights,
         id,
-        FrontFlight(
-            conn,
-            serial,
-            birth: clone(birth),
-            exchange: None,
-            open: true,
-            aborting: false,
-            classified: false,
-            upgraded: false,
-            hello: false,
-            reading: false,
-            browser: false,
-        ),
+        FrontFlight(conn, serial, birth: clone(birth), phase: FlightOpen(FlightOpening, false)),
     )
     front_tell(mut out, FrontOpening(id, take birth, take head))
 }
@@ -1045,9 +1103,11 @@ fn front_stopped(mut l: State, conn: u64, serial: u64, rest: Bytes, mut out: Lis
         return
     }
     let mut flight = take held
-    flight.open = false
-    flight.reading = false
-    let maybe_exchange = clone(flight.exchange)
+    let maybe_exchange = match replace(mut flight.phase, FlightClosed(None)) {
+        FlightOpen(state, _) => open_flight_exchange(state),
+        FlightClosed(ex) => ex,
+    }
+    flight.phase = FlightClosed(clone(maybe_exchange))
     map.insert(mut l.front.flights, id, take flight)
     front_tell(mut out, FrontReleased(id))
     let Some(exchange) = maybe_exchange else {
@@ -1077,23 +1137,22 @@ fn front_hello(mut l: State, conn: u64, serial: u64, frame: Bytes, mut out: List
         return
     }
     let mut flight = take held
-    if !flight.open {
-        map.insert(mut l.front.flights, id, take flight)
-        return
+    match replace(mut flight.phase, FlightClosed(None)) {
+        FlightOpen(FlightReading(take ex), aborting) => {
+            flight.phase = FlightOpen(FlightHello(take ex), aborting)
+            map.insert(mut l.front.flights, id, take flight)
+            front_tell(mut out, FrontInput(id, clone(frame)))
+        },
+        FlightOpen(FlightUpgraded(take ex), aborting) => {
+            flight.phase = FlightOpen(FlightHello(take ex), aborting)
+            map.insert(mut l.front.flights, id, take flight)
+            front_tell(mut out, FrontHello(id, clone(frame)))
+        },
+        take other => {
+            flight.phase = take other
+            map.insert(mut l.front.flights, id, take flight)
+        },
     }
-    if !flight.browser && flight.reading {
-        flight.reading = false
-        map.insert(mut l.front.flights, id, take flight)
-        front_tell(mut out, FrontInput(id, clone(frame)))
-        return
-    }
-    if flight.upgraded && !flight.hello {
-        flight.hello = true
-        map.insert(mut l.front.flights, id, take flight)
-        front_tell(mut out, FrontHello(id, clone(frame)))
-        return
-    }
-    map.insert(mut l.front.flights, id, take flight)
 }
 
 fn front_noticed(mut l: State, kind: u8, ticket: u64, rest: Bytes, mut out: List[Action]) -> bool {

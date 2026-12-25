@@ -490,7 +490,7 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
             list.push(mut check_browser, (id, clone(read.access)))
             continue
         }
-        let expires = match view flight.open.proof {
+        let expires = match front_proof(flight.open) {
             Some(proof) => proof.expires_ms,
             None => flight.open.challenge.deadline_ms,
         }
@@ -508,7 +508,7 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
             continue
         }
         if let Some(flight) = map.get(h.front_relays, id) {
-            let expires = match view flight.open.proof {
+            let expires = match front_proof(flight.open) {
                 Some(proof) => proof.expires_ms,
                 None => flight.open.challenge.deadline_ms,
             }
@@ -629,7 +629,7 @@ fn front_selection(
         if item.kind != Query && (item.kind != Transact || decision.rights == Subscribe) {
             continue
         }
-        if let Some(prior) = view open.proof {
+        if let Some(prior) = front_proof(open) {
             if !list.contains(prior.permitted, item) {
                 continue
             }
@@ -670,19 +670,73 @@ fn front_slots(proof: runner.WireDecision, wants: List[runner.Want]) -> List[Opt
     take slots
 }
 
-fn front_placed_checked(mut open: FrontOpen, answer: runner.Entry) -> Result[(), Refused] {
-    let at = open.placed
-    if !open.attached || at >= list.len(open.slots) {
-        return Error(Denied("unexpected managed placement"))
+fn front_slot_count(open: FrontOpen) -> u64 {
+    match view open.phase {
+        FrontAttached(_, Some(ManagedSlots(placement: PlacingSlots(slots, _), ..)))
+            | FrontAttached(_, Some(ManagedSlots(placement: PlacedSlots(slots), ..))) => {
+            list.len(slots)
+        },
+        _ => 0u64,
     }
+}
+
+fn front_managed_export(open: FrontOpen, slot: u32) -> Option[runner.FrontExport] {
+    let FrontAttached(
+        _,
+        Some(ManagedSlots(opening: opening, placement: PlacedSlots(slots))),
+    ) = view open.phase else {
+        return None
+    }
+    let index: u64 = int.widen(slot)
+    if index >= list.len(slots) {
+        return None
+    }
+    let at = slots[index]?
+    Some(clone(opening[at]))
+}
+
+fn front_placed_checked(mut open: FrontOpen, answer: runner.Entry) -> Result[(), Refused] {
+    let (
+        take proof,
+        take opening,
+        take held_slots,
+        at,
+    ) = match replace(mut open.phase, FrontReserved(None)) {
+        FrontAttached(
+            take proof,
+            Some(ManagedSlots(opening: take opening, placement: PlacingSlots(take slots, at))),
+        ) => (take proof, take opening, take slots, at),
+        take other => {
+            open.phase = take other
+            return Error(Denied("unexpected managed placement"))
+        },
+    }
+    let mut slots = take held_slots
     match answer {
         Ready(slot) if int.widen(slot) == at => {},
         Gone => {
-            open.slots[at] = None
+            slots[at] = None
         },
-        _ => return Error(Denied("mismatched managed placement")),
+        _ => {
+            open
+                .phase = FrontAttached(
+                take proof,
+                Some(ManagedSlots(opening: take opening, placement: PlacingSlots(take slots, at))),
+            )
+            return Error(Denied("mismatched managed placement"))
+        },
     }
-    open.placed += 1u64
+    let next = at + 1u64
+    let placement = if next == list.len(slots) {
+        PlacedSlots(take slots)
+    } else {
+        PlacingSlots(take slots, next)
+    }
+    open
+        .phase = FrontAttached(
+        take proof,
+        Some(ManagedSlots(opening: take opening, placement: take placement)),
+    )
     Ok(())
 }
 
@@ -704,14 +758,9 @@ fn front_has_slot(
     slot: u32,
     kind: runner.Kind,
 ) -> bool {
-    let index: u64 = int.widen(slot)
-    if open.placed != list.len(open.slots) || index >= open.placed {
+    let Some(item) = front_managed_export(open, slot) else {
         return false
     }
-    let Some(at) = open.slots[index] else {
-        return false
-    }
-    let item = view open.opening[at]
     item.kind == kind && list.contains(proof.permitted, item)
 }
 
@@ -748,10 +797,10 @@ fn front_selected_input(open: FrontOpen, proof: runner.WireDecision, frame: runn
 }
 
 fn front_call_item_allowed(open: FrontOpen, item: runner.CallStart) -> bool {
-    let Some(proof) = view open.proof else {
+    let FrontAttached(proof, _) = view open.phase else {
         return false
     }
-    if !open.attached || proof.rights == Subscribe {
+    if proof.rights == Subscribe {
         return false
     }
     if open.admission == ChildManaged {
@@ -791,11 +840,14 @@ fn front_view_checked(open: FrontOpen, frame: runner.Frame) -> Result[FrontView,
     let Subscribe(subscription, slot, ..) = view frame else {
         return Error(Unknown)
     }
-    let Some(proof) = view open.proof else {
-        return Error(Unknown)
+    let proof = match view open.phase {
+        FrontReserved(_) => return Error(Unknown),
+        FrontDecided(..) | FrontUpgraded(_) => {
+            return Error(Denied("operation outside Wire permission"))
+        },
+        FrontAttached(proof, _) => proof,
     }
-    if !open.attached
-        || !runner.wire_input_allowed(proof.rights, frame)
+    if !runner.wire_input_allowed(proof.rights, frame)
         || !front_selected_input(open, proof, frame) {
         return Error(Denied("operation outside Wire permission"))
     }
@@ -817,7 +869,7 @@ fn front_view_output_checked(
     held: FrontView,
     group: runner.Group,
 ) -> Result[(), Refused] {
-    let Some(proof) = view open.proof else {
+    let Some(proof) = front_proof(open) else {
         return Error(Unknown)
     }
     if held.owner != open.owner
