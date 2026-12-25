@@ -103,3 +103,394 @@ pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     without_unreached(w, mut known)
 }
+
+// A way on from a split condition: a later test by its number, or a way of its branch.
+const FORK_YES: u64 = 18446744073709551615
+
+const FORK_NO: u64 = 18446744073709551614
+
+const FORK_DEPTH: u64 = 32
+
+type ForkTest: plain {
+    inst: u64,
+    yes: u64,
+    no: u64
+}
+
+// The instructions that define names, and how often each name is used.
+type ForkNames {
+    def: List[u64],
+    uses: List[u64]
+}
+
+// How many comparisons of block `t` the condition `v` joins, or zero when it is anything but
+// a tree of them that only its branch reads.
+fn fork_leaves(b: ir.Body, u: ForkNames, t: u64, v: ir.ValueId, depth: u64) -> u64 {
+    let k = u.def[ir.value_name(v)]
+    let r = b.blocks[t].insts
+    if k < int.widen(r.start) || k >= ir.end(r) || u.uses[ir.value_name(v)] != 1 {
+        return 0
+    }
+    match b.insts[k] {
+        ir.Compare(..) => 1,
+        ir.Binary(op: ir.BitAnd | ir.BitOr, left: l, right: x, fail: None, ..) if depth != 0 => {
+            let first = fork_leaves(b, u, t, l, depth - 1)
+            if first == 0 {
+                return 0
+            }
+            let rest = fork_leaves(b, u, t, x, depth - 1)
+            if rest == 0 {
+                return 0
+            }
+            first + rest
+        }
+        _ => 0,
+    }
+}
+
+// The tests of the tree at `v` in the order they run, and the instructions that joined them.
+fn fork_tests(
+    b: ir.Body,
+    u: ForkNames,
+    t: u64,
+    v: ir.ValueId,
+    yes: u64,
+    no: u64,
+    mut tests: List[ForkTest],
+    mut joins: List[u64],
+) {
+    let k = u.def[ir.value_name(v)]
+    let ir.Binary(op: op, left: l, right: x, ..) = b.insts[k] else {
+        ir.push(mut tests, ForkTest(inst: k, yes: yes, no: no))
+        return
+    }
+    ir.push(mut joins, k)
+    let next = list.len(tests) + fork_leaves(b, u, t, l, FORK_DEPTH)
+    if op == ir.BitAnd {
+        fork_tests(b, u, t, l, next, no, mut tests, mut joins)
+    } else {
+        fork_tests(b, u, t, l, yes, next, mut tests, mut joins)
+    }
+    fork_tests(b, u, t, x, yes, no, mut tests, mut joins)
+}
+
+// The blocks of the innermost loop around block `t`.
+fn fork_loop(f: PrFlow, heads: List[bool], idom: List[u64], t: u64) -> Option[List[bool]] {
+    let mut h = t
+    while true {
+        if heads[h] {
+            let mut inside: List[bool] = ir.empty_list()
+            ir.fill(mut inside, list.len(heads), false)
+            let mut stack: List[u64] = ir.empty_list()
+            for p in f.preds[h] {
+                if pr_dominates(idom, h, p) {
+                    ir.push(mut stack, p)
+                }
+            }
+            let turns = !list.is_empty(stack)
+            inside[h] = true
+            while let Some(p) = ir.pop(mut stack) {
+                if !inside[p] {
+                    inside[p] = true
+                    for q in f.preds[p] {
+                        ir.push(mut stack, q)
+                    }
+                }
+            }
+            if turns && inside[t] {
+                return Some(inside)
+            }
+        }
+        if idom[h] == h || idom[h] == PR_NONE {
+            return None
+        }
+        h = idom[h]
+    }
+    None
+}
+
+// Whether block `s` starts a loop that block `t` is outside of, or only leads to one.
+fn fork_enters(b: ir.Body, heads: List[bool], idom: List[u64], t: u64, s: u64) -> bool {
+    let mut h = s
+    if !heads[h] {
+        let ir.Jump(e) = b.blocks[h].term else {
+            return false
+        }
+        h = int.widen(b.edges[int.widen(e.id)].target.id)
+    }
+    heads[h] && !pr_dominates(idom, h, t)
+}
+
+// Whether a branch goes one way nearly every time: past a failure, into a loop, or around one.
+// Any other may follow the data, where one jump on the joined condition misses less.
+fn fork_settles(
+    b: ir.Body,
+    f: PrFlow,
+    heads: List[bool],
+    idom: List[u64],
+    t: u64,
+    y: u64,
+    n: u64,
+) -> bool {
+    if y == n {
+        return false
+    }
+    if is_raise_block(b, y) || is_raise_block(b, n) {
+        return true
+    }
+    if fork_enters(b, heads, idom, t, y) || fork_enters(b, heads, idom, t, n) {
+        return true
+    }
+    match fork_loop(f, heads, idom, t) {
+        Some(inside) => inside[y] != inside[n],
+        None => false,
+    }
+}
+
+// The test each instruction of block `t` runs before, `FORK_NO` for one that joined tests. A
+// pure word that only a later test reads waits for that test.
+fn fork_places(
+    b: ir.Body,
+    u: ForkNames,
+    t: u64,
+    tests: List[ForkTest],
+    joins: List[u64],
+) -> List[u64] {
+    let r = b.blocks[t].insts
+    let start: u64 = int.widen(r.start)
+    let mut place: List[u64] = ir.empty_list()
+    ir.fill(mut place, int.widen(r.len), 0)
+    for k in joins {
+        place[k - start] = FORK_NO
+    }
+    let mut waits: List[(u64, u64)] = ir.empty_list()
+    let mut used: List[u64] = ir.empty_list()
+    let mut made: List[u64] = ir.empty_list()
+    let mut k = ir.end(r)
+    while k > start {
+        k -= 1
+        if place[k - start] == FORK_NO {
+            continue
+        }
+        ir.clear(mut used)
+        ir.clear(mut made)
+        ir.operands(b, b.insts[k], mut used, mut made)
+        let mut at = 0u64
+        for i in 0u64 .. list.len(tests) {
+            if tests[i].inst == k {
+                at = i
+            }
+        }
+        if at == 0
+            && list.len(made) == 1
+            && u.uses[made[0]] == 1
+            && guard_pure_head_inst(b.insts[k]) {
+            for (name, i) in waits {
+                if name == made[0] {
+                    at = i
+                }
+            }
+        }
+        place[k - start] = at
+        if at != 0 {
+            for name in used {
+                ir.push(mut waits, (name, at))
+            }
+        }
+    }
+    place
+}
+
+// The edges to one way of a split branch. Each test has its own, and all of them share the
+// moves of the way's arguments.
+type ForkWay {
+    edge: ir.EdgeId,
+    taken: bool
+}
+
+fn fork_way(mut w: ir.Body, edge: ir.EdgeId, tests: List[ForkTest], way: u64) -> ForkWay {
+    let mut count = 0u64
+    for x in tests {
+        if x.yes == way {
+            count += 1
+        }
+        if x.no == way {
+            count += 1
+        }
+    }
+    if count < 2 || fork_args(w, edge) == 0 {
+        return ForkWay(edge: edge, taken: false)
+    }
+    let at = list.len(w.blocks)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: ir.Range(start: 0, len: 0), insts: pk_range(0, 0), term: ir.Jump(edge)),
+    )
+    ir.push(mut w.raises, 0)
+    ForkWay(edge: fresh_edge(mut w, at, ir.empty_list()), taken: false)
+}
+
+fn fork_args(b: ir.Body, e: ir.EdgeId) -> u32 {
+    b.edges[int.widen(e.id)].args.len
+}
+
+fn fork_edge(mut w: ir.Body, mut way: ForkWay) -> ir.EdgeId {
+    if !way.taken {
+        way.taken = true
+        return way.edge
+    }
+    let to: u64 = int.widen(w.edges[int.widen(way.edge.id)].target.id)
+    fresh_edge(mut w, to, ir.empty_list())
+}
+
+/// `b` with a jump on each comparison of a joined condition whose branch rarely changes its
+/// way, so none becomes a word and one that settles the branch skips the rest.
+pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let mut joined: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Branch(condition: v, ..) = b.blocks[t].term else {
+            continue
+        }
+        let r = b.blocks[t].insts
+        let mut k = ir.end(r)
+        while k > int.widen(r.start) + 2 {
+            k -= 1
+            if let ir.Binary(
+                op: ir.BitAnd | ir.BitOr,
+                result: x,
+                fail: None,
+                ..,
+            ) = b.insts[k] && x == v {
+                ir.push(mut joined, t)
+                break
+            }
+        }
+    }
+    if list.is_empty(joined) || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let mut u = ForkNames(def: ir.empty_list(), uses: word_uses(b, mut defs))
+    if !pr_single(b, take defs) {
+        return None
+    }
+    ir.fill(mut u.def, ir.names(b), PR_NONE)
+    for t in joined {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Binary(result: r, ..) | ir.Compare(result: r, ..) = b.insts[k] {
+                u.def[ir.value_name(r)] = k
+            }
+        }
+    }
+    let heads = loop_headers(f)
+    let idom = pr_idoms(f, list.len(b.blocks))
+    let mut found: List[bool] = ir.empty_list()
+    ir.fill(mut found, list.len(b.blocks), false)
+    let mut any = false
+    for t in joined {
+        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+            continue
+        }
+        let yes: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+        let no: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+        if f.reach[t]
+            && fork_leaves(b, u, t, v, FORK_DEPTH) != 0
+            && fork_settles(b, f, heads, idom, t, yes, no) {
+            found[t] = true
+            any = true
+        }
+    }
+    if !any {
+        return None
+    }
+    let mut w = ir.dup(b)
+    ir.clear(mut w.insts)
+    ir.clear(mut w.origins)
+    // Blocks keep their instructions in block order, so those of the added ones wait.
+    let mut added: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let r = b.blocks[t].insts
+        let from: u64 = int.widen(r.start)
+        let start = list.len(w.insts)
+        if !found[t] {
+            for k in from .. ir.end(r) {
+                ir.push(mut w.insts, b.insts[k])
+                ir.push(mut w.origins, b.origins[k])
+            }
+            w.blocks[t].insts = pk_range(start, list.len(w.insts))
+            continue
+        }
+        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+            continue
+        }
+        let mut tests: List[ForkTest] = ir.empty_list()
+        let mut joins: List[u64] = ir.empty_list()
+        fork_tests(b, u, t, v, FORK_YES, FORK_NO, mut tests, mut joins)
+        let place = fork_places(b, u, t, tests, joins)
+        let mut yes = fork_way(mut w, y, tests, FORK_YES)
+        let mut no = fork_way(mut w, n, tests, FORK_NO)
+        // Test `i` past the first gets block `base + i`.
+        let base = list.len(w.blocks) - 1
+        for i in 0u64 .. list.len(tests) {
+            let x = tests[i]
+            let mut own: List[u64] = ir.empty_list()
+            for k in from .. ir.end(r) {
+                if place[k - from] == i && k != x.inst {
+                    ir.push(mut own, k)
+                }
+            }
+            // The comparison comes last, so its jump reads the flags it sets.
+            ir.push(mut own, x.inst)
+            let ir.Compare(result: c, ..) = b.insts[x.inst] else {
+                return None
+            }
+            let mut edges: List[ir.EdgeId] = ir.empty_list()
+            for to in [x.yes, x.no] {
+                let e = if to == FORK_YES {
+                    fork_edge(mut w, mut yes)
+                } else if to == FORK_NO {
+                    fork_edge(mut w, mut no)
+                } else {
+                    fresh_edge(mut w, base + to, ir.empty_list())
+                }
+                ir.push(mut edges, e)
+            }
+            let term = ir.Branch(condition: c, yes: edges[0], no: edges[1])
+            if i == 0 {
+                for k in own {
+                    ir.push(mut w.insts, b.insts[k])
+                    ir.push(mut w.origins, b.origins[k])
+                }
+                w.blocks[t].insts = pk_range(start, list.len(w.insts))
+                w.blocks[t].term = term
+            } else {
+                for k in own {
+                    ir.push(mut added, k)
+                }
+                ir.push(
+                    mut w.blocks,
+                    ir.Block(
+                        params: ir.Range(start: 0, len: 0),
+                        insts: pk_range(0, list.len(own)),
+                        term: term,
+                    ),
+                )
+                ir.push(mut w.raises, 0)
+            }
+        }
+    }
+    let mut at = list.len(w.insts)
+    for t in list.len(b.blocks) .. list.len(w.blocks) {
+        let end = at + int.widen::[u32, u64](w.blocks[t].insts.len)
+        w.blocks[t].insts = pk_range(at, end)
+        at = end
+    }
+    for k in added {
+        ir.push(mut w.insts, b.insts[k])
+        ir.push(mut w.origins, b.origins[k])
+    }
+    Some(w)
+}

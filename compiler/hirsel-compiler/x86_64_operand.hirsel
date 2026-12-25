@@ -44,6 +44,8 @@ fn tighten_with(
     }
     read_slots(mut p, mut ins, mut scratch)
     forward_pack_scratch(mut p, mut ins, mut scratch)
+    lift_zeros(mut p)
+    widen_answers(mut p)
     scratch.ins = take ins
 }
 
@@ -1116,7 +1118,11 @@ fn forward_words(mut p: machine.Plan) {
         } else {
             held.active = 0
         }
-        falls = !departs(ops)
+        falls = if list.is_empty(ops) {
+            falls || count[i] > 0
+        } else {
+            !departs(ops)
+        }
         for j in 0u64 .. list.len(ops) {
             let op = ops[j]
             if let machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) = op && d < 16 {
@@ -1203,39 +1209,18 @@ fn compact_jumps(mut p: machine.Plan) {
             }
         }
     }
-    let mut arrive = arrivals(p)
+    // A block passed over on every way to it is gone before the ways into the rest are counted.
+    let named = arrivals(p)
+    let mut arrive = clone(named)
     let mut fallen: List[bool] = list.with_capacity(n)
-    ir.push(mut fallen, true)
-    for i in 1u64 .. n {
-        ir.push(mut fallen, !departs(p.blocks[i - 1].ops))
-    }
-    for i in 1u64 .. n {
-        let mut forks = false
-        loop {
-            forks = forks || forked(p.blocks[i].ops)
-            let Some(t) = leaves_for(p.blocks[i].ops) else {
-                break
-            }
-            if t >= n || t == i || arrive[t] != 1 || fallen[t] || !departs(p.blocks[t].ops) {
-                break
-            }
-            match p.blocks[t].kind {
-                machine.Edge(..) => {}
-                // The arm of a branch stays apart, to lie where its weight puts it.
-                machine.Body(..) if !forks => {}
-                _ => break,
-            }
-            let rest = replace(mut p.blocks[t].ops, [])
-            arrive[t] = 0
-            let len = list.len(p.blocks[i].ops)
-            ir.truncate(mut p.blocks[i].ops, len - 1)
-            ir.extend(mut p.blocks[i].ops, rest)
-        }
-    }
     let mut falls = true
     for i in 0u64 .. n {
+        ir.push(mut fallen, falls)
         let entered = falls || arrive[i] > 0
         if !entered && landing(p, i) != i {
+            if let Some(t) = leaves_for(p.blocks[i].ops) && t < n {
+                arrive[t] -= 1
+            }
             p.blocks[i].ops = []
             continue
         }
@@ -1245,6 +1230,95 @@ fn compact_jumps(mut p: machine.Plan) {
             !departs(p.blocks[i].ops)
         }
     }
+    for i in 1u64 .. n {
+        let mut forks = false
+        let mut next = i + 1
+        loop {
+            forks = forks || forked(p.blocks[i].ops)
+            // What only this block runs on into joins it, so a test there meets its comparison.
+            if next < n
+                && arrive[next] == 0
+                && !forks
+                && runs_on(p.blocks[i].ops)
+                && !splits_sum(p, i, next) {
+                let machine.Body(..) | machine.Edge(..) = p.blocks[next].kind else {
+                    break
+                }
+                absorb(mut p, i, next)
+                next += 1
+                continue
+            }
+            let Some(t) = leaves_for(p.blocks[i].ops) else {
+                break
+            }
+            if t >= n || t == i || arrive[t] != 1 || fallen[t] || !departs(p.blocks[t].ops) {
+                break
+            }
+            if named[t] != 1 && splits_sum(p, i, t) {
+                break
+            }
+            match p.blocks[t].kind {
+                machine.Edge(..) => {}
+                // The arm of a branch stays apart, to lie where its weight puts it.
+                machine.Body(..) if !forks => {}
+                _ => break,
+            }
+            arrive[t] = 0
+            let len = list.len(p.blocks[i].ops)
+            ir.truncate(mut p.blocks[i].ops, len - 1)
+            absorb(mut p, i, t)
+        }
+    }
+}
+
+// Whether block `t` starts by adding a register to a sum of two that block `i` made. An access
+// takes two registers, so apart the second addition still folds into it and joined neither does.
+fn splits_sum(p: machine.Plan, i: u64, t: u64) -> bool {
+    let next = view p.blocks[t].ops
+    let mut at = past(next, 0)
+    let mut parts = 0u64
+    if at >= list.len(next) {
+        return false
+    }
+    if let machine.Move(dst: machine.Reg(_), src: machine.Reg(from)) = next[at] {
+        parts = reg_bit(from)
+        at = past(next, at + 1)
+    }
+    if at >= list.len(next) {
+        return false
+    }
+    let machine.Arith(op: machine.Add, dst: d, src: s) = next[at] else {
+        return false
+    }
+    if parts == 0 {
+        parts = reg_bit(d)
+    }
+    parts = parts | reg_bit(s)
+    let ops = view p.blocks[i].ops
+    let mut j = list.len(ops)
+    while j > 0 && parts != 0 {
+        j -= 1
+        if let machine.Arith(op: machine.Add, dst: w, ..) = ops[j] && parts & reg_bit(w) != 0 {
+            return true
+        }
+        parts = parts & ~reg_effect(p, ops, j).1
+    }
+    false
+}
+
+// Run block `t` at the end of block `i`. An edge that takes in a body block stands for it from
+// then on, so the result is laid out by how often that body runs.
+fn absorb(mut p: machine.Plan, i: u64, t: u64) {
+    let rest = replace(mut p.blocks[t].ops, [])
+    ir.extend(mut p.blocks[i].ops, rest)
+    let machine.Edge(..) = p.blocks[i].kind else {
+        return
+    }
+    let machine.Body(block: b) = p.blocks[t].kind else {
+        return
+    }
+    p.blocks[i].kind = machine.Body(block: b)
+    p.body[b] = i
 }
 
 // Whether control never runs off the end of a block.
@@ -1256,6 +1330,19 @@ fn departs(ops: List[machine.Op]) -> bool {
         machine.Jump(..) | machine.Ret | machine.Trap => true,
         _ => false,
     }
+}
+
+// Whether a block does something and then goes on to the block after it, on no condition.
+fn runs_on(ops: List[machine.Op]) -> bool {
+    let mut at = list.len(ops)
+    while at > 0 && silent(ops[at - 1]) {
+        at -= 1
+    }
+    at > 0
+        && match ops[at - 1] {
+            machine.Branch(..) => false,
+            _ => !departs(ops),
+        }
 }
 
 // Whether the jump a block ends in is the other arm of a branch.
@@ -1522,22 +1609,140 @@ fn push_shift(mut out: List[machine.Op], op: machine.ShiftOp, d: u8, count: u8) 
 }
 
 // Set register `d`, below 16, to `bits`, which `w` then knows. A cleared register leaves a
-// comparison's flags alone only before it.
+// comparison's flags alone only before it, so it goes there past any other constants.
 fn push_word(mut out: List[machine.Op], mut w: Words, d: u8, bits: u64) {
-    let at = list.len(out)
+    let mut at = list.len(out)
+    while bits == 0
+        && at > 0
+        && (
+            match out[at - 1] {
+                machine.Imm(dst: r, ..) => r != d,
+                _ => silent(out[at - 1]),
+            }
+        ) {
+        at -= 1
+    }
     let clears = bits == 0
         && at > 0
         && match out[at - 1] {
             machine.Cmp(left: l, right: r) => l != d && r != d,
-            machine.CmpImm(left: l, ..) | machine.Test(l) => l != d,
+            machine.CmpImm(left: l, ..)
+                | machine.CmpLiteral(left: l, ..)
+                | machine.Test(l) => l != d,
             _ => false,
         }
-    ir.push(mut out, machine.Imm(dst: d, bits: bits))
     if clears {
-        list.swap(mut out, at - 1, at)
+        list.insert(mut out, at - 1, machine.Imm(dst: d, bits: 0))
+    } else {
+        ir.push(mut out, machine.Imm(dst: d, bits: bits))
     }
     w.known = w.known | reg_bit(d)
     w.bits[int.widen(d)] = bits
+}
+
+// Clear a register above the comparison whose flags the clearing would have to spare, where
+// neither the comparison nor anything after it touches the register.
+fn lift_zeros(mut p: machine.Plan) {
+    for i in 0u64 .. list.len(p.blocks) {
+        for z in 1u64 .. list.len(p.blocks[i].ops) {
+            let machine.Imm(dst: d, bits: 0) = p.blocks[i].ops[z] else {
+                continue
+            }
+            if flags_dead(p.blocks[i].ops, z) {
+                continue
+            }
+            let Some(at) = compared_before(p, p.blocks[i].ops, z, reg_bit(d)) else {
+                continue
+            }
+            let mut k = z
+            while k > at {
+                p.blocks[i].ops[k] = p.blocks[i].ops[k - 1]
+                k -= 1
+            }
+            p.blocks[i].ops[at] = machine.Imm(dst: d, bits: 0)
+        }
+    }
+}
+
+// The comparison whose flags hold at op `z`, if a write of `bit` could as well come before it.
+fn compared_before(p: machine.Plan, ops: List[machine.Op], z: u64, bit: u64) -> Option[u64] {
+    let mut k = z
+    while k > 0 {
+        k -= 1
+        // A way out of the block may take the register's old word with it.
+        if let machine.Branch(..) = ops[k] {
+            return None
+        }
+        let (used, written) = reg_effect(p, ops, k)
+        if (used | written) & bit != 0 {
+            return None
+        }
+        match ops[k] {
+            machine.Cmp(..)
+                | machine.CmpImm(..)
+                | machine.CmpLiteral(..)
+                | machine.CmpSlot(..)
+                | machine.CmpSlotImm(..)
+                | machine.Test(..)
+                | machine.TestBit(..)
+                | machine.FloatFlags(..) => return Some(k),
+            _ => if sets_flags(ops[k]) {
+                return None
+            },
+        }
+    }
+    None
+}
+
+// A comparison that reads the register its answer goes to leaves no room to clear it first.
+// Widening the answer's byte is shorter than a move that spares the flags.
+fn widen_answers(mut p: machine.Plan) {
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut j = list.len(p.blocks[i].ops)
+        while j > 0 {
+            j -= 1
+            let machine.SetBit(dst: d, ..) = p.blocks[i].ops[j] else {
+                continue
+            }
+            let Some(z) = late_zero(p, p.blocks[i].ops, j, d) else {
+                continue
+            }
+            p.blocks[i].ops[z] = machine.Term
+            list.insert(
+                mut p.blocks[i].ops,
+                j + 1,
+                machine.Extend(dst: d, src: d, width: 1, signed: false),
+            )
+        }
+    }
+}
+
+// The clearing of `d` between the comparison that reads it and the answer at op `j`.
+fn late_zero(p: machine.Plan, ops: List[machine.Op], j: u64, d: u8) -> Option[u64] {
+    let bit = reg_bit(d)
+    let mut zero: Option[u64] = None
+    let mut k = j
+    while k > 0 {
+        k -= 1
+        // A way out of the block may take the zero with it.
+        if let machine.Branch(..) = ops[k] {
+            return None
+        }
+        let (used, written) = reg_effect(p, ops, k)
+        if zero != None && sets_flags(ops[k]) {
+            return if used & bit != 0 && written & bit == 0 {
+                zero
+            } else {
+                None
+            }
+        }
+        if let machine.Imm(dst: r, bits: 0) = ops[k] && r == d && zero == None {
+            zero = Some(k)
+        } else if sets_flags(ops[k]) || (used | written) & bit != 0 {
+            return None
+        }
+    }
+    None
 }
 
 fn push_compared(mut out: List[machine.Op], left: u8, n: i32) {
