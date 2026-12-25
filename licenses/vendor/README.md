@@ -20,9 +20,9 @@ is pinned separately in the lock files.
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
 | multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/907b2a1f0ce7dc9938ba3a381f7bb99e74925815) |
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
-| parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/b184929b029bacf102e998bccd895ce0138558d9) |
+| parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/71ea2ff0265343feeb082c98fd4a319d38a96486) |
 | quic | [quic](https://github.com/hirsel-lang/quic/tree/1079e242892562dd95a70fc0dacae1229def8595) |
-| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/79424b6615b49447b0432554c75955ce76327964) |
+| dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/99eb68603854fdeff4808f31b9e2f5c1d4e53776) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/cd6ebccec8a992a8874b7c78b78b0daec5641994) |
 
 The Git notice covers the library’s checked SHA-1 implementation. The
