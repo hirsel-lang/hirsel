@@ -82,3 +82,138 @@ fn helper_shared_outlives_helper(tasks: Tasks) waits {
     }
     assert(result.unwrap(checked))
 }
+
+// OpenJDK jcstress VolatileIRIWTest (1d143cbd), extended to version histories.
+fn start_together(take ready: Client[Client[bool]]) waits {
+    let (release, gate): (Client[bool], Inbox[bool]) = result.unwrap(conn.new(1, bytes 0))
+    result.unwrap(conn.send(ready, take release))
+    assert(result.unwrap(conn.receive(gate)))
+}
+
+fn publish_versions(take ready: Client[Client[bool]], take p: Publisher[u64], base: u64) waits {
+    start_together(take ready)
+    for version in 2u64 .. 129 {
+        assert(posted.publish(p, shared.new(base + version)) == version)
+    }
+}
+
+fn check_payload(value: u64, base: u64, version: u64) {
+    assert(version >= 1 && version <= 128 && value == base + version)
+}
+
+fn observe_pair(a: Reader[u64], b: Reader[u64], base_a: u64, base_b: u64) -> List[(u64, u64)] {
+    let mut seen: List[(u64, u64)] = list.with_capacity(128)
+    let mut prev_a = 1u64
+    let mut prev_b = 1u64
+    for _ in 0u64 .. 128 {
+        let x = posted.read(a)
+        let y = posted.read(b)
+        check_payload(x.value, base_a, x.version)
+        check_payload(y.value, base_b, y.version)
+        assert(x.version >= prev_a && y.version >= prev_b)
+        prev_a = x.version
+        prev_b = y.version
+        list.push(mut seen, (prev_a, prev_b))
+    }
+    seen
+}
+
+fn observe_reverse(
+    take ready: Client[Client[bool]],
+    take y: Reader[u64],
+    take x: Reader[u64],
+) -> List[(u64, u64)] waits {
+    start_together(take ready)
+    observe_pair(y, x, 1000, 0)
+}
+
+fn check_final(r: Reader[u64], base: u64) {
+    let Some(last) = posted.read_if_newer(r, 127) else {
+        fail("lost final publication")
+    }
+    assert(last.version == 128)
+    check_payload(last.value, base, last.version)
+    if let Some(_) = posted.read_if_newer(r, 128) {
+        fail("unexpected publication after writer exit")
+    }
+}
+
+fn publish_then_read(take mine: Publisher[u64], take other: Reader[u64]) -> u64 {
+    assert(posted.publish(mine, shared.new(2u64)) == 2)
+    let seen = posted.read(other)
+    check_payload(seen.value, 0, seen.version)
+    assert(seen.version <= 2)
+    seen.version
+}
+
+@test
+fn posted_publish_then_read_cannot_both_see_old(tasks: Tasks) waits {
+    for _ in 0u64 .. 16 {
+        let (px, x) = posted.new(shared.new(1u64))
+        let (py, y) = posted.new(shared.new(1u64))
+        let a = task.spawn_unit(tasks, bytes 4096, take px, posted.reader(y), publish_then_read)
+        let b = task.spawn_unit(tasks, bytes 4096, take py, posted.reader(x), publish_then_read)
+        let seen_y = result.unwrap(task.join(take a))
+        let seen_x = result.unwrap(task.join(take b))
+        assert(seen_x == 2 || seen_y == 2)
+        assert(posted.read(x).version == 2 && posted.read(y).version == 2)
+    }
+}
+
+@test
+fn posted_registers_have_one_order(tasks: Tasks, c: Cores) waits {
+    let (px, x) = posted.new(shared.new(1u64))
+    let (py, y) = posted.new(shared.new(1001u64))
+    let (
+        ready,
+        gates,
+    ): (Client[Client[bool]], Inbox[Client[bool]]) = result.unwrap(conn.new(3, bytes 0))
+    let wx = task.spawn_unit_on(
+        tasks,
+        c,
+        bytes 16384,
+        conn.client(ready),
+        take px,
+        0u64,
+        publish_versions,
+    )
+    let wy = task.spawn_unit_on(
+        tasks,
+        c,
+        bytes 16384,
+        conn.client(ready),
+        take py,
+        1000u64,
+        publish_versions,
+    )
+    let ry = task.spawn_unit_on(
+        tasks,
+        c,
+        bytes 16384,
+        take ready,
+        posted.reader(y),
+        posted.reader(x),
+        observe_reverse,
+    )
+    let first = result.unwrap(conn.receive(gates))
+    let second = result.unwrap(conn.receive(gates))
+    let third = result.unwrap(conn.receive(gates))
+    result.unwrap(conn.send(first, true))
+    result.unwrap(conn.send(second, true))
+    result.unwrap(conn.send(third, true))
+    let xy = observe_pair(x, y, 0, 1000)
+    let yx = result.unwrap(task.join(take ry))
+    result.unwrap(task.join(take wx))
+    result.unwrap(task.join(take wy))
+    assert(list.len(xy) == 128 && list.len(yx) == 128)
+    for i in 0u64 .. 128 {
+        let (x1, y1) = xy[i]
+        for j in 0u64 .. 128 {
+            let (y2, x2) = yx[j]
+            // Seeing a newer X before an older Y and vice versa would form a cycle.
+            assert(x1 <= x2 || y2 <= y1)
+        }
+    }
+    check_final(x, 0)
+    check_final(y, 1000)
+}
