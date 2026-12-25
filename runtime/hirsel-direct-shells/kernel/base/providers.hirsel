@@ -53,7 +53,7 @@ fn provide_cell(ctx: u64, kind: u64, size: u64, price: u64, room: u64) -> Alloca
 // Word 80 locates the root's count, because arm and retire have no context.
 @private_kernel
 fn provide_clock(ctx: u64, mono: u64, wall: u64) -> Allocation noalloc {
-    let r = provide_cell(ctx, 2, 96, 448, 0)
+    let r = provide_cell(ctx, 2, 224, 448, 0)
     if r.ptr != 0 {
         rt.store64(r.ptr + 24, mono)
         rt.store64(r.ptr + 32, mono)
@@ -132,6 +132,12 @@ fn hold_cell(p: u64) noalloc {
 @private_kernel
 pub fn hirsel_core_provider_unpin(p: u64) noalloc {
     if p != 0 && issued(rt.load64(p + 64)) && rt.atomic_fetch_sub64(p + 72, 1, AcqRel) == 1 {
+        if rt.load64(p + 8) == 2 {
+            let heap = rt.load64(p + 96)
+            if heap != 0 {
+                unmap(heap, rt.load64(p + 112) << 4)
+            }
+        }
         drop_port(p)
         hirsel_core_free(p, 0)
     }
@@ -348,44 +354,229 @@ fn quotient(n: u64, divisor: u64) -> u64 noalloc {
     value
 }
 
-// A ticket is its next, its deadline and, for a served call, the caller's context. The
-// first of cancellation and the deadline settles that call (CONC-7), so a deadline that
-// passes before any cancel replaces the context with 1.
+@private_kernel
+fn clock_heap_base(handle: u64) -> u64 noalloc {
+    let heap = rt.load64(handle + 96)
+    if heap == 0 {
+        handle + 128
+    } else {
+        heap
+    }
+}
+
+@private_kernel
+fn clock_heap_cap(handle: u64) -> u64 noalloc {
+    let cap = rt.load64(handle + 112)
+    if cap == 0 {
+        6
+    } else {
+        cap
+    }
+}
+
+@private_kernel
+fn clock_heap_put(base: u64, idx: u64, at: u64, ticket: u64) noalloc {
+    let slot = base + (idx << 4)
+    rt.store64(slot, at)
+    rt.store64(slot + 8, ticket)
+    rt.store64(ticket, idx + 1)
+}
+
+@private_kernel
+fn clock_heap_sift_up(base: u64, start: u64, at: u64, ticket: u64) noalloc {
+    let mut i = start
+    let mut up = true
+    while i > 0 && up {
+        let parent = (i - 1) >> 1
+        let pslot = base + (parent << 4)
+        let p_at = rt.load64(pslot)
+        if p_at > at {
+            clock_heap_put(base, i, p_at, rt.load64(pslot + 8))
+            i = parent
+        } else {
+            up = false
+        }
+    }
+    clock_heap_put(base, i, at, ticket)
+}
+
+@private_kernel
+fn clock_heap_sift_down(base: u64, len: u64, start: u64, at: u64, ticket: u64) noalloc {
+    let mut i = start
+    let mut down = true
+    while down {
+        let left = (i << 1) + 1
+        if left < len {
+            let mut child = left
+            let mut child_at = rt.load64(base + (left << 4))
+            let right = left + 1
+            if right < len {
+                let right_at = rt.load64(base + (right << 4))
+                if right_at < child_at {
+                    child = right
+                    child_at = right_at
+                }
+            }
+            if child_at < at {
+                clock_heap_put(base, i, child_at, rt.load64(base + (child << 4) + 8))
+                i = child
+            } else {
+                down = false
+            }
+        } else {
+            down = false
+        }
+    }
+    clock_heap_put(base, i, at, ticket)
+}
+
+@private_kernel
+fn clock_heap_grow(handle: u64, want_bytes: u64) noalloc {
+    let alloc_bytes = aligned(want_bytes, guard_size())
+    let fresh = pages(alloc_bytes)
+    let fresh_cap = alloc_bytes >> 4
+    let mut discard = fresh
+    let mut discard_bytes = alloc_bytes
+    lock(handle + 16)
+    let len = rt.load64(handle + 104)
+    let cap = clock_heap_cap(handle)
+    if cap < fresh_cap && len >= cap {
+        let old = rt.load64(handle + 96)
+        let src = if old == 0 {
+            handle + 128
+        } else {
+            old
+        }
+        if len != 0 {
+            rt.copy(fresh, src, len << 4)
+        }
+        rt.store64(handle + 96, fresh)
+        rt.store64(handle + 112, fresh_cap)
+        discard = old
+        discard_bytes = cap << 4
+    }
+    unlock(handle + 16)
+    if discard != 0 {
+        unmap(discard, discard_bytes)
+    }
+}
+
+// A ticket holds its 1-based heap slot, its deadline and, for a served call,
+// the caller's context. The first of cancellation and the deadline settles that
+// call (CONC-7), so a deadline that passes before any cancel replaces the
+// context with 1.
 @private_kernel
 fn expire_calls(handle: u64, time: u64) noalloc {
-    let mut ticket = rt.load64(handle + 48)
-    while ticket != 0 && rt.load64(ticket + 8) <= time {
-        let caller = rt.load64(ticket + 16)
-        if caller > 1 && hirsel_core_cancel_visible(caller) == 0u8 {
-            rt.atomic_store64(ticket + 16, 1, Release)
+    if issued(rt.load64(handle + 64)) && rt.load64(handle + 120) != 0 {
+        let len = rt.load64(handle + 104)
+        if len != 0 {
+            let base = clock_heap_base(handle)
+            if rt.load64(base) <= time {
+                let mut i = 0
+                let mut going = true
+                while going {
+                    let ticket = rt.load64(base + (i << 4) + 8)
+                    let caller = rt.load64(ticket + 16)
+                    if caller > 1 && hirsel_core_cancel_visible(caller) == 0u8 {
+                        rt.atomic_store64(ticket + 16, 1, Release)
+                    }
+                    let left = (i << 1) + 1
+                    let right = left + 1
+                    if left < len && rt.load64(base + (left << 4)) <= time {
+                        i = left
+                    } else if right < len && rt.load64(base + (right << 4)) <= time {
+                        i = right
+                    } else {
+                        let mut climbed = false
+                        while i > 0 && !climbed {
+                            if (i & 1) == 1
+                                && i + 1 < len
+                                && rt.load64(base + ((i + 1) << 4)) <= time {
+                                i = i + 1
+                                climbed = true
+                            } else {
+                                i = (i - 1) >> 1
+                            }
+                        }
+                        going = climbed
+                    }
+                }
+            }
         }
-        ticket = rt.load64(ticket)
     }
 }
 
 @private_kernel
 fn arm(handle: u64, ticket: u64, at: u64, caller: u64) noalloc {
-    lock(handle + 16)
-    let before = clock_active(handle)
-    let mut link = handle + 48
-    while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) <= at { link = rt.load64(link) }
-    rt.store64(ticket, rt.load64(link))
-    rt.store64(ticket + 8, at)
-    rt.store64(ticket + 16, caller)
-    rt.store64(link, ticket)
-    count_clock(handle, before)
-    unlock(handle + 16)
+    if !issued(rt.load64(handle + 64)) {
+        rt.store64(ticket, 0)
+        rt.store64(ticket + 8, at)
+        rt.store64(ticket + 16, if caller > 1 { 1 } else { caller })
+    } else {
+        let mut retry = true
+        while retry {
+            let mut grow = 0
+            lock(handle + 16)
+            let len = rt.load64(handle + 104)
+            let cap = clock_heap_cap(handle)
+            if len >= cap {
+                grow = if rt.load64(handle + 96) == 0 {
+                    4096
+                } else {
+                    cap << 5
+                }
+            } else {
+                let before = clock_active(handle)
+                rt.store64(ticket + 8, at)
+                rt.store64(ticket + 16, caller)
+                if caller != 0 {
+                    rt.store64(handle + 120, rt.load64(handle + 120) + 1)
+                }
+                let base = clock_heap_base(handle)
+                rt.store64(handle + 104, len + 1)
+                clock_heap_sift_up(base, len, at, ticket)
+                rt.store64(handle + 48, rt.load64(base + 8))
+                count_clock(handle, before)
+                retry = false
+            }
+            unlock(handle + 16)
+            if grow != 0 {
+                clock_heap_grow(handle, grow)
+            }
+        }
+    }
 }
 
 @private_kernel
 fn retire(handle: u64, ticket: u64) noalloc {
-    lock(handle + 16)
-    let before = clock_active(handle)
-    let mut link = handle + 48
-    while rt.load64(link) != ticket { link = rt.load64(link) }
-    rt.store64(link, rt.load64(ticket))
-    count_clock(handle, before)
-    unlock(handle + 16)
+    if issued(rt.load64(handle + 64)) {
+        lock(handle + 16)
+        let pos = rt.load64(ticket)
+        if pos != 0 {
+            let before = clock_active(handle)
+            rt.store64(ticket, 0)
+            if rt.load64(ticket + 16) != 0 {
+                rt.store64(handle + 120, rt.load64(handle + 120) - 1)
+            }
+            let idx = pos - 1
+            let last = rt.load64(handle + 104) - 1
+            rt.store64(handle + 104, last)
+            let base = clock_heap_base(handle)
+            if idx < last {
+                let lslot = base + (last << 4)
+                let last_at = rt.load64(lslot)
+                let last_ticket = rt.load64(lslot + 8)
+                if idx > 0 && last_at < rt.load64(base + (((idx - 1) >> 1) << 4)) {
+                    clock_heap_sift_up(base, idx, last_at, last_ticket)
+                } else {
+                    clock_heap_sift_down(base, last, idx, last_at, last_ticket)
+                }
+            }
+            rt.store64(handle + 48, if last == 0 { 0 } else { rt.load64(base + 8) })
+            count_clock(handle, before)
+        }
+        unlock(handle + 16)
+    }
 }
 
 @private_kernel
