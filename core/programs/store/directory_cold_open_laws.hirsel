@@ -603,14 +603,20 @@ fn directory_checkpoint_index_authenticates_selected_path(d: Dir) -> Result[(), 
         if found != frame || list.word_le(frame_bytes, 16) != i {
             fail("checkpoint index returned a different frame")
         }
+        let mut missing_pack = frame.place
+        missing_pack.pack = 99
         let mut later = frame.place
         later.offset += 1
         let mut renamed = frame.place
         renamed.stamp += 1
-        for absent in [later, renamed] {
+        for (absent, expected_file) in [(missing_pack, "p-99"), (later, "p-1"), (renamed, "p-1")] {
             match manifest.law_find_frame(dir, id, root, absent) {
-                Error(Corrupt(_)) => (),
-                _ => fail("checkpoint index confused an absent frame with a neighbor"),
+                Error(
+                    Corrupt(Fault(file, offset, why: Dangling(stamp))),
+                ) if file == expected_file
+                    && offset == absent.offset
+                    && stamp == absent.stamp => (),
+                _ => fail("checkpoint index returned wrong fault for absent frame"),
             }
         }
     }
@@ -2497,4 +2503,116 @@ fn directory_journal_u64_max_first_live_refuses_without_overflow(
         Error(Limit(Ids)) => Ok(()),
         _ => fail("u64::MAX first_live did not refuse with Limit(Ids)"),
     }
+}
+
+@test
+fn directory_checkpoint_pin_session_faults_and_hits(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let empty_dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, r, csim_publication_options())?
+    let rows = cold_open_fixture(mut db, 64)?
+    let place = cold_open_leaf(db, rows, 63)?
+    let (id, record) = read_page_manifest_file(dir)?
+    let index = option.unwrap(record.checkpoint)
+    let tree = pages.DirectoryTree(
+        store: id,
+        index,
+        next_stamp: record.next_stamp,
+        root: record.branches[0u64].roots.collections,
+        cache: None,
+        lease: None,
+    )
+    let ptr = page_layout.page_place(place)
+    let expected_pack = manifest.paged_pack_path(ptr.pack)?
+    let cache = latest.new(arc.new(pages.empty_checkpoint_read_cache()))
+    let mut session = manifest.new_checkpoint_pin_session(Some(latest.handle(cache)))
+    // Invalid stamp faults must report the target pack name and offset.
+    let mut zero_stamp = ptr
+    zero_stamp.stamp = 0
+    match manifest.checkpoint_pin_in_session(
+        dir,
+        tree,
+        Collection,
+        TieredPage(zero_stamp),
+        mut session,
+    ) {
+        Error(
+            Corrupt(Fault(file, offset, why: Malformed)),
+        ) if file == expected_pack && offset == zero_stamp.offset => (),
+        _ => fail("session pin accepted zero stamp or reported wrong fault"),
+    }
+    let mut future_stamp = ptr
+    future_stamp.stamp = tree.next_stamp
+    match manifest.checkpoint_pin_in_session(
+        dir,
+        tree,
+        Collection,
+        TieredPage(future_stamp),
+        mut session,
+    ) {
+        Error(
+            Corrupt(Fault(file, offset, why: Malformed)),
+        ) if file == expected_pack && offset == future_stamp.offset => (),
+        _ => fail("session pin accepted stamp >= next_stamp or reported wrong fault"),
+    }
+    // Invalid BLOB length/wire fault must report the target pack name and offset.
+    let bad_blob = page_layout.BlobRef(
+        stamp: 1,
+        len: 16,
+        wire: 8,
+        checksum: 0,
+        pack: 42,
+        offset: 128,
+        body: 0,
+    )
+    match manifest.checkpoint_pin_in_session(
+        dir,
+        tree,
+        Collection,
+        TieredBlob(bad_blob),
+        mut session,
+    ) {
+        Error(
+            Corrupt(Fault(file, offset, why: Malformed)),
+        ) if file == "p-42" && offset == 128 => (),
+        _ => fail("session pin accepted mismatched blob wire length or reported wrong fault"),
+    }
+    // Cold miss, then session.local hit (using empty_dir to prove no disk open), then publish
+    // and session.shared hit (also using empty_dir).
+    let missed = manifest.checkpoint_pin_in_session(
+        dir,
+        tree,
+        Collection,
+        TieredPage(ptr),
+        mut session,
+    )?
+    let local_hit = manifest.checkpoint_pin_in_session(
+        empty_dir,
+        tree,
+        Collection,
+        TieredPage(ptr),
+        mut session,
+    )?
+    if missed.identity != local_hit.identity {
+        fail("session local hit returned a different frame")
+    }
+    manifest.finish_checkpoint_pin_session(take session)?
+    let mut second = manifest.new_checkpoint_pin_session(Some(latest.handle(cache)))
+    let shared_hit = manifest.checkpoint_pin_in_session(
+        empty_dir,
+        tree,
+        Collection,
+        TieredPage(ptr),
+        mut second,
+    )?
+    if shared_hit.identity != missed.identity {
+        fail("session shared hit returned a different frame")
+    }
+    manifest.finish_checkpoint_pin_session(take second)?
+    close(take db)
 }
