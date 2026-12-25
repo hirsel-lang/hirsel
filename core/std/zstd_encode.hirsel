@@ -791,19 +791,12 @@ fn put_blocks(mut out: Bytes, tmp: Bytes, parts: PackedBlocks, last: bool) noall
 }
 
 fn build_compressed_block_src(
+    cfg: BlockCfg,
     src: Bytes,
     block_start: u64,
     end: u64,
     max_comp: u64,
     last: bool,
-    level: u8,
-    min_rel: u64,
-    hlog: u64,
-    clog: u64,
-    depth: u64,
-    tlen: u64,
-    lazy: u64,
-    window_size: u64,
     mut heads: Bytes,
     mut chains: Bytes,
     mut block_lits: Bytes,
@@ -820,15 +813,14 @@ fn build_compressed_block_src(
         src,
         block_start,
         end,
-        level,
-        min_rel,
-        hlog,
-        clog,
-        depth,
-        tlen,
-        lazy,
-        // A packed sequence reserves 28 bits for distance + 3.
-        zstd.smaller(window_size, 0x0ffffffc),
+        cfg.level,
+        cfg.rel_base,
+        cfg.hlog,
+        cfg.clog,
+        cfg.depth,
+        cfg.tlen,
+        cfg.lazy,
+        zstd.smaller(cfg.window_size, 0x0ffffffc),
         init_reps,
         mut heads,
         mut chains,
@@ -843,7 +835,7 @@ fn build_compressed_block_src(
     // A compressed pair must fit even with raw literals and fresh tables.
     // Each sequence needs at most 26 state bits, 27 offset bits, and no
     // more LL/ML extra bits than its input length. Allow 1 KiB for headers.
-    let cut = if level >= 17
+    let cut = if cfg.level >= 17
         && seq_count >= 2048
         && lits_len + 7 * seq_count + (n + 7) / 8 + 1024 < n {
         partition_codes(seqs, seq_count, mut block_lits, lits_len, mut counts, mut prefix)
@@ -1037,12 +1029,183 @@ fn advance_history(mut e: State) noalloc {
     }
 }
 
+type PreparedBlock =
+    EmptyBlock
+    | RleBlock(u8)
+    | CompressedBlock(PackedBlocks)
+    | RawBlock
+    | OverClean
+    | OverDirty
+
+type BlockCfg {
+    checksum: bool,
+    level: u8,
+    rel_base: u64,
+    hlog: u64,
+    clog: u64,
+    depth: u64,
+    tlen: u64,
+    lazy: u64,
+    window_size: u64
+}
+
+fn state_cfg(e: View[State]) -> BlockCfg noalloc {
+    BlockCfg(
+        checksum: e.checksum,
+        level: e.level,
+        rel_base: e.rel_base,
+        hlog: e.hlog,
+        clog: e.clog,
+        depth: e.depth,
+        tlen: e.tlen,
+        lazy: e.lazy,
+        window_size: e.window_size,
+    )
+}
+
+fn empty_enc_tables() -> EncTables noalloc {
+    EncTables(
+        repeats: [1, 4, 8],
+        prev_huff: empty_huff_enc(),
+        cand_huff: empty_huff_enc(),
+        prev_ll: empty_fse_ctable(),
+        prev_of: empty_fse_ctable(),
+        prev_ml: empty_fse_ctable(),
+        cand_ll: empty_fse_ctable(),
+        cand_of: empty_fse_ctable(),
+        cand_ml: empty_fse_ctable(),
+        counts: [0; 256],
+        sorted: [0; 256],
+        work: [0; 256],
+        fse_norm: [0; 64],
+        fse_syms: [0; 512],
+        hdr_ll: [0; 128],
+        hdr_of: [0; 128],
+        hdr_ml: [0; 128],
+        huff_hdr: [0; 136],
+    )
+}
+
+fn zero_bytes(n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    let _ = list.fill_within(mut b, n, 0)
+    take b
+}
+
+fn prepare_block(
+    cfg: BlockCfg,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    used: u64,
+    limit: u64,
+    last: bool,
+    mut hash: zstd.Xxh64,
+    mut heads: Bytes,
+    mut chains: Bytes,
+    mut block_lits: Bytes,
+    mut block_tmp: Bytes,
+    mut seqs: Bytes,
+    mut tbl: EncTables,
+) -> (PreparedBlock, u64) noalloc {
+    let tail: u64 = if last && cfg.checksum {
+        7
+    } else {
+        3
+    }
+    if used + tail > limit {
+        return (OverClean(), 0)
+    }
+    let budget = limit - used - tail
+    let len = end - start
+    if cfg.checksum && len > 0 {
+        zstd.xxh_add(mut hash, list.slice(src, start, end))
+    }
+    if len == 0 {
+        return (EmptyBlock(), 3)
+    }
+    if len > 1 && zstd.same_byte(src, start, len) {
+        return if budget == 0 {
+            (OverClean(), 0)
+        } else {
+            (RleBlock(src[start]), 4)
+        }
+    }
+    let max_comp = if budget < len {
+        budget + 1
+    } else {
+        len
+    }
+    if len >= 16 {
+        if let Some(
+            parts,
+        ) = build_compressed_block_src(
+            cfg,
+            src,
+            start,
+            end,
+            max_comp,
+            last,
+            mut heads,
+            mut chains,
+            mut block_lits,
+            mut block_tmp,
+            mut seqs,
+            mut tbl,
+        ) {
+            let extra = if parts.second < parts.end {
+                parts.end - parts.second + 3
+            } else {
+                0
+            }
+            return (CompressedBlock(parts), parts.stop - parts.start + 3 + extra)
+        }
+    }
+    if len > budget {
+        (OverDirty(), 0)
+    } else {
+        (RawBlock(), len + 3)
+    }
+}
+
+fn emit_block_direct(
+    mut out: Bytes,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    block_tmp: Bytes,
+    block: PreparedBlock,
+    last: bool,
+) -> u8 noalloc {
+    let len = end - start
+    match block {
+        OverClean() => 1,
+        OverDirty() => 2,
+        EmptyBlock() => {
+            zstd.block_header(mut out, 0, 0, last)
+            0
+        },
+        RleBlock(byte) => {
+            zstd.block_header(mut out, len, 1, last)
+            zstd.put_byte(mut out, byte)
+            0
+        },
+        CompressedBlock(parts) => {
+            put_blocks(mut out, block_tmp, parts, last)
+            0
+        },
+        RawBlock() => {
+            zstd.block_header(mut out, len, 0, last)
+            zstd.put_all(mut out, list.slice(src, start, end))
+            0
+        },
+    }
+}
+
 fn flush_block(mut e: State, last: bool) noalloc {
     let end = e.block_end
     let start = e.block_start
-    let len = end - start
     if last {
-        // A frame header that states a size must not end on a different one.
         if let Some(n) = e.known_size {
             assert(e.buf_base + end == n)
         }
@@ -1058,75 +1221,30 @@ fn flush_block(mut e: State, last: bool) noalloc {
         }
         write_frame_header(mut e, size)
     }
-    // The block, its 3-byte header and any checksum trailer must fit in what the
-    // frame's limit leaves.
+    let cfg = state_cfg(view e)
     let used = e.emitted + list.len(e.pending) - e.scanned
-    let tail: u64 = if last && e.checksum {
-        7
-    } else {
-        3
-    }
-    if used + tail > e.limit {
+    let (
+        block,
+        _,
+    ) = prepare_block(
+        cfg,
+        e.buf,
+        start,
+        end,
+        used,
+        e.limit,
+        last,
+        mut e.hash,
+        mut e.heads,
+        mut e.chains,
+        mut e.block_lits,
+        mut e.block_tmp,
+        mut e.seqs,
+        mut e.tables[0],
+    )
+    if emit_block_direct(mut e.pending, e.buf, start, end, e.block_tmp, block, last) != 0 {
         e.over = true
         return
-    }
-    let budget = e.limit - used - tail
-    if e.checksum && len > 0 {
-        zstd.xxh_add(mut e.hash, list.slice(e.buf, start, end))
-    }
-    if len == 0 {
-        zstd.block_header(mut e.pending, 0, 0, last)
-    } else if len > 1 && zstd.same_byte(e.buf, start, len) {
-        if budget == 0 {
-            e.over = true
-            return
-        }
-        zstd.block_header(mut e.pending, len, 1, last)
-        zstd.put_byte(mut e.pending, e.buf[start])
-    } else {
-        let max_comp = if budget < len {
-            budget + 1
-        } else {
-            len
-        }
-        let packed = if len >= 16 {
-            build_compressed_block_src(
-                e.buf,
-                start,
-                end,
-                max_comp,
-                last,
-                e.level,
-                e.rel_base,
-                e.hlog,
-                e.clog,
-                e.depth,
-                e.tlen,
-                e.lazy,
-                e.window_size,
-                mut e.heads,
-                mut e.chains,
-                mut e.block_lits,
-                mut e.block_tmp,
-                mut e.seqs,
-                mut e.tables[0],
-            )
-        } else {
-            None()
-        }
-        match packed {
-            Some(parts) => {
-                put_blocks(mut e.pending, e.block_tmp, parts, last)
-            },
-            None() => {
-                if len > budget {
-                    e.over = true
-                    return
-                }
-                zstd.block_header(mut e.pending, len, 0, last)
-                zstd.put_all(mut e.pending, list.slice(e.buf, start, end))
-            },
-        }
     }
     e.block_start = end
     if !last {
@@ -1267,44 +1385,14 @@ pkg fn state(level: zstd.Level, window_log: u64, checksum: bool, max_input: Opti
     let s = shape(level, window_log, max_input)
     let idx = level_index(level)
     let buf: Bytes = list.with_capacity(s.buf)
-    let heads_b = s.heads * 4
-    let mut heads: Bytes = list.with_capacity(heads_b)
-    let _ = list.fill_within(mut heads, heads_b, 0)
-    let chains_b = s.chains * 4
-    let mut chains: Bytes = list.with_capacity(chains_b)
-    let _ = list.fill_within(mut chains, chains_b, 0)
+    let mut heads = zero_bytes(s.heads * 4)
+    let mut chains = zero_bytes(s.chains * 4)
     let pending: Bytes = list.with_capacity(s.pending)
-    let mut block_lits: Bytes = list.with_capacity(s.lits)
-    let _ = list.fill_within(mut block_lits, s.lits, 0)
-    let mut block_tmp: Bytes = list.with_capacity(s.tmp)
-    let _ = list.fill_within(mut block_tmp, s.tmp, 0)
-    let seqs_b = s.seqs * 8
-    let mut seqs: Bytes = list.with_capacity(seqs_b)
-    let _ = list.fill_within(mut seqs, seqs_b, 0)
+    let mut block_lits = zero_bytes(s.lits)
+    let mut block_tmp = zero_bytes(s.tmp)
+    let mut seqs = zero_bytes(s.seqs * 8)
     let mut tables: List[EncTables] = list.with_capacity(1)
-    list.push(
-        mut tables,
-        EncTables(
-            repeats: [1, 4, 8],
-            prev_huff: empty_huff_enc(),
-            cand_huff: empty_huff_enc(),
-            prev_ll: empty_fse_ctable(),
-            prev_of: empty_fse_ctable(),
-            prev_ml: empty_fse_ctable(),
-            cand_ll: empty_fse_ctable(),
-            cand_of: empty_fse_ctable(),
-            cand_ml: empty_fse_ctable(),
-            counts: [0; 256],
-            sorted: [0; 256],
-            work: [0; 256],
-            fse_norm: [0; 64],
-            fse_syms: [0; 512],
-            hdr_ll: [0; 128],
-            hdr_of: [0; 128],
-            hdr_ml: [0; 128],
-            huff_hdr: [0; 136],
-        ),
-    )
+    list.push(mut tables, empty_enc_tables())
     let window_size = 1u64 << s.wlog
     let mut e = State(
         level: zstd.level_value(level),
@@ -1519,79 +1607,40 @@ pkg fn encode_bounded(
         e.final_written = true
         return Fit()
     }
+    let cfg = state_cfg(view e)
     let mut start: u64 = 0
     while start < n {
         let len = zstd.smaller(e.block_limit, n - start)
         let end = start + len
         let last = end == n
-        let used = list.len(out) - entry
-        let tail: u64 = if last && e.checksum {
-            7
-        } else {
-            3
-        }
-        if used + tail > frame_limit {
-            e.rel_base += start
+        let (
+            block,
+            _,
+        ) = prepare_block(
+            cfg,
+            input,
+            start,
+            end,
+            list.len(out) - entry,
+            frame_limit,
+            last,
+            mut e.hash,
+            mut e.heads,
+            mut e.chains,
+            mut e.block_lits,
+            mut e.block_tmp,
+            mut e.seqs,
+            mut e.tables[0],
+        )
+        let status = emit_block_direct(mut out, input, start, end, e.block_tmp, block, last)
+        if status != 0 {
+            e.rel_base += if status == 1 {
+                start
+            } else {
+                end
+            }
             list.truncate(mut out, entry)
             return Over()
-        }
-        let budget = frame_limit - used - tail
-        if e.checksum {
-            zstd.xxh_add(mut e.hash, list.slice(input, start, end))
-        }
-        if len > 1 && zstd.same_byte(input, start, len) {
-            if budget == 0 {
-                e.rel_base += start
-                list.truncate(mut out, entry)
-                return Over()
-            }
-            zstd.block_header(mut out, len, 1, last)
-            zstd.put_byte(mut out, input[start])
-        } else {
-            let max_comp = if budget < len {
-                budget + 1
-            } else {
-                len
-            }
-            let packed = if len >= 16 {
-                build_compressed_block_src(
-                    input,
-                    start,
-                    end,
-                    max_comp,
-                    last,
-                    e.level,
-                    e.rel_base,
-                    e.hlog,
-                    e.clog,
-                    e.depth,
-                    e.tlen,
-                    e.lazy,
-                    e.window_size,
-                    mut e.heads,
-                    mut e.chains,
-                    mut e.block_lits,
-                    mut e.block_tmp,
-                    mut e.seqs,
-                    mut e.tables[0],
-                )
-            } else {
-                None()
-            }
-            match packed {
-                Some(parts) => {
-                    put_blocks(mut out, e.block_tmp, parts, last)
-                },
-                None() => {
-                    if len > budget {
-                        e.rel_base += end
-                        list.truncate(mut out, entry)
-                        return Over()
-                    }
-                    zstd.block_header(mut out, len, 0, last)
-                    zstd.put_all(mut out, list.slice(input, start, end))
-                },
-            }
         }
         start = end
     }
@@ -1631,51 +1680,39 @@ pkg fn encode(mut out: Bytes, data: Bytes, level: zstd.Level) {
     let window_size = 1u64 << wlog
     let block_limit = zstd.smaller(window_size, zstd.BLOCK_LIMIT)
     let blk = zstd.smaller(n, block_limit)
-    let head_bytes = (1u64 << hlog) << 2
-    let mut heads: Bytes = list.with_capacity(head_bytes)
-    let _ = list.fill_within(mut heads, head_bytes, 0)
-    let chain_bytes: u64 = if clog > 0 {
-        (1u64 << clog) << 2
-    } else {
-        0
-    }
-    let mut chains: Bytes = list.with_capacity(chain_bytes)
-    let _ = list.fill_within(mut chains, chain_bytes, 0)
-    let mut block_lits: Bytes = list.with_capacity(blk)
-    let _ = list.fill_within(mut block_lits, blk, 0)
-    let mut block_tmp: Bytes = list.with_capacity(blk + 128)
-    let _ = list.fill_within(mut block_tmp, blk + 128, 0)
-    let level_val = zstd.level_value(level)
-    let seq_bytes = if level_val <= 3 {
-        (blk / 4 + 1) << 3
-    } else {
-        (blk / 3 + 1) << 3
-    }
-    let mut seqs: Bytes = list.with_capacity(seq_bytes)
-    let _ = list.fill_within(mut seqs, seq_bytes, 0)
-    let mut tbl = EncTables(
-        repeats: [1, 4, 8],
-        prev_huff: empty_huff_enc(),
-        cand_huff: empty_huff_enc(),
-        prev_ll: empty_fse_ctable(),
-        prev_of: empty_fse_ctable(),
-        prev_ml: empty_fse_ctable(),
-        cand_ll: empty_fse_ctable(),
-        cand_of: empty_fse_ctable(),
-        cand_ml: empty_fse_ctable(),
-        counts: [0; 256],
-        sorted: [0; 256],
-        work: [0; 256],
-        fse_norm: [0; 64],
-        fse_syms: [0; 512],
-        hdr_ll: [0; 128],
-        hdr_of: [0; 128],
-        hdr_ml: [0; 128],
-        huff_hdr: [0; 136],
+    let mut heads = zero_bytes((1u64 << hlog) << 2)
+    let mut chains = zero_bytes(
+        if clog > 0 {
+            (1u64 << clog) << 2
+        } else {
+            0
+        },
     )
-    let depth = ENC_DEPTH[idx]
-    let tlen = ENC_TLEN[idx]
-    let lazy = ENC_LAZY[idx]
+    let mut block_lits = zero_bytes(blk)
+    let mut block_tmp = zero_bytes(blk + 128)
+    let level_val = zstd.level_value(level)
+    let mut seqs = zero_bytes(
+        (
+            if level_val <= 3 {
+                blk / 4 + 1
+            } else {
+                blk / 3 + 1
+            }
+        )
+            << 3,
+    )
+    let mut tbl = empty_enc_tables()
+    let cfg = BlockCfg(
+        checksum: true,
+        level: level_val,
+        rel_base: 0,
+        hlog: hlog,
+        clog: clog,
+        depth: ENC_DEPTH[idx],
+        tlen: ENC_TLEN[idx],
+        lazy: ENC_LAZY[idx],
+        window_size: window_size,
+    )
     let mut hash = zstd.xxh_start()
     if list.capacity(out) - list.len(out) < 18 {
         list.reserve(mut out, 18)
@@ -1691,60 +1728,30 @@ pkg fn encode(mut out: Bytes, data: Bytes, level: zstd.Level) {
         let len = zstd.smaller(block_limit, n - start)
         let end = start + len
         let last = end == n
-        zstd.xxh_add(mut hash, list.slice(data, start, end))
-        if len > 1 && zstd.same_byte(data, start, len) {
-            if list.capacity(out) - list.len(out) < 8 {
-                list.reserve(mut out, 8)
-            }
-            zstd.block_header(mut out, len, 1, last)
-            zstd.put_byte(mut out, data[start])
-        } else {
-            let packed = if len >= 16 {
-                build_compressed_block_src(
-                    data,
-                    start,
-                    end,
-                    len,
-                    last,
-                    level_val,
-                    0,
-                    hlog,
-                    clog,
-                    depth,
-                    tlen,
-                    lazy,
-                    window_size,
-                    mut heads,
-                    mut chains,
-                    mut block_lits,
-                    mut block_tmp,
-                    mut seqs,
-                    mut tbl,
-                )
-            } else {
-                None()
-            }
-            match packed {
-                Some(parts) => {
-                    let mut need = parts.stop - parts.start + 7
-                    if parts.second < parts.end {
-                        need += parts.end - parts.second + 3
-                    }
-                    if list.capacity(out) - list.len(out) < need {
-                        list.reserve(mut out, need)
-                    }
-                    put_blocks(mut out, block_tmp, parts, last)
-                },
-                None() => {
-                    let need = len + 7
-                    if list.capacity(out) - list.len(out) < need {
-                        list.reserve(mut out, need)
-                    }
-                    zstd.block_header(mut out, len, 0, last)
-                    list.append(mut out, list.slice(data, start, end))
-                },
-            }
+        let (
+            block,
+            wire_len,
+        ) = prepare_block(
+            cfg,
+            data,
+            start,
+            end,
+            0,
+            0xffffffffffffffff,
+            last,
+            mut hash,
+            mut heads,
+            mut chains,
+            mut block_lits,
+            mut block_tmp,
+            mut seqs,
+            mut tbl,
+        )
+        let need = wire_len + 4
+        if list.capacity(out) - list.len(out) < need {
+            list.reserve(mut out, need)
         }
+        let _ = emit_block_direct(mut out, data, start, end, block_tmp, block, last)
         start = end
     }
     if list.capacity(out) - list.len(out) < 4 {

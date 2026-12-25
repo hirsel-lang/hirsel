@@ -267,7 +267,7 @@ fn emit_match_external(
     let dictionary_size = list.len(dict)
     let mut cur_size = frame_size_before_block + (dst - out_base)
     if distance > cur_size {
-        if cur_size > window || distance - cur_size > dictionary_size {
+        if cur_size >= window || distance - cur_size > dictionary_size {
             return Error(Corrupt())
         }
     } else if distance > window {
@@ -791,39 +791,44 @@ fn sequence_bits_one(
     Ok(((lens >> 6) & 0x1ffff, ((lens >> 23) & 0x1ffff) + 3, offset))
 }
 
-// Parse and decode a compressed block's literals for one-shot decode, growing
-// `scratch_lits` only to the block's actual literal size (and zero-copy for raw).
-fn read_literals_one_shot(
+fn peek_literals_size(
     data: Bytes,
-    mut c: Cursor,
-    mut tables: Tables,
     block_limit: u64,
     output_room: u64,
     declared_left: Option[u64],
-    mut scratch_lits: Bytes,
-) -> Result[(bool, u64, u64), ZstdError] {
-    let saved_pos = c.pos
+) -> Result[(u64, u64), ZstdError] noalloc {
+    let mut c = Cursor(pos: 0)
     let first = word(data, mut c, 1)?
     let kind = first & 3
     let format = first >> 2 & 3
-    let size = if kind < 2 {
-        if format == 0 || format == 2 {
+    let mut size: u64 = 0
+    let mut need: u64 = 0
+    if kind < 2 {
+        size = if format == 0 || format == 2 {
             first >> 3
         } else if format == 1 {
             first >> 4 | word(data, mut c, 1)? << 4
         } else {
             first >> 4 | word(data, mut c, 2)? << 4
         }
+        need = if kind == 1 {
+            1
+        } else {
+            size
+        }
     } else {
         let mut header = first | word(data, mut c, 2)? << 8
         if format < 2 {
-            header >> 4 & 1023
+            size = header >> 4 & 1023
+            need = header >> 14
         } else if format == 2 {
             header = header | word(data, mut c, 1)? << 24
-            header >> 4 & 16383
+            size = header >> 4 & 16383
+            need = header >> 18
         } else {
             header = header | word(data, mut c, 2)? << 24
-            header >> 4 & 262143
+            size = header >> 4 & 262143
+            need = header >> 22
         }
     }
     if size > block_limit {
@@ -837,17 +842,253 @@ fn read_literals_one_shot(
             return Error(ContentSize())
         }
     }
-    if kind != 0 && list.capacity(scratch_lits) < size + 16 {
-        list.clear(mut scratch_lits)
-        list.reserve(mut scratch_lits, size + 16)
+    if need > list.len(data) - c.pos {
+        return Error(Truncated())
     }
-    c.pos = saved_pos
-    read_literals_inner(data, mut c, mut tables, block_limit, output_room, mut scratch_lits, false)
+    Ok((kind, size))
 }
 
-// One-shot direct-to-output multi-frame decoder: skips the history ring,
-// pending copy and payload copy by decoding straight into `out` and reading
-// prior blocks directly from `out[frame_origin ..]`.
+fn start_frame_direct(
+    data: Bytes,
+    mut c: Cursor,
+    max_window: u64,
+    output_room: u64,
+    dict: Option[View[DictionaryState]],
+    mut tables: Tables,
+) -> Result[Frame, ZstdError] noalloc {
+    let info = parse_header(data, mut c)?
+    let window = info.window
+    if window > max_window {
+        return Error(WindowTooLarge(window))
+    }
+    if let Some(content) = info.content_size {
+        if content > output_room {
+            return Error(TooLarge())
+        }
+    }
+    let id = match info.dictionary_id {
+        Some(v) => v,
+        None() => 0,
+    }
+    match dict {
+        Some(saved) => {
+            if id != 0 && saved.id != id {
+                return Error(Corrupt())
+            }
+            copy_tables(mut tables, view saved.tables)
+        },
+        None() => {
+            if id != 0 {
+                return Error(Corrupt())
+            }
+            tables.literals.present = false
+            tables.offsets.present = false
+            tables.matches.present = false
+            tables.huffman.log = 0
+            tables.repeats = [1, 4, 8]
+        },
+    }
+    Ok(Frame(
+        window: window,
+        size: 0,
+        declared: info.content_size,
+        checksum: info.checksum,
+        hash: xxh_start(),
+        last: false,
+    ))
+}
+
+type DirectBlock {
+    kind: u64,
+    size: u64,
+    start: u64,
+    lit_kind: u64,
+    lit_size: u64,
+    block_max: u64
+}
+
+fn read_block_direct(
+    data: Bytes,
+    mut c: Cursor,
+    payload_cap: u64,
+    room: u64,
+    mut frame: Frame,
+) -> Result[DirectBlock, ZstdError] noalloc {
+    let header = word(data, mut c, 3)?
+    let kind = (header >> 1) & 3
+    let size = header >> 3
+    if kind == 3 {
+        return Error(Corrupt())
+    }
+    let block_limit = smaller(frame.window, BLOCK_LIMIT)
+    if size > block_limit {
+        return Error(BlockOversize())
+    }
+    let chunk: u64 = if kind == 1 {
+        1
+    } else {
+        size
+    }
+    if chunk > payload_cap {
+        return Error(TooLarge())
+    }
+    frame.last = header & 1 != 0
+    let start = section(data, mut c, chunk)?
+    if kind == 2 {
+        let declared_left = match frame.declared {
+            Some(decl) => Some(decl - frame.size),
+            None() => None(),
+        }
+        let payload = list.slice(data, start, c.pos)
+        let (lit_kind, lit_size) = peek_literals_size(payload, block_limit, room, declared_left)?
+        let mut block_max = smaller(block_limit, room)
+        if let Some(left) = declared_left {
+            block_max = smaller(block_max, left)
+        }
+        return Ok(DirectBlock(
+            kind: kind,
+            size: size,
+            start: start,
+            lit_kind: lit_kind,
+            lit_size: lit_size,
+            block_max: block_max,
+        ))
+    }
+    check_room(frame, 0, size, room)?
+    Ok(DirectBlock(kind: kind, size: size, start: start, lit_kind: 0, lit_size: 0, block_max: size))
+}
+
+fn decode_block_direct(
+    data: Bytes,
+    end: u64,
+    b: DirectBlock,
+    room: u64,
+    frame_origin: u64,
+    dict: Option[View[DictionaryState]],
+    mut tables: Tables,
+    mut scratch_lits: Bytes,
+    mut out: Bytes,
+    mut frame: Frame,
+) -> Result[u64, ZstdError] noalloc {
+    let out_base = list.len(out)
+    let payload = list.slice(data, b.start, end)
+    let produced = if b.kind == 2 {
+        let block_limit = smaller(frame.window, BLOCK_LIMIT)
+        let mut bc = Cursor(pos: 0)
+        let (
+            raw_lits,
+            lit_lo,
+            lit_hi,
+        ) = read_literals_inner(
+            payload,
+            mut bc,
+            mut tables,
+            block_limit,
+            room,
+            mut scratch_lits,
+            false,
+        )?
+        assert(list.fill_within(mut out, b.block_max, 0))
+        let lits = if raw_lits {
+            list.slice(payload, lit_lo, list.len(payload))
+        } else {
+            list.slice(scratch_lits, 0, list.len(scratch_lits))
+        }
+        let empty_bytes = list.slice(payload, 0, 0)
+        let dict_bytes = match dict {
+            Some(saved) => saved.content,
+            None() => empty_bytes,
+        }
+        let n = decode_sequences_into(
+            payload,
+            mut bc,
+            mut tables,
+            lits,
+            lit_hi - lit_lo,
+            mut out,
+            out_base,
+            frame_origin,
+            false,
+            empty_bytes,
+            dict_bytes,
+            mut frame,
+            room,
+        )?
+        list.truncate(mut out, out_base + n)
+        n
+    } else {
+        if b.size != 0 {
+            if b.kind == 0 {
+                let _ = bytebuf.within(
+                    mut out,
+                    b.size,
+                    scoped fn(mut t) -> Result[(), ()] noalloc {
+                        assert(bytebuf.append(t, payload))
+                        Ok(())
+                    },
+                )
+            } else {
+                assert(list.fill_within(mut out, b.size, payload[0]))
+            }
+        }
+        frame.size += b.size
+        b.size
+    }
+    if frame.checksum {
+        xxh_add(mut frame.hash, list.slice(out, out_base, out_base + produced))
+    }
+    Ok(produced)
+}
+
+fn finish_frame_direct(data: Bytes, mut c: Cursor, frame: Frame) -> Result[(), ZstdError] noalloc {
+    if let Some(size) = frame.declared {
+        if size != frame.size {
+            return Error(ContentSize())
+        }
+    }
+    if frame.checksum {
+        let expected: u32 = int.truncate(word(data, mut c, 4)?)
+        if expected != xxh_finish(frame.hash) {
+            return Error(Checksum())
+        }
+    }
+    Ok(())
+}
+
+fn decode_one_frame_direct(
+    data: Bytes,
+    mut c: Cursor,
+    max_window: u64,
+    output_bound: u64,
+    payload_cap: u64,
+    dict: Option[View[DictionaryState]],
+    mut tables: Tables,
+    mut scratch_lits: Bytes,
+    mut out: Bytes,
+) -> Result[u64, ZstdError] noalloc {
+    let frame_origin = list.len(out)
+    let mut frame = start_frame_direct(data, mut c, max_window, output_bound, dict, mut tables)?
+    let mut total: u64 = 0
+    while !frame.last {
+        let room = output_bound - total
+        let b = read_block_direct(data, mut c, payload_cap, room, mut frame)?
+        total += decode_block_direct(
+            data,
+            c.pos,
+            b,
+            room,
+            frame_origin,
+            dict,
+            mut tables,
+            mut scratch_lits,
+            mut out,
+            mut frame,
+        )?
+    }
+    finish_frame_direct(data, mut c, frame)?
+    Ok(total)
+}
+
 fn decode_frames_direct(
     mut out: Bytes,
     data: Bytes,
@@ -863,156 +1104,45 @@ fn decode_frames_direct(
     let mut total: u64 = 0
     let mut tables = empty_tables()
     let mut scratch_lits: Bytes = list.new()
-    let empty_bytes = list.slice(data, 0, 0)
     while true {
         let magic = word(data, mut c, 4)?
         if magic & 0xfffffff0 == 0x184d2a50 {
             let skip_size = word(data, mut c, 4)?
             let _ = section(data, mut c, skip_size)?
         } else if magic == 0xfd2fb528 {
-            let info = parse_header(data, mut c)?
-            let window = info.window
-            if window > max_window {
-                return Error(WindowTooLarge(window))
-            }
-            if let Some(content) = info.content_size {
-                if content > max_output - total {
-                    return Error(TooLarge())
-                }
-            }
-            let id = match info.dictionary_id {
-                Some(n) => n,
-                None() => 0,
-            }
-            match dict {
-                Some(saved) => {
-                    if id != 0 && saved.id != id {
-                        return Error(Corrupt())
-                    }
-                    tables = saved.tables
-                },
-                None() => {
-                    if id != 0 {
-                        return Error(Corrupt())
-                    }
-                    tables.literals.present = false
-                    tables.offsets.present = false
-                    tables.matches.present = false
-                    tables.huffman.log = 0
-                    tables.repeats = [1, 4, 8]
-                },
-            }
-            let mut frame = Frame(
-                window: window,
-                size: 0,
-                declared: info.content_size,
-                checksum: info.checksum,
-                hash: xxh_start(),
-                last: false,
-            )
             let frame_origin = list.len(out)
-            let dict_bytes = match dict {
-                Some(saved) => saved.content,
-                None() => empty_bytes,
-            }
-            let block_limit = smaller(window, BLOCK_LIMIT)
+            let mut frame = start_frame_direct(
+                data,
+                mut c,
+                max_window,
+                max_output - total,
+                dict,
+                mut tables,
+            )?
             while !frame.last {
-                let header = word(data, mut c, 3)?
-                let kind = (header >> 1) & 3
-                let size = header >> 3
-                if kind == 3 {
-                    return Error(Corrupt())
-                }
-                if size > block_limit {
-                    return Error(BlockOversize())
-                }
-                frame.last = header & 1 != 0
-                let chunk: u64 = if kind == 1 {
-                    1
-                } else {
-                    size
-                }
-                let start = section(data, mut c, chunk)?
-                let payload = list.slice(data, start, c.pos)
                 let room = max_output - total
-                let out_base = list.len(out)
-                if kind == 2 {
-                    let mut bc = Cursor(pos: 0)
-                    let declared_left = match frame.declared {
-                        Some(decl) => Some(decl - frame.size),
-                        None() => None(),
-                    }
-                    let (
-                        raw_lits,
-                        lit_lo,
-                        lit_hi,
-                    ) = read_literals_one_shot(
-                        payload,
-                        mut bc,
-                        mut tables,
-                        block_limit,
-                        room,
-                        declared_left,
-                        mut scratch_lits,
-                    )?
-                    let mut block_max = smaller(block_limit, room)
-                    if let Some(left) = declared_left {
-                        block_max = smaller(block_max, left)
-                    }
-                    if list.capacity(out) - out_base < block_max {
-                        list.reserve(mut out, block_max)
-                    }
-                    assert(list.fill_within(mut out, block_max, 0))
-                    let lits = if raw_lits {
-                        list.slice(payload, lit_lo, list.len(payload))
-                    } else {
-                        list.slice(scratch_lits, 0, list.len(scratch_lits))
-                    }
-                    let produced = decode_sequences_into(
-                        payload,
-                        mut bc,
-                        mut tables,
-                        lits,
-                        lit_hi - lit_lo,
-                        mut out,
-                        out_base,
-                        frame_origin,
-                        false,
-                        empty_bytes,
-                        dict_bytes,
-                        mut frame,
-                        room,
-                    )?
-                    list.truncate(mut out, out_base + produced)
-                    total += produced
-                    if frame.checksum {
-                        xxh_add(mut frame.hash, list.slice(out, out_base, out_base + produced))
-                    }
-                } else {
-                    check_room(frame, 0, size, room)?
-                    if kind == 0 {
-                        list.append(mut out, payload)
-                    } else if size != 0 {
-                        list.fill(mut out, size, payload[0])
-                    }
-                    frame.size += size
-                    total += size
-                    if frame.checksum {
-                        xxh_add(mut frame.hash, list.slice(out, out_base, out_base + size))
-                    }
+                let b = read_block_direct(data, mut c, 0xffffffffffffffff, room, mut frame)?
+                if b.kind == 2 && b.lit_kind != 0 && list.capacity(scratch_lits) < b.lit_size + 16 {
+                    list.clear(mut scratch_lits)
+                    list.reserve(mut scratch_lits, b.lit_size + 16)
                 }
-            }
-            if let Some(size) = frame.declared {
-                if size != frame.size {
-                    return Error(ContentSize())
+                if b.block_max != 0 && list.capacity(out) - list.len(out) < b.block_max {
+                    list.reserve(mut out, b.block_max)
                 }
+                total += decode_block_direct(
+                    data,
+                    c.pos,
+                    b,
+                    room,
+                    frame_origin,
+                    dict,
+                    mut tables,
+                    mut scratch_lits,
+                    mut out,
+                    mut frame,
+                )?
             }
-            if frame.checksum {
-                let expected: u32 = int.truncate(word(data, mut c, 4)?)
-                if expected != xxh_finish(frame.hash) {
-                    return Error(Checksum())
-                }
-            }
+            finish_frame_direct(data, mut c, frame)?
         } else {
             return Error(BadMagic())
         }
@@ -1026,10 +1156,6 @@ fn decode_frames_direct(
     Ok(())
 }
 
-// Reusable direct-to-output single-frame decoder (`noalloc`): decodes straight
-// from `data` into `out`'s spare capacity using the decoder's pre-admitted
-// `tables[0]` and `literals` scratch buffers, skipping payload/pending/history
-// copies and cross-block history lookups.
 fn decode_frame_direct(
     mut d: Decoder,
     mut out: Bytes,
@@ -1043,156 +1169,24 @@ fn decode_frame_direct(
     if word(data, mut c, 4)? != 0xfd2fb528 {
         return Error(BadMagic())
     }
-    let info = parse_header(data, mut c)?
-    let window = info.window
-    if window > d.state.max_window {
-        return Error(WindowTooLarge(window))
-    }
-    let frame_origin = list.len(out)
-    let output_bound = smaller(d.state.max_output, list.capacity(out) - frame_origin)
-    if let Some(content) = info.content_size {
-        if content > output_bound {
-            return Error(TooLarge())
-        }
-    }
-    let id = match info.dictionary_id {
-        Some(v) => v,
-        None() => 0,
-    }
-    let empty_bytes = list.slice(data, 0, 0)
-    let dict_bytes = match d.dict {
-        Some(saved) => {
-            if id != 0 && saved.id != id {
-                return Error(Corrupt())
-            }
-            copy_tables(mut d.state.scratch.tables[0], view saved.tables)
-            saved.content
-        },
-        None() => {
-            if id != 0 {
-                return Error(Corrupt())
-            }
-            d.state.scratch.tables[0].literals.present = false
-            d.state.scratch.tables[0].offsets.present = false
-            d.state.scratch.tables[0].matches.present = false
-            d.state.scratch.tables[0].huffman.log = 0
-            d.state.scratch.tables[0].repeats = [1, 4, 8]
-            empty_bytes
-        },
-    }
-    let mut frame = Frame(
-        window: window,
-        size: 0,
-        declared: info.content_size,
-        checksum: info.checksum,
-        hash: xxh_start(),
-        last: false,
-    )
-    let block_limit = smaller(window, BLOCK_LIMIT)
+    let output_bound = smaller(d.state.max_output, list.capacity(out) - list.len(out))
+    let max_window = d.state.max_window
     let payload_cap = list.capacity(d.state.payload)
-    let mut total: u64 = 0
-    while !frame.last {
-        let header = word(data, mut c, 3)?
-        let kind = (header >> 1) & 3
-        let size = header >> 3
-        if kind == 3 {
-            return Error(Corrupt())
-        }
-        if size > block_limit {
-            return Error(BlockOversize())
-        }
-        let chunk: u64 = if kind == 1 {
-            1
-        } else {
-            size
-        }
-        if chunk > payload_cap {
-            return Error(TooLarge())
-        }
-        frame.last = header & 1 != 0
-        let start = section(data, mut c, chunk)?
-        let payload = list.slice(data, start, c.pos)
-        let room = output_bound - total
-        let out_base = list.len(out)
-        if kind == 2 {
-            let mut bc = Cursor(pos: 0)
-            let (
-                raw_lits,
-                lit_lo,
-                lit_hi,
-            ) = read_literals_inner(
-                payload,
-                mut bc,
-                mut d.state.scratch.tables[0],
-                block_limit,
-                room,
-                mut d.state.scratch.literals,
-                false,
-            )?
-            let mut block_max = smaller(block_limit, room)
-            if let Some(decl) = frame.declared {
-                block_max = smaller(block_max, decl - frame.size)
-            }
-            assert(list.fill_within(mut out, block_max, 0))
-            let lits = if raw_lits {
-                list.slice(payload, lit_lo, list.len(payload))
-            } else {
-                list.slice(d.state.scratch.literals, 0, list.len(d.state.scratch.literals))
-            }
-            let produced = decode_sequences_into(
-                payload,
-                mut bc,
-                mut d.state.scratch.tables[0],
-                lits,
-                lit_hi - lit_lo,
-                mut out,
-                out_base,
-                frame_origin,
-                false,
-                empty_bytes,
-                dict_bytes,
-                mut frame,
-                room,
-            )?
-            list.truncate(mut out, out_base + produced)
-            total += produced
-            if frame.checksum {
-                xxh_add(mut frame.hash, list.slice(out, out_base, out_base + produced))
-            }
-        } else {
-            check_room(frame, 0, size, room)?
-            if size != 0 {
-                if kind == 0 {
-                    let _ = bytebuf.within(
-                        mut out,
-                        size,
-                        scoped fn(mut t) -> Result[(), ()] noalloc {
-                            assert(bytebuf.append(t, payload))
-                            Ok(())
-                        },
-                    )
-                } else {
-                    assert(list.fill_within(mut out, size, payload[0]))
-                }
-            }
-            frame.size += size
-            total += size
-            if frame.checksum {
-                xxh_add(mut frame.hash, list.slice(out, out_base, out_base + size))
-            }
-        }
+    let dict: Option[View[DictionaryState]] = match d.dict {
+        Some(saved) => Some(view saved),
+        None() => None(),
     }
-    if let Some(size) = frame.declared {
-        if size != frame.size {
-            return Error(ContentSize())
-        }
-    }
-    if frame.checksum {
-        let expected: u32 = int.truncate(word(data, mut c, 4)?)
-        if expected != xxh_finish(frame.hash) {
-            return Error(Checksum())
-        }
-    }
+    let _ = decode_one_frame_direct(
+        data,
+        mut c,
+        max_window,
+        output_bound,
+        payload_cap,
+        dict,
+        mut d.state.scratch.tables[0],
+        mut d.state.scratch.literals,
+        mut out,
+    )?
     if c.pos != n {
         return Error(TrailingData(c.pos))
     }

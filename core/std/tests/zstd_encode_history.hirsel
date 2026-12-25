@@ -38,3 +38,297 @@ fn matches_survive_wrap_and_rebase() {
         assert(decoded == data)
     }
 }
+
+fn hist_rand(mut seed: u64) -> u64 {
+    let mut x = seed
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    seed = x
+    x
+}
+
+fn build_compaction_stream(n: u64, stride: u64, mut seed: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(n)
+    let mut motif: Bytes = list.with_capacity(stride)
+    while list.len(motif) < stride {
+        let pick = hist_rand(mut seed) % 5
+        let remain = stride - list.len(motif)
+        if pick == 0 {
+            let run = zstd.smaller(remain, 32 + (hist_rand(mut seed) % 192))
+            let b: u8 = int.truncate(hist_rand(mut seed))
+            for _ in 0u64 .. run {
+                list.push(mut motif, b)
+            }
+        } else if pick == 1 {
+            let span = zstd.smaller(remain, 48 + (hist_rand(mut seed) % 160))
+            for _ in 0u64 .. span {
+                list.push(mut motif, int.truncate(hist_rand(mut seed)))
+            }
+        } else {
+            let tag = b"{\"k\":\"zstd_compaction_segment\",\"v\":1234567890}\n"
+            let take_n = zstd.smaller(remain, list.len(tag))
+            list.append(mut motif, list.slice(tag, 0, take_n))
+        }
+    }
+    list.append(mut data, list.slice(motif, 0, zstd.smaller(n, stride)))
+    let mut seg: u64 = 0
+    while list.len(data) < n {
+        let remain = n - list.len(data)
+        let kind = seg % 7
+        if kind == 3 {
+            let run = zstd.smaller(remain, 257 + (hist_rand(mut seed) % 1024))
+            let b: u8 = int.truncate(65 + (seg % 26))
+            for _ in 0u64 .. run {
+                list.push(mut data, b)
+            }
+        } else if kind == 5 {
+            let span = zstd.smaller(remain, 96 + (hist_rand(mut seed) % 384))
+            for _ in 0u64 .. span {
+                list.push(mut data, int.truncate(hist_rand(mut seed)))
+            }
+        } else {
+            let at = list.len(data)
+            let take_n = zstd.smaller(
+                remain,
+                zstd.smaller(stride, 16384 + (hist_rand(mut seed) % 32768)),
+            )
+            let src = at - stride
+            let _ = list.fill_within(mut data, take_n, 0)
+            list.copy_within(mut data, src, at, take_n)
+            if list.len(data) < n {
+                list.push(mut data, int.truncate(hist_rand(mut seed)))
+            }
+        }
+        seg += 1
+    }
+    take data
+}
+
+fn stream_encode_noalloc(
+    mut e: State,
+    data: Bytes,
+    out_cap: u64,
+    mode: u64,
+    mut seed: u64,
+) -> Bytes {
+    let n = list.len(data)
+    let mut wire: Bytes = list.with_capacity(out_cap)
+    let mut drain: Bytes = list.with_capacity(
+        if mode == 1 {
+            4096
+        } else {
+            out_cap
+        },
+    )
+    let mut at: u64 = 0
+    while at < n {
+        let step_sz = if mode == 0 {
+            1u64
+        } else if mode == 1 {
+            1 + (hist_rand(mut seed) % 19000)
+        } else {
+            200000 + (hist_rand(mut seed) % 250000)
+        }
+        let hi = zstd.smaller(n, at + step_sz)
+        while at < hi {
+            if mode == 1 {
+                list.clear(mut drain)
+                let step = result.unwrap(
+                    bound bytes 0 {
+                        encode_step(mut e, mut drain, data, at, hi)
+                    },
+                )
+                list.append(mut wire, drain)
+                at += step.consumed
+                assert(step.stop == NeedInput || step.stop == NeedOutput)
+            } else {
+                let step = result.unwrap(
+                    bound bytes 0 {
+                        encode_step(mut e, mut wire, data, at, hi)
+                    },
+                )
+                at += step.consumed
+                assert(step.stop == NeedInput)
+            }
+        }
+    }
+    while true {
+        if mode == 1 {
+            list.clear(mut drain)
+            let step = result.unwrap(
+                bound bytes 0 {
+                    finish_step(mut e, mut drain)
+                },
+            )
+            list.append(mut wire, drain)
+            if step.stop == Done {
+                break
+            }
+            assert(step.stop == NeedOutput)
+        } else {
+            let step = result.unwrap(
+                bound bytes 0 {
+                    finish_step(mut e, mut wire)
+                },
+            )
+            assert(step.stop == Done)
+            break
+        }
+    }
+    take wire
+}
+
+fn verify_decode_matrix(
+    wire: Bytes,
+    expected: Bytes,
+    max_window: u64,
+    one_byte_stream: bool,
+    mut seed: u64,
+) {
+    let n = list.len(expected)
+    let mut one_shot: Bytes = list.with_capacity(n)
+    result.unwrap(zstd.decode(mut one_shot, wire, n, max_window))
+    assert(one_shot == expected)
+
+    let mut d = zstd.decoder(max_window, n, None())
+    let mut direct: Bytes = list.with_capacity(n + 4)
+    list.append(mut direct, b"pre:")
+    result.unwrap(result.unwrap(
+        bound bytes 0 {
+            zstd.decode_frame(mut d, mut direct, wire)
+        },
+    ))
+    assert(list.slice(direct, 4, list.len(direct)) == expected)
+
+    zstd.reset_decoder(mut d, n)
+    let wlen = list.len(wire)
+    let mut streamed: Bytes = list.with_capacity(n)
+    let out_chunk_cap: u64 = if one_byte_stream {
+        37
+    } else {
+        8192
+    }
+    let mut chunk: Bytes = list.with_capacity(out_chunk_cap)
+    let mut at: u64 = 0
+    let mut hi: u64 = 0
+    while true {
+        if hi == at && hi < wlen {
+            let inc = if one_byte_stream {
+                1u64
+            } else {
+                1 + (hist_rand(mut seed) % 4096)
+            }
+            hi = zstd.smaller(wlen, hi + inc)
+        }
+        list.clear(mut chunk)
+        let step = result.unwrap(result.unwrap(
+            bound bytes 0 {
+                zstd.decode_step(mut d, mut chunk, wire, at, hi)
+            },
+        ))
+        list.append(mut streamed, chunk)
+        at += step.consumed
+        match step.stop {
+            Done() => {
+                assert(at == wlen)
+                break
+            },
+            NeedInput() => {
+                assert(hi < wlen)
+                let inc = if one_byte_stream {
+                    1u64
+                } else {
+                    1 + (hist_rand(mut seed) % 4096)
+                }
+                hi = zstd.smaller(wlen, hi + inc)
+            },
+            NeedOutput() => {},
+        }
+    }
+    assert(streamed == expected)
+}
+
+fn check_window_tier(
+    wlog: u64,
+    n: u64,
+    stride: u64,
+    levels: Bytes,
+    check_one_byte: bool,
+    mut seed: u64,
+) {
+    let window = 1u64 << wlog
+    let data = build_compaction_stream(n, stride, mut seed)
+    let bound_cap = n + (n / 1024 + 64) * 3 + 32
+    for li in 0u64 .. list.len(levels) {
+        let lv_u8 = levels[li]
+        let level = option.unwrap(zstd.checked_level(lv_u8))
+        let mut direct_enc = state(level, wlog, true, Some(n))
+        let mut direct_wire: Bytes = list.with_capacity(bound_cap)
+        let Fit() = result.unwrap(
+            bound bytes 0 {
+                encode_bounded(mut direct_enc, mut direct_wire, data, bound_cap)
+            },
+        ) else {
+            fail("encode_bounded refused bound")
+        }
+        assert(list.len(direct_wire) * 2 < n)
+
+        if default_window_log(level) == wlog {
+            let mut oneshot_wire: Bytes = list.new()
+            encode(mut oneshot_wire, data, level)
+            assert(oneshot_wire == direct_wire)
+        }
+
+        let mut e = state(level, wlog, true, Some(n))
+        e.rel_base = REBASE_AT - zstd.smaller(window, 524288)
+        let rand_wire = stream_encode_noalloc(mut e, data, list.len(direct_wire) + 64, 1, mut seed)
+        assert(rand_wire == direct_wire)
+
+        reset_frame(mut e, Some(n))
+        let mode_alt = if check_one_byte {
+            0u64
+        } else {
+            2u64
+        }
+        let alt_wire = stream_encode_noalloc(
+            mut e,
+            data,
+            list.len(direct_wire) + 64,
+            mode_alt,
+            mut seed,
+        )
+        assert(alt_wire == direct_wire)
+
+        verify_decode_matrix(direct_wire, data, window, check_one_byte && li == 0, mut seed)
+    }
+}
+
+@test
+fn large_window_compaction_and_multilevel_differential_oracle() {
+    let mut seed: u64 = 0x6a09e667f3bcc908
+    check_window_tier(12, 48000, 3072, b"\x01\x02\x03\x06\x09\x0a", true, mut seed)
+    check_window_tier(19, 1650000, 400000, b"\x01\x03\x06\x09", false, mut seed)
+    check_window_tier(20, 2400000, 820000, b"\x01\x03\x09", false, mut seed)
+    let parity_data = build_compaction_stream(300000, 40000, mut seed)
+    let parity_levels: Inline[u8, 5] = [1, 2, 3, 6, 10]
+    for lv_u8 in parity_levels {
+        let level = option.unwrap(zstd.checked_level(lv_u8))
+        let wlog = default_window_log(level)
+        let mut oneshot: Bytes = list.new()
+        encode(mut oneshot, parity_data, level)
+        let mut e = state(level, wlog, true, Some(list.len(parity_data)))
+        let mut bounded: Bytes = list.with_capacity(list.len(oneshot) + 64)
+        let Fit() = result.unwrap(
+            bound bytes 0 {
+                encode_bounded(mut e, mut bounded, parity_data, list.len(oneshot) + 64)
+            },
+        ) else {
+            fail("encode_bounded refused oneshot size")
+        }
+        assert(bounded == oneshot)
+        let mut decoded: Bytes = list.with_capacity(list.len(parity_data))
+        result.unwrap(zstd.decode(mut decoded, oneshot, list.len(parity_data), 1u64 << wlog))
+        assert(decoded == parity_data)
+    }
+}
