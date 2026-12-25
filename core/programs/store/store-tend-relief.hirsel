@@ -258,6 +258,7 @@ fn minimum_cut_steps(work: CutWork) -> u64 {
         WorkLayout(..) => 9,
         WorkLists(..) => 8,
         WorkEmit(..) => 7,
+        WorkBgEmit(..) => 5,
         WorkIndex(ready: true, ..) => 4,
         WorkIndex(..) => 5,
         WorkRetire(..) => 3,
@@ -410,6 +411,7 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
         }
     }
     if !forced && !finish && owed == 0 {
+        poll_bg_emit_done(mut db)?
         return Ok(())
     }
     if !forced && !finish {
@@ -485,6 +487,25 @@ fn mark_cut_wait(waiting: u64, batch: u64, edge: u64) noalloc {
     }
 }
 
+// Reap an already-finished background emit into WorkRetire without blocking,
+// performing any sync, or charging paced quanta. The writer alone then drives
+// WorkRetire (`sync_pack_directory`), WorkPublish (validation + manifest
+// slots), and WorkInstall (reclaim floor advance) across paced quanta.
+fn poll_bg_emit_done(mut db: Db) -> Result[(), Error] waits {
+    let ready = match view db.tend.flight {
+        Some(CutFlight(work: WorkBgEmit(done, ..), ..)) => bg_cut_ready(done),
+        _ => false,
+    }
+    if !ready {
+        return Ok(())
+    }
+    match tend_cut(mut db, db.limits.frame) {
+        Ok(_) => Ok(()),
+        Error(Full(_)) | Error(Limit(Ids)) => Ok(()),
+        Error(take problem) => Error(take problem),
+    }
+}
+
 fn relieve_cut(mut db: Db, mut quanta: u64, owed: u64, finish: bool) -> Result[(), Error] waits {
     // Bounded: each publish lowers U by the prefix it covers, and each attempt
     // restarts the dirty count. A refused cut
@@ -497,6 +518,43 @@ fn relieve_cut(mut db: Db, mut quanta: u64, owed: u64, finish: bool) -> Result[(
     }
     let mut installed = false
     while cut_forced(db, 0) || (!installed && (finish || quanta < owed)) forever {
+        let blocking = cut_forced(db, 0) || finish
+        if !blocking {
+            let bg_action: u8 = match view db.tend.flight {
+                Some(CutFlight(work: WorkBgEmit(done, ..), ..)) => if bg_cut_ready(done) {
+                    0u8
+                } else {
+                    1u8
+                },
+                Some(CutFlight(work: WorkEmit(..), ..)) => 2u8,
+                _ => 0u8,
+            }
+            if bg_action == 1u8 {
+                let credit = int.saturating_sub(owed, quanta)
+                if credit != 0 {
+                    quanta += credit
+                    if let Some(mut flight) = db.tend.flight {
+                        flight
+                            .remaining = order.max(
+                            int.saturating_sub(flight.remaining, credit),
+                            minimum_cut_steps(flight.work),
+                        )
+                    }
+                }
+                break
+            }
+            if bg_action == 2u8 {
+                match try_start_bg_emit_in_flight(mut db) {
+                    Ok(true) => {
+                        quanta += 1u64
+                        continue
+                    },
+                    Ok(false) => (),
+                    Error(Full(_)) | Error(Limit(Ids)) => break,
+                    Error(take problem) => return Error(take problem),
+                }
+            }
+        }
         quanta += 1u64
         match tend_cut(mut db, db.limits.frame) {
             Ok(Pin) => {

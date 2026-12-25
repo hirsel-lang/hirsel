@@ -1,0 +1,1080 @@
+// Neon Blitz #8 Win #2 class-level laws:
+// 1. Async-Cut Worker/Writer Separation & Concurrent-Commit Law
+// 2. STORE-SPEC L4 Crash/Reopen across Cut & Retirement + close()/park() Mid-Cut Law
+// 3. STORE-SPEC L92/L28 Held Old Reader (Snapshot, SharedCapture, Export Lease)
+//    across Async Cut Replacement/Retirement + Refused Cut Recovery Law
+// 4. Local Pack Integrity (HX3LOCAL), Corruption Fault-Injection Matrix,
+//    <= 1.5x Single-Pass Verify Read Amplification, and Backup/Remote SHA-256 Law
+
+fn win2_value(seed: u64, size: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    let mut state = splitmix64(seed + 1u64)
+    let mut i = 0u64
+    while i < size limit size {
+        if i % 8 == 0 {
+            state = splitmix64(int.wrapping_add(int.wrapping_add(state, i), 0x9e3779b97f4a7c15u64))
+        }
+        list.push(mut out, int.truncate((state >> ((i % 8) * 8)) & 0xffu64))
+        i += 1
+    }
+    if size >= 16 {
+        list.set_word_le(mut out, 0, seed)
+        list.set_word_le(mut out, 8, size)
+    }
+    take out
+}
+
+fn win2_compressible_blob(seed: u64, size: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    let tag: u8 = int.truncate((seed % 251) + 1)
+    list.fill(mut out, size, tag)
+    if size >= 16 {
+        list.set_word_le(mut out, 0, seed)
+        list.set_word_le(mut out, 8, size)
+    }
+    take out
+}
+
+fn win2_open_options() -> OpenPlan {
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.group_commits = 1
+    options.group_bytes = 131072
+    options.pack_bytes = 65536
+    options.checkpoint_bytes = 65536
+    options.journal_limit = 524288
+    options.resident_limit = 67108864
+    options
+        .limits = Some(StoreLimits(frame: 8192 + types.LIMIT_FRAME_ROOM, value: 8192, meta: 4096))
+    take options
+}
+
+fn win2_bind_table(mut db: Db) -> Result[Table[u64, Bytes], Error] waits {
+    let _ = law_table(mut db, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    table(mut db, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())
+}
+
+fn win2_apply_step(
+    mut db: Db,
+    rows: Table[u64, Bytes],
+    mut oracle: Map[u64, Bytes],
+    step: u64,
+    key_space: u64,
+) -> Result[Ticket, Error] waits {
+    let k1 = splitmix64(step * 31 + 7) % key_space
+    let k2 = splitmix64(step * 47 + 13) % key_space
+    let del_k = splitmix64(step * 19 + 3) % key_space
+    let v1 = if step % 7 == 0 {
+        win2_value(step * 1009 + k1, 2048)
+    } else if step % 11 == 0 {
+        win2_compressible_blob(step * 2017 + k1, 2400)
+    } else {
+        win2_value(step * 503 + k1, 400)
+    }
+    let v2 = win2_value(step * 709 + k2 + 17, 320)
+    let do_delete = step >= 12 && step % 5 == 0 && del_k != k1 && del_k != k2
+    let committed = run(
+        mut db,
+        None,
+        (copy_env(rows), k1, clone(v1), k2, clone(v2), do_delete, del_k),
+        fn(
+            mut tx: Tx,
+            env: (Table[u64, Bytes], u64, Bytes, u64, Bytes, bool, u64),
+        ) -> Result[(), Error] {
+            put(mut tx, env.0, env.1, env.2)?
+            put(mut tx, env.0, env.3, env.4)?
+            if env.5 {
+                let _ = delete(mut tx, env.0, env.6)?
+            }
+            Ok(())
+        },
+    )?
+    let Committed(done) = committed else {
+        fail("win2: foreground commit refused at step \(step)")
+    }
+    map.insert(mut oracle, k1, take v1)
+    map.insert(mut oracle, k2, take v2)
+    if do_delete {
+        let _ = map.remove(mut oracle, del_k)
+    }
+    Ok(done.ticket)
+}
+
+fn win2_verify_snapshot(
+    r: Reader,
+    snap: Snapshot,
+    rows: Table[u64, Bytes],
+    oracle: Map[u64, Bytes],
+    key_space: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    for k in 0u64 .. key_space {
+        let actual = get(r, snap, rows, k)?
+        match (map.get(oracle, k), actual) {
+            (Some(expected), Some(got)) => {
+                if expected != got {
+                    fail("\(label): key \(k) payload mismatch")
+                }
+            },
+            (None, None) => (),
+            (Some(_), None) => fail("\(label): durable key \(k) lost"),
+            (None, Some(_)) => fail("\(label): deleted/unwritten key \(k) resurrected"),
+        }
+    }
+    Ok(())
+}
+
+fn win2_verify_oracle(
+    db: Db,
+    rows: Table[u64, Bytes],
+    oracle: Map[u64, Bytes],
+    key_space: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    let r = reader(db)?
+    let snap = snapshot_of(db, main_branch(db))?
+    win2_verify_snapshot(r, snap, rows, oracle, key_space, label)
+}
+
+fn win2_clone_oracle(oracle: Map[u64, Bytes]) -> Map[u64, Bytes] {
+    let mut copied: Map[u64, Bytes] = map.new()
+    for (k, v) in oracle {
+        map.insert(mut copied, k, clone(v))
+    }
+    take copied
+}
+
+// Verify no leaked `.tmp` pack files exist below `next_pack` (STORE-SPEC L4).
+fn win2_assert_no_tmp_below_next_pack(
+    dir: Dir,
+    next_pack: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(dir, mut entries, None))
+    for entry in entries {
+        let name = entry.name
+        let bs = string.as_bytes(name)
+        let n = list.len(bs)
+        if n > 6
+            && bs[0] == 112u8
+            && bs[1] == 45u8
+            && bs[n - 4] == 46u8
+            && bs[n - 3] == 116u8
+            && bs[n - 2] == 109u8
+            && bs[n - 1] == 112u8 {
+            // Parse pack seq between "p-" and ".tmp"
+            let mut seq = 0u64
+            let mut valid = true
+            for i in 2u64 .. n - 4 {
+                let ch = bs[i]
+                if ch < 48u8 || ch > 57u8 {
+                    valid = false
+                    break
+                }
+                seq = seq * 10u64 + int.widen(ch - 48u8)
+            }
+            if valid && seq < next_pack {
+                fail("\(label): leaked .tmp file \(name) below next_pack=\(next_pack)")
+            }
+        }
+    }
+    Ok(())
+}
+
+// Law 1A: Background worker (`WorkBgEmit`) builds immutable packs + index from
+// the pinned cut off-thread while concurrent foreground commits proceed, while
+// the writer alone executes `WorkRetire` (`sync_pack_directory`), `WorkPublish`
+// (generation validation + `publish_manifest_slots`), and `WorkInstall`
+// (reclaim floor advance).
+@test
+fn win2_async_cut_background_and_concurrent_commits(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8201), 67108864)
+    let dir = csim_publication_set_up(root, "store")?
+    let options = win2_open_options()
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let rows = win2_bind_table(mut db)?
+    let key_space = 128u64
+    let mut oracle: Map[u64, Bytes] = map.new()
+    let mut saw_bg_emit = false
+    let mut saw_writer_retire_or_publish = false
+    let mut commits_during_bg_emit = 0u64
+    let start_gen = db.accounting.checkpointed
+    let mut step = 0u64
+    while db.accounting.checkpointed < start_gen + 3 && step < 1200 limit 1200 {
+        let was_bg_emit = match view db.tend.flight {
+            Some(CutFlight(work: WorkBgEmit(..), ..)) => true,
+            _ => false,
+        }
+        let _ = win2_apply_step(mut db, rows, mut oracle, step, key_space)?
+        if was_bg_emit {
+            commits_during_bg_emit += 1
+        }
+        match view db.tend.flight {
+            Some(CutFlight(work: WorkBgEmit(..), ..)) => {
+                saw_bg_emit = true
+            },
+            Some(CutFlight(work: WorkRetire(..), ..))
+                | Some(CutFlight(work: WorkPublish(..), ..))
+                | Some(CutFlight(work: WorkInstall(..), ..)) => {
+                saw_writer_retire_or_publish = true
+            },
+            _ => (),
+        }
+        step += 1
+    }
+    if db.accounting.checkpointed < start_gen + 3 {
+        fail("win2: expected >= 3 cuts installed, got \(db.accounting.checkpointed - start_gen)")
+    }
+    if !saw_bg_emit {
+        fail("win2: WorkBgEmit never launched during sustained Directory commits")
+    }
+    if !saw_writer_retire_or_publish {
+        fail("win2: writer-owned Retire/Publish/Install stages were not observed")
+    }
+    if commits_during_bg_emit == 0 {
+        fail("win2: no foreground commit ran concurrently while WorkBgEmit was active")
+    }
+    if accounts(db).backpressure_quanta != 0 {
+        fail(
+            "win2: sustained 1-commit workload hit backpressure (\(accounts(db).backpressure_quanta) quanta)",
+        )
+    }
+    win2_verify_oracle(db, rows, oracle, key_space, "live-after-async-cuts")?
+    close(take db)?
+    let (_, rec) = read_page_manifest_file(dir)?
+    win2_assert_no_tmp_below_next_pack(dir, rec.next_pack, "after-async-cuts")?
+    let _ = scrub_directory(dir, c)?
+    let mut reopened = open_funded(tasks, dir, c, r, take options with { create: false })?
+    let rows2 = table(mut reopened, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    win2_verify_oracle(reopened, rows2, oracle, key_space, "reopened-after-async-cuts")?
+    close(take reopened)?
+    drop(take dir)
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(())
+}
+
+// Helper for Law 1B (STORE-SPEC L4): crash at 5 async-cut & retirement windows
+// and verify bit-identical recovery of every durable commit, intact pins, zero
+// leaked `.tmp` below `next_pack`, and clean `scrub_directory`.
+fn win2_crash_at_window(tasks: Tasks, c: Clock, r: Random, window: u64) -> Result[(), Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8300 + window), 67108864)
+    let dir = csim_publication_set_up(root, "store")?
+    let options = win2_open_options()
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let rows = win2_bind_table(mut db)?
+    let key_space = 96u64
+    let mut oracle: Map[u64, Bytes] = map.new()
+    // Seed a few rows and take an explicit application pin (L4: pins stay intact).
+    for s in 0u64 .. 8 {
+        let _ = win2_apply_step(mut db, rows, mut oracle, 9000 + window * 100 + s, key_space)?
+    }
+    let pin_oracle = win2_clone_oracle(oracle)
+    let pinned_snap = snapshot_of(db, main_branch(db))?
+    let _ = pin(mut db, "win2-pin", pinned_snap)?
+    let mut last_ticket: Option[Ticket] = None
+    let mut step = 0u64
+    // Window 0: pre-pin (~70% of checkpoint_bytes)
+    // Window 1: mid-WorkBgEmit (with concurrent commits during background emit)
+    // Window 2: post-WorkBgEmit, pre-MANIFEST (WorkRetire synced dir, at WorkPublish)
+    // Window 3: post-MANIFEST publish, pre-WorkInstall (at WorkInstall)
+    // Window 4: post-WorkInstall, mid-retirement (removals_owed > 0 before unlinks)
+    let mut reached = false
+    while !reached && step < 900 limit 900 {
+        let t = win2_apply_step(mut db, rows, mut oracle, step + window * 1000, key_space)?
+        last_ticket = Some(t)
+        step += 1
+        if window == 0 {
+            if accounts(db).journal >= 45000 && option.is_none(db.tend.flight) {
+                reached = true
+            }
+        } else if window == 1 {
+            if let Some(CutFlight(work: WorkBgEmit(..), ..)) = view db.tend.flight {
+                for extra in 0u64 .. 4 {
+                    let t2 = win2_apply_step(
+                        mut db,
+                        rows,
+                        mut oracle,
+                        5000 + step + extra,
+                        key_space,
+                    )?
+                    last_ticket = Some(t2)
+                }
+                reached = true
+            }
+        } else if window == 2 || window == 3 || window == 4 {
+            let is_bg_emit = match view db.tend.flight {
+                Some(CutFlight(work: WorkBgEmit(..), ..)) => true,
+                _ => false,
+            }
+            if is_bg_emit {
+                // Run a couple concurrent commits while WorkBgEmit is active,
+                // then block on `done` (drop-on-exit channel) so relieve_cut
+                // cannot skip past our target writer-owned publication/install stage.
+                for _ in 0u64 .. 2 {
+                    let still_running = match view db.tend.flight {
+                        Some(CutFlight(work: WorkBgEmit(done, ..), ..)) => !bg_cut_ready(done),
+                        _ => false,
+                    }
+                    if !still_running {
+                        break
+                    }
+                    let t_mid = win2_apply_step(mut db, rows, mut oracle, 6000 + step, key_space)?
+                    last_ticket = Some(t_mid)
+                    step += 1
+                }
+                if let Some(CutFlight(work: WorkBgEmit(done, ..), ..)) = view db.tend.flight {
+                    let _ = channel.receive(done)
+                }
+                let mut ticks = 0u64
+                while ticks < 64 limit 64 {
+                    let at_target = match (window, view db.tend.flight) {
+                        (2, Some(CutFlight(work: WorkPublish(..), ..))) => true,
+                        (3, Some(CutFlight(work: WorkInstall(..), ..))) => true,
+                        (4, None) => true,
+                        _ => false,
+                    }
+                    if at_target || option.is_none(db.tend.flight) {
+                        break
+                    }
+                    let _ = tend_cut(mut db, db.limits.frame)?
+                    ticks += 1
+                }
+                if window == 2 {
+                    match view db.tend.flight {
+                        Some(CutFlight(work: WorkPublish(..), ..)) => (),
+                        _ => fail(
+                            "win2 crash window 2: expected WorkPublish (post-emit, pre-MANIFEST)",
+                        ),
+                    }
+                } else if window == 3 {
+                    match view db.tend.flight {
+                        Some(CutFlight(work: WorkInstall(..), ..)) => (),
+                        _ => fail(
+                            "win2 crash window 3: expected WorkInstall (post-MANIFEST, pre-Install)",
+                        ),
+                    }
+                } else if window == 4 {
+                    if option.is_some(db.tend.flight) || removals_owed(db) == 0 {
+                        fail(
+                            "win2 crash window 4: expected pending removals immediately after WorkInstall",
+                        )
+                    }
+                }
+                reached = true
+            }
+        }
+    }
+    if !reached {
+        fail("win2 crash window \(window): failed to reach target cut/retirement stage")
+    }
+    let Some(durable_ticket) = last_ticket else {
+        fail("win2 crash window \(window): no commit issued")
+    }
+    durable(mut db, durable_ticket)?
+    // Cleanly cancel/join any background emit worker so its sim Dir handle drops
+    // deterministically before sim_disk_unmount + crash (simulating power-off).
+    abort_cut_flight(mut db)
+    drop(take db)
+    drop(take dir)
+    let mut image = sim_disk_unmount(take root, take server)
+    let mut crash_plan = std.sim.world.plan(8400 + window)
+    std.sim.fs.crash(mut image, mut crash_plan)
+    let (
+        root2,
+        server2,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(8500 + window), 67108864)
+    let dir2 = host.open_dir(root2, "store") ?=> Io
+    let (_, rec2) = read_page_manifest_file(dir2)?
+    win2_assert_no_tmp_below_next_pack(dir2, rec2.next_pack, "crash-window-\(window)")?
+    let mut recovered = open_funded(tasks, dir2, c, r, take options with { create: false })?
+    let rows2 = table(mut recovered, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    win2_verify_oracle(recovered, rows2, oracle, key_space, "win2-crash-window-\(window)")?
+    // Verify the explicit application pin survived intact with its exact pre-cut rows (L4).
+    let Some(recovered_pin) = pinned(recovered, "win2-pin") else {
+        fail("win2 crash window \(window): pin disappeared across crash/reopen")
+    }
+    let r2 = reader(recovered)?
+    win2_verify_snapshot(
+        r2,
+        recovered_pin,
+        rows2,
+        pin_oracle,
+        key_space, "win2-crash-pin-window-\(window)",
+    )?
+    close(take recovered)?
+    let _ = scrub_directory(dir2, c)?
+    drop(take dir2)
+    let _ = sim_disk_unmount(take root2, take server2)
+    Ok(())
+}
+
+// Helper for Law 1B: close() or park() called mid-WorkBgEmit.
+// Completing sim_disk_unmount proves zero leaked background tasks hold Dir.
+fn win2_teardown_mid_bg_emit(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    use_park: bool,
+) -> Result[(), Error] waits {
+    let seed: u64 = 8600u64
+        + if use_park {
+            10u64
+        } else {
+            0u64
+        }
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(seed), 67108864)
+    let dir = csim_publication_set_up(root, "store")?
+    let options = win2_open_options()
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let rows = win2_bind_table(mut db)?
+    let key_space = 80u64
+    let mut oracle: Map[u64, Bytes] = map.new()
+    let mut step = 0u64
+    let mut hit = false
+    while !hit && step < 800 limit 800 {
+        let _ = win2_apply_step(mut db, rows, mut oracle, seed * 100 + step, key_space)?
+        step += 1
+        hit = match view db.tend.flight {
+            Some(CutFlight(work: WorkBgEmit(..), ..)) => true,
+            _ => false,
+        }
+    }
+    if !hit {
+        fail("win2 teardown: never entered WorkBgEmit (seed=\(seed))")
+    }
+    if use_park {
+        park(take db)?
+    } else {
+        close(take db)?
+    }
+    let _ = scrub_directory(dir, c)?
+    drop(take dir)
+    // Unmounting the simulated filesystem joins the server task, which only exits
+    // once every Dir clone (including any background cut worker's Dir) is closed.
+    let image = sim_disk_unmount(take root, take server)
+    let (
+        root2,
+        server2,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(seed + 50), 67108864)
+    let dir2 = host.open_dir(root2, "store") ?=> Io
+    let mut reopened = open_funded(tasks, dir2, c, r, take options with { create: false })?
+    let rows2 = table(mut reopened, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    win2_verify_oracle(reopened, rows2, oracle, key_space, "win2-teardown-\(seed)")?
+    close(take reopened)?
+    drop(take dir2)
+    let _ = sim_disk_unmount(take root2, take server2)
+    Ok(())
+}
+
+// Law 1B (STORE-SPEC L4): Deterministic crash recovery across all 5 async-cut
+// and retirement windows plus clean close() and park() mid-WorkBgEmit with
+// zero lost commits, intact pins, and zero leaked background tasks.
+@test
+fn win2_async_cut_crash_and_close_park_recovery(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    for window in 0u64 .. 5 {
+        win2_crash_at_window(tasks, c, r, window)?
+    }
+    win2_teardown_mid_bg_emit(tasks, c, r, false)?
+    win2_teardown_mid_bg_emit(tasks, c, r, true)?
+    Ok(())
+}
+
+// Law 1C (STORE-SPEC L92 + L28 + L4):
+// 1. A held old live Snapshot, a held `SharedCapture` (`open_shared` +
+//    `shared_read_only`), and a held `begin_backup` export lease all stay
+//    readable and protected across multiple async cut replacements and
+//    retirements; the reclaim floor never unlinks leased files until release.
+// 2. A refused cut (`Full(Allocation)` under tight `bound bytes`, L28) leaves
+//    version, checkpointed generation, live rows, and MANIFEST unchanged,
+//    does not poison the store, and a subsequent cut + crash/reopen succeeds.
+@test
+fn win2_held_reader_and_refusal_across_async_cuts(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let options = win2_open_options()
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let rows = win2_bind_table(mut db)?
+    let key_space = 96u64
+    let mut oracle: Map[u64, Bytes] = map.new()
+    // Seed initial state (inline rows + >1 KiB blobs) and checkpoint once so
+    // initial local HX3LOCAL packs exist on disk.
+    for step in 0u64 .. 40 {
+        let _ = win2_apply_step(mut db, rows, mut oracle, step, key_space)?
+    }
+    let _ = checkpoint(mut db)?
+    // Capture THREE held old readers before replacing & retiring cuts:
+    // (1) Live Snapshot + Reader
+    let old_oracle = win2_clone_oracle(oracle)
+    let old_reader = reader(db)?
+    let old_snap = snapshot_of(db, main_branch(db))?
+    // (2) Immutable SharedCapture (`STORE-SPEC L92`)
+    let cap_v1 = open_shared(dir, c, read_only_opening(dir)?)?
+    let ro_v1 = shared_read_only(cap_v1)?
+    let ro_reader_v1 = read_only_reader(ro_v1, 0)?
+    let ro_snap_v1 = read_only_snapshot(ro_v1)
+    let ro_table_v1 = read_only_table(
+        ro_v1,
+        "win2_rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    // (3) Active export/backup lease holding the reclaim floor (`STORE-SPEC L4`).
+    let lease_dir = disk_test_directory(d)
+    let mut attempt: Bytes = list.with_capacity(16)
+    list.fill(mut attempt, 16, 0x33u8)
+    let export_job = match begin_backup(mut db, lease_dir, clone(attempt)) {
+        Ok(take job) => take job,
+        Error(_) => fail("win2 L92/L4: begin_backup lease failed"),
+    }
+    // Now drive >= 2 full async cuts that overwrite and delete keys while all
+    // three old readers are held!
+    let gen_before = db.accounting.checkpointed
+    let mut step = 100u64
+    let mut saw_bg_emit = false
+    while db.accounting.checkpointed < gen_before + 2 && step < 1200 limit 1200 {
+        let _ = win2_apply_step(mut db, rows, mut oracle, step, key_space)?
+        if let Some(CutFlight(work: WorkBgEmit(..), ..)) = view db.tend.flight {
+            saw_bg_emit = true
+        }
+        step += 1
+    }
+    if db.accounting.checkpointed < gen_before + 2 || !saw_bg_emit {
+        fail("win2 L92/L4: failed to complete >= 2 async cuts while readers held")
+    }
+    // Force retirement drain while the export lease is STILL active:
+    // leased packs/segments must be held (NOT unlinked!).
+    while removals_owed(db) != 0 forever {
+        let _ = remove_quantum(mut db, db.limits.frame)?
+    }
+    // Export copy MUST succeed cleanly across those 2 async cuts (proving the
+    // reclaim floor respected the held lease!).
+    match export_copy(take export_job) {
+        Ok(_) => (),
+        Error(_) => fail("win2 L4: export_copy failed — reclaim floor unlinked a leased file!"),
+    }
+    release_export(mut db, attempt)
+    // Drive one more async cut after release_export so old packs ACTUALLY unlink!
+    let gen_after_release = db.accounting.checkpointed
+    while db.accounting.checkpointed < gen_after_release + 1 && step < 2000 limit 800 {
+        let _ = win2_apply_step(mut db, rows, mut oracle, step, key_space)?
+        step += 1
+    }
+    while removals_owed(db) != 0 forever {
+        let _ = remove_quantum(mut db, db.limits.frame)?
+    }
+    // Verify BOTH held old readers (live Snapshot + SharedCapture) STILL match
+    // `old_oracle` bit-for-bit after 3 async cut replacements & unlinks!
+    win2_verify_snapshot(old_reader, old_snap, rows, old_oracle, key_space, "held-live-snapshot")?
+    win2_verify_snapshot(
+        ro_reader_v1,
+        ro_snap_v1,
+        ro_table_v1,
+        old_oracle,
+        key_space,
+        "held-shared-capture-L92",
+    )?
+    // Drop old readers cleanly, then verify L28 (refused cut recovery):
+    drop(take ro_reader_v1)
+    drop(take ro_v1)
+    drop(take cap_v1)
+    drop(take old_reader)
+    drop(take old_snap)
+    // Commit a fresh row and attempt a checkpoint under a tight byte bound that
+    // forces `Full(Allocation)` refusal (STORE-SPEC L28).
+    let _ = win2_apply_step(mut db, rows, mut oracle, 4000, key_space)?
+    let ver_before = version(snapshot_of(db, main_branch(db))?)
+    let gen_pre_refusal = db.accounting.checkpointed
+    let (_, manifest_before) = read_page_manifest_file(dir)?
+    let mut refused = false
+    let mut limit_bytes = 4096u64
+    while !refused && limit_bytes <= 65536u64 limit 16 {
+        let attempt_cut = bound bytes limit_bytes {
+            checkpoint(mut db)
+        }
+        match attempt_cut {
+            Ok(Error(Full(_))) | Error(_) => {
+                refused = true
+            },
+            Ok(Ok(_)) => break,
+            Ok(Error(_)) => fail("win2 L28: unexpected refusal error"),
+        }
+        limit_bytes *= 2
+    }
+    if !refused {
+        fail("win2 L28: tight bound did not force a refused cut")
+    }
+    // After refusal: version, generation, MANIFEST, and live oracle MUST be untouched!
+    let ver_after = version(snapshot_of(db, main_branch(db))?)
+    if ver_after != ver_before {
+        fail("win2 L28: refused cut mutated live version")
+    }
+    if db.accounting.checkpointed != gen_pre_refusal {
+        fail("win2 L28: refused cut advanced checkpointed generation")
+    }
+    let (_, manifest_after) = read_page_manifest_file(dir)?
+    if manifest_after.generation != manifest_before.generation
+        || manifest_after.next_pack != manifest_before.next_pack {
+        fail("win2 L28: refused cut mutated published MANIFEST generation or next_pack")
+    }
+    win2_verify_oracle(db, rows, oracle, key_space, "after-refused-cut-L28")?
+    // Subsequent commits + unconstrained cut MUST succeed cleanly!
+    let _ = win2_apply_step(mut db, rows, mut oracle, 4001, key_space)?
+    let _ = checkpoint(mut db)?
+    win2_verify_oracle(db, rows, oracle, key_space, "after-recovered-cut-L28")?
+    close(take db)?
+    let _ = scrub_directory(dir, c)?
+    let mut reopened = open_funded(tasks, dir, c, r, take options with { create: false })?
+    let rows2 = table(mut reopened, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    win2_verify_oracle(reopened, rows2, oracle, key_space, "reopened-after-L92-L28")?
+    close(take reopened)
+}
+
+// Sum total on-disk bytes of all pack files (p-*) and checkpoint index files (c-*).
+fn win2_stored_pack_and_index_bytes(dir: Dir) -> Result[u64, Error] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(dir, mut entries, None))
+    let mut total = 0u64
+    for entry in entries {
+        let name = entry.name
+        let bs = string.as_bytes(name)
+        if list.len(bs) >= 2 && (bs[0] == 112u8 || bs[0] == 99u8) && bs[1] == 45u8 {
+            let meta = manifest.disk_io(host.stat(dir, name))?
+            total += meta.size
+        }
+    }
+    Ok(total)
+}
+
+fn win2_assert_both_reject(
+    dir: Dir,
+    c: Clock,
+    indexed: manifest.CheckpointFrame,
+    class: u8,
+    label: String,
+    expect_frame_reject: bool,
+) -> Result[(), Error] waits {
+    if expect_frame_reject {
+        match manifest.read_checkpoint_frame(dir, indexed, indexed.place, class) {
+            Ok(
+                _,
+            ) => fail(
+                "win2 corruption matrix (\(label)): read_checkpoint_frame accepted corrupted frame",
+            ),
+            Error(_) => (),
+        }
+    }
+    match scrub_directory(dir, c) {
+        Ok(
+            _,
+        ) => fail(
+            "win2 corruption matrix (\(label)): single-pass scrub_directory accepted corrupted pack",
+        ),
+        Error(_) => (),
+    }
+    Ok(())
+}
+
+// Law 2A: Local Directory packs use HX3LOCAL digests (zero SHA-256), single-pass
+// FD-cached `scrub_directory` achieves <= 1.5x read amplification, and 100% of
+// corruption fault classes (pack header flip, frame header flip, payload flip,
+// truncation, intra-pack offset swap, cross-pack frame swap) are rejected by
+// both `manifest.read_checkpoint_frame` and `scrub_directory`.
+@test
+fn win2_local_pack_corruption_matrix_and_read_amp(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_port(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(8701),
+        524288u64,
+        268435456u64,
+        None,
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut options = win2_open_options()
+    options.pack_bytes = 32768
+    options.checkpoint_bytes = 262144
+    options.journal_limit = 2097152
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let rows = win2_bind_table(mut db)?
+    // Populate enough pages and blobs across two checkpoints to produce >= 2
+    // multi-frame local data packs.
+    for batch in 0u64 .. 8 {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(rows), batch),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+                for i in 0u64 .. 32 {
+                    let k = env.1 * 32 + i
+                    let v = if k % 5 == 0 {
+                        win2_value(k * 997 + 1, 1800)
+                    } else if k % 7 == 0 {
+                        win2_compressible_blob(k * 1009 + 3, 2200)
+                    } else {
+                        win2_value(k * 313 + 5, 512)
+                    }
+                    put(mut tx, env.0, k, v)?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("win2: seed commit refused")
+        }
+        if batch == 3 {
+            let _ = checkpoint(mut db)?
+        }
+    }
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    let (id, record) = read_page_manifest_file(dir)?
+    let Some(cp_root) = record.checkpoint else {
+        fail("win2: expected checkpoint index root after checkpoint")
+    }
+    let stored_bytes = win2_stored_pack_and_index_bytes(dir)?
+    // 1. Verify local pack frames carry HX3LOCAL digests and pick two packs for
+    //    the corruption matrix.
+    let mut tables = manifest.open_checkpoint_index_tables(dir, id, cp_root)?
+    let mut pack_a_seq = 0u64
+    let mut pack_a_frames: List[manifest.CheckpointFrame] = list.new()
+    let mut pack_b_seq = 0u64
+    let mut pack_b_frames: List[manifest.CheckpointFrame] = list.new()
+    let mut checked_local_digests = 0u64
+    for seq in 1u64 .. record.next_pack {
+        if let Some(take rows_in_pack) = manifest.checkpoint_index_pack_frames(mut tables, seq)? {
+            for row in rows_in_pack {
+                if !manifest.is_local_frame_digest(row.digest) {
+                    fail("win2: local Directory pack p-\(seq) did not use HX3LOCAL digest")
+                }
+                checked_local_digests += 1
+            }
+            if list.len(rows_in_pack) >= 2 {
+                let pack_class = rows_in_pack[0u64].class
+                if pack_class == 0u8 || pack_class == 1u8 {
+                    if pack_a_seq == 0 {
+                        pack_a_seq = seq
+                        pack_a_frames = take rows_in_pack
+                    } else if pack_b_seq == 0 {
+                        pack_b_seq = seq
+                        pack_b_frames = take rows_in_pack
+                    }
+                }
+            }
+        }
+    }
+    manifest.close_checkpoint_index_tables(take tables)?
+    if checked_local_digests == 0 || pack_a_seq == 0 || pack_b_seq == 0 {
+        fail(
+            "win2: expected >= 2 multi-frame local packs (digests=\(checked_local_digests), a=\(pack_a_seq), b=\(pack_b_seq))",
+        )
+    }
+    // 2. Measure single-pass FD-cached `scrub_directory` read amplification via
+    //    `std.sim.fs` IoEvent trace: must be <= 1.5x of on-disk pack+index bytes.
+    drop(take dir)
+    let clean_image = sim_disk_unmount(take root, take server)
+    let m = cold_fork_mount(tasks, c, take clean_image, 8702)?
+    host.sync_dir(m.root) ?=> Io
+    let checked = match scrub_directory(m.dir, c) {
+        Ok(take out) => take out,
+        Error(
+            Corrupt(Fault(file, offset, why: _)),
+        ) => fail("win2: initial clean scrub_directory failed at \(file):\(offset)"),
+        Error(take e) => return Error(take e),
+    }
+    host.sync_dir(m.root) ?=> Io
+    if checked.faults != 0 || checked.pages == 0 {
+        fail(
+            "win2: clean scrub_directory reported faults=\(checked.faults), pages=\(checked.pages)",
+        )
+    }
+    // 3. Inject all 7 corruption fault classes on local non-SHA256 packs.
+    let path_a = manifest.paged_pack_path(pack_a_seq)?
+    let path_b = manifest.paged_pack_path(pack_b_seq)?
+    let size_a = manifest.disk_io(host.stat(m.dir, path_a))?.size
+    let size_b = manifest.disk_io(host.stat(m.dir, path_b))?.size
+    let orig_a = manifest.disk_read_file(m.dir, path_a, size_a)?
+    let orig_b = manifest.disk_read_file(m.dir, path_b, size_b)?
+    let f0 = pack_a_frames[0u64]
+    let f1 = pack_a_frames[1u64]
+    let fb0 = pack_b_frames[0u64]
+    let class_a = f0.class
+    match manifest.read_checkpoint_frame(m.dir, f0, f0.place, class_a) {
+        Ok(_) => (),
+        Error(
+            Corrupt(Fault(file, offset, why: _)),
+        ) => fail(
+            "win2: baseline read_checkpoint_frame failed at \(file):\(offset) class=\(class_a) wire=\(f0.place.wire) logical=\(f0.place.logical)",
+        ),
+        Error(take e) => return Error(take e),
+    }
+    // Fault 1: Pack header bit-flip.
+    {
+        let mut mut_a = clone(orig_a)
+        mut_a[12u64] = mut_a[12u64] ^ 0x01u8
+        manifest.disk_write_synced(m.dir, path_a, mut_a)?
+        win2_assert_both_reject(m.dir, c, f0, class_a, "pack-header-bitflip", false)?
+        manifest.disk_write_synced(m.dir, path_a, orig_a)?
+    }
+    // Fault 2: Frame header bit-flip (at offset + 4).
+    {
+        let mut mut_a = clone(orig_a)
+        let pos = f0.place.offset + 4
+        mut_a[pos] = mut_a[pos] ^ 0x80u8
+        manifest.disk_write_synced(m.dir, path_a, mut_a)?
+        win2_assert_both_reject(m.dir, c, f0, class_a, "frame-header-bitflip", true)?
+        manifest.disk_write_synced(m.dir, path_a, orig_a)?
+    }
+    // Fault 3: Frame payload bit-flip (middle of frame payload).
+    {
+        let mut mut_a = clone(orig_a)
+        let pos = f0.place.offset + 16 + int.widen(f0.place.wire) / 2
+        mut_a[pos] = mut_a[pos] ^ 0x40u8
+        manifest.disk_write_synced(m.dir, path_a, mut_a)?
+        win2_assert_both_reject(m.dir, c, f0, class_a, "payload-bitflip", true)?
+        manifest.disk_write_synced(m.dir, path_a, orig_a)?
+    }
+    // Fault 4A: Pack tail truncation (cuts into PACK_INDEX / trailing bytes).
+    {
+        let mut mut_a = clone(orig_a)
+        list.truncate(mut mut_a, size_a - 17)
+        manifest.disk_write_synced(m.dir, path_a, mut_a)?
+        win2_assert_both_reject(m.dir, c, f0, class_a, "tail-truncation", false)?
+        manifest.disk_write_synced(m.dir, path_a, orig_a)?
+    }
+    // Fault 4B: Frame truncation (cuts inside frame 0).
+    {
+        let mut mut_a = clone(orig_a)
+        list.truncate(mut mut_a, f0.place.offset + 16 + int.widen(f0.place.wire) / 2)
+        manifest.disk_write_synced(m.dir, path_a, mut_a)?
+        win2_assert_both_reject(m.dir, c, f0, class_a, "frame-truncation", true)?
+        manifest.disk_write_synced(m.dir, path_a, orig_a)?
+    }
+    // Fault 5: Intra-pack offset swap (copy frame 1 bytes onto frame 0 offset).
+    {
+        let mut mut_a = clone(orig_a)
+        let len0: u64 = 16u64 + int.widen(f0.place.wire)
+        let len1: u64 = 16u64 + int.widen(f1.place.wire)
+        let copy_len = order.min(len0, len1)
+        for j in 0u64 .. copy_len {
+            mut_a[f0.place.offset + j] = orig_a[f1.place.offset + j]
+        }
+        manifest.disk_write_synced(m.dir, path_a, mut_a)?
+        win2_assert_both_reject(m.dir, c, f0, class_a, "intra-pack-offset-swap", true)?
+        manifest.disk_write_synced(m.dir, path_a, orig_a)?
+    }
+    // Fault 6: Cross-pack frame swap (copy valid frame 0 from pack B into pack A).
+    {
+        let mut mut_a = clone(orig_a)
+        let len0: u64 = 16u64 + int.widen(f0.place.wire)
+        let lenb: u64 = 16u64 + int.widen(fb0.place.wire)
+        let copy_len = order.min(len0, lenb)
+        for j in 0u64 .. copy_len {
+            mut_a[f0.place.offset + j] = orig_b[fb0.place.offset + j]
+        }
+        manifest.disk_write_synced(m.dir, path_a, mut_a)?
+        win2_assert_both_reject(m.dir, c, f0, class_a, "cross-pack-frame-swap", true)?
+        manifest.disk_write_synced(m.dir, path_a, orig_a)?
+    }
+    match scrub_directory(m.dir, c) {
+        Ok(_) => (),
+        Error(
+            Corrupt(Fault(file, offset, why: _)),
+        ) => fail("win2: post-restore scrub_directory failed at \(file):\(offset)"),
+        Error(take e) => return Error(take e),
+    }
+    let trace = cold_fork_unmount(take m)
+    let mut verify_read_bytes = 0u64
+    let mut barriers = 0u64
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                barriers += 1
+            },
+            FileRead(_, _, width) if barriers == 1 => {
+                verify_read_bytes += width
+            },
+            _ => (),
+        }
+    }
+    if barriers < 2 {
+        fail("win2: missing verify read-amp measurement barriers")
+    }
+    if verify_read_bytes * 10 > stored_bytes * 15 {
+        fail(
+            "win2: scrub_directory read \(verify_read_bytes) bytes for \(stored_bytes)-byte store (> 1.5x read amp)",
+        )
+    }
+    Ok(())
+}
+
+// Law 2B: Remote/object-store pack emission (`encode_pack`) and sealed backup /
+// restore paths continue to enforce full cryptographic SHA-256 integrity even
+// when backing up a local Directory store that uses HX3LOCAL packs.
+@test
+fn win2_backup_sealed_enforces_sha256(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    // Part A: Verify `manifest.encode_pack` (remote/object-writer path) still
+    // emits full SHA-256 digests, NOT HX3LOCAL digests.
+    let id = StoreId(hi: 7, lo: 11)
+    let mut tree = page_layout.empty(0, 0, Unprefixed)
+    let mut stamp = 1u64
+    let mut key: Bytes = list.with_capacity(1)
+    list.push(mut key, 16u8)
+    result
+        .unwrap(pages
+        .page_result(page_layout.insert(
+        mut tree,
+        key,
+        string.as_bytes("x"),
+        None,
+        1024,
+        1,
+        mut stamp,
+    )))
+    let mut known = manifest.new_page_locations()
+    result.unwrap(manifest.record_fresh_tree(mut known, tree, 0, manifest.HolderSource(0, 0, 0)))
+    let mut emission = manifest.empty_cut_frames()
+    manifest.plan_tree_frames(known, map.new(), tree, mut emission)
+    let run_packs = result
+        .unwrap(manifest.layout_packs(manifest.page_frames(emission), 0, 1, 96, false))
+    result.unwrap(manifest.apply_pack_layout(mut known, run_packs))
+    let mut wire_pack: Bytes = list.with_capacity(run_packs.packs[0u64].size)
+    result
+        .unwrap(manifest.encode_pack(
+        id,
+        run_packs,
+        run_packs.packs[0u64],
+        mut known,
+        mut wire_pack,
+    ))
+    let frame_offset = 72u64
+    let payload_w: u32 = list.word_le(wire_pack, frame_offset + 4)
+    let payload_len: u64 = int.widen(payload_w)
+    let expected_sha = std
+        .sha256
+        .hash(list.slice(wire_pack, frame_offset, frame_offset + 16 + payload_len))
+    let Some(recorded) = std.omap.get(known.frames.values, 1u64) else {
+        fail("win2: encode_pack did not record frame location")
+    }
+    let Some(digest) = recorded.wire_digest else {
+        fail("win2: encode_pack did not record frame wire digest")
+    }
+    if manifest.is_local_frame_digest(digest) {
+        fail("win2: encode_pack (remote/object-store path) must use SHA-256, not HX3LOCAL")
+    }
+    for i in 0u64 .. 32 {
+        if digest[i] != expected_sha[i] {
+            fail("win2: encode_pack digest mismatch against std.sha256 at byte \(i)")
+        }
+    }
+    // Part B: Seal a backup from a local Directory store (which uses HX3LOCAL
+    // packs), verify clean restore recovers all rows, and verify 1-bit backup
+    // corruption fails restore with Backup(Damaged).
+    let source = disk_test_directory(d)
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.pack_bytes = 65536
+    let mut db = l89s_seed_multi_chunk_store(tasks, source, c, r, clone(options))?
+    let cap = l89s_capture_db(mut db, d, 0x77u8)?
+    transfer.deploy_result(close(take db))?
+    let ck = b6_rfc8032_test1()
+    let (opener, pub_bytes) = l89s_make_opener(37)
+    let mut recips: List[Bytes] = list.new()
+    list.push(mut recips, clone(pub_bytes))
+    let sealed = disk_test_directory(d)
+    let signed = seal_backup_with_slice(
+        cap,
+        sealed,
+        l89s_make_seal(ck, clone(recips), 1u64),
+        None,
+        r,
+        131072u64,
+    )?
+    let m = clone(signed.manifest)
+    // Clean restore must succeed and pass scrub_directory.
+    {
+        let dest_ok = disk_test_directory(d)
+        let staging_ok = disk_test_directory(d)
+        let ledger_ok = disk_test_directory(d)
+        let grant_ok = l89s_make_open(
+            ck,
+            secret.share(opener),
+            backup.backup_pointer(clone(m)),
+            ledger_ok,
+            r,
+        )
+        let mut src_ok: RestoreSource = Backup(sealed, take grant_ok, staging_ok)
+        let _ = restore_from_source_funded(
+            tasks,
+            mut src_ok,
+            dest_ok,
+            c,
+            r,
+            clone(options),
+            Latest,
+            restore_attempt(r),
+        )?
+        let _ = transfer.deploy_result(scrub_directory(dest_ok, c))?
+    }
+    // Corrupt 1 bit of sealed backup object payload -> must refuse Backup(Damaged).
+    {
+        let obj_size = transfer.scratch_result(manifest.disk_io(host.stat(sealed, "o-00000000.b")))?
+            .size
+        let mut bad = transfer
+            .scratch_result(manifest.disk_read_file(sealed, "o-00000000.b", obj_size))?
+        bad[obj_size / 2] = bad[obj_size / 2] ^ 0x01u8
+        transfer.scratch_result(manifest.disk_write_synced(sealed, "o-00000000.b", bad))?
+        let dest_bad = disk_test_directory(d)
+        let staging_bad = disk_test_directory(d)
+        let ledger_bad = disk_test_directory(d)
+        let grant_bad = l89s_make_open(ck, opener, backup.backup_pointer(m), ledger_bad, r)
+        let mut src_bad: RestoreSource = Backup(sealed, take grant_bad, staging_bad)
+        match restore_from_source_funded(
+            tasks,
+            mut src_bad,
+            dest_bad,
+            c,
+            r,
+            options,
+            Latest,
+            restore_attempt(r),
+        ) {
+            Error(Backup(Damaged)) => (),
+            _ => fail("win2: 1-bit flip in sealed backup did not refuse Backup(Damaged)"),
+        }
+    }
+    Ok(())
+}

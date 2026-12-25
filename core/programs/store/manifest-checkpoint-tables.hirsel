@@ -1512,7 +1512,7 @@ pkg fn reseal_checkpoint_index(
         let (mut file, size) = open_frame_pack(to, paged_pack_path(seq)?)?
         for row in frames {
             let mut frame = row.frame
-            frame.digest = checkpoint_wire_digest(mut file, size, frame)?
+            frame.digest = checkpoint_local_wire_digest(mut file, size, frame)?
             add_table_frame(mut output, mut draft, frame, table_children(raw, row)?)?
         }
         disk_io(host.close(take file))?
@@ -1556,13 +1556,188 @@ pkg fn scrub_checkpoint_index(
         let path = paged_pack_path(seq)?
         let (mut file, size) = open_frame_pack(d, path)?
         for row in frames {
-            if checkpoint_wire_digest(mut file, size, row.frame)? != row.frame.digest {
+            if !checkpoint_wire_digest_matches(mut file, size, row.frame)? {
                 return Error(format.disk_fault(path, row.frame.place.offset, Checksum))
             }
         }
         disk_io(host.close(take file))?
     }
     close_index_input(mut input)
+}
+
+// Holds an open checkpoint index directory so single-pass offline verify can
+// check every index node and file size once and verify each pack's table rows
+// in-memory against frames already read during the reachable walk.
+pkg opaque type CheckpointIndexTables {
+    input: IndexInput,
+    directory: CheckpointDirectory,
+    root: page_layout.CheckpointRoot,
+    checked: Map[u64, ()]
+}
+
+pkg fn open_checkpoint_index_tables(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+) -> Result[CheckpointIndexTables, store.Error] waits {
+    let mut input = index_input(d, id)
+    let directory = match read_checkpoint_directory(mut input, root) {
+        Ok(take dir) => take dir,
+        Error(take e) => {
+            let _ = close_index_input(mut input)
+            return Error(take e)
+        },
+    }
+    if let Error(
+        take e,
+    ) = check_index_sizes(
+        d,
+        match index_files_of(directory.files.levels[0u64], root, 0) {
+            Ok(take files) => take files,
+            Error(take e) => {
+                let _ = close_index_input(mut input)
+                return Error(take e)
+            },
+        },
+        root,
+    ) {
+        let _ = close_index_input(mut input)
+        return Error(take e)
+    }
+    Ok(CheckpointIndexTables(
+        input: take input,
+        directory: take directory,
+        root,
+        checked: map.new(),
+    ))
+}
+
+pkg fn close_checkpoint_index_tables(
+    take tables: CheckpointIndexTables,
+) -> Result[(), store.Error] waits {
+    let mut owned = take tables
+    close_index_input(mut owned.input)
+}
+
+pkg fn checkpoint_index_pack_frames(
+    mut tables: CheckpointIndexTables,
+    seq: u64,
+) -> Result[Option[List[CheckpointFrame]], store.Error] waits {
+    let rows = view tables.directory.packs.levels[0u64]
+    let count = list.len(rows) / DIRECTORY_SHAPE.width
+    let mut lo = 0u64
+    let mut hi = count
+    while lo < hi limit int.saturating_sub(hi, lo) {
+        let mid = lo + (hi - lo) / 2
+        let key: u64 = list.word_le(rows, DIRECTORY_SHAPE.width * mid)
+        if key < seq {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo >= count {
+        return Ok(None)
+    }
+    let at = DIRECTORY_SHAPE.width * lo
+    if list.word_le(rows, at) != seq {
+        return Ok(None)
+    }
+    types.capacity(map.try_reserve(mut tables.checked, 1))?
+    map.insert(mut tables.checked, seq, ())
+    let pack = directory_pack(paged_pack_path(tables.root.pack)?, rows, at)?
+    let table = directory_table(rows, at)
+    if table.root.pack == 0 {
+        return Ok(None)
+    }
+    let (_, frames) = read_table(mut tables.input, seq, pack.class, table)?
+    let mut out: List[CheckpointFrame] = list.new()
+    types.capacity(list.try_reserve(mut out, list.len(frames)))?
+    for row in frames {
+        list.push(mut out, row.frame)
+    }
+    Ok(Some(take out))
+}
+
+// Verifies any pack listed in the checkpoint index that was not visited during
+// the pack-chain sweep (only possible on an unlisted/crafted pack) and closes
+// the open index handle.
+pkg fn finish_checkpoint_index_tables(
+    d: Dir,
+    take tables: CheckpointIndexTables,
+) -> Result[(), store.Error] waits {
+    let mut owned = take tables
+    let rows = clone(owned.directory.packs.levels[0u64])
+    let root_path = match paged_pack_path(owned.root.pack) {
+        Ok(take p) => take p,
+        Error(take e) => {
+            let _ = close_index_input(mut owned.input)
+            return Error(take e)
+        },
+    }
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let at = DIRECTORY_SHAPE.width * i
+        let seq: u64 = list.word_le(rows, at)
+        if map.contains(owned.checked, seq) {
+            continue
+        }
+        let pack = match directory_pack(root_path, rows, at) {
+            Ok(p) => p,
+            Error(take e) => {
+                let _ = close_index_input(mut owned.input)
+                return Error(take e)
+            },
+        }
+        let table = directory_table(rows, at)
+        if table.root.pack == 0 {
+            continue
+        }
+        let (_, frames) = match read_table(mut owned.input, seq, pack.class, table) {
+            Ok(take pair) => take pair,
+            Error(take e) => {
+                let _ = close_index_input(mut owned.input)
+                return Error(take e)
+            },
+        }
+        let path = match paged_pack_path(seq) {
+            Ok(take p) => take p,
+            Error(take e) => {
+                let _ = close_index_input(mut owned.input)
+                return Error(take e)
+            },
+        }
+        let (mut file, size) = match open_frame_pack(d, path) {
+            Ok(take pair) => take pair,
+            Error(take e) => {
+                let _ = close_index_input(mut owned.input)
+                return Error(take e)
+            },
+        }
+        for row in frames {
+            match checkpoint_wire_digest_matches(mut file, size, row.frame) {
+                Ok(true) => (),
+                Ok(false) => {
+                    match host.close(take file) {
+                        Ok(()) | Error(_) => (),
+                    }
+                    let _ = close_index_input(mut owned.input)
+                    return Error(format.disk_fault(path, row.frame.place.offset, Checksum))
+                },
+                Error(take e) => {
+                    match host.close(take file) {
+                        Ok(()) | Error(_) => (),
+                    }
+                    let _ = close_index_input(mut owned.input)
+                    return Error(take e)
+                },
+            }
+        }
+        if let Error(take e) = disk_io(host.close(take file)) {
+            let _ = close_index_input(mut owned.input)
+            return Error(take e)
+        }
+    }
+    close_index_input(mut owned.input)
 }
 
 // One range of an index file that a scrub reads and checks by itself: a node,

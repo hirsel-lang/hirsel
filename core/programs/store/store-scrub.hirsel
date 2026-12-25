@@ -562,3 +562,314 @@ pkg fn scrub_resume_prefix(mut reading: ScrubInput, prefix: ScrubPrefix, at: u64
     reading.named = clone(prefix.named)
     true
 }
+
+// Single-pass pack-chain verifier state: records frames already verified during
+// the reachable walk in memory and sweeps only unread gaps and Tiered
+// PACK_INDEX trailers directly from the cached pack FD.
+pkg type PackChainState {
+    path: String,
+    context: format.DiskContext,
+    checked_pack: PackScan,
+    zstd: ZstdSlot,
+    named: ScrubNamed
+}
+
+pkg fn pack_chain_state(
+    take path: String,
+    context: format.DiskContext,
+    take checked_pack: PackScan,
+) -> Result[PackChainState, store.Error] {
+    let scratch = disk_allocation(
+        scoped fn() -> Result[Bytes, store.Error] {
+            Ok(list.filled(32u64, 0u8))
+        },
+    )?
+    Ok(PackChainState(
+        path: take path,
+        context,
+        checked_pack: take checked_pack,
+        zstd: zstd_slot(),
+        named: ScrubNamed(
+            scratch: take scratch,
+            frames: 0,
+            rows: 0,
+            row_count: 0,
+            prev_index: 0,
+            last_row: 0,
+        ),
+    ))
+}
+
+pkg fn pack_chain_record_verified(
+    mut state: PackChainState,
+    at: u64,
+    wire: u64,
+    stamp: u64,
+) -> Result[u64, store.Error] {
+    let cold = format.pack_class_is_cold(state.checked_pack.class)
+    if cold && at >= state.checked_pack.index {
+        return Error(format.disk_fault(state.path, at, Malformed))
+    }
+    state.checked_pack.frames += 1
+    state.checked_pack.payload_bytes += wire
+    let end = at + 16 + wire
+    if cold {
+        state.checked_pack.data_end = end
+        if state.checked_pack.data_end > state.checked_pack.index {
+            return Error(format.disk_fault(state.path, at, Malformed))
+        }
+        state
+            .named
+            .frames = scrub_chain(mut state.named.scratch, state.named.frames, at, wire, stamp)
+    }
+    Ok(end)
+}
+
+fn pack_chain_scrub_index_frame(
+    mut file: HostFile,
+    size: u64,
+    mut state: PackChainState,
+    at: u64,
+) -> Result[u64, store.Error] waits {
+    if size < at || size - at < 16 {
+        return Error(format.disk_fault(state.path, at, Truncated))
+    }
+    let head = read_disk_bytes(mut file, state.path, at, 16)?
+    let frame = disk_read_frame_head(state.path, head, at)?
+    if frame.size > format.PACK_INDEX_LIMIT {
+        return Error(format.disk_fault(state.path, at, Malformed))
+    }
+    if frame.size > size - at - 16 {
+        return Error(format.disk_fault(state.path, at, Truncated))
+    }
+    let payload = read_disk_bytes(mut file, state.path, at + 16, frame.size)?
+    if types.capacity(format.disk_check(state.context, at, head, payload))? != frame.checksum {
+        return Error(format.disk_fault(state.path, at, Checksum))
+    }
+    match scan_pack_frame(
+        mut state.checked_pack,
+        state.path,
+        at,
+        frame.kind,
+        frame.flags,
+        frame.size,
+        payload,
+    ) {
+        Ok(_) => (),
+        Error(Unsupported(kind)) => return Error(format.disk_fault(state.path, at, Kind(kind))),
+        Error(take problem) => return Error(take problem),
+    }
+    let row_kind: format.FrameKind = if state.checked_pack.class == ColdPagePack {
+        PageFrame
+    } else {
+        BlobFrame
+    }
+    let (prev, take initial) = start_pack_index(state.path, at, payload, state.named.last_row)?
+    if prev != state.named.prev_index {
+        return Error(format.disk_fault(state.path, at, Order))
+    }
+    let mut cursor = take initial
+    while let Some(take row) = next_pack_index(state.path, at, payload, mut cursor)? forever {
+        if row.kind != row_kind {
+            return Error(format.disk_fault(state.path, at, Malformed))
+        }
+        state
+            .named
+            .rows = scrub_chain(
+            mut state.named.scratch,
+            state.named.rows,
+            row.offset,
+            int.widen(row.len),
+            row.stamp,
+        )
+        state.named.row_count += 1
+        state.named.last_row = row.offset
+    }
+    state.named.prev_index = at
+    Ok(at + 16 + frame.size)
+}
+
+fn pack_chain_scrub_data_frame(
+    mut file: HostFile,
+    size: u64,
+    mut state: PackChainState,
+    at: u64,
+    cached_base: u64,
+    cached_buf: Bytes,
+) -> Result[u64, store.Error] waits {
+    if size < at || size - at < 16 {
+        return Error(format.disk_fault(state.path, at, Truncated))
+    }
+    let head = if at >= cached_base && at - cached_base + 16 <= list.len(cached_buf) {
+        clone(list.slice(cached_buf, at - cached_base, at - cached_base + 16))
+    } else {
+        read_disk_bytes(mut file, state.path, at, 16)?
+    }
+    let frame = disk_read_pack_frame_head(
+        state.path,
+        head,
+        at,
+        format.pack_class_byte(state.checked_pack.class),
+    )?
+    if frame.size > size - at - 16 {
+        return Error(format.disk_fault(state.path, at, Truncated))
+    }
+    let stamp_at = pack_scan_stamp_at(state.checked_pack)
+    let stamp_bytes = if frame.flags & 2 != 0 {
+        let body = 8 - stamp_at
+        if frame.size > body + ZSTD1_WIRE_MAX {
+            return Error(format.disk_fault(state.path, at, Malformed))
+        }
+        let wire = if at + 16 >= cached_base
+            && at + 16 - cached_base + frame.size <= list.len(cached_buf) {
+            clone(list.slice(cached_buf, at + 16 - cached_base, at + 16 - cached_base + frame.size))
+        } else {
+            read_disk_bytes(mut file, state.path, at + 16, frame.size)?
+        }
+        if types.capacity(format.disk_check(state.context, at, head, wire))? != frame.checksum {
+            return Error(format.disk_fault(state.path, at, Checksum))
+        }
+        let logical = admit_pack_zstd1(state.path, at, frame.kind, wire)?
+        if stamp_at == 8 {
+            let mut decoded: Bytes = list.new()
+            decode_zstd1(
+                state.path,
+                at,
+                mut state.zstd,
+                list.slice(wire, body, list.len(wire)),
+                logical,
+                mut decoded,
+            )?
+            take decoded
+        } else {
+            take wire
+        }
+    } else {
+        let expected_kind = pack_scan_kind(state.checked_pack)
+        let keep = if frame.kind == expected_kind {
+            order.min(stamp_at + 8, frame.size)
+        } else {
+            0u64
+        }
+        if at + 16 >= cached_base && at + 16 - cached_base + frame.size <= list.len(cached_buf) {
+            let start = at + 16 - cached_base
+            let payload = list.slice(cached_buf, start, start + frame.size)
+            if types.capacity(format.disk_check(state.context, at, head, payload))?
+                != frame.checksum {
+                return Error(format.disk_fault(state.path, at, Checksum))
+            }
+            clone(list.slice(cached_buf, start, start + keep))
+        } else {
+            let mut check = disk_allocation(
+                scoped fn() -> Result[std.check.Xxh3, store.Error] {
+                    types.capacity(format.disk_check_start(state.context, at, head))
+                },
+            )?
+            let mut captured = disk_allocation(
+                scoped fn() -> Result[Bytes, store.Error] {
+                    Ok(list.with_capacity(keep))
+                },
+            )?
+            let mut read = 0u64
+            while read < frame.size limit frame.size {
+                let part = order.min(65536u64, frame.size - read)
+                let raw = read_disk_bytes(mut file, state.path, at + 16 + read, part)?
+                std.check.add(mut check, raw, 0, part)
+                if list.len(captured) < keep {
+                    let take_n = order.min(part, keep - list.len(captured))
+                    list.append(mut captured, list.slice(raw, 0, take_n))
+                }
+                read += part
+            }
+            if std.check.finish(check) != frame.checksum {
+                return Error(format.disk_fault(state.path, at, Checksum))
+            }
+            take captured
+        }
+    }
+    let stamp = match scan_pack_frame(
+        mut state.checked_pack,
+        state.path,
+        at,
+        frame.kind,
+        frame.flags,
+        frame.size,
+        stamp_bytes,
+    ) {
+        Ok(found) => found,
+        Error(Unsupported(kind)) => return Error(format.disk_fault(state.path, at, Kind(kind))),
+        Error(take problem) => return Error(take problem),
+    }
+    let end = at + 16 + frame.size
+    if format.pack_class_is_cold(state.checked_pack.class) {
+        if let Some(id) = stamp {
+            state
+                .named
+                .frames = scrub_chain(
+                mut state.named.scratch,
+                state.named.frames,
+                at,
+                frame.size,
+                id,
+            )
+        }
+    }
+    Ok(end)
+}
+
+// Sweeps every unreached gap frame (and Tiered PACK_INDEX trailer) in
+// `[start, end_limit)` without reading past `end_limit` into already-verified
+// frames. Returns the final offset reached (which may exceed `end_limit` if a
+// frame crossed `end_limit`, signaling an overlapped/forged pointer).
+pkg fn pack_chain_scrub_range(
+    mut file: HostFile,
+    size: u64,
+    mut state: PackChainState,
+    start: u64,
+    end_limit: u64,
+) -> Result[u64, store.Error] waits {
+    let mut at = start
+    // For small contiguous gaps (<= 64 KiB), read the exact gap once so
+    // multiple dead frames cost one read_at and zero over-read into adjacent
+    // already-verified frames.
+    let gap = int.saturating_sub(end_limit, start)
+    let cold = format.pack_class_is_cold(state.checked_pack.class)
+    let cached_buf = if gap > 0 && gap <= 65536 && (!cold || start < state.checked_pack.index) {
+        let limit_end = if cold {
+            order.min(end_limit, state.checked_pack.index)
+        } else {
+            end_limit
+        }
+        if limit_end > start {
+            read_disk_bytes(mut file, state.path, start, limit_end - start)?
+        } else {
+            list.new()
+        }
+    } else {
+        list.new()
+    }
+    while at < end_limit limit end_limit {
+        if cold && at >= state.checked_pack.index {
+            at = pack_chain_scrub_index_frame(mut file, size, mut state, at)?
+        } else {
+            at = pack_chain_scrub_data_frame(mut file, size, mut state, at, start, cached_buf)?
+        }
+    }
+    Ok(at)
+}
+
+pkg fn pack_chain_finish(
+    state: PackChainState,
+    frames: u64,
+    payload_bytes: u64,
+    at: u64,
+) -> Result[(), store.Error] {
+    if !pack_scan_finished(state.checked_pack, frames, payload_bytes, at) {
+        return Error(format.disk_fault(state.path, at, Malformed))
+    }
+    if format.pack_class_is_cold(state.checked_pack.class)
+        && (state.named.row_count != frames || state.named.rows != state.named.frames) {
+        return Error(format.disk_fault(state.path, state.checked_pack.index, Checksum))
+    }
+    Ok(())
+}

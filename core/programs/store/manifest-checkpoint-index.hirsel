@@ -1,3 +1,112 @@
+// 8-byte domain tag identifying local XXH3 checkpoint frame digests (`"HX3LOCAL"`).
+// Legacy and backup/remote frame digests without this prefix remain verified via
+// SHA-256 so embedded Directory fixtures and backup proofs stay 100% compatible.
+const LOCAL_FRAME_DIGEST_TAG: Inline[
+    u8,
+    8,
+] = [0x48u8, 0x58u8, 0x33u8, 0x4Cu8, 0x4Fu8, 0x43u8, 0x41u8, 0x4Cu8]
+
+fn put_inline_le64(mut out: Inline[u8, 32], at: u64, value: u64) noalloc {
+    let mut v = value
+    for i in 0u64 .. 8 {
+        out[at + i] = int.truncate(v & 0xFFu64)
+        v = v >> 8u64
+    }
+}
+
+fn put_inline_le64_40(mut out: Inline[u8, 40], at: u64, value: u64) noalloc {
+    let mut v = value
+    for i in 0u64 .. 8 {
+        out[at + i] = int.truncate(v & 0xFFu64)
+        v = v >> 8u64
+    }
+}
+
+fn local_frame_digest_from_hash(
+    pack: u64,
+    offset: u64,
+    width: u64,
+    h0: u64,
+) -> Inline[u8, 32] noalloc {
+    let mut tail: Inline[u8, 40] = [0; 40]
+    for i in 0u64 .. 8 {
+        tail[i] = LOCAL_FRAME_DIGEST_TAG[i]
+    }
+    put_inline_le64_40(mut tail, 8, pack)
+    put_inline_le64_40(mut tail, 16, offset)
+    put_inline_le64_40(mut tail, 24, width)
+    put_inline_le64_40(mut tail, 32, h0)
+    let h1 = std.check.xxh3(bytebuf.view_inline(tail, 0, 40), 0, 40)
+    let mut out: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 8 {
+        out[i] = LOCAL_FRAME_DIGEST_TAG[i]
+    }
+    put_inline_le64(mut out, 8, h0)
+    put_inline_le64(mut out, 16, pack)
+    put_inline_le64(mut out, 24, h1)
+    out
+}
+
+pkg fn is_local_frame_digest(digest: Inline[u8, 32]) -> bool noalloc {
+    for i in 0u64 .. 8 {
+        if digest[i] != LOCAL_FRAME_DIGEST_TAG[i] {
+            return false
+        }
+    }
+    true
+}
+
+pkg type LocalFrameDigest {
+    check: std.check.Xxh3,
+    pack: u64,
+    offset: u64,
+    width: u64
+}
+
+pkg fn local_frame_digest_start(pack: u64, offset: u64, width: u64) -> LocalFrameDigest noalloc {
+    LocalFrameDigest(check: std.check.start(), pack, offset, width)
+}
+
+pkg fn local_frame_digest_add(mut state: LocalFrameDigest, raw: Bytes, lo: u64, hi: u64) noalloc {
+    std.check.add(mut state.check, raw, lo, hi)
+}
+
+pkg fn local_frame_digest_finish(state: LocalFrameDigest) -> Inline[u8, 32] noalloc {
+    local_frame_digest_from_hash(
+        state.pack,
+        state.offset,
+        state.width,
+        std.check.finish(state.check),
+    )
+}
+
+pkg fn local_frame_digest_slice(
+    pack: u64,
+    offset: u64,
+    raw: Bytes,
+    lo: u64,
+    hi: u64,
+) -> Inline[u8, 32] noalloc {
+    local_frame_digest_from_hash(pack, offset, hi - lo, std.check.xxh3(raw, lo, hi))
+}
+
+pkg fn local_frame_digest(pack: u64, offset: u64, raw: Bytes) -> Inline[u8, 32] noalloc {
+    local_frame_digest_slice(pack, offset, raw, 0, list.len(raw))
+}
+
+pkg fn verify_checkpoint_frame_digest(
+    pack: u64,
+    offset: u64,
+    raw: Bytes,
+    expected: Inline[u8, 32],
+) -> bool {
+    if is_local_frame_digest(expected) {
+        local_frame_digest(pack, offset, raw) == expected
+    } else {
+        std.sha256.hash(raw) == expected
+    }
+}
+
 pkg fn read_checkpoint_frame(
     d: Dir,
     indexed: CheckpointFrame,
@@ -9,7 +118,7 @@ pkg fn read_checkpoint_frame(
     let width: u64 = int.widen(expected.wire)
     let raw = read_disk_bytes(mut file, name, expected.offset, 16 + width)?
     disk_io(host.close(take file))?
-    if std.sha256.hash(raw) != indexed.digest {
+    if !verify_checkpoint_frame_digest(expected.pack, expected.offset, raw, indexed.digest) {
         return Error(format.disk_fault(name, expected.offset, Checksum))
     }
     Ok(take raw)
@@ -73,6 +182,15 @@ fn check_frame_extent(
     Ok(())
 }
 
+pkg fn check_indexed_frame_bounds(
+    name: String,
+    frame: CheckpointFrame,
+    size: u64,
+) -> Result[(), store.Error] {
+    check_frame_row(name, frame, frame.place, frame.class)?;
+    check_frame_extent(name, frame.place, size)
+}
+
 // `file` is the frame's pack, open and `size` bytes long.
 fn checkpoint_wire_digest(
     mut file: HostFile,
@@ -93,6 +211,45 @@ fn checkpoint_wire_digest(
         pos += chunk
     }
     Ok(std.sha256.finish(digest))
+}
+
+// Streaming local XXH3 wire digest for a local Directory pack frame.
+fn checkpoint_local_wire_digest(
+    mut file: HostFile,
+    size: u64,
+    frame: CheckpointFrame,
+) -> Result[Inline[u8, 32], store.Error] waits {
+    let place = frame.place
+    let path = paged_pack_path(place.pack)?
+    check_frame_row(path, frame, place, frame.class)?
+    check_frame_extent(path, place, size)?
+    let width: u64 = 16 + int.widen(place.wire)
+    if width <= 65536 {
+        let raw = read_disk_bytes(mut file, path, place.offset, width)?
+        return Ok(local_frame_digest(place.pack, place.offset, raw))
+    }
+    let mut digest = local_frame_digest_start(place.pack, place.offset, width)
+    let mut pos = 0u64
+    while pos < width limit width {
+        let chunk = order.min(65536u64, width - pos)
+        let raw = read_disk_bytes(mut file, path, place.offset + pos, chunk)?
+        local_frame_digest_add(mut digest, raw, 0, chunk)
+        pos += chunk
+    }
+    Ok(local_frame_digest_finish(digest))
+}
+
+// Verifies a pack frame's wire bytes against `frame.digest`, using local XXH3
+// when tagged and falling back to SHA-256 for legacy/backup frames.
+pkg fn checkpoint_wire_digest_matches(
+    mut file: HostFile,
+    size: u64,
+    frame: CheckpointFrame,
+) -> Result[bool, store.Error] waits {
+    if is_local_frame_digest(frame.digest) {
+        return Ok(checkpoint_local_wire_digest(mut file, size, frame)? == frame.digest)
+    }
+    Ok(checkpoint_wire_digest(mut file, size, frame)? == frame.digest)
 }
 
 fn checkpoint_leaf(
@@ -1014,7 +1171,7 @@ fn unindexed_frame_digest(
         }
         let raw = read_disk_bytes(mut file, path, place.offset, 16 + width)?
         let _ = read_tiered_frame(path, id, target, raw, place.offset, place.stamp + 1, mut zstd)?
-        std.sha256.hash(raw)
+        local_frame_digest(place.pack, place.offset, raw)
     } else {
         unindexed_raw_digest(mut file, path, header.context, place, head, frame, blob)?
     }
@@ -1032,8 +1189,8 @@ fn unindexed_raw_digest(
 ) -> Result[Inline[u8, 32], store.Error] waits {
     let mut envelope = types.capacity(format.disk_check_start(context, place.offset, head))?
     let mut body = std.check.start()
-    let mut digest = std.sha256.start()
-    std.sha256.add(mut digest, head, 0, 16)
+    let mut digest = local_frame_digest_start(place.pack, place.offset, 16 + frame.size)
+    local_frame_digest_add(mut digest, head, 0, 16)
     let mut read = 0u64
     while read < frame.size limit frame.size {
         let width = order.min(65536u64, frame.size - read)
@@ -1062,11 +1219,11 @@ fn unindexed_raw_digest(
             },
             width,
         )
-        std.sha256.add(mut digest, raw, 0, width)
+        local_frame_digest_add(mut digest, raw, 0, width)
         read += width
     }
     if std.check.finish(envelope) != frame.checksum || std.check.finish(body) != place.checksum {
         return Error(format.disk_fault(path, place.offset, Checksum))
     }
-    Ok(std.sha256.finish(digest))
+    Ok(local_frame_digest_finish(digest))
 }

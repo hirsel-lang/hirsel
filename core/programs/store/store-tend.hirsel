@@ -238,6 +238,20 @@ type LayoutWork =
         data_pages: manifest.PackRun,
     )
 
+type BgEmitJob: send {
+    d: Dir,
+    id: StoreId,
+    cut_plan: manifest.PagedCutLayout,
+    buffers: manifest.PackBuffers,
+    cleaning: manifest.IndexCleaning,
+    notify: Sender[()]
+}
+
+type BgEmitOut: send {
+    layout: manifest.PagedCutLayout,
+    record: Bytes
+}
+
 type CutWork =
     WorkHydrate(cursor: manifest.CutHydration)
     | WorkRelease(held: manifest.HydratedCut)
@@ -289,6 +303,12 @@ type CutWork =
         tiered: u64,
         emission: manifest.CutEmission,
     )
+    | WorkBgEmit(
+        plan: CutBasis,
+        attempt: CutAttempt,
+        worker: Task[Result[BgEmitOut, Error]],
+        done: Receiver[()],
+    )
     | WorkIndex(
         plan: CutBasis,
         attempt: CutAttempt,
@@ -335,13 +355,74 @@ type CutFlight {
     started: u64,
     remaining: u64,
     steps: u64,
+    bg_steps: u64,
     commit_pin: bool
+}
+
+fn bg_cut_ready(done: Receiver[()]) -> bool {
+    match channel.try_receive(done) {
+        Error(Empty) => false,
+        Error(Closed) | Ok(()) => true,
+    }
+}
+
+// Background worker builds only immutable, unreferenced pack and index files
+// from the pinned cut. The writer alone orders publication, validates
+// generation, syncs durable data/manifest, and advances the reclaim floor.
+fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
+    let BgEmitJob(
+        d,
+        id,
+        cut_plan: take cut_plan,
+        buffers: take buffers,
+        cleaning,
+        notify: take notify,
+    ) = take job
+    let mut layout = take cut_plan
+    let mut output = take buffers
+    let mut at = manifest.cut_emission()
+    loop forever {
+        let (
+            take next_layout,
+            done,
+        ) = manifest.write_page_cut_units(d, id, take layout, mut output, mut at, 64u64)?
+        layout = take next_layout
+        if done {
+            break
+        }
+    }
+    let manifest.PackBuffers(out: take record, ..) = take output
+    let mut writer = manifest.start_index(d, id, layout, cleaning)?
+    loop forever {
+        if manifest.index_units(mut writer, mut layout, 256u64)? {
+            break
+        }
+    }
+    manifest.finish_index(take writer, mut layout)?
+    drop(take notify)
+    Ok(BgEmitOut(layout: take layout, record: take record))
+}
+
+// Cancel and join any in-flight background emit worker before dropping flight
+// state or releasing LOCK. `WorkBgEmit` writes only unreferenced pack/index
+// files and never touches MANIFEST or advances the reclaim floor.
+fn abort_cut_flight(mut db: Db) waits {
+    let Some(take flight) = replace(mut db.tend.flight, None) else {
+        return ()
+    }
+    let CutFlight(work: take work, ..) = take flight
+    match take work {
+        WorkBgEmit(worker: take worker, ..) => {
+            let _ = std.task.cancel_join(take worker)
+        },
+        _ => (),
+    }
 }
 
 fn cut_emitted(work: CutWork) -> bool {
     match work {
         WorkEmit(tiered, emission, ..) => tiered != 0 || emission.emitted,
-        WorkIndex(..) | WorkRetire(..) | WorkPublish(..) | WorkInstall(..) => true,
+        WorkBgEmit(..) | WorkIndex(..) | WorkRetire(..) | WorkPublish(..) | WorkInstall(..) => true,
         _ => false,
     }
 }
@@ -358,7 +439,7 @@ fn work_stage(work: CutWork) -> CutStage {
         WorkFrames(..) => Frames,
         WorkLayout(..) => Layout,
         WorkLists(..) => Lists,
-        WorkEmit(..) => Emit,
+        WorkEmit(..) | WorkBgEmit(..) => Emit,
         WorkIndex(ready: true, ..) => IndexDirectory,
         WorkIndex(..) => IndexTables,
         WorkRetire(..) => Retire,
@@ -452,6 +533,7 @@ fn pin_cut(
         started,
         remaining: initial_cut_steps(db, loading, frames),
         steps: 0,
+        bg_steps: 0,
         commit_pin: false,
     ))
 }
@@ -916,6 +998,29 @@ fn plan_quantum(
                 ) => attempt_refused(mut db, take plan, take attempt, take problem),
             }
         },
+        WorkBgEmit(plan: take plan, attempt: take attempt, worker: take worker, done: _) => {
+            let emit_outcome: Result[BgEmitOut, Error] = match task.join(take worker) {
+                Ok(take res) => take res,
+                Error(Failed(causes)) => match manifest.raised_capacity(causes) {
+                    Some(problem) => Error(Full(Allocation(problem))),
+                    None => fail("store: background cut emit task failed"),
+                },
+                Error(_) => Error(Full(Allocation(Capacity(requested: 0, available: 0)))),
+            }
+            match take emit_outcome {
+                Ok(
+                    BgEmitOut(layout: take layout, record: take record),
+                ) => Ok(WorkRetire(
+                    plan: take plan,
+                    attempt: take attempt,
+                    layout: take layout,
+                    record: take record,
+                )),
+                Error(
+                    take problem,
+                ) => attempt_refused(mut db, take plan, take attempt, take problem),
+            }
+        },
         WorkIndex(
             plan: take plan,
             attempt: take attempt,
@@ -1008,6 +1113,7 @@ fn plan_quantum(
                     take problem,
                 ) => return attempt_refused(mut db, take plan, take attempt, take problem),
             }
+            // The writer alone syncs the durable pack directory before MANIFEST publish.
             if let Error(
                 take problem,
             ) = manifest.sync_pack_directory(log_directory(db)?, prepared.manifest) {
@@ -1082,6 +1188,7 @@ fn plan_quantum(
                 basis.base.locations,
                 pager.tiered_cut_roots(basis.staged),
             )?
+            // The writer alone orders and syncs durable MANIFEST publication.
             if let Error(take problem) = manifest.publish_manifest_slots(d, prepared.manifest) {
                 return Error(cut_io_error(mut db, take problem))
             }
@@ -1115,6 +1222,123 @@ fn plan_quantum(
             ))
         },
         WorkInstall(..) => fail("store: the install runs on the head's records"),
+    }
+}
+
+// Attempt to offload WorkEmit + WorkIndex (immutable pack & index builds from
+// the pinned cut) onto a background worker task. The writer alone still runs
+// WorkRetire (`sync_pack_directory`), WorkPublish (generation validation +
+// `publish_manifest_slots`), and WorkInstall (reclaim floor advance).
+fn try_start_bg_emit_in_flight(mut db: Db) -> Result[bool, Error] waits {
+    if !directory_journal(db) || atomic_cut(db) {
+        return Ok(false)
+    }
+    let eligible = match view db.tend.flight {
+        Some(
+            CutFlight(work: WorkEmit(tiered: 0, emission, plan, ..), delta: NoHolderChange, ..),
+        ) => !emission.emitted && pager.tiered_cut_pack_count(plan.staged) == 0,
+        _ => false,
+    }
+    if !eligible {
+        return Ok(false)
+    }
+    let d = match log_directory(db) {
+        Ok(dir) => dir,
+        Error(take problem) => {
+            owe_cut(mut db, problem)
+            return Error(take problem)
+        },
+    }
+    let chan = manifest.disk_allocation(
+        scoped fn() -> Result[(Sender[()], Receiver[()]), Error] {
+            Ok(channel.new(1))
+        },
+    )
+    let Ok((take notify, take done)) = take chan else {
+        return Ok(false)
+    }
+    let Some(mut flight) = replace(mut db.tend.flight, None) else {
+        return Ok(false)
+    }
+    let WorkEmit(
+        plan: take plan,
+        attempt: take attempt,
+        cut_plan: take cut_plan,
+        buffers: take buffers,
+        tiered: _,
+        emission: take emission,
+    ) = replace(mut flight.work, WorkParticipants) else {
+        db.tend.flight = Some(take flight)
+        return Ok(false)
+    }
+    let total_frames = list.len(cut_plan.blobs.frames)
+        + list.len(cut_plan.data_pages.frames)
+        + list.len(cut_plan.lists.run_packs.frames)
+    let est_bg_steps = order.max(10u64, total_frames / 64 + total_frames / 256 + 4)
+    let wanted = order.min(
+        67108864u64,
+        order.max(
+            4194304u64,
+            int.saturating_add(int.saturating_mul(total_frames, 512u64), 2097152u64),
+        ),
+    )
+    let cleaning = if purge_active(db) {
+        manifest.EraseTables
+    } else {
+        manifest.MoveTables
+    }
+    let job = BgEmitJob(
+        d,
+        id: db.store,
+        cut_plan: take cut_plan,
+        buffers: take buffers,
+        cleaning,
+        notify: take notify,
+    )
+    let tasks = disk_state(db).tasks
+    let spawned = match task.try_spawn(tasks, bytes wanted, take job, bg_cut_emit_worker) {
+        Ok(take worker) => Ok(take worker),
+        Error((cap, take returned)) => {
+            let smaller = int.saturating_sub(cap.available, 1048576u64)
+            if smaller >= 4194304u64 {
+                task.try_spawn(tasks, bytes smaller, take returned, bg_cut_emit_worker)
+            } else {
+                Error((cap, take returned))
+            }
+        },
+    }
+    match take spawned {
+        Ok(take worker) => {
+            flight.steps += 1
+            flight.bg_steps = est_bg_steps
+            flight
+                .work = WorkBgEmit(
+                plan: take plan,
+                attempt: take attempt,
+                worker: take worker,
+                done: take done,
+            )
+            flight
+                .remaining = order.max(
+                int.saturating_sub(flight.remaining, 1),
+                minimum_cut_steps(flight.work),
+            )
+            db.tend.flight = Some(take flight)
+            Ok(true)
+        },
+        Error((_, BgEmitJob(cut_plan: take cut_plan, buffers: take buffers, ..))) => {
+            flight
+                .work = WorkEmit(
+                plan: take plan,
+                attempt: take attempt,
+                cut_plan: take cut_plan,
+                buffers: take buffers,
+                tiered: 0,
+                emission: take emission,
+            )
+            db.tend.flight = Some(take flight)
+            Ok(false)
+        },
     }
 }
 
@@ -1585,7 +1809,7 @@ fn cut_quantum(
     let work = replace(mut flying.work, WorkParticipants)
     if let WorkInstall(..) = work {
         flying.work = take work
-        db.tend.prior_steps = flying.steps + 1
+        db.tend.prior_steps = flying.steps + 1 + flying.bg_steps
         let installed = install_cut(mut db, take flying, mut emitted_out)?
         set_cut_owed(mut db, None)
         return Ok(Some(installed))

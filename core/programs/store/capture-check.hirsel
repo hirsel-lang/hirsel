@@ -322,16 +322,527 @@ pkg fn check_bitmap(size: u64) -> Bytes {
     take bits
 }
 
+const CHECK_OPEN_PACK_LIMIT: u64 = 64
+
+type CheckOpenPack {
+    slot: u64,
+    file: HostFile
+}
+
+pkg type VerifiedFrame {
+    offset: u64,
+    stamp: u64,
+    wire: u32,
+    digest: Inline[u8, 32]
+}
+
+pkg type CheckPackMeta {
+    expected_payload: u64,
+    index_at: u64
+}
+
 pkg type CheckWalk {
     packs: List[CheckPack],
     marks: List[u16],
     visits: CheckVisits,
     locations: List[(u64, u64)],
     locate: bool,
+    single_pass: bool,
+    open_files: List[CheckOpenPack],
+    open_cursor: u64,
+    seen_locations: Map[u64, u64],
+    verified_frames: List[List[VerifiedFrame]],
     dir: Dir,
     id: store.StoreId,
     next_stamp: u64,
     zstd: manifest.ZstdSlot
+}
+
+fn check_open_cached(
+    mut walk: CheckWalk,
+    slot: u64,
+    path: String,
+) -> Result[u64, store.Error] waits {
+    for i in 0 .. list.len(walk.open_files) {
+        if walk.open_files[i].slot == slot {
+            return Ok(i)
+        }
+    }
+    let file = check_open_pack(walk.dir, path)?
+    if list.len(walk.open_files) < CHECK_OPEN_PACK_LIMIT {
+        if let Ok(()) = list.try_reserve(mut walk.open_files, 1) {
+            list.push(mut walk.open_files, CheckOpenPack(slot, file: take file))
+            return Ok(list.len(walk.open_files) - 1)
+        }
+    }
+    if list.len(walk.open_files) != 0 {
+        let victim = walk.open_cursor % list.len(walk.open_files)
+        walk.open_cursor = capture_add(walk.open_cursor, 1)
+        let CheckOpenPack(
+            file: take old_file,
+            ..,
+        ) = replace(mut walk.open_files[victim], CheckOpenPack(slot, file: take file))
+        manifest.disk_io(host.close(take old_file))?
+        return Ok(victim)
+    }
+    // Zero-slot fallback (impossible unless caller budget is 0 bytes).
+    match host.close(take file) {
+        Ok(()) | Error(_) => (),
+    }
+    Error(Full(Allocation(Capacity(requested: 24, available: 0))))
+}
+
+fn check_take_cached_file(mut walk: CheckWalk, slot: u64) -> Option[HostFile] {
+    for i in 0 .. list.len(walk.open_files) {
+        if walk.open_files[i].slot == slot {
+            let CheckOpenPack(file: take f, ..) = list.remove(mut walk.open_files, i)
+            return Some(take f)
+        }
+    }
+    None
+}
+
+pkg fn close_check_walk(mut walk: CheckWalk) -> Result[(), store.Error] waits {
+    let mut opened = replace(mut walk.open_files, list.new())
+    let mut first_error: Option[store.Error] = None
+    while list.len(opened) != 0 limit list.len(opened) {
+        let entry = list.pop(mut opened)
+        if let Some(CheckOpenPack(file: take f, ..)) = take entry {
+            if let Error(take e) = manifest.disk_io(host.close(take f)) {
+                if option.is_none(first_error) {
+                    first_error = Some(take e)
+                }
+            }
+        }
+    }
+    match take first_error {
+        Some(take e) => Error(take e),
+        None => Ok(()),
+    }
+}
+
+// Pre-reserves open-FD cache, repeated-stamp map, and per-pack verified frame
+// tables so single-pass verify cannot overflow a tight caller `bound bytes`.
+// Returns false (freeing partial allocations) if the caller's budget is too
+// small, letting the caller seamlessly run the bounded-memory fallback.
+pkg fn check_prepare_single_pass(mut walk: CheckWalk, list_pages: u64) -> bool {
+    let pack_count = list.len(walk.packs)
+    let fd_slots = order.min(pack_count, CHECK_OPEN_PACK_LIMIT)
+    if let Error(_) = list.try_reserve(mut walk.open_files, fd_slots) {
+        return false
+    }
+    let mut total_frames = list_pages
+    for pack in walk.packs {
+        total_frames = capture_add(total_frames, int.widen(pack.frames))
+    }
+    if let Error(_) = map.try_reserve(mut walk.seen_locations, total_frames) {
+        walk.seen_locations = map.new()
+        return false
+    }
+    if let Error(_) = list.try_reserve(mut walk.verified_frames, pack_count) {
+        walk.seen_locations = map.new()
+        walk.verified_frames = list.new()
+        return false
+    }
+    for pack in walk.packs {
+        let cap: u64 = if pack.class == 2 {
+            list_pages
+        } else {
+            int.widen(pack.frames)
+        }
+        let mut bucket: List[VerifiedFrame] = list.new()
+        if let Error(_) = list.try_reserve(mut bucket, cap) {
+            walk.seen_locations = map.new()
+            walk.verified_frames = list.new()
+            return false
+        }
+        list.push(mut walk.verified_frames, take bucket)
+    }
+    walk.single_pass = true
+    true
+}
+
+pkg fn check_pack_header_cached(
+    mut walk: CheckWalk,
+    slot: u64,
+    meta: CheckPackMeta,
+) -> Result[u64, store.Error] waits {
+    let seq = walk.packs[slot].seq
+    let class = walk.packs[slot].class
+    let path = manifest.paged_pack_path(seq)?
+    let idx = check_open_cached(mut walk, slot, path)?
+    let size = manifest.disk_io(host.stat_file(mut walk.open_files[idx].file))?.size
+    if size < 72 {
+        return Error(format.disk_fault(path, 0, Truncated))
+    }
+    let raw = manifest.read_disk_bytes(mut walk.open_files[idx].file, path, 0, 72)?
+    let header = manifest.disk_read_header(path, raw, 3, Some(seq), Some(walk.id))?
+    if header.class != format.pack_class_from_byte(class) {
+        return Error(format.disk_fault(path, 0, Header))
+    }
+    if class == 0 || class == 1 {
+        let min_size = capture_add(
+            capture_add(72u64, int.saturating_mul(16u64, int.widen(walk.packs[slot].frames))),
+            meta.expected_payload,
+        )
+        if size < min_size {
+            return Error(format.disk_fault(path, size, Truncated))
+        }
+    } else if class == 3 || class == 4 {
+        if size < meta.index_at {
+            return Error(format.disk_fault(path, size, Truncated))
+        }
+    } else if size > 72 && size - 72 < 16 {
+        return Error(format.disk_fault(path, 72, Truncated))
+    }
+    walk.packs[slot].payload_bytes = meta.index_at
+    walk.packs[slot].size = size
+    Ok(size)
+}
+
+pkg fn check_at_head_cached(
+    mut walk: CheckWalk,
+    slot: u64,
+    path: String,
+    ptr: page_layout.PagePtr,
+) -> Result[(), store.Error] waits {
+    let pack = walk.packs[slot]
+    if ptr.offset >= pack.size {
+        return Error(format.disk_fault(path, ptr.offset, Dangling(ptr.stamp)))
+    }
+    let mut at = if pack.head <= ptr.offset {
+        pack.head
+    } else {
+        72u64
+    }
+    let goal = pack.base + ptr.offset
+    let span = goal / MARK_SPAN
+    if span < list.len(walk.marks) && walk.marks[span] != UNMARKED {
+        let mark = span * MARK_SPAN + int.widen(walk.marks[span])
+        if mark <= goal && mark >= pack.base + 72 {
+            at = order.max(at, mark - pack.base)
+        }
+    }
+    if at < ptr.offset {
+        let idx = check_open_cached(mut walk, slot, path)?
+        while at < ptr.offset limit ptr.offset {
+            let head = manifest.disk_read_pack_frame_head(
+                path,
+                manifest.read_disk_bytes(mut walk.open_files[idx].file, path, at, 16)?,
+                at,
+                pack.class,
+            )?
+            at += 16 + head.size
+        }
+    }
+    if at != ptr.offset {
+        return Error(format.disk_fault(path, ptr.offset, Dangling(ptr.stamp)))
+    }
+    walk.packs[slot].head = at
+    Ok(())
+}
+
+pkg fn check_read_page_cached(
+    mut walk: CheckWalk,
+    slot: u64,
+    path: String,
+    ptr: page_layout.PagePtr,
+) -> Result[Bytes, store.Error] waits {
+    let idx = check_open_cached(mut walk, slot, path)?
+    let size = walk.packs[slot].size
+    let class = walk.packs[slot].class
+    let id = walk.id
+    if ptr.offset < size && 16 + int.widen(ptr.wire) > size - ptr.offset {
+        return Error(format.disk_fault(path, ptr.offset, Truncated))
+    }
+    capture_read_page_wire_sized(mut walk.open_files[idx].file, size, path, id, ptr, class)
+}
+
+pkg fn check_read_blob_cached(
+    mut walk: CheckWalk,
+    slot: u64,
+    path: String,
+    ptr: page_layout.PagePtr,
+    pack_class: u8,
+) -> Result[Inline[u8, 32], store.Error] waits {
+    let idx = check_open_cached(mut walk, slot, path)?
+    let size = walk.packs[slot].size
+    let index_at = walk.packs[slot].payload_bytes
+    let id = walk.id
+    let next_stamp = walk.next_stamp
+    capture_read_blob_frame_sized(
+        mut walk.open_files[idx].file,
+        size,
+        path,
+        id,
+        ptr,
+        pack_class,
+        next_stamp,
+        index_at,
+        mut walk.zstd,
+    )
+}
+
+pkg fn check_record_verified(
+    mut walk: CheckWalk,
+    slot: u64,
+    frame: VerifiedFrame,
+) -> Result[(), store.Error] {
+    types.capacity(list.try_reserve(mut walk.verified_frames[slot], 1))?
+    list.push(mut walk.verified_frames[slot], frame)
+    Ok(())
+}
+
+fn find_verified_offset(frames: List[VerifiedFrame], offset: u64) -> Option[u64] {
+    let mut lo = 0u64
+    let mut hi = list.len(frames)
+    while lo < hi limit int.saturating_sub(hi, lo) {
+        let mid = lo + (hi - lo) / 2
+        if frames[mid].offset < offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < list.len(frames) && frames[lo].offset == offset {
+        Some(lo)
+    } else {
+        None
+    }
+}
+
+fn verify_pack_index_rows(
+    dir: Dir,
+    path: String,
+    pack_size: u64,
+    mut cached_file: Option[HostFile],
+    verified: List[VerifiedFrame],
+    rows: List[manifest.CheckpointFrame],
+) -> Result[(), store.Error] waits {
+    for row in rows {
+        manifest.check_indexed_frame_bounds(path, row, pack_size)?
+        let fast_hit = match find_verified_offset(verified, row.place.offset) {
+            Some(
+                idx,
+            ) if verified[idx].wire == row.place.wire
+                && manifest.is_local_frame_digest(row.digest) => Some(idx),
+            _ => None,
+        }
+        if let Some(idx) = fast_hit {
+            if verified[idx].digest != row.digest {
+                return Error(format.disk_fault(path, row.place.offset, Checksum))
+            }
+            continue
+        }
+        if option.is_none(cached_file) {
+            cached_file = Some(check_open_pack(dir, path)?)
+        }
+        let matched = match cached_file {
+            Some(mut file) => manifest.checkpoint_wire_digest_matches(mut file, pack_size, row)?,
+            None => return Error(format.disk_fault(path, row.place.offset, Absent)),
+        }
+        if !matched {
+            return Error(format.disk_fault(path, row.place.offset, Checksum))
+        }
+    }
+    Ok(())
+}
+
+// Verifies that every reached frame in pack `slot` lies on a genuine frame
+// boundary from offset 72 to `pack.size`, sweeps only unread gap frames and
+// Tiered PACK_INDEX trailers using the cached FD, compares checkpoint index
+// digests in memory, and closes the pack's cached FD.
+pkg fn check_pack_chain_and_gaps(
+    mut walk: CheckWalk,
+    slot: u64,
+    meta: CheckPackMeta,
+    take index_rows: Option[List[manifest.CheckpointFrame]],
+) -> Result[u64, store.Error] waits {
+    let pack = walk.packs[slot]
+    let path = manifest.paged_pack_path(pack.seq)?
+    let mut verified = replace(mut walk.verified_frames[slot], list.new())
+    list.sort(
+        mut verified,
+        fn(a: VerifiedFrame, b: VerifiedFrame) -> Order {
+            order.compare(a.offset, b.offset)
+        },
+    )
+    let mut cached_file = check_take_cached_file(mut walk, slot)
+    let result: Result[u64, store.Error] = {
+        let mut fast_ok = pack.class < 3
+        let mut fast_pos = 72u64
+        let mut fast_payload = 0u64
+        if fast_ok {
+            for v in verified {
+                if v.offset != fast_pos {
+                    fast_ok = false
+                    break
+                }
+                let wire: u64 = int.widen(v.wire)
+                fast_pos = capture_add(fast_pos, 16 + wire)
+                fast_payload = capture_add(fast_payload, wire)
+            }
+            if fast_pos != pack.size {
+                fast_ok = false
+            }
+            if fast_ok && pack.class != 2 {
+                if list.len(verified) != int.widen(pack.frames)
+                    || fast_payload != meta.expected_payload {
+                    fast_ok = false
+                }
+            }
+            if fast_ok && pack.class == 2 && list.len(verified) > 4294967295 {
+                fast_ok = false
+            }
+        }
+        if fast_ok {
+            let idx_ok = match take index_rows {
+                Some(
+                    take rows,
+                ) => verify_pack_index_rows(
+                    walk.dir,
+                    path,
+                    pack.size,
+                    mut cached_file,
+                    verified,
+                    rows,
+                ),
+                None => Ok(()),
+            }
+            match take idx_ok {
+                Ok(()) => Ok(pack.size),
+                Error(take e) => Error(take e),
+            }
+        } else {
+            let Some(pack_class) = format.pack_class_from_byte(pack.class) else {
+                if let Some(take f) = replace(mut cached_file, None) {
+                    match host.close(take f) {
+                        Ok(()) | Error(_) => (),
+                    }
+                }
+                return Error(format.disk_fault(path, 0, Header))
+            }
+            let ctx = format.DiskContext(store: walk.id, role: 3, seq: pack.seq)
+            let mut chain = manifest.pack_chain_state(
+                string.from(path),
+                ctx,
+                manifest.pack_scan_indexed(pack_class, walk.next_stamp, meta.index_at),
+            )?
+            if option.is_none(cached_file) {
+                cached_file = Some(check_open_pack(walk.dir, path)?)
+            }
+            let mut pos = 72u64
+            let mut failed: Option[store.Error] = None
+            for v in verified {
+                if v.offset < pos {
+                    failed = Some(format.disk_fault(path, v.offset, Dangling(v.stamp)))
+                    break
+                }
+                if v.offset > pos {
+                    let swept = match cached_file {
+                        Some(
+                            mut file,
+                        ) => manifest.pack_chain_scrub_range(
+                            mut file,
+                            pack.size,
+                            mut chain,
+                            pos,
+                            v.offset,
+                        ),
+                        None => Error(format.disk_fault(path, pos, Absent)),
+                    }
+                    match take swept {
+                        Ok(next) => {
+                            if next != v.offset {
+                                failed = Some(format.disk_fault(path, v.offset, Dangling(v.stamp)))
+                                break
+                            }
+                            pos = next
+                        },
+                        Error(take e) => {
+                            failed = Some(take e)
+                            break
+                        },
+                    }
+                }
+                match manifest.pack_chain_record_verified(
+                    mut chain,
+                    v.offset,
+                    int.widen(v.wire),
+                    v.stamp,
+                ) {
+                    Ok(next) => {
+                        pos = next
+                    },
+                    Error(take e) => {
+                        failed = Some(take e)
+                        break
+                    },
+                }
+            }
+            if option.is_none(failed) && pos < pack.size {
+                let swept = match cached_file {
+                    Some(
+                        mut file,
+                    ) => manifest.pack_chain_scrub_range(
+                        mut file,
+                        pack.size,
+                        mut chain,
+                        pos,
+                        pack.size,
+                    ),
+                    None => Error(format.disk_fault(path, pos, Absent)),
+                }
+                match take swept {
+                    Ok(next) => {
+                        pos = next
+                    },
+                    Error(take e) => {
+                        failed = Some(take e)
+                    },
+                }
+            }
+            if option.is_none(failed) {
+                if let Error(
+                    take e,
+                ) = manifest.pack_chain_finish(
+                    chain,
+                    int.widen(pack.frames),
+                    meta.expected_payload,
+                    pos,
+                ) {
+                    failed = Some(take e)
+                }
+            }
+            if option.is_none(failed) {
+                if let Some(take rows) = take index_rows {
+                    if let Error(
+                        take e,
+                    ) = verify_pack_index_rows(
+                        walk.dir,
+                        path,
+                        pack.size,
+                        mut cached_file,
+                        verified,
+                        rows,
+                    ) {
+                        failed = Some(take e)
+                    }
+                }
+            }
+            match take failed {
+                Some(take e) => Error(take e),
+                None => Ok(pack.size),
+            }
+        }
+    }
+    let closed = match take cached_file {
+        Some(take f) => manifest.disk_io(host.close(take f)),
+        None => Ok(()),
+    }
+    let scrubbed = result?
+    closed?
+    Ok(scrubbed)
 }
 
 pkg fn check_arrive(
@@ -342,6 +853,23 @@ pkg fn check_arrive(
 ) -> Result[bool, store.Error] {
     let stamp = ptr.stamp
     let seen = check_bit(walk.visits.visited, stamp)
+    if walk.single_pass {
+        if seen {
+            if !check_bit(walk.visits.repeated, stamp) {
+                check_set_bit(mut walk.visits.repeated, stamp)
+                walk.visits.repeats += 1
+            }
+            match map.get(walk.seen_locations, stamp) {
+                Some(prev) if prev == location => (),
+                _ => return Error(format.disk_fault(path, ptr.offset, Malformed)),
+            }
+        } else {
+            types.capacity(map.try_reserve(mut walk.seen_locations, 1))?
+            map.insert(mut walk.seen_locations, stamp, location)
+        }
+        check_set_bit(mut walk.visits.visited, stamp)
+        return Ok(!seen)
+    }
     if walk.locate {
         if check_bit(walk.visits.repeated, stamp) {
             let mut lo = 0u64

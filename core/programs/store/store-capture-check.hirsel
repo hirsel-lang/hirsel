@@ -44,37 +44,21 @@ fn check_blob(
         }
     }
     let location = 4 * (walk.packs[slot].base + ptr.offset) + 3
-    let mut opened = capture.check_open_pack(walk.dir, path)?
-    capture.check_at_head(mut opened, mut walk, slot, path, ptr)?
-    let mut input = capture.check_frame_input(take opened, int.widen(ptr.wire))?
-    let Some(typed_class) = format.pack_class_from_byte(pack_class) else {
-        return Error(format.disk_fault(path, 0, Header))
+    if !walk.single_pass {
+        capture.check_at_head_cached(mut walk, slot, path, ptr)?
     }
-    let mut scanned = manifest.pack_scan_indexed(
-        typed_class,
-        walk.next_stamp,
-        walk.packs[slot].payload_bytes,
-    )
-    let mut spent = 0u64
-    let ctx = format.DiskContext(store: walk.id, role: 3, seq: ptr.pack)
-    let frame = manifest.read_pack_frame(
-        mut input,
-        path,
-        ctx,
-        mut scanned,
-        ptr.offset,
-        true,
-        mut walk.zstd,
-        mut spent,
-    )?
-    if frame.stamp != Some(ptr.stamp)
-        || frame.size != int.widen(ptr.wire)
-        || frame.logical != int.widen(ptr.len)
-        || frame.checksum != ptr.checksum {
-        return Error(format.disk_fault(path, ptr.offset, Checksum))
-    }
-    if capture.check_arrive(mut walk, path, ptr, location)? && walk.locate {
-        visit(pack_class, page_layout.blob_frame(reference), Collection, 0, false)?
+    let digest = capture.check_read_blob_cached(mut walk, slot, path, ptr, pack_class)?
+    if capture.check_arrive(mut walk, path, ptr, location)? {
+        if walk.single_pass {
+            capture.check_record_verified(
+                mut walk,
+                slot,
+                capture.VerifiedFrame(offset: ptr.offset, stamp: ptr.stamp, wire: ptr.wire, digest),
+            )?
+        }
+        if walk.locate || walk.single_pass {
+            visit(pack_class, page_layout.blob_frame(reference), Collection, 0, false)?
+        }
     }
     Ok(())
 }
@@ -113,10 +97,14 @@ fn check_page(
     }
     let location = 4 * (walk.packs[slot].base + ptr.offset) + tag
     let allow_tiered = domain == CollectionMap
-    let raw = {
-        let mut opened = capture.check_open_pack(walk.dir, path)?
-        capture.check_at_head(mut opened, mut walk, slot, path, ptr)?
-        capture.capture_read_page_wire(mut opened, path, walk.id, ptr, walk.packs[slot].class)?
+    if !walk.single_pass {
+        capture.check_at_head_cached(mut walk, slot, path, ptr)?
+    }
+    let raw = capture.check_read_page_cached(mut walk, slot, path, ptr)?
+    let digest = if walk.single_pass {
+        manifest.local_frame_digest(ptr.pack, ptr.offset, raw)
+    } else {
+        [0u8; 32]
     }
     let image = capture.capture_page_image(
         path,
@@ -133,7 +121,7 @@ fn check_page(
         // A second parent needs its own divider checked against the
         // shared child's minimum. Reuse the verified left edge without
         // charging or visiting any of the same frames twice.
-        if walk.locate && class != 2 && option.is_some(expected_level) {
+        if (walk.locate || walk.single_pass) && class != 2 && option.is_some(expected_level) {
             if height == 0 {
                 let _ = page_layout.key_at(mut minimum, image, 0)
             } else if let Some(PageEdge(first)) = page_layout.owning_edge(image, 0) {
@@ -142,9 +130,16 @@ fn check_page(
         }
         return Ok((take minimum, false))
     }
+    if walk.single_pass {
+        capture.check_record_verified(
+            mut walk,
+            slot,
+            capture.VerifiedFrame(offset: ptr.offset, stamp: ptr.stamp, wire: ptr.wire, digest),
+        )?
+    }
     let mut stale = false
     walk.visits.pages += 1
-    if walk.locate && height == 0 && class != 2 {
+    if (walk.locate || walk.single_pass) && height == 0 && class != 2 {
         let _ = page_layout.key_at(mut minimum, image, 0)
     }
     let blob_class = if class == 3 {
@@ -171,7 +166,9 @@ fn check_page(
                     stale = stale || below
                     if i == 0 {
                         minimum = take first
-                    } else if walk.locate && class != 2 && list.len(first) != 0 {
+                    } else if (walk.locate || walk.single_pass)
+                        && class != 2
+                        && list.len(first) != 0 {
                         let mut key: Bytes = list.new()
                         let _ = page_layout.key_at(mut key, image, i)
                         if page_layout.common_prefix(first, key) != list.len(key) {
@@ -184,7 +181,7 @@ fn check_page(
             None => (),
         }
     }
-    if walk.locate {
+    if walk.locate || walk.single_pass {
         visit(class, page_layout.page_frame(ptr), domain, height, stale)?
     }
     Ok((take minimum, stale))
@@ -306,12 +303,196 @@ fn ignore_frame(
     Ok(())
 }
 
+fn check_mark_single_pass(
+    visit: scoped[view] fn(
+        u8,
+        page_layout.LocatedFrame,
+        page_layout.Domain,
+        u8,
+        bool,
+    ) -> Result[(), Error] waits,
+    p: PreparedCapture,
+    take input_walk: capture.CheckWalk,
+    pack_meta: List[capture.CheckPackMeta],
+    mut summary: CheckTotals,
+    fault: scoped[view] fn(Fault) -> Result[(), Error] waits,
+) -> Result[Option[capture.CheckWalk], Error] waits {
+    let mut walk = take input_walk
+    let d = capture.prepared_dir(p.state)
+    let id = capture.prepared_id(p.state)
+    let mut index_tables: Option[
+        manifest.CheckpointIndexTables,
+    ] = match capture.prepared_manifest(p.state).checkpoint {
+        Some(index) => match manifest.open_checkpoint_index_tables(d, id, index) {
+            Ok(take tables) => Some(take tables),
+            Error(take problem) => {
+                let _ = capture.close_check_walk(mut walk)
+                check_emit(take problem, mut summary, fault)?
+                return Ok(None)
+            },
+        },
+        None => None,
+    }
+    let mut base = 0u64
+    for i in 0 .. list.len(walk.packs) {
+        walk.packs[i].base = base
+        match capture.check_pack_header_cached(mut walk, i, pack_meta[i]) {
+            Ok(size) => {
+                base = capture.capture_add(base, size)
+            },
+            Error(take problem) => {
+                if let Error(take emit_err) = check_emit(take problem, mut summary, fault) {
+                    if let Some(take t) = take index_tables {
+                        let _ = manifest.close_checkpoint_index_tables(take t)
+                    }
+                    let _ = capture.close_check_walk(mut walk)
+                    return Error(take emit_err)
+                }
+            },
+        }
+    }
+    if summary.faults != 0 {
+        if let Some(take t) = take index_tables {
+            let _ = manifest.close_checkpoint_index_tables(take t)
+        }
+        capture.close_check_walk(mut walk)?
+        return Ok(None)
+    }
+    if base > 4611686018427387903u64 {
+        if let Some(take t) = take index_tables {
+            let _ = manifest.close_checkpoint_index_tables(take t)
+        }
+        let _ = capture.close_check_walk(mut walk)
+        return Error(Full(Allocation(Capacity(requested: 18446744073709551615u64, available: 0))))
+    }
+    if let Error(take problem) = check_reachable(visit, p, mut walk) {
+        if let Some(take t) = take index_tables {
+            let _ = manifest.close_checkpoint_index_tables(take t)
+        }
+        let _ = capture.close_check_walk(mut walk)
+        check_emit(take problem, mut summary, fault)?
+        return Ok(None)
+    }
+    for i in 0 .. list.len(walk.packs) {
+        let seq = walk.packs[i].seq
+        let rows_res: Result[Option[List[manifest.CheckpointFrame]], Error] = match index_tables {
+            Some(mut tables) => manifest.checkpoint_index_pack_frames(mut tables, seq),
+            None => Ok(None),
+        }
+        let index_rows = match take rows_res {
+            Ok(take rows) => take rows,
+            Error(take problem) => {
+                if let Error(take emit_err) = check_emit(take problem, mut summary, fault) {
+                    if let Some(take t) = take index_tables {
+                        let _ = manifest.close_checkpoint_index_tables(take t)
+                    }
+                    let _ = capture.close_check_walk(mut walk)
+                    return Error(take emit_err)
+                }
+                continue
+            },
+        }
+        match capture.check_pack_chain_and_gaps(mut walk, i, pack_meta[i], take index_rows) {
+            Ok(scrubbed) => {
+                summary.scrubbed = capture.capture_add(summary.scrubbed, scrubbed)
+            },
+            Error(take problem) => {
+                if let Error(take emit_err) = check_emit(take problem, mut summary, fault) {
+                    if let Some(take t) = take index_tables {
+                        let _ = manifest.close_checkpoint_index_tables(take t)
+                    }
+                    let _ = capture.close_check_walk(mut walk)
+                    return Error(take emit_err)
+                }
+            },
+        }
+    }
+    if let Some(take tables) = take index_tables {
+        let finished = if summary.faults == 0 {
+            manifest.finish_checkpoint_index_tables(d, take tables)
+        } else {
+            manifest.close_checkpoint_index_tables(take tables)
+        }
+        if let Error(take problem) = finished {
+            let _ = capture.close_check_walk(mut walk)
+            check_emit(take problem, mut summary, fault)?
+            return Ok(None)
+        }
+    }
+    capture.close_check_walk(mut walk)?
+    if summary.faults != 0 {
+        return Ok(None)
+    }
+    Ok(Some(take walk))
+}
+
 fn check_mark(
+    visit: scoped[view] fn(
+        u8,
+        page_layout.LocatedFrame,
+        page_layout.Domain,
+        u8,
+        bool,
+    ) -> Result[(), Error] waits,
     p: PreparedCapture,
     target: Option[Dir],
     mut summary: CheckTotals,
     fault: scoped[view] fn(Fault) -> Result[(), Error] waits,
 ) -> Result[Option[capture.CheckWalk], Error] waits {
+    let mut packs = capture.check_inventory(
+        capture.prepared_dir(p.state),
+        capture.prepared_id(p.state),
+        capture.prepared_manifest(p.state),
+        capture.capture_list_slots(p.state),
+    )?
+    if option.is_none(target) {
+        let mut pack_meta: List[capture.CheckPackMeta] = list.new()
+        let meta_ready = match list.try_reserve(mut pack_meta, list.len(packs)) {
+            Ok(()) => {
+                for pack in packs {
+                    list.push(
+                        mut pack_meta,
+                        capture.CheckPackMeta(
+                            expected_payload: pack.payload_bytes,
+                            index_at: pack.size,
+                        ),
+                    )
+                }
+                true
+            },
+            Error(_) => false,
+        }
+        if meta_ready {
+            let width = capture.capture_bitmap_bytes(p.state)
+            let visits = capture.CheckVisits(
+                visited: capture.check_bitmap(width),
+                repeated: capture.check_bitmap(width),
+                repeats: 0,
+                pages: 0,
+            )
+            let mut walk = capture.CheckWalk(
+                packs: take packs,
+                marks: list.new(),
+                visits: take visits,
+                locations: list.new(),
+                locate: false,
+                single_pass: false,
+                open_files: list.new(),
+                open_cursor: 0,
+                seen_locations: map.new(),
+                verified_frames: list.new(),
+                dir: capture.prepared_dir(p.state),
+                id: capture.prepared_id(p.state),
+                next_stamp: capture.prepared_manifest(p.state).next_stamp,
+                zstd: manifest.zstd_slot(),
+            )
+            if capture.check_prepare_single_pass(mut walk, capture.prepared_lists(p.state).pages) {
+                return check_mark_single_pass(visit, p, take walk, pack_meta, mut summary, fault)
+            }
+            let capture.CheckWalk(packs: take recovered_packs, ..) = take walk
+            packs = take recovered_packs
+        }
+    }
     if let Some(index) = capture.prepared_manifest(p.state).checkpoint {
         let d = capture.prepared_dir(p.state)
         let id = capture.prepared_id(p.state)
@@ -326,12 +507,6 @@ fn check_mark(
             }
         }
     }
-    let mut packs = capture.check_inventory(
-        capture.prepared_dir(p.state),
-        capture.prepared_id(p.state),
-        capture.prepared_manifest(p.state),
-        capture.capture_list_slots(p.state),
-    )?
     let mut marks = capture.check_marks(capture.capture_mark_slots(p.state))
     let mut base = 0u64
     for i in 0 .. list.len(packs) {
@@ -362,6 +537,11 @@ fn check_mark(
         visits: take visits,
         locations: list.new(),
         locate: false,
+        single_pass: false,
+        open_files: list.new(),
+        open_cursor: 0,
+        seen_locations: map.new(),
+        verified_frames: list.new(),
         dir: capture.prepared_dir(p.state),
         id: capture.prepared_id(p.state),
         next_stamp: capture.prepared_manifest(p.state).next_stamp,
@@ -370,6 +550,7 @@ fn check_mark(
     match check_reachable(ignore_frame, p, mut walk) {
         Ok(()) => Ok(Some(take walk)),
         Error(take problem) => {
+            let _ = capture.close_check_walk(mut walk)
             check_emit(take problem, mut summary, fault)?
             Ok(None)
         },
@@ -395,7 +576,7 @@ fn check_prepared_pages(
         p.state,
         capture.capture_check_need(p.state, p.purpose == Copy),
     ) {
-        check_mark(p, target, mut summary, fault)
+        check_mark(visit, p, target, mut summary, fault)
     }
         ?=> CheckBudget
     let mut thorough = match take marked {
@@ -409,22 +590,38 @@ fn check_prepared_pages(
         summary.pages = walk.visits.pages
         summary.repeats = capture.capture_mul(16, walk.visits.repeats)
         let scratch = capture.capture_check_scratch(p.state)
-        let located = bound bytes capture.check_scope(
+        let located_scope = bound bytes capture.check_scope(
             p.state,
             capture.capture_add(scratch, summary.repeats),
         ) {
-            walk.locations = capture.check_repeat_slots(walk.visits)
-            for i in 0 .. list.len(walk.visits.visited) {
-                walk.visits.visited[i] = 0u8
+            if walk.single_pass {
+                Ok(())
+            } else {
+                walk.locations = capture.check_repeat_slots(walk.visits)
+                for i in 0 .. list.len(walk.visits.visited) {
+                    walk.visits.visited[i] = 0u8
+                }
+                walk.locate = true
+                let checked = check_reachable(visit, p, mut walk)
+                let closed = capture.close_check_walk(mut walk)
+                match checked {
+                    Ok(()) => closed,
+                    Error(take e) => Error(take e),
+                }
             }
-            walk.locate = true
-            check_reachable(visit, p, mut walk)
         }
-            ?=> |cause| CheckRepeats(Capacity(
-                requested: summary.repeats,
-                available: int.saturating_sub(cause.available, scratch),
-            ))
+        let located = match take located_scope {
+            Ok(take result) => take result,
+            Error(cause) => {
+                let _ = capture.close_check_walk(mut walk)
+                return Error(CheckRepeats(Capacity(
+                    requested: summary.repeats,
+                    available: int.saturating_sub(cause.available, scratch),
+                )))
+            },
+        }
         if let Error(take problem) = located {
+            let _ = capture.close_check_walk(mut walk)
             check_emit(take problem, mut summary, fault) ?=> CheckStore
         }
     }

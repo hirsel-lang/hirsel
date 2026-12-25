@@ -132,11 +132,11 @@ pkg fn capture_page(
     )
 }
 
-// A located PAGE frame's head and wire payload: its kind, flags against the
-// pack's class, its wire length against the pointer and its envelope check.
-// Returns the frame with its 16-byte head.
-pkg fn capture_read_page_wire(
+// A located PAGE frame's head and wire payload, using an already-verified pack
+// file size to avoid per-page `fstat` syscalls.
+pkg fn capture_read_page_wire_sized(
     mut file: HostFile,
+    size: u64,
     path: String,
     id: store.StoreId,
     ptr: page_layout.PagePtr,
@@ -146,7 +146,6 @@ pkg fn capture_read_page_wire(
     if int.widen(ptr.len) > manifest.PAGE_LIMIT || width > int.widen(ptr.len) {
         return Error(format.disk_fault(path, ptr.offset, Malformed))
     }
-    let size = manifest.disk_io(host.stat_file(mut file))?.size
     if ptr.offset > size || 16 + width > size - ptr.offset {
         return Error(format.disk_fault(path, ptr.offset, Malformed))
     }
@@ -166,6 +165,202 @@ pkg fn capture_read_page_wire(
         }
     }
     Ok(take raw)
+}
+
+// A located PAGE frame's head and wire payload: its kind, flags against the
+// pack's class, its wire length against the pointer and its envelope check.
+// Returns the frame with its 16-byte head.
+pkg fn capture_read_page_wire(
+    mut file: HostFile,
+    path: String,
+    id: store.StoreId,
+    ptr: page_layout.PagePtr,
+    class: u8,
+) -> Result[Bytes, store.Error] waits {
+    let size = manifest.disk_io(host.stat_file(mut file))?.size
+    capture_read_page_wire_sized(mut file, size, path, id, ptr, class)
+}
+
+// Verifies one located BLOB frame directly against an open cached pack FD and
+// verified pack size (zero per-blob `openat`/`fstat`/`close`), returning the
+// frame's local XXH3 wire digest computed in the same single pass.
+pkg fn capture_read_blob_frame_sized(
+    mut file: HostFile,
+    size: u64,
+    path: String,
+    id: store.StoreId,
+    ptr: page_layout.PagePtr,
+    pack_class: u8,
+    next_stamp: u64,
+    index_at: u64,
+    mut zstd: manifest.ZstdSlot,
+) -> Result[Inline[u8, 32], store.Error] waits {
+    let width: u64 = int.widen(ptr.wire)
+    let logical: u64 = int.widen(ptr.len)
+    if logical < 8 || logical > manifest.BLOB_LIMIT || width > logical {
+        return Error(format.disk_fault(path, ptr.offset, Malformed))
+    }
+    if ptr.offset >= size {
+        return Error(format.disk_fault(path, ptr.offset, Dangling(ptr.stamp)))
+    }
+    if 16 + width > size - ptr.offset {
+        return Error(format.disk_fault(path, ptr.offset, Truncated))
+    }
+    let Some(typed_class) = format.pack_class_from_byte(pack_class) else {
+        return Error(format.disk_fault(path, 0, Header))
+    }
+    let ctx = format.DiskContext(store: id, role: 3, seq: ptr.pack)
+    let mut scanned = manifest.pack_scan_indexed(typed_class, next_stamp, index_at)
+    let single_read = 16 + width <= 65536
+    let first = manifest.read_disk_bytes(
+        mut file,
+        path,
+        ptr.offset,
+        if single_read {
+            16 + width
+        } else {
+            16u64
+        },
+    )?
+    let head = list.slice(first, 0, 16)
+    let frame = manifest.disk_read_pack_frame_head(path, head, ptr.offset, pack_class)?
+    if frame.size > size - ptr.offset - 16 {
+        return Error(format.disk_fault(path, ptr.offset, Truncated))
+    }
+    if frame.kind != 0x0022
+        || frame.size != width
+        || (frame.flags & 2 != 0) != (ptr.wire < ptr.len) {
+        return Error(format.disk_fault(path, ptr.offset, Checksum))
+    }
+    let (stamp, checksum, actual_logical, wire_digest) = if frame.flags & 2 != 0 {
+        if frame.size > 8 + manifest.ZSTD1_WIRE_MAX {
+            return Error(format.disk_fault(path, ptr.offset, Malformed))
+        }
+        let (wire_digest, stamp_found, plain, logical_body) = if single_read {
+            let wire = list.slice(first, 16, 16 + width)
+            if types.capacity(format.disk_check(ctx, ptr.offset, head, wire))? != frame.checksum {
+                return Error(format.disk_fault(path, ptr.offset, Checksum))
+            }
+            let digest = manifest.local_frame_digest(ptr.pack, ptr.offset, first)
+            let logical_body = manifest.admit_pack_zstd1(path, ptr.offset, frame.kind, wire)?
+            let mut decoded: Bytes = list.new()
+            manifest.decode_zstd1(
+                path,
+                ptr.offset,
+                mut zstd,
+                list.slice(wire, 8, width),
+                logical_body,
+                mut decoded,
+            )?
+            let plain = std.check.xxh3(decoded, 0, list.len(decoded))
+            let found = manifest.scan_pack_frame(
+                mut scanned,
+                path,
+                ptr.offset,
+                frame.kind,
+                frame.flags,
+                frame.size,
+                wire,
+            )?
+            (digest, found, plain, logical_body)
+        } else {
+            let wire = manifest.read_disk_bytes(mut file, path, ptr.offset + 16, width)?
+            if types.capacity(format.disk_check(ctx, ptr.offset, head, wire))? != frame.checksum {
+                return Error(format.disk_fault(path, ptr.offset, Checksum))
+            }
+            let mut local_digest = manifest.local_frame_digest_start(
+                ptr.pack,
+                ptr.offset,
+                16 + width,
+            )
+            manifest.local_frame_digest_add(mut local_digest, head, 0, 16)
+            manifest.local_frame_digest_add(mut local_digest, wire, 0, width)
+            let digest = manifest.local_frame_digest_finish(local_digest)
+            let logical_body = manifest.admit_pack_zstd1(path, ptr.offset, frame.kind, wire)?
+            let mut decoded: Bytes = list.new()
+            manifest.decode_zstd1(
+                path,
+                ptr.offset,
+                mut zstd,
+                list.slice(wire, 8, width),
+                logical_body,
+                mut decoded,
+            )?
+            let plain = std.check.xxh3(decoded, 0, list.len(decoded))
+            let found = manifest.scan_pack_frame(
+                mut scanned,
+                path,
+                ptr.offset,
+                frame.kind,
+                frame.flags,
+                frame.size,
+                wire,
+            )?
+            (digest, found, plain, logical_body)
+        }
+        (stamp_found, plain, 8 + logical_body, wire_digest)
+    } else if single_read {
+        let payload = list.slice(first, 16, 16 + width)
+        if types.capacity(format.disk_check(ctx, ptr.offset, head, payload))? != frame.checksum {
+            return Error(format.disk_fault(path, ptr.offset, Checksum))
+        }
+        let digest = manifest.local_frame_digest(ptr.pack, ptr.offset, first)
+        let plain = std.check.xxh3(payload, 8, width)
+        let found = manifest.scan_pack_frame(
+            mut scanned,
+            path,
+            ptr.offset,
+            frame.kind,
+            frame.flags,
+            frame.size,
+            list.slice(payload, 0, order.min(8u64, width)),
+        )?
+        (found, plain, width, digest)
+    } else {
+        let mut envelope = manifest.disk_allocation(
+            scoped fn() -> Result[std.check.Xxh3, store.Error] {
+                types.capacity(format.disk_check_start(ctx, ptr.offset, head))
+            },
+        )?
+        let mut local_digest = manifest.local_frame_digest_start(ptr.pack, ptr.offset, 16 + width)
+        manifest.local_frame_digest_add(mut local_digest, head, 0, 16)
+        let mut plain = std.check.start()
+        let mut stamp_bytes: Bytes = list.with_capacity(8)
+        let mut done = 0u64
+        while done < width limit width {
+            let part = order.min(65536u64, width - done)
+            let chunk = manifest.read_disk_bytes(mut file, path, ptr.offset + 16 + done, part)?
+            std.check.add(mut envelope, chunk, 0, part)
+            manifest.local_frame_digest_add(mut local_digest, chunk, 0, part)
+            if done == 0 {
+                let take_s = order.min(8u64, part)
+                list.append(mut stamp_bytes, list.slice(chunk, 0, take_s))
+                if part > 8 {
+                    std.check.add(mut plain, chunk, 8, part)
+                }
+            } else {
+                std.check.add(mut plain, chunk, 0, part)
+            }
+            done += part
+        }
+        if std.check.finish(envelope) != frame.checksum {
+            return Error(format.disk_fault(path, ptr.offset, Checksum))
+        }
+        let found = manifest.scan_pack_frame(
+            mut scanned,
+            path,
+            ptr.offset,
+            frame.kind,
+            frame.flags,
+            frame.size,
+            stamp_bytes,
+        )?
+        (found, std.check.finish(plain), width, manifest.local_frame_digest_finish(local_digest))
+    }
+    if stamp != Some(ptr.stamp) || actual_logical != logical || checksum != ptr.checksum {
+        return Error(format.disk_fault(path, ptr.offset, Checksum))
+    }
+    Ok(wire_digest)
 }
 
 // The page a checked frame holds: decoded from Zstd1 when its wire is
