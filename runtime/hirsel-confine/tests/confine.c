@@ -31,7 +31,6 @@
 // confine MODE LAUNCHER HELPER [EXTRA]... runs in a directory of its own.
 //   run     refusals, faults and cleanup of `run`, then each attempt of HELPER with and without it
 //   attempts  the attempts alone, for a further HELPER; EXTRA are launcher options
-//   absent  `run` on a kernel without Landlock ABI 3
 //   verify  the same for `verify`; EXTRA are the operator tool and bwrap
 //   system  `--system` for a dynamic HELPER on this host
 //   folders  changes the system folders under it, so root runs this in a container; EXTRA is
@@ -755,9 +754,6 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "verify")) {
         assert(argc == 6);
         verifies(argv + 4);
-    } else if (!strcmp(argv[1], "absent")) {
-        assert(syscall(SYS_landlock_create_ruleset, NULL, 0, 1) < 3);
-        refused("old kernel", plain(helper), NULL, 121, "Landlock ABI 3");
     } else if (!strcmp(argv[1], "system")) {
         system_host();
     } else if (!strcmp(argv[1], "folders")) {

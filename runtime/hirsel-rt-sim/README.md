@@ -1,59 +1,5 @@
 # Direct simulation
 
-## Entry providers
-
-Build the guest's arguments in a test wrapper with Tasks and the selected
-seed. Omit host Dir, Net and Random from the launch requirements. Direct
-rejects them before guest entry when simulation controls are set. Grant
-construction happens earlier and can already open a host directory.
-
-The [provider helpers](providers.hirsel) use independent seeded plans.
-Keep the server tasks alive while the guest runs. Drop client handles and
-join the servers at quiescence.
-
-* `sim.start_udp(tasks, seed, std.sim.udp.defaults(), queue_bytes)` starts
-  `std.sim.udp.start` on a fresh world and returns its Net, Clock and task.
-* `sim.start_tcp(tasks, seed, clock, take network, queue_bytes, bytes server_bytes)`
-  runs `std.sim.net.serve` on a separate `provide.net` port. Construct the
-  network with `std.sim.net.new(std.sim.net.defaults())`. Apply grant
-  restrictions to the returned Net before passing it to the guest.
-* Use the UDP world's Clock for its clients. Without UDP, a wrapper can
-  create a clock with `std.sim.world.new(seed, 0, 0)`. Drive that world
-  when using timed operations. TCP and UDP each require their own Net.
-  A wrapper needing both protocols on one Net needs a combined server.
-* `sim.start_disk(tasks, seed, clock, queue_bytes, bytes server_bytes)`
-  starts `std.sim.fs.serve` with an empty image and returns a Dir and task.
-* `sim.guest_random(seed)` returns a seeded Random. Direct's entry Clock
-  and telemetry stamps read the scheduler's virtual time. The launcher
-  may attach an in-memory observer. Without one telemetry writes are discarded.
-
-## Systematic schedules
-
-`sim.explore(seed, config, build, delays, trials, run)` starts a fresh
-traced world for each schedule. The callback recreates its inputs,
-drives the world and returns `sim.Observation(output, cause)`. Include
-the externally visible results in `output` and return a specific cause
-for a failed invariant. Keep the provider and fault setup fixed.
-
-At each turn the chooser exposes ready Units and FIFO lane heads, or
-only overdue heads when the profile requires delivery. The previous
-Unit is preferred when ready and eligible. Otherwise the first legal
-move is preferred. Each remaining position in a simultaneous event
-group is a separate choice, including timer and wall-clock ties.
-A branch changes one choice after the last deviation and follows legal
-defaults thereafter. The queue visits paths in increasing deviation order.
-
-`Closed` means the finite tree ended. `Bound` leaves branches above the
-declared deviation limit. `Cutoff` means the search did not finish.
-`Failure(cause, token)` requires a fresh exact replay with matching
-observations, legal choices, provider evidence, trace and complete script.
-`Drift` withholds the token. Raw sparse replay follows explicit overrides,
-so it alone cannot establish that a path obeys the profile.
-
-`Campaign.counts` separates paths selected, worlds started, observations
-completed, witness replays and their successes, and pending branches.
-`search` keeps these for both this explorer and `hirsel test --explore`.
-
 ## Blocked tasks and virtual time
 
 A simulated child schedules only tasks that can use a turn. The
