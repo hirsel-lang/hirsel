@@ -13,14 +13,13 @@ pub type Account {
 }
 
 /// The stages of a test run that reports them.
-pub type Observed {
-    on: bool,
+pub type Observed = Unobserved | Observing(ActiveObservation)
+
+pub type ActiveObservation {
     at: u64,
     all: Account,
-    // One for each launch the plan chose. A launch that recorded passes answered built none.
-    programs: List[Account],
-    // Whether the last of them is still at work.
-    open: bool,
+    completed: List[Account],
+    open: Option[Account],
     // What the command chose to test, as `plan_digest` hashes it.
     plan: Bytes,
 }
@@ -60,7 +59,7 @@ pub fn new_progress(pid: u64) -> Progress {
         failed: false,
         history_fault: None,
         full_ns: 0,
-        observed: unobserved(),
+        observed: Unobserved,
         notes: "",
         libraries: native.no_libraries(),
         later: [],
@@ -85,15 +84,11 @@ fn history(
     }
 }
 
-pub fn unobserved() -> Observed {
-    Observed(
-        on: false,
-        at: 0,
-        all: account(0, compile_stats.no_check_stats()),
-        programs: [],
-        open: false,
-        plan: [],
-    )
+fn observing(o: Observed) -> bool {
+    match view o {
+        Unobserved => false,
+        Observing(_) => true,
+    }
 }
 
 fn account(started: u64, take check: compile_stats.CheckStats) -> Account {
@@ -107,71 +102,89 @@ fn account(started: u64, take check: compile_stats.CheckStats) -> Account {
 }
 
 fn observed_now(mut o: Observed) -> u64 {
-    compile_stats.instant(mut o.all.check.sections)
+    let Observing(take mut active) = replace(mut o, Unobserved) else {
+        return 0
+    }
+    let now = compile_stats.instant(mut active.all.check.sections)
+    o = Observing(take active)
+    now
 }
 
 fn observe_tier(mut o: Observed, take tier: build_report.Tier) {
-    if !o.on {
+    let Observing(take mut active) = replace(mut o, Unobserved) else {
         return
     }
-    if o.open {
-        let n = list.len(o.programs)
-        list.push(mut o.programs[n - 1].cache, clone(tier))
+    if let Some(take mut current) = replace(mut active.open, None) {
+        list.push(mut current.cache, clone(tier))
+        active.open = Some(take current)
     }
-    list.push(mut o.all.cache, take tier)
+    list.push(mut active.all.cache, take tier)
+    o = Observing(take active)
 }
 
 fn observe_check(mut o: Observed, take stats: compile_stats.CheckStats, name: String) {
-    if !o.on {
+    let Observing(take mut active) = replace(mut o, Unobserved) else {
         return
     }
-    if o.open {
-        let n = list.len(o.programs)
-        compile_stats.join(mut o.programs[n - 1].check, clone(stats), name)
+    if let Some(take mut current) = replace(mut active.open, None) {
+        compile_stats.join(mut current.check, clone(stats), name)
+        active.open = Some(take current)
     }
-    compile_stats.join(mut o.all.check, take stats, name)
+    compile_stats.join(mut active.all.check, take stats, name)
+    o = Observing(take active)
 }
 
 // Adds work outside a check, which `timed` measured.
 fn observe_sections(mut o: Observed, timed: compile_stats.Sections) {
-    if !o.on {
+    let Observing(take mut active) = replace(mut o, Unobserved) else {
         return
     }
-    list.append(mut o.all.check.sections.clocks, timed.clocks)
+    list.append(mut active.all.check.sections.clocks, timed.clocks)
     for section in timed.done {
-        list.push(mut o.all.check.sections.done, clone(section))
-        if o.open {
-            let n = list.len(o.programs)
-            list.push(mut o.programs[n - 1].check.sections.done, clone(section))
-        }
+        list.push(mut active.all.check.sections.done, clone(section))
     }
+    if let Some(take mut current) = replace(mut active.open, None) {
+        for section in timed.done {
+            list.push(mut current.check.sections.done, clone(section))
+        }
+        active.open = Some(take current)
+    }
+    o = Observing(take active)
+}
+
+fn record_work(mut o: Observed, add: scoped fn(mut compile_stats.TestWork)) {
+    let Observing(take mut active) = replace(mut o, Unobserved) else {
+        return
+    }
+    add(mut active.all.work)
+    if let Some(take mut current) = replace(mut active.open, None) {
+        add(mut current.work)
+        active.open = Some(take current)
+    }
+    o = Observing(take active)
 }
 
 fn observe_test(mut o: Observed, startup_ns: u64, body_ns: u64) {
-    o.all.work.startup_ns += startup_ns
-    o.all.work.body_ns += body_ns
-    o.all.work.count += 1
-    if o.open {
-        let n = list.len(o.programs)
-        o.programs[n - 1].work.startup_ns += startup_ns
-        o.programs[n - 1].work.body_ns += body_ns
-        o.programs[n - 1].work.count += 1
-    }
+    record_work(
+        mut o,
+        scoped fn(mut work: compile_stats.TestWork) {
+            work.startup_ns += startup_ns
+            work.body_ns += body_ns
+            work.count += 1
+        },
+    )
 }
 
 // The tests of one dispatch ran from `from` to `ended`, and their directories went by `now`.
 fn observe_dispatch(mut o: Observed, from: u64, ended: u64) {
-    if !o.on {
-        return
-    }
     let now = observed_now(mut o)
-    list.push(mut o.all.work.tests, (from, ended))
-    list.push(mut o.all.work.cleanup, (ended, now))
-    if o.open {
-        let n = list.len(o.programs)
-        list.push(mut o.programs[n - 1].work.tests, (from, ended))
-        list.push(mut o.programs[n - 1].work.cleanup, (ended, now))
-    }
+    record_work(
+        mut o,
+        scoped fn(mut work: compile_stats.TestWork) {
+            list.push(mut work.tests, (from, ended))
+            list.push(mut work.cleanup, (ended, now))
+        },
+    )
 }
 
 /// Starts the account of a test run and the launcher's record of it, when it is reported or
@@ -184,32 +197,47 @@ pub fn observe_tests(
     if report.profile || report.phases || trace || metrics {
         let _ = generation_platform.start_trace(trace)
     }
-    let mut out = unobserved()
-    if report.phases || trace || metrics {
-        out.on = true
-        out.all.check = compile_stats.check_stats(true)
-        let now = observed_now(mut out)
-        out.at = now
-        out.all.started = now
+    if !report.phases && !trace && !metrics {
+        return Unobserved
     }
-    take out
+    let mut check = compile_stats.check_stats(true)
+    let now = compile_stats.instant(mut check.sections)
+    Observing(ActiveObservation(
+        at: now,
+        all: account(now, take check),
+        completed: [],
+        open: None,
+        plan: [],
+    ))
 }
 
-fn end_stage(mut o: Observed, name: String, now: u64) {
-    if !o.on || now < o.at {
+fn end_stage(mut active: ActiveObservation, name: String, now: u64) {
+    if now < active.at {
         return
     }
-    list.push(mut o.all.phases, (clone(name), now - o.at))
-    if o.open {
-        let n = list.len(o.programs)
+    let elapsed = now - active.at
+    list.push(mut active.all.phases, (clone(name), elapsed))
+    if let Some(take mut current) = replace(mut active.open, None) {
         // A launch reads the recorded passes before it builds anything.
         if name == "lookup" || name == "wait" {
-            o.programs[n - 1].started = now
+            current.started = now
         } else {
-            list.push(mut o.programs[n - 1].phases, (clone(name), now - o.at))
+            list.push(mut current.phases, (clone(name), elapsed))
         }
+        active.open = Some(take current)
     }
-    o.at = now
+    active.at = now
+}
+
+fn close_program(mut active: ActiveObservation) {
+    if let Some(take one) = replace(mut active.open, None) {
+        list.push(mut active.completed, take one)
+    }
+}
+
+fn stage_now(mut active: ActiveObservation, name: String) {
+    let now = compile_stats.instant(mut active.all.check.sections)
+    end_stage(mut active, name, now)
 }
 
 /// Ends the stage that began when the last one did.
@@ -218,20 +246,19 @@ pub fn observe_stage(mut progress: Progress, name: String) {
 }
 
 fn observe_plan(mut o: Observed, name: String) {
-    if o.on {
-        let now = observed_now(mut o)
-        end_stage(mut o, name, now)
+    if let Observing(take mut active) = replace(mut o, Unobserved) {
+        stage_now(mut active, name)
+        o = Observing(take active)
     }
 }
 
 // What came before a launch's first stage is the plan.
 fn observe_member(mut progress: Progress) {
-    progress.observed.open = false
-    observe_stage(mut progress, "plan")
-    if progress.observed.on {
-        let at = progress.observed.at
-        list.push(mut progress.observed.programs, account(at, compile_stats.check_stats(true)))
-        progress.observed.open = true
+    if let Observing(take mut active) = replace(mut progress.observed, Unobserved) {
+        close_program(mut active)
+        stage_now(mut active, "plan")
+        active.open = Some(account(active.at, compile_stats.check_stats(true)))
+        progress.observed = Observing(take active)
     }
 }
 
@@ -251,7 +278,7 @@ pub fn observe_passes(mut progress: Progress, prepared: Prepared) {
     let Tests(names, _, _) = view prepared.invocation else {
         return
     }
-    if !progress.observed.on || list.is_empty(names) {
+    if !observing(progress.observed) || list.is_empty(names) {
         return
     }
     let Some(store) = view prepared.store else {
@@ -293,8 +320,11 @@ pub fn observe_passes(mut progress: Progress, prepared: Prepared) {
 
 /// Ends the tests of a launch, and the launch.
 pub fn observe_ran(mut progress: Progress) {
-    observe_stage(mut progress, "run")
-    progress.observed.open = false
+    if let Observing(take mut active) = replace(mut progress.observed, Unobserved) {
+        stage_now(mut active, "run")
+        close_program(mut active)
+        progress.observed = Observing(take active)
+    }
 }
 
 fn stage_start(progress: Progress) -> u64 waits {
@@ -324,8 +354,11 @@ fn stage(mut progress: Progress, name: String, mut at: u64) -> Result[(), Prepar
 }
 
 fn observe_mark(mut o: Observed, name: String, at: u64, cpu: u64, rss: (u64, u64)) {
-    compile_stats.sampled(mut o.all.check.sections, at, cpu, rss)
-    end_stage(mut o, name, at)
+    if let Observing(take mut active) = replace(mut o, Unobserved) {
+        compile_stats.sampled(mut active.all.check.sections, at, cpu, rss)
+        end_stage(mut active, name, at)
+        o = Observing(take active)
+    }
 }
 
 // A walk that interleaved lowering with codegen reports both as one codegen stage.
@@ -334,12 +367,11 @@ fn emit_stages(
     marks: native.Marks,
     mut at: u64,
 ) -> Result[(), PrepareError] waits {
-    let from = if progress.observed.on {
-        progress.observed.at
-    } else {
-        at
+    let from = match view progress.observed {
+        Observing(active) => active.at,
+        Unobserved => at,
     }
-    if progress.pid == 0 && !progress.observed.on || marks.encoded < from {
+    if progress.pid == 0 && !observing(progress.observed) || marks.encoded < from {
         return stage(mut progress, "codegen", mut at)
     }
     if marks.lowered >= from {
@@ -375,7 +407,7 @@ fn observed_check(
     mut keys: Option[check.Checkpoint],
     mut saved: SavedCheck,
 ) -> Result[check.Checked, check.Refusal] waits {
-    let mut sections = compile_stats.sections(progress.observed.on)
+    let mut sections = compile_stats.sections(observing(progress.observed))
     let began = compile_stats.instant(mut sections)
     let mut stats = compile_stats.begun(take sections, began)
     if option.is_none(view keys) {
@@ -451,7 +483,7 @@ fn shared_finish_ready(
     mut keys: Option[check.Checkpoint],
     mut progress: Progress,
 ) -> Result[check.Checked, check.Refusal] waits {
-    let mut sections = compile_stats.sections(progress.observed.on)
+    let mut sections = compile_stats.sections(observing(progress.observed))
     let began = compile_stats.instant(mut sections)
     let mut stats = compile_stats.begun(take sections, began)
     let (take next, take around) = check.shared_keys_and_around(progress.shared, entry)
@@ -485,7 +517,7 @@ fn shared_finish(
         && !check.keep_shared_tests(input, mut m, mut entry, progress.shared.tests) {
         fail("a test of this run is gone")
     }
-    let mut sections = compile_stats.sections(progress.observed.on)
+    let mut sections = compile_stats.sections(observing(progress.observed))
     let began = compile_stats.instant(mut sections)
     let mut stats = compile_stats.begun(take sections, began)
     let next = check.checkpoint_input(m, Some(clone(entry)))
@@ -532,9 +564,13 @@ fn leave_module(
 ) {
     if !list.is_empty(progress.later) && check.lacks_module(progress.shared) {
         progress.shared.module = Some(take m)
-        if let Tests(_, _, opts) = view request.invocation
-            && option.is_none(view request.native.starts) {
-            progress.shared_inputs = Some(SharedInputs(
+        if let Tests(
+            _,
+            _,
+            opts,
+        ) = view request.invocation && option.is_none(view request.native.starts) {
+            progress
+                .shared_inputs = Some(SharedInputs(
                 options: plan_options(opts),
                 input: take input,
                 standard: take standard,
@@ -568,55 +604,57 @@ fn put_plan(mut plan: Bytes, text: String) {
 /// Adds what the command chose to test to its account: the settings and fixtures by name, and the
 /// tests of each launch in order. A saved pass, the cache and the number of jobs are no part of it.
 pub fn observe_requests(mut o: Observed, settings: List[String], requests: List[Request]) {
-    if !o.on {
+    let Observing(take mut active) = replace(mut o, Unobserved) else {
         return
     }
     for text in settings {
         // These choose where the run works and what it reuses, and nothing about what it tests.
         if !list.contains(["--no-cache", "--rerun", "--local"], text) {
-            put_plan(mut o.plan, text)
+            put_plan(mut active.plan, text)
         }
     }
     for request in requests {
         let Tests(names, fixtures, options) = view request.invocation else {
             continue
         }
-        put_plan(mut o.plan, "launch")
-        put_plan(mut o.plan, request.member)
-        put_plan(mut o.plan, compiler_flags_core.native_identity(request.native))
+        put_plan(mut active.plan, "launch")
+        put_plan(mut active.plan, request.member)
+        put_plan(mut active.plan, compiler_flags_core.native_identity(request.native))
         let runs = match options.runs {
             Once => "once",
             Seeded(first: first, count: count) => "seeds \(first) \(count)",
         }
-        put_plan(mut o.plan, "\(runs) \(request.include_cases) \(options.inputs.fail_fast)")
+        put_plan(mut active.plan, "\(runs) \(request.include_cases) \(options.inputs.fail_fast)")
         if let Some(n) = request.native.workers {
-            put_plan(mut o.plan, "workers \(n)")
+            put_plan(mut active.plan, "workers \(n)")
         }
         for name in names {
-            put_plan(mut o.plan, name)
+            put_plan(mut active.plan, name)
         }
-        put_plan(mut o.plan, "fixtures")
+        put_plan(mut active.plan, "fixtures")
         for name in fixtures {
-            put_plan(mut o.plan, name)
+            put_plan(mut active.plan, name)
         }
     }
+    o = Observing(take active)
 }
 
 /// Adds every test, case and seed the command reported on, in the order of the report and without
 /// what came of it.
 pub fn observe_results(mut o: Observed, results: List[evaluator.test_report.TestResult]) {
-    if !o.on {
+    let Observing(take mut active) = replace(mut o, Unobserved) else {
         return
     }
-    put_plan(mut o.plan, "results")
+    put_plan(mut active.plan, "results")
     for result in results {
-        put_plan(mut o.plan, result.name)
+        put_plan(mut active.plan, result.name)
         let seed = match result.seed {
             Some(n) => "\(n)",
             None => "",
         }
-        put_plan(mut o.plan, "\(seed) \(result.suite) \(option.is_some(view result.refusal))")
+        put_plan(mut active.plan, "\(seed) \(result.suite) \(option.is_some(view result.refusal))")
     }
+    o = Observing(take active)
 }
 
 // The JSON members of one account, each led by a comma, and its text.
@@ -660,16 +698,16 @@ pub fn finish_observed(
     metrics: Option[String],
     mut progress: Progress,
 ) -> Result[(String, String), String] waits {
-    if !progress.observed.on {
+    let Observing(take mut active) = replace(mut progress.observed, Unobserved) else {
         return Ok(("", ""))
     }
-    progress.observed.open = false
-    observe_stage(mut progress, "report")
-    let all = view progress.observed.all
+    close_program(mut active)
+    stage_now(mut active, "report")
+    let all = view active.all
     let clocks = view all.check.sections
-    let (mut stages, elapsed, cpu) = account_rows(all, clocks, progress.observed.at)
+    let (mut stages, elapsed, cpu) = account_rows(all, clocks, active.at)
     let mut programs: List[(Account, List[compile_stats.StageRow], u64, Option[u64])] = []
-    for one in progress.observed.programs {
+    for one in active.completed {
         // Only a launch that built a program read its inputs.
         if list.is_empty(one.phases) || one.phases[0].0 != "inputs" {
             continue
@@ -715,7 +753,7 @@ pub fn finish_observed(
     for (name, ns) in build_report.by_name(all.phases) {
         string.push(mut text, "phase \(name) \(ns) ns\n")
     }
-    let plan = std.sha256.hex(progress.observed.plan)
+    let plan = std.sha256.hex(active.plan)
     string.push(mut json, "\(members_json),\"total\":{\(total_json(elapsed, cpu))}")
     string.push(mut json, ",\"plan_digest\":\"\(plan)\"")
     string.push(mut text, "\(members_text)total \(total_text(elapsed, cpu))plan_digest=\(plan)\n")
