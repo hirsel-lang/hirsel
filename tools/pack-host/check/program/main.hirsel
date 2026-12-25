@@ -14,6 +14,55 @@ type Serving {
     revision: Digest,
 }
 
+// entry_annex has already decoded main. Recover its complete StaticFn identity,
+// including the signature, without walking any of the other function bodies.
+fn factory_literal(
+    raw: Bytes,
+    path: String,
+    mut d: admission.publication.Debit,
+) -> Result[Bytes, admission.publication.AdmissionError] {
+    let m = admission.publication.reread_body(raw, mut d)?
+    let prefix = string.as_bytes("\x03\(path)(")
+    for item in m.statics {
+        if let admission.publication.StaticBytesLiteral = item.kind {
+            // Static tag, u32 alignment, canonical ULEB byte count, then the literal.
+            let mut at = item.wire.start + 5
+            while raw[at] >= 128 {
+                at += 1
+            }
+            let name = list.slice(raw, at + 1, item.wire.end)
+            if list.starts_with(name, prefix) {
+                return Ok(clone(name))
+            }
+        }
+    }
+    Error(admission.publication.Binding("missing factory descriptor"))
+}
+
+fn factory_name(
+    c: admission.publication.Candidate,
+    main: Digest,
+    path: String,
+    mut d: admission.publication.Debit,
+) -> Result[Bytes, admission.publication.AdmissionError] {
+    for pair in c.recipe.bodies {
+        if pair.body.hash != main {
+            continue
+        }
+        if pair.pack == 0 {
+            return factory_literal(admission.publication.member(c, 0, pair.body)?, path, mut d)
+        }
+        let obj = view c.recipe.packs[pair.pack - 1]
+        let payload = admission.publication.member(c, 0, obj)?
+        let raw = admission.publication.inflate_pack(payload, obj.hash, mut d)?
+        let pack = admission.publication.decode_pack(take raw, mut d)?
+        let at = admission.publication.pack_entry(pack, main)?
+        let body = admission.publication.unpack_body(pack, at, pair.body, mut d)?
+        return factory_literal(body, path, mut d)
+    }
+    Error(admission.publication.Missing(admission.publication.digest_key(main)))
+}
+
 fn release(root: Dir, recipe: Digest, size: u64, decoded: u64) -> Result[Serving, String] waits {
     let limits = admission.publication.Limits(
         recipe_bytes: size,
@@ -35,21 +84,57 @@ fn release(root: Dir, recipe: Digest, size: u64, decoded: u64) -> Result[Serving
     }
     let c = admission.publication.read_loose_recipe(take raw, get, mut d)
         ?=> |e| admission.publication.publication_error(e)
-    let no_index = scoped fn(
-        _: String,
-        _: String,
-        _: u64,
-        _: u64,
-    ) -> Result[Bytes, compiler.PreparedIndexError] waits {
-        Error(PreparedDigest)
+    // read_loose_recipe authenticates the sole recipe (kind 3) against the root.
+    // Recheck its loose objects here. Full closure admission ran at publication.
+    for part in c.rows {
+        if part.key.kind == 3 {
+            continue
+        }
+        let raw = list.slice(c.frame, part.start, part.end)
+        let hash = admission.publication.object_hash(part.key.kind, raw)
+            ?=> |e| admission.publication.publication_error(e)
+        if hash != part.key.digest {
+            return Error("object hash")
+        }
     }
-    let checked = admission.publication.reached_serving(c, no_index, mut d)
-        ?=> |e| admission.publication.publication_error(e)
+    if !list.is_empty(c.recipe.foreign_modules)
+        || !list.is_empty(c.recipe.archives)
+        || !list.is_empty(c.recipe.prepared) {
+        return Error("unsupported serving input")
+    }
     let launch = view c.recipe.launch
-    if option.is_none(checked.place) || launch.n_place == 0 || launch.n_place > launch.root_limit {
+    for grant in launch.grants {
+        if let admission.publication.ForeignGrant(..) = view grant {
+            return Error("foreign input in a serving pack")
+        }
+    }
+    if launch.n_place == 0 || launch.n_place > launch.root_limit {
         return Error("not a serving Place")
     }
-    let annex = admit_serving.entry_annex(c, checked.main_body, mut d)
+    let mut factory: Option[(String, Digest)] = None
+    for i in 0u64 .. list.len(c.recipe.exports) {
+        let e = view c.recipe.exports[i]
+        if i > 0 && e.name == c.recipe.exports[i - 1].name {
+            return Error("duplicate export")
+        }
+        if let admission.publication.Place(links) = view e.role {
+            if e.name != "main" {
+                return Error("unexpected Place export")
+            }
+            factory = Some((clone(links[2].identity.definition), links[2].address))
+        } else if let admission.publication.Program = view e.role {
+            return Error("not a serving Place")
+        }
+    }
+    let Some((take name, address)) = factory else {
+        return Error("not a serving Place")
+    }
+    let Some(main) = admission.publication.serving_body_hint(c, mut d) else {
+        return Error("missing main body")
+    }
+    let annex = admit_serving.entry_annex(c, main, mut d)
+        ?=> |e| admission.publication.publication_error(e)
+    let identity = factory_name(c, main, name, mut d)
         ?=> |e| admission.publication.publication_error(e)
     let Some(params) = view annex.parameters else {
         return Error("missing main parameters")
@@ -64,19 +149,16 @@ fn release(root: Dir, recipe: Digest, size: u64, decoded: u64) -> Result[Serving
     let plan = admit_serving.launch_plan(launch, params, true, validate)
         ?=> |e| admission.publication.publication_error(e)
     let bindings = slot_bindings(plan)?
-    let admission.publication.Place(links) = view c.recipe.exports[checked.serve_row].role else {
-        return Error("missing factory")
-    }
     let domain = b"hirsel.code-revision.v2"
     let mut revision: Bytes = []
     list.put_word_le(mut revision, list.len(domain))
     list.append(mut revision, domain)
     list.put_word_le(mut revision, 32u64)
-    list.append(mut revision, inline.as_list(links[2].address))
+    list.append(mut revision, inline.as_list(address))
     Ok(Serving(
         launch: clone(launch),
         bindings: take bindings,
-        factory: clone(checked.place_names[3]),
+        factory: take identity,
         revision: std.sha256.hash(revision),
     ))
 }
@@ -114,6 +196,7 @@ fn load(root: Dir, hash: Digest, serving: Serving) -> Result[Bytes, String] wait
         || m.header.data_align > 4096 {
         return Error("wrong serving module ABI")
     }
+    served(m.imports)?
     let Some((table, _)) = mod.mod_format.bindings(m)? else {
         return Error("no activation table")
     }

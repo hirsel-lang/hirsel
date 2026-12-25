@@ -15,19 +15,10 @@ helpers:
 	cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel $(CHECK)/mod/
 	$(HIRSEL) build $(CHECK)/program --frozen --target $(TRIPLE) --runtime $(SHELL_IMAGE) \
 	    --dir . --grant Stdout --grant Stderr -o $(OUT)/pack-check
-	# Keep ABI row numbers even for imports the serving worker refuses.
-	nm -g --defined-only $(DIRECT)/runtime.o | awk '{print $$NF}' > $(OUT)/available
-	awk -F'"' 'NR==FNR {symbols[$$1]=1;next} /Row\(symbol:/ { \
-	    name=$$2; if ((name in symbols) && !/class: (Foreign|Exec)/) { \
-	        if (name ~ /^hirsel_core_(host_io|host_op|telemetry_emit|telemetry_open|telemetry_close|telemetry_add)$$/) sub(/^hirsel_core_/, "hirsel_core_pack_", name); \
-	        print "extern fn "name"() noalloc"; a[n++]=name \
-	    } else a[n++]="0" \
-	} END { print "const pack_rows: Inline[u64, "n"] = ["; for(i=0;i<n;i++)print a[i]","; \
-	    print "]\n@private_kernel\npub fn hirsel_core_pack_rows() -> u64 noalloc { rt.global(pack_rows) }" \
-	}' $(OUT)/available compiler/hirsel-packed-place/rows.hirsel > $(OUT)/rows.hirsel
+	awk -f $(PACK)/worker/rows.awk $(PACK)/check/program/pool_rows.hirsel compiler/hirsel-packed-place/rows.hirsel > $(OUT)/rows.hirsel
 	$(BUILD) $(OUT)/rows.hirsel > $(OUT)/rows.o
 	$(BUILD) $(DIRECT)/kernel.hirsel $(PACK)/worker/{interrupt,memory}.hirsel > $(OUT)/kernel.o
-	$(BUILD) $(DIRECT)/capabilities.hirsel $(PACK)/worker/{slot,orders,bindings,output}.hirsel > $(OUT)/capabilities.o
+	$(BUILD) $(DIRECT)/capabilities.hirsel $(PACK)/worker/{slot,orders,bindings,output,leaves}.hirsel > $(OUT)/capabilities.o
 	$(RT_BUILD) --runtime-link --target=$(TARGET) --emit=program hirsel_core_pack_main \
 	    $(OUT)/kernel.o $(DIRECT)/platform.o $(OUT)/capabilities.o $(DIRECT)/core.o $(OUT)/rows.o > $(OUT)/pack-worker
 	chmod 500 $(OUT)/pack-worker $(OUT)/pack-check
@@ -45,3 +36,31 @@ assembly: assembly-sources
 	$(KIT_HIRSEL) build $(ASSEMBLY)/program --frozen --target $(TRIPLE) --grant Exec=host -o $(OUT)/assembly-worker
 	$(KIT_HIRSEL) build $(ASSEMBLY)/hirsel-packed-place --frozen --target $(TRIPLE) -o $(OUT)/packed-place
 	chmod 500 $(OUT)/assembly-worker $(OUT)/packed-place
+
+# Run in the state directory published by the serving fixture.
+.PHONY: launch-laws
+launch-laws:
+	@set -eu -o pipefail; \
+	read -r _ _ key _ < keys; \
+	record=$$(od -An -v -tx1 "objects/assemblies/$$key" | tr -d ' \n'); \
+	recipe=$${record:0:64}; image=$${record:128:64}; bounds=$${record:256:32}; \
+	read -r missing mismatch wrong program body program_bounds < cases; \
+	refuse() { \
+	    local why=$$1; shift; \
+	    if ../pack-check "$$@" >plan 2>refusal; then return 1; else test $$? = 1; fi; \
+	    test ! -s plan; grep -Fq "pack-check: $$why" refusal; \
+	}; \
+	corrupt() { \
+	    cp "$$1" original; printf '\0' | dd of="$$1" bs=1 conv=notrunc status=none; \
+	    refuse "$$2" "$$recipe" "$$bounds" "$$image"; \
+	    mv original "$$1"; \
+	}; \
+	TIMEFORMAT='pack-check accepted serving Place in %3Rs'; \
+	time timeout 1 ../pack-check "$$recipe" "$$bounds" "$$image" >plan; \
+	test "$$(wc -c <plan)" -gt 16; \
+	refuse 'the pool worker does not serve hirsel_core_admit_module' "$$recipe" "$$bounds" "$$missing"; \
+	refuse 'assembly factory does not match recipe' "$$recipe" "$$bounds" "$$mismatch"; \
+	refuse 'assembly factory does not match recipe' "$$recipe" "$$bounds" "$$wrong"; \
+	refuse 'not a serving Place' "$$program" "$$program_bounds" "$$image"; \
+	corrupt "objects/bodies/$$body" 'object hash'; \
+	corrupt "objects/recipes/$$recipe" 'Hash('
