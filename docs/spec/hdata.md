@@ -529,12 +529,12 @@ let named parameters accept `publish` in the test harness with
 naming an unknown parameter is refused. See [the places service](launch.md#launcher-services).
 `TestRun.group: Option[String]` puts the test in a named group. An ordinary run leaves it out
 ([Test groups](cli-tools.md#test-groups)).
-A test with one or more `Cred` parameters granted a `sealed:` source may supply each
-parameter's credential JSON fixture path with `TestRun.sealed_creds: Option[Map[String, String]]`,
-keyed by parameter name; relative paths resolve from the package manifest's directory.
-The test runner delivers those files over `HIRSEL_SECRET_RIGHTS` as `ENTRY_CRED`, keeping
-the test executable cacheable and free of fixed loopback ports. Naming an unknown or
-non-`sealed:` parameter is refused.
+A test with a `sealed:` source supplies a fixture for each bound `Cred` or `Secret`
+in `TestRun.sealed_creds: Option[Map[String, String]]`. Each key names a parameter and
+each path starts at the package manifest's directory. A `Cred` file contains credential
+JSON. A `Secret` file contains the raw bytes required by its policy. The runner sends
+the fixtures over `HIRSEL_SECRET_RIGHTS` under the exact declared policies. Unknown,
+missing and non-sealed parameters are refused.
 
 Test-only dependencies are outside canonical library content. A test compilation uses
 its selected member's test bindings, not the test bindings of its dependencies.

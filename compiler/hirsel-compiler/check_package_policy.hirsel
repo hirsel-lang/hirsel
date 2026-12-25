@@ -933,7 +933,7 @@ pub fn data_operation(m: source.syntax.Module, index: u64, name: String) -> bool
 // Project the same resolved member edges used by frozen checking and capture.
 pub type ManifestBinding: key =
     LocalBinding(base: String, path: String)
-    | PublishedBinding(root: String, archive: String)
+    | PublishedBinding(root: String, archive: String, git: Option[source.lock.LockSource])
     | ToolchainBinding
     | OpenBinding
 
@@ -951,7 +951,11 @@ fn project_dependencies(mut out: List[DependencyInfo], edges: List[MemberEdge], 
         let binding = if edge.kind == EDGE_PATH {
             LocalBinding(base: ir.dup(edge.base), path: ir.dup(edge.path))
         } else if edge.kind == EDGE_PUBLISHED {
-            PublishedBinding(root: ir.dup(edge.root), archive: ir.dup(edge.path))
+            PublishedBinding(
+                root: ir.dup(edge.root),
+                archive: ir.dup(edge.path),
+                git: ir.dup(edge.git),
+            )
         } else if edge.kind == EDGE_TOOLCHAIN {
             ToolchainBinding
         } else {
@@ -1759,10 +1763,11 @@ fn valid_credential(parameter: String, provider: String, policy: String) -> bool
     let Some(key) = string.strip_prefix(provider, "sealed:") else {
         return local_word(parameter) && provider_credential(provider, policy)
     }
-    if !local_word(parameter)
-        || string.is_empty(key)
-        || string.byte_len(key) > 255
-        || !sealed_credential(policy) {
+    local_word(parameter) && sealed_name(key) && sealed_credential(policy)
+}
+
+pub fn sealed_name(key: String) -> bool {
+    if string.is_empty(key) || string.byte_len(key) > 255 {
         return false
     }
     for ch in string.as_bytes(key) {
@@ -1779,6 +1784,110 @@ fn valid_credential(parameter: String, provider: String, policy: String) -> bool
     true
 }
 
+pub fn secret_policy(policy: String, sealed: bool) -> bool {
+    if sealed && !ir.contains_text(policy, " ") && exclusive_secret_use(policy) {
+        return true
+    }
+    let b = string.as_bytes(policy)
+    let mut seen = " "
+    let mut start = 0u64
+    for end in 0u64 .. list.len(b) + 1 {
+        if end < list.len(b) && b[end] != b' ' {
+            continue
+        }
+        let word = ir.slice_text(policy, start, end)
+        let kind = match string.split_once(word, "(") {
+            Some((head, _)) => head,
+            None => word,
+        }
+        let use = if sealed && kind == "sign" {
+            word
+        } else {
+            kind
+        }
+        if !secret_use(word, sealed)
+            || listed(seen, use)
+            || !sealed && kind == "tls_serve" && string.byte_len(word) != list.len(b) {
+            return false
+        }
+        let covered = if kind == "mac" || kind == "verify" {
+            "mac verify"
+        } else if kind == "aead" || kind == "open" {
+            "aead open"
+        } else {
+            use
+        }
+        seen = ir.cat3(seen, covered, " ")
+        start = end + 1
+    }
+    true
+}
+
+fn secret_use(policy: String, sealed: bool) -> bool {
+    if sealed
+        && (
+            policy == "digest"
+                || listed(
+                    " aead(aes128-gcm) aead(aes256-gcm) aead(chacha20-poly1305) open(aes128-gcm) open(aes256-gcm) open(chacha20-poly1305) ",
+                    policy,
+                )
+        ) {
+        return true
+    }
+    if policy == "wrap"
+        || policy == "mac"
+        || policy == "verify"
+        || listed(" sign(ed25519) sign(p256) sign(rs256) sign(mldsa65) ", policy)
+        || policy == "tls_serve"
+        || policy == "kdf"
+        || redact_class(policy) {
+        return true
+    }
+    let b = string.as_bytes(policy)
+    let n = list.len(b)
+    for prefix in ["tls_send(", "mtls_client_id("] {
+        let k = string.byte_len(prefix)
+        if n > k + 1 && ir.starts_with(policy, prefix) && b[n - 1] == b')' {
+            let inner = ir.slice_text(policy, k, n - 1)
+            return (!sealed || inner != "*")
+                && !ir.contains_text(inner, "(")
+                && !ir.contains_text(inner, ")")
+        }
+    }
+    false
+}
+
+fn exclusive_secret_use(word: String) -> bool {
+    if listed(
+        " seed(ed25519) seed(mldsa65) store_restore tls_psk(sha256) tls_psk(sha384) tls_ticket ",
+        word,
+    )
+        || listed(" nonce(aes128-gcm) nonce(aes256-gcm) nonce(chacha20-poly1305) ", word)
+        || listed(" srtp_import(send) srtp_import(receive) sframe_import(receive) ", word)
+        || listed(
+            " traffic_import(send) traffic_import(receive) quic_early_import(send) quic_early_import(receive) ",
+            word,
+        ) {
+        return true
+    }
+    let Some(rest) = string.strip_prefix(word, "sframe_import(send,") else {
+        return false
+    }
+    let Some(pair) = string.strip_suffix(rest, ")") else {
+        return false
+    }
+    let Some((id, width)) = string.split_once(pair, ",") else {
+        return false
+    }
+    let Ok(kid) = (int.parse(id) : Result[u64, ParseError]) else {
+        return false
+    }
+    let Ok(bits) = (int.parse(width) : Result[u64, ParseError]) else {
+        return false
+    }
+    "\(kid),\(bits)" == pair && bits <= 16 && kid & ((1u64 << bits) - 1) == 0
+}
+
 // `--grant` repeats a manifest binding exactly, so its shape follows `secret_binding`.
 fn secret_flag(binding: String) -> bool {
     let Some((parameter, rest)) = string.split_once(binding, "=") else {
@@ -1791,7 +1900,11 @@ fn secret_flag(binding: String) -> bool {
         return false
     }
     local_word(parameter)
-        && (kind == "file" || kind == "env" || kind == "sealed")
+        && (
+            kind == "file"
+                || kind == "env"
+                || kind == "sealed" && sealed_name(path) && secret_policy(policy, true)
+        )
         && !string.is_empty(path)
         && !string.is_empty(policy)
         && !ir.contains_text(binding, "\0")
@@ -1841,6 +1954,9 @@ fn secret_binding(
         "sealed"
     } else {
         "env"
+    }
+    if kind == "sealed" && (!sealed_name(path) || !secret_policy(policy, true)) {
+        return Error("invalid sealed Secret binding")
     }
     if !local_word(parameter) || ir.contains_text(path, " ") || ir.contains_text(path, "\0") {
         return Error("invalid Secret designation")

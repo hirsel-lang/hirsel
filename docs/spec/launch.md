@@ -5561,7 +5561,12 @@ template by the tree's hash and does not compile it. A test with a `Cred`
 parameter whose grant source is `sealed:<name>` can supply its fixture JSON file in its
 named `TestRun` with `sealed_creds: Some([("credential",
 "fixtures/cred.json")])`; the test runner delivers each fixture over `HIRSEL_SECRET_RIGHTS`
-as `ENTRY_CRED` without opening a socket or baking the bytes into the test binary. `hirsel run` and `hirsel launcher run` supply no `places` service, so a program with a
+as `ENTRY_CRED` without opening a socket or baking the bytes into the test binary.
+For a `Secret` with `Sealed("fixture_seed")` and policy `seed(ed25519)`, supply 32 raw
+fixture bytes with `sealed_creds: Some([("session_key", "fixtures/seed.bin")])` and approve
+the binding with `--grant 'Secret:session_key=sealed:fixture_seed seed(ed25519)'`. The
+runner sends each `ENTRY_SECRET` with its Secret parameter index and exact policy.
+`hirsel run` and `hirsel launcher run` supply no `places` service, so a program with a
 `Places` or `Seed` parameter does not start there.
 For this service the line ends `; run it under a platform host, hirsel dev or hirsel test`.
 

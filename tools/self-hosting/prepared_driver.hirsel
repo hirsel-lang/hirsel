@@ -910,7 +910,11 @@ fn plan_member(
                     clone(revision)
                 },
             ),
-            PublishedBinding(root: root, archive: path) => (false, "", clone(path), clone(root)),
+            PublishedBinding(
+                root: root,
+                archive: path,
+                ..,
+            ) => (false, "", clone(path), clone(root)),
             ToolchainBinding => (false, "", "", "toolchain"),
             OpenBinding => return Error(driver.TestProblem(1, "unresolved test dependency")),
         }
@@ -1023,11 +1027,6 @@ fn installed_indexes(
     Ok(take records)
 }
 
-// The selected test's sealed credential as a version 1 rights descriptor
-// (ENTRY_CRED set 5, ordinal 0, policy kdf), or nothing without a Cred.
-// A fixture names a Cred parameter of the test and resolves from the
-// member's manifest directory, which must still be the planned one.
-// The compiler binds one entry Cred.
 fn sealed_rights(
     launcher: Launcher,
     m: source.syntax.Module,
@@ -1037,35 +1036,82 @@ fn sealed_rights(
     location: String,
     name: String,
 ) -> Result[Bytes, PrepareError] waits {
-    let mut creds: List[String] = []
+    let mut entries: List[(String, u64, String)] = []
+    let mut ordinal = 0u64
     for (ty, token) in native.scoped_parameters(m, checked) {
-        if ty != types.CRED {
-            continue
-        }
-        let taken = check.token_text(m, token)
-        if let Some(
-            (param, binding),
-        ) = view checked.bindings.cred && param == taken && string.starts_with(binding, "sealed:") {
-            list.push(mut creds, take taken)
+        let param = check.token_text(m, token)
+        if ty == types.CRED {
+            if let Some(
+                (key, binding),
+            ) = view checked
+                .bindings
+                .cred && key == param && string.starts_with(binding, "sealed:") {
+                let Some((_, policy)) = check.credential_source(binding) else {
+                    return Error(CheckFailed("invalid sealed Cred policy"))
+                }
+                list.insert(mut entries, 0, (clone(param), 5u64 << 32, clone(policy)))
+            }
+        } else if ty == types.SECRET_BYTES_GRANT {
+            for (key, binding) in checked.bindings.secrets {
+                if key == param && string.starts_with(binding, "sealed:") {
+                    let Some((_, policy)) = string.split_once(binding, " ") else {
+                        return Error(CheckFailed("invalid sealed Secret policy"))
+                    }
+                    list.push(mut entries, (clone(param), (4u64 << 32) | ordinal, clone(policy)))
+                }
+            }
+            ordinal += 1
         }
     }
     let sealed = check.test_sealed_creds(input, name)
-    for (param, _) in sealed {
-        if !list.contains(creds, param) {
+    let mut paths: Map[String, String] = map.new()
+    for (param, path) in sealed {
+        let mut found = false
+        for (key, _, _) in entries {
+            found = found || key == param
+        }
+        if !found {
             return Error(CheckFailed(
-                "sealed_creds names \(param), which is not a sealed Cred parameter of \(name)",
+                "sealed_creds names \(param), which is not a sealed parameter of \(name)",
             ))
         }
+        map.insert(mut paths, clone(param), clone(path))
     }
-    if list.is_empty(creds) {
+    if list.is_empty(entries) {
         return Ok([])
     }
-    if list.is_empty(sealed) {
-        return Error(CheckFailed(
-            "\(name) takes sealed Cred \(creds[0]) without a tests.runs sealed_creds fixture",
-        ))
+    let mut rights: Bytes = [1u8]
+    for (param, label, policy) in entries {
+        let Some(path) = map.get(paths, param) else {
+            let kind = if label >> 32 == 5 {
+                "Cred"
+            } else {
+                "Secret"
+            }
+            return Error(CheckFailed(
+                "\(name) takes sealed \(kind) \(param) without a tests.runs sealed_creds fixture",
+            ))
+        }
+        let data = sealed_fixture(launcher, directory, location, path)?
+        if list.is_empty(data)
+            || list.len(rights) + 14 + string.byte_len(policy) + list.len(data) > 65536 {
+            return Error(CheckFailed("empty sealed fixture or rights descriptor over 64 KiB"))
+        }
+        list.put_word_le(mut rights, label)
+        list.put_word_le(mut rights, int.narrow::[u64, u16](string.byte_len(policy)))
+        list.append(mut rights, string.as_bytes(policy))
+        list.put_word_le(mut rights, int.narrow::[u64, u32](list.len(data)))
+        list.append(mut rights, data)
     }
-    let path = view sealed[0].1
+    Ok(take rights)
+}
+
+fn sealed_fixture(
+    launcher: Launcher,
+    directory: String,
+    location: String,
+    path: String,
+) -> Result[Bytes, PrepareError] waits {
     let file = member_path(directory, path)
     let mut data: Bytes = []
     if let Some(home) = launcher.home {
@@ -1084,16 +1130,7 @@ fn sealed_rights(
         std.file.read(base, mut data, clone(path))
             ?=> |_| CheckFailed("cannot read sealed credential \(file)")
     }
-    if list.is_empty(data) || list.len(data) > 65536 - 18 {
-        return Error(CheckFailed("sealed credential \(file) is empty or over 64 KiB"))
-    }
-    let mut rights: Bytes = [1u8]
-    list.put_word_le(mut rights, 5u64 << 32)
-    list.put_word_le(mut rights, 3u16)
-    list.append(mut rights, b"kdf")
-    list.put_word_le(mut rights, int.narrow::[u64, u32](list.len(data)))
-    list.append(mut rights, data)
-    Ok(take rights)
+    Ok(take data)
 }
 
 // A key file is an input of the test, so its relative path starts at the manifest directory.
@@ -1709,7 +1746,7 @@ fn emit_image(
             names[0],
         )?
         if !list.is_empty(rights) && !list.is_empty(fixtures) {
-            return Error(CheckFailed("a sealed Cred test cannot also take a fixture directory"))
+            return Error(CheckFailed("a sealed test binding cannot also take a fixture directory"))
         }
     } else if let Some(gs) = view specs {
         grants = entry_grants(checked, gs) ?=> |_| Refused
