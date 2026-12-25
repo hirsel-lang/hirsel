@@ -547,9 +547,11 @@ functions.
   for a refusal and the finalizer refused in its cleanup, with one runtime routine and one
   signal frame below it. A cycle of calls has a check in it, and so has a function that is
   called through a pointer. A runtime routine may also call compiled code back, to release a
-  value that it holds or to run a protected kernel. Each of the three chains then has the deepest such chain below it, with
-  what the routine takes. When the proof fails, the build compiles a program without `Tasks`
-  again with a check in every function and proves that. It refuses a program with `Tasks`, and
+  value that it holds or to run a protected kernel. The proof counts the runtime transition
+  and the deepest reachable callback at each such call. A release follows the cleanups of
+  the payloads it can hold. A runtime call with an unknown target allows every callback.
+  When the proof fails, the build compiles a program without `Tasks` again with a check
+  in every function and proves that. It refuses a program with `Tasks`, and
   names the bodies of the chain with their frames. On Darwin the proof of a program with
   `Tasks` refuses nothing yet. Native foreign code is not part of the chain, because it runs
   on a host stack.

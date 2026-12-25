@@ -173,6 +173,10 @@ fn copy_childless(
     given: List[ir.ValueId],
 ) -> Option[()] {
     let n = words(m, c, t)
+    // The small shortcut below returns by value. The walk already writes in place.
+    if n >= WIDE {
+        return Some(())
+    }
     let walk = block(mut l, 0)
     if let Some(Rows(el)) = owned_shape(c, t) {
         let count = read_word(mut l, given[0], 1)
@@ -558,8 +562,9 @@ fn clone_visit(
         clone_parts(m, c, mut l, w, placed_parts(m, c, fs, 1), from, to)?
         l.cur = Some(no)
     }
-    let all = read_words(mut l, from, 0, words(m, c, t))
-    store_words(mut l, to, 0, all)
+    let src = address(mut l, ir.ValueBase(from), [ir.Field(0)])
+    let dst = address(mut l, ir.ValueBase(to), [ir.Field(0)])
+    move_words(mut l, dst, src, words(m, c, t))
     jump0(mut l, w.next)
     Some(())
 }
@@ -579,6 +584,127 @@ fn placed_parts(
     out
 }
 
+// Copy between existing slots. A recursive walk owns its destination before the
+// copy starts. If a nested copy unwinds its fields, leave that slot empty again.
+fn clone_part_into(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    at: u64,
+    from: ir.ValueId,
+    to: ir.ValueId,
+    published: bool,
+) -> Option[()] {
+    let n = words(m, c, t)
+    if n < WIDE {
+        let part = read_words(mut l, from, at, n)
+        let copied = clone_value(m, c, mut l, t, part)?
+        store_words(mut l, to, at, copied)
+    } else {
+        let src = address(mut l, ir.ValueBase(from), [ir.Field(ir.narrow(at))])
+        let dst = address(mut l, ir.ValueBase(to), [ir.Field(ir.narrow(at))])
+        if types.plain(m, c.tys, c.field_ty, t) || types.shown_type(c.tys, t) != t {
+            move_words(mut l, dst, src, n)
+        } else {
+            let target = helper(mut l, COPY, t)
+            let mut failed = fail_block(mut l)
+            if published {
+                let clear = block(mut l, 0)
+                let saved = replace(mut l.cur, Some(clear))
+                let zero = constant(mut l, 0)
+                let _ = fill_words(mut l, dst, n, zero)
+                jump0(mut l, failed.id)
+                l.cur = saved
+                failed = ir.BlockId(id: clear)
+            }
+            let _ = call_to(mut l, target, [ir.ByAddress(dst), ir.ByAddress(src)], 0, Some(failed))
+        }
+    }
+    Some(())
+}
+
+fn clone_fields_into(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    fs: List[u32],
+    start: u64,
+    from: ir.ValueId,
+    to: ir.ValueId,
+) -> Option[()] {
+    let mark = list.len(l.scope)
+    let mut at = start
+    for i in 0u64 .. list.len(fs) {
+        let t = fs[i]
+        clone_part_into(m, c, mut l, t, at, from, to, false)?
+        if l.program.unwind && i + 1 < list.len(fs) && needs_drop(m, c, mut l, t) {
+            l.unwind = true
+            ir.push(mut l.scope, FieldAt(ptr: to, offset: at, ty: t))
+        }
+        at += words(m, c, t)
+    }
+    while list.len(l.scope) > mark {
+        let _ = pop_hold(m, c, mut l)
+    }
+    Some(())
+}
+
+fn clone_wide(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    from: ir.ValueId,
+    to: ir.ValueId,
+) -> Option[()] {
+    if types.is_product(c.tys, t) {
+        if holds_view(m, c, t) {
+            return None
+        }
+        return clone_fields_into(
+            m,
+            c,
+            mut l,
+            types.payload(m, c.tys, c.field_ty, t, 0),
+            0,
+            from,
+            to,
+        )
+    }
+    if let Some((el, count)) = types.inline_parts(c.tys, t) {
+        let mut fields: List[u32] = list.with_capacity(count)
+        ir.fill(mut fields, count, el)
+        return clone_fields_into(m, c, mut l, fields, 0, from, to)
+    }
+    let tags = types.tags(m, c.tys, t)
+    if tags == 0 {
+        return None
+    }
+    clear_words(mut l, to, words(m, c, t))
+    let tag = read_word(mut l, from, 0)
+    store_word(mut l, to, 0, tag)
+    let done = block(mut l, 0)
+    for k in 0u32 .. tags {
+        let fs = types.payload(m, c.tys, c.field_ty, t, k)
+        if list.is_empty(fs) {
+            continue
+        }
+        let key = constant(mut l, int.widen(k))
+        let is = compare(mut l, ir.Eq, types.U64, tag, key)
+        let yes = block(mut l, 0)
+        let no = block(mut l, 0)
+        branch(mut l, is, yes, no)
+        l.cur = Some(yes)
+        clone_fields_into(m, c, mut l, fs, 1, from, to)?
+        jump0(mut l, done)
+        l.cur = Some(no)
+    }
+    jump0(mut l, done)
+    l.cur = Some(done)
+    Some(())
+}
+
 // Copy the parts at these words. The others come first, so that a value whose last part can
 // hold it needs no entry.
 fn clone_parts(
@@ -596,9 +722,7 @@ fn clone_parts(
             list.push(mut later, (g, at))
             continue
         }
-        let part = read_words(mut l, from, at, words(m, c, t))
-        let copied = clone_value(m, c, mut l, t, part)?
-        store_words(mut l, to, at, copied)
+        clone_part_into(m, c, mut l, t, at, from, to, true)?
     }
     visit_later(mut l, w, later, from, to, true)
     Some(())

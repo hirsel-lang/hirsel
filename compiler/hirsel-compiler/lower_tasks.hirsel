@@ -191,8 +191,7 @@ fn unit_cross(mut l: Lower, entry: ir.ValueId, at: u64, plan: ConnLayout) {
 
 fn unpack_unit(mut l: Lower, plan: ConnLayout, buf: ir.ValueId, n: u64) {
     if plan.size > n + 1 {
-        let data = read_words(mut l, buf, 0, n + 1)
-        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, UnpackItem)
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, [], UnpackItem)
     }
 }
 
@@ -274,26 +273,22 @@ fn task_body(
     // A spawned body still enters a task when a direct call of it is free.
     free_call_step(m, c, mut l, int.widen(f))
     let n = words(m, c, sig.result)
-    let base = unseen_base(mut l, f, n)?
     let mut passed: List[ir.Arg] = ir.empty_list()
-    marshal(mut l, values, places, pointers, base, mut passed)?
-    let result = direct_result(mut l, f, n, base, take passed)
-    store_words(mut l, args[0], 0, result)
+    if indirect_result(mut l, f, n) {
+        marshal_units(mut l, values, places, pointers, [ir.ByValue(args[0])], mut passed)?
+        let _ = call(mut l, ir.Direct(f), take passed, 0, true)
+    } else {
+        let base = unseen_base(mut l, f, n)?
+        marshal(mut l, values, places, pointers, base, mut passed)?
+        let result = direct_result(mut l, f, n, base, take passed)
+        store_words(mut l, args[0], 0, result)
+    }
     if unit {
         let plan = unit_plan(m, c, l.program.network_run, sig.result, false)?
         let packed = constant(mut l, 1)
         store_word(mut l, args[0], ir.narrow(n), packed)
         if plan.size > n + 1 {
-            connection_headers(mut l, plan.rows, 0, list.len(plan.rows), args[0], result, PackItem)
-            connection_headers(
-                mut l,
-                plan.rows,
-                0,
-                list.len(plan.rows),
-                args[0],
-                result,
-                ReleaseHeaders,
-            )
+            connection_headers(mut l, plan.rows, 0, list.len(plan.rows), args[0], [], PackResult)
         }
     }
     let zero = constant(mut l, 0)
@@ -318,11 +313,10 @@ fn task_clean_body(
         let plan = unit_plan(m, c, l.program.network_run, ty, false)?
         unpack_unit(mut l, plan, args[0], n)
     }
-    let vals = read_words(mut l, args[0], 0, n)
     let failed = block(mut l, 0)
     let done = block(mut l, 0)
     l.fail = Some(ir.BlockId(id: failed))
-    drop_value(m, c, mut l, ty, vals)
+    release_payload(m, c, mut l, ty, args[0], 0)
     l.fail = None
     if l.cur != None {
         jump0(mut l, done)
@@ -1170,7 +1164,7 @@ fn connection_descriptor(mut l: Lower, plan: ConnLayout) -> ir.ValueId {
     desc
 }
 
-type ConnStep: key = PackItem | ReleaseHeaders | UnpackItem | LinkHeaders
+type ConnStep: key = PackItem | PackResult | ReleaseHeaders | UnpackItem | LinkHeaders
 
 fn connection_headers(
     mut l: Lower,
@@ -1199,7 +1193,12 @@ fn connection_headers(
             }
             let idle = edge(mut l, done, ir.empty_list())
             let arms = ir.Range(start: first, len: ir.narrow(list.len(live)))
-            close(mut l, ir.Switch(value: data[row.slot], arms: arms, otherwise: idle))
+            let tag = if step == UnpackItem || step == PackResult {
+                read_word(mut l, buf, ir.narrow(row.slot))
+            } else {
+                data[row.slot]
+            }
+            close(mut l, ir.Switch(value: tag, arms: arms, otherwise: idle))
             for q in 0u64 .. list.len(live) {
                 let (_, body, next) = live[q]
                 l.cur = Some(entries[q])
@@ -1228,14 +1227,19 @@ fn connection_headers(
                 emit(mut l, ir.Locate(result: header, address: place))
                 store_word(mut l, buf, slot, header)
             } else {
-                let header = data[row.slot]
+                let header = if step == PackResult {
+                    read_word(mut l, buf, slot)
+                } else {
+                    data[row.slot]
+                }
                 let fixed = fixed_buffer(mut l, header)
-                if step == PackItem {
+                if step == PackItem || step == PackResult {
                     let seq = read_words(mut l, header, 0, 3)
                     let cap = select(mut l, fixed, zero, seq[2])
                     store_words(mut l, buf, row.offset, [seq[0], seq[1], cap])
                     store_word(mut l, buf, slot, zero)
-                } else {
+                }
+                if step == ReleaseHeaders || step == PackResult {
                     let free = block(mut l, 0)
                     let done = block(mut l, 0)
                     branch(mut l, fixed, done, free)
@@ -1427,8 +1431,7 @@ fn task_connection_receive(
     l.cur = Some(ok)
     let n = words(m, c, item)
     if plan.size > n {
-        let data = read_words(mut l, buf, 0, n)
-        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, UnpackItem)
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, [], UnpackItem)
     }
     let data = read_words(mut l, buf, 0, n)
     let good = variant_value(m, c, mut l, ty, 0, data)
