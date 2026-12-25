@@ -209,10 +209,19 @@ fn mixed_placements_retain_receipts_past_512(c: Clock) -> Result[(), ()] {
     }
     assert(remote.client.receipt_matches(last, data))
     assert(!received(mut o, Build, Status("ci", "owner", clone(last.attempt))))
-    assert(option.unwrap(map.get(o.rows, last.attempt)).awaiting_ack)
+    let last_entry = option.unwrap(map.get(o.attempts, last.attempt))
+    let FinishedAwaitingAck(_) = view last_entry.stage else {
+        fail("last result not awaiting ack")
+    }
     assert(received(mut o, Test, Status("ci", "owner", clone(last.attempt))))
-    assert(!option.unwrap(map.get(o.rows, last.attempt)).awaiting_ack)
-    assert(option.is_some(map.get(o.rows, first.attempt)))
+    let acked_entry = option.unwrap(map.get(o.attempts, last.attempt))
+    let Finished(_) = view acked_entry.stage else {
+        fail("last result still awaiting ack")
+    }
+    let first_entry = option.unwrap(map.get(o.attempts, first.attempt))
+    let Running(_) = view first_entry.stage else {
+        fail("first attempt not running")
+    }
     Ok(())
 }
 
@@ -304,12 +313,20 @@ fn cancel_only_withdraws_before_source(c: Clock) -> Result[(), ()] {
             let Undecided = answer else {
                 fail("released after upload")
             }
-            assert(target == None && map.contains(o.rows, d.attempt))
+            let entry = option.unwrap(map.get(o.attempts, d.attempt))
+            let Running(_) = view entry.stage else {
+                fail("running attempt changed after cancel")
+            }
+            assert(target == None)
         } else {
             let Rejected(LateUnknownId) = answer else {
                 fail("did not withdraw")
             }
-            assert(target == Some((0, credit)) && !map.contains(o.rows, d.attempt))
+            let entry = option.unwrap(map.get(o.attempts, d.attempt))
+            let Decided(Rejected(LateUnknownId), _) = view entry.stage else {
+                fail("withdrawn attempt not decided")
+            }
+            assert(target == Some((0, credit)))
         }
         assert(option.is_none(begin_relay(mut o, d.role, up)))
     }
@@ -417,10 +434,15 @@ fn failed_remote_release_builds_settle_terminal_and_release_slots(c: Clock) -> R
             fail("failed build \(i) did not settle terminal")
         }
         assert(remote.client.receipt_matches(d, answer))
-        let row = option.unwrap(map.get(o.rows, d.attempt))
-        assert(row.phase == Finished)
+        let entry = option.unwrap(map.get(o.attempts, d.attempt))
+        let FinishedAwaitingAck(_) = view entry.stage else {
+            fail("failed build not awaiting ack")
+        }
         assert(received(mut o, Build, Status("ci", "owner", clone(d.attempt))))
-        assert(!option.unwrap(map.get(o.rows, d.attempt)).awaiting_ack)
+        let acked = option.unwrap(map.get(o.attempts, d.attempt))
+        let Finished(_) = view acked.stage else {
+            fail("failed build still awaiting ack")
+        }
     }
     assert(load(o).running == 0)
     let report = totals(o)
@@ -441,7 +463,10 @@ fn failed_remote_release_builds_settle_terminal_and_release_slots(c: Clock) -> R
     let Undecided = bad_event else {
         fail("tampered record settled terminal")
     }
-    assert(option.unwrap(map.get(o.rows, bad_d.attempt)).phase == Unresolved)
+    let bad_entry = option.unwrap(map.get(o.attempts, bad_d.attempt))
+    let Unresolved(_) = view bad_entry.stage else {
+        fail("tampered record not unresolved")
+    }
     assert(load(o).running == 1)
 
     let (pad_d, pad_event) = run_one(
@@ -456,7 +481,157 @@ fn failed_remote_release_builds_settle_terminal_and_release_slots(c: Clock) -> R
     let Undecided = pad_event else {
         fail("padded failed record settled terminal")
     }
-    assert(option.unwrap(map.get(o.rows, pad_d.attempt)).phase == Unresolved)
+    let pad_entry = option.unwrap(map.get(o.attempts, pad_d.attempt))
+    let Unresolved(_) = view pad_entry.stage else {
+        fail("padded record not unresolved")
+    }
     assert(load(o).running == 2)
+    Ok(())
+}
+
+@test
+fn opened_attempts_are_not_double_counted_in_room() -> Result[(), ()] {
+    let (c, take _hand) = provide.clock(1000, 1000)
+    let a = approved_fixture()
+    let mut o = owner(a, c, [])
+    let ready = remote.link.Ready(
+        host: 1,
+        run: 7,
+        pin: compute.session.Pin(worker: "node", run: "7", generation: clone(a.generation)),
+    )
+    let initial = option.unwrap(room(o, 0))
+    let (d, rules) = fixture(mut o, a, 1)
+    let need = option.unwrap(storage(d))
+    let Queued = enqueue(mut o, d.role, d) else {
+        fail("enqueue failed")
+    }
+    let after_enqueue = option.unwrap(room(o, 0))
+    assert(after_enqueue == initial - need)
+
+    let credit = compute.protocol.Credit(
+        host: 1u64,
+        run: 7u64,
+        serial: 1,
+        owner_epoch: 1,
+        desk_session: SESSION,
+    )
+    let offer = compute.protocol.Offer(credit, class_id: 1, principals: [1])
+    let Assigned(_) = open(mut o, d, rules, 0, ready, offer) else {
+        fail("open failed")
+    }
+    assert(option.unwrap(room(o, 0)) == after_enqueue)
+    let Undecided = enqueue(mut o, d.role, d) else {
+        fail("duplicate declare on reserved did not return undecided")
+    }
+    let (Queued, _) = status(mut o, d.role, Status("ci", "owner", clone(d.attempt))) else {
+        fail("status on reserved did not return queued")
+    }
+
+    let checkout = compute.protocol.Checkout(credit, principal: 1, generation: 1)
+    let Placed(pin) = confirmed(mut o, d.attempt, checkout) else {
+        fail("confirm failed")
+    }
+    assert(option.unwrap(room(o, 0)) == after_enqueue)
+    let Placed(dup_pin) = enqueue(mut o, d.role, d) else {
+        fail("duplicate declare on admitted did not return placed")
+    }
+    assert(remote.link.same_pin(dup_pin, pin))
+    let (
+        Placed(status_pin),
+        _,
+    ) = status(mut o, d.role, Status("ci", "owner", clone(d.attempt))) else {
+        fail("status on admitted did not return placed")
+    }
+    assert(remote.link.same_pin(status_pin, pin))
+
+    let up = remote.link.Upload(action: clone(d.action), attempt: clone(d.attempt), pin: clone(pin))
+    assert(option.is_some(begin_relay(mut o, d.role, up)))
+    assert(option.unwrap(room(o, 0)) == after_enqueue)
+    Ok(())
+}
+
+@test
+fn sweep_past_initial_queue_deadline_keeps_reserved_and_admitted_attempts() -> Result[(), ()] {
+    let (c, take control) = provide.clock(1000, 1000)
+    let mut hand = take control
+    let a = approved_fixture()
+    let mut o = owner(a, c, [])
+    let ready = remote.link.Ready(
+        host: 1,
+        run: 7,
+        pin: compute.session.Pin(worker: "node", run: "7", generation: clone(a.generation)),
+    )
+
+    let t0 = host.mono_ns(c)
+    let (d1, rules1) = fixture(mut o, a, 1)
+    let Queued = enqueue(mut o, d1.role, d1) else {
+        fail("enqueue d1")
+    }
+    clock.advance_to(mut hand, t0 + (ATTEMPT_MS - 1000) * 1000000)
+    let credit1 = compute.protocol.Credit(
+        host: 1u64,
+        run: 7u64,
+        serial: 1,
+        owner_epoch: 1,
+        desk_session: SESSION,
+    )
+    let offer1 = compute.protocol.Offer(credit: credit1, class_id: 1, principals: [1])
+    let Assigned(_) = open(mut o, d1, rules1, 0, ready, offer1) else {
+        fail("open d1")
+    }
+    clock.advance_to(mut hand, t0 + (ATTEMPT_MS + 5000) * 1000000)
+    sweep(mut o)
+    let (Queued, _) = status(mut o, d1.role, Status("ci", "owner", clone(d1.attempt))) else {
+        fail("reserved attempt lost on sweep")
+    }
+    abandon(mut o, d1.attempt)
+    sweep(mut o)
+    let (Queued, _) = status(mut o, d1.role, Status("ci", "owner", clone(d1.attempt))) else {
+        fail("abandoned attempt lost on sweep")
+    }
+    decision(mut o, d1.attempt, Rejected(Limit))
+    let (
+        Rejected(Limit),
+        _,
+    ) = status(mut o, d1.role, Status("ci", "owner", clone(d1.attempt))) else {
+        fail("decision after abandon did not stick")
+    }
+
+    let t1 = host.mono_ns(c)
+    let (d2, rules2) = fixture(mut o, a, 2)
+    let Queued = enqueue(mut o, d2.role, d2) else {
+        fail("enqueue d2")
+    }
+    clock.advance_to(mut hand, t1 + (ATTEMPT_MS - 1000) * 1000000)
+    let credit2 = compute.protocol.Credit(
+        host: 1u64,
+        run: 7u64,
+        serial: 2,
+        owner_epoch: 1,
+        desk_session: SESSION,
+    )
+    let offer2 = compute.protocol.Offer(credit: credit2, class_id: 0, principals: [1])
+    let Assigned(_) = open(mut o, d2, rules2, 0, ready, offer2) else {
+        fail("open d2")
+    }
+    let checkout2 = compute.protocol.Checkout(credit: credit2, principal: 1, generation: 2)
+    let Placed(_) = confirmed(mut o, d2.attempt, checkout2) else {
+        fail("confirm d2")
+    }
+    clock.advance_to(mut hand, t1 + (ATTEMPT_MS + 5000) * 1000000)
+    sweep(mut o)
+    let (answer, target) = stop(mut o, d2.role, Cancel("ci", "owner", clone(d2.attempt)))
+    let Rejected(LateUnknownId) = answer else {
+        fail("stop on admitted failed")
+    }
+    assert(target == Some((0, credit2)))
+    sweep(mut o)
+    let (
+        Rejected(LateUnknownId),
+        _,
+    ) = status(mut o, d2.role, Status("ci", "owner", clone(d2.attempt))) else {
+        fail("cancelled decision lost after sweep")
+    }
+    assert(load(o).running == 0 && load(o).waiting == 0)
     Ok(())
 }

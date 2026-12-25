@@ -49,32 +49,67 @@ type Desk {
     streams: Map[u64, (u64, u64)],
 }
 
-type Phase: key = Reserved | Admitted | Running | Finished | Unresolved | Lost
+type QueueState {
+    limiting: String,
+    since: u64,
+    seq: u64,
+    until: u64,
+}
 
-type Row {
-    reservation: Option[compute.service.Reservation],
-    d: remote.client.Descriptor,
+type Placement {
     pin: compute.session.Pin,
     worker: u64,
     connection: u64,
     credit: compute.service.Credit,
-    checkout: Option[compute.service.Checkout],
-    phase: Phase,
-    awaiting_ack: bool,
-    // Monotonic: when an unanswered phase is given up, or the row is forgotten.
-    until: u64,
-    opened_ms: u64,
     changed_ms: u64,
 }
 
-type Waiting {
-    limiting: String,
-    since: u64,
+type ReservedState {
+    queued: QueueState,
+    placed: Placement,
+    reservation: compute.service.Reservation,
+    until: u64,
+}
+
+type ActiveState {
+    placed: Placement,
+    reservation: compute.service.Reservation,
+    checkout: compute.service.Checkout,
+    until: u64,
+}
+
+type UnresolvedState {
+    placed: Placement,
+    reservation: compute.service.Reservation,
+    checkout: compute.service.Checkout,
+}
+
+type FinishedState {
+    placed: Placement,
+    reservation: compute.service.Reservation,
+    until: u64,
+}
+
+type LostState {
+    placed: Placement,
+    until: u64,
+}
+
+type Stage =
+    Waiting(QueueState)
+    | Decided(compute.session.Event, u64)
+    | Reserved(ReservedState)
+    | Admitted(ActiveState)
+    | Running(ActiveState)
+    | Unresolved(UnresolvedState)
+    | FinishedAwaitingAck(FinishedState)
+    | Finished(FinishedState)
+    | Lost(LostState)
+
+type Entry {
     d: remote.client.Descriptor,
-    seq: u64,
     opened_ms: u64,
-    deadline: u64,
-    result: Option[compute.session.Event],
+    stage: Stage,
 }
 
 type Owner {
@@ -82,11 +117,10 @@ type Owner {
     crossed_ms: (u64, u64),
     ordinal: u64,
     issued: Map[String, (compute.session.Role, u64)],
-    waiting: Map[String, Waiting],
+    attempts: Map[String, Entry],
     approved: remote.client.Approved,
     clock: Clock,
     desk: Desk,
-    rows: Map[String, Row],
     runs: Map[u64, (u64, u64)],
     seq: u64,
     stats: Stats,
@@ -156,11 +190,8 @@ fn storage(d: remote.client.Descriptor) -> Option[u64] {
 fn room(o: Owner, need: u64) -> Option[u64] {
     let reserved = int.checked_mul(512, map.len(o.issued))?
     let mut left = int.checked_sub(int.checked_sub(HISTORY_BYTES, reserved)?, need)?
-    for (_, row) in o.rows {
-        left = int.checked_sub(left, storage(row.d)?)?
-    }
-    for (_, item) in o.waiting {
-        left = int.checked_sub(left, storage(item.d)?)?
+    for (_, entry) in o.attempts {
+        left = int.checked_sub(left, storage(entry.d)?)?
     }
     Some(left)
 }
@@ -206,18 +237,21 @@ fn received(mut o: Owner, role: compute.session.Role, request: compute.session.R
     let Status(caller, principal, id) = view request else {
         return false
     }
-    let Some(take held) = map.remove(mut o.rows, id) else {
+    let Some(take held) = map.remove(mut o.attempts, id) else {
         return false
     }
-    let mut row = take held
-    let ok = row.phase == Finished
-        && row.d.caller == caller
-        && row.d.principal == principal
-        && row.d.role == role
-    if ok {
-        row.awaiting_ack = false
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    let authorized = d.caller == caller && d.principal == principal && d.role == role
+    let (next_stage, ok) = if authorized {
+        match take stage {
+            FinishedAwaitingAck(take f) => (Finished(take f), true),
+            Finished(take f) => (Finished(take f), true),
+            take other => (take other, false),
+        }
+    } else {
+        (take stage, false)
     }
-    map.insert(mut o.rows, clone(id), take row)
+    map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
     ok
 }
 
@@ -238,24 +272,21 @@ fn enqueue(
         }
         return Rejected(why)
     }
-    if let Some(row) = map.get(o.rows, d.attempt) {
-        if row.d.action != d.action {
+    if let Some(entry) = map.get(o.attempts, d.attempt) {
+        if entry.d.action != d.action {
             return Rejected(DigestConflict)
         }
-        return if row.phase == Admitted {
-            Placed(clone(row.pin))
-        } else {
-            Undecided
+        return match view entry.stage {
+            Waiting(_) => Queued,
+            Decided(event, _) => clone(event),
+            Admitted(a) => Placed(clone(a.placed.pin)),
+            Reserved(_)
+                | Running(_)
+                | Unresolved(_)
+                | FinishedAwaitingAck(_)
+                | Finished(_)
+                | Lost(_) => Undecided,
         }
-    }
-    if let Some(item) = map.get(o.waiting, d.attempt) {
-        if item.d.action != d.action {
-            return Rejected(DigestConflict)
-        }
-        if let Some(event) = view item.result {
-            return clone(event)
-        }
-        return Queued
     }
     {
         let Some((bound, until)) = map.get(o.issued, d.attempt) else {
@@ -273,17 +304,19 @@ fn enqueue(
     }
     let _ = map.remove(mut o.issued, d.attempt)
     o.seq += 1
+    let now = host.mono_ns(o.clock)
     map.insert(
-        mut o.waiting,
+        mut o.attempts,
         clone(d.attempt),
-        Waiting(
-            limiting: "sampling",
-            since: host.mono_ns(o.clock),
+        Entry(
             d: clone(d),
-            seq: o.seq,
             opened_ms: host.wall_ms(o.clock),
-            deadline: std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
-            result: None,
+            stage: Waiting(QueueState(
+                limiting: "sampling",
+                since: now,
+                seq: o.seq,
+                until: std.clock.deadline_after_ms(now, ATTEMPT_MS),
+            )),
         ),
     )
     Queued
@@ -292,33 +325,37 @@ fn enqueue(
 fn next_fit(o: Owner, after: u64) -> Option[(u64, remote.client.Descriptor)] {
     let mut next = int.U64_MAX
     let mut id = ""
-    for (key, item) in o.waiting {
-        if item.seq > after
-            && item.seq < next
-            && option.is_none(item.result)
-            && !map.contains(o.rows, key) {
-            next = item.seq
-            id = clone(key)
+    for (key, entry) in o.attempts {
+        if let Waiting(q) = view entry.stage {
+            if q.seq > after && q.seq < next {
+                next = q.seq
+                id = clone(key)
+            }
         }
     }
-    let item = map.get(o.waiting, id)?
-    Some((item.seq, clone(item.d)))
+    let entry = map.get(o.attempts, id)?
+    let Waiting(q) = view entry.stage else {
+        return None
+    }
+    Some((q.seq, clone(entry.d)))
 }
 
 fn decision(mut o: Owner, id: String, event: compute.session.Event) {
     if let Queued = event {
         return
     }
-    let Some(take item) = map.remove(mut o.waiting, id) else {
+    let Some(take held) = map.remove(mut o.attempts, id) else {
         return
     }
-    if !map.contains(o.rows, id) {
-        let mut waiting = take item
-        if option.is_none(waiting.result) {
-            waiting.result = Some(clone(event))
-        }
-        map.insert(mut o.waiting, clone(id), take waiting)
+    let mut entry = take held
+    if let Waiting(_) = view entry.stage {
+        entry
+            .stage = Decided(
+            clone(event),
+            std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+        )
     }
+    map.insert(mut o.attempts, clone(id), take entry)
 }
 
 fn open(
@@ -330,17 +367,26 @@ fn open(
     offer: compute.protocol.Offer[u64, u64],
 ) -> Opened {
     let now = host.mono_ns(o.clock)
-    if map.contains(o.rows, d.attempt) {
-        return Refuse(DigestConflict)
-    }
     let wall = {
-        let Some(item) = map.get(o.waiting, d.attempt) else {
+        let Some(entry) = map.get(o.attempts, d.attempt) else {
             return Refuse(LateUnknownId)
         }
-        if option.is_some(item.result) || now >= item.deadline || item.d.action != d.action {
-            return Refuse(Denied)
+        match view entry.stage {
+            Waiting(q) => {
+                if now >= q.until || entry.d.action != d.action {
+                    return Refuse(Denied)
+                }
+                entry.opened_ms
+            },
+            Decided(_, _) => return Refuse(Denied),
+            Reserved(_)
+                | Admitted(_)
+                | Running(_)
+                | Unresolved(_)
+                | FinishedAwaitingAck(_)
+                | Finished(_)
+                | Lost(_) => return Refuse(DigestConflict),
         }
-        item.opened_ms
     }
     let principal = 1u64
     let class_id = if d.role == Test {
@@ -408,42 +454,46 @@ fn open(
         let _ = steps(mut o, [Withdraw(offer.credit, link), Disconnect(connection)])
         return Stale
     }
-    map.insert(
-        mut o.rows,
-        clone(d.attempt),
-        Row(
-            reservation: Some(take held),
-            d: clone(d),
+    let Entry(
+        d: take entry_d,
+        opened_ms,
+        stage: take stage,
+    ) = option.unwrap(map.remove(mut o.attempts, d.attempt))
+    let Waiting(take queued) = take stage else {
+        let _ = steps(mut o, [Settle(connection, offer.credit), Disconnect(connection)])
+        return Refuse(DigestConflict)
+    }
+    let next_stage = Reserved(ReservedState(
+        queued: take queued,
+        placed: Placement(
             pin: clone(ready.pin),
             worker,
             connection,
             credit: offer.credit,
-            checkout: None,
-            phase: Reserved,
-            awaiting_ack: false,
-            until: std.clock.deadline_after_ms(now, RESERVE_MS),
-            opened_ms: wall,
             changed_ms: wall,
         ),
+        reservation: take held,
+        until: std.clock.deadline_after_ms(now, RESERVE_MS),
+    ))
+    map.insert(
+        mut o.attempts,
+        clone(d.attempt),
+        Entry(d: take entry_d, opened_ms, stage: take next_stage),
     )
     Assigned(take reserve)
 }
 
-fn enter(mut o: Owner, mut row: Row, phase: Phase, ms: u64) {
-    row.phase = phase
-    row.until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ms)
-    row.changed_ms = order.max(row.changed_ms, host.wall_ms(o.clock))
+fn touch(o: Owner, mut placed: Placement) {
+    placed.changed_ms = order.max(placed.changed_ms, host.wall_ms(o.clock))
 }
 
-// The desk's grant ends here. A lost worker still meters its own custody.
-fn settle(mut o: Owner, mut row: Row, phase: Phase) {
-    let _ = steps(mut o, [Settle(row.connection, row.credit), Disconnect(row.connection)])
-    enter(mut o, mut row, phase, ATTEMPT_MS)
+fn settle_grant(mut o: Owner, placed: Placement) {
+    let _ = steps(mut o, [Settle(placed.connection, placed.credit), Disconnect(placed.connection)])
 }
 
-fn dead_run(o: Owner, row: Row) -> bool {
-    match map.get(o.runs, row.credit.host) {
-        Some((run, _)) => run != row.credit.run,
+fn dead_run(o: Owner, credit: compute.service.Credit) -> bool {
+    match map.get(o.runs, credit.host) {
+        Some((run, _)) => run != credit.run,
         None => false,
     }
 }
@@ -471,32 +521,53 @@ fn seen_run(mut o: Owner, worker_host: u64, run: u64, asked: u64) {
         return
     }
     let mut ids: List[String] = []
-    for (id, row) in o.rows {
-        if row.credit.host == worker_host
-            && row.credit.run != run
-            && (row.phase == Unresolved || row.phase == Running) {
-            list.push(mut ids, clone(id))
+    for (id, entry) in o.attempts {
+        match view entry.stage {
+            Running(a) => {
+                if a.placed.credit.host == worker_host && a.placed.credit.run != run {
+                    list.push(mut ids, clone(id))
+                }
+            },
+            Unresolved(u) => {
+                if u.placed.credit.host == worker_host && u.placed.credit.run != run {
+                    list.push(mut ids, clone(id))
+                }
+            },
+            _ => (),
         }
     }
     for id in ids {
-        let Some(take held) = map.remove(mut o.rows, id) else {
+        let Some(take held) = map.remove(mut o.attempts, id) else {
             continue
         }
-        let mut row = take held
-        if row.phase == Running {
-            settle(mut o, mut row, Lost)
-        } else if row.phase == Unresolved {
-            enter(mut o, mut row, Lost, ATTEMPT_MS)
+        let Entry(d: take d, opened_ms, stage: take stage) = take held
+        let next_stage = match take stage {
+            Running(ActiveState(placed: take placed, reservation: _, checkout: _, until: _)) => {
+                let mut placed = take placed
+                settle_grant(mut o, placed)
+                touch(o, mut placed)
+                let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+                Lost(LostState(placed: take placed, until))
+            },
+            Unresolved(UnresolvedState(placed: take placed, reservation: _, checkout: _)) => {
+                let mut placed = take placed
+                touch(o, mut placed)
+                let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+                Lost(LostState(placed: take placed, until))
+            },
+            take other => take other,
         }
-        map.insert(mut o.rows, clone(id), take row)
+        map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
     }
 }
 
 fn unresolved_workers(o: Owner) -> List[u64] {
     let mut out: List[u64] = []
-    for (_, row) in o.rows {
-        if row.phase == Unresolved && !list.contains(out, row.worker) {
-            list.push(mut out, row.worker)
+    for (_, entry) in o.attempts {
+        if let Unresolved(u) = view entry.stage {
+            if !list.contains(out, u.placed.worker) {
+                list.push(mut out, u.placed.worker)
+            }
         }
     }
     take out
@@ -507,101 +578,229 @@ fn confirmed(
     id: String,
     checkout: compute.service.Checkout,
 ) -> compute.session.Event {
-    let Some(take held) = map.remove(mut o.rows, id) else {
+    let Some(take held) = map.remove(mut o.attempts, id) else {
         return Undecided
     }
-    let mut row = take held
-    let now = host.mono_ns(o.clock)
-    let Some(take reservation) = replace(mut row.reservation, None) else {
-        return Undecided
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    let (next_stage, event): (Stage, compute.session.Event) = match take stage {
+        Reserved(
+            ReservedState(queued: _, placed: take placed, reservation: take reservation, until: _),
+        ) => {
+            let now = host.mono_ns(o.clock)
+            let mut placed = take placed
+            let (next, event) = compute.service.confirm(take reservation, checkout, now)
+            let stage = if let Placed(_) = event {
+                o.stats.starts += 1
+                touch(o, mut placed)
+                observe(mut o.queued, placed.changed_ms - opened_ms)
+                Admitted(ActiveState(
+                    placed: take placed,
+                    reservation: take next,
+                    checkout,
+                    until: std.clock.deadline_after_ms(now, SOURCE_MS),
+                ))
+            } else {
+                settle_grant(mut o, placed)
+                touch(o, mut placed)
+                Finished(FinishedState(
+                    placed: take placed,
+                    reservation: take next,
+                    until: std.clock.deadline_after_ms(now, ATTEMPT_MS),
+                ))
+            }
+            (take stage, take event)
+        },
+        take other => (take other, Undecided),
     }
-    let (next, event) = compute.service.confirm(take reservation, checkout, now)
-    row.reservation = Some(take next)
-    if let Placed(_) = event {
-        row.checkout = Some(checkout)
-        o.stats.starts += 1
-        enter(mut o, mut row, Admitted, SOURCE_MS)
-        observe(mut o.queued, row.changed_ms - row.opened_ms)
-    } else {
-        settle(mut o, mut row, Finished)
-    }
-    map.insert(mut o.rows, clone(id), take row)
+    map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
     take event
 }
 
 fn begin_relay(mut o: Owner, role: compute.session.Role, up: remote.link.Upload) -> Option[Relay] {
-    let mut row = map.remove(mut o.rows, up.attempt)?
-    let open = row.phase == Admitted
-        && row.d.role == role
-        && row.d.action == up.action
-        && remote.link.same_pin(row.pin, up.pin)
-    let relay = if open {
-        enter(mut o, mut row, Running, ATTEMPT_MS)
-        Some(Relay(worker: row.worker, d: clone(row.d)))
-    } else {
-        None
+    let Entry(d: take d, opened_ms, stage: take stage) = map.remove(mut o.attempts, up.attempt)?
+    let (next_stage, relay): (Stage, Option[Relay]) = match take stage {
+        Admitted(take a) => {
+            let open = d.role == role
+                && d.action == up.action
+                && remote.link.same_pin(a.placed.pin, up.pin)
+            if open {
+                let mut a = take a
+                let worker = a.placed.worker
+                touch(o, mut a.placed)
+                a.until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+                (Running(take a), Some(Relay(worker, d: clone(d))))
+            } else {
+                (Admitted(take a), None)
+            }
+        },
+        take other => (take other, None),
     }
-    map.insert(mut o.rows, clone(up.attempt), take row)
+    map.insert(
+        mut o.attempts,
+        clone(up.attempt),
+        Entry(d: take d, opened_ms, stage: take next_stage),
+    )
     take relay
 }
 
 fn publish(mut o: Owner, id: String, take data: Bytes, verified: bool) -> compute.session.Event {
-    let Some(take held) = map.remove(mut o.rows, id) else {
+    let Some(take held) = map.remove(mut o.attempts, id) else {
         return Undecided
     }
-    let mut row = take held
-    if row.phase != Running && row.phase != Unresolved {
-        map.insert(mut o.rows, clone(id), take row)
-        return Undecided
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    let (mut placed, mut reservation, checkout, was_running) = match take stage {
+        Running(
+            ActiveState(placed: take placed, reservation: take reservation, checkout, until: _),
+        ) => (take placed, take reservation, checkout, true),
+        Unresolved(
+            UnresolvedState(placed: take placed, reservation: take reservation, checkout),
+        ) => (take placed, take reservation, checkout, false),
+        take other => {
+            map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take other))
+            return Undecided
+        },
     }
-    let mut event: compute.session.Event = Undecided
-    if let (
-        Some(checkout),
-        Some(take reservation),
-    ) = (row.checkout, replace(mut row.reservation, None)) {
-        let mut state = take reservation
-        event = compute.service.published(mut state, checkout, verified, take data)
-        row.reservation = Some(take state)
+    let mut event = compute.service.published(mut reservation, checkout, verified, take data)
+    if was_running {
+        settle_grant(mut o, placed)
     }
-    if let Terminal(_) = event {
-        row.awaiting_ack = true
+    touch(o, mut placed)
+    let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+    let next_stage = if let Terminal(_) = event {
         o.stats.completed += 1
-        if row.phase == Running {
-            settle(mut o, mut row, Finished)
-        } else {
-            enter(mut o, mut row, Finished, ATTEMPT_MS)
-        }
-        observe(mut o.lasted, row.changed_ms - row.opened_ms)
+        observe(mut o.lasted, placed.changed_ms - opened_ms)
+        FinishedAwaitingAck(FinishedState(
+            placed: take placed,
+            reservation: take reservation,
+            until,
+        ))
     } else {
         event = Undecided
-        let next = if dead_run(o, row) {
-            Lost
+        if dead_run(o, placed.credit) {
+            Lost(LostState(placed: take placed, until))
         } else {
-            Unresolved
-        }
-        if row.phase == Running {
-            settle(mut o, mut row, next)
-        } else {
-            enter(mut o, mut row, next, ATTEMPT_MS)
+            Unresolved(UnresolvedState(
+                placed: take placed,
+                reservation: take reservation,
+                checkout,
+            ))
         }
     }
-    map.insert(mut o.rows, clone(id), take row)
+    map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
     take event
 }
 
-fn end(mut o: Owner, id: String, phase: Phase) {
-    if let Some(take held) = map.remove(mut o.rows, id) {
-        let mut row = take held
-        if row.phase != Finished && row.phase != Unresolved && row.phase != Lost {
-            let next = if phase == Unresolved && dead_run(o, row) {
-                Lost
-            } else {
-                phase
-            }
-            settle(mut o, mut row, next)
-        }
-        map.insert(mut o.rows, clone(id), take row)
+fn close_attempt(mut o: Owner, id: String) {
+    let Some(take held) = map.remove(mut o.attempts, id) else {
+        return
     }
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    let (mut placed, reservation) = match take stage {
+        Reserved(
+            ReservedState(queued: _, placed: take placed, reservation: take reservation, until: _),
+        ) => (take placed, take reservation),
+        Admitted(
+            ActiveState(placed: take placed, reservation: take reservation, checkout: _, until: _),
+        ) => (take placed, take reservation),
+        Running(
+            ActiveState(placed: take placed, reservation: take reservation, checkout: _, until: _),
+        ) => (take placed, take reservation),
+        take other => {
+            map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take other))
+            return
+        },
+    }
+    settle_grant(mut o, placed)
+    touch(o, mut placed)
+    let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+    let next_stage = Finished(FinishedState(
+        placed: take placed,
+        reservation: take reservation,
+        until,
+    ))
+    map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
+}
+
+fn mark_unresolved(mut o: Owner, id: String) {
+    let Some(take held) = map.remove(mut o.attempts, id) else {
+        return
+    }
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    let (mut placed, reservation, checkout) = match take stage {
+        Admitted(
+            ActiveState(placed: take placed, reservation: take reservation, checkout, until: _),
+        ) => (take placed, take reservation, checkout),
+        Running(
+            ActiveState(placed: take placed, reservation: take reservation, checkout, until: _),
+        ) => (take placed, take reservation, checkout),
+        Reserved(
+            ReservedState(queued: _, placed: take placed, reservation: take reservation, until: _),
+        ) => {
+            let mut placed = take placed
+            settle_grant(mut o, placed)
+            touch(o, mut placed)
+            let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+            let next_stage = Finished(FinishedState(
+                placed: take placed,
+                reservation: take reservation,
+                until,
+            ))
+            map.insert(
+                mut o.attempts,
+                clone(id),
+                Entry(d: take d, opened_ms, stage: take next_stage),
+            )
+            return
+        },
+        take other => {
+            map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take other))
+            return
+        },
+    }
+    settle_grant(mut o, placed)
+    touch(o, mut placed)
+    let next_stage = if dead_run(o, placed.credit) {
+        let until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+        Lost(LostState(placed: take placed, until))
+    } else {
+        Unresolved(UnresolvedState(placed: take placed, reservation: take reservation, checkout))
+    }
+    map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
+}
+
+fn abandon(mut o: Owner, id: String) {
+    let Some(take held) = map.remove(mut o.attempts, id) else {
+        return
+    }
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    let next_stage = match take stage {
+        Reserved(
+            ReservedState(queued: take queued, placed: take placed, reservation: _, until: _),
+        ) => {
+            settle_grant(mut o, placed)
+            let mut q = take queued
+            q.until = std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS)
+            Waiting(take q)
+        },
+        take other => take other,
+    }
+    map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
+}
+
+fn blocked(mut o: Owner, id: String, why: String) {
+    let Some(take held) = map.remove(mut o.attempts, id) else {
+        return
+    }
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    let next_stage = match take stage {
+        Waiting(take q) => {
+            let mut q = take q
+            q.limiting = clone(why)
+            Waiting(take q)
+        },
+        take other => take other,
+    }
+    map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
 }
 
 fn locate(
@@ -612,16 +811,18 @@ fn locate(
     let Status(caller, principal, id) = view request else {
         return None
     }
-    let row = map.get(o.rows, id)?
-    if (row.phase != Running && row.phase != Unresolved)
-        || row.d.role != role
-        || row.d.caller != caller
-        || row.d.principal != principal {
+    let entry = map.get(o.attempts, id)?
+    if entry.d.role != role || entry.d.caller != caller || entry.d.principal != principal {
         return None
     }
+    let (worker, pin) = match view entry.stage {
+        Running(a) => (a.placed.worker, clone(a.placed.pin)),
+        Unresolved(u) => (u.placed.worker, clone(u.placed.pin)),
+        _ => return None,
+    }
     Some((
-        Relay(worker: row.worker, d: clone(row.d)),
-        remote.link.Upload(action: clone(row.d.action), attempt: clone(id), pin: clone(row.pin)),
+        Relay(worker, d: clone(entry.d)),
+        remote.link.Upload(action: clone(entry.d.action), attempt: clone(id), pin: take pin),
     ))
 }
 
@@ -633,23 +834,84 @@ fn stop(
     let Cancel(caller, principal, id) = view request else {
         return (Rejected(Denied), None)
     }
-    let target = {
-        let Some(row) = map.get(o.rows, id) else {
-            let (take event, _) = status(mut o, role, request)
-            return (take event, None)
-        }
-        if row.d.role != role || row.d.caller != caller || row.d.principal != principal {
-            return (Rejected(Denied), None)
-        }
-        if row.phase != Reserved && row.phase != Admitted {
-            return (Undecided, None)
-        }
-        (row.worker, row.credit)
+    let Some(take held) = map.remove(mut o.attempts, id) else {
+        let (take event, _) = status(mut o, role, request)
+        return (take event, None)
     }
-    end(mut o, id, Finished)
-    let _ = map.remove(mut o.rows, id)
-    decision(mut o, id, Rejected(LateUnknownId))
-    (Rejected(LateUnknownId), Some(target))
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    let allowed = d.role == role && d.caller == caller && d.principal == principal
+    match take stage {
+        Waiting(take q) => {
+            map.insert(
+                mut o.attempts,
+                clone(id),
+                Entry(d: take d, opened_ms, stage: Waiting(take q)),
+            )
+            let (take event, _) = status(mut o, role, request)
+            (take event, None)
+        },
+        Decided(take ev, until) => {
+            map.insert(
+                mut o.attempts,
+                clone(id),
+                Entry(d: take d, opened_ms, stage: Decided(take ev, until)),
+            )
+            let (take event, _) = status(mut o, role, request)
+            (take event, None)
+        },
+        Reserved(take r) => {
+            if !allowed {
+                map.insert(
+                    mut o.attempts,
+                    clone(id),
+                    Entry(d: take d, opened_ms, stage: Reserved(take r)),
+                )
+                return (Rejected(Denied), None)
+            }
+            let target = (r.placed.worker, r.placed.credit)
+            settle_grant(mut o, r.placed)
+            let next_stage = Decided(
+                Rejected(LateUnknownId),
+                std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+            )
+            map.insert(
+                mut o.attempts,
+                clone(id),
+                Entry(d: take d, opened_ms, stage: take next_stage),
+            )
+            (Rejected(LateUnknownId), Some(target))
+        },
+        Admitted(take a) => {
+            if !allowed {
+                map.insert(
+                    mut o.attempts,
+                    clone(id),
+                    Entry(d: take d, opened_ms, stage: Admitted(take a)),
+                )
+                return (Rejected(Denied), None)
+            }
+            let target = (a.placed.worker, a.placed.credit)
+            settle_grant(mut o, a.placed)
+            let next_stage = Decided(
+                Rejected(LateUnknownId),
+                std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+            )
+            map.insert(
+                mut o.attempts,
+                clone(id),
+                Entry(d: take d, opened_ms, stage: take next_stage),
+            )
+            (Rejected(LateUnknownId), Some(target))
+        },
+        take other => {
+            map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take other))
+            if allowed {
+                (Undecided, None)
+            } else {
+                (Rejected(Denied), None)
+            }
+        },
+    }
 }
 
 fn status(
@@ -665,62 +927,93 @@ fn status(
     if caller != o.approved.caller || principal != o.approved.principal {
         return (Rejected(Denied), "")
     }
-    if !map.contains(o.rows, id) {
-        let mut wait_why = ""
-        {
-            let Some(item) = map.get(o.waiting, id) else {
-                return (Undecided, "")
-            }
-            if item.d.role != role {
-                return (Rejected(Denied), "")
-            }
-            if let Some(event) = view item.result {
-                return (clone(event), "")
-            }
-            wait_why = clone(item.limiting)
-        }
-        if cancel {
-            decision(mut o, id, Rejected(LateUnknownId))
-            return (Rejected(LateUnknownId), "")
-        }
-        return (Queued, take wait_why)
+    let Some(take held) = map.remove(mut o.attempts, id) else {
+        return (Undecided, "")
     }
-    {
-        let Some(current) = map.get(o.rows, id) else {
-            return (Undecided, "")
-        }
-        if current.d.role != role {
-            return (Rejected(Denied), "")
-        }
-        if cancel {
-            return (Undecided, "")
-        }
-        if current.phase == Reserved {
-            return (Queued, "")
-        }
-        if current.phase == Admitted {
-            return (Placed(clone(current.pin)), "")
-        }
-        if current.phase != Finished {
-            return (Undecided, "")
-        }
+    let Entry(d: take d, opened_ms, stage: take stage) = take held
+    if d.role != role {
+        map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take stage))
+        return (Rejected(Denied), "")
     }
-    let mut row = option.unwrap(map.remove(mut o.rows, id))
-    let mut event: compute.session.Event = Rejected(Denied)
-    if row.d.role == role {
-        if let Some(take reservation) = replace(mut row.reservation, None) {
-            let mut state = take reservation
-            event = compute.service.status(
-                mut state,
-                o.approved.caller,
-                o.approved.principal,
-                request,
-            )
-            row.reservation = Some(take state)
-        }
+    let (next_stage, answer): (Stage, (compute.session.Event, String)) = match take stage {
+        Waiting(take q) => {
+            if cancel {
+                let next_stage = Decided(
+                    Rejected(LateUnknownId),
+                    std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                )
+                (take next_stage, (Rejected(LateUnknownId), ""))
+            } else {
+                let why = clone(q.limiting)
+                (Waiting(take q), (Queued, take why))
+            }
+        },
+        Decided(take ev, until) => {
+            let out = clone(ev)
+            (Decided(take ev, until), (take out, ""))
+        },
+        Reserved(take r) => {
+            let event: compute.session.Event = if cancel {
+                Undecided
+            } else {
+                Queued
+            }
+            (Reserved(take r), (take event, ""))
+        },
+        Admitted(take a) => {
+            let pin = clone(a.placed.pin)
+            let event: compute.session.Event = if cancel {
+                Undecided
+            } else {
+                Placed(take pin)
+            }
+            (Admitted(take a), (take event, ""))
+        },
+        FinishedAwaitingAck(take f) => {
+            if cancel {
+                (FinishedAwaitingAck(take f), (Undecided, ""))
+            } else {
+                let mut f = take f
+                let event = compute.service.status(
+                    mut f.reservation,
+                    o.approved.caller,
+                    o.approved.principal,
+                    request,
+                )
+                (FinishedAwaitingAck(take f), (take event, ""))
+            }
+        },
+        Finished(take f) => {
+            if cancel {
+                (Finished(take f), (Undecided, ""))
+            } else {
+                let mut f = take f
+                let event = compute.service.status(
+                    mut f.reservation,
+                    o.approved.caller,
+                    o.approved.principal,
+                    request,
+                )
+                (Finished(take f), (take event, ""))
+            }
+        },
+        take other => (take other, (Undecided, "")),
     }
-    map.insert(mut o.rows, clone(id), take row)
-    (take event, "")
+    map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
+    take answer
+}
+
+fn expired(stage: Stage, now: u64) -> bool {
+    match view stage {
+        Waiting(q) => now >= q.until,
+        Decided(_, until) => now >= until,
+        Reserved(r) => now >= r.until,
+        Admitted(a) => now >= a.until,
+        Running(a) => now >= a.until,
+        Finished(f) => now >= f.until,
+        Lost(l) => now >= l.until,
+        Unresolved(_) | FinishedAwaitingAck(_) => false,
+    }
 }
 
 fn sweep(mut o: Owner) {
@@ -735,42 +1028,76 @@ fn sweep(mut o: Owner) {
         let _ = map.remove(mut o.issued, id)
     }
     late = []
-    for (id, item) in o.waiting {
-        if now >= item.deadline {
+    for (id, entry) in o.attempts {
+        if expired(entry.stage, now) {
             list.push(mut late, clone(id))
         }
     }
     for id in late {
-        let _ = map.remove(mut o.waiting, id)
-    }
-    late = []
-    for (id, row) in o.rows {
-        if now >= row.until && !row.awaiting_ack && row.phase != Unresolved {
-            list.push(mut late, clone(id))
-        }
-    }
-    for id in late {
-        let Some(take held) = map.remove(mut o.rows, id) else {
+        let Some(take held) = map.remove(mut o.attempts, id) else {
             continue
         }
-        let mut row = take held
-        match row.phase {
-            Finished | Lost => continue,
-            Reserved | Admitted => {
+        let Entry(d: take d, opened_ms, stage: take stage) = take held
+        let next_stage = match take stage {
+            Waiting(_) | Decided(_, _) | Finished(_) | Lost(_) => continue,
+            Reserved(
+                ReservedState(
+                    queued: _,
+                    placed: take placed,
+                    reservation: take reservation,
+                    until: _,
+                ),
+            ) => {
                 o.stats.expired_credits += 1
-                settle(mut o, mut row, Finished)
+                let mut placed = take placed
+                settle_grant(mut o, placed)
+                touch(o, mut placed)
+                Finished(FinishedState(
+                    placed: take placed,
+                    reservation: take reservation,
+                    until: std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                ))
             },
-            Running => {
-                let next = if dead_run(o, row) {
-                    Lost
+            Admitted(
+                ActiveState(
+                    placed: take placed,
+                    reservation: take reservation,
+                    checkout: _,
+                    until: _,
+                ),
+            ) => {
+                o.stats.expired_credits += 1
+                let mut placed = take placed
+                settle_grant(mut o, placed)
+                touch(o, mut placed)
+                Finished(FinishedState(
+                    placed: take placed,
+                    reservation: take reservation,
+                    until: std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                ))
+            },
+            Running(
+                ActiveState(placed: take placed, reservation: take reservation, checkout, until: _),
+            ) => {
+                let mut placed = take placed
+                settle_grant(mut o, placed)
+                touch(o, mut placed)
+                if dead_run(o, placed.credit) {
+                    Lost(LostState(
+                        placed: take placed,
+                        until: std.clock.deadline_after_ms(host.mono_ns(o.clock), ATTEMPT_MS),
+                    ))
                 } else {
-                    Unresolved
+                    Unresolved(UnresolvedState(
+                        placed: take placed,
+                        reservation: take reservation,
+                        checkout,
+                    ))
                 }
-                settle(mut o, mut row, next)
             },
-            Unresolved => (),
+            take other => take other,
         }
-        map.insert(mut o.rows, clone(id), take row)
+        map.insert(mut o.attempts, clone(id), Entry(d: take d, opened_ms, stage: take next_stage))
     }
 }
 
@@ -794,9 +1121,8 @@ fn owner(approval: remote.client.Approved, clock: Clock, previous: List[Attempt]
             ))),
             streams: map.new(),
         ),
-        rows: map.new(),
+        attempts: map.new(),
         runs: map.new(),
-        waiting: map.new(),
         seq: 0,
         stats: no_stats(),
         queued: Window(count: 0, recent: []),
@@ -825,17 +1151,13 @@ fn own(
                     _ => false,
                 }
                 if !result.is_ok(channel.send(reply, take answer)) && placed {
-                    end(mut o, id, Finished)
+                    close_attempt(mut o, id)
                 }
             },
             Confirmed(id, checkout, reply) => {
                 let _ = channel.send(reply, confirmed(mut o, id, checkout))
             },
-            // No source ever left for this placement, so the ID may be placed again.
-            Abandon(id) => {
-                end(mut o, id, Finished)
-                let _ = map.remove(mut o.rows, id)
-            },
+            Abandon(id) => abandon(mut o, id),
             Locate(role, request, reply) => {
                 let _ = channel.send(reply, locate(o, role, request))
             },
@@ -847,9 +1169,9 @@ fn own(
             },
             Refused(id) => {
                 o.stats.denials += 1
-                end(mut o, id, Finished)
+                close_attempt(mut o, id)
             },
-            Dropped(id) => end(mut o, id, Unresolved),
+            Dropped(id) => mark_unresolved(mut o, id),
             Seen(worker_host, run, asked) => seen_run(mut o, worker_host, run, asked),
             UnresolvedWorkers(reply) => {
                 let _ = channel.send(reply, unresolved_workers(o))
@@ -873,13 +1195,7 @@ fn own(
                 let _ = channel.send(reply, next_fit(o, after))
             },
             Decision(id, event) => decision(mut o, id, event),
-            Blocked(id, why) => {
-                if let Some(take held) = map.remove(mut o.waiting, id) {
-                    let mut row = take held
-                    row.limiting = clone(why)
-                    map.insert(mut o.waiting, take id, take row)
-                }
-            },
+            Blocked(id, why) => blocked(mut o, id, why),
             Report(reply) => {
                 let _ = channel.send(reply, (totals(o), queue_report(o)))
             },
