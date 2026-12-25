@@ -1,0 +1,129 @@
+@private_kernel
+fn poll_deliver(p: u64, ticket: u64, answer: u64) noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    let w = rt.borrow_mut(IoTicket, ticket)
+    w.token = 0
+    w.result = answer
+    if w.queue == 0 && w.member != 0 {
+        group_ready(p, w.member, answer)
+    } else if w.queue == 0 {
+        let owner = w.owner
+        if owner != 0 {
+            w.owner = 0
+            trace_wake(owner, 0, 3)
+            // Make the predicate true before posting the wake. A running
+            // waiter can see it immediately, but must keep both its stack
+            // ticket and owner alive until we finish using the context.
+            rt.atomic_store64(ticket, 1, Release)
+            poll_release(p)
+            poll_notify(p, owner)
+            if state.queued_parked == 0 {
+                promote_task(owner)
+            } else if test_sim(owner) == 0 {
+                let current = rt.tls_get()
+                let unit_root = rt.borrow(DirectContext, owner).unit_root
+                if current != 0
+                    && (current & 1) == 0
+                    && rt.borrow(DirectContext, current).unit_root == unit_root {
+                    let unit = rt.borrow_mut(IdleTask, idle_task(unit_root))
+                    if unit.front != 0 {
+                        unit.spent = 16384
+                    }
+                }
+            }
+            rt.atomic_store64(ticket, 2, Release)
+        }
+    } else {
+        w.ready = c.hirsel_core_dest_id()
+        let tail = rt.load64(w.queue + 8)
+        w.previous = if tail == 0 {
+            w.queue
+        } else {
+            tail
+        }
+        rt.store64(w.previous, ticket)
+        rt.store64(w.queue + 8, ticket + rt.offset_of(IoTicket, next))
+        state.queued_parked = state.queued_parked + 1
+        if rt.atomic_cas64(unit_pending(w.owner), 0, 1, AcqRel) == 0 {
+            poll_notify(p, w.owner)
+        }
+    }
+}
+
+@private_kernel
+fn direct_poll_wait(ctx: u64, name: u64, action: u64, clock: u64, deadline: u64) -> u64 noalloc {
+    let mut fd = name
+    if name >> 57 == 1 {
+        let row = c.hirsel_core_socket_waits(ctx, name)
+        fd = if row == 0 {
+            0xffffffffffffffff
+        } else {
+            rt.load64(row + 24)
+        }
+    }
+    if fd == 0xffffffffffffffff && name != fd {
+        1
+    } else if fd > 0x7fffffff {
+        0 - 9
+    } else {
+        let events = if action == 1 {
+            1
+        } else {
+            4
+        }
+        let entry = (fd & 0xffffffff) | (events << 32)
+        let pfd = [entry]
+        let mut rc = 0
+        let mut done = false
+        while !done {
+            if hirsel_core_cancel_visible(ctx) != 0u8 {
+                rc = 0
+                done = true
+            } else {
+                let mut rest = 0xffffffffffffffff
+                if deadline != 0xffffffffffffffff {
+                    let now = host_nanos(1)
+                    if now >= deadline {
+                        rc = 0
+                        done = true
+                    } else {
+                        rest = if deadline - now >= 60000000000 {
+                            60000000000
+                        } else {
+                            deadline - now
+                        }
+                    }
+                }
+                if !done {
+                    rt.store64(rt.ptr(pfd), entry)
+                    let n = wait_descriptors(rt.ptr(pfd), 1, rest)
+                    if n == (0 - 4) {
+                        done = false
+                    } else if rt.sys_errno(n) != 0 {
+                        rc = n
+                        done = true
+                    } else if n > 0 {
+                        trace_wake(ctx, 0, 3)
+                        let rev = rt.load16(rt.ptr(pfd) + 6)
+                        rc = if (rev & 0x20) != 0 {
+                            0 - 9
+                        } else {
+                            rev
+                        }
+                        done = true
+                    }
+                }
+            }
+        }
+        rc
+    }
+}
+
+@private_kernel
+fn signal_predicate_deferred(ctx: u64, word: u64, returning: u64) -> u64 noalloc {
+    trace_wake(ctx, rt.tls_get(), 1)
+    rt.atomic_store64(word, 1, Release)
+    let owed = notify_ready(ctx, returning)
+    promote_task(ctx)
+    owed
+}

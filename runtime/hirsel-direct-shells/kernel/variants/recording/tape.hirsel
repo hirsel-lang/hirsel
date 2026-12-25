@@ -1,0 +1,214 @@
+type TapeRun {
+    mode: u64,
+    input: u64,
+    block: u64,
+    next: u64,
+    end: u64,
+    fault: u64,
+    stream: u64,
+    sequence: u64,
+    children: u64,
+    grant: u64,
+    trace: u64,
+    count: u64,
+    capacity: u64,
+    context: u64,
+    charge: u64,
+    group: u64,
+    chain: u64,
+    scheduled: u64,
+    root_slot: u64,
+    serial: u64,
+    cells: u64,
+    writer: u64,
+    host: TapeHost,
+    helpers: TapeHelpers,
+    resources: TapeResources,
+    owner: u64,
+    pending: u64,
+    pending_tail: u64,
+    sibling: u64,
+    task: u64,
+    queued: u64,
+    live: u64,
+    received: u64,
+    point: u64,
+    cancellation: u64,
+    stdout: u64,
+    terminal: u64,
+    exports: u64,
+    room: u64,
+    change: u64,
+    site: u64,
+}
+
+@private_kernel
+fn encode_grant(state: u64, kind: u64) noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
+    let p = t.block + 36
+    rt.store16(p, 7)
+    rt.store8(p + 2, kind)
+    let mut next = p + 3
+    if kind == 0 || kind == 4 || kind == 5 || kind == 6 {
+        rt.store8(
+            next,
+            if kind == 0 {
+                1
+            } else {
+                0
+            },
+        )
+        if kind == 4 {
+            rt.store8(next, stdout_terminal(state))
+        }
+        next = next + 1
+    }
+    if kind == 10 {
+        let args = next + 10
+        let mut end = put_varint(args, os.args_len)
+        let mut j = 0
+        while j < os.args_len && t.fault == 0 {
+            let v = os.args + j * 16
+            let n = rt.load64(v + 8)
+            if n > 1048576 || end - p + n + 10 > 1048576 {
+                t.fault = 2
+            } else {
+                end = put_field(end, rt.load64(v), n)
+            }
+            j = j + 1
+        }
+        next = put_varint(next, end - args)
+        j = 0
+        while j < end - args {
+            rt.store8(next + j, rt.load8(args + j))
+            j = j + 1
+        }
+        next = next + j
+    }
+    if kind == 0 {
+        let dir = os.directories
+        rt.store32(next, 0x06010018)
+        rt.store8(next + 4, 3)
+        let after = put_field(next + 5, rt.load64(dir), rt.load64(dir + 8))
+        rt.store64(after, 1)
+        next = after + 8
+    }
+    if t.mode != 0 && !exchange_block(state, next, false) {
+        t.fault = 2
+    }
+}
+
+@private_kernel
+fn exchange_block(state: u64, end: u64, last: bool) -> bool noalloc {
+    let t = rt.borrow_mut(TapeRun, state)
+    let p = t.block
+    let size = end - p - 36
+    let mut ok = t.fault == 0 && size <= 1048576
+    if ok && t.mode != 0 {
+        rt.store32(
+            p + 16,
+            if last {
+                0x42544802
+            } else {
+                0x42544800
+            },
+        )
+        rt.store32(p + 20, t.stream)
+        rt.store64(p + 24, t.sequence)
+        rt.store32(p + 32, size)
+        rt.store64(end, checksum(p, size + 36))
+        let chain = [t.chain, rt.load64(end)]
+        t.chain = tape_link(rt.ptr(chain), 16)
+        if t.mode == 1 {
+            let frames = if t.sequence == 0 {
+                0
+            } else if rt.load8(p + 36) == 6 {
+                3
+            } else if rt.load8(p + 36) == 7 && rt.load8(p + 38) == 0 {
+                2
+            } else {
+                1
+            }
+            if t.writer != 0 {
+                lock(t.writer + rt.offset_of(TapeWriter, producers))
+            }
+            queue_tape(t.writer, p + 16, size + 28, frames)
+            if t.writer != 0 {
+                unlock(t.writer + rt.offset_of(TapeWriter, producers))
+            }
+        } else {
+            ok = size + 28 <= t.end - t.next && equal(p + 16, t.next, size + 28)
+            if ok {
+                t.next = t.next + size + 28
+                advance_stream(state)
+            }
+        }
+    }
+    if ok {
+        t.sequence = t.sequence + 1
+    } else if t.fault == 0 {
+        t.fault = 1
+    }
+    ok
+}
+
+type TapeWriter {
+    thread: u64,
+    path: Inline[u8, 4096],
+    published: u64,
+    consumed: u64,
+    failed: u64,
+    position: u64,
+    overflow: u64,
+    written: u64,
+    producers: u64,
+    custody: u64,
+}
+
+@private_kernel
+fn drain_tape(q: u64) -> u64 noalloc {
+    let ring = q + bytes[TapeWriter]
+    claim_tape(q)
+    let fd = core_open(q + rt.offset_of(TapeWriter, path), 1)
+    let opened = rt.sys_errno(fd) == 0
+    hold_tape(q, opened)
+    let mut ok = opened
+    let cursor = q + rt.offset_of(TapeWriter, published)
+    let mut at = 0
+    let mut done = false
+    while ok && !done {
+        let end = rt.atomic_load64(cursor, Acquire)
+        if at == (end & (0 - 8)) {
+            done = (end & 2) != 0
+            if !done && rt.atomic_cas64(cursor, end, at + 1, AcqRel) == end {
+                park_worker(cursor, (at + 1) & 0xffffffff)
+            }
+        } else {
+            let start = at & (tape_ring_size() - 1)
+            let n = rt.load64(ring + start)
+            let after = rt.load64(ring + ((start + 8) & (tape_ring_size() - 1)))
+            let next = (start + 16) & (tape_ring_size() - 1)
+            let available = tape_ring_size() - next
+            let first = if available < n {
+                available
+            } else {
+                n
+            }
+            ok = transfer_bytes(fd, ring + next, first, true)
+                && transfer_bytes(fd, ring, n - first, true)
+            if ok {
+                rt.store64(q + rt.offset_of(TapeWriter, written), after)
+                at = at + ((n + 23) & (0 - 8))
+                rt.atomic_store64(q + rt.offset_of(TapeWriter, consumed), at, Release)
+            }
+        }
+    }
+    if opened && tape_close(fd) != 0 {
+        ok = false
+    }
+    if !ok {
+        rt.atomic_store64(q + rt.offset_of(TapeWriter, failed), 1, Release)
+    }
+    0
+}

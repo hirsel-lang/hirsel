@@ -1,0 +1,99 @@
+@private_kernel
+fn notify_dispatchers(ctx: u64) noalloc {
+    let changed = rt.atomic_fetch_add64(clock_generation(ctx), 2, Release)
+    let root = rt.borrow(DirectContext, ctx).root
+    let pool = rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire)
+    if pool == 0 || rt.borrow(DirectContext, root).task == 0 {
+        notify_root(root)
+    }
+    if pool != 0 {
+        lock(pool + rt.offset_of(Pool, clocks))
+        let mut t = rt.load64(pool + rt.offset_of(Pool, virtual_head))
+        while t != 0 {
+            let tv = rt.borrow(DirectTask, t)
+            notify_unit(tv.child)
+            t = tv.virtual_next
+        }
+        unlock(pool + rt.offset_of(Pool, clocks))
+    }
+}
+
+// Zero means runnable. `wait_deadline` holds a real timer or the infinite
+// deadline of a join, `wait_target` the joined task, valid until consumption.
+@private_kernel
+fn idle_deadline(q: u64, limit: u64) -> u64 noalloc {
+    let head = rt.borrow(TaskQueue, q).head
+    if head != 0 && indexed_queue(rt.borrow(DirectTask, head).child) {
+        let ctx = rt.borrow(DirectTask, head).child
+        let unit = rt.borrow(DirectContext, ctx).unit_root
+        let state = rt.borrow(IdleTask, idle_task(unit))
+        if (head != state.blocked && first_ready(q, idle_task(unit), head) != 0)
+            || shared_pending(ctx)
+            || rt.atomic_load64(child_notices(unit), Acquire) != 0
+            || (
+                state.clocks != 0
+                    && rt.load64(
+                        rt.borrow(DirectTask, state.clocks).child
+                            + rt.offset_of(DirectContext, local_queue)
+                            + rt.offset_of(TaskQueue, return_sp),
+                    )
+                        != (rt.atomic_load64(clock_generation(ctx), Acquire) | 1)
+            ) {
+            0
+        } else if rt.borrow(DirectTask, state.blocked).wait_deadline < limit {
+            rt.borrow(DirectTask, state.blocked).wait_deadline
+        } else {
+            limit
+        }
+    } else {
+        scanned_deadline(head, limit)
+    }
+}
+
+// Publishes a wake and returns the pool still owed a worker, or zero.
+// The kernel call can outlast a whole turn of the woken unit, so callers
+// holding a lock that unit needs release it before notify_pool.
+@private_kernel
+fn notify_ready(ctx: u64, returning: u64) -> u64 noalloc {
+    post_child(ctx)
+    let cx = rt.borrow(DirectContext, ctx)
+    let unit = cx.unit_root
+    let task = rt.borrow(DirectContext, unit).task
+    let pool = rt.atomic_load64(cx.root + rt.offset_of(DirectContext, pool), Acquire)
+    if pool == 0 || task == 0 {
+        notify_root(ctx)
+        0
+    } else if rt.borrow(DirectTask, task).cores != 0 {
+        notify_parked(task + bytes[Task] + rt.offset_of(DedicatedUnitTail, ticket))
+        0
+    } else {
+        notify_claim(pool, task, returning)
+    }
+}
+
+// Recheck after linking, because an advance before the link woke no one.
+@private_kernel
+fn link_virtual(pool: u64, t: u64, at: u64) -> u64 noalloc {
+    let mut deadline = at
+    if deadline != 0 {
+        let virtual = rt.borrow(IdleTask, idle_task(rt.borrow(DirectTask, t).child)).clocks != 0
+        if virtual {
+            lock(pool + rt.offset_of(Pool, clocks))
+            let next = rt.load64(pool + rt.offset_of(Pool, virtual_head))
+            rt.atomic_store64(virtual_link(t), pool + rt.offset_of(Pool, virtual_head), Release)
+            let tv = rt.borrow_mut(DirectTask, t)
+            tv.virtual_next = next
+            if next != 0 {
+                rt.atomic_store64(
+                    virtual_link(next),
+                    t + rt.offset_of(DirectTask, virtual_next),
+                    Release,
+                )
+            }
+            rt.store64(pool + rt.offset_of(Pool, virtual_head), t)
+            deadline = idle_deadline(t + rt.offset_of(DirectTask, unit_queue), deadline)
+            unlock(pool + rt.offset_of(Pool, clocks))
+        }
+    }
+    deadline
+}

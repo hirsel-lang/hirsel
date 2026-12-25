@@ -1,0 +1,165 @@
+@private_kernel
+pub fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
+    c.hirsel_core_tape_run(input, entry)
+}
+
+// The entry of a program whose grants and operations cannot need a second thread. It must not
+// reach the thread library, and it refuses a launch that would need one.
+@private_kernel
+pub fn hirsel_core_os_run_unthreaded(
+    input: u64,
+    names: u64,
+    entry: fn(u64, u64, u64) -> u8,
+) -> u8 noalloc {
+    c.hirsel_core_tape_run(input, entry)
+}
+
+@private_kernel
+pub fn hirsel_core_host_clock(
+    ctx: u64,
+    op: u8,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    if op == 13u8 && ctx != 0 && handle == 0 && mode == 0u8 {
+        let simulated = c.hirsel_core_test_clock(ctx, op, operand)
+        result(0, 0, 0)
+    } else if op == 12u8 && operand == 0 && mode == 0u8 {
+        // Epoch queries inspect the clock grant without reading time or waiting.
+        let live = ctx != 0
+            && handle == 3
+            && granted(ctx, handle)
+            && !c.hirsel_core_test_clock(ctx, op, 0)
+        result(
+            if live {
+                1
+            } else {
+                0
+            },
+            0,
+            0,
+        )
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if op != 10u8 && op != 11u8 && op != 184u8 {
+        denied()
+    } else if handle != 3 || !granted(ctx, handle) {
+        c.hirsel_core_virtual_clock(ctx, op, handle, operand, mode, site)
+    } else {
+        let value = rt.stack_alloc(8, 8)
+        if c.hirsel_core_test_clock(ctx, op, value) {
+            result(rt.load64(value), 0, 0)
+        } else {
+            registered_time(ctx, op, site)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_live_io(
+    ctx: u64,
+    op: u8,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    if op == 32u8 {
+        c.hirsel_core_kernel_io(ctx, op, handle, operand, mode, site)
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if (op == 12u8 || op == 13u8) && (handle >> 63) != 0 {
+        hirsel_core_direct_io(ctx, op, handle, operand, site)
+    } else if op == 28u8 && handle == 9 && granted(ctx, handle) {
+        c.hirsel_core_kernel_io(ctx, op, handle, operand, mode, site)
+    } else if operand == 0 || !granted(ctx, handle) {
+        result(0, 2, 0)
+    } else if op == 18u8 && handle == 4 {
+        let n = rt.load64(operand + 16)
+        if draw(rt.load64(operand), n) {
+            rt.store64(operand + 8, n)
+            result(0, 0, n)
+        } else {
+            c_void.hirsel_core_raise_builtin(ctx, 1u8, site)
+            cancelled()
+        }
+    } else if (op == 12u8 && handle == 5) || (op == 13u8 && handle == 6) {
+        let fd = rt.load32(rt.borrow(LiveConfig, config_of(ctx)).base.input + 48 + (handle - 5) * 4)
+        let n = rt.load64(operand + 8)
+        let mut done = 0
+        let mut error = if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
+            0x500000005
+        } else {
+            0
+        }
+        let tape = if op == 12u8 {
+            c.hirsel_core_tape_write(ctx, rt.load64(operand), n, site)
+        } else {
+            0
+        }
+        if tape != 0 && rt.load64(tape) == 2 {
+            done = n
+        }
+        while done < n && error == 0 {
+            let rc = c.hirsel_core_host_write(fd, rt.load64(operand) + done, n - done)
+            if rc > 0 && rc <= n - done {
+                done = done + rc
+            } else if rt.sys_errno(rc) != 4 {
+                error = (rt.sys_errno(rc) << 32) | 5
+            }
+        }
+        if tape != 0 {
+            c.hirsel_core_tape_wrote(ctx, operand, done, error)
+        } else {
+            result(done, error, done)
+        }
+    } else {
+        result(0, 2, 0)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_terminal_query(
+    ctx: u64,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    if handle == 5 {
+        registered_terminal(ctx, operand, mode, site)
+    } else {
+        if operand != 0 || (mode != 8u8 && mode != 9u8) {
+            denied()
+        } else if handle == 0 {
+            let index = rt.u64(mode) - 8
+            let fd = if ctx != 0 && granted(ctx, 5 + index) {
+                rt.load32(rt.borrow(LiveConfig, config_of(ctx)).base.input + 48 + index * 4)
+            } else {
+                1 + index
+            }
+            result(live_terminal(fd), 0, 0)
+        } else {
+            let mutex = lock_ports(ctx)
+            let p = c.hirsel_core_provider_locked(ctx, handle)
+            let named = p != 0
+                && rt.load64(p + 8) == 0x636f7265
+                && rt.load64(p + rt.offset_of(Cell, kind)) == rt.u64(mode)
+            let window = if named {
+                rt.load64(p + rt.offset_of(TerminalPort, window))
+            } else {
+                0
+            }
+            link_unlock(mutex)
+            if named {
+                result(window, 0, 0)
+            } else if p == 0 && numbered(handle) {
+                withdrawn(ctx, site)
+            } else {
+                denied()
+            }
+        }
+    }
+}

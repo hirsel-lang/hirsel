@@ -1,0 +1,501 @@
+@private_kernel
+fn wake_pool(pool: u64, pair: bool) noalloc {
+    trace_pool(0, 1)
+    rt.fence(SeqCst)
+    if rt.atomic_load64(pool + rt.offset_of(Pool, searching), SeqCst) == 0 {
+        // The low bit reserves one wake among the registered sleepers. A
+        // relay can publish several times before the first sleeper runs.
+        let mut idle = rt.atomic_load64(pool + rt.offset_of(Pool, idle), SeqCst)
+        while idle != 0 && (idle & 1) == 0 {
+            let prior = rt.atomic_cas64(pool + rt.offset_of(Pool, idle), idle, idle + 1, SeqCst)
+            if prior == idle {
+                let want = if pair && idle >= 4 {
+                    2
+                } else {
+                    1
+                }
+                trace_signal(pool, want)
+                let old = rt.atomic_fetch_add32(pool + rt.offset_of(Pool, signal), 1, Release)
+                wake_many(pool + rt.offset_of(Pool, signal), want, false)
+                idle = 0
+            } else {
+                idle = prior
+            }
+        }
+    }
+}
+
+@private_kernel
+fn wake_pool_n(pool: u64, n: u64) noalloc {
+    if n <= 1 {
+        if n == 1 {
+            wake_pool(pool, false)
+        }
+    } else {
+        trace_pool(0, 1)
+        rt.fence(SeqCst)
+        let searching = rt.atomic_load64(pool + rt.offset_of(Pool, searching), SeqCst)
+        if n > searching {
+            let need = n - searching
+            let idle_slot = pool + rt.offset_of(Pool, idle)
+            let mut idle = rt.atomic_load64(idle_slot, SeqCst)
+            while (idle >> 1) != 0 {
+                if need == 1 && (idle & 1) != 0 {
+                    idle = 0
+                } else {
+                    let target = idle | 1
+                    let prior = if target == idle {
+                        idle
+                    } else {
+                        rt.atomic_cas64(idle_slot, idle, target, SeqCst)
+                    }
+                    if prior == idle {
+                        let sleepers = idle >> 1
+                        let wake = if need < sleepers {
+                            need
+                        } else {
+                            sleepers
+                        }
+                        trace_signal(pool, wake)
+                        let old = rt.atomic_fetch_add32(
+                            pool + rt.offset_of(Pool, signal),
+                            1,
+                            Release,
+                        )
+                        wake_many(pool + rt.offset_of(Pool, signal), wake, wake >= sleepers)
+                        idle = 0
+                    } else {
+                        idle = prior
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Ready and injected are FIFOs of whole units. The 32-entry inbox
+// spills directly to ready, never dropping a wake.
+// Line 0 holds all shared queue state under `mutex`; Line 1 holds immutable
+// identity fields; Line 2 holds strictly worker-private hot fields so remote
+// posts never false-share with LIFO/PRNG/cursor updates.
+type Worker {
+    mutex: u64,
+    ready: u64,
+    tail: u64,
+    injected: u64,
+    last: u64,
+    depth: u64,
+    queued: u64,
+    queue_padding: u64,
+    pool: u64,
+    index: u64,
+    thread: u64,
+    read_padding: Inline[u64, 5],
+    alternate: u64,
+    lifo_slot: u64,
+    lifo_budget: u64,
+    rng: u64,
+    spawn_cursor: u64,
+    running: u64,
+    turns: u64,
+    profile: TraceWorker,
+    padding: Inline[u64, 1],
+    registry: TaskShard,
+    registry_padding: Inline[u64, 5],
+    pages: Inline[WorkerPages, 7],
+    dirty_stacks: u64,
+    dirty_count: u64
+}
+
+@private_kernel
+fn post_unit(w: u64, t: u64, remote: bool) noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let empty = a.ready == 0 && a.injected == 0
+    let mut posted = if remote {
+        82
+    } else {
+        80
+    }
+    if remote && a.depth < 32 {
+        posted = 81
+        link_unit(w + rt.offset_of(Worker, injected), t)
+        a.depth = a.depth + 1
+    } else {
+        link_unit(w + rt.offset_of(Worker, ready), t)
+    }
+    rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued + 1, Release)
+    let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
+    let gen = rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000
+    trace_queue(w, t, gen, a.index, posted)
+    trace_posted(w)
+    rt.atomic_store64(claim_slot, gen | (1 << 16) | a.index, Release)
+    if empty {
+        mark_ready(a.pool, a.index, true)
+    }
+}
+
+// Publishes a READY_TRANSIT unit (from lifo_slot or a popped timer batch)
+// into `w`'s queue while holding `spin_lock(w)`. The SeqCst exchange
+// transitions READY_TRANSIT -> READY_QUEUED before unlock, pairing with
+// notify_claim's Dekker fence so no concurrent wake can be missed.
+@private_kernel
+fn post_transit_unit(w: u64, t: u64, remote: bool) noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let empty = a.ready == 0 && a.injected == 0
+    let mut posted = if remote {
+        82
+    } else {
+        80
+    }
+    if remote && a.depth < 32 {
+        posted = 81
+        link_unit(w + rt.offset_of(Worker, injected), t)
+        a.depth = a.depth + 1
+    } else {
+        link_unit(w + rt.offset_of(Worker, ready), t)
+    }
+    rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued + 1, Release)
+    let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
+    let gen = rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000
+    trace_queue(w, t, gen, a.index, posted)
+    trace_posted(w)
+    let prev = rt.atomic_exchange64(claim_slot, gen | (1 << 16) | a.index, SeqCst)
+    if empty {
+        mark_ready(a.pool, a.index, true)
+    }
+}
+
+@private_kernel
+fn next_unit(w: u64, worker: u64) -> u64 noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    spin_lock(w)
+    let mut t = 0
+    if a.injected != 0 && (a.ready == 0 || a.alternate == 0) {
+        t = unlink_head(w + rt.offset_of(Worker, injected))
+        a.depth = a.depth - 1
+        a.alternate = 1
+    } else if a.ready != 0 {
+        t = unlink_head(w + rt.offset_of(Worker, ready))
+        a.alternate = 0
+    }
+    if t != 0 {
+        rt.atomic_store64(w + rt.offset_of(Worker, queued), a.queued - 1, Release)
+        if a.ready == 0 && a.injected == 0 {
+            mark_ready(a.pool, a.index, false)
+        }
+        let claim_slot = t + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
+        let claim = rt.atomic_load64(claim_slot, Relaxed)
+        trace_queue(w, t, claim & 0xfffffffffff00000, worker, 83 + a.alternate)
+        trace_claimed(w, worker)
+        let gen = (claim & 0xfffffffffff00000) + (1 << 20)
+        rt.atomic_store64(claim_slot, gen | (1 << 17) | worker, Release)
+    }
+    spin_unlock(w)
+    t
+}
+
+@private_kernel
+fn run_unit(w: u64, t: u64) noalloc {
+    let a = rt.borrow(Worker, w)
+    let q = t + rt.offset_of(DirectTask, unit_queue)
+    let ctx = rt.borrow(DirectTask, t).child
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    unlink_virtual(a.pool, t)
+    cx.worker_index = a.index
+    rt.atomic_store64(w + rt.offset_of(Worker, running), t, Release)
+    // Keep individual task turns (including step and refund boundaries)
+    // intact. Recheck all competing work after eight turns.
+    let mut budget = 8
+    let mut idle = 0
+    while budget != 0 && rt.load64(q) != 0 {
+        let ran = run_one(q)
+        idle = idle_deadline(q, 0xffffffffffffffff)
+        budget = if ran && idle == 0 {
+            budget - 1
+        } else {
+            0
+        }
+        // A running claim already owns the next slice when nobody else
+        // needs it. Observers still see the real queue and claim transitions.
+        if budget == 0
+            && false
+            && ran
+            && idle == 0
+            && rt.load64(q) != 0
+            && rt.atomic_load64(w + rt.offset_of(Worker, ready), Acquire) == 0
+            && rt.atomic_load64(w + rt.offset_of(Worker, injected), Acquire) == 0
+            && rt.load64(w + rt.offset_of(Worker, lifo_slot)) == 0
+            && rt.atomic_load64(a.pool + rt.offset_of(Pool, stopping), Acquire) == 0
+            && first_timer(pool_timers(a.pool)) == 0
+            && rt.atomic_load64(ready_map(a.pool), Acquire) == 0
+            && !has_idling(rt.load64(a.pool)) {
+            budget = 8
+        }
+        if budget != 0 && rt.load64(a.pool + rt.offset_of(Pool, count)) > 1 {
+            let stray = rt.load64(w + rt.offset_of(Worker, lifo_slot))
+            if stray != 0 {
+                flush_lifo_to_peer(a.pool, w, stray)
+                notify_pool(a.pool)
+            }
+        }
+    }
+    if rt.load64(q) != 0 {
+        rt.atomic_store64(w + rt.offset_of(Worker, running), 0, Release)
+        // A wake since that last look has marked the claim, which
+        // suspend_unit checks under the lock.
+        suspend_unit(w, t, idle)
+    } else {
+        let root = cx.root == ctx
+        rt.atomic_store64(w + rt.offset_of(Worker, running), 0, Release)
+        finish_unit(t, w)
+        if root {
+            notify_root(ctx)
+        }
+    }
+}
+
+@private_kernel
+fn worker_main(w: u64) -> u64 noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    let pool = a.pool
+    let timers = pool_timers(pool)
+    let stats = rt.borrow_mut(TraceWorker, trace_worker(w))
+    stats.tid = rt.syscall(186)
+    stats.cpu = host_nanos(3)
+    let mut active = false
+    while rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) == 0 {
+        let mut t = if a.lifo_slot != 0 {
+            pop_lifo(w, pool, timers)
+        } else {
+            0
+        }
+        if t == 0 {
+            if a.lifo_budget != 0 {
+                a.lifo_budget = 0
+            }
+            t = if active {
+                find_unit(w, pool, a.index)
+            } else {
+                let expired = if first_timer(timers) != 0 {
+                    pop_expired_timers(pool, w, a.index)
+                } else {
+                    0
+                }
+                if expired != 0 {
+                    expired
+                } else {
+                    next_unit(w, a.index)
+                }
+            }
+        }
+        if t != 0 {
+            trace_search(w, 0)
+        }
+        if t == 0 && active && first_timer(timers) == 0 {
+            if begin_search(pool) {
+                trace_stage(w, 2)
+                let map = ready_map(pool)
+                let own_queued = w + rt.offset_of(Worker, queued)
+                let count = rt.load64(pool + rt.offset_of(Pool, count))
+                let start = host_nanos(1)
+                let mut steal_at = 0
+                let mut spins = 0
+                let mut waiting = true
+                while waiting {
+                    if rt.atomic_load64(own_queued, Acquire) != 0 {
+                        t = next_unit(w, a.index)
+                        waiting = false
+                    } else if rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) != 0
+                        || first_timer(timers) != 0
+                        || (rt.atomic_load64(pool + rt.offset_of(Pool, idle), Acquire) >> 1) + 2
+                            > count {
+                        waiting = false
+                    } else {
+                        let bits = rt.atomic_load64(map, Acquire)
+                        if bits != 0 {
+                            if !lone_unit(pool, bits) {
+                                t = find_unit(w, pool, a.index)
+                                waiting = false
+                            } else if steal_at == 0 {
+                                steal_at = host_nanos(1)
+                            } else if spins == 16 && host_nanos(1) - steal_at >= 1500 {
+                                t = find_unit(w, pool, a.index)
+                                waiting = false
+                            }
+                        } else {
+                            steal_at = 0
+                        }
+                        if waiting {
+                            rt.spin_hint()
+                            if spins < 16 {
+                                spins = spins + 1
+                            } else {
+                                spins = 0
+                                if host_nanos(1) - start >= 25000 {
+                                    waiting = false
+                                }
+                            }
+                        }
+                    }
+                }
+                trace_stage(w, 0)
+                let searchers = rt.atomic_fetch_sub64(
+                    pool + rt.offset_of(Pool, searching),
+                    1,
+                    SeqCst,
+                )
+                if t == 0 && rt.atomic_load64(own_queued, SeqCst) != 0 {
+                    t = next_unit(w, a.index)
+                }
+                if t != 0 {
+                    trace_search(w, 0)
+                }
+                if rt.atomic_load64(map, SeqCst) != 0 {
+                    notify_pool(pool)
+                }
+            }
+        }
+        if t == 0 {
+            flush_worker_stacks(rt.load64(pool), w)
+            flush_worker_pages(rt.load64(pool), w)
+            // Sample before registering so even a wake before the
+            // wait syscall obliges a worker to retire the reservation.
+            let ticket = rt.atomic_load32(pool + rt.offset_of(Pool, signal), Acquire)
+            let previous = rt.atomic_fetch_add64(pool + rt.offset_of(Pool, idle), 2, SeqCst)
+            let wake = cover_timer(timers, w)
+            stats.outcome = 2
+            trace_unused(w)
+            if rt.atomic_load64(ready_map(pool), Acquire) == 0
+                && trace_empty_recheck(w)
+                && rt.atomic_load64(pool + rt.offset_of(Pool, stopping), Acquire) == 0 {
+                if ((previous + 2) >> 1) == rt.load64(pool + rt.offset_of(Pool, count))
+                    && first_timer(timers) == 0 {
+                    check_deadlock(rt.load64(pool))
+                }
+                stats.outcome = 4
+                trace_stage(w, 3)
+                park_trimming(rt.load64(pool), 0, pool + rt.offset_of(Pool, signal), ticket, wake)
+                trace_woken(w, ticket)
+            }
+            trace_search(w, stats.outcome)
+            if wake != 0xffffffffffffffff {
+                release_timer(timers, w)
+            }
+            if wake != 0xffffffffffffffff || ready_after_wake(pool) {
+                t = find_unit(w, pool, a.index)
+                trace_search(
+                    w,
+                    if t == 0 {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            }
+            trace_stage(w, 0)
+            // Retire before checking for more work. A racing post
+            // either gets a fresh wake or is covered by this check.
+            let old = rt.atomic_fetch_sub64(pool + rt.offset_of(Pool, idle), 2, SeqCst)
+            if (old & 1) != 0 {
+                let pending = rt.atomic_fetch_and64(
+                    pool + rt.offset_of(Pool, idle),
+                    0xfffffffffffffffe,
+                    SeqCst,
+                )
+                let bits = rt.atomic_load64(ready_map(pool), Acquire)
+                if (pending & 1) != 0 && bits != 0 {
+                    // Leaving a deep idle state can take a core longer than a
+                    // unit runs. With several units queued, wake two workers so
+                    // the pool fills as a tree and those delays do not add up.
+                    wake_pool(pool, !lone_unit(pool, bits))
+                }
+            }
+            // Search once more before parking if another worker took the
+            // work this one was woken for.
+            active = (old & 1) != 0
+        }
+        if t != 0 {
+            let first = first_timer(timers)
+            if first != 0 {
+                let covered = rt.atomic_load64(timers + rt.offset_of(TimerHeap, covered), Acquire)
+                if covered == 0 || first < covered {
+                    notify_pool(pool)
+                }
+            }
+            trace_unit(w)
+            run_unit(w, t)
+            trace_stage(w, 0)
+            active = true
+        }
+    }
+    trace_stage(w, 0)
+    flush_worker_stacks(rt.load64(pool), w)
+    flush_worker_pages(rt.load64(pool), w)
+    0
+}
+
+@private_kernel
+fn start_pool(root: u64, count: u64) -> u64 noalloc {
+    let pool = pages(pool_bytes(count))
+    rt.store64(pool, root)
+    rt.store64(pool + rt.offset_of(Pool, count), count)
+    let mut i = 0
+    let mut error = 0
+    while i < count && error == 0 {
+        let w = worker_at(pool, i)
+        let a = rt.borrow_mut(Worker, w)
+        a.pool = pool
+        a.index = i
+        a.rng = ((i + 1) * 0x9e3779b97f4a7c15) ^ 0xbf58476d1ce4e5b9
+        a.spawn_cursor = if i + 1 < count {
+            i + 1
+        } else {
+            0
+        }
+        trace_worker_start(w, i)
+        error = hirsel_core_thread_start(w + rt.offset_of(Worker, thread), 0, worker_main, w)
+        if error == 0 {
+            i = i + 1
+        }
+    }
+    if error != 0 {
+        stop_workers(pool, i)
+        free_pool(pool, i)
+    } else {
+        let rcx = rt.borrow_mut(DirectContext, root)
+        lock(root_registry(root))
+        rcx.owns_pool = 1
+        rt.atomic_store64(root + rt.offset_of(DirectContext, pool), pool, Release)
+        unlock(root_registry(root))
+        claim_backend(root)
+    }
+    error
+}
+
+@private_kernel
+fn free_pool(pool: u64, started: u64) noalloc {
+    let a = rt.borrow(TimerHeap, pool_timers(pool))
+    if a.heap != 0 {
+        unmap(a.heap, a.capacity * 8)
+    }
+    trace_worker_finish(pool, started)
+    unmap(pool, pool_bytes(rt.load64(pool + rt.offset_of(Pool, count))))
+}
+
+@private_kernel
+pub fn hirsel_core_spawn_unit_on(
+    ctx: u64,
+    tasks: u64,
+    cores: u64,
+    n: u64,
+    input: u64,
+    entry: u64,
+    site: u64,
+) -> SpawnUnit noalloc {
+    if rt.load64(cores + 8) == 0 {
+        trace_refused(1)
+        SpawnUnit(task: 0, requested: 1, available: 0, status: 0u8)
+    } else {
+        spawn_unit(ctx, cores, n, input, entry, site)
+    }
+}

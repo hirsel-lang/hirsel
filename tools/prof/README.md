@@ -195,8 +195,8 @@ a candidate that doesn't match, and reports `compiler_remarks=missing` when none
 ## Opt-in Linux observations
 
 `hirsel prof run --tasks` links the kit's `toolchain/observing-shell`, which
-`tools/compiler-cycle kit` builds and stages for x86-64 Linux. In every other
-shell all `// @observe` lines remain comments and the profile sources are absent.
+`tools/compiler-cycle kit` builds and stages for x86-64 Linux. The observing shell and sealed replay
+recordings select the instrumented sources. Plain shells omit them.
 To test a changed observing runtime without a full kit, use the staged compiler
 above and run this from the repository root:
 

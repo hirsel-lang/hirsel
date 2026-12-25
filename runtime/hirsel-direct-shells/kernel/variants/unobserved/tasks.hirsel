@@ -1,0 +1,335 @@
+// Only the payer changes at a crossing. The mapping and its physical
+// observation survive until discard, including after the sender exits.
+@private_kernel
+fn pack_item(ctx: u64, rows: u64, src: u64, dst: u64, n: u64) noalloc {
+    rt.copy(dst, src, n)
+    let mut row = rt.load64(rows)
+    let end = row + 32 * rt.load64(rows + 8)
+    while row < end {
+        let kind = rt.load32(row + 8)
+        let off = rt.load64(row)
+        if kind == 0 {
+            let old = rt.load64(src + off)
+            let len = rt.load64(src + off + 8)
+            let cap = rt.load64(src + off + 16)
+            let physical = len * rt.load64(row + 16)
+            let width = rt.load64(row + 24)
+            let charge = aligned(len * width, 8)
+            let reason = crossing_storage(ctx, old, len, cap, physical, charge)
+            if reason == 0 {
+                let payer = hirsel_core_block_payer(old)
+                rt.store64(old - 8, 0)
+                hirsel_core_refund(payer, charge)
+            } else {
+                let fresh = if len == 0 {
+                    0
+                } else {
+                    block(ctx, 0, physical, 16, charge)
+                }
+                rt.copy(fresh, old, physical)
+                if cap != 0 {
+                    hirsel_core_free_value(ctx, old, aligned(cap * width, 8))
+                }
+                rt.store64(dst + off, fresh)
+                rt.store64(dst + off + 16, len)
+            }
+        } else if kind == 64 {
+            rt.zero(dst + off, rt.load64(row + 16))
+        }
+        row = live_next(src, row)
+    }
+}
+
+@private_kernel
+fn run_one(q: u64) -> bool noalloc {
+    let clock = rt.stack_alloc(8, 8)
+    rt.store64(clock, 0)
+    let mut head = rt.borrow(TaskQueue, q).head
+    let sim = if head == 0 {
+        0
+    } else {
+        test_sim(rt.borrow(DirectTask, head).child)
+    }
+    if head != 0 && sim == 0 {
+        let ctx = rt.borrow(DirectTask, head).child
+        if indexed_queue(ctx) {
+            head = dispatch_ready(q, ctx, clock)
+        } else if rt.borrow(DirectContext, ctx).test_run == 0 {
+            if !single_ready(head, ctx, clock) {
+                head = 0
+            }
+        } else {
+            head = rotate_sleepers(q, clock)
+        }
+    }
+    let t = if head == 0 {
+        0
+    } else {
+        if sim == 0 {
+            take_turn(q, head, clock)
+        } else {
+            test_choose(sim, q)
+        }
+    }
+    if t != 0 {
+        unlink_child(q, t)
+        let tv = rt.borrow_mut(DirectTask, t)
+        let ctx = tv.child
+        let cx = rt.borrow(DirectContext, ctx)
+        let root = cx.root
+        // Units share one queue in a test run, so this can be another unit's
+        // last woken fiber.
+        let unit = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
+        if unit.front == t {
+            unit.front = 0
+        }
+        if cx.test_run == 0 && rt.load64(unit_indexed(ctx)) == 0 {
+            unit.clocks = 0
+        }
+        let current = rt.tls_get()
+        rt.tls_set(ctx)
+        hirsel_core_refunds_drain(ctx)
+        let window = cx.step_window + cx.step_tail
+        // Replay numbers each cancellation poll, so only a live run can read the
+        // flag here. The flag stays set, so the body's own poll sees it too.
+        let borrowed = tv.sp == 0 && tv.clean_fn != 0 && hirsel_core_cancel_visible(ctx) != 0u8
+        if borrowed {
+            tv.clean_fn = 0
+            run_body(ctx)
+            check_shared(ctx)
+            flush_steps(ctx)
+        } else {
+            if tv.sp == 0 {
+                start_stack(t)
+            }
+            rt.switch_stack(q + rt.offset_of(TaskQueue, return_sp), tv.sp)
+        }
+        rt.tls_set(current)
+        let left = cx.step_tail
+        let streak = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
+        let used = if left < window {
+            window - left
+        } else {
+            0
+        }
+        streak.spent = streak.spent + used
+        if tv.state == 0 {
+            let obs = cx.block_observer
+            if obs != 0 {
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, task_suspends), 1)
+            }
+            note_depth(t)
+            // Keep `IdleTask.clocks` exact for `link_virtual` on unindexed
+            // single-task units without running `park_child`.
+            if cx.test_run == 0 && rt.load64(unit_indexed(ctx)) == 0 {
+                streak.clocks = if clock_child(t) {
+                    t
+                } else {
+                    0
+                }
+            }
+            enqueue(q, t)
+        } else {
+            // The entry thread retains the root stack through reporting.
+            if tv.stack != 0 {
+                retire_stack(tv.child, t)
+            }
+            if q != t + rt.offset_of(DirectTask, unit_queue) {
+                complete_task(t)
+                let waiter = tv.waiter
+                if indexed_queue(ctx) && waiter != 0 {
+                    post_child(waiter)
+                }
+            }
+        }
+        if sim == 0 {
+            poll_turn(root, used)
+        }
+    }
+    t != 0
+}
+
+@private_kernel
+fn turn(ctx: u64) noalloc {
+    check_shared(ctx)
+    flush_steps(ctx)
+    let cx = rt.borrow(DirectContext, ctx)
+    let t = cx.task
+    let q = queue(ctx)
+    if t == 0 {
+        if !run_one(q) {
+            poll_turn(cx.root, 0)
+            if !test_idle(ctx, q) {
+                yield_worker()
+            }
+        }
+    } else {
+        rt.switch_stack(t + rt.offset_of(DirectTask, sp), rt.borrow(TaskQueue, q).return_sp)
+    }
+    draw_steps(ctx)
+    hirsel_core_refunds_drain(ctx)
+}
+
+@private_kernel
+fn run_body(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    if cx.step_account != 0 {
+        draw_steps(ctx)
+    }
+    let t = cx.task
+    let tv = rt.borrow_mut(DirectTask, t)
+    let mut again = true
+    let mut status = 0u8
+    while again {
+        let op = rt.borrow(Body, t + rt.offset_of(DirectTask, body))
+        status = op.run(ctx, tv.result, tv.arg)
+        again = tv.transfer_arg != 0
+        if again {
+            discard_value(t, tv.arg)
+            tv.arg = tv.transfer_arg
+            tv.transfer_arg = 0
+            discard(cx.frame_record)
+            cx.frame_record = 0
+        }
+    }
+    withdraw_scope(ctx, 0)
+    let rows = tv.rows
+    if rows != 0 && status == 0u8 {
+        if rows == rt.global(empty_rows) {
+            hirsel_core_refunds_drain(ctx)
+        } else {
+            let old = tv.result
+            let n = tv.result_size
+            let charge = content_charge(ctx, rows, old)
+            let fresh = block(ctx, 0, n, 16, 0)
+            pack_item(ctx, rows, old, fresh, n)
+            discard(old)
+            tv.result = fresh
+            let payer = cx.payer
+            hirsel_core_refunds_drain(ctx)
+            if charge > rt.load64(payer) {
+                stop(102)
+            }
+            rt.store64(payer, rt.load64(payer) - charge)
+            rt.store64(payer + 8, rt.load64(payer + 8) + charge)
+            move_owners(ctx, rows, fresh, payer, false)
+        }
+    }
+    tv.status = rt.u64(status)
+    tv.state = 1
+}
+
+@private_kernel
+fn spawn(
+    ctx: u64,
+    n: u64,
+    input: u64,
+    body: fn(u64, u64, u64) -> u8,
+    layout: TaskLayout,
+    site: u64,
+    unit: bool,
+) -> Spawn noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let fixed = 288 + layout.result.logical
+    let r = debit(cx.payer, n + fixed, fixed < 288 || n + fixed < fixed)
+    if r.ptr == 0 {
+        Spawn(task: 0, available: r.available, status: 0u8)
+    } else {
+        let plain = !unit && test_sim(ctx) == 0
+        let t = block(ctx, r.ptr, bytes[DirectTask], 8, fixed)
+        let root = cx.root
+        let child = slab_block(ctx, rt.offset_of(DirectContext, binding_head))
+        init_context(child, ctx, root, n)
+        observe_spawn(ctx, child, n)
+        inherit_steps(ctx, child, unit)
+        let ch = rt.borrow_mut(DirectContext, child)
+        rt.store64(ch.payer + 56, r.ptr)
+        ch.stack_reserve = cx.stack_reserve
+        ch.test_run = cx.test_run
+        if !unit {
+            ch.sweep.owner = cx.sweep.owner
+        }
+        rt.copy(
+            child + rt.offset_of(DirectContext, entropy),
+            ctx + rt.offset_of(DirectContext, entropy),
+            16,
+        )
+        rt.copy(
+            child + rt.offset_of(DirectContext, map_hash_key),
+            ctx + rt.offset_of(DirectContext, map_hash_key),
+            64,
+        )
+        ch.config = cx.config
+        ch.task = t
+        if !unit {
+            ch.unit_root = cx.unit_root
+        }
+        ch.pool = cx.pool
+        ch.worker_index = cx.worker_index
+        let q = if unit && cx.test_run == 0 {
+            t + rt.offset_of(DirectTask, unit_queue)
+        } else {
+            queue(ctx)
+        }
+        test_spawn(ctx, t, unit)
+        ch.queue = q
+        let tv = rt.borrow_mut(DirectTask, t)
+        let mut f = rt.borrow_mut(Body, t + rt.offset_of(DirectTask, body))
+        f.run = body
+        tv.child = child
+        let mut spare = if plain {
+            t + bytes[Task] + rt.offset_of(PlainInlineTail, storage)
+        } else {
+            t + bytes[Task] + bytes[PlainInlineTail]
+        }
+        let result = task_value(ctx, t, spare, layout.result)
+        if result == spare {
+            spare = spare + ((layout.result.size + 7) & 0xfffffffffffffff8)
+        }
+        tv.result = result
+        let arg = task_value(ctx, t, spare, layout.input)
+        rt.copy(arg, input, layout.input.size)
+        tv.arg = arg
+        tv.result_size = layout.result.size
+        tv.result_clean = layout.result.clean
+        tv.clean_fn = layout.input.clean
+        // Bit 1 sends every poll of a taped task to the tape, which numbers them.
+        // First local sibling transitions this unit to indexed mode while the
+        // sole task is running (`q` empty, `return_sp == 0`, `clocks == 0`).
+        // Acquiring/releasing `foreign_pool` synchronizes with concurrent
+        // `cancel_task(ctx)` so a cancel either happens-before any future
+        // `park_child` or observes `unit_indexed == 1` in `post_child`.
+        if !unit && cx.test_run == 0 && rt.load64(unit_indexed(ctx)) == 0 {
+            rt.atomic_store64(unit_indexed(ctx), 1, SeqCst)
+            let fp = foreign_pool(ctx)
+            lock(fp)
+            unlock(fp)
+        }
+        register_task(ctx, child)
+        let obs = cx.block_observer
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, task_spawns), 1)
+        }
+        progress(ctx)
+        enqueue(q, t)
+        Spawn(task: t, available: 0, status: 0u8)
+    }
+}
+
+// Only `install_threads` names the thread library. A program whose run entry cannot reach it
+// links without libpthread, so every other caller goes through this table.
+type Threads {
+    start: fn(u64, u64, fn(u64) -> u64, u64) -> u64,
+    join: fn(u64),
+    detach: fn(u64),
+    report: fn() -> u64
+}
+
+@private_kernel
+fn install_threads() noalloc {
+    let mut t = rt.borrow_mut(Threads, thread_table())
+    t.join = join_native
+    t.detach = detach_native
+    t.report = thread_report
+    t.start = start_native
+}

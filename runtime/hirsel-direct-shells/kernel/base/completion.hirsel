@@ -86,58 +86,6 @@ fn take_completions(p: u64) noalloc {
 }
 
 @private_kernel
-fn add_completion(ctx: u64, p: u64, t: u64) -> u64 noalloc {
-    let set = rt.borrow_mut(CompletionSet, p)
-    let mut id = 0
-    if set.count < set.capacity {
-        if set.ordinal == 0xffffffffffffffff {
-            stop(102)
-        }
-        id = set.ordinal
-        set.ordinal = id + 1
-        let slot = if set.free == 0 {
-            p + bytes[CompletionSet] + set.count * bytes[CompletionSlot]
-        } else {
-            let at = set.free
-            set.free = rt.load64(at)
-            at
-        }
-        let member = rt.borrow_mut(CompletionSlot, slot)
-        member.task = t
-        member.id = id
-        member.previous = set.tail
-        member.next = 0
-        let pending = rt.borrow_mut(PendingCompletion, slot + rt.offset_of(CompletionSlot, links))
-        pending.owner = p
-        if set.tail == 0 {
-            set.head = slot
-        } else {
-            rt.store64(set.tail + rt.offset_of(CompletionSlot, next), slot)
-        }
-        set.tail = slot
-        set.count = set.count + 1
-        let cx = rt.borrow(DirectContext, ctx)
-        let mutex = task_lock(cx.root)
-        // @record if replaying(cx.config) { take_units(ctx) }
-        let shard = member_shard(rt.borrow(DirectTask, t).child)
-        lock(shard)
-        lock(mutex)
-        // @record if !replaying(cx.config) { capture_pending(ctx) }
-        if rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 1 {
-            let owed = post_completion(slot)
-        } else {
-            rt.atomic_store64(t + rt.offset_of(DirectTask, completion_slot), slot, Release)
-        }
-        take_completions(p)
-        unlock(mutex)
-        unlock(shard)
-    } else {
-        id = 0xffffffffffffffff
-    }
-    id
-}
-
-@private_kernel
 fn detach_completion(p: u64, slot: u64) -> u64 noalloc {
     let set = rt.borrow_mut(CompletionSet, p)
     let member = rt.borrow(CompletionSlot, slot)
@@ -175,46 +123,6 @@ fn detach_completion(p: u64, slot: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn remove_completion(ctx: u64, p: u64, id: u64) -> u64 noalloc {
-    let mut slot = rt.borrow(CompletionSet, p).head
-    while slot != 0 && rt.borrow(CompletionSlot, slot).id != id {
-        slot = rt.borrow(CompletionSlot, slot).next
-    }
-    let mut t = 0
-    if slot != 0 {
-        let cx = rt.borrow(DirectContext, ctx)
-        let mutex = task_lock(cx.root)
-        // @record if replaying(cx.config) { take_units(ctx) }
-        let target = rt.borrow(CompletionSlot, slot).task
-        let shard = member_shard(rt.borrow(DirectTask, target).child)
-        lock(shard)
-        lock(mutex)
-        // @record if !replaying(cx.config) { capture_pending(ctx) }
-        take_completions(p)
-        t = detach_completion(p, slot)
-        unlock(mutex)
-        unlock(shard)
-    }
-    t
-}
-
-@private_kernel
-fn cancel_completions(ctx: u64, p: u64) noalloc {
-    let mut slot = rt.borrow(CompletionSet, p).head
-    while slot != 0 {
-        let member = rt.borrow(CompletionSlot, slot)
-        // @record if set_waiting(ctx, member.task) {
-        // @live-begin
-        if rt.atomic_load64(member.task + rt.offset_of(DirectTask, completion_state), Acquire)
-            == 0 {
-            // @live-end
-            hirsel_core_cancel(ctx, member.task)
-        }
-        slot = member.next
-    }
-}
-
-@private_kernel
 fn task_set_drop(ctx: u64, p: u64) -> u8 noalloc {
     cancel_completions(ctx, p)
     let mut status = 0u8
@@ -230,76 +138,6 @@ fn task_set_drop(ctx: u64, p: u64) -> u8 noalloc {
     }
     hirsel_core_free(p, rt.load64(p - 16))
     status
-}
-
-@private_kernel
-fn next_completion(ctx: u64, p: u64, args: u64, site: u64, wait: bool) -> Join noalloc {
-    let word = rt.stack_alloc(32, 8)
-    rt.store64(word + 24, ctx)
-    let ticket = rt.stack_alloc(24, 8)
-    let timed = wait && rt.load64(args + 16) != 0
-    let clock = if timed {
-        rt.load64(args + 24)
-    } else {
-        0
-    }
-    let deadline = if timed {
-        rt.load64(args + 32)
-    } else {
-        0xffffffffffffffff
-    }
-    let virtual = pin_timer(ctx, clock)
-    if virtual != 0 {
-        arm(virtual, ticket, deadline, 0)
-    }
-    let cx = rt.borrow(DirectContext, ctx)
-    let mutex = task_lock(cx.root)
-    let mut result = Join(kind: 3u8, causes: 0, status: 0u8)
-    let mut waiting = true
-    let mut t = 0
-    while waiting {
-        let expired = timed && timer_read(ctx, virtual, clock, 11u8) >= deadline
-        // @record if replaying(cx.config) { take_units(ctx) }
-        lock(mutex)
-        // @record if !replaying(cx.config) { capture_pending(ctx) }
-        let set = rt.borrow_mut(CompletionSet, p)
-        set.waiter = 0
-        take_completions(p)
-        waiting = false
-        if wait && hirsel_core_cancel_visible(ctx) != 0u8 {
-            result.status = 1u8
-        } else if set.ready != 0 {
-            let slot = set.ready
-            rt.store64(args, rt.borrow(CompletionSlot, slot).id)
-            t = detach_completion(p, slot)
-        } else if set.count == 0 {
-            result.kind = 4u8
-        } else if virtual != 0 && clock_withdrawn(virtual) {
-            result.status = 2u8
-        } else if expired {
-            result.kind = 5u8
-        } else if wait {
-            rt.atomic_store64(word, 0, Release)
-            set.waiter = word
-            waiting = true
-        }
-        unlock(mutex)
-        if waiting {
-            park_predicate(ctx, word, virtual, deadline)
-        }
-    }
-    if virtual != 0 {
-        retire(virtual, ticket)
-        hirsel_core_provider_unpin(virtual)
-    }
-    if t != 0 {
-        result = consume(ctx, t, rt.load64(args + 40), false)
-    } else if result.status == 1u8 {
-        result.status = hirsel_core_poll_cancel(ctx, site)
-    } else if result.status == 2u8 {
-        result.status = bounds(ctx, site)
-    }
-    result
 }
 
 @private_kernel

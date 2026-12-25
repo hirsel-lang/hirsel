@@ -1,0 +1,267 @@
+@private_kernel
+fn notify_dispatchers(ctx: u64) noalloc {
+    let root = rt.borrow(DirectContext, ctx).root
+    let pool = rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire)
+    if pool == 0 || rt.borrow(DirectContext, root).task == 0 {
+        notify_root(root)
+    }
+    if pool != 0 {
+        lock(pool + rt.offset_of(Pool, clocks))
+        let mut t = rt.load64(pool + rt.offset_of(Pool, virtual_head))
+        while t != 0 {
+            let tv = rt.borrow(DirectTask, t)
+            notify_unit(tv.child)
+            t = tv.virtual_next
+        }
+        unlock(pool + rt.offset_of(Pool, clocks))
+    }
+}
+
+// Zero means runnable. `wait_deadline` holds a real timer or the infinite
+// deadline of a join, `wait_target` the joined task, valid until consumption.
+@private_kernel
+fn idle_deadline(q: u64, limit: u64) -> u64 noalloc {
+    let head = rt.borrow(TaskQueue, q).head
+    scanned_deadline(head, limit)
+}
+
+@private_kernel
+fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
+    let blocked = trace_stop(
+        ctx,
+        2,
+        if target == 0 {
+            4
+        } else {
+            3
+        },
+    )
+    if target != 0 {
+        wait_for(ctx, target + rt.offset_of(DirectTask, completion_state), 0, 0)
+    }
+    let cx = rt.borrow(DirectContext, ctx)
+    let t = cx.task
+    let remote = target != 0
+        && queue(rt.borrow(DirectTask, target).child)
+            == target + rt.offset_of(DirectTask, unit_queue)
+    let join_slot = target + bytes[Task] + rt.offset_of(PooledUnitTail, join_waiter)
+    let registered = remote && rt.atomic_cas64(join_slot, 0, ctx, AcqRel) == 0
+    if remote && !registered {
+        // The child has already claimed completion.
+        while rt.atomic_load64(target + rt.offset_of(DirectTask, completion_state), Acquire) == 0 {
+            yield_worker()
+        }
+    } else if t != 0 {
+        let tv = rt.borrow_mut(DirectTask, t)
+        tv.wait_deadline = at
+        tv.wait_target = target
+        if test_sim(ctx) != 0 && at == 0xffffffffffffffff {
+            check_deadlock(ctx)
+        }
+        turn(ctx)
+        tv.wait_target = 0
+        tv.wait_deadline = 0
+    } else {
+        // Read the ticket before checking readiness to avoid a lost wake.
+        check_shared(ctx)
+        let signal = wait_signal(ctx)
+        let ticket = rt.atomic_load32(signal, Acquire)
+        let deadline = idle_deadline(queue(ctx), at)
+        if deadline == 0
+            || shared_pending(ctx)
+            || hirsel_core_cancel_visible(ctx) != 0u8
+            || (
+                target != 0
+                    && rt.atomic_load64(
+                        target + rt.offset_of(DirectTask, completion_state),
+                        Acquire,
+                    )
+                        != 0
+            ) {
+            turn(ctx)
+        } else {
+            if deadline == 0xffffffffffffffff {
+                check_deadlock(ctx)
+            }
+            if !replaying(cx.config) {
+                park_root(ctx, signal, ticket, deadline)
+            }
+            if rt.load64(queue(ctx)) != 0 {
+                turn(ctx)
+            }
+        }
+    }
+    if registered && rt.atomic_cas64(join_slot, ctx, 0, AcqRel) != ctx {
+        while rt.atomic_load64(join_slot, Acquire) != 2 {
+            yield_worker()
+        }
+    }
+    if blocked {
+        trace_due(ctx, at)
+    }
+    if target != 0 {
+        end_wait(ctx)
+    }
+}
+
+// Publishes a wake and returns the pool still owed a worker, or zero.
+// The kernel call can outlast a whole turn of the woken unit, so callers
+// holding a lock that unit needs release it before notify_pool.
+@private_kernel
+fn notify_ready(ctx: u64, returning: u64) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let unit = cx.unit_root
+    let task = rt.borrow(DirectContext, unit).task
+    let pool = rt.atomic_load64(cx.root + rt.offset_of(DirectContext, pool), Acquire)
+    if pool == 0 || task == 0 {
+        notify_root(ctx)
+        0
+    } else if rt.borrow(DirectTask, task).cores != 0 {
+        notify_parked(task + bytes[Task] + rt.offset_of(DedicatedUnitTail, ticket))
+        0
+    } else {
+        notify_claim(pool, task, returning)
+    }
+}
+
+// Recheck after linking, because an advance before the link woke no one.
+@private_kernel
+fn link_virtual(pool: u64, t: u64, at: u64) -> u64 noalloc {
+    let mut deadline = at
+    if deadline != 0 {
+        let virtual = has_virtual(t)
+        if virtual {
+            lock(pool + rt.offset_of(Pool, clocks))
+            let next = rt.load64(pool + rt.offset_of(Pool, virtual_head))
+            rt.atomic_store64(virtual_link(t), pool + rt.offset_of(Pool, virtual_head), Release)
+            let tv = rt.borrow_mut(DirectTask, t)
+            tv.virtual_next = next
+            if next != 0 {
+                rt.atomic_store64(
+                    virtual_link(next),
+                    t + rt.offset_of(DirectTask, virtual_next),
+                    Release,
+                )
+            }
+            rt.store64(pool + rt.offset_of(Pool, virtual_head), t)
+            deadline = idle_deadline(t + rt.offset_of(DirectTask, unit_queue), deadline)
+            unlock(pool + rt.offset_of(Pool, clocks))
+        }
+    }
+    deadline
+}
+
+@private_kernel
+fn spawn_unit(
+    ctx: u64,
+    cores: u64,
+    n: u64,
+    input: u64,
+    entry: u64,
+    site: u64,
+) -> SpawnUnit noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let e = rt.borrow(UnitEntry, entry)
+    let cost = e.layout.result.logical + 288
+    let total = n + cost
+    let mut result = SpawnUnit(task: 0, requested: total, available: 0, status: 0u8)
+    if cost < 288 || total < n {
+        result.requested = 0xffffffffffffffff
+    } else if total > rt.load64(cx.payer) {
+        result.available = rt.load64(cx.payer)
+    } else {
+        let x = entry + 88
+        let charge = content_charge(ctx, x, input)
+        if charge > n {
+            result.requested = charge
+            result.available = n
+        } else {
+            let r = spawn(ctx, n, input, e.bridge, e.layout, site, true)
+            result.available = r.available
+            result.status = r.status
+            if r.task != 0 {
+                let tv = rt.borrow_mut(DirectTask, r.task)
+                let child = tv.child
+                let ch = rt.borrow_mut(DirectContext, child)
+                let payer = ch.payer
+                let arg = tv.arg
+                rt.store64(payer, n - charge)
+                rt.store64(payer + 8, charge)
+                pack_item(1, ctx, x, input, arg, e.layout.input.size)
+                move_owners(ctx, x, arg, payer, false)
+                tv.rows = retain_rows(ctx, entry + 120)
+                record_unit(ctx, r.task, entry)
+                let cooperative = cx.test_run != 0 || replaying(cx.config)
+                let pool = if cooperative {
+                    0
+                } else {
+                    pool_for(ctx)
+                }
+                ch.pool = pool
+                if cores == 0 && !cooperative {
+                    let count = rt.load64(pool + rt.offset_of(Pool, count))
+                    let target = if count <= 1 {
+                        0
+                    } else {
+                        let unit_root = cx.unit_root
+                        let own_task = rt.borrow(DirectContext, unit_root).task
+                        let home_idx = rt.borrow(DirectContext, unit_root).worker_index
+                        let home_w = worker_at(pool, home_idx)
+                        let home_running = rt.atomic_load64(
+                            home_w + rt.offset_of(Worker, running),
+                            Acquire,
+                        )
+                        // Keep serial spawn-and-wait chains on the caller's own
+                        // worker so idle cores stay asleep; fan out across the
+                        // pool as soon as the home worker is busy or has backlog.
+                        if rt.atomic_load64(home_w + rt.offset_of(Worker, queued), Acquire) == 0
+                            && (home_running == 0 || home_running == own_task) {
+                            home_idx
+                        } else if own_task != 0
+                            && rt.borrow(DirectTask, own_task).cores == 0
+                            && home_running == own_task {
+                            let own_wv = rt.borrow_mut(Worker, home_w)
+                            let cur = own_wv.spawn_cursor
+                            let next = cur + 1
+                            own_wv.spawn_cursor = if next >= count {
+                                0
+                            } else {
+                                next
+                            }
+                            if cur >= count {
+                                0
+                            } else {
+                                cur
+                            }
+                        } else {
+                            next_pool_spawn(pool, count)
+                        }
+                    }
+                    publish_unit(pool, target, r.task)
+                } else if cores != 0 {
+                    // Commit the loan before the private dispatcher can see the unit.
+                    rt.store64(cores + 8, rt.load64(cores + 8) - 1)
+                    hirsel_core_share(cores, true)
+                    tv.cores = cores
+                    if !cooperative {
+                        let rc = hirsel_core_thread_start(
+                            r.task + bytes[Task] + rt.offset_of(DedicatedUnitTail, thread),
+                            0,
+                            dedicated_main,
+                            r.task,
+                        )
+                        if rc != 0 {
+                            stop_unstarted(rt.borrow(DirectContext, cx.root).config, 1, rc)
+                        }
+                    }
+                }
+                result.task = r.task
+                result.requested = 0
+            }
+        }
+    }
+    if result.task == 0 {
+        trace_refused(1)
+    }
+    result
+}

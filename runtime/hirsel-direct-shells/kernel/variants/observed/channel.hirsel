@@ -1,0 +1,316 @@
+// The caller holds the ring lock and passes the result to unlock_ring. `unit` is
+// the unit whose running task makes this call, or zero. Its dispatcher looks at
+// every task again after that task's turn, so its own waiters need no notice.
+@private_kernel
+fn channel_wake(p: u64, send: bool, all: bool, unit: u64) -> u64 noalloc {
+    let mut owed = 0
+    let mut at = rt.load64(
+        if send {
+            p + rt.offset_of(PlainChannel, senders)
+        } else {
+            p + rt.offset_of(ChannelHeader, receivers)
+        },
+    )
+    while at != 0 {
+        let next = rt.borrow(RingTicket, at).next
+        if rt.atomic_load64(at + rt.offset_of(RingTicket, word), Acquire) == 0 {
+            let ctx = rt.borrow(RingTicket, at).ctx
+            trace_wake(ctx, rt.tls_get(), 1)
+            rt.atomic_store64(at + rt.offset_of(RingTicket, word), 1, Release)
+            let target = rt.borrow(DirectContext, ctx).unit_root
+            if target != unit {
+                let ttask = rt.borrow(DirectContext, target).task
+                let returning = if !all
+                    && unit != 0
+                    && ttask != 0
+                    && rt.borrow(DirectTask, ttask).cores == 0
+                    && (
+                        rt.atomic_load64(
+                            ttask + bytes[Task] + rt.offset_of(PooledUnitTail, claim),
+                            Relaxed,
+                        )
+                            & (1 << 19)
+                    )
+                        != 0 {
+                    returning_worker(unit)
+                } else {
+                    0
+                }
+                owed = owed | notify_ready(ctx, returning)
+            }
+            // Only a sibling can be moved to the front of this unit.
+            // Calls without a current unit leave the TLS check to promote_task.
+            if target == unit || unit == 0 {
+                promote_task(ctx)
+            }
+            at = if all {
+                next
+            } else {
+                0
+            }
+        } else if all {
+            at = next
+        } else {
+            at = 0
+        }
+    }
+    owed
+}
+
+// The ring lock protects each stack ticket from registration to unlink.
+// A wake grants permission to recheck, never ownership of the item.
+@private_kernel
+fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool noalloc {
+    let ticket = rt.stack_alloc(bytes[RingTicket], 8)
+    rt.zero(ticket, bytes[RingTicket])
+    rt.store64(ticket + rt.offset_of(RingTicket, ctx), ctx)
+    let head = if send {
+        p + rt.offset_of(PlainChannel, senders)
+    } else {
+        p + rt.offset_of(ChannelHeader, receivers)
+    }
+    dlist_push(head, ticket, rt.offset_of(RingTicket, prev))
+    let stopped = trace_stop(
+        ctx,
+        2,
+        if send {
+            2
+        } else {
+            1
+        },
+    )
+    spin_unlock(p + rt.offset_of(ChannelHeader, lock))
+    let connection = rt.borrow(ChannelHeader, p).rows != 0
+    if connection {
+        unlock(p + rt.offset_of(ConnChannel, transfer_lock))
+    }
+    let mut again = true
+    while again {
+        if clock == 0 && deadline != 0xffffffffffffffff {
+            // Host time can still end this wait, so the run is not quiet.
+            park_word(ctx, ticket + rt.offset_of(RingTicket, word), deadline)
+        } else if connection {
+            park_conn(ctx, ticket + rt.offset_of(RingTicket, word), clock, deadline)
+        } else {
+            park_predicate(ctx, ticket + rt.offset_of(RingTicket, word), clock, deadline)
+        }
+        again = !predicate_ready(ticket + rt.offset_of(RingTicket, word))
+            && hirsel_core_cancel_visible(ctx) == 0u8
+            && test_sim(ctx) == 0
+            && (deadline == 0xffffffffffffffff || clock != 0 || now() < deadline)
+    }
+    if connection {
+        lock(p + rt.offset_of(ConnChannel, transfer_lock))
+    }
+    spin_lock(p + rt.offset_of(ChannelHeader, lock))
+    trace_run(ctx)
+    dlist_unlink(head, ticket, rt.offset_of(RingTicket, prev))
+    rt.atomic_load64(ticket + rt.offset_of(RingTicket, word), Acquire) != 0
+}
+
+@private_kernel
+pub fn hirsel_core_conn_send(
+    ctx: u64,
+    p: u64,
+    data: u64,
+    site: u64,
+    wait: bool,
+) -> SendOutcome noalloc {
+    let rows = rt.borrow(ChannelHeader, p).rows
+    let cost = content_charge(ctx, rows, data)
+    let ticket = rt.stack_alloc(bytes[StackRoomTicket], 8)
+    rt.zero(ticket, bytes[StackRoomTicket])
+    let stack = rt.borrow_mut(StackRoomTicket, ticket)
+    stack.ctx = ctx
+    stack.node.kind = stack_room_kind()
+    stack.node.room = cost
+    let word = ticket + rt.offset_of(StackRoomTicket, word)
+    let mut status = 0u8
+    let mut kind = 2u8
+    let mut waiting = true
+    while waiting {
+        if wait {
+            status = hirsel_core_poll_cancel(ctx, site)
+        }
+        if status == 0u8 {
+            lock_connection(ctx, p)
+            let mut owed = 0
+            let n = hirsel_core_channel_depth(p)
+            if rt.borrow(ChannelHeader, p).open == 0 {
+                kind = 1u8
+            } else if cost > rt.borrow(ConnChannel, p).limit {
+                status = 1u8
+            } else if n < rt.borrow(ChannelHeader, p).capacity
+                && cost <= rt.borrow(ConnChannel, p).room
+                && send_order(ctx, p, ticket, cost) {
+                let item = connection_slot(p, n)
+                // Reserve the slot and room against shared waiters until publication.
+                let conn = rt.borrow_mut(ConnChannel, p)
+                let cap = conn.header.capacity
+                conn.header.capacity = cap - 1
+                conn.room = conn.room - cost
+                spin_unlock(p + rt.offset_of(ChannelHeader, lock))
+                rt.store64(item, cost)
+                pack_item(0, ctx, rows, data, item + 8, rt.borrow(ChannelHeader, p).stride - 8)
+                spin_lock(p + rt.offset_of(ChannelHeader, lock))
+                if hirsel_core_channel_depth(p) != n || rt.borrow(ChannelHeader, p).open == 0 {
+                    stop(102)
+                }
+                conn.header.capacity = cap
+                rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n + 1, Release)
+                progress(ctx)
+                owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+                owed = owed | wake_room(p) | wake_watch(p)
+                kind = 0u8
+            } else if wait {
+                rt.atomic_store64(word, 0, Release)
+                if rt.borrow(RoomWaitNode, ticket).state == 0u8 {
+                    enqueue_room(p, ticket)
+                }
+            }
+            unlock_ring(p, owed)
+            unlock(p + rt.offset_of(ConnChannel, transfer_lock))
+            if status != 0u8 {
+                hirsel_core_raise_builtin(ctx, 1u8, site)
+            }
+        }
+        waiting = wait && kind == 2u8 && status == 0u8
+        if waiting {
+            let stopped = trace_stop(ctx, 2, 2)
+            park_conn(ctx, word, 0, 0xffffffffffffffff)
+            trace_run(ctx)
+        }
+    }
+    if rt.borrow(RoomWaitNode, ticket).state != 0u8 {
+        spin_lock(p + rt.offset_of(ChannelHeader, lock))
+        unlink_room(p, ticket)
+        let owed = wake_room(p)
+        unlock_ring(p, owed)
+    }
+    if kind != 0u8 || status != 0u8 {
+        trace_refused(0)
+    }
+    SendOutcome(
+        kind: if status == 0u8 {
+            kind
+        } else {
+            0u8
+        },
+        status: status,
+    )
+}
+
+@private_kernel
+fn receive_item(
+    ctx: u64,
+    p: u64,
+    data: u64,
+    site: u64,
+    wait: bool,
+    timed: bool,
+    clock: u64,
+    deadline: u64,
+) -> ReceiveOutcome noalloc {
+    let ticket = rt.stack_alloc(24, 8)
+    let virtual = if timed {
+        pin_timer(ctx, clock)
+    } else {
+        0
+    }
+    if virtual != 0 {
+        arm(virtual, ticket, deadline, 0)
+    }
+    let mut r = ReceiveOutcome(kind: 3, available: 0)
+    let mut waiting = true
+    while waiting {
+        waiting = false
+        if wait && hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            r.kind = 256
+        } else if virtual != 0 && clock_withdrawn(virtual) {
+            hirsel_core_raise_builtin(ctx, 1u8, site)
+            r.kind = 256
+        } else {
+            lock_connection(ctx, p)
+            let mut owed = 0
+            let n = hirsel_core_channel_depth(p)
+            if n != 0 {
+                let cost = rt
+                    .load64(ring_slot(p, rt.borrow(ChannelHeader, p).head, bytes[ConnChannel]))
+                let payer = rt.borrow(DirectContext, ctx).payer
+                spin_unlock(p + rt.offset_of(ChannelHeader, lock))
+                let admission = if cost == 0 {
+                    Allocation(ptr: payer, requested: 0, available: 0)
+                } else {
+                    debit(payer, cost, false)
+                }
+                if admission.ptr == 0 {
+                    spin_lock(p + rt.offset_of(ChannelHeader, lock))
+                    if rt.borrow(ChannelHeader, p).receivers != 0 {
+                        owed = channel_wake(
+                            p,
+                            false,
+                            false,
+                            rt.borrow(DirectContext, ctx).unit_root,
+                        )
+                    }
+                    r = ReceiveOutcome(kind: 2 | (cost << 16), available: admission.available)
+                } else {
+                    rt.copy(
+                        data,
+                        ring_step(p, p + rt.offset_of(ChannelHeader, head), bytes[ConnChannel]) + 8,
+                        rt.borrow(ChannelHeader, p).stride - 8,
+                    )
+                    move_owners(ctx, rt.borrow(ChannelHeader, p).rows, data, admission.ptr, false)
+                    spin_lock(p + rt.offset_of(ChannelHeader, lock))
+                    if hirsel_core_channel_depth(p) != n || rt.borrow(ChannelHeader, p).open == 0 {
+                        stop(102)
+                    }
+                    let conn = rt.borrow_mut(ConnChannel, p)
+                    conn.room = conn.room + cost
+                    rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n - 1, Release)
+                    progress(ctx)
+                    owed = wake_room(p)
+                    if n > 1 && rt.borrow(ChannelHeader, p).receivers != 0 {
+                        owed = owed
+                            | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+                    }
+                    r.kind = 0
+                }
+            } else if rt.atomic_load64(p + rt.offset_of(ChannelHeader, refs), Acquire) == 1 {
+                r.kind = 1
+            }
+            waiting = wait && r.kind == 3
+            if waiting && timed {
+                let time = if clock == 0 {
+                    now()
+                } else {
+                    timer_read(ctx, virtual, clock, 11u8)
+                }
+                waiting = time < deadline
+            }
+            if waiting {
+                let at = if timed {
+                    deadline
+                } else {
+                    0xffffffffffffffff
+                }
+                let signalled = park_channel(ctx, p, false, virtual, at)
+                if signalled
+                    && (
+                        hirsel_core_cancel_visible(ctx) != 0u8
+                            || (virtual != 0 && clock_withdrawn(virtual))
+                    ) {
+                    owed = owed
+                        | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+                }
+            }
+            unlock_ring(p, owed)
+            unlock(p + rt.offset_of(ConnChannel, transfer_lock))
+        }
+    }
+    if virtual != 0 {
+        retire(virtual, ticket)
+        hirsel_core_provider_unpin(virtual)
+    }
+    r
+}

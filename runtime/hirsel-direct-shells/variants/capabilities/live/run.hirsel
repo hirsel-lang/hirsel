@@ -1,0 +1,641 @@
+@private_kernel
+pub fn hirsel_core_os_run(input: u64, names: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
+    run_launch(input, names, entry, enter_threaded, true)
+}
+
+// The entry of a program whose grants and operations cannot need a second thread. It must not
+// reach the thread library, and it refuses a launch that would need one.
+@private_kernel
+pub fn hirsel_core_os_run_unthreaded(
+    input: u64,
+    names: u64,
+    entry: fn(u64, u64, u64) -> u8,
+) -> u8 noalloc {
+    run_launch(input, names, entry, enter_unthreaded, false)
+}
+
+@private_kernel
+fn enter_threaded(
+    cfg: u64,
+    start: fn(u64, u64, u64) -> u8,
+    input: u64,
+    foreign: bool,
+) -> u8 noalloc {
+    if (rt.load64(input + 40) >> 62) == 1 {
+        c.hirsel_core_run_counted(cfg, start, rt.load64(input + 312))
+    } else if foreign {
+        c.hirsel_core_run_with_foreign(cfg, start, true)
+    } else {
+        c.hirsel_core_run(cfg, start)
+    }
+}
+
+@private_kernel
+fn enter_unthreaded(
+    cfg: u64,
+    start: fn(u64, u64, u64) -> u8,
+    input: u64,
+    foreign: bool,
+) -> u8 noalloc {
+    c.hirsel_core_run_unthreaded(cfg, start)
+}
+
+// Net, Tasks, Secret, Foreign, Cred, Compiler, Places, Seed, Telemetry, PlaceRef and Cores.
+@private_kernel
+fn thread_grants() -> u64 noalloc {
+    0xaeda02
+}
+
+@private_kernel
+fn run_launch(
+    input: u64,
+    names: u64,
+    entry: fn(u64, u64, u64) -> u8,
+    enter: fn(u64, fn(u64, u64, u64) -> u8, u64, bool) -> u8,
+    threads: bool,
+) -> u8 noalloc {
+    // Archive callers do not come through the shell's ELF constructor.
+    if rt.linux_arm64() == 1 {
+        c_void.hirsel_core_init_isa()
+    }
+    if exec_admit(input) {
+        admitted_run(input, names, entry, enter, threads)
+    } else {
+        103u8
+    }
+}
+
+// The private fault shells also start from this configuration.
+@private_kernel
+fn config_init(cfg: u64, input: u64, launch: u64, sockets: u64, grants: u64) noalloc {
+    rt.zero(cfg, bytes[LiveConfig])
+    rt.zero(launch, bytes[Launch])
+    rt.zero(sockets, bytes[SocketTable])
+    let live = rt.borrow_mut(LiveConfig, cfg)
+    live.base.root_limit = rt.load64(input)
+    live.base.grants = grants
+    live.base.grants_len = rt.load64(input + 64)
+    // Identify the extended handle list to the test kernel. Base shells have only Config.
+    live.base.provider = cfg + rt.offset_of(LiveConfig, handles)
+    live.base.input = input
+    live.base.settings = launch + rt.offset_of(Launch, settings)
+    // The first record is 32, past the fixed grant handles through ControllingTerminal (29).
+    live.next_handle = 28
+    live.launch = launch
+    live.sockets = sockets
+}
+
+@private_kernel
+fn admitted_run(
+    input: u64,
+    names: u64,
+    entry: fn(u64, u64, u64) -> u8,
+    enter: fn(u64, fn(u64, u64, u64) -> u8, u64, bool) -> u8,
+    threads: bool,
+) -> u8 noalloc {
+    c_void.hirsel_core_host_nofile_raise()
+    // NetDenials occupies 256..328, the TLS ticket cache 400, the entry wrapper's roots 408 and the
+    // compiler stream 416, a serving start 424, a host-command binding 432, the SocketTable 440, a spent stdout delivery 448
+    // and the grants' names 456.
+    // Launcher custody lives until all tasks have joined.
+    let cfg = rt.stack_alloc(bytes[LiveConfig], 8)
+    let sockets = rt.stack_alloc(bytes[SocketTable], 8)
+    let command = rt.stack_alloc(bytes[HostBinding], 8)
+    rt.zero(command, bytes[HostBinding])
+    let commands = command_admit(input, command)
+    let launch = rt.stack_alloc(bytes[Launch], 8)
+    let rights = rt.stack_alloc(bytes[LauncherRights], 8)
+    rt.zero(rights, bytes[LauncherRights])
+    let count = rt.load64(input + 64)
+    let params = rt.load64(input + 56)
+    let mask = rt.load64(input + 40)
+    // Store files hold private state, so this precedes every create.
+    if (mask & (1 << 60)) != 0 {
+        private_umask()
+    }
+    let grants = if (count != 0 && params == 0) || count > 0x0fffffffffffffff {
+        0
+    } else {
+        c.calloc(
+            if count == 0 {
+                1
+            } else {
+                count
+            },
+            8,
+        )
+    }
+    config_init(cfg, input, launch, sockets, grants)
+    let live = rt.borrow_mut(LiveConfig, cfg)
+    live.grant_names = names
+    live.live_launch = true
+    // Take inherited rights before any grant can open a file in a stale fd slot.
+    let listener = if (mask & 2) != 0 {
+        inherited_receive()
+    } else {
+        0
+    }
+    if listener != 0 - 1 {
+        rt.store64(sockets + rt.offset_of(SocketTable, inherited), listener)
+    }
+    let mut secrets = rt.load64(input + 128)
+    let secret_count = rt.load64(input + 136)
+    let custody = custody_size(secrets, secret_count)
+    let table = secret_table(secrets, secret_count, count)
+    let right = if table && grants != 0 {
+        launch_entries(cfg, input, grants, custody)
+    } else {
+        0xffffffffffffffff
+    }
+    let cred = if custody == 0 {
+        right
+    } else {
+        0
+    }
+    let places = places_stream(launch + rt.offset_of(Launch, namespace))
+    live.places_fd = places
+    live.entry.run = entry
+    let compiler = compiler_stream_take()
+    live.compiler_fd = compiler
+    let captured = launcher_capture(rights, places, compiler)
+    let held = rt.stack_alloc(bytes[ServingStart], 8)
+    rt.zero(held, bytes[ServingStart])
+    let hosted = serving_capture(held, rights, places, compiler)
+    let serving = hosted == 1
+    if serving {
+        live.serving_start = held
+    }
+    let mut ok = commands
+        && table
+        && disclosures_valid(input)
+        && captured
+        && hosted != 2
+        && grants != 0
+        && right != 0xffffffffffffffff
+        && places != 0xffffffffffffffff
+        && compiler != 0xffffffffffffffff
+        && (compiler == 0 || compiler != places)
+    let open = table && custody == 0 && secrets_open(secrets, secret_count)
+    if ok {
+        rt.store64(
+            launch + rt.offset_of(Launch, secrets),
+            rt.u64(custody == 0 && secret_count != 0),
+        )
+        ok = launch_args(cfg, input, launch) && (!serving || serving_launch(input, launch))
+    }
+    let given = open || rt.load64(launch + rt.offset_of(Launch, given)) != 0
+    if given {
+        secrets = if ok {
+            give_sources(input, launch)
+        } else {
+            0
+        }
+        ok = secrets != 0
+    }
+    if ok && secret_count != 0 {
+        ok = secret_bindings(params, count, names, secrets, secret_count, custody)
+        if ok && open {
+            mark_sources(secrets, rt.load64(input + 128), secret_count)
+        }
+        ok = ok && (custody != 0 || env_separate(params, count, secrets, secret_count))
+    }
+    // A Describe launch only prints the Place's contract. The grants its host would bind stay
+    // inert: no Places stream, no Secret, and an empty Seed (key, bytes and PlaceKey).
+    let describe = rt.load64(launch + rt.offset_of(Launch, describe)) != 0
+    if ok && secret_count == 0 && !describe {
+        ok = secrets_bound(params, count, names, serving || launch_hosted(launch))
+    }
+    let seed = rt.stack_alloc(48, 8)
+    rt.zero(seed, 48)
+    rt.store64(seed, seed + 24)
+    rt.store64(seed + 8, seed + 24)
+    rt.store64(seed + 16, seed + 24)
+    let mut i = 0
+    while ok && i < count {
+        if rt.load8(params + 16 * i) == 0 {
+            let dir = launch_directory(cfg, input, rt.load64(params + 16 * i + 8), false)
+            rt.store64(grants + 8 * i, dir)
+            ok = dir != 0
+        }
+        i = i + 1
+    }
+    // Neither a describe launch nor a Store operation creates a directory.
+    let creates = !describe
+        && rt.load64(launch + rt.offset_of(Launch, operation)) == 0
+        && rt.load64(launch + rt.offset_of(Launch, attempt)) == 0
+    if ok && creates && listener == 0 - 1 {
+        inherited_refuse()
+        ok = false
+    }
+    let mut lent = false
+    i = 0
+    while ok && i < count {
+        lent = lent || rt.load8(params + 16 * i) == 26
+        i = i + 1
+    }
+    if lent {
+        live.entry_roots = c.calloc(count, 8)
+        ok = hirsel_core_launch_roots(cfg) != 0
+    }
+    let sources = if ok && !describe && custody == 0 && names_file(secrets, secret_count) {
+        secret_count
+    } else {
+        0
+    }
+    let files = if ok && sources != 0 {
+        c.calloc(sources, 32)
+    } else {
+        0
+    }
+    if ok && sources != 0 {
+        ok = pin_roots(cfg, input, names, grants, secrets, sources, files, rt.ptr(entry), creates)
+    } else if ok {
+        ok = (!lent || wrapper_roots(cfg, params, count, names, rt.ptr(entry), false, false))
+            && env_roots(cfg, params, count, names, grants, secrets, secret_count)
+    }
+    // A start by the Place's host or for its Store never waits for a writer.
+    if ok && !describe && (serving || launch_hosted(launch) || !creates) {
+        i = 0
+        while ok && i < sources {
+            if held_pipe(files, sources, i) {
+                refuse_named(secrets + 48 * i)
+                ok = false
+            }
+            i = i + 1
+        }
+    }
+    let mut secret = 0
+    let mut seen = 0
+    let mut unserved = false
+    i = 0
+    while ok && i < count {
+        let kind = rt.load8(params + 16 * i)
+        let bit = if kind < 64 {
+            1 << kind
+        } else {
+            0
+        }
+        let mut handle = kind + 1
+        if kind == 0 {
+            handle = rt.load64(grants + 8 * i)
+        } else if kind == 7 && (mask & bit) != 0 {
+            ok = rt.load64(input + 152) != 0
+        } else if kind == 26 || (kind == 7 && custody == 0 && secret_count != 0) {
+            handle = 0xffffffffffffffff
+        } else if kind == 13 {
+            ok = (mask & bit) != 0 && exec_loader(input) != 0
+        } else if kind == 17 {
+            ok = (places != 0 && rt.load64(params + 16 * i + 8) >> 63 == 0) || describe
+        } else if kind == 15 {
+            ok = (mask & bit) != 0
+            unserved = compiler == 0 && !describe
+        } else if kind == 18 {
+            ok = describe
+            handle = seed
+        } else if kind == 11 && (secret_count == 0 || (describe && custody == 0)) {
+            // Only a Describe launch gets here, and it opens no source.
+            handle = 0
+        } else if kind == 21 {
+            ok = places != 0 && (mask & bit) != 0
+        } else if kind == 14 && cred != 0 && names != 0 {
+            handle = cred
+            ok = cred_binding(names + 16 * i, rt.load64(input + 200))
+        } else if kind == 11 && secret < secret_count {
+            handle = if custody != 0 {
+                right
+            } else if sealed_entry(secrets + 48 * secret) {
+                rt.load64(grants + 8 * i)
+            } else if held_pipe(files, sources, secret) {
+                0xffffffffffffffff
+            } else {
+                hirsel_core_launch_sources(cfg, files + 8 * secret, secrets + 48 * secret)
+            }
+            if files != 0 && !held_pipe(files, sources, secret) {
+                close_held(files + 8 * secret, 1)
+            }
+            secret = secret + 1
+            ok = handle != 0
+        } else {
+            ok = (
+                kind == 1
+                    || kind == 2
+                    || kind == 3
+                    || kind == 4
+                    || kind == 5
+                    || kind == 6
+                    || kind == 8
+                    || kind == 9
+                    || kind == 12
+                    || kind == 19
+                    || kind == 23
+                    || kind == 27
+                    || kind == 28
+            )
+                && (mask & bit) != 0
+            if kind == 1 && (rt.load64(input + 72) == 0 || rt.load64(input + 80) == 0) {
+                ok = false
+            }
+        }
+        if kind != 0
+            && kind != 7
+            && kind != 11
+            && kind != 17
+            && kind != 21
+            && kind != 26
+            && (seen & bit) != 0 {
+            ok = false
+        }
+        seen = seen | bit
+        rt.store64(grants + 8 * i, handle)
+        i = i + 1
+    }
+    let foreign = (seen & (1 << 12)) != 0
+    if foreign != ((mask & (1 << 12)) != 0) {
+        ok = false
+    }
+    if !threads && ((seen & thread_grants()) != 0 || (mask >> 62) == 1) {
+        ok = false
+    }
+    if bucket_right(cfg) != 0 && (seen & 2) == 0 {
+        ok = false
+    }
+    if cred != 0 && (seen & (1 << 14)) == 0 {
+        ok = false
+    }
+    // A serving start may hold the stream for accepted links alone.
+    if places != 0 && !serving && (seen & ((1 << 17) | (1 << 21))) == 0 {
+        ok = false
+    }
+    if places != 0 && (seen & (1 << 17)) != 0 {
+        rt.store64(held + rt.offset_of(ServingStart, has_places), 1)
+    }
+    if ok && compiler != 0 && (seen & (1 << 15)) == 0 {
+        refuse_compiler(rt.global(compiler_unused), 66)
+        ok = false
+    }
+    if ok
+        && rt.load64(rights + rt.offset_of(LauncherRights, session)) == 5
+        && (root_resolve(input, 0, 0) != 0 || cred_named(cfg)) {
+        // The ingress control session owns fd 4.
+        ok = false
+    }
+    if ok {
+        let placed = serving || rt.load64(rights + rt.offset_of(LauncherRights, session)) != 0
+        ok = launch_resolver(cfg, input, names, (seen & 2) != 0, unserved, placed)
+    }
+    let resolver = live.resolver_fd
+    if resolver != 0 && (places == resolver || compiler == resolver) {
+        ok = false
+    }
+    if resolver != 0 && serving {
+        // Fd 4 cannot be both the resolver and the lifecycle stream.
+        rt.store64(held + rt.offset_of(ServingStart, control), 0)
+        ok = false
+    }
+    if ok && (seen & 2) != 0 {
+        ok = launch_unix(cfg, input)
+    }
+    if ok {
+        ok = launcher_confirm(rights, (seen & 2) != 0)
+        if ok {
+            live.launcher_rights = rights
+        }
+    }
+    if ok && (seen & 2) != 0 {
+        ok = network_controls(launch + rt.offset_of(Launch, settings))
+    }
+    // Open report files only after all inherited fds are accounted for.
+    if !c.hirsel_core_memory_controls() {
+        ok = false
+    }
+    let report_dir = hirsel_core_reactor_controls()
+    if report_dir != 0 {
+        ok = ok
+            && threads
+            && report_dir != 0 - 1
+            && places == 0
+            && compiler == 0
+            && !foreign
+            && !serving
+    }
+    if ok {
+        let launched = right != 0
+            || places != 0
+            || compiler != 0
+            || serving
+            || describe
+            || report_dir != 0
+            || live.base.args_len + rt.load64(launch + rt.offset_of(Launch, given))
+                != rt.load64(input + 16)
+        ok = command_bind(cfg, command, seen, mask, launched)
+    }
+    // A refused launch creates no directory.
+    if ok && creates {
+        ok = create_roots(cfg, input, params, count, names, grants, rt.ptr(entry), sources != 0)
+            && env_roots(cfg, params, count, names, grants, secrets, secret_count)
+    }
+    let reload = ok && !describe && report_dir == 0 && reload_reserved(cfg, input, names, seen)
+    if reload {
+        ok = c.hirsel_core_reload_open()
+    }
+    let start = if report_dir != 0 {
+        reactor_test_entry
+    } else if serving {
+        serving_start
+    } else if places != 0 {
+        places_entry
+    } else {
+        entry
+    }
+    if ok && !describe && sources != 0 {
+        ok = load_pipes(cfg, params, count, grants, secrets, sources, files)
+    }
+    close_held(files, sources)
+    if ok && files != 0 {
+        live.secret_files = files + 8 * sources
+        live.secret_files_len = sources
+    }
+    if given {
+        c_void.free(secrets)
+    }
+    let status = if ok {
+        enter(cfg, start, input, foreign)
+    } else {
+        103u8
+    }
+    if reload {
+        c_void.hirsel_core_reload_close()
+    }
+    if live.resolver_fd == 4 {
+        let closed = c.hirsel_core_host_close(4)
+    }
+    if places != 0 && places != 0xffffffffffffffff && places != live.resolver_fd {
+        let closed = c.hirsel_core_host_close(places)
+    }
+    if compiler != 0
+        && compiler != 0xffffffffffffffff
+        && compiler != places
+        && compiler != resolver {
+        let closed = c.hirsel_core_host_close(compiler)
+    }
+    launcher_close(rights)
+    serving_drop(held)
+    close_held(hirsel_core_launch_roots(cfg), count)
+    c_void.free(hirsel_core_launch_roots(cfg))
+    close_unix_roots(cfg)
+    clear_run(cfg)
+    command_unbind(command)
+    c_void.free(live.base.args)
+    c_void.free(rt.load64(launch + rt.offset_of(Launch, bucket)))
+    c_void.free(rt.load64(launch + rt.offset_of(Launch, old)))
+    c_void.free(files)
+    c_void.free(grants)
+    if report_dir != 0 && report_dir != 0 - 1 {
+        let published = hirsel_core_reactor_publish(
+            report_dir,
+            cfg + rt.offset_of(LiveConfig, reactor_report),
+        )
+        ok = ok && published
+    }
+    if report_dir != 0 && !ok {
+        103u8
+    } else if ok && (mask >> 63) != 0 {
+        hirsel_core_finish_observation(input, status)
+    } else {
+        status
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_clock(
+    ctx: u64,
+    op: u8,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    if op == 13u8 && ctx != 0 && handle == 0 && mode == 0u8 {
+        let simulated = c.hirsel_core_test_clock(ctx, op, operand)
+        result(0, 0, 0)
+    } else if op == 12u8 && operand == 0 && mode == 0u8 {
+        // Epoch queries inspect the clock grant without reading time or waiting.
+        let live = ctx != 0
+            && handle == 3
+            && granted(ctx, handle)
+            && !c.hirsel_core_test_clock(ctx, op, 0)
+        result(
+            if live {
+                1
+            } else {
+                0
+            },
+            0,
+            0,
+        )
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if op != 10u8 && op != 11u8 && op != 184u8 {
+        denied()
+    } else if handle != 3 || !granted(ctx, handle) {
+        c.hirsel_core_virtual_clock(ctx, op, handle, operand, mode, site)
+    } else {
+        let value = rt.stack_alloc(8, 8)
+        if c.hirsel_core_test_clock(ctx, op, value) {
+            result(rt.load64(value), 0, 0)
+        } else {
+            live_clock(op)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_live_io(
+    ctx: u64,
+    op: u8,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    if op == 32u8 {
+        c.hirsel_core_kernel_io(ctx, op, handle, operand, mode, site)
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else if (op == 12u8 || op == 13u8) && (handle >> 63) != 0 {
+        hirsel_core_direct_io(ctx, op, handle, operand, site)
+    } else if op == 28u8 && handle == 9 && granted(ctx, handle) {
+        c.hirsel_core_kernel_io(ctx, op, handle, operand, mode, site)
+    } else if operand == 0 || !granted(ctx, handle) {
+        result(0, 2, 0)
+    } else if op == 18u8 && handle == 4 {
+        let n = rt.load64(operand + 16)
+        if draw(rt.load64(operand), n) {
+            rt.store64(operand + 8, n)
+            result(0, 0, n)
+        } else {
+            c_void.hirsel_core_raise_builtin(ctx, 1u8, site)
+            cancelled()
+        }
+    } else if (op == 12u8 && handle == 5) || (op == 13u8 && handle == 6) {
+        let fd = rt.load32(rt.borrow(LiveConfig, config_of(ctx)).base.input + 48 + (handle - 5) * 4)
+        let n = rt.load64(operand + 8)
+        let mut done = 0
+        let mut error = if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
+            0x500000005
+        } else {
+            0
+        }
+        while done < n && error == 0 {
+            let rc = c.hirsel_core_host_write(fd, rt.load64(operand) + done, n - done)
+            if rc > 0 && rc <= n - done {
+                done = done + rc
+            } else if rt.sys_errno(rc) != 4 {
+                error = (rt.sys_errno(rc) << 32) | 5
+            }
+        }
+        result(done, error, done)
+    } else {
+        result(0, 2, 0)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_terminal_query(
+    ctx: u64,
+    handle: u64,
+    operand: u64,
+    mode: u8,
+    site: u64,
+) -> Outcome noalloc {
+    if operand != 0 || (mode != 8u8 && mode != 9u8) {
+        denied()
+    } else if handle == 0 {
+        let index = rt.u64(mode) - 8
+        let fd = if ctx != 0 && granted(ctx, 5 + index) {
+            rt.load32(rt.borrow(LiveConfig, config_of(ctx)).base.input + 48 + index * 4)
+        } else {
+            1 + index
+        }
+        result(live_terminal(fd), 0, 0)
+    } else {
+        let mutex = lock_ports(ctx)
+        let p = c.hirsel_core_provider_locked(ctx, handle)
+        let named = p != 0
+            && rt.load64(p + 8) == 0x636f7265
+            && rt.load64(p + rt.offset_of(Cell, kind)) == rt.u64(mode)
+        let window = if named {
+            rt.load64(p + rt.offset_of(TerminalPort, window))
+        } else {
+            0
+        }
+        link_unlock(mutex)
+        if named {
+            result(window, 0, 0)
+        } else if p == 0 && numbered(handle) {
+            withdrawn(ctx, site)
+        } else {
+            denied()
+        }
+    }
+}

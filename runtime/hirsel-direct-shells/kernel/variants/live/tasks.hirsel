@@ -1,0 +1,1155 @@
+@private_kernel
+pub fn hirsel_core_raise_builtin(ctx: u64, kind: u8, site: u64) noalloc {
+    let prepend = (kind & 128u8) != 0u8
+    let base = rt.u64(kind & 127u8)
+    let p = record_cause_at(
+        ctx,
+        Cause(data: 0, length: 0, cap: cause_kind_start() + base, site: site),
+        0,
+        prepend,
+    )
+}
+
+@private_kernel
+fn add_completion(ctx: u64, p: u64, t: u64) -> u64 noalloc {
+    let set = rt.borrow_mut(CompletionSet, p)
+    let mut id = 0
+    if set.count < set.capacity {
+        if set.ordinal == 0xffffffffffffffff {
+            stop(102)
+        }
+        id = set.ordinal
+        set.ordinal = id + 1
+        let slot = if set.free == 0 {
+            p + bytes[CompletionSet] + set.count * bytes[CompletionSlot]
+        } else {
+            let at = set.free
+            set.free = rt.load64(at)
+            at
+        }
+        let member = rt.borrow_mut(CompletionSlot, slot)
+        member.task = t
+        member.id = id
+        member.previous = set.tail
+        member.next = 0
+        let pending = rt.borrow_mut(PendingCompletion, slot + rt.offset_of(CompletionSlot, links))
+        pending.owner = p
+        if set.tail == 0 {
+            set.head = slot
+        } else {
+            rt.store64(set.tail + rt.offset_of(CompletionSlot, next), slot)
+        }
+        set.tail = slot
+        set.count = set.count + 1
+        let cx = rt.borrow(DirectContext, ctx)
+        let mutex = task_lock(cx.root)
+        let shard = member_shard(rt.borrow(DirectTask, t).child)
+        lock(shard)
+        lock(mutex)
+        if rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 1 {
+            let owed = post_completion(slot)
+        } else {
+            rt.atomic_store64(t + rt.offset_of(DirectTask, completion_slot), slot, Release)
+        }
+        take_completions(p)
+        unlock(mutex)
+        unlock(shard)
+    } else {
+        id = 0xffffffffffffffff
+    }
+    id
+}
+
+@private_kernel
+fn remove_completion(ctx: u64, p: u64, id: u64) -> u64 noalloc {
+    let mut slot = rt.borrow(CompletionSet, p).head
+    while slot != 0 && rt.borrow(CompletionSlot, slot).id != id {
+        slot = rt.borrow(CompletionSlot, slot).next
+    }
+    let mut t = 0
+    if slot != 0 {
+        let cx = rt.borrow(DirectContext, ctx)
+        let mutex = task_lock(cx.root)
+        let target = rt.borrow(CompletionSlot, slot).task
+        let shard = member_shard(rt.borrow(DirectTask, target).child)
+        lock(shard)
+        lock(mutex)
+        take_completions(p)
+        t = detach_completion(p, slot)
+        unlock(mutex)
+        unlock(shard)
+    }
+    t
+}
+
+@private_kernel
+fn cancel_completions(ctx: u64, p: u64) noalloc {
+    let mut slot = rt.borrow(CompletionSet, p).head
+    while slot != 0 {
+        let member = rt.borrow(CompletionSlot, slot)
+        if rt.atomic_load64(member.task + rt.offset_of(DirectTask, completion_state), Acquire)
+            == 0 {
+            hirsel_core_cancel(ctx, member.task)
+        }
+        slot = member.next
+    }
+}
+
+@private_kernel
+fn next_completion(ctx: u64, p: u64, args: u64, site: u64, wait: bool) -> Join noalloc {
+    let word = rt.stack_alloc(32, 8)
+    rt.store64(word + 24, ctx)
+    let ticket = rt.stack_alloc(24, 8)
+    let timed = wait && rt.load64(args + 16) != 0
+    let clock = if timed {
+        rt.load64(args + 24)
+    } else {
+        0
+    }
+    let deadline = if timed {
+        rt.load64(args + 32)
+    } else {
+        0xffffffffffffffff
+    }
+    let virtual = pin_timer(ctx, clock)
+    if virtual != 0 {
+        arm(virtual, ticket, deadline, 0)
+    }
+    let cx = rt.borrow(DirectContext, ctx)
+    let mutex = task_lock(cx.root)
+    let mut result = Join(kind: 3u8, causes: 0, status: 0u8)
+    let mut waiting = true
+    let mut t = 0
+    while waiting {
+        let expired = timed && timer_read(ctx, virtual, clock, 11u8) >= deadline
+        lock(mutex)
+        let set = rt.borrow_mut(CompletionSet, p)
+        set.waiter = 0
+        take_completions(p)
+        waiting = false
+        if wait && hirsel_core_cancel_visible(ctx) != 0u8 {
+            result.status = 1u8
+        } else if set.ready != 0 {
+            let slot = set.ready
+            rt.store64(args, rt.borrow(CompletionSlot, slot).id)
+            t = detach_completion(p, slot)
+        } else if set.count == 0 {
+            result.kind = 4u8
+        } else if virtual != 0 && clock_withdrawn(virtual) {
+            result.status = 2u8
+        } else if expired {
+            result.kind = 5u8
+        } else if wait {
+            rt.atomic_store64(word, 0, Release)
+            set.waiter = word
+            waiting = true
+        }
+        unlock(mutex)
+        if waiting {
+            park_predicate(ctx, word, virtual, deadline)
+        }
+    }
+    if virtual != 0 {
+        retire(virtual, ticket)
+        hirsel_core_provider_unpin(virtual)
+    }
+    if t != 0 {
+        result = consume(ctx, t, rt.load64(args + 40), false)
+    } else if result.status == 1u8 {
+        result.status = hirsel_core_poll_cancel(ctx, site)
+    } else if result.status == 2u8 {
+        result.status = bounds(ctx, site)
+    }
+    result
+}
+
+@private_kernel
+fn clock_wait(
+    ctx: u64,
+    handle: u64,
+    at: u64,
+    site: u64,
+    wall: bool,
+    typed: bool,
+) -> Outcome noalloc {
+    let p = find_clock(ctx, handle)
+    if p == 0 && (handle != 3 || !granted(ctx, handle)) {
+        Outcome(value: 0, error: 1, written: 0, status: 0u8, kind: 0u8)
+    } else {
+        let ticket = rt.stack_alloc(24, 8)
+        let word = rt.stack_alloc(24, 8)
+        rt.zero(word, 24)
+        let op = if wall {
+            10u8
+        } else {
+            11u8
+        }
+        // Virtual time ends one short of the value that means no deadline.
+        let end = if wall {
+            18446744073709
+        } else {
+            0xfffffffffffffffe
+        }
+        let until = if p == 0 && at > end && test_sim(ctx) != 0 {
+            end
+        } else {
+            at
+        }
+        if p != 0 && !wall {
+            arm(p, ticket, at, 0)
+        } else if p != 0 {
+            watch_enter(rt.borrow(DirectContext, ctx).root)
+        }
+        let mut r = outcome(0, 0, 0u8)
+        let mut waiting = true
+        while waiting {
+            if hirsel_core_cancel_visible(ctx) != 0u8 {
+                if typed {
+                    r.error = 7
+                } else {
+                    r.status = hirsel_core_poll_cancel(ctx, site)
+                }
+                waiting = false
+            } else if p != 0 && clock_withdrawn(p) {
+                r.status = bounds(ctx, site)
+                waiting = false
+            } else {
+                let before = rt.atomic_load64(activity(ctx), Acquire)
+                let now = timer_read(ctx, p, handle, op)
+                if now >= until {
+                    waiting = false
+                } else if p != 0 && !wall {
+                    // Advancing or withdrawing the clock wakes its sleepers.
+                    park_predicate(ctx, word, p, at)
+                } else if p != 0 {
+                    // Only the supplied hand can advance this clock.
+                    internal_wait(ctx, before)
+                } else if test_sim(ctx) != 0 {
+                    park_word(
+                        ctx,
+                        word,
+                        if wall {
+                            until * 1000000
+                        } else {
+                            until
+                        },
+                    )
+                } else if wall {
+                    let mono = host_nanos(1)
+                    let limit = (0xffffffffffffffff - mono) / 1000000
+                    let deadline = if at - now > limit {
+                        0xffffffffffffffff
+                    } else {
+                        mono + (at - now) * 1000000
+                    }
+                    suspend_wait(ctx, deadline, 0)
+                } else {
+                    suspend_wait(ctx, at, 0)
+                }
+            }
+        }
+        if p != 0 && !wall {
+            retire(p, ticket)
+        } else if p != 0 {
+            watch_exit(rt.borrow(DirectContext, ctx).root)
+        }
+        hirsel_core_provider_unpin(p)
+        r
+    }
+}
+
+@private_kernel
+fn step_checkpoint(ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    cx.step_tail = 65536
+    if cx.task == 0 && rt.load64(queue(ctx)) == 0 {
+        // No turn follows that would look for a waiter.
+        poll_turn(cx.root, 65536)
+    }
+    if cx.task != 0 || rt.load64(queue(ctx)) != 0 {
+        // A preempted task is still running, so the round is not quiescent.
+        progress(ctx)
+        turn(ctx)
+        flush_steps(ctx)
+    }
+}
+
+// Per-unit monotonic flag: 0 while the unit has never spawned a local sibling,
+// 1 once it becomes multi-task. Stored in unused DirectContext.reserved_528 on
+// the unit root (zero-initialized on allocation, never cleared).
+@private_kernel
+fn unit_indexed(ctx: u64) -> u64 noalloc {
+    rt.borrow(DirectContext, ctx).unit_root + rt.offset_of(DirectContext, reserved_528)
+}
+
+// Cooperative test units share a queue. Recorded turns retain their rotation.
+// Single-task live units stay unindexed until their first local spawn, skipping
+// child-notice locks and park/unpark index maintenance on every park/wake.
+@private_kernel
+fn indexed_queue(ctx: u64) -> bool noalloc {
+    rt.borrow(DirectContext, ctx).test_run == 0 && rt.atomic_load64(unit_indexed(ctx), Acquire) != 0
+}
+
+@private_kernel
+fn enqueue(q: u64, t: u64) noalloc {
+    let ctx = rt.borrow(DirectTask, t).child
+    if indexed_queue(ctx) {
+        let state = rt.borrow(IdleTask, idle_task(rt.borrow(DirectContext, ctx).unit_root))
+        insert_before(q, t, state.blocked)
+    } else {
+        append_child(q, t)
+    }
+}
+
+// The dispatcher alone edits the queue. Tasks that may run precede host
+// deadlines, indefinite waits and finally supplied clocks. The earliest host
+// deadline comes first and the others follow in any order. A suspended task
+// starts among the first and moves only if it still waits when its turn comes,
+// so a wake from a sibling before then takes no lock. The three unused root
+// queue words of a child hold its notice links and a nonzero wait generation.
+@private_kernel
+fn child_notices(unit: u64) -> u64 noalloc {
+    idle_task(unit) + rt.offset_of(IdleTask, notices)
+}
+
+@private_kernel
+fn child_notice_lock(unit: u64) -> u64 noalloc {
+    idle_task(unit) + rt.offset_of(IdleTask, notice_lock)
+}
+
+@private_kernel
+fn clock_generation(ctx: u64) -> u64 noalloc {
+    root_counters(rt.borrow(DirectContext, ctx).root) + rt.offset_of(RootCounters, generation)
+}
+
+// Child wake posting paired with `park_child` and `take_notices`:
+// - Single-task units (`unit_indexed == 0`) bypass indexing altogether: no lock,
+//   no fence, no RMW. The one-time 0->1 transition in `spawn` runs while the
+//   sole task is running (not parked) and acquires/releases `foreign_pool` to
+//   serialize against concurrent `cancel_task`.
+// - On multi-task units (`unit_indexed == 1`):
+//   - On the target's own unit thread (`current.unit_root == cx.unit_root`),
+//     `park_child` cannot run concurrently: an unparked task (`return_sp == 0`)
+//     returns with zero locks/fences/RMWs, and a ready parked task unparks
+//     directly via `make_runnable` so a following `promote_task` takes no lock.
+//   - Cross-thread wakers acquire `child_notice_lock` directly (serialized with
+//     `park_child` and `take_notices` without any extra fence).
+@private_kernel
+fn post_child(ctx: u64) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let t = cx.task
+    if t != 0 && indexed_queue(ctx) {
+        let q = ctx + rt.offset_of(DirectContext, local_queue)
+        let gen_slot = q + rt.offset_of(TaskQueue, return_sp)
+        let current = rt.tls_get()
+        if current != 0
+            && (current & 1) == 0
+            && rt.borrow(DirectContext, current).unit_root == cx.unit_root {
+            if rt.atomic_load64(gen_slot, Relaxed) != 0 {
+                if child_ready(t) && rt.borrow(DirectTask, t).prev != 0 {
+                    make_runnable(queue(ctx), t)
+                } else {
+                    let list = child_notices(cx.unit_root)
+                    let mutex = child_notice_lock(cx.unit_root)
+                    spin_lock(mutex)
+                    if rt.atomic_load64(gen_slot, Relaxed) != 0
+                        && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
+                        dlist_push(list, q, 8)
+                    }
+                    spin_unlock(mutex)
+                }
+            }
+        } else {
+            let list = child_notices(cx.unit_root)
+            let mutex = child_notice_lock(cx.unit_root)
+            spin_lock(mutex)
+            if rt.atomic_load64(gen_slot, Acquire) != 0
+                && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
+                dlist_push(list, q, 8)
+            }
+            spin_unlock(mutex)
+        }
+    }
+}
+
+@private_kernel
+fn single_ready(t: u64, ctx: u64, clock: u64) -> bool noalloc {
+    let due = rt.borrow(DirectTask, t).wait_deadline
+    due == 0
+        || child_ready(t)
+        || shared_pending(ctx)
+        || (due != 0xffffffffffffffff && due <= pass_nanos(clock))
+}
+
+@private_kernel
+fn clock_child(t: u64) -> bool noalloc {
+    let word = rt.borrow(DirectTask, t).wait_word
+    word != 0 && rt.load64(word + 8) != 0
+}
+
+@private_kernel
+fn child_ready(t: u64) -> bool noalloc {
+    let tv = rt.borrow(DirectTask, t)
+    let ctx = tv.child
+    let target = tv.wait_target
+    let word = tv.wait_word
+    hirsel_core_cancel_visible(ctx) != 0u8
+        || (word != 0 && predicate_ready(word))
+        || (
+            target != 0
+                && rt.atomic_load64(target + rt.offset_of(DirectTask, completion_state), Acquire)
+                    != 0
+        )
+}
+
+@private_kernel
+fn insert_before(q: u64, t: u64, next: u64) noalloc {
+    if next == 0 {
+        append_child(q, t)
+    } else {
+        let nv = rt.borrow_mut(DirectTask, next)
+        let tv = rt.borrow_mut(DirectTask, t)
+        let prev = nv.prev
+        tv.prev = prev
+        tv.next = next
+        nv.prev = t
+        if prev == q {
+            let qv = rt.borrow_mut(TaskQueue, q)
+            qv.head = t
+        } else {
+            let prevv = rt.borrow_mut(DirectTask, prev)
+            prevv.next = t
+        }
+    }
+}
+
+// The waiting host deadlines of a unit form a pairing heap, whose root is the
+// first blocked task. `later` is a task's first child, `beside` its next
+// sibling, and `before` its previous sibling, or its parent if it is the first.
+@private_kernel
+fn timer_node(t: u64) -> u64 noalloc {
+    idle_task(rt.borrow(DirectTask, t).child)
+}
+
+@private_kernel
+fn meld_timers(a: u64, b: u64) -> u64 noalloc {
+    let first = if rt.borrow(DirectTask, b).wait_deadline < rt.borrow(DirectTask, a).wait_deadline {
+        b
+    } else {
+        a
+    }
+    let second = if first == a {
+        b
+    } else {
+        a
+    }
+    let mut parent = rt.borrow_mut(IdleTask, timer_node(first))
+    let mut child = rt.borrow_mut(IdleTask, timer_node(second))
+    child.beside = parent.later
+    child.before = first
+    if parent.later != 0 {
+        let mut next = rt.borrow_mut(IdleTask, timer_node(parent.later))
+        next.before = second
+    }
+    parent.later = second
+    first
+}
+
+// Detaches the children of `t` and returns the root of the heap they form.
+@private_kernel
+fn meld_children(t: u64) -> u64 noalloc {
+    let mut node = rt.borrow_mut(IdleTask, timer_node(t))
+    let mut rest = node.later
+    let mut pairs = 0
+    node.later = 0
+    while rest != 0 {
+        let a = rest
+        let b = rt.borrow(IdleTask, timer_node(a)).beside
+        rest = 0
+        let mut pair = a
+        if b != 0 {
+            rest = rt.borrow(IdleTask, timer_node(b)).beside
+            pair = meld_timers(a, b)
+        }
+        let mut done = rt.borrow_mut(IdleTask, timer_node(pair))
+        done.beside = pairs
+        pairs = pair
+    }
+    let mut root = 0
+    while pairs != 0 {
+        let pair = pairs
+        pairs = rt.borrow(IdleTask, timer_node(pair)).beside
+        root = if root == 0 {
+            pair
+        } else {
+            meld_timers(pair, root)
+        }
+    }
+    root
+}
+
+@private_kernel
+fn leave_timers(q: u64, t: u64, unit: u64) noalloc {
+    let mut state = rt.borrow_mut(IdleTask, unit)
+    let children = meld_children(t)
+    if state.blocked != t {
+        let node = rt.borrow(IdleTask, timer_node(t))
+        let mut previous = rt.borrow_mut(IdleTask, timer_node(node.before))
+        if previous.later == t {
+            previous.later = node.beside
+        } else {
+            previous.beside = node.beside
+        }
+        if node.beside != 0 {
+            let mut next = rt.borrow_mut(IdleTask, timer_node(node.beside))
+            next.before = node.before
+        }
+        if children != 0 {
+            let root = meld_timers(state.blocked, children)
+        }
+    } else if children != 0 {
+        unlink_child(q, children)
+        insert_before(q, children, t)
+        state.blocked = children
+    }
+}
+
+@private_kernel
+fn park_child(q: u64, t: u64) -> bool noalloc {
+    let tv = rt.borrow(DirectTask, t)
+    let ctx = tv.child
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let state = rt.borrow_mut(IdleTask, idle_task(unit))
+    let due = tv.wait_deadline
+    let virtual = clock_child(t)
+    let mutex = child_notice_lock(unit)
+    let gen_slot = ctx
+        + rt.offset_of(DirectContext, local_queue)
+        + rt.offset_of(TaskQueue, return_sp)
+    spin_lock(mutex)
+    let generation = if virtual {
+        rt.atomic_load64(clock_generation(ctx), Acquire) | 1
+    } else {
+        1
+    }
+    let wait = !child_ready(t)
+    if wait {
+        rt.atomic_store64(gen_slot, generation, Release)
+    }
+    spin_unlock(mutex)
+    if wait {
+        let mut next = state.blocked
+        if virtual {
+            next = 0
+            if state.clocks == 0 {
+                state.clocks = t
+            }
+        } else if due == 0xffffffffffffffff {
+            next = state.clocks
+        } else {
+            let mut node = rt.borrow_mut(IdleTask, timer_node(t))
+            node.later = 0
+            let timed = next != 0 && rt.borrow(DirectTask, next).wait_deadline != 0xffffffffffffffff
+            if timed && meld_timers(next, t) == next {
+                next = rt.borrow(DirectTask, next).next
+            }
+        }
+        if next == state.blocked {
+            state.blocked = t
+        }
+        if tv.next != next {
+            unlink_child(q, t)
+            insert_before(q, t, next)
+        }
+    }
+    wait
+}
+
+// Returns the first task from `start` that can run, or zero, and parks those
+// before it. `start` is zero or a task ahead of the parked ones. A task whose
+// deadline has passed is parked too, and the next dispatch makes it runnable.
+@private_kernel
+fn first_ready(q: u64, unit: u64, start: u64) -> u64 noalloc {
+    let state = rt.borrow(IdleTask, unit)
+    let mut t = start
+    let mut parked = true
+    while parked && t != 0 && rt.borrow(DirectTask, t).wait_deadline != 0 {
+        let after = rt.borrow(DirectTask, t).next
+        let next = if after == state.blocked {
+            0
+        } else {
+            after
+        }
+        parked = park_child(q, t)
+        if parked {
+            t = next
+        }
+    }
+    t
+}
+
+@private_kernel
+fn finish_unpark(q: u64, t: u64) noalloc {
+    let tv = rt.borrow(DirectTask, t)
+    let ctx = tv.child
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let state = rt.borrow_mut(IdleTask, idle_task(unit))
+    if tv.wait_deadline != 0xffffffffffffffff && !clock_child(t) {
+        leave_timers(q, t, idle_task(unit))
+    }
+    if state.blocked == t {
+        state.blocked = tv.next
+    }
+    if state.clocks == t {
+        state.clocks = tv.next
+    }
+}
+
+@private_kernel
+fn unpark_child(q: u64, t: u64) noalloc {
+    let tv = rt.borrow(DirectTask, t)
+    let ctx = tv.child
+    let notice = ctx + rt.offset_of(DirectContext, local_queue)
+    let gen_slot = notice + rt.offset_of(TaskQueue, return_sp)
+    if rt.atomic_load64(gen_slot, Relaxed) != 0 {
+        let unit = rt.borrow(DirectContext, ctx).unit_root
+        let list = child_notices(unit)
+        let mutex = child_notice_lock(unit)
+        spin_lock(mutex)
+        dlist_unlink(list, notice, 8)
+        rt.atomic_store64(gen_slot, 0, Release)
+        spin_unlock(mutex)
+        finish_unpark(q, t)
+    }
+}
+
+@private_kernel
+fn requeue_runnable(q: u64, t: u64) noalloc {
+    let tv = rt.borrow_mut(DirectTask, t)
+    let ctx = tv.child
+    tv.wait_deadline = 0
+    unlink_child(q, t)
+    let state = rt.borrow(IdleTask, idle_task(rt.borrow(DirectContext, ctx).unit_root))
+    insert_before(q, t, state.blocked)
+}
+
+@private_kernel
+fn make_runnable(q: u64, t: u64) noalloc {
+    unpark_child(q, t)
+    requeue_runnable(q, t)
+}
+
+@private_kernel
+fn take_notices(q: u64, list: u64) noalloc {
+    let mutex = list + (rt.offset_of(IdleTask, notice_lock) - rt.offset_of(IdleTask, notices))
+    let mut node = rt.atomic_load64(list, Acquire)
+    while node != 0 {
+        let t = rt.borrow(DirectContext, node - rt.offset_of(DirectContext, local_queue)).task
+        let gen_slot = node + rt.offset_of(TaskQueue, return_sp)
+        let mut unparked = false
+        let mut ready = false
+        spin_lock(mutex)
+        dlist_unlink(list, node, 8)
+        ready = child_ready(t)
+        if ready && rt.atomic_load64(gen_slot, Relaxed) != 0 {
+            rt.atomic_store64(gen_slot, 0, Release)
+            unparked = true
+        }
+        spin_unlock(mutex)
+        if unparked {
+            finish_unpark(q, t)
+            requeue_runnable(q, t)
+        } else if ready {
+            make_runnable(q, t)
+        }
+        node = rt.atomic_load64(list, Acquire)
+    }
+}
+
+@private_kernel
+fn check_clocks(q: u64, ctx: u64, first: u64) noalloc {
+    let generation = rt.atomic_load64(clock_generation(ctx), Acquire) | 1
+    let first_ctx = rt.borrow(DirectTask, first).child
+    let first_gen = first_ctx
+        + rt.offset_of(DirectContext, local_queue)
+        + rt.offset_of(TaskQueue, return_sp)
+    if rt.load64(first_gen) != generation {
+        let mut clock = first
+        while clock != 0 {
+            let cv = rt.borrow(DirectTask, clock)
+            let next = cv.next
+            if child_ready(clock) {
+                make_runnable(q, clock)
+            } else {
+                rt.atomic_store64(
+                    cv.child
+                        + rt.offset_of(DirectContext, local_queue)
+                        + rt.offset_of(TaskQueue, return_sp),
+                    generation,
+                    Release,
+                )
+            }
+            clock = next
+        }
+    }
+}
+
+@private_kernel
+fn dispatch_ready(q: u64, ctx: u64, now: u64) -> u64 noalloc {
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let state = rt.borrow_mut(IdleTask, idle_task(unit))
+    let head = rt.borrow(TaskQueue, q).head
+    let ready = if head == state.blocked {
+        0
+    } else if rt.borrow(DirectTask, head).wait_deadline == 0 {
+        head
+    } else {
+        first_ready(q, idle_task(unit), head)
+    }
+    let list = child_notices(unit)
+    if rt.atomic_load64(list, Acquire) != 0 {
+        take_notices(q, list)
+    }
+    if state.clocks != 0 {
+        check_clocks(q, ctx, state.clocks)
+    }
+    let first = state.blocked
+    if first != 0 {
+        let due = rt.borrow(DirectTask, first).wait_deadline
+        if (due != 0xffffffffffffffff && due <= pass_nanos(now)) || shared_pending(ctx) {
+            make_runnable(q, first)
+        }
+    }
+    if ready != 0 {
+        ready
+    } else if rt.borrow(TaskQueue, q).head == state.blocked {
+        0
+    } else {
+        rt.borrow(TaskQueue, q).head
+    }
+}
+
+// Run woken fibers before their siblings, in the order they woke. `front` is
+// the last woken fiber at the head of the unit's queue and `spent` the steps
+// since another sibling's turn, plus 32 for each wake.
+@private_kernel
+fn promote_task(ctx: u64) noalloc {
+    let current = rt.tls_get()
+    if current != 0
+        && (current & 1) == 0
+        && rt.borrow(DirectContext, current).unit_root == rt.borrow(DirectContext, ctx).unit_root
+        && test_sim(ctx) == 0 {
+        let cx = rt.borrow(DirectContext, ctx)
+        let t = cx.task
+        if t != 0 {
+            let q = queue(ctx)
+            let tv = rt.borrow_mut(DirectTask, t)
+            let prev = tv.prev
+            let unit = rt.borrow_mut(IdleTask, idle_task(cx.unit_root))
+            let last = unit.front
+            if prev != 0 && t != last {
+                unpark_child(q, t)
+                tv.wait_deadline = 0
+                unit.spent = unit.spent + 32
+                unit.front = t
+                let slot = if last == 0 {
+                    q + rt.offset_of(TaskQueue, head)
+                } else {
+                    last + rt.offset_of(DirectTask, next)
+                }
+                if rt.load64(slot) != t {
+                    unlink_child(q, t)
+                    let after = rt.load64(slot)
+                    tv.next = after
+                    tv.prev = if last == 0 {
+                        q
+                    } else {
+                        last
+                    }
+                    if after != 0 {
+                        let av = rt.borrow_mut(DirectTask, after)
+                        av.prev = t
+                    } else {
+                        let qv = rt.borrow_mut(TaskQueue, q)
+                        qv.tail = t
+                    }
+                    rt.store64(slot, t)
+                }
+            }
+        }
+    }
+}
+
+@private_kernel
+fn take_stack(ctx: u64) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let root = cx.root
+    let obs = cx.block_observer
+    let w = returning_worker(cx.unit_root)
+    let bin = task_stack_cache(root)
+    let rcx = rt.borrow(DirectContext, root)
+    let single = rcx.owns_pool == 0
+    let reserve = rcx.stack_reserve
+    let batch_head = rt.stack_alloc(8, 8)
+    let mut picked = 0
+    let mut local = 0
+    if w != 0 {
+        local = worker_pages(w, 10)
+        let list = rt.borrow(WorkerPages, local)
+        if list.head == 0 && rt.borrow(Worker, w).dirty_count != 0 {
+            let next = rt.borrow(TaskQueue, queue(ctx)).head
+            let mut burst = next != 0
+            if burst && next == rt.borrow(IdleTask, idle_task(cx.unit_root)).blocked {
+                burst = false
+            }
+            if !burst
+                || !batch_reset_enabled()
+                || rt.atomic_load32(local, Relaxed) >= rt.u64(list.limit) {
+                flush_worker_stacks(root, w)
+            }
+        }
+        picked = pop_page(root, 10, local)
+    }
+    let mut again = picked == 0
+    while again {
+        again = false
+        let mut popped = 0
+        if single {
+            picked = take_locked(root, 10, bin)
+            if picked == 0 {
+                popped = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
+            }
+        } else {
+            lock(bin)
+            picked = refill_locked(root, 10, bin, local)
+            if picked == 0 {
+                popped = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
+            }
+            unlock(bin)
+        }
+        if picked == 0 && popped != 0 {
+            picked = flush_dirty_batch(root, rt.load64(batch_head), popped, obs, true, 0)
+            again = picked == 0
+        }
+    }
+    picked
+}
+
+@private_kernel
+fn retire_stack(ctx: u64, t: u64) noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    let tv = rt.borrow(DirectTask, t)
+    let word = tv.stack
+    let depth = word & 31
+    let stack = word - (word & 4095)
+    let reserve = cx.stack_reserve
+    let guard = stack_guard()
+    let root = cx.root
+    let obs = cx.block_observer
+    let bin = task_stack_cache(root)
+    let cached = stack_cached_count(bin)
+    let page = guard_size()
+    let warm = if cached < 128 && depth > 0 {
+        aligned((depth + 1) << 12, page)
+    } else {
+        page
+    }
+    if reserve <= 67108864 && cached < page_bin_limit(10) {
+        let w = if warm <= 16384 {
+            returning_worker(cx.unit_root)
+        } else {
+            0
+        }
+        let local = if w != 0 {
+            worker_pages(w, 10)
+        } else {
+            0
+        }
+        let batch = reserve > warm && batch_reset_enabled()
+        // Suspension depth cannot rule out a deep, already returned frame.
+        // Quarantine shallow stacks until reset succeeds, even at depth zero.
+        if reserve > warm
+            && depth == 0
+            && local != 0
+            && (batch || rt.borrow(Worker, w).dirty_count == 0)
+            && rt.atomic_load32(local, Relaxed) < rt.u64(rt.borrow(WorkerPages, local).limit) {
+            let owner = rt.borrow_mut(Worker, w)
+            let link = stack_link(stack, reserve)
+            rt.zero(stack + guard + reserve - warm, warm)
+            rt.store64(link - 8, warm)
+            rt.store64(link, owner.dirty_stacks)
+            owner.dirty_stacks = stack
+            owner.dirty_count = owner.dirty_count + 1
+            rt.atomic_store32(local, rt.atomic_load32(local, Relaxed) + 1, Relaxed)
+            if obs != 0 {
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), warm)
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
+            }
+        } else if batch {
+            let cold = reserve - warm
+            rt.zero(stack + guard + cold, warm)
+            if obs != 0 {
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), warm)
+            }
+            let q_head = rt.borrow(TaskQueue, queue(ctx)).head
+            let flush_now = q_head == 0
+                || (
+                    cx.test_run == 0
+                        && tv.waiter == 0
+                        && q_head == rt.borrow(IdleTask, idle_task(cx.unit_root)).blocked
+                )
+            let single = rt.borrow(DirectContext, root).owns_pool == 0
+            let batch_head = rt.stack_alloc(8, 8)
+            let mut dirty_n = 0
+            let mut flush_n = 0
+            if single {
+                dirty_n = push_dirty_locked(bin, stack, reserve, warm)
+                if dirty_n >= stack_dirty_batch() || (flush_now && dirty_n != 0) {
+                    flush_n = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
+                }
+            } else {
+                lock(bin)
+                dirty_n = push_dirty_locked(bin, stack, reserve, warm)
+                if dirty_n >= stack_dirty_batch() || (flush_now && dirty_n != 0) {
+                    flush_n = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
+                }
+                unlock(bin)
+            }
+            if dirty_n == 0 {
+                unmap(stack, reserve + guard)
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+                }
+            } else {
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
+                }
+                if warm > 16384 {
+                    rt.atomic_store64(deep_stacks(bin), host_nanos(1) | 1, Release)
+                }
+                if flush_n != 0 {
+                    let ignored = flush_dirty_batch(
+                        root,
+                        rt.load64(batch_head),
+                        flush_n,
+                        obs,
+                        false,
+                        0,
+                    )
+                }
+            }
+        } else {
+            let ok = if reserve > warm {
+                let cold = reserve - warm
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
+                }
+                let scrubbed = if rt.borrow(DirectContext, root).owns_pool == 0 {
+                    reset_stack(stack + guard, cold)
+                } else {
+                    discard_cold(bin + rt.offset_of(TaskStackCache, scrub), stack + guard, cold)
+                }
+                if scrubbed {
+                    rt.zero(stack + guard + cold, warm)
+                    if obs != 0 {
+                        observe_lifecycle(
+                            obs,
+                            rt.offset_of(LifecycleCounters, stack_warm_bytes),
+                            warm,
+                        )
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                rt.zero(stack + guard, reserve)
+                if obs != 0 {
+                    observe_lifecycle(
+                        obs,
+                        rt.offset_of(LifecycleCounters, stack_warm_bytes),
+                        reserve,
+                    )
+                }
+                true
+            }
+            if !ok || !keep_stack(root, stack, local) {
+                unmap(stack, reserve + guard)
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+                }
+            } else {
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
+                }
+                if warm > 16384 {
+                    rt.atomic_store64(deep_stacks(bin), host_nanos(1) | 1, Release)
+                }
+            }
+        }
+    } else {
+        unmap(stack, reserve + guard)
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+        }
+    }
+}
+
+// Once the woken fibers have spent a quarter of a step window, the oldest other
+// ready sibling gets a turn.
+@private_kernel
+fn take_turn(q: u64, head: u64, clock: u64) -> u64 noalloc {
+    let ctx = rt.borrow(DirectTask, head).child
+    let unit_root = rt.borrow(DirectContext, ctx).unit_root
+    let unit = rt.borrow_mut(IdleTask, idle_task(unit_root))
+    let mut t = head
+    if unit.front == 0 {
+        unit.spent = 0
+    } else if unit.spent >= 16384 {
+        unit.spent = 0
+        t = rt.borrow(DirectTask, unit.front).next
+        if t == unit.blocked {
+            t = 0
+        }
+        if indexed_queue(ctx) {
+            t = first_ready(q, idle_task(unit_root), t)
+        } else {
+            while t != 0 && sleeping(t, clock) {
+                t = rt.borrow(DirectTask, t).next
+            }
+        }
+        if t == 0 {
+            t = head
+        }
+    }
+    t
+}
+
+// The finalizer stack belongs to the running task. Leave the request set
+// across nested drops, including requests made while cleanup is waiting.
+@private_kernel
+pub fn hirsel_core_cancel_visible(ctx: u64) -> u8 noalloc {
+    if rt.borrow(DirectContext, ctx).finalizer_state == 0 {
+        rt.u8(rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire))
+    } else {
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_poll_cancel(ctx: u64, site: u64) -> u8 noalloc {
+    let cancelled = hirsel_core_cancel_visible(ctx) != 0u8
+    if cancelled {
+        hirsel_core_raise_builtin(ctx, 5u8, site)
+        1u8
+    } else {
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_cancel(ctx: u64, t: u64) noalloc {
+    progress(ctx)
+    cancel_task(rt.borrow(DirectTask, t).child)
+}
+
+@private_kernel
+fn consume(ctx: u64, t: u64, dest: u64, drop_result: bool) -> Join noalloc {
+    progress(ctx)
+    let cx = rt.borrow(DirectContext, ctx)
+    let tv = rt.borrow(DirectTask, t)
+    let child = tv.child
+    let head = hirsel_core_causes_take(child)
+    // A surviving primary cause keeps the cell prepaid by spawn. A cause
+    // forwarded from a nested failure may already have its own payer.
+    if head != 0 && rt.load64(head - 8) == 0 {
+        rt.store64(head - 8, rt.load64(t - 8))
+        rt.store64(head - 16, 32)
+        rt.store64(t - 16, rt.load64(t - 16) - 32)
+    }
+    let mut kind = 0u8
+    let mut status = 0u8
+    if tv.status != 0 {
+        kind = if head != 0 && rt.borrow(CauseNode, head).cause.cap == cause_cancelled() {
+            2u8
+        } else {
+            1u8
+        }
+    } else if drop_result {
+        if cleanup(ctx, t + rt.offset_of(DirectTask, result_clean), tv.result) {
+            status = 1u8
+        }
+    } else {
+        rt.copy(dest, tv.result, tv.result_size)
+    }
+    if tv.cores != 0 {
+        if cx.test_run == 0 {
+            join_thread(rt.borrow(DedicatedUnitTail, t + bytes[Task]).thread)
+            // The poll thread sets a ticket before it wakes the owner, so the
+            // unit can finish while that wake is still about to touch it.
+            let poller = rt.atomic_load64(poll_location(ctx), Acquire)
+            if poller != 0 {
+                lock(poller)
+                unlock(poller)
+                lock(poll_pin(child))
+                unlock(poll_pin(child))
+            }
+        }
+        return_cores(tv.cores, 1)
+    }
+    discard_value(t, tv.arg)
+    if tv.rows != 0 {
+        release_rows(tv.rows)
+    }
+    discard_value(t, tv.result)
+    unregister_task(child)
+    hirsel_core_context_free(child)
+    hirsel_core_free(t, rt.load64(t - 16))
+    let obs = cx.block_observer
+    if obs != 0 {
+        observe_lifecycle(obs, rt.offset_of(LifecycleCounters, task_joins), 1)
+    }
+    hirsel_core_refunds_drain(ctx)
+    Join(kind: kind, causes: head, status: status)
+}
+
+@private_kernel
+pub fn hirsel_core_join(ctx: u64, t: u64, dest: u64, site: u64) -> Join noalloc {
+    while rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 0
+        && hirsel_core_cancel_visible(ctx) == 0u8 {
+        suspend_wait(ctx, 0xffffffffffffffff, t)
+    }
+    if hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        Join(kind: 0u8, causes: 0, status: 1u8)
+    } else {
+        consume(ctx, t, dest, false)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_try_join(ctx: u64, t: u64, dest: u64) -> TryJoin noalloc {
+    let waiting = rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 0
+    if waiting {
+        TryJoin(kind: 3u8, causes: 0)
+    } else {
+        let r = consume(ctx, t, dest, false)
+        TryJoin(kind: r.kind, causes: r.causes)
+    }
+}
+
+@private_kernel
+fn await_drop(ctx: u64, t: u64) noalloc {
+    if rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 0 {
+        let shield = rt.stack_alloc(56, 8)
+        let cx = rt.borrow_mut(DirectContext, ctx)
+        let saved = cx.finalizer_state
+        if saved == 0 {
+            rt.zero(shield, 56)
+            cx.finalizer_state = shield
+        }
+        while rt.atomic_load64(t + rt.offset_of(DirectTask, completion_state), Acquire) == 0 {
+            suspend_wait(ctx, 0xffffffffffffffff, t)
+        }
+        cx.finalizer_state = saved
+    }
+}
