@@ -40,30 +40,26 @@ fn normal_node(c: check.Checked, t: u32) -> Option[(u32, u8)] {
     }
 }
 
-// Synthetic shape rows for scalar payloads live above `ids.rows` so later
-// `add_row` calls (during `measure` or `result_views`) cannot shift them.
-const SCALAR_ROW_BASE: u32 = 0xf0000000
-
 // A type with a row of its own keeps it: a body names each closed type once.
-fn scalar_row(ids: Indices, ty: u32) -> u32 {
+fn scalar_row(ids: Indices, ty: u32) -> RowRef {
     if let Some(layout) = ir.map_get(ids.fixed, ty) {
-        return layout.row
+        return LayoutRow(layout.row)
     }
-    SCALAR_ROW_BASE + ty
+    Synthetic(ScalarShape(ty))
 }
 
-fn reserved_row(ids: Indices, row: u32) -> u32 {
-    if let Some(own) = row_for(ids.reserved, row) {
+fn reserved_row(ids: Indices, row: SyntheticRow) -> RowRef {
+    if let Some(own) = map.get(ids.reserved, row) {
         return ir.dup(own)
     }
-    row
+    Synthetic(row)
 }
 
 fn reserve_shape(
     c: check.Checked,
     candidates: List[u32],
     mut ids: Indices,
-    row: u32,
+    row: SyntheticRow,
     element: u32,
     count: u64,
     take name: String,
@@ -74,7 +70,7 @@ fn reserve_shape(
         }
         let own = scalar_row(ids, t)
         if option.is_some(map.get(ids.data, own)) {
-            bind_row(mut ids.reserved, row, own)
+            ir.map_insert(mut ids.reserved, row, own)
             return Ok(())
         }
     }
@@ -82,7 +78,7 @@ fn reserve_shape(
         return Error("unsupported reserved shape")
     }
     let shape = sequence_shape(take name, single(ArrayField(kind, count)), "0", CROSSES)
-    ir.map_insert(mut ids.data, row, take shape)
+    ir.map_insert(mut ids.data, Synthetic(row), take shape)
     Ok(())
 }
 
@@ -91,9 +87,9 @@ fn task_argument(
     c: check.Checked,
     ids: Indices,
     t: u32,
-) -> Result[u32, Issue] {
+) -> Result[RowRef, Issue] {
     if let Some(layout) = inline_layout(c, ids, t) {
-        return Ok(layout.row)
+        return Ok(LayoutRow(layout.row))
     }
     if !empty_type(t) {
         let _ = tag(t)?
@@ -121,7 +117,8 @@ fn add_code_shape(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t
         held: false,
         crossing: ids.crossing[int.widen(t)],
     )
-    ir.map_insert(mut ids.data, scalar_row(ids, t), take shape)
+    let row = scalar_row(ids, t)
+    ir.map_insert(mut ids.data, row, take shape)
 }
 
 fn scalar_shapes(
@@ -134,7 +131,7 @@ fn scalar_shapes(
         c,
         facts.record_inlines,
         mut ids,
-        RECORD_ROW,
+        RecordShape,
         types.U8,
         RECORD_BYTES,
         "Inline[u8,240]",
@@ -143,7 +140,7 @@ fn scalar_shapes(
         c,
         facts.frame_inlines,
         mut ids,
-        FRAME_BYTES_ROW,
+        FrameBytesShape,
         types.U64,
         16,
         "Inline[u64,16]",
@@ -185,7 +182,7 @@ fn scalar_shapes(
             held: held,
             crossing: ids.crossing[int.widen(t)],
         )
-        ir.map_insert(mut ids.data, row, take shape)
+        ir.map_insert(mut ids.data, LayoutRow(row), take shape)
     }
     if !needed {
         return Ok(())
@@ -238,13 +235,23 @@ fn scalar_shapes(
     Ok(())
 }
 
-fn task_header(mut w: Writer, op_code: u8, x: u32, r: u32, callback: u32, args: List[(u8, u32)]) {
+fn task_header(
+    mut w: Writer,
+    op_code: u8,
+    x: Option[RowRef],
+    r: Option[RowRef],
+    callback: Option[RowRef],
+    args: List[(u8, u32)],
+) {
+    let ix = intern_opt_row(mut w, x)
+    let ir_row = intern_opt_row(mut w, r)
+    let ic = intern_opt_row(mut w, callback)
     op(mut w, 17)
     byte(mut w, 6)
     byte(mut w, op_code)
-    id(mut w, x)
-    id(mut w, r)
-    id(mut w, callback)
+    id(mut w, ix)
+    id(mut w, ir_row)
+    id(mut w, ic)
     id(mut w, ir.narrow(list.len(args)))
     for (mode, arg) in args {
         byte(mut w, mode)
@@ -383,7 +390,7 @@ fn task_spawn(
         if w.terminated {
             return Ok(check.NONE)
         }
-        Some(token_handle(mut w, ptr, CORES_TOKEN))
+        Some(token_handle(mut w, ptr, Synthetic(CoresToken)))
     } else {
         None
     }
@@ -420,7 +427,7 @@ fn task_spawn(
     let from = if let Some(source) = declared(c, ids, xt) {
         declared_place(mut w, 1, value, source.row)
     } else {
-        let home = declared_slot(mut w, x, 8)
+        let home = declared_slot_ref(mut w, x, 8)
         if !empty_type(xt) {
             let at = task_address(mut w, 2, home, 0, xt)?
             write(mut w, at, value)
@@ -431,8 +438,8 @@ fn task_spawn(
     if let Some(pool) = cores {
         ir.push(mut inputs, (0u8, pool))
     }
-    let token = token_row(TASK, r)
-    let handle = pointer(mut w, token)
+    let token = token_row_issue(TaskHandle, r, result)?
+    let handle = pointer_ref(mut w, token)
     let available = register(mut w, types.U64)?
     let requested = if operation == 0 {
         let Some(size) = types.logical_size(m, c.tys, c.field_ty, result) else {
@@ -445,12 +452,12 @@ fn task_spawn(
         let overhead = literal(mut w, types.U64, total)?
         let (price, overflow) = arithmetic(mut w, 0, budget, overhead, true)?
         let requested = saturated_price(mut w, price, overflow)?
-        task_header(mut w, operation, x, r, code, inputs)
+        task_header(mut w, operation, Some(x), Some(r), Some(code), inputs)
         task_outputs(mut w, handle, available)
         requested
     } else {
         let need = register(mut w, types.U64)?
-        task_header(mut w, operation, x, r, code, inputs)
+        task_header(mut w, operation, Some(x), Some(r), Some(code), inputs)
         id(mut w, 3)
         id(mut w, handle)
         id(mut w, need)
@@ -458,7 +465,7 @@ fn task_spawn(
         failure_edge(mut w)
         need
     }
-    let null = pointer(mut w, token)
+    let null = pointer_ref(mut w, token)
     op(mut w, 0)
     id(mut w, null)
     operand_bits(mut w, 0)
@@ -507,7 +514,7 @@ fn task_spawn(
     } else {
         dst
     }
-    let slot = pointer_field(mut w, 2, owner, 0, token)
+    let slot = pointer_field_ref(mut w, 2, owner, 0, token)
     write(mut w, slot, handle)
     if let Some(done) = merge {
         end(mut w, 64)
@@ -524,9 +531,9 @@ fn set_case(mut w: Writer, at: u32, arm: u32) {
     return
 }
 
-fn token_handle(mut w: Writer, ptr: u32, token: u32) -> u32 {
-    let slot = pointer_field(mut w, 1, ptr, 0, token)
-    let task = pointer(mut w, token)
+fn token_handle(mut w: Writer, ptr: u32, token: RowRef) -> u32 {
+    let slot = pointer_field_ref(mut w, 1, ptr, 0, token)
+    let task = pointer_ref(mut w, token)
     op(mut w, 12)
     id(mut w, task)
     id(mut w, slot)
@@ -562,18 +569,18 @@ fn task_control(
     code: u8,
 ) -> Result[u32, Issue] {
     let mut inputs: List[(u8, u32)] = ir.empty_list()
-    let mut token = check.NONE
+    let mut token: Option[RowRef] = None
     if code == 186 || code == 187 {
         let ptr = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
         if w.terminated {
             return Ok(check.NONE)
         }
-        let pool = token_handle(mut w, ptr, CORES_TOKEN)
+        let pool = token_handle(mut w, ptr, Synthetic(CoresToken))
         ir.push(mut inputs, (0u8, pool))
         if code == 186 {
             metered_step(mut w)
             let count = register(mut w, types.U32)?
-            task_header(mut w, code, check.NONE, check.NONE, check.NONE, inputs)
+            task_header(mut w, code, None, None, None, inputs)
             id(mut w, 1)
             id(mut w, count)
             byte(mut w, 0)
@@ -589,12 +596,13 @@ fn task_control(
         if w.terminated {
             return Ok(check.NONE)
         }
-        token = handle_token(c, ids, h)?
-        ir.push(mut inputs, (0u8, token_handle(mut w, ptr, token)))
+        let tok = handle_token(c, ids, h)?
+        token = Some(tok)
+        ir.push(mut inputs, (0u8, token_handle(mut w, ptr, tok)))
     }
     if code == 2 {
         metered_step(mut w)
-        task_header(mut w, code, check.NONE, check.NONE, token, inputs)
+        task_header(mut w, code, None, None, token, inputs)
         id(mut w, 0)
         byte(mut w, 0)
         return Ok(check.NONE)
@@ -610,13 +618,13 @@ fn task_control(
     metered_step(mut w)
     let available = register(mut w, types.U64)?
     let (admitted, requested, zero) = if code == 187 {
-        let child = pointer(mut w, CORES_TOKEN)
+        let child = pointer_ref(mut w, Synthetic(CoresToken))
         let need = register(mut w, types.U64)?
-        let null = pointer(mut w, CORES_TOKEN)
+        let null = pointer_ref(mut w, Synthetic(CoresToken))
         op(mut w, 0)
         id(mut w, null)
         operand_bits(mut w, 0)
-        task_header(mut w, code, check.NONE, check.NONE, check.NONE, inputs)
+        task_header(mut w, code, None, None, None, inputs)
         id(mut w, 3)
         id(mut w, child)
         id(mut w, need)
@@ -624,7 +632,7 @@ fn task_control(
     } else {
         let granted = register(mut w, types.U64)?
         let zero = literal(mut w, types.U64, 0)?
-        task_header(mut w, code, check.NONE, check.NONE, token, inputs)
+        task_header(mut w, code, None, None, token, inputs)
         id(mut w, 2)
         id(mut w, granted)
         (granted, amount, zero)
@@ -644,7 +652,7 @@ fn task_control(
     start(mut w, ok, 0)
     set_case(mut w, dst, 0)
     if code == 187 {
-        let field = pointer_case(mut w, dst, 0, CORES_TOKEN)
+        let field = pointer_case(mut w, dst, 0, Synthetic(CoresToken))
         write(mut w, field, admitted)
     }
     end(mut w, 64)
@@ -722,16 +730,16 @@ fn task_join(
         return Ok(check.NONE)
     }
     metered_step(mut w)
-    let token = token_row(TASK, r)
+    let token = token_row_issue(TaskHandle, r, t)?
     let task = token_handle(mut w, ptr, token)
     let size = if let Some(shape) = declared(c, ids, t) {
         shape.size
     } else {
         8u64
     }
-    let out = declared_slot(mut w, r, size)
+    let out = declared_slot_ref(mut w, r, size)
     let status = register(mut w, types.U8)?
-    let causes = pointer(mut w, CAUSE_TOKEN)
+    let causes = pointer_ref(mut w, Synthetic(CauseToken))
     task_header(
         mut w,
         if poll {
@@ -739,9 +747,9 @@ fn task_join(
         } else {
             1u8
         },
-        check.NONE,
-        r,
-        check.NONE,
+        None,
+        Some(r),
+        None,
         [(0u8, task), (1u8, out)],
     )
     if poll {
@@ -774,7 +782,7 @@ fn task_join(
         start(mut w, pending, 0)
         set_case(mut w, root, 1)
         let back = field_place(c, ids, mut w, root, 1, 0, h)?
-        let field = pointer_field(mut w, 2, back, 0, token)
+        let field = pointer_field_ref(mut w, 2, back, 0, token)
         write(mut w, field, task)
         end(mut w, 64)
         edge(mut w, done)
@@ -810,7 +818,7 @@ fn task_join(
     for (target, arm) in [(fail_block, 0u32), (cancelled, 1u32)] {
         start(mut w, target, 0)
         set_case(mut w, error, arm)
-        let field = pointer_case(mut w, error, arm, CAUSE_TOKEN)
+        let field = pointer_case(mut w, error, arm, Synthetic(CauseToken))
         write(mut w, field, causes)
         end(mut w, 64)
         edge(mut w, done)
@@ -980,15 +988,19 @@ fn latest_op(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[u8] {
     None
 }
 
-fn store_holder(mut w: Writer, layout: Fixed, output: u32, ty: u32, word: u32) -> u32 {
+fn store_holder_ref(mut w: Writer, layout: Fixed, output: u32, ty: RowRef, word: u32) -> u32 {
     let dst = if output == check.NONE {
         declared_slot(mut w, layout.row, layout.size)
     } else {
         output
     }
-    let at = pointer_field(mut w, 2, dst, 0, ty)
+    let at = pointer_field_ref(mut w, 2, dst, 0, ty)
     write(mut w, at, word)
     address_of(mut w, dst, layout.row)
+}
+
+fn store_holder(mut w: Writer, layout: Fixed, output: u32, ty: u32, word: u32) -> u32 {
+    store_holder_ref(mut w, layout, output, LayoutRow(ty), word)
 }
 
 fn make_arc(
@@ -1029,7 +1041,7 @@ fn make_arc(
         return Error(Layout(ty))
     }
     let node = allocate_node(mut w, layout.row + 1, row, total, charge, edge)?
-    let payload = environment_payload(mut w, node, row)
+    let payload = environment_payload_ref(mut w, node, row)
     if option.is_some(child) {
         transfer(mut w, payload, input)
     } else if !empty_type(item) {
@@ -1145,9 +1157,9 @@ fn holder_node_payload(
 ) -> u32 {
     let row = node_payload_row(c, ids, item)
     if let types.BoxOf(_) = c.tys[int.widen(ty)] {
-        return declared_place(mut w, 1, node, row)
+        return declared_place_ref(mut w, 1, node, row)
     }
-    environment_payload(mut w, node, row)
+    environment_payload_ref(mut w, node, row)
 }
 
 // Where the payload of the holder of type `t` stored at `at` lives.
@@ -1310,7 +1322,7 @@ fn box_new_call(
         logical
     }
     let node = allocate_node(mut w, layout.row + 1, row, size, price, 2)?
-    let payload = declared_place(mut w, 1, node, row)
+    let payload = declared_place_ref(mut w, 1, node, row)
     if option.is_some(child) {
         transfer(mut w, payload, input)
     } else if !empty_type(item) {
@@ -1346,7 +1358,7 @@ fn box_unbox_call(
         clear_move_flag(mut w, c.target[int.widen(first.index)])
     }
     let node = holder_word(mut w, base, node_ty, true)
-    let payload = declared_place(mut w, 1, node, row)
+    let payload = declared_place_ref(mut w, 1, node, row)
     let result = if let Some(shape) = declared(c, ids, ty) {
         let dst = if output == check.NONE {
             declared_slot(mut w, shape.row, shape.size)
@@ -1419,11 +1431,11 @@ fn with_unique_arc(
     end(mut w, 64)
     edge(mut w, done)
     start(mut w, yes, 0)
-    let payload = environment_payload(mut w, node, node_payload_row(c, ids, item))
+    let payload = environment_payload_ref(mut w, node, node_payload_row(c, ids, item))
     let pointer = if let Some(child) = declared(c, ids, item) {
         address_of(mut w, payload, child.row)
     } else if empty_type(item) {
-        address_of(mut w, payload, node_payload_row(c, ids, item))
+        address_of_ref(mut w, payload, node_payload_row(c, ids, item))
     } else {
         let at = field_place(c, ids, mut w, payload, 0, 0, item)?
         address_of(mut w, at, pointee(c, ids, item)?)
@@ -1503,7 +1515,7 @@ fn try_unwrap_arc(
     split(mut w, unique, yes, no)
     start(mut w, yes, 0)
     set_case(mut w, dst, 0)
-    let payload = environment_payload(mut w, node, node_payload_row(c, ids, item))
+    let payload = environment_payload_ref(mut w, node, node_payload_row(c, ids, item))
     if !empty_type(item) {
         let out_at = field_place(c, ids, mut w, dst, 0, 0, item)?
         if option.is_some(declared(c, ids, item)) {
@@ -1575,11 +1587,11 @@ fn latest_call(
     )?
     if code != 10 {
         let base = borrowed_holder(m, c, ids, mut w, first)?
-        let handle = holder_word(mut w, base, token, false)
+        let handle = holder_word_ref(mut w, base, token, false)
         ir.push(mut inputs, (0u8, handle))
     }
-    let mut node_ty = check.NONE
-    let mut wrapper = check.NONE
+    let mut node_ty: Option[RowRef] = None
+    let mut wrapper: Option[RowRef] = None
     let mut source = check.NONE
     let arc_mark = list.len(w.owned_text)
     if code == 10 || code == 12 {
@@ -1591,36 +1603,42 @@ fn latest_call(
         let Some(layout) = declared(c, ids, t) else {
             return Error(Layout(t))
         }
-        wrapper = layout.row
-        node_ty = wrapper + 1
+        wrapper = Some(LayoutRow(layout.row))
+        node_ty = Some(LayoutRow(layout.row + 1))
         source = borrowed_holder(m, c, ids, mut w, arg)?
     } else if code == 13 {
         let Some(layout) = declared(c, ids, ty) else {
             return Error(Layout(ty))
         }
-        wrapper = layout.row
-        node_ty = wrapper + 1
+        wrapper = Some(LayoutRow(layout.row))
+        node_ty = Some(LayoutRow(layout.row + 1))
     }
     if source != check.NONE {
-        let node = holder_word(mut w, source, node_ty, code == 12)
+        let Some(nt) = node_ty else {
+            return Error(Layout(ty))
+        }
+        let node = holder_word_ref(mut w, source, nt, code == 12)
         ir.push(mut inputs, (0u8, node))
     }
     let result_ty = if code == 13 {
-        node_ty
+        let Some(nt) = node_ty else {
+            return Error(Layout(ty))
+        }
+        nt
     } else {
         token
     }
     let result = if code == 12 {
         check.NONE
     } else {
-        pointer(mut w, result_ty)
+        pointer_ref(mut w, result_ty)
     }
     let available = if code == 10 {
         register(mut w, types.U64)?
     } else {
         check.NONE
     }
-    task_header(mut w, code, node_ty, wrapper, token, inputs)
+    task_header(mut w, code, node_ty, wrapper, Some(token), inputs)
     if code == 10 {
         // The runtime reports refusal through a null root and available bytes.
         id(mut w, 2)
@@ -1628,7 +1646,7 @@ fn latest_call(
         id(mut w, available)
         byte(mut w, 0)
         let requested = literal(mut w, types.U64, 32)?
-        require_node(mut w, token, result, requested, available)?
+        require_node_ref(mut w, token, result, requested, available)?
     } else {
         if code == 12 {
             id(mut w, 0)
@@ -1654,7 +1672,7 @@ fn latest_call(
     let Some(layout) = declared(c, ids, ty) else {
         return Error(Layout(ty))
     }
-    Ok(store_holder(mut w, layout, output, result_ty, result))
+    Ok(store_holder_ref(mut w, layout, output, result_ty, result))
 }
 
 fn saturated_price(mut w: Writer, price: u32, overflow: u32) -> Result[u32, Issue] {

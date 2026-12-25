@@ -1,12 +1,7 @@
 // A runtime handle that stands for an item is a different type for each item,
-// so its pointee names the item's row. The other three name nothing.
-// Handoff descriptors take every row from `HANDOFF_DESCRIPTOR` down to the items.
-const CORES_TOKEN: u32 = 0xfffffff7
-
-const CAUSE_TOKEN: u32 = 0xfffffffc
-
-const TASK_SET_TOKEN: u32 = 0xfffffff5
-
+// so its pointee names the item's row. Fixed tokens, place/handoff code and
+// descriptor rows, reserved synthetic shapes, and scalar shapes each carry
+// their own typed `SyntheticRow` variant.
 const TASK: u8 = 0
 
 const SENDER: u8 = 1
@@ -23,41 +18,103 @@ const PUBLISHER: u8 = 17
 
 const READER: u8 = 18
 
-const ITEM_KINDS: Inline[u8, 8] = [TASK, SENDER, RECEIVER, LATEST, CLIENT, INBOX, PUBLISHER, READER]
+type ItemKind: plain + key =
+    TaskHandle
+    | SenderHandle
+    | ReceiverHandle
+    | LatestHandle
+    | ClientHandle
+    | InboxHandle
+    | PublisherHandle
+    | ReaderHandle
 
-// The row of such a pointee is worked out from the kind and the item's row,
-// so a layout that is met late cannot move it.
-const ITEM_TOKENS: u32 = 0x80000000
+// The item shape named by an item-carrying runtime handle: either an allocated
+// layout row or a synthetic scalar/code shape for a checked type.
+type ItemRow: plain + key = LayoutItem(u32) | ScalarItem(u32)
 
-const ITEM_ROWS: u32 = 0x4000000
+// Non-layout row and pointee identities across the closed emitter and
+// CoreIR normalizer.
+type SyntheticRow: plain + key =
+    CoresToken
+    | CauseToken
+    | TaskSetToken
+    | RegionToken
+    | BindCode
+    | DispatchCode
+    | DispatchDescriptor
+    | HandoffDescriptor(u32)
+    | RecordShape
+    | FrameBytesShape
+    | ScalarShape(u32)
+    | ItemToken(ItemKind, ItemRow)
 
-fn token_row(kind: u8, item: u32) -> u32 {
-    let mut slot = 0u32
-    for k in 0u64 .. 8 {
-        if ITEM_KINDS[k] == kind {
-            slot = ir.narrow(k)
-        }
+type RowRef: plain + key = LayoutRow(u32) | Synthetic(SyntheticRow)
+
+fn item_kind_wire(kind: ItemKind) -> u8 noalloc {
+    match kind {
+        TaskHandle => TASK,
+        SenderHandle => SENDER,
+        ReceiverHandle => RECEIVER,
+        LatestHandle => LATEST,
+        ClientHandle => CLIENT,
+        InboxHandle => INBOX,
+        PublisherHandle => PUBLISHER,
+        ReaderHandle => READER,
     }
-    let own = if item >= SCALAR_ROW_BASE {
-        item - SCALAR_ROW_BASE + ITEM_ROWS
-    } else {
-        item
-    }
-    ITEM_TOKENS + slot * ITEM_ROWS * 2 + own
 }
 
-fn token_item(row: u32) -> Option[(u8, u32)] {
-    if row < ITEM_TOKENS || row >= ITEM_TOKENS + ITEM_ROWS * 16 {
-        return None
+fn item_kind_from_wire(kind: u8) -> Option[ItemKind] noalloc {
+    match kind {
+        0 => Some(TaskHandle),
+        1 => Some(SenderHandle),
+        2 => Some(ReceiverHandle),
+        3 => Some(LatestHandle),
+        10 => Some(ClientHandle),
+        11 => Some(InboxHandle),
+        17 => Some(PublisherHandle),
+        18 => Some(ReaderHandle),
+        _ => None,
     }
-    let place = row - ITEM_TOKENS
-    let own = place % (ITEM_ROWS * 2)
-    let item = if own >= ITEM_ROWS {
-        own - ITEM_ROWS + SCALAR_ROW_BASE
-    } else {
-        own
+}
+
+fn item_row_ref(item: ItemRow) -> RowRef noalloc {
+    match item {
+        LayoutItem(r) => LayoutRow(r),
+        ScalarItem(ty) => Synthetic(ScalarShape(ty)),
     }
-    Some((ITEM_KINDS[int.widen(place / (ITEM_ROWS * 2))], item))
+}
+
+fn row_as_item(row: RowRef) -> Option[ItemRow] noalloc {
+    match row {
+        LayoutRow(r) => Some(LayoutItem(r)),
+        Synthetic(ScalarShape(ty)) => Some(ScalarItem(ty)),
+        _ => None,
+    }
+}
+
+fn item_token_row(kind: ItemKind, item: RowRef) -> Option[RowRef] noalloc {
+    Some(Synthetic(ItemToken(kind, row_as_item(item)?)))
+}
+
+fn token_row(kind: ItemKind, item: RowRef) -> Result[RowRef, String] {
+    let Some(tok) = item_token_row(kind, item) else {
+        return Error("invalid handle item row")
+    }
+    Ok(tok)
+}
+
+fn token_row_issue(kind: ItemKind, item: RowRef, ty: u32) -> Result[RowRef, Issue] {
+    let Some(tok) = item_token_row(kind, item) else {
+        return Error(Layout(ty))
+    }
+    Ok(tok)
+}
+
+fn token_item(row: RowRef) -> Option[(ItemKind, RowRef)] noalloc {
+    match row {
+        Synthetic(ItemToken(kind, item)) => Some((kind, item_row_ref(item))),
+        _ => None,
+    }
 }
 
 fn handle_item(c: check.Checked, t: u32) -> Option[u32] {
@@ -76,22 +133,32 @@ fn handle_item(c: check.Checked, t: u32) -> Option[u32] {
 
 // The row that the handle type `t` names. A field and the operations on what
 // it holds take it from here.
-fn handle_item_row(c: check.Checked, ids: Indices, t: u32) -> Option[u32] {
+fn handle_item_row(c: check.Checked, ids: Indices, t: u32) -> Option[RowRef] {
     let item = handle_item(c, t)?
     if let types.LatestOf(_) | types.PublisherOf(_) | types.ReaderOf(_) = c.tys[int.widen(t)] {
         return Some(node_payload_row(c, ids, item))
     }
     if let Some(layout) = inline_layout(c, ids, item) {
-        return Some(layout.row)
+        return Some(LayoutRow(layout.row))
     }
     Some(scalar_row(ids, item))
 }
 
-fn handle_token(c: check.Checked, ids: Indices, t: u32) -> Result[u32, Issue] {
-    let (Some(kind), Some(item)) = (normal_handle(c, t), handle_item_row(c, ids, t)) else {
+fn handle_token(c: check.Checked, ids: Indices, t: u32) -> Result[RowRef, Issue] {
+    let (Some(raw_kind), Some(item)) = (normal_handle(c, t), handle_item_row(c, ids, t)) else {
         return Error(Layout(t))
     }
-    Ok(token_row(kind, item))
+    let Some(kind) = item_kind_from_wire(raw_kind) else {
+        return Error(Layout(t))
+    }
+    token_row_issue(kind, item, t)
+}
+
+fn require_task_row(row: Option[RowRef], site: String) -> Result[RowRef, String] {
+    let Some(found) = row else {
+        return Error(ir.cat2("missing task signature row at ", site))
+    }
+    Ok(found)
 }
 
 // The last word of the key names a spawn's callback, and for the other calls
@@ -113,25 +180,29 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
     } else if op >= 181 && op <= 185 {
         posted_signature(c, ids, mut row, mut p, op, x, r, code)?
     } else if op == 72 || op == 73 {
-        shared_signature(c, ids, mut row, mut p, op, x, r)?
+        let node = require_task_row(x, "shared_signature.node")?
+        let payload = require_task_row(r, "shared_signature.payload")?
+        shared_signature(c, ids, mut row, mut p, op, node, payload)?
     } else if source.recipe_operations.task_set_op(op) {
         task_set_signature(c, ids, mut row, mut p, op, r)?
     } else if op == 4 {
+        let item = require_task_row(r, "channel.new")?
         ir.put_bytes(mut row, [1u8, 0, 0, 9, 3, 1])
-        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(SENDER, r))?)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(SenderHandle, item)?)?)
         ir.put_byte(mut row, 1u8)
-        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(RECEIVER, r))?)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(ReceiverHandle, item)?)?)
         ir.put_bytes(mut row, [0u8, 0, 9])
     } else if op == 6 || op == 7 || op == 8 {
+        let item = require_task_row(r, "channel.op")?
         ir.put_bytes(mut row, [2u8, 3])
         let end = if op != 8 {
-            SENDER
+            SenderHandle
         } else {
-            RECEIVER
+            ReceiverHandle
         }
-        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(end, r))?)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(end, item)?)?)
         ir.put_bytes(mut row, [1u8, 1, 1])
-        ir.put_bytes(mut row, normal_shape(c, ids, mut p, r, false)?)
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, item, false)?)
         ir.put_bytes(
             mut row,
             [
@@ -152,13 +223,15 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
             ],
         )
     } else if op == 2 {
+        let token = require_task_row(code, "task.cancel")?
         ir.put_bytes2(mut row, 1u8, 3)
-        index_v14(mut row, pointee_ref(c, ids, mut p, code)?)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token)?)
         ir.put_bytes2(mut row, 1u8, 0)
     } else if op == 143 || op == 144 {
         if op == 143 {
+            let token = require_task_row(code, "task.control")?
             ir.put_bytes2(mut row, 2u8, 3)
-            index_v14(mut row, pointee_ref(c, ids, mut p, code)?)
+            index_v14(mut row, pointee_ref(c, ids, mut p, token)?)
         }
         ir.put_bytes(mut row, b"\x01\x00\x00\x09\x02\x00\x00\x09\x00\x00\x09")
     } else if op == 186 || op == 187 {
@@ -171,7 +244,7 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
             },
             3,
         )
-        let cores = number_row(mut p.pointees, CORES_TOKEN)
+        let cores = number_row_ref(mut p.pointees, Synthetic(CoresToken))
         index_v14(mut row, cores)
         ir.put_byte(mut row, 1u8)
         if op == 186 {
@@ -182,6 +255,9 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
             ir.put_bytes(mut row, b"\x00\x00\x09\x00\x00\x09")
         }
     } else if spawn_op(op) {
+        let arg = require_task_row(x, "task.spawn.arg")?
+        let out = require_task_row(r, "task.spawn.result")?
+        let cb = require_task_row(code, "task.spawn.code")?
         ir.put_byte(
             mut row,
             if op == 188 {
@@ -191,13 +267,13 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
             },
         )
         ir.put_bytes(mut row, [0u8, 0, source.recipe_operations.TASKS, 1, 1])
-        ir.put_bytes(mut row, normal_shape(c, ids, mut p, x, false)?)
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, arg, false)?)
         ir.put_bytes2(mut row, 2u8, 3)
-        normal_pointer_ref(c, ids, mut p, mut row, code, false)?
+        normal_pointer_ref(c, ids, mut p, mut row, cb, false)?
         ir.put_bytes(mut row, b"\x01\x00\x00\x09")
         if op == 188 {
             ir.put_byte(mut row, 3u8)
-            index_v14(mut row, number_row(mut p.pointees, CORES_TOKEN))
+            index_v14(mut row, number_row_ref(mut p.pointees, Synthetic(CoresToken)))
             ir.put_byte(mut row, 1u8)
         }
         ir.put_bytes2(
@@ -209,18 +285,19 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
             },
             1,
         )
-        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TASK, r))?)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TaskHandle, out)?)?)
         ir.put_bytes3(mut row, 0u8, 0, 9)
         if op != 0 {
             ir.put_bytes3(mut row, 0u8, 0, 9)
         }
     } else {
+        let out = require_task_row(r, "task.join")?
         ir.put_bytes2(mut row, 2u8, 3)
-        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TASK, r))?)
+        index_v14(mut row, pointee_ref(c, ids, mut p, token_row(TaskHandle, out)?)?)
         ir.put_bytes3(mut row, 1u8, 1, 1)
-        ir.put_bytes(mut row, normal_shape(c, ids, mut p, r, false)?)
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, out, false)?)
         ir.put_bytes(mut row, b"\x00\x02\x00\x00\x06\x01")
-        index_v14(mut row, number_row(mut p.pointees, CAUSE_TOKEN))
+        index_v14(mut row, number_row_ref(mut p.pointees, Synthetic(CauseToken)))
     }
     ir.put_bytes3(mut row, 0u8, 0, 0)
     if let Some(same) = ir.map_get(p.seen, row) {
@@ -243,9 +320,11 @@ fn latest_signature(
     mut out: Bytes,
     mut p: Plan,
     op: u8,
-    node: u32,
-    token: u32,
+    node_opt: Option[RowRef],
+    token_opt: Option[RowRef],
 ) -> Result[(), String] {
+    let node = require_task_row(node_opt, "latest_signature.node")?
+    let token = require_task_row(token_opt, "latest_signature.token")?
     if op == 10 {
         ir.put_bytes2(mut out, 1u8, 3)
         index_v14(mut out, pointee_ref(c, ids, mut p, node)?)

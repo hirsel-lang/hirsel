@@ -5,8 +5,13 @@ type Writer {
     compact: bool,
     core: CompactBody,
     // The pointee row a plain function or StaticFn value is held through.
-    code_rows: Map[u32, u32],
-    fallible: Map[u32, u32],
+    code_rows: Map[u32, RowRef],
+    fallible: Map[u32, Option[RowRef]],
+    // Layout row count (`next_row(ids)`). Layout rows are `0 .. row_base`;
+    // synthetic rows interned into this writer's buffers start at `row_base`.
+    row_base: u32,
+    synthetics: List[SyntheticRow],
+    synthetic_ids: Map[SyntheticRow, u32],
     values: Bytes,
     slots: Bytes,
     addresses: Bytes,
@@ -104,9 +109,54 @@ type Writer {
     term_sites: List[u32],
 }
 
+fn intern_synthetic(mut w: Writer, row: SyntheticRow) -> u32 {
+    if let Some(id) = ir.map_get(w.synthetic_ids, row) {
+        return ir.dup(id)
+    }
+    let id: u32 = w.row_base + ir.narrow(list.len(w.synthetics))
+    ir.map_insert(mut w.synthetic_ids, row, id)
+    ir.push(mut w.synthetics, row)
+    id
+}
+
+fn intern_row(mut w: Writer, row: RowRef) -> u32 {
+    match row {
+        LayoutRow(r) => r,
+        Synthetic(s) => intern_synthetic(mut w, s),
+    }
+}
+
+fn intern_opt_row(mut w: Writer, row: Option[RowRef]) -> u32 {
+    match row {
+        Some(r) => intern_row(mut w, r),
+        None => check.NONE,
+    }
+}
+
+fn resolve_row(w: Writer, id: u32) -> Option[RowRef] {
+    if id < w.row_base {
+        return Some(LayoutRow(id))
+    }
+    let k: u64 = int.widen(id - w.row_base)
+    if k >= list.len(w.synthetics) {
+        return None
+    }
+    Some(Synthetic(w.synthetics[k]))
+}
+
+fn resolve_opt_row(w: Writer, id: u32) -> Result[Option[RowRef], String] {
+    if id == check.NONE {
+        return Ok(None)
+    }
+    let Some(row) = resolve_row(w, id) else {
+        return Error(normal_site_problem("resolve_opt_row", id))
+    }
+    Ok(Some(row))
+}
+
 fn register(mut w: Writer, ty: u32) -> Result[u32, Issue] {
-    if let Some(row) = row_for(w.code_rows, ty) {
-        return Ok(pointer(mut w, row))
+    if let Some(row) = map.get(w.code_rows, ty) {
+        return Ok(pointer_ref(mut w, ir.dup(row)))
     }
     let n = w.registers
     w.registers += 1
@@ -116,12 +166,17 @@ fn register(mut w: Writer, ty: u32) -> Result[u32, Issue] {
 
 // Hundreds of callers use the writers of a body. Each writer ends in `return`, which keeps it
 // a call: without that, every caller holds a copy of its body.
-fn pointer(mut w: Writer, row: u32) -> u32 {
+fn pointer_ref(mut w: Writer, row: RowRef) -> u32 {
+    let id = intern_row(mut w, row)
     let n = w.registers
     w.registers += 1
     ir.put_byte(mut w.values, 1u8)
-    index_word(mut w.values, row, w.compact)
+    index_word(mut w.values, id, w.compact)
     return n
+}
+
+fn pointer(mut w: Writer, row: u32) -> u32 {
+    return pointer_ref(mut w, LayoutRow(row))
 }
 
 fn block(mut w: Writer) -> u32 {
@@ -232,13 +287,25 @@ fn edge(mut w: Writer, target: u32) {
 }
 
 // The register type of a value stored at a place.
-fn value_type(mut out: Bytes, code_rows: Map[u32, u32], ty: u32) -> Result[(), Issue] {
-    if let Some(row) = row_for(code_rows, ty) {
-        ir.put_bytes2(mut out, 0u8, 1)
-        ir.put_word_le(mut out, row)
+fn put_address_value_type(mut w: Writer, ty: u32) -> Result[(), Issue] {
+    if let Some(row) = map.get(w.code_rows, ty) {
+        let id = intern_row(mut w, ir.dup(row))
+        ir.put_bytes2(mut w.addresses, 0u8, 1)
+        ir.put_word_le(mut w.addresses, id)
         return Ok(())
     }
-    ir.put_bytes3(mut out, 0u8, 0, tag(ty)?)
+    ir.put_bytes3(mut w.addresses, 0u8, 0, tag(ty)?)
+    Ok(())
+}
+
+fn put_slot_value_type(mut w: Writer, ty: u32) -> Result[(), Issue] {
+    if let Some(row) = map.get(w.code_rows, ty) {
+        let id = intern_row(mut w, ir.dup(row))
+        ir.put_bytes2(mut w.slots, 0u8, 1)
+        ir.put_word_le(mut w.slots, id)
+        return Ok(())
+    }
+    ir.put_bytes3(mut w.slots, 0u8, 0, tag(ty)?)
     Ok(())
 }
 
@@ -268,10 +335,11 @@ fn path(mut w: Writer, base: u8, root: u32, field: Option[u8]) -> u32 {
     dst
 }
 
-fn declared_place(mut w: Writer, base: u8, root: u32, row: u32) -> u32 {
+fn declared_place_ref(mut w: Writer, base: u8, root: u32, row: RowRef) -> u32 {
     let dst = path(mut w, base, root, None)
+    let id = intern_row(mut w, row)
     if w.compact || w.normal {
-        bind_row(mut w.core.address_rows, dst, row)
+        bind_row(mut w.core.address_rows, dst, id)
     }
     if w.normal {
         let home = match base {
@@ -290,45 +358,54 @@ fn declared_place(mut w: Writer, base: u8, root: u32, row: u32) -> u32 {
     index_word(
         mut w.addresses,
         if w.compact {
-            w.core.shapes[int.widen(row)]
+            w.core.shapes[int.widen(id)]
         } else {
-            row
+            id
         },
         w.compact,
     )
     dst
 }
 
+fn declared_place(mut w: Writer, base: u8, root: u32, row: u32) -> u32 {
+    declared_place_ref(mut w, base, root, LayoutRow(row))
+}
+
 fn place(mut w: Writer, base: u8, root: u32, field: Option[u8], ty: u32) -> Result[u32, Issue] {
     let dst = path(mut w, base, root, field)
-    value_type(mut w.addresses, w.code_rows, ty)?
+    put_address_value_type(mut w, ty)?
     Ok(dst)
 }
 
-fn declared_slot(mut w: Writer, row: u32, size: u64) -> u32 {
+fn declared_slot_ref(mut w: Writer, row: RowRef, size: u64) -> u32 {
+    let raw = intern_row(mut w, row)
     let n = w.places
     w.places += 1
     ir.put_byte(mut w.slots, 1u8)
     index_word(
         mut w.slots,
         if w.compact {
-            w.core.shapes[int.widen(row)]
+            w.core.shapes[int.widen(raw)]
         } else {
-            row
+            raw
         },
         w.compact,
     )
     w.held += size
     op(mut w, 14)
     id(mut w, n)
-    declared_place(mut w, 0, n, row)
+    declared_place_ref(mut w, 0, n, row)
+}
+
+fn declared_slot(mut w: Writer, row: u32, size: u64) -> u32 {
+    declared_slot_ref(mut w, LayoutRow(row), size)
 }
 
 fn slot(mut w: Writer, ty: u32) -> Result[u32, Issue] {
     let n = w.places
     w.places += 1
-    value_type(mut w.slots, w.code_rows, ty)?
-    w.held += if option.is_some(row_for(w.code_rows, ty)) {
+    put_slot_value_type(mut w, ty)?
+    w.held += if option.is_some(map.get(w.code_rows, ty)) {
         8u64
     } else if ty == types.BOOL {
         1u64
@@ -358,13 +435,16 @@ fn write(mut w: Writer, at: u32, value: u32) {
     return
 }
 
-fn writer(base: u32) -> Writer {
+fn writer(base: u32, row_base: u32) -> Writer {
     Writer(
         normal: false,
         compact: false,
         core: empty_core(),
         code_rows: map.new(),
         fallible: map.new(),
+        row_base: row_base,
+        synthetics: ir.empty_list(),
+        synthetic_ids: map.new(),
         values: ir.empty_list(),
         slots: ir.empty_list(),
         addresses: ir.empty_list(),
@@ -525,7 +605,7 @@ fn enter(
             }
             pointer(mut w, row)
         } else if let Some(row) = code_row(ids, t) {
-            pointer(mut w, row)
+            pointer_ref(mut w, row)
         } else {
             value_register(c, mut w, t)?
         }
@@ -589,7 +669,7 @@ fn lower_body(
     normal: bool,
     unchecked: bool,
 ) -> Result[Writer, Issue] {
-    let mut w = writer(base)
+    let mut w = writer(base, next_row(ids))
     w.normal = normal
     w.code_rows = ir.dup(ids.code_rows)
     w.fallible = ir.dup(ids.fallible)

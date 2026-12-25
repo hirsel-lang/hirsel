@@ -119,7 +119,7 @@ fn capture_layout(
             scope_signature(c, mut ids, t)?
             continue
         }
-        if ids.normal && option.is_some(row_for(ids.descriptor_rows, t)) {
+        if ids.normal && option.is_some(map.get(ids.descriptor_rows, t)) {
             continue
         }
         if option.is_none(declared(c, ids, t)) {
@@ -133,10 +133,10 @@ fn capture_layout(
     let layout = scope_record(mut ids, fields * 8, fields * 8, ir.narrow(fields), 4)
     for k in 0u64 .. fields {
         let t = carried[k]
-        let row = if let Some(r) = frame_code(c, ids, t) {
-            r
-        } else {
-            pointee(c, ids, t)?
+        let row = match frame_code(c, ids, t) {
+            Some(LayoutRow(r)) => r,
+            Some(Synthetic(_)) => 0u32,
+            None => pointee(c, ids, t)?,
         }
         ir.put_word_le(mut ids.tables, k * 8)
         ir.put_byte(mut ids.tables, 27u8)
@@ -147,29 +147,38 @@ fn capture_layout(
     Ok(())
 }
 
-fn pointer_field(mut w: Writer, kind: u8, base: u32, k: u64, row: u32) -> u32 {
+fn pointer_field_ref(mut w: Writer, kind: u8, base: u32, k: u64, row: RowRef) -> u32 {
     let dst = w.paths
     w.paths += 1
+    let raw = intern_row(mut w, row)
     ir.put_byte(mut w.addresses, kind)
     ir.put_word_le(mut w.addresses, base)
     ir.put_word_le(mut w.addresses, 1u32)
     ir.put_byte(mut w.addresses, 1u8)
     ir.put_word_le(mut w.addresses, ir.narrow::[u64, u32](k))
     ir.put_bytes2(mut w.addresses, 0u8, 1)
-    ir.put_word_le(mut w.addresses, row)
+    ir.put_word_le(mut w.addresses, raw)
     op(mut w, 11)
     id(mut w, dst)
     byte(mut w, 0)
     return dst
 }
 
-fn address_of(mut w: Writer, at: u32, row: u32) -> u32 {
-    let v = pointer(mut w, row)
+fn pointer_field(mut w: Writer, kind: u8, base: u32, k: u64, row: u32) -> u32 {
+    pointer_field_ref(mut w, kind, base, k, LayoutRow(row))
+}
+
+fn address_of_ref(mut w: Writer, at: u32, row: RowRef) -> u32 {
+    let v = pointer_ref(mut w, row)
     bind_row(mut w.origins, v, at)
     op(mut w, 18)
     id(mut w, v)
     id(mut w, at)
     return v
+}
+
+fn address_of(mut w: Writer, at: u32, row: u32) -> u32 {
+    address_of_ref(mut w, at, LayoutRow(row))
 }
 
 fn make_closure(
@@ -187,11 +196,11 @@ fn make_closure(
         return Error(Unbound(lift))
     }
     let row = if let Some((_, actual)) = ir.map_get(ids.captures, lift) {
-        ir.dup(actual)
+        LayoutRow(ir.dup(actual))
     } else {
         code_ty
     }
-    let code = pointer(mut w, row)
+    let code = pointer_ref(mut w, row)
     op(mut w, 2)
     id(mut w, code)
     id(mut w, function)
@@ -249,7 +258,7 @@ fn make_closure(
                 let value = local(w, key)?
                 // A normal frame holds a captured plain fn value itself.
                 if let Some(row) = frame_code(c, ids, t) {
-                    let field = pointer_field(mut w, 2, home, field_index, row)
+                    let field = pointer_field_ref(mut w, 2, home, field_index, row)
                     write(mut w, field, value)
                     continue
                 }
@@ -462,11 +471,11 @@ fn closure_pair(mut w: Writer, layout: Fixed, output: u32, code: u32, env: u32) 
 }
 
 // The code or descriptor row of a plain fn or StaticFn value a normal scope frame holds in place.
-fn frame_code(c: check.Checked, ids: Indices, t: u32) -> Option[u32] {
+fn frame_code(c: check.Checked, ids: Indices, t: u32) -> Option[RowRef] {
     if !ids.normal {
         return None
     }
-    if let Some(row) = row_for(ids.descriptor_rows, t) {
+    if let Some(row) = map.get(ids.descriptor_rows, t) {
         return Some(ir.dup(row))
     }
     if types.callable_scope(c.tys, t) != Some(source.syntax.PLAIN) {
@@ -516,8 +525,8 @@ fn open_captures(
         let field_index = slot_index
         slot_index += 1
         if let Some(row) = frame_code(c, ids, t) {
-            let field = pointer_field(mut w, 1, env, field_index, row)
-            let code = pointer(mut w, row)
+            let field = pointer_field_ref(mut w, 1, env, field_index, row)
+            let code = pointer_ref(mut w, row)
             op(mut w, 12)
             id(mut w, code)
             id(mut w, field)
@@ -616,7 +625,7 @@ fn allocate_environment(mut w: Writer, frame: CaptureLayout) -> Result[u32, Issu
     allocate_node(
         mut w,
         frame.row,
-        frame.payload.row,
+        LayoutRow(frame.payload.row),
         frame.payload.size + 8,
         frame.payload.logical,
         1,
@@ -628,12 +637,13 @@ fn allocate_environment(mut w: Writer, frame: CaptureLayout) -> Result[u32, Issu
 const LAYOUT: u8 = 58
 
 // The bytes of an owned node of `row`, after `prefix` bytes of header.
-fn node_size(mut w: Writer, row: u32, prefix: u64) -> Result[u32, Issue] {
+fn node_size(mut w: Writer, row: RowRef, prefix: u64) -> Result[u32, Issue] {
     let size = register(mut w, types.U64)?
+    let row_id = intern_row(mut w, row)
     op(mut w, LAYOUT)
     id(mut w, size)
     byte(mut w, 2)
-    id(mut w, row)
+    id(mut w, row_id)
     operand_bits(mut w, prefix)
     Ok(size)
 }
@@ -654,7 +664,7 @@ fn sequence_stride(mut w: Writer, item: Fixed) -> Result[u32, Issue] {
 fn allocate_node(
     mut w: Writer,
     node_ty: u32,
-    payload: u32,
+    payload: RowRef,
     physical: u64,
     logical: u64,
     kind: u8,
@@ -676,12 +686,13 @@ fn allocate_node(
     let price = literal(mut w, types.U64, logical)?
     let node = pointer(mut w, node_ty)
     let available = register(mut w, types.U64)?
+    let payload_id = intern_row(mut w, payload)
     op(mut w, 19)
     id(mut w, node)
     id(mut w, available)
     byte(mut w, 0)
     byte(mut w, kind)
-    id(mut w, payload)
+    id(mut w, payload_id)
     byte(mut w, 0)
     id(mut w, price)
     byte(mut w, 0)
@@ -694,14 +705,14 @@ fn allocate_node(
     Ok(node)
 }
 
-fn require_node(
+fn require_node_ref(
     mut w: Writer,
-    node_ty: u32,
+    node_ty: RowRef,
     node: u32,
     price: u32,
     available: u32,
 ) -> Result[(), Issue] {
-    let null = pointer(mut w, node_ty)
+    let null = pointer_ref(mut w, node_ty)
     op(mut w, 0)
     id(mut w, null)
     operand_bits(mut w, 0)
@@ -719,10 +730,21 @@ fn require_node(
     Ok(())
 }
 
-fn environment_payload(mut w: Writer, env: u32, row: u32) -> u32 {
+fn require_node(
+    mut w: Writer,
+    node_ty: u32,
+    node: u32,
+    price: u32,
+    available: u32,
+) -> Result[(), Issue] {
+    require_node_ref(mut w, LayoutRow(node_ty), node, price, available)
+}
+
+fn environment_payload_ref(mut w: Writer, env: u32, row: RowRef) -> u32 {
     let dst = w.paths
+    let raw = intern_row(mut w, row)
     if w.normal {
-        bind_row(mut w.core.address_rows, dst, row)
+        bind_row(mut w.core.address_rows, dst, raw)
     }
     w.paths += 1
     ir.put_byte(mut w.addresses, 1u8)
@@ -731,11 +753,15 @@ fn environment_payload(mut w: Writer, env: u32, row: u32) -> u32 {
     ir.put_byte(mut w.addresses, 1u8)
     ir.put_word_le(mut w.addresses, 1u32)
     ir.put_byte(mut w.addresses, 1u8)
-    ir.put_word_le(mut w.addresses, row)
+    ir.put_word_le(mut w.addresses, raw)
     op(mut w, 11)
     id(mut w, dst)
     byte(mut w, 0)
     dst
+}
+
+fn environment_payload(mut w: Writer, env: u32, row: u32) -> u32 {
+    environment_payload_ref(mut w, env, LayoutRow(row))
 }
 
 // The local `key` at `from` no longer owns its closure.
