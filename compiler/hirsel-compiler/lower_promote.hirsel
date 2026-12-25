@@ -114,16 +114,16 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
         _ => false,
     }
     let forwarded = slots && pr_local_slots(mut w)
-    let mut trimmed = if !thread && !pre_bool && !direct && !promoted && !forwarded {
-        pr_trim_counted(mut w, take uses)
-    } else {
-        let counts = pr_uses(w)
-        pr_trim_counted(mut w, take counts)
-    }
+    let have_uses = !thread && !pre_bool && !direct && !promoted && !forwarded
+    let (mut trimmed, uses_valid) = pr_trim_into(mut w, mut uses, have_uses)
     let mut rethreaded = false
     let mut post_bool = false
     if promoted || forwarded {
-        let mut u2 = pr_uses(w)
+        let mut u2 = if uses_valid {
+            take uses
+        } else {
+            pr_uses(w)
+        }
         post_bool = match view k.flow {
             Some(f) => pr_bool_tests(mut w, f, mut u2),
             None => false,
@@ -142,8 +142,8 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
         }
         if rethreaded {
             let _ = know_flow(w, mut k)
-            let counts = pr_uses(w)
-            if pr_trim_counted(mut w, take counts) {
+            let (t2, _) = pr_trim_into(mut w, mut u2, false)
+            if t2 {
                 trimmed = true
             }
         }
@@ -309,7 +309,60 @@ fn pr_count(b: ir.Body, mut defs: List[u64]) -> List[u64] {
     pr_counts(b, mut defs, true)
 }
 
-fn pr_counts(b: ir.Body, mut defs: List[u64], collect: bool) -> List[u64] {
+fn pr_term_direct_uses(b: ir.Body, t: u64, mut count: List[u64]) {
+    match b.blocks[t].term {
+        ir.Branch(condition: c, ..) => pr_read(mut count, ir.value_name(c)),
+        ir.Switch(value: v, ..) => pr_read(mut count, ir.value_name(v)),
+        ir.Raise(cause: cause, ..) => match cause {
+            ir.Fail(a) => pr_read(mut count, ir.address_name(b, a)),
+            ir.Unwrap(Some(a)) => pr_read(mut count, ir.address_name(b, a)),
+            ir.Assert(text: tx, left: l, right: r, ..) => {
+                pr_read(mut count, ir.address_name(b, tx))
+                pr_read(mut count, ir.address_name(b, l))
+                pr_read(mut count, ir.address_name(b, r))
+            }
+            ir.Capacity(requested: q, available: a) => {
+                pr_read(mut count, ir.value_name(q))
+                pr_read(mut count, ir.value_name(a))
+            }
+            ir.Unwrap(None) | ir.Bounds | ir.Recorded | ir.Stack => {}
+        },
+        ir.Return(r) => {
+            for i in int.widen(r.start) .. ir.end(r) {
+                pr_read(mut count, ir.value_name(b.pool[i]))
+            }
+        }
+        ir.Jump(_) | ir.Propagate | ir.Unreachable => {}
+    }
+}
+
+fn pr_edge_arg_uses(b: ir.Body, e: ir.EdgeId, mut count: List[u64]) {
+    let edge = b.edges[int.widen(e.id)]
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        pr_read(mut count, ir.value_name(b.pool[i]))
+    }
+}
+
+fn pr_add_term_edge_uses(b: ir.Body, mut count: List[u64]) {
+    for t in 0u64 .. list.len(b.blocks) {
+        match b.blocks[t].term {
+            ir.Jump(e) => pr_edge_arg_uses(b, e, mut count),
+            ir.Branch(yes: y, no: n, ..) => {
+                pr_edge_arg_uses(b, y, mut count)
+                pr_edge_arg_uses(b, n, mut count)
+            }
+            ir.Switch(arms: arms, otherwise: o, ..) => {
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    pr_edge_arg_uses(b, b.arms[i].edge, mut count)
+                }
+                pr_edge_arg_uses(b, o, mut count)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pr_counts_core(b: ir.Body, mut defs: List[u64], collect: bool, with_edges: bool) -> List[u64] {
     let mut count: List[u64] = ir.empty_list()
     ir.fill(mut count, ir.names(b), 0)
     let mut uses: List[u64] = list.with_capacity(list.len(b.addresses) + list.len(b.args))
@@ -349,8 +402,29 @@ fn pr_counts(b: ir.Body, mut defs: List[u64], collect: bool) -> List[u64] {
             ir.Call(..) => ir.operands(b, inst, mut uses, mut defs),
         }
     }
-    for t in 0u64 .. list.len(b.blocks) {
-        ir.terminator_uses(b, t, mut uses)
+    if with_edges {
+        for t in 0u64 .. list.len(b.blocks) {
+            match b.blocks[t].term {
+                ir.Jump(e) => pr_edge_arg_uses(b, e, mut count),
+                ir.Branch(condition: c, yes: y, no: n) => {
+                    pr_read(mut count, ir.value_name(c))
+                    pr_edge_arg_uses(b, y, mut count)
+                    pr_edge_arg_uses(b, n, mut count)
+                }
+                ir.Switch(value: v, arms: arms, otherwise: o) => {
+                    pr_read(mut count, ir.value_name(v))
+                    for i in int.widen(arms.start) .. ir.end(arms) {
+                        pr_edge_arg_uses(b, b.arms[i].edge, mut count)
+                    }
+                    pr_edge_arg_uses(b, o, mut count)
+                }
+                _ => pr_term_direct_uses(b, t, mut count),
+            }
+        }
+    } else {
+        for t in 0u64 .. list.len(b.blocks) {
+            pr_term_direct_uses(b, t, mut count)
+        }
     }
     for a in 0u64 .. list.len(b.addresses) {
         ir.address_operands(b, ir.AddressId(id: ir.narrow(a)), mut uses)
@@ -359,6 +433,10 @@ fn pr_counts(b: ir.Body, mut defs: List[u64], collect: bool) -> List[u64] {
         pr_read(mut count, u)
     }
     count
+}
+
+fn pr_counts(b: ir.Body, mut defs: List[u64], collect: bool) -> List[u64] {
+    pr_counts_core(b, mut defs, collect, true)
 }
 
 fn pr_param_index(b: ir.Body, t: u64, v: ir.ValueId) -> u64 {
@@ -1826,40 +1904,40 @@ fn pr_keep(mut pool: List[ir.ValueId], uses: List[u64], ps: ir.Range, args: ir.R
     ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(pool) - start))
 }
 
-fn pr_trim_counted(mut w: ir.Body, take uses: List[u64]) -> bool {
-    let mut trim: List[bool] = ir.empty_list()
-    ir.fill(mut trim, list.len(w.blocks), false)
-    let mut changed = false
-    for t in 1u64 .. list.len(w.blocks) {
-        let ps = w.blocks[t].params
-        for i in int.widen(ps.start) .. ir.end(ps) {
-            if uses[ir.value_name(w.pool[i])] == 0 {
-                trim[t] = true
-                changed = true
-                break
-            }
+fn pr_has_join_params(b: ir.Body) -> bool {
+    for t in 1u64 .. list.len(b.blocks) {
+        if b.blocks[t].params.len != 0 {
+            return true
         }
     }
-    if changed {
-        for e in 0u64 .. list.len(w.edges) {
-            let edge = w.edges[e]
-            let t: u64 = int.widen(edge.target.id)
-            let ps = w.blocks[t].params
-            if !trim[t] {
-                continue
+    false
+}
+
+fn pr_mark_term_edges(b: ir.Body) -> List[bool] {
+    let mut used: List[bool] = ir.empty_list()
+    ir.fill(mut used, list.len(b.edges), false)
+    for t in 0u64 .. list.len(b.blocks) {
+        match b.blocks[t].term {
+            ir.Jump(e) => {
+                used[int.widen(e.id)] = true
             }
-            w.edges[e].args = pr_keep(mut w.pool, uses, ps, edge.args)
-        }
-        for t in 1u64 .. list.len(w.blocks) {
-            if trim[t] {
-                let ps = w.blocks[t].params
-                w.blocks[t].params = pr_keep(mut w.pool, uses, ps, ps)
+            ir.Branch(yes: y, no: n, ..) => {
+                used[int.widen(y.id)] = true
+                used[int.widen(n.id)] = true
             }
+            ir.Switch(arms: arms, otherwise: o, ..) => {
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    used[int.widen(b.arms[i].edge.id)] = true
+                }
+                used[int.widen(o.id)] = true
+            }
+            _ => {}
         }
-        uses = pr_uses(w)
     }
-    // Keep bounds checks and indirect reads. Trim dead padding constants
-    // in task bodies only, preserving the layout of serial arithmetic loops.
+    used
+}
+
+fn pr_trim_insts(mut w: ir.Body, mut uses: List[u64]) -> bool {
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(w.insts), false)
     let mut removed = false
@@ -1887,7 +1965,141 @@ fn pr_trim_counted(mut w: ir.Body, take uses: List[u64]) -> bool {
     if removed {
         pr_apply(mut w, ir.empty_list(), gone)
     }
-    changed || removed
+    removed
+}
+
+fn pr_trim_into(mut w: ir.Body, mut uses: List[u64], have_uses: bool) -> (bool, bool) {
+    if !pr_has_join_params(w) {
+        if !have_uses {
+            uses = pr_uses(w)
+        }
+        let removed = pr_trim_insts(mut w, mut uses)
+        return (removed, !removed)
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    uses = pr_counts_core(w, mut defs, false, false)
+    let mut any_candidate = false
+    for t in 1u64 .. list.len(w.blocks) {
+        let ps = w.blocks[t].params
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            if uses[ir.value_name(w.pool[i])] == 0 {
+                any_candidate = true
+                break
+            }
+        }
+        if any_candidate {
+            break
+        }
+    }
+    if !any_candidate {
+        pr_add_term_edge_uses(w, mut uses)
+        let removed = pr_trim_insts(mut w, mut uses)
+        return (removed, !removed)
+    }
+    let used_edges = pr_mark_term_edges(w)
+    let mut pid: List[u64] = ir.empty_list()
+    ir.fill(mut pid, int.widen(w.values), PR_NONE)
+    let mut live: List[bool] = ir.empty_list()
+    let mut work: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(w.blocks) {
+        let ps = w.blocks[t].params
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            let vn = ir.value_name(w.pool[i])
+            let p = list.len(live)
+            pid[vn] = p
+            let seed = t == 0 || uses[vn] != 0
+            ir.push(mut live, seed)
+            if seed {
+                ir.push(mut work, p)
+            }
+        }
+    }
+    let mut head: List[u64] = ir.empty_list()
+    ir.fill(mut head, list.len(live), PR_NONE)
+    let mut link_src: List[u64] = ir.empty_list()
+    let mut link_next: List[u64] = ir.empty_list()
+    for e in 0u64 .. list.len(w.edges) {
+        if !used_edges[e] {
+            continue
+        }
+        let edge = w.edges[e]
+        let t: u64 = int.widen(edge.target.id)
+        let ps = w.blocks[t].params
+        for i in 0u64 .. int.widen(edge.args.len) {
+            let src_p = pid[ir.value_name(w.pool[int.widen(edge.args.start) + i])]
+            if src_p == PR_NONE || live[src_p] {
+                continue
+            }
+            let dst_p = pid[ir.value_name(w.pool[int.widen(ps.start) + i])]
+            if dst_p == src_p {
+                continue
+            }
+            let link = list.len(link_src)
+            ir.push(mut link_src, src_p)
+            ir.push(mut link_next, head[dst_p])
+            head[dst_p] = link
+        }
+    }
+    while let Some(dst_p) = ir.pop(mut work) {
+        let mut link = head[dst_p]
+        while link != PR_NONE {
+            let src_p = link_src[link]
+            if !live[src_p] {
+                live[src_p] = true
+                ir.push(mut work, src_p)
+            }
+            link = link_next[link]
+        }
+    }
+    let mut trim: List[bool] = ir.empty_list()
+    ir.fill(mut trim, list.len(w.blocks), false)
+    let mut changed = false
+    for t in 1u64 .. list.len(w.blocks) {
+        let ps = w.blocks[t].params
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            if !live[pid[ir.value_name(w.pool[i])]] {
+                trim[t] = true
+                changed = true
+                break
+            }
+        }
+    }
+    if changed {
+        for t in 1u64 .. list.len(w.blocks) {
+            if !trim[t] {
+                continue
+            }
+            let ps = w.blocks[t].params
+            for i in int.widen(ps.start) .. ir.end(ps) {
+                let vn = ir.value_name(w.pool[i])
+                uses[vn] = if live[pid[vn]] {
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+        for e in 0u64 .. list.len(w.edges) {
+            let edge = w.edges[e]
+            let t: u64 = int.widen(edge.target.id)
+            if !trim[t] {
+                continue
+            }
+            let ps = w.blocks[t].params
+            w.edges[e].args = pr_keep(mut w.pool, uses, ps, edge.args)
+        }
+        for t in 1u64 .. list.len(w.blocks) {
+            if trim[t] {
+                let ps = w.blocks[t].params
+                w.blocks[t].params = pr_keep(mut w.pool, uses, ps, ps)
+            }
+        }
+        uses = pr_uses(w)
+    } else {
+        pr_add_term_edge_uses(w, mut uses)
+    }
+    let removed = pr_trim_insts(mut w, mut uses)
+    (changed || removed, !removed)
 }
 
 // A freshly settled owner can be moved straight into another call. If its
