@@ -65,7 +65,10 @@ step() {
   if (( status )); then
     head -n 50 -- "$errs" > "$errs.head"
     tail -n +51 -- "$errs" | tail -n 200 > "$errs.tail"
-    vopr failure "$run" "$phase" "$status" "$errs.head" "$errs.tail" -- "$@" || true
+    vopr failure "$run" "$phase" "$status" "$errs.head" "$errs.tail" -- "$@" || {
+      echo "vopr: cannot record the $phase failure (exit $status)" >&2
+      status=2
+    }
   fi
   rm -f -- "$errs" "$errs.head" "$errs.tail"
   return "$status"
@@ -239,18 +242,19 @@ shard() {
     --prefix "nightly-s$shard" --minutes "$minutes" \
     --first-seed "$first" --stop-seed "$(( first + (1 << 32) - 1 ))") || sweep_status=$?
   # Each batch merged one coverage profile per law group; fold them into the shard's.
-  # Coverage never changes the night's status.
   shopt -s nullglob
   local -A groups=()
-  local profile name
+  local profile name merge_status=0
   for profile in "$scratch"/*.coverage/*.json; do
     groups[$(basename "$profile")]+=" $profile"
   done
   mkdir -p "$run/coverage"
   for name in "${!groups[@]}"; do
     # shellcheck disable=SC2086 # one word per batch profile
-    (cd "$run/coverage" && "$compiler" coverage merge ${groups[$name]} -o "$name") >/dev/null \
-      || echo "coverage ${name%.json}: merge failed" >&2
+    (cd "$run/coverage" && "$compiler" coverage merge ${groups[$name]} -o "$name") >/dev/null || {
+      echo "coverage ${name%.json}: merge failed" >&2
+      merge_status=2
+    }
   done
   local batches=("$run"/*.jsonl.gz)
   shopt -u nullglob
@@ -262,6 +266,7 @@ shard() {
   else
     phase=finished
     (( status )) || status=$sweep_status
+    (( status )) || status=$merge_status
   fi
   exit "$status"
 }
