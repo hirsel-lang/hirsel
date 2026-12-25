@@ -1193,7 +1193,7 @@ fn checkpoint_retained_base_local_overrides_base_and_touch_before_fault() -> Res
         tails: list.new(),
     )
     let mut pins = pager.empty_tiered_pins(root, 4096)
-    map.insert(mut pins.frames, key1, arc.share(local_f1))
+    assert(pager.tiered_install_pin(mut pins, root, map.new(), local_f1)?)
     pager.checkpoint_retain_lent(mut pins, Some(arc.share(cache)))
 
     // 1. Local overrides base for key1; base resolves key2; absent key3 misses.
@@ -1312,12 +1312,7 @@ fn checkpoint_retained_base_install_identity_root_change_and_stability() -> Resu
     )
     let mut pins = pager.empty_tiered_pins(root, 4096)
 
-    // First miss retains cache1 without copying decoded into pins.frames.
-    let lent1 = lent_frames(Some(latest.handle(slot)), primary, pins)
-    if option.is_none(lent1) {
-        fail("retained base: expected matching cache1 on initial look")
-    }
-    pager.checkpoint_retain_lent(mut pins, take lent1)
+    pager.checkpoint_sync(mut pins, Some(latest.handle(slot)), primary)
     if map.len(pins.frames) != 0
         || !pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key1) {
         fail("retained base: retain must not copy decoded into local frames")
@@ -1325,10 +1320,7 @@ fn checkpoint_retained_base_install_identity_root_change_and_stability() -> Resu
 
     // Mid-retry publication stability: publishing cache2 does not swap base.
     latest.publish(slot, arc.share(cache2))
-    if option.is_some(lent_frames(Some(latest.handle(slot)), primary, pins)) {
-        fail("retained base: lent_frames must return None while base is retained")
-    }
-    pager.checkpoint_retain_lent(mut pins, Some(arc.share(cache2)))
+    pager.checkpoint_sync(mut pins, Some(latest.handle(slot)), primary)
     if pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key2) {
         fail("retained base: mid-retry publication leaked key2 into retained base")
     }
@@ -1363,18 +1355,123 @@ fn checkpoint_retained_base_install_identity_root_change_and_stability() -> Resu
         fail("retained base: tiered_reset_pins did not drop retained base on root change")
     }
 
-    // Hydration / checkpoint_sync_base drops retained base even when root_stamp is unchanged.
     pager.checkpoint_retain_lent(mut pins, Some(arc.share(cache1)))
     let resident = pages.resident_page_tree(primary, arc.share(empty_page))
-    pager.checkpoint_sync_base(mut pins, resident)
+    pager.checkpoint_sync(mut pins, Some(latest.handle(slot)), resident)
     if pager.tiered_visible_contains(pager.tiered_pins_visible(pins), key1) {
-        fail("retained base: checkpoint_sync_base did not drop base after hydration")
+        fail("retained base: hydration did not drop base after hydration")
     }
 
-    // Retirement: retired cache never matches lent_frames.
-    latest.publish(slot, arc.new(pages.retired_checkpoint_read_cache()))
-    if option.is_some(lent_frames(Some(latest.handle(slot)), primary, pins)) {
+    pages.retire_checkpoint_read_cache(slot)
+    let mut fresh = pager.empty_tiered_pins(root, 4096)
+    pager.checkpoint_sync(mut fresh, Some(latest.handle(slot)), primary)
+    if option.is_some(fresh.checkpoint) {
         fail("retained base: retired cache must not be lent")
     }
     Ok(())
+}
+
+@test
+fn mixed_checkpoint_pins_survive_tiered_eviction() -> Result[(), Error] {
+    let root = pager.TieredPinRoot(
+        domain: MemoryOpen,
+        branch: 0,
+        generation: 7,
+        root_stamp: 1,
+        tails: list.new(),
+    )
+    let key = (7u64, 2120u64)
+    let cache = l70_checkpoint_cache_with(
+        StoreId(hi: 9, lo: 10),
+        cache_law_root(7),
+        [(key, l70_cache_frame(1))],
+    )
+    for capacity in 1u64 .. 5 {
+        let partition = 1049u64 * capacity
+        let mut pins = pager.empty_tiered_pins(root, partition)
+        for stamp in 3u64 .. 3 + capacity {
+            assert(pager.tiered_install_pin(mut pins, root, map.new(), l70_cache_frame(stamp))?)
+        }
+        let mut mixed = pager.tiered_carry_pins(take pins, root, partition, 0)
+        pager.checkpoint_retain_lent(mut mixed, Some(arc.share(cache)))
+        assert(pager.checkpoint_install_pin(mut mixed, root, l70_cache_frame(2))?)
+        assert(pager.checkpoint_install_pin(mut mixed, root, l70_cache_frame(3))?)
+        for step in 0u64 .. capacity + 2 {
+            let slots = pager.tiered_pin_order(mixed)
+            assert(map.len(mixed.frames) == capacity && list.len(slots) == capacity)
+            assert(mixed.retained == partition && pager.tiered_partition(mixed) == partition)
+            for i in 0 .. capacity {
+                let stamp = 3 + i + order.min(step, capacity)
+                let expected = if step > capacity && i + 1 == capacity {
+                    stamp + 1
+                } else {
+                    stamp
+                }
+                assert(option.unwrap(map.get(mixed.frames, slots[i])).identity.stamp == expected)
+            }
+            for stamp in 1u64 .. 4 {
+                let attempt = pager.tiered_attempt(Bounded(1049), 0)
+                let frame = pager.tiered_resolve_cold_visible(
+                    attempt,
+                    pager.tiered_pins_visible(mixed),
+                    l70_cache_target(stamp),
+                )?
+                assert(option.unwrap(frame).identity.stamp == stamp)
+            }
+            assert(
+                pager.tiered_install_pin(
+                    mut mixed,
+                    root,
+                    map.new(),
+                    l70_cache_frame(3 + capacity + step),
+                )?,
+            )
+        }
+        let carried = pager.tiered_carry_pins(take mixed, root, partition, 0)
+        assert(option.is_none(carried.checkpoint))
+        assert(!pager.tiered_visible_contains(pager.tiered_pins_visible(carried), key))
+    }
+    Ok(())
+}
+
+@test
+fn tiered_plan_siblings_keep_only_the_current_seek() {
+    for upper in [false, true] {
+        let attempt = pager.tiered_attempt(Bounded(65536), 0)
+        pager.tiered_gather(attempt, true)
+        pager.tiered_seek(attempt, SeekKey(types.key_word(41)))
+        attempt_law_miss(attempt, 1)
+        attempt_law_miss(attempt, 2)
+        attempt_law_miss(attempt, 3)
+        pager.tiered_seek(attempt, SeekKey(types.key_word(42)))
+        attempt_law_miss(attempt, 4)
+        pager.tiered_seek(
+            attempt,
+            if upper {
+                SeekUpper
+            } else {
+                SeekOperation
+            },
+        )
+        attempt_law_miss(attempt, 5)
+        let state = pager.tiered_finish(take attempt)
+        let AttemptLatched(LatchedTieredMiss(miss)) = view state.record.phase else {
+            fail("expected a batched tiered miss")
+        }
+        assert(list.len(miss.paths) == 3)
+        for i in 0u64 .. 3 {
+            assert(format.tiered_frame_id(miss.paths[i].target).stamp == i + 2)
+            assert(
+                miss.paths[i].key
+                    == types.key_word(
+                        if i == 2 {
+                            42u64
+                        } else {
+                            41u64
+                        },
+                    ),
+            )
+        }
+        assert(state.touched_bytes == 4 * 1049)
+    }
 }

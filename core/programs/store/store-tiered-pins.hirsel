@@ -17,21 +17,26 @@ pkg type TieredTailRoot: key + shareable + send {
     root_stamp: u64
 }
 
-pkg type TieredPins: shareable + send {
-    root: TieredPinRoot,
-    frames: Map[TieredCacheKey, Arc[format.TieredFrame]],
-    // Immutable checkpoint cache snapshot retained on a cold look's first miss
-    // so retries resolve local `frames` first and fall back here without
-    // copying `decoded` or swapping in a later publication mid-retry.
-    checkpoint_base: Option[Arc[pages.CheckpointReadCache]],
-    // The pins in eviction order from `head` on, oldest first: first the
-    // `carried` frames a Reader's earlier reads left in its map (§13.3 "The
-    // Reader's pin map"), then the read's own. Slots before `head` are spent.
+pkg type PinFrames = Map[TieredCacheKey, Arc[format.TieredFrame]]
+
+pkg opaque type CheckpointPins: shareable + send {
+    local: PinFrames,
+    base: Option[Arc[pages.CheckpointReadCache]]
+}
+
+pkg opaque type PinOrder: shareable + send {
     ordered: List[TieredCacheKey],
     head: u64,
-    retained: u64,
     partition: u64,
-    carried: u64,
+    carried: u64
+}
+
+pkg type TieredPins: shareable + send {
+    root: TieredPinRoot,
+    frames: PinFrames,
+    retained: u64,
+    order: PinOrder,
+    checkpoint: Option[CheckpointPins],
     // Deliveries installed since the pins were last emptied: the call's
     // demands so far, which set its next attempt's sibling window.
     demands: u64,
@@ -57,62 +62,91 @@ pkg fn tiered_window(pins: TieredPins) -> u64 {
     window
 }
 
-// Visible decoded frames for an attempt: local pins checked first, with an
-// optional immutable checkpoint cache base consulted on local miss.
-pkg scoped type TieredVisible {
-    local: View[Map[TieredCacheKey, Arc[format.TieredFrame]]],
-    base: Option[View[Map[TieredCacheKey, Arc[format.TieredFrame]]]],
+pkg scoped type TieredVisible =
+    SinglePins(View[PinFrames])
+    | LayeredPins(View[PinFrames], View[CheckpointPins])
+
+pkg fn tiered_visible_single(pins: PinFrames) -> TieredVisible in pins noalloc {
+    SinglePins(view pins)
 }
 
-pkg fn tiered_visible_single(
-    pins: Map[TieredCacheKey, Arc[format.TieredFrame]],
-) -> TieredVisible in pins {
-    TieredVisible(local: view pins, base: None)
+pkg fn tiered_pins_visible(pins: TieredPins) -> TieredVisible in pins noalloc {
+    let Some(checkpoint) = view pins.checkpoint else {
+        return SinglePins(view pins.frames)
+    }
+    if map.len(pins.frames) == 0 {
+        let Some(base) = view checkpoint.base else {
+            return SinglePins(view checkpoint.local)
+        }
+        if map.len(checkpoint.local) == 0 {
+            return SinglePins(view base.decoded)
+        }
+    }
+    LayeredPins(view pins.frames, view checkpoint)
 }
 
-pkg fn tiered_pins_visible(pins: TieredPins) -> TieredVisible in pins {
-    TieredVisible(
-        local: view pins.frames,
-        base: match view pins.checkpoint_base {
-            Some(cache) => Some(view cache.decoded),
-            None => None,
-        },
-    )
+pkg fn writer_frames(pins: TieredPins) -> View[PinFrames] in pins noalloc {
+    match tiered_pins_visible(pins) {
+        SinglePins(frames) => frames,
+        LayeredPins(_, _) => view pins.frames,
+    }
+}
+
+fn checkpoint_get(
+    pins: CheckpointPins,
+    key: TieredCacheKey,
+) -> Option[View[Arc[format.TieredFrame]]] in pins noalloc {
+    if let Some(frame) = map.get(pins.local, key) {
+        return Some(frame)
+    }
+    match view pins.base {
+        Some(cache) => map.get(cache.decoded, key),
+        None => None,
+    }
 }
 
 pkg fn tiered_visible_get(
     visible: TieredVisible,
     key: TieredCacheKey,
-) -> Option[View[Arc[format.TieredFrame]]] in visible {
-    if let Some(frame) = map.get(visible.local, key) {
-        return Some(frame)
+) -> Option[View[Arc[format.TieredFrame]]] in visible noalloc {
+    match visible {
+        SinglePins(frames) => map.get(frames, key),
+        LayeredPins(frames, checkpoint) => match map.get(frames, key) {
+            Some(frame) => Some(frame),
+            None => checkpoint_get(checkpoint, key),
+        },
     }
-    if let Some(base) = visible.base {
-        return map.get(base, key)
-    }
-    None
 }
 
-pkg fn tiered_visible_contains(visible: TieredVisible, key: TieredCacheKey) -> bool {
-    if map.contains(visible.local, key) {
-        return true
+pkg fn tiered_visible_contains(visible: TieredVisible, key: TieredCacheKey) -> bool noalloc {
+    option.is_some(tiered_visible_get(visible, key))
+}
+
+pkg fn tiered_pin_order(pins: TieredPins) -> View[List[TieredCacheKey]] in pins noalloc {
+    list.slice(pins.order.ordered, pins.order.head, list.len(pins.order.ordered))
+}
+
+pkg fn tiered_partition(pins: TieredPins) -> u64 noalloc {
+    pins.order.partition
+}
+
+pkg fn tiered_repartition(mut pins: TieredPins, partition: u64) {
+    if partition < pins.retained {
+        pins.frames = map.new()
+        pins.retained = 0
+        pins.order = PinOrder(ordered: list.new(), head: 0, partition: partition, carried: 0)
+    } else {
+        pins.order.partition = partition
     }
-    if let Some(base) = visible.base {
-        return map.contains(base, key)
-    }
-    false
 }
 
 pkg fn empty_tiered_pins(root: TieredPinRoot, partition: u64) -> TieredPins {
     TieredPins(
         root: clone(root),
         frames: map.new(),
-        checkpoint_base: None,
-        ordered: list.new(),
-        head: 0,
+        checkpoint: None,
         retained: 0,
-        partition: partition,
-        carried: 0,
+        order: PinOrder(ordered: list.new(), head: 0, partition: partition, carried: 0),
         demands: 0,
         faults: 0,
     )
@@ -120,7 +154,7 @@ pkg fn empty_tiered_pins(root: TieredPinRoot, partition: u64) -> TieredPins {
 
 pkg fn tiered_reset_pins(mut pins: TieredPins, root: TieredPinRoot) {
     if pins.root != root {
-        pins = empty_tiered_pins(root, pins.partition)
+        pins = empty_tiered_pins(root, pins.order.partition)
     }
 }
 
@@ -134,16 +168,16 @@ pkg fn tiered_carry_pins(
     demands: u64,
 ) -> TieredPins {
     let mut carried = take pins
-    if carried.root != root || carried.partition != partition {
+    if carried.root != root || carried.order.partition != partition {
         carried = empty_tiered_pins(root, partition)
     }
     // Spent slots are dropped once they outnumber the live ones.
-    if carried.head * 2 > list.len(carried.ordered) {
-        list.drop_prefix(mut carried.ordered, carried.head)
-        carried.head = 0
+    if carried.order.head * 2 > list.len(carried.order.ordered) {
+        list.drop_prefix(mut carried.order.ordered, carried.order.head)
+        carried.order.head = 0
     }
-    carried.checkpoint_base = None
-    carried.carried = list.len(carried.ordered) - carried.head
+    carried.checkpoint = None
+    carried.order.carried = map.len(carried.frames)
     carried.demands = demands
     carried.faults = 0
     take carried
@@ -161,12 +195,15 @@ fn tiered_pin_eviction(
 ) -> Option[(u64, u64)] {
     let mut left = needed
     let mut spent = 0u64
-    while left != 0 && spent < pins.carried limit pins.carried {
-        left = int.saturating_sub(left, tiered_pin_free(pins, touched, held, pins.head + spent))
+    while left != 0 && spent < pins.order.carried limit pins.order.carried {
+        left = int.saturating_sub(
+            left,
+            tiered_pin_free(pins, touched, held, pins.order.head + spent),
+        )
         spent += 1
     }
-    let own = pins.head + pins.carried
-    let mut oldest = list.len(pins.ordered)
+    let own = pins.order.head + pins.order.carried
+    let mut oldest = list.len(pins.order.ordered)
     while left != 0 && oldest > own limit oldest {
         oldest -= 1
         left = int.saturating_sub(left, tiered_pin_free(pins, touched, held, oldest))
@@ -180,11 +217,11 @@ fn tiered_pin_eviction(
 
 // What evicting the pin at `slot` frees: nothing when the attempt touched it.
 fn tiered_pin_free(pins: TieredPins, touched: Map[u64, ()], held: Map[u64, ()], slot: u64) -> u64 {
-    let frame = option.unwrap(map.get(pins.frames, pins.ordered[slot]))
-    if map.contains(touched, frame.identity.stamp) || map.contains(held, frame.identity.stamp) {
+    let (protected, charge) = tiered_pin_state(pins, touched, held, slot)
+    if protected {
         0
     } else {
-        tiered_frame_charge(frame)
+        charge
     }
 }
 
@@ -195,7 +232,7 @@ fn tiered_pin_state(
     held: Map[u64, ()],
     slot: u64,
 ) -> (bool, u64) {
-    let frame = option.unwrap(map.get(pins.frames, pins.ordered[slot]))
+    let frame = option.unwrap(map.get(pins.frames, pins.order.ordered[slot]))
     (
         map.contains(touched, frame.identity.stamp) || map.contains(held, frame.identity.stamp),
         tiered_frame_charge(frame),
@@ -204,18 +241,18 @@ fn tiered_pin_state(
 
 fn tiered_evict_own(mut pins: TieredPins, touched: Map[u64, ()], held: Map[u64, ()], from: u64) {
     let mut write = from
-    for slot in from .. list.len(pins.ordered) {
+    for slot in from .. list.len(pins.order.ordered) {
         let (protected, width) = tiered_pin_state(pins, touched, held, slot)
-        let key = pins.ordered[slot]
+        let key = pins.order.ordered[slot]
         if protected {
-            pins.ordered[write] = key
+            pins.order.ordered[write] = key
             write += 1
         } else {
             let _ = map.remove(mut pins.frames, key)
             pins.retained -= width
         }
     }
-    list.truncate(mut pins.ordered, write)
+    list.truncate(mut pins.order.ordered, write)
 }
 
 // Spends the `count` oldest carried slots: an untouched frame is evicted,
@@ -227,13 +264,13 @@ fn tiered_spend_carried(
     count: u64,
 ) {
     for _ in 0 .. count {
-        let slot = pins.head
+        let slot = pins.order.head
         let (protected, width) = tiered_pin_state(pins, touched, held, slot)
-        let key = pins.ordered[slot]
-        pins.head += 1
-        pins.carried -= 1
+        let key = pins.order.ordered[slot]
+        pins.order.head += 1
+        pins.order.carried -= 1
         if protected {
-            list.push(mut pins.ordered, key)
+            list.push(mut pins.order.ordered, key)
         } else {
             let _ = map.remove(mut pins.frames, key)
             pins.retained -= width
@@ -261,43 +298,35 @@ fn tiered_install_protected(
         return Ok(false)
     }
     let target_key = tiered_cache_key(frame.identity)
-    if let Some(previous) = map.get(pins.frames, target_key) {
-        if previous.identity != frame.identity {
-            return Error(format.disk_fault(
-                manifest.paged_pack_path(target_key.0)?,
-                target_key.1,
-                Checksum,
-            ))
-        }
-        return Ok(true)
-    }
-    if let Some(base) = view pins.checkpoint_base {
-        if let Some(previous) = map.get(base.decoded, target_key) {
-            if previous.identity != frame.identity {
-                return Error(format.disk_fault(
-                    manifest.paged_pack_path(target_key.0)?,
-                    target_key.1,
-                    Checksum,
-                ))
-            }
-            return Ok(true)
-        }
+    if let Some(previous) = tiered_visible_get(tiered_pins_visible(pins), target_key) {
+        return same_pin(previous, frame)
     }
     let charge = tiered_frame_charge(frame)
-    if charge > pins.partition {
+    if charge > pins.order.partition {
         return Ok(false)
     }
-    let needed = int.saturating_sub(charge, pins.partition - pins.retained)
+    let needed = int.saturating_sub(charge, pins.order.partition - pins.retained)
     let Some((spent, oldest)) = tiered_pin_eviction(pins, touched, held, needed) else {
         return Ok(false)
     }
     types.capacity(map.try_reserve(mut pins.frames, 1))?
-    types.capacity(list.try_reserve(mut pins.ordered, spent + 1))?
+    types.capacity(list.try_reserve(mut pins.order.ordered, spent + 1))?
     tiered_evict_own(mut pins, touched, held, oldest)
     tiered_spend_carried(mut pins, touched, held, spent)
     pins.retained += charge
     map.insert(mut pins.frames, target_key, arc.share(frame))
-    list.push(mut pins.ordered, target_key)
+    list.push(mut pins.order.ordered, target_key)
+    Ok(true)
+}
+
+fn same_pin(previous: format.TieredFrame, frame: format.TieredFrame) -> Result[bool, store.Error] {
+    if previous.identity != frame.identity {
+        return Error(format.disk_fault(
+            manifest.paged_pack_path(frame.identity.pack)?,
+            frame.identity.offset,
+            Checksum,
+        ))
+    }
     Ok(true)
 }
 
@@ -309,102 +338,57 @@ pkg fn checkpoint_install_pin(
     if pins.root != from_root {
         return Ok(false)
     }
-    let target_key = tiered_cache_key(frame.identity)
-    if let Some(previous) = map.get(pins.frames, target_key) {
-        if previous.identity != frame.identity {
-            return Error(format.disk_fault(
-                manifest.paged_pack_path(target_key.0)?,
-                target_key.1,
-                Checksum,
-            ))
-        }
-        return Ok(true)
+    let key = tiered_cache_key(frame.identity)
+    if let Some(previous) = map.get(pins.frames, key) {
+        let _ = same_pin(previous, frame)?
     }
-    if let Some(base) = view pins.checkpoint_base {
-        if let Some(previous) = map.get(base.decoded, target_key) {
-            if previous.identity != frame.identity {
-                return Error(format.disk_fault(
-                    manifest.paged_pack_path(target_key.0)?,
-                    target_key.1,
-                    Checksum,
-                ))
-            }
-            return Ok(true)
+    if let Some(mut checkpoint) = pins.checkpoint {
+        if let Some(previous) = checkpoint_get(checkpoint, key) {
+            return same_pin(previous, frame)
         }
+        types.capacity(map.try_reserve(mut checkpoint.local, 1))?
+        map.insert(mut checkpoint.local, key, arc.share(frame))
+    } else {
+        let mut local: PinFrames = map.new()
+        types.capacity(map.try_reserve(mut local, 1))?
+        map.insert(mut local, key, arc.share(frame))
+        pins.checkpoint = Some(CheckpointPins(local: take local, base: None))
     }
-    types.capacity(map.try_reserve(mut pins.frames, 1))?
-    map.insert(mut pins.frames, target_key, arc.share(frame))
     Ok(true)
 }
 
-// Retains the matching checkpoint cache snapshot on the first miss so retries
-// resolve local pins first and fall back to that immutable base without
-// copying `decoded` or swapping in a later publication mid-retry.
 pkg fn checkpoint_retain_lent(
     mut pins: TieredPins,
     take lent: Option[Arc[pages.CheckpointReadCache]],
 ) {
-    if option.is_none(pins.checkpoint_base) {
-        if let Some(take cache) = take lent {
-            if !cache.retired && map.len(cache.decoded) != 0 {
-                pins.checkpoint_base = Some(take cache)
-            }
-        }
+    let Some(take cache) = take lent else {
+        return
+    }
+    if !cache.retired && map.len(cache.decoded) != 0 && option.is_none(pins.checkpoint) {
+        pins.checkpoint = Some(CheckpointPins(local: map.new(), base: Some(take cache)))
     }
 }
 
-pkg fn checkpoint_clear_base(mut pins: TieredPins) {
-    pins.checkpoint_base = None
-}
-
-// Drops a retained base once its slot retired, so no later attempt reads it. A
-// newer publication of the same generation leaves the base in place.
-pkg fn checkpoint_sync_slot(
+pkg fn checkpoint_sync(
     mut pins: TieredPins,
     read_cache: Option[Latest[pages.CheckpointReadCache]],
+    primary: pages.PageTree,
 ) {
-    if option.is_none(pins.checkpoint_base) {
-        return ()
+    let (Some(slot), Some(tree)) = (view read_cache, view primary.checkpoint) else {
+        if let Some(mut checkpoint) = pins.checkpoint {
+            checkpoint.base = None
+        }
+        return
     }
-    let live = match view read_cache {
-        Some(slot) => !latest.read(slot).retired,
-        None => false,
+    let cache = latest.read(slot)
+    let live = pages.checkpoint_read_cache_matches(cache, tree.store, tree.index)
+    if let Some(mut checkpoint) = pins.checkpoint {
+        if let Some(base) = view checkpoint.base {
+            if !live || !pages.checkpoint_read_cache_matches(base, tree.store, tree.index) {
+                checkpoint.base = None
+            }
+        }
+    } else if live {
+        checkpoint_retain_lent(mut pins, Some(take cache))
     }
-    if !live {
-        pins.checkpoint_base = None
-    }
-}
-
-pkg fn checkpoint_sync_base(mut pins: TieredPins, primary: pages.PageTree) {
-    let Some(base) = view pins.checkpoint_base else {
-        return ()
-    }
-    let keep = match view primary.checkpoint {
-        Some(
-            tree,
-        ) => !base.retired && pages.checkpoint_read_cache_matches(base, tree.store, tree.index),
-        None => false,
-    }
-    if !keep {
-        pins.checkpoint_base = None
-    }
-}
-
-// Keeps the frames an attempt read from the store's checkpoint cache in place,
-// before a delivery starts the call's own map, so no rerun misses one again.
-pkg fn checkpoint_keep_lent(
-    mut pins: TieredPins,
-    lent: Option[Arc[pages.CheckpointReadCache]],
-) -> Result[(), store.Error] {
-    let Some(cache) = view lent else {
-        return Ok(())
-    }
-    if cache.retired {
-        return Ok(())
-    }
-    types.capacity(map.try_reserve(mut pins.frames, map.len(cache.decoded)))?
-    for (key, frame) in cache.decoded {
-        map.insert(mut pins.frames, key, arc.share(frame))
-    }
-    Ok(())
 }

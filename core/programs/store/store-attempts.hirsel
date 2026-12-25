@@ -119,12 +119,7 @@ fn drive_inline_in_session[R, A](
         }
         txn.refresh_call_pins(mut call.pins, mut call.pending, call_pin_root(db, i))
         call.attempts += 1
-        let attempt = pager.call_attempt(
-            call_captures_tiered(db, i),
-            call_pin_partition(db),
-            pager.tiered_window(call.pins),
-        )
-        let lent = call_lent_frames(db, i, call.pins)
+        let attempt = writer_attempt(db, i, mut call.pins)
         let (
             take staged,
             unused,
@@ -136,13 +131,10 @@ fn drive_inline_in_session[R, A](
             keep_reply,
             force_frame,
             attempt,
-            match view lent {
-                Some(cache) => view cache.decoded,
-                None => view call.pins.frames,
-            },
+            pager.writer_frames(call.pins),
             body,
         )
-        let Some(state) = pager.call_attempt_finish(take attempt) else {
+        let Some(state) = finish_writer_attempt(db, i, mut call.pins, take attempt) else {
             return Ok(InlineDecided(take staged))
         }
         if has_lazy_checkpoint(db) {
@@ -187,16 +179,6 @@ fn drive_inline_in_session[R, A](
                     site: site,
                 )))))
             }
-        }
-        if let AttemptLatched(
-            LatchedTieredMiss(_) | LatchedCheckpointMiss(_),
-        ) = state.record.phase {
-            let kept = still_lent(
-                store_read_cache(db),
-                pages.holder_heads(db.holders)[i].roots.collections,
-                take lent,
-            )
-            pager.checkpoint_keep_lent(mut call.pins, kept)?
         }
         match retry_inline_stopped(
             mut db,
@@ -611,7 +593,10 @@ fn deliver_checkpoint_miss_in_session(
     )?
     let root = clone(pins.root)
     if !pager.checkpoint_install_pin(mut pins, root, frame)? {
-        return Error(Full(Cache(Capacity(requested: touched_bytes, available: pins.partition))))
+        return Error(Full(Cache(Capacity(
+            requested: touched_bytes,
+            available: pager.tiered_partition(pins),
+        ))))
     }
     pins.faults = int.saturating_add(pins.faults, 1)
     pins.demands = int.saturating_add(pins.demands, 1)
@@ -665,49 +650,50 @@ fn store_read_cache(db: Db) -> Option[Latest[pages.CheckpointReadCache]] {
     }
 }
 
-// The checkpoint cache an attempt reads in place of its call's pins: a call
-// that holds no pin yet starts from the frames earlier reads decoded, so one
-// whose frames are all there runs its body once.
-fn lent_frames(
-    read_cache: Option[Latest[pages.CheckpointReadCache]],
-    primary: pages.PageTree,
-    pins: pager.TieredPins,
-) -> Option[Arc[pages.CheckpointReadCache]] {
-    let (Some(slot), Some(tree)) = (view read_cache, view primary.checkpoint) else {
-        return None
-    }
-    if map.len(pins.frames) != 0 || option.is_some(pins.checkpoint_base) {
-        return None
-    }
-    let cache = latest.read(slot)
-    if cache.retired || !pages.checkpoint_read_cache_matches(cache, tree.store, tree.index) {
-        return None
-    }
-    Some(take cache)
-}
-
-// `lent` again when its slot still holds that generation. An attempt can outlast
-// the store's hydration, so what it was lent is checked before a call keeps it.
-fn still_lent(
-    read_cache: Option[Latest[pages.CheckpointReadCache]],
-    primary: pages.PageTree,
-    take lent: Option[Arc[pages.CheckpointReadCache]],
-) -> Option[Arc[pages.CheckpointReadCache]] {
-    let (Some(slot), Some(tree)) = (view read_cache, view primary.checkpoint) else {
-        return None
-    }
-    if !pages.checkpoint_read_cache_matches(latest.read(slot), tree.store, tree.index) {
-        return None
-    }
-    take lent
-}
-
-fn call_lent_frames(
+fn writer_attempt(
     db: Db,
     i: u64,
-    pins: pager.TieredPins,
-) -> Option[Arc[pages.CheckpointReadCache]] {
-    lent_frames(store_read_cache(db), pages.holder_heads(db.holders)[i].roots.collections, pins)
+    mut pins: pager.TieredPins,
+) -> Option[core.Cell[pager.TieredTouchSet]] {
+    let attempt = pager.call_attempt(
+        call_captures_tiered(db, i),
+        call_pin_partition(db),
+        pager.tiered_window(pins),
+    )
+    if let Some(record) = view attempt {
+        pager.checkpoint_sync(
+            mut pins,
+            store_read_cache(db),
+            pages.holder_heads(db.holders)[i].roots.collections,
+        )
+        if let LayeredPins(_, _) = pager.tiered_pins_visible(pins) {
+            pager.put_checkpoint(record, replace(mut pins.checkpoint, None))
+        }
+    }
+    take attempt
+}
+
+fn finish_writer_attempt(
+    db: Db,
+    i: u64,
+    mut pins: pager.TieredPins,
+    take attempt: Option[core.Cell[pager.TieredTouchSet]],
+) -> Option[pager.TieredTouchSet] {
+    let Some(take state) = pager.call_attempt_finish(take attempt) else {
+        return None
+    }
+    let mut finished = take state
+    if option.is_some(finished.checkpoint) {
+        pins.checkpoint = replace(mut finished.checkpoint, None)
+    }
+    if option.is_some(pins.checkpoint) {
+        pager.checkpoint_sync(
+            mut pins,
+            store_read_cache(db),
+            pages.holder_heads(db.holders)[i].roots.collections,
+        )
+    }
+    Some(take finished)
 }
 
 // One serve attempt over the pin map `drive_served` holds. A latched
@@ -1321,7 +1307,6 @@ fn look_with_session[R](
             if pages.lazy_load_due(load) {
                 may_load = false
                 load_due_tree(r, load, mut snap)
-                pager.checkpoint_sync_base(mut pins, snap.roots.collections)
                 pager.tiered_reset_pins(
                     mut pins,
                     capture_pin_root(snap.open, snap.branch, snap.roots.collections, snap.bases),
@@ -1334,8 +1319,7 @@ fn look_with_session[R](
         } else {
             None
         }
-        pager.checkpoint_sync_slot(mut pins, r.lazy_cache)
-        let lent = lent_frames(r.lazy_cache, snap.roots.collections, pins)
+        pager.checkpoint_sync(mut pins, r.lazy_cache, snap.roots.collections)
         let (
             take looked,
             unused,
@@ -1344,10 +1328,7 @@ fn look_with_session[R](
             remaining,
             body,
             attempt,
-            match view lent {
-                Some(cache) => pager.TieredVisible(local: view cache.decoded, base: None),
-                None => pager.tiered_pins_visible(pins),
-            },
+            pager.tiered_pins_visible(pins),
             pins.faults,
             app,
         )
@@ -1393,7 +1374,7 @@ fn look_with_session[R](
                 if option.is_none(snap.roots.collections.checkpoint) {
                     fail("store: hydrate request without a checkpoint tree")
                 }
-                pager.checkpoint_clear_base(mut pins)
+                pins.checkpoint = None
                 manifest.flush_checkpoint_pin_session(mut pin_session)?
                 let hydrated = manifest.hydrate_page_tree(
                     snapshot_checkpoint_dir(snap)?,
@@ -1407,10 +1388,6 @@ fn look_with_session[R](
                 continue
             },
             AttemptLatched(LatchedCheckpointMiss(miss)) => {
-                pager.checkpoint_retain_lent(
-                    mut pins,
-                    still_lent(r.lazy_cache, snap.roots.collections, take lent),
-                )
                 if !real_tiered
                     && miss.domain == Collection
                     && miss.source == PrimarySource
@@ -1432,10 +1409,6 @@ fn look_with_session[R](
                 )?
             },
             AttemptLatched(LatchedTieredMiss(miss)) => {
-                pager.checkpoint_retain_lent(
-                    mut pins,
-                    still_lent(r.lazy_cache, snap.roots.collections, take lent),
-                )
                 let failed = format.tiered_frame_id(miss.target)
                 let Some(grant) = read.reader_grant(r.inner) else {
                     return Error(Missing("pin_bytes"))
@@ -1749,58 +1722,79 @@ fn draft_with_cache[R, A](
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Finished[R, A] {
-    let scope = txn.TxViews(
-        bank: Some(view bank),
-        base: view base,
-        shared: None,
-        reads: reads,
-        track: view track,
-        local_cache: match scratch {
-            Some(s) => Some(view s.cache),
-            None => None,
-        },
-        attempt: view attempt,
-        pins: pager.tiered_visible_single(pins),
-    )
-    let writes = write_index_service(registry)
-    let mut draft = BodyDraft(
-        grant: None,
-        scope: scope,
-        state: Some(txn.begin_tx(scope, bases, start)),
-        info: ci,
-        sink: None,
-        overlay: start.overlay,
-    )
-    let outcome = body(mut draft, writes)
-    if let Some(mut state) = draft.state {
-        match txn.check_body_outcome(mut state, take outcome, keep_reply, base, start.resident) {
-            BodyReady(
-                take value,
-                returned_ok,
-            ) => match txn.seal_prepared(
-                mut state,
-                base,
-                tiered_bytes,
-                option.is_some(attempt),
-                track,
-                returned_ok,
-                match scratch {
-                    Some(s) => Some(view s.prepared),
-                    None => None,
-                },
-            ) {
-                Ok(take prepared) => Prepared(take value, take prepared),
-                Error(Full(problem)) => RolledBack(Refused(problem)),
-                Error(take problem) => DraftFault(take problem),
-            },
-            OutOfRoom(problem) => RolledBack(Refused(problem)),
-            BodyAborted(take value) => RolledBack(Aborted(Undone(value: take value, ticket: None))),
-            DuplicateIndex(take name) => RolledBack(Failed(Conflict(take name))),
-            BodyDrifted(take name, take evidence) => Drifted(take name, take evidence),
-        }
-    } else {
-        fail("store: transaction body has no active draft")
+    let checkpoint = match view attempt {
+        Some(record) => pager.take_checkpoint(record),
+        None => None,
     }
+    let finished: Finished[R, A] = {
+        let scope = txn.TxViews(
+            bank: Some(view bank),
+            base: view base,
+            shared: None,
+            reads: reads,
+            track: view track,
+            local_cache: match scratch {
+                Some(s) => Some(view s.cache),
+                None => None,
+            },
+            attempt: view attempt,
+            pins: match view checkpoint {
+                Some(held) => LayeredPins(view pins, view held),
+                None => SinglePins(view pins),
+            },
+        )
+        let writes = write_index_service(registry)
+        let mut draft = BodyDraft(
+            grant: None,
+            scope: scope,
+            state: Some(txn.begin_tx(scope, bases, start)),
+            info: ci,
+            sink: None,
+            overlay: start.overlay,
+        )
+        let outcome = body(mut draft, writes)
+        if let Some(mut state) = draft.state {
+            match txn.check_body_outcome(
+                mut state,
+                take outcome,
+                keep_reply,
+                base,
+                start.resident,
+            ) {
+                BodyReady(
+                    take value,
+                    returned_ok,
+                ) => match txn.seal_prepared(
+                    mut state,
+                    base,
+                    tiered_bytes,
+                    option.is_some(attempt),
+                    track,
+                    returned_ok,
+                    match scratch {
+                        Some(s) => Some(view s.prepared),
+                        None => None,
+                    },
+                ) {
+                    Ok(take prepared) => Prepared(take value, take prepared),
+                    Error(Full(problem)) => RolledBack(Refused(problem)),
+                    Error(take problem) => DraftFault(take problem),
+                },
+                OutOfRoom(problem) => RolledBack(Refused(problem)),
+                BodyAborted(
+                    take value,
+                ) => RolledBack(Aborted(Undone(value: take value, ticket: None))),
+                DuplicateIndex(take name) => RolledBack(Failed(Conflict(take name))),
+                BodyDrifted(take name, take evidence) => Drifted(take name, take evidence),
+            }
+        } else {
+            fail("store: transaction body has no active draft")
+        }
+    }
+    if let (Some(record), Some(take held)) = (view attempt, take checkpoint) {
+        pager.put_checkpoint(record, Some(take held))
+    }
+    take finished
 }
 
 // Runs the body on branch `i` inside isolate. Everything but a body that

@@ -50,7 +50,7 @@ pkg type TieredPath: send {
 
 type GatherMode[T]: send = GatherOff | Gathering(T) | GatherFull
 
-type GatherKey: send = AwaitKey | GatheringKey(Bytes, TieredValues)
+type GatherKey: send = AwaitKey | FirstPath | GatheringKey(Bytes, TieredValues)
 
 type CheckpointWindow: key + send = AllFrames | FrameWindow(u64, u64)
 
@@ -99,6 +99,7 @@ type TieredTouch {
 }
 
 pkg type TieredTouchSet: send {
+    checkpoint: Option[CheckpointPins],
     stamps: Map[u64, ()],
     touched_bytes: u64,
     cold: bool,
@@ -119,6 +120,7 @@ fn running_attempt() -> AttemptPhase {
 pkg fn tiered_attempt(budget: PinBudget, window: u64) -> core.Cell[TieredTouchSet] {
     cell
         .new(TieredTouchSet(
+        checkpoint: None,
         stamps: map.new(),
         touched_bytes: 0,
         cold: false,
@@ -161,6 +163,21 @@ pkg fn call_attempt(
     }
 }
 
+fn swap_checkpoint(
+    mut state: TieredTouchSet,
+    take pins: Option[CheckpointPins],
+) -> Option[CheckpointPins] {
+    replace(mut state.checkpoint, take pins)
+}
+
+pkg fn take_checkpoint(attempt: core.Cell[TieredTouchSet]) -> Option[CheckpointPins] {
+    cell.with(attempt, None, swap_checkpoint)
+}
+
+pkg fn put_checkpoint(attempt: core.Cell[TieredTouchSet], take pins: Option[CheckpointPins]) {
+    let _ = cell.with(attempt, take pins, swap_checkpoint)
+}
+
 pkg fn call_attempt_latched(attempt: Option[core.Cell[TieredTouchSet]]) -> bool {
     match attempt {
         Some(a) => tiered_stopped(a),
@@ -198,7 +215,7 @@ fn tiered_miss(
             siblings: list.new(),
             paths: list.new(),
             gather: if gathering {
-                Gathering(AwaitKey)
+                Gathering(FirstPath)
             } else {
                 GatherOff
             },
@@ -345,9 +362,13 @@ fn tiered_gather_touch(
     if let Some(take target) = take miss {
         match a.record.phase {
             AttemptLatched(LatchedTieredMiss(mut m)) => {
-                let Gathering(GatheringKey(key, values)) = view m.gather else {
-                    m.gather = GatherFull
-                    return false
+                let (key, values) = match (view m.gather, view m.read.key) {
+                    (Gathering(FirstPath), ExplicitKey(key)) => (view key, view m.read.values),
+                    (Gathering(GatheringKey(key, values)), _) => (view key, view values),
+                    _ => {
+                        m.gather = GatherFull
+                        return false
+                    },
                 }
                 if let Error(_) = list.try_reserve(mut m.paths, 1) {
                     m.gather = GatherFull
@@ -646,10 +667,10 @@ fn tiered_set_siblings(attempt: core.Cell[TieredTouchSet], take found: List[form
 // refusal precedes Corrupt. Only a miss needs an owned demand target.
 pkg fn tiered_resolve_cold(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     target: format.TieredTarget,
 ) -> Result[Option[View[Arc[format.TieredFrame]]], store.Error] in visible {
-    tiered_resolve_cold_visible(attempt, tiered_visible_single(visible), target)
+    tiered_resolve_cold_visible(attempt, SinglePins(view visible), target)
 }
 
 pkg fn tiered_resolve_cold_visible(
@@ -689,7 +710,7 @@ fn tiered_touch_hot_page(
     Ok(())
 }
 
-fn tiered_pinned_page_visible(
+fn tiered_pinned_page(
     attempt: core.Cell[TieredTouchSet],
     visible: TieredVisible,
     ptr: page_layout.PagePtr,
@@ -713,11 +734,11 @@ fn tiered_pinned_page_visible(
 
 pkg fn tiered_point_page(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     edge: page_layout.Slot,
     expected_level: Option[u8],
 ) -> Result[Arc[page_layout.Page], store.Error] {
-    tiered_point_page_visible(attempt, tiered_visible_single(visible), edge, expected_level)
+    tiered_point_page_visible(attempt, SinglePins(view visible), edge, expected_level)
 }
 
 pkg fn tiered_point_page_visible(
@@ -736,7 +757,7 @@ pkg fn tiered_point_page_visible(
             Ok(arc.share(page))
         },
         ColdPage(ptr) => {
-            let page = tiered_pinned_page_visible(attempt, visible, ptr, expected_level)?
+            let page = tiered_pinned_page(attempt, visible, ptr, expected_level)?
             Ok(arc.share(page))
         },
     }
@@ -755,10 +776,10 @@ fn tiered_touch_hot_blob(
 
 pkg fn tiered_pinned_blob(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     ptr: page_layout.BlobRef,
 ) -> Result[View[Arc[Bytes]], store.Error] in visible {
-    tiered_pinned_blob_visible(attempt, tiered_visible_single(visible), ptr)
+    tiered_pinned_blob_visible(attempt, SinglePins(view visible), ptr)
 }
 
 pkg fn tiered_pinned_blob_visible(
@@ -773,7 +794,7 @@ pkg fn tiered_pinned_blob_visible(
     Ok(contents)
 }
 
-fn tiered_point_value_visible(
+fn tiered_point_value(
     attempt: core.Cell[TieredTouchSet],
     visible: TieredVisible,
     page: Arc[page_layout.Page],
@@ -802,7 +823,7 @@ fn tiered_point_value_visible(
 
 pkg fn tiered_point_path(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     edge: page_layout.Slot,
     expected_level: Option[u8],
     key: Bytes,
@@ -825,7 +846,7 @@ pkg fn tiered_point_path(
     if !hit {
         return Ok(None)
     }
-    Ok(Some(tiered_point_value_visible(attempt, tiered_visible_single(visible), page, slot)?))
+    Ok(Some(tiered_point_value(attempt, SinglePins(view visible), page, slot)?))
 }
 
 fn tiered_leaf_prior(leaf: Arc[page_layout.Page], key: Bytes) -> u32 {
@@ -843,7 +864,7 @@ fn tiered_leaf_prior(leaf: Arc[page_layout.Page], key: Bytes) -> u32 {
 
 fn tiered_plan_path(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     page: Arc[page_layout.Page],
     key: Bytes,
 ) -> Result[Arc[page_layout.Page], store.Error] {
@@ -870,7 +891,7 @@ fn tiered_plan_path(
 // cannot take it.
 fn tiered_plan_sibling(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     edge: page_layout.Slot,
     level: Option[u8],
 ) -> Result[(), store.Error] {
@@ -885,7 +906,7 @@ fn tiered_plan_sibling(
 // Reading the old width never resolves the old BLOB.
 pkg fn tiered_plan_prior(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     tree: pages.PageTree,
     logical: Bytes,
 ) -> Result[u32, store.Error] {
@@ -915,7 +936,7 @@ pkg fn tiered_plan_prior(
 
 fn tiered_edit_page(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     ptr: page_layout.PagePtr,
     mut failure: Option[store.Error],
 ) -> Result[Arc[page_layout.Page], page_layout.Error] {
@@ -930,7 +951,7 @@ fn tiered_edit_page(
 
 pkg fn stage_tiered_row(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     base: page_layout.Slot,
     empty_root: Arc[page_layout.Page],
     key: Bytes,
@@ -1008,7 +1029,7 @@ pkg fn stage_tiered_row(
 
 pkg fn stage_tiered_trim(
     attempt: core.Cell[TieredTouchSet],
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    visible: PinFrames,
     base: page_layout.Slot,
     empty_root: Arc[page_layout.Page],
     limits: store.LogBounds,
@@ -1092,7 +1113,7 @@ fn tiered_point_leaf_at(
             tiered_touch_hot_page(attempt, hot)?
             view hot
         },
-        ColdPage(ptr) => tiered_pinned_page_visible(attempt, root.pins, ptr, expected)?,
+        ColdPage(ptr) => tiered_pinned_page(attempt, root.pins, ptr, expected)?,
     }
     let image = page_layout.image_of(page)
     if let Some(selected) = page_layout.descend(image, key) {
