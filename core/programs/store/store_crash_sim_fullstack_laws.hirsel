@@ -19,6 +19,7 @@ type CsimFullStep: send {
 
 type CsimFullPlan: send {
     seed: u64,
+    swarm: std.sim.world.Swarm,
     steps: List[CsimFullStep]
 }
 
@@ -161,7 +162,7 @@ fn csim_full_draw(mut src: std.prop.Source) -> CsimFullPlan {
         let b = std.prop.below(mut src, 1024u64)
         list.push(mut steps, CsimFullStep(op: ops[idx], a, b))
     }
-    CsimFullPlan(seed, steps: take steps)
+    CsimFullPlan(seed, swarm: std.sim.world.swarm(seed, [Eio, SyncUnknown]), steps: take steps)
 }
 
 fn csim_full_show(plan: CsimFullPlan, mut out: String) {
@@ -326,6 +327,69 @@ fn csim_full_observe(
         forks: take forks,
         queue_next: qn,
     ))
+}
+
+// Crash during the first recovery attempt. Only a witnessed stop or a
+// delivered swarm fault can excuse a refusal. The next open must be clean.
+fn csim_full_interrupt(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    take image: std.sim.fs.Fs,
+    take faults: std.sim.world.Plan,
+    options: OpenPlan,
+    target: u64,
+) -> Result[(std.sim.fs.Fs, CsimNext), String] waits {
+    let (tx, rx): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(16)
+    let (
+        arm,
+        commands,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_tapped_gated(
+        tasks,
+        c,
+        take image,
+        take faults,
+        CSIM_ROOM,
+        take tx,
+        take commands,
+        latest.handle(counts),
+    )
+    let hit = csim_arm(arm, target)
+    let mut opts = clone(options)
+    opts.create = false
+    let attempt = match host.open_dir(root, "s") {
+        Ok(dir) => open_funded(tasks, dir, c, r, opts),
+        Error(e) => Error(Io(e)),
+    }
+    let failure = match take attempt {
+        Ok(take opened) => {
+            drop(take opened)
+            None
+        },
+        Error(take e) => Some(take e),
+    }
+    let disk = csim_gate_unmount(take root, take server, arm)
+    let stopped = option.is_some(csim_stopped(disk, hit, target))
+    let mut ev = csim_evidence(1)
+    while let Ok(take receipt) = channel.try_receive(rx) forever {
+        csim_note(mut ev, take receipt, 0)
+    }
+    if let Some(e) = failure {
+        if !(stopped && csim_kill_excused(e)) && !csim_io_excused(ev, e) {
+            return Error("fullstack sim: unaccounted recovery refusal \(csim_error_name(e))")
+        }
+    }
+    if stopped {
+        Ok((take disk, KillAtCall(target)))
+    } else {
+        Ok((take disk, Crash))
+    }
 }
 
 fn csim_full_run_plan(tasks: Tasks, plan: CsimFullPlan) -> Result[(), String] waits {
@@ -582,12 +646,26 @@ fn csim_full_run_plan(tasks: Tasks, plan: CsimFullPlan) -> Result[(), String] wa
                 q_owner_opt = Some(q_owner)
             },
             op if op == CS_PURGE_STEP => {
-                match purge(mut db) {
-                    Ok(PurgeVerified(_))
-                        | Ok(PurgeMore(_))
-                        | Ok(PurgeBlocked(_, _))
-                        | Ok(PurgeIndeterminate(_)) => (),
-                    Error(_) => return Error("fullstack sim: purge step refused"),
+                let quanta = if step.a % 2 == 0 {
+                    1u64
+                } else {
+                    256u64
+                }
+                for _ in 0 .. quanta {
+                    match purge(mut db) {
+                        Ok(PurgeMore(_)) => continue,
+                        Ok(PurgeVerified(_)) => {
+                            let after = csim_full_observe(db, sc, sc.proj_source)?
+                            if !csim_full_model_equal(after, cur) {
+                                return Error("fullstack sim: reclaim changed visible state")
+                            }
+                            // vopr probe
+                            let _ = std.prop.sometimes("fullstack verified reclaim", true)
+                            break
+                        },
+                        Ok(PurgeBlocked(_, _)) | Ok(PurgeIndeterminate(_)) => break,
+                        Error(_) => return Error("fullstack sim: purge step refused"),
+                    }
                 }
             },
             op if op == CS_LAZY_REOPEN => {
@@ -630,6 +708,8 @@ fn csim_full_run_plan(tasks: Tasks, plan: CsimFullPlan) -> Result[(), String] wa
                 if got_byte != expected_k {
                     return Error("fullstack sim: lazy reopen point read disagreed with model")
                 }
+                // vopr probe
+                let _ = std.prop.sometimes("fullstack reopened checkpoint", true)
             },
             op if op == CS_CRASH || op == CS_POWER => {
                 q_owner_opt = None
@@ -637,9 +717,34 @@ fn csim_full_run_plan(tasks: Tasks, plan: CsimFullPlan) -> Result[(), String] wa
                 drop(take db)
                 let mut image = sim_disk_unmount(take root, take srv)
                 mount_no += 1u64
+                let mut killed = false
                 if op == CS_POWER {
                     let mut cut = std.sim.world.plan(plan.seed + mount_no * 97u64 + 13u64)
                     std.sim.fs.crash(mut image, mut cut)
+                    if step.b % 2 == 0 {
+                        let faults = std.sim.world.swarm_plan(
+                            plan.swarm,
+                            std.prop.world_seed(plan.seed, mount_no),
+                            32,
+                        )
+                        let (
+                            take disk,
+                            transition,
+                        ) = csim_full_interrupt(
+                            tasks,
+                            c,
+                            r,
+                            take image,
+                            take faults,
+                            options,
+                            step.a % 8,
+                        )?
+                        image = take disk
+                        if let KillAtCall(_) = transition {
+                            killed = true
+                            std.sim.fs.crash(mut image, mut cut)
+                        }
+                    }
                 }
                 let (
                     nroot,
@@ -672,9 +777,15 @@ fn csim_full_run_plan(tasks: Tasks, plan: CsimFullPlan) -> Result[(), String] wa
                         "fullstack sim: recovered state violates L3 prefix/durable floor after crash",
                     )
                 }
+                csim_full_verify_projection(mut db, sc)?
+                // vopr probe
+                let _ = std.prop.sometimes("fullstack process crash", op == CS_CRASH)
+                // vopr probe
+                let _ = std.prop.sometimes("fullstack recovered after power cut", op == CS_POWER)
+                // vopr probe
+                let _ = std.prop.sometimes("fullstack survived interrupted recovery", killed)
                 list.truncate(mut history, matched + 1u64)
                 durable_floor = matched
-                csim_full_verify_projection(mut db, sc)?
                 let (
                     _,
                     mode,
@@ -696,9 +807,15 @@ fn csim_full_run_plan(tasks: Tasks, plan: CsimFullPlan) -> Result[(), String] wa
 }
 
 @test
-fn test_store_crash_sim_fullstack(tasks: Tasks) -> Result[(), ()] waits {
-    let mut cfg = csim_config(48021)
-    cfg.cases = 12
+fn test_store_crash_sim_fullstack(tasks: Tasks, seed_grant: Env) -> Result[(), ()] waits {
+    let cfg = match std.sim.world.test_seed(seed_grant) {
+        Some(seed) => csim_config(seed),
+        None => {
+            let mut quick = csim_config(48021)
+            quick.cases = 12
+            quick
+        },
+    }
     let gen = std.prop.make(csim_full_draw, csim_full_show)
     std.prop.check_tasks(tasks, (), cfg, gen, csim_full_case)
 }

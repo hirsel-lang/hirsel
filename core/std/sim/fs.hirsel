@@ -10,9 +10,8 @@ pub opaque type Fs: send {
     crashes: u64,
     dropped: u64,
     scheduled: ScheduleCounts,
-    // Durable writes that are readable and not durable, and what the last
-    // crash kept of each.
-    pending: List[sim.fs_disk.Pending],
+    zero_extension: bool,
+    pending: List[PendingWrite],
     torn: List[sim.world.Receipt],
     // What the last crash did with each pending name change.
     renamed: List[NameChange],
@@ -43,6 +42,11 @@ pub type IoEvent: send =
     | FileSynced(u64)
     | DirectorySynced(u64, Map[Bytes, u64])
     | Renamed(u64, Bytes, u64, Map[Bytes, u64])
+
+type PendingWrite: send {
+    request: sim.fs_disk.Pending,
+    buffered: bool
+}
 
 type Inode: send {
     link: Bytes,
@@ -149,6 +153,7 @@ pub fn new() -> Fs {
         crashes: 0,
         dropped: 0,
         scheduled: ScheduleCounts(exhausted: 0, applied: 0, skipped: 0),
+        zero_extension: true,
         pending: list.new(),
         torn: list.new(),
         renamed: list.new(),
@@ -158,6 +163,12 @@ pub fn new() -> Fs {
         umask: 0o022u16,
         change_clock: 0,
     )
+}
+
+/// Sets the mount's zero-extension guarantee. Without it ZeroAt writes
+/// 4096-byte chunks, each of which can reach the disk before the next.
+pub fn set_zero_extension(mut fs: Fs, supported: bool) noalloc {
+    fs.zero_extension = supported
 }
 
 /// Sets the effective user ID reported by `dir.effective_uid` and assigned to newly created entries.
@@ -208,7 +219,7 @@ pub fn receipts_dropped(fs: Fs) -> u64 noalloc {
     fs.dropped
 }
 
-/// Appends one `Torn` receipt per pending durable write the last `crash` reached.
+/// Appends tears of pending durable writes and buffered overwrites from the last crash.
 pub fn torn_writes(fs: Fs, mut out: List[sim.world.Receipt]) {
     list.reserve(mut out, list.len(fs.torn))
     for r in fs.torn {
@@ -345,8 +356,8 @@ fn settle(mut fs: Fs, node: u64) {
     sim.fs_disk.settle(mut fs.nodes[node].history)
     list.retain(
         mut fs.pending,
-        scoped fn(p: sim.fs_disk.Pending) -> bool {
-            p.node != node
+        scoped fn(w: PendingWrite) -> bool {
+            w.request.node != node
         },
     )
 }
@@ -376,10 +387,10 @@ fn persist_names(mut fs: Fs, edits: List[sim.fs_disk.NameEdit], from: u64, to: u
     true
 }
 
-/// Keeps every synced version, plus the file operations at or before one
-/// seeded cut, plus a seeded subset of the name changes at or before it.
-/// A pending durable write is not cut whole: `sim.fs_disk.tear` draws the
-/// sectors it keeps, in inode order and then in issue order. A name change
+/// Keeps every synced version. The first dirty file shares the name cut.
+/// Each subsequent dirty file draws an independent cut in inode order.
+/// For buffered overwrites in each prefix and outstanding durable writes,
+/// `sim.fs_disk.tear` draws sectors in inode then issue order. A name change
 /// is a create, mkdir, remove or rename that no `sync_dir` of its directory
 /// has made durable. After the tears, and only if some name change lies at
 /// or before the cut, one `pick(3)` keeps none of them, all of them or a
@@ -395,9 +406,17 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
     let mut torn: List[sim.world.Receipt] = list.new()
     let mut edits: List[sim.fs_disk.NameEdit] = list.new()
     list.clear(mut fs.renamed)
+    let mut first_file = true
     for i in 0 .. list.len(fs.nodes) {
         let mut at = list.len(fs.nodes[i].history) - 1
-        while at > 0 && fs.nodes[i].history[at].sequence > cut {
+        let mut inode_cut = cut
+        if !fs.nodes[i].directory && at != 0 {
+            if !first_file {
+                inode_cut = sim.world.pick(mut plan, fs.sequence + 1)
+            }
+            first_file = false
+        }
+        while at > 0 && fs.nodes[i].history[at].sequence > inode_cut {
             at -= 1
         }
         if fs.nodes[i].directory {
@@ -418,8 +437,9 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
                 sim.fs_disk.discard_cache(mut fs.nodes[i].history[j])
             }
             let mut mine: List[sim.fs_disk.Pending] = list.new()
-            for p in pending {
-                if p.node == i {
+            for w in pending {
+                let p = w.request
+                if p.node == i && (!w.buffered || p.sequence <= inode_cut) {
                     list.push(mut mine, clone(p))
                 }
             }
@@ -991,23 +1011,98 @@ fn stage(
     Ok((take v, at))
 }
 
-// The readable event of a durable write whose success is not delivered. Its
-// bytes are visible; a sync makes them durable, and
-// a power cut before that keeps a subset of its sectors.
-fn pend(mut fs: Fs, session: Session, node: u64, take v: sim.fs_disk.Version, at: u64, len: u64) {
-    list.push(
-        mut fs.pending,
-        sim.fs_disk.Pending(
-            mount: fs.mounts,
-            site: session.site - 1,
-            node: node,
-            sequence: v.sequence,
-            at: at,
-            len: len,
-        ),
+fn remember_write(
+    mut fs: Fs,
+    session: Session,
+    node: u64,
+    seq: u64,
+    at: u64,
+    len: u64,
+    buffered: bool,
+) {
+    let request = sim.fs_disk.Pending(
+        mount: fs.mounts,
+        site: session.site - 1,
+        node,
+        sequence: seq,
+        at,
+        len,
     )
+    list.push(mut fs.pending, PendingWrite(request, buffered))
+}
+
+fn pend(mut fs: Fs, session: Session, node: u64, take v: sim.fs_disk.Version, at: u64, len: u64) {
+    remember_write(mut fs, session, node, v.sequence, at, len, false)
     fs.sequence = v.sequence
     edit(mut fs, node, take v)
+}
+
+fn buffered_write(
+    mut fs: Fs,
+    session: Session,
+    node: u64,
+    take v: sim.fs_disk.Version,
+    at: u64,
+    len: u64,
+) {
+    // A one-sector write already has both outcomes at the inode cut.
+    if len > sim.fs_disk.SECTOR - at % sim.fs_disk.SECTOR
+        && at < sim.fs_disk.size(current(fs.nodes[node]), false)
+        && option.is_none(v.recoverable) {
+        remember_write(mut fs, session, node, v.sequence, at, len, true)
+    }
+    fs.sequence = v.sequence
+    edit(mut fs, node, take v)
+}
+
+fn commit_latest(
+    mut fs: Fs,
+    node: u64,
+    at: u64,
+    data: Bytes,
+    applied: sim.fs_disk.WriteEffect,
+) -> bool {
+    let whole = sim.fs_disk.commit_range(
+        mut fs.nodes[node].history,
+        list.len(fs.nodes[node].history) - 1,
+        at,
+        data,
+        applied,
+    )
+        && list.len(fs.nodes[node].history) == 1
+    list.retain(
+        mut fs.pending,
+        scoped fn(w: PendingWrite) -> bool {
+            let p = w.request
+            p.node != node || (!whole && (p.at < at || p.at + p.len > at + list.len(data)))
+        },
+    )
+    whole
+}
+
+fn zero_chunks(
+    mut fs: Fs,
+    session: Session,
+    mut plan: sim.world.Plan,
+    file: OpenFile,
+    at: u64,
+    count: u64,
+    modified: i64,
+) {
+    let mut block: Bytes = list.with_capacity(4096)
+    list.fill(mut block, 4096, 0u8)
+    for i in 0 .. count {
+        let offset = at + i * 4096
+        let mut v = sim.fs_disk.revised(current(fs.nodes[file.node]), fs.sequence + 1, modified)
+        let effect = sim.fs_disk.write(mut v, offset, block, None, mut plan)
+        if file.durable {
+            fs.sequence = v.sequence
+            edit(mut fs, file.node, take v)
+            let _ = commit_latest(mut fs, file.node, offset, block, effect)
+        } else {
+            buffered_write(mut fs, session, file.node, take v, offset, 4096)
+        }
+    }
 }
 
 // A refused write on a Durable or Direct handle still reached the disk.
@@ -1024,6 +1119,17 @@ fn refused_write(
     let (id, offset, field, n) = match op {
         Write(file: id, len: len) => (id, none, 1u64, len),
         WriteAt(file: id, at: at, len: len) => (id, Some(at), 2u64, len),
+        ZeroAt(file: id, at: at, len: len) if !fs.zero_extension && len > 4096 => {
+            let f = file_handle(session, id)
+            if int.saturating_add(at, len) <= 9223372036854775807
+                && result.is_ok(stage(fs, f, Some(at), len, modified))
+                && fitting(fs, plan, f, at, len) == len {
+                let count = sim.world.pick(mut plan, (len - 1) / 4096 + 1)
+                zero_chunks(mut fs, session, mut plan, f, at, count, modified)
+                return (at, count * 4096)
+            }
+            return (0, 0)
+        },
         _ => return (0, 0)
     }
     let f = file_handle(session, id)
@@ -1096,8 +1202,7 @@ fn write_what_fits(
         if f.durable {
             pend(mut fs, session, f.node, take v, at, fit)
         } else {
-            fs.sequence = v.sequence
-            edit(mut fs, f.node, take v)
+            buffered_write(mut fs, session, f.node, take v, at, fit)
         }
         if let Some(mut trace) = session.io_trace {
             list.push(mut trace, FileChanged(f.node))
@@ -1179,9 +1284,11 @@ fn write(
         let sequence = v.sequence
         if f.durable {
             pend(mut fs, session, f.node, take v, at, n)
-        } else {
+        } else if damaging {
             fs.sequence = sequence
             edit(mut fs, f.node, take v)
+        } else {
+            buffered_write(mut fs, session, f.node, take v, at, n)
         }
         if offset == None {
             let _ = map.update(
@@ -1214,28 +1321,16 @@ fn write(
             pend(mut fs, session, f.node, take v, at, n)
         }
     } else {
-        fs.sequence = v.sequence
-        edit(mut fs, f.node, take v)
+        if f.durable || damaging {
+            fs.sequence = v.sequence
+            edit(mut fs, f.node, take v)
+        } else {
+            buffered_write(mut fs, session, f.node, take v, at, n)
+        }
         if let Some(WritebackError) = effect {
             fs.nodes[f.node].writeback_error += 1
         }
-        let whole = f.durable
-            && sim.fs_disk.commit_range(
-                mut fs.nodes[f.node].history,
-                list.len(fs.nodes[f.node].history) - 1,
-                at,
-                data,
-                applied,
-            )
-            && list.len(fs.nodes[f.node].history) == 1
-        if f.durable {
-            list.retain(
-                mut fs.pending,
-                scoped fn(p: sim.fs_disk.Pending) -> bool {
-                    p.node != f.node || (!whole && (p.at < at || p.at + p.len > at + n))
-                },
-            )
-        }
+        let whole = f.durable && commit_latest(mut fs, f.node, at, data, applied)
         if let Some(mut trace) = session.io_trace {
             list.push(mut trace, FileChanged(f.node))
             if whole {
@@ -1296,7 +1391,8 @@ fn finish(mut fs: Fs, mut session: Session, mut s: Served[DirOp], take w: Issued
             whole = prefix && list.len(fs.nodes[node].history) == 1
             list.retain(
                 mut fs.pending,
-                scoped fn(p: sim.fs_disk.Pending) -> bool {
+                scoped fn(w: PendingWrite) -> bool {
+                    let p = w.request
                     p.node != node
                         || p.sequence > sequence
                         || (!prefix && (p.at < at || p.at + p.len > at + len))
@@ -1762,7 +1858,7 @@ fn request(
     if io_fault(fault) && !barrier {
         let node = match op {
             Write(file: id, ..) => file_handle(session, id).node,
-            WriteAt(file: id, ..) => file_handle(session, id).node,
+            WriteAt(file: id, ..) | ZeroAt(file: id, ..) => file_handle(session, id).node,
             Read(file: id, ..) => file_handle(session, id).node,
             ReadAt(file: id, ..) => file_handle(session, id).node,
             Close(file: id) => file_handle(session, id).node,
@@ -1978,7 +2074,7 @@ fn request(
             }
         },
         ZeroExtension(..) => {
-            let _ = answer(mut s, take c, ZeroExtensionSupported(true))
+            let _ = answer(mut s, take c, ZeroExtensionSupported(fs.zero_extension))
         },
         DirWindowsBacked(..) => {
             let _ = answer(mut s, take c, WindowsBacked(false))
@@ -2102,15 +2198,22 @@ fn request(
                 emit(mut fs, session, "write", file.node, (at, len, at), None, Refused)
                 refuse(mut s, take c, Other(28))
             } else {
-                let mut zeros: Bytes = list.with_capacity(len)
-                list.fill(mut zeros, len, 0u8)
+                let mut offset = at
+                if !fs.zero_extension && len > 4096 {
+                    let count = (len - 1) / 4096
+                    zero_chunks(mut fs, session, mut plan, file, at, count, modified)
+                    offset += count * 4096
+                }
+                let left = at + len - offset
+                let mut zeros: Bytes = list.with_capacity(left)
+                list.fill(mut zeros, left, 0u8)
                 write(
                     mut fs,
                     mut session,
                     mut plan,
                     fault,
                     id,
-                    Some(at),
+                    Some(offset),
                     take zeros,
                     modified,
                     mut s,

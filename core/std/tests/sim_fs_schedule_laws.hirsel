@@ -93,6 +93,168 @@ fn crashed(tasks: Tasks, c: Clock, take image: std.sim.fs.Fs, words: List[u64]) 
     read_back(tasks, c, take img, "f")
 }
 
+@test
+fn zero_extension_crashes_between_chunks(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    for synced in [false, true] {
+        let mut disk = std.sim.fs.new()
+        std.sim.fs.set_zero_extension(mut disk, false)
+        let (d, server) = std.sim.fs.mount(tasks, c, take disk, 65536, bytes 1048576)
+        assert(!result.unwrap(host.zero_extension(d)))
+        let mut f = result.unwrap(host.open(d, "f", ReadWrite))
+        result.unwrap(host.sync_dir(d))
+        result.unwrap(host.write_at(mut f, 0, b"head"))
+        result.unwrap(host.sync(mut f))
+        result.unwrap(host.zero_at(mut f, 4, 8195))
+        if synced {
+            result.unwrap(host.sync(mut f))
+        }
+        drop(take f)
+        drop(take d)
+        let image = result.unwrap(task.join(take server))
+        // Create, head, then three chunks. pick(6) cuts at 0, 3, 4 and 5.
+        for (
+            word,
+            kept,
+        ) in [(0u64, 0u64), (HALF, 4096u64), (0xc000000000000000u64, 8192u64), (ALL, 8195u64)] {
+            let mut want: Bytes = b"head"
+            list.append(
+                mut want,
+                filled(
+                    if synced {
+                        8195
+                    } else {
+                        kept
+                    },
+                    0,
+                ),
+            )
+            assert(crashed(tasks, c, clone(image), [word]) == want)
+        }
+    }
+    Ok(())
+}
+
+fn serve_partial_zero(take port: Served[DirOp], c: Clock, word: u64) -> std.sim.fs.Fs waits {
+    let mut disk = std.sim.fs.new()
+    std.sim.fs.set_zero_extension(mut disk, false)
+    let mut plan = cut([word])
+    std.sim.world.script(mut plan, 3, Eio)
+    std.sim.fs.serve(mut disk, mut plan, c, take port)
+    take disk
+}
+
+@test
+fn refused_zero_preserves_completed_durable_chunks(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    for (word, kept) in [(0u64, 0u64), (HALF, 4096u64), (ALL, 8192u64)] {
+        let (d, port) = provide.dir(bytes 65536)
+        let server = task.spawn(tasks, bytes 1048576, take port, c, word, serve_partial_zero)
+        let mut f = result.unwrap(host.open(d, "f", Durable))
+        result.unwrap(host.sync_dir(d))
+        result.unwrap(host.write_at(mut f, 0, filled(8195, 0xaa)))
+        let Error(Other(5)) = host.zero_at(mut f, 0, 8195) else {
+            fail("expected EIO during zero fill")
+        }
+        drop(take f)
+        drop(take d)
+        let image = result.unwrap(task.join(take server))
+        let mut want = filled(kept, 0)
+        list.append(mut want, filled(8195 - kept, 0xaa))
+        assert(crashed(tasks, c, take image, [0u64]) == want)
+    }
+    Ok(())
+}
+
+@test
+fn dirty_inodes_persist_independently(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    let (d, server) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 1048576)
+    let mut a = result.unwrap(host.open(d, "a", ReadWrite))
+    let mut b = result.unwrap(host.open(d, "b", ReadWrite))
+    result.unwrap(host.sync_dir(d))
+    result.unwrap(host.write_at(mut a, 0, b"A"))
+    result.unwrap(host.write_at(mut b, 0, b"B"))
+    result.unwrap(host.sync(mut a))
+    result.unwrap(host.sync(mut b))
+    result.unwrap(host.write_at(mut a, 1, b"1"))
+    result.unwrap(host.write_at(mut b, 1, b"2"))
+    drop(take a)
+    drop(take b)
+    drop(take d)
+    let image = result.unwrap(task.join(take server))
+    for first in [0u64, ALL] {
+        for second in [0u64, ALL] {
+            let mut disk = clone(image)
+            let mut plan = cut([first, second])
+            std.sim.fs.crash(mut disk, mut plan)
+            assert(
+                read_back(tasks, c, clone(disk), "a")
+                    == if first == ALL {
+                        b"A1"
+                    } else {
+                        b"A"
+                    },
+            )
+            assert(
+                read_back(tasks, c, take disk, "b")
+                    == if second == ALL {
+                        b"B2"
+                    } else {
+                        b"B"
+                    },
+            )
+        }
+    }
+    Ok(())
+}
+
+@test
+fn buffered_overwrite_tears_until_sync(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    for synced in [false, true] {
+        let (d, server) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 1048576)
+        let mut durable = result.unwrap(host.open(d, "f", Durable))
+        result.unwrap(host.sync_dir(d))
+        result.unwrap(host.write_at(mut durable, 0, filled(2048, 0xaa)))
+        let mut f = result.unwrap(host.open(d, "f", ReadWrite))
+        result.unwrap(host.write_at(mut f, 0, filled(1536, 0xbb)))
+        result.unwrap(host.write_at(mut durable, 1536, filled(512, 0xcc)))
+        if synced {
+            result.unwrap(host.sync(mut f))
+        }
+        drop(take durable)
+        drop(take f)
+        drop(take d)
+        let image = result.unwrap(task.join(take server))
+        for mask in 0u64 .. 8u64 {
+            let mut words: List[u64] = [ALL, ALL]
+            let mut want: Bytes = list.new()
+            for sector in 0u64 .. 3u64 {
+                let keep = (mask & (1u64 << sector)) != 0
+                list.push(
+                    mut words,
+                    if keep {
+                        ALL
+                    } else {
+                        0u64
+                    },
+                )
+                list.append(
+                    mut want,
+                    filled(
+                        512,
+                        if keep || synced {
+                            0xbb
+                        } else {
+                            0xaa
+                        },
+                    ),
+                )
+            }
+            list.append(mut want, filled(512, 0xcc))
+            assert(crashed(tasks, c, clone(image), words) == want)
+        }
+    }
+    Ok(())
+}
+
 // Sites: 0 open, 1 sync_dir, 2 the refused durable write of A at 0,
 // 3 open, 4 the buffered write of B at 4096. The refused write stays
 // readable and pending; the buffered write is a later, disjoint change.

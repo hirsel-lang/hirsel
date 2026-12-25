@@ -53,7 +53,7 @@ VARIABLES now,        \* Fleet time
           tomb,       \* the installed tombstone's pair, 0 while the Place serves
           casAt,      \* ghost: Fleet time of the terminal CAS
           pin,        \* Fleet's retired_at: the time it signs when it pins the tombstone
-          desig,      \* the FinishErase designation is recorded
+          desig,      \* the retired_at_ms of the accepted FinishErase, or {}
           janitor,    \* a janitor entry for P exists
           erasedAt,   \* Fleet time of the sweep, 0 before it
           hadReceipt, \* ghost: the true receipt was stored when the sweep began
@@ -150,6 +150,17 @@ Trim(old, ret) ==
              THEN Chunk(m) + 1 ELSE Chunk(m)
     IN Max(old, f)
 
+\* A preview may name any old base, even one the fresh horizon still retains.
+\* A LiveRangeEntry can pass history_dead_key just like a normal reclaim item.
+\* Project the admitted items back to keys before issuing the DELETEs.
+ReclaimBases(old, retained, rev) ==
+    LET chosen == old \ retained
+        items == [key : old, kind : {"Normal", "LiveRangeEntry"}]
+        admitted == {item \in items :
+            \/ item.key \in chosen
+            \/ Mutant = "live_range_bypass" /\ rev # 0 /\ item.kind = "LiveRangeEntry"}
+    IN {item.key : item \in admitted}
+
 (* ---- Holders ---- *)
 
 \* A cut: optionally install the next decided revision, optionally record a newer
@@ -168,7 +179,7 @@ Cut(h, inst, t) ==
            window == KeepWindow(run, pol.rev, res2, t, st)
            ret2 == window \cup KeepCount(v.ret) \cup {N + 1}
            first2 == Trim(v.first, ret2)
-           drop == {<<"b", b>> : b \in v.ret \ ret2} \cup {<<"c", j>> : j \in v.first..(first2 - 1)}
+           drop == {<<"b", b>> : b \in ReclaimBases(v.ret, ret2, pol.rev)} \cup {<<"c", j>> : j \in v.first..(first2 - 1)}
            won == v.ver = head.ver /\ tomb = 0
            rec == [ver |-> head.ver + 1, ret |-> ret2,
                    from |-> IF window = {} THEN 0 ELSE SetMin(window),
@@ -259,10 +270,10 @@ TerminalCAS(offer, seat) ==
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, receipts, pin, desig, janitor,
                    erasedAt, hadReceipt, restored>>
 
-\* The controller pins the tombstone and signs retired_at at its Fleet time then.
+\* Fleet can report a pin made any time since the terminal CAS.
 Pin ==
     /\ tomb # 0 /\ pin = 0
-    /\ pin' = now
+    /\ pin' \in casAt..now
     /\ janitor' = (Mutant = "janitor_at_tombstone")
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, receipts, tomb, casAt, desig,
                    erasedAt, hadReceipt, restored, tombBy>>
@@ -270,26 +281,29 @@ Pin ==
 \* The end of every window. Store derives its part from the receipt's bytes (the
 \* final head's MANIFEST record and the Retirement); Fleet derives its part from
 \* its own decisions, which include revisions the MANIFEST never installed.
-From == IF Mutant = "gate_from_signed_time" THEN signed.at ELSE pin
-StoreEnd ==
-    SetMax({From + signed.days, From + DaysOf(head.rev)}
-           \cup {Min(q.end, From) + q.days : q \in head.res})
+From(t) == IF Mutant = "gate_from_signed_time" THEN signed.at ELSE t
+StoreEnd(t) ==
+    SetMax({From(t) + signed.days, From(t) + DaysOf(head.rev)}
+           \cup {Min(q.end, From(t)) + q.days : q \in head.res})
 FleetEnd ==
-    SetMax({From + DaysOf(Len(decided))}
-           \cup {Min(decided[r + 1], From) + Days[r] : r \in 1..(Len(decided) - 1)})
-End == IF Mutant = "erase_store_end_only" THEN StoreEnd ELSE Max(StoreEnd, FleetEnd)
+    SetMax({From(pin) + DaysOf(Len(decided))}
+           \cup {Min(decided[r + 1], From(pin)) + Days[r] : r \in 1..(Len(decided) - 1)})
+End(t) == IF Mutant = "erase_store_end_only" THEN StoreEnd(t) ELSE Max(StoreEnd(t), FleetEnd)
 
-\* The FinishErase designation, and with it the janitor entry.
-Designate ==
-    /\ pin # 0 /\ ~desig /\ now >= End
-    /\ desig' = TRUE /\ janitor' = TRUE
+\* The designation's retired_at_ms is input, independent of Fleet's pin.
+\* Check it against signed_at_ms in the verified Retirement from the receipt.
+Designate(retired) ==
+    /\ pin # 0 /\ desig = {}
+    /\ retired >= signed.at \/ Mutant = "backdated_retirement"
+    /\ now >= End(retired)
+    /\ desig' = {retired} /\ janitor' = TRUE
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, receipts, tomb, casAt, pin,
                    erasedAt, hadReceipt, restored, tombBy>>
 
 \* The sweep of P: finish_place_erase under the designation, or the janitor's entry.
 Sweep ==
     /\ tomb # 0 /\ erasedAt = 0
-    /\ desig \/ janitor \/ Mutant = "erase_on_tombstone"
+    /\ desig # {} \/ janitor \/ Mutant = "erase_on_tombstone"
     /\ erasedAt' = now
     /\ hadReceipt' = ([pair |-> tomb, obs |-> head] \in receipts)
     /\ gone' = [b \in DOMAIN gone |-> IF b <= N /\ gone[b] = 0 THEN now ELSE gone[b]]
@@ -320,7 +334,7 @@ Init ==
     /\ prevRet = {1} /\ byTime = FALSE /\ late = FALSE
     /\ signed = [at |-> 0, days |-> 0]
     /\ cand = [pair |-> 0, obs |-> NoHead] /\ pairs = 0 /\ receipts = {}
-    /\ tomb = 0 /\ casAt = 0 /\ pin = 0 /\ desig = FALSE /\ janitor = FALSE
+    /\ tomb = 0 /\ casAt = 0 /\ pin = 0 /\ desig = {} /\ janitor = FALSE
     /\ erasedAt = 0 /\ hadReceipt = FALSE /\ restored = NoHead
     /\ tombBy = [home |-> "own", seat |-> "none"]
 
@@ -328,7 +342,8 @@ Next ==
     \/ Tick \/ Decide
     \/ \E h \in Holders : Claim(h) \/ \E inst \in BOOLEAN, t \in 0..MaxTime : Cut(h, inst, t)
     \/ \E p \in pending : ApplyDelete(p)
-    \/ Sign \/ Observe \/ WriteReceipt \/ Pin \/ Designate \/ Sweep
+    \/ Sign \/ Observe \/ WriteReceipt \/ Pin \/ Sweep
+    \/ \E retired \in 0..now : Designate(retired)
     \/ \E offer \in {"none"} \cup Pools, seat \in Pools : TerminalCAS(offer, seat)
     \/ \E rc \in receipts : Restore(rc)
 
@@ -398,7 +413,10 @@ TombstoneHasReceipt == (tomb # 0 /\ erasedAt = 0) => [pair |-> tomb, obs |-> hea
 TombstoneCustody == tomb # 0 => tombBy.home = Home /\ (Home = "own" \/ tombBy.seat = Home)
 
 \* No erase before the receipt and the end of every window.
-NoEarlyErase == erasedAt # 0 => hadReceipt /\ \A b \in 1..N : Expiry(b) <= erasedAt
+NoEarlyErase == erasedAt # 0 =>
+    /\ hadReceipt
+    /\ \A retired \in desig : retired >= signed.at
+    /\ \A b \in 1..N : Expiry(b) <= erasedAt
 
 \* A restore of a retired Place plans from the head the tombstone replaced.
 RestoreExact == restored.ver # 0 => restored = head
@@ -413,6 +431,6 @@ NoResidual == head.res = {}
 NoErase == erasedAt = 0
 NoSupersededReceipt == Cardinality(receipts) < 2
 NoRetiredRestore == restored.ver = 0
-NoRetiredWindow == ~(pin # 0 /\ ~desig /\ now > pin)
+NoRetiredWindow == ~(pin # 0 /\ desig = {} /\ now > pin)
 
 =============================================================================
