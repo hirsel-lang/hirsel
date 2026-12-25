@@ -1,5 +1,54 @@
-struct Cell { next: u64, family: u64, lock: u64, reserved: Inline[u64,4], closed: u64, id: u64, hand: u64, kind: u64, a: u64, b: u64, boot: u64, length: u64, pending: u64, held: u64 }
-struct RequestRow { next: u64, id: u64, words: Inline[u64,9], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64 }
+// C ABI compatible 136-byte Cell and 144-byte RequestRow split into cohesive sub-structs.
+struct CellHeader {
+    next: u64,
+    family: u64,
+    lock: u64,
+    users: u64,
+    reserved: Inline[u64, 3],
+    closed: u64,
+    id: u64,
+    hand: u64,
+    kind: u64,
+}
+
+struct CellData {
+    a: u64,
+    b: u64,
+    boot: u64,
+    length: u64,
+}
+
+struct PortQueues {
+    pending: u64,
+    held: u64,
+}
+
+struct Cell {
+    header: CellHeader,
+    data: CellData,
+    port: PortQueues,
+}
+
+struct CallPayload {
+    words: Inline[u64, 9],
+    data: u64,
+    length: u64,
+}
+
+struct CallReply {
+    dst: u64,
+    room: u64,
+    written: u64,
+    reply: u64,
+    secret: u64,
+}
+
+struct RequestRow {
+    next: u64,
+    id: u64,
+    payload: CallPayload,
+    reply: CallReply,
+}
 
 @private_kernel
 fn success(value: u64, written: u64) -> Outcome noalloc {
@@ -31,9 +80,10 @@ fn capacity(needed: u64, available: u64) -> Outcome noalloc {
 @private_kernel
 fn drop_cells(ctx: u64) noalloc {
     drop_providers(ctx)
-    rt.store64(ctx + 336, 0)
-    let slab = rt.load64(ctx + 192)
-    rt.store64(ctx + 192, 0)
+    let cx = rt.borrow_mut(Context, ctx)
+    cx.providers = 0
+    let slab = cx.slab
+    cx.slab = 0
     if slab != 0 { release_slab(slab) }
 }
 
@@ -41,18 +91,19 @@ fn drop_cells(ctx: u64) noalloc {
 // are priced per kind, whatever this header takes.
 @private_kernel
 fn create_provider(ctx: u64, kind: u64, room: u64, size: u64) -> Outcome noalloc {
+    if !core_abi_layout_ok() { stop(102) }
     let price = if kind >= 5 && kind <= 7 { 672 } else { 448 }
     let r = hirsel_core_alloc(ctx, 0, bytes[Cell], 8, price + room, room > 0x7fffffffffffff00, 0u8)
     if r.ptr == 0 { capacity(r.requested, r.available) } else {
         rt.zero(r.ptr, bytes[Cell])
         let cell = rt.borrow_mut(Cell, r.ptr)
-        cell.family = 0x636f7265
-        cell.kind = kind
-        cell.a = room
-        cell.b = size
-        cell.boot = room
+        cell.header.family = 0x636f7265
+        cell.header.kind = kind
+        cell.data.a = room
+        cell.data.b = size
+        cell.data.boot = room
         publish_cell(ctx, r.ptr)
-        success(cell.id, cell.hand)
+        success(cell.header.id, cell.header.hand)
     }
 }
 
@@ -60,7 +111,8 @@ fn create_provider(ctx: u64, kind: u64, room: u64, size: u64) -> Outcome noalloc
 fn create_cell(ctx: u64, kind: u64, a: u64, b: u64, len: u64) -> Outcome noalloc {
     let mut result = cancelled()
     if ctx != 0 && len <= 0x7fffffffffffffff && (len == 0 || a != 0) {
-        let payer = rt.load64(ctx)
+        let cx = rt.borrow(Context, ctx)
+        let payer = cx.payer
         let charge = bytes[Cell] + len
         if payer != 0 && charge > rt.load64(payer) {
             result = capacity(charge, rt.load64(payer))
@@ -72,29 +124,30 @@ fn create_cell(ctx: u64, kind: u64, a: u64, b: u64, len: u64) -> Outcome noalloc
                 rt.store64(base + 8, charge + 32)
                 rt.store64(base + 16, charge)
                 rt.store64(base + 24, payer)
-                let root = rt.load64(ctx + 344)
+                let root = cx.root
+                let rcx = rt.borrow(Context, root)
                 let cell = rt.borrow_mut(Cell, p)
-                cell.family = 0x636f7265
-                cell.id = hirsel_core_dest_id()
-                if kind != 1 && kind != 2 { cell.hand = hirsel_core_dest_id() }
-                cell.kind = kind
-                cell.a = a
-                cell.b = b
-                cell.boot = a
-                cell.length = len
+                cell.header.family = 0x636f7265
+                cell.header.id = hirsel_core_dest_id()
+                if kind != 1 && kind != 2 { cell.header.hand = hirsel_core_dest_id() }
+                cell.header.kind = kind
+                cell.data.a = a
+                cell.data.b = b
+                cell.data.boot = a
+                cell.data.length = len
                 if len != 0 {
-                    cell.a = p + bytes[Cell]
-                    rt.copy(cell.a, a, len)
+                    cell.data.a = p + bytes[Cell]
+                    rt.copy(cell.data.a, a, len)
                 }
                 if payer != 0 {
                     rt.store64(payer, rt.load64(payer) - charge)
                     rt.store64(payer + 8, rt.load64(payer + 8) + charge)
                 }
-                lock(root + 352)
-                cell.next = rt.load64(root + 336)
-                rt.atomic_store64(root + 336, p, Release)
-                unlock(root + 352)
-                result = success(cell.id, cell.hand)
+                lock(root + rt.offset_of(Context, providers_lock))
+                cell.header.next = rcx.providers
+                rt.atomic_store64(root + rt.offset_of(Context, providers), p, Release)
+                unlock(root + rt.offset_of(Context, providers_lock))
+                result = success(cell.header.id, cell.header.hand)
             }
         }
     }
@@ -105,15 +158,18 @@ fn create_cell(ctx: u64, kind: u64, a: u64, b: u64, len: u64) -> Outcome noalloc
 fn pin_held(ctx: u64, hand: u64, kind: u64) -> u64 noalloc {
     let mut p = 0
     if ctx != 0 && hand != 0 {
-        let root = rt.load64(ctx + 344)
-        lock(root + 352)
-        p = rt.load64(root + 336)
-        while p != 0 && (rt.load64(p + 8) != 0x636f7265 || rt.load64(p + rt.offset_of(Cell, hand)) != hand || rt.load64(p + 56) != 0) { p = rt.load64(p) }
-        let found = if p == 0 { 0 } else { rt.load64(p + rt.offset_of(Cell, kind)) }
+        let root = rt.borrow(Context, ctx).root
+        lock(root + rt.offset_of(Context, providers_lock))
+        p = rt.borrow(Context, root).providers
+        while p != 0 && (rt.borrow(Cell, p).header.family != 0x636f7265 || rt.borrow(Cell, p).header.hand != hand || rt.borrow(Cell, p).header.closed != 0) {
+            p = rt.borrow(Cell, p).header.next
+        }
+        let found = if p == 0 { 0 } else { rt.borrow(Cell, p).header.kind }
         if found == kind || (kind == 5 && found >= 5 && found <= 9) {
-            rt.store64(cell_users(p), rt.load64(cell_users(p)) + 1)
+            let cell = rt.borrow_mut(Cell, p)
+            cell.header.users = cell.header.users + 1
         } else { p = 0 }
-        unlock(root + 352)
+        unlock(root + rt.offset_of(Context, providers_lock))
     }
     p
 }
@@ -134,7 +190,7 @@ pub fn hirsel_core_provide_process(ctx: u64, site: u64) -> Outcome noalloc {
 pub fn hirsel_core_process_trigger(ctx: u64, trigger: u64, site: u64) -> Outcome noalloc {
     let p = pin_held(ctx, trigger, 3)
     if p == 0 { no_hand(ctx, trigger, site) } else {
-        rt.atomic_store64(p + rt.offset_of(Cell, a), 1, Release)
+        rt.atomic_store64(p + rt.offset_of(Cell, data) + rt.offset_of(CellData, a), 1, Release)
         unpin_cell(ctx, p)
         success(0, 0)
     }
@@ -200,15 +256,15 @@ pub fn hirsel_core_port_next(ctx: u64, served: u64, site: u64) -> Outcome noallo
     let p = pin_held(ctx, served, 5)
     if p == 0 { no_hand(ctx, served, site) } else {
         let port = rt.borrow_mut(Cell, p)
-        let at = port.pending
+        let at = port.port.pending
         let mut id = 0
         if at != 0 {
             let row = rt.borrow_mut(RequestRow, at)
             id = hirsel_core_dest_id()
-            port.pending = row.next
+            port.port.pending = row.next
             row.id = id
-            row.next = port.held
-            port.held = at
+            row.next = port.port.held
+            port.port.held = at
         }
         unpin_cell(ctx, p)
         success(id, if at == 0 { 0 } else { 1 })
@@ -219,26 +275,29 @@ pub fn hirsel_core_port_next(ctx: u64, served: u64, site: u64) -> Outcome noallo
 fn call_link(ctx: u64, served: u64, id: u64) -> u64 noalloc {
     let mut found = 0
     let live = ctx != 0 && id != 0
-    let root = if live { rt.load64(ctx + 344) } else { 0 }
-    if live { lock(root + 352) }
-    let mut p = if live { rt.load64(root + 336) } else { 0 }
+    let root = if live { rt.borrow(Context, ctx).root } else { 0 }
+    if live { lock(root + rt.offset_of(Context, providers_lock)) }
+    let mut p = if live { rt.borrow(Context, root).providers } else { 0 }
     while p != 0 && found == 0 {
         let port = rt.borrow(Cell, p)
-        if port.family == 0x636f7265 && port.closed == 0 && port.kind >= 5 && port.kind <= 9 && (served == 0 || port.hand == served) {
-            let mut link = p + rt.offset_of(Cell, held)
-            while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != id { link = rt.load64(link) }
+        if port.header.family == 0x636f7265 && port.header.closed == 0 && port.header.kind >= 5 && port.header.kind <= 9 && (served == 0 || port.header.hand == served) {
+            let mut link = p + rt.offset_of(Cell, port) + rt.offset_of(PortQueues, held)
+            while rt.load64(link) != 0 && rt.borrow(RequestRow, rt.load64(link)).id != id { link = rt.load64(link) }
             if rt.load64(link) != 0 { found = link }
         }
-        p = port.next
+        p = port.header.next
     }
-    if live { unlock(root + 352) }
+    if live { unlock(root + rt.offset_of(Context, providers_lock)) }
     found
 }
 
 @private_kernel
 pub fn hirsel_core_call_word(ctx: u64, id: u64, i: u64, site: u64) -> Outcome noalloc {
     let link = call_link(ctx, 0, id)
-    if link == 0 { refused(ctx, site) } else { success(if i < 9 { rt.load64(rt.load64(link) + 16 + 8 * i) } else { 0 }, 0) }
+    if link == 0 { refused(ctx, site) } else {
+        let base = rt.load64(link) + rt.offset_of(RequestRow, payload) + rt.offset_of(CallPayload, words)
+        success(if i < 9 { rt.load64(base + 8 * i) } else { 0 }, 0)
+    }
 }
 
 @private_kernel
@@ -246,7 +305,7 @@ pub fn hirsel_core_call_secret(ctx: u64, id: u64, i: u64, site: u64) -> Outcome 
     let link = call_link(ctx, 0, id)
     if link == 0 { refused(ctx, site) } else {
         let row = rt.borrow(RequestRow, rt.load64(link))
-        if i != 0 || row.secret == 0 { refused(ctx, site) } else { success(row.secret, 0) }
+        if i != 0 || row.reply.secret == 0 { refused(ctx, site) } else { success(row.reply.secret, 0) }
     }
 }
 
@@ -255,13 +314,13 @@ pub fn hirsel_core_call_payload_prefix(ctx: u64, id: u64, field: u64, max: u64, 
     let link = call_link(ctx, 0, id)
     if link == 0 || out == 0 || field != 0 { refused(ctx, site) } else {
         let row = rt.borrow(RequestRow, rt.load64(link))
-        let count = if max < row.length { max } else { row.length }
+        let count = if max < row.payload.length { max } else { row.payload.length }
         let len = rt.load64(out + 8)
         let cap = rt.load64(out + 16)
         if len > cap { refused(ctx, site) } else if count > cap - len { no_room(ctx, site, count, cap - len) } else {
-            rt.copy(rt.load64(out) + len, row.data, count)
+            rt.copy(rt.load64(out) + len, row.payload.data, count)
             rt.store64(out + 8, len + count)
-            success(row.length - count, 0)
+            success(row.payload.length - count, 0)
         }
     }
 }
@@ -277,10 +336,10 @@ pub fn hirsel_core_port_fill(ctx: u64, served: u64, id: u64, buf: u64, site: u64
     if served == 0 || link == 0 || buf == 0 { refused(ctx, site) } else {
         let row = rt.borrow_mut(RequestRow, rt.load64(link))
         let n = rt.load64(buf + 8)
-        let left = row.room - row.written
+        let left = row.reply.room - row.reply.written
         let count = if n < left { n } else { left }
-        rt.copy(row.dst + row.written, rt.load64(buf), count)
-        row.written = row.written + count
+        rt.copy(row.reply.dst + row.reply.written, rt.load64(buf), count)
+        row.reply.written = row.reply.written + count
         success(count, 0)
     }
 }
@@ -291,7 +350,7 @@ pub fn hirsel_core_port_reply(ctx: u64, served: u64, id: u64, tag: u64, a: u64, 
     if served == 0 || link == 0 { refused(ctx, site) } else {
         let row = rt.borrow(RequestRow, rt.load64(link))
         let reply = [tag, a, b, d, e, f, g]
-        rt.copy(row.reply, rt.ptr(reply), 56)
+        rt.copy(row.reply.reply, rt.ptr(reply), 56)
         rt.store64(link, row.next)
         success(0, 0)
     }

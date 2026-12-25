@@ -8,15 +8,23 @@ struct Drop { clean: fn(u64, u64, u64, u64) -> bool }
 
 @private_kernel
 fn queue(ctx: u64) -> u64 noalloc {
-    if rt.load64(ctx + 240) == 0 { ctx + 272 } else { rt.load64(ctx + 240) }
+    let q = rt.borrow(Context, ctx).queue
+    if q == 0 { ctx + rt.offset_of(Context, local_queue) } else { q }
 }
 
 @private_kernel
 fn enqueue(q: u64, t: u64) noalloc {
-    let tail = rt.load64(q + 8)
-    if tail == 0 { rt.store64(q, t) } else { rt.store64(tail + 8, t) }
-    rt.store64(q + 8, t)
-    rt.store64(t + 8, 0)
+    let qv = rt.borrow_mut(TaskQueue, q)
+    let tail = qv.tail
+    if tail == 0 {
+        qv.head = t
+    } else {
+        let prev = rt.borrow_mut(Task, tail)
+        prev.next = t
+    }
+    qv.tail = t
+    let tv = rt.borrow_mut(Task, t)
+    tv.next = 0
 }
 
 @private_kernel
@@ -26,16 +34,17 @@ fn stack_guard() -> u64 noalloc { 65536 }
 // completion maps only as many as run at once.
 @private_kernel
 fn start_stack(t: u64) noalloc {
-    let ctx = rt.load64(t + 16)
-    let reserve = rt.load64(ctx + 368)
+    let task = rt.borrow_mut(Task, t)
+    let cx = rt.borrow_mut(Context, task.child)
+    let reserve = cx.stack_reserve
     let stack = pages(reserve + stack_guard())
     if protect(stack, stack_guard()) != 0 { stop_memory() }
     let top = stack + stack_guard() + reserve
-    rt.store64(ctx + 24, top - 7864320)
+    cx.stack_limit = top - 7864320
     let mut start = rt.borrow_mut(Start, top - resume_offset())
     start.run = enter_task
-    rt.store64(t, top - switch_size())
-    rt.store64(t + 32, stack)
+    task.sp = top - switch_size()
+    task.stack = stack
 }
 
 @private_kernel
@@ -44,34 +53,37 @@ fn run_one(q: u64) noalloc {
     if t == 0 {
         yield_worker()
     } else {
-        rt.store64(q, rt.load64(t + 8))
-        if rt.load64(q) == 0 { rt.store64(q + 8, 0) }
+        let qv = rt.borrow_mut(TaskQueue, q)
+        let task = rt.borrow_mut(Task, t)
+        qv.head = task.next
+        if qv.head == 0 { qv.tail = 0 }
         let current = rt.tls_get()
-        let ctx = rt.load64(t + 16)
-        let owner = rt.load64(ctx + 648)
+        let ctx = task.child
+        let cx = rt.borrow(Context, ctx)
+        let owner = rt.borrow_mut(Context, cx.owner)
         rt.tls_set(ctx)
         hirsel_core_refunds_drain(ctx)
         // The request stays set, so the body's own poll sees it too.
-        if rt.load64(t) == 0 && rt.load64(t + 32) != 0 && cancel_visible(ctx) {
-            rt.store64(t + 32, 0)
+        if task.sp == 0 && task.input_clean != 0 && cancel_visible(ctx) {
+            task.input_clean = 0
             run_body(ctx)
             flush_steps(ctx)
         } else {
-            if rt.load64(t) == 0 { start_stack(t) }
-            rt.switch_stack(q + 16, rt.load64(t))
+            if task.sp == 0 { start_stack(t) }
+            rt.switch_stack(q + rt.offset_of(TaskQueue, return_sp), task.sp)
         }
         rt.tls_set(current)
-        let state = rt.load64(t + 24)
+        let state = task.state
         if state == 0 {
             enqueue(q, t)
         } else if state == 2 {
-            rt.store64(t + 24, 0)
+            task.state = 0
         } else {
-            if rt.load64(t + 32) != 0 {
-                unmap(rt.load64(t + 32), rt.load64(ctx + 368) + stack_guard())
+            if task.stack != 0 {
+                unmap(task.stack, cx.stack_reserve + stack_guard())
             }
-            rt.store64(owner + 656, rt.load64(owner + 656) - 1)
-            if q != t + 128 { complete(t) }
+            owner.live_tasks = owner.live_tasks - 1
+            if q != t + rt.offset_of(Task, unit_queue) { complete(t) }
         }
     }
 }
@@ -79,12 +91,12 @@ fn run_one(q: u64) noalloc {
 @private_kernel
 fn turn(ctx: u64) noalloc {
     flush_steps(ctx)
-    let t = rt.load64(ctx + 232)
+    let t = rt.borrow(Context, ctx).task
     let q = queue(ctx)
     if t == 0 {
         let ready = queued(ctx)
         run_one(q)
-    } else { rt.switch_stack(t, rt.load64(q + 16)) }
+    } else { rt.switch_stack(t + rt.offset_of(Task, sp), rt.borrow(TaskQueue, q).return_sp) }
     draw_steps(ctx)
     hirsel_core_refunds_drain(ctx)
 }
@@ -97,24 +109,24 @@ fn idle_root(ctx: u64) -> bool noalloc { parks(ctx) }
 // the joining context, or 1 once the task starts to complete.
 @private_kernel
 fn park_root(ctx: u64, done: u64) noalloc {
-    let waiter = rt.atomic_cas64(done + 80, 0, ctx, AcqRel)
+    let waiter = rt.atomic_cas64(done + (rt.offset_of(Task, waiter) - rt.offset_of(Task, done)), 0, ctx, AcqRel)
     if waiter == 0 || waiter == ctx { park(ctx) } else { turn(ctx) }
 }
 
 // A completing task may still be waking this context.
 @private_kernel
 fn leave_join(ctx: u64, t: u64) noalloc {
-    if rt.atomic_cas64(t + 120, ctx, 0, AcqRel) == 1 {
-        while rt.atomic_load64(t + 40, Acquire) == 0 { yield_worker() }
+    if rt.atomic_cas64(t + rt.offset_of(Task, waiter), ctx, 0, AcqRel) == 1 {
+        while rt.atomic_load64(t + rt.offset_of(Task, done), Acquire) == 0 { yield_worker() }
     }
 }
 
-// The joiner may free the task and its context once t+40 is set.
+// The joiner may free the task and its context once t.done is set.
 @private_kernel
 fn complete(t: u64) noalloc {
-    let waiter = rt.atomic_exchange64(t + 120, 1, AcqRel)
+    let waiter = rt.atomic_exchange64(t + rt.offset_of(Task, waiter), 1, AcqRel)
     if waiter != 0 { wake(waiter) }
-    rt.atomic_store64(t + 40, 1, Release)
+    rt.atomic_store64(t + rt.offset_of(Task, done), 1, Release)
 }
 
 @private_kernel
@@ -127,47 +139,49 @@ fn enter_task() noalloc {
 
 @private_kernel
 fn run_body(ctx: u64) noalloc {
-    if rt.load64(ctx + 224) != 0 { draw_steps(ctx) }
-    let t = rt.load64(ctx + 232)
+    let cx = rt.borrow_mut(Context, ctx)
+    if cx.step_account != 0 { draw_steps(ctx) }
+    let t = cx.task
+    let task = rt.borrow_mut(Task, t)
     let mut again = true
     let mut status = 0u8
     while again {
-        let op = rt.borrow(Body, t + 48)
-        status = op.run(ctx, rt.load64(t + 56), rt.load64(t + 64))
-        again = rt.load64(t + 152) != 0
+        let op = rt.borrow(Body, t + rt.offset_of(Task, body))
+        status = op.run(ctx, task.result, task.arg)
+        again = task.transfer_arg != 0
         if again {
-            discard(rt.load64(t + 64))
-            rt.store64(t + 64, rt.load64(t + 152))
-            rt.store64(t + 152, 0)
-            discard(rt.load64(ctx + 328))
-            rt.store64(ctx + 328, 0)
+            discard(task.arg)
+            task.arg = task.transfer_arg
+            task.transfer_arg = 0
+            discard(cx.frame_record)
+            cx.frame_record = 0
         }
     }
-    let rows = rt.load64(t + 160)
+    let rows = task.rows
     if rows != 0 && status == 0u8 {
-        let old = rt.load64(t + 56)
-        let n = rt.load64(t + 80)
+        let old = task.result
+        let n = task.result_size
         let charge = content_charge(rows, old)
         let fresh = block(ctx, 0, n, 16, 0)
         pack_item(ctx, rows, old, fresh, n)
         discard(old)
-        rt.store64(t + 56, fresh)
-        let payer = rt.load64(ctx)
+        task.result = fresh
+        let payer = cx.payer
         hirsel_core_refunds_drain(ctx)
         if charge > rt.load64(payer) { stop(102) }
         rt.store64(payer, rt.load64(payer) - charge)
         rt.store64(payer + 8, rt.load64(payer + 8) + charge)
         move_owners(ctx, rows, fresh, payer, false)
     }
-    withdraw_providers(ctx, rt.load64(ctx))
+    withdraw_providers(ctx, cx.payer)
     scheduled_finish(ctx, rt.u64(status))
-    rt.store64(t + 72, rt.u64(status))
-    rt.store64(t + 24, 1)
+    task.status = rt.u64(status)
+    task.state = 1
 }
 
 @private_kernel
 fn cancel_visible(ctx: u64) -> bool noalloc {
-    rt.load64(ctx + 184) == 0 && rt.atomic_load8(ctx + 176, Acquire) != 0
+    rt.borrow(Context, ctx).finalizer_state == 0 && rt.atomic_load8(ctx + rt.offset_of(Context, cancel_flag), Acquire) != 0
 }
 
 @private_kernel
@@ -180,53 +194,58 @@ pub fn hirsel_core_check_cancel(ctx: u64, site: u64) -> u8 noalloc {
 
 @private_kernel
 pub fn hirsel_core_cancel(ctx: u64, t: u64) noalloc {
-    let child = rt.load64(t + 16)
-    rt.atomic_store8(child + 176, 1, Release)
+    let child = rt.borrow(Task, t).child
+    rt.atomic_store8(child + rt.offset_of(Context, cancel_flag), 1, Release)
     wake(child)
 }
 
 @private_kernel
 fn spawn(ctx: u64, n: u64, input: u64, body: fn(u64, u64, u64) -> u8, layout: TaskLayout, site: u64, unit: bool) -> Spawn noalloc {
+    let cx = rt.borrow(Context, ctx)
     let fixed = 288 + layout.result.logical
-    let r = debit(rt.load64(ctx), n + fixed, fixed < 288 || n + fixed < fixed)
+    let r = debit(cx.payer, n + fixed, fixed < 288 || n + fixed < fixed)
     if r.ptr == 0 {
         Spawn(task: 0, available: r.available, status: 0u8)
     } else {
-        let size = if test_sim(ctx) == 0 { 192 } else { 208 }
+        let size = if test_sim(ctx) == 0 { bytes[Task] } else { bytes[Task] + 16 }
         let t = block(ctx, r.ptr, size, 8, fixed)
         rt.zero(t, size)
+        let task = rt.borrow_mut(Task, t)
         let child = hirsel_core_context_new(n)
+        let cc = rt.borrow_mut(Context, child)
         inherit_steps(ctx, child, unit)
-        rt.store64(rt.load64(child) + 56, r.ptr)
-        rt.store64(child + 368, rt.load64(ctx + 368))
-        rt.store64(child + 472, rt.load64(ctx + 472))
-        if !unit { rt.store64(child + 424, rt.load64(ctx + 424)) }
-        rt.copy(child + 32, ctx + 32, 16)
-        rt.copy(child + 64, ctx + 64, 64)
-        rt.store64(child + 160, rt.load64(ctx + 160))
-        rt.store64(child + 232, t)
-        rt.store64(child + 344, rt.load64(ctx + 344))
-        if !unit { rt.store64(child + 520, rt.load64(ctx + 520)) }
-        rt.store64(child + 248, rt.load64(ctx + 248))
-        let alone = unit && rt.load64(ctx + 472) == 0
-        let q = if alone { t + 128 } else { queue(ctx) }
-        let owner = if alone { child } else { rt.load64(ctx + 648) }
-        rt.store64(child + 648, owner)
-        rt.store64(owner + 656, rt.load64(owner + 656) + 1)
+        rt.store64(cc.payer + 56, r.ptr)
+        cc.stack_reserve = cx.stack_reserve
+        cc.test_run = cx.test_run
+        if !unit {
+            let cs = rt.borrow_mut(SweepState, child + rt.offset_of(Context, sweep))
+            cs.owner = rt.borrow(SweepState, ctx + rt.offset_of(Context, sweep)).owner
+        }
+        rt.copy(child + rt.offset_of(Context, entropy), ctx + rt.offset_of(Context, entropy), 16)
+        rt.copy(child + rt.offset_of(Context, map_hash_key), ctx + rt.offset_of(Context, map_hash_key), 64)
+        cc.config = cx.config
+        cc.task = t
+        cc.root = cx.root
+        if !unit { cc.unit_root = cx.unit_root }
+        cc.pool = cx.pool
+        let alone = unit && cx.test_run == 0
+        let q = if alone { t + rt.offset_of(Task, unit_queue) } else { queue(ctx) }
+        let owner = if alone { child } else { cx.owner }
+        cc.owner = owner
+        let oc = rt.borrow_mut(Context, owner)
+        oc.live_tasks = oc.live_tasks + 1
         test_spawn(ctx, t, unit)
-        rt.store64(child + 240, q)
-        let mut f = rt.borrow_mut(Body, t + 48)
+        cc.queue = q
+        let mut f = rt.borrow_mut(Body, t + rt.offset_of(Task, body))
         f.run = body
-        rt.store64(t + 16, child)
-        // Until its first run this word only says that the task needs no stack if
-        // it is cancelled by then.
-        rt.store64(t + 32, layout.input.clean)
-        rt.store64(t + 56, block(ctx, 0, layout.result.size, layout.result.align, 0))
+        task.child = child
+        task.input_clean = layout.input.clean
+        task.result = block(ctx, 0, layout.result.size, layout.result.align, 0)
         let arg = block(ctx, 0, layout.input.size, layout.input.align, 0)
         rt.copy(arg, input, layout.input.size)
-        rt.store64(t + 64, arg)
-        rt.store64(t + 80, layout.result.size)
-        rt.store64(t + 88, layout.result.clean)
+        task.arg = arg
+        task.result_size = layout.result.size
+        task.result_clean = layout.result.clean
         scheduled_spawn(ctx, t, n, site, unit)
         enqueue(q, t)
         Spawn(task: t, available: 0, status: 0u8)
@@ -240,7 +259,8 @@ pub fn hirsel_core_spawn(ctx: u64, tasks: u64, n: u64, input: u64, body: fn(u64,
 
 @private_kernel
 fn consume(ctx: u64, t: u64, dest: u64, drop_result: bool) -> Join noalloc {
-    let child = rt.load64(t + 16)
+    let task = rt.borrow(Task, t)
+    let child = task.child
     scheduled_consume(ctx, t, drop_result)
     let head = hirsel_core_causes_take(child)
     // A surviving primary cause keeps the cell prepaid by spawn. A cause
@@ -252,17 +272,17 @@ fn consume(ctx: u64, t: u64, dest: u64, drop_result: bool) -> Join noalloc {
     }
     let mut kind = 0u8
     let mut status = 0u8
-    if rt.load64(t + 72) != 0 {
+    if task.status != 0 {
         kind = if head != 0 && rt.load64(head + 16) == 0x8000000000000005 { 2u8 } else { 1u8 }
     } else if drop_result {
-        if cleanup(ctx, t + 88, rt.load64(t + 56)) { status = 1u8 }
+        if cleanup(ctx, t + rt.offset_of(Task, result_clean), task.result) { status = 1u8 }
     } else {
-        rt.copy(dest, rt.load64(t + 56), rt.load64(t + 80))
+        rt.copy(dest, task.result, task.result_size)
     }
-    if rt.load64(t + 112) != 0 { return_cores(rt.load64(t + 112), 1) }
-    discard(rt.load64(t + 64))
-    if rt.load64(t + 160) != 0 { release_rows(rt.load64(t + 160)) }
-    discard(rt.load64(t + 56))
+    if task.cores != 0 { return_cores(task.cores, 1) }
+    discard(task.arg)
+    if task.rows != 0 { release_rows(task.rows) }
+    discard(task.result)
     hirsel_core_context_free(child)
     hirsel_core_free(t, rt.load64(t - 16))
     hirsel_core_refunds_drain(ctx)
@@ -271,7 +291,7 @@ fn consume(ctx: u64, t: u64, dest: u64, drop_result: bool) -> Join noalloc {
 
 @private_kernel
 pub fn hirsel_core_join(ctx: u64, t: u64, dest: u64, site: u64) -> Join noalloc {
-    while rt.atomic_load64(t + 40, Acquire) == 0 && !cancel_visible(ctx) { scheduled_wait(ctx, t) }
+    while rt.atomic_load64(t + rt.offset_of(Task, done), Acquire) == 0 && !cancel_visible(ctx) { scheduled_wait(ctx, t) }
     if hirsel_core_check_cancel(ctx, site) != 0u8 {
         leave_join(ctx, t)
         Join(kind: 0u8, causes: 0, status: 1u8)
@@ -297,7 +317,7 @@ pub fn hirsel_core_try_join(ctx: u64, t: u64, dest: u64) -> Pair noalloc {
 @private_kernel
 pub fn hirsel_core_task_drop(ctx: u64, t: u64) -> u8 noalloc {
     hirsel_core_cancel(ctx, t)
-    while rt.atomic_load64(t + 40, Acquire) == 0 { scheduled_wait(ctx, t) }
+    while rt.atomic_load64(t + rt.offset_of(Task, done), Acquire) == 0 { scheduled_wait(ctx, t) }
     let r = consume(ctx, t, 0, true)
     hirsel_core_causes_drop(r.causes)
     r.status
@@ -306,7 +326,7 @@ pub fn hirsel_core_task_drop(ctx: u64, t: u64) -> u8 noalloc {
 @private_kernel
 pub fn hirsel_core_give_back(ctx: u64, n: u64) -> Pair noalloc {
     hirsel_core_refunds_drain(ctx)
-    let p = rt.load64(ctx + 408)
+    let p = rt.borrow(Context, ctx).root_payer
     let room = rt.load64(p)
     if room < n { Pair(first: 0, second: room) } else {
         rt.store64(p, room - n)
@@ -317,19 +337,20 @@ pub fn hirsel_core_give_back(ctx: u64, n: u64) -> Pair noalloc {
 
 @private_kernel
 pub fn hirsel_core_widen(ctx: u64, t: u64, n: u64) -> Pair noalloc {
-    let child = rt.load64(t + 16)
+    let child = rt.borrow(Task, t).child
     let mut result = Pair(first: 1, second: 0)
     if queue(child) != queue(ctx) {
         result = Pair(first: 0, second: 0)
-    } else if rt.atomic_load64(t + 40, Acquire) == 0 {
-        let target = rt.load64(child + 408)
+    } else if rt.atomic_load64(t + rt.offset_of(Task, done), Acquire) == 0 {
+        let target = rt.borrow(Context, child).root_payer
         let parent = rt.load64(target + 56)
-        let mut p = rt.load64(ctx)
+        let cx = rt.borrow(Context, ctx)
+        let mut p = cx.payer
         while p != parent && p != 0 && p != target { p = rt.load64(p + 56) }
         if p == 0 || p == target {
             result = Pair(first: 0, second: 0)
         } else {
-            let r = debit(rt.load64(ctx), n, false)
+            let r = debit(cx.payer, n, false)
             if r.ptr == 0 {
                 result = Pair(first: 0, second: r.available)
             } else {

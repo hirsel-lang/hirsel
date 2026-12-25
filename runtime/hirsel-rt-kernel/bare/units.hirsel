@@ -23,8 +23,14 @@ fn queue_unit(pool: u64, worker: u64, t: u64, fresh: bool) noalloc {
     let q = pool + 56 + 16 * worker
     lock(pool)
     let tail = rt.load64(q + 8)
-    rt.store64(t + 96, 0)
-    if tail == 0 { rt.store64(q, t) } else { rt.store64(tail + 96, t) }
+    let tv = rt.borrow_mut(Task, t)
+    tv.unit_next = 0
+    if tail == 0 {
+        rt.store64(q, t)
+    } else {
+        let prev = rt.borrow_mut(Task, tail)
+        prev.unit_next = t
+    }
     rt.store64(q + 8, t)
     if fresh { let old = rt.atomic_fetch_add32(pool + 8, 1, Release) }
     unlock(pool)
@@ -49,7 +55,7 @@ fn next_unit(pool: u64, worker: u64) -> u64 noalloc {
         let q = pool + 56 + 16 * peer
         t = rt.load64(q)
         if t != 0 {
-            let next = rt.load64(t + 96)
+            let next = rt.borrow(Task, t).unit_next
             rt.store64(q, next)
             if next == 0 { rt.store64(q + 8, 0) }
         }
@@ -60,16 +66,17 @@ fn next_unit(pool: u64, worker: u64) -> u64 noalloc {
     t
 }
 
-// The unit owns one queue at t+128. A unit whose tasks are all parked leaves
+// The unit owns one queue at t.unit_queue. A unit whose tasks are all parked leaves
 // the pool until a wake publishes it again.
 @private_kernel
 fn run_unit(pool: u64, worker: u64, t: u64) noalloc {
-    let lead = rt.load64(t + 16)
-    let q = t + 128
-    rt.store64(lead + 264, worker)
+    let lead = rt.borrow(Task, t).child
+    let lc = rt.borrow_mut(Context, lead)
+    let q = t + rt.offset_of(Task, unit_queue)
+    lc.worker_index = worker
     let ready = collect(lead, q)
     run_one(q)
-    if rt.load64(lead + 656) == 0 { complete(t) }
+    if lc.live_tasks == 0 { complete(t) }
     else if collect(lead, q) || !doze(lead) { queue_unit(pool, worker, t, false) }
 }
 
@@ -159,20 +166,21 @@ fn stop_unstarted(config: u64, width: u64, reason: u64) noalloc {
 
 @private_kernel
 fn pool_for(ctx: u64) -> u64 noalloc {
-    let mut pool = rt.load64(ctx + 248)
+    let cx = rt.borrow_mut(Context, ctx)
+    let mut pool = cx.pool
     if pool == 0 {
         let count = pool_width(ctx)
         pool = pages(56 + count * 40)
         rt.store64(pool + 24, count)
-        rt.store64(ctx + 248, pool)
-        rt.store64(ctx + 304, 1)
+        cx.pool = pool
+        cx.owns_pool = 1
         let mut i = 0
         while i < count {
             let arg = pool + 56 + count * 16 + i * 24
             rt.store64(arg, pool)
             rt.store64(arg + 8, i)
             let rc = c.pthread_create(arg + 16, 0, worker_main, arg)
-            if rc != 0i32 { stop_unstarted(rt.load64(ctx + 160), count, rt.u64(rc)) }
+            if rc != 0i32 { stop_unstarted(cx.config, count, rt.u64(rc)) }
             i = i + 1
         }
     }
@@ -194,6 +202,7 @@ fn finish_pool(pool: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_spawn_unit(ctx: u64, tasks: u64, n: u64, input: u64, entry: u64, site: u64) -> UnitSpawn noalloc {
+    let cx = rt.borrow(Context, ctx)
     let e = rt.borrow(UnitEntry, entry)
     let cost = e.layout.result.logical + 288
     let total = n + cost
@@ -201,7 +210,7 @@ pub fn hirsel_core_spawn_unit(ctx: u64, tasks: u64, n: u64, input: u64, entry: u
     let charge = content_charge(x, input)
     let mut result = UnitSpawn(task: 0, requested: total, available: 0, status: 0u8)
     if cost < 288 || total < n { result.requested = 0xffffffffffffffff }
-    else if total > rt.load64(rt.load64(ctx)) { result.available = rt.load64(rt.load64(ctx)) }
+    else if total > rt.load64(cx.payer) { result.available = rt.load64(cx.payer) }
     else if charge > n {
         result.requested = charge
         result.available = n
@@ -210,18 +219,19 @@ pub fn hirsel_core_spawn_unit(ctx: u64, tasks: u64, n: u64, input: u64, entry: u
         result.available = r.available
         result.status = r.status
         if r.task != 0 {
-            let child = rt.load64(r.task + 16)
-            let payer = rt.load64(child)
-            let arg = rt.load64(r.task + 64)
+            let task = rt.borrow_mut(Task, r.task)
+            let cc = rt.borrow_mut(Context, task.child)
+            let payer = cc.payer
+            let arg = task.arg
             rt.store64(payer, n - charge)
             rt.store64(payer + 8, charge)
             pack_item(ctx, x, input, arg, e.layout.input.size)
             move_owners(ctx, x, arg, payer, false)
-            rt.store64(r.task + 160, retain_rows(ctx, entry + 120))
-            if rt.load64(ctx + 472) == 0 {
+            task.rows = retain_rows(ctx, entry + 120)
+            if cx.test_run == 0 {
                 let pool = pool_for(ctx)
-                rt.store64(child + 248, pool)
-                publish_unit(pool, rt.load64(rt.load64(ctx + 648) + 264), r.task)
+                cc.pool = pool
+                publish_unit(pool, rt.borrow(Context, cx.owner).worker_index, r.task)
             }
             result.task = r.task
             result.requested = 0
@@ -299,7 +309,8 @@ pub fn hirsel_core_spawn_unit_on(ctx: u64, tasks: u64, cores: u64, n: u64, input
         if r.task != 0 {
             rt.store64(cores + 8, rt.load64(cores + 8) - 1)
             hirsel_core_share(cores, true)
-            rt.store64(r.task + 112, cores)
+            let tv = rt.borrow_mut(Task, r.task)
+            tv.cores = cores
         }
         r
     }

@@ -43,7 +43,7 @@ fn scan_blocks(state: u64) -> bool noalloc {
     let mut ok = true
     let mut ended = false
     let mut chain = 0
-    let workers = rt.load64(t.input + 280)
+    let workers = rt.borrow(OsConfig, t.input).workers
     while ok && !ended && t.end - pos >= 28 {
         let n = rt.load32(pos + 16)
         let flags = rt.load8(pos)
@@ -74,13 +74,14 @@ type TapeEntry {
 
 @private_kernel
 fn enter_tape(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
-    let entry = rt.borrow(TapeEntry, cfg + 144)
-    let t = rt.borrow_mut(TapeRun, rt.load64(cfg + 152))
+    let tc = rt.borrow(TapeProcessConfig, cfg)
+    let entry = rt.borrow(TapeEntry, cfg + rt.offset_of(TapeProcessConfig, entry))
+    let t = rt.borrow_mut(TapeRun, tc.run)
     t.context = ctx
     let root = rt.stack_alloc(bytes[Scheduled], 8)
-    if t.mode != 0 && rt.load64(t.input + 280) != 0 {
+    if t.mode != 0 && rt.borrow(OsConfig, t.input).workers != 0 {
         rt.zero(root, bytes[Scheduled])
-        rt.store64(root, rt.load64(cfg + 152))
+        rt.store64(root, tc.run)
         rt.store64(root + 8, 1)
         t.serial = 1
         t.scheduled = root
@@ -96,25 +97,26 @@ fn enter_tape(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
 @private_kernel
 fn invoke_root(state: u64, sources: u64, entry: fn(u64, u64, u64) -> u8) -> u8 noalloc {
     let t = rt.borrow_mut(TapeRun, state)
-    let input = t.input
+    let os = rt.borrow(OsConfig, t.input)
     let cfg = rt.stack_alloc(256, 8)
     rt.zero(cfg, 256)
-    rt.store64(cfg, rt.load64(input))
+    let tc = rt.borrow_mut(TapeProcessConfig, cfg)
+    tc.base.root_limit = os.root_limit
     let table = rt.stack_alloc(48, 8)
     let calls = rt.stack_alloc(8, 8)
     rt.store64(calls, 0)
-    if rt.load64(input + 64) == 0 {
+    if os.parameters_len == 0 {
         rt.copy(table, rt.global(refused_provider), 48)
         rt.store64(table, calls)
     } else {
         rt.copy(table, rt.global(record_provider), 48)
         rt.store64(table, state)
     }
-    rt.store64(cfg + 40, table)
-    rt.store64(cfg + 48, input)
-    rt.store64(cfg + 24, t.grant)
-    rt.store64(cfg + 32, rt.load64(input + 64))
-    let argc = rt.load64(input + 16)
+    tc.base.provider = table
+    tc.base.state = t.input
+    tc.base.grants = t.grant
+    tc.base.grants_len = os.parameters_len
+    let argc = os.args_len
     let args = if argc == 0 {
         0
     } else {
@@ -124,14 +126,14 @@ fn invoke_root(state: u64, sources: u64, entry: fn(u64, u64, u64) -> u8) -> u8 n
     if (argc == 0 || args != 0) && admit_grants(state) {
         let mut i = 0
         while i < argc {
-            rt.copy(args + 24 * i, rt.load64(input + 8) + 16 * i, 16)
+            rt.copy(args + 24 * i, os.args + 16 * i, 16)
             i = i + 1
         }
-        rt.store64(cfg, rt.load64(input) - t.charge)
-        rt.store64(cfg + 8, args)
-        rt.store64(cfg + 16, argc)
-        rt.store64(cfg + 144, rt.ptr(entry))
-        rt.store64(cfg + 152, state)
+        tc.base.root_limit = os.root_limit - t.charge
+        tc.base.args = args
+        tc.base.args_len = argc
+        tc.entry = rt.ptr(entry)
+        tc.run = state
         status = run_program(cfg, enter_tape, sources)
         if rt.load64(calls) != 0 {
             if t.mode == 2 {
@@ -169,8 +171,8 @@ fn launch_tape(
     let t = rt.borrow_mut(TapeRun, state)
     t.input = input
     t.mode = mode
-    t.descriptors = descriptors
-    t.spawns = spawns
+    t.helpers.descriptors = descriptors
+    t.helpers.spawns = spawns
     let p = core_pages(1052672)
     t.block = p
     t.sequence = 1
@@ -180,22 +182,23 @@ fn launch_tape(
         && valid_spawns(descriptors, spawns)
     let mut binding_bytes = 0
     if ok {
-        let n = rt.load64(input + 64)
+        let os = rt.borrow(OsConfig, input)
+        let n = os.parameters_len
         binding_bytes = n * (bytes[Binding] + 8)
         if n != 0 {
             t.grant = core_pages(binding_bytes)
-            t.bindings = t.grant + n * 8
+            t.resources.bindings = t.grant + n * 8
             ok = t.grant != 0
         }
         if mode != 0 {
             ok = ok
-                && rt.load64(input + 256) == 0
-                && (rt.load64(input + 40) & 4160) == 0
-                && rt.load64(input + 136) == 0
-                && rt.load64(input + 160) == 0
-                && rt.load64(input + 232) == 0
-                && rt.load64(input + 32) <= 1
-                && (rt.load64(input + 32) == 0 || rt.load8(rt.load64(rt.load64(input + 24))) != 0)
+                && os.loaders == 0
+                && (os.grant_mask & 4160) == 0
+                && os.secret_grants_len == 0
+                && os.env_patterns_len == 0
+                && os.compiler_ops == 0
+                && os.directories_len <= 1
+                && (os.directories_len == 0 || dir_grant_tape_writable(os.directories))
         }
     }
     let mut raw = 0
@@ -204,20 +207,20 @@ fn launch_tape(
     if ok && mode != 0 {
         ok = identity != 0 && revision != 0 && build != 0 && path != 0
         if ok && mode == 2 {
-            t.fd = core_open(path, 0)
-            opened = rt.sys_errno(t.fd) == 0
+            t.host.fd = core_open(path, 0)
+            opened = rt.sys_errno(t.host.fd) == 0
             if opened {
-                len = hirsel_core_host_lseek(t.fd, 0, 2)
+                len = hirsel_core_host_lseek(t.host.fd, 0, 2)
             }
             ok = opened
                 && len >= 39
                 && len < 0x8000000000000000
-                && hirsel_core_host_lseek(t.fd, 0, 0) == 0
+                && hirsel_core_host_lseek(t.host.fd, 0, 0) == 0
             if ok {
                 raw = core_pages(len)
                 ok = raw != 0
-                    && transfer_bytes(t.fd, raw, len, false)
-                    && hirsel_core_host_read(t.fd, p, 1) == 0
+                    && transfer_bytes(t.host.fd, raw, len, false)
+                    && hirsel_core_host_read(t.host.fd, p, 1) == 0
             }
             if ok && pin != 0 {
                 let actual = rt.stack_alloc(32, 8)
@@ -277,12 +280,12 @@ fn launch_tape(
             status = 1u8
         }
     }
-    close_sockets(t.sockets)
-    own_clear(state + rt.offset_of(TapeRun, own_addresses))
-    if t.directory != 0 {
-        let closed = hirsel_core_host_close(t.directory - 1)
+    close_sockets(t.resources.sockets)
+    own_clear(state + rt.offset_of(TapeRun, resources) + rt.offset_of(TapeResources, own_addresses))
+    if t.host.directory != 0 {
+        let closed = hirsel_core_host_close(t.host.directory - 1)
     }
-    if opened && hirsel_core_host_close(t.fd) != 0 {
+    if opened && hirsel_core_host_close(t.host.fd) != 0 {
         status = if mode == 2 {
             2u8
         } else {
@@ -389,7 +392,7 @@ pub fn hirsel_core_os_run_sim_world(
     waits_flag: u8,
     foreign: u8,
 ) -> u8 noalloc {
-    if waits_flag == 0u8 && foreign == 0u8 && input != 0 && rt.load64(input + 64) == 0 {
+    if waits_flag == 0u8 && foreign == 0u8 && input != 0 && rt.borrow(OsConfig, input).parameters_len == 0 {
         hirsel_core_os_run(input, names, entry)
     } else {
         103u8

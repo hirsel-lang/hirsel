@@ -1,4 +1,43 @@
-struct Binding { kind: u64, handle: u64, fd: u64, readonly: u64, secret: u64, length: u64, inode: u64, device: u64, policy: u64, holders: u64 }
+struct DirGrant {
+    data: u64,
+    len: u64,
+    readonly: bool,
+}
+
+struct DirBinding {
+    fd: u64,
+    readonly: bool,
+}
+
+struct SecretBinding {
+    data: u64,
+    length: u64,
+    inode: u64,
+    device: u64,
+    policy: u64,
+}
+
+struct ListingBinding {
+    fd: u64,
+    stream: u64,
+}
+
+struct Binding {
+    kind: u64,
+    handle: u64,
+    dir: DirBinding,
+    secret: SecretBinding,
+    holders: u64,
+    listing: ListingBinding,
+    compiler_ops: u64,
+}
+
+struct DerivedBinding {
+    next: u64,
+    binding: Binding,
+    inline_secret: Inline[u8, 33],
+}
+
 struct Environment { next: u64, name: u64, size: u64, borrowed: u64, value: u64, length: u64, capacity: u64, hash: u64, left: u64, right: u64 }
 pub const hirsel_core_os_compiler_table: Inline[u64,2] = [hirsel_core_compiler_verify_image, hirsel_core_publication_receive]
 const recipe_domain: Inline[u64,4] = [0x722e6c6573726968, 0x722d657361656c65, 0x31762e6570696365, 0x37]
@@ -14,12 +53,12 @@ fn new_handle() -> u64 noalloc {
 
 @private_kernel
 fn acquire_tape(state: u64) noalloc {
-    lock(state + rt.offset_of(TapeRun, lock))
+    lock(state + rt.offset_of(TapeRun, resources) + rt.offset_of(TapeResources, lock))
 }
 
 @private_kernel
 fn release_tape(state: u64) noalloc {
-    unlock(state + rt.offset_of(TapeRun, lock))
+    unlock(state + rt.offset_of(TapeRun, resources) + rt.offset_of(TapeResources, lock))
 }
 
 @private_kernel
@@ -35,9 +74,10 @@ fn bound(state: u64, handle: u64, kind: u64) -> u64 noalloc {
     let mut row = 0
     if state != 0 && handle != 0 {
         let t = rt.borrow(TapeRun, state)
+        let os = rt.borrow(OsConfig, t.input)
         let mut i = 0
-        while row == 0 && i < rt.load64(t.input + 64) {
-            let at = t.bindings + i * bytes[Binding]
+        while row == 0 && i < os.parameters_len {
+            let at = t.resources.bindings + i * bytes[Binding]
             let b = rt.borrow(Binding, at)
             if b.kind == kind && b.handle == handle { row = at }
             i = i + 1
@@ -45,9 +85,13 @@ fn bound(state: u64, handle: u64, kind: u64) -> u64 noalloc {
     }
     if state != 0 && (kind == 11 || kind == 0 || kind == 44) && row == 0 && handle != 0 {
         let t = rt.borrow(TapeRun, state)
-        let mut p = t.derived
-        while p != 0 && rt.load64(p + 16) != handle { p = rt.load64(p) }
-        if p != 0 && rt.load64(p + 8) == kind { row = p + 8 }
+        let mut p = t.resources.derived
+        while p != 0 && rt.borrow(DerivedBinding, p).binding.handle != handle {
+            p = rt.borrow(DerivedBinding, p).next
+        }
+        if p != 0 && rt.borrow(DerivedBinding, p).binding.kind == kind {
+            row = p + rt.offset_of(DerivedBinding, binding)
+        }
     }
     row
 }
@@ -62,21 +106,37 @@ fn directory_row(state: u64, handle: u64) -> u64 noalloc {
     row
 }
 
+// Parse the C ABI NUL-prefixed "\0ro:" marker once at the ABI boundary.
 @private_kernel
-fn readonly_prefix(p: u64, n: u64) -> u64 noalloc {
-    if n > 4 && rt.load32(p) == 0x3a6f7200 { 4 } else { 0 }
+fn parse_dir_grant(slot: u64) -> DirGrant noalloc {
+    let raw = rt.load64(slot)
+    let raw_len = rt.load64(slot + 8)
+    let ro = valid_span(raw, raw_len) && raw_len > 4 && rt.load32(raw) == 0x3a6f7200
+    let skip = if ro { 4 } else { 0 }
+    DirGrant(data: raw + skip, len: raw_len - skip, readonly: ro)
+}
+
+@private_kernel
+fn dir_grant_inherited(grant: DirGrant) -> bool noalloc {
+    !grant.readonly && grant.len == 1 && grant.data == rt.global(inherited_slot)
+}
+
+@private_kernel
+fn dir_grant_tape_writable(slot: u64) -> bool noalloc {
+    let grant = parse_dir_grant(slot)
+    !grant.readonly && !dir_grant_inherited(grant)
 }
 
 @private_kernel
 fn dir_slot(slot: u64) -> bool noalloc {
-    let p = rt.load64(slot)
-    let n = rt.load64(slot + 8)
-    let mut ok = valid_span(p, n)
-    if ok {
-        let skip = readonly_prefix(p, n)
-        ok = (n == 1 && p == rt.global(inherited_slot)) || core_text(p + skip, n - skip)
+    let raw = rt.load64(slot)
+    let raw_len = rt.load64(slot + 8)
+    if !valid_span(raw, raw_len) {
+        false
+    } else {
+        let grant = parse_dir_grant(slot)
+        dir_grant_inherited(grant) || core_text(grant.data, grant.len)
     }
-    ok
 }
 
 @private_kernel
@@ -91,15 +151,16 @@ fn secret_slot(slot: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn grant_names(os: u64, names: u64) -> bool noalloc {
-    let count = rt.load64(os + 64)
+fn grant_names(os_ptr: u64, names: u64) -> bool noalloc {
+    let os = rt.borrow(OsConfig, os_ptr)
+    let count = os.parameters_len
     let mut ok = names == 0 || valid_span(names, count * 16)
     let mut i = 0
-    while ok && i < count && rt.load64(os + 136) != 0 {
-        let req = rt.load64(os + 56) + i * 16
+    while ok && i < count && os.secret_grants_len != 0 {
+        let req = os.parameters + i * 16
         if rt.load8(req) == 11 {
             let index = rt.load64(req + 8)
-            let row = rt.load64(os + 128) + 48 * index
+            let row = os.secret_grants + 48 * index
             let n = rt.load64(row + 8)
             if names != 0 {
                 let name = names + i * 16
@@ -107,7 +168,7 @@ fn grant_names(os: u64, names: u64) -> bool noalloc {
             }
             let mut j = 0
             while ok && j < index {
-                let prior = rt.load64(os + 128) + 48 * j
+                let prior = os.secret_grants + 48 * j
                 ok = rt.load64(prior + 8) != n || !equal(rt.load64(prior), rt.load64(row), n)
                 j = j + 1
             }
@@ -156,6 +217,7 @@ fn refuse_line(label: u64, n: u64, p: u64, size: u64) noalloc {
 @private_kernel
 fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
     let t = rt.borrow(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
     let b = rt.borrow_mut(Binding, row)
     let source = rt.load64(slot + 16)
     let size = rt.load64(slot + 24)
@@ -170,8 +232,8 @@ fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
         ok = rt.sys_errno(fd) == 0
         if ok {
             ok = file_info(fd, meta) == 0
-            b.inode = rt.load64(meta + 8)
-            b.device = rt.load64(meta + 16)
+            b.secret.inode = rt.load64(meta + 8)
+            b.secret.device = rt.load64(meta + 16)
             let closed = hirsel_core_host_close(fd)
         }
     }
@@ -186,10 +248,10 @@ fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
     if !ok { refuse_line(rt.global(refuse_source), 14, source, size) }
     if ok {
         let mut i = 0
-        while ok && i < rt.load64(t.input + 64) {
-            let dir = rt.borrow(Binding, t.bindings + i * bytes[Binding])
-            if rt.load8(rt.load64(t.input + 56) + 16 * i) == 0 && dir.fd != 0 {
-                ok = file_info(dir.fd - 1, meta) == 0 && outside_tree(parent, meta)
+        while ok && i < os.parameters_len {
+            let dir = rt.borrow(Binding, t.resources.bindings + i * bytes[Binding])
+            if rt.load8(os.parameters + 16 * i) == 0 && dir.dir.fd != 0 {
+                ok = file_info(dir.dir.fd - 1, meta) == 0 && outside_tree(parent, meta)
                 if !ok { refuse_root(state, i, source, n + from) }
             }
             i = i + 1
@@ -200,12 +262,11 @@ fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn refuse_root(t: u64, i: u64, source: u64, n: u64) noalloc {
-    let input = rt.load64(t + rt.offset_of(TapeRun, input))
-    let at = rt.load64(input + 24) + 16 * rt.load64(rt.load64(input + 56) + 16 * i + 8)
-    let skip = readonly_prefix(rt.load64(at), rt.load64(at + 8))
+fn refuse_root(state: u64, i: u64, source: u64, n: u64) noalloc {
+    let os = rt.borrow(OsConfig, rt.borrow(TapeRun, state).input)
+    let grant = parse_dir_grant(os.directories + 16 * rt.load64(os.parameters + 16 * i + 8))
     refuse_text(rt.global(refuse_overlap), 22)
-    refuse_text(rt.load64(at) + skip, rt.load64(at + 8) - skip)
+    refuse_text(grant.data, grant.len)
     refuse_line(rt.global(refuse_contains), 10, source, n)
 }
 
@@ -213,12 +274,13 @@ fn refuse_root(t: u64, i: u64, source: u64, n: u64) noalloc {
 @private_kernel
 fn separate_roots(state: u64, slot: u64) -> bool noalloc {
     let t = rt.borrow(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
     let mut ok = true
     let mut i = 0
-    while ok && i < rt.load64(t.input + 64) {
-        let dir = rt.borrow(Binding, t.bindings + i * bytes[Binding])
-        if rt.load8(rt.load64(t.input + 56) + 16 * i) == 0 && dir.fd != 0 {
-            ok = !shows_environment(dir.fd - 1)
+    while ok && i < os.parameters_len {
+        let dir = rt.borrow(Binding, t.resources.bindings + i * bytes[Binding])
+        if rt.load8(os.parameters + 16 * i) == 0 && dir.dir.fd != 0 {
+            ok = !shows_environment(dir.dir.fd - 1)
             if !ok { refuse_root(state, i, rt.load64(slot + 16), rt.load64(slot + 24)) }
         }
         i = i + 1
@@ -228,16 +290,17 @@ fn separate_roots(state: u64, slot: u64) -> bool noalloc {
 
 // Compare every env source with the Env patterns.
 @private_kernel
-fn separate_env(os: u64) -> bool noalloc {
+fn separate_env(os_ptr: u64) -> bool noalloc {
+    let os = rt.borrow(OsConfig, os_ptr)
     let mut ok = true
     let mut i = 0
-    while ok && i < rt.load64(os + 136) {
-        let slot = rt.load64(os + 128) + 48 * i
+    while ok && i < os.secret_grants_len {
+        let slot = os.secret_grants + 48 * i
         let source = rt.load64(slot + 16)
         let n = rt.load64(slot + 24)
-        if source_prefix(source, n) == 4 && rt.load64(os + 160) != 0 {
-            ok = valid_span(rt.load64(os + 152), rt.load64(os + 160))
-            if ok && env_covers_name(rt.load64(os + 152), rt.load64(os + 160), source + 4, n - 4) {
+        if source_prefix(source, n) == 4 && os.env_patterns_len != 0 {
+            ok = valid_span(os.env_patterns, os.env_patterns_len)
+            if ok && env_covers_name(os.env_patterns, os.env_patterns_len, source + 4, n - 4) {
                 refuse_line(rt.global(refuse_env), 18, source + 4, n - 4)
                 ok = false
             }
@@ -252,21 +315,21 @@ fn separate_env(os: u64) -> bool noalloc {
 @private_kernel
 fn bind_directories(state: u64) -> bool noalloc {
     let t = rt.borrow(TapeRun, state)
-    let os = t.input
-    let mut ok = separate_env(os)
+    let os = rt.borrow(OsConfig, t.input)
+    let mut ok = separate_env(t.input)
     let mut kind = 0
     while ok && kind <= 11 {
         let mut i = 0
-        while ok && i < rt.load64(os + 64) {
-            let param = rt.load64(os + 56) + 16 * i
-            let row = t.bindings + i * bytes[Binding]
+        while ok && i < os.parameters_len {
+            let param = os.parameters + 16 * i
+            let row = t.resources.bindings + i * bytes[Binding]
             if rt.load8(param) == kind {
                 if kind == 0 {
                     let b = rt.borrow_mut(Binding, row)
                     b.kind = 0
                     ok = bind_live(state, row, rt.load64(param + 8))
                 } else {
-                    let slot = rt.load64(os + 128) + 48 * rt.load64(param + 8)
+                    let slot = os.secret_grants + 48 * rt.load64(param + 8)
                     ok = if source_prefix(rt.load64(slot + 16), rt.load64(slot + 24)) == 4 { separate_roots(state, slot) }
                     else { separate_secret(state, row, slot) }
                 }
@@ -282,18 +345,19 @@ fn bind_directories(state: u64) -> bool noalloc {
 @private_kernel
 fn hold_secret(state: u64, row: u64, slot: u64, fd: u64, from: u64, n: u64) -> bool noalloc {
     let t = rt.borrow_mut(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
     let b = rt.borrow_mut(Binding, row)
     let charge = (n + 39) & (0 - 8)
-    let mut ok = n > 0 && n <= 1048576 && charge <= rt.load64(t.input) - t.charge
+    let mut ok = n > 0 && n <= 1048576 && charge <= os.root_limit - t.charge
     if ok {
-        b.length = n
-        b.policy = secret_policy(rt.load64(slot + 32), rt.load64(slot + 40))
+        b.secret.length = n
+        b.secret.policy = secret_policy(rt.load64(slot + 32), rt.load64(slot + 40))
         b.holders = 1
         t.charge = t.charge + charge
-        b.secret = core_pages(n + 1)
-        ok = b.secret != 0
-        if ok && from != 0 { rt.copy(b.secret, from, n) }
-        else if ok { ok = transfer_bytes(fd, b.secret, n, false) && hirsel_core_host_read(fd, b.secret + n, 1) == 0 }
+        b.secret.data = core_pages(n + 1)
+        ok = b.secret.data != 0
+        if ok && from != 0 { rt.copy(b.secret.data, from, n) }
+        else if ok { ok = transfer_bytes(fd, b.secret.data, n, false) && hirsel_core_host_read(fd, b.secret.data + n, 1) == 0 }
     }
     ok
 }
@@ -318,7 +382,7 @@ fn bind_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
         if rt.sys_errno(fd) == 0 {
             let p = rt.stack_alloc(bytes[FileInfo], 8)
             let meta = rt.borrow(FileInfo, p)
-            ok = file_info(fd, p) == 0 && b.inode == meta.inode && b.device == meta.device && (meta.mode & 0xf03f) == 0x8000 && meta.length > 0 && meta.length <= 1048576
+            ok = file_info(fd, p) == 0 && b.secret.inode == meta.inode && b.secret.device == meta.device && (meta.mode & 0xf03f) == 0x8000 && meta.length > 0 && meta.length <= 1048576
             if ok && from == 5 { ok = hold_secret(state, row, slot, fd, 0, meta.length) }
             else if ok {
                 let n = meta.length
@@ -377,7 +441,7 @@ fn env_index(state: u64, at: u64) noalloc {
     let item = rt.borrow_mut(Environment, at)
     item.hash = env_hash(item.name, item.size)
     let mut path = item.hash
-    let mut link = state + rt.offset_of(TapeRun, names)
+    let mut link = state + rt.offset_of(TapeRun, resources) + rt.offset_of(TapeResources, names)
     while rt.load64(link) != 0 {
         link = rt.load64(link) + rt.offset_of(Environment, left) + 8 * (path & 1)
         path = path >> 1
@@ -388,8 +452,9 @@ fn env_index(state: u64, at: u64) noalloc {
 @private_kernel
 fn bind_environment(state: u64) -> bool noalloc {
     let t = rt.borrow_mut(TapeRun, state)
-    let p = rt.load64(t.input + 152)
-    let n = rt.load64(t.input + 160)
+    let os = rt.borrow(OsConfig, t.input)
+    let p = os.env_patterns
+    let n = os.env_patterns_len
     let key = rt.stack_alloc(4096, 8)
     let mut ok = n > 0 && n <= 1048576 && valid_span(p, n)
     let mut start = 0
@@ -398,7 +463,7 @@ fn bind_environment(state: u64) -> bool noalloc {
         while i < n && rt.load8(p + i) != 44 { i = i + 1 }
         let size = i - start
         ok = env_key(p + start, size)
-        let mut link = state + rt.offset_of(TapeRun, environment)
+        let mut link = state + rt.offset_of(TapeRun, resources) + rt.offset_of(TapeResources, environment)
         let mut before = false
         while ok && rt.load64(link) != 0 && !before {
             let prev = rt.borrow(Environment, rt.load64(link))
@@ -411,7 +476,7 @@ fn bind_environment(state: u64) -> bool noalloc {
             copy_name(key, p + start, size)
             let value = c.getenv(key)
             let mut len = 0
-            let room = rt.load64(t.input) - t.charge
+            let room = os.root_limit - t.charge
             while value != 0 && len < room && rt.load8(value + len) != 0 { len = len + 1 }
             let cost = bytes[Environment] + size + len
             let at = if cost <= room { core_pages(cost) } else { 0 }
@@ -440,38 +505,35 @@ fn bind_environment(state: u64) -> bool noalloc {
 @private_kernel
 fn bind_live(state: u64, row: u64, index: u64) -> bool noalloc {
     let t = rt.borrow(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
     let b = rt.borrow_mut(Binding, row)
-    let os = t.input
     let mut ok = true
     if b.kind == 0 {
-        let slot = rt.load64(os + 24) + 16 * index
-        let p = rt.load64(slot)
-        let len = rt.load64(slot + 8)
-        let skip = readonly_prefix(p, len)
-        let name = rt.stack_alloc(4096, 8)
-        copy_name(name, p + skip, len - skip)
-        if len == 1 && p == rt.global(inherited_slot) {
+        let grant = parse_dir_grant(os.directories + 16 * index)
+        if dir_grant_inherited(grant) {
             let meta = rt.stack_alloc(bytes[FileInfo], 8)
             let fd = 8 + index
             if file_info(fd, meta) == 0 && (rt.load64(meta) & 0xf000) == 0x4000 {
-                b.fd = fd + 1
+                b.dir.fd = fd + 1
             }
         } else {
+            let name = rt.stack_alloc(4096, 8)
+            copy_name(name, grant.data, grant.len)
             let fd = core_dir(name)
             ok = rt.sys_errno(fd) == 0
             if ok {
-                b.fd = fd + 1
-                b.readonly = skip
+                b.dir.fd = fd + 1
+                b.dir.readonly = grant.readonly
             }
         }
     } else if b.kind == 1 { ok = bind_roots(state) }
     else if b.kind == 7 { ok = bind_environment(state) }
-    else if b.kind == 11 { ok = bind_secret(state, row, rt.load64(os + 128) + 48 * index) }
+    else if b.kind == 11 { ok = bind_secret(state, row, os.secret_grants + 48 * index) }
     else if b.kind == 15 {
-        let ops = rt.load64(os + 232)
+        let ops = os.compiler_ops
         ok = valid_span(ops, 72) && rt.load64(ops) == rt.global(hirsel_core_os_compiler_table) &&
             nonzero_pin(ops + 8) && nonzero_pin(ops + 40)
-        b.policy = ops
+        b.compiler_ops = ops
     }
     ok
 }
@@ -479,8 +541,8 @@ fn bind_live(state: u64, row: u64, index: u64) -> bool noalloc {
 @private_kernel
 fn erase_secret(row: u64) noalloc {
     let b = rt.borrow_mut(Binding, row)
-    if b.secret != 0 {
-        rt.wipe(b.secret, b.length + 1)
+    if b.secret.data != 0 {
+        rt.wipe(b.secret.data, b.secret.length + 1)
         b.handle = 0
     }
 }
@@ -488,26 +550,29 @@ fn erase_secret(row: u64) noalloc {
 @private_kernel
 fn drop_bindings(state: u64) noalloc {
     let t = rt.borrow(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
     let mut i = 0
-    while i < rt.load64(t.input + 64) {
-        let row = t.bindings + i * bytes[Binding]
+    while i < os.parameters_len {
+        let row = t.resources.bindings + i * bytes[Binding]
         let b = rt.borrow(Binding, row)
-        if b.fd != 0 { let closed = hirsel_core_host_close(b.fd - 1) }
+        if b.dir.fd != 0 { let closed = hirsel_core_host_close(b.dir.fd - 1) }
         erase_secret(row)
-        release(b.secret, b.length + 1)
+        release(b.secret.data, b.secret.length + 1)
         i = i + 1
     }
-    let mut p = t.derived
+    let mut p = t.resources.derived
     while p != 0 {
-        let next = rt.load64(p)
-        let b = rt.borrow(Binding, p + 8)
-        if b.kind == 44 && b.policy != 0 { let closed = c.closedir(b.policy) }
-        else if b.fd != 0 { let closed = hirsel_core_host_close(b.fd - 1) }
-        erase_secret(p + 8)
-        release(p, bytes[Binding] + 41)
+        let node = rt.borrow(DerivedBinding, p)
+        let next = node.next
+        let row = p + rt.offset_of(DerivedBinding, binding)
+        let b = rt.borrow(Binding, row)
+        if b.kind == 44 && b.listing.stream != 0 { let closed = c.closedir(b.listing.stream) }
+        else if b.dir.fd != 0 { let closed = hirsel_core_host_close(b.dir.fd - 1) }
+        erase_secret(row)
+        release(p, bytes[DerivedBinding])
         p = next
     }
-    p = t.environment
+    p = t.resources.environment
     while p != 0 {
         let item = rt.borrow(Environment, p)
         let next = item.next
@@ -516,7 +581,7 @@ fn drop_bindings(state: u64) noalloc {
         release(p, size)
         p = next
     }
-    p = t.files
+    p = t.resources.files
     while p != 0 {
         let next = rt.load64(p)
         let closed = drop_file(p)
@@ -530,7 +595,7 @@ fn env_list(ctx: u64, handle: u64, index: u64, count: bool) -> Outcome noalloc {
     let mut result = denied()
     if bound(state, handle, 7) != 0 {
         let t = rt.borrow(TapeRun, state)
-        let mut p = t.environment
+        let mut p = t.resources.environment
         let mut n = 0
         result = success(0, 0)
         while p != 0 {
@@ -557,7 +622,7 @@ pub fn hirsel_core_env_get(ctx: u64, handle: u64, name: u64, site: u64) -> Outco
         if valid_span(key, size) {
             let hash = env_hash(key, size)
             let mut path = hash
-            let mut p = rt.borrow(TapeRun, state).names
+            let mut p = rt.borrow(TapeRun, state).resources.names
             while p != 0 {
                 let item = rt.borrow(Environment, p)
                 if item.hash == hash && item.size == size && equal(item.name, key, size) {
@@ -643,7 +708,7 @@ pub fn __hirsel_compiler_bound_to_v1(ctx: u64, compiler: u64, input: u64, instal
     let state = core_state(ctx)
     let row = bound(state, compiler, 15)
     row != 0 && bound(state, input, 6) != 0 && rt.load64(state) == 0 &&
-        rt.load64(row + rt.offset_of(Binding, policy)) == installed && installed != 0
+        rt.borrow(Binding, row).compiler_ops == installed && installed != 0
 }
 
 @private_kernel
@@ -659,7 +724,8 @@ pub fn hirsel_core_publication_receive(ctx: u64, installed: u64, owner: u64, che
         let n = rt.load64(recipe + 8)
         let mut result = denied()
         let t = rt.borrow(TapeRun, core_state(ctx))
-        if n >= 13 && n <= rt.load64(request + 56) && n + 41 <= rt.load64(t.input) - t.charge &&
+        let os = rt.borrow(OsConfig, t.input)
+        if n >= 13 && n <= rt.load64(request + 56) && n + 41 <= os.root_limit - t.charge &&
             rt.load64(p) == 0x5049434552524948 && rt.load32(p + 8) == 0x15001100 && rt.load8(p + 12) == 0 {
             let frame = core_pages(n + 41)
             if frame != 0 {
@@ -683,7 +749,7 @@ pub fn hirsel_core_compiler_verify_image(ctx: u64, compiler: u64, guest: bool, i
     let row = bound(state, compiler, 15)
     let mut result = denied()
     if row != 0 && buffer_valid(image) && rt.load64(image + 8) != 0 {
-        let ops = rt.load64(row + rt.offset_of(Binding, policy))
+        let ops = rt.borrow(Binding, row).compiler_ops
         let digest = rt.stack_alloc(32, 8)
         hash_parts(0, rt.load64(image), rt.load64(image + 8), digest)
         if equal(digest, ops + (if guest { 40 } else { 8 }), 32) { result = success(1, 0) }
@@ -730,8 +796,8 @@ pub fn hirsel_core_secret_hmac_sha256(ctx: u64, handle: u64, input: u64, out: u6
         let row = bound(state, handle, 11)
         if row != 0 {
             let b = rt.borrow(Binding, row)
-            if (b.policy & 2) != 0 {
-                mac256(b.secret, b.length, rt.load64(input), rt.load64(input + 8), out)
+            if (b.secret.policy & 2) != 0 {
+                mac256(b.secret.data, b.secret.length, rt.load64(input), rt.load64(input + 8), out)
                 result = success(0, 0)
             }
         }

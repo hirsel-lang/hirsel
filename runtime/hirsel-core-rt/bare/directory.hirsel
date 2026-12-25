@@ -38,7 +38,7 @@ pub fn hirsel_core_host_dir_entry(ctx: u64, op: u8, handle: u64, name: u64, data
                 result = file_operation(state, op, handle, 0, 0, 0)
             } else if row != 0 {
                 let dir = rt.borrow(Binding, row)
-                let fd = dir.fd - 1
+                let fd = dir.dir.fd - 1
                 let path = rt.stack_alloc(4096, 8)
                 if op == 86u8 && data == 0 {
                     if name != 0 {
@@ -62,11 +62,11 @@ pub fn hirsel_core_host_dir_entry(ctx: u64, op: u8, handle: u64, name: u64, data
                 } else if op == 81u8 && data == 0 {
                     result = if name != 0 && rt.load64(name + 8) >= 4096 { io_error(0 - 36) } else { file_operation(state, op, handle, name, 0, 0) }
                 } else if entry_name(fd, name, path) {
-                    if op == 84u8 && data == 0 && dir.readonly == 0 {
+                    if op == 84u8 && data == 0 && !dir.dir.readonly {
                         result = file_operation(state, op, handle, name, 3, 0)
                     } else if op == 83u8 && data != 0 {
                         result = read_alias(fd, path, data)
-                    } else if op == 85u8 && data != 0 && dir.readonly == 0 && core_text(rt.load64(data), rt.load64(data + 8)) {
+                    } else if op == 85u8 && data != 0 && !dir.dir.readonly && core_text(rt.load64(data), rt.load64(data + 8)) {
                         let target = rt.stack_alloc(4096, 8)
                         copy_name(target, rt.load64(data), rt.load64(data + 8))
                         result = io_result(hirsel_core_host_symlinkat(target, fd, path))
@@ -118,10 +118,10 @@ fn move_entry(ctx: u64, handle: u64, a: u64, b: u64, site: u64, exclusive: bool)
             let row = directory_row(state, handle)
             if row != 0 {
                 let dir = rt.borrow(Binding, row)
-                let fd = dir.fd - 1
+                let fd = dir.dir.fd - 1
                 let from = rt.stack_alloc(4096, 8)
                 let to = rt.stack_alloc(4096, 8)
-                if dir.readonly == 0 {
+                if !dir.dir.readonly {
                     let names = rt.stack_alloc(16, 8)
                     let links = if exclusive { 0 } else { 1 }
                     let src = pin_parent(fd, a, from, names, links)
@@ -158,29 +158,33 @@ fn child_directory(state: u64, parent: u64, path: u64, listing: bool) -> Outcome
     let dir = rt.borrow(Binding, parent)
     let how = rt.stack_alloc(32, 8)
     let flags = if listing { core_directory_flags() } else { core_search_flags() }
-    let fd = hirsel_core_host_beneath(dir.fd - 1, path, flags | core_nofollow(), 0, 1, how)
+    let fd = hirsel_core_host_beneath(dir.dir.fd - 1, path, flags | core_nofollow(), 0, 1, how)
     let mut result = denied()
     if rt.sys_errno(fd) != 0 { result = io_error(fd) } else {
-        let p = core_pages(bytes[Binding] + 41)
+        let p = core_pages(bytes[DerivedBinding])
         let stream = if listing && p != 0 { c.fdopendir(rt.i32(fd)) } else { 0 }
         if p == 0 || (listing && stream == 0) {
             let closed = hirsel_core_host_close(fd)
-            release(p, bytes[Binding] + 41)
+            release(p, bytes[DerivedBinding])
             result = io_error(0 - 12)
         } else {
             let t = rt.borrow_mut(TapeRun, state)
-            let b = rt.borrow_mut(Binding, p + 8)
-            b.handle = new_handle()
-            b.kind = if listing { 44 } else { 0 }
-            b.fd = fd + 1
-            b.readonly = dir.readonly
-            b.policy = stream
-            b.holders = 1
+            let node = rt.borrow_mut(DerivedBinding, p)
+            node.binding.handle = new_handle()
+            node.binding.kind = if listing { 44 } else { 0 }
+            node.binding.holders = 1
+            if listing {
+                node.binding.listing.fd = fd + 1
+                node.binding.listing.stream = stream
+            } else {
+                node.binding.dir.fd = fd + 1
+                node.binding.dir.readonly = dir.dir.readonly
+            }
             acquire_tape(state)
-            rt.store64(p, t.derived)
-            t.derived = p
+            node.next = t.resources.derived
+            t.resources.derived = p
             release_tape(state)
-            result = success(b.handle, 0)
+            result = success(node.binding.handle, 0)
         }
     }
     result
@@ -241,12 +245,12 @@ fn temporary_entry(state: u64, row: u64, buf: u64, file: bool) -> Outcome noallo
             i = i + 1
         }
         rt.store8(name + n + 32, 0)
-        if hirsel_core_host_leaf(dir.fd - 1, name) == 0 {
+        if hirsel_core_host_leaf(dir.dir.fd - 1, name) == 0 {
             if file {
                 let carrier = [name, n + 32, 0u64]
                 result = file_operation(state, 119u8, dir.handle, rt.ptr(carrier), 3, 0)
             } else {
-                let rc = hirsel_core_host_mkdirat(dir.fd - 1, name, 448)
+                let rc = hirsel_core_host_mkdirat(dir.dir.fd - 1, name, 448)
                 if rc != 0 { result = io_error(rc) } else { result = child_directory(state, row, name, false) }
             }
             if result.error == 0 {
@@ -272,14 +276,14 @@ fn listing_operation(state: u64, handle: u64, buf: u64, close: bool) -> Outcome 
     release_tape(state)
     if row != 0 {
         let b = rt.borrow_mut(Binding, row)
-        result = if close { success(0, 0) } else { next_directory(b.policy, buf) }
+        result = if close { success(0, 0) } else { next_directory(b.listing.stream, buf) }
         acquire_tape(state)
         b.holders = b.holders - 1
         let mut stream = 0
         if b.holders == 0 {
-            stream = b.policy
-            b.policy = 0
-            b.fd = 0
+            stream = b.listing.stream
+            b.listing.stream = 0
+            b.listing.fd = 0
         }
         release_tape(state)
         if stream != 0 && c.closedir(stream) != 0i32 && close { result = io_error(0 - 5) }
@@ -294,10 +298,10 @@ fn directory_operation(state: u64, op: u8, handle: u64, buf: u64) -> Outcome noa
     if op == 48u8 || (op == 45u8 && buf != 0) { result = listing_operation(state, handle, buf, op == 48u8) }
     else if row != 0 {
         let dir = rt.borrow(Binding, row)
-        let fd = dir.fd - 1
+        let fd = dir.dir.fd - 1
         let path = rt.stack_alloc(4096, 8)
         if op == 17u8 { result = io_result(sync_directory(fd)) }
-        else if (op == 7u8 || op == 119u8) && dir.readonly == 0 && buf != 0 {
+        else if (op == 7u8 || op == 119u8) && !dir.dir.readonly && buf != 0 {
             result = temporary_entry(state, row, buf, op == 119u8)
         }
         else if op == 44u8 && (buf == 0 || rt.load64(buf + 8) == 0) {
@@ -306,7 +310,7 @@ fn directory_operation(state: u64, op: u8, handle: u64, buf: u64) -> Outcome noa
         } else if (op == 43u8 || op == 44u8) && buf != 0 && safe_leaf(rt.load64(buf), rt.load64(buf + 8)) {
             copy_name(path, rt.load64(buf), rt.load64(buf + 8))
             result = child_directory(state, row, path, op == 44u8)
-        } else if dir.readonly == 0 && (op == 6u8 || op == 8u8 || op == 9u8) {
+        } else if !dir.dir.readonly && (op == 6u8 || op == 8u8 || op == 9u8) {
             let at = rt.stack_alloc(8, 8)
             let parent = pin_parent(fd, buf, path, at, 1)
             if rt.sys_errno(parent) != 0 { result = io_error(parent) } else {
