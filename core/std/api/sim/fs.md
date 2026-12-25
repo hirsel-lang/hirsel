@@ -34,11 +34,18 @@ one change: both names move or neither does. A change is dropped all the
 same when a name it touches no longer holds the inode it held when the
 operation was issued, as when a rename's source was created by a change
 the cut dropped. So a later change can survive without an earlier one, and
-keeping all of them gives the image of a plain prefix cut. With no pending
-name change a crash draws nothing more. `name_changes` returns each change
-the last `crash` reached, in operation order, as a `NameChange`: the leaf
-names it removed (`from`) and installed (`to`), and whether the image kept
-it.
+keeping all of them gives the image of a plain prefix cut. `name_changes`
+returns each change the last `crash` reached, in operation order, as a
+`NameChange`: the leaf names it removed (`from`) and installed (`to`), and
+whether the image kept it.
+
+Last, if two files hold unsynced changes or a buffered overwrite can tear,
+one `pick(4)` chooses how buffered data reached the disk. On 0 it went in
+order, and each file keeps its writes at or before the cut whole. Otherwise
+each such file after the first draws its own cut, in inode order, and the
+buffered overwrites that a file's cut keeps are torn by sector. These draws
+come after every other, so other unsynced files never move the words by
+which a script names the cut, a torn sector or a name change.
 
 A plan applies faults by the zero-based order in which the server takes
 operations, excluding release notices. `Eio` refuses the operation.
