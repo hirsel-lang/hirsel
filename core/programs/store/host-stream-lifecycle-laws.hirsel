@@ -1,0 +1,1114 @@
+// Class-level slot-lifecycle state-machine laws for StreamService (S-04.2):
+// verifies SlotPlace / SlotPhase / ActiveMode / ActiveSettle / LinkPhase
+// invariants, duplicate ReportFenced idempotency, ReportSettled unsent settle
+// cleanup, and stream_fence_removed / stream_service_latched / stream_slot_unused
+// agreement against an independent reference model across directed and seeded
+// randomized transition sequences.
+
+fn lifecycle_law_service(
+    take client: s3.Client,
+    take pool_client: s3.Client,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[StreamService, store.Error] {
+    let pool = s3.lane_pool(take pool_client, tasks, 5, 1) ?=> |problem| Remote(problem)
+    let pool_control = s3.pool_control(pool)
+    let holder = store.HolderId(hi: 4242, lo: 3)
+    let sid = Id(hi: 4242, lo: 0)
+    let lane = stream_lane(sid, 1, 16, holder)?
+    let gc = stream_gc_new()
+    let (_, take control): (Sender[ServiceControl], Receiver[ServiceControl]) = channel.new(1)
+    let rings: Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(1, bytes 0)
+    let (take bell, take ring_inbox) = types.capacity(take rings)?
+    let plan = service_plan(sid, "", 0, 1048576, 4, 16, 8000, 1000, 16, 60, 4096, 8, 3, 1)
+    Ok(StreamService(
+        lane: take lane,
+        client: take client,
+        pool: take pool,
+        pool_control: take pool_control,
+        janitor_link: Detached,
+        fork: None,
+        home: string.new(),
+        link_root: string.from("stream/"),
+        links: StreamLinks(
+            serve_link: s3.serve_link,
+            serve_link_stream: s3.serve_link_stream,
+            relayed: s3.relayed,
+            split: net.split,
+        ),
+        clock: c,
+        plan: take plan,
+        op_ms: 2000,
+        slots: list.with_capacity(3),
+        rings: take ring_inbox,
+        control: take control,
+        prefixes: map.new(),
+        removed: map.new(),
+        first_seen_ns: map.new(),
+        next_settle_id: 1,
+        last_reg_ns: 0,
+        tasks,
+        bell: take bell,
+        timer: None,
+        poll_at: 0,
+        gc: take gc,
+        janitor_asks: list.new(),
+        retiring: list.new(),
+        parked: list.new(),
+    ))
+}
+
+fn lifecycle_law_facts(take prefix: String) -> s3.LinkFacts {
+    s3.LinkFacts(
+        endpoint: string.from("http://s3.test:8080"),
+        aws_region: string.from("us-east-1"),
+        bucket: string.from("bucket"),
+        prefix: take prefix,
+        simulated: true,
+    )
+}
+
+fn lifecycle_law_install_rows(
+    mut service: StreamService,
+    rows: List[format.RegRow],
+) -> Result[(), store.Error] waits {
+    let due = s3.deadline_after_ms(service.client, 2000)
+    stream_start_fresh(mut service.lane, mut service.client, due)?
+    for row in rows {
+        let inc = service.lane.inc
+        let written = stream_reg_write(mut service.lane, mut service.client, Hold(row, inc), due)?
+        let Written = written else {
+            fail("lifecycle_law_install_rows: register moved")
+        }
+    }
+    Ok(())
+}
+
+fn lifecycle_law_push_empty_slot(
+    mut service: StreamService,
+    janitor: bool,
+    take place_prefix: String,
+) -> Result[
+    (Client[SlotMsg], Client[SlotReport], Client[Reader[Option[SlotReport]]]),
+    store.Error,
+] {
+    let data: Result[(Client[SlotMsg], Inbox[SlotMsg]), Capacity] = conn.new(4, bytes 1024)
+    let (take data_client, take data_inbox) = types.capacity(take data)?
+    let steps: Result[
+        (Client[SlotReport], Inbox[SlotReport]),
+        Capacity,
+    ] = conn.new(STREAM_SLOT_STEPS, bytes 0)
+    let (take step_client, take step_inbox) = types.capacity(take steps)?
+    let head_readers: Result[
+        (Client[Reader[Option[SlotReport]]], Inbox[Reader[Option[SlotReport]]]),
+        Capacity,
+    ] = conn.new(STREAM_SLOT_HEAD_READERS, bytes 0)
+    let (take head_client, take head_inbox) = types.capacity(take head_readers)?
+    list.push(
+        mut service.slots,
+        ServiceSlot(
+            inbox: Some(take data_inbox),
+            steps: Some(take step_inbox),
+            head_readers: Some(take head_inbox),
+            head_reader: None,
+            head_version: 1,
+            place: None,
+            held: None,
+            unsent: None,
+            janitor,
+            link_place: take place_prefix,
+            link_pool: None,
+            link: Detached,
+        ),
+    )
+    Ok((take data_client, take step_client, take head_client))
+}
+
+fn lifecycle_law_check_invariants(service: StreamService, check_marked_synced: bool) {
+    for i in 0 .. list.len(service.slots) {
+        let slot = view service.slots[i]
+        let has_serving_settle = match view slot.place {
+            Some(SlotPlace(phase: Serving(ActivePlace(settle: Some(_), ..)), ..)) => true,
+            _ => false,
+        }
+        let expected_urgent = slot.janitor || has_serving_settle
+        if stream_slot_urgent(slot) != expected_urgent {
+            fail("stream_slot_urgent drifted from janitor || active settle")
+        }
+        if !slot.janitor {
+            match view slot.place {
+                None | Some(SlotPlace(phase: Fenced, ..)) => if stream_slot_urgent(slot) {
+                    fail("non-janitor empty or fenced slot reported urgent")
+                },
+                Some(SlotPlace(phase: Serving(_), ..)) => (),
+            }
+        }
+        if check_marked_synced {
+            if let LinkOpen(_, marked) = slot.link {
+                if marked != expected_urgent {
+                    fail("LinkOpen marked_urgent diverged from derived urgency")
+                }
+            }
+        }
+        let expected_unused = option.is_none(slot.place)
+            && option.is_none(slot.unsent)
+            && option.is_none(slot.steps)
+            && option.is_none(slot.head_readers)
+            && option.is_none(slot.head_reader)
+            && option.is_none(slot.inbox)
+            && option.is_none(slot.held)
+            && stream_link_detached(slot.link)
+        if stream_slot_unused(slot) != expected_unused {
+            fail("stream_slot_unused diverged from exact slot-empty predicate")
+        }
+        if let Some(SlotPlace(phase: Fenced, ..)) = view slot.place {
+            if stream_slot_unused(slot) {
+                fail("stream_slot_unused marked a slot with place: Some(Fenced) unused")
+            }
+        }
+        if let Some(SlotSettle(settle_id, _, _)) = slot.unsent {
+            match view slot.place {
+                Some(SlotPlace(phase: Serving(ActivePlace(settle: Some(active), ..)), ..)) => {
+                    if active.id != settle_id {
+                        fail("unsent SlotSettle id diverged from active settle")
+                    }
+                },
+                _ => fail("stale unsent SlotSettle remained without a matching active settle"),
+            }
+        }
+        if let Some(place) = view slot.place {
+            if map.contains(service.removed, place.store) {
+                if let Serving(_) = view place.phase {
+                    fail("removed store remained in Serving phase")
+                }
+                if option.is_none(slot.unsent) || option.is_some(slot.inbox) {
+                    fail("removed store kept place without pending unsent ack or open inbox")
+                }
+            }
+        }
+    }
+}
+
+fn lifecycle_law_assert_slot_fenced(
+    ack: journal.SlotAck,
+    want_epoch: u64,
+    want_through: u64,
+    want_missing: bool,
+) {
+    match ack {
+        SlotFenced(epoch, ok_through, missing) => {
+            if epoch != want_epoch || ok_through != want_through || missing != want_missing {
+                fail("SlotFenced payload mismatch")
+            }
+        },
+        _ => fail("expected SlotFenced"),
+    }
+}
+
+@test
+fn bucket_stream_slot_lifecycle_directed_regression_laws(
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), store.Error] waits {
+    let mut spec = s3.bucket.spec(4242)
+    spec.server_bytes = 4194304
+    let sim = s3.bucket.start(tasks, real, take spec)
+    let outcome = lifecycle_directed_run(sim, tasks, r)
+    let report = s3.bucket.finish(take sim)
+    outcome?
+    let mut reg_puts = 0u64
+    for req in report.requests {
+        if req.method == "PUT" && (req.key == "reg" || string.ends_with(req.key, "/reg")) {
+            reg_puts += 1
+        }
+    }
+    // 1 genesis reg create + 1 election CAS + 2 Hold rows + 1 ClearEpoch from the
+    // first ReportFenced + 1 unhold from ReportSettled(was_applied=true) = 6 PUTs.
+    // Duplicate ReportFenced calls must NOT issue a second ClearEpoch PUT CAS.
+    if reg_puts != 6 {
+        fail("duplicate ReportFenced issued an unexpected ClearEpoch PUT CAS")
+    }
+    Ok(())
+}
+
+fn lifecycle_directed_run(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), store.Error] waits {
+    let c = sim.time
+    let client = report_law_open(sim.endpoint, c, tasks, r, "")?
+    let pool_client = report_law_open_lanes(sim.endpoint, c, tasks, r, "", 3)?
+    let mut service = lifecycle_law_service(take client, take pool_client, c, tasks)?
+
+    let store_a = store.StoreId(hi: 4242, lo: 1)
+    let store_b = store.StoreId(hi: 4242, lo: 2)
+    let store_c = store.StoreId(hi: 4242, lo: 3)
+    lifecycle_law_install_rows(
+        mut service,
+        [
+            format.RegRow(
+                store: store_a,
+                epoch: 1,
+                token: format.LaneToken(hi: 4242, lo: 10),
+                rev_hold: 1,
+                abandoned: false,
+            ),
+            format.RegRow(
+                store: store_a,
+                epoch: 2,
+                token: format.LaneToken(hi: 4242, lo: 11),
+                rev_hold: 2,
+                abandoned: false,
+            ),
+        ],
+    )?
+
+    // 1. Duplicate ReportFenced must be idempotent: one SlotFenced, one link end,
+    //    one ClearEpoch CAS (leaving the epoch-2 row untouched even when duplicate
+    //    ReportFenced carries moved_epoch = 3).
+    let slot_a = report_law_attach(mut service, store_a, None)?
+    if let Some(
+        SlotPlace(phase: Serving(ActivePlace(mode: Admitted(mut admitted), ..)), ..),
+    ) = service.slots[0u64].place {
+        list.push(mut admitted.tickets, StallTicket(batch_seq: 1, through: 5))
+    }
+    let facts_a = lifecycle_law_facts(string.from("p/"))
+    let link_a = report_law_local(mut service, 0, clone(facts_a), r)?
+    stream_request_settle(mut service, 0, store_a, 1, list.new())
+    let Ok(SlotSettle(_, _, _)) = conn.try_receive(slot_a.answers) else {
+        fail("expected initial SlotSettle")
+    }
+    stream_sync_links(mut service)
+    lifecycle_law_check_invariants(service, true)
+
+    let rev_before = service.lane.reg.rev
+    result.unwrap(conn.try_send(slot_a.steps, ReportFenced(0, store_a, 1, 2, Some(1))))
+    stream_service_reports(mut service)?
+    lifecycle_law_check_invariants(service, true)
+
+    let Ok(ack1) = conn.try_receive(slot_a.answers) else {
+        fail("first ReportFenced did not emit SlotFenced")
+    }
+    lifecycle_law_assert_slot_fenced(ack1, 1, 5, false)
+    if service.lane.reg.rev != rev_before + 1 {
+        fail("first ReportFenced did not issue ClearEpoch CAS")
+    }
+    match service.slots[0u64].link {
+        LinkOpen(_, _) => fail("first ReportFenced did not end the slot link"),
+        _ => (),
+    }
+    if stream_slot_unused(service.slots[0u64]) {
+        fail("fenced slot with place: Some(Fenced) reported unused")
+    }
+
+    // Send duplicate ReportFenced reports (including a higher moved_epoch = 3
+    // that would clear the epoch-2 row if ClearEpoch re-ran).
+    result.unwrap(conn.try_send(slot_a.steps, ReportFenced(0, store_a, 1, 2, Some(1))))
+    result.unwrap(conn.try_send(slot_a.steps, ReportFenced(0, store_a, 1, 3, None)))
+    stream_service_reports(mut service)?
+    lifecycle_law_check_invariants(service, true)
+    match conn.try_receive(slot_a.answers) {
+        Error(Empty) => (),
+        _ => fail("duplicate ReportFenced emitted a second SlotFenced"),
+    }
+    if service.lane.reg.rev != rev_before + 1 || list.len(service.lane.reg.rows) != 1 {
+        fail("duplicate ReportFenced issued a second ClearEpoch CAS")
+    }
+    drop(take link_a)
+
+    // 2. ReportSettled must clear pending unsent: Some(SlotSettle) for both
+    //    was_applied = false and was_applied = true.
+    let slot_b = report_law_attach(mut service, store_b, None)?
+    stream_answer(mut service, 1, SlotPollHead)
+    stream_request_settle(mut service, 1, store_b, 1, list.new())
+    let settle_id_b1 = match service.slots[1u64].unsent {
+        Some(SlotSettle(id, _, _)) => id,
+        _ => fail("full answers channel did not stage unsent SlotSettle"),
+    }
+    lifecycle_law_check_invariants(service, true)
+    result
+        .unwrap(conn.try_send(
+        slot_b.steps,
+        ReportSettled(1, store_b, 1, settle_id_b1, false, 0, 0, 0),
+    ))
+    stream_service_reports(mut service)?
+    if option.is_some(service.slots[1u64].unsent) {
+        fail("ReportSettled(was_applied=false) left stale unsent SlotSettle")
+    }
+    lifecycle_law_check_invariants(service, true)
+    let Ok(SlotPollHead) = conn.try_receive(slot_b.answers) else {
+        fail("missing pre-filled SlotPollHead")
+    }
+    stream_flush_acks(mut service)
+    match conn.try_receive(slot_b.answers) {
+        Error(Empty) => (),
+        _ => fail("stale SlotSettle flushed after ReportSettled(false)"),
+    }
+
+    stream_answer(mut service, 1, SlotPollHead)
+    stream_request_settle(mut service, 1, store_b, 1, list.new())
+    let settle_id_b2 = match service.slots[1u64].unsent {
+        Some(SlotSettle(id, _, _)) => id,
+        _ => fail("full answers channel did not stage second unsent SlotSettle"),
+    }
+    result
+        .unwrap(conn.try_send(
+        slot_b.steps,
+        ReportSettled(1, store_b, 1, settle_id_b2, true, 1, 9, 0),
+    ))
+    stream_service_reports(mut service)?
+    if option.is_some(service.slots[1u64].unsent) {
+        fail("ReportSettled(was_applied=true) left stale unsent SlotSettle")
+    }
+    let Ok(SlotPollHead) = conn.try_receive(slot_b.answers) else {
+        fail("missing second pre-filled SlotPollHead")
+    }
+    stream_flush_acks(mut service)
+    match conn.try_receive(slot_b.answers) {
+        Error(Empty) => (),
+        _ => fail("stale SlotSettle flushed after ReportSettled(true)"),
+    }
+    lifecycle_law_check_invariants(service, true)
+
+    // 3. stream_fence_removed + stream_slot_unused + stream_service_latched:
+    //    (a) Full answers on slot 1 keeps place: Some(Fenced) + unsent: SlotLatched(Superseded);
+    //        stream_slot_unused is false; stream_service_latched must NOT overwrite it or
+    //        send on removed answers; flushing delivers Superseded and clears place.
+    //    (b) Empty answers on slot 2 delivers Superseded immediately and clears place;
+    //        stream_service_latched must NOT send a second SlotLatched on removed answers.
+    let slot_c = report_law_attach(mut service, store_c, None)?
+    stream_answer(mut service, 1, SlotPollHead)
+    // Close report lanes on slot 1 to prove place: Some(Fenced) alone blocks unused.
+    let ReportLawSlot(
+        data: take data_b,
+        answers: take answers_b,
+        steps: take steps_b,
+        head_readers: take heads_b,
+    ) = take slot_b
+    let _ = (take steps_b, take heads_b)
+    stream_service_reports(mut service)?
+
+    stream_fence_removed(mut service, store_b)?
+    stream_fence_removed(mut service, store_c)?
+    lifecycle_law_check_invariants(service, true)
+    if stream_slot_unused(service.slots[1u64]) {
+        fail("removed slot with pending place: Some(Fenced) reported unused")
+    }
+    let Ok(SlotLatched(Superseded)) = conn.try_receive(slot_c.answers) else {
+        fail("stream_fence_removed did not deliver SlotLatched(Superseded) on slot 2")
+    }
+
+    // Even if slot 0 has all lanes closed and link detached, place: Some(Fenced)
+    // from ReportFenced must NEVER report unused.
+    let ReportLawSlot(
+        data: take data_a,
+        answers: take answers_a,
+        steps: take steps_a,
+        head_readers: take heads_a,
+    ) = take slot_a
+    let _ = (take steps_a, take heads_a)
+    stream_service_reports(mut service)?
+    for _ in 0 .. 4u64 {
+        std.clock.sleep_ns(c, 1000000)
+        stream_sync_links(mut service)
+    }
+    service.slots[0u64].inbox = None
+    if stream_slot_unused(service.slots[0u64]) {
+        fail("slot with place: Some(Fenced) and closed lanes reported unused")
+    }
+
+    // Now latch the service: neither slot 0 (Fenced), slot 1 (removed + unsent),
+    // nor slot 2 (removed + cleared) may receive SlotLatched(Batch).
+    service.lane.latched = Some(Batch)
+    stream_service_latched(mut service, Batch)
+    lifecycle_law_check_invariants(service, true)
+
+    match conn.try_receive(answers_a) {
+        Error(Empty) => (),
+        _ => fail("stream_service_latched sent on already-fenced slot 0"),
+    }
+    match conn.try_receive(slot_c.answers) {
+        Error(Closed) | Error(Empty) | Error(Capacity(_)) => (),
+        Ok(_) => fail("stream_service_latched sent on removed slot 2 answers"),
+    }
+    // Drain pre-filled SlotPollHead on slot 1 and flush: must still be Superseded, not Batch.
+    let Ok(SlotPollHead) = conn.try_receive(answers_b) else {
+        fail("missing SlotPollHead before flush on slot 1")
+    }
+    stream_flush_acks(mut service)
+    let Ok(SlotLatched(Superseded)) = conn.try_receive(answers_b) else {
+        fail("stream_service_latched clobbered removed slot 1's Superseded ack")
+    }
+    if !stream_slot_unused(service.slots[1u64]) {
+        fail("removed slot 1 did not become unused after flushing ack with closed lanes")
+    }
+    lifecycle_law_check_invariants(service, true)
+
+    let _ = (take data_a, take answers_a, take data_b, take answers_b, take slot_c)
+    let StreamService(pool: take pool, ..) = take service
+    let _ = s3.finish_pool(take pool)
+    Ok(())
+}
+
+type ModelPhase: key =
+    MEmpty
+    | MLeased(store.StoreId, u64, Option[u64])
+    | MAdmitted(store.StoreId, u64, u64, Option[u64])
+    | MFenced(store.StoreId, u64)
+
+type ModelSlot {
+    phase: ModelPhase,
+    janitor: bool,
+    fenced_ack_count: u64,
+    removed_ack_count: u64,
+    has_pending_removed_ack: bool,
+    removed_store: bool
+}
+
+type LiveSlotHandles {
+    data: Option[Client[SlotMsg]],
+    answers: Option[Inbox[journal.SlotAck]],
+    steps: Option[Client[SlotReport]],
+    head_readers: Option[Client[Reader[Option[SlotReport]]]],
+    link_client: Option[s3.Client]
+}
+
+fn lcg_next(state: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(state, 6364136223846793005u64), 1442695040888963407u64)
+}
+
+fn lifecycle_model_check(
+    service: StreamService,
+    models: List[ModelSlot],
+    stores: List[store.StoreId],
+    latched: bool,
+) {
+    lifecycle_law_check_invariants(service, true)
+    assert(list.len(service.slots) == list.len(models))
+    for i in 0 .. list.len(models) {
+        let slot = view service.slots[i]
+        let m = models[i]
+        match (m.phase, view slot.place) {
+            (MEmpty, None) => (),
+            (
+                MLeased(ms, me, msettle),
+                Some(SlotPlace(store: ss, epoch: se, phase: Serving(active), ..)),
+            ) => {
+                assert(ss == ms && se == me)
+                match view active.mode {
+                    Leased => (),
+                    Admitted(_) => fail("model expected Leased, got Admitted"),
+                }
+                let got_settle = match view active.settle {
+                    Some(a) => Some(a.id),
+                    None => None,
+                }
+                assert(got_settle == msettle)
+            },
+            (
+                MAdmitted(ms, me, mfrom, msettle),
+                Some(SlotPlace(store: ss, epoch: se, phase: Serving(active), ..)),
+            ) => {
+                assert(ss == ms && se == me)
+                match view active.mode {
+                    Admitted(admitted) => assert(admitted.settled_from == mfrom),
+                    Leased => fail("model expected Admitted, got Leased"),
+                }
+                let got_settle = match view active.settle {
+                    Some(a) => Some(a.id),
+                    None => None,
+                }
+                assert(got_settle == msettle)
+            },
+            (MFenced(ms, me), Some(SlotPlace(store: ss, epoch: se, phase: Fenced, ..))) => {
+                assert(ss == ms && se == me)
+                assert(!stream_slot_unused(slot))
+            },
+            _ => fail("slot phase diverged from reference model"),
+        }
+        let _ = latched
+    }
+    for st in stores {
+        for ep in 1u64 .. 5u64 {
+            let mut want = false
+            for m in models {
+                match m.phase {
+                    MLeased(ms, me, Some(_)) | MAdmitted(ms, me, _, Some(_)) => {
+                        if ms == st && me == ep {
+                            want = true
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            if stream_has_active_settle(service, st, ep) != want {
+                fail("stream_has_active_settle diverged from reference model")
+            }
+        }
+    }
+}
+
+fn lifecycle_drain_slot_answers(mut handle: LiveSlotHandles, mut m: ModelSlot) {
+    let Some(inbox) = view handle.answers else {
+        return
+    }
+    loop forever {
+        match conn.try_receive(inbox) {
+            Ok(SlotFenced(_, _, _)) => {
+                m.fenced_ack_count += 1
+                if m.fenced_ack_count > 1 {
+                    fail("slot received more than one SlotFenced for one attachment")
+                }
+            },
+            Ok(SlotLatched(cause)) => {
+                if m.removed_store {
+                    let Superseded = cause else {
+                        fail("removed slot received non-Superseded SlotLatched")
+                    }
+                    m.removed_ack_count += 1
+                    if m.removed_ack_count > 1 {
+                        fail("removed slot received duplicate SlotLatched")
+                    }
+                }
+            },
+            Ok(_) => (),
+            Error(Empty) => break,
+            Error(Closed) => {
+                handle.answers = None
+                break
+            },
+            Error(Capacity(_)) => break,
+        }
+    }
+}
+
+fn lifecycle_reopen_slot_lanes(
+    mut service: StreamService,
+    slot_i: u64,
+    mut handle: LiveSlotHandles,
+) -> Result[(), store.Error] {
+    let data: Result[(Client[SlotMsg], Inbox[SlotMsg]), Capacity] = conn.new(4, bytes 1024)
+    let (take data_client, take data_inbox) = types.capacity(take data)?
+    let steps: Result[
+        (Client[SlotReport], Inbox[SlotReport]),
+        Capacity,
+    ] = conn.new(STREAM_SLOT_STEPS, bytes 0)
+    let (take step_client, take step_inbox) = types.capacity(take steps)?
+    let head_readers: Result[
+        (Client[Reader[Option[SlotReport]]], Inbox[Reader[Option[SlotReport]]]),
+        Capacity,
+    ] = conn.new(STREAM_SLOT_HEAD_READERS, bytes 0)
+    let (take head_client, take head_inbox) = types.capacity(take head_readers)?
+    service.slots[slot_i].inbox = Some(take data_inbox)
+    service.slots[slot_i].steps = Some(take step_inbox)
+    service.slots[slot_i].head_readers = Some(take head_inbox)
+    service.slots[slot_i].head_reader = None
+    service.slots[slot_i].head_version = 1
+    service.slots[slot_i].held = None
+    handle.data = Some(take data_client)
+    handle.steps = Some(take step_client)
+    handle.head_readers = Some(take head_client)
+    Ok(())
+}
+
+@test
+fn bucket_stream_slot_lifecycle_state_machine_law(
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), store.Error] waits {
+    for seed_idx in 1u64 .. 17u64 {
+        lifecycle_run_seed(real, tasks, r, seed_idx * 9973u64 + 17u64)?
+    }
+    Ok(())
+}
+
+fn lifecycle_run_seed(
+    real: Clock,
+    tasks: Tasks,
+    r: Random,
+    seed: u64,
+) -> Result[(), store.Error] waits {
+    let mut spec = s3.bucket.spec(seed)
+    spec.server_bytes = 4194304
+    let sim = s3.bucket.start(tasks, real, take spec)
+    let outcome = lifecycle_run_seed_body(sim, tasks, r, seed)
+    let _ = s3.bucket.finish(take sim)
+    take outcome
+}
+
+fn lifecycle_run_seed_body(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    seed: u64,
+) -> Result[(), store.Error] waits {
+    let c = sim.time
+    let client = report_law_open(sim.endpoint, c, tasks, r, "")?
+    let pool_client = report_law_open_lanes(sim.endpoint, c, tasks, r, "", 3)?
+    let mut service = lifecycle_law_service(take client, take pool_client, c, tasks)?
+    let due = s3.deadline_after_ms(service.client, 2000)
+    stream_start_fresh(mut service.lane, mut service.client, due)?
+
+    let stores: List[
+        store.StoreId,
+    ] = [
+        store.StoreId(hi: seed, lo: 1),
+        store.StoreId(hi: seed, lo: 2),
+        store.StoreId(hi: seed, lo: 3),
+        store.StoreId(hi: seed, lo: 4),
+    ]
+    let mut handles: List[LiveSlotHandles] = list.with_capacity(3)
+    let mut models: List[ModelSlot] = list.with_capacity(3)
+    for i in 0u64 .. 3u64 {
+        let is_janitor = i == 2
+        let (
+            take data_c,
+            take step_c,
+            take head_c,
+        ) = lifecycle_law_push_empty_slot(mut service, is_janitor, string.from("p/"))?
+        list.push(
+            mut handles,
+            LiveSlotHandles(
+                data: Some(take data_c),
+                answers: None,
+                steps: Some(take step_c),
+                head_readers: Some(take head_c),
+                link_client: None,
+            ),
+        )
+        list.push(
+            mut models,
+            ModelSlot(
+                phase: MEmpty,
+                janitor: is_janitor,
+                fenced_ack_count: 0,
+                removed_ack_count: 0,
+                has_pending_removed_ack: false,
+                removed_store: false,
+            ),
+        )
+    }
+
+    let facts = lifecycle_law_facts(string.from("p/"))
+    let mut rng = seed
+    let mut latched = false
+    let mut next_epoch = 1u64
+
+    for step in 0u64 .. 55u64 {
+        rng = lcg_next(rng)
+        let slot_i = (rng >> 8) % 3
+        rng = lcg_next(rng)
+        let op = (rng >> 8) % 12
+        rng = lcg_next(rng)
+        let st = stores[(rng >> 8) % 4]
+
+        if op == 0 {
+            // Attach (only when slot inbox is open and no active lease/fenced).
+            if let Some(data_c) = view handles[slot_i].data {
+                let can_read = match models[slot_i].phase {
+                    MEmpty | MLeased(_, _, _) => true,
+                    MAdmitted(_, _, _, _) => !latched,
+                    MFenced(_, _) => false,
+                }
+                if can_read {
+                    let epoch = (next_epoch % 4) + 1
+                    next_epoch += 1
+                    let ans: Result[
+                        (Client[journal.SlotAck], Inbox[journal.SlotAck]),
+                        Capacity,
+                    ] = conn.new(1, bytes 0)
+                    let (take ac, take ai) = types.capacity(take ans)?
+                    if let Ok(
+                        (),
+                    ) = conn.try_send(
+                        data_c,
+                        SlotAttach(st.hi, st.lo, epoch, string.from("p/"), take ac),
+                    ) {
+                        let mut batch: List[BatchEntry] = list.new()
+                        stream_gather(mut service, mut batch)?
+                        if map.contains(service.removed, st) {
+                            let Ok(SlotLatched(Superseded)) = conn.try_receive(ai) else {
+                                fail(
+                                    "removed store SlotAttach did not return SlotLatched(Superseded)",
+                                )
+                            }
+                            handles[slot_i].data = None
+                            handles[slot_i].answers = None
+                            models[slot_i].phase = MEmpty
+                            models[slot_i].fenced_ack_count = 0
+                            models[slot_i].removed_ack_count = 0
+                            models[slot_i].has_pending_removed_ack = false
+                            models[slot_i].removed_store = false
+                        } else {
+                            handles[slot_i].answers = Some(take ai)
+                            models[slot_i].phase = MAdmitted(st, epoch, 0, None)
+                            models[slot_i].fenced_ack_count = 0
+                            models[slot_i].removed_ack_count = 0
+                            models[slot_i].has_pending_removed_ack = false
+                            models[slot_i].removed_store = false
+                            lifecycle_drain_slot_answers(mut handles[slot_i], mut models[slot_i])
+                        }
+                    }
+                }
+            }
+        } else if op == 1 {
+            // Record park + SlotLease (ordinary slots only, unlatched, non-removed).
+            if !models[slot_i].janitor && !latched && !map.contains(service.removed, st) {
+                if let Some(data_c) = view handles[slot_i].data {
+                    let can_read = match models[slot_i].phase {
+                        MEmpty | MLeased(_, _, _) => true,
+                        MAdmitted(_, _, _, _) => true,
+                        MFenced(_, _) => false,
+                    }
+                    if can_read {
+                        let epoch = (next_epoch % 4) + 1
+                        next_epoch += 1
+                        let claim = store.Claim(
+                            epoch,
+                            holder: store.HolderId(hi: seed, lo: step + 1),
+                        )
+                        let tag = s3.ETag(octets: [0u8; 64], len: 0)
+                        stream_record_park(mut service, st, claim, tag)
+                        let ans: Result[
+                            (Client[journal.SlotAck], Inbox[journal.SlotAck]),
+                            Capacity,
+                        ] = conn.new(1, bytes 0)
+                        let (take ac, take ai) = types.capacity(take ans)?
+                        let rep: Result[
+                            (Client[SlotLeaseReply], Inbox[SlotLeaseReply]),
+                            Capacity,
+                        ] = conn.new(1, bytes 0)
+                        let (take rc, take ri) = types.capacity(take rep)?
+                        let ask = SlotLeaseAsk(store: st, claim, prefix: string.from("p/"))
+                        if let Ok(
+                            (),
+                        ) = conn.try_send(data_c, SlotLease(take ask, take ac, take rc)) {
+                            let mut batch: List[BatchEntry] = list.new()
+                            stream_gather(mut service, mut batch)?
+                            let Ok(Leased(_, _, _)) = conn.try_receive(ri) else {
+                                fail("SlotLease did not return Leased")
+                            }
+                            handles[slot_i].answers = Some(take ai)
+                            models[slot_i].phase = MLeased(st, epoch, None)
+                            models[slot_i].fenced_ack_count = 0
+                            models[slot_i].removed_ack_count = 0
+                            models[slot_i].has_pending_removed_ack = false
+                            models[slot_i].removed_store = false
+                        }
+                    }
+                }
+            }
+        } else if op == 2 {
+            // SlotAdmit (true or false) on a Leased slot.
+            if let MLeased(ms, me, _) = models[slot_i].phase {
+                if let Some(data_c) = view handles[slot_i].data {
+                    rng = lcg_next(rng)
+                    let admit = ((rng >> 8) % 2) == 0
+                    let rep: Result[
+                        (Client[SlotLeaseReply], Inbox[SlotLeaseReply]),
+                        Capacity,
+                    ] = conn.new(1, bytes 0)
+                    let (take rc, take ri) = types.capacity(take rep)?
+                    if let Ok(()) = conn.try_send(data_c, SlotAdmit(admit, take rc)) {
+                        let mut batch: List[BatchEntry] = list.new()
+                        stream_gather(mut service, mut batch)?
+                        if admit && !latched {
+                            let Ok(Admitted) = conn.try_receive(ri) else {
+                                fail("unlatched SlotAdmit(true) did not return Admitted")
+                            }
+                            models[slot_i].phase = MAdmitted(ms, me, 0, None)
+                        } else {
+                            let Ok(NoPark(_)) = conn.try_receive(ri) else {
+                                fail("refused or latched SlotAdmit did not return NoPark")
+                            }
+                            models[slot_i].phase = MEmpty
+                            models[slot_i].fenced_ack_count = 0
+                            models[slot_i].removed_ack_count = 0
+                            models[slot_i].has_pending_removed_ack = false
+                            models[slot_i].removed_store = false
+                        }
+                    }
+                }
+            }
+        } else if op == 3 {
+            // Request settle (optionally with full answers so unsent: Some(SlotSettle)).
+            match models[slot_i].phase {
+                MLeased(ms, me, None) | MAdmitted(ms, me, _, None) => {
+                    if !stream_has_active_settle(service, ms, me) {
+                        rng = lcg_next(rng)
+                        let prefill = ((rng >> 8) % 2) == 0
+                        if prefill {
+                            stream_answer(mut service, slot_i, SlotPollHead)
+                        } else {
+                            lifecycle_drain_slot_answers(mut handles[slot_i], mut models[slot_i])
+                        }
+                        let next_id = service.next_settle_id
+                        stream_request_settle(mut service, slot_i, ms, me, list.new())
+                        models[slot_i].phase = match models[slot_i].phase {
+                            MLeased(s0, e0, _) => MLeased(s0, e0, Some(next_id)),
+                            MAdmitted(s0, e0, f0, _) => MAdmitted(s0, e0, f0, Some(next_id)),
+                            other => other,
+                        }
+                    }
+                },
+                _ => (),
+            }
+        } else if op == 4 {
+            // ReportSettled (matching or stale id, applied or negative).
+            if let Some(step_c) = view handles[slot_i].steps {
+                rng = lcg_next(rng)
+                let applied = ((rng >> 8) % 2) == 0
+                let wrong_id = ((rng >> 12) % 4) == 0
+                let new_from = (step + 1) * 2
+                match models[slot_i].phase {
+                    MLeased(ms, me, Some(sid_val)) => {
+                        let send_id = if wrong_id {
+                            sid_val + 99
+                        } else {
+                            sid_val
+                        }
+                        if let Ok(
+                            (),
+                        ) = conn.try_send(
+                            step_c,
+                            ReportSettled(
+                                int.narrow(slot_i),
+                                ms,
+                                me,
+                                send_id,
+                                applied,
+                                1,
+                                new_from,
+                                0,
+                            ),
+                        ) {
+                            stream_service_reports(mut service)?
+                            if !wrong_id {
+                                models[slot_i].phase = MLeased(ms, me, None)
+                                if let Some(SlotSettle(_, _, _)) = service.slots[slot_i].unsent {
+                                    fail(
+                                        "ReportSettled left stale unsent SlotSettle on Leased slot",
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    MAdmitted(ms, me, mfrom, Some(sid_val)) => {
+                        let send_id = if wrong_id {
+                            sid_val + 99
+                        } else {
+                            sid_val
+                        }
+                        if let Ok(
+                            (),
+                        ) = conn.try_send(
+                            step_c,
+                            ReportSettled(
+                                int.narrow(slot_i),
+                                ms,
+                                me,
+                                send_id,
+                                applied,
+                                1,
+                                new_from,
+                                0,
+                            ),
+                        ) {
+                            stream_service_reports(mut service)?
+                            if !wrong_id {
+                                let next_from = if applied {
+                                    order.max(mfrom, new_from)
+                                } else {
+                                    mfrom
+                                }
+                                models[slot_i].phase = MAdmitted(ms, me, next_from, None)
+                                if let Some(SlotSettle(_, _, _)) = service.slots[slot_i].unsent {
+                                    fail(
+                                        "ReportSettled left stale unsent SlotSettle on Admitted slot",
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    MFenced(ms, me) => {
+                        // ReportSettled on already-Fenced slot must be ignored.
+                        let _ = conn.try_send(
+                            step_c,
+                            ReportSettled(int.narrow(slot_i), ms, me, 1, true, 1, new_from, 0),
+                        )
+                        stream_service_reports(mut service)?
+                    },
+                    _ => (),
+                }
+            }
+        } else if op == 5 {
+            // ReportFenced (first time OR deliberately repeated on already-Fenced slot).
+            if let Some(step_c) = view handles[slot_i].steps {
+                let target: Option[(store.StoreId, u64, bool)] = match models[slot_i].phase {
+                    MLeased(ms, me, _) | MAdmitted(ms, me, _, _) => Some((ms, me, true)),
+                    MFenced(ms, me) => Some((ms, me, false)),
+                    MEmpty => None,
+                }
+                if let Some((ms, me, was_serving)) = target {
+                    let rev_before = service.lane.reg.rev
+                    if let Ok(
+                        (),
+                    ) = conn.try_send(
+                        step_c,
+                        ReportFenced(int.narrow(slot_i), ms, me, me + 1, Some(1)),
+                    ) {
+                        stream_service_reports(mut service)?
+                        if was_serving {
+                            models[slot_i].phase = MFenced(ms, me)
+                        } else {
+                            // Duplicate ReportFenced must not issue ClearEpoch CAS.
+                            if service.lane.reg.rev != rev_before {
+                                fail("duplicate ReportFenced mutated register rev")
+                            }
+                        }
+                        lifecycle_drain_slot_answers(mut handles[slot_i], mut models[slot_i])
+                    }
+                }
+            }
+        } else if op == 6 {
+            // ReportDetached on attached slot.
+            if let Some(step_c) = view handles[slot_i].steps {
+                let target: Option[(store.StoreId, u64)] = match models[slot_i].phase {
+                    MLeased(ms, me, _)
+                        | MAdmitted(ms, me, _, _)
+                        | MFenced(ms, me) => Some((ms, me)),
+                    MEmpty => None,
+                }
+                if let Some((ms, me)) = target {
+                    if !map.contains(service.removed, ms) {
+                        if let Ok(
+                            (),
+                        ) = conn.try_send(step_c, ReportDetached(int.narrow(slot_i), ms, me)) {
+                            stream_service_reports(mut service)?
+                            models[slot_i].phase = MEmpty
+                            models[slot_i].fenced_ack_count = 0
+                            models[slot_i].removed_ack_count = 0
+                            models[slot_i].has_pending_removed_ack = false
+                            models[slot_i].removed_store = false
+                        }
+                    }
+                }
+            }
+        } else if op == 7 {
+            // stream_fence_removed on store `st` (keep store 0 unremoved so ops stay busy).
+            let target_st = stores[1 + ((rng >> 10) % 3)]
+            // Optionally pre-fill answers on matching serving slots to exercise unsent path.
+            let prefill = ((rng >> 14) % 2) == 0
+            if prefill {
+                for j in 0 .. list.len(models) {
+                    match models[j].phase {
+                        MLeased(ms, _, _) | MAdmitted(ms, _, _, _) if ms == target_st => {
+                            stream_answer(mut service, j, SlotPollHead)
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            stream_fence_removed(mut service, target_st)?
+            for j in 0 .. list.len(models) {
+                let matched_epoch = match models[j].phase {
+                    MLeased(ms, me, _)
+                        | MAdmitted(ms, me, _, _)
+                        | MFenced(ms, me) if ms == target_st => Some(me),
+                    _ => None,
+                }
+                if let Some(me) = matched_epoch {
+                    handles[j].data = None
+                    models[j].removed_store = true
+                    if option.is_some(service.slots[j].unsent) {
+                        models[j].phase = MFenced(target_st, me)
+                        models[j].has_pending_removed_ack = true
+                    } else {
+                        models[j].phase = MEmpty
+                        models[j].has_pending_removed_ack = false
+                    }
+                }
+            }
+        } else if op == 8 {
+            // Open or close local link on slot_i and sync links.
+            if option.is_none(handles[slot_i].link_client)
+                && stream_link_detached(service.slots[slot_i].link) {
+                if let Ok(take cli) = report_law_local(mut service, slot_i, clone(facts), r) {
+                    handles[slot_i].link_client = Some(take cli)
+                }
+            } else if let Some(take cli) = replace(mut handles[slot_i].link_client, None) {
+                drop(take cli)
+                std.clock.sleep_ns(c, 1000000)
+            }
+            stream_sync_links(mut service)
+        } else if op == 9 {
+            // Flush acks and drain answers.
+            for j in 0 .. list.len(models) {
+                lifecycle_drain_slot_answers(mut handles[j], mut models[j])
+            }
+            stream_flush_acks(mut service)
+            for j in 0 .. list.len(models) {
+                if models[j].has_pending_removed_ack && option.is_none(service.slots[j].unsent) {
+                    models[j].phase = MEmpty
+                    models[j].has_pending_removed_ack = false
+                }
+                lifecycle_drain_slot_answers(mut handles[j], mut models[j])
+            }
+        } else if op == 10 {
+            // Trigger stream_service_latched late in the sequence.
+            if !latched && step >= 35 {
+                latched = true
+                service.lane.latched = Some(Batch)
+                stream_service_latched(mut service, Batch)
+                for j in 0 .. list.len(models) {
+                    models[j].phase = match models[j].phase {
+                        MLeased(ms, me, _) => MLeased(ms, me, None),
+                        MAdmitted(ms, me, mfrom, _) => MAdmitted(ms, me, mfrom, None),
+                        other => other,
+                    }
+                    lifecycle_drain_slot_answers(mut handles[j], mut models[j])
+                }
+            }
+        } else {
+            // Close all lanes on slot_i, reap, verify unused, then reopen fresh lanes.
+            handles[slot_i].data = None
+            handles[slot_i].steps = None
+            handles[slot_i].head_readers = None
+            if let Some(take cli) = replace(mut handles[slot_i].link_client, None) {
+                drop(take cli)
+            }
+            stream_service_reports(mut service)?
+            stream_reap_closed_slots(mut service)
+            for _ in 0 .. 4u64 {
+                std.clock.sleep_ns(c, 1000000)
+                stream_sync_links(mut service)
+            }
+            if option.is_none(service.slots[slot_i].place) {
+                models[slot_i].phase = MEmpty
+                models[slot_i].fenced_ack_count = 0
+                models[slot_i].removed_ack_count = 0
+                models[slot_i].has_pending_removed_ack = false
+                models[slot_i].removed_store = false
+                if option.is_none(service.slots[slot_i].unsent)
+                    && stream_link_detached(service.slots[slot_i].link) {
+                    assert(stream_slot_unused(service.slots[slot_i]))
+                    lifecycle_reopen_slot_lanes(mut service, slot_i, mut handles[slot_i])?
+                }
+            } else {
+                // Slot still has place: Some(Fenced) (e.g. pending removed ack): MUST NOT be unused.
+                assert(!stream_slot_unused(service.slots[slot_i]))
+            }
+        }
+
+        stream_sync_links(mut service)
+        lifecycle_model_check(service, models, stores, latched)
+    }
+
+    drop(take handles)
+    let StreamService(pool: take pool, ..) = take service
+    let _ = s3.finish_pool(take pool)
+    Ok(())
+}

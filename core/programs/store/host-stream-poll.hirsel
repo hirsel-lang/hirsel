@@ -140,27 +140,41 @@ fn stream_slot_report(
             if !stream_report_matches(s, slot, store, epoch) {
                 return Ok(true)
             }
-            if let Some(place) = s.slots[slot].place {
-                if place.fenced {
-                    return Ok(true)
-                }
+            let taken: Option[List[format.LaneToken]] = match s.slots[slot].place {
+                Some(mut place) => match place.phase {
+                    Serving(mut active) => {
+                        let matched = match active.settle {
+                            Some(current) => current.id == settle_id,
+                            None => false,
+                        }
+                        if matched {
+                            let ActiveSettle(
+                                tokens: take tokens,
+                                ..,
+                            ) = option.unwrap(replace(mut active.settle, None))
+                            Some(take tokens)
+                        } else {
+                            None
+                        }
+                    },
+                    Fenced => None,
+                },
+                None => None,
             }
-            let Some(active) = map.get(s.active_settles, slot) else {
+            let Some(take tokens) = take taken else {
                 return Ok(true)
             }
-            if active.id != settle_id || active.store != store || active.epoch != epoch {
-                return Ok(true)
-            }
-            let ActiveSettle(
-                tokens: take tokens,
-                ..,
-            ) = option.unwrap(map.remove(mut s.active_settles, slot))
-            stream_set_link_urgent(mut s, slot, false)
+            stream_sync_slot_link(mut s, slot, PollLink)
+            stream_clear_unsent_settle(mut s.slots[slot])
             if !was_applied {
                 return Ok(true)
             }
             if let Some(mut place) = s.slots[slot].place {
-                place.settled_from = order.max(place.settled_from, new_from_seq)
+                if let Serving(mut active) = place.phase {
+                    if let Admitted(mut admitted) = active.mode {
+                        admitted.settled_from = order.max(admitted.settled_from, new_from_seq)
+                    }
+                }
             }
             if !stream_is_latched(s.lane) {
                 match stream_reg_write(mut s.lane, mut s.client, unhold(take tokens), deadline) {
@@ -190,29 +204,31 @@ fn stream_slot_report(
             if !stream_report_matches(s, slot, store, old_epoch) {
                 return Ok(true)
             }
-            let settled_from = match s.slots[slot].place {
-                Some(current) => current.settled_from,
-                None => return Ok(true),
+            let serving = match s.slots[slot].place {
+                Some(SlotPlace(phase: Serving(_), ..)) => true,
+                _ => false,
             }
-            if let Some(mut place) = s.slots[slot].place {
-                place.fenced = true
+            if !serving {
+                return Ok(true)
             }
             stream_clear_place_tracking(mut s, store, old_epoch)
             let mut ok_through = 0u64
             let mut has_unsettled = false
             if let Some(mut place) = s.slots[slot].place {
-                for t in place.tickets {
-                    if t.batch_seq < settled_from {
-                        ok_through = order.max(ok_through, t.through)
-                    } else if let Some(k) = cutoff {
-                        if t.batch_seq <= k {
+                let previous = replace(mut place.phase, Fenced)
+                if let Serving(ActivePlace(mode: Admitted(admitted), ..)) = take previous {
+                    for t in admitted.tickets {
+                        if t.batch_seq < admitted.settled_from {
                             ok_through = order.max(ok_through, t.through)
+                        } else if let Some(k) = cutoff {
+                            if t.batch_seq <= k {
+                                ok_through = order.max(ok_through, t.through)
+                            }
+                        } else {
+                            has_unsettled = true
                         }
-                    } else {
-                        has_unsettled = true
                     }
                 }
-                list.clear(mut place.tickets)
             }
             let missing = match cutoff {
                 Some(_) => false,
@@ -260,12 +276,12 @@ fn stream_slot_report(
             if !stream_report_matches(s, slot, store, parked.claim.epoch) {
                 return Ok(true)
             }
-            let fenced = match s.slots[slot].place {
-                Some(place) => place.fenced,
-                None => true,
+            let serving = match s.slots[slot].place {
+                Some(SlotPlace(phase: Serving(_), ..)) => true,
+                _ => false,
             }
             stream_detach_place(mut s, slot, store, parked.claim.epoch)
-            if !fenced && !stream_is_latched(s.lane) {
+            if serving && !stream_is_latched(s.lane) {
                 if let Some(tag) = parked_head_etag(parked) {
                     stream_record_park(mut s, store, parked.claim, tag)
                 }
@@ -297,6 +313,7 @@ fn stream_detach_place(mut s: StreamService, slot: u64, store: store.StoreId, ep
     stream_retire_slot_settles(mut s, slot)
     s.slots[slot].place = None
     s.slots[slot].unsent = None
+    stream_sync_slot_link(mut s, slot, PollLink)
     stream_clear_place_tracking(mut s, store, epoch)
 }
 
@@ -318,15 +335,18 @@ fn stream_clear_place_tracking(mut s: StreamService, store: store.StoreId, epoch
         },
     )
     for slot in 0 .. list.len(s.slots) {
-        if let Some(mut place) = s.slots[slot].place {
-            if place.store != store || place.epoch != epoch {
-                continue
-            }
-            place.next_poll_ns = None
-        } else {
-            continue
+        let matched = match s.slots[slot].place {
+            Some(mut place) if place.store == store && place.epoch == epoch => {
+                if let Serving(mut active) = place.phase {
+                    active.next_poll_ns = None
+                }
+                true
+            },
+            _ => false,
         }
-        stream_retire_slot_settles(mut s, slot)
+        if matched {
+            stream_retire_slot_settles(mut s, slot)
+        }
     }
 }
 
@@ -360,9 +380,18 @@ fn stream_sync_observed(mut s: StreamService, now: u64) -> Result[(), store.Erro
 }
 
 fn stream_has_active_settle(s: StreamService, store: store.StoreId, epoch: u64) -> bool {
-    for (_, act) in s.active_settles {
-        if types.same(act.store.hi, act.store.lo, store.hi, store.lo) && act.epoch == epoch {
-            return true
+    for slot in s.slots {
+        if let Some(
+            SlotPlace(
+                store: slot_store,
+                epoch: slot_epoch,
+                phase: Serving(ActivePlace(settle: Some(_), ..)),
+                ..,
+            ),
+        ) = slot.place {
+            if types.same(slot_store.hi, slot_store.lo, store.hi, store.lo) && slot_epoch == epoch {
+                return true
+            }
         }
     }
     false
@@ -374,18 +403,28 @@ fn stream_request_settle(
     store: store.StoreId,
     epoch: u64,
     take tokens: List[format.LaneToken],
-) -> Result[(), store.Error] {
-    if map.contains(s.active_settles, slot) || stream_has_active_settle(s, store, epoch) {
-        return Ok(())
+) {
+    if stream_has_active_settle(s, store, epoch) {
+        return
     }
-    types.capacity(map.try_reserve(mut s.active_settles, 1))?
     let id = s.next_settle_id
+    let installed = match s.slots[slot].place {
+        Some(mut place) if place.store == store && place.epoch == epoch => match place.phase {
+            Serving(mut active) if option.is_none(active.settle) => {
+                active.settle = Some(ActiveSettle(id, tokens: take tokens))
+                true
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+    if !installed {
+        return
+    }
     s.next_settle_id += 1
-    map.insert(mut s.active_settles, slot, ActiveSettle(id, store, epoch, tokens: take tokens))
-    stream_set_link_urgent(mut s, slot, true)
+    stream_sync_slot_link(mut s, slot, PollLink)
     let next_seq = s.lane.seq
     stream_answer(mut s, slot, SlotSettle(id, int.saturating_sub(next_seq, 1), next_seq))
-    Ok(())
 }
 
 fn stream_mark_stalled(mut s: StreamService, store: store.StoreId, epoch: u64) {
@@ -537,8 +576,8 @@ fn stream_process_reg(mut s: StreamService, deadline: u64) -> Result[(), store.E
         if let Some(slot_i) = stream_serving_slot(s, store, epoch) {
             stream_mark_stalled(mut s, store, epoch)
             let initial = match s.slots[slot_i].place {
-                Some(mut place) if place.next_poll_ns == None => {
-                    place.next_poll_ns = Some(int.saturating_add(now, stall_poll_ns))
+                Some(SlotPlace(phase: Serving(mut active), ..)) if active.next_poll_ns == None => {
+                    active.next_poll_ns = Some(int.saturating_add(now, stall_poll_ns))
                     true
                 },
                 _ => false,
@@ -547,7 +586,7 @@ fn stream_process_reg(mut s: StreamService, deadline: u64) -> Result[(), store.E
                 stream_answer(mut s, slot_i, SlotPollHead)
             }
             if now >= int.saturating_add(oldest_ns, hold_ns) {
-                stream_request_settle(mut s, slot_i, store, epoch, take tokens)?
+                stream_request_settle(mut s, slot_i, store, epoch, take tokens)
             }
         } else {
             // Orphan-row head poll (§12.11.6 A2, A4): apply rule (c) or (f),
@@ -679,10 +718,10 @@ fn stream_service_arm_next(mut s: StreamService) waits {
         let hold_ns = int.saturating_mul(s.plan.limits.hold_ms, 1000000)
         target = order.min(target, int.saturating_add(s.last_reg_ns, idle_ns))
         for slot in s.slots {
-            if let Some(place) = slot.place {
-                if let Some(due) = place.next_poll_ns {
-                    target = order.min(target, due)
-                }
+            if let Some(
+                SlotPlace(phase: Serving(ActivePlace(next_poll_ns: Some(due), ..)), ..),
+            ) = slot.place {
+                target = order.min(target, due)
             }
         }
         let now = host.mono_ns(s.clock)
@@ -774,18 +813,19 @@ fn stream_service_poll(mut s: StreamService) -> Result[(), store.Error] waits {
         }
     }
     for i in 0 .. list.len(s.slots) {
-        if let Some(mut place) = s.slots[i].place {
-            let Some(due) = place.next_poll_ns else {
-                continue
-            }
-            if now < due {
-                continue
-            }
-            place.next_poll_ns = Some(int.saturating_add(now, stall_poll_ns))
-        } else {
-            continue
+        let due_now = match s.slots[i].place {
+            Some(SlotPlace(phase: Serving(mut active), ..)) => match active.next_poll_ns {
+                Some(due) if now >= due => {
+                    active.next_poll_ns = Some(int.saturating_add(now, stall_poll_ns))
+                    true
+                },
+                _ => false,
+            },
+            _ => false,
         }
-        stream_answer(mut s, i, SlotPollHead)
+        if due_now {
+            stream_answer(mut s, i, SlotPollHead)
+        }
     }
     Ok(())
 }
@@ -796,22 +836,33 @@ fn stream_service_unstall(mut s: StreamService, store: store.StoreId, epoch: u64
     for i in 0 .. list.len(s.slots) {
         let mut through = 0u64
         let mut seq = 0u64
-        if let Some(mut place) = s.slots[i].place {
-            if place.store != store || place.epoch != epoch || place.fenced {
-                continue
-            }
-            for ticket in place.tickets {
-                through = order.max(through, ticket.through)
-                seq = order.max(seq, ticket.batch_seq)
-            }
-            if list.len(place.tickets) == 0 {
-                seq = int.saturating_sub(s.lane.seq, 1)
-            }
-            list.clear(mut place.tickets)
-        } else {
-            continue
+        let send = match s.slots[i].place {
+            Some(mut place) if place.store == store && place.epoch == epoch => match place.phase {
+                Serving(mut active) => {
+                    let empty = match active.mode {
+                        Admitted(mut admitted) => {
+                            for ticket in admitted.tickets {
+                                through = order.max(through, ticket.through)
+                                seq = order.max(seq, ticket.batch_seq)
+                            }
+                            let was_empty = list.len(admitted.tickets) == 0
+                            list.clear(mut admitted.tickets)
+                            was_empty
+                        },
+                        Leased => true,
+                    }
+                    if empty {
+                        seq = int.saturating_sub(s.lane.seq, 1)
+                    }
+                    true
+                },
+                Fenced => false,
+            },
+            _ => false,
         }
-        stream_answer(mut s, i, SlotAcked(through, seq))
+        if send {
+            stream_answer(mut s, i, SlotAcked(through, seq))
+        }
     }
 }
 
@@ -821,16 +872,27 @@ fn stream_service_latched(mut s: StreamService, cause: store.StreamLatch) waits 
     if let Some(take running) = replace(mut s.timer, None) {
         let _ = std.task.cancel_join(take running)
     }
-    map.clear(mut s.active_settles)
     // §12.11.16 "Entry": a latched incarnation serves no wake.
     list.clear(mut s.parked)
     for i in 0 .. list.len(s.slots) {
-        if let Some(mut place) = s.slots[i].place {
-            list.clear(mut place.tickets)
-            place.next_poll_ns = None
+        let notify = match s.slots[i].place {
+            Some(mut place) => match place.phase {
+                Serving(mut active) => {
+                    if let Admitted(mut admitted) = active.mode {
+                        list.clear(mut admitted.tickets)
+                    }
+                    active.next_poll_ns = None
+                    active.settle = None
+                    !map.contains(s.removed, place.store)
+                },
+                Fenced => false,
+            },
+            None => false,
         }
-        stream_set_link_urgent(mut s, i, false)
-        stream_answer(mut s, i, SlotLatched(cause))
+        stream_sync_slot_link(mut s, i, PollLink)
+        if notify {
+            stream_answer(mut s, i, SlotLatched(cause))
+        }
     }
 }
 
