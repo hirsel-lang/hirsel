@@ -1,4 +1,4 @@
-type FrontAwait = AwaitSlots | AwaitView(FrontView) | AwaitLocal(runner.Frame, u64, Bytes)
+type FrontAwait = AwaitSlots | AwaitView(FrontView) | AwaitLocal(List[runner.CallStart], u64, Bytes)
 
 fn front_holder(open: FrontOpen) -> launcher.Child {
     child_of(open.scope.birth, open.scope.incarnation, open.owner.generation)
@@ -41,6 +41,7 @@ fn deliver_front(
         ),
     )
     flight.stage = WaitingFront(ticket, take held)
+    map.insert(mut h.front_relay_tickets, ticket, ask.peer.connection)
     Ok(())
 }
 
@@ -55,13 +56,10 @@ fn front_binary(mut output: Bytes, frame: Bytes) -> Result[(), Refused] {
 }
 
 fn relay_output(
-    h: Host,
     mut flight: FrontRelay,
     take data: Bytes,
-    now: Now,
     mut out: List[launcher.Request],
-) -> Result[(), Refused] waits {
-    front_dispatch(h, flight.open, None, now.wall_ms)?
+) -> Result[(), Refused] {
     let Some(proof) = view flight.open.proof else {
         return Error(Unknown)
     }
@@ -71,15 +69,13 @@ fn relay_output(
 }
 
 fn relay_frame(
-    h: Host,
     mut flight: FrontRelay,
     take frame: runner.Frame,
-    now: Now,
     mut out: List[launcher.Request],
-) -> Result[(), Refused] waits {
+) -> Result[(), Refused] {
     let mut output: Bytes = list.new()
     front_binary(mut output, plan_bytes(frame))?
-    relay_output(h, mut flight, take output, now, mut out)
+    relay_output(mut flight, take output, mut out)
 }
 
 fn front_credit(calls: u64, amount: u64) -> runner.CallCredit {
@@ -130,19 +126,32 @@ fn relay_input(
     now: Now,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
-    front_dispatch(h, flight.open, None, now.wall_ms)?
+    front_dispatch_cached(mut h, flight.open, None, now.wall_ms)?
+    let Some(proof) = view flight.open.proof else {
+        return Error(Unknown)
+    }
     if let Window(1u64, want, calls, amount, _) = view frame {
-        front_dispatch(h, flight.open, Some(clone(frame)), now.wall_ms)?
+        if !runner.wire_input_allowed(proof.rights, frame)
+            || !front_selected_input(flight.open, proof, frame) {
+            return Error(Denied("operation outside Wire permission"))
+        }
         front_window(mut flight, want, calls, amount)?
         let grant = flight.credit
-        return relay_frame(h, mut flight, Credit(1u64, grant), now, mut out)
+        return relay_frame(mut flight, Credit(1u64, grant), mut out)
     }
     if let Call(..) = view frame {
-        return relay_batch(mut h, mut flight, take frame, 0u64, list.new(), now, mut out)
+        let amount = list.len(plan_bytes(frame)) - runner.CALL_FRAME_HEADER_BYTES
+        let Call(take items, settled) = take frame else {
+            return Error(Unknown)
+        }
+        if list.len(settled) != 0u64 {
+            return Error(Unknown)
+        }
+        return relay_batch(mut h, mut flight, take items, 0u64, amount, list.new(), now, mut out)
     }
     if let Subscribe(sub, slot, arg, None, None, _) = view frame {
-        let Ok(viewer) = front_view(h, flight.open, frame, now.wall_ms) else {
-            return relay_frame(h, mut flight, Ended(sub, Refused(NotAllowed)), now, mut out)
+        let Ok(viewer) = front_view_checked(flight.open, frame) else {
+            return relay_frame(mut flight, Ended(sub, Refused(NotAllowed)), mut out)
         }
         let index: u64 = int.widen(slot)
         let at = flight.open.slots[index] ?=> |_| Unknown
@@ -150,50 +159,53 @@ fn relay_input(
         return deliver_front(mut h, mut flight, take request, AwaitView(take viewer), now, mut out)
     }
     if let Ping(nonce) = view frame {
-        front_dispatch(h, flight.open, Some(clone(frame)), now.wall_ms)?
-        return relay_frame(h, mut flight, Pong(nonce), now, mut out)
+        if !runner.wire_input_allowed(proof.rights, frame)
+            || !front_selected_input(flight.open, proof, frame) {
+            return Error(Denied("operation outside Wire permission"))
+        }
+        return relay_frame(mut flight, Pong(nonce), mut out)
     }
     Error(Unknown)
 }
 
-// A holder response is a wait boundary. Retain the original batch and
-// ordinal and check the next member against current authority on resume.
+// A holder response is a wait boundary. Retain the original batch items and
+// cursor without cloning the batch; caller already validated front_dispatch_cached
+// for this synchronous turn.
 fn relay_batch(
     mut h: Host,
     mut flight: FrontRelay,
-    take batch: runner.Frame,
+    take items: List[runner.CallStart],
     start: u64,
+    first_amount: u64,
     take prior: Bytes,
     now: Now,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
     let mut output = take prior
-    let Call(items, settled) = view batch else {
-        return Error(Unknown)
-    }
-    if list.len(items) == 0u64 || list.len(items) > 32u64 || list.len(settled) != 0u64 {
+    if list.len(items) == 0u64 || list.len(items) > 32u64 {
         return Error(Unknown)
     }
     if start == 0u64 {
-        let amount = list.len(plan_bytes(batch)) - runner.CALL_FRAME_HEADER_BYTES
         let count = list.len(items)
         let grant = flight.credit
         let Some(proof) = view flight.open.proof else {
             return Error(Unknown)
         }
         if proof.rights != Subscribe {
-            if count > int.widen(grant.share_calls) || amount > grant.share_bytes {
+            if count > int.widen(grant.share_calls) || first_amount > grant.share_bytes {
                 return Error(Unknown)
             }
             flight.credit.calls = int.checked_add(grant.calls, count) ?=> |_| Unknown
-            flight.credit.byte_count = int.checked_add(grant.byte_count, amount) ?=> |_| Unknown
+            flight
+                .credit
+                .byte_count = int.checked_add(grant.byte_count, first_amount) ?=> |_| Unknown
         }
     }
     for i in start .. list.len(items) {
         let LocalStart(_, item) = view items[i] else {
             return Error(Unknown)
         }
-        if let Ok(_) = front_batch_item(h, flight.open, batch, i, now.wall_ms) {
+        if front_call_item_allowed(flight.open, items[i]) {
             let index: u64 = int.widen(item.slot)
             let at = flight.open.slots[index] ?=> |_| Unknown
             let request: runner.FrontRequest = InvokeSlot(
@@ -204,7 +216,7 @@ fn relay_batch(
                 mut h,
                 mut flight,
                 take request,
-                AwaitLocal(clone(batch), i, take output),
+                AwaitLocal(take items, i, take output),
                 now,
                 mut out,
             )
@@ -229,7 +241,7 @@ fn relay_batch(
         let credit: runner.Frame = Credit(1u64, flight.credit)
         front_binary(mut output, plan_bytes(credit))?
     }
-    relay_output(h, mut flight, take output, now, mut out)
+    relay_output(mut flight, take output, mut out)
 }
 
 fn relay_answer(
@@ -240,7 +252,7 @@ fn relay_answer(
     now: Now,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
-    front_dispatch(h, flight.open, None, now.wall_ms)?
+    front_dispatch_cached(mut h, flight.open, None, now.wall_ms)?
     match (take held, take answer) {
         (AwaitSlots, Slots(take welcome, take placed)) => {
             if list.len(placed) != list.len(flight.open.slots) {
@@ -268,11 +280,11 @@ fn relay_answer(
             let mut output: Bytes = list.new()
             front_binary(mut output, encoded)?
             for take entry in take placed {
-                front_placed(h, mut flight.open, entry, now.wall_ms)?
+                front_placed_checked(mut flight.open, entry)?
                 let frame: runner.Frame = Placed(take entry)
                 front_binary(mut output, plan_bytes(frame))?
             }
-            relay_output(h, mut flight, take output, now, mut out)
+            relay_output(mut flight, take output, mut out)
         },
         (AwaitView(viewer), Answer(take frame)) => {
             {
@@ -283,15 +295,15 @@ fn relay_answer(
                     || list.len(done) + list.len(local) + list.len(queues) != 0u64 {
                     return Error(Unknown)
                 }
-                front_view_output(h, flight.open, viewer, groups[0u64], now.wall_ms)?
+                front_view_output_checked(flight.open, viewer, groups[0u64])?
             }
-            relay_frame(h, mut flight, take frame, now, mut out)
+            relay_frame(mut flight, take frame, mut out)
         },
-        (AwaitLocal(take batch, i, take prior), Answer(frame)) => {
-            let LocalStart(
-                _,
-                original,
-            ) = front_batch_item(h, flight.open, batch, i, now.wall_ms)? else {
+        (AwaitLocal(take items, i, take prior), Answer(frame)) => {
+            if i >= list.len(items) || !front_call_item_allowed(flight.open, items[i]) {
+                return Error(Denied("operation outside Wire permission"))
+            }
+            let LocalStart(_, original) = view items[i] else {
                 return Error(Unknown)
             }
             let Batch(_, Holder, _, groups, done, local, queues, None, None) = view frame else {
@@ -304,7 +316,7 @@ fn relay_answer(
             }
             let mut output = take prior
             front_binary(mut output, plan_bytes(frame))?
-            relay_batch(mut h, mut flight, take batch, i + 1u64, take output, now, mut out)
+            relay_batch(mut h, mut flight, take items, i + 1u64, 0u64, take output, now, mut out)
         },
         _ => Error(Unknown),
     }

@@ -285,39 +285,210 @@ fn fleet_signed(h: Host, message: Bytes, sig: Bytes) -> bool {
     }
 }
 
-fn node_view(h: Host) -> Result[operator.Answer, Refused] waits {
+const MAX_VERIFIED_STREAM_GRANTS: u64 = 4096u64
+
+fn cache_verified_stream_grant(
+    mut h: Host,
+    fleet_key: Bytes,
+    entry: operator.StreamEntry,
+    generation: u64,
+    pool: Bytes,
+    signature: Bytes,
+) {
+    if map.len(h.verified_stream_grants) >= MAX_VERIFIED_STREAM_GRANTS
+        && !map.contains(h.verified_stream_grants, entry) {
+        h.verified_stream_grants = map.new()
+    }
+    map.insert(
+        mut h.verified_stream_grants,
+        clone(entry),
+        (generation, clone(pool), clone(signature), clone(fleet_key)),
+    )
+}
+
+fn root_authorized_stream_cached(
+    mut h: Host,
+    key: Bytes,
+    row: StreamGrantRow,
+    entry: operator.StreamEntry,
+    generation: u64,
+) -> bool {
+    if row.generation != generation {
+        return false
+    }
+    if let Some(
+        (cached_gen, cached_pool, cached_sig, cached_key),
+    ) = map.get(h.verified_stream_grants, entry) {
+        if cached_gen == generation
+            && cached_pool == row.pool
+            && cached_sig == row.signature
+            && cached_key == key {
+            return true
+        }
+    }
+    if ed25519.verify(
+        key,
+        operator.stream_grant_message(entry, generation, row.pool),
+        row.signature,
+    ) {
+        cache_verified_stream_grant(mut h, key, entry, generation, row.pool, row.signature)
+        true
+    } else {
+        false
+    }
+}
+
+fn node_inventory_apply_assignment(
+    mut h: Host,
+    group: String,
+    place: u64,
+    incarnation: u64,
+    generation: u64,
+) {
+    let Some(take mut cache) = replace(mut h.node_inventory, None) else {
+        return
+    }
+    if cache.version != store.version(store.snapshot(h.db)) {
+        return
+    }
+    let next = operator.NodeAssignment(group: string.from(group), place, incarnation, generation)
+    let mut lo = 0u64
+    let mut hi = list.len(cache.assignments)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match order.compare(cache.assignments[mid].group, group) {
+            Less => {
+                lo = mid + 1u64
+            },
+            _ => {
+                hi = mid
+            },
+        }
+    }
+    if lo < list.len(cache.assignments) && cache.assignments[lo].group == group {
+        cache.assignments[lo] = take next
+    } else {
+        list.insert(mut cache.assignments, lo, take next)
+    }
+    let mut rlo = 0u64
+    let mut rhi = list.len(cache.reservations)
+    while rlo < rhi {
+        let mid = rlo + (rhi - rlo) / 2u64
+        match order.compare(cache.reservations[mid].group, group) {
+            Less => {
+                rlo = mid + 1u64
+            },
+            _ => {
+                rhi = mid
+            },
+        }
+    }
+    if rlo < list.len(cache.reservations) && cache.reservations[rlo].group == group {
+        if cache.reservations[rlo].generation <= generation {
+            let _ = list.remove(mut cache.reservations, rlo)
+            let mut slots = 0u64
+            for res in cache.reservations {
+                slots = int.saturating_add(slots, res.capacity)
+            }
+            cache.slots = slots
+        }
+    }
+    h.node_inventory = Some(take cache)
+}
+
+fn node_inventory_apply_reservation(mut h: Host, group: String, generation: u64, capacity: u64) {
+    let Some(take mut cache) = replace(mut h.node_inventory, None) else {
+        return
+    }
+    if cache.version != store.version(store.snapshot(h.db)) {
+        return
+    }
+    let next = operator.NodeReservation(group: string.from(group), generation, capacity)
+    let mut lo = 0u64
+    let mut hi = list.len(cache.reservations)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match order.compare(cache.reservations[mid].group, group) {
+            Less => {
+                lo = mid + 1u64
+            },
+            _ => {
+                hi = mid
+            },
+        }
+    }
+    if lo < list.len(cache.reservations) && cache.reservations[lo].group == group {
+        cache.reservations[lo] = take next
+    } else {
+        list.insert(mut cache.reservations, lo, take next)
+    }
+    let mut slots = 0u64
+    for res in cache.reservations {
+        slots = int.saturating_add(slots, res.capacity)
+    }
+    cache.slots = slots
+    h.node_inventory = Some(take cache)
+}
+
+fn node_view(mut h: Host) -> Result[operator.Answer, Refused] waits {
     let snap = store.snapshot(h.db)
+    let ver = store.version(snap)
     let reader = result.unwrap(store.reader(h.db))
     let c = st(store.get(reader, snap, h.t.config, 0u64))? ?=> |_| Missing("config")
     let meta = st(store.get(reader, snap, h.t.meta, 0u64))? ?=> |_| Missing("meta")
-    let mut slots = 0u64
-    let mut reservations: List[operator.NodeReservation] = list.new()
-    let from: store.Bound[String] = Unbounded
-    let mut held = st(store.scan(reader, snap, h.t.reservations, from, Unbounded))?
-    while let Some((name, r)) = st(store.next(reader, mut held))? {
-        slots = int.saturating_add(slots, r.capacity)
-        list.push(
-            mut reservations,
-            operator.NodeReservation(
-                group: string.from(name),
-                generation: r.generation,
-                capacity: r.capacity,
-            ),
-        )
-    }
-    let mut assignments: List[operator.NodeAssignment] = list.new()
-    let first: store.Bound[String] = Unbounded
-    let mut made = st(store.scan(reader, snap, h.t.assignments, first, Unbounded))?
-    while let Some((name, a)) = st(store.next(reader, mut made))? {
-        list.push(
-            mut assignments,
-            operator.NodeAssignment(
-                group: string.from(name),
-                place: a.place,
-                incarnation: a.incarnation,
-                generation: a.generation,
-            ),
-        )
+    let (
+        slots,
+        take reservations,
+        take assignments,
+    ): (
+        u64,
+        List[operator.NodeReservation],
+        List[operator.NodeAssignment],
+    ) = match view h.node_inventory {
+        Some(
+            cache,
+        ) if cache.version
+            == ver => (cache.slots, clone(cache.reservations), clone(cache.assignments)),
+        _ => {
+            let mut sum = 0u64
+            let mut res_list: List[operator.NodeReservation] = list.new()
+            let from: store.Bound[String] = Unbounded
+            let mut held = st(store.scan(reader, snap, h.t.reservations, from, Unbounded))?
+            while let Some((name, r)) = st(store.next(reader, mut held))? {
+                sum = int.saturating_add(sum, r.capacity)
+                list.push(
+                    mut res_list,
+                    operator.NodeReservation(
+                        group: string.from(name),
+                        generation: r.generation,
+                        capacity: r.capacity,
+                    ),
+                )
+            }
+            let mut asg_list: List[operator.NodeAssignment] = list.new()
+            let first: store.Bound[String] = Unbounded
+            let mut made = st(store.scan(reader, snap, h.t.assignments, first, Unbounded))?
+            while let Some((name, a)) = st(store.next(reader, mut made))? {
+                list.push(
+                    mut asg_list,
+                    operator.NodeAssignment(
+                        group: string.from(name),
+                        place: a.place,
+                        incarnation: a.incarnation,
+                        generation: a.generation,
+                    ),
+                )
+            }
+            h
+                .node_inventory = Some(NodeInventoryCache(
+                version: ver,
+                slots: sum,
+                reservations: clone(res_list),
+                assignments: clone(asg_list),
+            ))
+            h.last_committed_version = ver
+            (sum, take res_list, take asg_list)
+        },
     }
     let (resident_bytes, wanted_bytes) = node_planned_bytes(h)
     Ok(NodeAnswer(operator.Node(
@@ -751,9 +922,9 @@ fn fence_genesis(
             st(store.put(mut tx, env.0, env.1, env.2))
         },
     )
-    decided(mut h, take written)?
+    decided_route_neutral(mut h, take written)?
     synced(mut h)?
-    node_view(h)
+    node_view(mut h)
 }
 
 const STREAM_NEED_SCAN: u64 = 256u64
@@ -824,14 +995,14 @@ fn want_stream_place(mut h: Host, place: u64) waits {
             },
         )
     }
-    if let Ok(seq) = decided(mut h, take made) {
+    if let Ok(seq) = decided_route_neutral(mut h, take made) {
         due_stream_recorded(mut h, place, seq)
         let _ = synced(mut h)
     }
 }
 
 fn note_journal_stream_need(mut h: Host, name: String) waits {
-    let Ok(false) = journal_offer_ready(h, name) else {
+    let Ok(false) = journal_offer_ready(mut h, name) else {
         return
     }
     let Ok(Some((entry, generation))) = journal_stream(h, name) else {
@@ -851,7 +1022,7 @@ fn note_journal_stream_need(mut h: Host, name: String) waits {
 }
 
 fn group_stream_need(
-    h: Host,
+    mut h: Host,
     reader: store.Reader,
     snap: store.Snapshot,
     node: u64,
@@ -873,18 +1044,26 @@ fn group_stream_need(
             return Ok(None)
         }
     }
-    if let Some((prior, amount)) = map.get(h.journal.predecessor_needs, a.place) {
-        if amount == a.generation
+    let prior_need: Option[
+        (operator.StreamEntry, u64),
+    ] = match map.get(h.journal.predecessor_needs, a.place) {
+        Some(
+            (prior, amount),
+        ) if amount == a.generation
             && prior.node == node
             && prior.incarnation == a.incarnation
-            && prior.root == root {
-            let covered = match st(store.get(reader, snap, h.t.stream_grants, clone(prior)))? {
-                Some(grant) => root_authorized_stream(root_key, grant, prior, a.generation),
-                None => false,
-            }
-            if !covered {
-                return Ok(Some((clone(prior), amount)))
-            }
+            && prior.root == root => Some((clone(prior), amount)),
+        _ => None,
+    }
+    if let Some((prior, amount)) = take prior_need {
+        let covered = match st(store.get(reader, snap, h.t.stream_grants, clone(prior)))? {
+            Some(
+                grant,
+            ) => root_authorized_stream_cached(mut h, root_key, grant, prior, a.generation),
+            None => false,
+        }
+        if !covered {
+            return Ok(Some((take prior, amount)))
         }
     }
     let entry = operator.StreamEntry(
@@ -896,7 +1075,7 @@ fn group_stream_need(
         stream_lo: lo,
     )
     if let Some(row) = st(store.get(reader, snap, h.t.stream_grants, clone(entry)))? {
-        if root_authorized_stream(root_key, row, entry, a.generation) {
+        if root_authorized_stream_cached(mut h, root_key, row, entry, a.generation) {
             return Ok(None)
         }
     }
@@ -904,7 +1083,7 @@ fn group_stream_need(
 }
 
 fn place_stream_need(
-    h: Host,
+    mut h: Host,
     reader: store.Reader,
     snap: store.Snapshot,
     node: u64,
@@ -917,7 +1096,7 @@ fn place_stream_need(
     let Some(name) = st(store.get(reader, snap, h.t.assignment_places, place))? else {
         return Ok(None)
     }
-    group_stream_need(h, reader, snap, node, root_key, root, hi, lo, place, name)
+    group_stream_need(mut h, reader, snap, node, root_key, root, hi, lo, place, name)
 }
 
 fn drop_stale_due_streams(mut h: Host, take stale: List[(u64, u64)]) waits {
@@ -939,7 +1118,7 @@ fn drop_stale_due_streams(mut h: Host, take stale: List[(u64, u64)]) waits {
             },
         )
     }
-    let _ = decided(mut h, take made)
+    let _ = decided_route_neutral(mut h, take made)
 }
 
 fn stream_pool_offer(
@@ -999,20 +1178,88 @@ fn stream_need(mut h: Host, after: u64) -> Result[operator.Answer, Refused] wait
     let reader = st(store.reader(h.db))?
     let mut stale: List[(u64, u64)] = list.new()
     let mut due_found: Option[(operator.StreamEntry, u64)] = None
-    while map.len(h.due_streams) != 0u64 {
-        let Some((seq, place)) = next_due_stream(h) else {
-            break
-        }
-        match place_stream_need(h, reader, snap, node, seed.fleet_key, root, hi, lo, place)? {
+    if let Some((seq, place)) = next_due_stream(h) {
+        match place_stream_need(mut h, reader, snap, node, seed.fleet_key, root, hi, lo, place)? {
             Some((take entry, generation)) => {
                 h.scheduler.stream_due_after = seq
                 due_found = Some((take entry, generation))
-                break
             },
             None => {
                 due_stream_cleared(mut h, place)
                 list.push(mut stale, (seq, place))
             },
+        }
+    }
+    if option.is_none(due_found) && map.len(h.due_streams) != 0u64 {
+        let after_seq = h.scheduler.stream_due_after
+        let mut above: List[(u64, u64)] = list.new()
+        let mut below: List[(u64, u64)] = list.new()
+        for (place, seq) in h.due_streams {
+            if seq > after_seq {
+                list.push(mut above, (seq, place))
+            } else {
+                list.push(mut below, (seq, place))
+            }
+        }
+        list.sort(
+            mut above,
+            fn(a: (u64, u64), b: (u64, u64)) -> Order {
+                order.compare(a.0, b.0)
+            },
+        )
+        list.sort(
+            mut below,
+            fn(a: (u64, u64), b: (u64, u64)) -> Order {
+                order.compare(a.0, b.0)
+            },
+        )
+        for (seq, place) in above {
+            match place_stream_need(
+                mut h,
+                reader,
+                snap,
+                node,
+                seed.fleet_key,
+                root,
+                hi,
+                lo,
+                place,
+            )? {
+                Some((take entry, generation)) => {
+                    h.scheduler.stream_due_after = seq
+                    due_found = Some((take entry, generation))
+                    break
+                },
+                None => {
+                    due_stream_cleared(mut h, place)
+                    list.push(mut stale, (seq, place))
+                },
+            }
+        }
+        if option.is_none(due_found) {
+            for (seq, place) in below {
+                match place_stream_need(
+                    mut h,
+                    reader,
+                    snap,
+                    node,
+                    seed.fleet_key,
+                    root,
+                    hi,
+                    lo,
+                    place,
+                )? {
+                    Some((take entry, generation)) => {
+                        h.scheduler.stream_due_after = seq
+                        due_found = Some((take entry, generation))
+                        break
+                    },
+                    None => {
+                        due_stream_cleared(mut h, place)
+                        list.push(mut stale, (seq, place))
+                    },
+                }
+            }
         }
     }
     if list.len(stale) != 0u64 {
@@ -1035,7 +1282,18 @@ fn stream_need(mut h: Host, after: u64) -> Result[operator.Answer, Refused] wait
         cursor = place
         if let Some(
             take need,
-        ) = group_stream_need(h, reader, snap, node, seed.fleet_key, root, hi, lo, place, name)? {
+        ) = group_stream_need(
+            mut h,
+            reader,
+            snap,
+            node,
+            seed.fleet_key,
+            root,
+            hi,
+            lo,
+            place,
+            name,
+        )? {
             next = Some(take need)
             break
         }
@@ -1135,8 +1393,18 @@ fn stream_granted(
             Ok(cleared)
         },
     )
-    if decided(mut h, take written)? {
+    if decided_route_neutral(mut h, take written)? {
         due_stream_cleared(mut h, grant.entry.place)
+    }
+    if let Some(seed) = pinned_seed(h) {
+        cache_verified_stream_grant(
+            mut h,
+            seed.fleet_key,
+            grant.entry,
+            grant.generation,
+            grant.pool,
+            grant.signature,
+        )
     }
     synced(mut h)?
     Ok(StreamNeedAnswer(None, 0u64))
@@ -1557,6 +1825,7 @@ fn accept(
         )
     }
     let accepted = decided(mut h, take made)?
+    node_inventory_apply_assignment(mut h, a.group, a.place, a.incarnation, a.generation)
     scheduler_drops(mut h, mut out)
     let (g, gen) = match accepted {
         AcceptedStart(g, gen, queued_stream) => {
@@ -1716,7 +1985,9 @@ fn reserve_turn(mut h: Host, r: Reservation, sig: Bytes) -> Result[(), Refused] 
             },
         )
     }
-    decided(mut h, take made)
+    decided_route_neutral(mut h, take made)?
+    node_inventory_apply_reservation(mut h, r.group, r.generation, r.capacity)
+    Ok(())
 }
 
 fn seat_preview(h: Host, name: String, grants: launcher.Grants) -> launcher.Grants waits {

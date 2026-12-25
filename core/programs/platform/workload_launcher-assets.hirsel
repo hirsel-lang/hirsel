@@ -35,6 +35,22 @@ type AssetOrder: send =
     | SortRoots(List[Bytes], Sender[Result[List[Bytes], String]])
     | SweepFiles(List[Bytes], Sender[Result[u64, String]])
 
+type AssetReadOrder: send = ReadFront(u64, Bytes, String, String) | InvalidateAssets
+
+type AssetReadCache {
+    manifests: Map[Inline[u8, 32], Manifest],
+    files: Map[(Inline[u8, 32], String), Bytes],
+    file_bytes: u64,
+}
+
+const ASSET_MANIFEST_CACHE_MAX: u64 = 64
+
+const ASSET_FILE_CACHE_BYTES: u64 = 4194304
+
+const BUILD_SYNC_BATCH: u64 = 32
+
+const VERIFIED_BLOB_CACHE_BYTES: u64 = 4194304
+
 const ASSET_BYTES: u64 = 536870912
 
 const ASSET_FILES: u64 = 65536
@@ -144,8 +160,26 @@ fn whole(root: Dir, digest: Inline[u8, 32], mut buffer: Bytes) -> bool waits {
     let Some(m) = read_manifest(root, digest) else {
         return false
     }
+    let gen_dir = generation_path(digest)
+    let sealed = match host.stat(root, "\(gen_dir)/.sealed") {
+        Ok(Stat(kind: File, ..)) => true,
+        _ => false,
+    }
+    if sealed {
+        for f in m.files {
+            let path = "\(gen_dir)/tree/\(f.path)"
+            let ok = match host.stat(root, path) {
+                Ok(Stat(kind: File, size, ..)) => size == f.len,
+                _ => false,
+            }
+            if !ok {
+                return false
+            }
+        }
+        return true
+    }
     for f in m.files {
-        let path = "\(generation_path(digest))/tree/\(f.path)"
+        let path = "\(gen_dir)/tree/\(f.path)"
         let mut nothing: Option[HostFile] = None
         if !result.unwrap_or(copy_checked(root, path, f, mut nothing, mut buffer), false) {
             return false
@@ -183,6 +217,16 @@ fn part_name(a: launcher.Attempt, index: u64) -> String {
     "blobs/.part-\(a.hi)-\(a.lo)-\(index)"
 }
 
+fn flush_synced_files(mut pending: List[(HostFile, String)]) -> Result[(), String] waits {
+    let batch = replace(mut pending, list.new())
+    for take (take f, take what) in take batch {
+        let mut out = take f
+        host.sync(mut out) ?=> |e| disk_error(what, e)
+        host.close(take out) ?=> |e| disk_error(what, e)
+    }
+    Ok(())
+}
+
 fn build_tree(
     root: Dir,
     stage: String,
@@ -195,29 +239,63 @@ fn build_tree(
     for dir in dirs {
         host.mkdir(root, "\(stage)/\(dir)") ?=> |e| disk_error("create `\(dir)`", e)
     }
+    let mut verified: Map[Bytes, Bytes] = map.new()
+    let mut verified_bytes = 0u64
+    let mut pending_sync: List[(HostFile, String)] = list.new()
     for f in m.files {
         let what = "store asset `\(f.path)`"
         let mut out = host.open(root, "\(stage)/tree/\(f.path)", CreateNew)
             ?=> |e| disk_error(what, e)
         if f.len != 0 {
-            let blob = "blobs/\(f.digest:x)"
-            let mut target = Some(take out)
-            let intact = copy_checked(root, blob, f, mut target, mut buffer)
-                ?=> |e| disk_error(what, e)
-            if !intact {
-                let _ = host.remove(root, blob)
-                return Error("the cached copy of `\(f.path)` was damaged and has been removed")
+            if let Some(cached) = map.get(verified, f.digest) {
+                host.write(mut out, cached) ?=> |e| disk_error(what, e.error)
+            } else if f.len <= COPY_BYTES {
+                let blob = "blobs/\(f.digest:x)"
+                let mut content: Bytes = list.new()
+                let intact = match std.file.read_bounded(root, mut content, blob, f.len + 1u64) {
+                    Ok(
+                        (),
+                    ) => list.len(content) == f.len && same_digest(sha256.hash(content), f.digest),
+                    Error(TooLarge(_)) => false,
+                    Error(ReadError(Io(e))) => return Error(disk_error(what, e)),
+                    Error(ReadError(NotUtf8)) => false,
+                }
+                if !intact {
+                    let _ = host.remove(root, blob)
+                    return Error("the cached copy of `\(f.path)` was damaged and has been removed")
+                }
+                host.write(mut out, content) ?=> |e| disk_error(what, e.error)
+                if verified_bytes + f.len <= VERIFIED_BLOB_CACHE_BYTES {
+                    verified_bytes += f.len
+                    map.insert(mut verified, clone(f.digest), take content)
+                }
+            } else {
+                let blob = "blobs/\(f.digest:x)"
+                let mut target = Some(take out)
+                let intact = copy_checked(root, blob, f, mut target, mut buffer)
+                    ?=> |e| disk_error(what, e)
+                if !intact {
+                    let _ = host.remove(root, blob)
+                    return Error("the cached copy of `\(f.path)` was damaged and has been removed")
+                }
+                out = option.unwrap(take target)
             }
-            out = option.unwrap(take target)
         }
-        host.sync(mut out) ?=> |e| disk_error(what, e)
-        host.close(take out) ?=> |e| disk_error(what, e)
+        list.push(mut pending_sync, (take out, take what))
+        if list.len(pending_sync) >= BUILD_SYNC_BATCH {
+            flush_synced_files(mut pending_sync)?
+        }
     }
+    flush_synced_files(mut pending_sync)?
     let mut out = host.open(root, "\(stage)/manifest", CreateNew)
         ?=> |e| disk_error("write an asset manifest", e)
     host.write(mut out, raw) ?=> |e| disk_error("write an asset manifest", e.error)
     host.sync(mut out) ?=> |e| disk_error("write an asset manifest", e)
     host.close(take out) ?=> |e| disk_error("write an asset manifest", e)
+    let mut seal = host.open(root, "\(stage)/.sealed", CreateNew)
+        ?=> |e| disk_error("seal an asset generation", e)
+    host.sync(mut seal) ?=> |e| disk_error("seal an asset generation", e)
+    host.close(take seal) ?=> |e| disk_error("seal an asset generation", e)
     for dir in dirs {
         host.sync_dir_at(root, "\(stage)/\(dir)") ?=> |e| disk_error("sync `\(dir)`", e)
     }
@@ -691,7 +769,86 @@ fn remove_entry(dir: Dir, name: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn keep_assets(root: Dir, take from: Receiver[AssetOrder], take to: Sender[Feed]) -> () waits {
+fn front_asset_cached(
+    root: Dir,
+    mut cache: AssetReadCache,
+    generation: Bytes,
+    declared: String,
+    path: String,
+) -> Bytes waits {
+    let mut body: Bytes = list.new()
+    let Some(digest) = digest_of(generation) else {
+        return take body
+    }
+    let name = "\(declared)/\(path)"
+    if let Some(cached) = map.get(cache.files, (digest, clone(name))) {
+        return clone(cached)
+    }
+    let m = match map.get(cache.manifests, digest) {
+        Some(found) => clone(found),
+        None => {
+            let Some(take loaded) = read_manifest(root, digest) else {
+                return take body
+            }
+            if map.len(cache.manifests) >= ASSET_MANIFEST_CACHE_MAX {
+                cache.manifests = map.new()
+            }
+            map.insert(mut cache.manifests, digest, clone(loaded))
+            take loaded
+        },
+    }
+    if !list.contains(m.roots, declared) {
+        return take body
+    }
+    for f in m.files {
+        if f.path == name {
+            let held = "\(generation_path(digest))/tree/\(name)"
+            if f.len > ASSET_REPLY_BYTES
+                || result.is_err(std.file.read_bounded(root, mut body, held, f.len))
+                || !same_digest(sha256.hash(body), f.digest) {
+                list.clear(mut body)
+            } else {
+                let len = list.len(body)
+                if len <= ASSET_FILE_CACHE_BYTES {
+                    if cache.file_bytes + len > ASSET_FILE_CACHE_BYTES {
+                        cache.files = map.new()
+                        cache.file_bytes = 0
+                    }
+                    cache.file_bytes += len
+                    map.insert(mut cache.files, (digest, clone(name)), clone(body))
+                }
+            }
+            break
+        }
+    }
+    take body
+}
+
+fn read_assets(root: Dir, take from: Receiver[AssetReadOrder], take to: Sender[Feed]) -> () waits {
+    let mut cache = AssetReadCache(manifests: map.new(), files: map.new(), file_bytes: 0)
+    while let Ok(take order) = channel.receive(from) {
+        match take order {
+            ReadFront(id, take generation, take declared, take path) => {
+                let body = front_asset_cached(root, mut cache, generation, declared, path)
+                if let Error(_) = channel.send(to, Staged(Front(FrontAsset(id, take body)))) {
+                    return
+                }
+            },
+            InvalidateAssets => {
+                cache.manifests = map.new()
+                cache.files = map.new()
+                cache.file_bytes = 0
+            },
+        }
+    }
+}
+
+fn keep_assets(
+    root: Dir,
+    take from: Receiver[AssetOrder],
+    take to: Sender[Feed],
+    take reads: Sender[AssetReadOrder],
+) -> () waits {
     let mut store = match open_assets(root) {
         Ok(take s) => take s,
         Error(take why) => {
@@ -714,7 +871,13 @@ fn keep_assets(root: Dir, take from: Receiver[AssetOrder], take to: Sender[Feed]
                 let _ = channel.send(reply, sort_roots(root, roots))
             },
             SweepFiles(kept, reply) => {
-                let _ = channel.send(reply, sweep_files(store, kept))
+                let outcome = sweep_files(store, kept)
+                if let Ok(removed) = outcome {
+                    if removed > 0 {
+                        let _ = channel.send(reads, InvalidateAssets)
+                    }
+                }
+                let _ = channel.send(reply, take outcome)
             },
         }
     }

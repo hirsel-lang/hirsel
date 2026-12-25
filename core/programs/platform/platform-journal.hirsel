@@ -1,3 +1,199 @@
+type BindStep = BindDone(store.StoreId) | BindAdopted
+
+type BindAdmitStep =
+    BindAdmitAdopted
+    | BindAdmitNeed(operator.StreamEntry, Option[operator.StreamEntry], u64)
+    | BindAdmitReady(
+        store.StoreId,
+        store.host_stream.StreamPredecessor,
+        Bytes,
+        String,
+        (operator.StreamEntry, u64, Bytes, Bytes),
+        Option[(operator.StreamEntry, u64, Bytes, Bytes)],
+    )
+
+type CloseAdmitStep =
+    CloseAdmitDenied
+    | CloseAdmitNeed(operator.StreamEntry, Option[operator.StreamEntry], u64)
+    | CloseAdmitReady(
+        store.AttemptId,
+        store.host_stream.StreamPredecessor,
+        (operator.StreamEntry, u64, Bytes, Bytes),
+        Option[(operator.StreamEntry, u64, Bytes, Bytes)],
+    )
+
+fn stream_grant_matches_cached(
+    cached: Option[(operator.StreamEntry, u64, Bytes, Bytes)],
+    entry: operator.StreamEntry,
+    row: StreamGrantRow,
+    generation: u64,
+) -> bool {
+    match cached {
+        Some((e, g, pool, sig)) => {
+            g == generation && e == entry && pool == row.pool && sig == row.signature
+        },
+        None => false,
+    }
+}
+
+fn journal_bind_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    group: launcher.Group,
+    place: u64,
+    observed: Option[journal_wire.Observation],
+    generated: store.StoreId,
+    gen: u64,
+    fresh: store.AttemptId,
+) -> Result[(store.StoreId, AssignmentRow, GroupRow, bool), Refused] {
+    let mut g = st(store.fetch(tx, t.groups, group.name))? ?=> |_| Unknown
+    let mut a = st(store.fetch(tx, t.assignments, group.name))? ?=> |_| Unknown
+    if g.incarnation != group.incarnation
+        || a.group_incarnation != g.incarnation
+        || a.place != place
+        || option.is_some(g.retiring) {
+        return Error(Denied("journal assignment changed"))
+    }
+    if let Some(floor) = st(store.fetch(tx, t.genesis_floors, a.place))? {
+        if a.generation < floor {
+            return Error(Stale(floor))
+        }
+    }
+    let observation: Option[journal_wire.Observation] = clone(observed)
+    let id = match (a.journal_store, g.store_id, observation) {
+        (Some(known), _, _) => known,
+        (_, Some((hi, lo)), _) => store.StoreId(hi, lo),
+        (_, _, Some(verified)) => {
+            let Some(permit) = row_claim(g) else {
+                return Error(Denied("existing journal Store lacks a move permit"))
+            }
+            if store.claim_class(permit) != Permit
+                || (
+                    store.claim_predecessor(permit) != Some(clone(verified.pair))
+                        && !own_claim(g, verified.origin)
+                ) {
+                return Error(Denied("journal attachment lacks an identity"))
+            }
+            verified.id
+        },
+        _ => {
+            if option.is_some(row_claim(g)) {
+                return Error(Denied("journal attachment needs its existing StoreId"))
+            }
+            generated
+        },
+    }
+    if let Some(verified) = observed {
+        if verified.id != id {
+            return Error(Denied("journal StoreId mismatch"))
+        }
+        if let Some(auth) = row_claim(g) {
+            if store.claim_predecessor(auth) != Some(clone(verified.pair))
+                && !own_claim(g, verified.origin) {
+                return Error(Denied("journal Store claim changed"))
+            }
+        }
+    }
+    if let Some((hi, lo)) = g.store_id {
+        if hi != id.hi || lo != id.lo {
+            return Error(Denied("journal StoreId changed"))
+        }
+    }
+    if option.is_none(a.journal_store) {
+        a.journal_store = Some(id)
+        st(store.put(mut tx, t.assignments, group.name, clone(a)))?
+    }
+    let mut adopted = false
+    if let Some(head) = observed {
+        if option.is_none(head.origin)
+            && head.pair.epoch == 1
+            && option.is_none(g.store_claim)
+            && list.len(g.moved) == 0
+            && (g.store_id == None || g.store_id == Some((id.hi, id.lo))) {
+            g.store_id = Some((id.hi, id.lo))
+            g.store_claim = Some(RecordedClaim(gen, claim: head.pair, attempt: fresh))
+            st(store.put(mut tx, t.groups, group.name, clone(g)))?
+            adopted = true
+        }
+    }
+    Ok((id, take a, take g, adopted))
+}
+
+fn journal_admit_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    entry: operator.StreamEntry,
+    generation: u64,
+    previous: Option[operator.StreamEntry],
+    fleet_key: Bytes,
+    cached_dest: Option[(operator.StreamEntry, u64, Bytes, Bytes)],
+    cached_prior: Option[(operator.StreamEntry, u64, Bytes, Bytes)],
+) -> Result[
+    Option[
+        (
+            Bytes,
+            (operator.StreamEntry, u64, Bytes, Bytes),
+            Option[(operator.StreamEntry, u64, Bytes, Bytes)],
+        ),
+    ],
+    Refused,
+] {
+    if let Some(floor) = st(store.fetch(tx, t.genesis_floors, entry.place))? {
+        if generation < floor {
+            return Ok(None)
+        }
+    }
+    let Some(destination) = st(store.fetch(tx, t.stream_grants, clone(entry)))? else {
+        return Ok(None)
+    }
+    if !stream_grant_matches_cached(cached_dest, entry, destination, generation)
+        && !root_authorized_stream(fleet_key, destination, entry, generation) {
+        return Ok(None)
+    }
+    let pin = clone(destination.pool)
+    let dest_verified = (
+        clone(entry),
+        generation,
+        clone(destination.pool),
+        clone(destination.signature),
+    )
+    let mut prior_verified: Option[(operator.StreamEntry, u64, Bytes, Bytes)] = None
+    if let Some(prior) = view previous {
+        let Some(row) = st(store.fetch(tx, t.stream_grants, clone(prior)))? else {
+            return Ok(None)
+        }
+        if !stream_grant_matches_cached(cached_prior, prior, row, generation)
+            && !root_authorized_stream(fleet_key, row, prior, generation) {
+            return Ok(None)
+        }
+        prior_verified = Some((clone(prior), generation, clone(row.pool), clone(row.signature)))
+        if !row.used {
+            let mut next = row
+            next.used = true
+            st(store.put(mut tx, t.stream_grants, clone(prior), next))?
+        }
+    }
+    if !destination.used {
+        let mut next = destination
+        next.used = true
+        st(store.put(mut tx, t.stream_grants, clone(entry), next))?
+    }
+    Ok(Some((take pin, take dest_verified, take prior_verified)))
+}
+
+fn cached_stream_hint(
+    h: Host,
+    entry: operator.StreamEntry,
+    fleet_key: Bytes,
+) -> Option[(operator.StreamEntry, u64, Bytes, Bytes)] {
+    match map.get(h.verified_stream_grants, entry) {
+        Some((gen, pool, sig, key)) if key == fleet_key => {
+            Some((clone(entry), gen, clone(pool), clone(sig)))
+        },
+        _ => None,
+    }
+}
+
 fn journal_bind(
     mut h: Host,
     child: launcher.Child,
@@ -24,6 +220,7 @@ fn journal_bind(
         hi: result.unwrap(std.codec.take_u64(entropy, mut at)),
         lo: result.unwrap(std.codec.take_u64(entropy, mut at)),
     )
+    let fresh = fresh_claim_attempt(h)
     let made = {
         let t = view h.t
         store.run(
@@ -34,81 +231,436 @@ fn journal_bind(
                 place,
                 store.copy_env(observed),
                 generated,
+                gen,
+                store.copy_env(fresh),
                 store.copy_env(t),
             ),
-            fn(mut tx, env) -> Result[store.StoreId, Refused] {
-                let g = st(store.fetch(tx, env.4.groups, env.0.name))? ?=> |_| Unknown
-                let a = st(store.fetch(tx, env.4.assignments, env.0.name))? ?=> |_| Unknown
-                if g.incarnation != env.0.incarnation
-                    || a.group_incarnation != g.incarnation
-                    || a.place != env.1
-                    || option.is_some(g.retiring) {
-                    return Error(Denied("journal assignment changed"))
+            fn(mut tx, env) -> Result[BindStep, Refused] {
+                let (
+                    id,
+                    _,
+                    _,
+                    adopted,
+                ) = journal_bind_in_tx(mut tx, env.6, env.0, env.1, env.2, env.3, env.4, env.5)?
+                if adopted {
+                    Ok(BindAdopted)
+                } else {
+                    Ok(BindDone(id))
                 }
-                if let Some(floor) = st(store.fetch(tx, env.4.genesis_floors, a.place))? {
-                    if a.generation < floor {
-                        return Error(Stale(floor))
-                    }
-                }
-                let observation: Option[journal_wire.Observation] = clone(env.2)
-                let id = match (a.journal_store, g.store_id, observation) {
-                    (Some(known), _, _) => known,
-                    (_, Some((hi, lo)), _) => store.StoreId(hi, lo),
-                    (_, _, Some(verified)) => {
-                        let Some(permit) = row_claim(g) else {
-                            return Error(Denied("existing journal Store lacks a move permit"))
-                        }
-                        if store.claim_class(permit) != Permit
-                            || (
-                                store.claim_predecessor(permit) != Some(clone(verified.pair))
-                                    && !own_claim(g, verified.origin)
-                            ) {
-                            return Error(Denied("journal attachment lacks an identity"))
-                        }
-                        verified.id
-                    },
-                    _ => {
-                        if option.is_some(row_claim(g)) {
-                            return Error(Denied("journal attachment needs its existing StoreId"))
-                        }
-                        env.3
-                    },
-                }
-                if let Some(verified) = env.2 {
-                    if verified.id != id {
-                        return Error(Denied("journal StoreId mismatch"))
-                    }
-                    if let Some(auth) = row_claim(g) {
-                        if store.claim_predecessor(auth) != Some(clone(verified.pair))
-                            && !own_claim(g, verified.origin) {
-                            return Error(Denied("journal Store claim changed"))
-                        }
-                    }
-                }
-                if let Some((hi, lo)) = g.store_id {
-                    if hi != id.hi || lo != id.lo {
-                        return Error(Denied("journal StoreId changed"))
-                    }
-                }
-                if option.is_none(a.journal_store) {
-                    let mut row = a
-                    row.journal_store = Some(id)
-                    st(store.put(mut tx, env.4.assignments, env.0.name, row))?
-                }
-                Ok(id)
             },
         )
     }
-    let id = decided(mut h, take made)?
+    let step = decided_route_neutral(mut h, take made)?
     synced(mut h)?
-    if let Some(head) = observed {
-        if option.is_none(head.origin)
-            && journal_adopt_genesis(mut h, child.group, place, id, gen, head.pair)? {
-            synced(mut h)?
-            return Error(Busy(gen))
+    match step {
+        BindDone(id) => Ok(id),
+        BindAdopted => Error(Busy(gen)),
+    }
+}
+
+fn journal_bind_and_admit(
+    mut h: Host,
+    child: launcher.Child,
+    place: u64,
+    observed: Option[journal_wire.Observation],
+) -> Result[
+    Option[(store.StoreId, store.host_stream.StreamPredecessor, Bytes, String)],
+    Refused,
+] waits {
+    let (gen, allowed) = match child.role {
+        Serving(
+            g,
+        ) => (
+            g,
+            run_gen(h, child.group.name) == Some(g) || journal_candidate(h, child.group.name, g),
+        ),
+        StoreControl(g) => (g, vol_read(h, child.group.name).control == Some(g)),
+        Install(g) => (g, vol_read(h, child.group.name).class_install == Some(g)),
+        _ => return Error(Denied("journal slot requires a Store-opening launch")),
+    }
+    if !h.binds_sent || h.failed || !allowed {
+        return Error(Busy(gen))
+    }
+    let Some((plan_root, plan_hi, plan_lo)) = view h.journal.plan else {
+        let _ = journal_bind(mut h, child, place, observed)?
+        return Ok(None)
+    }
+    let Some(node) = enrolled(h) else {
+        let _ = journal_bind(mut h, child, place, observed)?
+        return Ok(None)
+    }
+    let Some(seed) = pinned_seed(h) else {
+        let _ = journal_bind(mut h, child, place, observed)?
+        return Ok(None)
+    }
+    let live_sid = match observed {
+        Some(obs) => obs.live_sid,
+        None => None,
+    }
+    let bucket_prefix = string.from(seed.bucket.prefix)
+    let fleet_key = clone(seed.fleet_key)
+    let hint_entry = operator.StreamEntry(
+        place,
+        node,
+        incarnation: h.node.incarnation,
+        root: string.from(plan_root),
+        stream_hi: plan_hi,
+        stream_lo: plan_lo,
+    )
+    let cached_dest = cached_stream_hint(h, hint_entry, fleet_key)
+    let cached_prior = match live_sid {
+        Some(sid) if sid != store.host_stream.Id(hi: plan_hi, lo: plan_lo) => {
+            let mut p = clone(hint_entry)
+            p.stream_hi = sid.hi
+            p.stream_lo = sid.lo
+            cached_stream_hint(h, p, fleet_key)
+        },
+        _ => None,
+    }
+    let entropy = fresh_nonce(h)
+    let mut at = 0u64
+    let generated = store.StoreId(
+        hi: result.unwrap(std.codec.take_u64(entropy, mut at)),
+        lo: result.unwrap(std.codec.take_u64(entropy, mut at)),
+    )
+    let fresh = fresh_claim_attempt(h)
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(child.group),
+                place,
+                store.copy_env(observed),
+                generated,
+                gen,
+                store.copy_env(fresh),
+                store.copy_env(t),
+                (
+                    node,
+                    string.from(plan_root),
+                    plan_hi,
+                    plan_lo,
+                    take bucket_prefix,
+                    clone(fleet_key),
+                    live_sid,
+                    take cached_dest,
+                    take cached_prior,
+                ),
+            ),
+            fn(mut tx, env) -> Result[BindAdmitStep, Refused] {
+                let (
+                    id,
+                    a,
+                    g,
+                    adopted,
+                ) = journal_bind_in_tx(mut tx, env.6, env.0, env.1, env.2, env.3, env.4, env.5)?
+                if adopted {
+                    return Ok(BindAdmitAdopted)
+                }
+                let entry = operator.StreamEntry(
+                    place: a.place,
+                    node: env.7.0,
+                    incarnation: a.incarnation,
+                    root: string.from(env.7.1),
+                    stream_hi: env.7.2,
+                    stream_lo: env.7.3,
+                )
+                let mut previous: Option[operator.StreamEntry] = None
+                let predecessor: store.host_stream.StreamPredecessor = match env.7.6 {
+                    None => NoLivePredecessor,
+                    Some(sid) => {
+                        if sid != store.host_stream.Id(hi: entry.stream_hi, lo: entry.stream_lo) {
+                            let mut prev_entry: operator.StreamEntry = clone(entry)
+                            prev_entry.stream_hi = sid.hi
+                            prev_entry.stream_lo = sid.lo
+                            previous = Some(take prev_entry)
+                        }
+                        let mut root = string.from(env.7.4)
+                        string.push(mut root, entry.root)
+                        Exact(take root, sid)
+                    },
+                }
+                match journal_admit_in_tx(
+                    mut tx,
+                    env.6,
+                    clone(entry),
+                    a.generation,
+                    clone(previous),
+                    env.7.5,
+                    env.7.7,
+                    env.7.8,
+                )? {
+                    Some(
+                        (take pin, take dest_v, take prior_v),
+                    ) => Ok(BindAdmitReady(
+                        id,
+                        take predecessor,
+                        take pin,
+                        string.from(g.tenant),
+                        take dest_v,
+                        take prior_v,
+                    )),
+                    None => Ok(BindAdmitNeed(take entry, take previous, a.generation)),
+                }
+            },
+        )
+    }
+    let outcome = decided_route_neutral(mut h, take made)?
+    synced(mut h)?
+    match take outcome {
+        BindAdmitAdopted => Ok(None),
+        BindAdmitNeed(take entry, take previous, generation) => {
+            if let Some(take need) = take previous {
+                map.insert(mut h.journal.predecessor_needs, entry.place, (take need, generation))
+            }
+            want_stream_place(mut h, entry.place)
+            Ok(None)
+        },
+        BindAdmitReady(id, take predecessor, take pin, take tenant, take dest_v, take prior_v) => {
+            cache_verified_stream_grant(mut h, fleet_key, dest_v.0, dest_v.1, dest_v.2, dest_v.3)
+            if let Some(pv) = take prior_v {
+                cache_verified_stream_grant(mut h, fleet_key, pv.0, pv.1, pv.2, pv.3)
+            }
+            let _ = map.remove(mut h.journal.predecessor_needs, place)
+            Ok(Some((id, take predecessor, take pin, take tenant)))
+        },
+    }
+}
+
+fn journal_close_and_admit(
+    mut h: Host,
+    store_id: store.StoreId,
+    prefix: String,
+    pair: store.Claim,
+    origin: Option[store.Origin],
+    live_sid: Option[store.host_stream.Id],
+    mono_ns: u64,
+) -> Result[
+    Option[(launcher.Group, u64, store.AttemptId, store.host_stream.StreamPredecessor)],
+    Refused,
+] waits {
+    if !h.binds_sent || h.failed {
+        return Ok(None)
+    }
+    let Some((group, place, assigned_prefix)) = journal_place(h, store_id)? else {
+        return Ok(None)
+    }
+    if assigned_prefix != prefix || !journal_offer_ready(mut h, group.name)? {
+        return Ok(None)
+    }
+    if let Some(DevSelecting(until)) = map.get(h.dev_members, group.name) {
+        if mono_ns < until {
+            return Ok(None)
         }
     }
-    Ok(id)
+    let live = vol_read(h, group.name)
+    if group_unread(h, group.name)
+        || option.is_some(live.run)
+        || option.is_some(live.cut)
+        || option.is_some(live.prep)
+        || option.is_some(live.control)
+        || option.is_some(live.class_install) {
+        return Ok(None)
+    }
+    let Some((plan_root, plan_hi, plan_lo)) = view h.journal.plan else {
+        return Ok(None)
+    }
+    let Some(node) = enrolled(h) else {
+        return Ok(None)
+    }
+    let Some(seed) = pinned_seed(h) else {
+        return Ok(None)
+    }
+    let bucket_prefix = string.from(seed.bucket.prefix)
+    let fleet_key = clone(seed.fleet_key)
+    let hint_entry = operator.StreamEntry(
+        place,
+        node,
+        incarnation: h.node.incarnation,
+        root: string.from(plan_root),
+        stream_hi: plan_hi,
+        stream_lo: plan_lo,
+    )
+    let cached_dest = cached_stream_hint(h, hint_entry, fleet_key)
+    let cached_prior = match live_sid {
+        Some(sid) if sid != store.host_stream.Id(hi: plan_hi, lo: plan_lo) => {
+            let mut p = clone(hint_entry)
+            p.stream_hi = sid.hi
+            p.stream_lo = sid.lo
+            cached_stream_hint(h, p, fleet_key)
+        },
+        _ => None,
+    }
+    let fresh = fresh_claim_attempt(h)
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(group),
+                place,
+                store_id,
+                store.copy_env(pair),
+                store.copy_env(origin),
+                store.copy_env(fresh),
+                store.copy_env(t),
+                (
+                    node,
+                    string.from(plan_root),
+                    plan_hi,
+                    plan_lo,
+                    take bucket_prefix,
+                    clone(fleet_key),
+                    live_sid,
+                    take cached_dest,
+                    take cached_prior,
+                ),
+            ),
+            fn(mut tx, env) -> Result[CloseAdmitStep, Refused] {
+                let Some(found) = st(store.fetch(tx, env.6.groups, env.0.name))? else {
+                    return Ok(CloseAdmitDenied)
+                }
+                if found.incarnation != env.0.incarnation || option.is_some(found.retiring) {
+                    return Ok(CloseAdmitDenied)
+                }
+                let Some(a) = st(store.fetch(tx, env.6.assignments, env.0.name))? else {
+                    return Ok(CloseAdmitDenied)
+                }
+                if a.place != env.1
+                    || a.journal_store != Some(env.2)
+                    || a.group_incarnation != found.incarnation {
+                    return Ok(CloseAdmitDenied)
+                }
+                let mut g = found
+                let mut attempt: Option[store.AttemptId] = None
+                if let Some(auth) = row_claim(g) {
+                    if store.claim_class(auth) == Continue
+                        && store.claim_predecessor(auth) == Some(clone(env.3)) {
+                        attempt = Some(auth.attempt)
+                    }
+                }
+                if option.is_none(attempt) {
+                    let Some(w) = st(store.fetch(tx, env.6.wake, env.0.name))? else {
+                        return Ok(CloseAdmitDenied)
+                    }
+                    let adopted = match env.4 {
+                        None => {
+                            if env.3.epoch == 1
+                                && option.is_none(g.store_claim)
+                                && list.len(g.moved) == 0
+                                && (
+                                    g.store_id == None || g.store_id == Some((env.2.hi, env.2.lo))
+                                ) {
+                                g.store_id = Some((env.2.hi, env.2.lo))
+                                g
+                                    .store_claim = Some(RecordedClaim(
+                                    gen: w.gen,
+                                    claim: clone(env.3),
+                                    attempt: env.5,
+                                ))
+                                st(store.put(mut tx, env.6.groups, env.0.name, clone(g)))?
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                        Some(_) => {
+                            if own_claim(g, env.4) {
+                                g
+                                    .store_claim = Some(RecordedClaim(
+                                    gen: w.gen,
+                                    claim: clone(env.3),
+                                    attempt: env.5,
+                                ))
+                                if let Some(expected) = permit_epoch(g.moved) {
+                                    if env.3.epoch > expected {
+                                        g.moved = list.new()
+                                    }
+                                }
+                                st(store.put(mut tx, env.6.groups, env.0.name, clone(g)))?
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    }
+                    if !adopted {
+                        return Ok(CloseAdmitDenied)
+                    }
+                    if let Some(auth) = row_claim(g) {
+                        if store.claim_class(auth) == Continue
+                            && store.claim_predecessor(auth) == Some(clone(env.3)) {
+                            attempt = Some(auth.attempt)
+                        }
+                    }
+                }
+                let Some(chosen) = attempt else {
+                    return Ok(CloseAdmitDenied)
+                }
+                let entry = operator.StreamEntry(
+                    place: a.place,
+                    node: env.7.0,
+                    incarnation: a.incarnation,
+                    root: string.from(env.7.1),
+                    stream_hi: env.7.2,
+                    stream_lo: env.7.3,
+                )
+                let mut previous: Option[operator.StreamEntry] = None
+                let predecessor: store.host_stream.StreamPredecessor = match env.7.6 {
+                    None => NoLivePredecessor,
+                    Some(sid) => {
+                        if sid != store.host_stream.Id(hi: entry.stream_hi, lo: entry.stream_lo) {
+                            let mut prev_entry: operator.StreamEntry = clone(entry)
+                            prev_entry.stream_hi = sid.hi
+                            prev_entry.stream_lo = sid.lo
+                            previous = Some(take prev_entry)
+                        }
+                        let mut root = string.from(env.7.4)
+                        string.push(mut root, entry.root)
+                        Exact(take root, sid)
+                    },
+                }
+                match journal_admit_in_tx(
+                    mut tx,
+                    env.6,
+                    clone(entry),
+                    a.generation,
+                    clone(previous),
+                    env.7.5,
+                    env.7.7,
+                    env.7.8,
+                )? {
+                    Some((_, take dest_v, take prior_v)) => {
+                        Ok(CloseAdmitReady(chosen, take predecessor, take dest_v, take prior_v))
+                    },
+                    None => Ok(CloseAdmitNeed(take entry, take previous, a.generation)),
+                }
+            },
+        )
+    }
+    let outcome = decided_route_neutral(mut h, take made)?
+    synced(mut h)?
+    match take outcome {
+        CloseAdmitDenied => Ok(None),
+        CloseAdmitNeed(take entry, take previous, generation) => {
+            if let Some(take need) = take previous {
+                map.insert(mut h.journal.predecessor_needs, entry.place, (take need, generation))
+            }
+            want_stream_place(mut h, entry.place)
+            Ok(None)
+        },
+        CloseAdmitReady(attempt, take predecessor, take dest_v, take prior_v) => {
+            cache_verified_stream_grant(mut h, fleet_key, dest_v.0, dest_v.1, dest_v.2, dest_v.3)
+            if let Some(pv) = take prior_v {
+                cache_verified_stream_grant(mut h, fleet_key, pv.0, pv.1, pv.2, pv.3)
+            }
+            let _ = map.remove(mut h.journal.predecessor_needs, place)
+            Ok(Some((take group, place, attempt, take predecessor)))
+        },
+    }
 }
 
 fn journal_tenant(h: Host, name: String) -> Result[String, Refused] waits {
@@ -165,8 +717,14 @@ fn journal_place(
     let bucket = view enrollment.seed.bucket
     let snap = store.snapshot(h.db)
     let reader = st(store.reader(h.db))?
-    let first: store.Bound[String] = Unbounded
-    let mut assignment_scan = st(store.scan(reader, snap, h.t.assignments, first, Unbounded))?
+    let key = (store_id.hi, store_id.lo)
+    let mut assignment_scan = st(store.find(
+        reader,
+        snap,
+        h.t.assignment_stores,
+        Included(key),
+        Included(key),
+    ))?
     let mut found: Option[(launcher.Group, u64, String)] = None
     while let Some((name, assignment)) = st(store.next(reader, mut assignment_scan))? {
         let Some(g) = st(store.get(reader, snap, h.t.groups, name))? else {
@@ -244,7 +802,7 @@ fn journal_adopt_genesis(
             },
         )
     }
-    decided(mut h, take made)
+    decided_route_neutral(mut h, take made)
 }
 
 fn journal_close_claim(
@@ -261,7 +819,7 @@ fn journal_close_claim(
     let Some((group, place, assigned_prefix)) = journal_place(h, store_id)? else {
         return Ok(None)
     }
-    if assigned_prefix != prefix || !journal_offer_ready(h, group.name)? {
+    if assigned_prefix != prefix || !journal_offer_ready(mut h, group.name)? {
         return Ok(None)
     }
     if let Some(DevSelecting(until)) = map.get(h.dev_members, group.name) {
@@ -395,56 +953,50 @@ fn journal_admit(
             Exact(take root, sid)
         },
     }
+    let fleet_key = clone(seed.fleet_key)
+    let cached_dest = cached_stream_hint(h, entry, fleet_key)
+    let cached_prior = match view previous {
+        Some(p) => cached_stream_hint(h, p, fleet_key),
+        None => None,
+    }
     let ran = {
+        let t = view h.t
         store.run(
             mut h.db,
             None,
             (
-                store.copy_env(h.t.stream_grants),
+                store.copy_env(t),
                 store.copy_env(entry),
                 generation,
-                store.copy_env(h.t.genesis_floors),
                 store.copy_env(previous),
-                store.copy_env(seed.fleet_key),
+                clone(fleet_key),
+                take cached_dest,
+                take cached_prior,
             ),
-            fn(mut tx, e) -> Result[Option[Bytes], Refused] {
-                if let Some(floor) = st(store.fetch(tx, e.3, e.1.place))? {
-                    if e.2 < floor {
-                        return Ok(None)
-                    }
-                }
-                let Some(destination) = st(store.fetch(tx, e.0, clone(e.1)))? else {
-                    return Ok(None)
-                }
-                if !root_authorized_stream(e.5, destination, e.1, e.2) {
-                    return Ok(None)
-                }
-                let pin = clone(destination.pool)
-                if let Some(prior) = view e.4 {
-                    let Some(row) = st(store.fetch(tx, e.0, clone(prior)))? else {
-                        return Ok(None)
-                    }
-                    if !root_authorized_stream(e.5, row, prior, e.2) {
-                        return Ok(None)
-                    }
-                    if !row.used {
-                        let mut next = row
-                        next.used = true
-                        st(store.put(mut tx, e.0, clone(prior), next))?
-                    }
-                }
-                if !destination.used {
-                    let mut next = destination
-                    next.used = true
-                    st(store.put(mut tx, e.0, clone(e.1), next))?
-                }
-                Ok(Some(take pin))
+            fn(
+                mut tx,
+                e,
+            ) -> Result[
+                Option[
+                    (
+                        Bytes,
+                        (operator.StreamEntry, u64, Bytes, Bytes),
+                        Option[(operator.StreamEntry, u64, Bytes, Bytes)],
+                    ),
+                ],
+                Refused,
+            ] {
+                journal_admit_in_tx(mut tx, e.0, e.1, e.2, e.3, e.4, e.5, e.6)
             },
         )
     }
-    let granted = decided(mut h, take ran)?
+    let granted = decided_route_neutral(mut h, take ran)?
     synced(mut h)?
-    if let Some(take pin) = take granted {
+    if let Some((take pin, take dest_v, take prior_v)) = take granted {
+        cache_verified_stream_grant(mut h, fleet_key, dest_v.0, dest_v.1, dest_v.2, dest_v.3)
+        if let Some(pv) = take prior_v {
+            cache_verified_stream_grant(mut h, fleet_key, pv.0, pv.1, pv.2, pv.3)
+        }
         let _ = map.remove(mut h.journal.predecessor_needs, entry.place)
         return Ok(Some((take predecessor, take pin)))
     }
@@ -455,7 +1007,7 @@ fn journal_admit(
     Ok(None)
 }
 
-fn journal_offer_ready(h: Host, group: String) -> Result[bool, Refused] waits {
+fn journal_offer_ready(mut h: Host, group: String) -> Result[bool, Refused] waits {
     let Some((take entry, generation)) = journal_stream(h, group)? else {
         return Ok(false)
     }
@@ -469,29 +1021,35 @@ fn journal_offer_ready(h: Host, group: String) -> Result[bool, Refused] waits {
             return Ok(false)
         }
     }
-    if let Some((prior, amount)) = map.get(h.journal.predecessor_needs, entry.place) {
-        if amount == generation
+    let prior_need: Option[
+        operator.StreamEntry,
+    ] = match map.get(h.journal.predecessor_needs, entry.place) {
+        Some(
+            (prior, amount),
+        ) if amount == generation
             && prior.node == entry.node
             && prior.incarnation == entry.incarnation
-            && prior.root == entry.root {
-            let Some(grant) = st(store.get(reader, snap, h.t.stream_grants, clone(prior)))? else {
-                return Ok(false)
-            }
-            if !root_authorized_stream(seed.fleet_key, grant, prior, generation) {
-                return Ok(false)
-            }
+            && prior.root == entry.root => Some(clone(prior)),
+        _ => None,
+    }
+    if let Some(prior) = take prior_need {
+        let Some(grant) = st(store.get(reader, snap, h.t.stream_grants, clone(prior)))? else {
+            return Ok(false)
+        }
+        if !root_authorized_stream_cached(mut h, seed.fleet_key, grant, prior, generation) {
+            return Ok(false)
         }
     }
     let Some(grant) = st(store.get(reader, snap, h.t.stream_grants, clone(entry)))? else {
         return Ok(false)
     }
-    Ok(root_authorized_stream(seed.fleet_key, grant, entry, generation))
+    Ok(root_authorized_stream_cached(mut h, seed.fleet_key, grant, entry, generation))
 }
 
 fn journal_granted_offer(mut h: Host) -> Option[u64] waits {
     for i in 0 .. list.len(h.journal.offers) {
         let name = string.from(h.journal.offers[i].1.group.name)
-        if let Ok(true) = journal_offer_ready(h, name) {
+        if let Ok(true) = journal_offer_ready(mut h, name) {
             return Some(i)
         }
     }
@@ -723,29 +1281,16 @@ fn journal_request(
                 None => false,
             }
             if let (true, Some(take prefix)) = (awaiting, journal_prefix(h, number)) {
-                let live_sid = match seen {
-                    Some(observed) => observed.live_sid,
-                    None => None,
-                }
-                let binding = match journal_bind(mut h, child, number, seen) {
-                    Ok(
-                        id,
-                    ) => match (
-                        journal_admit(mut h, child.group.name, live_sid),
-                        journal_tenant(h, child.group.name),
-                    ) {
-                        (
-                            Ok(Some((take predecessor, take pin))),
-                            Ok(take tenant),
-                        ) => match journal_pool_root(h, pin) {
+                let binding = match journal_bind_and_admit(mut h, child, number, seen) {
+                    Ok(Some((id, take predecessor, take pin, take tenant))) => {
+                        match journal_pool_root(h, pin) {
                             Ok(
                                 take pool,
                             ) => Some((take prefix, id, take predecessor, take tenant, take pool)),
                             Error(_) => None,
-                        },
-                        _ => None,
+                        }
                     },
-                    Error(_) => None,
+                    _ => None,
                 }
                 BoundSlot(take binding)
             } else {
@@ -766,23 +1311,19 @@ fn journal_request(
                 || fork_in_service(h) {
                 Claim(None)
             } else {
-                let allowed = journal_close_claim(
+                let allowed = journal_close_and_admit(
                     mut h,
                     observed.id,
                     prefix,
                     observed.pair,
                     observed.origin,
+                    observed.live_sid,
                     mono_ns,
                 )
                 match take allowed {
-                    Ok(Some((take g, number, attempt))) => {
-                        match journal_admit(mut h, g.name, observed.live_sid) {
-                            Ok(Some((take predecessor, _))) => {
-                                h.journal.closing = Some((clone(g), number))
-                                Claim(Some((take g, number, attempt, take predecessor)))
-                            },
-                            _ => Claim(None),
-                        }
+                    Ok(Some((take g, number, attempt, take predecessor))) => {
+                        h.journal.closing = Some((clone(g), number))
+                        Claim(Some((take g, number, attempt, take predecessor)))
                     },
                     _ => Claim(None),
                 }
@@ -832,7 +1373,7 @@ fn journal_request(
                             Ok(())
                         },
                     )
-                    if let Error(Store(Poisoned(_))) = decided(mut h, take ran) {
+                    if let Error(Store(Poisoned(_))) = decided_route_neutral(mut h, take ran) {
                         fail_catalog(mut h)
                     }
                 }

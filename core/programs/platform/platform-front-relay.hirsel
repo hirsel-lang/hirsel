@@ -165,23 +165,32 @@ fn relay_open(
     Ok(())
 }
 
+fn clear_front_ticket(mut h: Host, stage: FrontStage) {
+    match view stage {
+        WaitingFront(ticket, _) | ConsultingFront(ticket) => {
+            let _ = map.remove(mut h.front_relay_tickets, ticket)
+        },
+        _ => {},
+    }
+}
+
 fn front_ticket(h: Host, target: launcher.Child, ticket: runner.HubTicket) -> Option[u64] {
     if h.calls.session != Some(ticket.0) {
         return None
     }
-    for (id, flight) in h.front_relays {
-        if let WaitingFront(expected, _) = view flight.stage {
-            if expected == ticket && launcher.same_child(front_holder(flight.open), target) {
-                return Some(id)
-            }
-        }
-        if let ConsultingFront(expected) = view flight.stage {
-            if expected == ticket && launcher.same_child(flight.open.issuer, target) {
-                return Some(id)
-            }
-        }
+    let id = map.get(h.front_relay_tickets, ticket)?
+    let flight = map.get(h.front_relays, id)?
+    match view flight.stage {
+        WaitingFront(
+            expected,
+            _,
+        ) if expected == ticket
+            && launcher.same_child(front_holder(flight.open), target) => Some(id),
+        ConsultingFront(
+            expected,
+        ) if expected == ticket && launcher.same_child(flight.open.issuer, target) => Some(id),
+        _ => None,
     }
-    None
 }
 
 fn consult_front(
@@ -189,7 +198,7 @@ fn consult_front(
     mut flight: FrontRelay,
     now: Now,
 ) -> Result[launcher.Request, Refused] waits {
-    let _ = front_current(h, flight.open, now.wall_ms)?
+    let _ = front_current_cached(mut h, flight.open, now.wall_ms)?
     let (take issuer, admission, take original) = wire_challenge(flight.open)
     let mut challenge = take original
     if let Some((deadline, _)) = view flight.resume {
@@ -225,6 +234,7 @@ fn consult_front(
                 credential: take credential,
             ))
             flight.stage = ConsultingFront(ticket)
+            map.insert(mut h.front_relay_tickets, ticket, challenge.peer.connection)
             return Ok(Command(
                 take issuer,
                 HostFrontCall(
@@ -261,11 +271,13 @@ fn relay_advance(
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
     if let Some(read) = view flight.browser {
-        if !browser_current(h, read.access) {
+        if !browser_current_cached(mut h, read.access) {
             return Error(Unknown)
         }
     }
-    match (replace(mut flight.stage, ClosingFront), take step) {
+    let prior_stage = replace(mut flight.stage, ClosingFront)
+    clear_front_ticket(mut h, prior_stage)
+    match (take prior_stage, take step) {
         (ReservingFront, ReservedFront) => {
             let command = consult_front(mut h, mut flight, now)?
             list.push(mut out, take command)
@@ -355,7 +367,7 @@ fn relay_advance(
             list.push(mut out, AdmitFront(id, take selected))
         },
         (AttachingFront(take request), AdmittedFront) => {
-            front_dispatch(h, flight.open, None, now.wall_ms)?
+            front_dispatch_cached(mut h, flight.open, None, now.wall_ms)?
             deliver_front(mut h, mut flight, take request, AwaitSlots, now, mut out)?
         },
         (WaitingFront(expected, take held), ConsultedFront(source, ticket, reply)) => {
@@ -391,7 +403,8 @@ fn relay_advance(
     Ok(())
 }
 
-fn cancel_front_wait(flight: FrontRelay, mut out: List[launcher.Request]) {
+fn cancel_front_wait(mut h: Host, flight: FrontRelay, mut out: List[launcher.Request]) {
+    clear_front_ticket(mut h, flight.stage)
     match view flight.stage {
         WaitingFront(ticket, _) => {
             list.push(mut out, Command(front_holder(flight.open), HostCallCancel(ticket)))
@@ -433,7 +446,7 @@ fn cancel_front_owners(
             continue
         }
         let mut flight = take held
-        cancel_front_wait(flight, mut out)
+        cancel_front_wait(mut h, flight, mut out)
         flight.stage = ClosingFront
         flight.credential = None
         flight.resume = None
@@ -454,9 +467,10 @@ fn relay_step(
     }
     let mut flight = take held
     if let ExpiredFront = view step {
-        cancel_front_wait(flight, mut out)
+        cancel_front_wait(mut h, flight, mut out)
     }
     if let Error(_) = relay_advance(mut h, id, mut flight, take step, now, mut out) {
+        clear_front_ticket(mut h, flight.stage)
         flight.stage = ClosingFront
         flight.credential = None
         flight.resume = None
@@ -467,15 +481,14 @@ fn relay_step(
 
 fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
     let mut due: List[(u64, bool)] = list.new()
+    let mut check_browser: List[(u64, BrowserAccess)] = list.new()
     for (id, flight) in h.front_relays {
         if let ClosingFront = view flight.stage {
             continue
         }
         if let Some(read) = view flight.browser {
-            if !browser_current(h, read.access) {
-                list.push(mut due, (id, false))
-                continue
-            }
+            list.push(mut check_browser, (id, clone(read.access)))
+            continue
         }
         let expires = match view flight.open.proof {
             Some(proof) => proof.expires_ms,
@@ -486,6 +499,25 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
         } else if let WakingFront = view flight.stage {
             if option.is_some(serving_ready(h, flight.open.scope.birth)) {
                 list.push(mut due, (id, true))
+            }
+        }
+    }
+    for take (id, take access) in take check_browser {
+        if !browser_current_cached(mut h, access) {
+            list.push(mut due, (id, false))
+            continue
+        }
+        if let Some(flight) = map.get(h.front_relays, id) {
+            let expires = match view flight.open.proof {
+                Some(proof) => proof.expires_ms,
+                None => flight.open.challenge.deadline_ms,
+            }
+            if expires <= h.observed_ms {
+                list.push(mut due, (id, false))
+            } else if let WakingFront = view flight.stage {
+                if option.is_some(serving_ready(h, flight.open.scope.birth)) {
+                    list.push(mut due, (id, true))
+                }
             }
         }
     }
@@ -542,7 +574,7 @@ fn relay_event(
         FrontInput(id, take frame) => relay_step(mut h, id, InputFront(take frame), now, mut out),
         FrontReleased(id) => {
             if let Some(take flight) = map.remove(mut h.front_relays, id) {
-                cancel_front_wait(flight, mut out)
+                cancel_front_wait(mut h, flight, mut out)
                 let FrontRelay(open: take open, ..) = take flight
                 let _ = front_released(mut h, take open)
             }
@@ -638,15 +670,7 @@ fn front_slots(proof: runner.WireDecision, wants: List[runner.Want]) -> List[Opt
     take slots
 }
 
-// Consume the serving Runner's ordered Placed responses. Hello alone never
-// admits a slot. Gone and unresolved entries cannot be used for delivery.
-fn front_placed(
-    h: Host,
-    mut open: FrontOpen,
-    answer: runner.Entry,
-    now_ms: u64,
-) -> Result[(), Refused] waits {
-    let _ = front_current(h, open, now_ms)?
+fn front_placed_checked(mut open: FrontOpen, answer: runner.Entry) -> Result[(), Refused] {
     let at = open.placed
     if !open.attached || at >= list.len(open.slots) {
         return Error(Denied("unexpected managed placement"))
@@ -660,6 +684,18 @@ fn front_placed(
     }
     open.placed += 1u64
     Ok(())
+}
+
+// Consume the serving Runner's ordered Placed responses. Hello alone never
+// admits a slot. Gone and unresolved entries cannot be used for delivery.
+fn front_placed(
+    h: Host,
+    mut open: FrontOpen,
+    answer: runner.Entry,
+    now_ms: u64,
+) -> Result[(), Refused] waits {
+    let _ = front_current(h, open, now_ms)?
+    front_placed_checked(mut open, answer)
 }
 
 fn front_has_slot(
@@ -711,8 +747,22 @@ fn front_selected_input(open: FrontOpen, proof: runner.WireDecision, frame: runn
     }
 }
 
-// Select at the point of delivery using the original batch ordinal. A new
-// check is required for every item resumed after an intervening wait.
+fn front_call_item_allowed(open: FrontOpen, item: runner.CallStart) -> bool {
+    let Some(proof) = view open.proof else {
+        return false
+    }
+    if !open.attached || proof.rights == Subscribe {
+        return false
+    }
+    if open.admission == ChildManaged {
+        return true
+    }
+    let Some(slot) = runner.front_call_slot(item) else {
+        return false
+    }
+    front_has_slot(open, proof, slot, Transact)
+}
+
 fn front_batch_item(
     h: Host,
     open: FrontOpen,
@@ -737,27 +787,36 @@ type FrontView {
     slot: u32,
 }
 
+fn front_view_checked(open: FrontOpen, frame: runner.Frame) -> Result[FrontView, Refused] {
+    let Subscribe(subscription, slot, ..) = view frame else {
+        return Error(Unknown)
+    }
+    let Some(proof) = view open.proof else {
+        return Error(Unknown)
+    }
+    if !open.attached
+        || !runner.wire_input_allowed(proof.rights, frame)
+        || !front_selected_input(open, proof, frame) {
+        return Error(Denied("operation outside Wire permission"))
+    }
+    Ok(FrontView(owner: open.owner, connection: open.challenge.peer.connection, subscription, slot))
+}
+
 fn front_view(
     h: Host,
     open: FrontOpen,
     frame: runner.Frame,
     now_ms: u64,
 ) -> Result[FrontView, Refused] waits {
-    let Subscribe(subscription, slot, ..) = view frame else {
-        return Error(Unknown)
-    }
     front_dispatch(h, open, Some(clone(frame)), now_ms)?
-    Ok(FrontView(owner: open.owner, connection: open.challenge.peer.connection, subscription, slot))
+    front_view_checked(open, frame)
 }
 
-fn front_view_output(
-    h: Host,
+fn front_view_output_checked(
     open: FrontOpen,
     held: FrontView,
     group: runner.Group,
-    now_ms: u64,
-) -> Result[(), Refused] waits {
-    front_dispatch(h, open, None, now_ms)?
+) -> Result[(), Refused] {
     let Some(proof) = view open.proof else {
         return Error(Unknown)
     }
@@ -768,4 +827,15 @@ fn front_view_output(
         return Error(Denied("view no longer permitted"))
     }
     Ok(())
+}
+
+fn front_view_output(
+    h: Host,
+    open: FrontOpen,
+    held: FrontView,
+    group: runner.Group,
+    now_ms: u64,
+) -> Result[(), Refused] waits {
+    front_dispatch(h, open, None, now_ms)?
+    front_view_output_checked(open, held, group)
 }

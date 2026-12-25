@@ -13,6 +13,9 @@ pub type Input: send =
     | Wrote(u64, u64)
     | LinkJoined(Socket)
     | LinkAsked(u64, Bytes)
+    | OperatorClaimed(u64, ReadHalf, WriteHalf, Bytes)
+    | OperatorPairAsked(u64, Bytes, Bytes, Sender[Option[Bytes]])
+    | OperatorOfferClosed(u64)
     | PlacementReply(u64, operator.Answer)
     | JournalJoined(u64, ReadHalf, WriteHalf)
     | AppWriteAsked(runner.steps.WriteRequest)
@@ -54,41 +57,86 @@ pub fn step(
     take input: Input,
     now: Now,
 ) -> List[launcher.Request] waits {
-    let quiet = link_quiet(mut h, input)
     let journal_poll = match input {
         JournalAsked(_, Next, _) => true,
         _ => false,
     }
-    let out = match take input {
-        Got(take e) => event(mut h, take e, now),
-        DueAt(_) => tick(mut h, now),
-        RetryAt(_) => tick(mut h, now),
-        CollectTick => match collect(mut h) {
-            Ok(take reqs) => take reqs,
-            Error(_) => list.new()
+    let (quiet, out): (bool, List[launcher.Request]) = match take input {
+        Asked(conn, take principal, take body) => {
+            let decoded = classify_ask(body)
+            let is_quiet = match view decoded {
+                Some(classified) => {
+                    if classified.quiet {
+                        map.insert(mut h.link_conns, conn, true)
+                        true
+                    } else {
+                        false
+                    }
+                },
+                None => {
+                    map.insert(mut h.link_conns, conn, true)
+                    true
+                },
+            }
+            (is_quiet, asked_decoded(mut h, conn, principal, take decoded, now))
         },
-        Asked(conn, principal, body) => asked(mut h, conn, principal, body, now),
-        AppWriteAsked(take request) => {
-            app_writer(mut h, take request, now)
-            list.new()
+        LinkAsked(conn, take body) => {
+            let decoded = classify_ask(body)
+            let is_quiet = match view decoded {
+                Some(classified) => {
+                    if classified.quiet {
+                        map.insert(mut h.link_conns, conn, true)
+                        true
+                    } else {
+                        false
+                    }
+                },
+                None => {
+                    map.insert(mut h.link_conns, conn, true)
+                    true
+                },
+            }
+            (is_quiet, link_asked_decoded(mut h, conn, take decoded, now))
         },
-        JournalAsked(
-            session,
-            take request,
-            take reply,
-        ) => journal_request(mut h, session, take request, take reply, now.mono_ns),
-        PlacementReply(conn, take reply) => {
-            say(mut h, conn, take reply, true)
-            list.new()
+        take other => {
+            let is_quiet = link_quiet(mut h, other)
+            let reqs = match take other {
+                Got(take e) => event(mut h, take e, now),
+                DueAt(_) => tick(mut h, now),
+                RetryAt(_) => tick(mut h, now),
+                CollectTick => match collect(mut h) {
+                    Ok(take reqs) => take reqs,
+                    Error(_) => list.new(),
+                },
+                AppWriteAsked(take request) => {
+                    app_writer(mut h, take request, now)
+                    list.new()
+                },
+                JournalAsked(
+                    session,
+                    take request,
+                    take reply,
+                ) => journal_request(mut h, session, take request, take reply, now.mono_ns),
+                PlacementReply(conn, take reply) => {
+                    say(mut h, conn, take reply, true)
+                    list.new()
+                },
+                HungUp(conn) => detach(mut h, conn),
+                Flushed(conn) => detach(mut h, conn),
+                Wrote(_, _)
+                    | TendDue
+                    | Lost
+                    | MalformedEvent(_)
+                    | Joined(_)
+                    | LinkJoined(_)
+                    | OperatorClaimed(_, _, _, _)
+                    | OperatorPairAsked(_, _, _, _)
+                    | OperatorOfferClosed(_)
+                    | JournalJoined(_, _, _) => list.new(),
+                Asked(..) | LinkAsked(..) => list.new(),
+            }
+            (is_quiet, take reqs)
         },
-        LinkAsked(conn, body) => link_asked(mut h, conn, body, now),
-        HungUp(conn) => detach(mut h, conn),
-        Flushed(conn) => detach(mut h, conn),
-        Wrote(_, _) | TendDue => list.new(),
-        Lost | MalformedEvent(_) => list.new(),
-        Joined(_) => list.new(),
-        LinkJoined(_) => list.new(),
-        JournalJoined(_, _, _) => list.new(),
     }
     let journal_idle = journal_poll
         && list.len(out) == 0u64
@@ -104,43 +152,20 @@ pub fn step(
     take out
 }
 
-/// Whether an input can show the Fleet link nothing new. Anything not named here
-/// counts as a change.
 fn link_quiet(mut h: Host, input: Input) -> bool {
     match input {
-        Asked(conn, _, body) | LinkAsked(conn, body) => {
-            match operator.decode_ask(body) {
-                Some(ask) => match ask {
-                    LinkWaitAsk(_)
-                        | NodeAsk
-                        | PlaceNeedAsk(_)
-                        | PlacesNeedAsk(_)
-                        | RegistrationAsk(_)
-                        | RegistrationDueAsk(_)
-                        | StreamNeedAsk(_)
-                        | HorizonTimeNeedAsk
-                        | HorizonReleaseNeedAsk
-                        | ExecutionNeedAsk
-                        | ExecutionApprovalNeedAsk
-                        | ForkSeatNeedAsk(_)
-                        | ForkSourceNeedAsk(_)
-                        | CutPinNeedAsk(_) => {
-                        map.insert(mut h.link_conns, conn, true)
-                        true
-                    },
-                    _ => false,
-                },
-                None => {
-                    map.insert(mut h.link_conns, conn, true)
-                    true
-                },
-            }
-        },
         HungUp(conn) => map.contains(h.link_conns, conn),
         Flushed(conn) => option.is_some(map.remove(mut h.link_conns, conn)),
         RetryAt(at) => operator.link_until(h.link_work) == Some(at),
         JournalAsked(_, Lookup(_), _) => true,
-        Wrote(_, _) | TendDue | Joined(_) | LinkJoined(_) | JournalJoined(_, _, _) => true,
+        Wrote(_, _)
+            | TendDue
+            | Joined(_)
+            | LinkJoined(_)
+            | OperatorClaimed(_, _, _, _)
+            | OperatorPairAsked(_, _, _, _)
+            | OperatorOfferClosed(_)
+            | JournalJoined(_, _, _) => true,
         _ => false,
     }
 }
@@ -538,7 +563,7 @@ fn local_remove_turn[E: inert](
     dequeue(mut h, name)
     let mut out: List[launcher.Request] = list.new()
     if gone {
-        let _ = map.remove(mut h.vol, name)
+        vol_remove(mut h, name)
         ask_deletion(mut h, name, mut out)
         list.push(mut out, Close(group_of(name, g.incarnation)))
     } else {
@@ -1519,7 +1544,7 @@ fn local_finish_retire(
         }
         return
     }
-    let _ = map.remove(mut h.vol, name)
+    vol_remove(mut h, name)
     clear_parked_bytes(mut h, name)
     if let Delete = disposition {
         send_deletion(mut h, name, mut out)

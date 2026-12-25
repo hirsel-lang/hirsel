@@ -80,7 +80,8 @@ type ExportEmit = scoped fn(u8, Bytes) -> Result[(), Exit] waits
 
 type ExportHasher {
     hasher: std.sha256.Sha256,
-    size: u64
+    size: u64,
+    pending: Bytes,
 }
 
 fn export_format_name(format: ExportFormat) -> String {
@@ -147,10 +148,10 @@ fn export_part_name(index: u64, part: u64, format: ExportFormat) -> String {
 
 fn export_sink_open(send: ExportEmit, name: String) -> Result[ExportHasher, Exit] waits {
     send(RECORD_FILE, string.as_bytes(name))?
-    Ok(ExportHasher(hasher: std.sha256.start(), size: 0))
+    Ok(ExportHasher(hasher: std.sha256.start(), size: 0, pending: list.with_capacity(EXPORT_CHUNK)))
 }
 
-fn export_sink_write(
+fn export_sink_emit(
     send: ExportEmit,
     mut sink: ExportHasher,
     data: Bytes,
@@ -166,6 +167,42 @@ fn export_sink_write(
         let end = order.min(at + EXPORT_CHUNK, total)
         send(RECORD_DATA, clone(list.slice(data, at, end)))?
         at = end
+    }
+    Ok(())
+}
+
+fn export_sink_flush(send: ExportEmit, mut sink: ExportHasher) -> Result[(), Exit] waits {
+    if list.len(sink.pending) == 0 {
+        return Ok(())
+    }
+    let chunk = replace(mut sink.pending, list.with_capacity(EXPORT_CHUNK))
+    let total = list.len(chunk)
+    std.sha256.add(mut sink.hasher, chunk, 0, total)
+    sink.size += total
+    send(RECORD_DATA, chunk)
+}
+
+fn export_sink_write(
+    send: ExportEmit,
+    mut sink: ExportHasher,
+    data: Bytes,
+) -> Result[(), Exit] waits {
+    let total = list.len(data)
+    if total == 0 {
+        return Ok(())
+    }
+    if list.len(sink.pending) == 0 && total >= EXPORT_CHUNK {
+        return export_sink_emit(send, mut sink, data)
+    }
+    let mut at = 0u64
+    while at < total {
+        let room = EXPORT_CHUNK - list.len(sink.pending)
+        let take_len = order.min(room, total - at)
+        list.append(mut sink.pending, list.slice(data, at, at + take_len))
+        at += take_len
+        if list.len(sink.pending) >= EXPORT_CHUNK {
+            export_sink_flush(send, mut sink)?
+        }
     }
     Ok(())
 }
@@ -660,6 +697,7 @@ fn export_part_finish(
     let ExportPart(part, sink, path, rows) = take part
     let mut out = take sink
     export_sink_write(send, mut out, parquet.finish_part(take part))?
+    export_sink_flush(send, mut out)?
     let size = out.size
     let digest = std.digest.to_hex(std.sha256.finish(out.hasher))
     Ok(ExportFileReceipt(path: take path, rows, size, sha256: take digest))
@@ -894,7 +932,9 @@ fn export_write_collection(
         let receipt = export_part_finish(send, take cur)?
         list.push(mut files, take receipt)
     }
-    if let Some(take s) = take text_sink {
+    if let Some(take s0) = take text_sink {
+        let mut s = take s0
+        export_sink_flush(send, mut s)?
         let size = s.size
         let digest = std.digest.to_hex(std.sha256.finish(s.hasher))
         list.push(
@@ -1006,7 +1046,8 @@ fn export_full_with_id(
     }
     let manifest = export_manifest_json(store_id, a.format, boundary, None, a.scope, receipts)
     let mut sink = export_sink_open(send, "manifest.json")?
-    export_sink_write(send, mut sink, string.as_bytes(manifest))
+    export_sink_write(send, mut sink, string.as_bytes(manifest))?
+    export_sink_flush(send, mut sink)
 }
 
 fn session_catalog(
@@ -1176,5 +1217,6 @@ fn export_since(
         receipts,
     )
     let mut sink = export_sink_open(send, "manifest.json")?
-    export_sink_write(send, mut sink, string.as_bytes(manifest))
+    export_sink_write(send, mut sink, string.as_bytes(manifest))?
+    export_sink_flush(send, mut sink)
 }

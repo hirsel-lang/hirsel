@@ -21,6 +21,14 @@ pub fn routing_table(h: Host) -> Result[List[Route], Refused] waits {
 
 fn routes_at(h: Host, snap: store.Snapshot) -> Result[List[Route], Refused] waits {
     let reader = st(store.reader(h.db))?
+    routes_at_in(h, reader, snap)
+}
+
+fn routes_at_in(
+    h: Host,
+    reader: store.Reader,
+    snap: store.Snapshot,
+) -> Result[List[Route], Refused] waits {
     let mut rows = st(store.find(reader, snap, h.t.routed_groups, Unbounded, Unbounded))?
     let mut routes: List[Route] = list.new()
     while let Some((take name, take row)) = st(store.next(reader, mut rows))? {
@@ -260,12 +268,12 @@ fn check_front_registration(
     Ok(())
 }
 
-fn append_birth_routes(
+fn append_birth_routes_in(
     h: Host,
+    reader: store.Reader,
     snap: store.Snapshot,
     mut rows: List[runner.EdgeFeedRow],
 ) -> Result[(), Refused] waits {
-    let reader = st(store.reader(h.db))?
     let mut configs = st(store.scan(reader, snap, h.t.place_configs, Unbounded, Unbounded))?
     let mut origins: Map[Bytes, u64] = map.new()
     while let Some((id, config)) = st(store.next(reader, mut configs))? {
@@ -360,7 +368,10 @@ fn append_birth_routes(
 
 fn edge_routes_bytes(h: Host) -> Option[Bytes] waits {
     let snap = store.snapshot(h.db)
-    let Ok(routes) = routes_at(h, snap) else {
+    let Ok(reader) = store.reader(h.db) else {
+        return None
+    }
+    let Ok(routes) = routes_at_in(h, reader, snap) else {
         return None
     }
     let mut rows: List[runner.EdgeFeedRow] = list.new()
@@ -382,7 +393,7 @@ fn edge_routes_bytes(h: Host) -> Option[Bytes] waits {
             )
         }
     }
-    if let Error(_) = append_birth_routes(h, snap, mut rows) {
+    if let Error(_) = append_birth_routes_in(h, reader, snap, mut rows) {
         return None
     }
     runner
@@ -797,7 +808,7 @@ fn front_reserve(
         incarnation: row.services[at].incarnation,
         publication: row.services[at].publication,
     )
-    let (service, _, wake) = approved_service(h, scope, peer)?
+    let (service, _, wake) = approved_service_cached(mut h, scope, peer)?
     let generation = match serving_ready(h, peer.birth) {
         Some(gen) => gen,
         None if wake => 0u64,
@@ -841,8 +852,49 @@ pub fn wire_challenge(open: FrontOpen) -> (launcher.Child, places.Admission, run
     (clone(open.issuer), clone(open.admission), clone(open.challenge))
 }
 
-fn front_current(h: Host, open: FrontOpen, now_ms: u64) -> Result[(GroupRow, bool), Refused] waits {
-    let (service, group, wake) = approved_service(h, open.scope, open.challenge.peer)?
+fn approved_service_key(
+    scope: ServiceScope,
+    peer: runner.WirePeer,
+) -> ((String, u64, String, String, u64, u64), runner.WirePeer) {
+    (
+        (
+            string.from(scope.class.root),
+            scope.class.generation,
+            string.from(scope.class.param),
+            string.from(scope.birth),
+            scope.incarnation,
+            scope.publication,
+        ),
+        clone(peer),
+    )
+}
+
+fn approved_service_cached(
+    mut h: Host,
+    scope: ServiceScope,
+    peer: runner.WirePeer,
+) -> Result[(BirthService, GroupRow, bool), Refused] waits {
+    ensure_serving_cache(mut h)
+    let key = approved_service_key(scope, peer)
+    if let Some(found) = map.get(h.serving_cache.approved, key) {
+        return clone(found)
+    }
+    let result = approved_service(h, scope, peer)
+    if map.len(h.serving_cache.approved) >= 256u64 {
+        h.serving_cache.approved = map.new()
+    }
+    map.insert(mut h.serving_cache.approved, take key, clone(result))
+    take result
+}
+
+fn front_current_with(
+    h: Host,
+    open: FrontOpen,
+    now_ms: u64,
+    service: BirthService,
+    take group: GroupRow,
+    wake: bool,
+) -> Result[(GroupRow, bool), Refused] {
     if !list.contains(service.owners, open.owner) || now_ms >= open.challenge.deadline_ms {
         return Error(Denied("opening expired or ended"))
     }
@@ -865,6 +917,46 @@ fn front_current(h: Host, open: FrontOpen, now_ms: u64) -> Result[(GroupRow, boo
         }
     }
     Ok((take group, wake))
+}
+
+fn front_current(h: Host, open: FrontOpen, now_ms: u64) -> Result[(GroupRow, bool), Refused] waits {
+    let (service, take group, wake) = approved_service(h, open.scope, open.challenge.peer)?
+    front_current_with(h, open, now_ms, service, take group, wake)
+}
+
+fn front_current_cached(
+    mut h: Host,
+    open: FrontOpen,
+    now_ms: u64,
+) -> Result[(GroupRow, bool), Refused] waits {
+    let (
+        service,
+        take group,
+        wake,
+    ) = approved_service_cached(mut h, open.scope, open.challenge.peer)?
+    front_current_with(h, open, now_ms, service, take group, wake)
+}
+
+fn front_dispatch_cached(
+    mut h: Host,
+    open: FrontOpen,
+    input: Option[runner.Frame],
+    now_ms: u64,
+) -> Result[(), Refused] waits {
+    let _ = front_current_cached(mut h, open, now_ms)?
+    let Some(proof) = view open.proof else {
+        return Error(Unknown)
+    }
+    if !open.attached {
+        return Error(Denied("Wire not attached"))
+    }
+    if let Some(frame) = view input {
+        if !runner.wire_input_allowed(proof.rights, frame)
+            || !front_selected_input(open, proof, frame) {
+            return Error(Denied("operation outside Wire permission"))
+        }
+    }
+    Ok(())
 }
 
 // The trusted relay supplies the stamped responder and slot, never a peer assertion.
@@ -890,7 +982,7 @@ pub fn front_decide(
         || !runner.wire_decision_matches(open.challenge, decision, open.proof, now.wall_ms) {
         return Error(Denied("unmatched Hub decision"))
     }
-    let (group, wake) = front_current(h, open, now.wall_ms)?
+    let (group, wake) = front_current_cached(mut h, open, now.wall_ms)?
     let selected = front_selection(h, open, decision)?
     let cold = open.challenge.generation == 0u64
     if cold && (!wake || option.is_some(open.proof)) {
@@ -1011,7 +1103,7 @@ pub fn front_child_wake(
         || open.owner.instance != 0u64 {
         return Error(Denied("not a cold child-managed opening"))
     }
-    let (group, wake) = front_current(h, open, now.wall_ms)?
+    let (group, wake) = front_current_cached(mut h, open, now.wall_ms)?
     if !wake {
         return Error(Denied("public wake denied"))
     }

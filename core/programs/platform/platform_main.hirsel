@@ -212,14 +212,107 @@ fn pair_operator_stream(
     }
 }
 
+type OfferSeed: send {
+    id: u64,
+    net: Net,
+    clock: Clock,
+    slot: u64,
+    key: Bytes,
+    pairing: bool,
+    reply_limit: u64,
+    to: Sender[platform.Input],
+}
+
+fn claim_operator_offer(take seed: OfferSeed) -> () waits {
+    let OfferSeed(
+        id,
+        net: n,
+        clock: c,
+        slot,
+        key: take key,
+        pairing,
+        reply_limit,
+        to: take to,
+    ) = take seed
+    let Ok(take relay) = host.connect_unix(n, CATALOG_NET, "launcher-operator.sock", Never) else {
+        let _ = channel.send(to, OperatorOfferClosed(id))
+        return
+    }
+    let (take rd, take wr) = net.split(take relay)
+    let mut writer = take wr
+    let mut claim: Bytes = list.new()
+    if let Error(_) = std.codec.encode(std.codec.of_u64(), mut claim, slot) {
+        let _ = channel.send(to, OperatorOfferClosed(id))
+        return
+    }
+    if !operator.send_frame(mut writer, claim, Never) {
+        let _ = channel.send(to, OperatorOfferClosed(id))
+        return
+    }
+    if !pairing {
+        let _ = channel.send(to, OperatorClaimed(id, take rd, take writer, take key))
+        return
+    }
+    let mut reader = take rd
+    let until: Until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    if let Some(take offer) = runner.read_frame(mut reader, 40, until) {
+        if let Some(
+            reply,
+        ) = operator.encode_answer(OperatorKeyAnswer(clone(key), true), reply_limit) {
+            let (
+                confirm_tx,
+                confirm_rx,
+            ): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1u64)
+            if let Ok(
+                (),
+            ) = channel.send(to, OperatorPairAsked(id, take key, take offer, take confirm_tx)) {
+                if let Ok(Some(confirmed)) = channel.receive(confirm_rx) {
+                    if operator.send_frame(mut writer, confirmed, until) {
+                        let _ = operator.send_frame(mut writer, reply, until)
+                    }
+                }
+            }
+        }
+    }
+    let _ = channel.send(to, OperatorOfferClosed(id))
+}
+
+fn write_launcher(
+    take output: WriteHalf,
+    take rx: Receiver[launcher.Request],
+    take to: Sender[platform.Input],
+) -> () waits {
+    let mut w = take output
+    let codec: std.codec.Codec[launcher.Request] = std.codec.of()
+    while let Ok(take req) = channel.receive(rx) {
+        let mut body: Bytes = list.new()
+        if let Error(_) = std.codec.encode(codec, mut body, req) {
+            let _ = channel.send(to, Lost)
+            return
+        }
+        if !launcher.send_frame(mut w, body, Never) {
+            let _ = channel.send(to, Lost)
+            return
+        }
+    }
+}
+
+fn queue_launcher(to: Sender[launcher.Request], take r: launcher.Request) -> bool waits {
+    result.is_ok(channel.send(to, take r))
+}
+
 fn joining(i: platform.Input) -> bool {
     match i {
         Joined(_) => true,
         LinkJoined(_) => true,
-        Got(OperatorOffer(_, _, _)) => true,
+        OperatorClaimed(_, _, _, _) => true,
         _ => false,
     }
 }
+
+const MAX_OFFER_TASKS: u64 = 32u64
+
+const OPERATOR_PIPELINE: u64 = 16u64
 
 const READER_BYTES: u64 = 17825792u64
 
@@ -242,44 +335,67 @@ fn stop_reading(mut c: Conn) waits {
     }
 }
 
-fn send_request(mut output: WriteHalf, r: launcher.Request) -> bool waits {
-    let codec: std.codec.Codec[launcher.Request] = std.codec.of()
-    let mut body: Bytes = list.new()
-    if let Error(_) = std.codec.encode(codec, mut body, r) {
-        return false
-    }
-    launcher.send_frame(mut output, body, Never)
-}
-
 fn send_pending(mut h: platform.Host, mut c: Conn, clock: Clock) waits {
-    if c.busy {
+    if option.is_some(c.disclosure) {
+        if c.busy {
+            return
+        }
+        if list.len(c.ready) == 0u64 {
+            c.ready = replace(mut c.incoming, list.new())
+            list.reverse(mut c.ready)
+        }
+        if let Some(take frame) = list.pop(mut c.ready) {
+            if let Some(revision) = view c.disclosure {
+                let allowed = match view c.wire_key {
+                    Some(
+                        key,
+                    ) => platform.delegate_can_emit(mut h, key, revision, host.wall_ms(clock)),
+                    None => false,
+                }
+                if !allowed {
+                    c.frames = None
+                    c.closing = true
+                    list.clear(mut c.ready)
+                    list.clear(mut c.incoming)
+                    return
+                }
+            }
+            if let Some(writer) = c.frames {
+                if let Ok(()) = channel.try_send(writer, take frame) {
+                    c.busy = true
+                }
+            }
+        } else if c.closing {
+            c.frames = None
+        }
         return
     }
-    if list.len(c.ready) == 0u64 {
-        c.ready = replace(mut c.incoming, list.new())
-        list.reverse(mut c.ready)
-    }
-    if let Some(take frame) = list.pop(mut c.ready) {
-        if let Some(revision) = view c.disclosure {
-            let allowed = match view c.wire_key {
-                Some(key) => platform.delegate_can_emit(mut h, key, revision, host.wall_ms(clock)),
-                None => false,
-            }
-            if !allowed {
+    loop {
+        if list.len(c.ready) == 0u64 {
+            c.ready = replace(mut c.incoming, list.new())
+            list.reverse(mut c.ready)
+        }
+        let Some(take frame) = list.pop(mut c.ready) else {
+            if c.closing {
                 c.frames = None
-                c.closing = true
-                list.clear(mut c.ready)
-                list.clear(mut c.incoming)
-                return
             }
+            return
         }
-        if let Some(writer) = c.frames {
-            if let Ok(()) = channel.try_send(writer, take frame) {
+        let Some(writer) = c.frames else {
+            return
+        }
+        match channel.try_send(writer, take frame) {
+            Ok(()) => (),
+            Error(Full(take held)) => {
+                list.push(mut c.ready, take held)
                 c.busy = true
-            }
+                return
+            },
+            Error(Closed(_)) => {
+                c.frames = None
+                return
+            },
         }
-    } else if c.closing {
-        c.frames = None
     }
 }
 
@@ -602,8 +718,19 @@ fn serve_catalog(
         Error(_) => return Error(Exit(status: 74u8))
     }
     let (take input, take output) = net.split(take socket)
-    let mut w = take output
     let (to, from): (Sender[platform.Input], Receiver[platform.Input]) = channel.new(64u64)
+    let (
+        launcher_tx,
+        launcher_rx,
+    ): (Sender[launcher.Request], Receiver[launcher.Request]) = channel.new(512u64)
+    let writing_launcher = task.spawn(
+        tasks,
+        bytes 2097152u64,
+        take output,
+        take launcher_rx,
+        channel.sender(to),
+        write_launcher,
+    )
     let reading = task.spawn(tasks, bytes 33554432u64, take input, channel.sender(to), read_events)
     let link_listener = match host.listen_unix(n, CATALOG_NET, LINK_SOCKET, 16u16) {
         Ok(take l) => take l,
@@ -638,6 +765,8 @@ fn serve_catalog(
     let operators = channel.sender(to)
     let mut conns: Map[u64, Conn] = map.new()
     let mut next_conn = 1u64
+    let mut offer_tasks: Map[u64, Task[()]] = map.new()
+    let mut next_offer = 1u64
     let mut journal_pending: Map[u64, (ReadHalf, WriteHalf)] = map.new()
     let mut journal_connected: Option[u64] = None
     let mut journal_active: Option[Task[()]] = None
@@ -660,8 +789,8 @@ fn serve_catalog(
     )
     let mut driving = platform.driver(tasks, c, take to)
     let mut sent = true
-    for req in hello {
-        sent = sent && send_request(mut w, req)
+    for take req in hello {
+        sent = sent && queue_launcher(launcher_tx, take req)
     }
     platform.settle(mut driving, mut h)
     while sent {
@@ -674,6 +803,64 @@ fn serve_catalog(
                 }
                 let _ = stderr.write(err, take line)
                 break
+            },
+            Ok(Wrote(conn, written)) => {
+                if let Some(take live) = map.remove(mut conns, conn) {
+                    let mut open = take live
+                    open.queued_bytes -= written
+                    open.busy = false
+                    send_pending(mut h, mut open, c)
+                    map.insert(mut conns, conn, take open)
+                }
+                continue
+            },
+            Ok(Got(OperatorOffer(slot, take key, pairing))) => {
+                if map.len(offer_tasks) < MAX_OFFER_TASKS {
+                    let offer_id = next_offer
+                    next_offer += 1u64
+                    if let Ok(
+                        take worker,
+                    ) = task.try_spawn(
+                        tasks,
+                        bytes 1048576u64,
+                        OfferSeed(
+                            id: offer_id,
+                            net: n,
+                            clock: c,
+                            slot,
+                            key: take key,
+                            pairing,
+                            reply_limit: platform.reply_limit_of(policy),
+                            to: channel.sender(operators),
+                        ),
+                        claim_operator_offer,
+                    ) {
+                        map.insert(mut offer_tasks, offer_id, take worker)
+                    }
+                }
+                continue
+            },
+            Ok(OperatorPairAsked(_, take key, take offer, take confirm_tx)) => {
+                let confirmed = match platform.pair_operator_offer(
+                    mut h,
+                    key,
+                    offer,
+                    host.wall_ms(c) / 1000,
+                ) {
+                    Ok(take raw) => Some(take raw),
+                    Error(_) => None,
+                }
+                let _ = channel.try_send(confirm_tx, take confirmed)
+                if platform.sync_failed(h) {
+                    break
+                }
+                continue
+            },
+            Ok(OperatorOfferClosed(offer_id)) => {
+                if let Some(take done) = map.remove(mut offer_tasks, offer_id) {
+                    let _ = task.join(take done)
+                }
+                continue
             },
             Ok(JournalJoined(session, take rd, take wr)) => {
                 if journal_connected == Some(session) {
@@ -708,42 +895,11 @@ fn serve_catalog(
                         let (take rd, take wr) = net.split(take s)
                         (take rd, take wr, FleetRelay)
                     },
-                    Got(OperatorOffer(slot, take key, pairing)) => {
-                        let Ok(
-                            take relay,
-                        ) = host.connect_unix(
-                            n,
-                            CATALOG_NET,
-                            "launcher-operator.sock",
-                            Never,
-                        ) else {
-                            continue
+                    OperatorClaimed(offer_id, take rd, take wr, take key) => {
+                        if let Some(take done) = map.remove(mut offer_tasks, offer_id) {
+                            let _ = task.join(take done)
                         }
-                        let (take rd, take wr) = net.split(take relay)
-                        let mut writer = take wr
-                        let mut claim: Bytes = list.new()
-                        if let Error(_) = std.codec.encode(std.codec.of_u64(), mut claim, slot) {
-                            continue
-                        }
-                        if !operator.send_frame(mut writer, claim, Never) {
-                            continue
-                        }
-                        if pairing {
-                            let mut reader = take rd
-                            pair_operator_stream(
-                                mut h,
-                                key,
-                                mut reader,
-                                mut writer,
-                                c,
-                                platform.reply_limit_of(policy),
-                            )
-                            if platform.sync_failed(h) {
-                                break
-                            }
-                            continue
-                        }
-                        (take rd, take writer, Authenticated(Key(take key)))
+                        (take rd, take wr, Authenticated(Key(take key)))
                     },
                     _ => continue,
                 }
@@ -753,7 +909,10 @@ fn serve_catalog(
                     Authenticated(Key(key)) => Some(clone(key)),
                     _ => None,
                 }
-                let (frames, queue): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
+                let (
+                    frames,
+                    queue,
+                ): (Sender[Bytes], Receiver[Bytes]) = channel.new(OPERATOR_PIPELINE)
                 let Ok(
                     take reader,
                 ) = task.try_spawn(
@@ -817,15 +976,6 @@ fn serve_catalog(
                 let Conn(writing: take done, ..) = take ending
                 let _ = task.join(take done)
             },
-            Wrote(conn, written) => {
-                if let Some(take live) = map.remove(mut conns, conn) {
-                    let mut open = take live
-                    open.queued_bytes -= written
-                    open.busy = false
-                    send_pending(mut h, mut open, c)
-                    map.insert(mut conns, conn, take open)
-                }
-            },
             _ => (),
         }
         let reconciled = match next {
@@ -869,8 +1019,8 @@ fn serve_catalog(
             },
             None => (),
         }
-        for req in reqs {
-            sent = sent && send_request(mut w, req)
+        for take req in reqs {
+            sent = sent && queue_launcher(launcher_tx, take req)
         }
         if reconciled {
             if let Some(take op_listener) = replace(mut operator_listener, None) {
@@ -900,8 +1050,8 @@ fn serve_catalog(
                 ))
             }
         }
-        for req in answer(mut h, mut conns, c, platform.reply_limit_of(policy)) {
-            sent = sent && send_request(mut w, req)
+        for take req in answer(mut h, mut conns, c, platform.reply_limit_of(policy)) {
+            sent = sent && queue_launcher(launcher_tx, take req)
         }
         if let Some(take line) = platform.bucket_log_line(mut h, host.mono_ns(c)) {
             let _ = stderr.write(err, take line)
@@ -928,12 +1078,16 @@ fn serve_catalog(
     if let Some(take l_acc) = take link_accepting {
         let _ = task.cancel_join(take l_acc)
     }
+    for take (_, take offer_worker) in take offer_tasks {
+        let _ = task.cancel_join(take offer_worker)
+    }
     for take (_, take live) in take conns {
         let mut ending = take live
         stop_reading(mut ending)
         let Conn(writing: take writing, ..) = take ending
         let _ = task.cancel_join(take writing)
     }
+    let _ = task.cancel_join(take writing_launcher)
     let _ = task.cancel_join(take reading)
     let _ = platform.close(take h)
     Error(Exit(status: 75u8))

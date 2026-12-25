@@ -5,15 +5,103 @@ pub type Sent: send {
     observed_mono_ns: Option[u64]
 }
 
+type AskAudience = LinkOnlyAsk | LocalOrLinkAsk | SharedFleetAsk | OperatorOnlyAsk
+
+type ClassifiedAsk {
+    ask: operator.Ask,
+    audience: AskAudience,
+    quiet: bool,
+}
+
+fn classify_ask(body: Bytes) -> Option[ClassifiedAsk] {
+    let Some(take ask) = operator.decode_ask(body) else {
+        return None
+    }
+    let quiet = match ask {
+        LinkWaitAsk(_)
+            | NodeAsk
+            | PlaceNeedAsk(_)
+            | PlacesNeedAsk(_)
+            | RegistrationAsk(_)
+            | RegistrationDueAsk(_)
+            | StreamNeedAsk(_)
+            | HorizonTimeNeedAsk
+            | HorizonReleaseNeedAsk
+            | ExecutionNeedAsk
+            | ExecutionApprovalNeedAsk
+            | ForkSeatNeedAsk(_)
+            | ForkSourceNeedAsk(_)
+            | CutPinNeedAsk(_) => true,
+        _ => false,
+    }
+    let audience = match ask {
+        ExecutionNeedAsk
+            | ExecutionDeliverAsk(_)
+            | ExecutionApprovalNeedAsk
+            | ExecutionApprovalAsk(_)
+            | HorizonTimeNeedAsk
+            | HorizonTimeDeliverAsk(..)
+            | ReaderPlanAsk(..)
+            | RouteOrderAsk(..) => LinkOnlyAsk,
+        HorizonReleaseNeedAsk
+            | HorizonReleaseReplyAsk(..)
+            | PlacesNeedAsk(_)
+            | PlacesAnsweredAsk(..)
+            | ForkSourceNeedAsk(_)
+            | ForkSourceObservedAsk(..)
+            | CutPinNeedAsk(_)
+            | CutPinReplyAsk(..)
+            | ForkSeatNeedAsk(_)
+            | ForkReserveReplyAsk(..)
+            | ForkAbortReplyAsk(..)
+            | ForkInspectionReplyAsk(..)
+            | ForkFinishReplyAsk(..) => LocalOrLinkAsk,
+        RemoveAsk(..)
+            | FenceGenesisAsk(..)
+            | RegistrationAsk(_)
+            | StreamNeedAsk(_)
+            | StreamNonUseAsk(..)
+            | StreamClearAsk(..)
+            | StreamGrantAsk(_)
+            | NodeAsk
+            | AssignAsk(..)
+            | MoveAsk(..)
+            | PlaceNeedAsk(_)
+            | PlaceRefusedAsk(_)
+            | RegistrationDueAsk(_)
+            | RegistrationDoneAsk(_)
+            | HorizonPoliciesAsk(..)
+            | LinkWaitAsk(_) => SharedFleetAsk,
+        _ => OperatorOnlyAsk,
+    }
+    Some(ClassifiedAsk(ask: take ask, audience, quiet))
+}
+
 pub fn link_asked(mut h: Host, conn: u64, body: Bytes, now: Now) -> List[launcher.Request] waits {
+    link_asked_decoded(mut h, conn, classify_ask(body), now)
+}
+
+fn link_asked_decoded(
+    mut h: Host,
+    conn: u64,
+    take decoded: Option[ClassifiedAsk],
+    now: Now,
+) -> List[launcher.Request] waits {
     h.clock_s = now.wall_ms / 1000u64
     h.observed_ms = now.wall_ms
     h.observed_mono_ns = now.mono_ns
     let mut out: List[launcher.Request] = list.new()
-    if let Some(ask) = operator.decode_ask(body) {
-        fleet_operator(mut h, conn, ask, now, mut out)
-    } else {
-        refuse(mut h, conn, DeniedClass, "the Fleet link listener answers only its relay")
+    match take decoded {
+        Some(
+            ClassifiedAsk(
+                ask: take ask,
+                audience: LinkOnlyAsk | LocalOrLinkAsk | SharedFleetAsk,
+                ..,
+            ),
+        ) => {
+            fleet_operator(mut h, conn, ask, now, mut out)
+        },
+        _ => refuse(mut h, conn, DeniedClass, "the Fleet link listener answers only its relay"),
     }
     notify(mut h)
     drain_later(mut h, mut out)
@@ -73,7 +161,7 @@ fn fleet_operator(
             answer_observation(mut h, conn, take observed)
         },
         NodeAsk => {
-            let observed = node_view(h)
+            let observed = node_view(mut h)
             answer_observation(mut h, conn, take observed)
         },
         AssignAsk(
@@ -109,7 +197,7 @@ fn fleet_operator(
                     for launch in assigned_launches {
                         list.push(mut out, clone(launch))
                     }
-                    node_view(h)
+                    node_view(mut h)
                 },
                 Error(e) => Error(clone(e)),
             }
@@ -149,7 +237,7 @@ fn fleet_operator(
                     for launch in moved_launches {
                         list.push(mut out, clone(launch))
                     }
-                    node_view(h)
+                    node_view(mut h)
                 },
                 Error(e) => Error(clone(e)),
             }
@@ -427,6 +515,16 @@ pub fn asked(
     body: Bytes,
     now: Now,
 ) -> List[launcher.Request] waits {
+    asked_decoded(mut h, conn, principal, classify_ask(body), now)
+}
+
+fn asked_decoded(
+    mut h: Host,
+    conn: u64,
+    principal: OperatorIdentity,
+    take decoded: Option[ClassifiedAsk],
+    now: Now,
+) -> List[launcher.Request] waits {
     h.clock_s = now.wall_ms / 1000u64
     h.observed_ms = now.wall_ms
     h.observed_mono_ns = now.mono_ns
@@ -461,7 +559,7 @@ pub fn asked(
             },
         }
     }
-    let Some(frame) = operator.decode_ask(body) else {
+    let Some(ClassifiedAsk(ask: take frame, ..)) = take decoded else {
         refuse(mut h, conn, ProtocolClass, "the frame is not one operator request")
         return out
     }
@@ -963,7 +1061,7 @@ pub fn asked(
             let observed = match enroll_turn(mut h, node, seed) {
                 Ok(()) => {
                     start_link(mut h, now.mono_ns, mut out)
-                    node_view(h)
+                    node_view(mut h)
                 },
                 Error(e) => Error(clone(e)),
             }
@@ -1683,12 +1781,19 @@ fn state_answer(d: Bytes, r: RequestRow, p: operator.Phase) -> operator.Answer {
 }
 
 fn notify(mut h: Host) waits {
+    if map.len(h.owners) == 0u64 {
+        return
+    }
     let mut owned: List[(Bytes, u64)] = list.new()
     for (d, conn) in h.owners {
         list.push(mut owned, (clone(d), conn))
     }
+    let Ok(reader) = store.reader(h.db) else {
+        return
+    }
+    let snap = store.snapshot(h.db)
     for (d, conn) in owned {
-        let Ok(Some(r)) = request_row(h, d) else {
+        let Ok(Some(r)) = store.get(reader, snap, h.t.requests, d) else {
             continue
         }
         let p = phase_of(h, d, r)
@@ -1701,7 +1806,7 @@ fn notify(mut h: Host) waits {
             continue
         }
         let done = operator.terminal(p)
-        if let Ok(Some(g)) = group_row(h, r.group.name) {
+        if let Ok(Some(g)) = store.get(reader, snap, h.t.groups, r.group.name) {
             if g.incarnation == r.group.incarnation {
                 let generation = run_gen(h, r.group.name)
                 record_event(

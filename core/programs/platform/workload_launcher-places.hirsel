@@ -36,7 +36,107 @@ type LinkAsk {
 type PlacesSide {
     child: launcher.Child,
     asks: Map[u64, PlacesAsk],
-    held: List[Confirmed]
+    held: Map[(u64, Bytes), Confirmed],
+    held_by_grant: Map[(u64, u64), List[(u64, Bytes)]],
+}
+
+fn ask_deadline_push(mut heap: List[(u64, u64, u64)], due: u64, op: u64, id: u64) {
+    let mut i = list.len(heap)
+    list.push(mut heap, (due, op, id))
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if heap[parent].0 <= heap[i].0 {
+            break
+        }
+        let tmp = heap[parent]
+        heap[parent] = heap[i]
+        heap[i] = tmp
+        i = parent
+    }
+}
+
+fn ask_deadline_pop(mut heap: List[(u64, u64, u64)]) -> Option[(u64, u64, u64)] {
+    let n = list.len(heap)
+    if n == 0u64 {
+        return None
+    }
+    let top = heap[0u64]
+    let last = list.pop(mut heap)
+    if let Some(tail) = last {
+        if list.len(heap) > 0u64 {
+            heap[0u64] = tail
+            let len = list.len(heap)
+            let mut i = 0u64
+            loop {
+                let left = i * 2u64 + 1u64
+                if left >= len {
+                    break
+                }
+                let right = left + 1u64
+                let smallest = if right < len && heap[right].0 < heap[left].0 {
+                    right
+                } else {
+                    left
+                }
+                if heap[i].0 <= heap[smallest].0 {
+                    break
+                }
+                let tmp = heap[i]
+                heap[i] = heap[smallest]
+                heap[smallest] = tmp
+                i = smallest
+            }
+        }
+    }
+    Some(top)
+}
+
+fn ask_deadline_live(l: State, due: u64, op: u64, id: u64) -> bool {
+    let Some(side) = map.get(l.places, op) else {
+        return false
+    }
+    let Some(ask) = map.get(side.asks, id) else {
+        return false
+    }
+    ask.due == Some(due)
+}
+
+fn prune_ask_deadlines(mut l: State) {
+    while !list.is_empty(l.ask_deadlines) {
+        let (due, op, id) = l.ask_deadlines[0u64]
+        if ask_deadline_live(l, due, op, id) {
+            return
+        }
+        let _ = ask_deadline_pop(mut l.ask_deadlines)
+    }
+}
+
+fn held_index_insert(mut side: PlacesSide, grant_id: (u64, u64), take key: (u64, Bytes)) {
+    let mut keys = match map.remove(mut side.held_by_grant, grant_id) {
+        Some(take existing) => take existing,
+        None => list.new(),
+    }
+    if !list.contains(keys, key) {
+        list.push(mut keys, take key)
+    }
+    map.insert(mut side.held_by_grant, grant_id, take keys)
+}
+
+fn held_index_remove(mut side: PlacesSide, grant_id: (u64, u64), key: (u64, Bytes)) {
+    let Some(take mut keys) = map.remove(mut side.held_by_grant, grant_id) else {
+        return
+    }
+    let mut i = 0u64
+    while i < list.len(keys) {
+        if keys[i] == key {
+            let _ = list.swap_remove(mut keys, i)
+            break
+        }
+        i += 1u64
+    }
+    if !list.is_empty(keys) {
+        map.insert(mut side.held_by_grant, grant_id, take keys)
+    }
 }
 
 // The stream and the request that wait for a call's answer.
@@ -268,6 +368,7 @@ fn places_lost(mut l: State, op: u64, mut out: List[Action]) {
             stop_ask(mut l, side.child, op, id, ask, mut out)
         }
         list.push(mut out, ClosePlaces(op))
+        prune_ask_deadlines(mut l)
     }
 }
 
@@ -280,6 +381,8 @@ fn places_frame(mut l: State, op: u64, frame: Bytes, mut out: List[Action]) {
     map.insert(mut l.places, op, take side)
     if !sound {
         places_lost(mut l, op, mut out)
+    } else {
+        prune_ask_deadlines(mut l)
     }
 }
 
@@ -356,7 +459,7 @@ fn places_asked(
         match covering_grant(side, opcode, frame, l.now) {
             Error(status) => Some(status),
             Ok(_) if opcode != PLACES_CALL => None,
-            Ok(i) => place_call(mut l, side.held[i], CallSource(op, id), frame, due, mut out),
+            Ok(grant) => place_call(mut l, grant, CallSource(op, id), frame, due, mut out),
         }
     }
     if let Some(status) = refusal {
@@ -367,6 +470,7 @@ fn places_asked(
         let ask = PlacesAsk(opcode, parameter: u64_at(frame, 9), due: Some(due), link: None)
         map.insert(mut side.asks, id, take ask)
     }
+    ask_deadline_push(mut l.ask_deadlines, due, op, id)
     if opcode != PLACES_CALL {
         tell(mut out, PlacesAsked(clone(side.child), id, "", clone(frame)))
     }
@@ -490,11 +594,15 @@ fn answer_call(
 ) {
     if let Some(take held) = map.remove(mut l.places, source.op) {
         let mut side = take held
-        if option.is_some(map.remove(mut side.asks, source.id)) {
+        let removed = option.is_some(map.remove(mut side.asks, source.id))
+        if removed {
             let body = places_answer(source.id, status, payload)
             list.push(mut out, AnswerPlaces(source.op, take body))
         }
         map.insert(mut l.places, source.op, take side)
+        if removed {
+            prune_ask_deadlines(mut l)
+        }
     }
 }
 
@@ -603,7 +711,7 @@ fn numbered_asks(side: PlacesSide) -> u64 {
 }
 
 // The held confirmation a frame repeats exactly, or the status that refuses it.
-fn covering_grant(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Result[u64, u8] {
+fn covering_grant(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Result[Confirmed, u8] {
     let size = list.len(frame)
     let shaped = if opcode == PLACES_DELEGATE {
         size == 163
@@ -622,16 +730,15 @@ fn covering_grant(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Resul
     } else {
         RIGHT_CALL | RIGHT_WAKE
     }
-    let binding = list.slice(frame, 21, 21 + BINDING_BYTES)
-    for i in 0u64 .. list.len(side.held) {
-        let grant = view side.held[i]
-        if grant.parameter == u64_at(frame, 9)
-            && grant.expires > now
-            && list.slice(grant.binding, 0, BINDING_BYTES) == binding {
+    let key = (u64_at(frame, 9), clone(list.slice(frame, 21, 21 + 57)))
+    if let Some(grant) = map.get(side.held, key) {
+        if grant.expires > now
+            && list.slice(grant.binding, 57, BINDING_BYTES)
+                == list.slice(frame, 21 + 57, 21 + BINDING_BYTES) {
             return if grant.rights & need != need {
                 Error(STATUS_DENIED)
             } else {
-                Ok(i)
+                Ok(clone(grant))
             }
         }
     }
@@ -691,6 +798,7 @@ fn places_answered(
         }
     }
     map.insert(mut l.places, op, take side)
+    prune_ask_deadlines(mut l)
 }
 
 // The Catalog decides whether the parameter may reach the birth. The ingress
@@ -860,6 +968,7 @@ fn link_found(mut l: State, ticket: u64, answer: Bytes, mut out: List[Action]) {
         }
     }
     map.insert(mut l.places, source.op, take side)
+    prune_ask_deadlines(mut l)
 }
 
 // The status, the binding, then rights, validity and credits. What follows
@@ -915,29 +1024,44 @@ fn confirm(
         }
     }
     let binding = list.slice(body, 1, 1 + BINDING_BYTES)
-    let mut i = 0u64
-    while i < list.len(side.held) {
-        let same = side.held[i].parameter == parameter
-            && list.slice(side.held[i].binding, 0, 57) == list.slice(binding, 0, 57)
-        if same && side.held[i].expires > now && side.held[i].entry != entry {
+    let key = (parameter, clone(list.slice(binding, 0, 57)))
+    if let Some(existing) = map.get(side.held, key) {
+        if existing.expires > now && existing.entry != entry {
             // One binding cannot name two entries: a frame carries no entry.
             return STATUS_DENIED
         }
-        if same || side.held[i].expires <= now {
-            let _ = list.swap_remove(mut side.held, i)
-        } else {
-            i += 1
+    }
+    if let Some(take prior) = map.remove(mut side.held, key) {
+        held_index_remove(
+            mut side,
+            (u64_at(prior.binding, 0), u64_at(prior.binding, 49)),
+            clone(key),
+        )
+    }
+    if map.len(side.held) >= PLACES_HELD {
+        let mut expired: List[(u64, Bytes)] = list.new()
+        for (k, g) in side.held {
+            if g.expires <= now {
+                list.push(mut expired, clone(k))
+            }
+        }
+        for k in expired {
+            if let Some(take old) = map.remove(mut side.held, k) {
+                held_index_remove(mut side, (u64_at(old.binding, 0), u64_at(old.binding, 49)), k)
+            }
         }
     }
-    if list.len(side.held) >= PLACES_HELD {
+    if map.len(side.held) >= PLACES_HELD {
         return STATUS_BUSY
     }
     let mut birth: Inline[u8, 41] = [0; 41]
     for at in 0u64 .. 41 {
         birth[at] = body[CONFIRMED_BYTES + 8 + at]
     }
-    list.push(
+    let grant_id = (u64_at(binding, 0), u64_at(binding, 49))
+    map.insert(
         mut side.held,
+        clone(key),
         Confirmed(
             parameter,
             binding: clone(binding),
@@ -949,6 +1073,7 @@ fn confirm(
             entry: take entry,
         ),
     )
+    held_index_insert(mut side, grant_id, take key)
     0
 }
 
@@ -995,14 +1120,13 @@ fn places_withdrawn(
     for op in ops {
         if let Some(take held) = map.remove(mut l.places, op) {
             let mut side = take held
-            let mut i = 0u64
-            while i < list.len(side.held) {
-                let withdrawn = u64_at(side.held[i].binding, 0) == generation
-                    && list.contains(grants, u64_at(side.held[i].binding, 49))
-                if withdrawn {
-                    let _ = list.swap_remove(mut side.held, i)
-                } else {
-                    i += 1
+            for grant_num in grants {
+                if let Some(
+                    take keys,
+                ) = map.remove(mut side.held_by_grant, (generation, grant_num)) {
+                    for k in keys {
+                        let _ = map.remove(mut side.held, k)
+                    }
                 }
             }
             map.insert(mut l.places, op, take side)
@@ -1025,12 +1149,9 @@ fn places_withdrawn(
 // The monotonic time at which the next unanswered ask lapses.
 pub fn next_due(l: State) -> Option[u64] {
     let mut next = next_deadline(l)
-    for (_, side) in l.places {
-        for (_, ask) in side.asks {
-            if let Some(due) = ask.due {
-                next = Some(order.min(due, option.unwrap_or(next, due)))
-            }
-        }
+    if !list.is_empty(l.ask_deadlines) {
+        let due = l.ask_deadlines[0u64].0
+        next = Some(order.min(due, option.unwrap_or(next, due)))
     }
     next
 }
@@ -1038,23 +1159,23 @@ pub fn next_due(l: State) -> Option[u64] {
 pub fn passed(mut l: State, now: u64) -> List[Action] {
     let mut out: List[Action] = list.new()
     l.now = now
-    let mut late: List[(u64, u64)] = list.new()
-    for (op, side) in l.places {
-        for (id, ask) in side.asks {
-            if let Some(due) = ask.due {
-                if due <= now {
-                    list.push(mut late, (op, id))
-                }
-            }
+    while !list.is_empty(l.ask_deadlines) {
+        let (due, op, id) = l.ask_deadlines[0u64]
+        if !ask_deadline_live(l, due, op, id) {
+            let _ = ask_deadline_pop(mut l.ask_deadlines)
+            continue
         }
-    }
-    for (op, id) in late {
+        if due > now {
+            break
+        }
+        let _ = ask_deadline_pop(mut l.ask_deadlines)
         if let Some(take held) = map.remove(mut l.places, op) {
             let mut side = take held
             drop_ask(mut l, mut side, op, id, mut out)
             map.insert(mut l.places, op, take side)
         }
     }
+    prune_ask_deadlines(mut l)
     publications_passed(mut l, mut out)
     take out
 }

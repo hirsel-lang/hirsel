@@ -123,28 +123,40 @@ fn permission_open(binding: Option[Binding], ready: runner.PlaceReady) -> bool {
         && read.store_lo == ready.store_lo
 }
 
-fn app_active(
+fn app_active_in(
     h: Host,
+    rd: store.Reader,
+    snap: store.Snapshot,
     revision: DeploymentRevision,
     root: String,
 ) -> Result[bool, DeploymentError] waits {
-    let mut needed: Map[String, ()] = map.new()
-    map.insert(mut needed, clone(root), ())
-    let mut members: List[DeploymentMemberRow] = list.new()
+    let mut members: List[DeploymentMemberRow] = list.with_capacity(list.len(revision.requests))
+    let mut by_name: Map[String, u64] = map.new()
     for id in revision.requests {
-        list.push(mut members, deployment_member(h, id)?)
+        let Some(
+            row,
+        ) = st(store.get(rd, snap, h.t.deployment_members, id))
+            ?=> |e| DeploymentStore(take e) else {
+            return Error(DeploymentStore(Missing("deployment revision member")))
+        }
+        let at = list.len(members)
+        map.insert(mut by_name, clone(row.name), at)
+        list.push(mut members, take row)
     }
-    for _ in members {
-        let before = map.len(needed)
-        for member in members {
-            if map.contains(needed, member.name) {
-                for edge in member.dependencies {
+    let mut needed: Map[String, ()] = map.new()
+    let mut work: List[String] = [clone(root)]
+    map.insert(mut needed, clone(root), ())
+    let mut head_idx = 0u64
+    while head_idx < list.len(work) {
+        let name = clone(work[head_idx])
+        head_idx += 1u64
+        if let Some(at) = map.get(by_name, name) {
+            for edge in members[at].dependencies {
+                if !map.contains(needed, edge.group) {
                     map.insert(mut needed, clone(edge.group), ())
+                    list.push(mut work, clone(edge.group))
                 }
             }
-        }
-        if map.len(needed) == before {
-            break
         }
     }
     for i in 0 .. list.len(members) {
@@ -158,7 +170,9 @@ fn app_active(
         }
         if !member.already_at {
             let id = view revision.requests[i]
-            let Some(row) = deployment_request(h, id)? else {
+            let Some(
+                row,
+            ) = st(store.get(rd, snap, h.t.requests, id)) ?=> |e| DeploymentStore(take e) else {
                 return Ok(false)
             }
             let InstalledPhase(..) = phase_of(h, id, row) else {
@@ -177,10 +191,23 @@ fn app_active(
         let Some(candidate) = view member.candidate else {
             return Ok(false)
         }
-        let Some(g) = group_row(h, member.name) ?=> |e| DeploymentStore(take e) else {
+        let Some(
+            g,
+        ) = st(store.get(rd, snap, h.t.groups, member.name)) ?=> |e| DeploymentStore(take e) else {
             return Ok(false)
         }
-        let live = deployment_selection(h, member.name, g)?
+        let wake_state = st(store.get(rd, snap, h.t.wake, member.name))
+            ?=> |e| DeploymentStore(take e)
+        let generation = match wake_state {
+            Some(WakeRow(wake: Dirty(gen), ..)) => Some(gen),
+            _ => None,
+        }
+        let live = operator.DeploymentSelection(
+            incarnation: g.incarnation,
+            activation: g.activation,
+            assembly: clone(g.assembly),
+            generation,
+        )
         let v = vol_read(h, member.name)
         if !deployment_same_release(live, candidate)
             || option.is_some(g.retiring)
@@ -198,6 +225,15 @@ fn app_active(
         }
     }
     Ok(map.len(needed) == 0)
+}
+
+fn app_active(
+    h: Host,
+    revision: DeploymentRevision,
+    root: String,
+) -> Result[bool, DeploymentError] waits {
+    let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
+    app_active_in(h, rd, store.snapshot(h.db), revision, root)
 }
 
 fn app_permissions(
@@ -248,21 +284,33 @@ fn app_target(
     if h.failed || !h.binds_sent || option.is_some(h.unsynced) {
         return Ok(None)
     }
-    let Some(head) = deployment_get(h, h.t.installations, install_key(tenant, alias))? else {
+    let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
+    let snap = store.snapshot(h.db)
+    let Some(
+        head,
+    ) = st(store.get(rd, snap, h.t.installations, install_key(tenant, alias)))
+        ?=> |e| DeploymentStore(take e) else {
         return Ok(None)
     }
-    let revision = deployment_current(h, head)?
+    let Some(
+        revision,
+    ) = st(store.get(rd, snap, h.t.deployment_revisions, head))
+        ?=> |e| DeploymentStore(take e) else {
+        return Error(DeploymentStore(Missing("deployment revision")))
+    }
     let Some(saved) = view revision.installation else {
         return Error(DeploymentStore(Missing("installation")))
     }
     let plan = view saved.plan
-    if plan.tenant != tenant || plan.alias != alias || !install_children_done(h, head, true)? {
+    if plan.tenant != tenant
+        || plan.alias != alias
+        || !install_children_done_in(h, rd, snap, head, true)? {
         return Ok(None)
     }
     let mut name = "\(revision.name)-\(member)"
     let mut published: Option[(operator.DeploymentSelection, Bytes)] = None
     if list.contains(plan.members, member) {
-        if !app_active(h, revision, name)? {
+        if !app_active_in(h, rd, snap, revision, name)? {
             return Ok(None)
         }
     } else {
@@ -274,7 +322,7 @@ fn app_target(
         name = take child
         published = Some((take selected, take digest))
     }
-    let Some(g) = group_row(h, name) ?=> |e| DeploymentStore(take e) else {
+    let Some(g) = st(store.get(rd, snap, h.t.groups, name)) ?=> |e| DeploymentStore(take e) else {
         return Ok(None)
     }
     let Some(binding) = view g.open_binding else {
@@ -651,7 +699,11 @@ fn app_live(h: Host, session: AppSession, grant: operator.AppGrant) -> bool {
         && grant.issuer == h.catalog_instance
         && h.observed_ms < grant.until_ms
         && h.observed_mono_ns < session.expires_ns
-        && plan_bytes(grant) == plan_bytes(session.grant)
+        && grant.issuer == session.grant.issuer
+        && grant.caller == session.grant.caller
+        && grant.session == session.grant.session
+        && grant.grant == session.grant.grant
+        && grant.until_ms == session.grant.until_ms
 }
 
 fn app_since(h: Host, id: Bytes, selection: operator.AppSelection) -> Option[u64] waits {

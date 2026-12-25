@@ -7,6 +7,10 @@ type BrowserAccess: send {
     since: u64,
     site: BrowserSite,
     origin: String,
+    selection_id: Bytes,
+    owner_bytes: Bytes,
+    site_bytes: Bytes,
+    cache_key: Bytes,
 }
 
 type BrowserCheck {
@@ -22,17 +26,11 @@ type BrowserToken {
     deadline: u64,
 }
 
-fn browser_current(h: Host, access: BrowserAccess) -> bool waits {
-    let Key(key) = view access.principal else {
-        return false
-    }
+fn browser_store_current(h: Host, key: Bytes, access: BrowserAccess) -> bool waits {
     let Ok(Some(true)) = deployment_get(h, h.t.operator_keys, key) else {
         return false
     }
-    if h.routes_dirty
-        || plan_bytes(access.principal) != access.site.owner
-        || !app_session_current(h, access.principal, access.grant)
-        || app_since(h, access.grant.grant, access.selection) != Some(access.since) {
+    let Ok(Some(_)) = app_offer(h, access.selection) else {
         return false
     }
     let Ok(site) = browser_site(h, access.site.class, access.site.birth.name) else {
@@ -43,7 +41,47 @@ fn browser_current(h: Host, access: BrowserAccess) -> bool waits {
         && scope.member == site.member
         && scope.birth == site.birth.incarnation
         && scope.activation == site.activation
-        && plan_bytes(site) == plan_bytes(access.site)
+        && plan_bytes(site) == access.site_bytes
+}
+
+fn browser_memory_current(h: Host, access: BrowserAccess) -> Option[Bytes] {
+    let Key(key) = view access.principal else {
+        return None
+    }
+    if h.routes_dirty
+        || access.owner_bytes != access.site.owner
+        || !app_session_current(h, access.principal, access.grant) {
+        return None
+    }
+    let session = map.get(h.sessions, access.grant.grant)?
+    let choice = map.get(session.selections, access.selection_id)?
+    if choice.since != access.since {
+        return None
+    }
+    Some(clone(key))
+}
+
+fn browser_current(h: Host, access: BrowserAccess) -> bool waits {
+    let Some(key) = browser_memory_current(h, access) else {
+        return false
+    }
+    browser_store_current(h, key, access)
+}
+
+fn browser_current_cached(mut h: Host, access: BrowserAccess) -> bool waits {
+    let Some(key) = browser_memory_current(h, access) else {
+        return false
+    }
+    ensure_serving_cache(mut h)
+    if let Some(ok) = map.get(h.serving_cache.browser_ok, access.cache_key) {
+        return ok
+    }
+    let ok = browser_store_current(h, key, access)
+    if map.len(h.serving_cache.browser_ok) >= 256u64 {
+        h.serving_cache.browser_ok = map.new()
+    }
+    map.insert(mut h.serving_cache.browser_ok, clone(access.cache_key), ok)
+    ok
 }
 
 // What a key-authenticated owner with a live session and consent for the
@@ -79,6 +117,14 @@ fn browser_gate(
     let Ok(site) = browser_site(h, class, birth) else {
         return Ok(NoSite)
     }
+    let selection_id = digest_of(plan_bytes(selection))
+    let owner_bytes = plan_bytes(principal)
+    let site_bytes = plan_bytes(site)
+    let cache_key = digest_of(plan_bytes((
+        clone(owner_bytes),
+        clone(selection_id),
+        clone(site_bytes),
+    )))
     let access = BrowserAccess(
         principal: clone(principal),
         grant: clone(grant),
@@ -86,6 +132,10 @@ fn browser_gate(
         since,
         site: take site,
         origin: "",
+        selection_id: take selection_id,
+        owner_bytes: take owner_bytes,
+        site_bytes: take site_bytes,
+        cache_key: take cache_key,
     )
     if !browser_current(h, access) {
         return Ok(NoSite)
@@ -158,7 +208,7 @@ fn browser_checked(mut h: Host, take check: BrowserCheck, status: launcher.SiteS
     let BrowserCheck(conn, access: take access, deadline) = take check
     if deadline > h.observed_mono_ns
         && site_served(access.site, status, h.observed_ms)
-        && browser_current(h, access) {
+        && browser_current_cached(mut h, access) {
         let url = "https://\(access.site.authority)/hirsel/handoff"
         if let Ok(code) = browser_token(mut h, access, true) {
             say(mut h, conn, AppHandoffAnswer(take url, take code), true)
@@ -221,13 +271,17 @@ fn browser_authorize(
         }
         if token.until_ms <= h.observed_ms
             || token.deadline <= h.observed_mono_ns
-            || token.access.site.birth.name != birth
-            || !browser_current(h, token.access) {
+            || token.access.site.birth.name != birth {
+            return Error(Unknown)
+        }
+        let access = clone(token.access)
+        let is_handoff = token.handoff
+        if !browser_current_cached(mut h, access) {
             return Error(Unknown)
         }
         match carrier {
-            BrowserHandoff if token.handoff && origin == token.access.origin => {},
-            BrowserAsset if !token.handoff => return Ok(clone(token.access)),
+            BrowserHandoff if is_handoff && origin == access.origin => {},
+            BrowserAsset if !is_handoff => return Ok(take access),
             _ => return Error(Unknown),
         }
     }
@@ -338,13 +392,13 @@ fn browser_output(
     let Some(proof) = view flight.open.proof else {
         return Error(Unknown)
     }
-    let _ = front_current(h, flight.open, h.observed_ms)?
+    let _ = front_current_cached(mut h, flight.open, h.observed_ms)?
     let peer = view proof.challenge.peer
     let access = view read.access
     if peer.connection != id
         || proof.challenge.publication != access.site.publication
         || proof.challenge.generation != access.selection.scope.generation
-        || !browser_current(h, access) {
+        || !browser_current_cached(mut h, access) {
         return Error(Unknown)
     }
     let expires = order.min(

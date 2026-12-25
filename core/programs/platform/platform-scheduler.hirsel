@@ -103,26 +103,6 @@ fn next_due_stream(h: Host) -> Option[(u64, u64)] {
     }
 }
 
-fn next_owed_deletion(h: Host) -> Option[String] waits {
-    let Ok(reader) = store.reader(h.db) else {
-        return None
-    }
-    let from: store.Bound[String] = match view h.scheduler.retire_cursor {
-        Some(after) => Excluded(string.from(after)),
-        None => Unbounded,
-    }
-    let Ok(
-        take scanned,
-    ) = store.scan(reader, store.snapshot(h.db), h.t.deleting, from, Unbounded) else {
-        return None
-    }
-    let mut rows = take scanned
-    match store.next(reader, mut rows) {
-        Ok(Some((name, _))) => Some(take name),
-        _ => None,
-    }
-}
-
 fn scheduler_reconcile(mut h: Host, mut out: List[launcher.Request]) waits {
     h.scheduler.in_flight_deletes = list.new()
     h.scheduler.retire_cursor = None
@@ -135,16 +115,32 @@ fn scheduler_step(mut h: Host, mut out: List[launcher.Request]) waits {
     if !h.binds_sent || h.failed {
         return
     }
-    while list.len(h.scheduler.in_flight_deletes) < h.scheduler.limit {
-        let Some(name) = next_owed_deletion(h) else {
-            h.scheduler.retire_cursor = None
-            break
+    if list.len(h.scheduler.in_flight_deletes) < h.scheduler.limit {
+        if let Ok(reader) = store.reader(h.db) {
+            let snap = store.snapshot(h.db)
+            let from: store.Bound[String] = match view h.scheduler.retire_cursor {
+                Some(after) => Excluded(string.from(after)),
+                None => Unbounded,
+            }
+            if let Ok(take scanned) = store.scan(reader, snap, h.t.deleting, from, Unbounded) {
+                let mut rows = take scanned
+                let mut hit_end = false
+                while list.len(h.scheduler.in_flight_deletes) < h.scheduler.limit {
+                    let Ok(Some((name, _))) = store.next(reader, mut rows) else {
+                        hit_end = true
+                        break
+                    }
+                    h.scheduler.retire_cursor = Some(string.from(name))
+                    if list_has_name(h.scheduler.in_flight_deletes, name) {
+                        continue
+                    }
+                    send_deletion(mut h, name, mut out)
+                }
+                if hit_end {
+                    h.scheduler.retire_cursor = None
+                }
+            }
         }
-        h.scheduler.retire_cursor = Some(string.from(name))
-        if list_has_name(h.scheduler.in_flight_deletes, name) {
-            continue
-        }
-        send_deletion(mut h, name, mut out)
     }
     scheduler_drops(mut h, mut out)
 }
@@ -157,26 +153,6 @@ fn send_deletion(mut h: Host, name: String, mut out: List[launcher.Request]) {
     list.push(mut out, DeleteStore(string.from(name)))
 }
 
-fn next_owed_drop(h: Host, after: Option[(u64, u64)]) -> Option[(u64, u64)] waits {
-    let Ok(reader) = store.reader(h.db) else {
-        return None
-    }
-    let from: store.Bound[(u64, u64)] = match after {
-        Some(key) => Excluded(key),
-        None => Unbounded,
-    }
-    let Ok(
-        take scanned,
-    ) = store.scan(reader, store.snapshot(h.db), h.t.place_drops, from, Unbounded) else {
-        return None
-    }
-    let mut rows = take scanned
-    match store.next(reader, mut rows) {
-        Ok(Some((key, _))) => Some(key),
-        _ => None,
-    }
-}
-
 fn drop_in_flight(h: Host, key: (u64, u64)) -> bool noalloc {
     for k in h.scheduler.in_flight_drops {
         if k == key {
@@ -187,25 +163,41 @@ fn drop_in_flight(h: Host, key: (u64, u64)) -> bool noalloc {
 }
 
 fn scheduler_drops(mut h: Host, mut out: List[launcher.Request]) waits {
-    if !h.binds_sent || h.failed {
+    if !h.binds_sent || h.failed || list.len(h.scheduler.in_flight_drops) >= h.scheduler.limit {
         return
     }
+    let Ok(reader) = store.reader(h.db) else {
+        return
+    }
+    let snap = store.snapshot(h.db)
     let mut wrapped = false
     while list.len(h.scheduler.in_flight_drops) < h.scheduler.limit {
-        let Some(key) = next_owed_drop(h, h.scheduler.drop_cursor) else {
-            if wrapped || option.is_none(h.scheduler.drop_cursor) {
+        let from: store.Bound[(u64, u64)] = match h.scheduler.drop_cursor {
+            Some(key) => Excluded(key),
+            None => Unbounded,
+        }
+        let Ok(take scanned) = store.scan(reader, snap, h.t.place_drops, from, Unbounded) else {
+            return
+        }
+        let mut rows = take scanned
+        let mut exhausted = false
+        while list.len(h.scheduler.in_flight_drops) < h.scheduler.limit {
+            let Ok(Some((key, _))) = store.next(reader, mut rows) else {
+                exhausted = true
                 break
             }
-            wrapped = true
-            h.scheduler.drop_cursor = None
-            continue
+            h.scheduler.drop_cursor = Some(key)
+            if drop_in_flight(h, key) {
+                continue
+            }
+            list.push(mut h.scheduler.in_flight_drops, key)
+            list.push(mut out, DropPlace(key.0, key.1))
         }
-        h.scheduler.drop_cursor = Some(key)
-        if drop_in_flight(h, key) {
-            continue
+        if !exhausted || wrapped || option.is_none(h.scheduler.drop_cursor) {
+            break
         }
-        list.push(mut h.scheduler.in_flight_drops, key)
-        list.push(mut out, DropPlace(key.0, key.1))
+        wrapped = true
+        h.scheduler.drop_cursor = None
     }
 }
 
@@ -422,7 +414,7 @@ fn evict_quiescent(mut h: Host) waits {
     let snap = store.snapshot(h.db)
     for name in candidates {
         if durable_quiescent(h, reader, snap, name) {
-            let _ = map.remove(mut h.vol, name)
+            vol_remove(mut h, name)
         } else {
             reconsider(mut h, name)
         }
