@@ -1,4 +1,4 @@
-import HirselMachine.Admission
+import HirselMachine.Projection
 
 /-! How to prove `Implements`: evaluate the subject alone, and run the code. -/
 
@@ -33,6 +33,20 @@ theorem evalBody_placeless (b : Body) (fuel : Nat) (args : List UInt64) :
   simp only [evalBody, evalBlock_placeless, ite_true]
   rfl
 
+theorem evalValid_placeless (vb : ValidScalarBody) (whole : vb.extra = 0)
+    (args : List UInt64) (fuel : Nat) (enough : vb.entryRank + 1 ≤ fuel) :
+    evalValid vb args = evalBody (placeless vb.body) fuel args := by
+  rw [evalValid_eq_fuel vb args fuel enough, whole, evalBody_placeless]
+
+/-- Two validated register-only bodies with the same projection have the same outcome, including
+the kind of any failure, even when their certified fuel bounds differ. -/
+theorem evalValid_of_placeless_eq {a b : ValidScalarBody} (same : placeless a.body = placeless b.body)
+    (ha : a.extra = 0) (hb : b.extra = 0) (args : List UInt64) :
+    evalValid a args = evalValid b args := by
+  let fuel := max (a.entryRank + 1) (b.entryRank + 1)
+  rw [evalValid_placeless a ha args fuel (Nat.le_max_left _ _),
+    evalValid_placeless b hb args fuel (Nat.le_max_right _ _), same]
+
 private theorem evalBody_returned {b : Body} {less more : Nat} {args values : List UInt64}
     (le : less ≤ more) (h : evalBody b less args = .returned values) :
     evalBody b more args = .returned values := by
@@ -58,25 +72,12 @@ theorem implements_of {subject : Body} {selector : String} {arity : Nat} {result
         Exec M (steps args) (Returned sp back r.toBitVec clobbers regs m) regs m) :
     Implements subject selector (.words arity) result code := by
   intro b holds
-  unfold fits at holds
-  obtain ⟨machine, holds⟩ := Bool.and_eq_true_iff.1 holds
-  refine ⟨eq_of_beq machine, bytes, clobbers, steps, registers, scratch, fun args count => ?_⟩
+  obtain ⟨machine, ev, found, _, _, same, vb, valid, body, whole⟩ := fits_checked holds
+  refine ⟨machine, bytes, clobbers, steps, registers, scratch, fun args count => ?_⟩
   obtain ⟨r, value, runs⟩ := returns args count
-  split at holds
-  · cases holds
-  rename_i ev found
-  dsimp only at holds
-  split at holds
-  · cases holds
-  rename_i vb valid
-  obtain ⟨same, whole⟩ := of_decide_eq_true holds
   refine ⟨ev, vb, r, found, valid, ?_, runs⟩
-  rw [← same, evalBody_placeless] at value
-  rcases Nat.le_total fuel (vb.entryRank + 1) with le | le
-  · unfold evalValid
-    rw [whole]
-    exact evalBody_returned le value
-  · rw [evalValid_eq_fuel vb args fuel le, whole, value]
+  rw [evalValid_placeless vb whole args _ (Nat.le_max_left _ fuel), body, same]
+  exact evalBody_returned (Nat.le_max_right _ _) value
 
 /-- Where a definition fails can't matter to `Admits`, because one that fails has no `Admits`. -/
 theorem failing_refused {b : EvidenceBundle} {selector : String} {arity : Nat} {result : String}
