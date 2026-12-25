@@ -11,7 +11,7 @@ const PR_FAILS: u64 = 9223372036854775808
 
 // Control over the reachable blocks: reverse postorder, the source of each edge and
 // each block's predecessors, ordinary and exceptional.
-type PrFlow {
+type PrFlow: key {
     order: List[u64],
     reach: List[bool],
     src: List[u64],
@@ -36,11 +36,9 @@ pkg fn nothing_known() -> Known {
 }
 
 // Whether `k` has the control of `b`. The one it has is kept only while `b` has the same exits.
-fn know_flow(b: ir.Body, mut k: Known) -> bool {
-    let exits = pr_exits(b)
-    if option.is_none(k.flow) || exits != k.exits {
-        k.flow = pr_flow(exits)
-        k.exits = take exits
+pkg fn know_flow(b: ir.Body, mut k: Known) -> bool {
+    if pr_update_exits(b, mut k.exits) || option.is_none(k.flow) {
+        k.flow = pr_flow(k.exits)
     }
     !option.is_none(k.flow)
 }
@@ -115,7 +113,7 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
     }
     let forwarded = slots && pr_local_slots(mut w)
     let have_uses = !thread && !pre_bool && !direct && !promoted && !forwarded
-    let (mut trimmed, uses_valid) = pr_trim_into(mut w, mut uses, have_uses)
+    let (mut trimmed, uses_valid) = pr_trim_into(mut w, mut uses, have_uses, k.exits)
     let mut rethreaded = false
     let mut post_bool = false
     if promoted || forwarded {
@@ -142,7 +140,7 @@ pkg fn promote(b: ir.Body, mut k: Known) -> Option[ir.Body] {
         }
         if rethreaded {
             let _ = know_flow(w, mut k)
-            let (t2, _) = pr_trim_into(mut w, mut u2, false)
+            let (t2, _) = pr_trim_into(mut w, mut u2, false, k.exits)
             if t2 {
                 trimmed = true
             }
@@ -185,31 +183,76 @@ fn pr_single(b: ir.Body, take defs: List[u64]) -> bool {
     true
 }
 
+fn pr_exits(b: ir.Body) -> List[u64] {
+    let mut exits: List[u64] = ir.empty_list()
+    let _ = pr_update_exits(b, mut exits)
+    exits
+}
+
+type PrCursor {
+    at: u64,
+    changed: bool
+}
+
+fn pr_exit(mut exits: List[u64], mut c: PrCursor, word: u64) {
+    let i = c.at
+    c.at += 1
+    if i == list.len(exits) {
+        ir.push(mut exits, word)
+    } else if exits[i] == word {
+        return
+    } else {
+        exits[i] = word
+    }
+    c.changed = true
+}
+
+fn pr_edge_word(b: ir.Body, edge: ir.EdgeId) -> u64 {
+    let e: u64 = int.widen(edge.id)
+    e << 32 | int.widen(b.edges[e].target.id)
+}
+
 // All that `pr_flow` reads of a body: how many blocks and edges it has, then for each block the
 // edges it leaves by, the blocks its failures and cleanup reach, and an end mark.
-fn pr_exits(b: ir.Body) -> List[u64] {
+fn pr_update_exits(b: ir.Body, mut exits: List[u64]) -> bool {
     let n = list.len(b.blocks)
-    let mut out: List[u64] = list.with_capacity(2 + 3 * n)
-    ir.push(mut out, n)
-    ir.push(mut out, list.len(b.edges))
-    let mut edges: List[u64] = ir.empty_list()
-    for t in 0u64 .. n {
-        ir.clear(mut edges)
-        rw_term_edges(b, t, mut edges)
-        for e in edges {
-            ir.push(mut out, e << 32 | int.widen(b.edges[e].target.id))
+    if list.is_empty(exits) {
+        list.reserve(mut exits, 2 + 3 * n)
+    }
+    let mut c = PrCursor(at: 0, changed: false)
+    pr_exit(mut exits, mut c, n)
+    pr_exit(mut exits, mut c, list.len(b.edges))
+    for blk in b.blocks {
+        match blk.term {
+            ir.Jump(e) => pr_exit(mut exits, mut c, pr_edge_word(b, e)),
+            ir.Branch(yes: y, no: no, ..) => {
+                pr_exit(mut exits, mut c, pr_edge_word(b, y))
+                pr_exit(mut exits, mut c, pr_edge_word(b, no))
+            }
+            ir.Switch(arms: r, otherwise: o, ..) => {
+                for i in int.widen(r.start) .. ir.end(r) {
+                    pr_exit(mut exits, mut c, pr_edge_word(b, b.arms[i].edge))
+                }
+                pr_exit(mut exits, mut c, pr_edge_word(b, o))
+            }
+            ir.Raise(
+                cleanup: Some(to),
+                ..,
+            ) => pr_exit(mut exits, mut c, PR_FAILS | int.widen(to.id)),
+            _ => {}
         }
-        if let ir.Raise(cleanup: Some(c), ..) = b.blocks[t].term {
-            ir.push(mut out, PR_FAILS | int.widen(c.id))
-        }
-        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
             if let Some(f) = ir.fail_of(b, b.insts[k]) {
-                ir.push(mut out, PR_FAILS | int.widen(f.id))
+                pr_exit(mut exits, mut c, PR_FAILS | int.widen(f.id))
             }
         }
-        ir.push(mut out, PR_NONE)
+        pr_exit(mut exits, mut c, PR_NONE)
     }
-    out
+    if c.at < list.len(exits) {
+        ir.truncate(mut exits, c.at)
+        return true
+    }
+    c.changed
 }
 
 fn pr_flow(exits: List[u64]) -> Option[PrFlow] {
@@ -343,21 +386,11 @@ fn pr_edge_arg_uses(b: ir.Body, e: ir.EdgeId, mut count: List[u64]) {
     }
 }
 
-fn pr_add_term_edge_uses(b: ir.Body, mut count: List[u64]) {
-    for t in 0u64 .. list.len(b.blocks) {
-        match b.blocks[t].term {
-            ir.Jump(e) => pr_edge_arg_uses(b, e, mut count),
-            ir.Branch(yes: y, no: n, ..) => {
-                pr_edge_arg_uses(b, y, mut count)
-                pr_edge_arg_uses(b, n, mut count)
-            }
-            ir.Switch(arms: arms, otherwise: o, ..) => {
-                for i in int.widen(arms.start) .. ir.end(arms) {
-                    pr_edge_arg_uses(b, b.arms[i].edge, mut count)
-                }
-                pr_edge_arg_uses(b, o, mut count)
-            }
-            _ => {}
+fn pr_add_term_edge_uses(b: ir.Body, exits: List[u64], mut count: List[u64]) {
+    for i in 2u64 .. list.len(exits) {
+        let word = exits[i]
+        if word < PR_FAILS {
+            pr_edge_arg_uses(b, ir.EdgeId(id: ir.narrow(word >> 32)), mut count)
         }
     }
 }
@@ -1913,30 +1946,6 @@ fn pr_has_join_params(b: ir.Body) -> bool {
     false
 }
 
-fn pr_mark_term_edges(b: ir.Body) -> List[bool] {
-    let mut used: List[bool] = ir.empty_list()
-    ir.fill(mut used, list.len(b.edges), false)
-    for t in 0u64 .. list.len(b.blocks) {
-        match b.blocks[t].term {
-            ir.Jump(e) => {
-                used[int.widen(e.id)] = true
-            }
-            ir.Branch(yes: y, no: n, ..) => {
-                used[int.widen(y.id)] = true
-                used[int.widen(n.id)] = true
-            }
-            ir.Switch(arms: arms, otherwise: o, ..) => {
-                for i in int.widen(arms.start) .. ir.end(arms) {
-                    used[int.widen(b.arms[i].edge.id)] = true
-                }
-                used[int.widen(o.id)] = true
-            }
-            _ => {}
-        }
-    }
-    used
-}
-
 fn pr_trim_insts(mut w: ir.Body, mut uses: List[u64]) -> bool {
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(w.insts), false)
@@ -1968,7 +1977,12 @@ fn pr_trim_insts(mut w: ir.Body, mut uses: List[u64]) -> bool {
     removed
 }
 
-fn pr_trim_into(mut w: ir.Body, mut uses: List[u64], have_uses: bool) -> (bool, bool) {
+fn pr_trim_into(
+    mut w: ir.Body,
+    mut uses: List[u64],
+    have_uses: bool,
+    exits: List[u64],
+) -> (bool, bool) {
     if !pr_has_join_params(w) {
         if !have_uses {
             uses = pr_uses(w)
@@ -1992,11 +2006,10 @@ fn pr_trim_into(mut w: ir.Body, mut uses: List[u64], have_uses: bool) -> (bool, 
         }
     }
     if !any_candidate {
-        pr_add_term_edge_uses(w, mut uses)
+        pr_add_term_edge_uses(w, exits, mut uses)
         let removed = pr_trim_insts(mut w, mut uses)
         return (removed, !removed)
     }
-    let used_edges = pr_mark_term_edges(w)
     let mut pid: List[u64] = ir.empty_list()
     ir.fill(mut pid, int.widen(w.values), PR_NONE)
     let mut live: List[bool] = ir.empty_list()
@@ -2018,11 +2031,12 @@ fn pr_trim_into(mut w: ir.Body, mut uses: List[u64], have_uses: bool) -> (bool, 
     ir.fill(mut head, list.len(live), PR_NONE)
     let mut link_src: List[u64] = ir.empty_list()
     let mut link_next: List[u64] = ir.empty_list()
-    for e in 0u64 .. list.len(w.edges) {
-        if !used_edges[e] {
+    for i in 2u64 .. list.len(exits) {
+        let word = exits[i]
+        if word >= PR_FAILS {
             continue
         }
-        let edge = w.edges[e]
+        let edge = w.edges[word >> 32]
         let t: u64 = int.widen(edge.target.id)
         let ps = w.blocks[t].params
         for i in 0u64 .. int.widen(edge.args.len) {
@@ -2096,7 +2110,7 @@ fn pr_trim_into(mut w: ir.Body, mut uses: List[u64], have_uses: bool) -> (bool, 
         }
         uses = pr_uses(w)
     } else {
-        pr_add_term_edge_uses(w, mut uses)
+        pr_add_term_edge_uses(w, exits, mut uses)
     }
     let removed = pr_trim_insts(mut w, mut uses)
     (changed || removed, !removed)
