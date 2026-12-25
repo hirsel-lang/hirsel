@@ -13,7 +13,22 @@ fn field_record(m: source.syntax.Module, unit: u32, ty: source.syntax.TypeId) ->
     None
 }
 
-fn field_number(m: source.syntax.Module, r: source.syntax.Record, n: u32) -> Option[u32] {
+type BorrowNames {
+    fields: List[Map[Bytes, u32]],
+    parts: List[Map[Bytes, u64]],
+    paths: List[List[source.borrow_contract.FieldPath]],
+    expanding: List[bool],
+}
+
+fn no_borrow_names() -> BorrowNames {
+    BorrowNames(fields: [], parts: [], paths: [], expanding: [])
+}
+
+fn field_number(m: source.syntax.Module, names: BorrowNames, record: u32, n: u32) -> Option[u32] {
+    if int.widen(record) < list.len(names.fields) {
+        return ir.map_get(names.fields[int.widen(record)], source.syntax.spelling(m, n))
+    }
+    let r = m.records[int.widen(record)]
     for k in low(r.fields) .. high(r.fields) {
         if same_name(m, m.fields[k].name, n) {
             return Some(ir.narrow(k - low(r.fields)))
@@ -53,7 +68,11 @@ fn part_collision(
     Ok(())
 }
 
-fn part_row(m: source.syntax.Module, r: source.syntax.Record, n: u32) -> Option[u64] {
+fn part_row(m: source.syntax.Module, names: BorrowNames, record: u32, n: u32) -> Option[u64] {
+    if int.widen(record) < list.len(names.parts) {
+        return ir.map_get(names.parts[int.widen(record)], source.syntax.spelling(m, n))
+    }
+    let r = m.records[int.widen(record)]
     for i in low(r.parts) .. high(r.parts) {
         if same_name(m, m.record_parts[i].name, n) {
             return Some(i)
@@ -66,11 +85,18 @@ fn expand_part(
     m: source.syntax.Module,
     record: u32,
     row: u64,
-    mut stack: List[u64],
+    mut names: BorrowNames,
 ) -> Result[List[source.borrow_contract.FieldPath], Refusal] {
     let r = m.records[int.widen(record)]
     let p = m.record_parts[row]
-    if list.contains(stack, row) {
+    while list.len(names.paths) <= row {
+        list.push(mut names.paths, [])
+        list.push(mut names.expanding, false)
+    }
+    if !list.is_empty(names.paths[row]) {
+        return Ok(clone(names.paths[row]))
+    }
+    if names.expanding[row] {
         return Error(refuse(m, p.name, "LANG-7", "recursive part"))
     }
     if p.members.len == 0 {
@@ -79,23 +105,24 @@ fn expand_part(
         }
         return Error(refuse(m, p.name, "LANG-5", "empty part"))
     }
-    list.push(mut stack, row)
+    names.expanding[row] = true
+    let shadows = field_number(m, names, record, p.name) != None
     let mut paths: List[source.borrow_contract.FieldPath] = []
     for i in low(p.members) .. high(p.members) {
         let path = m.part_members[i].path
         let first = m.path_tokens[low(path)]
-        if field_number(m, r, p.name) != None
-            && (p.members.len != 1 || path.len != 1 || !same_name(m, first, p.name)) {
+        if shadows && (p.members.len != 1 || path.len != 1 || !same_name(m, first, p.name)) {
             return Error(refuse(m, p.name, "LANG-7", "part shadows a field"))
         }
-        let expanded = resolve_part_path(m, record, r.unit, path, false, true, mut stack)?
+        let expanded = resolve_part_path(m, record, r.unit, path, false, true, mut names)?
         for leaf in expanded {
             part_collision(m, m.path_tokens[high(path) - 1], leaf, paths)?
             list.push(mut paths, clone(leaf))
         }
     }
-    let _ = list.pop(mut stack)
+    names.expanding[row] = false
     list.sort(mut paths, source.borrow_contract.path_compare)
+    names.paths[row] = clone(paths)
     Ok(take paths)
 }
 
@@ -106,7 +133,7 @@ fn resolve_part_path(
     path: source.syntax.Range,
     exposed: bool,
     defining: bool,
-    mut stack: List[u64],
+    mut names: BorrowNames,
 ) -> Result[List[source.borrow_contract.FieldPath], Refusal] {
     let mut record = root
     let mut prefix: source.borrow_contract.FieldPath = []
@@ -115,8 +142,8 @@ fn resolve_part_path(
         let n = m.path_tokens[i]
         let last = i + 1 == high(path)
         if last && (!defining || i != low(path)) {
-            if let Some(row) = part_row(m, r, n) {
-                let paths = expand_part(m, record, row, mut stack)?
+            if let Some(row) = part_row(m, names, record, n) {
+                let paths = expand_part(m, record, row, mut names)?
                 let access = source.borrow_contract.ParamAccess(reads: take paths, writes: [])
                 let source.borrow_contract.ParamAccess(
                     reads: take out,
@@ -128,7 +155,7 @@ fn resolve_part_path(
         if r.sealed && (exposed || unit != r.unit) {
             return Error(refuse(m, n, "PROG-2", "an opaque record exposes only its declared parts"))
         }
-        let Some(k) = field_number(m, r, n) else {
+        let Some(k) = field_number(m, names, record, n) else {
             return Error(refuse(
                 m,
                 n,
@@ -151,20 +178,43 @@ fn resolve_part_path(
 
 fn resolve_parts(
     m: source.syntax.Module,
-) -> Result[List[List[source.borrow_contract.FieldPath]], Refusal] {
-    let mut table: List[List[source.borrow_contract.FieldPath]] = []
+    names_count: u64,
+    mut names: BorrowNames,
+) -> Result[(), Refusal] {
     for _ in m.record_parts {
-        list.push(mut table, [])
+        list.push(mut names.paths, [])
+        list.push(mut names.expanding, false)
     }
-    for k in 0u64 .. list.len(m.records) {
+    for k in 0u64 .. names_count {
         let r = m.records[k]
-        let mut stack: List[u64] = []
+        let mut fields: Map[Bytes, u32] = map.new()
+        for i in low(r.fields) .. high(r.fields) {
+            let name = source.syntax.spelling(m, m.fields[i].name)
+            if !map.contains(fields, name) {
+                map.insert(mut fields, clone(name), ir.narrow(i - low(r.fields)))
+            }
+        }
+        let mut parts: Map[Bytes, u64] = map.new()
+        for i in low(r.parts) .. high(r.parts) {
+            let name = source.syntax.spelling(m, m.record_parts[i].name)
+            if !map.contains(parts, name) {
+                map.insert(mut parts, clone(name), i)
+            }
+        }
+        list.push(mut names.fields, take fields)
+        list.push(mut names.parts, take parts)
+    }
+    if list.is_empty(m.record_parts) {
+        return Ok(())
+    }
+    for k in 0u64 .. names_count {
+        let r = m.records[k]
         for i in low(r.parts) .. high(r.parts) {
             let p = m.record_parts[i]
-            if part_row(m, r, p.name) != Some(i) {
+            if ir.map_get(names.parts[k], source.syntax.spelling(m, p.name)) != Some(i) {
                 return Error(refuse(m, p.name, "LANG-7", "duplicate part name"))
             }
-            let paths = expand_part(m, ir.narrow(k), i, mut stack)?
+            let paths = expand_part(m, ir.narrow(k), i, mut names)?
             for leaf in paths {
                 for j in low(r.parts) .. i {
                     let at = if r.fields.len == 0 {
@@ -172,17 +222,18 @@ fn resolve_parts(
                     } else {
                         m.fields[low(r.fields) + int.widen(leaf[0])].name
                     }
-                    part_collision(m, at, leaf, table[j])?
+                    part_collision(m, at, leaf, names.paths[j])?
                 }
             }
-            table[i] = take paths
+            names.paths[i] = take paths
         }
     }
-    Ok(take table)
+    Ok(())
 }
 
 fn declared_access(
     m: source.syntax.Module,
+    mut names: BorrowNames,
     f: source.syntax.Function,
     p: source.syntax.Param,
 ) -> Result[source.borrow_contract.ParamAccess, Refusal] {
@@ -198,7 +249,6 @@ fn declared_access(
         return Error(refuse(m, p.name, "OWN-7", "a refinement requires a borrowed record"))
     }
     let mut a = empty_access()
-    let mut stack: List[u64] = []
     for i in low(p.parts) .. high(p.parts) {
         let part = m.param_parts[i]
         let n = m.path_tokens[high(part.path) - 1]
@@ -212,7 +262,7 @@ fn declared_access(
             part.path,
             f.visibility == source.syntax.PUBLIC,
             false,
-            mut stack,
+            mut names,
         )?
         for path in paths {
             part_collision(m, n, path, a.reads)?
@@ -233,6 +283,7 @@ fn declared_access(
 
 fn add_result_path(
     m: source.syntax.Module,
+    mut names: BorrowNames,
     f: source.syntax.Function,
     t: source.syntax.TypeId,
     mut contract: source.borrow_contract.BorrowContract,
@@ -253,7 +304,6 @@ fn add_result_path(
     if path.len != 0 && p.mode != source.syntax.PLAIN && p.mode != source.syntax.MUT {
         return Error(refuse(m, t.anchor, "OWN-20", "a field anchor requires a borrowed parameter"))
     }
-    let mut stack: List[u64] = []
     let paths: List[source.borrow_contract.FieldPath] = if path.len == 0 {
         [[]]
     } else {
@@ -267,7 +317,7 @@ fn add_result_path(
             path,
             f.visibility == source.syntax.PUBLIC,
             false,
-            mut stack,
+            mut names,
         )?
     }
     if p.parts.len > 0
@@ -288,6 +338,7 @@ fn add_result_path(
 
 fn declared_borrow(
     m: source.syntax.Module,
+    mut names: BorrowNames,
     f: source.syntax.Function,
 ) -> Result[source.borrow_contract.BorrowContract, Refusal] {
     let mut contract = source.borrow_contract.BorrowContract(
@@ -296,15 +347,15 @@ fn declared_borrow(
         source_result: f.source_result,
     )
     for i in low(f.params) .. high(f.params) {
-        list.push(mut contract.params, declared_access(m, f, m.params[i])?)
+        list.push(mut contract.params, declared_access(m, mut names, f, m.params[i])?)
     }
     if let Some(t) = f.result && !f.source_result {
         if t.anchor != source.syntax.NO_TOKEN {
-            add_result_path(m, f, t, mut contract)?
+            add_result_path(m, mut names, f, t, mut contract)?
         } else if let Some((_, _, args)) = named_in(m, f.unit, t) {
             for j in low(args) .. high(args) {
                 if m.type_args[j].anchor != source.syntax.NO_TOKEN {
-                    add_result_path(m, f, m.type_args[j], mut contract)?
+                    add_result_path(m, mut names, f, m.type_args[j], mut contract)?
                 }
             }
         }
