@@ -1,0 +1,2556 @@
+type DoCause: plain + key =
+    DoOverflow
+    | DoDivision
+    | DoBounds
+    | DoUnwrap
+    | DoFail
+    | DoAssert
+    | DoCapacity
+    | DoOther
+
+type DoOutcome: plain + key = DoOk(u64) | DoTrap(DoCause)
+
+type DoRng {
+    state: u64
+}
+
+fn do_rng(seed: u64) -> DoRng {
+    DoRng(state: seed ^ 0x9E3779B97F4A7C15)
+}
+
+fn do_next(mut r: DoRng) -> u64 {
+    let mut x = int.wrapping_add(r.state, 0x9E3779B97F4A7C15)
+    r.state = x
+    x = int.wrapping_mul(x ^ (x >> 30), 0xBF58476D1CE4E5B9)
+    x = int.wrapping_mul(x ^ (x >> 27), 0x94D049BB133111EB)
+    x ^ (x >> 31)
+}
+
+fn do_range(mut r: DoRng, n: u64) -> u64 {
+    do_next(mut r) % n
+}
+
+fn do_cause_from_status(status: u64) -> DoCause {
+    match status {
+        1 => DoOverflow,
+        3 => DoBounds,
+        4 => DoUnwrap,
+        5 => DoFail,
+        6 => DoAssert,
+        7 => DoCapacity,
+        8 => DoDivision,
+        _ => DoOther,
+    }
+}
+
+fn do_cause_from_eval(causes: List[String]) -> DoCause {
+    if list.is_empty(causes) {
+        return DoOther
+    }
+    let first = view causes[0]
+    if first == "Overflow" {
+        DoOverflow
+    } else if first == "Division" {
+        DoDivision
+    } else if first == "Bounds" {
+        DoBounds
+    } else if first == "Unwrap" {
+        DoUnwrap
+    } else if first == "Capacity" {
+        DoCapacity
+    } else if first == "assert" {
+        DoAssert
+    } else {
+        DoFail
+    }
+}
+
+fn do_outcome_text(o: DoOutcome) -> String {
+    match o {
+        DoOk(v) => "Ok(\(v))",
+        DoTrap(DoOverflow) => "Trap(Overflow)",
+        DoTrap(DoDivision) => "Trap(Division)",
+        DoTrap(DoBounds) => "Trap(Bounds)",
+        DoTrap(DoUnwrap) => "Trap(Unwrap)",
+        DoTrap(DoFail) => "Trap(Fail)",
+        DoTrap(DoAssert) => "Trap(Assert)",
+        DoTrap(DoCapacity) => "Trap(Capacity)",
+        DoTrap(DoOther) => "Trap(Other)",
+    }
+}
+
+fn do_zero_clock() -> u64 {
+    0
+}
+
+fn do_eval_wrapper(body: String) -> String {
+    "pub fn run(_: Bytes) -> Bytes {\n    let v: u64 = compute()\n    let mut out: Bytes = list.new()\n    list.put_word_le(mut out, v)\n    take out\n}\n\(body)"
+}
+
+fn do_native_wrapper(body: String) -> String {
+    "\(body)\npub fn main() -> u64 {\n    compute()\n}\n"
+}
+
+fn do_recipe_wrapper(body: String) -> String {
+    "\(body)\npub fn main() -> Result[(), Exit] {\n    let _ = compute()\n    Ok(())\n}\n"
+}
+
+fn do_eval_probe(tag: String, body: String, allow_refusal: bool) -> Option[DoOutcome] {
+    let wrapped = do_eval_wrapper(body)
+    let mut m = inc_read_units([("app", clone(wrapped))])
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(e) => fail("\(tag): eval check failed: \(e.message)\n\(body)"),
+    }
+    let code = match closed.guest(m, c, ["app@1/app"], 0, [0u8; 32]) {
+        Ok(take b) => take b,
+        Error(Expression(_)) | Error(Layout(_)) if allow_refusal => return None,
+        Error(Admission(Code(msg))) => fail("\(tag): eval Admission(\(msg))\n\(body)"),
+        Error(Admission(_)) => fail("\(tag): eval Admission(other)\n\(body)"),
+        Error(Entry(i)) => fail("\(tag): eval Entry(\(i))\n\(body)"),
+        Error(Layout(t)) => fail("\(tag): eval Layout(\(t))\n\(body)"),
+        Error(Mode(m)) => fail("\(tag): eval Mode(\(m))\n\(body)"),
+        Error(Expression(e)) => fail("\(tag): eval Expression(\(e))\n\(body)"),
+        Error(Unbound(u)) => fail("\(tag): eval Unbound(\(u))\n\(body)"),
+        Error(Host(h)) => fail("\(tag): eval Host(\(h))\n\(body)"),
+    }
+    let Ok(g) = evaluator.hook_ops.guest(take code) else {
+        fail("\(tag): eval guest open failed\n\(body)")
+    }
+    let r1 = evaluator.hook_ops.evaluate(g, b"", 4000000u64, 4194304u64)
+    let r2 = evaluator.hook_ops.evaluate(g, b"", 4000000u64, 4194304u64)
+    if r1.outcome != r2.outcome || r1.causes != r2.causes || r1.spent != r2.spent {
+        fail("\(tag): eval nondeterministic across runs\n\(body)")
+    }
+    match r1.outcome {
+        Ok(bs) => {
+            if list.len(bs) != 8 {
+                fail("\(tag): eval returned \(list.len(bs)) bytes\n\(body)")
+            }
+            Some(DoOk(list.word_le(bs, 0)))
+        },
+        Error(Failed) => Some(DoTrap(do_cause_from_eval(r1.causes))),
+        Error(Steps) => fail("\(tag): eval ran out of steps\n\(body)"),
+        Error(Capacity) => fail("\(tag): eval ran out of capacity\n\(body)"),
+        Error(_) => fail("\(tag): eval unexpected refusal\n\(body)"),
+    }
+}
+
+fn do_width_bits(ty: ir.Int) -> u64 {
+    direct.width_of(ty)
+}
+
+fn do_sign_extend_bits(v: u64, width: u64) -> u64 {
+    if width >= 64 {
+        return v
+    }
+    let mask = (1u64 << width) - 1
+    let low = v & mask
+    let sign = 1u64 << (width - 1)
+    if (low & sign) != 0 {
+        low | (RN_NONE ^ mask)
+    } else {
+        low
+    }
+}
+
+fn do_zero_extend_bits(v: u64, width: u64) -> u64 {
+    if width >= 64 {
+        v
+    } else {
+        v & ((1u64 << width) - 1)
+    }
+}
+
+fn do_norm_int(v: u64, ty: ir.Int) -> u64 {
+    let w = do_width_bits(ty)
+    if rn_signed(ty) {
+        do_sign_extend_bits(v, w)
+    } else {
+        do_zero_extend_bits(v, w)
+    }
+}
+
+fn do_fits_signed(v: i64, width: u64) -> bool {
+    if width == 64 {
+        true
+    } else if width == 32 {
+        v >= -2147483648i64 && v <= 2147483647i64
+    } else if width == 16 {
+        v >= -32768i64 && v <= 32767i64
+    } else {
+        v >= -128i64 && v <= 127i64
+    }
+}
+
+fn do_fits_unsigned(v: u64, width: u64) -> bool {
+    if width == 64 {
+        true
+    } else {
+        v < (1u64 << width)
+    }
+}
+
+fn do_ir_binary(op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64, checked: bool) -> Result[u64, u64] {
+    let w = do_width_bits(ty)
+    let s = rn_signed(ty)
+    let a = do_norm_int(x, ty)
+    let b = do_norm_int(y, ty)
+    match op {
+        ir.Add => {
+            if !checked {
+                return Ok(do_norm_int(int.wrapping_add(a, b), ty))
+            }
+            if s {
+                let sa: i64 = int.truncate(a)
+                let sb: i64 = int.truncate(b)
+                let Some(sum) = int.checked_add(sa, sb) else {
+                    return Error(1)
+                }
+                if !do_fits_signed(sum, w) {
+                    return Error(1)
+                }
+                Ok(int.truncate(sum))
+            } else {
+                let Some(sum) = int.checked_add(a, b) else {
+                    return Error(1)
+                }
+                if !do_fits_unsigned(sum, w) {
+                    return Error(1)
+                }
+                Ok(sum)
+            }
+        },
+        ir.Sub => {
+            if !checked {
+                return Ok(do_norm_int(int.wrapping_sub(a, b), ty))
+            }
+            if s {
+                let sa: i64 = int.truncate(a)
+                let sb: i64 = int.truncate(b)
+                let Some(diff) = int.checked_sub(sa, sb) else {
+                    return Error(1)
+                }
+                if !do_fits_signed(diff, w) {
+                    return Error(1)
+                }
+                Ok(int.truncate(diff))
+            } else {
+                let Some(diff) = int.checked_sub(a, b) else {
+                    return Error(1)
+                }
+                if !do_fits_unsigned(diff, w) {
+                    return Error(1)
+                }
+                Ok(diff)
+            }
+        },
+        ir.Mul => {
+            if !checked {
+                return Ok(do_norm_int(int.wrapping_mul(a, b), ty))
+            }
+            if s {
+                let sa: i64 = int.truncate(a)
+                let sb: i64 = int.truncate(b)
+                let Some(prod) = int.checked_mul(sa, sb) else {
+                    return Error(1)
+                }
+                if !do_fits_signed(prod, w) {
+                    return Error(1)
+                }
+                Ok(int.truncate(prod))
+            } else {
+                let Some(prod) = int.checked_mul(a, b) else {
+                    return Error(1)
+                }
+                if !do_fits_unsigned(prod, w) {
+                    return Error(1)
+                }
+                Ok(prod)
+            }
+        },
+        ir.Div => {
+            if b == 0 {
+                return Error(8)
+            }
+            if s {
+                let sa: i64 = int.truncate(a)
+                let sb: i64 = int.truncate(b)
+                let min_val: i64 = if w == 64 {
+                    int.I64_MIN
+                } else if w == 32 {
+                    -2147483648i64
+                } else if w == 16 {
+                    -32768i64
+                } else {
+                    -128i64
+                }
+                if sa == min_val && sb == -1i64 {
+                    if checked {
+                        return Error(1)
+                    }
+                    return Ok(int.truncate(min_val))
+                }
+                Ok(int.truncate(sa / sb))
+            } else {
+                Ok(a / b)
+            }
+        },
+        ir.Rem => {
+            if b == 0 {
+                return Error(8)
+            }
+            if s {
+                let sa: i64 = int.truncate(a)
+                let sb: i64 = int.truncate(b)
+                let min_val: i64 = if w == 64 {
+                    int.I64_MIN
+                } else if w == 32 {
+                    -2147483648i64
+                } else if w == 16 {
+                    -32768i64
+                } else {
+                    -128i64
+                }
+                if sa == min_val && sb == -1i64 {
+                    return Ok(0)
+                }
+                Ok(int.truncate(sa % sb))
+            } else {
+                Ok(a % b)
+            }
+        },
+        ir.Shl => {
+            if checked && y >= w {
+                return Error(1)
+            }
+            let shift = y & (w - 1)
+            Ok(do_norm_int(int.wrapping_shl(a, int.narrow(shift)), ty))
+        },
+        ir.Shr => {
+            if checked && y >= w {
+                return Error(1)
+            }
+            let shift = y & (w - 1)
+            if s {
+                let sa: i64 = int.truncate(a)
+                Ok(do_norm_int(int.truncate(int.wrapping_shr(sa, int.narrow(shift))), ty))
+            } else {
+                Ok(do_norm_int(int.wrapping_shr(a, int.narrow(shift)), ty))
+            }
+        },
+        ir.BitAnd => Ok(do_norm_int(a & b, ty)),
+        ir.BitOr => Ok(do_norm_int(a | b, ty)),
+        ir.BitXor => Ok(do_norm_int(a ^ b, ty)),
+        ir.Min => {
+            if s {
+                let sa: i64 = int.truncate(a)
+                let sb: i64 = int.truncate(b)
+                Ok(
+                    if sa < sb {
+                        a
+                    } else {
+                        b
+                    },
+                )
+            } else {
+                Ok(
+                    if a < b {
+                        a
+                    } else {
+                        b
+                    },
+                )
+            }
+        },
+        ir.Max => {
+            if s {
+                let sa: i64 = int.truncate(a)
+                let sb: i64 = int.truncate(b)
+                Ok(
+                    if sa > sb {
+                        a
+                    } else {
+                        b
+                    },
+                )
+            } else {
+                Ok(
+                    if a > b {
+                        a
+                    } else {
+                        b
+                    },
+                )
+            }
+        },
+    }
+}
+
+fn do_canon32(v: f32) -> u64 {
+    let bits = float.to_bits32(v)
+    if (bits & 0x7F800000u32) == 0x7F800000u32 && (bits & 0x007FFFFFu32) != 0u32 {
+        0x7FC00000u64
+    } else {
+        int.widen(bits)
+    }
+}
+
+fn do_canon64(v: f64) -> u64 {
+    let bits = float.to_bits64(v)
+    if (bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64
+        && (bits & 0x000FFFFFFFFFFFFFu64) != 0u64 {
+        0x7FF8000000000000u64
+    } else {
+        bits
+    }
+}
+
+fn do_f32_from_word(w: u64) -> f32 {
+    float.from_bits32(int.truncate(w))
+}
+
+fn do_f64_from_word(w: u64) -> f64 {
+    float.from_bits64(w)
+}
+
+fn do_float_to_int_rt(x: f64, lo_bits: u64, hi_bits: u64) -> List[u64] {
+    let x_bits = float.to_bits64(x)
+    if (x_bits & 0x7FF0000000000000u64) == 0x7FF0000000000000u64
+        && (x_bits & 0x000FFFFFFFFFFFFFu64) != 0u64 {
+        return [0u64, 1u64]
+    }
+    let t = float.trunc(x)
+    let lo = float.from_bits64(lo_bits)
+    let hi = float.from_bits64(hi_bits)
+    if lo_bits == 0u64 {
+        if float.lt(t, 0.0f64) || float.ge(t, hi) {
+            return [1u64, 1u64]
+        }
+        let res_u: Result[u64, FloatError] = float.to_int(t)
+        let Ok(v) = res_u else {
+            return [1u64, 1u64]
+        }
+        return [v, 0u64]
+    }
+    if float.lt(t, lo) || float.ge(t, hi) {
+        return [1u64, 1u64]
+    }
+    let res_i: Result[i64, FloatError] = float.to_int(t)
+    let Ok(v) = res_i else {
+        return [1u64, 1u64]
+    }
+    [int.truncate(v), 0u64]
+}
+
+fn do_ir_float_call(b: ir.Body, r: ir.Range, args: List[u64]) -> Option[List[u64]] {
+    if ir.spelled(b, r, "f32_canonical") {
+        return Some([do_canon32(do_f32_from_word(args[0]))])
+    }
+    if ir.spelled(b, r, "f64_canonical") {
+        return Some([do_canon64(do_f64_from_word(args[0]))])
+    }
+    if ir.spelled(b, r, "f32_add") {
+        return Some([do_canon32(do_f32_from_word(args[0]) + do_f32_from_word(args[1]))])
+    }
+    if ir.spelled(b, r, "f32_sub") {
+        return Some([do_canon32(do_f32_from_word(args[0]) - do_f32_from_word(args[1]))])
+    }
+    if ir.spelled(b, r, "f32_mul") {
+        return Some([do_canon32(do_f32_from_word(args[0]) * do_f32_from_word(args[1]))])
+    }
+    if ir.spelled(b, r, "f32_div") {
+        return Some([do_canon32(do_f32_from_word(args[0]) / do_f32_from_word(args[1]))])
+    }
+    if ir.spelled(b, r, "f32_sqrt") {
+        return Some([do_canon32(float.sqrt(do_f32_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f32_abs") {
+        return Some([do_canon32(float.abs(do_f32_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f32_floor") {
+        return Some([do_canon32(float.floor(do_f32_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f32_ceil") {
+        return Some([do_canon32(float.ceil(do_f32_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f32_trunc") {
+        return Some([do_canon32(float.trunc(do_f32_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f32_round") {
+        return Some([do_canon32(float.round(do_f32_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f32_round_even") {
+        return Some([do_canon32(float.round_even(do_f32_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f32_mul_add") {
+        return Some([
+            do_canon32(float.mul_add(
+                do_f32_from_word(args[0]),
+                do_f32_from_word(args[1]),
+                do_f32_from_word(args[2]),
+            )),
+        ])
+    }
+    if ir.spelled(b, r, "f32_eq") {
+        return Some([
+            if float.eq(do_f32_from_word(args[0]), do_f32_from_word(args[1])) {
+                1u64
+            } else {
+                0u64
+            },
+        ])
+    }
+    if ir.spelled(b, r, "f32_lt") {
+        return Some([
+            if float.lt(do_f32_from_word(args[0]), do_f32_from_word(args[1])) {
+                1u64
+            } else {
+                0u64
+            },
+        ])
+    }
+    if ir.spelled(b, r, "f32_le") {
+        return Some([
+            if float.le(do_f32_from_word(args[0]), do_f32_from_word(args[1])) {
+                1u64
+            } else {
+                0u64
+            },
+        ])
+    }
+    if ir.spelled(b, r, "f32_from_i64") {
+        let s: i64 = int.truncate(args[0])
+        let f: f32 = float.from_int(s)
+        return Some([do_canon32(f)])
+    }
+    if ir.spelled(b, r, "f32_from_u64") {
+        let f: f32 = float.from_int(args[0])
+        return Some([do_canon32(f)])
+    }
+    if ir.spelled(b, r, "f32_widen") {
+        return Some([do_canon64(float.widen(do_f32_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f32_to_int") {
+        return Some(do_float_to_int_rt(float.widen(do_f32_from_word(args[0])), args[1], args[2]))
+    }
+    if ir.spelled(b, r, "f64_add") {
+        return Some([do_canon64(do_f64_from_word(args[0]) + do_f64_from_word(args[1]))])
+    }
+    if ir.spelled(b, r, "f64_sub") {
+        return Some([do_canon64(do_f64_from_word(args[0]) - do_f64_from_word(args[1]))])
+    }
+    if ir.spelled(b, r, "f64_mul") {
+        return Some([do_canon64(do_f64_from_word(args[0]) * do_f64_from_word(args[1]))])
+    }
+    if ir.spelled(b, r, "f64_div") {
+        return Some([do_canon64(do_f64_from_word(args[0]) / do_f64_from_word(args[1]))])
+    }
+    if ir.spelled(b, r, "f64_sqrt") {
+        return Some([do_canon64(float.sqrt(do_f64_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f64_abs") {
+        return Some([do_canon64(float.abs(do_f64_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f64_floor") {
+        return Some([do_canon64(float.floor(do_f64_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f64_ceil") {
+        return Some([do_canon64(float.ceil(do_f64_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f64_trunc") {
+        return Some([do_canon64(float.trunc(do_f64_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f64_round") {
+        return Some([do_canon64(float.round(do_f64_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f64_round_even") {
+        return Some([do_canon64(float.round_even(do_f64_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f64_mul_add") {
+        return Some([
+            do_canon64(float.mul_add(
+                do_f64_from_word(args[0]),
+                do_f64_from_word(args[1]),
+                do_f64_from_word(args[2]),
+            )),
+        ])
+    }
+    if ir.spelled(b, r, "f64_eq") {
+        return Some([
+            if float.eq(do_f64_from_word(args[0]), do_f64_from_word(args[1])) {
+                1u64
+            } else {
+                0u64
+            },
+        ])
+    }
+    if ir.spelled(b, r, "f64_lt") {
+        return Some([
+            if float.lt(do_f64_from_word(args[0]), do_f64_from_word(args[1])) {
+                1u64
+            } else {
+                0u64
+            },
+        ])
+    }
+    if ir.spelled(b, r, "f64_le") {
+        return Some([
+            if float.le(do_f64_from_word(args[0]), do_f64_from_word(args[1])) {
+                1u64
+            } else {
+                0u64
+            },
+        ])
+    }
+    if ir.spelled(b, r, "f64_from_i64") {
+        let s: i64 = int.truncate(args[0])
+        let f: f64 = float.from_int(s)
+        return Some([do_canon64(f)])
+    }
+    if ir.spelled(b, r, "f64_from_u64") {
+        let f: f64 = float.from_int(args[0])
+        return Some([do_canon64(f)])
+    }
+    if ir.spelled(b, r, "f64_narrow") {
+        return Some([do_canon32(float.narrow(do_f64_from_word(args[0])))])
+    }
+    if ir.spelled(b, r, "f64_to_int") {
+        return Some(do_float_to_int_rt(do_f64_from_word(args[0]), args[1], args[2]))
+    }
+    None
+}
+
+fn do_ir_place(
+    b: ir.Body,
+    starts: List[u64],
+    names: List[u64],
+    frame: u64,
+    a: ir.AddressId,
+) -> u64 {
+    let row = b.addresses[int.widen(a.id)]
+    let mut at = match row.base {
+        ir.SlotBase(s) => frame - 8 * (starts[int.widen(s.id) + 1] - 1),
+        ir.ValueBase(v) => names[ir.value_name(v)],
+        ir.BaseAddress(x) => names[ir.address_name(b, x)],
+        ir.ContextBase => RN_CONTEXT,
+        ir.FunctionBase(f) => {
+            let fw: u64 = int.widen(f)
+            0x5000000000u64 + fw
+        },
+        ir.DataBase(_) | ir.StackBase => fail("external address in differential IR model"),
+    }
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        at += match b.steps[i] {
+            ir.Field(n) => {
+                let nw: u64 = int.widen(n)
+                8 * nw
+            },
+            ir.Lane(offset: o, ..) => int.widen(o),
+            ir.Byte(v) => names[ir.value_name(v)],
+            _ => fail("unsupported address step in differential IR model"),
+        }
+    }
+    at
+}
+
+fn do_ir_inst(
+    mut vm: RnVm,
+    bodies: List[ir.Body],
+    b: ir.Body,
+    starts: List[u64],
+    mut names: List[u64],
+    frame: u64,
+    k: u64,
+) -> u64 {
+    if vm.fuel == 0 {
+        fail("differential IR model ran out of fuel")
+    }
+    vm.fuel -= 1
+    match b.insts[k] {
+        ir.Literal(result: r, placed: placed, ..) => {
+            names[ir.value_name(r)] = int.widen(placed)
+        },
+        ir.Const(result: r, bits: bits) => {
+            names[ir.value_name(r)] = bits
+        },
+        ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f) => {
+            match do_ir_binary(
+                op,
+                ty,
+                names[ir.value_name(x)],
+                names[ir.value_name(y)],
+                f != None,
+            ) {
+                Ok(w) => {
+                    names[ir.value_name(r)] = w
+                },
+                Error(code) => {
+                    vm.status = code
+                    return rn_fails(f)
+                },
+            }
+        },
+        ir.Compare(op: op, ty: ty, result: r, left: x, right: y) => {
+            let lhs = do_norm_int(names[ir.value_name(x)], ty)
+            let rhs = do_norm_int(names[ir.value_name(y)], ty)
+            names[ir.value_name(r)] = rn_compare(op, ty, lhs, rhs)
+        },
+        ir.Place(address: a, ..) => {
+            names[ir.address_name(b, a)] = do_ir_place(b, starts, names, frame, a)
+        },
+        ir.Read(result: r, address: a) => {
+            let at = names[ir.address_name(b, a)]
+            if machine.is_wide(b, r) {
+                names[ir.value_name(r)] = rn_read_bytes(vm, at, 8)
+                names[ir.names(b) + ir.value_name(r)] = rn_read_bytes(vm, at + 8, 8)
+            } else {
+                names[ir.value_name(r)] = rn_read(vm, b, a, at)
+            }
+        },
+        ir.Locate(result: r, address: a) => {
+            names[ir.value_name(r)] = names[ir.address_name(b, a)]
+        },
+        ir.Store(address: a, value: v) => {
+            let at = names[ir.address_name(b, a)]
+            let width = if machine.is_wide(b, v) {
+                16u8
+            } else {
+                direct.access(b, a).0
+            }
+            if width != 8 || rn_lane(b, a) || at % 8 != 0 && at >= RN_HEAP && at < vm.next {
+                let n: u64 = int.widen(width)
+                rn_check(vm, at, n)
+                for i in 0u64 .. n {
+                    let word = names[ir.value_name(v) + i / 8 * ir.names(b)]
+                    rn_put_byte(mut vm, at + i, word >> (8 * (i % 8)))
+                }
+            } else {
+                rn_store(mut vm, at, names[ir.value_name(v)])
+            }
+        },
+        ir.Tick(..) => {},
+        ir.Drop(..) => fail("unexpected runtime drop in differential IR model"),
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let mut args: List[u64] = list.new()
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                match b.args[i] {
+                    ir.ByValue(v) => {
+                        let vn = ir.value_name(v)
+                        list.push(mut args, names[vn])
+                        if machine.is_wide(b, v) {
+                            list.push(mut args, names[ir.names(b) + vn])
+                        }
+                    },
+                    ir.ByAddress(a) => list.push(mut args, names[ir.address_name(b, a)]),
+                }
+            }
+            let got = match row.callee {
+                ir.Direct(f) => do_ir_exec(mut vm, bodies, int.widen(f), args),
+                ir.Indirect(v) => {
+                    let target = names[ir.value_name(v)]
+                    let fid = if target >= 0x5000000000u64 {
+                        target - 0x5000000000u64
+                    } else if target > 0 {
+                        target - 1
+                    } else {
+                        fail("invalid indirect callee \(target)")
+                    }
+                    do_ir_exec(mut vm, bodies, fid, args)
+                },
+                ir.Closure(a) => {
+                    let closure_addr = names[ir.address_name(b, a)]
+                    let fn_word = rn_load(vm, closure_addr)
+                    let env_ptr = rn_load(vm, closure_addr + 8)
+                    let fid = if fn_word >= 0x5000000000u64 {
+                        fn_word - 0x5000000000u64
+                    } else if fn_word > 0 {
+                        fn_word - 1
+                    } else {
+                        fail("invalid closure callee \(fn_word)")
+                    }
+                    let mut cargs: List[u64] = list.new()
+                    list.push(mut cargs, env_ptr)
+                    for x in args {
+                        list.push(mut cargs, x)
+                    }
+                    do_ir_exec(mut vm, bodies, fid, cargs)
+                },
+                ir.Runtime(r) => {
+                    if let Some(take res) = do_ir_float_call(b, r, args) {
+                        Some(take res)
+                    } else if ir.spelled(b, r, "prefetch_t0") {
+                        Some(list.new())
+                    } else if ir.spelled(b, r, "stack_pointer") {
+                        Some([vm.sp])
+                    } else {
+                        rn_runtime(mut vm, b, r, args)
+                    }
+                },
+                ir.TaskEntry(f) => {
+                    let fw: u64 = int.widen(f)
+                    Some([fw + 1])
+                },
+                ir.Import(..) => fail("unexpected import call in differential IR model"),
+            }
+            let Some(results) = got else {
+                if let ir.Direct(_) = row.callee && row.fail == None {
+                    fail("unchecked direct call failed")
+                }
+                return rn_fails(row.fail)
+            }
+            let mut pos = 0u64
+            for j in 0u64 .. int.widen(row.results.len) {
+                let rv = b.pool[int.widen(row.results.start) + j]
+                let vn = ir.value_name(rv)
+                if pos >= list.len(results) {
+                    fail("call returned too few words")
+                }
+                names[vn] = results[pos]
+                pos += 1
+                if machine.is_wide(b, rv) {
+                    if pos >= list.len(results) {
+                        fail("call returned too few words for wide result")
+                    }
+                    names[ir.names(b) + vn] = results[pos]
+                    pos += 1
+                }
+            }
+            if pos != list.len(results) {
+                let cname = match row.callee {
+                    ir.Direct(fid) => "direct(\(fid))",
+                    ir.Indirect(v) => "indirect(\(v.id))",
+                    ir.Closure(a) => "closure(\(a.id))",
+                    ir.Runtime(
+                        r,
+                    ) => "runtime(\(ir.slice_text(b.spelling, int.widen(r.start), ir.end(r))))",
+                    ir.TaskEntry(fid) => "task(\(fid))",
+                    ir.Import(..) => "import",
+                }
+                fail("call \(cname) returned \(list.len(results)) words, expected \(pos)")
+            }
+        },
+    }
+    RN_NONE
+}
+
+fn do_ir_edge(b: ir.Body, names: List[u64], e: ir.EdgeId) -> (u64, List[u64], List[u64]) {
+    let edge = b.edges[int.widen(e.id)]
+    let mut lo: List[u64] = list.new()
+    let mut hi: List[u64] = list.new()
+    let stride = ir.names(b)
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        let vn = ir.value_name(b.pool[i])
+        list.push(mut lo, names[vn])
+        list.push(mut hi, names[stride + vn])
+    }
+    (int.widen(edge.target.id), lo, hi)
+}
+
+fn do_ir_exec(mut vm: RnVm, bodies: List[ir.Body], f: u64, args: List[u64]) -> Option[List[u64]] {
+    let b = view bodies[f]
+    let starts = direct.slot_starts(b)
+    let stride = ir.names(b)
+    let mut names: List[u64] = list.new()
+    list.fill(mut names, 2 * stride, 0)
+    let caller = vm.sp
+    let frame = caller - 8
+    vm.sp = caller - 8 * (starts[list.len(starts) - 1] + 2)
+    let mut at = 0u64
+    let mut incoming_lo = clone(args)
+    let mut incoming_hi: List[u64] = list.new()
+    list.fill(mut incoming_hi, list.len(args), 0)
+    let mut saved_status = 0u64
+    loop {
+        let blk = b.blocks[at]
+        if int.widen(blk.params.len) != list.len(incoming_lo) {
+            fail("block \(at) param mismatch")
+        }
+        for j in 0u64 .. list.len(incoming_lo) {
+            let vn = ir.value_name(ir.param(b, at, j))
+            names[vn] = incoming_lo[j]
+            names[stride + vn] = incoming_hi[j]
+        }
+        let mut failed = RN_NONE
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            failed = do_ir_inst(mut vm, bodies, b, starts, mut names, frame, k)
+            if failed != RN_NONE {
+                let cln = k < list.len(b.origins) && ir.cleaning(b.origins[k])
+                if !cln || saved_status == 0 {
+                    saved_status = vm.status
+                }
+                break
+            }
+        }
+        if failed != RN_NONE {
+            at = failed
+            incoming_lo = list.new()
+            incoming_hi = list.new()
+            continue
+        }
+        let (next, given_lo, given_hi) = match blk.term {
+            ir.Jump(e) => do_ir_edge(b, names, e),
+            ir.Branch(condition: x, yes: y, no: n) => if names[ir.value_name(x)] != 0 {
+                do_ir_edge(b, names, y)
+            } else {
+                do_ir_edge(b, names, n)
+            },
+            ir.Switch(value: x, arms: arms, otherwise: o) => {
+                let key = names[ir.value_name(x)]
+                let mut edge = o
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    if b.arms[i].key == key {
+                        edge = b.arms[i].edge
+                    }
+                }
+                do_ir_edge(b, names, edge)
+            },
+            ir.Raise(cause: why, cleanup: Some(c)) => {
+                vm.status = int.widen(direct.cause_code(why))
+                saved_status = vm.status
+                (int.widen(c.id), list.new(), list.new())
+            },
+            ir.Raise(cause: why, cleanup: None) => {
+                vm.status = int.widen(direct.cause_code(why))
+                vm.sp = caller
+                return None
+            },
+            ir.Propagate => {
+                vm.status = saved_status
+                vm.sp = caller
+                return None
+            },
+            ir.Return(r) => {
+                vm.status = 0
+                let mut out: List[u64] = list.new()
+                for i in int.widen(r.start) .. ir.end(r) {
+                    list.push(mut out, names[ir.value_name(b.pool[i])])
+                }
+                vm.sp = caller
+                return Some(out)
+            },
+            ir.Unreachable => fail("reached unreachable in differential IR model"),
+        }
+        at = next
+        incoming_lo = given_lo
+        incoming_hi = given_hi
+    }
+}
+
+fn do_ir_run(tag: String, c: check.Checked, bodies: List[ir.Body]) -> (DoOutcome, u64) {
+    let Some(entry) = c.entry else {
+        fail("\(tag): missing main entry")
+    }
+    let mut vm = rn_vm()
+    let floor = vm.sp - 7864320
+    rn_store(mut vm, native.STACK_FLOOR, floor)
+    rn_store(mut vm, native.STACK_FLOOR + 8, floor - 262144)
+    rn_statics(mut vm, c)
+    let mut args: List[u64] = list.new()
+    list.fill(mut args, int.widen(bodies[int.widen(entry)].blocks[0].params.len), 0)
+    let result = do_ir_exec(mut vm, bodies, int.widen(entry), args)
+    let _ = rn_label(mut vm)
+    let leaked = map.len(vm.live) + map.len(vm.files)
+    let outcome = match result {
+        Some(words) => {
+            if list.len(words) != 1 {
+                fail("\(tag): main returned \(list.len(words)) words")
+            }
+            DoOk(words[0])
+        },
+        None => DoTrap(do_cause_from_status(vm.status)),
+    }
+    (outcome, leaked)
+}
+
+fn do_rewrite_bodies(tag: String, bodies: List[ir.Body]) -> List[ir.Body] {
+    let mut out: List[ir.Body] = list.new()
+    let mut work = lower.no_passes()
+    for i in 0u64 .. list.len(bodies) {
+        match lower.compiled_body(bodies[i], mut work, do_zero_clock) {
+            Ok(Some(take w)) => list.push(mut out, take w),
+            Ok(None) => list.push(mut out, clone(bodies[i])),
+            Error(take fault) => {
+                fail(
+                    "\(tag): rewrite validation failed on body \(i): \(lower.rewrite_diagnostic(take fault))",
+                )
+            },
+        }
+    }
+    take out
+}
+
+fn do_x86_run_plans(
+    plans: List[machine.Plan],
+    entry: u64,
+    args: List[u64],
+    depth: u64,
+) -> (u64, u64) {
+    assert(depth < 64)
+    let p = view plans[entry]
+    let mut regs: List[u64] = []
+    for r in 0u64 .. 32 {
+        ir.push(mut regs, 0xDEAD + r)
+    }
+    for i in 0u64 .. list.len(args) {
+        regs[int.widen(machine.arg_reg(i))] = args[i]
+    }
+    regs[int.widen(machine.R14)] = 100000
+    let mut mem: Map[u64, u64] = map.new()
+    let mut f = x86_flags(1, false, false)
+    let mut known = false
+    let mut place: Option[u64] = None
+    let mut at = 0u64
+    let mut steps = 0u64
+    loop {
+        if at >= list.len(p.blocks) {
+            fail("x86 plan ran off end")
+        }
+        let mut next = at + 1
+        for o in view p.blocks[at].ops {
+            steps += 1
+            assert(steps < 200000)
+            match o {
+                machine.Enter(..)
+                    | machine.Origin(..)
+                    | machine.Term
+                    | machine.Expect(..)
+                    | machine.Define(..)
+                    | machine.Site(..)
+                    | machine.TaskSite(..) => {},
+                machine.Move(dst: d, src: s) => {
+                    let v = x86_read(regs, mem, s)
+                    match d {
+                        machine.Reg(r) => {
+                            regs[int.widen(r)] = v
+                        },
+                        machine.Slot(off) => ir.map_insert(mut mem, off, v),
+                    }
+                },
+                machine.Imm(dst: d, bits: v) => {
+                    regs[int.widen(d)] = v
+                },
+                machine.Status(code: c) => ir.map_insert(mut mem, p.status, int.widen(c)),
+                machine.KeepStatus => {
+                    let old = slot_word(mem, p.status)
+                    let v = if old == 0 {
+                        regs[int.widen(machine.RDX)]
+                    } else {
+                        old
+                    }
+                    regs[int.widen(machine.R10)] = v
+                    ir.map_insert(mut mem, p.status, v)
+                    known = false
+                },
+                machine.Arith(op: k, dst: d, src: s) => {
+                    let (r, flags) = x86_arith(k, regs[int.widen(d)], regs[int.widen(s)])
+                    regs[int.widen(d)] = r
+                    f = flags
+                    known = true
+                },
+                machine.ArithImm(op: k, dst: d, imm: n) => {
+                    let (r, flags) = x86_arith(k, regs[int.widen(d)], sign_extended(n))
+                    regs[int.widen(d)] = r
+                    f = flags
+                    known = true
+                },
+                machine.Wide(op: w) => {
+                    let ax = regs[int.widen(machine.RAX)]
+                    let d = regs[int.widen(machine.R10)]
+                    match w {
+                        machine.F32ToInt | machine.F64ToInt => {
+                            let ran = xf_run(x86_64.float_to_int_code(w == machine.F64ToInt), regs)
+                            for x in 0u64 .. 16 {
+                                regs[x] = ran.regs[x]
+                                regs[16 + x] = ran.xmm[x]
+                            }
+                            known = false
+                        },
+                        machine.UMul => {
+                            let (hi, lo) = int.mul_wide(ax, d)
+                            regs[int.widen(machine.RAX)] = lo
+                            regs[int.widen(machine.RDX)] = hi
+                            f = x86_flags(lo, hi != 0, hi != 0)
+                            known = true
+                        },
+                        machine.UDiv | machine.UDivWide => {
+                            let Some(
+                                (q, r),
+                            ) = int.div_wide(regs[int.widen(machine.RDX)], ax, d) else {
+                                fail("x86 divide fault")
+                            }
+                            regs[int.widen(machine.RAX)] = q
+                            regs[int.widen(machine.RDX)] = r
+                            known = false
+                        },
+                        machine.SDiv => {
+                            let x: i64 = int.truncate(ax)
+                            let y: i64 = int.truncate(d)
+                            if y == 0 || (ax == MIN && d == ALL) {
+                                fail("x86 signed divide fault")
+                            }
+                            regs[int.widen(machine.RAX)] = int.truncate(x / y)
+                            regs[int.widen(machine.RDX)] = int.truncate(x % y)
+                            known = false
+                        },
+                    }
+                },
+                machine.Shift(op: k, dst: d) => {
+                    let n: u32 = ir.narrow(regs[int.widen(machine.RCX)] & 63)
+                    let v = regs[int.widen(d)]
+                    regs[int.widen(d)] = match k {
+                        machine.ShiftLeft => int.wrapping_shl(v, n),
+                        machine.ShiftRight => int.wrapping_shr(v, n),
+                        machine.ShiftArith => {
+                            let s: i64 = int.truncate(v)
+                            int.truncate(int.wrapping_shr(s, n))
+                        },
+                    }
+                    known = false
+                },
+                machine.ShiftImm(op: k, dst: d, count: count) => {
+                    let n: u32 = int.widen(count)
+                    let v = regs[int.widen(d)]
+                    regs[int.widen(d)] = match k {
+                        machine.ShiftLeft => int.wrapping_shl(v, n),
+                        machine.ShiftRight => int.wrapping_shr(v, n),
+                        machine.ShiftArith => {
+                            let s: i64 = int.truncate(v)
+                            int.truncate(int.wrapping_shr(s, n))
+                        },
+                    }
+                    if n != 0 {
+                        f = x86_flags(regs[int.widen(d)], true, true)
+                        known = true
+                    }
+                },
+                machine.BitCount(op: k, dst: d, src: from) => {
+                    let v = regs[int.widen(from)]
+                    regs[int.widen(d)] = match k {
+                        machine.Popcnt => int.widen(int.count_ones(v)),
+                        machine.SwapBytes => int.swap_bytes(v),
+                        machine.Clz => int.widen(int.leading_zeros(v)),
+                        machine.Ctz => int.widen(int.trailing_zeros(v)),
+                        machine.ClzNonZero if v != 0 => int.widen(int.leading_zeros(v)),
+                        machine.CtzNonZero if v != 0 => int.widen(int.trailing_zeros(v)),
+                        machine.ClzNonZero | machine.CtzNonZero => 0xBAD,
+                    }
+                    known = false
+                },
+                machine.Extend(dst: d, src: from, width: w, signed: signed) => {
+                    let sign = 1u64 << (int.widen(w) * 8 - 1)
+                    let low = regs[int.widen(from)] & (sign | (sign - 1))
+                    regs[int.widen(d)] = if signed {
+                        int.wrapping_sub(low ^ sign, sign)
+                    } else {
+                        low
+                    }
+                },
+                machine.ArithSlot(op: k, dst: d, slot: x) => {
+                    let (
+                        r,
+                        flags,
+                    ) = x86_arith(k, regs[int.widen(d)], x86_read(regs, mem, machine.Slot(x)))
+                    regs[int.widen(d)] = r
+                    f = flags
+                    known = true
+                },
+                machine.CmpSlot(reg: r, slot: x, first: first) => {
+                    let held = regs[int.widen(r)]
+                    let word = x86_read(regs, mem, machine.Slot(x))
+                    let (_, flags) = if first {
+                        x86_arith(machine.Sub, word, held)
+                    } else {
+                        x86_arith(machine.Sub, held, word)
+                    }
+                    f = flags
+                    known = true
+                },
+                machine.CmpSlotImm(slot: x, imm: n) => {
+                    let word = x86_read(regs, mem, machine.Slot(x))
+                    let (_, flags) = x86_arith(machine.Sub, word, sign_extended(n))
+                    f = flags
+                    known = true
+                },
+                machine.Cmp(left: l, right: r) => {
+                    let (_, flags) = x86_arith(machine.Sub, regs[int.widen(l)], regs[int.widen(r)])
+                    f = flags
+                    known = true
+                },
+                machine.CmpImm(left: l, imm: n) => {
+                    let (_, flags) = x86_arith(machine.Sub, regs[int.widen(l)], sign_extended(n))
+                    f = flags
+                    known = true
+                },
+                machine.TestBit(bits: w, at: n) => {
+                    let place = regs[int.widen(n)] % 64
+                    f = x86_flags(1, false, regs[int.widen(w)] >> ir.narrow(place) & 1 != 0)
+                    known = true
+                },
+                machine.Select(cond: c, dst: d, src: s) => {
+                    assert(known)
+                    if x86_holds(f, c) {
+                        regs[int.widen(d)] = regs[int.widen(s)]
+                    }
+                },
+                machine.SetBit(cond: c, dst: d) => {
+                    assert(known)
+                    let bit = if x86_holds(f, c) {
+                        1u64
+                    } else {
+                        0
+                    }
+                    regs[int.widen(d)] = (regs[int.widen(d)] & ~255) | bit
+                },
+                machine.Address(dst: d, at: x) => {
+                    regs[int.widen(d)] = x86_sum(regs, x)
+                },
+                machine.Lea(dst: d, slot: off) => if d == machine.R10 {
+                    place = Some(X86_RBP - 8 - off)
+                } else {
+                    regs[int.widen(d)] = X86_RBP - 8 - off
+                },
+                machine.Field(base: r, offset: off) => {
+                    place = Some(regs[int.widen(r)] + int.widen(off))
+                },
+                machine.Load(dst: d) => {
+                    let at = option.unwrap_or(place, regs[int.widen(machine.R10)])
+                    regs[int.widen(d)] = x86_load(mem, at, 8, false)
+                    place = None
+                },
+                machine.LoadNarrow(dst: d, width: w, signed: signed) => {
+                    let at = option.unwrap_or(place, regs[int.widen(machine.R10)])
+                    regs[int.widen(d)] = x86_load(mem, at, w, signed)
+                    place = None
+                },
+                machine.Store(src: s) => {
+                    let at = option.unwrap_or(place, regs[int.widen(machine.R10)])
+                    x86_store(mut mem, at, 8, regs[int.widen(s)])
+                    place = None
+                },
+                machine.StoreNarrow(src: s, width: w) => {
+                    let at = option.unwrap_or(place, regs[int.widen(machine.R10)])
+                    x86_store(mut mem, at, w, regs[int.widen(s)])
+                    place = None
+                },
+                machine.LoadAt(dst: d, at: x, width: w, signed: signed) => {
+                    regs[int.widen(d)] = x86_load(mem, x86_sum(regs, x), w, signed)
+                },
+                machine.StoreAt(src: s, at: x, width: w) => {
+                    x86_store(mut mem, x86_sum(regs, x), w, regs[int.widen(s)])
+                },
+                machine.Test(r) => {
+                    f = x86_flags(regs[int.widen(r)], false, false)
+                    known = true
+                },
+                machine.Charge => {
+                    let v = regs[int.widen(machine.R14)]
+                    regs[int.widen(machine.R14)] = int.wrapping_sub(v, 1)
+                    f = x86_flags(int.wrapping_sub(v, 1), false, v == 0)
+                    known = true
+                },
+                machine.Branch(cond: c, to: t) => {
+                    assert(known)
+                    if x86_holds(f, c) {
+                        next = t
+                        break
+                    }
+                },
+                machine.Jump(to: t) => {
+                    next = t
+                    break
+                },
+                machine.Ret => {
+                    for r in [machine.RBX, machine.R12, machine.R13, machine.R15] {
+                        assert(regs[int.widen(r)] == 0xDEAD + int.widen(r))
+                    }
+                    return (regs[int.widen(machine.RAX)], regs[int.widen(machine.RDX)])
+                },
+                machine.Call(sym, mask) => {
+                    let member.Function(fid) = sym else {
+                        fail("unexpected runtime call in pure x86 backend exec")
+                    }
+                    let mut cargs: List[u64] = list.new()
+                    for ai in 0u64 .. 6 {
+                        let reg = machine.arg_reg(ai)
+                        if ((mask >> int.widen(reg)) & 1) != 0 {
+                            list.push(mut cargs, regs[int.widen(reg)])
+                        } else {
+                            break
+                        }
+                    }
+                    let (value, status) = do_x86_run_plans(plans, int.widen(fid), cargs, depth + 1)
+                    for r in 0u64 .. 32 {
+                        if r != int.widen(machine.R14)
+                            && !(r < 16 && machine.preserved(ir.narrow(r))) {
+                            regs[r] = 0xBAD0000 + r
+                        }
+                    }
+                    regs[int.widen(machine.RAX)] = value
+                    regs[int.widen(machine.RDX)] = status
+                    known = false
+                },
+                machine.Float(op: k, wide: w, dst: d, left: l, right: r) => {
+                    let (code, _) = x86_64.float_code(k, w, d, l, r)
+                    let ran = xf_run(code, regs)
+                    for x in 0u64 .. 16 {
+                        regs[x] = ran.regs[x]
+                        regs[16 + x] = ran.xmm[x]
+                    }
+                    known = false
+                },
+                machine.FloatFlags(wide: w, left: l, right: r, ..) => {
+                    let ran = xf_run(x86_64.flags_code(w, l, r), regs)
+                    f = X86Flags(zf: ran.zf, sf: ran.sf, of: false, cf: ran.cf)
+                    known = true
+                },
+                _ => fail("unsupported op in differential x86 plan exec"),
+            }
+        }
+        at = next
+    }
+}
+
+fn do_plan_is_pure(p: machine.Plan) -> bool {
+    for blk in view p.blocks {
+        for o in view blk.ops {
+            match o {
+                machine.Call(member.Function(_), _) => {},
+                machine.Call(..)
+                    | machine.Invoke
+                    | machine.SymbolAddress(..)
+                    | machine.FrameAddress(..)
+                    | machine.TaskEntry(..)
+                    | machine.TaskGuard(..)
+                    | machine.StepOut(..)
+                    | machine.Literal(..)
+                    | machine.CmpLiteral(..)
+                    | machine.Pack(..)
+                    | machine.MovePack(..)
+                    | machine.LoadPack(..)
+                    | machine.StorePack(..)
+                    | machine.Prefetch(..)
+                    | machine.Trap => return false,
+                _ => {},
+            }
+        }
+    }
+    true
+}
+
+fn do_x86_backend_run(
+    tag: String,
+    bodies: List[ir.Body],
+    entry: u64,
+    omit_frames: bool,
+) -> Option[DoOutcome] {
+    let mut plans: List[machine.Plan] = list.new()
+    let mut scratch = x86_64.backend_scratch()
+    let mut pure = true
+    for i in 0u64 .. list.len(bodies) {
+        let b = view bodies[i]
+        let (take mut plan, take live) = match direct.native_selection(b) {
+            Ok((take p, _, take live)) => (take p, take live),
+            Error(e) => {
+                fail(
+                    "\(tag): x86 selection failed (\(omit_frames)): \(direct_error.select_error_text(e, ir.names(b)))",
+                )
+            },
+        }
+        if omit_frames && direct.is_leaf(plan) {
+            direct.omit_frame(mut plan)
+        }
+        if let Error(f) = direct_check.native_plan(b, plan) {
+            fail(
+                "\(tag): x86 plan check failed (\(omit_frames)): \(direct_error.plan_fault_text(f, b, plan))",
+            )
+        }
+        let mut tight = clone(plan)
+        if omit_frames {
+            x86_64.sink_bank_consts(b, false, mut tight)
+            x86_64.tighten(mut tight)
+            let weight = direct.block_weights(b)
+            x86_64.place_saves(mut tight, weight, weight[0])
+            x86_64.lay_out(mut tight, weight)
+        }
+        let encoded = x86_64.encode_with_scratch(
+            b,
+            live,
+            take plan,
+            int.narrow(i),
+            false,
+            omit_frames,
+            mut scratch,
+        )
+        let Ok(take mem) = take encoded else {
+            fail("\(tag): x86 encode failed (\(omit_frames))")
+        }
+        let Some(code_idx) = member.code_section(mem) else {
+            fail("\(tag): x86 missing code section (\(omit_frames))")
+        }
+        let sec = mem.sections[code_idx]
+        let code_slice = ir.slice_list(mem.bytes, sec.start, sec.start + sec.len)
+        let Ok(_) = direct_check.decode(code_slice) else {
+            fail("\(tag): x86 decode failed (\(omit_frames))")
+        }
+        if !do_plan_is_pure(tight) {
+            pure = false
+        }
+        list.push(mut plans, take tight)
+    }
+    if !pure {
+        return None
+    }
+    let (val, status) = do_x86_run_plans(plans, entry, [], 0)
+    if status == 0 {
+        Some(DoOk(val))
+    } else {
+        Some(DoTrap(do_cause_from_status(status)))
+    }
+}
+
+fn do_arm_backend_run(
+    tag: String,
+    bodies: List[ir.Body],
+    entry: u64,
+    omit_frames: bool,
+) -> Option[DoOutcome] {
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_drop(0))
+    let mut pure = true
+    for i in 0u64 .. list.len(bodies) {
+        let b = view bodies[i]
+        let (take mut plan, take live) = match direct_aarch64.selection(b) {
+            Ok(take sel) => take sel,
+            Error(_) => fail("\(tag): arm64 selection failed (\(omit_frames))"),
+        }
+        if omit_frames && direct_aarch64.is_leaf(plan) {
+            direct_aarch64.omit_frame(mut plan)
+        }
+        if let Error(f) = direct_check.arm_plan(b, plan) {
+            fail(
+                "\(tag): arm64 plan check failed (\(omit_frames)): \(direct_error.check_fault_text(f))",
+            )
+        }
+        let Ok(
+            take mem,
+        ) = direct_aarch64.encode_native(
+            b,
+            live,
+            take plan,
+            int.narrow(i),
+            member.Aarch64Linux,
+        ) else {
+            fail("\(tag): arm64 encode failed (\(omit_frames))")
+        }
+        for r in mem.refs {
+            match r.target {
+                member.Function(_) => {},
+                _ => {
+                    pure = false
+                },
+            }
+        }
+        list.push(mut members, take mem)
+    }
+    if !pure {
+        return None
+    }
+    assert(relocations_hold(members))
+    let linked = clean(take members)
+    let ran = execute(linked.image, linked.starts[entry + 1], [], 100000)
+    match ran {
+        Returned(x) => if x[1] == 0 {
+            Some(DoOk(x[0]))
+        } else {
+            Some(DoTrap(do_cause_from_status(x[1])))
+        },
+        Trapped(pc: pc) => fail("\(tag): arm64 trapped at pc \(pc) (\(omit_frames))"),
+    }
+}
+
+fn do_standalone_modes(tag: String, m: source.syntax.Module, c: check.Checked, emit_elf: bool) {
+    let mut s_dbg = native.session()
+    s_dbg.omit_frames = false
+    let dbg_rodata = match native.standalone_link(mut s_dbg, m, c, []) {
+        Ok(take bs) => take bs,
+        Error(why) => fail("\(tag): x86 standalone debug link failed: \(why)"),
+    }
+    let mut s_dbg2 = native.session()
+    s_dbg2.omit_frames = false
+    let dbg_rodata2 = match native.standalone_link(mut s_dbg2, m, c, []) {
+        Ok(take bs) => take bs,
+        Error(why) => fail("\(tag): x86 standalone debug link 2 failed: \(why)"),
+    }
+    assert(dbg_rodata == dbg_rodata2)
+
+    let mut s_rel = native.session()
+    s_rel.omit_frames = true
+    let rel_rodata = match native.standalone_link(mut s_rel, m, c, []) {
+        Ok(take bs) => take bs,
+        Error(why) => fail("\(tag): x86 standalone release link failed: \(why)"),
+    }
+    assert(dbg_rodata == rel_rodata)
+
+    let mut s_v3 = native.session()
+    s_v3.omit_frames = true
+    s_v3.x86_v3 = true
+    if let Error(why) = native.standalone_link(mut s_v3, m, c, []) {
+        fail("\(tag): x86-v3 standalone release link failed: \(why)")
+    }
+
+    let mut s_arm_dbg = native.session()
+    s_arm_dbg.omit_frames = false
+    if let Error(why) = native.standalone_target(mut s_arm_dbg, m, c, [], member.Aarch64Linux) {
+        fail("\(tag): arm64 standalone debug link failed: \(why)")
+    }
+    let mut s_arm_rel = native.session()
+    s_arm_rel.omit_frames = true
+    if let Error(why) = native.standalone_target(mut s_arm_rel, m, c, [], member.Aarch64Linux) {
+        fail("\(tag): arm64 standalone release link failed: \(why)")
+    }
+
+    if emit_elf {
+        let shell = st_make_shell(member.X86_64Linux)
+        for omit in [false, true] {
+            let mut s_elf = native.session()
+            s_elf.omit_frames = omit
+            let pin = standalone_pin(shell)
+            if let Error(fault) = standalone.compile_standalone(mut s_elf, m, c, [], shell, pin) {
+                fail("\(tag): standalone ELF (\(omit)) failed: \(standalone.refusal_text(fault))")
+            }
+        }
+    }
+}
+
+fn do_comptime_check(tag: String, body: String, expected: u64) {
+    let text = "\(body)\nconst DO_CT_VAL: u64 = compute()\nconst _: () = assert(DO_CT_VAL == \(expected)u64)\n"
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("\(tag): comptime parse failed\n\(body)")
+    }
+    let mut m = take parsed
+    if let Error(r) = check.check(mut m) {
+        fail("\(tag): comptime parity failed (expected \(expected)): \(r.message)\n\(body)")
+    }
+}
+
+fn do_recipe_result(body: String) -> Result[u64, String] {
+    let text = do_recipe_wrapper(body)
+    let mut m = inc_read_units([("app", clone(text))])
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(r) => return Error("check: \(r.message)"),
+    }
+    let Some(entry) = c.entry else {
+        return Error("missing entry")
+    }
+    let groups = closed.normalized_program(m, c, entry)?
+    Ok(list.len(groups))
+}
+
+fn do_verify_program(
+    tag: String,
+    body: String,
+    run_backends: bool,
+    check_comptime: bool,
+    check_recipe: bool,
+    run_standalone: bool,
+    emit_elf: bool,
+    allow_eval_refusal: bool,
+    allow_known_slice_leak: bool,
+) -> (DoOutcome, bool, bool, bool) {
+    let eval_opt = do_eval_probe(tag, body, allow_eval_refusal)
+
+    let native_src = do_native_wrapper(body)
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(native_src))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("\(tag): native parse failed\n\(body)")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(r) => fail("\(tag): native check failed: \(r.message)\n\(body)"),
+    }
+    let raw_bodies = match native.bodies(m, c, member.X86_64Linux) {
+        Ok(take bs) => take bs,
+        Error(why) => fail("\(tag): native.bodies failed: \(why)\n\(body)"),
+    }
+    let opt_bodies = do_rewrite_bodies(tag, raw_bodies)
+
+    let (raw_out, raw_leaked) = do_ir_run(tag, c, raw_bodies)
+    if raw_leaked != 0 && !(allow_known_slice_leak && raw_leaked == 2) {
+        fail("\(tag): raw native IR leaked \(raw_leaked) blocks\n\(body)")
+    }
+    let ref_out = match eval_opt {
+        Some(ev) => {
+            if raw_out != ev {
+                fail(
+                    "\(tag): divergence eval=\(do_outcome_text(ev)) vs raw_ir=\(do_outcome_text(raw_out))\n\(body)",
+                )
+            }
+            ev
+        },
+        None => raw_out,
+    }
+
+    let (opt_out, opt_leaked) = do_ir_run(tag, c, opt_bodies)
+    if opt_leaked != raw_leaked {
+        fail("\(tag): opt native IR leaked \(opt_leaked) blocks vs raw \(raw_leaked)\n\(body)")
+    }
+    if opt_out != ref_out {
+        let mut diag = ""
+        for idx in 0u64 .. list.len(raw_bodies) {
+            if graph.print(raw_bodies[idx]) != graph.print(opt_bodies[idx]) {
+                string.push(
+                    mut diag, "\n--- RAW[\(idx)] ---\n\(graph.print(raw_bodies[idx]))\n--- OPT[\(idx)] ---\n\(graph.print(opt_bodies[idx]))",
+                )
+            }
+        }
+        fail(
+            "\(tag): divergence ref=\(do_outcome_text(ref_out)) vs opt_ir=\(do_outcome_text(opt_out))\n\(body)\(diag)",
+        )
+    }
+
+    let mut x86_ran = false
+    let mut arm_ran = false
+    if run_backends {
+        let Some(entry_u32) = c.entry else {
+            fail("\(tag): missing entry")
+        }
+        let entry: u64 = int.widen(entry_u32)
+        let mut x86_dbg_ok = false
+        let mut x86_rel_ok = false
+        let mut arm_dbg_ok = false
+        let mut arm_rel_ok = false
+        if let Some(x86_dbg) = do_x86_backend_run(tag, opt_bodies, entry, false) {
+            if x86_dbg != ref_out {
+                fail(
+                    "\(tag): divergence ref=\(do_outcome_text(ref_out)) vs x86_debug=\(do_outcome_text(x86_dbg))\n\(body)",
+                )
+            }
+            x86_dbg_ok = true
+        }
+        if let Some(x86_rel) = do_x86_backend_run(tag, opt_bodies, entry, true) {
+            if x86_rel != ref_out {
+                fail(
+                    "\(tag): divergence ref=\(do_outcome_text(ref_out)) vs x86_release=\(do_outcome_text(x86_rel))\n\(body)",
+                )
+            }
+            x86_rel_ok = true
+        }
+        if let Some(arm_dbg) = do_arm_backend_run(tag, opt_bodies, entry, false) {
+            if arm_dbg != ref_out {
+                fail(
+                    "\(tag): divergence ref=\(do_outcome_text(ref_out)) vs arm64_debug=\(do_outcome_text(arm_dbg))\n\(body)",
+                )
+            }
+            arm_dbg_ok = true
+        }
+        if let Some(arm_rel) = do_arm_backend_run(tag, opt_bodies, entry, true) {
+            if arm_rel != ref_out {
+                fail(
+                    "\(tag): divergence ref=\(do_outcome_text(ref_out)) vs arm64_release=\(do_outcome_text(arm_rel))\n\(body)",
+                )
+            }
+            arm_rel_ok = true
+        }
+        x86_ran = x86_dbg_ok && x86_rel_ok
+        arm_ran = arm_dbg_ok && arm_rel_ok
+    }
+
+    if run_standalone || emit_elf || check_recipe {
+        let app_src = do_recipe_wrapper(body)
+        let mut m_app = inc_read_units([("app", clone(app_src))])
+        let c_app = match check.check(mut m_app) {
+            Ok(take checked) => take checked,
+            Error(r) => fail("\(tag): standalone check failed: \(r.message)\n\(body)"),
+        }
+        if run_standalone || emit_elf {
+            do_standalone_modes(tag, m_app, c_app, emit_elf)
+        }
+        if check_recipe {
+            let Some(app_entry) = c_app.entry else {
+                fail("\(tag): missing standalone entry")
+            }
+            if let Error(why) = closed.normalized_program(m_app, c_app, app_entry) {
+                fail("\(tag): --emit recipe failed: \(why)\n\(body)")
+            }
+        }
+    }
+
+    if check_comptime {
+        if let DoOk(v) = ref_out {
+            do_comptime_check(tag, body, v)
+        }
+    }
+
+    (ref_out, option.is_some(eval_opt), x86_ran, arm_ran)
+}
+
+fn do_int_type_name(idx: u64) -> String {
+    match idx {
+        0 => "i8",
+        1 => "i16",
+        2 => "i32",
+        3 => "i64",
+        4 => "u8",
+        5 => "u16",
+        6 => "u32",
+        _ => "u64",
+    }
+}
+
+fn do_int_signed(idx: u64) -> bool {
+    idx < 4
+}
+
+fn do_int_width(idx: u64) -> u64 {
+    match idx % 4 {
+        0 => 8,
+        1 => 16,
+        2 => 32,
+        _ => 64,
+    }
+}
+
+fn do_int_min_expr(idx: u64) -> String {
+    match idx {
+        0 => "int.I8_MIN",
+        1 => "int.I16_MIN",
+        2 => "int.I32_MIN",
+        3 => "int.I64_MIN",
+        4 => "int.U8_MIN",
+        5 => "int.U16_MIN",
+        6 => "int.U32_MIN",
+        _ => "int.U64_MIN",
+    }
+}
+
+fn do_int_max_expr(idx: u64) -> String {
+    match idx {
+        0 => "int.I8_MAX",
+        1 => "int.I16_MAX",
+        2 => "int.I32_MAX",
+        3 => "int.I64_MAX",
+        4 => "int.U8_MAX",
+        5 => "int.U16_MAX",
+        6 => "int.U32_MAX",
+        _ => "int.U64_MAX",
+    }
+}
+
+fn do_int_boundary_expr(ty_idx: u64, pick: u64) -> String {
+    let ty = do_int_type_name(ty_idx)
+    let min_e = do_int_min_expr(ty_idx)
+    let max_e = do_int_max_expr(ty_idx)
+    if do_int_signed(ty_idx) {
+        match pick % 14 {
+            0 => min_e,
+            1 => "int.wrapping_add(\(min_e), 1\(ty))",
+            2 => "-2\(ty)",
+            3 => "-1\(ty)",
+            4 => "0\(ty)",
+            5 => "1\(ty)",
+            6 => "2\(ty)",
+            7 => "7\(ty)",
+            8 => "-7\(ty)",
+            9 => "16\(ty)",
+            10 => "-16\(ty)",
+            11 => "int.wrapping_sub(\(max_e), 1\(ty))",
+            12 => max_e,
+            _ => "int.wrapping_sub(0\(ty), 3\(ty))",
+        }
+    } else {
+        match pick % 14 {
+            0 => min_e,
+            1 => "1\(ty)",
+            2 => "2\(ty)",
+            3 => "3\(ty)",
+            4 => "7\(ty)",
+            5 => "8\(ty)",
+            6 => "15\(ty)",
+            7 => "16\(ty)",
+            8 => "31\(ty)",
+            9 => "63\(ty)",
+            10 => "127\(ty)",
+            11 => "128\(ty)",
+            12 => "int.wrapping_sub(\(max_e), 1\(ty))",
+            _ => max_e,
+        }
+    }
+}
+
+fn do_to_u64_fn(name: String, ty: String, signed: bool) -> String {
+    if signed {
+        "fn \(name)(x: \(ty)) -> u64 { let w: i64 = int.widen(x); int.truncate(w) }\n"
+    } else {
+        "fn \(name)(x: \(ty)) -> u64 { int.widen(x) }\n"
+    }
+}
+
+fn do_gen_int_program(mut rng: DoRng, idx: u64) -> (String, bool, bool) {
+    let ty_idx = idx % 8
+    let ty = do_int_type_name(ty_idx)
+    let w = do_int_width(ty_idx)
+    let signed = do_int_signed(ty_idx)
+    let a = do_int_boundary_expr(ty_idx, do_next(mut rng))
+    let b = do_int_boundary_expr(ty_idx, do_next(mut rng))
+    let c = do_int_boundary_expr(ty_idx, do_next(mut rng))
+    let mode = idx / 8
+    let helper = "fn hide(x: \(ty)) -> \(ty) { x }\n\(do_to_u64_fn("to_u64", ty, signed))"
+    if mode == 0 {
+        let op = match do_range(mut rng, 5) {
+            0 => "+",
+            1 => "-",
+            2 => "*",
+            3 => "/",
+            _ => "%",
+        }
+        let body = "\(helper)fn compute() -> u64 {\n    let a = hide(\(a))\n    let b = hide(\(b))\n    to_u64(a \(op) b)\n}\n"
+        return (body, false, false)
+    }
+    if mode == 1 {
+        let sh = match do_range(mut rng, 6) {
+            0 => 0u64,
+            1 => 1u64,
+            2 => w - 1,
+            3 => w,
+            4 => w + 1,
+            _ => w / 2,
+        }
+        let op = if do_range(mut rng, 2) == 0 {
+            "<<"
+        } else {
+            ">>"
+        }
+        let body = "\(helper)fn hide_sh(n: \(ty)) -> \(ty) { n }\nfn compute() -> u64 {\n    let a = hide(\(a))\n    let s = hide_sh(\(sh)\(ty))\n    to_u64(a \(op) s)\n}\n"
+        return (body, false, false)
+    }
+    if mode == 2 {
+        let body = "\(helper)fn compute() -> u64 {\n    let a = hide(\(a))\n    let b = hide(\(b))\n    let c = hide(\(c))\n    let w1 = int.wrapping_add(a, b)\n    let w2 = int.wrapping_sub(w1, c)\n    let w3 = int.wrapping_mul(w2, a)\n    let s1 = int.saturating_add(a, b)\n    let s2 = int.saturating_sub(s1, c)\n    let s3 = int.saturating_mul(s2, 2\(ty))\n    let bw = (w3 ^ s3) | (a & b)\n    let c1: u64 = match int.checked_add(a, b) { Some(v) => to_u64(v), None => 0x1111u64 }\n    let c2: u64 = match int.checked_sub(a, b) { Some(v) => to_u64(v), None => 0x2222u64 }\n    let c3: u64 = match int.checked_mul(a, b) { Some(v) => to_u64(v), None => 0x3333u64 }\n    let c4: u64 = match int.checked_div(a, b) { Some(v) => to_u64(v), None => 0x4444u64 }\n    let c5: u64 = match int.checked_rem(a, b) { Some(v) => to_u64(v), None => 0x5555u64 }\n    int.wrapping_add(to_u64(bw), int.wrapping_add(c1 ^ (c2 << 3), int.wrapping_add(c3 ^ (c4 << 5), c5)))\n}\n"
+        return (body, true, false)
+    }
+    if mode == 3 {
+        let min_e = do_int_min_expr(ty_idx)
+        let guard = if signed {
+            "b != 0\(ty) && !(a == \(min_e) && b == -1\(ty))"
+        } else {
+            "b != 0\(ty)"
+        }
+        let body = "\(helper)fn compute() -> u64 {\n    let a = hide(\(a))\n    let b = hide(\(b))\n    let c = hide(\(c))\n    let safe_div = if \(guard) && (a / b) != c { 101u64 } else { 202u64 }\n    let safe_rem = if b == 0\(ty) || (a % b) == 0\(ty) { 303u64 } else { 404u64 }\n    let cmp_bits = (if a < b { 1u64 } else { 0u64 }) | (if a <= b { 2u64 } else { 0u64 }) | (if a > c { 4u64 } else { 0u64 }) | (if b >= c { 8u64 } else { 0u64 }) | (if a == b { 16u64 } else { 0u64 }) | (if a != c { 32u64 } else { 0u64 })\n    let sel = if (a < b) != (b < c) { to_u64(a) } else { to_u64(c) }\n    int.wrapping_add(safe_div ^ safe_rem, int.wrapping_add(cmp_bits << 8, sel))\n}\n"
+        return (body, true, false)
+    }
+    if mode == 4 {
+        let min_e = do_int_min_expr(ty_idx)
+        let max_e = do_int_max_expr(ty_idx)
+        let edge_expr = if signed {
+            match do_range(mut rng, 6) {
+                0 => "hide(\(min_e)) / hide(-1\(ty))",
+                1 => "hide(\(min_e)) % hide(-1\(ty))",
+                2 => "hide(\(max_e)) / hide(-1\(ty))",
+                3 => "hide(\(a)) / hide(0\(ty))",
+                4 => "hide(\(max_e)) + hide(1\(ty))",
+                _ => "hide(\(min_e)) - hide(1\(ty))",
+            }
+        } else {
+            match do_range(mut rng, 6) {
+                0 => "hide(\(max_e)) + hide(1\(ty))",
+                1 => "hide(0\(ty)) - hide(1\(ty))",
+                2 => "hide(\(max_e)) * hide(2\(ty))",
+                3 => "hide(\(a)) / hide(0\(ty))",
+                4 => "hide(\(a)) % hide(0\(ty))",
+                _ => "hide(1\(ty)) << hide(\(w)\(ty))",
+            }
+        }
+        let body = "\(helper)fn compute() -> u64 {\n    to_u64(\(edge_expr))\n}\n"
+        return (body, false, false)
+    }
+    if mode == 5 {
+        let mask_shift = if w == 64 {
+            "63u32"
+        } else {
+            "\(w - 1)u32"
+        }
+        if idx % 2 == 0 {
+            let body = "\(helper)fn compute() -> u64 {\n    let mut acc = hide(\(a))\n    let step = hide(\(b))\n    let mut sum = 0u64\n    for i in 0u64 .. 8 {\n        let lz: u64 = int.widen(int.leading_zeros(acc))\n        let tz: u64 = int.widen(int.trailing_zeros(acc))\n        let co: u64 = int.widen(int.count_ones(acc))\n        let sb = to_u64(int.swap_bytes(acc))\n        let sh2: \(ty) = int.truncate(i & int.widen(\(mask_shift)))\n        let checked_sh = if i % 2 == 0 { acc << sh2 } else { acc >> sh2 }\n        sum = int.wrapping_add(sum ^ sb, int.wrapping_add((lz << 16) | (tz << 8) | co, to_u64(checked_sh)))\n        acc = int.wrapping_add(int.wrapping_mul(acc, 3\(ty)), step)\n    }\n    sum\n}\n"
+            return (body, true, false)
+        }
+        let body = "\(helper)fn compute() -> u64 {\n    let mut acc = hide(\(a))\n    let step = hide(\(b))\n    let mut sum = 0u64\n    for i in 0u64 .. 8 {\n        let sh: u32 = int.narrow(i % \(w))\n        let wsh = int.wrapping_shl(acc, sh)\n        let rsh = int.wrapping_shr(acc, sh)\n        let rl = int.rotate_left(acc, sh)\n        let rr = int.rotate_right(acc, sh)\n        let lz: u64 = int.widen(int.leading_zeros(acc))\n        let tz: u64 = int.widen(int.trailing_zeros(acc))\n        let co: u64 = int.widen(int.count_ones(acc))\n        let sb = to_u64(int.swap_bytes(acc))\n        sum = int.wrapping_add(sum ^ to_u64(wsh), int.wrapping_add(to_u64(rsh) ^ to_u64(rl), int.wrapping_add(to_u64(rr) ^ sb, (lz << 16) | (tz << 8) | co)))\n        let sh2: \(ty) = int.truncate(i & int.widen(\(mask_shift)))\n        let checked_sh = if i % 2 == 0 { acc << sh2 } else { acc >> sh2 }\n        sum = int.wrapping_add(sum, to_u64(checked_sh))\n        acc = int.wrapping_add(int.wrapping_mul(acc, 3\(ty)), step)\n    }\n    sum\n}\n"
+        return (body, true, true)
+    }
+    if mode == 6 {
+        let dst_idx = (ty_idx + 1 + do_range(mut rng, 7)) % 8
+        let dst = do_int_type_name(dst_idx)
+        let dst_signed = do_int_signed(dst_idx)
+        let wide_ty = if signed {
+            "i64"
+        } else {
+            "u64"
+        }
+        let dst_helper = do_to_u64_fn("dst_u64", dst, dst_signed)
+        let body = "\(helper)\(dst_helper)fn hide_u64(x: u64) -> u64 { x }\nfn compute() -> u64 {\n    let a = hide(\(a))\n    let b = hide(\(b))\n    let w_typed: \(wide_ty) = int.widen(a)\n    let tr: \(dst) = int.truncate(w_typed)\n    let tr_u: u64 = dst_u64(tr)\n    let tn_opt: Option[\(dst)] = int.try_narrow(a)\n    let tn: u64 = match tn_opt {\n        Some(v) => dst_u64(v),\n        None => 0xBEEFu64,\n    }\n    let tn2_opt: Option[\(dst)] = int.try_narrow(b)\n    let tn2: u64 = match tn2_opt {\n        Some(v) => dst_u64(v),\n        None => 0xCAFEu64,\n    }\n    let w_val: u64 = int.truncate(w_typed)\n    let d = hide_u64(1u64 << (do_sh_clamp(to_u64(b))))\n    int.wrapping_add(tr_u ^ tn, int.wrapping_add(tn2 ^ w_val, d))\n}\nfn do_sh_clamp(x: u64) -> u64 { x & 63u64 }\n"
+        return (body, true, false)
+    }
+    let body = "\(helper)fn compute() -> u64 {\n    let mut a = hide(\(a))\n    let mut b = hide(\(b))\n    let mut out = 0u64\n    for k in 0u64 .. 6 {\n        let d: \(ty) = match k % 4 {\n            0 => 2\(ty),\n            1 => 4\(ty),\n            2 => \(if signed { "-2\(ty)" } else { "8\(ty)" }),\n            _ => \(if signed { "-1\(ty)" } else { "3\(ty)" }),\n        }\n        let q = match int.checked_div(a, d) { Some(v) => to_u64(v), None => 999u64 }\n        let r = match int.checked_rem(a, d) { Some(v) => to_u64(v), None => 888u64 }\n        out = int.wrapping_add(int.wrapping_mul(out, 31u64), q ^ (r << 1))\n        let next_a = int.wrapping_add(a, b)\n        b = int.wrapping_sub(b, 1\(ty))\n        a = next_a\n    }\n    out\n}\n"
+    (body, true, false)
+}
+
+@test
+fn differential_oracle_checked_integers_and_division() -> Result[(), ()] {
+    let mut rng = do_rng(0x1010202030304040u64)
+    let mut traps_seen = 0u64
+    let mut ok_seen = 0u64
+    let mut x86_seen = 0u64
+    let mut arm_seen = 0u64
+    for i in 0u64 .. 72 {
+        let (body, can_ct, allow_eval_refusal) = do_gen_int_program(mut rng, i)
+        let emit_elf = i == 0 || i == 16 || i == 32
+        let (
+            out,
+            ev_ran,
+            x86_ran,
+            arm_ran,
+        ) = do_verify_program(
+            "int[\(i)]",
+            body,
+            true,
+            can_ct && i % 2 == 0,
+            true,
+            i % 3 == 0,
+            emit_elf,
+            allow_eval_refusal,
+            false,
+        )
+        if !allow_eval_refusal {
+            assert(ev_ran)
+        }
+        if x86_ran {
+            x86_seen += 1
+        }
+        if arm_ran {
+            arm_seen += 1
+        }
+        match out {
+            DoOk(_) => {
+                ok_seen += 1
+            },
+            DoTrap(_) => {
+                traps_seen += 1
+            },
+        }
+    }
+    for (
+        name,
+        ty,
+        signed,
+        expr,
+    ) in [
+        ("i8_min_div_neg1", "i8", true, "hide(int.I8_MIN) / hide(-1i8)"),
+        ("i16_min_div_neg1", "i16", true, "hide(int.I16_MIN) / hide(-1i16)"),
+        ("i32_min_div_neg1", "i32", true, "hide(int.I32_MIN) / hide(-1i32)"),
+        ("i64_min_div_neg1", "i64", true, "hide(int.I64_MIN) / hide(-1i64)"),
+        ("i8_min_rem_neg1", "i8", true, "hide(int.I8_MIN) % hide(-1i8)"),
+        ("i16_min_rem_neg1", "i16", true, "hide(int.I16_MIN) % hide(-1i16)"),
+        ("i32_min_rem_neg1", "i32", true, "hide(int.I32_MIN) % hide(-1i32)"),
+        ("i64_min_rem_neg1", "i64", true, "hide(int.I64_MIN) % hide(-1i64)"),
+        ("i8_div_zero", "i8", true, "hide(7i8) / hide(0i8)"),
+        ("u64_div_zero", "u64", false, "hide(7u64) / hide(0u64)"),
+        ("u8_sub_underflow", "u8", false, "hide(0u8) - hide(1u8)"),
+        ("i8_add_overflow", "i8", true, "hide(int.I8_MAX) + hide(1i8)"),
+        ("i64_mul_overflow", "i64", true, "hide(int.I64_MAX) * hide(2i64)"),
+        ("u64_shl_64", "u64", false, "hide(1u64) << hide(64u64)"),
+        ("i32_shr_32", "i32", true, "hide(-1i32) >> hide(32i32)"),
+    ] {
+        let body = "fn hide(x: \(ty)) -> \(ty) { x }\n\(do_to_u64_fn("to_u64", ty, signed))fn compute() -> u64 {\n    to_u64(\(expr))\n}\n"
+        let (
+            out,
+            ev_ran,
+            x86_ran,
+            arm_ran,
+        ) = do_verify_program(
+            "int_edge[\(name)]",
+            body,
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        assert(ev_ran)
+        if x86_ran {
+            x86_seen += 1
+        }
+        if arm_ran {
+            arm_seen += 1
+        }
+        match out {
+            DoOk(_) => {
+                ok_seen += 1
+            },
+            DoTrap(_) => {
+                traps_seen += 1
+            },
+        }
+    }
+    assert(ok_seen >= 40 && traps_seen >= 10 && x86_seen >= 40 && arm_seen >= 40)
+    Ok(())
+}
+
+fn do_f64_bits_pool(pick: u64) -> u64 {
+    let table: Inline[
+        u64,
+        20,
+    ] = [
+        0x0000000000000000u64,
+        0x8000000000000000u64,
+        0x3FF0000000000000u64,
+        0xBFF0000000000000u64,
+        0x3FE0000000000000u64,
+        0xBFE0000000000000u64,
+        0x4004000000000000u64,
+        0xC004000000000000u64,
+        0x0000000000000001u64,
+        0x8000000000000001u64,
+        0x000FFFFFFFFFFFFFu64,
+        0x0010000000000000u64,
+        0x7FEFFFFFFFFFFFFFu64,
+        0x7FF0000000000000u64,
+        0xFFF0000000000000u64,
+        0x7FF8000000000000u64,
+        0xFFF8000000001234u64,
+        0x7FF0000000000001u64,
+        0x4340000000000001u64,
+        0xC3E0000000000000u64,
+    ]
+    table[pick % 20]
+}
+
+fn do_f32_bits_pool(pick: u64) -> u32 {
+    let table: Inline[
+        u32,
+        18,
+    ] = [
+        0x00000000u32,
+        0x80000000u32,
+        0x3F800000u32,
+        0xBF800000u32,
+        0x3F000000u32,
+        0xBF000000u32,
+        0x40200000u32,
+        0xC0200000u32,
+        0x00000001u32,
+        0x80000001u32,
+        0x007FFFFFu32,
+        0x00800000u32,
+        0x7F7FFFFFu32,
+        0x7F800000u32,
+        0xFF800000u32,
+        0x7FC00000u32,
+        0xFFC12345u32,
+        0x7F800001u32,
+    ]
+    table[pick % 18]
+}
+
+fn do_gen_float_program(mut rng: DoRng, idx: u64) -> (String, bool) {
+    let mode = idx % 6
+    let a64 = do_f64_bits_pool(do_next(mut rng))
+    let b64 = do_f64_bits_pool(do_next(mut rng))
+    let c64 = do_f64_bits_pool(do_next(mut rng))
+    let a32 = do_f32_bits_pool(do_next(mut rng))
+    let b32 = do_f32_bits_pool(do_next(mut rng))
+    let c32 = do_f32_bits_pool(do_next(mut rng))
+    if mode == 0 {
+        return (
+            "fn hide64(x: f64) -> f64 { x }\nfn compute() -> u64 {\n    let a = hide64(float.from_bits64(\(a64)u64))\n    let b = hide64(float.from_bits64(\(b64)u64))\n    let c = hide64(float.from_bits64(\(c64)u64))\n    let r1 = float.to_bits64(a + b)\n    let r2 = float.to_bits64(a - b)\n    let r3 = float.to_bits64(a * b)\n    let r4 = float.to_bits64(a / b)\n    let r5 = float.to_bits64(-a)\n    let r6 = float.to_bits64((a + c) * (b - (-0.0f64)))\n    let r7: u64 = int.widen(float.to_bits32(float.narrow(a + c)))\n    int.wrapping_add(r1 ^ r2, int.wrapping_add(r3 ^ r4, int.wrapping_add(r5 ^ r6, r7)))\n}\n",
+            false,
+        )
+    }
+    if mode == 1 {
+        return (
+            "fn hide32(x: f32) -> f32 { x }\nfn compute() -> u64 {\n    let a = hide32(float.from_bits32(\(a32)u32))\n    let b = hide32(float.from_bits32(\(b32)u32))\n    let c = hide32(float.from_bits32(\(c32)u32))\n    let r1: u64 = int.widen(float.to_bits32(a + b))\n    let r2: u64 = int.widen(float.to_bits32(a - b))\n    let r3: u64 = int.widen(float.to_bits32(a * b))\n    let r4: u64 = int.widen(float.to_bits32(a / b))\n    let r5: u64 = int.widen(float.to_bits32(-a))\n    let r6: u64 = int.widen(float.to_bits32((a + c) / (b - (-0.0f32))))\n    let r7: u64 = float.to_bits64(float.widen(a))\n    let r8: u64 = int.widen(float.to_bits32(float.narrow(float.from_bits64(\(a64)u64))))\n    int.wrapping_add(r1 ^ (r2 << 5), int.wrapping_add(r3 ^ (r4 << 7), int.wrapping_add(r5 ^ r6, r7 ^ r8)))\n}\n",
+            false,
+        )
+    }
+    if mode == 2 {
+        return (
+            "fn hide64(x: f64) -> f64 { x }\nfn hide32(x: f32) -> f32 { x }\nfn ord_u64(o: Order) -> u64 { match o { Less => 1, Equal => 2, Greater => 3 } }\nfn compute() -> u64 {\n    let a = hide64(float.from_bits64(\(a64)u64))\n    let b = hide64(float.from_bits64(\(b64)u64))\n    let c = hide64(float.from_bits64(\(c64)u64))\n    let s = hide32(float.from_bits32(\(a32)u32))\n    let t = hide32(float.from_bits32(\(b32)u32))\n    let u = hide32(float.from_bits32(\(c32)u32))\n    let f1 = float.to_bits64(float.floor(a))\n    let f2 = float.to_bits64(float.ceil(a))\n    let f3 = float.to_bits64(float.trunc(a))\n    let f4 = float.to_bits64(float.round(a))\n    let f5 = float.to_bits64(float.round_even(a))\n    let f6 = float.to_bits64(float.mul_add(a, b, c))\n    let f7 = float.to_bits64(float.sqrt(c)) ^ float.to_bits64(float.abs(a))\n    let g1: u64 = int.widen(float.to_bits32(float.floor(s)))\n    let g2: u64 = int.widen(float.to_bits32(float.ceil(s)))\n    let g3: u64 = int.widen(float.to_bits32(float.trunc(s)))\n    let g4: u64 = int.widen(float.to_bits32(float.round(s)))\n    let g5: u64 = int.widen(float.to_bits32(float.round_even(s)))\n    let g6: u64 = int.widen(float.to_bits32(float.mul_add(s, t, u)))\n    let g7: u64 = int.widen(float.to_bits32(float.sqrt(u)))\n    let cmp = (if float.eq(a, b) { 1u64 } else { 0u64 }) | (if float.lt(a, b) { 2u64 } else { 0u64 }) | (if float.le(a, b) { 4u64 } else { 0u64 }) | (if float.gt(a, b) { 8u64 } else { 0u64 }) | (if float.ge(a, b) { 16u64 } else { 0u64 }) | (ord_u64(float.total_order(a, b)) << 6) | (ord_u64(float.total_order(s, t)) << 9)\n    int.wrapping_add(f1 ^ f2 ^ f3 ^ f7, int.wrapping_add(f4 ^ f5 ^ f6, g1 ^ g2 ^ g3 ^ g4 ^ g5 ^ g6 ^ g7 ^ cmp))\n}\n",
+            true,
+        )
+    }
+    if mode == 3 {
+        let iv = do_int_boundary_expr(idx % 8, do_next(mut rng))
+        let ity = do_int_type_name(idx % 8)
+        return (
+            "fn hide64(x: f64) -> f64 { x }\nfn hide32(x: f32) -> f32 { x }\nfn hide_i(x: \(ity)) -> \(ity) { x }\nfn ferr(e: FloatError) -> u64 { match e { NaN => 0xAA01u64, OutOfRange => 0xBB02u64 } }\nfn s8_u64(v: i8) -> u64 { let w: i64 = int.widen(v); int.truncate(w) }\nfn s32_u64(v: i32) -> u64 { let w: i64 = int.widen(v); int.truncate(w) }\nfn compute() -> u64 {\n    let iv = hide_i(\(iv))\n    let fd: f64 = float.from_int(iv)\n    let fs: f32 = float.from_int(iv)\n    let d_from = float.to_bits64(fd)\n    let s_from: u64 = int.widen(float.to_bits32(fs))\n    let a = hide64(float.from_bits64(\(a64)u64))\n    let s = hide32(float.from_bits32(\(a32)u32))\n    let r_i8: Result[i8, FloatError] = float.to_int(a)\n    let r_u8: Result[u8, FloatError] = float.to_int(a)\n    let r_i64: Result[i64, FloatError] = float.to_int(a)\n    let r_u64: Result[u64, FloatError] = float.to_int(a)\n    let r_si32: Result[i32, FloatError] = float.to_int(s)\n    let r_su32: Result[u32, FloatError] = float.to_int(s)\n    let c_i8 = match r_i8 { Ok(v) => s8_u64(v), Error(e) => ferr(e) }\n    let c_u8 = match r_u8 { Ok(v) => int.widen(v), Error(e) => ferr(e) }\n    let c_i64 = match r_i64 { Ok(v) => int.truncate(v), Error(e) => ferr(e) }\n    let c_u64 = match r_u64 { Ok(v) => v, Error(e) => ferr(e) }\n    let s_i32 = match r_si32 { Ok(v) => s32_u64(v), Error(e) => ferr(e) }\n    let s_u32 = match r_su32 { Ok(v) => int.widen(v), Error(e) => ferr(e) }\n    int.wrapping_add(d_from ^ s_from, int.wrapping_add(c_i8 ^ (c_u8 << 3), int.wrapping_add(c_i64 ^ c_u64, s_i32 ^ (s_u32 << 5))))\n}\n",
+            true,
+        )
+    }
+    if mode == 4 {
+        let iters = 3u64 + do_range(mut rng, 8)
+        if (idx / 6) % 2 == 0 {
+            return (
+                "fn hide64(x: f64) -> f64 { x }\nfn bump(x: f64, k: u64) -> f64 {\n    if k == 2 { float.from_bits64(\(c64)u64) } else { x + 0.5f64 }\n}\nfn f_step(i: u64, n: u64, acc: f64, alt: f64, keep: f64, chk: u64) -> u64 {\n    if i >= n {\n        return int.wrapping_add(chk, float.to_bits64(acc) ^ float.to_bits64(alt) ^ float.to_bits64(keep))\n    }\n    let n_acc = if i % 2 == 0 { acc + alt } else { bump(acc, i) }\n    let n_alt = if i % 2 == 0 { alt } else { alt * 0.5f64 - acc }\n    let n_keep = if i % 2 == 0 { -keep } else { keep }\n    let swap = (float.to_bits64(n_acc) & 1u64) == 0u64\n    let f_acc = if swap { n_alt } else { n_acc }\n    let f_alt = if swap { n_acc } else { n_alt }\n    let next_chk = int.wrapping_add(int.wrapping_mul(chk, 131u64), float.to_bits64(f_acc) ^ float.to_bits64(n_keep))\n    f_step(i + 1u64, n, f_acc, f_alt, n_keep, next_chk)\n}\nfn compute() -> u64 {\n    f_step(0u64, \(iters)u64, hide64(float.from_bits64(\(a64)u64)), hide64(float.from_bits64(\(b64)u64)), hide64(-0.0f64), 0u64)\n}\n",
+                false,
+            )
+        }
+        return (
+            "fn hide64(x: f64) -> f64 { x }\nfn bump(x: f64, k: u64) -> f64 {\n    if k == 2 { float.from_bits64(\(c64)u64) } else { x + 0.5f64 }\n}\nfn compute() -> u64 {\n    let mut acc = hide64(float.from_bits64(\(a64)u64))\n    let mut alt = hide64(float.from_bits64(\(b64)u64))\n    let mut keep = hide64(-0.0f64)\n    let mut chk = 0u64\n    for i in 0u64 .. \(iters) {\n        if i % 2 == 0 {\n            acc = acc + alt\n            keep = -keep\n        } else {\n            alt = alt * 0.5f64 - acc\n            acc = bump(acc, i)\n        }\n        if (float.to_bits64(acc) & 1u64) == 0u64 {\n            let tmp = acc\n            acc = alt\n            alt = tmp\n        }\n        chk = int.wrapping_add(int.wrapping_mul(chk, 131u64), float.to_bits64(acc) ^ float.to_bits64(keep))\n    }\n    int.wrapping_add(chk, float.to_bits64(acc) ^ float.to_bits64(alt) ^ float.to_bits64(keep))\n}\n",
+            true,
+        )
+    }
+    let iters = 3u64 + do_range(mut rng, 7)
+    if (idx / 6) % 2 == 0 {
+        return (
+            "fn hide32(x: f32) -> f32 { x }\nfn f32_step(i: u64, n: u64, x0: f32, x1: f32, x2: f32, x3: f32, out: u64) -> u64 {\n    if i >= n {\n        return out\n    }\n    let nx = x0 + x1\n    let ny = x1 - x2\n    let nz = x2 * x3\n    let nw = if i == 1 { float.from_bits32(0xFFC12345u32) } else { -x0 / (x1 + 1.0f32) }\n    let b0: u64 = int.widen(float.to_bits32(ny))\n    let b1: u64 = int.widen(float.to_bits32(nz))\n    let b2: u64 = int.widen(float.to_bits32(nw))\n    let b3: u64 = int.widen(float.to_bits32(nx))\n    let next_out = int.wrapping_add(int.wrapping_mul(out, 17u64), b0 ^ (b1 << 3) ^ (b2 << 7) ^ (b3 << 11))\n    f32_step(i + 1u64, n, ny, nz, nw, nx, next_out)\n}\nfn compute() -> u64 {\n    f32_step(0u64, \(iters)u64, hide32(float.from_bits32(\(a32)u32)), hide32(float.from_bits32(\(b32)u32)), hide32(float.from_bits32(\(c32)u32)), hide32(-0.0f32), 0u64)\n}\n",
+            false,
+        )
+    }
+    (
+        "fn hide32(x: f32) -> f32 { x }\nfn compute() -> u64 {\n    let mut x0 = hide32(float.from_bits32(\(a32)u32))\n    let mut x1 = hide32(float.from_bits32(\(b32)u32))\n    let mut x2 = hide32(float.from_bits32(\(c32)u32))\n    let mut x3 = hide32(-0.0f32)\n    let mut out = 0u64\n    for i in 0u64 .. \(iters) {\n        let nx = x0 + x1\n        let ny = x1 - x2\n        let nz = x2 * x3\n        let nw = if i == 1 { float.from_bits32(0xFFC12345u32) } else { -x0 / (x1 + 1.0f32) }\n        x0 = ny\n        x1 = nz\n        x2 = nw\n        x3 = nx\n        let b0: u64 = int.widen(float.to_bits32(x0))\n        let b1: u64 = int.widen(float.to_bits32(x1))\n        let b2: u64 = int.widen(float.to_bits32(x2))\n        let b3: u64 = int.widen(float.to_bits32(x3))\n        out = int.wrapping_add(int.wrapping_mul(out, 17u64), b0 ^ (b1 << 3) ^ (b2 << 7) ^ (b3 << 11))\n    }\n    out\n}\n",
+        true,
+    )
+}
+
+@test
+fn differential_oracle_floats_and_nan_canonicalization() -> Result[(), ()] {
+    let mut rng = do_rng(0xF10A7F10A7001122u64)
+    let mut eval_checked = 0u64
+    let mut eval_float_refused = 0u64
+    let mut x86_seen = 0u64
+    let mut arm_seen = 0u64
+    for i in 0u64 .. 60 {
+        let (body, allow_eval_refusal) = do_gen_float_program(mut rng, i)
+        let emit_elf = i == 0 || i == 4
+        let (
+            out,
+            ev_ran,
+            x86_ran,
+            arm_ran,
+        ) = do_verify_program(
+            "float[\(i)]",
+            body,
+            true,
+            i % 2 == 0,
+            true,
+            i % 3 == 0,
+            emit_elf,
+            allow_eval_refusal,
+            false,
+        )
+        let DoOk(_) = out else {
+            fail("float[\(i)] unexpectedly trapped")
+        }
+        if ev_ran {
+            eval_checked += 1
+        } else {
+            eval_float_refused += 1
+        }
+        if x86_ran {
+            x86_seen += 1
+        }
+        if arm_ran {
+            arm_seen += 1
+        }
+    }
+    assert(
+        eval_checked >= 30
+            && eval_checked + eval_float_refused == 60
+            && x86_seen >= 20
+            && arm_seen >= 20,
+    )
+    Ok(())
+}
+
+fn do_gen_zst_program(mut rng: DoRng, idx: u64) -> (String, bool, bool, bool) {
+    let mode = idx % 6
+    let seed = do_next(mut rng) & 0xFFFF
+    let n = 1u64 + do_range(mut rng, 10)
+    if mode == 0 {
+        let body = "type Empty: plain + key {}\ntype Solo: plain + key = Only()\ntype AllZst: plain + key { a: (), b: Empty, c: Solo }\ntype MixedZst: plain + key { z0: Empty, x: u8, z1: (), y: u64, z2: AllZst }\nfn take_z(e: Empty, u: (), s: Solo) -> ((), Empty, Solo) { (u, e, s) }\nfn compute() -> u64 {\n    let e = Empty()\n    let az = AllZst(a: (), b: e, c: Only())\n    let m1 = MixedZst(z0: Empty(), x: \(seed % 251)u8, z1: (), y: \(seed)u64, z2: az)\n    let m2 = MixedZst(z0: Empty(), x: \(seed % 251)u8, z1: (), y: \(seed + 1)u64, z2: AllZst(a: (), b: Empty(), c: Only()))\n    let p = take_z(m1.z0, m1.z1, m1.z2.c)\n    let eq = if m1 == m2 { 1u64 } else { 0u64 }\n    let eq_z = if p.0 == () && p.1 == Empty() && p.2 == Only() && m1.z2 == m2.z2 { 10u64 } else { 0u64 }\n    let mut u_mut: () = ()\n    u_mut = p.0\n    let _ = u_mut\n    int.widen(m1.x) + m1.y + m2.y + eq + eq_z\n}\n"
+        return (body, true, false, false)
+    }
+    if mode == 1 {
+        let body = "type Empty: plain + key {}\ntype ZEnum: plain + key = A | B(()) | C(Empty) | D(u64, Empty) | E(Empty, u8, ())\nfn score(z: ZEnum) -> u64 {\n    match z {\n        A => 11u64,\n        B(()) => 22u64,\n        C(Empty()) => 33u64,\n        D(v, Empty()) => v + 44u64,\n        E(Empty(), b, ()) => int.widen(b) + 55u64,\n    }\n}\nfn compute() -> u64 {\n    let mut acc = 0u64\n    for i in 0u64 .. \(n + 4) {\n        let z = match i % 5 {\n            0 => A,\n            1 => B(()),\n            2 => C(Empty()),\n            3 => D(i + \(seed)u64, Empty()),\n            _ => E(Empty(), int.truncate(i + \(seed % 100)u64), ()),\n        }\n        let dup = if z == C(Empty()) { 100u64 } else { 0u64 }\n        acc = int.wrapping_add(int.wrapping_mul(acc, 17u64), score(z) + dup)\n    }\n    acc\n}\n"
+        return (body, true, false, false)
+    }
+    if mode == 2 {
+        let body = "type Empty: plain + key {}\nfn opt_u(k: u64) -> Option[()] { if k % 2 == 0 { Some(()) } else { None } }\nfn opt_e(k: u64) -> Option[Empty] { if k % 3 == 0 { Some(Empty()) } else { None } }\nfn nested(k: u64) -> Option[Option[()]] {\n    match k % 3 {\n        0 => None,\n        1 => Some(None),\n        _ => Some(Some(())),\n    }\n}\nfn res_z(k: u64) -> Result[(), Empty] { if k % 2 == 0 { Ok(()) } else { Error(Empty()) } }\nfn compute() -> u64 {\n    let mut acc = 0u64\n    for i in 0u64 .. \(n + 5) {\n        let a = match opt_u(i + \(seed)u64) { Some(()) => 1u64, None => 2u64 }\n        let b = match opt_e(i) { Some(Empty()) => 3u64, None => 5u64 }\n        let c = match nested(i) { None => 7u64, Some(None) => 11u64, Some(Some(())) => 13u64 }\n        let d = match res_z(i) { Ok(()) => 17u64, Error(Empty()) => 19u64 }\n        let eq = if opt_u(i) == Some(()) { 1u64 } else { 0u64 }\n        acc = int.wrapping_add(int.wrapping_mul(acc, 29u64), a + b + c + d + eq)\n    }\n    acc\n}\n"
+        return (body, true, false, false)
+    }
+    if mode == 3 {
+        let sub = (idx / 6) % 4
+        if sub == 0 {
+            let body = "type Empty: plain + key {}\nfn compute() -> u64 {\n    let mut us: List[()] = list.new()\n    let mut es: List[Empty] = list.new()\n    for _ in 0u64 .. \(n + 4) {\n        list.push(mut us, ())\n        list.push(mut es, Empty())\n    }\n    let l1 = list.len(us)\n    let l2 = list.len(es)\n    let mut seen = 0u64\n    for _ in us { seen += 1u64 }\n    for _ in es { seen += 2u64 }\n    list.truncate(mut us, 2)\n    l1 * 1000u64 + l2 * 100u64 + seen * 10u64 + list.len(us)\n}\n"
+            return (body, false, false, false)
+        }
+        if sub == 1 {
+            let body = "type Empty: plain + key {}\nfn compute() -> u64 {\n    let mut us: List[()] = list.new()\n    let mut es: List[Empty] = list.new()\n    for _ in 0u64 .. \(n + 4) {\n        list.push(mut us, ())\n        list.push(mut es, Empty())\n    }\n    let _ = list.pop(mut us)\n    let _ = list.pop(mut es)\n    let _ = us[0]\n    let _ = es[0]\n    list.len(us) * 10u64 + list.len(es)\n}\n"
+            return (body, false, false, true)
+        }
+        if sub == 2 {
+            let body = "type Empty: plain + key {}\nfn compute() -> u64 {\n    let mut us: List[()] = list.new()\n    for _ in 0u64 .. \(n + 2) {\n        list.push(mut us, ())\n    }\n    let _ = us[list.len(us)]\n    1u64\n}\n"
+            return (body, false, true, true)
+        }
+        let body = "type Empty: plain + key {}\nfn compute() -> u64 {\n    let mut us: List[()] = list.new()\n    for _ in 0u64 .. \(n + 4) {\n        list.push(mut us, ())\n    }\n    let sl = list.slice(us, 1, list.len(us))\n    list.len(sl) * 10u64 + list.len(us)\n}\n"
+        return (body, false, false, true)
+    }
+    if mode == 4 {
+        let sub = (idx / 6) % 2
+        if sub == 0 {
+            let body = "type Empty: plain + key {}\ntype Pair[A: plain, B: plain]: plain { first: A, second: B }\nfn id[T](take x: T) -> T { take x }\nfn swap_pair[A: plain, B: plain](p: Pair[A, B]) -> Pair[B, A] { Pair(first: p.second, second: p.first) }\nfn compute() -> u64 {\n    let p1 = swap_pair(Pair(first: (), second: \(seed)u64))\n    let p2 = swap_pair(Pair(first: Empty(), second: p1))\n    let o_u: Option[()] = Some(())\n    let p3 = id(Pair(first: o_u, second: Pair(first: Empty(), second: \(n)u64)))\n    let o = match p3.first { Some(()) => 7u64, None => 0u64 }\n    p2.first.first + p3.second.second + o\n}\n"
+            return (body, true, false, false)
+        }
+        let body = "type Empty: plain + key {}\nfn compute() -> u64 {\n    let arr_u: Inline[(), 4] = [(), (), (), ()]\n    let arr_e: Inline[Empty, 3] = [Empty(), Empty(), Empty()]\n    let arr_m: Inline[(Empty, u16, ()), 3] = [(Empty(), 10u16, ()), (Empty(), 20u16, ()), (Empty(), 30u16, ())]\n    let _ = arr_u[2]\n    let _ = arr_e[1]\n    let s: u64 = int.widen(arr_m[0].1) + int.widen(arr_m[1].1) + int.widen(arr_m[2].1)\n    s + \(seed)u64 + \(n)u64\n}\n"
+        return (body, true, false, true)
+    }
+    let body = "type Empty: plain + key {}\nfn compute() -> u64 {\n    let mut m: Map[u64, ()] = map.new()\n    for i in 0u64 .. \(n + 3) {\n        map.insert(mut m, i + \(seed % 17)u64, ())\n    }\n    let _ = map.remove(mut m, \(seed % 17)u64)\n    let hit = match map.get(m, \(seed % 17)u64 + 1u64) { Some(_) => 11u64, None => 0u64 }\n    let miss = match map.get(m, \(seed % 17)u64) { Some(_) => 1u64, None => 22u64 }\n    let mut keys_sum = 0u64\n    for (k, _) in m { keys_sum += k }\n    let mut list_pairs: List[(Empty, u64, ())] = list.new()\n    for i in 0u64 .. \(n) { list.push(mut list_pairs, (Empty(), i * 3u64, ())) }\n    let mut psum = 0u64\n    for item in list_pairs { psum += item.1 }\n    map.len(m) * 100u64 + hit + miss + keys_sum + psum\n}\n"
+    (body, false, false, false)
+}
+
+@test
+fn differential_oracle_zsts_and_aggregates() -> Result[(), ()] {
+    let mut rng = do_rng(0x00005E7000005E71u64)
+    let mut recipe_ok = 0u64
+    let mut recipe_zst_known = 0u64
+    let mut zst_traps = 0u64
+    let mut x86_seen = 0u64
+    let mut arm_seen = 0u64
+    for i in 0u64 .. 54 {
+        let (body, is_scalar, expects_trap, allow_eval_refusal) = do_gen_zst_program(mut rng, i)
+        let emit_elf = i == 0 || i == 3
+        let (
+            out,
+            ev_ran,
+            x86_ran,
+            arm_ran,
+        ) = do_verify_program(
+            "zst[\(i)]",
+            body,
+            is_scalar,
+            i % 3 == 0 && !expects_trap,
+            false,
+            i % 3 == 0,
+            emit_elf,
+            allow_eval_refusal,
+            false,
+        )
+        if !allow_eval_refusal {
+            assert(ev_ran)
+        }
+        if x86_ran {
+            x86_seen += 1
+        }
+        if arm_ran {
+            arm_seen += 1
+        }
+        if expects_trap {
+            assert(out == DoTrap(DoBounds))
+            zst_traps += 1
+        } else {
+            let DoOk(_) = out else {
+                fail("zst[\(i)] unexpectedly trapped")
+            }
+        }
+        match do_recipe_result(body) {
+            Ok(_) => {
+                recipe_ok += 1
+            },
+            Error(why) => {
+                if string.contains(why, "layout") || string.contains(why, "Layout") {
+                    recipe_zst_known += 1
+                } else {
+                    fail("zst[\(i)] unexpected --emit recipe error: \(why)\n\(body)")
+                }
+            },
+        }
+    }
+    if !(zst_traps > 0 && recipe_ok + recipe_zst_known == 54 && x86_seen >= 10 && arm_seen >= 10) {
+        fail(
+            "zst counters: traps=\(zst_traps) recipe_ok=\(recipe_ok) recipe_known=\(recipe_zst_known) x86=\(x86_seen) arm=\(arm_seen)",
+        )
+    }
+    Ok(())
+}
+
+fn do_gen_control_program(mut rng: DoRng, idx: u64) -> (String, bool, bool, bool) {
+    let mode = idx % 5
+    let seed = do_next(mut rng) & 0xFFFF
+    if mode == 0 {
+        let base = do_range(mut rng, 50)
+        let mut arms = ""
+        for k in 0u64 .. 18 {
+            let v = (k * 7 + seed) % 97 + 1
+            string.push(mut arms, "        \(base + k)u64 => \(v)u64,\n")
+        }
+        let body = "fn dispatch(k: u64) -> u64 {\n    match k {\n\(arms)        _ => k ^ 0x55AAu64,\n    }\n}\nfn compute() -> u64 {\n    let mut acc = 0u64\n    for x in 0u64 .. 28 {\n        let key = if x < 22 { \(base)u64 + x } else { x * 13u64 }\n        acc = int.wrapping_add(int.wrapping_mul(acc, 31u64), dispatch(key))\n    }\n    acc\n}\n"
+        return (body, true, false, false)
+    }
+    if mode == 1 {
+        let body = "fn sparse(k: i64) -> i64 {\n    match k {\n        -9223372036854775808i64 => 11i64,\n        -1000000i64 => 22i64,\n        -2i64 | -1i64 => 33i64,\n        0i64 => 44i64,\n        1i64 | 2i64 | 3i64 => 55i64,\n        17i64 => 66i64,\n        255i64 => 77i64,\n        65535i64 => 88i64,\n        100000000i64 => 99i64,\n        9223372036854775807i64 => 111i64,\n        _ => int.wrapping_add(k, \(seed % 19)i64),\n    }\n}\nfn compute() -> u64 {\n    let probes: Inline[i64, 14] = [\n        int.I64_MIN, -1000000i64, -5i64, -2i64, -1i64, 0i64, 1i64, 3i64, 4i64, 17i64, 255i64, 65535i64, 100000000i64, int.I64_MAX\n    ]\n    let mut acc = 0u64\n    for i in 0u64 .. 14 {\n        let r: u64 = int.truncate(sparse(probes[i]))\n        acc = int.wrapping_add(int.wrapping_mul(acc, 131u64), r)\n    }\n    acc\n}\n"
+        return (body, true, false, false)
+    }
+    if mode == 2 {
+        let stop_at = 2u64 + do_range(mut rng, 5)
+        let ret_at = 4u64 + do_range(mut rng, 5)
+        let body = "fn nested(limit: u64, seed: u64) -> u64 {\n    let mut acc = seed\n    let mut i = 0u64\n    while i < limit {\n        i += 1\n        if i == 2 { continue }\n        let mut j = 0u64\n        while j < 6 {\n            j += 1\n            match (i + j) % 5 {\n                0 => { acc = int.wrapping_add(acc, i * 10u64 + j); continue },\n                1 => { if j == \(stop_at)u64 { break } else { acc ^= j * 7u64 } },\n                2 => { if i == \(ret_at)u64 && j == 3u64 { return acc } else { acc = int.wrapping_add(acc, 13u64) } },\n                _ => { acc = int.wrapping_add(int.wrapping_mul(acc, 3u64), i ^ j) },\n            }\n        }\n        if i == 7 { break }\n    }\n    acc\n}\nfn compute() -> u64 {\n    let a = nested(9u64, \(seed)u64)\n    let b = nested(0u64, \(seed)u64)\n    let c = nested(1u64, \(seed + 1)u64)\n    int.wrapping_add(a ^ b, c)\n}\n"
+        return (body, true, false, false)
+    }
+    if mode == 3 {
+        let sub = (idx / 5) % 4
+        let count = 12u64 + do_range(mut rng, 28)
+        let lo = do_range(mut rng, 4)
+        let hi = lo + 3 + do_range(mut rng, 6)
+        if sub == 0 {
+            let body = "fn compute() -> u64 {\n    let mut xs: List[u64] = list.new()\n    let mut bs: Bytes = list.new()\n    for i in 0u64 .. \(count) {\n        list.push(mut xs, i * 3u64 + \(seed % 23)u64)\n        list.push(mut bs, int.truncate(i * 5u64 + \(seed % 17)u64))\n    }\n    let s1 = list.slice(bs, \(lo)u64, \(hi)u64)\n    let s2 = list.slice(bs, list.len(bs), list.len(bs))\n    let mut sum = list.len(s2)\n    for i in 0u64 .. list.len(s1) {\n        sum = int.wrapping_add(sum, int.widen(s1[i]) * (i + 1u64))\n    }\n    list.swap(mut xs, 0, list.len(xs) - 1)\n    let old = list.set(mut xs, 1, 777u64)\n    let popped = option.unwrap_or(list.pop(mut xs), 0u64)\n    list.truncate(mut xs, 5)\n    int.wrapping_add(sum, old + popped + list.len(xs) + xs[0])\n}\n"
+            return (body, false, false, false)
+        }
+        if sub == 1 {
+            let body = "fn compute() -> u64 {\n    let mut xs: List[u64] = list.new()\n    for i in 0u64 .. \(count) {\n        list.push(mut xs, i + \(seed % 11)u64)\n    }\n    xs[list.len(xs)]\n}\n"
+            return (body, false, true, false)
+        }
+        if sub == 2 {
+            let body = "fn compute() -> u64 {\n    let mut bs: Bytes = list.new()\n    for i in 0u64 .. \(count) {\n        list.push(mut bs, int.truncate(i))\n    }\n    let s = list.slice(bs, 2, list.len(bs) + 1)\n    list.len(s)\n}\n"
+            return (body, false, true, false)
+        }
+        let body = "fn compute() -> u64 {\n    let mut xs: List[u64] = list.new()\n    for i in 0u64 .. \(count) {\n        list.push(mut xs, i * 3u64 + \(seed % 23)u64)\n    }\n    let s1 = list.slice(xs, \(lo)u64, \(hi)u64)\n    let s2 = list.slice(xs, list.len(xs), list.len(xs))\n    let mut sum = list.len(s2)\n    for i in 0u64 .. list.len(s1) {\n        sum = int.wrapping_add(sum, s1[i] * (i + 1u64))\n    }\n    sum\n}\n"
+        return (body, false, false, true)
+    }
+    let body = "fn cluster(x: i16) -> u64 {\n    match x {\n        -5i16 => 10u64,\n        -4i16 => 20u64,\n        -3i16 => 30u64,\n        -2i16 => 40u64,\n        -1i16 => 50u64,\n        100i16 => 100u64,\n        101i16 => 101u64,\n        102i16 => 102u64,\n        103i16 => 103u64,\n        104i16 => 104u64,\n        105i16 => 105u64,\n        1000i16 => 900u64,\n        _ => { let w: i64 = int.widen(int.wrapping_add(x, 7i16)); int.truncate(w) },\n    }\n}\nfn compute() -> u64 {\n    let mut acc = 0u64\n    for i in 0u64 .. 20 {\n        let k: i16 = match i % 5 {\n            0 => int.truncate(i) - 6i16,\n            1 => 99i16 + int.truncate(i % 8),\n            2 => 1000i16,\n            3 => \(seed % 40)i16,\n            _ => -1i16,\n        }\n        acc = int.wrapping_add(int.wrapping_mul(acc, 19u64), cluster(k))\n    }\n    acc\n}\n"
+    (body, true, false, false)
+}
+
+@test
+fn differential_oracle_control_flow_switches_and_slices() -> Result[(), ()] {
+    let mut rng = do_rng(0xC07701F107003344u64)
+    let mut ctrl_traps = 0u64
+    let mut x86_seen = 0u64
+    let mut arm_seen = 0u64
+    for i in 0u64 .. 55 {
+        let (body, is_scalar, expects_trap, allow_eval_refusal) = do_gen_control_program(mut rng, i)
+        let emit_elf = i == 0 || i == 3
+        let allow_slice_leak = i % 5 == 3 && (i / 5) % 4 == 2
+        let (
+            out,
+            ev_ran,
+            x86_ran,
+            arm_ran,
+        ) = do_verify_program(
+            "ctrl[\(i)]",
+            body,
+            is_scalar,
+            i % 2 == 0 && !expects_trap,
+            true,
+            i % 3 == 0,
+            emit_elf,
+            allow_eval_refusal,
+            allow_slice_leak,
+        )
+        if !allow_eval_refusal {
+            assert(ev_ran)
+        }
+        if x86_ran {
+            x86_seen += 1
+        }
+        if arm_ran {
+            arm_seen += 1
+        }
+        if expects_trap {
+            assert(out == DoTrap(DoBounds))
+            ctrl_traps += 1
+        } else {
+            let DoOk(_) = out else {
+                fail("ctrl[\(i)] unexpectedly trapped")
+            }
+        }
+    }
+    assert(ctrl_traps > 0 && x86_seen >= 20 && arm_seen >= 20)
+    Ok(())
+}
+
+fn do_gen_ownership_program(mut rng: DoRng, idx: u64) -> String {
+    let mode = idx % 6
+    let seed = do_next(mut rng) & 0xFFFF
+    let n = 2u64 + do_range(mut rng, 6)
+    if mode == 0 {
+        return "fn mid(s: String) -> View[String] in s {\n    let len = string.byte_len(s)\n    if len <= 2 { string.slice(s, 0, len) } else { string.slice(s, 1, len - 1) }\n}\nfn head_opt(s: String) -> Option[View[String]] in s {\n    if string.is_empty(s) { None } else { Some(string.slice(s, 0, 1)) }\n}\nfn compute() -> u64 {\n    let s = \"abc\(seed)xyz\"\n    let v1 = mid(s)\n    let v2 = mid(mid(s))\n    let kept = clone(v2)\n    let h = match head_opt(v1) { Some(t) => string.byte_len(t), None => 99u64 }\n    let e = match head_opt(\"\") { Some(t) => string.byte_len(t), None => 7u64 }\n    let mut owned = clone(s)\n    string.push(mut owned, \"!\")\n    string.byte_len(s) * 1000u64 + string.byte_len(v1) * 100u64 + string.byte_len(kept) * 10u64 + h + e + string.byte_len(owned)\n}\n"
+    }
+    if mode == 1 {
+        return "type Bucket { tag: u64, items: List[u64], label: String }\nfn bump_list(mut xs: List[u64], delta: u64) {\n    for i in 0u64 .. list.len(xs) {\n        xs[i] = int.wrapping_add(xs[i], delta)\n    }\n    list.push(mut xs, delta * 2u64)\n}\nfn mutate_bucket(mut b: Bucket, k: u64) -> u64 {\n    b.tag = int.wrapping_add(b.tag, k)\n    bump_list(mut b.items, k)\n    string.push(mut b.label, \"+\")\n    b.tag + list.len(b.items) + string.byte_len(b.label)\n}\nfn compute() -> u64 {\n    let mut b = Bucket(tag: \(seed)u64, items: [1u64, 2, 3], label: \"ok\")\n    let snap = clone(b)\n    let mut acc = 0u64\n    for i in 0u64 .. \(n) {\n        acc = int.wrapping_add(acc, mutate_bucket(mut b, i + 1u64))\n    }\n    let mut sum_live = 0u64\n    for x in b.items { sum_live += x }\n    let mut sum_snap = 0u64\n    for x in snap.items { sum_snap += x }\n    int.wrapping_add(acc, sum_live * 10u64 + sum_snap + string.byte_len(snap.label))\n}\n"
+    }
+    if mode == 2 {
+        return "type Boxed { id: u64, data: List[u64] }\nfn pick_branch(cond: bool, take a: Boxed, take b: Boxed) -> Boxed {\n    if cond {\n        take a\n    } else {\n        let mut out = take b\n        list.push(mut out.data, a.id)\n        take out\n    }\n}\nfn compute() -> u64 {\n    let mut cur = Boxed(id: \(seed)u64, data: [10u64, 20u64])\n    for i in 0u64 .. \(n) {\n        let alt = Boxed(id: i + 100u64, data: [i, i + 1u64, i + 2u64])\n        let prev = replace(mut cur, Boxed(id: i, data: [9u64]))\n        cur = pick_branch(i % 2 == 0, take prev, take alt)\n    }\n    let mut sum = cur.id\n    for v in cur.data { sum = int.wrapping_add(sum, v) }\n    sum\n}\n"
+    }
+    if mode == 3 {
+        return "fn fold_list(xs: List[u64], init: u64, f: scoped fn(u64, u64) -> u64) -> u64 {\n    let mut acc = init\n    for x in xs {\n        acc = f(acc, x)\n    }\n    acc\n}\nfn apply_twice(x: u64, f: fn(u64) -> u64) -> u64 { f(f(x)) }\nfn step_fn(x: u64) -> u64 { int.wrapping_add(int.wrapping_mul(x, 3u64), 1u64) }\nfn compute() -> u64 {\n    let mut xs: List[u64] = list.new()\n    for i in 0u64 .. \(n + 3) { list.push(mut xs, i + \(seed % 31)u64) }\n    let factor = \(seed % 11 + 2)u64\n    let mut seen = 0u64\n    let folded = fold_list(xs, 1u64, scoped fn(a: u64, b: u64) -> u64 {\n        seen += 1u64\n        int.wrapping_add(int.wrapping_mul(a, factor), b)\n    })\n    let direct = apply_twice(\(seed)u64, step_fn)\n    int.wrapping_add(folded ^ direct, seen * 17u64)\n}\n"
+    }
+    if mode == 4 {
+        return "fn make_adder(take xs: List[u64], bias: u64) -> own fn(u64) -> u64 {\n    fn(k: u64) -> u64 {\n        let mut s = bias + k\n        for x in xs { s = int.wrapping_add(s, x) }\n        s\n    }\n}\nfn compute() -> u64 {\n    let f = make_adder([1u64, 2, 3, \(seed % 97)u64], \(seed)u64)\n    let a = f(10u64)\n    let b = f(25u64)\n    let g = make_adder([\(n)u64, \(n + 1)u64], a & 0xFFu64)\n    int.wrapping_add(a ^ b, g(5u64))\n}\n"
+    }
+    "type Rec { a: List[u64], b: List[u64] }\nfn first_view(r: View[Rec]) -> View[List[u64]] in r { view r.a }\nfn swap_and_grow(mut r: Rec, v: u64) -> u64 {\n    let old_a = replace(mut r.a, clone(r.b))\n    r.b = take old_a\n    list.push(mut r.a, v)\n    list.len(r.a) * 10u64 + list.len(r.b)\n}\nfn compute() -> u64 {\n    let mut r = Rec(a: [1u64, 2], b: [\(seed % 50)u64, 9, 8])\n    let mut acc = 0u64\n    for i in 0u64 .. \(n) {\n        acc = int.wrapping_add(acc, swap_and_grow(mut r, i + 7u64))\n        let va = first_view(view r)\n        acc = int.wrapping_add(acc, va[0] + va[list.len(va) - 1])\n    }\n    acc\n}\n"
+}
+
+@test
+fn differential_oracle_ownership_views_moves_and_closures() -> Result[(), ()] {
+    let mut rng = do_rng(0x0B7E5C1050005566u64)
+    for i in 0u64 .. 54 {
+        let body = do_gen_ownership_program(mut rng, i)
+        let mode = i % 6
+        let emit_elf = i == 0 || i == 3 || i == 4
+        let (
+            out,
+            ev_ran,
+            _,
+            _,
+        ) = do_verify_program(
+            "own[\(i)]",
+            body,
+            false,
+            i % 3 == 0 && mode != 3 && mode != 4,
+            true,
+            i % 3 == 0,
+            emit_elf,
+            false,
+            false,
+        )
+        assert(ev_ran)
+        let DoOk(_) = out else {
+            fail("own[\(i)] unexpectedly trapped")
+        }
+    }
+    Ok(())
+}
+
+type DoHostEmpty: plain + key {}
+
+type DoHostWrap[A, B] {
+    first: A,
+    second: B
+}
+
+fn do_host_fl_sum(acc: f64, f2: f64, step: f64, rem: u64) -> f64 {
+    if rem == 0 {
+        acc
+    } else {
+        do_host_fl_sum(acc + f2 * step, f2, step + 1.0f64, rem - 1)
+    }
+}
+
+fn do_host_native_kernel(seed: u64) -> u64 {
+    let a: i32 = int.truncate(seed)
+    let b: i32 = if (seed & 1) == 0 {
+        -3i32
+    } else {
+        5i32
+    }
+    let q: i32 = a / b
+    let r: i32 = a % b
+    let f1 = float.from_bits64(
+        if (seed & 2) == 0 {
+            0x8000000000000000u64
+        } else {
+            0xFFF8000000001234u64
+        },
+    )
+    let f2 = float.from_bits64(0x3FF0000000000000u64)
+    let fb = float.to_bits64(do_host_fl_sum(f1, f2, 0.5f64, 4))
+    let mut zs: List[DoHostEmpty] = list.new()
+    for _ in 0u64 .. (seed % 5 + 1) {
+        list.push(mut zs, DoHostEmpty())
+    }
+    let w = DoHostWrap(first: (), second: DoHostWrap(first: DoHostEmpty(), second: list.len(zs)))
+    let sw = match seed % 7 {
+        0 => 101u64,
+        1 => 202u64,
+        2 => 303u64,
+        3 => 404u64,
+        4 => 505u64,
+        5 => 606u64,
+        _ => 707u64,
+    }
+    let mut xs: List[u64] = [10u64, 20, 30]
+    let mut delta = 0u64
+    let add_one = scoped fn(v: u64) -> u64 {
+        delta += 1u64
+        v + delta
+    }
+    for i in 0u64 .. list.len(xs) {
+        xs[i] = add_one(xs[i])
+    }
+    let bs: Bytes = [10u8, 20, 30, 40]
+    let sl = list.slice(bs, 1, 3)
+    let q_w: i64 = int.widen(q)
+    let r_w: i64 = int.widen(r)
+    let q_u: u64 = int.truncate(q_w)
+    let r_u: u64 = int.truncate(r_w)
+    int.wrapping_add(
+        q_u ^ (r_u << 3) ^ fb,
+        w.second.second * 100u64 + sw + xs[1] + xs[2] + int.widen(sl[0]) + int.widen(sl[1]) + delta,
+    )
+}
+
+@test
+fn differential_oracle_host_native_and_cross_class_parity() -> Result[(), ()] {
+    let mut rng = do_rng(0xD1FF0AAC1E007788u64)
+    let mut first_seed = 0u64
+    let mut first_val = 0u64
+    let mut first_body = ""
+    for i in 0u64 .. 16 {
+        let seed = do_next(mut rng) & 0xFFFFFFu64
+        let host_val = do_host_native_kernel(seed)
+        let body = "type DoHostEmpty: plain + key {}\ntype DoHostWrap[A, B] { first: A, second: B }\nfn fl_sum(acc: f64, f2: f64, step: f64, rem: u64) -> f64 {\n    if rem == 0 { acc } else { fl_sum(acc + f2 * step, f2, step + 1.0f64, rem - 1) }\n}\nfn compute() -> u64 {\n    let seed = \(seed)u64\n    let a: i32 = int.truncate(seed)\n    let b: i32 = if (seed & 1) == 0 { -3i32 } else { 5i32 }\n    let q: i32 = a / b\n    let r: i32 = a % b\n    let f1 = float.from_bits64(if (seed & 2) == 0 { 0x8000000000000000u64 } else { 0xFFF8000000001234u64 })\n    let f2 = float.from_bits64(0x3FF0000000000000u64)\n    let fb = float.to_bits64(fl_sum(f1, f2, 0.5f64, 4))\n    let mut zs: List[DoHostEmpty] = list.new()\n    for _ in 0u64 .. (seed % 5 + 1) {\n        list.push(mut zs, DoHostEmpty())\n    }\n    let w = DoHostWrap(first: (), second: DoHostWrap(first: DoHostEmpty(), second: list.len(zs)))\n    let sw = match seed % 7 {\n        0 => 101u64,\n        1 => 202u64,\n        2 => 303u64,\n        3 => 404u64,\n        4 => 505u64,\n        5 => 606u64,\n        _ => 707u64,\n    }\n    let mut xs: List[u64] = [10u64, 20, 30]\n    let mut delta = 0u64\n    let add_one = scoped fn(v: u64) -> u64 {\n        delta += 1u64\n        v + delta\n    }\n    for i in 0u64 .. list.len(xs) {\n        xs[i] = add_one(xs[i])\n    }\n    let bs: Bytes = [10u8, 20, 30, 40]\n    let sl = list.slice(bs, 1, 3)\n    let q_w: i64 = int.widen(q)\n    let r_w: i64 = int.widen(r)\n    let q_u: u64 = int.truncate(q_w)\n    let r_u: u64 = int.truncate(r_w)\n    int.wrapping_add(\n        q_u ^ (r_u << 3) ^ fb,\n        w.second.second * 100u64 + sw + xs[1] + xs[2] + int.widen(sl[0]) + int.widen(sl[1]) + delta,\n    )\n}\n"
+        if i == 0 {
+            first_seed = seed
+            first_val = host_val
+            first_body = clone(body)
+        }
+        let (
+            out,
+            ev_ran,
+            _,
+            _,
+        ) = do_verify_program(
+            "host_cross[\(i)]",
+            body,
+            false,
+            false,
+            false,
+            i % 4 == 0,
+            i == 0,
+            false,
+            false,
+        )
+        assert(ev_ran)
+        if out != DoOk(host_val) {
+            fail("host_cross[\(i)]: host_native=\(host_val) vs oracle=\(do_outcome_text(out))")
+        }
+    }
+    let mut replay_rng = do_rng(0xD1FF0AAC1E007788u64)
+    let replay_seed = do_next(mut replay_rng) & 0xFFFFFFu64
+    assert(replay_seed == first_seed)
+    assert(do_host_native_kernel(replay_seed) == first_val)
+    let (
+        replay_out,
+        replay_ev,
+        _,
+        _,
+    ) = do_verify_program(
+        "host_cross[replay]",
+        first_body,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+    )
+    assert(replay_ev && replay_out == DoOk(first_val))
+    Ok(())
+}
