@@ -33,7 +33,7 @@ fn tighten_with(
     drop_dead_words(mut p, mut ins, mut scratch)
     land_results(mut p, mut ins, mut scratch)
     fuse_addresses(mut p, mut ins, origins, mut notes, mut scratch)
-    share_large_words(mut p, mut ins)
+    share_large_words(mut p, mut ins, mut scratch)
     elide_shift_mask(mut p, mut ins, mut scratch)
     elide_narrow_store_extend(mut p, mut ins, mut scratch)
     drop_dead_words(mut p, mut ins, mut scratch)
@@ -47,51 +47,956 @@ fn tighten_with(
     scratch.ins = take ins
 }
 
-// After immediate folding and allocation, use a surviving copy without reserving a register.
-fn share_large_words(mut p: machine.Plan, mut ins: List[u64]) {
-    for i in 0u64 .. list.len(p.blocks) {
-        let mut bits = 0u64
-        let mut held = 0u64
-        for j in 0u64 .. list.len(p.blocks[i].ops) {
-            let op = p.blocks[i].ops[j]
-            if let machine.Imm(dst: d, bits: n) = op && d < 16 && n > 0xffffffff {
-                if bits == n && held != 0 {
-                    let r: u8 = ir.narrow(int.trailing_zeros(held))
-                    p.blocks[i].ops[j] = if held & reg_bit(d) != 0 {
-                        machine.Term
-                    } else {
-                        machine.Move(dst: machine.Reg(d), src: machine.Reg(r))
+type LargeWords: plain {
+    known: u64,
+    vals: Inline[u64, 16],
+}
+
+fn find_large_word(w: LargeWords, bits: u64) -> Option[u8] {
+    let mut mask = w.known
+    while mask != 0 {
+        let r: u64 = int.widen(int.trailing_zeros(mask))
+        if w.vals[r] == bits {
+            return Some(ir.narrow(r))
+        }
+        mask = mask & (mask - 1)
+    }
+    None
+}
+
+fn is_work_place(p: machine.Plan, ops: List[machine.Op], at: u64) -> bool {
+    let rcx = reg_bit(machine.RCX)
+    for j in at + 1 .. list.len(ops) {
+        match ops[j] {
+            machine.Call(sym, _) => return sym == member.Runtime(direct.TASK_WORK_STEPS),
+            machine.Move(..) | machine.Imm(..) | machine.Literal(..) => {
+                let (used, written) = reg_effect(p, ops, j)
+                if (used | written) & rcx != 0 {
+                    return false
+                }
+            }
+            machine.Origin(..) | machine.Expect(..) | machine.Define(..) | machine.Term => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn switch_tail_start(ops: List[machine.Op]) -> u64 {
+    let mut i = list.len(ops)
+    while i > 0 {
+        i -= 1
+        if let machine.Expect(loc: machine.Reg(r), ..) = ops[i] && r == machine.RAX {
+            return i
+        }
+        match ops[i] {
+            machine.Jump(..) | machine.Branch(..) => {}
+            machine.CmpImm(..) | machine.Cmp(..) | machine.Test(..) => {}
+            machine.Imm(dst: d, ..) if d == machine.R10 => {}
+            _ if silent(ops[i]) => {}
+            _ => return list.len(ops),
+        }
+    }
+    list.len(ops)
+}
+
+fn share_large_block(
+    p: machine.Plan,
+    block: u64,
+    mut ops: List[machine.Op],
+    mut state: LargeWords,
+    mut entry: List[u64],
+    mut saved: List[LargeWords],
+    count: List[u64],
+    record_edges: bool,
+) -> bool {
+    let mut changed = false
+    let tail_start = switch_tail_start(ops)
+    for j in 0u64 .. list.len(ops) {
+        let op = ops[j]
+        if let machine.Imm(dst: d, bits: n) = op && d < 16 {
+            if j < tail_start && n > 0xffffffff && !(d == machine.RCX && is_work_place(p, ops, j)) {
+                if state.known & reg_bit(d) != 0 && state.vals[int.widen(d)] == n {
+                    ops[j] = machine.Term
+                    changed = true
+                } else if let Some(r) = find_large_word(state, n) {
+                    ops[j] = machine.Move(dst: machine.Reg(d), src: machine.Reg(r))
+                    changed = true
+                    state.vals[int.widen(d)] = n
+                    state.known = state.known | reg_bit(d)
+                } else {
+                    state.vals[int.widen(d)] = n
+                    state.known = state.known | reg_bit(d)
+                }
+            } else {
+                state.known = state.known & ~reg_bit(d)
+            }
+            continue
+        }
+        if silent(op) {
+            continue
+        }
+        if record_edges && j < tail_start {
+            match op {
+                machine.Branch(to: t, ..) | machine.Jump(to: t) => {
+                    if state.known != 0 && t > block && t < list.len(count) && count[t] == 1 {
+                        entry[t] = list.len(saved)
+                        ir.push(mut saved, state)
+                    }
+                    continue
+                }
+                _ => {}
+            }
+        }
+        if state.known == 0 {
+            continue
+        }
+        if let machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) = op && d < 16 && r < 16 {
+            if state.known & reg_bit(r) != 0 {
+                let n = state.vals[int.widen(r)]
+                if state.known & reg_bit(d) != 0 && state.vals[int.widen(d)] == n {
+                    ops[j] = machine.Term
+                    changed = true
+                } else {
+                    state.vals[int.widen(d)] = n
+                    state.known = state.known | reg_bit(d)
+                }
+            } else {
+                state.known = state.known & ~reg_bit(d)
+            }
+            continue
+        }
+        let (_, writes) = reg_effect(p, ops, j)
+        state.known = state.known & ~writes
+        match op {
+            machine.Charge => {
+                state.known = state.known & ~reg_bit(machine.R14)
+            }
+            machine.Jump(..) | machine.Ret | machine.Trap => {
+                state.known = 0
+            }
+            _ => {}
+        }
+    }
+    if changed {
+        remove_terms(mut ops)
+    }
+    changed
+}
+
+fn segment_break(op: machine.Op) -> bool {
+    match op {
+        machine.Call(..)
+            | machine.Invoke
+            | machine.TaskEntry(..)
+            | machine.StepOut(..)
+            | machine.TaskGuard(..)
+            | machine.Jump(..)
+            | machine.Ret
+            | machine.Trap
+            | machine.Enter(..) => true,
+        _ => false,
+    }
+}
+
+fn rewrite_r10_use(op: machine.Op, s_reg: u8) -> Option[machine.Op] {
+    match op {
+        machine.Arith(op: ao, dst: d, src: s) if d != machine.R10 && s == machine.R10 => {
+            Some(machine.Arith(op: ao, dst: d, src: s_reg))
+        }
+        machine.Cmp(left: l, right: r) if l == machine.R10 || r == machine.R10 => {
+            Some(machine.Cmp(
+                left: if l == machine.R10 {
+                    s_reg
+                } else {
+                    l
+                },
+                right: if r == machine.R10 {
+                    s_reg
+                } else {
+                    r
+                },
+            ))
+        }
+        machine.Select(cond: c, dst: d, src: s) if d != machine.R10 && s == machine.R10 => {
+            Some(machine.Select(cond: c, dst: d, src: s_reg))
+        }
+        machine.Move(
+            dst: machine.Reg(d),
+            src: machine.Reg(s),
+        ) if d != machine.R10 && s == machine.R10 => {
+            Some(machine.Move(dst: machine.Reg(d), src: machine.Reg(s_reg)))
+        }
+        machine.Move(dst: machine.Slot(off), src: machine.Reg(s)) if s == machine.R10 => {
+            Some(machine.Move(dst: machine.Slot(off), src: machine.Reg(s_reg)))
+        }
+        machine.Test(r) if r == machine.R10 => Some(machine.Test(s_reg)),
+        _ => None,
+    }
+}
+
+fn has_repeated_r10_large(ops: List[machine.Op], limit: u64) -> bool {
+    let mut seen: Inline[u64, 16] = [0; 16]
+    let mut len = 0u64
+    let mut extra: List[u64] = ir.empty_list()
+    for idx in 0u64 .. limit {
+        let op = ops[idx]
+        if segment_break(op) {
+            len = 0
+            ir.clear(mut extra)
+            continue
+        }
+        if let machine.Imm(dst: d, bits: n) = op && d == machine.R10 && n > 0xffffffff {
+            for k in 0u64 .. len {
+                if seen[k] == n {
+                    return true
+                }
+            }
+            for x in view extra {
+                if x == n {
+                    return true
+                }
+            }
+            if len < 16 {
+                seen[len] = n
+                len += 1
+            } else {
+                ir.push(mut extra, n)
+            }
+        }
+    }
+    false
+}
+
+fn promote_repeated_r10(
+    mut p: machine.Plan,
+    block: u64,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+) -> bool {
+    if let machine.Search(..) = p.blocks[block].kind {
+        return false
+    }
+    let len = switch_tail_start(p.blocks[block].ops)
+    if len == 0 || !has_repeated_r10_large(p.blocks[block].ops, len) {
+        return false
+    }
+    if list.is_empty(ins) {
+        find_live_ins(p, mut ins, mut scratch)
+    }
+    scratch.tail.block = int.U64_MAX
+    let r10_bit = reg_bit(machine.R10)
+    let mut seg_start = 0u64
+    while seg_start < len {
+        let mut seg_end = seg_start
+        while seg_end < len && !segment_break(p.blocks[block].ops[seg_end]) {
+            seg_end += 1
+        }
+        let mut vals: List[u64] = ir.empty_list()
+        let mut counts: List[u64] = ir.empty_list()
+        for k in seg_start .. seg_end {
+            if let machine.Imm(
+                dst: d,
+                bits: n,
+            ) = p.blocks[block].ops[k] && d == machine.R10 && n > 0xffffffff {
+                let mut found = false
+                for idx in 0u64 .. list.len(vals) {
+                    if vals[idx] == n {
+                        counts[idx] += 1
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    ir.push(mut vals, n)
+                    ir.push(mut counts, 1)
+                }
+            }
+        }
+        let mut tried: List[bool] = ir.empty_list()
+        ir.fill(mut tried, list.len(vals), false)
+        loop {
+            let mut best = list.len(vals)
+            let mut best_count = 1u64
+            for idx in 0u64 .. list.len(vals) {
+                if !tried[idx] && counts[idx] > best_count {
+                    best = idx
+                    best_count = counts[idx]
+                }
+            }
+            if best >= list.len(vals) {
+                break
+            }
+            tried[best] = true
+            let target = vals[best]
+            let mut occs: List[u64] = ir.empty_list()
+            for k in seg_start .. seg_end {
+                if let machine.Imm(
+                    dst: d,
+                    bits: n,
+                ) = p.blocks[block].ops[k] && d == machine.R10 && n == target {
+                    ir.push(mut occs, k)
+                }
+            }
+            let n_occ = list.len(occs)
+            let mut last_use: List[u64] = ir.empty_list()
+            let mut needs_r10: List[bool] = ir.empty_list()
+            for a in 0u64 .. n_occ {
+                let j_a = occs[a]
+                let mut last = j_a
+                let mut need = false
+                let mut redefined = false
+                for k in j_a + 1 .. seg_end {
+                    let op_k = p.blocks[block].ops[k]
+                    if silent(op_k) {
+                        continue
+                    }
+                    let (reads, writes) = reg_effect(p, p.blocks[block].ops, k)
+                    let reads_r10 = (reads & r10_bit) != 0
+                    let writes_r10 = (writes & r10_bit) != 0
+                        || match op_k {
+                            machine.Field(..) => true,
+                            machine.Lea(dst: d, ..) => d == machine.R10,
+                            _ => false,
+                        }
+                    if reads_r10 {
+                        last = k
+                        if option.is_none(rewrite_r10_use(op_k, machine.RAX)) {
+                            need = true
+                        }
+                    }
+                    if let machine.Branch(to: t, ..) = op_k {
+                        if entry_live(ins, t) & r10_bit != 0 {
+                            need = true
+                        }
+                    }
+                    if writes_r10 {
+                        redefined = true
+                        break
+                    }
+                }
+                if !redefined {
+                    let after = live_at(p, ins, mut scratch.tail, block, seg_end)
+                    if after & r10_bit != 0 {
+                        need = true
+                    }
+                }
+                ir.push(mut last_use, last)
+                ir.push(mut needs_r10, need)
+            }
+            let mut first_ok = n_occ
+            for a in 0u64 .. n_occ {
+                if !needs_r10[a] && last_use[a] > occs[a] {
+                    first_ok = a
+                    break
+                }
+            }
+            if first_ok + 1 >= n_occ {
+                continue
+            }
+            let span_start = occs[first_ok]
+            let mut span_end = last_use[first_ok]
+            for a in first_ok + 1 .. n_occ {
+                let end_a = if !needs_r10[a] && last_use[a] > occs[a] {
+                    last_use[a]
+                } else {
+                    occs[a]
+                }
+                if end_a > span_end {
+                    span_end = end_a
+                }
+            }
+            let mut busy = live_at(p, ins, mut scratch.tail, block, span_start)
+                | live_at(p, ins, mut scratch.tail, block, span_end + 1)
+            for k in span_start .. span_end + 1 {
+                let op_k = p.blocks[block].ops[k]
+                if silent(op_k) {
+                    continue
+                }
+                let (r, w) = reg_effect(p, p.blocks[block].ops, k)
+                busy = busy | r | w
+                if let machine.Branch(to: t, ..) = op_k {
+                    busy = busy | entry_live(ins, t)
+                }
+                if let machine.Charge = op_k {
+                    busy = busy | reg_bit(machine.R14)
+                }
+                if let machine.Field(..) | machine.Lea(..) = op_k {
+                    busy = busy | r10_bit
+                }
+            }
+            let mut chosen = 16u8
+            for cand in [
+                machine.RAX,
+                machine.R11,
+                machine.RCX,
+                machine.RDX,
+                machine.R8,
+                machine.R9,
+                machine.RSI,
+                machine.RDI,
+            ] {
+                if busy & reg_bit(cand) == 0 {
+                    chosen = cand
+                    break
+                }
+            }
+            if chosen == 16 {
+                continue
+            }
+            p.blocks[block].ops[occs[first_ok]] = machine.Imm(dst: chosen, bits: target)
+            for k in occs[first_ok] + 1 .. last_use[first_ok] + 1 {
+                if let Some(rewritten) = rewrite_r10_use(p.blocks[block].ops[k], chosen) {
+                    p.blocks[block].ops[k] = rewritten
+                }
+            }
+            for a in first_ok + 1 .. n_occ {
+                if !needs_r10[a] {
+                    p.blocks[block].ops[occs[a]] = machine.Term
+                    for k in occs[a] + 1 .. last_use[a] + 1 {
+                        if let Some(rewritten) = rewrite_r10_use(p.blocks[block].ops[k], chosen) {
+                            p.blocks[block].ops[k] = rewritten
+                        }
+                    }
+                } else {
+                    p.blocks[block].ops[
+                        occs[a]
+                    ] = machine.Move(dst: machine.Reg(machine.R10), src: machine.Reg(chosen))
+                }
+            }
+            remove_terms(mut p.blocks[block].ops)
+            scratch.tail.block = int.U64_MAX
+            return true
+        }
+        seg_start = if seg_end < len {
+            seg_end + 1
+        } else {
+            len
+        }
+    }
+    false
+}
+
+fn loop_op_forbidden(op: machine.Op) -> bool {
+    match op {
+        machine.Call(..)
+            | machine.Invoke
+            | machine.TaskEntry(..)
+            | machine.StepOut(..)
+            | machine.TaskGuard(..)
+            | machine.Enter(..)
+            | machine.Ret
+            | machine.Trap
+            | machine.Charge => true,
+        _ => false,
+    }
+}
+
+fn preheader_insert_at(ops: List[machine.Op], h: u64, is_fallthrough: bool) -> Option[u64] {
+    if option.is_some(arm_result(ops)) {
+        return None
+    }
+    let n = list.len(ops)
+    if switch_tail_start(ops) < n {
+        return None
+    }
+    let insert_at = if !is_fallthrough {
+        let mut last = n
+        while last > 0 {
+            last -= 1
+            if !silent(ops[last]) {
+                break
+            }
+        }
+        if last >= n {
+            return None
+        }
+        let machine.Jump(to: t) = ops[last] else {
+            return None
+        }
+        if t != h {
+            return None
+        }
+        last
+    } else {
+        if departs(ops) {
+            return None
+        }
+        n
+    }
+    for j in 0u64 .. insert_at {
+        match ops[j] {
+            machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) if t == h => return None,
+            machine.Jump(..) | machine.Ret | machine.Trap => return None,
+            _ => {}
+        }
+    }
+    Some(insert_at)
+}
+
+fn push_pred(
+    mut pred_head: List[u64],
+    mut pred_src: List[u64],
+    mut pred_next: List[u64],
+    src: u64,
+    dst: u64,
+    nb: u64,
+) {
+    if dst < nb {
+        let id = list.len(pred_src)
+        ir.push(mut pred_src, src)
+        ir.push(mut pred_next, pred_head[dst])
+        pred_head[dst] = id
+    }
+}
+
+fn hoist_loop_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    let nb = list.len(p.blocks)
+    if nb < 2 {
+        return
+    }
+    let mut has_backedge = false
+    let mut has_r10_wide = false
+    for i in 0u64 .. nb {
+        for op in view p.blocks[i].ops {
+            match op {
+                machine.Jump(to: t) | machine.Branch(to: t, ..) if t <= i && t < nb => {
+                    has_backedge = true
+                }
+                machine.Imm(dst: d, bits: bits) if d == machine.R10 && bits > 0xffffffff => {
+                    has_r10_wide = true
+                }
+                _ => {}
+            }
+        }
+    }
+    if !has_backedge || !has_r10_wide {
+        return
+    }
+    let mut pred_head: List[u64] = ir.empty_list()
+    ir.fill(mut pred_head, nb, int.U64_MAX)
+    let mut pred_src: List[u64] = ir.empty_list()
+    let mut pred_next: List[u64] = ir.empty_list()
+    for i in 0u64 .. nb {
+        let ops = view p.blocks[i].ops
+        if i + 1 < nb && !departs(ops) {
+            push_pred(mut pred_head, mut pred_src, mut pred_next, i, i + 1, nb)
+        }
+        for op in ops {
+            match op {
+                machine.Jump(to: t) | machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) => {
+                    push_pred(mut pred_head, mut pred_src, mut pred_next, i, t, nb)
+                }
+                _ => {}
+            }
+        }
+    }
+    let r10_bit = reg_bit(machine.R10)
+    let mut in_loop: List[bool] = ir.empty_list()
+    ir.fill(mut in_loop, nb, false)
+    let mut work: List[u64] = ir.empty_list()
+    let mut members: List[u64] = ir.empty_list()
+    for h in 1u64 .. nb {
+        if let machine.Search(..) = p.blocks[h].kind {
+            continue
+        }
+        if option.is_some(arm_result(p.blocks[h].ops)) {
+            continue
+        }
+        ir.clear(mut work)
+        ir.clear(mut members)
+        let mut e = pred_head[h]
+        let mut has_back = false
+        while e != int.U64_MAX {
+            let s = pred_src[e]
+            if s >= h {
+                has_back = true
+                if !in_loop[s] {
+                    in_loop[s] = true
+                    ir.push(mut work, s)
+                    ir.push(mut members, s)
+                }
+            }
+            e = pred_next[e]
+        }
+        if !has_back {
+            continue
+        }
+        if !in_loop[h] {
+            in_loop[h] = true
+            ir.push(mut members, h)
+        }
+        let mut valid = true
+        let mut wi = 0u64
+        while wi < list.len(work) {
+            let cur = work[wi]
+            wi += 1
+            if cur == h {
+                continue
+            }
+            if cur == 0 || list.len(members) > 32 {
+                valid = false
+                break
+            }
+            let mut pe = pred_head[cur]
+            while pe != int.U64_MAX {
+                let ps = pred_src[pe]
+                if !in_loop[ps] {
+                    in_loop[ps] = true
+                    ir.push(mut work, ps)
+                    ir.push(mut members, ps)
+                }
+                pe = pred_next[pe]
+            }
+        }
+        let mut pre = int.U64_MAX
+        if valid {
+            let mut ext_count = 0u64
+            let mut pe = pred_head[h]
+            while pe != int.U64_MAX {
+                let ps = pred_src[pe]
+                if !in_loop[ps] {
+                    if ps != pre {
+                        pre = ps
+                        ext_count += 1
+                    }
+                }
+                pe = pred_next[pe]
+            }
+            if ext_count != 1 {
+                valid = false
+            }
+        }
+        let mut insert_at = 0u64
+        if valid {
+            if let machine.Search(..) = p.blocks[pre].kind {
+                valid = false
+            } else {
+                let is_fall = pre + 1 == h && !departs(p.blocks[pre].ops)
+                if let Some(pos) = preheader_insert_at(p.blocks[pre].ops, h, is_fall) {
+                    insert_at = pos
+                } else {
+                    valid = false
+                }
+            }
+        }
+        if valid {
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            let mut loop_busy = entry_live(ins, h)
+            let mut vals: List[u64] = ir.empty_list()
+            let mut clean_hits: List[u64] = ir.empty_list()
+            for b in view members {
+                if let machine.Search(..) = p.blocks[b].kind {
+                    valid = false
+                    break
+                }
+                let ops = view p.blocks[b].ops
+                if option.is_some(arm_result(ops)) {
+                    valid = false
+                    break
+                }
+                let lim = switch_tail_start(ops)
+                if lim < list.len(ops) {
+                    loop_busy = loop_busy | reg_bit(machine.RAX) | reg_bit(machine.RDX) | r10_bit
+                }
+                for k in 0u64 .. list.len(ops) {
+                    let op_k = ops[k]
+                    if loop_op_forbidden(op_k) {
+                        valid = false
+                        break
+                    }
+                    if silent(op_k) {
+                        continue
+                    }
+                    let (r, w) = reg_effect(p, ops, k)
+                    loop_busy = loop_busy | r | w
+                    match op_k {
+                        machine.Branch(to: t, ..) | machine.Jump(to: t) => {
+                            if t >= nb || !in_loop[t] {
+                                loop_busy = loop_busy | entry_live(ins, t)
+                            }
+                        }
+                        machine.Field(..) | machine.Lea(..) => {
+                            loop_busy = loop_busy | r10_bit
+                        }
+                        _ => {}
+                    }
+                }
+                if !valid {
+                    break
+                }
+                if !departs(ops) {
+                    if b + 1 >= nb || !in_loop[b + 1] {
+                        loop_busy = loop_busy | entry_live(ins, b + 1)
+                    }
+                }
+                for j in 0u64 .. lim {
+                    let machine.Imm(dst: d, bits: n) = ops[j] else {
+                        continue
+                    }
+                    if d != machine.R10 || n <= 0xffffffff {
+                        continue
+                    }
+                    let mut last = j
+                    let mut need = false
+                    let mut redefined = false
+                    for k in j + 1 .. list.len(ops) {
+                        let op_k = ops[k]
+                        if silent(op_k) {
+                            continue
+                        }
+                        if let machine.Jump(to: t) = op_k {
+                            if t >= nb || entry_live(ins, t) & r10_bit != 0 {
+                                need = true
+                            }
+                            redefined = true
+                            break
+                        }
+                        let (reads, writes) = reg_effect(p, ops, k)
+                        let reads_r10 = (reads & r10_bit) != 0
+                        let writes_r10 = (writes & r10_bit) != 0
+                            || match op_k {
+                                machine.Field(..) => true,
+                                machine.Lea(dst: ld, ..) => ld == machine.R10,
+                                _ => false,
+                            }
+                        if reads_r10 {
+                            last = k
+                            if option.is_none(rewrite_r10_use(op_k, machine.RAX)) {
+                                need = true
+                            }
+                        }
+                        if let machine.Branch(to: t, ..) = op_k {
+                            if t >= nb || entry_live(ins, t) & r10_bit != 0 {
+                                need = true
+                            }
+                        }
+                        if writes_r10 {
+                            redefined = true
+                            break
+                        }
+                    }
+                    if !redefined {
+                        if b + 1 >= nb || entry_live(ins, b + 1) & r10_bit != 0 {
+                            need = true
+                        }
+                    }
+                    if !need && last > j {
+                        let mut found = false
+                        for vi in 0u64 .. list.len(vals) {
+                            if vals[vi] == n {
+                                clean_hits[vi] += 1
+                                found = true
+                                break
+                            }
+                        }
+                        if !found {
+                            ir.push(mut vals, n)
+                            ir.push(mut clean_hits, 1)
+                        }
+                    }
+                }
+            }
+            if valid && !list.is_empty(vals) {
+                let mut hoisted: List[(u64, u8)] = ir.empty_list()
+                let mut used_val: List[bool] = ir.empty_list()
+                ir.fill(mut used_val, list.len(vals), false)
+                while list.len(hoisted) < 4 {
+                    let mut best = list.len(vals)
+                    let mut best_hits = 0u64
+                    for vi in 0u64 .. list.len(vals) {
+                        if !used_val[vi] && clean_hits[vi] > best_hits {
+                            best = vi
+                            best_hits = clean_hits[vi]
+                        }
+                    }
+                    if best >= list.len(vals) {
+                        break
+                    }
+                    used_val[best] = true
+                    let mut chosen = 16u8
+                    for cand in [
+                        machine.RAX,
+                        machine.R11,
+                        machine.RCX,
+                        machine.RDX,
+                        machine.R8,
+                        machine.R9,
+                        machine.RSI,
+                        machine.RDI,
+                    ] {
+                        if loop_busy & reg_bit(cand) == 0 {
+                            chosen = cand
+                            break
+                        }
+                    }
+                    if chosen == 16 {
+                        break
+                    }
+                    loop_busy = loop_busy | reg_bit(chosen)
+                    ir.push(mut hoisted, (vals[best], chosen))
+                }
+                if !list.is_empty(hoisted) {
+                    let mut pre_ops = replace(mut p.blocks[pre].ops, [])
+                    let mut next_pre: List[
+                        machine.Op,
+                    ] = list.with_capacity(list.len(pre_ops) + list.len(hoisted))
+                    for k in 0u64 .. insert_at {
+                        ir.push(mut next_pre, pre_ops[k])
+                    }
+                    for (val, reg) in view hoisted {
+                        ir.push(mut next_pre, machine.Imm(dst: reg, bits: val))
+                    }
+                    for k in insert_at .. list.len(pre_ops) {
+                        ir.push(mut next_pre, pre_ops[k])
+                    }
+                    p.blocks[pre].ops = take next_pre
+                    for b in view members {
+                        let mut changed_b = false
+                        let lim = switch_tail_start(p.blocks[b].ops)
+                        for j in 0u64 .. lim {
+                            let machine.Imm(dst: d, bits: n) = p.blocks[b].ops[j] else {
+                                continue
+                            }
+                            if d != machine.R10 || n <= 0xffffffff {
+                                continue
+                            }
+                            let mut target_reg = 16u8
+                            for (val, reg) in view hoisted {
+                                if val == n {
+                                    target_reg = reg
+                                    break
+                                }
+                            }
+                            if target_reg == 16 {
+                                continue
+                            }
+                            let mut last = j
+                            let mut need = false
+                            let mut redefined = false
+                            for k in j + 1 .. list.len(p.blocks[b].ops) {
+                                let op_k = p.blocks[b].ops[k]
+                                if silent(op_k) {
+                                    continue
+                                }
+                                if let machine.Jump(to: t) = op_k {
+                                    if t >= nb || entry_live(ins, t) & r10_bit != 0 {
+                                        need = true
+                                    }
+                                    redefined = true
+                                    break
+                                }
+                                let (reads, writes) = reg_effect(p, p.blocks[b].ops, k)
+                                let reads_r10 = (reads & r10_bit) != 0
+                                let writes_r10 = (writes & r10_bit) != 0
+                                    || match op_k {
+                                        machine.Field(..) => true,
+                                        machine.Lea(dst: ld, ..) => ld == machine.R10,
+                                        _ => false,
+                                    }
+                                if reads_r10 {
+                                    last = k
+                                    if option.is_none(rewrite_r10_use(op_k, target_reg)) {
+                                        need = true
+                                    }
+                                }
+                                if let machine.Branch(to: t, ..) = op_k {
+                                    if t >= nb || entry_live(ins, t) & r10_bit != 0 {
+                                        need = true
+                                    }
+                                }
+                                if writes_r10 {
+                                    redefined = true
+                                    break
+                                }
+                            }
+                            if !redefined {
+                                if b + 1 >= nb || entry_live(ins, b + 1) & r10_bit != 0 {
+                                    need = true
+                                }
+                            }
+                            if !need && last > j {
+                                p.blocks[b].ops[j] = machine.Term
+                                for k in j + 1 .. last + 1 {
+                                    if let Some(
+                                        rewritten,
+                                    ) = rewrite_r10_use(p.blocks[b].ops[k], target_reg) {
+                                        p.blocks[b].ops[k] = rewritten
+                                    }
+                                }
+                                changed_b = true
+                            } else {
+                                p.blocks[b].ops[
+                                    j
+                                ] = machine.Move(
+                                    dst: machine.Reg(machine.R10),
+                                    src: machine.Reg(target_reg),
+                                )
+                                changed_b = true
+                            }
+                        }
+                        if changed_b {
+                            remove_terms(mut p.blocks[b].ops)
+                        }
                     }
                     ir.clear(mut ins)
-                } else {
-                    bits = n
-                    held = 0
+                    scratch.tail.block = int.U64_MAX
                 }
-                held = held | reg_bit(d)
-                continue
             }
-            if held == 0 || silent(op) {
-                continue
-            }
-            if let machine.Move(
-                dst: machine.Reg(d),
-                src: machine.Reg(r),
-            ) = op && d < 16 && r < 16 && held & reg_bit(r) != 0 {
-                if held & reg_bit(d) != 0 {
-                    p.blocks[i].ops[j] = machine.Term
-                    ir.clear(mut ins)
-                }
-                held = held | reg_bit(d)
-                continue
-            }
-            let (_, writes) = reg_effect(p, p.blocks[i].ops, j)
-            held = held & ~writes
-            if let machine.Charge = op {
-                held = held & ~reg_bit(machine.R14)
-            }
-            if let machine.Field(..) | machine.Lea(..) = op {
-                held = held & ~reg_bit(machine.R10)
-            }
+        }
+        for b in view members {
+            in_loop[b] = false
+        }
+    }
+}
+
+fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    let count = arrivals(p)
+    let mut falls = true
+    let mut entry: List[u64] = ir.empty_list()
+    ir.fill(mut entry, list.len(p.blocks), int.U64_MAX)
+    let mut saved: List[LargeWords] = ir.empty_list()
+    let mut state = LargeWords(known: 0, vals: [0; 16])
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut ops = replace(mut p.blocks[i].ops, [])
+        let entered = falls || count[i] > 0
+        if !entered || option.is_some(arm_result(ops)) {
+            state.known = 0
+        } else if !falls && entry[i] != int.U64_MAX {
+            state = saved[entry[i]]
+        } else if !(i > 0 && falls && count[i] == 0) {
+            state.known = 0
+        }
+        falls = entered && (list.is_empty(ops) || !departs(ops))
+        if share_large_block(p, i, mut ops, mut state, mut entry, mut saved, count, true) {
+            ir.clear(mut ins)
+        }
+        p.blocks[i].ops = take ops
+    }
+    hoist_loop_large_words(mut p, mut ins, mut scratch)
+    let mut no_entry: List[u64] = ir.empty_list()
+    let mut no_saved: List[LargeWords] = ir.empty_list()
+    let no_count: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut round = 0u64
+        while round < 8 && promote_repeated_r10(mut p, i, mut ins, mut scratch) {
+            ir.clear(mut ins)
+            let mut ops = replace(mut p.blocks[i].ops, [])
+            let mut local = LargeWords(known: 0, vals: [0; 16])
+            let _ = share_large_block(
+                p,
+                i,
+                mut ops,
+                mut local,
+                mut no_entry,
+                mut no_saved,
+                no_count,
+                false,
+            )
+            p.blocks[i].ops = take ops
+            round += 1
         }
     }
 }
