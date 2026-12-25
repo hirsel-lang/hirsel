@@ -1,5 +1,6 @@
 """Host I/O for the native release product and the toolchain config exporter."""
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,8 +23,15 @@ def compiler():
     return Path(os.environ.get('HIRSEL_BIN') or find_hirsel_seed()).resolve()
 
 
+_workspace_lock = Lock()
+_policy_lock = Lock()
+_verifier_lock = Lock()
+_policies = {}
+_verifier = None
+
+
 @lru_cache(maxsize=1)
-def workspace():
+def _create_workspace():
     scratch = tempfile.TemporaryDirectory(prefix='release-product-')
     work = Path(scratch.name)
     packages = ['toolchain-dist/verification', 'toolchain-dist/product', 'toolchain-dist/images', 'distribution', 'ci/projection', 'ci/tooling']
@@ -34,31 +42,69 @@ def workspace():
     return scratch
 
 
-@lru_cache(maxsize=1)
+def workspace():
+    with _workspace_lock:
+        return _create_workspace()
+
+
 def policy(destination=None):
-    work = Path(workspace().name)
-    subprocess.run([compiler(), 'build', 'toolchain-dist/product', '--frozen', '--grant', 'Stdin', '--grant', 'Stdout',
-                    '--grant', 'Stderr', '--grant', 'ReadOnlyDir=.', '--grant',
-                    f'Dir={destination}' if destination else 'ReadOnlyDir=.', '-o', 'policy'],
-                   cwd=work, stdout=sys.stderr, check=True)
-    return work / 'policy'
+    key = str(Path(destination).resolve()) if destination is not None else None
+    with _policy_lock:
+        if binary := _policies.get(key):
+            return binary
+        work = Path(workspace().name)
+        name = 'policy-ro' if key is None else f'policy-{hashlib.sha256(key.encode()).hexdigest()[:16]}'
+        target = work / name
+        staged = work / f'.{name}.{os.getpid()}'
+        try:
+            subprocess.run([compiler(), 'build', 'toolchain-dist/product', '--frozen', '--grant', 'Stdin', '--grant', 'Stdout',
+                            '--grant', 'Stderr', '--grant', 'ReadOnlyDir=.', '--grant',
+                            f'Dir={key}' if key else 'ReadOnlyDir=.', '-o', staged.name],
+                           cwd=work, stdout=sys.stderr, check=True)
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+        _policies[key] = target
+        return target
 
 
-@lru_cache(maxsize=1)
 def verifier():
-    work = Path(workspace().name)
-    subprocess.run([compiler(), 'build', 'toolchain-dist/verification', '--frozen', '--grant', 'Stdin',
-                    '--grant', 'Stdout', '--grant', 'Stderr', '-o', 'verify'], cwd=work, stdout=sys.stderr, check=True)
-    return work / 'verify'
+    global _verifier
+    with _verifier_lock:
+        if _verifier is not None:
+            return _verifier
+        work = Path(workspace().name)
+        target = work / 'verify'
+        staged = work / f'.verify.{os.getpid()}'
+        try:
+            subprocess.run([compiler(), 'build', 'toolchain-dist/verification', '--frozen', '--grant', 'Stdin',
+                            '--grant', 'Stdout', '--grant', 'Stderr', '-o', staged.name],
+                           cwd=work, stdout=sys.stderr, check=True)
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+        _verifier = target
+        return target
 
 
-_verifier_lock = Lock()
+def unique_json_pairs(pairs, message='duplicate field'):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'{message} {key}')
+        result[key] = value
+    return result
+
+
+def load_json_unique(data, message='duplicate field'):
+    hook = lambda pairs: unique_json_pairs(pairs, message)
+    if isinstance(data, (bytes, bytearray, str)):
+        return json.loads(data, object_pairs_hook=hook)
+    return json.load(data, object_pairs_hook=hook)
 
 
 def verify(command, **data):
-    with _verifier_lock:
-        binary = verifier()
-    return ask(binary, command, None, data)
+    return ask(verifier(), command, None, data)
 
 
 def query(command, *, directory=None, destination=None, **data):

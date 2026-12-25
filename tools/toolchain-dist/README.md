@@ -105,8 +105,7 @@ for native executables without ELF section headers. Run its tests with
 To include the signed offline documentation sidecar (`share/hirsel/docs/manifest.v1`,
 `index.zst`, and `sections/*.zst`), pass `--docs-signing-key KEY` (or set
 `HIRSEL_DOCS_SIGNING_KEY`) with the host-held Ed25519 `Role::Record` PKCS#8 DER key.
-On the signing host, `cut pre`/`cut canary` reuse `--key` (and `canary` reuses
-`~/.config/hirsel/hirsel-release-rolling.der`) automatically. The Linux builder
+On the signing host, `cut pre`/`cut canary` reuse `--key` automatically. The Linux builder
 forwards the key to `build` and runs `pack-release --require-signed-docs --verifier
 hirsel-release` so release packing refuses any omitted, tampered, or unverified
 sidecar, and `smoke` exercises `hirsel docs search` when the sidecar is present.
@@ -145,10 +144,10 @@ On the signing host, pipe the reviewed JSON object to
 `tools/toolchain-dist/cut record-decision TAG --commit SHA`. This writes only
 the `verification` field of the private `candidates/TAG/ready.json` evidence.
 For a controller build, finish preparation first. A cut awaiting approval stops
-after preparation and retains both smokes. Resume the same command after approval.
-A signing or publishing `canary tick` refused for its decision retains that one
-qualified candidate; `status.json` names its tag, commit and approval command, and
-the next tick after approval re-checks it and publishes it without a rebuild.
+after preparation and retains both smokes. Resume the same command after approval,
+pass `--sign-into DIR` to sign the record and first-use pointers locally without
+publishing, or run `cut maintain --key KEY` to renew the `canary` pointer and
+withdraw expired canary candidates.
 For a hosted build or standalone signer, record the decision for its exact tag
 and source before the first release action. Use the same state directory throughout
 (default `~/.local/share/hirsel-release`, `cut --state-dir DIR` and

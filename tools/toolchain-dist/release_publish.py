@@ -14,13 +14,15 @@ from urllib.request import Request, urlopen
 import release_prepare
 import release_decision
 from hdata import query, verify
-from release_queue import read_json, sync_directory, sync_files, write_bytes
-from release_record import check, encode, sha
+from release_queue import DAY, RETENTION, read_json, sync_directory, sync_files, write_bytes
+from release_record import check, encode, rolling_instant, sha
 
 TOOLS = Path(__file__).resolve().parent
 TRUST = TOOLS / "release-trust"
 REPOSITORY = "hirsel-lang/hirsel"
 RELEASES_API = f"repos/{REPOSITORY}/releases"
+LIFETIME = 7 * DAY
+RENEW_AFTER = DAY
 
 
 def invoke(*args, **kwargs):
@@ -68,13 +70,19 @@ def catalog_env():
     return cloudflare_r2_env(Path.home() / ".config/hirsel/cloudflare.env", "Hirsel-Release/1")
 
 
-def rolling_channels(queue, verifier):
+def resolve_verifier(queue, verifier, message):
     if verifier is None:
         tools = [signer(directory) for directory in queue.candidates.iterdir()]
         verifier = max((path for path in tools if path.is_file()),
                        key=lambda path: path.stat().st_mtime, default=None)
-    check(verifier is not None, "pass --verifier or HIRSEL_RELEASE_TOOL to verify the signed rolling version floor")
-    return json.loads(output(TOOLS / "catalog", "--tool", verifier.resolve(strict=True), "rolling-channels"))
+    check(verifier is not None, message)
+    return verifier.resolve(strict=True)
+
+
+def rolling_channels(queue, verifier):
+    tool = resolve_verifier(queue, verifier,
+                            "pass --verifier or HIRSEL_RELEASE_TOOL to verify the signed rolling version floor")
+    return json.loads(output(TOOLS / "catalog", "--tool", tool, "rolling-channels"))
 
 
 def prepare_darwin(directory, request, run):
@@ -220,6 +228,75 @@ def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=F
     else:
         catalog(directory, "stage", tag, envelope)
         catalog(directory, "promote", tag, "--key", key, "--verify-served-bytes")
+
+
+def sign_into(directory, request, ready, key, into, now):
+    """Sign a canary record and first-use `canary` / `commit:` pointers into `into` without publishing."""
+    check(request["kind"] == "canary", "--sign-into is for canary candidates only")
+    tag = request["tag"]
+    tool = signer(directory)
+    into.mkdir(parents=True, exist_ok=True)
+    record = into / "record.json"
+    record.unlink(missing_ok=True)
+    invoke(TOOLS / "sign-release", "canary", "--evidence", directory, "--tool", tool,
+           "--key", key, "--output", record)
+    verified = output(tool, "inspect-record", TRUST / "root.pub", TRUST / "keys.json", tag, record)
+    query("signed-candidate", inspection=verified, expected=ready["candidate"], kind="canary")
+    answer = json.loads(verified)
+    fields = answer["record"]
+    retention = fields["published_at"] + RETENTION
+    pointers = []
+    for selector in ("canary", "commit:" + fields["commit"]):
+        expires = now + LIFETIME if selector == "canary" else min(now + LIFETIME, retention)
+        payload = dict(schema=2, sequence=now, valid_from=now, expires=expires, selector=selector,
+                       tag=fields["tag"], record_sha256=answer["record_sha256"])
+        name = selector.replace(":", "-")
+        payload_path = into / f"{name}.payload.json"
+        pointer_path = into / f"{name}.json"
+        payload_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n")
+        try:
+            wire = invoke(TOOLS / "sign-release", "pointer", "--tool", tool, "--key", key,
+                          "--payload", payload_path, "--record", record, "--selector", selector,
+                          "--now", str(now), "--previous", "0", stdout=subprocess.PIPE).stdout
+        finally:
+            payload_path.unlink(missing_ok=True)
+        write_bytes(pointer_path, wire)
+        invoke(tool, "inspect-pointer", TRUST / "root.pub", TRUST / "keys.json", selector,
+               str(now), "0", pointer_path, stdout=subprocess.DEVNULL)
+        pointers.append(pointer_path.name)
+    return dict(record=record.name, pointers=pointers)
+
+
+def maintain(queue, verifier, key, now):
+    """Renew the `canary` pointer near expiry and withdraw published canaries past retention."""
+    tool = resolve_verifier(queue, verifier,
+                            "pass --verifier or HIRSEL_RELEASE_TOOL to maintain the canary catalog")
+    env = catalog_env()
+    invoke(TOOLS / "catalog", "--tool", tool, "renew", "canary", "--key", key,
+           "--lifetime", str(LIFETIME), "--after", str(RENEW_AFTER), "--retention", str(RETENTION), env=env)
+    withdrawn, kept = [], []
+    for directory in sorted(queue.candidates.iterdir()):
+        if not directory.is_dir():
+            continue
+        request = read_json(directory / "request.json")
+        promotion = read_json(directory / "promotion.json")
+        if not request or request.get("kind") != "canary" or not promotion or "published_at" not in promotion:
+            continue
+        if promotion.get("withdrawn_at") is not None:
+            continue
+        tag = request["tag"]
+        if now < rolling_instant(tag) + RETENTION:
+            continue
+        try:
+            invoke(TOOLS / "catalog", "--tool", tool, "withdraw", tag,
+                   "--retention", str(RETENTION), env=env)
+        except subprocess.CalledProcessError:
+            kept.append(tag)
+            continue
+        withdrawn.append(tag)
+        promotion["withdrawn_at"] = now
+        write_bytes(directory / "promotion.json", (json.dumps(promotion, sort_keys=True) + "\n").encode())
+    return dict(renewed="canary", withdrawn=withdrawn, kept=kept)
 
 
 def measure_hosts(directory, request, ready, *, public):

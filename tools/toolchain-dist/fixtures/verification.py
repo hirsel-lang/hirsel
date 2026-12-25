@@ -109,11 +109,20 @@ def controller(op, args):
             return subprocess.CompletedProcess(args, 0, Path('receipt.json').read_text())
         if tool == 'sign-release' and args[0] == 'canary':
             args[-1].write_bytes(b'envelope')
+            return subprocess.CompletedProcess(args, 0, b'')
+        if tool == 'sign-release' and args[0] == 'pointer':
+            return subprocess.CompletedProcess(args, 0, b'pointer')
         elif args[0] == 'sign-record':
             kwargs['stdout'].write(b'envelope')
         elif args[0] == 'inspect-record':
-            record = queue.read_json(args[-1].parent / 'candidate/candidate.json')
-            return subprocess.CompletedProcess(args, 0, json.dumps(dict(record=record)))
+            record = queue.read_json(q.candidates / args[-2] / 'candidate/candidate.json')
+            return subprocess.CompletedProcess(args, 0, json.dumps(dict(record=record, record_sha256='0' * 64)))
+        elif args[0] == 'inspect-pointer':
+            return subprocess.CompletedProcess(args, 0, b'')
+        elif tool == 'catalog':
+            if len(args) > 3 and args[2] == 'withdraw' and args[3] == settings.get('keep_withdraw'):
+                raise subprocess.CalledProcessError(1, [tool, *args])
+            return subprocess.CompletedProcess(args, 0, b'')
         elif tool == 'gh':
             if '--input' in args:
                 if settings.get('disconnect'):
@@ -126,6 +135,7 @@ def controller(op, args):
     preparation.build_candidate = build
     publisher.measure_hosts = measure
     publisher.invoke = invoke
+    publisher.catalog_env = dict
     publisher.catalog = lambda directory, *words: trace('catalog', *words)
     if op == 'cut':
         sys.argv = ['cut', '--state-dir', str(state), *args]
@@ -192,17 +202,13 @@ def canary(op, args):
     import shutil
     from threading import Barrier
     import release_prepare
+    from release_queue import read_json
 
     root = Path.cwd()
     if op == 'units':
         shutil.copytree(DIST.parents[1] / 'deploy/toolchain-canary', root / 'units')
         return
-    os.environ.update(HOME=str(root), TMPDIR=str(root / 'tmp'),
-                      HIRSEL_CANARY_REPOSITORY=str(root / 'origin'), HIRSEL_RELEASE_STATE=str(root / 'state'))
-    main = runpy.run_path(str(DIST / 'canary'))['main']
-    api = main.__globals__
-    settings = api['read_json'](root / 'services.json', {})
-    time.time = lambda: 1700000020
+    settings = read_json(root / 'services.json', {})
     barrier = Barrier(len(release_prepare.TARGETS), timeout=5)
 
     def invoke(*command, **kwargs):
@@ -210,54 +216,41 @@ def canary(op, args):
         trace(*command, *([compiler] if compiler else []), path='commands')
         return fixture_command('canary', command, settings=settings)
 
-    def smoke(checkout, target, tag, work, release, candidate, digest, invoke):
-        trace(target, digest, (work / 'qualified.json').exists(), path='smoke-' + target)
+    if op == 'host':
+        return release_prepare.build_host(root, *args, root / 'work', root / 'release', invoke=invoke,
+                                          docs_signing_key=root / 'signing.der')
+    if op != 'linux-hosts':
+        raise ValueError(op)
+
+    tag, commit = args
+    work = root / 'work/tick'
+    if work.is_symlink() or (work.exists() and not work.is_dir()):
+        work.unlink()
+    elif work.exists():
+        shutil.rmtree(work)
+    release = work / 'release'
+    release.mkdir(parents=True)
+    docs_key = root / '.config/hirsel/hirsel-release-rolling.der'
+
+    def smoke(checkout, target, version, workdir, releasedir, candidate, digest, run):
+        trace(target, digest, (workdir / 'qualified.json').exists(), path='smoke-' + target)
         barrier.wait()
         if target == settings.get('reject'):
             raise subprocess.CalledProcessError(1, [target + '-smoke'])
 
-    def qualify(*words, **kwargs):
-        try:
-            release_prepare.qualify(*words, invoke=invoke, **kwargs)
-        finally:
-            trace('qualified', (api['WORK'] / 'qualified.json').exists())
-
-    def host(checkout, target, tag, work, release, **kwargs):
-        trace('host', target, release.is_dir(), sorted(p.name for p in release.iterdir()), work.exists())
-        release_prepare.build_host(checkout, target, tag, work, release, **kwargs)
-
-    def build(tag, commit, work, timings):
-        trace('build', commit)
-        if 'stop' in settings:
-            raise api['Red'](settings['stop'])
-        shutil.copytree(root / commit, work)
-        return work / api['HOST']
-
-    def publish(tag, source, verifier, published):
-        trace('publish', tag, sorted(p.name for p in (source / 'release').iterdir()), verifier.read_text())
-
-    def refuse(*words):
-        raise RuntimeError('unexpected signing request')
-
-    if op == 'host':
-        return release_prepare.build_host(root, *args, root / 'work', root / 'release', invoke=invoke,
-                                          docs_signing_key=root / 'signing.der')
-    run = api['run']
-
-    def local(*words, **kwargs):
-        if words[0] != 'git':
-            raise RuntimeError(words)
-        return run(*words, stdout=subprocess.DEVNULL, **kwargs)
-
-    api['run'] = local
-    if 'stop' in settings or settings.get('prepared'):
-        api['build'] = build
     release_prepare.qualify_host = smoke
-    api.update(mem_available=lambda: 10**12, in_checkout=invoke, build_host=host, qualify=qualify,
-               sign_record=refuse, sign_pointers=refuse, publish=publish, maintain=lambda *_: None,
-               nightly_age=lambda _: 0)
-    sys.argv = ['canary', op, *args]
-    return main()
+    try:
+        for target in release_prepare.TARGETS:
+            host_work = work / target
+            trace('host', target, release.is_dir(), sorted(p.name for p in release.iterdir()), host_work.exists())
+            release_prepare.build_host(root / 'origin', target, tag, host_work, release, invoke=invoke,
+                                       rolling=True, docs_signing_key=docs_key)
+        try:
+            release_prepare.qualify(root / 'origin', tag, commit, work, release, rolling=True, invoke=invoke)
+        finally:
+            trace('qualified', (work / 'qualified.json').exists())
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def catalog(op, args):
@@ -380,20 +373,18 @@ def catalog(op, args):
     if op == 'cli':
         return invoke('--tool', tool, *args)
     if op == 'publish':
-        publish = runpy.run_path(str(DIST / 'canary'))['publish']
-
-        def run(python, script, *words, **kwargs):
-            trace(script.name, *words[:2])
-            if script.name == 'sign-release' and words[0] == 'canary':
-                return sign(list(map(str, words[1:])))
-            if script.name == 'catalog' and words[:2] == ('--tool', tool):
-                return invoke(*words)
-            raise RuntimeError(script)
-
-        publish.__globals__.update(KEY=root / args[1], catalog_env=dict, run=run)
         published = {}
         try:
-            publish(args[0], root, tool, published)
+            tag = args[0]
+            key = root / args[1]
+            envelope = root / 'record.json'
+            envelope.unlink(missing_ok=True)
+            trace('sign-release', 'canary', '--evidence')
+            sign(['--evidence', str(root), '--tool', str(tool), '--key', str(key), '--output', str(envelope)])
+            trace('catalog', '--tool', tool)
+            invoke('--tool', tool, 'publish', tag, envelope, '--upload-from', root / 'release',
+                   '--key', key, '--lifetime', 7 * 86400, '--retention', 14 * 86400)
+            published[tag] = json.loads((root / 'qualified.json').read_text())['record']['published_at']
         finally:
             Path('published.json').write_text(json.dumps(published))
         return

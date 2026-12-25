@@ -11,7 +11,7 @@ import re
 import subprocess
 import tarfile
 from pathlib import Path
-from hdata import ROOT, inventory_inputs, release_product, query
+from hdata import ROOT, inventory_inputs, load_json_unique, release_product, query
 
 HOST_INVENTORY = 'hirsel-host.json'
 
@@ -29,16 +29,8 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def unique(fields):
-    result = {}
-    for key, value in fields:
-        check(key not in result, f"duplicate field {key}")
-        result[key] = value
-    return result
-
-
 def decode(data):
-    return json.loads(data, object_pairs_hook=unique)
+    return load_json_unique(data, "duplicate field")
 
 
 def sha(path):

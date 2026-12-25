@@ -1,14 +1,9 @@
 """Check Verification's decision at a release boundary, independently of preparation."""
-import json
 import os
 from pathlib import Path
-import re
 import time
 
-NUMBER = r'(?:0|[1-9][0-9]*)'
-CORE = rf'{NUMBER}\.{NUMBER}\.{NUMBER}'
-IDENTIFIERS = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
-RELEASE_TAG = re.compile(rf'v({CORE})(?:-({IDENTIFIERS}))?(?:\+{IDENTIFIERS})?')
+from hdata import load_json_unique, query, unique_json_pairs
 
 
 def require(ok, reason):
@@ -17,22 +12,25 @@ def require(ok, reason):
 
 
 def unique(pairs):
-    result = dict(pairs)
-    require(len(result) == len(pairs), "duplicate field")
-    return result
+    return unique_json_pairs(pairs, "release decision: duplicate field")
 
 
 def candidate_directory(tag):
-    require(RELEASE_TAG.fullmatch(tag) or re.fullmatch(rf"editor-v{CORE}", tag), "invalid tag")
+    from release_record import tag_fields
+    try:
+        if tag.startswith("editor-v"):
+            fields = tag_fields(tag.removeprefix("editor-"))
+            require(fields["class"] == "stable" and "+" not in tag, "invalid tag")
+        else:
+            tag_fields(tag)
+    except ValueError:
+        raise ValueError("release decision: invalid tag") from None
     state = Path(os.environ.get("HIRSEL_RELEASE_STATE", Path.home() / ".local/share/hirsel-release"))
     return state / "candidates" / tag
 
 
 def validate(decision, tag, commit, *, darwin=False):
-    from hdata import ask, policy
-    binary = policy(None)
-    ask(binary, "decision", None, dict(decision=decision, tag=tag, commit=commit,
-                                      darwin=darwin, now=int(time.time())))
+    query("decision", decision=decision, tag=tag, commit=commit, darwin=darwin, now=int(time.time()))
 
 
 def read_private(directory, name):
@@ -43,7 +41,7 @@ def read_private(directory, name):
             for info in (path.parent.stat(), os.fstat(stream.fileno())):
                 require(info.st_uid == os.getuid() and not info.st_mode & 0o022,
                         "release evidence must be private to the signing user")
-            ready = json.load(stream, object_pairs_hook=unique)
+            ready = load_json_unique(stream, "release decision: duplicate field")
     except FileNotFoundError:
         missing = "release evidence" if name == "ready.json" else name
         raise ValueError(f"release decision: missing {missing} for {directory.name}") from None

@@ -6,7 +6,6 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -22,7 +21,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from xml.etree import ElementTree
 
 import release_decision
-from hdata import release_product
+import release_record
+from hdata import load_json_unique, release_product
 
 
 TRUST = Path(__file__).resolve().parent / "release-trust"
@@ -38,9 +38,7 @@ MUTABLE = "public, max-age=60, s-maxage=60"
 IMMUTABLE = "public, max-age=31536000, immutable"
 LIMIT = 128 << 10
 DAY = 86400
-SHA256 = r"[0-9a-f]{64}"
 SERIES = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-ROLLING_TAG = rf"v{SERIES}\.(?:0|[1-9][0-9]*)-(canary|nightly)\.\d{{14}}\.g[0-9a-f]{{7}}"
 
 
 def require(condition, message):
@@ -53,12 +51,24 @@ def encode(value):
 
 
 def decode(data):
-    def unique(fields):
-        result = dict(fields)
-        require(len(result) == len(fields), "duplicate field in served document")
-        return result
+    return load_json_unique(data, "duplicate field in served document")
 
-    return json.loads(data, object_pairs_hook=unique)
+
+def rolling_fields(tag, message):
+    try:
+        fields = release_record.tag_fields(tag)
+    except ValueError:
+        raise ValueError(message) from None
+    require(fields["class"] in ("canary", "nightly") and fields["instant"] is not None, message)
+    return fields
+
+
+def rolling_kind(tag):
+    try:
+        fields = release_record.tag_fields(tag)
+    except ValueError:
+        return None
+    return fields["class"] if fields["class"] in ("canary", "nightly") and fields["instant"] is not None else None
 
 
 def bounded(stream, limit):
@@ -468,18 +478,18 @@ class Catalog:
         self.apply(pending)
 
     def withdraw(self, tag, retention):
-        match = re.fullmatch(ROLLING_TAG, tag, re.ASCII)
-        require(match, "withdraw requires a canonical rolling tag")
-        if match[1] == "canary":
+        fields = rolling_fields(tag, "withdraw requires a canonical rolling tag")
+        kind = fields["class"]
+        if kind == "canary":
             # The website keeps its reviewed worker after the channel moves on.
             # Check even on retries where the release record is already gone.
             state = release_decision.candidate_directory(tag).parent.parent
             control = release_decision.read_private(state, "canary-holds.json")
             pinned = control.get("bootstrap", control.get("first_reviewed"))
-            pin = isinstance(pinned, str) and re.fullmatch(ROLLING_TAG, pinned, re.ASCII)
-            require(pin and pin[1] == "canary", "missing reviewed canary installer pin")
+            require(isinstance(pinned, str) and rolling_kind(pinned) == "canary",
+                    "missing reviewed canary installer pin")
             require(tag != pinned, "cannot withdraw the reviewed canary installer")
-        require(not self.selected(match[1], tag), "cannot withdraw a selected release")
+        require(not self.selected(kind, tag), "cannot withdraw a selected release")
         tag_path = V2 + f"tags/{tag}.json"
         before = self.store.get(tag_path)
         if before:
@@ -499,21 +509,9 @@ class Catalog:
             self.store.delete(tag_path, before.etag)
         else:
             # Also covers a retry interrupted between removal of the tag and its assets.
-            stamp = tag.split(".")[-2]
-            issued = int(datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).timestamp())
-            require(self.now >= issued + retention, "release still within retention")
+            require(self.now >= fields["instant"] + retention, "release still within retention")
         for path, etag in list(self.store.list(f"assets/{tag}/")):
             self.store.delete(path, etag)
-
-
-def checksum_rows(body):
-    require(body.endswith(b"\n"), "truncated SHA256SUMS")
-    rows = {}
-    for line in body.decode("ascii").splitlines():
-        match = re.fullmatch(r"([a-f0-9]{64}) [ *]([A-Za-z0-9][A-Za-z0-9._+-]*)", line)
-        require(match and match[2] not in rows, "invalid or duplicate SHA256SUMS row")
-        rows[match[2]] = match[1]
-    return rows
 
 
 def hash_stream(stream, size=None):
@@ -543,7 +541,7 @@ def check_assets(record, *, rolling, verify_served_bytes=False):
             sums += bounded(response, 1 << 20)
         sums_digest = hashlib.sha256(sums).hexdigest()
     require(sums_digest == record.fields["sums_sha256"], "wrong SHA256SUMS digest")
-    rows = checksum_rows(sums)
+    rows = release_record.checksums(sums)
     assets = {asset["name"]: asset for host in record.fields["hosts"] for asset in (host, *host["assets"])}
     if rolling:
         require(rows.keys() == assets.keys(), "rolling inventory differs from the signed host assets")
@@ -574,10 +572,10 @@ def check_assets(record, *, rolling, verify_served_bytes=False):
 
 
 def upload_inventory(tag, directory):
-    require(re.fullmatch(ROLLING_TAG, tag, re.ASCII), "upload requires a canonical rolling tag")
+    rolling_fields(tag, "upload requires a canonical rolling tag")
     with (directory / "SHA256SUMS").open("rb") as stream:
         sums = bounded(stream, 1 << 20)
-    rows = checksum_rows(sums)
+    rows = release_record.checksums(sums)
     triple = r"[a-z0-9_]+(?:-[a-z0-9_]+){2,}"
     archive = rf"hirsel-{re.escape(tag)}-({triple})\.tar\.gz"
     hosts = {match[1] for name in rows if (match := re.fullmatch(archive, name))}
@@ -677,8 +675,7 @@ def main():
             return
         catalog.load_keys()
         rolling = getattr(args, "tag", getattr(args, "selector", ""))
-        kind = re.fullmatch(ROLLING_TAG, rolling, re.ASCII)
-        rolling = kind[1] if kind else rolling
+        rolling = rolling_kind(rolling) or rolling
         retention = getattr(args, "retention", None)
         lifetime = getattr(args, "lifetime", None)
         if args.command == "renew" and rolling.startswith("commit:"):
