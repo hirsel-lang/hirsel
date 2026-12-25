@@ -59,17 +59,13 @@ pub opaque type Decoder: send {
     bits: Bits,
     window: Bytes,
     lengths: Bytes,
-    tables: List[u16],
     fast: List[Fast],
     size: u64,
     max_distance: u64,
     // Where the bytes this step appends start in its sink. The window holds those before it.
     out_origin: u64,
     last: bool,
-    tables_ready: bool,
     code_max: u8,
-    nlit: u64,
-    ndist: u64,
     pending: u64,
     distance: u64,
     header_crc: u32,
@@ -84,17 +80,6 @@ const ORDER: Inline[u64, 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 
 
 // Room for every code length and one block read past the last.
 const LENGTHS: u64 = 352
-
-// Canonical count/symbol tables for the code-length, literal/length and
-// distance alphabets. Slot zero of each count table is the maximum code
-// length, and the counts up to it follow. Symbols start at slot 16.
-const CODE_TABLE: u64 = 0
-
-const LITERAL_TABLE: u64 = 35
-
-const DISTANCE_TABLE: u64 = 339
-
-const TABLE_SIZE: u64 = 387
 
 fn alloc_dynamic(mut d: Decoder) {
     let mut l: Bytes = list.with_capacity(LENGTHS)
@@ -113,13 +98,6 @@ fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
         list.fill(mut w, WINDOW, 0)
         take w
     }
-    let mut tables: List[u16] = if one_shot {
-        list.new()
-    } else {
-        let mut t: List[u16] = list.with_capacity(TABLE_SIZE)
-        list.fill(mut t, TABLE_SIZE, 0)
-        take t
-    }
     let mut d = Decoder(
         format: format,
         phase: Start(),
@@ -127,16 +105,12 @@ fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
         bits: Bits(data: 0, count: 0, used: 0, at: 0, offset: 0),
         window: take window,
         lengths: list.new(),
-        tables: take tables,
         fast: list.new(),
         size: 0,
         max_distance: WINDOW,
         out_origin: out_origin,
         last: false,
-        tables_ready: false,
         code_max: 0,
-        nlit: 0,
-        ndist: 0,
         pending: 0,
         distance: 0,
         header_crc: 0,
@@ -184,45 +158,49 @@ fn unit_offset(b: Bits) -> u64 noalloc {
     b.offset + b.at - (b.count + 7) / 8
 }
 
-fn reversed8(byte: u64) -> u64 noalloc {
-    let spread = ((byte & 255) * 0x80200802) & 0x0884422110
-    (int.wrapping_mul(spread, 0x0101010101) >> 32) & 255
-}
-
-fn fixed_symbol(mut b: Bits, input: Bytes) -> Result[u64, FlateError] noalloc {
-    let first = reversed8(read_bits(mut b, input, 7)? << 1)
-    if first < 24 {
-        return Ok(first + 256)
-    }
-    let code = first * 2 + read_bits(mut b, input, 1)?
-    if code < 192 {
-        Ok(code - 48)
-    } else if code < 200 {
-        Ok(code + 88)
+fn entry_match_bits(e: u64) -> u64 noalloc {
+    if e < AN_OTHER || e & A_EOB != 0 || (e >> 48 != 0 && ((e >> 8) & 63) == 0) {
+        e & 63
     } else {
-        Ok(code * 2 + read_bits(mut b, input, 1)? - 256)
+        (e >> 8) & 63
     }
 }
 
-fn read_symbol(
+fn read_fast_entry(
     mut b: Bits,
     input: Bytes,
-    tables: List[u16],
-    root: u64,
+    entries: View[Inline[u64, 1536]],
+    off: u64,
+    root_bits: u64,
 ) -> Result[u64, FlateError] noalloc {
-    let max: u64 = int.widen(tables[root])
+    if entries[off] == AN_OTHER {
+        return Error(Corrupt(unit_offset(b)))
+    }
     let mut code: u64 = 0
-    let mut first: u64 = 0
-    let mut index = root + 16
-    for length in 1 .. (max + 1) {
-        code = code * 2 + read_bits(mut b, input, 1)?
-        let count: u64 = int.widen(tables[root + length])
-        let next = first + count
-        if code < next {
-            return Ok(int.widen(tables[index + code - first]))
+    for len in 1u64 .. (root_bits + 1) {
+        let bit = read_bits(mut b, input, 1)?
+        code = code | (bit << (len - 1))
+        let e = entries[off + code]
+        if e >> 32 == 0 && e & A_SUBTABLE != 0 {
+            if len == root_bits {
+                let sub_off = e >> 18
+                let sub_mask = (e >> 8) & 127
+                let mut sub_code: u64 = 0
+                let mut sl: u64 = 1
+                while (1u64 << (sl - 1)) <= sub_mask {
+                    let sbit = read_bits(mut b, input, 1)?
+                    sub_code = sub_code | (sbit << (sl - 1))
+                    let se = entries[sub_off + sub_code]
+                    if entry_match_bits(se) == root_bits + sl {
+                        return Ok(se)
+                    }
+                    sl += 1
+                }
+                return Error(Corrupt(unit_offset(b)))
+            }
+        } else if entry_match_bits(e) == len {
+            return Ok(e)
         }
-        index += count
-        first = next * 2
     }
     Error(Corrupt(unit_offset(b)))
 }
@@ -245,65 +223,10 @@ fn read_code_symbol(
     Error(Corrupt(unit_offset(b)))
 }
 
-fn fill_canonical_one(
-    mut tables: List[u16],
-    root: u64,
-    lengths: Bytes,
-    start: u64,
-    n: u64,
-) noalloc {
-    let mut counts: Inline[u64, 16] = [0; 16]
-    for i in start .. start + n {
-        let l: u64 = int.widen(lengths[i]) & 15
-        counts[l] += 1
-    }
-    let mut max = 15u64
-    while max > 0 && counts[max] == 0 {
-        max -= 1
-    }
-    tables[root] = int.truncate(max)
-    let mut slot = root + 16
-    for l in 1u64 .. (max + 1) {
-        let c = counts[l]
-        tables[root + l] = int.truncate(c)
-        counts[l] = slot
-        slot += c
-    }
-    for i in 0u64 .. n {
-        let l: u64 = int.widen(lengths[start + i]) & 15
-        if l != 0 {
-            let s = counts[l]
-            tables[s] = int.truncate(i)
-            counts[l] = s + 1
-        }
-    }
-}
-
-fn ensure_tables(mut d: Decoder) {
-    if d.tables_ready {
-        return
-    }
-    if list.is_empty(d.tables) {
-        let mut t: List[u16] = list.with_capacity(TABLE_SIZE)
-        list.fill(mut t, TABLE_SIZE, 0)
-        d.tables = take t
-    }
-    fill_canonical_one(mut d.tables, LITERAL_TABLE, d.lengths, 0, d.nlit)
-    fill_canonical_one(mut d.tables, DISTANCE_TABLE, d.lengths, d.nlit, d.ndist)
-    d.tables_ready = true
-}
-
 fn build_block_tables(mut d: Decoder, nlit: u64, ndist: u64) -> bool noalloc {
-    if d.lengths[256] != 0
+    d.lengths[256] != 0
         && build_table(mut d.fast[0], d.lengths, 0, nlit, Literals) != 0
-        && build_table(mut d.fast[0], d.lengths, nlit, ndist, Distances) != 0 {
-        d.nlit = nlit
-        d.ndist = ndist
-        d.tables_ready = false
-        true
-    } else {
-        false
-    }
+        && build_table(mut d.fast[0], d.lengths, nlit, ndist, Distances) != 0
 }
 
 fn next_gzip_field(flags: u8, after: u8) -> Phase noalloc {
@@ -356,48 +279,51 @@ fn advance_symbols(
         emit(mut d, mut out, byte)
         d.pending -= 1
     }
-    if !fixed {
-        ensure_tables(mut d)
-    }
-    let symbol = if fixed {
-        fixed_symbol(mut d.bits, input)?
+    let e = if fixed {
+        read_fast_entry(mut d.bits, input, FIXED_ENTRIES, LIT_FAST_OFF, LIT_ROOT)?
     } else {
-        read_symbol(mut d.bits, input, d.tables, LITERAL_TABLE)?
+        read_fast_entry(mut d.bits, input, d.fast[0].entries, LIT_FAST_OFF, LIT_ROOT)?
     }
-    if symbol < 256 {
+    if e < AN_OTHER {
         if list.len(out) == limit {
             d.bits.used = 0
             return Ok(Some(NeedOutput()))
         }
-        emit(mut d, mut out, int.narrow(symbol))
-    } else if symbol == 256 {
+        emit(mut d, mut out, int.narrow(e >> 8))
+    } else if e >> 32 == 0 {
+        if e & A_EOB == 0 {
+            return Error(Corrupt(unit_offset(d.bits)))
+        }
         if d.last {
             d.bits.used += (d.bits.count - d.bits.used) % 8
         }
         d.phase = after_block(d.last)
     } else {
-        if symbol > 285 {
+        let length = if e >> 48 != 0 {
+            e >> 48
+        } else {
+            let extra = (e & 63) - ((e >> 8) & 63)
+            let base = e >> 32
+            if extra == 0 {
+                base
+            } else {
+                base + read_bits(mut d.bits, input, extra)?
+            }
+        }
+        let de = if fixed {
+            read_fast_entry(mut d.bits, input, FIXED_ENTRIES, DIST_FAST_OFF, DIST_ROOT)?
+        } else {
+            read_fast_entry(mut d.bits, input, d.fast[0].entries, DIST_FAST_OFF, DIST_ROOT)?
+        }
+        let base = de >> 48
+        if base == 0 {
             return Error(Corrupt(unit_offset(d.bits)))
         }
-        let (base, extra) = length_base(symbol)
-        let length = if extra == 0 {
+        let extra = (de & 63) - ((de >> 8) & 63)
+        let distance = if extra == 0 {
             base
         } else {
             base + read_bits(mut d.bits, input, extra)?
-        }
-        let code = if fixed {
-            reversed8(read_bits(mut d.bits, input, 5)? << 3)
-        } else {
-            read_symbol(mut d.bits, input, d.tables, DISTANCE_TABLE)?
-        }
-        if code >= 30 {
-            return Error(Corrupt(unit_offset(d.bits)))
-        }
-        let distance = if code < 4 {
-            code + 1
-        } else {
-            let more = (code - 2) / 2
-            (((2 + (code & 1)) << more) + 1) + read_bits(mut d.bits, input, more)?
         }
         if distance > d.size || distance > d.max_distance {
             return Error(Corrupt(unit_offset(d.bits)))
@@ -450,7 +376,7 @@ fn read_lengths_from(
     let mut data = b.data
     let mut count = b.count
     let in_len = list.len(input)
-    while cur < total {
+    while cur + 1 < total {
         if count < low {
             if at + 8 > in_len {
                 break
@@ -466,7 +392,7 @@ fn read_lengths_from(
             let mut used = entry
             let mut n: u64 = 1
             data = spent(data, entry)
-            if low == 56 && total - cur >= 6 {
+            if low == 56 && total - cur >= 7 {
                 entry = entries[data & CODE_MASK]
                 if entry < PLAIN {
                     n = 2
@@ -515,7 +441,7 @@ fn read_lengths_from(
         let sym = entry >> 8
         if sym == 16 {
             let rep = (more & 3) + 3
-            if cur == 0 || cur + rep > total {
+            if cur == 0 || cur + rep >= total {
                 break
             }
             let v: u64 = int.widen(lengths[cur - 1])
@@ -533,7 +459,7 @@ fn read_lengths_from(
                 ((more & 127) + 11, 7u64)
             }
             let end = cur + rep
-            if end > total {
+            if end >= total {
                 break
             }
             let none: Simd[u8, 32] = simd.splat(0)
@@ -757,13 +683,6 @@ fn advance(
             let in_end = list.len(input)
             if d.bits.used == 0 && d.bits.count <= 7 && d.bits.at + 8 <= in_end {
                 cur = read_lengths(mut d.lengths, d.fast[0].entries, input, mut d.bits, cur, total)
-                if cur == total {
-                    if !build_block_tables(mut d, nlit, ndist) {
-                        return Error(Corrupt(unit_offset(d.bits)))
-                    }
-                    d.phase = Dynamic()
-                    return Ok(None())
-                }
                 d.phase = Lengths(nlit, ndist, cur)
             }
             let symbol = read_code_symbol(
@@ -937,7 +856,6 @@ fn run(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) -> Result[Stop,
                 d.fault = Some(error)
                 d.window = list.new()
                 d.lengths = list.new()
-                d.tables = list.new()
                 d.fast = list.new()
                 return Error(error)
             },
@@ -1067,8 +985,6 @@ const ENTERED: Inline[u64, 10] = [0, 16, 16, 32, 258, 258, 258, 258, 258, 258]
 // The literal count of a record that stands for literals alone.
 const FILLER: u64 = 511
 
-const FAST_LENGTH_RECORDS: u64 = 1024
-
 // One table holds the three alphabets: literals and lengths, distances, and
 // the code lengths of a dynamic header. Each has room for whole vectors.
 const DISTANCES: u64 = 288
@@ -1084,9 +1000,6 @@ const ENC_LEN_PACK: FrozenBytes =
 // Distance symbol lookup for near = distance - 1 (ENC_DIST_LO[near >> shift] + 2 * shift).
 const ENC_DIST_LO: FrozenBytes =
     b"\x00\x01\x02\x03\x04\x04\x05\x05\x06\x06\x06\x06\x07\x07\x07\x07\x08\x08\x08\x08\x08\x08\x08\x08\x09\x09\x09\x09\x09\x09\x09\x09\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f"
-
-const ENC_DIST_EXTRA: FrozenBytes =
-    b"\x00\x00\x00\x00\x01\x01\x02\x02\x03\x03\x04\x04\x05\x05\x06\x06\x07\x07\x08\x08\x09\x09\x0a\x0a\x0b\x0b\x0c\x0c\x0d\x0d"
 
 // The fixed codes as an encoder's `codes` holds them, four bytes each. Working them out in
 // `fixed_codes` adds 2% to compiling every program that uses this module.
@@ -1962,7 +1875,6 @@ fn end_block(mut e: Encoder, last: bool) {
     dynamic += literal_bits + distance_bits + e.extra_bits
     let fixed = 3 + literal_fixed + distance_fixed + e.extra_bits
     let stored = 3 + (13 - (e.bits & 7)) % 8 + 32 + span * 8
-    let fast_lengths = use_fast_lengths(e)
     // Bytes that left the window cannot be stored.
     if span <= e.span_end && stored <= fixed && stored <= dynamic {
         write_stored_head(mut e, last_bit, span)
@@ -1970,12 +1882,7 @@ fn end_block(mut e: Encoder, last: bool) {
         match e.tables {
             Plain(_) => (),
             Compact(_, mut t) => copy_fixed_codes(mut t.codes),
-            Full(_, mut t) => {
-                copy_fixed_codes(mut t.codes)
-                if fast_lengths {
-                    build_length_table(view t.codes, mut t.links)
-                }
-            },
+            Full(_, mut t) => copy_fixed_codes(mut t.codes),
         }
         write_bits(mut e, last_bit | 2, 3)
         e.emit = Symbols
@@ -1991,9 +1898,6 @@ fn end_block(mut e: Encoder, last: bool) {
                 assign_codes_into(e.lengths, mut t.codes, 0, 288)
                 assign_codes_into(e.lengths, mut t.codes, DISTANCES, 32)
                 assign_codes_into(e.lengths, mut t.codes, HEADER_CODES, 32)
-                if fast_lengths {
-                    build_length_table(view t.codes, mut t.links)
-                }
             },
         }
         write_bits(
@@ -2035,10 +1939,6 @@ fn append_window[W: byte_array](mut out: Bytes, window: W, lo: u64, hi: u64) noa
         out[base + i] = int.truncate(b)
         i += 1
     }
-}
-
-fn use_fast_lengths(e: Encoder) -> bool noalloc {
-    e.level == 1 && e.record_len >= FAST_LENGTH_RECORDS
 }
 
 fn close_block(mut e: Encoder) noalloc {
@@ -2147,7 +2047,6 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                 }
             },
             Symbols => {
-                let fast_lengths = use_fast_lengths(e)
                 let done = match e.tables {
                     Plain(_) => true,
                     Compact(
@@ -2166,36 +2065,22 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                         mut e.literal_stop,
                         mut out,
                     ),
-                    Full(_, t) => if fast_lengths {
-                        write_symbols_fast_lengths(
-                            t.literals,
-                            t.records,
-                            view t.codes,
-                            view t.links,
-                            e.literal_len,
-                            e.record_len,
-                            mut e.word,
-                            mut e.bits,
-                            mut e.read,
-                            mut e.literal,
-                            mut e.literal_stop,
-                            mut out,
-                        )
-                    } else {
-                        write_symbols(
-                            t.literals,
-                            t.records,
-                            view t.codes,
-                            e.literal_len,
-                            e.record_len,
-                            mut e.word,
-                            mut e.bits,
-                            mut e.read,
-                            mut e.literal,
-                            mut e.literal_stop,
-                            mut out,
-                        )
-                    },
+                    Full(
+                        _,
+                        t,
+                    ) => write_symbols(
+                        t.literals,
+                        t.records,
+                        view t.codes,
+                        e.literal_len,
+                        e.record_len,
+                        mut e.word,
+                        mut e.bits,
+                        mut e.read,
+                        mut e.literal,
+                        mut e.literal_stop,
+                        mut out,
+                    ),
                 }
                 if !done {
                     return false
