@@ -56,6 +56,30 @@ type Idle: send {
     since: u64
 }
 
+type SiteKey: key + send {
+    tls: bool,
+    host: String,
+    port: u16
+}
+
+const NO_IDLE: u64 = 0xffffffffffffffff
+
+type IdleSlot: send {
+    held: Option[Idle],
+    older: u64,
+    newer: u64,
+    site_older: u64,
+    site_newer: u64
+}
+
+type IdlePool: send {
+    slots: List[IdleSlot],
+    newest: Map[SiteKey, u64],
+    first: u64,
+    last: u64,
+    free: u64
+}
+
 type Dial {
     id: u64,
     job: Task[Result[http_client.Connection, http_client.FetchError]],
@@ -117,8 +141,8 @@ type Coordinator: send {
     wake: Sender[Ask],
     returns: Receiver[Back],
     back: Sender[Back],
-    idle: List[Idle],
-    waiters: List[Checkout],
+    idle: IdlePool,
+    waiters: List[Option[Checkout]],
     live: u64,
     next_id: u64
 }
@@ -222,9 +246,13 @@ fn reservation(
     let roots = charge.round(roots_len)?
     let asks_bytes = charge.channel(bytes[Ask], order.max(waiting, 1))?
     let back_bytes = charge.channel(bytes[Back], conns)?
+    let index = charge.map(bytes[SiteKey], 8u64, order.max(4u64, int.checked_mul(2u64, conns)?))?
     let tables = int.checked_add(
-        int.checked_add(charge.seq(bytes[Idle], conns)?, charge.seq(bytes[Dial], conns)?)?,
-        charge.seq(bytes[Checkout], waiting)?,
+        index,
+        int.checked_add(
+            int.checked_add(charge.seq(bytes[IdleSlot], conns)?, charge.seq(bytes[Dial], conns)?)?,
+            charge.seq(bytes[Option[Checkout]], waiting)?,
+        )?,
     )?
     let root_copies = int.checked_mul(roots, 2u64)?
     let slot_bytes = int.checked_add(SLOT_BYTES + tunnel, root_copies)?
@@ -503,7 +531,13 @@ fn start_pool(
             wake: channel.sender(wake),
             returns: take returns,
             back: take back,
-            idle: list.new(),
+            idle: IdlePool(
+                slots: list.new(),
+                newest: map.new(),
+                first: NO_IDLE,
+                last: NO_IDLE,
+                free: NO_IDLE,
+            ),
             waiters: list.new(),
             live: 0,
             next_id: 0,
@@ -531,7 +565,8 @@ fn same_site(a: Arc[Site], b: Arc[Site]) -> bool noalloc {
 
 fn coordinate(take setup: Coordinator) waits {
     let mut co = take setup
-    co.idle = list.with_capacity(co.conns_max)
+    co.idle.slots = list.with_capacity(co.conns_max)
+    map.reserve(mut co.idle.newest, order.max(4u64, 2 * co.conns_max))
     co.waiters = list.with_capacity(co.waiters_max)
     let mut dials: List[Dial] = list.with_capacity(co.conns_max)
     let mut timer: Option[Task[()]] = None
@@ -545,7 +580,7 @@ fn coordinate(take setup: Coordinator) waits {
                 if list.len(co.waiters) == co.waiters_max {
                     refuse(take waiting, Busy)
                 } else {
-                    list.push(mut co.waiters, take waiting)
+                    list.push(mut co.waiters, Some(take waiting))
                 }
             }
         }
@@ -565,7 +600,7 @@ fn absorb(mut co: Coordinator, mut dials: List[Dial]) waits {
                 if co.idle_ns == 0 {
                     co.live -= 1
                 } else {
-                    list.push(
+                    store_idle(
                         mut co.idle,
                         Idle(site: take site, conn: take conn, since: host.mono_ns(co.clock)),
                     )
@@ -635,7 +670,7 @@ fn restore(mut co: Coordinator, take grant: Grant) {
     if let Leased(take lease) = take grant {
         let Lease(site: take site, conn: take conn, reused: _, back: _, wake: _) = take lease
         if co.idle_ns != 0 && http_client.drained(conn) {
-            list.push(
+            store_idle(
                 mut co.idle,
                 Idle(site: take site, conn: take conn, since: host.mono_ns(co.clock)),
             )
@@ -645,32 +680,122 @@ fn restore(mut co: Coordinator, take grant: Grant) {
     }
 }
 
-fn serve(mut co: Coordinator, mut dials: List[Dial], now: u64) waits {
-    while list.len(co.idle) != 0
-        && now >= co.idle[0].since
-        && now - co.idle[0].since >= co.idle_ns {
-        let _ = list.remove(mut co.idle, 0)
-        co.live -= 1
+fn site_key(site: Arc[Site]) -> SiteKey {
+    SiteKey(tls: site.tls, host: string.from(site.host), port: site.port)
+}
+
+fn store_idle(mut pool: IdlePool, take idle: Idle) {
+    let at = if pool.free == NO_IDLE {
+        list.len(pool.slots)
+    } else {
+        pool.free
     }
-    let mut i: u64 = 0
-    while i < list.len(co.waiters) {
-        let next = list.remove(mut co.waiters, i)
-        if let Some(take waiting) = try_serve(mut co, mut dials, take next, now) {
-            list.insert(mut co.waiters, i, take waiting)
-            i += 1
-        }
+    let previous = map.update_or_insert(
+        mut pool.newest,
+        site_key(idle.site),
+        NO_IDLE,
+        fn(mut top: u64) -> u64 {
+            replace(mut top, at)
+        },
+    )
+    if previous != NO_IDLE {
+        pool.slots[previous].site_newer = at
+    }
+    if pool.last == NO_IDLE {
+        pool.first = at
+    } else {
+        pool.slots[pool.last].newer = at
+    }
+    let row = IdleSlot(
+        held: Some(take idle),
+        older: pool.last,
+        newer: NO_IDLE,
+        site_older: previous,
+        site_newer: NO_IDLE,
+    )
+    pool.last = at
+    if pool.free == NO_IDLE {
+        list.push(mut pool.slots, take row)
+    } else {
+        pool.free = pool.slots[at].newer
+        pool.slots[at] = take row
     }
 }
 
-fn newest_idle(co: Coordinator, site: Arc[Site]) -> Option[u64] noalloc {
-    let mut at = list.len(co.idle)
-    while at != 0 {
-        at -= 1
-        if same_site(co.idle[at].site, site) {
-            return Some(at)
+fn take_idle(mut pool: IdlePool, at: u64) -> Idle {
+    let idle = option.unwrap(replace(mut pool.slots[at].held, None))
+    let older = pool.slots[at].older
+    let newer = pool.slots[at].newer
+    if older == NO_IDLE {
+        pool.first = newer
+    } else {
+        pool.slots[older].newer = newer
+    }
+    if newer == NO_IDLE {
+        pool.last = older
+    } else {
+        pool.slots[newer].older = older
+    }
+    let previous = pool.slots[at].site_older
+    let next = pool.slots[at].site_newer
+    if previous != NO_IDLE {
+        pool.slots[previous].site_newer = next
+    }
+    if next != NO_IDLE {
+        pool.slots[next].site_older = previous
+    } else if previous == NO_IDLE {
+        let _ = map.remove(mut pool.newest, site_key(idle.site))
+    } else {
+        let _ = map.update(
+            mut pool.newest,
+            site_key(idle.site),
+            fn(mut top: u64) {
+                top = previous
+            },
+        )
+    }
+    pool.slots[at].newer = pool.free
+    pool.free = at
+    take idle
+}
+
+fn oldest_idle(pool: IdlePool) -> Option[u64] noalloc {
+    if pool.first != NO_IDLE {
+        if let Some(held) = pool.slots[pool.first].held {
+            return Some(held.since)
         }
     }
     None
+}
+
+fn serve(mut co: Coordinator, mut dials: List[Dial], now: u64) waits {
+    while let Some(since) = oldest_idle(co.idle) {
+        if now < since || now - since < co.idle_ns {
+            break
+        }
+        let _ = take_idle(mut co.idle, co.idle.first)
+        co.live -= 1
+    }
+    let mut kept = 0u64
+    for i in 0 .. list.len(co.waiters) {
+        if co.live == co.conns_max && co.idle.first == NO_IDLE {
+            if let Some(waiter) = co.waiters[i] {
+                if waiter.deadline > now {
+                    if i != kept {
+                        list.swap(mut co.waiters, i, kept)
+                    }
+                    kept += 1
+                    continue
+                }
+            }
+        }
+        let next = option.unwrap(replace(mut co.waiters[i], None))
+        if let Some(take waiting) = try_serve(mut co, mut dials, take next, now) {
+            co.waiters[kept] = Some(take waiting)
+            kept += 1
+        }
+    }
+    list.truncate(mut co.waiters, kept)
 }
 
 // Serves one ask, or gives it back to wait.
@@ -684,9 +809,10 @@ fn try_serve(
         refuse(take c, Http(Deadline))
         return None
     }
-    if !c.fresh {
-        while let Some(at) = newest_idle(co, c.site) {
-            let Idle(site: take site, conn: take held, since: _) = list.remove(mut co.idle, at)
+    if !c.fresh && co.idle.first != NO_IDLE {
+        let key = site_key(c.site)
+        while let Some(at) = option.copied(map.get(co.idle.newest, key)) {
+            let Idle(site: take site, conn: take held, since: _) = take_idle(mut co.idle, at)
             let mut conn = take held
             // Bytes or an end that arrived while it was parked: not a clean boundary.
             if !http_client.quiet(mut conn) {
@@ -699,10 +825,10 @@ fn try_serve(
         }
     }
     if co.live >= co.conns_max {
-        if list.len(co.idle) == 0 {
+        if co.idle.first == NO_IDLE {
             return Some(take c)
         }
-        let _ = list.remove(mut co.idle, 0)
+        let _ = take_idle(mut co.idle, co.idle.first)
         co.live -= 1
     }
     start_dial(mut co, mut dials, take c)
@@ -776,12 +902,15 @@ fn alarm(c: Clock, at: u64, take wake: Sender[Ask]) waits noalloc {
 
 // One timer for the earliest waiting or idle expiry deadline.
 fn rearm(co: Coordinator, mut timer: Option[Task[()]], mut timer_at: u64, now: u64) {
-    let mut earliest: Option[u64] = if list.len(co.idle) != 0 {
-        Some(int.saturating_add(co.idle[0].since, co.idle_ns))
+    let mut earliest: Option[u64] = if let Some(since) = oldest_idle(co.idle) {
+        Some(int.saturating_add(since, co.idle_ns))
     } else {
         None
     }
-    for w in co.waiters {
+    for waiter in co.waiters {
+        let Some(w) = waiter else {
+            continue
+        }
         earliest = match earliest {
             Some(at) => Some(order.min(at, w.deadline)),
             None => Some(w.deadline),

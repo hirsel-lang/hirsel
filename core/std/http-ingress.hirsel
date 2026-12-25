@@ -1407,19 +1407,62 @@ type HttpSlot {
     claim_reply: Option[Sender[ClaimReply]]
 }
 
-// `Unclaimed` waits for any slot until `until`, `Behind` for one closing slot, however long
-// that takes. `Due` is admitted or refused next.
-type SlotWait: key = Unclaimed | Behind(u64) | Due
+const NO_WAIT: u64 = 0xffffffffffffffff
 
-// A socket that met a cap, held until a connection ends that would relieve it.
-type WaitingSocket: send {
+type PendingSocket: send {
     socket: Socket,
     peer: TransportPeer,
     source: Option[Ip],
     source_met: bool,
     first_met: bool,
+    until: u64
+}
+
+type WaitClass: key = AnySource(bool) | SameSource(Option[Ip], bool) | Due
+
+type WaitEnds: key {
+    front: u64,
+    back: u64
+}
+
+// A stable socket slot, plus one cell each of the deadline heap and closing-slot index.
+type WaitingSocket {
+    held: Option[PendingSocket],
+    queue: WaitClass,
+    previous: u64,
+    next: u64,
+    sequence: u64,
     until: u64,
-    wait: SlotWait
+    position: u64,
+    heap: u64,
+    behind: u64
+}
+
+type WaitQueue {
+    slots: List[WaitingSocket],
+    free: u64,
+    count: u64,
+    sequence: u64,
+    deadlines: u64,
+    sources: Map[Option[Ip], u64],
+    queues: Map[WaitClass, WaitEnds]
+}
+
+type RouteKey: key {
+    method: String,
+    registered: String
+}
+
+type ActiveRoute: key {
+    requests: u64,
+    upgrades: u64
+}
+
+type Admission {
+    active_reads: u64,
+    routes: Map[RouteKey, ActiveRoute],
+    upgrade_slots: u64,
+    waiting: WaitQueue
 }
 
 type PromotedSlot {
@@ -1554,7 +1597,7 @@ pub fn supervisor_bytes(
     stream_group: Option[u64],
 ) -> Option[u64] noalloc {
     let factory = int.checked_add(state_bytes, charge.boxed(state_size)?)?
-    serving_bytes(
+    let base = serving_bytes(
         cfg,
         charge.counted(router_size)?,
         retirement_slot,
@@ -1564,45 +1607,86 @@ pub fn supervisor_bytes(
         upgrade_retained,
         upgrade_limit,
         stream_group,
-    )
+    )?
+    let waiting = index_entries(order.min(cfg.http_max, cfg.sockets_max))
+    let routes = route_entries(cfg)
+    let mut total = base
+    for term in [
+        charge.map(bytes[Option[Ip]], bytes[u64], waiting)?,
+        charge.map(bytes[WaitClass], bytes[WaitEnds], waiting)?,
+        charge.map(bytes[RouteKey], bytes[ActiveRoute], routes)?,
+    ] {
+        total = int.checked_add(total, term)?
+    }
+    Some(total)
+}
+
+fn index_entries(limit: u64) -> u64 noalloc {
+    order.max(4u64, int.saturating_mul(2u64, limit))
+}
+
+fn route_entries(cfg: Config) -> u64 noalloc {
+    let owners = int.saturating_add(cfg.upgrades_max, cfg.streams_max)
+    index_entries(order.min(cfg.sockets_max, int.saturating_add(cfg.http_max, owners)))
 }
 
 // Requests and promotions count against a route by name, whichever router admitted them.
-fn route_requests(group: ServerTasks, route: router.RouteName) -> u64 noalloc {
-    let mut count = 0u64
-    for current in http_seats.connections(group.seats) {
-        if let Some(slot) = current {
-            if let Some(held) = slot.held.route {
-                if router.same_route(held, route) {
-                    count += 1
-                }
-            }
-        }
-    }
-    for current in http_seats.promoted(group.seats) {
-        if let Some(slot) = current {
-            if !slot.held.retiring && router.same_route(slot.held.route, route) {
-                count += 1
-            }
-        }
-    }
-    count
+fn route_key(route: router.RouteName) -> RouteKey {
+    RouteKey(method: string.from(route.method), registered: string.from(route.registered))
 }
 
-fn route_upgrades(
-    slots: List[Option[http_seats.Owner[PromotedSlot]]],
-    route: router.RouteName,
-    end: u64,
-) -> u64 noalloc {
-    let mut count = 0u64
-    for i in 0 .. end {
-        if let Some(slot) = slots[i] {
-            if !slot.held.retiring && router.same_route(slot.held.route, route) {
-                count += 1
+fn active_route(a: Admission, name: router.RouteName) -> ActiveRoute {
+    map.get_or(a.routes, route_key(name), ActiveRoute(requests: 0, upgrades: 0))
+}
+
+fn grant_route(mut a: Admission, name: router.RouteName, request: bool, upgrade: bool) {
+    map.update_or_insert(
+        mut a.routes,
+        route_key(name),
+        ActiveRoute(requests: 0, upgrades: 0),
+        fn(mut counts: ActiveRoute) {
+            if request {
+                counts.requests += 1
             }
-        }
+            if upgrade {
+                counts.upgrades += 1
+            }
+        },
+    )
+}
+
+fn release_route(mut a: Admission, name: router.RouteName, upgrade: bool) {
+    let key = route_key(name)
+    let empty = map.update(
+        mut a.routes,
+        key,
+        fn(mut counts: ActiveRoute) -> bool {
+            counts.requests -= 1
+            if upgrade {
+                counts.upgrades -= 1
+            }
+            counts.requests == 0
+        },
+    )
+    if empty == Some(true) {
+        let _ = map.remove(mut a.routes, key)
     }
-    count
+}
+
+fn release_slot(mut a: Admission, held: HttpSlot) {
+    if held.reading {
+        a.active_reads -= 1
+    }
+    if let Some(name) = held.route {
+        release_route(mut a, name, false)
+    }
+}
+
+fn claimed_route(group: ServerTasks, slot: u64) -> bool noalloc {
+    match http_seats.connections(group.seats)[slot] {
+        Some(s) => option.is_some(s.held.route),
+        None => false,
+    }
 }
 
 fn promotion_slot(
@@ -1727,7 +1811,7 @@ fn drain_parked[E: send](parked_rx: Option[Receiver[(u64, E)]], mut rested: List
 fn end_rested[E: send](
     mut group: ServerTasks,
     mut rested: List[Option[E]],
-    mut waiting: List[WaitingSocket],
+    mut admission: Admission,
     mut in_first_phase: u64,
     slot: u64,
 ) {
@@ -1736,7 +1820,8 @@ fn end_rested[E: send](
     }
     if let Some(take seat) = http_seats.end(mut group.seats, slot) {
         group.resting -= 1
-        slot_ended(mut waiting, Some(slot), seat.ip, seat.held.first)
+        release_slot(mut admission, seat.held)
+        slot_ended(mut admission.waiting, Some(slot), seat.ip, seat.held.first)
         if seat.held.first {
             in_first_phase -= 1
         }
@@ -1802,7 +1887,7 @@ type Arrival {
 fn decline[E: send](
     mut group: ServerTasks,
     mut rested: List[Option[E]],
-    mut waiting: List[WaitingSocket],
+    mut admission: Admission,
     mut in_first_phase: u64,
     mut turn: u64,
     mut line: http_desk.StartLine,
@@ -1819,7 +1904,7 @@ fn decline[E: send](
     if !may_wait(group, idle_set, desk) {
         drop(take state)
         if !arrival.fresh {
-            end_rested(mut group, mut rested, mut waiting, mut in_first_phase, slot)
+            end_rested(mut group, mut rested, mut admission, mut in_first_phase, slot)
         }
         if http_desk.shedding(desk) {
             http_desk.client_lost(desk)
@@ -1861,7 +1946,7 @@ fn decline[E: send](
         rested[slot] = take state
     }
     if let Error((take kept, _)) = http_parked.add(set, take socket, slot, arrival.until) {
-        end_rested(mut group, mut rested, mut waiting, mut in_first_phase, slot)
+        end_rested(mut group, mut rested, mut admission, mut in_first_phase, slot)
         refuse(mut group.refusals, take kept, arrival.at, mut scrap, desk, c)
     }
 }
@@ -1873,7 +1958,7 @@ fn may_wait(group: ServerTasks, idle_set: Option[u64], desk: http_desk.Desk) -> 
 }
 
 // Every ending slot counts against the caps that are neither per source nor first-phase.
-fn relieves(ip: Option[Ip], first: bool, held: WaitingSocket) -> bool noalloc {
+fn relieves(ip: Option[Ip], first: bool, held: PendingSocket) -> bool noalloc {
     (!held.source_met || ip == held.source) && (!held.first_met || first)
 }
 
@@ -1881,8 +1966,8 @@ fn relieves(ip: Option[Ip], first: bool, held: WaitingSocket) -> bool noalloc {
 // closing once its reply is done and only `net.finish`, bounded by `linger_ms`, remains.
 fn claim_closing(
     mut seats: http_seats.Seats[HttpSlot, PromotedSlot],
-    mut held: WaitingSocket,
-) noalloc {
+    held: PendingSocket,
+) -> Option[u64] noalloc {
     let mut next = http_seats.next_offered(seats, 0)
     while let Some(i) = next {
         let claims = match http_seats.connections(seats)[i] {
@@ -1891,77 +1976,258 @@ fn claim_closing(
         }
         if claims {
             http_seats.offer(mut seats, i, false)
-            held.wait = Behind(i)
-            return
+            return Some(i)
         }
         next = http_seats.next_offered(seats, i + 1)
-    }
-}
-
-fn claim_waiting(
-    mut waiting: List[WaitingSocket],
-    slot: u64,
-    ip: Option[Ip],
-    first: bool,
-) -> bool noalloc {
-    for i in 0 .. list.len(waiting) {
-        if waiting[i].wait == Unclaimed && relieves(ip, first, waiting[i]) {
-            waiting[i].wait = Behind(slot)
-            return true
-        }
-    }
-    false
-}
-
-fn slot_ended(
-    mut waiting: List[WaitingSocket],
-    slot: Option[u64],
-    ip: Option[Ip],
-    first: bool,
-) noalloc {
-    if let Some(ended) = slot {
-        for i in 0 .. list.len(waiting) {
-            if waiting[i].wait == Behind(ended) {
-                waiting[i].wait = Due
-                return
-            }
-        }
-    }
-    for i in 0 .. list.len(waiting) {
-        if waiting[i].wait == Unclaimed && relieves(ip, first, waiting[i]) {
-            waiting[i].wait = Due
-            return
-        }
-    }
-}
-
-fn due_socket(mut waiting: List[WaitingSocket], now: u64) -> Option[WaitingSocket] noalloc {
-    for i in 0 .. list.len(waiting) {
-        if waiting[i].wait == Due || (waiting[i].wait == Unclaimed && waiting[i].until <= now) {
-            return Some(list.remove(mut waiting, i))
-        }
     }
     None
 }
 
-fn next_wait_end(waiting: List[WaitingSocket]) -> u64 noalloc {
-    let mut end = 18446744073709551615u64
-    for held in waiting {
-        if held.wait == Unclaimed {
-            end = order.min(end, held.until)
-        }
+fn new_wait_queue(limit: u64) -> WaitQueue {
+    let mut slots: List[WaitingSocket] = list.with_capacity(limit)
+    let mut free = NO_WAIT
+    for i in 0 .. limit {
+        list.push(
+            mut slots,
+            WaitingSocket(
+                held: None,
+                queue: Due,
+                previous: NO_WAIT,
+                next: free,
+                sequence: 0,
+                until: 0,
+                position: NO_WAIT,
+                heap: NO_WAIT,
+                behind: NO_WAIT,
+            ),
+        )
+        free = i
     }
-    end
+    WaitQueue(
+        slots: take slots,
+        free,
+        count: 0,
+        sequence: 0,
+        deadlines: 0,
+        sources: map.new(),
+        queues: map.new(),
+    )
 }
 
-fn waiting_from(waiting: List[WaitingSocket], source: Option[Ip]) -> u64 noalloc {
-    let mut count = 0u64
-    for held in waiting {
-        if held.source == source {
-            count += 1
+fn ends(q: WaitQueue, queue: WaitClass) -> WaitEnds noalloc {
+    map.get_or(q.queues, queue, WaitEnds(front: NO_WAIT, back: NO_WAIT))
+}
+
+fn enqueue_wait(mut q: WaitQueue, i: u64, queue: WaitClass) {
+    let mut pair = ends(q, queue)
+    q.slots[i].queue = queue
+    q.slots[i].previous = pair.back
+    q.slots[i].next = NO_WAIT
+    if pair.back == NO_WAIT {
+        pair.front = i
+    } else {
+        q.slots[pair.back].next = i
+    }
+    pair.back = i
+    map.insert(mut q.queues, queue, pair)
+}
+
+fn unlink_wait(mut q: WaitQueue, i: u64) {
+    let queue = q.slots[i].queue
+    let mut pair = ends(q, queue)
+    let left = q.slots[i].previous
+    let right = q.slots[i].next
+    if left == NO_WAIT {
+        pair.front = right
+    } else {
+        q.slots[left].next = right
+    }
+    if right == NO_WAIT {
+        pair.back = left
+    } else {
+        q.slots[right].previous = left
+    }
+    if pair.front == NO_WAIT {
+        let _ = map.remove(mut q.queues, queue)
+    } else {
+        map.insert(mut q.queues, queue, pair)
+    }
+}
+
+fn earlier_wait(q: WaitQueue, a: u64, b: u64) -> bool noalloc {
+    let left = q.slots[a].heap
+    let right = q.slots[b].heap
+    q.slots[left].until < q.slots[right].until
+        || q.slots[left].until == q.slots[right].until
+            && q.slots[left].sequence < q.slots[right].sequence
+}
+
+fn set_wait_end(mut q: WaitQueue, at: u64, i: u64) noalloc {
+    q.slots[at].heap = i
+    q.slots[i].position = at
+}
+
+fn fix_wait_end(mut q: WaitQueue, position: u64) noalloc {
+    let mut at = position
+    loop {
+        let mut next = at
+        if at != 0 && earlier_wait(q, at, (at - 1) / 2) {
+            next = (at - 1) / 2
+        } else {
+            let left = at * 2 + 1
+            if left < q.deadlines && earlier_wait(q, left, next) {
+                next = left
+            }
+            if left + 1 < q.deadlines && earlier_wait(q, left + 1, next) {
+                next = left + 1
+            }
+        }
+        if next == at {
+            return
+        }
+        let moving = q.slots[at].heap
+        set_wait_end(mut q, at, q.slots[next].heap)
+        set_wait_end(mut q, next, moving)
+        at = next
+    }
+}
+
+fn unqueue_wait(mut q: WaitQueue, i: u64) {
+    unlink_wait(mut q, i)
+    let at = q.slots[i].position
+    q.deadlines -= 1
+    if at != q.deadlines {
+        set_wait_end(mut q, at, q.slots[q.deadlines].heap)
+        fix_wait_end(mut q, at)
+    }
+    q.slots[i].position = NO_WAIT
+}
+
+fn hold_wait(mut q: WaitQueue, take held: PendingSocket, closing: Option[u64]) {
+    let i = q.free
+    q.free = q.slots[i].next
+    q.count += 1
+    q.slots[i].sequence = q.sequence
+    q.sequence = int.wrapping_add(q.sequence, 1)
+    q.slots[i].until = held.until
+    map.update_or_insert(
+        mut q.sources,
+        held.source,
+        0u64,
+        fn(mut n: u64) {
+            n += 1
+        },
+    )
+    if let Some(slot) = closing {
+        q.slots[slot].behind = i
+    } else {
+        let queue = if held.source_met {
+            SameSource(held.source, held.first_met)
+        } else {
+            AnySource(held.first_met)
+        }
+        enqueue_wait(mut q, i, queue)
+        let at = q.deadlines
+        q.deadlines += 1
+        set_wait_end(mut q, at, i)
+        fix_wait_end(mut q, at)
+    }
+    q.slots[i].held = Some(take held)
+}
+
+fn matching_wait(mut q: WaitQueue, ip: Option[Ip], first: bool) -> Option[u64] {
+    if q.deadlines == 0 {
+        return None
+    }
+    let mut best = NO_WAIT
+    for needs_first in [false, true] {
+        if needs_first && !first {
+            break
+        }
+        for queue in [AnySource(needs_first), SameSource(ip, needs_first)] {
+            let i = ends(q, queue).front
+            if i != NO_WAIT && (best == NO_WAIT || q.slots[i].sequence < q.slots[best].sequence) {
+                best = i
+            }
         }
     }
-    count
+    if best == NO_WAIT {
+        return None
+    }
+    unqueue_wait(mut q, best)
+    Some(best)
+}
+
+fn claim_waiting(mut q: WaitQueue, slot: u64, ip: Option[Ip], first: bool) -> bool {
+    if q.count == 0 {
+        return false
+    }
+    if q.slots[slot].behind != NO_WAIT {
+        return true
+    }
+    let Some(i) = matching_wait(mut q, ip, first) else {
+        return false
+    }
+    q.slots[slot].behind = i
+    true
+}
+
+fn slot_ended(mut q: WaitQueue, slot: Option[u64], ip: Option[Ip], first: bool) {
+    if q.count == 0 {
+        return
+    }
+    if let Some(ended) = slot {
+        let i = replace(mut q.slots[ended].behind, NO_WAIT)
+        if i != NO_WAIT {
+            enqueue_wait(mut q, i, Due)
+            return
+        }
+    }
+    if let Some(i) = matching_wait(mut q, ip, first) {
+        enqueue_wait(mut q, i, Due)
+    }
+}
+
+fn due_socket(mut q: WaitQueue, now: u64) -> Option[PendingSocket] {
+    let mut i = ends(q, Due).front
+    if i != NO_WAIT {
+        unlink_wait(mut q, i)
+    } else {
+        if q.deadlines == 0 {
+            return None
+        }
+        i = q.slots[0].heap
+        if q.slots[i].until > now {
+            return None
+        }
+        unqueue_wait(mut q, i)
+    }
+    let held = option.unwrap(replace(mut q.slots[i].held, None))
+    let left = map.update(
+        mut q.sources,
+        held.source,
+        fn(mut n: u64) -> u64 {
+            n -= 1
+            n
+        },
+    )
+    if left == Some(0u64) {
+        let _ = map.remove(mut q.sources, held.source)
+    }
+    q.count -= 1
+    q.slots[i].next = q.free
+    q.free = i
+    Some(take held)
+}
+
+fn next_wait_end(q: WaitQueue) -> u64 noalloc {
+    if ends(q, Due).front != NO_WAIT {
+        return 0
+    }
+    if q.deadlines == 0 {
+        return NO_WAIT
+    }
+    q.slots[q.slots[0].heap].until
 }
 
 // Proof that a positive grant reply was accepted by the requester's channel.
@@ -2061,7 +2327,7 @@ fn drain_done[E: send, Q: send, R: send, K: send](
     has_context: bool,
     mut retiring: List[Option[R]],
     mut follow: List[Option[R]],
-    mut waiting: List[WaitingSocket],
+    mut admission: Admission,
     mut in_first_phase: u64,
     mut generation: u64,
     hooks: StreamHooks[Q, R, K],
@@ -2072,13 +2338,16 @@ fn drain_done[E: send, Q: send, R: send, K: send](
         let slot = notice
         match slot {
             ReadDone(i) => {
-                let _ = http_seats.with_connection(
+                let released = http_seats.with_connection(
                     mut group.seats,
                     i,
-                    fn(mut held: HttpSlot) {
-                        held.reading = false
+                    fn(mut held: HttpSlot) -> bool {
+                        replace(mut held.reading, false)
                     },
                 )
+                if released == Some(true) {
+                    admission.active_reads -= 1
+                }
             },
             RestedChild(i) => {
                 let _ = end_giving(mut group, i, parked_rx, mut rested)
@@ -2087,6 +2356,7 @@ fn drain_done[E: send, Q: send, R: send, K: send](
                 let ended = http_seats.end(mut group.seats, i)
                 if let Some(take s) = take ended {
                     let http_seats.Seat(ip, held: take slot_held, ..) = take s
+                    release_slot(mut admission, slot_held)
                     let HttpSlot(child: take child, peer, first, turn, ..) = take slot_held
                     let retirement = if has_context {
                         replace(mut retiring[i], None)
@@ -2097,7 +2367,7 @@ fn drain_done[E: send, Q: send, R: send, K: send](
                         let _ = task.join(take ended_child)
                     }
                     group.freed = true
-                    slot_ended(mut waiting, Some(i), ip, first)
+                    slot_ended(mut admission.waiting, Some(i), ip, first)
                     if first {
                         in_first_phase -= 1
                     }
@@ -2144,6 +2414,9 @@ fn drain_done[E: send, Q: send, R: send, K: send](
                         retiring: was_retiring,
                         ..,
                     ) = take owner_held
+                    if !was_retiring {
+                        release_route(mut admission, route, i < admission.upgrade_slots)
+                    }
                     let carried = if i < list.len(follow) {
                         replace(mut follow[i], None)
                     } else {
@@ -2151,7 +2424,7 @@ fn drain_done[E: send, Q: send, R: send, K: send](
                     }
                     let _ = task.join(take child)
                     group.freed = true
-                    slot_ended(mut waiting, None, ip, first)
+                    slot_ended(mut admission.waiting, None, ip, first)
                     if managed_stream {
                         (hooks.retired)()
                     }
@@ -2327,7 +2600,15 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         1u64,
     )
     let (done_tx, done_rx): (Sender[ChildSlot], Receiver[ChildSlot]) = channel.new(done_cap)
-    let mut waiting: List[WaitingSocket] = list.with_capacity(http_slots)
+    let mut admission = Admission(
+        active_reads: 0,
+        routes: map.new(),
+        upgrade_slots,
+        waiting: new_wait_queue(http_slots),
+    )
+    map.reserve(mut admission.waiting.sources, index_entries(http_slots))
+    map.reserve(mut admission.waiting.queues, index_entries(http_slots))
+    map.reserve(mut admission.routes, route_entries(settings))
     let slot_wait_ms = order.max(1u64, order.min(SLOT_WAIT_MS, settings.refuse_ms / 5))
     let mut rested: List[Option[E]] = list.new()
     let mut parked_rx: Option[Receiver[(u64, E)]] = None
@@ -2458,7 +2739,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
             } else {
                 let end = order.min(
-                    next_wait_end(waiting),
+                    next_wait_end(admission.waiting),
                     if option.is_some(held) {
                         clock.deadline_after_ms(host.mono_ns(c), ROOM_RETRY_MS)
                     } else {
@@ -2492,7 +2773,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 has_context,
                 mut retiring,
                 mut follow,
-                mut waiting,
+                mut admission,
                 mut in_first_phase,
                 mut generation,
                 hooks,
@@ -2501,8 +2782,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             )?
         }
         // A socket whose wait is over is admitted or refused before the pending event.
-        let due = if list.len(waiting) != 0 {
-            due_socket(mut waiting, host.mono_ns(c))
+        let due = if admission.waiting.count != 0 {
+            due_socket(mut admission.waiting, host.mono_ns(c))
         } else {
             None
         }
@@ -2551,7 +2832,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     has_context,
                     mut retiring,
                     mut follow,
-                    mut waiting,
+                    mut admission,
                     mut in_first_phase,
                     mut generation,
                     hooks,
@@ -2565,7 +2846,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             }
             let Some(known) = peer else {
                 discard_socket(take socket)
-                end_rested(mut group, mut rested, mut waiting, mut in_first_phase, slot)
+                end_rested(mut group, mut rested, mut admission, mut in_first_phase, slot)
                 if stopping && !has_sockets(group) {
                     return Ok(())
                 }
@@ -2576,7 +2857,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         }
         let event = match take due {
             Some(take held) => {
-                let WaitingSocket(socket: take socket, peer, until, ..) = take held
+                let PendingSocket(socket: take socket, peer, until, ..) = take held
                 waited = Some(until)
                 Accepted(take socket, peer, host.mono_ns(c), None)
             },
@@ -2627,19 +2908,18 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     }
                     if option.is_none(exchange_target)
                         && now < until
-                        && list.len(waiting) < http_slots
-                        && waiting_from(waiting, charged) < source_max {
-                        let mut held = WaitingSocket(
+                        && admission.waiting.count < http_slots
+                        && map.get_or(admission.waiting.sources, charged, 0u64) < source_max {
+                        let held = PendingSocket(
                             socket: take socket,
                             peer,
                             source: charged,
                             source_met: from_source >= source_max,
                             first_met: in_first_phase >= settings.conns_max,
                             until,
-                            wait: Unclaimed,
                         )
-                        claim_closing(mut group.seats, mut held)
-                        list.push(mut waiting, take held)
+                        let closing = claim_closing(mut group.seats, held)
+                        hold_wait(mut admission.waiting, take held, closing)
                     } else {
                         refused += 1
                         refuse(mut group.refusals, take socket, at, mut scrap, desk, c)
@@ -2670,7 +2950,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                 decline(
                                     mut group,
                                     mut rested,
-                                    mut waiting,
+                                    mut admission,
                                     mut in_first_phase,
                                     mut turn,
                                     mut start_line,
@@ -2699,7 +2979,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                     decline(
                                         mut group,
                                         mut rested,
-                                        mut waiting,
+                                        mut admission,
                                         mut in_first_phase,
                                         mut turn,
                                         mut start_line,
@@ -2734,7 +3014,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                         end_rested(
                                             mut group,
                                             mut rested,
-                                            mut waiting,
+                                            mut admission,
                                             mut in_first_phase,
                                             vacant,
                                         )
@@ -2757,7 +3037,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                     decline(
                                         mut group,
                                         mut rested,
-                                        mut waiting,
+                                        mut admission,
                                         mut in_first_phase,
                                         mut turn,
                                         mut start_line,
@@ -2793,7 +3073,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             decline(
                                 mut group,
                                 mut rested,
-                                mut waiting,
+                                mut admission,
                                 mut in_first_phase,
                                 mut turn,
                                 mut start_line,
@@ -2915,7 +3195,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             decline(
                                 mut group,
                                 mut rested,
-                                mut waiting,
+                                mut admission,
                                 mut in_first_phase,
                                 mut turn,
                                 mut start_line,
@@ -2937,15 +3217,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
             },
             ReadSlot(slot, take permit, take reply) => {
-                let mut reads = 0u64
-                for active_connection in http_seats.connections(group.seats) {
-                    if let Some(s) = active_connection {
-                        if s.held.reading {
-                            reads += 1u64
-                        }
-                    }
-                }
-                let eligible = if !stopping && reads < settings.reads_max {
+                let eligible = if !stopping && admission.active_reads < settings.reads_max {
                     if let Some(s) = http_seats.connections(group.seats)[slot] {
                         !s.held.reading && !s.promoted
                     } else {
@@ -2956,6 +3228,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
                 if let Some(take proof) = deliver_read_grant(take reply, eligible, take permit) {
                     commit_read_slot(mut group.seats, slot, take proof)
+                    admission.active_reads += 1
                 }
             },
             Stop(take deadline) => {
@@ -2963,7 +3236,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     latest.publish(s.deadline, take deadline)
                     stopping = true
                     close_admission(mut group)
-                    list.clear(mut waiting)
+                    admission.waiting = new_wait_queue(0)
                 }
             },
             StopExpired => {
@@ -3045,7 +3318,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             },
             Claim(slot, ticket, take route, max, take maybe_reply) => {
                 let available = match (view route, max) {
-                    (Some(name), Some(n)) => route_requests(group, name) < n,
+                    (Some(name), Some(n)) => active_route(admission, name).requests < n,
                     _ => true,
                 }
                 let open = match http_seats.connections(group.seats)[slot] {
@@ -3079,6 +3352,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             if let Some(_) = deliver_claim(reply, open, granted, denied) {
                                 current.active = true
                                 if granted == Granted && option.is_some(claimed) {
+                                    if let Some(name) = claimed {
+                                        grant_route(mut admission, name, true, false)
+                                    }
                                     current.route = replace(mut claimed, None)
                                 }
                             }
@@ -3098,6 +3374,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         mut group.seats,
                         slot,
                         fn(mut current: HttpSlot) {
+                            if let Some(name) = current.route {
+                                release_route(mut admission, name, false)
+                            }
                             current.route = None
                             if idle {
                                 current.active = false
@@ -3113,14 +3392,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             },
             PromoteUpgrade(take request) => {
                 let full_route = match request.route.upgrades_max {
-                    Some(
-                        max,
-                    ) => route_upgrades(
-                        http_seats.promoted(group.seats),
-                        request.route.name,
-                        upgrade_slots,
-                    )
-                        >= max,
+                    Some(max) => active_route(admission, request.route.name).upgrades >= max,
                     None => false,
                 }
                 if stopping
@@ -3136,6 +3408,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     ) = box.unbox(take request)
                     let _ = channel.try_send(reply, Some(take transfer))
                 } else {
+                    let before = generation
+                    let counted = claimed_route(group, request.source_slot)
+                    let name = arc.share(request.route.name)
                     promote_upgrade(
                         mut group,
                         tasks,
@@ -3152,6 +3427,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         hooks.snapshot,
                         take request,
                     )
+                    if generation != before {
+                        grant_route(mut admission, name, !counted, true)
+                    }
                 }
             },
             PromoteStream(take request) => {
@@ -3164,6 +3442,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     ) = box.unbox(take request)
                     let _ = channel.try_send(reply, Some(take transfer))
                 } else {
+                    let before = generation
+                    let counted = claimed_route(group, request.source_slot)
+                    let name = arc.share(request.route.name)
                     promote_stream(
                         mut group,
                         tasks,
@@ -3179,6 +3460,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         mut follow,
                         take request,
                     )
+                    if generation != before {
+                        grant_route(mut admission, name, !counted, false)
+                    }
                 }
             },
             Established(slot, ticket) => {
@@ -3200,7 +3484,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         Some(s) => (s.ip, s.held.first),
                         None => (None, false),
                     }
-                    let claimed = claim_waiting(mut waiting, slot, ip, first)
+                    let claimed = claim_waiting(mut admission.waiting, slot, ip, first)
                     http_seats.offer(mut group.seats, slot, !claimed)
                 }
             },
@@ -3226,7 +3510,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             has_context,
             mut retiring,
             mut follow,
-            mut waiting,
+            mut admission,
             mut in_first_phase,
             mut generation,
             hooks,
