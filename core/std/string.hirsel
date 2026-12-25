@@ -52,15 +52,7 @@ pub fn truncate_fit(mut s: String, n: u64) noalloc {
 /// 2..=36; Error(c) when a growth is refused, s then holding a prefix of the text.
 /// Alloc: GROWTH per push_char. Cost: O(digits + width). Ex: `string.push_uint(mut out, 31, 16, 4, '0')` appends "001f"
 pub fn push_uint(mut s: String, n: u64, base: u32, width: u64, pad: char) {
-    assert(base >= 2)
-    assert(base <= 36)
-    let mut digits: Inline[u8, 64] = [0; 64]
-    let start = int.radix_digits(n, base, mut digits)
-    string.push_fill(mut s, pad, int.saturating_sub(width, 64 - start))
-    for i in start .. 64 {
-        let code: u32 = int.widen(digits[i])
-        string.push_char(mut s, option.unwrap(char.from_u32(code)))
-    }
+    string.push_radix(mut s, n, base, width, pad)
 }
 
 /// Appends s written n times, byte_len(s) * n bytes (Rust str::repeat).
@@ -439,23 +431,70 @@ pub fn push_char_lower(mut out: String, c: char) {
     append_case(mut out, c, lower_case(c), LOWER_EXPANSIONS)
 }
 
+fn push_ascii_bytes(mut out: String, raw: Bytes) {
+    string.push(mut out, option.unwrap(string.view_utf8(raw)))
+}
+
 // Appends input bytes start .. end, all ASCII, flipping the 26 letters from `first`.
 fn push_ascii_case(mut out: String, s: String, start: u64, end: u64, first: u8) {
-    let input = string.as_bytes(s)
-    let mut run = start
-    for i in start .. end {
-        let x = input[i]
-        // Only the selected 26 letters change. Their case differs by bit 5.
-        if int.wrapping_sub(x, first) < 26 {
-            if run < i {
-                string.push(mut out, string.slice(s, run, i))
-            }
-            string.push_char(mut out, option.unwrap(char.from_u32(int.widen(x ^ 32))))
-            run = i + 1
-        }
+    let len = end - start
+    if len == 0 {
+        return
     }
-    if run < end {
-        string.push(mut out, string.slice(s, run, end))
+    let input = string.as_bytes(s)
+    if len <= 32 {
+        let mut buf: Inline[u8, 32] = [0; 32]
+        if len == 32 {
+            let bias: Simd[u8, 32] = simd.splat(int.wrapping_add(first, 128))
+            let limit: Simd[i8, 32] = simd.splat(-102i8)
+            let flip: Simd[u8, 32] = simd.splat(32)
+            let v: Simd[u8, 32] = list.lanes(input, start)
+            let shifted: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v, bias))
+            let mask: Simd[u8, 32] = simd.cast(simd.lt(shifted, limit))
+            inline.set_lanes(mut buf, 0, v ^ (mask & flip))
+        } else {
+            for i in 0 .. len {
+                let x = input[start + i]
+                buf[i] = if int.wrapping_sub(x, first) < 26 {
+                    x ^ 32
+                } else {
+                    x
+                }
+            }
+        }
+        push_ascii_bytes(mut out, bytebuf.view_inline(buf, 0, len))
+        return
+    }
+    let mut buf: Inline[u8, 1024] = [0; 1024]
+    let bias: Simd[u8, 32] = simd.splat(int.wrapping_add(first, 128))
+    let limit: Simd[i8, 32] = simd.splat(-102i8)
+    let flip: Simd[u8, 32] = simd.splat(32)
+    let mut at = start
+    while at < end {
+        let chunk = if end - at >= 1024 {
+            1024
+        } else {
+            end - at
+        }
+        let mut i: u64 = 0
+        while chunk - i >= 32 {
+            let v: Simd[u8, 32] = list.lanes(input, at + i)
+            let shifted: Simd[i8, 32] = simd.cast(simd.wrapping_sub(v, bias))
+            let mask: Simd[u8, 32] = simd.cast(simd.lt(shifted, limit))
+            inline.set_lanes(mut buf, i, v ^ (mask & flip))
+            i += 32
+        }
+        while i < chunk {
+            let x = input[at + i]
+            buf[i] = if int.wrapping_sub(x, first) < 26 {
+                x ^ 32
+            } else {
+                x
+            }
+            i += 1
+        }
+        push_ascii_bytes(mut out, bytebuf.view_inline(buf, 0, chunk))
+        at += chunk
     }
 }
 
@@ -572,6 +611,24 @@ pub fn eq_ignore_case(a: String, b: String) -> bool {
     x == y
 }
 
+fn eq_ascii_word(w0: u64, w1: u64) -> bool noalloc {
+    let diff = w0 ^ w1
+    if diff == 0 {
+        return true
+    }
+    if diff & 0xdfdf_dfdf_dfdf_dfdf != 0 {
+        return false
+    }
+    let need = diff << 2
+    let c7 = (w0 & 0x7f7f_7f7f_7f7f_7f7f) | 0x2020_2020_2020_2020
+    let alpha = (
+        int.wrapping_add(c7, 0x1f1f_1f1f_1f1f_1f1f) & ~int.wrapping_add(c7, 0x0505_0505_0505_0505)
+    )
+        & ~w0
+        & 0x8080_8080_8080_8080
+    (need & ~alpha) == 0
+}
+
 /// Whether a and b are byte-equal once ASCII A-Z map to a-z; every other byte, including
 /// non-ASCII UTF-8, must match exactly (Rust str::eq_ignore_ascii_case). Use it for
 /// ASCII protocol tokens such as header names, schemes and hostnames; eq_ignore_case
@@ -583,6 +640,87 @@ pub fn eq_ignore_ascii_case(a: String, b: String) -> bool noalloc {
     let n = list.len(x)
     if n != list.len(y) {
         return false
+    }
+    if n >= 32 {
+        let bit5: Simd[u8, 32] = simd.splat(0x20)
+        let not_bit5: Simd[u8, 32] = simd.splat(0xdf)
+        let bias_a: Simd[u8, 32] = simd.splat(int.wrapping_add(b'a', 128))
+        let limit: Simd[i8, 32] = simd.splat(-102i8)
+        let mut i: u64 = 0
+        while n - i >= 32 {
+            let va: Simd[u8, 32] = list.lanes(x, i)
+            let vb: Simd[u8, 32] = list.lanes(y, i)
+            let diff = va ^ vb
+            if simd.any(diff) {
+                let lowered = va | bit5
+                let shifted: Simd[i8, 32] = simd.cast(simd.wrapping_sub(lowered, bias_a))
+                let is_alpha: Simd[u8, 32] = simd.cast(simd.lt(shifted, limit))
+                let bad = (diff & not_bit5) | (diff ^ (diff & is_alpha))
+                if simd.any(bad) {
+                    return false
+                }
+            }
+            i = int.wrapping_add(i, 32)
+        }
+        if i < n {
+            let at = n - 32
+            let va: Simd[u8, 32] = list.lanes(x, at)
+            let vb: Simd[u8, 32] = list.lanes(y, at)
+            let diff = va ^ vb
+            if simd.any(diff) {
+                let lowered = va | bit5
+                let shifted: Simd[i8, 32] = simd.cast(simd.wrapping_sub(lowered, bias_a))
+                let is_alpha: Simd[u8, 32] = simd.cast(simd.lt(shifted, limit))
+                let bad = (diff & not_bit5) | (diff ^ (diff & is_alpha))
+                if simd.any(bad) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if n >= 16 {
+        let bit5: Simd[u8, 16] = simd.splat(0x20)
+        let not_bit5: Simd[u8, 16] = simd.splat(0xdf)
+        let bias_a: Simd[u8, 16] = simd.splat(int.wrapping_add(b'a', 128))
+        let limit: Simd[i8, 16] = simd.splat(-102i8)
+        let va0: Simd[u8, 16] = list.lanes(x, 0)
+        let vb0: Simd[u8, 16] = list.lanes(y, 0)
+        let diff0 = va0 ^ vb0
+        if simd.any(diff0) {
+            let lowered = va0 | bit5
+            let shifted: Simd[i8, 16] = simd.cast(simd.wrapping_sub(lowered, bias_a))
+            let is_alpha: Simd[u8, 16] = simd.cast(simd.lt(shifted, limit))
+            let bad = (diff0 & not_bit5) | (diff0 ^ (diff0 & is_alpha))
+            if simd.any(bad) {
+                return false
+            }
+        }
+        if n > 16 {
+            let at = n - 16
+            let va1: Simd[u8, 16] = list.lanes(x, at)
+            let vb1: Simd[u8, 16] = list.lanes(y, at)
+            let diff1 = va1 ^ vb1
+            if simd.any(diff1) {
+                let lowered = va1 | bit5
+                let shifted: Simd[i8, 16] = simd.cast(simd.wrapping_sub(lowered, bias_a))
+                let is_alpha: Simd[u8, 16] = simd.cast(simd.lt(shifted, limit))
+                let bad = (diff1 & not_bit5) | (diff1 ^ (diff1 & is_alpha))
+                if simd.any(bad) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    if n >= 8 {
+        if !eq_ascii_word(list.word_le::[u64](x, 0), list.word_le::[u64](y, 0)) {
+            return false
+        }
+        if n > 8 && !eq_ascii_word(list.word_le::[u64](x, n - 8), list.word_le::[u64](y, n - 8)) {
+            return false
+        }
+        return true
     }
     for i in 0 .. n {
         if x[i] != y[i] && int.to_ascii_lower(x[i]) != int.to_ascii_lower(y[i]) {
