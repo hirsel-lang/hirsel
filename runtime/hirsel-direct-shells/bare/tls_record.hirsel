@@ -40,10 +40,11 @@ type TlsStream {
     sent: u64,
     pending: u64,
     update: u64,
-    extended: u64,
-    incoming: Inline[u64, 2081],
-    plain: Inline[u64, 2081],
-    outgoing: Inline[u64, 2081]
+    incoming: u64,
+    plain: u64,
+    plain_cap: u64,
+    outgoing: u64,
+    outgoing_cap: u64
 }
 
 type TlsIo {
@@ -97,7 +98,7 @@ fn tls_buffered_record(stream: u64) -> bool noalloc {
     if avail < 5 {
         false
     } else {
-        let h = stream + rt.offset_of(TlsStream, incoming) + s.in_pos
+        let h = s.incoming + s.in_pos
         let n = number(h + 3, 2)
         n > 16640 || rt.load8(h + 1) != 3 || avail >= n + 5
     }
@@ -136,7 +137,7 @@ fn tls_transport_send(io: u64, p: u64, n: u64) -> bool noalloc {
         && tls_before_write(rt.ptr(proxy))
     while ok && s.sent < n {
         let len = shared_min(n - s.sent, 16384)
-        outer.pending = tls_pack(s.outer, 23, true, p + s.sent, len)
+        outer.pending = tls_pack(rt.ptr(proxy), 23, true, p + s.sent, len)
         ok = outer.pending != 0
         if ok {
             s.sent = s.sent + len
@@ -222,11 +223,91 @@ fn tls_transfer(io: u64, p: u64, n: u64) -> bool noalloc {
     }
 }
 
+// Each slot owns a zeroed 16648-byte allocation or zero. A borrower may write
+// only its public record extent. The untouched tail stays zero across loans.
+const tls_scratch: Inline[u64, 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+@private_kernel
+fn tls_scratch_slot(stream: u64) -> u64 noalloc {
+    rt.global(tls_scratch) + (rt.borrow(TlsStream, stream).fd & 15) * 8
+}
+
+@private_kernel
+fn tls_take_scratch(stream: u64, cap: u64) -> u64 noalloc {
+    let slot = tls_scratch_slot(stream)
+    let p = rt.atomic_load64(slot, Acquire)
+    if cap > 16648 {
+        c.calloc(1, cap)
+    } else if p != 0 && rt.atomic_cas64(slot, p, 0, AcqRel) == p {
+        p
+    } else {
+        c.calloc(1, 16648)
+    }
+}
+
+@private_kernel
+fn tls_return_scratch(stream: u64, p: u64, cap: u64) noalloc {
+    rt.wipe(p, cap)
+    if cap > 16648 || rt.atomic_cas64(tls_scratch_slot(stream), 0, p, AcqRel) != 0 {
+        c_void.free(p)
+    }
+}
+
+@private_kernel
+fn tls_drop_input(stream: u64) noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    if s.incoming != 0 {
+        tls_return_scratch(stream, s.incoming, s.received)
+        s.incoming = 0
+        s.in_pos = 0
+        s.received = 0
+    }
+}
+
+@private_kernel
+fn tls_consume(stream: u64, n: u64) noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    s.left = s.left - n
+    if s.left != 0 {
+        s.start = s.start + n
+    } else if s.plain != 0 {
+        tls_return_scratch(stream, s.plain, s.plain_cap)
+        s.plain = 0
+        s.plain_cap = 0
+        s.start = 0
+    }
+}
+
+@private_kernel
+fn tls_prepare_input(io: u64) -> bool noalloc {
+    let a = rt.borrow_mut(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    if a.ctx != 0 && c.hirsel_core_cancel_visible(a.ctx) != 0u8 {
+        a.error = 7
+    } else if s.incoming == 0 {
+        if s.outer != 0 && rt.borrow(TlsStream, s.outer).left == 0 {
+            let proxy = [a.ctx, s.outer, a.until, a.clock, a.deadline, a.site, 0u64, 0u64]
+            let r = tls_receive_until(rt.ptr(proxy), 0, 0, s.transcript != 0)
+            if r.status != 0u8 {
+                a.stopped = 1
+            } else if r.error != 0 || rt.borrow(TlsStream, s.outer).left == 0 {
+                tls_transport_error(io, r.error)
+            }
+        }
+        if a.error == 0 && a.stopped == 0 {
+            s.incoming = tls_take_scratch(a.stream, 16648)
+            if s.incoming == 0 {
+                a.error = 13
+            }
+        }
+    }
+    a.error == 0 && a.stopped == 0
+}
+
 @private_kernel
 fn tls_fill(io: u64, need: u64) -> bool noalloc {
     let a = rt.borrow_mut(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
-    let p = a.stream + rt.offset_of(TlsStream, incoming)
     let immediate = a.ctx == 0
     let flags = if apple() {
         128
@@ -238,13 +319,11 @@ fn tls_fill(io: u64, need: u64) -> bool noalloc {
     } else {
         11
     }
-    while s.received - s.in_pos < need && a.error == 0 && a.stopped == 0 {
+    while s.received - s.in_pos < need && a.error == 0 && a.stopped == 0 && tls_prepare_input(io) {
         if s.in_pos != 0 {
             let rem = s.received - s.in_pos
-            if rem == 0 {
-                s.in_pos = 0
-                s.received = 0
-            } else if s.in_pos + need > 16645 {
+            if s.in_pos + need > 16645 {
+                let p = s.incoming
                 let src = p + s.in_pos
                 let mut j = 0
                 while j + 8 <= rem {
@@ -255,15 +334,14 @@ fn tls_fill(io: u64, need: u64) -> bool noalloc {
                     rt.store8(p + j, rt.load8(src + j))
                     j = j + 1
                 }
+                rt.wipe(p + rem, s.received - rem)
                 s.in_pos = 0
                 s.received = rem
             }
         }
-        if !immediate && c.hirsel_core_cancel_visible(a.ctx) != 0u8 {
-            a.error = 7
-        } else if s.outer != 0 {
+        if s.outer != 0 {
             let proxy = [a.ctx, s.outer, a.until, a.clock, a.deadline, a.site, 0u64, 0u64]
-            let buf = [p, s.received, 16645u64]
+            let buf = [s.incoming, s.received, 16645u64]
             let r = tls_receive_until(rt.ptr(proxy), rt.ptr(buf), 16645, s.transcript != 0)
             if r.status != 0u8 {
                 a.stopped = 1
@@ -273,7 +351,12 @@ fn tls_fill(io: u64, need: u64) -> bool noalloc {
                 s.received = s.received + r.value
             }
         } else {
-            let rc = c.hirsel_core_host_recv(s.fd, p + s.received, 16645 - s.received, flags)
+            let rc = c.hirsel_core_host_recv(
+                s.fd,
+                s.incoming + s.received,
+                16645 - s.received,
+                flags,
+            )
             let err = rt.sys_errno(rc)
             if rc == 0 {
                 tls_transport_error(io, 0)
@@ -282,6 +365,9 @@ fn tls_fill(io: u64, need: u64) -> bool noalloc {
             } else if immediate && shared_again(rc) {
                 a.error = 6
             } else if err == again_err {
+                if s.received == 0 {
+                    tls_drop_input(a.stream)
+                }
                 let r = wait_transport(
                     a.ctx,
                     tls_waited(a.stream),
@@ -385,12 +471,30 @@ fn tls_protect(stream: u64, send: bool, header: u64, src: u64, n: u64, dst: u64)
 }
 
 @private_kernel
-fn tls_output(stream: u64) -> u64 noalloc {
-    let s = rt.borrow(TlsStream, stream)
-    if s.extended != 0 {
-        s.extended
+fn tls_output(stream: u64, need: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    if s.outgoing == 0 {
+        s.outgoing = tls_take_scratch(stream, need)
+        if s.outgoing != 0 {
+            s.outgoing_cap = need
+        }
+    }
+    if s.outgoing_cap < need {
+        0
     } else {
-        stream + rt.offset_of(TlsStream, outgoing)
+        s.outgoing
+    }
+}
+
+@private_kernel
+fn tls_drop_output(stream: u64) noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    if s.outgoing != 0 {
+        tls_return_scratch(stream, s.outgoing, s.outgoing_cap)
+        s.outgoing = 0
+        s.outgoing_cap = 0
+        s.pending = 0
+        s.sent = 0
     }
 }
 
@@ -421,10 +525,23 @@ fn tls_overhead(stream: u64) -> u64 noalloc {
 
 // Seals one record behind those still pending and returns its size.
 @private_kernel
-fn tls_pack(stream: u64, tag: u64, encrypted: bool, p: u64, n: u64) -> u64 noalloc {
-    let out = tls_output(stream) + rt.borrow(TlsStream, stream).pending
-    rt.copy(out + tls_head(stream, encrypted), p, n)
-    tls_frame(stream, out, tag, encrypted, n)
+fn tls_pack(io: u64, tag: u64, encrypted: bool, p: u64, n: u64) -> u64 noalloc {
+    let a = rt.borrow_mut(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let slot = tls_output(a.stream, 16648)
+    let mut size = 0
+    if slot == 0 {
+        a.error = 13
+    } else {
+        let out = slot + s.pending
+        rt.copy(out + tls_head(a.stream, encrypted), p, n)
+        size = tls_frame(a.stream, out, tag, encrypted, n)
+    }
+    if size == 0 {
+        s.spent = 1
+        tls_drop_output(a.stream)
+    }
+    size
 }
 
 @private_kernel
@@ -477,10 +594,11 @@ fn tls_alert(stream: u64, encrypted: bool, code: u64) noalloc {
             )
                 | (code << 8),
         ]
-        s.pending = tls_pack(stream, 21, encrypted, rt.ptr(alert), 2)
+        s.pending = tls_pack(rt.ptr(io), 21, encrypted, rt.ptr(alert), 2)
         let flushed = tls_flush(rt.ptr(io))
     }
     s.spent = 1
+    tls_drop_output(stream)
 }
 
 @private_kernel
@@ -498,11 +616,12 @@ fn tls_close_write(stream: u64) noalloc {
 fn tls_flush(io: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
-    let ok = s.pending == 0 || tls_transfer(io, tls_output(a.stream), s.pending)
-    if ok {
-        s.pending = 0
-    } else if a.error != 6 && a.error != 7 && a.stopped == 0 {
+    let ok = s.pending == 0 || tls_transfer(io, s.outgoing, s.pending)
+    if !ok && a.error != 6 && a.error != 7 && a.stopped == 0 {
         s.spent = 1
+    }
+    if s.outgoing != 0 && (ok || s.spent != 0) {
+        tls_drop_output(a.stream)
     }
     ok
 }
@@ -523,8 +642,14 @@ fn tls_before_write(io: u64) -> bool noalloc {
     if ok && rt.atomic_load64(update, Acquire) != 0 {
         rt.atomic_store64(update, 0, Release)
         let msg = [0x01000018]
-        s.pending = tls_pack(a.stream, 22, true, rt.ptr(msg), 5)
-        ok = s.pending != 0 && tls_rekey(a.stream, true) && tls_flush(io)
+        s.pending = tls_pack(io, 22, true, rt.ptr(msg), 5)
+        ok = s.pending != 0 && tls_rekey(a.stream, true)
+        if ok {
+            ok = tls_flush(io)
+        } else {
+            s.spent = 1
+            tls_drop_output(a.stream)
+        }
     }
     ok
 }
@@ -535,6 +660,7 @@ fn tls_drain(io: u64) -> bool noalloc {
     let ok = tls_flush(io)
     if !ok {
         s.spent = 1
+        tls_drop_output(rt.borrow(TlsIo, io).stream)
     }
     ok
 }
@@ -557,16 +683,13 @@ fn tls_queue(io: u64, tag: u64, encrypted: bool, p: u64, n: u64) -> bool noalloc
         } else {
             n - i
         }
-        if s.pending + len + tls_overhead(a.stream) > bytes[Inline[u64, 2081]] {
+        if s.pending + len + tls_overhead(a.stream) > 16648 {
             ok = tls_drain(io)
         }
         if ok {
-            let size = tls_pack(a.stream, tag, encrypted, p + i, len)
+            let size = tls_pack(io, tag, encrypted, p + i, len)
             s.pending = s.pending + size
             ok = size != 0
-            if !ok {
-                s.spent = 1
-            }
         }
         i = i + len
     }
@@ -575,28 +698,39 @@ fn tls_queue(io: u64, tag: u64, encrypted: bool, p: u64, n: u64) -> bool noalloc
 
 @private_kernel
 fn tls_read_record(io: u64, encrypted: bool) -> u64 noalloc {
-    let a = rt.borrow(TlsIo, io)
+    let a = rt.borrow_mut(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
-    let p = a.stream + rt.offset_of(TlsStream, incoming)
-    let plain = a.stream + rt.offset_of(TlsStream, plain)
     let mut tag = 0
     let mut again = true
     while again {
         again = false
         if tls_fill(io, 5) {
-            let h = p + s.in_pos
+            let h = s.incoming + s.in_pos
             let n = number(h + 3, 2)
             let kind = rt.load8(h)
             if n <= 16640 && rt.load8(h + 1) == 3 && tls_fill(io, n + 5) {
-                let rec = p + s.in_pos
-                s.in_pos = s.in_pos + n + 5
-                if s.in_pos == s.received {
-                    s.in_pos = 0
+                let rec = s.incoming + s.in_pos
+                // Open a lone encrypted record in place. Read-ahead stays in its own slot.
+                let head = tls_head(a.stream, encrypted)
+                let inplace = encrypted && s.received == n + 5 && n + 5 >= head + 16
+                if inplace {
+                    s.plain = s.incoming
+                    s.plain_cap = s.received
+                    s.start = rec + head
+                    s.incoming = 0
                     s.received = 0
+                } else {
+                    s.in_pos = s.in_pos + n + 5
+                    s.plain_cap = n
+                    s.plain = tls_take_scratch(a.stream, s.plain_cap)
+                    s.start = s.plain
                 }
-                s.start = plain
+                let plain = s.start
                 s.left = 0
-                if s.protocol == 0x303 {
+                if plain == 0 {
+                    s.plain_cap = 0
+                    a.error = 13
+                } else if s.protocol == 0x303 {
                     tag = tls12_open(a.stream, encrypted, rec, n, plain)
                 } else if kind == 20
                     && s.transcript != 0
@@ -631,7 +765,21 @@ fn tls_read_record(io: u64, encrypted: bool) -> u64 noalloc {
                         let fail = tls_error(io, 4 | (code << 8))
                     }
                 }
+                if s.left == 0 {
+                    tls_consume(a.stream, 0)
+                } else if inplace {
+                    rt.wipe(rec, head)
+                    rt.wipe(rec + n - 11, 16)
+                }
             }
+        }
+        if s.incoming != 0
+            && (
+                s.in_pos == s.received
+                    || s.close_state != 0
+                    || (!again && tag == 0 && a.error != 6 && a.error != 7 && a.stopped == 0)
+            ) {
+            tls_drop_input(a.stream)
         }
     }
     tag
@@ -667,8 +815,7 @@ fn tls_receive_until(io: u64, buf: u64, max: u64, handshake: bool) -> Outcome no
         }
         rt.copy(tail_ptr(buf), s.start, n)
         advance(buf, n)
-        s.start = s.start + n
-        s.left = s.left - n
+        tls_consume(a.stream, n)
     }
     tls_result(io, ok, n, n)
 }
@@ -681,7 +828,7 @@ fn tls_next(io: u64, retain: bool) -> bool noalloc {
     let mut ok = tag == 23 || s.close_state == 1
     if tag == 22 && s.protocol == 0x303 {
         // TLS 1.2 has only renegotiation left to send.
-        s.left = 0
+        ok = false
     } else if tag == 22
         && s.left == 5
         && rt.load32(s.start) == 0x01000018
@@ -690,7 +837,6 @@ fn tls_next(io: u64, retain: bool) -> bool noalloc {
         if ok && rt.load8(s.start + 4) == 1 {
             rt.atomic_store64(a.stream + rt.offset_of(TlsStream, update), 1, Release)
         }
-        s.left = 0
     } else if tag == 22 && s.role == 0 {
         let mut p = s.start
         let end = p + s.left
@@ -704,9 +850,12 @@ fn tls_next(io: u64, retain: bool) -> bool noalloc {
                 p = p + 4 + number(p + 1, 3)
             }
         }
-        s.left = 0
+    }
+    if tag != 23 {
+        tls_consume(a.stream, s.left)
     }
     if !ok && a.error != 6 && a.error != 7 && a.stopped == 0 {
+        tls_drop_input(a.stream)
         s.close_state = 2
         s.close_error = if a.error != 0 {
             a.error

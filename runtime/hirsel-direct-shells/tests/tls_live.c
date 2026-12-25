@@ -5,10 +5,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/inotify.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #if defined(__x86_64__)
@@ -208,6 +210,121 @@ static Word receipt(Word profile, Word auth) {
     return profile ? 0x304 | group << 16 | (Word)0x1302 << 32 | auth << 48 : 0;
 }
 
+// Both Hello's SNI and the verified DNS name borrow the live stream's name.
+typedef struct {
+    Word fd, outer, key, role, flags, protocol, suite, tls12_suite, group, selected, name_len;
+    Word name[32], offers[3], bound, binding[4], session, offer, transcript[5], keys[270];
+    Word in_pos, received, start, left, close_state, close_error, spent, sent, pending, update;
+    Word incoming, plain, plain_cap, outgoing, outgoing_cap;
+} Stream;
+
+static Stream *stream_at(void *name) {
+    Stream *s = (Stream *)((char *)name - offsetof(Stream, name));
+    size_t size = malloc_usable_size(s);
+    assert(size >= sizeof *s && size < 4096);
+    assert(s->name_len == (s->role ? 10 : 11) && (s->protocol == 0x303 || s->protocol == 0x304));
+    return s;
+}
+
+static Stream *client_stream(Word ctx, Word writer) {
+    Buffer name = {0};
+    Word args[] = {writer, (Word)&name};
+    assert(ok(hirsel_core_host_io(ctx, 224, 0, args, 6, 0)) == (Word)&name);
+    assert(name.len == 10 && !memcmp(name.data, "alpha.test", 10));
+    return stream_at((char *)name.data - 1);
+}
+
+static void idle(const Stream *s) {
+    assert(!s->incoming && !s->received && !s->in_pos);
+    assert(!s->plain && !s->start && !s->left && !s->plain_cap);
+    assert(!s->outgoing && !s->pending && !s->sent && !s->outgoing_cap);
+}
+
+static Stream *server_stream;
+static Word client_read;
+
+static void zero_tail(Word base, Word used, Word cap) {
+    assert(base && used <= cap);
+    for (Word i = used; i < cap; i++) assert(!((unsigned char *)base)[i]);
+}
+
+static void record_cycles(Word ctx, Word reader) {
+    Stream *tx = client_stream(ctx, client_read + 1), *rx = server_stream;
+    idle(tx);
+    idle(rx);
+    // Keep the negotiated streams, replacing the wire with a deterministic short sender.
+    int pair[2], small = 2048;
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+    assert(!setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small));
+    Word tx_fd = tx->fd, rx_fd = rx->fd, tx_key = tx->key, rx_key = rx->key;
+    tx->fd = pair[0];
+    rx->fd = pair[1];
+    tx->key = rx->key = 0;
+    static unsigned char payload[16384], data[16384];
+    send_text(ctx, client_read + 1, "first");
+    unsigned char frame[64];
+    ssize_t n = recv(rx->fd, frame, sizeof frame, 0);
+    assert(n == 27 && send(tx->fd, frame, 3, 0) == 3);
+    Buffer prefix = {data, 0, sizeof data};
+    assert(hirsel_core_host_recv_bounded(ctx, reader, &prefix, 1, 1,3,1,0).error == 6);
+    assert(rx->incoming && rx->received == 3 && !rx->plain);
+    assert(send(tx->fd, frame + 3, n - 3, 0) == n - 3);
+    send_text(ctx, client_read + 1, "second");
+    receive(ctx, reader, "first");
+    assert(rx->incoming && rx->received > rx->in_pos && !rx->plain);
+    receive(ctx, reader, "second");
+    idle(rx);
+    Buffer empty = {0}, src = {payload, sizeof payload, 0};
+    for (unsigned round = 0; round < 4; round++) {
+        src.len = sizeof payload - 2048 * round;
+        for (size_t i = 0; i < sizeof payload; i++) payload[i] = (i + round) % 251;
+        Buffer dst = {data, 0, sizeof data};
+        assert(ok(hirsel_core_host_send_pair(ctx, client_read + 1, &src, &empty, 1,3,1,0)) == src.len);
+        assert(tx->outgoing && tx->sent && tx->sent < tx->pending);
+        zero_tail(tx->outgoing, tx->pending, 16648);
+        Word wire = tx->outgoing, partial = 0;
+        while (tx->pending) {
+            assert(tx->outgoing == wire);
+            Outcome r = hirsel_core_host_recv_bounded(ctx, reader, &dst, 1, 1,3,1,0);
+            assert(!r.status && r.error == 6 && !dst.len);
+            assert(rx->incoming && rx->received == tx->sent && !rx->plain);
+            zero_tail(rx->incoming, rx->received, 16648);
+            if (partial) assert(rx->incoming == partial);
+            partial = rx->incoming;
+            Word sent = tx->sent;
+            r = hirsel_core_host_send_pair(ctx, client_read + 1, &empty, &empty, 1,3,1,0);
+            assert(!r.status && r.error == (tx->pending ? 6 : 0));
+            assert(!tx->pending || tx->sent > sent);
+        }
+        idle(tx);
+        assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &dst, 1, 0,0,0,0)) == 1);
+        assert(!rx->incoming && rx->plain && rx->left == src.len - 1);
+        zero_tail(rx->plain, rx->start - rx->plain + src.len, 16648);
+        assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &dst, sizeof data, 0,0,0,0)) == src.len - 1);
+        assert(!memcmp(payload, data, src.len));
+        idle(rx);
+        send_text(ctx, reader + 1, "pong");
+        receive(ctx, client_read, "pong");
+        idle(rx);
+        idle(tx);
+    }
+    tx->fd = tx_fd;
+    rx->fd = rx_fd;
+    tx->key = tx_key;
+    rx->key = rx_key;
+    close(pair[0]);
+    close(pair[1]);
+    hirsel_core_socket_drop(ctx, client_read + 1);
+    Buffer dst = {data, 0, sizeof data};
+    assert(!ok(hirsel_core_host_recv_bounded(ctx, reader, &dst, 1, 0,0,0,0)));
+    assert(rx->close_state == 1);
+    idle(rx);
+    idle(tx);
+    hirsel_core_socket_drop(ctx, reader + 1);
+    hirsel_core_socket_drop(ctx, reader);
+    hirsel_core_socket_drop(ctx, client_read);
+}
+
 enum { PLAIN, PUBLIC, HYBRID, KEM, ED25519, NAME, BAD_SIGNATURE, DECLINE, UNREQUESTED, PRESENT, SIGNED, BAD_PEER, UNTRUSTED, WRONG_SCOPE };
 static Word profile(int test) {
     return test == PLAIN ? 0 : test == HYBRID ? 0x101 : test == KEM ? 0x102 : 0x100;
@@ -282,6 +399,7 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
     Word view[] = {h, (Word)&b};
     assert(ok(hirsel_core_host_io(ctx, 224, 0, view, 1, 0)) == (Word)&b);
     assert(b.len == 10 && !memcmp(b.data, scenario == NAME ? "wrong.test" : "alpha.test", 10));
+    if (scenario == PLAIN) server_stream = stream_at(b.data);
     assert(ok(hirsel_core_host_io(ctx, 224, 0, view, 2, 0)) == (Word)&b);
     Buffer **offers = b.data;
     assert(b.len == 2 && offers[0]->len == 2 && !memcmp(offers[0]->data, "h2", 2));
@@ -312,6 +430,10 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
     if (scenario == ED25519) receive(ctx, halves.value, "Bearer fixture-token");
     if (scenario == PUBLIC || scenario == HYBRID) shared_request(ctx, halves.value);
     send_text(ctx, halves.written, "reply");
+    if (scenario == PLAIN) {
+        *result = halves.value;
+        return 0;
+    }
     hirsel_core_socket_drop(ctx, halves.written);
     if (scenario != PUBLIC && scenario != HYBRID) hirsel_core_socket_drop(ctx, halves.value);
     return 0;
@@ -328,6 +450,7 @@ static Outcome next_reply(Word ctx, Word set, Word receiver, Buffer *buf) {
 }
 
 static void shared_reply(Word ctx, Word reader, Word writer, Word limit) {
+    Stream *stream = client_stream(ctx, writer);
     Channel ch = hirsel_core_channel_new(ctx, 1, (Value){8,8,8,0}, 0);
     assert(!ch.status && ch.sender);
     Word set = ok(hirsel_core_host_shared_receive(ctx, ch.sender, 7, 0));
@@ -360,6 +483,7 @@ static void shared_reply(Word ctx, Word reader, Word writer, Word limit) {
     assert(!ok(hirsel_core_host_io(ctx, 221, set, credit, 3, 0)));
     Outcome end = next_reply(ctx, set, ch.receiver, &reply);
     assert(ok(end) == 4 && !end.written && reply.len == 5);
+    idle(stream);
     assert(hirsel_core_host_io(ctx, 221, set, take, 6, 0).error == 6);
     assert(!ok(hirsel_core_host_io(ctx, 221, set, credit, 4, 0)));
     hirsel_core_socket_drop(ctx, set);
@@ -408,6 +532,10 @@ static void client(Word ctx, uint16_t port, Word group) {
     if (scenario >= PRESENT) shared_reply(ctx, ok(halves), halves.written, 262186);
     else {
         receive(ctx, ok(halves), "reply");
+        if (scenario == PLAIN) {
+            client_read = halves.value;
+            return;
+        }
         hirsel_core_socket_drop(ctx, halves.written);
         hirsel_core_socket_drop(ctx, halves.value);
     }
@@ -799,6 +927,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         Word done = 0;
         Join j = hirsel_core_join(ctx, s.task, &done, 0);
         assert(!j.status && !j.kind && !j.causes && done);
+        if (scenario == PLAIN) record_cycles(ctx, done);
         if (scenario == BAD_SIGNATURE) leaf[cert.len-1] ^= 1;
     }
     for (int i = 0; i < PUBLIC_SUITES * 3; i++) {
@@ -1400,7 +1529,7 @@ int main(void) {
     check_aes_dispatch();
     file_grants();
     source_grants();
-    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[6][11] = {
+    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0, 2,0}, rules[6][11] = {
         {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,1},
@@ -1414,7 +1543,7 @@ int main(void) {
     memcpy((char *)rules[4]+49, client_pin, sizeof client_pin);
     memcpy((char *)rules[5]+49, usage_pin, sizeof usage_pin);
     View names[] = {VIEW("tasks"), VIEW("server"), VIEW("net"), VIEW("bearer"),
-                    VIEW("rng"), VIEW("mac"), VIEW("signer"), VIEW("root")};
+                    VIEW("rng"), VIEW("mac"), VIEW("signer"), VIEW("root"), VIEW("clock")};
     Binding rows[] = {
         {VIEW("server"), VIEW("file:server/alpha-ed25519.p8"), VIEW("tls_serve")},
         {VIEW("bearer"), VIEW("file:bearer.key"), VIEW("tls_send(alpha.test)")},
@@ -1430,7 +1559,7 @@ int main(void) {
     fixture("mac.key", mac, sizeof mac);
     fixture("signer.key", signer, sizeof signer);
     fixture("empty.key", "", 0);
-    Word input[40] = {4194304, [5]=(1 << 9) | (1 << 1) | (1 << 3),
+    Word input[40] = {4194304, [5]=(1 << 9) | (1 << 1) | (1 << 2) | (1 << 3),
                       [7]=(Word)grants, [8]=sizeof names / sizeof *names, [9]=(Word)rules, [10]=6,
                       [16]=(Word)rows, [17]=SECRET_COUNT};
     bad_bindings(input, names, rows);
