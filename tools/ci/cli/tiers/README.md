@@ -5,7 +5,7 @@ The `tiers` subcommand of `tools/ci/cli` posts the Linux CI `ci/main`, `ci/night
 ```
 tested REPO HEAD
 watchdog REPO HEAD --now SECS --run-url URL [--dry-run]
-status CONTEXT REPORTS OUT --needs JSON --window W [--law-parts N] [--strict true]
+status CONTEXT REPORTS OUT --needs JSON --window W [--law-parts N] [--strict true|false]
 ```
 
 A served `hirsel run` reads no environment and no clock. So the old `NEEDS`, `WINDOW`, `LAW_PARTS`, `STRICT` and `RUN_URL` variables and the current time (`--now "$(date +%s)"`) are passed as flags. `REPORTS` and `OUT` must be relative paths under the checkout.
