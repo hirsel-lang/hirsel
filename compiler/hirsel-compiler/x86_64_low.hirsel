@@ -296,6 +296,135 @@ fn result_cond(c: machine.Cond) -> Option[machine.Cond] {
     }
 }
 
+fn clobbers_flags(o: machine.Op) -> bool {
+    match o {
+        machine.Pack(..) | machine.Status(..) | machine.Enter(..) => true,
+        _ => sets_flags(o),
+    }
+}
+
+fn rewrite_bool_flags(mut ops: List[machine.Op], after: u64, cond: machine.Cond) -> bool {
+    let mut end = after + 1
+    let mut readers = 0u64
+    while end < list.len(ops) && !clobbers_flags(ops[end]) {
+        if let Some(rc) = flags_read(ops[end]) {
+            if rc != machine.NonZero && rc != machine.Equal {
+                return false
+            }
+            if rc == machine.Equal && cond == machine.Overflow {
+                return false
+            }
+            readers += 1
+        }
+        end += 1
+    }
+    if readers == 0 {
+        return false
+    }
+    for m in after + 1 .. end {
+        let Some(rc) = flags_read(ops[m]) else {
+            continue
+        }
+        let next = if rc == machine.NonZero {
+            cond
+        } else {
+            opposite(cond)
+        }
+        ops[m] = match ops[m] {
+            machine.Branch(to: to, ..) => machine.Branch(cond: next, to: to),
+            machine.Select(dst: d, src: s, ..) => machine.Select(cond: next, dst: d, src: s),
+            machine.SetBit(dst: d, ..) => machine.SetBit(cond: next, dst: d),
+            o => o,
+        }
+    }
+    true
+}
+
+fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64]) {
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut ops = replace(mut p.blocks[i].ops, [])
+        let mut dropped = false
+        for j in 0u64 .. list.len(ops) {
+            let machine.SetBit(cond: cond, dst: d) = ops[j] else {
+                continue
+            }
+            if d >= 16 {
+                continue
+            }
+            let mut held = reg_bit(d)
+            let mut slot: Option[u64] = None
+            for k in j + 1 .. list.len(ops) {
+                let o = ops[k]
+                let hit = match o {
+                    machine.Test(r) | machine.CmpImm(left: r, imm: 0) => {
+                        r < 16 && held & reg_bit(r) != 0
+                    }
+                    machine.CmpSlotImm(slot: off, imm: 0) => slot == Some(off),
+                    _ => false,
+                }
+                if hit {
+                    if rewrite_bool_flags(mut ops, k, cond) {
+                        ops[k] = machine.Term
+                        dropped = true
+                        continue
+                    }
+                    break
+                }
+                if clobbers_flags(o) {
+                    break
+                }
+                match o {
+                    machine.Branch(..) => break,
+                    machine.Move(dst: machine.Reg(to), src: machine.Reg(from)) if to < 16 => {
+                        if from < 16 && held & reg_bit(from) != 0 {
+                            held = held | reg_bit(to)
+                        } else {
+                            held = held & ~reg_bit(to)
+                        }
+                    }
+                    machine.Move(dst: machine.Slot(off), src: machine.Reg(from)) => {
+                        if from < 16 && held & reg_bit(from) != 0 {
+                            slot = Some(off)
+                        } else if slot == Some(off) {
+                            slot = None
+                        }
+                    }
+                    machine.Move(dst: machine.Reg(to), src: machine.Slot(off)) if to < 16 => {
+                        if slot == Some(off) {
+                            held = held | reg_bit(to)
+                        } else {
+                            held = held & ~reg_bit(to)
+                        }
+                    }
+                    machine.Move(dst: machine.Slot(off), ..) => {
+                        if slot == Some(off) {
+                            slot = None
+                        }
+                    }
+                    machine.MovePack(dst: machine.Slot(_), ..)
+                        | machine.Store(..)
+                        | machine.StoreNarrow(..)
+                        | machine.StoreAt(..)
+                        | machine.StorePack(..) => {
+                        slot = None
+                    }
+                    _ => {
+                        held = held & ~writes_of(p, ops, k)
+                    }
+                }
+                if held == 0 && slot == None {
+                    break
+                }
+            }
+        }
+        if dropped {
+            remove_terms(mut ops)
+            list.clear(mut ins)
+        }
+        p.blocks[i].ops = take ops
+    }
+}
+
 // Drop `test r, r` / `cmp r, 0` when a preceding flag-setting ALU or non-zero immediate
 // shift already set ZF and SF from `r` and every flag consumer reads only those.
 fn elide_tests(mut p: machine.Plan, mut ins: List[u64]) {
