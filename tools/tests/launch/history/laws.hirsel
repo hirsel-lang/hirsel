@@ -25,16 +25,12 @@ fn lines(name: String, count: u64) -> Bytes {
 }
 
 fn built(name: String) -> Bytes {
-    lines(name, 80)
+    lines(name, 310)
 }
 
 // Every member shares the first page, so dropping one must keep it for the others.
 fn pages(name: String) -> List[Bytes] {
     [lines("the library", 40), lines(string.slice(name, 0, 1), 20)]
-}
-
-fn bodies(name: String) -> List[check.CachedBody] {
-    [lines("a shared body", 8), lines("a body of \(name)", 8)]
 }
 
 fn parsed(name: String) -> List[Bytes] {
@@ -175,7 +171,7 @@ fn save(store: self_host.BuildCache, name: String) -> Result[(), String] waits {
         identity(name),
         "main",
         Some((key(name), "shell", None, (0, 0), None, built(name))),
-        (MemberPages(pages: pages(name), old: []), SessionRevision(bodies(name))),
+        (MemberPages(pages: pages(name), old: []), UncheckedRevision),
         None,
         mut notes,
         mut timed,
@@ -194,7 +190,6 @@ fn save(store: self_host.BuildCache, name: String) -> Result[(), String] waits {
 // Whether the executable and the result of `name` are saved. Nothing saved may differ from what was built.
 fn answered(store: self_host.BuildCache, name: String) -> Result[bool, String] waits {
     let mut timed = compile_stats.sections(false)
-    let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
     let mut rows = revisions(store, identity(name), 0, mut timed)
     for row in rows {
         let Some((own, _, _, _, _, _)) = view row.output else {
@@ -213,15 +208,6 @@ fn answered(store: self_host.BuildCache, name: String) -> Result[bool, String] w
         for i in 0u64 .. list.len(row.members) {
             if let Some(page) = read_object(store, row.members[i]) && page != want[i] {
                 return Error("a page of \(owner) changed")
-            }
-        }
-        if let SessionPages(saved) = view row.pages {
-            if let Some(raw) = read_pages(store, saved) {
-                let decoded = std.codec.decode(codec, raw)
-                    ?=> |_| "the bodies of \(owner) do not decode"
-                if decoded != bodies(owner) {
-                    return Error("the bodies of \(owner) changed")
-                }
             }
         }
     }
@@ -942,44 +928,73 @@ fn a_later_run_reads_what_earlier_ones_settled(tasks: Tasks) -> Result[(), Strin
 fn page_round_trip(disk: Dir) -> Result[(), String] waits {
     let store = opened(disk, 7)?
     let mut timed = compile_stats.sections(true)
-    let mut root = check.PageRoot(base: 8, count: 2, facts: 2, ranges: [])
-    for i in 0u64 .. 2 {
+    let mut root = check.PageRoot(
+        base: 8,
+        count: INDEX_WIDTH + 1,
+        facts: INDEX_WIDTH + 1,
+        ranges: [],
+    )
+    for i in 0u64 .. INDEX_WIDTH + 1 {
         list.push(
             mut root.ranges,
             check.PageRange(
                 loaded: None,
+                detail: None,
                 first: 8 + i,
                 count: 1,
                 reads: mixed(i + 1, 134),
                 values: mixed(i + 3, 73),
+                contracts: [],
             ),
         )
     }
     let mut refs: List[Blob] = []
-    let mut objects: RegionObjects = map.new()
-    save_ranges(mut objects, mut refs, mut root)
+    let mut objects: Objects = map.new()
+    assert(save_ranges(mut objects, mut refs, mut root, INDEX_WIDTH))
     let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
-    for (hash, (kept, data)) in objects {
-        assert(!kept)
-        publish_object(dir, region_name(hash), data)?
+    for (hash, data) in objects {
+        publish_object(dir, blob_name(hash), data)?
     }
     let mut slot = 0u64
-    load_ranges(store, refs, mut slot, mut root, mut timed)
+    load_ranges(store, refs, mut slot, mut root, INDEX_WIDTH, mut timed)
     assert(
-        slot == 4 && root.ranges[0].reads == mixed(1, 134) && root.ranges[1].values == mixed(4, 73),
+        slot == 2 && root.ranges[0].reads == mixed(1, 134) && root.ranges[1].values == mixed(4, 73),
     )
-    let mut carried: RegionObjects = map.new()
+    let mut carried: Objects = map.new()
     let mut again: List[Blob] = []
-    save_ranges(mut carried, mut again, mut root)
+    assert(save_ranges(mut carried, mut again, mut root, INDEX_WIDTH))
     assert(again == refs)
-    for (_, (kept, _)) in carried {
-        assert(kept)
-    }
-    publish_object(dir, region_name(refs[0].0), mixed(45, 134))?
+    assert(map.is_empty(carried))
+    publish_object(dir, blob_name(refs[0].0), mixed(45, refs[0].1))?
     slot = 0
-    load_ranges(store, refs, mut slot, mut root, mut timed)
+    load_ranges(store, refs, mut slot, mut root, INDEX_WIDTH, mut timed)
     assert(root.ranges[0].loaded == None && list.is_empty(root.ranges[0].reads))
-    assert(root.ranges[1].loaded != None && root.ranges[1].values == mixed(4, 73))
+    assert(
+        root.ranges[INDEX_WIDTH].loaded != None
+            && root.ranges[INDEX_WIDTH].values == mixed(INDEX_WIDTH + 3, 73),
+    )
+    // The dirty range consumes its rows. Its green neighbour does not even
+    // open the same-size damaged stream until that neighbour changes.
+    let mut before: BodyHashes = []
+    let mut streams: List[Blob] = []
+    for i in 0u64 .. INDEX_WIDTH + 1 {
+        list.push(mut before, [0; 8])
+        list.push(mut streams, (std.sha256.hash(mixed(i, 29)), 29))
+    }
+    let last = INDEX_WIDTH
+    let mut after = clone(before)
+    after[last] = [1; 8]
+    publish_object(dir, blob_name(streams[last].0), mixed(last, 29))?
+    publish_object(dir, blob_name(streams[0].0), mixed(60, 29))?
+    load_streams(store, streams, mut root, before, after, mut timed)
+    assert(object_exists(dir, blob_name(streams[0].0)))
+    let mut expected = mixed(last + 1, 134)
+    list.append(mut expected, mixed(last, 29))
+    assert(root.ranges[last].reads == expected)
+    after[0] = [1; 8]
+    after[last] = [0; 8]
+    load_streams(store, streams, mut root, before, after, mut timed)
+    assert(!object_exists(dir, blob_name(streams[0].0)))
     Ok(())
 }
 

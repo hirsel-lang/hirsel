@@ -1486,24 +1486,46 @@ type BodyHashes = List[Inline[u32, 8]]
 // its published digest and the executable.
 type OutputRef = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Blob)
 
-type CheckpointPages: codec {
-    region: List[Blob],
+const READ_TABLES: u64 = 0
+
+const INPUT_KEYS: u64 = 1
+
+const OUTLINE: u64 = 2
+
+const DECLARATIONS: u64 = 3
+
+const SOURCE_KEYS: u64 = 4
+
+const CONTRIBUTIONS: u64 = 5
+
+const PROOF_INDEX: u64 = 6
+
+const BODY_VALUES: u64 = 7
+
+const STANDALONE_ROWS: u64 = 8
+
+const PROOF_VALUES: u64 = 9
+
+const LOWERING_INDEX: u64 = 10
+
+const PROBE_ROWS: u64 = 11
+
+const IMAGE_LAYOUT: u64 = 12
+
+const DISCOVERIES: u64 = 13
+
+const PLAN_GRAPH: u64 = 14
+
+const DEFERRED: u64 = 15
+
+const ROW_STREAMS: u64 = 16
+
+const TABLE_COUNT: u64 = 17
+
+type PageDirectory: codec {
     guard: Inline[u32, 8],
-    bodies: List[Blob],
-    checked: List[Blob],
-    names: List[Blob],
-    files: List[Blob],
-    facts: List[Blob],
-    rows: List[Blob],
-    cold: List[Blob],
-    expanded: u64,
-    // The rows of a member's check without its tests, and the proofs of both checks.
-    alone: List[Blob],
-    proofs: List[Blob],
-    catalog: List[Blob],
-    plan: List[Blob],
-    image: List[Blob],
-    lowered: List[Blob]
+    local_rows: bool,
+    tables: List[List[Blob]],
 }
 
 // A page of code, and the save of its row that added it.
@@ -1525,8 +1547,7 @@ type TestProgram: codec {
 
 type RevisionPages: codec =
     NoPages
-    | SessionPages(List[Blob])
-    | CheckpointProofs(CheckpointPages)
+    | RegionPages(PageDirectory)
     // The one saved longest ago first.
     | TestPrograms(List[TestProgram])
 
@@ -1544,8 +1565,6 @@ pub opaque type Revision: codec {
 type HistoryIndex = (u64, u64, List[Revision])
 
 type Objects = Map[Inline[u8, 32], Bytes]
-
-type RegionObjects = Map[Inline[u8, 32], (bool, Bytes)]
 
 pub type Artifact = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Bytes)
 
@@ -1593,11 +1612,6 @@ fn parse_scope() -> Bytes {
     cache_auth.inline32_to_bytes(std.sha256.hash(string.as_bytes("hirsel.parse.\(HISTORY)")))
 }
 
-fn blob_name(hash: Inline[u8, 32]) -> String {
-    let hex = std.sha256.hex_of(hash)
-    "\(string.slice(hex, 0, 2))/direct-\(hex).hpack"
-}
-
 fn parse_blob_name(hash: Inline[u8, 32]) -> String {
     let hex = std.sha256.hex_of(hash)
     "\(string.slice(hex, 0, 2))/parse-\(hex).hpack"
@@ -1643,7 +1657,7 @@ fn open_record(store: self_host.BuildCache, name: String, key: Bytes) -> Option[
     open_record_in(store, history_scope(), name, key)
 }
 
-fn region_name(hash: Inline[u8, 32]) -> String {
+fn blob_name(hash: Inline[u8, 32]) -> String {
     let hex = std.sha256.hex_of(hash)
     "\(string.slice(hex, 0, 2))/page-\(hex)"
 }
@@ -1655,12 +1669,15 @@ fn load_range(
     first: u64,
     mut timed: compile_stats.Sections,
 ) -> Bytes waits {
-    let path = "\(history_rel(store))/\(region_name(page.0))"
+    let path = "\(history_rel(store))/\(blob_name(page.0))"
     let raw = self_host.read_regular_bounded(store.workspace, clone(path), HISTORY_OBJECT_BYTES)
     if let Ok(take data) = take raw {
         if list.len(data) == page.1 && std.sha256.hash(data) == page.0 {
             compile_stats.handled(mut timed, 1, list.len(data))
             return take data
+        }
+        if !store.lent {
+            let _ = std.file.remove(store.workspace, path)
         }
         compile_stats.handled(mut timed, count, 0)
         compile_stats.leave(mut timed, "PageDamaged(\(std.sha256.hex_of(page.0))) first=\(first)")
@@ -1672,48 +1689,145 @@ fn load_range(
     []
 }
 
+// Comparison indices are read sequentially. Group adjacent ranges, but
+// keep dirty-row streams independently addressable.
+const INDEX_WIDTH: u64 = 16
+
+fn read_index_page(
+    store: self_host.BuildCache,
+    addr: Blob,
+    count: u64,
+    first: u64,
+    mut timed: compile_stats.Sections,
+) -> List[Bytes] waits {
+    let data = load_range(store, addr, count, first, mut timed)
+    let codec: std.codec.Codec[List[Bytes]] = std.codec.of()
+    if let Ok(take parts) = std.codec.decode(codec, data) && list.len(parts) == count {
+        return take parts
+    }
+    []
+}
+
+fn pack_index(mut objects: Objects, parts: List[Bytes]) -> Option[Blob] {
+    let codec: std.codec.Codec[List[Bytes]] = std.codec.of()
+    let mut data: Bytes = []
+    if let Error(_) = std.codec.encode(codec, mut data, parts) {
+        return None
+    }
+    if list.len(data) > HISTORY_OBJECT_BYTES {
+        return None
+    }
+    Some(add_object(mut objects, take data))
+}
+
 fn load_ranges(
     store: self_host.BuildCache,
     refs: List[Blob],
     mut slot: u64,
     mut root: check.PageRoot,
+    width: u64,
     mut timed: compile_stats.Sections,
 ) waits {
-    for i in 0u64 .. list.len(root.ranges) {
-        let n = root.ranges[i].count
-        let first = root.ranges[i].first
-        root.ranges[i].loaded = None
-        root.ranges[i].values = []
-        root.ranges[i].reads = load_range(store, refs[slot], n, first, mut timed)
-        if !list.is_empty(root.ranges[i].reads) {
-            root.ranges[i].values = load_range(store, refs[slot + 1], n, first, mut timed)
-            if !list.is_empty(root.ranges[i].values) {
-                root.ranges[i].loaded = Some((refs[slot].0, refs[slot + 1].0))
+    let mut first = 0u64
+    while first < list.len(root.ranges) {
+        let end = order.min(first + width, list.len(root.ranges))
+        let addr = refs[slot]
+        let mut parts = read_index_page(
+            store,
+            addr,
+            (end - first) * 2,
+            root.ranges[first].first,
+            mut timed,
+        )
+        for i in first .. end {
+            let at = (i - first) * 2
+            root.ranges[i].loaded = None
+            root.ranges[i].values = []
+            root.ranges[i].reads = []
+            if !list.is_empty(parts) {
+                root.ranges[i].reads = replace(mut parts[at], [])
+                root.ranges[i].values = replace(mut parts[at + 1], [])
+                root.ranges[i].loaded = Some(addr)
             }
         }
-        slot += 2
+        first = end
+        slot += 1
     }
 }
 
-fn save_ranges(mut objects: RegionObjects, mut refs: List[Blob], mut root: check.PageRoot) {
-    for i in 0u64 .. list.len(root.ranges) {
-        let reads = replace(mut root.ranges[i].reads, [])
-        let values = replace(mut root.ranges[i].values, [])
-        let loaded = replace(mut root.ranges[i].loaded, None)
-        let (r, v) = match loaded {
-            Some(pair) => pair,
-            None => (std.sha256.hash(reads), std.sha256.hash(values)),
+fn save_ranges(
+    mut objects: Objects,
+    mut refs: List[Blob],
+    mut root: check.PageRoot,
+    width: u64,
+) -> bool {
+    let mut first = 0u64
+    while first < list.len(root.ranges) {
+        let end = order.min(first + width, list.len(root.ranges))
+        let mut prior = root.ranges[first].loaded
+        let mut parts: List[Bytes] = []
+        for i in first .. end {
+            if replace(mut root.ranges[i].loaded, None) != prior {
+                prior = None
+            }
+            list.push(mut parts, replace(mut root.ranges[i].reads, []))
+            list.push(mut parts, replace(mut root.ranges[i].values, []))
         }
-        list.push(mut refs, (r, list.len(reads)))
-        list.push(mut refs, (v, list.len(values)))
-        map.insert(mut objects, r, (loaded != None, take reads))
-        map.insert(mut objects, v, (loaded != None, take values))
+        if let Some(addr) = prior {
+            list.push(mut refs, addr)
+        } else if let Some(addr) = pack_index(mut objects, parts) {
+            list.push(mut refs, addr)
+        } else {
+            return false
+        }
+        first = end
+    }
+    true
+}
+
+fn load_streams(
+    store: self_host.BuildCache,
+    streams: List[Blob],
+    mut root: check.PageRoot,
+    before: BodyHashes,
+    after: BodyHashes,
+    mut timed: compile_stats.Sections,
+) waits {
+    // Only the owner reads its body directly. Contract and layout changes
+    // discovered later still fail the complete table comparison. An absent
+    // stream in that case invalidates the range, never certifies it.
+    for i in 0u64 .. list.len(root.ranges) {
+        let first = root.ranges[i].first - root.base
+        let count = root.ranges[i].count
+        let addr = streams[i]
+        root.ranges[i].detail = Some(addr)
+        for j in first .. order.min(first + count, list.len(before)) {
+            if before[j] != after[j] {
+                let rows = load_range(store, addr, count, first, mut timed)
+                if list.is_empty(rows) {
+                    root.ranges[i].reads = []
+                    root.ranges[i].loaded = None
+                } else if root.ranges[i].loaded != None {
+                    list.append(mut root.ranges[i].reads, take rows)
+                }
+                break
+            }
+        }
     }
 }
 
 fn read_object(store: self_host.BuildCache, ref: Blob) -> Option[Bytes] waits {
-    let data = open_record(store, blob_name(ref.0), cache_auth.inline32_to_bytes(ref.0))?
-    if list.len(data) != ref.1 {
+    if ref.1 > HISTORY_OBJECT_BYTES {
+        return None
+    }
+    let path = "\(history_rel(store))/\(blob_name(ref.0))"
+    let Ok(take data) = self_host.read_regular_bounded(store.workspace, clone(path), ref.1) else {
+        return None
+    }
+    if list.len(data) != ref.1 || std.sha256.hash(data) != ref.0 {
+        if !store.lent {
+            let _ = std.file.remove(store.workspace, path)
+        }
         return None
     }
     Some(take data)
@@ -1732,8 +1846,7 @@ fn read_pages(store: self_host.BuildCache, pages: List[Blob]) -> Option[Bytes] w
 }
 
 fn object_exists(dir: Dir, name: String) -> bool waits {
-    if let Ok(take f) = host.open(dir, name, Read) {
-        let _ = host.close(take f)
+    if let Ok(Stat(kind: File, ..)) = host.stat(dir, name) {
         return true
     }
     false
@@ -1750,6 +1863,11 @@ fn read_index(
     let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
     let Ok((total, shard, take rows)) = std.codec.decode(codec, raw) else {
         return (0, [])
+    }
+    for row in view rows {
+        if let RegionPages(index) = view row.pages && list.len(index.tables) != TABLE_COUNT {
+            return (0, [])
+        }
     }
     compile_stats.handled(mut timed, list.len(rows), list.len(raw))
     if reading && total > store.capacity {
@@ -1866,7 +1984,7 @@ fn nearest(
         return 0
     }
     for i in 0u64 .. list.len(rows) {
-        if let CheckpointProofs(_) = view rows[i].pages && rows[i].root == root {
+        if let RegionPages(_) = view rows[i].pages && rows[i].root == root {
             return i
         }
     }
@@ -1881,10 +1999,10 @@ fn nearest(
         }
         let mut compared = 0u64
         for i in 0u64 .. list.len(rows) {
-            let CheckpointProofs(pages) = view rows[i].pages else {
+            let RegionPages(pages) = view rows[i].pages else {
                 continue
             }
-            if (rows[i].root == BUILD_CHECK) != builds {
+            if (rows[i].root == SHARED_PROOFS) != builds {
                 continue
             }
             if compared == COMPARED {
@@ -1911,7 +2029,7 @@ fn nearest(
 // is not worth reading.
 fn read_checkpoint(
     store: self_host.BuildCache,
-    row: CheckpointPages,
+    row: PageDirectory,
     next: check.Checkpoint,
     mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] waits {
@@ -1919,7 +2037,11 @@ fn read_checkpoint(
     if row.guard != next.guard && in_common(wanted_bodies(next), bodies) * 16 < list.len(bodies) {
         return None
     }
-    load_checkpoint(store, row, take bodies, false, mut timed)
+    let mut cp = load_checkpoint(store, row, take bodies, false, mut timed)?
+    if !request_ranges(store, row, mut cp, next, mut timed) {
+        return None
+    }
+    Some(take cp)
 }
 
 fn read_names(
@@ -1943,33 +2065,33 @@ fn read_names(
     true
 }
 
-// A compressed check holds its expanded size. A paged release is uncompressed
-// and uses a value outside that range to mark pairs of row and name pages.
-// Equal references mean a single, ordinary page.
-const LOCAL_PAGES: u64 = int.U64_MAX
-
 fn read_row_pages(
     store: self_host.BuildCache,
-    row: CheckpointPages,
+    row: PageDirectory,
     mut cp: check.Checkpoint,
     sparse: bool,
     mut timed: compile_stats.Sections,
 ) -> bool waits {
-    let paired = row.expanded == LOCAL_PAGES
-    if paired && (list.len(row.rows) % 2 != 0 || cp.build == None || list.is_empty(row.cold)) {
+    let paired = row.local_rows
+    if paired
+        && (
+            list.len(row.tables[PROOF_INDEX]) % 2 != 0
+                || cp.build == None
+                || list.is_empty(row.tables[BODY_VALUES])
+        ) {
         return false
     }
     let codec: std.codec.Codec[List[check.ProofRow]] = std.codec.of()
     cp.proofs = list.with_capacity(list.len(cp.bodies))
     let mut at = 0u64
-    while at < list.len(row.rows) {
-        let page = row.rows[at]
+    while at < list.len(row.tables[PROOF_INDEX]) {
+        let page = row.tables[PROOF_INDEX][at]
         let Some(take raw) = read_object(store, page) else {
             return false
         }
         compile_stats.handled(mut timed, 1, list.len(raw))
         let first = list.len(cp.proofs)
-        if paired && page != row.rows[at + 1] {
+        if paired && page != row.tables[PROOF_INDEX][at + 1] {
             if !check.read_local_page(raw, ROW_COUNT, mut cp.proofs) {
                 return false
             }
@@ -1983,7 +2105,7 @@ fn read_row_pages(
                 }
             }
             if need_names {
-                let Some(take data) = read_object(store, row.rows[at + 1]) else {
+                let Some(take data) = read_object(store, row.tables[PROOF_INDEX][at + 1]) else {
                     return false
                 }
                 compile_stats.handled(mut timed, 1, list.len(data))
@@ -2016,69 +2138,96 @@ fn read_row_pages(
         } else {
             1
         }
-        if at < list.len(row.rows) && list.len(cp.proofs) != first + ROW_COUNT {
+        if at < list.len(row.tables[PROOF_INDEX]) && list.len(cp.proofs) != first + ROW_COUNT {
             return false
         }
     }
     true
 }
 
+fn index_count(root: check.PageRoot) -> u64 {
+    (list.len(root.ranges) + INDEX_WIDTH - 1) / INDEX_WIDTH
+}
+
+fn request_ranges(
+    store: self_host.BuildCache,
+    row: PageDirectory,
+    mut cp: check.Checkpoint,
+    next: check.Checkpoint,
+    mut timed: compile_stats.Sections,
+) -> bool waits {
+    if check.outline_differs(next, cp) != None {
+        return true
+    }
+    let refs = view row.tables[READ_TABLES]
+    if list.len(refs)
+        != index_count(cp.region) + index_count(cp.checked_pages) + index_count(cp.header_group)
+        || list.len(row.tables[ROW_STREAMS]) != list.len(cp.checked_pages.ranges) {
+        return false
+    }
+    let mut slot = 0u64
+    load_ranges(store, refs, mut slot, mut cp.region, INDEX_WIDTH, mut timed)
+    load_ranges(store, refs, mut slot, mut cp.checked_pages, INDEX_WIDTH, mut timed)
+    load_ranges(store, refs, mut slot, mut cp.header_group, INDEX_WIDTH, mut timed)
+    load_streams(
+        store,
+        row.tables[ROW_STREAMS],
+        mut cp.checked_pages,
+        cp.bodies,
+        next.bodies,
+        mut timed,
+    )
+    true
+}
+
+fn save_streams(mut objects: Objects, mut refs: List[Blob], mut root: check.PageRoot) -> bool {
+    for i in 0u64 .. list.len(root.ranges) {
+        let size = check.table_size(root.ranges[i].reads)
+        if size == 0 {
+            return false
+        }
+        if let Some(addr) = replace(mut root.ranges[i].detail, None) {
+            list.push(mut refs, addr)
+        } else {
+            let rows = clone(list.slice(root.ranges[i].reads, size, list.len(root.ranges[i].reads)))
+            list.push(mut refs, add_object(mut objects, take rows))
+        }
+        list.truncate(mut root.ranges[i].reads, size)
+    }
+    true
+}
+
 fn load_checkpoint(
     store: self_host.BuildCache,
-    row: CheckpointPages,
+    row: PageDirectory,
     take bodies: BodyHashes,
     sparse: bool,
     mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] waits {
-    let data = read_pages(store, row.checked)?
-    compile_stats.handled(mut timed, list.len(row.checked), list.len(data))
+    let data = read_pages(store, row.tables[OUTLINE])?
+    compile_stats.handled(mut timed, list.len(row.tables[OUTLINE]), list.len(data))
     let saved: std.codec.Codec[check.Checkpoint] = std.codec.of()
     let Ok(take original) = std.codec.decode(saved, data) else {
         return None
     }
     let mut cp = take original
-    if list.len(row.region)
-        != 2
-            * (
-                list.len(cp.region.ranges)
-                    + list.len(cp.checked_pages.ranges)
-                    + list.len(cp.header_group.ranges)
-            ) {
-        return None
-    }
-    let mut slot = 0u64
-    load_ranges(store, row.region, mut slot, mut cp.region, mut timed)
-    load_ranges(store, row.region, mut slot, mut cp.checked_pages, mut timed)
-    load_ranges(store, row.region, mut slot, mut cp.header_group, mut timed)
     cp.bodies = take bodies
-    cp.files = read_keys(store, row.files, mut timed)?
-    cp.facts = read_pages(store, row.facts)?
-    compile_stats.handled(mut timed, list.len(row.facts), list.len(cp.facts))
+    cp.files = read_keys(store, row.tables[SOURCE_KEYS], mut timed)?
+    cp.facts = read_pages(store, row.tables[CONTRIBUTIONS])?
+    compile_stats.handled(mut timed, list.len(row.tables[CONTRIBUTIONS]), list.len(cp.facts))
     if !read_row_pages(store, row, mut cp, sparse, mut timed) {
         return None
     }
-    let proofs = read_pages(store, row.proofs)?
-    compile_stats.handled(mut timed, list.len(row.proofs), list.len(proofs))
-    if row.expanded != 0 && row.expanded != LOCAL_PAGES {
-        if row.expanded > check.CHECKPOINT_BYTES || !list.is_empty(row.cold) {
-            return None
-        }
-        if let Error(_) = std.zstd.decode(mut cp.blob, proofs, row.expanded, 1048576) {
-            return None
-        }
-        if list.len(cp.blob) != row.expanded {
-            return None
-        }
-    } else {
-        cp.blob = take proofs
-    }
-    if check.proof_pages(cp, page_lengths(row.cold), []) == None {
+    let proofs = read_pages(store, row.tables[PROOF_VALUES])?
+    compile_stats.handled(mut timed, list.len(row.tables[PROOF_VALUES]), list.len(proofs))
+    cp.blob = take proofs
+    if check.proof_pages(cp, page_lengths(row.tables[BODY_VALUES]), []) == None {
         return None
     }
     if !sparse
         && (
-            !read_names(store, row.names, mut cp, mut timed)
-                || !read_cold(store, row.cold, mut cp, [], mut timed)
+            !read_names(store, row.tables[DECLARATIONS], mut cp, mut timed)
+                || !read_cold(store, row.tables[BODY_VALUES], mut cp, [], mut timed)
         ) {
         return None
     }
@@ -2087,7 +2236,6 @@ fn load_checkpoint(
 
 pub type RevisionFacts =
     UncheckedRevision
-    | SessionRevision(List[check.CachedBody])
     // The last has rows of another checkpoint, which are places in the proofs of this one.
     | CheckpointRevision(check.Checkpoint, native.Lowering, Bytes)
     // The code of a build, whose proofs are kept with the member's checks.
@@ -2096,13 +2244,17 @@ pub type RevisionFacts =
     | TestRevision(Inline[u8, 32], u64, native.ProgramProofs)
 
 // Lowered code, unlike a proof, is only valid for the same entry and packages.
-fn saved_lowering(
+pub fn saved_lowering(
     store: self_host.BuildCache,
-    row: Revision,
-    next: check.Checkpoint,
+    rows: List[Revision],
+    chosen: Option[u64],
+    guard: Inline[u32, 8],
     mut timed: compile_stats.Sections,
 ) -> native.Lowering waits {
-    if let CheckpointProofs(pages) = view row.pages && pages.guard == next.guard {
+    let Some(i) = chosen else {
+        return native.no_lowering()
+    }
+    if let RegionPages(pages) = view rows[i].pages && pages.guard == guard {
         compile_stats.enter(mut timed)
         let saved = read_lowering(store, pages, mut timed)
         compile_stats.leave(mut timed, "code_read")
@@ -2118,7 +2270,6 @@ pub fn prior_check_revision(
     rows: List[Revision],
     root: String,
     next: check.Checkpoint,
-    record: bool,
     mut stats: compile_stats.CheckStats,
 ) -> (Option[u64], RevisionFacts) waits {
     if list.is_empty(rows) {
@@ -2128,32 +2279,26 @@ pub fn prior_check_revision(
     let chosen = nearest(store, rows, root, next, mut stats.sections)
     compile_stats.leave(mut stats.sections, "body_hash_read")
     let row = view rows[chosen]
-    if let SessionPages(pages) = view row.pages && !record {
-        compile_stats.enter(mut stats.sections)
-        let saved = read_pages(store, pages)
-        if let Some(data) = view saved {
-            compile_stats.handled(mut stats.sections, list.len(pages), list.len(data))
-        }
-        compile_stats.leave(mut stats.sections, "checkpoint_read")
-        if let Some(take data) = take saved {
-            let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
-            if let Ok(take saved) = std.codec.decode(codec, data) {
-                return (Some(chosen), SessionRevision(take saved))
-            }
-        }
-    }
-    if let CheckpointProofs(pages) = view row.pages && record && !list.is_empty(next.bodies) {
+    if let RegionPages(pages) = view row.pages && !list.is_empty(next.bodies) {
         compile_stats.enter(mut stats.sections)
         let loaded = read_checkpoint(store, pages, next, mut stats.sections)
-        let mut rows: Bytes = []
+        let mut alone: Bytes = []
         if option.is_some(view loaded) {
-            rows = option.unwrap_or(read_pages(store, pages.alone), [])
-            compile_stats.handled(mut stats.sections, list.len(pages.alone), list.len(rows))
+            alone = option.unwrap_or(read_pages(store, pages.tables[STANDALONE_ROWS]), [])
+            compile_stats.handled(
+                mut stats.sections,
+                list.len(pages.tables[STANDALONE_ROWS]),
+                list.len(alone),
+            )
         }
         compile_stats.leave(mut stats.sections, "checkpoint_read")
         if let Some(take saved) = take loaded {
-            let facts = saved_lowering(store, row, next, mut stats.sections)
-            return (Some(chosen), CheckpointRevision(take saved, take facts, take rows))
+            let facts = if store.lent {
+                saved_lowering(store, rows, Some(chosen), next.guard, mut stats.sections)
+            } else {
+                native.no_lowering()
+            }
+            return (Some(chosen), CheckpointRevision(take saved, take facts, take alone))
         }
     }
     (Some(chosen), UncheckedRevision)
@@ -2208,7 +2353,7 @@ fn add_object(mut objects: Objects, take data: Bytes) -> Blob {
 
 /// Says that a check of `size` bytes is over the limit.
 pub fn unsaved_check(size: u64) -> String {
-    build_report.unsaved("checked functions", size, check.CHECKPOINT_BYTES)
+    build_report.unsaved("checked functions", size, check.PROOF_STRIDE)
 }
 
 /// Notes that a check of `size` bytes is over the limit, once per `notes` buffer.
@@ -2278,13 +2423,13 @@ fn add_rows(
     while at < list.len(rows) {
         let end = order.min(at + ROW_COUNT, list.len(rows))
         let page = list.len(pages)
-        if paired == (held.pages.expanded == LOCAL_PAGES)
-            && page < list.len(held.pages.rows)
+        if paired == (held.pages.local_rows)
+            && page < list.len(held.pages.tables[PROOF_INDEX])
             && at / ROW_COUNT < list.len(held.matching)
             && held.matching[at / ROW_COUNT] {
-            list.push(mut pages, held.pages.rows[page])
+            list.push(mut pages, held.pages.tables[PROOF_INDEX][page])
             if paired {
-                list.push(mut pages, held.pages.rows[page + 1])
+                list.push(mut pages, held.pages.tables[PROOF_INDEX][page + 1])
             }
         } else {
             let group = list.slice(rows, at, end)
@@ -2320,19 +2465,15 @@ fn add_rows(
     Some(take pages)
 }
 
-fn row_bytes(pages: CheckpointPages) -> u64 {
-    let mut size = bytes_held(pages.rows)
-    if pages.expanded == LOCAL_PAGES {
-        for i in 0u64 .. list.len(pages.rows) / 2 {
-            if pages.rows[i * 2] == pages.rows[i * 2 + 1] {
-                size -= pages.rows[i * 2].1
-            }
+fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
+    if list.len(a.region.ranges) != list.len(b.region.ranges) {
+        return false
+    }
+    for i in 0u64 .. list.len(a.region.ranges) {
+        if a.region.ranges[i].contracts != b.region.ranges[i].contracts {
+            return false
         }
     }
-    size
-}
-
-fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
     let strings = match view a.patched {
         Some((count, _)) => count == list.len(b.strings),
         None => !list.is_empty(a.proofs) && a.strings == b.strings,
@@ -2368,13 +2509,11 @@ fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
 }
 
 fn add_proofs(
-    mut content: RegionObjects,
     mut objects: Objects,
     take checkpoint: check.Checkpoint,
     take facts: native.Lowering,
     alone: Bytes,
     held: HeldCheck,
-    mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> RevisionPages {
     if list.is_empty(checkpoint.proofs) {
@@ -2383,45 +2522,62 @@ fn add_proofs(
     let mut cp = take checkpoint
     let mut pages = empty_pages()
     pages.guard = cp.guard
-    pages.cold = clone(held.pages.cold)
+    pages.tables[BODY_VALUES] = clone(held.pages.tables[BODY_VALUES])
     for take data in check.separate_proofs(mut cp, held.deferred) {
-        list.push(mut pages.cold, add_object(mut objects, take data))
+        list.push(mut pages.tables[BODY_VALUES], add_object(mut objects, take data))
     }
-    let Some(take keys) = add_keys(mut objects, cp.bodies, held.bodies, held.pages.bodies) else {
+    let Some(
+        take keys,
+    ) = add_keys(mut objects, cp.bodies, held.bodies, held.pages.tables[INPUT_KEYS]) else {
         return NoPages
     }
-    pages.bodies = take keys
-    let Some(take files) = add_keys(mut objects, cp.files, held.files, held.pages.files) else {
+    pages.tables[INPUT_KEYS] = take keys
+    let Some(
+        take files,
+    ) = add_keys(mut objects, cp.files, held.files, held.pages.tables[SOURCE_KEYS]) else {
         return NoPages
     }
-    pages.files = take files
-    let paired = cp.build != None && !list.is_empty(pages.cold)
+    pages.tables[SOURCE_KEYS] = take files
+    let paired = cp.build != None && !list.is_empty(pages.tables[BODY_VALUES])
     if paired {
-        pages.expanded = LOCAL_PAGES
+        pages.local_rows = true
     }
     let Some(take rows) = add_rows(mut objects, cp.proofs, held, paired) else {
         return NoPages
     }
-    pages.rows = take rows
-    pages.facts = if held.same_facts {
-        clone(held.pages.facts)
+    pages.tables[PROOF_INDEX] = take rows
+    pages.tables[CONTRIBUTIONS] = if held.same_facts {
+        clone(held.pages.tables[CONTRIBUTIONS])
     } else {
         store_chunks(mut objects, replace(mut cp.facts, []))
     }
-    save_ranges(mut content, mut pages.region, mut cp.region)
-    save_ranges(mut content, mut pages.region, mut cp.checked_pages)
-    save_ranges(mut content, mut pages.region, mut cp.header_group)
+    if !save_streams(mut objects, mut pages.tables[ROW_STREAMS], mut cp.checked_pages)
+        || !save_ranges(mut objects, mut pages.tables[READ_TABLES], mut cp.region, INDEX_WIDTH)
+        || !save_ranges(
+            mut objects,
+            mut pages.tables[READ_TABLES],
+            mut cp.checked_pages,
+            INDEX_WIDTH,
+        )
+        || !save_ranges(
+            mut objects,
+            mut pages.tables[READ_TABLES],
+            mut cp.header_group,
+            INDEX_WIDTH,
+        ) {
+        return NoPages
+    }
     let same = held.same
     if cp.build != None {
         if list.is_empty(cp.names.rows) {
-            pages.names = clone(held.pages.names)
+            pages.tables[DECLARATIONS] = clone(held.pages.tables[DECLARATIONS])
         } else {
             let codec: std.codec.Codec[check.NameTable] = std.codec.of()
             let mut raw: Bytes = []
             if let Error(_) = std.codec.encode(codec, mut raw, cp.names) {
                 return NoPages
             }
-            pages.names = store_chunks(mut objects, take raw)
+            pages.tables[DECLARATIONS] = store_chunks(mut objects, take raw)
             let check.Checkpoint(names: take none, ..) = check.no_checkpoint()
             cp.names = take none
         }
@@ -2432,143 +2588,208 @@ fn add_proofs(
     cp.facts = []
     cp.proofs = []
     if same {
-        pages.checked = clone(held.pages.checked)
+        pages.tables[OUTLINE] = clone(held.pages.tables[OUTLINE])
     } else {
         let checker: std.codec.Codec[check.Checkpoint] = std.codec.of()
         let mut data: Bytes = []
         if let Error(_) = std.codec.encode(checker, mut data, cp) {
             return NoPages
         }
-        pages.checked = store_chunks(mut objects, take data)
+        pages.tables[OUTLINE] = store_chunks(mut objects, take data)
     }
-    let size_proofs = list.len(proofs)
-    // A compiler check with interned reads fits below 32 MiB but still saves many pages.
-    let compress = cp.build == None && size_proofs >= 16777216
     drop(take cp)
-    if compress {
-        let mut packed: Bytes = []
-        std.zstd.encode(mut packed, proofs, option.unwrap(std.zstd.checked_level(1u8)))
-        pages.expanded = list.len(proofs)
-        pages.proofs = store_chunks(mut objects, take packed)
-    } else {
-        pages.proofs = clone(held.pages.proofs)
-        let at = bytes_held(pages.proofs)
-        if at > list.len(proofs) {
-            return NoPages
-        }
-        if at == 0 {
-            pages.proofs = store_chunks(mut objects, take proofs)
-        } else {
-            list.append(mut pages.proofs, add_chunks(mut objects, proofs, at))
-        }
+    pages.tables[PROOF_VALUES] = clone(held.pages.tables[PROOF_VALUES])
+    let at = bytes_held(pages.tables[PROOF_VALUES])
+    if at > list.len(proofs) {
+        return NoPages
     }
-    pages.alone = add_chunks(mut objects, alone, 0)
+    if at == 0 {
+        pages.tables[PROOF_VALUES] = store_chunks(mut objects, take proofs)
+    } else {
+        list.append(mut pages.tables[PROOF_VALUES], add_chunks(mut objects, proofs, at))
+    }
+    pages.tables[STANDALONE_ROWS] = add_chunks(mut objects, alone, 0)
     if !add_lowering(mut objects, mut pages, take facts, mut timed) {
         return NoPages
     }
-    let size = bytes_held(pages.region)
-        + bytes_held(pages.bodies)
-        + bytes_held(pages.files)
-        + bytes_held(pages.checked)
-        + bytes_held(pages.names)
-        + row_bytes(pages)
-        + bytes_held(pages.facts)
-        + bytes_held(pages.cold)
-        + size_proofs
-        + list.len(alone)
-        + bytes_held(pages.catalog)
-        + bytes_held(pages.plan)
-        + bytes_held(pages.image)
-        + bytes_held(pages.lowered)
-    if size > check.CHECKPOINT_BYTES {
-        note_unsaved_check(mut notes, size)
-        return NoPages
-    }
-    CheckpointProofs(take pages)
+    RegionPages(take pages)
 }
 
 fn add_lowering(
     mut objects: Objects,
-    mut pages: CheckpointPages,
+    mut pages: PageDirectory,
     take saved: native.Lowering,
     mut timed: compile_stats.Sections,
 ) -> bool {
-    for k in 0u64 .. native.lowering_page_count(saved) {
-        match native.lowering_part(saved, k) {
-            Some(native.ReuseLowering(hash, len)) => {
-                list.push(mut pages.lowered, (hash, len))
-                timed.carried_pages += 1
-            },
-            Some(native.WriteLowering(take raw, count)) => {
-                if list.len(raw) + 1024 > HISTORY_OBJECT_BYTES {
-                    return false
+    if !native.has_lowering(saved) {
+        return true
+    }
+    let bitmap: std.codec.Codec[List[bool]] = std.codec.of()
+    let mut bits: Bytes = []
+    if let Error(_) = std.codec.encode(bitmap, mut bits, native.deferred_bodies(saved)) {
+        return false
+    }
+    pages.tables[DEFERRED] = store_chunks(mut objects, take bits)
+    let mut first = 0u64
+    while first < native.lowering_page_count(saved) {
+        let end = order.min(first + INDEX_WIDTH, native.lowering_page_count(saved))
+        let mut changes: List[Option[Bytes]] = []
+        let mut prior: Option[Blob] = None
+        for k in first .. end {
+            match native.lowering_part(saved, k) {
+                Some(native.ReuseLowering(hash, len)) => {
+                    if k == first {
+                        prior = Some((hash, len))
+                    } else if prior != Some((hash, len)) {
+                        prior = None
+                    }
+                    list.push(mut changes, None)
+                },
+                Some(native.WriteLowering(take raw, count)) => {
+                    prior = None
+                    list.push(mut changes, Some(take raw))
+                    timed.regenerated_rows += count
+                },
+                None => return false,
+            }
+        }
+        if let Some(addr) = prior {
+            list.push(mut pages.tables[DISCOVERIES], addr)
+            timed.carried_pages += 1
+        } else {
+            let mut parts: List[Bytes] = []
+            for k in first .. end {
+                let raw = match replace(mut changes[k - first], None) {
+                    Some(take data) => take data,
+                    None => native.retained_slice(saved, k),
                 }
-                list.push(mut pages.lowered, add_object(mut objects, take raw))
-                timed.regenerated_rows += count
-            },
-            None => return false,
+                list.push(mut parts, take raw)
+            }
+            let Some(addr) = pack_index(mut objects, parts) else {
+                return false
+            }
+            list.push(mut pages.tables[DISCOVERIES], addr)
+        }
+        first = end
+    }
+    let (take catalog, mut plan, take image) = native.split_lowering(take saved)
+    let graph: std.codec.Codec[lower.PlanPage] = std.codec.of()
+    for i in 0u64 .. lower.plan_pages(plan) {
+        if let Some(address) = lower.plan_address(plan, i) {
+            list.push(mut pages.tables[PLAN_GRAPH], address)
+            timed.carried_pages += 1
+        } else {
+            let mut raw: Bytes = []
+            if let Error(_) = std.codec.encode(graph, mut raw, lower.plan_page(plan, i)) {
+                return false
+            }
+            list.push(mut pages.tables[PLAN_GRAPH], add_object(mut objects, take raw))
         }
     }
-    let (take catalog, take plan, take image) = native.split_lowering(take saved)
-    let header: std.codec.Codec[native.LoweringCatalog] = std.codec.of()
+    lower.plan_metadata(mut plan)
+    let header: std.codec.Codec[native.LoweringRoot] = std.codec.of()
     let probes: std.codec.Codec[lower.Probes] = std.codec.of()
     let layout: std.codec.Codec[native.SavedImage] = std.codec.of()
     let mut data: Bytes = []
     if let Error(_) = std.codec.encode(header, mut data, catalog) {
         return false
     }
-    pages.catalog = store_chunks(mut objects, replace(mut data, []))
+    pages.tables[LOWERING_INDEX] = store_chunks(mut objects, replace(mut data, []))
     if let Error(_) = std.codec.encode(probes, mut data, plan) {
         return false
     }
-    pages.plan = store_chunks(mut objects, replace(mut data, []))
+    pages.tables[PROBE_ROWS] = store_chunks(mut objects, replace(mut data, []))
     if let Some(table) = view image {
         if let Error(_) = std.codec.encode(layout, mut data, table) {
             return false
         }
-        pages.image = store_chunks(mut objects, take data)
+        pages.tables[IMAGE_LAYOUT] = store_chunks(mut objects, take data)
     }
     true
 }
 
+// Checking needs only the availability of body summaries. Discovery, plans
+// and layout are demanded by code generation after the check has succeeded.
+pub fn deferred_index(
+    store: self_host.BuildCache,
+    rows: List[Revision],
+    chosen: Option[u64],
+    guard: Inline[u32, 8],
+) -> List[bool] waits {
+    let Some(i) = chosen else {
+        return []
+    }
+    if let RegionPages(
+        pages,
+    ) = view rows[i].pages && pages.guard == guard && !list.is_empty(pages.tables[DEFERRED]) {
+        let bitmap: std.codec.Codec[List[bool]] = std.codec.of()
+        let Some(take bits) = read_pages(store, pages.tables[DEFERRED]) else {
+            return []
+        }
+        if let Ok(take flags) = std.codec.decode(bitmap, bits) {
+            return take flags
+        }
+    }
+    []
+}
+
 fn read_lowering(
     store: self_host.BuildCache,
-    pages: CheckpointPages,
+    pages: PageDirectory,
     mut timed: compile_stats.Sections,
 ) -> Option[native.Lowering] waits {
-    if list.is_empty(pages.catalog) {
+    if list.is_empty(pages.tables[LOWERING_INDEX]) {
         return None
     }
-    let header: std.codec.Codec[native.LoweringCatalog] = std.codec.of()
+    let header: std.codec.Codec[native.LoweringRoot] = std.codec.of()
     let probes: std.codec.Codec[lower.Probes] = std.codec.of()
     let layout: std.codec.Codec[native.SavedImage] = std.codec.of()
-    let data = read_pages(store, pages.catalog)?
-    compile_stats.handled(mut timed, list.len(pages.catalog), list.len(data))
+    let data = read_pages(store, pages.tables[LOWERING_INDEX])?
+    compile_stats.handled(mut timed, list.len(pages.tables[LOWERING_INDEX]), list.len(data))
     let Ok(take catalog) = std.codec.decode(header, data) else {
         return None
     }
-    let rows = read_pages(store, pages.plan)?
-    compile_stats.handled(mut timed, list.len(pages.plan), list.len(rows))
-    let Ok(take plan) = std.codec.decode(probes, rows) else {
+    let rows = read_pages(store, pages.tables[PROBE_ROWS])?
+    compile_stats.handled(mut timed, list.len(pages.tables[PROBE_ROWS]), list.len(rows))
+    let Ok(mut plan) = std.codec.decode(probes, rows) else {
         return None
     }
+    let graph: std.codec.Codec[lower.PlanPage] = std.codec.of()
+    for addr in pages.tables[PLAN_GRAPH] {
+        let data = read_object(store, addr)?
+        let Ok(take part) = std.codec.decode(graph, data) else {
+            return None
+        }
+        compile_stats.handled(mut timed, 1, list.len(data))
+        lower.append_plan(mut plan, addr, take part)
+    }
     let mut image: Option[native.SavedImage] = None
-    if !list.is_empty(pages.image) {
-        if let Some(take raw) = read_pages(store, pages.image) {
-            compile_stats.handled(mut timed, list.len(pages.image), list.len(raw))
+    if !list.is_empty(pages.tables[IMAGE_LAYOUT]) {
+        if let Some(take raw) = read_pages(store, pages.tables[IMAGE_LAYOUT]) {
+            compile_stats.handled(mut timed, list.len(pages.tables[IMAGE_LAYOUT]), list.len(raw))
             if let Ok(take table) = std.codec.decode(layout, raw) {
                 image = Some(take table)
             }
         }
     }
     let mut saved = native.open_lowering(take catalog, take plan, take image)
-    if native.lowering_page_count(saved) != list.len(pages.lowered) {
+    let count = native.lowering_page_count(saved)
+    if (count + INDEX_WIDTH - 1) / INDEX_WIDTH != list.len(pages.tables[DISCOVERIES]) {
         return None
     }
-    for page in pages.lowered {
-        let raw = option.unwrap_or(read_object(store, page), [])
-        compile_stats.handled(mut timed, 1, list.len(raw))
-        native.accept_lowering_page(mut saved, page.0, take raw)
+    let mut first = 0u64
+    for page in pages.tables[DISCOVERIES] {
+        let n = order.min(count - first, INDEX_WIDTH)
+        let mut parts = read_index_page(store, page, n, first, mut timed)
+        for k in 0u64 .. n {
+            let data = if list.is_empty(parts) {
+                []
+            } else {
+                replace(mut parts[k], [])
+            }
+            native.accept_index_slice(mut saved, page, take data)
+        }
+        first += n
     }
     Some(take saved)
 }

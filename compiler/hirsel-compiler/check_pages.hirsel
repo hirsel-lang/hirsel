@@ -6,13 +6,15 @@ pub type PageRoot: codec {
 }
 
 pub type PageRange: codec {
-    // Set by the store only after both objects passed hash verification.
-    // Rebuilding a range always drops these addresses.
-    loaded: Option[(Inline[u8, 32], Inline[u8, 32])],
+    // A verified comparison index and its optional row stream. A green
+    // table needs no row stream. Rebuilding drops both addresses.
+    loaded: Option[(Inline[u8, 32], u64)],
+    detail: Option[(Inline[u8, 32], u64)],
     first: u64,
     count: u64,
     reads: Bytes,
-    values: Bytes
+    values: Bytes,
+    contracts: LoanDictionary,
 }
 
 type ReadPage {
@@ -57,6 +59,16 @@ fn encode_reads(page: ReadPage) -> Bytes {
     take out
 }
 
+pub fn table_size(raw: Bytes) -> u64 {
+    let mut at = 0u64
+    let mut ok = true
+    let n = par_rd_u64(raw, mut at, mut ok)
+    if !ok || n > (list.len(raw) - at) / 40 {
+        return 0
+    }
+    at + n * 40
+}
+
 fn decode_reads(raw: Bytes) -> Option[ReadPage] {
     let mut at = 0u64
     let mut ok = true
@@ -72,72 +84,7 @@ fn decode_reads(raw: Bytes) -> Option[ReadPage] {
     Some(ReadPage(table: take table, rows: ir.dup(ir.slice_list(raw, at, list.len(raw)))))
 }
 
-fn loan_count(raw: Bytes, mut at: u64, size: u64) -> Option[u64] {
-    let mut ok = true
-    let n = par_rd_u64(raw, mut at, mut ok)
-    if !ok || n > (list.len(raw) - at) / size {
-        return None
-    }
-    Some(n)
-}
-
-fn loan_path(raw: Bytes, mut at: u64) -> Option[List[u32]] {
-    let mut path: List[u32] = []
-    let mut ok = true
-    for _ in 0u64 .. loan_count(raw, mut at, 4)? {
-        list.push(mut path, par_rd_u32(raw, mut at, mut ok))
-    }
-    Some(take path)
-}
-
-fn loan_paths(raw: Bytes, mut at: u64) -> Option[List[List[u32]]] {
-    let mut paths: List[List[u32]] = []
-    for _ in 0u64 .. loan_count(raw, mut at, 8)? {
-        list.push(mut paths, loan_path(raw, mut at)?)
-    }
-    Some(take paths)
-}
-
-fn loan_values(raw: Bytes, n: u64) -> Option[List[source.borrow_contract.BorrowContract]] {
-    let mut out: List[source.borrow_contract.BorrowContract] = list.with_capacity(n)
-    let mut at = 0u64
-    let mut ok = true
-    for _ in 0u64 .. n {
-        let mut params: List[source.borrow_contract.ParamAccess] = []
-        let mut results: List[source.borrow_contract.ResultOrigin] = []
-        for _ in 0u64 .. loan_count(raw, mut at, 16)? {
-            let reads = loan_paths(raw, mut at)?
-            let writes = loan_paths(raw, mut at)?
-            list.push(
-                mut params,
-                source.borrow_contract.ParamAccess(reads: take reads, writes: take writes),
-            )
-        }
-        for _ in 0u64 .. loan_count(raw, mut at, 12)? {
-            let param = par_rd_u32(raw, mut at, mut ok)
-            list.push(
-                mut results,
-                source.borrow_contract.ResultOrigin(param: param, path: loan_path(raw, mut at)?),
-            )
-        }
-        let source_result = par_rd_u8(raw, mut at, mut ok)
-        if !ok || source_result > 1 {
-            return None
-        }
-        list.push(
-            mut out,
-            source.borrow_contract.BorrowContract(
-                params: take params,
-                results: take results,
-                source_result: source_result == 1,
-            ),
-        )
-    }
-    if at != list.len(raw) {
-        return None
-    }
-    Some(take out)
-}
+type LoanDictionary = List[source.borrow_contract.BorrowContract]
 
 const PAGE_ROWS: u64 = 256
 
@@ -198,6 +145,33 @@ fn read_loans(
     at == list.len(page.rows)
 }
 
+// Callers checked the complete table length. Compare four contiguous
+// words in place, without constructing a digest for every read.
+fn matches_at(raw: Bytes, at: u64, answer: Digest) -> bool {
+    for k in 0u64 .. 4 {
+        let low: u64 = int.widen(answer[2 * k])
+        let high: u64 = int.widen(answer[2 * k + 1])
+        if ir.word_le::[u64](raw, at + k * 8) != (low | high << 32) {
+            return false
+        }
+    }
+    true
+}
+
+// Initial comparison already proved all answers on green ranges. Only
+// a newly dirtied dependency can turn such a range red during propagation.
+fn depends_on_dirty(root: PageRoot, p: u64, dirty: List[bool]) -> bool {
+    let raw = view root.ranges[p].reads
+    let n = ir.word_le::[u64](raw, 0)
+    for k in 0u64 .. n {
+        let id = ir.word_le::[u64](raw, 8 + 40 * k)
+        if dirty[id - root.base] {
+            return true
+        }
+    }
+    false
+}
+
 fn compare_range(root: PageRoot, p: u64, bodies: List[Digest], dirty: List[bool]) -> u8 {
     let range = view root.ranges[p]
     let first = p * PAGE_ROWS
@@ -219,9 +193,10 @@ fn compare_range(root: PageRoot, p: u64, bodies: List[Digest], dirty: List[bool]
             return 1
         }
         let i = id - root.base
-        if !list.is_empty(dirty) && dirty[i] || rd_digest(raw, mut at, mut ok) != bodies[i] {
+        if !list.is_empty(dirty) && dirty[i] || !matches_at(raw, at, bodies[i]) {
             return 1
         }
+        at += 32
     }
     2
 }
@@ -290,13 +265,17 @@ fn opening_loans(
         let first = p * PAGE_ROWS
         let end = order.min(first + PAGE_ROWS, n)
         let range = view root.ranges[p]
-        if states[p] != 0 {
-            if let Some(mut values) = loan_values(range.values, end - first) {
-                while let Some(take value) = list.pop(mut values) {
-                    let i = first + list.len(values)
-                    out.saved[i] = Some(take value)
+        if states[p] != 0 && list.len(range.values) == end - first {
+            let mut valid = true
+            for i in first .. end {
+                let key: u64 = int.widen(range.values[i - first])
+                if key >= list.len(range.contracts) {
+                    valid = false
+                    break
                 }
-                compile_stats.handled(mut timed, end - first, list.len(range.values))
+                out.saved[i] = Some(ir.dup(range.contracts[key]))
+            }
+            if valid {
                 continue
             }
         }
@@ -317,7 +296,7 @@ fn opening_loans(
             let first = p * PAGE_ROWS
             let end = order.min(first + PAGE_ROWS, n)
             if states[p] != 3 {
-                if states[p] == 2 && compare_range(root, p, next.bodies, dirty) == 2 {
+                if states[p] == 2 && !depends_on_dirty(root, p, dirty) {
                     continue
                 }
                 let valid = if let Some(page) = decode_reads(root.ranges[p].reads) {
@@ -405,19 +384,31 @@ fn seal_loans(
             }
         }
         let reads = encode_reads(b.page)
-        let mut values: Bytes = []
+        let mut values: Bytes = list.with_capacity(end - first)
+        let mut contracts: LoanDictionary = []
+        let mut keys: Map[Digest, u8] = map.new()
         for i in first .. end {
-            put_borrow_contract_bytes(mut values, c.borrow_contracts[i])
+            let digest = c.borrow_hashes[i]
+            if let Some(slot) = ir.map_get(keys, digest) {
+                list.push(mut values, slot)
+            } else {
+                let slot: u8 = int.narrow(list.len(contracts))
+                ir.map_insert(mut keys, digest, slot)
+                list.push(mut contracts, ir.dup(c.borrow_contracts[i]))
+                list.push(mut values, slot)
+            }
         }
         compile_stats.handled(mut timed, end - first, list.len(reads) + list.len(values))
         list.push(
             mut root.ranges,
             PageRange(
                 loaded: None,
+                detail: None,
                 first: root.base + first,
                 count: end - first,
                 reads: take reads,
                 values: take values,
+                contracts: take contracts,
             ),
         )
         first = end
@@ -527,18 +518,17 @@ fn bind_body_values(r: Recording, mut verified: Bytes, mut timed: compile_stats.
         let range = view root.ranges[p]
         let first = p * PAGE_ROWS
         let end = order.min(first + PAGE_ROWS, n)
-        let mut at = 0u64
         let mut ok = verified[first] != 0 && list.len(range.values) == 32 * (end - first)
         if ok {
             for i in first .. end {
-                let ref = rd_digest(range.values, mut at, mut ok)
+                let at = 32 * (i - first)
                 let slot: u64 = int.widen(r.rows[i])
                 if r.rows[i] == NONE {
-                    if ref != [0; 8] {
+                    if !matches_at(range.values, at, [0; 8]) {
                         ok = false
                     }
                 } else if slot >= list.len(r.previous.proofs)
-                    || r.previous.proofs[slot].digest != ref {
+                    || !matches_at(range.values, at, r.previous.proofs[slot].digest) {
                     ok = false
                 }
             }
@@ -688,10 +678,12 @@ fn seal_checked_pages(
             mut root.ranges,
             PageRange(
                 loaded: None,
+                detail: None,
                 first: root.base + first,
                 count: end - first,
                 reads: take data,
                 values: take refs,
+                contracts: [],
             ),
         )
         first = end
@@ -717,7 +709,15 @@ fn save_header_group(prior: Checkpoint, mut next: Checkpoint, rows: Bytes) {
     put_var(mut b.page.rows, 1)
     saw_answer(mut b, base, next.context)
     let raw = encode_reads(b.page)
-    let page = PageRange(loaded: None, first: base, count: 1, reads: take raw, values: ir.dup(rows))
+    let page = PageRange(
+        loaded: None,
+        detail: None,
+        first: base,
+        count: 1,
+        reads: take raw,
+        values: ir.dup(rows),
+        contracts: [],
+    )
     next.header_group = PageRoot(base: base, count: 1, facts: 1, ranges: [take page])
 }
 

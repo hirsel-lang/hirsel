@@ -75,8 +75,6 @@ type Recording {
     aside: bool,
     handed: Handover,
     handover: Handover,
-    // The header rows of the last check, once only ordinary bodies are known to differ.
-    saved_headers: Bytes
 }
 
 fn no_recording() -> Recording {
@@ -116,7 +114,6 @@ fn no_recording() -> Recording {
         aside: false,
         handed: no_handover(),
         handover: no_handover(),
-        saved_headers: ir.empty_list(),
     )
 }
 
@@ -1191,21 +1188,10 @@ fn finish_proofs(
     let mut said: List[Digest] = list.with_capacity(nf)
     ir.fill(mut said, nf, [0; 8])
     let held = list.len(r.previous.blob)
-    let mut extra = 0u64
-    if same_order {
-        for row in view r.previous.names.rows {
-            extra += 48 + string.byte_len(row.name)
-        }
-    } else {
-        for row in view r.next.names.rows {
-            extra += 48 + string.byte_len(row.name)
-        }
-    }
     let old_count = list.len(r.previous.strings)
-    let old_size = string_bytes(r.previous.strings)
-    // A kept proof stays where it is and the new ones go behind, unless only those of this
-    // check fit.
-    let stays = held + size + extra + old_size + 64 * nf < CHECKPOINT_BYTES
+    // Only the offset within page zero has to fit. The store accounts for
+    // names, proof rows and shared payloads once per physical address.
+    let stays = held + size < PROOF_STRIDE
     let mut patch = stays && same_order && r.whole
     if patch {
         let mut slot = 0u64
@@ -1290,7 +1276,6 @@ fn finish_proofs(
                 slots[i] = r.rows[i]
                 let row = view rows[int.widen(r.rows[i])]
                 said[i] = checked_digest(c, idx, pool.names, row)
-                extra += proof_row_bytes(row)
                 continue
             }
             let mut row = ir.dup(r.previous.proofs[int.widen(r.rows[i])])
@@ -1313,7 +1298,7 @@ fn finish_proofs(
                 row.quiet = note_calls(m, c, i, nodes, local_base, mut h, numbers)
                 walked_facts(m, c, i, nodes, mut spare, mut w)
             }
-            if !stays && row.start < CHECKPOINT_BYTES {
+            if !stays && row.start < PROOF_STRIDE {
                 let start = row.start
                 row.start = list.len(blob)
                 row
@@ -1343,16 +1328,15 @@ fn finish_proofs(
         }
         slots[i] = ir.narrow(k)
         said[i] = checked_digest(c, idx, pool.names, rows[k])
-        extra += proof_row_bytes(rows[k])
     }
-    let whole = list.len(blob) + extra + 64 * nf + string_bytes(pool.names)
+    let whole = list.len(blob)
     if patch {
         r.previous.patched = Some((old_count, take patched))
     }
     r.next.proofs = take rows
     r.next.strings = replace(mut pool.names, [])
     r.next.blob = take blob
-    if list.is_empty(r.next.proofs) || whole >= CHECKPOINT_BYTES {
+    if list.is_empty(r.next.proofs) || whole >= PROOF_STRIDE {
         if !list.is_empty(r.next.proofs) {
             stats.unsaved = Some(whole)
         }
@@ -1389,14 +1373,6 @@ fn checked_digest(c: Ctx, idx: RevIndex, strings: List[(u64, String)], row: Proo
         answer = with_const_words(c, int.widen(k), answer)
     }
     answer
-}
-
-fn string_bytes(names: List[(u64, String)]) -> u64 {
-    let mut size = 0u64
-    for (_, name) in view names {
-        size += 16 + string.byte_len(name)
-    }
-    size
 }
 
 fn rollback_proofs(mut r: Recording, held: u64) {
@@ -1441,19 +1417,6 @@ fn digest_proofs(made: Checkpoint, mut stats: compile_stats.CheckStats) {
     }
     stats.proof_digest = Some(digest_bytes(all))
     compile_stats.leave(mut stats.sections, "proof_digest")
-}
-
-// What a row takes beside its proof, at most.
-fn proof_row_bytes(row: ProofRow) -> u64 {
-    152
-        + string.byte_len(row.name)
-        + 4
-            * (
-                list.len(row.constants)
-                    + list.len(row.views)
-                    + list.len(row.lent)
-                    + list.len(row.quiet)
-            )
 }
 
 // The digest of the proof that `blob` ends with, from `at` on, and of the body's marks.
@@ -1654,7 +1617,7 @@ pub fn separate_proofs(mut cp: Checkpoint, deferred: List[bool]) -> List[Bytes] 
             if !list.is_empty(page) && list.len(page) + n > 262144 {
                 ir.push(mut pages, replace(mut page, []))
             }
-            cp.proofs[i].start = (list.len(pages) + 1) * CHECKPOINT_BYTES + list.len(page)
+            cp.proofs[i].start = (list.len(pages) + 1) * PROOF_STRIDE + list.len(page)
             ir.extend(mut page, ir.slice_list(old, start, start + n))
         } else {
             cp.proofs[i].start = list.len(cp.blob)
@@ -1671,11 +1634,11 @@ pub fn proof_pages(cp: Checkpoint, lengths: List[u64], wanted: List[bool]) -> Op
     let mut out: List[bool] = []
     ir.fill(mut out, list.len(lengths), false)
     for row in view cp.proofs {
-        let page = row.start / CHECKPOINT_BYTES
+        let page = row.start / PROOF_STRIDE
         if page > list.len(lengths) {
             return None
         }
-        let start = row.start % CHECKPOINT_BYTES
+        let start = row.start % PROOF_STRIDE
         let n = if page == 0 {
             list.len(cp.blob)
         } else {
@@ -1704,7 +1667,7 @@ pub fn restore_proofs(
     pages: List[Bytes],
     wanted: List[bool],
 ) -> bool {
-    if list.len(lengths) != list.len(pages) || list.len(cp.blob) > CHECKPOINT_BYTES {
+    if list.len(lengths) != list.len(pages) || list.len(cp.blob) > PROOF_STRIDE {
         return false
     }
     let Some(take need) = proof_pages(cp, lengths, wanted) else {
@@ -1718,17 +1681,17 @@ pub fn restore_proofs(
         if !need[i] && n == 0 {
             continue
         }
-        if n == 0 || n != lengths[i] || n > CHECKPOINT_BYTES - end {
+        if n == 0 || n != lengths[i] || n > PROOF_STRIDE - end {
             return false
         }
         end += n
     }
     for row in view cp.proofs {
-        let page = row.start / CHECKPOINT_BYTES
+        let page = row.start / PROOF_STRIDE
         if page == 0 || list.is_empty(pages[page - 1]) {
             continue
         }
-        let start = row.start % CHECKPOINT_BYTES
+        let start = row.start % PROOF_STRIDE
         let data = ir.slice_list(pages[page - 1], start, start + row.len)
         let mut ok = true
         let mut pos = 0u64
@@ -1755,9 +1718,9 @@ pub fn restore_proofs(
     }
     for i in 0u64 .. list.len(cp.proofs) {
         let start = cp.proofs[i].start
-        let page = start / CHECKPOINT_BYTES
+        let page = start / PROOF_STRIDE
         if page != 0 && !list.is_empty(pages[page - 1]) {
-            cp.proofs[i].start = offsets[page - 1] + start % CHECKPOINT_BYTES
+            cp.proofs[i].start = offsets[page - 1] + start % PROOF_STRIDE
         }
     }
     for data in pages {
@@ -1770,7 +1733,7 @@ pub fn restore_proofs(
 // unchanged declaration and copy order gives each name back by function number.
 pub fn local_page(rows: List[ProofRow]) -> Option[Bytes] {
     for row in view rows {
-        if row.start < CHECKPOINT_BYTES
+        if row.start < PROOF_STRIDE
             || row.asks
             || !list.is_empty(row.views)
             || !list.is_empty(row.lent)
@@ -1818,7 +1781,7 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
         let constants = rd_rows(data, mut pos, mut ok)
         if !ok
             || tier > HIGH
-            || start < CHECKPOINT_BYTES
+            || start < PROOF_STRIDE
             || len == 0
             || n < UNREAD_CALLS
             || n > (list.len(data) - pos) / 4 {

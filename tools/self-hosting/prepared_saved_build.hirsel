@@ -470,7 +470,7 @@ fn modified(dir: Dir, path: String) -> Option[i64] waits {
 
 /// The saved history's folder, and part of its seal. A new format takes a new name, since a kit
 /// replaces an index it cannot open.
-pub const HISTORY: String = "history.v12"
+pub const HISTORY: String = "history.v13"
 
 // Two indexes, rewritten only under the cache lock, and 256 shards of files.
 pub fn history_rel(cache: self_host.BuildCache) -> String {
@@ -849,7 +849,11 @@ const DROPPED_CHECKS: u64 = 4
 
 // Whether a row is a member's own check. Its builds and its test runs keep one row each.
 fn charge_blob(mut live: Map[String, bool], mut size: u64, blob: Blob) {
-    size = int.saturating_add(size, charge_file(mut live, blob_name(blob.0), blob.1))
+    let name = blob_name(blob.0)
+    if !map.contains(live, name) {
+        map.insert(mut live, take name, true)
+        size = int.saturating_add(size, blob.1)
+    }
 }
 
 fn charge_file(mut live: Map[String, bool], name: String, size: u64) -> u64 {
@@ -885,24 +889,10 @@ fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
                 }
             }
         },
-        SessionPages(pages) => charge_blobs(mut live, mut size, pages),
-        CheckpointProofs(pages) => {
-            for page in pages.region {
-                size = int.saturating_add(size, charge_file(mut live, region_name(page.0), page.1))
+        RegionPages(pages) => {
+            for table in view pages.tables {
+                charge_blobs(mut live, mut size, table)
             }
-            charge_blobs(mut live, mut size, pages.bodies)
-            charge_blobs(mut live, mut size, pages.files)
-            charge_blobs(mut live, mut size, pages.rows)
-            charge_blobs(mut live, mut size, pages.facts)
-            charge_blobs(mut live, mut size, pages.cold)
-            charge_blobs(mut live, mut size, pages.checked)
-            charge_blobs(mut live, mut size, pages.names)
-            charge_blobs(mut live, mut size, pages.alone)
-            charge_blobs(mut live, mut size, pages.proofs)
-            charge_blobs(mut live, mut size, pages.catalog)
-            charge_blobs(mut live, mut size, pages.plan)
-            charge_blobs(mut live, mut size, pages.image)
-            charge_blobs(mut live, mut size, pages.lowered)
         },
     }
     charge_blobs(mut live, mut size, row.members)
@@ -1012,21 +1002,26 @@ fn join_programs(
 }
 
 fn is_kept(dir: Dir, objects: Objects, blob: Blob) -> bool waits {
-    map.contains(objects, blob.0) || object_exists(dir, blob_name(blob.0))
+    if map.contains(objects, blob.0) {
+        return true
+    }
+    if let Ok(Stat(kind: File, size: n, ..)) = host.stat(dir, blob_name(blob.0)) {
+        return n == blob.1
+    }
+    false
 }
 
 fn is_check(row: Revision) -> bool {
-    let CheckpointProofs(pages) = view row.pages else {
+    let RegionPages(pages) = view row.pages else {
         return false
     }
-    !list.is_empty(pages.proofs)
+    !list.is_empty(pages.tables[PROOF_VALUES])
         && option.is_none(row.output)
-        && row.root != TEST_CHECK
-        && row.root != BUILD_CHECK
+        && row.root != SHARED_PROOFS
 }
 
 // Takes out the oldest checks of the member whose check was just put first.
-fn old_checks(mut rows: List[Revision]) -> List[Revision] {
+fn old_checks(mut rows: List[Revision], limit: u64) -> List[Revision] {
     let mut old: List[Revision] = []
     if list.is_empty(rows) || !is_check(rows[0]) {
         return take old
@@ -1040,9 +1035,9 @@ fn old_checks(mut rows: List[Revision]) -> List[Revision] {
             && is_check(rows[i])
             && !same_revision(rows[0], rows[i]) {
             list.push(mut own, i)
-            if size <= check.CHECKPOINT_BYTES && list.len(own) < KEPT_CHECKS {
+            if size <= limit && list.len(own) < KEPT_CHECKS {
                 size = int.saturating_add(size, charge_revision(mut live, rows[i]))
-                if size <= check.CHECKPOINT_BYTES {
+                if size <= limit {
                     keep += 1
                 }
             }
@@ -1054,11 +1049,57 @@ fn old_checks(mut rows: List[Revision]) -> List[Revision] {
     take old
 }
 
+fn publish_pages(
+    store: self_host.BuildCache,
+    objects: Objects,
+    mut timed: compile_stats.Sections,
+) -> Result[HostFile, String] waits {
+    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native pages"
+    let mut pending: List[Inline[u8, 32]] = []
+    for (hash, _) in objects {
+        list.push(mut pending, hash)
+    }
+    let mut retries = 0u64
+    loop {
+        for hash in pending {
+            let Some(data) = map.get(objects, hash) else {
+                return Error("missing page")
+            }
+            let name = blob_name(hash)
+            if let Ok(
+                Stat(kind: File, size: n, ..),
+            ) = host.stat(dir, clone(name)) && n == list.len(data) {
+                continue
+            }
+            publish_object(dir, name, data)?
+            compile_stats.handled(mut timed, 1, list.len(data))
+        }
+        compile_stats.leave(mut timed, "object_write")
+        compile_stats.enter(mut timed)
+        let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
+        compile_stats.leave(mut timed, "history_lock")
+        pending = []
+        for (hash, _) in objects {
+            if !object_exists(dir, blob_name(hash)) {
+                list.push(mut pending, hash)
+            }
+        }
+        if list.is_empty(pending) {
+            return Ok(take lock)
+        }
+        self_host.release_lock(take lock)
+        retries += 1
+        if retries == 4 {
+            return Error("page evicted during publication")
+        }
+        compile_stats.enter(mut timed)
+    }
+}
+
 fn commit_revision(
     store: self_host.BuildCache,
     take row: Revision,
     take pending: Objects,
-    take content: RegionObjects,
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
@@ -1086,7 +1127,7 @@ fn commit_revision(
     let mut total = 0u64
     let mut others: List[TestProgram] = []
     let mut known: Map[Inline[u8, 32], bool] = map.new()
-    let mut objects = take pending
+    let objects = take pending
     for other in view candidates {
         if other.identity == row.identity {
             for member in other.members {
@@ -1101,16 +1142,9 @@ fn commit_revision(
         }
     }
     let mut row = take row
-    if let CheckpointProofs(pages) = view row.pages {
-        for page in pages.lowered {
-            if !map.contains(objects, page.0) && !object_exists(dir, blob_name(page.0)) {
-                return Error("a retained lowering page was evicted")
-            }
-        }
-    }
     join_programs(dir, objects, mut row, take others, known)
     list.insert(mut candidates, 0, take row)
-    let mut dropped = old_checks(mut candidates)
+    let mut dropped = old_checks(mut candidates, capacity)
     let mut full = false
     for take entry in candidates {
         if full || !list.is_empty(rows) && same_revision(rows[0], entry) {
@@ -1150,79 +1184,16 @@ fn commit_revision(
     } else {
         compile_stats.leave(mut timed, "history_write")
         compile_stats.enter(mut timed)
-        for (hash, (carried, data)) in content {
-            let name = region_name(hash)
-            if !map.contains(live, name) {
-                continue
-            }
-            // The reader already verified carried pages. A concurrent
-            // eviction can still require us to put the object back.
-            if carried {
-                if let Ok(
-                    Stat(kind: File, size: n, ..),
-                ) = host.stat(dir, clone(name)) && n == list.len(data) {
-                    continue
-                }
-            }
-            publish_object(dir, name, data)?
-            compile_stats.handled(mut timed, 1, list.len(data))
-        }
-        let mut missing: List[Blob] = []
-        let mut skip: List[Inline[u8, 32]] = []
-        for (hash, data) in objects {
-            let name = blob_name(hash)
-            if !map.contains(live, name) || object_exists(dir, clone(name)) {
-                list.push(mut skip, hash)
-                continue
-            }
-            list.push(mut missing, (hash, list.len(data)))
-            compile_stats.handled(mut timed, 1, list.len(data))
-        }
-        for hash in skip {
-            let _ = map.remove(mut objects, hash)
-        }
-        let master = view store.master
-        let scope = history_scope()
-        let limit = cache_auth.MAX_PACK_BYTES
-        let mut at = 0u64
-        while at < list.len(missing) {
-            let start = at
-            let width = native.par_width(list.len(missing) - start, None)
-            at += 1
-            let mut room = 8388608u64
-            while at - start < width && missing[at].1 <= room {
-                room -= missing[at].1
-                at += 1
-            }
-            let sealed = native.par_map(
-                at - start,
-                scoped fn(w: u64) -> Bytes {
-                    let hash = missing[start + w].0
-                    let Some(data) = map.get(objects, hash) else {
-                        return []
+        if let RegionPages(index) = view rows[0].pages {
+            for table in view index.tables {
+                for page in table {
+                    if !is_kept(dir, objects, page) {
+                        return Error("a retained page was evicted")
                     }
-                    let key = cache_auth.inline32_to_bytes(hash)
-                    match cache_auth.seal_record(master, scope, key, data, limit) {
-                        Ok(take raw) => take raw,
-                        Error(_) => [],
-                    }
-                },
-            )
-            for i in start .. at {
-                let hash = missing[i].0
-                let name = blob_name(hash)
-                let Some(take data) = map.remove(mut objects, hash) else {
-                    return Error("missing native object")
-                }
-                if let Some(rows) = view sealed && !list.is_empty(rows[i - start]) {
-                    drop(take data)
-                    publish_object(dir, clone(name), rows[i - start])?
-                } else {
-                    write_record(store, dir, name, cache_auth.inline32_to_bytes(hash), data)?
                 }
             }
         }
-        compile_stats.leave(mut timed, "object_write")
+        compile_stats.leave(mut timed, "object_verify")
         compile_stats.enter(mut timed)
         let kept = list.len(rows)
         let mut encoded: Bytes = []
@@ -1241,29 +1212,16 @@ fn commit_revision(
     Ok(())
 }
 
-fn empty_pages() -> CheckpointPages {
-    CheckpointPages(
-        region: [],
-        guard: [0; 8],
-        bodies: [],
-        checked: [],
-        names: [],
-        files: [],
-        facts: [],
-        rows: [],
-        cold: [],
-        expanded: 0,
-        alone: [],
-        proofs: [],
-        catalog: [],
-        plan: [],
-        image: [],
-        lowered: [],
-    )
+fn empty_pages() -> PageDirectory {
+    let mut tables: List[List[Blob]] = []
+    for _ in 0u64 .. TABLE_COUNT {
+        list.push(mut tables, [])
+    }
+    PageDirectory(guard: [0; 8], local_rows: false, tables: take tables)
 }
 
 pub opaque type HeldCheck {
-    pages: CheckpointPages,
+    pages: PageDirectory,
     bodies: BodyHashes,
     files: BodyHashes,
     matching: List[bool],
@@ -1286,7 +1244,7 @@ pub fn no_held_check() -> HeldCheck {
 
 // Compare before lowering so the old proof rows and headers can be released.
 pub fn retain_check(mut held: HeldCheck, take prior: check.Checkpoint, made: check.Checkpoint) {
-    if list.is_empty(held.pages.checked)
+    if list.is_empty(held.pages.tables[OUTLINE])
         || !list.is_empty(prior.blob)
         || list.is_empty(prior.proofs) && option.is_none(prior.patched) {
         return
@@ -1351,7 +1309,6 @@ fn save_using(
     compile_stats.enter(mut timed)
     let (take members, take facts) = take saved
     let mut objects: Objects = map.new()
-    let mut content: RegionObjects = map.new()
     let mut row = Revision(
         writer: writer_identity(),
         identity: clone(identity),
@@ -1402,16 +1359,7 @@ fn save_using(
             take checkpoint,
             take lowering,
             alone,
-        ) => add_proofs(
-            mut content,
-            mut objects,
-            take checkpoint,
-            take lowering,
-            alone,
-            held,
-            mut notes,
-            mut timed,
-        ),
+        ) => add_proofs(mut objects, take checkpoint, take lowering, alone, held, mut timed),
         TestRevision(tag, seen, base) => {
             let codec: std.codec.Codec[native.ProgramProofs] = std.codec.of()
             let mut data: Bytes = []
@@ -1431,13 +1379,7 @@ fn save_using(
             if !add_lowering(mut objects, mut pages, take lowering, mut timed) {
                 return Error("cannot encode native lowering")
             }
-            CheckpointProofs(take pages)
-        },
-        SessionRevision(bodies) => {
-            let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
-            let mut data: Bytes = []
-            std.codec.encode(codec, mut data, bodies) ?=> |_| "cannot encode native checkpoint"
-            SessionPages(add_pages(mut objects, data))
+            RegionPages(take pages)
         },
     }
     drop(take held)
@@ -1449,9 +1391,8 @@ fn save_using(
     }
     compile_stats.leave(mut timed, "history_encode")
     compile_stats.enter(mut timed)
-    let lock = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true)?
-    compile_stats.leave(mut timed, "history_lock")
-    let result = commit_revision(store, take row, take objects, take content, mut notes, mut timed)
+    let lock = publish_pages(store, objects, mut timed)?
+    let result = commit_revision(store, take row, take objects, mut notes, mut timed)
     self_host.release_lock(take lock)
     take result
 }
@@ -1463,8 +1404,7 @@ type SavedCheck {
     proofs: check.Checkpoint,
 }
 
-// The root of the one row that all test runs of a member share, which no source has.
-const TEST_CHECK: String = "test"
+const SHARED_PROOFS: String = "proofs"
 
 fn saved_check(launcher: Launcher, owner: String, wanted: bool) -> SavedCheck waits {
     let mut saved = SavedCheck(store: None, loaded: false, proofs: check.no_checkpoint())
@@ -1494,7 +1434,7 @@ fn load_check(
     saved.loaded = true
     if let Some((store, identity)) = view saved.store {
         let rows = revisions(store, identity, driver_call.OTHER_CHECKS, mut stats.sections)
-        let (_, take facts) = prior_check_revision(store, rows, "", next, true, mut stats)
+        let (_, take facts) = prior_check_revision(store, rows, "", next, mut stats)
         if let CheckpointRevision(take proofs, _, _) = take facts {
             saved.proofs = take proofs
         }
@@ -1524,7 +1464,7 @@ fn keep_check(
     let _ = save_revision(
         store,
         identity,
-        TEST_CHECK,
+        SHARED_PROOFS,
         None,
         (no_pages(), take facts),
         None,
@@ -1755,12 +1695,9 @@ pub fn prior_revision(
     if let Some(identity) = view checks && !checking {
         prior_build_revision(store, own, identity, root, next, mut stats)
     } else {
-        prior_check_revision(store, own, root, next, option.is_some(checks), mut stats)
+        prior_check_revision(store, own, root, next, mut stats)
     }
 }
-
-// The root of the one row that all builds of a member share, which no source has.
-const BUILD_CHECK: String = "build"
 
 /// What builds saved, for a build that must leave no trace of itself there. Nothing here writes.
 pub opaque type SavedReads {
@@ -1822,10 +1759,10 @@ pub fn last_build_check(
     mut stats: compile_stats.CheckStats,
 ) -> Option[check.Checkpoint] waits {
     let rows = revisions(store, checks, driver_call.OTHER_CHECKS, mut stats.sections)
-    if list.len(rows) != 1 || rows[0].root != BUILD_CHECK {
+    if list.len(rows) != 1 || rows[0].root != SHARED_PROOFS {
         return None
     }
-    let CheckpointProofs(pages) = view rows[0].pages else {
+    let RegionPages(pages) = view rows[0].pages else {
         return None
     }
     compile_stats.enter(mut stats.sections)
@@ -1851,7 +1788,11 @@ pub fn prior_code(
     compile_stats.enter(mut timed)
     let at = nearest(store, own, root, next, mut timed)
     compile_stats.leave(mut timed, "body_hash_read")
-    let take lowering = saved_lowering(store, own[at], next, mut timed)
+    let lowering = if store.lent {
+        saved_lowering(store, own, Some(at), next.guard, mut timed)
+    } else {
+        native.no_lowering()
+    }
     (at, take lowering)
 }
 
@@ -1872,13 +1813,8 @@ fn prior_build_revision(
         chosen = Some(at)
         lowering = take saved
     }
-    let mut rows = revisions(store, checks, driver_call.OTHER_CHECKS, mut stats.sections)
-    compile_stats.enter(mut stats.sections)
-    if let Some(at) = kept_build(store, rows, next, mut stats.sections) {
-        rows = [list.remove(mut rows, at)]
-    }
-    compile_stats.leave(mut stats.sections, "body_hash_read")
-    let (_, take facts) = prior_check_revision(store, rows, "", next, true, mut stats)
+    let rows = revisions(store, checks, driver_call.OTHER_CHECKS, mut stats.sections)
+    let (_, take facts) = prior_check_revision(store, rows, "", next, mut stats)
     let mut proofs = check.no_checkpoint()
     if let CheckpointRevision(take saved, _, _) = take facts {
         proofs = take saved
@@ -1886,30 +1822,6 @@ fn prior_build_revision(
         return (None, UncheckedRevision)
     }
     (chosen, CheckpointRevision(take proofs, take lowering, []))
-}
-
-// The row of the member's last build, unless an eighth of the bodies are new to it. In a check of
-// the same sources with the tests, a name can stand for more, so its proofs are accepted one by
-// one, at about the cost of checking that many bodies.
-fn kept_build(
-    store: self_host.BuildCache,
-    rows: List[Revision],
-    next: check.Checkpoint,
-    mut timed: compile_stats.Sections,
-) -> Option[u64] waits {
-    for i in 0u64 .. list.len(rows) {
-        if let CheckpointProofs(pages) = view rows[i].pages && rows[i].root == BUILD_CHECK {
-            let take bodies = read_hashes(store, pages, mut timed)?
-            let wanted = wanted_bodies(next)
-            let count = map.len(wanted)
-            return if in_common(wanted, bodies) >= count - count / 8 {
-                Some(i)
-            } else {
-                None
-            }
-        }
-    }
-    None
 }
 
 /// Keeps the proofs of a build's check beside those of the member's other checks. A build that
@@ -1939,7 +1851,7 @@ pub fn keep_build_check(
     let _ = save_using(
         store,
         checks,
-        BUILD_CHECK,
+        SHARED_PROOFS,
         None,
         (no_pages(), take facts),
         None,
@@ -1968,7 +1880,7 @@ fn test_code_store(
     if !driver_call.owned_store(store) {
         return None
     }
-    let mut key = clone(b"hirsel.test.code.v1")
+    let mut key = history_scope()
     // The writer and the target. The sources, options and grants are in each function's key.
     list.append(mut key, parts[0])
     list.append(mut key, parts[1])
@@ -2006,10 +1918,10 @@ fn in_common(wanted: Map[Inline[u32, 8], bool], saved: BodyHashes) -> u64 {
 
 fn read_hashes(
     store: self_host.BuildCache,
-    row: CheckpointPages,
+    row: PageDirectory,
     mut timed: compile_stats.Sections,
 ) -> Option[BodyHashes] waits {
-    read_keys(store, row.bodies, mut timed)
+    read_keys(store, row.tables[INPUT_KEYS], mut timed)
 }
 
 const KEY_COUNT: u64 = 512
@@ -2080,12 +1992,15 @@ pub fn ready_proofs(
     store: self_host.BuildCache,
     mut cp: check.Checkpoint,
     next: check.Checkpoint,
-    lowering: native.Lowering,
+    deferred: List[bool],
     mut held: HeldCheck,
     mut timed: compile_stats.Sections,
 ) -> bool waits {
-    if list.is_empty(held.pages.checked) {
+    if list.is_empty(held.pages.tables[OUTLINE]) {
         return true
+    }
+    if !request_ranges(store, held.pages, mut cp, next, mut timed) {
+        return false
     }
     if cp.build == next.build
         && cp.context == next.context
@@ -2093,15 +2008,12 @@ pub fn ready_proofs(
         && !list.is_empty(next.texts)
         && cp.texts == next.texts
         && list.len(cp.bodies) == list.len(next.bodies)
-        && (list.is_empty(held.pages.cold) || !list.is_empty(native.deferred_bodies(lowering))) {
+        && (list.is_empty(held.pages.tables[BODY_VALUES]) || !list.is_empty(deferred)) {
         return true
     }
-    let ok = (
-        held.pages.expanded != LOCAL_PAGES
-            || read_row_pages(store, held.pages, mut cp, false, mut timed)
-    )
-        && read_names(store, held.pages.names, mut cp, mut timed)
-        && read_cold(store, held.pages.cold, mut cp, [], mut timed)
+    let ok = (!held.pages.local_rows || read_row_pages(store, held.pages, mut cp, false, mut timed))
+        && read_names(store, held.pages.tables[DECLARATIONS], mut cp, mut timed)
+        && read_cold(store, held.pages.tables[BODY_VALUES], mut cp, [], mut timed)
     held = no_held_check()
     ok
 }
@@ -2113,7 +2025,7 @@ pub fn restore_columns(
     wanted: List[bool],
     mut timed: compile_stats.Sections,
 ) -> bool waits {
-    if list.is_empty(held.pages.cold) {
+    if list.is_empty(held.pages.tables[BODY_VALUES]) {
         return true
     }
     let Some(store) = view storage else {
@@ -2121,7 +2033,7 @@ pub fn restore_columns(
     }
     // Loading columns changes page-relative offsets.
     held.matching = []
-    read_cold(store, held.pages.cold, mut cp, wanted, mut timed)
+    read_cold(store, held.pages.tables[BODY_VALUES], mut cp, wanted, mut timed)
 }
 
 fn bytes_held(pages: List[Blob]) -> u64 {
@@ -2140,21 +2052,13 @@ fn prepare_save(
     mut timed: compile_stats.Sections,
 ) -> bool waits {
     if !list.is_empty(reuse.matching) {
-        let mut live = 0u64
-        for row in view cp.proofs {
-            live += row.len
-        }
-        let held = list.len(cp.blob) + bytes_held(reuse.pages.cold)
-        if held <= live + live / 8
-            && held < check.CHECKPOINT_BYTES
-            && list.len(reuse.pages.proofs) < 128 {
-            return true
-        }
+        return true
     }
-    if list.is_empty(cp.names.rows) && !read_names(store, reuse.pages.names, mut cp, mut timed) {
+    if list.is_empty(cp.names.rows)
+        && !read_names(store, reuse.pages.tables[DECLARATIONS], mut cp, mut timed) {
         return false
     }
-    if !read_cold(store, reuse.pages.cold, mut cp, [], mut timed) {
+    if !read_cold(store, reuse.pages.tables[BODY_VALUES], mut cp, [], mut timed) {
         return false
     }
     reuse = no_held_check()

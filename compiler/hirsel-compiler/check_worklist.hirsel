@@ -3,7 +3,7 @@ type Rounds {
     tys: List[types.TypeRow],
     generic: Instances,
     work: LookupWork,
-    headers: HeaderCache,
+    headers: HeaderPass,
     entered: List[bool],
     settled: List[bool],
     idx: RevIndex
@@ -24,7 +24,7 @@ fn first_round() -> Rounds {
 }
 
 // Why the text outside the ordinary bodies differs from what the saved facts were learned of.
-fn outline_differs(next: Checkpoint, prior: Checkpoint) -> Option[String] {
+pub fn outline_differs(next: Checkpoint, prior: Checkpoint) -> Option[String] {
     if list.len(next.texts) != list.len(prior.texts) {
         return Some("file_set_changed")
     }
@@ -110,7 +110,7 @@ fn save_contributions(
         }
         if let Some(row) = view selected {
             let kept = replace(mut r.values, ir.empty_list())
-            let values = if list.is_empty(kept) {
+            let values = if list.is_empty(kept) || map.len(c.ranges) > 0 || c.dynamic_bounds {
                 pack_values(m, c, row)
             } else {
                 take kept
@@ -387,6 +387,8 @@ fn joined_facts(
 // `whole` there are none.
 type KeptValues {
     whole: bool,
+    kernels: bool,
+    bounds: Digest,
     rows: List[KeptWords],
     buffers: List[Bytes]
 }
@@ -397,7 +399,7 @@ type KeptWords {
 }
 
 fn no_values() -> KeptValues {
-    KeptValues(whole: false, rows: [], buffers: [])
+    KeptValues(whole: false, kernels: false, bounds: [0; 8], rows: [], buffers: [])
 }
 
 // The values that the earlier build found, when no constant runs a changed body. No declaration
@@ -419,16 +421,26 @@ fn kept_values(
     let mut run: List[bool] = ir.empty_list()
     ir.fill(mut run, list.len(m.functions), false)
     constants_name(m, c, mut run)
-    if folds(saved.facts, run, saved.head.dropped, changed_bodies(r, list.len(run))) {
+    let changed = changed_bodies(r, list.len(run))
+    if folds(saved.facts, run, saved.head.dropped, changed) {
         return no_values()
     }
     let Some(take part) = facts_part(r.previous.facts, VALUES_PART) else {
         return no_values()
     }
-    let Some(take found) = unpack_values(m, c, entry, part) else {
+    let Some(mut found) = unpack_values(m, c, entry, part) else {
         return no_values()
     }
-    r.values = take part
+    // Kernel rules inspect callees too. A changed path must first change
+    // a body in the old closure, including any reachable drop code.
+    for i in 0u64 .. list.len(run) {
+        let f = view m.functions[i]
+        run[i] = (f.private_kernel || f.secret_fn) && !signature_only(f)
+    }
+    found.kernels = !folds(saved.facts, run, saved.head.dropped, changed)
+    if found.bounds == [0; 8] && map.len(c.ranges) == 0 {
+        r.values = take part
+    }
     take found
 }
 
@@ -468,6 +480,7 @@ fn pack_values(m: source.syntax.Module, c: Ctx, entry: MemberEntry) -> Bytes {
     }
     let mut buf: Bytes = ir.empty_list()
     put_digest(mut buf, seal_budgets(entry))
+    put_digest(mut buf, construction_key(c))
     put_var(mut buf, map.len(places))
     ir.extend(mut buf, buffers)
     ir.extend(mut buf, rows)
@@ -485,6 +498,7 @@ fn unpack_values(
     if rd_digest(buf, mut pos, mut ok) != seal_budgets(entry) {
         return None
     }
+    let bounds = rd_digest(buf, mut pos, mut ok)
     let mut buffers: List[Bytes] = ir.empty_list()
     for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
         ir.push(mut buffers, par_rd_bytes(buf, mut pos, mut ok))
@@ -509,7 +523,13 @@ fn unpack_values(
     if !ok || pos != list.len(buf) {
         return None
     }
-    Some(KeptValues(whole: true, rows: take rows, buffers: take buffers))
+    Some(KeptValues(
+        whole: true,
+        kernels: false,
+        bounds: bounds,
+        rows: take rows,
+        buffers: take buffers,
+    ))
 }
 
 // A resumed build has the same declarations, copies and order. Only function literals
@@ -577,7 +597,7 @@ fn restore_numbering(
     Some((take names, SourceNumbers(numbers: take numbers, rows: take rows)))
 }
 
-fn begin_headers(m: source.syntax.Module, c: Ctx, mut s: Session, mut headers: HeaderCache) {
+fn begin_headers(m: source.syntax.Module, c: Ctx, mut s: Session, mut headers: HeaderPass) {
     if option.is_some(headers.counts) {
         return
     }
@@ -586,34 +606,36 @@ fn begin_headers(m: source.syntax.Module, c: Ctx, mut s: Session, mut headers: H
         headers.loans = opening_loans(s.recording.previous, s.recording.next, mut s.stats.sections)
     }
     let contained = !list.is_empty(c.contained_kinds)
-    let saved = replace(mut s.recording.saved_headers, ir.empty_list())
     let alone = s.recording.whole || s.recording.resident
     if s.recording.resident && list.is_empty(s.recording.templates.states) {
         ir.fill(mut s.recording.templates.states, c.generic.functions, UNCHECKED)
     }
-    if !list.is_empty(saved) {
+    if s.recording.handover.made {
         compile_stats.enter(mut s.stats.sections)
-        let found = receive_saved(
+        let from = replace(mut s.recording.handover, no_handover())
+        let exact = list.is_empty(from.homes)
+        let why = open_header_group(
             m,
             own,
             s.recording.next,
             contained,
+            take from,
             alone,
-            take saved,
+            mut s.recording.handed,
             mut headers,
         )
-        compile_stats.leave(
-            mut s.stats.sections,
-            if option.is_none(found) {
-                "headers_anew_rows"
+        let label = match why {
+            Some(x) => ir.cat2("headers_anew_", x),
+            None => if !exact {
+                "headers_handed"
             } else if headers.handed.bodies {
                 "headers_saved"
             } else {
                 "headers_saved_alone"
             },
-        )
-        if let Some(take handed) = found {
-            s.recording.handed = take handed
+        }
+        compile_stats.leave(mut s.stats.sections, label)
+        if exact && option.is_none(why) {
             return
         }
     }
@@ -622,17 +644,6 @@ fn begin_headers(m: source.syntax.Module, c: Ctx, mut s: Session, mut headers: H
         headers.log.on = true
         headers.log.bodies = true
     }
-    if !s.recording.handover.made {
-        return
-    }
-    compile_stats.enter(mut s.stats.sections)
-    let from = replace(mut s.recording.handover, no_handover())
-    let why = receive_headers(m, own, s.recording.next, contained, take from, mut headers)
-    let label = match why {
-        Some(x) => ir.cat2("headers_anew_", x),
-        None => "headers_handed"
-    }
-    compile_stats.leave(mut s.stats.sections, label)
 }
 
 // After a header pass. True when what was handed over does not fit, so that the check has to start
@@ -641,7 +652,7 @@ fn end_headers(
     m: source.syntax.Module,
     c: Ctx,
     mut s: Session,
-    mut headers: HeaderCache,
+    mut headers: HeaderPass,
     failed: bool,
 ) -> bool {
     if !failed && headers.loans.record && list.len(c.borrow_contracts) >= c.generic.functions {
@@ -696,14 +707,12 @@ fn end_headers(
             take log,
         )
         if s.recording.resident && s.recording.handed.made {
-            s
-                .headers = HeldHeaders(
-                outline: replace(mut s.recording.next, no_checkpoint()),
-                rows: replace(mut s.recording.handed.rows, ir.empty_list()),
-                fits: true,
-                refused: ir.dup(s.recording.templates.refused),
-                asking: take asking,
-            )
+            save_header_group(s.header_outline, mut s.recording.next, s.recording.handed.rows)
+            s.header_outline = replace(mut s.recording.next, no_checkpoint())
+            s.header_fits = !list.is_empty(s.header_outline.header_group.ranges)
+            s.header_refused = ir.dup(s.recording.templates.refused)
+            s.header_asking = take asking
+            s.recording.handed = no_handover()
         }
         compile_stats.leave(mut s.stats.sections, "headers_sealed")
     }
