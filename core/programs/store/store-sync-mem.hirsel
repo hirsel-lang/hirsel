@@ -438,17 +438,17 @@ fn memory_run_direct[E: inert, R, A](
             Error(Full(problem)) => return RolledBack(Refused(problem)),
             Error(take problem) => return DraftFault(take problem),
         }
-        let skipped = prepared.can_skip
-            && pages.data_row_count(prepared.ops) == 0
-            && pages.data_row_count(prepared.stream_ops) == 0
-            && option.is_none(prepared.keyed)
-        prepared.skipped = skipped
-        if !skipped && framed {
-            match encode_memory_prepared_frame(db, head.roots.collections, ci, mut prepared) {
-                Ok(take raw) => {
-                    prepared.frame = Some(Detached(take raw))
-                },
-                Error(problem) => return RolledBack(Refused(Allocation(problem))),
+        if option.is_some(prepared.keyed) {
+            prepared.disposition = PrepareCommit
+        }
+        if let PrepareCommit = prepared.disposition {
+            if framed {
+                match encode_memory_prepared_frame(db, head.roots.collections, ci, mut prepared) {
+                    Ok(take raw) => {
+                        prepared.frame = Some(Detached(take raw))
+                    },
+                    Error(problem) => return RolledBack(Refused(Allocation(problem))),
+                }
             }
         }
     }
@@ -566,51 +566,6 @@ fn memory_run_inner[E: inert, R, A](
     }
 }
 
-fn memory_materialize_inline(mut db: MemoryDb, mut draft: RanDraft) -> Result[(), Error] {
-    if let MaterializedRan(_) = view draft.pages {
-        return Ok(())
-    }
-    let base = pages.holder_heads(db.holders)[0].roots
-    let mut roots = pages.share_roots(base)
-    let InlineRan(take inline_plan) = replace(mut draft.pages, NoRanPages) else {
-        draft.pages = MaterializedRan(box.new(take roots))
-        return Ok(())
-    }
-    let mut reserves = empty_inline_reserves()
-    draft.keep_slots = page_layout.inline_preserves_slots(inline_plan.data)
-    (
-        types
-            .capacity(txn.reserve_inline_tree(
-            mut roots.collections,
-            inline_plan.data,
-            mut reserves.data,
-        ))
-    )?
-    (
-        types
-            .capacity(txn.reserve_stream_pages(
-            mut roots.streams,
-            inline_plan.streams,
-            mut reserves.streams,
-        ))
-    )?
-    txn.install_inline_tree(
-        mut roots.collections,
-        inline_plan.data,
-        mut reserves.data,
-        draft.edits,
-        draft.order,
-    )
-    txn.install_stream_pages(
-        mut roots.streams,
-        inline_plan.streams,
-        mut reserves.streams,
-        draft.replies,
-    )
-    draft.pages = MaterializedRan(box.new(take roots))
-    Ok(())
-}
-
 fn memory_prepare_directory(
     mut db: MemoryDb,
     mut draft: RanDraft,
@@ -621,9 +576,9 @@ fn memory_prepare_directory(
         _ => false,
     }
     if insert {
-        memory_materialize_inline(mut db, mut draft)?
+        materialize_inline(pages.holder_heads(db.holders)[0].roots, mut draft)?
     }
-    if let MaterializedRan(roots) = view draft.pages {
+    if let MaterializedRan(held) = view draft.pages {
         if !draft.keep_slots && pages.data_row_count(draft.edits) != 0 {
             let head = pages.holder_heads(db.holders)[0]
             let patched = manifest.disk_allocation(
@@ -631,7 +586,7 @@ fn memory_prepare_directory(
                     Ok(head_directory.patch(
                         head.bank,
                         head.roots.collections.root,
-                        roots.collections.root,
+                        held.roots.collections.root,
                         draft.edits,
                     ))
                 },
@@ -670,7 +625,7 @@ fn memory_prepare_directory(
 }
 
 type MemoryDraftCommit =
-    MemoryDraftCommitted(Ticket, Option[CallInfo], List[Read], Option[Bytes])
+    MemoryDraftCommitted(Ticket, CallInfo, List[Read], Option[Bytes])
     | MemoryDraftRefused(StoreCapacity)
 
 fn memory_commit_draft(
@@ -678,20 +633,6 @@ fn memory_commit_draft(
     framed: bool,
     take draft_in: RanDraft,
 ) -> Result[MemoryDraftCommit, Error] {
-    if draft_in.skipped {
-        let txn.RanDraft(reads: take seen, ..) = take draft_in
-        let seq = if framed {
-            db.frame_seq
-        } else {
-            db.accounting.changes
-        }
-        let ticket = Ticket(
-            store: db.store,
-            open: MemoryOpen,
-            mark: Journal(seq, 0, pages.holder_heads(db.holders)[0].head),
-        )
-        return Ok(MemoryDraftCommitted(ticket, None, take seen, None))
-    }
     if draft_in.admits_rows && draft_in.live > db.accounting.ceiling {
         return Ok(MemoryDraftRefused(Resident(Capacity(
             requested: draft_in.live,
@@ -765,7 +706,7 @@ fn memory_commit_draft(
         ..,
     ) = take draft
     if let MaterializedRan(take candidate_box) = take ran_pages {
-        let candidate = box.unbox(take candidate_box)
+        let txn.MaterializedRanPages(roots: take candidate, ..) = box.unbox(take candidate_box)
         let bank = match take directory {
             ReplaceDirectory(take built) => Some(take built),
             _ => None,
@@ -791,7 +732,7 @@ fn memory_commit_draft(
         open: MemoryOpen,
         mark: Journal(sent_sequence, 0, pages.holder_heads(db.holders)[0].head),
     )
-    Ok(MemoryDraftCommitted(commit_ticket, Some(ci), take seen, take exported))
+    Ok(MemoryDraftCommitted(commit_ticket, ci, take seen, take exported))
 }
 
 fn memory_commit_ran[R, A](
@@ -799,27 +740,43 @@ fn memory_commit_ran[R, A](
     framed: bool,
     take ran: Ran[R, A],
 ) -> Result[MemoryCommit[R, A], Error] {
-    let txn.Ran(value: take value, draft: take draft) = take ran
-    match memory_commit_draft(mut db, framed, take draft)? {
-        MemoryDraftCommitted(commit_ticket, info, take seen, take exported) => {
-            let outcome: Outcome[R, A] = match option.unwrap(take value) {
-                Ok(
-                    take v,
-                ) => Committed(Done(
-                    value: take v,
-                    ticket: commit_ticket,
-                    info: info,
+    match take ran {
+        RanSkipped(take value, take seen) => {
+            let seq = if framed {
+                db.frame_seq
+            } else {
+                db.accounting.changes
+            }
+            let ticket = Ticket(
+                store: db.store,
+                open: MemoryOpen,
+                mark: Journal(seq, 0, pages.holder_heads(db.holders)[0].head),
+            )
+            Ok(MemoryCommit(
+                outcome: Committed(Done(
+                    value: take value,
+                    ticket: ticket,
+                    info: None,
                     reads: take seen,
                 )),
-                Error(take a) => if option.is_none(info) {
-                    fail("store: skipped commit must return Ok")
-                } else {
-                    Aborted(Undone(value: take a, ticket: Some(commit_ticket)))
-                },
-            }
-            Ok(MemoryCommit(outcome: take outcome, frame: take exported))
+                frame: None,
+            ))
         },
-        MemoryDraftRefused(problem) => Ok(MemoryCommit(outcome: Refused(problem), frame: None)),
+        RanCommit(
+            take value,
+            take draft,
+        ) => match memory_commit_draft(mut db, framed, take draft)? {
+            MemoryDraftCommitted(
+                ticket,
+                ci,
+                take seen,
+                take exported,
+            ) => Ok(MemoryCommit(
+                outcome: committed_outcome(take value, ticket, ci, take seen),
+                frame: take exported,
+            )),
+            MemoryDraftRefused(problem) => Ok(MemoryCommit(outcome: Refused(problem), frame: None)),
+        },
     }
 }
 

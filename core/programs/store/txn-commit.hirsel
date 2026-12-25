@@ -460,8 +460,11 @@ fn visit_materialized_edit(
     ))
 }
 
+pkg type StreamDeferral = StreamsReady | StreamsDeferred
+
 pkg type MaterializedPages {
-    roots: Option[pages.Roots],
+    roots: pages.Roots,
+    streams: StreamDeferral,
     plan: Option[pager.TieredWritePlan]
 }
 
@@ -470,7 +473,35 @@ pkg type PreparedPages =
     | InlinePrepared(InlineDraft)
     | MaterializedPrepared(Box[MaterializedPages])
 
-pkg type RanPages = NoRanPages | InlineRan(InlineDraft) | MaterializedRan(Box[pages.Roots])
+pkg type MaterializedRanPages {
+    roots: pages.Roots,
+    streams: StreamDeferral
+}
+
+pkg type RanPages = NoRanPages | InlineRan(InlineDraft) | MaterializedRan(Box[MaterializedRanPages])
+
+pkg fn inline_stream_deferral(plan: InlineDraft) -> StreamDeferral noalloc {
+    match view plan.streams {
+        DeferredStreams => StreamsDeferred,
+        InlineStreams(..) => StreamsReady,
+        MaterializedStreams(_) => StreamsReady,
+    }
+}
+
+pkg fn stream_deferral(state: RanPages) -> StreamDeferral noalloc {
+    match view state {
+        NoRanPages => StreamsReady,
+        InlineRan(plan) => inline_stream_deferral(plan),
+        MaterializedRan(held) => held.streams,
+    }
+}
+
+pkg fn streams_deferred(state: RanPages) -> bool noalloc {
+    match stream_deferral(state) {
+        StreamsDeferred => true,
+        StreamsReady => false,
+    }
+}
 
 pkg fn is_inline_ran(pages_state: RanPages) -> bool noalloc {
     match view pages_state {
@@ -478,6 +509,8 @@ pkg fn is_inline_ran(pages_state: RanPages) -> bool noalloc {
         _ => false,
     }
 }
+
+pkg type PreparedDisposition = PrepareReadOnly | PrepareCommit
 
 // Storage edits and publication state for a body whose outcome can commit.
 pkg type Prepared {
@@ -491,12 +524,10 @@ pkg type Prepared {
     frame_tail: u64,
     stream_ops: pages.DataRows,
     window_commit: Option[WindowCommit],
-    deferred_streams: bool,
     keyed: Option[Box[format.KeyedDraft]],
     first_stamp: u64,
     admits_data: bool,
-    can_skip: bool,
-    skipped: bool
+    disposition: PreparedDisposition
 }
 
 pkg type PreparedPool = core.Cell[Option[Box[Prepared]]]
@@ -513,12 +544,10 @@ fn vacant_prepared() -> Prepared {
         frame_tail: pages.NO_FRAME_TAIL,
         stream_ops: pages.new_data_rows(),
         window_commit: None,
-        deferred_streams: false,
         keyed: None,
         first_stamp: 0,
         admits_data: false,
-        can_skip: false,
-        skipped: false,
+        disposition: PrepareCommit,
     )
 }
 
@@ -675,8 +704,16 @@ pkg fn seal_prepared[Event: inert + shareable + send](
         Some(
             take r,
         ) => MaterializedPrepared(box
-            .new(MaterializedPages(roots: Some(box.unbox(take r)), plan: None))),
+            .new(MaterializedPages(roots: box.unbox(take r), streams: StreamsReady, plan: None))),
         None => NoPreparedPages,
+    }
+    let disposition = if returned_ok
+        && !saw_info
+        && pages.data_row_count(tx.owned.ops.rows) == 0
+        && pages.data_row_count(tx.owned.stream_ops.rows) == 0 {
+        PrepareReadOnly
+    } else {
+        PrepareCommit
     }
     let draft = Prepared(
         pages: take pages_state,
@@ -689,12 +726,10 @@ pkg fn seal_prepared[Event: inert + shareable + send](
         frame_tail: tx.owned.frame_tail,
         stream_ops: replace(mut tx.owned.stream_ops.rows, pages.new_data_rows()),
         window_commit: replace(mut tx.owned.window_commit, None),
-        deferred_streams: false,
         keyed: replace(mut tx.owned.keyed, None),
         first_stamp: first_stamp,
         admits_data: admits_data,
-        can_skip: returned_ok && !saw_info,
-        skipped: false,
+        disposition: disposition,
     )
     if let Some(slot) = pool {
         let mut held = option.unwrap(cell.replace(slot, None))
@@ -715,7 +750,6 @@ pkg type RanDraft[Info, Event] {
     order: format.DataOrder,
     replies: pages.DataRows,
     window_commit: Option[WindowCommit],
-    deferred_streams: bool,
     stream_callers: List[Bytes],
     keyed: Option[Box[format.KeyedDraft]],
     first_stamp: u64,
@@ -726,16 +760,17 @@ pkg type RanDraft[Info, Event] {
     live: u64,
     exact: bool,
     admits_rows: bool,
-    skipped: bool,
     frame: Option[format.DraftFrame],
     info: Info,
     reads: List[Event]
 }
 
-pkg type Ran[R, A, Info, Event] {
-    value: Option[Result[R, A]],
-    draft: RanDraft[Info, Event]
-}
+pkg type Ran[
+    R,
+    A,
+    Info,
+    Event,
+] = RanSkipped(R, List[Event]) | RanCommit(Result[R, A], RanDraft[Info, Event])
 
 // Latched: the attempt's latch was set, so its result, writes, reads and
 // issued ids are discarded and the driver serves or refuses the stop.
@@ -758,7 +793,7 @@ pkg type Finished[
     | DraftFault(Failure)
     | Drifted(String, List[(u32, u32)])
 
-pkg fn prepared_into_draft[Info, Event](
+fn prepared_into_draft[Info, Event](
     take ci: Info,
     take draft: Prepared,
     take seen: List[Event],
@@ -772,11 +807,9 @@ pkg fn prepared_into_draft[Info, Event](
         order: take order,
         stream_ops: take stream_edits,
         window_commit: take window_commit,
-        deferred_streams: deferred_streams,
         keyed: take keyed,
         first_stamp: first_stamp,
         admits_data: admits_data,
-        skipped: skipped,
         ..,
     ) = take draft
     let mut freed: Option[Box[pager.TieredFreed]] = None
@@ -784,16 +817,16 @@ pkg fn prepared_into_draft[Info, Event](
         NoPreparedPages => NoRanPages,
         InlinePrepared(take inline_plan) => InlineRan(take inline_plan),
         MaterializedPrepared(take held) => {
-            let MaterializedPages(roots: take roots, plan: take plan) = box.unbox(take held)
-            let ran_roots = match take roots {
-                Some(take r) => MaterializedRan(box.new(take r)),
-                None => NoRanPages,
-            }
+            let MaterializedPages(
+                roots: take roots,
+                streams: streams,
+                plan: take plan,
+            ) = box.unbox(take held)
             if let Some(take written) = take plan {
                 let pager.TieredWritePlan(freed: take pf, ..) = take written
                 freed = Some(box.new(take pf))
             }
-            take ran_roots
+            MaterializedRan(box.new(MaterializedRanPages(roots: take roots, streams: streams)))
         },
     }
     let keyed_writes = option.is_some(keyed)
@@ -804,7 +837,6 @@ pkg fn prepared_into_draft[Info, Event](
         order: take order,
         replies: take stream_edits,
         window_commit: take window_commit,
-        deferred_streams: deferred_streams,
         stream_callers: list.new(),
         keyed: take keyed,
         first_stamp: first_stamp,
@@ -815,7 +847,6 @@ pkg fn prepared_into_draft[Info, Event](
         live: live_bytes,
         exact: false,
         admits_rows: admits_rows,
-        skipped: skipped,
         frame: take frame,
         info: take ci,
         reads: take seen,
@@ -838,7 +869,13 @@ pkg fn prepared_into_ran[R, A, Info, Event](
         },
         None => box.unbox(take prepared_box),
     }
-    Ran(value: Some(take outcome), draft: prepared_into_draft(take ci, take draft, take seen))
+    match (draft.disposition, take outcome) {
+        (PrepareReadOnly, Ok(take v)) => RanSkipped(take v, take seen),
+        (
+            _,
+            take value
+        ) => RanCommit(take value, prepared_into_draft(take ci, take draft, take seen)),
+    }
 }
 
 pkg fn finish_stage[R, A, Info, Event, Outcome, Failure](
@@ -965,24 +1002,17 @@ fn prepare_metered_pages_inner(
         }
         if fit {
             planned_inline = true
-            if defer {
-                prepared.deferred_streams = true
-            }
         } else {
             prepared.pages = NoPreparedPages
         }
     }
     if !planned_inline {
-        let existing_roots = match replace(mut prepared.pages, NoPreparedPages) {
+        let mut roots = match replace(mut prepared.pages, NoPreparedPages) {
             MaterializedPrepared(take held) => {
                 let MaterializedPages(roots: take r, ..) = box.unbox(take held)
                 take r
             },
-            _ => None,
-        }
-        let mut roots = match take existing_roots {
-            Some(take private_roots) => take private_roots,
-            None => pages.share_roots(base),
+            _ => pages.share_roots(base),
         }
         match clone(roots.collections.checkpoint) {
             Some(checkpoint) => {
@@ -1029,9 +1059,7 @@ fn prepare_metered_pages_inner(
                 mut draw,
             )?,
         }
-        if defer {
-            prepared.deferred_streams = true
-        } else {
+        if !defer {
             let stream_order = types.capacity(pages.data_order(prepared.stream_ops))?
             materialize_stream_rows(
                 mut roots.streams,
@@ -1068,7 +1096,15 @@ fn prepare_metered_pages_inner(
         }
         prepared
             .pages = MaterializedPrepared(box
-            .new(MaterializedPages(roots: Some(take roots), plan: take tiered_write_plan)))
+            .new(MaterializedPages(
+            roots: take roots,
+            streams: if defer {
+                StreamsDeferred
+            } else {
+                StreamsReady
+            },
+            plan: take tiered_write_plan,
+        )))
     }
     let drawn = draw - 1
     tx_track_raise_issued(track, drawn)

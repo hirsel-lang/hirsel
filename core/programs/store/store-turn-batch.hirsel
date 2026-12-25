@@ -389,7 +389,7 @@ fn coalesce_turn_stream_edits(mut tb: TurnBatch, take replies: pages.DataRows) {
 }
 
 fn resolve_deferred_streams(mut db: Db, mut ran: RanDraft) -> Result[(), Error] {
-    if !ran.deferred_streams {
+    if !txn.streams_deferred(ran.pages) {
         return Ok(())
     }
     let stream_order = types.capacity(pages.data_order(ran.replies))?
@@ -405,7 +405,7 @@ fn resolve_deferred_streams(mut db: Db, mut ran: RanDraft) -> Result[(), Error] 
         InlineRan(mut plan) => {
             plan.streams = take planned
         },
-        MaterializedRan(mut roots) => {
+        MaterializedRan(mut held) => {
             let mut streams_tree = pages.share_page_tree(
                 pages.holder_heads(db.holders)[0u64].roots.streams,
             )
@@ -419,14 +419,14 @@ fn resolve_deferred_streams(mut db: Db, mut ran: RanDraft) -> Result[(), Error] 
                 ))
             )?
             txn.install_stream_pages(mut streams_tree, planned, mut stream_reserve, ran.replies)
-            roots.streams = take streams_tree
+            held.roots.streams = take streams_tree
+            held.streams = StreamsReady
         },
         NoRanPages => (),
     }
     if next_stamp > first {
         pages.set_next_node(mut db.holders, next_stamp - 1u64)
     }
-    ran.deferred_streams = false
     Ok(())
 }
 
@@ -475,15 +475,29 @@ fn materialize_ordered_completion(
 
 fn finish_ordered_in_turn(
     mut db: Db,
-    mut accepted: Ran[Bytes, ServeReply],
+    take accepted: Ran[Bytes, ServeReply],
     take span: Option[AttemptSpan],
 ) -> Result[TurnOrderedResult, ServeError] waits {
+    let (take value, take draft) = match take accepted {
+        RanSkipped(take output, take seen) => {
+            let Done(
+                ticket: ticket,
+                value: take reply,
+                ..,
+            ) = commit_skipped(db, 0u64, take output, take seen)
+            let version = main_commit_version(db)
+            end_attempt(take span, Committed, version)
+            return Ok(TurnCommitted(Receipt(ticket: ticket, reply: take reply), version))
+        },
+        RanCommit(take v, take d) => (take v, take d),
+    }
+    let mut accepted = take draft
     let mut reserves = empty_inline_reserves()
-    let ready = serve_before(settle_and_prepare(mut db, 0u64, mut accepted.draft, mut reserves))?
+    let ready = serve_before(settle_and_prepare(mut db, 0u64, mut accepted, mut reserves))?
     let res: Result[TurnOrderedResult, ServeError] = match take ready {
         OverLimit(problem) => {
-            let _ = replace(mut accepted.draft.pages, NoRanPages)
-            let _ = replace(mut accepted.draft.frame, None)
+            let _ = replace(mut accepted.pages, NoRanPages)
+            let _ = replace(mut accepted.frame, None)
             serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
             match problem {
                 Journal(room) => Error(Before(Full(Journal(room)), None)),
@@ -491,7 +505,7 @@ fn finish_ordered_in_turn(
             }
         },
         Ready(take publication) => {
-            let room = match accepted.draft.frame {
+            let room = match accepted.frame {
                 Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
                     Ok(take entry) => take entry,
                     Error(problem) => {
@@ -501,11 +515,11 @@ fn finish_ordered_in_turn(
                 },
                 None => None,
             }
-            if let Some(problem) = reserve_tiered_freed(mut db, accepted.draft) {
+            if let Some(problem) = reserve_tiered_freed(mut db, accepted) {
                 serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
                 return Ok(TurnNoRoom(problem))
             }
-            match secure_direct_writes(mut db, accepted.draft.edits, accepted.draft.pages) {
+            match secure_direct_writes(mut db, accepted.edits, accepted.pages) {
                 Ok(()) => (),
                 Error(Full(problem)) => {
                     serve_before(flush_turn_batch_inner(mut db, 0u64, false))?
@@ -517,12 +531,19 @@ fn finish_ordered_in_turn(
                 },
             }
             if !db.turn_batch.active {
-                serve_before(seal_commit_prefix(mut db, accepted.draft.frame))?
+                serve_before(seal_commit_prefix(mut db, accepted.frame))?
             }
             let (
                 take committed,
                 take frame,
-            ) = commit_prepared(mut db, 0u64, mut accepted, take publication, mut reserves)
+            ) = commit_prepared(
+                mut db,
+                0u64,
+                take value,
+                mut accepted,
+                take publication,
+                mut reserves,
+            )
             if db.turn_batch.active && db.turn_batch.dir_journal {
                 let frame_len = match frame {
                     Some(raw) => format.frame_length(raw),
@@ -849,19 +870,20 @@ pub fn serve_ordered_in_turn(
 
 fn finish_draft_in_turn[R, A](
     mut db: Db,
-    mut accepted: Ran[R, A],
+    take value: Result[R, A],
+    mut accepted: RanDraft,
 ) -> Result[Outcome[R, A], Error] waits {
     let mut reserves = empty_inline_reserves()
-    let ready = settle_and_prepare(mut db, 0u64, mut accepted.draft, mut reserves)?
+    let ready = settle_and_prepare(mut db, 0u64, mut accepted, mut reserves)?
     match take ready {
         OverLimit(problem) => {
-            let _ = replace(mut accepted.draft.pages, NoRanPages)
-            let _ = replace(mut accepted.draft.frame, None)
+            let _ = replace(mut accepted.pages, NoRanPages)
+            let _ = replace(mut accepted.frame, None)
             flush_turn_batch_inner(mut db, 0u64, false)?
             Ok(Refused(problem))
         },
         Ready(take publication) => {
-            let room = match accepted.draft.frame {
+            let room = match accepted.frame {
                 Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
                     Ok(take entry) => take entry,
                     Error(problem) => {
@@ -871,11 +893,11 @@ fn finish_draft_in_turn[R, A](
                 },
                 None => None,
             }
-            if let Some(problem) = reserve_tiered_freed(mut db, accepted.draft) {
+            if let Some(problem) = reserve_tiered_freed(mut db, accepted) {
                 flush_turn_batch_inner(mut db, 0u64, false)?
                 return Ok(Refused(problem))
             }
-            match secure_direct_writes(mut db, accepted.draft.edits, accepted.draft.pages) {
+            match secure_direct_writes(mut db, accepted.edits, accepted.pages) {
                 Ok(()) => (),
                 Error(Full(problem)) => {
                     flush_turn_batch_inner(mut db, 0u64, false)?
@@ -887,12 +909,19 @@ fn finish_draft_in_turn[R, A](
                 },
             }
             if !db.turn_batch.active {
-                seal_commit_prefix(mut db, accepted.draft.frame)?
+                seal_commit_prefix(mut db, accepted.frame)?
             }
             let (
                 take committed,
                 take frame,
-            ) = commit_prepared(mut db, 0u64, mut accepted, take publication, mut reserves)
+            ) = commit_prepared(
+                mut db,
+                0u64,
+                take value,
+                mut accepted,
+                take publication,
+                mut reserves,
+            )
             if db.turn_batch.active && db.turn_batch.dir_journal {
                 let frame_len = match frame {
                     Some(raw) => format.frame_length(raw),
@@ -1031,7 +1060,7 @@ fn run_draft_in_turn_once[R, A](
             pages.set_next_node(mut db.holders, next_id)
             match take result {
                 Prepared(take outcome, take prepared) => {
-                    let mut accepted: Ran[
+                    let accepted: Ran[
                         R,
                         A,
                     ] = txn.prepared_into_ran(
@@ -1044,10 +1073,16 @@ fn run_draft_in_turn_once[R, A](
                             None => None,
                         },
                     )
-                    if accepted.draft.skipped {
-                        return Ok(commit_skipped(db, 0u64, take accepted))
+                    match take accepted {
+                        RanSkipped(
+                            take value,
+                            take seen,
+                        ) => Ok(Committed(commit_skipped(db, 0u64, take value, take seen))),
+                        RanCommit(take value, take draft) => {
+                            let mut held = take draft
+                            finish_draft_in_turn(mut db, take value, mut held)
+                        },
                     }
-                    finish_draft_in_turn(mut db, mut accepted)
                 },
                 RolledBack(take o) => Ok(take o),
                 DraftFault(take problem) => {

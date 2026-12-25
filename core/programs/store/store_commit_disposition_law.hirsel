@@ -1,0 +1,221 @@
+fn disposition_pool_ready(db: Db) {
+    let Some(scratch) = view db.turn_batch.scratch else {
+        fail("missing prepared pool")
+    }
+    let probe = bound bytes 0u64 {
+        txn.reserve_prepared(scratch.prepared)
+    }
+    assert(result.is_ok(probe))
+}
+
+fn disposition_stream(
+    mut db: Db,
+    owner: QueueOwner,
+    rows: Table[u64, u64],
+    p: u64,
+    value: u64,
+) -> Result[(), Error] waits {
+    let digest = request_digest(b"set", types.key_word(p))
+    let QueueRun(take complete) = admit_queue(mut db, owner, p, digest, b"set", 64)? else {
+        fail("expected queue admission")
+    }
+    let deferred = p % 3u64 != 0u64
+    let materialize = p % 2u64 == 1u64
+    let resolve = p % 3u64 == 2u64
+    if deferred {
+        let _ = begin_turn_batch(mut db)?
+    }
+    let DraftedCall(
+        stage: take stage,
+        next_id: high,
+        ..,
+    ) = draft_call(
+        db,
+        complete,
+        next_call_info(db),
+        Plan(n_e: 262144, s_e: 131072, reply_max: 64, trace: None),
+        None,
+        map.new(),
+        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+            if let Error(_) = put(mut tx, rows, 0u64, value) {
+                return Error(b"write failed")
+            }
+            Ok(types.key_word(value))
+        },
+    )
+    let Ran(RanCommit(take response, take planned)) = take stage else {
+        fail("ordered write did not produce a commit draft")
+    }
+    pages.set_next_node(mut db.holders, high)
+    let mut draft = take planned
+    let InlineRan(plan) = view draft.pages else {
+        fail("expected inline plan for fixed-width replacement")
+    }
+    match view plan.streams {
+        DeferredStreams => assert(deferred),
+        InlineStreams(..) => assert(!deferred),
+        MaterializedStreams(_) => assert(!deferred),
+    }
+    if materialize {
+        candidate_for_admission(mut db, 0, mut draft)?
+        let MaterializedRan(held) = view draft.pages else {
+            fail("candidate did not materialize")
+        }
+        match held.streams {
+            StreamsDeferred => assert(deferred),
+            StreamsReady => assert(!deferred),
+        }
+    }
+    if resolve {
+        resolve_deferred_streams(mut db, mut draft)?
+    }
+    assert(txn.streams_deferred(draft.pages) == (deferred && !resolve))
+    let ran: Ran[Bytes, ServeReply] = RanCommit(take response, take draft)
+    let Ok(TurnCommitted(receipt, _)) = finish_ordered_in_turn(mut db, take ran, None) else {
+        fail("ordered draft did not commit")
+    }
+    assert(receipt.reply == types.key_word(value))
+    assert((list.len(db.turn_batch.stream_edits) != 0u64) == (deferred && !resolve))
+    free_stream_reservation(mut db, complete.stream, p, Some(complete.reservation))
+    if deferred {
+        flush_turn_batch(mut db)?
+    }
+    if is_disk(db) {
+        durable(mut db, receipt.ticket)?
+    }
+    let issue = queue_issue(db, owner, p)?
+    assert(queue_issued(mut db, issue)?)
+    let QueueDuplicate(0u8, raw) = admit_queue(mut db, owner, p, digest, b"set", 64)? else {
+        fail("flush lost ordered reply")
+    }
+    assert(raw == types.key_word(value))
+    Ok(())
+}
+
+fn disposition_sequence(mut db: Db, seed: u64) -> Result[(), Error] waits {
+    let _ = law_table(mut db, "counter", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "counter", std.codec.key_u64(), std.codec.of_u64())?
+    let Committed(_) = run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            put(mut tx, rows, 0u64, seed)
+        },
+    )? else {
+        fail("counter seed failed")
+    }
+    let birth = keyed_time(db)
+    let QueueReady(
+        owner,
+        None,
+        None,
+    ) = resume_queue(
+        mut db,
+        law_stream_name(b"disposition", birth),
+        queue_binding([3u8; 16], [13u8; 16]),
+        1,
+        1,
+        None,
+        None,
+        true,
+    )? else {
+        fail("queue setup failed")
+    }
+    let mut model = seed
+    let mut head = main_commit_version(db)
+    let mut state = seed
+    for p in 0u64 .. 6u64 {
+        let _ = begin_turn_batch(mut db)?
+        state = tb_mix_step(state)
+        let offset = state % 5u64
+        for i in 0u64 .. 5u64 {
+            let op = (i + offset) % 5u64
+            state = tb_mix_step(state)
+            let next = state
+            let outcome = run_draft_in_turn(
+                mut db,
+                None,
+                scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[u64, u64] {
+                    apply_body(
+                        mut draft,
+                        writes,
+                        scoped fn(mut tx: Tx) -> Result[u64, u64] {
+                            let Ok(Some(before)) = fetch(tx, rows, 0u64) else {
+                                fail("counter missing")
+                            }
+                            if op == 2 || op == 3 {
+                                result.unwrap(put(mut tx, rows, 0u64, next))
+                            }
+                            if op == 4 {
+                                let _ = info(mut tx)
+                            }
+                            if op == 1 || op == 3 {
+                                Error(before)
+                            } else {
+                                Ok(before)
+                            }
+                        },
+                    )
+                },
+            )?
+            match take outcome {
+                Committed(done) => {
+                    assert(done.value == model)
+                    if op == 0 {
+                        assert(option.is_none(done.info))
+                    } else {
+                        assert(op == 2 || op == 4)
+                        head += 1
+                        assert(tb_done_version(done.info) == Some(head))
+                        if op == 2 {
+                            model = next
+                        }
+                    }
+                    let Journal(_, 0, version) = done.ticket.mark else {
+                        fail("wrong ticket")
+                    }
+                    assert(version == head)
+                },
+                Aborted(undo) => {
+                    assert(op == 1 || op == 3)
+                    assert(undo.value == model && option.is_none(undo.ticket))
+                },
+                _ => fail("unexpected draft disposition"),
+            }
+            disposition_pool_ready(db)
+            assert(main_commit_version(db) == head)
+        }
+        flush_turn_batch(mut db)?
+        assert(tb_read_account(db, snapshot(db), rows, 0u64)? == model)
+        state = tb_mix_step(state)
+        disposition_stream(mut db, owner, rows, p, state)?
+        head += 1
+        model = state
+        assert(main_commit_version(db) == head)
+        assert(tb_read_account(db, snapshot(db), rows, 0u64)? == model)
+    }
+    Ok(())
+}
+
+@test
+fn test_commit_disposition_and_pool_differential(tasks: Tasks) -> Result[(), Error] waits {
+    let (clock, _) = provide.clock(4000u64, 4000u64)
+    let mut memory = test_db(clock, 16777216)
+    disposition_sequence(mut memory, 0x51a7u64)?
+    close(take memory)?
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(19), CSIM_ROOM)
+    let mut directory = open_funded(
+        tasks,
+        root,
+        clock,
+        provide.random(101),
+        journal_crash_options(),
+    )?
+    disposition_sequence(mut directory, 0x51a7u64)?
+    close(take directory)?
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(())
+}
