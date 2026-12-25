@@ -64,17 +64,54 @@ fn check_cut_resident(db: Db, delta: HolderDelta, account: u64) -> Result[(), Er
     }
 }
 
-fn cut_input(db: Db, delta: HolderDelta) -> manifest.CutInput[in db, in delta] {
-    let change: manifest.CutChange = match delta {
+fn pin_shares_cut_heads(db: Db, heads: manifest.CutHeads, held: pages.Pin) -> bool {
+    let scope = maintenance.ForkScope(
+        store_hi: db.store.hi,
+        store_lo: db.store.lo,
+        open: open_number(db),
+        branch: held.branch,
+        version: held.version,
+    )
+    for slot in 0u64 .. manifest.cut_head_count(heads) {
+        if manifest.cut_head_id(heads, slot) == held.branch {
+            let current = maintenance.ForkScope(
+                store_hi: db.store.hi,
+                store_lo: db.store.lo,
+                open: open_number(db),
+                branch: held.branch,
+                version: manifest.cut_head_version(heads, slot),
+            )
+            return maintenance.live_head_selected(
+                scope,
+                maintenance.root_stamps(held.roots),
+                current,
+                maintenance.root_stamps(manifest.cut_head_roots(heads, slot)),
+            )
+        }
+    }
+    false
+}
+
+fn cut_change(db: Db, heads: manifest.CutHeads, delta: HolderDelta) -> manifest.CutChange in delta {
+    match delta {
         NoHolderChange => CutUnchanged,
         AddHead(head, watermark) => CutAddHead(pages.prepared_head(head), watermark),
         RemoveHead(slot) => CutRemoveHead(slot),
-        AddPin(held) => CutAddPin(view held, held.owner != ImportPin && !pin_shares_head(db, held)),
+        AddPin(
+            held,
+        ) => CutAddPin(
+            view held,
+            held.owner != ImportPin && !pin_shares_cut_heads(db, heads, held),
+        ),
         RemovePins(slots) => CutRemovePins(view slots),
         ReplacePin(
             slot,
             held,
-        ) => CutReplacePin(slot, view held, held.owner != ImportPin && !pin_shares_head(db, held)),
+        ) => CutReplacePin(
+            slot,
+            view held,
+            held.owner != ImportPin && !pin_shares_cut_heads(db, heads, held),
+        ),
         ReplaceMain(
             main,
             removed,
@@ -87,6 +124,11 @@ fn cut_input(db: Db, delta: HolderDelta) -> manifest.CutInput[in db, in delta] {
             main.drop_pin,
         ),
     }
+}
+
+fn cut_disk_meta(
+    db: Db,
+) -> (Option[(u64, u64)], Option[manifest.RestoreOrigin], Option[manifest.SwapReceipt]) {
     // A catch-up round copies every segment OLD wrote from the lease's first;
     // an active scrub tour also leases the live segments it captured.
     let lease_span = match view db.disk {
@@ -107,10 +149,16 @@ fn cut_input(db: Db, delta: HolderDelta) -> manifest.CutInput[in db, in delta] {
         Some(state) => manifest.pack_swap_receipt(state.packs),
         None => None,
     }
+    (lease_span, origin, swap_receipt)
+}
+
+fn cut_input(db: Db, delta: HolderDelta) -> manifest.CutInput[in db, in delta] {
+    let heads: manifest.CutHeads = LiveCutHeads(pages.holder_heads(db.holders))
+    let (lease_span, origin, swap_receipt) = cut_disk_meta(db)
     manifest.CutInput(
-        heads: pages.holder_heads(db.holders),
+        heads: heads,
         pins: pages.holder_pins(db.holders),
-        change: change,
+        change: cut_change(db, heads, delta),
         record_bytes: pages.holder_record_bytes(db.holders),
         lease_span: lease_span,
         store: db.store,
@@ -124,14 +172,45 @@ fn cut_input(db: Db, delta: HolderDelta) -> manifest.CutInput[in db, in delta] {
     )
 }
 
+fn cut_input_pinned(
+    db: Db,
+    pinned: pages.PinnedHolders,
+    delta: HolderDelta,
+) -> manifest.CutInput[in pinned, in delta] {
+    let heads: manifest.CutHeads = PinnedCutHeads(pages.pinned_heads(pinned))
+    let (lease_span, origin, swap_receipt) = cut_disk_meta(db)
+    manifest.CutInput(
+        heads: heads,
+        pins: pages.pinned_pins(pinned),
+        change: cut_change(db, heads, delta),
+        record_bytes: pages.pinned_record_bytes(pinned),
+        lease_span: lease_span,
+        store: db.store,
+        limits: db.limits,
+        streams_max: db.call_streams.streams_max,
+        fence: catalog.current_fence(db.schema),
+        origin: origin,
+        swap_receipt: swap_receipt,
+        next_branch: pages.pinned_next_branch(pinned),
+        next_table: catalog.next_table_id(db.schema),
+    )
+}
+
 fn cut_participants(db: Db, delta: HolderDelta) -> Result[manifest.CutParticipants, Error] {
     manifest.cut_participants(cut_input(db, delta))
 }
 
-fn fill_cut_manifest(
-    mut raw: Bytes,
+fn cut_participants_pinned(
     db: Db,
+    pinned: pages.PinnedHolders,
     delta: HolderDelta,
+) -> Result[manifest.CutParticipants, Error] {
+    manifest.cut_participants(cut_input_pinned(db, pinned, delta))
+}
+
+fn fill_cut_manifest_with[in installed, in proposed](
+    mut raw: Bytes,
+    input: manifest.CutInput[in installed, in proposed],
     published: List[pages.Roots],
     generation: u64,
     seq: u64,
@@ -144,7 +223,7 @@ fn fill_cut_manifest(
     let account_tiered = pager.cut_tiered_account(published)?
     manifest.fill_cut_manifest(
         mut raw,
-        cut_input(db, delta),
+        input,
         published,
         generation,
         seq,
@@ -163,6 +242,61 @@ fn fill_cut_manifest(
     )
 }
 
+fn fill_cut_manifest(
+    mut raw: Bytes,
+    db: Db,
+    delta: HolderDelta,
+    published: List[pages.Roots],
+    generation: u64,
+    seq: u64,
+    prev_first: u64,
+    layout: manifest.PagedCutLayout,
+    next_stamp: u64,
+    account: u64,
+    write_seal: scoped fn(mut Bytes, format.DiskContext, u32) -> Result[(), Error] waits,
+) -> Result[(), Error] waits {
+    fill_cut_manifest_with(
+        mut raw,
+        cut_input(db, delta),
+        published,
+        generation,
+        seq,
+        prev_first,
+        layout,
+        next_stamp,
+        account,
+        write_seal,
+    )
+}
+
+fn fill_cut_manifest_pinned(
+    mut raw: Bytes,
+    db: Db,
+    pinned: pages.PinnedHolders,
+    delta: HolderDelta,
+    published: List[pages.Roots],
+    generation: u64,
+    seq: u64,
+    prev_first: u64,
+    layout: manifest.PagedCutLayout,
+    next_stamp: u64,
+    account: u64,
+    write_seal: scoped fn(mut Bytes, format.DiskContext, u32) -> Result[(), Error] waits,
+) -> Result[(), Error] waits {
+    fill_cut_manifest_with(
+        mut raw,
+        cut_input_pinned(db, pinned, delta),
+        published,
+        generation,
+        seq,
+        prev_first,
+        layout,
+        next_stamp,
+        account,
+        write_seal,
+    )
+}
+
 fn disk_cut_state(
     mut db: Db,
     take delta: HolderDelta,
@@ -175,15 +309,15 @@ fn disk_cut_state(
 // A pin's materialized pages are its own: its watermark rises above them,
 // so no holder reaches a frame at or above its watermark (§13.5 step 3).
 fn raise_materialized_pin(mut delta: HolderDelta, staged: pager.TieredCutStage) {
-    if !staged.materialized {
+    let Some(watermark) = pager.tiered_cut_materialized_pin(staged) else {
         return ()
     }
     match delta {
         AddPin(mut added) => {
-            added.watermark = staged.stamp_end
+            added.watermark = watermark
         },
         ReplacePin(_, mut added) => {
-            added.watermark = staged.stamp_end
+            added.watermark = watermark
         },
         _ => (),
     }

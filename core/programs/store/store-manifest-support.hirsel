@@ -339,17 +339,17 @@ fn commit_zstd1_profile() -> std.zstd.Profile noalloc {
 }
 
 // Stateless, deterministic high-entropy pre-screen for payloads >= 1,024 B.
-pkg fn zstd1_likely_incompressible(logical: Bytes) -> bool noalloc {
-    let len = list.len(logical)
+pkg fn zstd1_likely_incompressible_range(raw: Bytes, start: u64, end: u64) -> bool noalloc {
+    let len = end - start
     if len < 1024u64 {
         return false
     }
     let mut seen: Inline[u64, 4] = [0u64; 4]
     let mut distinct = 0u64
     let byte_step = len / 512u64
-    let mut pos = 0u64
+    let mut pos = start
     for _ in 0u64 .. 512u64 {
-        let b: u64 = int.widen(logical[pos])
+        let b: u64 = int.widen(raw[pos])
         let word = b >> 6
         let bit = 1u64 << (b & 63u64)
         let prev = seen[word]
@@ -366,9 +366,9 @@ pkg fn zstd1_likely_incompressible(logical: Bytes) -> bool noalloc {
     let mut occupied: Inline[u64, 4] = [0u64; 4]
     let mut matches = 0u64
     let word_step = (len - 4u64) / 256u64
-    let mut wpos = 0u64
+    let mut wpos = start
     for _ in 0u64 .. 256u64 {
-        let w: u32 = list.word_le(logical, wpos)
+        let w: u32 = list.word_le(raw, wpos)
         let h: u64 = int.widen(int.wrapping_mul(w, 2654435761u32) >> 24)
         let ow = h >> 6
         let ob = 1u64 << (h & 63u64)
@@ -386,7 +386,41 @@ pkg fn zstd1_likely_incompressible(logical: Bytes) -> bool noalloc {
     true
 }
 
+pkg fn zstd1_likely_incompressible(logical: Bytes) -> bool noalloc {
+    zstd1_likely_incompressible_range(logical, 0u64, list.len(logical))
+}
+
 pkg type Zstd1Outcome = Zstd1Kept | Zstd1Skipped | Zstd1Rejected
+
+// Compresses a COMMIT payload slice `raw[start..end]` (>= 384 B and
+// <= ZSTD1_LOGICAL_MAX) into one single-segment Zstd1 frame in `zstd.out` iff
+// `wire < logical` (and `wire <= ZSTD1_WIRE_MAX`). Pre-screens in place before
+// slicing so incompressible commits allocate zero copy bytes.
+pkg fn try_compress_commit_zstd1_range_outcome(
+    mut zstd: JournalZstdEncoder,
+    raw: Bytes,
+    start: u64,
+    end: u64,
+) -> Zstd1Outcome {
+    let len = end - start
+    if len < format.COMMIT_ZSTD1_MIN_BYTES || len > page_layout.ZSTD1_LOGICAL_MAX {
+        return Zstd1Skipped
+    }
+    let limit = order.min(len - 1, ZSTD1_WIRE_MAX)
+    let minimum: u64 = int.widen(page_layout.ZSTD1_WIRE_MIN)
+    if limit < minimum {
+        return Zstd1Skipped
+    }
+    if zstd1_likely_incompressible_range(raw, start, end) {
+        return Zstd1Skipped
+    }
+    let logical = if start == 0u64 && end == list.len(raw) {
+        raw
+    } else {
+        list.slice(raw, start, end)
+    }
+    try_compress_commit_zstd1_checked(mut zstd, logical, len, limit, minimum)
+}
 
 // Compresses a COMMIT payload (>= 384 B and <= ZSTD1_LOGICAL_MAX) into one
 // single-segment Zstd1 frame in `zstd.out` iff `wire < logical` (and
@@ -407,6 +441,16 @@ pkg fn try_compress_commit_zstd1_outcome(
     if zstd1_likely_incompressible(logical) {
         return Zstd1Skipped
     }
+    try_compress_commit_zstd1_checked(mut zstd, logical, len, limit, minimum)
+}
+
+fn try_compress_commit_zstd1_checked(
+    mut zstd: JournalZstdEncoder,
+    logical: Bytes,
+    len: u64,
+    limit: u64,
+    minimum: u64,
+) -> Zstd1Outcome {
     list.clear(mut zstd.out)
     // A full-width reserve keeps the buffer at its planned size; growth from a
     // smaller one could double it.
@@ -1119,6 +1163,22 @@ pkg fn disk_write_synced(d: Dir, path: String, raw: Bytes) -> Result[(), store.E
     disk_sync_written(take file, list.len(raw))
 }
 
+pkg fn disk_write_unsynced(
+    d: Dir,
+    path: String,
+    raw: Bytes,
+) -> Result[HostFile, store.Error] waits {
+    let mut file = disk_io(host.open(d, path, Write))?
+    match host.write(mut file, raw) {
+        Ok(()) => Ok(take file),
+        Error(e) => Error(Io(e.error)),
+    }
+}
+
+pkg fn disk_sync_file(take opened: HostFile, size: u64) -> Result[(), store.Error] waits {
+    disk_sync_written(take opened, size)
+}
+
 fn disk_sync_written(take opened: HostFile, size: u64) -> Result[(), store.Error] waits {
     let mut file = take opened
     if prof.enabled() {
@@ -1212,18 +1272,16 @@ pkg fn remove_numbered(
     Ok(())
 }
 
-pkg opaque type PackDiskState: send {
-    origin: Option[RestoreOrigin],
-    swap_receipt: Option[SwapReceipt],
+pkg type InstalledPackCut: send {
     next_pack: u64,
-    allocation_next: u64,
-    direct: DirectPacks,
     locations: PageLocations,
     lists: PagedLists,
     owners: Map[IncomingEdge, u64],
     carried: List[u64],
     deferred: Option[u64],
-    forked: List[LineageFork],
+}
+
+type ScrubRepairState: send {
     scrubs: List[Arc[ScrubLease]],
     // §11.17 repair. Each tour sends damaged packs and live journal segments
     // on its own feed; a cut drains the feeds into `damaged` / `damaged_segments`
@@ -1236,9 +1294,21 @@ pkg opaque type PackDiskState: send {
     // §11.17 Budget: what is left of this round's repair account. Beginning
     // a tour sets it; a published cut charges the live bytes of each damaged
     // pack it unlists.
-    left_bytes: u64,
-    left_ops: u64,
-    left_ms: u64,
+    repair: RepairAccount,
+}
+
+type LivePackWriterState: send {
+    allocation_next: u64,
+    direct: DirectPacks,
+    pending_forked: List[LineageFork],
+    origin: Option[RestoreOrigin],
+    swap_receipt: Option[SwapReceipt],
+    scrub_repair: ScrubRepairState,
+}
+
+pkg opaque type PackDiskState: send {
+    installed: InstalledPackCut,
+    live: LivePackWriterState,
 }
 
 pkg type RepairAccount: send {
@@ -1247,27 +1317,35 @@ pkg type RepairAccount: send {
     ms_left: u64,
 }
 
-pkg fn genesis_pack_disk() -> PackDiskState {
-    PackDiskState(
-        origin: None,
-        swap_receipt: None,
-        next_pack: 1,
-        allocation_next: 1,
-        direct: empty_direct_packs(),
-        locations: new_page_locations(),
-        lists: empty_paged_lists(),
-        owners: map.new(),
-        carried: list.new(),
-        deferred: None,
-        forked: list.new(),
+fn empty_scrub_repair() -> ScrubRepairState {
+    ScrubRepairState(
         scrubs: list.new(),
         feeds: list.new(),
         damaged: map.new(),
         damaged_segments: map.new(),
         repaired: 0,
-        left_bytes: 0,
-        left_ops: 0,
-        left_ms: 0,
+        repair: RepairAccount(bytes_left: 0, ops_left: 0, ms_left: 0),
+    )
+}
+
+pkg fn genesis_pack_disk() -> PackDiskState {
+    PackDiskState(
+        installed: InstalledPackCut(
+            next_pack: 1,
+            locations: new_page_locations(),
+            lists: empty_paged_lists(),
+            owners: map.new(),
+            carried: list.new(),
+            deferred: None,
+        ),
+        live: LivePackWriterState(
+            allocation_next: 1,
+            direct: empty_direct_packs(),
+            pending_forked: list.new(),
+            origin: None,
+            swap_receipt: None,
+            scrub_repair: empty_scrub_repair(),
+        ),
     )
 }
 
@@ -1279,25 +1357,22 @@ pkg fn recovered_pack_disk(
     take forked: List[LineageFork],
 ) -> PackDiskState {
     PackDiskState(
-        origin: m.origin,
-        swap_receipt: clone(m.swap_receipt),
-        next_pack: m.next_pack,
-        allocation_next: m.next_pack,
-        direct: empty_direct_packs(),
-        locations: take locations,
-        lists: take lists,
-        owners: take owners,
-        carried: list.new(),
-        deferred: None,
-        forked: take forked,
-        scrubs: list.new(),
-        feeds: list.new(),
-        damaged: map.new(),
-        damaged_segments: map.new(),
-        repaired: 0,
-        left_bytes: 0,
-        left_ops: 0,
-        left_ms: 0,
+        installed: InstalledPackCut(
+            next_pack: m.next_pack,
+            locations: take locations,
+            lists: take lists,
+            owners: take owners,
+            carried: list.new(),
+            deferred: None,
+        ),
+        live: LivePackWriterState(
+            allocation_next: m.next_pack,
+            direct: empty_direct_packs(),
+            pending_forked: take forked,
+            origin: m.origin,
+            swap_receipt: clone(m.swap_receipt),
+            scrub_repair: empty_scrub_repair(),
+        ),
     )
 }
 
@@ -1307,7 +1382,7 @@ pkg fn retired_pack_disk(
     take locations: PageLocations,
     take carried: List[u64],
     deferred: Option[u64],
-) -> PackDiskState {
+) -> InstalledPackCut {
     let mut owners: Map[IncomingEdge, u64] = map.new()
     for held in holders {
         let stamp = page_layout.stamp(page_layout.image_of(held.root))
@@ -1316,57 +1391,39 @@ pkg fn retired_pack_disk(
         }
     }
     let installed_lists: PagedLists = clone(layout.lists.roots)
-    PackDiskState(
-        origin: None,
-        swap_receipt: None,
+    InstalledPackCut(
         next_pack: layout.lists.run_packs.next_pack,
-        allocation_next: layout.lists.run_packs.next_pack,
-        direct: empty_direct_packs(),
         locations: take locations,
         lists: take installed_lists,
         owners: take owners,
         carried: take carried,
         deferred: deferred,
-        forked: list.new(),
-        scrubs: list.new(),
-        feeds: list.new(),
-        damaged: map.new(),
-        damaged_segments: map.new(),
-        repaired: 0,
-        left_bytes: 0,
-        left_ops: 0,
-        left_ms: 0,
     )
 }
 
-pkg fn install_pack_cut(mut previous: PackDiskState, take candidate: PackDiskState) {
+pkg fn install_pack_cut(mut previous: PackDiskState, take candidate: InstalledPackCut) {
     install_pack_cut_with_live(mut previous, take candidate, 0u64)
 }
 
 pkg fn install_pack_cut_with_live(
     mut previous: PackDiskState,
-    take candidate: PackDiskState,
+    take candidate: InstalledPackCut,
     first_live: u64,
 ) {
-    let mut installing = take candidate
-    installing.origin = previous.origin
-    installing.swap_receipt = replace(mut previous.swap_receipt, None)
-    installing.scrubs = replace(mut previous.scrubs, list.new())
-    installing.feeds = replace(mut previous.feeds, list.new())
-    installing.damaged = replace(mut previous.damaged, map.new())
-    installing.damaged_segments = replace(mut previous.damaged_segments, map.new())
-    installing.repaired = previous.repaired
-    installing.left_bytes = previous.left_bytes
-    installing.left_ops = previous.left_ops
-    installing.left_ms = previous.left_ms
+    let prior_installed = replace(mut previous.installed, take candidate)
+    previous
+        .live
+        .allocation_next = order.max(previous.live.allocation_next, previous.installed.next_pack)
+    previous.live.direct = empty_direct_packs()
+    previous.live.pending_forked = list.new()
     // A damaged pack the installed cut no longer lists left through that
     // cut: relocated, or retired by the ordinary rule.
     // The set is a handful of packs, so a rescan per removal costs nothing
     // and install allocates nothing.
-    loop limit map.len(installing.damaged) + 1 {
+    loop limit map.len(previous.live.scrub_repair.damaged) + 1 {
         let mut gone: Option[u64] = None
-        for (seq, _) in installing.damaged {
-            if let None = disk_index_get(installing.locations.packs, seq) {
+        for (seq, _) in previous.live.scrub_repair.damaged {
+            if let None = disk_index_get(previous.installed.locations.packs, seq) {
                 gone = Some(seq)
                 break
             }
@@ -1374,15 +1431,22 @@ pkg fn install_pack_cut_with_live(
         let Some(seq) = gone else {
             break
         }
-        let _ = map.remove(mut installing.damaged, seq)
-        installing.repaired += 1
-        if let Some(pack) = disk_index_get(previous.locations.packs, seq) {
-            installing.left_bytes = int.saturating_sub(installing.left_bytes, pack.live)
+        let _ = map.remove(mut previous.live.scrub_repair.damaged, seq)
+        previous.live.scrub_repair.repaired += 1
+        if let Some(pack) = disk_index_get(prior_installed.locations.packs, seq) {
+            previous
+                .live
+                .scrub_repair
+                .repair
+                .bytes_left = int.saturating_sub(
+                previous.live.scrub_repair.repair.bytes_left,
+                pack.live,
+            )
         }
     }
-    loop limit map.len(installing.damaged_segments) + 1 {
+    loop limit map.len(previous.live.scrub_repair.damaged_segments) + 1 {
         let mut gone_seg: Option[u64] = None
-        for (seq, _) in installing.damaged_segments {
+        for (seq, _) in previous.live.scrub_repair.damaged_segments {
             if seq < first_live {
                 gone_seg = Some(seq)
                 break
@@ -1391,50 +1455,47 @@ pkg fn install_pack_cut_with_live(
         let Some(seq) = gone_seg else {
             break
         }
-        let _ = map.remove(mut installing.damaged_segments, seq)
+        let _ = map.remove(mut previous.live.scrub_repair.damaged_segments, seq)
     }
-    previous = take installing
 }
 
 pkg fn pack_repair_account(state: PackDiskState) -> RepairAccount {
-    RepairAccount(bytes_left: state.left_bytes, ops_left: state.left_ops, ms_left: state.left_ms)
+    state.live.scrub_repair.repair
 }
 
 pkg fn set_repair_account(mut state: PackDiskState, account: RepairAccount) {
-    state.left_bytes = account.bytes_left
-    state.left_ops = account.ops_left
-    state.left_ms = account.ms_left
+    state.live.scrub_repair.repair = account
 }
 
 pkg fn pack_restore_origin(state: PackDiskState) -> Option[RestoreOrigin] {
-    state.origin
+    state.live.origin
 }
 
 pkg fn pack_swap_receipt(state: PackDiskState) -> Option[SwapReceipt] {
-    clone(state.swap_receipt)
+    clone(state.live.swap_receipt)
 }
 
 pkg fn pack_next(state: PackDiskState) -> u64 {
-    state.next_pack
+    state.installed.next_pack
 }
 
 pkg fn pack_deferred(state: PackDiskState) -> Option[u64] {
-    state.deferred
+    state.installed.deferred
 }
 
 pkg fn set_pack_forks(mut state: PackDiskState, take forked: List[LineageFork]) {
-    state.forked = take forked
+    state.live.pending_forked = take forked
 }
 
 pkg fn prepare_pack_fork(state: PackDiskState) -> Result[Option[List[LineageFork]], store.Error] {
-    let n = list.len(state.forked)
-    if n < list.capacity(state.forked) {
+    let n = list.len(state.live.pending_forked)
+    if n < list.capacity(state.live.pending_forked) {
         return Ok(None)
     }
     disk_allocation(
         scoped fn() -> Result[Option[List[LineageFork]], store.Error] {
             let mut rows: List[LineageFork] = list.with_capacity(order.max(4u64, 2 * n))
-            list.append(mut rows, state.forked)
+            list.append(mut rows, state.live.pending_forked)
             Ok(Some(take rows))
         },
     )
@@ -1446,9 +1507,9 @@ pkg fn append_pack_fork(
     take reserved: Option[List[LineageFork]],
 ) {
     if let Some(take rows) = take reserved {
-        state.forked = take rows
+        state.live.pending_forked = take rows
     }
-    list.push(mut state.forked, fork_row)
+    list.push(mut state.live.pending_forked, fork_row)
 }
 
 pkg fn add_pack_scrub(
@@ -1456,10 +1517,10 @@ pkg fn add_pack_scrub(
     take lease: Arc[ScrubLease],
     take feed: Receiver[ScrubDamage],
 ) -> Result[(), store.Error] {
-    types.capacity(list.try_reserve(mut state.scrubs, 1))?
-    types.capacity(list.try_reserve(mut state.feeds, 1))?
-    list.push(mut state.scrubs, take lease)
-    list.push(mut state.feeds, take feed)
+    types.capacity(list.try_reserve(mut state.live.scrub_repair.scrubs, 1))?
+    types.capacity(list.try_reserve(mut state.live.scrub_repair.feeds, 1))?
+    list.push(mut state.live.scrub_repair.scrubs, take lease)
+    list.push(mut state.live.scrub_repair.feeds, take feed)
     Ok(())
 }
 
@@ -1467,23 +1528,24 @@ pkg fn add_pack_scrub(
 // live journal segment into the damage sets. An entry it cannot make room for
 // stays queued on its feed.
 pkg fn prune_pack_scrubs(mut state: PackDiskState) {
-    prune_scrubs(mut state.scrubs)
+    prune_scrubs(mut state.live.scrub_repair.scrubs)
     let mut slot = 0u64
-    while slot < list.len(state.feeds) limit list.len(state.feeds) {
+    while slot
+        < list.len(state.live.scrub_repair.feeds) limit list.len(state.live.scrub_repair.feeds) {
         let mut closed = false
         loop forever {
-            if let Error(_) = map.try_reserve(mut state.damaged, 1) {
+            if let Error(_) = map.try_reserve(mut state.live.scrub_repair.damaged, 1) {
                 break
             }
-            if let Error(_) = map.try_reserve(mut state.damaged_segments, 1) {
+            if let Error(_) = map.try_reserve(mut state.live.scrub_repair.damaged_segments, 1) {
                 break
             }
-            match channel.try_receive(state.feeds[slot]) {
+            match channel.try_receive(state.live.scrub_repair.feeds[slot]) {
                 Ok(DamagedPack(seq)) => {
-                    let _ = map.insert(mut state.damaged, seq, ())
+                    let _ = map.insert(mut state.live.scrub_repair.damaged, seq, ())
                 },
                 Ok(DamagedSegment(seq)) => {
-                    let _ = map.insert(mut state.damaged_segments, seq, ())
+                    let _ = map.insert(mut state.live.scrub_repair.damaged_segments, seq, ())
                 },
                 Error(Empty) => break,
                 Error(Closed) => {
@@ -1493,7 +1555,7 @@ pkg fn prune_pack_scrubs(mut state: PackDiskState) {
             }
         }
         if closed {
-            let _ = list.swap_remove(mut state.feeds, slot)
+            let _ = list.swap_remove(mut state.live.scrub_repair.feeds, slot)
         } else {
             slot += 1
         }
@@ -1505,50 +1567,50 @@ pkg fn prune_pack_scrubs(mut state: PackDiskState) {
 // index is dropped instead: that cut derives a new one from the frames, and
 // the old file is retired with the carried packs.
 pkg fn mark_pack_damaged(mut state: PackDiskState, seq: u64) -> Result[(), store.Error] {
-    types.capacity(map.try_reserve(mut state.damaged, 1))?
-    map.insert(mut state.damaged, seq, ())
-    if let Some(index) = state.locations.checkpoint {
+    types.capacity(map.try_reserve(mut state.live.scrub_repair.damaged, 1))?
+    map.insert(mut state.live.scrub_repair.damaged, seq, ())
+    if let Some(index) = state.installed.locations.checkpoint {
         if index.pack == seq {
-            state.locations.checkpoint = None
+            state.installed.locations.checkpoint = None
         }
     }
     Ok(())
 }
 
 pkg fn pack_damaged(state: PackDiskState) -> View[Map[u64, ()]] in state {
-    view state.damaged
+    view state.live.scrub_repair.damaged
 }
 
 pkg fn pack_damaged_segments(state: PackDiskState) -> View[Map[u64, ()]] in state {
-    view state.damaged_segments
+    view state.live.scrub_repair.damaged_segments
 }
 
 pkg fn pack_repaired(state: PackDiskState) -> u64 {
-    state.repaired
+    state.live.scrub_repair.repaired
 }
 
 pkg fn pack_locations(state: PackDiskState) -> View[PageLocations] in state {
-    view state.locations
+    view state.installed.locations
 }
 
 pkg fn pack_lists(state: PackDiskState) -> View[PagedLists] in state {
-    view state.lists
+    view state.installed.lists
 }
 
 pkg fn pack_owners(state: PackDiskState) -> View[Map[IncomingEdge, u64]] in state {
-    view state.owners
+    view state.installed.owners
 }
 
 pkg fn pack_carried(state: PackDiskState) -> View[List[u64]] in state {
-    view state.carried
+    view state.installed.carried
 }
 
 pkg fn pack_forked(state: PackDiskState) -> View[List[LineageFork]] in state {
-    view state.forked
+    view state.live.pending_forked
 }
 
 pkg fn pack_scrubs(state: PackDiskState) -> View[List[Arc[ScrubLease]]] in state {
-    view state.scrubs
+    view state.live.scrub_repair.scrubs
 }
 
 fn remember_roots(

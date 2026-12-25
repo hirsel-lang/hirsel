@@ -355,18 +355,23 @@ pkg fn emit_located_frame(
         },
         PageBody(page) => emit_located_page(mut out, page, frame.size, frame.stamp, locate)?,
     }
-    let bound_checksum = disk_allocation(
-        scoped fn() -> Result[u64, store.Error] {
-            types
-                .capacity(format.disk_check(
-                context,
-                offset,
-                list.slice(out, offset, offset + 8),
-                list.slice(out, offset + 16, list.len(out)),
-            ))
-        },
-    )?
-    list.set_word_le(mut out, offset + 8, bound_checksum)
+    let end = list.len(out)
+    if offset >= format.BORROWED_BYTES {
+        format.seal_frame_borrowing(mut out, offset, end, context, offset)
+    } else {
+        let bound_checksum = disk_allocation(
+            scoped fn() -> Result[u64, store.Error] {
+                types
+                    .capacity(format.disk_check(
+                    context,
+                    offset,
+                    list.slice(out, offset, offset + 8),
+                    list.slice(out, offset + 16, end),
+                ))
+            },
+        )?
+        list.set_word_le(mut out, offset + 8, bound_checksum)
+    }
     Ok(page_layout.LocatedFrame(
         pack: context.seq,
         offset: offset,
@@ -426,7 +431,9 @@ pkg fn emit_pack_frame(
             child_place(known, pack.seq, emission.emitted, stamp)
         },
     )?
-    let digest = std.sha256.hash(list.slice(out, located.offset, list.len(out)))
+    let mut hashed = std.sha256.start()
+    std.sha256.add(mut hashed, out, located.offset, list.len(out))
+    let digest = std.sha256.finish(hashed)
     list.push(mut emission.emitted, CheckpointFrame(place: located, class: layout.class, digest))
     emission.slot += 1
     Ok(())
@@ -510,22 +517,55 @@ pkg fn cut_output_buffers(
     )
 }
 
+// Bound open `.tmp` pack descriptors kept between batched write and `fsync`.
+const PENDING_PACK_BATCH: u64 = 4u64
+
 // A cut's page emission across quanta (TEND-2): the run (blobs, data pages,
-// list packs) and the pack in it that is owed next, and that pack's frames
-// encoded so far.
+// list packs) and the pack in it that is owed next, that pack's frames encoded
+// so far, and any written `.tmp` pack handles awaiting batched `fsync` + `rename`
+// (keeping each original writer handle open across `fsync` so Linux `errseq_t`
+// writeback errors are always observed on the handle that issued the write).
 pkg type CutEmission: send {
     run: u64,
     pack: u64,
-    open: Option[PackEmission]
+    open: Option[PackEmission],
+    pending_packs: List[(u64, u64, HostFile)]
 }
 
 pkg fn cut_emission() -> CutEmission {
-    CutEmission(run: 0, pack: 0, open: None)
+    CutEmission(run: 0, pack: 0, open: None, pending_packs: list.new())
+}
+
+// Batches `fsync` + `close` then `rename` across every open `.tmp` pack written
+// during the cut, preserving single-`buffers.out` RSS while overlapping
+// page-cache writeback without losing `errseq_t` writeback errors.
+pkg fn flush_pending_packs(
+    d: Dir,
+    mut buffers: PackBuffers,
+    mut at: CutEmission,
+) -> Result[(), store.Error] waits {
+    let mut pending = replace(mut at.pending_packs, list.new())
+    let mut seqs: List[u64] = list.with_capacity(list.len(pending))
+    while list.len(pending) != 0 limit list.len(pending) {
+        let (seq, size, take file) = list.remove(mut pending, 0)
+        disk_sync_file(take file, size)?
+        list.push(mut seqs, seq)
+    }
+    for seq in seqs {
+        string.truncate(mut buffers.destination, 0)
+        string.push(mut buffers.destination, "p-\(seq)")
+        string.truncate(mut buffers.temporary, 0)
+        string.push(mut buffers.temporary, buffers.destination)
+        string.push(mut buffers.temporary, ".tmp")
+        disk_io(host.rename(d, buffers.temporary, buffers.destination))?
+    }
+    Ok(())
 }
 
 // The next pack of `layout` owed by `at`: at most `units` of its frames, and
-// at least one (TEND-4). A pack whose last frame is encoded is written, synced
-// and renamed, so a call syncs at most once.
+// at least one (TEND-4). Single-pack cuts write, sync and rename in one pass;
+// multi-pack cuts write `.tmp` packs reusing `buffers.out` and defer `fsync`
+// + `rename` to `flush_pending_packs`.
 pkg fn pack_units(
     d: Dir,
     id: store.StoreId,
@@ -534,6 +574,7 @@ pkg fn pack_units(
     mut buffers: PackBuffers,
     mut at: CutEmission,
     units: u64,
+    more_packs: bool,
 ) -> Result[(), store.Error] waits {
     let pack = layout.packs[at.pack]
     let mut emission = match replace(mut at.open, None) {
@@ -555,8 +596,17 @@ pkg fn pack_units(
     string.truncate(mut buffers.temporary, 0)
     string.push(mut buffers.temporary, buffers.destination)
     string.push(mut buffers.temporary, ".tmp")
-    disk_write_synced(d, buffers.temporary, buffers.out)?
-    disk_io(host.rename(d, buffers.temporary, buffers.destination))?
+    if !more_packs && list.len(at.pending_packs) == 0 {
+        disk_write_synced(d, buffers.temporary, buffers.out)?
+        disk_io(host.rename(d, buffers.temporary, buffers.destination))?
+    } else {
+        let opened = disk_write_unsynced(d, buffers.temporary, buffers.out)?
+        types.capacity(list.try_reserve(mut at.pending_packs, 1))?
+        list.push(mut at.pending_packs, (pack.seq, list.len(buffers.out), take opened))
+        if list.len(at.pending_packs) >= PENDING_PACK_BATCH {
+            flush_pending_packs(d, mut buffers, mut at)?
+        }
+    }
     at.pack += 1
     Ok(())
 }
@@ -601,13 +651,28 @@ pkg fn write_page_cut_units(
     let mut known = take locations
     skip_written_runs(mut at, blobs, data_pages, lists.run_packs)
     match at.run {
-        0 => pack_units(d, id, blobs, mut known, mut buffers, mut at, units)?,
-        1 => pack_units(d, id, data_pages, mut known, mut buffers, mut at, units)?,
-        2 => pack_units(d, id, lists.run_packs, mut known, mut buffers, mut at, units)?,
+        0 => {
+            let more = at.pack + 1 < list.len(blobs.packs)
+                || list.len(data_pages.packs) != 0
+                || list.len(lists.run_packs.packs) != 0
+            pack_units(d, id, blobs, mut known, mut buffers, mut at, units, more)?
+        },
+        1 => {
+            let more = at.pack + 1 < list.len(data_pages.packs)
+                || list.len(lists.run_packs.packs) != 0
+            pack_units(d, id, data_pages, mut known, mut buffers, mut at, units, more)?
+        },
+        2 => {
+            let more = at.pack + 1 < list.len(lists.run_packs.packs)
+            pack_units(d, id, lists.run_packs, mut known, mut buffers, mut at, units, more)?
+        },
         _ => {},
     }
     skip_written_runs(mut at, blobs, data_pages, lists.run_packs)
     let written = at.run >= 3
+    if written && list.len(at.pending_packs) != 0 {
+        flush_pending_packs(d, mut buffers, mut at)?
+    }
     Ok((
         PagedCutLayout(
             locations: take known,

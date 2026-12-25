@@ -14,34 +14,67 @@ pkg type TieredCutPack: send {
     frames: List[PlannedTieredFrame]
 }
 
+pkg type TieredCutOutcome: send =
+    NoTieredChanges(roots: List[pages.Roots])
+    | SealedTieredCut(
+        // Class 4 first, then class 3, in pack order (T4).
+        packs: List[TieredCutPack],
+        // The participants' roots in `cut_participants` order, each Tiered
+        // `CollectionRoot` sealed to its emitted location.
+        sealed_roots: List[pages.Roots],
+        // The watermark when a promoted root materialized its Snapshot's overlay (§13.5 step 3).
+        materialized_pin: Option[u64],
+        // Stamp -> LocatedFrame emitted by this cut's Tiered stage (for Pass-2 chunk cuts).
+        emitted: Map[u64, page_layout.LocatedFrame],
+    )
+
 pkg type TieredCutStage: send {
-    // Class 4 first, then class 3, in pack order (T4).
-    packs: List[TieredCutPack],
-    // The participants' roots in `cut_participants` order, each Tiered
-    // `CollectionRoot` sealed to its emitted location.
-    roots: List[pages.Roots],
+    outcome: TieredCutOutcome,
     next_pack: u64,
     // The first stamp the fold left unissued.
     stamp_end: u64,
-    // The fold released a replay overlay, a residency change loaded a tree,
-    // or a promotion re-pointed a root, so the holders take these roots even
-    // when the stage emitted nothing.
-    folded: bool,
-    // The promoted root materialized its Snapshot's overlay (§13.5 step 3).
-    materialized: bool,
     // T8 step 3's added rows, live then fold order, and step 4's drain.
     queue: manifest.CutQueue,
     // The probes this cut leaves running and the inventories it leases.
     compaction: TieredCompaction,
-    // Stamp -> LocatedFrame emitted by this cut's Tiered stage (for Pass-2 chunk cuts).
-    emitted: Map[u64, page_layout.LocatedFrame],
     direct: Map[u64, ()],
     promoted_direct: Map[u64, ()],
     journal_holders: Map[u64, u32]
 }
 
 pkg fn tiered_cut_stage_empty(cut_stage: TieredCutStage) -> bool {
-    list.len(cut_stage.packs) == 0 && !cut_stage.folded && list.len(cut_stage.queue.retiring) == 0
+    match cut_stage.outcome {
+        NoTieredChanges(..) => true,
+        SealedTieredCut(..) => false,
+    }
+}
+
+pkg fn tiered_cut_roots(cut_stage: TieredCutStage) -> View[List[pages.Roots]] in cut_stage {
+    match cut_stage.outcome {
+        NoTieredChanges(roots) => view roots,
+        SealedTieredCut(sealed_roots, ..) => view sealed_roots,
+    }
+}
+
+pkg fn tiered_cut_pack_count(cut_stage: TieredCutStage) -> u64 {
+    match cut_stage.outcome {
+        NoTieredChanges(..) => 0,
+        SealedTieredCut(packs, ..) => list.len(packs),
+    }
+}
+
+pkg fn tiered_cut_output_width(cut_stage: TieredCutStage) -> u64 {
+    match cut_stage.outcome {
+        NoTieredChanges(..) => 0,
+        SealedTieredCut(packs, ..) => tiered_output_width(packs),
+    }
+}
+
+pkg fn tiered_cut_materialized_pin(cut_stage: TieredCutStage) -> Option[u64] {
+    match cut_stage.outcome {
+        NoTieredChanges(..) => None,
+        SealedTieredCut(materialized_pin, ..) => materialized_pin,
+    }
 }
 
 fn tiered_child_place(
@@ -196,7 +229,7 @@ pkg fn sealed_cut_holders(
     take holders: List[manifest.HeldPage],
     cut_stage: TieredCutStage,
 ) -> Result[List[manifest.HeldPage], store.Error] {
-    if tiered_cut_stage_empty(cut_stage) {
+    let SealedTieredCut(sealed_roots, ..) = view cut_stage.outcome else {
         return Ok(take holders)
     }
     let mut ready: List[manifest.HeldPage] = list.new()
@@ -204,7 +237,7 @@ pkg fn sealed_cut_holders(
     let mut slot = 0u64
     for held in holders {
         let root = if let HolderSource(_, _, 0) = held.source {
-            let chosen = arc.share(cut_stage.roots[slot].collections.root)
+            let chosen = arc.share(sealed_roots[slot].collections.root)
             slot += 1
             take chosen
         } else {
@@ -221,10 +254,12 @@ pkg fn emitted_blob_packs(
     cut_stage: TieredCutStage,
 ) -> Result[Map[u64, pages.PagePack], store.Error] {
     let mut blob_packs: Map[u64, pages.PagePack] = map.new()
-    for written in cut_stage.packs {
-        if written.pack.class == 4 {
-            types.capacity(map.try_reserve(mut blob_packs, 1))?
-            map.insert(mut blob_packs, written.seq, written.pack)
+    if let SealedTieredCut(packs, ..) = view cut_stage.outcome {
+        for written in packs {
+            if written.pack.class == 4 {
+                types.capacity(map.try_reserve(mut blob_packs, 1))?
+                map.insert(mut blob_packs, written.seq, written.pack)
+            }
         }
     }
     Ok(take blob_packs)
@@ -234,14 +269,16 @@ pkg fn list_tiered_cut(
     mut known: manifest.PageLocations,
     cut_stage: TieredCutStage,
 ) -> Result[(), store.Error] {
-    for written in cut_stage.packs {
-        types
-            .capacity(manifest.disk_index_put(
-            mut known.packs,
-            written.seq,
-            written.pack,
-            manifest.pack_edge_charge,
-        ))?
+    if let SealedTieredCut(packs, ..) = view cut_stage.outcome {
+        for written in packs {
+            types
+                .capacity(manifest.disk_index_put(
+                mut known.packs,
+                written.seq,
+                written.pack,
+                manifest.pack_edge_charge,
+            ))?
+        }
     }
     Ok(())
 }
@@ -253,7 +290,8 @@ pkg fn write_tiered_cut(
     cut_stage: TieredCutStage,
     mut buffers: manifest.PackBuffers,
 ) -> Result[(), store.Error] waits {
-    for index in 0 .. list.len(cut_stage.packs) {
+    let count = tiered_cut_pack_count(cut_stage)
+    for index in 0 .. count {
         write_tiered_pack(d, id, cut_stage, index, mut buffers)?
     }
     Ok(())
@@ -268,7 +306,10 @@ pkg fn write_tiered_pack(
     index: u64,
     mut buffers: manifest.PackBuffers,
 ) -> Result[(), store.Error] waits {
-    let written = view cut_stage.packs[index]
+    let SealedTieredCut(packs, ..) = view cut_stage.outcome else {
+        fail("store: write_tiered_pack requires a sealed tiered cut")
+    }
+    let written = view packs[index]
     string.truncate(mut buffers.destination, 0)
     string.push(mut buffers.destination, "p-\(written.seq)")
     string.truncate(mut buffers.temporary, 0)

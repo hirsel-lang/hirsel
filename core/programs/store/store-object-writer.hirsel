@@ -141,8 +141,15 @@ fn request_retained(
     Ok(())
 }
 
-fn empty_lazy_read_cache() -> Latest[pages.CheckpointReadCache] {
-    latest.new(arc.new(pages.empty_checkpoint_read_cache()))
+type DiskBackend = DirJournal(journal.DirJournalState) | ObjectJournal(ObjectBackend)
+
+type LazyCheckpointState {
+    checkpoint: Option[Arc[manifest.PageManifest]],
+    lease: Option[Arc[pages.LazyCheckpointLease]],
+    snapshots: Map[u64, Arc[page_layout.Page]],
+    read_cache: Latest[pages.CheckpointReadCache],
+    hydrated_holders: Latest[Map[u64, Arc[page_layout.Page]]],
+    load: Option[pages.LazyLoad]
 }
 
 type DiskState {
@@ -157,32 +164,27 @@ type DiskState {
     // (§3.5a "Catch-up"): they reach the child as the round's STEPS.
     retention: journal.RecordRetention,
     packs: manifest.PackDiskState,
-    lazy_checkpoint: Option[Arc[manifest.PageManifest]],
-    lazy_lease: Option[Arc[pages.LazyCheckpointLease]],
-    lazy_snapshots: Map[u64, Arc[page_layout.Page]],
-    lazy_read_cache: Latest[pages.CheckpointReadCache],
-    hydrated_holders: Latest[Map[u64, Arc[page_layout.Page]]],
-    // Present for a store that opened with a lazy checkpoint.
-    lazy_load: Option[pages.LazyLoad],
+    // Present only while a lazily opened Directory checkpoint or its retired
+    // holder lease is still live.
+    lazy: Option[LazyCheckpointState],
     reader_holds: ReaderHolds,
-    dir: Option[journal.DirJournalState],
-    object: Option[ObjectBackend],
+    backend: DiskBackend,
     tasks: Tasks,
     tiered: pager.DiskPagerState,
     journal_zstd: manifest.JournalZstdEncoder
 }
 
 fn object_sender(state: DiskState) -> View[Sender[object_writer.JournalMsg]] in state {
-    match state.object {
-        Some(obj) => object_writer.sender(obj.state),
-        None => fail("store: an Object journal is required"),
+    match state.backend {
+        ObjectJournal(obj) => object_writer.sender(obj.state),
+        DirJournal(_) => fail("store: an Object journal is required"),
     }
 }
 
 fn object_state(db: Db) -> View[object_writer.ObjectWriterState] in db {
-    match disk_state(db).object {
-        Some(obj) => view obj.state,
-        None => fail("object writer state required"),
+    match disk_state(db).backend {
+        ObjectJournal(obj) => view obj.state,
+        DirJournal(_) => fail("object writer state required"),
     }
 }
 
@@ -346,7 +348,7 @@ fn object_ops_start_residency_pager(
 ) -> Result[pager.TieredPagerLink, Error] {
     let state = disk_state(db)
     let o = state.options
-    let Some(obj) = view state.object else {
+    let ObjectJournal(obj) = view state.backend else {
         fail("Bucket writer owns a read opener")
     }
     let Some((place, reach, ms)) = view obj.scrub_reader else {
@@ -1103,15 +1105,9 @@ fn open_bucket_writer(
         transfer: transfer.new_state(),
         retention: journal.record_retention(head.checkpoint.seq),
         packs: take pages,
-        lazy_checkpoint: None,
-        lazy_lease: None,
-        lazy_snapshots: map.new(),
-        lazy_read_cache: empty_lazy_read_cache(),
-        hydrated_holders: latest.new(arc.new(map.new())),
-        lazy_load: None,
+        lazy: None,
         reader_holds: ReaderHolds(retained: take retained, requested: list.new()),
-        dir: None,
-        object: Some(ObjectBackend(
+        backend: ObjectJournal(ObjectBackend(
             state: take object,
             scrub_reader: Some((take scrub_place, take scrub_reach, op_ms)),
             ops: object_backend_ops(),
@@ -1159,7 +1155,7 @@ fn open_bucket_writer(
             mut db.disk,
             take returned_start,
             fn(mut state: DiskState, take pending: object_writer.ObjectJournalStart) -> s3.Client {
-                if let Some(mut obj) = state.object {
+                if let ObjectJournal(mut obj) = state.backend {
                     return object_writer.refused_open_client(mut obj.state, take pending)
                 }
                 fail("Bucket writer required")
@@ -1201,7 +1197,7 @@ fn open_bucket_writer(
 
 pub fn claim_of(db: Db) -> Result[Claim, Error] {
     if let Some(connection) = db.disk {
-        if let Some(obj) = connection.object {
+        if let ObjectJournal(obj) = connection.backend {
             return Ok(object_writer.claim_pair(obj.state))
         }
     }
@@ -1210,7 +1206,7 @@ pub fn claim_of(db: Db) -> Result[Claim, Error] {
 
 pub fn origin_of(db: Db) -> Result[Option[Origin], Error] {
     if let Some(connection) = db.disk {
-        if let Some(obj) = connection.object {
+        if let ObjectJournal(obj) = connection.backend {
             return match object_writer.claim_origin(obj.state) {
                 Some(o) => Ok(Some(history.history_origin(o))),
                 None => Ok(None),
@@ -1265,7 +1261,7 @@ fn object_cut_close(mut db: Db) -> Result[(), Error] waits {
     edit_disk(
         mut db.disk,
         scoped fn(mut state: DiskState) {
-            if let Some(mut obj) = state.object {
+            if let ObjectJournal(mut obj) = state.backend {
                 object_writer.set_drop_attach(mut obj.state, true)
             }
         },
@@ -1274,7 +1270,7 @@ fn object_cut_close(mut db: Db) -> Result[(), Error] waits {
     edit_disk(
         mut db.disk,
         scoped fn(mut state: DiskState) {
-            if let Some(mut obj) = state.object {
+            if let ObjectJournal(mut obj) = state.backend {
                 object_writer.set_drop_attach(mut obj.state, false)
             }
         },
@@ -1300,7 +1296,7 @@ fn take_object_journal_with(
     Error,
 ] waits {
     if !allow_attached {
-        if let Some(obj) = disk_state(db).object {
+        if let ObjectJournal(obj) = disk_state(db).backend {
             if let Some(sid) = object_writer.attached_stream(obj.state) {
                 return Error(Attached(Some(sid)))
             }
@@ -1432,7 +1428,7 @@ fn cut_object_session(
                 mut db.disk,
                 take saved,
                 scoped fn(mut state: DiskState, take terminal: Error) {
-                    if let Some(mut obj) = state.object {
+                    if let ObjectJournal(mut obj) = state.backend {
                         object_writer.latch_failure(mut obj.state, take terminal)
                     }
                 },
@@ -1580,7 +1576,7 @@ fn object_cut_work(
             mut stamp: u64,
         ) -> Result[
             (
-                manifest.PackDiskState,
+                manifest.InstalledPackCut,
                 pager.TieredCompaction,
                 object_writer.PublishedCut,
                 u64,
@@ -1616,9 +1612,14 @@ fn object_cut_work(
             }
             let mut buffers = manifest.cut_output_buffers(
                 cut_plan,
-                order.max(manifest_bytes, pager.tiered_output_width(staged.packs)),
+                order.max(manifest_bytes, pager.tiered_cut_output_width(staged)),
                 limit,
             )?
+            let empty_packs: List[pager.TieredCutPack] = list.new()
+            let staged_packs: View[List[pager.TieredCutPack]] = match view staged.outcome {
+                SealedTieredCut(packs, ..) => view packs,
+                NoTieredChanges(..) => view empty_packs,
+            }
             let (
                 generation,
                 take layout,
@@ -1627,7 +1628,7 @@ fn object_cut_work(
                 mut lane,
                 old,
                 take cut_plan,
-                staged.packs,
+                staged_packs,
                 object_writer.object_locator(object_state(db)),
                 manifest.direct_packs(disk_state(db).packs),
                 pager.pager_fill_target(db.pager),
@@ -1639,7 +1640,7 @@ fn object_cut_work(
                 mut buffers.out,
                 db,
                 delta,
-                staged.roots,
+                pager.tiered_cut_roots(staged),
                 generation,
                 seq,
                 seq,
@@ -1654,7 +1655,7 @@ fn object_cut_work(
                 _,
             ) = manifest.disk_allocation(
                 scoped fn() -> Result[
-                    (manifest.PackDiskState, pager.TieredCompaction, journal.DiskRemovals),
+                    (manifest.InstalledPackCut, pager.TieredCompaction, journal.DiskRemovals),
                     Error,
                 ] {
                     journal.cut_retirement(
@@ -1677,12 +1678,12 @@ fn object_cut_work(
             )?
             let settled = history.prepare_tiered_install(
                 mut staged,
-                manifest.pack_locations(pages),
+                pages.locations,
                 Some(view locator),
                 generation,
                 stamp,
             )?
-            let banks = prepare_cut_banks(db, delta, staged.roots, slots)?
+            let banks = prepare_cut_banks(db, delta, pager.tiered_cut_roots(staged), slots)?
             let tails = prepare_sealed_tail_bases(db, delta, staged, heads)?
             let (
                 installed,
@@ -1780,14 +1781,14 @@ fn object_cut_work(
         take event,
         take retained,
     ) = plan?
-    let resident_pages = manifest.resident_location_charge(manifest.pack_locations(candidate_pages))
+    let resident_pages = manifest.resident_location_charge(candidate_pages.locations)
     write_disk(
         mut db.disk,
         (take candidate_pages, take published, take retained),
         scoped fn(
             mut state: DiskState,
             take installation: (
-                manifest.PackDiskState,
+                manifest.InstalledPackCut,
                 object_writer.PublishedCut,
                 List[pages.HistoryRef],
             ),
@@ -1795,7 +1796,7 @@ fn object_cut_work(
             let (take installed, take installed_cut, take captures) = take installation
             manifest.install_pack_cut(mut state.packs, take installed)
             state.retention = journal.record_retention(seq)
-            if let Some(mut obj) = state.object {
+            if let ObjectJournal(mut obj) = state.backend {
                 object_writer.install_cut(mut obj.state, take installed_cut)
             }
             state.reader_holds = ReaderHolds(retained: take captures, requested: list.new())
@@ -1808,12 +1809,14 @@ fn object_cut_work(
             install_tiered_compaction(mut state, take candidate)
         },
     )
-    db.accounting.tiered = settled
     db.accounting.checkpointed = generation
     db.accounting.tiered_reserve = cut_pager_reserve(db, delta)
-    db.accounting.resident = base.account
+    let pin_changes = db.accounting.changes
+    let _ = txn.apply_pinned_cut_account(
+        mut db.accounting,
+        txn.PinnedCutAccount(pin_changes, resident: base.account, tiered: settled),
+    )
     db.accounting.page_resident = resident_pages
-    db.accounting.settled = db.accounting.changes
     let leased_step = build_leased_step(db, delta)
     let held_delta = install_tiered_holders(mut db, take delta, take staged)
     pages.install_head_slots(mut db.holders, take slots)
@@ -1910,7 +1913,7 @@ fn object_skip_fence(mut db: Db) -> Result[(), Error] waits {
             edit_disk(
                 mut db.disk,
                 scoped fn(mut state: DiskState) {
-                    if let Some(mut obj) = state.object {
+                    if let ObjectJournal(mut obj) = state.backend {
                         object_writer.latch_failure(mut obj.state, Fenced(epoch))
                     }
                 },

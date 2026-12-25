@@ -16,7 +16,8 @@ fn tiered_without_paging(roots: List[pages.Roots]) -> bool {
 // frontier of a dirty Hot root. The old root remains authoritative until
 // the cut publishes. Its pages are queued under main without reading them.
 fn queue_superseded(
-    db: Db,
+    main_id: u32,
+    main_collections: Arc[page_layout.Page],
     delta: HolderDelta,
     mut seen: Map[(u32, u64, u64), ()],
     mut queued: List[manifest.DeferredFree],
@@ -24,11 +25,10 @@ fn queue_superseded(
     let ReplaceMain(replacement, _) = view delta else {
         return Ok(())
     }
-    let head = pages.holder_heads(db.holders)[0]
     for id in replacement.superseded {
         let Some(
             (root, desc),
-        ) = page_layout.collection_slot(head.roots.collections.root, catalog.prefix(id)?) else {
+        ) = page_layout.collection_slot(main_collections, catalog.prefix(id)?) else {
             continue
         }
         if pages.collection_descriptor(desc).residency != ResidentTiered {
@@ -39,14 +39,14 @@ fn queue_superseded(
         for take effect in take effects {
             if let FoldDropped(take target) = take effect {
                 let frame = format.tiered_frame_id(target)
-                let key = (head.id, frame.pack, frame.offset)
+                let key = (main_id, frame.pack, frame.offset)
                 if !map.contains(seen, key) {
                     types.capacity(map.try_reserve(mut seen, 1))?
                     map.insert(mut seen, key, ())
                     types.capacity(list.try_reserve(mut queued, 1))?
                     list.push(
                         mut queued,
-                        manifest.DeferredFree(branch_id: head.id, target: take target),
+                        manifest.DeferredFree(branch_id: main_id, target: take target),
                     )
                 }
             }
@@ -62,27 +62,42 @@ type TieredStaging {
     next_stamp: u64,
     first_pack: u64,
     cap: u64,
-    folded: bool,
-    materialized: bool,
     queue: manifest.CutQueue,
     compaction: pager.TieredCompaction,
     direct: Map[u64, ()],
     promoted_direct: Map[u64, ()],
     journal_holders: Map[u64, u32],
-    resident: pager.ResidentChunks,
-    moving: Map[u64, pager.TieredQueueMove],
-    phase: StagingPhase,
-    planner: pager.TieredPlanner,
-    packs: List[pager.TieredCutPack],
-    emitted: Map[u64, page_layout.LocatedFrame]
+    phase: StagingPhase
 }
 
 // The class-4 run, then the resident chunk copies and the class-3 run (T4).
 // A cut that emits, moves and folds nothing plans no page run.
 type StagingPhase =
-    PlanBlobs(pages: List[pager.TieredEmitFrame])
-    | PlanPages(moved: bool)
-    | StagingIdle
+    PlanBlobs(
+        pages: List[pager.TieredEmitFrame],
+        resident: pager.ResidentChunks,
+        moving: Map[u64, pager.TieredQueueMove],
+        planner: pager.TieredPlanner,
+        packs: List[pager.TieredCutPack],
+        emitted: Map[u64, page_layout.LocatedFrame],
+        folded: bool,
+        materialized: bool,
+    )
+    | PlanPages(
+        moving: Map[u64, pager.TieredQueueMove],
+        planner: pager.TieredPlanner,
+        packs: List[pager.TieredCutPack],
+        emitted: Map[u64, page_layout.LocatedFrame],
+        materialized: bool,
+    )
+    | StagingNoChanges
+    | StagingReady(
+        moving: Map[u64, pager.TieredQueueMove],
+        next_pack: u64,
+        packs: List[pager.TieredCutPack],
+        emitted: Map[u64, page_layout.LocatedFrame],
+        materialized: bool,
+    )
 
 // T2 then T4: every Hot Tiered page and blob that a participant reaches is
 // emitted once by stamp, class 4 then class 3, from the installed `next_pack`
@@ -90,6 +105,8 @@ type StagingPhase =
 // in quanta of at most `units` frames.
 fn open_tiered_cut(
     db: Db,
+    main_id: u32,
+    main_collections: Arc[page_layout.Page],
     delta: HolderDelta,
     take participants: List[pages.Roots],
     branches: List[u32],
@@ -130,16 +147,10 @@ fn open_tiered_cut(
     )?
     if let ReplaceMain(replacement, _) = delta {
         if list.len(replacement.superseded) != 0 {
-            queue_superseded(db, delta, mut seen, mut queued)?
+            queue_superseded(main_id, main_collections, delta, mut seen, mut queued)?
         }
         if let Some(freed) = view replacement.chunk_freed {
-            queue_index_chunk_frees(
-                freed,
-                pages.holder_heads(db.holders)[0].id,
-                mut seen,
-                mut queued,
-                mut replaced,
-            )?
+            queue_index_chunk_frees(freed, main_id, mut seen, mut queued, mut replaced)?
         }
     }
     let (restamp, unload): (Option[u32], Option[u32]) = match cut_residency(delta) {
@@ -221,7 +232,7 @@ fn open_tiered_cut(
     )?
     queue.moved = take moved
     queue.retiring = take retiring
-    let mut staging = start_tiered_planner(
+    let staging = start_tiered_planner(
         disk_state(db).packs,
         take roots,
         restamp,
@@ -230,13 +241,13 @@ fn open_tiered_cut(
         cap,
         folded,
         materialized,
+        purge_active(db),
         take queue,
         take compaction,
         take journal_holders,
         take resident,
         take moving,
     )?
-    staging.planner.separate_levels = purge_active(db)
     Ok(take staging)
 }
 
@@ -249,6 +260,7 @@ fn start_tiered_planner(
     cap: u64,
     folded: bool,
     materialized: bool,
+    separate_levels: bool,
     take queue: manifest.CutQueue,
     take compaction: pager.TieredCompaction,
     take journal_holders: Map[u64, u32],
@@ -264,25 +276,28 @@ fn start_tiered_planner(
     let direct = pager.direct_cut_stamps(installed, pending, queue, mut promoted_direct)?
     let pager.TieredCutFrames(pages: take staged_page_frames, blobs: take blobs, ..) = take pending
     let mut planner = pager.tiered_planner(first_pack)
+    planner.separate_levels = separate_levels
     pager.start_tiered_run(mut planner, take blobs, 4, cap)
     Ok(TieredStaging(
         roots: take roots,
         next_stamp: next_stamp,
         first_pack: first_pack,
         cap: cap,
-        folded: folded,
-        materialized: materialized,
         queue: take queue,
         compaction: take compaction,
         direct: take direct,
         promoted_direct: take promoted_direct,
         journal_holders: take journal_holders,
-        resident: take resident,
-        moving: take moving,
-        phase: PlanBlobs(pages: take staged_page_frames),
-        planner: take planner,
-        packs: list.new(),
-        emitted: map.new(),
+        phase: PlanBlobs(
+            pages: take staged_page_frames,
+            resident: take resident,
+            moving: take moving,
+            planner: take planner,
+            packs: list.new(),
+            emitted: map.new(),
+            folded: folded,
+            materialized: materialized,
+        ),
     ))
 }
 
@@ -294,44 +309,111 @@ fn plan_tiered_quantum(
     mut staging: TieredStaging,
     units: u64,
 ) -> Result[bool, Error] {
-    if let StagingIdle = staging.phase {
-        return Ok(true)
-    }
-    if !pager.plan_tiered_packs(
-        mut staging.planner,
-        mut staging.emitted,
-        mut staging.packs,
-        units,
-    )? {
-        return Ok(false)
-    }
-    let staged_page_frames = match replace(mut staging.phase, StagingIdle) {
-        PlanBlobs(pages: take frames) => take frames,
-        take phase => {
-            staging.phase = take phase
-            return Ok(true)
+    match replace(mut staging.phase, StagingNoChanges) {
+        StagingNoChanges => Ok(true),
+        StagingReady(
+            moving: take moving,
+            next_pack: next_pack,
+            packs: take packs,
+            emitted: take emitted,
+            materialized: materialized,
+        ) => {
+            staging
+                .phase = StagingReady(
+                moving: take moving,
+                next_pack: next_pack,
+                packs: take packs,
+                emitted: take emitted,
+                materialized: materialized,
+            )
+            Ok(true)
+        },
+        PlanBlobs(
+            pages: take staged_page_frames,
+            resident: take resident,
+            moving: take moving,
+            planner: take planner,
+            packs: take packs,
+            emitted: take emitted,
+            folded: folded,
+            materialized: materialized,
+        ) => {
+            let mut cur_planner = take planner
+            let mut cur_emitted = take emitted
+            let mut cur_packs = take packs
+            if !pager.plan_tiered_packs(mut cur_planner, mut cur_emitted, mut cur_packs, units)? {
+                staging
+                    .phase = PlanBlobs(
+                    pages: take staged_page_frames,
+                    resident: take resident,
+                    moving: take moving,
+                    planner: take cur_planner,
+                    packs: take cur_packs,
+                    emitted: take cur_emitted,
+                    folded: folded,
+                    materialized: materialized,
+                )
+                return Ok(false)
+            }
+            let moved = pager.relocate_resident_chunks(
+                resident,
+                installed,
+                staging.compaction.probes,
+                staging.queue.retiring,
+                cur_emitted,
+                mut staging.roots,
+                mut staging.next_stamp,
+                mut cur_planner,
+                mut cur_packs,
+            )?
+            if list.len(staged_page_frames) == 0 && list.len(cur_packs) == 0 && !moved && !folded {
+                staging.phase = StagingNoChanges
+                return Ok(true)
+            }
+            pager.start_tiered_run(mut cur_planner, take staged_page_frames, 3, staging.cap)
+            staging
+                .phase = PlanPages(
+                moving: take moving,
+                planner: take cur_planner,
+                packs: take cur_packs,
+                emitted: take cur_emitted,
+                materialized: materialized,
+            )
+            Ok(false)
+        },
+        PlanPages(
+            moving: take moving,
+            planner: take planner,
+            packs: take packs,
+            emitted: take emitted,
+            materialized: materialized,
+        ) => {
+            let mut cur_planner = take planner
+            let mut cur_emitted = take emitted
+            let mut cur_packs = take packs
+            if !pager.plan_tiered_packs(mut cur_planner, mut cur_emitted, mut cur_packs, units)? {
+                staging
+                    .phase = PlanPages(
+                    moving: take moving,
+                    planner: take cur_planner,
+                    packs: take cur_packs,
+                    emitted: take cur_emitted,
+                    materialized: materialized,
+                )
+                return Ok(false)
+            }
+            let next_pack = cur_planner.seq
+            staging
+                .phase = StagingReady(
+                moving: take moving,
+                next_pack: next_pack,
+                packs: take cur_packs,
+                emitted: take cur_emitted,
+                materialized: materialized,
+            )
+            Ok(true)
         },
     }
-    let moved = pager.relocate_resident_chunks(
-        staging.resident,
-        installed,
-        staging.compaction.probes,
-        staging.queue.retiring,
-        staging.emitted,
-        mut staging.roots,
-        mut staging.next_stamp,
-        mut staging.planner,
-        mut staging.packs,
-    )?
-    if list.len(staged_page_frames) == 0
-        && list.len(staging.packs) == 0
-        && !moved
-        && !staging.folded {
-        return Ok(true)
-    }
-    pager.start_tiered_run(mut staging.planner, take staged_page_frames, 3, staging.cap)
-    staging.phase = PlanPages(moved: moved)
-    Ok(false)
 }
 
 // Seals the participants' roots to the planned locations.
@@ -343,71 +425,76 @@ fn close_tiered_cut(
         roots: take roots,
         next_stamp: next_stamp,
         first_pack: first_pack,
-        folded: folded,
-        materialized: materialized,
         queue: take queue,
         compaction: take compaction,
         direct: take direct,
         promoted_direct: take promoted_direct,
         journal_holders: take journal_holders,
-        moving: take moving,
         phase: take phase,
-        planner: take planner,
-        packs: take packs,
-        emitted: take emitted,
         ..,
     ) = take staging
-    let PlanPages(moved: moved_resident) = phase else {
-        return Ok(pager.TieredCutStage(
-            packs: take packs,
-            roots: take roots,
+    match take phase {
+        StagingNoChanges => Ok(pager.TieredCutStage(
+            outcome: pager.NoTieredChanges(roots: take roots),
             next_pack: first_pack,
             stamp_end: next_stamp,
-            folded: false,
-            materialized: materialized,
             queue: take queue,
             compaction: take compaction,
-            emitted: take emitted,
             direct: take direct,
             promoted_direct: take promoted_direct,
             journal_holders: take journal_holders,
-        ))
+        )),
+        StagingReady(
+            moving: take moving,
+            next_pack: next_pack,
+            packs: take packs,
+            emitted: take emitted,
+            materialized: materialized,
+        ) => {
+            let mut queue = take queue
+            pager.settle_queue_moves(
+                mut queue,
+                moving,
+                emitted,
+                manifest.pack_lists(installed).deferred_next,
+            )?
+            let mut sealed: List[pages.Roots] = list.new()
+            types.capacity(list.try_reserve(mut sealed, list.len(roots)))?
+            for held in roots {
+                let collections = pager.seal_holder_tiered(held.collections, emitted)?
+                list.push(
+                    mut sealed,
+                    pages.PageRoots(
+                        collections: take collections,
+                        streams: pages.share_page_tree(held.streams),
+                        catalog: pages.share_page_tree(held.catalog),
+                        keyed: pages.share_keyed_pages(held.keyed),
+                    ),
+                )
+            }
+            let materialized_pin: Option[u64] = if materialized {
+                Some(next_stamp)
+            } else {
+                None
+            }
+            Ok(pager.TieredCutStage(
+                outcome: pager.SealedTieredCut(
+                    packs: take packs,
+                    sealed_roots: take sealed,
+                    materialized_pin: materialized_pin,
+                    emitted: take emitted,
+                ),
+                next_pack: next_pack,
+                stamp_end: next_stamp,
+                queue: take queue,
+                compaction: take compaction,
+                direct: take direct,
+                promoted_direct: take promoted_direct,
+                journal_holders: take journal_holders,
+            ))
+        },
+        PlanBlobs(..) | PlanPages(..) => fail("store: tiered cut closed before planning finished"),
     }
-    let mut queue = take queue
-    pager.settle_queue_moves(
-        mut queue,
-        moving,
-        emitted,
-        manifest.pack_lists(installed).deferred_next,
-    )?
-    let mut sealed: List[pages.Roots] = list.new()
-    types.capacity(list.try_reserve(mut sealed, list.len(roots)))?
-    for held in roots {
-        let collections = pager.seal_holder_tiered(held.collections, emitted)?
-        list.push(
-            mut sealed,
-            pages.PageRoots(
-                collections: take collections,
-                streams: pages.share_page_tree(held.streams),
-                catalog: pages.share_page_tree(held.catalog),
-                keyed: pages.share_keyed_pages(held.keyed),
-            ),
-        )
-    }
-    Ok(pager.TieredCutStage(
-        packs: take packs,
-        roots: take sealed,
-        next_pack: planner.seq,
-        stamp_end: next_stamp,
-        folded: folded || moved_resident,
-        materialized: materialized,
-        queue: take queue,
-        compaction: take compaction,
-        emitted: take emitted,
-        direct: take direct,
-        promoted_direct: take promoted_direct,
-        journal_holders: take journal_holders,
-    ))
 }
 
 // The whole stage in one quantum: an objects@1 cut runs from pin to publish
@@ -423,8 +510,11 @@ fn stage_tiered_cut(
     first_pack: u64,
     units: u64,
 ) -> Result[pager.TieredCutStage, Error] waits {
+    let main = pages.holder_heads(db.holders)[0]
     let staging = open_tiered_cut(
         db,
+        main.id,
+        main.roots.collections.root,
         delta,
         take participants,
         branches,
@@ -536,10 +626,42 @@ fn prepare_sealed_tail_bases(
     staged: pager.TieredCutStage,
     heads: u64,
 ) -> Result[pages.TailBases, Error] {
-    if pager.tiered_cut_stage_empty(staged) {
+    prepare_sealed_tail_bases_with(
+        cut_input(db, delta),
+        pages.holder_bases(db.holders),
+        delta,
+        staged,
+        heads,
+    )
+}
+
+fn prepare_sealed_tail_bases_pinned(
+    db: Db,
+    pinned: pages.PinnedHolders,
+    delta: HolderDelta,
+    staged: pager.TieredCutStage,
+    heads: u64,
+) -> Result[pages.TailBases, Error] {
+    prepare_sealed_tail_bases_with(
+        cut_input_pinned(db, pinned, delta),
+        pages.pinned_bases(pinned),
+        delta,
+        staged,
+        heads,
+    )
+}
+
+fn prepare_sealed_tail_bases_with[in installed, in proposed](
+    input: manifest.CutInput[in installed, in proposed],
+    bases: pages.TailBases,
+    delta: HolderDelta,
+    staged: pager.TieredCutStage,
+    heads: u64,
+) -> Result[pages.TailBases, Error] {
+    let SealedTieredCut(sealed_roots, ..) = view staged.outcome else {
         return Ok(None)
     }
-    let Some(_) = pages.holder_bases(db.holders) else {
+    let Some(_) = bases else {
         return Ok(None)
     }
     match delta {
@@ -552,14 +674,14 @@ fn prepare_sealed_tail_bases(
         scoped fn() -> Result[pages.TailBases, Error] {
             let mut visit: (u64, List[pages.TailBase]) = (heads, list.new())
             manifest.visit_cut_pins(
-                cut_input(db, delta),
+                input,
                 mut visit,
                 scoped fn(
                     mut at: (u64, List[pages.TailBase]),
                     held: pages.Pin,
                 ) -> Result[(), Error] {
                     if held.owner == ProjectorPin {
-                        let roots = pages.share_roots(staged.roots[at.0])
+                        let roots = pages.share_roots(sealed_roots[at.0])
                         list.push(
                             mut at.1,
                             pages.TailBase(
@@ -588,10 +710,10 @@ fn install_tiered_holders(
     take cut_stage: pager.TieredCutStage,
 ) -> HolderDelta {
     let mut delta = take holder_delta
-    if pager.tiered_cut_stage_empty(cut_stage) {
+    let pager.TieredCutStage(outcome: take outcome, ..) = take cut_stage
+    let SealedTieredCut(sealed_roots: take sealed, ..) = take outcome else {
         return take delta
     }
-    let pager.TieredCutStage(roots: take sealed, ..) = take cut_stage
     let mut sealed_roots = take sealed
     let mut at = 0u64
     let removed: Option[u64] = match delta {
@@ -707,7 +829,7 @@ fn queue_index_chunk_frees(
 }
 
 type PreparedDiskCut {
-    pages: manifest.PackDiskState,
+    pages: manifest.InstalledPackCut,
     compaction: pager.TieredCompaction,
     removals: journal.DiskRemovals,
     manifest: Bytes

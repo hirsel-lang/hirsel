@@ -115,21 +115,29 @@ fn prepare_cut_banks(
     sealed: List[pages.Roots],
     slots: Option[pages.HeadSlots],
 ) -> Result[CutBanks, Error] {
-    prepare_cut_banks_for(db, db.holders, delta, sealed, slots)
+    prepare_cut_banks_for(cut_input(db, delta), delta, sealed, slots)
 }
 
-fn prepare_cut_banks_for(
+fn prepare_cut_banks_pinned(
     db: Db,
-    _live_table: pages.HolderTable,
+    pinned: pages.PinnedHolders,
+    delta: HolderDelta,
+    sealed: List[pages.Roots],
+    slots: Option[pages.HeadSlots],
+) -> Result[CutBanks, Error] {
+    prepare_cut_banks_for(cut_input_pinned(db, pinned, delta), delta, sealed, slots)
+}
+
+fn prepare_cut_banks_for[in installed, in proposed](
+    input: manifest.CutInput[in installed, in proposed],
     delta: HolderDelta,
     sealed: List[pages.Roots],
     _slots: Option[pages.HeadSlots],
 ) -> Result[CutBanks, Error] {
     manifest.disk_allocation(
         scoped fn() -> Result[CutBanks, Error] {
-            let input = cut_input(db, delta)
             let (first, replacements) = if list.len(sealed) != 0 {
-                let heads = list.len(input.heads)
+                let heads = manifest.cut_head_count(input.heads)
                 let n = match delta {
                     AddHead(_, _) => heads + 1,
                     RemoveHead(_) => heads - 1,
@@ -140,7 +148,7 @@ fn prepare_cut_banks_for(
             } else {
                 match delta {
                     ReplaceMain(_, _) => (0u64, 1u64),
-                    AddHead(_, _) => (list.len(input.heads), 1u64),
+                    AddHead(_, _) => (manifest.cut_head_count(input.heads), 1u64),
                     _ => (0u64, 0u64)
                 }
             }
@@ -164,7 +172,10 @@ fn prepare_cut_banks_for(
                 mut prepared,
                 scoped fn(
                     mut out: CutBanks,
-                    _head: pages.Head,
+                    _head_id: u32,
+                    _head_name: String,
+                    _head_parent: u32,
+                    _head_forked_at: u64,
                     roots: pages.Roots,
                     _version: u64,
                     _at: u64,
@@ -282,7 +293,7 @@ fn retire_cut(
         take removals,
     ) = manifest.disk_allocation(
         scoped fn() -> Result[
-            (manifest.PackDiskState, pager.TieredCompaction, journal.DiskRemovals),
+            (manifest.InstalledPackCut, pager.TieredCompaction, journal.DiskRemovals),
             Error,
         ] {
             journal.cut_retirement_with_holds(
@@ -291,7 +302,7 @@ fn retire_cut(
                 transfer.active_lease(disk_state(db).transfer),
                 manifest.pack_scrubs(disk_state(db).packs),
                 plan.staged.compaction,
-                cut_input(db, flight.delta).lease_span,
+                cut_input_pinned(db, flight.pinned, flight.delta).lease_span,
                 Some(view segment_packs),
                 Some(manifest.direct_packs(disk_state(db).packs)),
                 plan.prev_first,
@@ -300,11 +311,12 @@ fn retire_cut(
         },
     )?
     let mut page_record = take record
-    fill_cut_manifest(
+    fill_cut_manifest_pinned(
         mut page_record,
         db,
+        flight.pinned,
         flight.delta,
-        plan.staged.roots,
+        pager.tiered_cut_roots(plan.staged),
         flight.generation,
         flight.seq,
         plan.prev_first,
@@ -371,7 +383,9 @@ fn load_cut_locations(mut db: Db) -> Result[(), Error] waits {
 
 fn has_lazy_checkpoint(db: Db) -> bool {
     if let Some(state) = view db.disk {
-        return option.is_some(state.lazy_checkpoint)
+        if let Some(lazy) = view state.lazy {
+            return option.is_some(lazy.checkpoint)
+        }
     }
     false
 }
@@ -387,17 +401,20 @@ fn hydrate_checkpoint_holders(mut db: Db) -> Result[(), Error] waits {
         let Some(state) = view db.disk else {
             return Ok(())
         }
-        let Some(held) = view state.lazy_checkpoint else {
+        let Some(lazy) = view state.lazy else {
+            return Ok(())
+        }
+        let Some(held) = view lazy.checkpoint else {
             return Ok(())
         }
         let mut extras: Map[u64, Arc[page_layout.Page]] = map.new()
-        for (stamp, page) in state.lazy_snapshots {
+        for (stamp, page) in lazy.snapshots {
             map.insert(mut extras, stamp, arc.share(page))
         }
-        if let Some(load) = view state.lazy_load {
+        if let Some(load) = view lazy.load {
             pages.collect_loaded_pages(load, mut loaded)?
         }
-        (clone(held), take extras, latest.read(state.lazy_read_cache))
+        (clone(held), take extras, latest.read(lazy.read_cache))
     }
     let d = log_directory(db)?
     let before_roots = (types.capacity(pages.state_roots(types.capacity(current_state(db))?)))?
@@ -432,13 +449,16 @@ fn hydrate_checkpoint_holders(mut db: Db) -> Result[(), Error] waits {
     edit_disk(
         mut db.disk,
         scoped fn(mut state: DiskState) {
-            state.lazy_checkpoint = None
-            map.clear(mut state.lazy_snapshots)
-            latest.publish(state.lazy_read_cache, arc.new(pages.retired_checkpoint_read_cache()))
-            pages.retire_lazy_load(state.lazy_load)
-            if let Some(take ready) = replace(mut published, None) {
-                if map.len(ready) != 0 {
-                    latest.publish(state.hydrated_holders, arc.new(take ready))
+            if let Some(mut lazy) = state.lazy {
+                lazy.checkpoint = None
+                map.clear(mut lazy.snapshots)
+                latest.publish(lazy.read_cache, arc.new(pages.retired_checkpoint_read_cache()))
+                pages.retire_lazy_load(lazy.load)
+                lazy.load = None
+                if let Some(take ready) = replace(mut published, None) {
+                    if map.len(ready) != 0 {
+                        latest.publish(lazy.hydrated_holders, arc.new(take ready))
+                    }
                 }
             }
         },
@@ -454,7 +474,10 @@ fn settle_lazy_load(mut db: Db) waits {
     if !has_lazy_checkpoint(db) {
         return ()
     }
-    let Some(load) = pages.lazy_load_handle(disk_state(db).lazy_load) else {
+    let Some(lazy) = view disk_state(db).lazy else {
+        return ()
+    }
+    let Some(load) = pages.lazy_load_handle(lazy.load) else {
         return ()
     }
     if !pages.lazy_load_wanted(load) {
@@ -492,11 +515,13 @@ fn hydrate_snapshot_roots(mut db: Db, s: Snapshot) -> Result[pages.Roots, Error]
         // A cut may have retired every pack backing a historical snapshot.
         if let None = view matched {
             if let Some(state) = view db.disk {
-                let ready = latest.read(state.hydrated_holders)
-                if let Some(root) = map.get(ready, wanted) {
-                    roots.collections.root = arc.share(root)
-                    roots.collections.checkpoint = None
-                    return Ok(take roots)
+                if let Some(lazy) = view state.lazy {
+                    let ready = latest.read(lazy.hydrated_holders)
+                    if let Some(root) = map.get(ready, wanted) {
+                        roots.collections.root = arc.share(root)
+                        roots.collections.checkpoint = None
+                        return Ok(take roots)
+                    }
                 }
             }
         }

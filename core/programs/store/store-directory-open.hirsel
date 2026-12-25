@@ -979,19 +979,13 @@ fn disk_session(
     Ok(journal.DiskSession(lock: take lock, startup: take startup))
 }
 
-type DirectoryCaches {
-    lease: Option[Arc[pages.LazyCheckpointLease]],
-    index: Option[Arc[pages.CheckpointCache]],
-    reads: Latest[pages.CheckpointReadCache],
-    hydrated: Latest[Map[u64, Arc[page_layout.Page]]],
-    load: Option[pages.LazyLoad]
-}
-
-// `resident` is the live bytes of a store that opened lazily.
-fn directory_caches(holders: pages.HolderTable, resident: Option[u64]) -> DirectoryCaches {
+fn lazy_checkpoint_state(
+    holders: pages.HolderTable,
+    take checkpoint: Arc[manifest.PageManifest],
+    resident: u64,
+) -> LazyCheckpointState {
     let mut lazy_lease: Option[Arc[pages.LazyCheckpointLease]] = None
-    let mut initial_index_cache: Option[Arc[pages.CheckpointCache]] = None
-    let mut initial_read_cache = pages.empty_checkpoint_read_cache()
+    let mut initial_read_cache: Option[pages.CheckpointReadCache] = None
     for head in pages.holder_heads(holders) {
         if let Some(tree) = view head.roots.collections.checkpoint {
             if option.is_none(lazy_lease) {
@@ -999,22 +993,21 @@ fn directory_caches(holders: pages.HolderTable, resident: Option[u64]) -> Direct
                     lazy_lease = Some(arc.share(held))
                 }
             }
-            if option.is_none(initial_index_cache) {
+            if option.is_none(initial_read_cache) {
                 if let Some(held_cache) = view tree.cache {
-                    initial_index_cache = Some(arc.share(held_cache))
-                    initial_read_cache = pages.seed_checkpoint_read_cache(
+                    initial_read_cache = Some(pages.seed_checkpoint_read_cache(
                         tree.store,
                         tree.index,
-                        held_cache,
-                    )
+                        arc.share(held_cache),
+                    ))
                 }
             }
-            if option.is_some(lazy_lease) && option.is_some(initial_index_cache) {
+            if option.is_some(lazy_lease) && option.is_some(initial_read_cache) {
                 break
             }
         }
     }
-    if option.is_none(lazy_lease) || option.is_none(initial_index_cache) {
+    if option.is_none(lazy_lease) || option.is_none(initial_read_cache) {
         for held_pin in pages.holder_pins(holders) {
             if let Some(tree) = view held_pin.roots.collections.checkpoint {
                 if option.is_none(lazy_lease) {
@@ -1022,31 +1015,32 @@ fn directory_caches(holders: pages.HolderTable, resident: Option[u64]) -> Direct
                         lazy_lease = Some(arc.share(held))
                     }
                 }
-                if option.is_none(initial_index_cache) {
+                if option.is_none(initial_read_cache) {
                     if let Some(held_cache) = view tree.cache {
-                        initial_index_cache = Some(arc.share(held_cache))
-                        initial_read_cache = pages.seed_checkpoint_read_cache(
+                        initial_read_cache = Some(pages.seed_checkpoint_read_cache(
                             tree.store,
                             tree.index,
-                            held_cache,
-                        )
+                            arc.share(held_cache),
+                        ))
                     }
                 }
-                if option.is_some(lazy_lease) && option.is_some(initial_index_cache) {
+                if option.is_some(lazy_lease) && option.is_some(initial_read_cache) {
                     break
                 }
             }
         }
     }
-    DirectoryCaches(
+    let read_cache = match take initial_read_cache {
+        Some(take seeded) => take seeded,
+        None => pages.empty_checkpoint_read_cache(),
+    }
+    LazyCheckpointState(
+        checkpoint: Some(take checkpoint),
         lease: take lazy_lease,
-        index: take initial_index_cache,
-        reads: latest.new(arc.new(take initial_read_cache)),
-        hydrated: latest.new(arc.new(map.new())),
-        load: match resident {
-            Some(byte_count) => Some(pages.new_lazy_load(byte_count)),
-            None => None,
-        },
+        snapshots: map.new(),
+        read_cache: latest.new(arc.new(take read_cache)),
+        hydrated_holders: latest.new(arc.new(map.new())),
+        load: Some(pages.new_lazy_load(resident)),
     )
 }
 
@@ -1125,23 +1119,19 @@ fn open_started(
     db.accounting.resident = live_bytes
     db.call_streams.keyed_credit = credit
     db.accounting.tiered_reserve = writer_pager_reserve(pager_plan, options.dirty_bytes)
-    let lazy_bytes = if option.is_some(lazy_checkpoint) {
-        Some(live_bytes)
-    } else {
-        None
-    }
     // Refuse cache allocation before starting the pager or the journal.
-    let DirectoryCaches(
-        lease: take lazy_lease,
-        index: take initial_index_cache,
-        reads: take read_cache,
-        hydrated: take hydrated,
-        load: take lazy_load,
-    ) = manifest.disk_allocation(
-        scoped fn() -> Result[DirectoryCaches, Error] {
-            Ok(directory_caches(db.holders, lazy_bytes))
-        },
-    )?
+    let lazy: Option[LazyCheckpointState] = match take lazy_checkpoint {
+        Some(
+            take held_checkpoint,
+        ) => Some(
+            manifest.disk_allocation(
+                scoped fn() -> Result[LazyCheckpointState, Error] {
+                    Ok(lazy_checkpoint_state(db.holders, arc.share(held_checkpoint), live_bytes))
+                },
+            )?,
+        ),
+        None => None,
+    }
     // The pager starts before the journal tasks, so a refusal leaves none. It
     // reserves C + K + P (§1.1); a queued Cold frame needs it to drain (§13.6).
     let pager_task: Option[Task[()]] = if let Some(funding) = pager_plan {
@@ -1190,15 +1180,9 @@ fn open_started(
         transfer: transfer.new_state(),
         retention: journal.record_retention(cut_first),
         packs: take page_disk,
-        lazy_checkpoint: take lazy_checkpoint,
-        lazy_lease: take lazy_lease,
-        lazy_snapshots: map.new(),
-        lazy_read_cache: take read_cache,
-        hydrated_holders: take hydrated,
-        lazy_load: take lazy_load,
+        lazy: take lazy,
         reader_holds: ReaderHolds(retained: list.new(), requested: list.new()),
-        dir: Some(take directory),
-        object: None,
+        backend: DirJournal(take directory),
         tasks,
         tiered: take reader_state,
         journal_zstd: manifest.journal_zstd_encoder(),

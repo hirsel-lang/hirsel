@@ -20,7 +20,7 @@ fn cut_due(db: Db) -> bool {
     if let Some(_) = db.tend.pin_request {
         return true
     }
-    if !db.tend.releases_refused && has_pending_pin_release(db) {
+    if pin_releases_due(db) {
         return true
     }
     if !is_disk(db) {
@@ -28,11 +28,15 @@ fn cut_due(db: Db) -> bool {
     }
     let state = disk_state(db)
     let queue = queue_accounting(state)
+    let is_dir = match state.backend {
+        DirJournal(_) => true,
+        ObjectJournal(_) => false,
+    }
     // Count the recovered span, excluding rotations in this open. A pin
     // resets since_cut, so a refused cut cannot keep retriggering itself.
     queue.since_cut > state.options.checkpoint_bytes
         || (
-            option.is_some(state.dir)
+            is_dir
                 && queue.uncovered > 0
                 && queue.since_cut == queue.uncovered
                 && int.saturating_sub(state.open, journal.first_live(state.retention))
@@ -244,9 +248,19 @@ fn handoff_relieved(
     Ok(())
 }
 
+// Cap inline removal unlinks per backpressured commit (W4) so retired files
+// drain smoothly across subsequent commits without stalling one foreground turn.
+const BACKPRESSURE_REMOVAL_CAP: u64 = 2u64
+
 fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
     if !is_disk(db) {
         return Ok(())
+    }
+    if db.tend.backpressure_removals {
+        if removals_owed(db) != 0 {
+            let _ = remove_quantum(mut db, BACKPRESSURE_REMOVAL_CAP)?
+        }
+        db.tend.backpressure_removals = removals_owed(db) != 0
     }
     recount_dirty_images(mut db)?
     if !cut_forced(db, 0) {
@@ -337,15 +351,17 @@ fn relieve_cut(mut db: Db, mut quanta: u64) -> Result[(), Error] waits {
             Error(take problem) => return Error(take problem),
         }
     }
-    // Drain the removal plan when backpressure drove a Directory cut (or when
-    // earlier removals are already queued) so superseded journal segments and
-    // packs do not accumulate when callers do not drive `tend()` (TEND-6/7).
-    // If a caller-tended cut only finished Install here with no backlog, leave
-    // its removal quantum to the caller's `tend()` loop (TEND-5/O4).
+    // Drain up to BACKPRESSURE_REMOVAL_CAP queued removals inline when
+    // backpressure drove a Directory cut (or when earlier removals are already
+    // queued), and let subsequent commits drain any remainder incrementally so
+    // retired files never accumulate while bounding single-commit unlink latency
+    // (TEND-6/7). If a caller-tended cut only finished Install here with no
+    // backlog, leave its removal quantum to the caller's `tend()` loop (TEND-5/O4).
     if installed && (pinned_here || had_removals) {
-        while removals_owed(db) != 0 forever {
-            let _ = remove_quantum(mut db, db.limits.frame)?
+        if removals_owed(db) != 0 {
+            let _ = remove_quantum(mut db, BACKPRESSURE_REMOVAL_CAP)?
         }
+        db.tend.backpressure_removals = removals_owed(db) != 0
     }
     Ok(())
 }
@@ -378,9 +394,9 @@ pub fn tend_owed(mut db: Db) -> bool {
 pub fn tend_needs_gate(mut db: Db) -> bool {
     let _ = note_tend_gap(mut db)
     match tend_class(db) {
-        Some(0u8) => option.is_none(db.tend.flight),
-        Some(1u8) => false,
-        Some(_) => true,
+        Some(TendCut) => option.is_none(db.tend.flight),
+        Some(TendRemoval) => false,
+        Some(TendProjector) => true,
         None => follower_watched(db),
     }
 }

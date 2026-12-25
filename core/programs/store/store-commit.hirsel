@@ -337,7 +337,10 @@ fn prepare_run_commit_inner(
         let reserved = edit_disk(
             mut db.disk,
             scoped fn(mut state: DiskState) -> Result[(), Error] {
-                types.capacity(map.try_reserve(mut state.lazy_snapshots, 1))
+                if let Some(mut lazy) = state.lazy {
+                    return types.capacity(map.try_reserve(mut lazy.snapshots, 1))
+                }
+                Ok(())
             },
         )
         match reserved {
@@ -514,15 +517,17 @@ fn commit_prepared_draft(
                 .is_some(arc.with_unique(mut old_root, fn(mut _page: page_layout.Page) {}))
             if !unique {
                 if let Some(mut state) = db.disk {
-                    if prof.enabled() {
-                        prof.count(
-                            types.PROF_COUNTER_PINNED_BYTES,
-                            types.PROF_ENTITY_COMMIT,
-                            old_stamp,
-                            ran.live,
-                        )
+                    if let Some(mut lazy) = state.lazy {
+                        if prof.enabled() {
+                            prof.count(
+                                types.PROF_COUNTER_PINNED_BYTES,
+                                types.PROF_ENTITY_COMMIT,
+                                old_stamp,
+                                ran.live,
+                            )
+                        }
+                        map.insert(mut lazy.snapshots, old_stamp, take old_root)
                     }
-                    map.insert(mut state.lazy_snapshots, old_stamp, take old_root)
                 }
             }
         }
@@ -668,9 +673,9 @@ fn settle_draft(
     } else {
         0u64
     }
+    let mut compressed = false
     if is_disk(db) {
-        compress_draft_frame(mut db, mut ran)
-        let refusal = match ran.frame {
+        let raw_refusal = match ran.frame {
             Some(
                 raw,
             ) => txn.journal_refusal(
@@ -683,8 +688,32 @@ fn settle_draft(
             ),
             None => None,
         }
-        if let Some(overflow) = refusal {
-            return Ok(OverLimit(Journal(overflow)))
+        let raw_needs_room = match view ran.frame {
+            Some(raw) => {
+                let size = format.frame_length(raw)
+                queue_accounting(disk_state(db)).inflight + staged_bytes > db.limits.frame - size
+            },
+            None => false,
+        }
+        if option.is_some(raw_refusal) || raw_needs_room {
+            compress_draft_frame(mut db, mut ran)
+            compressed = true
+            let refusal = match ran.frame {
+                Some(
+                    raw,
+                ) => txn.journal_refusal(
+                    queue_accounting(disk_state(db)).uncovered + staged_bytes,
+                    format.frame_length(raw),
+                    txn.available_journal(
+                        disk_state(db).options.journal_limit,
+                        txn.draft_credit(db.call_streams.keyed_credit, ran.keyed),
+                    ),
+                ),
+                None => None,
+            }
+            if let Some(overflow) = refusal {
+                return Ok(OverLimit(Journal(overflow)))
+            }
         }
     }
     if db.turn_batch.active {
@@ -731,7 +760,13 @@ fn settle_draft(
         if !db.turn_batch.active {
             wait_for_frame_room(mut db, ran.frame)?
         }
-        return prepare_run_commit(mut db, i, mut ran, mut reserves)
+        let checked = prepare_run_commit(mut db, i, mut ran, mut reserves)?
+        if let Ready(_) = checked {
+            if is_disk(db) && !compressed {
+                compress_draft_frame(mut db, mut ran)
+            }
+        }
+        return Ok(take checked)
     }
     match candidate_for_admission(mut db, i, mut ran) {
         Ok(()) => (),
@@ -763,6 +798,9 @@ fn settle_draft(
     let checked = prepare_run_commit(mut db, i, mut ran, mut reserves)?
     if let Ready(_) = checked {
         wait_for_frame_room(mut db, ran.frame)?
+        if is_disk(db) && !compressed {
+            compress_draft_frame(mut db, mut ran)
+        }
     }
     Ok(take checked)
 }
@@ -904,9 +942,9 @@ fn settle_admit[R, A](
 // `runner.trigger_snapshot`.
 cold fn fence_skipped_commit(mut db: Db) -> Result[(), Error] waits {
     let skip_fn: Option[fn(mut Db) -> Result[(), Error] waits] = match db.disk {
-        Some(state) => match state.object {
-            Some(obj) => Some(obj.ops.skip_fence),
-            None => None,
+        Some(state) => match state.backend {
+            ObjectJournal(obj) => Some(obj.ops.skip_fence),
+            DirJournal(_) => None,
         },
         None => None,
     }

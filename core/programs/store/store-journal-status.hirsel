@@ -162,9 +162,9 @@ fn record_leased_step(mut db: Db, take step: Option[transfer.LeaseStep]) {
 }
 
 fn dir_state(state: DiskState) -> View[journal.DirJournalState] in state {
-    match state.dir {
-        Some(directory) => view directory,
-        None => fail("store: a Directory journal is required"),
+    match state.backend {
+        DirJournal(directory) => view directory,
+        ObjectJournal(_) => fail("store: a Directory journal is required"),
     }
 }
 
@@ -176,15 +176,15 @@ fn log_directory(db: Db) -> Result[Dir, Error] {
 }
 
 fn object_sender_clone(state: DiskState) -> Sender[object_writer.JournalMsg] {
-    match state.object {
-        Some(obj) => (obj.ops.sender_clone)(obj.state),
-        None => fail("store: an Object journal is required"),
+    match state.backend {
+        ObjectJournal(obj) => (obj.ops.sender_clone)(obj.state),
+        DirJournal(_) => fail("store: an Object journal is required"),
     }
 }
 
 fn object_writer_healthy(db: Db) -> Result[(), Error] {
     if let Some(connection) = db.disk {
-        if let Some(obj) = connection.object {
+        if let ObjectJournal(obj) = connection.backend {
             return (obj.ops.healthy)(obj.state)
         }
     }
@@ -193,21 +193,24 @@ fn object_writer_healthy(db: Db) -> Result[(), Error] {
 
 fn object_writer_open(db: Db) -> bool {
     if let Some(connection) = db.disk {
-        return option.is_some(connection.object)
+        return match connection.backend {
+            ObjectJournal(_) => true,
+            DirJournal(_) => false,
+        }
     }
     false
 }
 
 fn object_cut_due(db: Db) -> bool {
     let state = disk_state(db)
-    if let Some(obj) = state.object {
+    if let ObjectJournal(obj) = state.backend {
         return (obj.ops.entries)(obj.state) >= state.options.checkpoint_entries
     }
     false
 }
 
 fn locator_pack_for(db: Db, seq: u64) -> Option[pages.PackRef] {
-    if let Some(obj) = disk_state(db).object {
+    if let ObjectJournal(obj) = disk_state(db).backend {
         return (obj.ops.locator_pack)(obj.state, seq)
     }
     None
@@ -219,27 +222,24 @@ fn recovered_tiered_inventory_for(
     generation: u64,
     next_stamp: u64,
 ) -> Result[Arc[pages.TieredReadInventory], Error] {
-    if let Some(obj) = disk_state(db).object {
+    if let ObjectJournal(obj) = disk_state(db).backend {
         return (obj.ops.recovered_tiered_inventory)(obj.state, locations, generation, next_stamp)
     }
     history.recovered_tiered_inventory(locations, None, generation, next_stamp)
 }
 
 fn disk_directory(state: DiskState) -> Option[Dir] {
-    match state.dir {
-        Some(directory) => Some(journal.directory(directory)),
-        None => None,
+    match state.backend {
+        DirJournal(directory) => Some(journal.directory(directory)),
+        ObjectJournal(_) => None,
     }
 }
 
 fn file_seq(db: Db) -> u64 {
     match db.disk {
-        Some(state) => if let Some(directory) = state.dir {
-            journal.segment_seq(directory)
-        } else if let Some(obj) = state.object {
-            (obj.ops.segment_seq)(obj.state)
-        } else {
-            1
+        Some(state) => match state.backend {
+            DirJournal(directory) => journal.segment_seq(directory),
+            ObjectJournal(obj) => (obj.ops.segment_seq)(obj.state),
         },
         None => 1,
     }
@@ -247,32 +247,25 @@ fn file_seq(db: Db) -> u64 {
 
 fn file_end(db: Db) -> u64 {
     match db.disk {
-        Some(state) => if let Some(directory) = state.dir {
-            journal.segment_end(directory)
-        } else if let Some(obj) = state.object {
-            (obj.ops.segment_end)(obj.state)
-        } else {
-            72
+        Some(state) => match state.backend {
+            DirJournal(directory) => journal.segment_end(directory),
+            ObjectJournal(obj) => (obj.ops.segment_end)(obj.state),
         },
         None => 72,
     }
 }
 
 fn advance_frame_offset(mut state: DiskState, size: u64) {
-    if let Some(mut directory) = state.dir {
-        journal.advance_offset(mut directory, size)
-    } else if let Some(mut obj) = state.object {
-        (obj.ops.advance_offset)(mut obj.state, size)
+    match state.backend {
+        DirJournal(mut directory) => journal.advance_offset(mut directory, size),
+        ObjectJournal(mut obj) => (obj.ops.advance_offset)(mut obj.state, size),
     }
 }
 
 fn queue_accounting(state: DiskState) -> journal.QueueAccounting {
-    if let Some(directory) = state.dir {
-        journal.dir_accounting(directory)
-    } else if let Some(obj) = state.object {
-        (obj.ops.read_accounting)(obj.state)
-    } else {
-        journal.queue_accounting(0)
+    match state.backend {
+        DirJournal(directory) => journal.dir_accounting(directory),
+        ObjectJournal(obj) => (obj.ops.read_accounting)(obj.state),
     }
 }
 
@@ -280,73 +273,63 @@ fn edit_accounting[R](
     mut state: DiskState,
     edit: scoped fn(mut journal.QueueAccounting) -> R,
 ) -> R {
-    if let Some(mut directory) = state.dir {
-        journal.edit_accounting(mut directory, edit)
-    } else if let Some(mut obj) = state.object {
-        let mut accounting = (obj.ops.read_accounting)(obj.state)
-        let out = edit(mut accounting)
-        (obj.ops.write_accounting)(mut obj.state, accounting)
-        out
-    } else {
-        fail("store: a disk backend is required")
+    match state.backend {
+        DirJournal(mut directory) => journal.edit_accounting(mut directory, edit),
+        ObjectJournal(mut obj) => {
+            let mut accounting = (obj.ops.read_accounting)(obj.state)
+            let out = edit(mut accounting)
+            (obj.ops.write_accounting)(mut obj.state, accounting)
+            out
+        },
     }
 }
 
 fn journal_barrier(state: DiskState) waits {
-    if let Some(directory) = state.dir {
-        let _ = journal.submit_group(directory, true)
-        let _ = conn.send(journal.dir_sender(directory), Barrier)
-    } else if let Some(obj) = state.object {
-        (obj.ops.barrier)(obj.state)
+    match state.backend {
+        DirJournal(directory) => {
+            let _ = journal.submit_group(directory, true)
+            let _ = conn.send(journal.dir_sender(directory), Barrier)
+        },
+        ObjectJournal(obj) => (obj.ops.barrier)(obj.state),
     }
 }
 
 fn journal_send_barrier(state: DiskState) -> Result[(), ()] waits {
-    if let Some(directory) = state.dir {
-        match conn.send(journal.dir_sender(directory), Barrier) {
+    match state.backend {
+        DirJournal(directory) => match conn.send(journal.dir_sender(directory), Barrier) {
             Ok(()) => Ok(()),
             Error(_) => Error(()),
-        }
-    } else if let Some(obj) = state.object {
-        (obj.ops.send_barrier)(obj.state)
-    } else {
-        Error(())
+        },
+        ObjectJournal(obj) => (obj.ops.send_barrier)(obj.state),
     }
 }
 
 fn journal_receive_written(state: DiskState) -> Result[journal.WriteNotice, ReceiveError] waits {
-    if let Some(directory) = state.dir {
-        match journal.receive_written(directory) {
+    match state.backend {
+        DirJournal(directory) => match journal.receive_written(directory) {
             Ok(notice) => Ok(notice),
             Error(_) => Error(Closed),
-        }
-    } else if let Some(obj) = state.object {
-        (obj.ops.receive_written)(obj.state)
-    } else {
-        Error(Closed)
+        },
+        ObjectJournal(obj) => (obj.ops.receive_written)(obj.state),
     }
 }
 
 fn journal_try_receive_written(state: DiskState) -> Result[journal.WriteNotice, ReceiveError] {
-    if let Some(directory) = state.dir {
-        match journal.try_receive_written(directory) {
+    match state.backend {
+        DirJournal(directory) => match journal.try_receive_written(directory) {
             Ok(notice) => Ok(notice),
             Error(Empty) => Error(Empty),
             Error(_) => Error(Closed),
-        }
-    } else if let Some(obj) = state.object {
-        (obj.ops.try_receive_written)(obj.state)
-    } else {
-        Error(Closed)
+        },
+        ObjectJournal(obj) => (obj.ops.try_receive_written)(obj.state),
     }
 }
 
 // Puts back a notice the caller just took, into the slot that take freed.
 fn journal_requeue_written(state: DiskState, notice: journal.WriteNotice) {
-    if let Some(directory) = state.dir {
-        journal.requeue_written(directory, notice)
-    } else if let Some(obj) = state.object {
-        (obj.ops.requeue_written)(obj.state, notice)
+    match state.backend {
+        DirJournal(directory) => journal.requeue_written(directory, notice),
+        ObjectJournal(obj) => (obj.ops.requeue_written)(obj.state, notice),
     }
 }
 
@@ -362,16 +345,13 @@ fn dir_ack(ack: journal.DirAck) -> JournalAck {
 }
 
 fn try_journal_receive(state: DiskState) -> Result[JournalAck, ReceiveError] {
-    if let Some(directory) = state.dir {
-        match conn.try_receive(journal.dir_acks(directory)) {
+    match state.backend {
+        DirJournal(directory) => match conn.try_receive(journal.dir_acks(directory)) {
             Ok(ack) => Ok(dir_ack(ack)),
             Error(Empty) => Error(Empty),
             Error(_) => Error(Closed),
-        }
-    } else if let Some(obj) = state.object {
-        (obj.ops.try_receive_ack)(obj.state)
-    } else {
-        Error(Closed)
+        },
+        ObjectJournal(obj) => (obj.ops.try_receive_ack)(obj.state),
     }
 }
 
@@ -388,15 +368,12 @@ fn durable_latch_error(take e: Error) -> Error {
 // Broken) is a terminal failure: the place stops, unacked sequences unanswered.
 fn journal_receive(db: Db) -> JournalAck waits {
     let state = disk_state(db)
-    if let Some(directory) = state.dir {
-        match conn.receive(journal.dir_acks(directory)) {
+    match state.backend {
+        DirJournal(directory) => match conn.receive(journal.dir_acks(directory)) {
             Ok(ack) => dir_ack(ack),
             Error(_) => Broken(Closed),
-        }
-    } else if let Some(obj) = state.object {
-        (obj.ops.receive_ack)(obj.state)
-    } else {
-        Broken(Closed)
+        },
+        ObjectJournal(obj) => (obj.ops.receive_ack)(obj.state),
     }
 }
 
@@ -404,7 +381,7 @@ fn journal_receive(db: Db) -> JournalAck waits {
 // False for a Store with no Directory journal.
 pub fn manage_journal_groups(mut db: Db) -> bool {
     if let Some(mut state) = db.disk {
-        if let Some(mut directory) = state.dir {
+        if let DirJournal(mut directory) = state.backend {
             journal.manage_groups(mut directory)
             return true
         }
@@ -423,7 +400,7 @@ fn reserve_entry_room(
         return Ok(None)
     }
     let state = disk_state(db)
-    if let Some(obj) = state.object {
+    if let ObjectJournal(obj) = state.backend {
         return (obj.ops.entry_room)(obj.state, int.widen(state.options.group_bytes), frame_bytes)
     }
     Ok(None)
@@ -441,29 +418,30 @@ fn handoff(
     let sent = format.frame_length(raw)
     let closed = {
         let state = disk_state(db)
-        if let Some(directory) = state.dir {
-            if journal.trace_active(directory) {
-                journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
-            }
-            match journal.queue_frame(directory, take raw, db.frame_seq) {
-                Ok(()) => false,
-                Error(_) => true,
-            }
-        } else if let Some(obj) = state.object {
-            let Detached(take bytes_out) = take raw else {
-                fail("store: object journal needs an owned frame")
-            }
-            (obj.ops.send_frame)(obj.state, take bytes_out, db.frame_seq, take room)
-        } else {
-            true
+        match state.backend {
+            DirJournal(directory) => {
+                if journal.trace_active(directory) {
+                    journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
+                }
+                match journal.queue_frame(directory, take raw, db.frame_seq) {
+                    Ok(()) => false,
+                    Error(_) => true,
+                }
+            },
+            ObjectJournal(obj) => {
+                let Detached(take bytes_out) = take raw else {
+                    fail("store: object journal needs an owned frame")
+                }
+                (obj.ops.send_frame)(obj.state, take bytes_out, db.frame_seq, take room)
+            },
         }
     }
     if closed {
         return failed_handoff(mut db)
     }
-    let sealed = match disk_state(db).dir {
-        Some(directory) => journal.group_sealed(directory),
-        None => false,
+    let sealed = match disk_state(db).backend {
+        DirJournal(directory) => journal.group_sealed(directory),
+        ObjectJournal(_) => false,
     }
     if sealed {
         let sequence = db.frame_seq
@@ -718,13 +696,13 @@ fn journal_ack(mut db: Db, take ack: JournalAck) -> Result[(), Error] {
                     Ok(())
                 },
                 ObjectAck(ObjectJournaled(n, bytes_out, journal_entries)) => {
-                    if let Some(mut obj) = state.object {
+                    if let ObjectJournal(mut obj) = state.backend {
                         (obj.ops.note_ack)(mut obj.state, n, bytes_out, journal_entries)
                     }
                     Ok(())
                 },
                 ObjectAck(ObjectBroken(take reported)) => {
-                    if let Some(mut obj) = state.object {
+                    if let ObjectJournal(mut obj) = state.backend {
                         (obj.ops.latch_failure)(mut obj.state, clone(reported))
                     }
                     Error(take reported)
@@ -987,6 +965,11 @@ fn close_with(take db: Db, parks: bool, cut_directory: bool) -> Result[(), Error
     closed
 }
 
+type CloseAction =
+    CloseNone
+    | CloseDirectory(u64)
+    | CloseAttached(fn(mut Db, bool, bool) -> Result[(), Error] waits, bool)
+
 fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), Error] waits {
     let mut owned = take db
     // Drop an unfinished cut as on refusal (TEND-5). The installed MANIFEST
@@ -1004,46 +987,45 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
         failure = Some(take e)
     }
     if let None = failure {
-        let (
-            close_attached,
-            attached,
-            has_sealed,
-            dir_uncovered,
-        ): (
-            Option[fn(mut Db, bool, bool) -> Result[(), Error] waits],
-            bool,
-            bool,
-            u64,
-        ) = match owned.disk {
-            Some(state) => if let Some(directory) = state.dir {
-                (None, false, false, journal.dir_accounting(directory).uncovered)
-            } else if let Some(obj) = state.object {
-                let (a, s) = (obj.ops.attachment)(obj.state)
-                (Some(obj.ops.close_attached), a, s, 0u64)
-            } else {
-                (None, false, false, 0u64)
-            },
-            None => (None, false, false, 0u64),
-        }
-        if attached {
-            let Some(close_fn) = close_attached else {
-                fail("store: attached close requires ObjectBackendOps")
-            }
-            if let Error(take e) = close_fn(mut owned, parks, has_sealed) {
-                failure = Some(take e)
-            }
-        } else if cut_directory
-            && !owned.skip_test_teardown
-            && dir_uncovered > 0
-            && !(parks && !was_cutting && park_replayable(owned, dir_uncovered))
-            && result.is_ok(healthy(owned)) {
-            match cut_install(mut owned, NoHolderChange) {
-                Ok(_) => (),
-                Error(Full(_)) if result.is_ok(healthy(owned)) => (),
-                Error(take e) => {
-                    failure = Some(take e)
+        let action: CloseAction = match owned.disk {
+            Some(state) => match state.backend {
+                DirJournal(
+                    directory,
+                ) => CloseDirectory(journal.dir_accounting(directory).uncovered),
+                ObjectJournal(obj) => {
+                    let (attached, has_sealed) = (obj.ops.attachment)(obj.state)
+                    if attached {
+                        CloseAttached(obj.ops.close_attached, has_sealed)
+                    } else {
+                        CloseNone
+                    }
                 },
-            }
+            },
+            None => CloseNone,
+        }
+        match action {
+            CloseAttached(
+                close_fn,
+                has_sealed,
+            ) => if let Error(take e) = close_fn(mut owned, parks, has_sealed) {
+                failure = Some(take e)
+            },
+            CloseDirectory(
+                dir_uncovered,
+            ) => if cut_directory
+                && !owned.skip_test_teardown
+                && dir_uncovered > 0
+                && !(parks && !was_cutting && park_replayable(owned, dir_uncovered))
+                && result.is_ok(healthy(owned)) {
+                match cut_install(mut owned, NoHolderChange) {
+                    Ok(_) => (),
+                    Error(Full(_)) if result.is_ok(healthy(owned)) => (),
+                    Error(take e) => {
+                        failure = Some(take e)
+                    },
+                }
+            },
+            CloseNone => (),
         }
     }
     // close_directory always returns the first journal failure, even if the
@@ -1056,15 +1038,15 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
     pages.release_heads(mut owned.holders)
     list.clear(mut owned.followers)
     let DiskState(
-        dir: take dir_state,
-        object: take object_backend,
+        backend: take backend,
         tiered: take tiered,
-        lazy_read_cache: take read_cache_slot,
-        lazy_load: take lazy_load,
+        lazy: take lazy,
         ..,
     ) = option.unwrap(take connection)
-    latest.publish(read_cache_slot, arc.new(pages.retired_checkpoint_read_cache()))
-    pages.retire_lazy_load(lazy_load)
+    if let Some(take lazy_state) = take lazy {
+        latest.publish(lazy_state.read_cache, arc.new(pages.retired_checkpoint_read_cache()))
+        pages.retire_lazy_load(lazy_state.load)
+    }
     // A Reader may still hold the pager's requests, so the pager is cancelled
     // rather than waited for once the store's sender is dropped.
     clear_parked(mut owned)
@@ -1078,16 +1060,12 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
         Some(take e) => Some(take e),
         None => None,
     }
-    if let Some(take directory) = take dir_state {
-        return journal.close_directory(take directory, take prior)
-    }
-    if let Some(take obj) = take object_backend {
-        let ObjectBackend(state: take writer, ops: ops, ..) = take obj
-        return (ops.close_worker)(take writer, take prior)
-    }
-    match take prior {
-        Some(take e) => Error(take e),
-        None => Ok(()),
+    match take backend {
+        DirJournal(take directory) => journal.close_directory(take directory, take prior),
+        ObjectJournal(take obj) => {
+            let ObjectBackend(state: take writer, ops: ops, ..) = take obj
+            (ops.close_worker)(take writer, take prior)
+        },
     }
 }
 
