@@ -251,3 +251,235 @@ fn ordered_key(mut e: Emit, x: WordId, lane: u8) -> (WordId, WordId) {
     let sign = shift_right(mut e, x, top)
     (choose(mut e, sign, below, magnitude, None), nan)
 }
+
+fn total_order_key(mut e: Emit, x: WordId, lane: u8) -> (WordId, WordId) {
+    let (p, bias, top) = float_format(lane)
+    let mask = word(mut e, (1u64 << top) - 1)
+    let magnitude = both(mut e, x, mask)
+    let inf = word(mut e, (2 * bias + 1) << p)
+    let nan = cmp(mut e, hcompiler.ir.Gt, hcompiler.ir.U64, magnitude, inf, None)
+    let sign = shift_right(mut e, x, top)
+    let flip = spread(mut e, sign)
+    (bits(mut e, hcompiler.ir.BitXor, magnitude, flip, None), nan)
+}
+
+// IEEE-754 minNumber / maxNumber with canonical quiet NaN and -0.0 < +0.0.
+pkg fn float_minmax(
+    min: bool,
+    lane: u8,
+    left: WordId,
+    right: WordId,
+    dst: WordId,
+    next: u32,
+    fail: Option[hcompiler.ir.BlockId],
+) -> (List[hcompiler.ir.Inst], u32) {
+    let mut e = Emit(insts: [], next: next, fail: fail)
+    let (p, bias, _) = float_format(lane)
+    let (a, a_nan) = total_order_key(mut e, left, lane)
+    let (b, b_nan) = total_order_key(mut e, right, lane)
+    let relation = if min {
+        hcompiler.ir.Lt
+    } else {
+        hcompiler.ir.Gt
+    }
+    let prefer_left = cmp(mut e, relation, hcompiler.ir.I64, a, b, None)
+    let ordered = choose(mut e, prefer_left, left, right, None)
+    let not_a = choose(mut e, a_nan, right, ordered, None)
+    let not_b = choose(mut e, b_nan, left, not_a, None)
+    let both_nan = both(mut e, a_nan, b_nan)
+    let quiet = word(mut e, ((2 * bias + 1) << p) | (1u64 << (p - 1)))
+    let _ = choose(mut e, both_nan, quiet, not_b, Some(dst))
+    let Emit(insts, next, ..) = take e
+    (take insts, next)
+}
+
+fn shift_right_128_sticky(
+    mut e: Emit,
+    hi: WordId,
+    lo: WordId,
+    d: WordId,
+) -> (WordId, WordId) {
+    let zero = word(mut e, 0)
+    let one = word(mut e, 1)
+    let c64 = word(mut e, 64)
+    let c128 = word(mut e, 128)
+    let fail = e.fail
+
+    let lt_64 = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.U64, d, c64, None)
+    let safe_s = choose(mut e, lt_64, d, zero, None)
+    let s_zero = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, safe_s, zero, None)
+    let rem_s = minus(mut e, c64, safe_s)
+    let inv_s = choose(mut e, s_zero, one, rem_s, None)
+    let hi_low = op(mut e, hcompiler.ir.Shr, hcompiler.ir.U64, hi, safe_s, fail, None)
+    let hi_shl = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, hi, inv_s, fail, None)
+    let carry = choose(mut e, s_zero, zero, hi_shl, None)
+    let lo_shifted = op(mut e, hcompiler.ir.Shr, hcompiler.ir.U64, lo, safe_s, fail, None)
+    let lo_shl = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, lo, inv_s, fail, None)
+    let lost_lo = choose(mut e, s_zero, zero, lo_shl, None)
+    let sticky_low = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, lost_lo, zero, None)
+    let lo_low_base = either(mut e, carry, lo_shifted)
+    let lo_low = either(mut e, lo_low_base, sticky_low)
+
+    let lt_128 = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.U64, d, c128, None)
+    let ge_64 = cmp(mut e, hcompiler.ir.Ge, hcompiler.ir.U64, d, c64, None)
+    let in_mid = both(mut e, ge_64, lt_128)
+    let d_minus_64 = minus(mut e, d, c64)
+    let sub_s = choose(mut e, in_mid, d_minus_64, zero, None)
+    let sub_zero = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, sub_s, zero, None)
+    let rem_sub = minus(mut e, c64, sub_s)
+    let inv_sub = choose(mut e, sub_zero, one, rem_sub, None)
+    let shifted_hi = op(mut e, hcompiler.ir.Shr, hcompiler.ir.U64, hi, sub_s, fail, None)
+    let hi_mid_shl = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, hi, inv_sub, fail, None)
+    let lost_hi = choose(mut e, sub_zero, zero, hi_mid_shl, None)
+    let lost_mid = either(mut e, lo, lost_hi)
+    let sticky_mid = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, lost_mid, zero, None)
+    let lo_mid = either(mut e, shifted_hi, sticky_mid)
+
+    let any_bits = either(mut e, hi, lo)
+    let lo_far = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, any_bits, zero, None)
+    let out_hi = choose(mut e, lt_64, hi_low, zero, None)
+    let lo_high = choose(mut e, in_mid, lo_mid, lo_far, None)
+    let out_lo = choose(mut e, lt_64, lo_low, lo_high, None)
+    (out_hi, out_lo)
+}
+
+// Single-rounded IEEE-754 fused multiply-add `a * b + c` (round-to-nearest-even, canonical NaN).
+pkg fn float_mul_add(
+    lane: u8,
+    a: WordId,
+    b: WordId,
+    c: WordId,
+    dst: WordId,
+    next: u32,
+    fail: Option[hcompiler.ir.BlockId],
+) -> Result[(List[hcompiler.ir.Inst], u32), String] {
+    if lane != 10 && lane != 11 {
+        return Error("float mul_add lane \(lane)")
+    }
+    let mut e = Emit(insts: [], next: next, fail: fail)
+    let (p, bias, top) = float_format(lane)
+    let zero = word(mut e, 0)
+    let one = word(mut e, 1)
+    let two = word(mut e, 2)
+    let fa = unpack_float(mut e, a, lane)
+    let fb = unpack_float(mut e, b, lane)
+    let fc = unpack_float(mut e, c, lane)
+
+    let p_sign = bits(mut e, hcompiler.ir.BitXor, fa.sign, fb.sign, None)
+    let prod_hi = product_high(mut e, fa.fraction, fb.fraction, None)
+    let prod_lo = wrap(mut e, hcompiler.ir.Mul, fa.fraction, fb.fraction, None)
+    let p_hi = shift_right(mut e, prod_hi, 1)
+    let p_lo_top = scale_up(mut e, prod_hi, 63)
+    let p_lo_rest = shift_right(mut e, prod_lo, 1)
+    let p_lo = either(mut e, p_lo_top, p_lo_rest)
+    let ab_exp = plus(mut e, fa.exponent, fb.exponent)
+    let p_exp = plus(mut e, ab_exp, two)
+
+    let c_hi = shift_right(mut e, fc.fraction, 1)
+    let c_lo = scale_up(mut e, fc.fraction, 63)
+    let c_exp = plus(mut e, fc.exponent, one)
+
+    let not_c_zero = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, fc.zero, zero, None)
+    let p_less_c = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.I64, p_exp, c_exp, None)
+    let swap = both(mut e, not_c_zero, p_less_c)
+
+    let big_hi = choose(mut e, swap, c_hi, p_hi, None)
+    let big_lo = choose(mut e, swap, c_lo, p_lo, None)
+    let big_exp = choose(mut e, swap, c_exp, p_exp, None)
+    let big_sign = choose(mut e, swap, fc.sign, p_sign, None)
+
+    let sml_hi_raw = choose(mut e, swap, p_hi, c_hi, None)
+    let sml_lo_raw = choose(mut e, swap, p_lo, c_lo, None)
+    let sml_exp = choose(mut e, swap, p_exp, c_exp, None)
+    let sml_sign = choose(mut e, swap, p_sign, fc.sign, None)
+
+    let d_raw = minus(mut e, big_exp, sml_exp)
+    let d = choose(mut e, fc.zero, zero, d_raw, None)
+    let (sml_hi, sml_lo) = shift_right_128_sticky(mut e, sml_hi_raw, sml_lo_raw, d)
+
+    let same_sign = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, big_sign, sml_sign, None)
+    let sum_lo = plus(mut e, big_lo, sml_lo)
+    let carry = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.U64, sum_lo, big_lo, None)
+    let sum_hi_base = plus(mut e, big_hi, sml_hi)
+    let sum_hi = plus(mut e, sum_hi_base, carry)
+
+    let borrow = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.U64, big_lo, sml_lo, None)
+    let diff_lo_raw = minus(mut e, big_lo, sml_lo)
+    let diff_hi_base = minus(mut e, big_hi, sml_hi)
+    let diff_hi_raw = minus(mut e, diff_hi_base, borrow)
+    let neg_diff = shift_right(mut e, diff_hi_raw, 63)
+    let diff_lo_nz = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, diff_lo_raw, zero, None)
+    let neg_lo = minus(mut e, zero, diff_lo_raw)
+    let neg_hi_base = minus(mut e, zero, diff_hi_raw)
+    let neg_hi = minus(mut e, neg_hi_base, diff_lo_nz)
+    let diff_hi = choose(mut e, neg_diff, neg_hi, diff_hi_raw, None)
+    let diff_lo = choose(mut e, neg_diff, neg_lo, diff_lo_raw, None)
+    let diff_sign = bits(mut e, hcompiler.ir.BitXor, big_sign, neg_diff, None)
+
+    let res_hi = choose(mut e, same_sign, sum_hi, diff_hi, None)
+    let res_lo = choose(mut e, same_sign, sum_lo, diff_lo, None)
+    let res_sign = choose(mut e, same_sign, big_sign, diff_sign, None)
+    let res_any = either(mut e, res_hi, res_lo)
+    let exact_zero = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, res_any, zero, None)
+
+    let hi_zero = cmp(mut e, hcompiler.ir.Eq, hcompiler.ir.U64, res_hi, zero, None)
+    let mut hi1 = choose(mut e, hi_zero, res_lo, res_hi, None)
+    let mut lo1 = choose(mut e, hi_zero, zero, res_lo, None)
+    let c64 = word(mut e, 64)
+    let exp_down = minus(mut e, big_exp, c64)
+    let mut exp1 = choose(mut e, hi_zero, exp_down, big_exp, None)
+
+    for by in [32u64, 16u64, 8u64, 4u64, 2u64, 1u64] {
+        let threshold = word(mut e, 1u64 << (64 - by))
+        let small = cmp(mut e, hcompiler.ir.Lt, hcompiler.ir.U64, hi1, threshold, None)
+        let amount = word(mut e, by)
+        let shift = wrap(mut e, hcompiler.ir.Mul, small, amount, None)
+        let hi_up = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, hi1, shift, fail, None)
+        let lo_top = shift_right(mut e, lo1, 64 - by)
+        let from_lo = choose(mut e, small, lo_top, zero, None)
+        hi1 = either(mut e, hi_up, from_lo)
+        lo1 = op(mut e, hcompiler.ir.Shl, hcompiler.ir.U64, lo1, shift, fail, None)
+        exp1 = minus(mut e, exp1, shift)
+    }
+
+    let sticky = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, lo1, zero, None)
+    let fraction = either(mut e, hi1, sticky)
+    let final_sign = choose(mut e, exact_zero, zero, res_sign, None)
+    let finite_res = named(mut e, None)
+    pack_float(
+        mut e,
+        FloatParts(
+            sign: final_sign,
+            exponent: exp1,
+            fraction: fraction,
+            zero: exact_zero,
+            infinite: zero,
+            nan: zero,
+        ),
+        lane,
+        finite_res,
+    )
+
+    let ab_nan = either(mut e, fa.nan, fb.nan)
+    let any_nan = either(mut e, ab_nan, fc.nan)
+    let ab_inf = either(mut e, fa.infinite, fb.infinite)
+    let ab_zero = either(mut e, fa.zero, fb.zero)
+    let inf_times_zero = both(mut e, ab_inf, ab_zero)
+    let all_inf = both(mut e, ab_inf, fc.infinite)
+    let opp_sign = cmp(mut e, hcompiler.ir.Ne, hcompiler.ir.U64, p_sign, fc.sign, None)
+    let inf_opp = both(mut e, all_inf, opp_sign)
+    let nan_or_iz = either(mut e, any_nan, inf_times_zero)
+    let make_nan = either(mut e, nan_or_iz, inf_opp)
+    let inf = word(mut e, (2 * bias + 1) << p)
+    let quiet = word(mut e, ((2 * bias + 1) << p) | (1u64 << (p - 1)))
+    let p_sign_top = scale_up(mut e, p_sign, top)
+    let inf_val = either(mut e, p_sign_top, inf)
+    let zero_sign = both(mut e, p_sign, fc.sign)
+    let both_zero = scale_up(mut e, zero_sign, top)
+    let zero_prod = choose(mut e, fc.zero, both_zero, c, None)
+    let r1 = choose(mut e, ab_zero, zero_prod, finite_res, None)
+    let r2 = choose(mut e, fc.infinite, c, r1, None)
+    let r3 = choose(mut e, ab_inf, inf_val, r2, None)
+    let _ = choose(mut e, make_nan, quiet, r3, Some(dst))
+    done(take e)
+}

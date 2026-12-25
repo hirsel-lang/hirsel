@@ -72,11 +72,11 @@ type Packets {
 // Whether whole values hold the result of vector operation `op`, by the lanes of the result and
 // of the first operand.
 fn makes_whole(op: u8, lane: u8, first: u8) -> bool {
-    if op == 6 || op == 7 || op == 18 {
+    if op == 6 || op == 7 || op == 18 || op == 32 {
         return true
     }
     if first >= 29 {
-        return op == 25 || (op >= 38 && op <= 41)
+        return op == 4 || op == 5 || (op >= 23 && op <= 27) || (op >= 38 && op <= 47)
     }
     if lane >= 29 || first < 13 {
         return false
@@ -109,7 +109,7 @@ fn no_packets() -> Packets {
 fn packets(raw: Bytes, lb: Admission) -> Result[Packets, String] {
     let mut p = no_packets()
     for inst in lb.instructions {
-        if inst.opcode != 12 && inst.opcode != 41 {
+        if inst.opcode != 12 && inst.opcode != 41 && inst.opcode != 51 {
             continue
         }
         let refs = view inst.operands.refs
@@ -117,9 +117,11 @@ fn packets(raw: Bytes, lb: Admission) -> Result[Packets, String] {
             continue
         }
         let lane = lane_of(lb, refs[0])
-        let form = if inst.opcode == 41 && (raw[refs[0].end] == 9 || raw[refs[0].end] == 32) {
+        let form = if inst.opcode == 41 && (raw[refs[0].end] == 9 || raw[refs[0].end] == 31) {
             Same(refs[1].id)
-        } else if inst.opcode == 12 || makes_whole(raw[refs[0].end], lane, lane_of(lb, refs[1])) {
+        } else if inst.opcode == 12
+            || (inst.opcode == 51 && raw[refs[0].end] == 1)
+            || (inst.opcode == 41 && makes_whole(raw[refs[0].end], lane, lane_of(lb, refs[1]))) {
             let first = WHOLE | p.made
             if packet_size(lane)? == 16 || (inst.opcode == 41 && raw[refs[0].end] == 6) {
                 p.made += 1
@@ -497,6 +499,74 @@ fn shift_packet(
     Ok(())
 }
 
+fn pack_choose(
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    mask: hcompiler.ir.ValueId,
+    yes: hcompiler.ir.ValueId,
+    no: hcompiler.ir.ValueId,
+) -> hcompiler.ir.ValueId {
+    let a = packed(mut b, mut out, "and", [mask, yes])
+    let c = packed(mut b, mut out, "andnot", [mask, no])
+    packed(mut b, mut out, "or", [a, c])
+}
+
+fn extract_float_lane(
+    xs: List[hcompiler.ir.ValueId],
+    stride: u64,
+    idx: u64,
+    dst: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) {
+    if stride == 8 {
+        let half = xs[idx / 2]
+        let part = if idx % 2 == 0 {
+            "low"
+        } else {
+            "high"
+        }
+        pack(mut b, mut out, part, [half], dst)
+        return
+    }
+    let half = xs[idx / 4]
+    let part = if idx % 4 < 2 {
+        "low"
+    } else {
+        "high"
+    }
+    let qword = fresh(mut out)
+    pack(mut b, mut out, part, [half], qword)
+    if idx % 2 == 0 {
+        let mask = constant(mut b, mut out, 0xffffffffu64)
+        list.push(
+            mut b.insts,
+            hcompiler.ir.Binary(
+                op: hcompiler.ir.BitAnd,
+                ty: hcompiler.ir.U64,
+                result: dst,
+                left: qword,
+                right: mask,
+                fail: None,
+            ),
+        )
+    } else {
+        let by = constant(mut b, mut out, 32)
+        let fail = propagate(b, mut out)
+        list.push(
+            mut b.insts,
+            hcompiler.ir.Binary(
+                op: hcompiler.ir.Shr,
+                ty: hcompiler.ir.U64,
+                result: dst,
+                left: qword,
+                right: by,
+                fail: fail,
+            ),
+        )
+    }
+}
+
 // Vector operation `op`, one `makes_whole` admits, into the whole values `to`.
 fn whole_packet(
     raw: Bytes,
@@ -520,32 +590,143 @@ fn whole_packet(
         return Ok(())
     }
     let xs = halves(lb, refs[1], mut b, mut out)?
+    if op == 32 {
+        let suffix = if width == 8 {
+            "f64"
+        } else {
+            "f32"
+        }
+        for i in 0u64 .. list.len(to) {
+            pack(mut b, mut out, "canonical_\(suffix)", [xs[i]], to[i])
+        }
+        return Ok(())
+    }
     if lane_of(lb, refs[1]) >= 29 {
         let suffix = if width == 8 {
             "f64"
         } else {
             "f32"
         }
+        let sign_bit = if width == 8 {
+            0x8000000000000000u64
+        } else {
+            0x80000000u64
+        }
+        if op == 23 {
+            let sign = every_lane(mut b, mut out, sign_bit, width)
+            for i in 0u64 .. list.len(to) {
+                let flipped = packed(mut b, mut out, "xor", [xs[i], sign])
+                pack(mut b, mut out, "canonical_\(suffix)", [flipped], to[i])
+            }
+            return Ok(())
+        }
+        if op == 24 {
+            let mag = every_lane(mut b, mut out, sign_bit - 1, width)
+            for i in 0u64 .. list.len(to) {
+                let cleared = packed(mut b, mut out, "and", [xs[i], mag])
+                pack(mut b, mut out, "canonical_\(suffix)", [cleared], to[i])
+            }
+            return Ok(())
+        }
+        if op == 26 {
+            let ones = packed(mut b, mut out, "ones", [])
+            for i in 0u64 .. list.len(to) {
+                let same = packed(mut b, mut out, "eq_\(suffix)", [xs[i], xs[i]])
+                pack(mut b, mut out, "xor", [same, ones], to[i])
+            }
+            return Ok(())
+        }
+        if op == 27 {
+            let mag = every_lane(mut b, mut out, sign_bit - 1, width)
+            let inf = every_lane(
+                mut b,
+                mut out,
+                if width == 8 {
+                    0x7ff0000000000000u64
+                } else {
+                    0x7f800000u64
+                },
+                width,
+            )
+            for i in 0u64 .. list.len(to) {
+                let size = packed(mut b, mut out, "and", [xs[i], mag])
+                pack(mut b, mut out, "lt_\(suffix)", [size, inf], to[i])
+            }
+            return Ok(())
+        }
+        if op == 25 {
+            for i in 0u64 .. list.len(to) {
+                let result = packed(mut b, mut out, "sqrt_\(suffix)", [xs[i]])
+                pack(mut b, mut out, "canonical_\(suffix)", [result], to[i])
+            }
+            return Ok(())
+        }
+        let ys = halves(lb, refs[2], mut b, mut out)?
+        if op == 4 || op == 5 || op == 45 || op == 46 || op == 47 {
+            let swap = op == 46 || op == 47
+            let name = match op {
+                4 => "eq",
+                5 | 46 => "lt",
+                _ => "le",
+            }
+            for i in 0u64 .. list.len(to) {
+                let (l, r) = if swap {
+                    (ys[i], xs[i])
+                } else {
+                    (xs[i], ys[i])
+                }
+                pack(mut b, mut out, "\(name)_\(suffix)", [l, r], to[i])
+            }
+            return Ok(())
+        }
+        if op == 44 {
+            let ones = packed(mut b, mut out, "ones", [])
+            for i in 0u64 .. list.len(to) {
+                let same = packed(mut b, mut out, "eq_\(suffix)", [xs[i], ys[i]])
+                pack(mut b, mut out, "xor", [same, ones], to[i])
+            }
+            return Ok(())
+        }
+        if op == 42 || op == 43 {
+            let minimum = op == 42
+            for i in 0u64 .. list.len(to) {
+                let x = xs[i]
+                let y = ys[i]
+                let x_ok = packed(mut b, mut out, "eq_\(suffix)", [x, x])
+                let y_ok = packed(mut b, mut out, "eq_\(suffix)", [y, y])
+                let eq_xy = packed(mut b, mut out, "eq_\(suffix)", [x, y])
+                let same_pick = packed(
+                    mut b,
+                    mut out,
+                    if minimum {
+                        "or"
+                    } else {
+                        "and"
+                    },
+                    [x, y],
+                )
+                let x_wins = if minimum {
+                    packed(mut b, mut out, "lt_\(suffix)", [x, y])
+                } else {
+                    packed(mut b, mut out, "lt_\(suffix)", [y, x])
+                }
+                let ordered = pack_choose(mut b, mut out, x_wins, x, y)
+                let with_zero = pack_choose(mut b, mut out, eq_xy, same_pick, ordered)
+                let if_y_nan = pack_choose(mut b, mut out, y_ok, with_zero, x)
+                let chosen = pack_choose(mut b, mut out, x_ok, if_y_nan, y)
+                pack(mut b, mut out, "canonical_\(suffix)", [chosen], to[i])
+            }
+            return Ok(())
+        }
         let name = match op {
-            25 => "sqrt",
             38 => "add",
             39 => "sub",
             40 => "mul",
             41 => "div",
             _ => return Error("floating vector operation \(op)"),
         }
-        let ys: List[hcompiler.ir.ValueId] = if op == 25 {
-            []
-        } else {
-            halves(lb, refs[2], mut b, mut out)?
-        }
         for i in 0u64 .. list.len(to) {
-            let args: List[hcompiler.ir.ValueId] = if op == 25 {
-                [xs[i]]
-            } else {
-                [xs[i], ys[i]]
-            }
-            let result = packed(mut b, mut out, "\(name)_\(suffix)", args)
+            let result = packed(mut b, mut out, "\(name)_\(suffix)", [xs[i], ys[i]])
             pack(mut b, mut out, "canonical_\(suffix)", [result], to[i])
         }
         return Ok(())
@@ -757,6 +938,212 @@ fn single_lane(
     }
 }
 
+fn reduce_float_vector(
+    lb: Admission,
+    op: u8,
+    refs: List[Reference],
+    dst: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[(), String] {
+    let src_lane = lane_of(lb, refs[1])
+    let n = packet_size(src_lane)?
+    let stride = packet_width(src_lane)
+    let count = n / stride
+    let suffix = if stride == 8 {
+        "f64"
+    } else {
+        "f32"
+    }
+    let scalar_lane: u8 = if stride == 8 {
+        11u8
+    } else {
+        10u8
+    }
+    let mut xs = halves(lb, refs[1], mut b, mut out)?
+    if op == 48 {
+        let ys = halves(lb, refs[2], mut b, mut out)?
+        let mut prods: List[hcompiler.ir.ValueId] = []
+        for i in 0u64 .. list.len(xs) {
+            let p = packed(mut b, mut out, "mul_\(suffix)", [xs[i], ys[i]])
+            list.push(mut prods, packed(mut b, mut out, "canonical_\(suffix)", [p]))
+        }
+        xs = take prods
+    }
+    let mut items: List[hcompiler.ir.ValueId] = []
+    for i in 0u64 .. count {
+        let v = fresh(mut out)
+        extract_float_lane(xs, stride, i, v, mut b, mut out)
+        list.push(mut items, v)
+    }
+    let fail = if op == 29 || op == 30 {
+        propagate(b, mut out)
+    } else {
+        None
+    }
+    let mut size = count
+    while size > 1 {
+        size /= 2
+        for i in 0u64 .. size {
+            let target = if size == 1 {
+                dst
+            } else {
+                fresh(mut out)
+            }
+            if op == 29 || op == 30 {
+                let (
+                    ops,
+                    next,
+                ) = float_minmax(
+                    op == 29,
+                    scalar_lane,
+                    items[2 * i],
+                    items[2 * i + 1],
+                    target,
+                    out.fresh,
+                    fail,
+                )
+                list.append(mut b.insts, ops)
+                out.fresh = next
+            } else {
+                machine_call(mut b, mut out, "\(suffix)_add", [items[2 * i], items[2 * i + 1]], target)
+            }
+            items[i] = target
+        }
+    }
+    Ok(())
+}
+
+fn convert_float_vector(
+    lb: Admission,
+    op: u8,
+    refs: List[Reference],
+    dst: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[(), String] {
+    let dst_lane = lane_of(lb, refs[0])
+    let n = packet_size(dst_lane)?
+    let stride = packet_width(dst_lane)
+    let lanes = n / stride
+    let dst_scalar: u8 = if stride == 8 {
+        11u8
+    } else {
+        10u8
+    }
+    let src_lane = lane_of(lb, refs[1])
+    let src_stride = packet_width(src_lane)
+    let src_count = packet_size(src_lane)? / src_stride
+    let src_scalar: u8 = if src_lane >= 29 {
+        if src_stride == 8 {
+            11u8
+        } else {
+            10u8
+        }
+    } else {
+        2 + (src_lane - 13) % 8
+    }
+    let src_signed = src_lane < 29 && (src_lane - 13) % 8 < 4
+    let first = addressed(lb, refs[1], mut b, mut out)?
+    let second = if op == 49 {
+        addressed(lb, refs[2], mut b, mut out)?
+    } else {
+        first
+    }
+    let slot = temporary(mut b, list.len(lb.slots), n)?
+    symbol(mut b, hcompiler.ir.SlotBase(slot), dst)
+    let fail = propagate(b, mut out)
+    for i in 0u64 .. lanes {
+        let src_idx = if op == 35 {
+            i + src_count / 2
+        } else {
+            i
+        }
+        let (base_ptr, elem_idx) = if op == 49 && i >= src_count {
+            (second, i - src_count)
+        } else {
+            (first, src_idx)
+        }
+        let raw_val = lane_at(mut b, mut out, base_ptr, elem_idx * src_stride, src_stride, src_signed)
+        let v = fresh(mut out)
+        let (
+            ops,
+            next,
+        ) = float_convert(src_scalar, dst_scalar, raw_val, v, None, out.fresh, fail)?
+        list.append(mut b.insts, ops)
+        out.fresh = next
+        let at = memory_at(mut b, dst, count(i * stride), int.narrow(stride))
+        list.push(mut b.insts, hcompiler.ir.Store(address: at, value: v))
+    }
+    Ok(())
+}
+
+fn ternary_float_vector(
+    raw: Bytes,
+    lb: Admission,
+    refs: List[Reference],
+    dst: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+) -> Result[(), String] {
+    let sub = raw[refs[0].end]
+    let lane = lane_of(lb, refs[0])
+    let n = packet_size(lane)?
+    let stride = packet_width(lane)
+    if sub == 1 {
+        let Whole(lo, hi) = packet_form(out.packets, refs[0].id).1 else {
+            return Error("select without whole form")
+        }
+        let to = pair_values(lo, hi, n)
+        let ms = halves(lb, refs[1], mut b, mut out)?
+        let xs = halves(lb, refs[2], mut b, mut out)?
+        let ys = halves(lb, refs[3], mut b, mut out)?
+        let shift = if stride == 4 {
+            Some(constant(mut b, mut out, 31))
+        } else {
+            None
+        }
+        for i in 0u64 .. list.len(to) {
+            let mask = match shift {
+                Some(s) => packed(mut b, mut out, "sar_i32", [ms[i], s]),
+                None => packed(mut b, mut out, "sign_i64", [ms[i]]),
+            }
+            let yes = packed(mut b, mut out, "and", [mask, xs[i]])
+            let no = packed(mut b, mut out, "andnot", [mask, ys[i]])
+            pack(mut b, mut out, "or", [yes, no], to[i])
+        }
+        return Ok(())
+    }
+    if sub != 0 {
+        return Error("unsupported ternary vector operation \(sub)")
+    }
+    let a_ptr = addressed(lb, refs[1], mut b, mut out)?
+    let b_ptr = addressed(lb, refs[2], mut b, mut out)?
+    let c_ptr = addressed(lb, refs[3], mut b, mut out)?
+    let slot = temporary(mut b, list.len(lb.slots), n)?
+    symbol(mut b, hcompiler.ir.SlotBase(slot), dst)
+    let scalar_lane: u8 = if stride == 8 {
+        11u8
+    } else {
+        10u8
+    }
+    let lanes = n / stride
+    let fail = propagate(b, mut out)
+    for i in 0u64 .. lanes {
+        let offset = i * stride
+        let x = lane_at(mut b, mut out, a_ptr, offset, stride, false)
+        let y = lane_at(mut b, mut out, b_ptr, offset, stride, false)
+        let z = lane_at(mut b, mut out, c_ptr, offset, stride, false)
+        let v = fresh(mut out)
+        let (ops, next) = float_mul_add(scalar_lane, x, y, z, v, out.fresh, fail)?
+        list.append(mut b.insts, ops)
+        out.fresh = next
+        let at = memory_at(mut b, dst, count(offset), int.narrow(stride))
+        list.push(mut b.insts, hcompiler.ir.Store(address: at, value: v))
+    }
+    Ok(())
+}
+
 fn vector(
     raw: Bytes,
     lb: Admission,
@@ -771,14 +1158,25 @@ fn vector(
         import_call(mut b, out.rows.memmove, false, false, [p, from, value(refs[2])], [])
         return Ok(())
     }
+    let dst = value(refs[0])
+    if inst.opcode == 53 {
+        let src_lane = lane_of(lb, refs[1])
+        let stride = packet_width(src_lane)
+        let idx: u64 = int.widen(raw[refs[1].end])
+        let xs = halves(lb, refs[1], mut b, mut out)?
+        extract_float_lane(xs, stride, idx, dst, mut b, mut out)
+        return Ok(())
+    }
+    if inst.opcode == 51 {
+        return ternary_float_vector(raw, lb, refs, dst, mut b, mut out)
+    }
     let shuffle = inst.opcode == 52
     let op = if shuffle {
         0u8
     } else {
         raw[refs[0].end]
     }
-    let dst = value(refs[0])
-    if op == 10 || op == 11 {
+    if !shuffle && (op == 10 || op == 11) {
         let width = packet_width(lane_of(lb, refs[1]))
         if op == 11 && width == 2 {
             let p = addressed(lb, refs[1], mut b, mut out)?
@@ -793,15 +1191,21 @@ fn vector(
         }
         return Ok(())
     }
+    if !shuffle && (op == 28 || op == 29 || op == 30 || op == 48) {
+        return reduce_float_vector(lb, op, refs, dst, mut b, mut out)
+    }
     let lane = lane_of(lb, refs[0])
     let n = packet_size(lane)?
     if !shuffle {
-        // A cast makes nothing: its form names the vector it takes.
-        if op == 9 || op == 32 {
+        // A cast or float-to-bits reinterpretation makes nothing: its form names its input.
+        if op == 9 || op == 31 {
             return Ok(())
         }
         if let Whole(lo, hi) = packet_form(out.packets, refs[0].id).1 {
             return whole_packet(raw, lb, op, refs, pair_values(lo, hi, n), mut b, mut out)
+        }
+        if (op >= 33 && op <= 37) || op == 49 {
+            return convert_float_vector(lb, op, refs, dst, mut b, mut out)
         }
     }
     if !shuffle && lane_of(lb, refs[1]) >= 29 {

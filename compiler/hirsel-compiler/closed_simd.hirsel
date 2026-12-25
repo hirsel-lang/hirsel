@@ -3,47 +3,13 @@ const PUT_LANES: u8 = 56
 
 const SHUFFLE: u8 = 57
 
+const SIMD_TERNARY: u8 = 59
+
 fn vector_tag(c: check.Checked, ty: u32) -> Option[u8] {
     let Some((lane, count)) = types.simd_parts(c.tys, ty) else {
         return None
     }
-    let bits = types.lane_width(lane) * count
-    if lane == types.F32 {
-        return Some(
-            if bits == 128 {
-                16u8
-            } else {
-                17u8
-            },
-        )
-    }
-    if lane == types.F64 {
-        return Some(
-            if bits == 128 {
-                18u8
-            } else {
-                19u8
-            },
-        )
-    }
-    let base: u8 = match lane {
-        _ if lane == types.I8 => 0u8,
-        _ if lane == types.I16 => 1u8,
-        _ if lane == types.I32 => 2u8,
-        _ if lane == types.I64 => 3u8,
-        _ if lane == types.U8 => 4u8,
-        _ if lane == types.U16 => 5u8,
-        _ if lane == types.U32 => 6u8,
-        _ if lane == types.U64 => 7u8,
-        _ => return None,
-    }
-    Some(
-        if bits == 128 {
-            base
-        } else {
-            base + 8u8
-        },
-    )
+    vector_tag_for(lane, count)
 }
 
 fn vector_bytes(vt: u8) -> u64 {
@@ -144,6 +110,22 @@ fn vec_not(c: check.Checked, mut w: Writer, ty: u32, a: u32) -> Result[u32, Issu
     Ok(dst)
 }
 
+fn simd_ternary(mut w: Writer, dst: u32, code: u8, first: u32, second: u32, third: u32) {
+    op(
+        mut w,
+        if w.normal {
+            SIMD_TERNARY
+        } else {
+            42u8
+        },
+    )
+    id(mut w, dst)
+    byte(mut w, code)
+    id(mut w, first)
+    id(mut w, second)
+    id(mut w, third)
+}
+
 fn lanes_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -160,13 +142,14 @@ fn lanes_call(
     let t = c.types[int.widen(x.index)]
     let base_ty = c.types[int.widen(m.args[check.low(args)].value.index)]
     let array = types.inline_parts(c.tys, base_ty)
-    if w.normal && op_name == "set_lanes" && (option.is_some(array) || octets(c, base_ty)) {
-        return set_lanes(m, c, ids, mut w, args, array)
+    let seq = w.normal && scalar_list(c, ids, base_ty)
+    if w.normal && op_name == "set_lanes" && (option.is_some(array) || seq) {
+        return set_lanes(m, c, ids, mut w, args, base_ty, array)
     }
     if w.normal && op_name == "put_lanes" && octets(c, base_ty) {
         return put_lanes(m, c, ids, mut w, args)
     }
-    if w.normal && (op_name != "lanes" || option.is_none(array) && !octets(c, base_ty)) {
+    if w.normal && (op_name != "lanes" || option.is_none(array) && !seq) {
         return intrinsic_call(m, c, ids, mut w, x, callee, args, check.NONE)
     }
     if op_name != "lanes" || !w.normal && !octets(c, base_ty) {
@@ -178,7 +161,7 @@ fn lanes_call(
     let k = check.low(args)
     let ptr = expression(m, c, ids, mut w, m.args[k].value)?
     let at = expression(m, c, ids, mut w, m.args[k + 1].value)?
-    let addr = lane_place(c, mut w, ptr, at, t, array)?
+    let addr = lane_place(c, ids, mut w, ptr, at, t, base_ty, array)?
     let row = if w.normal {
         let Some(row) = row_for(ids.pointers, lane) else {
             return Error(Layout(lane))
@@ -193,39 +176,49 @@ fn lanes_call(
     Ok(dst)
 }
 
-// The first of the lanes of a `ty` from element `at`, all within the array or byte list at `ptr`.
+// The first of the lanes of a `ty` from element `at`, all within the array or list at `ptr`.
 fn lane_place(
     c: check.Checked,
+    ids: Indices,
     mut w: Writer,
     ptr: u32,
     at: u32,
     ty: u32,
+    base_ty: u32,
     array: Option[(u32, u64)],
 ) -> Result[u32, Issue] {
     let Some((lane, count)) = types.simd_parts(c.tys, ty) else {
         return Error(Layout(ty))
     }
-    let len = if let Some((_, n)) = array {
-        literal(mut w, types.U64, n)?
-    } else {
-        let header = declared_place(mut w, 1, ptr, 0)
-        header_word(mut w, header, 1)?
-    }
     let lanes = literal(mut w, types.U64, count)?
-    let _ = range_end(mut w, at, lanes, len, true)?
-    if option.is_none(array) {
+    if let Some((_, n)) = array {
+        let len = literal(mut w, types.U64, n)?
+        let _ = range_end(mut w, at, lanes, len, true)?
+        let size = types.width(lane) / 8
+        let offset = if size == 1 {
+            at
+        } else {
+            let each = literal(mut w, types.U64, size)?
+            let (scaled, _) = arithmetic(mut w, 2, at, each, false)?
+            scaled
+        }
+        return raw_byte(mut w, ptr, offset, lane)
+    }
+    if octets(c, base_ty) {
+        let header = declared_place(mut w, 1, ptr, 0)
+        let len = header_word(mut w, header, 1)?
+        let _ = range_end(mut w, at, lanes, len, true)?
         let payload = declared_place(mut w, 1, ptr, 0)
         return word_at(mut w, payload, at, types.U8)
     }
-    let size = types.width(lane) / 8
-    let offset = if size == 1 {
-        at
-    } else {
-        let each = literal(mut w, types.U64, size)?
-        let (scaled, _) = arithmetic(mut w, 2, at, each, false)?
-        scaled
+    let Some(layout) = declared(c, ids, base_ty) else {
+        return Error(Layout(base_ty))
     }
-    raw_byte(mut w, ptr, offset, lane)
+    let header = declared_place(mut w, 1, ptr, layout.row)
+    let len = header_word(mut w, header, 1)?
+    let _ = range_end(mut w, at, lanes, len, true)?
+    let payload = declared_place(mut w, 1, ptr, layout.row)
+    sequence_place(c, ids, mut w, payload, at, lane)
 }
 
 fn set_lanes(
@@ -234,6 +227,7 @@ fn set_lanes(
     ids: Indices,
     mut w: Writer,
     args: source.syntax.Range,
+    base_ty: u32,
     array: Option[(u32, u64)],
 ) -> Result[u32, Issue] {
     let k = check.low(args)
@@ -245,7 +239,7 @@ fn set_lanes(
     let ptr = expression(m, c, ids, mut w, m.args[k].value)?
     let at = expression(m, c, ids, mut w, m.args[k + 1].value)?
     let value = expression(m, c, ids, mut w, packet)?
-    let to = lane_place(c, mut w, ptr, at, ty, array)?
+    let to = lane_place(c, ids, mut w, ptr, at, ty, base_ty, array)?
     let width = literal(mut w, types.U64, vector_bytes(vt))?
     op(mut w, PUT_LANES)
     id(mut w, to)
@@ -280,6 +274,49 @@ fn shuffle_call(
     Ok(dst)
 }
 
+fn vector_tag_for(lane: u32, count: u64) -> Option[u8] {
+    let bits = types.lane_width(lane) * count
+    if bits != 128 && bits != 256 {
+        return None
+    }
+    if lane == types.F32 {
+        return Some(
+            if bits == 128 {
+                16u8
+            } else {
+                17u8
+            },
+        )
+    }
+    if lane == types.F64 {
+        return Some(
+            if bits == 128 {
+                18u8
+            } else {
+                19u8
+            },
+        )
+    }
+    let base: u8 = match lane {
+        _ if lane == types.I8 => 0u8,
+        _ if lane == types.I16 => 1u8,
+        _ if lane == types.I32 => 2u8,
+        _ if lane == types.I64 => 3u8,
+        _ if lane == types.U8 => 4u8,
+        _ if lane == types.U16 => 5u8,
+        _ if lane == types.U32 => 6u8,
+        _ if lane == types.U64 => 7u8,
+        _ => return None,
+    }
+    Some(
+        if bits == 128 {
+            base
+        } else {
+            base + 8u8
+        },
+    )
+}
+
 fn simd_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -295,7 +332,7 @@ fn simd_call(
     let op_name = check.token_text(m, n)
     let t = c.types[int.widen(x.index)]
     let lowered = check.listed(
-        " wrapping_add wrapping_sub saturating_add saturating_sub eq lt splat cast from_bits swizzle from wrapping_mul madd_i16 madd_saturating_u8_i8 sad_u8 mulhi_i16 pack_saturating extract bitmask any ",
+        " wrapping_add wrapping_sub saturating_add saturating_sub eq lt splat cast from_bits to_bits swizzle from wrapping_mul madd_i16 madd_saturating_u8_i8 sad_u8 mulhi_i16 pack_saturating extract bitmask any neg abs sqrt is_nan is_finite sum reduce_min reduce_max widen widen_low widen_high narrow narrow_pair from_int add sub mul div min max ne le gt ge dot mul_add select ",
         op_name,
     )
     if w.normal && op_name == "shuffle" {
@@ -305,7 +342,8 @@ fn simd_call(
         return intrinsic_call(m, c, ids, mut w, x, callee, args, check.NONE)
     }
     let k = check.low(args)
-    let a = expression(m, c, ids, mut w, m.args[k].value)?
+    let a_expr = m.args[k].value
+    let a = expression(m, c, ids, mut w, a_expr)?
     if op_name == "extract" {
         let idx_expr = m.args[k + 1].value
         let idx_i: u64 = int.widen(idx_expr.index)
@@ -317,6 +355,18 @@ fn simd_call(
         id(mut w, dst)
         id(mut w, a)
         byte(mut w, ir.narrow::[u64, u8](c.bits[idx_i]))
+        return Ok(dst)
+    }
+    if op_name == "mul_add" || op_name == "select" {
+        let b = expression(m, c, ids, mut w, m.args[k + 1].value)?
+        let third = expression(m, c, ids, mut w, m.args[k + 2].value)?
+        let dst = vec_register(c, mut w, t)?
+        let sub: u8 = if op_name == "mul_add" {
+            0u8
+        } else {
+            1u8
+        }
+        simd_ternary(mut w, dst, sub, a, b, third)
         return Ok(dst)
     }
     let b: Option[u32] = if args.len >= 2 {
@@ -334,6 +384,37 @@ fn simd_call(
         simd_op(mut w, dst, 10, a, None)
         return Ok(dst)
     }
+    if op_name == "sum" || op_name == "reduce_min" || op_name == "reduce_max" || op_name == "dot" {
+        let code: u8 = match op_name {
+            "sum" => 28u8,
+            "reduce_min" => 29u8,
+            "reduce_max" => 30u8,
+            _ => 48u8,
+        }
+        let dst = register(mut w, t)?
+        simd_op(mut w, dst, code, a, b)
+        return Ok(dst)
+    }
+    if op_name == "from_int" {
+        let in_ty = c.types[int.widen(a_expr.index)]
+        let vec = if option.is_some(types.simd_parts(c.tys, in_ty)) {
+            a
+        } else if let Some((el, count)) = types.inline_parts(c.tys, in_ty) {
+            let Some(vt) = vector_tag_for(el, count) else {
+                return Error(Layout(in_ty))
+            }
+            let tmp = w.registers
+            w.registers += 1
+            ir.put_bytes2(mut w.values, 2u8, vt)
+            simd_op(mut w, tmp, 18, a, None)
+            tmp
+        } else {
+            return Error(Layout(in_ty))
+        }
+        let dst = vec_register(c, mut w, t)?
+        simd_op(mut w, dst, 37, vec, None)
+        return Ok(dst)
+    }
     let code: u8 = match op_name {
         "wrapping_add" => 0u8,
         "wrapping_sub" => 1u8,
@@ -343,13 +424,34 @@ fn simd_call(
         "lt" => 5u8,
         "splat" => 6u8,
         "cast" => 9u8,
-        "from_bits" => 32u8,
         "swizzle" => 8u8,
         "from" => 18u8,
         "wrapping_mul" => 19u8,
         "madd_i16" => 20u8,
         "mulhi_i16" => 21u8,
         "pack_saturating" => 22u8,
+        "neg" => 23u8,
+        "abs" => 24u8,
+        "sqrt" => 25u8,
+        "is_nan" => 26u8,
+        "is_finite" => 27u8,
+        "to_bits" => 31u8,
+        "from_bits" => 32u8,
+        "widen" => 33u8,
+        "widen_low" => 34u8,
+        "widen_high" => 35u8,
+        "narrow" => 36u8,
+        "add" => 38u8,
+        "sub" => 39u8,
+        "mul" => 40u8,
+        "div" => 41u8,
+        "min" => 42u8,
+        "max" => 43u8,
+        "ne" => 44u8,
+        "le" => 45u8,
+        "gt" => 46u8,
+        "ge" => 47u8,
+        "narrow_pair" => 49u8,
         "madd_saturating_u8_i8" => 50u8,
         "sad_u8" => 51u8,
         _ => return Error(Expression(x.index)),
