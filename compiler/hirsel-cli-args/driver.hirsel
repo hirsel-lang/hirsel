@@ -950,6 +950,7 @@ pub fn reference_release(
     take opts: compiler_flags_core.PackageBuild,
 ) -> Served waits {
     let mut cache = driver_call.NoStore
+    let mut seen: Option[SeenDiagnostics] = None
     compile_from(
         root,
         tools,
@@ -958,6 +959,7 @@ pub fn reference_release(
         Build(root, false, take opts),
         mut cache,
         mut reference,
+        mut seen,
     )
 }
 
@@ -970,7 +972,8 @@ fn compile(
     mut cache: driver_call.WatchCheckCache,
 ) -> Served waits {
     let mut reference: Option[check_revision.Reference] = None
-    compile_from(d, t, e, name, goal, mut cache, mut reference)
+    let mut seen: Option[SeenDiagnostics] = None
+    compile_from(d, t, e, name, goal, mut cache, mut reference, mut seen)
 }
 
 // The programs an App makes of the workspace's member `name`, or none when they are only the one
@@ -996,6 +999,7 @@ fn compile_from(
     goal: Goal,
     mut cache: driver_call.WatchCheckCache,
     mut reference: Option[check_revision.Reference],
+    mut seen: Option[SeenDiagnostics],
 ) -> Served waits {
     let pkg_json = match goal {
         Check(json, ..) | Build(_, json, ..) => json,
@@ -1050,7 +1054,7 @@ fn compile_from(
             },
         }
     }
-    compile_planned(d, t, e, name, goal, planned, take corpus, mut cache)
+    compile_planned(d, t, e, name, goal, planned, take corpus, mut cache, mut seen)
 }
 
 fn goal_words(goal: Goal) -> (String, String) {
@@ -1071,6 +1075,7 @@ fn compile_planned(
     planned: Planned,
     take corpus: Option[check.MemberInput],
     mut cache: driver_call.WatchCheckCache,
+    mut seen: Option[SeenDiagnostics],
 ) -> Served waits {
     let pkg_json = match goal {
         Check(json, ..) | Build(_, json, ..) => json,
@@ -1081,29 +1086,34 @@ fn compile_planned(
     if let Some(take refused) = entry_refusal(goal, planned.capture, name) {
         return Shown(take refused)
     }
-    let answer_key = match view goal {
+    let request_key = match view goal {
         Check(
-            json,
+            _,
             _,
             report,
-        ) if report.metrics == None
-            && !goal_observes(goal)
-            && report.entry == None
-            && report.root_limit == None => {
-            Some(prepared_run.check_key(
-                e,
-                planned.capture,
-                name,
-                planned.standard,
-                json,
-                report.packed,
-                programs_of(report, name),
-            ))
-        },
+        ) if !report
+            .packed => driver_call.check_request_key(
+            cache,
+            planned.standard,
+            name,
+            report.request,
+            report.entry,
+            report.root_limit,
+            programs_of(report, name),
+        ),
         _ => None,
     }
+    let refreshed = match goal {
+        Check(_, _, report) => report.refreshed,
+        _ => false,
+    }
+    let answer_key = if option.is_none(seen) && !goal_observes(goal) {
+        prepared_run.check_key(e, planned.capture, request_key)
+    } else {
+        None
+    }
     let mut chk_flight: Option[HostFile] = None
-    if let Some(key) = view answer_key {
+    if let Some(key) = view answer_key && !refreshed {
         if let Some((status, take out, take err)) = prepared_run.check_answer(e, key) {
             return Shown(render.Output(status: status, out: take out, err: take err))
         }
@@ -1222,6 +1232,12 @@ fn compile_planned(
         planned.capture,
         take library,
         driver_call.with_observe(take target, goal_observes(goal)),
+        if option.is_some(view answer_key) {
+            None
+        } else {
+            take request_key
+        },
+        refreshed,
     )
     prepared_run.end_compile("write")
     if let Build(cwd, _, opts) = view goal {
@@ -1279,7 +1295,7 @@ fn compile_planned(
                 if pkg_json {
                     json_compiler_refusal("build", "execute", "build_refused", counts, diags, false)
                 } else {
-                    diagnostic_output(e, diags)
+                    diagnostic_output(e, diags, mut seen)
                 },
             ),
             Failed(
@@ -1312,11 +1328,11 @@ fn compile_planned(
             Error(why) => return Shown(package_error("check", "read", 65, why, pkg_json)),
         }
     }
-    let shown = check_output_reported(e, outcome, pkg_json, check_rep, false)
+    let shown = check_output_reported(e, outcome, pkg_json, check_rep, false, mut seen)
     if let Some(key) = view answer_key {
         // A check that could not finish has no report to reuse, so the next request runs it again.
         if !is_failed(outcome) {
-            let kept = check_output_reported(e, outcome, pkg_json, check_rep, true)
+            let kept = check_output_reported(e, outcome, pkg_json, check_rep, true, mut seen)
             prepared_run.check_record(e, key, kept.status, kept.out, kept.err)
         }
     }
@@ -1356,12 +1372,13 @@ pub fn placed(e: driver_call.Backend, o: render.Output) -> render.Output {
     )
 }
 
-fn diagnostic_output(e: driver_call.Backend, diags: List[diagnostic.Diagnostic]) -> render.Output {
+fn diagnostic_output(
+    e: driver_call.Backend,
+    diags: List[diagnostic.Diagnostic],
+    mut seen: Option[SeenDiagnostics],
+) -> render.Output {
     let mut err = string.new()
-    for d in diags {
-        string.push(mut err, diagnostic.render(place_diagnostic(prepared_run.sites(e), d)))
-        string.push(mut err, "\n")
-    }
+    render_diagnostics(e, diags, false, mut seen, mut err)
     let status = if only_limits(diags) {
         2u8
     } else {
@@ -1375,12 +1392,14 @@ pub fn check_output(
     take outcome: driver_call.PackageOutcome,
     json: bool,
 ) -> render.Output {
+    let mut seen: Option[SeenDiagnostics] = None
     check_output_reported(
         e,
         outcome,
         json,
         compiler_flags_core.Report(phases: false, frames: false, profile: false),
         false,
+        mut seen,
     )
 }
 
@@ -1397,6 +1416,7 @@ fn check_output_reported(
     json: bool,
     report: compiler_flags_core.Report,
     reused: bool,
+    mut seen: Option[SeenDiagnostics],
 ) -> render.Output {
     match view outcome {
         Accepted(counts, _) => if json {
@@ -1411,10 +1431,7 @@ fn check_output_reported(
             } else {
                 clone(counts.notes)
             }
-            for d in counts.advice {
-                let named = place_diagnostic(prepared_run.sites(e), d)
-                string.push(mut err, "warning: \(diagnostic.render(named))\n")
-            }
+            render_diagnostics(e, counts.advice, true, mut seen, mut err)
             render.Output(
                 status: 0,
                 out: "accepted: \(counts.files) files, \(counts.checked_definitions) checked definitions\n\(driver_call.report_text(counts, report))",
@@ -1424,7 +1441,7 @@ fn check_output_reported(
         Refused(counts, diags) => if json {
             json_compiler_refusal("check", "read", "check_refused", counts, diags, reused)
         } else {
-            diagnostic_output(e, diags)
+            diagnostic_output(e, diags, mut seen)
         },
         Failed(status, why) => package_error("check", "read", status, why, json),
         Unapproved(
@@ -1502,6 +1519,44 @@ fn single_file_option(goal: Goal) -> Option[String] {
     }
 }
 
+type SeenDiagnostics = Map[(bool, String, Option[String], String, String, u64, u64, u64, u64), bool]
+
+fn render_diagnostics(
+    e: driver_call.Backend,
+    rows: List[diagnostic.Diagnostic],
+    warning: bool,
+    mut seen: Option[SeenDiagnostics],
+    mut err: String,
+) {
+    for d in rows {
+        let named = place_diagnostic(prepared_run.sites(e), d)
+        if let Some(mut emitted) = seen {
+            if let Some(p) = view named.primary {
+                let key = (
+                    warning,
+                    clone(named.kind),
+                    clone(named.rule),
+                    clone(named.message),
+                    clone(p.module),
+                    p.start,
+                    p.end,
+                    p.line,
+                    p.column,
+                )
+                if map.contains(emitted, key) {
+                    continue
+                }
+                map.insert(mut emitted, take key, true)
+            }
+        }
+        if warning {
+            string.push(mut err, "warning: ")
+        }
+        string.push(mut err, diagnostic.render(named))
+        string.push(mut err, "\n")
+    }
+}
+
 fn workspace(
     d: Dir,
     t: Dir,
@@ -1555,9 +1610,23 @@ fn workspace(
     let mut out = string.new()
     let mut err = string.new()
     let mut failures = string.new()
+    let mut seen: Option[SeenDiagnostics] = None
+    if let Check(..) = view goal {
+        seen = Some(map.new())
+    }
     for name in names {
         string.push(mut out, "== \(name)\n")
-        let one = match compile(dir, t, named, name, goal, mut cache) {
+        let mut reference: Option[check_revision.Reference] = None
+        let one = match compile_from(
+            dir,
+            t,
+            named,
+            name,
+            goal,
+            mut cache,
+            mut reference,
+            mut seen,
+        ) {
             Shown(take o) => take o,
             Emitted(take emission) => {
                 let mut output = take emission
@@ -1646,6 +1715,8 @@ pub fn check_member_for_publish(
             false,
             clone(packages),
             CheckReport(
+                request: None,
+                refreshed: false,
                 cwd: d,
                 metrics: None,
                 report: compiler_flags_core.Report(phases: false, frames: false, profile: false),

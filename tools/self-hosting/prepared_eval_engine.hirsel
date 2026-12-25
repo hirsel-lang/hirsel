@@ -1434,16 +1434,30 @@ fn settle_proofs(
 
 // The authenticated row separately binds the capture root and the actual
 // writer. Include the override pin, library and the full selection here.
-fn check_request_key(
+pub fn check_request_key(
     cache: WatchCheckCache,
-    library: Library,
+    standard: bool,
     member: String,
+    request: Option[Bytes],
     requested: Option[String],
     limit: Option[u64],
     programs: List[compiler_flags_core.AppProgram],
 ) -> Option[Bytes] {
+    let Some(flags) = view request else {
+        return None
+    }
     let codec: std.codec.Codec[
-        (Bytes, Bytes, String, Option[String], Option[u64], List[compiler_flags_core.AppProgram]),
+        (
+            Bytes,
+            Bytes,
+            Bytes,
+            bool,
+            Bytes,
+            String,
+            Option[String],
+            Option[u64],
+            List[compiler_flags_core.AppProgram],
+        ),
     ] = std.codec.of()
     let mut key: Bytes = []
     if let Error(
@@ -1452,8 +1466,11 @@ fn check_request_key(
         codec,
         mut key,
         (
+            prepared_run.writer_identity(),
             cache_pin(cache),
-            library_digest(library),
+            standard_pin(),
+            standard,
+            clone(flags),
             clone(member),
             clone(requested),
             limit,
@@ -1463,6 +1480,106 @@ fn check_request_key(
         return None
     }
     Some(standalone.sha256_bytes(key))
+}
+
+type AdviceSite = (String, u64, u64, u64, u64, u64, u64, String)
+
+type CheckSnapshot = (prepared_run.CheckArtifact, List[(String, Option[AdviceSite])])
+
+fn snapshot_key(root: String, request: Bytes) -> Bytes {
+    let mut seed = clone(b"hirsel.check.snapshot.v1")
+    list.append(mut seed, request)
+    list.append(mut seed, string.as_bytes(root))
+    standalone.sha256_bytes(seed)
+}
+
+fn save_snapshot(
+    cache: WatchCheckCache,
+    accepted: Option[prepared_run.CheckArtifact],
+    outcome: PackageOutcome,
+) waits {
+    let DefaultStore(store, _) = view cache else {
+        return
+    }
+    let Some(saved) = view accepted else {
+        return
+    }
+    let Accepted(counts, _) = view outcome else {
+        return
+    }
+    if counts.notes != "" {
+        return
+    }
+    let mut advice: List[(String, Option[AdviceSite])] = []
+    for d in counts.advice {
+        let site = match view d.primary {
+            Some(
+                p,
+            ) => Some((
+                clone(p.module),
+                p.start,
+                p.end,
+                p.line,
+                p.column,
+                p.end_line,
+                p.end_column,
+                clone(p.line_text),
+            )),
+            None => None,
+        }
+        if d.kind != "resource"
+            || d.rule != None
+            || !list.is_empty(d.secondary)
+            || !list.is_empty(d.fixes) {
+            return
+        }
+        list.push(mut advice, (clone(d.message), take site))
+    }
+    let snapshot: CheckSnapshot = (clone(saved), take advice)
+    let codec: std.codec.Codec[CheckSnapshot] = std.codec.of()
+    let mut raw: Bytes = []
+    if result.is_ok(std.codec.encode(codec, mut raw, snapshot)) {
+        let _ = self_host.cache_store(store, saved.key, snapshot_key(counts.root, saved.key), raw)
+    }
+}
+
+fn read_snapshot(
+    store: self_host.BuildCache,
+    root: String,
+    key: Bytes,
+    mut advice: List[diagnostic.Diagnostic],
+) -> Option[prepared_run.CheckArtifact] waits {
+    let Ok(
+        Some((take raw, _)),
+    ) = self_host.cache_lookup_quiet(store, key, snapshot_key(root, key)) else {
+        return None
+    }
+    let codec: std.codec.Codec[CheckSnapshot] = std.codec.of()
+    let Ok((take saved, take rows)) = std.codec.decode(codec, raw) else {
+        return None
+    }
+    if saved.key != key {
+        return None
+    }
+    for (message, location) in rows {
+        let site = match view location {
+            Some(
+                (path, start, end, line, col, last, stop, text),
+            ) => Some(diagnostic.Site(
+                module: clone(path),
+                start: start,
+                end: end,
+                line: line,
+                column: col,
+                end_line: last,
+                end_column: stop,
+                line_text: clone(text),
+            )),
+            None => None,
+        }
+        list.push(mut advice, diagnostic.plain("resource", message, take site))
+    }
+    Some(take saved)
 }
 
 fn accepted_check(
@@ -1476,10 +1593,7 @@ fn accepted_check(
     let Accepted(counts, _) = view outcome else {
         return None
     }
-    if !list.is_empty(counts.advice)
-        || counts.notes != ""
-        || shared.notes != ""
-        || list.is_empty(shared.checks) {
+    if counts.notes != "" || shared.notes != "" || list.is_empty(shared.checks) {
         return None
     }
     Some(prepared_run.CheckArtifact(
@@ -1521,7 +1635,11 @@ fn restored_check(
         return None
     }
     compile_stats.enter(mut sections)
-    let held = prepared_run.exact_check(store, root, key, mut sections)
+    let mut advice: List[diagnostic.Diagnostic] = []
+    let held = match view cache {
+        DefaultStore(..) => read_snapshot(store, root, key, mut advice),
+        _ => prepared_run.exact_check(store, root, key, mut sections),
+    }
     compile_stats.leave(mut sections, "history_read")
     let Some(saved) = view held else {
         return None
@@ -1530,6 +1648,7 @@ fn restored_check(
         return Some(Failed(65, take why))
     }
     let mut counts = unit_counts([], root)
+    counts.advice = take advice
     counts.files = saved.files
     counts.source_bytes = saved.source_bytes
     counts.checked_definitions = saved.definitions

@@ -1928,3 +1928,159 @@ fn a_run_that_cannot_remove_a_private_directory_fails(root: Dir, x: Exec) waits 
     // The lock alone.
     assert(cli.entries(s, "user/cache/tests") == 1)
 }
+
+fn check_pair(s: cli.Site, flags: String, files: u64) waits {
+    let line = "check ws/client --report-phases --json \(flags)"
+    let mut root = ""
+    for hit in [false, true] {
+        let out = cli.pass(s, line)
+        region r {
+            let Ok(doc) = std.json.parse(r, out) else {
+                fail(out)
+            }
+            let digest = option.unwrap(cli.text_at(doc, "/result/root"))
+            assert(cli.bool_at(doc, "/result/accepted") == Some(true))
+            assert(cli.u64_at(doc, "/result/files") == Some(files))
+            let phase = option.unwrap(cli.text_at(doc, "/result/phases/0/name"))
+            if (phase == "artifact_hit") != hit {
+                fail("\(line) wanted hit=\(hit), got \(phase) for \(digest)")
+            }
+            if hit {
+                cli.same("capture", digest, root)
+                for counter in ["proof_bytes", "proofs_decoded", "rechecked", "attempts"] {
+                    assert(cli.u64_at(doc, "/result/invalidation/\(counter)") == Some(0))
+                }
+                assert(cli.count_at(doc, "/result/invalidation/checks") == 2)
+            } else {
+                root = clone(digest)
+            }
+            assert(cli.count_at(doc, "/diagnostics") == 1)
+            assert(cli.text_at(doc, "/diagnostics/0/code") == Some("discarded_cleanup"))
+            assert(cli.text_at(doc, "/diagnostics/0/severity") == Some("warning"))
+            cli.contains(
+                "warning",
+                option.unwrap(cli.text_at(doc, "/diagnostics/0/message")),
+                "host.remove",
+            )
+        }
+    }
+}
+
+@test
+fn check_hits_require_the_entire_resolved_request(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "check-snapshot")
+    cli.put(s, "ws/hirsel.hdata", "pkg_v1.Workspace(members: [\"leaf\", \"middle\", \"client\"])\n")
+    cli.put(
+        s,
+        "ws/leaf/hirsel.hdata",
+        package_files.manifest("fixture.test/leaf", "1.0.0", "leaf", ""),
+    )
+    cli.put(s, "ws/leaf/leaf.hirsel", "pub fn value() -> u64 { 1 }\n")
+    cli.put(
+        s,
+        "ws/middle/hirsel.hdata",
+        package_files.manifest(
+            "fixture.test/middle",
+            "1.0.0",
+            "middle",
+            package_files.path("leaf", "fixture.test/leaf", "../leaf"),
+        ),
+    )
+    cli.put(s, "ws/middle/middle.hirsel", "pub fn value() -> u64 { leaf.value() }\n")
+    let manifest = cli.replace_all(
+        TESTED,
+        "dependencies: []", "dependencies: [\(package_files.path("middle", "fixture.test/middle", "../middle"))]",
+    )
+    let source =
+        "pub fn value() -> u64 { middle.value() + 1 }\npub fn act(d: Dir) waits { let _ = host.remove(d, \"old\") }\n"
+    let test = "@test\nfn ok() { assert(value() > 0) }\n"
+    cli.put(s, "ws/client/hirsel.hdata", manifest)
+    cli.put(s, "ws/client/main.hirsel", source)
+    cli.put(s, "ws/client/laws.hirsel", test)
+    let _ = cli.pass(s, "lock ws")
+    check_pair(s, "--locked", 4)
+    check_pair(s, "--offline", 4)
+    let text = cli.run(s, "check ws/client --report-phases --locked")
+    assert(text.status == 0 && !string.contains(text.out, "artifact_hit"))
+    let again = cli.run(s, "check ws/client --report-phases --locked")
+    cli.contains("text hit", again.out, "artifact_hit")
+    cli.contains("warning", text.err, "host.remove")
+    cli.same("warning on replay", again.err, text.err)
+    cli.put(s, "ws/client/main.hirsel", cli.replace_all(source, "+ 1", "+ 2"))
+    check_pair(s, "--locked", 4)
+    cli.put(s, "ws/leaf/leaf.hirsel", "pub fn value() -> u64 { 2 }\n")
+    check_pair(s, "--locked", 4)
+    cli.put(s, "ws/client/laws.hirsel", cli.replace_all(test, "> 0", "> 1"))
+    check_pair(s, "--locked", 4)
+    let granted = cli.replace_all(manifest, "grants: []", "grants: [Stdout]")
+    cli.put(s, "ws/client/hirsel.hdata", granted)
+    let _ = cli.pass(s, "lock ws")
+    check_pair(s, "--locked", 4)
+    let more = cli.replace_all(
+        granted,
+        "(\"main.hirsel\", \"main\")",
+        "(\"main.hirsel\", \"main\"), (\"other.hirsel\", \"other\")",
+    )
+    cli.put(s, "ws/client/other.hirsel", "pub fn other() -> u64 { 9 }\n")
+    cli.put(s, "ws/client/hirsel.hdata", more)
+    let _ = cli.pass(s, "lock ws")
+    check_pair(s, "--locked", 5)
+    cli.remove(s, "ws/client/other.hirsel")
+    let missing = cli.run(s, "check ws/client --report-phases --json --locked")
+    assert(missing.status != 0)
+    cli.contains("removed source", missing.out, "other.hirsel")
+    cli.put(s, "ws/client/hirsel.hdata", granted)
+    let _ = cli.pass(s, "lock ws")
+    let line = "check ws/client --json"
+    let first = cli.pass(s, line)
+    let replay = cli.pass(s, line)
+    cli.contains("new request", first, "\"reused\":false")
+    cli.contains("reused report", replay, "\"reused\":true")
+    cli.remove(s, "ws/hirsel.lock")
+    let repaired = cli.pass(s, line)
+    cli.contains("repaired lock", repaired, "\"reused\":false")
+    assert(number(repaired, "/result/files") == Some(4))
+}
+
+fn check_replay(s: cli.Site, line: String, reused: bool) waits {
+    let output = cli.pass(s, line)
+    region r {
+        let Ok(doc) = std.json.parse(r, output) else {
+            fail(output)
+        }
+        assert(cli.bool_at(doc, "/result/invocation/reused") == Some(reused))
+        assert(cli.bool_at(doc, "/result/accepted") == Some(true))
+        if reused {
+            assert(cli.u64_at(doc, "/result/invocation/rechecked") == Some(0))
+        }
+    }
+}
+
+@test
+fn check_replay_validates_archive_bytes_and_flags_before_answering(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "check-archive")
+    package_files.json_archives(s)
+    let dep = package_files.published(
+        "json",
+        "fixture.test/json",
+        package_files.X,
+        "Archive(\"jx.hpkg\")",
+    )
+    package_files.duplicate(s, "jx.hpkg", "app/jx.hpkg")
+    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/archive", "1.0.0", "main", dep))
+    cli.put(s, "app/main.hirsel", "pub fn value() -> u64 { json.version() + 1 }\n")
+    let _ = cli.pass(s, "lock app")
+    let line = "check app --json"
+    for cmd in [clone(line), "\(line) --locked", "\(line) --frozen"] {
+        check_replay(s, cmd, false)
+        check_replay(s, cmd, true)
+    }
+    cli.put(s, "app/main.hirsel", "pub fn value() -> u64 { json.version() + 2 }\n")
+    check_replay(s, line, false)
+    check_replay(s, line, true)
+    package_files.duplicate(s, "jy.hpkg", "app/jx.hpkg")
+    let mismatch = cli.run(s, line)
+    assert(mismatch.status != 0)
+    cli.contains("substituted archive", mismatch.out, package_files.Y)
+    cli.contains("expected pin", mismatch.out, package_files.X)
+}

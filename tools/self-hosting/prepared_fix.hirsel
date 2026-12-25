@@ -48,6 +48,7 @@ type FixRejected {
 }
 
 type FixGranted {
+    manifest: String,
     round: u64,
     declaration: String,
     variant: Option[String],
@@ -64,11 +65,13 @@ type FixReport {
     rejected: Option[FixRejected],
 }
 
-fn fix_render_text(dry_run: bool, manifest: String, report: FixReport) -> String {
+fn fix_render_text(dry_run: bool, report: FixReport) -> String {
     let mut rows: List[evaluator.request_fix.Notice] = []
     for a in report.applied {
         list.push(mut rows, evaluator.request_fix.Applied(a.round, clone(a.rule), clone(a.module)))
     }
+    let mut out = evaluator.request_fix.render(dry_run, "", rows)
+    rows = []
     for g in report.grants {
         list.push(
             mut rows,
@@ -80,6 +83,8 @@ fn fix_render_text(dry_run: bool, manifest: String, report: FixReport) -> String
                 clone(g.after),
             ),
         )
+        string.push(mut out, evaluator.request_fix.render(false, g.manifest, rows))
+        rows = []
     }
     if let Some(r) = view report.rejected {
         list.push(mut rows, evaluator.request_fix.Rejected(r.round, r.reason, clone(r.introduced)))
@@ -100,7 +105,8 @@ fn fix_render_text(dry_run: bool, manifest: String, report: FixReport) -> String
     for r in report.refused {
         list.push(mut rows, evaluator.request_fix.Refused(clone(r.rule), clone(r.module), r.reason))
     }
-    evaluator.request_fix.render(dry_run, manifest, rows)
+    string.push(mut out, evaluator.request_fix.render(false, "", rows))
+    take out
 }
 
 fn fix_parse_manifest_grants(
@@ -161,6 +167,7 @@ fn fix_collect_grant_changes(
         list.push(
             mut out,
             FixGranted(
+                manifest: clone(manifest_rel),
                 round: round,
                 declaration: clone(key),
                 variant: None,
@@ -173,6 +180,36 @@ fn fix_collect_grant_changes(
 }
 
 fn fix_run_check_snapshot(
+    d: Dir,
+    std_bytes: Bytes,
+    ws: pkg_resolve.DepWorkspace,
+    targets: List[u64],
+    libraries: Map[String, Library],
+    files: Map[String, Bytes],
+    fixtures: List[String],
+) -> Result[check.FixCheckResult, String] waits {
+    let mut result = check.FixCheckResult(accepted: true, checked_defs: 0, diagnostics: [])
+    let mut seen: Map[(String, String, u32, u32, String), u64] = map.new()
+    for target in targets {
+        let checked = fix_check_member(d, std_bytes, ws, target, libraries, files, fixtures)?
+        result.accepted = result.accepted && checked.accepted
+        result.checked_defs += checked.checked_defs
+        for row in checked.diagnostics {
+            let key = (clone(row.module), clone(row.rule), row.start, row.end, clone(row.message))
+            if let Some(i) = option.copied(map.get(seen, key)) {
+                if list.is_empty(result.diagnostics[i].fixes) {
+                    result.diagnostics[i] = clone(row)
+                }
+            } else {
+                map.insert(mut seen, take key, list.len(result.diagnostics))
+                list.push(mut result.diagnostics, clone(row))
+            }
+        }
+    }
+    Ok(take result)
+}
+
+fn fix_check_member(
     d: Dir,
     std_bytes: Bytes,
     ws: pkg_resolve.DepWorkspace,
@@ -201,6 +238,13 @@ fn fix_run_check_snapshot(
         return Error("internal: target package slot missing")
     }
     let Graph(packages: packages, sources: sources, foreign: foreign, ..) = take g
+    let mut sources = take sources
+    if !string.is_empty(ws.root_rel) {
+        for i in 0u64 .. list.len(sources) {
+            let path = dep_join_rel(ws.root_rel, sources[i].name)
+            sources[i].name = take path
+        }
+    }
     check
         .fix_check_package(check.FixCheckInput(
         packages: take packages,
@@ -294,6 +338,8 @@ fn fix_push_report_json(mut out: String, report: FixReport) {
         let g = view report.grants[i]
         string.push(mut out, "{\"round\":\(g.round),\"declaration\":")
         std.json.push_quoted(mut out, g.declaration)
+        string.push(mut out, ",\"manifest\":")
+        std.json.push_quoted(mut out, g.manifest)
         string.push(mut out, ",\"before\":[")
         for j in 0u64 .. list.len(g.before) {
             if j > 0 {
@@ -542,12 +588,27 @@ pub fn serve_fix(
             return dep_edit_core.fix_error_output(cmd_name, dry_run, json, why)
         },
     }
-    let Some(target_idx) = ws.selected_idx else {
+    let mut targets: List[u64] = []
+    if parse.has_option(commands, request, "--workspace") {
+        if !ws.is_workspace {
+            return dep_edit_core.fix_error_output(
+                cmd_name,
+                dry_run,
+                json,
+                "--workspace requires a workspace manifest",
+            )
+        }
+        for i in 0u64 .. list.len(ws.members) {
+            list.push(mut targets, i)
+        }
+    } else if let Some(i) = ws.selected_idx {
+        list.push(mut targets, i)
+    } else {
         return dep_edit_core.fix_error_output(
             cmd_name,
             dry_run,
             json,
-            "hirsel.hdata:1: missing selected member",
+            "workspace root requires --workspace or a member directory",
         )
     }
 
@@ -586,46 +647,32 @@ pub fn serve_fix(
     let mut std_bytes: Bytes = list.new()
     let _ = std.file.read(t, mut std_bytes, "std@1.capture")
 
-    // Load all editable files of the target package (manifest + sources + test_sources).
-    let target_m = view ws.members[target_idx]
     let mut files: Map[String, Bytes] = map.new()
-    let mut disk: Map[String, Bytes] = map.new()
-    let manifest_rel = clone(target_m.manifest_rel)
-    let mraw = match dep_read_regular(
-        site.root,
-        map.new(),
-        clone(manifest_rel),
-        dep_hdata_limits().bytes,
-    ) {
-        Ok(take raw) => take raw,
-        Error(take why) => {
-            return dep_edit_core.fix_error_output(cmd_name, dry_run, json, why)
-        },
-    }
-    map.insert(mut files, clone(manifest_rel), clone(mraw))
-    map.insert(mut disk, clone(manifest_rel), take mraw)
-    let mut all_srcs = clone(target_m.sources)
-    for ts in target_m.test_sources {
-        list.push(mut all_srcs, clone(ts))
-    }
-    for src in all_srcs {
-        let (srel, _) = view src
-        let full_rel = dep_join_rel(target_m.dir_rel, srel)
-        let sraw = match dep_read_regular(site.root, map.new(), clone(full_rel), 67108864u64) {
-            Ok(take raw) => take raw,
-            Error(take why) => {
-                return dep_edit_core.fix_error_output(cmd_name, dry_run, json, why)
-            },
+    for i in targets {
+        let member = view ws.members[i]
+        map.insert(mut files, clone(member.manifest_rel), clone(member.doc.source))
+        let mut sources = clone(member.sources)
+        for src in member.test_sources {
+            list.push(mut sources, clone(src))
         }
-        map.insert(mut files, clone(full_rel), clone(sraw))
-        map.insert(mut disk, take full_rel, take sraw)
+        for (src, _) in sources {
+            let path = dep_join_rel(member.dir_rel, src)
+            if map.contains(files, path) {
+                continue
+            }
+            let raw = match dep_read_regular(site.root, map.new(), clone(path), DEP_CONTENT_LIMIT) {
+                Ok(take raw) => take raw,
+                Error(why) => return dep_edit_core.fix_error_output(cmd_name, dry_run, json, why),
+            }
+            map.insert(mut files, take path, take raw)
+        }
     }
 
     let mut current = match fix_run_check_snapshot(
         site.root,
         std_bytes,
         ws,
-        target_idx,
+        targets,
         libraries,
         files,
         fixtures,
@@ -744,7 +791,19 @@ pub fn serve_fix(
             let Some(edits_v) = map.get(batch.files, fpath) else {
                 continue
             }
-            let edited = evaluator.request_fix.splice_file(orig, edits_v)
+            let spliced = evaluator.request_fix.splice_file(orig, edits_v)
+            let edited = if string.ends_with(fpath, ".hirsel") {
+                let Some(take formatted) = new_common.format_source(spliced) else {
+                    return dep_edit_core.fix_error_output(
+                        cmd_name,
+                        dry_run,
+                        json, "cannot format candidate for \(fpath)",
+                    )
+                }
+                take formatted
+            } else {
+                take spliced
+            }
             let digest = pkg_archive.format_root_hex(std.sha256.hash(edited))
             list.push(
                 mut candidates_meta,
@@ -759,7 +818,7 @@ pub fn serve_fix(
             site.root,
             std_bytes,
             ws,
-            target_idx,
+            targets,
             libraries,
             cand_files,
             fixtures,
@@ -824,22 +883,8 @@ pub fn serve_fix(
 
         // Publish to disk if not --dry-run.
         if !dry_run {
-            let mut writes: List[(String, Bytes, Bytes)] = list.new()
-            for item in changed_list {
-                let (fpath, _, after) = view item
-                let before_disk = match map.get(disk, fpath) {
-                    Some(v) => clone(v),
-                    None => list.new(),
-                }
-                list.push(mut writes, (clone(fpath), take before_disk, clone(after)))
-            }
-            match fix_publish_writes(site, writes) {
-                Ok(true) => {
-                    for item in changed_list {
-                        let (fpath, _, after) = view item
-                        map.insert(mut disk, clone(fpath), clone(after))
-                    }
-                },
+            match fix_publish_writes(site, changed_list) {
+                Ok(true) => {},
                 Ok(false) => {
                     for a in round_applied {
                         list.push(
@@ -873,12 +918,12 @@ pub fn serve_fix(
         // Record grant changes if manifest changed.
         for item in changed_list {
             let (fpath, before, after) = view item
-            if fpath == manifest_rel {
+            if string.ends_with(fpath, "hirsel.hdata") {
                 let gchanges = fix_collect_grant_changes(
                     next_round,
                     before,
                     after,
-                    manifest_rel,
+                    fpath,
                     batch.edits,
                 )
                 for g in gchanges {
@@ -949,7 +994,7 @@ pub fn serve_fix(
         return render.Output(status: exit_code, out: take out, err: "")
     }
 
-    let text_out = fix_render_text(dry_run, "hirsel.hdata", report)
+    let text_out = fix_render_text(dry_run, report)
     if accepted {
         return render.Output(status: 0u8, out: take text_out, err: "")
     }
