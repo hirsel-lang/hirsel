@@ -1,0 +1,173 @@
+fn stack_write(mut db: store.Db, tables: store.ChaosTables, mut raw: String, id: u64) waits {
+    string.push(mut raw, "{\"event\":\"invoke\",\"op\":\(id)}\n")
+    let (version, left, right) = result.unwrap(store.chaos_commit(mut db, tables, id))
+    let ack = result.unwrap(reply(id, "ACK \(version) \(id) \(left) \(right)"))
+    string.push(mut raw, "{\(ack)}\n")
+}
+
+fn stack_start(mut db: store.Db) -> String waits {
+    let tables = store.chaos_schema(mut db, true)
+    let mut raw = "{\"event\":\"base\",\"version\":\(store.version(store.snapshot(db)))}\n"
+    for id in [1u64, 2u64, 3u64, 8u64] {
+        stack_write(mut db, tables, mut raw, id)
+    }
+    let cut = result.unwrap(store.checkpoint(mut db))
+    result.unwrap(store.durable(mut db, cut))
+    let (_, observed) = result.unwrap(check(raw, store.chaos_image(db, tables)))
+    string.push(mut raw, "{\(observed)}\n")
+    take raw
+}
+
+fn stack_crash(take writer: store.Db) {
+    let mut db = take writer
+    store.allow_unverified_teardown(mut db)
+    drop(take db)
+}
+
+@test
+fn tiered_journal_tend_and_checkpoint_power_cuts(tasks: Tasks) waits {
+    let (clock, _hand) = provide.clock(0, 1000)
+    let random = provide.random(333)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 1048576, bytes 67108864)
+    let options = store.chaos_opening(true, false)
+    let mut db = result.unwrap(store.open(tasks, d, clock, random, options))
+    let base = stack_start(mut db)
+    result.unwrap(store.close(take db))
+    drop(take d)
+    let seed = result.unwrap(std.sim.fs.power_cut(take disk, std.sim.world.plan(11)))
+    let cold_options = store.chaos_opening(false, false)
+    for boundary in 0u64 .. 3 {
+        let (volume, writer) = std.sim.fs.mount(tasks, clock, clone(seed), 1048576, bytes 67108864)
+        let opening = store.chaos_opening(false, boundary == 1)
+        let mut live = result.unwrap(store.open(tasks, volume, clock, random, opening))
+        let tables = store.chaos_schema(mut live, false)
+        let mut raw = clone(base)
+        stack_write(mut live, tables, mut raw, 33)
+        if boundary == 1 {
+            store.chaos_tend(mut live)
+        } else if boundary == 2 {
+            let ticket = result.unwrap(store.checkpoint(mut live))
+            result.unwrap(store.durable(mut live, ticket))
+        }
+        stack_crash(take live)
+        drop(take volume)
+        let image = result
+            .unwrap(std.sim.fs.power_cut(take writer, std.sim.world.plan(23 + boundary)))
+        let (cold, reader) = std.sim.fs.mount(tasks, clock, take image, 1048576, bytes 67108864)
+        let mut recovered_db = result.unwrap(store.open(tasks, cold, clock, random, cold_options))
+        let recovered_tables = store.chaos_schema(mut recovered_db, false)
+        let (
+            report,
+            _,
+        ) = result.unwrap(check(raw, store.chaos_image(recovered_db, recovered_tables)))
+        assert(recovered(report) == Ok(5))
+        result.unwrap(store.close(take recovered_db))
+        drop(take cold)
+        let _ = result.unwrap(std.sim.fs.power_cut(take reader, std.sim.world.plan(41)))
+    }
+}
+
+fn stack_bucket(tasks: Tasks, sim: s3.bucket.Bucket, cache: Dir, seed: u64) -> store.Db waits {
+    let random = provide.random(seed)
+    let key = result
+        .unwrap(secret.seal(string.into_bytes("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"), "kdf"))
+    let lanes = s3.LaneConfig(requested_lanes: 0, lane_bytes: 1048576)
+    let client = result
+        .unwrap(s3.start_simulated(
+        sim.endpoint,
+        tasks,
+        s3.Bucket(
+            endpoint: "http://s3.test:8080",
+            aws_region: "us-east-1",
+            bucket: "bucket",
+            prefix: "chaos/",
+            style: Virtual,
+        ),
+        std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take key, ""),
+        sim.time,
+        random,
+        lanes,
+        std.clock.deadline_after_ms(host.mono_ns(sim.time), 30000),
+    ))
+    let authority = store.objects_cache(
+        store.object_authority(take client, "bucket", 30000),
+        cache,
+        16 * 131136,
+        0,
+    )
+    let mut opening = store.writer_opening(
+        Bucket(Lanes(lanes)),
+        2147483648,
+        store.default_settings(),
+    )
+    opening.settings.create = Some(seed == 1)
+    opening
+        .claim_auth = Some(store.ClaimAuth(attempt: store.fresh_attempt(random), mode: Adopt(None)))
+    result.unwrap(store.open_authority(tasks, take authority, sim.time, random, opening))
+}
+
+fn damage_slab(cache: Dir, descriptor: bool) waits {
+    let mut file = result.unwrap(std.file.open(cache, "objects-cache/tiles.slab", ReadWrite))
+    let mut damaged = 0u64
+    for slot in 0u64 .. 16 {
+        let base = slot * 48
+        let mut entry: Bytes = list.with_capacity(48)
+        assert(result.unwrap(std.file.read_at(mut file, base, mut entry)) >= 48)
+        if (list.word_le(entry, 40) : u64) == 0 {
+            continue
+        }
+        let at = if descriptor {
+            base + 32
+        } else {
+            4096 + slot * 131072
+        }
+        let mut byte: Bytes = list.with_capacity(1)
+        assert(result.unwrap(std.file.read_at(mut file, at, mut byte)) > 0)
+        result.unwrap(std.file.write_at(mut file, at, [byte[0] ^ 1]))
+        damaged += 1
+    }
+    assert(damaged > 0)
+    result.unwrap(std.file.close(take file))
+}
+
+@test
+fn corrupt_slab_payload_and_descriptor_refetch_tiered_packs(root: Dir, tasks: Tasks) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let cache = result.unwrap(std.dir.create_temp(root, mut name))
+    let (clock, _hand) = provide.clock(0, 1000)
+    let mut spec = s3.bucket.spec(17)
+    spec.latency_ns = 1000000
+    let sim = s3.bucket.start(tasks, clock, take spec)
+    let mut db = stack_bucket(tasks, sim, cache, 1)
+    let mut raw = stack_start(mut db)
+    let tables = store.chaos_schema(mut db, false)
+    stack_write(mut db, tables, mut raw, 33)
+    stack_crash(take db)
+    let mut times: List[u64] = []
+    for seed in [2u64, 3u64] {
+        damage_slab(cache, seed == 3)
+        list.push(mut times, host.mono_ns(sim.time))
+        let mut fresh = stack_bucket(tasks, sim, cache, seed)
+        let reopened = store.chaos_schema(mut fresh, false)
+        let (_, observed) = result.unwrap(check(raw, store.chaos_image(fresh, reopened)))
+        string.push(mut raw, "{\(observed)}\n")
+        result.unwrap(store.close(take fresh))
+    }
+    let seen = s3.bucket.finish(take sim)
+    let mut reads = [false, false]
+    for request1 in seen.requests {
+        if request1.method == "GET"
+            && string.starts_with(request1.key, "chaos/p-")
+            && request1.at_ns >= times[0] {
+            if request1.at_ns < times[1] {
+                reads[0] = true
+            } else {
+                reads[1] = true
+            }
+        }
+    }
+    if !reads[0] || !reads[1] {
+        fail("missing pack GET at \(times[0]) \(times[1]) observed \(reads[0]) \(reads[1])")
+    }
+    result.unwrap(std.dir.remove_all(root, name))
+}

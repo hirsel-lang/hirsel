@@ -1,6 +1,6 @@
 # Store chaos recovery checks
 
-The native `store-chaos` executable records the two-key workload and checks its recovered state. On Linux it drives each fault sequence and checks recovery against dm-log-writes cuts. Build the controller's copy from the repository root.
+The native `store-chaos` executable records durable acknowledgements and checks the recovered Store against an independent replay. Each operation reads and updates two of seven hot keys, writes one of 32 additional keys, and replaces one of eight two-chunk blobs. Data, the secondary index and blobs use Tiered residency. On reopen the checker compares all rows, index postings and blob payload hashes with the history, including any recovered operations whose replies were lost. On Linux it drives each fault sequence and checks recovery against dm-log-writes cuts. Build the controller's copy from the repository root.
 
 ```sh
 HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
@@ -11,6 +11,22 @@ mkdir -p target
 ```
 
 Keep the host controller separate from cross-compiled guest artifacts. The APFS builder puts a target-native copy beside the fixture. Transfer both executables together.
+
+## Full-stack crash laws
+
+The controller is a standalone package. Use the `stack` stage to run its laws together with the actual guest workload, Store and the S3 simulator. Staging copies the packages into one workspace and adds the Store dependencies only to that copy's tests. Run from the repository root with the shared compiler.
+
+```bash
+mkdir -p target
+work=$(mktemp -d target/store-stack.XXXXXXXX)
+"$HIRSEL" build tools/store-chaos/stage --frozen -o "$work/stage"
+"$work/stage" stack "$work" > "$work/grants"
+mapfile -t grants < "$work/grants"
+"$HIRSEL" lock "$work/src" --offline --package-store core/vendor
+(cd "$work/src" && "$HIRSEL" test tools/store-chaos --frozen --all --package-store "$OLDPWD/core/vendor" "${grants[@]}" -j 4)
+```
+
+The Directory law cuts simulated power after a durable journal write, a `tend()` installation and an explicit checkpoint. The Bucket law crashes the writer and damages the payload and checksum of populated `objects-cache/tiles.slab` slots on successive reopens. Each reopen must fetch packs from the simulated bucket and pass the same history check. The test owns a local cache directory. The network fixture retains its read-only CA grant.
 
 ## Bucket qualification
 
@@ -120,7 +136,7 @@ grant="$work/apfs.hdata system,fixture"
 target/apfs-host "--hirsel-exec=$grant" "$base" "$mode" "$shard"
 ```
 
-The image logic runs behind a shell seam, so `"$HIRSEL" test tools/store-chaos --filter apfs` checks the hdiutil and diskutil handling on any host. The native checker drives two mirrored publications, four cuts around the two renames, and an ENOSPC case. Each case checks the remounted manifests before reopening the Store and replaying its acknowledged transactions.
+The image logic runs behind a shell seam, so `"$HIRSEL" test tools/store-chaos --filter apfs` checks the hdiutil and diskutil handling on any host. Each cycle covers ten cases. The original mirrored publications, four rename cuts and ENOSPC case run alongside four overwrite cases. The host stops the writer at a held pack write, cuts inside `tend()` before the first and after the second manifest rename, and stops the writer after a completed checkpoint. The overwrite replaces both a Tiered row and a blob attachment. Publication evidence must show a successful pack sync before manifest sync for the new maintenance cuts. Each case checks the remounted manifests before reopening the Store and replaying its acknowledged transactions.
 
 Use `qualification` for one cycle on shard 0 or `deep` for three shards of at least 180 minutes each. Collect each output as `store-apfs-evidence-ATTEMPT-SHARD` in a fresh directory. From that directory, run the local platform's `store-chaos apfs-aggregate MODE ATTEMPT` to validate all rows and print the summary.
 

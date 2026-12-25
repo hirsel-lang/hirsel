@@ -1,14 +1,18 @@
-// Shared Store chaos workload: each commit changes two data keys and records the values it read
-// under its version.
 type ChaosRead: send + codec {
     op: u64,
     left: u64,
     right: u64
 }
 
-type ChaosTx {
+pub opaque type ChaosTables: shareable + send {
     data: Table[u64, u64],
     ledger: Table[u64, ChaosRead],
+    by_value: Index[u64, u64, u64, ()],
+    blobs: Blobs[u64]
+}
+
+type ChaosTx {
+    tables: ChaosTables,
     version: u64,
     op: u64
 }
@@ -23,12 +27,18 @@ fn chaos_value(value: Option[u64]) -> u64 {
 fn chaos_body(mut tx: Tx, job: ChaosTx) -> Result[ChaosRead, Error] {
     let a = job.op % 7
     let b = (a + 3) % 7
-    let left = chaos_value(fetch(tx, job.data, a)?)
-    let right = chaos_value(fetch(tx, job.data, b)?)
+    let left = chaos_value(fetch(tx, job.tables.data, a)?)
+    let right = chaos_value(fetch(tx, job.tables.data, b)?)
     let record = ChaosRead(op: job.op, left, right)
-    put(mut tx, job.data, a, right + job.op)?
-    put(mut tx, job.data, b, left + job.op + 1)?
-    put(mut tx, job.ledger, job.version, record)?
+    put(mut tx, job.tables.data, a, right + job.op)?
+    put(mut tx, job.tables.data, b, left + job.op + 1)?
+    put(mut tx, job.tables.data, 7 + job.op % 32, 256 + job.op)?
+    let blobs = clone(job.tables.blobs)
+    let upload = blob_begin(mut tx, blobs)?
+    let _ = blob_append(mut tx, blobs, upload, list.filled(4096, int.narrow(job.op)))?
+    let _ = blob_append(mut tx, blobs, upload, list.filled(17, int.narrow(255 - job.op)))?
+    let _ = blob_attach(mut tx, blobs, job.op % 8, upload)?
+    put(mut tx, job.tables.ledger, job.version, record)?
     Ok(record)
 }
 
@@ -42,26 +52,139 @@ fn chaos_row(out: Stdout, kind: String, width: u64, fields: Inline[u64, 4]) wait
     result.unwrap(stdout.write(out, line))
 }
 
-fn chaos_tables(mut decl: Declare) -> (Table[u64, u64], Table[u64, ChaosRead]) {
-    let td = result
+fn chaos_tag(_key: u64, value: u64) -> Result[List[u64], Capacity] {
+    Ok([value % 8])
+}
+
+pub fn chaos_opening(create: bool, tending: bool) -> Opening {
+    let mut options = writer_opening(Directory, 2147483648, default_settings())
+    options.settings.create = Some(create)
+    if tending {
+        options.settings.checkpoint_bytes = Some(600)
+        options.settings.journal_limit = Some(FRAME_LIMIT + 1200)
+    }
+    take options
+}
+
+pub fn chaos_schema(mut db: Db, create: bool) -> ChaosTables waits {
+    let mut decl = result.unwrap(declare(
+        db,
+        if create {
+            Migrate
+        } else {
+            Open
+        },
+    ))
+    let mut td = result
         .unwrap(declare_table_with(mut decl, "data", std.codec.key_u64(), std.codec.of_u64()))
+    let by_value = result
+        .unwrap(index(
+        mut decl,
+        mut td,
+        "by_value",
+        Many,
+        code.describe(chaos_tag),
+        std.codec.key_u64(),
+    ))
     let data = result.unwrap(finish(mut decl, take td))
     let rec_codec: std.codec.Codec[ChaosRead] = std.codec.of()
     let tl = result.unwrap(declare_table_with(mut decl, "ledger", std.codec.key_u64(), rec_codec))
     let ledger = result.unwrap(finish(mut decl, take tl))
-    (data, ledger)
+    let blobs = result
+        .unwrap(declare_blobs(
+        mut decl,
+        "blobs",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 8192),
+    ))
+    let sealed = result.unwrap(seal(mut db, take decl))
+    result.unwrap(durable(mut db, sealed))
+    if create {
+        while let Some(_) = result.unwrap(index_build_step(mut db, 64)) forever {}
+        let entries = result.unwrap(catalog_entries(result.unwrap(reader(db)), snapshot(db)))
+        for entry in entries {
+            if entry.name == "data" || entry.name == "by_value" || entry.name == "blobs" {
+                result.unwrap(set_residency(mut db, entry.id, Tiered(compress: false)))
+            }
+        }
+    }
+    let entries = result.unwrap(catalog_entries(result.unwrap(reader(db)), snapshot(db)))
+    for name in ["data", "by_value", "blobs"] {
+        let mut tiered = false
+        for entry in entries {
+            if entry.name == name {
+                tiered = entry.tiered
+            }
+        }
+        assert(tiered)
+    }
+    ChaosTables(data: take data, ledger: take ledger, by_value: take by_value, blobs: take blobs)
 }
 
-fn chaos_dump(db: Db, data: Table[u64, u64], ledger: Table[u64, ChaosRead], out: Stdout) waits {
+pub fn chaos_commit(
+    mut db: Db,
+    tables: ChaosTables,
+    op: u64,
+) -> Result[(u64, u64, u64), Error] waits {
+    let version = snapshot(db).head + 1
+    let job = ChaosTx(tables: clone(tables), version, op)
+    let Committed(done) = run(mut db, Some(1000000000), copy_env(job), chaos_body)? else {
+        return Error(Missing("chaos transaction"))
+    }
+    durable(mut db, done.ticket)?
+    Ok((snapshot(db).head, done.value.left, done.value.right))
+}
+
+pub fn chaos_tend(mut db: Db) waits {
+    let q = queue_accounting(disk_state(db))
+    if !cut_owed(db) {
+        fail("no cut due: since=\(q.since_cut) uncovered=\(q.uncovered) end=\(file_end(db))")
+    }
+    for _ in 0u64 .. 64 {
+        let debt = result.unwrap(tend(mut db, Limits(rows: 64, byte_limit: 262144, postings: 256)))
+        if let Cut(Install) = debt.did {
+            return
+        }
+    }
+    fail("no Tiered cut installed by tend")
+}
+
+pub fn chaos_image(db: Db, tables: ChaosTables) -> String waits {
     let snap = snapshot(db)
     let rd = result.unwrap(reader(db))
-    let mut tx_rows = result.unwrap(scan(rd, snap, ledger, Unbounded, Unbounded))
+    let mut text = string.new()
+    let mut tx_rows = result.unwrap(scan(rd, snap, tables.ledger, Unbounded, Unbounded))
     while let Some((v, rec)) = result.unwrap(next(rd, mut tx_rows)) forever {
-        chaos_row(out, "TX", 4, [v, rec.op, rec.left, rec.right])
+        string.push(mut text, "TX \(v) \(rec.op) \(rec.left) \(rec.right)\n")
     }
-    let mut rows = result.unwrap(scan(rd, snap, data, Unbounded, Unbounded))
+    let mut rows = result.unwrap(scan(rd, snap, tables.data, Unbounded, Unbounded))
     while let Some((k, n)) = result.unwrap(next(rd, mut rows)) forever {
-        chaos_row(out, "KEY", 2, [k, n, 0, 0])
+        string.push(mut text, "KEY \(k) \(n)\n")
     }
-    chaos_row(out, "HEAD", 1, [snap.head, 0, 0, 0])
+    for tag in 0u64 .. 8 {
+        let mut found = result.unwrap(find(rd, snap, tables.by_value, Included(tag), Included(tag)))
+        while let Some((k, n)) = result.unwrap(next(rd, mut found)) forever {
+            string.push(mut text, "INDEX \(tag) \(k) \(n)\n")
+        }
+        if let Some(info) = result.unwrap(blob_info(rd, snap, tables.blobs, tag)) {
+            assert(info.size == 4113 && info.chunks == 2 && info.chunk == 4096)
+            let mut payload: Bytes = []
+            for part in 0u64 .. 2 {
+                let chunk = option
+                    .unwrap(result.unwrap(blob_read(rd, snap, tables.blobs, info, part)))
+                assert(
+                    list.len(chunk)
+                        == if part == 0 {
+                            4096u64
+                        } else {
+                            17u64
+                        },
+                )
+                list.append(mut payload, chunk)
+            }
+            string.push(mut text, "BLOB \(tag) \(std.sha256.hex(payload))\n")
+        }
+    }
+    string.push(mut text, "HEAD \(snap.head)\n")
+    take text
 }

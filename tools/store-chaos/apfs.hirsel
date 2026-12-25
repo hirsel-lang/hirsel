@@ -231,6 +231,54 @@ fn checkpoint_status(output: String) -> List[String] {
     take status
 }
 
+fn apfs_boundary(case: String) -> String {
+    match case {
+        "tend-1-before" => "1-before",
+        "tend-2-after" => "2-after",
+        "checkpoint-crash" => "mirrored",
+        _ => clone(case),
+    }
+}
+
+fn apfs_stack_trace(
+    case: String,
+    status: List[String],
+    events: List[String],
+) -> Result[(), String] {
+    if case == "pack-crash" {
+        if status != ["READY"] {
+            return Error("checkpoint escaped pack hold")
+        }
+        for line in events {
+            if string.starts_with(line, "HOLD p-") {
+                return Ok(())
+            }
+        }
+        return Error("missing interrupted pack write")
+    }
+    if case == "checkpoint-crash" || string.starts_with(case, "tend-") {
+        let expected = if case == "checkpoint-crash" {
+            "CUT"
+        } else {
+            "TEND"
+        }
+        if status != ["READY", expected] {
+            return Error("wrong maintenance boundary")
+        }
+        let mut synced = false
+        for line in events {
+            if string.starts_with(line, "FULLFSYNC p-") && string.ends_with(line, " file 0 0") {
+                synced = true
+            }
+            if line == FILE_SYNC && synced {
+                return Ok(())
+            }
+        }
+        return Error("manifest publication lacks a prior pack sync")
+    }
+    Error("unknown stack boundary")
+}
+
 fn apfs_case(
     h: Mac,
     mut s: Scratch,
@@ -258,7 +306,11 @@ fn apfs_case(
         1u64
     }
     let pressure = case == "enospc"
-    let cut = case != "mirrored" && !pressure
+    let boundary = apfs_boundary(case)
+    let held = case == "pack-crash"
+    let stack = held || case != boundary
+    let cut = boundary != "mirrored" && !pressure
+    let mut stack_evidence = ""
     for i in 0u64 .. rounds {
         let first = op + i * 14
         let _ = history(h.m.root, host.mono_ns(h.m.clock), "invoke", file, "\(first)", "")?
@@ -271,17 +323,25 @@ fn apfs_case(
         let close_slots = publication_order(current, closed, "mirrored")
             ?=> |why| "\(case) close: \(why)"
         list.push(mut traces, publication_trace(a.trace, close_slots, "mirrored")?)
-        let second = first + 3
+        let second = if stack {
+            first + 32
+        } else {
+            first + 3
+        }
         let _ = history(h.m.root, host.mono_ns(h.m.clock), "invoke", file, "\(second)", "")?
-        let mode = if pressure {
+        let mode = if string.starts_with(case, "tend-") {
+            "tend"
+        } else if pressure {
             "pressure"
         } else {
             "serve"
         }
         let fault = if case == "mirrored" {
             "observe"
-        } else {
+        } else if case == "checkpoint-crash" {
             clone(case)
+        } else {
+            clone(boundary)
         }
         let b = apfs_fixture(h, cell, mode, fault, [second, 0])?
         if pressure && pressure_admitted(b.trace)? {
@@ -291,6 +351,8 @@ fn apfs_case(
             b,
             if pressure {
                 4
+            } else if held || case == "checkpoint-crash" {
+                -9
             } else if cut {
                 86
             } else {
@@ -300,16 +362,27 @@ fn apfs_case(
         list.push(mut syncs, apfs_ack(h.m.root, h.m.clock, second, b)?)
         list.push(mut receipts, clone(b.events))
         let status = checkpoint_status(b.output)
+        if stack {
+            apfs_stack_trace(case, status, b.trace)?
+            stack_evidence = "\"maintenance\":\(disk_json(status)?),\"pack_trace\":\(disk_json(b.trace)?),"
+        }
         if pressure {
             pressure_trace(h.m.root, "\(cell)/volume/fill", b.trace, status)?
             list.push(mut traces, clone(b.trace))
         } else {
-            if (cut && status != ["READY"]) || (!cut && status != ["READY", "CUT"]) {
+            if !stack && ((cut && status != ["READY"]) || (!cut && status != ["READY", "CUT"])) {
                 return Error("invalid APFS checkpoint response")
             }
             current = read_manifests(h.m.root, cell)?
-            let slots = publication_order(closed, current, case)?
-            list.push(mut traces, publication_trace(b.trace, slots, case)?)
+            if held {
+                if current.slots != closed.slots || current.temp != closed.temp {
+                    return Error("pack crash published a manifest")
+                }
+                list.push(mut traces, clone(b.trace))
+            } else {
+                let slots = publication_order(closed, current, boundary)?
+                list.push(mut traces, publication_trace(b.trace, slots, boundary)?)
+            }
         }
     }
     mac_remount(h, mut s)?
@@ -322,7 +395,9 @@ fn apfs_case(
         if cold.slots != current.slots || cold.temp != current.temp {
             return Error("manifest state changed across remount")
         }
-        let _ = publication_order(closed, cold, case)?
+        if !held {
+            let _ = publication_order(closed, cold, boundary)?
+        }
     }
     let dump = apfs_fixture(h, cell, "dump", "observe", [])?
     fixture_status(dump, 0)?
@@ -332,5 +407,5 @@ fn apfs_case(
     }
     let fields = "\"case\":\(std.json.quote(case)),\"initial\":\(manifest_json(initial)?),\"cold\":\(manifest_json(cold)?)"
     let evidence = "\"native\":\(disk_json(traces)?),\"journal_syncs\":\(disk_json(syncs)?),\"disk_receipts\":\(disk_json(receipts)?)"
-    Ok(Some("\(fields),\(evidence),\(members(report))"))
+    Ok(Some("\(fields),\(stack_evidence)\(evidence),\(members(report))"))
 }
