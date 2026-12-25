@@ -560,14 +560,14 @@ fn h2_flush_req_bytes(
     mut conn: H2FrontConn,
     mut pool: h2.engine.StreamPool,
     mut s: H2Stream,
-    mut group: FrontGroup,
-    out: Option[Sender[FrontIn]],
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
 ) -> bool {
     if let StreamActive(mut leg, Some(mut r)) = s.state {
         let Some(session) = leg.session else {
             return true
         }
-        if lanes_leg_waits(group.flow.lanes, leg.id) {
+        if lanes_leg_waits(group.lanes, leg.id) {
             return true
         }
         if r.pending_credit != 0u64 {
@@ -577,8 +577,8 @@ fn h2_flush_req_bytes(
         }
         while leg.read_credit > 0u64
             && (list.len(r.req_head) > 0u64 || list.len(r.req_body) > 0u64) {
-            if leg.own_target && front_backlogged(group) {
-                lanes_pause(mut group.flow.lanes, PlaceLane(leg.id))
+            if leg.own_target && link_backlogged(dest) {
+                lanes_pause(mut group.lanes, PlaceLane(leg.id))
                 break
             }
             let head = list.len(r.req_head) != 0u64
@@ -590,11 +590,11 @@ fn h2_flush_req_bytes(
             let Some((take part, n)) = take slice else {
                 break
             }
-            let delivered = match out {
-                Some(
-                    place,
-                ) if leg.own_target => forward_front_part(mut group, session, take part, place),
-                _ => mux_send_part(mut group.flow.lanes, leg, session, take part),
+            let delivered = match dest {
+                ViaLink(
+                    mut site,
+                ) if leg.own_target => forward_front_part(mut group, mut site, session, take part),
+                _ => mux_send_part(mut group.lanes, leg, session, take part),
             }
             if !delivered {
                 return false
@@ -608,7 +608,7 @@ fn h2_flush_req_bytes(
             } else {
                 0u64
             }
-            if lanes_leg_waits(group.flow.lanes, leg.id) {
+            if lanes_leg_waits(group.lanes, leg.id) {
                 r.pending_credit = consumed
                 break
             }
@@ -625,11 +625,11 @@ fn h2_forward_request(
     mut conn: H2FrontConn,
     mut pool: h2.engine.StreamPool,
     take held: Box[H2Stream],
-    mut group: FrontGroup,
-    out: Option[Sender[FrontIn]],
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
 ) {
     let mut s = take held
-    if !h2_flush_req_bytes(mut conn, mut pool, mut s, mut group, out) {
+    if !h2_flush_req_bytes(mut conn, mut pool, mut s, mut group, mut dest) {
         h2_abort_closed_stream(mut conn, mut pool, take s)
         return
     }
@@ -637,7 +637,12 @@ fn h2_forward_request(
     map.insert(mut conn.streams, s.id, take s)
 }
 
-fn h2_resume_leg(mut group: FrontGroup, leg: LegId, closed: bool, out: Option[Sender[FrontIn]]) {
+fn h2_resume_leg(
+    mut group: EdgeTransportLoop,
+    leg: LegId,
+    closed: bool,
+    mut dest: FrontDestination,
+) {
     if leg.2 > 0x7fffffffu64 {
         return
     }
@@ -655,7 +660,7 @@ fn h2_resume_leg(mut group: FrontGroup, leg: LegId, closed: bool, out: Option[Se
                     if closed {
                         h2_abort_closed_stream(mut conn, mut h2p.pool, take s)
                     } else {
-                        h2_forward_request(mut conn, mut h2p.pool, take s, mut group, out)
+                        h2_forward_request(mut conn, mut h2p.pool, take s, mut group, mut dest)
                     }
                 },
                 StreamAborted if closed => h2_drop_stream(mut conn, mut h2p.pool, take s),
@@ -970,8 +975,8 @@ fn h2_on_engine_event(
     mut conn: H2FrontConn,
     mut pool: h2.engine.StreamPool,
     mut scratch: h2.engine.Scratch,
-    mut group: FrontGroup,
-    out: Option[Sender[FrontIn]],
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
     ev: h2.engine.Event,
     chunk: Bytes,
 ) waits {
@@ -1027,7 +1032,7 @@ fn h2_on_engine_event(
                     mut pool,
                     mut scratch,
                     group_events,
-                    mut group.flow.lanes,
+                    mut group.lanes,
                     stream,
                     413u16,
                 )
@@ -1050,7 +1055,7 @@ fn h2_on_engine_event(
                 s.req_ended = true
             }
             h2_put_req(mut s, take r)
-            h2_forward_request(mut conn, mut pool, take s, mut group, out)
+            h2_forward_request(mut conn, mut pool, take s, mut group, mut dest)
         },
         Trailers(stream) => {
             let Some(take held) = map.remove(mut conn.streams, stream) else {
@@ -1067,7 +1072,7 @@ fn h2_on_engine_event(
                 }
                 s.req_ended = true
             }
-            h2_forward_request(mut conn, mut pool, take s, mut group, out)
+            h2_forward_request(mut conn, mut pool, take s, mut group, mut dest)
         },
         Writable(stream: 0u32) | PeerSettings => {
             let blocked = replace(mut conn.blocked_data, std.set.new())
@@ -1083,11 +1088,11 @@ fn h2_on_engine_event(
         PeerReset(
             stream,
             ..,
-        ) => h2_on_wire_reset(mut conn, mut pool, group_events, mut group.flow.lanes, stream),
+        ) => h2_on_wire_reset(mut conn, mut pool, group_events, mut group.lanes, stream),
         StreamError(
             stream,
             ..,
-        ) => h2_on_wire_reset(mut conn, mut pool, group_events, mut group.flow.lanes, stream),
+        ) => h2_on_wire_reset(mut conn, mut pool, group_events, mut group.lanes, stream),
         Pong(ping_data) => {
             if ping_data == H2_STOP_PING_BYTES {
                 let _ = mux_finish_due(mut conn.stop_phase, FRONT_NEVER_NS)
@@ -1101,8 +1106,8 @@ fn h2_feed_chunk(
     mut conn: H2FrontConn,
     mut pool: h2.engine.StreamPool,
     mut scratch: h2.engine.Scratch,
-    mut group: FrontGroup,
-    out: Option[Sender[FrontIn]],
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
     chunk: Bytes,
 ) -> bool waits {
     let mut at = 0u64
@@ -1113,7 +1118,7 @@ fn h2_feed_chunk(
                 if h2.engine.head_state(conn.c) == NoHead {
                     conn.head_deadline = FRONT_NEVER_NS
                 }
-                h2_on_engine_event(mut conn, mut pool, mut scratch, mut group, out, ev, chunk)
+                h2_on_engine_event(mut conn, mut pool, mut scratch, mut group, mut dest, ev, chunk)
             },
             Error(_) => return false,
         }
@@ -1253,8 +1258,8 @@ fn h2_transfer_stream_receipts(mut conn: H2FrontConn, mut o: H2StreamOut) {
 
 fn h2_emit_committed_receipts(
     mut conn: H2FrontConn,
-    mut group: FrontGroup,
-    out: Option[Sender[FrontIn]],
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
 ) {
     while let Some(mut owed) = conn.receipts {
         let Some(next) = deque.front(owed) else {
@@ -1263,18 +1268,18 @@ fn h2_emit_committed_receipts(
         if next.boundary > conn.out_written {
             break
         }
-        if next.own_target && front_backlogged(group) {
-            lanes_pause(mut group.flow.lanes, PlaceLane(next.leg))
+        if next.own_target && link_backlogged(dest) {
+            lanes_pause(mut group.lanes, PlaceLane(next.leg))
             break
         }
         let Some(take r) = deque.pop_front(mut owed) else {
             break
         }
-        match out {
-            Some(place) if r.own_target => {
-                let _ = front_send(mut group, place, Written(r.session, r.count))
+        match dest {
+            ViaLink(mut site) if r.own_target => {
+                let _ = front_send(mut group, mut site, Written(r.session, r.count))
             },
-            _ => mux_send_written(mut group.flow.lanes, r.leg, r.port, r.session, r.count),
+            _ => mux_send_written(mut group.lanes, r.leg, r.port, r.session, r.count),
         }
     }
     if let Some(owed) = conn.receipts {
@@ -1421,7 +1426,7 @@ fn h2_finish_place_stream(
     h2_schedule(mut conn, mut pool, sid)
 }
 
-fn h2_owes_reply(group: FrontGroup) -> bool {
+fn h2_owes_reply(group: EdgeTransportLoop) -> bool {
     let Some(h2p) = view group.h2 else {
         return false
     }
@@ -1528,13 +1533,13 @@ fn h2_conn_next_wake(conn: H2FrontConn, now: u64) -> u64 noalloc {
     order.min(w, stop)
 }
 
-fn h2_close_conn_in(mut h2p: H2FrontPool, mut group: FrontGroup, id: u64) {
+fn h2_close_conn_in(mut h2p: H2FrontPool, mut group: EdgeTransportLoop, id: u64) {
     if let Some(take conn) = map.remove(mut h2p.conns, id) {
         h2_close_conn(mut h2p, mut group, take conn)
     }
 }
 
-fn h2_close_conn(mut h2p: H2FrontPool, mut group: FrontGroup, take held: Box[H2FrontConn]) {
+fn h2_close_conn(mut h2p: H2FrontPool, mut group: EdgeTransportLoop, take held: Box[H2FrontConn]) {
     let mut conn = take held
     let key = front_key(SharedH2(conn.connection_id))
     if let Some(mut s) = group.input.shared {
@@ -1545,7 +1550,7 @@ fn h2_close_conn(mut h2p: H2FrontPool, mut group: FrontGroup, take held: Box[H2F
         let H2Stream(state: take state, ..) = box.unbox(take s_box)
         if let StreamActive(take leg, _) = take state {
             let MuxStreamLeg(id, port: take port, ..) = take leg
-            mux_leg_gone(mut group.flow.lanes, take port, id)
+            mux_leg_gone(mut group.lanes, take port, id)
         }
     }
     h2.engine.discard_streams(mut conn.c, mut h2p.pool)
@@ -1569,8 +1574,8 @@ fn h2_advance_output(mut conn: H2FrontConn, n: u64) {
 fn h2_flush_conn(
     mut conn: H2FrontConn,
     mut h2p: H2FrontPool,
-    mut group: FrontGroup,
-    out: Option[Sender[FrontIn]],
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
 ) -> bool {
     let mut alive = true
     if !conn.write_blocked && list.len(conn.out) > 0u64 {
@@ -1611,18 +1616,18 @@ fn h2_flush_conn(
             break
         }
     }
-    h2_emit_committed_receipts(mut conn, mut group, out)
+    h2_emit_committed_receipts(mut conn, mut group, mut dest)
     alive
 }
 
-fn h2_nothing_ready(group: FrontGroup) -> bool noalloc {
+fn h2_nothing_ready(group: EdgeTransportLoop) -> bool noalloc {
     match view group.h2 {
         Some(h2p) => deque.len(h2p.ready) == 0u64,
         None => true,
     }
 }
 
-fn h2_group_pump(mut group: FrontGroup, out: Option[Sender[FrontIn]]) {
+fn h2_group_pump(mut group: EdgeTransportLoop, mut dest: FrontDestination) {
     if h2_nothing_ready(group) {
         return
     }
@@ -1652,7 +1657,7 @@ fn h2_group_pump(mut group: FrontGroup, out: Option[Sender[FrontIn]]) {
         if h2_refresh_idle(mut conn, now, group.cfg.idle_ms) {
             h2p.next_deadline = order.min(h2p.next_deadline, conn.idle_at)
         }
-        if !h2_flush_conn(mut conn, mut h2p, mut group, out) {
+        if !h2_flush_conn(mut conn, mut h2p, mut group, mut dest) {
             h2_close_conn(mut h2p, mut group, take conn)
             continue
         }
@@ -1684,10 +1689,10 @@ fn h2_group_pump(mut group: FrontGroup, out: Option[Sender[FrontIn]]) {
 }
 
 fn h2_shared_writable(
-    mut group: FrontGroup,
+    mut group: EdgeTransportLoop,
     id: u64,
     committed: u64,
-    out: Option[Sender[FrontIn]],
+    mut dest: FrontDestination,
 ) {
     let Some(take h2_box) = replace(mut group.h2, None) else {
         return
@@ -1701,7 +1706,7 @@ fn h2_shared_writable(
     if committed > 0u64 {
         let drop_n = order.min(committed, list.len(conn.out) - conn.out_pos)
         h2_advance_output(mut conn, drop_n)
-        h2_emit_committed_receipts(mut conn, mut group, out)
+        h2_emit_committed_receipts(mut conn, mut group, mut dest)
     }
     conn.write_blocked = false
     h2_mark_ready(mut h2p, mut conn)
@@ -1710,11 +1715,11 @@ fn h2_shared_writable(
 }
 
 fn h2_shared_read(
-    mut group: FrontGroup,
+    mut group: EdgeTransportLoop,
     id: u64,
     chunk: Bytes,
     eof: bool,
-    out: Option[Sender[FrontIn]],
+    mut dest: FrontDestination,
 ) waits {
     let Some(take h2_box) = replace(mut group.h2, None) else {
         return
@@ -1742,7 +1747,7 @@ fn h2_shared_read(
         group.h2 = Some(take h2p)
         return
     }
-    let ok = h2_feed_chunk(mut conn, mut h2p.pool, mut h2p.scratch, mut group, out, chunk)
+    let ok = h2_feed_chunk(mut conn, mut h2p.pool, mut h2p.scratch, mut group, mut dest, chunk)
     if conn.headers_moved && conn.stop_phase == NotStopping {
         h2_claim_tables(mut h2p, mut conn)
     }
@@ -1774,7 +1779,7 @@ fn h2_shared_read(
         h2_mark_ready(mut h2p, mut conn)
         map.insert(mut h2p.conns, id, take conn)
     } else {
-        let _ = h2_flush_conn(mut conn, mut h2p, mut group, out)
+        let _ = h2_flush_conn(mut conn, mut h2p, mut group, mut dest)
         h2_close_conn(mut h2p, mut group, take conn)
     }
     group.h2 = Some(take h2p)
@@ -1844,7 +1849,12 @@ fn h2_record_write(mut conn: H2FrontConn, mut s: H2Stream, before: u64, session:
     h2_put_out(mut s, take o)
 }
 
-fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[Sender[FrontIn]]) {
+fn h2_on_cmd(
+    mut group: EdgeTransportLoop,
+    id: u64,
+    take cmd: H2FrontCmd,
+    mut dest: FrontDestination,
+) {
     let Some(take h2_box) = replace(mut group.h2, None) else {
         return
     }
@@ -1868,7 +1878,7 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
                     if let StreamActive(mut leg, _) = s.state {
                         mux_grant(mut leg, session, grant)
                     }
-                    h2_forward_request(mut conn, mut h2p.pool, take s, mut group, out)
+                    h2_forward_request(mut conn, mut h2p.pool, take s, mut group, mut dest)
                 }
             }
         },
@@ -1912,7 +1922,7 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
                                     mut conn,
                                     mut h2p.pool,
                                     events,
-                                    mut group.flow.lanes,
+                                    mut group.lanes,
                                     sid,
                                 )
                             } else {
@@ -1941,7 +1951,7 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
                     if let Some(code) = broken {
                         if let Some(stream) = map.get(conn.streams, sid) {
                             if let StreamActive(leg, _) = view stream.state {
-                                lanes_drop_parts(mut group.flow.lanes, leg.id)
+                                lanes_drop_parts(mut group.lanes, leg.id)
                             }
                         }
                         let _ = h2.engine.reset(mut conn.c, mut h2p.pool, sid, code, mut conn.out)
@@ -1971,7 +1981,7 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
             mut conn,
             mut h2p.pool,
             mut h2p.scratch,
-            mut group.flow.lanes,
+            mut group.lanes,
             sid,
             end,
             drain_by,
@@ -1984,7 +1994,7 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
 }
 
 // The next deadline while none is due. The loop asks on every turn, so this only looks.
-fn h2_pending_deadline(group: FrontGroup) -> Option[u64] {
+fn h2_pending_deadline(group: EdgeTransportLoop) -> Option[u64] {
     let Some(h2p) = view group.h2 else {
         return Some(FRONT_NEVER_NS)
     }
@@ -1994,7 +2004,7 @@ fn h2_pending_deadline(group: FrontGroup) -> Option[u64] {
     None
 }
 
-fn h2_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 {
+fn h2_deadlines(mut group: EdgeTransportLoop, mut dest: FrontDestination) -> u64 {
     if let Some(next) = h2_pending_deadline(group) {
         return next
     }
@@ -2066,7 +2076,7 @@ fn h2_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 {
                         mut h2p.pool,
                         mut h2p.scratch,
                         events,
-                        mut group.flow.lanes,
+                        mut group.lanes,
                         sid,
                         408u16,
                     ),
@@ -2130,7 +2140,7 @@ fn h2_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 {
         if keep {
             earliest = order.min(earliest, h2_conn_next_wake(conn, now))
         }
-        let alive = !(has_out || !keep) || h2_flush_conn(mut conn, mut h2p, mut group, out)
+        let alive = !(has_out || !keep) || h2_flush_conn(mut conn, mut h2p, mut group, mut dest)
         if !keep || !alive {
             h2_close_conn(mut h2p, mut group, take conn)
             continue
@@ -2145,7 +2155,7 @@ fn h2_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 {
     earliest
 }
 
-fn h2_close_all(mut group: FrontGroup) {
+fn h2_close_all(mut group: EdgeTransportLoop) {
     let Some(take h2_box) = replace(mut group.h2, None) else {
         return
     }

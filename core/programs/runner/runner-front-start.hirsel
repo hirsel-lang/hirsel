@@ -82,6 +82,182 @@ fn front_listen_options() -> TcpOptions noalloc {
     )
 }
 
+fn run_front_group(
+    take intake: FrontIntake,
+    take stream: FrontLink,
+    tasks: Tasks,
+    clock: Clock,
+    take cfg: std.http.Config,
+    limits: GroupLimits,
+    take commands: Option[FrontMailbox],
+    take routing: Option[FrontRouting],
+) -> Result[(), NetError] waits {
+    if cfg.sockets_max == 0u64
+        || cfg.inbox_cap == 0u64
+        || limits.frame <= 28u64
+        || limits.frame > 4294967295u64 {
+        return Error(Denied)
+    }
+    let (take source, take output) = split_front_link(take stream)
+    let command_queue = match take commands {
+        Some(take supervised) => take supervised,
+        None => {
+            let (_, take private) = front_group_control(cfg.inbox_cap)
+            take private
+        },
+    }
+    let FrontMailbox(events: take to, inbox: take inbox) = take command_queue
+    let reading = task.spawn(
+        tasks,
+        bytes (
+            limits.reader_bytes
+                + 2u64 * limits.frame
+                + front_unit_room(cfg.sockets_max, limits.frame)
+        ),
+        take source,
+        limits.frame,
+        channel.sender(to),
+        read_place_stream,
+    )
+    // The control does not pass through the Place, so its commands can overtake the routes.
+    let mut early: Deque[FrontEvent] = deque.new()
+    let index = loop {
+        match channel.receive(inbox) {
+            Ok(PlaceOutput(Routes(take routes))) => match std.router.published_index(routes) {
+                Ok(take published) => break take published,
+                Error(_) => return Error(Denied),
+            },
+            Ok(WithdrawListener(take reply)) => {
+                release_front_listener(take intake, reply)
+                let _ = task.cancel_join(take reading)
+                return Ok(())
+            },
+            Ok(PlaceOutput(_)) => return Error(Reset),
+            Ok(PlaceDisconnected) => return Error(Reset),
+            Ok(
+                take command,
+            ) if deque.len(early) < cfg.inbox_cap => deque.push_back(mut early, take command),
+            _ => return Error(Reset),
+        }
+    }
+    let (interrupt, take timer_hand) = provide.clock(0u64, 0u64)
+    let (permits, accept_next): (Sender[FrontPermit], Receiver[FrontPermit]) = channel.new(1u64)
+    let (out, messages): (Sender[FrontIn], Receiver[FrontIn]) = channel.new(cfg.inbox_cap)
+    let (room_wanted, room_asked): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let writing = task.spawn(
+        tasks,
+        bytes (limits.writer_bytes + 2u64 * limits.frame),
+        take output,
+        channel.sender(to),
+        take messages,
+        take room_asked,
+        limits.frame,
+        write_place_stream,
+    )
+    let network_intake = match intake {
+        NetworkListener(_) => true,
+        _ => false,
+    }
+    let has_refusals = match intake {
+        LocalDials(..) => false,
+        _ => true,
+    }
+    let refusals = if has_refusals {
+        front_refusal_slots(cfg.refuse_max)?
+    } else {
+        list.new()
+    }
+    let accepting = task.spawn(
+        tasks,
+        bytes limits.reader_bytes,
+        FrontAcceptJob(
+            intake: take intake,
+            permits: take accept_next,
+            interrupt,
+            clock,
+            events: channel.sender(to),
+        ),
+        front_accept,
+    )
+    let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let (
+        take shared,
+        take relaying,
+    ): (Option[SharedReceive], Option[Task[()]]) = match host.shared_receive(notes, 0u64) {
+        Ok(take pool) => {
+            let relay = task.spawn(
+                tasks,
+                bytes 65536u64,
+                take noted,
+                channel.sender(to),
+                relay_front_readiness,
+            )
+            (Some(take pool), Some(take relay))
+        },
+        Error(Denied) => (None, None),
+        Error(e) => return Error(e),
+    }
+    register_front_place(routing, to)
+    let mut group = edge_transport_loop(
+        tasks,
+        clock,
+        take cfg,
+        limits,
+        take index,
+        take routing,
+        take shared,
+        take to,
+    )
+    group.admission.refusals = take refusals
+    let mut site = place_front_loop(group, take out)
+    site.flow.room_wanted = Some(take room_wanted)
+    let mut dest = ViaLink(take site)
+    let mut accept = FrontAcceptState(
+        permits: take permits,
+        interrupt: take timer_hand,
+        network: network_intake,
+        pending: false,
+        parked: false,
+        withdrawn: false,
+        released: false,
+        unlistened: false,
+        needs_ack: false,
+        deadline: 0u64,
+        cut: None,
+        closed: false,
+        held: None,
+        place_closed: false,
+    )
+    serve_place_front(mut group, mut dest, mut accept, inbox, mut early)
+    let ViaLink(take returned) = take dest else {
+        return Error(Reset)
+    }
+    let mut site = take returned
+    front_clear_staged(mut site)
+    stop_front_place(group.routing)
+    if accept.place_closed {
+        drain_h2_replies(mut group, mut site, inbox)
+    }
+    let _ = task.cancel_join(take accepting)
+    let _ = task.cancel_join(take reading)
+    let _ = task.cancel_join(take writing)
+    let quiescent = map.len(group.clients.connections) == 0u64
+    if !quiescent {
+        drain_routed_clients(mut group, mut site, inbox)
+    }
+    if let Some(take relay) = take relaying {
+        let _ = task.cancel_join(take relay)
+    }
+    close_place_front(mut group, mut site, take inbox)
+    let stopped_accepting = accept.place_closed
+        && ((accept.parked && !accept.needs_ack) || option.is_some(accept.cut))
+    if (accept.released || stopped_accepting) && quiescent {
+        Ok(())
+    } else {
+        Error(Reset)
+    }
+}
+
 fn run_local_http_front(take seed: LocalFrontStart) -> Result[(), NetError] waits {
     let LocalFrontStart(
         source: take source,

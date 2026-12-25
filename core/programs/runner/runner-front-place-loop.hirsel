@@ -1,0 +1,641 @@
+type FrontPermit: send = AcceptAt(u64) | ReleaseListener(Sender[Listener])
+
+fn grant_front_accept(to: Sender[FrontPermit], previous: u64) -> Option[u64] waits {
+    let Some(next) = int.checked_add(previous, 1u64) else {
+        return None
+    }
+    match channel.send(to, AcceptAt(next)) {
+        Ok(()) => Some(next),
+        Error(_) => None,
+    }
+}
+
+type FrontAcceptJob: send {
+    intake: FrontIntake,
+    permits: Receiver[FrontPermit],
+    interrupt: Clock,
+    clock: Clock,
+    events: Sender[FrontEvent],
+}
+
+// Backoff after transient descriptor/buffer exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`)
+// so `front_accept` retries without spinning or tearing down its listener.
+const FRONT_ACCEPT_EXHAUSTED_BACKOFF_NS: u64 = 50000000u64
+
+fn front_accept(take job: FrontAcceptJob) waits {
+    let FrontAcceptJob(
+        intake: take held,
+        permits: take permits,
+        interrupt,
+        clock,
+        events: take events,
+    ) = take job
+    let mut intake = take held
+    while let Ok(take permit) = channel.receive(permits) {
+        let (until, at) = match take permit {
+            AcceptAt(at) => (At(interrupt, at), at),
+            ReleaseListener(take reply) => {
+                release_front_listener(take intake, reply)
+                let _ = channel.send(events, ListenerReleased)
+                return
+            },
+        }
+        let arrival_event: FrontEvent = match intake {
+            NetworkListener(mut listener) => loop {
+                match host.accept(mut listener, until) {
+                    Ok(
+                        (take client, peer),
+                    ) => break AcceptedClient(
+                        box.new(NetworkClient(take client, peer)),
+                        host.mono_ns(clock),
+                    ),
+                    Error(TimedOut) => break AcceptInterrupted,
+                    Error(Exhausted) => {
+                        host.sleep_until(
+                            clock,
+                            int.saturating_add(
+                                host.mono_ns(clock),
+                                FRONT_ACCEPT_EXHAUSTED_BACKOFF_NS,
+                            ),
+                        )
+                        if host.mono_ns(interrupt) >= at {
+                            break AcceptInterrupted
+                        }
+                    },
+                    Error(_) => {
+                        let _ = channel.send(events, ListenerEnded)
+                        return
+                    },
+                }
+            },
+            LocalDials(dials, cfg) => match conn.receive_until(dials, until) {
+                Ok(
+                    take dial,
+                ) => AcceptedClient(
+                    box.new(LocalClient(take dial, clone(cfg), Local, None)),
+                    host.mono_ns(clock),
+                ),
+                Error(Empty) => AcceptInterrupted,
+                Error(_) => break,
+            },
+            RoutedOnly => {
+                host.sleep_until(interrupt, at)
+                AcceptInterrupted
+            },
+        }
+        if let Error(_) = channel.send(events, take arrival_event) {
+            return
+        }
+    }
+    let _ = channel.send(events, ListenerEnded)
+}
+
+fn read_place_stream(take source: FrontInput, maximum: u64, take events: Sender[FrontEvent]) waits {
+    let mut input = take source
+    let mut queued_bytes = 0u64
+    let mut queued_orders = 0u64
+    while let Some(take bytes_in) = next_front_frame(mut input, maximum) {
+        // Queued messages stay charged to this reader until the group takes them, and may
+        // not become more orders than the group has room for.
+        if (queued_bytes > 0u64 && queued_bytes + list.len(bytes_in) > maximum)
+            || queued_orders >= FRONT_WAITING_MAX {
+            let (ack, drained): (Sender[()], Receiver[()]) = channel.new(1u64)
+            if let Error(_) = channel.send(events, PlaceDrained(take ack)) {
+                return
+            }
+            if let Error(_) = channel.receive(drained) {
+                return
+            }
+            queued_bytes = 0u64
+            queued_orders = 0u64
+        }
+        queued_bytes += list.len(bytes_in)
+        let Some(take message) = decode_front_output(bytes_in) else {
+            break
+        }
+        queued_orders += match message {
+            Frames(spans, _) => list.len(spans),
+            _ => 1u64,
+        }
+        if let Error(_) = channel.send(events, PlaceOutput(take message)) {
+            return
+        }
+    }
+    let _ = channel.send(events, PlaceDisconnected)
+}
+
+fn write_place_stream(
+    take sink: FrontOutput,
+    take events: Sender[FrontEvent],
+    take messages: Receiver[FrontIn],
+    take room_wanted: Receiver[()],
+    maximum: u64,
+) waits {
+    let mut output = take sink
+    write_place_stream_frames(mut output, events, messages, room_wanted, maximum)
+    let _ = channel.send(events, PlaceDisconnected)
+}
+
+type FrontAcceptState {
+    permits: Sender[FrontPermit],
+    interrupt: ClockHand,
+    network: bool,
+    pending: bool,
+    parked: bool,
+    withdrawn: bool,
+    released: bool,
+    unlistened: bool,
+    needs_ack: bool,
+    deadline: u64,
+    cut: Option[u64],
+    closed: bool,
+    held: Option[(Box[FrontArrival], u64)],
+    place_closed: bool,
+}
+
+fn front_accept_turn(
+    mut group: EdgeTransportLoop,
+    mut site: PlaceFrontLoop,
+    mut accept: FrontAcceptState,
+) -> bool waits {
+    if let Some(cut) = accept.cut {
+        if !accept.closed && host.mono_ns(group.clock) >= cut {
+            accept.closed = true
+            if accept.pending && !accept.parked && !accept.withdrawn {
+                core.clock.advance_to(mut accept.interrupt, accept.deadline)
+            }
+        }
+    }
+    if accept.needs_ack && !accept.pending {
+        let sessions = map.len(site.table.sessions)
+        let generation = group.limits.generation
+        let heads = map.len(group.clients.connections) - sessions
+        if !send_front_input(mut group, mut site, AcceptParked(generation, heads, sessions)) {
+            return false
+        }
+        accept.needs_ack = false
+    }
+    let refusal_room = group.admission.refusing < list.len(group.admission.refusals)
+    let normal_room = !front_sockets_full(group, map.len(site.legs))
+        && map.len(group.clients.connections) < group.cfg.sockets_max
+    let arrival_room = normal_room || (accept.network && refusal_room)
+    let backlogged = front_backlogged(site) || option.is_some(accept.held)
+    if !accept.closed
+        && !accept.withdrawn
+        && !accept.unlistened
+        && !accept.parked
+        && !accept.pending
+        && !backlogged
+        && arrival_room {
+        let Some(next) = grant_front_accept(accept.permits, accept.deadline) else {
+            return false
+        }
+        accept.deadline = next
+        accept.pending = true
+    }
+    true
+}
+
+fn place_front_turn(
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
+    mut accept: FrontAcceptState,
+) -> Option[u64] waits {
+    if let ViaLink(mut site) = dest {
+        if !front_drain_outbound(mut group, mut site) {
+            return None
+        }
+    }
+    let resume = match dest {
+        ViaLink(
+            mut site,
+        ) if !front_backlogged(site) => replace(mut site.flow.readiness_deferred, false),
+        _ => false,
+    }
+    if resume && !front_shared_ready(mut group, mut dest) {
+        return None
+    }
+    if !front_deferred(dest) {
+        if let Some((take arrival, accepted)) = replace(mut accept.held, None) {
+            if !start_front_client(mut group, box.unbox(take arrival), accepted, mut dest) {
+                return None
+            }
+        }
+    }
+    if let ViaLink(mut site) = dest {
+        if !front_accept_turn(mut group, mut site, mut accept) {
+            return None
+        }
+    }
+    h2_group_pump(mut group, mut dest)
+    let _ = front_drain_due_lanes(mut group, mut dest)
+    if let ViaLink(mut site) = dest {
+        if deque.len(site.flow.staged) != 0u64 && !front_release_staged(mut group, mut site) {
+            return None
+        }
+    }
+    if !front_writer_pump(mut group, mut dest) {
+        return None
+    }
+    let mut earliest = match dest {
+        ViaLink(mut site) => {
+            if !front_flush(mut group, mut site) {
+                return None
+            }
+            let Some(at) = expire_front_rows(mut group, mut site) else {
+                return None
+            }
+            at
+        },
+        _ => return None,
+    }
+    if list.len(group.writers.active_writer_slots) != 0u64 {
+        let Some(writer_due) = front_writer_deadlines(mut group, mut dest) else {
+            return None
+        }
+        earliest = order.min(earliest, writer_due)
+    }
+    if option.is_some(group.h2) {
+        earliest = order.min(earliest, h2_deadlines(mut group, mut dest))
+    }
+    if map.len(group.clients.h1_readers) != 0u64 {
+        earliest = order.min(earliest, h1_deadlines(mut group, mut dest))
+    }
+    let send_due = front_drain_due_lanes(mut group, mut dest)
+    if send_due != FRONT_NEVER_NS {
+        earliest = order.min(earliest, send_due)
+    }
+
+    if let ViaLink(site) = view dest {
+        if list.len(site.table.deadlines) != 0u64 {
+            earliest = order.min(earliest, site.table.deadlines[0u64].0)
+        }
+    }
+    if let Some(cut) = accept.cut {
+        if !accept.closed {
+            earliest = order.min(earliest, cut)
+        }
+    }
+    if (accept.released || accept.unlistened)
+        && map.len(group.clients.connections) == 0u64
+        && group.admission.refusing == 0u64 {
+        return None
+    }
+    Some(earliest)
+}
+
+fn front_deferred(dest: FrontDestination) -> bool noalloc {
+    match view dest {
+        ViaLink(site) => site.flow.readiness_deferred,
+        ThroughLanes => false,
+    }
+}
+
+fn serve_place_front(
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
+    mut accept: FrontAcceptState,
+    inbox: Receiver[FrontEvent],
+    mut early: Deque[FrontEvent],
+) waits {
+    while let Some(wake) = place_front_turn(mut group, mut dest, mut accept) {
+        let arrived = if deque.len(early) > 0u64 {
+            deque.pop_front(mut early)
+        } else if wake == FRONT_NEVER_NS && !front_row_timer(dest) {
+            match channel.receive(inbox) {
+                Ok(take item) => Some(take item),
+                Error(_) => break,
+            }
+        } else {
+            match channel.receive_until(inbox, At(group.clock, wake)) {
+                Ok(take item) => Some(take item),
+                Error(Empty) => None,
+                Error(_) => break,
+            }
+        }
+        let Some(take first_item) = take arrived else {
+            continue
+        }
+        let mut next_item: Option[FrontEvent] = Some(take first_item)
+        let mut event_budget = FRONT_EVENT_ROUND
+        while let Some(take item) = replace(mut next_item, None) {
+            let stop_drain = front_event_stops_drain(item)
+            if !dispatch_front_event(mut group, mut dest, mut accept, take item) {
+                return
+            }
+            event_budget -= 1u64
+            if stop_drain || event_budget == 0u64 || link_backlogged(dest) || front_deferred(dest) {
+                break
+            }
+            if let Ok(take more) = channel.try_receive(inbox) {
+                next_item = Some(take more)
+            }
+        }
+    }
+}
+
+fn front_row_timer(dest: FrontDestination) -> bool noalloc {
+    match view dest {
+        ViaLink(site) => list.len(site.table.deadlines) != 0u64,
+        ThroughLanes => false,
+    }
+}
+
+fn dispatch_front_event(
+    mut group: EdgeTransportLoop,
+    mut dest: FrontDestination,
+    mut accept: FrontAcceptState,
+    take item: FrontEvent,
+) -> bool waits {
+    match item {
+        SharedReady
+            | H1Order(..)
+            | H1WriteOrder(..)
+            | H1LegClosed(..)
+            | H1GuardVerdict(..)
+            | H1PlaceFound(..)
+            | H1LegDone(..)
+            | RefusalDone(..)
+            | HandedH2(..)
+            | H2Cmd(..) => return on_front_transport(mut group, take item, mut dest),
+        _ => {},
+    }
+    match take item {
+        HandedEdge(take handed) => match box.unbox(take handed) {
+            EdgeHanded(take arrival) => start_handed_edge(mut group, take arrival, mut dest),
+            EdgeStopping => front_edge_stopping(mut group, mut dest),
+        },
+        HandedClient(
+            take arrival,
+            accepted,
+        ) => start_front_client(mut group, box.unbox(take arrival), accepted, mut dest),
+        AcceptedClient(take arrival, accepted) => {
+            accept.pending = false
+            let past_cut = match accept.cut {
+                Some(cut) => accepted >= cut,
+                None => false,
+            }
+            if past_cut {
+                true
+            } else if !front_shared_ready(mut group, mut dest) {
+                false
+            } else if front_deferred(dest) {
+                accept.held = Some((take arrival, accepted))
+                true
+            } else {
+                start_front_client(mut group, box.unbox(take arrival), accepted, mut dest)
+            }
+        },
+
+        take other => {
+            let step = match dest {
+                ViaLink(mut site) => on_place_event(mut group, mut site, mut accept, take other),
+                ThroughLanes => return false,
+            }
+            match step {
+                FrontContinue(ok) => ok,
+                DirectCredit(
+                    id,
+                    s,
+                    grant,
+                ) => h1_on_direct_credit(mut group, id, s, grant, mut dest),
+                DirectReuse(id, s) => h1_on_direct_reuse(mut group, id, s, mut dest),
+                DirectBusy(id, s) => h1_on_direct_busy(mut group, id, s, mut dest),
+                DirectGuard(
+                    id,
+                    verdict,
+                ) => front_writer_guard_reply(mut group, id, None, verdict, mut dest),
+                DirectUpgrade(id, s) => h1_on_direct_upgrade(mut group, id, s, mut dest),
+            }
+        },
+    }
+}
+
+fn on_place_event(
+    mut group: EdgeTransportLoop,
+    mut site: PlaceFrontLoop,
+    mut accept: FrontAcceptState,
+    take item: FrontEvent,
+) -> PlaceOutputStep waits {
+    FrontContinue(
+        match take item {
+            AbortSession(generation, session, take reply) => {
+                let stopped = front_abort_session(mut group, mut site, generation, session)
+                // try_send-drop-ok: requester-owned reply
+                let _ = channel.try_send(reply, stopped)
+                true
+            },
+            LinkRoom => true,
+            H1LegProbe(session, conn_id, serial, take origin) => {
+                let valid = match map.get(site.table.rows, session) {
+                    Some(
+                        row,
+                    ) => row_state(row) != Dismissed && !map.contains(site.relayed_probes, session),
+                    None => false,
+                }
+                if valid {
+                    map.insert(
+                        mut site.relayed_probes,
+                        session,
+                        (conn_id, serial, channel.sender(origin)),
+                    )
+                    if send_front_input(mut group, mut site, GuardProbe(session)) {
+                        return FrontContinue(true)
+                    }
+                    let _ = map.remove(mut site.relayed_probes, session)
+                }
+                front_guard_verdict(
+                    mut group,
+                    mut site,
+                    session,
+                    conn_id,
+                    serial,
+                    take origin,
+                    None,
+                )
+                true
+            },
+            WriteLegReady(
+                id,
+                session,
+                received,
+                take to_opt,
+            ) => front_write_leg_ready(mut group, mut site, id, session, received, take to_opt),
+            RelayedRowPiece(
+                s,
+                take data,
+            ) => front_row_bytes(mut group, mut site, s, data, RelayedPiece),
+            RelayedRowEnd(s) => front_row_end(mut group, mut site, s),
+            RelayOpen(take leg)
+                | MuxLegOpen(take leg) => admit_front_leg(mut group, mut site, box.unbox(take leg)),
+            RelayGone(leg) => match front_leg_connection(site, leg) {
+                Some(id) => finish_front_client(mut group, mut site, id),
+                None => true,
+            },
+            MuxLegAbort(
+                leg,
+                take mux_peer,
+            ) => abort_front_mux_leg(mut group, mut site, leg, take mux_peer),
+            MeasureFront(take reply) => {
+                let sample = FrontChargeSample(
+                    free: place_charge_free(),
+                    connections: map.len(group.clients.connections),
+                    sessions: map.len(site.table.sessions),
+                    rows: map.len(site.table.rows),
+                    row_deadlines: list.len(site.table.deadlines),
+                    h1_readers: map.len(group.clients.h1_readers),
+                    h1_writers: list.len(group.writers.h1_writers) -
+                        list.len(group.writers.h1_writer_free),
+                    local_inputs: map.len(site.local_inputs),
+                    h2_conns: h2_conn_count(group),
+                    h2_streams: h2_stream_count(group),
+                    active_writers: list.len(group.writers.active_writer_slots),
+                    refusing: group.admission.refusing,
+                )
+                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+                let _ = channel.try_send(reply, take sample)
+                true
+            },
+            ReadPart(
+                s,
+                take data,
+            ) => forward_front_part(mut group, mut site, s, take data)
+                || match front_connection_of(site, s) {
+                    Some(id) => finish_front_client(mut group, mut site, id),
+                    None => true,
+                },
+            ToPlace(take message) => front_send(mut group, mut site, box.unbox(take message)),
+            BindingClosed(
+                session,
+                take cause,
+            ) => front_binding_ended(mut group, mut site, session, take cause),
+            PlaceOutput(DrainAccept(generation, cut)) => {
+                if generation != group.limits.generation || option.is_some(accept.cut) {
+                    false
+                } else {
+                    accept.cut = Some(cut)
+                    true
+                }
+            },
+            PlaceOutput(CutSessions(generation)) => {
+                if generation != group.limits.generation {
+                    false
+                } else {
+                    front_send(mut group, mut site, SessionsCut(generation))
+                }
+            },
+            PlaceOutput(ParkAccept(generation)) => {
+                if generation != group.limits.generation || accept.parked {
+                    false
+                } else {
+                    accept.parked = true
+                    accept.needs_ack = true
+                    if accept.pending {
+                        core.clock.advance_to(mut accept.interrupt, accept.deadline)
+                    }
+                    true
+                }
+            },
+            PlaceOutput(ResumeAccept(generation)) => {
+                if generation != group.limits.generation || !accept.parked || accept.needs_ack {
+                    false
+                } else {
+                    accept.parked = false
+                    true
+                }
+            },
+            WithdrawListener(take reply) => {
+                if accept.withdrawn {
+                    false
+                } else {
+                    accept.withdrawn = true
+                    stop_front_place(group.routing)
+                    if accept.pending && !accept.parked {
+                        core.clock.advance_to(mut accept.interrupt, accept.deadline)
+                    }
+                    match channel.send(accept.permits, ReleaseListener(take reply)) {
+                        Ok(()) => true,
+                        Error(_) => false,
+                    }
+                }
+            },
+            ListenerReleased => {
+                accept.released = true
+                true
+            },
+            PlaceOutput(
+                Reusable(session),
+            ) if (accept.withdrawn || accept.unlistened)
+                && !front_leg_session(
+                    group,
+                    site,
+                    session,
+                ) => return on_place_output(mut group, mut site, Close(session, 0u16)),
+            AcceptInterrupted => {
+                if (!accept.parked && !accept.withdrawn && !accept.closed) || !accept.pending {
+                    false
+                } else {
+                    accept.pending = false
+                    true
+                }
+            },
+            PlaceOutput(take message) => return on_place_output(mut group, mut site, take message),
+            ListenerEnded => {
+                accept.unlistened = true
+                true
+            },
+            PlaceDrained(take ack) => {
+                site.flow.link_ack = Some(take ack)
+                front_release_link(mut group, mut site)
+                true
+            },
+            PlaceDisconnected => {
+                accept.place_closed = true
+                false
+            },
+            _ => false,
+        },
+    )
+}
+
+fn close_place_front(
+    mut group: EdgeTransportLoop,
+    mut site: PlaceFrontLoop,
+    take inbox: Receiver[FrontEvent],
+) waits {
+    front_cancel_refusals(mut group)
+    let mut ids: List[u64] = list.with_capacity(map.len(group.clients.connections))
+    for (id, _) in group.clients.connections {
+        list.push(mut ids, id)
+    }
+    let mut away: List[(LegId, Sender[FrontEvent])] = list.new()
+    for id in ids {
+        if let Some(take held) = map.remove(mut group.clients.connections, id) {
+            let mut client = take held
+            if let Some(mut route) = client.relay {
+                if let EdgeClient(mut rel) = route {
+                    if let Some(take leg) = replace(mut rel.away, None) {
+                        list.push(mut away, take leg)
+                    }
+                }
+            }
+            map.insert(mut group.clients.connections, id, take client)
+        }
+        let _ = stop_front_client(mut group, mut site, id)
+    }
+    h2_close_all(mut group)
+    let mut draining_ids: List[u64] = list.with_capacity(map.len(site.draining_work))
+    for (s, _) in site.draining_work {
+        list.push(mut draining_ids, s)
+    }
+    for s in draining_ids {
+        if let Some((leg, take work)) = map.remove(mut site.draining_work, s) {
+            mux_peer_send_work_done(mut group, leg, DueEnd, take work)
+        }
+    }
+    // Close this inbox before telling other loops that their clients are gone, so two
+    // loops that end together cannot wait on each other.
+    close_front_inbox(take inbox)
+    lanes_flush_closing(mut group.lanes)
+    release_front_legs(take away)
+}

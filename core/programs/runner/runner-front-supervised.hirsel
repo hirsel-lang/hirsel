@@ -421,7 +421,7 @@ fn edge_arrival_current(e: Edge, lease: EdgeLease, clock: Clock) -> bool waits {
 
 const INGRESS_SITE_MAX: u64 = 10u64 + 80u64 + 253u64
 
-fn ingress_cut_sites(mut group: FrontGroup, withdrawn: scoped fn(String) -> bool) waits {
+fn ingress_cut_sites(mut group: EdgeTransportLoop, withdrawn: scoped fn(String) -> bool) waits {
     let mut stale: List[u64] = list.new()
     for (id, conn) in group.clients.connections {
         let Some(route) = view conn.relay else {
@@ -443,7 +443,7 @@ fn ingress_cut_sites(mut group: FrontGroup, withdrawn: scoped fn(String) -> bool
         h1_cut_protected(mut group, id, 1u64)
         if map.contains(group.clients.connections, id) {
             let _ = front_abort_origin(mut group, id)
-            let _ = stop_front_client_notify(mut group, id, false)
+            let _ = remove_front_transport(mut group, id, false)
         }
     }
 }
@@ -808,7 +808,7 @@ fn run_edge_h3(take job: EdgeH3Job) waits {
 const INGRESS_H2_ID_BASE: u64 = 0x1000000000000000u64
 
 type IngressH2 {
-    group: FrontGroup,
+    group: EdgeTransportLoop,
     control: FrontControl,
     forwarding: Task[()],
     readiness: Task[()],
@@ -849,7 +849,7 @@ fn start_ingress_h2(
         scratch: 0u64,
     )
     let index = result.unwrap(std.router.published_index(list.new()))
-    let mut group = new_front_group(
+    let mut group = edge_transport_loop(
         tasks,
         clock,
         take cfg,
@@ -859,7 +859,6 @@ fn start_ingress_h2(
         Some(take shared),
         channel.sender(to),
     )
-        ?=> |e| Listen(e)
     group.admission.refusals = front_refusal_slots(group.cfg.refuse_max) ?=> |e| Listen(e)
     group.clients.last_connection = INGRESS_H2_ID_BASE
     let forwarding = task.try_spawn(
@@ -887,74 +886,24 @@ fn start_ingress_h2(
 }
 
 fn on_ingress_h2(mut edge: IngressH2, take ev: FrontEvent) waits {
-    match take ev {
-        HandedClient(take arrival, _) => {
-            let EdgeH2Client(
-                take reader,
-                take writer,
-                peer,
-                take stop,
-                take alt_svc,
-                take lease,
-            ) = box.unbox(take arrival) else {
-                return
-            }
-            let _ = start_front_h2_client(
-                mut edge.group,
-                take reader,
-                take writer,
-                peer,
-                take stop,
-                take alt_svc,
-                take lease,
-                false,
-            )
-        },
-        take other => on_front_transport(mut edge.group, take other),
-    }
+    let mut dest = ThroughLanes
+    let _ = on_front_transport(mut edge.group, take ev, mut dest)
 }
 
-fn on_front_transport(mut group: FrontGroup, take ev: FrontEvent) waits {
-    match take ev {
-        SharedReady => {
-            let _ = front_shared_ready(mut group, None)
-        },
-        H2Cmd(id, take cmd) => h2_on_cmd(mut group, id, take cmd, None),
-        H1Order(id, serial, take ord) => {
-            let _ = h1_on_order(mut group, id, serial, take ord, None)
-        },
-        H1WriteOrder(id, serial, take ord) => {
-            front_writer_leg_order(mut group, id, serial, take ord)
-        },
-        H1LegClosed(id, serial) => {
-            front_writer_leg_closed(mut group, id, serial)
-        },
-        H1GuardVerdict(id, serial, verdict) => {
-            let _ = front_writer_guard_reply(mut group, id, Some(serial), verdict, None)
-        },
-        H1PlaceFound(id, serial, origin, take answer) => {
-            let _ = h1_on_place_found(mut group, id, serial, origin, take answer, None)
-        },
-        H1LegDone(id, serial) => {
-            let _ = h1_on_leg_done(mut group, id, serial, None)
-        },
-        RefusalDone(position) => {
-            front_refusal_done(mut group, position)
-        },
-        _ => {},
-    }
-}
-
-fn front_transport_deadline(mut group: FrontGroup) -> u64 waits {
-    h2_group_pump(mut group, None)
-    let _ = front_writer_pump(mut group, None)
-    let send_due = front_drain_lanes(mut group, None)
-    let w_dead = match front_writer_deadlines(mut group, None) {
+fn front_transport_deadline(mut group: EdgeTransportLoop) -> u64 waits {
+    let mut dest = ThroughLanes
+    h2_group_pump(mut group, mut dest)
+    let _ = front_writer_pump(mut group, mut dest)
+    let send_due = front_drain_lanes(mut group, mut dest)
+    let w_dead = match front_writer_deadlines(mut group, mut dest) {
         Some(at) => at,
         None => FRONT_NEVER_NS,
     }
     order.min(
-        order.min(order.min(h2_deadlines(mut group, None), h1_deadlines(mut group, None)), w_dead),
+        order.min(
+            order.min(h2_deadlines(mut group, mut dest), h1_deadlines(mut group, mut dest)),
+            w_dead,
+        ),
         send_due,
     )
 }
@@ -968,7 +917,8 @@ fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline
         match channel.receive_until(from, At(clock, next)) {
             Ok(IngressH2Event(take ev)) => on_ingress_h2(mut h2, take ev),
             Ok(IngressEdge(EdgeStopping)) => {
-                let _ = front_edge_stopping(mut h2.group, None)
+                let mut dest = ThroughLanes
+                let _ = front_edge_stopping(mut h2.group, mut dest)
             },
             Ok(_) => (),
             Error(Empty) => (),
@@ -980,7 +930,7 @@ fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline
         list.push(mut ids, id)
     }
     for id in ids {
-        let _ = stop_front_client(mut h2.group, id)
+        let _ = remove_front_transport(mut h2.group, id, true)
     }
     front_cancel_refusals(mut h2.group)
     h2_close_all(mut h2.group)
@@ -993,7 +943,7 @@ fn drain_ingress_h2(take edge: IngressH2, from: Receiver[IngressEvent], deadline
     let mut closing_group = take closing_group0
     let _ = task.cancel_join(take readiness)
     let _ = task.cancel_join(take forwarding)
-    lanes_flush_closing(mut closing_group.flow.lanes)
+    lanes_flush_closing(mut closing_group.lanes)
 }
 
 pub fn serve_ingress(
@@ -1678,13 +1628,15 @@ fn supervise_ingress_loop(
                     continue
                 }
                 if let Some(mut h2) = state.h2 {
-                    let _ = start_handed_edge(mut h2.group, take arrival, None)
+                    let mut dest = ThroughLanes
+                    let _ = start_handed_edge(mut h2.group, take arrival, mut dest)
                 }
                 continue
             },
             IngressEdge(EdgeStopping) => {
                 if let Some(mut h2) = state.h2 {
-                    let _ = front_edge_stopping(mut h2.group, None)
+                    let mut dest = ThroughLanes
+                    let _ = front_edge_stopping(mut h2.group, mut dest)
                 }
                 continue
             },
