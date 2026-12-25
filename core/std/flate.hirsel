@@ -62,7 +62,6 @@ pub opaque type Decoder: send {
     fast: List[Fast],
     size: u64,
     max_distance: u64,
-    // Where the bytes this step appends start in its sink. The window holds those before it.
     out_origin: u64,
     last: bool,
     code_max: u8,
@@ -78,7 +77,6 @@ const WINDOW: u64 = 32768
 
 const ORDER: Inline[u64, 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
-// Room for every code length and one block read past the last.
 const LENGTHS: u64 = 352
 
 fn alloc_dynamic(mut d: Decoder) {
@@ -158,48 +156,92 @@ fn unit_offset(b: Bits) -> u64 noalloc {
     b.offset + b.at - (b.count + 7) / 8
 }
 
-fn entry_match_bits(e: u64) -> u64 noalloc {
-    if e < AN_OTHER || e & A_EOB != 0 || (e >> 48 != 0 && ((e >> 8) & 63) == 0) {
+fn lit_code_len(e: u64) -> u64 noalloc {
+    if e < E_LIT_END {
         e & 63
     } else {
-        (e >> 8) & 63
+        (e >> 8) & 15
     }
 }
 
-fn read_fast_entry(
+fn read_huff_lit(
     mut b: Bits,
     input: Bytes,
-    entries: View[Inline[u64, 1536]],
-    off: u64,
+    entries: View[Inline[u8, 9472]],
     root_bits: u64,
 ) -> Result[u64, FlateError] noalloc {
-    if entries[off] == AN_OTHER {
+    let mut code: u64 = 0
+    for len in 1u64 .. (root_bits + 1) {
+        let bit = read_bits(mut b, input, 1)?
+        code |= bit << (len - 1)
+        let e = read_lit(entries, code)
+        if e > E_READY_MAX && (e & E_SUBTABLE) != 0 {
+            if len == root_bits {
+                let sub_off = (e >> 19) & 0xfff
+                let sub_mask = (e >> 8) & 127
+                let sub_bits: u64 = int.widen(64u32 - int.leading_zeros(sub_mask))
+                let mut sub_code: u64 = 0
+                for slen in 1u64 .. (sub_bits + 1) {
+                    let sbit = read_bits(mut b, input, 1)?
+                    sub_code |= sbit << (slen - 1)
+                    let se = read_lit(entries, sub_off + sub_code)
+                    if lit_code_len(se) == slen {
+                        if se > E_READY_MAX && ((se >> 22) & 511) == 0 && (se & E_EOB) == 0 {
+                            return Error(Corrupt(unit_offset(b)))
+                        }
+                        return Ok(se)
+                    }
+                }
+                return Error(Corrupt(unit_offset(b)))
+            }
+        } else if lit_code_len(e) == len {
+            if e > E_READY_MAX && ((e >> 22) & 511) == 0 && (e & E_EOB) == 0 {
+                return Error(Corrupt(unit_offset(b)))
+            }
+            return Ok(e)
+        }
+    }
+    Error(Corrupt(unit_offset(b)))
+}
+
+fn read_huff_dist(
+    mut b: Bits,
+    input: Bytes,
+    entries: View[Inline[u8, 9472]],
+    root_bits: u64,
+) -> Result[u64, FlateError] noalloc {
+    if read_dist(entries, 0) == 0 {
         return Error(Corrupt(unit_offset(b)))
     }
     let mut code: u64 = 0
     for len in 1u64 .. (root_bits + 1) {
         let bit = read_bits(mut b, input, 1)?
-        code = code | (bit << (len - 1))
-        let e = entries[off + code]
-        if e >> 32 == 0 && e & A_SUBTABLE != 0 {
+        code |= bit << (len - 1)
+        let d = read_dist(entries, code)
+        if d >> 32 == 0 && (d & DIST_SUBTABLE) != 0 {
             if len == root_bits {
-                let sub_off = e >> 18
-                let sub_mask = (e >> 8) & 127
+                let sub_off = d >> 17
+                let sub_mask = (d >> 8) & 127
+                let sub_bits: u64 = int.widen(64u32 - int.leading_zeros(sub_mask))
                 let mut sub_code: u64 = 0
-                let mut sl: u64 = 1
-                while (1u64 << (sl - 1)) <= sub_mask {
+                for slen in 1u64 .. (sub_bits + 1) {
                     let sbit = read_bits(mut b, input, 1)?
-                    sub_code = sub_code | (sbit << (sl - 1))
-                    let se = entries[sub_off + sub_code]
-                    if entry_match_bits(se) == root_bits + sl {
-                        return Ok(se)
+                    sub_code |= sbit << (slen - 1)
+                    let sd = read_dist(entries, sub_off + sub_code)
+                    if ((sd >> 8) & 15) == slen {
+                        if sd >> 32 == 0 {
+                            return Error(Corrupt(unit_offset(b)))
+                        }
+                        return Ok(sd)
                     }
-                    sl += 1
                 }
                 return Error(Corrupt(unit_offset(b)))
             }
-        } else if entry_match_bits(e) == len {
-            return Ok(e)
+        } else if ((d >> 8) & 15) == len {
+            if d >> 32 == 0 {
+                return Error(Corrupt(unit_offset(b)))
+            }
+            return Ok(d)
         }
     }
     Error(Corrupt(unit_offset(b)))
@@ -208,15 +250,18 @@ fn read_fast_entry(
 fn read_code_symbol(
     mut b: Bits,
     input: Bytes,
-    entries: View[Inline[u64, 1536]],
+    entries: View[Inline[u8, 9472]],
     max_len: u64,
 ) -> Result[u64, FlateError] noalloc {
     let mut code: u64 = 0
     for len in 1u64 .. (max_len + 1) {
         let bit = read_bits(mut b, input, 1)?
         code = code | (bit << (len - 1))
-        let e = entries[code]
+        let e = read_lit(entries, code)
         if (e & 255) == len {
+            if e >= E_LIT_END {
+                return Error(Corrupt(unit_offset(b)))
+            }
             return Ok(e >> 8)
         }
     }
@@ -280,50 +325,40 @@ fn advance_symbols(
         d.pending -= 1
     }
     let e = if fixed {
-        read_fast_entry(mut d.bits, input, FIXED_ENTRIES, LIT_FAST_OFF, LIT_ROOT)?
+        read_huff_lit(mut d.bits, input, FIXED_ENTRIES, LIT_ROOT)?
     } else {
-        read_fast_entry(mut d.bits, input, d.fast[0].entries, LIT_FAST_OFF, LIT_ROOT)?
+        read_huff_lit(mut d.bits, input, d.fast[0].entries, LIT_ROOT)?
     }
-    if e < AN_OTHER {
+    if e < E_LIT_END {
         if list.len(out) == limit {
             d.bits.used = 0
             return Ok(Some(NeedOutput()))
         }
-        emit(mut d, mut out, int.narrow(e >> 8))
-    } else if e >> 32 == 0 {
-        if e & A_EOB == 0 {
-            return Error(Corrupt(unit_offset(d.bits)))
-        }
+        emit(mut d, mut out, int.truncate(e >> 8))
+    } else if ((e >> 22) & 511) == 0 {
         if d.last {
             d.bits.used += (d.bits.count - d.bits.used) % 8
         }
         d.phase = after_block(d.last)
     } else {
-        let length = if e >> 48 != 0 {
-            e >> 48
-        } else {
-            let extra = (e & 63) - ((e >> 8) & 63)
-            let base = e >> 32
-            if extra == 0 {
-                base
-            } else {
-                base + read_bits(mut d.bits, input, extra)?
-            }
-        }
-        let de = if fixed {
-            read_fast_entry(mut d.bits, input, FIXED_ENTRIES, DIST_FAST_OFF, DIST_ROOT)?
-        } else {
-            read_fast_entry(mut d.bits, input, d.fast[0].entries, DIST_FAST_OFF, DIST_ROOT)?
-        }
-        let base = de >> 48
-        if base == 0 {
-            return Error(Corrupt(unit_offset(d.bits)))
-        }
-        let extra = (de & 63) - ((de >> 8) & 63)
-        let distance = if extra == 0 {
+        let base = (e >> 22) & 511
+        let extra = (e & 63) - ((e >> 8) & 15)
+        let length = if extra == 0 {
             base
         } else {
             base + read_bits(mut d.bits, input, extra)?
+        }
+        let de = if fixed {
+            read_huff_dist(mut d.bits, input, FIXED_ENTRIES, 5)?
+        } else {
+            read_huff_dist(mut d.bits, input, d.fast[0].entries, DIST_ROOT)?
+        }
+        let dbase = de >> 32
+        let dextra = (de & 63) - ((de >> 8) & 15)
+        let distance = if dextra == 0 {
+            dbase
+        } else {
+            dbase + read_bits(mut d.bits, input, dextra)?
         }
         if distance > d.size || distance > d.max_distance {
             return Error(Corrupt(unit_offset(d.bits)))
@@ -335,14 +370,11 @@ fn advance_symbols(
     Ok(None())
 }
 
-// Code-length entries below this stand for a length, not for a run of them.
 const PLAIN: u64 = 16 << 8
 
-// Reads code lengths while whole words of input remain. Returns how many are known. Where that
-// stops decides the offset of an error, so near the end of the input only the plain pass counts.
 fn read_lengths(
     mut lengths: Bytes,
-    entries: View[Inline[u64, 1536]],
+    entries: View[Inline[u8, 9472]],
     input: Bytes,
     mut b: Bits,
     from: u64,
@@ -361,10 +393,9 @@ fn read_lengths(
     read_lengths_from(mut lengths, entries, input, mut b, from, total, 16)
 }
 
-// Fills the word whenever it holds fewer than `low` bits: 16 for one symbol a turn, 56 for six.
 fn read_lengths_from(
     mut lengths: Bytes,
-    entries: View[Inline[u64, 1536]],
+    entries: View[Inline[u8, 9472]],
     input: Bytes,
     mut b: Bits,
     from: u64,
@@ -386,38 +417,38 @@ fn read_lengths_from(
             at += (63 - count) >> 3
             count = count | 56
         }
-        let mut entry = entries[data & CODE_MASK]
+        let mut entry = read_lit(entries, data & CODE_MASK)
         if entry < PLAIN {
             let mut run = entry >> 8
             let mut used = entry
             let mut n: u64 = 1
             data = spent(data, entry)
             if low == 56 && total - cur >= 7 {
-                entry = entries[data & CODE_MASK]
+                entry = read_lit(entries, data & CODE_MASK)
                 if entry < PLAIN {
                     n = 2
                     run = run | (entry & 0xff00)
                     used = int.wrapping_add(used, entry)
                     data = spent(data, entry)
-                    entry = entries[data & CODE_MASK]
+                    entry = read_lit(entries, data & CODE_MASK)
                     if entry < PLAIN {
                         n = 3
                         run = run | ((entry & 0xff00) << 8)
                         used = int.wrapping_add(used, entry)
                         data = spent(data, entry)
-                        entry = entries[data & CODE_MASK]
+                        entry = read_lit(entries, data & CODE_MASK)
                         if entry < PLAIN {
                             n = 4
                             run = run | ((entry & 0xff00) << 16)
                             used = int.wrapping_add(used, entry)
                             data = spent(data, entry)
-                            entry = entries[data & CODE_MASK]
+                            entry = read_lit(entries, data & CODE_MASK)
                             if entry < PLAIN {
                                 n = 5
                                 run = run | ((entry & 0xff00) << 24)
                                 used = int.wrapping_add(used, entry)
                                 data = spent(data, entry)
-                                entry = entries[data & CODE_MASK]
+                                entry = read_lit(entries, data & CODE_MASK)
                                 if entry < PLAIN {
                                     n = 6
                                     run = run | ((entry & 0xff00) << 32)
@@ -450,7 +481,7 @@ fn read_lengths_from(
             data = more >> 2
             count -= code_len + 2
         } else {
-            if entry >= AN_OTHER {
+            if entry >= E_LIT_END {
                 break
             }
             let (rep, extra) = if sym == 17 {
@@ -982,11 +1013,8 @@ const LAZY: Inline[u64, 10] = [0, 0, 0, 0, 8, 8, 11, 32, 32, 48]
 
 const ENTERED: Inline[u64, 10] = [0, 16, 16, 32, 258, 258, 258, 258, 258, 258]
 
-// The literal count of a record that stands for literals alone.
 const FILLER: u64 = 511
 
-// One table holds the three alphabets: literals and lengths, distances, and
-// the code lengths of a dynamic header. Each has room for whole vectors.
 const DISTANCES: u64 = 288
 
 const HEADER_CODES: u64 = 320
@@ -994,15 +1022,268 @@ const HEADER_CODES: u64 = 320
 const SYMBOLS: u64 = 352
 
 // Packed (extra_bits << 5) | length_code for length - 3 in 0..255.
-const ENC_LEN_PACK: FrozenBytes =
-    b"\x00\x01\x02\x03\x04\x05\x06\x07\x28\x28\x29\x29\x2a\x2a\x2b\x2b\x4c\x4c\x4c\x4c\x4d\x4d\x4d\x4d\x4e\x4e\x4e\x4e\x4f\x4f\x4f\x4f\x70\x70\x70\x70\x70\x70\x70\x70\x71\x71\x71\x71\x71\x71\x71\x71\x72\x72\x72\x72\x72\x72\x72\x72\x73\x73\x73\x73\x73\x73\x73\x73\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\x1c"
+const ENC_LEN_PACK: Inline[
+    u8,
+    256,
+] = [
+    0x00,
+    0x01,
+    0x02,
+    0x03,
+    0x04,
+    0x05,
+    0x06,
+    0x07,
+    0x28,
+    0x28,
+    0x29,
+    0x29,
+    0x2a,
+    0x2a,
+    0x2b,
+    0x2b,
+    0x4c,
+    0x4c,
+    0x4c,
+    0x4c,
+    0x4d,
+    0x4d,
+    0x4d,
+    0x4d,
+    0x4e,
+    0x4e,
+    0x4e,
+    0x4e,
+    0x4f,
+    0x4f,
+    0x4f,
+    0x4f,
+    0x70,
+    0x70,
+    0x70,
+    0x70,
+    0x70,
+    0x70,
+    0x70,
+    0x70,
+    0x71,
+    0x71,
+    0x71,
+    0x71,
+    0x71,
+    0x71,
+    0x71,
+    0x71,
+    0x72,
+    0x72,
+    0x72,
+    0x72,
+    0x72,
+    0x72,
+    0x72,
+    0x72,
+    0x73,
+    0x73,
+    0x73,
+    0x73,
+    0x73,
+    0x73,
+    0x73,
+    0x73,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x94,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x95,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x96,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0x97,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb8,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xb9,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xba,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0xbb,
+    0x1c,
+]
 
-// Distance symbol lookup for near = distance - 1 (ENC_DIST_LO[near >> shift] + 2 * shift).
-const ENC_DIST_LO: FrozenBytes =
-    b"\x00\x01\x02\x03\x04\x04\x05\x05\x06\x06\x06\x06\x07\x07\x07\x07\x08\x08\x08\x08\x08\x08\x08\x08\x09\x09\x09\x09\x09\x09\x09\x09\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f"
-
-// The fixed codes as an encoder's `codes` holds them, four bytes each. Working them out in
-// `fixed_codes` adds 2% to compiling every program that uses this module.
 const FIXED_CODE_BYTES: FrozenBytes =
     b"\x0c\x00\x08\x00\x8c\x00\x08\x00\x4c\x00\x08\x00\xcc\x00\x08\x00\x2c\x00\x08\x00\xac\x00\x08\x00\x6c\x00\x08\x00\xec\x00\x08\x00\x1c\x00\x08\x00\x9c\x00\x08\x00\x5c\x00\x08\x00\xdc\x00\x08\x00\x3c\x00\x08\x00\xbc\x00\x08\x00\x7c\x00\x08\x00\xfc\x00\x08\x00\x02\x00\x08\x00\x82\x00\x08\x00\x42\x00\x08\x00\xc2\x00\x08\x00\x22\x00\x08\x00\xa2\x00\x08\x00\x62\x00\x08\x00\xe2\x00\x08\x00\x12\x00\x08\x00\x92\x00\x08\x00\x52\x00\x08\x00\xd2\x00\x08\x00\x32\x00\x08\x00\xb2\x00\x08\x00\x72\x00\x08\x00\xf2\x00\x08\x00\x0a\x00\x08\x00\x8a\x00\x08\x00\x4a\x00\x08\x00\xca\x00\x08\x00\x2a\x00\x08\x00\xaa\x00\x08\x00\x6a\x00\x08\x00\xea\x00\x08\x00\x1a\x00\x08\x00\x9a\x00\x08\x00\x5a\x00\x08\x00\xda\x00\x08\x00\x3a\x00\x08\x00\xba\x00\x08\x00\x7a\x00\x08\x00\xfa\x00\x08\x00\x06\x00\x08\x00\x86\x00\x08\x00\x46\x00\x08\x00\xc6\x00\x08\x00\x26\x00\x08\x00\xa6\x00\x08\x00\x66\x00\x08\x00\xe6\x00\x08\x00\x16\x00\x08\x00\x96\x00\x08\x00\x56\x00\x08\x00\xd6\x00\x08\x00\x36\x00\x08\x00\xb6\x00\x08\x00\x76\x00\x08\x00\xf6\x00\x08\x00\x0e\x00\x08\x00\x8e\x00\x08\x00\x4e\x00\x08\x00\xce\x00\x08\x00\x2e\x00\x08\x00\xae\x00\x08\x00\x6e\x00\x08\x00\xee\x00\x08\x00\x1e\x00\x08\x00\x9e\x00\x08\x00\x5e\x00\x08\x00\xde\x00\x08\x00\x3e\x00\x08\x00\xbe\x00\x08\x00\x7e\x00\x08\x00\xfe\x00\x08\x00\x01\x00\x08\x00\x81\x00\x08\x00\x41\x00\x08\x00\xc1\x00\x08\x00\x21\x00\x08\x00\xa1\x00\x08\x00\x61\x00\x08\x00\xe1\x00\x08\x00\x11\x00\x08\x00\x91\x00\x08\x00\x51\x00\x08\x00\xd1\x00\x08\x00\x31\x00\x08\x00\xb1\x00\x08\x00\x71\x00\x08\x00\xf1\x00\x08\x00\x09\x00\x08\x00\x89\x00\x08\x00\x49\x00\x08\x00\xc9\x00\x08\x00\x29\x00\x08\x00\xa9\x00\x08\x00\x69\x00\x08\x00\xe9\x00\x08\x00\x19\x00\x08\x00\x99\x00\x08\x00\x59\x00\x08\x00\xd9\x00\x08\x00\x39\x00\x08\x00\xb9\x00\x08\x00\x79\x00\x08\x00\xf9\x00\x08\x00\x05\x00\x08\x00\x85\x00\x08\x00\x45\x00\x08\x00\xc5\x00\x08\x00\x25\x00\x08\x00\xa5\x00\x08\x00\x65\x00\x08\x00\xe5\x00\x08\x00\x15\x00\x08\x00\x95\x00\x08\x00\x55\x00\x08\x00\xd5\x00\x08\x00\x35\x00\x08\x00\xb5\x00\x08\x00\x75\x00\x08\x00\xf5\x00\x08\x00\x0d\x00\x08\x00\x8d\x00\x08\x00\x4d\x00\x08\x00\xcd\x00\x08\x00\x2d\x00\x08\x00\xad\x00\x08\x00\x6d\x00\x08\x00\xed\x00\x08\x00\x1d\x00\x08\x00\x9d\x00\x08\x00\x5d\x00\x08\x00\xdd\x00\x08\x00\x3d\x00\x08\x00\xbd\x00\x08\x00\x7d\x00\x08\x00\xfd\x00\x08\x00\x13\x00\x09\x00\x13\x01\x09\x00\x93\x00\x09\x00\x93\x01\x09\x00\x53\x00\x09\x00\x53\x01\x09\x00\xd3\x00\x09\x00\xd3\x01\x09\x00\x33\x00\x09\x00\x33\x01\x09\x00\xb3\x00\x09\x00\xb3\x01\x09\x00\x73\x00\x09\x00\x73\x01\x09\x00\xf3\x00\x09\x00\xf3\x01\x09\x00\x0b\x00\x09\x00\x0b\x01\x09\x00\x8b\x00\x09\x00\x8b\x01\x09\x00\x4b\x00\x09\x00\x4b\x01\x09\x00\xcb\x00\x09\x00\xcb\x01\x09\x00\x2b\x00\x09\x00\x2b\x01\x09\x00\xab\x00\x09\x00\xab\x01\x09\x00\x6b\x00\x09\x00\x6b\x01\x09\x00\xeb\x00\x09\x00\xeb\x01\x09\x00\x1b\x00\x09\x00\x1b\x01\x09\x00\x9b\x00\x09\x00\x9b\x01\x09\x00\x5b\x00\x09\x00\x5b\x01\x09\x00\xdb\x00\x09\x00\xdb\x01\x09\x00\x3b\x00\x09\x00\x3b\x01\x09\x00\xbb\x00\x09\x00\xbb\x01\x09\x00\x7b\x00\x09\x00\x7b\x01\x09\x00\xfb\x00\x09\x00\xfb\x01\x09\x00\x07\x00\x09\x00\x07\x01\x09\x00\x87\x00\x09\x00\x87\x01\x09\x00\x47\x00\x09\x00\x47\x01\x09\x00\xc7\x00\x09\x00\xc7\x01\x09\x00\x27\x00\x09\x00\x27\x01\x09\x00\xa7\x00\x09\x00\xa7\x01\x09\x00\x67\x00\x09\x00\x67\x01\x09\x00\xe7\x00\x09\x00\xe7\x01\x09\x00\x17\x00\x09\x00\x17\x01\x09\x00\x97\x00\x09\x00\x97\x01\x09\x00\x57\x00\x09\x00\x57\x01\x09\x00\xd7\x00\x09\x00\xd7\x01\x09\x00\x37\x00\x09\x00\x37\x01\x09\x00\xb7\x00\x09\x00\xb7\x01\x09\x00\x77\x00\x09\x00\x77\x01\x09\x00\xf7\x00\x09\x00\xf7\x01\x09\x00\x0f\x00\x09\x00\x0f\x01\x09\x00\x8f\x00\x09\x00\x8f\x01\x09\x00\x4f\x00\x09\x00\x4f\x01\x09\x00\xcf\x00\x09\x00\xcf\x01\x09\x00\x2f\x00\x09\x00\x2f\x01\x09\x00\xaf\x00\x09\x00\xaf\x01\x09\x00\x6f\x00\x09\x00\x6f\x01\x09\x00\xef\x00\x09\x00\xef\x01\x09\x00\x1f\x00\x09\x00\x1f\x01\x09\x00\x9f\x00\x09\x00\x9f\x01\x09\x00\x5f\x00\x09\x00\x5f\x01\x09\x00\xdf\x00\x09\x00\xdf\x01\x09\x00\x3f\x00\x09\x00\x3f\x01\x09\x00\xbf\x00\x09\x00\xbf\x01\x09\x00\x7f\x00\x09\x00\x7f\x01\x09\x00\xff\x00\x09\x00\xff\x01\x09\x00\x00\x00\x07\x00\x40\x00\x07\x00\x20\x00\x07\x00\x60\x00\x07\x00\x10\x00\x07\x00\x50\x00\x07\x00\x30\x00\x07\x00\x70\x00\x07\x00\x08\x00\x07\x00\x48\x00\x07\x00\x28\x00\x07\x00\x68\x00\x07\x00\x18\x00\x07\x00\x58\x00\x07\x00\x38\x00\x07\x00\x78\x00\x07\x00\x04\x00\x07\x00\x44\x00\x07\x00\x24\x00\x07\x00\x64\x00\x07\x00\x14\x00\x07\x00\x54\x00\x07\x00\x34\x00\x07\x00\x74\x00\x07\x00\x03\x00\x08\x00\x83\x00\x08\x00\x43\x00\x08\x00\xc3\x00\x08\x00\x23\x00\x08\x00\xa3\x00\x08\x00\x63\x00\x08\x00\xe3\x00\x08\x00\x00\x00\x05\x00\x10\x00\x05\x00\x08\x00\x05\x00\x18\x00\x05\x00\x04\x00\x05\x00\x14\x00\x05\x00\x0c\x00\x05\x00\x1c\x00\x05\x00\x02\x00\x05\x00\x12\x00\x05\x00\x0a\x00\x05\x00\x1a\x00\x05\x00\x06\x00\x05\x00\x16\x00\x05\x00\x0e\x00\x05\x00\x1e\x00\x05\x00\x01\x00\x05\x00\x11\x00\x05\x00\x09\x00\x05\x00\x19\x00\x05\x00\x05\x00\x05\x00\x15\x00\x05\x00\x0d\x00\x05\x00\x1d\x00\x05\x00\x03\x00\x05\x00\x13\x00\x05\x00\x0b\x00\x05\x00\x1b\x00\x05\x00\x07\x00\x05\x00\x17\x00\x05\x00\x0f\x00\x05\x00\x1f\x00\x05\x00"
 
@@ -1031,15 +1312,16 @@ type Emit =
     | Trailer(u64)
     | Finished
 
-// What an encoder's matcher works in. Each is a table of bytes with room past
-// its last entry for whole lanes and words.
 type Matcher {
     heads: Inline[u8, 65536],
     links: Inline[u8, 65536],
     near: Inline[u8, 32768],
-    literals: Inline[u8, 16736],
-    records: Inline[u8, 32928],
-    codes: Inline[u8, 1408]
+    literals: Inline[u8, 33120],
+    records: Inline[u8, 131584],
+    codes: Inline[u8, 1408],
+    len_table: Inline[u8, 1024],
+    dist_table: Inline[u8, 256],
+    runs: Inline[u8, 1024]
 }
 
 type CompactMatcher {
@@ -1048,13 +1330,14 @@ type CompactMatcher {
     near: Inline[u8, 1024],
     literals: Inline[u8, 2400],
     records: Inline[u8, 2088],
-    codes: Inline[u8, 1408]
+    codes: Inline[u8, 1408],
+    len_table: Inline[u8, 1024],
+    dist_table: Inline[u8, 256],
+    runs: Inline[u8, 1024]
 }
 
-// The window is apart from the tables so a scan can read it while it enters
-// positions into them.
 type FullWindow {
-    all: Inline[u8, 49184]
+    all: Inline[u8, 65824]
 }
 
 type CompactWindow {
@@ -1062,15 +1345,11 @@ type CompactWindow {
 }
 
 type Tables =
-// Level 0 only holds the bytes of a stored block.
     Plain(Bytes)
     | Compact(Box[CompactWindow], Box[CompactMatcher])
     | Full(Box[FullWindow], Box[Matcher])
 
 type Shape {
-    // The longest match distance plus one, a power of two; the bytes taken
-    // per slide; the literals and records that end a block; and the level past
-    // which a longer search gains less than it costs.
     history: u64,
     chunk: u64,
     literal_limit: u64,
@@ -1080,9 +1359,9 @@ type Shape {
 
 const FULL: Shape = Shape(
     history: 32768,
-    chunk: 16384,
-    literal_limit: 16384,
-    record_limit: 8192,
+    chunk: 32512,
+    literal_limit: 32768,
+    record_limit: 32768,
     deepest: 9,
 )
 
@@ -1123,7 +1402,7 @@ pub opaque type Encoder {
     block_start: u64,
     scan: Scan,
     lengths: Bytes,
-    runs: List[u16],
+    runs_len: u64,
     extra_bits: u64,
     header_codes: u64,
     emit: Emit,
@@ -1186,7 +1465,7 @@ fn make_encoder(format: Format, level: Level, shape: Shape) -> Encoder {
         block_start: 0,
         scan: new_scan(0),
         lengths: list.new(),
-        runs: list.new(),
+        runs_len: 0,
         extra_bits: 0,
         header_codes: 0,
         emit: Idle,
@@ -1222,24 +1501,29 @@ fn admit_matching(mut e: Encoder) {
                 literals: [0; 2400],
                 records: [0; 2088],
                 codes: [0; 1408],
+                len_table: [0; 1024],
+                dist_table: [0; 256],
+                runs: [0; 1024],
             )),
         )
     } else {
         Full(
-            box.new(FullWindow(all: [0; 49184])),
+            box.new(FullWindow(all: [0; 65824])),
             box
                 .new(Matcher(
                 heads: [0; 65536],
                 links: [0; 65536],
                 near: [0; 32768],
-                literals: [0; 16736],
-                records: [0; 32928],
+                literals: [0; 33120],
+                records: [0; 131584],
                 codes: [0; 1408],
+                len_table: [0; 1024],
+                dist_table: [0; 256],
+                runs: [0; 1024],
             )),
         )
     }
     e.lengths = list.filled(SYMBOLS, 0u8)
-    e.runs = list.with_capacity(HEADER_CODES)
 }
 
 fn uses(counts: Inline[u8, 704], symbol: u64) -> u64 noalloc {
@@ -1267,28 +1551,32 @@ pub fn reset(mut e: Encoder, format: Format, requested: Level) {
         if list.len(e.lengths) == 0 {
             admit_matching(mut e)
         }
-        // While the window has room the stream starts past the last one's bytes,
-        // which leaves every table entry at or before its origin.
-        if e.level != 0 && e.fill <= e.shape.history {
+        let reuse_limit = if e.shape.history == FULL.history {
+            57344u64
+        } else {
+            e.shape.history
+        }
+        if e.level != 0 && e.fill <= reuse_limit {
             start = larger(e.fill, 1)
             if !uses_lazy(e.level, e.shape) && uses_lazy(level, e.shape) {
                 match e.tables {
-                    Full(_, mut t) => clear_table(mut t.near, 32768),
+                    Full(_, mut t) => clear_table(mut t.near),
                     _ => (),
                 }
             }
         } else {
             start = 1
-            // The heads are the only way into the links.
             match e.tables {
                 Plain(_) => (),
                 Compact(_, mut t) => {
-                    clear_table(mut t.heads, 4096)
-                    clear_table(mut t.near, 1024)
+                    clear_table(mut t.heads)
+                    clear_table(mut t.near)
                 },
                 Full(_, mut t) => {
-                    clear_table(mut t.heads, 65536)
-                    clear_table(mut t.near, 32768)
+                    clear_table(mut t.heads)
+                    if uses_lazy(level, FULL) {
+                        clear_table(mut t.near)
+                    }
                 },
             }
         }
@@ -1458,18 +1746,18 @@ fn slide(mut e: Encoder) -> bool noalloc {
         Plain(_) => (),
         Compact(mut w, mut t) => {
             inline.copy_within(mut w.all, drop, 0, keep)
-            lower(mut t.heads, 4096, drop)
-            lower(mut t.near, 1024, drop)
-            lower(mut t.links, 8192, drop)
+            lower(mut t.heads, drop)
+            lower(mut t.near, drop)
+            lower(mut t.links, drop)
         },
         Full(mut w, mut t) => {
             inline.copy_within(mut w.all, drop, 0, keep)
-            lower(mut t.heads, 65536, drop)
+            lower(mut t.heads, drop)
             if uses_lazy(e.level, FULL) {
-                lower(mut t.near, 32768, drop)
+                lower(mut t.near, drop)
             }
             if e.level > 1 {
-                lower(mut t.links, 65536, drop)
+                lower(mut t.links, drop)
             }
         },
     }
@@ -1566,48 +1854,41 @@ fn build_lengths(
     limit: u64,
 ) -> (u64, u64, u64) noalloc {
     let none: Simd[u8, 32] = simd.splat(0)
-    // The used symbols, 32 a word, and how many have each count. The last bucket holds all
-    // the larger counts.
-    let mut coded: Inline[u64, 9] = [0; 9]
-    let mut buckets: Inline[u8, 512] = [0; 512]
-    let words = n / 32
+    let words = n >> 5
     let mut used: u64 = 0
     let mut end: u64 = 0
     let mut heaviest: u64 = 0
     let mut fixed: u64 = 0
+    let raw_fixed_bytes = bytebuf.as_bytes(FIXED_CODE_BYTES)
     for w in 0 .. words {
-        let at = lo + w * 32
+        let at = int.wrapping_add(lo, w << 5)
         list.set_lanes(mut e.lengths, at, none)
-        let low: Simd[u8, 32] = inline.lanes(counts, at * 2)
-        let high: Simd[u8, 32] = inline.lanes(counts, at * 2 + 32)
+        let low: Simd[u8, 32] = inline.lanes(counts, at << 1)
+        let high: Simd[u8, 32] = inline.lanes(counts, int.wrapping_add(at << 1, 32))
         let zeros = simd.bitmask(simd.eq(low, none)) | (simd.bitmask(simd.eq(high, none)) << 32)
         let set = zeros ^ 0xffffffffffffffff
-        // Either byte of a count, in its even bit.
         let mut active = (set | (set >> 1)) & 0x5555555555555555
-        coded[w] = active
         while active != 0 {
-            let symbol = int.wrapping_add(at, int.widen(int.trailing_zeros(active) >> 1))
+            let sym = int.wrapping_add(w << 5, int.widen(int.trailing_zeros(active) >> 1))
+            let symbol = int.wrapping_add(lo, sym)
             active &= int.wrapping_sub(active, 1)
             let uses: u16 = inline.word_le(counts, symbol << 1)
             let count: u64 = int.widen(uses)
-            let raw_fixed: u32 = if symbol < 320 {
-                list.word_le(bytebuf.as_bytes(FIXED_CODE_BYTES), symbol << 2)
-            } else {
-                0u32
+            if symbol < 320 {
+                let raw_fixed: u32 = list.word_le(raw_fixed_bytes, symbol << 2)
+                let code: u64 = int.widen(raw_fixed)
+                fixed = int.wrapping_add(fixed, int.wrapping_mul(count, code >> 16))
             }
-            let code: u64 = int.widen(raw_fixed)
-            fixed = int.wrapping_add(fixed, int.wrapping_mul(count, code >> 16))
             heaviest = larger(heaviest, count)
-            let b = smaller(count, 255)
-            let like: u16 = inline.word_le(buckets, b << 1)
-            inline.set_word_le(mut buckets, b << 1, int.wrapping_add(like, 1))
+            let entry: u32 = int.truncate((count << 9) | sym)
+            inline.set_word_le(mut sorted, used << 2, entry)
             used = int.wrapping_add(used, 1)
-            end = symbol
+            end = sym
         }
     }
     if used < 2 {
         let only = if used == 1 {
-            end - lo
+            end
         } else {
             0
         }
@@ -1620,47 +1901,64 @@ fn build_lengths(
         e.lengths[lo + other] = 1
         return (larger(only, other) + 1, heaviest, fixed)
     }
-    let mut before: u16 = 0
-    for b in 1 .. smaller(heaviest, 255) + 1 {
-        let here: u16 = inline.word_le(buckets, b << 1)
-        inline.set_word_le(mut buckets, b << 1, before)
-        before = int.wrapping_add(before, here)
-    }
-    // A symbol with its count from bit 9, in ascending order, and the counts alone.
-    for w in 0 .. words {
-        let mut active = coded[w]
-        while active != 0 {
-            let symbol = int.wrapping_add(w * 32, int.widen(int.trailing_zeros(active) >> 1))
-            active &= int.wrapping_sub(active, 1)
-            let uses: u16 = inline.word_le(counts, (lo + symbol) << 1)
-            let count: u64 = int.widen(uses)
-            let b = smaller(count, 255)
-            let slot: u16 = inline.word_le(buckets, b << 1)
-            inline.set_word_le(mut buckets, b << 1, int.wrapping_add(slot, 1))
-            let place: u64 = int.widen(slot)
-            let entry: u32 = int.truncate((count << 9) | symbol)
-            let weight: u32 = int.truncate(count)
-            inline.set_word_le(mut sorted, place << 2, entry)
-            inline.set_word_le(mut weights, place << 2, weight)
-        }
-    }
-    if heaviest > 255 {
-        let past: u16 = inline.word_le(buckets, 508)
-        let first: u64 = int.widen(past)
-        for i in first .. used {
+    if used <= 40 {
+        for i in 1 .. used {
             let entry: u32 = inline.word_le(sorted, i << 2)
             let mut slot = i
-            while slot > first {
-                let before: u32 = inline.word_le(sorted, (slot - 1) << 2)
+            while slot > 0 {
+                let before: u32 = inline.word_le(sorted, int.wrapping_sub(slot, 1) << 2)
                 if before < entry {
                     break
                 }
                 inline.set_word_le(mut sorted, slot << 2, before)
-                slot -= 1
+                slot = int.wrapping_sub(slot, 1)
             }
             inline.set_word_le(mut sorted, slot << 2, entry)
         }
-        for i in first .. used {
+        for i in 0 .. used {
+            let entry: u32 = inline.word_le(sorted, i << 2)
+            inline.set_word_le(mut weights, i << 2, entry >> 9)
+        }
+    } else {
+        let mut buckets: Inline[u8, 512] = [0; 512]
+        for i in 0 .. used {
+            let entry: u32 = inline.word_le(sorted, i << 2)
+            let b = smaller(int.widen(entry >> 9), 255)
+            let like: u16 = inline.word_le(buckets, b << 1)
+            inline.set_word_le(mut buckets, b << 1, int.wrapping_add(like, 1))
+            inline.set_word_le(mut weights, i << 2, entry)
+        }
+        let mut before: u16 = 0
+        for b in 1 .. smaller(heaviest, 255) + 1 {
+            let here: u16 = inline.word_le(buckets, b << 1)
+            inline.set_word_le(mut buckets, b << 1, before)
+            before = int.wrapping_add(before, here)
+        }
+        for i in 0 .. used {
+            let entry: u32 = inline.word_le(weights, i << 2)
+            let b = smaller(int.widen(entry >> 9), 255)
+            let slot: u16 = inline.word_le(buckets, b << 1)
+            inline.set_word_le(mut buckets, b << 1, int.wrapping_add(slot, 1))
+            inline.set_word_le(mut sorted, int.widen(slot) << 2, entry)
+        }
+        if heaviest > 255 {
+            let past: u16 = inline.word_le(buckets, 508)
+            let first: u64 = int.widen(past)
+            for i in first .. used {
+                let entry: u32 = inline.word_le(sorted, i << 2)
+                let mut slot = i
+                while slot > first {
+                    let before: u32 = inline.word_le(sorted, int.wrapping_sub(slot, 1) << 2)
+                    if before < entry {
+                        break
+                    }
+                    inline.set_word_le(mut sorted, slot << 2, before)
+                    slot = int.wrapping_sub(slot, 1)
+                }
+                inline.set_word_le(mut sorted, slot << 2, entry)
+            }
+        }
+        for i in 0 .. used {
             let entry: u32 = inline.word_le(sorted, i << 2)
             inline.set_word_le(mut weights, i << 2, entry >> 9)
         }
@@ -1669,16 +1967,16 @@ fn build_lengths(
     let mut dynamic: u64 = 0
     let mut rank = used
     for width in 1 .. limit + 1 {
-        let stop = rank - leaves[width]
+        let stop = int.wrapping_sub(rank, leaves[width])
         while rank > stop {
-            rank -= 1
+            rank = int.wrapping_sub(rank, 1)
             let packed: u32 = inline.word_le(sorted, rank << 2)
             let entry: u64 = int.widen(packed)
-            e.lengths[lo + (entry & 511)] = int.truncate(width)
+            e.lengths[int.wrapping_add(lo, entry & 511)] = int.truncate(width)
             dynamic = int.wrapping_add(dynamic, int.wrapping_mul(entry >> 9, width))
         }
     }
-    (end + 1 - lo, dynamic, fixed)
+    (int.wrapping_add(end, 1), dynamic, fixed)
 }
 
 // Sets the canonical codes of the n symbols from lo that have a length.
@@ -1713,62 +2011,86 @@ fn copy_fixed_codes(mut codes: Inline[u8, 1408]) noalloc {
     }
 }
 
-fn put_run(mut e: Encoder, mut counts: Inline[u8, 704], symbol: u64, extra: u64) {
-    count(mut counts, HEADER_CODES + symbol)
-    list.push(mut e.runs, int.truncate((extra << 8) | symbol))
-}
-
-// Run-length codes the literal and distance code lengths of a dynamic header
-// (RFC 1951 section 3.2.7) and counts the header symbols.
-fn header_runs(mut e: Encoder, mut counts: Inline[u8, 704], literals: u64, distances: u64) {
-    list.clear(mut e.runs)
-    // Both alphabets side by side, then a byte that is no length.
-    let mut lengths: Inline[u8, 352] = [0; 352]
+fn header_runs_into(
+    src_lengths: Bytes,
+    mut runs: Inline[u8, 1024],
+    mut counts: Inline[u8, 704],
+    literals: u64,
+    distances: u64,
+) -> u64 noalloc {
+    let mut lengths: Inline[u8, 520] = [0; 520]
     for w in 0u64 .. 9 {
-        let some: Simd[u8, 32] = list.lanes(e.lengths, w * 32)
-        inline.set_lanes(mut lengths, w * 32, some)
+        let some: Simd[u8, 32] = list.lanes(src_lengths, w << 5)
+        inline.set_lanes(mut lengths, w << 5, some)
     }
-    let more: Simd[u8, 32] = list.lanes(e.lengths, DISTANCES)
-    inline.set_lanes(mut lengths, literals, more)
-    let total = literals + distances
-    lengths[total] = 255
+    let more: Simd[u8, 32] = list.lanes(src_lengths, DISTANCES)
+    inline.set_lanes(mut lengths, literals & 511, more)
+    let total = int.wrapping_add(literals, distances)
+    lengths[total & 511] = 255
+    let mut rlen: u64 = 0
     let mut at: u64 = 0
     while at < total {
-        let width: u64 = int.widen(lengths[at])
+        let width: u64 = int.widen(lengths[at & 511])
         let run = int.wrapping_mul(width, 0x0101010101010101)
-        let mut stop = at + 1
-        let mut next: u64 = inline.word_le(lengths, stop)
+        let mut stop = int.wrapping_add(at, 1)
+        let mut next: u64 = inline.word_le(lengths, stop & 511)
         while next == run {
-            stop += 8
-            next = inline.word_le(lengths, stop)
+            stop = int.wrapping_add(stop, 8)
+            next = inline.word_le(lengths, stop & 511)
         }
-        stop += int.widen(int.trailing_zeros(next ^ run) >> 3)
-        let mut same = stop - at
+        stop = int.wrapping_add(stop, int.widen(int.trailing_zeros(next ^ run) >> 3))
+        let mut same = int.wrapping_sub(stop, at)
         at = stop
         if width == 0 {
             while same >= 11 {
                 let n = smaller(same, 138)
-                put_run(mut e, mut counts, 18, n - 11)
-                same -= n
+                let sym_off = (HEADER_CODES + 18) << 1
+                let c: u16 = inline.word_le(counts, sym_off)
+                inline.set_word_le(mut counts, sym_off, int.wrapping_add(c, 1))
+                let packed: u16 = int.truncate((int.wrapping_sub(n, 11) << 8) | 18)
+                inline.set_word_le(mut runs, (rlen & 511) << 1, packed)
+                rlen = int.wrapping_add(rlen, 1)
+                same = int.wrapping_sub(same, n)
             }
             if same >= 3 {
-                put_run(mut e, mut counts, 17, same - 3)
+                let sym_off = (HEADER_CODES + 17) << 1
+                let c: u16 = inline.word_le(counts, sym_off)
+                inline.set_word_le(mut counts, sym_off, int.wrapping_add(c, 1))
+                let packed: u16 = int.truncate((int.wrapping_sub(same, 3) << 8) | 17)
+                inline.set_word_le(mut runs, (rlen & 511) << 1, packed)
+                rlen = int.wrapping_add(rlen, 1)
                 same = 0
             }
         } else {
-            put_run(mut e, mut counts, width, 0)
-            same -= 1
+            let sym_off = int.wrapping_add(HEADER_CODES, width & 31) << 1
+            let c: u16 = inline.word_le(counts, sym_off)
+            inline.set_word_le(mut counts, sym_off, int.wrapping_add(c, 1))
+            let packed: u16 = int.truncate(width)
+            inline.set_word_le(mut runs, (rlen & 511) << 1, packed)
+            rlen = int.wrapping_add(rlen, 1)
+            same = int.wrapping_sub(same, 1)
             while same >= 3 {
                 let n = smaller(same, 6)
-                put_run(mut e, mut counts, 16, n - 3)
-                same -= n
+                let rep_off = (HEADER_CODES + 16) << 1
+                let cr: u16 = inline.word_le(counts, rep_off)
+                inline.set_word_le(mut counts, rep_off, int.wrapping_add(cr, 1))
+                let rp: u16 = int.truncate((int.wrapping_sub(n, 3) << 8) | 16)
+                inline.set_word_le(mut runs, (rlen & 511) << 1, rp)
+                rlen = int.wrapping_add(rlen, 1)
+                same = int.wrapping_sub(same, n)
             }
         }
         while same > 0 {
-            put_run(mut e, mut counts, width, 0)
-            same -= 1
+            let sym_off = int.wrapping_add(HEADER_CODES, width & 31) << 1
+            let c: u16 = inline.word_le(counts, sym_off)
+            inline.set_word_le(mut counts, sym_off, int.wrapping_add(c, 1))
+            let packed: u16 = int.truncate(width)
+            inline.set_word_le(mut runs, (rlen & 511) << 1, packed)
+            rlen = int.wrapping_add(rlen, 1)
+            same = int.wrapping_sub(same, 1)
         }
     }
+    rlen
 }
 
 fn run_extra(symbol: u64) -> u64 noalloc {
@@ -1823,7 +2145,7 @@ fn end_block(mut e: Encoder, last: bool) {
     }
     e.literal_len = literal_len
     e.record_len = record_len
-    if record_len == 0 && span >= 1024 {
+    if record_len == 0 && span >= 1024 && span <= e.span_end {
         let mut distinct: u64 = 0
         let mut max_c: u64 = 0
         let mut high_lits: u64 = 0
@@ -1852,12 +2174,23 @@ fn end_block(mut e: Encoder, last: bool) {
         literal_bits,
         literal_fixed,
     ) = build_lengths(mut e, counts, mut sorted, mut weights, 0, 288, 15)
-    let (
-        distances,
-        distance_bits,
-        distance_fixed,
-    ) = build_lengths(mut e, counts, mut sorted, mut weights, DISTANCES, 32, 15)
-    header_runs(mut e, mut counts, literals, distances)
+    let (distances, distance_bits, distance_fixed) = if record_len == 0 {
+        let none: Simd[u8, 32] = simd.splat(0)
+        list.set_lanes(mut e.lengths, DISTANCES, none)
+        e.lengths[DISTANCES] = 1
+        e.lengths[DISTANCES + 1] = 1
+        (2u64, 0u64, 0u64)
+    } else {
+        build_lengths(mut e, counts, mut sorted, mut weights, DISTANCES, 32, 15)
+    }
+    e.runs_len = match e.tables {
+        Plain(_) => 0,
+        Compact(
+            _,
+            mut t,
+        ) => header_runs_into(e.lengths, mut t.runs, mut counts, literals, distances),
+        Full(_, mut t) => header_runs_into(e.lengths, mut t.runs, mut counts, literals, distances),
+    }
     let (
         _,
         header_bits,
@@ -1875,14 +2208,23 @@ fn end_block(mut e: Encoder, last: bool) {
     dynamic += literal_bits + distance_bits + e.extra_bits
     let fixed = 3 + literal_fixed + distance_fixed + e.extra_bits
     let stored = 3 + (13 - (e.bits & 7)) % 8 + 32 + span * 8
-    // Bytes that left the window cannot be stored.
     if span <= e.span_end && stored <= fixed && stored <= dynamic {
         write_stored_head(mut e, last_bit, span)
     } else if fixed <= dynamic {
         match e.tables {
             Plain(_) => (),
-            Compact(_, mut t) => copy_fixed_codes(mut t.codes),
-            Full(_, mut t) => copy_fixed_codes(mut t.codes),
+            Compact(_, mut t) => {
+                copy_fixed_codes(mut t.codes)
+                if record_len > 0 {
+                    copy_fixed_len_dist(mut t.len_table, mut t.dist_table)
+                }
+            },
+            Full(_, mut t) => {
+                copy_fixed_codes(mut t.codes)
+                if record_len > 0 {
+                    copy_fixed_len_dist(mut t.len_table, mut t.dist_table)
+                }
+            },
         }
         write_bits(mut e, last_bit | 2, 3)
         e.emit = Symbols
@@ -1891,13 +2233,21 @@ fn end_block(mut e: Encoder, last: bool) {
             Plain(_) => (),
             Compact(_, mut t) => {
                 assign_codes_into(e.lengths, mut t.codes, 0, 288)
-                assign_codes_into(e.lengths, mut t.codes, DISTANCES, 32)
                 assign_codes_into(e.lengths, mut t.codes, HEADER_CODES, 32)
+                if record_len > 0 {
+                    assign_codes_into(e.lengths, mut t.codes, DISTANCES, 32)
+                    build_length_table(view t.codes, e.lengths, mut t.len_table)
+                    build_dist_table(view t.codes, e.lengths, mut t.dist_table)
+                }
             },
             Full(_, mut t) => {
                 assign_codes_into(e.lengths, mut t.codes, 0, 288)
-                assign_codes_into(e.lengths, mut t.codes, DISTANCES, 32)
                 assign_codes_into(e.lengths, mut t.codes, HEADER_CODES, 32)
+                if record_len > 0 {
+                    assign_codes_into(e.lengths, mut t.codes, DISTANCES, 32)
+                    build_length_table(view t.codes, e.lengths, mut t.len_table)
+                    build_dist_table(view t.codes, e.lengths, mut t.dist_table)
+                }
             },
         }
         write_bits(
@@ -2031,10 +2381,15 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                 }
             },
             Runs(at) => {
-                let n = list.len(e.runs)
+                let n = e.runs_len
                 let mut i = at
                 while i < n && e.bits < 48 {
-                    let packed: u64 = int.widen(e.runs[i])
+                    let raw: u16 = match e.tables {
+                        Plain(_) => 0u16,
+                        Compact(_, t) => inline.word_le(t.runs, (i & 511) << 1),
+                        Full(_, t) => inline.word_le(t.runs, (i & 511) << 1),
+                    }
+                    let packed: u64 = int.widen(raw)
                     let symbol = packed & 255
                     write_code(mut e, HEADER_CODES + symbol)
                     write_bits(mut e, packed >> 8, run_extra(symbol))
@@ -2056,6 +2411,8 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                         t.literals,
                         t.records,
                         view t.codes,
+                        view t.len_table,
+                        view t.dist_table,
                         e.literal_len,
                         e.record_len,
                         mut e.word,
@@ -2072,6 +2429,8 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                         t.literals,
                         t.records,
                         view t.codes,
+                        view t.len_table,
+                        view t.dist_table,
                         e.literal_len,
                         e.record_len,
                         mut e.word,
