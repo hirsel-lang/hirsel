@@ -150,6 +150,102 @@
     shl \size, cl
 .endm
 
+# Assembled with HIRSEL_DEBUG_HEAP, a free block has DEAD_BIT in its first word, above any epoch
+# and below the owner's tag, and 0xDD in its payload. Releasing it again traps, and so does
+# taking it after a write to it. Without the symbol none of this leaves a byte.
+.ifdef HIRSEL_DEBUG_HEAP
+.equ DEAD_BIT, 55
+
+# Traps when the block at \block is free.
+.macro debug_live block
+    bt qword ptr [\block], DEAD_BIT
+    jnc .Llive\@
+    ud2
+.Llive\@:
+.endm
+
+# rdx is the payload size of \class. Clobbers rcx.
+.macro debug_size class
+    mov rdx, \class
+    shl rdx, 4
+    cmp \class, 128
+    jbe .Lsized\@
+    block_size rdx, \class
+.Lsized\@:
+.endm
+
+# Marks the block at rdi, of the class in rax, and fills its payload.
+.macro debug_kill
+    push rax
+    push rcx
+    push rdx
+    push rdi
+    bts qword ptr [rdi], DEAD_BIT
+    debug_size rax
+    mov rcx, rdx
+    shr rcx, 3
+    add rdi, 16
+    movabs rax, 0xdddddddddddddddd
+    rep stosq
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rax
+.endm
+
+# Checks the block at rax, just taken off the list of \class. The whole pages it gave back
+# read as zero.
+.macro debug_take class
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    mov rsi, [rax]
+    bt rsi, DEAD_BIT
+    jnc .Lbad_block\@
+    btr rsi, DEAD_BIT
+    movzx r8d, sil
+    cmp r8, \class
+    jne .Lbad_block\@
+    debug_size r8
+    lea rdi, [rax + 16]
+    lea r8, [rdi + rdx]
+    shl rsi, 8
+    shr rsi, 16
+    je .Lwhole\@
+    lea rcx, [rdi + 4095]
+    and rcx, -4096
+    sub rcx, rdi
+    movabs rax, 0xdddddddddddddddd
+    shr rcx, 3
+    repe scasq
+    jne .Lbad_block\@
+    xor eax, eax
+    mov rcx, rsi
+    shr rcx, 3
+    repe scasq
+    jne .Lbad_block\@
+.Lwhole\@:
+    movabs rax, 0xdddddddddddddddd
+    mov rcx, r8
+    sub rcx, rdi
+    shr rcx, 3
+    repe scasq
+    je .Lgood_block\@
+.Lbad_block\@:
+    ud2
+.Lgood_block\@:
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+.endm
+.endif
+
 # Lets the rsi bytes mapped at rax use pages of 2 MiB, whose first use clears one in one fault
 # instead of 512. A kernel without such pages refuses. Clobbers rcx, rdx, rdi, r8 and r11.
 .macro advise_huge
@@ -204,6 +300,9 @@
     ud2
 .Lnext_ok\@:
     mov [r10], rdx
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_take r9
+.endif
 .Lreused\@:
     .if \zero
     # Payloads are whole multiples of 16 bytes. Clear from the end down.
@@ -262,7 +361,13 @@
     ud2
 .Ltake_next_ok\@:
     mov [r10], rdx
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_take r9
+.endif
     mov rdx, [rax]
+.ifdef HIRSEL_DEBUG_HEAP
+    btr rdx, DEAD_BIT
+.endif
     shr rdx, 8
     je .Lreused\@
     sub [rdi + AWAY], rdx
@@ -498,6 +603,9 @@
     jmp .Lgive_check\@
 .Lgive\@:
     mov rcx, [r8]
+.ifdef HIRSEL_DEBUG_HEAP
+    btr rcx, DEAD_BIT
+.endif
     cmp rcx, 255
     ja .Lgive_next\@
     lea rdi, [r8 + 4111]
@@ -518,6 +626,9 @@
     shl rsi, 8
     or rsi, r14
     mov [r8], rsi
+.ifdef HIRSEL_DEBUG_HEAP
+    bts qword ptr [r8], DEAD_BIT
+.endif
 .Lgive_next\@:
     mov r8, [r8 + 8]
 .Lgive_check\@:
@@ -554,6 +665,9 @@
     mov r8d, 256
     observe rdi, r8, r8, 0
     sub rdi, 16
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_live rdi
+.endif
     mov rax, [rdi]
     mov r11d, STATE
     mov rdx, [r11 + MT_FLAG]
@@ -622,6 +736,9 @@
     mov rcx, [r10]
     mov [rdi + 8], rcx
     mov [r10], rdi
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_kill
+.endif
     jmp .Ldone\@
 .Llarge\@:
     mov r10d, DIRECT_CLASS
@@ -632,6 +749,9 @@
     mov rcx, [r10]
     mov [rdi + 8], rcx
     mov [r10], rdi
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_kill
+.endif
     block_size rdx, rax
     add rdx, [r11 + FREED]
     mov [r11 + FREED], rdx
@@ -642,6 +762,9 @@
     .endif
     jmp .Ldone\@
 .Lunmap\@:
+.ifdef HIRSEL_DEBUG_HEAP
+    bts qword ptr [rdi], DEAD_BIT
+.endif
     sub rdi, 16
     mov rsi, [rdi]
     mov eax, STATE
@@ -760,6 +883,9 @@
     ud2
 .Lhdr_next_ok:
     mov [rdi + HEADER_FREE], rdx
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_take HEADER_CLASS
+.endif
     mov r9, [rdi + 40]
     test r9, r9
     jns .Lhdr_tag_done
@@ -943,6 +1069,9 @@
     test rdi, rdi
     je .Lempty
     mov r9, rdi
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_live r9-16
+.endif
     mov rdi, [r9]
     release give=1
     mov r11d, STATE
@@ -958,6 +1087,9 @@
     mov rcx, [r11 + HEADER_FREE]
     mov [rdi + 8], rcx
     mov [r11 + HEADER_FREE], rdi
+.ifdef HIRSEL_DEBUG_HEAP
+    debug_kill
+.endif
 .Lempty:
     xor eax, eax
     xor edx, edx

@@ -3,19 +3,38 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
-/* Exercises the shipped `free_list` routine in compiler/hirsel-compiler/native_heap.s across:
+/* Exercises the shipped allocation routines in compiler/hirsel-compiler/native_heap.s. First
+ * `free_list` alone:
  * 1. Fast path for uncharged class-2 headers (with epoch reset and HEADER_FREE push).
  * 2. Null list pointer and null data buffer (both uncharged and charged headers).
  * 3. Accounting for charged class-2 headers (root and open bound frame) and non-class-2 headers.
  * 4. Multi-threaded fallback (boot-owned block skipped, worker-owned block freed to worker heap).
- * 5. Tracing enabled (both buffer and header trace records emitted on fd 198). */
+ * 5. Tracing enabled (both buffer and header trace records emitted on fd 198).
+ *
+ * Then the mappings the boot thread keeps, 4 and 8 workers at once on a boot heap they cannot
+ * write, and each misuse that must trap. Assembled with HIRSEL_DEBUG_HEAP the heap also traps
+ * on a double free and on a write to a free block. */
 __asm__(".section .text.free_list,\"ax\"\n"
         "free_list:\n"
+        ".section .text.list_new,\"ax\"\n"
+        "list_new:\n"
+        ".section .text.list_reserve,\"ax\"\n"
+        "list_reserve:\n"
+        ".section .text.map_alloc,\"ax\"\n"
+        "map_alloc:\n"
+        ".section .text.free,\"ax\"\n"
+        "heap_free:\n"
         ".include \"compiler/hirsel-compiler/native_heap.s\"\n"
         ".att_syntax\n.text\n");
 
@@ -36,6 +55,22 @@ enum {
     WORKER_TIDS_W = 2368 / 8,
     WORKER_STATES_W = 2624 / 8,
 };
+
+/* The rest of the page that the heap of more than one thread uses. */
+enum {
+    EPOCH_W = 40 / 8,
+    CHUNKS_W = 56 / 8,
+    CACHE_W = 1552 / 8,
+    FREED_W = 2080 / 8,
+    WHEN_W = 2096 / 8,
+    AWAY_W = 2104 / 8,
+};
+
+#ifdef HIRSEL_DEBUG_HEAP
+static const Word DEAD = 1ULL << 55;
+#else
+static const Word DEAD = 0;
+#endif
 
 struct TraceRecord {
     Word ns;
@@ -89,6 +124,680 @@ static ssize_t read_full(int fd, void *buf, size_t n) {
     return (ssize_t)got;
 }
 
+struct Out {
+    Word value, status;
+};
+extern struct Out list_new(void);
+extern struct Out list_reserve(Word *header, Word stride, Word more, Word width, Word least);
+extern struct Out map_alloc(Word size, Word charge);
+extern struct Out heap_free(void *payload);
+extern struct Out free_list(void *header);
+
+enum {
+    MOST = 8,
+    SLOTS = 128,
+    STEPS = 16000,
+    LAST_CLASS = 184,
+    RETURN_CLASS = 144,
+    SLAB_LIMIT = 262144,
+    ARENA = 64 << 20,
+    KEPT = 32 << 20,
+};
+
+/* The pages of workers 1 to 8, whose numbers end in the worker's number. A trapped child's
+ * writes to them stay visible. */
+static uint8_t *pages;
+
+static Word *worker_page(Word id) {
+    return (Word *)(pages + 4096 * id);
+}
+
+static Word self(void) {
+    Word tid;
+    __asm__("movq %%fs:0, %0" : "=r"(tid));
+    return tid;
+}
+
+static void open_workers(void) {
+    uint8_t *at = mmap(0, 128 * 4096, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(at != MAP_FAILED);
+    pages = at + (-((Word)at >> 12) & 63) * 4096;
+}
+
+static void open_worker(Word id) {
+    reset_state(worker_page(id));
+    worker_page(id)[EPOCH_W] = (192 | id) << 56;
+}
+
+/* One allocation, or a list with `items` of `stride` bytes. Its words count up from `first`. */
+struct Object {
+    Word *at;
+    Word words, charge, first;
+    Word stride, width, items;
+};
+
+static Word rounded(Word size, Word unit) {
+    return (size + unit - 1) / unit * unit;
+}
+
+static void stamp(Word *at, Word words, Word first) {
+    for (Word i = 0; i < words; i++) at[i] = first + i;
+}
+
+static void intact(const Word *at, Word words, Word first) {
+    for (Word i = 0; i < words; i++) assert(at[i] == first + i);
+}
+
+static struct Object take(Word size, Word charge, Word first) {
+    struct Out got = map_alloc(size, charge);
+    assert(got.status == 0 && got.value % 16 == 0);
+    struct Object o = {(Word *)got.value, rounded(size, 16) / 8, charge, first, 0, 0, 0};
+    for (Word i = 0; i < o.words; i++) assert(o.at[i] == 0);
+    stamp(o.at, o.words, first);
+    return o;
+}
+
+static void push(struct Object *o, Word more) {
+    const Word words = o->stride / 8;
+    struct Out got = list_reserve(o->at, o->stride, more, o->width, 4);
+    assert(got.status == 0);
+    assert(got.value == o->at[0] + o->items * o->stride);
+    stamp((Word *)got.value, more * words, o->first + o->items * words);
+    o->items += more;
+    assert(o->at[1] == o->items && o->at[2] >= o->items);
+    o->charge = rounded(o->at[2] * o->width, 8);
+}
+
+static struct Object take_list(Word stride, Word width, Word first) {
+    struct Out got = list_new();
+    assert(got.status == 0);
+    struct Object o = {(Word *)got.value, 0, 0, first, stride, width, 0};
+    assert(!o.at[0] && !o.at[1] && !o.at[2]);
+    return o;
+}
+
+static void check(const struct Object *o) {
+    if (o->stride)
+        intact((Word *)o->at[0], o->items * o->stride / 8, o->first);
+    else
+        intact(o->at, o->words, o->first);
+}
+
+static void drop(struct Object *o) {
+    check(o);
+    struct Out got = o->stride ? free_list(o->at) : heap_free(o->at);
+    assert(got.value == 0 && got.status == 0);
+    o->at = 0;
+}
+
+/* A class for each 16 bytes through 2048, then eight for each doubling. */
+static Word class_bytes(Word c) {
+    return c <= 128 ? 16 * c : (256ULL << (c - 129) / 8) * (9 + (c - 129) % 8);
+}
+
+struct Block {
+    Word at, class;
+    int live, seen;
+};
+
+static int by_address(const void *a, const void *b) {
+    const Word x = *(const Word *)a, y = *(const Word *)b;
+    return (x > y) - (x < y);
+}
+
+static struct Block *block_at(struct Block *blocks, Word n, Word at) {
+    struct Block *b = bsearch(&at, blocks, n, sizeof *blocks, by_address);
+    assert(b && !b->seen);
+    b->seen = 1;
+    return b;
+}
+
+/* Reads a worker's chunks from end to end. Every block there is the worker's, and either one
+ * of `held` or on the list of its class, once. The charge is what `held` was charged. */
+static void audit(Word id, const struct Object *held, Word count) {
+    const Word *s = worker_page(id);
+    struct Block *blocks = 0;
+    Word n = 0, room = 0;
+    for (const Word *chunk = (Word *)s[CHUNKS_W]; chunk; chunk = (Word *)chunk[0]) {
+        Word end = (Word)chunk + chunk[1];
+        const int current = s[1] == end;
+        if (current) end = s[0];
+        Word at = (Word)chunk + 16;
+        while (at < end && *(Word *)at) {
+            const Word head = *(Word *)at;
+            const struct Block b = {at, head & 255, head >> 63, 0};
+            assert(b.class <= LAST_CLASS);
+            if (b.live || b.class < RETURN_CLASS) assert((head >> 56 & 127) == (64 | id));
+            if (DEAD) assert(b.live == ((head & DEAD) == 0));
+            if (n == room) {
+                room = room ? 2 * room : 1024;
+                blocks = realloc(blocks, room * sizeof *blocks);
+                assert(blocks);
+            }
+            blocks[n++] = b;
+            at += 16 + class_bytes(b.class);
+        }
+        assert(at <= end && (!current || at == end));
+    }
+    if (n) qsort(blocks, n, sizeof *blocks, by_address);
+
+    Word away = 0, charge = 0, seen = 0;
+    for (Word c = 0; n && c <= LAST_CLASS; c++) {
+        for (const Word *p = (Word *)s[FREE_W + c]; p; p = (Word *)p[1]) {
+            const struct Block *b = block_at(blocks, n, (Word)p);
+            assert(!b->live && b->class == c);
+            if (c >= RETURN_CLASS) away += (p[0] & ~DEAD) >> 8;
+            seen++;
+        }
+    }
+    for (Word i = 0; i < count; i++) {
+        const struct Object *o = held + i;
+        if (!o->at) continue;
+        charge += o->charge;
+        if (o->stride) {
+            assert(block_at(blocks, n, (Word)(o->at - 2))->live);
+            seen++;
+        }
+        const Word *items = o->stride ? (Word *)o->at[0] : o->at;
+        if (!items) continue;
+        assert(items[-1] == o->charge);
+        if ((items[-2] & 255) == 255) {
+            assert(items[-2] >> 56 == (192 | id));
+            continue;
+        }
+        assert(block_at(blocks, n, (Word)(items - 2))->live);
+        seen++;
+    }
+    assert(seen == n);
+    assert(s[LIMIT_W] == charge);
+    /* Reuse of a block of class 129 to 143 takes its owner's tag off this count as well, a
+     * multiple of 1 << 48. */
+    assert((s[AWAY_W] ^ away) << 16 == 0);
+    free(blocks);
+}
+
+enum { MANY = 64 };
+
+/* Frees large blocks until whole pages of them go back to the system. */
+static void return_pages(Word id) {
+    Word *s = worker_page(id);
+    struct Object big[MANY];
+    s[WHEN_W] = 1; /* As if the last return were long ago. */
+    for (Word round = 0; round < 12 && !(s[AWAY_W] << 16); round++) {
+        for (Word i = 0; i < MANY; i++) big[i] = take(SLAB_LIMIT, 1, i << 32 | 1);
+        for (Word i = 0; i < MANY; i++) drop(big + i);
+    }
+    assert(s[AWAY_W] << 16);
+    audit(id, 0, 0);
+}
+
+/* Pages given back read as zero when used again. */
+static void reuse_returned(Word id) {
+    struct Object big[MANY];
+    for (Word i = 0; i < MANY; i++) big[i] = take(SLAB_LIMIT - 4096 * (i % 8), 1, i << 32 | 1);
+    audit(id, big, MANY);
+    for (Word i = 0; i < MANY; i++) drop(big + i);
+}
+
+static Word next_random(Word *seed) {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    return *seed >> 11;
+}
+
+static Word some_size(Word *seed) {
+    const Word pick = next_random(seed) % 100, r = next_random(seed);
+    if (pick < 70) return r % 2049;
+    if (pick < 95) return 2049 + r % 30000;
+    if (pick < 99) return 2049 + r % (SLAB_LIMIT - 2048);
+    return SLAB_LIMIT + 1 + r % (1 << 20);
+}
+
+enum { BOOT_OBJECTS = 96 };
+static struct Object boot[BOOT_OBJECTS];
+static pthread_barrier_t ready, start, done;
+
+static void *contending(void *raw) {
+    const Word id = (Word)raw;
+    struct Object held[SLOTS] = {0};
+    Word seed = 0x9e3779b97f4a7c15ULL * id;
+    state[WORKER_TIDS_W + id - 1] = self();
+    pthread_barrier_wait(&ready);
+    pthread_barrier_wait(&start);
+    for (Word step = 0; step < STEPS; step++) {
+        struct Object *o = held + next_random(&seed) % SLOTS;
+        const Word first = id << 56 | step << 24, r = next_random(&seed);
+        if (r % 8 == 0) {
+            /* The boot thread's blocks stay as they are. */
+            const struct Object *theirs = boot + r / 8 % BOOT_OBJECTS;
+            if (theirs->at) {
+                struct Out got = theirs->stride ? free_list(theirs->at) : heap_free(theirs->at);
+                assert(got.value == 0 && got.status == 0);
+                check(theirs);
+            }
+        } else if (o->at && o->stride && o->items < 4000 && r % 4) {
+            push(o, 1 + r / 8 % 200);
+        } else if (o->at) {
+            drop(o);
+        } else if (r % 3 == 0) {
+            const Word stride = 8 * (1 + r / 8 % 4);
+            *o = take_list(stride, stride - r / 64 % 8, first);
+        } else {
+            *o = take(some_size(&seed), r / 8 % 5000, first);
+        }
+        if (step % 1024 == 0) audit(id, held, SLOTS);
+    }
+    audit(id, held, SLOTS);
+    for (Word i = 0; i < SLOTS; i++)
+        if (held[i].at) drop(held + i);
+    audit(id, held, SLOTS);
+    return_pages(id);
+    reuse_returned(id);
+    audit(id, 0, 0);
+    pthread_barrier_wait(&done);
+    return 0;
+}
+
+/* Every page of the boot heap: its arena, and its direct mappings in use or kept. */
+static void protect_boot(int how) {
+    assert(!mprotect((void *)(state[1] - ARENA), ARENA, how));
+    for (Word i = 0; i < BOOT_OBJECTS; i++) {
+        Word *at = boot[i].at;
+        if (at && !boot[i].stride && (at[-2] & 255) == 255) assert(!mprotect(at - 4, at[-4], how));
+    }
+    for (Word i = 0; i < state[CACHE_W] / 16; i++) {
+        const Word *slot = state + CACHE_W + 2 + 2 * i;
+        assert(!mprotect((void *)slot[0], slot[1], how));
+    }
+}
+
+static void empty_boot(void) {
+    for (Word i = 0; i < state[CACHE_W] / 16; i++) {
+        const Word *slot = state + CACHE_W + 2 + 2 * i;
+        assert(!munmap((void *)slot[0], slot[1]));
+    }
+    if (state[1]) assert(!munmap((void *)(state[1] - ARENA), ARENA));
+    reset_state(state);
+}
+
+static void contend(Word workers) {
+    pthread_t threads[MOST];
+    Word before[512];
+    Word seed = 88172645463325252ULL;
+    reset_state(state);
+    state[EPOCH_W] = 0x100;
+    for (Word i = 0; i < BOOT_OBJECTS; i++) {
+        if (i % 4 == 1) {
+            boot[i] = take_list(16, 13, i << 32);
+            push(boot + i, 1 + i);
+            push(boot + i, 40);
+        } else {
+            boot[i] = take(i % 16 ? some_size(&seed) : SLAB_LIMIT + 4096 * i + 1, 100 + i, i << 32);
+        }
+    }
+    for (Word i = 0; i < BOOT_OBJECTS; i += 3) drop(boot + i);
+    assert(state[CACHE_W] && state[HEADER_FREE_W]);
+
+    assert(!pthread_barrier_init(&ready, 0, workers + 1));
+    assert(!pthread_barrier_init(&start, 0, workers + 1));
+    assert(!pthread_barrier_init(&done, 0, workers + 1));
+    for (Word id = 1; id <= workers; id++) {
+        open_worker(id);
+        state[WORKER_STATES_W + id - 1] = (Word)worker_page(id);
+        assert(!pthread_create(threads + id - 1, 0, contending, (void *)id));
+    }
+    pthread_barrier_wait(&ready);
+    state[BOOT_TID_W] = self();
+    state[WORKERS_W] = workers;
+    state[MT_FLAG_W] = 1;
+    memcpy(before, state, 4096);
+    protect_boot(PROT_READ);
+    assert(!mprotect(state, 4096, PROT_READ));
+    pthread_barrier_wait(&start);
+    pthread_barrier_wait(&done);
+    assert(!memcmp(before, state, 4096));
+    assert(!mprotect(state, 4096, PROT_READ | PROT_WRITE));
+    protect_boot(PROT_READ | PROT_WRITE);
+    state[MT_FLAG_W] = 0;
+
+    for (Word id = 1; id <= workers; id++) {
+        assert(!pthread_join(threads[id - 1], 0));
+        for (Word *chunk = (Word *)worker_page(id)[CHUNKS_W]; chunk;) {
+            Word *next = (Word *)chunk[0];
+            assert(!munmap(chunk, chunk[1]));
+            chunk = next;
+        }
+    }
+    assert(!pthread_barrier_destroy(&ready));
+    assert(!pthread_barrier_destroy(&start));
+    assert(!pthread_barrier_destroy(&done));
+    for (Word i = 0; i < BOOT_OBJECTS; i++)
+        if (boot[i].at) drop(boot + i);
+    assert(state[LIMIT_W] == 0 && state[AWAY_W] == 0);
+    empty_boot();
+}
+
+/* Only the boot thread keeps freed mappings: at most 32 of them and 32 MiB, the newest. */
+static void keep(Word many, Word size, Word mapped, Word kept) {
+    struct Object o[40];
+    Word base[40];
+    for (Word i = 0; i < many; i++) {
+        o[i] = take(size, size, i << 32 | 1);
+        base[i] = (Word)(o[i].at - 4);
+        assert(o[i].at[-4] == mapped);
+    }
+    for (Word i = 0; i < many; i++) drop(o + i);
+    assert(state[CACHE_W] == 16 * kept && state[CACHE_W + 1] == kept * mapped);
+    for (Word i = 0; i < kept; i++) {
+        assert(state[CACHE_W + 2 + 2 * i] == base[many - kept + i]);
+        assert(state[CACHE_W + 3 + 2 * i] == mapped);
+    }
+    for (Word i = 0; i < kept; i++) {
+        o[i] = take(size, 0, i << 32 | 1);
+        assert((Word)(o[i].at - 4) == base[many - 1 - i]);
+    }
+    assert(state[CACHE_W] == 0 && state[CACHE_W + 1] == 0);
+    for (Word i = 0; i < kept; i++) drop(o + i);
+}
+
+static void kept_mappings(void) {
+    reset_state(state);
+    keep(40, 300000, 327680, 32);
+    empty_boot();
+    keep(12, 4000000, 4194304, KEPT / 4194304);
+    Word before[512];
+    memcpy(before, state, 4096);
+    struct Object huge = take(KEPT + 1, 0, 1);
+    drop(&huge);
+    before[2] = state[2]; /* The size asked for and the mapping's, saved over the call. */
+    before[6] = state[6];
+    assert(!memcmp(before, state, 4096));
+    empty_boot();
+}
+
+/* What a child that must trap leaves for its parent. */
+static struct Fate {
+    int armed, passed;
+    Word pages[3][512];
+} *fate;
+
+static void arm(void) {
+    for (Word id = 1; id < 3; id++) memcpy(fate->pages[id], worker_page(id), 4096);
+    fate->armed = 1;
+}
+
+/* The calling thread as worker `id`, the only one of a dispatch. */
+static void become(Word id) {
+    state[BOOT_TID_W] = 1;
+    state[WORKERS_W] = 1;
+    state[WORKER_TIDS_W] = self();
+    state[WORKER_STATES_W] = (Word)worker_page(id);
+    state[MT_FLAG_W] = 1;
+}
+
+static void become_boot(void) {
+    state[BOOT_TID_W] = self();
+}
+
+static void *ask(void *raw) {
+    arm();
+    map_alloc(16, 0);
+    return raw;
+}
+
+static void unregistered(void) {
+    pthread_t thread;
+    become_boot();
+    state[WORKERS_W] = 1;
+    state[WORKER_TIDS_W] = 1;
+    state[WORKER_STATES_W] = (Word)worker_page(1);
+    state[MT_FLAG_W] = 1;
+    assert(!pthread_create(&thread, 0, ask, 0));
+    assert(!pthread_join(thread, 0));
+}
+
+static void low_next(Word size) {
+    Word *at = (Word *)map_alloc(size, 0).value;
+    heap_free(at);
+    at[-1] = 8;
+    arm();
+    map_alloc(size, 0);
+}
+
+static void low_next_small(void) {
+    low_next(100);
+}
+
+static void low_next_stepped(void) {
+    low_next(5000);
+}
+
+static void low_next_header(void) {
+    Word *at = (Word *)list_new().value;
+    free_list(at);
+    at[-1] = 8;
+    arm();
+    list_new();
+}
+
+static void other_worker(Word size) {
+    become(1);
+    void *theirs = (void *)map_alloc(size, 64).value;
+    become(2);
+    heap_free((void *)map_alloc(size, 64).value);
+    arm();
+    heap_free(theirs);
+}
+
+static void other_worker_small(void) {
+    other_worker(100);
+}
+
+static void other_worker_large(void) {
+    other_worker(100000);
+}
+
+static void other_worker_list(void) {
+    become(1);
+    Word *theirs = (Word *)list_new().value;
+    list_reserve(theirs, 8, 4, 8, 4);
+    become(2);
+    arm();
+    free_list(theirs);
+}
+
+static void worker_on_boot(void) {
+    become(1);
+    void *theirs = (void *)map_alloc(100, 64).value;
+    become_boot();
+    arm();
+    heap_free(theirs);
+}
+
+static void reserve_foreign(void) {
+    Word *theirs = (Word *)list_new().value;
+    list_reserve(theirs, 8, 1, 8, 4);
+    become(1);
+    arm();
+    list_reserve(theirs, 8, 1, 8, 4);
+}
+
+static void worker_twice(void) {
+    become(1);
+    void *at = (void *)map_alloc(100, 64).value;
+    heap_free(at);
+    arm();
+    heap_free(at);
+}
+
+#ifdef HIRSEL_DEBUG_HEAP
+static void twice(Word size) {
+    void *at = (void *)map_alloc(size, size).value;
+    heap_free(at);
+    arm();
+    heap_free(at);
+}
+
+static void twice_small(void) {
+    twice(100);
+}
+
+static void twice_empty(void) {
+    twice(0);
+}
+
+static void twice_stepped(void) {
+    twice(5000);
+}
+
+static void twice_large(void) {
+    twice(100000);
+}
+
+static void twice_kept(void) {
+    twice(300000);
+}
+
+static void twice_worker_large(void) {
+    become(1);
+    twice(100000);
+}
+
+static void twice_list(void) {
+    Word *at = (Word *)list_new().value;
+    list_reserve(at, 8, 4, 8, 4);
+    free_list(at);
+    arm();
+    free_list(at);
+}
+
+/* Changes one byte of a free block, then takes the block. */
+static void late(Word size, Word byte) {
+    uint8_t *at = (uint8_t *)map_alloc(size, size).value;
+    heap_free(at);
+    at[byte] ^= 1;
+    arm();
+    map_alloc(size, size);
+}
+
+static void late_first(void) {
+    late(96, 0);
+}
+
+static void late_last(void) {
+    late(96, 95);
+}
+
+static void late_stepped(void) {
+    late(5000, 5119);
+}
+
+static void late_large(void) {
+    late(SLAB_LIMIT, SLAB_LIMIT / 2);
+}
+
+static void late_worker(void) {
+    become(1);
+    late(2048, 1024);
+}
+
+static void late_header(void) {
+    Word *at = (Word *)list_new().value;
+    free_list(at);
+    at[1] = 0;
+    arm();
+    list_new();
+}
+
+static void late_growth(void) {
+    Word *list = (Word *)list_new().value;
+    uint8_t *at = (uint8_t *)map_alloc(64, 64).value;
+    heap_free(at);
+    at[63] = 0;
+    arm();
+    list_reserve(list, 8, 8, 8, 8);
+}
+
+/* The pages that a free block gave back read as zero, not as 0xDD. */
+static void late_returned(void) {
+    open_worker(1);
+    become(1);
+    return_pages(1);
+    for (Word *p = (Word *)worker_page(1)[FREE_W + LAST_CLASS]; p; p = (Word *)p[1])
+        if ((p[0] & ~DEAD) >> 8) ((uint8_t *)p)[SLAB_LIMIT / 2] = 1;
+    arm();
+    for (Word i = 0; i < MANY; i++) map_alloc(SLAB_LIMIT, 0);
+}
+#endif
+
+static void misuse(void) {
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } cases[] = {
+#define CASE(f) {#f, f}
+        CASE(unregistered),
+        CASE(low_next_small),
+        CASE(low_next_stepped),
+        CASE(low_next_header),
+        CASE(other_worker_small),
+        CASE(other_worker_large),
+        CASE(other_worker_list),
+        CASE(worker_on_boot),
+        CASE(reserve_foreign),
+        CASE(worker_twice),
+#ifdef HIRSEL_DEBUG_HEAP
+        CASE(twice_empty),
+        CASE(twice_small),
+        CASE(twice_stepped),
+        CASE(twice_large),
+        CASE(twice_kept),
+        CASE(twice_worker_large),
+        CASE(twice_list),
+        CASE(late_first),
+        CASE(late_last),
+        CASE(late_stepped),
+        CASE(late_large),
+        CASE(late_worker),
+        CASE(late_header),
+        CASE(late_growth),
+        CASE(late_returned),
+#endif
+#undef CASE
+    };
+    fate = mmap(0, sizeof *fate, 3, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(fate != MAP_FAILED);
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        memset(fate, 0, sizeof *fate);
+        open_worker(1);
+        open_worker(2);
+        reset_state(state);
+        const pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            /* A core handler would take a second for each trap, whatever the size limit. */
+            assert(!prctl(PR_SET_DUMPABLE, 0));
+            cases[i].run();
+            fate->passed = 1;
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(child, &status, 0) == child);
+        int trapped = WIFSIGNALED(status) && WTERMSIG(status) == SIGILL;
+        /* The trap comes before any change to a worker's lists or charge. */
+        if (cases[i].run == other_worker_small || cases[i].run == other_worker_large
+            || cases[i].run == other_worker_list || cases[i].run == worker_on_boot)
+            for (Word id = 1; id < 3; id++)
+                trapped &= !memcmp(fate->pages[id], worker_page(id), 4096);
+        if (!trapped || !fate->armed || fate->passed) {
+            fprintf(stderr, "%s: wait status %#x, armed %d, passed %d\n", cases[i].name, status,
+                    fate->armed, fate->passed);
+            exit(1);
+        }
+    }
+}
+
 int main(void) {
     void *at = mmap(state, 4096, 3, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     assert(at == (void *)state);
@@ -114,9 +823,9 @@ int main(void) {
     call_free_list(hdr_block + 2);
     assert(state[LIMIT_W] == 936);
     assert(state[FREE_W + 4] == (Word)buf_block);
-    assert(buf_block[0] == 4);
+    assert(buf_block[0] == 4 + DEAD);
     assert(state[HEADER_FREE_W] == (Word)hdr_block);
-    assert(hdr_block[0] == HEADER_CLASS);
+    assert(hdr_block[0] == HEADER_CLASS + DEAD);
     assert(hdr_block[1] == sentinel);
 
     /* 2. Null pointer and null buffers (uncharged and charged headers). */
@@ -134,7 +843,7 @@ int main(void) {
     call_free_list(hdr_block + 2);
     assert(state[LIMIT_W] == 500);
     assert(state[HEADER_FREE_W] == (Word)hdr_block);
-    assert(hdr_block[0] == HEADER_CLASS);
+    assert(hdr_block[0] == HEADER_CLASS + DEAD);
     assert(hdr_block[1] == sentinel);
 
     memset(hdr_block, 0, sizeof(hdr_block));
@@ -145,7 +854,7 @@ int main(void) {
     call_free_list(hdr_block + 2);
     assert(state[LIMIT_W] == 452);
     assert(state[HEADER_FREE_W] == (Word)hdr_block);
-    assert(hdr_block[0] == HEADER_CLASS);
+    assert(hdr_block[0] == HEADER_CLASS + DEAD);
     assert(hdr_block[1] == sentinel);
 
     /* 3. Accounting: charged class-2 header (root + open bound) and non-class-2 header. */
@@ -160,7 +869,7 @@ int main(void) {
     call_free_list(hdr_block + 2);
     assert(state[LIMIT_W] == 372);
     assert(state[HEADER_FREE_W] == (Word)hdr_block);
-    assert(hdr_block[0] == HEADER_CLASS);
+    assert(hdr_block[0] == HEADER_CLASS + DEAD);
     assert(hdr_block[1] == sentinel);
 
     /* Open bound frame: header predates bound (epoch 0x100 < 0x200), buffer is inside (0x200). */
@@ -178,7 +887,7 @@ int main(void) {
     assert(state[LIMIT_W] == 68);
     assert(bound_frame[0] == 320);
     assert(state[HEADER_FREE_W] == (Word)hdr_block);
-    assert(hdr_block[0] == HEADER_CLASS);
+    assert(hdr_block[0] == HEADER_CLASS + DEAD);
     assert(hdr_block[1] == sentinel);
 
     /* Non-class-2 uncharged header must route through ordinary release to class 3. */
@@ -190,7 +899,7 @@ int main(void) {
     call_free_list(hdr_block + 2);
     assert(state[HEADER_FREE_W] == sentinel);
     assert(state[FREE_W + 3] == (Word)hdr_block);
-    assert(hdr_block[0] == 3);
+    assert(hdr_block[0] == 3 + DEAD);
     assert(hdr_block[1] == 0);
 
     /* 4. Multi-threaded fallback: boot-owned block skipped, worker-owned freed to worker heap. */
@@ -208,9 +917,11 @@ int main(void) {
 
     const Word worker_sentinel = 0x9988776600ULL;
     worker_state[HEADER_FREE_W] = worker_sentinel;
-    buf_block[0] = (1ULL << 63) | 4ULL;
+    /* A worker's blocks have bits 62 and 63 and the low six bits of its page's number. */
+    const Word owner = (Word)worker_state >> 12 & 63;
+    buf_block[0] = (192 | owner) << 56 | 4ULL;
     buf_block[1] = 0;
-    hdr_block[0] = (1ULL << 63) | 0x300ULL | HEADER_CLASS;
+    hdr_block[0] = (192 | owner) << 56 | 0x300ULL | HEADER_CLASS;
     hdr_block[1] = 0;
     hdr_block[2] = (Word)(buf_block + 2);
     struct WorkerArgs wa = {worker_state, buf_block, hdr_block};
@@ -219,9 +930,9 @@ int main(void) {
     assert(pthread_join(th, 0) == 0);
     assert(state[HEADER_FREE_W] == sentinel);
     assert(worker_state[FREE_W + 4] == (Word)buf_block);
-    assert(buf_block[0] == 4);
+    assert(buf_block[0] == ((64 | owner) << 56 | 4) + DEAD);
     assert(worker_state[HEADER_FREE_W] == (Word)hdr_block);
-    assert(hdr_block[0] == HEADER_CLASS);
+    assert(hdr_block[0] == ((64 | owner) << 56 | HEADER_CLASS) + DEAD);
     assert(hdr_block[1] == worker_sentinel);
 
     /* 5. Tracing enabled: both buffer and header release records emitted on fd 198. */
@@ -251,7 +962,7 @@ int main(void) {
     assert((recs[1].caller >> 63) == 1);
     assert(recs[0].caller == recs[1].caller);
     assert(state[HEADER_FREE_W] == (Word)hdr_block);
-    assert(hdr_block[0] == HEADER_CLASS);
+    assert(hdr_block[0] == HEADER_CLASS + DEAD);
     assert(hdr_block[1] == sentinel);
 
     /* Tracing enabled with null buffer: exactly 1 record (header release). */
@@ -267,10 +978,16 @@ int main(void) {
     assert(recs[0].size == 256 && recs[0].cls == 256);
     assert((recs[0].caller >> 63) == 1);
     assert(state[HEADER_FREE_W] == (Word)hdr_block);
-    assert(hdr_block[0] == HEADER_CLASS);
+    assert(hdr_block[0] == HEADER_CLASS + DEAD);
 
     close(198);
     close(pfd[0]);
     close(pfd[1]);
+
+    open_workers();
+    kept_mappings();
+    contend(4);
+    contend(8);
+    misuse();
     return 0;
 }
