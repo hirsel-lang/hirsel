@@ -97,9 +97,15 @@ pub opaque type Builder[S: send]: send {
     entries: List[Entry[S]]
 }
 
+type TrieNode: shareable + send {
+    literals: Map[String, u64],
+    capture: Option[u64],
+    exact: Option[u64],
+    tail: Option[u64],
+}
+
 type MethodRoutes: shareable + send {
-    literals: Map[List[String], u64],
-    parameters: List[(u64, Pattern)]
+    nodes: List[TrieNode],
 }
 
 pub opaque type Router[S: send]: shareable + send {
@@ -137,7 +143,8 @@ pub fn response_field[S: send](routes: Router[S]) -> Option[View[ResponseField]]
 }
 
 pub opaque type RouteIndex: shareable + send {
-    methods: Map[Bytes, MethodRoutes]
+    methods: Map[Bytes, MethodRoutes],
+    method_order: List[String],
 }
 
 pub type AddError: send = InvalidMethod | InvalidPattern
@@ -481,21 +488,115 @@ fn literal_path(p: Pattern) -> Option[List[String]] {
     Some(take path)
 }
 
-pub fn build[S: send](take b: Builder[S]) -> Result[Router[S], RouteConflict] {
-    let Builder(entries: take entries) = take b
-    for i in 0 .. list.len(entries) {
-        for j in 0 .. i {
-            if entries[i].name.method == entries[j].name.method
-                && relationship(entries[i].pattern, entries[j].pattern) == Conflict {
-                return Error(RouteConflict())
+fn empty_node() -> TrieNode noalloc {
+    TrieNode(literals: map.new(), capture: None, exact: None, tail: None)
+}
+
+fn empty_method_routes() -> MethodRoutes {
+    let mut nodes: List[TrieNode] = list.with_capacity(4)
+    list.push(mut nodes, empty_node())
+    MethodRoutes(nodes: take nodes)
+}
+
+fn trie_has_conflict(
+    nodes: List[TrieNode],
+    idx: u64,
+    p: Pattern,
+    depth: u64,
+    left: bool,
+    right: bool,
+) -> bool noalloc {
+    let node = view nodes[idx]
+    let pn = list.len(p.pieces)
+    if node.tail != None {
+        if depth == pn {
+            if p.tail != None && left == right {
+                return true
             }
+        } else if right {
+            return true
         }
     }
-    let mut index = RouteIndex(methods: map.new())
+    if depth == pn {
+        if p.tail == None {
+            return node.exact != None && left == right
+        }
+        return left && (!map.is_empty(node.literals) || node.capture != None)
+    }
+    match p.pieces[depth] {
+        Literal(s) => {
+            if let Some(child) = map.get(node.literals, s) {
+                if trie_has_conflict(nodes, child, p, depth + 1, left, right) {
+                    return true
+                }
+            }
+            if s != "" {
+                if let Some(cap_child) = node.capture {
+                    if trie_has_conflict(nodes, cap_child, p, depth + 1, true, right) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        Capture(_) => {
+            if let Some(cap_child) = node.capture {
+                if trie_has_conflict(nodes, cap_child, p, depth + 1, left, right) {
+                    return true
+                }
+            }
+            for (k, child) in node.literals {
+                if k != "" && trie_has_conflict(nodes, child, p, depth + 1, left, true) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+fn trie_insert(mut routes: MethodRoutes, pattern: Pattern, key: u64) {
+    let mut idx = 0u64
+    for piece in pattern.pieces {
+        match piece {
+            Literal(s) => {
+                if let Some(child) = map.get(routes.nodes[idx].literals, s) {
+                    idx = child
+                } else {
+                    let next = list.len(routes.nodes)
+                    list.push(mut routes.nodes, empty_node())
+                    map.insert(mut routes.nodes[idx].literals, string.from(s), next)
+                    idx = next
+                }
+            },
+            Capture(_) => {
+                if let Some(child) = routes.nodes[idx].capture {
+                    idx = child
+                } else {
+                    let next = list.len(routes.nodes)
+                    list.push(mut routes.nodes, empty_node())
+                    routes.nodes[idx].capture = Some(next)
+                    idx = next
+                }
+            },
+        }
+    }
+    if pattern.tail != None {
+        routes.nodes[idx].tail = Some(key)
+    } else {
+        routes.nodes[idx].exact = Some(key)
+    }
+}
+
+pub fn build[S: send](take b: Builder[S]) -> Result[Router[S], RouteConflict] {
+    let Builder(entries: take entries) = take b
+    let mut index = RouteIndex(methods: map.new(), method_order: list.new())
     let mut direct: Map[Bytes, List[u64]] = map.new()
     let mut direct_by_entry: List[Option[DirectPath]] = list.with_capacity(list.len(entries))
     for i in 0 .. list.len(entries) {
-        index_route(mut index, entries[i].name.method, entries[i].pattern, i)
+        if !index_route_checked(mut index, entries[i].name.method, entries[i].pattern, i) {
+            return Error(RouteConflict())
+        }
         let direct_entry = if let Direct(..) = entries[i].route.handler {
             index_direct(mut direct, entries[i].name.method, entries[i].pattern, i)
         } else {
@@ -512,18 +613,38 @@ pub fn build[S: send](take b: Builder[S]) -> Result[Router[S], RouteConflict] {
     ))
 }
 
-fn index_route(mut index: RouteIndex, method: String, pattern: Pattern, key: u64) {
-    let first = MethodRoutes(literals: map.new(), parameters: list.new())
+fn index_route_checked(mut index: RouteIndex, method: String, pattern: Pattern, key: u64) -> bool {
+    let method_bytes = string.as_bytes(method)
+    if let Some(routes) = map.get(index.methods, method_bytes) {
+        if trie_has_conflict(routes.nodes, 0, pattern, 0, false, false) {
+            return false
+        }
+    } else {
+        list.push(mut index.method_order, string.from(method))
+    }
+    let first = empty_method_routes()
     map.update_or_insert(
         mut index.methods,
         string.into_bytes(string.from(method)),
         take first,
         scoped fn(mut routes: MethodRoutes) {
-            if let Some(take path) = literal_path(pattern) {
-                map.insert(mut routes.literals, take path, key)
-            } else {
-                list.push(mut routes.parameters, (key, clone(pattern)))
-            }
+            trie_insert(mut routes, pattern, key)
+        },
+    )
+    true
+}
+
+fn index_route(mut index: RouteIndex, method: String, pattern: Pattern, key: u64) {
+    if !map.contains(index.methods, string.as_bytes(method)) {
+        list.push(mut index.method_order, string.from(method))
+    }
+    let first = empty_method_routes()
+    map.update_or_insert(
+        mut index.methods,
+        string.into_bytes(string.from(method)),
+        take first,
+        scoped fn(mut routes: MethodRoutes) {
+            trie_insert(mut routes, pattern, key)
         },
     )
 }
@@ -596,36 +717,13 @@ pkg fn select_direct[S: send](
 }
 
 pub fn published_index(table: List[(String, String)]) -> Result[RouteIndex, AddError] {
-    let mut index = RouteIndex(methods: map.new())
+    let mut index = RouteIndex(methods: map.new(), method_order: list.new())
     for i in 0 .. list.len(table) {
         let (method, text) = view table[i]
         let pattern = method_pattern(method, text)?
         index_route(mut index, method, pattern, i)
     }
     Ok(take index)
-}
-
-fn matches(p: Pattern, path: List[String]) -> bool noalloc {
-    let n = list.len(p.pieces)
-    let len = list.len(path)
-    if len < minimum(p) || p.tail == None && len != n {
-        return false
-    }
-    for i in 0 .. n {
-        match p.pieces[i] {
-            Literal(s) => {
-                if s != path[i] {
-                    return false
-                }
-            },
-            Capture(_) => {
-                if path[i] == "" {
-                    return false
-                }
-            },
-        }
-    }
-    true
 }
 
 pub fn registered_entry[S: send](r: Router[S], index: u64) -> View[Entry[S]] in r noalloc {
@@ -651,25 +749,79 @@ pub fn route_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option
     None
 }
 
-fn method_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option[u64] noalloc {
-    let routes = map.get(index.methods, method)?
-    if let Some(key) = map.get(routes.literals, path) {
-        return Some(key)
+fn trie_match(
+    nodes: List[TrieNode],
+    idx: u64,
+    path: List[String],
+    depth: u64,
+) -> Option[u64] noalloc {
+    let node = view nodes[idx]
+    let len = list.len(path)
+    if depth == len {
+        if let Some(key) = node.exact {
+            return Some(key)
+        }
+        if depth == 0 {
+            return node.tail
+        }
+        return None
     }
-    let mut best: Option[u64] = None
-    for i in 0 .. list.len(routes.parameters) {
-        let p = view routes.parameters[i].1
-        if matches(p, path) {
-            if let Some(other) = best {
-                if relationship(p, routes.parameters[other].1) != LeftSpecific {
-                    continue
-                }
-            }
-            best = Some(i)
+    let seg = view path[depth]
+    if let Some(child) = map.get(node.literals, seg) {
+        if let Some(key) = trie_match(nodes, child, path, depth + 1) {
+            return Some(key)
         }
     }
-    let i = best?
-    Some(routes.parameters[i].0)
+    if seg != "" {
+        if let Some(cap_child) = node.capture {
+            if let Some(key) = trie_match(nodes, cap_child, path, depth + 1) {
+                return Some(key)
+            }
+        }
+    }
+    node.tail
+}
+
+fn min_opt(a: Option[u64], b: Option[u64]) -> Option[u64] noalloc {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(order.min(x, y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn trie_min_key(
+    nodes: List[TrieNode],
+    idx: u64,
+    path: List[String],
+    depth: u64,
+) -> Option[u64] noalloc {
+    let node = view nodes[idx]
+    let len = list.len(path)
+    if depth == len {
+        return if depth == 0 {
+            min_opt(node.exact, node.tail)
+        } else {
+            node.exact
+        }
+    }
+    let mut best = node.tail
+    let seg = view path[depth]
+    if let Some(child) = map.get(node.literals, seg) {
+        best = min_opt(best, trie_min_key(nodes, child, path, depth + 1))
+    }
+    if seg != "" {
+        if let Some(cap_child) = node.capture {
+            best = min_opt(best, trie_min_key(nodes, cap_child, path, depth + 1))
+        }
+    }
+    best
+}
+
+fn method_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option[u64] noalloc {
+    let routes = map.get(index.methods, method)?
+    trie_match(routes.nodes, 0, path, 0)
 }
 
 fn has_method(methods: Bytes, from: u64, method: String) -> bool noalloc {
@@ -700,12 +852,39 @@ fn add_method(mut methods: Bytes, from: u64, method: String) {
 /// Appends the Allow value for `path`, or for every route when `all` is set.
 pub fn allow[S: send](r: Router[S], mut out: Bytes, path: List[String], all: bool) {
     let from = list.len(out)
-    for entry in r.entries {
-        if all || entry.name.method != "CONNECT" && matches(entry.pattern, path) {
-            add_method(mut out, from, entry.name.method)
-            if entry.name.method == "GET" {
+    if all {
+        for method in r.index.method_order {
+            add_method(mut out, from, method)
+            if method == "GET" {
                 add_method(mut out, from, "HEAD")
             }
+        }
+        return
+    }
+    let mut matched: List[(u64, u64)] = list.new()
+    for i in 0 .. list.len(r.index.method_order) {
+        let method = view r.index.method_order[i]
+        if method == "CONNECT" {
+            continue
+        }
+        if let Some(routes) = map.get(r.index.methods, string.as_bytes(method)) {
+            if let Some(first_key) = trie_min_key(routes.nodes, 0, path, 0) {
+                let mut pos = list.len(matched)
+                list.push(mut matched, (first_key, i))
+                while pos > 0 && matched[pos - 1].0 > first_key {
+                    let prev = matched[pos - 1]
+                    matched[pos] = prev
+                    pos -= 1
+                }
+                matched[pos] = (first_key, i)
+            }
+        }
+    }
+    for item in matched {
+        let method = view r.index.method_order[item.1]
+        add_method(mut out, from, method)
+        if method == "GET" {
+            add_method(mut out, from, "HEAD")
         }
     }
 }
