@@ -227,6 +227,83 @@ static void meet(void) {
     assert(!rc || rc == PTHREAD_BARRIER_SERIAL_THREAD);
 }
 
+static Word retired[4][24];
+static Word live_blocks[4][10];
+
+// Dirty one distant byte without ever suspending in the deep frame.
+static __attribute__((noinline)) uint8_t sparse_frame(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    volatile unsigned char frame[128 * 1024];
+    __asm__ volatile("" : "=m"(frame));
+    assert(!frame[0]);
+    frame[0] = (unsigned char)(*input + 1);
+    *result = (Word)&frame[0];
+    return 0;
+}
+
+static uint8_t cache_turns(Word ctx, Word *result, Word *input) {
+    Word initial = budget(ctx);
+    meet();
+    for (Word round = 0; round < 24; ++round) {
+        Word *blocks = live_blocks[*input], n = (4096ul << (round % 6)) - 128;
+        for (unsigned i = 0; i < 10; ++i) {
+            Allocation a = hirsel_core_alloc(ctx, 0, n, 8, n, false, 0);
+            assert(a.ptr);
+            blocks[i] = a.ptr;
+            Word *p = (Word *)a.ptr;
+            for (Word j = 0; j < n / 8; ++j) assert(!p[j]);
+            memset(p, *input * 10 + i + 1, n);
+        }
+        // Hold every allocation through the overlap check. Raw unmap/remap
+        // can give the next size class a different base on the same pages.
+        meet();
+        for (unsigned i = 0; i < 10; ++i) {
+            Word a = blocks[i];
+            for (unsigned j = 0; j < 40; ++j) {
+                if (j == *input * 10 + i) continue;
+                Word b = live_blocks[j / 10][j % 10];
+                assert(a + n <= b || b + n <= a);
+            }
+            assert(*(unsigned char *)(a + n - 1) == *input * 10 + i + 1);
+        }
+        meet();
+        for (unsigned i = 0; i < 10; ++i) hirsel_core_free_value(ctx, blocks[i], n);
+        meet();
+        Spawn s = hirsel_core_spawn(ctx, 10, 4096, &round, sparse_frame, words, 0);
+        assert(s.task && !s.status);
+        retired[*input][round] = collect(ctx, s.task);
+        assert(budget(ctx) == initial);
+    }
+    *result = *input;
+    return 0;
+}
+
+static uint8_t cache_burst(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word tasks[4];
+    for (Word i = 0; i < 4; ++i) tasks[i] = launch(ctx, cache_turns, i, 2 << 20);
+    for (Word i = 0; i < 4; ++i) assert(collect(ctx, tasks[i]) == i);
+    return 0;
+}
+
+static void cache_teardown(Word *input) {
+    width = input[35] = 4;
+    created = joined = 0;
+    assert(!pthread_barrier_init(&ready, NULL, width));
+    assert(!hirsel_core_os_run(input, 0, cache_burst));
+    assert(created == width && joined == width);
+    assert(!pthread_barrier_destroy(&ready));
+    Word page = (Word)sysconf(_SC_PAGESIZE);
+    unsigned char resident;
+    for (unsigned i = 0; i < width; ++i) {
+        for (unsigned j = 0; j < 24; ++j) {
+            Word addr = retired[i][j];
+            assert(addr && mincore((void *)(addr - addr % page), page, &resident) == -1);
+            assert(errno == ENOMEM);
+        }
+    }
+}
+
 static void trade(Word ctx, Word i) {
     Allocation a = hirsel_core_alloc(ctx, 0, 64, 8, 64, false, 0);
     assert(a.ptr && budget(ctx) == 192);
@@ -1652,6 +1729,8 @@ int main(void) {
     Word params[] = {9, 0, 2, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
     input[0] = 67108864;
+    cache_teardown(input);
+    input[35] = 0;
     assert(!hirsel_core_os_run_with_units(input, 0, 0, one_deadline, false));
     assert(!hirsel_core_os_run_with_units(input, 0, 0, many_deadlines, false));
     input[0] = 1048576;

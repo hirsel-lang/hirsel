@@ -6,7 +6,8 @@ type CacheState {
 type ArrayPageBin {
     state: CacheState,
     slots: Inline[u64, 16],
-    padding: Inline[u64, 6]
+    lent: u64,
+    padding: Inline[u64, 5]
 }
 
 type MappingList {
@@ -18,7 +19,8 @@ type SlabPageCache {
     free: MappingList,
     next: u64,
     end: u64,
-    padding: Inline[u64, 3]
+    lent: u64,
+    padding: Inline[u64, 2]
 }
 
 type TaskStackCache {
@@ -27,7 +29,7 @@ type TaskStackCache {
     deep: u64,
     dirty_head: u64,
     dirty_count: u64,
-    padding: u64
+    lent: u64
 }
 
 type RootPageCaches {
@@ -45,7 +47,8 @@ type RootCounters {
     generation: u64,
     padding: Inline[u64, 6],
     tasks: u64,
-    task_padding: Inline[u64, 7],
+    registry: TaskShard,
+    task_padding: Inline[u64, 4],
     idle: u64,
     idle_padding: Inline[u64, 7]
 }
@@ -148,6 +151,203 @@ fn page_class(n: u64) -> u64 noalloc {
     i
 }
 
+// A worker borrows slots from the run's fixed limit under the bin lock.
+// Only the dispatcher owning the current claim uses the list. Memory points
+// read its count, never the head or links.
+type WorkerPages {
+    count: u32,
+    limit: u32,
+    head: u64
+}
+
+@private_kernel
+fn worker_pages(w: u64, index: u64) -> u64 noalloc {
+    let slot = if index == 10 {
+        6
+    } else {
+        index
+    }
+    w + rt.offset_of(Worker, pages) + slot * bytes[WorkerPages]
+}
+
+@private_kernel
+fn local_pages(root: u64, index: u64) -> u64 noalloc {
+    let unit = bound_unit()
+    let w = if unit != 0 && rt.borrow(DirectContext, unit).root == root {
+        returning_worker(unit)
+    } else {
+        0
+    }
+    if w == 0 {
+        0
+    } else {
+        worker_pages(w, index)
+    }
+}
+
+@private_kernel
+fn lent_slot(bin: u64, index: u64) -> u64 noalloc {
+    if index == 2 {
+        bin + rt.offset_of(SlabPageCache, lent)
+    } else if index == 10 {
+        bin + rt.offset_of(TaskStackCache, lent)
+    } else {
+        bin + rt.offset_of(ArrayPageBin, lent)
+    }
+}
+
+@private_kernel
+fn shared_limit(bin: u64, index: u64) -> u64 noalloc {
+    if index <= 5 || index == 10 {
+        page_bin_limit(index) - rt.load64(lent_slot(bin, index))
+    } else {
+        page_bin_limit(index)
+    }
+}
+
+@private_kernel
+fn pop_page(root: u64, index: u64, local: u64) -> u64 noalloc {
+    let list = rt.borrow_mut(WorkerPages, local)
+    let p = list.head
+    if p != 0 {
+        let link = mapping_link(root, index, p)
+        list.head = rt.load64(link)
+        rt.store64(link, 0)
+        rt.atomic_store32(local, rt.atomic_load32(local, Relaxed) - 1, Relaxed)
+    }
+    p
+}
+
+@private_kernel
+fn push_page(root: u64, index: u64, local: u64, p: u64) noalloc {
+    let list = rt.borrow_mut(WorkerPages, local)
+    rt.store64(mapping_link(root, index, p), list.head)
+    list.head = p
+    rt.atomic_store32(local, rt.atomic_load32(local, Relaxed) + 1, Relaxed)
+}
+
+@private_kernel
+fn refill_locked(root: u64, index: u64, bin: u64, local: u64) -> u64 noalloc {
+    let p = take_locked(root, index, bin)
+    if local != 0 {
+        let list = rt.borrow_mut(WorkerPages, local)
+        let mut target = 8
+        if index != 2 && index != 10 {
+            let workers = rt.borrow(Pool, rt.borrow(DirectContext, root).pool).count
+            target = if workers <= 4 {
+                4
+            } else if workers <= 8 {
+                2
+            } else {
+                1
+            }
+        }
+        let state = rt.borrow(CacheState, bin)
+        let mut room = shared_limit(bin, index) - state.count
+        if index == 10 {
+            room = room - rt.borrow(TaskStackCache, bin).dirty_count
+        }
+        let have = rt.atomic_load32(local, Relaxed)
+        let mut n = 0
+        while n < 3 && have + n < target && state.count != 0 {
+            push_page(root, index, local, take_locked(root, index, bin))
+            room = room + 1
+            n = n + 1
+        }
+        let limit = rt.u64(list.limit)
+        if limit < target && room != 0 {
+            let grant = if room < target - limit {
+                room
+            } else {
+                target - limit
+            }
+            let lent = lent_slot(bin, index)
+            rt.store64(lent, rt.load64(lent) + grant)
+            list.limit = rt.u32(limit + grant)
+        }
+    }
+    p
+}
+
+@private_kernel
+fn take_page(root: u64, index: u64) -> u64 noalloc {
+    let local = local_pages(root, index)
+    let mut p = if local == 0 {
+        0
+    } else {
+        pop_page(root, index, local)
+    }
+    if p == 0 {
+        let bin = page_bin(root, index)
+        lock(bin)
+        p = refill_locked(root, index, bin, local)
+        unlock(bin)
+    }
+    p
+}
+
+@private_kernel
+fn keep_page(root: u64, index: u64, local: u64, p: u64) -> bool noalloc {
+    if local == 0 {
+        keep_mapping(root, index, p)
+    } else {
+        let list = rt.borrow(WorkerPages, local)
+        let mut room = rt.atomic_load32(local, Relaxed) < rt.u64(list.limit)
+        if !room && list.head != 0 {
+            let bin = page_bin(root, index)
+            lock(bin)
+            let mut n = 0
+            let mut more = true
+            while n < 4 && list.head != 0 && more {
+                let page = pop_page(root, index, local)
+                more = keep_locked(root, index, bin, page)
+                if more {
+                    n = n + 1
+                } else {
+                    push_page(root, index, local, page)
+                }
+            }
+            unlock(bin)
+            room = n != 0
+        }
+        if room {
+            push_page(root, index, local, p)
+            true
+        } else {
+            list.head == 0 && keep_mapping(root, index, p)
+        }
+    }
+}
+
+@private_kernel
+fn flush_worker_pages(root: u64, w: u64) noalloc {
+    let mut i = 0
+    while i <= 6 {
+        let index = if i == 6 {
+            10
+        } else {
+            i
+        }
+        let local = worker_pages(w, index)
+        let list = rt.borrow_mut(WorkerPages, local)
+        if list.limit != 0u32 {
+            let bin = page_bin(root, index)
+            lock(bin)
+            let lent = lent_slot(bin, index)
+            rt.store64(lent, rt.load64(lent) - rt.u64(list.limit))
+            list.limit = 0u32
+            while list.head != 0 {
+                let p = pop_page(root, index, local)
+                if !keep_locked(root, index, bin, p) {
+                    stop_memory()
+                }
+            }
+            unlock(bin)
+        }
+        i = i + 1
+    }
+}
+
 @private_kernel
 fn take_mapping(root: u64, index: u64) -> u64 noalloc {
     let bin = page_bin(root, index)
@@ -184,7 +384,7 @@ fn keep_locked(root: u64, index: u64, bin: u64, p: u64) -> bool noalloc {
     } else {
         state.count
     }
-    let kept = total < page_bin_limit(index)
+    let kept = total < shared_limit(bin, index)
     if kept {
         if linked_bin(index) {
             let entries = rt.borrow_mut(MappingList, bin)
@@ -285,6 +485,8 @@ fn acquire_pages(root: u64, n: u64) -> u64 noalloc {
         let i = page_class(n)
         let p = if root == 0 {
             0
+        } else if i <= 5 {
+            take_page(root, i)
         } else {
             take_mapping(root, i)
         }
@@ -317,7 +519,14 @@ fn release_pages(p: u64, n: u64) noalloc {
     } else {
         let root = bound_root()
         let i = page_class(n)
-        if root == 0 || !keep_mapping(root, i, p) {
+        let kept = if root == 0 {
+            false
+        } else if i <= 5 {
+            keep_page(root, i, local_pages(root, i), p)
+        } else {
+            keep_mapping(root, i, p)
+        }
+        if !kept {
             unmap(p, page_bin_size(i))
         }
     }
@@ -330,10 +539,20 @@ fn release_pages(p: u64, n: u64) noalloc {
 fn map_slab(root: u64, obs: u64) -> u64 noalloc {
     let bin = page_bin(root, 2)
     let batch = rt.borrow_mut(SlabPageCache, bin)
-    lock(bin)
-    let mut p = take_locked(root, 2, bin)
+    let local = local_pages(root, 2)
+    let mut p = if local == 0 {
+        0
+    } else {
+        pop_page(root, 2, local)
+    }
+    if p == 0 {
+        lock(bin)
+        p = refill_locked(root, 2, bin, local)
+        if p != 0 {
+            unlock(bin)
+        }
+    }
     if p != 0 {
-        unlock(bin)
         if obs != 0 {
             observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_reuses), 1)
         }

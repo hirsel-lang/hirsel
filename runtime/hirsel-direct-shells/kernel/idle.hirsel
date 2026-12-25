@@ -1,7 +1,7 @@
-// The run owns a list of tasks, including helpers before their first turn.
-// The registry lock protects membership. A task publishes and clears its wait
+// The run owns a sharded list of tasks, including helpers before their first turn.
+// Shard locks protect membership. A task publishes and clears its wait
 // word locklessly with a SeqCst Dekker handshake against `scan_word(root)`,
-// taking its guard only when a scan is active. A scan holds the registry lock,
+// taking its guard only when a scan is active. A scan holds all shards,
 // sets `scan_word(root) = 1` (SeqCst), then takes every guard and loads each
 // task's wait word once (SeqCst) before reading `expected`, `predicate`, or
 // dereferencing the wait word. A zero word means runnable. A changed word makes
@@ -29,7 +29,7 @@ fn idle_lock(root: u64) -> u64 noalloc {
 
 // Both flags share RootCounters CL0 with `watched` and `generation` (read-only
 // 0 in steady state, isolated from `tasks` at +64, `idle` at +128, and the
-// root's mutable `IdleTask` fields). `scan_word` is owned by `task_lock(root)`;
+// root's mutable `IdleTask` fields). Scans own all shards;
 // `busy_word` is owned by `idle_lock(root)`.
 @private_kernel
 fn scan_word(root: u64) -> u64 noalloc {
@@ -41,7 +41,7 @@ fn busy_word(root: u64) -> u64 noalloc {
     root_counters(root) + rt.offset_of(RootCounters, padding) + 8
 }
 
-// Caller holds `task_lock(root)`.
+// Caller holds all shards.
 @private_kernel
 fn scan_begin(root: u64) noalloc {
     rt.atomic_store64(scan_word(root), 1, SeqCst)
@@ -52,33 +52,125 @@ fn scan_end(root: u64) noalloc {
     rt.atomic_store64(scan_word(root), 0, Release)
 }
 
+type TaskShard {
+    mutex: u64,
+    head: u64,
+    tail: u64
+}
+
 @private_kernel
-fn register_task(ctx: u64) noalloc {
-    let root = rt.borrow(DirectContext, ctx).root
-    let head = idle_task(root)
+fn root_registry(root: u64) -> u64 noalloc {
+    root_counters(root) + rt.offset_of(RootCounters, registry)
+}
+
+@private_kernel
+fn member_shard(ctx: u64) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    if ctx == cx.root {
+        root_registry(ctx)
+    } else {
+        cx.registry_shard
+    }
+}
+
+// Pool publication holds the first lock. Join the lists only while frozen so
+// every pass (including the profiler's guard walk) sees exactly the same order.
+@private_kernel
+fn lock_registry(root: u64) noalloc {
+    let first = root_registry(root)
+    lock(first)
+    let pool = rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire)
+    let mut link = idle_task(root)
+    let base = rt.borrow(TaskShard, first)
+    if base.head != 0 {
+        rt.store64(link, base.head)
+        link = base.tail
+    }
+    if pool != 0 {
+        let count = rt.borrow(Pool, pool).count
+        let mut i = 0
+        while i < count {
+            let shard = worker_at(pool, i) + rt.offset_of(Worker, registry)
+            lock(shard)
+            let list = rt.borrow(TaskShard, shard)
+            if list.head != 0 {
+                rt.store64(link, list.head)
+                link = list.tail
+            }
+            i = i + 1
+        }
+    }
+}
+
+@private_kernel
+fn unlock_registry(root: u64) noalloc {
+    let first = root_registry(root)
+    let pool = rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire)
+    rt.store64(idle_task(root), 0)
+    let tail = rt.borrow(TaskShard, first).tail
+    if tail != 0 {
+        rt.store64(tail, 0)
+    }
+    if pool != 0 {
+        let count = rt.borrow(Pool, pool).count
+        let mut i = 0
+        while i < count {
+            let shard = worker_at(pool, i) + rt.offset_of(Worker, registry)
+            let last = rt.borrow(TaskShard, shard).tail
+            if last != 0 {
+                rt.store64(last, 0)
+            }
+            unlock(shard)
+            i = i + 1
+        }
+    }
+    unlock(first)
+}
+
+@private_kernel
+fn register_task(parent: u64, ctx: u64) noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let w = returning_worker(rt.borrow(DirectContext, parent).unit_root)
+    let shard = if w == 0 {
+        root_registry(cx.root)
+    } else {
+        w + rt.offset_of(Worker, registry)
+    }
+    cx.registry_shard = shard
     let node = idle_task(ctx)
-    lock(task_lock(root))
-    let next = rt.load64(head)
+    lock(shard)
+    let list = rt.borrow_mut(TaskShard, shard)
+    let next = list.head
     rt.store64(node, next)
-    rt.store64(node + 8, head)
+    rt.store64(node + 8, shard + rt.offset_of(TaskShard, head))
     if next != 0 {
         rt.store64(idle_task(next) + 8, node)
+    } else {
+        list.tail = node
     }
-    rt.store64(head, ctx)
-    unlock(task_lock(root))
+    list.head = ctx
+    unlock(shard)
 }
 
 @private_kernel
 fn unregister_task(ctx: u64) noalloc {
     let root = rt.borrow(DirectContext, ctx).root
+    let shard = member_shard(ctx)
+    lock(shard)
     let node = rt.borrow(IdleTask, idle_task(ctx))
-    lock(task_lock(root))
     rt.store64(node.previous, node.next)
     if node.next != 0 {
         rt.store64(idle_task(node.next) + 8, node.previous)
+    } else {
+        let list = rt.borrow_mut(TaskShard, shard)
+        list.tail = if list.head == 0 {
+            0
+        } else {
+            node.previous
+        }
     }
     let busy = rt.atomic_load64(busy_word(root), Acquire)
-    unlock(task_lock(root))
+    unlock(shard)
     if busy == 1 || busy == ctx {
         let mut owed = 0
         lock(idle_lock(root))
@@ -303,7 +395,7 @@ fn busy_held(root: u64, skip: u64) -> u64 noalloc {
 // next turn. Returns the pool to notify once the lock is free.
 @private_kernel
 fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
-    lock(task_lock(root))
+    lock_registry(root)
     let rs = rt.borrow_mut(DirectRootState, root_state(root))
     let word = busy_word(root)
     let current = rt.atomic_load64(word, Acquire)
@@ -389,7 +481,7 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
             }
         }
     }
-    unlock(task_lock(root))
+    unlock_registry(root)
     owed
 }
 
@@ -541,22 +633,41 @@ fn complete_task(t: u64) noalloc {
         cx.root_payer = 0
         settle(payer, 0, true)
     }
-    lock(task_lock(root))
+    let shard = member_shard(ctx)
+    let mut tracing = false
+    // @observe tracing = trace_key(ctx) != 0
+    if tracing {
+        lock_registry(root)
+        scan_begin(root)
+        // @observe trace_joiners(root, ctx, t + rt.offset_of(DirectTask, completion_state))
+    } else {
+        lock(shard)
+    }
     progress(ctx)
-    // @observe scan_begin(root)
-    // @observe trace_joiners(root, ctx, t + rt.offset_of(DirectTask, completion_state))
-    // @record ready_unit(ctx)
     let slot = rt.atomic_load64(t + rt.offset_of(DirectTask, completion_slot), Acquire)
+    let mut posting = slot != 0
+    // @record posting = true
+    if posting {
+        lock(task_lock(root))
+        // @record ready_unit(ctx)
+    }
     let mut owed = if slot != 0 {
         post_completion(slot)
     } else {
         0
     }
     rt.atomic_store64(t + rt.offset_of(DirectTask, completion_state), 1, Release)
-    // @observe trace_joined(root, ctx)
-    // @observe scan_end(root)
+    if posting {
+        unlock(task_lock(root))
+    }
     let busy = rt.atomic_load64(busy_word(root), Acquire)
-    unlock(task_lock(root))
+    if tracing {
+        // @observe trace_joined(root, ctx)
+        scan_end(root)
+        unlock_registry(root)
+    } else {
+        unlock(shard)
+    }
     if busy == 1 || busy == ctx {
         lock(idle_lock(root))
         if has_idling(root) {
@@ -593,7 +704,7 @@ fn run_deadlocked_state(root: u64, sim: bool) -> u64 noalloc {
         }
     }
     if state != 0 {
-        lock(task_lock(root))
+        lock_registry(root)
         // Clocks and descriptors usually answer without a scan. Look again once
         // no task can start a wait on one.
         let mut held = false
@@ -658,7 +769,7 @@ fn run_deadlocked_state(root: u64, sim: bool) -> u64 noalloc {
         } else {
             state = 0
         }
-        unlock(task_lock(root))
+        unlock_registry(root)
         if state != 0 && !sim && pool != 0 {
             if (rt.atomic_load64(pool + rt.offset_of(Pool, idle), SeqCst) >> 1)
                 != rt.load64(pool + rt.offset_of(Pool, count))
@@ -693,7 +804,7 @@ fn check_deadlock(ctx: u64) noalloc {
 @private_kernel
 fn run_quiet(ctx: u64, provider: bool) -> bool noalloc {
     let root = rt.borrow(DirectContext, ctx).root
-    lock(task_lock(root))
+    lock_registry(root)
     // A real descriptor can wake an otherwise quiet run. Check while every wait
     // is held and before examining wait words, so a new waiter cannot publish a
     // sleeping predicate in between. Clock hands must still be able to
@@ -716,14 +827,14 @@ fn run_quiet(ctx: u64, provider: bool) -> bool noalloc {
         }
         scan_end(root)
     }
-    unlock(task_lock(root))
+    unlock_registry(root)
     quiet
 }
 
 @private_kernel
 fn waits_outside(ctx: u64) -> bool noalloc {
     let root = rt.borrow(DirectContext, ctx).root
-    lock(task_lock(root))
+    lock_registry(root)
     scan_begin(root)
     let mut at = root
     let mut found = false
@@ -737,7 +848,7 @@ fn waits_outside(ctx: u64) -> bool noalloc {
         at = node.next
     }
     scan_end(root)
-    unlock(task_lock(root))
+    unlock_registry(root)
     found
 }
 
