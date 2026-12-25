@@ -627,3 +627,552 @@ fn head_directory_patch_matches_rebuild(
     }
     close(take db)
 }
+
+fn check_patch_against_rebuild(
+    mut bank: head_directory.Bank,
+    base_root: Arc[page_layout.Page],
+    after_root: Arc[page_layout.Page],
+    rows: pages.DataRows,
+    expect_changed: bool,
+    label: String,
+) -> Result[(), Error] {
+    let Some(take patched) = head_directory.patch(bank, base_root, after_root, rows) else {
+        return Error(Missing("head_directory.patch refused: \(label)"))
+    }
+    match take patched {
+        Some(take updated) => {
+            if !expect_changed {
+                return Error(Missing("expected unchanged bank for \(label)"))
+            }
+            bank = take updated
+        },
+        None => {
+            if expect_changed {
+                return Error(Missing("expected updated bank for \(label)"))
+            }
+        },
+    }
+    let Some(oracle) = head_directory.build(after_root) else {
+        return Error(Missing("head_directory.build refused: \(label)"))
+    }
+    if head_directory.row_hashes(bank) != head_directory.row_hashes(oracle) {
+        return Error(Missing("patched directory hashes differ from rebuild: \(label)"))
+    }
+    Ok(())
+}
+
+fn single_put_rows(key: Bytes, value: Bytes) -> pages.DataRows {
+    let mut rows = pages.new_data_rows()
+    pages.push_data_row(
+        mut rows,
+        format.DataOp(
+            key: clone(key),
+            value: Some(PageValue(clone(value))),
+            trim: None,
+            prior: None,
+        ),
+    )
+    take rows
+}
+
+fn single_delete_rows(key: Bytes) -> pages.DataRows {
+    let mut rows = pages.new_data_rows()
+    pages.push_data_row(
+        mut rows,
+        format.DataOp(key: clone(key), value: None, trim: None, prior: None),
+    )
+    take rows
+}
+
+fn check_single_collection_transitions(
+    mut tree: pages.PageTree,
+    mut bank: head_directory.Bank,
+    id: u32,
+    mut stamps: u64,
+    kind_name: String,
+) -> Result[(), Error] {
+    let k1 = catalog.logical_key(id, string.as_bytes("k1"))?
+    let k2 = catalog.logical_key(id, string.as_bytes("k2"))?
+    let k3 = catalog.logical_key(id, string.as_bytes("k3"))?
+    let v1 = string.as_bytes("val-1")
+    let v2 = string.as_bytes("val-2")
+    let v3 = string.as_bytes("val-3")
+
+    // First insert: empty resident root (0 -> 1 row).
+    let base0 = arc.share(tree.root)
+    let floor0 = stamps
+    pages.put_page_row(mut tree, k1, v1, floor0, mut stamps)?
+    check_patch_against_rebuild(
+        mut bank,
+        base0,
+        tree.root,
+        single_put_rows(k1, v1),
+        true, "\(kind_name) first insert",
+    )?
+
+    // Overwrite same key: row count unchanged (1 -> 1 row) -> no bank change.
+    let base1 = arc.share(tree.root)
+    let floor1 = stamps
+    pages.put_page_row(mut tree, k1, v2, floor1, mut stamps)?
+    check_patch_against_rebuild(
+        mut bank,
+        base1,
+        tree.root,
+        single_put_rows(k1, v2),
+        false, "\(kind_name) overwrite",
+    )?
+
+    // Delete absent key: row count unchanged (1 -> 1 row) -> no bank change.
+    let base2 = arc.share(tree.root)
+    let floor2 = stamps
+    let _ = pages.remove_page_row(mut tree, k2, floor2, mut stamps)?
+    check_patch_against_rebuild(
+        mut bank,
+        base2,
+        tree.root,
+        single_delete_rows(k2),
+        false, "\(kind_name) delete absent",
+    )?
+
+    // Equal-count two-key exchange (batch of 2 edits: delete k1, insert k2, count 1 -> 1):
+    // must take the general path and NOT miss the swap!
+    let base3 = arc.share(tree.root)
+    let floor3 = stamps
+    let _ = pages.remove_page_row(mut tree, k1, floor3, mut stamps)?
+    pages.put_page_row(mut tree, k2, v2, floor3, mut stamps)?
+    let mut exchange_rows = pages.new_data_rows()
+    pages.push_data_row(
+        mut exchange_rows,
+        format.DataOp(key: clone(k1), value: None, trim: None, prior: None),
+    )
+    pages.push_data_row(
+        mut exchange_rows,
+        format.DataOp(key: clone(k2), value: Some(PageValue(clone(v2))), trim: None, prior: None),
+    )
+    check_patch_against_rebuild(
+        mut bank,
+        base3,
+        tree.root,
+        exchange_rows,
+        true, "\(kind_name) equal-count two-key exchange",
+    )?
+
+    // Second insert (1 -> 2) then delete one (2 -> 1) then last delete (1 -> 0).
+    let base4 = arc.share(tree.root)
+    let floor4 = stamps
+    pages.put_page_row(mut tree, k3, v3, floor4, mut stamps)?
+    check_patch_against_rebuild(
+        mut bank,
+        base4,
+        tree.root,
+        single_put_rows(k3, v3),
+        true, "\(kind_name) second insert",
+    )?
+
+    let base5 = arc.share(tree.root)
+    let floor5 = stamps
+    let _ = pages.remove_page_row(mut tree, k2, floor5, mut stamps)?
+    check_patch_against_rebuild(
+        mut bank,
+        base5,
+        tree.root,
+        single_delete_rows(k2),
+        true, "\(kind_name) delete one of two",
+    )?
+
+    // Last delete: 1 -> 0 rows.
+    let base6 = arc.share(tree.root)
+    let floor6 = stamps
+    let _ = pages.remove_page_row(mut tree, k3, floor6, mut stamps)?
+    check_patch_against_rebuild(
+        mut bank,
+        base6,
+        tree.root,
+        single_delete_rows(k3),
+        true, "\(kind_name) last delete",
+    )?
+
+    Ok(())
+}
+
+@test
+fn head_directory_single_key_count_inference_matches_rebuild() -> Result[(), Error] {
+    let mut stamps = 1u64
+    let mut tree = pages.new_page_tree(CollectionMap, 1024)
+    catalog.define_collection(mut tree, 7, 1, 1, mut stamps)?
+    catalog.define_collection(mut tree, 9, 2, 1, mut stamps)?
+    let Some(mut bank) = head_directory.build(tree.root) else {
+        return Error(Missing("initial directory build"))
+    }
+
+    // Exercise Table (id 7, kind 1) and Index (id 9, kind 2).
+    check_single_collection_transitions(mut tree, mut bank, 7, mut stamps, string.from("table"))?
+    check_single_collection_transitions(mut tree, mut bank, 9, mut stamps, string.from("index"))?
+
+    // Multi-collection ascending single-edit commit (1 edit to Table 7 + 1 edit to Index 9).
+    let tk = catalog.logical_key(7, string.as_bytes("m1"))?
+    let ik = catalog.logical_key(9, string.as_bytes("m1"))?
+    let base_multi = arc.share(tree.root)
+    let floor_multi = stamps
+    pages.put_page_row(mut tree, tk, string.as_bytes("tv"), floor_multi, mut stamps)?
+    pages.put_page_row(mut tree, ik, string.as_bytes("iv"), floor_multi, mut stamps)?
+    let mut multi_rows = pages.new_data_rows()
+    pages.push_data_row(
+        mut multi_rows,
+        format.DataOp(
+            key: clone(tk),
+            value: Some(PageValue(clone(string.as_bytes("tv")))),
+            trim: None,
+            prior: None,
+        ),
+    )
+    pages.push_data_row(
+        mut multi_rows,
+        format.DataOp(
+            key: clone(ik),
+            value: Some(PageValue(clone(string.as_bytes("iv")))),
+            trim: None,
+            prior: None,
+        ),
+    )
+    check_patch_against_rebuild(
+        mut bank,
+        base_multi,
+        tree.root,
+        multi_rows,
+        true,
+        string.from("table+index ascending single edits"),
+    )?
+
+    // Missing before root -> 1 row (collection 11 absent in base_root, present in after_root).
+    let base_missing = arc.share(tree.root)
+    let floor_missing = stamps
+    catalog.define_collection(mut tree, 11, 1, floor_missing, mut stamps)?
+    let mk = catalog.logical_key(11, string.as_bytes("new-col"))?
+    pages.put_page_row(mut tree, mk, string.as_bytes("v"), floor_missing, mut stamps)?
+    check_patch_against_rebuild(
+        mut bank,
+        base_missing,
+        tree.root,
+        single_put_rows(mk, string.as_bytes("v")),
+        true,
+        string.from("missing before root -> 1 row"),
+    )?
+
+    // 1 row -> missing after root (reverse direction: collection 11 absent in after_root).
+    check_patch_against_rebuild(
+        mut bank,
+        tree.root,
+        base_missing,
+        single_delete_rows(mk),
+        true,
+        string.from("1 row -> missing after root"),
+    )?
+
+    // Non-resident (ResidentTiered) collection: must NOT alter resident directory.
+    transfer.define_empty_tiered_collection(mut tree, 12, 1, true, mut stamps)?
+    let Some(mut tiered_bank) = head_directory.build(tree.root) else {
+        return Error(Missing("tiered directory build"))
+    }
+    let tiered_key = catalog.logical_key(12, string.as_bytes("cold"))?
+    let base_tiered = arc.share(tree.root)
+    check_patch_against_rebuild(
+        mut tiered_bank,
+        base_tiered,
+        tree.root,
+        single_put_rows(tiered_key, string.as_bytes("v")),
+        false,
+        string.from("non-resident tiered root"),
+    )?
+
+    // Unexpected delta fallback: 1 edit row in DataRows while 2 rows were added to Table 7.
+    let base_unexp = arc.share(tree.root)
+    let Some(bank_unexp) = head_directory.build(base_unexp) else {
+        return Error(Missing("unexp directory build"))
+    }
+    let floor_unexp = stamps
+    let u1 = catalog.logical_key(7, string.as_bytes("u1"))?
+    let u2 = catalog.logical_key(7, string.as_bytes("u2"))?
+    pages.put_page_row(mut tree, u1, string.as_bytes("a"), floor_unexp, mut stamps)?
+    pages.put_page_row(mut tree, u2, string.as_bytes("b"), floor_unexp, mut stamps)?
+    let Some(
+        Some(patched_unexp),
+    ) = head_directory.patch(
+        bank_unexp,
+        base_unexp,
+        tree.root,
+        single_put_rows(u1, string.as_bytes("a")),
+    ) else {
+        return Error(Missing("unexpected delta fallback must still detect u1"))
+    }
+    let before_hashes = head_directory.row_hashes(bank_unexp)
+    let after_hashes = head_directory.row_hashes(patched_unexp)
+    if list.len(after_hashes) != list.len(before_hashes) + 1 {
+        return Error(Missing("unexpected delta fallback should add exactly the 1 named key"))
+    }
+    Ok(())
+}
+
+fn directory_index_key(_k: u64, value: u64) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.new()
+    list.push(mut keys, value)
+    Ok(take keys)
+}
+
+fn memory_directory_parity(db: MemoryDb) -> Result[(), Error] {
+    let head = pages.holder_heads(db.holders)[0u64]
+    let Some(oracle) = head_directory.build(head.roots.collections.root) else {
+        return Error(Missing("memory directory rebuild"))
+    }
+    if head_directory.row_hashes(head.bank) != head_directory.row_hashes(oracle) {
+        return Error(Missing("memory patched directory rows differ from rebuild"))
+    }
+    Ok(())
+}
+
+@test
+fn head_directory_single_key_end_to_end_matches_rebuild(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // 1. Disk Db: Table + secondary Index + Log (with trims) + Cell.
+    let dir = disk_test_directory(d)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let mut schema = declare(db, Migrate)?
+    let mut rows_decl = declare_table_with(
+        mut schema,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let _by_val = covering_row(
+        mut schema,
+        mut rows_decl,
+        "by_val",
+        Many,
+        directory_index_key,
+        std.codec.key_u64(),
+    )?
+    let rows = finish(mut schema, take rows_decl)?
+    let mut plain_decl = declare_table_with(
+        mut schema,
+        "plain",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let plain = finish(mut schema, take plain_decl)?
+    let events = declare_log(mut schema, "events", std.codec.of_u64(), Keep(2))?
+    let flag = declare_cell(mut schema, "flag", std.codec.of_u64())?
+    let _ = seal(mut db, take schema)?
+    let _ = directory_parity(db)?
+
+    // Table-only single-key transitions (count == 1): first insert, overwrite, last delete.
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            plain,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                put(mut tx, t, 1u64, 10u64)
+            },
+        )?,
+        "plain first insert",
+    )?
+    let _ = directory_parity(db)?
+
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            plain,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                put(mut tx, t, 1u64, 20u64)
+            },
+        )?,
+        "plain overwrite",
+    )?
+    let _ = directory_parity(db)?
+
+    // Equal-count two-key exchange on plain (delete 1, put 2).
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            plain,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                let _ = delete(mut tx, t, 1u64)?
+                put(mut tx, t, 2u64, 30u64)
+            },
+        )?,
+        "plain two-key exchange",
+    )?
+    let _ = directory_parity(db)?
+
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            plain,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                let _ = delete(mut tx, t, 2u64)?
+                Ok(())
+            },
+        )?,
+        "plain last delete",
+    )?
+    let _ = directory_parity(db)?
+
+    // Table + Index transitions: first insert, overwrite same index key, overwrite changing
+    // index key, equal-count two-key exchange, and last delete.
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            rows,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                put(mut tx, t, 10u64, 100u64)
+            },
+        )?,
+        "indexed first insert",
+    )?
+    let _ = directory_parity(db)?
+
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            rows,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                put(mut tx, t, 10u64, 100u64)
+            },
+        )?,
+        "indexed overwrite same value",
+    )?
+    let _ = directory_parity(db)?
+
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            rows,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                put(mut tx, t, 10u64, 200u64)
+            },
+        )?,
+        "indexed overwrite changed index key",
+    )?
+    let _ = directory_parity(db)?
+
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            rows,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                let _ = delete(mut tx, t, 10u64)?
+                put(mut tx, t, 11u64, 200u64)
+            },
+        )?,
+        "indexed equal-count two-key exchange",
+    )?
+    let _ = directory_parity(db)?
+
+    blob_law_done(
+        run(
+            mut db,
+            None,
+            rows,
+            fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+                let _ = delete(mut tx, t, 11u64)?
+                Ok(())
+            },
+        )?,
+        "indexed last delete",
+    )?
+    let _ = directory_parity(db)?
+
+    // Cell + Log with trim (Keep(2) triggers trim on 3rd append).
+    for step in 0u64 .. 4 {
+        blob_law_done(
+            run(
+                mut db,
+                None,
+                (copy_env(events), copy_env(flag), step),
+                fn(mut tx: Tx, env: (Log[u64], Cell[u64], u64)) -> Result[(), Error] {
+                    let _ = append(mut tx, env.0, env.2)?
+                    if env.2 % 2 == 0 {
+                        cell_set(mut tx, env.1, env.2)?
+                    } else {
+                        cell_clear(mut tx, env.1)?
+                    }
+                    Ok(())
+                },
+            )?,
+            "cell and trimmed log step",
+        )?
+        let _ = directory_parity(db)?
+    }
+    close(take db)?
+
+    // 2. Synchronous MemoryDb path (store-sync-mem.hirsel:631).
+    let mut mem = open_memory(StoreId(hi: 0x2001u64, lo: 0x2002u64), 4_194_304u64)?
+    let mut mem_schema = memory_declare(mem, Migrate)?
+    let mut mem_decl = declare_table_with(
+        mut mem_schema,
+        "items",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let mem_items = finish(mut mem_schema, take mem_decl)?
+    let _ = memory_seal(mut mem, take mem_schema)?
+    memory_directory_parity(mem)?
+
+    let _ = memory_run(
+        mut mem,
+        10u64,
+        None,
+        mem_items,
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, t, 1u64, 42u64)
+        },
+    )?
+    memory_directory_parity(mem)?
+
+    let _ = memory_run(
+        mut mem,
+        20u64,
+        None,
+        mem_items,
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            put(mut tx, t, 1u64, 99u64)
+        },
+    )?
+    memory_directory_parity(mem)?
+
+    let _ = memory_run(
+        mut mem,
+        30u64,
+        None,
+        mem_items,
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            let _ = delete(mut tx, t, 1u64)?
+            put(mut tx, t, 2u64, 100u64)
+        },
+    )?
+    memory_directory_parity(mem)?
+
+    let _ = memory_run(
+        mut mem,
+        40u64,
+        None,
+        mem_items,
+        fn(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
+            let _ = delete(mut tx, t, 2u64)?
+            Ok(())
+        },
+    )?
+    memory_directory_parity(mem)
+}

@@ -1,15 +1,27 @@
-fn resident_tree(root: Arc[page_layout.Page], id: u32) -> Option[Arc[page_layout.Page]] {
-    let mut prefix: Bytes = list.with_capacity(4)
-    list.put_word_be(mut prefix, id)
-    let (edge, residency) = page_layout.collection_residency(root, prefix)?
+fn resident_collection(
+    root: Arc[page_layout.Page],
+    prefix: Bytes,
+) -> Option[(View[Arc[page_layout.Page]], page_descriptor.CollectionKind)] in root noalloc {
+    let (edge, descriptor) = page_layout.collection_slot(root, prefix)?
     let HotPage(tree) = edge else {
         return None
     }
-    if residency == 0 {
-        Some(arc.share(tree))
+    let Ok(fields) = page_descriptor.collection_descriptor(descriptor) else {
+        return None
+    }
+    if fields.residency == ResidentMemory {
+        Some((view tree, fields.kind))
     } else {
         None
     }
+}
+
+fn resident_collection_owned(
+    root: Arc[page_layout.Page],
+    prefix: Bytes,
+) -> Option[(Arc[page_layout.Page], page_descriptor.CollectionKind)] {
+    let (tree, kind) = resident_collection(root, prefix)?
+    Some((arc.share(tree), kind))
 }
 
 fn tree_holds(tree: Option[Arc[page_layout.Page]], key: Bytes) -> bool {
@@ -17,6 +29,36 @@ fn tree_holds(tree: Option[Arc[page_layout.Page]], key: Bytes) -> bool {
         return false
     }
     option.is_some(page_layout.walk_position(root, key))
+}
+
+type SingleKeyChange = InferredNoChange | InferredAdded | InferredGone | Fallback
+
+fn infer_single_change(
+    before_tree: Arc[page_layout.Page],
+    before_kind: page_descriptor.CollectionKind,
+    after_tree: Arc[page_layout.Page],
+    after_kind: page_descriptor.CollectionKind,
+) -> SingleKeyChange noalloc {
+    if before_kind != after_kind {
+        return Fallback
+    }
+    if before_kind != TableCollection && before_kind != IndexCollection {
+        return Fallback
+    }
+    let (before_rows, _) = page_layout.totals(before_tree)
+    let (after_rows, _) = page_layout.totals(after_tree)
+    if before_rows == 0xffffffffffffffffu64 || after_rows == 0xffffffffffffffffu64 {
+        return Fallback
+    }
+    if after_rows == before_rows {
+        InferredNoChange
+    } else if after_rows > before_rows && after_rows - before_rows == 1 {
+        InferredAdded
+    } else if before_rows > after_rows && before_rows - after_rows == 1 {
+        InferredGone
+    } else {
+        Fallback
+    }
 }
 
 // A Log trim removes the lowest keys of its collection. Walk them in key
@@ -85,27 +127,82 @@ type Changes {
 // The hashes of the keys that the commit's rows removed from, and added to,
 // the collections held in memory. Both trees answer for each key, so the
 // result does not depend on how the commit staged or placed its rows.
+// For a single non-trim edit to a resident Table or Index, the root row count
+// delta determines membership change without descending either tree.
 fn changes(
     base_root: Arc[page_layout.Page],
     root: Arc[page_layout.Page],
     rows: pages.DataRows,
 ) -> Changes {
     let mut out = Changes(gone: list.new(), added: list.new())
-    let mut trims: List[Trim] = list.new()
     let count = pages.data_row_count(rows)
+    if count == 1 {
+        let op = pages.data_row(rows, 0)
+        if let None = op.trim {
+            let prefix = list.slice(op.key, 0, 4)
+            let before = resident_collection(base_root, prefix)
+            let after = resident_collection(root, prefix)
+            if let (
+                Some((before_tree, before_kind)),
+                Some((after_tree, after_kind)),
+            ) = (before, after) {
+                match infer_single_change(before_tree, before_kind, after_tree, after_kind) {
+                    InferredNoChange => return take out,
+                    InferredAdded => {
+                        let id: u32 = list.word_be(op.key, 0)
+                        let key = list.slice(op.key, 4, list.len(op.key))
+                        list.push(mut out.added, key_hash(id, key, b""))
+                        return take out
+                    },
+                    InferredGone => {
+                        let id: u32 = list.word_be(op.key, 0)
+                        let key = list.slice(op.key, 4, list.len(op.key))
+                        list.push(mut out.gone, key_hash(id, key, b""))
+                        return take out
+                    },
+                    Fallback => (),
+                }
+            }
+            let id: u32 = list.word_be(op.key, 0)
+            let key = list.slice(op.key, 4, list.len(op.key))
+            let was = match before {
+                Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
+                None => false,
+            }
+            let now = match after {
+                Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
+                None => false,
+            }
+            if was != now {
+                if !was {
+                    list.push(mut out.added, key_hash(id, key, b""))
+                } else {
+                    list.push(mut out.gone, key_hash(id, key, b""))
+                }
+            }
+            return take out
+        }
+    }
+    let mut trims: List[Trim] = list.new()
     for i in 0 .. count {
         let op = pages.data_row(rows, i)
         if let Some(_) = op.trim {
+            let prefix = list.slice(op.key, 0, 4)
             let id: u32 = list.word_be(op.key, 0)
-            if let Some(before) = resident_tree(base_root, id) {
-                let kept = trimmed_rows(before, resident_tree(root, id), id, mut out.gone)
+            if let Some((before, _)) = resident_collection_owned(base_root, prefix) {
+                let after = match resident_collection_owned(root, prefix) {
+                    Some((tree, _)) => Some(take tree),
+                    None => None,
+                }
+                let kept = trimmed_rows(before, after, id, mut out.gone)
                 list.push(mut trims, Trim(collection: id, kept: take kept))
             }
         }
     }
+    let ascending = list.len(trims) == 0 && pages.rows_ascending(rows)
     let mut held: Option[u32] = None
-    let mut before: Option[Arc[page_layout.Page]] = None
-    let mut after: Option[Arc[page_layout.Page]] = None
+    let mut before: Option[(Arc[page_layout.Page], page_descriptor.CollectionKind)] = None
+    let mut after: Option[(Arc[page_layout.Page], page_descriptor.CollectionKind)] = None
     for i in 0 .. count {
         let op = pages.data_row(rows, i)
         if let Some(_) = op.trim {
@@ -113,13 +210,44 @@ fn changes(
         }
         let id: u32 = list.word_be(op.key, 0)
         if held != Some(id) {
-            before = resident_tree(base_root, id)
-            after = resident_tree(root, id)
+            let prefix = list.slice(op.key, 0, 4)
+            before = resident_collection_owned(base_root, prefix)
+            after = resident_collection_owned(root, prefix)
             held = Some(id)
         }
+        if ascending
+            && (i == 0 || list.word_be(pages.data_row(rows, i - 1).key, 0) != id)
+            && (i + 1 == count || list.word_be(pages.data_row(rows, i + 1).key, 0) != id) {
+            if let (
+                Some((before_tree, before_kind)),
+                Some((after_tree, after_kind)),
+            ) = (view before, view after) {
+                match infer_single_change(before_tree, before_kind, after_tree, after_kind) {
+                    InferredNoChange => continue,
+                    InferredAdded => {
+                        let key = list.slice(op.key, 4, list.len(op.key))
+                        list.push(mut out.added, key_hash(id, key, b""))
+                        continue
+                    },
+                    InferredGone => {
+                        let key = list.slice(op.key, 4, list.len(op.key))
+                        list.push(mut out.gone, key_hash(id, key, b""))
+                        continue
+                    },
+                    Fallback => (),
+                }
+            }
+        }
         let key = list.slice(op.key, 4, list.len(op.key))
-        let was = tree_holds(before, key)
-        if was != tree_holds(after, key) {
+        let was = match view before {
+            Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
+            None => false,
+        }
+        let now = match view after {
+            Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
+            None => false,
+        }
+        if was != now {
             if !was {
                 list.push(mut out.added, key_hash(id, key, b""))
             } else if list.len(trims) == 0 || !trimmed(trims, id, key) {
