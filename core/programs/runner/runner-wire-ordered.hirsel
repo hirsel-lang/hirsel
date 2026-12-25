@@ -16,7 +16,7 @@ type WireOrdered: send {
     revoked: Deque[QueueWriting],
     retry_at: Option[u64],
     cross_credits: Map[u64, CreditParts],
-    cross_pre: Map[u64, (u64, u8, u64)],
+    cross_pre: Map[u64, (u64, CrossPreStatus, u64)],
     pending_check: Option[(u64, List[QueueStaged])],
     queued_check: Option[(u64, List[CrossQueueCheckItem])],
     next_check_id: u64,
@@ -665,9 +665,8 @@ fn wire_cross_queue_reply_into(
     let CrossQueueReplyPayload(
         send_id,
         queue_id,
-        kind,
+        pos,
         position,
-        settled_cursor,
         version,
         payload: take payload,
         pre_status,
@@ -681,31 +680,34 @@ fn wire_cross_queue_reply_into(
     }
     let mut returned = take owner_credit
     if prof.enabled() {
-        if kind == CROSS_QPOS_UNNUMBERED {
-            returned.request = prof.word(settled_cursor)
+        if let CrossPosUnnumbered(arrival_id) = pos {
+            returned.request = prof.word(arrival_id)
         }
     }
-    let qpos: QueueOutputPosition = if kind == CROSS_QPOS_NUMBERED {
-        CrossNumbered(queue_id, position)
-    } else if kind == CROSS_QPOS_INVALID {
-        InvalidQueueSend
-    } else {
-        let owner: store.QueueOwner = match queue_port_get(wire.port, send_id) {
-            Some((h, _, _)) => match map.get(queue_handles, h) {
-                Some(qh) => clone(qh.owner),
+    let qpos: QueueOutputPosition = match pos {
+        CrossPosNumbered => CrossNumbered(queue_id, position),
+        CrossPosInvalid => InvalidQueueSend,
+        other => {
+            let owner: store.QueueOwner = match queue_port_get(wire.port, send_id) {
+                Some((h, _, _)) => match map.get(queue_handles, h) {
+                    Some(qh) => clone(qh.owner),
+                    None => store.queue_owner_placeholder(),
+                },
                 None => store.queue_owner_placeholder(),
-            },
-            None => store.queue_owner_placeholder(),
-        }
-        if kind == CROSS_QPOS_UNNUMBERED {
-            Unnumbered(take owner, position)
-        } else if kind == CROSS_QPOS_STATUS {
-            QueueStatus(take owner, position)
-        } else {
-            AlreadySettled(take owner, position, settled_cursor)
-        }
+            }
+            match other {
+                CrossPosUnnumbered(_) => Unnumbered(take owner, position),
+                CrossPosStatus => QueueStatus(take owner, position),
+                CrossPosSettled(cursor) => AlreadySettled(take owner, position, cursor),
+                _ => InvalidQueueSend,
+            }
+        },
     }
-    map.insert(mut wire.cross_pre, send_id, (queue_id, pre_status, pre_fence_epoch))
+    if let Some(status) = pre_status {
+        map.insert(mut wire.cross_pre, send_id, (queue_id, status, pre_fence_epoch))
+    } else {
+        let _ = map.remove(mut wire.cross_pre, send_id)
+    }
     deque.push_back(
         mut wire.staged,
         QueueStaged(
@@ -790,7 +792,7 @@ fn wire_cross_queue_checked(
                         ) => option.unwrap_or(wire_cross_queue(state.retained.claims, h), 0u64),
                         None => 0u64,
                     }
-                    map.insert(mut wire.cross_pre, sid, (qid, CROSS_PRE_ISSUED, wm_fence))
+                    map.insert(mut wire.cross_pre, sid, (qid, CrossPreIssued, wm_fence))
                     deque.push_front(mut wire.staged, take row)
                 },
                 WriteQueueUnit(take revoked) => deque.push_front(mut wire.revoked, take revoked),
@@ -862,12 +864,11 @@ fn wire_ordered_handoff_core(
             }
             let raw = match pre {
                 Some(
-                    (qid, status, fence_ep),
-                ) if status == CROSS_PRE_ISSUED
-                    && wm.durable_version >= row.version
+                    (qid, CrossPreIssued, fence_ep),
+                ) if wm.durable_version >= row.version
                     && wm.owner_fence_epoch == fence_ep
                     && cross_queue_handle_active(work.state.retained, handle, qid) => 1u8,
-                Some((_, status, _)) if status == CROSS_PRE_REVOKED => 2u8,
+                Some((_, CrossPreRevoked, _)) => 2u8,
                 _ => 0u8,
             }
             let fast = cross_fast_gate(mut held, handle, raw)

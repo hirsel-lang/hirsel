@@ -23,6 +23,57 @@ fn serve_input_coalescable(msg: ServeInput) -> bool noalloc {
     }
 }
 
+fn step_ready_rows_mode[C: send, S: send, M](
+    mode: M,
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut shared: WireShared[C],
+    window: operator.Window,
+    time: Clock,
+    tasks: Tasks,
+    pub_to: PublisherPost,
+    to: Sender[ServeInput],
+    socket_config: std.wsock.Config,
+    limit: u64,
+    park_service: scoped[view] fn(mut WireRow[C]) -> S,
+    resume_service: scoped[view] fn(mut WireRow[C], take S),
+    mut queues: ServeRowQueues,
+    mut cross_outbox: Option[ServeCrossOutbox],
+) waits {
+    while let Some(id) = deque.pop_front(mut queues.ready) {
+        step_ready_row_cross(
+            mode,
+            mut owners,
+            mut shared,
+            id,
+            window,
+            time,
+            tasks,
+            pub_to,
+            to,
+            socket_config,
+            limit,
+            park_service,
+            resume_service,
+            mut queues.due,
+            mut queues.wall_due,
+            mut queues.effects,
+            mut queues.ready,
+            mut cross_outbox,
+        )
+    }
+    // One place publish for the credit every row stepped this turn settled.
+    shared_publish_settled(mut shared)
+    if let Some(mut outbox) = cross_outbox {
+        let now = host.mono_ns(time)
+        let _ = flush_cross_turn_batch(mode, mut outbox, now)
+        let _ = drain_pending_pub_cleanup(mut outbox, now)
+        sync_cross_retry_due(outbox, mut queues.due)
+        if outbox.pub_lost {
+            deque.push_back(mut queues.effects, CrossPubClosed)
+        }
+    }
+}
+
 fn serve_rows_cross[C: send, S: send](
     take seed: ServeTransport,
     take lifecycle: Option[ServeDrain],
@@ -109,74 +160,41 @@ fn serve_rows_cross[C: send, S: send](
             )),
             PassingHeld => Ok(RowFlag(passing_held(owners))),
             StepReadyRows => {
-                while let Some(id) = deque.pop_front(mut queues.ready) {
-                    step_ready_row_cross(
-                        (),
-                        mut owners,
-                        mut shared,
-                        id,
-                        window,
-                        time,
-                        tasks,
-                        pub_to,
-                        to,
-                        config.socket,
-                        limit,
-                        park_service,
-                        resume_service,
-                        mut queues.due,
-                        mut queues.wall_due,
-                        mut queues.effects,
-                        mut queues.ready,
-                        mut cross_outbox,
-                    )
-                }
-                // One place publish for the credit every row stepped this turn settled.
-                shared_publish_settled(mut shared)
-                if let Some(mut outbox) = cross_outbox {
-                    let now = host.mono_ns(time)
-                    let _ = flush_cross_turn_batch((), mut outbox, now)
-                    let _ = drain_pending_pub_cleanup(mut outbox, now)
-                    sync_cross_retry_due(outbox, mut queues.due)
-                    if outbox.pub_lost {
-                        deque.push_back(mut queues.effects, CrossPubClosed)
-                    }
-                }
+                step_ready_rows_mode(
+                    (),
+                    mut owners,
+                    mut shared,
+                    window,
+                    time,
+                    tasks,
+                    pub_to,
+                    to,
+                    config.socket,
+                    limit,
+                    park_service,
+                    resume_service,
+                    mut queues,
+                    mut cross_outbox,
+                )
                 Ok(RowDone)
             },
             HistoryReadyRows => {
-                while let Some(id) = deque.pop_front(mut queues.ready) {
-                    step_ready_row_cross(
-                        1u64,
-                        mut owners,
-                        mut shared,
-                        id,
-                        window,
-                        time,
-                        tasks,
-                        pub_to,
-                        to,
-                        config.socket,
-                        limit,
-                        park_service,
-                        resume_service,
-                        mut queues.due,
-                        mut queues.wall_due,
-                        mut queues.effects,
-                        mut queues.ready,
-                        mut cross_outbox,
-                    )
-                }
-                shared_publish_settled(mut shared)
-                if let Some(mut outbox) = cross_outbox {
-                    let now = host.mono_ns(time)
-                    let _ = flush_cross_turn_batch(1u64, mut outbox, now)
-                    let _ = drain_pending_pub_cleanup(mut outbox, now)
-                    sync_cross_retry_due(outbox, mut queues.due)
-                    if outbox.pub_lost {
-                        deque.push_back(mut queues.effects, CrossPubClosed)
-                    }
-                }
+                step_ready_rows_mode(
+                    1u64,
+                    mut owners,
+                    mut shared,
+                    window,
+                    time,
+                    tasks,
+                    pub_to,
+                    to,
+                    config.socket,
+                    limit,
+                    park_service,
+                    resume_service,
+                    mut queues,
+                    mut cross_outbox,
+                )
                 Ok(RowDone)
             },
             DrainTell(retiring) => {
@@ -221,10 +239,9 @@ fn serve_rows_cross[C: send, S: send](
                 for (_, owner_slot) in owners.rows {
                     if let Some(Parked(row, _)) = owner_slot.row {
                         quiet = quiet
-                            && row.transport.hello_seen
-                            && !row.transport.busy
-                            && !row.transport.closing
-                            && row.transport.idle
+                            && row.transport.phase == TransportOpen
+                            && row.transport.write == WriteOpen
+                            && row.transport.activity == TransportIdle
                         continue
                     }
                     quiet = false
@@ -698,8 +715,14 @@ fn serve_rows_cross[C: send, S: send](
                 }
                 Ok(RowDone)
             },
-            DeliverCrossBatch(take ordered, take deliveries) => {
-                deliver_cross_batch(mut owners, mut queues.ready, take ordered, take deliveries)
+            DeliverCrossBatch(take ordered, take deliveries, take blobs) => {
+                deliver_cross_batch(
+                    mut owners,
+                    mut queues.ready,
+                    take ordered,
+                    take deliveries,
+                    take blobs,
+                )
                 Ok(RowDone)
             },
             WakeHeldPostRows => {
@@ -983,7 +1006,7 @@ fn wire_owner_finish[C: send](
 
 // Local updates release their slot on take and queue against the session byte budget.
 fn wire_cross_write_busy[C: send](st: WireRow[C]) -> bool noalloc {
-    st.work.state.retained.cross_unit && st.transport.busy
+    st.work.state.retained.cross_unit && st.transport.write == WriteBusy
 }
 
 // A session with no head never joined and owes the publisher no wake.
@@ -997,7 +1020,7 @@ fn wire_owner_drained[C: send](mut st: WireRow[C]) {
 
 fn wire_owner_pull_mail[C: send](mut st: WireRow[C]) -> bool {
     let output_full = wire_cross_write_busy(st)
-        && !st.transport.closing
+        && !transport_closing(st.transport)
         && (
             deque.len(st.work.state.writes.output.items) != 0u64
                 || option.is_some(st.work.state.writes.transfer)
@@ -1022,7 +1045,7 @@ fn wire_owner_pull_mail[C: send](mut st: WireRow[C]) -> bool {
                 1u64,
             ))
         }
-        st.transport.idle = true
+        st.transport.activity = TransportIdle
         return false
     }
     if took_update && st.work.state.retained.cross_unit && wire_needs_drained_wake(st.work) {
@@ -1101,7 +1124,7 @@ fn wire_take_queued(
 // hands the Front only its public first octet, and a link only its gate.
 fn wire_owner_write[C: send](mut st: WireRow[C], take u: WireUnit) waits {
     let WireUnit(frame: take frame, check: take check, write_ack: write_ack) = take u
-    st.transport.busy = true
+    st.transport.write = WriteBusy
     if let Some(c) = check {
         if !release_load(c.round, c.fence, c.version) {
             st.turn.output.done = Some(box.new(wire_event(Dropped)));
@@ -1347,7 +1370,6 @@ fn wire_service_in_generation[G: send](
         pub_subs: list.new(),
         reset_seen: false,
         holding: false,
-        deferred_subs: list.new(),
         next_sub: 0u64,
         progress: None,
         taken: None,
@@ -1405,7 +1427,7 @@ fn wire_park_service[G: send](mut row: WireRow[WireSession[G]]) -> Option[Parked
     if map.len(calls.local_head_credits) == 0u64 {
         calls.local_head_credits = map.new()
     }
-    let pending = if list.len(calls.launches) != 0u64
+    let pending = if deque.len(calls.launches) != 0u64
         || list.len(calls.pending) != 0u64
         || map.len(calls.held) != 0u64
         || map.len(calls.local_inflight) != 0u64
@@ -1417,9 +1439,6 @@ fn wire_park_service[G: send](mut row: WireRow[WireSession[G]]) -> Option[Parked
         None
     }
     wire_settle_backlog(mut wire_seat)
-    if list.len(wire_seat.deferred_subs) == 0u64 {
-        wire_seat.deferred_subs = list.new()
-    }
     if list.len(wire_seat.subs) == 0u64 {
         wire_seat.subs = list.new()
     }

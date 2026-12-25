@@ -59,20 +59,21 @@ fn new_serve_cross_state(
     let init_orders = PlaceOrder(
         stage: first_l.value.stage,
         closed: first_l.value.closed,
-        finish: false,
+        finish: first_l.value.finish,
         retire: first_l.value.retire,
         parks: first_l.value.parks,
     )
-    let init_drain: Option[DrainWindow] = if first_l.value.drain_deadline != 0u64 {
-        Some(DrainWindow(
-            admission: first_l.value.drain_admission,
-            deadline: first_l.value.drain_deadline,
-        ))
-    } else {
-        None
+    let init_drain: Option[DrainWindow] = match first_l.value.drain {
+        Some(CrossDrainWindow(admission, deadline)) => Some(DrainWindow(admission, deadline)),
+        None => None,
     }
+    let init_phase = first_l.value.phase
     let last_lifecycle_ver = first_l.version
     let _ = take first_l
+    let mut init_status = status_of_image(initial_status)
+    if last_lifecycle_ver > 0u64 {
+        init_status.phase = init_phase
+    }
     let first_p = posted.read(pub_round_reader)
     let init_round = first_p.value.round
     let last_pub_round_ver = first_p.version
@@ -89,7 +90,7 @@ fn new_serve_cross_state(
         local_released: latest.new(arc.new(cached_watermark.durable_version)),
         local_orders: latest.new(arc.new(init_orders)),
         local_drain: latest.new(arc.new(init_drain)),
-        local_status: latest.new(arc.new(status_of_image(initial_status))),
+        local_status: latest.new(arc.new(take init_status)),
         local_rounds: latest.new(arc.new(std.http.ReleaseRound(at: init_round))),
         row_fences: map.new(),
         who_to_row: map.new(),
@@ -139,22 +140,25 @@ fn sync_serve_posted_init(mut cross: ServeCrossState) {
         let next_orders = PlaceOrder(
             stage: got.value.stage,
             closed: got.value.closed,
-            finish: false,
+            finish: got.value.finish,
             retire: got.value.retire,
             parks: got.value.parks,
         )
-        let next_drain: Option[DrainWindow] = if got.value.drain_deadline != 0u64 {
-            Some(DrainWindow(
-                admission: got.value.drain_admission,
-                deadline: got.value.drain_deadline,
-            ))
-        } else {
-            None
+        let next_drain: Option[DrainWindow] = match got.value.drain {
+            Some(CrossDrainWindow(admission, deadline)) => Some(DrainWindow(admission, deadline)),
+            None => None,
         }
+        let next_phase = got.value.phase
         cross.last_lifecycle_ver = got.version
         let _ = take got
         latest.publish(cross.local_orders, arc.new(next_orders))
         latest.publish(cross.local_drain, arc.new(next_drain))
+        let cur_status = latest.read(cross.local_status)
+        if cur_status.phase != next_phase {
+            let mut updated = copy_status(cur_status)
+            updated.phase = next_phase
+            latest.publish(cross.local_status, arc.new(take updated))
+        }
     }
     if let Some(got) = posted.read_if_newer(cross.pub_round_reader, cross.last_pub_round_ver) {
         let at = got.value.round
@@ -301,6 +305,8 @@ type CrossPubBatch: send {
     ordered: List[CrossQueueReplyPayload],
     deliveries: List[CrossOwnerDeliveryPayload],
     delivery_index: Map[u64, u64],
+    blobs: List[Arc[Bytes]],
+    blob_index: Map[Arc[Bytes], u32],
 }
 
 fn new_cross_pub_batch(to_serve: Option[core.Client[HeadToServe]]) -> CrossPubBatch {
@@ -318,6 +324,8 @@ fn new_cross_pub_batch(to_serve: Option[core.Client[HeadToServe]]) -> CrossPubBa
         ordered: list.new(),
         deliveries: list.new(),
         delivery_index: map.new(),
+        blobs: list.new(),
+        blob_index: map.new(),
     )
 }
 
@@ -326,7 +334,9 @@ fn rearm_cross_pub_batch(mut batch: CrossPubBatch, to_serve: Option[core.Client[
         || list.len(batch.room_grants) != 0u64
         || list.len(batch.ordered) != 0u64
         || list.len(batch.deliveries) != 0u64
-        || map.len(batch.delivery_index) != 0u64 {
+        || map.len(batch.delivery_index) != 0u64
+        || list.len(batch.blobs) != 0u64
+        || map.len(batch.blob_index) != 0u64 {
         batch = new_cross_pub_batch(to_serve)
         return
     }
@@ -404,7 +414,7 @@ fn push_cross_delivery(mut batch: CrossPubBatch, row_id: u64, take update: Updat
         list.push(mut encoded_outcomes, encode_cross_delivery_row(take row))
     }
     let encoded_content = match take content {
-        Some(take o) => Some(encode_cross_owe(take o)),
+        Some(take o) => Some(encode_cross_owe(take o, mut batch.blobs, mut batch.blob_index)),
         None => None,
     }
     if let Some(idx) = map.get(batch.delivery_index, row_id) {
@@ -449,22 +459,18 @@ fn push_cross_ordered(
     if option.is_none(batch.to_serve) {
         return
     }
-    let (kind, settled_cursor): (u8, u64) = match take pos {
-        Numbered(_) => (CROSS_QPOS_NUMBERED, 0u64),
-        CrossNumbered(_, _) => (CROSS_QPOS_NUMBERED, 0u64),
+    let cross_pos: CrossQueuePos = match take pos {
+        Numbered(_) => CrossPosNumbered,
+        CrossNumbered(_, _) => CrossPosNumbered,
         // Unnumbered sends have no settled cursor. Only their Head knows the arrival ID.
         Unnumbered(_, _) => if prof.enabled() {
-            (CROSS_QPOS_UNNUMBERED, prof.value(request))
+            CrossPosUnnumbered(prof.value(request))
         } else {
-            (CROSS_QPOS_UNNUMBERED, 0u64)
+            CrossPosUnnumbered(0u64)
         },
-        QueueStatus(_, _) => (CROSS_QPOS_STATUS, 0u64),
-        AlreadySettled(_, _, sc) => (CROSS_QPOS_SETTLED, sc),
-        InvalidQueueSend => (CROSS_QPOS_INVALID, 0u64),
-    }
-    let pre_status = match meta.pre_status {
-        Some(code) => code,
-        None => 255u8,
+        QueueStatus(_, _) => CrossPosStatus,
+        AlreadySettled(_, _, sc) => CrossPosSettled(sc),
+        InvalidQueueSend => CrossPosInvalid,
     }
     list.push(
         mut batch.ordered,
@@ -472,12 +478,11 @@ fn push_cross_ordered(
             row_id: meta.row_id,
             send_id: meta.send_id,
             queue_id: meta.queue_id,
-            kind,
+            pos: cross_pos,
             position: meta.position,
-            settled_cursor,
             version,
             payload: take payload,
-            pre_status,
+            pre_status: meta.pre_status,
             pre_fence_epoch: meta.pre_fence_epoch,
         ),
     )
@@ -532,7 +537,10 @@ fn encode_pub_in_to_cross(take input: PubIn) -> Option[CrossPubIn] {
     }
 }
 
-fn decode_cross_owner_delivery(take d: CrossOwnerDeliveryPayload) -> Update {
+fn decode_cross_owner_delivery(
+    take d: CrossOwnerDeliveryPayload,
+    blobs: List[Arc[Bytes]],
+) -> Update {
     let CrossOwnerDeliveryPayload(
         version,
         content: take content,
@@ -542,7 +550,7 @@ fn decode_cross_owner_delivery(take d: CrossOwnerDeliveryPayload) -> Update {
         ..,
     ) = take d
     let decoded_content = match take content {
-        Some(take c) => Some(decode_cross_owe(take c)),
+        Some(take c) => Some(decode_cross_owe(take c, blobs)),
         None => None,
     }
     let mut decoded_outcomes: List[DeliveryRow] = list.with_capacity(list.len(outcomes))
@@ -682,127 +690,6 @@ fn forward_serve_first_write(
     }
 }
 
-type ServeCoreStart {
-    attach: ServeFrontAttach,
-    wire_config: CrossWireConfig,
-    window: operator.Window,
-    tasks: Tasks,
-    clock: Clock,
-    random: Random,
-    telemetry: Option[Telemetry],
-    limit: u64,
-    app_sockets: u64,
-    sockets_max: u64,
-    shared_routes: Option[(u64, std.http.Config)],
-    proxies: List[std.net.Prefix],
-    target: String,
-    digest: Bytes,
-    handle: u64,
-    rooms: CrossRoomPlan,
-    admission: PlaceAdmission,
-    bind_owner_bytes: u64,
-    has_wire_bind: bool,
-    has_call_grants: bool,
-    has_watch_probes: bool,
-    replace_front: bool,
-    routes_to_readers: bool,
-    store_id: (u64, u64),
-    idle: Option[u64],
-    has_first_write: bool,
-    report: Option[Stderr],
-    links: Option[places.ServingEntry],
-    initial_status: Shared[StatusImage],
-    released_reader: core.Reader[ReleaseWatermark],
-    lifecycle_reader: core.Reader[ServeLifecycle],
-    pub_round_reader: core.Reader[PubRoundState],
-    to_head: core.Client[ServeToHead],
-    to_pub: core.Client[CrossPubIn],
-    to_root: core.Client[ServeLifeEvent],
-    ready: core.Client[ServeReady],
-}
-
-fn serve_core_start[G: send, H: shareable + inert + send](
-    take start: ServeUnitStart[G, H],
-) -> ServeCoreStart {
-    let ServeUnitStart(
-        attach: take attach,
-        wire_config: take wire_config,
-        window,
-        tasks,
-        clock,
-        random,
-        telemetry,
-        limit,
-        app_sockets,
-        sockets_max,
-        shared_routes,
-        proxies: take proxies,
-        target: take target,
-        digest: take digest,
-        handle,
-        rooms: take rooms,
-        admission,
-        bind_owner_bytes,
-        has_wire_bind,
-        has_call_grants,
-        has_watch_probes,
-        replace_front,
-        routes_to_readers,
-        store_id,
-        idle,
-        has_first_write,
-        report,
-        links,
-        initial_status: take initial_status,
-        released_reader: take released_reader,
-        lifecycle_reader: take lifecycle_reader,
-        pub_round_reader: take pub_round_reader,
-        to_head: take to_head,
-        to_pub: take to_pub,
-        to_root: take to_root,
-        ready: take ready,
-        ..,
-    ) = take start
-    ServeCoreStart(
-        attach: take attach,
-        wire_config: take wire_config,
-        window,
-        tasks,
-        clock,
-        random,
-        telemetry,
-        limit,
-        app_sockets,
-        sockets_max,
-        shared_routes,
-        proxies: take proxies,
-        target: take target,
-        digest: take digest,
-        handle,
-        rooms: take rooms,
-        admission,
-        bind_owner_bytes,
-        has_wire_bind,
-        has_call_grants,
-        has_watch_probes,
-        replace_front,
-        routes_to_readers,
-        store_id,
-        idle,
-        has_first_write,
-        report,
-        links,
-        initial_status: take initial_status,
-        released_reader: take released_reader,
-        lifecycle_reader: take lifecycle_reader,
-        pub_round_reader: take pub_round_reader,
-        to_head: take to_head,
-        to_pub: take to_pub,
-        to_root: take to_root,
-        ready: take ready,
-    )
-}
-
 type ServePortSeed {
     to_head: core.Client[ServeToHead],
     to_pub: core.Client[CrossPubIn],
@@ -876,10 +763,6 @@ type ServeLoopSeed {
     drain: ServeDrain,
     sessions: Option[SessionOwners],
     cross_state: ServeCrossState,
-    // Keep dummy channel receivers alive for the duration of `serve_rows_cross`.
-    _dummy_events_rx: Receiver[LifeEvent],
-    _dummy_head_rx: Receiver[HeadInput],
-    _dummy_fronts_to: Sender[Box[PlaceFront]],
 }
 
 type ServeRelayHandles {
@@ -1481,15 +1364,6 @@ cold fn prepare_serve_loop(
         Some((take ports, take task_handle)) => (Some(take ports), Some(take task_handle)),
         None => (None, None),
     }
-    let (
-        dummy_events_to,
-        dummy_events_rx,
-    ): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(1u64)
-    let (dummy_head_to, dummy_head_rx): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
-    let (
-        dummy_fronts_to,
-        dummy_fronts_rx,
-    ): (Sender[Box[PlaceFront]], Receiver[Box[PlaceFront]]) = channel.new(1u64)
     let transport = ServeTransport(
         listener: take listener,
         config: take config,
@@ -1497,7 +1371,7 @@ cold fn prepare_serve_loop(
         tasks,
         clock,
         limit,
-        room_owner_bytes: rooms.owner_bytes,
+        room_owner_bytes: rooms.sizing.owner_bytes,
         bind_owner_bytes,
         proxies: take proxies,
         publisher: take cross_pub,
@@ -1506,11 +1380,9 @@ cold fn prepare_serve_loop(
         only: None,
     )
     let serve_drain = ServeDrain(
-        events: take dummy_events_to,
-        head: take dummy_head_to,
+        in_unit: None,
         replace_front,
         orders: latest.handle(cross_state.local_orders),
-        fronts: take dummy_fronts_rx,
         window: latest.handle(cross_state.local_drain),
         status: latest.handle(cross_state.local_status),
         idle: if !has_app_http {
@@ -1540,9 +1412,6 @@ cold fn prepare_serve_loop(
         drain: take serve_drain,
         sessions: take sessions,
         cross_state: take cross_state,
-        _dummy_events_rx: take dummy_events_rx,
-        _dummy_head_rx: take dummy_head_rx,
-        _dummy_fronts_to: take dummy_fronts_to,
     )
     let relays = ServeRelayHandles(
         h2s_relay: take h2s_relay,
@@ -1775,18 +1644,17 @@ fn run_serve_unit[G: send, H: shareable + inert + send](
     take start: ServeUnitStart[G, H],
     take generations: Option[core.Client[GenerationPort[G, H]]],
 ) -> ServeUnitExit waits {
-    let n_place = start.n_place
-    let reg = match placed(start.place, n_place) {
+    let ServeUnitStart(place, n_place, core: take core_start) = take start
+    let reg = match placed(place, n_place) {
         Ok(take r) => take r,
         Error(_) => {
             // try_send-drop-ok: fresh cap-1 ready reply slot; this is its only send
-            let _ = conn.try_send(start.ready, ServeStartMissing("Serve registration"))
+            let _ = conn.try_send(core_start.ready, ServeStartMissing("Serve registration"))
             return ServeUnitMissing("Serve registration")
         },
     }
     let events_enabled = has_event_entries(reg)
     let allocator = wire_allocator(take reg, n_place)
-    let core_start = serve_core_start(take start)
     let infra = match start_serve_infra(take core_start, None, None) {
         Ok(take started) => take started,
         Error(take exit) => return take exit,
@@ -1854,8 +1722,7 @@ fn run_serve_in_root[G: send, H: shareable + inert + send, A: send](
         grants_for_http: take grants_for_http,
         pool_announce: take pool_announce,
     ) = take job
-    let n_place = start.n_place
-    let core_start = serve_core_start(take start)
+    let ServeUnitStart(place: _, n_place, core: take core_start) = take start
     let mut infra = match start_serve_infra(take core_start, take probe, pub_for_http) {
         Ok(take started) => take started,
         Error(_) => return,

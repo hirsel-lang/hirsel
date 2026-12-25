@@ -113,12 +113,16 @@ type ServeTransport {
     only: Option[u64],
 }
 
-type ServeDrain {
+type InUnitLifecycle {
     events: Sender[LifeEvent],
     head: Sender[HeadInput],
+    fronts: Receiver[Box[PlaceFront]],
+}
+
+type ServeDrain {
+    in_unit: Option[InUnitLifecycle],
     replace_front: bool,
     orders: Latest[PlaceOrder],
-    fronts: Receiver[Box[PlaceFront]],
     window: Latest[Option[DrainWindow]],
     status: Latest[Status],
     idle: Option[u64],
@@ -204,7 +208,7 @@ type ServeRowOp =
     | SeatLink(u64, Option[Bytes], bool)
     | AttachRowCross(u64, Latest[ReleaseWatermark], Latest[Fence])
     | ApplyCrossRoomGrants(u64, u64, List[Option[CrossRoomGrantEntry]])
-    | DeliverCrossBatch(List[CrossQueueReplyPayload], List[CrossOwnerDeliveryPayload])
+    | DeliverCrossBatch(List[CrossQueueReplyPayload], List[CrossOwnerDeliveryPayload], List[Bytes])
     | WakeHeldPostRows
     | QueueCrossPubCleanup(u64, Option[u32])
 
@@ -273,8 +277,10 @@ cold fn await_serve_start(
         if let Error(_) = conn.try_send(cx.to_root, LifePrepared(cx.bound_addr)) {
             return false
         }
-    } else if let Error(_) = channel.send(control.events, ServePrepared) {
-        return false
+    } else if let Some(local) = view control.in_unit {
+        if let Error(_) = channel.send(local.events, ServePrepared) {
+            return false
+        }
     }
     loop {
         task.check_cancel()
@@ -492,8 +498,8 @@ cold fn admit_serve_link(
         idle = false
         if let Some(cx) = view cross_state {
             let _ = conn.send(cx.to_root, LifeIdle(false))
-        } else {
-            let _ = channel.send(control.events, ServeIdle(false))
+        } else if let Some(local) = view control.in_unit {
+            let _ = channel.send(local.events, ServeIdle(false))
         }
     }
     let id = serial
@@ -605,7 +611,9 @@ cold fn admit_serve_arrival(
         if let Some(cx) = view cross_state {
             let _ = conn.send(cx.to_root, LifeIdle(false))
         } else if let Some(control) = lifecycle {
-            let _ = channel.send(control.events, ServeIdle(false))
+            if let Some(local) = view control.in_unit {
+                let _ = channel.send(local.events, ServeIdle(false))
+            }
         }
     }
     let id = serial
@@ -765,6 +773,7 @@ fn serve_rows_head_message(
                     room_grants: take rgs,
                     ordered: take ordered,
                     deliveries: take deliveries,
+                    blobs: take blobs,
                     ..,
                 ),
             ) = decode_cross_released_payload(payload) {
@@ -792,7 +801,7 @@ fn serve_rows_head_message(
                 if list.len(ordered) != 0u64 || list.len(deliveries) != 0u64 {
                     let _ = step_ops(
                         front_fence,
-                        DeliverCrossBatch(take ordered, take deliveries),
+                        DeliverCrossBatch(take ordered, take deliveries, take blobs),
                         mut queues,
                     )?
                 }
@@ -1182,10 +1191,10 @@ fn serve_rows_loop(
             if latest.read(control.orders).retire {
                 retiring = true
             }
-            if option.is_none(cross_state) {
-                if let Ok(take front) = channel.try_receive(control.fronts) {
+            if let Some(local) = view control.in_unit {
+                if let Ok(take front) = channel.try_receive(local.fronts) {
                     replacement = Some(box.unbox(take front))
-                    let _ = channel.send(control.events, FrontTaken)
+                    let _ = channel.send(local.events, FrontTaken)
                 }
             }
         }
@@ -1226,14 +1235,16 @@ fn serve_rows_loop(
                             cx.drain_sent_to_front = false
                             sync_serve_posted_front(mut cx, front_fence)
                         } else if let Some(control) = lifecycle {
-                            let _ = channel.send(
-                                control.head,
-                                HintFront(
-                                    channel.sender(front_fence.responses),
-                                    front_fence.generation,
-                                    true,
-                                ),
-                            )
+                            if let Some(local) = view control.in_unit {
+                                let _ = channel.send(
+                                    local.head,
+                                    HintFront(
+                                        channel.sender(front_fence.responses),
+                                        front_fence.generation,
+                                        true,
+                                    ),
+                                )
+                            }
                         }
                         let (next_taken, next_wait): (Sender[()], Receiver[()]) = channel.new(1u64)
                         front_taken = take next_taken
@@ -1312,8 +1323,8 @@ fn serve_rows_loop(
                     if let Some(cx) = view cross_state {
                         // Root has no other copy of this edge and may never see another.
                         let _ = conn.send(cx.to_root, LifeIdle(idle))
-                    } else {
-                        let _ = channel.send(control.events, ServeIdle(idle))
+                    } else if let Some(local) = view control.in_unit {
+                        let _ = channel.send(local.events, ServeIdle(idle))
                     }
                 }
             }
@@ -1382,13 +1393,13 @@ fn serve_rows_loop(
                             checking_idle = true
                         } else if let Some(cx) = view cross_state {
                             let _ = conn.send(cx.to_root, LifeIdleChecked(Error(Session)))
-                        } else {
-                            idle_vote(control.events, false, Some(Session))
+                        } else if let Some(local) = view control.in_unit {
+                            idle_vote(local.events, false, Some(Session))
                         }
                     } else if let Some(cx) = view cross_state {
                         let _ = conn.send(cx.to_root, LifeIdleChecked(Error(Session)))
-                    } else {
-                        idle_vote(control.events, false, Some(Session))
+                    } else if let Some(local) = view control.in_unit {
+                        idle_vote(local.events, false, Some(Session))
                     }
                 },
                 FrontCut(generation) => {
@@ -1429,7 +1440,9 @@ fn serve_rows_loop(
                             )
                         }
                     } else {
-                        idle_vote(control.events, false, serve_awake(eligible))
+                        if let Some(local) = view control.in_unit {
+                            idle_vote(local.events, false, serve_awake(eligible))
+                        }
                         if !eligible || !serve_closing(lifecycle, time) {
                             let _ = queue_front_output(
                                 front_fence.responses,
@@ -1472,7 +1485,9 @@ fn serve_rows_loop(
                         if let Some(cx) = view cross_state {
                             let _ = conn.send(cx.to_root, LifeIdleChecked(Error(Session)))
                         } else if let Some(control) = lifecycle {
-                            idle_vote(control.events, false, Some(Session))
+                            if let Some(local) = view control.in_unit {
+                                idle_vote(local.events, false, Some(Session))
+                            }
                         }
                     }
                     parked = None

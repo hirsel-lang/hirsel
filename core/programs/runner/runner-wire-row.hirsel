@@ -5,31 +5,88 @@ type WireRowWithWork[C: send, W, T] {
     turn: T,
 }
 
+type TransportHook =
+    Unhooked
+    | HookOpening
+    | HookActive(Box[SessionWork])
+    | HookEndedEmpty
+    | HookEndedActive(Box[SessionWork])
+
+type TransportPhase: key = TransportOpening | TransportOpen | TransportClosing | TransportExpired
+
+type ReadHalfState: key = ReadOpen | ReadProbing | ReadOver | ReadClosed
+
+type WriteHalfState: key = WriteOpen | WriteBusy | WriteClosed
+
+type TransportActivity: key = TransportIdle | TransportRunning
+
 type WireTransport {
     output_seq: prof.Word,
     id: u64,
-    hooked: bool,
-    end_reported: bool,
+    hook: TransportHook,
+    phase: TransportPhase,
+    read: ReadHalfState,
+    write: WriteHalfState,
+    activity: TransportActivity,
     // The session task told this row of the drain, behind every earlier Front Close.
     drain_told: bool,
-    session_work: Option[Box[SessionWork]],
-    ready: bool,
+    service_ready: bool,
     window_lease: Option[CreditEpoch],
-    idle: bool,
     read_have: u64,
     read_lent: u64,
-    probing: bool,
     heard_by: u64,
-    read_over: bool,
-    hello_seen: bool,
     auth_end: Option[u64],
     run: u64,
-    busy: bool,
-    closing: bool,
-    read_closed: bool,
-    write_closed: bool,
-    expired: bool,
     port: RowPort
+}
+
+fn transport_closing(t: WireTransport) -> bool noalloc {
+    t.phase == TransportClosing || t.phase == TransportExpired
+}
+
+fn transport_read_open(t: WireTransport) -> bool noalloc {
+    t.read == ReadOpen || t.read == ReadProbing
+}
+
+fn transport_hooked(t: WireTransport) -> bool noalloc {
+    match view t.hook {
+        Unhooked => false,
+        _ => true,
+    }
+}
+
+fn transport_needs_end_report(t: WireTransport) -> bool noalloc {
+    match view t.hook {
+        HookOpening | HookActive(_) => true,
+        _ => false,
+    }
+}
+
+fn transport_session_id(t: WireTransport) -> Option[SessionId] noalloc {
+    match view t.hook {
+        HookActive(tag) | HookEndedActive(tag) => Some(tag.id),
+        _ => None,
+    }
+}
+
+fn wire_report_ending(
+    mut transport: WireTransport,
+    mut effects: Deque[ServeInput],
+    cause: CloseCause,
+) {
+    match replace(mut transport.hook, Unhooked) {
+        HookOpening => {
+            deque.push_back(mut effects, SessionEnding(transport.id, cause))
+            transport.hook = HookEndedEmpty
+        },
+        HookActive(take work) => {
+            deque.push_back(mut effects, SessionEnding(transport.id, cause))
+            transport.hook = HookEndedActive(take work)
+        },
+        take other => {
+            transport.hook = take other
+        },
+    }
 }
 
 type WireDispatch {
@@ -98,13 +155,23 @@ fn wire_open_parked(mut turn: Option[Box[WireParkedTurn]]) {
     }
 }
 
+type WireOpeningStage =
+    OpeningIdle
+    | OpeningVerified(Box[VerifiedUpgrade])
+    | OpeningDeciding(Box[HelloHeld])
+    | OpeningRefuse(WireOpenRefusal)
+
 type WireOpeningTurn {
-    verified: Option[Box[VerifiedUpgrade]],
-    opening: Option[Box[HelloHeld]],
+    stage: WireOpeningStage,
     lease: Option[std.wsock.Pending],
     hello_at: Option[u64],
-    hello_refusal: Option[WireOpenRefusal],
-    deciding: bool
+}
+
+fn wire_opening_deciding(opening: WireOpeningTurn) -> bool noalloc {
+    match view opening.stage {
+        OpeningDeciding(_) => true,
+        _ => false,
+    }
 }
 
 type WirePending: send {
@@ -143,7 +210,7 @@ type WireOutputTurn {
 type WireDeferredTurn {
     held: Option[Box[WireEvent]],
     held_credit: bool,
-    deferred: List[(Frame, u64, Deque[CreditParts], Option[WireScratch])]
+    deferred: Deque[(Frame, u64, Deque[CreditParts], Option[WireScratch])]
 }
 
 type WireBindingTurn {
@@ -472,12 +539,11 @@ fn deliver_front_guard_probe[C: send, S: send](
 
 fn wire_turn_is_quiet[C: send](turn: WireTurn[C]) -> bool noalloc {
     let opening = view turn.opening
-    if option.is_some(opening.verified)
-        || option.is_some(opening.opening)
-        || option.is_some(opening.lease)
-        || option.is_some(opening.hello_at)
-        || option.is_some(opening.hello_refusal)
-        || opening.deciding {
+    match view opening.stage {
+        OpeningIdle => {},
+        _ => return false,
+    }
+    if option.is_some(opening.lease) || option.is_some(opening.hello_at) {
         return false
     }
     let req = view turn.requests
@@ -500,7 +566,7 @@ fn wire_turn_is_quiet[C: send](turn: WireTurn[C]) -> bool noalloc {
         return false
     }
     let def = view turn.deferred
-    if option.is_some(def.held) || def.held_credit || list.len(def.deferred) != 0u64 {
+    if option.is_some(def.held) || def.held_credit || deque.len(def.deferred) != 0u64 {
         return false
     }
     true
@@ -516,10 +582,9 @@ fn wire_due_is_quiet(due: WireDueTurn) -> bool noalloc {
 
 fn row_is_quiet[C: send](row: WireRow[C]) -> bool noalloc {
     let t = view row.transport
-    t.hello_seen
-        && !t.busy
-        && !t.closing
-        && t.idle
+    t.phase == TransportOpen
+        && t.write == WriteOpen
+        && t.activity == TransportIdle
         && deque.len(row.turn.intake.mail) == 0u64
         && map.len(row.turn.intake.arguments) == 0u64
         && wire_due_is_quiet(row.turn.due)
@@ -602,14 +667,7 @@ fn wire_opening_turn(
     take lease: Option[std.wsock.Pending],
     hello_at: Option[u64],
 ) -> WireOpeningTurn {
-    WireOpeningTurn(
-        verified: None,
-        opening: None,
-        lease: take lease,
-        hello_at: hello_at,
-        hello_refusal: None,
-        deciding: false,
-    )
+    WireOpeningTurn(stage: OpeningIdle, lease: take lease, hello_at: hello_at)
 }
 
 fn wire_requests_turn() -> WireRequestTurn {
@@ -635,7 +693,7 @@ fn wire_output_turn(take first_write: Option[Sender[u64]]) -> WireOutputTurn {
 }
 
 fn wire_deferred_turn() -> WireDeferredTurn {
-    WireDeferredTurn(held: None, held_credit: false, deferred: list.new())
+    WireDeferredTurn(held: None, held_credit: false, deferred: deque.new())
 }
 
 fn wire_binding_turn() -> WireBindingTurn {
@@ -1082,7 +1140,7 @@ fn wire_row_message[C: send](
     payload: Bytes,
     separate: Option[Bytes],
 ) {
-    if transport.read_over {
+    if !transport_read_open(transport) {
         return
     }
     let now = host.mono_ns(shared.clock)
@@ -1145,7 +1203,7 @@ fn wire_row_signal(
     clock: Clock,
     idle_ms: u64,
 ) {
-    if transport.read_over {
+    if !transport_read_open(transport) {
         return
     }
     wire_row_heard_at(mut transport, host.mono_ns(clock), idle_ms)
@@ -1157,7 +1215,9 @@ fn wire_row_signal(
 
 fn wire_row_heard_at(mut transport: WireTransport, now: u64, idle_ms: u64) noalloc {
     transport.read_lent = int.saturating_sub(transport.read_lent, 1u64)
-    transport.probing = false
+    if transport.read == ReadProbing {
+        transport.read = ReadOpen
+    }
     transport.heard_by = std.clock.deadline_after_ms(now, idle_ms)
 }
 
@@ -1167,7 +1227,9 @@ fn wire_transport_read_over(
     why: CloseCause,
     code: u16,
 ) {
-    transport.read_over = true
+    if transport.read != ReadClosed {
+        transport.read = ReadOver
+    }
     deque.push_back(mut intake.mail, wire_event(ReadClosed(why, wire_close_control(code))))
 }
 

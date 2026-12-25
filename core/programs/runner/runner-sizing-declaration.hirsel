@@ -8,14 +8,17 @@ pub opaque type ResolvedSizing: codec + send {
     report: SizeReport,
 }
 
-pub type SizingDeclaration: codec + send {
+pub type OpenSizingDeclaration: codec + send {
     profile: SizeProfile,
     owners: List[SizeDebit],
     ingress: Option[SizeIngressDemand],
     ingress_overrides: SizeIngressOverrides,
     requires: List[SizeRequirement],
-    resolved: Option[ResolvedSizing],
 }
+
+pub type SizingDeclaration: codec + send =
+    OpenSizing(OpenSizingDeclaration)
+    | Resolved(ResolvedSizing)
 
 pub type SizingEvidence: codec + send =
     SizingFit(SizeReport)
@@ -27,56 +30,50 @@ const SIZING_DECLARATION_BYTES: u64 = 1048576u64
 
 pub fn describe_size_plan(plan: SizePlan) -> SizingDeclaration {
     let report = sizing_report(plan)
-    SizingDeclaration(
-        profile: report.root.profile,
-        owners: list.new(),
-        ingress: None,
-        ingress_overrides: no_overrides().ingress,
-        requires: list.new(),
-        resolved: Some(ResolvedSizing(target: string.from(plan.shape.target), report: take report)),
-    )
+    Resolved(ResolvedSizing(target: string.from(plan.shape.target), report: take report))
 }
 
 fn valid_size_declaration(declaration: SizingDeclaration) -> bool {
-    if list.len(declaration.owners) > 4096u64 || list.len(declaration.requires) > 128u64 {
-        return false
-    }
     let mut encoded_max = 0u64
-    if let Some(closed) = view declaration.resolved {
-        let count = list.len(closed.report.root.debits)
-        if count > 8192u64
-            || list.len(closed.report.root.charges) != count
-            || list.len(closed.report.root.pools) > count
-            || list.len(declaration.owners) != 0u64
-            || option.is_some(declaration.ingress)
-            || list.len(declaration.requires) != 0u64
-            || string.byte_len(closed.target) > 1024u64
-            || list.len(closed.report.digest) != 32u64 {
-            return false
-        }
-        encoded_max = count * 40u64 + string.byte_len(closed.target)
-        for owner in closed.report.root.debits {
-            let width = string.byte_len(owner.path)
-            if width == 0u64 || width > 1024u64 {
+    match view declaration {
+        Resolved(closed) => {
+            let count = list.len(closed.report.root.debits)
+            if count > 8192u64
+                || list.len(closed.report.root.charges) != count
+                || list.len(closed.report.root.pools) > count
+                || string.byte_len(closed.target) > 1024u64
+                || list.len(closed.report.digest) != 32u64 {
                 return false
             }
-            encoded_max += width + 48u64
-        }
-    }
-    for owner in declaration.owners {
-        let width = string.byte_len(owner.path)
-        if width == 0u64 || width > 1024u64 {
-            return false
-        }
-        encoded_max += width + 48u64
-    }
-    for input in declaration.requires {
-        let path = string.byte_len(input.path)
-        let width = string.byte_len(input.input)
-        if path == 0u64 || path > 1024u64 || width == 0u64 || width > 1024u64 {
-            return false
-        }
-        encoded_max += path + width + 8u64
+            encoded_max = count * 40u64 + string.byte_len(closed.target)
+            for owner in closed.report.root.debits {
+                let width = string.byte_len(owner.path)
+                if width == 0u64 || width > 1024u64 {
+                    return false
+                }
+                encoded_max += width + 48u64
+            }
+        },
+        OpenSizing(open) => {
+            if list.len(open.owners) > 4096u64 || list.len(open.requires) > 128u64 {
+                return false
+            }
+            for owner in open.owners {
+                let width = string.byte_len(owner.path)
+                if width == 0u64 || width > 1024u64 {
+                    return false
+                }
+                encoded_max += width + 48u64
+            }
+            for input in open.requires {
+                let path = string.byte_len(input.path)
+                let width = string.byte_len(input.input)
+                if path == 0u64 || path > 1024u64 || width == 0u64 || width > 1024u64 {
+                    return false
+                }
+                encoded_max += path + width + 8u64
+            }
+        },
     }
     encoded_max <= SIZING_DECLARATION_BYTES - 1024u64
 }
@@ -162,18 +159,20 @@ pub fn fit_declared_sizing(
     if !valid_size_declaration(declaration) {
         return Error(InvalidField(path: "sizing", reason: "declaration exceeds its bounds"))
     }
-    if let Some(closed) = view declaration.resolved {
-        return verify_size_plan(closed, target, root_limit)
+    match view declaration {
+        Resolved(closed) => verify_size_plan(closed, target, root_limit),
+        OpenSizing(open) => {
+            let has_requires = list.len(open.requires) != 0u64
+            if has_requires && list.len(open.owners) == 0u64 && option.is_none(open.ingress) {
+                return Ok(SizingRequires(clone(open.requires)))
+            }
+            let plan = quote_size_declaration(open, target, root_limit)?
+            if has_requires {
+                return Ok(SizingRequires(clone(open.requires)))
+            }
+            Ok(SizingFit(sizing_report(plan)))
+        },
     }
-    let open = list.len(declaration.requires) != 0u64
-    if open && list.len(declaration.owners) == 0u64 && option.is_none(declaration.ingress) {
-        return Ok(SizingRequires(clone(declaration.requires)))
-    }
-    let plan = quote_size_declaration(declaration, target, root_limit)?
-    if open {
-        return Ok(SizingRequires(clone(declaration.requires)))
-    }
-    Ok(SizingFit(sizing_report(plan)))
 }
 
 pub fn plan_sizing_declaration(
@@ -181,18 +180,21 @@ pub fn plan_sizing_declaration(
     target: String,
     root_limit: u64,
 ) -> Result[SizePlan, SizeError] {
-    if !valid_size_declaration(declaration) || option.is_some(declaration.resolved) {
+    if !valid_size_declaration(declaration) {
         return Error(InvalidField(path: "sizing", reason: "expected a bounded owner declaration"))
     }
-    if list.len(declaration.requires) != 0u64 {
-        let missing = view declaration.requires[0u64]
+    let OpenSizing(open) = view declaration else {
+        return Error(InvalidField(path: "sizing", reason: "expected a bounded owner declaration"))
+    }
+    if list.len(open.requires) != 0u64 {
+        let missing = view open.requires[0u64]
         return Error(NeedsInput(path: string.from(missing.path), input: string.from(missing.input)))
     }
-    quote_size_declaration(declaration, target, root_limit)
+    quote_size_declaration(open, target, root_limit)
 }
 
 fn quote_size_declaration(
-    declaration: SizingDeclaration,
+    open: OpenSizingDeclaration,
     target: String,
     root_limit: u64,
 ) -> Result[SizePlan, SizeError] {
@@ -206,19 +208,15 @@ fn quote_size_declaration(
         bindings: list.new(),
         hooks: list.new(),
         host_entries: list.new(),
-        sizing: Some(clone(declaration)),
+        sizing: Some(OpenSizing(clone(open))),
     )
     let shape = sizing_shape(
         description,
-        SizeBindings(
-            owners: clone(declaration.owners),
-            place: None,
-            ingress: clone(declaration.ingress),
-        ),
+        SizeBindings(owners: clone(open.owners), place: None, ingress: clone(open.ingress)),
     )?
     let mut pins = no_overrides()
-    pins.ingress = clone(declaration.ingress_overrides)
-    fit(sized_as(root_limit, declaration.profile), shape, pins)
+    pins.ingress = clone(open.ingress_overrides)
+    fit(sized_as(root_limit, open.profile), shape, pins)
 }
 
 fn verify_size_plan(
@@ -288,7 +286,10 @@ pub fn check_sizing(input: Bytes, declaration: SizingDeclaration) -> Bytes {
             Error(problem) => Error(sizing_error(problem)),
         },
         Ok((_, None)) => {
-            let mut required: List[SizeRequirement] = clone(declaration.requires)
+            let mut required: List[SizeRequirement] = match view declaration {
+                OpenSizing(open) => clone(open.requires),
+                Resolved(_) => list.new(),
+            }
             list.push(
                 mut required,
                 SizeRequirement(

@@ -1,3 +1,21 @@
+type HistoryOp: codec + send =
+    HistoryOpenOp(u64)
+    | HistoryStatusOp
+    | HistoryReadOp(u64, u64)
+    | HistoryAckOp(u64, u64)
+    | HistoryCloseOp
+
+type HistoryStatus: codec + key + send =
+    HistoryOk
+    | HistoryDenied
+    | HistoryBadRequest
+    | HistoryWrongScope
+    | HistoryWrongActivation
+    | HistoryConflict
+    | HistoryCapacity
+    | HistoryUnavailable
+    | HistoryMissed
+
 type HistoryRequest: codec + send {
     session: u64,
     member: u64,
@@ -5,13 +23,11 @@ type HistoryRequest: codec + send {
     open: u64,
     activation: u64,
     serial: u64,
-    op: u8,
-    value: u64,
-    offset: u64,
+    op: HistoryOp,
 }
 
 type HistoryResponse: codec + send {
-    status: u8,
+    status: HistoryStatus,
     open: u64,
     serial: u64,
     grant: u64,
@@ -21,8 +37,17 @@ type HistoryResponse: codec + send {
     data: Bytes,
 }
 
+type HistoryScope: send {
+    session: u64,
+    member: u64,
+    epoch: u64,
+    open: u64,
+    activation: u64,
+    grant: u64,
+}
+
 type HistoryGrant: send {
-    scope: HistoryRequest,
+    scope: HistoryScope,
     outbox: store.DeskTimeline,
     queries: Option[Box[HistoryReceiver]],
 }
@@ -33,7 +58,7 @@ type HistoryWork: send {
     answer: Sender[HistoryResponse],
 }
 
-fn history_refused(status: u8) -> HistoryResponse {
+fn history_refused(status: HistoryStatus) -> HistoryResponse {
     HistoryResponse(
         status,
         open: 0,
@@ -54,47 +79,49 @@ fn history_control(
     request: HistoryRequest,
     take funded: Option[Box[HistoryGrant]],
 ) -> HistoryResponse {
-    if request.activation != activation || (cutting && request.op != 4) {
-        return history_refused(4)
+    let is_close = match request.op {
+        HistoryCloseOp => true,
+        _ => false,
+    }
+    if request.activation != activation || (cutting && !is_close) {
+        return history_refused(HistoryWrongActivation)
     }
     if request.session == 0 || request.member == 0 || request.epoch == 0 || request.open == 0 {
-        return history_refused(3)
+        return history_refused(HistoryWrongScope)
     }
     if request.serial != 1 {
-        return history_refused(5)
+        return history_refused(HistoryConflict)
     }
-    if request.op == 0 {
-        if desk.timeline_active || request.offset != 0 {
-            return history_refused(5)
+    if let HistoryOpenOp(_) = request.op {
+        if option.is_some(desk.history) {
+            return history_refused(HistoryConflict)
         }
         let Some(take initial) = take funded else {
-            return history_refused(6)
+            return history_refused(HistoryCapacity)
         }
         desk.history = Some(take initial)
-        desk.timeline_active = true
     }
     let scope = match view desk.history {
         Some(active) => active.scope,
-        None => return history_refused(8),
+        None => return history_refused(HistoryUnavailable),
     }
     if scope.open != request.open
         || scope.session != request.session
         || scope.member != request.member
         || scope.epoch != request.epoch {
-        return history_refused(3)
+        return history_refused(HistoryWrongScope)
     }
-    let mut reply = history_refused(0)
+    let mut reply = history_refused(HistoryOk)
     reply.open = request.open
     reply.serial = request.serial
-    if request.op == 4 && request.value == 0 && request.offset == 0 {
+    if is_close {
         desk.history = None
-        desk.timeline_active = false
         return take reply
     }
     if let Some(mut grant) = desk.history {
         return history_pull(mut grant, db, request, take reply)
     }
-    history_refused(8)
+    history_refused(HistoryUnavailable)
 }
 
 fn history_pull(
@@ -104,35 +131,38 @@ fn history_pull(
     take initial: HistoryResponse,
 ) -> HistoryResponse {
     let mut reply = take initial
-    if request.op == 0 {
-        store.desk_timeline_record(mut grant.outbox, db)
-    } else if request.op == 3 {
-        if !store.desk_timeline_ack(mut grant.outbox, request.value, request.offset) {
-            return history_refused(5)
-        }
-    } else if request.op != 2 && (request.op != 1 || request.offset != 0 || request.value != 0) {
-        return history_refused(2)
+    let mut read_req: Option[(u64, u64)] = None
+    match request.op {
+        HistoryOpenOp(_) => store.desk_timeline_record(mut grant.outbox, db),
+        HistoryStatusOp => (),
+        HistoryReadOp(limit, offset) => {
+            read_req = Some((limit, offset))
+        },
+        HistoryAckOp(acked, last) => if !store.desk_timeline_ack(mut grant.outbox, acked, last) {
+            return history_refused(HistoryConflict)
+        },
+        HistoryCloseOp => return history_refused(HistoryBadRequest),
     }
     let (raw, last, missed) = store.desk_timeline_read(grant.outbox)
-    reply.grant = grant.scope.value
+    reply.grant = grant.scope.grant
     reply.total = list.len(raw)
     if list.len(raw) != 0 {
         reply.first = list.word_le(raw, 8)
         reply.last = last
     }
     if missed && list.len(raw) == 0 {
-        reply.status = 9
+        reply.status = HistoryMissed
     }
-    if request.op == 2 {
-        if request.value == 0 || request.value > 65536 || request.offset >= list.len(raw) {
-            return history_refused(2)
+    if let Some((limit, offset)) = read_req {
+        if limit == 0 || limit > 65536 || offset >= list.len(raw) {
+            return history_refused(HistoryBadRequest)
         }
-        let end = order.min(list.len(raw), request.offset + request.value)
-        let copied = bound bytes (end - request.offset + 256) {
-            clone(list.slice(raw, request.offset, end))
+        let end = order.min(list.len(raw), offset + limit)
+        let copied = bound bytes (end - offset + 256) {
+            clone(list.slice(raw, offset, end))
         }
         let Ok(take data) = take copied else {
-            return history_refused(6)
+            return history_refused(HistoryCapacity)
         }
         reply.data = take data
     }
@@ -158,28 +188,40 @@ fn history_exchange(
     body: Bytes,
 ) -> HistoryResponse waits {
     if let DeskCaller(_) = asker {
-        return history_refused(1)
+        return history_refused(HistoryDenied)
     }
     let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
     let Ok(request) = std.codec.decode(codec, body) else {
-        return history_refused(2)
+        return history_refused(HistoryBadRequest)
     }
-    if request.op == 0 && control.room != 0 {
-        return history_refused(5)
+    let open_budget = match request.op {
+        HistoryOpenOp(budget) => Some(budget),
+        _ => None,
     }
-    let room = if request.op == 0 {
-        history_room(request.value)
-    } else {
-        0u64
+    if option.is_some(open_budget) && control.room != 0 {
+        return history_refused(HistoryConflict)
     }
+    let room = match open_budget {
+        Some(budget) => history_room(budget),
+        None => 0u64,
+    }
+    let grant_budget = option.unwrap_or(open_budget, 0u64)
     let response = host_head(
         head,
         scoped fn(take answer: Sender[HistoryResponse]) -> Result[HeadInput, Capacity] {
             let funded = if room > 1024 {
+                let scope = HistoryScope(
+                    session: request.session,
+                    member: request.member,
+                    epoch: request.epoch,
+                    open: request.open,
+                    activation: request.activation,
+                    grant: grant_budget,
+                )
                 let prepared = bound bytes room {
                     box
                         .new(HistoryGrant(
-                        scope: request,
+                        scope,
                         outbox: store.desk_timeline(room - 512 - room / 32 - room / 8),
                         queries: None,
                     ))
@@ -197,12 +239,12 @@ fn history_exchange(
     )
     match take response {
         Some(take reply) => {
-            if request.op == 0 && reply.open == request.open && reply.grant != 0 {
+            if option.is_some(open_budget) && reply.open == request.open && reply.grant != 0 {
                 control.room = room
             }
             take reply
         },
-        None => history_refused(8),
+        None => history_refused(HistoryUnavailable),
     }
 }
 
@@ -217,26 +259,26 @@ fn host_history(
 ) -> HostReply waits {
     let mut reply = if option.is_some(lifecycle_origin(clock)) {
         if ask <= control.last {
-            history_refused(5)
+            history_refused(HistoryConflict)
         } else {
             control.last = ask
             history_exchange(mut control, head, asker, body)
         }
     } else {
-        history_refused(1)
+        history_refused(HistoryDenied)
     }
-    if reply.status == 0 {
+    if let HistoryOk = reply.status {
         let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
         if let Ok(request) = std.codec.decode(codec, body) {
-            if request.op == 0 || request.op == 4 {
-                let open = if request.op == 0 {
-                    request.open
-                } else {
-                    0u64
-                }
+            let next_open: Option[u64] = match request.op {
+                HistoryOpenOp(_) => Some(request.open),
+                HistoryCloseOp => Some(0u64),
+                _ => None,
+            }
+            if let Some(open) = next_open {
                 let markers = history_query_connect(head, open, control.room / 8)
                 if result.is_err(markers) {
-                    reply = history_refused(8)
+                    reply = history_refused(HistoryUnavailable)
                 }
                 let next = match take markers {
                     Ok(take client) => take client,
@@ -247,10 +289,10 @@ fn host_history(
                     (),
                 ) = channel.send(life, HistoryOpen(open, control.room / 32, take next, take done)) {
                     if let Ok(true) = channel.receive(ready) {} else {
-                        reply = history_refused(8)
+                        reply = history_refused(HistoryUnavailable)
                     }
                 } else {
-                    reply = history_refused(8)
+                    reply = history_refused(HistoryUnavailable)
                 }
             }
         }
