@@ -841,6 +841,9 @@ fn resolve_challenge(
     take token: Bytes,
     until: Until,
 ) -> ChallengeLookup waits {
+    if list.is_empty(token) {
+        return ChallengeMissing
+    }
     let Some(held) = view routing else {
         return ChallengeMissing
     }
@@ -867,26 +870,106 @@ fn front_direct_answer(take answer: Bytes, is_head: bool) -> Bytes {
     }
 }
 
-fn challenge_answer(take found: ChallengeLookup) -> Bytes {
-    match take found {
-        ChallengeFound(take body) => {
-            let mut reply: Bytes = clone(
-                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: ",
-            )
-            let mut length = string.new()
-            string.push(mut length, "\(list.len(body))")
-            list.append(mut reply, string.as_bytes(length))
-            list.append(mut reply, b"\r\n\r\n")
-            list.append(mut reply, body)
-            take reply
-        },
-        ChallengeMissing => clone(
-            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+type FrontDirectReply {
+    status: u16,
+    content_type: Option[Bytes],
+    body: Bytes,
+    retry_after: Option[Bytes],
+}
+
+fn front_status_reply(status: u16) -> FrontDirectReply {
+    let retry_after = if status == 429u16 || status == 503u16 {
+        Some(clone(b"1"))
+    } else {
+        None
+    }
+    FrontDirectReply(status, content_type: None, body: list.new(), retry_after)
+}
+
+fn front_place_reply(why: PlaceRefusal) -> FrontDirectReply {
+    match why {
+        RefusedBusy => FrontDirectReply(
+            status: 503u16,
+            content_type: Some(clone(b"application/json")),
+            body: clone(b"{\"refused\":\"place_busy\"}"),
+            retry_after: Some(clone(b"1")),
         ),
-        ChallengeUnavailable => clone(
-            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        RefusedStopped => FrontDirectReply(
+            status: 503u16,
+            content_type: Some(clone(b"application/json")),
+            body: clone(b"{\"refused\":\"place_stopped\"}"),
+            retry_after: Some(clone(b"1")),
+        ),
+        RefusedUnknown => FrontDirectReply(
+            status: 404u16,
+            content_type: Some(clone(b"application/json")),
+            body: clone(b"{\"refused\":\"place_unknown\"}"),
+            retry_after: None,
         ),
     }
+}
+
+fn front_in_doubt_reply() -> FrontDirectReply {
+    FrontDirectReply(
+        status: 502u16,
+        content_type: Some(clone(b"application/json")),
+        body: clone(b"{\"outcome\":\"in_doubt\"}"),
+        retry_after: None,
+    )
+}
+
+fn front_challenge_reply(take found: ChallengeLookup) -> FrontDirectReply {
+    match take found {
+        ChallengeFound(
+            take body,
+        ) => FrontDirectReply(
+            status: 200u16,
+            content_type: Some(clone(b"application/octet-stream")),
+            body: take body,
+            retry_after: None,
+        ),
+        ChallengeMissing => front_status_reply(404u16),
+        ChallengeUnavailable => front_status_reply(503u16),
+    }
+}
+
+fn front_direct_reply_http1(reply: FrontDirectReply) -> Bytes {
+    if option.is_none(reply.content_type) && list.is_empty(reply.body) {
+        let head = string.as_bytes(std.http_writer.refusal_head(reply.status))
+        let tail = b"Connection: close\r\nContent-Length: 0\r\n\r\n"
+        let mut out: Bytes = list.with_capacity(list.len(head) + list.len(tail))
+        list.append(mut out, head)
+        list.append(mut out, tail)
+        return take out
+    }
+    let status_line: String = match reply.status {
+        200u16 => "HTTP/1.1 200 OK\r\n",
+        404u16 => "HTTP/1.1 404 Not Found\r\n",
+        502u16 => "HTTP/1.1 502 Bad Gateway\r\n",
+        503u16 => "HTTP/1.1 503 Service Unavailable\r\n",
+        _ => std.http_writer.refusal_head(reply.status),
+    }
+    let status_bytes = string.as_bytes(status_line)
+    let mut out: Bytes = list.with_capacity(list.len(status_bytes) + 96u64 + list.len(reply.body))
+    list.append(mut out, status_bytes)
+    list.append(mut out, b"Connection: close\r\n")
+    if let Some(ra) = view reply.retry_after {
+        list.append(mut out, b"Retry-After: ")
+        list.append(mut out, ra)
+        list.append(mut out, b"\r\n")
+    }
+    if let Some(ct) = view reply.content_type {
+        list.append(mut out, b"Content-Type: ")
+        list.append(mut out, ct)
+        list.append(mut out, b"\r\n")
+    }
+    list.append(mut out, b"Content-Length: ")
+    let mut length = string.new()
+    string.push(mut length, "\(list.len(reply.body))")
+    list.append(mut out, string.as_bytes(length))
+    list.append(mut out, b"\r\n\r\n")
+    list.append(mut out, reply.body)
+    take out
 }
 
 fn share_front_routing(routing: Option[FrontRouting]) -> Option[FrontRouting] {
@@ -953,22 +1036,30 @@ fn stop_front_place(routing: Option[FrontRouting]) waits {
 
 type FrontTarget = OwnTarget | NoPlaceTarget | PlaceTarget(Bytes, u64) | ChallengeTarget(Bytes)
 
-fn place_target(uri: Bytes) -> FrontTarget {
-    let n = list.len(uri)
+fn acme_http01_token(target: Bytes) -> Option[Bytes] {
     let well_known = b"/.well-known/acme-challenge/"
     let w = list.len(well_known)
-    if n >= w && list.slice(uri, 0u64, w) == well_known {
-        let end = match list.find_byte(uri, w, n, b'?') {
-            Some(at) => at,
-            None => n,
-        }
-        let token: Bytes = clone(list.slice(uri, w, end))
-        return if challenge_token(token) {
-            ChallengeTarget(take token)
-        } else {
-            ChallengeTarget(list.new())
-        }
+    let n = list.len(target)
+    if n < w || list.slice(target, 0u64, w) != well_known {
+        return None
     }
+    let end = match list.find_byte(target, w, n, b'?') {
+        Some(at) => at,
+        None => n,
+    }
+    let token: Bytes = clone(list.slice(target, w, end))
+    if challenge_token(token) {
+        Some(take token)
+    } else {
+        Some(list.new())
+    }
+}
+
+fn place_target(uri: Bytes) -> FrontTarget {
+    if let Some(take token) = acme_http01_token(uri) {
+        return ChallengeTarget(take token)
+    }
+    let n = list.len(uri)
     if n < 6u64 || list.slice(uri, 0u64, 6u64) != b"/place" {
         return OwnTarget
     }
@@ -989,21 +1080,6 @@ fn place_target(uri: Bytes) -> FrontTarget {
 }
 
 type PlaceRefusal = RefusedBusy | RefusedStopped | RefusedUnknown
-
-fn place_refusal(why: PlaceRefusal) -> Bytes {
-    match why {
-        RefusedBusy =>
-            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"refused\":\"place_busy\"}",
-        RefusedStopped =>
-            b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"refused\":\"place_stopped\"}",
-        RefusedUnknown =>
-            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"refused\":\"place_unknown\"}",
-    }
-}
-
-fn place_in_doubt() -> Bytes {
-    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"outcome\":\"in_doubt\"}"
-}
 
 type FrontSentFrames {
     left: u64,

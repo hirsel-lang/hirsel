@@ -697,24 +697,28 @@ fn h3_send_direct_reply(
     mut conn: H3Conn,
     mut ep: quic.Endpoint,
     sid: u64,
-    status: u16,
-    content_type: Option[Bytes],
-    body: Bytes,
-    retry_after: Option[Bytes],
+    reply: FrontDirectReply,
 ) {
     let Some(take held) = map.remove(mut conn.streams, sid) else {
         return
     }
     let s = take held
-    let fields = h3_status_fields(content_type, list.len(body), retry_after)
+    let fields = h3_status_fields(reply.content_type, list.len(reply.body), reply.retry_after)
     let end = if s.is_head {
         0u64
     } else {
-        list.len(body)
+        list.len(reply.body)
     }
     if let Error(
         _,
-    ) = h3.finish_with(mut conn.h3, mut ep, s.id, status, fields, list.slice(body, 0u64, end)) {
+    ) = h3.finish_with(
+        mut conn.h3,
+        mut ep,
+        s.id,
+        reply.status,
+        fields,
+        list.slice(reply.body, 0u64, end),
+    ) {
         let _ = h3.reset_stream(mut conn.h3, mut ep, s.id, h3.wire.H3_INTERNAL_ERROR)
     }
     h3_drop_stream(mut conn, mut ep, take s)
@@ -897,7 +901,7 @@ fn h3_open_stream(
         Error(status) => {
             let s = h3_new_stream(id, false, H3StreamDirect, None)
             h3_insert_stream(mut conn, take s)
-            h3_send_direct_reply(mut conn, mut m.ep, sid, status, None, b"", None)
+            h3_send_direct_reply(mut conn, mut m.ep, sid, front_status_reply(status))
             return
         },
     }
@@ -912,15 +916,7 @@ fn h3_open_stream(
         Error(status) => {
             let s = h3_new_stream(id, false, H3StreamDirect, None)
             h3_insert_stream(mut conn, take s)
-            h3_send_direct_reply(
-                mut conn,
-                mut m.ep,
-                sid,
-                status,
-                None,
-                b"",
-                front_mux_retry_after(status),
-            )
+            h3_send_direct_reply(mut conn, mut m.ep, sid, front_status_reply(status))
             return
         },
     }
@@ -942,14 +938,29 @@ fn h3_open_stream(
     let is_head = method == b"HEAD"
     let chunked_req = !end_stream && !has_content_length
     let accepted = host.mono_ns(m.clock)
-    let target = edge_policy_target(accepted_policy.target, path)
-    let inert = place_relay_inert(target)
-    let mut http1_head = take http1_head
-    if front_filter_request(mut http1_head, fields, accepted_policy, inert) == HeadRefused {
-        let EdgeRequestPolicy(guard: take guard, ..) = take accepted_policy
+    let policy: Option[EdgeRequestPolicy] = Some(take accepted_policy)
+    let target = edge_front_target(policy, path)
+    if let Some(status) = front_target_refused(target) {
+        let Some(EdgeRequestPolicy(guard: take guard, ..)) = take policy else {
+            return
+        }
         let s = h3_new_stream(id, is_head, H3StreamDirect, take guard)
         h3_insert_stream(mut conn, take s)
-        h3_send_direct_reply(mut conn, mut m.ep, sid, 400u16, None, b"", None)
+        h3_send_direct_reply(mut conn, mut m.ep, sid, front_status_reply(status))
+        return
+    }
+    let inert = place_relay_inert(target)
+    let mut http1_head = take http1_head
+    if front_filter_request_opt(mut http1_head, fields, policy, inert) == HeadRefused {
+        let Some(EdgeRequestPolicy(guard: take guard, ..)) = take policy else {
+            return
+        }
+        let s = h3_new_stream(id, is_head, H3StreamDirect, take guard)
+        h3_insert_stream(mut conn, take s)
+        h3_send_direct_reply(mut conn, mut m.ep, sid, front_status_reply(400u16))
+        return
+    }
+    let Some(take accepted_policy) = take policy else {
         return
     }
     match take target {
@@ -957,27 +968,14 @@ fn h3_open_stream(
             let EdgeRequestPolicy(guard: take guard, ..) = take accepted_policy
             let s = h3_new_stream(id, is_head, H3StreamDirect, take guard)
             h3_insert_stream(mut conn, take s)
-            let (
-                status,
-                take ct,
-                take body,
-                take retry,
-            ) = front_mux_resolve_challenge(m.routing, take token, m.clock)
-            h3_send_direct_reply(mut conn, mut m.ep, sid, status, ct, body, retry)
+            let reply = front_mux_resolve_challenge(m.routing, take token, m.clock)
+            h3_send_direct_reply(mut conn, mut m.ep, sid, reply)
         },
         NoPlaceTarget => {
             let EdgeRequestPolicy(guard: take guard, ..) = take accepted_policy
             let s = h3_new_stream(id, is_head, H3StreamDirect, take guard)
             h3_insert_stream(mut conn, take s)
-            h3_send_direct_reply(
-                mut conn,
-                mut m.ep,
-                sid,
-                404u16,
-                Some(b"application/json"),
-                b"{\"refused\":\"place_unknown\"}",
-                None,
-            )
+            h3_send_direct_reply(mut conn, mut m.ep, sid, front_place_reply(RefusedUnknown))
         },
         OwnTarget => {
             let opening = front_mux_opening(
@@ -1203,8 +1201,7 @@ fn h3_finish_place_stream(
     }
     if !h3_headers_sent(s.resp) {
         map.insert(mut conn.streams, sid, take s)
-        let (status, kind, body, retry) = mux_leg_answer(end)
-        h3_send_direct_reply(mut conn, mut ep, sid, status, kind, body, retry)
+        h3_send_leg_answer(mut conn, mut ep, sid, end)
         return
     }
     let mut ended = true

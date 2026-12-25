@@ -520,17 +520,21 @@ fn h2_send_direct_reply(
     mut pool: h2.engine.StreamPool,
     mut scratch: h2.engine.Scratch,
     stream_id: u32,
-    status: u16,
-    content_type: Option[Bytes],
-    body: Bytes,
-    retry_after: Option[Bytes],
+    reply: FrontDirectReply,
 ) {
     let is_head = match map.get(conn.streams, stream_id) {
         Some(s) => s.is_head,
         None => false,
     }
-    let end_stream = is_head || list.len(body) == 0u64
-    let Ok(fields) = h2_status_fields(status, content_type, list.len(body), retry_after) else {
+    let end_stream = is_head || list.len(reply.body) == 0u64
+    let Ok(
+        fields,
+    ) = h2_status_fields(
+        reply.status,
+        reply.content_type,
+        list.len(reply.body),
+        reply.retry_after,
+    ) else {
         let _ = h2.engine.reset(mut conn.c, mut pool, stream_id, Internal, mut conn.out)
         h2_retire_stream(mut conn, mut pool, stream_id)
         return
@@ -566,7 +570,7 @@ fn h2_send_direct_reply(
                 body_sent: 0u64,
                 resp_buf: list.new(),
                 gzip: None,
-                send_buf: clone(body),
+                send_buf: clone(reply.body),
                 send_pos: 0u64,
                 receipts: deque.new(),
             ),
@@ -839,10 +843,7 @@ fn h2_open_stream(
                 mut pool,
                 mut scratch,
                 stream_id,
-                status,
-                None,
-                b"",
-                None,
+                front_status_reply(status),
             )
             return
         },
@@ -871,10 +872,7 @@ fn h2_open_stream(
                 mut pool,
                 mut scratch,
                 stream_id,
-                status,
-                None,
-                b"",
-                front_mux_retry_after(status),
+                front_status_reply(status),
             )
             return
         },
@@ -907,37 +905,22 @@ fn h2_open_stream(
     let chunked_req = !end_stream && !has_content_length
     let accepted = host.mono_ns(clock)
     let target = edge_front_target(policy, path)
+    if let Some(status) = front_target_refused(target) {
+        h2_send_direct_reply(mut conn, mut pool, mut scratch, stream_id, front_status_reply(status))
+        return
+    }
     let inert = place_relay_inert(target)
     let mut http1_head = take http1_head
-    let rewrite = match view policy {
-        Some(p) => front_filter_request(mut http1_head, fields, p, inert),
-        None if inert => edge_rewrite_head(mut http1_head, fields, inert_relay_state_field, b""),
-        None => HeadKept,
-    }
-    if rewrite == HeadRefused {
-        h2_send_direct_reply(mut conn, mut pool, mut scratch, stream_id, 400u16, None, b"", None)
+    if front_filter_request_opt(mut http1_head, fields, policy, inert) == HeadRefused {
+        h2_send_direct_reply(mut conn, mut pool, mut scratch, stream_id, front_status_reply(400u16))
         return
     }
     match take target {
         ChallengeTarget(take token) => {
             let dummy = h2_new_stream(stream_id, StreamDirect, is_head, chunked_req, end_stream)
             h2_insert_stream(mut conn, take dummy)
-            let (
-                status,
-                take ct,
-                take body,
-                take retry,
-            ) = front_mux_resolve_challenge(routing, take token, clock)
-            h2_send_direct_reply(
-                mut conn,
-                mut pool,
-                mut scratch,
-                stream_id,
-                status,
-                ct,
-                body,
-                retry,
-            )
+            let reply = front_mux_resolve_challenge(routing, take token, clock)
+            h2_send_direct_reply(mut conn, mut pool, mut scratch, stream_id, reply)
         },
         NoPlaceTarget => {
             let dummy = h2_new_stream(stream_id, StreamDirect, is_head, chunked_req, end_stream)
@@ -947,10 +930,7 @@ fn h2_open_stream(
                 mut pool,
                 mut scratch,
                 stream_id,
-                404u16,
-                Some(b"application/json"),
-                b"{\"refused\":\"place_unknown\"}",
-                None,
+                front_place_reply(RefusedUnknown),
             )
         },
         OwnTarget => {
@@ -1084,8 +1064,7 @@ fn h2_send_leg_answer(
     sid: u32,
     end: MuxLegEnd,
 ) {
-    let (status, kind, body, retry) = mux_leg_answer(end)
-    h2_send_direct_reply(mut conn, mut pool, mut scratch, sid, status, kind, body, retry)
+    h2_send_direct_reply(mut conn, mut pool, mut scratch, sid, front_mux_leg_reply(end))
 }
 
 fn h2_on_wire_reset(
@@ -2126,15 +2105,12 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
                         },
                         PlaceUnknown => {
                             map.insert(mut conn.streams, sid, take s)
-                            h2_send_direct_reply(
+                            h2_send_leg_answer(
                                 mut conn,
                                 mut h2p.pool,
                                 mut h2p.scratch,
                                 sid,
-                                404u16,
-                                Some(b"application/json"),
-                                b"{\"refused\":\"place_unknown\"}",
-                                None,
+                                MuxLegUnknown,
                             )
                         },
                     }
