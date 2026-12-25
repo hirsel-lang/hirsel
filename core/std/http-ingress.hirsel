@@ -185,7 +185,8 @@ type ConnectionStart[S: send, P: shareable + send]: send {
     first: bool,
     stop: Option[DrainSignal],
     completion: Completion,
-    reuse: Option[Reuse[S]],
+    shared_date: Latest[http_writer.DateCache],
+    warm_worker: bool,
     request_done: Option[fn(S, RequestEnd) waits]
 }
 
@@ -242,6 +243,8 @@ fn shared_connection[S: shareable + send](
     take opening: Box[ConnectionStart[S, ()]],
     take state: Arc[S],
     take parked: Option[Sender[(u64, Arc[S])]],
+    mut cached_pool: Option[ConnPool[S]],
+    mut cached_worker: Option[HandlerWorker[S, Arc[S]]],
 ) waits {
     let run: fn(
         mut Job[S],
@@ -258,6 +261,8 @@ fn shared_connection[S: shareable + send](
         take unbound,
         mut context,
         take parked,
+        mut cached_pool,
+        mut cached_worker,
         run,
         DirectCall(run: direct_shared),
         notify,
@@ -269,6 +274,8 @@ fn owned_connection[S: send](
     take opening: Box[ConnectionStart[S, ()]],
     take state: Box[S],
     take parked: Option[Sender[(u64, Box[S])]],
+    mut cached_pool: Option[ConnPool[S]],
+    mut cached_worker: Option[HandlerWorker[S, Box[S]]],
 ) waits {
     let run: fn(
         mut Job[S],
@@ -285,6 +292,8 @@ fn owned_connection[S: send](
         take unbound,
         mut context,
         take parked,
+        mut cached_pool,
+        mut cached_worker,
         run,
         DirectCall(run: direct_owned),
         notify,
@@ -372,6 +381,7 @@ fn begin_exchange(
 // Apart from the loop, so the record's fields take no room on a waiting connection's stack.
 cold fn open_wire(
     take input: Arc[Bytes],
+    take scratch: Bytes,
     take r: ReadHalf,
     take w: WriteHalf,
     c: Clock,
@@ -387,7 +397,7 @@ cold fn open_wire(
         input_at: 0,
         reader: take r,
         writer: take w,
-        scratch: list.new(),
+        scratch: take scratch,
         scratch_at: 0,
         decoder: decoder_for(Empty, 0, 0, cfg.body_max, cfg.head_max, cfg.fields_max),
         accepts_trailers: false,
@@ -418,24 +428,49 @@ cold fn open_wire(
     ))
 }
 
+const KEEP_BUFFER_MAX: u64 = 4096
+
+fn stash_buffers[S: send](mut pool: ConnPool[S], take input: Arc[Bytes], take scratch: Bytes) {
+    let mut kept_input = take input
+    let keep_input = match arc.with_unique(
+        mut kept_input,
+        scoped fn(mut buf: Bytes) -> bool {
+            if list.capacity(buf) <= KEEP_BUFFER_MAX {
+                list.clear(mut buf)
+                true
+            } else {
+                false
+            }
+        },
+    ) {
+        Some(ok) => ok,
+        None => false,
+    }
+    if keep_input {
+        pool.input = Some(take kept_input)
+    }
+    let mut kept_scratch = take scratch
+    if list.capacity(kept_scratch) != 0 && list.capacity(kept_scratch) <= KEEP_BUFFER_MAX {
+        list.clear(mut kept_scratch)
+        pool.scratch = take kept_scratch
+    }
+}
+
 // How long an idle connection keeps its task, and with it the bytes reserved for its handler.
 fn rest_ms(
     idle_set: Option[u64],
     note: Option[http_diagnostics.Note],
     desk: Option[http_desk.Desk],
-    just_served: bool,
 ) -> Option[u64] noalloc {
     if option.is_none(idle_set) || option.is_some(note) {
         return None
-    }
-    if just_served {
-        return Some(0)
     }
     Some(
         match desk {
             Some(d) => match http_desk.room(d) {
                 Ample => REST_MS,
                 Scarce => SHORT_REST_MS,
+                Crowded => 0,
                 Spent => 0,
             },
             None => REST_MS,
@@ -444,7 +479,7 @@ fn rest_ms(
 }
 
 // Gives an idle connection's socket to the idle set, or gives the connection back.
-cold fn rest[E: send](
+cold fn rest[S: send, E: send](
     take b: Box[WireBody],
     cfg: Config,
     set: u64,
@@ -452,11 +487,14 @@ cold fn rest[E: send](
     mut state: Option[E],
     parked: Option[Sender[(u64, E)]],
     mut completion: Completion,
+    mut pool: ConnPool[S],
+    warm_worker: bool,
 ) -> Option[Box[WireBody]] {
     let WireBody(
         input: take input,
         reader: take r,
         writer: take w,
+        scratch: take scratch,
         clock: c,
         stop: take stop,
         read_control: take control,
@@ -474,6 +512,9 @@ cold fn rest[E: send](
                         // supervisor already exited and dropping the returned state cleans it.
                         let _ = channel.try_send(tx, (slot, take held))
                     }
+                    if warm_worker {
+                        stash_buffers(mut pool, take input, take scratch)
+                    }
                     completion.slot = RestedChild(slot)
                     return None
                 },
@@ -485,6 +526,7 @@ cold fn rest[E: send](
     }
     Some(open_wire(
         take input,
+        take scratch,
         take reader,
         take writer,
         c,
@@ -524,23 +566,30 @@ cold fn refuse_batch(
 }
 
 // Apart from the loop, so the halves take no room on a waiting connection's stack.
-cold fn close_wire(
+cold fn close_wire[S: send](
     take b: Box[WireBody],
     desk: Option[http_desk.Desk],
     // The client ended its side while its server was looking for clients that leave.
     ended_early: bool,
     reported: bool,
     linger_ms: Option[u64],
+    mut pool: ConnPool[S],
+    warm_worker: bool,
 ) waits {
     let WireBody(
+        input: take input,
         reader: take r,
         writer: take w,
+        scratch: take scratch,
         clock: c,
         stop: take stop,
         read_control: take control,
         turn,
         ..,
     ) = box.unbox(take b)
+    if warm_worker {
+        stash_buffers(mut pool, take input, take scratch)
+    }
     let mut reader = take r
     let mut writer = take w
     if let Some(d) = desk {
@@ -615,6 +664,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     take binding: Option[HeadState[P, X, C, E]],
     mut context: Option[C],
     take parked: Option[Sender[(u64, E)]],
+    mut cached_pool: Option[ConnPool[S]],
+    mut cached_worker: Option[HandlerWorker[S, E]],
     invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
     direct: DirectCall[S, E],
     notify: fn(fn(S, RequestEnd) waits, E, RequestEnd) waits,
@@ -641,7 +692,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         first: unanswered,
         stop: take signal,
         completion: take own_completion,
-        reuse: take storage,
+        shared_date: take shared_date,
+        warm_worker,
         request_done,
     ) = box.unbox(take opening)
     let mut load = http_desk.new_turn(accepted)
@@ -654,16 +706,32 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         return
     }
     let mut note: Option[http_diagnostics.Note] = None
-    // Grow the input once between exchanges, before spending handler or output allowances.
-    let input: Bytes = list.with_capacity(order.min(INPUT_START, input_max(cfg)))
-    let mut just_woke = !unanswered && option.is_some(storage)
-    let mut park_after_reply = false
+    let mut pool: ConnPool[S] = match replace(mut cached_pool, None) {
+        Some(take kept) => take kept,
+        None => ConnPool(
+            head: None,
+            idle: None,
+            claim_rx: None,
+            segments: None,
+            matched: None,
+            start: None,
+            input: None,
+            scratch: list.new(),
+        ),
+    }
+    let wire_input = match replace(mut pool.input, None) {
+        Some(take kept) => take kept,
+        None => arc.new(list.with_capacity(order.min(INPUT_START, input_max(cfg)))),
+    }
+    let wire_scratch = replace(mut pool.scratch, list.new())
+    let mut just_woke = !unanswered
     let mut first = unanswered
     let mut idle_set = offered_set
     let mut current_source = charged
     let mut start = accepted
     let mut batch: u64 = 0
-    let mut date = http_writer.date_cache()
+    let mut date = http_writer.copy_date(latest.read(shared_date))
+    let mut date_until = http_writer.date_until(date)
     let notice = match view exchange_target {
         Some(t) => Some(exchange_notice_copy(t.notice)),
         None => None,
@@ -674,7 +742,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         slot: slot,
     )
     let mut b = open_wire(
-        arc.new(take input),
+        take wire_input,
+        take wire_scratch,
         take r,
         take w,
         c,
@@ -693,24 +762,11 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     // What the input's block holds while a receive has the input.
     let mut spare: Bytes = list.new()
     let mut moved: Option[SocketMove] = None
-    let mut worker: Option[HandlerWorker[S, E]] = None
-    let (take cached, take save) = match take storage {
-        Some(Reuse(saved: take kept, save: take tx)) => (take kept, Some(take tx)),
-        None => (None, None),
-    }
-    let mut pool: ConnPool[S] = match take cached {
-        Some(take kept) => take kept,
-        None => ConnPool(
-            head: None,
-            idle: None,
-            claim_rx: None,
-            segments: None,
-            matched: None,
-            start: None,
-        ),
-    }
-    if let Some(mut idle) = pool.idle {
+    let mut worker: Option[HandlerWorker[S, E]] = replace(mut cached_worker, None)
+    if let Some(take kept_idle) = replace(mut pool.idle, None) {
+        let mut idle = take kept_idle
         idle.job.control.slot = slot
+        pool.idle = Some(take idle)
     }
     loop {
         let fresh = b.input_at == list.len(b.input)
@@ -741,7 +797,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     first,
                     start,
                     cfg,
-                    rest_ms(idle_set, note, desk, park_after_reply),
+                    rest_ms(idle_set, note, desk),
                     mut pool.claim_rx,
                 )
                 spare = trade_input(mut b.input, take input)
@@ -760,9 +816,22 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 }
                 let Some(
                     take kept,
-                ) = rest(take b, cfg, set, end, mut state, parked, mut completion) else {
+                ) = rest(
+                    take b,
+                    cfg,
+                    set,
+                    end,
+                    mut state,
+                    parked,
+                    mut completion,
+                    mut pool,
+                    warm_worker,
+                ) else {
                     pool.head = Some(take hb)
-                    save_pool(save, take pool)
+                    save_pool(mut cached_pool, take pool, warm_worker)
+                    if warm_worker {
+                        cached_worker = take worker
+                    }
                     return
                 }
                 b = take kept
@@ -951,6 +1020,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             mut completion.trace,
             mut pool,
             mut worker,
+            warm_worker,
             just_woke,
             turn,
             policy,
@@ -970,6 +1040,16 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             mut note,
             mut moved,
         )
+        if http_writer.date_until(date) != date_until {
+            date_until = http_writer.date_until(date)
+            if let Ok(take published) = (
+                bound bytes 128 {
+                    arc.new(date)
+                }
+            ) {
+                latest.publish(shared_date, take published)
+            }
+        }
         b = take restored
         let step = match decision {
             BudgetRefused(reason) => {
@@ -1172,8 +1252,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             let _ = list.append(mut input, list.slice(b.scratch, b.scratch_at, list.len(b.scratch)))
             let _ = trade_input(mut b.input, take input)
         }
-        // After a wake, park again unless the next request has already arrived.
-        park_after_reply = just_woke
         just_woke = false
         first = false
         batch += 1
@@ -1197,8 +1275,13 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         } else {
             Some(cfg.linger_ms)
         },
+        mut pool,
+        warm_worker,
     )
-    save_pool(save, take pool)
+    save_pool(mut cached_pool, take pool, warm_worker)
+    if warm_worker {
+        cached_worker = take worker
+    }
     if let Some(take report) = take note {
         let _ = channel.send(reports, take report)
     }
@@ -1406,23 +1489,18 @@ fn change_source(inbox: Sender[ConnectionSignal], slot: u64, ip: Ip) -> bool wai
     }
 }
 
-type Reuse[S: send]: send {
-    saved: Option[ConnPool[S]],
-    save: Sender[ConnPool[S]]
-}
-
-fn save_pool[S: send](save: Option[Sender[ConnPool[S]]], take kept: ConnPool[S]) {
-    if let Some(tx) = save {
+fn save_pool[S: send](mut cached: Option[ConnPool[S]], take kept: ConnPool[S], warm: bool) {
+    if warm {
         let mut pool = take kept
         pool.claim_rx = None
         pool.start = None
         if option.is_some(pool.matched) {
             pool.matched = None
-            let kept_segments = option.unwrap(replace(mut pool.segments, None))
-            pool.segments = router.rest_segments(take kept_segments)
+            if let Some(take kept_segments) = replace(mut pool.segments, None) {
+                pool.segments = router.rest_segments(take kept_segments)
+            }
         }
-        // try_send-drop-ok: the worker retrieves its own storage after run returns.
-        let _ = channel.try_send(tx, take pool)
+        cached = Some(take pool)
     }
 }
 
@@ -1448,43 +1526,76 @@ type ConnectionWorkers[T: send] {
     free: List[u64]
 }
 
-// One readiness batch, independent of the number of parked sockets.
-const WARM_CONNECTIONS: u64 = 64
+const WARM_CONNECTIONS: u64 = 320
 
-const WARM_BYTES: u64 = 16384
+const WARM_BYTES: u64 = 32768
+
+const WARM_IDLE_MS: u64 = 250
 
 fn connection_workers[T: send](
     slots: u64,
+    room: u64,
+    has_idle_set: bool,
     task_bytes: u64,
     state_bytes: u64,
     complete: u64,
 ) -> ConnectionWorkers[T] {
-    let count = order.min(WARM_CONNECTIONS, slots)
-    let per_slot = int.saturating_add(task_bytes, int.saturating_add(state_bytes, complete))
-    let needed = int.saturating_mul(slots, per_slot)
     let extra = int.saturating_add(
         option.unwrap(charge.channel(bytes[T], 1)),
         option.unwrap(charge.channel(bytes[()], 1)),
     )
     let held = int.saturating_add(extra, WARM_BYTES + bytes[ConnectionWorker[T]] + bytes[u64])
-    let spare = int.saturating_mul(
-        count,
-        int.saturating_add(held, option.unwrap(charge.task(bytes[()], 0))),
-    )
-    let keep = if let Error(_) = (bound bytes int.saturating_add(needed, spare) {}) {
-        0u64
+    let per_worker = int.saturating_add(held, option.unwrap(charge.task(bytes[()], 0)))
+    let keep = if has_idle_set && room < slots {
+        let count = order.min(WARM_CONNECTIONS, room / 8)
+        let spare = int.saturating_mul(count, per_worker)
+        if count != 0 && result.is_ok(bound bytes spare {}) {
+            count
+        } else {
+            0u64
+        }
     } else {
-        count
+        let count = order.min(WARM_CONNECTIONS, slots)
+        let per_slot = int.saturating_add(task_bytes, int.saturating_add(state_bytes, complete))
+        let needed = int.saturating_mul(slots, per_slot)
+        let spare = int.saturating_mul(count, per_worker)
+        if let Error(_) = (bound bytes int.saturating_add(needed, spare) {}) {
+            0u64
+        } else {
+            count
+        }
     }
     ConnectionWorkers(workers: list.with_capacity(keep), free: list.with_capacity(keep))
 }
 
-fn connection[S: send, E: send, P: shareable + send](
+fn drain_warm_workers[T: send](mut cache: ConnectionWorkers[T]) waits {
+    if list.len(cache.workers) == 0 || list.len(cache.free) != list.len(cache.workers) {
+        return
+    }
+    list.clear(mut cache.free)
+    while let Some(take w) = list.pop(mut cache.workers) {
+        let ConnectionWorker(submit: take submit, ready: _, idle: take idle) = take w
+        drop(take submit)
+        if let Some(take child) = take idle {
+            let _ = task.join(take child)
+        }
+    }
+}
+
+fn connection[S: send, E: send, P: shareable + send, W](
     take first: ConnectionJob[S, E, P],
-    run: fn(take Box[ConnectionStart[S, P]], take E, take Option[Sender[(u64, E)]]) waits,
+    run: fn(
+        take Box[ConnectionStart[S, P]],
+        take E,
+        take Option[Sender[(u64, E)]],
+        mut Option[ConnPool[S]],
+        mut Option[W],
+    ) waits,
     take queue: Option[ConnectionQueue[ConnectionJob[S, E, P]]],
     allowance: u64,
 ) waits {
+    let mut kept_pool: Option[ConnPool[S]] = None
+    let mut kept_worker: Option[W] = None
     let Some(take q) = take queue else {
         let ConnectionJob(
             opening: take opening,
@@ -1494,31 +1605,24 @@ fn connection[S: send, E: send, P: shareable + send](
         if let Some(desk) = view opening.desk {
             http_desk.started(desk)
         }
-        run(box.new(take opening), take state, take parked)
+        run(box.new(take opening), take state, take parked, mut kept_pool, mut kept_worker)
         return
     }
     let mut job = take first
-    let (tx, rx): (Sender[ConnPool[S]], Receiver[ConnPool[S]]) = channel.new(1)
     loop {
         let ConnectionJob(opening: take start, state: take state, parked: take parked) = take job
         let mut opening = take start
-        opening
-            .reuse = Some(Reuse(
-            saved: result.ok(channel.try_receive(rx)),
-            save: channel.sender(tx),
-        ))
+        opening.warm_worker = true
         if let Some(desk) = view opening.desk {
             http_desk.started(desk)
         }
-        // A new turn always has the full connection budget. If the preceding turn
-        // leaves more than the worker can retain, end the task instead of reusing it.
-        result.unwrap(
-            bound bytes allowance {
-                run(box.new(take opening), take state, take parked)
-            },
-        )
+        run(box.new(take opening), take state, take parked, mut kept_pool, mut kept_worker)
         if let Error(_) = task.give_back(bytes allowance) {
-            return
+            kept_worker = None
+            kept_pool = None
+            if let Error(_) = task.give_back(bytes allowance) {
+                return
+            }
         }
         if let Error(_) = channel.send(q.ready, ()) {
             return
@@ -1530,12 +1634,18 @@ fn connection[S: send, E: send, P: shareable + send](
     }
 }
 
-fn start_connection[S: send, E: send, P: shareable + send](
+fn start_connection[S: send, E: send, P: shareable + send, W](
     mut cache: ConnectionWorkers[ConnectionJob[S, E, P]],
     tasks: Tasks,
     allowance: u64,
     take job: ConnectionJob[S, E, P],
-    run: fn(take Box[ConnectionStart[S, P]], take E, take Option[Sender[(u64, E)]]) waits,
+    run: fn(
+        take Box[ConnectionStart[S, P]],
+        take E,
+        take Option[Sender[(u64, E)]],
+        mut Option[ConnPool[S]],
+        mut Option[W],
+    ) waits,
 ) -> Result[(Task[()], u64), (Capacity, ConnectionJob[S, E, P])] waits {
     let mut work = take job
     let i = option.unwrap_or(list.pop(mut cache.free), list.len(cache.workers))
@@ -1771,12 +1881,14 @@ const REFUSALS_PER_TURN: u64 = 128
 const WOKEN_PER_TURN: u64 = 64
 
 // Memory that others give back brings no notice.
-const ROOM_RETRY_MS: u64 = 50
+const ROOM_RETRY_MS: u64 = 5
 
 // A woken task overtakes the ones that are ready, and new sockets wake the supervisor all the
 // time. A new task runs after all that are ready now.
 fn let_others_run(tasks: Tasks) waits {
-    let _ = task.join(task.spawn(tasks, bytes 64, fn() {}))
+    if let Ok(take child) = task.try_spawn(tasks, bytes 64, fn() {}) {
+        let _ = task.join(take child)
+    }
 }
 
 // Never waits: a socket that was just accepted has room for the reply. Closing with unread
@@ -2081,8 +2193,24 @@ fn busy(group: ServerTasks) -> u64 noalloc {
     http_seats.sockets(group.seats) - group.resting
 }
 
-// Connections that keep their tasks for a while must leave room for others to start.
-fn room_left(group: ServerTasks, room: u64, slots: u64) -> http_desk.Room noalloc {
+fn room_left(
+    group: ServerTasks,
+    room: u64,
+    slots: u64,
+    warm_cap: u64,
+    looking: bool,
+) -> http_desk.Room noalloc {
+    let crowd_at = if warm_cap > WOKEN_PER_TURN {
+        warm_cap - WOKEN_PER_TURN
+    } else {
+        warm_cap / 2
+    }
+    if looking || (crowd_at > 0 && group.resting > crowd_at) {
+        return Crowded
+    }
+    if room < slots && crowd_at > 0 && http_seats.sockets(group.seats) > crowd_at {
+        return Crowded
+    }
     if room < slots && busy(group) >= room - room / 4 {
         Scarce
     } else {
@@ -2715,7 +2843,7 @@ fn accept_on(
     )
 }
 
-fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + send, K: send](
+fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + send, K: send, W](
     take ingress: Ingress,
     c: Clock,
     tasks: Tasks,
@@ -2723,7 +2851,13 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     take cfg: Config,
     take routing: HeadRouting[S, P],
     make_state: scoped[view] fn() -> Result[ConnectionPlan[E, R], Capacity],
-    run: fn(take Box[ConnectionStart[S, P]], take E, take Option[Sender[(u64, E)]]) waits,
+    run: fn(
+        take Box[ConnectionStart[S, P]],
+        take E,
+        take Option[Sender[(u64, E)]],
+        mut Option[ConnPool[S]],
+        mut Option[W],
+    ) waits,
     hooks: StreamHooks[Q, R, K],
     make_session: scoped[view] fn(u64, Option[R], mut Option[K]) -> Option[upgrade.Session[U]],
     request_done: Option[fn(S, RequestEnd) waits],
@@ -2900,6 +3034,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let connection_task = option.unwrap(charge.task(bytes[()], child_bytes))
     let complete_bytes = option.unwrap(completion_bytes())
     let (desk, mut start_line, _desk_task) = http_desk.open(tasks, http_slots, c)
+    let shared_date: Latest[http_writer.DateCache] = latest.new(arc.new(http_writer.date_cache()))
     let mut scrap: Bytes = list.with_capacity(SCRAP_BYTES)
     let mut idle: Option[SharedReceive] = None
     let mut idle_set: Option[u64] = None
@@ -2940,10 +3075,14 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         } else {
             0u64
         },
+        room,
+        option.is_some(idle_set),
         connection_task,
         option.unwrap_or(factory_bytes, 0),
         complete_bytes,
     )
+    let warm_cap = list.capacity(cache.workers)
+    let mut warm_idle_at = 18446744073709551615u64
     let mut woken = 0u64
     let mut in_first_phase: u64 = 0
     let mut generation: u64 = 0
@@ -2957,6 +3096,56 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             let_others_run(tasks)
             refused = 0
             woken = 0
+            drain_done(
+                mut cache,
+                mut group,
+                tasks,
+                tx,
+                done_tx,
+                done_rx,
+                parked_rx,
+                mut rested,
+                has_context,
+                mut retiring,
+                mut follow,
+                mut admission,
+                mut in_first_phase,
+                mut generation,
+                hooks,
+                needs_retirement,
+                retire,
+            )?
+        } else if option.is_some(held) && !group.freed {
+            drain_done(
+                mut cache,
+                mut group,
+                tasks,
+                tx,
+                done_tx,
+                done_rx,
+                parked_rx,
+                mut rested,
+                has_context,
+                mut retiring,
+                mut follow,
+                mut admission,
+                mut in_first_phase,
+                mut generation,
+                hooks,
+                needs_retirement,
+                retire,
+            )?
+        }
+        if list.len(cache.workers) != 0 && list.len(cache.free) == list.len(cache.workers) {
+            let now = host.mono_ns(c)
+            if warm_idle_at == 18446744073709551615u64 {
+                warm_idle_at = clock.deadline_after_ms(now, WARM_IDLE_MS)
+            } else if now >= warm_idle_at {
+                drain_warm_workers(mut cache)
+                warm_idle_at = 18446744073709551615u64
+            }
+        } else {
+            warm_idle_at = 18446744073709551615u64
         }
         if option.is_none(pending) {
             let now_ready = if option.is_some(held) {
@@ -2972,7 +3161,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
             } else {
                 let end = order.min(
-                    next_wait_end(admission.waiting),
+                    order.min(next_wait_end(admission.waiting), warm_idle_at),
                     if option.is_some(held) {
                         clock.deadline_after_ms(host.mono_ns(c), ROOM_RETRY_MS)
                     } else {
@@ -3044,7 +3233,11 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             let found = take_idle(mut idle, now)
             looking = option.is_some(found)
             if !looking {
-                http_desk.set_room(desk, mut start_line, room_left(group, room, http_slots))
+                http_desk.set_room(
+                    desk,
+                    mut start_line,
+                    room_left(group, room, http_slots, warm_cap, looking),
+                )
             }
             take found
         } else {
@@ -3370,7 +3563,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         first,
                         stop: share_signal(signal),
                         completion: take completion,
-                        reuse: None,
+                        shared_date: latest.handle(shared_date),
+                        warm_worker: false,
                         request_done,
                     )
                     let job = ConnectionJob(
@@ -3402,6 +3596,9 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                 )
                                 turn = int.wrapping_add(turn, 1)
                                 in_first_phase += 1
+                                if option.is_some(idle_set) {
+                                    woken += 1
+                                }
                             } else {
                                 let mut serving = Some(take child)
                                 group.resting -= 1
@@ -3759,8 +3956,12 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             retire,
         )?
         room = order.max(room, busy(group))
-        if http_desk.last_room(start_line) != Spent {
-            http_desk.set_room(desk, mut start_line, room_left(group, room, http_slots))
+        if http_desk.last_room(start_line) != Spent || (option.is_none(held) && group.freed) {
+            http_desk.set_room(
+                desk,
+                mut start_line,
+                room_left(group, room, http_slots, warm_cap, looking),
+            )
         }
         if stopping {
             if !has_sockets(group) {
@@ -3770,6 +3971,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             looking = option.is_some(idle)
         }
     }
+    drain_warm_workers(mut cache)
     if stopping && !expired {
         let _ = take reports
         let _ = task.join(take logger)

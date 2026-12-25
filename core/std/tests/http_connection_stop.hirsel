@@ -2141,3 +2141,398 @@ fn discard_diagnostics() -> Stderr {
     let (err, _) = provide.stderr(bytes 0, None);
     err
 }
+
+fn tagged_payload(req: std.http.Request) -> Bytes {
+    let mut out = std.http.copy_bytes(std.http.query(req))
+    if let Some(tag) = std.http.field(req, b"x-tag") {
+        list.push(mut out, 124u8)
+        list.append(mut out, tag)
+    }
+    take out
+}
+
+fn burst_raw_id(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    _state: EchoState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let mut reply = std.http.response(200, tagged_payload(req), false)?
+    std.http.content_type(mut reply, TextPlain)?
+    Ok(Reply(take reply))
+}
+
+fn burst_raw_slow(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    state: EchoState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    host.sleep_until(state.clock, after_ms(host.mono_ns(state.clock), 12))
+    let mut reply = std.http.response(200, tagged_payload(req), false)?
+    std.http.content_type(mut reply, TextPlain)?
+    Ok(Reply(take reply))
+}
+
+fn burst_direct_id(
+    req: std.http.Request,
+    _scratch: Region,
+    _state: EchoState,
+) -> Result[std.http.Response, std.http.HandlerError] {
+    let mut reply = std.http.response(200, tagged_payload(req), false)?
+    std.http.content_type(mut reply, TextPlain)?
+    Ok(take reply)
+}
+
+fn burst_class_routes() -> std.router.Router[EchoState] {
+    let mut routes: std.router.Builder[EchoState] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/id", std.router.raw(burst_raw_id)))
+    result.unwrap(std.router.add(mut routes, "GET", "/slow", std.router.raw(burst_raw_slow)))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/direct",
+        std.router.direct(burst_direct_id, 50000),
+    ))
+    result
+        .unwrap(std.router.add(
+        mut routes,
+        "GET",
+        "/bounded",
+        std.router.Route(
+            handler: Waiting(burst_raw_id),
+            body_max: None,
+            upgrade_bytes: None,
+            stream_bytes: None,
+            steps: Some(200000),
+        ),
+    ))
+    result.unwrap(std.router.build(take routes))
+}
+
+fn serve_burst_class(
+    take listener: Listener,
+    c: Clock,
+    tasks: Tasks,
+    take cfg: std.http.Config,
+    take stop: Receiver[u64],
+) -> Result[(), std.http.ServeError] waits {
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    std.http.serve_with_stop(
+        Listeners(take listeners, None),
+        c,
+        tasks,
+        discard_diagnostics(),
+        take cfg,
+        burst_class_routes(),
+        EchoState(clock: c),
+        take stop,
+    )
+}
+
+fn parse_u64_ascii(raw: Bytes) -> Option[u64] {
+    if list.is_empty(raw) {
+        return None
+    }
+    let mut v = 0u64
+    for b in raw {
+        if b < 48u8 || b > 57u8 {
+            return None
+        }
+        v = v * 10 + (int.widen(b - 48u8) : u64)
+    }
+    Some(v)
+}
+
+fn read_response_body(
+    mut r: ReadHalf,
+    mut buf: Bytes,
+    c: Clock,
+    deadline: u64,
+) -> (u16, Bytes) waits {
+    let mut h = std.http1.head()
+    loop {
+        match std.http1.response(buf, mut h) {
+            Complete => break,
+            Partial => {},
+            _ => return (0u16, list.new()),
+        }
+        let max = list.capacity(buf)
+        match host.recv_bounded(mut r, mut buf, max, At(c, deadline)) {
+            Ok(0) => return (0u16, list.new()),
+            Ok(_) => {},
+            Error(_) => return (0u16, list.new()),
+        }
+    }
+    let mut want = 0u64
+    for i in 0u64 .. h.count {
+        let f = h.fields[i]
+        let name = list.slice(buf, f.name.start, f.name.end)
+        if std.http1.equal_ascii(name, b"content-length") {
+            let val = std.http1.trim_ows(list.slice(buf, f.value.start, f.value.end))
+            want = option.unwrap_or(parse_u64_ascii(val), 0u64)
+            break
+        }
+    }
+    while list.len(buf) < h.end + want {
+        let max = list.capacity(buf)
+        match host.recv_bounded(mut r, mut buf, max, At(c, deadline)) {
+            Ok(0) => return (0u16, list.new()),
+            Ok(_) => {},
+            Error(_) => return (0u16, list.new()),
+        }
+    }
+    let body = std.http.copy_bytes(list.slice(buf, h.end, h.end + want))
+    list.drop_prefix(mut buf, h.end + want)
+    (h.status, take body)
+}
+
+fn burst_fairness_and_tight_budget(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut cfg = test_config()
+    cfg.http_max = 48
+    cfg.sockets_max = 48
+    cfg.conns_max = 48
+    cfg.ip_sockets_max = 48
+    cfg.handler_bytes = 65536
+    cfg.first_head_ms = 500
+    cfg.idle_ms = 20000
+    let all = echo_supervisor_bytes(cfg)
+    cfg.http_max = 47
+    let per_conn = all - echo_supervisor_bytes(cfg)
+    cfg.http_max = 48
+    let room_ten = all - 38 * per_conn + 200000
+    let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 64))
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes room_ten,
+        take listener,
+        c,
+        tasks,
+        take cfg,
+        take stop,
+        serve_burst_class,
+    )
+    let clients = 20u64
+    let mut inputs: List[ReadHalf] = list.with_capacity(clients)
+    let mut outputs: List[WriteHalf] = list.with_capacity(clients)
+    let mut bufs: List[Bytes] = list.with_capacity(clients)
+    for _ in 0u64 .. clients {
+        let (r, w) = net.split(result.unwrap(host.connect(n, addr, Never)))
+        list.push(mut inputs, take r)
+        list.push(mut outputs, take w)
+        list.push(mut bufs, list.with_capacity(1024))
+    }
+
+    let wave0 = host.mono_ns(c)
+    for i in 0u64 .. clients {
+        let wire = string.as_bytes("GET /id?c=\(i)&w=0 HTTP/1.1\r\nHost: a\r\n\r\n")
+        assert(client_send(mut outputs[i], wire, At(c, after_ms(wave0, 50))))
+    }
+    for i in 0u64 .. clients {
+        let (
+            status,
+            take body,
+        ) = read_response_body(mut inputs[i], mut bufs[i], c, after_ms(wave0, 500))
+        assert(status == 200 && body == string.as_bytes("c=\(i)&w=0"))
+    }
+    assert(host.mono_ns(c) < after_ms(wave0, 450))
+
+    let wave1 = host.mono_ns(c)
+    for i in 0u64 .. clients {
+        let path = if i % 2 == 0 {
+            "/slow"
+        } else {
+            "/direct"
+        }
+        let wire = string.as_bytes("GET \(path)?c=\(i)&w=1 HTTP/1.1\r\nHost: a\r\n\r\n")
+        assert(client_send(mut outputs[i], wire, At(c, after_ms(wave1, 50))))
+    }
+    for i in 0u64 .. clients {
+        let (
+            status,
+            take body,
+        ) = read_response_body(mut inputs[i], mut bufs[i], c, after_ms(wave1, 800))
+        assert(status == 200 && body == string.as_bytes("c=\(i)&w=1"))
+    }
+
+    host.sleep_until(c, after_ms(host.mono_ns(c), 1500))
+
+    let wave2 = host.mono_ns(c)
+    for i in 0u64 .. clients {
+        let close_hdr = if i % 2 == 1 {
+            "Connection: close\r\n"
+        } else {
+            ""
+        }
+        let wire = string.as_bytes("GET /id?c=\(i)&w=2 HTTP/1.1\r\nHost: a\r\n\(close_hdr)\r\n")
+        assert(client_send(mut outputs[i], wire, At(c, after_ms(wave2, 50))))
+    }
+    for i in 0u64 .. clients {
+        let (
+            status,
+            take body,
+        ) = read_response_body(mut inputs[i], mut bufs[i], c, after_ms(wave2, 500))
+        assert(status == 200 && body == string.as_bytes("c=\(i)&w=2"))
+        if i % 2 == 1 {
+            let mut tail: Bytes = list.with_capacity(16)
+            assert(client_end(mut inputs[i], mut tail, At(c, after_ms(wave2, 500))))
+        }
+    }
+
+    let wave3 = host.mono_ns(c)
+    for i in 0u64 .. clients {
+        if i % 2 == 0 {
+            let wire = string.as_bytes("GET /direct?c=\(i)&w=3 HTTP/1.1\r\nHost: a\r\n\r\n")
+            assert(client_send(mut outputs[i], wire, At(c, after_ms(wave3, 50))))
+        }
+    }
+    for i in 0u64 .. clients {
+        if i % 2 == 0 {
+            let (
+                status,
+                take body,
+            ) = read_response_body(mut inputs[i], mut bufs[i], c, after_ms(wave3, 500))
+            assert(status == 200 && body == string.as_bytes("c=\(i)&w=3"))
+        }
+    }
+
+    let stop_at = host.mono_ns(c)
+    assert(result.is_ok(channel.send(halt, after_ms(stop_at, 50))))
+    match task.join(take server) {
+        Ok(Ok(())) => true,
+        _ => false,
+    }
+}
+
+@test
+fn http_burst_fairness_and_tight_budget_class(tasks: Tasks) waits {
+    network.simulated_whole(tasks, burst_fairness_and_tight_budget)
+}
+
+fn warm_worker_hygiene(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut cfg = test_config()
+    cfg.http_max = 8
+    cfg.sockets_max = 8
+    cfg.conns_max = 8
+    cfg.ip_sockets_max = 8
+    cfg.head_max = 16384
+    cfg.first_head_ms = 5000
+    cfg.idle_ms = 20000
+    let budget = echo_supervisor_bytes(cfg) + 2097152
+    let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 16))
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes budget,
+        take listener,
+        c,
+        tasks,
+        take cfg,
+        take stop,
+        serve_burst_class,
+    )
+
+    let (r1, w1) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in1 = take r1
+    let mut out1 = take w1
+    let mut buf1: Bytes = list.with_capacity(2048)
+    let t0 = host.mono_ns(c)
+    assert(client_send(
+        mut out1,
+        b"GET /id?k=1 HTTP/1.1\r\nHost: a\r\nX-Tag: alpha\r\n\r\n",
+        At(c, after_ms(t0, 100)),
+    ))
+    let (s1, take b1) = read_response_body(mut in1, mut buf1, c, after_ms(t0, 200))
+    assert(s1 == 200 && b1 == b"k=1|alpha")
+    host.sleep_until(c, after_ms(host.mono_ns(c), 1200))
+    let t1 = host.mono_ns(c)
+    assert(client_send(
+        mut out1,
+        b"GET /id?k=2 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        At(c, after_ms(t1, 100)),
+    ))
+    let (s2, take b2) = read_response_body(mut in1, mut buf1, c, after_ms(t1, 200))
+    assert(s2 == 200 && b2 == b"k=2")
+    let mut tail1: Bytes = list.with_capacity(16)
+    assert(client_end(mut in1, mut tail1, At(c, after_ms(t1, 200))))
+
+    let (r2, w2) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in2 = take r2
+    let mut out2 = take w2
+    let mut buf2: Bytes = list.with_capacity(2048)
+    let mut big_req = std.http.copy_bytes(
+        b"GET /id?big=1 HTTP/1.1\r\nHost: a\r\nX-Tag: huge\r\nX-Pad: ",
+    )
+    for _ in 0u64 .. 6144 {
+        list.push(mut big_req, 112u8)
+    }
+    list.append(mut big_req, b"\r\nConnection: close\r\n\r\n")
+    let t2 = host.mono_ns(c)
+    assert(client_send(mut out2, big_req, At(c, after_ms(t2, 100))))
+    let (s3, take b3) = read_response_body(mut in2, mut buf2, c, after_ms(t2, 200))
+    assert(s3 == 200 && b3 == b"big=1|huge")
+    let mut tail2: Bytes = list.with_capacity(16)
+    assert(client_end(mut in2, mut tail2, At(c, after_ms(t2, 200))))
+
+    let (r3, w3) = net.split(result.unwrap(host.connect(n, addr, Never)))
+    let mut in3 = take r3
+    let mut out3 = take w3
+    let mut buf3: Bytes = list.with_capacity(4096)
+    let pipe =
+        b"GET /id?p=1 HTTP/1.1\r\nHost: a\r\n\r\nGET /direct?p=2 HTTP/1.1\r\nHost: a\r\nX-Tag: d\r\n\r\nGET /missing HTTP/1.1\r\nHost: a\r\n\r\nGET /id?p=4 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    let t3 = host.mono_ns(c)
+    assert(client_send(mut out3, pipe, At(c, after_ms(t3, 100))))
+    let (p1s, take p1b) = read_response_body(mut in3, mut buf3, c, after_ms(t3, 200))
+    let (p2s, take p2b) = read_response_body(mut in3, mut buf3, c, after_ms(t3, 200))
+    let (p3s, _) = read_response_body(mut in3, mut buf3, c, after_ms(t3, 200))
+    let (p4s, take p4b) = read_response_body(mut in3, mut buf3, c, after_ms(t3, 200))
+    assert(p1s == 200 && p1b == b"p=1")
+    assert(p2s == 200 && p2b == b"p=2|d")
+    assert(p3s == 404)
+    assert(p4s == 200 && p4b == b"p=4")
+    let mut tail3: Bytes = list.with_capacity(16)
+    assert(client_end(mut in3, mut tail3, At(c, after_ms(t3, 200))))
+
+    for round in 0u64 .. 4 {
+        let (rr, wr) = net.split(result.unwrap(host.connect(n, addr, Never)))
+        let mut inr = take rr
+        let mut outr = take wr
+        let mut bufr: Bytes = list.with_capacity(2048)
+        let path = if round == 0 {
+            "/bounded"
+        } else if round == 1 {
+            "/id"
+        } else if round == 2 {
+            "/direct"
+        } else {
+            "/id"
+        }
+        if round == 3 {
+            host.sleep_until(c, after_ms(host.mono_ns(c), 400))
+        }
+        let tr = host.mono_ns(c)
+        let wire = string.as_bytes(
+            "GET \(path)?r=\(round) HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        )
+        assert(client_send(mut outr, wire, At(c, after_ms(tr, 100))))
+        let (sr, take br) = read_response_body(mut inr, mut bufr, c, after_ms(tr, 200))
+        assert(sr == 200 && br == string.as_bytes("r=\(round)"))
+        let mut tailr: Bytes = list.with_capacity(16)
+        assert(client_end(mut inr, mut tailr, At(c, after_ms(tr, 200))))
+    }
+
+    let stop_at = host.mono_ns(c)
+    assert(result.is_ok(channel.send(halt, after_ms(stop_at, 50))))
+    match task.join(take server) {
+        Ok(Ok(())) => true,
+        _ => false,
+    }
+}
+
+@test
+fn http_warm_worker_hygiene_class(tasks: Tasks) waits {
+    network.simulated_whole(tasks, warm_worker_hygiene)
+}
