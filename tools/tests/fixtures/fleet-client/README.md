@@ -24,7 +24,7 @@ EOF
   -o target/fleet-build
 target/fleet-build "--hirsel-exec=target/fleet-exec.hdata hirsel" client "$PWD/core/vendor"
 "$KIT/hirsel" test --all "$BUILD/workspace/client" --package-store core/vendor \
-  --exact local/fleet_client@1/main/work_log
+  --exact local/fleet_client@1/main/native_denial
 ```
 
 For a runner prefix, pin the runner as the profile image and argv0, use its

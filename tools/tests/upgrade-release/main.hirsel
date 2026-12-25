@@ -1,5 +1,6 @@
-// Qualify the staged, unsigned installer through both trust roots. The shell
-// profile admits only the installer, its PATH probe and the two launchers.
+// Qualify the staged, unsigned installer through both trust roots, including
+// N-1 -> N upgrade and N -> N-1 rollback transitions. The shell profile admits
+// only the installer, its PATH probe, rollback and the two launchers.
 type Gate {
     x: Exec,
     tasks: Tasks,
@@ -13,13 +14,54 @@ type Gate {
     tag: String,
 }
 
+type Heads: key {
+    current: Option[String],
+    previous: Option[String],
+}
+
+type Transition: key = FreshInstall | Upgrade | Rollback
+
+type Mode: key =
+    SingleTag(root: String, candidate: String, tag: String, machine: String)
+    | UpgradeRollback(
+        root: String,
+        candidate: String,
+        prev_tag: String,
+        tag: String,
+        machine: String,
+    )
+
+type UpgradePlan {
+    root: String,
+    candidate: String,
+    prev_tag: String,
+    tag: String,
+    machine: String,
+}
+
+type Op =
+    Exec(words: List[String], env: List[(String, Bytes)], want: u8)
+    | ReadWork(path: String)
+    | HasWorker(name: String)
+
+type OpReply =
+    Output(String)
+    | FileBytes(Option[Bytes])
+    | WorkerPresent(bool)
+
 const PUBLIC: String = "home/.hirsel/bin/hirsel"
+
+const DEFAULT_HEADS: String = "home/.hirsel/.install/default.json"
+
+const USER_STATE: String = "home/.hirsel/user.conf"
 
 const PATH_PROBE: String = ". \"$HOME/.hirsel/env\"; command -v hirsel"
 
 const STAGED: String = "exec \"$HIRSEL_CANDIDATE/bin/hirsel\" --version"
 
 const INSTALLED: String = "exec \"$HOME/.hirsel/bin/hirsel\" --version"
+
+const ROLLBACK: String = "exec \"$HIRSEL_CANDIDATE/bin/hirsel\" toolchain rollback"
 
 fn target(host: String) -> Result[String, String] {
     match host {
@@ -38,6 +80,126 @@ fn verify(code: u8, want: u8, err: String) -> Result[(), String] {
         return Error("the production launcher did not refuse the candidate signer")
     }
     Ok(())
+}
+
+fn hex64(text: String) -> bool {
+    let b = string.as_bytes(text)
+    if list.len(b) != 64 {
+        return false
+    }
+    for c in b {
+        if !int.is_ascii_digit(c) && !(b'a' <= c && c <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn parse_heads(raw: String) -> Result[Heads, String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid default.json"
+        let Obj(ms) = doc else {
+            return Error("invalid default.json")
+        }
+        let Some(record_node) = std.json.find(ms, "record") else {
+            return Error("missing current release in default.json")
+        }
+        let Some(record) = std.json.as_text(record_node) else {
+            return Error("invalid current release in default.json")
+        }
+        if seq.len(ms) != 2 || !hex64(record) {
+            return Error("invalid default.json")
+        }
+        let previous: Option[String] = match std.json.find(ms, "previous") {
+            Some(Null) => None,
+            Some(node) => {
+                let Some(p) = std.json.as_text(node) else {
+                    return Error("invalid previous release in default.json")
+                }
+                if !hex64(p) {
+                    return Error("invalid previous release in default.json")
+                }
+                Some(clone(p))
+            },
+            None => return Error("missing previous release in default.json"),
+        }
+        Ok(Heads(current: Some(clone(record)), previous: take previous))
+    }
+}
+
+fn check_transition(before: Heads, after: Heads, kind: Transition) -> Result[(), String] {
+    match kind {
+        FreshInstall => {
+            if option.is_some(before.current) || option.is_some(before.previous) {
+                return Error("fresh install expected empty prior heads")
+            }
+            if option.is_none(after.current) || option.is_some(after.previous) {
+                return Error("fresh install must set current release with null previous")
+            }
+            Ok(())
+        },
+        Upgrade => {
+            let Some(old) = before.current else {
+                return Error("upgrade requires an active N-1 release")
+            }
+            let Some(next) = after.current else {
+                return Error("upgrade left no active N release")
+            }
+            if next == old {
+                return Error("upgrade did not advance active release generation")
+            }
+            if after.previous != Some(clone(old)) {
+                return Error("upgrade did not preserve N-1 as previous generation")
+            }
+            Ok(())
+        },
+        Rollback => {
+            let Some(cur) = before.current else {
+                return Error("rollback requires an active N release")
+            }
+            let Some(prev) = before.previous else {
+                return Error("rollback requires a retained N-1 previous generation")
+            }
+            if after.current != Some(clone(prev)) {
+                return Error("rollback did not restore N-1 as active generation")
+            }
+            if after.previous != Some(clone(cur)) {
+                return Error("rollback did not retain N as previous generation")
+            }
+            Ok(())
+        },
+    }
+}
+
+fn parse_args(raw: List[String]) -> Result[Mode, String] {
+    let mut start = 0u64
+    if !list.is_empty(raw) && raw[0] == "--qualify" {
+        start = 1
+    }
+    let count = list.len(raw) - start
+    if count == 4 {
+        return Ok(SingleTag(
+            root: clone(raw[start]),
+            candidate: clone(raw[start + 1]),
+            tag: clone(raw[start + 2]),
+            machine: clone(raw[start + 3]),
+        ))
+    }
+    if count == 5 {
+        let prev_tag = clone(raw[start + 2])
+        let tag = clone(raw[start + 3])
+        if prev_tag == tag {
+            return Error("upgrade qualification requires distinct N-1 and N tags")
+        }
+        return Ok(UpgradeRollback(
+            root: clone(raw[start]),
+            candidate: clone(raw[start + 1]),
+            prev_tag: take prev_tag,
+            tag: take tag,
+            machine: clone(raw[start + 4]),
+        ))
+    }
+    Error("usage: upgrade-release [--qualify] ROOT CANDIDATE [PREV_TAG] TAG MACHINE")
 }
 
 fn short_commit(text: String) -> bool {
@@ -72,6 +234,134 @@ fn installed(image: Bytes, actual: Bytes, tag: String, version: String) -> Resul
         return Error("unexpected compiler version \(line)")
     }
     Ok(())
+}
+
+fn run_op(
+    op: scoped fn(Op) -> Result[OpReply, String] waits,
+    words: List[String],
+    env: List[(String, Bytes)],
+    want: u8,
+) -> Result[String, String] waits {
+    let Output(take out) = op(Exec(words: clone(words), env: clone(env), want: want))? else {
+        return Error("unexpected reply for command")
+    }
+    Ok(take out)
+}
+
+fn read_op(
+    op: scoped fn(Op) -> Result[OpReply, String] waits,
+    path: String,
+) -> Result[Option[Bytes], String] waits {
+    let FileBytes(take data) = op(ReadWork(path: clone(path)))? else {
+        return Error("unexpected reply for read")
+    }
+    Ok(take data)
+}
+
+fn worker_op(
+    op: scoped fn(Op) -> Result[OpReply, String] waits,
+    name: String,
+) -> Result[bool, String] waits {
+    let WorkerPresent(ok) = op(HasWorker(name: clone(name)))? else {
+        return Error("unexpected reply for worker stat")
+    }
+    Ok(ok)
+}
+
+fn read_heads_via(
+    op: scoped fn(Op) -> Result[OpReply, String] waits,
+) -> Result[Heads, String] waits {
+    let Some(raw) = read_op(op, DEFAULT_HEADS)? else {
+        return Error("missing \(DEFAULT_HEADS)")
+    }
+    let text = string.from_utf8(take raw) ?=> |_| "non-UTF-8 \(DEFAULT_HEADS)"
+    parse_heads(text)
+}
+
+fn qualify_upgrade_with(
+    plan: UpgradePlan,
+    image: Bytes,
+    op: scoped fn(Op) -> Result[OpReply, String] waits,
+) -> Result[String, String] waits {
+    if plan.prev_tag == plan.tag {
+        return Error("upgrade qualification requires distinct N-1 and N tags")
+    }
+    let triple = target(plan.machine)?
+    let installer = "\(plan.candidate)/release/install.sh"
+    let mirror = ("HIRSEL_DOWNLOAD_BASE", clone(string.as_bytes("file://\(plan.candidate)/release")))
+    let home = ("HIRSEL_HOME", clone(string.as_bytes("\(plan.root)/home/.hirsel")))
+    let user_before = read_op(op, USER_STATE)?
+    if option.is_some(read_op(op, DEFAULT_HEADS)?) {
+        return Error("default.json already exists before fresh N-1 install")
+    }
+
+    // 1. Fresh install of N-1.
+    let prev_pin = ("HIRSEL_VERSION", clone(string.as_bytes(plan.prev_tag)))
+    let _ = run_op(op, [clone(installer)], [clone(mirror), clone(prev_pin)], 0)?
+    let Some(actual_prev) = read_op(op, PUBLIC)? else {
+        return Error("missing launcher after N-1 install")
+    }
+    let version_prev = run_op(op, ["-c", STAGED], [clone(home)], 0)?
+    installed(image, actual_prev, plan.prev_tag, version_prev)?
+    let heads_prev = read_heads_via(op)?
+    check_transition(Heads(current: None, previous: None), clone(heads_prev), FreshInstall)?
+    let found = run_op(op, ["-c", PATH_PROBE], [], 0)?
+    if string.trim(found) != "\(plan.root)/\(PUBLIC)" {
+        return Error("wrong launcher on PATH: \(found)")
+    }
+    let _ = run_op(op, ["-c", INSTALLED], [("HIRSEL_OFFLINE", b"1")], 1)?
+    if read_op(op, USER_STATE)? != user_before {
+        return Error("user state changed during N-1 install")
+    }
+
+    // 2. Upgrade N-1 -> N.
+    let next_pin = ("HIRSEL_VERSION", clone(string.as_bytes(plan.tag)))
+    let _ = run_op(op, [clone(installer)], [clone(mirror), clone(next_pin)], 0)?
+    let Some(actual_next) = read_op(op, PUBLIC)? else {
+        return Error("missing launcher after upgrade to N")
+    }
+    let version_next = run_op(op, ["-c", STAGED], [clone(home)], 0)?
+    installed(image, actual_next, plan.tag, version_next)?
+    let heads_next = read_heads_via(op)?
+    check_transition(clone(heads_prev), clone(heads_next), Upgrade)?
+    let _ = run_op(op, [clone(installer), "--check"], [clone(mirror), take next_pin], 0)?
+    if read_op(op, USER_STATE)? != user_before {
+        return Error("user state changed during N-1 -> N upgrade")
+    }
+
+    // 3. Rollback N -> N-1.
+    let _ = run_op(op, ["-c", ROLLBACK], [clone(home)], 0)?
+    let Some(actual_back) = read_op(op, PUBLIC)? else {
+        return Error("missing launcher after rollback to N-1")
+    }
+    let version_back = run_op(op, ["-c", STAGED], [take home], 0)?
+    installed(image, actual_back, plan.prev_tag, version_back)?
+    let heads_back = read_heads_via(op)?
+    check_transition(clone(heads_next), clone(heads_back), Rollback)?
+    if heads_back.current != heads_prev.current || heads_back.previous != heads_next.current {
+        return Error("rollback heads do not match N-1 and N generations")
+    }
+    if read_op(op, USER_STATE)? != user_before {
+        return Error("user state changed during N -> N-1 rollback")
+    }
+
+    // 4. Uninstall and confirm cleanup without touching user state.
+    let _ = run_op(op, [take installer, "--uninstall", "--quiesced"], [take mirror], 0)?
+    if option.is_some(read_op(op, PUBLIC)?) {
+        return Error("could not confirm launcher removal")
+    }
+    if option.is_some(read_op(op, DEFAULT_HEADS)?) {
+        return Error("could not confirm default.json removal")
+    }
+    if read_op(op, USER_STATE)? != user_before {
+        return Error("uninstall modified user state")
+    }
+    if !worker_op(op, "hirsel-install-\(triple)")? {
+        return Error("worker is not a regular file")
+    }
+    Ok(
+        "\(plan.prev_tag) -> \(plan.tag) -> \(plan.prev_tag) qualified on \(triple) through the launcher.",
+    )
 }
 
 fn run(
@@ -121,6 +411,14 @@ fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
     Ok(take data)
 }
 
+fn read_optional(d: Dir, path: String) -> Result[Option[Bytes], String] waits {
+    match std.dir.stat(d, clone(path)) {
+        Error(NotFound) => Ok(None),
+        Ok(_) => Ok(Some(read(d, path)?)),
+        Error(_) => Error("cannot stat \(path)"),
+    }
+}
+
 fn qualify(g: Gate, machine: String) -> Result[(), String] waits {
     let triple = target(machine)?
     let image = read(g.release, "hirsel-launcher-\(triple)")?
@@ -151,6 +449,37 @@ fn qualify(g: Gate, machine: String) -> Result[(), String] waits {
     Ok(())
 }
 
+fn qualify_upgrade(g: Gate, prev_tag: String, machine: String) -> Result[(), String] waits {
+    let triple = target(machine)?
+    let image = read(g.release, "hirsel-launcher-\(triple)")?
+    let plan = UpgradePlan(
+        root: clone(g.root),
+        candidate: clone(g.candidate),
+        prev_tag: clone(prev_tag),
+        tag: clone(g.tag),
+        machine: clone(machine),
+    )
+    let summary = qualify_upgrade_with(
+        plan,
+        image,
+        scoped fn(action: Op) -> Result[OpReply, String] waits {
+            match action {
+                Exec(words, env, want) => Ok(Output(run(g, words, env, want)?)),
+                ReadWork(path) => Ok(FileBytes(read_optional(g.work, path)?)),
+                HasWorker(name) => {
+                    let stat = std.dir.stat(g.staged, name) ?=> |_| "missing staged worker"
+                    Ok(WorkerPresent(match stat.kind {
+                        File => true,
+                        _ => false,
+                    }))
+                },
+            }
+        },
+    )?
+    stdout.write_line(g.log, summary) ?=> |_| "cannot log result"
+    Ok(())
+}
+
 pub fn main(
     a: Args,
     t: Tasks,
@@ -162,28 +491,50 @@ pub fn main(
     release: Dir,
     staged: Dir,
 ) -> Result[(), Exit] waits {
-    let (
-        Some(root),
-        Some(candidate),
-        Some(tag),
-        Some(machine),
-        None,
-    ) = (args.get(a, 0), args.get(a, 1), args.get(a, 2), args.get(a, 3), args.get(a, 4)) else {
-        return Error(Exit(status: 2))
+    let mut raw: List[String] = []
+    for i in 0u64 .. args.len(a) {
+        list.push(mut raw, clone(option.unwrap(args.get(a, i))))
     }
-    let g = Gate(
-        x: x,
-        tasks: t,
-        clock: c,
-        log: log,
-        work: work,
-        release: release,
-        staged: staged,
-        root: clone(root),
-        candidate: clone(candidate),
-        tag: clone(tag),
-    )
-    if let Error(m) = qualify(g, machine) {
+    let mode = match parse_args(raw) {
+        Ok(take m) => take m,
+        Error(m) => {
+            let _ = stderr.write_line(err, m)
+            return Error(Exit(status: 2))
+        },
+    }
+    let outcome = match take mode {
+        SingleTag(root, candidate, tag, machine) => {
+            let g = Gate(
+                x: x,
+                tasks: t,
+                clock: c,
+                log: log,
+                work: work,
+                release: release,
+                staged: staged,
+                root: root,
+                candidate: candidate,
+                tag: tag,
+            )
+            qualify(g, machine)
+        },
+        UpgradeRollback(root, candidate, prev_tag, tag, machine) => {
+            let g = Gate(
+                x: x,
+                tasks: t,
+                clock: c,
+                log: log,
+                work: work,
+                release: release,
+                staged: staged,
+                root: root,
+                candidate: candidate,
+                tag: tag,
+            )
+            qualify_upgrade(g, prev_tag, machine)
+        },
+    }
+    if let Error(m) = outcome {
         let _ = stderr.write_line(err, m)
         return Error(Exit(status: 1))
     }
