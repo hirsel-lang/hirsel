@@ -1,0 +1,926 @@
+// Full-stack crash simulation and purge power-cut laws covering Tiered
+// tables, secondary indexes, direct Blobs[K], Projectors, Forks, TurnBatch
+// ordered queues, tend(), purge(), and lazy reopens under std.sim.fs.
+
+type CsimFullSchema: shareable + send {
+    rows: Table[u64, Bytes],
+    by_edit: Index[u64, u64, Bytes, ()],
+    blobs: Blobs[u64],
+    proj_decl: ProjectionDecl,
+    proj_source: Table[u64, u64],
+    proj_image: Table[(u32, u64), Slot]
+}
+
+type CsimFullStep: send {
+    op: u64,
+    a: u64,
+    b: u64
+}
+
+type CsimFullPlan: send {
+    seed: u64,
+    steps: List[CsimFullStep]
+}
+
+type CsimFullModel: send {
+    rows: Map[u64, u8],
+    proj: Map[u64, u64],
+    blobs: Map[u64, u64],
+    forks: Map[String, Map[u64, u8]],
+    queue_next: u64
+}
+
+fn csim_full_model_empty() -> CsimFullModel {
+    CsimFullModel(
+        rows: map.new(),
+        proj: map.new(),
+        blobs: map.new(),
+        forks: map.new(),
+        queue_next: 0u64,
+    )
+}
+
+fn csim_full_model_equal(a: CsimFullModel, b: CsimFullModel) -> bool {
+    if a.queue_next != b.queue_next
+        || !csim_rows_equal(a.rows, b.rows)
+        || map.len(a.proj) != map.len(b.proj)
+        || map.len(a.blobs) != map.len(b.blobs)
+        || map.len(a.forks) != map.len(b.forks) {
+        return false
+    }
+    for (k, v) in a.proj {
+        if option.copied(map.get(b.proj, k)) != Some(v) {
+            return false
+        }
+    }
+    for (k, v) in a.blobs {
+        if option.copied(map.get(b.blobs, k)) != Some(v) {
+            return false
+        }
+    }
+    for (name, rows) in a.forks {
+        let Some(other) = map.get(b.forks, name) else {
+            return false
+        }
+        if !csim_rows_equal(rows, clone(other)) {
+            return false
+        }
+    }
+    true
+}
+
+fn csim_full_declare(mut db: Db, mode: Mode) -> Result[CsimFullSchema, Error] waits {
+    let mut d = declare(db, mode)?
+    let mut rows_decl = declare_table_with(
+        mut d,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let by_edit = index(mut d, mut rows_decl, "by_edit", Many, csim_index_key, std.codec.key_u64())?
+    let rows = finish(mut d, take rows_decl)?
+    let blobs = declare_blobs(
+        mut d,
+        "blobs",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 1024, max: 4096),
+    )?
+    let proj_decl = projection(mut d, "full_proj")?
+    let src_decl = declare_table_with(
+        mut d,
+        "proj_source",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let proj_source = finish(mut d, take src_decl)?
+    let gen_key: std.codec.Key[(u32, u64)] = std.codec.key_of()
+    let slots: std.codec.Codec[Slot] = std.codec.of()
+    let img_decl = declare_table_with(mut d, "proj_image", gen_key, slots)?
+    let proj_image = finish(mut d, take img_decl)?
+    let folds: Fold[
+        Table[(u32, u64), Slot],
+        u64,
+        u64,
+        Error,
+    ] = Fold(
+        env: clone(proj_image),
+        apply: code.describe(projector_apply_law),
+        merge: code.describe(projector_merge_law),
+        drop: code.describe(projector_drop_law),
+    )
+    projector(
+        mut d,
+        proj_decl,
+        proj_source,
+        Local,
+        folds,
+        Cadence(tail: 4u64, ratio: 2u64, generations: 4u64),
+        PROJECTOR_LAW_STEPS,
+    )?
+    let _ = seal(mut db, take d)?
+    Ok(CsimFullSchema(
+        rows: take rows,
+        by_edit: take by_edit,
+        blobs: take blobs,
+        proj_decl: take proj_decl,
+        proj_source: take proj_source,
+        proj_image: take proj_image,
+    ))
+}
+
+fn csim_full_limits() -> Limits {
+    Limits(rows: 64, byte_limit: 262144, postings: 256)
+}
+
+fn csim_full_draw(mut src: std.prop.Source) -> CsimFullPlan {
+    let seed = 1u64 + std.prop.below(mut src, 1000000u64)
+    let count = 22u64 + std.prop.below(mut src, 13u64)
+    let mut steps: List[CsimFullStep] = list.with_capacity(count)
+    let ops: Inline[
+        u64,
+        14,
+    ] = [
+        CS_PUT,
+        CS_PUT,
+        CS_DELETE,
+        CS_DURABLE,
+        CS_FORK,
+        CS_DROP_BRANCH,
+        CS_RESIDENCY,
+        CS_TEND,
+        CS_TEND,
+        CS_TURN_BATCH,
+        CS_PURGE_STEP,
+        CS_LAZY_REOPEN,
+        CS_CRASH,
+        CS_POWER,
+    ]
+    for _ in 0 .. count {
+        let idx = std.prop.below(mut src, 14u64)
+        let a = std.prop.below(mut src, 1024u64)
+        let b = std.prop.below(mut src, 1024u64)
+        list.push(mut steps, CsimFullStep(op: ops[idx], a, b))
+    }
+    CsimFullPlan(seed, steps: take steps)
+}
+
+fn csim_full_show(plan: CsimFullPlan, mut out: String) {
+    string.push(mut out, "CsimFullPlan(seed=\(plan.seed), steps=\(list.len(plan.steps)))")
+}
+
+fn csim_full_case(take c: std.prop.Case[CsimFullPlan, ()]) -> Result[(), String] waits {
+    let std.prop.Case(tasks, value: take plan, ..) = take c
+    csim_full_run_plan(tasks, plan)
+}
+
+fn csim_full_read_u64_table(
+    db: Db,
+    tbl: Table[u64, u64],
+    snap: Snapshot,
+) -> Result[Map[u64, u64], String] waits {
+    let rd = reader(db) ?=> |_| "fullstack sim: reader refused"
+    let mut cur = scan(rd, snap, tbl, Unbounded, Unbounded)
+        ?=> |_| "fullstack sim: proj_source scan refused"
+    let mut out: Map[u64, u64] = map.new()
+    while let Some(
+        (k, v),
+    ) = next(rd, mut cur) ?=> |_| "fullstack sim: proj_source next refused" forever {
+        map.insert(mut out, k, v)
+    }
+    Ok(take out)
+}
+
+fn csim_full_read_blobs(
+    db: Db,
+    blobs: Blobs[u64],
+    snap: Snapshot,
+    expected_keys: List[u64],
+) -> Result[Map[u64, u64], String] waits {
+    let rd = reader(db) ?=> |_| "fullstack sim: blob reader refused"
+    let mut out: Map[u64, u64] = map.new()
+    for k in expected_keys {
+        if let Some(
+            info,
+        ) = blob_info(rd, snap, blobs, k) ?=> |_| "fullstack sim: blob_info refused" {
+            let Some(
+                chunk,
+            ) = blob_read(rd, snap, blobs, info, 0)
+                ?=> |_| "fullstack sim: blob_read refused" else {
+                return Error("fullstack sim: attached blob missing chunk 0")
+            }
+            if list.len(chunk) != 1024 {
+                return Error("fullstack sim: blob chunk length corrupted")
+            }
+            // Recover tag in 0..200 from blob_law_chunk's byte-0 formula (n * 131 + 3) mod 256.
+            let mut found_tag: Option[u64] = None
+            for cand in 0u64 .. 200u64 {
+                let b0: u8 = int.truncate(cand * 131u64 + 3u64)
+                if b0 == chunk[0u64] {
+                    found_tag = Some(cand)
+                    break
+                }
+            }
+            let Some(tag) = found_tag else {
+                return Error("fullstack sim: blob chunk tag out of range")
+            }
+            if chunk != blob_law_chunk(tag, 1024) {
+                return Error("fullstack sim: blob chunk payload mismatch")
+            }
+            map.insert(mut out, k, tag)
+        }
+    }
+    Ok(take out)
+}
+
+fn csim_full_verify_projection(mut db: Db, sc: CsimFullSchema) -> Result[(), String] waits {
+    for _ in 0u64 .. 256u64 {
+        let debt = tend(mut db, csim_full_limits()) ?=> |_| "fullstack sim: verify tend refused"
+        if idle(debt) {
+            break
+        }
+    }
+    let row = read_projection(db, sc.proj_decl) ?=> |_| "fullstack sim: read_projection refused"
+    if let Some(image) = row.image {
+        let source = binding(sc.proj_source, main_branch(db))
+        let Some(shown) = live(clone(row), source) else {
+            return Error("fullstack sim: live projection view missing")
+        }
+        let Some(
+            base,
+        ) = owned_pin(
+            db,
+            ProjectorPin,
+            pages.projector_pin_name(sc.proj_decl.name, image.slot),
+        ) else {
+            return Error("fullstack sim: projector pin missing")
+        }
+        let page = changes_page(
+            reader(db) ?=> |_| "fullstack sim: proj reader",
+            Some(base),
+            snapshot(db),
+            catalog.prefix(sc.proj_source.id) ?=> |_| "fullstack sim: proj prefix lo",
+            catalog.prefix(sc.proj_source.id + 1) ?=> |_| "fullstack sim: proj prefix hi",
+            Limits(rows: 4096, byte_limit: 1048576, postings: 4096),
+        )
+            ?=> |_| "fullstack sim: changes_page refused"
+        let mut tail: Map[u64, Option[u64]] = map.new()
+        for ch in page.changes {
+            let raw_key = list.slice(ch.tree_key, 4, list.len(ch.tree_key))
+            let k = catalog.decoded(std.codec.decode_key(sc.proj_source.key, raw_key))
+                ?=> |_| "fullstack sim: decode proj key"
+            let v = match ch.value {
+                Some(
+                    raw,
+                ) => Some(
+                    row_value(sc.proj_source.readers, sc.proj_source.id, raw)
+                        ?=> |_| "fullstack sim: decode proj val",
+                ),
+                None => None,
+            }
+            map.insert(mut tail, k, v)
+        }
+        let rd = reader(db) ?=> |_| "fullstack sim: proj compare reader"
+        let here = snapshot(db)
+        for k in 0u64 .. 12u64 {
+            let seen = match option.copied(map.get(tail, k)) {
+                Some(changed) => changed,
+                None => projected_row(db, sc.proj_image, shown.generations, k)
+                    ?=> |_| "fullstack sim: projected_row refused",
+            }
+            let truth = get(rd, here, sc.proj_source, k) ?=> |_| "fullstack sim: proj truth get"
+            if seen != truth {
+                return Error("fullstack sim: projector image diverges from proj_source")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn csim_full_observe(
+    db: Db,
+    sc: CsimFullSchema,
+    queue_next_table: Table[u64, u64],
+) -> Result[CsimFullModel, String] waits {
+    let snap = snapshot(db)
+    let rows = csim_read(db, sc.rows, snap) ?=> |_| "fullstack sim: rows read refused"
+    csim_check_index_entries(db, sc.rows, sc.by_edit)?
+    let proj = csim_full_read_u64_table(db, sc.proj_source, snap)?
+    let blobs = csim_full_read_blobs(db, sc.blobs, snap, [0u64, 1u64, 2u64, 3u64])?
+    let mut forks: Map[String, Map[u64, u8]] = map.new()
+    for name in ["f0", "f1"] {
+        if let Some(br) = branch(db, name) {
+            let fsnap = snapshot_of(db, br) ?=> |_| "fullstack sim: fork snapshot refused"
+            let frows = csim_read(db, sc.rows, fsnap) ?=> |_| "fullstack sim: fork rows refused"
+            map.insert(mut forks, string.from(name), take frows)
+        }
+    }
+    let rd = reader(db) ?=> |_| "fullstack sim: q reader"
+    let qn = match get(rd, snap, queue_next_table, 99u64) ?=> |_| "fullstack sim: q get" {
+        Some(v) => v,
+        None => 0u64,
+    }
+    Ok(CsimFullModel(
+        rows: take rows,
+        proj: take proj,
+        blobs: take blobs,
+        forks: take forks,
+        queue_next: qn,
+    ))
+}
+
+fn csim_full_run_plan(tasks: Tasks, plan: CsimFullPlan) -> Result[(), String] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(plan.seed)
+    let options = csim_index_options()
+    let (
+        mut root,
+        mut srv,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(plan.seed), CSIM_ROOM)
+    host.mkdir(root, "s") ?=> |_| "fullstack sim: mkdir failed"
+    host.sync_dir(root) ?=> |_| "fullstack sim: sync_dir failed"
+    let init_dir = host.open_dir(root, "s") ?=> |_| "fullstack sim: open_dir failed"
+    let mut db = open_funded(tasks, init_dir, c, r, clone(options))
+        ?=> |_| "fullstack sim: initial open failed"
+    manage_journal_groups(mut db)
+    let sc = csim_full_declare(mut db, Migrate) ?=> |_| "fullstack sim: schema declare failed"
+    let _ = checkpoint(mut db) ?=> |_| "fullstack sim: initial checkpoint failed"
+    let birth = keyed_time(db)
+    let q_binding = queue_binding([0x11u8; 16], [0x22u8; 16])
+    let q_entry = b"fullstack-q-entry"
+    let q_plan = Plan(n_e: 65536, s_e: 1u64 << 24, reply_max: 64, trace: None)
+    let mut next_epoch = 1u64
+    let mut next_edit = 1u8
+    let mut last_ticket: Option[Ticket] = None
+    let mut history: List[CsimFullModel] = [csim_full_model_empty()]
+    let mut durable_floor = 0u64
+    let mut tiered_rows = false
+    let mut mount_no = 1u64
+    let mut q_owner_opt: Option[QueueOwner] = None
+
+    for step in plan.steps {
+        let mut cur = clone(history[list.len(history) - 1])
+        match step.op {
+            op if op == CS_PUT => {
+                let k = step.a % 12u64
+                let ed = next_edit
+                next_edit = if next_edit == 250u8 {
+                    1u8
+                } else {
+                    next_edit + 1u8
+                }
+                let val_u64: u64 = int.widen(ed)
+                let out = run(
+                    mut db,
+                    Some(CSIM_TX_STEPS),
+                    (copy_env(sc.rows), copy_env(sc.proj_source), k, ed, val_u64),
+                    fn(
+                        mut tx: Tx,
+                        env: (Table[u64, Bytes], Table[u64, u64], u64, u8, u64),
+                    ) -> Result[(), Error] {
+                        put(mut tx, env.0, env.2, csim_value(env.2, env.3))?
+                        put(mut tx, env.1, env.2, env.4)?
+                        Ok(())
+                    },
+                )
+                    ?=> |_| "fullstack sim: put refused"
+                if let Committed(Done(ticket: tk, ..)) = out {
+                    last_ticket = Some(tk)
+                    map.insert(mut cur.rows, k, ed)
+                    map.insert(mut cur.proj, k, val_u64)
+                    list.push(mut history, take cur)
+                }
+                // Attach a direct blob on every 3rd put.
+                if step.b % 3u64 == 0u64 {
+                    let bkey = step.b % 4u64
+                    let tag = (step.a + step.b) % 200u64
+                    let up = blob_law_begin(mut db, sc.blobs) ?=> |_| "fullstack sim: blob begin"
+                    let _ = blob_law_append(mut db, sc.blobs, up, tag, 1, 1024)
+                        ?=> |_| "fullstack sim: blob append"
+                    let _ = blob_law_attach(mut db, sc.blobs, bkey, up)
+                        ?=> |_| "fullstack sim: blob attach"
+                    let mut next_m = clone(history[list.len(history) - 1])
+                    map.insert(mut next_m.blobs, bkey, tag)
+                    list.push(mut history, take next_m)
+                }
+            },
+            op if op == CS_DELETE => {
+                let k = step.a % 12u64
+                let out = run(
+                    mut db,
+                    Some(CSIM_TX_STEPS),
+                    (copy_env(sc.rows), copy_env(sc.proj_source), k),
+                    fn(
+                        mut tx: Tx,
+                        env: (Table[u64, Bytes], Table[u64, u64], u64),
+                    ) -> Result[(), Error] {
+                        let _ = delete(mut tx, env.0, env.2)?
+                        let _ = delete(mut tx, env.1, env.2)?
+                        Ok(())
+                    },
+                )
+                    ?=> |_| "fullstack sim: delete refused"
+                if let Committed(Done(ticket: tk, ..)) = out {
+                    last_ticket = Some(tk)
+                    let _ = map.remove(mut cur.rows, k)
+                    let _ = map.remove(mut cur.proj, k)
+                    list.push(mut history, take cur)
+                }
+                if step.b % 2u64 == 0u64 {
+                    let bkey = step.b % 4u64
+                    let erased = blob_law_erase(mut db, sc.blobs, bkey)
+                        ?=> |_| "fullstack sim: blob erase"
+                    if erased {
+                        let mut next_m = clone(history[list.len(history) - 1])
+                        let _ = map.remove(mut next_m.blobs, bkey)
+                        list.push(mut history, take next_m)
+                    }
+                }
+            },
+            op if op == CS_DURABLE => {
+                let _ = submit_journal_group(mut db, true)
+                    ?=> |_| "fullstack sim: submit journal group"
+                if let Some(tk) = last_ticket {
+                    durable(mut db, tk) ?=> |_| "fullstack sim: durable refused"
+                    durable_floor = list.len(history) - 1u64
+                    last_ticket = None
+                }
+            },
+            op if op == CS_FORK => {
+                let fname = if step.a % 2u64 == 0u64 {
+                    "f0"
+                } else {
+                    "f1"
+                }
+                if option.is_none(branch(db, fname)) {
+                    let base = snapshot(db)
+                    let _ = fork(mut db, fname, base) ?=> |_| "fullstack sim: fork refused"
+                    map.insert(mut cur.forks, string.from(fname), clone(cur.rows))
+                    list.push(mut history, take cur)
+                    durable_floor = list.len(history) - 1u64
+                }
+            },
+            op if op == CS_DROP_BRANCH => {
+                let fname = if step.a % 2u64 == 0u64 {
+                    "f0"
+                } else {
+                    "f1"
+                }
+                if let Some(br) = branch(db, fname) {
+                    let _ = delete_branch(mut db, br) ?=> |_| "fullstack sim: delete_branch refused"
+                    let _ = map.remove(mut cur.forks, fname)
+                    list.push(mut history, take cur)
+                    durable_floor = list.len(history) - 1u64
+                }
+            },
+            op if op == CS_RESIDENCY => {
+                tiered_rows = !tiered_rows
+                let target: Residency = if tiered_rows {
+                    Tiered(compress: true)
+                } else {
+                    Memory
+                }
+                set_residency(mut db, sc.rows.id, target)
+                    ?=> |_| "fullstack sim: set_residency rows"
+                set_residency(mut db, sc.by_edit.id, target)
+                    ?=> |_| "fullstack sim: set_residency index"
+                durable_floor = list.len(history) - 1u64
+            },
+            op if op == CS_TEND => {
+                for _ in 0u64 .. 8u64 {
+                    let debt = tend(mut db, csim_full_limits())
+                        ?=> |_| "fullstack sim: tend refused"
+                    if idle(debt) {
+                        break
+                    }
+                }
+            },
+            op if op == CS_TURN_BATCH => {
+                let q_owner = match take q_owner_opt {
+                    Some(existing) => existing,
+                    None => {
+                        let q_name = law_stream_name(b"fullstack-q", birth)
+                        let prev = if cur.queue_next == 0u64 {
+                            None
+                        } else {
+                            Some(cur.queue_next - 1u64)
+                        }
+                        let QueueReady(
+                            owner,
+                            _,
+                            _,
+                        ) = resume_queue(
+                            mut db,
+                            q_name,
+                            q_binding,
+                            next_epoch,
+                            next_epoch,
+                            None,
+                            prev,
+                            next_epoch == 1u64,
+                        )
+                            ?=> |_| "fullstack sim: resume_queue" else {
+                            return Error("fullstack sim: expected QueueReady")
+                        }
+                        next_epoch += 1u64
+                        owner
+                    },
+                }
+                let _ = begin_turn_batch(mut db) ?=> |_| "fullstack sim: begin_turn_batch"
+                let batch_n = 2u64 + (step.a % 3u64)
+                let mut issues: List[QueueIssue] = list.with_capacity(batch_n)
+                let mut tb_tk: Option[Ticket] = None
+                for _ in 0u64 .. batch_n {
+                    let p = cur.queue_next
+                    let next_v = p + 1u64
+                    let dig = request_digest(q_entry, types.key_word(p))
+                    let TurnCommitted(
+                        rec,
+                        _,
+                    ) = serve_ordered_in_turn(
+                        mut db,
+                        q_owner,
+                        p,
+                        dig,
+                        q_entry,
+                        64u64,
+                        q_plan,
+                        scoped fn(
+                            mut draft: BodyDraft,
+                            writes: WriteIndexes,
+                        ) -> Result[Bytes, Bytes] {
+                            apply_body(
+                                mut draft,
+                                writes,
+                                scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                                    if let Error(_) = put(mut tx, sc.proj_source, 99u64, next_v) {
+                                        return Error(b"qput")
+                                    }
+                                    Ok(types.key_word(next_v))
+                                },
+                            )
+                        },
+                    )
+                        ?=> |_| "fullstack sim: serve_ordered_in_turn" else {
+                        return Error("fullstack sim: expected TurnCommitted")
+                    }
+                    list.push(mut issues, queue_issue_committed(clone(q_owner), p, rec.ticket))
+                    tb_tk = Some(rec.ticket)
+                    cur.queue_next = next_v
+                    map.insert(mut cur.proj, 99u64, next_v)
+                    list.push(mut history, clone(cur))
+                }
+                flush_turn_batch(mut db) ?=> |_| "fullstack sim: flush_turn_batch"
+                let _ = submit_journal_group(mut db, true) ?=> |_| "fullstack sim: tb submit"
+                if let Some(tk) = tb_tk {
+                    durable(mut db, tk) ?=> |_| "fullstack sim: tb durable"
+                    durable_floor = list.len(history) - 1u64
+                    for iss in issues {
+                        let _ = queue_issued(mut db, iss) ?=> |_| "fullstack sim: queue_issued"
+                    }
+                    last_ticket = Some(tk)
+                }
+                q_owner_opt = Some(q_owner)
+            },
+            op if op == CS_PURGE_STEP => {
+                match purge(mut db) {
+                    Ok(PurgeVerified(_))
+                        | Ok(PurgeMore(_))
+                        | Ok(PurgeBlocked(_, _))
+                        | Ok(PurgeIndeterminate(_)) => (),
+                    Error(_) => return Error("fullstack sim: purge step refused"),
+                }
+            },
+            op if op == CS_LAZY_REOPEN => {
+                let _ = submit_journal_group(mut db, true) ?=> |_| "fullstack sim: lazy submit"
+                let _ = checkpoint(mut db) ?=> |_| "fullstack sim: lazy checkpoint"
+                durable_floor = list.len(history) - 1u64
+                q_owner_opt = None
+                last_ticket = None
+                close(take db) ?=> |_| "fullstack sim: lazy close"
+                let image = sim_disk_unmount(take root, take srv)
+                mount_no += 1u64
+                let (
+                    nroot,
+                    nsrv,
+                ) = sim_disk_mount(
+                    tasks,
+                    c,
+                    take image,
+                    std.sim.world.plan(plan.seed + mount_no * 31u64),
+                    CSIM_ROOM,
+                )
+                root = take nroot
+                srv = take nsrv
+                let ndir = host.open_dir(root, "s") ?=> |_| "fullstack sim: lazy open_dir"
+                let mut reopen_opts = clone(options)
+                reopen_opts.create = false
+                db = open_funded(tasks, ndir, c, r, reopen_opts) ?=> |_| "fullstack sim: lazy open"
+                manage_journal_groups(mut db)
+                let _ = csim_full_declare(mut db, Open) ?=> |_| "fullstack sim: lazy re-declare"
+                // Point-read one key while lazy without forcing full hydration first.
+                let k = step.a % 12u64
+                let rd = reader(db) ?=> |_| "fullstack sim: lazy point reader"
+                let got_k = get(rd, snapshot(db), sc.rows, k)
+                    ?=> |_| "fullstack sim: lazy point get"
+                let expected_k = option.copied(map.get(cur.rows, k))
+                let got_byte = match got_k {
+                    Some(b) => Some(b[0u64]),
+                    None => None,
+                }
+                if got_byte != expected_k {
+                    return Error("fullstack sim: lazy reopen point read disagreed with model")
+                }
+            },
+            op if op == CS_CRASH || op == CS_POWER => {
+                q_owner_opt = None
+                last_ticket = None
+                drop(take db)
+                let mut image = sim_disk_unmount(take root, take srv)
+                mount_no += 1u64
+                if op == CS_POWER {
+                    let mut cut = std.sim.world.plan(plan.seed + mount_no * 97u64 + 13u64)
+                    std.sim.fs.crash(mut image, mut cut)
+                }
+                let (
+                    nroot,
+                    nsrv,
+                ) = sim_disk_mount(
+                    tasks,
+                    c,
+                    take image,
+                    std.sim.world.plan(plan.seed + mount_no * 53u64),
+                    CSIM_ROOM,
+                )
+                root = take nroot
+                srv = take nsrv
+                let ndir = host.open_dir(root, "s") ?=> |_| "fullstack sim: crash open_dir"
+                let mut reopen_opts = clone(options)
+                reopen_opts.create = false
+                db = open_funded(tasks, ndir, c, r, reopen_opts)
+                    ?=> |_| "fullstack sim: crash reopen"
+                manage_journal_groups(mut db)
+                let _ = csim_full_declare(mut db, Open) ?=> |_| "fullstack sim: crash re-declare"
+                let seen = csim_full_observe(db, sc, sc.proj_source)?
+                let mut matched = list.len(history)
+                for idx in durable_floor .. list.len(history) {
+                    if csim_full_model_equal(seen, history[idx]) {
+                        matched = idx
+                    }
+                }
+                if matched == list.len(history) {
+                    return Error(
+                        "fullstack sim: recovered state violates L3 prefix/durable floor after crash",
+                    )
+                }
+                list.truncate(mut history, matched + 1u64)
+                durable_floor = matched
+                csim_full_verify_projection(mut db, sc)?
+                let (
+                    _,
+                    mode,
+                ) = residency_mode(db, sc.rows.id) ?=> |_| "fullstack sim: residency_mode"
+                tiered_rows = mode == ResidentTiered
+            },
+            _ => (),
+        }
+    }
+
+    csim_full_verify_projection(mut db, sc)?
+    let final_seen = csim_full_observe(db, sc, sc.proj_source)?
+    if !csim_full_model_equal(final_seen, history[list.len(history) - 1]) {
+        return Error("fullstack sim: final state diverged from model")
+    }
+    close(take db) ?=> |_| "fullstack sim: final close"
+    let _ = sim_disk_unmount(take root, take srv)
+    Ok(())
+}
+
+@test
+fn test_store_crash_sim_fullstack(tasks: Tasks) -> Result[(), ()] waits {
+    let mut cfg = csim_config(48021)
+    cfg.cases = 12
+    let gen = std.prop.make(csim_full_draw, csim_full_show)
+    std.prop.check_tasks(tasks, (), cfg, gen, csim_full_case)
+}
+
+fn csim_purge_verify_indexed_blobs(
+    db: Db,
+    rows: Table[u64, Bytes],
+    by_edit: Index[u64, u64, Bytes, ()],
+    blobs: Blobs[u64],
+    expected_rows: Map[u64, u8],
+    live_blob_key: u64,
+    live_blob_tag: u64,
+    dead_blob_key: u64,
+) -> Result[(), Error] waits {
+    let got = csim_read(db, rows, snapshot(db)) ?=> |_| Missing("purge rows read")
+    if !csim_rows_equal(got, expected_rows) {
+        return Error(Missing("purge rows diverged"))
+    }
+    if let Error(msg) = csim_check_index_entries(db, rows, by_edit) {
+        return Error(Missing(msg))
+    }
+    let rd = reader(db)?
+    let snap = snapshot(db)
+    let Some(live_info) = blob_info(rd, snap, blobs, live_blob_key)? else {
+        return Error(Missing("purge lost live blob"))
+    }
+    let Some(chunk) = blob_read(rd, snap, blobs, live_info, 0)? else {
+        return Error(Missing("purge lost live blob chunk"))
+    }
+    if chunk != blob_law_chunk(live_blob_tag, 1024) {
+        return Error(Missing("purge corrupted live blob bytes"))
+    }
+    if option.is_some(blob_info(rd, snap, blobs, dead_blob_key)?) {
+        return Error(Missing("purge resurrected erased blob"))
+    }
+    Ok(())
+}
+
+// Exhaustively power-cut both offline `stopped_relocate` (`purge_directory` on
+// a Memory store with deleted rows, obsolete packs, retired journals, indexed
+// table, direct blobs, and an uncheckpointed tail) and live Tiered `purge()`.
+@test
+fn test_purge_stopped_relocate_and_tiered_power_cut(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(7741)
+    let mut options = csim_index_options()
+    options.compact_permille = 0
+
+    for tiered in [false, true] {
+        let (
+            source,
+            setup,
+        ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(7741), CSIM_ROOM)
+        let mut db = open_funded(tasks, source, c, r, l70_source_plan(options, 32768))?
+        let mut d = declare(db, Migrate)?
+        let mut rows_decl = declare_table_with(
+            mut d,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        )?
+        let by_edit = index(
+            mut d,
+            mut rows_decl,
+            "by_edit",
+            Many,
+            csim_index_key,
+            std.codec.key_u64(),
+        )?
+        let rows = finish(mut d, take rows_decl)?
+        let blobs = declare_blobs(
+            mut d,
+            "blobs",
+            std.codec.key_u64(),
+            BlobLimits(chunk: 1024, max: 4096),
+        )?
+        let _ = seal(mut db, take d)?
+
+        // Populate multiple rows (including out-of-line blobs) + two direct blobs.
+        let mut expected: Map[u64, u8] = map.new()
+        let mut init_edits: List[(u64, Option[u8])] = list.new()
+        for k in 0u64 .. 8u64 {
+            let ed: u8 = int.truncate(k * 4u64 + 3u64)
+            list.push(mut init_edits, (k, Some(ed)))
+            map.insert(mut expected, k, ed)
+        }
+        let br = main_branch(db)
+        let Committed(_) = csim_commit(mut db, br, rows, init_edits)? else {
+            return Error(Missing("purge setup commit"))
+        }
+        let up_live = blob_law_begin(mut db, blobs)?
+        let _ = blob_law_append(mut db, blobs, up_live, 19u64, 1, 1024)?
+        let _ = blob_law_attach(mut db, blobs, 10u64, up_live)?
+        let up_dead = blob_law_begin(mut db, blobs)?
+        let _ = blob_law_append(mut db, blobs, up_dead, 23u64, 1, 1024)?
+        let _ = blob_law_attach(mut db, blobs, 20u64, up_dead)?
+        if tiered {
+            set_residency(mut db, rows.id, Tiered(compress: true))?
+            set_residency(mut db, by_edit.id, Tiered(compress: true))?
+        }
+        let _ = checkpoint(mut db)?
+
+        // Delete half the rows and one direct blob to create obsolete pack frames.
+        let mut del_edits: List[(u64, Option[u8])] = list.new()
+        for k in 0u64 .. 4u64 {
+            list.push(mut del_edits, (k, None))
+            let _ = map.remove(mut expected, k)
+        }
+        let Committed(_) = csim_commit(mut db, br, rows, del_edits)? else {
+            return Error(Missing("purge delete commit"))
+        }
+        let _ = blob_law_erase(mut db, blobs, 20u64)?
+        // Leave an uncheckpointed tail update so stopped_relocate must also drain replay.
+        let Committed(_) = csim_commit(mut db, br, rows, [(7u64, Some(91u8))])? else {
+            return Error(Missing("purge tail commit"))
+        }
+        map.insert(mut expected, 7u64, 91u8)
+        let expected_head = version(snapshot(db))
+        let expected_id = db.store
+        if tiered {
+            let _ = checkpoint(mut db)?
+            close(take db)?
+        } else {
+            // Confirm this hits stopped_relocate (account_tiered == 0).
+            close_without_cut(take db)?
+            let (_, rec) = read_page_manifest_file(source)?
+            assert(rec.account_tiered == 0u64 && rec.deferred_frees.stamp == 0u64)
+        }
+        let base = sim_disk_unmount(take source, take setup)
+
+        // Sweep every write/barrier point k until purge completes cleanly.
+        let mut k = 0u64
+        loop forever {
+            let (d_cut, srv_cut, gates) = csim_gate_mount(tasks, c, clone(base))
+            let hit = csim_arm(gates, k)
+            let outcome = if tiered {
+                let mut open_opts = clone(options)
+                open_opts.create = false
+                match open_funded(tasks, d_cut, c, r, open_opts) {
+                    Ok(mut live_db) => {
+                        let res = loop forever {
+                            match purge(mut live_db) {
+                                Ok(PurgeMore(_)) => continue,
+                                take done => break take done,
+                            }
+                        }
+                        let _ = close_without_cut(take live_db)
+                        take res
+                    },
+                    Error(e) => Error(e),
+                }
+            } else {
+                purge_directory(tasks, d_cut, c, r, 536870912, false)
+            }
+            let completed = match take outcome {
+                Ok(PurgeVerified(_)) => true,
+                Error(Io(Closed)) | Error(Poisoned(Closed)) => false,
+                Error(e) => return Error(e),
+                _ => return Error(Missing("unexpected purge outcome")),
+            }
+            let img = csim_gate_unmount(take d_cut, take srv_cut, gates)
+            let stopped = csim_stopped(img, hit, k)
+            assert(completed == option.is_none(stopped))
+
+            // Power-cut recovery (keep = false) must reach PurgeVerified and preserve exact state.
+            let (rec_dir, rec_srv, rec_gates) = csim_gate_mount(tasks, c, csim_persist(img, false))
+            let PurgeVerified(_) = purge_directory(tasks, rec_dir, c, r, 536870912, false)? else {
+                return Error(Missing("follow-up purge_directory did not verify after power cut"))
+            }
+            let mut reopen_opts = clone(options)
+            reopen_opts.create = false
+            let reopened = open_funded(tasks, rec_dir, c, r, reopen_opts)?
+            assert(reopened.store == expected_id && version(snapshot(reopened)) == expected_head)
+            csim_purge_verify_indexed_blobs(
+                reopened,
+                rows,
+                by_edit,
+                blobs,
+                clone(expected),
+                10u64,
+                19u64,
+                20u64,
+            )?
+            close(take reopened)?
+            let _ = csim_gate_unmount(take rec_dir, take rec_srv, rec_gates)
+            if completed {
+                break
+            }
+            k += 1u64
+        }
+
+        // Also inject an Eio fault during offline stopped_relocate (tiered == false)
+        // and confirm clean refusal followed by full recovery.
+        if !tiered {
+            let mut fault_plan = std.sim.world.plan(7799)
+            std.sim.world.script(mut fault_plan, 3u64, Eio)
+            let (f_dir, f_srv) = sim_disk_mount(tasks, c, clone(base), take fault_plan, CSIM_ROOM)
+            let _ = purge_directory(tasks, f_dir, c, r, 536870912, false)
+            let after_fault = sim_disk_unmount(take f_dir, take f_srv)
+            let (
+                ok_dir,
+                ok_srv,
+            ) = sim_disk_mount(tasks, c, take after_fault, std.sim.world.plan(7800), CSIM_ROOM)
+            let PurgeVerified(_) = purge_directory(tasks, ok_dir, c, r, 536870912, false)? else {
+                return Error(Missing("post-Eio purge_directory did not verify"))
+            }
+            let mut reopen_opts = clone(options)
+            reopen_opts.create = false
+            let reopened = open_funded(tasks, ok_dir, c, r, reopen_opts)?
+            csim_purge_verify_indexed_blobs(
+                reopened,
+                rows,
+                by_edit,
+                blobs,
+                clone(expected),
+                10u64,
+                19u64,
+                20u64,
+            )?
+            close(take reopened)?
+            let _ = sim_disk_unmount(take ok_dir, take ok_srv)
+        }
+    }
+    Ok(())
+}

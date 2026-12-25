@@ -1,0 +1,198 @@
+// Structure-aware std.prop fuzzing for Store MANIFEST and checkpoint index
+// binary decoders (module "manifest").
+
+fn fuzz_manifest_mutate(mut src: std.prop.Source, base: Bytes) -> Bytes {
+    let mode = std.prop.below(mut src, 6u64)
+    if mode == 0u64 || list.len(base) == 0u64 {
+        let n = std.prop.below(mut src, 193u64)
+        let mut out: Bytes = list.with_capacity(n)
+        for _ in 0 .. n {
+            list.push(mut out, int.truncate(std.prop.below(mut src, 256u64)))
+        }
+        return take out
+    }
+    let mut out = clone(base)
+    if mode == 1u64 {
+        let cut = std.prop.below(mut src, list.len(out))
+        list.truncate(mut out, cut)
+        return take out
+    }
+    if mode == 2u64 {
+        let extra = 1u64 + std.prop.below(mut src, 64u64)
+        for _ in 0 .. extra {
+            list.push(mut out, int.truncate(std.prop.below(mut src, 256u64)))
+        }
+        return take out
+    }
+    let flips = 1u64 + std.prop.below(mut src, 4u64)
+    for _ in 0 .. flips {
+        let pos = std.prop.below(mut src, list.len(out))
+        let mask: u8 = int.truncate(1u64 + std.prop.below(mut src, 255u64))
+        out[pos] = out[pos] ^ mask
+    }
+    take out
+}
+
+fn fuzz_manifest_valid_bytes() -> Result[Bytes, String] {
+    let limits = store.StoreLimits(frame: 1048592u64, value: 65536u64, meta: 4096u64)
+    let mut m = page_manifest_empty(limits, 1024u64)
+    m.generation = 7u64
+    m.next_stamp = 42u64
+    m.next_branch = 2u32
+    m.next_table = 3u32
+    m.next_pack = 5u64
+    m.first_live = 2u64
+    m.prev_first = 1u64
+    let zero = page_layout.unlocated(0u64)
+    let roots = pages.LocatedRoots(
+        collections: zero,
+        streams: zero,
+        catalog: zero,
+        keyed: list.new(),
+    )
+    list.push(
+        mut m.branches,
+        LocatedBranch(
+            id: 1u32,
+            name: "fork-a",
+            parent: 0u32,
+            forked_at: 3u64,
+            version: 5u64,
+            at: 99u64,
+            roots: clone(roots),
+        ),
+    )
+    list.push(
+        mut m.pins,
+        LocatedPin(
+            owner: ApplicationPin,
+            name: "pin-a",
+            branch: 0u32,
+            version: 4u64,
+            roots,
+            watermark: 12u64,
+        ),
+    )
+    let mut raw: Bytes = list.new()
+    append_page_manifest(mut raw, m) ?=> |_| "manifest fuzz: encode valid manifest failed"
+    Ok(take raw)
+}
+
+fn fuzz_checkpoint_index_valid() -> Result[(Bytes, page_layout.CheckpointExtent), String] {
+    let mut records: List[CheckpointRecord] = list.with_capacity(10)
+    for i in 1u64 ..= 10u64 {
+        let mut digest: Inline[u8, 32] = [0u8; 32]
+        digest[0u64] = int.truncate(i)
+        let links = page_layout.CheckpointExtent(offset: 0u64, width: 0u32, digest: [0u8; 32])
+        let place = page_layout.LocatedFrame(
+            stamp: i * 3u64,
+            pack: 1u64,
+            offset: 72u64 + i * 128u64,
+            logical: 64u32,
+            wire: 64u32,
+            checksum: 0x12345678u64,
+        )
+        list.push(
+            mut records,
+            CheckpointRecord(frame: CheckpointFrame(place, class: 1u8, digest), links),
+        )
+    }
+    let mut raw: Bytes = list.new()
+    let root = encode_checkpoint_index(records, mut raw)
+        ?=> |_| "manifest fuzz: encode_checkpoint_index failed"
+    Ok((take raw, root))
+}
+
+@test
+fn test_fuzz_manifest_and_checkpoint_index_decoders() -> Result[(), String] {
+    let valid_manifest = fuzz_manifest_valid_bytes()?
+    let decoded = decode_page_manifest("fuzz-manifest", valid_manifest, 7u64)
+        ?=> |_| "manifest fuzz: valid manifest failed decode"
+    if decoded.generation != 7u64
+        || list.len(decoded.branches) != 2u64
+        || list.len(decoded.pins) != 1u64 {
+        return Error("manifest fuzz: valid manifest round-trip field mismatch")
+    }
+    let (valid_idx, valid_root) = fuzz_checkpoint_index_valid()?
+    let _ = read_checkpoint_node_bytes(
+        CHECKPOINT_LEAF_WIDTH,
+        valid_idx,
+        "fuzz-idx",
+        valid_root,
+        list.len(valid_idx),
+        0u64,
+        None,
+    )
+        ?=> |_| "manifest fuzz: valid checkpoint root failed decode"
+
+    // Verify empty / out-of-range extents are rejected cleanly without panicking.
+    let empty_ext = page_layout.CheckpointExtent(offset: 0u64, width: 0u32, digest: [0u8; 32])
+    if let Ok(
+        _,
+    ) = read_checkpoint_node_bytes(
+        CHECKPOINT_LEAF_WIDTH,
+        b"",
+        "fuzz-empty",
+        empty_ext,
+        0u64,
+        0u64,
+        None,
+    ) {
+        return Error("manifest fuzz: empty checkpoint node accepted")
+    }
+
+    let mut cfg = std.prop.config()
+    cfg.cases = 256
+    cfg.seed = 90421
+    let gen = std.prop.make(
+        fn(mut src: std.prop.Source) -> (Bytes, Bytes, u64, u64) {
+            let m_bytes = fuzz_manifest_mutate(mut src, valid_manifest)
+            let idx_bytes = fuzz_manifest_mutate(mut src, valid_idx)
+            let off = std.prop.below(mut src, 513u64)
+            let width = std.prop.below(mut src, 513u64)
+            (take m_bytes, take idx_bytes, off, width)
+        },
+        fn(v: (Bytes, Bytes, u64, u64), mut out: String) {
+            string.push(mut out, "manifest_fuzz(mlen=\(list.len(v.0)), ilen=\(list.len(v.1)))")
+        },
+    )
+    let checked = std.prop.check(
+        cfg,
+        gen,
+        fn(input: (Bytes, Bytes, u64, u64)) -> Result[(), String] {
+            let (m_bytes, idx_bytes, off, width) = input
+            let _ = decode_page_manifest("fuzz-manifest", m_bytes, 7u64)
+            let _ = decode_page_manifest("fuzz-manifest", m_bytes, 0u64)
+            let digest = if off <= list.len(idx_bytes) && width <= list.len(idx_bytes) - off {
+                std.sha256.hash(list.slice(idx_bytes, off, off + width))
+            } else {
+                [0u8; 32]
+            }
+            let ext = page_layout.CheckpointExtent(offset: off, width: int.narrow(width), digest)
+            let _ = read_checkpoint_node_bytes(
+                CHECKPOINT_LEAF_WIDTH,
+                idx_bytes,
+                "fuzz-idx",
+                ext,
+                list.len(idx_bytes),
+                0u64,
+                None,
+            )
+            if list.len(idx_bytes) >= 1u64 {
+                let _ = parse_checkpoint_node(
+                    CHECKPOINT_LEAF_WIDTH,
+                    clone(idx_bytes),
+                    "fuzz-node",
+                    0u64,
+                    0u64,
+                    None,
+                )
+            }
+            Ok(())
+        },
+    )
+    match checked {
+        Ok(()) => Ok(()),
+        Error(()) => Error("manifest fuzz: property falsified"),
+    }
+}

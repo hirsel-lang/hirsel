@@ -74,6 +74,41 @@ fn law12_wire_report(
     total
 }
 
+fn law12_wire_wave(
+    label: String,
+    wired: fixture.Fixture,
+    seats: u64,
+    length: u64,
+    seed: u64,
+) -> Result[(), String] waits {
+    let view_entry = fixture.query_entry(idle_wire_hooks, result.unwrap(law_query_slots()))
+    let call_entry = fixture.compute_entry(idle_wire_length)
+    let mut peers: List[fixture.Client] = list.with_capacity(seats)
+    for idx in 1u64 ..= seats {
+        let mut peer = result
+            .unwrap(fixture.client(wired, client.worker_cost(SocketWorkers), None, 5000u64))
+        let sub = result.unwrap(fixture.subscribe(mut peer, view_entry, 0u32, 5000u64))
+        let _ = result.unwrap(fixture.seen_at(mut peer, sub, 0u64, 5000u64))
+        let marker = seed * 13u64 + idx
+        let mut input: Bytes = list.with_capacity(length)
+        list.fill(mut input, length, int.narrow(marker))
+        let reply = result.unwrap(fixture.call(mut peer, call_entry, take input, 5000u32))
+        if let Returned(value) = reply.answer {
+            if value != length * 256u64 + marker {
+                return Error("\(label): call returned wrong value")
+            }
+        } else {
+            return Error("\(label): call failed")
+        }
+        fixture.unsubscribe(mut peer, sub)
+        list.push(mut peers, take peer)
+    }
+    while let Some(take peer) = list.pop(mut peers) {
+        fixture.close(take peer)
+    }
+    Ok(())
+}
+
 fn law12_measure_wire_transport(
     label: String,
     dialed: bool,
@@ -197,10 +232,28 @@ fn law12_measure_wire_transport(
     while let Some(take peer) = list.pop(mut active_peers) {
         fixture.close(take peer)
     }
-    let closed_place = idle_wire_sample(probe, clock, 0u64, 0u64)
+    let warm1_front = idle_front_sample(probe, clock, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let warm1_place = idle_wire_sample(probe, clock, 0u64, 0u64)
+    // Two additional warmup waves settle one-time table growth and compaction
+    // in Serve before asserting strictly zero per-wave reclamation leak.
+    let mut baseline_serve_free = warm1_place.serve_free
+    for wave in 2u64 ..= 3u64 {
+        if let Error(msg) = law12_wire_wave(label, wired, seats, length, wave) {
+            let _ = fixture.end(take wired, 5000u64)
+            return Error(msg)
+        }
+        let _ = idle_front_sample(probe, clock, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let warm_place = idle_wire_sample(probe, clock, 0u64, 0u64)
+        baseline_serve_free = order.min(baseline_serve_free, warm_place.serve_free)
+    }
+    if let Error(msg) = law12_wire_wave(label, wired, seats, length, 4u64) {
+        let _ = fixture.end(take wired, 5000u64)
+        return Error(msg)
+    }
     let closed_front = idle_front_sample(probe, clock, 0u64, 0u64, 0u64, 0u64, 0u64)
-    let leaked_front = int.saturating_sub(vacant_front.free, closed_front.free)
-    let leaked_serve = int.saturating_sub(vacant_place.serve_free, closed_place.serve_free)
+    let closed_place = idle_wire_sample(probe, clock, 0u64, 0u64)
+    let leaked_front = int.saturating_sub(warm1_front.free, closed_front.free)
+    let leaked_serve = int.saturating_sub(baseline_serve_free, closed_place.serve_free)
     result
         .unwrap(stdout.write(
         out, "Law12 \(label) vacant_after_close: place_serving=\(leaked_serve) front=\(leaked_front) B\n",
@@ -208,11 +261,136 @@ fn law12_measure_wire_transport(
     if let Ok(Stopped(None)) = fixture.end(take wired, 5000u64) {} else {
         return Error("\(label): Place did not stop cleanly")
     }
+    if leaked_front != 0u64 {
+        return Error("\(label) leaked front charge after close: \(leaked_front) B")
+    }
+    if leaked_serve != 0u64 {
+        return Error("\(label) leaked place_serving charge after close: \(leaked_serve) B")
+    }
     if before_total > 4096u64 {
         return Error("\(label) before_traffic exceeded 4096 B: \(before_total)")
     }
     if after_total > 4096u64 {
         return Error("\(label) after_traffic exceeded 4096 B: \(after_total)")
+    }
+    Ok(())
+}
+
+// Multi-cycle churn soak against one live probed Place: warms one-time
+// persistent table/ring backing across initial cycles, then connects,
+// subscribes, runs maximal calls, unsubscribes, and closes across repeated
+// soak cycles, asserting vacant_after_close == 0 (flat slope across cycles)
+// with no brittle single-point byte heuristic.
+@test
+fn law12_wire_churn_flat_slope(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    net: Net,
+    sink: Telemetry,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let seats = 4u64
+    let warmup_cycles = 3u64
+    let soak_cycles = 5u64
+    let mut session = wire_defaults(262144u64, std.http_origin.native_origin())
+    session.n_pool = 8388608u64
+    session.socket.max_frame = wire_socket_frame_floor()
+    session.socket.pending_max = 1u64
+    let frame = session.socket.max_frame
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(2097152u64)
+    let cfg: PlaceConfig[
+        (),
+        Qh,
+        (),
+        (),
+    ] = PlaceConfig(
+        backing: memory_backing(),
+        sizes: take sizes,
+        selection: Current(0u64),
+        place: code.describe(idle_wire_place),
+        n_place: 1048576u64,
+        schema: code.describe(subs_data),
+        session: take session,
+        max_sessions: seats,
+        proxies: list.new(),
+        publisher_bytes: Some(1048576u64),
+        listen: Network(std.net.localhost(0u16)),
+        net,
+        tasks,
+        clock,
+        random,
+        telemetry: sink,
+        stop: Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        wire: None,
+        grants: None,
+        triggers: None,
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let (
+        to_probe,
+        from_probe,
+    ): (Sender[PlaceChargeProbe], Receiver[PlaceChargeProbe]) = channel.new(1u64)
+    let wired = result.unwrap(fixture.start_probed(take cfg, 5000u64, Some(take to_probe)))
+    let probe = result
+        .unwrap(channel.receive_until(
+        from_probe,
+        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)),
+    ))
+    let length = frame - CALL_FRAME_HEADER_BYTES - CALL_ITEM_HEADER_BYTES - 4u64
+
+    // Warm one-time persistent table/ring backing and compaction steady-state so
+    // subsequent soak cycles assert strictly zero per-cycle slope.
+    let mut baseline_front_free = 0u64
+    let mut baseline_serve_free = 0u64
+    for warm in 1u64 ..= warmup_cycles {
+        if let Error(msg) = law12_wire_wave("churn warmup \(warm)", wired, seats, length, warm) {
+            let _ = fixture.end(take wired, 5000u64)
+            return Error(msg)
+        }
+        let closed_front = idle_front_sample(probe, clock, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let closed_place = idle_wire_sample(probe, clock, 0u64, 0u64)
+        if warm == 1u64 {
+            baseline_front_free = closed_front.free
+            baseline_serve_free = closed_place.serve_free
+        } else {
+            let front_drift = int.saturating_sub(baseline_front_free, closed_front.free)
+            if front_drift != 0u64 {
+                let _ = fixture.end(take wired, 5000u64)
+                return Error("churn warmup \(warm) leaked front charge: \(front_drift) B")
+            }
+            baseline_serve_free = order.min(baseline_serve_free, closed_place.serve_free)
+        }
+    }
+
+    for cycle in 1u64 ..= soak_cycles {
+        if let Error(
+            msg,
+        ) = law12_wire_wave("churn cycle \(cycle)", wired, seats, length, warmup_cycles + cycle) {
+            let _ = fixture.end(take wired, 5000u64)
+            return Error(msg)
+        }
+        let closed_front = idle_front_sample(probe, clock, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let closed_place = idle_wire_sample(probe, clock, 0u64, 0u64)
+        let leaked_front = int.saturating_sub(baseline_front_free, closed_front.free)
+        let leaked_serve = int.saturating_sub(baseline_serve_free, closed_place.serve_free)
+        let vacant_after_close = leaked_front + leaked_serve
+        result
+            .unwrap(stdout.write(
+            out, "Law12 churn cycle \(cycle) vacant_after_close=\(vacant_after_close) B (front=\(leaked_front) serve=\(leaked_serve))\n",
+        ))
+        if vacant_after_close != 0u64 {
+            let _ = fixture.end(take wired, 5000u64)
+            return Error(
+                "churn cycle \(cycle) non-zero vacant_after_close=\(vacant_after_close) B (front=\(leaked_front), serve=\(leaked_serve))",
+            )
+        }
+    }
+    if let Ok(Stopped(None)) = fixture.end(take wired, 5000u64) {} else {
+        return Error("churn soak: Place did not stop cleanly")
     }
     Ok(())
 }
@@ -537,6 +715,9 @@ fn law12_measure_h2_transport(
     let leaked_h2_front = int.saturating_sub(vacant_front.free, closed_front.free)
     result.unwrap(stdout.write(out, "Law12 h2 vacant_after_close: front=\(leaked_h2_front) B\n"))
     app_http_law_end(take served)
+    if leaked_h2_front != 0u64 {
+        return Error("h2 leaked front charge after close: \(leaked_h2_front) B")
+    }
     if before_total > 4096u64 {
         return Error("h2 single_joined_stream before_traffic exceeded 4096 B: \(before_total)")
     }

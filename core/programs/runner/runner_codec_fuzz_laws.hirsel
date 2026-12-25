@@ -1,0 +1,383 @@
+// Seeded std.prop protocol & codec fuzzing for Runner wire Frame / CallPiece /
+// PieceTransfer, epoched_decode_wire, dev_calls.decode, and H1/H2/H3 header
+// translation. Asserts zero panics and clean typed errors across arbitrary,
+// truncated, oversized, and structurally mutated inputs.
+
+fn runner_fuzz_mutate(mut src: std.prop.Source, base: Bytes) -> Bytes {
+    let mode = std.prop.below(mut src, 6u64)
+    if mode == 0u64 || list.len(base) == 0u64 {
+        let n = std.prop.below(mut src, 193u64)
+        let mut out: Bytes = list.with_capacity(n)
+        for _ in 0 .. n {
+            list.push(mut out, int.truncate(std.prop.below(mut src, 256u64)))
+        }
+        return take out
+    }
+    let mut out = clone(base)
+    if mode == 1u64 {
+        let cut = std.prop.below(mut src, list.len(out))
+        list.truncate(mut out, cut)
+        return take out
+    }
+    if mode == 2u64 {
+        let extra = 1u64 + std.prop.below(mut src, 48u64)
+        for _ in 0 .. extra {
+            list.push(mut out, int.truncate(std.prop.below(mut src, 256u64)))
+        }
+        return take out
+    }
+    let flips = 1u64 + std.prop.below(mut src, 4u64)
+    for _ in 0 .. flips {
+        let pos = std.prop.below(mut src, list.len(out))
+        let mask: u8 = int.truncate(1u64 + std.prop.below(mut src, 255u64))
+        out[pos] = out[pos] ^ mask
+    }
+    take out
+}
+
+fn runner_fuzz_header_bytes(mut src: std.prop.Source, max_len: u64) -> Bytes {
+    let kind = std.prop.below(mut src, 6u64)
+    if kind == 0u64 {
+        return b""
+    }
+    if kind == 1u64 {
+        let pool: Inline[
+            Bytes,
+            10,
+        ] = [
+            b"host",
+            b"content-length",
+            b"accept",
+            b"accept-encoding",
+            b"cache-control",
+            b"traceparent",
+            b"priority",
+            b"cookie",
+            b":authority",
+            b"x-custom",
+        ]
+        return clone(pool[std.prop.below(mut src, 10u64)])
+    }
+    if kind == 2u64 {
+        let pool: Inline[
+            Bytes,
+            8,
+        ] = [
+            b"example.test",
+            b"text/event-stream",
+            b"gzip, br",
+            b"no-cache",
+            b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            b"u=1, i",
+            b"a=1; b=2",
+            b"bad\r\nInjected: yes",
+        ]
+        return clone(pool[std.prop.below(mut src, 8u64)])
+    }
+    let n = std.prop.below(mut src, max_len + 1u64)
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0 .. n {
+        list.push(mut out, int.truncate(std.prop.below(mut src, 256u64)))
+    }
+    take out
+}
+
+fn runner_fuzz_encode_frame(frame: Frame) -> Bytes {
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut raw, frame))
+    take raw
+}
+
+@test
+fn test_fuzz_runner_wire_frame_and_piece_transfer() -> Result[(), String] {
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let call_piece_raw = runner_fuzz_encode_frame(CallPiece(7u64, 0u32, b"payload-part"))
+    let ping_raw = runner_fuzz_encode_frame(Ping(42u64))
+    let piece_raw = runner_fuzz_encode_frame(Piece(1u64, 12u32, 0u32, b"hello-"))
+    let piece_tail = runner_fuzz_encode_frame(Piece(1u64, 12u32, 6u32, b"world!"))
+
+    // Verify valid round-trips and oversized Piece capacity refusal first.
+    let Ok(CallPiece(7u64, 0u32, got_cp)) = std.codec.decode(codec, clone(call_piece_raw)) else {
+        return Error("wire fuzz: valid CallPiece failed decode")
+    }
+    if got_cp != b"payload-part" {
+        return Error("wire fuzz: CallPiece bytes corrupted")
+    }
+    let big_piece = runner_fuzz_encode_frame(Piece(9u64, 1000000u32, 0u32, b"x"))
+    let mut open_cap: Option[PieceTransfer] = None
+    if let Ok(_) = take_piece_message(mut open_cap, take big_piece, 64u64) {
+        return Error("wire fuzz: oversized Piece total accepted above capacity")
+    }
+
+    let mut cfg = std.prop.config()
+    cfg.cases = 256
+    cfg.seed = 41209
+    let gen = std.prop.make(
+        fn(mut src: std.prop.Source) -> (Bytes, Bytes, Bytes, u64) {
+            let pick = std.prop.below(mut src, 4u64)
+            let raw_frame = if pick == 0u64 {
+                runner_fuzz_mutate(mut src, call_piece_raw)
+            } else if pick == 1u64 {
+                runner_fuzz_mutate(mut src, ping_raw)
+            } else if pick == 2u64 {
+                runner_fuzz_mutate(mut src, piece_raw)
+            } else {
+                runner_fuzz_mutate(mut src, b"")
+            }
+            let p1 = runner_fuzz_mutate(mut src, piece_raw)
+            let p2 = runner_fuzz_mutate(mut src, piece_tail)
+            let cap = std.prop.below(mut src, 256u64)
+            (take raw_frame, take p1, take p2, cap)
+        },
+        fn(v: (Bytes, Bytes, Bytes, u64), mut out: String) {
+            string.push(mut out, "wire_fuzz(flen=\(list.len(v.0)), cap=\(v.3))")
+        },
+    )
+    let checked = std.prop.check(
+        cfg,
+        gen,
+        fn(input: (Bytes, Bytes, Bytes, u64)) -> Result[(), String] {
+            let (raw_frame, p1, p2, cap) = input
+            let decoded = std.codec.decode(codec, clone(raw_frame))
+            let _ = is_piece(raw_frame)
+            let mut open: Option[PieceTransfer] = None
+            if is_piece(p1) {
+                let _ = take_piece_message(mut open, clone(p1), cap)
+            } else if let Ok(_) = take_piece_message(mut open, clone(p1), cap) {
+                return Error("wire fuzz: take_piece_message accepted non-Piece message")
+            }
+            if is_piece(p2) {
+                let _ = take_piece_message(mut open, clone(p2), cap)
+            }
+            if let Ok(frame) = decoded {
+                let _ = frame_admitted(mut open, frame, list.len(raw_frame), cap)
+            }
+            Ok(())
+        },
+    )
+    match checked {
+        Ok(()) => Ok(()),
+        Error(()) => Error("wire fuzz: property falsified"),
+    }
+}
+
+@test
+fn test_fuzz_runner_epoched_and_dev_calls_decoders() -> Result[(), String] {
+    let valid_epoch = active_cut_epoch([0x33u8; 16], 7u64)
+    let valid_wire = epoched_encode_wire(valid_epoch, b"cut-group-body", false)
+        ?=> |_| "epoched fuzz: valid encode failed"
+    let decoded_ok = epoched_decode_wire(clone(valid_wire))
+        ?=> |_| "epoched fuzz: valid decode failed"
+    if decoded_ok.cut_epoch != valid_epoch || decoded_ok.body != b"cut-group-body" {
+        return Error("epoched fuzz: valid round-trip mismatch")
+    }
+
+    let mut ring = dev_calls.open(7u64, 1048576u64, 8u64, 65536u64)
+        ?=> |_| "dev_calls fuzz: open failed"
+    let seq = dev_calls.record(mut ring, Query, "list", "local", 3u64, true, b"[]", b"[1]")
+    let lineage = ring.calls[0u64].lineage
+    dev_calls.record_receipt(
+        mut ring,
+        dev_calls.Receipt(
+            call: seq,
+            session: 7u64,
+            lineage,
+            entry: "list",
+            caller: "local",
+            args: b"[]",
+            result: b"[1]",
+        ),
+    )
+    let valid_ring_bytes = dev_calls.encode(ring)
+    let _ = dev_calls.decode(clone(valid_ring_bytes)) ?=> |_| "dev_calls fuzz: valid decode failed"
+
+    // Explicitly verify empty/short/zero-owner epoched frames return typed Malformed.
+    for bad in [
+        b"",
+        b"\x00\x01\x02",
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00",
+    ] {
+        match epoched_decode_wire(bad) {
+            Error(Malformed) => (),
+            _ => return Error("epoched fuzz: expected Malformed on invalid prefix"),
+        }
+    }
+
+    let mut cfg = std.prop.config()
+    cfg.cases = 256
+    cfg.seed = 55317
+    let gen = std.prop.make(
+        fn(mut src: std.prop.Source) -> (Bytes, Bytes) {
+            let ew = runner_fuzz_mutate(mut src, valid_wire)
+            let dc = runner_fuzz_mutate(mut src, valid_ring_bytes)
+            (take ew, take dc)
+        },
+        fn(v: (Bytes, Bytes), mut out: String) {
+            string.push(
+                mut out, "epoched_dev_calls_fuzz(elen=\(list.len(v.0)), dlen=\(list.len(v.1)))",
+            )
+        },
+    )
+    let checked = std.prop.check(
+        cfg,
+        gen,
+        fn(input: (Bytes, Bytes)) -> Result[(), String] {
+            let (ew, dc) = input
+            match epoched_decode_wire(clone(ew)) {
+                Ok(ep) => {
+                    let re = epoched_encode_wire(ep.cut_epoch, ep.body, false)
+                        ?=> |_| "epoched fuzz: decoded epoched failed re-encode"
+                    if re != ew {
+                        return Error("epoched fuzz: decode->encode round-trip mismatch")
+                    }
+                },
+                Error(Malformed) | Error(TooLarge) => (),
+                Error(_) => return Error("epoched fuzz: unexpected CallError variant"),
+            }
+            let _ = dev_calls.decode(clone(dc))
+            Ok(())
+        },
+    )
+    match checked {
+        Ok(()) => Ok(()),
+        Error(()) => Error("epoched/dev_calls fuzz: property falsified"),
+    }
+}
+
+@test
+fn test_fuzz_runner_h1_h2_h3_header_translation() -> Result[(), String] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 256
+    cfg.seed = 66109
+    let gen = std.prop.make(
+        fn(mut src: std.prop.Source) -> (Bytes, Bytes, Option[Bytes], List[(Bytes, Bytes)], bool) {
+            let methods: Inline[Bytes, 6] = [b"GET", b"POST", b"HEAD", b"CONNECT", b"", b"PUT"]
+            let method = clone(methods[std.prop.below(mut src, 6u64)])
+            let paths: Inline[Bytes, 5] = [b"/", b"/api/v1?x=1", b"", b"/bad\r\npath", b"*"]
+            let path = clone(paths[std.prop.below(mut src, 5u64)])
+            let auth: Option[Bytes] = if std.prop.below(mut src, 3u64) == 0u64 {
+                None
+            } else {
+                Some(runner_fuzz_header_bytes(mut src, 24u64))
+            }
+            let n_hdrs = std.prop.below(mut src, 7u64)
+            let mut hdrs: List[(Bytes, Bytes)] = list.with_capacity(n_hdrs)
+            for _ in 0 .. n_hdrs {
+                let k = runner_fuzz_header_bytes(mut src, 20u64)
+                let v = runner_fuzz_header_bytes(mut src, 48u64)
+                list.push(mut hdrs, (take k, take v))
+            }
+            let end_stream = std.prop.below(mut src, 2u64) == 1u64
+            (take method, take path, take auth, take hdrs, end_stream)
+        },
+        fn(v: (Bytes, Bytes, Option[Bytes], List[(Bytes, Bytes)], bool), mut out: String) {
+            string.push(mut out, "http_hdr_fuzz(hdrs=\(list.len(v.3)), end=\(v.4))")
+        },
+    )
+    let checked = std.prop.check(
+        cfg,
+        gen,
+        fn(input: (Bytes, Bytes, Option[Bytes], List[(Bytes, Bytes)], bool)) -> Result[(), String] {
+            let (method, path, auth, hdrs, end_stream) = input
+
+            // 1. Direct H1 / front_mux accumulator translation.
+            match front_mux_req_accum(method, path, clone(auth)) {
+                Ok(mut acc) => {
+                    let mut h1_ok = true
+                    for (k, v) in hdrs {
+                        if let Error(status) = front_mux_req_field(mut acc, k, v) {
+                            if status < 400u16 || status > 599u16 {
+                                return Error(
+                                    "http fuzz: front_mux_req_field returned non-error status",
+                                )
+                            }
+                            h1_ok = false
+                            break
+                        }
+                    }
+                    if h1_ok {
+                        if let Ok(
+                            parsed,
+                        ) = front_mux_req_finish(take acc, clone(method), clone(path), end_stream) {
+                            if parsed.method == b"CONNECT" {
+                                return Error("http fuzz: CONNECT accepted by front_mux_req_finish")
+                            }
+                            let mut h1_head = std.http1.head()
+                            let _ = std.http1.request(parsed.http1_head, mut h1_head)
+                        }
+                    }
+                },
+                Error(status) => {
+                    if status < 400u16 || status > 599u16 {
+                        return Error("http fuzz: front_mux_req_accum returned non-error status")
+                    }
+                },
+            }
+
+            // 2. H2 HPACK Fields -> HTTP/1.1 translation.
+            if let Ok(mut h2f) = h2.hpack.fields(4096u64, 32u64) {
+                h2.hpack.push(mut h2f, b":method", method, false)
+                h2.hpack.push(mut h2f, b":scheme", b"https", false)
+                h2.hpack.push(mut h2f, b":path", path, false)
+                if let Some(a) = view auth {
+                    h2.hpack.push(mut h2f, b":authority", a, false)
+                }
+                for (k, v) in hdrs {
+                    h2.hpack.push(mut h2f, k, v, false)
+                }
+                match h2_build_http1_request(h2f, end_stream) {
+                    Ok(parsed) => {
+                        if parsed.method == b"CONNECT" {
+                            return Error("http fuzz: CONNECT accepted by h2_build_http1_request")
+                        }
+                        let mut h1_head = std.http1.head()
+                        let _ = std.http1.request(parsed.http1_head, mut h1_head)
+                    },
+                    Error(status) => {
+                        if status < 400u16 || status > 599u16 {
+                            return Error(
+                                "http fuzz: h2_build_http1_request returned non-error status",
+                            )
+                        }
+                    },
+                }
+            }
+
+            // 3. H3 QPACK Fields -> h3.message.request -> HTTP/1.1 translation.
+            let mut h3f = h3.qpack.empty_fields()
+            h3.qpack.push(mut h3f, b":method", method, false)
+            h3.qpack.push(mut h3f, b":scheme", b"https", false)
+            h3.qpack.push(mut h3f, b":path", path, false)
+            if let Some(a) = view auth {
+                h3.qpack.push(mut h3f, b":authority", a, false)
+            }
+            for (k, v) in hdrs {
+                h3.qpack.push(mut h3f, k, v, false)
+            }
+            if let Ok(h3_req) = h3.message.request(h3f) {
+                match h3_build_http1_request(h3_req, end_stream) {
+                    Ok(parsed) => {
+                        if parsed.method == b"CONNECT" {
+                            return Error("http fuzz: CONNECT accepted by h3_build_http1_request")
+                        }
+                        let mut h1_head = std.http1.head()
+                        let _ = std.http1.request(parsed.http1_head, mut h1_head)
+                    },
+                    Error(status) => {
+                        if status < 400u16 || status > 599u16 {
+                            return Error(
+                                "http fuzz: h3_build_http1_request returned non-error status",
+                            )
+                        }
+                    },
+                }
+            }
+            Ok(())
+        },
+    )
+    match checked {
+        Ok(()) => Ok(()),
+        Error(()) => Error("http header fuzz: property falsified"),
+    }
+}

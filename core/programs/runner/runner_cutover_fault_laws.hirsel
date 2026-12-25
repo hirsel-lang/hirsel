@@ -1,0 +1,347 @@
+// Fault-injected generation-cutover / pause_progress laws over std.sim.fs.
+// Exercises Store(Poisoned(_)) during pause_progress, verifying cut.root
+// revert to stopped, export lease release, WritesResumed delivery, host_result
+// Error(Store(Poisoned(_))), and clean recovery on reopen.
+
+type CutoverSimMount: send {
+    image: std.sim.fs.Fs,
+    plan: std.sim.world.Plan,
+    clock: Clock,
+    ready: Sender[Dir],
+    gates: Receiver[std.sim.fs.ServeGate],
+    ops: Latest[std.sim.fs.GateCounts]
+}
+
+fn cutover_sim_serve(take m: CutoverSimMount) -> std.sim.fs.Fs waits {
+    let CutoverSimMount(
+        image: take saved,
+        plan: take decisions,
+        clock,
+        ready: take ready,
+        gates: take gates,
+        ops: take ops,
+    ) = take m
+    let (d, port) = provide.dir(bytes L61_PORT_BYTES)
+    let _ = channel.try_send(ready, d)
+    drop(take ready)
+    let (
+        tap_tx,
+        _tap_rx,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(64u64)
+    let mut image = take saved
+    let mut plan = take decisions
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap_tx,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+fn cutover_sim_mount(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+) -> (Dir, Task[std.sim.fs.Fs], Sender[std.sim.fs.ServeGate], Latest[std.sim.fs.GateCounts]) waits {
+    let (ready_tx, ready_rx): (Sender[Dir], Receiver[Dir]) = channel.new(1u64)
+    let (
+        gate_tx,
+        gate_rx,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(4u64)
+    let ops = latest
+        .new(arc
+        .new(std.sim.fs.GateCounts(all: 0u64, writes: 0u64, barriers: 0u64, sync_dirs: 0u64)))
+    let worker = task.spawn(
+        tasks,
+        bytes L61_MOUNT_BYTES + L61_PORT_BYTES,
+        CutoverSimMount(
+            image: take image,
+            plan: take plan,
+            clock,
+            ready: take ready_tx,
+            gates: take gate_rx,
+            ops: latest.handle(ops),
+        ),
+        cutover_sim_serve,
+    )
+    let root = result.unwrap(channel.receive(ready_rx))
+    (root, take worker, take gate_tx, take ops)
+}
+
+fn cutover_sim_unmount(
+    take root: Dir,
+    take worker: Task[std.sim.fs.Fs],
+    take gates: Sender[std.sim.fs.ServeGate],
+) -> std.sim.fs.Fs waits {
+    drop(take gates)
+    drop(take root)
+    result.unwrap(task.join(take worker))
+}
+
+fn cutover_sim_options() -> store.Opening {
+    triggers.law_options()
+}
+
+// Exercises Runner `pause_progress` under injected std.sim.fs disk failure
+// during `perform_cutover`, verifying:
+// 1. `pause_progress` propagates `Error(Poisoned(_))` (never hangs or drops it).
+// 2. `control.cut.root` is reverted to `stopped` (`started == false`).
+// 3. `WritesPaused` followed by `WritesResumed` is emitted on `control.events`.
+// 4. `host_result` receives `Error(Store(Poisoned(_)))`.
+// 5. Reopening the persisted std.sim.fs disk image recovers cleanly and either
+//    retains the pre-cutover release intact (with no dangling export lease) or
+//    completes a subsequent cutover cleanly without corruption.
+@test
+fn test_cutover_pause_progress_poisoned_and_recovery(
+    tasks: Tasks,
+    r: Random,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let (c, _hand) = provide.clock(0u64, 1000u64)
+    let n_place = 1048576u64
+    let options = cutover_sim_options()
+
+    // Phase 1: create base store on std.sim.fs with an active R1 release and a
+    // committed row so we can verify state survival across poisoned cutover.
+    let (
+        setup_root,
+        setup_srv,
+        setup_gates,
+        _,
+    ) = cutover_sim_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(6101u64))
+    host.mkdir(setup_root, "store") ?=> |_| "cutover fault: mkdir store failed"
+    host.mkdir(setup_root, "scratch") ?=> |_| "cutover fault: mkdir scratch failed"
+    host.sync_dir(setup_root) ?=> |_| "cutover fault: sync root failed"
+    let setup_dir = host.open_dir(setup_root, "store") ?=> |_| "cutover fault: open store failed"
+    let mut setup_db = store.open(tasks, setup_dir, c, r, clone(options))
+        ?=> |_| "cutover fault: initial store.open failed"
+    let (
+        take _reg0,
+        take h0,
+        _,
+    ) = head_prepare(
+        mut setup_db,
+        Install(fate.none()),
+        false,
+        fate_law_r1,
+        trigger_law_schema,
+        n_place,
+        tasks,
+    )
+        ?=> |_| "cutover fault: initial head_prepare failed"
+    let wrote = store.run(
+        mut setup_db,
+        None,
+        store.copy_env(h0.effects),
+        fn(mut tx: store.Tx, tbl: store.Table[u64, u64]) -> Result[(), store.Error] {
+            store.put(mut tx, tbl, 7u64, 707u64)
+        },
+    )
+        ?=> |_| "cutover fault: seed write failed"
+    let Committed(_) = wrote else {
+        return Error("cutover fault: seed write did not commit")
+    }
+    let baseline_ver = store.version(store.snapshot(setup_db))
+    let baseline_desc = option.unwrap(
+        current_description(setup_db) ?=> |_| "cutover fault: baseline description failed",
+    )
+    store.close(take setup_db) ?=> |_| "cutover fault: setup close failed"
+    drop(take setup_dir)
+    let base_image = cutover_sim_unmount(take setup_root, take setup_srv, take setup_gates)
+
+    // Phase 2: prepare & import an R2 release on the sim disk, then kill disk
+    // writes at the next WriteOrBarrier right before calling `pause_progress`
+    // so `perform_cutover` hits `Store(Poisoned(Closed))`.
+    let (
+        fault_root,
+        fault_srv,
+        fault_gates,
+        fault_ops,
+    ) = cutover_sim_mount(tasks, c, clone(base_image), std.sim.world.plan(6102u64))
+    let fault_dir = host.open_dir(fault_root, "store") ?=> |_| "cutover fault: open fault store"
+    let scratch_dir = host.open_dir(fault_root, "scratch") ?=> |_| "cutover fault: open scratch dir"
+    let mut open_opts = clone(options)
+    open_opts.settings.create = Some(false)
+    let mut db = store.open(tasks, fault_dir, c, r, clone(open_opts))
+        ?=> |_| "cutover fault: reopen store failed"
+    let (
+        take reg,
+        take h,
+        _,
+    ) = head_prepare(mut db, Reopen, false, fate_law_r1, trigger_law_schema, n_place, tasks)
+        ?=> |_| "cutover fault: reopen head_prepare failed"
+
+    let attempt = trigger_scan_law_bytes(16u64, 9u8)
+    let at = activation_version(db) ?=> |_| "cutover fault: activation_version failed"
+    let copying = store.begin_export_copy(mut db, scratch_dir, clone(attempt), at)
+        ?=> |_| "cutover fault: begin_export_copy failed"
+    let exported = store.export_copy(take copying) ?=> |_| "cutover fault: export_copy failed"
+    let mut source = store.open_export(exported.dir, c, clone(attempt), clone(options))
+        ?=> |_| "cutover fault: open_export failed"
+    let prep_cfg = PrepareConfig(
+        scratch: exported.dir,
+        options: clone(options),
+        attempt: clone(attempt),
+        image_digest: trigger_scan_law_bytes(32u64, 11u8),
+        clock: c,
+        tasks,
+        n_place,
+        place: code.describe(fate_law_r2),
+        schema: code.describe(trigger_law_schema),
+        triggers: fate_law_entries(false),
+        fates: fate_crash_flags(),
+    )
+    law_prepare_export(prep_cfg, mut source, None)
+        ?=> |_| "cutover fault: law_prepare_export failed"
+    let validated = store.validate_prepared(exported.dir)
+        ?=> |_| "cutover fault: validate_prepared failed"
+    let work_imp = store.reserve_import(mut db, take validated)
+        ?=> |_| "cutover fault: reserve_import failed"
+    let imported = store.import_trees(take work_imp) ?=> |_| "cutover fault: import_trees failed"
+    let digest = store.imported_digest(imported)
+    store.keep_import(mut db, take imported) ?=> |_| "cutover fault: keep_import failed"
+
+    let (pub_tx, _pub_rx) = publisher_channel(16u64, RowsOnly)
+    let mut head = law_head(
+        take db,
+        take reg,
+        arc.new(take h),
+        take pub_tx,
+        head_telemetry(trace_sink, r, 1000000u64),
+    )
+    let (head_tx, _head_rx): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4u64)
+    let mut control = option
+        .unwrap(call_law_drain(c, tasks, head_tx, standalone_fields(launch_env())))
+    control.n_place = n_place
+    let (ev_tx, ev_rx): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(8u64)
+    control.events = take ev_tx
+
+    let (
+        res_tx,
+        res_rx,
+    ): (
+        Sender[Result[(u64, bool), store.DeployError]],
+        Receiver[Result[(u64, bool), store.DeployError]],
+    ) = channel.new(1u64)
+    let mut pause: Option[WritePause] = None
+    start_write_pause(
+        mut pause,
+        CutoverWork(
+            request: store.Cutover(
+                attempt: clone(attempt),
+                digest,
+                deadline: std.clock.deadline_after_ms(host.mono_ns(c), 60000u64),
+            ),
+            target_binding: None,
+            retention: None,
+            result_to: take res_tx,
+        ),
+        control,
+    )
+        ?=> |_| "cutover fault: start_write_pause failed"
+
+    // Arm a deterministic power-cut gate at the next write/barrier so the
+    // cutover commit inside `pause_progress` hits `Store(Poisoned(Closed))`.
+    let _ = latest.read(fault_ops)
+    let (hit_tx, _hit_rx): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    let _ = channel.send(
+        fault_gates,
+        std.sim.fs.ArmStop(after: 0u64, scope: WriteOrBarrier, fired: take hit_tx),
+    )
+
+    let progress = pause_progress(mut head, mut pause, control, false)
+    match progress {
+        Error(Poisoned(_)) => (),
+        Ok(
+            _,
+        ) => return Error(
+            "cutover fault: pause_progress unexpectedly succeeded past poisoned disk",
+        ),
+        Error(_) => return Error("cutover fault: pause_progress did not propagate Poisoned"),
+    }
+    if option.is_some(pause) {
+        return Error("cutover fault: pause state was not cleared on Poisoned")
+    }
+    if latest.read(control.cut.root).started {
+        return Error("cutover fault: control.cut.root was not reverted to stopped on Poisoned")
+    }
+    let Ok(WritesPaused) = channel.try_receive(ev_rx) else {
+        return Error("cutover fault: missing WritesPaused event")
+    }
+    let Ok(WritesResumed) = channel.try_receive(ev_rx) else {
+        return Error("cutover fault: missing WritesResumed event after Poisoned")
+    }
+    match channel.try_receive(res_rx) {
+        Ok(Error(Store(Poisoned(_)))) => (),
+        Ok(
+            Error(_),
+        ) => return Error("cutover fault: host_result received wrong DeployError variant"),
+        Ok(Ok(_)) => return Error("cutover fault: host_result received Ok on Poisoned"),
+        Error(_) => return Error("cutover fault: host_result never received Poisoned refusal"),
+    }
+
+    // Tear down the poisoned Head cleanly via store.close so the poisoned
+    // journal failure is reported before teardown, then crash the sim disk.
+    let Head(db: take head_db, ..) = take head
+    let _ = store.close(take head_db)
+    drop(take scratch_dir)
+    drop(take fault_dir)
+    let mut crashed_img = cutover_sim_unmount(take fault_root, take fault_srv, take fault_gates)
+    let mut crash_plan = std.sim.world.plan(6199u64)
+    std.sim.fs.crash(mut crashed_img, mut crash_plan)
+
+    // Phase 3: Reopen persisted disk image and verify clean downstream recovery
+    // — baseline row and release remain intact and writable.
+    let (
+        rec_root,
+        rec_srv,
+        rec_gates,
+        _,
+    ) = cutover_sim_mount(tasks, c, take crashed_img, std.sim.world.plan(6200u64))
+    let rec_dir = host.open_dir(rec_root, "store") ?=> |_| "cutover fault: recovery open store"
+    let mut rec_db = store.open(tasks, rec_dir, c, r, clone(open_opts))
+        ?=> |_| "cutover fault: recovery store.open failed"
+    let (
+        take _rec_reg,
+        take rec_h,
+        _,
+    ) = head_prepare(mut rec_db, Reopen, false, fate_law_r1, trigger_law_schema, n_place, tasks)
+        ?=> |_| "cutover fault: recovery head_prepare failed"
+    let rec_desc = option.unwrap(
+        current_description(rec_db) ?=> |_| "cutover fault: recovery description failed",
+    )
+    if rec_desc != baseline_desc {
+        return Error("cutover fault: poisoned cutover partially altered active release description")
+    }
+    if store.version(store.snapshot(rec_db)) < baseline_ver {
+        return Error("cutover fault: recovery regressed below baseline version")
+    }
+    let rd = store.reader(rec_db) ?=> |_| "cutover fault: recovery reader failed"
+    if store.get(rd, store.snapshot(rec_db), rec_h.effects, 7u64)
+        ?=> |_| "cutover fault: recovery get failed"
+        != Some(707u64) {
+        return Error("cutover fault: recovery lost committed baseline row")
+    }
+    // Verify the recovered store accepts new writes cleanly (no lingering export lock or poison).
+    let post = store.run(
+        mut rec_db,
+        None,
+        store.copy_env(rec_h.effects),
+        fn(mut tx: store.Tx, tbl: store.Table[u64, u64]) -> Result[(), store.Error] {
+            store.put(mut tx, tbl, 8u64, 808u64)
+        },
+    )
+        ?=> |_| "cutover fault: post-recovery write failed"
+    let Committed(_) = post else {
+        return Error("cutover fault: post-recovery write did not commit")
+    }
+    store.close(take rec_db) ?=> |_| "cutover fault: recovery close failed"
+    drop(take rec_dir)
+    let _ = cutover_sim_unmount(take rec_root, take rec_srv, take rec_gates)
+    Ok(())
+}
