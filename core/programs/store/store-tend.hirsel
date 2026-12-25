@@ -194,6 +194,26 @@ fn owe_cut(mut db: Db, problem: Error) {
     }
 }
 
+fn cut_buffers(
+    layout: manifest.PagedCutLayout,
+    staged: pager.TieredCutStage,
+    manifest_bytes: u64,
+    limit: u64,
+) -> Result[manifest.PackBuffers, Error] {
+    manifest.cut_output_buffers(
+        layout,
+        order.max(manifest_bytes, pager.tiered_cut_output_width(staged)),
+        limit,
+    )
+}
+
+type CutSettlement {
+    account: txn.PinnedCutAccount,
+    banks: CutBanks,
+    tail_bases: pages.TailBases,
+    resident_pages: u64
+}
+
 // The stage inputs a plan quantum hands to the next one.
 type CutBasis {
     staged: pager.TieredCutStage,
@@ -331,10 +351,7 @@ type CutWork =
     | WorkInstall(
         plan: CutBasis,
         prepared: PreparedDiskCut,
-        account: txn.PinnedCutAccount,
-        banks: CutBanks,
-        tail_bases: pages.TailBases,
-        resident_pages: u64,
+        settlement: CutSettlement,
         releasing: Option[manifest.LocationRelease],
     )
 
@@ -952,11 +969,7 @@ fn plan_quantum(
                     take problem,
                 ) => return attempt_refused(mut db, take basis, take tried, take problem),
             }
-            let buffers = manifest.cut_output_buffers(
-                cut_plan,
-                order.max(basis.manifest_bytes, pager.tiered_cut_output_width(basis.staged)),
-                flight.limit,
-            )
+            let buffers = cut_buffers(cut_plan, basis.staged, basis.manifest_bytes, flight.limit)
             let ready = match take buffers {
                 Ok(take ready) => take ready,
                 Error(
@@ -1286,27 +1299,18 @@ fn plan_quantum(
             // An empty Tiered stage leaves every head its live roots
             // (`install_tiered_holders`), so each keeps the bank its commits
             // patched. A bank of the pinned roots would miss their keys.
-            let banks = match view basis.staged.outcome {
-                NoTieredChanges(
-                    ..,
-                ) => prepare_cut_banks_pinned(
-                    db,
-                    flight.pinned,
-                    flight.delta,
-                    list.new(),
-                    flight.slots,
-                )?,
-                SealedTieredCut(
-                    sealed_roots,
-                    ..,
-                ) => prepare_cut_banks_pinned(
-                    db,
-                    flight.pinned,
-                    flight.delta,
-                    sealed_roots,
-                    flight.slots,
-                )?,
+            let live: List[pages.Roots] = list.new()
+            let sealed: View[List[pages.Roots]] = match view basis.staged.outcome {
+                NoTieredChanges(..) => view live,
+                SealedTieredCut(sealed_roots, ..) => view sealed_roots,
             }
+            let banks = prepare_cut_banks_pinned(
+                db,
+                flight.pinned,
+                flight.delta,
+                sealed,
+                flight.slots,
+            )?
             let tail_bases = prepare_sealed_tail_bases_pinned(
                 db,
                 flight.pinned,
@@ -1392,10 +1396,12 @@ fn plan_quantum(
                 releasing: take releasing,
                 plan: take basis,
                 prepared: take prepared,
-                account,
-                banks: take banks,
-                tail_bases: take tail_bases,
-                resident_pages,
+                settlement: CutSettlement(
+                    account,
+                    banks: take banks,
+                    tail_bases: take tail_bases,
+                    resident_pages,
+                ),
             ))
         },
         WorkInstall(..) => fail("store: the install runs on the head's records"),
@@ -1786,10 +1792,7 @@ fn install_cut(
         releasing: take releasing,
         plan: take plan,
         prepared: take prepared,
-        account,
-        banks: take banks,
-        tail_bases: take tail_bases,
-        resident_pages,
+        settlement: take settlement,
     ) = take work else {
         fail("store: a cut installs only after its publish")
     }
@@ -1821,25 +1824,48 @@ fn install_cut(
         },
     )
     db.tend.releasing = take releasing
-    db.accounting.checkpointed = generation
-    db.accounting.tiered_reserve = cut_pager_reserve(db, delta)
-    let unchanged = txn.apply_pinned_cut_account(mut db.accounting, account)
-    db.accounting.page_resident = resident_pages
     let mut staged_now = take staged
-    let wants_emitted = match emitted_out {
-        Some(_) => true,
-        None => false,
-    }
-    if wants_emitted {
+    if option.is_some(emitted_out) {
         let extracted = match staged_now.outcome {
             SealedTieredCut(mut emitted, ..) => replace(mut emitted, map.new()),
             NoTieredChanges(..) => map.new(),
         }
         emitted_out = Some(take extracted)
     }
+    install_published_cut(
+        mut db,
+        generation,
+        take delta,
+        take slots,
+        take staged_now,
+        take settlement,
+    )
+    queue_removals(mut db, take removals)
+    note_relief_progress(mut db)
+    Ok(Ticket(store: db.store, open: open_token(db), mark: Cut(generation)))
+}
+
+fn install_published_cut(
+    mut db: Db,
+    generation: u64,
+    take delta: HolderDelta,
+    take slots: Option[pages.HeadSlots],
+    take staged: pager.TieredCutStage,
+    take settlement: CutSettlement,
+) {
+    let CutSettlement(
+        account,
+        banks: take banks,
+        tail_bases: take tail_bases,
+        resident_pages,
+    ) = take settlement
+    db.accounting.checkpointed = generation
+    db.accounting.tiered_reserve = cut_pager_reserve(db, delta)
+    let unchanged = txn.apply_pinned_cut_account(mut db.accounting, account)
+    db.accounting.page_resident = resident_pages
     let leased_step = build_leased_step(db, delta)
     let held_delta = if unchanged {
-        install_tiered_holders(mut db, take delta, take staged_now)
+        install_tiered_holders(mut db, take delta, take staged)
     } else {
         take delta
     }
@@ -1852,9 +1878,6 @@ fn install_cut(
         }
     }
     record_leased_step(mut db, take leased_step)
-    queue_removals(mut db, take removals)
-    note_relief_progress(mut db)
-    Ok(Ticket(store: db.store, open: open_token(db), mark: Cut(generation)))
 }
 
 fn queue_removals(mut db: Db, take plan: journal.DiskRemovals) {

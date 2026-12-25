@@ -1583,149 +1583,6 @@ pkg fn reader_load_blob(
     Ok(arc.share(row))
 }
 
-fn hydrate_page_node(
-    mut source: CheckpointReader,
-    page: Arc[page_layout.Page],
-    empty_collection: Arc[page_layout.Page],
-    only: Option[Bytes],
-    cached: Option[View[Map[(u64, u64), Arc[format.TieredFrame]]]],
-    mut loaded_pages: Map[u64, Arc[page_layout.Page]],
-    mut loaded_blobs: Map[u64, Arc[Bytes]],
-) -> Result[(Arc[page_layout.Page], bool), store.Error] waits {
-    let stamp = page_layout.stamp(page_layout.image_of(page))
-    if stamp != 0 {
-        if let Some(existing) = map.get(loaded_pages, stamp) {
-            return Ok((arc.share(existing), true))
-        }
-    }
-    let n = page_layout.count(page_layout.image_of(page))
-    let lvl = page_layout.level(page_layout.image_of(page))
-    let domain = page_layout.key_domain(page_layout.image_of(page))
-    let owns_kids = lvl != 0 || domain == CollectionMap
-    let mut kids: List[page_layout.Slot] = list.new()
-    let mut blobs: List[page_layout.BlobSlot] = list.new()
-    let mut changed = false
-    if owns_kids {
-        let selected = match only {
-            Some(key) if domain == CollectionMap => {
-                let image = page_layout.image_of(page)
-                if lvl == 0 {
-                    let (slot, hit) = page_layout.search(image, key)
-                    if !hit {
-                        return Ok((arc.share(page), false))
-                    }
-                    Some(slot)
-                } else {
-                    page_layout.descend(image, key)
-                }
-            },
-            _ => None,
-        }
-        types.capacity(list.try_reserve(mut kids, n))?
-        for slot in 0u64 .. n {
-            let edge = option.unwrap(page_layout.child_slot(page, slot))
-            if let Some(wanted) = selected {
-                if slot != wanted {
-                    list.push(mut kids, clone(edge))
-                    continue
-                }
-            }
-            let hydrated: Arc[page_layout.Page] = match edge {
-                HotPage(kid) => {
-                    let (
-                        take next_kid,
-                        kid_changed,
-                    ) = hydrate_page_node(
-                        mut source,
-                        arc.share(kid),
-                        empty_collection,
-                        only,
-                        cached,
-                        mut loaded_pages,
-                        mut loaded_blobs,
-                    )?
-                    if kid_changed {
-                        changed = true
-                    }
-                    take next_kid
-                },
-                ColdPage(ptr) => {
-                    changed = true
-                    if ptr.stamp == 0 {
-                        arc.share(empty_collection)
-                    } else if let Some(existing) = map.get(loaded_pages, ptr.stamp) {
-                        arc.share(existing)
-                    } else {
-                        let cached_cold: Option[Arc[page_layout.Page]] = match cached {
-                            Some(decoded) => pages.decoded_page(decoded, ptr),
-                            None => None,
-                        }
-                        let cold_page = match take cached_cold {
-                            Some(take hit) => take hit,
-                            None => reader_load_collection_page(mut source, ptr)?,
-                        }
-                        let (
-                            take ready,
-                            _,
-                        ) = hydrate_page_node(
-                            mut source,
-                            cold_page,
-                            empty_collection,
-                            only,
-                            cached,
-                            mut loaded_pages,
-                            mut loaded_blobs,
-                        )?
-                        take ready
-                    }
-                },
-            }
-            list.push(mut kids, HotPage(take hydrated))
-        }
-    } else {
-        for slot in 0u64 .. n {
-            if let Some(
-                BlobEdge(body),
-            ) = page_layout.owning_edge(page_layout.image_of(page), slot) {
-                types.capacity(list.try_reserve(mut blobs, 1))?
-                let edge = option.unwrap(page_layout.blob_slot(page, body.body))
-                let resident: Arc[Bytes] = match edge {
-                    HotBlob(raw) => arc.share(raw),
-                    ColdBlob(ref_ptr) => {
-                        changed = true
-                        if let Some(existing) = map.get(loaded_blobs, ref_ptr.stamp) {
-                            arc.share(existing)
-                        } else {
-                            let held: Option[Arc[Bytes]] = match cached {
-                                Some(decoded) => pages.decoded_blob(decoded, ref_ptr),
-                                None => None,
-                            }
-                            let loaded = match take held {
-                                Some(take hit) => take hit,
-                                None => reader_load_blob(mut source, ref_ptr)?,
-                            }
-                            types.capacity(map.try_reserve(mut loaded_blobs, 1))?
-                            map.insert(mut loaded_blobs, ref_ptr.stamp, arc.share(loaded))
-                            take loaded
-                        }
-                    },
-                }
-                list.push(mut blobs, HotBlob(take resident))
-            }
-        }
-    }
-    let ready = if changed {
-        pages.page_result(types.capacity(page_layout.with_slots(page, take kids, take blobs))?)?
-    } else {
-        arc.share(page)
-    }
-    if stamp != 0 {
-        types.capacity(map.try_reserve(mut loaded_pages, 1))?
-        map.insert(mut loaded_pages, stamp, arc.share(ready))
-    }
-    Ok((take ready, changed))
-}
-
 pkg fn hydrate_page_tree(
     d: Dir,
     tree: pages.PageTree,
@@ -1772,19 +1629,16 @@ fn hydrate_collections_with(
             },
         )?,
     }
-    let mut source = open_checkpoint_reader_with_cache(d, backing, None, true)?
-    let mut loaded_blobs: Map[u64, Arc[Bytes]] = map.new()
-    let hydrated = hydrate_page_node(
-        mut source,
-        tree.root,
-        empty_collection,
-        only,
+    let reader = open_checkpoint_reader_with_cache(d, backing, None, true)?
+    let mut walk = new_hydration(
+        take reader,
         None,
-        mut loaded,
-        mut loaded_blobs,
+        arc.share(empty_collection),
+        replace(mut loaded, map.new()),
     )
-    let closed = close_checkpoint_reader(take source)
-    let (take root, _) = hydrated?
+    let hydrated = hydrate_root(mut walk, tree.root, only)
+    let closed = close_hydration(take walk, mut loaded)
+    let root = hydrated?
     closed?
     Ok(pages.PageTree(
         checkpoint: if option.is_some(only) {
@@ -1800,26 +1654,13 @@ fn hydrate_collections_with(
     ))
 }
 
-pkg fn hydrate_page_roots_all(
-    d: Dir,
-    id: store.StoreId,
-    record: PageManifest,
-    holders: List[pages.PageRoots],
-) -> Result[List[pages.PageRoots], store.Error] waits {
-    let empty_extra: Map[u64, Arc[page_layout.Page]] = map.new()
-    let (take out, _) = hydrate_page_roots_with_snapshots(d, id, record, holders, empty_extra)?
-    Ok(take out)
-}
-
-pkg fn hydrate_page_roots_with_snapshots(
-    d: Dir,
-    id: store.StoreId,
-    record: PageManifest,
-    holders: List[pages.PageRoots],
-    extra_roots: Map[u64, Arc[page_layout.Page]],
-) -> Result[(List[pages.PageRoots], Map[u64, Arc[page_layout.Page]]), store.Error] waits {
-    let mut loaded: Map[u64, Arc[page_layout.Page]] = map.new()
-    hydrate_page_roots_with_cache(d, id, record, holders, extra_roots, None, mut loaded)
+fn close_hydration(
+    take walk: CutHydration,
+    mut loaded: Map[u64, Arc[page_layout.Page]],
+) -> Result[(), store.Error] waits {
+    let CutHydration(reader: take reader, loaded: take ready, ..) = take walk
+    loaded = take ready
+    close_checkpoint_reader(take reader)
 }
 
 pkg fn hydrate_page_roots_with_cache(
@@ -1839,93 +1680,51 @@ pkg fn hydrate_page_roots_with_cache(
             break
         }
     }
-    let mut loaded_blobs: Map[u64, Arc[Bytes]] = map.new()
-    let matched_cache: Option[
-        Arc[pages.CheckpointReadCache],
-    ] = match (view backing, take read_cache) {
-        (
-            Some(tree),
-            Some(take held),
-        ) if pages.checkpoint_read_cache_matches(held, tree.store, tree.index) => Some(take held),
-        _ => None,
-    }
-    let reader_shared: Option[Arc[pages.CheckpointReadCache]] = match view matched_cache {
-        Some(held) => Some(arc.share(held)),
-        None => None,
-    }
-    let mut source = match view backing {
-        Some(tree) => open_checkpoint_reader_with_cache(d, tree, take reader_shared, true)?,
-        None => open_checkpoint_reader_option(d, id, record.checkpoint, record.next_stamp, true)?,
-    }
-    let cached: Option[View[Map[(u64, u64), Arc[format.TieredFrame]]]] = match view matched_cache {
-        Some(held) => Some(view held.decoded),
-        None => None,
-    }
-    let empty_collection = disk_allocation(
+    let empty = disk_allocation(
         fn() -> Result[Arc[page_layout.Page], store.Error] {
             Ok(page_layout.empty(0, 0, Collection))
         },
     )?
-    let mut out: List[pages.PageRoots] = list.with_capacity(list.len(holders))
-    let mut hydrated_extra: Map[u64, Arc[page_layout.Page]] = map.new()
-    let mut fault: Option[store.Error] = None
+    let (take reader, take cache) = hydration_reader(d, id, record, backing, take read_cache)?
+    let mut walk = new_hydration(
+        take reader,
+        take cache,
+        arc.share(empty),
+        replace(mut loaded_pages, map.new()),
+    )
+    let hydrated = hydrate_holders(mut walk, holders, extra_roots, empty)
+    let closed = close_hydration(take walk, mut loaded_pages)
+    let ready = hydrated?
+    closed?
+    Ok(take ready)
+}
+
+fn hydrate_holders(
+    mut walk: CutHydration,
+    holders: List[pages.PageRoots],
+    extra_roots: Map[u64, Arc[page_layout.Page]],
+    empty: Arc[page_layout.Page],
+) -> Result[(List[pages.PageRoots], Map[u64, Arc[page_layout.Page]]), store.Error] waits {
+    let mut out: List[pages.PageRoots] = list.new()
+    types.capacity(list.try_reserve(mut out, list.len(holders)))?
     for holder in holders {
         let mut roots = pages.share_roots(holder)
         if option.is_some(roots.collections.checkpoint) {
-            let empty_for = match view roots.collections.empty_collection {
-                Some(empty) => arc.share(empty),
-                None => arc.share(empty_collection),
+            walk.empty = match view roots.collections.empty_collection {
+                Some(held) => arc.share(held),
+                None => arc.share(empty),
             }
-            match hydrate_page_node(
-                mut source,
-                roots.collections.root,
-                empty_for,
-                None,
-                cached,
-                mut loaded_pages,
-                mut loaded_blobs,
-            ) {
-                Ok((take ready, _)) => {
-                    roots.collections.root = take ready
-                    roots.collections.checkpoint = None
-                },
-                Error(take problem) => {
-                    fault = Some(take problem)
-                    break
-                },
-            }
+            roots.collections.root = hydrate_root(mut walk, roots.collections.root, None)?
+            roots.collections.checkpoint = None
         }
         list.push(mut out, take roots)
     }
-    if let None = view fault {
-        for (stamp, page) in extra_roots {
-            match hydrate_page_node(
-                mut source,
-                page,
-                empty_collection,
-                None,
-                cached,
-                mut loaded_pages,
-                mut loaded_blobs,
-            ) {
-                Ok((take ready, _)) => {
-                    if let Error(problem) = types.capacity(map.try_reserve(mut hydrated_extra, 1)) {
-                        fault = Some(problem)
-                        break
-                    }
-                    map.insert(mut hydrated_extra, stamp, take ready)
-                },
-                Error(take problem) => {
-                    fault = Some(take problem)
-                    break
-                },
-            }
-        }
+    walk.empty = arc.share(empty)
+    let mut hydrated_extra: Map[u64, Arc[page_layout.Page]] = map.new()
+    for (stamp, page) in extra_roots {
+        let ready = hydrate_root(mut walk, page, None)?
+        types.capacity(map.try_reserve(mut hydrated_extra, 1))?
+        map.insert(mut hydrated_extra, stamp, take ready)
     }
-    let closed = close_checkpoint_reader(take source)
-    if let Some(take problem) = take fault {
-        return Error(take problem)
-    }
-    closed?
     Ok((take out, take hydrated_extra))
 }

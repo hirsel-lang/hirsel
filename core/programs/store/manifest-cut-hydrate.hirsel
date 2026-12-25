@@ -1,8 +1,26 @@
+type HydrationFrame: send {
+    page: Arc[page_layout.Page],
+    next: u64,
+    kids: List[page_layout.Slot],
+    blobs: List[page_layout.BlobSlot],
+    changed: bool
+}
+
+fn hydration_frame(page: Arc[page_layout.Page]) -> HydrationFrame {
+    HydrationFrame(
+        page: arc.share(page),
+        next: 0,
+        kids: list.new(),
+        blobs: list.new(),
+        changed: false,
+    )
+}
+
 pkg type CutHydration: send {
     reader: CheckpointReader,
     shared: Option[Arc[pages.CheckpointReadCache]],
     empty: Arc[page_layout.Page],
-    stack: List[(Arc[page_layout.Page], u64)],
+    stack: List[HydrationFrame],
     loaded: Map[u64, Arc[page_layout.Page]],
     blobs: Map[u64, Arc[Bytes]],
     blob_keys: List[u64],
@@ -23,7 +41,7 @@ pkg fn begin_hydration(
     take loaded: Map[u64, Arc[page_layout.Page]],
     frames: u64,
 ) -> Result[CutHydration, store.Error] waits {
-    let mut stack: List[(Arc[page_layout.Page], u64)] = list.new()
+    let mut stack: List[HydrationFrame] = list.new()
     let mut backing: Option[Arc[pages.DirectoryTree]] = None
     let mut seen: Map[u64, ()] = map.new()
     let mut before = 0u64
@@ -31,7 +49,7 @@ pkg fn begin_hydration(
     for holder in roots {
         if let Some(tree) = view holder.collections.checkpoint {
             backing = Some(arc.share(tree))
-            list.push(mut stack, (arc.share(holder.collections.root), 0))
+            list.push(mut stack, hydration_frame(holder.collections.root))
             before = int.saturating_add(
                 before,
                 pages.page_image_charge(holder.collections.root, mut seen)?,
@@ -44,132 +62,206 @@ pkg fn begin_hydration(
     types.capacity(map.try_reserve(mut ready, frames))?
     types.capacity(map.try_reserve(mut charged, frames))?
     types.capacity(list.try_reserve(mut release, frames))?
-    let matched_shared: Option[Arc[pages.CheckpointReadCache]] = match view backing {
+    let (take reader, take cache) = hydration_reader(d, id, record, backing, Some(take shared))?
+    let mut walk = new_hydration(
+        take reader,
+        take cache,
+        page_layout.empty(0, 0, Collection),
+        take ready,
+    )
+    walk.stack = take stack
+    walk.charged = take charged
+    walk.before = before
+    walk.release = take release
+    Ok(take walk)
+}
+
+fn hydration_reader(
+    d: Dir,
+    id: store.StoreId,
+    record: PageManifest,
+    backing: Option[Arc[pages.DirectoryTree]],
+    take shared: Option[Arc[pages.CheckpointReadCache]],
+) -> Result[(CheckpointReader, Option[Arc[pages.CheckpointReadCache]]), store.Error] waits {
+    let Some(tree) = view backing else {
+        return Ok((
+            open_checkpoint_reader_option(d, id, record.checkpoint, record.next_stamp, true)?,
+            None,
+        ))
+    }
+    let cache: Option[Arc[pages.CheckpointReadCache]] = match take shared {
         Some(
-            tree,
-        ) if pages.checkpoint_read_cache_matches(
-            shared,
-            tree.store,
-            tree.index,
-        ) => Some(take shared),
+            take held,
+        ) if pages.checkpoint_read_cache_matches(held, tree.store, tree.index) => Some(take held),
         _ => None,
     }
-    let reader_shared: Option[Arc[pages.CheckpointReadCache]] = match view matched_shared {
-        Some(held) => Some(arc.share(held)),
-        None => None,
-    }
-    let reader = match view backing {
-        Some(tree) => open_checkpoint_reader_with_cache(d, tree, take reader_shared, true)?,
-        None => open_checkpoint_reader_option(d, id, record.checkpoint, record.next_stamp, true)?,
-    }
-    Ok(CutHydration(
+    let reader = open_checkpoint_reader_with_cache(d, tree, clone(cache), true)?
+    Ok((take reader, take cache))
+}
+
+fn new_hydration(
+    take reader: CheckpointReader,
+    take shared: Option[Arc[pages.CheckpointReadCache]],
+    take empty: Arc[page_layout.Page],
+    take loaded: Map[u64, Arc[page_layout.Page]],
+) -> CutHydration {
+    CutHydration(
         reader: take reader,
-        shared: take matched_shared,
-        empty: page_layout.empty(0, 0, Collection),
-        stack: take stack,
-        loaded: take ready,
+        shared: take shared,
+        empty: take empty,
+        stack: list.new(),
+        loaded: take loaded,
         blobs: map.new(),
         blob_keys: list.new(),
-        charged: take charged,
-        before,
+        charged: map.new(),
+        before: 0,
         after: 0,
         catching_up: false,
         ready: false,
-        release: take release,
-    ))
+        release: list.new(),
+    )
 }
 
-pkg fn hydration_units(mut walk: CutHydration, units: u64) -> Result[bool, store.Error] waits {
-    for _ in 0 .. units {
-        let Some((take page, from)) = list.pop(mut walk.stack) else {
-            return Ok(true)
+fn advance_hydration(
+    mut walk: CutHydration,
+    only: Option[Bytes],
+    stepped: bool,
+) -> Result[Option[(Arc[page_layout.Page], bool)], store.Error] waits {
+    let mut frame = option.unwrap(list.pop(mut walk.stack))
+    let page = arc.share(frame.page)
+    let image = page_layout.image_of(page)
+    let stamp = page_layout.stamp(image)
+    if stamp != 0 {
+        if let Some(existing) = map.get(walk.loaded, stamp) {
+            return Ok(Some((arc.share(existing), true)))
         }
-        let image = page_layout.image_of(page)
-        let stamp = page_layout.stamp(image)
-        let cached = match view walk.shared {
-            Some(shared) => Some(view shared.decoded),
-            None => None,
-        }
-        let mut descend = false
-        if !map.contains(walk.loaded, stamp)
-            && (page_layout.level(image) != 0 || page_layout.key_domain(image) == CollectionMap) {
-            for slot in from .. page_layout.count(image) {
-                let child = match option.unwrap(page_layout.child_slot(page, slot)) {
-                    HotPage(kid) => {
-                        let key = page_layout.stamp(page_layout.image_of(kid))
-                        if key == 0 || map.contains(walk.loaded, key) {
-                            continue
-                        }
-                        arc.share(kid)
-                    },
-                    ColdPage(ptr) => {
-                        if ptr.stamp == 0 || map.contains(walk.loaded, ptr.stamp) {
-                            continue
-                        }
-                        let found = match cached {
-                            Some(decoded) => pages.decoded_page(decoded, ptr),
-                            None => None,
-                        }
-                        match take found {
-                            Some(take hit) => take hit,
-                            None => reader_load_collection_page(mut walk.reader, ptr)?,
-                        }
-                    },
+    }
+    let n = page_layout.count(image)
+    let lvl = page_layout.level(image)
+    let domain = page_layout.key_domain(image)
+    if lvl != 0 || domain == CollectionMap {
+        let selected = match only {
+            Some(key) if domain == CollectionMap => {
+                if lvl == 0 {
+                    let (slot, hit) = page_layout.search(image, key)
+                    if !hit {
+                        return Ok(Some((take page, false)))
+                    }
+                    Some(slot)
+                } else {
+                    page_layout.descend(image, key)
                 }
-                types.capacity(list.try_reserve(mut walk.stack, 2))?
-                list.push(mut walk.stack, (arc.share(page), slot + 1))
-                list.push(mut walk.stack, (take child, 0))
-                descend = true
+            },
+            _ => None,
+        }
+        if frame.next == 0 {
+            types.capacity(list.try_reserve(mut frame.kids, n))?
+        }
+        for slot in frame.next .. n {
+            let edge = option.unwrap(page_layout.child_slot(page, slot))
+            if let Some(wanted) = selected {
+                if slot != wanted {
+                    list.push(mut frame.kids, clone(edge))
+                    continue
+                }
+            }
+            let child = match edge {
+                HotPage(kid) => arc.share(kid),
+                ColdPage(ptr) => {
+                    frame.changed = true
+                    if ptr.stamp == 0 {
+                        list.push(mut frame.kids, HotPage(arc.share(walk.empty)))
+                        continue
+                    }
+                    if let Some(existing) = map.get(walk.loaded, ptr.stamp) {
+                        list.push(mut frame.kids, HotPage(arc.share(existing)))
+                        continue
+                    }
+                    let found = match view walk.shared {
+                        Some(shared) => pages.decoded_page(shared.decoded, ptr),
+                        None => None,
+                    }
+                    match take found {
+                        Some(take hit) => take hit,
+                        None => reader_load_collection_page(mut walk.reader, ptr)?,
+                    }
+                },
+            }
+            frame.next = slot + 1
+            types.capacity(list.try_reserve(mut walk.stack, 2))?
+            list.push(mut walk.stack, take frame)
+            list.push(mut walk.stack, hydration_frame(child))
+            return Ok(None)
+        }
+    } else {
+        for slot in frame.next .. n {
+            let Some(BlobEdge(body)) = page_layout.owning_edge(image, slot) else {
+                continue
+            }
+            types.capacity(list.try_reserve(mut frame.blobs, 1))?
+            let edge = option.unwrap(page_layout.blob_slot(page, body.body))
+            match edge {
+                HotBlob(_) => list.push(mut frame.blobs, clone(edge)),
+                ColdBlob(ptr) => {
+                    frame.changed = true
+                    if let Some(existing) = map.get(walk.blobs, ptr.stamp) {
+                        list.push(mut frame.blobs, HotBlob(arc.share(existing)))
+                        continue
+                    }
+                    let found = match view walk.shared {
+                        Some(shared) => pages.decoded_blob(shared.decoded, ptr),
+                        None => None,
+                    }
+                    let raw = match take found {
+                        Some(take hit) => take hit,
+                        None => reader_load_blob(mut walk.reader, ptr)?,
+                    }
+                    types.capacity(map.try_reserve(mut walk.blobs, 1))?
+                    if stepped {
+                        types.capacity(list.try_reserve(mut walk.blob_keys, 1))?
+                        list.push(mut walk.blob_keys, ptr.stamp)
+                    }
+                    map.insert(mut walk.blobs, ptr.stamp, arc.share(raw))
+                    list.push(mut frame.blobs, HotBlob(take raw))
+                    frame.next = slot + 1
+                    list.push(mut walk.stack, take frame)
+                    return Ok(None)
+                },
+            }
+        }
+    }
+    let HydrationFrame(kids: take kids, blobs: take blobs, changed, ..) = take frame
+    let ready = if changed {
+        pages.page_result(types.capacity(page_layout.with_slots(page, take kids, take blobs))?)?
+    } else {
+        take page
+    }
+    if stamp != 0 {
+        types.capacity(map.try_reserve(mut walk.loaded, 1))?
+        map.insert(mut walk.loaded, stamp, arc.share(ready))
+    }
+    Ok(Some((take ready, changed)))
+}
+
+fn run_hydration(
+    mut walk: CutHydration,
+    only: Option[Bytes],
+    budget: Option[u64],
+) -> Result[Option[Arc[page_layout.Page]], store.Error] waits {
+    let mut units = 0u64
+    while !list.is_empty(walk.stack) forever {
+        if let Some(limit) = budget {
+            if units == limit {
                 break
             }
+            units += 1
         }
-        if !descend
-            && !map.contains(walk.loaded, stamp)
-            && page_layout.level(image) == 0
-            && page_layout.key_domain(image) != CollectionMap {
-            let mut slot = from
-            while let Some(edge) = page_layout.blob_slot(page, int.narrow(slot)) limit 65536 {
-                slot += 1
-                if let ColdBlob(ptr) = edge {
-                    if !map.contains(walk.blobs, ptr.stamp) {
-                        let found = match view walk.shared {
-                            Some(shared) => pages.decoded_blob(shared.decoded, ptr),
-                            None => None,
-                        }
-                        let body = match take found {
-                            Some(take hit) => take hit,
-                            None => reader_load_blob(mut walk.reader, ptr)?,
-                        }
-                        types.capacity(map.try_reserve(mut walk.blobs, 1))?
-                        types.capacity(list.try_reserve(mut walk.blob_keys, 1))?
-                        map.insert(mut walk.blobs, ptr.stamp, take body)
-                        list.push(mut walk.blob_keys, ptr.stamp)
-                        types.capacity(list.try_reserve(mut walk.stack, 1))?
-                        list.push(mut walk.stack, (arc.share(page), slot))
-                        descend = true
-                        break
-                    }
-                }
-            }
+        let Some(
+            (take hydrated, changed),
+        ) = advance_hydration(mut walk, only, option.is_some(budget))? else {
+            continue
         }
-        if !descend {
-            let cache = clone(walk.shared)
-            let decoded = match view cache {
-                Some(shared) => Some(view shared.decoded),
-                None => None,
-            }
-            let (
-                take hydrated,
-                _,
-            ) = hydrate_page_node(
-                mut walk.reader,
-                page,
-                walk.empty,
-                None,
-                decoded,
-                mut walk.loaded,
-                mut walk.blobs,
-            )?
+        if option.is_some(budget) {
             if !walk.catching_up {
                 walk
                     .after = int.saturating_add(
@@ -178,10 +270,33 @@ pkg fn hydration_units(mut walk: CutHydration, units: u64) -> Result[bool, store
                 )
             }
             types.capacity(list.try_reserve(mut walk.release, 1))?
-            list.push(mut walk.release, stamp)
+            list.push(mut walk.release, page_layout.stamp(page_layout.image_of(hydrated)))
+        }
+        if list.is_empty(walk.stack) {
+            return Ok(Some(take hydrated))
+        }
+        let parent = list.len(walk.stack) - 1
+        if walk.stack[parent].next != 0 {
+            walk.stack[parent].changed = walk.stack[parent].changed || changed
+            list.push(mut walk.stack[parent].kids, HotPage(take hydrated))
         }
     }
+    Ok(None)
+}
+
+pkg fn hydration_units(mut walk: CutHydration, units: u64) -> Result[bool, store.Error] waits {
+    let _ = run_hydration(mut walk, None, Some(units))?
     Ok(list.is_empty(walk.stack))
+}
+
+fn hydrate_root(
+    mut walk: CutHydration,
+    page: Arc[page_layout.Page],
+    only: Option[Bytes],
+) -> Result[Arc[page_layout.Page], store.Error] waits {
+    types.capacity(list.try_reserve(mut walk.stack, 1))?
+    list.push(mut walk.stack, hydration_frame(page))
+    Ok(option.unwrap(run_hydration(mut walk, only, None)?))
 }
 
 // Visit one snapshot of edits since Pin. A second moving target could
@@ -196,11 +311,11 @@ pkg fn catch_up_hydration(
     types.capacity(list.try_reserve(mut walk.stack, list.len(roots) + map.len(extras)))?
     for holder in roots {
         if option.is_some(holder.collections.checkpoint) {
-            list.push(mut walk.stack, (arc.share(holder.collections.root), 0))
+            list.push(mut walk.stack, hydration_frame(holder.collections.root))
         }
     }
     for (_, root) in extras {
-        list.push(mut walk.stack, (arc.share(root), 0))
+        list.push(mut walk.stack, hydration_frame(root))
     }
     Ok(())
 }
@@ -217,31 +332,6 @@ pkg fn release_hydration_cache(mut walk: CutHydration, units: u64) -> bool {
             let _ = map.remove(mut walk.blobs, stamp)
         }
         return false
-    }
-    if map.len(walk.blobs) != 0 {
-        let mut remaining = order.min(units, 2048)
-        while remaining != 0 && map.len(walk.blobs) != 0 limit 32 {
-            let batch = order.min(remaining, 64)
-            let mut keys: Inline[u64, 64] = [0; 64]
-            let mut count = 0u64
-            for (stamp, _) in walk.blobs {
-                if count >= batch {
-                    break
-                }
-                keys[count] = stamp
-                count += 1
-            }
-            if count == 0 {
-                break
-            }
-            for i in 0 .. count {
-                let _ = map.remove(mut walk.blobs, keys[i])
-            }
-            remaining -= count
-        }
-        if map.len(walk.blobs) != 0 {
-            return false
-        }
     }
     reader_drain_buffered_cache(mut walk.reader, units)
 }
