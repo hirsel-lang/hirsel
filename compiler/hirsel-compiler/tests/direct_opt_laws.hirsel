@@ -1860,3 +1860,387 @@ fn multi_pred_and_multi_succ_backward_dse_drops_overwritten_stores_soundly() {
     let ran = rn_run_object(src)
     assert(ran.result == Some([220]) && ran.leaked == 0)
 }
+
+@test
+fn simd_find_byte_and_compare_bytes_emit_packed_ops_on_both_arches() {
+    let src =
+        #|fn find_in(xs: Bytes, lo: u64, hi: u64, needle: u8) -> Option[u64] {
+        #|    list.find_byte(xs, lo, hi, needle)
+        #|}
+        #|fn find_str(s: String, at: u64) -> Option[u64] {
+        #|    string.find(s, at, ":")
+        #|}
+        #|fn next_ln(s: String, at: u64) -> u64 {
+        #|    match string.next_line(s, at) {
+        #|        Some((line, next)) => list.len(string.as_bytes(line)) + next,
+        #|        None => 0,
+        #|    }
+        #|}
+        #|fn cmp_bytes(a: Bytes, b: Bytes) -> Order {
+        #|    list.compare_bytes(a, b)
+        #|}
+        #|fn lt_text(a: String, b: String) -> bool {
+        #|    a < b
+        #|}
+        #|
+    let bodies = cost_bodies(src)
+    for i in 0u64 .. list.len(bodies) {
+        let b = view bodies[i]
+        let mut work = lower.no_passes()
+        let Ok(Some(take packed)) = lower.compiled_body(clone(b), mut work, still_clock) else {
+            fail("missing packed body for byte search/compare \(i)")
+        }
+        assert(packs(packed, machine.PackEqI8) != 0)
+        assert(packs(packed, machine.PackMaskI8) != 0)
+        assert(packs(packed, machine.PackJoin) == 0)
+        assert(result.is_ok(native.compile_target(clone(b), 0, member.X86_64Linux)))
+        assert(result.is_ok(native.compile_target(clone(b), 0, member.Aarch64Linux)))
+        let Ok((take xp, _, _)) = direct.native_selection(packed) else {
+            fail("x86 native selection refused for body \(i)")
+        }
+        assert(direct_check.native_plan(packed, xp) == Ok(()))
+        let arm = arm_plan_of(packed)
+        assert(direct_check.arm_plan(packed, arm) == Ok(()))
+    }
+}
+
+@test
+fn simd_find_byte_and_compare_bytes_exact_first_hit_and_boundaries() {
+    let ran = rn_run_object(
+        #|fn make_buf(n: u64, fill: u8) -> Bytes {
+        #|    let mut out: Bytes = list.with_capacity(n)
+        #|    for _ in 0u64 .. n {
+        #|        list.push(mut out, fill)
+        #|    }
+        #|    out
+        #|}
+        #|
+        #|fn check_find() -> i64 {
+        #|    // Lengths spanning <16, exact 16, 16+1, 31, 32, 33 with sentinel needle right after `end`.
+        #|    let lens: List[u64] = [0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 48, 49]
+        #|    for n in lens {
+        #|        let mut b = make_buf(n + 16, b'a')
+        #|        // Put target byte immediately past `end` (must never be over-read!).
+        #|        for k in n .. n + 16 {
+        #|            b[k] = b'z'
+        #|        }
+        #|        if list.find_byte(b, 0, n, b'z') != None { return 100 + int.truncate(n) }
+        #|        // Slice starting at non-zero offset with target byte before `start` and at `end`.
+        #|        let mut padded = make_buf(n + 20, b'a')
+        #|        padded[0] = b'z'
+        #|        padded[1] = b'z'
+        #|        padded[2] = b'z'
+        #|        for k in 3 + n .. n + 20 {
+        #|            padded[k] = b'z'
+        #|        }
+        #|        if list.find_byte(padded, 3, 3 + n, b'z') != None { return 200 + int.truncate(n) }
+        #|        // Test hit at every single valid index, including multiple hits in one 16B chunk.
+        #|        for pos in 0u64 .. n {
+        #|            let mut h = make_buf(n + 16, b'a')
+        #|            h[pos] = b'z'
+        #|            // Add a second later hit in the same chunk or next chunk: first hit must win.
+        #|            if pos + 1 < n { h[pos + 1] = b'z' }
+        #|            if pos + 5 < n { h[pos + 5] = b'z' }
+        #|            if list.find_byte(h, 0, n, b'z') != Some(pos) { return 300 + int.truncate(pos) }
+        #|        }
+        #|    }
+        #|    // Multiple hits in one 16B chunk at (0,15), (15,16), (16,31), and high bit byte 0x80/0xff.
+        #|    let mut m = make_buf(40, 0x10)
+        #|    m[0] = 0x80
+        #|    m[15] = 0x80
+        #|    if list.find_byte(m, 0, 40, 0x80) != Some(0) { return 401 }
+        #|    if list.find_byte(m, 1, 40, 0x80) != Some(15) { return 402 }
+        #|    m[16] = 0x80
+        #|    if list.find_byte(m, 16, 40, 0x80) != Some(16) { return 403 }
+        #|    if list.find_byte(m, 17, 40, 0x80) != None { return 404 }
+        #|    m[39] = 0xff
+        #|    if list.find_byte(m, 0, 40, 0xff) != Some(39) { return 405 }
+        #|    0
+        #|}
+        #|
+        #|fn check_compare() -> i64 {
+        #|    let lens: List[u64] = [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 48, 64]
+        #|    for n in lens {
+        #|        let mut a = make_buf(n + 16, b'k')
+        #|        let mut b = make_buf(n + 16, b'k')
+        #|        // Diverging sentinel bytes past slice `n`: slices [0..n) must compare Equal.
+        #|        for k in n .. n + 16 {
+        #|            a[k] = 0x01
+        #|            b[k] = 0xfe
+        #|        }
+        #|        let sa = list.slice(a, 0, n)
+        #|        let sb = list.slice(b, 0, n)
+        #|        if list.compare_bytes(sa, sb) != Equal { return 500 + int.truncate(n) }
+        #|        // Prefix ordering: sa[0..n) vs sb[0..n+1)
+        #|        let sb_long = list.slice(b, 0, n + 1)
+        #|        if list.compare_bytes(sa, sb_long) != Less { return 600 + int.truncate(n) }
+        #|        if list.compare_bytes(sb_long, sa) != Greater { return 700 + int.truncate(n) }
+        #|        // Single and multiple mismatches at every position (first diff must decide even if later diff opposes).
+        #|        for pos in 0u64 .. n {
+        #|            let mut x = make_buf(n, b'm')
+        #|            let mut y = make_buf(n, b'm')
+        #|            x[pos] = 0x7f
+        #|            y[pos] = 0x80
+        #|            if pos + 1 < n {
+        #|                x[pos + 1] = 0xff
+        #|                y[pos + 1] = 0x00
+        #|            }
+        #|            if pos + 3 < n {
+        #|                x[pos + 3] = 0xfe
+        #|                y[pos + 3] = 0x01
+        #|            }
+        #|            if list.compare_bytes(x, y) != Less { return 800 + int.truncate(pos) }
+        #|            if list.compare_bytes(y, x) != Greater { return 900 + int.truncate(pos) }
+        #|        }
+        #|    }
+        #|    // String equality / ordering exercises compare_bytes directly.
+        #|    let s1 = "0123456789abcdef0123456789abcdef!"
+        #|    let s2 = "0123456789abcdef0123456789abcdef!"
+        #|    let s3 = "0123456789abcdef0123456789abcdef?"
+        #|    if !(s1 == s2) || s1 == s3 || !(s1 < s3) || !(s3 > s1) { return 950 }
+        #|    0
+        #|}
+        #|
+        #|fn main() -> i64 {
+        #|    let a = check_find()
+        #|    if a != 0 { return a }
+        #|    check_compare()
+        #|}
+        #|
+        ,
+    )
+    match ran.result {
+        Some(xs) if xs == [0] && ran.leaked == 0 => {}
+        Some(xs) => fail("overlap result=\(xs[0]) leaked=\(ran.leaked)"),
+        None => fail("overlap crashed leaked=\(ran.leaked)"),
+    }
+}
+
+@test
+fn small_copy_inlines_without_move_bytes_on_both_arches() {
+    let src =
+        #|fn icw0(mut a: Inline[u8, 32], f: u64, t: u64) noalloc { inline.copy_within(mut a, f, t, 0) }
+        #|fn icw1(mut a: Inline[u8, 32], f: u64, t: u64) noalloc { inline.copy_within(mut a, f, t, 1) }
+        #|fn icw3(mut a: Inline[u8, 32], f: u64, t: u64) noalloc { inline.copy_within(mut a, f, t, 3) }
+        #|fn icw7(mut a: Inline[u8, 32], f: u64, t: u64) noalloc { inline.copy_within(mut a, f, t, 7) }
+        #|fn icw15(mut a: Inline[u8, 32], f: u64, t: u64) noalloc { inline.copy_within(mut a, f, t, 15) }
+        #|fn icw16(mut a: Inline[u8, 32], f: u64, t: u64) noalloc { inline.copy_within(mut a, f, t, 16) }
+        #|fn icw17(mut a: Inline[u8, 64], f: u64, t: u64) noalloc { inline.copy_within(mut a, f, t, 17) }
+        #|fn icfs16(mut a: Inline[u8, 64], at: u64, b: Inline[u8, 64]) noalloc { inline.copy_from_slice(mut a, at, b, 16) }
+        #|fn icfs32(mut a: Inline[u8, 64], at: u64, b: Inline[u8, 64]) noalloc { inline.copy_from_slice(mut a, at, b, 32) }
+        #|fn icfs64(mut a: Inline[u8, 64], at: u64, b: Inline[u8, 64]) noalloc { inline.copy_from_slice(mut a, at, b, 64) }
+        #|fn icfs65(mut a: Inline[u8, 72], at: u64, b: Inline[u8, 72]) noalloc { inline.copy_from_slice(mut a, at, b, 65) }
+        #|fn lcw7(mut a: Bytes, f: u64, t: u64) noalloc { list.copy_within(mut a, f, t, 7) }
+        #|fn lcw16(mut a: Bytes, f: u64, t: u64) noalloc { list.copy_within(mut a, f, t, 16) }
+        #|fn lcw17(mut a: Bytes, f: u64, t: u64) noalloc { list.copy_within(mut a, f, t, 17) }
+        #|fn lcfs0(mut a: Bytes, at: u64) noalloc { list.copy_from_slice(mut a, at, b"") }
+        #|fn lcfs7(mut a: Bytes, at: u64) noalloc { list.copy_from_slice(mut a, at, b"0123456") }
+        #|fn lcfs16(mut a: Bytes, at: u64) noalloc { list.copy_from_slice(mut a, at, b"0123456789abcdef") }
+        #|fn lcfs32(mut a: Bytes, at: u64) noalloc { list.copy_from_slice(mut a, at, b"0123456789abcdef0123456789abcdef") }
+        #|
+    let bodies = cost_bodies(src)
+    let want_move: List[
+        bool,
+    ] = [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+    ]
+    assert(list.len(bodies) == list.len(want_move))
+    for i in 0u64 .. list.len(bodies) {
+        let b = view bodies[i]
+        if calls_runtime(b, "move_bytes") != want_move[i] {
+            fail("unexpected move_bytes presence for body \(i)")
+        }
+        let plan = plan_of(b)
+        assert(direct_check.plan(b, plan) == Ok(()))
+        let _ = encoded(plan, 0, 0)
+        assert(result.is_ok(native.compile_target(clone(b), 0, member.Aarch64Linux)))
+    }
+}
+
+@test
+fn small_copy_overlap_both_directions_and_zero_len_bounds() {
+    // Verify copy_within overlap in BOTH directions (dst = src + 1 and dst = src - 1)
+    // for EVERY length 0..=16, plus 17, 32, 64, and copy_from_slice canary preservation.
+    let ran = rn_run_object(
+        #|fn fill_seq(mut a: Inline[u8, 80]) noalloc {
+        #|    for i in 0u64 .. 80 {
+        #|        a[i] = int.truncate(i + 1)
+        #|    }
+        #|}
+        #|
+        #|fn verify_within(a: Inline[u8, 80], src: u64, dst: u64, n: u64) -> bool noalloc {
+        #|    for i in 0u64 .. 80 {
+        #|        let want: u8 = if i >= dst && i < dst + n {
+        #|            int.truncate(src + (i - dst) + 1)
+        #|        } else {
+        #|            int.truncate(i + 1)
+        #|        }
+        #|        if a[i] != want { return false }
+        #|    }
+        #|    true
+        #|}
+        #|
+        #|fn check_inline_overlap() -> i64 {
+        #|    let mut a: Inline[u8, 80] = [0u8; 80]
+        #|    // Every length 0..=16, plus 17, 32, 64, in BOTH overlap directions.
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 0); if !verify_within(a, 4, 5, 0) { return 100 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 0); if !verify_within(a, 5, 4, 0) { return 200 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 1); if !verify_within(a, 4, 5, 1) { return 101 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 1); if !verify_within(a, 5, 4, 1) { return 201 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 2); if !verify_within(a, 4, 5, 2) { return 102 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 2); if !verify_within(a, 5, 4, 2) { return 202 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 3); if !verify_within(a, 4, 5, 3) { return 103 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 3); if !verify_within(a, 5, 4, 3) { return 203 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 4); if !verify_within(a, 4, 5, 4) { return 104 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 4); if !verify_within(a, 5, 4, 4) { return 204 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 5); if !verify_within(a, 4, 5, 5) { return 105 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 5); if !verify_within(a, 5, 4, 5) { return 205 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 6); if !verify_within(a, 4, 5, 6) { return 106 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 6); if !verify_within(a, 5, 4, 6) { return 206 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 7); if !verify_within(a, 4, 5, 7) { return 107 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 7); if !verify_within(a, 5, 4, 7) { return 207 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 8); if !verify_within(a, 4, 5, 8) { return 108 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 8); if !verify_within(a, 5, 4, 8) { return 208 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 9); if !verify_within(a, 4, 5, 9) { return 109 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 9); if !verify_within(a, 5, 4, 9) { return 209 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 10); if !verify_within(a, 4, 5, 10) { return 110 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 10); if !verify_within(a, 5, 4, 10) { return 210 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 11); if !verify_within(a, 4, 5, 11) { return 111 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 11); if !verify_within(a, 5, 4, 11) { return 211 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 12); if !verify_within(a, 4, 5, 12) { return 112 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 12); if !verify_within(a, 5, 4, 12) { return 212 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 13); if !verify_within(a, 4, 5, 13) { return 113 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 13); if !verify_within(a, 5, 4, 13) { return 213 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 14); if !verify_within(a, 4, 5, 14) { return 114 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 14); if !verify_within(a, 5, 4, 14) { return 214 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 15); if !verify_within(a, 4, 5, 15) { return 115 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 15); if !verify_within(a, 5, 4, 15) { return 215 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 16); if !verify_within(a, 4, 5, 16) { return 116 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 16); if !verify_within(a, 5, 4, 16) { return 216 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 17); if !verify_within(a, 4, 5, 17) { return 117 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 17); if !verify_within(a, 5, 4, 17) { return 217 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 32); if !verify_within(a, 4, 5, 32) { return 132 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 32); if !verify_within(a, 5, 4, 32) { return 232 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 4, 5, 64); if !verify_within(a, 4, 5, 64) { return 164 }
+        #|    fill_seq(mut a); inline.copy_within(mut a, 5, 4, 64); if !verify_within(a, 5, 4, 64) { return 264 }
+        #|    0
+        #|}
+        #|
+        #|fn make_seq_list() -> Bytes {
+        #|    let mut xs: Bytes = list.with_capacity(80)
+        #|    for i in 0u64 .. 80 {
+        #|        list.push(mut xs, int.truncate(i + 1))
+        #|    }
+        #|    xs
+        #|}
+        #|
+        #|fn verify_list_within(xs: Bytes, src: u64, dst: u64, n: u64) -> bool {
+        #|    for i in 0u64 .. 80 {
+        #|        let want: u8 = if i >= dst && i < dst + n {
+        #|            int.truncate(src + (i - dst) + 1)
+        #|        } else {
+        #|            int.truncate(i + 1)
+        #|        }
+        #|        if xs[i] != want { return false }
+        #|    }
+        #|    true
+        #|}
+        #|
+        #|fn check_list_overlap_and_slice() -> i64 {
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 4, 5, 0); if !verify_list_within(xs, 4, 5, 0) { return 300 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 5, 4, 0); if !verify_list_within(xs, 5, 4, 0) { return 400 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 4, 5, 3); if !verify_list_within(xs, 4, 5, 3) { return 303 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 5, 4, 3); if !verify_list_within(xs, 5, 4, 3) { return 403 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 4, 5, 7); if !verify_list_within(xs, 4, 5, 7) { return 307 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 5, 4, 7); if !verify_list_within(xs, 5, 4, 7) { return 407 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 4, 5, 15); if !verify_list_within(xs, 4, 5, 15) { return 315 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 5, 4, 15); if !verify_list_within(xs, 5, 4, 15) { return 415 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 4, 5, 16); if !verify_list_within(xs, 4, 5, 16) { return 316 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 5, 4, 16); if !verify_list_within(xs, 5, 4, 16) { return 416 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 4, 5, 17); if !verify_list_within(xs, 4, 5, 17) { return 317 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 5, 4, 17); if !verify_list_within(xs, 5, 4, 17) { return 417 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 4, 5, 32); if !verify_list_within(xs, 4, 5, 32) { return 332 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 5, 4, 32); if !verify_list_within(xs, 5, 4, 32) { return 432 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 4, 5, 64); if !verify_list_within(xs, 4, 5, 64) { return 364 }
+        #|    let mut xs = make_seq_list(); list.copy_within(mut xs, 5, 4, 64); if !verify_list_within(xs, 5, 4, 64) { return 464 }
+        #|    // Disjoint copy_from_slice: 0B, 3B, 7B, 16B, 25B, 32B with sentinel canaries untouched.
+        #|    let mut dst = make_seq_list()
+        #|    list.copy_from_slice(mut dst, 10, b"")
+        #|    if dst[9] != 10 || dst[10] != 11 { return 500 }
+        #|    list.copy_from_slice(mut dst, 10, b"XYZ")
+        #|    if dst[9] != 10 || dst[10] != b'X' || dst[12] != b'Z' || dst[13] != 14 { return 503 }
+        #|    list.copy_from_slice(mut dst, 20, b"0123456789abcdefghijklmno")
+        #|    if dst[19] != 20 || dst[20] != b'0' || dst[44] != b'o' || dst[45] != 46 { return 525 }
+        #|    let mut dst2 = make_seq_list()
+        #|    list.copy_from_slice(mut dst2, 40, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+        #|    if dst2[39] != 40 || dst2[40] != b'A' || dst2[71] != b'5' || dst2[72] != 73 { return 532 }
+        #|    0
+        #|}
+        #|
+        #|fn main() -> i64 {
+        #|    let a = check_inline_overlap()
+        #|    if a != 0 { return a }
+        #|    check_list_overlap_and_slice()
+        #|}
+        #|
+        ,
+    )
+    match ran.result {
+        Some(xs) if xs == [0] && ran.leaked == 0 => {}
+        Some(xs) => fail("overlap result=\(xs[0]) leaked=\(ran.leaked)"),
+        None => fail("overlap crashed leaked=\(ran.leaked)"),
+    }
+
+    // Out-of-bounds checks MUST still fire when byte length == 0.
+    let bounds: u64 = int.widen(direct.cause_code(ir.Bounds))
+    let oob_cases: List[
+        String,
+    ] = [
+        "fn f(mut a: Inline[u8, 8], x: u64) noalloc { inline.copy_within(mut a, x, 0, 0) }\n",
+        "fn f(mut a: Inline[u8, 8], x: u64) noalloc { let b: Inline[u8, 8] = [0u8; 8]; inline.copy_from_slice(mut a, x, b, 0) }\n",
+    ]
+    for src in oob_cases {
+        let raw = lowered_first_body(src)
+        let arm = clean([
+            arm_drop(0),
+            result.unwrap(native.compile_target(raw, 0, member.Aarch64Linux)),
+        ])
+        let out_ok = returned(execute_with(arm.image, [0u64], arm.starts[1], [HEAP, 8], 300))
+        assert(out_ok[1] == 0)
+        let out_oob = returned(execute_with(arm.image, [0u64], arm.starts[1], [HEAP, 9], 300))
+        assert(out_oob[1] == bounds)
+    }
+    let list_oob = cost_bodies(
+        #|fn f(mut a: Bytes, x: u64) noalloc { list.copy_from_slice(mut a, x, b"") }
+        #|fn g(mut a: Bytes, x: u64) noalloc { list.copy_within(mut a, x, 0, 0) }
+        #|
+        ,
+    )
+    for b in list_oob {
+        assert(has_bounds_raise(b) && !calls_runtime(b, "move_bytes"))
+        let mut vm = rn_vm()
+        let data = rn_alloc(mut vm, 16)
+        let hdr = loop_list(mut vm, data, 8)
+        let slot = rn_alloc(mut vm, 8)
+        rn_store(mut vm, slot, hdr)
+        let _ = rn_body(mut vm, [clone(b)], 0, [slot, 9])
+        assert(vm.status == bounds)
+    }
+}

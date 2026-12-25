@@ -1230,7 +1230,11 @@ fn inline_copy(
     inline_bounds(mut l, valid)
     copy_work(m, c, mut l, el, count)?
     let width = element_size(m, c, el)
-    if n != 0 && width != 0 {
+    let known = match const_value(l, count) {
+        Some(k) => int.checked_mul(k, width),
+        None => None,
+    }
+    if n != 0 && width != 0 && known != Some(0) {
         let addr = spot(mut l, p, 0)
         let base = value(mut l)
         emit(mut l, ir.Locate(result: base, address: addr))
@@ -1247,9 +1251,183 @@ fn inline_copy(
             wrap(mut l, ir.Add, base, from)
         }
         let dst = wrap(mut l, ir.Add, base, to)
-        let _ = runtime3(mut l, "move_bytes", dst, src, size, 0, false)
+        emit_move_bytes(mut l, dst, src, size, known, from_slice)
     }
     Ok(Some(ir.empty_list()))
+}
+
+const INLINE_COPY_DISJOINT_MAX: u64 = 64
+
+fn copy_address(mut l: Lower, ptr: ir.ValueId, at: u64, width: u64) -> ir.AddressId {
+    if at % width == 0 {
+        return part_address(mut l, ptr, at, width)
+    }
+    let delta = constant(mut l, at)
+    let base = wrap(mut l, ir.Add, ptr, delta)
+    part_address(mut l, base, 0, width)
+}
+
+// Copy `span` bytes from `src` to `dst`, inlining small constant lengths.
+// For 1..=16 bytes all loads precede all stores so overlapping regions are exact.
+// For 17..=INLINE_COPY_DISJOINT_MAX bytes, streaming 8-byte pairs run only when disjoint.
+fn emit_move_bytes(
+    mut l: Lower,
+    dst: ir.ValueId,
+    src: ir.ValueId,
+    span: ir.ValueId,
+    known: Option[u64],
+    disjoint: bool,
+) {
+    let Some(size) = known else {
+        let _ = runtime3(mut l, "move_bytes", dst, src, span, 0, false)
+        return
+    }
+    if size == 0 {
+        return
+    }
+    if size <= 16 {
+        if size == 1 || size == 2 || size == 4 || size == 8 {
+            let sa = copy_address(mut l, src, 0, size)
+            let v = load(mut l, sa)
+            let da = copy_address(mut l, dst, 0, size)
+            emit(mut l, ir.Store(address: da, value: v))
+            return
+        }
+        let (w0, off1, w1) = if size == 3 {
+            (2u64, 2u64, 1u64)
+        } else if size < 8 {
+            (4u64, size - 4, 4u64)
+        } else {
+            (8u64, size - 8, 8u64)
+        }
+        let sa0 = copy_address(mut l, src, 0, w0)
+        let v0 = load(mut l, sa0)
+        let sa1 = copy_address(mut l, src, off1, w1)
+        let v1 = load(mut l, sa1)
+        let da0 = copy_address(mut l, dst, 0, w0)
+        emit(mut l, ir.Store(address: da0, value: v0))
+        let da1 = copy_address(mut l, dst, off1, w1)
+        emit(mut l, ir.Store(address: da1, value: v1))
+        return
+    }
+    if disjoint && size <= INLINE_COPY_DISJOINT_MAX {
+        let whole = size / 8
+        for k in 0u64 .. whole {
+            let off = k * 8
+            let sa = copy_address(mut l, src, off, 8)
+            let v = load(mut l, sa)
+            let da = copy_address(mut l, dst, off, 8)
+            emit(mut l, ir.Store(address: da, value: v))
+        }
+        if size % 8 != 0 {
+            let tail = size - 8
+            let sa = copy_address(mut l, src, tail, 8)
+            let v = load(mut l, sa)
+            let da = copy_address(mut l, dst, tail, 8)
+            emit(mut l, ir.Store(address: da, value: v))
+        }
+        return
+    }
+    let _ = runtime3(mut l, "move_bytes", dst, src, span, 0, false)
+}
+
+fn address_field_of(l: Lower, addr: ir.AddressId, base: ir.ValueId, field: u32) -> bool {
+    let row = l.addresses[int.widen(addr.id)]
+    row.base == ir.ValueBase(base)
+        && row.steps.len == 1
+        && l.steps[int.widen(row.steps.start)] == ir.Field(field)
+}
+
+fn static_byte_len(c: check.Checked, literal: u32) -> Option[u64] {
+    let target: u64 = int.widen(literal)
+    if target >= c.static_count {
+        return None
+    }
+    let mut at = 0u64
+    let mut i = 0u64
+    while i < target {
+        at = check.next_static(c.statics, at)
+        i += 1
+    }
+    if option.is_some(check.static_table(c.statics, at)) {
+        return None
+    }
+    Some(int.widen(ir.word_le::[u32](c.statics, at)))
+}
+
+fn slice_source_info(c: check.Checked, l: Lower, src: ir.ValueId, el: u32) -> (Option[u64], bool) {
+    let Some(cur) = l.cur else {
+        return (None, false)
+    }
+    let insts = view l.drafts[int.widen(cur)].insts
+    let mut target = src
+    let mut len: Option[u64] = None
+    let mut data: Option[ir.ValueId] = None
+    let mut is_slot = false
+    let mut i = list.len(insts)
+    while i > 0 {
+        i -= 1
+        match insts[i] {
+            ir.Store(address: a, value: v) => {
+                if address_field_of(l, a, src, 1) {
+                    if len == None {
+                        len = const_value(l, v)
+                    }
+                } else if address_field_of(l, a, src, 0) {
+                    if data == None {
+                        data = Some(v)
+                    }
+                } else if !address_field_of(l, a, src, 2) {
+                    break
+                }
+            }
+            ir.Locate(result: r, address: a) => {
+                if r == src {
+                    if let ir.SlotBase(_) = l.addresses[int.widen(a.id)].base {
+                        is_slot = true
+                    }
+                    break
+                }
+            }
+            ir.Binary(op: ir.Add, result: r, right: right, ..) if r == target && len == None => {
+                target = right
+            }
+            ir.Literal(result: r, literal: lit, ..) if r == target && len == None => {
+                if el == types.U8 && lit & FUNCTION_NUMBER == 0 {
+                    if let Some(n) = static_byte_len(c, lit) {
+                        return (Some(n), true)
+                    }
+                }
+                return (None, false)
+            }
+            ir.Call(..) | ir.Drop(..) | ir.Tick(..) => break,
+            _ => {}
+        }
+    }
+    if !is_slot {
+        return (None, false)
+    }
+    let mut disjoint = false
+    if let Some(mut d) = data {
+        let mut j = i
+        while j > 0 {
+            j -= 1
+            match insts[j] {
+                ir.Binary(op: ir.Add, result: r, left: left, ..) if r == d => {
+                    d = left
+                }
+                ir.Locate(result: r, address: a) if r == d => {
+                    if let ir.SlotBase(_) = l.addresses[int.widen(a.id)].base {
+                        disjoint = true
+                    }
+                    break
+                }
+                ir.Read(result: r, ..) if r == d => break,
+                _ => {}
+            }
+        }
+    }
+    (len, disjoint)
 }
 
 fn inline_word(
@@ -1650,6 +1828,13 @@ fn list_copy_within(
     }
     copy_work(m, c, mut l, el, values[3])?
     let stride = element_size(m, c, el)
+    let known = match const_value(l, values[3]) {
+        Some(k) => int.checked_mul(k, stride),
+        None => None,
+    }
+    if stride == 0 || known == Some(0) {
+        return Ok(ir.empty_list())
+    }
     let data = read_word(mut l, values[0], 0)
     let (from, to, span) = if stride == 1 {
         (values[1], values[2], values[3])
@@ -1663,7 +1848,7 @@ fn list_copy_within(
     }
     let src = wrap(mut l, ir.Add, data, from)
     let dst = wrap(mut l, ir.Add, data, to)
-    let _ = runtime3(mut l, "move_bytes", dst, src, span, 0, false)
+    emit_move_bytes(mut l, dst, src, span, known, false)
     Ok(ir.empty_list())
 }
 
@@ -1677,16 +1862,37 @@ fn copy_from_slice(
     src: ir.ValueId,
     el: u32,
 ) -> Result[(), String] {
-    let count = read_word(mut l, src, 1)
+    let (known_count, src_disjoint) = slice_source_info(c, l, src, el)
+    let count = match known_count {
+        Some(k) => constant(mut l, k),
+        None => read_word(mut l, src, 1),
+    }
     range_within(mut l, ptr, at, count)
     copy_work(m, c, mut l, el, count)?
-    let size = constant(mut l, element_size(m, c, el))
+    let stride = element_size(m, c, el)
+    let known_bytes = match known_count {
+        Some(k) => int.checked_mul(k, stride),
+        None => None,
+    }
+    if stride == 0 || known_bytes == Some(0) {
+        return Ok(())
+    }
     let data = read_word(mut l, ptr, 0)
-    let skip = binary_op(mut l, ir.Mul, types.U64, at, size)
+    let skip = if stride == 1 {
+        at
+    } else {
+        let size = constant(mut l, stride)
+        binary_op(mut l, ir.Mul, types.U64, at, size)
+    }
     let dst = binary_op(mut l, ir.Add, types.U64, data, skip)
     let from = read_word(mut l, src, 0)
-    let span = binary_op(mut l, ir.Mul, types.U64, count, size)
-    let _ = runtime3(mut l, "move_bytes", dst, from, span, 0, false)
+    let span = if stride == 1 {
+        count
+    } else {
+        let size = constant(mut l, stride)
+        binary_op(mut l, ir.Mul, types.U64, count, size)
+    }
+    emit_move_bytes(mut l, dst, from, span, known_bytes, src_disjoint)
     Ok(())
 }
 
@@ -1779,12 +1985,49 @@ fn find_byte_in(
     let valid = compare(mut l, ir.Le, types.U64, start, n)
     bounds_unless(mut l, valid, ptr)
     let data = read_word(mut l, ptr, 0)
+    let sixteen = constant(mut l, 16)
+    let simd_prep = block(mut l, 0)
+    let simd_head = block(mut l, 1)
+    let simd_body = block(mut l, 0)
+    let simd_hit = block(mut l, 0)
+    let simd_next = block(mut l, 0)
+    let simd_tail = block(mut l, 0)
+    let tail_entry = block(mut l, 0)
     let head = block(mut l, 1)
     let body = block(mut l, 0)
     let step = block(mut l, 0)
-    let found = block(mut l, 0)
+    let found_tail = block(mut l, 0)
+    let found = block(mut l, 1)
     let miss = block(mut l, 0)
     let done = block(mut l, 2)
+    let rem0 = wrap(mut l, ir.Sub, n, start)
+    let use_simd = compare(mut l, ir.Ge, types.U64, rem0, sixteen)
+    branch(mut l, use_simd, simd_prep, tail_entry)
+    l.cur = Some(simd_prep)
+    let limit = wrap(mut l, ir.Sub, n, sixteen)
+    let needle = vector_splat(mut l, types.vector_layout(types.U8, 16), byte)
+    jump1(mut l, simd_head, start)
+    l.cur = Some(simd_head)
+    let at = one(params_of(l, simd_head))
+    let fits = compare(mut l, ir.Le, types.U64, at, limit)
+    branch(mut l, fits, simd_body, simd_tail)
+    l.cur = Some(simd_body)
+    let p = wrap(mut l, ir.Add, data, at)
+    let lo = read_word(mut l, p, 0)
+    let hi = read_word(mut l, p, 1)
+    let eq = vector_call(mut l, "eq_i8", [lo, hi, needle[0], needle[1]], 2)
+    let mask = one(vector_call(mut l, "mask_i8", [eq[0], eq[1]], 1))
+    branch(mut l, mask, simd_hit, simd_next)
+    l.cur = Some(simd_hit)
+    let off = trailing_zeros(mut l, mask, types.U64)
+    let pos = wrap(mut l, ir.Add, at, off)
+    jump1(mut l, found, pos)
+    l.cur = Some(simd_next)
+    let next16 = wrap(mut l, ir.Add, at, sixteen)
+    jump1(mut l, simd_head, next16)
+    l.cur = Some(simd_tail)
+    jump1(mut l, head, at)
+    l.cur = Some(tail_entry)
     jump1(mut l, head, start)
     l.cur = Some(head)
     let i = one(params_of(l, head))
@@ -1794,14 +2037,17 @@ fn find_byte_in(
     let a = address(mut l, ir.ValueBase(data), [ir.Byte(i)])
     let b = load(mut l, a)
     let hit = compare(mut l, ir.Eq, types.U64, b, byte)
-    branch(mut l, hit, found, step)
+    branch(mut l, hit, found_tail, step)
     l.cur = Some(step)
     let inc = constant(mut l, 1)
     let next = wrap(mut l, ir.Add, i, inc)
     jump1(mut l, head, next)
+    l.cur = Some(found_tail)
+    jump1(mut l, found, i)
     l.cur = Some(found)
+    let pos_found = one(params_of(l, found))
     let some = constant(mut l, 1)
-    jump2(mut l, done, some, i)
+    jump2(mut l, done, some, pos_found)
     l.cur = Some(miss)
     let zero = constant(mut l, 0)
     jump2(mut l, done, zero, zero)
