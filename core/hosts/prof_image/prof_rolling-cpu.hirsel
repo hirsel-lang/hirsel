@@ -606,11 +606,16 @@ const COPIED_CALLERS: u64 = 16
 // The step from a frame whose registers are unknown, by the kernel's list of return addresses.
 // A runtime entry keeps no frame record and never changes the frame pointer, so its body saves the
 // one of the runtime function that called it. The list lacks the return to that function alone.
-fn frame_record_step(img: image.Image, is_main: bool, address: u64) -> cfi.Step {
+fn frame_record_step(
+    img: image.Image,
+    mut cache: cfi.UnwindCache,
+    is_main: bool,
+    address: u64,
+) -> cfi.Step {
     if is_main && image.in_runtime_entry(img, address) {
         return cfi.FrameRecord
     }
-    cfi.frame_record_step(img.unwind, address)
+    cfi.frame_record_step_cached(img.unwind, mut cache, address)
 }
 
 // The return addresses that the runtime copied above the frame of `enter_foreign`, whose caller is on
@@ -651,11 +656,19 @@ fn copied_callers(
 // The caller of a function without a frame record, by the words that the runtime copied from the
 // top of its frame. The unwind table or the code after its call has to find the return address in
 // exactly those, and without an unwind entry it has to be one.
-fn above_record(tr: Tracker, img: image.Image, address: u64, words: Bytes) -> Option[u64] {
+fn above_record(mut tr: Tracker, img: image.Image, address: u64, words: Bytes) -> Option[u64] {
     let base = 65536u64
     let after = int.checked_add(address, 1)?
     let regs = cfi.Registers(pc: after, sp: base, fp: None, link: None, probe: None)
-    match image.unwind_step(img, address, regs, base, words, false) {
+    match image.unwind_step_cached(
+        img,
+        mut tr.frame_caches[0].unwind,
+        address,
+        regs,
+        base,
+        words,
+        false,
+    ) {
         cfi.Caller(next) if next.sp == base + 16 && next.pc != 0 => Some(next.pc),
         cfi.MissingCfi => {
             let back = image.popped_link(img, after, words)?
@@ -821,8 +834,9 @@ fn unwind_sample_stack(
                     break
                 }
                 list.push(mut tr.visited, (pc, regs.sp))
-                match image.unwind_step(
+                match image.unwind_step_cached(
                     img,
+                    mut tr.frame_caches[place.slot - 1].unwind,
                     address,
                     regs,
                     stack_base,
@@ -857,7 +871,12 @@ fn unwind_sample_stack(
                             None => false,
                         }
                         if caller_pos < list.len(callers) && fp_ok {
-                            frame_record_step(img, is_main, address)
+                            frame_record_step(
+                                img,
+                                mut tr.frame_caches[place.slot - 1].unwind,
+                                is_main,
+                                address,
+                            )
                         } else {
                             cfi.Truncated
                         }
@@ -868,7 +887,7 @@ fn unwind_sample_stack(
             None => {
                 if on_top && is_main && caller_pos <= list.len(above) {
                     let words = view above[caller_pos - 1]
-                    if let Some(back) = above_record(tr, main_img, address, words) {
+                    if let Some(back) = above_record(mut tr, main_img, address, words) {
                         // The next address in the copy is where that caller returns to.
                         above[caller_pos - 1] = b""
                         pc = back - 1
@@ -878,7 +897,7 @@ fn unwind_sample_stack(
                 if option.is_none(captured) {
                     break
                 }
-                frame_record_step(img, is_main, address)
+                frame_record_step(img, mut tr.frame_caches[place.slot - 1].unwind, is_main, address)
             },
         }
 
@@ -1343,14 +1362,9 @@ fn reconcile_periods(
     } else {
         std.order.min(end, std.order.max(start, scope.through))
     }
-    let mut stated: List[String] = []
-    for m in p.meta {
-        if let Some(event) = string.strip_prefix(m.key, "cpu_period_sampled.") {
-            list.push(mut stated, clone(event))
-        }
-    }
+    let stated = hprof_format.sampled_events(p.meta)
     for event in stated {
-        let sampled = "cpu_period_sampled.\(event)"
+        let sampled = hprof_format.event_meta_key("cpu_period_sampled", event)
         let taken = option.unwrap_or(hprof_format.meta_u64(p, sampled)?, 0)
         let sum = event_total(events, totals.read, event)?
         if sum > taken || (sum < taken && scope.evicted == 0) {
@@ -1365,18 +1379,32 @@ fn reconcile_periods(
             return Error("retained periods exceed the drained window")
         }
         hprof_format.meta_set(mut p.meta, sampled, "\(kept)", true)
-        hprof_format.meta_set(mut p.meta, "cpu_period_retained.\(event)", "\(kept)", true)
+        hprof_format.meta_set(
+            mut p.meta,
+            hprof_format.event_meta_key("cpu_period_retained", event), "\(kept)",
+            true,
+        )
         if scope.evicted == 0 || scope.through <= end {
-            hprof_format.meta_set(mut p.meta, "cpu_period_drained.\(event)", "\(drained)", true)
+            hprof_format.meta_set(
+                mut p.meta,
+                hprof_format.event_meta_key("cpu_period_drained", event), "\(drained)",
+                true,
+            )
         }
         if shortened || scope.evicted != 0 || skipped != 0 {
-            remove_measurement(mut p, "cpu_period_counted.\(event)")
-            remove_measurement(mut p, "cpu_period_estimated.\(event)")
-            remove_measurement(mut p, "cpu_throttled.\(event)")
-            remove_measurement(mut p, "cpu_throttled_ns.\(event)")
-            hprof_format.meta_set(mut p.meta, "cpu_loss_read.\(event)", "unavailable", false)
+            remove_measurement(mut p, hprof_format.event_meta_key("cpu_period_counted", event))
+            remove_measurement(mut p, hprof_format.event_meta_key("cpu_period_estimated", event))
+            remove_measurement(mut p, hprof_format.event_meta_key("cpu_throttled", event))
+            remove_measurement(mut p, hprof_format.event_meta_key("cpu_throttled_ns", event))
             hprof_format.meta_set(
-                mut p.meta, "cpu_period_uncounted.\(event)",
+                mut p.meta,
+                hprof_format.event_meta_key("cpu_loss_read", event),
+                "unavailable",
+                false,
+            )
+            hprof_format.meta_set(
+                mut p.meta,
+                hprof_format.event_meta_key("cpu_period_uncounted", event),
                 "the counter covers a wider window",
                 false,
             )

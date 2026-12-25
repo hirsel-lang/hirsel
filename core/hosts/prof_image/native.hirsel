@@ -18,16 +18,21 @@ pub fn perf_buffers(
         || pending > data {
         return Error("invalid perf buffer measurements")
     }
-    let limited = match reason {
-        0 => "null",
-        1 => "\"locked memory\"",
-        2 => "\"group cap\"",
+    let limited_by = match reason {
+        0 => hprof_format.NoBufferLimit,
+        1 => hprof_format.LockedMemoryLimit,
+        2 => hprof_format.GroupCapLimit,
         _ => return Error("unknown perf buffer limit"),
     }
     let mapped = (page + data) * rings
-    Ok(
-        "{\"peak_rings\":\(rings),\"data_bytes_per_ring\":\(data),\"peak_mapped_bytes\":\(mapped),\"peak_pending_bytes\":\(pending),\"limited_by\":\(limited)}",
-    )
+    Ok(hprof_format
+        .format_perf_buffers(hprof_format.PerfBufferStats(
+        peak_rings: rings,
+        data_bytes_per_ring: data,
+        peak_mapped_bytes: mapped,
+        peak_pending_bytes: pending,
+        limited_by: limited_by,
+    )))
 }
 
 // `ended` is a Linux wait status with bit 32 set, or 0 when the end was not seen.
@@ -85,8 +90,7 @@ fn sampling_totals(
     }
     for event in events {
         let sampled = cap_u64(mut c)?
-        hprof_format.meta_set(mut meta, "cpu_period_sampled.\(event.name)", "\(sampled)", true)
-        hprof_format.meta_set(mut meta, "cpu_throttled.\(event.name)", "\(cap_u64(mut c)?)", true)
+        let throttled = cap_u64(mut c)?
         let refused = cap_u64(mut c)?
         let mut seen: Option[u64] = Some(0)
         let mut enabled = 0u64
@@ -106,11 +110,7 @@ fn sampling_totals(
             1 => "unavailable",
             _ => return Error("invalid perf loss read status"),
         }
-        hprof_format.meta_set(mut meta, "cpu_loss_read.\(event.name)", loss, false)
-        hprof_format.meta_set(
-            mut meta, "cpu_throttled_ns.\(event.name)", "\(cap_u64(mut c)?)",
-            true,
-        )
+        let throttled_ns = cap_u64(mut c)?
         let counted = match seen {
             Some(value) => counted_period(value, enabled, running),
             None => None,
@@ -130,14 +130,32 @@ fn sampling_totals(
         } else {
             ""
         }
-        if !string.is_empty(uncounted) {
-            hprof_format.meta_set(mut meta, "cpu_period_uncounted.\(event.name)", uncounted, false)
-        } else if let Some(n) = counted {
-            hprof_format.meta_set(mut meta, "cpu_period_counted.\(event.name)", "\(n)", true)
-            if running < enabled - enabled / 1000 {
-                hprof_format.meta_set(mut meta, "cpu_period_estimated.\(event.name)", "1", true)
-            }
-        }
+        let has_uncounted = !string.is_empty(uncounted)
+        hprof_format.write_event_sampling_meta(
+            mut meta,
+            hprof_format.EventSamplingMeta(
+                event: clone(event.name),
+                period_sampled: Some(sampled),
+                period_retained: None,
+                period_drained: None,
+                throttled: Some(throttled),
+                throttled_ns: Some(throttled_ns),
+                loss_read: Some(clone(loss)),
+                period_counted: if has_uncounted {
+                    None
+                } else {
+                    counted
+                },
+                period_uncounted: if has_uncounted {
+                    Some(take uncounted)
+                } else {
+                    None
+                },
+                period_estimated: !has_uncounted
+                    && option.is_some(counted)
+                    && running < enabled - enabled / 1000,
+            ),
+        )
     }
     Ok(unreported)
 }
@@ -238,7 +256,12 @@ pub fn native_capture(
         }
         fallback = unavailable_pmu(mut meta, "cpu-clock", cap_u64(mut c)?)?
         hprof_format.meta_set(mut meta, "cpu_enabled", "0", true)
-        hprof_format.meta_set(mut meta, "cpu_status", "unavailable", false)
+        hprof_format.meta_set(
+            mut meta,
+            "cpu_status",
+            hprof_format.cpu_status_str(hprof_format.CpuUnavailable),
+            false,
+        )
         hprof_format.meta_set(mut meta, "cpu_requested_hz", "\(settings.hz)", true)
         hz = 0
     } else if perf_status == 1 {
@@ -312,7 +335,12 @@ pub fn native_capture(
     }
     if !requested && !replay {
         hprof_format.meta_set(mut meta, "cpu_enabled", "0", true)
-        hprof_format.meta_set(mut meta, "cpu_status", "disabled", false)
+        hprof_format.meta_set(
+            mut meta,
+            "cpu_status",
+            hprof_format.cpu_status_str(hprof_format.CpuDisabled),
+            false,
+        )
     }
     if ordinal == 0 && published != 0 {
         let Some(last) = int.checked_add(published, 1) else {
@@ -1819,7 +1847,12 @@ fn direct_finish(
     for t in st.totals {
         append_alloc(mut b, t)
     }
-    hprof_format.meta_set(mut b.hprof.meta, "mem_mode", "sampled", false)
+    hprof_format.meta_set(
+        mut b.hprof.meta,
+        "mem_mode",
+        hprof_format.mem_mode_str(hprof_format.MemSampled),
+        false,
+    )
     direct_quality(mut b, st)
     hprof_format.meta_set(mut b.hprof.meta, "mem_callsites_exact", "0", true)
     hprof_format.meta_set(mut b.hprof.meta, "host.prof.mem_rate", "\(st.rate)", true)
@@ -1840,7 +1873,12 @@ fn mark_exact(mut p: hprof_format.Hprof, whole: bool) -> Result[(), String] {
     for key in ["mem_records_lost", "mem_unmatched"] {
         exact = exact && hprof_format.meta_u64(p, key)? == Some(0)
     }
-    hprof_format.meta_set(mut p.meta, "mem_mode", "exact", false)
+    hprof_format.meta_set(
+        mut p.meta,
+        "mem_mode",
+        hprof_format.mem_mode_str(hprof_format.MemExact),
+        false,
+    )
     if exact {
         hprof_format.meta_set(mut p.meta, "mem_callsites_exact", "1", true)
     }
@@ -2476,7 +2514,7 @@ pub fn read_cut(data: Bytes, ordinal: u64, start: u64, end: u64) -> Result[(u64,
 }
 
 pub fn snapshot_json(p: hprof_format.Hprof) -> Result[Bytes, String] {
-    validate_hprof(p)?
+    let _ = validate_capture_mode(p)?
     let mut doc = std.json.builder()
     std.json.begin_object(mut doc)
     std.json.builder_field_str(

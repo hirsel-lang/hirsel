@@ -10,12 +10,19 @@ const INLINE_DEBITS: String =
 
 // Why sample buffers overflowed, and what helps. `buffers` is the `perf_buffers` value.
 pub fn perf_loss_advice(buffers: String) -> String {
-    let limit = if string.contains(buffers, "\"limited_by\":\"locked memory\"") {
-        "The locked-memory allowance kept the buffers smaller than planned: raise RLIMIT_MEMLOCK"
-    } else if string.contains(buffers, "\"limited_by\":\"group cap\"") {
-        "The number of buffers kept each smaller than planned: use fewer --pmu events"
-    } else {
-        "The buffers had their full size, so other work kept the profiler off the CPU until one filled: use a less busy host"
+    let limit = match hprof_format.parse_perf_buffers(buffers) {
+        Ok(stats) => match stats.limited_by {
+            hprof_format.LockedMemoryLimit =>
+                "The locked-memory allowance kept the buffers smaller than planned: raise RLIMIT_MEMLOCK",
+            hprof_format.GroupCapLimit =>
+                "The number of buffers kept each smaller than planned: use fewer --pmu events",
+            hprof_format.NoBufferLimit =>
+                "The buffers had their full size, so other work kept the profiler off the CPU until one filled: use a less busy host",
+        },
+        Error(
+            _,
+        ) =>
+            "The buffers had their full size, so other work kept the profiler off the CPU until one filled: use a less busy host",
     }
     "Loss counts kernel records, which can include metadata. \(limit), or a lower host.prof.cpu_hz. Smaller host.prof.stack_bytes also helps but can truncate stacks. Check stacks_truncated and unwind_failed."
 }
@@ -86,8 +93,8 @@ fn collect_events(p: hprof_format.Hprof, primary: String) -> List[String] {
     }
     // An event that got no sample still has a count.
     for m in p.meta {
-        if let Some(event) = string.strip_prefix(m.key, "cpu_period_sampled.") {
-            push_unique_str(mut evs, clone(event))
+        if let Some(event) = hprof_format.sampled_event_name(m.key) {
+            push_unique_str(mut evs, event)
         }
     }
     std.list.sort_ordered(mut evs)
@@ -95,35 +102,19 @@ fn collect_events(p: hprof_format.Hprof, primary: String) -> List[String] {
 }
 
 pub type Metadata {
-    values: Map[String, String],
-    lost_unknown: bool,
+    index: hprof_format.MetaIndex,
 }
 
 pub fn metadata(p: hprof_format.Hprof) -> Metadata {
-    let mut values: Map[String, String] = map.new()
-    let mut lost_unknown = false
-    for m in p.meta {
-        if !map.contains(values, m.key) {
-            map.insert(mut values, clone(m.key), clone(m.value))
-        }
-        if string.starts_with(m.key, "cpu_loss_read.") && m.value == "unavailable" {
-            lost_unknown = true
-        }
-    }
-    Metadata(values: take values, lost_unknown)
+    Metadata(index: hprof_format.meta_index(p))
 }
 
 pub fn meta_get(meta: Metadata, key: String) -> Option[String] {
-    let value = map.get(meta.values, key)?
-    Some(clone(value))
+    hprof_format.meta_index_get(meta.index, key)
 }
 
 pub fn meta_u64(meta: Metadata, key: String) -> Result[Option[u64], String] {
-    let Some(value) = map.get(meta.values, key) else {
-        return Ok(None)
-    }
-    let n: u64 = int.parse_uint(value, 10) ?=> |_| "invalid profile counter \(key)"
-    Ok(Some(n))
+    hprof_format.meta_index_u64(meta.index, key)
 }
 
 fn counter(meta: Metadata, key: String) -> Result[u64, String] {
@@ -163,7 +154,7 @@ fn incomplete_memory_stacks(p: hprof_format.Hprof) -> Result[u64, String] {
 }
 
 fn memory_incomplete(p: hprof_format.Hprof, ctx: QueryContext) -> Result[u64, String] {
-    if !map.contains(ctx.joins.meta.values, "mem_mode") {
+    if !hprof_format.meta_index_contains(ctx.joins.meta.index, "mem_mode") {
         return Ok(0)
     }
     memory_stack_count(
@@ -617,13 +608,16 @@ fn loss_counter(p: hprof_format.Hprof, meta: Metadata, key: String) -> Result[Op
             | "mem_state_lost" => meta_get(meta, "memory_enabled") == Some("0"),
         "runtime_cpu_lost"
             | "samples_lost" => meta_get(meta, "cpu_enabled") == Some("0")
-            || meta_get(meta, "cpu_status") == Some("unavailable"),
+            || match meta_get(meta, "cpu_status") {
+                Some(cs) => hprof_format.parse_cpu_status(cs) == Some(hprof_format.CpuUnavailable),
+                None => false,
+            },
         _ => runtime_disabled(p, meta),
     }
     if disabled {
         return Ok(None)
     }
-    if key == "samples_lost" && meta.lost_unknown {
+    if key == "samples_lost" && meta.index.lost_unknown {
         return Ok(None)
     }
     meta_u64(meta, key)
@@ -805,12 +799,15 @@ fn quality_for(
         }
     }
     if let Some(cs) = meta_get(meta, "cpu_status") {
-        if cs == "unavailable" {
-            push_unique_str(mut warnings, "cpu_sampling_unavailable")
-        } else if cs == "partial" {
-            push_unique_str(mut warnings, "incomplete_cpu_sampling")
-        } else if cs == "empty" {
-            push_unique_str(mut warnings, "no_cpu_samples")
+        match hprof_format.parse_cpu_status(cs) {
+            Some(
+                hprof_format.CpuUnavailable,
+            ) => push_unique_str(mut warnings, "cpu_sampling_unavailable"),
+            Some(
+                hprof_format.CpuPartial,
+            ) => push_unique_str(mut warnings, "incomplete_cpu_sampling"),
+            Some(hprof_format.CpuEmpty) => push_unique_str(mut warnings, "no_cpu_samples"),
+            _ => (),
         }
     }
     if let Some(ev) = meta_u64(meta, "cpu_samples_evicted")? {
@@ -957,7 +954,8 @@ fn quality_for(
         if counter(meta, "mem_unwind_failed")? != 0 {
             push_unique_str(mut warnings, "memory_unwind_failures")
         }
-        if counter(meta, "mem_callsites_exact")? == 0 && mm == "exact" {
+        if counter(meta, "mem_callsites_exact")? == 0
+            && hprof_format.parse_mem_mode(mm) == Some(hprof_format.MemExact) {
             push_unique_str(mut warnings, "inexact_memory_callsites")
         }
     }
@@ -3078,8 +3076,8 @@ fn quality_text(mut out: String, p: hprof_format.Hprof, q: QualityReport, c: Cau
     let mut detail = false
     for m in p.meta {
         if string.starts_with(m.key, "cpu_pmu_unavailable.")
-            || string.starts_with(m.key, "cpu_loss_read.")
-            || string.starts_with(m.key, "cpu_throttled") {
+            || hprof_format.is_loss_read_key(m.key)
+            || hprof_format.is_throttled_key(m.key) {
             string.push(mut out, "\(m.key)=\(m.value) ")
             detail = true
         }

@@ -2375,3 +2375,208 @@ fn headers_only_parse_demangle_fast_reject_and_sorted_dwarf_line_work() {
     assert(loc2.file == "/repo/src/a.hirsel" && loc2.line == Some(1))
     assert(option.is_none(dwarf_line.lookup(prog, 0x1500)))
 }
+
+@test
+fn decode_sections_matches_full_decode_and_skips_unmasked_sections(tasks: Tasks) waits {
+    let t = full_syn(1)
+    let p = result.unwrap(imported(tasks, syn_files(t, shape_of("run")), "run", t.events))
+    let raw = hprof_format.encode(p)
+    let full = result.unwrap(hprof_format.decode(raw))
+    let all = result.unwrap(hprof_format.decode_sections(raw, hprof_format.MASK_ALL))
+    assert(hprof_format.encode(all) == raw)
+    assert(hprof_format.encode(full) == raw)
+
+    let partial = result
+        .unwrap(hprof_format.decode_sections(
+        raw,
+        hprof_format.MASK_RUN_META | hprof_format.MASK_FUNCTIONS,
+    ))
+    assert(list.len(partial.meta) == list.len(full.meta))
+    assert(list.len(partial.functions) == list.len(full.functions))
+    assert(
+        hprof_format.meta_get(partial, "capture_mode")
+            == hprof_format.meta_get(full, "capture_mode"),
+    )
+    assert(partial.functions[0].name == full.functions[0].name)
+    assert(!list.is_empty(full.mappings) && list.is_empty(partial.mappings))
+    assert(!list.is_empty(full.threads) && list.is_empty(partial.threads))
+    assert(!list.is_empty(full.frames) && list.is_empty(partial.frames))
+    assert(!list.is_empty(full.callsites) && list.is_empty(partial.callsites))
+    assert(!list.is_empty(full.cpu_samples) && list.is_empty(partial.cpu_samples))
+    assert(!list.is_empty(full.fn_cpu_summary) && list.is_empty(partial.fn_cpu_summary))
+    assert(!list.is_empty(full.tasks) && list.is_empty(partial.tasks))
+
+    // Crafted huge row count in a truncated section payload must fail cleanly without OOM.
+    let mut bad = clone(raw)
+    put_at(mut bad, 20 + 12, 8, 0x0000_ffff_ffff_ffffu64)
+    assert(result.is_err(hprof_format.decode_sections(resealed(bad), hprof_format.MASK_ALL)))
+}
+
+@test
+fn snapshot_flag_roundtrips_with_legacy_fallback_and_rejects_unknown_flags() {
+    let mut full = hprof_format.empty_hprof()
+    hprof_format.meta_set(mut full.meta, "capture_mode", "run", false)
+    hprof_format.meta_set(mut full.meta, "target", "app", false)
+    let full_raw = hprof_format.encode(full)
+    assert(le_at(full_raw, 8, 4) == 7)
+    assert(le_at(full_raw, 12, 4) == 0)
+    assert(le_at(full_raw, 16, 4) == 14)
+
+    let mut snap = hprof_format.empty_hprof()
+    hprof_format.meta_set(mut snap.meta, "capture_mode", "run", false)
+    hprof_format.meta_set(mut snap.meta, "samples_total", "1", true)
+    list.push(
+        mut snap.threads,
+        hprof_format.ThreadRow(id: 1, pid: 10, tid: 10, name: "main", start_ns: 0, end_ns: None),
+    )
+    list.push(
+        mut snap.functions,
+        hprof_format.FunctionRow(
+            id: 1,
+            def_path: Some("app::work"),
+            instance_label: "",
+            name: "work",
+            module_kind: "user",
+        ),
+    )
+    list.push(
+        mut snap.frames,
+        hprof_format.FrameRow(
+            id: 1,
+            mapping_id: None,
+            rel_pc: None,
+            function_id: Some(1),
+            file: None,
+            line: None,
+            col: None,
+            inlined: false,
+        ),
+    )
+    list.push(
+        mut snap.callsites,
+        hprof_format.CallsiteRow(id: 1, parent_id: None, frame_id: 1, depth: 0),
+    )
+    list.push(
+        mut snap.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 1,
+            ts_ns: 100,
+            thread_id: 1,
+            cpu: Some(0),
+            task_id: None,
+            callsite_id: 1,
+            raw_pc: 0,
+            event: "cpu-clock",
+            period: 1000,
+            stack_root: "host",
+            unwind_status: "truncated_stack",
+            class: hprof_format.UserClass,
+            evidence: hprof_format.NoEvidence,
+        ),
+    )
+    let snap_raw = hprof_format.encode(snap)
+    assert(le_at(snap_raw, 8, 4) == 7)
+    assert(le_at(snap_raw, 12, 4) == int.widen(hprof_format.FLAG_SNAPSHOT))
+    assert(le_at(snap_raw, 16, 4) == 6)
+    let decoded = result.unwrap(hprof_format.decode(snap_raw))
+    assert(hprof_format.encode(decoded) == snap_raw)
+    assert(list.len(decoded.cpu_samples) == 1 && list.len(decoded.functions) == 1)
+
+    // Legacy 6-section snapshot with flags == 0 still decodes cleanly.
+    let mut legacy = clone(snap_raw)
+    put_at(mut legacy, 12, 4, 0)
+    let legacy_decoded = result.unwrap(hprof_format.decode(resealed(legacy)))
+    assert(hprof_format.encode(legacy_decoded) == snap_raw)
+
+    // Unknown header flag bits are rejected.
+    let mut bad_flag = clone(snap_raw)
+    put_at(mut bad_flag, 12, 4, 2)
+    assert(result.is_err(hprof_format.decode(resealed(bad_flag))))
+
+    // FLAG_SNAPSHOT on a 14-section non-snapshot file is rejected.
+    let mut bad_snap = clone(full_raw)
+    put_at(mut bad_snap, 12, 4, int.widen(hprof_format.FLAG_SNAPSHOT))
+    assert(result.is_err(hprof_format.decode(resealed(bad_snap))))
+}
+
+@test
+fn perf_buffer_stats_roundtrip_validation_and_loss_advice() {
+    let cases: List[
+        (u64, hprof_format.PerfBufferLimit, String),
+    ] = [
+        (0u64, hprof_format.NoBufferLimit, "less busy host"),
+        (1u64, hprof_format.LockedMemoryLimit, "RLIMIT_MEMLOCK"),
+        (2u64, hprof_format.GroupCapLimit, "fewer --pmu events"),
+    ]
+    for (reason, expected_limit, expected_hint) in cases {
+        let doc = result.unwrap(prof_rolling.perf_buffers(4, 262144, 4096, 128, reason))
+        let stats = result.unwrap(hprof_format.parse_perf_buffers(doc))
+        assert(stats.peak_rings == 4)
+        assert(stats.data_bytes_per_ring == 262144)
+        assert(stats.peak_mapped_bytes == (262144 + 4096) * 4)
+        assert(stats.peak_pending_bytes == 128)
+        assert(stats.limited_by == expected_limit)
+        assert(hprof_format.format_perf_buffers(stats) == doc)
+        assert(string.contains(prof_query.perf_loss_advice(doc), expected_hint))
+    }
+
+    assert(result.is_err(hprof_format.parse_perf_buffers("not json")))
+    assert(result.is_err(hprof_format.parse_perf_buffers("{\"peak_rings\":1}")))
+    assert(result
+        .is_err(hprof_format.parse_perf_buffers(
+        "{\"peak_rings\":1,\"data_bytes_per_ring\":262144,\"peak_mapped_bytes\":266240,\"peak_pending_bytes\":0,\"limited_by\":\"bogus\"}",
+    )))
+}
+
+@test
+fn image_unwind_step_cached_matches_uncached_across_cold_and_warm_hits() {
+    let raw = synthetic_macho_arm64()
+    let Ok(img) = image.parse(raw, image.SymtabOnly, true, Some(object.Aarch64)) else {
+        fail("synthetic arm64 Mach-O must parse")
+    }
+    let mut fc = image.new_frame_cache()
+
+    let regs_fl = cfi.Registers(
+        pc: 0x100001104,
+        sp: 0x7000,
+        fp: Some(0x7100),
+        link: Some(0xabcd000100001080u64),
+        probe: None,
+    )
+    let mut st_buf: Bytes = list.new()
+    list.put_word_le(mut st_buf, 0x7200u64)
+    list.put_word_le(mut st_buf, 0x000100001090u64)
+    let regs_fr = cfi.Registers(
+        pc: 0x100001010,
+        sp: 0x7000,
+        fp: Some(0x7000),
+        link: None,
+        probe: None,
+    )
+
+    for _ in 0u64 .. 2 {
+        let u_fl = image.unwind_step(img, 0x100001104, regs_fl, 0x7000, b"", true)
+        let c_fl = image.unwind_step_cached(
+            img,
+            mut fc.unwind,
+            0x100001104,
+            regs_fl,
+            0x7000,
+            b"",
+            true,
+        )
+        assert(same_cfi_step(u_fl, c_fl))
+
+        let u_fr = image.unwind_step(img, 0x100001010, regs_fr, 0x7000, st_buf, true)
+        let c_fr = image.unwind_step_cached(
+            img,
+            mut fc.unwind,
+            0x100001010,
+            regs_fr,
+            0x7000,
+            st_buf,
+            true,
+        )
+        assert(same_cfi_step(u_fr, c_fr))
+    }
+}
