@@ -620,6 +620,88 @@ type HostIpcResult: send =
     | WantRefillDone(List[(u64, platform.operator.PlaceWant)])
     | DeskPollDone(DeskPollRes)
 
+const HOST_JOB_QUEUE_LIMIT: u64 = 1024u64
+
+type HostJobQueue {
+    tx: Sender[HostIpcJob],
+    ready: List[HostIpcJob],
+    incoming: List[HostIpcJob],
+    closed: bool,
+}
+
+fn host_job_queue(take tx: Sender[HostIpcJob]) -> HostJobQueue {
+    HostJobQueue(tx: take tx, ready: list.new(), incoming: list.new(), closed: false)
+}
+
+fn flush_host_jobs(mut q: HostJobQueue) {
+    if q.closed {
+        return
+    }
+    loop {
+        if list.len(q.ready) == 0u64 {
+            q.ready = replace(mut q.incoming, list.new())
+            list.reverse(mut q.ready)
+        }
+        let Some(take job) = list.pop(mut q.ready) else {
+            return
+        }
+        match channel.try_send(q.tx, take job) {
+            Ok(()) => (),
+            Error(Full(take held)) => {
+                list.push(mut q.ready, take held)
+                return
+            },
+            Error(Closed(_)) => {
+                q.closed = true
+                list.clear(mut q.ready)
+                list.clear(mut q.incoming)
+                return
+            },
+        }
+    }
+}
+
+fn push_host_job(mut q: HostJobQueue, take job: HostIpcJob) -> bool {
+    flush_host_jobs(mut q)
+    if q.closed {
+        return false
+    }
+    let backlog = list.len(q.ready) + list.len(q.incoming)
+    if backlog == 0u64 {
+        match channel.try_send(q.tx, take job) {
+            Ok(()) => return true,
+            Error(Full(take held)) => {
+                list.push(mut q.incoming, take held)
+                return true
+            },
+            Error(Closed(_)) => {
+                q.closed = true
+                return false
+            },
+        }
+    }
+    if backlog >= HOST_JOB_QUEUE_LIMIT {
+        return false
+    }
+    list.push(mut q.incoming, take job)
+    true
+}
+
+fn try_send_poll_host_job(mut q: HostJobQueue, take job: HostIpcJob) -> bool {
+    flush_host_jobs(mut q)
+    if q.closed || list.len(q.ready) != 0u64 || list.len(q.incoming) != 0u64 {
+        return false
+    }
+    match channel.try_send(q.tx, take job) {
+        Ok(()) => true,
+        Error(Full(_)) => false,
+        Error(Closed(_)) => {
+            q.closed = true
+            false
+        },
+    }
+}
+
 fn run_desk_poll(n: Net, c: Clock, take req: DeskPollReq) -> DeskPollRes waits {
     let mut frames: List[live.Wire] = list.new()
     let mut wants: List[(u64, platform.operator.PlaceWant)] = list.new()
@@ -925,8 +1007,9 @@ fn host_ipc_worker(
             if let Error(_) = channel.send(results, take res) {
                 return
             }
-            let _ = channel.try_send(wake, ())
         }
+        // wake-only: a host job slot freed and any result is already queued in results; a pending wake already wakes the loop
+        let _ = channel.try_send(wake, ())
     }
 }
 
@@ -963,15 +1046,17 @@ fn push_in_flight_wants(
     }
 }
 
-fn queue_want_refill(host_jobs: Sender[HostIpcJob], desk: Desk) {
+fn queue_want_refill(mut host_jobs: HostJobQueue, mut desk: Desk) {
     if list.len(desk.wants) < desk.window {
         let room = desk.window - list.len(desk.wants)
-        let _ = channel.try_send(host_jobs, AskWantRefill(max_want_seq(desk.wants), room))
+        if !push_host_job(mut host_jobs, AskWantRefill(max_want_seq(desk.wants), room)) {
+            desk.want_more = true
+        }
     }
 }
 
 fn dispatch_order_payload(
-    host_jobs: Sender[HostIpcJob],
+    mut host_jobs: HostJobQueue,
     mut hub: host_links.HostLinks,
     mut desk: Desk,
     settled: Option[(u64, u64, live.Outcome)],
@@ -992,7 +1077,7 @@ fn dispatch_order_payload(
                     generation,
                     take sig,
                 )
-                let _ = channel.try_send(host_jobs, FireAsk(take query))
+                let _ = push_host_job(mut host_jobs, FireAsk(take query))
             }
             return
         }
@@ -1007,7 +1092,9 @@ fn dispatch_order_payload(
                 }
                 match replace(mut desk.pending_due, None) {
                     Some(seq) => {
-                        let _ = channel.try_send(host_jobs, AskRegDueDone(seq))
+                        if !push_host_job(mut host_jobs, AskRegDueDone(seq)) {
+                            desk.registration_due = true
+                        }
                     },
                     None => {
                         desk.cursor = Some(clone(done.key))
@@ -1021,8 +1108,8 @@ fn dispatch_order_payload(
         (place, take order, take claim, take signature),
     ) = live.move_order(from, controller, data) {
         if moved != Some((place, order.generation)) {
-            let _ = channel.try_send(
-                host_jobs,
+            let _ = push_host_job(
+                mut host_jobs,
                 AskMove(place, take order, take claim, take signature),
             )
         }
@@ -1032,7 +1119,7 @@ fn dispatch_order_payload(
         return
     }
     if want_answered(mut desk.wants, place) {
-        queue_want_refill(host_jobs, desk)
+        queue_want_refill(mut host_jobs, mut desk)
     }
     if let Some((p, g, known)) = settled {
         if p == place && g == order.generation {
@@ -1040,7 +1127,7 @@ fn dispatch_order_payload(
             return
         }
     }
-    let _ = channel.try_send(host_jobs, AskAssign(place, take order, take signature))
+    let _ = push_host_job(mut host_jobs, AskAssign(place, take order, take signature))
 }
 
 fn refuse(err: Stderr, text: String, status: u8) -> Exit waits {
@@ -1268,6 +1355,7 @@ pub fn main(
         channel.sender(wake_tx),
         host_ipc_worker,
     )
+    let mut host_jobs = host_job_queue(take host_jobs_tx)
     let mut node_poll_busy = false
     let mut desk_poll_busy = false
     let mut frames = live.stream_frames()
@@ -1279,6 +1367,10 @@ pub fn main(
     let mut ready = false
     loop {
         while let Ok(_) = channel.try_receive(wake_rx) {}
+        flush_host_jobs(mut host_jobs)
+        if host_jobs.closed {
+            return Error(refuse(err, "the host IPC worker stopped", 70u8))
+        }
         let mut report_now = false
         if checked == 0u64 || host.mono_ns(c) - checked >= NODE_POLL_NS {
             checked = host.mono_ns(c)
@@ -1415,7 +1507,7 @@ pub fn main(
                 HorizonOrderDone(order_data, ok) => {
                     if ok {
                         dispatch_order_payload(
-                            host_jobs_tx,
+                            mut host_jobs,
                             mut hub,
                             mut desk,
                             settled,
@@ -1601,7 +1693,7 @@ pub fn main(
             && !node_poll_busy
             && (polled == 0u64 || host.mono_ns(c) - polled >= NODE_POLL_NS) {
             polled = host.mono_ns(c)
-            if let Ok(()) = channel.try_send(host_jobs_tx, AskPollNode(polled)) {
+            if try_send_poll_host_job(mut host_jobs, AskPollNode(polled)) {
                 desk.node = false
                 node_poll_busy = true
             }
@@ -1639,33 +1731,30 @@ pub fn main(
             }
             if from == controller {
                 if let Some(ExecutionCandidateReply(raw)) = view stream {
-                    let _ = channel.try_send(
-                        host_jobs_tx,
-                        FireAsk(ExecutionApprovalAsk(clone(raw))),
-                    )
+                    let _ = push_host_job(mut host_jobs, FireAsk(ExecutionApprovalAsk(clone(raw))))
                     continue
                 }
                 if let Some(ExecutionReply(raw)) = view stream {
-                    let _ = channel.try_send(host_jobs_tx, FireAsk(ExecutionDeliverAsk(clone(raw))))
+                    let _ = push_host_job(mut host_jobs, FireAsk(ExecutionDeliverAsk(clone(raw))))
                     continue
                 }
                 if let Some(ReaderPlanOrder(plan, sig)) = view stream {
                     if plan.node == node && plan.incarnation == incarnation {
-                        let _ = channel.try_send(
-                            host_jobs_tx,
+                        let _ = push_host_job(
+                            mut host_jobs,
                             FireAsk(ReaderPlanAsk(clone(plan), clone(sig))),
                         )
                     }
                     continue
                 }
                 if let Some(RouteOrderFrame(order, sig)) = view stream {
-                    let _ = channel.try_send(host_jobs_tx, AskRouteOrder(clone(order), clone(sig)))
+                    let _ = push_host_job(mut host_jobs, AskRouteOrder(clone(order), clone(sig)))
                     continue
                 }
                 if let Some(EraseOrder(order, raw, sig)) = view stream {
                     if order.node == node && order.incarnation == incarnation {
-                        let _ = channel.try_send(
-                            host_jobs_tx,
+                        let _ = push_host_job(
+                            mut host_jobs,
                             AskRemove(clone(order), clone(raw), clone(sig)),
                         )
                     }
@@ -1673,8 +1762,8 @@ pub fn main(
                 }
             }
             if let Some(HorizonOrder(scope, policies, order)) = view stream {
-                let _ = channel.try_send(
-                    host_jobs_tx,
+                let _ = push_host_job(
+                    mut host_jobs,
                     AskHorizonOrder(clone(scope), clone(policies), clone(order)),
                 )
                 continue
@@ -1682,8 +1771,8 @@ pub fn main(
             if from == controller {
                 if let Some(StreamNonUseOrder(coverage, take sig)) = stream {
                     if coverage.entry.node == node {
-                        let _ = channel.try_send(
-                            host_jobs_tx,
+                        let _ = push_host_job(
+                            mut host_jobs,
                             AskStreamNonUse(clone(coverage), take sig),
                         )
                     }
@@ -1691,8 +1780,8 @@ pub fn main(
                 }
                 if let Some(StreamClearOrder(clearing, take sig)) = stream {
                     if clearing.entry.node == node {
-                        let _ = channel.try_send(
-                            host_jobs_tx,
+                        let _ = push_host_job(
+                            mut host_jobs,
                             AskStreamClear(clone(clearing), take sig),
                         )
                     }
@@ -1706,20 +1795,22 @@ pub fn main(
                         }
                     }
                     desk.wants = take kept
-                    let _ = channel.try_send(host_jobs_tx, FireAsk(PlaceRefusedAsk(clone(refusal))))
-                    queue_want_refill(host_jobs_tx, desk)
+                    if !push_host_job(mut host_jobs, FireAsk(PlaceRefusedAsk(clone(refusal)))) {
+                        desk.want_more = true
+                    }
+                    queue_want_refill(mut host_jobs, mut desk)
                     continue
                 }
                 if let Some(response) = view stream {
                     if let Some(take ask) = live.fork_number_reply(response) {
-                        let _ = channel.try_send(host_jobs_tx, FireAsk(take ask))
+                        let _ = push_host_job(mut host_jobs, FireAsk(take ask))
                         continue
                     }
                 }
                 if let Some(ForkSourceReply(query, state, sig)) = view stream {
                     if query.node == node && query.incarnation == incarnation {
-                        let _ = channel.try_send(
-                            host_jobs_tx,
+                        let _ = push_host_job(
+                            mut host_jobs,
                             FireAsk(ForkSourceObservedAsk(clone(query), clone(state), clone(sig))),
                         )
                     }
@@ -1727,8 +1818,8 @@ pub fn main(
                 }
                 if let Some(PlacesAnswerFrame(ask, answer, sig)) = view stream {
                     if ask.node == node && ask.incarnation == incarnation {
-                        let _ = channel.try_send(
-                            host_jobs_tx,
+                        let _ = push_host_job(
+                            mut host_jobs,
                             FireAsk(PlacesAnsweredAsk(clone(ask), clone(answer), clone(sig))),
                         )
                     }
@@ -1736,22 +1827,19 @@ pub fn main(
                 }
                 if let Some(response) = view stream {
                     if let Some(take ask) = live.cut_pin_relay_reply(response, node, incarnation) {
-                        let _ = channel.try_send(host_jobs_tx, FireAsk(take ask))
+                        let _ = push_host_job(mut host_jobs, FireAsk(take ask))
                         continue
                     }
                 }
                 if let Some(StreamGranted(grant)) = stream {
                     if grant.entry.node == node {
-                        let _ = channel.try_send(
-                            host_jobs_tx,
-                            FireAsk(StreamGrantAsk(clone(grant))),
-                        )
+                        let _ = push_host_job(mut host_jobs, FireAsk(StreamGrantAsk(clone(grant))))
                     }
                     continue
                 }
                 if let Some(HorizonReleaseReply(request, outcome)) = stream {
-                    let _ = channel.try_send(
-                        host_jobs_tx,
+                    let _ = push_host_job(
+                        mut host_jobs,
                         FireAsk(HorizonReleaseReplyAsk(clone(request), clone(outcome))),
                     )
                     continue
@@ -1775,19 +1863,21 @@ pub fn main(
                                 ),
                             )
                         }
-                        let _ = channel.try_send(
-                            host_jobs_tx,
+                        if !push_host_job(
+                            mut host_jobs,
                             AskHorizonDeliver(
                                 req_id,
                                 platform.operator.encode_horizon_time_replies(pairs),
                             ),
-                        )
+                        ) {
+                            desk.horizon = true
+                        }
                     }
                     continue
                 }
             }
             dispatch_order_payload(
-                host_jobs_tx,
+                mut host_jobs,
                 mut hub,
                 mut desk,
                 settled,
@@ -1865,7 +1955,7 @@ pub fn main(
                     stream: desk.stream.due,
                     stream_cursor: desk.stream_cursor,
                 )
-                if let Ok(()) = channel.try_send(host_jobs_tx, AskDeskPoll(take req)) {
+                if try_send_poll_host_job(mut host_jobs, AskDeskPoll(take req)) {
                     desk_poll_busy = true
                     if do_horizon {
                         desk.horizon = false
@@ -1884,6 +1974,10 @@ pub fn main(
                     }
                 }
             }
+        }
+        flush_host_jobs(mut host_jobs)
+        if host_jobs.closed {
+            return Error(refuse(err, "the host IPC worker stopped", 70u8))
         }
         let now = host.mono_ns(c)
         if report_now || reported == 0u64 || now - reported >= NODE_REPORT_NS {
