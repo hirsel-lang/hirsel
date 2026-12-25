@@ -86,13 +86,38 @@ fn captured_rows[G: send, H: shareable + inert + send](
 
 type EntryIndex: key + shareable + send = CheckedSlot(u64) | Writer(u64)
 
+type SlotVisibility: shareable + send =
+    SlotInternal
+    | SlotExported(u64)
+    | SlotAttemptOnly(u64)
+    | SlotTriggerOnly(Arc[Exported])
+
 type SlotRow: shareable + send {
     key: Arc[Bytes],
     reply_max: u64,
     index: EntryIndex,
-    exported: Option[u64],
-    trigger_only: Option[Arc[Exported]],
-    attempt_only: bool,
+    visibility: SlotVisibility,
+}
+
+fn slot_exported_index(row: SlotRow) -> Option[u64] noalloc {
+    match row.visibility {
+        SlotExported(index) | SlotAttemptOnly(index) => Some(index),
+        SlotInternal | SlotTriggerOnly(_) => None,
+    }
+}
+
+fn slot_callable(row: SlotRow) -> bool noalloc {
+    match row.visibility {
+        SlotTriggerOnly(_) => false,
+        SlotInternal | SlotExported(_) | SlotAttemptOnly(_) => true,
+    }
+}
+
+fn slot_attempt_only(row: SlotRow) -> bool noalloc {
+    match row.visibility {
+        SlotAttemptOnly(_) => true,
+        SlotInternal | SlotExported(_) | SlotTriggerOnly(_) => false,
+    }
 }
 
 type TriggerOps[G: send, H: shareable + inert + send]: send {
@@ -174,8 +199,8 @@ pub opaque type Registry[G: send, H: shareable + inert + send]: send {
     lifecycle: Option[Arc[SessionHooks[H]]],
     sizing: Option[SizingDeclaration],
     fallback_http: Option[HttpFallbackResponder],
-    // The handle of the generation a head serves with this Registry; 0 outside a generation.
-    activation: u64,
+    // The handle of the generation a head serves with this Registry; None outside a generation.
+    activation: Option[u64],
 }
 
 // One adopted row. A query names the declarations it was registered with by their digest.
@@ -473,8 +498,20 @@ pub fn registry[G: send, H: shareable + inert + send]() -> Registry[G, H] {
         lifecycle: None,
         sizing: None,
         fallback_http: None,
-        activation: 0u64,
+        activation: None,
     )
+}
+
+fn registry_activation_from(handle: u64) -> Option[u64] noalloc {
+    if handle == 0u64 {
+        None
+    } else {
+        Some(handle)
+    }
+}
+
+fn registry_activation_id[G: send, H: shareable + inert + send](r: Registry[G, H]) -> u64 noalloc {
+    option.unwrap_or(r.activation, 0u64)
 }
 
 pub fn http_fallback[G: send, H: shareable + inert + send](
@@ -514,7 +551,10 @@ fn activation_serves[G: send, H: shareable + inert + send](
     stamp: Option[u64],
 ) -> bool noalloc {
     match stamp {
-        Some(handle) => handle == r.activation,
+        Some(handle) => match r.activation {
+            Some(current) => handle == current,
+            None => false,
+        },
         None => true,
     }
 }
@@ -577,7 +617,7 @@ fn resolved_ordinal[G: send, H: shareable + inert + send](
         let at: u64 = int.widen(h)
         if at < list.len(r.arguments)
             && at < list.len(r.t.rows)
-            && option.is_none(r.t.rows[at].trigger_only)
+            && slot_callable(r.t.rows[at])
             && key_matches(r.t.rows[at].key, key) {
             return Some(at)
         }
@@ -619,7 +659,7 @@ fn registered_ordinal[G: send, H: shareable + inert + send](
     key: Bytes,
 ) -> Option[u64] {
     let at = map.get(r.t.by_key, key)?
-    if at < list.len(r.arguments) && option.is_none(r.t.rows[at].trigger_only) {
+    if at < list.len(r.arguments) && slot_callable(r.t.rows[at]) {
         Some(at)
     } else {
         None
@@ -715,7 +755,7 @@ fn ordinal_recovery[G: send, H: shareable + inert + send](
     ordinal: Option[u64],
 ) -> Option[Recovery] noalloc {
     let at = ordinal?
-    let exported = r.t.rows[at].exported?
+    let exported = slot_exported_index(r.t.rows[at])?
     r.t.exported[exported].described.recovery
 }
 
@@ -743,28 +783,24 @@ fn register_index[G: send, H: shareable + inert + send](
     }
     let maximum = r.reply_max
     let mut carried: Option[Exported] = None
-    let mut trigger_only: Option[Arc[Exported]] = None
-    if let Some(take entry) = take d {
-        let mut item = take entry
-        item.described.reply_max = maximum
-        if item.described.kind == Transact && option.is_none(item.described.recovery) {
-            trigger_only = Some(arc.new(take item))
-        } else {
-            carried = Some(take item)
-        }
-    }
-    let exported: Option[u64] = if option.is_none(carried) {
-        None
-    } else {
-        Some(list.len(r.t.exported))
+    let visibility: SlotVisibility = match take d {
+        Some(take entry) => {
+            let mut item = take entry
+            item.described.reply_max = maximum
+            if item.described.kind == Transact && option.is_none(item.described.recovery) {
+                SlotTriggerOnly(arc.new(take item))
+            } else {
+                carried = Some(take item)
+                SlotExported(list.len(r.t.exported))
+            }
+        },
+        None => SlotInternal,
     }
     let mut row = Some(SlotRow(
         key: arc.new(take key),
         reply_max: maximum,
         index,
-        exported,
-        trigger_only: take trigger_only,
-        attempt_only: false,
+        visibility: take visibility,
     ))
     edit_template(
         mut r,
@@ -822,7 +858,9 @@ fn unfunded_view[G: send, H: shareable + inert + send](
         if let Some(Query(allowance, _, _)) = registered_adapter(r, row.key) {
             if allowance > largest || option.is_none(entry) {
                 largest = allowance
-                entry = Some(clone(r.t.exported[option.unwrap(row.exported)].described.identity))
+                entry = Some(clone(
+                    r.t.exported[option.unwrap(slot_exported_index(row))].described.identity,
+                ))
             }
         }
     }
@@ -1072,7 +1110,9 @@ cold fn finish_register_granted[G: send, H: shareable + inert + send](
         edit_template(
             mut r,
             scoped fn(mut t: Template[G]) {
-                t.rows[ordinal].attempt_only = true
+                if let SlotExported(index) = t.rows[ordinal].visibility {
+                    t.rows[ordinal].visibility = SlotAttemptOnly(index)
+                }
             },
         )
     }
