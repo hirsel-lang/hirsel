@@ -427,15 +427,25 @@ fn inline_cost_counts_only_live_ir_after_argument_specialization() {
 
 @test
 fn caller_growth_is_shared_by_sibling_calls() {
-    let mut src = "fn inc(x: i64) -> i64 { x + 1 }\nfn run(n: i64) -> i64 {\n    let mut x = n\n"
+    let mut tiny = "fn inc(x: i64) -> i64 { x + 1 }\nfn run(n: i64) -> i64 {\n    let mut x = n\n"
     for _ in 0u64 .. 96 {
-        string.push(mut src, "    x = inc(x)\n")
+        string.push(mut tiny, "    x = inc(x)\n")
     }
-    string.push(mut src, "    x\n}\nfn main() -> i64 { run(-54) }\n")
-    let bodies = cost_bodies(src)
+    string.push(mut tiny, "    x\n}\nfn main() -> i64 { run(-54) }\n")
+    let tiny_bodies = cost_bodies(tiny)
+    assert(direct_call_count(tiny_bodies[1]) == 0)
+    assert(rn_gave(tiny, 42, ""))
+
+    let mut heavy =
+        "fn mix(x: i64) -> i64 {\n    let a = int.wrapping_mul(x ^ 17, 3)\n    let b = int.wrapping_add(a, a >> 2)\n    let c = int.wrapping_mul(b ^ 5, 7)\n    let d = int.wrapping_add(c, c >> 3)\n    let e = int.wrapping_mul(d ^ 11, 13)\n    let f = int.wrapping_add(e, e >> 5)\n    if (f & 1) == 0 { f ^ 9 } else { f ^ 3 }\n}\nfn run(n: i64) -> i64 {\n    let mut x = n\n"
+    for _ in 0u64 .. 96 {
+        string.push(mut heavy, "    x = mix(x)\n")
+    }
+    string.push(mut heavy, "    x\n}\nfn main() -> i64 { if run(7) != 0 { 42 } else { 1 } }\n")
+    let bodies = cost_bodies(heavy)
     let calls = direct_call_count(bodies[1])
     assert(calls > 0 && calls < 96)
-    assert(rn_gave(src, 42, ""))
+    assert(rn_gave(heavy, 42, ""))
 }
 
 @test
@@ -1198,4 +1208,745 @@ fn u64_swap_bytes_helper_inlines_step_free_while_other_reverses_stay_refused() {
         #|
     let oob = rn_run("\(rn_note())\(shared)\(oob_main)")
     assert(oob.result == None && oob.leaked == 0 && oob.out == "x")
+}
+
+fn branch_count(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for block in b.blocks {
+        if let ir.Branch(..) = block.term {
+            n += 1
+        }
+    }
+    n
+}
+
+@test
+fn knockout_3a_closure_body_inlining_and_specialization_laws() {
+    // 0-capture, scalar capture, multi-word record capture, List/String capture, mutated capture,
+    // owning closure, mut parameter, nested closures, closure inlined into its own owner, early return.
+    let caps =
+        #|type Pair { a: u64, b: u64 }
+        #|fn apply_plain(x: u64, f: fn(u64) -> u64) -> u64 { f(x) }
+        #|fn apply_scoped(x: u64, f: scoped fn(u64) -> u64) -> u64 { f(x) }
+        #|fn apply_mut(mut x: u64, f: scoped fn(mut u64) -> u64) -> u64 { f(mut x) + x }
+        #|fn apply_own(x: u64, take f: own fn(u64) -> u64) -> u64 { f(x) }
+        #|fn run_caps(seed: u64, p: Pair, xs: List[u64], text: String) -> u64 {
+        #|    let mut acc = 0u64
+        #|    let r0 = apply_plain(seed, fn(v: u64) -> u64 { v + 1 })
+        #|    let r1 = apply_scoped(seed, scoped fn(v: u64) -> u64 {
+        #|        if v == 0 { return 99 }
+        #|        acc += v + p.a + p.b + xs[0] + string.byte_len(text)
+        #|        acc
+        #|    })
+        #|    let mut local_x = seed
+        #|    let r2 = apply_mut(mut local_x, scoped fn(mut z: u64) -> u64 {
+        #|        z += p.a
+        #|        z
+        #|    })
+        #|    let owned: own fn(u64) -> u64 = fn(v: u64) -> u64 { v + p.b }
+        #|    let r3 = apply_own(seed, take owned)
+        #|    let r4 = apply_scoped(seed, scoped fn(v: u64) -> u64 {
+        #|        apply_scoped(v, scoped fn(w: u64) -> u64 { w * 2 + seed })
+        #|    })
+        #|    r0 + r1 + r2 + r3 + r4 + acc
+        #|}
+        #|fn main() -> i64 {
+        #|    let got = run_caps(3, Pair(a: 2, b: 5), [7u64], "hi")
+        #|    // r0=4, r1=acc=3+2+5+7+2=19, r2=(3+2)+(3+2)=10, r3=8, r4=9, total=4+19+10+8+9+19=69
+        #|    if got == 69 { 42 } else { 1 }
+        #|}
+        #|
+    let (cm, cc, cbodies) = wf_lower(caps)
+    let mut check_m = read_single(caps)
+    let Ok(take mut check_c) = check.check(mut check_m) else {
+        fail("caps check")
+    }
+    assert(lower.unlisted_reads(mut check_m, mut check_c) == "")
+    let run_caps_body = view cbodies[wf_fn_index(cm, "run_caps")]
+    wf_verify_direct(run_caps_body)
+    assert(direct_check.arm_plan(run_caps_body, arm_plan_of(run_caps_body)) == Ok(()))
+    assert(!list.is_empty(x86_selections(run_caps_body)))
+    assert(rn_gave(caps, 42, ""))
+
+    // CALL_VALUE specialization: 1 target (branchless, 0 calls), 2 targets (0 calls),
+    // 4 targets (== INLINE_TARGETS, 0 calls), 5 targets (> INLINE_TARGETS, 5 direct calls).
+    let one_src =
+        #|type Val { v: u64 }
+        #|fn invoke1(x: Val, f: fn(Val) -> u64) -> u64 { f(x) }
+        #|fn main() -> i64 {
+        #|    let g: fn(Val) -> u64 = fn(a: Val) -> u64 { int.wrapping_add(a.v, 2) }
+        #|    if invoke1(Val(v: 40), g) == 42 { 42 } else { 1 }
+        #|}
+        #|
+    let (m1, _, b1) = wf_lower(one_src)
+    let inv1 = view b1[wf_fn_index(m1, "invoke1")]
+    assert(direct_call_count(inv1) == 0, "expected 1-target CALL_VALUE to inline")
+    assert(branch_count(inv1) == 0, "expected 1-target CALL_VALUE to be branchless")
+    assert(rn_gave(one_src, 42, ""))
+
+    let two_src =
+        #|type Val { v: u64 }
+        #|fn invoke2(x: Val, f: fn(Val) -> u64) -> u64 { f(x) }
+        #|fn caller2(flag: bool, x: Val) -> u64 {
+        #|    let f: fn(Val) -> u64 = if flag { fn(a: Val) -> u64 { a.v + 1 } } else { fn(a: Val) -> u64 { a.v + 2 } }
+        #|    invoke2(x, f)
+        #|}
+        #|fn main() -> i64 { if caller2(true, Val(v: 19)) + caller2(false, Val(v: 20)) == 42 { 42 } else { 1 } }
+        #|
+    let (m2, _, b2) = wf_lower(two_src)
+    assert(direct_call_count(b2[wf_fn_index(m2, "caller2")]) == 0)
+    assert(rn_gave(two_src, 42, ""))
+
+    let four_src =
+        #|type Val { v: u64 }
+        #|fn invoke4(x: Val, f: fn(Val) -> u64) -> u64 { f(x) }
+        #|fn caller4(k: u64, x: Val) -> u64 {
+        #|    let f: fn(Val) -> u64 = match k {
+        #|        0 => fn(a: Val) -> u64 { a.v + 1 },
+        #|        1 => fn(a: Val) -> u64 { a.v + 2 },
+        #|        2 => fn(a: Val) -> u64 { a.v + 3 },
+        #|        _ => fn(a: Val) -> u64 { a.v + 4 },
+        #|    }
+        #|    invoke4(x, f)
+        #|}
+        #|fn main() -> i64 {
+        #|    if caller4(0, Val(v: 8)) + caller4(1, Val(v: 8)) + caller4(2, Val(v: 8)) + caller4(3, Val(v: 8)) == 42 { 42 } else { 1 }
+        #|}
+        #|
+    let (m4, _, b4) = wf_lower(four_src)
+    assert(direct_call_count(b4[wf_fn_index(m4, "caller4")]) == 0)
+    assert(rn_gave(four_src, 42, ""))
+
+    let five_src =
+        #|type Val { v: u64 }
+        #|fn invoke5(x: Val, f: fn(Val) -> u64) -> u64 { f(x) }
+        #|fn caller5(k: u64, x: Val) -> u64 {
+        #|    let f: fn(Val) -> u64 = match k {
+        #|        0 => fn(a: Val) -> u64 { a.v + 1 },
+        #|        1 => fn(a: Val) -> u64 { a.v + 2 },
+        #|        2 => fn(a: Val) -> u64 { a.v + 3 },
+        #|        3 => fn(a: Val) -> u64 { a.v + 4 },
+        #|        _ => fn(a: Val) -> u64 { a.v + 5 },
+        #|    }
+        #|    invoke5(x, f)
+        #|}
+        #|fn main() -> i64 {
+        #|    if caller5(0, Val(v: 5)) + caller5(1, Val(v: 5)) + caller5(2, Val(v: 5)) + caller5(3, Val(v: 5)) + caller5(4, Val(v: 7)) == 42 { 42 } else { 1 }
+        #|}
+        #|
+    let (m5, _, b5) = wf_lower(five_src)
+    assert(direct_call_count(b5[wf_fn_index(m5, "caller5")]) == 5)
+    assert(rn_gave(five_src, 42, ""))
+
+    // 2-target closure inlining eliminates the 408-byte Row copy on `passed`.
+    let copy_elim =
+        #|type Row: shareable + cross { id: u64, data: Inline[u64, 50] }
+        #|fn passed(mut rows: List[Row], i: u64, f: fn(Row) -> u64) -> u64 {
+        #|    let r = rows[i]
+        #|    let mut n = 0u64
+        #|    if i < 9 {
+        #|        n = f(r)
+        #|        rows[i].id = n
+        #|    }
+        #|    n
+        #|}
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let _ = tasks
+        #|    let mut rows: List[Row] = [Row(id: 1, data: [0; 50])]
+        #|    let p = passed(mut rows, 0, fn(r: Row) -> u64 { r.id + 1 })
+        #|        + passed(mut rows, 0, fn(r: Row) -> u64 { r.id })
+        #|    assert(p > 0)
+        #|    Ok(())
+        #|}
+        #|
+    assert(ca_rows(ca_document(copy_elim), "direct_copy", ["passed"], []) == "")
+
+    // Traps inside inlined closures preserve drop-scope cleanup and original fault source sites.
+    let trap_src =
+        #|fn run_cb(xs: List[u64], f: fn(List[u64]) -> u64) -> u64 { f(xs) }
+        #|fn trip(xs: List[u64]) -> u64 { run_cb(xs, fn(ys: List[u64]) -> u64 { ys[9] }) }
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let guard = note(out, "x")
+        #|    trip([1u64, 2u64])
+        #|}
+        #|
+    let trapped = rn_run("\(rn_note())\(trap_src)")
+    assert(trapped.result == None && trapped.leaked == 0 && trapped.out == "x")
+
+    let site_src =
+        #|fn run_cb(xs: List[u64], f: fn(List[u64]) -> u64) -> u64 { f(xs) }
+        #|fn trip(xs: List[u64]) -> u64 { run_cb(xs, fn(ys: List[u64]) -> u64 { ys[9] }) }
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let _ = tasks
+        #|    let _ = trip([1u64, 2u64])
+        #|    Ok(())
+        #|}
+        #|
+    let mut sm = read_single(site_src)
+    let Ok(sc) = check.check(mut sm) else {
+        fail("site_src check")
+    }
+    let mut sp = lower.program(sm, sc)
+    sp.tasks = true
+    let cl_id = list.len(sm.functions)
+    let Ok(
+        lower.Core(body: take cl_body, ..),
+    ) = lower.core(sm, sc, int.narrow(cl_id), mut sp) else {
+        fail("closure lower")
+    }
+    let Ok(
+        lower.Core(body: take cb_body, ..),
+    ) = lower.core(sm, sc, int.narrow(wf_fn_index(sm, "run_cb")), mut sp) else {
+        fail("run_cb lower")
+    }
+    assert(direct_call_count(cb_body) == 0, "expected closure to inline in task mode")
+    let mut cl_sites: List[u64] = []
+    for q in 0u64 .. list.len(cl_body.blocks) {
+        if let ir.Raise(..) = cl_body.blocks[q].term {
+            list.push(
+                mut cl_sites,
+                ir.task_site(cl_body.source, cl_body.inlined, cl_body.raises[q]),
+            )
+        }
+    }
+    let mut cb_sites: List[u64] = []
+    for q in 0u64 .. list.len(cb_body.blocks) {
+        if let ir.Raise(..) = cb_body.blocks[q].term {
+            list.push(
+                mut cb_sites,
+                ir.task_site(cb_body.source, cb_body.inlined, cb_body.raises[q]),
+            )
+        }
+    }
+    assert(!list.is_empty(cl_sites))
+    for word in cl_sites {
+        assert(list.contains(cb_sites, word), "inlined closure lost original fault site")
+    }
+
+    // Exact MEM-30 --tasks step-count parity for both step-free and looping closures:
+    // 2-target inlined CALL_VALUE vs 5-target out-of-line CALL_VALUE.
+    let step_parity =
+        #|fn pick2(flag: bool) -> fn(u64) -> u64 {
+        #|    if flag { fn(v: u64) -> u64 { v + 1 } } else { fn(v: u64) -> u64 { v + 2 } }
+        #|}
+        #|fn pick5(k: u64) -> fn(u64, u64) -> u64 {
+        #|    match k {
+        #|        0 => fn(v: u64, _: u64) -> u64 { v + 1 },
+        #|        1 => fn(v: u64, _: u64) -> u64 { v + 2 },
+        #|        2 => fn(v: u64, _: u64) -> u64 { v + 3 },
+        #|        3 => fn(v: u64, _: u64) -> u64 { v + 4 },
+        #|        _ => fn(v: u64, _: u64) -> u64 { v + 5 },
+        #|    }
+        #|}
+        #|fn pick2_loop(flag: bool) -> fn(u64, u64, u64) -> u64 {
+        #|    if flag {
+        #|        fn(v: u64, _: u64, _: u64) -> u64 {
+        #|            let mut r = 0u64
+        #|            for j in 0u64 .. v { r += j }
+        #|            r
+        #|        }
+        #|    } else {
+        #|        fn(v: u64, _: u64, _: u64) -> u64 {
+        #|            let mut r = 1u64
+        #|            for j in 0u64 .. v { r += j }
+        #|            r
+        #|        }
+        #|    }
+        #|}
+        #|fn pick5_loop(k: u64) -> fn(u64, u64, u64, u64) -> u64 {
+        #|    match k {
+        #|        0 => fn(v: u64, _: u64, _: u64, _: u64) -> u64 {
+        #|            let mut r = 0u64
+        #|            for j in 0u64 .. v { r += j }
+        #|            r
+        #|        },
+        #|        1 => fn(v: u64, _: u64, _: u64, _: u64) -> u64 { v + 1 },
+        #|        2 => fn(v: u64, _: u64, _: u64, _: u64) -> u64 { v + 2 },
+        #|        3 => fn(v: u64, _: u64, _: u64, _: u64) -> u64 { v + 3 },
+        #|        _ => fn(v: u64, _: u64, _: u64, _: u64) -> u64 { v + 4 },
+        #|    }
+        #|}
+        #|fn run_inlined(flag: bool, n: u64) -> u64 {
+        #|    let f = pick2(flag)
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n { s += f(i) }
+        #|    s
+        #|}
+        #|fn run_oracle(k: u64, n: u64) -> u64 {
+        #|    let f = pick5(k)
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n { s += f(i, 0) }
+        #|    s
+        #|}
+        #|fn run_loop_inlined(flag: bool, n: u64) -> u64 {
+        #|    let f = pick2_loop(flag)
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n { s += f(i, 0, 0) }
+        #|    s
+        #|}
+        #|fn run_loop_oracle(k: u64, n: u64) -> u64 {
+        #|    let f = pick5_loop(k)
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n { s += f(i, 0, 0, 0) }
+        #|    s
+        #|}
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let _ = tasks
+        #|    assert(run_inlined(true, 5) == run_oracle(0, 5))
+        #|    assert(run_loop_inlined(true, 5) == run_loop_oracle(0, 5))
+        #|    Ok(())
+        #|}
+        #|
+    let (spm, _, spb) = wf_lower(step_parity)
+    let ri_idx = wf_fn_index(spm, "run_inlined")
+    let ro_idx = wf_fn_index(spm, "run_oracle")
+    let rli_idx = wf_fn_index(spm, "run_loop_inlined")
+    let rlo_idx = wf_fn_index(spm, "run_loop_oracle")
+    assert(direct_call_count(spb[ri_idx]) == 1, "expected 2-target closures to inline in --tasks")
+    assert(direct_call_count(spb[ro_idx]) == 6, "expected 5-target closures to stay out-of-line")
+    assert(
+        direct_call_count(spb[rli_idx]) == 1,
+        "expected 2-target looping closures to inline in --tasks",
+    )
+    assert(
+        direct_call_count(spb[rlo_idx]) == 6,
+        "expected 5-target looping closures to stay out-of-line",
+    )
+    let mut vm_i = rn_vm()
+    rn_store(mut vm_i, RN_WINDOW, 1000)
+    rn_store(mut vm_i, RN_WINDOWS, 0)
+    rn_store(mut vm_i, RN_STEPS, 1000)
+    let res_i = rn_body(mut vm_i, spb, ri_idx, [1, 5])
+    let steps_i = 1000 - rn_load(vm_i, RN_STEPS)
+    let mut vm_o = rn_vm()
+    rn_store(mut vm_o, RN_WINDOW, 1000)
+    rn_store(mut vm_o, RN_WINDOWS, 0)
+    rn_store(mut vm_o, RN_STEPS, 1000)
+    let res_o = rn_body(mut vm_o, spb, ro_idx, [0, 5])
+    let steps_o = 1000 - rn_load(vm_o, RN_STEPS)
+    assert(res_i == Some([15]) && res_o == Some([15]))
+    assert(
+        steps_i > 0
+            && steps_i
+                == steps_o, "MEM-30 step mismatch (leaf): inlined=\(steps_i) oracle=\(steps_o)",
+    )
+    let mut vm_li = rn_vm()
+    rn_store(mut vm_li, RN_WINDOW, 1000)
+    rn_store(mut vm_li, RN_WINDOWS, 0)
+    rn_store(mut vm_li, RN_STEPS, 1000)
+    let res_li = rn_body(mut vm_li, spb, rli_idx, [1, 5])
+    let steps_li = 1000 - rn_load(vm_li, RN_STEPS)
+    let mut vm_lo = rn_vm()
+    rn_store(mut vm_lo, RN_WINDOW, 1000)
+    rn_store(mut vm_lo, RN_WINDOWS, 0)
+    rn_store(mut vm_lo, RN_STEPS, 1000)
+    let res_lo = rn_body(mut vm_lo, spb, rlo_idx, [0, 5])
+    let steps_lo = 1000 - rn_load(vm_lo, RN_STEPS)
+    assert(res_li == Some([10]) && res_lo == Some([10]))
+    assert(
+        steps_li > 0
+            && steps_li
+                == steps_lo, "MEM-30 step mismatch (loop): inlined=\(steps_li) oracle=\(steps_lo)",
+    )
+
+    // Incremental invalidation: editing an inlined closure body matches a fresh build bit-for-bit.
+    let inc_base =
+        #|fn run(n: u64, f: fn(u64) -> u64) -> u64 {
+        #|    let mut t = 0u64
+        #|    for i in 0u64 .. n { t += f(i) }
+        #|    t
+        #|}
+        #|fn a(n: u64) -> u64 { run(n, fn(x: u64) -> u64 { x + 1 }) }
+        #|fn b(n: u64) -> u64 { run(n, fn(x: u64) -> u64 { x + 2 }) }
+        #|fn main() -> i64 { int.narrow(a(4) + b(4)) }
+        #|
+    let mut saved = check.no_checkpoint()
+    let mut members = native.empty_members()
+    let mut facts = native.no_lowering()
+    let _ = checkpoint_lowering_image(mut saved, mut members, mut facts, inc_base)
+    let (
+        _,
+        rep,
+    ) = checkpoint_lowering_image(
+        mut saved,
+        mut members,
+        mut facts,
+        swap(inc_base, "x + 1", "x + 3"),
+    )
+    assert(rep >= 1)
+}
+
+@test
+fn knockout_3b_tiny_leaf_inline_growth_exemption_laws() {
+    // Large caller past INLINE_GROWTH calling tiny multi-word Vec3-style leaves inlines all tiny
+    // leaves (0 direct calls), while looping callees remain bounded.
+    let mut src =
+        #|type Vec3 { x: f64, y: f64, z: f64 }
+        #|fn v3_add(a: Vec3, b: Vec3) -> Vec3 { Vec3(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z) }
+        #|fn v3_scale(a: Vec3, t: f64) -> Vec3 { Vec3(x: a.x * t, y: a.y * t, z: a.z * t) }
+        #|fn v3_dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+        #|fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 { order.clamp(x, lo, hi) }
+        #|fn big_caller(a0: Vec3, b0: Vec3, seed: u64) -> u64 {
+        #|    let mut v = a0
+        #|    let mut acc = seed
+        #|
+    for i in 0u64 .. 36 {
+        string.push(mut src, "    v = v3_add(v, v3_scale(b0, 0.25))\n")
+        string.push(mut src, "    acc += clamp_u64(acc + \(i), 0, 1000)\n")
+    }
+    string.push(
+        mut src,
+        "    let d = v3_dot(v, b0)\n    if d > 0.0 && acc > 0 { 42 } else { 1 }\n}\nfn main() -> i64 {\n    int.narrow(big_caller(Vec3(x: 1.0, y: 2.0, z: 3.0), Vec3(x: 0.5, y: 0.5, z: 0.5), 1))\n}\n",
+    )
+    let (m, c, bodies) = wf_lower(src)
+    let mut cm = read_single(src)
+    let Ok(take mut cc) = check.check(mut cm) else {
+        fail("3b check")
+    }
+    assert(lower.unlisted_reads(mut cm, mut cc) == "")
+    let caller = view bodies[wf_fn_index(m, "big_caller")]
+    let mut left_calls = string.new()
+    let mut user_calls = 0u64
+    for call in caller.calls {
+        if let ir.Direct(t) = call.callee {
+            let tid: u64 = int.widen(t)
+            if tid < list.len(c.signatures) {
+                user_calls += 1
+                if tid < list.len(m.functions) {
+                    string.push(mut left_calls, " \(check.token_text(m, m.functions[tid].name))")
+                } else {
+                    string.push(mut left_calls, " closure#\(tid - list.len(m.functions))")
+                }
+            }
+        }
+    }
+    assert(user_calls == 0, "expected all tiny Vec3/clamp leaves to inline, left:\(left_calls)")
+    wf_verify_direct(caller)
+    assert(direct_check.arm_plan(caller, arm_plan_of(caller)) == Ok(()))
+    assert(!list.is_empty(x86_selections(caller)))
+
+    // Integer Vec3 twin verified end-to-end through execution as well.
+    let mut isrc =
+        #|type IVec3 { x: i64, y: i64, z: i64 }
+        #|fn iv3_add(a: IVec3, b: IVec3) -> IVec3 { IVec3(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z) }
+        #|fn iv3_scale(a: IVec3, t: i64) -> IVec3 { IVec3(x: a.x * t, y: a.y * t, z: a.z * t) }
+        #|fn iv3_dot(a: IVec3, b: IVec3) -> i64 { a.x * b.x + a.y * b.y + a.z * b.z }
+        #|fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 { order.clamp(x, lo, hi) }
+        #|fn big_icaller(a0: IVec3, b0: IVec3, seed: u64) -> u64 {
+        #|    let mut v = a0
+        #|    let mut acc = seed
+        #|
+    for i in 0u64 .. 36 {
+        string.push(mut isrc, "    v = iv3_add(v, iv3_scale(b0, 2))\n")
+        string.push(mut isrc, "    acc += clamp_u64(acc + \(i), 0, 1000)\n")
+    }
+    string.push(
+        mut isrc,
+        "    let d = iv3_dot(v, b0)\n    if d > 0 && acc > 0 { 42 } else { 1 }\n}\nfn main() -> i64 {\n    int.narrow(big_icaller(IVec3(x: 1, y: 2, z: 3), IVec3(x: 1, y: 1, z: 1), 1))\n}\n",
+    )
+    let (im3, ic3, ib3) = wf_lower(isrc)
+    let icaller = view ib3[wf_fn_index(im3, "big_icaller")]
+    let mut iuser_calls = 0u64
+    for call in icaller.calls {
+        if let ir.Direct(t) = call.callee && int.widen::[u32, u64](t) < list.len(ic3.signatures) {
+            iuser_calls += 1
+        }
+    }
+    assert(iuser_calls == 0)
+    assert(rn_gave(isrc, 42, ""))
+
+    // A looping callee is never exempt from INLINE_GROWTH even when small.
+    let mut loop_src =
+        #|fn tiny_loop(n: u64) -> u64 {
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n { s += i }
+        #|    s
+        #|}
+        #|fn caller_loops(n: u64) -> u64 {
+        #|    let mut t = 0u64
+        #|
+    for _ in 0u64 .. 48 {
+        string.push(mut loop_src, "    t += tiny_loop(n)\n")
+    }
+    string.push(
+        mut loop_src,
+        "    t\n}\nfn main() -> i64 { if caller_loops(3) == 144 { 42 } else { 1 } }\n",
+    )
+    let (lm, _, lbodies) = wf_lower(loop_src)
+    let lc = view lbodies[wf_fn_index(lm, "caller_loops")]
+    let lc_calls = direct_call_count(lc)
+    assert(lc_calls > 0 && lc_calls < 48, "expected looping callee bounded by INLINE_GROWTH")
+    assert(rn_gave(loop_src, 42, ""))
+}
+
+@test
+fn knockout_3c_call_bearing_mutual_recursion_intrinsics_and_sort_laws() {
+    // Call-bearing non-recursive wrapper inlines around recursive callee; 2-cycle and 3-cycle stay refused.
+    let call_src =
+        #|fn fact(n: u64) -> u64 { if n < 2 { 1 } else { n * fact(n - 1) } }
+        #|fn wrap_fact(n: u64) -> u64 { fact(n) + 1 }
+        #|fn ping(n: u64) -> u64 { if n == 0 { 0 } else { pong(n - 1) + 1 } }
+        #|fn pong(n: u64) -> u64 { if n == 0 { 0 } else { ping(n - 1) + 1 } }
+        #|fn cyc_a(n: u64) -> u64 { if n == 0 { 1 } else { cyc_b(n - 1) } }
+        #|fn cyc_b(n: u64) -> u64 { if n == 0 { 2 } else { cyc_c(n - 1) } }
+        #|fn cyc_c(n: u64) -> u64 { if n == 0 { 3 } else { cyc_a(n - 1) } }
+        #|fn wrap_ping(n: u64) -> u64 { ping(n) + 2 }
+        #|fn use_wrappers(n: u64) -> u64 { wrap_fact(n) + wrap_ping(n) }
+        #|fn main() -> i64 {
+        #|    if use_wrappers(4) == 31 && cyc_a(3) == 1 { 42 } else { 1 }
+        #|}
+        #|
+    let (cm, cc, cbodies) = wf_lower(call_src)
+    assert(check.inlined(cm, cc, wf_fn_index(cm, "wrap_fact")) != None)
+    assert(check.inlined(cm, cc, wf_fn_index(cm, "wrap_ping")) != None)
+    for rec in ["fact", "ping", "pong", "cyc_a", "cyc_b", "cyc_c"] {
+        assert(check.inlined(cm, cc, wf_fn_index(cm, rec)) == None, "expected \(rec) refused")
+    }
+    let uw = view cbodies[wf_fn_index(cm, "use_wrappers")]
+    assert(direct_call_count(uw) == 2, "expected wrappers inlined leaving only fact and ping")
+    let fact_id: u32 = int.narrow(wf_fn_index(cm, "fact"))
+    let ping_id: u32 = int.narrow(wf_fn_index(cm, "ping"))
+    for call in uw.calls {
+        if let ir.Direct(t) = call.callee {
+            assert(t == fact_id || t == ping_id, "wrapper stayed out-of-line")
+        }
+    }
+    assert(rn_gave(call_src, 42, ""))
+
+    // Expressions and intrinsics newly eligible for inlining.
+    let intr_src =
+        #|type Cell { v: u64 }
+        #|fn h_loop_ctrl(n: u64) -> u64 {
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n {
+        #|        if i == 1 { continue }
+        #|        if i == 4 { break }
+        #|        s += i
+        #|    }
+        #|    s
+        #|}
+        #|fn h_ascribe_size(x: u64) -> u64 { (x: u64) + bytes[Cell] }
+        #|fn h_cmp_order(a: u64, b: u64) -> u64 {
+        #|    match order.compare(a, b) { Less => 1, Equal => 2, Greater => 3 }
+        #|}
+        #|fn h_list_ops(mut xs: List[u64]) -> u64 {
+        #|    list.prefetch(xs, 0)
+        #|    list.swap(mut xs, 0, 1)
+        #|    let prev = list.set(mut xs, 0, 10)
+        #|    let g = match list.get(xs, 0) { Some(v) => v, None => 0 }
+        #|    let cap = list.capacity(xs)
+        #|    let popped = option.unwrap(list.pop(mut xs))
+        #|    assert(cap >= 2)
+        #|    prev + g + popped
+        #|}
+        #|fn h_cols_bytes(cs: Columns[Cell], mut raw: Bytes) -> u64 {
+        #|    list.set_word_le(mut raw, 0, 0x01020304u32)
+        #|    let got = match columns.get(cs, 0) { Some(c) => c.v, None => 0 }
+        #|    let ok: u64 = if option.is_some(int.ilog2(8u64)) { 1 } else { 0 }
+        #|    got + int.widen(raw[0]) + ok
+        #|}
+        #|fn h_math(x: i64, y: u64, ch: u8) -> u64 {
+        #|    let ua = int.unsigned_abs(x)
+        #|    let rot = int.rotate_left(y, 1)
+        #|    let prod = int.mul_wide(y, 3)
+        #|    let sc = int.add_carry(prod.1, 1, false)
+        #|    let sb = int.sub_borrow(sc.0, 1, sc.1)
+        #|    let q = match int.div_wide(prod.0, sb.0, 3) { Some(pair) => pair.0, None => 0 }
+        #|    let lg: u64 = int.widen(option.unwrap_or(int.ilog2(y), 0u32))
+        #|    let tn: u64 = int.widen(option.unwrap_or(int.try_narrow::[u64, u16](y), 0u16))
+        #|    let dg: u64 = if int.is_ascii_digit(ch) { 1 } else { 0 }
+        #|    ua + rot + q + lg + tn + dg
+        #|}
+        #|fn use_all(mut xs: List[u64], cs: Columns[Cell], mut raw: Bytes) -> u64 {
+        #|    h_loop_ctrl(6)
+        #|        + h_ascribe_size(2)
+        #|        + h_cmp_order(3, 5)
+        #|        + h_list_ops(mut xs)
+        #|        + h_cols_bytes(cs, mut raw)
+        #|        + h_math(-4, 8, b'7')
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut xs: List[u64] = [1, 2]
+        #|    let mut cs: Columns[Cell] = columns.new()
+        #|    columns.push(mut cs, Cell(v: 5))
+        #|    let mut raw: Bytes = [0, 0, 0, 0]
+        #|    let got = use_all(mut xs, cs, mut raw)
+        #|    // loop=5, ascribe=10, cmp=1, list=2+10+1=13, cols=5+4+1=10, math=4+16+8+3+8+1=40 => 79
+        #|    if got == 79 { 42 } else { 1 }
+        #|}
+        #|
+    let (im, ic, ibodies) = wf_lower(intr_src)
+    let mut icm = read_single(intr_src)
+    let Ok(take mut icc) = check.check(mut icm) else {
+        fail("intr check")
+    }
+    assert(lower.unlisted_reads(mut icm, mut icc) == "")
+    for name in [
+        "h_loop_ctrl",
+        "h_ascribe_size",
+        "h_cmp_order",
+        "h_list_ops",
+        "h_cols_bytes",
+        "h_math",
+    ] {
+        let fid = wf_fn_index(im, name)
+        let (why, blk) = check.inline_refusal(im, ic, fid)
+        let detail = match blk {
+            Some(bi) => {
+                let sp = source.syntax.expr_span(im, source.syntax.ExprId(index: bi))
+                " kind=\(ic.kind[int.widen(bi)]) start=\(sp.start) len=\(sp.len)"
+            }
+            None => "",
+        }
+        assert(
+            check.inlined(im, ic, fid)
+                != None, "expected \(name) inlinable, refused: \(why)\(detail)",
+        )
+    }
+    let ua = view ibodies[wf_fn_index(im, "use_all")]
+    let mut ua_user_calls = 0u64
+    for call in ua.calls {
+        if let ir.Direct(t) = call.callee && int.widen::[u32, u64](t) < list.len(ic.signatures) {
+            ua_user_calls += 1
+        }
+    }
+    assert(ua_user_calls == 0, "expected all intrinsic helpers to inline")
+    wf_verify_direct(ua)
+    assert(direct_check.arm_plan(ua, arm_plan_of(ua)) == Ok(()))
+    assert(!list.is_empty(x86_selections(ua)))
+    assert(rn_gave(intr_src, 42, ""))
+
+    // `float.to_int` (Result[I, FloatError]) is also inlinable and lowers cleanly on x86_64 and AArch64.
+    let f2i_src =
+        #|fn h_f2i(f: f64) -> u64 {
+        #|    match float.to_int::[f64, u64](f) { Ok(v) => v, Error(_) => 0 }
+        #|}
+        #|fn use_f2i(f: f64) -> u64 { h_f2i(f) + 1 }
+        #|fn main() -> i64 { int.narrow(use_f2i(41.0)) }
+        #|
+    let (fm, fc, fb) = wf_lower(f2i_src)
+    assert(check.inlined(fm, fc, wf_fn_index(fm, "h_f2i")) != None)
+    let uf = view fb[wf_fn_index(fm, "use_f2i")]
+    assert(direct_call_count(uf) == 0)
+    wf_verify_direct(uf)
+    assert(direct_check.arm_plan(uf, arm_plan_of(uf)) == Ok(()))
+    assert(!list.is_empty(x86_selections(uf)))
+
+    // Capturing comparator in list.sort and heap_sort_by_index: closures inline directly into
+    // specialized sort_four and sift_down_by_index with zero calls to lifted closures.
+    let sort_src =
+        #|fn sift_down_by_index(
+        #|    mut s: List[u64],
+        #|    base: u64,
+        #|    root0: u64,
+        #|    end: u64,
+        #|    before: scoped fn(List[u64], u64, u64) -> Order,
+        #|    swap_at: scoped fn(mut List[u64], u64, u64),
+        #|) {
+        #|    let mut root = root0
+        #|    while 2 * root + 1 < end {
+        #|        let mut child = 2 * root + 1
+        #|        if child + 1 < end && before(s, base + child, base + child + 1) == Less {
+        #|            child += 1
+        #|        }
+        #|        if before(s, base + root, base + child) != Less {
+        #|            break
+        #|        }
+        #|        swap_at(mut s, base + root, base + child)
+        #|        root = child
+        #|    }
+        #|}
+        #|fn heap_sort_by_index(
+        #|    mut s: List[u64],
+        #|    lo: u64,
+        #|    hi: u64,
+        #|    before: scoped fn(List[u64], u64, u64) -> Order,
+        #|    swap_at: scoped fn(mut List[u64], u64, u64),
+        #|) {
+        #|    let len = hi - lo
+        #|    if len < 2 { return }
+        #|    let mut start = len / 2
+        #|    while start > 0 {
+        #|        start -= 1
+        #|        sift_down_by_index(mut s, lo, start, len, before, swap_at)
+        #|    }
+        #|    let mut end = len
+        #|    while end > 1 {
+        #|        end -= 1
+        #|        swap_at(mut s, lo, lo + end)
+        #|        sift_down_by_index(mut s, lo, 0, end, before, swap_at)
+        #|    }
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut xs: List[u64] = [9, 2, 1, 7, 5, 6, 8, 3, 0, 4, 17, 18, 19, 16, 15, 14, 13, 12, 11, 10, 22, 21, 20]
+        #|    let mask = 5u64
+        #|    list.sort(mut xs, scoped fn(a: u64, b: u64) -> Order { order.compare(a ^ mask, b ^ mask) })
+        #|    for i in 1u64 .. list.len(xs) {
+        #|        if (xs[i - 1] ^ mask) > (xs[i] ^ mask) { return 1 }
+        #|    }
+        #|    let mut idx: List[u64] = [3, 1, 4, 0, 2]
+        #|    let keys: List[u64] = [50, 20, 40, 10, 30]
+        #|    heap_sort_by_index(
+        #|        mut idx,
+        #|        0,
+        #|        list.len(idx),
+        #|        scoped fn(s: List[u64], i: u64, j: u64) -> Order { order.compare(keys[s[i]], keys[s[j]]) },
+        #|        scoped fn(mut s: List[u64], i: u64, j: u64) { list.swap(mut s, i, j) },
+        #|    )
+        #|    if idx == [3, 1, 4, 2, 0] { 42 } else { 2 }
+        #|}
+        #|
+    assert(rn_gave(sort_src, 42, ""))
+    let mut sm = read_single(sort_src)
+    let Ok(sc) = check.check(mut sm) else {
+        fail("sort check")
+    }
+    let mut sp = lower.program(sm, sc)
+    let nf = list.len(sm.functions)
+    let ns = list.len(sc.signatures)
+    let mut pending: List[u32] = [option.unwrap(sc.entry)]
+    let mut seen_sift = false
+    let mut seen_sort4 = false
+    let mut pi = 0u64
+    while pi < list.len(pending) {
+        let id = pending[pi]
+        pi += 1
+        let Ok(row) = lower.core(sm, sc, id, mut sp) else {
+            fail("sort lower")
+        }
+        for called in row.functions {
+            if !list.contains(pending, called) {
+                list.push(mut pending, called)
+            }
+        }
+        let at: u64 = int.widen(id)
+        if at >= ns {
+            let (action, f) = sp.helpers[at - ns]
+            if lower.is_callback_variant(action) {
+                let fname = check.token_text(sm, sm.functions[int.widen(f)].name)
+                if fname == "sift_down_by_index" || fname == "sort_four" {
+                    if fname == "sift_down_by_index" {
+                        seen_sift = true
+                    } else {
+                        seen_sort4 = true
+                    }
+                    for call in row.body.calls {
+                        if let ir.Direct(t) = call.callee {
+                            let tid: u64 = int.widen(t)
+                            assert(
+                                tid < nf
+                                    || tid
+                                        >= nf
+                                            + list.len(
+                                                sc.lifted,
+                                            ), "\(fname) did not inline its comparator/swap closures",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(seen_sift, "expected specialized sift_down_by_index variant")
+    assert(seen_sort4, "expected specialized sort_four variant")
 }

@@ -923,8 +923,8 @@ pub fn lowering_index(
         type_by_digest: map.new(),
         types_indexed: false,
         fn_sigs: memo(n, None, sparse),
-        body_state: memo(nf, 0u8, sparse),
-        body_val: memo(nf, [0u32; 8], sparse),
+        body_state: memo(n, 0u8, sparse),
+        body_val: memo(n, [0u32; 8], sparse),
         const_ids: ir.empty_list(),
         visit: memo(nt, 0u64, sparse),
         completed: ir.empty_list(),
@@ -1010,8 +1010,8 @@ pub fn worker_lowering_index(
         type_by_digest: map.new(),
         types_indexed: false,
         fn_sigs: memo(n, None, sparse),
-        body_state: memo(nf, 0u8, sparse),
-        body_val: memo(nf, [0u32; 8], sparse),
+        body_state: memo(n, 0u8, sparse),
+        body_val: memo(n, [0u32; 8], sparse),
         const_ids: ir.empty_list(),
         visit: memo(nt, 0u64, sparse),
         completed: ir.empty_list(),
@@ -2041,6 +2041,76 @@ fn lowering_body_key_nodes(
     None
 }
 
+fn lowering_literal_body_key(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    i: u64,
+    header_counts: List[u64],
+    view_ptrs: List[bool],
+    inline_loans: List[List[(u64, u64)]],
+    recursive: List[bool],
+    verifier_units: List[bool],
+) -> Option[Digest] {
+    let nf = list.len(m.functions)
+    let own = own_literal_key(m, c, mut idx, i)?
+    let lit = view c.lifted[i - nf]
+    let nodes = written_nodes(m, lit.body)
+    let mut buf: Bytes = list.with_capacity(192 + list.len(nodes.exprs) * 16)
+    let mut embedded: List[u64] = ir.empty_list()
+    put_u8(mut buf, 0x81)
+    put_digest(mut buf, own)
+    put_bool(mut buf, embeddable(m, c, mut idx, i))
+    put_bool(mut buf, i < list.len(idx.single) && idx.single[i])
+    put_own_plan(mut buf, i, header_counts, view_ptrs, inline_loans, recursive)
+    for e in nodes.exprs {
+        let j: u64 = int.widen(e)
+        let k = c.kind[j]
+        let raw_t = c.target[j]
+        key_callees(m, c, mut idx, e, mut embedded)
+        for ft in dispatched_types(m, c, e) {
+            put_callable_targets(mut buf, m, c, mut idx, header_counts, ft, true)
+        }
+        if k == CONSTANT {
+            let val = const_value_key(m, c, mut idx, int.widen(raw_t))?
+            put_digest(mut buf, val)
+        } else if k == CALL_VALUE {
+            put_dispatch_inputs_canonical(mut buf, m, c, idx, raw_t, c.types[j])
+        } else if k == FUNCTION || k == FUNCTION_VALUE {
+            put_fn_ref(mut buf, m, c, mut idx, header_counts, view_ptrs, raw_t)
+        } else if k == CLOSURE {
+            let lifted_id: u64 = int.widen(raw_t)
+            if lifted_id >= list.len(c.lifted) {
+                return None
+            }
+            let lifted_fn = nf + lifted_id
+            put_fn_ref(mut buf, m, c, mut idx, header_counts, view_ptrs, ir.narrow(lifted_fn))
+        }
+    }
+    put_u64(mut buf, list.len(embedded))
+    for id in embedded {
+        if id == i {
+            return None
+        }
+        let callee = lowering_body_key(
+            m,
+            c,
+            mut idx,
+            id,
+            header_counts,
+            view_ptrs,
+            inline_loans,
+            recursive,
+            verifier_units,
+        )?
+        put_digest(mut buf, callee)
+        if idx.numbered {
+            put_u64(mut buf, task_number(m, c, id))
+        }
+    }
+    Some(digest_bytes(buf))
+}
+
 pub fn lowering_body_key(
     m: source.syntax.Module,
     c: Checked,
@@ -2052,11 +2122,15 @@ pub fn lowering_body_key(
     recursive: List[bool],
     verifier_units: List[bool],
 ) -> Option[Digest] {
-    if i >= list.len(m.functions) || i >= list.len(c.local_base) || signature_only(m.functions[i]) {
-        return None
+    let nf = list.len(m.functions)
+    let lifted = i >= nf && i - nf < list.len(c.lifted)
+    if !lifted {
+        if i >= nf || i >= list.len(c.local_base) || signature_only(m.functions[i]) {
+            return None
+        }
     }
     // With no key nothing is reused, and lowering it stops the build.
-    if left_unread(m, c, i) {
+    if inline_unread(m, c, i) {
         return None
     }
     let base_state = lookup_memo(idx.base_body_state, i, 0u8)
@@ -2070,10 +2144,23 @@ pub fn lowering_body_key(
     if state == 2 {
         return Some(lookup_memo(idx.body_val, i, [0u32; 8]))
     }
-    if state == 1 {
+    if state == 1 || state == 3 {
         return None
     }
-    let result = if i < list.len(c.body_nodes) {
+    set_memo(mut idx.body_state, i, 3u8)
+    let result = if lifted {
+        lowering_literal_body_key(
+            m,
+            c,
+            mut idx,
+            i,
+            header_counts,
+            view_ptrs,
+            inline_loans,
+            recursive,
+            verifier_units,
+        )
+    } else if i < list.len(c.body_nodes) {
         match view c.body_nodes[i] {
             Some(
                 existing,
@@ -2519,6 +2606,33 @@ pub fn own_ast_key(
     put_own_nodes(mut buf, m, c, mut idx, nodes, base, end, true)?
     let span = source.syntax.expr_span(m, m.functions[i].body)
     put_piece(mut buf, m.source, int.widen(span.start), source.lex.end(span))
+    Some(digest_bytes(buf))
+}
+
+/// Proof-backed own-body key for a lifted closure `i >= len(m.functions)`.
+/// Uses the owning function's proof/text digest so callers embedding a closure can
+/// replay even when selective checking left the closure's owner unread.
+pub fn own_literal_proof_key(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    verifier_units: List[bool],
+    i: u64,
+) -> Option[Digest] {
+    let nf = list.len(m.functions)
+    if i < nf || i - nf >= list.len(c.lifted) || i >= list.len(idx.fn_ids) {
+        return None
+    }
+    let owner = literal_owner(m, c, i)?
+    let owner_key = own_proof_key(m, c, idx, verifier_units, owner)?
+    let mut buf: Bytes = list.with_capacity(144)
+    put_u8(mut buf, 0x94)
+    put_digest(mut buf, idx.fn_ids[i])
+    put_digest(mut buf, fn_sig_digest(m, c, mut idx, i))
+    if idx.numbered {
+        put_u64(mut buf, task_number(m, c, i))
+    }
+    put_digest(mut buf, owner_key)
     Some(digest_bytes(buf))
 }
 

@@ -4,6 +4,8 @@ const STEP_NODES: u64 = 96
 
 const INLINE_WORDS: u64 = 16
 
+const NO_CYCLE: u64 = 1000000
+
 type InlineBudget {
     steps: bool,
     looped: bool,
@@ -12,8 +14,41 @@ type InlineBudget {
     /// The function whose own body is judged, its calls to others taken as they stand.
     own: Option[u64],
     current: u64,
+    /// Call stack of functions currently being expanded, for mutual-recursion cycle detection.
+    active: List[u64],
+    /// Shallowest index in `active` reached by a cycle inside the current call, or `NO_CYCLE`.
+    cycle_depth: u64,
     /// The expression being judged, which is the one that refused once a judgement fails.
     at: u32,
+}
+
+// Whether `id` names a lifted closure body.
+fn is_lifted(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    let nf = list.len(m.functions)
+    id >= nf && id - nf < list.len(c.lifted)
+}
+
+// Whether the body of function or lifted closure `id` was left unread by selective checking.
+pkg fn inline_unread(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    if id < list.len(m.functions) {
+        return left_unread(m, c, id)
+    }
+    if is_lifted(m, c, id) {
+        return match literal_owner(m, c, id) {
+            Some(owner) => left_unread(m, c, owner),
+            None => true,
+        }
+    }
+    false
+}
+
+fn inline_body_expr(m: source.syntax.Module, c: Checked, id: u64) -> source.syntax.ExprId {
+    let nf = list.len(m.functions)
+    if id < nf {
+        m.functions[id].body
+    } else {
+        c.lifted[id - nf].body
+    }
 }
 
 // Whether a call to `id` can be lowered as the callee's body, and if so whether that body can
@@ -39,6 +74,8 @@ fn inline_budget(own: Option[u64], steps: bool) -> InlineBudget {
         fails: false,
         own: own,
         current: 0,
+        active: ir.empty_list(),
+        cycle_depth: NO_CYCLE,
         at: NONE,
     )
 }
@@ -50,6 +87,7 @@ pkg fn inline_shape(
     steps: bool,
 ) -> Option[(bool, u64, bool)] {
     let mut budget = inline_budget(None, steps)
+    ir.push(mut budget.active, id)
     let limit = budget.left
     if inline_candidate(m, c, id, steps) && inline_function(m, c, id, mut budget) {
         Some((budget.fails, limit - budget.left, budget.looped))
@@ -76,13 +114,19 @@ pkg fn native_unit(m: source.syntax.Module, u: u32) -> bool {
 }
 
 fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: InlineBudget) -> bool {
-    if left_unread(m, c, id) || !inline_ordinary(m, c, id) {
+    if inline_unread(m, c, id) || !inline_ordinary(m, c, id) {
         return false
     }
-    let f = view m.functions[id]
+    let nf = list.len(m.functions)
+    let lifted = id >= nf
     let sig = view c.signatures[id]
+    let skip: u64 = if lifted {
+        1
+    } else {
+        0
+    }
     let mut words = INLINE_WORDS
-    for k in 0u64 .. list.len(sig.params) {
+    for k in skip .. list.len(sig.params) {
         let t = sig.params[k]
         let ok = if sig.modes[k] == source.syntax.MUT {
             inline_place(m, c, t)
@@ -93,13 +137,30 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
             return false
         }
     }
+    if lifted {
+        let lit = view c.lifted[id - nf]
+        for cap in lit.captures {
+            let ct = c.local_ty[int.widen(cap)]
+            let written = list.contains(lit.writes, cap)
+            let mut cap_words = INLINE_WORDS
+            let ok = if written {
+                inline_place(m, c, ct)
+            } else {
+                inline_viewed(m, c, ct, mut cap_words) || inline_place(m, c, ct)
+            }
+            if !ok {
+                return false
+            }
+        }
+    }
     let mut result = INLINE_WORDS
     if sig.result != types.UNIT && !inline_result(m, c, sig.result, mut result) {
         return false
     }
+    let body = inline_body_expr(m, c, id)
     let outer = budget.current
     budget.current = id
-    let ok = inline_expr(m, c, f.body, mut budget)
+    let ok = inline_expr(m, c, body, mut budget)
     budget.current = outer
     ok
 }
@@ -107,31 +168,48 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
 /// Why calls to `id` stay calls, and the expression in its body that decides it when one
 /// does. Empty when nothing about `id` does.
 pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, Option[u32]) {
-    if left_unread(m, c, id) {
+    if inline_unread(m, c, id) {
         return ("deferred_body", None)
     }
     if inlined(m, c, id) != None {
         return ("", None)
     }
-    if id >= list.len(m.functions) || id >= list.len(c.local_base) {
+    let nf = list.len(m.functions)
+    let lifted = is_lifted(m, c, id)
+    if !lifted && (id >= nf || id >= list.len(c.local_base)) {
         return ("closure_body", None)
     }
-    let f = view m.functions[id]
-    if signature_only(f) {
-        return ("foreign_function", None)
-    }
-    if f.waits {
-        return ("callee_waits", None)
-    }
-    if !inline_ordinary(m, c, id) {
-        return ("reserved_callee", None)
-    }
-    if ends_in_return(m, f.body) {
-        return ("callee_ends_in_return", None)
+    if lifted {
+        let lit = view c.lifted[id - nf]
+        if types.callable_waits(c.tys, lit.ty) {
+            return ("callee_waits", None)
+        }
+        if !inline_ordinary(m, c, id) {
+            return ("reserved_callee", None)
+        }
+    } else {
+        let f = view m.functions[id]
+        if signature_only(f) {
+            return ("foreign_function", None)
+        }
+        if f.waits {
+            return ("callee_waits", None)
+        }
+        if !inline_ordinary(m, c, id) {
+            return ("reserved_callee", None)
+        }
+        if ends_in_return(m, f.body) {
+            return ("callee_ends_in_return", None)
+        }
     }
     let sig = view c.signatures[id]
+    let skip: u64 = if lifted {
+        1
+    } else {
+        0
+    }
     let mut width = INLINE_WORDS
-    for k in 0u64 .. list.len(sig.params) {
+    for k in skip .. list.len(sig.params) {
         let held = if sig.modes[k] == source.syntax.MUT {
             inline_place(m, c, sig.params[k])
         } else if sig.modes[k] == source.syntax.PLAIN {
@@ -147,6 +225,22 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
             }
         }
     }
+    if lifted {
+        let lit = view c.lifted[id - nf]
+        for cap in lit.captures {
+            let ct = c.local_ty[int.widen(cap)]
+            let written = list.contains(lit.writes, cap)
+            let mut cap_words = INLINE_WORDS
+            let ok = if written {
+                inline_place(m, c, ct)
+            } else {
+                inline_viewed(m, c, ct, mut cap_words) || inline_place(m, c, ct)
+            }
+            if !ok {
+                return ("capture_type", None)
+            }
+        }
+    }
     let mut result = INLINE_WORDS
     if sig.result != types.UNIT && !inline_result(m, c, sig.result, mut result) {
         return if result == 0 {
@@ -158,9 +252,12 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
     let mut own = inline_budget(Some(id), false)
     let alone = inline_function(m, c, id, mut own)
     let mut whole = inline_budget(None, false)
+    ir.push(mut whole.active, id)
     if alone {
         let _ = inline_function(m, c, id, mut whole)
-        return if whole.left == 0 {
+        return if whole.cycle_depth == 0 {
+            ("recursive_callee", Some(whole.at))
+        } else if whole.left == 0 {
             ("callee_too_large_with_its_calls", None)
         } else {
             ("unsupported_expression", Some(whole.at))
@@ -184,6 +281,7 @@ fn inline_own(m: source.syntax.Module, c: Checked, id: u64) -> bool {
 
 fn inline_candidate(m: source.syntax.Module, c: Checked, id: u64, steps: bool) -> bool {
     if runs_check(c, id)
+        || inline_unread(m, c, id)
         || id < list.len(m.functions)
             && !signature_only(m.functions[id])
             && ends_in_return(m, m.functions[id].body) {
@@ -213,7 +311,29 @@ fn ends_in_return(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
 }
 
 fn inline_ordinary(m: source.syntax.Module, c: Checked, id: u64) -> bool {
-    if id >= list.len(m.functions) || id >= list.len(c.local_base) {
+    let nf = list.len(m.functions)
+    if id >= nf {
+        if id - nf >= list.len(c.lifted) {
+            return false
+        }
+        let lit = view c.lifted[id - nf]
+        if types.callable_waits(c.tys, lit.ty) {
+            return false
+        }
+        let Some(owner) = literal_owner(m, c, id) else {
+            return false
+        }
+        let f = view m.functions[owner]
+        return !signature_only(f)
+            && !f.secret_fn
+            && !f.private_kernel
+            && !f.codec_value
+            && f.generics.len == 0
+            && (f.visibility == source.syntax.PUBLIC || !native_unit(m, f.unit))
+            && !charged_apart(m, f.unit)
+            && !free_turns(m, f)
+    }
+    if id >= list.len(c.local_base) {
         return false
     }
     let f = view m.functions[id]
@@ -272,16 +392,23 @@ fn inline_place(m: source.syntax.Module, c: Checked, t: u32) -> bool {
     }
 }
 
-// What a body can read through a view: scalars, text, lists, boxes, inline arrays, and small
-// records and sums of them.
+// What a body can read through a view: scalars, text, lists, columns, boxes, inline arrays,
+// synchronous callables, and small records and sums of them.
 fn inline_viewed(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> bool {
-    if t == types.STRING || is_list(c, t) {
+    if t == types.STRING || is_list(c, t) || types.columns_row(c.tys, t) != None {
         return true
     }
     if int.widen(t) < types.FIRST_COMPOSITE {
         return inline_value(m, c, t, mut words)
     }
     if let types.BoxOf(_) = c.tys[int.widen(t)] {
+        return true
+    }
+    if let types.CallableOf(waits: false, ..) = c.tys[int.widen(t)] {
+        if words < 2 {
+            return false
+        }
+        words -= 2
         return true
     }
     if let types.InlineOf(element: el, ..) = c.tys[int.widen(t)] {
@@ -298,6 +425,14 @@ fn inline_viewed(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) ->
         }
         for i in low(row.fields) .. high(row.fields) {
             if words == 0 || !inline_viewed(m, c, c.field_ty[i], mut words) {
+                return false
+            }
+        }
+        return true
+    }
+    if let types.TupleOf(..) = c.tys[int.widen(t)] {
+        for item in types.items(c.tys, t) {
+            if words == 0 || !inline_viewed(m, c, item, mut words) {
                 return false
             }
         }
@@ -381,7 +516,11 @@ fn inline_pattern(
 
 // Scalars and small records, tuples and sums of scalars, which are words and own nothing.
 fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> bool {
-    if types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.CHAR {
+    if types.is_integer(t)
+        || types.is_float(t)
+        || t == types.BOOL
+        || t == types.CHAR
+        || t == types.FLOAT_ERROR {
         if words == 0 {
             return false
         }
@@ -564,10 +703,17 @@ fn inline_expr(
             budget.looped = true
             inline_expr(m, c, x, mut budget) && inline_expr(m, c, b, mut budget)
         }
+        Break(value: Some(x), ..) if !budget.steps => inline_expr(m, c, x, mut budget),
+        Break(value: None, ..) if !budget.steps => true,
+        Continue(..) if !budget.steps => true,
+        Ascribe(value: x, ..) => inline_expr(m, c, x, mut budget),
+        SizeOf(..) => true,
         Return(value: Some(x), ..) => inline_expr(m, c, x, mut budget),
         Return(value: None, ..) => true,
         Try(value: x, ..) => inline_expr(m, c, x, mut budget),
-        Call(args: args, ..) => ty != types.NEVER && inline_call(m, c, at, args, mut budget),
+        Call(callee: f, args: args, ..) => {
+            ty != types.NEVER && inline_call(m, c, at, f, args, mut budget)
+        }
         _ => false,
     }
 }
@@ -588,9 +734,25 @@ fn inline_live_input(
                 return false
             }
             let local: u64 = int.widen(c.target[at])
-            let base: u64 = int.widen(c.local_base[fn_id])
+            let nf = list.len(m.functions)
+            if fn_id < nf {
+                let base: u64 = int.widen(c.local_base[fn_id])
+                let params = list.len(c.signatures[fn_id].params)
+                return local >= base && local < base + params
+            }
+            if fn_id - nf >= list.len(c.lifted) {
+                return false
+            }
+            let lit = view c.lifted[fn_id - nf]
+            let base: u64 = int.widen(lit.first)
             let params = list.len(c.signatures[fn_id].params)
-            local >= base && local < base + params
+            let user_params = if params > 0 {
+                params - 1
+            } else {
+                0
+            }
+            (local >= base && local < base + user_params)
+                || list.contains(lit.captures, c.target[at])
         }
         Moved(mode: mode, operand: inner, ..) => {
             mode == source.syntax.VIEW && inline_live_input(m, c, inner, fn_id)
@@ -704,6 +866,7 @@ fn inline_call(
     m: source.syntax.Module,
     c: Checked,
     at: u64,
+    callee: source.syntax.ExprId,
     args: source.syntax.Range,
     mut budget: InlineBudget,
 ) -> bool {
@@ -713,7 +876,24 @@ fn inline_call(
         || kind == WRAPPING
         || kind == WRAPPING_NEG
         || kind == SATURATING
-        || !budget.steps && (kind == CHECKED || kind == ASCII_DIGIT)
+        || !budget.steps
+            && (
+                kind == CHECKED
+                    || kind == ASCII_DIGIT
+                    || kind == COMPARE_ORDER
+                    || kind == LIST_CAPACITY
+                    || kind == LIST_GET
+                    || kind == UNSIGNED_ABS
+                    || kind == ROTATE
+                    || kind == MUL_WIDE
+                    || kind == TRY_NARROW
+                    || kind == IS_ASCII_DIGIT
+                    || kind == TAG_IS
+                    || kind == UNWRAP_OR
+                    || kind == ADD_CARRY
+                    || kind == SUB_BORROW
+                    || kind == PREFETCH
+            )
         || kind == SAME_WORDS
         || kind == TRUNCATE
         || kind == FLOAT_CALL
@@ -725,7 +905,21 @@ fn inline_call(
         || kind == ORDER
         || kind == RECORD
         || kind == VARIANT
-    let checked = !budget.steps && (kind == DIV_FLOOR || kind == INT_ABS)
+    let checked = !budget.steps
+        && (
+            kind == DIV_FLOOR
+                || kind == INT_ABS
+                || kind == LIST_SWAP
+                || kind == LIST_SET
+                || kind == SET_WORD_LE
+                || kind == LIST_POP
+                || kind == COLUMNS_GET
+                || kind == FLOAT_TO_INT
+                || kind == ILOG2
+                || kind == DIV_WIDE
+                || kind == UNWRAP
+                || kind == ASSERT
+        )
         || kind == LIST_PUSH
         || kind == PUT_WORD_LE
         || kind == WORD_LE
@@ -734,19 +928,42 @@ fn inline_call(
         || kind == NARROW
         // `clamp`, the only one of three operands, fails when they are out of order.
         || kind == ORDER && args.len == 3
-    if !safe && !checked && kind != FUNCTION {
+    let indirect_call = !budget.steps
+        && kind == CALL_VALUE
+        && !types.callable_waits(c.tys, c.target[at])
+    if !safe && !checked && !indirect_call && kind != FUNCTION {
         return false
     }
-    budget.fails = budget.fails || checked
+    budget.fails = budget.fails || checked || indirect_call
     let mut words = INLINE_WORDS
     let result_ok = if c.types[at] == types.UNIT {
         true
-    } else if kind == SAME_WORDS {
-        inline_viewed(m, c, c.types[at], mut words)
+    } else if kind == SAME_WORDS || kind == LIST_GET || kind == COLUMNS_GET {
+        if int.widen(c.types[at]) >= types.FIRST_COMPOSITE {
+            if let types.OptionViewOf(
+                payload: p,
+                tuple_views: false,
+            ) = c.tys[int.widen(c.types[at])] {
+                inline_viewed(m, c, p, mut words)
+            } else {
+                inline_viewed(m, c, c.types[at], mut words)
+            }
+        } else {
+            inline_viewed(m, c, c.types[at], mut words)
+        }
     } else {
         inline_result(m, c, c.types[at], mut words)
     }
     if !result_ok {
+        return false
+    }
+    if (kind == UNWRAP || kind == UNWRAP_OR) && args.len > 0 {
+        let mut uw = INLINE_WORDS
+        if !inline_value(m, c, c.types[int.widen(arg(m, args, 0).value.index)], mut uw) {
+            return false
+        }
+    }
+    if indirect_call && !inline_expr(m, c, callee, mut budget) {
         return false
     }
     for i in 0u64 .. int.widen(args.len) {
@@ -765,6 +982,14 @@ fn inline_call(
             return false
         }
     }
+    if indirect_call {
+        if budget.left <= 4 {
+            budget.left = 0
+            return false
+        }
+        budget.left -= 4
+        return true
+    }
     if kind != FUNCTION {
         return true
     }
@@ -773,29 +998,86 @@ fn inline_call(
     if let Some(own) = budget.own {
         return id != own
     }
+    for pos in 0u64 .. list.len(budget.active) {
+        if budget.active[pos] == id {
+            if pos < budget.cycle_depth {
+                budget.cycle_depth = pos
+            }
+            return false
+        }
+    }
+    let depth = list.len(budget.active)
+    let saved_left = budget.left
+    let saved_looped = budget.looped
+    let saved_cycle = budget.cycle_depth
+    let saved_fails = budget.fails
+    let saved_at = budget.at
     if inline_candidate(m, c, id, budget.steps) {
-        return inline_function(m, c, id, mut budget)
+        ir.push(mut budget.active, id)
+        budget.cycle_depth = NO_CYCLE
+        let ok = inline_function(m, c, id, mut budget)
+        let _ = ir.pop(mut budget.active)
+        let child_cycle = budget.cycle_depth
+        if ok {
+            if saved_cycle < child_cycle {
+                budget.cycle_depth = saved_cycle
+            }
+            return true
+        }
+        // A cycle reaching an ancestor means the callee is mutually recursive with this body.
+        if child_cycle < depth {
+            budget.cycle_depth = if saved_cycle < child_cycle {
+                saved_cycle
+            } else {
+                child_cycle
+            }
+            return false
+        }
+        // In MEM-30 step analysis, keep strict transitive rejection when a candidate fails.
+        if budget.steps {
+            budget.cycle_depth = saved_cycle
+            return false
+        }
+        // Non-cyclic expansion failure: keep `id` as an out-of-line call inside this helper.
+        budget.left = saved_left
+        budget.looped = saved_looped
+        budget.cycle_depth = saved_cycle
+        budget.fails = saved_fails
+        budget.at = saved_at
+    }
+    if !budget.steps {
+        if budget.left <= 4 {
+            budget.left = 0
+            return false
+        }
+        budget.left -= 4
     }
     budget.fails = true
     inline_ordinary(m, c, id)
 }
 
-// The functions this expression can call.
+// The functions and lifted closures this expression can call.
 fn named_callees(m: source.syntax.Module, c: Checked, e: u32, mut out: List[u64]) {
     let at: u64 = int.widen(e)
     if c.kind[at] == FUNCTION {
         ir.push(mut out, int.widen(c.target[at]))
     }
     for ft in dispatched_types(m, c, e) {
-        fitting_functions(c, ft, mut out)
+        fitting_functions(m, c, ft, mut out)
     }
 }
 
-// The functions a value of callable type `ft` can be.
-fn fitting_functions(c: Checked, ft: u32, mut out: List[u64]) {
+// The functions and lifted closures a value of callable type `ft` can be.
+fn fitting_functions(m: source.syntax.Module, c: Checked, ft: u32, mut out: List[u64]) {
     for (id, t) in c.called {
         if types.fits_callable_runtime(c.tys, t, ft) {
             ir.push(mut out, int.widen(id))
+        }
+    }
+    let nf = list.len(m.functions)
+    for k in 0u64 .. list.len(c.lifted) {
+        if types.fits_callable_runtime(c.tys, c.lifted[k].ty, ft) {
+            ir.push(mut out, nf + k)
         }
     }
 }
@@ -822,12 +1104,13 @@ fn inline_sites(
     let mut out = take own
     let mut found: List[u64] = ir.empty_list()
     inline_body_callees(m, c, i, mut found)
+    let nf = list.len(m.functions)
     let mut k = 0u64
     while k < list.len(found) {
         let id = found[k]
         k += 1
-        if inlined(m, c, id) == Some(true) {
-            let start = source.syntax.expr_span(m, m.functions[id].body).start
+        if inlined(m, c, id) == Some(true) && (id < nf || is_lifted(m, c, id)) {
+            let start = source.syntax.expr_span(m, inline_body_expr(m, c, id)).start
             out = ir.cat3(out, " ", site_file(m, mut lines, start))
             inline_body_callees(m, c, id, mut found)
         }
@@ -843,6 +1126,17 @@ fn inline_body_callees(m: source.syntax.Module, c: Checked, i: u64, mut out: Lis
             }
             return
         }
+    }
+    let nf = list.len(m.functions)
+    if i >= nf {
+        if !is_lifted(m, c, i) {
+            return
+        }
+        let nodes = written_nodes(m, c.lifted[i - nf].body)
+        for e in nodes.exprs {
+            inline_callees(m, c, e, mut out)
+        }
+        return
     }
     let nodes = checkpoint_nodes(m, i)
     for e in nodes.exprs {
@@ -860,9 +1154,17 @@ pkg fn inline_sources(m: source.syntax.Module, c: Checked, rows: BodyRows, mut l
             !list.is_empty(c.proofs) && rows.proofs == c.proofs
                 || list.is_empty(c.proofs) && rows.context == c.around.all
         )
+    let nf = list.len(m.functions)
     let mut pending: List[u64] = ir.empty_list()
-    for i in 0u64 .. list.len(m.functions) {
-        if live[i] && !signature_only(m.functions[i]) {
+    for i in 0u64 .. list.len(live) {
+        if !live[i] {
+            continue
+        }
+        if i < nf {
+            if !signature_only(m.functions[i]) {
+                ir.push(mut pending, i)
+            }
+        } else if is_lifted(m, c, i) {
             ir.push(mut pending, i)
         }
     }
@@ -878,7 +1180,7 @@ pkg fn inline_sources(m: source.syntax.Module, c: Checked, rows: BodyRows, mut l
         let mut found: List[u64] = ir.empty_list()
         fresh_body_callees(m, c, i, mut spread, mut found)
         for id in found {
-            if judged[id] {
+            if id >= list.len(judged) || judged[id] {
                 continue
             }
             judged[id] = true
@@ -901,12 +1203,15 @@ fn names_source(
     mut kept: Map[u64, bool],
 ) -> bool {
     // A generic body has no row of its own.
-    if m.functions[i].generics.len > 0 || rows.flags[i] & DISPATCHES != 0 {
+    if i >= list.len(rows.flags) || rows.flags[i] & DISPATCHES != 0 {
+        return true
+    }
+    if i < list.len(m.functions) && m.functions[i].generics.len > 0 {
         return true
     }
     let (take named, _) = named_calls(rows, i)
     for id in named {
-        if live[id] || map.contains(kept, id) {
+        if id >= list.len(live) || live[id] || map.contains(kept, id) {
             continue
         }
         if inlined(m, c, id) == Some(true) {
@@ -932,8 +1237,12 @@ fn fresh_body_callees(
             return
         }
     }
+    let nf = list.len(m.functions)
+    if i >= nf && !is_lifted(m, c, i) {
+        return
+    }
     let mut nodes = bare_nodes(0)
-    read_nodes(m, c.spans, mut nodes, m.functions[i].body)
+    read_nodes(m, c.spans, mut nodes, inline_body_expr(m, c, i))
     for e in nodes.exprs {
         fresh_callees(m, c, e, mut spread, mut out)
     }
@@ -954,7 +1263,7 @@ fn fresh_callees(
     for ft in dispatched_types(m, c, e) {
         if ir.map_get(spread, ft) == None {
             ir.map_insert(mut spread, ft, true)
-            fitting_functions(c, ft, mut out)
+            fitting_functions(m, c, ft, mut out)
         }
     }
 }

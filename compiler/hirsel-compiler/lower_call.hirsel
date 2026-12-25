@@ -1307,22 +1307,36 @@ fn call_value(
         jump(mut l, done, refused)
         l.cur = Some(active)
         let out = dispatch_value(m, c, mut l, result, ft, [callee[3]], values, homes, writes)?
-        if result == types.NEVER {
-            close(mut l, ir.Unreachable)
-        } else {
-            let ok = variant_value(m, c, mut l, ty, 0, out)
-            jump(mut l, done, ok)
+        if l.cur != None {
+            if result == types.NEVER {
+                close(mut l, ir.Unreachable)
+            } else {
+                let ok = variant_value(m, c, mut l, ty, 0, out)
+                jump(mut l, done, ok)
+            }
         }
         l.cur = Some(done)
         return Ok(Some(params_of(l, done)))
     }
-    let known = check.bound_callback(c, int.widen(f.index), l.callback_base, l.callback_args)
-    if known == None {
+    let bound = check.bound_callback(c, int.widen(f.index), l.callback_base, l.callback_args)
+    let known_exact = if c.observe_laws {
+        None
+    } else if let Some(tid) = bound {
+        Some(int.widen::[u32, u64](tid))
+    } else {
+        known_callee_literal(c, mut l, callee[0])
+    }
+    if known_exact == None && bound == None {
+        let saved_dispatches = l.dispatches
         if let Some(word) = dispatch_word(m, c, mut l, ty, ft, callee, values) {
             return single_result(word)
         }
+        l.dispatches = saved_dispatches
     }
-    let out = dispatch_to(m, c, mut l, ty, ft, callee, values, homes, writes, known)?
+    let out = dispatch_to(m, c, mut l, ty, ft, callee, values, homes, writes, bound)?
+    if l.cur == None {
+        return Ok(None)
+    }
     if ty == types.NEVER {
         close(mut l, ir.Unreachable)
         return Ok(None)
@@ -1361,7 +1375,7 @@ fn require_reported(m: source.syntax.Module, c: check.Checked, mut l: Lower, ind
     }
     let mut bodies: List[source.syntax.ExprId] = [own]
     for target in l.embedded {
-        ir.push(mut bodies, embedded_body(m, mut l.program, target))
+        ir.push(mut bodies, embedded_body_of(m, c, mut l.program, target))
     }
     for ft in l.compared {
         if !check.reports_dispatch(m, c, bodies, ft) {
@@ -1379,6 +1393,117 @@ fn dispatch_targets(
 ) -> List[u64] {
     l.dispatches = true
     callable_targets(m, c, mut l, ft, literals)
+}
+
+// When the callable's function word comes directly from a known function or lifted closure
+// literal in this body, recover its exact target id without consulting `TARGETS`.
+fn known_callee_literal(c: check.Checked, mut l: Lower, v: ir.ValueId) -> Option[u64] {
+    if l.program.addressing == NamedRoom {
+        return None
+    }
+    let real_v = real(mut l, v)
+    let mut b = list.len(l.drafts)
+    let mut budget = 4096u64
+    while b > 0 && budget > 0 {
+        b -= 1
+        let insts = view l.drafts[b].insts
+        let mut k = list.len(insts)
+        while k > 0 && budget > 0 {
+            k -= 1
+            budget -= 1
+            if let ir.Literal(result: r, literal: lit, ..) = insts[k] {
+                if r.id == real_v.id && lit >= FUNCTION_NUMBER {
+                    let tid: u64 = int.widen(lit - FUNCTION_NUMBER)
+                    if tid < list.len(c.signatures) {
+                        return Some(tid)
+                    }
+                    return None
+                }
+            }
+        }
+    }
+    None
+}
+
+// Recover a known target id in `NamedRoom` addressing where function words are ranked constants.
+fn known_callee_target(l: Lower, v: ir.ValueId, targets: List[u64]) -> Option[u64] {
+    if l.program.addressing != NamedRoom {
+        return None
+    }
+    let bits = const_value(l, v)?
+    let mut found: Option[u64] = None
+    for tid in targets {
+        let rank = if tid < list.len(l.program.ranks) {
+            int.widen(l.program.ranks[tid])
+        } else {
+            tid
+        }
+        if rank == bits {
+            if found != None {
+                return None
+            }
+            found = Some(tid)
+        }
+    }
+    found
+}
+
+fn call_dispatch_target(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    callee: List[ir.ValueId],
+    values: List[List[ir.ValueId]],
+    homes: List[Place],
+    writes: List[bool],
+    base: u32,
+    held: u64,
+) -> Result[List[ir.ValueId], String] {
+    let mut vs: List[List[ir.ValueId]] = ir.empty_list()
+    let mut places: List[Place] = ir.empty_list()
+    let mut muts: List[bool] = ir.empty_list()
+    // Lifted literals take an environment. Component callbacks follow
+    // the lifted range and use the named function calling convention.
+    let first = list.len(m.functions)
+    let lifted = target >= first && target < first + list.len(c.lifted)
+    let skip: u64 = if lifted {
+        ir.push(mut vs, [callee[1]])
+        ir.push(mut places, Place(local: 0, at: None, offset: 0, packed: types.NO_TYPE))
+        ir.push(mut muts, false)
+        1
+    } else {
+        0
+    }
+    let has_sig = target < list.len(c.signatures)
+    for i in 0u64 .. list.len(values) {
+        if has_sig
+            && !writes[i]
+            && list.len(values[i]) <= 1
+            && shared_partial_parameter(
+                c,
+                signature_of(c, mut l.program, target),
+                target,
+                i + skip,
+            ) {
+            let p = argument_home(mut l, values[i])
+            ir.push(mut vs, [])
+            ir.push(mut places, p)
+            ir.push(mut muts, true)
+        } else {
+            ir.push(mut vs, ir.dup(values[i]))
+            ir.push(mut places, homes[i])
+            ir.push(mut muts, writes[i])
+        }
+    }
+    let mut passed: List[ir.Arg] = ir.empty_list()
+    header_argument(mut l, target, mut vs, mut muts)
+    marshal(mut l, vs, places, muts, base, mut passed)?
+    if c.observe_laws {
+        model_call(m, c, mut l, target, base, passed, vs, places, muts)?
+    }
+    verifier_call(m, mut l, target)
+    Ok(call(mut l, ir.Direct(ir.narrow(target)), take passed, held, true))
 }
 
 fn dispatch_value(
@@ -1412,18 +1537,68 @@ fn dispatch_to(
     } else {
         words(m, c, ty)
     }
+    let first = list.len(m.functions)
+    let mut exact: Option[u64] = if let Some(target) = known {
+        Some(int.widen(target))
+    } else if c.observe_laws {
+        None
+    } else {
+        known_callee_literal(c, mut l, callee[0])
+    }
+    let mut targets: List[u64] = ir.empty_list()
+    if exact == None {
+        targets = callable_targets(m, c, mut l, ft, list.len(callee) == 2)
+        if !c.observe_laws {
+            exact = match known_callee_target(l, callee[0], targets) {
+                Some(tid) => Some(tid),
+                None => if list.len(targets) == 1 {
+                    Some(targets[0])
+                } else {
+                    None
+                },
+            }
+        }
+    }
+    if let Some(tid) = exact {
+        free_call_step(m, c, mut l, tid)
+        let is_lifted = tid >= first && tid < first + list.len(c.lifted)
+        let env: Option[ir.ValueId] = if is_lifted {
+            Some(callee[1])
+        } else {
+            None
+        }
+        if embeds(m, c, mut l, tid) && profitable_inline(m, c, mut l, tid, values, writes) {
+            let prev_calls = list.len(l.calls)
+            let out = embedded_with_env(m, c, mut l, tid, env, values, homes, writes)?
+            if list.len(l.calls) > prev_calls {
+                l.dispatches = true
+            }
+            return Ok(take out)
+        }
+        l.dispatches = true
+        let (base, held) = if n > 2 {
+            (slots_for(mut l, n), 0u64)
+        } else {
+            (check.NONE, n)
+        }
+        let out = call_dispatch_target(m, c, mut l, tid, callee, values, homes, writes, base, held)?
+        if n <= 2 {
+            return Ok(out)
+        }
+        let mut loaded: List[ir.ValueId] = ir.empty_list()
+        for j in 0u64 .. n {
+            let a = slot_address(mut l, base - ir.narrow(j))
+            ir.push(mut loaded, load(mut l, a))
+        }
+        return Ok(loaded)
+    }
+    l.dispatches = true
     let (base, held) = if n > 2 {
         (slots_for(mut l, n), 0u64)
     } else {
         (check.NONE, n)
     }
-    let targets: List[u64] = if let Some(target) = known {
-        l.dispatches = true
-        [int.widen(target)]
-    } else {
-        dispatch_targets(m, c, mut l, ft, list.len(callee) == 2)
-    }
-    if known == None && share_dispatch(m, c, mut l, ft, targets) {
+    if share_dispatch(m, c, mut l, ft, targets) {
         let mut passed: List[ir.Arg] = ir.empty_list()
         marshal(mut l, values, homes, writes, base, mut passed)?
         ir.push(mut passed, ir.ByValue(callee[0]))
@@ -1433,14 +1608,11 @@ fn dispatch_to(
         return Ok(direct_result(mut l, target, n, base, take passed))
     }
     let join = block(mut l, held)
-    let entries: List[u32] = if known != None {
-        [option.unwrap(l.cur)]
-    } else {
-        callable_entries(c, mut l, callee[0], targets)
-    }
+    let entries = callable_entries(c, mut l, callee[0], targets)
     for q in 0u64 .. list.len(targets) {
+        let tid = targets[q]
         l.cur = Some(entries[q])
-        free_call_step(m, c, mut l, targets[q])
+        free_call_step(m, c, mut l, tid)
         if list.len(targets) > INLINE_TARGETS {
             if l.program.forward.trace && q == 0 {
                 push_decision(
@@ -1460,51 +1632,25 @@ fn dispatch_to(
                     "indirect_call",
                 )
             }
-        } else if embeds(m, c, mut l, targets[q])
-            && profitable_inline(m, c, mut l, targets[q], values, writes) {
-            let out = embedded(m, c, mut l, targets[q], values, homes, writes)?
-            if n > 2 {
-                store_slots(mut l, base, out)
-                jump(mut l, join, ir.empty_list())
+        } else if embeds(m, c, mut l, tid) && profitable_inline(m, c, mut l, tid, values, writes) {
+            let is_lifted = tid >= first && tid < first + list.len(c.lifted)
+            let env: Option[ir.ValueId] = if is_lifted {
+                Some(callee[1])
             } else {
-                jump(mut l, join, out)
+                None
+            }
+            let out = embedded_with_env(m, c, mut l, tid, env, values, homes, writes)?
+            if l.cur != None {
+                if n > 2 {
+                    store_slots(mut l, base, out)
+                    jump(mut l, join, ir.empty_list())
+                } else {
+                    jump(mut l, join, out)
+                }
             }
             continue
         }
-        let mut vs: List[List[ir.ValueId]] = ir.empty_list()
-        let mut places: List[Place] = ir.empty_list()
-        let mut muts: List[bool] = ir.empty_list()
-        // Lifted literals take an environment. Component callbacks follow
-        // the lifted range and use the named function calling convention.
-        let first = list.len(m.functions)
-        if targets[q] >= first && targets[q] < first + list.len(c.lifted) {
-            ir.push(mut vs, [callee[1]])
-            ir.push(mut places, Place(local: 0, at: None, offset: 0, packed: types.NO_TYPE))
-            ir.push(mut muts, false)
-        }
-        for i in 0u64 .. list.len(values) {
-            let sig = signature_of(c, mut l.program, targets[q])
-            if !writes[i]
-                && list.len(values[i]) <= 1
-                && shared_partial_parameter(c, sig, targets[q], i) {
-                let p = argument_home(mut l, values[i])
-                ir.push(mut vs, [])
-                ir.push(mut places, p)
-                ir.push(mut muts, true)
-            } else {
-                ir.push(mut vs, ir.dup(values[i]))
-                ir.push(mut places, homes[i])
-                ir.push(mut muts, writes[i])
-            }
-        }
-        let mut passed: List[ir.Arg] = ir.empty_list()
-        header_argument(mut l, targets[q], mut vs, mut muts)
-        marshal(mut l, vs, places, muts, base, mut passed)?
-        if c.observe_laws {
-            model_call(m, c, mut l, targets[q], base, passed, vs, places, muts)?
-        }
-        verifier_call(m, mut l, targets[q])
-        let out = call(mut l, ir.Direct(ir.narrow(targets[q])), take passed, held, true)
+        let out = call_dispatch_target(m, c, mut l, tid, callee, values, homes, writes, base, held)?
         jump(mut l, join, out)
     }
     l.cur = Some(join)

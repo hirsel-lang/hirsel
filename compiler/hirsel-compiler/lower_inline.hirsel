@@ -15,7 +15,17 @@ type Place {
 type EmbedExit: plain {
     block: u32,
     result: u32,
-    scope: u64
+    scope: u64,
+    target: u64
+}
+
+fn in_exits(exits: List[EmbedExit], target: u64) -> bool {
+    for ex in exits {
+        if ex.target == target {
+            return true
+        }
+    }
+    false
 }
 
 fn returned(
@@ -261,7 +271,13 @@ fn trial_cost(
     indirect: List[bool],
 ) -> Option[u64] {
     let result = signature_of(c, mut l.program, target).result
-    let mut inputs = 0u64
+    let nf = list.len(m.functions)
+    let lifted = target >= nf && target - nf < list.len(c.lifted)
+    let mut inputs: u64 = if lifted {
+        1
+    } else {
+        0
+    }
     for i in 0u64 .. list.len(values) {
         inputs += if indirect[i] {
             1
@@ -271,6 +287,21 @@ fn trial_cost(
     }
     if inputs > 32 {
         return None
+    }
+    let mut known_lits: List[List[Option[u64]]] = []
+    for i in 0u64 .. list.len(values) {
+        let mut row: List[Option[u64]] = []
+        if !indirect[i] {
+            for v in values[i] {
+                let lit = if const_value(l, v) == None {
+                    known_callee_literal(c, mut l, v)
+                } else {
+                    None
+                }
+                ir.push(mut row, lit)
+            }
+        }
+        ir.push(mut known_lits, take row)
     }
     let trace = replace(mut l.program.forward.trace, false)
     let source_base = replace(mut l.program.source_base, 0)
@@ -284,7 +315,13 @@ fn trial_cost(
     let entry = block(mut trial, inputs)
     trial.cur = Some(entry)
     let params = params_of(trial, entry)
-    let mut next = 0u64
+    let mut next: u64 = 0
+    let env: Option[ir.ValueId] = if lifted {
+        next = 1
+        Some(params[0])
+    } else {
+        None
+    }
     let mut args: List[List[ir.ValueId]] = []
     let mut places: List[Place] = []
     for i in 0u64 .. list.len(values) {
@@ -294,10 +331,16 @@ fn trial_cost(
             at = Some(params[next])
             next += 1
         } else {
-            for v in values[i] {
+            for j in 0u64 .. list.len(values[i]) {
+                let v = values[i][j]
                 let x = match const_value(l, v) {
                     Some(bits) => constant(mut trial, bits),
-                    None => params[next],
+                    None => match known_lits[i][j] {
+                        Some(tid) if tid < list.len(trial.program.ranks) => {
+                            function_number(mut trial, ir.narrow(tid))
+                        }
+                        _ => params[next],
+                    },
                 }
                 ir.push(mut words, x)
                 next += 1
@@ -306,7 +349,7 @@ fn trial_cost(
         ir.push(mut args, take words)
         ir.push(mut places, Place(local: 0, at: at, offset: 0, packed: types.NO_TYPE))
     }
-    let got = embedded(m, c, mut trial, target, args, places, indirect)
+    let got = embedded_with_env(m, c, mut trial, target, env, args, places, indirect)
     if let Ok(out) = view got {
         ret(m, c, mut trial, out)
     }
@@ -326,6 +369,55 @@ fn trial_cost(
         Ok(_) => Some(inline_cost(body)),
         Error(_) => None,
     }
+}
+
+// Estimated call-site marshaling cost eliminated by inlining a non-looping leaf callee.
+// Callees whose estimated body size is at or below this threshold are net size-neutral or
+// smaller than the out-of-line call sequence and are exempt from `INLINE_GROWTH`.
+fn tiny_leaf_limit(
+    m: source.syntax.Module,
+    c: check.Checked,
+    target: u64,
+    sig: check.Signature,
+    values: List[List[ir.ValueId]],
+) -> u64 {
+    let nf = list.len(m.functions)
+    let lifted = target >= nf && target - nf < list.len(c.lifted)
+    let skip: u64 = if lifted {
+        1
+    } else {
+        0
+    }
+    let mut abi_bonus: u64 = if lifted {
+        1
+    } else {
+        0
+    }
+    for i in 0u64 .. list.len(values) {
+        let k = i + skip
+        if k < list.len(sig.params) && sig.modes[k] != source.syntax.MUT {
+            let n = words(m, c, sig.params[k])
+            if n > 1 {
+                abi_bonus += if n > 3 {
+                    3
+                } else {
+                    n
+                }
+            }
+        }
+    }
+    let rw = words(m, c, sig.result)
+    if rw > 2 {
+        abi_bonus += if rw > 3 {
+            3
+        } else {
+            rw
+        }
+    }
+    if abi_bonus > 9 {
+        abi_bonus = 9
+    }
+    6u64 + abi_bonus
 }
 
 fn profitable_inline(
@@ -357,11 +449,18 @@ fn profitable_inline(
     }
     limit += constants * 4
     let sig = signature_of(c, mut l.program, target)
+    let nf = list.len(m.functions)
+    let skip: u64 = if target >= nf && target - nf < list.len(c.lifted) {
+        1
+    } else {
+        0
+    }
     let mut copy_words = 0u64
     let mut abi_args = 0u64
     for i in 0u64 .. list.len(values) {
-        if i < list.len(sig.params) && sig.modes[i] != source.syntax.MUT {
-            let n = words(m, c, sig.params[i])
+        let k = i + skip
+        if k < list.len(sig.params) && sig.modes[k] != source.syntax.MUT {
+            let n = words(m, c, sig.params[k])
             if n > 1 {
                 copy_words += n
             }
@@ -388,7 +487,11 @@ fn profitable_inline(
         0u64
     }
     limit += copy_bonus + arg_bonus
-    let remaining = INLINE_GROWTH - l.growth
+    let remaining = if l.growth >= INLINE_GROWTH {
+        0u64
+    } else {
+        INLINE_GROWTH - l.growth
+    }
     let cap = if remaining < limit {
         remaining
     } else {
@@ -414,6 +517,10 @@ fn profitable_inline(
             )
         }
         return false
+    }
+    let tiny_limit = tiny_leaf_limit(m, c, target, sig, values)
+    if tier != 0 && tier * 3 <= tiny_limit {
+        return true
     }
     let cost = if cap == 0 {
         1u64
@@ -457,7 +564,7 @@ fn profitable_inline(
 
 // Whether this call is lowered as the callee's body.
 fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) -> bool {
-    if !l.embed || c.observe_laws {
+    if !l.embed || c.observe_laws || l.fail != None {
         if l.program.forward.trace {
             push_decision(
                 mut l.program.decisions,
@@ -478,7 +585,15 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         }
         return false
     }
-    if target >= list.len(m.functions) || is_view_ptr(mut l.program, target) {
+    if target == l.law_caller || in_exits(l.exits, target) {
+        if l.program.forward.trace {
+            note_inline_refusal(m, c, mut l, target, "recursive_callee", None)
+        }
+        return false
+    }
+    let nf = list.len(m.functions)
+    let lifted = target >= nf && target - nf < list.len(c.lifted)
+    if (!lifted && target >= nf) || is_view_ptr(mut l.program, target) {
         if l.program.forward.trace {
             push_decision(
                 mut l.program.decisions,
@@ -506,16 +621,16 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         }
         return false
     }
-    if l.program.tasks && !takes_no_step(m, c, mut l.program, target) {
+    if l.program.tasks && !lifted && !takes_no_step(m, c, mut l.program, target) {
         if l.program.forward.trace {
             note_inline_refusal(m, c, mut l, target, "callee_takes_step", None)
         }
         return false
     }
-    if !fails || !l.program.tasks {
+    if (!fails && !lifted) || !l.program.tasks {
         return true
     }
-    if !numbered(m, mut l, target) {
+    if !numbered(m, c, mut l, target) {
         if l.program.forward.trace {
             push_decision(
                 mut l.program.decisions,
@@ -561,10 +676,10 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
 }
 
 // Whether places in this body and in `target` fit beside an inlined row.
-fn numbered(m: source.syntax.Module, mut l: Lower, target: u64) -> bool {
+fn numbered(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) -> bool {
     let limit: u32 = ir.narrow(1u64 << ir.INLINE_SITE)
     l.program.source_end - l.program.source_start < limit
-        && source.syntax.expr_span(m, embedded_body(m, mut l.program, target)).len < limit
+        && source.syntax.expr_span(m, embedded_body_of(m, c, mut l.program, target)).len < limit
 }
 
 // The body of `target` over evaluated arguments, its parameters bound as its entry binds
@@ -578,25 +693,67 @@ fn embedded(
     places: List[Place],
     indirect: List[bool],
 ) -> Result[List[ir.ValueId], String] {
+    embedded_with_env(m, c, mut l, target, None, values, places, indirect)
+}
+
+fn bind_embedded_local(
+    mut l: Lower,
+    local_id: u64,
+    take fresh_local: Local,
+    mut saved: List[(u64, Local)],
+) {
+    let old_pos = l.program.positions[local_id]
+    if old_pos != 0 {
+        let prev = replace(mut l.locals[old_pos], take fresh_local)
+        ir.push(mut saved, (old_pos, take prev))
+    } else {
+        let row = bind_local(mut l, local_id)
+        l.locals[row] = take fresh_local
+    }
+}
+
+fn embedded_with_env(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u64,
+    env: Option[ir.ValueId],
+    values: List[List[ir.ValueId]],
+    places: List[Place],
+    indirect: List[bool],
+) -> Result[List[ir.ValueId], String] {
     let sig = signature_of(c, mut l.program, target)
-    let base = embedded_base(c, mut l.program, target)
-    for k in 0u64 .. list.len(sig.params) {
-        let mut local = empty_local(base + k)
+    let base = embedded_base(m, c, mut l.program, target)
+    let nf = list.len(m.functions)
+    let lifted = target >= nf && target - nf < list.len(c.lifted)
+    let skip: u64 = if lifted {
+        1
+    } else {
+        0
+    }
+    let mut saved: List[(u64, Local)] = ir.empty_list()
+    for k in skip .. list.len(sig.params) {
+        let i = k - skip
+        let local_id = base + i
+        let mut local = empty_local(local_id)
         let n = words(m, c, sig.params[k])
         let shared = shared_width(l, n) || shared_partial_parameter(c, sig, target, k)
-        if !indirect[k] {
+        if !indirect[i] {
             if sig.modes[k] != source.syntax.MUT && shared {
-                let first = argument_slot(mut l, values[k])
+                let first = argument_slot(mut l, values[i])
                 let a = slot_address(mut l, first)
                 let at = value(mut l)
                 emit(mut l, ir.Locate(result: at, address: a))
                 local.home = LocalPtr(ptr: at, shared: true)
             } else {
-                local.home = LocalWords(words: reals(mut l, values[k]), origin: None)
+                local.home = LocalWords(words: reals(mut l, values[i]), origin: None)
             }
         } else {
-            let p = places[k]
+            let p = places[i]
             if p.at == None && !has_home(l, p.local) {
+                while let Some((pos, take prev)) = ir.pop(mut saved) {
+                    l.locals[pos] = take prev
+                }
                 return Error("a `mut` argument without a home")
             }
             if sig.modes[k] != source.syntax.MUT && !shared {
@@ -616,10 +773,34 @@ fn embedded(
         if sig.modes[k] != source.syntax.MUT && sig.modes[k] != source.syntax.TAKE {
             local.loan = CallerLoan
         }
-        let row = bind_local(mut l, base + k)
-        l.locals[row] = take local
+        bind_embedded_local(mut l, local_id, take local, mut saved)
     }
-    let body = embedded_body(m, mut l.program, target)
+    if lifted {
+        let Some(env_val) = env else {
+            while let Some((pos, take prev)) = ir.pop(mut saved) {
+                l.locals[pos] = take prev
+            }
+            return Error("missing closure environment")
+        }
+        let literal = lifted_of(m, c, mut l.program, target - nf)
+        let mut offset = 0u64
+        for i in 0u64 .. list.len(literal.captures) {
+            let cap_local: u64 = int.widen(literal.captures[i])
+            let p = if types.scoped_callable(c.tys, literal.ty) {
+                read_word(mut l, env_val, ir.narrow(i))
+            } else {
+                let at = address(mut l, ir.ValueBase(env_val), [ir.Field(ir.narrow(offset))])
+                let ptr = value(mut l)
+                emit(mut l, ir.Locate(result: ptr, address: at))
+                offset += words(m, c, c.local_ty[cap_local])
+                ptr
+            }
+            let mut cap_loc = empty_local(cap_local)
+            cap_loc.home = LocalPtr(ptr: p, shared: false)
+            bind_embedded_local(mut l, cap_local, take cap_loc, mut saved)
+        }
+    }
+    let body = embedded_body_of(m, c, mut l.program, target)
     ensure_body_locals(m, c, mut l.program, target)
     if !list.contains(l.embedded, target) {
         ir.push(mut l.embedded, target)
@@ -627,16 +808,16 @@ fn embedded(
     let start = l.program.source_start
     let end = l.program.source_end
     let row = l.inline_row
-    if l.program.source_base != 0 && numbered(m, mut l, target) {
+    if l.program.source_base != 0 && numbered(m, c, mut l, target) {
         let word = task_base(task_number_of(m, c, mut l.program, target))
         let mut k = 0u64
-        let row = ir.InlinedBody(base: word, call: l.at)
-        while k < list.len(l.inlined) && l.inlined[k] != row {
+        let inlined_row = ir.InlinedBody(base: word, call: l.at)
+        while k < list.len(l.inlined) && l.inlined[k] != inlined_row {
             k += 1
         }
         if k < INLINE_ROWS {
             if k == list.len(l.inlined) {
-                ir.push(mut l.inlined, row)
+                ir.push(mut l.inlined, inlined_row)
             }
             let span = source.syntax.expr_span(m, body)
             l.program.source_start = span.start
@@ -644,18 +825,43 @@ fn embedded(
             l.inline_row = ir.narrow((k + 1) << ir.INLINE_SITE)
         }
     }
+    let prev_core = l.core_body
+    let prev_ver = l.verifier_work
+    let prev_probe = l.probe
+    let prev_cb_base = replace(mut l.callback_base, check.NONE)
+    let prev_cb_args = replace(mut l.callback_args, ir.empty_list())
+    if lifted && l.program.tasks {
+        l.core_body = false
+        l.verifier_work = false
+        l.probe = false
+        if l.program.component_headers != None || !takes_no_step(m, c, mut l.program, target) {
+            task_tick(mut l)
+        }
+    }
     let scope = list.len(l.scope)
-    ir.push(mut l.exits, EmbedExit(block: check.NONE, result: sig.result, scope: scope))
-    let mut out = sub(m, c, mut l, body)?
+    ir.push(
+        mut l.exits,
+        EmbedExit(block: check.NONE, result: sig.result, scope: scope, target: target),
+    )
+    let res = sub(m, c, mut l, body)
     let exit = option.unwrap(ir.pop(mut l.exits))
+    l.callback_base = prev_cb_base
+    l.callback_args = take prev_cb_args
+    l.core_body = prev_core
+    l.verifier_work = prev_ver
+    l.probe = prev_probe
+    l.program.source_start = start
+    l.program.source_end = end
+    l.inline_row = row
+    while let Some((pos, take prev)) = ir.pop(mut saved) {
+        l.locals[pos] = take prev
+    }
+    let mut out = res?
     if exit.block != check.NONE {
         jump(mut l, exit.block, out)
         l.cur = Some(exit.block)
         out = params_of(l, exit.block)
     }
-    l.program.source_start = start
-    l.program.source_end = end
-    l.inline_row = row
     Ok(take out)
 }
 
