@@ -1218,3 +1218,398 @@ fn integer_conversions_feed_the_float_bank_without_a_word_copy() {
         }
     }
 }
+
+fn xf_has_bytes(code: List[u8], pat: List[u8]) -> bool {
+    let n = list.len(code)
+    let m = list.len(pat)
+    if m == 0 || m > n {
+        return false
+    }
+    for i in 0u64 .. n - m + 1 {
+        let mut ok = true
+        for j in 0u64 .. m {
+            if code[i + j] != pat[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn direct_xmm_scalar_loads_hit_high_regs_and_preserve_bits() {
+    let mut places = ""
+    let mut setup = ""
+    let mut reads = ""
+    for k in 0u64 .. 10 {
+        places = "\(places)addr a\(k) = v0 field \(k)\n"
+        setup = "\(setup)  address a\(k)\n  store a\(k), v\(1 + (k % 2))\n"
+        reads = "\(reads)  address a\(k)\n  v\(10 + k) = read a\(k)\n"
+    }
+    let text = "graph v1\nvalues 30\n\(places)b0(v0, v1, v2):\n\(setup)\(reads)  v20 = call rt.f64_add (v10, v11)\n  v21 = call rt.f64_add (v12, v13)\n  v22 = call rt.f64_add (v14, v15)\n  v23 = call rt.f64_add (v16, v17)\n  v24 = call rt.f64_add (v18, v19)\n  v25 = call rt.f64_add (v20, v21)\n  v26 = call rt.f64_add (v22, v23)\n  v27 = call rt.f64_add (v25, v26)\n  v28 = call rt.f64_add (v27, v24)\n  return v28\n"
+    let b = load(text)
+    let (p, _) = native_test_plan(b)
+    let mut xmm_loads = 0u64
+    let mut high_xmm_loads = 0u64
+    let mut gpr_to_xmm_after_load = 0u64
+    for blk in view p.blocks {
+        let ops = view blk.ops
+        for j in 0u64 .. list.len(ops) {
+            if let machine.Load(dst: d) = ops[j] {
+                if d >= 18 && d <= machine.XMM15 {
+                    xmm_loads += 1
+                    if d >= 24 {
+                        high_xmm_loads += 1
+                    }
+                } else if d < 16 && j + 1 < list.len(ops) {
+                    if let machine.Move(dst: machine.Reg(to), src: machine.Reg(from)) = ops[j + 1] {
+                        if to >= 18 && from == d {
+                            gpr_to_xmm_after_load += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(xmm_loads == 10 && high_xmm_loads >= 2 && gpr_to_xmm_after_load == 0)
+    let code = code_of(encoded(p, 0, 0))
+    let mut movq_insns = 0u64
+    for insn in decoded(code) {
+        if insn.opcode == 0x0F7E {
+            movq_insns += 1
+        }
+    }
+    assert(movq_insns >= 10)
+    let plans = x86_selections(b)
+    for (
+        a,
+        c,
+    ) in [
+        (0x8000000000000000u64, 0x8000000000000000u64),
+        (0x0000000000000001u64, 0x3FF0000000000000u64),
+        (0x7FF0000000001234u64, 0x3FF0000000000000u64),
+        (0xFFF800000000ABCDu64, 0x4000000000000000u64),
+        (0x3FF8000000000000u64, 0xC004000000000000u64),
+    ] {
+        let s = host_binary64(0, a, c)
+        let s2 = host_binary64(0, s, s)
+        let s4 = host_binary64(0, s2, s2)
+        let want = host_binary64(0, s4, s)
+        for plan in plans {
+            assert(x86_run(plan, [X86_RBP - 4096, a, c]) == (want, 0))
+        }
+    }
+}
+
+@test
+fn direct_xmm_indexed_load_fuses_and_runs_bit_exact() {
+    let mut places = "addr a0 = v9 field 0\n"
+    let mut setup = ""
+    let mut n = 20u64
+    let samples: List[
+        u64,
+    ] = [
+        0x8000000000000000,
+        0x3FF8000000000000,
+        0x0000000000000001,
+        0x7FF0000000005678,
+        0xC012000000000000,
+        0x4024000000000000,
+    ]
+    for k in 0u64 .. list.len(samples) {
+        places = "\(places)addr a\(1 + k) = v0 field \(k)\n"
+        setup = "\(setup)  v\(n) = const \(samples[k])\n  address a\(1 + k)\n  store a\(1 + k), v\(n)\n"
+        n += 1
+    }
+    let text = "graph v1\nvalues \(n)\n\(places)b0(v0, v1, v2):\n\(setup)  v5 = const 3\n  v7 = shl u64 v1, v5\n  v9 = add v0, v7\n  address a0\n  v10 = read a0\n  v11 = call rt.f64_add (v10, v2)\n  return v11\n"
+    let b = load(text)
+    let plans = x86_selections(b)
+    let mut indexed_xmm_loads = 0u64
+    for o in plans[1].blocks[plans[1].body[0]].ops {
+        if let machine.LoadAt(
+            dst: d,
+            at: machine.Sum(index: idx, ..),
+            width: 8,
+            signed: false,
+        ) = o && d >= 18 && idx != machine.NO_REG {
+            indexed_xmm_loads += 1
+        }
+    }
+    assert(indexed_xmm_loads == 1)
+    let code = code_of(encoded(plans[0], 0, 0))
+    let _ = decoded(code)
+    let mut has_6e = false
+    for insn in decoded(code) {
+        if insn.opcode == 0x0F6E {
+            has_6e = true
+        }
+    }
+    assert(has_6e)
+    for k in 0u64 .. list.len(samples) {
+        for rhs in [0x8000000000000000u64, 0x3FF0000000000000u64] {
+            let want = host_binary64(0, samples[k], rhs)
+            for plan in plans {
+                assert(x86_run(plan, [X86_RBP - 4096, k, rhs]) == (want, 0))
+            }
+        }
+    }
+}
+
+@test
+fn direct_xmm_load_encodings_match_exact_bytes_and_ten_byte_bound() {
+    let mut p = frame_plan(240, 0)
+    p.blocks[1]
+        .ops = [
+        machine.Field(base: machine.RSI, offset: 0),
+        machine.Load(dst: 18),
+        machine.Field(base: machine.R12, offset: 0x100),
+        machine.Load(dst: machine.XMM15),
+        machine.Field(base: machine.R13, offset: 0),
+        machine.Load(dst: 24),
+        machine.Lea(dst: machine.R10, slot: 0),
+        machine.Load(dst: 26),
+        machine.Lea(dst: machine.R10, slot: 200),
+        machine.Load(dst: machine.XMM15),
+        machine.Load(dst: 18),
+        machine.Load(dst: machine.XMM15),
+        machine.LoadAt(
+            dst: 18,
+            at: machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: 0),
+            width: 8,
+            signed: false,
+        ),
+        machine.LoadAt(
+            dst: machine.XMM15,
+            at: machine.Sum(base: machine.R12, index: machine.R9, shift: 3, offset: 0x100),
+            width: 8,
+            signed: false,
+        ),
+        machine.LoadAt(
+            dst: 26,
+            at: machine.Sum(base: machine.NO_REG, index: machine.R10, shift: 3, offset: 0x100),
+            width: 8,
+            signed: false,
+        ),
+        machine.LoadAt(
+            dst: 18,
+            at: machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: -16),
+            width: 8,
+            signed: false,
+        ),
+        machine.LoadAt(
+            dst: 24,
+            at: machine.Sum(base: machine.R12, index: machine.NO_REG, shift: 0, offset: -256),
+            width: 8,
+            signed: false,
+        ),
+        machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDI)),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ]
+    let code = code_of(encoded(p, 0, 0))
+    let _ = decoded(code)
+    // Field [rsi] -> xmm2: F3 0F 7E 16
+    assert(xf_has_bytes(code, [0xF3u8, 0x0F, 0x7E, 0x16]))
+    // Field [r12+0x100] -> xmm15 (10 bytes): F3 45 0F 7E BC 24 00 01 00 00
+    assert(xf_has_bytes(code, [0xF3u8, 0x45, 0x0F, 0x7E, 0xBC, 0x24, 0x00, 0x01, 0x00, 0x00]))
+    // Field [r13] -> xmm8: F3 45 0F 7E 45 00
+    assert(xf_has_bytes(code, [0xF3u8, 0x45, 0x0F, 0x7E, 0x45, 0x00]))
+    // Frame slot 0 ([rbp-8]) -> xmm10: F3 44 0F 7E 55 F8
+    assert(xf_has_bytes(code, [0xF3u8, 0x44, 0x0F, 0x7E, 0x55, 0xF8]))
+    // Frame slot 200 ([rbp-208]) -> xmm15: F3 44 0F 7E BD 30 FF FF FF
+    assert(xf_has_bytes(code, [0xF3u8, 0x44, 0x0F, 0x7E, 0xBD, 0x30, 0xFF, 0xFF, 0xFF]))
+    // Unfolded [r10] -> xmm2 and xmm15
+    assert(xf_has_bytes(code, [0xF3u8, 0x41, 0x0F, 0x7E, 0x12]))
+    assert(xf_has_bytes(code, [0xF3u8, 0x45, 0x0F, 0x7E, 0x3A]))
+    // Indexed LoadAt [r12+r9*8+0x100] -> xmm15 (10 bytes): 66 4F 0F 6E BC CC 00 01 00 00
+    assert(xf_has_bytes(code, [0x66u8, 0x4F, 0x0F, 0x6E, 0xBC, 0xCC, 0x00, 0x01, 0x00, 0x00]))
+    // Bare indexed LoadAt [r10*8+0x100] -> xmm10 (10 bytes): 66 4E 0F 6E 14 D5 00 01 00 00
+    assert(xf_has_bytes(code, [0x66u8, 0x4E, 0x0F, 0x6E, 0x14, 0xD5, 0x00, 0x01, 0x00, 0x00]))
+    // Negative disp LoadAt [rsi-0x10] -> xmm2: 66 48 0F 6E 56 F0
+    assert(xf_has_bytes(code, [0x66u8, 0x48, 0x0F, 0x6E, 0x56, 0xF0]))
+    // Negative disp LoadAt [r12-0x100] -> xmm8 (10 bytes): 66 4D 0F 6E 84 24 00 FF FF FF
+    assert(xf_has_bytes(code, [0x66u8, 0x4D, 0x0F, 0x6E, 0x84, 0x24, 0x00, 0xFF, 0xFF, 0xFF]))
+
+    // Short branch spanning thirteen 10-byte XMM loads (130 B > 127 B) must not fail Reach.
+    let mut reach = frame_plan(16, 0)
+    let mut ops: List[
+        machine.Op,
+    ] = [machine.Test(machine.RDI), machine.Branch(cond: machine.Equal, to: 2)]
+    for _ in 0u64 .. 13 {
+        list.push(mut ops, machine.Field(base: machine.R12, offset: 0x100))
+        list.push(mut ops, machine.Load(dst: machine.XMM15))
+    }
+    list.push(mut ops, machine.Jump(to: 2))
+    reach.blocks[1].ops = take ops
+    list.push(
+        mut reach.blocks,
+        machine.MBlock(
+            kind: machine.Body(block: 1),
+            ops: [
+                machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDI)),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+    )
+    let _ = decoded(code_of(encoded(reach, 0, 0)))
+
+    // GPR-only movdqu pair rewrite must ignore XMM Loads.
+    let mut pair = frame_plan(32, 0)
+    pair.blocks[1]
+        .ops = [
+        machine.Field(base: machine.RSI, offset: 0),
+        machine.Load(dst: 18),
+        machine.Move(dst: machine.Slot(8), src: machine.Reg(18)),
+        machine.Field(base: machine.RSI, offset: 8),
+        machine.Load(dst: 19),
+        machine.Move(dst: machine.Slot(0), src: machine.Reg(19)),
+        machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDI)),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ]
+    let pair_code = code_of(encoded(pair, 0, 0))
+    let mut movdqu = 0u64
+    let mut movq = 0u64
+    for insn in decoded(pair_code) {
+        if insn.opcode == 0x0F10 || insn.opcode == 0x0F11 {
+            movdqu += 1
+        }
+        if insn.opcode == 0x0F7E {
+            movq += 1
+        }
+    }
+    assert(movdqu == 0 && movq == 2)
+}
+
+@test
+fn direct_xmm_load_checker_enforces_bank_scratch_and_narrow_rules() {
+    let b = load(
+        "graph v1\nvalues 3\naddr a0 = v0 field 0\nb0(v0):\n  address a0\n  v1 = read a0\n  v2 = call rt.f64_mul (v1, v1)\n  return v2\n",
+    )
+    let (p, _) = native_test_plan(b)
+    let mut found = false
+    let mut load_blk = 0u64
+    let mut load_op = 0u64
+    let mut def_op = 0u64
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        for j in 0u64 .. list.len(ops) {
+            if let machine.Load(dst: d) = ops[j] && d >= 18 {
+                found = true
+                load_blk = i
+                load_op = j
+                if j + 1 < list.len(ops) {
+                    if let machine.Define(..) = ops[j + 1] {
+                        def_op = j + 1
+                    }
+                }
+            }
+        }
+    }
+    assert(found && def_op == load_op + 1)
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    // Non-banked (ordinary) plan check must reject an XMM Load.
+    assert(direct_check.plan(b, p) != Ok(()))
+    // Scratch (XMM0, XMM1) and invalid (>= 32) destinations must be rejected.
+    for bad_reg in [machine.XMM0, machine.XMM1, 32u8] {
+        let mut q = clone(p)
+        q.blocks[load_blk].ops[load_op] = machine.Load(dst: bad_reg)
+        q.blocks[load_blk].ops[def_op] = machine.Define(loc: machine.Reg(bad_reg), name: 1)
+        assert(direct_check.native_plan(b, q) != Ok(()))
+    }
+    // Narrow load into XMM must be rejected.
+    for signed in [false, true] {
+        let mut q = clone(p)
+        q.blocks[load_blk].ops[load_op] = machine.LoadNarrow(dst: 18, width: 4, signed: signed)
+        assert(direct_check.native_plan(b, q) != Ok(()))
+    }
+    // Store from XMM must be rejected.
+    let sb = load(
+        "graph v1\nvalues 3\naddr a0 = v0 field 0\nb0(v0, v1):\n  v2 = call rt.f64_mul (v1, v1)\n  address a0\n  store a0, v2\n  return v2\n",
+    )
+    let (sp, _) = native_test_plan(sb)
+    let mut bad_store = clone(sp)
+    let mut mutated_store = false
+    for i in 0u64 .. list.len(bad_store.blocks) {
+        for j in 0u64 .. list.len(bad_store.blocks[i].ops) {
+            if let machine.Store(..) = bad_store.blocks[i].ops[j] {
+                bad_store.blocks[i].ops[j] = machine.Store(src: 18)
+                mutated_store = true
+            }
+        }
+    }
+    assert(mutated_store && direct_check.native_plan(sb, bad_store) != Ok(()))
+}
+
+@test
+fn spilled_and_signed_narrow_reads_stay_on_gpr_path() {
+    // 16 live f64 reads exceed the 14-register XMM bank (xmm2..xmm15), forcing spills.
+    let mut places = ""
+    let mut setup = ""
+    let mut reads = ""
+    for k in 0u64 .. 16 {
+        places = "\(places)addr a\(k) = v0 field \(k)\n"
+        setup = "\(setup)  address a\(k)\n  store a\(k), v\(1 + (k % 2))\n"
+        reads = "\(reads)  address a\(k)\n  v\(10 + k) = read a\(k)\n"
+    }
+    let spill_text = "graph v1\nvalues 42\n\(places)b0(v0, v1, v2):\n\(setup)\(reads)  v26 = call rt.f64_add (v10, v11)\n  v27 = call rt.f64_add (v12, v13)\n  v28 = call rt.f64_add (v14, v15)\n  v29 = call rt.f64_add (v16, v17)\n  v30 = call rt.f64_add (v18, v19)\n  v31 = call rt.f64_add (v20, v21)\n  v32 = call rt.f64_add (v22, v23)\n  v33 = call rt.f64_add (v24, v25)\n  v34 = call rt.f64_add (v26, v27)\n  v35 = call rt.f64_add (v28, v29)\n  v36 = call rt.f64_add (v30, v31)\n  v37 = call rt.f64_add (v32, v33)\n  v38 = call rt.f64_add (v34, v35)\n  v39 = call rt.f64_add (v36, v37)\n  v40 = call rt.f64_add (v38, v39)\n  return v40\n"
+    let sb = load(spill_text)
+    let (sp, sh) = native_test_plan(sb)
+    let mut slot_reads = 0u64
+    let mut xmm_reads = 0u64
+    for k in 0u64 .. 16 {
+        match sh.locs[10 + k] {
+            machine.Slot(_) => {
+                slot_reads += 1
+            }
+            machine.Reg(r) if r >= 18 => {
+                xmm_reads += 1
+            }
+            _ => {}
+        }
+    }
+    assert(slot_reads >= 2 && xmm_reads >= 10)
+    let _ = decoded(code_of(encoded(sp, 0, 0)))
+    let s1 = host_binary64(0, 0x3FF0000000000000, 0x4000000000000000)
+    let s2 = host_binary64(0, s1, s1)
+    let s4 = host_binary64(0, s2, s2)
+    let s8 = host_binary64(0, s4, s4)
+    for plan in x86_selections(sb) {
+        assert(x86_run(plan, [X86_RBP - 4096, 0x3FF0000000000000, 0x4000000000000000]) == (s8, 0))
+    }
+
+    // Signed 4-byte narrow read whose value is assigned an XMM bank home must keep GPR LoadNarrow.
+    let narrow_text =
+        "graph v1\nvalues 5\naddr a0 = v0 field 0\naddr a1 = v0 lane 0 4 1\nb0(v0, v1):\n  address a0\n  store a0, v1\n  address a1\n  v2 = read a1\n  v3 = call rt.f64_add (v2, v2)\n  return v3\n"
+    let nb = load(narrow_text)
+    let (np, _) = native_test_plan(nb)
+    let mut narrow_gpr = 0u64
+    for blk in view np.blocks {
+        for o in view blk.ops {
+            if let machine.LoadNarrow(dst: d, width: 4, signed: true) = o {
+                assert(d < 16)
+                narrow_gpr += 1
+            }
+            if let machine.Load(dst: d) = o {
+                assert(d < 16)
+            }
+        }
+    }
+    assert(narrow_gpr == 1)
+    let _ = decoded(code_of(encoded(np, 0, 0)))
+    // 0x80000000 sign-extends to 0xFFFFFFFF80000000 (a negative qNaN), NOT 0x0000000080000000 (subnormal).
+    for (
+        bits,
+        ext,
+    ) in [(0x80000000u64, 0xFFFFFFFF80000000u64), (0x3F800000u64, 0x000000003F800000u64)] {
+        let want = host_binary64(0, ext, ext)
+        for plan in x86_selections(nb) {
+            assert(x86_run(plan, [X86_RBP - 4096, bits]) == (want, 0))
+        }
+    }
+}
