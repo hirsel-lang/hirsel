@@ -167,31 +167,25 @@ fn flush_turn_batch_inner(
     if !db.turn_batch.active {
         return Ok(())
     }
-    let (
-        take room,
-        slots,
-    ) = manifest.disk_allocation(
-        scoped fn() -> Result[(pages.DataRows, List[u64]), Error] {
-            types.capacity(turn_stream_order(db.turn_batch))
-        },
-    )?
-    let rows = take_turn_streams(mut db.turn_batch, take room, slots)
-    let prepared = manifest.disk_allocation(
-        scoped fn() -> Result[(pages.PageTree, u64, CommitPublication), Error] {
-            let mut streams = pages.share_page_tree(
-                pages.holder_heads(db.holders)[0u64].roots.streams,
-            )
-            let stamp = prepare_turn_streams(rows, mut streams, pages.holder_next_node(db.holders))?
-            let publication = prepare_turn_follower(db, streams, stamp)
-            Ok((take streams, stamp, take publication))
-        },
-    )
-    let (take streams, stamp, take publication) = match take prepared {
-        Ok(take ready) => take ready,
-        Error(take problem) => {
-            restore_turn_streams(mut db.turn_batch, take rows, slots)
-            return Error(take problem)
-        },
+    let prepared = if list.is_empty(db.turn_batch.stream_edits) && !db.turn_batch.follower_dirty {
+        None
+    } else {
+        Some(
+            manifest.disk_allocation(
+                scoped fn() -> Result[(pages.PageTree, u64, CommitPublication), Error] {
+                    let mut streams = pages.share_page_tree(
+                        pages.holder_heads(db.holders)[0u64].roots.streams,
+                    )
+                    let stamp = prepare_turn_streams(
+                        db.turn_batch,
+                        mut streams,
+                        pages.holder_next_node(db.holders),
+                    )?
+                    let publication = prepare_turn_follower(db, streams, stamp)
+                    Ok((take streams, stamp, take publication))
+                },
+            )?,
+        )
     }
     let dir_journal = db.turn_batch.dir_journal
     let staged_frames = db.turn_batch.staged_frames
@@ -228,15 +222,17 @@ fn flush_turn_batch_inner(
             )
         }
     }
-    pages.edit_head_streams(
-        mut db.holders,
-        0u64,
-        scoped fn(mut tree: pages.PageTree) {
-            tree.root = arc.share(streams.root)
-        },
-    )
-    pages.set_next_node(mut db.holders, stamp)
-    record_commit_follower(mut db, take publication)
+    if let Some((take streams, stamp, take publication)) = take prepared {
+        pages.edit_head_streams(
+            mut db.holders,
+            0u64,
+            scoped fn(mut tree: pages.PageTree) {
+                tree.root = arc.share(streams.root)
+            },
+        )
+        pages.set_next_node(mut db.holders, stamp)
+        record_commit_follower(mut db, take publication)
+    }
     map.clear(mut db.turn_batch.stream_index)
     list.clear(mut db.turn_batch.stream_edits)
     list.clear(mut db.turn_batch.stream_entries)
@@ -266,62 +262,61 @@ fn flush_turn_batch_inner(
     Ok(())
 }
 
-// The slots of the turn's edits in key order, and room for that many rows.
-fn turn_stream_order(tb: TurnBatch) -> Result[(pages.DataRows, List[u64]), Capacity] {
+// The reducer borrows the turn's final edits. A refused flush leaves the whole
+// turn in place. Only the prefix of headers, claims and control rows needs sorting.
+fn prepare_turn_streams(
+    tb: TurnBatch,
+    mut streams: pages.PageTree,
+    stamp: u64,
+) -> Result[u64, Error] {
     let count = list.len(tb.stream_edits)
-    let mut rows = pages.new_data_rows()
-    list.try_reserve(mut rows.rest, int.saturating_sub(count, 2u64))?
-    let mut slots: List[u64] = list.new()
-    list.try_reserve(mut slots, count)?
+    if count == 0u64 {
+        return Ok(stamp)
+    }
+    let mut prefix: List[u64] = list.new()
+    types.capacity(list.try_reserve(mut prefix, map.len(tb.stream_index)))?
     for (_, slot) in tb.stream_index {
-        list.push(mut slots, slot)
+        list.push(mut prefix, slot)
     }
     list.sort(
-        mut slots,
+        mut prefix,
         scoped fn(a: u64, b: u64) -> Order {
             list.compare_bytes(tb.stream_edits[a].key, tb.stream_edits[b].key)
         },
     )
-    for entry in tb.stream_entries {
-        list.push(mut slots, entry / 2u64)
+    let edit_at = scoped fn(
+        _unused: (),
+        i: u64,
+        visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
+    ) -> Result[(), page_layout.Error] {
+        let slot = if i < list.len(prefix) {
+            prefix[i]
+        } else {
+            tb.stream_entries[i - list.len(prefix)] / 2u64
+        }
+        let op = view tb.stream_edits[slot]
+        let value: Option[(View[Bytes], Option[View[Arc[Bytes]]])] = match view op.value {
+            Some(PageValue(raw)) => Some((raw, None)),
+            Some(BlobBody(raw)) => Some((view raw, Some(raw))),
+            Some(PendingChunk(raw)) => Some((view raw, Some(raw))),
+            Some(SealedChunk(chunk)) => Some((view chunk.stored, Some(view chunk.stored))),
+            Some(PageSpan(_, _)) => fail("store: stream edit cannot reference a table arena"),
+            None => None,
+        }
+        visit(page_layout.SourceEdit(key: view op.key, value, prior: None))
     }
-    Ok((take rows, take slots))
-}
-
-fn take_turn_streams(
-    mut tb: TurnBatch,
-    take room: pages.DataRows,
-    slots: List[u64],
-) -> pages.DataRows {
-    let mut rows = take room
-    for slot in slots {
-        let vacant = format.DataOp(key: list.new(), value: None, trim: None, prior: None)
-        pages.push_data_row(mut rows, list.set(mut tb.stream_edits, slot, take vacant))
-    }
-    take rows
-}
-
-fn restore_turn_streams(mut tb: TurnBatch, take taken: pages.DataRows, slots: List[u64]) {
-    let mut rows = take taken
-    for i in 0u64 .. list.len(slots) {
-        tb.stream_edits[slots[i]] = pages.take_data_row(mut rows, i)
-    }
-}
-
-fn prepare_turn_streams(
-    rows: pages.DataRows,
-    mut streams: pages.PageTree,
-    stamp: u64,
-) -> Result[u64, Error] {
-    if pages.data_row_count(rows) == 0u64 {
-        return Ok(stamp)
-    }
-    let order = types.capacity(pages.data_order(rows))?
     let mut next_stamp = catalog.stamp_after(stamp)?
-    let planned = txn.plan_stream_pages(streams, rows, order, mut next_stamp)?
-    let mut reserve = page_layout.empty_inline_reserve()
-    types.capacity(txn.reserve_stream_pages(mut streams, planned, mut reserve))?
-    txn.install_stream_pages(mut streams, planned, mut reserve, rows)
+    pages
+        .page_result(page_layout.apply_sorted_source(
+        mut streams.root,
+        (),
+        edit_at,
+        0u64,
+        count,
+        streams.inline,
+        mut next_stamp,
+    ))?
+    pages.canonical_tree(mut streams)?
     Ok(next_stamp - 1u64)
 }
 
@@ -787,15 +782,11 @@ pub fn serve_ordered_in_turn(
             return Ok(TurnBusy)
         }
     }
-    if db.turn_batch.call_text != entry {
-        db.turn_batch.call_key = txn.window_call_key(entry)
-        db.turn_batch.call_text = clone(entry)
-    }
-    let call_key = clone(db.turn_batch.call_key)
     if reply_max > types.FORMAT_VALUE_MAX {
         return Ok(TurnBusy)
     }
-    let maximum = txn.window_entry_charge(stream, list.len(call_key), reply_max)
+    let key_size = order.min(list.len(entry), txn.WINDOW_CALL_KEY_MAX)
+    let maximum = txn.window_entry_charge(stream, key_size, reply_max)
     let limits = db.call_streams.window_limits
     let mut trims: List[txn.StreamTrim] = list.new()
     let mut cursor = header.cursor
@@ -895,6 +886,11 @@ pub fn serve_ordered_in_turn(
     } else {
         None
     }
+    if db.turn_batch.call_text != entry {
+        db.turn_batch.call_key = txn.window_call_key(entry)
+        db.turn_batch.call_text = clone(entry)
+    }
+    let call_key = replace(mut db.turn_batch.call_key, list.new())
     let mut step = run_ordered_in_turn_once(
         mut db,
         stream,
@@ -910,6 +906,7 @@ pub fn serve_ordered_in_turn(
         take span,
         body,
     )
+    db.turn_batch.call_key = take call_key
     // Exact n_e boundary parity: if conservative stream_copy_bound caused OutOfBytes
     // inside TurnBatch, flush 1..k-1 and re-run call k on exact plan_inline_draft.
     if let OrderedRetryExact = view step {
@@ -919,6 +916,7 @@ pub fn serve_ordered_in_turn(
         } else {
             None
         }
+        let call_key = replace(mut db.turn_batch.call_key, list.new())
         step = run_ordered_in_turn_once(
             mut db,
             stream,
@@ -934,6 +932,7 @@ pub fn serve_ordered_in_turn(
             take retry_span,
             body,
         )
+        db.turn_batch.call_key = take call_key
     }
     match take step {
         OrderedDone(take result) => take result,
