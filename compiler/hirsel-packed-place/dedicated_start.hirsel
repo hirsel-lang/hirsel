@@ -234,14 +234,25 @@ fn services(mut data: Bytes, cores: u64, mask: u64, places: Option[String]) {
     list.push(mut data, b'}')
 }
 
+type ExecBase {
+    carried: Bytes,
+    pin: Bytes,
+}
+
+// `approvals` is what `hcompiler.native.approval_record` gives (merged across all Exec bases),
+// or None where the program's shell does not check its images at startup.
+type ExecBindings {
+    bases: List[ExecBase],
+    approvals: Option[Bytes],
+}
+
+type StartupBinding = Plain
+    | RecipeExec(ExecBindings)
+    | InstalledPublication(install: PublicationInstall, compiler_id: Inline[u8, 32])
+
 type StartupOptions {
-    mode: EntryMode,
     allowance: Option[u64],
-    source: Option[Inline[u8, 32]],
-    guest: Option[Inline[u8, 32]],
-    compiler_id: Inline[u8, 32],
-    // Each Exec grant's binding base and the digest of the policy in it.
-    exec_bases: List[ExecBase],
+    binding: StartupBinding,
 }
 
 fn startup(
@@ -251,11 +262,13 @@ fn startup(
     options: StartupOptions,
 ) -> Result[Startup, String] {
     let place = option.is_some(proc_entry.activation)
-    let installed = if let Publication(p) = view options.mode {
-        publication_grants(launch, p)?
-        true
-    } else {
-        false
+    let has_exec_binding = match view options.binding {
+        InstalledPublication(install: p, ..) => {
+            publication_grants(launch, p)?
+            true
+        },
+        RecipeExec(bindings) => !list.is_empty(bindings.bases),
+        Plain => false,
     }
     let plan = admit_serving.launch_plan(
         launch,
@@ -266,7 +279,7 @@ fn startup(
             _: String,
             values: List[String],
         ) -> Result[(), String] {
-            if (installed || !list.is_empty(options.exec_bases)) && kind == launch_grant.Exec {
+            if has_exec_binding && kind == launch_grant.Exec {
                 return Ok(())
             }
             if kind == launch_grant.Net {
@@ -350,7 +363,7 @@ fn startup(
                     list.push(mut creds, clone(p.values[1]))
                 }
             },
-            13 if installed || !list.is_empty(options.exec_bases) => {},
+            13 if has_exec_binding => {},
             11 => {
                 list.push(mut secrets, clone(p.name))
                 list.push(mut secrets, "")
@@ -446,32 +459,34 @@ fn startup(
         imported_role(mut o, base + 168, "hirsel_core_os_env_ops", KitOps)
     }
     pointer(mut o, base + 216, revision)
-    if let Publication(p) = view options.mode {
-        for g in launch.grants {
-            if g.kind == 13 {
-                publication_engine(mut o, base, g, p.policy)
+    match view options.binding {
+        InstalledPublication(install: p, ..) => {
+            for g in launch.grants {
+                if g.kind == 13 {
+                    publication_engine(mut o, base, g, p.policy)
+                }
             }
-        }
-    }
-    if !list.is_empty(options.exec_bases) {
-        exec_bindings(mut o, base, launch, options.exec_bases)?
+        },
+        RecipeExec(bindings) => {
+            if !list.is_empty(bindings.bases) {
+                exec_bindings(mut o, base, launch, bindings)?
+            }
+        },
+        Plain => {},
     }
     if mask & (1u64 << 15) != 0 {
         let grant = align_words(mut o.data)
         list.fill(mut o.data, 8, 0u8)
         imported(mut o, grant, "hirsel_core_os_compiler_table")
-        for pin in [options.source, options.guest] {
-            if let Some(hash) = pin {
-                put_hash(mut o.data, hash)
-            } else {
-                list.fill(mut o.data, 32, 0u8)
-            }
-        }
-        if let Publication(p) = view options.mode {
+        if let InstalledPublication(install: p, compiler_id) = view options.binding {
+            put_hash(mut o.data, p.source_pin)
+            put_hash(mut o.data, p.guest_pin)
             let Some(site) = view proc_entry.publication else {
                 return Error("missing publication entry")
             }
-            publication_grant(mut o, grant, options.compiler_id, p, site)?
+            publication_grant(mut o, grant, compiler_id, p, site)?
+        } else {
+            list.fill(mut o.data, 64, 0u8)
         }
         pointer(mut o, base + 232, grant)
     }
@@ -532,22 +547,61 @@ fn exec_request(g: admission.publication.Grant) -> String {
     take names
 }
 
-// `approvals` is what `hcompiler.native.approval_record` gives, or None where the program's shell
-// does not check its images at startup.
-type ExecBase {
-    carried: Bytes,
-    pin: Bytes,
-    approvals: Option[Bytes],
+const approval_flag: String = "--hirsel-exec="
+
+fn approval_record_parts(raw: Bytes) -> Result[(u32, u64), String] {
+    if list.len(raw) < 4 {
+        return Error("malformed Exec approval record")
+    }
+    let count: u32 = list.word_le(raw, 0)
+    let mut at = 4u64
+    for _ in 0u64 .. int.widen(count) {
+        if at + 4 > list.len(raw) {
+            return Error("malformed Exec approval record")
+        }
+        at += 4
+        for _ in 0u64 .. 3 {
+            if at + 4 > list.len(raw) {
+                return Error("malformed Exec approval record")
+            }
+            let len: u64 = int.widen(list.word_le::[u32](raw, at))
+            at += 4
+            if at + len > list.len(raw) {
+                return Error("malformed Exec approval record")
+            }
+            at += len
+        }
+    }
+    Ok((count, at))
 }
 
-const approval_flag: String = "--hirsel-exec="
+fn merge_approval_records(a: Bytes, b: Bytes) -> Result[Bytes, String] {
+    let (count_a, end_a) = approval_record_parts(a)?
+    let (count_b, end_b) = approval_record_parts(b)?
+    let trailer_a = list.slice(a, end_a, list.len(a))
+    let trailer_b = list.slice(b, end_b, list.len(b))
+    if trailer_a != trailer_b {
+        return Error("incompatible Exec approval record trailers")
+    }
+    let total: u64 = int.widen(count_a) + int.widen(count_b)
+    if total > 0xffffffffu64 {
+        return Error("Exec approval record count overflow")
+    }
+    let mut out: Bytes = list.with_capacity(end_a + (end_b - 4) + list.len(trailer_a))
+    put_u32(mut out, int.narrow(total))
+    list.append(mut out, list.slice(a, 4, end_a))
+    list.append(mut out, list.slice(b, 4, end_b))
+    list.append(mut out, trailer_a)
+    Ok(take out)
+}
 
 fn exec_bindings(
     mut o: Object,
     base: u64,
     launch: admission.publication.Launch,
-    bases: List[ExecBase],
+    bindings: ExecBindings,
 ) -> Result[(), String] {
+    let bases = view bindings.bases
     // The entry code compares argv[1] with the flag and request that the first row points into,
     // and writes the refusal named just before the table when they differ.
     let refusal = align_words(mut o.data)
@@ -599,7 +653,7 @@ fn exec_bindings(
     config_word(mut o, refusal, 8, string.byte_len(unapproved))
     list.append(mut strings, string.as_bytes(unapproved))
     at += string.byte_len(unapproved)
-    if let Some(record) = view bases[0].approvals {
+    if let Some(record) = view bindings.approvals {
         // Bit 54 has the shell check the images in the record that the words after the row give.
         let mask = list.word_le::[u64](o.data, base + 40)
         config_word(mut o, base, 40, mask | (1u64 << 54))
