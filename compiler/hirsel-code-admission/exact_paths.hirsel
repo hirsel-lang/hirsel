@@ -2,39 +2,55 @@
 // name, so equal names do not prove equal storage. These paths keep the
 // index value and stop at anything whose target is not fixed: a block
 // parameter or a loaded pointer other than an owning box is its own root.
+type ExactRoot: plain + key =
+    ExactSlot(u64)
+    | ExactValue(u64)
+
+type ExactNode: plain + key =
+    ExactRootNode(ExactRoot)
+    | ExactAt(parent: u64, step: PathStep)
+
 type ExactPaths {
-    steps: List[Projection],
+    steps: List[ExactNode],
     depths: List[u64],
-    ids: Map[Projection, u64],
+    ids: Map[ExactNode, u64],
     of: List[u64],
 }
 
 const NO_PATH: u64 = 0xffffffffffffffff
 
-fn exact_step(
-    mut e: ExactPaths,
-    parent: u64,
-    tag: u8,
-    x: u32,
-    y: u32,
-    mut d: Debit,
-) -> Result[u64, AdmissionError] {
-    let step = Projection(parent: parent, tag: tag, x: x, y: y)
-    if let Some(id) = map.get(e.ids, step) {
+fn exact_parent(e: ExactPaths, id: u64) -> Option[u64] {
+    match e.steps[id] {
+        ExactRootNode(_) => None,
+        ExactAt(parent: p, ..) => Some(p),
+    }
+}
+
+fn exact_intern(mut e: ExactPaths, node: ExactNode, depth: u64, mut d: Debit) -> Result[u64, AdmissionError] {
+    if let Some(id) = map.get(e.ids, node) {
         return Ok(id)
     }
     let id = list.len(e.steps)
     row(mut d, id, 33)?
     charge(mut d, 64)?
-    let depth = if tag == 255 {
-        0u64
-    } else {
-        e.depths[parent] + 1
-    }
-    map.insert(mut e.ids, step, id)
-    list.push(mut e.steps, step)
+    map.insert(mut e.ids, node, id)
+    list.push(mut e.steps, node)
     list.push(mut e.depths, depth)
     Ok(id)
+}
+
+fn exact_root(mut e: ExactPaths, root: ExactRoot, mut d: Debit) -> Result[u64, AdmissionError] {
+    exact_intern(mut e, ExactRootNode(root), 0u64, mut d)
+}
+
+fn exact_step(
+    mut e: ExactPaths,
+    parent: u64,
+    step: PathStep,
+    mut d: Debit,
+) -> Result[u64, AdmissionError] {
+    let depth = e.depths[parent] + 1
+    exact_intern(mut e, ExactAt(parent: parent, step: step), depth, mut d)
 }
 
 fn exact_extend_fields(
@@ -48,7 +64,7 @@ fn exact_extend_fields(
     }
     let mut here = base
     for step in path {
-        here = exact_step(mut e, here, 1, step, 0, mut d)?
+        here = exact_step(mut e, here, StepField(step), mut d)?
     }
     Ok(here)
 }
@@ -83,7 +99,7 @@ fn exact_paths(
         if derived[v] != 0 {
             continue
         }
-        let root = exact_step(mut e, v, 255, 1, 0, mut d)?
+        let root = exact_root(mut e, ExactValue(v), mut d)?
         e.of[v] = root
     }
     let mut changed = true
@@ -96,7 +112,7 @@ fn exact_paths(
             let a = view b.addresses[i]
             let base = view a.refs[0]
             let mut here = if base.kind == SlotRef {
-                exact_step(mut e, int.widen(base.id), 255, 0, 0, mut d)?
+                exact_root(mut e, ExactSlot(int.widen(base.id)), mut d)?
             } else {
                 e.of[local_id(b, base)]
             }
@@ -106,20 +122,8 @@ fn exact_paths(
             let mut at = base.end
             let count = number(raw, mut at)?
             for _ in 0u64 .. count {
-                let t = byte(raw, mut at)?
-                let x: u32 = if t == 0 {
-                    0u32
-                } else if t == 6 {
-                    int.widen(byte(raw, mut at)?)
-                } else {
-                    index(raw, mut at)?
-                }
-                let y = if t == 2 {
-                    index(raw, mut at)?
-                } else {
-                    0u32
-                }
-                here = exact_step(mut e, here, t, x, y, mut d)?
+                let step = decode_path_step(raw, mut at)?
+                here = exact_step(mut e, here, step, mut d)?
             }
             e.of[n + i] = here
             changed = true
@@ -137,7 +141,7 @@ fn exact_paths(
             let to = if inst.opcode == 18 {
                 src
             } else {
-                exact_step(mut e, src, 0, 0, 0, mut d)?
+                exact_step(mut e, src, StepDeref, mut d)?
             }
             e.of[v] = to
             changed = true
@@ -158,33 +162,43 @@ fn apart_places(e: ExactPaths, one: u64, two: u64) -> bool {
     let mut c = two
     let mut apart = false
     while e.depths[a] > e.depths[two] {
-        a = e.steps[a].parent
+        let Some(p) = exact_parent(e, a) else { return false }
+        a = p
     }
     while e.depths[c] > e.depths[one] {
-        c = e.steps[c].parent
+        let Some(p) = exact_parent(e, c) else { return false }
+        c = p
     }
     while a != c {
-        let s = e.steps[a]
-        let z = e.steps[c]
         // Different roots may still reach one object.
-        if s.tag == 255 || z.tag == 255 {
+        let ExactAt(parent: pa, step: sa) = e.steps[a] else {
+            return false
+        }
+        let ExactAt(parent: pc, step: sc) = e.steps[c] else {
             return false
         }
         // The walk goes up, so a step that says nothing about the
         // storage above it also voids what was learned below it.
-        if s.tag != z.tag || (s.tag != 0 && s.tag != 1 && s.tag != 2 && s.tag != 3) {
-            apart = false
-        } else if s.tag == 1 && s.x != z.x {
-            apart = true
-        } else if s.tag == 2 {
-            if s.x != z.x {
+        match (sa, sc) {
+            (StepField(fa), StepField(fc)) => {
+                if fa != fc {
+                    apart = true
+                }
+            },
+            (StepCase(ca, fa), StepCase(cc, fc)) => {
+                if ca != cc {
+                    apart = false
+                } else if fa != fc {
+                    apart = true
+                }
+            },
+            (StepDeref, StepDeref) | (StepIndex(_), StepIndex(_)) => {},
+            _ => {
                 apart = false
-            } else if s.y != z.y {
-                apart = true
-            }
+            },
         }
-        a = s.parent
-        c = z.parent
+        a = pa
+        c = pc
     }
     apart
 }
@@ -199,8 +213,9 @@ fn spares_header(e: ExactPaths, target: u64, carrier: u64) -> bool {
     let mut at = target
     let mut inside = false
     while e.depths[at] > e.depths[carrier] {
-        inside = e.steps[at].tag == 0
-        at = e.steps[at].parent
+        let ExactAt(parent: p, step: s) = e.steps[at] else { break }
+        inside = s == StepDeref
+        at = p
     }
     (inside && at == carrier) || apart_places(e, target, carrier)
 }
@@ -215,8 +230,9 @@ fn spares_case(e: ExactPaths, target: u64, place: u64) -> bool {
     let mut at = target
     let mut payload = false
     while e.depths[at] > e.depths[place] {
-        payload = e.steps[at].tag == 2
-        at = e.steps[at].parent
+        let ExactAt(parent: p, step: s) = e.steps[at] else { break }
+        payload = match s { StepCase(_, _) => true, _ => false }
+        at = p
     }
     (payload && at == place) || spares_header(e, target, place)
 }
@@ -233,10 +249,11 @@ fn covers_place(e: ExactPaths, target: u64, place: u64) -> bool {
     }
     while e.depths[at] > e.depths[want] {
         // Storage behind a pointer is not part of what holds the pointer.
-        if e.steps[at].tag == 0 {
+        let ExactAt(parent: p, step: s) = e.steps[at] else { return false }
+        if s == StepDeref {
             return false
         }
-        at = e.steps[at].parent
+        at = p
     }
     at == want
 }

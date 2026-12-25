@@ -1,11 +1,36 @@
-// Intern paths by parent and projection. An address formed in several
-// instructions and the same projection written inline name one place.
-type Projection: key {
-    parent: u64,
-    tag: u8,
-    x: u32,
-    y: u32,
+// Wire projection step in a CoreIR address (tags 0..=6).
+type PathStep: plain + key =
+    StepDeref
+    | StepField(u32)
+    | StepCase(u32, u32)
+    | StepIndex(u32)
+    | StepElement(u32)
+    | StepByteOffset(u32)
+    | StepSeqWord(u8)
+
+fn decode_path_step(raw: Bytes, mut at: u64) -> Result[PathStep, AdmissionError] {
+    match byte(raw, mut at)? {
+        0 => Ok(StepDeref),
+        1 => Ok(StepField(index(raw, mut at)?)),
+        2 => {
+            let c = index(raw, mut at)?
+            let f = index(raw, mut at)?
+            Ok(StepCase(c, f))
+        },
+        3 => Ok(StepIndex(index(raw, mut at)?)),
+        4 => Ok(StepElement(index(raw, mut at)?)),
+        5 => Ok(StepByteOffset(index(raw, mut at)?)),
+        6 => Ok(StepSeqWord(byte(raw, mut at)?)),
+        _ => Error(Malformed("unknown Step tag")),
+    }
 }
+
+// Intern direct projections below a local slot (no dereference or dynamic
+// index). An address formed in several instructions and the same projection
+// written inline name one place.
+type SlotNode: plain + key =
+    SlotRoot(u64)
+    | SlotAt(parent: u64, step: PathStep)
 
 type LocalPlace {
     storage: CarrierAccess,
@@ -47,7 +72,7 @@ type Places {
     borrowers: List[u64],
     loan_count: u64,
     cols: u64,
-    paths: List[Projection],
+    paths: List[SlotNode],
     roots: List[u64],
     addresses: List[LocalPlace],
 }
@@ -55,8 +80,7 @@ type Places {
 fn place_contains(p: Places, parent: u64, child: u64) -> bool {
     let mut at = child
     while at > parent {
-        let next = p.paths[at].parent
-        if at == next { return false }
+        let SlotAt(parent: next, ..) = p.paths[at] else { return false }
         at = next
     }
     at == parent
@@ -65,17 +89,27 @@ fn place_contains(p: Places, parent: u64, child: u64) -> bool {
 fn show_place(p: Places, node: u64) -> String {
     let mut at = node
     let mut path: List[u64] = list.new()
-    while p.paths[at].parent != at {
-        list.push(mut path, at)
-        at = p.paths[at].parent
+    let mut root = at
+    loop {
+        match p.paths[at] {
+            SlotAt(parent: next, ..) => {
+                list.push(mut path, at)
+                at = next
+            },
+            SlotRoot(s) => {
+                root = s
+                break
+            },
+        }
     }
-    let mut out = "s\(at)"
+    let mut out = "s\(root)"
     while let Some(i) = list.pop(mut path) {
-        let part = view p.paths[i]
-        match part.tag {
-            1 => string.push(mut out, ".\(part.x)"),
-            2 => string.push(mut out, ".case\(part.x).\(part.y)"),
-            _ => string.push(mut out, ".seq\(part.x)"),
+        let SlotAt(step: part, ..) = p.paths[i] else { continue }
+        match part {
+            StepField(x) => string.push(mut out, ".\(x)"),
+            StepCase(c, f) => string.push(mut out, ".case\(c).\(f)"),
+            StepSeqWord(w) => string.push(mut out, ".seq\(w)"),
+            _ => {},
         }
     }
     take out
@@ -96,11 +130,14 @@ fn projected_row(raw: Bytes, m: Module, b: LocalBody, base: Reference) -> Result
     Ok(None)
 }
 
-fn field_projection(raw: Bytes, m: Module, ty: u32, step: Projection, f: u64, a: u64, mut item: LocalPlace) -> Result[Option[u32], AdmissionError] {
+fn field_projection(raw: Bytes, m: Module, ty: u32, step: PathStep, f: u64, a: u64, mut item: LocalPlace) -> Result[Option[u32], AdmissionError] {
     let row = view m.tables.shapes[int.widen(ty)]
-    let c: u64 = if step.tag == 1 { 0u64 } else { int.widen(step.x) }
-    let field: u64 = if step.tag == 1 { int.widen(step.x) } else { int.widen(step.y) }
-    if row.is_variant != (step.tag == 2) || c >= list.len(row.cases) || field >= row.cases[c].end-row.cases[c].start {
+    let (is_var, c, field): (bool, u64, u64) = match step {
+        StepField(x) => (false, 0u64, int.widen(x)),
+        StepCase(cc, y) => (true, int.widen(cc), int.widen(y)),
+        _ => return Error(InvalidCoreIr("f\(f): a\(a): t\(ty) has no such field")),
+    }
+    if row.is_variant != is_var || c >= list.len(row.cases) || field >= row.cases[c].end-row.cases[c].start {
         return Error(InvalidCoreIr("f\(f): a\(a): t\(ty) has no such field"))
     }
     let start = row.field_ranges[row.cases[c].start+field].start
@@ -295,10 +332,10 @@ fn deref_kind(raw: Bytes, m: Module, kind: At, f: u64, i: u64, mut hold: Hold) -
     }
 }
 
-fn declared_field_kind(raw: Bytes, m: Module, t: u32, tag: u8, case: u64, field: u64, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
+fn declared_field_kind(raw: Bytes, m: Module, t: u32, is_var: bool, case: u64, field: u64, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
     let row = view m.tables.shapes[int.widen(t)]
-    let c: u64 = if tag == 1 { 0u64 } else { case }
-    if row.is_variant != (tag == 2) || c >= list.len(row.cases) || field >= row.cases[c].end - row.cases[c].start {
+    let c: u64 = if !is_var { 0u64 } else { case }
+    if row.is_variant != is_var || c >= list.len(row.cases) || field >= row.cases[c].end - row.cases[c].start {
         return Error(InvalidCoreIr("f\(f): a\(i): t\(t) has no such field"))
     }
     field_kind(raw, m, row.field_ranges[row.cases[c].start + field], mut hold)
@@ -328,27 +365,31 @@ fn field_end(raw: Bytes, start: u64) -> Result[u64, AdmissionError] {
     }
 }
 
-fn field_step(raw: Bytes, m: Module, kind: At, tag: u8, x: u32, y: u32, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
-    let field: u64 = if tag == 1 { int.widen(x) } else { int.widen(y) }
+fn field_step(raw: Bytes, m: Module, kind: At, step: PathStep, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
+    let (is_var, case_id, x, field): (bool, u64, u32, u64) = match step {
+        StepField(ff) => (false, 0u64, ff, int.widen(ff)),
+        StepCase(cc, ff) => (true, int.widen(cc), cc, int.widen(ff)),
+        _ => return Error(InvalidCoreIr("f\(f): a\(i): field step on a place that holds no record")),
+    }
     match kind {
-        AtDecl(t) => declared_field_kind(raw, m, t, tag, int.widen(x), field, f, i, mut hold),
+        AtDecl(t) => declared_field_kind(raw, m, t, is_var, case_id, field, f, i, mut hold),
         // Allocation sets the count, and only share, release and unwrap use it.
-        AtNode(t) => if tag == 1 && field == 1 { kind_of(raw, m, t) }
+        AtNode(t) => if !is_var && field == 1 { kind_of(raw, m, t) }
             else { Error(InvalidCoreIr("f\(f): a\(i): counted node payload is field 1")) },
-        AtEnv(t) => if tag == 1 && field == 1 { Ok(AtDecl(t)) }
+        AtEnv(t) => if !is_var && field == 1 { Ok(AtDecl(t)) }
             else { Error(InvalidCoreIr("f\(f): a\(i): environment payload is field 1")) },
         // A map keeps its entries, then one count, then a byte for each entry.
-        AtStorage(start, _) if tag == 1 && raw[start] == 13 && field == 1 => Ok(AtWord(9)),
-        AtStorage(start, end) if tag == 1 && raw[start] != 3 => Ok(AtRegion(start, end, x)),
+        AtStorage(start, _) if !is_var && raw[start] == 13 && field == 1 => Ok(AtWord(9)),
+        AtStorage(start, end) if !is_var && raw[start] != 3 => Ok(AtRegion(start, end, x)),
         AtEntry(start, end) => {
-            if tag != 1 || field > 2 { return Error(InvalidCoreIr("f\(f): a\(i): a map entry has only fields 0 to 2")) }
+            if is_var || field > 2 { return Error(InvalidCoreIr("f\(f): a\(i): a map entry has only fields 0 to 2")) }
             if field == 0 { return Ok(AtWord(9)) }
             let cut = field_end(raw, start + 1)?
             field_kind(raw, m, if field == 1 { Span(start: start + 1, end: cut) } else { Span(start: cut, end: end) }, mut hold)
         },
         // The one word of a box, a counted value or a handle is its field 0.
-        AtBoxed(_, _) | AtCounted(_, _) if tag == 1 && field == 0 => Ok(clone(kind)),
-        AtField(start, _) if tag == 1 && field == 0 && raw[start] == 12 => Ok(clone(kind)),
+        AtBoxed(_, _) | AtCounted(_, _) if !is_var && field == 0 => Ok(clone(kind)),
+        AtField(start, _) if !is_var && field == 0 && raw[start] == 12 => Ok(clone(kind)),
         AtOpaque => Ok(AtOpaque),
         _ => Error(InvalidCoreIr("f\(f): a\(i): field step on a place that holds no record")),
     }
@@ -541,11 +582,11 @@ fn walked_address(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Lo
     let mut at = base.end
     let count = number(raw, mut at)?
     for j in 0u64 .. count {
-        let t = byte(raw, mut at)?
+        let step = decode_path_step(raw, mut at)?
         // A view freezes what a box holds along with the box. Dereferencing
         // a cell starts a new permission domain at the payload.
         let boxed = item.box_row
-        if t == 0 && option.is_some(boxed) {
+        if step == StepDeref && option.is_some(boxed) {
             let cell = match kind { AtBoxed(tag, _) => tag == source.recipe_operations.CELL_NODE, _ => false }
             if cell { item.barrier = true }
             if cell || item.storage != ViewStorage { item.storage = OwningStorage }
@@ -557,52 +598,64 @@ fn walked_address(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Lo
         item.data_word = false
         item.len_word = false
         item.cap_word = false
-        if t == 0 {
-            item.indirect = true
-            item.element = false
-            ty = boxed
-            kind = if handle { AtOpaque } else { deref_kind(raw, m, kind, f, i, mut item.hold)? }
-            item.within = item.hold
-            continue
-        }
-        let x: u32 = if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
-        if j == 0 && t == 1 && x == 1 && base.kind == ValueRef {
-            item.payload = counted_node(raw, m, b, base.id)
-        }
-        item.data_word = t == 6 && x == 0
-        item.len_word = t == 6 && x == 1
-        item.cap_word = t == 6 && x == 2
-        let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
-        if t >= 3 && t <= 5 {
-            ty = None
-            let mut into = if t == 3 { unwrapped(raw, m, kind, mut item.hold)? } else { kind }
-            if t == 5 {
-                let literal = if j == 0 { static_base(raw, m, b, base) } else { None }
-                if let Some(id) = literal { into = AtStatic(id) }
-                else {
-                    let whole = unwrapped(raw, m, kind, mut item.hold)?
-                    if byte_array(raw, whole) || carrier_storage(whole) { into = whole }
+        match step {
+            StepDeref => {
+                item.indirect = true
+                item.element = false
+                ty = boxed
+                kind = if handle { AtOpaque } else { deref_kind(raw, m, kind, f, i, mut item.hold)? }
+                item.within = item.hold
+            },
+            StepIndex(x) | StepElement(x) | StepByteOffset(x) => {
+                let t: u8 = match step { StepIndex(_) => 3u8, StepElement(_) => 4u8, _ => 5u8 }
+                ty = None
+                let mut into = if t == 3 { unwrapped(raw, m, kind, mut item.hold)? } else { kind }
+                if t == 5 {
+                    let literal = if j == 0 { static_base(raw, m, b, base) } else { None }
+                    if let Some(id) = literal { into = AtStatic(id) }
+                    else {
+                        let whole = unwrapped(raw, m, kind, mut item.hold)?
+                        if byte_array(raw, whole) || carrier_storage(whole) { into = whole }
+                    }
                 }
-            }
-            if carrier_storage(into) { item.element = true }
-            storage_step(raw, m, layouts, a, into, t, x, j+1 == count, f, i, mut steps, mut d)?
-            kind = if t == 5 { place_base(raw, m, a.place_at)? } else { index_step(raw, m, into, t, f, i, mut item.hold)? }
-            item.within = item.hold
-            continue
+                if carrier_storage(into) { item.element = true }
+                storage_step(raw, m, layouts, a, into, t, x, j+1 == count, f, i, mut steps, mut d)?
+                kind = if t == 5 { place_base(raw, m, a.place_at)? } else { index_step(raw, m, into, t, f, i, mut item.hold)? }
+                item.within = item.hold
+            },
+            StepSeqWord(w) => {
+                item.data_word = w == 0
+                item.len_word = w == 1
+                item.cap_word = w == 2
+                ty = None
+                kind = header_word(raw, m, kind, int.widen(w), f, i, mut item.hold)?
+                item.within = item.hold
+            },
+            StepField(x) => {
+                if j == 0 && x == 1 && base.kind == ValueRef {
+                    item.payload = counted_node(raw, m, b, base.id)
+                }
+                if let AtStorage(start, _) = kind {
+                    if x == 1 && raw[start] == 13 {
+                        row(mut d, list.len(steps), 48)?
+                        list.push(mut steps, StorageStep(address: int.truncate(i), offset: int.truncate(j), last: false, tested: false, carried: true,
+                            part: MAP_COUNT, bytes: false, width: 8, limit: 0, unit: 1))
+                    }
+                }
+                if let Some(id) = ty {
+                    ty = field_projection(raw, m, id, step, f, i, mut item)?
+                }
+                kind = field_step(raw, m, kind, step, f, i, mut item.hold)?
+                item.within = around
+            },
+            StepCase(_, _) => {
+                if let Some(id) = ty {
+                    ty = field_projection(raw, m, id, step, f, i, mut item)?
+                }
+                kind = field_step(raw, m, kind, step, f, i, mut item.hold)?
+                item.within = around
+            },
         }
-        if let AtStorage(start, _) = kind {
-            if t == 1 && x == 1 && raw[start] == 13 {
-                row(mut d, list.len(steps), 48)?
-                list.push(mut steps, StorageStep(address: int.truncate(i), offset: int.truncate(j), last: false, tested: false, carried: true,
-                    part: MAP_COUNT, bytes: false, width: 8, limit: 0, unit: 1))
-            }
-        }
-        let step = Projection(parent: 0, tag: t, x: x, y: y)
-        if let Some(id) = ty {
-            ty = if t == 6 { None } else { field_projection(raw, m, id, step, f, i, mut item)? }
-        }
-        kind = if t == 6 { header_word(raw, m, kind, x, f, i, mut item.hold)? } else { field_step(raw, m, kind, t, x, y, f, i, mut item.hold)? }
-        item.within = if t == 6 { item.hold } else { around }
     }
     let stated = storage_type(raw, a.place_at)?
     if !handle && agrees(raw, m, clone(kind), clone(stated), f, i, mut item.hold)? == Viewed {
@@ -635,10 +688,10 @@ fn local_places(raw: Bytes, m: Module, b: LocalBody, sig: SignatureRow, f: u64, 
     let n = list.len(b.slots)
     charge(mut d, list.len(b.addresses)*48)?
     let mut p = Places(memory: empty_memory(), escapes: list.new(), readers: list.new(), captures: list.new(), nodes: list.new(), regions: list.new(), carries: false, unwraps: map.new(), lenders: list.new(), borrowers: list.new(), loan_count: 0, cols: 0, paths: list.new(), roots: list.new(), addresses: take walked)
-    let mut ids: Map[Projection, u64] = map.new()
+    let mut ids: Map[SlotNode, u64] = map.new()
     for s in 0u64 .. n {
         row(mut d, s, 32)?
-        list.push(mut p.paths, Projection(parent: s, tag: 0, x: 0, y: 0))
+        list.push(mut p.paths, SlotRoot(s))
         list.push(mut p.roots, s)
     }
     let empty = empty_records(raw, m, mut d)?
@@ -657,28 +710,32 @@ fn local_places(raw: Bytes, m: Module, b: LocalBody, sig: SignatureRow, f: u64, 
         let count = number(raw, mut at)?
         let mut cut = false
         for _ in 0u64 .. count {
-            let t = byte(raw, mut at)?
-            if t == 0 {
-                if option.is_some(item.node) { item.deref = item.node }
-                item.node = None
-                continue
-            }
-            let x: u32 = if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
-            let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
-            if t >= 3 && t <= 5 { cut = true }
-            let step = Projection(parent: option.unwrap_or(item.node, 0u64), tag: t, x: x, y: y)
-            if cut || !option.is_some(item.node) { continue }
-            if let Some(k) = map.get(ids, step) {
-                item.node = Some(k)
-            } else {
-                let k = list.len(p.paths)
-                row(mut d, k, 32)?
-                charge(mut d, 64)?
-                let root = p.roots[step.parent]
-                list.push(mut p.roots, root)
-                list.push(mut p.paths, step)
-                map.insert(mut ids, step, k)
-                item.node = Some(k)
+            let step = decode_path_step(raw, mut at)?
+            match step {
+                StepDeref => {
+                    if option.is_some(item.node) { item.deref = item.node }
+                    item.node = None
+                },
+                StepIndex(_) | StepElement(_) | StepByteOffset(_) => {
+                    cut = true
+                },
+                StepField(_) | StepCase(_, _) | StepSeqWord(_) => {
+                    if cut { continue }
+                    let Some(parent) = item.node else { continue }
+                    let node = SlotAt(parent: parent, step: step)
+                    if let Some(k) = map.get(ids, node) {
+                        item.node = Some(k)
+                    } else {
+                        let k = list.len(p.paths)
+                        row(mut d, k, 32)?
+                        charge(mut d, 64)?
+                        let root = p.roots[parent]
+                        list.push(mut p.roots, root)
+                        list.push(mut p.paths, node)
+                        map.insert(mut ids, node, k)
+                        item.node = Some(k)
+                    }
+                },
             }
         }
         let declared = storage_type(raw, a.place_at)?

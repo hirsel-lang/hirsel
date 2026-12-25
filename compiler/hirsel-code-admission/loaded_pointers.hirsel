@@ -102,29 +102,38 @@ fn only_name(n: DropNames, id: u64) -> Option[u64] {
     if exact_name(n.words, node) { Some(node) } else { None }
 }
 
-fn storage_path(w: WordPaths, x: u64) -> bool { drop_root(w, x).x <= 1 && !read_pointer(w, x) }
+fn storage_path(w: DropPaths, x: u64) -> bool {
+    match drop_root(w, x) {
+        DropSlot(_) | DropEntryParam(_) => !read_pointer(w, x),
+        _ => false,
+    }
+}
 
 // A local slot or a field one dereference into a fresh, unescaped carrier slot.
-fn local_target(w: WordPaths, fresh: Bytes, x: u64) -> bool {
+fn local_target(w: DropPaths, fresh: Bytes, x: u64) -> bool {
     if storage_path(w, x) { return true }
     if list.is_empty(fresh) { return false }
-    let mut deref = 0u64
+    let mut deref_parent: Option[u64] = None
     let mut at = x
-    while w.paths[at].tag != 255 {
-        if w.paths[at].tag == 0 {
-            if deref != 0 { return false }
-            deref = at
+    loop {
+        match w.paths[at] {
+            DropRootNode(DropSlot(s)) => return fresh[s] != 0 && (option.is_none(deref_parent) || deref_parent == Some(at)),
+            DropRootNode(_) => return false,
+            DropAt(parent: up, step: StepDeref) => {
+                if option.is_some(deref_parent) { return false }
+                deref_parent = Some(up)
+                at = up
+            },
+            DropAt(parent: up, ..) | DropCut(parent: up) => { at = up },
         }
-        at = w.paths[at].parent
     }
-    w.paths[at].x == 0 && fresh[w.paths[at].parent] != 0 && (deref == 0 || w.paths[deref].parent == at)
 }
 
 fn fresh_slot_target(n: DropNames, fresh: Bytes, id: u64) -> bool {
     if list.is_empty(fresh) { return false }
     let Some(node) = only_name(n, id) else { return false }
-    let step = view n.words.paths[node]
-    step.tag == 255 && step.x == 0 && fresh[step.parent] != 0
+    let DropRootNode(DropSlot(s)) = n.words.paths[node] else { return false }
+    fresh[s] != 0
 }
 
 // A local slot whose backing storage comes only from an unescaped, fresh
@@ -138,7 +147,7 @@ fn fresh_carriers(raw: Bytes, b: LocalBody, p: Places, modes: List[PointerMode],
     let mut fresh = filled(slots, 0u8)
     let mut has_carrier = filled(slots, 0u8)
     for s in 0u64 .. slots {
-        if let Some(x) = map.get(n.words.ids, Projection(parent: s, tag: 255, x: 0, y: 0)) {
+        if let Some(x) = known_drop(n.words, DropRootNode(DropSlot(s))) {
             if kept[x] == 0 { fresh[s] = 1 }
         }
     }
@@ -191,8 +200,7 @@ fn fresh_carriers(raw: Bytes, b: LocalBody, p: Places, modes: List[PointerMode],
             if r.kind == SlotRef { fresh[int.widen(r.id)] = 0 }
             else if r.kind == ValueRef || r.kind == AddressRef {
                 for x in n.words.names[local_id(b, r)] {
-                    let root = drop_root(n.words, x)
-                    if root.tag == 255 && root.x == 0 { fresh[root.parent] = 0 }
+                    if let DropSlot(s) = drop_root(n.words, x) { fresh[s] = 0 }
                 }
             }
         }
@@ -202,8 +210,7 @@ fn fresh_carriers(raw: Bytes, b: LocalBody, p: Places, modes: List[PointerMode],
             if r.kind == SlotRef { fresh[int.widen(r.id)] = 0 }
             else if r.kind == ValueRef || r.kind == AddressRef {
                 for x in n.words.names[local_id(b, r)] {
-                    let root = drop_root(n.words, x)
-                    if root.tag == 255 && root.x == 0 { fresh[root.parent] = 0 }
+                    if let DropSlot(s) = drop_root(n.words, x) { fresh[s] = 0 }
                 }
             }
         }
@@ -221,12 +228,10 @@ fn fresh_carriers(raw: Bytes, b: LocalBody, p: Places, modes: List[PointerMode],
             if r.kind != ValueRef && r.kind != AddressRef { continue }
             let id = local_id(b, r)
             for x in n.words.names[id] {
-                let root = drop_root(n.words, x)
-                if root.tag != 255 || root.x != 0 { continue }
-                let s = root.parent
+                let DropSlot(s) = drop_root(n.words, x) else { continue }
                 if fresh[s] == 0 { continue }
                 let one = list.len(n.words.names[id]) == 1
-                let whole = one && only_name(n, id) == Some(word_root(n.words, x))
+                let whole = one && only_name(n, id) == Some(drop_root_id(n.words, x))
                 let ok = match t {
                     11 => true,
                     12 => one && j == 1 && r.kind == AddressRef && !p.addresses[int.widen(r.id)].data_word && !p.addresses[int.widen(r.id)].holder && b.lanes[int.widen(refs[0].id)] != 12,
@@ -314,7 +319,9 @@ fn loaded_pointers(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[P
         }
     }
     for z in 0u64 .. list.len(out.reads) {
-        if reached_elsewhere(n, at.kept, n.words.paths[out.reads[z].node].parent) { list.push(mut out.open, z) }
+        if let Some(parent) = drop_parent(n.words, out.reads[z].node) {
+            if reached_elsewhere(n, at.kept, parent) { list.push(mut out.open, z) }
+        }
     }
     let fresh = fresh_carriers(raw, b, p, modes, n, at.kept, mut d)?
     let kept = d.decoded
@@ -333,7 +340,7 @@ fn lent_paths(raw: Bytes, b: LocalBody, p: Places, n: DropNames, mut d: Debit) -
         if p.addresses[int.widen(a.id)].holder { continue }
         for offset in [0u64, n.bank] {
             for x in n.words.names[offset+local_id(b, a)] {
-                let Some(node) = map.get(n.words.ids, Projection(parent: x, tag: 0, x: 0, y: 0)) else { continue }
+                let Some(node) = known_drop(n.words, DropAt(parent: x, step: StepDeref)) else { continue }
                 if list.is_empty(n.below[node]) { continue }
                 if list.is_empty(out) {
                     charge(mut d, list.len(n.words.paths))?
@@ -352,8 +359,8 @@ fn lent_inside(dg: DropGuards, node: u64, x: u64) -> bool {
     let mut at = uncut(dg.names.words, x)
     while at != node {
         if dg.loaded.lent[at] != 0 { return true }
-        if dg.names.words.paths[at].tag == 255 { return false }
-        at = dg.names.words.paths[at].parent
+        let Some(up) = drop_parent(dg.names.words, at) else { return false }
+        at = up
     }
     false
 }
@@ -373,9 +380,8 @@ fn note_reads(n: DropNames, id: u64, mut out: LoadedPointers, mut at: PointerInd
     for offset in [0u64, n.bank] {
         for x in w.names[offset+id] {
             let mut node = x
-            while w.paths[node].tag != 255 {
-                let up = w.paths[node].parent
-                if w.paths[node].tag == 0 {
+            while let Some(up) = drop_parent(w, node) {
+                if let DropAt(step: StepDeref, ..) = w.paths[node] {
                     if at.below[up] == 0 {
                         row(mut d, list.len(out.reads), 48)?
                         list.push(mut out.reads, PointerRead(node: node, through: list.new()))
@@ -385,8 +391,8 @@ fn note_reads(n: DropNames, id: u64, mut out: LoadedPointers, mut at: PointerInd
                         loop {
                             row(mut d, list.len(at.inside[above]), 8)?
                             list.push(mut at.inside[above], z-1)
-                            if w.paths[above].tag == 255 { break }
-                            above = w.paths[above].parent
+                            let Some(next_up) = drop_parent(w, above) else { break }
+                            above = next_up
                         }
                     }
                     let _ = add_word(mut out.reads[int.widen(at.below[up])-1].through, out.count-1, mut d)?
@@ -402,21 +408,29 @@ fn note_kept(n: DropNames, id: u64, mut kept: Bytes) {
     for x in n.words.names[id] {
         let mut at = uncut(n.words, x)
         kept[at] = kept[at] | 1
-        while n.words.paths[at].tag != 255 && n.words.paths[at].tag != 0 {
-            at = n.words.paths[at].parent
-            kept[at] = kept[at] | 2
+        loop {
+            match n.words.paths[at] {
+                DropRootNode(_) | DropAt(step: StepDeref, ..) => break,
+                DropAt(parent: up, ..) | DropCut(parent: up) => {
+                    at = up
+                    kept[at] = kept[at] | 2
+                },
+            }
         }
     }
 }
 
 // Whether something other than its own name may reach this storage.
 fn reached_elsewhere(n: DropNames, kept: Bytes, holder: u64) -> bool {
-    let root = drop_root(n.words, holder)
-    if read_pointer(n.words, holder) || root.x == 2 || root.x == 4 { return true }
+    let open_root = match drop_root(n.words, holder) {
+        DropViewParam(_) | DropBorrowedResult(_) | DropValue(_) => true,
+        _ => false,
+    }
+    if read_pointer(n.words, holder) || open_root { return true }
     if kept[holder] != 0 { return true }
     let mut at = holder
-    while n.words.paths[at].tag != 255 {
-        at = n.words.paths[at].parent
+    while let Some(up) = drop_parent(n.words, at) {
+        at = up
         if (kept[at] & 1) != 0 { return true }
     }
     false
@@ -436,7 +450,7 @@ fn pointer_writes(raw: Bytes, m: Module, b: LocalBody, n: DropNames, at: Pointer
         for j in 0u64 .. list.len(refs) {
             let r = refs[j]
             if r.kind == SlotRef {
-                if let Some(x) = map.get(n.words.ids, Projection(parent: int.widen(r.id), tag: 255, x: 0, y: 0)) { write_reads(n, at, x, mut out.rows, mut d)? }
+                if let Some(x) = known_drop(n.words, DropRootNode(DropSlot(int.widen(r.id)))) { write_reads(n, at, x, mut out.rows, mut d)? }
                 continue
             }
             if (r.kind != ValueRef && r.kind != AddressRef) || (inst.opcode == 17 && j >= b.calls[int.widen(inst.operands.refs[0].id)].results.start) { continue }
@@ -472,11 +486,16 @@ fn write_reads(n: DropNames, at: PointerIndex, node: u64, mut rows: List[u32], m
         list.push(mut rows, int.truncate(z))
     }
     let mut up = node
-    while n.words.paths[up].tag != 255 && n.words.paths[up].tag != 0 {
-        up = n.words.paths[up].parent
-        if at.below[up] == 0 { continue }
-        row(mut d, list.len(rows), 4)?
-        list.push(mut rows, at.below[up]-1)
+    loop {
+        match n.words.paths[up] {
+            DropRootNode(_) | DropAt(step: StepDeref, ..) => break,
+            DropAt(parent: next_up, ..) | DropCut(parent: next_up) => {
+                up = next_up
+                if at.below[up] == 0 { continue }
+                row(mut d, list.len(rows), 4)?
+                list.push(mut rows, at.below[up]-1)
+            },
+        }
     }
     Ok(())
 }

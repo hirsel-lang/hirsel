@@ -1,9 +1,195 @@
+// Intern drop/loan paths from slots, entry parameters, borrowed call
+// results, join parameters, or value-named storage. Separate from
+// `WordPaths` so root kinds cannot collide across protocols.
+type DropRoot: plain + key =
+    DropSlot(u64)
+    | DropEntryParam(u64)
+    | DropViewParam(u64)
+    | DropBorrowedResult(u64)
+    | DropJoin(u64)
+    | DropValue(u64)
+
+type DropNode: plain + key =
+    DropRootNode(DropRoot)
+    | DropAt(parent: u64, step: PathStep)
+    | DropCut(parent: u64)
+
+type DropPaths {
+    paths: List[DropNode],
+    depths: Bytes,
+    ids: Map[DropNode, u64],
+    names: List[List[u64]],
+}
+
+fn drop_parent(w: DropPaths, id: u64) -> Option[u64] {
+    match w.paths[id] {
+        DropRootNode(_) => None,
+        DropAt(parent: p, ..) | DropCut(parent: p) => Some(p),
+    }
+}
+
+fn drop_root_id(w: DropPaths, id: u64) -> u64 {
+    let mut at = id
+    while let Some(p) = drop_parent(w, at) { at = p }
+    at
+}
+
+fn drop_root(w: DropPaths, id: u64) -> DropRoot {
+    let mut at = id
+    loop {
+        match w.paths[at] {
+            DropRootNode(root) => return root,
+            DropAt(parent: p, ..) | DropCut(parent: p) => { at = p },
+        }
+    }
+}
+
+fn drop_is_cut(w: DropPaths, id: u64) -> bool {
+    match w.paths[id] {
+        DropCut(..) => true,
+        _ => false,
+    }
+}
+
+fn exact_name(w: DropPaths, node: u64) -> bool { !drop_is_cut(w, node) }
+
+fn uncut(w: DropPaths, id: u64) -> u64 {
+    match w.paths[id] {
+        DropCut(parent: p) => p,
+        _ => id,
+    }
+}
+
+fn drop_path_under(w: DropPaths, root: u64, id: u64) -> bool {
+    let mut at = id
+    while at != root {
+        let Some(p) = drop_parent(w, at) else { return false }
+        at = p
+    }
+    true
+}
+
+fn overlaps(w: DropPaths, a: u64, b: u64) -> bool {
+    drop_path_under(w, uncut(w, a), uncut(w, b)) || drop_path_under(w, uncut(w, b), uncut(w, a))
+}
+
+fn intern_drop_node(mut w: DropPaths, node: DropNode, depth: u8, mut d: Debit) -> Result[u64, AdmissionError] {
+    if let Some(id) = map.get(w.ids, node) { return Ok(id) }
+    let id = list.len(w.paths)
+    row(mut d, id, 25)?
+    charge(mut d, 64)?
+    map.insert(mut w.ids, node, id)
+    list.push(mut w.paths, node)
+    list.push(mut w.depths, depth)
+    Ok(id)
+}
+
+fn intern_drop_root(mut w: DropPaths, root: DropRoot, mut d: Debit) -> Result[u64, AdmissionError] {
+    intern_drop_node(mut w, DropRootNode(root), 0u8, mut d)
+}
+
+fn intern_drop_cut(mut w: DropPaths, parent: u64, mut d: Debit) -> Result[u64, AdmissionError] {
+    if drop_is_cut(w, parent) { return Ok(parent) }
+    let depth = w.depths[parent] + 1
+    intern_drop_node(mut w, DropCut(parent: parent), depth, mut d)
+}
+
+fn intern_drop_step(mut w: DropPaths, parent: u64, step: PathStep, mut d: Debit) -> Result[u64, AdmissionError] {
+    if drop_is_cut(w, parent) { return Ok(parent) }
+    let depth = w.depths[parent] + 1
+    let cut = depth > 16 || match step {
+        StepIndex(_) | StepElement(_) | StepByteOffset(_) => true,
+        _ => false,
+    }
+    let node = if cut { DropCut(parent: parent) } else { DropAt(parent: parent, step: step) }
+    intern_drop_node(mut w, node, depth, mut d)
+}
+
+fn known_drop(w: DropPaths, node: DropNode) -> Option[u64] {
+    if let Some(id) = map.get(w.ids, node) { Some(id) } else { None }
+}
+
+fn drop_extend_fields(
+    mut w: DropPaths,
+    base: u64,
+    path: source.borrow_contract.FieldPath,
+    mut d: Debit,
+) -> Result[u64, AdmissionError] {
+    let mut here = base
+    for step in path {
+        here = intern_drop_step(mut w, here, StepField(step), mut d)?
+    }
+    Ok(here)
+}
+
+fn known_drop_fields(
+    w: DropPaths,
+    base: u64,
+    path: source.borrow_contract.FieldPath,
+) -> Option[u64] {
+    let mut here = base
+    for step in path {
+        if drop_is_cut(w, here) {
+            return Some(here)
+        }
+        let next = if w.depths[here] + 1 > 16 {
+            known_drop(w, DropCut(parent: here))
+        } else {
+            known_drop(w, DropAt(parent: here, step: StepField(step)))
+        }
+        let Some(id) = next else { return None }
+        here = id
+    }
+    Some(here)
+}
+
+fn drop_projection(raw: Bytes, a: BodyRow, base: u64, mut w: DropPaths, mut d: Debit) -> Result[u64, AdmissionError] {
+    let mut at = a.refs[0].end
+    let count = number(raw, mut at)?
+    let mut here = base
+    for _ in 0u64 .. count {
+        let step = decode_path_step(raw, mut at)?
+        here = intern_drop_step(mut w, here, step, mut d)?
+    }
+    Ok(here)
+}
+
+fn spread_drops(mut w: DropPaths, dest: u64, src: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+    let mut changed = false
+    for k in 0u64 .. list.len(w.names[src]) {
+        let id = w.names[src][k]
+        if add_word(mut w.names[dest], id, mut d)? { changed = true }
+    }
+    Ok(changed)
+}
+
+fn copy_drop_projection(mut w: DropPaths, word: u64, src: u64, to: u64, mut d: Debit) -> Result[u64, AdmissionError] {
+    let mut here = word
+    let mut path: Inline[u64, 17] = [0; 17]
+    let mut size = 0u64
+    while here != src {
+        path[size] = here
+        size += 1
+        let Some(p) = drop_parent(w, here) else { break }
+        here = p
+    }
+    let mut dst = to
+    for n in 0u64 .. size {
+        dst = match w.paths[path[size-1-n]] {
+            DropAt(step: step, ..) => intern_drop_step(mut w, dst, step, mut d)?,
+            DropCut(..) => intern_drop_cut(mut w, dst, mut d)?,
+            DropRootNode(_) => dst,
+        }
+    }
+    Ok(dst)
+}
+
 // The first bank of names follows pointers across edges. The second
 // starts at joins and follows projections only. Storage behind a pointer
 // is a step below the place that holds it, or a root of its own when
 // only a value names it.
 type DropNames {
-    words: WordPaths,
+    words: DropPaths,
     bank: u64,
     tracked: List[u64],
     index: Map[u64, u64],
@@ -46,50 +232,36 @@ type PlaceTransfer {
 // Marks an end that passes on loans and nothing else.
 const ONLY_LOANS: u64 = 0x8000000000000000
 
-fn drop_root(w: WordPaths, id: u64) -> Projection {
-    w.paths[word_root(w, id)]
-}
-
-fn uncut(w: WordPaths, id: u64) -> u64 {
-    if w.paths[id].tag == 8 { w.paths[id].parent } else { id }
-}
-
-fn overlaps(w: WordPaths, a: u64, b: u64) -> bool {
-    word_under(w, uncut(w, a), uncut(w, b)) || word_under(w, uncut(w, b), uncut(w, a))
-}
-
-fn show_drop(w: WordPaths, id: u64) -> String {
-    let root = drop_root(w, id)
-    let mut out = match root.x {
-        0 => "s\(root.parent)",
-        3 | 4 => "*v\(root.parent)",
-        _ => "parameter \(root.parent)",
+fn show_drop(w: DropPaths, id: u64) -> String {
+    let mut out = match drop_root(w, id) {
+        DropSlot(s) => "s\(s)",
+        DropEntryParam(i) | DropViewParam(i) => "parameter \(i)",
+        DropBorrowedResult(i) => "borrowed result \(i)",
+        DropJoin(v) | DropValue(v) => "*v\(v)",
     }
     let mut path: Inline[u64, 17] = [0; 17]
     let mut size = 0u64
     let mut at = id
-    while w.paths[at].tag != 255 {
+    while let Some(up) = drop_parent(w, at) {
         path[size] = at
         size += 1
-        at = w.paths[at].parent
+        at = up
     }
     while size > 0 {
         size -= 1
-        let part = view w.paths[path[size]]
-        match part.tag {
-            0 => string.push(mut out, ".*"),
-            1 => string.push(mut out, ".\(part.x)"),
-            2 => string.push(mut out, ".case\(part.x).\(part.y)"),
-            8 => string.push(mut out, "[..]"),
-            _ => string.push(mut out, ".seq\(part.x)"),
+        match w.paths[path[size]] {
+            DropAt(step: StepDeref, ..) => string.push(mut out, ".*"),
+            DropAt(step: StepField(x), ..) => string.push(mut out, ".\(x)"),
+            DropAt(step: StepCase(c, f), ..) => string.push(mut out, ".case\(c).\(f)"),
+            DropAt(step: StepSeqWord(x), ..) => string.push(mut out, ".seq\(x)"),
+            DropCut(..) => string.push(mut out, "[..]"),
+            DropAt(..) | DropRootNode(_) => {},
         }
     }
     take out
 }
 
 const MAX_TRACKED: u64 = 16384
-
-fn exact_name(w: WordPaths, node: u64) -> bool { w.paths[node].tag != 8 }
 
 fn track(mut n: DropNames, node: u64, lent: bool, mut d: Debit) -> Result[Option[u64], AdmissionError] {
     if let Some(q) = map.get(n.index, node) {
@@ -107,19 +279,24 @@ fn track(mut n: DropNames, node: u64, lent: bool, mut d: Debit) -> Result[Option
     Ok(Some(q))
 }
 
-fn read_pointer(w: WordPaths, node: u64) -> bool {
+fn read_pointer(w: DropPaths, node: u64) -> bool {
     let mut at = node
-    while w.paths[at].tag != 255 {
-        if w.paths[at].tag == 0 { return true }
-        at = w.paths[at].parent
+    loop {
+        match w.paths[at] {
+            DropRootNode(_) => return false,
+            DropAt(step: StepDeref, ..) => return true,
+            DropAt(parent: up, ..) | DropCut(parent: up) => { at = up },
+        }
     }
-    false
 }
 
 // Whether a pointer read from storage, or storage only a value names,
 // is on the way to this place. Such a place can be another one later.
-fn through_pointer(w: WordPaths, node: u64) -> bool {
-    read_pointer(w, node) || drop_root(w, node).x == 4
+fn through_pointer(w: DropPaths, node: u64) -> bool {
+    read_pointer(w, node) || match drop_root(w, node) {
+        DropValue(_) => true,
+        _ => false,
+    }
 }
 
 fn plain_load(raw: Bytes, b: LocalBody, inst: Instruction) -> bool {
@@ -129,7 +306,7 @@ fn plain_load(raw: Bytes, b: LocalBody, inst: Instruction) -> bool {
 
 // Names are only ever added, at the end. Each step so reads on from the
 // names of its source that it has already followed.
-fn spread_places(raw: Bytes, b: LocalBody, mut w: WordPaths, off: u64, mut d: Debit) -> Result[(), AdmissionError] {
+fn spread_places(raw: Bytes, b: LocalBody, mut w: DropPaths, off: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let n = list.len(b.values)
     let mut steps: List[u64] = list.new()
     for i in 0u64 .. list.len(b.instructions) {
@@ -151,8 +328,8 @@ fn spread_places(raw: Bytes, b: LocalBody, mut w: WordPaths, off: u64, mut d: De
             let dest = off+n+i
             if base.kind == SlotRef {
                 if off != 0 || !list.is_empty(w.names[dest]) { continue }
-                let root = intern_word(mut w, int.widen(base.id), 255, 0, 0, mut d)?
-                let node = word_projection(raw, a, root, mut w, mut d)?
+                let root = intern_drop_root(mut w, DropSlot(int.widen(base.id)), mut d)?
+                let node = drop_projection(raw, a, root, mut w, mut d)?
                 if add_word(mut w.names[dest], node, mut d)? { changed = true }
             } else {
                 let src = off+local_id(b, base)
@@ -161,7 +338,7 @@ fn spread_places(raw: Bytes, b: LocalBody, mut w: WordPaths, off: u64, mut d: De
                 if from == size { continue }
                 for k in from .. size {
                     let root = w.names[src][k]
-                    let node = word_projection(raw, a, root, mut w, mut d)?
+                    let node = drop_projection(raw, a, root, mut w, mut d)?
                     if add_word(mut w.names[dest], node, mut d)? { changed = true }
                 }
                 read[i] = size
@@ -178,7 +355,7 @@ fn spread_places(raw: Bytes, b: LocalBody, mut w: WordPaths, off: u64, mut d: De
             let to = off+int.widen(r[0].id)
             for k in from .. size {
                 let node = w.names[src][k]
-                let next = if inst.opcode == 18 { node } else { intern_word(mut w, node, 0, 0, 0, mut d)? }
+                let next = if inst.opcode == 18 { node } else { intern_drop_step(mut w, node, StepDeref, mut d)? }
                 if add_word(mut w.names[to], next, mut d)? { changed = true }
             }
             read[at] = size
@@ -194,14 +371,14 @@ fn spread_places(raw: Bytes, b: LocalBody, mut w: WordPaths, off: u64, mut d: De
                 if r[0].id == 0 && src != to {
                     return Error(InvalidCoreIr("an edge into b0 gives pointer parameter v\(to) v\(src)"))
                 }
-                if spread_words(mut w, to, src, mut d)? { changed = true }
+                if spread_drops(mut w, to, src, mut d)? { changed = true }
             }
         }
     }
     Ok(())
 }
 
-fn seed_joins(raw: Bytes, b: LocalBody, p: Places, mut w: WordPaths, bank: u64, mut d: Debit) -> Result[bool, AdmissionError] {
+fn seed_joins(raw: Bytes, b: LocalBody, p: Places, mut w: DropPaths, bank: u64, mut d: Debit) -> Result[bool, AdmissionError] {
     charge(mut d, list.len(b.values))?
     let mut joined = filled(list.len(b.values), 0)
     let mut changed = true
@@ -227,7 +404,7 @@ fn seed_joins(raw: Bytes, b: LocalBody, p: Places, mut w: WordPaths, bank: u64, 
                 if b.lanes[to] != 12 || joined[to] != 0 || list.is_empty(w.names[to]) { continue }
                 let src: u64 = int.widen(r[i+1].id)
                 if list.len(w.names[to]) == 1 && !list.is_empty(w.names[src]) && joined[src] == 0 && !through_pointer(w, w.names[to][0]) { continue }
-                let root = intern_word(mut w, to, 255, 3, 0, mut d)?
+                let root = intern_drop_root(mut w, DropJoin(to), mut d)?
                 let _ = add_word(mut w.names[bank+to], root, mut d)?
                 joined[to] = 1
                 any = true
@@ -246,7 +423,7 @@ fn routed_index(n: DropNames, id: u64) -> u64 {
 fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[PointerMode], sig: SignatureRow, recipes: Bytes, mut d: Debit) -> Result[DropNames, AdmissionError] {
     let bank = list.len(b.values)+list.len(b.addresses)
     charge(mut d, bank*72+list.len(b.edges)*24)?
-    let mut w = WordPaths(paths: list.new(), depths: list.new(), ids: map.new(), names: adjacency(bank*2))
+    let mut w = DropPaths(paths: list.new(), depths: list.new(), ids: map.new(), names: adjacency(bank*2))
     let off = if option.is_some(sig_dest(sig)) { 1u64 } else { 0u64 }
     let entry = view b.blocks[0].params.refs
     for i in 0u64 .. list.len(entry) {
@@ -261,19 +438,20 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
                             && list.is_empty(sig.params[i - off].access.writes)
                     )
             )
-        let root = intern_word(mut w, i, 255, if viewed { 2u32 } else { 1u32 }, 0, mut d)?
+        let root_kind = if viewed { DropViewParam(i) } else { DropEntryParam(i) }
+        let root = intern_drop_root(mut w, root_kind, mut d)?
         let _ = add_word(mut w.names[v], root, mut d)?
     }
-    let mut next = list.len(entry)
+    let mut next_borrowed = 0u64
     for inst in b.instructions {
         if inst.opcode != 17 { continue }
         let c = view b.calls[int.widen(inst.operands.refs[0].id)]
         let cs = call_sig(m, c)
         let Returns(values: cs_returns, dest: None) = view cs.outcome else { continue }
         if !has_result_anchors(cs, 0) || list.is_empty(cs_returns) { continue }
-        let root = intern_word(mut w, next, 255, 2, 0, mut d)?
+        let root = intern_drop_root(mut w, DropBorrowedResult(next_borrowed), mut d)?
         let _ = add_word(mut w.names[int.widen(c.row.refs[c.results.start].id)], root, mut d)?
-        next += 1
+        next_borrowed += 1
     }
     for i in 0u64 .. list.len(b.instructions) {
         let inst = view b.instructions[i]
@@ -281,7 +459,7 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
         for r in result_refs(b, i) {
             let v: u64 = int.widen(r.id)
             if b.lanes[v] != 12 || !list.is_empty(w.names[v]) { continue }
-            let root = intern_word(mut w, v, 255, 4, 0, mut d)?
+            let root = intern_drop_root(mut w, DropValue(v), mut d)?
             let _ = add_word(mut w.names[v], root, mut d)?
         }
     }
@@ -341,9 +519,12 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
         if only == 0 { add_node(mut across, y, x, mut d)? }
         if list.is_empty(n.holds) { continue }
         let mut at = x
-        while linked[at] == 0 && n.words.paths[at].tag != 255 && n.words.paths[at].tag != 0 {
+        while linked[at] == 0 {
+            let up = match n.words.paths[at] {
+                DropRootNode(_) | DropAt(step: StepDeref, ..) => break,
+                DropAt(parent: p, ..) | DropCut(parent: p) => p,
+            }
             linked[at] = 1
-            let up = n.words.paths[at].parent
             list.push(mut parts[up], at)
             at = up
         }
@@ -371,13 +552,13 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
             if let Some(ends) = map.get(across, at) {
                 for e in ends {
                     if !lent && e >= ONLY_LOANS { continue }
-                    let x = copy_projection(mut n.words, node, at, e & (ONLY_LOANS-1), mut d)?
+                    let x = copy_drop_projection(mut n.words, node, at, e & (ONLY_LOANS-1), mut d)?
                     if !lent && !exact_name(n.words, x) { continue }
                     if let Some(k) = track(mut n, uncut(n.words, x), lent, mut d)? { if k < next { list.push(mut again, k) } }
                 }
             }
-            if n.words.paths[at].tag == 255 { break }
-            at = n.words.paths[at].parent
+            let Some(up) = drop_parent(n.words, at) else { break }
+            at = up
         }
     }
     index_join_places(raw, b, mut n, mut d)?
@@ -395,7 +576,7 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
         }
     }
     n.roots = list.with_capacity(list.len(n.tracked))
-    for node in n.tracked { list.push(mut n.roots, word_root(n.words, node)) }
+    for node in n.tracked { list.push(mut n.roots, drop_root_id(n.words, node)) }
     show_places(p, mut n, mut d)?
     if !list.is_empty(n.shown_at) {
         charge(mut d, list.len(n.tracked) * 16)?
@@ -411,40 +592,50 @@ fn drop_names(raw: Bytes, m: Module, b: LocalBody, p: Places, modes: List[Pointe
 // that enters a `View[T]` field (Core IR tag 11) without coarsening, aliasing,
 // or pointer/cell dereference. Overwriting or unframing the enclosing place
 // cannot release or mutate what such a field views.
-fn viewed_field_at(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, node: u64) -> Result[bool, AdmissionError] {
+fn viewed_field_at(raw: Bytes, m: Module, b: LocalBody, w: DropPaths, node: u64) -> Result[bool, AdmissionError] {
     if !exact_name(w, node) { return Ok(false) }
-    let mut steps: List[u64] = list.new()
+    let mut steps: List[PathStep] = list.new()
     let mut at = node
-    while w.paths[at].tag != 255 {
-        let tag = w.paths[at].tag
-        if tag != 1 && tag != 2 { return Ok(false) }
-        list.push(mut steps, at)
-        at = w.paths[at].parent
+    loop {
+        match w.paths[at] {
+            DropRootNode(_) => break,
+            DropAt(parent: up, step: StepField(f)) => {
+                list.push(mut steps, StepField(f))
+                at = up
+            },
+            DropAt(parent: up, step: StepCase(c, f)) => {
+                list.push(mut steps, StepCase(c, f))
+                at = up
+            },
+            _ => return Ok(false),
+        }
     }
     if list.is_empty(steps) { return Ok(false) }
-    let root = view w.paths[at]
-    let place_at = if root.x == 0 {
-        b.slots[root.parent].place_at
-    } else if (root.x == 1 || root.x == 2) && root.parent < list.len(b.blocks[0].params.refs) {
-        let v = b.blocks[0].params.refs[root.parent].id
-        let Pointer(pt) = value_type(b, v) else { return Ok(false) }
-        let row = view m.tables.pointees[int.widen(pt)]
-        if raw[row.wire.start] != 0 { return Ok(false) }
-        row.place_at
-    } else {
-        return Ok(false)
+    let DropRootNode(root) = w.paths[at] else { return Ok(false) }
+    let place_at = match root {
+        DropSlot(s) => b.slots[s].place_at,
+        DropEntryParam(i) | DropViewParam(i) => {
+            let v = b.blocks[0].params.refs[i].id
+            let Pointer(pt) = value_type(b, v) else { return Ok(false) }
+            let row = view m.tables.pointees[int.widen(pt)]
+            if raw[row.wire.start] != 0 { return Ok(false) }
+            row.place_at
+        },
+        DropBorrowedResult(_) | DropJoin(_) | DropValue(_) => return Ok(false),
     }
     let mut kind = place_base(raw, m, place_at)?
     let mut hold = Owned
     let mut i = list.len(steps)
     while i > 0 {
         i -= 1
-        let step = view w.paths[steps[i]]
         let AtDecl(t) = kind else { return Ok(false) }
-        let field: u64 = if step.tag == 1 { int.widen(step.x) } else { int.widen(step.y) }
         let row = view m.tables.shapes[int.widen(t)]
-        let c: u64 = if step.tag == 1 { 0u64 } else { int.widen(step.x) }
-        if row.is_variant != (step.tag == 2) || c >= list.len(row.cases) || field >= row.cases[c].end - row.cases[c].start {
+        let (is_var, c, field): (bool, u64, u64) = match steps[i] {
+            StepField(f) => (false, 0u64, int.widen(f)),
+            StepCase(cc, f) => (true, int.widen(cc), int.widen(f)),
+            _ => return Ok(false),
+        }
+        if row.is_variant != is_var || c >= list.len(row.cases) || field >= row.cases[c].end - row.cases[c].start {
             return Ok(false)
         }
         kind = field_kind(raw, m, row.field_ranges[row.cases[c].start + field], mut hold)?
@@ -473,8 +664,7 @@ fn show_places(p: Places, mut n: DropNames, mut d: Debit) -> Result[(), Admissio
     }
     // A path comes after the one it goes on from.
     for x in 0u64 .. list.len(seen) {
-        let step = view n.words.paths[x]
-        let above = if step.tag == 255 { 0u8 } else { seen[step.parent] }
+        let above = if let Some(parent) = drop_parent(n.words, x) { seen[parent] } else { 0u8 }
         seen[x] = if (seen[x] & SHOWN) != 0 { SHOWN } else if above != 0 && seen[x] != 0 { IN_CELL } else { above }
     }
     n.shown = filled(list.len(p.addresses), 0)
@@ -524,8 +714,11 @@ fn track_case(raw: Bytes, m: Module, b: LocalBody, recipes: Bytes, r: Reference,
     let names = view n.words.names[routed_index(n, id)]
     let mut own = false
     if list.len(names) == 1 {
-        let root = drop_root(n.words, names[0])
-        own = root.x == 0 || (root.x == 1 && root.parent < results)
+        own = match drop_root(n.words, names[0]) {
+            DropSlot(_) => true,
+            DropEntryParam(i) => i < results,
+            _ => false,
+        }
     }
     let found = only_name(n, id)
     let Declared(ty) = storage_type(raw, b.addresses[int.widen(r.id)].place_at)? else { return Ok(()) }
@@ -538,7 +731,7 @@ fn track_case(raw: Bytes, m: Module, b: LocalBody, recipes: Bytes, r: Reference,
         if !owned_field(raw, m, row.field_ranges[k], recipes, mut n.owned, mut d)? { continue }
         if !own { return Error(InvalidCoreIr("sets a case that owns something outside the body's own places")) }
         let Some(node) = found else { continue }
-        let part = intern_word(mut n.words, node, 2, case, int.narrow(k-fields.start), mut d)?
+        let part = intern_drop_step(mut n.words, node, StepCase(case, int.narrow(k-fields.start)), mut d)?
         if exact_name(n.words, part) { let _ = track(mut n, part, false, mut d)? }
     }
     Ok(())
@@ -611,7 +804,7 @@ fn copy_ends(ends: (u64, u64, u8), copied: bool, element: bool, mut n: DropNames
     }
     for x in end_nodes(mut n, from, held == 1, copied, mut d)? {
         for y in end_nodes(mut n, to, held == 2, copied, mut d)? {
-            let into = if element { intern_word(mut n.words, y, 4, 0, 0, mut d)? } else { y }
+            let into = if element { intern_drop_cut(mut n.words, y, mut d)? } else { y }
             row(mut d, list.len(joins), 24)?
             let exact = copied && exact_name(n.words, x) && exact_name(n.words, y)
             list.push(mut joins, (x, into, if exact { 0u64 } else { ONLY_LOANS }))
@@ -625,7 +818,7 @@ fn end_nodes(mut n: DropNames, id: u64, held: bool, copied: bool, mut d: Debit) 
     for offset in [0u64, n.bank] {
         for k in 0u64 .. list.len(n.words.names[offset+id]) {
             let mut node = n.words.names[offset+id][k]
-            if held { node = intern_word(mut n.words, node, 0, 0, 0, mut d)? }
+            if held { node = intern_drop_step(mut n.words, node, StepDeref, mut d)? }
             if exact_name(n.words, node) { if copied { let _ = track(mut n, node, false, mut d)? } }
             else if list.is_empty(n.holds) { continue }
             list.push(mut out, node)
@@ -634,9 +827,9 @@ fn end_nodes(mut n: DropNames, id: u64, held: bool, copied: bool, mut d: Debit) 
     Ok(take out)
 }
 
-fn append_place(mut w: WordPaths, base: u64, suffix: u64, mut d: Debit) -> Result[u64, AdmissionError] {
-    let root = word_root(w, suffix)
-    copy_projection(mut w, suffix, root, base, mut d)
+fn append_place(mut w: DropPaths, base: u64, suffix: u64, mut d: Debit) -> Result[u64, AdmissionError] {
+    let root = drop_root_id(w, suffix)
+    copy_drop_projection(mut w, suffix, root, base, mut d)
 }
 
 fn packet_read(raw: Bytes, inst: Instruction) -> bool {
@@ -657,7 +850,7 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
         if i < list.len(b.values) && !has_node(packets, i) { continue }
         for j in 0u64 .. list.len(n.words.names[bank+i]) {
             let node = uncut(n.words, n.words.names[bank+i][j])
-            let v = drop_root(n.words, node).parent
+            let DropJoin(v) = drop_root(n.words, node) else { continue }
             for k in 0u64 .. list.len(n.words.names[v]) {
                 let base = n.words.names[v][k]
                 let x = append_place(mut n.words, base, node, mut d)?
@@ -686,8 +879,8 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
                     let base = n.words.names[src][k]
                     for t in 0u64 .. list.len(n.tracked) {
                         let node = n.tracked[t]
-                        let root = drop_root(n.words, node)
-                        if root.x != 3 || root.parent != v { continue }
+                        let DropJoin(rv) = drop_root(n.words, node) else { continue }
+                        if rv != v { continue }
                         let x = append_place(mut n.words, base, node, mut d)?
                         if option.is_some(track(mut n, uncut(n.words, x), false, mut d)?) { changed = true }
                     }
@@ -701,10 +894,9 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
     n.expanded = adjacency(count)
     for t in 0u64 .. count {
         let node = n.tracked[t]
-        let root = drop_root(n.words, node)
-        if root.x != 3 { continue }
-        for k in 0u64 .. list.len(n.words.names[root.parent]) {
-            let base = n.words.names[root.parent][k]
+        let DropJoin(v) = drop_root(n.words, node) else { continue }
+        for k in 0u64 .. list.len(n.words.names[v]) {
+            let base = n.words.names[v][k]
             let x = append_place(mut n.words, base, node, mut d)?
             row(mut d, list.len(n.expanded[t]), 8)?
             list.push(mut n.expanded[t], x)
@@ -725,8 +917,8 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
             let src = routed_index(n, int.widen(r[i+1].id))
             for t in 0u64 .. count {
                 let node = n.tracked[t]
-                let root = drop_root(n.words, node)
-                if root.x != 3 || root.parent != v { continue }
+                let DropJoin(rv) = drop_root(n.words, node) else { continue }
+                if rv != v { continue }
                 let mut sources: List[u64] = list.new()
                 for k in 0u64 .. list.len(n.words.names[src]) {
                     let base = n.words.names[src][k]
@@ -746,10 +938,10 @@ fn index_join_places(raw: Bytes, b: LocalBody, mut n: DropNames, mut d: Debit) -
             let node = uncut(n.words, n.words.names[index][k])
             for q in n.below[node] { let _ = add_word(mut n.hits[id], q, mut d)? }
             let mut at = node
-            while n.words.paths[at].tag != 255 {
-                at = n.words.paths[at].parent
+            while let Some(up) = drop_parent(n.words, at) {
+                at = up
                 if let Some(q) = map.get(n.index, at) { let _ = add_word(mut n.hits[id], q, mut d)? }
-                if let Some(cut) = known_word(n.words, at, 8, 0, 0) {
+                if let Some(cut) = known_drop(n.words, DropCut(parent: at)) {
                     if let Some(q) = map.get(n.index, cut) { let _ = add_word(mut n.hits[id], q, mut d)? }
                 }
             }
@@ -768,8 +960,8 @@ fn index_below(mut n: DropNames, mut d: Debit) -> Result[(), AdmissionError] {
         loop {
             row(mut d, list.len(n.below[at]), 8)?
             list.push(mut n.below[at], q)
-            if n.words.paths[at].tag == 255 { break }
-            at = n.words.paths[at].parent
+            let Some(up) = drop_parent(n.words, at) else { break }
+            at = up
         }
     }
     Ok(())

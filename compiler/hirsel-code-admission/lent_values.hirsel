@@ -56,11 +56,11 @@ fn track_lent(raw: Bytes, m: Module, b: LocalBody, p: Places, mut n: DropNames, 
                     for k in 0u64 .. list.len(n.words.names[offset + id]) {
                         let node = n.words.names[offset + id][k]
                         for wp in formal.access.writes {
-                            let _ = word_extend_fields(mut n.words, node, wp, mut d)?
+                            let _ = drop_extend_fields(mut n.words, node, wp, mut d)?
                         }
                         for rp in formal.access.reads {
                             if !list.is_empty(rp) {
-                                let _ = word_extend_fields(mut n.words, node, rp, mut d)?
+                                let _ = drop_extend_fields(mut n.words, node, rp, mut d)?
                             }
                         }
                     }
@@ -75,7 +75,7 @@ fn track_lent(raw: Bytes, m: Module, b: LocalBody, p: Places, mut n: DropNames, 
                     for k in 0u64 .. list.len(n.words.names[offset+id]) {
                         let node = n.words.names[offset+id][k]
                         let target_node = if i == from && !list.is_empty(a.path) {
-                            word_extend_fields(mut n.words, node, a.path, mut d)?
+                            drop_extend_fields(mut n.words, node, a.path, mut d)?
                         } else {
                             node
                         }
@@ -152,10 +152,10 @@ fn track_borrowed(raw: Bytes, m: Module, at: u64, node: u64, add: bool, mut n: D
         for k in fields.start .. fields.end {
             charge(mut d, 8)?
             let field: u32 = int.narrow(k-fields.start)
-            let (tag, x, y): (u8, u32, u32) = if row.is_variant { (2u8, int.narrow(c), field) } else { (1u8, field, 0u32) }
+            let step: PathStep = if row.is_variant { StepCase(int.narrow(c), field) } else { StepField(field) }
             let inner = row.field_ranges[k].start
             if !borrows(raw, m, inner, mut n.owned, mut d)? { continue }
-            let part = if add { intern_word(mut n.words, node, tag, x, y, mut d)? } else if let Some(k) = known_word(n.words, node, tag, x, y) { k } else { return Ok(false) }
+            let part = if add { intern_drop_step(mut n.words, node, step, mut d)? } else if let Some(k) = known_drop(n.words, DropAt(parent: node, step: step)) { k } else { return Ok(false) }
             if !track_borrowed(raw, m, inner, part, add, mut n, mut d)? { return Ok(false) }
         }
     }
@@ -211,8 +211,8 @@ fn tracked_over(n: DropNames, node: u64) -> Option[u64] {
     let mut at = node
     loop {
         if let Some(q) = map.get(n.index, at) { return Some(q) }
-        if n.words.paths[at].tag == 255 { return None }
-        at = n.words.paths[at].parent
+        let Some(up) = drop_parent(n.words, at) else { return None }
+        at = up
     }
 }
 
@@ -240,7 +240,7 @@ fn lend_at_path(dg: DropGuards, now: Flow, from: u64, from_path: source.borrow_c
     if list.is_empty(parts) { return }
     for base_x in w.names[from] {
         let x = if !list.is_empty(from_path) {
-            option.unwrap_or(known_word_fields(w, base_x, from_path), base_x)
+            option.unwrap_or(known_drop_fields(w, base_x, from_path), base_x)
         } else {
             base_x
         }
@@ -251,7 +251,7 @@ fn lend_at_path(dg: DropGuards, now: Flow, from: u64, from_path: source.borrow_c
         for entry in now.lent {
             let (e, o) = link_ends(entry)
             if !overlaps(w, n.tracked[e], owner) { continue }
-            if word_under(w, uncut(w, n.tracked[e]), owner) { lent = true }
+            if drop_path_under(w, uncut(w, n.tracked[e]), owner) { lent = true }
             let bits = entry & LENT_BITS
             for t in parts { list.push(mut more, lent_entry(t, o, bits | unsure)) }
         }
@@ -278,17 +278,26 @@ fn lend_at_path(dg: DropGuards, now: Flow, from: u64, from_path: source.borrow_c
 
 // Where a part of `x` lands when `x` is copied to `y`, or the closest
 // place around it that has a name.
-fn lands_at(w: WordPaths, part: u64, x: u64, y: u64) -> (u64, bool) {
+fn lands_at(w: DropPaths, part: u64, x: u64, y: u64) -> (u64, bool) {
     if part == x { return (y, true) }
-    let step = view w.paths[part]
-    let (up, whole) = lands_at(w, step.parent, x, y)
-    if !whole { return (up, false) }
-    if let Some(k) = known_word(w, up, step.tag, step.x, step.y) { (k, true) } else { (up, false) }
+    match w.paths[part] {
+        DropRootNode(_) => (y, false),
+        DropAt(parent: p, step: step) => {
+            let (up, whole) = lands_at(w, p, x, y)
+            if !whole { return (up, false) }
+            if let Some(k) = known_drop(w, DropAt(parent: up, step: step)) { (k, true) } else { (up, false) }
+        },
+        DropCut(parent: p) => {
+            let (up, whole) = lands_at(w, p, x, y)
+            if !whole { return (up, false) }
+            if let Some(k) = known_drop(w, DropCut(parent: up)) { (k, true) } else { (up, false) }
+        },
+    }
 }
 
 fn behind(n: DropNames, node: u64, held: bool) -> u64 {
     if !held { return node }
-    if let Some(k) = known_word(n.words, node, 0, 0, 0) { k } else { node }
+    if let Some(k) = known_drop(n.words, DropAt(parent: node, step: StepDeref)) { k } else { node }
 }
 
 // The entries `to` gets with what it takes from `from`. An element is
@@ -301,11 +310,15 @@ fn pass_lent(dg: DropGuards, now: Flow, from: u64, to: u64, held: u8, element: b
         let (e, s) = link_ends(entry)
         let node = n.tracked[e]
         // What a call lends through a pointer to change can be taken out.
-        if (gives && drop_root(w, node).x == 2) || !denotes(dg, now, from, e) { continue }
+        let viewed_root = match drop_root(w, node) {
+            DropViewParam(_) | DropBorrowedResult(_) => true,
+            _ => false,
+        }
+        if (gives && viewed_root) || !denotes(dg, now, from, e) { continue }
         for name in w.names[from] {
             let x = behind(n, name, held == 1)
-            let over = word_under(w, uncut(w, node), x)
-            if !over && !word_under(w, x, node) { continue }
+            let over = drop_path_under(w, uncut(w, node), x)
+            if !over && !drop_path_under(w, x, node) { continue }
             for y in w.names[to] {
                 let into = behind(n, y, held == 2)
                 let (at, _) = if over || element { (into, true) } else { lands_at(w, node, x, into) }
@@ -377,7 +390,7 @@ type PlaceEnd: key = Released | Written | Unframed
 fn end_lent(dg: DropGuards, mut now: Flow, node: u64, how: PlaceEnd) {
     if list.is_empty(now.lent) { return }
     let w = view dg.names.words
-    let root = word_root(w, node)
+    let root = drop_root_id(w, node)
     let mut near = false
     for entry in now.lent {
         if (entry & LENT_ENDED) == 0 && dg.names.roots[(entry >> 36) & 0x3fff] == root {
@@ -390,7 +403,7 @@ fn end_lent(dg: DropGuards, mut now: Flow, node: u64, how: PlaceEnd) {
         let entry = now.lent[i]
         let s = dg.names.tracked[(entry >> 36) & 0x3fff]
         if (entry & LENT_ENDED) != 0 || !overlaps(w, s, node) { continue }
-        if (entry & LENT_PLACE) != 0 && (how == Released || (how == Written && word_under(w, s, node))) { continue }
+        if (entry & LENT_PLACE) != 0 && (how == Released || (how == Written && drop_path_under(w, s, node))) { continue }
         if how != Released && ((entry & LENT_THERE) == 0 || past_pointer(w, node, s)) { continue }
         now.lent[i] = entry | LENT_ENDED
     }
@@ -479,7 +492,7 @@ fn change_place_at_path(
     let mut nodes: List[u64] = list.new()
     for offset in [0u64, n.bank] {
         for base_x in w.names[offset + id] {
-            let node = option.unwrap_or(known_word_fields(w, base_x, path), base_x)
+            let node = option.unwrap_or(known_drop_fields(w, base_x, path), base_x)
             if !has_node(nodes, node) { list.push(mut nodes, node) }
             invalidate_borrows(dg, mut now, Some(node), None)
             end_lent(dg, mut now, node, Released)
@@ -513,8 +526,8 @@ fn change_place_at_path(
                         }
                     }
                 }
-                if w.paths[at].tag == 255 { break }
-                at = w.paths[at].parent
+                let Some(up) = drop_parent(w, at) else { break }
+                at = up
             }
         }
     }
@@ -606,19 +619,29 @@ fn shows_plain(n: DropNames, raw: Bytes, m: Module, kind: At, id: u64, node: u64
     let w = view n.words
     for offset in [0u64, n.bank] {
         for x in w.names[offset+id] {
-            if !word_under(w, x, node) { continue }
+            if !drop_path_under(w, x, node) { continue }
             let mut at = node
             while at != x {
-                let step = view w.paths[at]
+                let Some(parent) = drop_parent(w, at) else { return Ok(false) }
+                let cur = at
                 let mut hold = Owned
-                let up = part_kind(w, raw, m, kind, x, step.parent, mut hold)?
-                at = step.parent
+                let up = part_kind(w, raw, m, kind, x, parent, mut hold)?
+                at = parent
                 if hold != Owned { continue }
                 // The field that shows it.
                 let (AtDecl(t) | AtPointer(t)) = up else { return Ok(false) }
                 let row = view m.tables.shapes[int.widen(t)]
-                if row.is_variant != (step.tag == 2) { return Ok(false) }
-                let k: u64 = if step.tag == 2 { row.cases[int.widen(step.x)].start+int.widen(step.y) } else { int.widen(step.x) }
+                let k: u64 = match w.paths[cur] {
+                    DropAt(step: StepCase(c, f), ..) => {
+                        if !row.is_variant { return Ok(false) }
+                        row.cases[int.widen(c)].start + int.widen(f)
+                    },
+                    DropAt(step: StepField(f), ..) => {
+                        if row.is_variant { return Ok(false) }
+                        int.widen(f)
+                    },
+                    _ => return Ok(false),
+                }
                 let start = row.field_ranges[k].start
                 if raw[start] != 11 || !plain(raw, m, start+1, mut d)? { return Ok(false) }
                 break
@@ -661,12 +684,12 @@ fn plain(raw: Bytes, m: Module, start: u64, mut d: Debit) -> Result[bool, Admiss
 fn check_lent_node(dg: DropGuards, now: Flow, id: u64, x: u64, inside: bool, f: u64, bi: u64) -> Result[(), AdmissionError] {
     if list.is_empty(now.lent) { return Ok(()) }
     let w = view dg.names.words
-    let root = word_root(w, x)
+    let root = drop_root_id(w, x)
     for entry in now.lent {
         let t = entry >> 50
         if (entry & LENT_ENDED) == 0 || dg.names.roots[t] != root { continue }
         let node = uncut(w, dg.names.tracked[t])
-        if (word_under(w, node, x) || (inside && word_under(w, uncut(w, x), node))) && denotes(dg, now, id, t) {
+        if (drop_path_under(w, node, x) || (inside && drop_path_under(w, uncut(w, x), node))) && denotes(dg, now, id, t) {
             return Error(loan_over(dg, entry, "reads", f, bi))
         }
     }
