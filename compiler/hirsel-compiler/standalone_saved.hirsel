@@ -78,8 +78,7 @@ fn unit_stamp(
     c: check.Checked,
     s: native.Session,
     link: layout.Link,
-    prefix: u64,
-    row: Stretch,
+    row: List[CodeSite],
     hashes: List[Bytes],
     generated: List[bool],
 ) -> Bytes {
@@ -89,53 +88,39 @@ fn unit_stamp(
     let runtime = direct.runtime_names()
     let mut files: Map[u64, bool] = map.new()
     let mut buf: Bytes = []
-    // The line program and all ranges are relative to the unit start.
-    ir.put_word_le(mut buf, row.to - row.from)
-    for pos in row.first .. row.last {
-        let k = layout.by_pc(link, pos)
-        if link.cells[k] == 0 {
+    for site in row {
+        let item = view link.members[site.slot]
+        let d = view item.defs[site.definition]
+        let (take name, origin) = def_origin(m, c, s, runtime, d.symbol)
+        ir.put_word_le(mut buf, d.extent)
+        put_sized_bytes(mut buf, string.as_bytes(name))
+        stamp_place(mut buf, m, origin, mut files)
+        let src = view item.exec.source
+        if d.symbol != item.header.origin || d.offset != 0 || src.base == 0 {
+            ir.put_byte(mut buf, 0u8)
             continue
         }
-        let item = view link.members[k]
-        for d in item.defs {
-            if d.role != member.Code || d.extent == 0 {
-                continue
-            }
-            let (take name, origin) = def_origin(m, c, s, runtime, d.symbol)
-            ir.put_word_le(
-                mut buf,
-                prefix + link.starts[k] + item.sections[d.section].start + d.offset - row.from,
-            )
-            ir.put_word_le(mut buf, d.extent)
-            put_sized_bytes(mut buf, string.as_bytes(name))
-            stamp_place(mut buf, m, origin, mut files)
-            let src = view item.exec.source
-            if d.symbol != item.header.origin || d.offset != 0 || src.base == 0 {
-                ir.put_byte(mut buf, 0u8)
-                continue
-            }
-            ir.put_byte(mut buf, 1u8)
-            stamp_body(mut buf, m, c, src.base, false, mut files)
-            ir.put_word_le(mut buf, list.len(src.inlined))
-            for call in src.inlined {
-                stamp_body(mut buf, m, c, call.base, true, mut files)
-                ir.put_word_le(mut buf, call.call)
-            }
-            if let member.Function(id) = d.symbol {
-                if let Some((digest, _)) = map.get(s.inputs.slots, id) {
-                    ir.put_byte(mut buf, 1u8)
-                    for j in 0u64 .. 8 {
-                        ir.put_word_le(mut buf, digest[j])
-                    }
-                    continue
+        ir.put_byte(mut buf, 1u8)
+        stamp_body(mut buf, m, c, src.base, false, mut files)
+        ir.put_word_le(mut buf, list.len(src.inlined))
+        for call in src.inlined {
+            stamp_body(mut buf, m, c, call.base, true, mut files)
+            ir.put_word_le(mut buf, call.call)
+        }
+        if let member.Function(id) = d.symbol {
+            if let Some((digest, _)) = map.get(s.inputs.slots, id) {
+                ir.put_byte(mut buf, 1u8)
+                for j in 0u64 .. 8 {
+                    ir.put_word_le(mut buf, digest[j])
                 }
+                continue
             }
-            ir.put_byte(mut buf, 0u8)
-            ir.put_word_le(mut buf, list.len(src.rows))
-            for site in src.rows {
-                ir.put_word_le(mut buf, site.insn)
-                ir.put_word_le(mut buf, site.at)
-            }
+        }
+        ir.put_byte(mut buf, 0u8)
+        ir.put_word_le(mut buf, list.len(src.rows))
+        for site in src.rows {
+            ir.put_word_le(mut buf, site.insn)
+            ir.put_word_le(mut buf, site.at)
         }
     }
     for (i, _) in files {
@@ -158,11 +143,9 @@ fn saved_slice(image: Bytes, span: (u64, u64)) -> Option[Bytes] {
     Some(ir.dup(ir.slice_list(image, at, at + size)))
 }
 
-// Keep the verified bases. Most units land at the very same addresses;
-// only a moved section needs its internal references adjusted.
 fn saved_unit(
     s: native.Session,
-    from: u64,
+    code: List[CodeSite],
     k: u64,
     stamp: Bytes,
     previous: Bytes,
@@ -178,9 +161,9 @@ fn saved_unit(
     let line = saved_slice(previous, u.line)?
     let strs = saved_slice(previous, u.strs)?
     if u.program > list.len(info)
-        || list.len(info) - u.program < 4
-        || u.start > list.len(line)
-        || list.len(line) - u.start < 8
+        || list.len(info) - u.program < 16
+        || list.len(u.starts) != list.len(code)
+        || list.len(u.ends) != list.len(code)
         || int.widen::[u32, u64](ir.word_le(info, u.program)) != u.line_base {
         return None
     }
@@ -193,26 +176,39 @@ fn saved_unit(
             return None
         }
     }
-    let pc: u64 = ir.word_le(line, u.start)
-    for at in u.addresses {
-        if at > list.len(info) || list.len(info) - at < 8 {
+    let mut first = 0u64
+    for i in 0u64 .. list.len(code) {
+        let start = u.starts[i]
+        if start > list.len(line)
+            || list.len(line) - start < 8
+            || u.ends[i] <= first
+            || u.ends[i] > list.len(u.addresses) {
             return None
         }
-        let addr: u64 = ir.word_le(info, at)
-        if addr < pc || addr < table.text.vaddr || addr - table.text.vaddr > table.text.len {
+        let pc: u64 = ir.word_le(line, start)
+        if pc < table.text.vaddr
+            || pc - table.text.vaddr > table.text.len
+            || code[i].len > table.text.len - (pc - table.text.vaddr) {
             return None
         }
+        for j in first .. u.ends[i] {
+            let at = u.addresses[j]
+            if at > list.len(info) || list.len(info) - at < 8 {
+                return None
+            }
+            let addr: u64 = ir.word_le(info, at)
+            if addr < pc || addr - pc >= code[i].len || j == first && addr != pc {
+                return None
+            }
+        }
+        first = u.ends[i]
     }
-    if pc < table.text.vaddr || pc - table.text.vaddr > table.text.len {
-        return None
-    }
-    // The saved line program starts with the old absolute CU address.
-    // DWARF assembly subtracts this basis and adds the new text address.
-    if pc < from {
+    if first != list.len(u.addresses) {
         return None
     }
     Some(DebugUnit(
-        bases: (u.line_base, u.strs_base, pc - from),
+        bases: (u.line_base, u.strs_base),
+        code: ir.dup(code),
         bindings: [],
         stamp: ir.dup(stamp),
         files: ir.dup(u.files),
@@ -222,7 +218,8 @@ fn saved_unit(
         program: u.program,
         names: ir.dup(u.names),
         addresses: ir.dup(u.addresses),
-        start: u.start,
+        starts: ir.dup(u.starts),
+        ends: ir.dup(u.ends),
     ))
 }
 
@@ -296,8 +293,7 @@ fn index_parts(
     let mut line_base = 0u64
     let mut strs_base = 0u64
     let mut f = 0u64
-    let rows = stretches(link, table.prefix)
-    for k in 0u64 .. list.len(rows) {
+    for k in 0u64 .. list.len(debug.units) {
         let u = view debug.units[k]
         ir.push(
             mut table.units,
@@ -313,35 +309,38 @@ fn index_parts(
                 program: u.program,
                 names: ir.dup(u.names),
                 addresses: ir.dup(u.addresses),
-                start: u.start,
+                starts: ir.dup(u.starts),
+                ends: ir.dup(u.ends),
             ),
         )
         info += list.len(u.info)
         line_base += list.len(u.line)
         strs_base += list.len(u.strs)
-        for pos in rows[k].first .. rows[k].last {
-            let i = layout.by_pc(link, pos)
-            table.rows[i].cu_idx = Some(k)
-            if let Some(kept) = view debug.frames {
-                if let Some((offset, size)) = kept.programs[i] {
-                    table.rows[i].fde = Some((table.frames.0 + offset, size))
-                }
-                continue
+        for site in u.code {
+            table.rows[site.slot].cu_idx = Some(k)
+        }
+    }
+    for pos in 0u64 .. list.len(link.members) {
+        let i = layout.by_pc(link, pos)
+        if let Some(kept) = view debug.frames {
+            if let Some((offset, size)) = kept.programs[i] {
+                table.rows[i].fde = Some((table.frames.0 + offset, size))
             }
-            if frame == 0 || f >= list.len(prog.unwind) {
-                continue
-            }
-            let item = view link.members[i]
-            let Some(cs) = member.code_section(item) else {
-                continue
-            }
-            let fde = view prog.unwind[f]
-            if fde.pc_offset == table.prefix + link.starts[i] + item.sections[cs].start {
-                let size = list.len(fde.program)
-                table.rows[i].fde = Some((frame + 17, size))
-                frame += (17 + size + 7) / 8 * 8
-                f += 1
-            }
+            continue
+        }
+        if frame == 0 || f >= list.len(prog.unwind) {
+            continue
+        }
+        let item = view link.members[i]
+        let Some(cs) = member.code_section(item) else {
+            continue
+        }
+        let fde = view prog.unwind[f]
+        if fde.pc_offset == table.prefix + link.starts[i] + item.sections[cs].start {
+            let size = list.len(fde.program)
+            table.rows[i].fde = Some((frame + 17, size))
+            frame += (17 + size + 7) / 8 * 8
+            f += 1
         }
     }
     // Each live source number has a row. Many rows share one marker stream.
@@ -519,16 +518,11 @@ fn unit_bindings(
     c: check.Checked,
     s: native.Session,
     link: layout.Link,
-    prefix: u64,
-    row: Stretch,
+    row: List[CodeSite],
 ) -> Bytes {
     let mut buf: Bytes = []
-    list.put_word_le(mut buf, row.to - row.from)
-    for pos in row.first .. row.last {
-        let k = layout.by_pc(link, pos)
-        if link.cells[k] == 0 {
-            continue
-        }
+    for site in row {
+        let k = site.slot
         let item = view link.members[k]
         if list.is_empty(item.defs)
             || item.defs[0].symbol != item.header.origin
@@ -538,13 +532,11 @@ fn unit_bindings(
             || list.len(item.defs) == 2 && item.defs[1].role == member.Code {
             return []
         }
-        let start = prefix + link.starts[k] + item.sections[0].start - row.from
         let extent = item.defs[0].extent
         if let member.Runtime(id) = item.header.origin && item.exec.source.base == 0 {
             // Runtime names are fixed by their ID. They have no source rows.
             ir.put_byte(mut buf, 2u8)
             list.put_word_le(mut buf, id)
-            list.put_word_le(mut buf, start)
             list.put_word_le(mut buf, extent)
             continue
         }
@@ -564,7 +556,6 @@ fn unit_bindings(
             put_sized_bytes(mut buf, string.as_bytes(name))
             list.put_word_le(mut buf, option.unwrap_or(origin, check.NONE))
         }
-        list.put_word_le(mut buf, start)
         list.put_word_le(mut buf, extent)
         let lines = s.features[k].lines
         for j in 0u64 .. 4 {

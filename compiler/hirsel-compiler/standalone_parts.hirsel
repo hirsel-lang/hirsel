@@ -2,15 +2,11 @@
 // unwind rows. Each only reads the program and the finished link, so workers make them side
 // by side.
 
-// The code a debug unit covers before the next one starts.
-const UNIT_CODE: u64 = 262144
-
-// The members of one debug unit and the text they cover.
-type Stretch: plain {
-    first: u64,
-    last: u64,
-    from: u64,
-    to: u64
+type CodeSite: plain {
+    slot: u64,
+    definition: u64,
+    start: u64,
+    len: u64,
 }
 
 type ImageParts {
@@ -20,24 +16,62 @@ type ImageParts {
     unwind: List[UnwindFde]
 }
 
-// Only the link decides where a unit ends, so an image has the same units at any worker count.
-fn stretches(link: layout.Link, prefix_len: u64) -> List[Stretch] {
-    let n = list.len(link.members)
-    let mut out: List[Stretch] = ir.empty_list()
-    let mut first = 0u64
-    let mut from = 0u64
-    for k in 0u64 .. n {
-        let index = layout.by_pc(link, k)
-        let at = prefix_len + link.starts[index]
-        if link.cells[index] != 0 && at - from >= UNIT_CODE {
-            ir.push(mut out, Stretch(first: first, last: k, from: from, to: at))
-            first = k
-            from = at
+fn debug_code(link: layout.Link, prefix: u64) -> List[CodeSite] {
+    let mut code: List[CodeSite] = []
+    for pos in 0u64 .. list.len(link.members) {
+        let k = layout.by_pc(link, pos)
+        if link.cells[k] == 0 {
+            continue
+        }
+        let item = view link.members[k]
+        for i in 0u64 .. list.len(item.defs) {
+            let d = view item.defs[i]
+            if d.role != member.Code || d.extent == 0 {
+                continue
+            }
+            let start = prefix + link.starts[k] + item.sections[d.section].start + d.offset
+            let mut j = list.len(code)
+            ir.push(mut code, CodeSite(slot: k, definition: i, start: start, len: d.extent))
+            while j > 0 && code[j - 1].start > start {
+                list.swap(mut code, j - 1, j)
+                j -= 1
+            }
         }
     }
-    let end = prefix_len + list.len(link.image)
-    ir.push(mut out, Stretch(first: first, last: n, from: from, to: end))
-    take out
+    take code
+}
+
+fn file_code(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    prefix: u64,
+    generated: List[bool],
+) -> List[List[CodeSite]] {
+    let other = list.len(generated)
+    let mut buckets: List[List[CodeSite]] = []
+    for _ in 0u64 .. other + 1 {
+        ir.push(mut buckets, ir.empty_list())
+    }
+    for site in debug_code(link, prefix) {
+        let symbol = link.members[site.slot].defs[site.definition].symbol
+        let mut file = other
+        if let Some(at) = definition_offset(m, c, s, symbol) {
+            let i = check.source_file(m, at)
+            if !generated[i] {
+                file = i
+            }
+        }
+        ir.push(mut buckets[file], site)
+    }
+    let mut rows: List[List[CodeSite]] = []
+    for i in 0u64 .. other + 1 {
+        if !list.is_empty(buckets[i]) {
+            ir.push(mut rows, replace(mut buckets[i], []))
+        }
+    }
+    take rows
 }
 
 fn put_sized_bytes(mut out: Bytes, data: Bytes) {
@@ -76,7 +110,6 @@ fn next_row(data: Bytes, mut at: u64) -> List[u64] {
 fn put_unit_part(mut out: Bytes, u: DebugUnit, unwind: List[UnwindFde]) {
     ir.put_word_le(mut out, u.bases.0)
     ir.put_word_le(mut out, u.bases.1)
-    ir.put_word_le(mut out, u.bases.2)
     put_sized_bytes(mut out, u.bindings)
     put_sized_bytes(mut out, u.stamp)
     ir.put_word_le(mut out, list.len(u.files))
@@ -90,7 +123,8 @@ fn put_unit_part(mut out: Bytes, u: DebugUnit, unwind: List[UnwindFde]) {
     ir.put_word_le(mut out, u.program)
     put_row(mut out, u.names)
     put_row(mut out, u.addresses)
-    ir.put_word_le(mut out, u.start)
+    put_row(mut out, u.starts)
+    put_row(mut out, u.ends)
     ir.put_word_le(mut out, list.len(unwind))
     for row in unwind {
         ir.put_word_le(mut out, row.pc_offset)
@@ -99,8 +133,8 @@ fn put_unit_part(mut out: Bytes, u: DebugUnit, unwind: List[UnwindFde]) {
     }
 }
 
-fn next_part(data: Bytes, mut at: u64, mut out: ImageParts) {
-    let bases = (next_word(data, mut at), next_word(data, mut at), next_word(data, mut at))
+fn next_part(data: Bytes, mut at: u64, mut out: ImageParts, code: List[CodeSite]) {
+    let bases = (next_word(data, mut at), next_word(data, mut at))
     let bindings = next_sized(data, mut at)
     let stamp = next_sized(data, mut at)
     let mut files: List[(String, u64)] = ir.empty_list()
@@ -129,7 +163,9 @@ fn next_part(data: Bytes, mut at: u64, mut out: ImageParts) {
             program: program,
             names: take names,
             addresses: take addresses,
-            start: next_word(data, mut at),
+            starts: next_row(data, mut at),
+            ends: next_row(data, mut at),
+            code: ir.dup(code),
         ),
     )
     for _ in 0u64 .. next_word(data, mut at) {
@@ -158,15 +194,15 @@ fn image_parts(
     plan: native.SourcePlan,
 ) -> ImageParts {
     let prior = option.is_some(view s.old_link)
-    let rows = stretches(link, prefix_len)
-    let n = list.len(rows)
     let generated = check.generated_files(m)
+    let rows = file_code(m, c, s, link, prefix_len, generated)
+    let n = list.len(rows)
     let unit = scoped fn(k: u64, mut lines: List[check.FileLines]) -> DebugUnit {
-        let row = rows[k]
+        let row = view rows[k]
         let bindings = if list.is_empty(plan.shape) {
             []
         } else {
-            unit_bindings(m, c, s, link, prefix_len, row)
+            unit_bindings(m, c, s, link, row)
         }
         let stamp = if let Some(
             table,
@@ -178,14 +214,14 @@ fn image_parts(
             && table.units[k].bindings == bindings {
             ir.dup(table.units[k].stamp)
         } else {
-            unit_stamp(m, c, s, link, prefix_len, row, hashes, generated)
+            unit_stamp(m, c, s, link, row, hashes, generated)
         }
-        if let Some(take mut saved) = saved_unit(s, row.from, k, stamp, previous) {
+        if let Some(take mut saved) = saved_unit(s, row, k, stamp, previous) {
             saved.bindings = take bindings
             return take saved
         }
-        let d = member_debug(m, c, s, link, prefix_len, mut lines, row.first, row.last, generated)
-        let mut u = debug_unit(d, row.from, row.to)
+        let d = member_debug(m, c, s, link, mut lines, row, generated)
+        let mut u = debug_unit(d, row)
         u.bindings = take bindings
         u.stamp = take stamp
         take u
@@ -205,7 +241,11 @@ fn image_parts(
     // The last job is the task sources.
     let mut costs: List[u64] = ir.empty_list()
     for row in rows {
-        ir.push(mut costs, row.to - row.from + 1)
+        let mut cost = 1u64
+        for site in row {
+            cost += site.len
+        }
+        ir.push(mut costs, cost)
     }
     if make_sources {
         ir.push(mut costs, list.len(m.source) / 4 + 1)
@@ -239,8 +279,8 @@ fn image_parts(
                         link,
                         prefix_len,
                         arm,
-                        rows[k].first,
-                        rows[k].last,
+                        list.len(link.members) * k / n,
+                        list.len(link.members) * (k + 1) / n,
                         Some(view s),
                         previous,
                     )
@@ -256,7 +296,7 @@ fn image_parts(
         let mut at: List[u64] = ir.empty_list()
         ir.fill(mut at, workers, 0u64)
         for k in 0u64 .. n {
-            next_part(made[owner[k]], mut at[owner[k]], mut out)
+            next_part(made[owner[k]], mut at[owner[k]], mut out, rows[k])
         }
         if make_sources {
             let data = view made[owner[n]]
