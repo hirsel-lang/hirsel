@@ -1,36 +1,19 @@
 type SlabPlan {
-    slab_sizes: List[u64],
-    cur_slab: u32,
-    cur_len: u64
+    total_bytes: u64
 }
 
 fn new_slab_plan() -> SlabPlan {
-    SlabPlan(slab_sizes: list.new(), cur_slab: SHARED_NONE, cur_len: 0)
+    SlabPlan(total_bytes: 0)
 }
 
 fn plan_span(mut plan: SlabPlan, width: u64) -> Result[SharedSpan, store.Error] {
     if width == 0 {
-        return Ok(SharedSpan(slab: SHARED_NONE, offset: 0, len: 0))
+        return Ok(SharedSpan(offset: 0, len: 0))
     }
     let len32 = shared_u32(width)?
-    if width > SHARED_SLAB_TARGET {
-        let idx = shared_u32(list.len(plan.slab_sizes))?
-        types.capacity(list.try_reserve(mut plan.slab_sizes, 1))?
-        list.push(mut plan.slab_sizes, width)
-        return Ok(SharedSpan(slab: idx, offset: 0, len: len32))
-    }
-    if plan.cur_slab == SHARED_NONE || plan.cur_len + width > SHARED_SLAB_TARGET {
-        let idx = shared_u32(list.len(plan.slab_sizes))?
-        types.capacity(list.try_reserve(mut plan.slab_sizes, 1))?
-        list.push(mut plan.slab_sizes, width)
-        plan.cur_slab = idx
-        plan.cur_len = width
-        return Ok(SharedSpan(slab: idx, offset: 0, len: len32))
-    }
-    let off32 = shared_u32(plan.cur_len)?
-    plan.cur_len += width
-    plan.slab_sizes[int.widen(plan.cur_slab)] = plan.cur_len
-    Ok(SharedSpan(slab: plan.cur_slab, offset: off32, len: len32))
+    let off = plan.total_bytes
+    plan.total_bytes = add_charge(plan.total_bytes, width)?
+    Ok(SharedSpan(offset: off, len: len32))
 }
 
 fn seq_charge(elem: u64, cap: u64) -> Result[u64, store.Error] {
@@ -63,91 +46,209 @@ fn exact_copy[T: shareable](src: List[T]) -> Result[List[T], store.Error] {
     )
 }
 
-fn build_slab_tree(
-    take slab_bufs: List[Bytes],
-) -> Result[(Option[Shared[SlabNode]], u8, u64), store.Error] {
-    let n = list.len(slab_bufs)
-    if n == 0 {
-        return Ok((None, 0u8, 0u64))
+fn arena_slice(arena: Bytes, span: SharedSpan) -> View[Bytes] in arena noalloc {
+    list.slice(arena, span.offset, span.offset + int.widen(span.len))
+}
+
+fn pack_leaf_cell_span(
+    entry: SharedPageEntry,
+    raw: Bytes,
+    blobs: List[SharedSpan],
+    cell: u64,
+) -> SharedSpan noalloc {
+    if raw[cell] == 0u8 {
+        let len: u32 = int.truncate((int.widen((list.word_le(raw, cell + 1) : u16)) : u64))
+        let off: u64 = entry.offset + cell + 3
+        return SharedSpan(offset: off, len: len)
     }
-    let mut charge_total = 0u64
-    let shared_bytes_node = option.unwrap(charge.shared(bytes[Bytes]))
-    let shared_slab_node = option.unwrap(charge.shared(bytes[SlabNode]))
-    let mut level_nodes: List[
-        Shared[SlabNode],
-    ] = manifest.disk_allocation(
-        scoped fn() -> Result[List[Shared[SlabNode]], store.Error] {
-            Ok(list.with_capacity(n))
-        },
-    )?
-    for take buf in take slab_bufs {
-        let buf_charge = seq_charge(bytes[u8], list.capacity(buf))?
-        charge_total = add_charge(charge_total, buf_charge)?
-        charge_total = add_charge(charge_total, shared_bytes_node)?
-        charge_total = add_charge(charge_total, shared_slab_node)?
-        let moved: core.Cell[Option[Bytes]] = cell.new(Some(take buf))
-        let leaf = manifest.disk_allocation(
-            scoped fn() -> Result[Shared[SlabNode], store.Error] {
-                let raw = option.unwrap(cell.replace(moved, None))
-                Ok(shared.new(SlabLeaf(shared.new(take raw))))
-            },
-        )?
-        list.push(mut level_nodes, take leaf)
+    let body = page_layout.raw_blob_body(raw, cell)
+    blobs[int.widen(entry.blobs_start) + int.widen(body)]
+}
+
+fn collection_kind_to_u8(kind: page_descriptor.CollectionKind) -> u8 noalloc {
+    match kind {
+        TableCollection => SHARED_KIND_TABLE,
+        CellCollection => SHARED_KIND_CELL,
+        LogCollection => SHARED_KIND_LOG,
+        IndexCollection => SHARED_KIND_OTHER,
+        BlobsCollection => SHARED_KIND_OTHER,
     }
-    let mut shift = 0u8
-    while list.len(level_nodes) > 1 forever {
-        let count = list.len(level_nodes)
-        let groups = (count + 15) / 16
-        let mut next_level: List[
-            Shared[SlabNode],
-        ] = manifest.disk_allocation(
-            scoped fn() -> Result[List[Shared[SlabNode]], store.Error] {
-                Ok(list.with_capacity(groups))
-            },
-        )?
-        let mut g = 0u64
-        while g < groups limit groups {
-            let mut slots: Inline[
-                Option[Shared[SlabNode]],
-                16,
-            ] = [
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ]
-            for k in 0u64 .. 16u64 {
-                let idx = g * 16 + k
-                if idx < count {
-                    slots[k] = Some(shared.share(level_nodes[idx]))
-                }
-            }
-            charge_total = add_charge(charge_total, shared_slab_node)?
-            let branch = types.capacity(
-                bound bytes shared_slab_node {
-                    shared.new(SlabBranch(take slots))
-                },
-            )?
-            list.push(mut next_level, take branch)
-            g += 1
+}
+
+fn residency_to_u8(residency: page_descriptor.Residency) -> u8 noalloc {
+    match residency {
+        ResidentMemory => SHARED_RESIDENCY_MEMORY,
+        ResidentTiered => SHARED_RESIDENCY_TIERED,
+    }
+}
+
+fn collection_index_order(a: SharedCollectionIndex, b: SharedCollectionIndex) -> Order noalloc {
+    order.compare(a.id, b.id)
+}
+
+fn index_collections_node(
+    idx: u32,
+    pages_in: List[SharedPageEntry],
+    kids_in: List[u32],
+    blobs_in: List[SharedSpan],
+    arena: Bytes,
+    mut out: List[SharedCollectionIndex],
+) -> Result[(), store.Error] {
+    if idx == SHARED_NONE {
+        return Ok(())
+    }
+    let entry = view pages_in[int.widen(idx)]
+    let raw = arena_slice(arena, SharedSpan(offset: entry.offset, len: entry.len))
+    let n = page_layout.raw_count(raw)
+    if page_layout.raw_level(raw) != 0u8 {
+        for slot in 0u64 .. n {
+            let child = kids_in[int.widen(entry.kids_start) + slot]
+            index_collections_node(child, pages_in, kids_in, blobs_in, arena, mut out)?
         }
-        level_nodes = take next_level
-        shift += 4u8
+        return Ok(())
     }
-    let root = shared.share(level_nodes[0u64])
-    Ok((Some(take root), shift, charge_total))
+    if entry.domain != 1u8 {
+        return Ok(())
+    }
+    let mut key_buf: Bytes = list.new()
+    for slot in 0u64 .. n {
+        list.clear(mut key_buf)
+        page_layout.raw_push_slot_key(mut key_buf, raw, slot)
+        if list.len(key_buf) != 4 {
+            continue
+        }
+        let id: u32 = list.word_be(key_buf, 0)
+        let child = kids_in[int.widen(entry.kids_start) + slot]
+        let cell = page_layout.raw_cell_offset(raw, slot)
+        let desc_span = pack_leaf_cell_span(entry, raw, blobs_in, cell)
+        let desc = arena_slice(arena, desc_span)
+        let fields = pages.collection_descriptor(desc)
+        let kind = collection_kind_to_u8(fields.kind)
+        let residency = residency_to_u8(fields.residency)
+        let (log_first, log_next) = if kind == SHARED_KIND_LOG {
+            ((list.word_le(desc, 64) : u64), (list.word_le(desc, 56) : u64))
+        } else {
+            (0u64, 0u64)
+        }
+        types.capacity(list.try_reserve(mut out, 1))?
+        list.push(
+            mut out,
+            SharedCollectionIndex(
+                id,
+                child,
+                kind,
+                residency,
+                desc_span,
+                log_first,
+                log_next,
+                rows: fields.rows,
+            ),
+        )
+    }
+    Ok(())
+}
+
+fn catalog_entry_order(a: SharedCatalogEntry, b: SharedCatalogEntry) -> Order noalloc {
+    order.compare(a.id, b.id)
+}
+
+fn index_catalog_node(
+    idx: u32,
+    pages_in: List[SharedPageEntry],
+    kids_in: List[u32],
+    blobs_in: List[SharedSpan],
+    arena: Bytes,
+    mut out: List[SharedCatalogEntry],
+) -> Result[(), store.Error] {
+    if idx == SHARED_NONE {
+        return Ok(())
+    }
+    let entry = view pages_in[int.widen(idx)]
+    let raw = arena_slice(arena, SharedSpan(offset: entry.offset, len: entry.len))
+    let n = page_layout.raw_count(raw)
+    if page_layout.raw_level(raw) != 0u8 {
+        for slot in 0u64 .. n {
+            let child = kids_in[int.widen(entry.kids_start) + slot]
+            index_catalog_node(child, pages_in, kids_in, blobs_in, arena, mut out)?
+        }
+        return Ok(())
+    }
+    let prefix_len = page_layout.raw_prefix_len(raw)
+    let key_prefix = if prefix_len == 0 {
+        SharedSpan(offset: 0u64, len: 0u32)
+    } else {
+        SharedSpan(offset: entry.offset + page_layout.HEADER, len: int.truncate(prefix_len))
+    }
+    let offsets = page_layout.raw_slots_offset(raw)
+    for slot in 0u64 .. n {
+        let at = (int.widen((list.word_le(raw, offsets + 2 * slot) : u16)) : u64)
+        let suffix_len = (int.widen((list.word_le(raw, at) : u16)) : u64)
+        let cell = at + 2 + suffix_len
+        let key_suffix = if suffix_len == 0 {
+            SharedSpan(offset: 0u64, len: 0u32)
+        } else {
+            SharedSpan(offset: entry.offset + at + 2, len: int.truncate(suffix_len))
+        }
+        let raw_span = pack_leaf_cell_span(entry, raw, blobs_in, cell)
+        if raw_span.len < 17u32 {
+            continue
+        }
+        let raw_val = arena_slice(arena, raw_span)
+        let id: u32 = list.word_le(raw_val, 1)
+        let parsed = catalog.catalog_name(list.new(), Some(raw_val), None)?
+        let valid = parsed.shape != 1u64
+        types.capacity(list.try_reserve(mut out, 1))?
+        list.push(
+            mut out,
+            SharedCatalogEntry(
+                id,
+                key_prefix,
+                key_suffix,
+                raw_span,
+                full_shape: parsed.shape,
+                schema_count: parsed.count,
+                valid,
+            ),
+        )
+    }
+    Ok(())
+}
+
+fn build_collection_index(
+    collections_root: u32,
+    pages_in: List[SharedPageEntry],
+    kids_in: List[u32],
+    blobs_in: List[SharedSpan],
+    arena: Bytes,
+) -> Result[List[SharedCollectionIndex], store.Error] {
+    let mut out: List[SharedCollectionIndex] = list.new()
+    index_collections_node(collections_root, pages_in, kids_in, blobs_in, arena, mut out)?
+    if list.len(out) > 1 {
+        list.sort(mut out, collection_index_order)
+    }
+    exact_copy(out)
+}
+
+fn build_catalog_index(
+    catalog_root: u32,
+    pages_in: List[SharedPageEntry],
+    kids_in: List[u32],
+    blobs_in: List[SharedSpan],
+    arena: Bytes,
+) -> Result[List[SharedCatalogEntry], store.Error] {
+    let mut out: List[SharedCatalogEntry] = list.new()
+    index_catalog_node(catalog_root, pages_in, kids_in, blobs_in, arena, mut out)?
+    let n = list.len(out)
+    if n > 1 {
+        list.sort(mut out, catalog_entry_order)
+        for i in 1u64 .. n {
+            if out[i].id == out[i - 1].id {
+                out[i - 1].valid = false
+                out[i].valid = false
+            }
+        }
+    }
+    exact_copy(out)
 }
 
 fn finalize_backing(
@@ -165,22 +266,33 @@ fn finalize_backing(
     pages_in: List[SharedPageEntry],
     kids_in: List[u32],
     blobs_in: List[SharedSpan],
-    take slab_bufs: List[Bytes],
+    take arena: Bytes,
     tiered_in: Option[SharedTieredData],
 ) -> Result[SharedState, store.Error] {
-    let (take slabs, slab_shift, slab_charge) = build_slab_tree(take slab_bufs)?
     let keyed_roots = exact_copy(keyed_roots_in)?
     let pages = exact_copy(pages_in)?
     let kids = exact_copy(kids_in)?
     let blobs = exact_copy(blobs_in)?
+    let collections = build_collection_index(collections_root, pages, kids, blobs, arena)?
+    let catalog_entries = build_catalog_index(catalog_root, pages, kids, blobs, arena)?
+
+    let arena_charge = seq_charge(bytes[u8], list.capacity(arena))?
 
     let outer_node = option.unwrap(charge.shared(bytes[SharedBacking]))
     let mut total = outer_node
-    total = add_charge(total, slab_charge)?
+    total = add_charge(total, arena_charge)?
     total = add_charge(total, seq_charge(bytes[u32], list.capacity(keyed_roots))?)?
     total = add_charge(total, seq_charge(bytes[SharedPageEntry], list.capacity(pages))?)?
     total = add_charge(total, seq_charge(bytes[u32], list.capacity(kids))?)?
     total = add_charge(total, seq_charge(bytes[SharedSpan], list.capacity(blobs))?)?
+    total = add_charge(
+        total,
+        seq_charge(bytes[SharedCollectionIndex], list.capacity(collections))?,
+    )?
+    total = add_charge(
+        total,
+        seq_charge(bytes[SharedCatalogEntry], list.capacity(catalog_entries))?,
+    )?
 
     let tiered = match view tiered_in {
         None => None,
@@ -227,8 +339,9 @@ fn finalize_backing(
         pages: take pages,
         kids: take kids,
         blobs: take blobs,
-        slabs: take slabs,
-        slab_shift,
+        arena: take arena,
+        collections: take collections,
+        catalog_entries: take catalog_entries,
         tiered: take tiered,
         empty_bytes: list.new(),
     )
@@ -331,7 +444,6 @@ fn direct_plan_page(
     list.push(
         mut work.pages,
         SharedPageEntry(
-            slab: span.slab,
             offset: span.offset,
             len: span.len,
             domain: domain_to_u8(domain),
@@ -355,25 +467,24 @@ fn raw_inline_descriptor(raw: Bytes, slot: u64) -> View[Bytes] in raw noalloc {
     option.unwrap(page_layout.raw_inline_value(raw, cell))
 }
 
-fn allocate_slabs(slab_sizes: List[u64]) -> Result[List[Bytes], store.Error] {
+fn allocate_arena(total_bytes: u64) -> Result[Bytes, store.Error] {
+    if total_bytes == 0 {
+        return Ok(list.new())
+    }
     manifest.disk_allocation(
-        scoped fn() -> Result[List[Bytes], store.Error] {
-            let mut bufs: List[Bytes] = list.with_capacity(list.len(slab_sizes))
-            for size in slab_sizes {
-                let mut buf: Bytes = list.with_capacity(size)
-                list.fill(mut buf, size, 0u8)
-                list.push(mut bufs, take buf)
-            }
-            Ok(take bufs)
+        scoped fn() -> Result[Bytes, store.Error] {
+            let mut buf: Bytes = list.with_capacity(total_bytes)
+            list.fill(mut buf, total_bytes, 0u8)
+            Ok(take buf)
         },
     )
 }
 
-fn write_span(mut slab_bufs: List[Bytes], span: SharedSpan, data: Bytes) {
-    if span.len == 0u32 || span.slab == SHARED_NONE {
+fn write_span(mut arena: Bytes, span: SharedSpan, data: Bytes) {
+    if span.len == 0u32 {
         return ()
     }
-    list.copy_from_slice(mut slab_bufs[int.widen(span.slab)], int.widen(span.offset), data)
+    list.copy_from_slice(mut arena, span.offset, data)
 }
 
 fn pack_tiered_inventory_map(
@@ -445,24 +556,20 @@ pkg fn pack_validated_shared(
         types.capacity(list.try_reserve(mut keyed_roots, 1))?
         list.push(mut keyed_roots, kr)
     }
-    let mut slab_bufs = allocate_slabs(work.plan.slab_sizes)?
+    let mut arena = allocate_arena(work.plan.total_bytes)?
     for i in 0 .. list.len(work.page_stamps) {
         let stamp = work.page_stamps[i]
         let entry = view work.pages[i]
         let Some(ReadPage(image, _, _)) = map.get(validated.graph.frames, stamp) else {
             fail("shared capture: missing page during direct copy")
         }
-        write_span(
-            mut slab_bufs,
-            SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
-            page_layout.payload(image),
-        )
+        write_span(mut arena, SharedSpan(offset: entry.offset, len: entry.len), page_layout.payload(image))
     }
     for (bstamp, bspan) in work.blob_stamps {
         let Some(ReadBlob(body)) = map.get(validated.graph.frames, bstamp) else {
             fail("shared capture: missing blob during direct copy")
         }
-        write_span(mut slab_bufs, bspan, body)
+        write_span(mut arena, bspan, body)
     }
     let tiered = if work.has_tiered {
         Some(SharedTieredData(
@@ -491,7 +598,7 @@ pkg fn pack_validated_shared(
         work.pages,
         work.kids,
         work.blobs,
-        take slab_bufs,
+        take arena,
         tiered,
     )
 }
@@ -553,7 +660,7 @@ fn roots_plan_page(
                     list.push(mut work.blob_refs, (arc.share(contents), s))
                     s
                 },
-                ColdBlob(_) => SharedSpan(slab: SHARED_NONE, offset: 0, len: 0),
+                ColdBlob(_) => SharedSpan(offset: 0, len: 0),
             }
             types.capacity(list.try_reserve(mut blob_spans, 1))?
             list.push(mut blob_spans, bspan)
@@ -580,7 +687,6 @@ fn roots_plan_page(
     list.push(
         mut work.pages,
         SharedPageEntry(
-            slab: span.slab,
             offset: span.offset,
             len: span.len,
             domain: domain_to_u8(domain),
@@ -743,21 +849,17 @@ pkg fn pack_roots_shared(
         take tiered_entries,
         take tiered_trims,
     ) = pack_tiered_replay(roots.collections.replay, mut work.plan, mut extra_bytes)?
-    let mut slab_bufs = allocate_slabs(work.plan.slab_sizes)?
+    let mut arena = allocate_arena(work.plan.total_bytes)?
     for i in 0 .. list.len(work.page_refs) {
         let entry = view work.pages[i]
         let raw = page_layout.payload(page_layout.image_of(work.page_refs[i]))
-        write_span(
-            mut slab_bufs,
-            SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
-            raw,
-        )
+        write_span(mut arena, SharedSpan(offset: entry.offset, len: entry.len), raw)
     }
     for (body, bspan) in work.blob_refs {
-        write_span(mut slab_bufs, bspan, body)
+        write_span(mut arena, bspan, body)
     }
     for (raw, span) in extra_bytes {
-        write_span(mut slab_bufs, span, raw)
+        write_span(mut arena, span, raw)
     }
     let tiered = if work.has_tiered || list.len(tiered_overlays) != 0 {
         Some(SharedTieredData(
@@ -786,7 +888,7 @@ pkg fn pack_roots_shared(
         work.pages,
         work.kids,
         work.blobs,
-        take slab_bufs,
+        take arena,
         tiered,
     )
 }

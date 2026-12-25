@@ -6,19 +6,46 @@ pkg const SHARED_SLAB_TARGET: u64 = 4194304
 
 pkg const SHARED_NONE: u32 = 4294967295
 
-type SlabNode: shareable + cross =
-    SlabLeaf(Shared[Bytes])
-    | SlabBranch(Inline[Option[Shared[SlabNode]], 16])
+const SHARED_KIND_TABLE: u8 = 0u8
+
+const SHARED_KIND_CELL: u8 = 1u8
+
+const SHARED_KIND_LOG: u8 = 2u8
+
+const SHARED_KIND_OTHER: u8 = 3u8
+
+const SHARED_RESIDENCY_MEMORY: u8 = 0u8
+
+const SHARED_RESIDENCY_TIERED: u8 = 1u8
 
 type SharedSpan: shareable + cross {
-    slab: u32,
-    offset: u32,
+    offset: u64,
     len: u32
 }
 
+type SharedCollectionIndex: shareable + cross {
+    id: u32,
+    child: u32,
+    kind: u8,
+    residency: u8,
+    desc_span: SharedSpan,
+    log_first: u64,
+    log_next: u64,
+    rows: u64
+}
+
+type SharedCatalogEntry: shareable + cross {
+    id: u32,
+    key_prefix: SharedSpan,
+    key_suffix: SharedSpan,
+    raw_span: SharedSpan,
+    full_shape: u64,
+    schema_count: u16,
+    valid: bool
+}
+
 type SharedPageEntry: shareable + cross {
-    slab: u32,
-    offset: u32,
+    offset: u64,
     len: u32,
     domain: u8,
     kids_start: u32,
@@ -105,8 +132,9 @@ type SharedBacking: shareable + cross {
     pages: List[SharedPageEntry],
     kids: List[u32],
     blobs: List[SharedSpan],
-    slabs: Option[Shared[SlabNode]],
-    slab_shift: u8,
+    arena: Bytes,
+    collections: List[SharedCollectionIndex],
+    catalog_entries: List[SharedCatalogEntry],
     tiered: Option[SharedTieredData],
     empty_bytes: Bytes
 }
@@ -200,31 +228,11 @@ pkg fn shared_cursor_leading(cursor: SharedCursor) -> View[Bytes] in cursor noal
     view cursor.leading
 }
 
-fn slab_bytes(node: Shared[SlabNode], idx: u64, shift: u8) -> View[Bytes] in node noalloc {
-    match node {
-        SlabLeaf(raw) => view raw,
-        SlabBranch(children) => {
-            let next_shift = shift - 4u8
-            let slot = (idx >> int.widen(next_shift)) & 15u64
-            let Some(child) = view children[slot] else {
-                fail("shared capture: missing slab node")
-            }
-            slab_bytes(child, idx, next_shift)
-        },
-    }
-}
-
 fn span_bytes(backing: SharedBacking, span: SharedSpan) -> View[Bytes] in backing noalloc {
-    if span.len == 0u32 || span.slab == SHARED_NONE {
+    if span.len == 0u32 {
         return view backing.empty_bytes
     }
-    let Some(root) = view backing.slabs else {
-        fail("shared capture: missing slab root")
-    }
-    let slab = slab_bytes(root, int.widen(span.slab), backing.slab_shift)
-    let start: u64 = int.widen(span.offset)
-    let end = start + int.widen(span.len)
-    list.slice(slab, start, end)
+    list.slice(backing.arena, span.offset, span.offset + int.widen(span.len))
 }
 
 type SharedReadOps: shareable + send {
@@ -394,24 +402,6 @@ pkg fn handle_cursor_read[T](
     }
 }
 
-fn leaf_cell_value_ops(
-    backing: SharedBacking,
-    idx: u32,
-    cell: u64,
-) -> View[Bytes] in backing noalloc {
-    let entry = view backing.pages[int.widen(idx)]
-    let raw = span_bytes(
-        backing,
-        SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
-    )
-    if let Some(inline) = page_layout.raw_inline_value(raw, cell) {
-        return inline
-    }
-    let body = page_layout.raw_blob_body(raw, cell)
-    let span = backing.blobs[int.widen(entry.blobs_start) + int.widen(body)]
-    span_bytes(backing, span)
-}
-
 pkg fn handle_visit_rows[E](
     handle: SharedReadHandle,
     id: u32,
@@ -429,10 +419,7 @@ pkg fn handle_visit_rows[E](
     while let Some((page_idx, first, stop)) = step_leaf(handle.state, mut cursor) forever {
         let rev = cursor.reverse
         let entry = view backing.pages[int.widen(page_idx)]
-        let raw = span_bytes(
-            backing,
-            SharedSpan(slab: entry.slab, offset: entry.offset, len: entry.len),
-        )
+        let raw = span_bytes(backing, SharedSpan(offset: entry.offset, len: entry.len))
         let prefix = list.slice(
             raw,
             page_layout.HEADER,
@@ -453,7 +440,15 @@ pkg fn handle_visit_rows[E](
             let at = (int.widen((list.word_le(raw, offsets + 2 * slot) : u16)) : u64)
             let cell = at + 2 + (int.widen((list.word_le(raw, at) : u16)) : u64)
             let suffix = list.slice(raw, at + 2, cell)
-            let value = leaf_cell_value_ops(backing, page_idx, cell)
+            let value = if let Some(inline) = page_layout.raw_inline_value(raw, cell) {
+                inline
+            } else {
+                let body = page_layout.raw_blob_body(raw, cell)
+                span_bytes(
+                    backing,
+                    backing.blobs[int.widen(entry.blobs_start) + int.widen(body)],
+                )
+            }
             match visit(prefix, suffix, value) {
                 Ok(true) => {},
                 Ok(false) => return Ok(Ok(false)),

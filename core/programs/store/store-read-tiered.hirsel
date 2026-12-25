@@ -99,6 +99,125 @@ fn plan_tiered_point(tree: pages.PageTree, logical: Bytes) -> TieredPointPlan {
     PointCold(clone(edge))
 }
 
+type PinPointFast[R] = PinPointHit(Result[R, store.Error], bool) | PinPointMiss
+
+fn try_tiered_direct_pin_hit[R](
+    frames: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    pin_limit: u64,
+    blob: page_layout.BlobRef,
+    decode_row: scoped[view] fn(Option[View[Bytes]]) -> Result[R, store.Error],
+) -> PinPointFast[R] {
+    let facts = format.tiered_frame_id(TieredBlob(blob))
+    let Some(frame) = map.get(frames, pager.tiered_cache_key(facts)) else {
+        return PinPointMiss
+    }
+    if frame.identity != facts {
+        return PinPointMiss
+    }
+    let TieredValue(raw) = view frame.payload else {
+        return PinPointMiss
+    }
+    if pager.tiered_frame_charge(frame) > pin_limit {
+        return PinPointMiss
+    }
+    PinPointHit(decode_row(Some(view raw)), true)
+}
+
+fn try_tiered_point_pin_hit[R](
+    frames: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    pin_limit: u64,
+    edge: page_layout.Slot,
+    key: Bytes,
+    decode_row: scoped[view] fn(Option[View[Bytes]]) -> Result[R, store.Error],
+) -> PinPointFast[R] {
+    let mut charged = 0u64
+    let mut used_cold = false
+    let mut page: Arc[page_layout.Page] = match edge {
+        HotPage(p) => arc.share(p),
+        ColdPage(ptr) => {
+            let facts = format.tiered_frame_id(TieredPage(ptr))
+            let Some(frame) = map.get(frames, pager.tiered_cache_key(facts)) else {
+                return PinPointMiss
+            }
+            if frame.identity != facts {
+                return PinPointMiss
+            }
+            let TieredImage(p) = view frame.payload else {
+                return PinPointMiss
+            }
+            let charge = pager.tiered_frame_charge(frame)
+            if charge > pin_limit {
+                return PinPointMiss
+            }
+            charged = charge
+            used_cold = true
+            arc.share(p)
+        },
+    }
+    let mut expected: Option[u8] = None
+    loop forever {
+        let level = page_layout.level(page_layout.image_of(page))
+        if option.is_some(expected) && expected != Some(level) {
+            return PinPointMiss
+        }
+        if let Some(slot) = page_layout.descend(page_layout.image_of(page), key) {
+            if level == 0 {
+                return PinPointMiss
+            }
+            let next_page: Arc[page_layout.Page] = match page_layout.child_slot(page, slot) {
+                Some(HotPage(kid)) => arc.share(kid),
+                Some(ColdPage(ptr)) => {
+                    let facts = format.tiered_frame_id(TieredPage(ptr))
+                    let Some(frame) = map.get(frames, pager.tiered_cache_key(facts)) else {
+                        return PinPointMiss
+                    }
+                    if frame.identity != facts {
+                        return PinPointMiss
+                    }
+                    let TieredImage(p) = view frame.payload else {
+                        return PinPointMiss
+                    }
+                    let next_charge = charged + pager.tiered_frame_charge(frame)
+                    if next_charge > pin_limit {
+                        return PinPointMiss
+                    }
+                    charged = next_charge
+                    used_cold = true
+                    arc.share(p)
+                },
+                None => return PinPointMiss,
+            }
+            expected = Some(level - 1)
+            page = take next_page
+            continue
+        }
+        let (slot, hit) = page_layout.search(page_layout.image_of(page), key)
+        if !hit {
+            return PinPointHit(decode_row(None), used_cold)
+        }
+        match page_inline.read_row(page, slot) {
+            Some(ResidentValue(data)) => return PinPointHit(decode_row(Some(view data)), used_cold),
+            Some(ExternalValue(blob)) => {
+                let facts = format.tiered_frame_id(TieredBlob(blob))
+                let Some(frame) = map.get(frames, pager.tiered_cache_key(facts)) else {
+                    return PinPointMiss
+                }
+                if frame.identity != facts {
+                    return PinPointMiss
+                }
+                let TieredValue(raw) = view frame.payload else {
+                    return PinPointMiss
+                }
+                if charged + pager.tiered_frame_charge(frame) > pin_limit {
+                    return PinPointMiss
+                }
+                return PinPointHit(decode_row(Some(view raw)), true)
+            },
+            None => return PinPointMiss,
+        }
+    }
+}
+
 fn read_tiered_point_witnessed[R](
     backend: pager.TieredPageBackend,
     packs: std.omap.OMap[u64, pages.TieredPagerPack],
@@ -115,30 +234,55 @@ fn read_tiered_point_witnessed[R](
     match plan_tiered_point(tree, logical) {
         PointAbsent => decode_row(None),
         PointInline(value) => decode_row(Some(view value)),
-        PointDirect(
-            blob,
-        ) => retry_tiered_pinned(
-            backend,
-            packs,
-            next_stamp,
-            deadline,
-            witness,
-            root_grant,
-            root,
-            mut pins,
-            logical,
-            None,
-            TieredPoint,
-            scoped fn(
-                attempt: core.Cell[pager.TieredTouchSet],
-                visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
-            ) -> Result[R, store.Error] {
-                let resident = pager.tiered_pinned_blob(attempt, visible, blob)?
-                decode_row(Some(view resident))
-            },
-        ),
+        PointDirect(blob) => {
+            if let PinPointHit(take res, _) = try_tiered_direct_pin_hit(
+                pins.frames,
+                root_grant.pin_bytes,
+                blob,
+                decode_row,
+            ) {
+                if let Some(w) = view witness {
+                    return decide_cold(w, packs, None, take res)
+                }
+                return take res
+            }
+            retry_tiered_pinned(
+                backend,
+                packs,
+                next_stamp,
+                deadline,
+                witness,
+                root_grant,
+                root,
+                mut pins,
+                logical,
+                None,
+                TieredPoint,
+                scoped fn(
+                    attempt: core.Cell[pager.TieredTouchSet],
+                    visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+                ) -> Result[R, store.Error] {
+                    let resident = pager.tiered_pinned_blob(attempt, visible, blob)?
+                    decode_row(Some(view resident))
+                },
+            )
+        },
         PointCold(edge) => {
             let key = list.slice(logical, 4, list.len(logical))
+            if let PinPointHit(take res, used_cold) = try_tiered_point_pin_hit(
+                pins.frames,
+                root_grant.pin_bytes,
+                edge,
+                key,
+                decode_row,
+            ) {
+                if used_cold {
+                    if let Some(w) = view witness {
+                        return decide_cold(w, packs, None, take res)
+                    }
+                }
+                return take res
+            }
             retry_tiered_pinned(
                 backend,
                 packs,
@@ -780,6 +924,377 @@ pkg fn read_tiered_scan[T](
     read
 }
 
+type PinScanNode =
+    PinScanRow(Arc[page_layout.Page], u64, page_layout.Slot)
+    | PinScanDone
+    | PinScanMiss
+
+type PinScanFast[K, V] =
+    PinScanHit(Result[Option[(Bytes, (K, V))], store.Error], bool)
+    | PinScanFallback
+
+fn pin_resolve_page(
+    frames: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    pin_limit: u64,
+    mut charged: u64,
+    mut used_cold: bool,
+    edge: page_layout.Slot,
+    expected: Option[u8],
+) -> Option[Arc[page_layout.Page]] {
+    let page: Arc[page_layout.Page] = match edge {
+        HotPage(p) => arc.share(p),
+        ColdPage(ptr) => {
+            let facts = format.tiered_frame_id(TieredPage(ptr))
+            let Some(frame) = map.get(frames, pager.tiered_cache_key(facts)) else {
+                return None
+            }
+            if frame.identity != facts {
+                return None
+            }
+            let TieredImage(p) = view frame.payload else {
+                return None
+            }
+            let next_charge = charged + pager.tiered_frame_charge(frame)
+            if next_charge > pin_limit {
+                return None
+            }
+            charged = next_charge
+            used_cold = true
+            arc.share(p)
+        },
+    }
+    let level = page_layout.level(page_layout.image_of(page))
+    if option.is_some(expected) && expected != Some(level) {
+        return None
+    }
+    Some(take page)
+}
+
+fn pin_scan_descend(
+    frames: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    pin_limit: u64,
+    mut charged: u64,
+    mut used_cold: bool,
+    edge: page_layout.Slot,
+    expected: Option[u8],
+    low: Bytes,
+    high: Option[View[Bytes]],
+    reverse: bool,
+) -> PinScanNode {
+    let Some(take page) = pin_resolve_page(
+        frames,
+        pin_limit,
+        mut charged,
+        mut used_cold,
+        edge,
+        expected,
+    ) else {
+        return PinScanMiss
+    }
+    let image = page_layout.image_of(page)
+    let n = page_layout.count(image)
+    if n == 0 {
+        return PinScanDone
+    }
+    let height = page_layout.level(image)
+    let stop = match high {
+        Some(upper) => {
+            let (slot, _) = page_layout.search(image, upper)
+            slot
+        },
+        None => n,
+    }
+    if height == 0 {
+        let (start, _) = page_layout.search(image, low)
+        if stop <= start {
+            return PinScanDone
+        }
+        let selected = if reverse {
+            stop - 1
+        } else {
+            start
+        }
+        return PinScanRow(take page, selected, clone(edge))
+    }
+    let Some(start) = page_layout.descend(image, low) else {
+        return PinScanMiss
+    }
+    for offset in 0 .. int.saturating_sub(stop, start) {
+        let selected = if reverse {
+            stop - 1 - offset
+        } else {
+            start + offset
+        }
+        let Some(child) = page_layout.child_slot(page, selected) else {
+            return PinScanMiss
+        }
+        match pin_scan_descend(
+            frames,
+            pin_limit,
+            mut charged,
+            mut used_cold,
+            child,
+            Some(height - 1),
+            low,
+            high,
+            reverse,
+        ) {
+            PinScanRow(take leaf_page, leaf_slot, take leaf_edge) => return PinScanRow(
+                take leaf_page,
+                leaf_slot,
+                take leaf_edge,
+            ),
+            PinScanMiss => return PinScanMiss,
+            PinScanDone => (),
+        }
+    }
+    PinScanDone
+}
+
+fn pin_decode_scan_row_suffix[K, V, R: shareable + send](
+    frames: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    pin_limit: u64,
+    charged: u64,
+    used_cold: bool,
+    collection: u32,
+    page: Arc[page_layout.Page],
+    slot: u64,
+    suffix: Bytes,
+    decoder: RowDecoder[K, R],
+    decode: fn(R, u32, Bytes) -> Result[V, store.Error],
+) -> PinScanFast[K, V] {
+    let (take value_res, row_cold): (Result[V, store.Error], bool) = match page_inline.read_row(
+        page,
+        slot,
+    ) {
+        Some(ResidentValue(data)) => (decode(decoder.readers, decoder.table, data), used_cold),
+        Some(ExternalValue(blob)) => {
+            let facts = format.tiered_frame_id(TieredBlob(blob))
+            let Some(frame) = map.get(frames, pager.tiered_cache_key(facts)) else {
+                return PinScanFallback
+            }
+            if frame.identity != facts {
+                return PinScanFallback
+            }
+            let TieredValue(raw) = view frame.payload else {
+                return PinScanFallback
+            }
+            if charged + pager.tiered_frame_charge(frame) > pin_limit {
+                return PinScanFallback
+            }
+            (decode(decoder.readers, decoder.table, raw), true)
+        },
+        None => return PinScanFallback,
+    }
+    let k = match catalog.decoded(std.codec.decode_key(decoder.key, suffix)) {
+        Ok(take decoded_k) => take decoded_k,
+        Error(take e) => return PinScanHit(Error(take e), row_cold),
+    }
+    let v = match take value_res {
+        Ok(take decoded_v) => take decoded_v,
+        Error(take e) => return PinScanHit(Error(take e), row_cold),
+    }
+    let logical = match catalog.logical_key(collection, suffix) {
+        Ok(take full) => take full,
+        Error(take e) => return PinScanHit(Error(take e), row_cold),
+    }
+    PinScanHit(Ok(Some((take logical, (take k, take v)))), row_cold)
+}
+
+fn pin_decode_scan_row[K, V, R: shareable + send](
+    frames: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    pin_limit: u64,
+    charged: u64,
+    used_cold: bool,
+    collection: u32,
+    page: Arc[page_layout.Page],
+    slot: u64,
+    decoder: RowDecoder[K, R],
+    decode: fn(R, u32, Bytes) -> Result[V, store.Error],
+) -> PinScanFast[K, V] {
+    let mut suffix: Bytes = list.new()
+    if !page_layout.key_at(mut suffix, page_layout.image_of(page), slot) {
+        return PinScanFallback
+    }
+    pin_decode_scan_row_suffix(
+        frames,
+        pin_limit,
+        charged,
+        used_cold,
+        collection,
+        page,
+        slot,
+        suffix,
+        decoder,
+        decode,
+    )
+}
+
+fn try_snapshot_scan_pin_hit[K, V, R: shareable + send](
+    frames: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    pin_limit: u64,
+    tree: pages.PageTree,
+    edge: page_layout.Slot,
+    descriptor: Bytes,
+    collection: u32,
+    low: Bytes,
+    high: Bytes,
+    previous_key: Option[Bytes],
+    mut leaf: Option[page_layout.Slot],
+    reverse: bool,
+    decoder: RowDecoder[K, R],
+    decode: fn(R, u32, Bytes) -> Result[V, store.Error],
+) -> PinScanFast[K, V] {
+    if option.is_some(decoder.skip) || decoder.unique {
+        return PinScanFallback
+    }
+    if pages.collection_descriptor(descriptor).kind == LogCollection {
+        return PinScanFallback
+    }
+    if let Some(replay) = view tree.replay {
+        if option.is_some(std.omap.get(replay.collections, collection)) {
+            return PinScanFallback
+        }
+    }
+    if list.len(low) < 4 || list.word_be(low, 0) != collection {
+        return PinScanFallback
+    }
+    let cold_high_base: Option[View[Bytes]] = if list.len(high) >= 4
+        && list.word_be(high, 0) == collection {
+        Some(list.slice(high, 4, list.len(high)))
+    } else if list.len(high) >= 4 && list.word_be(high, 0) < collection {
+        return PinScanHit(Ok(None), false)
+    } else {
+        None
+    }
+    // Fast path 1: strict interior hit in the hinted leaf of the previous row.
+    if let (Some(hint), Some(prev)) = (view leaf, view previous_key) {
+        if list.len(prev) >= 4 && list.word_be(prev, 0) == collection {
+            let prev_suffix = list.slice(prev, 4, list.len(prev))
+            let mut charged = 0u64
+            let mut used_cold = false
+            if let Some(take page) = pin_resolve_page(
+                frames,
+                pin_limit,
+                mut charged,
+                mut used_cold,
+                hint,
+                Some(0),
+            ) {
+                let image = page_layout.image_of(page)
+                let n = page_layout.count(image)
+                if !reverse {
+                    let (slot, hit) = page_layout.search(image, prev_suffix)
+                    let selected = if hit {
+                        slot + 1
+                    } else {
+                        slot
+                    }
+                    if selected > 0 && selected < n {
+                        let mut suffix: Bytes = list.new()
+                        if page_layout.key_at(mut suffix, image, selected) {
+                            let within = match cold_high_base {
+                                Some(upper) => suffix < upper,
+                                None => true,
+                            }
+                            if !within {
+                                return PinScanHit(Ok(None), used_cold)
+                            }
+                            return pin_decode_scan_row_suffix(
+                                frames,
+                                pin_limit,
+                                charged,
+                                used_cold,
+                                collection,
+                                page,
+                                selected,
+                                suffix,
+                                decoder,
+                                decode,
+                            )
+                        }
+                    }
+                } else {
+                    let (stop_slot, _) = page_layout.search(image, prev_suffix)
+                    if stop_slot > 0 && stop_slot < n {
+                        let selected = stop_slot - 1
+                        let mut suffix: Bytes = list.new()
+                        if page_layout.key_at(mut suffix, image, selected) {
+                            let low_suffix = list.slice(low, 4, list.len(low))
+                            if suffix < low_suffix {
+                                return PinScanHit(Ok(None), used_cold)
+                            }
+                            return pin_decode_scan_row_suffix(
+                                frames,
+                                pin_limit,
+                                charged,
+                                used_cold,
+                                collection,
+                                page,
+                                selected,
+                                suffix,
+                                decoder,
+                                decode,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fast path 2: full root-to-leaf descent hitting 100% in `pins.frames`.
+    let (take start, take stop) = match snapshot_scan_step_bounds(low, high, previous_key, reverse) {
+        Ok(take pair) => take pair,
+        Error(_) => return PinScanFallback,
+    }
+    if start >= stop {
+        return PinScanHit(Ok(None), false)
+    }
+    if list.len(start) < 4 || list.word_be(start, 0) != collection {
+        return PinScanFallback
+    }
+    let cold_low = list.slice(start, 4, list.len(start))
+    let cold_high: Option[View[Bytes]] = if list.len(stop) >= 4
+        && list.word_be(stop, 0) == collection {
+        Some(list.slice(stop, 4, list.len(stop)))
+    } else {
+        None
+    }
+    let mut charged = 0u64
+    let mut used_cold = false
+    match pin_scan_descend(
+        frames,
+        pin_limit,
+        mut charged,
+        mut used_cold,
+        edge,
+        None,
+        cold_low,
+        cold_high,
+        reverse,
+    ) {
+        PinScanRow(take page, selected, take found_leaf) => {
+            let outcome = pin_decode_scan_row(
+                frames,
+                pin_limit,
+                charged,
+                used_cold,
+                collection,
+                page,
+                selected,
+                decoder,
+                decode,
+            )
+            if let PinScanHit(_, _) = view outcome {
+                leaf = Some(take found_leaf)
+            }
+            outcome
+        },
+        PinScanDone => PinScanHit(Ok(None), used_cold),
+        PinScanMiss => PinScanFallback,
+    }
+}
+
 pkg fn snapshot_scan_step[K, V, R: shareable + send](
     r: ReaderState,
     lease: Option[Arc[pages.CaptureLease]],
@@ -799,7 +1314,6 @@ pkg fn snapshot_scan_step[K, V, R: shareable + send](
     decoder: RowDecoder[K, R],
     decode: fn(R, u32, Bytes) -> Result[V, store.Error],
 ) -> Result[Option[(Bytes, (K, V))], store.Error] waits {
-    let (take start, take stop) = snapshot_scan_step_bounds(low, high, previous_key, reverse)?
     let (
         take source,
         take witness,
@@ -809,6 +1323,31 @@ pkg fn snapshot_scan_step[K, V, R: shareable + send](
     // The cursor's window grows with its own demands across next calls, and
     // the frames it pinned stay in the Reader's map (§13.3).
     let mut pins = take_reader_pins(r, root, grant.pin_bytes, demands)
+    if let PinScanHit(take res, used_cold) = try_snapshot_scan_pin_hit(
+        pins.frames,
+        grant.pin_bytes,
+        tree,
+        edge,
+        descriptor,
+        collection,
+        low,
+        high,
+        previous_key,
+        mut leaf,
+        reverse,
+        decoder,
+        decode,
+    ) {
+        demands = pins.demands
+        keep_reader_pins(r, take pins)
+        if used_cold {
+            if let Some(w) = view witness {
+                return decide_cold(w, source.packs, None, take res)
+            }
+        }
+        return take res
+    }
+    let (take start, take stop) = snapshot_scan_step_bounds(low, high, previous_key, reverse)?
     let step = read_tiered_scan(
         source,
         witness,

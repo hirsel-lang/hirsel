@@ -1,0 +1,882 @@
+// Neon Blitz #8 Win #5 class-level laws (STORE-SPEC L4 / L28 / L92):
+// 1. Flat SharedArena & O(1) collection/catalog pre-indexes: multi-unit concurrent
+//    reads, MEM-33 backing accounting, held old SharedCapture across cuts/reopen,
+//    and stale catalog handle refusal (L92).
+// 2. CheckpointReadCache & LoadedTrees S-03.1 retired-state soundness + lazy-load
+//    hydration & held old reader across cut/crash/reopen (L4).
+// 3. Tiered Zstd1 zero-copy read_tiered_frame decode round-trip & corruption
+//    rejection (L28).
+// 4. Tiered pin-hit fast paths (point inline/blob/absent, forward & reverse
+//    snapshot_scan_step, overlay fallback, held old reader across cut + crash/reopen)
+//    parity against independent model M (L28 / L4).
+// 5. Tiered scoped pack-FD cleanup across multi-pack point/batch reads, faults,
+//    close, and sim_disk_unmount (zero leaked open FDs) (L28).
+
+type Win5UnitReq: cross {
+    cap: SharedCapture,
+    expected_version: u64,
+    total_rows: u64,
+}
+
+fn win5_payload(seed: u64, len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    let mut st = splitmix64(seed + 17u64)
+    for i in 0u64 .. len {
+        if i % 8 == 0 {
+            st = splitmix64(int.wrapping_add(int.wrapping_add(st, i), 0x9e3779b97f4a7c15u64))
+        }
+        list.push(mut out, int.truncate((st >> ((i % 8) * 8)) & 0xffu64))
+    }
+    if len >= 16 {
+        list.set_word_le(mut out, 0, seed)
+        list.set_word_le(mut out, 8, len)
+    }
+    take out
+}
+
+fn win5_compressible(seed: u64, len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    let fill: u8 = int.truncate((seed % 241) + 5)
+    list.fill(mut out, len, fill)
+    if len >= 16 {
+        list.set_word_le(mut out, 0, seed)
+        list.set_word_le(mut out, 8, len)
+    }
+    take out
+}
+
+fn win5_eq_oracle(got: Option[Bytes], want: Option[View[Bytes]]) -> bool {
+    match (view got, want) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn win5_expected_row(i: u64) -> Option[Bytes] {
+    if i % 9 == 0 {
+        return None
+    }
+    let len = if i % 7 == 0 {
+        2400u64
+    } else {
+        192u64
+    }
+    Some(win5_payload(i * 29 + 11, len))
+}
+
+fn win5_shared_unit_worker(take req: Win5UnitReq) -> Result[(), Error] waits {
+    let Win5UnitReq(cap: take cap, expected_version, total_rows) = take req
+    if shared_version(cap) != expected_version {
+        fail("win5 L92: shared_version mismatch in helper unit")
+    }
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, 0)?
+    let s = read_only_snapshot(ro)
+    let t = read_only_table(ro, "arena_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let meta_t = read_only_table(ro, "arena_meta", std.codec.key_u64(), std.codec.of_bytes())?
+    let mut expected_count = 0u64
+    for i in 0u64 .. total_rows {
+        let want = win5_expected_row(i)
+        if option.is_some(want) {
+            expected_count += 1
+        }
+        if get(r, s, t, i)? != want {
+            fail("win5 L92: get mismatch on key \(i)")
+        }
+    }
+    if get(r, s, t, total_rows + 99)? != None {
+        fail("win5 L92: absent key returned Some")
+    }
+    if count_at(r, s, t, Unbounded, Unbounded)? != expected_count {
+        fail("win5 L92: count_at mismatch")
+    }
+    if get(r, s, meta_t, 1u64)? != Some(win5_payload(9001, 2048)) {
+        fail("win5 L92: secondary table blob mismatch over flat arena")
+    }
+    // Forward and reverse scans across flat arena (inline + external blobs).
+    let mut fwd = scan(r, s, t, Unbounded, Unbounded)?
+    let mut seen = 0u64
+    for i in 0u64 .. total_rows {
+        if let Some(want) = win5_expected_row(i) {
+            match next(r, mut fwd)? {
+                Some((k, v)) if k == i && v == want => {
+                    seen += 1
+                },
+                _ => fail("win5 L92: forward scan mismatch at \(i)"),
+            }
+        }
+    }
+    if next(r, mut fwd)? != None || seen != expected_count {
+        fail("win5 L92: forward scan tail mismatch")
+    }
+    let mut rev = scan_reverse(r, s, t, Included(10u64), Included(60u64))?
+    let mut j = 60u64
+    loop forever {
+        if let Some(want) = win5_expected_row(j) {
+            match next(r, mut rev)? {
+                Some((k, v)) if k == j && v == want => (),
+                _ => fail("win5 L92: reverse scan mismatch at \(j)"),
+            }
+        }
+        if j == 10u64 {
+            break
+        }
+        j -= 1
+    }
+    if next(r, mut rev)? != None {
+        fail("win5 L92: reverse scan extra row")
+    }
+    Ok(())
+}
+
+@test
+fn win5_shared_arena_flat_multi_unit_and_reopen_l92(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let options = win2_open_options()
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let mut decl = declare_migrate(mut db)?
+    let td = declare_table_with(
+        mut decl,
+        "arena_rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let rows = finish(mut decl, take td)?
+    let md = declare_table_with(
+        mut decl,
+        "arena_meta",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let meta_h = finish(mut decl, take md)?
+    let dd = declare_table_with(
+        mut decl,
+        "dropped_tbl",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let dropped_h = finish(mut decl, take dd)?
+    let sealed = seal(mut db, take decl)?
+    durable(mut db, sealed)?
+
+    let total_rows = 80u64
+    let committed = run(
+        mut db,
+        None,
+        (copy_env(rows), copy_env(meta_h), copy_env(dropped_h), total_rows),
+        fn(
+            mut tx: Tx,
+            env: (
+                Table[u64, Bytes],
+                Table[u64, Bytes],
+                Table[u64, Bytes],
+                u64,
+            ),
+        ) -> Result[(), Error] {
+            for i in 0u64 .. env.3 {
+                if let Some(v) = win5_expected_row(i) {
+                    put(mut tx, env.0, i, v)?
+                }
+            }
+            put(mut tx, env.1, 1u64, win5_payload(9001, 2048))?
+            put(mut tx, env.2, 1u64, win5_payload(55, 64))?
+            Ok(())
+        },
+    )?
+    let Committed(done) = committed else {
+        fail("win5 L92: initial commit refused")
+    }
+    durable(mut db, done.ticket)?
+    let cut1 = checkpoint(mut db)?
+    durable(mut db, cut1)?
+
+    // Open SharedCapture v1 BEFORE further mutations, drop, and checkpoint cuts.
+    let cap_v1 = open_shared(dir, c, read_only_opening(dir)?)?
+    let ver1 = shared_version(cap_v1)
+    let backing_bytes = shared_backing_bytes(cap_v1)
+    if backing_bytes == 0 {
+        fail("win5 L92: MEM-33 shared_backing_bytes must be > 0 for populated flat arena")
+    }
+
+    // Mutate writer heavily, drop `dropped_tbl`, checkpoint twice, and reopen writer.
+    let mut drop_decl = declare_migrate(mut db)?
+    let td_keep = declare_table_with(
+        mut drop_decl,
+        "arena_rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let _ = finish(mut drop_decl, take td_keep)?
+    let md_keep = declare_table_with(
+        mut drop_decl,
+        "arena_meta",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let _ = finish(mut drop_decl, take md_keep)?
+    former(mut drop_decl, "dropped_tbl")?
+    let drop_ticket = seal(mut db, take drop_decl)?
+    durable(mut db, drop_ticket)?
+    for step in 0u64 .. 24u64 {
+        let mut_res = run(
+            mut db,
+            None,
+            (copy_env(rows), step),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, win5_payload(80000 + env.1, 300))?
+                Ok(())
+            },
+        )?
+        let Committed(d2) = mut_res else {
+            fail("win5 L92: writer mutation refused")
+        }
+        durable(mut db, d2.ticket)?
+    }
+    let cut2 = checkpoint(mut db)?
+    durable(mut db, cut2)?
+    close(take db)?
+
+    // Reopen writer cleanly at post-cut state while cap_v1 is still held.
+    let mut db2 = open_funded(tasks, dir, c, r, clone(options))?
+    let cut3 = checkpoint(mut db2)?
+    durable(mut db2, cut3)?
+
+    // Fan out cap_v1 concurrently across 4 independent units verifying flat arena reads.
+    let mut handles: List[Task[Result[(), Error]]] = list.new()
+    for _ in 0u64 .. 4u64 {
+        let h = task.spawn_unit(
+            tasks,
+            bytes 16777216,
+            Win5UnitReq(cap: clone(cap_v1), expected_version: ver1, total_rows),
+            win5_shared_unit_worker,
+        )
+        list.push(mut handles, take h)
+    }
+    while let Some(take h) = list.pop(mut handles) forever {
+        let Ok(res) = task.join(take h) else {
+            fail("win5 L92: helper unit failed")
+        }
+        res?
+    }
+
+    // Catalog pre-index check: cap_v1 still reads `dropped_tbl`; cap_v2 refuses it & stale handle.
+    let ro_v1 = shared_read_only(clone(cap_v1))?
+    let r_v1 = read_only_reader(ro_v1, 0)?
+    let s_v1 = read_only_snapshot(ro_v1)
+    let dropped_v1 = read_only_table(ro_v1, "dropped_tbl", std.codec.key_u64(), std.codec.of_bytes())?
+    if get(r_v1, s_v1, dropped_v1, 1u64)? != Some(win5_payload(55, 64)) {
+        fail("win5 L92: held cap_v1 lost dropped_tbl row")
+    }
+    let cap_v2 = open_shared(dir, c, read_only_opening(dir)?)?
+    let ro_v2 = shared_read_only(cap_v2)?
+    let r_v2 = read_only_reader(ro_v2, 0)?
+    let s_v2 = read_only_snapshot(ro_v2)
+    match read_only_table(ro_v2, "dropped_tbl", std.codec.key_u64(), std.codec.of_bytes()) {
+        Error(Missing(_)) => (),
+        _ => fail("win5 L92: cap_v2 must refuse dropped collection lookup"),
+    }
+    match get(r_v2, s_v2, dropped_v1, 1u64) {
+        Error(Stale(_)) | Error(Foreign) => (),
+        _ => fail("win5 L92: cap_v2 must refuse stale dropped handle"),
+    }
+    drop(take cap_v1)
+    close(take db2)?
+    Ok(())
+}
+
+@test
+fn win5_checkpoint_cache_and_loaded_trees_retired_soundness_s03_1_l4(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // Part 1: Direct S-03.1 invariants on CheckpointReadCache and LoadedTrees.
+    let sid = StoreId(hi: 0x1122334455667788u64, lo: 0x8877665544332211u64)
+    let ext = page_layout.CheckpointExtent(offset: 72, width: 64, digest: [0u8; 32])
+    let root_idx = page_layout.CheckpointRoot(pack: 7, node: ext)
+    let head = page_layout.CheckpointHead(packs: root_idx, files: root_idx)
+    let mut retired = pages.empty_checkpoint_read_cache()
+    retired.store = sid
+    retired.index = root_idx
+    retired.retired = true
+    if pages.checkpoint_read_cache_matches(retired, sid, root_idx) {
+        fail("win5 S-03.1: retired CheckpointReadCache must never match")
+    }
+    let retired_slot = latest.new(arc.new(pages.retired_checkpoint_read_cache()))
+    let mut packs_map: Map[u64, Arc[Bytes]] = map.new()
+    map.insert(mut packs_map, 7u64, arc.new(win5_payload(1, 64)))
+    pages.publish_checkpoint_read_cache(
+        retired_slot,
+        false,
+        sid,
+        root_idx,
+        head,
+        take packs_map,
+        map.new(),
+        map.new(),
+    )
+    let after_retired = latest.read(retired_slot)
+    if !after_retired.retired || after_retired.cached_bytes != 0 || after_retired.index.pack != 0 {
+        fail("win5 S-03.1: publish_checkpoint_read_cache must reject retired slot")
+    }
+    let zero_slot = latest.new(arc.new(pages.empty_checkpoint_read_cache()))
+    let zero_idx = page_layout.CheckpointRoot(
+        pack: 0,
+        node: page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0u8; 32]),
+    )
+    let mut packs_map2: Map[u64, Arc[Bytes]] = map.new()
+    map.insert(mut packs_map2, 1u64, arc.new(win5_payload(2, 64)))
+    pages.publish_checkpoint_read_cache(
+        zero_slot,
+        false,
+        sid,
+        zero_idx,
+        head,
+        take packs_map2,
+        map.new(),
+        map.new(),
+    )
+    if latest.read(zero_slot).cached_bytes != 0 {
+        fail("win5 S-03.1: publish_checkpoint_read_cache must reject index.pack == 0")
+    }
+    let load_opt: Option[pages.LazyLoad] = Some(pages.new_lazy_load(16777216))
+    let load = option.unwrap(pages.lazy_load_handle(load_opt))
+    pages.retire_lazy_load(load_opt)
+    pages.drop_loaded_trees(load)
+    if !latest.read(load.loaded).retired {
+        fail("win5 S-03.1: drop_loaded_trees must never un-retire a retired LoadedTrees")
+    }
+    if option.is_some(pages.loaded_tree(load, 19u64)) {
+        fail("win5 S-03.1: loaded_tree must return None after retirement")
+    }
+
+    // Part 2: End-to-end L4 proof on sim_disk across lazy reopen, hydration, cut, and crash/reopen.
+    let (
+        take root,
+        take server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8501), 134217728)
+    let options = win2_open_options()
+    let mut db = open_funded(tasks, root, c, r, clone(options))?
+    let rows = win2_bind_table(mut db)?
+    let mut oracle_v1: Map[u64, Bytes] = map.new()
+    for i in 0u64 .. 48u64 {
+        let v = win5_payload(300 + i, if i % 6 == 0 { 1600u64 } else { 256u64 })
+        let committed = run(
+            mut db,
+            None,
+            (copy_env(rows), i, clone(v)),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, Bytes)) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, env.2)?
+                Ok(())
+            },
+        )?
+        let Committed(done) = committed else {
+            fail("win5 L4: seed commit refused")
+        }
+        durable(mut db, done.ticket)?
+        map.insert(mut oracle_v1, i, take v)
+    }
+    let ck1 = checkpoint(mut db)?
+    durable(mut db, ck1)?
+    close(take db)?
+
+    // Reopen cold and hold an old Snapshot across mutations + hydration + cut.
+    let mut db2 = open_funded(tasks, root, c, r, clone(options))?
+    let rows2 = table(mut db2, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let old_r = reader(db2)?
+    let old_snap = snapshot_of(db2, main_branch(db2))?
+    // Trigger point reads on old_snap before mutation/cut.
+    for i in 0u64 .. 16u64 {
+        if !win5_eq_oracle(get(old_r, old_snap, rows2, i)?, map.get(oracle_v1, i)) {
+            fail("win5 L4: pre-cut lazy read mismatch at \(i)")
+        }
+    }
+    let mut oracle_v2 = win2_clone_oracle(oracle_v1)
+    for i in 0u64 .. 24u64 {
+        let nv = win5_payload(9000 + i, 320)
+        let committed = run(
+            mut db2,
+            None,
+            (copy_env(rows2), i, clone(nv)),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, Bytes)) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, env.2)?
+                Ok(())
+            },
+        )?
+        let Committed(done) = committed else {
+            fail("win5 L4: post-reopen commit refused")
+        }
+        durable(mut db2, done.ticket)?
+        map.insert(mut oracle_v2, i, take nv)
+    }
+    let ck2 = checkpoint(mut db2)?
+    durable(mut db2, ck2)?
+    // Held old_snap must still match oracle_v1 after hydration & cutover.
+    win2_verify_snapshot(old_r, old_snap, rows2, oracle_v1, 48u64, string.from("win5 L4 old_snap"))?
+    drop(take old_r)
+    close(take db2)?
+
+    // Simulate power-cut unmount and reopen verifying post-cut durability.
+    let image = sim_disk_unmount(take root, take server)
+    let (
+        take root2,
+        take server2,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(8502), 134217728)
+    let mut db3 = open_funded(tasks, root2, c, r, clone(options))?
+    let rows3 = table(mut db3, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let r3 = reader(db3)?
+    let s3 = snapshot_of(db3, main_branch(db3))?
+    win2_verify_snapshot(r3, s3, rows3, oracle_v2, 48u64, string.from("win5 L4 reopen"))?
+    drop(take r3)
+    close(take db3)?
+    let _ = sim_disk_unmount(take root2, take server2)
+    Ok(())
+}
+
+@test
+fn win5_tiered_zstd1_zero_copy_decode_and_corruption_l28(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (
+        take root,
+        take server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8511), 134217728)
+    let mut settings = default_settings()
+    settings.resident_limit = tiered_minimum(default_settings())
+    let opening = writer_opening(Directory, 268435456u64, settings)
+    let mut db = open(tasks, root, c, r, opening)?
+    let rows = win2_bind_table(mut db)?
+    set_residency(mut db, rows.id, Tiered(compress: true))?
+    let mut oracle: Map[u64, Bytes] = map.new()
+    for i in 0u64 .. 64u64 {
+        let v = if i % 5 == 0 {
+            win5_compressible(100 + i, 2400)
+        } else {
+            win5_compressible(200 + i, 512)
+        }
+        let committed = run(
+            mut db,
+            Some(100000000u64),
+            (copy_env(rows), i, clone(v)),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, Bytes)) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, env.2)?
+                Ok(())
+            },
+        )?
+        let Committed(done) = committed else {
+            fail("win5 L28 zstd1: commit refused")
+        }
+        durable(mut db, done.ticket)?
+        map.insert(mut oracle, i, take v)
+    }
+    let ck = checkpoint(mut db)?
+    durable(mut db, ck)?
+    close(take db)?
+
+    // Reopen cold: all Zstd1-compressed Tiered frames decode via zero-copy Cell move path.
+    let mut reopen_settings = default_settings()
+    reopen_settings.create = Some(false)
+    let mut db2 = open(tasks, root, c, r, writer_opening(Directory, 335544320u64, reopen_settings))?
+    let rows2 = table(mut db2, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd = reader(db2)?
+    let sn = snapshot_of(db2, main_branch(db2))?
+    win2_verify_snapshot(rd, sn, rows2, oracle, 64u64, string.from("win5 L28 zstd1 get"))?
+    if count_at(rd, sn, rows2, Unbounded, Unbounded)? != 64u64 {
+        fail("win5 L28 zstd1: count_at mismatch")
+    }
+    let mut rev = scan_reverse(rd, sn, rows2, Unbounded, Unbounded)?
+    let mut expected_k = 63u64
+    loop forever {
+        match next(rd, mut rev)? {
+            Some((k, v)) if k == expected_k && win5_eq_oracle(Some(v), map.get(oracle, expected_k)) => (),
+            _ => fail("win5 L28 zstd1: reverse scan mismatch at \(expected_k)"),
+        }
+        if expected_k == 0u64 {
+            break
+        }
+        expected_k -= 1
+    }
+    // Capture the Tiered root PagePtr before closing db2 so we corrupt ONLY a Zstd1 tiered frame,
+    // leaving the checkpoint manifest intact so `open` succeeds and `get` hits read_tiered_frame!
+    let rows2_prefix = catalog.prefix(rows2.id)?
+    let Some(
+        (ColdPage(root_ptr), _),
+    ) = page_layout.collection_slot(
+        pages.holder_heads(db2.holders)[0u64].roots.collections.root,
+        rows2_prefix,
+    ) else {
+        fail("win5 L28 zstd1: expected cold tiered root")
+    }
+    drop(take rd)
+    close(take db2)?
+
+    // Flip a byte inside the Zstd1-compressed tiered root frame and verify deterministic Corrupt rejection.
+    let target_path = manifest.paged_pack_path(root_ptr.pack)?
+    let target_info = manifest.disk_io(host.stat(root, target_path))?
+    let mut raw = manifest.disk_read_file(root, target_path, target_info.size)?
+    let flipped = root_ptr.offset + 16 + int.widen(root_ptr.wire) - 1
+    raw[flipped] = raw[flipped] ^ 0xffu8
+    manifest.disk_write_synced(root, target_path, raw)?
+    let image = sim_disk_unmount(take root, take server)
+    let (
+        take root2,
+        take server2,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(8512), 134217728)
+    let mut db3 = open(
+        tasks,
+        root2,
+        c,
+        r,
+        writer_opening(Directory, 335544320u64, reopen_settings),
+    )?
+    let rows3 = table(mut db3, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd3 = reader(db3)?
+    let sn3 = snapshot_of(db3, main_branch(db3))?
+    match get(rd3, sn3, rows3, 0u64) {
+        Error(Corrupt(fault)) => {
+            if fault.file != target_path || fault.offset != root_ptr.offset {
+                fail("win5 L28 zstd1: Corrupt fault named wrong frame")
+            }
+        },
+        _ => fail("win5 L28 zstd1: corrupted Zstd1 tiered frame was not rejected with Corrupt"),
+    }
+    drop(take rd3)
+    close(take db3)?
+    let _ = sim_disk_unmount(take root2, take server2)
+    Ok(())
+}
+
+@test
+fn win5_tiered_pin_hit_fast_path_parity_and_cut_survival_l28_l4(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (
+        take root,
+        take server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8521), 134217728)
+    let mut settings = default_settings()
+    settings.resident_limit = tiered_minimum(default_settings())
+    let mut db = open(tasks, root, c, r, writer_opening(Directory, 268435456u64, settings))?
+    let rows = win2_bind_table(mut db)?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    let key_space = 96u64
+    let mut oracle_v1: Map[u64, Bytes] = map.new()
+    for i in 0u64 .. key_space {
+        if i % 11 == 0 {
+            continue
+        }
+        let len = if i % 8 == 0 { 2200u64 } else { 320u64 }
+        let v = win5_payload(400 + i, len)
+        let committed = run(
+            mut db,
+            Some(100000000u64),
+            (copy_env(rows), i, clone(v)),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64, Bytes)) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, env.2)?
+                Ok(())
+            },
+        )?
+        let Committed(done) = committed else {
+            fail("win5 L28 pin: seed commit refused")
+        }
+        durable(mut db, done.ticket)?
+        map.insert(mut oracle_v1, i, take v)
+    }
+    let ck1 = checkpoint(mut db)?
+    durable(mut db, ck1)?
+    close(take db)?
+
+    // Reopen cold, then run TWO full passes (pass 1 populates pins, pass 2 hits 100% pin fast paths).
+    let mut reopen_settings = default_settings()
+    reopen_settings.writer_pin_bytes = Some(37748736u64)
+    reopen_settings.cache_bytes = Some(100663296u64)
+    reopen_settings.create = Some(false)
+    let mut db2 = open(tasks, root, c, r, writer_opening(Directory, 335544320u64, reopen_settings))?
+    let rows2 = table(mut db2, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd_old = reader(db2)?
+    let sn_old = snapshot_of(db2, main_branch(db2))?
+    for pass in 0u64 .. 2u64 {
+        win2_verify_snapshot(
+            rd_old,
+            sn_old,
+            rows2,
+            oracle_v1,
+            key_space,
+            "win5 L28 pin get pass \(pass)",
+        )?
+        // Forward bounded & full scan (exercises try_snapshot_scan_pin_hit fast path 1 & 2).
+        let mut fwd = scan(rd_old, sn_old, rows2, Included(5u64), Excluded(85u64))?
+        for k in 5u64 .. 85u64 {
+            if let Some(want) = map.get(oracle_v1, k) {
+                match next(rd_old, mut fwd)? {
+                    Some((got_k, got_v)) if got_k == k && got_v == want => (),
+                    _ => fail("win5 L28 pin fwd scan mismatch pass \(pass) key \(k)"),
+                }
+            }
+        }
+        if next(rd_old, mut fwd)? != None {
+            fail("win5 L28 pin fwd scan tail mismatch")
+        }
+        // Reverse bounded scan (exercises reverse fast path 1 & 2).
+        let mut rev = scan_reverse(rd_old, sn_old, rows2, Included(12u64), Included(78u64))?
+        let mut k = 78u64
+        loop forever {
+            if let Some(want) = map.get(oracle_v1, k) {
+                match next(rd_old, mut rev)? {
+                    Some((got_k, got_v)) if got_k == k && got_v == want => (),
+                    _ => fail("win5 L28 pin rev scan mismatch pass \(pass) key \(k)"),
+                }
+            }
+            if k == 12u64 {
+                break
+            }
+            k -= 1
+        }
+        if next(rd_old, mut rev)? != None {
+            fail("win5 L28 pin rev scan tail mismatch")
+        }
+    }
+
+    // Mutate live overlay (inline puts, external blob puts, deletes) WITHOUT checkpoint yet.
+    let mut oracle_v2 = win2_clone_oracle(oracle_v1)
+    let ov_commit = run(
+        mut db2,
+        Some(100000000u64),
+        copy_env(rows2),
+        fn(mut tx: Tx, tbl: Table[u64, Bytes]) -> Result[(), Error] {
+            put(mut tx, tbl, 3u64, win5_payload(7003, 2500))?
+            put(mut tx, tbl, 11u64, win5_payload(7011, 200))?
+            let _ = delete(mut tx, tbl, 7u64)?
+            Ok(())
+        },
+    )?
+    let Committed(ov_done) = ov_commit else {
+        fail("win5 L28 overlay commit refused")
+    }
+    durable(mut db2, ov_done.ticket)?
+    map.insert(mut oracle_v2, 3u64, win5_payload(7003, 2500))
+    map.insert(mut oracle_v2, 11u64, win5_payload(7011, 200))
+    let _ = map.remove(mut oracle_v2, 7u64)
+
+    let rd_live = reader(db2)?
+    let sn_live = snapshot_of(db2, main_branch(db2))?
+    win2_verify_snapshot(
+        rd_live,
+        sn_live,
+        rows2,
+        oracle_v2,
+        key_space,
+        string.from("win5 L28 overlay get"),
+    )?
+    let mut ov_scan = scan(rd_live, sn_live, rows2, Included(0u64), Included(20u64))?
+    for k in 0u64 ..= 20u64 {
+        if let Some(want) = map.get(oracle_v2, k) {
+            match next(rd_live, mut ov_scan)? {
+                Some((got_k, got_v)) if got_k == k && got_v == want => (),
+                _ => fail("win5 L28 overlay scan mismatch at \(k)"),
+            }
+        }
+    }
+    if next(rd_live, mut ov_scan)? != None {
+        fail("win5 L28 overlay scan extra row")
+    }
+
+    // Checkpoint cut while rd_old + sn_old remain held; verify sn_old still matches oracle_v1.
+    let ck2 = checkpoint(mut db2)?
+    durable(mut db2, ck2)?
+    win2_verify_snapshot(
+        rd_old,
+        sn_old,
+        rows2,
+        oracle_v1,
+        key_space,
+        string.from("win5 L28/L4 held old reader across cut"),
+    )?
+    drop(take rd_old)
+    drop(take rd_live)
+    close(take db2)?
+
+    // Power-cut unmount and reopen at cut verifying oracle_v2 survives.
+    let image = sim_disk_unmount(take root, take server)
+    let (
+        take root2,
+        take server2,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(8522), 134217728)
+    let mut db3 = open(
+        tasks,
+        root2,
+        c,
+        r,
+        writer_opening(Directory, 335544320u64, reopen_settings),
+    )?
+    let rows3 = table(mut db3, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd3 = reader(db3)?
+    let sn3 = snapshot_of(db3, main_branch(db3))?
+    win2_verify_snapshot(
+        rd3,
+        sn3,
+        rows3,
+        oracle_v2,
+        key_space,
+        string.from("win5 L28/L4 reopen after cut"),
+    )?
+    drop(take rd3)
+    close(take db3)?
+    let _ = sim_disk_unmount(take root2, take server2)
+    Ok(())
+}
+
+@test
+fn win5_tiered_scoped_fd_cleanup_and_faults_l28(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (
+        take root,
+        take server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8531), 134217728)
+    let mut settings = default_settings()
+    settings.resident_limit = tiered_minimum(default_settings())
+    settings.pack_bytes = Some(65536u64)
+    let mut db = open(tasks, root, c, r, writer_opening(Directory, 268435456u64, settings))?
+    let rows = win2_bind_table(mut db)?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    let mut oracle: Map[u64, Bytes] = map.new()
+    // Two separate checkpoints force multiple packs across cuts.
+    for round in 0u64 .. 2u64 {
+        for i in 0u64 .. 60u64 {
+            let k = round * 60 + i
+            let v = win5_payload(1200 + k, 1500)
+            let committed = run(
+                mut db,
+                Some(100000000u64),
+                (copy_env(rows), k, clone(v)),
+                fn(mut tx: Tx, env: (Table[u64, Bytes], u64, Bytes)) -> Result[(), Error] {
+                    put(mut tx, env.0, env.1, env.2)?
+                    Ok(())
+                },
+            )?
+            let Committed(done) = committed else {
+                fail("win5 L28 fd: commit refused")
+            }
+            durable(mut db, done.ticket)?
+            map.insert(mut oracle, k, take v)
+        }
+        let ck = checkpoint(mut db)?
+        durable(mut db, ck)?
+    }
+    close(take db)?
+
+    // Reopen cold and run batched fetch_many + point reads across all packs, then unmount cleanly.
+    let mut reopen_settings = default_settings()
+    reopen_settings.resident_limit = tiered_minimum(default_settings())
+    reopen_settings.pack_bytes = Some(65536u64)
+    reopen_settings.create = Some(false)
+    let mut db2 = open(tasks, root, c, r, writer_opening(Directory, 335544320u64, reopen_settings))?
+    let rows2 = table(mut db2, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd = reader(db2)?
+    let sn = snapshot_of(db2, main_branch(db2))?
+    let mut batch: List[u64] = list.new()
+    for k in 0u64 .. 120u64 {
+        list.push(mut batch, k)
+    }
+    let looked = look(
+        rd,
+        sn,
+        Some(100000000u64),
+        (copy_env(rows2), clone(batch)),
+        fn(tx, env) -> Result[List[Option[Bytes]], Error] {
+            fetch_many(tx, env.0, env.1)
+        },
+    )?
+    let Seen(take seen) = take looked else {
+        fail("win5 L28 fd: fetch_many look stopped")
+    }
+    let got_list = seen.value?
+    if list.len(got_list) != 120u64 {
+        fail("win5 L28 fd: fetch_many length mismatch")
+    }
+    for k in 0u64 .. 120u64 {
+        if !win5_eq_oracle(clone(got_list[k]), map.get(oracle, k)) {
+            fail("win5 L28 fd: fetch_many mismatch at \(k)")
+        }
+    }
+    // Locate a cold Tiered BLOB/leaf pack via the live root so removing it leaves the
+    // checkpoint manifest openable and exercises pager scoped-FD fault + cleanup during reads.
+    let rows2_prefix = catalog.prefix(rows2.id)?
+    let Some(
+        (ColdPage(root_ptr), _),
+    ) = page_layout.collection_slot(
+        pages.holder_heads(db2.holders)[0u64].roots.collections.root,
+        rows2_prefix,
+    ) else {
+        fail("win5 L28 fd: expected cold tiered root")
+    }
+    let mut walk = CompactWalk(live: map.new(), places: map.new())
+    compact_walk_frame(root, db2, root_ptr, mut walk)?
+    let mut remove_pack = 0u64
+    for (pack_seq, _) in walk.live {
+        if pack_seq > remove_pack && pack_seq != root_ptr.pack {
+            remove_pack = pack_seq
+        }
+    }
+    if remove_pack == 0u64 {
+        remove_pack = root_ptr.pack
+    }
+    drop(take rd)
+    close(take db2)?
+
+    // Remove the tiered data pack directly via host.remove on sim_disk, verify Corrupt(Absent)
+    // AND zero leaked open FDs on sim_disk_unmount!
+    let removed_path = manifest.paged_pack_path(remove_pack)?
+    manifest.disk_io(host.remove(root, removed_path))?
+    let image = sim_disk_unmount(take root, take server)
+    let (
+        take root2,
+        take server2,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(8532), 134217728)
+    let mut db3 = open(
+        tasks,
+        root2,
+        c,
+        r,
+        writer_opening(Directory, 335544320u64, reopen_settings),
+    )?
+    let rows3 = table(mut db3, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd3 = reader(db3)?
+    let sn3 = snapshot_of(db3, main_branch(db3))?
+    let mut saw_fault = false
+    for k in 0u64 .. 120u64 {
+        match get(rd3, sn3, rows3, k) {
+            Error(Corrupt(_)) => {
+                saw_fault = true
+                break
+            },
+            Ok(Some(v)) if win5_eq_oracle(Some(v), map.get(oracle, k)) => (),
+            _ => fail("win5 L28 fd: missing pack produced unexpected result"),
+        }
+    }
+    if !saw_fault {
+        fail("win5 L28 fd: missing pack did not trigger Corrupt/Dangling fault")
+    }
+    drop(take rd3)
+    close(take db3)?
+    // sim_disk_unmount asserts zero leaked open HostFile handles or tasks!
+    let _ = sim_disk_unmount(take root2, take server2)
+    Ok(())
+}
