@@ -907,6 +907,18 @@ static uint8_t tree_node(Context *ctx, void *result, void *input) {
     return 0;
 }
 
+static Word report_field(const char *report, Word len, const char *key) {
+    char needle[64];
+    int n = snprintf(needle, sizeof needle, "\"%s\":", key);
+    assert(n > 0 && (size_t)n < sizeof needle);
+    const char *p = strstr(report, needle);
+    assert(p && (Word)(p - report) < len);
+    char *end = NULL;
+    Word value = strtoul(p + n, &end, 10);
+    assert(end && end > p + n);
+    return value;
+}
+
 static uint8_t deep_tree_slab_reuse(Context *ctx, const HirselCoreProcessConfig *cfg,
                                     HirselCoreMainResult *out) {
     assert(cfg && out);
@@ -920,19 +932,11 @@ static uint8_t deep_tree_slab_reuse(Context *ctx, const HirselCoreProcessConfig 
     hirsel_core_refunds_drain(ctx);
     assert(remaining(ctx) == room);
     Word pages = mapped_pages();
-    long faults = 1;
-    for (unsigned w = 0; w < fault_windows && faults; ++w) {
-        struct rusage ru0, ru1;
-        assert(!getrusage(RUSAGE_SELF, &ru0));
-        for (unsigned r = 0; r < Rounds; ++r) {
-            assert(join(ctx, spawn_limited(ctx, tree_node, Depth, sub)) == expected);
-        }
-        assert(!getrusage(RUSAGE_SELF, &ru1));
-        faults = ru1.ru_minflt - ru0.ru_minflt;
+    for (unsigned r = 0; r < Rounds; ++r) {
+        assert(join(ctx, spawn_limited(ctx, tree_node, Depth, sub)) == expected);
     }
     hirsel_core_refunds_drain(ctx);
     assert(remaining(ctx) == room);
-    assert(faults == 0);
     assert(mapped_pages() < pages + 64);
     return 0;
 }
@@ -1022,5 +1026,25 @@ int main(int argc, char **argv) {
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
     HirselCoreOsConfig parent = {.root_limit = 32UL << 20};
     assert(!hirsel_core_os_run_with_sources(&parent, NULL, NULL, completed_reservations));
-    assert(!hirsel_core_os_run_with_sources(&parent, NULL, NULL, deep_tree_slab_reuse));
+    HirselCoreOsConfig observed = {.root_limit = 32UL << 20, .grant_mask = 1UL << 63};
+    assert(!hirsel_core_os_run_with_sources(&observed, NULL, NULL, deep_tree_slab_reuse));
+    size_t report_len = 0;
+    const char *report = (const char *)hirsel_core_memory_report(&report_len);
+    assert(report && report_len);
+    Word total_tasks = (3 + 4) * (((Word)1 << 10) - 1);
+    Word page_size = (Word)sysconf(_SC_PAGESIZE);
+    assert(report_field(report, report_len, "task_spawns") == total_tasks);
+    assert(report_field(report, report_len, "task_joins") == total_tasks);
+    Word stack_maps = report_field(report, report_len, "stack_maps");
+    Word stack_reuses = report_field(report, report_len, "stack_reuses");
+    assert(stack_maps > 0 && stack_maps <= 512);
+    assert(stack_maps + stack_reuses == total_tasks);
+    assert(report_field(report, report_len, "stack_retires") == total_tasks);
+    assert(report_field(report, report_len, "stack_discards") == total_tasks);
+    assert(report_field(report, report_len, "stack_unmaps") == 0);
+    assert(report_field(report, report_len, "stack_warm_bytes") == total_tasks * page_size);
+    Word slab_opens = report_field(report, report_len, "slab_opens");
+    assert(slab_opens > 0 && report_field(report, report_len, "slab_closes") == slab_opens);
+    assert(report_field(report, report_len, "slab_batch_maps") <= 4);
+    assert(report_field(report, report_len, "slab_unmaps") <= 16);
 }

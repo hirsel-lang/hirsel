@@ -615,6 +615,24 @@ fn map_stack(reserve: u64) -> u64 noalloc {
     stack
 }
 
+@private_kernel
+fn take_stack(root: u64) -> u64 noalloc {
+    if rt.borrow(DirectContext, root).owns_pool == 0 {
+        take_locked(root, 10, page_bin(root, 10))
+    } else {
+        take_mapping(root, 10)
+    }
+}
+
+@private_kernel
+fn keep_stack(root: u64, stack: u64) -> bool noalloc {
+    if rt.borrow(DirectContext, root).owns_pool == 0 {
+        keep_locked(root, 10, page_bin(root, 10), stack)
+    } else {
+        keep_mapping(root, 10, stack)
+    }
+}
+
 // A queued task owns no stack until its first claim, so a burst that runs to
 // completion maps only as many as run at once.
 @private_kernel
@@ -622,7 +640,7 @@ fn start_stack(t: u64) noalloc {
     let tv = rt.borrow_mut(DirectTask, t)
     let cx = rt.borrow_mut(DirectContext, tv.child)
     let reserve = cx.stack_reserve
-    let cached = take_mapping(cx.root, 10)
+    let cached = take_stack(cx.root)
     let obs = cx.block_observer
     if obs != 0 {
         observe_lifecycle(
@@ -646,15 +664,10 @@ fn start_stack(t: u64) noalloc {
     start.run = enter_task
     tv.sp = top - switch_size()
     tv.stack = stack
-        + if cached != 0 {
-            0
-        } else {
-            32
-        }
 }
 
 // The low five bits of a task's stack address hold its deepest suspension in
-// whole pages. The next bit marks a mapping that no earlier task has used.
+// whole pages.
 @private_kernel
 fn stack_top(t: u64) -> u64 noalloc {
     let tv = rt.borrow(DirectTask, t)
@@ -682,21 +695,6 @@ fn discard_cold(turn: u64, stack: u64, n: u64) -> bool noalloc {
     ok
 }
 
-// Called on the dispatcher stack after the last switch out. The guard
-// stays protected and every task in this run has the same reservation.
-// Retain and zero a warm slice at the top of cached stacks to eliminate
-// repeated minor page faults on stack reuse while still discarding deeper
-// pages and preserving cross-task isolation. Always discard: neither the stack
-// limit nor the bytes left behind show how deep a task went, since small
-// compiled helpers, runtime frames, signal handlers and system libraries check
-// no limit and may skip whole pages. The slice is 16 KiB, or as deep as the
-// task ever suspended up to 128 KiB while fewer than 128 stacks are cached: a
-// task that parks inside a deep call tends to be followed by another doing the
-// same. A stack's first task leaves only the top page, which it has touched:
-// zeroing the rest of the slice would fault in pages most programs never use.
-// Avoid zeroing stacks that will not fit in the cache bin (bin lock is
-// taken only after scrubbing so no concurrent start_stack can observe an
-// unscrubbed mapping).
 @private_kernel
 fn retire_stack(ctx: u64, t: u64) noalloc {
     let cx = rt.borrow(DirectContext, ctx)
@@ -709,14 +707,11 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
     let obs = cx.block_observer
     let bin = page_bin(root, 10)
     let cached = rt.atomic_load64(bin + 8, Relaxed)
-    let warm = if depth < 4 || cached >= 128 {
-        if (word & 32) != 0 {
-            guard_size()
-        } else {
-            16384
-        }
+    let page = guard_size()
+    let warm = if cached < 128 && depth > 0 {
+        aligned((depth + 1) << 12, page)
     } else {
-        (depth + 1) << 12
+        page
     }
     if reserve <= 67108864 && cached < page_bin_limit(10) {
         let ok = if reserve > warm {
@@ -724,7 +719,12 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
             if obs != 0 {
                 observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
             }
-            if discard_cold(bin + rt.offset_of(PageBin, scrub), stack + guard, cold) {
+            let scrubbed = if rt.borrow(DirectContext, root).owns_pool == 0 {
+                reset_stack(stack + guard, cold)
+            } else {
+                discard_cold(bin + rt.offset_of(PageBin, scrub), stack + guard, cold)
+            }
+            if scrubbed {
                 rt.zero(stack + guard + cold, warm)
                 if obs != 0 {
                     observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), warm)
@@ -740,7 +740,7 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
             }
             true
         }
-        if !ok || !keep_mapping(root, 10, stack) {
+        if !ok || !keep_stack(root, stack) {
             unmap(stack, reserve + guard)
             if obs != 0 {
                 observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
