@@ -2259,3 +2259,435 @@ fn http_client_keep_alive_zero_alloc_reuse(tasks: Tasks) waits {
     result.unwrap(task.join(take driver))
     assert(ok)
 }
+
+type DuplexConnScript: send {
+    recvs: List[Bytes],
+    fail_send_at: u64,
+    ready_after_sends: u64
+}
+
+fn serve_duplex_net(take port: Served[NetOp], take conns: List[DuplexConnScript]) waits {
+    let mut served = take port
+    let mut send_counts: List[u64] = list.new()
+    let mut seg_idx: List[u64] = list.new()
+    let mut seg_at: List[u64] = list.new()
+    let mut held_ready: List[Option[Call[NetOp]]] = list.new()
+    let mut next_id: u64 = 1
+    while let Some(take call) = provide.next(mut served) {
+        let mut c = take call
+        match provide.net_op(c) {
+            Connect(..) => {
+                let id = next_id
+                next_id += 1
+                list.push(mut send_counts, 0u64)
+                list.push(mut seg_idx, 0u64)
+                list.push(mut seg_at, 0u64)
+                list.push(mut held_ready, None)
+                let _ = provide.reply(
+                    mut served,
+                    take c,
+                    provide.net_reply(Socket(id, Addr(ip: std.net.LOCALHOST_V4, port: 80))),
+                )
+            },
+            Send(socket: id, prefix: p, tail: t) => {
+                let idx = id - 1
+                if p + t == 0 {
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(0)))
+                } else {
+                    let count = send_counts[idx] + 1
+                    let _ = list.set(mut send_counts, idx, count)
+                    let fail_at = conns[idx].fail_send_at
+                    if fail_at != 0 && count >= fail_at {
+                        let _ = provide.reply(mut served, take c, provide.net_reply(Failed(Reset)))
+                    } else {
+                        let _ = provide.reply(mut served, take c, provide.net_reply(Count(p + t)))
+                    }
+                    if count >= conns[idx].ready_after_sends {
+                        let waiting = replace(mut held_ready[idx], None)
+                        if let Some(take ready_call) = take waiting {
+                            let _ = provide.reply(
+                                mut served,
+                                take ready_call,
+                                provide.net_reply(Done),
+                            )
+                        }
+                    }
+                }
+            },
+            Ready(socket: id) => {
+                let idx = id - 1
+                if send_counts[idx] >= conns[idx].ready_after_sends {
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Done))
+                } else {
+                    let _ = replace(mut held_ready[idx], Some(take c))
+                }
+            },
+            Recv(socket: id, room: room, max: max) => {
+                let idx = id - 1
+                let segs = conns[idx].recvs
+                let mut si = seg_idx[idx]
+                let mut sa = seg_at[idx]
+                if si >= list.len(segs) {
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(0)))
+                } else {
+                    let seg = segs[si]
+                    let avail = list.len(seg) - sa
+                    let want = std.order.min(std.order.min(room, max), avail)
+                    let took = provide.fill(mut served, mut c, list.slice(seg, sa, sa + want))
+                    sa += took
+                    if sa == list.len(seg) {
+                        si += 1
+                        sa = 0
+                    }
+                    let _ = list.set(mut seg_idx, idx, si)
+                    let _ = list.set(mut seg_at, idx, sa)
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(took)))
+                }
+            },
+            Released(..) => {
+                let _ = provide.reply(mut served, take c, provide.net_reply(Done))
+            },
+            _ => {
+                let _ = provide.reply(mut served, take c, provide.net_reply(Failed(Refused)))
+            },
+        }
+    }
+}
+
+type DuplexPullSource: send {
+    chunks: List[Bytes],
+    at: u64,
+    hold_after: bool,
+    clock: Clock,
+    hold_until: u64
+}
+
+fn pull_duplex_chunks(
+    mut s: DuplexPullSource,
+    mut out: Bytes,
+) -> Result[u64, std.http.BodyError] waits {
+    if s.at < list.len(s.chunks) {
+        let piece = s.chunks[s.at]
+        s.at += 1
+        list.append(mut out, piece)
+        return Ok(list.len(piece))
+    }
+    if s.hold_after {
+        host.sleep_until(s.clock, s.hold_until)
+    }
+    Ok(0)
+}
+
+fn run_duplex_exchange2_all_fates(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 2000)
+    let timing = std.http_client.UploadTiming(deadline: end, write_ms: 1000)
+    let get_req = std.http_client.Request(
+        method: "GET",
+        target: "/d1",
+        headers: list.new(),
+        body: Fixed(0),
+    )
+    let chunk_req = std.http_client.Request(
+        method: "POST",
+        target: "/d2",
+        headers: list.new(),
+        body: Chunked,
+    )
+
+    // Conn 0: Exchange 1 keep-alive -> Exchange 2 duplex KeepAlive (also checking NoSpace preserves fresh_response) -> Exchange 3 reuse.
+    let mut c0 = result
+        .unwrap(std.http_client.dial(n, std.net.localhost(80), "example.test", c, get_req, end))
+    result.unwrap(std.http_client.finish_request(mut c0, 4096))
+    if !std.http_client.end_empty(mut c0) {
+        return false
+    }
+    result.unwrap(std.http_client.start(mut c0, chunk_req, end))
+    let mut ch0: List[Bytes] = list.with_capacity(1)
+    list.push(mut ch0, b"payload")
+    let src0 = DuplexPullSource(
+        chunks: take ch0,
+        at: 0,
+        hold_after: false,
+        clock: c,
+        hold_until: end,
+    )
+    let mut d0 = result
+        .unwrap(std.http_client.duplex(
+        take c0,
+        tasks,
+        take src0,
+        pull_duplex_chunks,
+        list.with_capacity(64),
+        4096,
+        65536,
+        timing,
+    ))
+    if !std.http_client.keeps_alive(d0)
+        || !std.http_client.fresh_response(d0)
+        || std.http_client.status(std.http_client.head(d0)) != 200 {
+        return false
+    }
+    let mut zero_room: Bytes = list.new()
+    let Error(NoSpace) = std.http_client.read(mut d0, mut zero_room) else {
+        return false
+    }
+    if !std.http_client.fresh_response(d0) {
+        return false
+    }
+    let Ok(ContentLength(4)) = std.http_client.limit_response(mut d0, 1024) else {
+        return false
+    }
+    result
+        .unwrap(std.http_client.set_chunk_work(
+        mut d0,
+        std.http.ChunkWork(credit: 1024, per_payload_byte: 4),
+    ))
+    let mut b0: Bytes = list.with_capacity(2)
+    if result.unwrap(std.http_client.read(mut d0, mut b0)) != 2
+        || std.http_client.fresh_response(d0) {
+        return false
+    }
+    let Error(State) = std.http_client.limit_response(mut d0, 1024) else {
+        return false
+    }
+    let mut b0_rest: Bytes = list.with_capacity(8)
+    while result.unwrap(std.http_client.read(mut d0, mut b0_rest)) != 0 {}
+    if b0 != b"d2"
+        || b0_rest != b"ok"
+        || !std.http_client.reusable(d0)
+        || !std.http_client.keeps_alive(d0) {
+        return false
+    }
+    result.unwrap(std.http_client.start(mut d0, get_req, end))
+    check_conn_blank(d0, false)
+    result.unwrap(std.http_client.finish_request(mut d0, 4096))
+    if std.http_client.status(std.http_client.head(d0)) != 204
+        || !std.http_client.end_empty(mut d0) {
+        return false
+    }
+    std.http_client.close(take d0)
+
+    // Conn 1: Exchange 1 keep-alive -> Exchange 2 duplex HoldUntilEof (Connection: close) -> Closed(Last).
+    let mut c1 = result
+        .unwrap(std.http_client.dial(n, std.net.localhost(80), "example.test", c, get_req, end))
+    result.unwrap(std.http_client.finish_request(mut c1, 4096))
+    if !std.http_client.end_empty(mut c1) {
+        return false
+    }
+    let mut close_h: List[std.http_client.Header] = list.with_capacity(1)
+    list.push(mut close_h, std.http_client.Header(name: "Connection", value: Public(b"close")))
+    let close_chunk = std.http_client.Request(
+        method: "POST",
+        target: "/d2c",
+        headers: take close_h,
+        body: Chunked,
+    )
+    result.unwrap(std.http_client.start(mut c1, close_chunk, end))
+    let mut ch1: List[Bytes] = list.with_capacity(1)
+    list.push(mut ch1, b"bye")
+    let src1 = DuplexPullSource(
+        chunks: take ch1,
+        at: 0,
+        hold_after: false,
+        clock: c,
+        hold_until: end,
+    )
+    let mut d1 = result
+        .unwrap(std.http_client.duplex(
+        take c1,
+        tasks,
+        take src1,
+        pull_duplex_chunks,
+        list.with_capacity(64),
+        4096,
+        65536,
+        timing,
+    ))
+    if std.http_client.keeps_alive(d1) {
+        return false
+    }
+    let mut b1: Bytes = list.with_capacity(16)
+    while result.unwrap(std.http_client.read(mut d1, mut b1)) != 0 {}
+    if b1 != b"done"
+        || std.http_client.reusable(d1)
+        || std.http_client.status(std.http_client.head(d1)) != 200 {
+        return false
+    }
+    std.http_client.close(take d1)
+
+    // Conn 2: Exchange 1 keep-alive -> Exchange 2 duplex RetireEarly (early 413 while upload held) -> Closed(Last).
+    let mut c2 = result
+        .unwrap(std.http_client.dial(n, std.net.localhost(80), "example.test", c, get_req, end))
+    result.unwrap(std.http_client.finish_request(mut c2, 4096))
+    if !std.http_client.end_empty(mut c2) {
+        return false
+    }
+    result.unwrap(std.http_client.start(mut c2, chunk_req, end))
+    let src2 = DuplexPullSource(
+        chunks: list.new(),
+        at: 0,
+        hold_after: true,
+        clock: c,
+        hold_until: end,
+    )
+    let mut d2 = result
+        .unwrap(std.http_client.duplex(
+        take c2,
+        tasks,
+        take src2,
+        pull_duplex_chunks,
+        list.with_capacity(64),
+        4096,
+        65536,
+        timing,
+    ))
+    if std.http_client.keeps_alive(d2) || std.http_client.status(std.http_client.head(d2)) != 413 {
+        return false
+    }
+    let mut b2: Bytes = list.with_capacity(16)
+    while result.unwrap(std.http_client.read(mut d2, mut b2)) != 0 {}
+    if b2 != b"early"
+        || std.http_client.reusable(d2)
+        || std.http_client.status(std.http_client.head(d2)) != 413 {
+        return false
+    }
+    std.http_client.close(take d2)
+
+    // Conn 3: Exchange 1 keep-alive -> Exchange 2 duplex WriteFailed -> UntilEof fails PrematureEof preserving head.
+    let mut c3 = result
+        .unwrap(std.http_client.dial(n, std.net.localhost(80), "example.test", c, get_req, end))
+    result.unwrap(std.http_client.finish_request(mut c3, 4096))
+    if !std.http_client.end_empty(mut c3) {
+        return false
+    }
+    result.unwrap(std.http_client.start(mut c3, chunk_req, end))
+    let mut ch3: List[Bytes] = list.with_capacity(1)
+    list.push(mut ch3, b"fail")
+    let src3 = DuplexPullSource(
+        chunks: take ch3,
+        at: 0,
+        hold_after: false,
+        clock: c,
+        hold_until: end,
+    )
+    let mut d3 = result
+        .unwrap(std.http_client.duplex(
+        take c3,
+        tasks,
+        take src3,
+        pull_duplex_chunks,
+        list.with_capacity(64),
+        4096,
+        65536,
+        timing,
+    ))
+    if std.http_client.keeps_alive(d3) || std.http_client.status(std.http_client.head(d3)) != 413 {
+        return false
+    }
+    let mut b3: Bytes = list.with_capacity(16)
+    let _ = result.unwrap(std.http_client.read(mut d3, mut b3))
+    let Error(PrematureEof) = std.http_client.read(mut d3, mut b3) else {
+        return false
+    }
+    let ok3 = !std.http_client.reusable(d3)
+        && std.http_client.status(std.http_client.head(d3)) == 413
+    std.http_client.close(take d3)
+    ok3
+}
+
+@test
+fn http_client_duplex_exchange2_all_fates(tasks: Tasks) waits {
+    let mut conns: List[DuplexConnScript] = list.with_capacity(4)
+    let mut r0: List[Bytes] = list.with_capacity(3)
+    list.push(mut r0, b"HTTP/1.1 204 No Content\r\n\r\n")
+    list.push(mut r0, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nd2ok")
+    list.push(mut r0, b"HTTP/1.1 204 No Content\r\n\r\n")
+    list.push(mut conns, DuplexConnScript(recvs: take r0, fail_send_at: 0, ready_after_sends: 5))
+    let mut r1: List[Bytes] = list.with_capacity(2)
+    list.push(mut r1, b"HTTP/1.1 204 No Content\r\n\r\n")
+    list.push(mut r1, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+    list.push(mut conns, DuplexConnScript(recvs: take r1, fail_send_at: 0, ready_after_sends: 5))
+    let mut r2: List[Bytes] = list.with_capacity(2)
+    list.push(mut r2, b"HTTP/1.1 204 No Content\r\n\r\n")
+    list.push(mut r2, b"HTTP/1.1 413 Too Large\r\nContent-Length: 5\r\n\r\nearly")
+    list.push(mut conns, DuplexConnScript(recvs: take r2, fail_send_at: 0, ready_after_sends: 0))
+    let mut r3: List[Bytes] = list.with_capacity(2)
+    list.push(mut r3, b"HTTP/1.1 204 No Content\r\n\r\n")
+    list.push(mut r3, b"HTTP/1.1 413 Too Large\r\n\r\ncut")
+    list.push(mut conns, DuplexConnScript(recvs: take r3, fail_send_at: 3, ready_after_sends: 3))
+
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_scripted_clock)
+    let provider = task.spawn(tasks, bytes 262144, take port, take conns, serve_duplex_net)
+    let ok = run_duplex_exchange2_all_fates(n, c, tasks)
+    result.unwrap(task.join(take provider))
+    result.unwrap(task.join(take driver))
+    assert(ok)
+}
+
+fn reader_phase_zero_alloc_step(mut r: std.http_client.Reader, mut out: Bytes) -> bool {
+    let mut no_space: Bytes = list.new()
+    let Error(NoSpace) = std.http_client.read_buffered(mut r, mut no_space) else {
+        return false
+    }
+    if result.unwrap(std.http_client.read_buffered(mut r, mut out)) != Data(2) {
+        return false
+    }
+    if result.unwrap(std.http_client.read_buffered(mut r, mut out)) != End {
+        return false
+    }
+    if result.unwrap(std.http_client.read_buffered(mut r, mut out)) != End {
+        return false
+    }
+    if result.unwrap(std.http_client.parse_head(mut r, false, 64)) {
+        return false
+    }
+    let h_prev = std.http_client.response_head(r)
+    if std.http_client.status(h_prev) != 200 || std.http_client.reason(h_prev) != b"First" {
+        return false
+    }
+    let _ = std.http_client.feed(mut r, b"Second\r\nContent-Length: 0\r\n\r\n")
+    if !result.unwrap(std.http_client.parse_head(mut r, false, 64)) {
+        return false
+    }
+    let h_next = std.http_client.response_head(r)
+    std.http_client.status(h_next) == 202
+        && std.http_client.reason(h_next) == b"Second"
+        && result.unwrap(std.http_client.read_buffered(mut r, mut out)) == End
+}
+
+@test
+fn http_client_reader_phase_and_partial_head_invariants() {
+    let mut r = result.unwrap(std.http_client.reader())
+    let mut out: Bytes = list.with_capacity(16)
+    let h0 = std.http_client.response_head(r)
+    assert(std.http_client.status(h0) == 0 && std.http_client.field_count(h0) == 0)
+    let Error(State) = std.http_client.read_buffered(mut r, mut out) else {
+        fail("expected State before head")
+    }
+    let Error(TooLate) = std.http_client.reader_take_trailers(mut r) else {
+        fail("expected TooLate before head")
+    }
+    let cap = result
+        .unwrap(std.http.capture_trailers(
+        digest_names(),
+        std.http.TrailerLimits(bytes: 64, fields: 1),
+    ))
+    let Error(TooLate) = std.http_client.reader_watch_trailers(mut r, take cap) else {
+        fail("expected TooLate watching before head")
+    }
+    let _ = std.http_client.feed(
+        mut r,
+        b"HTTP/1.1 200 First\r\nX-A: 1\r\nContent-Length: 2\r\n\r\nhiHTTP/1.1 202 ",
+    )
+    assert(result.unwrap(std.http_client.parse_head(mut r, false, 64)))
+    let Error(State) = std.http_client.parse_head(mut r, false, 64) else {
+        fail("expected State parsing during Reading")
+    }
+    let zero_alloc = bound bytes 0 {
+        reader_phase_zero_alloc_step(mut r, mut out)
+    }
+    assert(out == b"hi")
+    assert(result.unwrap(zero_alloc))
+}
