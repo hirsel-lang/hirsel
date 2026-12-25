@@ -67,13 +67,13 @@ fn contained_fail(ctx: u64, site: u64, text: u64, n: u64) -> u8 noalloc {
 
 @private_kernel
 fn contained_task(ctx: u64) -> u64 noalloc {
-    let mut task = rt.load64(ctx + 536)
-    if task == 0 {
-        task = block(ctx, 0, bytes[ContainedTask], 8, 0)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    if cx.contained_task == 0 {
+        let task = block(ctx, 0, bytes[ContainedTask], 8, 0)
         rt.zero(task, bytes[ContainedTask])
-        rt.store64(ctx + 536, task)
+        cx.contained_task = task
     }
-    task
+    cx.contained_task
 }
 
 @private_kernel
@@ -101,7 +101,7 @@ fn guest_stack_size() -> u64 noalloc {
 // FFI-13. The idle caches hold at most one slot per 2 MiB of the run's limit.
 @private_kernel
 fn keep_contained(root: u64, index: u64, p: u64) -> bool noalloc {
-    let payer = rt.load64(root + 408)
+    let payer = rt.borrow(DirectContext, root).root_payer
     let limit = (rt.load64(payer) + rt.load64(payer + 8)) >> 21
     rt.atomic_load64(page_bin(root, index) + 8, Relaxed) < limit && keep_mapping(root, index, p)
 }
@@ -110,7 +110,7 @@ fn keep_contained(root: u64, index: u64, p: u64) -> bool noalloc {
 fn guest_stack(ctx: u64, task: u64) -> u64 noalloc {
     let t = rt.borrow_mut(ContainedTask, task)
     if t.stack == 0 {
-        let cached = take_mapping(rt.load64(ctx + 344), 11)
+        let cached = take_mapping(rt.borrow(DirectContext, ctx).root, 11)
         if cached == 0 {
             t.stack = stack_pages(guest_stack_size())
             if protect(t.stack, guard_size()) != 0 {
@@ -127,7 +127,7 @@ fn guest_stack(ctx: u64, task: u64) -> u64 noalloc {
 // scope that made them.
 @private_kernel
 fn hold_charge(ctx: u64, inst: u64, n: u64) -> Allocation noalloc {
-    let r = debit(rt.load64(ctx), n, false)
+    let r = debit(rt.borrow(DirectContext, ctx).payer, n, false)
     if r.ptr != 0 {
         let head = inst + rt.offset_of(Contained, charges)
         let mut row = rt.load64(head)
@@ -185,7 +185,7 @@ fn new_instance(ctx: u64, module: u64, id: u64, site: u64) -> u64 noalloc {
         rt.copy(vm + bytes[GuestContext], image.globals, 8 * image.global_count)
         if image.memories != 0 {
             guard_faults()
-            let cached = take_mapping(rt.load64(ctx + 344), 12)
+            let cached = take_mapping(rt.borrow(DirectContext, ctx).root, 12)
             g.memory = if cached == 0 {
                 reserve_pages(memory_span())
             } else {
@@ -207,7 +207,7 @@ fn new_instance(ctx: u64, module: u64, id: u64, site: u64) -> u64 noalloc {
             }
             k = k + 1
         }
-        let task = rt.borrow_mut(ContainedTask, rt.load64(ctx + 536))
+        let task = rt.borrow_mut(ContainedTask, rt.borrow(DirectContext, ctx).contained_task)
         i.next = task.live
         task.live = inst
         inst
@@ -216,7 +216,7 @@ fn new_instance(ctx: u64, module: u64, id: u64, site: u64) -> u64 noalloc {
 
 @private_kernel
 fn find_instance(ctx: u64, id: u64, generation: u64) -> u64 noalloc {
-    let task = rt.load64(ctx + 536)
+    let task = rt.borrow(DirectContext, ctx).contained_task
     let mut inst = if task == 0 || generation != 1 {
         0
     } else {
@@ -240,8 +240,9 @@ fn task_instance(task: u64, module: u64) -> u64 noalloc {
 // A discarded instance orphans its handles. A closed one consumes them.
 @private_kernel
 fn retire_handles(root: u64, id: u64, orphan: bool) noalloc {
-    lock(root + 496)
-    let mut link = root + 504
+    let reg = root + rt.offset_of(DirectContext, foreign)
+    lock(reg + rt.offset_of(ForeignRegistry, lock))
+    let mut link = reg + rt.offset_of(ForeignRegistry, owners)
     while rt.load64(link) != 0 {
         let row = rt.load64(link)
         if rt.load64(row + 40) != id {
@@ -255,16 +256,17 @@ fn retire_handles(root: u64, id: u64, orphan: bool) noalloc {
             discard(row)
         }
     }
-    unlock(root + 496)
+    unlock(reg + rt.offset_of(ForeignRegistry, lock))
 }
 
 @private_kernel
 fn end_instance(ctx: u64, inst: u64, orphan: bool) noalloc {
-    let root = rt.load64(ctx + 344)
+    let cx = rt.borrow(DirectContext, ctx)
+    let root = cx.root
     let i = rt.borrow(Contained, inst)
     let g = rt.borrow(GuestContext, guest_context(inst))
     let image = rt.borrow(GuestImage, i.image)
-    let mut link = rt.load64(ctx + 536) + rt.offset_of(ContainedTask, live)
+    let mut link = cx.contained_task + rt.offset_of(ContainedTask, live)
     while rt.load64(link) != inst {
         link = rt.load64(link)
     }
@@ -298,19 +300,20 @@ fn end_instance(ctx: u64, inst: u64, orphan: bool) noalloc {
 
 @private_kernel
 fn finish_instances(ctx: u64) noalloc {
-    let task = rt.load64(ctx + 536)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let task = cx.contained_task
     if task != 0 {
         let t = rt.borrow(ContainedTask, task)
         while t.live != 0 {
             end_instance(ctx, t.live, false)
         }
         if t.stack != 0 {
-            let root = rt.load64(ctx + 344)
+            let root = cx.root
             if !reset_stack(t.stack + guard_size(), 2097152) || !keep_contained(root, 11, t.stack) {
                 unmap(t.stack, guest_stack_size())
             }
         }
-        rt.store64(ctx + 536, 0)
+        cx.contained_task = 0
         discard(task)
     }
 }

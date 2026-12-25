@@ -65,10 +65,11 @@ fn memory_frame(p: u64, tag: u64) noalloc {
 
 @private_kernel
 fn memory_charge(ctx: u64) noalloc {
-    if ctx == rt.load64(ctx + 344) {
+    let cx = rt.borrow(DirectContext, ctx)
+    if ctx == cx.root {
         let ks = alloc_trace_state()
         if ks != 0 {
-            alloc_trace_emit(ks, ctx, root_charge(ctx), 259, rt.load64(ctx + 544))
+            alloc_trace_emit(ks, ctx, root_charge(ctx), 259, cx.charge.peak)
         }
     }
 }
@@ -284,7 +285,8 @@ fn memory_remove(ks: u64, p: u64) noalloc {
 fn memory_begin(ctx: u64) noalloc {
     let ks = alloc_trace_state()
     if ks != 0 {
-        alloc_trace_emit(ks, rt.load64(ctx), rt.load64(rt.load64(ctx)), 258, 2)
+        let payer = rt.borrow(DirectContext, ctx).payer
+        alloc_trace_emit(ks, payer, rt.load64(payer), 258, 2)
     }
 }
 
@@ -294,11 +296,12 @@ fn memory_end(ctx: u64) noalloc {
     if ks != 0 {
         let mutex = ks + rt.offset_of(KernelState, alloc_trace_lock)
         lock(mutex)
+        let cx = rt.borrow(DirectContext, ctx)
         let m = rt.borrow(MemoryTrace, memory_state(ks))
         memory_sample(ks)
         memory_write(266, m.allocations, m.frees, m.lost)
         memory_write(267, m.pushes, m.pops, m.high * 48)
-        memory_write(268, rt.load64(ctx), m.suspensions, rt.load64(ctx + 544))
+        memory_write(268, cx.payer, m.suspensions, cx.charge.peak)
         unlock(mutex)
     }
 }
@@ -313,7 +316,7 @@ fn memory_limit(p: u64, n: u64, tag: u64) noalloc {
 
 @private_kernel
 fn memory_budget(ctx: u64, p: u64, available: u64) noalloc {
-    if p != rt.load64(ctx + 408) {
+    if p != rt.borrow(DirectContext, ctx).root_payer {
         memory_limit(p, available, 271)
     }
 }
@@ -322,12 +325,13 @@ fn memory_budget(ctx: u64, p: u64, available: u64) noalloc {
 // without an explicit root limit its byte-limit word starts at zero used.
 @private_kernel
 fn memory_plain_entry(ctx: u64) -> bool noalloc {
-    let config = rt.load64(ctx + 160)
+    let cx = rt.borrow(DirectContext, ctx)
+    let config = cx.config
     let plain = config != 0 && rt.borrow(KernelConfig, config).root_limit == 0
     if plain {
         let base = rt.borrow_mut(KernelConfig, config)
         base.root_limit = 67108864
-        rt.store64(rt.load64(ctx), 0xffffffffffffffff)
+        rt.store64(cx.payer, 0xffffffffffffffff)
     }
     plain
 }

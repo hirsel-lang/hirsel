@@ -93,7 +93,7 @@ type RootCounters {
 
 @private_kernel
 fn root_counters(root: u64) -> u64 noalloc {
-    aligned(binding_head(root) + 8, 64)
+    aligned(root + bytes[DirectContext], 64)
 }
 
 @private_kernel
@@ -123,7 +123,7 @@ fn call_stack_size() -> u64 noalloc {
 @private_kernel
 fn mapping_link(root: u64, index: u64, p: u64) -> u64 noalloc {
     if index == 10 {
-        p + stack_guard() + rt.load64(root + 368) - 8
+        p + stack_guard() + rt.borrow(DirectContext, root).stack_reserve - 8
     } else if index == 13 {
         p + call_stack_size() - 8
     } else {
@@ -206,7 +206,7 @@ fn keep_mapping(root: u64, index: u64, p: u64) -> bool noalloc {
 @private_kernel
 fn mapping_size(root: u64, index: u64) -> u64 noalloc {
     if index == 10 {
-        rt.load64(root + 368) + stack_guard()
+        rt.borrow(DirectContext, root).stack_reserve + stack_guard()
     } else if index == 11 {
         guest_stack_size()
     } else if index == 12 {
@@ -246,7 +246,7 @@ fn bound_root() -> u64 noalloc {
     if ctx == 0 || (ctx & 1) != 0 {
         0
     } else {
-        rt.load64(ctx + 344)
+        rt.borrow(DirectContext, ctx).root
     }
 }
 
@@ -338,14 +338,14 @@ fn map_slab(root: u64) -> u64 noalloc {
 // task pins one slab.
 @private_kernel
 fn slab_heads(ctx: u64) -> u64 noalloc {
-    ctx + 672 + bytes[ForeignState] + bytes[IdleTask]
+    ctx + rt.offset_of(DirectContext, wide_slabs)
 }
 
 // Guards the rings of full slabs and their visits. A thread that returns a slot
 // may take it only while the owner waits for that visit.
 @private_kernel
 fn slab_lock(ctx: u64) -> u64 noalloc {
-    slab_heads(ctx) + 40
+    ctx + rt.offset_of(DirectContext, slab_lock)
 }
 
 // The head for a payload over 224 bytes, in the order of wide_stride.
@@ -370,10 +370,10 @@ fn wide_head(ctx: u64, n: u64) -> u64 noalloc {
 // The head for a payload of at most 224 bytes.
 @private_kernel
 fn small_head(ctx: u64, n: u64) -> u64 noalloc {
-    if n <= 96 && rt.load64(ctx + 624) != 0 {
-        ctx + 624
+    if n <= 96 && rt.borrow(DirectContext, ctx).tiny_slab != 0 {
+        ctx + rt.offset_of(DirectContext, tiny_slab)
     } else {
-        ctx + 192
+        ctx + rt.offset_of(DirectContext, slab)
     }
 }
 
@@ -381,12 +381,13 @@ fn small_head(ctx: u64, n: u64) -> u64 noalloc {
 // this context's blocks. The slow path sets it. Whoever installs a watcher clears it.
 @private_kernel
 fn plain(ctx: u64) -> bool noalloc {
-    rt.load64(ctx + 616) != 0
+    rt.borrow(DirectContext, ctx).plain_blocks != 0
 }
 
 @private_kernel
 fn watch_blocks(ctx: u64) noalloc {
-    rt.store64(ctx + 616, 0)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    cx.plain_blocks = 0
 }
 
 // The slab class for a payload over 224 bytes.
@@ -425,7 +426,8 @@ fn observed_size(s: u64, slot: u64) -> u64 noalloc {
 // here. It leaves the other pages alone, as an idle task may never use them.
 @private_kernel
 fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
-    let root = rt.load64(ctx + 344)
+    let cx = rt.borrow(DirectContext, ctx)
+    let root = cx.root
     let s = map_slab(root)
     // Reserve the owner's pin and enough for any class (at most 125 slots).
     rt.store64(s + 104, 128)
@@ -438,7 +440,7 @@ fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
             256
         },
     )
-    let obs = rt.load64(ctx + 152)
+    let obs = cx.block_observer
     if obs != 0 {
         retain_extent(obs, 16384)
     }
@@ -685,11 +687,12 @@ fn close_ring(active: u64) noalloc {
 
 @private_kernel
 fn close_slabs(ctx: u64) noalloc {
-    let small = rt.load64(ctx + 192)
+    let cx = rt.borrow(DirectContext, ctx)
+    let small = cx.slab
     if small != 0 {
         collect_slots(small, true)
     }
-    let tiny = rt.load64(ctx + 624)
+    let tiny = cx.tiny_slab
     if tiny != 0 {
         collect_slots(tiny, true)
     }
@@ -754,8 +757,9 @@ fn refill_slot(ctx: u64, head: u64, n: u64) -> u64 noalloc {
         )
     } else if rt.atomic_load64(s + 96, Acquire) != 0 {
         collect_slots(s, false)
-    } else if n <= 96 && head == ctx + 192 {
-        rt.store64(ctx + 624, fresh_slab(ctx, 128))
+    } else if n <= 96 && head == ctx + rt.offset_of(DirectContext, slab) {
+        let cx = rt.borrow_mut(DirectContext, ctx)
+        cx.tiny_slab = fresh_slab(ctx, 128)
     } else {
         replace_slab(ctx, head, s)
     }
@@ -1204,11 +1208,12 @@ fn alloc_trace_alloc(ctx: u64, p: u64, n: u64, fp: u64) noalloc {
             let mut n_callers = 0
             // @memory let mut quality = 1024
             if ctx != 0 && fp != 0 {
-                let guard = rt.load64(ctx + 24)
-                let reserve = rt.load64(ctx + 368)
+                let cx = rt.borrow(DirectContext, ctx)
+                let guard = cx.stack_limit
+                let reserve = cx.stack_reserve
                 if guard != 0 && reserve != 0 {
-                    let t = rt.load64(ctx + 232)
-                    let top = if t == 0 || rt.load64(t + 32) == 0 {
+                    let t = cx.task
+                    let top = if t == 0 || rt.borrow(DirectTask, t).stack == 0 {
                         // A set low bit marks a limit that a refusal lowered.
                         guard
                             + if (guard & 1) == 0 {
@@ -1305,7 +1310,7 @@ fn block_fp(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, fp: u64) -> u64 n
     let obs = if ctx == 0 {
         0
     } else {
-        rt.load64(ctx + 152)
+        rt.borrow(DirectContext, ctx).block_observer
     }
     let p = if ctx != 0 && a <= 32 && (n <= 224 || (n <= 512 && a != 0)) {
         slab_block(ctx, n)
@@ -1330,7 +1335,8 @@ fn block_fp(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, fp: u64) -> u64 n
     if ks == 0 || rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Relaxed) != 1 {
         alloc_trace_alloc(ctx, p, n, fp)
     } else if ctx != 0 && unwatched(ctx) {
-        rt.store64(ctx + 616, 1)
+        let cx = rt.borrow_mut(DirectContext, ctx)
+        cx.plain_blocks = 1
     }
     p
 }
@@ -1420,7 +1426,7 @@ fn funded_from(owner: u64, ctx: u64, n: u64, parent: u64) -> u64 noalloc {
     // payers and nested payers borrow unobserved slab slots whose pins survive
     // the allocating task until final refund.
     let p = if owner == 0 {
-        acquire_pages(rt.load64(ctx + 344), 80)
+        acquire_pages(rt.borrow(DirectContext, ctx).root, 80)
     } else {
         let slot = take_slot(owner, 80)
         let slab = rt.load64(slot)
@@ -1431,7 +1437,7 @@ fn funded_from(owner: u64, ctx: u64, n: u64, parent: u64) -> u64 noalloc {
         slot + 32
     }
     rt.store64(p, n)
-    rt.store64(p + 16, ctx + 360)
+    rt.store64(p + 16, ctx + rt.offset_of(DirectContext, refund_flag))
     rt.store64(p + 40, ctx)
     rt.store64(p + 56, parent)
     p
@@ -1455,14 +1461,15 @@ fn funded(ctx: u64, n: u64, parent: u64) -> u64 noalloc {
 // the root charge once a pool exists, so serialize that snapshot.
 @private_kernel
 fn admit_charge(ctx: u64, p: u64, n: u64, overflow: bool, kind: u64) -> bool noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
     let room = rt.load64(p)
     let fits = !overflow
         && n <= room
-        && (rt.load64(ctx + 472) == 0 || !test_admit(ctx, kind, 0, n, room))
-        && (rt.load64(ctx + 424) == 0 || !injected(ctx, n))
+        && (cx.test_run == 0 || !test_admit(ctx, kind, 0, n, room))
+        && (cx.sweep.owner == 0 || !injected(ctx, n))
     // @memory if !fits { memory_refused(p, n, room, overflow) }
     if fits {
-        let shared = rt.load64(ctx + 304) != 0 && rt.load64(ctx + 152) != 0
+        let shared = cx.owns_pool != 0 && cx.block_observer != 0
         if shared {
             lock(p + 32)
         }
@@ -1470,13 +1477,13 @@ fn admit_charge(ctx: u64, p: u64, n: u64, overflow: bool, kind: u64) -> bool noa
         // @memory memory_budget(ctx, p, room - n)
         let outstanding = rt.load64(p + 8) + n
         rt.store64(p + 8, outstanding)
-        if p == rt.load64(ctx + 408) {
-            let amount = outstanding + rt.load64(ctx + 568)
-            if amount > rt.load64(ctx + 544) {
-                rt.store64(ctx + 544, amount)
+        if p == cx.root_payer {
+            let amount = outstanding + cx.charge.frame
+            if amount > cx.charge.peak {
+                cx.charge.peak = amount
             }
-            if amount > rt.load64(ctx + 552) {
-                rt.store64(ctx + 552, amount)
+            if amount > cx.charge.phase_peak {
+                cx.charge.phase_peak = amount
             }
             // @memory memory_charge(ctx)
         }
@@ -1491,18 +1498,19 @@ fn admit_charge(ctx: u64, p: u64, n: u64, overflow: bool, kind: u64) -> bool noa
 // Then the general path decides.
 @private_kernel
 fn take_charge(ctx: u64, n: u64) -> u64 noalloc {
-    let p = rt.load64(ctx)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = cx.payer
     let room = rt.load64(p)
     if n <= room && plain(ctx) {
         rt.store64(p, room - n)
         let outstanding = rt.load64(p + 8) + n
         rt.store64(p + 8, outstanding)
-        if p == rt.load64(ctx + 408) {
-            let amount = outstanding + rt.load64(ctx + 568)
-            if amount > rt.load64(ctx + 552) {
-                rt.store64(ctx + 552, amount)
-                if amount > rt.load64(ctx + 544) {
-                    rt.store64(ctx + 544, amount)
+        if p == cx.root_payer {
+            let amount = outstanding + cx.charge.frame
+            if amount > cx.charge.phase_peak {
+                cx.charge.phase_peak = amount
+                if amount > cx.charge.peak {
+                    cx.charge.peak = amount
                 }
             }
             // @memory memory_charge(ctx)
@@ -1553,14 +1561,15 @@ fn drain_slot(p: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
-    if rt.atomic_load8(ctx + 360, Acquire) != 0 {
-        rt.atomic_store8(ctx + 360, 0, Release)
-        let mut p = rt.load64(ctx)
+    if rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) != 0 {
+        rt.atomic_store8(ctx + rt.offset_of(DirectContext, refund_flag), 0, Release)
+        let cx = rt.borrow(DirectContext, ctx)
+        let mut p = cx.payer
         while p != 0 {
             lock(p + 32)
             drain_slot(p)
             unlock(p + 32)
-            p = if p == rt.load64(ctx + 408) {
+            p = if p == cx.root_payer {
                 0
             } else {
                 rt.load64(p + 56)
@@ -1622,14 +1631,17 @@ pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
         if ctx != 0
             && ctx == rt.load64(p + 40)
             && rt.atomic_load64(p + 24, Acquire) == 0
-            && (rt.load64(ctx + 304) == 0 || rt.load64(ctx + 152) == 0) {
+            && (
+                rt.borrow(DirectContext, ctx).owns_pool == 0
+                    || rt.borrow(DirectContext, ctx).block_observer == 0
+            ) {
             let outstanding = rt.load64(p + 8)
             if n > outstanding {
                 stop(102)
             }
             rt.store64(p + 8, outstanding - n)
             rt.store64(p, rt.load64(p) + n)
-            // @memory if p == rt.load64(ctx + 408) { memory_charge(ctx) }
+            // @memory if p == rt.borrow(DirectContext, ctx).root_payer { memory_charge(ctx) }
         } else {
             settle(p, n, false)
         }
@@ -1638,7 +1650,7 @@ pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
 
 @private_kernel
 fn binding_head(root: u64) -> u64 noalloc {
-    slab_heads(root) + 48
+    root + rt.offset_of(DirectContext, binding_head)
 }
 
 @private_kernel
@@ -1653,12 +1665,14 @@ pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
 
 @private_kernel
 fn init_context(ctx: u64, owner: u64, root: u64, amount: u64) noalloc {
-    rt.store64(ctx + 344, root)
-    rt.store64(ctx, funded_from(owner, ctx, amount, 0))
-    rt.store64(ctx + 520, ctx)
-    rt.store64(ctx + 408, rt.load64(ctx))
-    rt.store64(ctx + 8, ctx + 416)
-    rt.store64(ctx + 16, 65536)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    cx.root = root
+    let payer = funded_from(owner, ctx, amount, 0)
+    cx.payer = payer
+    cx.unit_root = ctx
+    cx.root_payer = payer
+    cx.scratch = ctx + rt.offset_of(DirectContext, fast_scratch)
+    cx.step_window = 65536
 }
 
 @private_kernel
@@ -1667,21 +1681,19 @@ fn new_context(amount: u64) -> u64 noalloc {
     init_context(ctx, 0, ctx, amount)
     rt.store64(runnable(ctx), 1)
     default_foreign(ctx)
+    let cx = rt.borrow_mut(DirectContext, ctx)
     let tag = rt.tls_get()
-    rt.store64(
-        ctx + 368,
-        if (tag & 1) != 0 {
-            tag - 1
-        } else {
-            16777216
-        },
-    )
-    let got = entropy(ctx + 32)
+    cx.stack_reserve = if (tag & 1) != 0 {
+        tag - 1
+    } else {
+        16777216
+    }
+    let got = entropy(ctx + rt.offset_of(DirectContext, entropy))
     if got != 16 {
         stop(102)
     }
-    let mut i = 64
-    while i <= 96 {
+    let mut i = rt.offset_of(DirectContext, map_hash_key)
+    while i <= rt.offset_of(DirectContext, map_strong_key) {
         let key = rt.stack_alloc(16, 8)
         let n = entropy(key)
         if n != 16 {
@@ -1712,32 +1724,33 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
 // still needs a wipe.
 @private_kernel
 fn free_context(ctx: u64, exits: bool) noalloc {
-    if rt.load64(ctx + 592) != 0 {
+    let cx = rt.borrow(DirectContext, ctx)
+    if cx.shared_sets != 0 {
         let closed = c.hirsel_core_shared_poll(ctx, 2)
     }
-    if rt.load64(ctx + 344) == ctx {
+    if cx.root == ctx {
         withdraw_scope(ctx, 0)
     }
     retire_readers(ctx)
     finish_instances(ctx)
-    if rt.load64(ctx + 344) == ctx {
+    if cx.root == ctx {
         finish_foreign(ctx)
     }
     flush_steps(ctx)
-    release_account(rt.load64(ctx + 224))
-    if rt.load64(ctx + 480) != 0 {
-        discard(rt.load64(ctx + 480))
+    release_account(cx.step_account)
+    if cx.step_observer != 0 {
+        discard(cx.step_observer)
     }
     hirsel_core_glue_cut(ctx, 0)
-    if rt.load64(ctx + 328) != 0 {
-        discard(rt.load64(ctx + 328))
+    if cx.frame_record != 0 {
+        discard(cx.frame_record)
     }
-    if rt.load64(ctx + 344) == ctx {
+    if cx.root == ctx {
         // An idle worker's deadlock check reads the poller, and the poll thread
         // wakes units through the pool. Join the workers before freeing the
         // poller, and free the pool only after the poll thread has ended.
-        let pool = if rt.load64(ctx + 304) != 0 {
-            rt.load64(ctx + 248)
+        let pool = if cx.owns_pool != 0 {
+            cx.pool
         } else {
             0
         }
@@ -1758,30 +1771,30 @@ fn free_context(ctx: u64, exits: bool) noalloc {
     if rt.tls_get() == ctx {
         rt.tls_set(0)
     }
-    hirsel_core_causes_drop(rt.load64(ctx + 200))
+    hirsel_core_causes_drop(cx.causes)
     if !exits {
         close_slabs(ctx)
     }
-    if rt.load64(ctx + 344) == ctx {
-        let p = rt.load64(ctx)
-        hirsel_core_refund(p, rt.load64(ctx + 208))
+    if cx.root == ctx {
+        let p = cx.payer
+        hirsel_core_refund(p, cx.start_charge)
         // @memory memory_end(ctx)
-        if !exits || rt.load64(ctx + 152) != 0 {
+        if !exits || cx.block_observer != 0 {
             save_report(ctx)
         }
-        if rt.load64(ctx + 472) != 0 {
+        if cx.test_run != 0 {
             hirsel_core_refunds_drain(ctx)
-            rt.store64(rt.load64(ctx + 472) + rt.offset_of(TestRun, available), rt.load64(p))
+            rt.store64(cx.test_run + rt.offset_of(TestRun, available), rt.load64(p))
         }
         if exits {
-            rt.wipe(ctx + 32, 96)
+            rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
         } else {
             settle(p, 0, true)
             drain_mappings(ctx)
             unmap(ctx, page_bin(0, 14))
         }
     } else {
-        rt.wipe(ctx + 32, 96)
+        rt.wipe(ctx + rt.offset_of(DirectContext, entropy), 96)
         recycle_slot(rt.load64(ctx - 32), ctx - 32)
     }
 }
@@ -1789,9 +1802,10 @@ fn free_context(ctx: u64, exits: bool) noalloc {
 @private_kernel
 pub fn hirsel_core_task_start(ctx: u64) -> Allocation noalloc {
     // @memory if memory_plain_entry(ctx) { Allocation(ptr: ctx, requested: 0, available: 0) } else {
-    let r = debit(rt.load64(ctx), 288, false)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let r = debit(cx.payer, 288, false)
     if r.ptr != 0 {
-        rt.store64(ctx + 208, 288)
+        cx.start_charge = 288
     }
     if r.ptr == 0 {
         r
@@ -1803,16 +1817,17 @@ pub fn hirsel_core_task_start(ctx: u64) -> Allocation noalloc {
 
 @private_kernel
 pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
     let payer = take_charge(ctx, n)
     let r = if payer != 0 {
         Allocation(ptr: payer, requested: 0, available: 0)
     } else {
-        debit_kind(rt.load64(ctx), n, false, 2)
+        debit_kind(cx.payer, n, false, 2)
     }
     if r.ptr != 0 {
-        rt.store64(ctx, funded(ctx, n, r.ptr))
-        // @memory memory_limit(rt.load64(ctx), n, 269)
-        rt.store64(ctx + 144, rt.load64(ctx + 144) + 1)
+        cx.payer = funded(ctx, n, r.ptr)
+        // @memory memory_limit(cx.payer, n, 269)
+        cx.limit_depth = cx.limit_depth + 1
     }
     if r.ptr == 0 {
         r
@@ -1823,14 +1838,15 @@ pub fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc {
 
 @private_kernel
 pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
-    let p = rt.load64(ctx)
-    if (rt.load64(p + 64) | rt.load64(ctx + 608)) != 0 {
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = cx.payer
+    if (rt.load64(p + 64) | cx.owned_cells) != 0 {
         withdraw_scope(ctx, p)
     }
     // @memory memory_limit(p, rt.load64(p), 270)
     let parent = rt.load64(p + 56)
-    rt.store64(ctx, parent)
-    rt.store64(ctx + 144, rt.load64(ctx + 144) - 1)
+    cx.payer = parent
+    cx.limit_depth = cx.limit_depth - 1
     if rt.load64(p + 8) == 0 {
         // Without an open charge no other task knows the slot, so it needs no lock.
         let room = rt.load64(p)
@@ -1843,7 +1859,7 @@ pub fn hirsel_core_limit_exit(ctx: u64) noalloc {
 
 @private_kernel
 fn alloc_fp(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, fp: u64) -> Allocation noalloc {
-    let p = rt.load64(ctx)
+    let p = rt.borrow(DirectContext, ctx).payer
     if admit_charge(ctx, p, charge, overflow, 0) {
         Allocation(ptr: block_fp(ctx, p, n, a, charge, fp), requested: 0, available: 0)
     } else {
@@ -1863,7 +1879,8 @@ fn alloc_fp(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, fp: u64) -> A
 // observer the root charge has no concurrent reader.
 @private_kernel
 fn unwatched(ctx: u64) -> bool noalloc {
-    (rt.load64(ctx + 472) | rt.load64(ctx + 424) | rt.load64(ctx + 152)) == 0
+    let cx = rt.borrow(DirectContext, ctx)
+    (cx.test_run | cx.sweep.owner | cx.block_observer) == 0
 }
 
 // The classes over 224 bytes. Over 512, a slot holds a mapping's header too.
@@ -1914,11 +1931,12 @@ fn alloc_wide(
 // than kept, so that every value here has a register.
 @private_kernel
 pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
+    let cx = rt.borrow_mut(DirectContext, ctx)
     let mut slot = 0
-    if n <= 224 && charge <= rt.load64(rt.load64(ctx)) && plain(ctx) {
-        let mut s = rt.load64(ctx + 624)
+    if n <= 224 && charge <= rt.load64(cx.payer) && plain(ctx) {
+        let mut s = cx.tiny_slab
         if n > 96 || s == 0 {
-            s = rt.load64(ctx + 192)
+            s = cx.slab
         }
         if s != 0 {
             slot = rt.load64(s + 16)
@@ -1937,7 +1955,7 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
         }
     }
     if slot != 0 {
-        let p = rt.load64(ctx)
+        let p = cx.payer
         rt.store64(slot + 8, 0)
         rt.store64(slot + 16, charge)
         rt.store64(slot + 24, p)
@@ -1945,12 +1963,12 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
             rt.store64(p, rt.load64(p) - charge)
             let outstanding = rt.load64(p + 8) + charge
             rt.store64(p + 8, outstanding)
-            if p == rt.load64(ctx + 408) {
-                let amount = outstanding + rt.load64(ctx + 568)
-                if amount > rt.load64(ctx + 552) {
-                    rt.store64(ctx + 552, amount)
-                    if amount > rt.load64(ctx + 544) {
-                        rt.store64(ctx + 544, amount)
+            if p == cx.root_payer {
+                let amount = outstanding + cx.charge.frame
+                if amount > cx.charge.phase_peak {
+                    cx.charge.phase_peak = amount
+                    if amount > cx.charge.peak {
+                        cx.charge.peak = amount
                     }
                 }
                 // @memory memory_charge(ctx)
@@ -1981,12 +1999,13 @@ pub fn hirsel_core_alloc(
     overflow: bool,
     kind: u8,
 ) -> Allocation noalloc {
-    let p = rt.load64(ctx)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = cx.payer
     let mut slot = 0
     if n <= 224 && a <= 32 && !overflow && charge <= rt.load64(p) && plain(ctx) {
-        let mut s = rt.load64(ctx + 624)
+        let mut s = cx.tiny_slab
         if n > 96 || s == 0 {
-            s = rt.load64(ctx + 192)
+            s = cx.slab
         }
         if s != 0 {
             slot = rt.load64(s + 16)
@@ -2013,12 +2032,12 @@ pub fn hirsel_core_alloc(
             rt.store64(p, rt.load64(p) - charge)
             let outstanding = rt.load64(p + 8) + charge
             rt.store64(p + 8, outstanding)
-            if p == rt.load64(ctx + 408) {
-                let amount = outstanding + rt.load64(ctx + 568)
-                if amount > rt.load64(ctx + 552) {
-                    rt.store64(ctx + 552, amount)
-                    if amount > rt.load64(ctx + 544) {
-                        rt.store64(ctx + 544, amount)
+            if p == cx.root_payer {
+                let amount = outstanding + cx.charge.frame
+                if amount > cx.charge.phase_peak {
+                    cx.charge.phase_peak = amount
+                    if amount > cx.charge.peak {
+                        cx.charge.peak = amount
                     }
                 }
                 // @memory memory_charge(ctx)
@@ -2056,7 +2075,8 @@ fn learns_plain(ctx: u64) -> bool noalloc {
         && rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Relaxed) == 1
         && unwatched(ctx)
     if learns {
-        rt.store64(ctx + 616, 1)
+        let cx = rt.borrow_mut(DirectContext, ctx)
+        cx.plain_blocks = 1
     }
     learns
 }
@@ -2125,7 +2145,7 @@ pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
                     || (
                         payer != 0
                             && (
-                                payer == rt.load64(ctx)
+                                payer == rt.borrow(DirectContext, ctx).payer
                                     || (
                                         ctx == rt.load64(payer + 40)
                                             && rt.atomic_load64(payer + 24, Acquire) == 0
@@ -2152,8 +2172,9 @@ pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
 // list lent by a frame.
 @private_kernel
 pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
     let mut freed = false
-    if rt.load64(ctx + 256) == 0 && rt.load64(p - 24) == 0 {
+    if cx.lent_frames == 0 && rt.load64(p - 24) == 0 {
         let s = rt.load64(p - 32)
         if ctx == rt.load64(s + 40) && rt.atomic_load64(s + 96, Acquire) != 1 && plain(ctx) {
             freed = charge == 0
@@ -2161,7 +2182,7 @@ pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
                 let payer = rt.load64(p - 8)
                 if payer != 0
                     && (
-                        payer == rt.load64(ctx)
+                        payer == cx.payer
                             || (
                                 ctx == rt.load64(payer + 40)
                                     && rt.atomic_load64(payer + 24, Acquire) == 0
@@ -2190,9 +2211,10 @@ pub fn hirsel_core_free_box(ctx: u64, p: u64, charge: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocation noalloc {
-    let p = rt.load64(ctx)
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = cx.payer
     let n = rt.load64(p)
-    if overflow || n < charge || (rt.load64(ctx + 472) != 0 && test_admit(ctx, 1, 0, charge, n)) {
+    if overflow || n < charge || (cx.test_run != 0 && test_admit(ctx, 1, 0, charge, n)) {
         // @memory memory_refused(p, charge, n, overflow)
         Allocation(
             ptr: 0,
@@ -2206,19 +2228,19 @@ pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocat
     } else {
         rt.store64(p, n - charge)
         // @memory memory_budget(ctx, p, n - charge)
-        if p == rt.load64(ctx + 408) {
-            let shared = rt.load64(ctx + 304) != 0 && rt.load64(ctx + 152) != 0
+        if p == cx.root_payer {
+            let shared = cx.owns_pool != 0 && cx.block_observer != 0
             if shared {
                 lock(p + 32)
             }
-            let frames = rt.load64(ctx + 568) + charge
-            rt.store64(ctx + 568, frames)
+            let frames = cx.charge.frame + charge
+            cx.charge.frame = frames
             let amount = rt.load64(p + 8) + frames
-            if amount > rt.load64(ctx + 544) {
-                rt.store64(ctx + 544, amount)
+            if amount > cx.charge.peak {
+                cx.charge.peak = amount
             }
-            if amount > rt.load64(ctx + 552) {
-                rt.store64(ctx + 552, amount)
+            if amount > cx.charge.phase_peak {
+                cx.charge.phase_peak = amount
             }
             // @memory memory_charge(ctx)
             if shared {
@@ -2231,13 +2253,14 @@ pub fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocat
 
 @private_kernel
 pub fn hirsel_core_frame_refund(ctx: u64, n: u64) noalloc {
-    let p = rt.load64(ctx)
-    if p == rt.load64(ctx + 408) {
-        let shared = rt.load64(ctx + 304) != 0 && rt.load64(ctx + 152) != 0
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    let p = cx.payer
+    if p == cx.root_payer {
+        let shared = cx.owns_pool != 0 && cx.block_observer != 0
         if shared {
             lock(p + 32)
         }
-        rt.store64(ctx + 568, rt.load64(ctx + 568) - n)
+        cx.charge.frame = cx.charge.frame - n
         // @memory memory_charge(ctx)
         if shared {
             unlock(p + 32)

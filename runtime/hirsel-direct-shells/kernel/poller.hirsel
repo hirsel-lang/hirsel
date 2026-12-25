@@ -69,7 +69,7 @@ type IoTicket {
 
 @private_kernel
 fn poll_location(ctx: u64) -> u64 noalloc {
-    idle_task(rt.load64(ctx + 344)) + rt.offset_of(IdleTask, poller)
+    idle_task(rt.borrow(DirectContext, ctx).root) + rt.offset_of(IdleTask, poller)
 }
 
 @private_kernel
@@ -125,14 +125,20 @@ fn poll_notify(p: u64, ctx: u64) noalloc {
     post_child(ctx)
     // @live-end
     let state = rt.borrow_mut(DirectPoll, p)
-    let unit = rt.load64(ctx + 520)
-    let task = rt.load64(unit + 232)
-    let pool = rt.atomic_load64(state.root + 248, Acquire)
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let task = rt.borrow(DirectContext, unit).task
+    let pool = rt.atomic_load64(state.root + rt.offset_of(DirectContext, pool), Acquire)
     if pool == 0 || task == 0 {
         state.wake_root = 1
-    } else if rt.load64(task + 112) != 0 {
-        if (advance_ticket(task + 192) & 1) != 0
-            && rt.atomic_cas64(task + 208, 0, state.dedicated | 1, AcqRel) == 0 {
+    } else if rt.borrow(DirectTask, task).cores != 0 {
+        if (advance_ticket(task + rt.offset_of(DirectTask, claim)) & 1) != 0
+            && rt.atomic_cas64(
+                task + rt.offset_of(DirectTask, timer_index),
+                0,
+                state.dedicated | 1,
+                AcqRel,
+            )
+                == 0 {
             lock(poll_pin(unit))
             state.dedicated = task
         }
@@ -164,9 +170,9 @@ fn poll_unlock(p: u64) noalloc {
         notify_dispatchers(root)
     }
     while task != 0 {
-        let next = rt.atomic_exchange64(task + 208, 0, AcqRel)
-        wake_workers(task + 192)
-        unlock(poll_pin(rt.load64(task + 16)))
+        let next = rt.atomic_exchange64(task + rt.offset_of(DirectTask, timer_index), 0, AcqRel)
+        wake_workers(task + rt.offset_of(DirectTask, claim))
+        unlock(poll_pin(rt.borrow(DirectTask, task).child))
         task = next - 1
     }
 }
@@ -611,7 +617,7 @@ fn poll_harvest(p: u64) noalloc {
 fn poll_direct(p: u64) -> bool noalloc {
     let root = rt.borrow(DirectPoll, p).root
     rt.borrow(DirectPoll, p).waker != 0
-        && rt.atomic_load64(root + 248, Acquire) == 0
+        && rt.atomic_load64(root + rt.offset_of(DirectContext, pool), Acquire) == 0
         && rt.atomic_load64(p + rt.offset_of(DirectPoll, groups), Acquire) == 0
         && test_sim(root) == 0
 }
@@ -728,7 +734,7 @@ fn park_on_backend(ctx: u64, signal: u64, ticket: u64, at: u64) -> bool noalloc 
             poll_kick(p)
         }
         if rt.atomic_cas32(signal, ticket, marked, AcqRel) == ticket {
-            park_trimming(rt.load64(ctx + 344), p, signal, marked, at)
+            park_trimming(rt.borrow(DirectContext, ctx).root, p, signal, marked, at)
             if rt.atomic_cas32(signal, marked, ticket & 0xfffffffc, AcqRel) != marked {
                 let count = [0]
                 let mut rc = c.hirsel_core_host_read(state.waker, rt.ptr(count), 8)
@@ -963,7 +969,7 @@ pub fn hirsel_core_direct_reactor(ctx: u64, mode: u64, out: u64) -> u64 noalloc 
         rc = if mode == 3 {
             0 - 2
         } else {
-            poll_open(rt.load64(ctx + 344), location, mode)
+            poll_open(rt.borrow(DirectContext, ctx).root, location, mode)
         }
     }
     let p = rt.atomic_load64(location, Acquire)
@@ -985,7 +991,8 @@ pub fn hirsel_core_direct_reactor(ctx: u64, mode: u64, out: u64) -> u64 noalloc 
 // records private socket identities and lives only until the root reactor stops.
 @private_kernel
 pub fn hirsel_core_test_reactor(ctx: u64, report: u64) -> bool noalloc {
-    let mut ok = rt.load64(ctx + 472) == 0 && hirsel_core_direct_reactor(ctx, 2, 0) == 0
+    let mut ok = rt.borrow(DirectContext, ctx).test_run == 0
+        && hirsel_core_direct_reactor(ctx, 2, 0) == 0
     if ok {
         let p = rt.atomic_load64(poll_location(ctx), Acquire)
         let state = rt.borrow_mut(DirectPoll, p)
@@ -1107,7 +1114,7 @@ fn poll_joined(p: u64, ctx: u64, ticket: u64, queue_ptr: u64, member: u64) noall
     w.owner = if queue_ptr == 0 {
         ctx
     } else {
-        rt.load64(ctx + 520)
+        rt.borrow(DirectContext, ctx).unit_root
     }
     w.queue = queue_ptr
     w.member = member
@@ -1485,10 +1492,8 @@ fn direct_poll_wait(ctx: u64, name: u64, action: u64, clock: u64, deadline: u64)
 // Test and recorded runs keep their order of steps and never do this.
 @private_kernel
 fn trim_time(ctx: u64, virtual: u64) -> u64 noalloc {
-    let mut trims = resets_in_place()
-        && virtual == 0
-        && rt.load64(ctx + 232) != 0
-        && rt.load64(ctx + 472) == 0
+    let cx = rt.borrow(DirectContext, ctx)
+    let mut trims = resets_in_place() && virtual == 0 && cx.task != 0 && cx.test_run == 0
     // @record trims = false
     if trims {
         (host_nanos(1) + 16000000000) | 0xffffff
@@ -1513,15 +1518,16 @@ pub fn hirsel_core_io_wait(
     member: u64,
     outside: bool,
 ) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
     if (action == 1 || action == 2)
         && member == 0
         && (clock == 0 || clock == 3)
-        && ctx == rt.load64(ctx + 344)
-        && rt.load64(ctx + 232) == 0
+        && ctx == cx.root
+        && cx.task == 0
         && rt.load64(queue(ctx)) == 0
         && rt.load64(idle_task(ctx)) == 0
-        && (rt.load64(ctx + 472) == 0 || (!threaded() && test_sim(ctx) == 0))
-        && rt.load64(ctx + 592) == 0
+        && (cx.test_run == 0 || (!threaded() && test_sim(ctx) == 0))
+        && cx.shared_sets == 0
         && rt.atomic_load64(poll_location(ctx), Acquire) == 0 {
         direct_poll_wait(ctx, fd, action, clock, deadline)
     } else {

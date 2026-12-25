@@ -67,7 +67,7 @@ struct Observation {
 
 @private_kernel
 fn send_count_matches(ctx: u64, config: u64, expected: u64) -> bool noalloc {
-    let count = rt.atomic_load64(rt.load64(ctx + 560) + rt.offset_of(Observation, try_sends), Acquire)
+    let count = rt.atomic_load64(rt.borrow(DirectContext, ctx).charge.observation + rt.offset_of(Observation, try_sends), Acquire)
     if count != expected {
         let buf = new_text()
         literal(buf, 0x646e65735f797274, 8)
@@ -86,8 +86,9 @@ fn send_count_matches(ctx: u64, config: u64, expected: u64) -> bool noalloc {
 @private_kernel
 fn begin_observation(ctx: u64, report: bool) noalloc {
     // @memory memory_begin(ctx)
+    let cx = rt.borrow_mut(DirectContext, ctx)
     let p = pages(bytes[Observation])
-    rt.store64(ctx + 560, p)
+    cx.charge.observation = p
     let key = rt.stack_alloc(32, 8)
     rt.store64(key + 0, 0x4c5f4c4553524948)
     rt.store64(key + 8, 0x435f4c414349474f)
@@ -99,11 +100,11 @@ fn begin_observation(ctx: u64, report: bool) noalloc {
     let process = process_observation()
     let points = take_points()
     if process != 0 {
-        rt.store64(ctx + 152, process)
+        cx.block_observer = process
         watch_blocks(ctx)
     } else if report || value != 0 || points != 0 {
         if points != 0 { begin_points(p, points) }
-        rt.store64(ctx + 152, p)
+        cx.block_observer = p
         watch_blocks(ctx)
         let name = rt.stack_alloc(16, 8)
         rt.store64(name, 0x726174735f6e7572)
@@ -114,7 +115,7 @@ fn begin_observation(ctx: u64, report: bool) noalloc {
         let obs = rt.borrow_mut(Observation, p)
         if rt.load8(value) == 109 && rt.load8(value + 1) == 97 && rt.load8(value + 2) == 105 && rt.load8(value + 3) == 110 && rt.load8(value + 4) == 0 {
             obs.mode = 1
-            rt.store64(ctx + 584, 1)
+            cx.mark_cancel = 1
         } else if parse_worker_number(value, p + rt.offset_of(Observation, bound)) {
             obs.mode = 2
         } else { obs.mode = 3 }
@@ -123,20 +124,23 @@ fn begin_observation(ctx: u64, report: bool) noalloc {
 
 @private_kernel
 fn observe_spawn(ctx: u64, child: u64, n: u64) noalloc {
-    let p = rt.load64(ctx + 560)
-    rt.store64(child + 560, p)
-    rt.store64(child + 152, rt.load64(ctx + 152))
+    let cx = rt.borrow(DirectContext, ctx)
+    let ch = rt.borrow_mut(DirectContext, child)
+    let p = cx.charge.observation
+    ch.charge.observation = p
+    ch.block_observer = cx.block_observer
     let obs = rt.borrow(Observation, p)
     if obs.mode == 2 && obs.bound == n {
         let prior = rt.atomic_fetch_add64(p + rt.offset_of(Observation, spawns), 1, AcqRel)
-        if prior == 0 { rt.store64(child + 584, 1) }
+        if prior == 0 { ch.mark_cancel = 1 }
     }
 }
 
 @private_kernel
 fn observe_cancel(ctx: u64) noalloc {
-    if rt.load64(ctx + 584) != 0 {
-        let p = rt.load64(ctx + 560)
+    let cx = rt.borrow(DirectContext, ctx)
+    if cx.mark_cancel != 0 {
+        let p = cx.charge.observation
         let prior = rt.atomic_fetch_add64(p + rt.offset_of(Observation, marks), 1, AcqRel)
         if prior == 0 {
             let name = rt.stack_alloc(16, 8)
@@ -149,7 +153,7 @@ fn observe_cancel(ctx: u64) noalloc {
 
 @private_kernel
 fn marks_valid(ctx: u64) -> bool noalloc {
-    let obs = rt.borrow(Observation, rt.load64(ctx + 560))
+    let obs = rt.borrow(Observation, rt.borrow(DirectContext, ctx).charge.observation)
     obs.mode == 0 || (obs.marks == 1 && (obs.mode == 1 || (obs.mode == 2 && obs.spawns == 1)))
 }
 
@@ -219,15 +223,16 @@ fn region_slack(r: u64, added: u64, used: u64) noalloc {
 
 @private_kernel
 fn sample_charge(ctx: u64, amount: u64) noalloc {
-    if amount > rt.load64(ctx + 544) { rt.store64(ctx + 544, amount) }
-    if amount > rt.load64(ctx + 552) { rt.store64(ctx + 552, amount) }
+    let cx = rt.borrow_mut(DirectContext, ctx)
+    if amount > cx.charge.peak { cx.charge.peak = amount }
+    if amount > cx.charge.phase_peak { cx.charge.phase_peak = amount }
 }
 
 @private_kernel
 pub fn hirsel_core_observe_charge() noalloc {
     let ctx = rt.tls_get()
-    if ctx != 0 && (ctx & 1) == 0 && rt.load64(ctx + 344) == ctx {
-        let payer = rt.load64(ctx + 408)
+    if ctx != 0 && (ctx & 1) == 0 && rt.borrow(DirectContext, ctx).root == ctx {
+        let payer = rt.borrow(DirectContext, ctx).root_payer
         lock(payer + 32)
         sample_charge(ctx, root_charge(ctx))
         unlock(payer + 32)
@@ -298,15 +303,16 @@ pub fn hirsel_core_memory_checkpoint(name: u64, len: u64) noalloc {
 fn record_phase(root: u64, name: u64, len: u64, count: u64) noalloc {
     let p = own_observation(root)
     if p != 0 {
+        let r = rt.borrow_mut(DirectContext, root)
         let writing = p + rt.offset_of(Observation, points_lock)
         lock(writing)
-        let payer = rt.load64(root + 408)
+        let payer = r.root_payer
         lock(payer + 32)
         lock(p)
         let obs = rt.borrow_mut(Observation, p)
         let current = root_charge(root)
         sample_charge(root, current)
-        let peak = rt.load64(root + 552)
+        let peak = r.charge.phase_peak
         let space = obs.space
         if space != 0 {
             let record = rt.borrow_mut(PointRecord, space)
@@ -325,7 +331,7 @@ fn record_phase(root: u64, name: u64, len: u64, count: u64) noalloc {
             slack(buf, obs.slack, obs.phase_slack)
             literal(buf, 125, 1)
         }
-        rt.store64(root + 552, current)
+        r.charge.phase_peak = current
         obs.phase_peak = obs.live
         obs.phase_slack = obs.slack
         unlock(p)
@@ -342,10 +348,12 @@ fn record_phase(root: u64, name: u64, len: u64, count: u64) noalloc {
 fn save_report(ctx: u64) noalloc {
     // Teardown runs unbound, so even the startup refund goes through the inbox.
     hirsel_core_refunds_drain(ctx)
+    let cx = rt.borrow(DirectContext, ctx)
     let name = rt.stack_alloc(8, 8)
     rt.store64(name, 0x646e655f6e7572)
     let mut len = 7
-    if rt.load64(rt.load64(ctx + 560) + rt.offset_of(Observation, space)) != 0 {
+    let p = cx.charge.observation
+    if rt.load64(p + rt.offset_of(Observation, space)) != 0 {
         rt.store64(name, 0x74697865)
         len = 4
     }
@@ -353,7 +361,6 @@ fn save_report(ctx: u64) noalloc {
     let record = worker_report()
     if rt.load64(record) != 0 { free_text(rt.load64(record)) }
     if rt.load64(record + 24) != 0 { free_text(rt.load64(record + 24)) }
-    let p = rt.load64(ctx + 560)
     lock(p)
     let obs = rt.borrow_mut(Observation, p)
     if obs.space != 0 {
@@ -362,7 +369,7 @@ fn save_report(ctx: u64) noalloc {
         obs.space = 0
     }
     rt.store64(record, 0)
-    rt.store64(record + 8, rt.load64(ctx + 544))
+    rt.store64(record + 8, cx.charge.peak)
     rt.store64(record + 16, root_charge(ctx))
     rt.store64(record + 24, obs.phases)
     rt.store64(record + 32, obs.live)
@@ -376,7 +383,10 @@ fn save_report(ctx: u64) noalloc {
 }
 
 @private_kernel
-fn root_charge(ctx: u64) -> u64 noalloc { rt.load64(rt.load64(ctx + 408) + 8) + rt.load64(ctx + 568) }
+fn root_charge(ctx: u64) -> u64 noalloc {
+    let cx = rt.borrow(DirectContext, ctx)
+    rt.load64(cx.root_payer + 8) + cx.charge.frame
+}
 
 @private_kernel
 fn finish_report(record: u64) noalloc {
@@ -450,7 +460,7 @@ pub fn hirsel_core_write_memory_report(path: u64) -> u8 noalloc {
 // The run owns narrowed grants even when the allocating task has exited.
 @private_kernel
 pub fn hirsel_core_net_scopes(ctx: u64) -> u64 noalloc {
-    rt.load64(ctx + 560) + rt.offset_of(Observation, scopes)
+    rt.borrow(DirectContext, ctx).charge.observation + rt.offset_of(Observation, scopes)
 }
 
 @private_kernel

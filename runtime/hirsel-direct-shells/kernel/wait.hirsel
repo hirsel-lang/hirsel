@@ -3,7 +3,7 @@
 // changing the worker ticket, so registration racing a park cannot be lost.
 @private_kernel
 fn unit_pending(ctx: u64) -> u64 noalloc {
-    idle_task(rt.load64(ctx + 520)) + rt.offset_of(IdleTask, pending)
+    idle_task(rt.borrow(DirectContext, ctx).unit_root) + rt.offset_of(IdleTask, pending)
 }
 
 @private_kernel
@@ -19,7 +19,7 @@ pub fn hirsel_core_shared_pending(ctx: u64) noalloc {
 // Counts the starts and ends of a unit's polls, so it is odd during one.
 @private_kernel
 fn unit_polls(ctx: u64) -> u64 noalloc {
-    idle_task(rt.load64(ctx + 520)) + rt.offset_of(IdleTask, polls)
+    idle_task(rt.borrow(DirectContext, ctx).unit_root) + rt.offset_of(IdleTask, polls)
 }
 
 type SharedHeads {
@@ -37,8 +37,8 @@ type SharedHeads {
 // goes odd first, so another thread sees one or the other until then.
 @private_kernel
 fn check_shared(ctx: u64) noalloc {
-    let unit = rt.load64(ctx + 520)
-    let heads = rt.load64(unit + 592)
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let heads = rt.borrow(DirectContext, unit).shared_sets
     let state = rt.borrow_mut(IdleTask, idle_task(unit))
     if heads == 0 {
         rt.atomic_store64(unit_pending(ctx), 0, Release)
@@ -90,13 +90,21 @@ fn pass_nanos(cell: u64) -> u64 noalloc {
 
 @private_kernel
 fn sleeping(t: u64, clock: u64) -> bool noalloc {
-    let word = rt.load64(t + 184)
-    let ctx = rt.load64(t + 16)
-    let target = rt.load64(t + 176)
-    let due = rt.load64(t + 168)
+    let d = rt.borrow(DirectTask, t)
+    let word = d.wait_word
+    let ctx = d.child
+    let target = d.wait_target
+    let due = d.wait_deadline
     (
         (word != 0 && !predicate_ready(word))
-            || (target != 0 && rt.atomic_load64(target + 40, Acquire) == 0)
+            || (
+                target != 0
+                    && rt.atomic_load64(
+                        target + rt.offset_of(DirectTask, completion_state),
+                        Acquire,
+                    )
+                        == 0
+            )
     )
         && !shared_pending(ctx)
         && hirsel_core_cancel_visible(ctx) == 0u8
@@ -174,15 +182,17 @@ fn park_wait_kind(ctx: u64, word: u64, clock: u64, deadline: u64, kind: u64) noa
 // run counts as quiet meanwhile.
 @private_kernel
 fn park_word(ctx: u64, word: u64, at: u64) noalloc {
-    let t = rt.load64(ctx + 232)
+    let cx = rt.borrow(DirectContext, ctx)
+    let t = cx.task
     if test_sim(ctx) != 0 {
         test_park(ctx, word, at)
     } else if t != 0 {
-        rt.store64(t + 184, word)
-        rt.store64(t + 168, at)
+        let d = rt.borrow_mut(DirectTask, t)
+        d.wait_word = word
+        d.wait_deadline = at
         turn(ctx)
-        rt.store64(t + 168, 0)
-        rt.store64(t + 184, 0)
+        d.wait_deadline = 0
+        d.wait_word = 0
     } else {
         check_shared(ctx)
         let signal = wait_signal(ctx)
@@ -193,7 +203,7 @@ fn park_word(ctx: u64, word: u64, at: u64) noalloc {
                 if due == 0xffffffffffffffff {
                     check_deadlock(ctx)
                 }
-                // @record if !replaying(rt.load64(ctx + 160)) {
+                // @record if !replaying(cx.config) {
                 park_root(ctx, signal, ticket, due)
                 // @record }
             }
@@ -214,8 +224,9 @@ fn signal_predicate(ctx: u64, word: u64) noalloc {
 
 @private_kernel
 fn test_pending(t: u64) -> bool noalloc {
-    let p = test_sim(rt.load64(t + 16))
-    p != 0 && rt.borrow(TestSim, p).time < rt.load64(t + 208)
+    let d = rt.borrow(DirectTask, t)
+    let p = test_sim(d.child)
+    p != 0 && rt.borrow(TestSim, p).time < d.timer_index
 }
 
 // Virtual time cannot order itself against work outside the run. While such
@@ -232,13 +243,14 @@ fn test_park(ctx: u64, word: u64, at: u64) noalloc {
     } else {
         at
     }
-    let t = rt.load64(ctx + 232)
+    let t = rt.borrow(DirectContext, ctx).task
     if t != 0 {
-        rt.store64(t + 208, due)
-        rt.store64(t + 184, word)
+        let d = rt.borrow_mut(DirectTask, t)
+        d.timer_index = due
+        d.wait_word = word
         turn(ctx)
-        rt.store64(t + 184, 0)
-        rt.store64(t + 208, 0)
+        d.wait_word = 0
+        d.timer_index = 0
     } else {
         let sim = rt.borrow_mut(TestSim, test_sim(ctx))
         sim.due = due
@@ -250,7 +262,7 @@ fn test_park(ctx: u64, word: u64, at: u64) noalloc {
 // A quiet round or internal wait has nothing to do until activity changes.
 @private_kernel
 fn test_watching(t: u64) -> bool noalloc {
-    let ctx = rt.load64(t + 16)
+    let ctx = rt.borrow(DirectTask, t).child
     let node = rt.borrow(IdleTask, idle_task(ctx))
     node.word == activity(ctx)
         && rt.atomic_load64(node.word, Acquire) == node.expected
@@ -260,7 +272,7 @@ fn test_watching(t: u64) -> bool noalloc {
 
 @private_kernel
 fn test_marked(t: u64) -> bool noalloc {
-    rt.load64(t + 216) & 1 != 0
+    rt.borrow(DirectTask, t).join_waiter & 1 != 0
 }
 
 // Mark the tasks that can use a turn, by the native scheduler's rule. If only
@@ -272,14 +284,15 @@ fn test_mark(q: u64, round: u64) -> u64 noalloc {
     let mut n = 0
     let mut t = rt.load64(q)
     while t != 0 {
-        let polled = rt.load64(t + 216) >> 1
+        let d = rt.borrow_mut(DirectTask, t)
+        let polled = d.join_waiter >> 1
         let ready = !sleeping(t, clock) && (!test_watching(t) || (round != 0 && polled != round))
-        rt.store64(t + 216, polled << 1)
+        d.join_waiter = polled << 1
         if ready {
-            rt.store64(t + 216, (polled << 1) | 1)
+            d.join_waiter = (polled << 1) | 1
             n = n + 1
         }
-        t = rt.load64(t + 8)
+        t = d.next
     }
     n
 }
@@ -287,10 +300,10 @@ fn test_mark(q: u64, round: u64) -> u64 noalloc {
 // Mark the choices for the next pick and count them.
 @private_kernel
 fn test_ready(p: u64, q: u64) -> u64 noalloc {
-    let ctx = rt.load64(rt.load64(q) + 16)
+    let ctx = rt.borrow(DirectTask, rt.load64(q)).child
     let sim = rt.borrow_mut(TestSim, p)
     let epoch = rt.atomic_load64(activity(ctx), Acquire)
-    let timers = rt.atomic_load64(active_timers(rt.load64(ctx + 344)), Acquire)
+    let timers = rt.atomic_load64(active_timers(rt.borrow(DirectContext, ctx).root), Acquire)
     if sim.round == 0 || sim.epoch != epoch || sim.timers != timers {
         sim.round = sim.round + 1
         sim.epoch = epoch
@@ -336,10 +349,11 @@ fn test_idle(ctx: u64, q: u64) -> bool noalloc {
             }
             let mut t = rt.load64(q)
             while t != 0 {
-                if rt.load64(t + 184) != 0 && rt.load64(t + 208) < at {
-                    at = rt.load64(t + 208)
+                let d = rt.borrow(DirectTask, t)
+                if d.wait_word != 0 && d.timer_index < at {
+                    at = d.timer_index
                 }
-                t = rt.load64(t + 8)
+                t = d.next
             }
             sim.round = sim.round + 1
             if at == 0xffffffffffffffff {
