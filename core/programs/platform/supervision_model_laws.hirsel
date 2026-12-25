@@ -519,7 +519,19 @@ fn exec_effects(s: Sup) -> List[Eff] {
     take out
 }
 
+fn exec_all_ended(s: Sup) -> bool {
+    for f in s.facts {
+        if !f.registered || !f.ended {
+            return false
+        }
+    }
+    true
+}
+
 fn exec_actions(s: Sup, mut out: List[Obs]) {
+    if exec_all_ended(s) {
+        return
+    }
     for op in 0 .. OPS {
         let f = s.facts[op]
         if !f.registered {
@@ -541,6 +553,9 @@ fn exec_actions(s: Sup, mut out: List[Obs]) {
 }
 
 fn sup_actions(s: Sup, mut out: List[Obs]) {
+    if s.lane == ExecLane && exec_all_ended(s) {
+        return
+    }
     list.push(mut out, Greet)
     match s.lane {
         ExecLane => exec_actions(s, mut out),
@@ -1405,8 +1420,49 @@ fn install_blocks_serving_overlap(prev: Sup, o: Obs, next: Sup) -> bool {
         && list.len(next.holders) == 1u64
 }
 
+fn serving_gen2_store_accepted(s: Sup) -> bool {
+    s.lane == KidLane(1u8) && s.kids[1u64].accepted
+}
+
+fn serving_gen2_answer_withheld(prev: Sup, o: Obs, next: Sup) -> bool {
+    o == Rec(5u8, 1u8) && prev.kids[1u64].proof && prev.kids[1u64].phase != 0u8
+}
+
+fn store_control_open_checked_no_proof(prev: Sup, o: Obs, next: Sup) -> bool {
+    prev.lane == KidLane(2u8)
+        && o == OpenIn(2u8, 2u8)
+        && prev.kids[1u64].expected == 1u8
+        && !next.kids[1u64].proof
+}
+
+fn install_open_checked_no_proof(prev: Sup, o: Obs, next: Sup) -> bool {
+    prev.lane == KidLane(5u8)
+        && o == OpenIn(2u8, 5u8)
+        && prev.kids[1u64].expected == 1u8
+        && !next.kids[1u64].proof
+}
+
+fn exec_quiescent(s: Sup) -> bool {
+    s.lane == ExecLane && sup_done(s)
+}
+
 fn sup_done(s: Sup) -> bool {
-    true
+    match s.lane {
+        ExecLane => exec_all_ended(s) && list.len(s.m.pending) == 0u64,
+        QueueLane => list.len(s.m.queue) == 0u64 && list.len(s.want) == 0u64,
+        FrontLane => list.len(s.m.selected) == 0u64 && s.front == None,
+        ClaimLane => list.len(s.m.claims) == 0u64 && list.len(s.holders) == 0u64,
+        FenceLane => s.m.fence == MirrorUnfenced
+            && list.len(s.m.deferred) == 0u64
+            && !s.fence
+            && list.len(s.owed) == 0u64,
+        CutLane => list.len(s.m.cuts) == 0u64 && s.held == None,
+        KidLane(
+            _,
+        ) => list.len(s.m.children) == 0u64
+            && list.len(s.m.expected) == 0u64
+            && list.len(s.m.proofs) == 0u64,
+    }
 }
 
 fn show_obs(o: Obs, mut out: String) {
@@ -1505,8 +1561,11 @@ fn supervision_model() -> std.model.Model[Sup, Obs] {
         FenceLane,
         CutLane,
         KidLane(0u8),
+        KidLane(1u8),
+        KidLane(2u8),
         KidLane(3u8),
         KidLane(4u8),
+        KidLane(5u8),
     ] {
         list.push(mut init, lane(l))
     }
@@ -1534,6 +1593,17 @@ fn supervision_model() -> std.model.Model[Sup, Obs] {
             holds: reader_store_accepted,
         ),
     )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("serving_gen2_store_accepted"),
+            holds: serving_gen2_store_accepted,
+        ),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(label: string.from("exec_quiescent"), holds: exec_quiescent),
+    )
     let mut steps: List[std.model.SometimesStep[Sup, Obs]] = list.new()
     step_law(mut steps, "drained_after_exit_seen", drained_after_exit_seen)
     step_law(mut steps, "drained_after_signal", drained_after_signal)
@@ -1549,6 +1619,9 @@ fn supervision_model() -> std.model.Model[Sup, Obs] {
     step_law(mut steps, "reader_front_refused", reader_front_refused)
     step_law(mut steps, "reader_claim_non_blocking", reader_claim_non_blocking)
     step_law(mut steps, "install_blocks_serving_overlap", install_blocks_serving_overlap)
+    step_law(mut steps, "serving_gen2_answer_withheld", serving_gen2_answer_withheld)
+    step_law(mut steps, "store_control_open_checked_no_proof", store_control_open_checked_no_proof)
+    step_law(mut steps, "install_open_checked_no_proof", install_open_checked_no_proof)
     std.model.Model(
         init: take init,
         start: Greet,
@@ -1606,4 +1679,537 @@ fn supervision_collection_draining_stays_fenced_past_256() -> Result[(), ()] {
         fail("expected Fenced(false) after drain completed")
     }
     Ok(())
+}
+
+const CROSS_FULL: u64 = 2u64
+
+const CROSS_BASE: u64 = FULL - CROSS_FULL
+
+type CrossObs: key =
+    CrossStart
+    | CrossReg(u64)
+    | CrossClose(u64)
+    | CrossAbort(u64)
+    | CrossSched(u8)
+    | CrossRequeueKill
+    | CrossNext
+    | CrossHold(u8, Option[u64])
+    | CrossFree(u8)
+    | CrossPick
+    | CrossUnpick
+    | CrossColl(u8)
+    | CrossOpen(u8)
+    | CrossQuiesce
+
+type CrossSup: key {
+    m: Mirror,
+    live0: bool,
+    live1: bool,
+    want: List[(u8, u8)],
+    holders: List[launcher.Role],
+    front: Option[u64],
+    fence: bool,
+    owed: bool,
+    kid_open: u8,
+    kid_accepted: bool,
+    seen_active: bool,
+    quiesced: bool
+}
+
+fn cross_input_of(o: CrossObs) -> Input {
+    match o {
+        CrossStart | CrossQuiesce => Hello,
+        CrossReg(op) => Pending(op, NonePending, false),
+        CrossClose(op) => PipeClosed(op, false),
+        CrossAbort(op) => SpawnFailed(op),
+        CrossSched(k) => Schedule(OP, kid(k), NonePending),
+        CrossRequeueKill => SignalQueued(OP, kid(0u8), Kill),
+        CrossNext => NextStart(OP),
+        CrossHold(k, old) => Claim(OP, kid(k), old),
+        CrossFree(k) => ReleaseClaim(OP, kid(k)),
+        CrossPick => SelectFront(OP, kid(1u8), 2u64),
+        CrossUnpick => ClearFront(OP, sm_group()),
+        CrossColl(kind) => Collection(OP, collection_input(kind, 0u8)),
+        CrossOpen(kind) => Open(OP, open_input(kind, kid(0u8))),
+    }
+}
+
+fn cross_init() -> CrossSup {
+    let mut s = initial()
+    for op in CROSS_FULL .. FULL {
+        let (take next, _) = turn(take s, Pending(op, NonePending, false), 0u64)
+        s = take next
+    }
+    let (take s1, _) = turn(take s, Record(OP, sm_change(0u8, kid(0u8))), 0u64)
+    let (take s2, _) = turn(take s1, Record(OP, sm_change(1u8, kid(0u8))), 0u64)
+    CrossSup(
+        m: lower(s2),
+        live0: false,
+        live1: false,
+        want: list.new(),
+        holders: list.new(),
+        front: None,
+        fence: false,
+        owed: false,
+        kid_open: 0u8,
+        kid_accepted: false,
+        seen_active: false,
+        quiesced: false,
+    )
+}
+
+fn cross_live_count(s: CrossSup) -> u64 {
+    (
+        if s.live0 {
+            1u64
+        } else {
+            0u64
+        }
+    )
+        + (
+            if s.live1 {
+                1u64
+            } else {
+                0u64
+            }
+        )
+}
+
+fn cross_spec_quiescent(s: CrossSup) -> bool {
+    !s.live0
+        && !s.live1
+        && list.len(s.want) == 0u64
+        && list.len(s.holders) == 0u64
+        && s.front == None
+        && !s.fence
+        && !s.owed
+        && s.kid_open == 0u8
+        && !s.kid_accepted
+}
+
+fn cross_hold_allowed(s: CrossSup, k: u8, old: Option[u64]) -> bool {
+    if list.len(s.holders) == 0u64 {
+        return true
+    }
+    if list.len(s.holders) != 1u64 || serving_gen(k) == None {
+        return false
+    }
+    match role_gen(s.holders[0u64]) {
+        Some(gen) => old == Some(gen),
+        None => false,
+    }
+}
+
+fn cross_actions(s: CrossSup, mut out: List[CrossObs]) {
+    if s.quiesced {
+        return
+    }
+    if s.seen_active && cross_spec_quiescent(s) {
+        list.push(mut out, CrossQuiesce)
+        return
+    }
+    if !s.live0 {
+        list.push(mut out, CrossReg(0u64))
+    } else {
+        list.push(mut out, CrossClose(0u64))
+        list.push(mut out, CrossAbort(0u64))
+    }
+    if !s.live1 {
+        list.push(mut out, CrossReg(1u64))
+    } else {
+        list.push(mut out, CrossClose(1u64))
+    }
+    list.push(mut out, CrossSched(0u8))
+    list.push(mut out, CrossSched(2u8))
+    if list.len(s.want) != 0u64 {
+        list.push(mut out, CrossRequeueKill)
+        list.push(mut out, CrossNext)
+    }
+    list.push(mut out, CrossHold(2u8, None))
+    list.push(mut out, CrossHold(1u8, Some(1u64)))
+    list.push(mut out, CrossHold(5u8, None))
+    if list.len(s.holders) != 0u64 {
+        list.push(mut out, CrossFree(2u8))
+        list.push(mut out, CrossFree(1u8))
+        list.push(mut out, CrossFree(5u8))
+    }
+    if s.front == None {
+        list.push(mut out, CrossPick)
+    } else {
+        list.push(mut out, CrossUnpick)
+    }
+    if !s.fence {
+        list.push(mut out, CrossColl(0u8))
+    } else {
+        if !s.owed {
+            list.push(mut out, CrossColl(1u8))
+        }
+        list.push(mut out, CrossColl(3u8))
+    }
+    if s.kid_open == 0u8 && !s.kid_accepted {
+        list.push(mut out, CrossOpen(0u8))
+    } else if s.kid_open == 1u8 {
+        list.push(mut out, CrossOpen(2u8))
+    } else if s.kid_open == 2u8 {
+        list.push(mut out, CrossOpen(5u8))
+    } else {
+        list.push(mut out, CrossOpen(3u8))
+    }
+}
+
+fn cross_start_next(mut n: CrossSup) {
+    if cross_live_count(n) < CROSS_FULL && list.len(n.want) != 0u64 {
+        let _ = list.remove(mut n.want, 0u64)
+    }
+}
+
+fn cross_step(s: CrossSup, o: CrossObs) -> CrossSup {
+    let (take after, _) = turn(raise(s.m), cross_input_of(o), 0u64)
+    let mut n = clone(s)
+    n.m = lower(after)
+    match o {
+        CrossStart => (),
+        CrossQuiesce => {
+            n.quiesced = true
+        },
+        CrossReg(op) => {
+            if op == 0u64 {
+                n.live0 = true
+            } else {
+                n.live1 = true
+            }
+        },
+        CrossClose(op) | CrossAbort(op) => {
+            if op == 0u64 {
+                n.live0 = false
+            } else {
+                n.live1 = false
+            }
+        },
+        CrossSched(k) => {
+            let mut queued = false
+            for w in n.want {
+                if w.0 == k {
+                    queued = true
+                }
+            }
+            if !queued {
+                list.push(mut n.want, (k, 0u8))
+            }
+            cross_start_next(mut n)
+        },
+        CrossRequeueKill => {
+            for i in 0 .. list.len(n.want) {
+                if n.want[i].0 == 0u8 {
+                    n.want[i].1 = 2u8
+                }
+            }
+        },
+        CrossNext => cross_start_next(mut n),
+        CrossHold(k, old) => {
+            if cross_hold_allowed(n, k, old) {
+                list.push(mut n.holders, kid(k).role)
+            }
+        },
+        CrossFree(k) => {
+            for i in 0 .. list.len(n.holders) {
+                if n.holders[i] == kid(k).role {
+                    let _ = list.remove(mut n.holders, i)
+                    break
+                }
+            }
+        },
+        CrossPick => {
+            n.front = Some(2u64)
+        },
+        CrossUnpick => {
+            n.front = None
+        },
+        CrossColl(kind) => {
+            if kind == 0u8 {
+                n.fence = true
+            } else if kind == 1u8 {
+                if n.fence {
+                    n.owed = true
+                }
+            } else if kind == 3u8 {
+                n.fence = false
+                n.owed = false
+            }
+        },
+        CrossOpen(kind) => {
+            if kind == 0u8 {
+                n.kid_open = 1u8
+            } else if kind == 2u8 {
+                n.kid_accepted = false
+                n.kid_open = 2u8
+            } else if kind == 5u8 {
+                if n.kid_open == 2u8 {
+                    n.kid_accepted = true
+                }
+                n.kid_open = 0u8
+            } else if kind == 3u8 {
+                n.kid_open = 0u8
+                n.kid_accepted = false
+            }
+        },
+    }
+    if cross_live_count(n) == CROSS_FULL && (list.len(n.holders) != 0u64 || n.fence) {
+        n.seen_active = true
+    }
+    take n
+}
+
+fn cross_kid_accepted(m: Mirror) -> bool {
+    for (c, raw) in m.children {
+        if c == kid(0u8) {
+            let row: launcher.ChildState = dec(raw)
+            return row.store_accepted
+        }
+    }
+    false
+}
+
+fn cross_done(s: CrossSup) -> bool {
+    s.quiesced
+        && list.len(s.m.pending) == CROSS_BASE
+        && list.len(s.m.queue) == 0u64
+        && list.len(s.m.claims) == 0u64
+        && list.len(s.m.selected) == 0u64
+        && s.m.fence == MirrorUnfenced
+        && list.len(s.m.deferred) == 0u64
+        && list.len(s.m.expected) == 0u64
+        && list.len(s.m.proofs) == 0u64
+        && !cross_kid_accepted(s.m)
+}
+
+fn cross_effects(prev: CrossSup, o: CrossObs) -> List[Effect] {
+    let (_, take out) = turn(raise(prev.m), cross_input_of(o), 0u64)
+    take out
+}
+
+fn cross_is_effect(out: List[Effect], take want: Effect) -> bool {
+    list.len(out) == 1u64 && enc(out[0u64]) == enc(want)
+}
+
+fn cross_exec_and_queue_by_spec(prev: CrossSup, o: CrossObs, next: CrossSup) -> bool {
+    let out = cross_effects(prev, o)
+    match o {
+        CrossClose(
+            op,
+        ) => cross_is_effect(out, Promote(op))
+            && list.len(next.m.pending) == CROSS_BASE + cross_live_count(next),
+        CrossAbort(
+            op,
+        ) => cross_is_effect(out, RefuseSpawn(op))
+            && list.len(next.m.pending) == CROSS_BASE + cross_live_count(next),
+        CrossReg(
+            _,
+        ) => list.len(out) == 0u64
+            && list.len(next.m.pending) == CROSS_BASE + cross_live_count(next),
+        CrossSched(_) | CrossNext => {
+            let mut shown = clone(prev.want)
+            if let CrossSched(k) = o {
+                let mut queued = false
+                for w in prev.want {
+                    if w.0 == k {
+                        queued = true
+                    }
+                }
+                if !queued {
+                    list.push(mut shown, (k, 0u8))
+                }
+            }
+            if cross_live_count(prev) < CROSS_FULL && list.len(shown) != 0u64 {
+                cross_is_effect(out, SpawnChild(OP, kid(shown[0u64].0), signal_of(shown[0u64].1)))
+            } else {
+                list.len(out) == 0u64
+            }
+        },
+        _ => true,
+    }
+}
+
+fn cross_subsystems_by_spec(prev: CrossSup, o: CrossObs, next: CrossSup) -> bool {
+    let out = cross_effects(prev, o)
+    match o {
+        CrossHold(k, old) => cross_is_effect(out, Claimed(OP, cross_hold_allowed(prev, k, old))),
+        CrossFree(_) => list.len(out) == 0u64,
+        CrossPick => cross_is_effect(out, ChangedFront(OP, true)),
+        CrossUnpick => list.len(out) == 0u64,
+        CrossColl(kind) => {
+            if list.len(out) != 1u64 {
+                return false
+            }
+            match out[0u64] {
+                CollectionStep(_, Fenced(true)) => kind == 0u8,
+                CollectionStep(_, Drop(freed, false)) => if kind == 1u8 {
+                    list.len(freed) == 0u64
+                } else if kind == 3u8 {
+                    list.len(freed)
+                        == if prev.owed {
+                            1u64
+                        } else {
+                            0u64
+                        }
+                } else {
+                    false
+                },
+                _ => false,
+            }
+        },
+        CrossOpen(kind) => {
+            if kind == 2u8 {
+                cross_is_effect(out, OpenChecked(OP, Ok(())))
+            } else if kind == 5u8 {
+                cross_is_effect(out, AcceptStore(OP, Some(3u64)))
+            } else {
+                list.len(out) == 0u64
+            }
+        },
+        CrossStart | CrossQuiesce => list.len(out) == 0u64,
+        _ => true,
+    }
+}
+
+fn cross_inputs_isolated(prev: CrossSup, o: CrossObs, next: CrossSup) -> bool {
+    let a = clone(prev.m)
+    let mut part = clone(next.m)
+    match o {
+        CrossReg(_) | CrossClose(_) | CrossAbort(_) => {
+            part.pending = clone(a.pending)
+        },
+        CrossSched(_) | CrossRequeueKill | CrossNext => {
+            part.queue = clone(a.queue)
+        },
+        CrossHold(..) | CrossFree(_) => {
+            part.claims = clone(a.claims)
+        },
+        CrossPick | CrossUnpick => {
+            part.selected = clone(a.selected)
+        },
+        CrossColl(_) => {
+            part.fence = a.fence
+            part.deferred = clone(a.deferred)
+        },
+        CrossOpen(_) => {
+            part.children = clone(a.children)
+            part.expected = clone(a.expected)
+            part.proofs = clone(a.proofs)
+        },
+        CrossStart | CrossQuiesce => (),
+    }
+    part == a
+}
+
+fn cross_overlap_while_fenced_and_full(s: CrossSup) -> bool {
+    cross_live_count(s) == CROSS_FULL
+        && list.len(s.holders) == 2u64
+        && s.fence
+        && s.owed
+        && s.kid_accepted
+}
+
+fn cross_full_blocks_then_next_spawns_upgraded(
+    prev: CrossSup,
+    o: CrossObs,
+    next: CrossSup,
+) -> bool {
+    o == CrossNext
+        && cross_live_count(prev) == 1u64
+        && list.len(prev.want) >= 1u64
+        && prev.want[0u64] == (0u8, 2u8)
+        && list.len(next.want) + 1u64 == list.len(prev.want)
+}
+
+fn cross_install_blocks_serving_while_fenced(prev: CrossSup, o: CrossObs, next: CrossSup) -> bool {
+    o == CrossHold(1u8, Some(1u64))
+        && list.len(prev.holders) == 1u64
+        && prev.holders[0u64] == Install(1u64)
+        && list.len(next.holders) == 1u64
+        && prev.fence
+}
+
+fn cross_show_obs(o: CrossObs, mut out: String) {
+    let text = match o {
+        CrossStart => "start",
+        CrossReg(_) => "pending",
+        CrossClose(_) => "eof",
+        CrossAbort(_) => "abort",
+        CrossSched(_) => "schedule",
+        CrossRequeueKill => "signal queued",
+        CrossNext => "next start",
+        CrossHold(..) => "claim",
+        CrossFree(_) => "release claim",
+        CrossPick => "select front",
+        CrossUnpick => "clear front",
+        CrossColl(_) => "collection",
+        CrossOpen(_) => "open",
+        CrossQuiesce => "quiesce",
+    }
+    string.push(mut out, text)
+}
+
+@test
+fn supervision_cross_lane_closed() -> Result[(), ()] {
+    let mut always: List[std.model.Always[CrossSup, CrossObs]] = list.new()
+    list.push(
+        mut always,
+        std.model.Always(
+            label: string.from("cross_exec_and_queue_by_spec"),
+            holds: cross_exec_and_queue_by_spec,
+        ),
+    )
+    list.push(
+        mut always,
+        std.model.Always(
+            label: string.from("cross_subsystems_by_spec"),
+            holds: cross_subsystems_by_spec,
+        ),
+    )
+    list.push(
+        mut always,
+        std.model.Always(label: string.from("cross_inputs_isolated"), holds: cross_inputs_isolated),
+    )
+    let mut sometimes: List[std.model.Sometimes[CrossSup]] = list.new()
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(
+            label: string.from("cross_overlap_while_fenced_and_full"),
+            holds: cross_overlap_while_fenced_and_full,
+        ),
+    )
+    list.push(
+        mut sometimes,
+        std.model.Sometimes(label: string.from("cross_quiesced"), holds: cross_done),
+    )
+    let mut steps: List[std.model.SometimesStep[CrossSup, CrossObs]] = list.new()
+    list.push(
+        mut steps,
+        std.model.SometimesStep(
+            label: string.from("cross_full_blocks_then_next_spawns_upgraded"),
+            holds: cross_full_blocks_then_next_spawns_upgraded,
+        ),
+    )
+    list.push(
+        mut steps,
+        std.model.SometimesStep(
+            label: string.from("cross_install_blocks_serving_while_fenced"),
+            holds: cross_install_blocks_serving_while_fenced,
+        ),
+    )
+    std.model.check(
+        std.model.Model(
+            init: [cross_init()],
+            start: CrossStart,
+            actions: cross_actions,
+            step: cross_step,
+            done: cross_done,
+            always: take always,
+            sometimes: take sometimes,
+            sometimes_step: take steps,
+            show: cross_show_obs,
+        ),
+        std.model.Bounds(depth: 64, states: 25000, step_steps: 400000, step_bytes: 4194304),
+    )
 }

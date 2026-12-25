@@ -594,3 +594,486 @@ fn code_fetch_bounds_its_reply() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn valid_recipient_hex(idx: u64) -> String {
+    let b0: u8 = int.truncate(idx % 250u64)
+    let b1: u8 = int.truncate((idx / 250u64) % 12u64)
+    let mut out = string.with_capacity(RECIPIENT_BYTES * 2)
+    string.push(mut out, "\(b0:02x)\(b1:02x)")
+    std.string.push_repeat(mut out, "00", RECIPIENT_BYTES - 2)
+    take out
+}
+
+@test
+fn sealed_manifest_json_fields() -> Result[(), ()] {
+    let mut prev: Inline[u8, 48] = [0u8; 48]
+    prev[0] = 0xab
+    prev[47] = 0xcd
+    let m = store.backup.BackupManifest(
+        signer: list.new(),
+        deployment: b"dep-a",
+        tenant: b"ten-b",
+        purpose: 0u8,
+        store_hi: 0x0123456789abcdefu64,
+        store_lo: 0xfedcba9876543210u64,
+        attempt: [0u8; 16],
+        head: 42u64,
+        activation: 0u64,
+        release: [0u8; 32],
+        opened: 0u64,
+        terminal: 0u64,
+        end: 0u64,
+        suite: 0u8,
+        epoch: 3u64,
+        sequence: 9u64,
+        previous: prev,
+        objects: 2u32,
+        rows: [0u8; 48],
+    )
+    let line = manifest_json(m)
+    assert(std.string.ends_with(line, "\n"))
+    let ptr = store.backup.backup_pointer(m)
+    let pointer_text = store.backup.format_backup_pointer(ptr)
+    let digest_hex = "\(ptr.manifest:x)"
+    let prev_hex = "\(prev:x)"
+    for want in [
+        "\"store\":\"0123456789abcdeffedcba9876543210\"",
+        "\"head\":\"42\"",
+        "\"sequence\":\"9\"",
+        "\"epoch\":\"3\"", "\"manifest\":\"\(digest_hex)\"", "\"previous\":\"\(prev_hex)\"", "\"pointer\":\"\(pointer_text)\"",
+    ] {
+        assert(string.contains(line, want))
+    }
+    Ok(())
+}
+
+@test
+fn custody_extra_recipients_dedup_and_limit() -> Result[(), ()] {
+    let first = valid_recipient_hex(1u64)
+    let mut spaced_upper = string.from("  ")
+    string.push(mut spaced_upper, "0100")
+    std.string.push_repeat(mut spaced_upper, "00", RECIPIENT_BYTES - 2)
+    string.push(mut spaced_upper, " \n")
+    let Ok(
+        deduped,
+    ) = parse_extra_recipients([clone(first), clone(spaced_upper), clone(first)]) else {
+        fail("trimmed duplicate extra recipient was refused")
+    }
+    assert(list.len(deduped) == 1u64 && deduped[0u64] == first)
+
+    // 63 distinct extras + 1 duplicate extra -> 63 unique extras + 1 primary == 64 (MAX_RECIPIENTS).
+    let mut sixty_three_plus_dup: List[String] = list.with_capacity(64)
+    for i in 1u64 .. 64u64 {
+        list.push(mut sixty_three_plus_dup, valid_recipient_hex(i))
+    }
+    list.push(mut sixty_three_plus_dup, valid_recipient_hex(1u64))
+    let Ok(accepted) = parse_extra_recipients(sixty_three_plus_dup) else {
+        fail("63 unique extras with a duplicate exceeded MAX_RECIPIENTS")
+    }
+    assert(list.len(accepted) == 63u64)
+
+    // 64 distinct extras + 1 primary == 65 > MAX_RECIPIENTS must be refused.
+    let mut sixty_four_unique: List[String] = list.with_capacity(64)
+    for i in 1u64 .. 65u64 {
+        list.push(mut sixty_four_unique, valid_recipient_hex(i))
+    }
+    match parse_extra_recipients(sixty_four_unique) {
+        Error(why) => assert(why == "at most 64 recipients are permitted"),
+        Ok(_) => fail("64 distinct extras (65 total with primary) were accepted"),
+    }
+
+    // Invalid FIPS 203 coefficient >= 3329 is refused even if repeated.
+    let mut bad_mod = string.from("010d00")
+    std.string.push_repeat(mut bad_mod, "00", RECIPIENT_BYTES - 3)
+    match parse_extra_recipients([clone(bad_mod), clone(bad_mod)]) {
+        Error(why) => assert(why == "recipient is not an ML-KEM-1024 public key"),
+        Ok(_) => fail("invalid ML-KEM-1024 key was accepted"),
+    }
+
+    // with_recipients puts primary first and drops duplicates of primary or extras.
+    let primary = valid_recipient_hex(100u64)
+    let other = valid_recipient_hex(101u64)
+    let merged = with_recipients(clone(primary), [clone(primary), clone(other), clone(other)])
+    assert(list.len(merged) == 2u64 && merged[0u64] == primary && merged[1u64] == other)
+    Ok(())
+}
+
+fn law_make_opener(seed_start: u64) -> (Secret[Bytes], Bytes) {
+    let mut raw: Bytes = list.with_capacity(64)
+    for i in 0u64 .. 64 {
+        list.push(mut raw, int.truncate((seed_start + i * 7 + 13) % 251))
+    }
+    let key = result.unwrap(secret.seal(take raw, "store_restore"))
+    let mut pub_bytes: Bytes = list.with_capacity(1568)
+    let _ = result.unwrap(hse1.recipient(key, mut pub_bytes))
+    (take key, take pub_bytes)
+}
+
+fn run_repeat_backup(
+    target: Dir,
+    custody: Dir,
+    display: String,
+    clean: bool,
+    c: Clock,
+    tasks: Tasks,
+) -> (Result[(), u8], Bytes, Bytes) waits {
+    let (out, take printed) = std.sim.io.start_capture(tasks, bytes 65536, 4096, None)
+    let (err, take reported) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let status = match repeat_backup_dir(target, custody, display, clean, c, out, err) {
+        Ok(()) => Ok(()),
+        Error(Exit(status: code)) => Error(code),
+    }
+    (status, result.unwrap(task.join(take printed)), result.unwrap(task.join(take reported)))
+}
+
+fn run_custody_scope(custody: Dir, tasks: Tasks) -> (Result[(), u8], Bytes, Bytes) waits {
+    let (out, take printed) = std.sim.io.start_capture(tasks, bytes 65536, 4096, None)
+    let (err, take reported) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let status = match custody_scope(custody, out, err) {
+        Ok(()) => Ok(()),
+        Error(Exit(status: code)) => Error(code),
+    }
+    (status, result.unwrap(task.join(take printed)), result.unwrap(task.join(take reported)))
+}
+
+@test
+fn custody_repeat_backup_not_utf8_and_scope(d: Dir, c: Clock, tasks: Tasks) waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "custody-empty-")
+    let empty_target = result.unwrap(host.mkdtemp(d, mut name))
+    string.clear(mut name)
+    string.push(mut name, "custody-raw-")
+    let raw_target = result.unwrap(host.mkdtemp(d, mut name))
+    string.clear(mut name)
+    string.push(mut name, "custody-state-")
+    let custody = result.unwrap(host.mkdtemp(d, mut name))
+
+    // Empty target returns Ok with encoded Option[String]::None.
+    let (
+        st_empty,
+        out_empty,
+        err_empty,
+    ) = run_repeat_backup(empty_target, custody, "custody", false, c, tasks)
+    assert(st_empty == Ok(()) && list.is_empty(err_empty))
+    let opt_codec: std.codec.Codec[Option[String]] = std.codec.of()
+    let Ok(None) = std.codec.decode(opt_codec, out_empty) else {
+        fail("empty target did not answer None")
+    }
+
+    // Absent custody record -> custody_scope answers None.
+    let (st_abs, out_abs, err_abs) = run_custody_scope(custody, tasks)
+    assert(st_abs == Ok(()) && list.is_empty(err_abs))
+    let scope_codec: std.codec.Codec[Option[(String, String, Bytes)]] = std.codec.of()
+    let Ok(None) = std.codec.decode(scope_codec, out_abs) else {
+        fail("absent custody record did not answer None scope")
+    }
+
+    // Populate a valid custody record.
+    let signer_hex = hex_run("ab", 32)
+    let record = CustodyRecord(
+        deployment: string.from("dep-n"),
+        tenant: string.from("ten-n"),
+        signer: clone(signer_hex),
+        epoch: 1u64,
+        recipients: [valid_recipient_hex(1u64)],
+    )
+    result.unwrap(write_custody(custody, "backup", "custody.json", record_json(record)))
+
+    let (st_sc, out_sc, err_sc) = run_custody_scope(custody, tasks)
+    assert(st_sc == Ok(()) && list.is_empty(err_sc))
+    let Ok(Some((dep, ten, sig))) = std.codec.decode(scope_codec, out_sc) else {
+        fail("valid custody record did not answer its scope")
+    }
+    assert(dep == "dep-n" && ten == "ten-n" && list.len(sig) == 32u64)
+
+    // Create a real non-UTF-8 entry in raw_target so std.dir.list returns Error(NotUtf8).
+    let raw_comp = result.unwrap(std.dir.component([255u8]))
+    let mut f = result.unwrap(std.file.open_component(raw_target, raw_comp, CreateNew))
+    result.unwrap(std.file.write_all(mut f, b"raw"))
+    result.unwrap(std.file.close(take f))
+
+    // --clean must refuse a NotUtf8 directory as non-empty (exit 2).
+    let (
+        st_clean,
+        out_clean,
+        err_clean,
+    ) = run_repeat_backup(raw_target, custody, "custody", true, c, tasks)
+    assert(
+        st_clean == Error(2u8)
+            && list.is_empty(out_clean)
+            && string.lossy_utf8(err_clean) == "--clean needs a new or empty backup target\n",
+    )
+
+    // Without --clean, NotUtf8 must NOT be treated as empty: falls through to Exists refusal.
+    let (
+        st_exist,
+        out_exist,
+        err_exist,
+    ) = run_repeat_backup(raw_target, custody, "custody", false, c, tasks)
+    assert(
+        st_exist == Error(1u8)
+            && list.is_empty(out_exist)
+            && string.contains(string.lossy_utf8(err_exist), "Exists"),
+    )
+
+    // Invalid custody record causes custody_scope to exit 1.
+    result.unwrap(write_custody(custody, "backup", "custody.json", "{\"schema_version\":99}\n"))
+    let (st_bad, out_bad, err_bad) = run_custody_scope(custody, tasks)
+    assert(st_bad == Error(1u8) && list.is_empty(out_bad) && !list.is_empty(err_bad))
+}
+
+fn run_repair_backup(
+    from: Dir,
+    to: Dir,
+    ledger: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    opener: Secret[Bytes],
+    take cfg: OpenBackupConfig,
+) -> (Result[(), u8], String, String) waits {
+    let (out, take printed) = std.sim.io.start_capture(tasks, bytes 65536, 4096, None)
+    let (err, take reported) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let status = match repair_backup(from, to, ledger, c, r, tasks, out, err, opener, take cfg) {
+        Ok(()) => Ok(()),
+        Error(Exit(status: code)) => Error(code),
+    }
+    (
+        status,
+        string.lossy_utf8(result.unwrap(task.join(take printed))),
+        string.lossy_utf8(result.unwrap(task.join(take reported))),
+    )
+}
+
+fn run_resolve_open(
+    source: Dir,
+    custody: Dir,
+    display: String,
+    explicit: Option[String],
+    tasks: Tasks,
+) -> (Result[(), u8], Bytes, String) waits {
+    let (out, take printed) = std.sim.io.start_capture(tasks, bytes 65536, 4096, None)
+    let (err, take reported) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let status = match resolve_open_with(source, custody, display, explicit, out, err) {
+        Ok(()) => Ok(()),
+        Error(Exit(status: code)) => Error(code),
+    }
+    (
+        status,
+        result.unwrap(task.join(take printed)),
+        string.lossy_utf8(result.unwrap(task.join(take reported))),
+    )
+}
+
+@test
+fn sealed_repair_backup_and_resolve_open(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "seal-src-")
+    let src = result.unwrap(host.mkdtemp(d, mut name))
+    string.clear(mut name)
+    string.push(mut name, "seal-cap-")
+    let cap = result.unwrap(host.mkdtemp(d, mut name))
+    string.clear(mut name)
+    string.push(mut name, "seal-out-")
+    let sealed = result.unwrap(host.mkdtemp(d, mut name))
+    string.clear(mut name)
+    string.push(mut name, "seal-custody-")
+    let custody = result.unwrap(host.mkdtemp(d, mut name))
+    string.clear(mut name)
+    string.push(mut name, "seal-empty-")
+    let empty_dir = result.unwrap(host.mkdtemp(d, mut name))
+
+    let mut opts = store.writer_opening(Directory, 268435456, store.default_settings())
+    opts.settings.create = Some(true)
+    let mut db = store.open(tasks, src, c, r, clone(opts))?
+    let mut schema = store.declare(db, Migrate)?
+    let created = store.declare_table_with(
+        mut schema,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let rows = store.finish(mut schema, take created)?
+    let _ = store.seal(mut db, take schema)?
+    let written = store.run(
+        mut db,
+        None,
+        rows,
+        fn(mut tx, t) -> Result[(), store.Error] {
+            for i in 0u64 .. 64u64 {
+                store.put(mut tx, t, i, i * 17u64 + 3u64)?
+            }
+            Ok(())
+        },
+    )?
+    law_describe_ticket(mut db, written)?
+    let _ = store.checkpoint(mut db)?
+    let store_id = store.snapshot_identity(store.snapshot(db))
+    let store_id_hex = "\(store_id.hi:016x)\(store_id.lo:016x)"
+
+    let nonce = b"0123456789abcdef"
+    let lease = result.unwrap(store.begin_backup(mut db, cap, clone(nonce)))
+    let _ = result.unwrap(store.export_copy(take lease))
+    store.release_export(mut db, nonce)
+
+    let mut signer_pub: Bytes = list.with_capacity(32)
+    let signer_key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut signer_pub))
+    let (take opener_key, opener_pub) = law_make_opener(77u64)
+    let record = CustodyRecord(
+        deployment: string.from("dep-repair"),
+        tenant: string.from("ten-repair"),
+        signer: "\(signer_pub:x)",
+        epoch: 1u64,
+        recipients: ["\(opener_pub:x)"],
+    )
+    let _ = result.unwrap(std.dir.create_dir_all(custody, "backup/anchors"))
+    let ledger = result.unwrap(std.dir.create_dir_all(custody, "backup/ledger"))
+    result.unwrap(write_custody(custody, "backup", "custody.json", record_json(record)))
+
+    let (seal_out, take seal_printed) = std.sim.io.start_capture(tasks, bytes 65536, 4096, None)
+    let (
+        seal_err,
+        take seal_reported,
+    ) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let sealed_ok = result
+        .is_ok(seal_into(
+        cap,
+        sealed,
+        custody,
+        "custody",
+        store_id_hex,
+        c,
+        r,
+        seal_out,
+        seal_err,
+        secret.share(signer_key),
+    ))
+    let _ = result.unwrap(task.join(take seal_printed))
+    let seal_err_bytes = result.unwrap(task.join(take seal_reported))
+    assert(sealed_ok && list.is_empty(seal_err_bytes))
+
+    // Read real sealed manifest and verify manifest_json + resolve_open_with.
+    let manifest = result
+        .unwrap(store.read_backup_manifest(sealed, clone(signer_pub), b"dep-repair", b"ten-repair"))
+    let ptr = store.backup.backup_pointer(manifest)
+    let ptr_text = store.backup.format_backup_pointer(ptr)
+    let m_json = manifest_json(manifest)
+    assert(string.contains(m_json, "\"pointer\":\"\(ptr_text)\""))
+    assert(string.contains(m_json, "\"store\":\"\(store_id_hex)\""))
+
+    // resolve_open_with: invalid pointer -> exit 2; wrong sequence -> Stale; exact pointer -> Ok.
+    let (
+        st_bad_ptr,
+        _,
+        err_bad_ptr,
+    ) = run_resolve_open(sealed, custody, "custody", Some("not-a-pointer"), tasks)
+    assert(st_bad_ptr == Error(2u8) && string.contains(err_bad_ptr, "--pointer"))
+    let mut wrong_ptr = string.from("99:")
+    string.push(mut wrong_ptr, "\(ptr.manifest:x)")
+    let (
+        st_stale_ptr,
+        _,
+        err_stale_ptr,
+    ) = run_resolve_open(sealed, custody, "custody", Some(wrong_ptr), tasks)
+    assert(st_stale_ptr == Error(1u8) && string.contains(err_stale_ptr, "Backup(Stale)"))
+    let (
+        st_exp,
+        out_exp,
+        err_exp,
+    ) = run_resolve_open(sealed, custody, "custody", Some(clone(ptr_text)), tasks)
+    assert(st_exp == Ok(()) && string.is_empty(err_exp))
+    let pair_codec: std.codec.Codec[(u64, Bytes)] = std.codec.of()
+    let Ok((got_epoch, cfg_raw)) = std.codec.decode(pair_codec, out_exp) else {
+        fail("resolve_open_with did not encode (epoch, cfg)")
+    }
+    let cfg_codec: std.codec.Codec[OpenBackupConfig] = std.codec.of()
+    let Ok(cfg) = std.codec.decode(cfg_codec, cfg_raw) else {
+        fail("resolve_open_with did not encode OpenBackupConfig")
+    }
+    assert(got_epoch == 1u64 && cfg.expect == ptr)
+
+    // Missing manifest in repair_backup -> refused.
+    let (
+        st_miss,
+        out_miss,
+        err_miss,
+    ) = run_repair_backup(empty_dir, src, ledger, c, r, tasks, secret.share(opener_key), clone(cfg))
+    assert(st_miss == Error(1u8) && string.is_empty(out_miss) && !string.is_empty(err_miss))
+
+    // Stale expected pointer in repair_backup -> Backup(Stale).
+    let mut stale_cfg = clone(cfg)
+    stale_cfg.expect.sequence += 1u64
+    let (
+        st_stale,
+        out_stale,
+        err_stale,
+    ) = run_repair_backup(
+        sealed,
+        src,
+        ledger,
+        c,
+        r,
+        tasks,
+        secret.share(opener_key),
+        take stale_cfg,
+    )
+    assert(
+        st_stale == Error(1u8)
+            && string.is_empty(out_stale)
+            && string.contains(err_stale, "Backup(Stale)"),
+    )
+
+    // Held target store (db is still open!) -> held_writer refusal (exit 75).
+    let (
+        st_held,
+        out_held,
+        err_held,
+    ) = run_repair_backup(sealed, src, ledger, c, r, tasks, secret.share(opener_key), clone(cfg))
+    assert(
+        st_held == Error(75u8)
+            && string.is_empty(out_held)
+            && string.contains(err_held, "held by a writer"),
+    )
+
+    // Close db, corrupt a p-* pack file on disk, and verify repair_backup repairs it cleanly.
+    store.close(take db)?
+    let mut entries: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(src, mut entries, None))
+    let mut victim: Option[String] = None
+    for e in entries {
+        if string.starts_with(e.name, "p-") {
+            victim = Some(clone(e.name))
+            break
+        }
+    }
+    let Some(pack_name) = victim else {
+        fail("expected a p-* pack file in checkpointed store")
+    }
+    let mut pack_bytes: Bytes = list.new()
+    result.unwrap(std.file.read(src, mut pack_bytes, pack_name))
+    let flip_at = list.len(pack_bytes) / 2u64
+    pack_bytes[flip_at] = pack_bytes[flip_at] ^ 1u8
+    result.unwrap(std.file.write(src, pack_name, pack_bytes))
+
+    let (
+        st_rep,
+        out_rep,
+        err_rep,
+    ) = run_repair_backup(sealed, src, ledger, c, r, tasks, secret.share(opener_key), take cfg)
+    assert(st_rep == Ok(()) && out_rep == "repair 1 packs\n" && string.is_empty(err_rep))
+
+    // Verify reopened store reads back every committed row intact.
+    let mut reopened = store.open(tasks, src, c, r, opts)?
+    let rt = store.table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rd = store.reader(reopened)?
+    let snap = store.snapshot(reopened)
+    for i in 0u64 .. 64u64 {
+        assert(store.get(rd, snap, rt, i)? == Some(i * 17u64 + 3u64))
+    }
+    store.close(take reopened)
+}
