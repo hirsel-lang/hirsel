@@ -21,7 +21,7 @@ pub fn edge_default_routes() -> List[EdgePolicy] {
 }
 
 type EdgeBinding: send {
-    routes: Arc[List[EdgeRoute]],
+    routes: Arc[EdgeRoutes],
     sni: Option[String],
     owner: Bytes,
     attached: bool,
@@ -49,14 +49,14 @@ fn edge_authority(raw: Bytes, head: std.http1.Head) -> Result[FrontAuthority, u1
     }
 }
 
-fn plain_edge_key(raw: Bytes, head: std.http1.Head, routes: List[EdgeRoute]) -> Result[Bytes, u16] {
+fn plain_edge_key(raw: Bytes, head: std.http1.Head, routes: EdgeRoutes) -> Result[Bytes, u16] {
     let named = edge_authority(raw, head)?
     let uri = list.slice(raw, head.target.start, head.target.end)
     let path = list.slice(uri, 0u64, uri_path_end(uri))
     if !std.edge_claim.canonical_path(path) {
         return Error(400u16)
     }
-    let row = match edge_birth_host(routes, named, None) {
+    let row = match edge_birth_host(routes.items, named, None) {
         BirthOrigin(row, _) => row,
         BirthRefused => return Error(404u16),
         NoBirth => {
@@ -64,7 +64,7 @@ fn plain_edge_key(raw: Bytes, head: std.http1.Head, routes: List[EdgeRoute]) -> 
             row
         },
     }
-    match routes[row].forward {
+    match routes.items[row].forward {
         EdgeHttp(key, _) => Ok(clone(key)),
         _ => Error(421u16),
     }
@@ -75,67 +75,71 @@ fn edge_prefix_matches(prefix: Bytes, path: Bytes) -> bool {
         && (list.len(path) == list.len(prefix) || prefix == b"/" || path[list.len(prefix)] == b'/')
 }
 
-fn edge_route(routes: List[EdgeRoute], name: String) -> Option[EdgeForward] {
+fn edge_route(routes: EdgeRoutes, name: String) -> Option[EdgeForward] {
     let wanted = string.as_bytes(name)
     if let Some(take host) = front_authority(wanted) {
-        if let BirthOrigin(row, _) = edge_birth_host(routes, host, None) {
-            return Some(clone(routes[row].forward))
+        if let BirthOrigin(row, _) = edge_birth_host(routes.items, host, None) {
+            return Some(clone(routes.items[row].forward))
+        }
+        if !string.starts_with(name, "*") {
+            if let Some(matches) = map.get(routes.exact, host.name) {
+                return Some(clone(routes.items[matches[0u64]].forward))
+            }
         }
     }
     if list.len(wanted) == 0u64 || wanted[0u64] == b'*' {
         return None
     }
-    let mut wild: Option[u64] = None
-    for i in 0 .. list.len(routes) {
-        for candidate in routes[i].names {
-            if std.http1.equal_ascii(string.as_bytes(candidate), wanted) {
-                return Some(clone(routes[i].forward))
-            }
-            if wild == None && std.https.wildcard_covers(candidate, name) {
-                wild = Some(i)
+    for i in routes.wild {
+        for candidate in routes.items[i].names {
+            if std.https.wildcard_covers(candidate, name) {
+                return Some(clone(routes.items[i].forward))
             }
         }
     }
-    match wild {
-        Some(i) => Some(clone(routes[i].forward)),
-        None => None,
-    }
+    None
 }
 
 // Choose the hostname first. A wildcard fallback cannot serve an unmatched path on an exact host.
 fn edge_policy_route(
-    routes: List[EdgeRoute],
+    routes: EdgeRoutes,
     host_name: String,
     path: Bytes,
 ) -> Result[(u64, u64), u16] {
     if std.string.starts_with(host_name, "*") {
         return Error(421u16)
     }
-    let mut rank = 0u8
+    if let Some(indices) = map.get(routes.exact, host_name) {
+        return edge_policy_candidates(routes.items, indices, host_name, path, false)
+    }
+    edge_policy_candidates(routes.items, routes.wild, host_name, path, true)
+}
+
+fn edge_policy_candidates(
+    rows: List[EdgeRoute],
+    candidates: List[u64],
+    host_name: String,
+    path: Bytes,
+    wild: bool,
+) -> Result[(u64, u64), u16] {
+    let mut matched = false
     let mut width = 0u64
     let mut selected: Option[(u64, u64)] = None
-    for i in 0 .. list.len(routes) {
-        let row = routes[i]
+    for i in candidates {
+        let row = rows[i]
         if option.is_some(row.births) {
             continue
         }
-        let mut kind = 0u8
-        for name in row.names {
-            if std.http1.equal_ascii(string.as_bytes(name), string.as_bytes(host_name)) {
-                kind = 2u8
-                break
-            } else if std.https.wildcard_covers(name, host_name) {
-                kind = 1u8
+        if wild {
+            let mut covers = false
+            for name in row.names {
+                covers = covers || std.https.wildcard_covers(name, host_name)
+            }
+            if !covers {
+                continue
             }
         }
-        if kind == 0u8 || kind < rank {
-            continue
-        }
-        if kind > rank {
-            rank = kind
-            width = 0u64
-            selected = None
-        }
+        matched = true
         if let EdgeHttp(_, routes_for_host) = row.forward {
             for j in 0 .. list.len(routes_for_host) {
                 let score = match routes_for_host[j].prefix {
@@ -156,11 +160,11 @@ fn edge_policy_route(
         }
     }
     match selected {
-        Some((i, j)) => match routes[i].forward {
+        Some((i, j)) => match rows[i].forward {
             EdgeHttp(_, policies) if policies[j].exposure == Public => Ok((i, j)),
             _ => Error(404u16),
         },
-        None if rank == 0u8 => Error(421u16),
+        None if !matched => Error(421u16),
         None => Error(404u16),
     }
 }
@@ -215,7 +219,7 @@ fn edge_request_policy(
     let current = front_origin_routes(routing)
     let birth_routes = match view current {
         Some(routes) => arc.share(routes),
-        None => arc.share(binding.routes),
+        None => arc.share(binding.routes.items),
     }
     let birth: Option[(u64, Bytes)] = match edge_birth_host(birth_routes, named, None) {
         BirthOrigin(row, take key) => Some((row, take key)),
@@ -245,7 +249,7 @@ fn edge_request_policy(
         Some((row, take key)) => (arc.share(birth_routes), row, 0u64, Some(take key)),
         None => {
             let (row, policy) = edge_policy_route(binding.routes, name, path)?
-            (arc.share(binding.routes), row, policy, None)
+            (arc.share(binding.routes.items), row, policy, None)
         },
     }
     let EdgeHttp(key, policies) = picked[row].forward else {
@@ -638,6 +642,38 @@ fn reparse_response(rewrite: HeadRewrite, raw: Bytes, mut head: std.http1.Head) 
     rewrite
 }
 
+fn edge_omit_request_field(name: Bytes, policy: EdgeRequestPolicy) -> bool {
+    std.http1.equal_ascii(name, b"forwarded")
+        || std.http1.equal_ascii(name, b"x-forwarded-for")
+        || std.http1.equal_ascii(name, b"x-real-ip")
+        || std.http1.equal_ascii(name, b"cf-connecting-ip")
+        || std.http1.equal_ascii(name, b"fly-client-ip")
+        || policy.response.strip_cookie && std.http1.equal_ascii(name, b"cookie")
+        || match policy.peer_header {
+            Some(header) => std.http1.equal_ascii(name, string.as_bytes(header)),
+            None => false,
+        }
+}
+
+fn front_filter_request(
+    mut raw: Bytes,
+    head: std.http1.Head,
+    policy: EdgeRequestPolicy,
+    inert: bool,
+) -> HeadRewrite {
+    edge_rewrite_head(
+        mut raw,
+        head,
+        scoped fn(name: Bytes) -> bool {
+            if inert && std.http1.equal_ascii(name, b"cookie") {
+                return true
+            }
+            edge_omit_request_field(name, policy)
+        },
+        b"",
+    )
+}
+
 fn edge_request_headers(
     mut raw: Bytes,
     mut head: std.http1.Head,
@@ -647,16 +683,7 @@ fn edge_request_headers(
         mut raw,
         head,
         scoped fn(name: Bytes) -> bool {
-            std.http1.equal_ascii(name, b"forwarded")
-                || std.http1.equal_ascii(name, b"x-forwarded-for")
-                || std.http1.equal_ascii(name, b"x-real-ip")
-                || std.http1.equal_ascii(name, b"cf-connecting-ip")
-                || std.http1.equal_ascii(name, b"fly-client-ip")
-                || policy.response.strip_cookie && std.http1.equal_ascii(name, b"cookie")
-                || match policy.peer_header {
-                    Some(header) => std.http1.equal_ascii(name, string.as_bytes(header)),
-                    None => false,
-                }
+            edge_omit_request_field(name, policy)
         },
         b"",
     )

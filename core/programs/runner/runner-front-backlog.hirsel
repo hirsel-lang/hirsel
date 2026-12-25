@@ -15,6 +15,8 @@ type FrontOwed =
 
 type FrontBacklog {
     ring: Deque[FrontOwed],
+    chunks: Map[u64, u64],
+    first: u64,
     boxed: u64,
     slots: u64,
     boxed_max: u64,
@@ -23,7 +25,14 @@ type FrontBacklog {
 fn front_backlog(connections: u64) -> FrontBacklog noalloc {
     let bound = front_outbound_slots(connections)
     let window = front_opening_window(connections)
-    FrontBacklog(ring: deque.new(), boxed: 0u64, slots: bound, boxed_max: window)
+    FrontBacklog(
+        ring: deque.new(),
+        chunks: map.new(),
+        first: 0u64,
+        boxed: 0u64,
+        slots: bound,
+        boxed_max: window,
+    )
 }
 
 fn front_owe(take item: FrontIn) -> FrontOwed {
@@ -63,13 +72,16 @@ fn front_repay(take owed: FrontOwed) -> FrontIn {
 }
 
 fn front_backlogged(group: FrontGroup) -> bool noalloc {
-    deque.len(group.outbound.ring) > 0u64
+    deque.len(group.flow.outbound.ring) > 0u64
 }
 
 fn front_announce_room(group: FrontGroup) -> bool noalloc {
-    let queued = deque.len(group.outbound.ring)
+    let queued = deque.len(group.flow.outbound.ring)
     queued == 0u64
-        || (group.outbound.boxed < group.outbound.boxed_max && queued < group.outbound.slots)
+        || (
+            group.flow.outbound.boxed < group.flow.outbound.boxed_max
+                && queued < group.flow.outbound.slots
+        )
 }
 
 fn front_backlog_push(mut b: FrontBacklog, take item: FrontIn, front: bool) -> bool {
@@ -83,6 +95,22 @@ fn front_backlog_push(mut b: FrontBacklog, take item: FrontIn, front: bool) -> b
     }
     if deque.capacity(b.ring) == 0u64 {
         b.ring = deque.with_capacity(b.slots)
+    }
+    if front {
+        b.first = int.wrapping_sub(b.first, 1u64)
+    }
+    if let Chunk(spans, _) = view item {
+        if list.len(spans) == 1u64 {
+            let session = spans[0u64].0
+            if !front || !map.contains(b.chunks, session) {
+                let seq = if front {
+                    b.first
+                } else {
+                    int.wrapping_add(b.first, deque.len(b.ring))
+                }
+                map.insert(mut b.chunks, session, seq)
+            }
+        }
     }
     if front {
         deque.push_front(mut b.ring, front_owe(take item))
@@ -99,6 +127,13 @@ fn front_backlog_pop(mut b: FrontBacklog) -> Option[FrontIn] {
     let Some(take owed) = deque.pop_front(mut b.ring) else {
         return None
     }
+    if let OwedChunk(spans, _) = view owed {
+        if list.len(spans) == 1u64
+            && option.copied(map.get(b.chunks, spans[0u64].0)) == Some(b.first) {
+            let _ = map.remove(mut b.chunks, spans[0u64].0)
+        }
+    }
+    b.first = int.wrapping_add(b.first, 1u64)
     if let OwedBoxed(_) = owed {
         b.boxed -= 1u64
     }
@@ -109,28 +144,19 @@ fn front_backlog_pop(mut b: FrontBacklog) -> Option[FrontIn] {
 // small its parts are, and its credit bounds the chunk. `None` when it is owed no chunk,
 // `Some(false)` when the group cannot pay for the bytes.
 fn front_backlog_join(mut b: FrontBacklog, session: u64, data: Bytes) -> Option[bool] {
-    let mut at = deque.len(b.ring)
-    while at > 0u64 {
-        at -= 1u64
-        let owed = match deque.get(b.ring, at) {
-            Some(OwedChunk(spans, _)) => list.len(spans) == 1u64 && spans[0u64].0 == session,
-            _ => false,
-        }
-        if owed {
-            let mut item = deque.set(mut b.ring, at, OwedGone(session))
-            let mut joined = false
-            if let OwedChunk(mut spans, mut held) = item {
-                if let Ok(_) = list.try_reserve(mut held, list.len(data)) {
-                    list.append(mut held, data)
-                    spans[0u64] = (session, list.len(held))
-                    joined = true
-                }
-            }
-            let _ = deque.set(mut b.ring, at, take item)
-            return Some(joined)
+    let seq = option.copied(map.get(b.chunks, session))?
+    let at = int.wrapping_sub(seq, b.first)
+    let mut item = deque.set(mut b.ring, at, OwedGone(session))
+    let mut joined = false
+    if let OwedChunk(mut spans, mut held) = item {
+        if let Ok(_) = list.try_reserve(mut held, list.len(data)) {
+            list.append(mut held, data)
+            spans[0u64] = (session, list.len(held))
+            joined = true
         }
     }
-    None
+    let _ = deque.set(mut b.ring, at, take item)
+    Some(joined)
 }
 
 fn send_front_input(mut group: FrontGroup, out: Sender[FrontIn], take item: FrontIn) -> bool {
@@ -141,34 +167,34 @@ fn send_front_input(mut group: FrontGroup, out: Sender[FrontIn], take item: Fron
             Error(Full(take back)) => {
                 // A backlog that starts here must ask for room itself: the loop may block
                 // next, and nothing else would wake it while the Place has nothing to say.
-                if !front_backlog_push(mut group.outbound, take back, false) {
+                if !front_backlog_push(mut group.flow.outbound, take back, false) {
                     return false
                 }
                 return front_drain_outbound(mut group, out)
             },
         }
     }
-    front_backlog_push(mut group.outbound, take item, false)
+    front_backlog_push(mut group.flow.outbound, take item, false)
 }
 
 // Moves the backlog onto the link while it has room. When it fills, asks the writer for a
 // `LinkRoom` and tries once more, so a writer that took its last message before the ask
 // cannot leave the backlog waiting.
 fn front_drain_outbound(mut group: FrontGroup, out: Sender[FrontIn]) -> bool {
-    if deque.len(group.outbound.ring) == 0u64 {
+    if deque.len(group.flow.outbound.ring) == 0u64 {
         return true
     }
     let mut asked = false
-    while let Some(take item) = front_backlog_pop(mut group.outbound) {
+    while let Some(take item) = front_backlog_pop(mut group.flow.outbound) {
         match channel.try_send(out, take item) {
             Ok(()) => {},
             Error(Closed(_)) => return false,
             Error(Full(take back)) => {
-                let _ = front_backlog_push(mut group.outbound, take back, true)
+                let _ = front_backlog_push(mut group.flow.outbound, take back, true)
                 if asked {
                     return true
                 }
-                if let Some(wanted) = view group.room_wanted {
+                if let Some(wanted) = view group.flow.room_wanted {
                     // wake-only: a pending wake already wakes the receiver
                     let _ = channel.try_send(wanted, ())
                 }
@@ -182,28 +208,28 @@ fn front_drain_outbound(mut group: FrontGroup, out: Sender[FrontIn]) -> bool {
 fn front_writer_alloc_node(
     mut group: FrontGroup,
     take order_in: ClientWriteOrder,
-    next: u64,
+    next: Option[WriteNodeIndex],
 ) -> u64 {
     let node = FrontWriteNode(order: take order_in, next)
-    match list.pop(mut group.write_node_free) {
+    match list.pop(mut group.writers.write_node_free) {
         Some(idx) => {
-            group.write_nodes[idx] = Some(take node)
+            group.writers.write_nodes[idx] = Some(take node)
             idx
         },
         None => {
-            let idx = list.len(group.write_nodes)
-            list.push(mut group.write_nodes, Some(take node))
+            let idx = list.len(group.writers.write_nodes)
+            list.push(mut group.writers.write_nodes, Some(take node))
             idx
         },
     }
 }
 
 fn front_writer_recycle_node(mut group: FrontGroup, idx: u64) {
-    list.push(mut group.write_node_free, idx)
-    if list.len(group.write_node_free) == list.len(group.write_nodes)
-        && list.len(group.write_nodes) > FRONT_WRITE_NODE_TRIM {
-        group.write_nodes = list.new()
-        group.write_node_free = list.new()
+    list.push(mut group.writers.write_node_free, idx)
+    if list.len(group.writers.write_node_free) == list.len(group.writers.write_nodes)
+        && list.len(group.writers.write_nodes) > FRONT_WRITE_NODE_TRIM {
+        group.writers.write_nodes = list.new()
+        group.writers.write_node_free = list.new()
     }
 }
 
@@ -212,20 +238,15 @@ fn front_writer_push_pending(
     mut w: FrontConnWriter,
     take order_in: ClientWriteOrder,
 ) {
-    let idx = front_writer_alloc_node(mut group, take order_in, NO_WRITER_SLOT)
-    if w.pending_tail == NO_WRITER_SLOT {
-        w.pending_head = idx
-        w.pending_tail = idx
-    } else {
-        let prev = w.pending_tail
-        match group.write_nodes[prev] {
-            Some(mut tail_node) => {
-                tail_node.next = idx
-            },
-            None => {},
+    let idx = Some(WriteNodeIndex(front_writer_alloc_node(mut group, take order_in, None)))
+    if let Some(WriteNodeIndex(prev)) = w.pending_tail {
+        if let Some(mut tail_node) = group.writers.write_nodes[prev] {
+            tail_node.next = idx
         }
-        w.pending_tail = idx
+    } else {
+        w.pending_head = idx
     }
+    w.pending_tail = idx
 }
 
 fn front_writer_push_pending_front(
@@ -233,9 +254,13 @@ fn front_writer_push_pending_front(
     mut w: FrontConnWriter,
     take order_in: ClientWriteOrder,
 ) {
-    let idx = front_writer_alloc_node(mut group, take order_in, w.pending_head)
+    let idx = Some(WriteNodeIndex(front_writer_alloc_node(
+        mut group,
+        take order_in,
+        w.pending_head,
+    )))
     w.pending_head = idx
-    if w.pending_tail == NO_WRITER_SLOT {
+    if option.is_none(w.pending_tail) {
         w.pending_tail = idx
     }
 }
@@ -244,20 +269,19 @@ fn front_writer_pop_pending(
     mut group: FrontGroup,
     mut w: FrontConnWriter,
 ) -> Option[ClientWriteOrder] {
-    let idx = w.pending_head
-    if idx == NO_WRITER_SLOT {
+    let Some(WriteNodeIndex(idx)) = w.pending_head else {
         return None
     }
     let Some(
         FrontWriteNode(order: take ord, next),
-    ) = replace(mut group.write_nodes[idx], None) else {
-        w.pending_head = NO_WRITER_SLOT
-        w.pending_tail = NO_WRITER_SLOT
+    ) = replace(mut group.writers.write_nodes[idx], None) else {
+        w.pending_head = None
+        w.pending_tail = None
         return None
     }
     w.pending_head = next
-    if next == NO_WRITER_SLOT {
-        w.pending_tail = NO_WRITER_SLOT
+    if option.is_none(next) {
+        w.pending_tail = None
     }
     front_writer_recycle_node(mut group, idx)
     Some(take ord)
@@ -265,12 +289,12 @@ fn front_writer_pop_pending(
 
 fn front_writer_clear_pending(mut group: FrontGroup, mut w: FrontConnWriter) {
     let mut cur = w.pending_head
-    w.pending_head = NO_WRITER_SLOT
-    w.pending_tail = NO_WRITER_SLOT
-    while cur != NO_WRITER_SLOT {
-        match replace(mut group.write_nodes[cur], None) {
+    w.pending_head = None
+    w.pending_tail = None
+    while let Some(WriteNodeIndex(index)) = cur {
+        match replace(mut group.writers.write_nodes[index], None) {
             Some(FrontWriteNode(next, ..)) => {
-                let done = cur
+                let done = index
                 cur = next
                 front_writer_recycle_node(mut group, done)
             },
@@ -279,11 +303,15 @@ fn front_writer_clear_pending(mut group: FrontGroup, mut w: FrontConnWriter) {
     }
 }
 
-fn front_writer_peek_joinable_unit(group: FrontGroup, head: u64, room: u64) -> Option[u64] noalloc {
-    if head == NO_WRITER_SLOT {
+fn front_writer_peek_joinable_unit(
+    group: FrontGroup,
+    pending: Option[WriteNodeIndex],
+    room: u64,
+) -> Option[u64] noalloc {
+    let Some(WriteNodeIndex(head)) = pending else {
         return None
     }
-    match view group.write_nodes[head] {
+    match view group.writers.write_nodes[head] {
         Some(
             FrontWriteNode(order: WriteUnit(_, release, data, _), ..),
         ) if !release.guarded
@@ -295,13 +323,13 @@ fn front_writer_peek_joinable_unit(group: FrontGroup, head: u64, room: u64) -> O
 
 fn front_writer_peek_joinable_frame(
     group: FrontGroup,
-    head: u64,
+    pending: Option[WriteNodeIndex],
     room: u64,
 ) -> Option[u64] noalloc {
-    if head == NO_WRITER_SLOT {
+    let Some(WriteNodeIndex(head)) = pending else {
         return None
     }
-    match view group.write_nodes[head] {
+    match view group.writers.write_nodes[head] {
         Some(
             FrontWriteNode(order: WriteFrame(_, data), ..),
         ) if list.len(data) <= room => Some(list.len(data)),
@@ -318,17 +346,16 @@ fn front_writer_try_put_pair(
 ) -> Result[Option[u64], ()] {
     match w.sink {
         SharedStreamWrite(_) => {
-            let sent = match group.shared {
-                Some(mut shared) => host.shared_send(mut shared, h1_shared_key(id), prefix, tail),
+            let sent = match group.input.shared {
+                Some(
+                    mut shared,
+                ) => host.shared_send(mut shared, front_key(SharedH1(id)), prefix, tail),
                 None => Error(Denied),
             }
             match sent {
                 Ok(n) if n > 0u64 => Ok(Some(n)),
                 Ok(_) | Error(TimedOut) => {
-                    if !w.blocked {
-                        w.blocked = true
-                        group.blocked_writers += 1u64
-                    }
+                    front_writer_blocked(mut group.writers, mut w, true)
                     Ok(None)
                 },
                 Error(_) => Error(()),
@@ -351,23 +378,20 @@ fn front_writer_try_put_pair(
                 Error(Closed(_)) => Error(()),
                 Error(Full(_)) => {
                     let reserved = option.unwrap(charge.round(count))
-                    let armed = match group.shared {
+                    let armed = match group.input.shared {
                         Some(
                             mut shared,
                         ) => host.shared_reserve(
                             mut shared,
                             client,
                             reserved,
-                            id | FRONT_LOCAL_WRITE_BIT,
+                            front_key(SharedLocalWrite(id)),
                         ),
                         None => Error(Denied),
                     }
                     match armed {
                         Ok(()) => {
-                            if !w.blocked {
-                                w.blocked = true
-                                group.blocked_writers += 1u64
-                            }
+                            front_writer_blocked(mut group.writers, mut w, true)
                             Ok(None)
                         },
                         Error(_) => Error(()),
@@ -553,12 +577,39 @@ fn front_writer_advance(
     }
 }
 
+fn front_join_size(
+    group: FrontGroup,
+    first: Option[WriteNodeIndex],
+    rem: u64,
+    unit: bool,
+) -> u64 noalloc {
+    let mut total = rem
+    let mut cur = first
+    while let Some(WriteNodeIndex(i)) = cur {
+        let room = FRONT_JOIN_MAX_BYTES - total
+        let n = if unit {
+            front_writer_peek_joinable_unit(group, cur, room)
+        } else {
+            front_writer_peek_joinable_frame(group, cur, room)
+        }
+        let Some(count) = n else {
+            break
+        }
+        total += count
+        let Some(node) = view group.writers.write_nodes[i] else {
+            break
+        }
+        cur = node.next
+    }
+    total
+}
+
 fn front_writer_coalesce_active(
     mut group: FrontGroup,
     mut w: FrontConnWriter,
     mut act: Box[FrontWriteActive],
 ) {
-    if w.blocked || !front_writer_is_stream(w.sink) || w.pending_head == NO_WRITER_SLOT {
+    if w.blocked || !front_writer_is_stream(w.sink) || option.is_none(w.pending_head) {
         return
     }
     match replace(mut act.current, None) {
@@ -573,7 +624,8 @@ fn front_writer_coalesce_active(
                     w.pending_head,
                     FRONT_JOIN_MAX_BYTES - rem0,
                 )) {
-                let mut buf: Bytes = list.with_capacity(rem0)
+                let mut buf: Bytes = list
+                    .with_capacity(front_join_size(group, w.pending_head, rem0, true))
                 list.append(mut buf, list.slice(data0, at0, list.len(data0)))
                 let mut ends: List[(u64, u64)] = list.with_capacity(4u64)
                 list.push(mut ends, (list.len(buf), s0))
@@ -618,7 +670,8 @@ fn front_writer_coalesce_active(
                     w.pending_head,
                     FRONT_JOIN_MAX_BYTES - rem0,
                 )) {
-                let mut buf: Bytes = list.with_capacity(rem0)
+                let mut buf: Bytes = list
+                    .with_capacity(front_join_size(group, w.pending_head, rem0, false))
                 list.append(mut buf, list.slice(data0, at0, list.len(data0)))
                 let mut ends: List[(u64, u64, u64)] = list.with_capacity(4u64)
                 list.push(mut ends, (list.len(buf), s0, off0))
@@ -701,11 +754,7 @@ fn front_writer_step_put(
         Ok(Some(n)) => match front_writer_advance(mut group, mut w, mut act, n, out) {
             Ok(
                 ok,
-            ) => (
-                ok,
-                true,
-                ok && (option.is_some(act.current) || w.pending_head != NO_WRITER_SLOT),
-            ),
+            ) => (ok, true, ok && (option.is_some(act.current) || option.is_some(w.pending_head))),
             Error(()) => (true, false, false),
         },
         Ok(None) => (true, true, false),
@@ -726,10 +775,13 @@ fn front_writer_fast_turn(
         || w.blocked
         || option.is_some(w.edge)
         || group.cfg.write_ms == 0u64
-        || w.pending_head == NO_WRITER_SLOT {
+        || option.is_none(w.pending_head) {
         return None
     }
-    let kind: u8 = match view group.write_nodes[w.pending_head] {
+    let Some(WriteNodeIndex(head)) = w.pending_head else {
+        return None
+    }
+    let kind: u8 = match view group.writers.write_nodes[head] {
         Some(
             FrontWriteNode(order: WriteUnit(_, rel, _, _), ..),
         ) if !rel.guarded && option.is_none(rel.auth_end) => 1u8,
@@ -763,7 +815,7 @@ fn front_writer_fast_turn(
                 Ok(Some(n)) if n == len0 => {
                     track_front_frames(mut w.seen, data0, n)
                     let ok_link = front_writer_report_in(mut group, None, Sent(s0), out)
-                    return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+                    return Some((true, ok_link, ok_link && option.is_some(w.pending_head)))
                 },
                 Ok(Some(n)) => {
                     track_front_frames(mut w.seen, data0, n)
@@ -833,7 +885,7 @@ fn front_writer_fast_turn(
                     track_front_frames(mut w.seen, data1, len1)
                     let ok_link = front_writer_report_in(mut group, None, Sent(s0), out)
                         && front_writer_report_in(mut group, None, Sent(s1), out)
-                    return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+                    return Some((true, ok_link, ok_link && option.is_some(w.pending_head)))
                 },
                 Ok(Some(n)) => {
                     let deadline = std.clock.deadline_after_ms(
@@ -908,7 +960,7 @@ fn front_writer_fast_turn(
                 Error(()) => return Some((false, true, false)),
             }
         }
-        let mut buf = replace(mut group.write_buf, list.new())
+        let mut buf = replace(mut group.writers.write_buf, list.new())
         list.clear(mut buf)
         list.append(mut buf, data0)
         list.append(mut buf, data1)
@@ -949,8 +1001,8 @@ fn front_writer_fast_turn(
                         break
                     }
                 }
-                group.write_buf = take buf
-                return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+                group.writers.write_buf = take buf
+                return Some((true, ok_link, ok_link && option.is_some(w.pending_head)))
             },
             Ok(Some(n)) => {
                 let deadline = std.clock.deadline_after_ms(
@@ -987,7 +1039,7 @@ fn front_writer_fast_turn(
                 return Some((true, true, false))
             },
             Error(()) => {
-                group.write_buf = take buf
+                group.writers.write_buf = take buf
                 return Some((false, true, false))
             },
         }
@@ -1009,7 +1061,7 @@ fn front_writer_fast_turn(
         match front_writer_try_put_pair(mut group, id, mut w, data0, b"") {
             Ok(Some(n)) if n == len0 => {
                 let ok_link = front_writer_report_in(mut group, None, Written(s0, len0), out)
-                return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+                return Some((true, ok_link, ok_link && option.is_some(w.pending_head)))
             },
             Ok(Some(n)) => {
                 let deadline = std.clock.deadline_after_ms(
@@ -1063,7 +1115,7 @@ fn front_writer_fast_turn(
             Ok(Some(n)) if n == total2 => {
                 let ok_link = front_writer_report_in(mut group, None, Written(s0, len0), out)
                     && front_writer_report_in(mut group, None, Written(s1, len1), out)
-                return Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+                return Some((true, ok_link, ok_link && option.is_some(w.pending_head)))
             },
             Ok(Some(n)) => {
                 let deadline = std.clock.deadline_after_ms(
@@ -1126,7 +1178,7 @@ fn front_writer_fast_turn(
             Error(()) => return Some((false, true, false)),
         }
     }
-    let mut buf = replace(mut group.write_buf, list.new())
+    let mut buf = replace(mut group.writers.write_buf, list.new())
     list.clear(mut buf)
     list.append(mut buf, data0)
     list.append(mut buf, data1)
@@ -1158,8 +1210,8 @@ fn front_writer_fast_turn(
                     break
                 }
             }
-            group.write_buf = take buf
-            Some((true, ok_link, ok_link && w.pending_head != NO_WRITER_SLOT))
+            group.writers.write_buf = take buf
+            Some((true, ok_link, ok_link && option.is_some(w.pending_head)))
         },
         Ok(Some(n)) => {
             let deadline = std.clock.deadline_after_ms(
@@ -1198,7 +1250,7 @@ fn front_writer_fast_turn(
             Some((true, true, false))
         },
         Error(()) => {
-            group.write_buf = take buf
+            group.writers.write_buf = take buf
             Some((false, true, false))
         },
     }
@@ -1237,14 +1289,14 @@ fn front_exclude_input(mut item: FrontIn, session: u64) -> bool {
 }
 
 fn front_purge_session(mut group: FrontGroup, session: u64) {
-    front_exclude_spans(mut group.spans, mut group.batch, session)
-    for _ in 0u64 .. deque.len(group.outbound.ring) {
-        let Some(take held) = front_backlog_pop(mut group.outbound) else {
+    front_exclude_spans(mut group.input.spans, mut group.input.batch, session)
+    for _ in 0u64 .. deque.len(group.flow.outbound.ring) {
+        let Some(take held) = front_backlog_pop(mut group.flow.outbound) else {
             break
         }
         let mut item = take held
         if front_exclude_input(mut item, session) {
-            assert(front_backlog_push(mut group.outbound, take item, false))
+            assert(front_backlog_push(mut group.flow.outbound, take item, false))
         }
     }
     front_drop_staged(mut group, session, true)
@@ -1280,7 +1332,7 @@ fn front_reply_receive(mut group: FrontGroup, msg: FrontOut) {
         GatedUnit(generation, ..) if generation != group.limits.generation => {},
         Unit(session, _, data) | GatedUnit(_, session, _, _, data) => {
             let _ = map.update(
-                mut group.rows,
+                mut group.table.rows,
                 session,
                 scoped fn(mut row: Box[FrontRow]) {
                     row.output_seq = prof.word(prof.value(row.output_seq) + 1u64)
@@ -1288,7 +1340,7 @@ fn front_reply_receive(mut group: FrontGroup, msg: FrontOut) {
                     row.output_width = prof.word(width)
                     row.output_size = prof.word(list.len(data))
                     row.output_written = prof.word(0u64)
-                    if row.state == Dismissed {
+                    if row_state(row) == Dismissed {
                         front_reply_finish(mut row, session, prof.REASON_ABANDONED)
                     }
                 },
@@ -1319,7 +1371,7 @@ fn front_reply_socket(
     skip: u64,
 ) {
     let _ = map.update(
-        mut group.rows,
+        mut group.table.rows,
         session,
         scoped fn(mut row: Box[FrontRow]) {
             let width = prof.value(row.output_width)

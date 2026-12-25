@@ -941,20 +941,44 @@ fn write_place_stream_frames(
     }
 }
 
+type ExchangeRole: key = ExchangeOpening | WriteLegOpening | ExchangeActive
+
+type ExchangeRead = ReadIdle | ReadWaiting(Option[u64], Call[NetOp]) | ReadReleased
+
+type ExchangeWrite = WriteIdle | WriteWaiting(u64, Call[NetOp]) | WriteReleased
+
+fn exchange_read_closed(row: FrontExchange) -> bool noalloc {
+    match view row.reading {
+        ReadReleased => true,
+        _ => false
+    }
+}
+
+fn exchange_write_closed(row: FrontExchange) -> bool noalloc {
+    match view row.writing {
+        WriteReleased => true,
+        _ => false
+    }
+}
+
+fn exchange_writing(row: FrontExchange) -> bool noalloc {
+    match view row.writing {
+        WriteWaiting(..) => true,
+        _ => false
+    }
+}
+
 type FrontExchange {
     // Wire openings receive bytes in the session loop. A file or refusal worker
     // takes over this exchange through the first read or write on its socket.
-    opening: bool,
+    role: ExchangeRole,
     peer: FrontPeer,
     queued: Bytes,
     credit: u64,
     // The room its Recv has, or none for a readiness probe.
-    reading: Option[(Option[u64], Call[NetOp])],
-    writing: Option[(u64, Call[NetOp])],
-    read_closed: bool,
-    write_closed: bool,
+    reading: ExchangeRead,
+    writing: ExchangeWrite,
     disconnected: bool,
-    write_leg_opening: bool,
     // What the unacknowledged write holds of the sessions' wide allowance.
     wide: u64,
 }
@@ -962,20 +986,16 @@ type FrontExchange {
 fn new_front_exchange(
     take peer: FrontPeer,
     take early: Bytes,
-    opening: bool,
-    write_leg_opening: bool,
+    role: ExchangeRole,
 ) -> FrontExchange {
     FrontExchange(
-        opening,
+        role,
         peer: take peer,
         queued: take early,
         credit: 0u64,
-        reading: None,
-        writing: None,
-        read_closed: false,
-        write_closed: false,
+        reading: ReadIdle,
+        writing: WriteIdle,
         disconnected: false,
-        write_leg_opening,
         wide: 0u64,
     )
 }
@@ -1023,11 +1043,15 @@ fn front_net_reply(mut port: Served[NetOp], take request: Call[NetOp], result: N
 fn front_disconnected(mut port: Served[NetOp], mut row: FrontExchange) {
     row.disconnected = true
     row.credit = 0u64
-    if let Some((_, take c)) = replace(mut row.reading, None) {
-        let _ = front_net_reply(mut port, take c, Failed(Reset))
+    if !exchange_read_closed(row) {
+        if let ReadWaiting(_, take c) = replace(mut row.reading, ReadIdle) {
+            let _ = front_net_reply(mut port, take c, Failed(Reset))
+        }
     }
-    if let Some((_, take c)) = replace(mut row.writing, None) {
-        let _ = front_net_reply(mut port, take c, Failed(Reset))
+    if !exchange_write_closed(row) {
+        if let WriteWaiting(_, take c) = replace(mut row.writing, WriteIdle) {
+            let _ = front_net_reply(mut port, take c, Failed(Reset))
+        }
     }
 }
 
@@ -1057,8 +1081,19 @@ fn front_read(
             }
         }
     } else {
-        row.reading = Some((room, take request))
+        row.reading = ReadWaiting(room, take request)
     }
+    front_grant_read(id, maximum, output, mut row, wanted, held)
+}
+
+fn front_grant_read(
+    id: u64,
+    maximum: u64,
+    output: Sender[Bytes],
+    mut row: FrontExchange,
+    wanted: u64,
+    held: u64,
+) -> bool waits {
     // Grant only when no credit is outstanding. The host's reader takes a new
     // grant only once it has spent the last, and its order queue holds three, so
     // grants issued while credit is outstanding pile up until the host drops the
@@ -1091,19 +1126,22 @@ fn front_write(
     let whole = int.saturating_add(prefix, tail)
     // An empty send only confirms bytes the Front has already taken, so a peer
     // that has left since does not fail it (docs/spec/net.md).
-    if whole == 0u64 && !row.write_closed && !row.write_leg_opening && option.is_none(row.writing) {
+    if whole == 0u64
+        && !exchange_write_closed(row)
+        && row.role != WriteLegOpening
+        && !exchange_writing(row) {
         let _ = front_net_reply(mut port, take request, Count(0u64))
         return true
     }
-    if row.disconnected || row.write_closed || option.is_some(row.writing) {
+    if row.disconnected || exchange_write_closed(row) || exchange_writing(row) {
         let _ = front_net_reply(mut port, take request, Failed(Reset))
-        if !row.disconnected && option.is_some(row.writing) {
+        if !row.disconnected && exchange_writing(row) {
             front_disconnected(mut port, mut row)
             return front_close(output, id)
         }
         return true
     }
-    if row.write_leg_opening {
+    if row.role == WriteLegOpening {
         if prefix != 1u64 || tail > std.wsock.DIAL_CREDENTIAL_MAX {
             let _ = front_net_reply(mut port, take request, Failed(Denied))
             return true
@@ -1113,8 +1151,8 @@ fn front_write(
         if !queue_front_output(output, WriteLegCredential(id, take credential)) {
             return false
         }
-        row.write_leg_opening = false
-        row.writing = Some((1u64 + tail, take request))
+        row.role = ExchangeActive
+        row.writing = WriteWaiting(1u64 + tail, take request)
         return true
     }
     let extra = order.min(wide, int.saturating_sub(order.min(widest, whole), maximum))
@@ -1133,7 +1171,7 @@ fn front_write(
     if !queue_front_output(output, Frames(take spans, take data)) {
         return false
     }
-    row.writing = Some((count, take request))
+    row.writing = WriteWaiting(count, take request)
     true
 }
 
@@ -1156,24 +1194,30 @@ type FrontSessions {
 fn front_chunks(
     mut sessions: FrontSessions,
     spans: List[(u64, u64)],
-    data: Bytes,
+    take data: Bytes,
     output: Sender[Bytes],
     mut port: Served[NetOp],
 ) -> bool waits {
     let mut at = 0u64
+    let mut data = take data
+    let total = list.len(data)
     for (id, count) in spans {
-        if id == 0u64 || id > sessions.last || count > list.len(data) - at {
+        if id == 0u64 || id > sessions.last || count > total - at {
             return false
         }
         if let Some(take found) = map.remove(mut sessions.rows, id) {
             let mut row = take found
-            if row.opening && !row.disconnected {
+            if row.role == ExchangeOpening && !row.disconnected {
                 let Some(to) = view sessions.wire else {
                     return false
                 }
                 let mut span: List[(u64, u64)] = list.new()
                 list.push(mut span, (id, count))
-                let part: Bytes = clone(list.slice(data, at, at + count))
+                let part: Bytes = if count == total && list.len(spans) == 1u64 {
+                    replace(mut data, list.new())
+                } else {
+                    clone(list.slice(data, at, at + count))
+                }
                 if let Error(_) = channel.send(to, Traffic(Chunk(take span, take part))) {
                     return false
                 }
@@ -1185,27 +1229,55 @@ fn front_chunks(
                 return false
             }
             row.credit -= count
-            if !row.read_closed {
-                list.append(mut row.queued, list.slice(data, at, at + count))
-                if let Some((room, take reader)) = replace(mut row.reading, None) {
-                    if !front_read(
-                        id,
-                        sessions.maximum,
-                        output,
-                        mut port,
-                        mut row,
-                        room,
-                        take reader,
-                    ) {
-                        return false
+            if !exchange_read_closed(row) {
+                if let ReadWaiting(room, take reader) = replace(mut row.reading, ReadIdle) {
+                    if count > 0u64 && list.is_empty(row.queued) {
+                        let wanted = option.unwrap_or(room, 1u64)
+                        let mut used = 0u64
+                        if option.is_none(room) {
+                            let _ = front_net_reply(mut port, take reader, Done)
+                        } else {
+                            let mut c = take reader
+                            let filled = provide.fill(
+                                mut port,
+                                mut c,
+                                list.slice(data, at, at + order.min(count, wanted)),
+                            )
+                            if front_net_reply(mut port, take c, Count(filled)) {
+                                used = filled
+                            }
+                        }
+                        if used < count {
+                            list.append(mut row.queued, list.slice(data, at + used, at + count))
+                        }
+                        if !front_grant_read(id, sessions.maximum, output, mut row, wanted, count) {
+                            return false
+                        }
+                    } else {
+                        list.append(mut row.queued, list.slice(data, at, at + count))
+                        if !front_read(
+                            id,
+                            sessions.maximum,
+                            output,
+                            mut port,
+                            mut row,
+                            room,
+                            take reader,
+                        ) {
+                            return false
+                        }
                     }
+                } else if count == total && list.len(spans) == 1u64 && list.is_empty(row.queued) {
+                    row.queued = replace(mut data, list.new())
+                } else {
+                    list.append(mut row.queued, list.slice(data, at, at + count))
                 }
             }
             map.insert(mut sessions.rows, id, take row)
         }
         at += count
     }
-    at == list.len(data)
+    at == total
 }
 
 fn front_incoming(
@@ -1226,7 +1298,10 @@ fn front_incoming(
         Gone(_) => false,
         Messages(..) => false,
         Control(..) => false,
-        Chunk(take spans, take data) => front_chunks(mut sessions, spans, data, output, mut port),
+        Chunk(
+            take spans,
+            take data,
+        ) => front_chunks(mut sessions, spans, take data, output, mut port),
         Written(id, count) => {
             if id == 0u64 || id > sessions.last {
                 return false
@@ -1236,19 +1311,23 @@ fn front_incoming(
             }
             let mut row = take found
             sessions.wide += replace(mut row.wide, 0u64)
-            if let Some((offered, take writer)) = replace(mut row.writing, None) {
+            if exchange_write_closed(row) {
+                map.insert(mut sessions.rows, id, take row)
+                return true
+            }
+            if let WriteWaiting(offered, take writer) = replace(mut row.writing, WriteIdle) {
                 if count == 0u64 || count > offered {
                     return false
                 }
                 let _ = front_net_reply(mut port, take writer, Count(count))
-            } else if row.opening && !row.disconnected {
+            } else if row.role == ExchangeOpening && !row.disconnected {
                 let Some(to) = view sessions.wire else {
                     return false
                 }
                 if let Error(_) = channel.send(to, Traffic(Written(id, count))) {
                     return false
                 }
-            } else if !row.disconnected && !row.write_closed {
+            } else if !row.disconnected {
                 return false
             }
             map.insert(mut sessions.rows, id, take row)
@@ -1296,54 +1375,54 @@ fn front_socket(
         Released(part: part, ..) => {
             match part {
                 Whole => {
-                    row.read_closed = true;
-                    row.write_closed = true
+                    row.reading = ReadReleased
+                    row.writing = WriteReleased
                 },
                 Read => {
-                    row.read_closed = true
+                    row.reading = ReadReleased
                 },
                 Write => {
-                    row.write_closed = true
+                    row.writing = WriteReleased
                 },
             }
-            if row.read_closed {
-                let _ = replace(mut row.reading, None)
-            }
-            if row.write_closed {
-                let _ = replace(mut row.writing, None)
-            }
-            if row.read_closed && row.write_closed {
+            if exchange_read_closed(row) && exchange_write_closed(row) {
                 sessions.wide += row.wide
                 return queue_front_output(output, ReleaseExchange(id))
             }
             // The Front reads a client only to its request's end, so no later byte can
             // reach a Place that has released its write half: that release ends the
             // exchange, and a read the Place still holds ends now. The id retires.
-            if row.write_closed && !row.disconnected {
+            if exchange_write_closed(row) && !row.disconnected {
                 front_disconnected(mut port, mut row)
                 sessions.wide += row.wide
                 return queue_front_output(output, ReleaseExchange(id))
             }
         },
         Ready(..) => {
-            row.opening = false
+            if row.role == ExchangeOpening {
+                row.role = ExchangeActive
+            }
             // Holding this read half proves that a preceding request on it was withdrawn.
-            let _ = replace(mut row.reading, None)
+            let _ = replace(mut row.reading, ReadIdle)
             if !front_read(id, sessions.maximum, output, mut port, mut row, None, take request) {
                 return false
             }
         },
         Recv(room: available, max: limit, ..) => {
-            row.opening = false
+            if row.role == ExchangeOpening {
+                row.role = ExchangeActive
+            }
             // Holding this read half proves that a preceding request on it was withdrawn.
-            let _ = replace(mut row.reading, None)
+            let _ = replace(mut row.reading, ReadIdle)
             let room = Some(order.min(available, limit))
             if !front_read(id, sessions.maximum, output, mut port, mut row, room, take request) {
                 return false
             }
         },
         Send(prefix: prefix, tail: tail, ..) => {
-            row.opening = false
+            if row.role == ExchangeOpening {
+                row.role = ExchangeActive
+            }
             if !front_write(
                 id,
                 prefix,
@@ -1443,7 +1522,15 @@ fn serve_front(take job: FrontService) waits {
                     map.insert(
                         mut sessions.rows,
                         id,
-                        new_front_exchange(take peer, take early, direct, false),
+                        new_front_exchange(
+                            take peer,
+                            take early,
+                            if direct {
+                                ExchangeOpening
+                            } else {
+                                ExchangeActive
+                            },
+                        ),
                     )
                 } else if !front_close(output, id) {
                     return
@@ -1479,7 +1566,7 @@ fn serve_front(take job: FrontService) waits {
                                 map.insert(
                                     mut sessions.rows,
                                     id,
-                                    new_front_exchange(Local, list.new(), false, true),
+                                    new_front_exchange(Local, list.new(), WriteLegOpening),
                                 )
                             } else if !front_close(output, id) {
                                 return

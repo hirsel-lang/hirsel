@@ -6,8 +6,6 @@ const FRONT_JOIN_MAX_BYTES: u64 = 65536u64
 
 const FRONT_WRITE_NODE_TRIM: u64 = 64u64
 
-const FRONT_LOCAL_WRITE_BIT: u64 = 0x4000000000000000u64
-
 type FrontWriteLeg {
     id: LegId,
     serial: u64,
@@ -43,7 +41,7 @@ type FrontWriteStep =
 
 type FrontWriteNode {
     order: ClientWriteOrder,
-    next: u64,
+    next: Option[WriteNodeIndex],
 }
 
 type FrontWriteTask =
@@ -69,9 +67,9 @@ type FrontConnWriter {
     edge: Option[Box[(Option[EdgeStop], Option[EdgeAltSvc])]],
     seen: FrontSentFrames,
     active: Option[Box[FrontWriteActive]],
-    active_pos: u64,
-    pending_head: u64,
-    pending_tail: u64,
+    active_pos: Option[ActiveWriterPosition],
+    pending_head: Option[WriteNodeIndex],
+    pending_tail: Option[WriteNodeIndex],
     started: bool,
     // The request being answered is HEAD: answers the Front writes itself stop at their head.
     is_head: bool,
@@ -144,95 +142,93 @@ fn front_writer_is_stream(sink: FrontWriteSink) -> bool noalloc {
     }
 }
 
-fn front_writer_slot_raw(group: FrontGroup, id: u64) -> u64 noalloc {
-    match map.get(group.connections, id) {
-        Some(client) => client.writer_slot,
-        None => NO_WRITER_SLOT,
+fn front_writer_slot(group: FrontGroup, id: u64) -> Option[u64] noalloc {
+    let Some(client) = map.get(group.clients.connections, id) else {
+        return None
+    }
+    let Some(WriterSlot(slot)) = client.writer_slot else {
+        return None
+    }
+    if slot >= list.len(group.writers.h1_writers) {
+        return None
+    }
+    match view group.writers.h1_writers[slot] {
+        Some(w) if w.id == id => Some(slot),
+        _ => None,
     }
 }
 
 fn front_writer_is_shared_stream(group: FrontGroup, id: u64) -> bool noalloc {
-    let slot = front_writer_slot_raw(group, id)
-    if slot == NO_WRITER_SLOT || slot >= list.len(group.h1_writers) {
+    let Some(slot) = front_writer_slot(group, id) else {
         return false
     }
-    match view group.h1_writers[slot] {
+    match view group.writers.h1_writers[slot] {
         Some(w) => front_writer_is_stream(w.sink),
         None => false,
     }
 }
 
 fn front_writer_take_slot(mut group: FrontGroup, slot: u64) -> Option[FrontConnWriter] noalloc {
-    if slot == NO_WRITER_SLOT || slot >= list.len(group.h1_writers) {
+    if slot >= list.len(group.writers.h1_writers) {
         return None
     }
-    replace(mut group.h1_writers[slot], None)
+    replace(mut group.writers.h1_writers[slot], None)
 }
 
 fn front_writer_alloc_slot(mut group: FrontGroup, take w: FrontConnWriter) -> u64 {
-    group.h1_writer_count += 1u64
-    match list.pop(mut group.h1_writer_free) {
+    match list.pop(mut group.writers.h1_writer_free) {
         Some(slot) => {
-            group.h1_writers[slot] = Some(take w)
+            group.writers.h1_writers[slot] = Some(take w)
             slot
         },
         None => {
-            let slot = list.len(group.h1_writers)
-            list.push(mut group.h1_writers, Some(take w))
+            let slot = list.len(group.writers.h1_writers)
+            list.push(mut group.writers.h1_writers, Some(take w))
             slot
         },
     }
 }
 
 fn front_writer_free_slot(mut group: FrontGroup, slot: u64) {
-    if slot == NO_WRITER_SLOT || slot >= list.len(group.h1_writers) {
+    if slot >= list.len(group.writers.h1_writers) {
         return
     }
-    group.h1_writers[slot] = None
-    list.push(mut group.h1_writer_free, slot)
-    if group.h1_writer_count > 0u64 {
-        group.h1_writer_count -= 1u64
-    }
+    group.writers.h1_writers[slot] = None
+    list.push(mut group.writers.h1_writer_free, slot)
 }
 
 fn front_writer_mark_active(mut group: FrontGroup, slot: u64, mut w: FrontConnWriter) {
-    if w.active_pos == NO_WRITER_SLOT {
-        w.active_pos = list.len(group.active_writer_slots)
-        list.push(mut group.active_writer_slots, slot)
-        group.active_writers += 1u64
+    if option.is_none(w.active_pos) {
+        w.active_pos = Some(ActiveWriterPosition(list.len(group.writers.active_writer_slots)))
+        list.push(mut group.writers.active_writer_slots, slot)
     }
 }
 
 fn front_writer_mark_idle(mut group: FrontGroup, mut w: FrontConnWriter) {
-    let pos = w.active_pos
-    if pos == NO_WRITER_SLOT {
+    let Some(ActiveWriterPosition(pos)) = replace(mut w.active_pos, None) else {
         return
     }
-    w.active_pos = NO_WRITER_SLOT
-    let _ = list.swap_remove(mut group.active_writer_slots, pos)
-    if pos < list.len(group.active_writer_slots) {
-        let moved = group.active_writer_slots[pos]
-        match group.h1_writers[moved] {
+    let _ = list.swap_remove(mut group.writers.active_writer_slots, pos)
+    if pos < list.len(group.writers.active_writer_slots) {
+        let moved = group.writers.active_writer_slots[pos]
+        match group.writers.h1_writers[moved] {
             Some(mut other) => {
-                other.active_pos = pos
+                other.active_pos = Some(ActiveWriterPosition(pos))
             },
             None => {},
         }
     }
-    if group.active_writers > 0u64 {
-        group.active_writers -= 1u64
-    }
 }
 
-fn front_writer_enqueue_slot(mut group: FrontGroup, slot: u64, mut w: FrontConnWriter) {
+fn front_writer_enqueue(mut group: FrontGroup, mut w: FrontConnWriter) {
     if !w.queued {
         w.queued = true
-        list.push(mut group.write_ready, slot)
+        list.push(mut group.writers.write_ready, w.id)
     }
 }
 
 fn front_writer_maybe_idle(mut group: FrontGroup, mut w: FrontConnWriter) {
-    if w.pending_head != NO_WRITER_SLOT {
+    if option.is_some(w.pending_head) {
         return
     }
     if let WriteLegPending(_) = w.sink {
@@ -260,10 +256,10 @@ fn front_writer_add_stream(
     take stop: Option[EdgeStop],
     take alt_svc: Option[EdgeAltSvc],
 ) -> Option[u64] {
-    let added = match group.shared {
+    let added = match group.input.shared {
         Some(
             mut shared,
-        ) => match host.shared_add_writer(mut shared, take writer, h1_shared_key(id)) {
+        ) => match host.shared_add_writer(mut shared, take writer, front_key(SharedH1(id))) {
             Ok(()) => true,
             Error(_) => false,
         },
@@ -285,9 +281,9 @@ fn front_writer_add_stream(
             edge: take edge,
             seen: front_sent_frames(),
             active: None,
-            active_pos: NO_WRITER_SLOT,
-            pending_head: NO_WRITER_SLOT,
-            pending_tail: NO_WRITER_SLOT,
+            active_pos: None,
+            pending_head: None,
+            pending_tail: None,
             started: false,
             is_head: false,
             queued: false,
@@ -305,9 +301,9 @@ fn front_writer_add_local(mut group: FrontGroup, id: u64, take client: core.Clie
             edge: None,
             seen: front_sent_frames(),
             active: None,
-            active_pos: NO_WRITER_SLOT,
-            pending_head: NO_WRITER_SLOT,
-            pending_tail: NO_WRITER_SLOT,
+            active_pos: None,
+            pending_head: None,
+            pending_tail: None,
             started: false,
             is_head: false,
             queued: false,
@@ -340,9 +336,9 @@ fn front_writer_add_write_leg(
             edge: None,
             seen: front_sent_frames(),
             active: None,
-            active_pos: NO_WRITER_SLOT,
-            pending_head: NO_WRITER_SLOT,
-            pending_tail: NO_WRITER_SLOT,
+            active_pos: None,
+            pending_head: None,
+            pending_tail: None,
             started: false,
             is_head: false,
             queued: false,
@@ -352,33 +348,37 @@ fn front_writer_add_write_leg(
     if let Some(take held) = front_writer_take_slot(mut group, slot) {
         let mut w = take held
         front_writer_mark_active(mut group, slot, mut w)
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
     }
     slot
 }
 
 fn front_writer_order_slot(
     mut group: FrontGroup,
+    id: u64,
     slot: u64,
     take order_in: ClientWriteOrder,
 ) -> bool {
     let Some(take held) = front_writer_take_slot(mut group, slot) else {
         return false
     }
+    if held.id != id {
+        group.writers.h1_writers[slot] = Some(take held)
+        return false
+    }
     let mut w = take held
     front_writer_push_pending(mut group, mut w, take order_in)
     front_writer_mark_active(mut group, slot, mut w)
-    front_writer_enqueue_slot(mut group, slot, mut w)
-    group.h1_writers[slot] = Some(take w)
+    front_writer_enqueue(mut group, mut w)
+    group.writers.h1_writers[slot] = Some(take w)
     true
 }
 
 fn front_writer_order(mut group: FrontGroup, id: u64, take order_in: ClientWriteOrder) -> bool {
-    let slot = front_writer_slot_raw(group, id)
-    if slot == NO_WRITER_SLOT {
+    let Some(slot) = front_writer_slot(group, id) else {
         return false
     }
-    front_writer_order_slot(mut group, slot, take order_in)
+    front_writer_order_slot(mut group, id, slot, take order_in)
 }
 
 fn front_writer_start_leg(
@@ -388,7 +388,9 @@ fn front_writer_start_leg(
     serial: u64,
     take port: Sender[FrontEvent],
 ) -> bool {
-    let slot = front_writer_slot_raw(group, id)
+    let Some(slot) = front_writer_slot(group, id) else {
+        return false
+    }
     let Some(take held) = front_writer_take_slot(mut group, slot) else {
         return false
     }
@@ -408,8 +410,8 @@ fn front_writer_start_leg(
     ))
     w.active = Some(take act)
     front_writer_mark_active(mut group, slot, mut w)
-    front_writer_enqueue_slot(mut group, slot, mut w)
-    group.h1_writers[slot] = Some(take w)
+    front_writer_enqueue(mut group, mut w)
+    group.writers.h1_writers[slot] = Some(take w)
     true
 }
 
@@ -419,7 +421,9 @@ fn front_writer_leg_order(
     serial: u64,
     take order_in: ClientWriteOrder,
 ) {
-    let slot = front_writer_slot_raw(group, id)
+    let Some(slot) = front_writer_slot(group, id) else {
+        return
+    }
     let Some(take held) = front_writer_take_slot(mut group, slot) else {
         return
     }
@@ -434,9 +438,9 @@ fn front_writer_leg_order(
     if matches_leg {
         front_writer_push_pending(mut group, mut w, take order_in)
         front_writer_mark_active(mut group, slot, mut w)
-        front_writer_enqueue_slot(mut group, slot, mut w)
+        front_writer_enqueue(mut group, mut w)
     }
-    group.h1_writers[slot] = Some(take w)
+    group.writers.h1_writers[slot] = Some(take w)
 }
 
 fn front_writer_leg_refuse(mut group: FrontGroup, id: u64, serial: u64, status: u16) {
@@ -447,17 +451,26 @@ fn front_writer_leg_closed(mut group: FrontGroup, id: u64, serial: u64) {
     front_writer_leg_order(mut group, id, serial, LegAborted)
 }
 
+fn front_writer_blocked(mut pool: FrontWriterPool, mut w: FrontConnWriter, blocked: bool) noalloc {
+    if w.blocked == blocked {
+        return
+    }
+    w.blocked = blocked
+    if blocked {
+        pool.blocked_writers += 1u64
+    } else {
+        pool.blocked_writers -= 1u64
+    }
+}
+
 fn front_writer_clear_blocked(mut group: FrontGroup, id: u64, mut w: FrontConnWriter) {
     if w.blocked {
         if let LocalClientWrite(_) = w.sink {
-            if let Some(mut shared) = group.shared {
-                let _ = host.shared_forget(mut shared, id | FRONT_LOCAL_WRITE_BIT)
+            if let Some(mut shared) = group.input.shared {
+                let _ = host.shared_forget(mut shared, front_key(SharedLocalWrite(id)))
             }
         }
-        w.blocked = false
-        if group.blocked_writers > 0u64 {
-            group.blocked_writers -= 1u64
-        }
+        front_writer_blocked(mut group.writers, mut w, false)
     }
 }
 
@@ -551,8 +564,10 @@ fn front_writer_binding_close(
     if w.blocked {
         match w.sink {
             SharedStreamWrite(served) => {
-                let probe = match group.shared {
-                    Some(mut shared) => host.shared_send(mut shared, h1_shared_key(id), b"", b""),
+                let probe = match group.input.shared {
+                    Some(
+                        mut shared,
+                    ) => host.shared_send(mut shared, front_key(SharedH1(id)), b"", b""),
                     None => Error(Denied),
                 }
                 match probe {
@@ -595,13 +610,15 @@ fn front_writer_guard_reply(
     verdict: Option[bool],
     out: Option[Sender[FrontIn]],
 ) -> bool waits {
-    let slot = front_writer_slot_raw(group, id)
+    let Some(slot) = front_writer_slot(group, id) else {
+        return true
+    }
     let Some(take held) = front_writer_take_slot(mut group, slot) else {
         return true
     }
     let mut w = take held
     let Some(take act_box) = replace(mut w.active, None) else {
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return true
     }
     let mut act = take act_box
@@ -612,7 +629,7 @@ fn front_writer_guard_reply(
         }
         if !ok_leg {
             w.active = Some(take act)
-            group.h1_writers[slot] = Some(take w)
+            group.writers.h1_writers[slot] = Some(take w)
             return true
         }
     }
@@ -620,7 +637,7 @@ fn front_writer_guard_reply(
         TaskUnit(session, release, take data, at, deadline, close_ms, GuardWaiting(_)),
     ) = replace(mut act.current, None) else {
         w.active = Some(take act)
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return true
     }
     let boundary = release.starts_frame && at == 0u64 && front_frame_boundary(w.seen)
@@ -693,11 +710,11 @@ fn front_writer_guard_reply(
     }
     w.active = Some(take act)
     if keep_open && healthy {
-        front_writer_enqueue_slot(mut group, slot, mut w)
-        group.h1_writers[slot] = Some(take w)
+        front_writer_enqueue(mut group, mut w)
+        group.writers.h1_writers[slot] = Some(take w)
         return true
     }
-    group.h1_writers[slot] = Some(take w)
+    group.writers.h1_writers[slot] = Some(take w)
     if !healthy {
         return false
     }
@@ -945,7 +962,7 @@ fn front_writer_begin_order(
             let finished = replace(mut act.leg, None)
             if let Some(take leg) = take finished {
                 let _ = map.update(
-                    mut group.connections,
+                    mut group.clients.connections,
                     id,
                     scoped fn(mut client: FrontConnection) {
                         front_conn_clear_away(mut client)
@@ -980,30 +997,30 @@ fn front_writer_turn_slot(
     let id = w.id
     w.queued = false
     if let WriteLegPending(_) = w.sink {
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return true
     }
     if let Some(
         (keep_open, healthy, more_work),
     ) = front_writer_fast_turn(mut group, id, mut w, out) {
         if !healthy {
-            group.h1_writers[slot] = Some(take w)
+            group.writers.h1_writers[slot] = Some(take w)
             return false
         }
         if !keep_open {
-            group.h1_writers[slot] = Some(take w)
+            group.writers.h1_writers[slot] = Some(take w)
             return h1_finish(mut group, id, out)
         }
         front_writer_maybe_idle(mut group, mut w)
-        if more_work && (option.is_some(w.active) || w.pending_head != NO_WRITER_SLOT) {
-            front_writer_enqueue_slot(mut group, slot, mut w)
+        if more_work && (option.is_some(w.active) || option.is_some(w.pending_head)) {
+            front_writer_enqueue(mut group, mut w)
         }
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return true
     }
-    if option.is_none(w.active) && w.pending_head == NO_WRITER_SLOT {
+    if option.is_none(w.active) && option.is_none(w.pending_head) {
         front_writer_maybe_idle(mut group, mut w)
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return true
     }
     let mut act = match replace(mut w.active, None) {
@@ -1233,45 +1250,50 @@ fn front_writer_turn_slot(
     let closed = act.closed
     w.active = Some(take act)
     if !healthy {
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return false
     }
     if !keep_open {
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         if closed {
             return front_close_flushed(mut group, id, out)
         }
         return h1_finish(mut group, id, out)
     }
     front_writer_maybe_idle(mut group, mut w)
-    if more_work && (option.is_some(w.active) || w.pending_head != NO_WRITER_SLOT) {
-        front_writer_enqueue_slot(mut group, slot, mut w)
+    if more_work && (option.is_some(w.active) || option.is_some(w.pending_head)) {
+        front_writer_enqueue(mut group, mut w)
     }
-    group.h1_writers[slot] = Some(take w)
+    group.writers.h1_writers[slot] = Some(take w)
     true
 }
 
 fn front_writer_pump(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> bool waits {
     let mut turns = 0u64
-    while turns < FRONT_WRITE_ROUND && group.write_ready_head < list.len(group.write_ready) {
-        let slot = group.write_ready[group.write_ready_head]
-        group.write_ready_head += 1u64
+    while turns < FRONT_WRITE_ROUND
+        && group.writers.write_ready_head < list.len(group.writers.write_ready) {
+        let id = group.writers.write_ready[group.writers.write_ready_head]
+        group.writers.write_ready_head += 1u64
         turns += 1u64
+        let Some(slot) = front_writer_slot(group, id) else {
+            continue
+        }
         if !front_writer_turn_slot(mut group, slot, out) {
             return false
         }
     }
-    if group.write_ready_head >= list.len(group.write_ready) {
-        list.clear(mut group.write_ready)
-        group.write_ready_head = 0u64
-        if group.active_writers == 0u64 && list.capacity(group.write_buf) > 8192u64 {
-            group.write_buf = list.new()
+    if group.writers.write_ready_head >= list.len(group.writers.write_ready) {
+        list.clear(mut group.writers.write_ready)
+        group.writers.write_ready_head = 0u64
+        if list.len(group.writers.active_writer_slots) == 0u64
+            && list.capacity(group.writers.write_buf) > 8192u64 {
+            group.writers.write_buf = list.new()
         }
     } else {
-        if group.write_ready_head >= 64u64
-            && group.write_ready_head * 2u64 >= list.len(group.write_ready) {
-            list.drop_prefix(mut group.write_ready, group.write_ready_head)
-            group.write_ready_head = 0u64
+        if group.writers.write_ready_head >= 64u64
+            && group.writers.write_ready_head * 2u64 >= list.len(group.writers.write_ready) {
+            list.drop_prefix(mut group.writers.write_ready, group.writers.write_ready_head)
+            group.writers.write_ready_head = 0u64
         }
         let _ = channel.try_send(group.events, SharedReady) // wake-only: a pending wake suffices
     }
@@ -1284,17 +1306,14 @@ fn front_writer_stream_writable(
     committed: u64,
     out: Option[Sender[FrontIn]],
 ) -> bool waits {
-    let slot = front_writer_slot_raw(group, id)
+    let Some(slot) = front_writer_slot(group, id) else {
+        return true
+    }
     let Some(take held) = front_writer_take_slot(mut group, slot) else {
         return true
     }
     let mut w = take held
-    if w.blocked {
-        w.blocked = false
-        if group.blocked_writers > 0u64 {
-            group.blocked_writers -= 1u64
-        }
-    }
+    front_writer_blocked(mut group.writers, mut w, false)
     if committed > 0u64 {
         w.sink = SharedStreamWrite(true)
     }
@@ -1317,21 +1336,21 @@ fn front_writer_stream_writable(
         }
     }
     if !healthy {
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return false
     }
     if !keep_open {
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         if closed {
             return front_close_flushed(mut group, id, out)
         }
         return h1_finish(mut group, id, out)
     }
     front_writer_maybe_idle(mut group, mut w)
-    if option.is_some(w.active) || w.pending_head != NO_WRITER_SLOT {
-        front_writer_enqueue_slot(mut group, slot, mut w)
+    if option.is_some(w.active) || option.is_some(w.pending_head) {
+        front_writer_enqueue(mut group, mut w)
     }
-    group.h1_writers[slot] = Some(take w)
+    group.writers.h1_writers[slot] = Some(take w)
     true
 }
 
@@ -1340,22 +1359,19 @@ fn front_writer_local_writable(
     id: u64,
     out: Option[Sender[FrontIn]],
 ) -> bool waits {
-    let key = id | FRONT_LOCAL_WRITE_BIT
-    if let Some(mut shared) = group.shared {
+    let key = front_key(SharedLocalWrite(id))
+    if let Some(mut shared) = group.input.shared {
         let _ = host.shared_forget(mut shared, key)
     }
-    let slot = front_writer_slot_raw(group, id)
+    let Some(slot) = front_writer_slot(group, id) else {
+        return true
+    }
     let Some(take held) = front_writer_take_slot(mut group, slot) else {
         return true
     }
     let mut w = take held
-    if w.blocked {
-        w.blocked = false
-        if group.blocked_writers > 0u64 {
-            group.blocked_writers -= 1u64
-        }
-    }
-    group.h1_writers[slot] = Some(take w)
+    front_writer_blocked(mut group.writers, mut w, false)
+    group.writers.h1_writers[slot] = Some(take w)
     front_writer_turn_slot(mut group, slot, out)
 }
 
@@ -1377,21 +1393,21 @@ fn front_writer_task_deadline(clock: Clock, task_now: FrontWriteTask) -> u64 noa
 }
 
 fn front_writer_slot_deadline(group: FrontGroup, slot: u64) -> u64 noalloc {
-    if slot >= list.len(group.h1_writers) {
-        return H1_NEVER_NS
+    if slot >= list.len(group.writers.h1_writers) {
+        return FRONT_NEVER_NS
     }
-    match view group.h1_writers[slot] {
+    match view group.writers.h1_writers[slot] {
         Some(w) => match view w.sink {
             WriteLegPending(state) => state.deadline,
             _ => match view w.active {
                 Some(act) => match view act.current {
                     Some(task_now) => front_writer_task_deadline(group.clock, task_now),
-                    None => H1_NEVER_NS,
+                    None => FRONT_NEVER_NS,
                 },
-                None => H1_NEVER_NS,
+                None => FRONT_NEVER_NS,
             },
         },
-        None => H1_NEVER_NS,
+        None => FRONT_NEVER_NS,
     }
 }
 
@@ -1399,13 +1415,13 @@ fn front_writer_deadlines(
     mut group: FrontGroup,
     out: Option[Sender[FrontIn]],
 ) -> Option[u64] waits {
-    if group.active_writers == 0u64 {
-        return Some(H1_NEVER_NS)
+    if list.len(group.writers.active_writer_slots) == 0u64 {
+        return Some(FRONT_NEVER_NS)
     }
     let now = host.mono_ns(group.clock)
-    let mut earliest = H1_NEVER_NS
+    let mut earliest = FRONT_NEVER_NS
     let mut due: List[u64] = list.new()
-    for slot in group.active_writer_slots {
+    for slot in group.writers.active_writer_slots {
         let d = front_writer_slot_deadline(group, slot)
         if d <= now {
             list.push(mut due, slot)
@@ -1417,8 +1433,8 @@ fn front_writer_deadlines(
         return Some(earliest)
     }
     for slot in due {
-        let pending_leg_id = if slot < list.len(group.h1_writers) {
-            match view group.h1_writers[slot] {
+        let pending_leg_id = if slot < list.len(group.writers.h1_writers) {
+            match view group.writers.h1_writers[slot] {
                 Some(w) => match view w.sink {
                     WriteLegPending(_) => Some(w.id),
                     _ => None,
@@ -1436,14 +1452,14 @@ fn front_writer_deadlines(
             return None
         }
     }
-    if group.write_ready_head < list.len(group.write_ready) {
+    if group.writers.write_ready_head < list.len(group.writers.write_ready) {
         if !front_writer_pump(mut group, out) {
             return None
         }
     }
-    let mut next_earliest = H1_NEVER_NS
-    if group.active_writers > 0u64 {
-        for slot in group.active_writer_slots {
+    let mut next_earliest = FRONT_NEVER_NS
+    if list.len(group.writers.active_writer_slots) > 0u64 {
+        for slot in group.writers.active_writer_slots {
             next_earliest = order.min(next_earliest, front_writer_slot_deadline(group, slot))
         }
     }
@@ -1459,21 +1475,12 @@ fn front_writer_remove_slot(mut group: FrontGroup, slot: u64, notify_leg: bool) 
     front_writer_clear_pending(mut group, mut w)
     front_writer_mark_idle(mut group, mut w)
     front_writer_free_slot(mut group, slot)
-    let FrontConnWriter(sink: take sink, active: take active, blocked, ..) = take w
-    if blocked {
-        if let LocalClientWrite(_) = sink {
-            if let Some(mut shared) = group.shared {
-                let _ = host.shared_forget(mut shared, id | FRONT_LOCAL_WRITE_BIT)
-            }
-        }
-        if group.blocked_writers > 0u64 {
-            group.blocked_writers -= 1u64
-        }
-    }
+    front_writer_clear_blocked(mut group, id, mut w)
+    let FrontConnWriter(sink: take sink, active: take active, ..) = take w
     match take sink {
         SharedStreamWrite(_) => {
-            if let Some(mut shared) = group.shared {
-                let _ = host.shared_remove_writer(mut shared, h1_shared_key(id))
+            if let Some(mut shared) = group.input.shared {
+                let _ = host.shared_remove_writer(mut shared, front_key(SharedH1(id)))
             }
         },
         LocalClientWrite(_) => {},
@@ -1492,15 +1499,14 @@ fn front_writer_remove_slot(mut group: FrontGroup, slot: u64, notify_leg: bool) 
 }
 
 fn front_writer_remove(mut group: FrontGroup, id: u64, notify_leg: bool) waits {
-    let slot = front_writer_slot_raw(group, id)
-    if slot == NO_WRITER_SLOT {
+    let Some(slot) = front_writer_slot(group, id) else {
         return
     }
     let _ = map.update(
-        mut group.connections,
+        mut group.clients.connections,
         id,
         scoped fn(mut client: FrontConnection) {
-            client.writer_slot = NO_WRITER_SLOT
+            client.writer_slot = None
         },
     )
     front_writer_remove_slot(mut group, slot, notify_leg)
@@ -1528,7 +1534,7 @@ fn front_local_dial_start(
         let _ = std.wsock.try_refuse(take dial, 503u16)
         return true
     }
-    if group.last_session >= FRONT_H1_READ_BIT - 1u64 {
+    if group.table.last_session >= FRONT_ID_MAX {
         let _ = std.wsock.try_refuse(take dial, 503u16)
         return false
     }
@@ -1541,17 +1547,22 @@ fn front_local_dial_start(
         },
         Error(_) => return false,
     }
-    group.last_session += 1u64
-    let session = group.last_session
+    group.table.last_session += 1u64
+    let session = group.table.last_session
     let slot = front_writer_add_local(mut group, id, take output)
     map.insert(
-        mut group.connections,
+        mut group.clients.connections,
         id,
-        FrontConnection(session: Some(session), outstanding: 0u64, writer_slot: slot, relay: None),
+        FrontConnection(
+            session: Some(session),
+            outstanding: 0u64,
+            writer_slot: Some(WriterSlot(slot)),
+            relay: None,
+        ),
     )
-    map.insert(mut group.sessions, session, id)
+    map.insert(mut group.table.sessions, session, id)
     map.insert(
-        mut group.local_dials,
+        mut group.clients.local_dials,
         id,
         LocalOpening(box
             .new(FrontLocalOpening(
@@ -1571,7 +1582,7 @@ fn front_local_dial_credit(
     grant: u64,
     out: Sender[FrontIn],
 ) -> bool waits {
-    let Some(take held) = map.remove(mut group.local_dials, id) else {
+    let Some(take held) = map.remove(mut group.clients.local_dials, id) else {
         return true
     }
     match take held {
@@ -1580,7 +1591,7 @@ fn front_local_dial_credit(
             if op.session == session {
                 op.credit = int.saturating_add(op.credit, grant)
             }
-            map.insert(mut group.local_dials, id, LocalOpening(box.new(take op)))
+            map.insert(mut group.clients.local_dials, id, LocalOpening(box.new(take op)))
             true
         },
         LocalUpgraded(s, take inbox, take buf, credit0, watched0) if s == session => {
@@ -1597,7 +1608,7 @@ fn front_local_dial_credit(
                 credit -= count
                 if !forward_front_part(mut group, session, take part, out) {
                     map.insert(
-                        mut group.local_dials,
+                        mut group.clients.local_dials,
                         id,
                         LocalUpgraded(s, take inbox, take buffered, credit, watched),
                     )
@@ -1605,7 +1616,7 @@ fn front_local_dial_credit(
                 }
             }
             if credit > 0u64 && list.len(buffered) == 0u64 && !watched {
-                let armed = match group.shared {
+                let armed = match group.input.shared {
                     Some(mut shared) => match host.shared_watch(mut shared, inbox, session) {
                         Ok(()) => true,
                         Error(_) => false,
@@ -1618,14 +1629,14 @@ fn front_local_dial_credit(
                 watched = true
             }
             map.insert(
-                mut group.local_dials,
+                mut group.clients.local_dials,
                 id,
                 LocalUpgraded(s, take inbox, take buffered, credit, watched),
             )
             true
         },
         take other => {
-            map.insert(mut group.local_dials, id, take other)
+            map.insert(mut group.clients.local_dials, id, take other)
             true
         },
     }
@@ -1638,7 +1649,7 @@ fn front_local_dial_accept(
     framed: bool,
     out: Sender[FrontIn],
 ) -> bool waits {
-    let Some(take held) = map.remove(mut group.local_dials, id) else {
+    let Some(take held) = map.remove(mut group.clients.local_dials, id) else {
         return true
     }
     let LocalOpening(take open_box) = take held else {
@@ -1668,7 +1679,7 @@ fn front_local_dial_accept(
     }
     let mut watched = false
     if credit > 0u64 {
-        let armed = match group.shared {
+        let armed = match group.input.shared {
             Some(mut shared) => match host.shared_watch(mut shared, inbox, session) {
                 Ok(()) => true,
                 Error(_) => false,
@@ -1681,7 +1692,7 @@ fn front_local_dial_accept(
         watched = true
     }
     map.insert(
-        mut group.local_dials,
+        mut group.clients.local_dials,
         id,
         LocalUpgraded(session, take inbox, list.new(), credit, watched),
     )
@@ -1696,13 +1707,13 @@ fn front_local_upgraded_ready(
     let Some(id) = front_connection_of(group, session) else {
         return true
     }
-    let Some(take held) = map.remove(mut group.local_dials, id) else {
+    let Some(take held) = map.remove(mut group.clients.local_dials, id) else {
         return true
     }
     let (s, take inbox, take buf, credit0) = match take held {
         LocalUpgraded(s, take inbox, take buf, credit0, _) => (s, take inbox, take buf, credit0),
         take other => {
-            map.insert(mut group.local_dials, id, take other)
+            map.insert(mut group.clients.local_dials, id, take other)
             return true
         },
     }
@@ -1727,7 +1738,7 @@ fn front_local_upgraded_ready(
         credit -= count
         if !forward_front_part(mut group, session, take part, out) {
             map.insert(
-                mut group.local_dials,
+                mut group.clients.local_dials,
                 id,
                 LocalUpgraded(s, take inbox, take buffered, credit, false),
             )
@@ -1736,7 +1747,7 @@ fn front_local_upgraded_ready(
     }
     let mut watched = false
     if credit > 0u64 && list.len(buffered) == 0u64 {
-        let armed = match group.shared {
+        let armed = match group.input.shared {
             Some(mut shared) => match host.shared_watch(mut shared, inbox, session) {
                 Ok(()) => true,
                 Error(_) => false,
@@ -1749,7 +1760,7 @@ fn front_local_upgraded_ready(
         watched = true
     }
     map.insert(
-        mut group.local_dials,
+        mut group.clients.local_dials,
         id,
         LocalUpgraded(s, take inbox, take buffered, credit, watched),
     )
@@ -1757,10 +1768,10 @@ fn front_local_upgraded_ready(
 }
 
 fn front_local_dial_remove(mut group: FrontGroup, id: u64) {
-    if let Some(take held) = map.remove(mut group.local_dials, id) {
+    if let Some(take held) = map.remove(mut group.clients.local_dials, id) {
         if let LocalUpgraded(session, take inbox, _, _, watched) = take held {
             if watched {
-                if let Some(mut shared) = group.shared {
+                if let Some(mut shared) = group.input.shared {
                     let _ = host.shared_forget(mut shared, session)
                 }
             }
@@ -1832,7 +1843,9 @@ fn front_write_leg_credential(
     take credential: Bytes,
     out: Sender[FrontIn],
 ) -> bool waits {
-    let slot = front_writer_slot_raw(group, id)
+    let Some(slot) = front_writer_slot(group, id) else {
+        return true
+    }
     let Some(take held) = front_writer_take_slot(mut group, slot) else {
         return true
     }
@@ -1841,18 +1854,18 @@ fn front_write_leg_credential(
         WriteLegPending(take boxed) => box.unbox(take boxed),
         take other => {
             w.sink = take other
-            group.h1_writers[slot] = Some(take w)
+            group.writers.h1_writers[slot] = Some(take w)
             return finish_front_client(mut group, id, out)
         },
     }
     let Some(take routing) = replace(mut state.routing, None) else {
         w.sink = WriteLegPending(box.new(take state))
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return finish_front_client(mut group, id, out)
     }
     let Some(take back) = replace(mut state.back, None) else {
         w.sink = WriteLegPending(box.new(take state))
-        group.h1_writers[slot] = Some(take w)
+        group.writers.h1_writers[slot] = Some(take w)
         return finish_front_client(mut group, id, out)
     }
     let job = WriteLegDialJob(
@@ -1869,12 +1882,12 @@ fn front_write_leg_credential(
         Ok(take resolver) => {
             state.resolver = Some(take resolver)
             w.sink = WriteLegPending(box.new(take state))
-            group.h1_writers[slot] = Some(take w)
+            group.writers.h1_writers[slot] = Some(take w)
             true
         },
         Error(_) => {
             w.sink = WriteLegPending(box.new(take state))
-            group.h1_writers[slot] = Some(take w)
+            group.writers.h1_writers[slot] = Some(take w)
             finish_front_client(mut group, id, out)
         },
     }
@@ -1888,7 +1901,9 @@ fn front_write_leg_ready(
     take to_opt: Option[core.Client[Bytes]],
     out: Sender[FrontIn],
 ) -> bool waits {
-    let slot = front_writer_slot_raw(group, id)
+    let Some(slot) = front_writer_slot(group, id) else {
+        return true
+    }
     let Some(take held) = front_writer_take_slot(mut group, slot) else {
         return true
     }
@@ -1900,7 +1915,7 @@ fn front_write_leg_ready(
         WriteLegPending(take boxed) => box.unbox(take boxed),
         take other => {
             w.sink = take other
-            group.h1_writers[slot] = Some(take w)
+            group.writers.h1_writers[slot] = Some(take w)
             return true
         },
     }
@@ -1914,20 +1929,20 @@ fn front_write_leg_ready(
         front_writer_mark_idle(mut group, mut w)
         front_writer_free_slot(mut group, slot)
         let _ = map.update(
-            mut group.connections,
+            mut group.clients.connections,
             id,
             scoped fn(mut client: FrontConnection) {
-                client.writer_slot = NO_WRITER_SLOT
+                client.writer_slot = None
             },
         )
         return finish_front_client(mut group, id, out)
     }
     w.sink = LocalClientWrite(take to)
     front_writer_maybe_idle(mut group, mut w)
-    if option.is_some(w.active) || w.pending_head != NO_WRITER_SLOT {
-        front_writer_enqueue_slot(mut group, slot, mut w)
+    if option.is_some(w.active) || option.is_some(w.pending_head) {
+        front_writer_enqueue(mut group, mut w)
     }
-    group.h1_writers[slot] = Some(take w)
+    group.writers.h1_writers[slot] = Some(take w)
     front_send(mut group, out, Written(session, received))
 }
 
@@ -1946,10 +1961,10 @@ fn front_abort_session(
         return false
     }
     {
-        let Some(client) = map.get(group.connections, connection) else {
+        let Some(client) = map.get(group.clients.connections, connection) else {
             return false
         }
-        if client.session != Some(session) || client.writer_slot == NO_WRITER_SLOT {
+        if client.session != Some(session) || option.is_none(client.writer_slot) {
             return false
         }
         if let Some(relay) = view client.relay {
@@ -1973,7 +1988,9 @@ fn front_abort_session(
 }
 
 fn front_abort_origin(mut group: FrontGroup, connection: u64) -> bool {
-    let slot = front_writer_slot_raw(group, connection)
+    let Some(slot) = front_writer_slot(group, connection) else {
+        return false
+    }
     let Some(take held_writer) = front_writer_take_slot(mut group, slot) else {
         return false
     }
@@ -1982,8 +1999,10 @@ fn front_abort_origin(mut group: FrontGroup, connection: u64) -> bool {
     front_writer_mark_idle(mut group, mut writer)
     front_writer_clear_blocked(mut group, connection, mut writer)
     writer.active = None
-    let aborted = match group.shared {
-        Some(mut shared) => match host.shared_abort_writer(mut shared, h1_shared_key(connection)) {
+    let aborted = match group.input.shared {
+        Some(
+            mut shared,
+        ) => match host.shared_abort_writer(mut shared, front_key(SharedH1(connection))) {
             Ok(()) => true,
             Error(_) => false,
         },
@@ -1992,7 +2011,7 @@ fn front_abort_origin(mut group: FrontGroup, connection: u64) -> bool {
     if aborted {
         front_writer_free_slot(mut group, slot)
     } else {
-        group.h1_writers[slot] = Some(take writer)
+        group.writers.h1_writers[slot] = Some(take writer)
     }
     aborted
 }

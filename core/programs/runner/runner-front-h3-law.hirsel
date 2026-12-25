@@ -3055,22 +3055,6 @@ fn front_h3_refused_destination_starves_no_other_client(
     Ok(())
 }
 
-fn h3_law_udp_io_raced(
-    take io0: H3UdpIo,
-    seen: u64,
-    take cmd: Result[H3UdpCmd, ReceiveError],
-) waits {
-    let mut io = take io0
-    if h3_udp_io_turn(mut io, seen, take cmd) {
-        h3_udp_io_run(take io)
-    }
-}
-
-// Bug caught: the UDP task reading the doorbell tick after it found the command queue
-// empty. A send queued in that gap has already moved the tick, so the idle receive waits
-// for a tick that never comes and the send sits until the next inbound datagram. The law
-// takes the loop's first turn by hand with exactly that interleaving; no datagram is sent
-// to the task's socket, so only the doorbell can release the send.
 @test
 fn front_h3_udp_send_queued_at_empty_poll_leaves_without_ingress(
     tasks: Tasks,
@@ -3089,43 +3073,72 @@ fn front_h3_udp_send_queued_at_empty_poll_leaves_without_ingress(
     let mut peer = take peer0
     let (interrupt, take hand0) = provide.clock(0u64, 0u64)
     let mut hand = take hand0
-    let (cmd_tx, take cmd_rx): (Sender[H3UdpCmd], Receiver[H3UdpCmd]) = channel.new(4u64)
     let (
-        inbox_tx,
-        take inbox_rx,
-    ): (Sender[H3FrontInbox], Receiver[H3FrontInbox]) = channel.new(4u64)
-    let io = h3_udp_io_open(H3UdpIoJob(
-        socket: take sock,
-        clock,
-        interrupt,
-        commands: take cmd_rx,
-        inbox: inbox_tx,
-        max_mtu: 1200u16,
-    ))
-    let seen = host.mono_ns(interrupt)
-    let cmd = channel.try_receive(io.commands)
-    let Error(Empty) = cmd else {
-        return Error("the command queue was not empty before the race")
+        cmd_tx,
+        take cmd_rx,
+    ): (Sender[(H3Socket, u64)], Receiver[(H3Socket, u64)]) = channel.new(1u64)
+    let (
+        back,
+        rx,
+    ): (
+        Sender[(H3Socket, Result[u64, NetError], u64)],
+        Receiver[(H3Socket, Result[u64, NetError], u64)],
+    ) = channel.new(1u64)
+    let (inbox_tx, _inbox_rx): (Sender[H3FrontInbox], Receiver[H3FrontInbox]) = channel.new(4u64)
+    let io = H3Socket(
+        sock: take sock,
+        data: list.with_capacity(1280u64),
+        packets: list.with_capacity(1u64),
+    )
+    result.unwrap(channel.try_send(cmd_tx, (take io, 1u64)))
+    core.clock.advance_to(mut hand, 1u64)
+    let driver = task.spawn(
+        tasks,
+        bytes 262144u64,
+        H3UdpWait(
+            clock,
+            interrupt,
+            commands: take cmd_rx,
+            returned: take back,
+            inbox: take inbox_tx,
+        ),
+        h3_udp_wait,
+    )
+    let until = At(clock, host.mono_ns(clock) + 1000000000u64)
+    let Ok((take returned, Error(TimedOut), _)) = channel.receive_until(rx, until) else {
+        return Error("the idle receive missed the send interrupt")
     }
+    let mut local = take returned
     let payload = string.as_bytes("raced")
     let mut tx: List[UdpTx] = list.with_capacity(1u64)
     list.push(mut tx, UdpTx(to: peer_addr, at: 0u64, len: list.len(payload), ecn: 0u8, dscp: 0u8))
-    // h3_send_udp_cmd's order: enqueue, then ring the doorbell.
-    result.unwrap(channel.try_send(cmd_tx, H3UdpSend(clone(payload), take tx, 0u64)))
-    core.clock.advance_to(mut hand, 1u64)
-    let driver = task.spawn(tasks, bytes 262144u64, take io, seen, take cmd, h3_law_udp_io_raced)
+    let _ = result.unwrap(host.udp_send(mut local.sock, payload, tx, until))
     let mut buf: Bytes = list.with_capacity(64u64)
     let mut pkts: List[UdpPacket] = list.with_capacity(1u64)
-    let until = At(clock, host.mono_ns(clock) + 1000000000u64)
     let got = host.udp_recv(mut peer, mut buf, mut pkts, until)
-    let _ = channel.try_send(cmd_tx, H3UdpStop)
-    core.clock.advance_to(mut hand, 2u64)
+    drop(take cmd_tx)
     let _ = task.join(take driver)
-    let _ = take inbox_rx
     h3_sim_env_stop(take env)
     match got {
         Ok(1u64) if buf == payload => Ok(()),
         Error(TimedOut) => Error("the queued send waited for an inbound datagram"),
         _ => Error("the peer did not receive exactly the queued datagram"),
     }
+}
+
+@test
+fn front_h3_pacing_only_commits_the_due_prefix() {
+    let to = std.net.localhost(443u16)
+    let flight: List[
+        quic.Output,
+    ] = [
+        Transmit(to, at: 0u64, len: 8u64, ecn: 0u8, send_at: 4u64),
+        Transmit(to, at: 8u64, len: 8u64, ecn: 0u8, send_at: 40u64),
+    ]
+    let mut due: List[UdpTx] = list.new()
+    assert(h3_due_packets(flight, mut due, 5u64) == Some(40u64))
+    assert(list.len(due) == 1u64)
+    let UdpTx(at: at, ..) = due[0u64]
+    assert(at == 0u64)
+    assert(h3_due_packets(flight, mut due, 40u64) == None && list.len(due) == 2u64)
 }

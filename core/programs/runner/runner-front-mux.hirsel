@@ -158,44 +158,6 @@ fn mux_peer_sinks(take peer: MuxPeer) -> (ClientReadSink, ClientWriteSink) {
     }
 }
 
-type MuxResolveTarget: send =
-    ResolveH2(u64, u32, Sender[FrontEvent])
-    | ResolveH3(u64, u32, u64, Sender[H3FrontInbox])
-
-type MuxResolveJob: send {
-    target: MuxResolveTarget,
-    key: Bytes,
-    routing: Option[FrontRouting],
-    clock: Clock,
-    timeout_ms: u64,
-}
-
-fn front_mux_resolve_place_task(take job: MuxResolveJob) waits {
-    let MuxResolveJob(
-        target: take target,
-        key: take key,
-        routing: take routing,
-        clock,
-        timeout_ms,
-    ) = take job
-    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), timeout_ms))
-    let (origin, take answer) = resolve_front_place(routing, take key, None, until)
-    match take target {
-        ResolveH2(conn_id, stream_id, take owner) => {
-            let _ = channel.send(
-                owner,
-                H2Cmd(conn_id, H2PlaceFound(stream_id, origin, take answer)),
-            )
-        },
-        ResolveH3(serial, conn_id, stream_id, take inbox) => {
-            let _ = channel.send(
-                inbox,
-                H3PlaceFound(serial, conn_id, stream_id, origin, take answer),
-            )
-        },
-    }
-}
-
 fn front_mux_append_u16_decimal(mut out: Bytes, v: u16) {
     let mut s = string.with_capacity(5u64)
     string.push(mut s, "\((int.widen(v): u64))")
@@ -226,14 +188,22 @@ fn front_mux_drop_buf(mut buf: Bytes, n: u64) {
     }
 }
 
+fn front_take_bytes(mut buf: Bytes, count: u64) -> Bytes {
+    if count == list.len(buf) {
+        return replace(mut buf, list.new())
+    }
+    let part: Bytes = clone(list.slice(buf, 0u64, count))
+    list.drop_prefix(mut buf, count)
+    take part
+}
+
 fn front_mux_pop_req_slice(mut buf: Bytes, mut credit: u64) -> Option[(Bytes, u64)] {
     let n = list.len(buf)
     if n == 0u64 || credit == 0u64 {
         return None
     }
     let take_n = order.min(n, credit)
-    let part: Bytes = clone(list.slice(buf, 0u64, take_n))
-    front_mux_drop_buf(mut buf, take_n)
+    let part = front_take_bytes(mut buf, take_n)
     credit -= take_n
     Some((take part, take_n))
 }
@@ -292,6 +262,7 @@ fn front_mux_strip_head_prefix(method: Bytes, take head: Bytes, prefix: u64) -> 
 }
 
 type MuxParsedRequest {
+    fields: std.http1.Head,
     trace: Option[std.telemetry.Context],
     method: Bytes,
     path: Bytes,
@@ -304,6 +275,7 @@ type MuxParsedRequest {
 }
 
 type MuxReqAccum {
+    fields: std.http1.Head,
     authority: Option[Bytes],
     has_host: bool,
     has_content_length: bool,
@@ -317,18 +289,90 @@ type MuxReqAccum {
     head: Bytes,
 }
 
-fn front_mux_req_accum(method: Bytes, path: Bytes, take authority: Option[Bytes]) -> MuxReqAccum {
+fn mux_header(
+    mut raw: Bytes,
+    mut fields: std.http1.Head,
+    name: Bytes,
+    value: Bytes,
+) -> Result[(), u16] {
+    if fields.count >= 64u64 || !std.http1.valid_field(name, value) {
+        return Error(400u16)
+    }
+    let at = list.len(raw)
+    let nm = std.http1.Span(start: at, end: at + list.len(name))
+    let start = nm.end + 2u64
+    let val = std.http1.Span(start, end: start + list.len(value))
+    if val.end + 4u64 > std.http1.HEAD_MAX {
+        return Error(400u16)
+    }
+    match std.http_connection_fields.request_field(name) {
+        HostField => {
+            if fields.rules.host.end != 0u64 || !std.http_connection_fields.valid_authority(value) {
+                return Error(400u16)
+            }
+            fields.rules.host = val
+        },
+        LengthField => {
+            fields.rules.framing.lengths += 1u64
+            fields.rules.framing.length = val
+        },
+        EncodingField => {
+            fields.rules.framing.encoding_fields |= int.wrapping_shl(1u64, int.narrow(fields.count))
+        },
+        ExpectField => {
+            if fields.rules.expect || !std.http1.equal_ascii(value, b"100-continue") {
+                fields.rules.refused = 417u16
+            }
+            fields.rules.expect = true
+        },
+        ConnectionField | UpgradeField => return Error(400u16),
+        _ => {},
+    }
+    fields.fields[fields.count] = std.http1.Header(name: nm, value: val)
+    fields.count += 1u64
+    list.append(mut raw, name)
+    list.append(mut raw, b": ")
+    list.append(mut raw, value)
+    list.append(mut raw, b"\r\n")
+    Ok(())
+}
+
+fn front_mux_req_accum(
+    method: Bytes,
+    path: Bytes,
+    take authority: Option[Bytes],
+) -> Result[MuxReqAccum, u16] {
+    if method == b"CONNECT" {
+        return Error(501u16)
+    }
+    if list.is_empty(method) || list.is_empty(path) || !string.is_utf8(path) {
+        return Error(400u16)
+    }
+    for ch in method {
+        if !std.http1.token(ch) {
+            return Error(400u16)
+        }
+    }
+    for ch in path {
+        if ch < 33u8 || ch == 127u8 {
+            return Error(400u16)
+        }
+    }
+    let mut fields = std.http1.head()
+    fields.method = std.http1.Span(start: 0u64, end: list.len(method))
+    let start = list.len(method) + 1u64
+    fields.target = std.http1.Span(start, end: start + list.len(path))
+    fields.version = 1u8
     let mut head: Bytes = list.with_capacity(512u64)
     list.append(mut head, method)
     list.push(mut head, b' ')
     list.append(mut head, path)
     list.append(mut head, b" HTTP/1.1\r\n")
     if let Some(auth) = view authority {
-        list.append(mut head, b"host: ")
-        list.append(mut head, auth)
-        list.append(mut head, b"\r\n")
+        mux_header(mut head, mut fields, b"host", auth)?
     }
-    MuxReqAccum(
+    Ok(MuxReqAccum(
+        fields: take fields,
         authority: take authority,
         has_host: false,
         has_content_length: false,
@@ -340,7 +384,7 @@ fn front_mux_req_accum(method: Bytes, path: Bytes, take authority: Option[Bytes]
         dynamic: std.http1.dynamic_request(),
         cookie_joined: list.new(),
         head: take head,
-    )
+    ))
 }
 
 fn front_mux_req_field(mut acc: MuxReqAccum, nm: Bytes, val: Bytes) -> Result[(), u16] {
@@ -382,11 +426,7 @@ fn front_mux_req_field(mut acc: MuxReqAccum, nm: Bytes, val: Bytes) -> Result[()
         list.append(mut acc.cookie_joined, val)
         return Ok(())
     }
-    list.append(mut acc.head, nm)
-    list.append(mut acc.head, b": ")
-    list.append(mut acc.head, val)
-    list.append(mut acc.head, b"\r\n")
-    Ok(())
+    mux_header(mut acc.head, mut acc.fields, nm, val)
 }
 
 fn front_mux_req_finish(
@@ -395,13 +435,11 @@ fn front_mux_req_finish(
     take path: Bytes,
     end_stream: bool,
 ) -> Result[MuxParsedRequest, u16] {
-    if method == b"CONNECT" {
-        return Error(501u16)
-    }
     if !acc.has_host && option.is_none(acc.authority) {
         return Error(400u16)
     }
     let MuxReqAccum(
+        fields: take parsed,
         authority: take authority,
         has_host: _,
         has_content_length,
@@ -414,22 +452,23 @@ fn front_mux_req_finish(
         cookie_joined: take cookie_joined,
         head: take built,
     ) = take acc
+    let mut fields = take parsed
     let mut head = take built
     if list.len(cookie_joined) > 0u64 {
-        list.append(mut head, b"cookie: ")
-        list.append(mut head, cookie_joined)
-        list.append(mut head, b"\r\n")
+        mux_header(mut head, mut fields, b"cookie", cookie_joined)?
     }
     if !end_stream && !has_content_length {
-        list.append(mut head, b"transfer-encoding: chunked\r\n")
+        mux_header(mut head, mut fields, b"transfer-encoding", b"chunked")?
     }
     list.append(mut head, b"\r\n")
+    fields.end = list.len(head)
     let priority_header: Option[Bytes] = if has_priority {
         Some(take priority_combined)
     } else {
         None
     }
     Ok(MuxParsedRequest(
+        fields: take fields,
         trace,
         method: take method,
         path: take path,
@@ -447,20 +486,13 @@ fn front_mux_select_request(
     peer: Addr,
     clock: Clock,
     routing: Option[FrontRouting],
-    mut req: MuxParsedRequest,
+    req: MuxParsedRequest,
 ) -> Result[EdgeRequestPolicy, u16] waits {
-    let mut head = std.http1.head()
-    if std.http1.request(req.http1_head, mut head) != Complete {
-        return Error(400u16)
-    }
-    let selected = edge_request_policy(binding, req.http1_head, head, peer, clock, routing)?
+    let selected = edge_request_policy(binding, req.http1_head, req.fields, peer, clock, routing)?
     if let EdgeBirth(_) = selected.target {
         if option.is_none(req.authority) {
             return Error(400u16)
         }
-    }
-    if edge_request_headers(mut req.http1_head, mut head, selected) == HeadRefused {
-        return Error(400u16)
     }
     Ok(take selected)
 }
@@ -737,7 +769,7 @@ fn front_mux_consume_response(
                         let mut reply = front_decide_reply(coding, origin, eligible, sent, true)
                         // A HEAD reply carries the encoded head and no body, so needs no encoder.
                         if front_reply_encodes(reply) && !empty_body {
-                            if active_gzip == 0u32 && option.is_none(gzip_slot) {
+                            if active_gzip < 4u32 && option.is_none(gzip_slot) {
                                 if let Some(take encoder) = front_gzip() {
                                     gzip_slot = Some(box.new(take encoder))
                                     active_gzip += 1u32

@@ -198,19 +198,6 @@ fn front_hot_session_starves_neither_a_cold_one_nor_a_deadline(
     }
 }
 
-fn mux_law_check_h2_order(conn: H2FrontConn) -> Result[(), String] {
-    if list.len(conn.stream_order) != map.len(conn.streams) {
-        return Error("stream_order length diverged from streams map")
-    }
-    for (sid, s) in conn.streams {
-        let idx: u64 = int.widen(s.order_idx)
-        if idx >= list.len(conn.stream_order) || conn.stream_order[idx] != sid {
-            return Error("stream order_idx mismatch after swap-remove")
-        }
-    }
-    Ok(())
-}
-
 // A gzip-accepting request whose reply carries `secrecy`.
 fn mux_law_gzip_coding(secrecy: std.http1.Secrecy) -> FrontCoding {
     let mut request = std.http1.dynamic_request()
@@ -243,19 +230,21 @@ fn front_mux_active_gzip_and_swap_remove_invariants() -> Result[(), String] {
         queued: false,
         receipts: None,
         streams: map.new(),
-        stream_order: list.new(),
+        blocked_data: std.set.new(),
+        stream_wake: FRONT_NEVER_NS,
+        out_pos: 0u64,
         connection_id: 1u64,
         peer: std.net.localhost(0u16),
-        tick_at: H2_NEVER_NS,
-        settings_at: H2_NEVER_NS,
-        idle_at: H2_NEVER_NS,
-        retry_at: H2_NEVER_NS,
+        tick_at: FRONT_NEVER_NS,
+        settings_at: FRONT_NEVER_NS,
+        idle_at: FRONT_NEVER_NS,
+        retry_at: FRONT_NEVER_NS,
         acked: false,
         roomy: false,
         headers_moved: false,
-        req_flush_pending: false,
-        aborts_owed: false,
-        head_deadline: H2_NEVER_NS,
+        blocked_reqs: std.set.new(),
+        owed_aborts: map.new(),
+        head_deadline: FRONT_NEVER_NS,
         stop_phase: NotStopping,
         eof: false,
         active_gzip: 0u32,
@@ -279,20 +268,14 @@ fn front_mux_active_gzip_and_swap_remove_invariants() -> Result[(), String] {
     for i in 0 .. 8u64 {
         let sid: u32 = int.narrow(i * 2u64 + 1u64)
         let s = h2_new_stream(
-            None,
             sid,
-            StreamActive,
+            StreamActive(h2_local_leg(conn.connection_id, sid, ev_tx), None),
             false,
             false,
             true,
-            list.new(),
-            Some(channel.sender(ev_tx)),
-            None,
             mux_law_gzip_coding(std.http1.SecretFree),
-            false,
         )
         h2_insert_stream(mut conn, take s)
-        mux_law_check_h2_order(conn)?
     }
     let head_1024 = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\n"
     let Some(take s1_box) = map.remove(mut conn.streams, 1u32) else {
@@ -320,11 +303,11 @@ fn front_mux_active_gzip_and_swap_remove_invariants() -> Result[(), String] {
         None => false,
     }
     map.insert(mut conn.streams, 3u32, box.new(take s3))
-    if s3_has_gz || conn.active_gzip != 1u32 {
-        return Error("concurrent stream 3 should not allocate second gzip encoder")
+    if !s3_has_gz || conn.active_gzip != 2u32 {
+        return Error("concurrent streams did not both acquire gzip")
     }
     h2_on_wire_reset(mut conn, mut pool, channel.sender(ev_tx), 1u32)
-    if conn.active_gzip != 0u32 {
+    if conn.active_gzip != 1u32 {
         return Error("active_gzip leaked after stream 1 wire reset")
     }
     let Some(take s5_box) = map.remove(mut conn.streams, 5u32) else {
@@ -335,7 +318,7 @@ fn front_mux_active_gzip_and_swap_remove_invariants() -> Result[(), String] {
         .is_some(h2_consume_place_response(mut conn, mut pool, mut scratch, mut s5, head_1024)) {
         return Error("stream 5 header consume failed")
     }
-    if conn.active_gzip != 1u32 {
+    if conn.active_gzip != 2u32 {
         return Error("stream 5 did not acquire gzip after stream 1 reset")
     }
     let mut body_1024: Bytes = list.with_capacity(1024u64)
@@ -345,8 +328,8 @@ fn front_mux_active_gzip_and_swap_remove_invariants() -> Result[(), String] {
         return Error("stream 5 body consume failed")
     }
     map.insert(mut conn.streams, 5u32, box.new(take s5))
-    if conn.active_gzip != 0u32 {
-        return Error("active_gzip did not return to 0 after stream 5 completion")
+    if conn.active_gzip != 1u32 {
+        return Error("stream 5 did not release its own encoder")
     }
     let mut err_phase = MuxRespHeading(None)
     let mut err_buf: Bytes = list.new()
@@ -399,17 +382,26 @@ fn front_mux_active_gzip_and_swap_remove_invariants() -> Result[(), String] {
         return Error("active_gzip leaked on truncated body EOF")
     }
     let written = list.len(conn.out)
-    h2_finish_place_stream(mut conn, mut pool, mut scratch, 7u32, MuxLegDone, H2_NEVER_NS)
+    h2_finish_place_stream(mut conn, mut pool, mut scratch, 7u32, MuxLegDone, FRONT_NEVER_NS)
     let Some(reply) = map.get(conn.streams, 7u32) else {
         return Error("pre-header leg completed without an H2 reply")
     }
-    assert(list.len(conn.out) > written && reply.state == StreamDirect)
+    assert(list.len(conn.out) > written)
+    let StreamDirect = view reply.state else {
+        return Error("missing direct reply")
+    }
     assert(h2_stream_send_len(reply) == list.len(b"{\"outcome\":\"in_doubt\"}"))
+    assert(h2.engine.peek_scheduled(conn.c, pool) == Some(7u32))
+    assert(h2_pump_conn(mut conn, mut pool, cfg.out_max))
+    assert(!map.contains(conn.streams, 7u32))
+    assert(h2.engine.peek_scheduled(conn.c, pool) == None)
     for sid in [7u32, 1u32, 15u32, 9u32, 3u32, 13u32, 5u32, 11u32] {
         h2_retire_stream(mut conn, mut pool, sid)
-        mux_law_check_h2_order(conn)?
+        if map.contains(conn.streams, sid) || h2.engine.peek_scheduled(conn.c, pool) == Some(sid) {
+            return Error("retired stream still eligible for DATA")
+        }
     }
-    if list.len(conn.stream_order) != 0u64 || map.len(conn.streams) != 0u64 {
+    if conn.active_gzip != 0u32 || map.len(conn.streams) != 0u64 {
         return Error("streams not empty after retiring all 8 streams")
     }
     h2.engine.discard_streams(mut conn.c, mut pool)
@@ -758,8 +750,8 @@ fn front_flat_writer_fifo_and_same_turn_join(
     let addr = std.net.localhost(80u16)
     let (_, take w_a) = net.split(result.unwrap(host.connect(network, addr, until)))
     let (_, take w_b) = net.split(result.unwrap(host.connect(network, addr, until)))
-    group.last_connection = 2u64
-    group.last_session = 2u64
+    group.clients.last_connection = 2u64
+    group.table.last_session = 2u64
     let Some(slot_a) = front_writer_add_stream(mut group, 1u64, take w_a, None, None) else {
         return Error("failed to register stream writer A")
     }
@@ -767,19 +759,32 @@ fn front_flat_writer_fifo_and_same_turn_join(
         return Error("failed to register stream writer B")
     }
     map.insert(
-        mut group.connections,
+        mut group.clients.connections,
         1u64,
-        FrontConnection(session: Some(1u64), outstanding: 0u64, writer_slot: slot_a, relay: None),
+        FrontConnection(
+            session: Some(1u64),
+            outstanding: 0u64,
+            writer_slot: Some(WriterSlot(slot_a)),
+            relay: None,
+        ),
     )
     map.insert(
-        mut group.connections,
+        mut group.clients.connections,
         2u64,
-        FrontConnection(session: Some(2u64), outstanding: 0u64, writer_slot: slot_b, relay: None),
+        FrontConnection(
+            session: Some(2u64),
+            outstanding: 0u64,
+            writer_slot: Some(WriterSlot(slot_b)),
+            relay: None,
+        ),
     )
-    map.insert(mut group.sessions, 1u64, 1u64)
-    map.insert(mut group.sessions, 2u64, 2u64)
+    map.insert(mut group.table.sessions, 1u64, 1u64)
+    map.insert(mut group.table.sessions, 2u64, 2u64)
     let rel = FrontRelease(auth_end: None, guarded: false, starts_frame: true)
 
+    if front_writer_order_slot(mut group, 1u64, slot_b, WriteUnit(1u64, rel, b"wrong", 1000u64)) {
+        return Error("stale writer slot accepted a different connection")
+    }
     let lone = b"\x82\x02A0"
     if !front_writer_order(mut group, 1u64, WriteUnit(1u64, rel, clone(lone), 1000u64)) {
         return Error("failed to queue lone unit")
@@ -797,7 +802,7 @@ fn front_flat_writer_fifo_and_same_turn_join(
     let Ok(Sent(1u64)) = channel.try_receive(reports) else {
         return Error("lone unit did not emit Sent(1)")
     }
-    if group.active_writers != 0u64 {
+    if list.len(group.writers.active_writer_slots) != 0u64 {
         return Error("lone unit left writer active after completion")
     }
 
@@ -845,7 +850,7 @@ fn front_flat_writer_fifo_and_same_turn_join(
     if sends_b != 1u64 || got_b != expect_b {
         return Error("socket B did not join same-turn frames in strict FIFO order in 1 Send")
     }
-    while group.blocked_writers > 0u64 {
+    while group.writers.blocked_writers > 0u64 {
         front_join_drain_wakes(mut group, noted, out, until)?
     }
     let mut sent_a = 0u64
@@ -861,7 +866,7 @@ fn front_flat_writer_fifo_and_same_turn_join(
             _ => return Error("unexpected report after interleaved join"),
         }
     }
-    if sent_a != 3u64 || sent_b != 2u64 || group.active_writers != 0u64 {
+    if sent_a != 3u64 || sent_b != 2u64 || list.len(group.writers.active_writer_slots) != 0u64 {
         return Error("missing Sent receipts or leaked active_writers after interleaved join")
     }
 
@@ -908,7 +913,9 @@ fn front_flat_writer_fifo_and_same_turn_join(
     }
     let mut joined_parts: Bytes = take part1
     list.append(mut joined_parts, part2)
-    if end_sent != 2u64 || joined_parts != expect_a || group.active_writers != 0u64 {
+    if end_sent != 2u64
+        || joined_parts != expect_a
+        || list.len(group.writers.active_writer_slots) != 0u64 {
         return Error("partial-commit suffix duplicated/dropped bytes or miscounted Sent")
     }
 
@@ -923,14 +930,17 @@ fn front_flat_writer_fifo_and_same_turn_join(
     }
     assert(prefix == b"\x82\x02")
     front_join_drain_wakes(mut group, noted, out, until)?
-    assert(group.active_writers != 0u64)
+    assert(list.len(group.writers.active_writer_slots) != 0u64)
     assert(!front_abort_session(mut group, 2u64, 1u64, out))
     assert(!front_abort_session(mut group, 1u64, 1u64, out))
     assert(option.is_none(front_connection_of(group, 1u64)))
     if let Ok(_) = channel.try_receive(reports) {
         return Error("provider writer supplied a physical stop receipt")
     }
-    assert(group.active_writers == 0u64 && front_connection_of(group, 2u64) == Some(2u64))
+    assert(
+        list.len(group.writers.active_writer_slots) == 0u64
+            && front_connection_of(group, 2u64) == Some(2u64),
+    )
 
     let p1 = b"\x82\x02F1"
     let p2 = b"\x82\x02F2"
@@ -1028,4 +1038,18 @@ fn front_flat_writer_fifo_and_same_turn_join(
     let FramedLaw(group: take tcp_group, ..) = take law
     let _ = task.cancel_join(take tcp_group)
     Ok(())
+}
+
+@test
+fn front_shared_keys_separate_all_owners() {
+    for k in [
+        SharedH1(FRONT_ID_MAX),
+        SharedH2(FRONT_ID_MAX),
+        SharedSession(FRONT_ID_MAX),
+        SharedLocalWrite(FRONT_ID_MAX),
+    ] {
+        assert(front_shared_key(front_key(k)) == Some(k))
+    }
+    assert(front_shared_key(0x6000000000000001u64) == None)
+    assert(front_shared_key(0xa000000000000001u64) == None)
 }
