@@ -500,7 +500,6 @@ fn execute_local[G: send, H: shareable + inert + send](
         ) => route.local
             && route.position == request.id
             && store.queue_session_matches(hd.db, route.owner, request.caller, owner)?
-            && (option.is_some(route.cross) || option.is_some(route.digest))
             && (
                 option.is_some(preflight)
                     || recovery == Some(Unrecovered)
@@ -532,7 +531,8 @@ fn execute_local[G: send, H: shareable + inert + send](
     ) = take request
     let mut stage = flight_dispatched(Some(dispatch_ns))
     let sent_by = reply_session(hd.r, origin)
-    if !closed && !fenced && option.is_none(preflight) && host.mono_ns(clock) < deadline {
+    let now = host.mono_ns(clock)
+    if !closed && !fenced && option.is_none(preflight) && now < deadline {
         reserve_event_turn(mut hd, key)?
     }
     let mut emitted: Option[(store.Snapshot, Arc[Emission])] = None
@@ -540,7 +540,7 @@ fn execute_local[G: send, H: shareable + inert + send](
         (Refused(Overloaded), None)
     } else if fenced || front_withdrawn(origin) {
         (Refused(NotAllowed), None)
-    } else if host.mono_ns(clock) >= deadline {
+    } else if now >= deadline {
         (Refused(Deadline), None)
     } else if let Some(take why) = take preflight {
         (Refused(take why), None)
@@ -1372,6 +1372,238 @@ fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
     Ok(())
 }
 
+fn execute_local_in_turn[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    mut queued_batch: List[QueueDelivery],
+    take q: LocalRequest,
+    owner: u64,
+    ordinal: Option[u64],
+    mut turn_now: Option[u64],
+) -> Result[(), store.Error] waits {
+    let mut request = take q
+    let preflight = match view request.origin {
+        Ordered(route) => clone(route.refusal),
+        _ => None,
+    }
+    let recovery = ordinal_recovery(hd.r, ordinal)
+    let ordered_ok = match view request.origin {
+        Ordered(
+            route,
+        ) => route.local
+            && route.position == request.id
+            && store.queue_session_matches(hd.db, route.owner, request.caller, owner)?
+            && (
+                option.is_some(preflight)
+                    || recovery == Some(Unrecovered)
+                    || recovery == Some(Participating)
+                    || option.is_none(ordinal)
+            ),
+        _ => true,
+    }
+    if !ordered_ok {
+        if let Ordered(mut route) = request.origin {
+            route.decision = RetireSend
+        }
+    }
+    let fenced = !ordered_ok || !activation_serves(hd.r, request.activation)
+    let mut arrival = prof.word(NO_REQUEST)
+    if prof.enabled() {
+        arrival = request.request
+    }
+    let LocalRequest(
+        dispatch_ns,
+        id: id,
+        clock: clock,
+        deadline: deadline,
+        origin: take origin,
+        caller: take caller,
+        arg: take arg,
+        ..,
+    ) = take request
+    let mut stage = flight_dispatched(Some(dispatch_ns))
+    let sent_by = reply_session(hd.r, origin)
+    let now = match turn_now {
+        Some(t) => t,
+        None => {
+            let t = host.mono_ns(clock)
+            if store.turn_batch_active(hd.db) {
+                turn_now = Some(t)
+            }
+            t
+        },
+    }
+    let (
+        take outcome,
+        ticket,
+    ): (Outcome, Option[store.Ticket]) = if fenced || front_withdrawn(origin) {
+        (Refused(NotAllowed), None)
+    } else if now >= deadline {
+        (Refused(Deadline), None)
+    } else if let Some(take why) = take preflight {
+        (Refused(take why), None)
+    } else if let Some(entry) = ordinal_entry(hd.r, ordinal) {
+        flight_worker(hd.ports.recorder, mut stage)
+        let ran = match entry {
+            Checked(Transact(_, s, _, adapters)) => {
+                let Some(run) = adapters.local else {
+                    return Error(Missing("unrecovered transaction"))
+                }
+                let handles = arc.share(hd.h)
+                store.run_draft_in_turn(
+                    mut hd.db,
+                    Some(s),
+                    scoped fn(
+                        mut draft: store.BodyDraft,
+                        writes: store.WriteIndexes,
+                    ) -> Result[Outcome, Outcome] {
+                        bind_front_grant(mut draft, origin)
+                        run(mut draft, writes, handles, caller, sent_by, arg)
+                    },
+                )?
+            },
+            _ => return Error(Missing("unrecovered transaction")),
+        }
+        if !store.turn_batch_active(hd.db) {
+            turn_now = None
+        }
+        match take ran {
+            Committed(
+                store.Done(value: take value, ticket: ticket, info: None, ..),
+            ) if store.ticket_acknowledged(hd.db, ticket)?
+                || held_group_covers(hd, ticket) => (take value, None),
+            Aborted(
+                store.Undone(value: take value, ticket: Some(ticket)),
+            ) if held_group_covers(hd, ticket) => (take value, None),
+            Committed(
+                store.Done(value: take value, ticket: ticket, ..),
+            ) => (take value, Some(ticket)),
+            Aborted(store.Undone(value: take value, ticket: ticket)) => (take value, ticket),
+            Failed(Raised(causes)) => (Failed(Raised(raised(causes))), None),
+            Failed(Conflict(take name)) => (Failed(Conflict(take name)), None),
+            Failed(Drift(take reason)) => {
+                flush_queued_batch(mut hd, mut queued_batch)
+                store.flush_turn_batch(mut hd.db)?
+                return Error(Drift(take reason))
+            },
+            Refused(_) => (Refused(Overloaded), None),
+            Stopped(limit) => (Failed(OutOfTime(limit.steps)), None),
+        }
+    } else {
+        (Failed(Gone), None)
+    }
+    flight_complete(
+        mut hd.ports.recorder,
+        stage,
+        deadline,
+        option.is_some(stage.worker),
+        flight_deadline(outcome),
+    )
+    if let Some(written) = ticket {
+        hd.last = Some(written)
+    }
+    if let Some(_) = hd.last {
+        match take origin {
+            Ordered(take recipient) => {
+                let OrderedAnswer(
+                    take delivery,
+                ) = ordered_answer(take recipient, Immediate(take outcome)) else {
+                    fail("runner: expected ordered answer")
+                }
+                list.push(mut queued_batch, take delivery)
+            },
+            FrontTicket(..) => {
+                flush_queued_batch(mut hd, mut queued_batch)
+                list.push(
+                    mut hd.group,
+                    LocalReply(CallAnswer(
+                        owner,
+                        request: arrival,
+                        row: LocalDelivery(id, Immediate(take outcome), (None, arrival)),
+                    )),
+                )
+            },
+            Wire(take credit) => {
+                flush_queued_batch(mut hd, mut queued_batch)
+                list.push(
+                    mut hd.group,
+                    LocalReply(CallAnswer(
+                        owner: owner,
+                        request: arrival,
+                        row: LocalDelivery(id, Immediate(take outcome), (take credit, arrival)),
+                    )),
+                )
+            },
+            Hooked(take item) => {
+                flush_queued_batch(mut hd, mut queued_batch)
+                let (take credit, _) = box.unbox(take item)
+                list.push(
+                    mut hd.group,
+                    LocalReply(CallAnswer(
+                        owner: owner,
+                        request: arrival,
+                        row: LocalDelivery(id, Immediate(take outcome), (take credit, arrival)),
+                    )),
+                )
+            },
+            Relayed(take recipient) => {
+                flush_queued_batch(mut hd, mut queued_batch)
+                list.push(
+                    mut hd.group,
+                    LocalReply(RelayAnswer(RelayDone(
+                        recipient: take recipient,
+                        outcome: Immediate(take outcome),
+                        replayed: false,
+                        expires: None,
+                    ))),
+                )
+            },
+        }
+    } else {
+        let answer = match take origin {
+            Ordered(take recipient) => ordered_answer(take recipient, Immediate(take outcome)),
+            FrontTicket(
+                ..,
+            ) => CallAnswer(
+                owner,
+                request: arrival,
+                row: LocalDelivery(id, Immediate(take outcome), (None, arrival)),
+            ),
+            Wire(
+                take credit,
+            ) => CallAnswer(
+                owner: owner,
+                request: arrival,
+                row: LocalDelivery(id, Immediate(take outcome), (take credit, arrival)),
+            ),
+            Hooked(take item) => {
+                let (take credit, _) = box.unbox(take item)
+                CallAnswer(
+                    owner: owner,
+                    request: arrival,
+                    row: LocalDelivery(id, Immediate(take outcome), (take credit, arrival)),
+                )
+            },
+            Relayed(
+                take recipient,
+            ) => RelayAnswer(RelayDone(
+                recipient: take recipient,
+                outcome: Immediate(take outcome),
+                replayed: false,
+                expires: None,
+            )),
+        }
+        let mut owed = no_owed()
+        owe_answer(mut owed, hd.ports, take answer)
+        let release = Release(version: None, snapshot: None, owed: take owed)
+        if deque.len(hd.held) == 0u64 {
+            publish_release(mut hd, take release)
+        } else {
+            deque.push_back(mut hd.held, Loose(take release))
+        }
+    }
+    Ok(())
+}
+
 fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
@@ -1379,6 +1611,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     owner: u64,
     has_sink: bool,
     mut checked: Option[(store.QueueOwner, Bytes)],
+    mut turn_now: Option[u64],
 ) -> Result[(), store.Error] waits {
     if !ordered_route_current_owner(hd.db, incoming, owner, checked)? {
         flush_queued_batch(mut hd, mut queued_batch)
@@ -1443,9 +1676,20 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         store.flush_turn_batch(mut hd.db)?
         return begin_ordered(mut hd, take q, ordinal, maximum)
     }
-    if host.mono_ns(store.claim_clock(hd.db)) >= q.deadline {
+    let now = match turn_now {
+        Some(t) => t,
+        None => {
+            let t = host.mono_ns(store.claim_clock(hd.db))
+            if store.turn_batch_active(hd.db) {
+                turn_now = Some(t)
+            }
+            t
+        },
+    }
+    if now >= q.deadline {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
+        turn_now = None
         return commitless(mut hd, take q, Refused(Deadline))
     }
     let mut span: Option[CallSpan] = None

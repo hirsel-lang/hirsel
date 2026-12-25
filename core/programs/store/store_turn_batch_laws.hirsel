@@ -822,3 +822,492 @@ fn durable_transfer_work(tasks: Tasks) -> Result[(), Error] waits {
     let _ = sim_disk_unmount(take reopened, take final_server)
     Ok(())
 }
+
+fn tb_mix_step(state: u64) -> u64 {
+    let mut z = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+fn tb_mix_draft_op(
+    mut draft: BodyDraft,
+    writes: WriteIndexes,
+    accounts: Table[u64, u64],
+    counters: Table[u64, u64],
+    kind: u64,
+    src: u64,
+    dst: u64,
+    amount: u64,
+) -> Result[Bytes, Bytes] {
+    apply_body(
+        mut draft,
+        writes,
+        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+            let Ok(Some(a)) = fetch(tx, accounts, src) else {
+                return Error(b"missing-src")
+            }
+            let Ok(Some(b)) = fetch(tx, accounts, dst) else {
+                return Error(b"missing-dst")
+            }
+            if kind == 1u64 {
+                // Read-only / 0-mutation (skipped commit)
+                return Ok(types.key_word(a + b))
+            }
+            if kind == 2u64 {
+                // Mutate then fail with app Error to prove rollback leaves zero scratch leak.
+                let _ = put(mut tx, accounts, src, a + 9999u64)
+                let _ = put(mut tx, counters, 0u64, 777777u64)
+                return Error(types.key_word(a ^ dst))
+            }
+            if a < amount {
+                return Error(b"insufficient")
+            }
+            if let Error(_) = put(mut tx, accounts, src, a - amount) {
+                return Error(b"put-src")
+            }
+            if src != dst {
+                if let Error(_) = put(mut tx, accounts, dst, b + amount) {
+                    return Error(b"put-dst")
+                }
+            }
+            let Ok(Some(cnt)) = fetch(tx, counters, 0u64) else {
+                return Error(b"missing-cnt")
+            }
+            if let Error(_) = put(mut tx, counters, 0u64, cnt + 1u64) {
+                return Error(b"put-cnt")
+            }
+            Ok(types.key_word(cnt + 1u64))
+        },
+    )
+}
+
+fn tb_done_version(info: Option[CallInfo]) -> Option[u64] {
+    match info {
+        Some(ci) => Some(ci.id.version),
+        None => None,
+    }
+}
+
+fn tb_mix_assert_tables_equal(
+    batched: Db,
+    oracle: Db,
+    b_acct: Table[u64, u64],
+    b_cnt: Table[u64, u64],
+    o_acct: Table[u64, u64],
+    o_cnt: Table[u64, u64],
+    acct_count: u64,
+) -> Result[(), Error] waits {
+    let b_snap = snapshot(batched)
+    let o_snap = snapshot(oracle)
+    assert(version(b_snap) == version(o_snap))
+    assert(main_commit_version(batched) == main_commit_version(oracle))
+    for i in 0u64 .. acct_count {
+        assert(
+            tb_read_account(batched, b_snap, b_acct, i)?
+                == tb_read_account(oracle, o_snap, o_acct, i)?,
+        )
+    }
+    assert(
+        tb_read_account(batched, b_snap, b_cnt, 0u64)?
+            == tb_read_account(oracle, o_snap, o_cnt, 0u64)?,
+    )
+    Ok(())
+}
+
+// Randomized differential oracle comparing mixed TurnBatch turns (Send-Once writes,
+// read-only skipped commits, app-error rollbacks with dirty writes, Recovered FIFO
+// ordered writes, duplicates, mismatches, gaps, and non-batchable run_scoped calls)
+// against unbatched serial execution, including simulated power-loss crash recovery.
+@test
+fn test_turn_batch_mixed_draft_and_ordered_differential(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(4000u64, 4000u64)
+    let r1 = provide.random(101)
+    let r2 = provide.random(101)
+    let (
+        b_root,
+        b_server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(19), CSIM_ROOM)
+    let (
+        o_root,
+        o_server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(19), CSIM_ROOM)
+    let mut opts = journal_crash_options()
+    opts.pack_bytes = 1048576
+    opts.group_commits = 64
+    let mut batched = open_funded(tasks, b_root, c, r1, clone(opts))?
+    let mut oracle = open_funded(tasks, o_root, c, r2, clone(opts))?
+    let (
+        b_acct,
+        b_cnt,
+    ) = law_pair(
+        mut batched,
+        "acct",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+        "cnt",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let (
+        o_acct,
+        o_cnt,
+    ) = law_pair(
+        mut oracle,
+        "acct",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+        "cnt",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let acct_count = 16u64
+    for which in 0u64 .. 2u64 {
+        let seeded = if which == 0u64 {
+            run_scoped(
+                mut batched,
+                None,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for i in 0u64 .. acct_count {
+                        put(mut tx, b_acct, i, 1000u64 + i * 10u64)?
+                    }
+                    put(mut tx, b_cnt, 0u64, 0u64)?
+                    Ok(())
+                },
+            )?
+        } else {
+            run_scoped(
+                mut oracle,
+                None,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for i in 0u64 .. acct_count {
+                        put(mut tx, o_acct, i, 1000u64 + i * 10u64)?
+                    }
+                    put(mut tx, o_cnt, 0u64, 0u64)?
+                    Ok(())
+                },
+            )?
+        }
+        let Committed(_) = seeded else {
+            fail("seed differential tables")
+        }
+    }
+    assert(manage_journal_groups(mut batched))
+    assert(manage_journal_groups(mut oracle))
+    let birth = keyed_time(batched)
+    let stream_count = 4u64
+    let mut names: List[StreamKey] = list.new()
+    let mut bindings: List[QueueBinding] = list.new()
+    let mut b_owners: List[QueueOwner] = list.new()
+    let mut o_owners: List[QueueOwner] = list.new()
+    let mut next_pos: List[u64] = list.new()
+    let mut committed_digests: List[List[(u64, RequestDigest, Bytes)]] = list.new()
+    for s in 0u64 .. stream_count {
+        let mut tag = clone(b"tb-diff-")
+        list.push(mut tag, int.narrow(48u64 + s))
+        let name = law_stream_name(tag, birth)
+        let b = queue_binding([int.narrow(10u64 + s); 16], [int.narrow(20u64 + s); 16])
+        let QueueReady(
+            bo,
+            None,
+            None,
+        ) = resume_queue(mut batched, clone(name), b, 1, 1, None, None, true)? else {
+            fail("open batched queue")
+        }
+        let QueueReady(
+            oo,
+            None,
+            None,
+        ) = resume_queue(mut oracle, clone(name), b, 1, 1, None, None, true)? else {
+            fail("open oracle queue")
+        }
+        list.push(mut names, take name)
+        list.push(mut bindings, b)
+        list.push(mut b_owners, take bo)
+        list.push(mut o_owners, take oo)
+        list.push(mut next_pos, 0u64)
+        list.push(mut committed_digests, list.new())
+    }
+    let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
+    let entry = b"mixed-op"
+    let mut prng = 0x51a7c0de12345678u64
+    let mut last_b_ticket: Option[Ticket] = None
+    let mut last_o_ticket: Option[Ticket] = None
+    for _turn in 0u64 .. 20u64 {
+        prng = tb_mix_step(prng)
+        let ops = 2u64 + (prng % 7u64)
+        let _ = begin_turn_batch(mut batched)?
+        for _step in 0u64 .. ops {
+            prng = tb_mix_step(prng)
+            let op_roll = prng % 10u64
+            prng = tb_mix_step(prng)
+            let src = prng % acct_count
+            prng = tb_mix_step(prng)
+            let dst = prng % acct_count
+            let amount = 1u64 + ((prng >> 8u64) % 9u64)
+            if op_roll < 5u64 {
+                // Send-Once draft call inside TurnBatch (0,1,2=write, 3=read-only skip, 4=app error rollback)
+                let kind = if op_roll < 3u64 {
+                    0u64
+                } else if op_roll == 3u64 {
+                    1u64
+                } else {
+                    2u64
+                }
+                let b_res = run_draft_in_turn(
+                    mut batched,
+                    None,
+                    scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                        tb_mix_draft_op(mut draft, writes, b_acct, b_cnt, kind, src, dst, amount)
+                    },
+                )?
+                let o_res = run_draft_scoped(
+                    mut oracle,
+                    None,
+                    scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                        tb_mix_draft_op(mut draft, writes, o_acct, o_cnt, kind, src, dst, amount)
+                    },
+                )?
+                match (take b_res, take o_res) {
+                    (Committed(bd), Committed(od)) => {
+                        assert(bd.value == od.value)
+                        assert(tb_done_version(bd.info) == tb_done_version(od.info))
+                        if option.is_some(bd.info) {
+                            last_b_ticket = Some(bd.ticket)
+                        }
+                        if option.is_some(od.info) {
+                            last_o_ticket = Some(od.ticket)
+                        }
+                    },
+                    (Aborted(ba), Aborted(oa)) => assert(ba.value == oa.value),
+                    _ => fail("send-once TurnBatch diverged from serial oracle"),
+                }
+            } else if op_roll < 8u64 {
+                // Recovered FIFO ordered write
+                let s = (prng >> 16u64) % stream_count
+                let p = next_pos[s]
+                let digest = request_digest(entry, types.key_word(s * 10000u64 + p))
+                let b_res = result
+                    .unwrap(serve_ordered_in_turn(
+                    mut batched,
+                    b_owners[s],
+                    p,
+                    digest,
+                    entry,
+                    64,
+                    plan,
+                    scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                        tb_mix_draft_op(mut draft, writes, b_acct, b_cnt, 0u64, src, dst, amount)
+                    },
+                ))
+                let o_res = result
+                    .unwrap(serve_ordered_in_turn(
+                    mut oracle,
+                    o_owners[s],
+                    p,
+                    digest,
+                    entry,
+                    64,
+                    plan,
+                    scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                        tb_mix_draft_op(mut draft, writes, o_acct, o_cnt, 0u64, src, dst, amount)
+                    },
+                ))
+                match (take b_res, take o_res) {
+                    (TurnCommitted(br, bv), TurnCommitted(or_rec, ov)) => {
+                        assert(br.reply == or_rec.reply && bv == ov)
+                        last_b_ticket = Some(br.ticket)
+                        last_o_ticket = Some(or_rec.ticket)
+                        next_pos[s] = p + 1u64
+                        list.push(mut committed_digests[s], (p, digest, clone(br.reply)))
+                    },
+                    _ => fail("ordered TurnBatch diverged from serial oracle"),
+                }
+            } else if op_roll == 8u64 {
+                // Mid-turn duplicate, mismatch, or gap on an active stream
+                let s = (prng >> 16u64) % stream_count
+                let count = list.len(committed_digests[s])
+                if count > 0u64 {
+                    let mode = (prng >> 24u64) % 3u64
+                    let pick = (prng >> 32u64) % count
+                    let (p, good_digest, want_reply) = committed_digests[s][pick]
+                    let (check_p, check_digest) = if mode == 0u64 {
+                        (p, good_digest)
+                    } else if mode == 1u64 {
+                        (p, request_digest(entry, b"tampered-digest"))
+                    } else {
+                        (next_pos[s] + 2u64, request_digest(entry, b"gap-call"))
+                    }
+                    let b_res = result
+                        .unwrap(serve_ordered_in_turn(
+                        mut batched,
+                        b_owners[s],
+                        check_p,
+                        check_digest,
+                        entry,
+                        64,
+                        plan,
+                        scoped fn(mut _d: BodyDraft, _w: WriteIndexes) -> Result[Bytes, Bytes] {
+                            Ok(clone(b"unreachable"))
+                        },
+                    ))
+                    let o_res = result
+                        .unwrap(serve_ordered_in_turn(
+                        mut oracle,
+                        o_owners[s],
+                        check_p,
+                        check_digest,
+                        entry,
+                        64,
+                        plan,
+                        scoped fn(mut _d: BodyDraft, _w: WriteIndexes) -> Result[Bytes, Bytes] {
+                            Ok(clone(b"unreachable"))
+                        },
+                    ))
+                    match (take b_res, take o_res) {
+                        (TurnDuplicate(bt, br), TurnDuplicate(ot, or_raw)) => {
+                            assert(mode == 0u64 && bt == ot && br == or_raw && br == want_reply)
+                        },
+                        (TurnMismatch, TurnMismatch) => assert(mode == 1u64),
+                        (TurnGap(bg), TurnGap(og)) => assert(mode == 2u64 && bg == og),
+                        _ => fail("duplicate/mismatch/gap diverged from oracle"),
+                    }
+                    // Restart TurnBatch if mid-turn stream lookup flushed it.
+                    if !turn_batch_active(batched) {
+                        let _ = begin_turn_batch(mut batched)?
+                    }
+                }
+            } else {
+                // Non-batchable run_scoped mid-turn: flush TurnBatch cleanly, execute, resume.
+                flush_turn_batch(mut batched)?
+                let Committed(
+                    bd,
+                ) = run_scoped(
+                    mut batched,
+                    None,
+                    scoped fn(mut tx: Tx) -> Result[u64, Error] {
+                        let cur = option.unwrap(fetch(tx, b_acct, src)?)
+                        put(mut tx, b_acct, src, cur + 3u64)?
+                        Ok(cur + 3u64)
+                    },
+                )? else {
+                    fail("batched run_scoped")
+                }
+                let Committed(
+                    od,
+                ) = run_scoped(
+                    mut oracle,
+                    None,
+                    scoped fn(mut tx: Tx) -> Result[u64, Error] {
+                        let cur = option.unwrap(fetch(tx, o_acct, src)?)
+                        put(mut tx, o_acct, src, cur + 3u64)?
+                        Ok(cur + 3u64)
+                    },
+                )? else {
+                    fail("oracle run_scoped")
+                }
+                assert(bd.value == od.value && tb_done_version(bd.info) == tb_done_version(od.info))
+                last_b_ticket = Some(bd.ticket)
+                last_o_ticket = Some(od.ticket)
+                let _ = begin_turn_batch(mut batched)?
+            }
+            if let Some(t) = last_o_ticket {
+                let _ = submit_journal_group(mut oracle, true)?
+                durable(mut oracle, t)?
+                last_o_ticket = None
+            }
+        }
+        flush_turn_batch(mut batched)?
+        if let Some(t) = last_b_ticket {
+            let _ = submit_journal_group(mut batched, true)?
+            durable(mut batched, t)?
+            last_b_ticket = None
+        }
+        tb_mix_assert_tables_equal(batched, oracle, b_acct, b_cnt, o_acct, o_cnt, acct_count)?
+    }
+    // Simulate sudden power-loss crash + reopen on both stores and assert bit-identical recovery.
+    drop(take batched)
+    drop(take oracle)
+    let mut b_img = sim_disk_unmount(take b_root, take b_server)
+    let mut o_img = sim_disk_unmount(take o_root, take o_server)
+    let mut b_cut = std.sim.world.plan(107)
+    let mut o_cut = std.sim.world.plan(107)
+    std.sim.fs.crash(mut b_img, mut b_cut)
+    std.sim.fs.crash(mut o_img, mut o_cut)
+    let (
+        b_reopen_dir,
+        b_reopen_srv,
+    ) = sim_disk_mount(tasks, c, take b_img, std.sim.world.plan(109), CSIM_ROOM)
+    let (
+        o_reopen_dir,
+        o_reopen_srv,
+    ) = sim_disk_mount(tasks, c, take o_img, std.sim.world.plan(109), CSIM_ROOM)
+    opts.create = false
+    let mut b_rec = open_funded(tasks, b_reopen_dir, c, r1, clone(opts))?
+    let mut o_rec = open_funded(tasks, o_reopen_dir, c, r2, opts)?
+    let br_acct = table(mut b_rec, "acct", std.codec.key_u64(), std.codec.of_u64())?
+    let br_cnt = table(mut b_rec, "cnt", std.codec.key_u64(), std.codec.of_u64())?
+    let or_acct = table(mut o_rec, "acct", std.codec.key_u64(), std.codec.of_u64())?
+    let or_cnt = table(mut o_rec, "cnt", std.codec.key_u64(), std.codec.of_u64())?
+    tb_mix_assert_tables_equal(b_rec, o_rec, br_acct, br_cnt, or_acct, or_cnt, acct_count)?
+    for s in 0u64 .. stream_count {
+        let count = list.len(committed_digests[s])
+        if count == 0u64 {
+            continue
+        }
+        let highest = next_pos[s] - 1u64
+        let QueueReady(
+            b_next,
+            None,
+            Some(b_hi),
+        ) = resume_queue(
+            mut b_rec,
+            clone(names[s]),
+            bindings[s],
+            2,
+            2,
+            None,
+            Some(highest),
+            false,
+        )? else {
+            fail("recover batched queue")
+        }
+        let QueueReady(
+            o_next,
+            None,
+            Some(o_hi),
+        ) = resume_queue(
+            mut o_rec,
+            clone(names[s]),
+            bindings[s],
+            2,
+            2,
+            None,
+            Some(highest),
+            false,
+        )? else {
+            fail("recover oracle queue")
+        }
+        assert(b_hi == highest && o_hi == highest)
+        for (p, digest, want_reply) in committed_digests[s] {
+            let QueueDuplicate(
+                0u8,
+                b_raw,
+            ) = admit_queue(mut b_rec, b_next, p, digest, entry, 64)? else {
+                fail("missing recovered batched duplicate")
+            }
+            let QueueDuplicate(
+                0u8,
+                o_raw,
+            ) = admit_queue(mut o_rec, o_next, p, digest, entry, 64)? else {
+                fail("missing recovered oracle duplicate")
+            }
+            assert(b_raw == want_reply && o_raw == want_reply)
+        }
+    }
+    close(take b_rec)?
+    close(take o_rec)?
+    let _ = sim_disk_unmount(take b_reopen_dir, take b_reopen_srv)
+    let _ = sim_disk_unmount(take o_reopen_dir, take o_reopen_srv)
+    Ok(())
+}

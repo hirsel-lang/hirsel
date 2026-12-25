@@ -877,6 +877,11 @@ fn queue_writer_retires_fenced_sends(
         } else {
             0u64
         }
+        let entry_digest = if cut == 2u64 {
+            None
+        } else {
+            Some(digest)
+        }
         result
             .unwrap(queue_port_register_verified(
             mut wire.port,
@@ -885,7 +890,7 @@ fn queue_writer_retires_fenced_sends(
             owner,
             cut == 2u64,
             position,
-            digest,
+            entry_digest,
         ))
         deque.push_back(mut wire.staged, take pending)
         rig.work.state.retained.ordered = Some(box.new(take wire))
@@ -1611,8 +1616,7 @@ fn ordered_law_local(
     let now = host.mono_ns(rig.owner.origin.clock)
     let a = admitted(clone(caller), None, [clone(key)], now, now, 65536u64, 65536u64)
     let arg = w3c_arg(value)
-    let digest = store.request_digest(key, arg)
-    let parts = credit_parts(release, port.epoch, id, 40u64, DEFAULT_REPLY_MAX, Some(digest))
+    let parts = credit_parts(release, port.epoch, id, 40u64, DEFAULT_REPLY_MAX, None)
     let send = prepare_local_send(
         a,
         entry_reply_max(rig.head.r, key),
@@ -1626,7 +1630,7 @@ fn ordered_law_local(
         lease,
         owner,
         rig.owner.origin.clock,
-        QueueLocal(id, digest, take send),
+        QueueLocal(id, take send),
         take parts,
     ))
 }
@@ -1885,7 +1889,7 @@ fn ordered_local_plan_rejects_another_credit_digest(
         stream,
         true,
         take item,
-        digest,
+        None,
         host.mono_ns(clock),
     )) else {
         return Error("the send-once plan was refused")
@@ -1972,5 +1976,478 @@ fn ordered_turn_replays_each_owners_issue(
     assert(store.main_commit_version(rig.head.db) == before + 6u64)
     ordered_law_finish(mut rig, take publishing)
     w3c_close(take rig)
+    Ok(())
+}
+
+fn mixed_once_op(
+    mut tx: store.Tx,
+    h: W3cHandles,
+    _author: Caller,
+    take arg: u32,
+) -> Result[u64, u32] {
+    let cur = match store.fetch(tx, h.data, 0u64) {
+        Ok(Some(v)) => v,
+        Ok(None) => 0u32,
+        Error(_) => return Error(99u32),
+    }
+    let kind = arg % 4u32
+    if kind == 0u32 {
+        // Read-only / 0-mutation (skipped commit)
+        return Ok(int.widen(cur))
+    }
+    if kind == 2u32 {
+        // Write dirty value then roll back with app Error.
+        let _ = store.put(mut tx, h.data, 0u64, 999999u32)
+        return Error(arg)
+    }
+    let next = if kind == 1u32 {
+        int.wrapping_add(cur, arg)
+    } else {
+        cur ^ arg
+    }
+    if let Error(_) = store.put(mut tx, h.data, 0u64, next) {
+        return Error(98u32)
+    }
+    let slot: u64 = int.widen(arg % 8u32)
+    if let Error(_) = store.put(mut tx, h.data, slot, next) {
+        return Error(97u32)
+    }
+    Ok(store.info(mut tx).id.version)
+}
+
+fn mixed_prng(state: u64) -> u64 {
+    let mut z = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+fn mixed_local_request(
+    rig: W3cRig,
+    lease: HeadLease,
+    mut port: QueueSendPort,
+    owner: store.QueueOwner,
+    caller: Caller,
+    key: Bytes,
+    arg_val: u32,
+    id: u64,
+    release: Sender[CreditRelease],
+    take refusal: Option[Refusal],
+    expired: bool,
+) -> (HeadIn, Receiver[QueueAnswer]) {
+    let now = host.mono_ns(rig.owner.origin.clock)
+    let a = admitted(clone(caller), None, [clone(key)], now, now, 65536u64, 65536u64)
+    let arg = w3c_arg(arg_val)
+    let parts = credit_parts(release, port.epoch, id, 40u64, DEFAULT_REPLY_MAX, None)
+    let deadline = if expired {
+        if now > 10u64 {
+            now - 10u64
+        } else {
+            0u64
+        }
+    } else {
+        now + 30000000000u64
+    }
+    let send = prepare_local_send(
+        a,
+        entry_reply_max(rig.head.r, key),
+        clone(key),
+        take arg,
+        deadline,
+    )
+    let (
+        mut req,
+        take answer,
+    ) = result
+        .unwrap(law_queue_send(
+        mut port,
+        lease,
+        owner,
+        rig.owner.origin.clock,
+        QueueLocal(id, take send),
+        take parts,
+    ))
+    let mut why = take refusal
+    if option.is_some(why) {
+        if let LocalRequested(mut q) = req {
+            if let Ordered(mut route) = q.origin {
+                route.refusal = replace(mut why, None)
+            }
+        }
+    }
+    (take req, take answer)
+}
+
+fn mixed_wire_local_request(
+    rig: W3cRig,
+    lease: HeadLease,
+    take caller: Caller,
+    take key: Bytes,
+    arg_val: u32,
+    id: u64,
+) -> HeadIn {
+    let now = host.mono_ns(rig.owner.origin.clock)
+    LocalRequested(LocalRequest(
+        dispatch_ns: now,
+        id,
+        request: prof.word(NO_REQUEST),
+        clock: rig.owner.origin.clock,
+        deadline: now + 30000000000u64,
+        origin: Wire(None),
+        caller: take caller,
+        key: take key,
+        ordinal: None,
+        arg: w3c_arg(arg_val),
+        lease: latest.handle(lease.live),
+        identity: latest.handle(lease.identity),
+        seed: None,
+        activation: None,
+    ))
+}
+
+fn mixed_drain_releases(rig: W3cRig, mut last_ver: u64, mut out: List[(u64, Bytes)]) {
+    let codec: std.codec.Codec[Outcome] = std.codec.of()
+    while let Ok(Command(take message)) = channel.try_receive(plain_messages(rig.releases)) {
+        if let Released(Release(version, owed: take owed, ..)) = take message {
+            if let Some(v) = version {
+                assert(v >= last_ver)
+                last_ver = v
+            }
+            let mut ready = take owed
+            if list.len(ready.queued) != 0u64 {
+                queue_publish(mut ready.queued, last_ver)
+            }
+            for row in ready.outcomes {
+                if let LocalDelivery(id, outcome, _) = row {
+                    let raw = match outcome {
+                        Immediate(val) => result.unwrap(encode_runner_reply(val)),
+                        EncodedOutcome(bytes_val) => clone(bytes_val),
+                    }
+                    let _ = std.codec.decode(codec, raw)
+                    list.push(mut out, (id, take raw))
+                }
+            }
+        }
+    }
+}
+
+fn mixed_run_arm(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+    batched: bool,
+) -> (List[(u64, Bytes)], List[(u64, Bytes)], u64, List[Option[u32]]) waits {
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(1048576u64)
+    let (dir, server) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(61u64))
+    let db = result.unwrap(store.open(tasks, dir, clock, random, clone(options)))
+    let mut rig = gt_rig(take db, None, tasks, clock, Migrate, sink)
+    let (to_pub, releases): (PublisherPost, PublisherInbox) = publisher_channel(128u64, RowsOnly)
+    rig.head.out = take to_pub
+    rig.releases = take releases
+    result
+        .unwrap(transact_unrecovered(
+        mut rig.head.r,
+        code.describe(mixed_once_op),
+        65536u64,
+        DEFAULT_STEPS,
+    ))
+    let last_exp = list.len(rig.head.r.t.exported) - 1u64
+    let once_key = http_law_key(rig.head.r.t.exported[last_exp])
+    let caller = group_caller(rig)
+    let mut owners: List[store.QueueOwner] = list.new()
+    let mut next_p: List[u64] = list.new()
+    let mut committed_p: List[u64] = list.new()
+    let mut committed_arg: List[u32] = list.new()
+    for i in 0u64 .. 2u64 {
+        let stream = w3c_stream(rig, int.narrow(i))
+        list.push(mut owners, ordered_law_claim(mut rig, stream, 1u64))
+        list.push(mut next_p, 0u64)
+        list.push(mut committed_p, 0u64)
+        list.push(mut committed_arg, 0u32)
+    }
+    let mut port = queue_send_port(64u64)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(256u64)
+    let mut queued_log: List[(u64, Bytes)] = list.new()
+    let mut wire_log: List[(u64, Bytes)] = list.new()
+    let mut last_ver = 0u64
+    mixed_drain_releases(rig, mut last_ver, mut wire_log)
+    list.clear(mut wire_log)
+    last_ver = store.main_commit_version(rig.head.db)
+    let mut seq = 0u64
+    let mut wire_id = 10000u64
+    let mut prng = 0x7711223344556677u64
+    for _turn in 0u64 .. 14u64 {
+        prng = mixed_prng(prng)
+        let count = 2u64 + (prng % 6u64)
+        let mut items: List[HeadIn] = list.new()
+        let mut answers: List[(u64, Receiver[QueueAnswer])] = list.new()
+        let mut turn_last_arg: List[u32] = clone(committed_arg)
+        for _k in 0u64 .. count {
+            prng = mixed_prng(prng)
+            let kind = prng % 10u64
+            let arg_val: u32 = int.narrow(1u64 + ((prng >> 8u64) % 40u64))
+            let owner_idx = (prng >> 16u64) % 2u64
+            let PostedHead(lease) = view rig.work.state.retained.head else {
+                fail("missing posted head lease")
+            }
+            if kind < 4u64 {
+                // Send-Once Ordered call (write, read-only skip, rollback, xor-write)
+                let adjusted: u32 = (arg_val & 0xfffffffcu32) | int.narrow(kind)
+                let (
+                    take item,
+                    take ans,
+                ) = mixed_local_request(
+                    rig,
+                    lease,
+                    mut port,
+                    owners[owner_idx],
+                    caller,
+                    once_key,
+                    adjusted,
+                    seq,
+                    release,
+                    None,
+                    false,
+                )
+                list.push(mut items, take item)
+                list.push(mut answers, (seq, take ans))
+                seq += 1u64
+            } else if kind == 4u64 {
+                // Send-Once pre-refused
+                let (
+                    take item,
+                    take ans,
+                ) = mixed_local_request(
+                    rig,
+                    lease,
+                    mut port,
+                    owners[owner_idx],
+                    caller,
+                    once_key,
+                    arg_val,
+                    seq,
+                    release,
+                    Some(NotAllowed),
+                    false,
+                )
+                list.push(mut items, take item)
+                list.push(mut answers, (seq, take ans))
+                seq += 1u64
+            } else if kind == 5u64 {
+                // Send-Once expired deadline
+                let (
+                    take item,
+                    take ans,
+                ) = mixed_local_request(
+                    rig,
+                    lease,
+                    mut port,
+                    owners[owner_idx],
+                    caller,
+                    once_key,
+                    arg_val,
+                    seq,
+                    release,
+                    None,
+                    true,
+                )
+                list.push(mut items, take item)
+                list.push(mut answers, (seq, take ans))
+                seq += 1u64
+            } else if kind == 6u64 {
+                // Non-Ordered Wire local call mixed into the same turn
+                let item = mixed_wire_local_request(
+                    rig,
+                    lease,
+                    clone(caller),
+                    clone(once_key),
+                    arg_val,
+                    wire_id,
+                )
+                wire_id += 1u64
+                list.push(mut items, take item)
+            } else if kind < 9u64 {
+                // Recovered FIFO Ordered call
+                let p = next_p[owner_idx]
+                let (
+                    take item,
+                    take ans,
+                ) = result
+                    .unwrap(ordered_law_prepare(
+                    rig,
+                    lease,
+                    mut port,
+                    owners[owner_idx],
+                    int.narrow(owner_idx),
+                    p,
+                    arg_val,
+                    seq,
+                    release,
+                ))
+                next_p[owner_idx] = p + 1u64
+                turn_last_arg[owner_idx] = arg_val
+                list.push(mut items, take item)
+                list.push(mut answers, (seq, take ans))
+                seq += 1u64
+            } else if committed_p[owner_idx] > 0u64 && ((prng >> 24u64) % 3u64) != 0u64 {
+                // Recovered FIFO exact duplicate or digest mismatch of an already-committed p
+                let dup_p = committed_p[owner_idx] - 1u64
+                let dup_val = if ((prng >> 24u64) % 3u64) == 1u64 {
+                    committed_arg[owner_idx]
+                } else {
+                    committed_arg[owner_idx] + 99u32
+                }
+                if let Ok(
+                    (take item, take ans),
+                ) = ordered_law_prepare(
+                    rig,
+                    lease,
+                    mut port,
+                    owners[owner_idx],
+                    int.narrow(owner_idx),
+                    dup_p,
+                    dup_val,
+                    seq,
+                    release,
+                ) {
+                    list.push(mut items, take item)
+                    list.push(mut answers, (seq, take ans))
+                    seq += 1u64
+                }
+            } else {
+                // Recovered FIFO out-of-order pair (p + 1 arrives before p in the same turn)
+                let p = next_p[owner_idx]
+                let (
+                    take hi_item,
+                    take hi_ans,
+                ) = result
+                    .unwrap(ordered_law_prepare(
+                    rig,
+                    lease,
+                    mut port,
+                    owners[owner_idx],
+                    int.narrow(owner_idx),
+                    p + 1u64,
+                    arg_val + 1u32,
+                    seq,
+                    release,
+                ))
+                let hi_seq = seq
+                seq += 1u64
+                let (
+                    take lo_item,
+                    take lo_ans,
+                ) = result
+                    .unwrap(ordered_law_prepare(
+                    rig,
+                    lease,
+                    mut port,
+                    owners[owner_idx],
+                    int.narrow(owner_idx),
+                    p,
+                    arg_val,
+                    seq,
+                    release,
+                ))
+                let lo_seq = seq
+                seq += 1u64
+                next_p[owner_idx] = p + 2u64
+                turn_last_arg[owner_idx] = arg_val + 1u32
+                list.push(mut items, take hi_item)
+                list.push(mut items, take lo_item)
+                list.push(mut answers, (lo_seq, take lo_ans))
+                list.push(mut answers, (hi_seq, take hi_ans))
+            }
+        }
+        if batched {
+            let mut batch_to = Some(copy_port(wire_me(rig.owner)))
+            ordered_law_command(
+                mut rig,
+                RunRequests(Requests(to: take batch_to, items: take items)),
+            )
+            assert(!store.turn_batch_active(rig.head.db))
+        } else {
+            for take one in items {
+                let mut single_to = Some(copy_port(wire_me(rig.owner)))
+                ordered_law_command(
+                    mut rig,
+                    RunRequests(Requests(to: take single_to, items: [take one])),
+                )
+                assert(!store.turn_batch_active(rig.head.db))
+            }
+        }
+        mixed_drain_releases(rig, mut last_ver, mut wire_log)
+        let cur_ver = store.main_commit_version(rig.head.db)
+        for (id, ans) in answers {
+            let staged = answer_row(result.unwrap(channel.receive(ans)))
+            assert(staged.version <= cur_ver)
+            if let Numbered(issue) = view staged.position {
+                assert(result.unwrap(store.queue_issued(mut rig.head.db, issue)))
+            }
+            list.push(mut queued_log, (id, clone(staged.payload)))
+            drop(queue_writer_sent(mut port, QueueValue(take staged)))
+        }
+        assert(queue_port_len(port) == 0u64)
+        for i in 0u64 .. 2u64 {
+            committed_p[i] = next_p[i]
+            committed_arg[i] = turn_last_arg[i]
+        }
+    }
+    drop(take rig)
+    let (take image, _) = fate_crash_unmount(take dir, take server)
+    let mut crashed = take image
+    let mut plan = std.sim.world.plan(67u64)
+    std.sim.fs.crash(mut crashed, mut plan)
+    let (
+        reopen_dir,
+        reopen_srv,
+    ) = fate_crash_mount(tasks, clock, take crashed, std.sim.world.plan(71u64))
+    options.settings.create = Some(false)
+    let mut reopened = result.unwrap(store.open(tasks, reopen_dir, clock, random, options))
+    let data = gt_schema(mut reopened, Open)
+    let snap = store.snapshot(reopened)
+    let recovered_version = store.version(snap)
+    let reader = result.unwrap(store.reader(reopened))
+    let mut rows: List[Option[u32]] = list.new()
+    for k in 0u64 .. 8u64 {
+        list.push(mut rows, result.unwrap(store.get(reader, snap, data, k)))
+    }
+    drop(take reopened)
+    let _ = fate_crash_unmount(take reopen_dir, take reopen_srv)
+    (take queued_log, take wire_log, recovered_version, take rows)
+}
+
+@test
+fn ordered_mixed_local_and_recovered_turn_batch_matches_serial(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let (
+        b_queued,
+        b_wire,
+        b_ver,
+        b_rows,
+    ) = mixed_run_arm(tasks, clock, provide.random(31u64), sink, true)
+    let (
+        s_queued,
+        s_wire,
+        s_ver,
+        s_rows,
+    ) = mixed_run_arm(tasks, clock, provide.random(31u64), sink, false)
+    if b_queued != s_queued {
+        return Error("mixed TurnBatch ordered/send-once replies diverged from serial")
+    }
+    if b_wire != s_wire {
+        return Error("mixed TurnBatch wire-local replies diverged from serial")
+    }
+    if b_ver != s_ver || b_rows != s_rows {
+        return Error(
+            "mixed TurnBatch crash-recovered state diverged from serial (v \(b_ver) vs \(s_ver))",
+        )
+    }
     Ok(())
 }

@@ -76,8 +76,15 @@ fn next_head_item(mut batch: HeadBatch) -> HeadIn {
     list.set(mut batch.items, i, take last)
 }
 
-// Whether the item `next_head_item` takes next is a Requested.
-fn next_head_requested(batch: HeadBatch) -> bool {
+fn head_in_batchable(item: HeadIn) -> bool noalloc {
+    match view item {
+        Requested(q) => option.is_none(q.claim) && is_queue_origin(q.origin),
+        LocalRequested(_) => true,
+    }
+}
+
+// Whether the item `next_head_item` takes next can join a TurnBatch.
+fn next_head_batchable(batch: HeadBatch) -> bool {
     let n = list.len(batch.items)
     if n == 0u64 {
         return false
@@ -87,10 +94,7 @@ fn next_head_requested(batch: HeadBatch) -> bool {
     } else {
         n - 1u64
     }
-    match view batch.items[at] {
-        Requested(_) => true,
-        LocalRequested(_) => false,
-    }
+    head_in_batchable(batch.items[at])
 }
 
 type HeadActivity: key = HeadBusy | HeadQuiet | HeadSettled
@@ -690,7 +694,7 @@ fn head_quiesce[G: send, H: shareable + inert + send, A: send](
             }
         }
     }
-    if state.clocked && !credit_pending && can_seal(head.last, head.held, state) {
+    if state.clocked && !credit_pending && can_seal(head.db, head.last, head.held, state) {
         state.window = Absorbing(0u64)
         return Ok(None)
     }
@@ -1450,20 +1454,45 @@ fn absorb_ready(inbox: Receiver[HeadInput], input: Option[HeadInput], mut state:
     }
 }
 
+// Gate the second Directory submission credit while one group is already in flight
+// so partial bursts coalesce in Head's staging buffer instead of splitting into
+// undersized O_DSYNC writes. The first credit (0 in flight) still seals immediately.
+const SECOND_GROUP_MIN_FRAMES: u64 = 32u64
+
+const SECOND_GROUP_MIN_BYTES: u64 = 32768u64
+
+fn second_group_ready(db: store.Db) -> bool {
+    let (frames, staged_bytes) = store.pending_journal_group(db)
+    frames >= SECOND_GROUP_MIN_FRAMES || staged_bytes >= SECOND_GROUP_MIN_BYTES
+}
+
+fn oldest_held_ticket(held: Deque[Held]) -> Option[store.Ticket] {
+    for i in 0u64 .. deque.len(held) {
+        if let Some(item) = deque.get(held, i) {
+            if let Some(t) = held_ticket(item) {
+                return Some(t)
+            }
+        }
+    }
+    None
+}
+
 // A keyed claim or an event can close a group before its records are
 // handed to Log. Count submissions, not held releases (which include loose
 // replies). The oldest remaining ticket tells us when the first slot is free.
-fn can_seal(last: Option[store.Ticket], held: Deque[Held], state: HeadLoop) -> bool {
-    let Some(front) = deque.front(held) else {
+// When one submission is already in flight, gate the second credit until the
+// open group reaches the coalescing threshold (or an already-sealed group waits).
+fn can_seal(db: store.Db, last: Option[store.Ticket], held: Deque[Held], state: HeadLoop) -> bool {
+    let Some(first) = oldest_held_ticket(held) else {
         return option.is_some(last)
     }
-    if let Some(first) = held_ticket(front) {
-        if ticket_frame(first) <= state.previous {
-            return false
-        }
+    let frame = ticket_frame(first)
+    if frame <= state.previous {
+        return false
     }
+    let one_in_flight = frame <= state.submitted
     if option.is_some(last) {
-        return true
+        return !one_in_flight || second_group_ready(db)
     }
     match newest_held_ticket(held) {
         Some(t) => ticket_frame(t) > state.submitted,
@@ -1580,6 +1609,7 @@ fn queued_released(deliveries: List[QueueDelivery], prefix: prof.Word) noalloc {
 type TurnOwner {
     number: u64,
     queue: Option[(store.QueueOwner, Bytes)],
+    now_ns: Option[u64],
 }
 
 fn begin_head_run(mut db: store.Db, item: HeadIn) -> prof.Word noalloc {
@@ -1629,9 +1659,68 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
     has_sink: bool,
     mut cached_owner: TurnOwner,
 ) -> Result[bool, store.Error] waits {
-    let fast_ordered = !closed
+    let batch_open = !closed
         && !hold
         && (head.r.event_width == 0u64 || held_events(head.held) == 0u64)
+    if batch_open {
+        if let LocalRequested(q) = view item {
+            let ordinal = resolved_ordinal(head.r, q.key, q.ordinal)
+            let local_fast = match ordinal_entry(head.r, ordinal) {
+                Some(WriterOwned(_)) => false,
+                _ => true,
+            }
+            if local_fast {
+                let LocalRequested(take raw) = take item else {
+                    fail("runner: expected local request")
+                }
+                let mut req = take raw
+                if !latest.read(req.lease).active {
+                    if prof.enabled() {
+                        request_dropped(local_prof_id(req))
+                    }
+                    return Ok(true)
+                }
+                if let Ordered(mut route) = req.origin {
+                    if let Some(meta) = route.cross {
+                        match map.get(head.ports.cross_queues, meta.queue_id) {
+                            Some((rid, owner)) if rid == meta.row_id => {
+                                route.owner = clone(owner)
+                            },
+                            _ => {
+                                route.decision = RetireSend
+                            },
+                        }
+                    }
+                }
+                let owner = if option.is_none(req.seed) && cached_owner.number != 0u64 {
+                    let cur = latest.read(req.identity).number
+                    if cur == cached_owner.number {
+                        cur
+                    } else {
+                        note_port(mut head.ports, cur, to, req.lease)
+                        cached_owner.number = cur
+                        cur
+                    }
+                } else {
+                    let num = owner_number(mut head, req.identity, mut req.seed)
+                    note_port(mut head.ports, num, to, req.lease)
+                    cached_owner.number = num
+                    num
+                }
+                stamp_waker(mut req.origin, owner)
+                execute_local_in_turn(
+                    mut head,
+                    mut queued_batch,
+                    take req,
+                    owner,
+                    ordinal,
+                    mut cached_owner.now_ns,
+                )?
+                return Ok(true)
+            }
+        }
+    }
+    let fast_ordered = batch_open
         && match view item {
             Requested(q) => option.is_none(q.claim) && is_queue_origin(q.origin),
             LocalRequested(_) => false,
@@ -1641,6 +1730,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
         if store.turn_batch_active(head.db) {
             store.flush_turn_batch(mut head.db)?
         }
+        cached_owner.now_ns = None
         head_arrival(mut head, take item, to, closed, hold)?
         return Ok(false)
     }
@@ -1705,7 +1795,11 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
         owner,
         has_sink,
         mut cached_owner.queue,
+        mut cached_owner.now_ns,
     )?
+    if !store.turn_batch_active(head.db) {
+        cached_owner.now_ns = None
+    }
     Ok(true)
 }
 
@@ -1717,7 +1811,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
     mut queued_batch: List[QueueDelivery],
     has_sink: bool,
 ) -> Result[(), store.Error] waits {
-    let mut cached_owner = TurnOwner(number: 0u64, queue: None)
+    let mut cached_owner = TurnOwner(number: 0u64, queue: None, now_ns: None)
     let mut ran_any = false
     while list.len(batch.items) != 0u64 {
         if head.cut || admission_closed(state, QueueAdmission) {
@@ -1825,7 +1919,7 @@ fn run_requests_turn_inner[G: send, H: shareable + inert + send, M](
     if count == 1u64 || state.closed || hold {
         let item = next_head_item(mut batch)
         let mut queued_batch: List[QueueDelivery] = list.new()
-        let mut cached_owner = TurnOwner(number: 0u64, queue: None)
+        let mut cached_owner = TurnOwner(number: 0u64, queue: None, now_ns: None)
         let start = if bytes[M] != bytes[()] {
             history_start(mut head, mut batch.to, item)
         } else {

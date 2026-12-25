@@ -280,7 +280,7 @@ fn gt_deliver_turn(
     )
     let _ = result.unwrap(store.begin_turn_batch(mut rig.head.db))
     let mut queued_batch: List[QueueDelivery] = list.new()
-    let mut cached_owner = TurnOwner(number: 0u64, queue: None)
+    let mut cached_owner = TurnOwner(number: 0u64, queue: None, now_ns: None)
     let has_sink = option.is_some(rig.head.tel.t)
     for (s, p) in picked {
         let before = store.main_commit_version(rig.head.db)
@@ -1222,30 +1222,36 @@ fn pipeline_input(
     )
 }
 
-fn pipeline_answer(
+fn pipeline_answers(
     mut rig: W3cRig,
     mut port: QueueSendPort,
-    answer: Receiver[QueueAnswer],
+    answers: List[(u64, Receiver[QueueAnswer])],
+    base: u64,
     version: u64,
-    p: u64,
 ) {
     let Some(Release(version: Some(v), owed: take owed, ..)) = group_released(rig) else {
         fail("missing durable queue release")
     }
-    assert(v == version && list.len(owed.queued) == 1u64)
+    assert(v == version && list.len(owed.queued) == list.len(answers))
     let mut ready = take owed
     queue_publish(mut ready.queued, v)
-    let row = answer_row(result.unwrap(channel.try_receive(answer)))
-    assert(row.version == v && row.payload == result.unwrap(encode_runner_reply(w3c_ok(v))))
-    {
-        let Numbered(issue) = view row.position else {
-            fail("missing queue issue")
+    for (p, answer) in answers {
+        let row = answer_row(result.unwrap(channel.try_receive(answer)))
+        let commit_version = base + 1u64 + p
+        assert(
+            row.version == v
+                && row.payload == result.unwrap(encode_runner_reply(w3c_ok(commit_version))),
+        )
+        {
+            let Numbered(issue) = view row.position else {
+                fail("missing queue issue")
+            }
+            let (_, position) = store.queue_issue_position(issue)
+            assert(position == p)
+            assert(result.unwrap(store.queue_issued(mut rig.head.db, issue)))
         }
-        let (_, position) = store.queue_issue_position(issue)
-        assert(position == p)
-        assert(result.unwrap(store.queue_issued(mut rig.head.db, issue)))
+        drop(queue_writer_sent(mut port, QueueValue(take row)))
     }
-    drop(queue_writer_sent(mut port, QueueValue(take row)))
 }
 
 fn pipeline_trial(
@@ -1275,12 +1281,14 @@ fn pipeline_trial(
     let mut state = head_loop(0u64)
     state.clocked = true
     let mut port = queue_send_port(7u64)
-    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(16u64)
-    let mut answers: List[Receiver[QueueAnswer]] = list.new()
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(64u64)
+    let mut group_answers: List[List[(u64, Receiver[QueueAnswer])]] = list.new()
     let mut permits: List[Sender[()]] = list.new()
     let mut workers: List[Task[()]] = list.new()
     let mut tickets: List[store.Ticket] = list.new()
-    for p in 0u64 .. 2u64 {
+    let second_count = SECOND_GROUP_MIN_FRAMES
+    // Group 0: single commit seals immediately on the first credit (0 in flight).
+    {
         let store.FixtureSyncLatch(
             submitted: take submitted,
             release: take send,
@@ -1297,9 +1305,9 @@ fn pipeline_trial(
                 mut port,
                 owner,
                 1u32,
-                p,
-                int.narrow(p),
-                p,
+                0u64,
+                0u32,
+                0u64,
                 release,
             ))
         }
@@ -1307,28 +1315,119 @@ fn pipeline_trial(
         let Ok(AwaitHeld) = pipeline_input(mut rig, mut state, take request) else {
             fail("Head did not wait for durability")
         }
-        if deque.len(rig.head.held) != p + 1u64 || option.is_some(rig.head.last) {
-            fail("Head did not submit the ready group before the previous sync")
+        if deque.len(rig.head.held) != 1u64 || option.is_some(rig.head.last) {
+            fail("Head did not submit the first group immediately")
         }
         assert(result.unwrap(channel.receive(submitted)) == 1u32)
-        let ticket = option.unwrap(held_ticket(option.unwrap(deque.get(rig.head.held, p))))
+        let ticket = option.unwrap(held_ticket(option.unwrap(deque.get(rig.head.held, 0u64))))
         assert(state.submitted == ticket_frame(ticket))
         let Ok(Command(Staged(image))) = channel.try_receive(plain_messages(rig.releases)) else {
             fail("missing staged group")
         }
-        assert(store.version(image) == base + p + 1u64)
+        assert(store.version(image) == base + 1u64)
         list.push(mut tickets, ticket)
-        list.push(mut answers, take answer)
+        list.push(mut group_answers, [(0u64, take answer)])
         list.push(mut permits, take send)
         list.push(mut workers, take worker)
     }
-    assert(!can_seal(Some(tickets[1u64]), rig.head.held, state))
+    // Group 1: first single commit stays open coalescing while group 0 is in flight;
+    // crossing SECOND_GROUP_MIN_FRAMES overlaps group 1 before group 0 syncs.
+    {
+        let store.FixtureSyncLatch(
+            submitted: take submitted,
+            release: take send,
+            forwarder: take worker,
+        ) = store.fixture_hold_group(mut rig.head.db, tasks)
+        let mut second_ans: List[(u64, Receiver[QueueAnswer])] = list.new()
+        let (take first_item, take first_answer) = {
+            let PostedHead(lease) = view rig.work.state.retained.head else {
+                fail("missing posted lease")
+            }
+            result
+                .unwrap(ordered_law_prepare(
+                rig,
+                lease,
+                mut port,
+                owner,
+                1u32,
+                1u64,
+                1u32,
+                1u64,
+                release,
+            ))
+        }
+        list.push(mut second_ans, (1u64, take first_answer))
+        let Ok(
+            AwaitHeld,
+        ) = pipeline_input(
+            mut rig,
+            mut state,
+            RunRequests(Requests(to: None, items: [take first_item])),
+        ) else {
+            fail("Head did not await group 0 while coalescing small group 1")
+        }
+        if deque.len(rig.head.held) != 1u64 || option.is_none(rig.head.last) {
+            fail("Head eagerly sealed a single-commit second group while group 0 was in flight")
+        }
+        let Error(Empty) = channel.try_receive(submitted) else {
+            fail("Log Unit received an eager below-threshold second group")
+        }
+        let mut rest: List[HeadIn] = list.with_capacity(second_count - 1u64)
+        for k in 1u64 .. second_count {
+            let p = 1u64 + k
+            let (take item, take answer) = {
+                let PostedHead(lease) = view rig.work.state.retained.head else {
+                    fail("missing posted lease")
+                }
+                result
+                    .unwrap(ordered_law_prepare(
+                    rig,
+                    lease,
+                    mut port,
+                    owner,
+                    1u32,
+                    p,
+                    int.narrow(p),
+                    p,
+                    release,
+                ))
+            }
+            list.push(mut rest, take item)
+            list.push(mut second_ans, (p, take answer))
+        }
+        let Ok(
+            AwaitHeld,
+        ) = pipeline_input(
+            mut rig,
+            mut state,
+            RunRequests(Requests(to: None, items: take rest)),
+        ) else {
+            fail("Head did not wait for durability after threshold group 1")
+        }
+        if deque.len(rig.head.held) != 2u64 || option.is_some(rig.head.last) {
+            fail("Head did not overlap group 1 once it reached the second-credit threshold")
+        }
+        assert(result.unwrap(channel.receive(submitted)) == int.narrow(second_count))
+        let ticket = option.unwrap(held_ticket(option.unwrap(deque.get(rig.head.held, 1u64))))
+        assert(state.submitted == ticket_frame(ticket))
+        let Ok(Command(Staged(image))) = channel.try_receive(plain_messages(rig.releases)) else {
+            fail("missing staged group 1")
+        }
+        assert(store.version(image) == base + 1u64 + second_count)
+        list.push(mut tickets, ticket)
+        list.push(mut group_answers, take second_ans)
+        list.push(mut permits, take send)
+        list.push(mut workers, take worker)
+    }
+    assert(!can_seal(rig.head.db, Some(tickets[1u64]), rig.head.held, state))
     result.unwrap(release_held(mut rig.head, false))
     assert(option.is_none(group_released(rig)))
     for i in 0u64 .. 2u64 {
         assert(!result.unwrap(store.ticket_acknowledged(rig.head.db, tickets[i])))
-        let Error(Empty) = channel.try_receive(answers[i]) else {
-            fail("early queue answer")
+        for (_, rx) in group_answers[i] {
+            let Error(Empty) = channel.try_receive(rx) else {
+                fail("early queue answer")
+            }
         }
     }
     for i in 0u64 .. 2u64 {
@@ -1361,20 +1460,28 @@ fn pipeline_trial(
             result.unwrap(release_held(mut rig.head, false))
             assert(!result.unwrap(store.ticket_acknowledged(rig.head.db, tickets[1u64])))
             assert(deque.len(rig.head.held) == 1u64)
-            assert(can_seal(Some(tickets[1u64]), rig.head.held, state))
-            let Error(Empty) = channel.try_receive(answers[1u64]) else {
-                fail("second answer overtook its sync")
+            assert(!can_seal(rig.head.db, Some(tickets[1u64]), rig.head.held, state))
+            for (_, rx) in group_answers[1u64] {
+                let Error(Empty) = channel.try_receive(rx) else {
+                    fail("second answer overtook its sync")
+                }
             }
         } else {
             let Ok(AwaitInput) = pipeline_input(mut rig, mut state, SyncWake) else {
                 fail("completed pipeline did not drain")
             }
             assert(deque.len(rig.head.held) == 0u64)
+            assert(can_seal(rig.head.db, Some(tickets[1u64]), rig.head.held, state))
         }
         if together {
-            pipeline_answer(mut rig, mut port, answers[0u64], base + 1u64, 0u64)
+            pipeline_answers(mut rig, mut port, group_answers[0u64], base, base + 1u64)
         }
-        pipeline_answer(mut rig, mut port, answers[i], base + i + 1u64, i)
+        let target_version = if i == 0u64 {
+            base + 1u64
+        } else {
+            base + 1u64 + second_count
+        }
+        pipeline_answers(mut rig, mut port, group_answers[i], base, target_version)
         assert(option.is_none(group_released(rig)))
     }
     assert(option.is_none(group_released(rig)))
@@ -1382,16 +1489,23 @@ fn pipeline_trial(
         assert(queue_port_len(port) == 0u64)
         w3c_close(take rig)
     } else {
-        assert(queue_port_len(port) == 3u64 - broken)
+        let expected_left = if broken == 1u64 {
+            1u64 + second_count
+        } else {
+            second_count
+        }
+        assert(queue_port_len(port) == expected_left)
         store.allow_unverified_teardown(mut rig.head.db)
         let W3cRig(head: Head(db: take failed, ..), ..) = take rig
         let Error(Poisoned(Closed)) = store.close(take failed) else {
             fail("poison lost on close")
         }
     }
-    for rx in answers {
-        let Error(Closed) = channel.try_receive(rx) else {
-            fail("queue waiter leaked or received an extra reply")
+    for group in group_answers {
+        for (_, rx) in group {
+            let Error(Closed) = channel.try_receive(rx) else {
+                fail("queue waiter leaked or received an extra reply")
+            }
         }
     }
     for take worker in take workers {
@@ -1552,6 +1666,8 @@ fn empty_commit_trial(
         DEFAULT_STEPS,
     ))
     rig.head.wakes = true
+    rig.head.upkeep.project_checked = store.main_commit_version(rig.head.db)
+    rig.head.upkeep.policy.project_commits = 128u64
     assert(store.manage_journal_groups(mut rig.head.db))
     let mut state = head_loop(0u64)
     state.clocked = true
@@ -1657,10 +1773,25 @@ fn empty_commit_trial(
     let AwaitHeld = empty_commit_send(mut rig, mut state, clock, 8u64, 9u32) else {
         fail("the later write did not wait for its sync")
     }
+    if state.submitted != first {
+        fail("single write sealed eagerly while group 0 was in flight")
+    }
+    let mut later_want: List[(u64, u32)] = [(8u64, 9u32)]
+    for k in 1u64 .. SECOND_GROUP_MIN_FRAMES {
+        let id = 8u64 + k
+        let val: u32 = 9u32 + int.narrow(k)
+        let AwaitHeld = empty_commit_send(mut rig, mut state, clock, id, val) else {
+            fail("threshold write did not wait for its sync")
+        }
+        list.push(mut later_want, (id, val))
+        if k + 1u64 < SECOND_GROUP_MIN_FRAMES && state.submitted != first {
+            fail("empty commits counted toward the second-group frame threshold")
+        }
+    }
     if state.submitted == first {
         fail("empty commits used the second journal submission")
     }
-    assert(result.unwrap(channel.receive(second_submitted)) == 1u32)
+    assert(result.unwrap(channel.receive(second_submitted)) == int.narrow(SECOND_GROUP_MIN_FRAMES))
     let oldest = option.unwrap(held_ticket(option.unwrap(deque.front(rig.head.held))))
     result.unwrap(channel.send(first_sync, ()))
     result.unwrap(store.durable(mut rig.head.db, oldest))
@@ -1677,7 +1808,7 @@ fn empty_commit_trial(
     let Ok(AwaitInput) = pipeline_input(mut rig, mut state, SyncWake) else {
         fail("the second sync left a call held")
     }
-    assert(empty_commit_answers(rig) == [(8u64, 9u32)])
+    assert(empty_commit_answers(rig) == later_want)
     w3c_close(take rig)
     result.unwrap(task.join(take second_forwarder))
     result.unwrap(task.join(take first_forwarder))
@@ -1716,5 +1847,409 @@ fn empty_commit_after_early_sync_notice(
     sink: Telemetry,
 ) -> Result[(), ()] waits {
     empty_commit_trial(d, tasks, clock, random, sink, StoreSubmission)
+    Ok(())
+}
+
+fn gated_large_put(
+    mut tx: store.Tx,
+    h: W3cHandles,
+    _author: Caller,
+    take packed: u32,
+) -> Result[u64, u32] {
+    let n: u64 = int.widen(packed & 0xFFFFu32)
+    let mut rng: u64 = int.widen(packed >> 16u32) + 0x9E3779B97F4A7C15u64
+    for _k in 0u64 .. n {
+        rng = rng ^ (rng << 13u64)
+        rng = rng ^ (rng >> 7u64)
+        rng = rng ^ (rng << 17u64)
+        let key = if n == 1u64 {
+            1000u64
+        } else {
+            (rng >> 8u64) | 0x10000u64
+        }
+        let val: u32 = int.narrow((rng >> 32u64) & 0xFFFFFFFFu64)
+        if let Error(_) = store.put(mut tx, h.data, key, val) {
+            return Error(1u32)
+        }
+    }
+    Ok(store.info(mut tx).id.version)
+}
+
+fn gated_send_local(
+    mut rig: W3cRig,
+    mut state: HeadLoop,
+    clock: Clock,
+    take key: Bytes,
+    id: u64,
+    value: u32,
+) -> HeadWait waits {
+    let mut arg: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of_u32(), mut arg, value))
+    let request = LocalRequest(
+        dispatch_ns: host.mono_ns(clock),
+        id,
+        request: prof.word(NO_REQUEST),
+        clock,
+        deadline: 18446744073709551615u64,
+        origin: Wire(None),
+        caller: law_caller(1u64),
+        key: take key,
+        ordinal: None,
+        arg: take arg,
+        lease: latest.new(arc.new(HeadLife(active: true))),
+        identity: latest.new(arc.new(OwnerNumber(number: 1u64))),
+        seed: None,
+        activation: None,
+    )
+    let to = Some(copy_port(wire_me(rig.owner)))
+    let batch = RunRequests(Requests(to: take to, items: [LocalRequested(take request)]))
+    result.unwrap(pipeline_input(mut rig, mut state, take batch))
+}
+
+fn gated_drain_local_ids(rig: W3cRig) -> List[u64] {
+    let mut ids: List[u64] = list.new()
+    while let Ok(Command(take message)) = channel.try_receive(plain_messages(rig.releases)) {
+        if let Released(Release(owed: take owed, ..)) = take message {
+            for row in owed.outcomes {
+                if let LocalDelivery(id, Immediate(Returned(_)), _) = row {
+                    list.push(mut ids, id)
+                }
+            }
+        }
+    }
+    take ids
+}
+
+fn gated_wait_ack(
+    mut db: store.Db,
+    notices: store.SyncNotices,
+    ticket: store.Ticket,
+) -> Result[(), store.Error] waits {
+    while !store.ticket_acknowledged(db, ticket)? forever {
+        store.acknowledge(mut db)?
+        if store.ticket_acknowledged(db, ticket)? {
+            break
+        }
+        match notices {
+            ChannelSync(rx) => {
+                let _ = channel.receive(rx)
+            },
+            UnitSync(inbox) => {
+                let _ = conn.receive(inbox)
+            },
+        }
+    }
+    Ok(())
+}
+
+// Deterministic state-machine + crash/reopen law sweeping burst sizes below,
+// at, and above BOTH the frame threshold (SECOND_GROUP_MIN_FRAMES) and the byte
+// threshold (SECOND_GROUP_MIN_BYTES), plus concurrent ack ordering and simulated
+// crash/truncation replay across the threshold boundary.
+@test
+fn gated_second_credit_threshold_sweep_and_crash_replay(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(33554432u64)
+    options.settings.checkpoint_bytes = Some(16777216)
+    options.settings.group_bytes = Some(262144)
+    let (dir, server) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(81u64))
+    let db = result.unwrap(store.open(tasks, dir, clock, random, clone(options)))
+    let mut rig = gt_rig(take db, None, tasks, clock, Migrate, sink)
+    let notices = option.unwrap(store.sync_notices(mut rig.head.db))
+    let (to_pub, releases): (PublisherPost, PublisherInbox) = publisher_channel(256u64, RowsOnly)
+    rig.head.out = take to_pub
+    rig.releases = take releases
+    result
+        .unwrap(transact_unrecovered(
+        mut rig.head.r,
+        code.describe(gated_large_put),
+        4194304u64,
+        DEFAULT_STEPS,
+    ))
+    let large_key = client.entry_key(client.unrecovered_entry(code.describe(gated_large_put)))
+    rig.head.wakes = true
+    rig.head.upkeep.project_checked = store.main_commit_version(rig.head.db)
+    rig.head.upkeep.policy.project_commits = 512u64
+    assert(store.manage_journal_groups(mut rig.head.db))
+    let mut state = head_loop(0u64)
+    state.clocked = true
+    let Ok(AwaitInput) = pipeline_input(mut rig, mut state, ParkWake) else {
+        return Error("head did not settle")
+    }
+    let _ = gated_drain_local_ids(rig)
+    let mut next_id = 1u64
+    let mut expected_durable = gt_version(rig)
+    let mut workers: List[Task[()]] = list.new()
+    // Part 1: sweep burst sizes below (1, 2, 15, 31) and at/above (32, 33, 40) frame threshold.
+    for burst in [1u64, 2u64, 15u64, 31u64, 32u64, 33u64, 40u64] {
+        // Before sealing group 0, attach its latch; for burst < threshold it runs alone.
+        let store.FixtureSyncLatch(
+            submitted: take g0_sub,
+            release: take g0_rel,
+            forwarder: take g0_fwd,
+        ) = store.fixture_hold_group(mut rig.head.db, tasks)
+        list.push(mut workers, take g0_fwd)
+        let g0_id = next_id
+        next_id += 1u64
+        let AwaitHeld = gated_send_local(
+            mut rig,
+            mut state,
+            clock,
+            clone(large_key),
+            g0_id,
+            1u32,
+        ) else {
+            return Error("group 0 did not wait for sync")
+        }
+        assert(result.unwrap(channel.receive(g0_sub)) == 1u32)
+        let first_sub = state.submitted
+        let mut burst_ids: List[u64] = list.with_capacity(burst)
+        let mut g1_sub_opt: Option[Receiver[u32]] = None
+        let mut g1_rel_opt: Option[Sender[()]] = None
+        if burst >= SECOND_GROUP_MIN_FRAMES {
+            let store.FixtureSyncLatch(
+                submitted: take g1_sub,
+                release: take g1_rel,
+                forwarder: take g1_fwd,
+            ) = store.fixture_hold_group(mut rig.head.db, tasks)
+            list.push(mut workers, take g1_fwd)
+            g1_sub_opt = Some(take g1_sub)
+            g1_rel_opt = Some(take g1_rel)
+        }
+        for k in 0u64 .. burst {
+            let id = next_id
+            next_id += 1u64
+            list.push(mut burst_ids, id)
+            let AwaitHeld = gated_send_local(
+                mut rig,
+                mut state,
+                clock,
+                clone(large_key),
+                id,
+                1u32,
+            ) else {
+                return Error("burst commit did not wait for sync")
+            }
+            if k + 1u64 < SECOND_GROUP_MIN_FRAMES && state.submitted != first_sub {
+                return Error("burst \(burst) eagerly sealed at frame \(k + 1u64)")
+            }
+        }
+        if burst < SECOND_GROUP_MIN_FRAMES {
+            // Below threshold: stayed coalesced in head.last, zero eager submission.
+            assert(option.is_some(rig.head.last))
+            assert(state.submitted == first_sub)
+            let (pending_frames, _) = store.pending_journal_group(rig.head.db)
+            assert(pending_frames == burst)
+            // Release group 0 and wait for its ack WITHOUT calling store.durable (which seals pending frames).
+            let g0_ticket = option.unwrap(oldest_held_ticket(rig.head.held))
+            result.unwrap(channel.send(g0_rel, ()))
+            result.unwrap(gated_wait_ack(mut rig.head.db, notices, g0_ticket))
+            let (still_pending, _) = store.pending_journal_group(rig.head.db)
+            assert(still_pending == burst)
+            // Now latch group 1 right before SyncWake releases group 0 and seals the coalesced burst.
+            let store.FixtureSyncLatch(
+                submitted: take g1_sub,
+                release: take g1_rel,
+                forwarder: take g1_fwd,
+            ) = store.fixture_hold_group(mut rig.head.db, tasks)
+            list.push(mut workers, take g1_fwd)
+            let Ok(AwaitHeld) = pipeline_input(mut rig, mut state, SyncWake) else {
+                return Error("releasing group 0 did not seal coalesced burst \(burst)")
+            }
+            let got_g0 = gated_drain_local_ids(rig)
+            assert(got_g0 == [g0_id])
+            assert(result.unwrap(channel.receive(g1_sub)) == int.narrow(burst))
+            assert(option.is_none(rig.head.last))
+            let g1_ticket = option.unwrap(oldest_held_ticket(rig.head.held))
+            result.unwrap(channel.send(g1_rel, ()))
+            result.unwrap(gated_wait_ack(mut rig.head.db, notices, g1_ticket))
+            result.unwrap(release_held(mut rig.head, false))
+            assert(gated_drain_local_ids(rig) == burst_ids)
+        } else {
+            // At/above threshold: second credit overlapped group 0 immediately at frame 32!
+            let g1_sub = option.unwrap(take g1_sub_opt)
+            let g1_rel = option.unwrap(take g1_rel_opt)
+            assert(state.submitted > first_sub)
+            assert(result.unwrap(channel.receive(g1_sub)) == int.narrow(SECOND_GROUP_MIN_FRAMES))
+            let tail = burst - SECOND_GROUP_MIN_FRAMES
+            if tail == 0u64 {
+                assert(option.is_none(rig.head.last))
+                // Test cumulative ack on burst == 32 (both g0 and g1 sync before release).
+                let newest = option.unwrap(newest_held_ticket(rig.head.held))
+                result.unwrap(channel.send(g0_rel, ()))
+                result.unwrap(channel.send(g1_rel, ()))
+                result.unwrap(gated_wait_ack(mut rig.head.db, notices, newest))
+                result.unwrap(release_held(mut rig.head, false))
+                let mut want: List[u64] = [g0_id]
+                list.append(mut want, burst_ids)
+                assert(gated_drain_local_ids(rig) == want)
+            } else {
+                // Remaining tail stays coalesced in head.last while both credits are busy.
+                assert(option.is_some(rig.head.last))
+                // Split ack: release g0, g1 still in flight -> tail (< 32) stays coalesced!
+                let oldest = option.unwrap(oldest_held_ticket(rig.head.held))
+                result.unwrap(channel.send(g0_rel, ()))
+                result.unwrap(gated_wait_ack(mut rig.head.db, notices, oldest))
+                result.unwrap(release_held(mut rig.head, false))
+                assert(gated_drain_local_ids(rig) == [g0_id])
+                assert(option.is_some(rig.head.last))
+                assert(!can_seal(rig.head.db, rig.head.last, rig.head.held, state))
+                // Release g1 -> 0 in flight; latch g2 right before SyncWake seals tail!
+                let g1_ticket = option.unwrap(oldest_held_ticket(rig.head.held))
+                result.unwrap(channel.send(g1_rel, ()))
+                result.unwrap(gated_wait_ack(mut rig.head.db, notices, g1_ticket))
+                let store.FixtureSyncLatch(
+                    submitted: take g2_sub,
+                    release: take g2_rel,
+                    forwarder: take g2_fwd,
+                ) = store.fixture_hold_group(mut rig.head.db, tasks)
+                list.push(mut workers, take g2_fwd)
+                let Ok(AwaitHeld) = pipeline_input(mut rig, mut state, SyncWake) else {
+                    return Error("g1 ack did not seal coalesced tail")
+                }
+                assert(result.unwrap(channel.receive(g2_sub)) == int.narrow(tail))
+                let g2_ticket = option.unwrap(oldest_held_ticket(rig.head.held))
+                result.unwrap(channel.send(g2_rel, ()))
+                result.unwrap(gated_wait_ack(mut rig.head.db, notices, g2_ticket))
+                result.unwrap(release_held(mut rig.head, false))
+                let got_g1_and_tail = gated_drain_local_ids(rig)
+                assert(got_g1_and_tail == burst_ids)
+            }
+        }
+        expected_durable += 1u64 + burst
+    }
+    // Part 2: byte-threshold overlap (< 32 frames, >= SECOND_GROUP_MIN_BYTES) while g0 is in flight.
+    {
+        let store.FixtureSyncLatch(
+            submitted: take g0_sub,
+            release: take g0_rel,
+            forwarder: take g0_fwd,
+        ) = store.fixture_hold_group(mut rig.head.db, tasks)
+        list.push(mut workers, take g0_fwd)
+        let g0_id = next_id
+        next_id += 1u64
+        let AwaitHeld = gated_send_local(
+            mut rig,
+            mut state,
+            clock,
+            clone(large_key),
+            g0_id,
+            1u32,
+        ) else {
+            return Error("byte-threshold g0 failed")
+        }
+        assert(result.unwrap(channel.receive(g0_sub)) == 1u32)
+        let first_sub = state.submitted
+        let store.FixtureSyncLatch(
+            submitted: take g1_sub,
+            release: take g1_rel,
+            forwarder: take g1_fwd,
+        ) = store.fixture_hold_group(mut rig.head.db, tasks)
+        list.push(mut workers, take g1_fwd)
+        let mut big_count = 0u64
+        while state.submitted == first_sub && big_count < 16u64 {
+            let v_before = gt_version(rig)
+            let id = next_id
+            next_id += 1u64
+            big_count += 1u64
+            let packed: u32 = 800u32 | (int.narrow(big_count) << 16u32)
+            let AwaitHeld = gated_send_local(
+                mut rig,
+                mut state,
+                clock,
+                clone(large_key),
+                id,
+                packed,
+            ) else {
+                return Error("large commit failed")
+            }
+            if gt_version(rig) != v_before + 1u64 {
+                return Error(
+                    "large commit \(big_count) did not commit (ver=\(gt_version(rig)) vs \(v_before))",
+                )
+            }
+        }
+        if state.submitted == first_sub || big_count >= SECOND_GROUP_MIN_FRAMES {
+            let (pf, pb) = store.pending_journal_group(rig.head.db)
+            return Error(
+                "byte threshold failed to overlap below frame count (frames=\(big_count) pending_frames=\(pf) pending_bytes=\(pb))",
+            )
+        }
+        assert(result.unwrap(channel.receive(g1_sub)) == int.narrow(big_count))
+        let newest = option.unwrap(newest_held_ticket(rig.head.held))
+        result.unwrap(channel.send(g0_rel, ()))
+        result.unwrap(channel.send(g1_rel, ()))
+        result.unwrap(gated_wait_ack(mut rig.head.db, notices, newest))
+        result.unwrap(release_held(mut rig.head, false))
+        let _ = gated_drain_local_ids(rig)
+        expected_durable += 1u64 + big_count
+    }
+    // Part 3: leave an UN-ACKED coalesced group open while group 0 is in flight, then SIGKILL-crash!
+    // Cancel g0_fwd before releasing g0_rel and drop rig without closing so neither g0 nor the
+    // 5 coalesced frames reach disk. Every durable commit must survive with zero corruption.
+    {
+        let store.FixtureSyncLatch(
+            submitted: take g0_sub,
+            release: take g0_rel,
+            forwarder: take g0_fwd,
+        ) = store.fixture_hold_group(mut rig.head.db, tasks)
+        let AwaitHeld = gated_send_local(
+            mut rig,
+            mut state,
+            clock,
+            clone(large_key),
+            next_id,
+            1u32,
+        ) else {
+            return Error("crash-tail g0 failed")
+        }
+        next_id += 1u64
+        assert(result.unwrap(channel.receive(g0_sub)) == 1u32)
+        // Stage 5 below-threshold commits in head.last (never submitted) then crash before g0 acks.
+        for _k in 0u64 .. 5u64 {
+            let AwaitHeld = gated_send_local(
+                mut rig,
+                mut state,
+                clock,
+                clone(large_key),
+                next_id,
+                7u32,
+            ) else {
+                return Error("crash-tail coalesced commit failed")
+            }
+            next_id += 1u64
+        }
+        assert(option.is_some(rig.head.last))
+        assert(list.len(gated_drain_local_ids(rig)) == 0u64)
+        // Simulate SIGKILL: cancel g0_fwd while held, drop rig & notices without graceful close.
+        let _ = task.cancel_join(take g0_fwd)
+        drop(take g0_rel)
+        drop(take notices)
+        drop(take rig)
+        for take worker in take workers {
+            let _ = task.join(take worker)
+        }
+    }
+    let (take image, _) = fate_crash_unmount(take dir, take server)
+    let mut cut = take image
+    let mut plan = std.sim.world.plan(83u64)
+    std.sim.fs.crash(mut cut, mut plan)
+    let (
+        reopen_dir,
+        reopen_srv,
+    ) = fate_crash_mount(tasks, clock, take cut, std.sim.world.plan(89u64))
+    options.settings.create = Some(false)
+    let mut reopened = result.unwrap(store.open(tasks, reopen_dir, clock, random, options))
+    let kept = store.version(store.snapshot(reopened))
+    drop(take reopened)
+    let _ = fate_crash_unmount(take reopen_dir, take reopen_srv)
+    if kept != expected_durable {
+        return Error("crash reopen version \(kept) != expected durable \(expected_durable)")
+    }
     Ok(())
 }

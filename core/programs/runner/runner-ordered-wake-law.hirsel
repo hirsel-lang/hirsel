@@ -659,14 +659,19 @@ fn ordered_revoked_claim_fences_issued_answers(
     Ok(())
 }
 
-// Hold the tag search at slot zero and time only the release. Preparing
-// the rings and releasing the relocated tag are outside the measurement.
+// Hold the target ring at slot zero and time only the O(1) indexed release.
+// Preparing the rings and releasing the tail tag are outside the measurement.
 fn owner_release_steps(count: u64) -> (u64, bool) {
     let mut port = queue_send_port(1u64)
     let owner = store.queue_owner_placeholder()
-    let digest = store.request_digest(b"owner", b"position")
+    let mut first_tag = 0u64
+    let mut last_tag = 0u64
     for p in 0u64 .. count {
-        let _ = owner_ring_acquire_at(mut port, None, owner, true, p, digest)
+        let tag = owner_ring_acquire_at(mut port, None, owner, true, p, None)
+        if p == 0u64 {
+            first_tag = tag
+        }
+        last_tag = tag
     }
     let slot = cell.new(take port)
     let (Ok(Ok(Ok(()))), left) = runtime.measured_steps(
@@ -674,9 +679,9 @@ fn owner_release_steps(count: u64) -> (u64, bool) {
         scoped fn() {
             cell.with(
                 slot,
-                (),
-                fn(mut value: QueueSendPort, take unused: ()) {
-                    owner_ring_release(mut value, 1u64, true, 0u64)
+                first_tag,
+                fn(mut value: QueueSendPort, take tag: u64) {
+                    owner_ring_release(mut value, tag, true, 0u64)
                 },
             )
         },
@@ -684,20 +689,33 @@ fn owner_release_steps(count: u64) -> (u64, bool) {
         fail("owner removal exceeded step grant")
     }
     let mut remaining = cell.into_inner(take slot)
-    assert(list.len(remaining.owners) == count - 1u64)
-    let moved = remaining.owners[0u64].tag == count
-    owner_ring_release(mut remaining, count, true, count - 1u64)
-    assert(list.len(remaining.owners) == count - 2u64)
-    (1000000u64 - left, moved)
+    let (kept_idle, idle_after_one) = match view remaining.owner_index {
+        Some(index) => {
+            let kept = match view index.owners[0u64] {
+                Some(ring) => owner_idle(ring) && ring.tag == first_tag,
+                None => false,
+            }
+            (kept, index.idle_count)
+        },
+        None => (false, 0u64),
+    }
+    assert(idle_after_one == 1u64)
+    owner_ring_release(mut remaining, last_tag, true, count - 1u64)
+    let idle_after_two = match view remaining.owner_index {
+        Some(index) => index.idle_count,
+        None => 0u64,
+    }
+    assert(idle_after_two == 2u64)
+    (1000000u64 - left, kept_idle)
 }
 
 @test
 fn owner_ring_swap_remove_constant_steps() -> Result[(), String] {
-    let (few, small_swap) = owner_release_steps(4u64)
-    let (many, large_swap) = owner_release_steps(256u64)
-    if !small_swap || !large_swap || few != many {
+    let (few, small_idle) = owner_release_steps(4u64)
+    let (many, large_idle) = owner_release_steps(256u64)
+    if !small_idle || !large_idle || few != many {
         return Error(
-            "owner removal at 4 and 256 rings: steps \(few), \(many), moved tail \(small_swap), \(large_swap)",
+            "owner release at 4 and 256 rings: steps \(few), \(many), idle kept \(small_idle), \(large_idle)",
         )
     }
     Ok(())
@@ -706,23 +724,34 @@ fn owner_ring_swap_remove_constant_steps() -> Result[(), String] {
 @test
 fn ordered_local_positions_wrap_and_rehash() -> Result[(), String] {
     let owner = store.queue_owner_placeholder()
-    let digest = store.request_digest(b"owner", b"position")
     let mut port = queue_send_port(1u64)
     let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(40u64)
     for id in 0u64 .. 10u64 {
         let p = 7u64 + 8u64 * id
-        result.unwrap(queue_port_register_verified(mut port, 11u64, id, owner, true, p, digest))
+        result.unwrap(queue_port_register_verified(mut port, 11u64, id, owner, true, p, None))
         if id == 0u64 {
-            assert(list.len(port.owners[0u64].slots) == 0u64)
+            let Some(index) = view port.owner_index else {
+                return Error("missing owner index")
+            }
+            let Some(ring0) = view index.owners[0u64] else {
+                return Error("missing owner ring slot 0")
+            }
+            assert(list.len(ring0.slots) == 0u64)
         }
     }
-    assert(list.len(port.owners[0u64].slots) > QUEUE_RING_INITIAL)
+    let Some(index_grown) = view port.owner_index else {
+        return Error("missing grown owner index")
+    }
+    let Some(ring0_grown) = view index_grown.owners[0u64] else {
+        return Error("missing grown owner ring slot 0")
+    }
+    assert(list.len(ring0_grown.slots) > QUEUE_RING_INITIAL)
     for id in 0u64 .. 10u64 {
         let p = 7u64 + 8u64 * id
         let next = id + 10u64
         let Error(
             1008u16,
-        ) = queue_port_register_verified(mut port, 11u64, next, owner, true, p, digest) else {
+        ) = queue_port_register_verified(mut port, 11u64, next, owner, true, p, None) else {
             return Error("accepted a live local position after wrap and growth")
         }
         assert(!queue_port_contains(port, next))
@@ -741,13 +770,13 @@ fn ordered_local_positions_wrap_and_rehash() -> Result[(), String] {
                 owner,
                 true,
                 p + 8u64,
-                digest,
+                None,
             ) else {
                 return Error("vacant inline position admitted a duplicate from the ring")
             }
             assert(!queue_port_contains(port, next))
         }
-        result.unwrap(queue_port_register_verified(mut port, 11u64, next, owner, true, p, digest))
+        result.unwrap(queue_port_register_verified(mut port, 11u64, next, owner, true, p, None))
     }
     for id in 10u64 .. 20u64 {
         let CreditParts(
@@ -769,18 +798,33 @@ fn ordered_handles_survive_wrapped_out_of_order_releases() -> Result[(), String]
     let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(256u64)
     for i in 0u64 .. 64u64 {
         let id = 127u64 + 128u64 * i
+        let is_local = i % 2u64 == 1u64
+        let d = if is_local {
+            None
+        } else {
+            Some(digest)
+        }
         result
             .unwrap(queue_port_register_verified(
             mut port,
             100u64 + i,
             id,
             owner,
-            i % 2u64 == 1u64,
+            is_local,
             i / 2u64,
-            digest,
+            d,
         ))
     }
-    result.unwrap(queue_port_register_verified(mut port, 99u64, 0u64, owner, false, 0u64, digest))
+    result
+        .unwrap(queue_port_register_verified(
+        mut port,
+        99u64,
+        0u64,
+        owner,
+        false,
+        0u64,
+        Some(digest),
+    ))
     for k in 0u64 .. 64u64 {
         let i = (k * 17u64) % 64u64
         let id = 127u64 + 128u64 * i
@@ -795,12 +839,19 @@ fn ordered_handles_survive_wrapped_out_of_order_releases() -> Result[(), String]
     assert(queue_port_get(port, 0u64) == Some((99u64, 0u64, 0u64)))
     let Error(
         1008u16,
-    ) = queue_port_register_verified(mut port, 1u64, 1u64, owner, false, 0u64, other) else {
+    ) = queue_port_register_verified(mut port, 1u64, 1u64, owner, false, 0u64, Some(other)) else {
         return Error("a duplicate lost its digest when the first reply left")
     }
     let CreditParts(owner: take credit, ..) = credit_parts(release, 1u64, 0u64, 40u64, 128u64, None)
     let _ = queue_writer_sent(mut port, QueueRevoked(0u64, take credit))
-    assert(queue_port_len(port) == 0u64 && owner_idle(port.owners[0u64]))
+    let idle0 = match view port.owner_index {
+        Some(index) => match view index.owners[0u64] {
+            Some(ring) => owner_idle(ring),
+            None => true,
+        },
+        None => true,
+    }
+    assert(queue_port_len(port) == 0u64 && idle0)
     Ok(())
 }
 
@@ -939,6 +990,278 @@ fn ordered_release_ticket_membership(
             }
         }
     }
+    w3c_close(take rig)
+    Ok(())
+}
+
+type RefOutstanding {
+    handle: u64,
+    owner_idx: u64,
+    owner_epoch: u64,
+    local: bool,
+    position: u64,
+}
+
+type RefSlot {
+    refs: u64,
+    digest: Option[store.RequestDigest],
+}
+
+fn owner_churn_prng(state: u64) -> u64 {
+    let mut z = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+fn owner_ring_assert_invariants(port: QueueSendPort) {
+    let Some(index) = view port.owner_index else {
+        return
+    }
+    assert(index.idle_count <= OWNER_IDLE_CAP)
+    let mut live_slots = 0u64
+    let mut idle_slots = 0u64
+    for i in 0u64 .. list.len(index.owners) {
+        if let Some(ring) = view index.owners[i] {
+            live_slots += 1u64
+            let slot_part = (ring.tag & OWNER_SLOT_MASK) - 1u64
+            assert(slot_part == i)
+            if ring.idle_seq != 0u64 {
+                idle_slots += 1u64
+                assert(owner_idle(ring))
+            } else {
+                assert(!owner_idle(ring))
+            }
+        }
+    }
+    assert(live_slots == index.live)
+    assert(idle_slots == index.idle_count)
+    let mut table_entries = 0u64
+    let mut seen_slots: Map[u64, ()] = map.new()
+    for e in index.table {
+        if e != 0u32 {
+            let idx: u64 = int.widen(e - 1u32)
+            assert(idx < list.len(index.owners))
+            assert(option.is_some(view index.owners[idx]))
+            assert(!map.contains(seen_slots, idx))
+            map.insert(mut seen_slots, idx, ())
+            table_entries += 1u64
+        }
+    }
+    assert(table_entries == index.live)
+}
+
+// Randomized churn/state-machine law driving >= 96 distinct real QueueOwners through
+// allocate, duplicate-join, conflict-reject, out-of-order credit return, idle caching,
+// eviction beyond OWNER_IDLE_CAP, idle-queue compaction, and epoch-reopen cycles.
+// Asserts exact parity with a reference map model, hash-table integrity, and zero credit leaks.
+@test
+fn owner_ring_randomized_churn_matches_reference_model(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let owner_count = 96u64
+    let mut owners: List[store.QueueOwner] = list.with_capacity(owner_count)
+    let mut epochs: List[u64] = list.with_capacity(owner_count)
+    let mut bindings: List[store.QueueBinding] = list.with_capacity(owner_count)
+    let caller = group_caller(rig)
+    for i in 0u64 .. owner_count {
+        let stream = w3c_stream(rig, int.narrow(i + 1u64))
+        let name = store.StreamKey(caller: clone(caller), id: stream)
+        let b = store.queue_binding(
+            [int.narrow(i % 251u64); 16],
+            [int.narrow((i * 7u64) % 251u64); 16],
+        )
+        let QueueReady(
+            take o,
+            _,
+            _,
+        ) = result
+            .unwrap(store.resume_queue(
+            mut rig.head.db,
+            name,
+            b,
+            1u64,
+            i + 1u64,
+            None,
+            None,
+            true,
+        )) else {
+            return Error("failed to create owner \(i)")
+        }
+        list.push(mut owners, take o)
+        list.push(mut epochs, 1u64)
+        list.push(mut bindings, b)
+    }
+    let port_epoch = 13u64
+    let mut port = queue_send_port(port_epoch)
+    let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(2048u64)
+    let digests: List[
+        store.RequestDigest,
+    ] = [
+        store.request_digest(b"churn", b"d0"),
+        store.request_digest(b"churn", b"d1"),
+        store.request_digest(b"churn", b"d2"),
+        store.request_digest(b"churn", b"d3"),
+    ]
+    // Reference model:
+    //   ref_sends: send_id -> RefOutstanding
+    //   ref_slots: (owner_idx, epoch, local, pos) -> RefSlot
+    let mut ref_sends: Map[u64, RefOutstanding] = map.new()
+    let mut ref_ids: List[u64] = list.new()
+    let mut ref_slots: Map[(u64, u64, bool, u64), RefSlot] = map.new()
+    let mut next_id = 1u64
+    let mut registered_total = 0u64
+    let mut returned_total = 0u64
+    let mut prng = 0x1234abcd9876fedcu64
+    for step in 0u64 .. 1200u64 {
+        prng = owner_churn_prng(prng)
+        let action = prng % 10u64
+        if action < 6u64 || list.len(ref_ids) == 0u64 {
+            // Register a new verified send (Send-Once local=true OR Recovered local=false)
+            prng = owner_churn_prng(prng)
+            let oi = prng % owner_count
+            let local = ((prng >> 8u64) % 2u64) == 1u64
+            let pos = (prng >> 16u64) % 12u64
+            let d_idx = (prng >> 24u64) % 4u64
+            let digest = if local {
+                None
+            } else {
+                Some(digests[d_idx])
+            }
+            let handle = 1000u64 + oi * 10u64 + ((prng >> 32u64) % 3u64)
+            let id = next_id
+            next_id += 1u64
+            let ep = epochs[oi]
+            let key = (oi, ep, local, pos)
+            let expected_ok = match map.get(ref_slots, key) {
+                None => true,
+                Some(held) => !local && held.digest == digest,
+            }
+            let got = queue_port_register_verified(
+                mut port,
+                handle,
+                id,
+                owners[oi],
+                local,
+                pos,
+                digest,
+            )
+            if expected_ok {
+                let Ok(()) = got else {
+                    return Error("step \(step): rejected valid registration")
+                }
+                registered_total += 1u64
+                map.insert(
+                    mut ref_sends,
+                    id,
+                    RefOutstanding(handle, owner_idx: oi, owner_epoch: ep, local, position: pos),
+                )
+                list.push(mut ref_ids, id)
+                let next_refs = match map.get(ref_slots, key) {
+                    Some(held) => held.refs + 1u64,
+                    None => 1u64,
+                }
+                map.insert(mut ref_slots, key, RefSlot(refs: next_refs, digest))
+            } else {
+                let Error(1008u16) = got else {
+                    return Error("step \(step): accepted conflicting duplicate registration")
+                }
+                assert(!queue_port_contains(port, id))
+            }
+        } else if action < 9u64 {
+            // Release a random live send out of order and verify credit return!
+            prng = owner_churn_prng(prng)
+            let pick = prng % list.len(ref_ids)
+            let id = list.swap_remove(mut ref_ids, pick)
+            let info = option.unwrap(map.remove(mut ref_sends, id))
+            assert(queue_port_get(port, id) == Some((info.handle, info.owner_epoch, info.position)))
+            let CreditParts(
+                owner: take credit,
+                head: take head_half,
+                ..,
+            ) = credit_parts(release, port_epoch, id, 40u64, 128u64, None)
+            drop(take head_half)
+            let Ok(CallReleased(_)) = channel.try_receive(returned) else {
+                return Error("step \(step): missing head credit half")
+            }
+            drop(queue_writer_sent(mut port, QueueRevoked(id, take credit)))
+            let Ok(CallReleased(got_part)) = channel.try_receive(returned) else {
+                return Error("step \(step): leaked credit on release of \(id)")
+            }
+            assert(got_part.epoch == port_epoch && got_part.sequence == id)
+            returned_total += 1u64
+            assert(!queue_port_contains(port, id))
+            let key = (info.owner_idx, info.owner_epoch, info.local, info.position)
+            let held = option.unwrap(map.remove(mut ref_slots, key))
+            if held.refs > 1u64 {
+                map.insert(mut ref_slots, key, RefSlot(refs: held.refs - 1u64, digest: held.digest))
+            }
+        } else {
+            // Reopen a random owner on a new epoch (retiring old identity on that stream index)
+            prng = owner_churn_prng(prng)
+            let oi = prng % owner_count
+            let next_ep = epochs[oi] + 1u64
+            let stream = w3c_stream(rig, int.narrow(oi + 1u64))
+            let name = store.StreamKey(caller: clone(caller), id: stream)
+            let QueueReady(
+                take reopened,
+                _,
+                _,
+            ) = result
+                .unwrap(store.resume_queue(
+                mut rig.head.db,
+                name,
+                bindings[oi],
+                next_ep,
+                oi + 1u64 + next_ep * 100u64,
+                None,
+                None,
+                false,
+            )) else {
+                return Error("step \(step): failed to reopen owner \(oi)")
+            }
+            owners[oi] = take reopened
+            epochs[oi] = next_ep
+        }
+        assert(queue_port_len(port) == map.len(ref_sends))
+        if step % 25u64 == 0u64 {
+            owner_ring_assert_invariants(port)
+        }
+    }
+    // Drain all remaining active sends and assert zero leaked credits and clean idle cache.
+    while let Some(id) = list.pop(mut ref_ids) {
+        let info = option.unwrap(map.remove(mut ref_sends, id))
+        assert(queue_port_get(port, id) == Some((info.handle, info.owner_epoch, info.position)))
+        let CreditParts(
+            owner: take credit,
+            head: take head_half,
+            ..,
+        ) = credit_parts(release, port_epoch, id, 40u64, 128u64, None)
+        drop(take head_half)
+        let Ok(CallReleased(_)) = channel.try_receive(returned) else {
+            return Error("drain: missing head credit half")
+        }
+        drop(queue_writer_sent(mut port, QueueRevoked(id, take credit)))
+        let Ok(CallReleased(got_part)) = channel.try_receive(returned) else {
+            return Error("drain: leaked credit on release of \(id)")
+        }
+        assert(got_part.epoch == port_epoch && got_part.sequence == id)
+        returned_total += 1u64
+    }
+    assert(queue_port_len(port) == 0u64)
+    assert(registered_total == returned_total)
+    let Error(Empty) = channel.try_receive(returned) else {
+        return Error("duplicate credit returned")
+    }
+    owner_ring_assert_invariants(port)
+    let Some(index) = view port.owner_index else {
+        return Error("drain: missing owner index")
+    }
+    assert(index.live == index.idle_count)
     w3c_close(take rig)
     Ok(())
 }

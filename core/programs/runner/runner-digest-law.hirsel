@@ -714,3 +714,367 @@ fn single_refusal_holds_credit_until_sent(
     w3c_close(take rig)
     Ok(())
 }
+
+// End-to-end Front -> wire_message -> wire_accept_ordered -> wire_plan_ordered ->
+// wire_post_ordered_core law verifying:
+// 1. OnceStart (both inline Call and multi-piece CallPiece) omits SHA-256 (0-bit trailer,
+//    parts.digest == None), still validates slot key, and rejects forged Some(digest) with 1008.
+// 2. NumberedStart (both inline Call and multi-piece CallPiece) enforces SHA-256 (1-bit trailer,
+//    parts.digest == Some(SHA-256(key || arg))), rejects missing digest (None) with 1008, and
+//    rejects corrupted/mismatched digest on duplicate position with 1008.
+fn digest_law_hello_registry(
+    mut rig: W3cRig,
+    mut front: FramedLaw,
+    session: u64,
+    mut writer: WriteHalf,
+) waits {
+    let Open(
+        caller: take caller,
+        entries: take entries,
+    ) = replace(mut rig.owner.seat.handshake, AwaitHello(None)) else {
+        fail("missing law entries")
+    }
+    let principal: Caller = clone(caller)
+    let mut keys: List[Bytes] = list.new()
+    for i in 0u64 .. list.len(entries) {
+        list.push(mut keys, clone(entries[i].0))
+    }
+    let old: Registry[(), W3cHandles] = registry()
+    result
+        .unwrap(wire_bind_generation(
+        mut rig.owner,
+        old,
+        RebindSession(8u64),
+        1048576u64,
+        8u64,
+        None,
+    ))
+    let next = 9u64
+    let mut reg = w3c_registry()
+    result.unwrap(transact_unrecovered(mut reg, w3c_put, 65536u64, DEFAULT_STEPS))
+    let allocate = wire_allocator_at(take reg, 1048576u64, next, None)
+    let _ = result.unwrap(wire_step(mut rig.owner, mut rig.work, WRenew(next)))
+    let Rebound(None) = result.unwrap(allocate(mut rig.owner, RebindSession(next))) else {
+        fail("a pre-Hello connection bound a table")
+    }
+    let want = WindowWant(calls: 8u32, byte_count: 4096u64, head_bytes: 64u32)
+    framed_law_send(mut front, Credit(session, 4u64))
+    placed_call_send(mut writer, Hello(wire_client.wants(keys), want, None, 4294967295u32))
+    let body = digest_law_message(mut front, session)
+    let Hello(
+        take wanted,
+        _,
+        _,
+        _,
+    ) = result.unwrap(std.codec.decode((std.codec.of() : std.codec.Codec[Frame]), body)) else {
+        fail("missing Hello")
+    }
+    rig.owner.seat.handshake = Binding(take wanted)
+    let ReplySlots(
+        _,
+        take binding,
+    ) = result.unwrap(allocate(mut rig.owner, AcceptHello(take principal))) else {
+        fail("missing slot map")
+    }
+    assert(binding.activation == next)
+    let DigestSlots(activation, keys: take table, offsets: take offsets) = take binding
+    framed_law_send(mut front, DigestTable(activation, list.len(table), 0u64, clone(table)))
+    framed_law_send(mut front, DigestBind(session, activation, take offsets))
+    framed_law_send(mut front, Bound(session, 8u64, 4096u64))
+    let Placing(
+        caller: take accepted,
+        entries: take placed,
+        ..,
+    ) = replace(mut rig.owner.seat.handshake, AwaitHello(None)) else {
+        fail("placement missing")
+    }
+    rig.owner.seat.handshake = Open(caller: take accepted, entries: take placed)
+}
+
+@test
+fn once_start_omits_digest_while_recovered_fifo_enforces_sha256(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut front = framed_law(n, c, tasks)
+    let (session, _r_client, take w_client) = framed_law_client(mut front, n)
+    let mut client = take w_client
+    let mut rig = w3c_rig(tasks, c, random, sink)
+    result.unwrap(transact_unrecovered(mut rig.head.r, w3c_put, 65536u64, DEFAULT_STEPS))
+    let once_slot_idx = list.len(rig.head.r.t.exported) - 1u64
+    let once_key = http_law_key(rig.head.r.t.exported[once_slot_idx])
+    let recovered_key = http_law_key(rig.head.r.t.exported[0u64])
+    // Add the unrecovered slot to the rig's handshake before running Hello against rig.head.r.
+    let once_wire_slot: u32 = if let Open(
+        caller: _,
+        entries: mut existing,
+    ) = rig.owner.seat.handshake {
+        let idx: u32 = int.narrow(list.len(existing))
+        list.push(mut existing, (arc.new(clone(once_key)), known_registered_unindexed()))
+        idx
+    } else {
+        return Error("rig session not open")
+    }
+    digest_law_hello_registry(mut rig, mut front, session, mut client)
+    let stream = w3c_stream(rig, 9u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    let watch = latest.new(arc.new(true))
+    wire_install_queue(mut rig.work, stream, 1u64, take watch, QueueReady(clone(owner), None, None))
+    // Build a Call with BOTH inline OnceStart (slot = once_wire_slot) AND inline NumberedStart (slot = 0).
+    let once_arg = w3c_arg(42u32)
+    let rec_arg = w3c_arg(77u32)
+    let inline_call = Call(
+        [
+            OnceStart(
+                int.narrow(list.len(once_arg)),
+                QueueCallItem(
+                    handle: 1u64,
+                    epoch: 1u64,
+                    key: clone(once_key),
+                    position: 0u64,
+                    slot: once_wire_slot,
+                    deadline_ms: 30000u32,
+                    arg: clone(once_arg),
+                    trace: None,
+                ),
+            ),
+            NumberedStart(
+                int.narrow(list.len(rec_arg)),
+                QueueCallItem(
+                    handle: 1u64,
+                    epoch: 1u64,
+                    key: clone(recovered_key),
+                    position: 0u64,
+                    slot: 0u32,
+                    deadline_ms: 30000u32,
+                    arg: clone(rec_arg),
+                    trace: None,
+                ),
+            ),
+        ],
+        list.new(),
+    )
+    placed_call_send(mut client, inline_call)
+    let raw_msg = digest_law_message(mut front, session)
+    let end = result.unwrap(wire_message_end(raw_msg))
+    let body = list.slice(raw_msg, 0u64, end)
+    let trailer = list.slice(raw_msg, end, list.len(raw_msg))
+    // Presence bitmap: bit 0 (OnceStart) MUST be 0, bit 1 (NumberedStart) MUST be 1 -> byte == 0x02!
+    assert(list.len(trailer) == 65u64 && trailer[64u64] == 2u8)
+    let expected_rec_digest = store.request_digest(recovered_key, rec_arg)
+    let amount = CreditAmount(calls: 16u64, byte_count: 8192u64)
+    let mut ledger = place_credit(amount, 16u64, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
+    let want = WindowWant(calls: 16u32, byte_count: 8192u64, head_bytes: 64u32)
+    let epoch = credit_join(mut ledger, b"caller", want, clone(rig.owner.seat.reply_bounds))
+    let _ = credit_raises(mut ledger)
+    let (release, _ret): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    let at = host.mono_ns(c)
+    let Some(
+        Decoded(Call(take starts, _), _, take parts, _),
+    ) = result
+        .unwrap(wire_message(
+        body,
+        trailer,
+        WIRE_FRAME_MAX,
+        at,
+        c,
+        epoch,
+        release,
+        None,
+        mut ledger,
+    )) else {
+        return Error("failed to decode inline Call with OnceStart + NumberedStart")
+    }
+    assert(deque.len(parts) == 2u64)
+    let p0 = option.unwrap(deque.get(parts, 0u64))
+    let p1 = option.unwrap(deque.get(parts, 1u64))
+    if option.is_some(p0.digest) {
+        return Error("OnceStart inline call unexpectedly carried a SHA-256 digest")
+    }
+    if p1.digest != Some(expected_rec_digest) {
+        return Error("NumberedStart inline call did not carry exact SHA-256 digest")
+    }
+    // Verify wire_accept_ordered rejects forged digest on OnceStart & missing digest on NumberedStart!
+    let OnceStart(once_len, take once_item) = clone(starts[0u64]) else {
+        return Error("expected OnceStart at index 0")
+    }
+    let Error(
+        1008u16,
+    ) = wire_accept_ordered(
+        mut rig.owner,
+        rig.work,
+        once_len,
+        clone(once_item),
+        true,
+        Some(expected_rec_digest),
+        at,
+    ) else {
+        return Error("wire_accept_ordered accepted forged digest on OnceStart")
+    }
+    let NumberedStart(rec_len, take rec_item) = clone(starts[1u64]) else {
+        return Error("expected NumberedStart at index 1")
+    }
+    let Error(
+        1008u16,
+    ) = wire_accept_ordered(
+        mut rig.owner,
+        rig.work,
+        rec_len,
+        clone(rec_item),
+        false,
+        None,
+        at,
+    ) else {
+        return Error("wire_accept_ordered accepted missing digest on NumberedStart")
+    }
+    // Verify happy-path accept -> plan -> post for BOTH OnceStart (None) and NumberedStart (Some(digest)),
+    // AND verify duplicate NumberedStart with tampered digest is rejected with 1008!
+    result
+        .unwrap(wire_accept_ordered(
+        mut rig.owner,
+        rig.work,
+        once_len,
+        take once_item,
+        true,
+        None,
+        at,
+    ))
+    result
+        .unwrap(wire_accept_ordered(
+        mut rig.owner,
+        rig.work,
+        rec_len,
+        clone(rec_item),
+        false,
+        Some(expected_rec_digest),
+        at,
+    ))
+    let PlannedCalls(
+        take plans,
+        _,
+    ) = result
+        .unwrap(wire_service_allocate(
+        mut rig.owner,
+        rig.head.r,
+        wire_key_catalog(rig.head.r),
+        PlanCall,
+    )) else {
+        return Error("expected PlannedCalls")
+    }
+    rig.work.state.requests.call_credits = take parts
+    result.unwrap(wire_apply_plan(mut rig.owner, mut rig.work, PlannedCalls(take plans, false)))
+    assert(list.len(rig.work.state.requests.posts) == 2u64)
+    // Now attempt duplicate NumberedStart at position 0 with tampered digest -> must fail with 1008!
+    let tampered = store.request_digest(recovered_key, w3c_arg(999u32))
+    let PlannedOrdered(
+        1u64,
+        take bad_op,
+        None,
+    ) = result
+        .unwrap(wire_plan_ordered(
+        rig.owner,
+        rig.head.r,
+        stream,
+        false,
+        take rec_item,
+        Some(tampered),
+        at,
+    )) else {
+        return Error("failed to plan tampered duplicate")
+    }
+    rig
+        .work
+        .state
+        .requests
+        .active_credit = Some(credit_parts(
+        release,
+        epoch,
+        99u64,
+        40u64,
+        DEFAULT_REPLY_MAX,
+        Some(tampered),
+    ))
+    let Error(
+        1008u16,
+    ) = wire_post_ordered(rig.owner, mut rig.work.state, 1u64, take bad_op, None, Some(at)) else {
+        return Error("wire_post_ordered admitted tampered digest duplicate on NumberedStart")
+    }
+    // Part 2: Multi-piece CallStart + CallPiece via Front!
+    // OnceStart multi-piece MUST omit digest (presence byte == 0);
+    // NumberedStart multi-piece MUST compute exact SHA-256 across start + piece (presence byte == 1).
+    let piece_tail = b"piece-tail"
+    let once_start_prefix = b"once-pre"
+    let rec_start_prefix = b"rec-pre"
+    let once_total: u32 = int.narrow(list.len(once_start_prefix) + list.len(piece_tail))
+    let rec_total: u32 = int.narrow(list.len(rec_start_prefix) + list.len(piece_tail))
+    framed_law_send(mut front, Credit(session, 4u64))
+    placed_call_send(
+        mut client,
+        Call(
+            [
+                OnceStart(
+                    once_total,
+                    QueueCallItem(
+                        handle: 1u64,
+                        epoch: 1u64,
+                        key: clone(once_key),
+                        position: 1u64,
+                        slot: once_wire_slot,
+                        deadline_ms: 30000u32,
+                        arg: clone(once_start_prefix),
+                        trace: None,
+                    ),
+                ),
+            ],
+            list.new(),
+        ),
+    )
+    let _ = digest_law_message(mut front, session)
+    placed_call_send(
+        mut client,
+        CallPiece(2u64, int.narrow(list.len(once_start_prefix)), clone(piece_tail)),
+    )
+    let once_piece_msg = digest_law_message(mut front, session)
+    let once_piece_end = result.unwrap(wire_message_end(once_piece_msg))
+    assert(list.len(once_piece_msg) == once_piece_end)
+    placed_call_send(
+        mut client,
+        Call(
+            [
+                NumberedStart(
+                    rec_total,
+                    QueueCallItem(
+                        handle: 1u64,
+                        epoch: 1u64,
+                        key: clone(recovered_key),
+                        position: 1u64,
+                        slot: 0u32,
+                        deadline_ms: 30000u32,
+                        arg: clone(rec_start_prefix),
+                        trace: None,
+                    ),
+                ),
+            ],
+            list.new(),
+        ),
+    )
+    let _ = digest_law_message(mut front, session)
+    placed_call_send(
+        mut client,
+        CallPiece(3u64, int.narrow(list.len(rec_start_prefix)), clone(piece_tail)),
+    )
+    let rec_piece_msg = digest_law_message(mut front, session)
+    let rec_piece_end = result.unwrap(wire_message_end(rec_piece_msg))
+    assert(list.len(rec_piece_msg) == rec_piece_end + 32u64)
+    let mut full_rec_arg = clone(rec_start_prefix)
+    list.append(mut full_rec_arg, piece_tail)
+    let got_piece_digest = store.read_request_digest(rec_piece_msg, rec_piece_end)
+    assert(got_piece_digest == Some(store.request_digest(recovered_key, full_rec_arg)))
+    let FramedLaw(group: take group, ..) = take front
+    let _ = task.cancel_join(take group)
+    w3c_close(take rig)
+    Ok(())
+}

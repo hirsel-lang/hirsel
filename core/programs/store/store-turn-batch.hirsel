@@ -846,3 +846,258 @@ pub fn serve_ordered_in_turn(
         },
     }
 }
+
+fn finish_draft_in_turn[R, A](
+    mut db: Db,
+    mut accepted: Ran[R, A],
+) -> Result[Outcome[R, A], Error] waits {
+    let mut reserves = empty_inline_reserves()
+    let ready = settle_and_prepare(mut db, 0u64, mut accepted.draft, mut reserves)?
+    match take ready {
+        OverLimit(problem) => {
+            let _ = replace(mut accepted.draft.pages, NoRanPages)
+            let _ = replace(mut accepted.draft.frame, None)
+            flush_turn_batch_inner(mut db, 0u64, false)?
+            Ok(Refused(problem))
+        },
+        Ready(take publication) => {
+            let room = match accepted.draft.frame {
+                Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
+                    Ok(take entry) => take entry,
+                    Error(problem) => {
+                        flush_turn_batch_inner(mut db, 0u64, false)?
+                        return Ok(Refused(Allocation(problem)))
+                    },
+                },
+                None => None,
+            }
+            if let Some(problem) = reserve_tiered_freed(mut db, accepted.draft) {
+                flush_turn_batch_inner(mut db, 0u64, false)?
+                return Ok(Refused(problem))
+            }
+            match secure_direct_writes(mut db, accepted.draft.edits, accepted.draft.pages) {
+                Ok(()) => (),
+                Error(Full(problem)) => {
+                    flush_turn_batch_inner(mut db, 0u64, false)?
+                    return Ok(Refused(problem))
+                },
+                Error(take problem) => {
+                    flush_turn_batch_inner(mut db, 0u64, false)?
+                    return Error(take problem)
+                },
+            }
+            if !db.turn_batch.active {
+                seal_commit_prefix(mut db, accepted.draft.frame)?
+            }
+            let (
+                take committed,
+                take frame,
+            ) = commit_prepared(mut db, 0u64, mut accepted, take publication, mut reserves)
+            if db.turn_batch.active && db.turn_batch.dir_journal {
+                let frame_len = match frame {
+                    Some(raw) => format.frame_length(raw),
+                    None => 0u64,
+                }
+                if frame_len > 0u64 {
+                    {
+                        let directory = dir_state(disk_state(db))
+                        if journal.trace_active(directory) {
+                            journal.trace_event(
+                                directory,
+                                Enqueued(db.frame_seq, host.mono_ns(db.clock)),
+                            )
+                        }
+                    }
+                    db.turn_batch.staged_frames += 1u32
+                    db.turn_batch.staged_bytes += frame_len
+                    db.turn_batch.staged_last_seq = db.frame_seq
+                    let group_limit = db.turn_batch.group_limit
+                    let used = db.turn_batch.group_base_size + db.turn_batch.staged_bytes
+                    if used >= group_limit {
+                        flush_turn_batch_inner(mut db, 0u64, false)?
+                        let _ = seal_dir_group(mut db, true, 0u64)?
+                        relieve_journal(mut db)?
+                    } else if cut_forced(db, db.turn_batch.staged_bytes) {
+                        flush_turn_batch(mut db)?
+                    }
+                }
+            } else {
+                handoff_relieved(mut db, take frame, take room)?
+            }
+            Ok(take committed)
+        },
+    }
+}
+
+fn run_draft_in_turn_once[R, A](
+    mut db: Db,
+    ci: CallInfo,
+    steps: Option[u64],
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[Outcome[R, A], Error] waits {
+    let no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+    if option.is_none(db.turn_batch.scratch) {
+        db
+            .turn_batch
+            .scratch = Some(OrderedScratch(
+            track: txn.new_tx_track(),
+            cache: txn.new_tx_local_cache(),
+            prepared: cell.new(None),
+        ))
+    }
+    let (take caught, _) = {
+        let Some(scratch) = view db.turn_batch.scratch else {
+            fail("store: ordered turn scratch missing")
+        }
+        let track = view scratch.track
+        let local_cache = view scratch.cache
+        txn.reserve_prepared(scratch.prepared)
+        txn.reset_tx_track(track)
+        txn.reset_tx_local_cache(local_cache)
+        let perform: scoped[view] fn() -> (
+            Finished[R, A],
+            u64,
+        ) = scoped fn() -> (Finished[R, A], u64) {
+            let mut staged = draft_with_cache(
+                tx_start(db),
+                pages.holder_bases(db.holders),
+                db.accounting.tiered,
+                indexes.index_registry(db.indexes),
+                pages.holder_heads(db.holders)[0u64].roots,
+                pages.holder_heads(db.holders)[0u64].bank,
+                ci,
+                None,
+                None,
+                track,
+                Some(scratch),
+                None,
+                no_pins,
+                body,
+            )
+            let result = if let Prepared(_, mut prepared) = staged {
+                prepare_writer_pages(
+                    db,
+                    pages.holder_heads(db.holders)[0u64].roots,
+                    track,
+                    None,
+                    no_pins,
+                    mut prepared,
+                )
+            } else {
+                Ok(())
+            }
+            if let Error(take failure) = take result {
+                staged = match take failure {
+                    Full(problem) => RolledBack(Refused(problem)),
+                    take problem => DraftFault(take problem),
+                }
+            }
+            staged = match take staged {
+                Prepared(
+                    take v,
+                    take prepared,
+                ) => match frame_draft(
+                    db,
+                    pages.holder_heads(db.holders)[0u64].roots.collections,
+                    ci,
+                    false,
+                    take prepared,
+                ) {
+                    Ok(take framed) => Prepared(take v, take framed),
+                    Error(problem) => RolledBack(Refused(Allocation(problem))),
+                },
+                take other => take other,
+            }
+            (take staged, txn.tx_track_issued(track))
+        }
+        let ran = run_attempt_steps(steps, perform)
+        txn.reset_tx_local_cache(local_cache)
+        take ran
+    }
+    let mut next_id = pages.holder_next_node(db.holders)
+    match take caught {
+        Error(problem) => Ok(Refused(Allocation(problem))),
+        Ok(Error(take causes)) => match manifest.raised_capacity(causes) {
+            Some(problem) => Ok(Refused(Allocation(problem))),
+            None => Ok(Failed(Raised(take causes))),
+        },
+        Ok(
+            Ok(Error(limit)),
+        ) => Ok(Stopped(OutOfTime(steps: option.unwrap(steps), site: limit.site))),
+        Ok(Ok(Ok((take result, high)))) => {
+            if high > next_id {
+                next_id = high
+            }
+            pages.set_next_node(mut db.holders, next_id)
+            match take result {
+                Prepared(take outcome, take prepared) => {
+                    let mut accepted: Ran[
+                        R,
+                        A,
+                    ] = txn.prepared_into_ran(
+                        CallInfo(id: ci.id, at: ci.at, seed: ci.seed, trace: None),
+                        take outcome,
+                        take prepared,
+                        list.new(),
+                        match view db.turn_batch.scratch {
+                            Some(s) => Some(view s.prepared),
+                            None => None,
+                        },
+                    )
+                    if accepted.draft.skipped {
+                        return Ok(commit_skipped(db, 0u64, take accepted))
+                    }
+                    finish_draft_in_turn(mut db, mut accepted)
+                },
+                RolledBack(take o) => Ok(take o),
+                DraftFault(take problem) => {
+                    flush_turn_batch_inner(mut db, 0u64, false)?
+                    Error(take problem)
+                },
+                Drifted(take name, take seen) => {
+                    flush_turn_batch(mut db)?
+                    trip_drift(mut db, 0u64, seen)?
+                    Ok(Failed(Drift(take name)))
+                },
+            }
+        },
+    }
+}
+
+/// Fused unrecovered (send-once) draft execution on the active TurnBatch + OrderedScratch.
+/// Falls back cleanly to `run_draft_on` on tiered, lazy-checkpoint, overlay, or ObjectBackend stores.
+pub fn run_draft_in_turn[R, A](
+    mut db: Db,
+    steps: Option[u64],
+    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
+) -> Result[Outcome[R, A], Error] waits {
+    settle_writer_cut(mut db, 0u64)?
+    let wall = if db.turn_batch.active {
+        db.turn_batch.wall_ms
+    } else {
+        journal_poll(mut db)?
+        healthy(db)?
+        collect_released_streams(mut db)
+        host.wall_ms(db.clock)
+    }
+    if call_captures_tiered(db, 0u64)
+        || has_lazy_checkpoint(db)
+        || is_overlay(db)
+        || (is_disk(db) && !directory_journal(db)) {
+        flush_turn_batch(mut db)?
+        let b = Branch(store: db.store, id: pages.holder_heads(db.holders)[0u64].id)
+        let ran = run_draft_on(mut db, b, steps, None, body)
+        note_journal_failure(mut db, ran)
+        return take ran
+    }
+    let ci = call_info(
+        db.store,
+        0u32,
+        pages.holder_heads(db.holders)[0u64].head + 1u64,
+        wall,
+        pages.holder_heads(db.holders)[0u64].at,
+    )
+    let ran = run_draft_in_turn_once(mut db, ci, steps, body)
+    note_journal_failure(mut db, ran)
+    take ran
+}

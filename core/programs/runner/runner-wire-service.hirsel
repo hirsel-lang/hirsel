@@ -376,7 +376,56 @@ fn copy_wire_head(head: WireHead) -> WireHead {
     }
 }
 
-type Known: send = Neither | Registered | Gone
+const KNOWN_NEITHER_RAW: u16 = 0xFFFFu16
+
+const KNOWN_GONE_RAW: u16 = 0xFFFEu16
+
+const KNOWN_REGISTERED_UNINDEXED_RAW: u16 = 0xFFFDu16
+
+// Compact 2-byte route state so `(Arc[Bytes], Known)` stays 16 bytes on every session seat.
+type Known: send {
+    raw: u16,
+}
+
+fn known_neither() -> Known noalloc {
+    Known(raw: KNOWN_NEITHER_RAW)
+}
+
+fn known_gone() -> Known noalloc {
+    Known(raw: KNOWN_GONE_RAW)
+}
+
+fn known_registered_unindexed() -> Known noalloc {
+    Known(raw: KNOWN_REGISTERED_UNINDEXED_RAW)
+}
+
+fn known_registered(ordinal: u64) -> Known noalloc {
+    if ordinal < int.widen(KNOWN_REGISTERED_UNINDEXED_RAW) {
+        Known(raw: int.narrow(ordinal))
+    } else {
+        Known(raw: KNOWN_REGISTERED_UNINDEXED_RAW)
+    }
+}
+
+fn known_is_neither(known: Known) -> bool noalloc {
+    known.raw == KNOWN_NEITHER_RAW
+}
+
+fn known_is_gone(known: Known) -> bool noalloc {
+    known.raw == KNOWN_GONE_RAW
+}
+
+fn known_is_registered(known: Known) -> bool noalloc {
+    known.raw <= KNOWN_REGISTERED_UNINDEXED_RAW
+}
+
+fn known_hint(known: Known) -> Option[u16] noalloc {
+    if known.raw < KNOWN_REGISTERED_UNINDEXED_RAW {
+        Some(known.raw)
+    } else {
+        None
+    }
+}
 
 type Handshake: send =
     AwaitHello(Option[Bytes])
@@ -685,6 +734,16 @@ fn wire_plan_call[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     take pending: WirePending,
 ) -> Result[ServicePlan, u16] {
+    let now = host.mono_ns(s.origin.clock)
+    wire_plan_call_at(mut s, r, take pending, now)
+}
+
+fn wire_plan_call_at[G: send, H: shareable + inert + send](
+    mut s: WireSession[G],
+    r: Registry[G, H],
+    take pending: WirePending,
+    now: u64,
+) -> Result[ServicePlan, u16] {
     let WirePending(
         digest,
         stream: stream,
@@ -701,20 +760,24 @@ fn wire_plan_call[G: send, H: shareable + inert + send](
     if index >= list.len(entries) {
         return Ok(PlanRefusal(stream, p, NoEntry))
     }
-    if let Neither = entries[index].1 {
+    let known = entries[index].1
+    if known_is_neither(known) {
         return Ok(PlanRefusal(stream, p, NoEntry))
     }
     let Some(hashed) = digest else {
         return Error(1008u16)
     }
     let key: View[Bytes] = entries[index].0
-    if !wire_origin_allows(r, key, s.seat.ingress) {
+    let ordinal = if known_is_registered(known) {
+        resolved_ordinal(r, key, known_hint(known))
+    } else {
+        registered_ordinal(r, key)
+    }
+    if !wire_origin_allows_ordinal(r, ordinal, key, s.seat.ingress) {
         return Ok(PlanRefusal(stream, p, NotAllowed))
     }
     // The open slot names exactly the permitted key. Recheck it against this
     // Registry, then validate the borrowed argument before owning a Send.
-    let now = host.mono_ns(s.origin.clock)
-    let ordinal = registered_ordinal(r, key)
     if option.is_none(ordinal) && !map.contains(r.t.gone, key) {
         return Ok(PlanRefusal(stream, p, NoEntry))
     }
@@ -774,6 +837,15 @@ fn wire_apply_plan[G: send](
     mut work: WireWork,
     take plan: ServicePlan,
 ) -> Result[(), u16] {
+    wire_apply_plan_at(mut s, mut work, take plan, None)
+}
+
+fn wire_apply_plan_at[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    take plan: ServicePlan,
+    now: Option[u64],
+) -> Result[(), u16] {
     let (take sent, stream, take reply, take run, dispatch_ns) = match take plan {
         ReplySlots(..) => return Ok(()),
         Rebound(_) => return Ok(()),
@@ -786,15 +858,20 @@ fn wire_apply_plan[G: send](
             handle,
             take op,
             take why,
-        ) => return wire_post_ordered(s, mut work.state, handle, take op, take why),
+        ) => return wire_post_ordered(s, mut work.state, handle, take op, take why, now),
         PlannedCalls(take plans, _) => {
             let mut pending = take plans
             let previously_batching = work.state.retained.batching
             work.state.retained.batching = true
+            let batch_now = if deque.len(pending) > 0u64 {
+                Some(host.mono_ns(s.origin.clock))
+            } else {
+                None
+            }
             while let Some(take planned) = deque.pop_front(mut pending) {
                 let popped = deque.pop_front(mut work.state.requests.call_credits)
                 work.state.requests.active_credit = popped
-                wire_apply_plan(mut s, mut work, take planned)?
+                wire_apply_plan_at(mut s, mut work, take planned, batch_now)?
             }
             work.state.retained.batching = previously_batching
             return Ok(())
@@ -1377,17 +1454,35 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                 deque.new()
             }
             let mut needs_owner = false
+            let now = if count > 0u64 {
+                host.mono_ns(s.origin.clock)
+            } else {
+                0u64
+            }
             for take call_item in queued {
                 let planned = match take call_item {
-                    StreamCall(take pending) => wire_plan_call(mut s, r, take pending)?,
-                    LocalCall(take pending, at) => wire_plan_local(s, r, take pending, at)?,
+                    StreamCall(take pending) => wire_plan_call_at(mut s, r, take pending, now)?,
+                    LocalCall(take pending, at) => wire_plan_local_at(s, r, take pending, at, now)?,
+                    OrderedOnceCall(
+                        stream,
+                        take pending,
+                        at,
+                    ) => wire_plan_ordered_at(s, r, stream, true, take pending, None, at, now)?,
                     OrderedCall(
                         stream,
-                        once,
                         take pending,
                         digest,
                         at,
-                    ) => wire_plan_ordered(s, r, stream, once, take pending, digest, at)?,
+                    ) => wire_plan_ordered_at(
+                        s,
+                        r,
+                        stream,
+                        false,
+                        take pending,
+                        Some(digest),
+                        at,
+                        now,
+                    )?,
 
                 }
                 if count == 1u64 {
@@ -1432,12 +1527,12 @@ fn wire_known_entry[G: send, H: shareable + inert + send](
     take key: Bytes,
 ) -> (Arc[Bytes], Known) {
     if let Some(i) = registered_ordinal(r, key) {
-        return (arc.share(r.t.rows[i].key), Registered)
+        return (arc.share(r.t.rows[i].key), known_registered(i))
     }
-    let known: Known = if map.contains(r.t.gone, key) {
-        Gone
+    let known = if map.contains(r.t.gone, key) {
+        known_gone()
     } else {
-        Neither
+        known_neither()
     }
     (arc.new(take key), known)
 }
