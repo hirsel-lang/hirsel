@@ -614,7 +614,7 @@ fn link_unit(q: u64, t: u64) noalloc {
     let tv = rt.borrow_mut(DirectTask, t)
     tv.waiter = 0
     if tail == 0 {
-        rt.store64(q, t)
+        rt.atomic_store64(q, t, Release)
     } else {
         let tailv = rt.borrow_mut(DirectTask, tail)
         tailv.waiter = t
@@ -626,7 +626,7 @@ fn link_unit(q: u64, t: u64) noalloc {
 fn unlink_head(q: u64) -> u64 noalloc {
     let t = rt.load64(q)
     let next = rt.borrow(DirectTask, t).waiter
-    rt.store64(q, next)
+    rt.atomic_store64(q, next, Release)
     if next == 0 {
         rt.store64(q + 8, 0)
     }
@@ -833,13 +833,7 @@ fn returning_worker(unit: u64) -> u64 noalloc {
         if upool != 0 {
             let w = worker_at(upool, ucx.worker_index)
             if rt.atomic_load64(w + rt.offset_of(Worker, running), Acquire) == utask {
-                if rt.load64(w + rt.offset_of(Worker, lifo_slot)) != 0
-                    || (
-                        rt.load64(w + rt.offset_of(Worker, lifo_budget)) < 32
-                            && rt.atomic_load64(w + rt.offset_of(Worker, queued), Acquire) == 0
-                    ) {
-                    out = w
-                }
+                out = w
             }
         }
     }
@@ -880,17 +874,18 @@ fn flush_lifo_to_peer(pool: u64, w: u64, slot: u64) noalloc {
 // Returns: 0 = FIFO (no extra wake), 1 = LIFO handoff, 2 = fan-out flushed
 // a prior LIFO slot to a peer worker (caller must wake the pool).
 @private_kernel
-fn prepare_lifo(pool: u64, returning: u64, claim_slot: u64) -> u64 noalloc {
+fn prepare_lifo(pool: u64, returning: u64) -> u64 noalloc {
     let mut mode = 0
-    if (rt.atomic_load64(claim_slot, Acquire) & (1 << 19)) != 0
-        && rt.load64(returning + rt.offset_of(Worker, pool)) == pool {
+    if rt.load64(returning + rt.offset_of(Worker, pool)) == pool {
         let prev_lifo = rt.load64(returning + rt.offset_of(Worker, lifo_slot))
         if prev_lifo != 0 {
             // Fan-out detection: flush the earlier LIFO unit to a peer worker
             // and suppress LIFO for the rest of this run_unit so multi-client
             // servers keep FIFO fairness and never trap clients behind themselves.
             flush_lifo_to_peer(pool, returning, prev_lifo)
-            mode = 2
+            if rt.load64(pool + rt.offset_of(Pool, count)) > 1 {
+                mode = 2
+            }
         } else if rt.load64(returning + rt.offset_of(Worker, lifo_budget)) < 32
             && rt.atomic_load64(returning + rt.offset_of(Worker, queued), Acquire) == 0 {
             // Use the private LIFO slot only when this worker is the sole active
@@ -932,8 +927,9 @@ fn cancel_timed_claim(
 @private_kernel
 fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
     let claim_slot = task + rt.offset_of(DirectTask, claim)
-    let lifo_mode = if returning != 0 {
-        prepare_lifo(pool, returning, claim_slot)
+    let mut claim = rt.atomic_load64(claim_slot, Acquire)
+    let lifo_mode = if returning != 0 && (claim & (1 << 19)) != 0 {
+        prepare_lifo(pool, returning)
     } else {
         0
     }
@@ -946,7 +942,6 @@ fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
     let mut retry = true
     let mut handoff = false
     while retry {
-        let claim = rt.atomic_load64(claim_slot, Acquire)
         if (claim & ((1 << 16) | (1 << 18))) == ((1 << 16) | (1 << 18)) {
             // Unit is in transit (READY_LIFO or timer batch): Dekker fence paired
             // with atomic_exchange64(SeqCst) on lifo_slot pop or post_transit_unit.
@@ -980,9 +975,16 @@ fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
                         }
                     }
                     if won {
+                        // Only the current dispatcher can drain a single-worker
+                        // pool. A FIFO backlog there needs no wake reservation.
                         let local = w == returning
-                            && rt.load64(returning + rt.offset_of(Worker, running)) == 0
-                            && rt.load64(w + rt.offset_of(Worker, queued)) == 0
+                            && (
+                                rt.load64(pool + rt.offset_of(Pool, count)) == 1
+                                    || (
+                                        rt.load64(w + rt.offset_of(Worker, running)) == 0
+                                            && rt.load64(w + rt.offset_of(Worker, queued)) == 0
+                                    )
+                            )
                         post_unit(w, task, true)
                         if !local {
                             owed = pool
@@ -993,6 +995,9 @@ fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
                 rt.atomic_store64(claim_slot, claim | (1 << 18), Release)
             }
             spin_unlock(w)
+        }
+        if retry {
+            claim = rt.atomic_load64(claim_slot, Acquire)
         }
     }
     if handoff {
@@ -1253,7 +1258,7 @@ fn run_unit(w: u64, t: u64) noalloc {
     cx.worker_index = a.index
     rt.atomic_store64(w + rt.offset_of(Worker, running), t, Release)
     // Keep individual task turns (including step and refund boundaries)
-    // intact. Return to the inbox and due timers after eight turns.
+    // intact. Recheck all competing work after eight turns.
     let mut budget = 8
     let mut idle = 0
     while budget != 0 && rt.load64(q) != 0 {
@@ -1263,6 +1268,22 @@ fn run_unit(w: u64, t: u64) noalloc {
             budget - 1
         } else {
             0
+        }
+        // A running claim already owns the next slice when nobody else
+        // needs it. Observers still see the real queue and claim transitions.
+        if budget == 0
+            // @observe && false
+            && ran
+            && idle == 0
+            && rt.load64(q) != 0
+            && rt.atomic_load64(w + rt.offset_of(Worker, ready), Acquire) == 0
+            && rt.atomic_load64(w + rt.offset_of(Worker, injected), Acquire) == 0
+            && rt.load64(w + rt.offset_of(Worker, lifo_slot)) == 0
+            && rt.atomic_load64(a.pool + rt.offset_of(Pool, stopping), Acquire) == 0
+            && first_timer(pool_timers(a.pool)) == 0
+            && rt.atomic_load64(ready_map(a.pool), Acquire) == 0
+            && !has_idling(rt.load64(a.pool)) {
+            budget = 8
         }
         if budget != 0 && rt.load64(a.pool + rt.offset_of(Pool, count)) > 1 {
             let stray = rt.load64(w + rt.offset_of(Worker, lifo_slot))
