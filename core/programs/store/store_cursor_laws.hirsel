@@ -1674,3 +1674,231 @@ fn test_l36_lookahead_crosses_leaf(
     }
     close(take damaged)
 }
+
+@test
+fn test_cursor_reader_identity_mid_scan_and_after_exhaustion(c: Clock) -> Result[(), Error] waits {
+    let mut db1 = test_db(c, 1073741824)
+    let _ = law_table(mut db1, "items", std.codec.key_u64(), std.codec.of_u64())?
+    let t1 = table(mut db1, "items", std.codec.key_u64(), std.codec.of_u64())?
+    cursor_law_rows(mut db1, t1, 2)?
+    let s1 = snapshot(db1)
+    let r1 = reader(db1)?
+
+    let db2 = cut_law_db(c, StoreId(hi: 1, lo: 3))
+    let wrong_store_r = reader(db2)?
+    let wrong_open_r = plain_reader(s1.store, DiskOpen(0))?
+
+    let mut rows = scan(r1, s1, t1, Unbounded, Unbounded)?
+    if next(r1, mut rows)? != Some((0u64, 1u64)) {
+        fail("first row must match before mid-scan wrong-reader checks")
+    }
+    let Error(Foreign) = next(wrong_store_r, mut rows) else {
+        fail("wrong store reader must be refused mid-scan")
+    }
+    let Error(Foreign) = next(wrong_open_r, mut rows) else {
+        fail("wrong OpenToken reader must be refused mid-scan")
+    }
+    if next(r1, mut rows)? != Some((2u64, 3u64)) {
+        fail("cursor must remain usable for its own reader after foreign refusal")
+    }
+    if next(r1, mut rows)? != None {
+        fail("cursor must reach exhaustion after last row")
+    }
+    let Error(Foreign) = next(wrong_store_r, mut rows) else {
+        fail("wrong store reader must be refused after cursor exhaustion")
+    }
+    let Error(Foreign) = next(wrong_open_r, mut rows) else {
+        fail("wrong OpenToken reader must be refused after cursor exhaustion")
+    }
+    if next(r1, mut rows)? != None {
+        fail("exhausted cursor must still return None for its own reader")
+    }
+
+    let mut empty_rows = scan(r1, s1, t1, Included(9999u64), Unbounded)?
+    let Error(Foreign) = next(wrong_store_r, mut empty_rows) else {
+        fail("wrong store reader must be refused on already-exhausted empty cursor")
+    }
+    if next(r1, mut empty_rows)? != None {
+        fail("empty cursor must return None for its own reader")
+    }
+
+    let mut fault_rows = scan(r1, s1, t1, Unbounded, Unbounded)?
+    fault_rows.raw.fault = Some(Stale(t1.id))
+    let Error(Foreign) = next(wrong_store_r, mut fault_rows) else {
+        fail("wrong reader must be refused before reporting cursor fault")
+    }
+    let Error(Stale(id)) = next(r1, mut fault_rows) else {
+        fail("owning reader must observe stored cursor fault")
+    }
+    assert(id == t1.id)
+    Ok(())
+}
+
+@test
+fn test_cursor_reader_identity_domain_shared_and_reserved(
+    d: Dir,
+    c: Clock,
+    rng: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    // 1. Domain exception and typed OpenToken ordering on base vs overlay cursors.
+    let (take base0, h) = ov_base(c, 1)?
+    let mut base = take base0
+    let mut ov = ov_open(c, rng, mut base)?
+    let OverlayOpen(ov_id) = open_token(ov) else {
+        fail("overlay db must use OverlayOpen")
+    }
+    let base_snap = snapshot(base)
+    let ov_snap = snapshot(ov)
+    let base_r = reader(base)?
+    let ov_r = reader(ov)?
+    let disk_same = plain_reader(ov_snap.store, DiskOpen(ov_id))?
+    let follower_same = plain_reader(ov_snap.store, FollowerOpen(ov_id))?
+
+    // Follower domain exception: domain-0 reader matches non-overlay snapshot with domain != 0,
+    // but a non-zero reader domain mismatches and an overlay snapshot demands equal domain.
+    let mut non_ov_nonzero_domain = clone(base_snap)
+    non_ov_nonzero_domain.domain = 7u64
+    assert(reader_matches(base_r, non_ov_nonzero_domain))
+    let mut non_zero_r = plain_reader(base_snap.store, MemoryOpen)?
+    non_zero_r.domain = 3u64
+    assert(!reader_matches(non_zero_r, non_ov_nonzero_domain))
+    assert(!reader_matches(non_zero_r, base_snap))
+    let mut ov_domain_zero_r = plain_reader(ov_snap.store, OverlayOpen(ov_id))?
+    ov_domain_zero_r.domain = 0u64
+    assert(!reader_matches(ov_domain_zero_r, ov_snap))
+
+    let mut ov_rows = scan(ov_r, ov_snap, h.rows, Unbounded, Unbounded)?
+    let Error(Foreign) = next(base_r, mut ov_rows) else {
+        fail("base reader must be refused mid-scan on overlay cursor")
+    }
+    let Error(Foreign) = next(disk_same, mut ov_rows) else {
+        fail("DiskOpen(ov_id) reader must be refused mid-scan on overlay cursor")
+    }
+    let Error(Foreign) = next(follower_same, mut ov_rows) else {
+        fail("FollowerOpen(ov_id) reader must be refused mid-scan on overlay cursor")
+    }
+    let Error(Foreign) = next(ov_domain_zero_r, mut ov_rows) else {
+        fail("domain-0 reader with matching OverlayOpen must be refused on overlay cursor")
+    }
+    if next(ov_r, mut ov_rows)? != Some((1u64, 11u64)) {
+        fail("overlay cursor must yield its first row for its own reader")
+    }
+    let Error(Foreign) = next(base_r, mut ov_rows) else {
+        fail("base reader must be refused mid-scan on overlay cursor after first row")
+    }
+    if next(ov_r, mut ov_rows)? != Some((2u64, 22u64)) {
+        fail("overlay cursor must yield its second row for its own reader")
+    }
+    if next(ov_r, mut ov_rows)? != None {
+        fail("overlay cursor must exhaust cleanly")
+    }
+    let Error(Foreign) = next(base_r, mut ov_rows) else {
+        fail("base reader must be refused after overlay cursor exhaustion")
+    }
+    let Error(Foreign) = next(ov_domain_zero_r, mut ov_rows) else {
+        fail("domain-0 reader must be refused after overlay cursor exhaustion")
+    }
+
+    // 2. App/reserved check runs before done both mid-scan and after exhaustion.
+    let mut sys_db = test_db(c, 1073741824)
+    let mut sys_plan = schema_plan(sys_db)
+    stage_create_named(
+        mut sys_plan,
+        "hirsel.cursor_reserved",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+        NamedPrefix,
+    )?
+    let _ = publish_schema_plan(mut sys_db, take sys_plan)?
+    let reserved_t = system_table(
+        sys_db,
+        "hirsel.cursor_reserved",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let Committed(
+        _,
+    ) = run(
+        mut sys_db,
+        None,
+        copy_env(reserved_t),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 5u64, 55u64)
+        },
+    )? else {
+        fail("reserved table seed refused")
+    }
+    let sys_snap = snapshot(sys_db)
+    let sys_r = reader(sys_db)?
+    let app_r = app_reader(reader(sys_db)?)
+    let mut sys_rows = scan(sys_r, sys_snap, reserved_t, Unbounded, Unbounded)?
+    let Error(Foreign) = next(app_r, mut sys_rows) else {
+        fail("app reader must be refused mid-scan on reserved table cursor")
+    }
+    if next(sys_r, mut sys_rows)? != Some((5u64, 55u64)) {
+        fail("system reader must read reserved table row")
+    }
+    if next(sys_r, mut sys_rows)? != None {
+        fail("reserved table cursor must exhaust cleanly")
+    }
+    let Error(Foreign) = next(app_r, mut sys_rows) else {
+        fail("app reader must be refused on reserved table cursor even after exhaustion")
+    }
+
+    // 3. SharedCapture identity: two shared captures over the same store/open have distinct capture_ids.
+    let dir = disk_test_directory(d)
+    let mut disk_db = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    let _ = law_table(mut disk_db, "shared_rows", std.codec.key_u64(), std.codec.of_u64())?
+    let st = table(mut disk_db, "shared_rows", std.codec.key_u64(), std.codec.of_u64())?
+    let Committed(done) = run(
+        mut disk_db,
+        None,
+        copy_env(st),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 10u64, 100u64)?
+            put(mut tx, t, 20u64, 200u64)
+        },
+    )? else {
+        fail("shared capture seed refused")
+    }
+    durable(mut disk_db, done.ticket)?
+    let cut = checkpoint(mut disk_db)?
+    durable(mut disk_db, cut)?
+    close(take disk_db)?
+
+    let ro_opening = read_only_opening(dir)?
+    let cap_a = open_shared(dir, c, clone(ro_opening))?
+    let cap_b = open_shared(dir, c, clone(ro_opening))?
+    let ro_a = shared_read_only(share_capture(cap_a))?
+    let ro_b = shared_read_only(share_capture(cap_b))?
+    let ra = read_only_reader(ro_a, 0)?
+    let rb = read_only_reader(ro_b, 0)?
+    let sa = read_only_snapshot(ro_a)
+    let plain_ro = open_read_only(dir, c, ro_opening)?
+    let r_plain = read_only_reader(plain_ro, 0)?
+
+    let mut shared_rows = scan(ra, sa, st, Unbounded, Unbounded)?
+    if next(ra, mut shared_rows)? != Some((10u64, 100u64)) {
+        fail("shared capture cursor must yield first row for its own reader")
+    }
+    let Error(Foreign) = next(rb, mut shared_rows) else {
+        fail("reader from distinct SharedCapture must be refused mid-scan")
+    }
+    let Error(Foreign) = next(r_plain, mut shared_rows) else {
+        fail("non-shared ReadOnly reader must be refused mid-scan on SharedCapture cursor")
+    }
+    if next(ra, mut shared_rows)? != Some((20u64, 200u64)) {
+        fail("shared capture cursor must yield second row after foreign refusal")
+    }
+    if next(ra, mut shared_rows)? != None {
+        fail("shared capture cursor must exhaust cleanly")
+    }
+    let Error(Foreign) = next(rb, mut shared_rows) else {
+        fail("reader from distinct SharedCapture must be refused after cursor exhaustion")
+    }
+    let Error(Foreign) = next(r_plain, mut shared_rows) else {
+        fail("non-shared ReadOnly reader must be refused after SharedCapture cursor exhaustion")
+    }
+    Ok(())
+}
