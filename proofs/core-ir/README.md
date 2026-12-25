@@ -83,6 +83,7 @@ from the entry of the body to the configuration `c`.
 | `FieldBorrow.partial_not_whole` | A valid direct partial signature in this fragment has mode 1, loan 3 and source 0. No write permission covers the root. |
 | `FieldBorrow.binding_valid_iff`, `binding_sound` | The boundary check succeeds exactly for valid bindings. Every valid binding gives an `Accepted` body with no reachable fault. |
 | `FieldBorrow.freeze_change`, `private_regroup` | A change in the freeze decision implies a different concrete contract in either direction. A local field borrow can become unsafe despite unchanged public part names. |
+| `ShippingBinding.field_cases_complete` | Every field case occurs in the list shared with the source laws. The kernel also checks that the list has no duplicates. |
 | `ShippingBinding.field_rules`, `field_valid_iff` | The static rule for each field case agrees with the table. Absence of a static refusal is equivalent to validity of the supplied permissions. |
 | `ShippingBinding.field_accepted_sound`, `field_refused_faults` | Each field program with no expected fault is `Accepted` and fault-free. Each expected fault is reachable and implies `¬ Accepted`. |
 | `ShippingBinding.fail_path_accepted_sound`, `fail_path_refused_faults` | Failing-path cleanup CFG cases: accepted cases are `Accepted` and finalize exact-once on both normal and error paths; refused cases reach `.doubleDrop`/`.useAfterDrop` and are `¬ Accepted`. |
@@ -111,7 +112,7 @@ project fails if the law's table is not the one `Correspondence.lean` computes.
 Both are by kernel evaluation (`decide +kernel`) over the listed bodies. They are facts
 about those bodies, not a correspondence theorem.
 
-### Field correspondence awaiting the shipping law
+### Field correspondence
 
 `FieldBorrow.program` maps each field index to a static `PStep` of the form
 `(0, index, 0)`. Slot 0 holds the receiver, slot 1 is another possible owner, and
@@ -146,6 +147,25 @@ uses equality of labels and paths and makes no claim about cache implementation.
 
 ### Tested
 
+`shipping_field_cases` in
+[`field_laws.hirsel`](../../compiler/hirsel-source-laws/field_laws.hirsel)
+exercises 35 source programs and one wire case. The Lean build compares the
+ordered case names and outcomes against `fieldVerdict`. A static refusal takes
+precedence over a fault in the unchecked program. With no static refusal,
+a reachable dangling view predicts a freeze error at source level. Seven
+cases accept. The other 29 require a specific ownership rule (OWN-9, OWN-10,
+OWN-17 or OWN-20) or rejection of unsorted paths by the partial-loan codec.
+The source probes use replacement followed by disposal for field drops.
+They compare fresh, session and checkpoint checks by borrow contracts on
+success and by the complete first numbered finding on refusal.
+
+`shipping_field_edits` runs the same three checks through
+`differential.compare` and serializes and restores the checkpoint between
+revisions. It changes origins, indexed projections, private part membership,
+direct versus indirect calls and inferred writes with unchanged callers.
+It checks that regrouping changes the verdict despite equal public function
+facts. These are finite checks of the compiler built from the checkout.
+
 `checker_and_lowering_agree_with_the_ownership_model`
 (`compiler/hirsel-compiler/tests/ownership_model_laws.hirsel`) builds each body as a
 Hirsel program over a `Note` resource, an owned local or a `view` parameter, with reads,
@@ -177,8 +197,8 @@ edits, and emits zero evidence on ownership refusal).
 * No theorem says `check_moves.hirsel` accepts only bodies whose lowering is `Accepted`,
   or that the shipping lowering of a body is the `Prog` `lower` gives. `lower` is the
   model's reading of a body; the evaluator run checks its outcome, not its shape.
-* The shipping law still needs to compare the field table against a tested compiler
-  revision, including diagnostics, admitted instructions and runtime behavior.
+* The field law checks source verdicts and the partial-loan codec. It does
+  not compare lowered instructions or run the 36 model programs as native code.
   The model assumes resolved inline paths. It does not prove opacity or layout
   resolution, inference or SCC convergence, carried origins, the v22 codec or
   signature digest, pointer provenance, optimizer behavior, allocation or copy

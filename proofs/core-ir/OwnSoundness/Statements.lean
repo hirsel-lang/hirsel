@@ -219,6 +219,9 @@ example :
   private_regroup
 
 open ShippingBinding in
+example (c : FieldCase) : c ∈ fieldCases := field_cases_complete c
+
+open ShippingBinding in
 example (c : FieldCase) :
     (fieldAnchor c).check = (fieldVerdict c).1 :=
   field_rules c

@@ -17,7 +17,7 @@ to `OwnSoundness` across five explicit slices and a field correspondence table:
 2. **Anchor rewrites and view holds** (`Anchor`): `check_freeze.hirsel`'s
    `Held`/`touch`/`released` and `check_moves.hirsel`'s `view_parameter`
    against `Model.lean`'s `Borrow`, `.lend`, `.write`, `.drop` (OWN-20, R3).
-   The field table (`fieldAnchor`) records model expectations pending a shipping law.
+   The field table (`fieldAnchor`) supplies the expectations for `shipping_field_cases`.
 3. **Finalization and failing paths** (`FailPath`): `lower_drop.hirsel`'s
    `pop_hold`/`drop_leaving` and `lower_resource.hirsel`'s `drop_resource`
    failure-edge cleanup chains.
@@ -376,7 +376,7 @@ theorem anchor_refused_faults {c : AnchorCase} {k : Fault} (h : anchorVerdict c 
   rw [h] at haux
   exact ⟨reachable_of_faults haux, rejected_of_faults haux⟩
 
-/-! ## 2b. Field anchors. These are model expectations for compiler correspondence. -/
+/-! ## 2b. Field anchors for the source laws. -/
 
 open FieldBorrow
 
@@ -533,6 +533,68 @@ def fieldVerdict : FieldCase → Option Rule × Option Fault
   | .callbackNarrowing => (some .recapture, none)
   | .wholeReadCursor | .wholeReadParent | .wholeReadWhole | .mutableOrigin =>
     (some .frozen, some .danglingView)
+
+/-- All field probes, in the order used by the shipping differential. -/
+def fieldCases : List FieldCase := [
+    .readerCursor,
+    .lruOrder,
+    .nestedSibling,
+    .rewriteField,
+    .rewriteAncestor,
+    .rewriteWhole,
+    .rewriteDescendant,
+    .dropField,
+    .dropAncestor,
+    .dropWhole,
+    .siblingOrigin,
+    .otherRootOrigin,
+    .wholeOrigin,
+    .overlappingGroups,
+    .outsideWrite,
+    .calleeWidening,
+    .wrapperForward,
+    .wrapperWidening,
+    .wrapperReadWidening,
+    .callbackStable,
+    .callbackWidening,
+    .callbackNarrowing,
+    .wholeReadData,
+    .wholeReadCursor,
+    .wholeReadParent,
+    .wholeReadWhole,
+    .deepSibling,
+    .deepAncestor,
+    .lruReplace,
+    .duplicateMember,
+    .mutableOrigin,
+    .readOnlyWrite,
+    .unsortedPaths,
+    .restoreData,
+    .errorClear,
+    .unknownMut
+  ]
+
+theorem field_cases_complete (c : FieldCase) : c ∈ fieldCases := by
+  cases c <;> decide
+
+example : fieldCases.Nodup := by decide
+
+private def fieldLine (c : FieldCase) : String :=
+  let name := (reprStr c |>.splitOn ".").getLast!
+  -- Static errors take precedence over a fault in the unchecked body.
+  let result := match fieldVerdict c with
+    | (none, none) => "accept"
+    | (some rule, _) => (reprStr rule |>.splitOn ".").getLast!
+    | (none, some fault) => (reprStr fault |>.splitOn ".").getLast!
+  name ++ " " ++ result
+
+#eval show IO Unit from do
+  let law ← IO.FS.readFile "../../compiler/hirsel-source-laws/field_laws.hirsel"
+  let lines := (law.splitOn "\n").dropWhile fun l => !l.startsWith "fn field_cases()"
+  let rows := ((lines.drop 1).takeWhile fun l => l.trimAscii.startsWith "#|").map fun l =>
+    l.trimAscii.toString.drop 2 |>.toString
+  unless rows == fieldCases.map fieldLine do
+    throw <| IO.userError "the source-laws field cases differ from ShippingBinding"
 
 theorem field_rules (c : FieldCase) :
     (fieldAnchor c).check = (fieldVerdict c).1 := by

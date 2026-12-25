@@ -60,7 +60,7 @@ analysis that passes every check, over tables that pass the checks of `Prog.wf`.
 * `ExplicitDrop`: one slot under explicit drop and its source rule.
 * `FieldBorrow`: field paths, named parts, permission containment, and live
   view preservation and invalidation. `ShippingBinding.fieldAnchor` enumerates
-  model cases awaiting compiler correspondence.
+  the cases checked against the compiler by `shipping_field_cases`.
 
 ## Axioms
 
@@ -315,6 +315,12 @@ info: 'Hirsel.CoreIR.Own.FieldBorrow.private_regroup' depends on axioms: [propex
 -/
 #guard_msgs in
 #print axioms FieldBorrow.private_regroup
+
+/--
+info: 'Hirsel.CoreIR.Own.ShippingBinding.field_cases_complete' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ShippingBinding.field_cases_complete
 
 /--
 info: 'Hirsel.CoreIR.Own.ShippingBinding.field_rules' depends on axioms: [propext, Classical.choice, Quot.sound]
