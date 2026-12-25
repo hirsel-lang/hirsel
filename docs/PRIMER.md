@@ -312,7 +312,7 @@ values between units:
 fn unit_len(take xs: List[u64]) -> u64 { list.len(xs) }
 
 fn run_helper(tasks: Tasks, take xs: List[u64]) -> Result[Task[u64], (Capacity, List[u64])] {
-  task.spawn_unit(tasks, bytes 4096, take xs, unit_len)
+  task.try_spawn_unit(tasks, bytes 4096, take xs, unit_len)
 }
 ```
 

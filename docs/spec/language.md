@@ -1141,8 +1141,10 @@ except these:
 - A function whose type is `waits`. An initialiser is not a `waits` context, so the call is
   refused at the call, before anything runs.
 - A function that needs a capability. The initialiser holds none to pass: authority enters a
-  program only through its entry ([CAP-1](capabilities.md#cap-1-authority-is-explicit)). So
-  the call is a type error, found before anything runs.
+  program only through its entry ([CAP-1](capabilities.md#cap-1-authority-is-explicit)). Calls
+  requiring one, including every form of task spawn, are type errors. Task set
+  operations such as `task.len`, `task.add` and `task.try_add` require an opaque
+  `TaskSet` that a constant cannot construct.
 - A function on the **closed list** below, or a foreign function
   ([FFI-2](foreign.md#ffi-2-foreign-modules)). These take no capability, so typing admits
   the call. Reaching one while the initialiser runs refuses the constant, with the call

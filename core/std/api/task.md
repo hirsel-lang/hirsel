@@ -7,10 +7,11 @@ the budget, as in `task.spawn(tasks, bytes 4096, take tx, take message, deliver)
 Use `task.spawn(tasks, bytes 4096, start)` for a worker with no parameters.
 A tuple supplied to a worker with one parameter stays one input.
 
-`task.try_spawn`, `task.spawn_unit` and `task.spawn_unit_on` return every input
+`task.spawn`, `task.spawn_unit` and `task.spawn_unit_on` raise `Capacity` on refusal.
+`task.try_spawn`, `task.try_spawn_unit` and `task.try_spawn_unit_on` return every input
 on refusal. For two inputs match `Error((capacity, (take tx, take message)))`.
 For a single input match `Error((capacity, take input))`, and for none match
-`Error((capacity, ()))`. The two unit operations require each input and the
+`Error((capacity, ()))`. All unit operations require each input and the
 result to be `cross`. For a dedicated helper, pass the cores before the budget.
 
 `task.cancel_join` requests cancellation and consumes the handle to join the
@@ -80,7 +81,7 @@ pub fn task.part_range(n: u64, parts: u64, i: u64) -> (u64, u64)
 ```
 
 `task.each_ordered` runs `f` on each item `next` yields, each in its own unit
-(`task.spawn_unit` with the item's `budget` as `bytes n`), with at most `width` units
+(`task.try_spawn_unit` with the item's `budget` as `bytes n`), with at most `width` units
 running at once, and hands each result to `sink` in the order `next` yielded the items.
 It returns how many results `sink` took. `task.map_ordered` does the same over a list and
 returns the results in the list's order. `task.part_range(n, parts, i)` is the `i`-th of

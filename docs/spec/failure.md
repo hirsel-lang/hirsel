@@ -18,12 +18,12 @@ raised it:
 | cause | raised by |
 |---|---|
 | `Overflow` | checked integer arithmetic, conversion and shift counts ([SEM-1](semantics.md#sem-1-integers)) |
-| `Bounds` | indexing and slicing out of range; `channel.new(0)`, a zero-capacity task set or an empty `task.join_first_ok` input; `conn.new` with `cap` 0, and a connection send whose item's content charge exceeds the connection's room ([CONC-17](tasks.md#conc-17-connections)) |
+| `Bounds` | indexing and slicing out of range; `channel.new(0)`, a zero-capacity task set, `task.add` on a full set or an empty `task.join_first_ok` input; `conn.new` with `cap` 0, and a connection send whose item's content charge exceeds the connection's room ([CONC-17](tasks.md#conc-17-connections)) |
 | `Division` | integer division or remainder by zero |
 | `Unwrap` | [`option.unwrap`](../../core/core/option.hirsel) of `None`, [`result.unwrap`](../../core/core/result.hirsel) of `Error` ([core](core.md#contracts-the-signatures-do-not-state)) |
 | `Fail(text)` | `fail(msg)`, which has type `Never`; `assert(cond)` when `cond` is false, with the fixed text `assert` ([core](core.md#contracts-the-signatures-do-not-state)); a loop limit reached, with the fixed text `loop limit` at its `limit` ([LANG-16](language.md#lang-16-loops)); a foreign call refused by its handle checks, with one of the fixed texts `foreign handle released`, `foreign handle in use`, `foreign handle of another kind` and `foreign pointer already held` ([FFI-6](foreign.md#ffi-6-handles)), or `foreign call needs a host Dir` (the `sqlite` package's slice 2); for contained code, `foreign instance discarded`, `contained loans exceed linear memory`, `contained loan area out of bounds` and, on unbounded fuel exhaustion, `contained trap: out of fuel` ([FFI-12](foreign.md#ffi-12-the-contained-abi) to [FFI-14](foreign.md#ffi-14-determinism-traps-and-replay)) |
 | `Cancelled` | a cancellation point that observes cancellation ([CONC-7](tasks.md#conc-7-cancellation-points)) |
-| `Capacity(c)` | an admission the current limit refuses ([MEM-21](budgets.md#mem-21-admission)), `c` the refused charge ([MEM-22](budgets.md#mem-22-the-capacity-value)) |
+| `Capacity(c)` | a refused admission, including a byte or core refusal by `task.spawn_unit` or `task.spawn_unit_on` ([MEM-21](budgets.md#mem-21-admission)), `c` the refused charge ([MEM-22](budgets.md#mem-22-the-capacity-value)) |
 | `OutOfTime(steps)` | a step past the current step bound, carrying its original budget ([MEM-30](budgets.md#mem-30-step-bounds)) |
 | `Stack` | an activation of user code that the stack allowance refuses (FAIL-17) |
 

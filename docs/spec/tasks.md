@@ -60,7 +60,7 @@ type Job: send { id: u64, cache: Rc[Node] }            // refused: CONC-2, Rc is
 ### CONC-3: Spawn
 
 `task.spawn(tasks, bytes n, inputs…, f) -> Task[R]` starts a task that calls
-`f(inputs…)`. After the authority, any placement and the budget, all four spawn
+`f(inputs…)`. After the authority, any placement and the budget, all six spawn
 operations take zero or more inputs and one final plain worker. The worker captures
 nothing ([LANG-13](language.md#lang-13-callables)) and may wait even though spawn
 itself does not wait. Its parameters fix the input count and types. Infer generic
@@ -209,10 +209,15 @@ cancel it. `Never` waits without a deadline.
 raises `Bounds`. Members can be local, helper or dedicated tasks of the same result
 type. All the following operations allocate nothing.
 
-- `task.add(mut s, take h)` transfers the handle and returns `Ok(id)`. Ids start
-  at zero and increase on each success, including reinsertion. Exhausting the
-  ordinal stops the run (FAIL-15). A full set returns `Error(h)`, even for an
-  ended child.
+- `task.len(s)` returns the number of registered tasks as a `u64`. Ended and
+  cancelled tasks count until removed or taken by `next` or `try_next`.
+- `task.add(mut s, take h)` transfers the handle and returns its `u64` id. Ids
+  start at zero and increase on each success, including reinsertion. Exhausting
+  the ordinal stops the run (FAIL-15). A full set raises `Bounds`, even for an
+  ended child. Unwinding cleans the unregistered handle under shield (CONC-8),
+  cancelling and joining its child.
+- `task.try_add(mut s, take h)` returns `Ok(id)` on success. A full set returns
+  `Error(h)` with the handle untouched, without cancellation or use of an id.
 - `task.remove(mut s, id)` returns `None` if absent. Otherwise it retires the
   registration, queued readiness and any wake using the slot before returning
   `Some(h)`. Neither operation joins a child or returns a dedicated loan or steps.
@@ -280,7 +285,7 @@ deadline wins, the caller sees `Aborted` or `TimedOut` as from the host, and the
 returns `Error(Withdrawn)` with no effect on the caller, so a server commits its own state
 only after `reply` returns `Ok(())`.
 Spawn admission, including refused admission and helper starts, leaves cancellation
-pending. So do `set`, `add`, `remove`, `try_next` and `cancel_all`. Both `next` and
+pending. So do `set`, `len`, `add`, `try_add`, `remove`, `try_next` and `cancel_all`. Both `next` and
 `join_until` are cancellation points, including with an expired deadline.
 A user function declared `waits` is not itself a cancellation point. A flow operation ends at its closure within the stages' step bounds and observes no cancellation. A task looping over flow operations observes cancellation only where it reaches an explicit cancellation point. Observing a request normally raises the cause `Cancelled`
 ([FAIL-2](failure.md#fail-2-causes)), which runs the task's cleanup. `host.wait_until`,
@@ -346,7 +351,7 @@ cleaned ([T7.7](ownership.md#own-26-the-transition-table)).
 ### CONC-10: Event order
 
 Each unit ([CONC-15](#conc-15-units)) has one total order of **events**, over the tasks of
-that unit; a program that never calls `task.spawn_unit` is one unit, so its run has one
+that unit; a program that never starts a helper is one unit, so its run has one
 order. The events are: spawn, task end, cancellation requests and their
 observation, every `task.check_cancel()`, publication by `send`, every `try_send` decision, delivery by `receive`, every `try_receive` decision, the `Closed` outcome of a blocking `send` or `receive`, every
 change of a channel's sender count, `join`, every `try_join` decision, channel close, every `latest.publish` and
@@ -607,9 +612,8 @@ A **unit** is a set of tasks that shares no mutable memory with any other unit, 
 a `posted` register (`Publisher[T]` / `Reader[T]`), whose sole mutable root holds one
 `Shared[T]` holder and exposes no view of its storage. The run's
 entry task is the root of the first unit, and `task.spawn` and `task.try_spawn` add the child
-the spawner's unit, so a program that never calls `task.spawn_unit` or `task.spawn_unit_on`
-is one unit. A value reaches another unit only as the `x` of a `spawn_unit` or
-`spawn_unit_on`, as a helper's result at its join, or
+to the spawner's unit, so a program that never starts a helper unit
+is one unit. A value reaches another unit only as input to a unit spawn, as a helper's result at its join, or
 as an item of a connection ([CONC-17](#conc-17-connections)), and each of these has a
 `cross` type ([CONC-2](#conc-2-the-send-bound)). A plain value is copied. An owned `List`, `Bytes` or
 `String` crosses as a logical copy of its content with capacity equal to its length.
@@ -621,28 +625,33 @@ case it holds move as a record's fields do, and nothing of another case moves or
 The **content charge** of a value is the sum, over the lists and strings it holds, of
 length × element size rounded up to 8; a `Shared` holder's payload is not part of it.
 
-`task.spawn_unit(tasks, bytes n, inputs…, f) -> Result[Task[R], (Capacity, X)]`, where
+`task.spawn_unit(tasks, bytes n, inputs…, f) -> Task[R]`, where
 each input and `R` are `cross` and `f` is a plain worker as in
 [CONC-3](#conc-3-spawn), starts a task that runs `f(inputs…)` as the root of a new unit, a
 **helper** owned by the spawner's unit. It first admits the task charge, 256 + size(R) + 32
 + `n` ([MEM-24](budgets.md#mem-24-logical-charges)), against the spawner's current limit,
-and then admits `x`'s content charge against `n`. Either refusal returns `Error((c, x))`,
-where `c` gives that admission's requested and available bytes, and leaves `x` as it was.
-Otherwise `x`'s content is charged to the helper's root limit of `n`. If a step bound is
+and then admits `x`'s content charge against `n`. Either refusal raises
+`Capacity(c)` and unwinding drops the inputs. The spawner reserves no bytes on refusal.
+`task.try_spawn_unit(tasks, bytes n, inputs…, f) -> Result[Task[R], (Capacity, X)]`
+returns `Error((c, x))` on refusal with the original inputs. In both forms `c`
+gives the refused admission's requested and available bytes.
+On success `x`'s content is charged to the helper's root limit of `n`. If a step bound is
 current, the helper's root step bound is granted half of what that bound has left, rounded
 down, and the spawner's bound keeps the rest. The steps the helper leaves unused return to
 the bound that granted them once, when its handle is joined or cleaned, whatever its outcome
 ([MEM-30](budgets.md#mem-30-step-bounds)). An `X` or `R` that is not
 `cross` is refused at the call.
 
-`task.spawn_unit_on(tasks, cores, bytes n, inputs…, f) -> Result[Task[R], (Capacity, X)]`
+`task.spawn_unit_on(tasks, cores, bytes n, inputs…, f) -> Task[R]`
 starts a helper unit like `task.spawn_unit` while lending one unlent core from `cores`
 ([CAP-4](capabilities.md#cap-4-entry-grants)) to run that helper on a dedicated shard
 (an exclusive worker with co-located poller and timers) for its lifetime. Admission proceeds
 in fixed order: (1) one unlent core from `cores` (refusing with
 `Capacity { requested: 1, available: 0 }`), (2) the task byte charge `256 + size(R) + 32 + n`,
-and (3) `x`'s content charge `<= n`. Any refusal returns `Error((c, x))` leaving `x`, `cores`,
-and the caller's byte limit untouched. The lent core returns to `cores` (or to its nearest
+and (3) `x`'s content charge `<= n`. Refusal raises `Capacity(c)` and unwinding drops the inputs.
+`task.try_spawn_unit_on(tasks, cores, bytes n, inputs…, f) -> Result[Task[R], (Capacity, X)]`
+instead returns `Error((c, x))` with the original inputs. Neither form spends a
+core or reserves bytes on refusal. The lent core returns to `cores` (or to its nearest
 live ancestor if `cores` was a split handle that has since been dropped) once, when the
 returned `Task[R]` is joined (including through `join_until`, `try_join`, `next` or `try_next`) or cleaned. `Cores` is owned and
 `send`, so it may move among tasks within its unit, but is neither `cross` nor `shareable`,
@@ -737,7 +746,7 @@ where an engine places that storage, and whether a waiting task keeps its stack,
 observable.
 
 **Workers.** A standalone executable runs its units on a pool of **workers** when it can
-reach `task.spawn_unit` or `task.spawn_unit_on` or when its reach holds a function of a
+reach a raising or fallible unit spawn or when its reach holds a function of a
 foreign module that declares `thread: Initial` ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)).
 A worker is an OS thread. The run creates its workers when it spawns its first unit and joins
 them after its last unit ends, so a run that spawns none creates none. Any worker may run any
@@ -800,7 +809,7 @@ asserts only what holds for every count of inputs the unit can take at each poin
 ```hirsel
 type Table: cross { rows: List[u64] }
 fn grow(tasks: Tasks, take t: Table) -> Result[Task[Table], (Capacity, Table)] {
-  task.spawn_unit(tasks, bytes 4096, take t, fn(take v: Table) -> Table {
+  task.try_spawn_unit(tasks, bytes 4096, take t, fn(take v: Table) -> Table {
     let mut u = take v
     list.push(mut u.rows, 1)
     take u
@@ -811,7 +820,7 @@ fn grow(tasks: Tasks, take t: Table) -> Result[Task[Table], (Capacity, Table)] {
 type Routes: shareable + cross { hosts: List[u64] }
 fn fan(tasks: Tasks, take r: Routes) -> Result[Task[u64], (Capacity, Shared[Routes])] {
   let s = shared.new(take r)                               // one node, charged here once
-  task.spawn_unit(tasks, bytes 0, shared.share(s), fn(take c: Shared[Routes]) -> u64 {
+  task.try_spawn_unit(tasks, bytes 0, shared.share(s), fn(take c: Shared[Routes]) -> u64 {
     list.len(c.hosts)                                      // read in place: no copy, no charge
   })
 }
@@ -819,7 +828,7 @@ fn fan(tasks: Tasks, take r: Routes) -> Result[Task[u64], (Capacity, Shared[Rout
 ```hirsel
 type Config: shareable + send { routes: List[String] }
 fn watch(tasks: Tasks, take a: Arc[Config]) -> Result[Task[u64], (Capacity, Arc[Config])] {
-  task.spawn_unit(tasks, bytes 4096, take a, fn(take c: Arc[Config]) -> u64 { list.len(c.routes) })
+  task.try_spawn_unit(tasks, bytes 4096, take a, fn(take c: Arc[Config]) -> u64 { list.len(c.routes) })
 }                                                          // refused: CONC-15, Arc is not cross
 ```
 

@@ -571,7 +571,7 @@ fn fan_out_and_unit(tasks: Tasks) -> Result[(), ()] waits {
     fail("expected 4 items")
   }
 
-  let helper = result.unwrap(task.spawn_unit(tasks, bytes 8192, take squares, sum_unit))
+  let helper = task.spawn_unit(tasks, bytes 8192, take squares, sum_unit)
   if result.unwrap(task.join(take helper)) != 30 {
     fail("expected 1 + 4 + 9 + 16 = 30")
   }
@@ -619,7 +619,7 @@ fn accept_and_hand_off(
 ) -> Result[u64, NetError] waits {
   let (boot_tx, boot_rx): (Client[Client[Socket]], Inbox[Client[Socket]]) =
     result.unwrap(conn.new(1, bytes 0))
-  let worker = result.unwrap(task.spawn_unit(tasks, bytes 65536, take boot_tx, socket_worker))
+  let worker = task.spawn_unit(tasks, bytes 65536, take boot_tx, socket_worker)
   let worker_tx = result.unwrap(conn.receive(boot_rx))
   for _ in 0u64 .. count {
     let (take s, _peer) = host.accept(mut listener, Never)?
@@ -643,7 +643,7 @@ fn fan_out_bytes(tasks: Tasks, take payload: Bytes, workers: u64) -> u64 waits {
   let shared_buf: Shared[Bytes] = shared.new(take payload)
   let mut handles: List[Task[u64]] = list.new()
   for _ in 0u64 .. workers {
-    let h = result.unwrap(task.spawn_unit(tasks, bytes 4096, shared.share(shared_buf), byte_len_unit))
+    let h = task.spawn_unit(tasks, bytes 4096, shared.share(shared_buf), byte_len_unit)
     list.push(mut handles, take h)
   }
   let mut total: u64 = 0

@@ -509,11 +509,11 @@ combines two into more than either.
 
 `host.read_only(d: Dir) -> Dir` narrows a directory to read-only access without a host effect.
 
-`Tasks` authorizes `task.spawn`, `task.try_spawn`, `task.spawn_unit` and
-`task.spawn_unit_on`. Each call takes `bytes n`, zero or more inputs and a final plain worker. Spawn charges the reservation
+`Tasks` authorizes `task.spawn`, `task.spawn_unit`, `task.spawn_unit_on` and their
+`try_` forms. Each call takes `bytes n`, zero or more inputs and a final plain worker. Spawn charges the reservation
 and task overhead against the spawner's current limit and sets the child's root byte limit
-to `n`. The unused reservation returns when the child ends. `spawn` raises `Capacity` on
-refusal. `try_spawn`, `spawn_unit` and `spawn_unit_on` return the capacity error with the
+to `n`. The unused reservation returns when the child ends. All three raise `Capacity` on
+refusal. `try_spawn`, `try_spawn_unit` and `try_spawn_unit_on` return the capacity error with the
 inputs as unit, one value or an ordered tuple. These limits apply at each spawn. The `task` module has no operation to
 narrow a `Tasks` value by child count.
 A task set holds only handles its owner already has. Set operations and timed
