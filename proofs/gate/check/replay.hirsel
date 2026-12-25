@@ -1,34 +1,5 @@
 // Diagnostic replay is deliberately smaller than CheckedIR.Eval. Only a
 // validated, terminating path returning a scalar can supply a counterexample.
-type ScalarBody {
-    values: u64,
-    pool: List[u64],
-    blocks: List[J],
-    edges: List[J],
-    insts: List[J],
-    origins: List[J],
-    sites: List[J],
-}
-
-fn bounded(j: J, key: String, end: u64) -> Result[u64, String] {
-    let Some(n) = num_at(j, key) else {
-        return Error("missing unsigned \(key)")
-    }
-    if n >= end {
-        return Error("\(key) out of bounds")
-    }
-    Ok(n)
-}
-
-fn interval(row: J, name: String, size: u64) -> Result[(u64, u64), String] {
-    let Some(r) = get(row, name) else {
-        return Error("missing \(name)")
-    }
-    let start = bounded(r, "start", size + 1)?
-    let len = bounded(r, "len", size - start + 1)?
-    Ok((start, start + len))
-}
-
 fn literal_shift(blocks: List[J], insts: List[J], idx: u64, amount: u64, width: u64) -> bool {
     if idx == 0 || idx >= list.len(insts) {
         return false
@@ -45,7 +16,7 @@ fn literal_shift(blocks: List[J], insts: List[J], idx: u64, amount: u64, width: 
     }
     let mut inside = false
     for blk in blocks {
-        let Ok((start, end)) = interval(blk, "insts", list.len(insts)) else {
+        let Ok((start, end)) = prop_interval(blk, "insts", list.len(insts)) else {
             return false
         }
         if start < idx && idx < end {
@@ -56,301 +27,6 @@ fn literal_shift(blocks: List[J], insts: List[J], idx: u64, amount: u64, width: 
         }
     }
     inside
-}
-
-fn validate_inst(body: ScalarBody, idx: u64) -> Result[(), String] {
-    let i = body.insts[idx]
-    let k = text(i, "kind")
-    if k != "const" && k != "binary" && k != "compare" {
-        return Error("unsupported \(k)")
-    }
-    let _ = bounded(i, "result", body.values)?
-    if k == "const" {
-        if num_at(i, "bits") == None {
-            return Error("invalid constant")
-        }
-        return Ok(())
-    }
-    let _ = bounded(i, "left", body.values)?
-    let right = bounded(i, "right", body.values)?
-    if text(i, "ty") != "u64" {
-        return Error("unsupported operand type")
-    }
-    let op = text(i, "op")
-    if k == "compare" {
-        if !list.contains(["eq", "ne", "lt", "le", "ge", "gt"], op) {
-            return Error("unsupported comparison \(op)")
-        }
-    } else if list.contains(["bit_and", "bit_or", "bit_xor"], op) {
-        let Some(Null) = get(i, "fail") else {
-            return Error("unexpected failure edge")
-        }
-    } else if list.contains(["add", "sub", "mul", "div", "rem", "shl", "shr"], op) {
-        if let Some(Null) = get(i, "fail") {
-            if (op != "shl" && op != "shr")
-                || !literal_shift(body.blocks, body.insts, idx, right, 64) {
-                return Error("missing unsigned fail")
-            }
-        } else {
-            let _ = bounded(i, "fail", list.len(body.blocks))?
-        }
-    } else {
-        return Error("unsupported arithmetic \(op)")
-    }
-    Ok(())
-}
-
-fn successors(body: ScalarBody, block: J) -> Result[List[u64], String] {
-    let (a, b) = interval(block, "insts", list.len(body.insts))?
-    let mut next: List[u64] = []
-    for i in a .. b {
-        if let Some(target) = num_at(body.insts[i], "fail") {
-            if target >= list.len(body.blocks) {
-                return Error("invalid failure edge")
-            }
-            list.push(mut next, target)
-        }
-    }
-    let Some(term) = get(block, "term") else {
-        return Error("missing terminator")
-    }
-    let k = text(term, "kind")
-    if k == "return" {
-        let (lo, hi) = interval(term, "values", list.len(body.pool))?
-        if hi != lo + 1 {
-            return Error("unsupported non-scalar return")
-        }
-    } else if k == "branch" || k == "jump" {
-        let keys: List[String] = if k == "branch" {
-            let _ = bounded(term, "condition", body.values)?
-            ["yes", "no"]
-        } else {
-            ["edge"]
-        }
-        for key in keys {
-            let edge = bounded(term, key, list.len(body.edges))?
-            list.push(mut next, bounded(body.edges[edge], "target", list.len(body.blocks))?)
-        }
-    } else if k != "propagate" && k != "unreachable" {
-        return Error("unsupported terminator \(k)")
-    }
-    Ok(take next)
-}
-
-fn scalar_body(b: J, arity: u64, mut observation: Observation) -> Result[ScalarBody, String] {
-    let body = ScalarBody(
-        values: bounded(b, "values", 4097)?,
-        pool: nums_at(b, "pool"),
-        blocks: items(b, "blocks"),
-        edges: items(b, "edges"),
-        insts: items(b, "insts"),
-        sites: items(b, "sites"),
-        origins: items(b, "origins"),
-    )
-    let n = list.len(body.blocks)
-    if n == 0 || n > 128 || list.len(body.insts) > 1024 || list.len(body.edges) > 256 {
-        return Error("unsupported scalar replay size")
-    }
-    if list.len(body.origins) != list.len(body.insts)
-        || list.len(items(b, "raises")) != n
-        || list.len(body.pool) != list.len(items(b, "pool")) {
-        return Error("invalid scalar tables")
-    }
-    for v in body.pool {
-        if v >= body.values {
-            return Error("invalid pool value")
-        }
-    }
-    let size = list.len(body.pool)
-    let mut pending: List[List[u64]] = []
-    let mut done: List[bool] = []
-    for block in body.blocks {
-        let (a, b) = interval(block, "params", size)?
-        if list.is_empty(pending) && b - a != arity {
-            return Error("entry arity mismatch")
-        }
-        list.push(mut pending, successors(body, block)?)
-        list.push(mut done, false)
-    }
-    for edge in body.edges {
-        let to = bounded(edge, "target", n)?
-        let (a, b) = interval(edge, "args", size)?
-        let (c, d) = interval(body.blocks[to], "params", size)?
-        if b - a != d - c {
-            return Error("edge arity mismatch")
-        }
-    }
-    let mut remaining = n
-    while remaining > 0 {
-        let before = remaining
-        for i in 0u64 .. n {
-            if done[i] {
-                continue
-            }
-            let mut ready = true
-            for target in pending[i] {
-                if !done[target] {
-                    ready = false
-                    break
-                }
-            }
-            if ready {
-                done[i] = true
-                remaining -= 1
-            }
-        }
-        if before == remaining {
-            return Error("control-flow cycle")
-        }
-    }
-    for i in 0u64 .. list.len(body.insts) {
-        if let Error(e) = validate_inst(body, i) {
-            observation.location = origin_location(body, i + 1)
-            return Error(take e)
-        }
-    }
-    for key in ["addresses", "steps", "calls", "args", "arms"] {
-        let Some(Arr(xs)) = get(b, key) else {
-            return Error("missing \(key)")
-        }
-        if !list.is_empty(xs) {
-            return Error("unsupported \(key)")
-        }
-    }
-    Ok(take body)
-}
-
-fn compute(inst: J, env: List[Option[(u64, u64)]]) -> Option[u64] {
-    let k = text(inst, "kind")
-    if k == "const" {
-        return num_at(inst, "bits")
-    }
-    let (a, _) = env[num_at(inst, "left")?]?
-    let (b, _) = env[num_at(inst, "right")?]?
-    let op = text(inst, "op")
-    if k == "compare" {
-        let yes = (op == "eq" && a == b)
-            || (op == "ne" && a != b)
-            || (op == "lt" && a < b)
-            || (op == "le" && a <= b)
-            || (op == "gt" && a > b)
-            || (op == "ge" && a >= b)
-        return Some(
-            if yes {
-                1
-            } else {
-                0
-            },
-        )
-    }
-    if op == "bit_and" {
-        return Some(a & b)
-    }
-    if op == "bit_or" {
-        return Some(a | b)
-    }
-    if op == "bit_xor" {
-        return Some(a ^ b)
-    }
-    if op == "add" {
-        return int.checked_add(a, b)
-    }
-    if op == "sub" {
-        return int.checked_sub(a, b)
-    }
-    if op == "mul" {
-        return int.checked_mul(a, b)
-    }
-    if op == "div" && b != 0 {
-        return Some(a / b)
-    }
-    if op == "rem" && b != 0 {
-        return Some(a % b)
-    }
-    if op == "shl" && b < 64 {
-        return Some(a << b)
-    }
-    if op == "shr" && b < 64 {
-        return Some(a >> b)
-    }
-    None
-}
-
-fn replay_one(body: ScalarBody, inputs: List[u64]) -> Result[(u64, u64), String] {
-    let mut env: List[Option[(u64, u64)]] = []
-    for _ in 0u64 .. body.values {
-        list.push(mut env, None)
-    }
-    let mut args: List[(u64, u64)] = []
-    for x in inputs {
-        list.push(mut args, (x, 0))
-    }
-    let mut pc = 0u64
-    let size = list.len(body.pool)
-    loop {
-        let block = body.blocks[pc]
-        let (start, end) = interval(block, "params", size)?
-        for i in start .. end {
-            env[body.pool[i]] = Some(args[i - start])
-        }
-        let (a, b) = interval(block, "insts", list.len(body.insts))?
-        for i in a .. b {
-            let inst = body.insts[i]
-            let Some(v) = compute(inst, env) else {
-                return Error("no scalar result at instruction \(i)")
-            }
-            env[option.unwrap(num_at(inst, "result"))] = Some((v, i + 1))
-        }
-        let term = option.unwrap(get(block, "term"))
-        let k = text(term, "kind")
-        if k == "return" {
-            let (at, _) = interval(term, "values", size)?
-            let Some(value) = env[body.pool[at]] else {
-                return Error("undefined result")
-            }
-            return Ok(value)
-        }
-        let which = if k == "branch" {
-            let Some((v, _)) = env[option.unwrap(num_at(term, "condition"))] else {
-                return Error("undefined branch condition")
-            }
-            if v != 0 {
-                "yes"
-            } else {
-                "no"
-            }
-        } else if k == "jump" {
-            "edge"
-        } else {
-            return Error("reached \(k)")
-        }
-        let edge = body.edges[option.unwrap(num_at(term, which))]
-        let (lo, hi) = interval(edge, "args", size)?
-        list.clear(mut args)
-        for i in lo .. hi {
-            let Some(v) = env[body.pool[i]] else {
-                return Error("undefined argument")
-            }
-            list.push(mut args, v)
-        }
-        pc = option.unwrap(num_at(edge, "target"))
-    }
-}
-
-fn origin_location(body: ScalarBody, origin: u64) -> J {
-    if origin == 0 || origin > list.len(body.origins) {
-        return Null
-    }
-    let Some(site) = num_at(body.origins[origin - 1], "site") else {
-        return Null
-    }
-    if site == 0 || site > list.len(body.sites) {
-        return Null
-    }
-    let Str(s) = body.sites[site - 1] else {
-        return Null
-    }
-    Str(clone(s))
 }
 
 fn boundary_inputs(power: bool) -> List[u64] {
@@ -395,17 +71,24 @@ fn replay_target(label: String, n: u64) -> (List[u64], u64) {
     ([n, w], mask)
 }
 
-fn sample(mut obs: Observation, body: ScalarBody) -> Result[(), String] {
+fn sample(mut obs: Observation, body: PropBody) -> Result[(), String] {
     for n in boundary_inputs(obs.obligation == "power_of_two_spec") {
         let (inputs, expected) = replay_target(obs.obligation, n)
-        let (observed, origin) = replay_one(body, inputs)?
+        let (observed, origin) = match eval_prop_body(body, inputs) {
+            PropReturned(value: v, origin: o) => (v, o),
+            PropFailed(kind: k, op: op, origin: o) => {
+                obs.location = prop_origin_site(body, o)
+                return Error("`\(op)` failed with \(k)")
+            },
+            PropUnsupported(why) => return Error(take why),
+        }
         let mut trial = Obj([
             ("inputs", nums(inputs)),
             ("expected", num(expected)),
             ("observed", num(observed)),
         ])
         if observed != expected {
-            obs.location = origin_location(body, origin)
+            obs.location = prop_origin_site(body, origin)
             obs.verdict = Counterexample
             obs.operation = if origin == 0 {
                 Str("return")
@@ -436,93 +119,6 @@ fn sample(mut obs: Observation, body: ScalarBody) -> Result[(), String] {
     Ok(())
 }
 
-fn matches_scalar(j: J, name: String) -> bool {
-    let Some(ty) = get(j, "type") else {
-        return false
-    }
-    let Some(False) = get(ty, "signed") else {
-        return false
-    }
-    let boolean = name == "bool"
-    num_at(j, "words") == Some(1)
-        && num_at(ty, "words") == Some(1)
-        && text(ty, "name") == name
-        && text(ty, "kind")
-            == (
-                if boolean {
-                    "bool"
-                } else {
-                    "int"
-                }
-            )
-        && num_at(ty, "width")
-            == Some(
-                if boolean {
-                    1
-                } else {
-                    64
-                },
-            )
-}
-
-fn check_signature(def: J, subject: J, label: String) -> Result[u64, String] {
-    let Some(name) = get(def, "definition") else {
-        return Error("missing definition")
-    }
-    let selector = text(def, "selector")
-    if selector != text(subject, "selector")
-        || selector != "\(text(name,"unit")).\(text(name,"name"))" {
-        return Error("wrong subject")
-    }
-    let arity = if label == "tail_mask_spec" {
-        2u64
-    } else {
-        1u64
-    }
-    let output = if label == "power_of_two_spec" {
-        "bool"
-    } else {
-        "u64"
-    }
-    let Some(sig) = get(def, "signature") else {
-        return Error("missing signature")
-    }
-    let Some(False) = get(sig, "waits") else {
-        return Error("non-scalar signature")
-    }
-    let params = items(sig, "params")
-    let expected = items(subject, "params")
-    if list.len(params) != arity
-        || list.len(expected) != arity
-        || num_at(sig, "entry_params") != Some(arity) {
-        return Error("subject arity mismatch")
-    }
-    for i in 0u64 .. arity {
-        let Str(want) = expected[i] else {
-            return Error("invalid parameter")
-        }
-        let p = params[i]
-        let Some(False) = get(p, "by_address") else {
-            return Error("unexpected parameter passing mode")
-        }
-        if want != "u64" || text(p, "mode") != "plain" || !matches_scalar(p, "u64") {
-            return Error("wrong parameter type")
-        }
-    }
-    let Some(ret) = get(sig, "result") else {
-        return Error("missing result")
-    }
-    let Some(Arr(constants)) = get(ret, "known_constants") else {
-        return Error("invalid result")
-    }
-    if text(subject, "result") != output
-        || !matches_scalar(ret, output)
-        || !list.is_empty(constants) {
-        return Error("wrong return signature")
-    }
-    Ok(arity)
-}
-
 /// Run only on request, on the evidence emitted by the resident request.
 /// A finite set of matching observations never establishes a universal goal.
 pub fn replay(c: Requirement, defs: List[J]) -> Result[Assessment, String] {
@@ -545,9 +141,19 @@ pub fn replay(c: Requirement, defs: List[J]) -> Result[Assessment, String] {
         if label == "" {
             return Ok(assessment(Unsupported, "no replay for this goal"))
         }
-        let arity = check_signature(defs[i], subjects[i], label)?
-        let Some(b) = get(defs[i], "body") else {
-            return Error("missing body")
+        let params: List[String] = if label == "tail_mask_spec" {
+            ["u64", "u64"]
+        } else {
+            ["u64"]
+        }
+        let output = if label == "power_of_two_spec" {
+            "bool"
+        } else {
+            "u64"
+        }
+        if render(Arr(items(subjects[i], "params"))) != render(strings_json(params))
+            || text(subjects[i], "result") != output {
+            return Error("\(selector): the subject's signature is not the one \(label) replays")
         }
         let mut obs = Observation(
             obligation: take label,
@@ -557,7 +163,7 @@ pub fn replay(c: Requirement, defs: List[J]) -> Result[Assessment, String] {
             location: Null,
             samples: [],
         )
-        match scalar_body(b, arity, mut obs) {
+        match prop_body(defs[i], selector, params, output, mut obs.location) {
             Error(e) => {
                 result.reason = "\(selector): \(e)"
                 obs.operation = Str(clone(e))
@@ -588,8 +194,6 @@ pub fn replay(c: Requirement, defs: List[J]) -> Result[Assessment, String] {
     }
     Ok(take result)
 }
-
-// ---- Independent executable property scalar IR validation, bounded replay & strategy planning ----
 
 pub type PropBody {
     values: u64,
@@ -729,6 +333,20 @@ pub fn validate_prop_def(
     params: List[String],
     result_ty: String,
 ) -> Result[PropBody, String] {
+    let mut at = Null
+    prop_body(def, selector, params, result_ty, mut at)
+}
+
+/// The scalar body of `def`, if every table index and arity holds. A refusal that starts with
+/// `unsupported` or names a cycle leaves the scalar fragment; any other is malformed IR. `at` is
+/// the site of a refused instruction.
+fn prop_body(
+    def: J,
+    selector: String,
+    params: List[String],
+    result_ty: String,
+    mut at: J,
+) -> Result[PropBody, String] {
     let Some(name_obj) = get(def, "definition") else {
         return Error("missing definition")
     }
@@ -740,7 +358,7 @@ pub fn validate_prop_def(
         return Error("missing dependencies")
     }
     if !list.is_empty(items(deps, "direct_callees")) {
-        return Error("`\(selector)` has direct call dependencies outside scalar fragment")
+        return Error("unsupported direct call in `\(selector)`")
     }
     let rt_deps = items(deps, "runtime_callees")
     for r in rt_deps {
@@ -748,7 +366,7 @@ pub fn validate_prop_def(
             return Error("invalid runtime callee")
         }
         if rn != "narrow" {
-            return Error("`\(selector)` uses unsupported runtime call `\(rn)`")
+            return Error("unsupported runtime call `\(rn)` in `\(selector)`")
         }
     }
     let Some(sig) = get(def, "signature") else {
@@ -814,7 +432,7 @@ pub fn validate_prop_def(
     )
     let nb = list.len(body.blocks)
     if nb == 0 || nb > 256 || list.len(body.insts) > 2048 || list.len(body.edges) > 512 {
-        return Error("scalar body size exceeds bounds for `\(selector)`")
+        return Error("unsupported body size in `\(selector)`")
     }
     if list.len(body.origins) != list.len(body.insts)
         || list.len(items(b, "raises")) != nb
@@ -822,16 +440,26 @@ pub fn validate_prop_def(
         return Error("invalid body tables for `\(selector)`")
     }
     if extra == 0 && (!list.is_empty(body.addresses) || !list.is_empty(body.steps)) {
-        return Error("memory operations outside scalar fragment in `\(selector)`")
+        return Error("unsupported memory operation in `\(selector)`")
     }
     for a in 0u64 .. list.len(body.addresses) {
         if prop_frame_field(body, a) == None {
-            return Error("non-frame address in `\(selector)`")
+            return Error("unsupported non-frame address in `\(selector)`")
         }
     }
     for v in body.pool {
         if v >= body.values {
             return Error("pool value out of bounds")
+        }
+    }
+    for edge in body.edges {
+        let to = prop_bounded(edge, "target", nb)?
+        let (alo, ahi) = prop_interval(edge, "args", list.len(body.pool))?
+        let (plo, phi) = prop_interval(body.blocks[to], "params", list.len(body.pool))?
+        if ahi - alo != phi - plo {
+            return Error(
+                "edge arity mismatch: \(ahi - alo) arguments for the \(phi - plo) parameters of block \(to)",
+            )
         }
     }
     let mut succs: List[List[u64]] = []
@@ -845,6 +473,7 @@ pub fn validate_prop_def(
         let (ilo, ihi) = prop_interval(blk, "insts", list.len(body.insts))?
         let mut next: List[u64] = []
         for ii in ilo .. ihi {
+            at = prop_origin_site(body, ii + 1)
             let inst = body.insts[ii]
             let k = text(inst, "kind")
             if k == "const" {
@@ -894,13 +523,13 @@ pub fn validate_prop_def(
                 }
                 let a = prop_bounded(inst, "address", list.len(body.addresses))?
                 if prop_frame_field(body, a) == None {
-                    return Error("non-frame place")
+                    return Error("unsupported non-frame place")
                 }
             } else if k == "read" {
                 let _ = prop_bounded(inst, "result", body.values)?
                 let a = prop_bounded(inst, "address", list.len(body.addresses))?
                 if prop_frame_field(body, a) == None {
-                    return Error("non-frame read")
+                    return Error("unsupported non-frame read")
                 }
             } else if k == "call" {
                 let cid = prop_bounded(inst, "call", list.len(body.calls))?
@@ -917,6 +546,7 @@ pub fn validate_prop_def(
                 return Error("unsupported instruction `\(k)` in `\(selector)`")
             }
         }
+        at = Null
         let Some(term) = get(blk, "term") else {
             return Error("missing terminator")
         }
@@ -924,7 +554,7 @@ pub fn validate_prop_def(
         if tk == "return" {
             let (rlo, rhi) = prop_interval(term, "values", list.len(body.pool))?
             if rhi != rlo + 1 {
-                return Error("non-scalar return")
+                return Error("unsupported non-scalar return")
             }
         } else if tk == "jump" {
             let e = prop_bounded(term, "edge", list.len(body.edges))?
@@ -970,7 +600,7 @@ pub fn validate_prop_def(
             }
         }
         if before == remaining {
-            return Error("control-flow cycle in `\(selector)`")
+            return Error("control-flow cycle")
         }
     }
     Ok(take body)
