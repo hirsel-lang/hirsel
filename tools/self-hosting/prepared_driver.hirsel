@@ -1369,6 +1369,52 @@ fn identify_image(take image: Bytes) -> (Bytes, Bytes) {
     (take image, take digest)
 }
 
+fn test_failure(request: Request, take why: PrepareError) -> PrepareError {
+    if let Tests(
+        names,
+        _,
+        opts,
+    ) = view request
+        .invocation && !list.is_empty(names)
+        && !opts.link_only
+        && request.native.runtime != "recording" {
+        match view why {
+            CheckFailed(text) | Compile(text) | OverLimit(text) => {
+                return TestRefused(clone(text), box.new(clone(request)))
+            },
+            _ => {},
+        }
+    }
+    take why
+}
+
+fn test_signature_refusal(request: Request, m: source.syntax.Module, r: check.Refusal) -> bool {
+    let Tests(names, _, opts) = view request.invocation else {
+        return false
+    }
+    let Some(finding) = check.finding(r) else {
+        return true
+    }
+    if finding.rule != "PROG-4" && finding.rule != "CAP-4" && finding.rule != "LANG-7" {
+        return false
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if !f.test || !opts.run_coverage && !list.contains(names, check.def_path(m, i)) {
+            continue
+        }
+        if source.lex.span_of(m.tokens[int.widen(f.name)]) == r.span {
+            return true
+        }
+        for j in check.low(f.params) .. check.high(f.params) {
+            if source.lex.span_of(m.tokens[int.widen(m.params[j].name)]) == r.span {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn emit_image(
     launcher: Launcher,
     tools: Dir,
@@ -1445,7 +1491,16 @@ fn emit_image(
     }
     stage(mut progress, "inputs", mut at)?
     if let Tests(names, _, _) = view request.invocation && list.is_empty(names) {
-        let cases = prepare_cases(launcher, request, input, standard, shell, [])?
+        let wrappers = if list.is_empty(input.cases.runs) {
+            []
+        } else {
+            let m = match take planned {
+                Some(take m) => take m,
+                None => read_target(launcher, input, shell)?,
+            }
+            run_wrappers(input, m)
+        }
+        let cases = prepare_cases(launcher, request, input, standard, shell, wrappers)?
         if !option.is_some(cases) {
             return Error(NoTests("\(request.member) has no tests", true))
         }
@@ -1467,7 +1522,7 @@ fn emit_image(
         Member(..) => check.member_entry(input, m, false) ?=> |why| CheckFailed(clone(why)),
         Tests(names, fx_names, opts) => {
             let e = check.member_test_suite_with_fixtures(input, m, names, fx_names)
-                ?=> |why| CheckFailed(clone(why.1))
+                ?=> |why| test_failure(request, CheckFailed(clone(why.1)))
             probed = option.is_some(opts.controls.sweep) || option.is_some(opts.controls.reactor)
             if request.native.runtime == "recording" {
                 if check.unrecordable_test(input, m, e) {
@@ -1605,7 +1660,7 @@ fn emit_image(
             fail("shared module belongs to a test launch")
         }
         entry = check.member_test_suite_with_fixtures(input, m, names, fx_names)
-            ?=> |why| CheckFailed(clone(why.1))
+            ?=> |why| test_failure(request, CheckFailed(clone(why.1)))
         entry.streams = saved_streams
         entry.dir_count = saved_dirs
     }
@@ -1630,9 +1685,13 @@ fn emit_image(
     stage(mut progress, "compile_check", mut at)?
     let mut checked = match take result {
         Ok(take c) => take c,
-        Error(
-            r,
-        ) => return Error(driver_call.refused(r, driver_call.placed_refusal(launcher, m, r))),
+        Error(r) => {
+            let why = driver_call.refused(r, driver_call.placed_refusal(launcher, m, r))
+            if test_signature_refusal(request, m, r) {
+                return Error(test_failure(request, take why))
+            }
+            return Error(take why)
+        },
     }
     if request.native.runtime == "recording" {
         check.record_run(mut checked)
@@ -1729,9 +1788,10 @@ fn emit_image(
             grants = native.test_network_grants(m, checked, "", [])
                 ?=> |why| CheckFailed(clone(why))
         } else {
-            grants = test_grants(launcher, m, mut checked, input, opts.directory, names[0], opts)?
+            grants = test_grants(launcher, m, mut checked, input, opts.directory, names[0], opts)
+                ?=> |why| test_failure(request, clone(why))
         }
-        places = test_places(m, checked)?
+        places = test_places(m, checked) ?=> |why| test_failure(request, clone(why))
         // The runtime runs its readiness probe only for a launch that holds Net.
         if option.is_some(opts.controls.reactor) && !check.entry_takes(checked, types.NET) {
             return Error(CheckFailed("--require-reactor-reuse needs tests that take Net"))
@@ -1932,10 +1992,10 @@ fn emit_image(
         },
         Error(standalone.CompileFailed(reason: why)) => {
             let placed = driver_call.place(m.source, m.units, why)
-            return Error(driver_call.stopped(clone(string.trim(placed))))
+            return Error(test_failure(request, driver_call.stopped(clone(string.trim(placed)))))
         },
         Error(standalone.KernelRefused(reason: why)) => {
-            return Error(Compile(prepared_run.kernel_refusal(launcher, why)))
+            return Error(test_failure(request, Compile(prepared_run.kernel_refusal(launcher, why))))
         },
         Error(
             standalone.ShellMissing(what: why),

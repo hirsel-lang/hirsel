@@ -190,21 +190,33 @@ fn test_batches(
     take batches
 }
 
-// For each request, last first, the tests of each later program of the same member.
-fn later_tests(requests: List[prepared_run.Request]) -> List[List[List[String]]] {
-    let mut out: List[List[List[String]]] = []
-    let mut after: List[List[String]] = []
-    for i in 0u64 .. list.len(requests) {
-        let request = view requests[list.len(requests) - 1 - i]
-        if request.last_batch {
-            after = []
-        }
-        list.push(mut out, clone(after))
+fn later_tests(stack: List[prepared_run.Request]) -> List[List[String]] {
+    let mut later: List[List[String]] = []
+    for i in 0u64 .. list.len(stack) {
+        let request = view stack[list.len(stack) - 1 - i]
         if let Tests(names, _, _) = view request.invocation {
-            list.insert(mut after, 0, clone(names))
+            list.push(mut later, clone(names))
+        }
+        if request.last_batch {
+            break
         }
     }
-    take out
+    take later
+}
+
+fn subset(request: prepared_run.Request, names: List[String]) -> prepared_run.Request {
+    let Tests(_, fixtures, opts) = view request.invocation else {
+        fail("only test requests can be split")
+    }
+    let mut part = clone(request)
+    let mut options = clone(opts)
+    if !list.is_empty(names) {
+        options.run_coverage = false
+        part.last_batch = request.last_batch && !request.include_cases
+        part.include_cases = false
+    }
+    part.invocation = prepared_run.Tests(clone(names), clone(fixtures), take options)
+    take part
 }
 
 fn result_order(a: evaluator.test_report.TestResult, b: evaluator.test_report.TestResult) -> Order {
@@ -480,7 +492,6 @@ fn launch_inner(
             }
         },
     }
-    let mut held = take fixtures
     let stdio = prepared_run.Stdio(input: input, out: out, err: err)
     let mut pending: List[evaluator.test_report.TestResult] = []
     let mut progress = prepared_run.new_progress(pid)
@@ -488,15 +499,9 @@ fn launch_inner(
     // The member whose programs have said that their check is not saved.
     let mut noted = ""
     prepared_run.observe_requests(mut progress.observed, repro_settings, requests)
-    let mut remaining_fx = 0u64
-    for r in requests {
-        if let Tests(_, fx, _) = view r.invocation && !list.is_empty(fx) {
-            remaining_fx += 1
-        }
-    }
-    let mut later = later_tests(requests)
-    for take request in requests {
-        let more = !request.last_batch
+    list.reverse(mut requests)
+    while let Some(take request) = list.pop(mut requests) {
+        let mut more = !request.last_batch
         let member = clone(request.member)
         let recording_test = if let Tests(
             names,
@@ -508,27 +513,10 @@ fn launch_inner(
         } else {
             None
         }
-        let need_fx = if let Tests(_, fx, _) = view request.invocation {
-            clone(fx)
+        let given = if let Tests(_, fx, _) = view request.invocation && !list.is_empty(fx) {
+            prepared_run.hold_selected(fixtures, fx)
         } else {
-            []
-        }
-        let given = if list.is_empty(need_fx) {
-            if remaining_fx == 0 && !list.is_empty(held) {
-                drop(replace(mut held, []))
-            }
             Ok([])
-        } else {
-            remaining_fx -= 1
-            if remaining_fx > 0 || list.len(need_fx) < list.len(held) {
-                let res = prepared_run.hold_selected(held, need_fx)
-                if remaining_fx == 0 {
-                    drop(replace(mut held, []))
-                }
-                take res
-            } else {
-                Ok(replace(mut held, []))
-            }
         }
         let own = match take given {
             Ok(take handles) => take handles,
@@ -539,7 +527,11 @@ fn launch_inner(
                 return Some(render.Output(status: 1, out: "", err: "hirsel: \(why)\n"))
             },
         }
-        progress.later = option.unwrap_or(list.pop(mut later), [])
+        progress.later = if more {
+            later_tests(requests)
+        } else {
+            []
+        }
         let ready = prepared_run.prepare(launcher, take request, take own, mut progress, timeout)
         if list.is_empty(progress.later) {
             prepared_run.forget_shared(mut progress)
@@ -555,10 +547,62 @@ fn launch_inner(
             }
             return Some(report_io_error())
         }
-        let mut prepared = match take ready {
-            Ok(take p) => {
+        let ran: Result[Option[prepared_run.Outcome], ExecError] = match take ready {
+            Ok(mut prepared) => {
                 prepared_run.observe_stage(mut progress, "prepare")
-                take p
+                prepared_run.credit_batches(mut prepared, pending)
+                if option.is_some(inspection) {
+                    continue
+                }
+                prepared_run.observe_passes(mut progress, prepared)
+                let outcome = if watching {
+                    prepared_run.run_tests_watching(
+                        take prepared,
+                        stdio,
+                        mut progress,
+                        jobs,
+                        timeout,
+                        cancel,
+                    )
+                } else {
+                    match prepared_run.run_tests(
+                        take prepared,
+                        stdio,
+                        mut progress,
+                        jobs,
+                        timeout,
+                    ) {
+                        Ok(take outcome) => Ok(Some(take outcome)),
+                        Error(e) => Error(e),
+                    }
+                }
+                prepared_run.observe_ran(mut progress)
+                take outcome
+            },
+            Error(TestRefused(take reason, take failed)) => {
+                prepared_run.forget_shared(mut progress)
+                let batch = box.unbox(take failed)
+                let Tests(names, _, opts) = view batch.invocation else {
+                    fail("only a test batch can be refused")
+                }
+                let n = list.len(names)
+                if batch.include_cases {
+                    list.push(mut requests, subset(batch, []))
+                    more = true
+                }
+                if n > 1 {
+                    let mid = n / 2
+                    let mut first = subset(batch, list.slice(names, 0, mid))
+                    first.last_batch = false
+                    list.push(mut requests, subset(batch, list.slice(names, mid, n)))
+                    list.push(mut requests, take first)
+                    continue
+                }
+                if opts.run_coverage {
+                    list.push(mut requests, subset(batch, names))
+                    continue
+                }
+                prepared_run.refused_test(launcher, names, opts, reason, mut progress)
             },
             Error(CheckFailed(reason))
                 | Error(OverLimit(reason))
@@ -566,16 +610,7 @@ fn launch_inner(
                 let name = option.unwrap(take recording_test)
                 let mut row = prepared_run.refused_row(name, reason)
                 row.stderr = string.into_bytes("recording refused: \(reason)\n")
-                list.push(mut pending, take row)
-                if !more {
-                    let lo = list.len(evidence)
-                    let failed_batch = replace(mut pending, [])
-                    for take failed in failed_batch {
-                        list.push(mut evidence, take failed)
-                    }
-                    map.insert(mut ranges, clone(member), (lo, list.len(evidence)))
-                }
-                continue
+                Ok(Some(prepared_run.Suite([take row])))
             },
             Error(CheckFailed(take reason)) => {
                 if json_output && command == "run" {
@@ -613,28 +648,6 @@ fn launch_inner(
                 ))
             },
         }
-
-        prepared_run.credit_batches(mut prepared, pending)
-        if option.is_some(inspection) {
-            continue
-        }
-        prepared_run.observe_passes(mut progress, prepared)
-        let ran = if watching {
-            prepared_run.run_tests_watching(
-                take prepared,
-                stdio,
-                mut progress,
-                jobs,
-                timeout,
-                cancel,
-            )
-        } else {
-            match prepared_run.run_tests(take prepared, stdio, mut progress, jobs, timeout) {
-                Ok(take outcome) => Ok(Some(take outcome)),
-                Error(e) => Error(e),
-            }
-        }
-        prepared_run.observe_ran(mut progress)
         if progress.failed {
             return Some(report_io_error())
         }
