@@ -1354,6 +1354,27 @@ fn buyer_law(h: Host) -> Result[(), String] waits {
     )
 }
 
+// The registry misbehaves in the way `name` says while `front/registry/NAME` exists.
+fn fault(h: Host, name: String) -> Result[(), String] waits {
+    put(h, "front/registry/\(name)", "")
+}
+
+fn heal(h: Host, name: String) -> Result[(), String] waits {
+    std.file.remove(h.root, "front/registry/\(name)") ?=> |_| "cannot remove \(name)"
+    Ok(())
+}
+
+// A submission changed on its way to the registry publishes nothing: the next publish commits.
+fn altered_submission(h: Host, name: String, code: String) -> Result[(), String] waits {
+    fault(h, name)?
+    let reply = signed(h, ["publish", "first"])?
+    heal(h, name)?
+    tool.verdict.expect(
+        reply.code == 3
+            && string.contains(reply.out, "\"code\":\"\(code)\""), "\(name): \(refusal(reply))",
+    )
+}
+
 // Two archives claim widget 1.0.0. Only the first is published.
 fn registry_publish(h: Host) -> Result[(), String] waits {
     for (name, size) in [("first", 7u64), ("other", 8u64)] {
@@ -1368,6 +1389,8 @@ fn registry_publish(h: Host) -> Result[(), String] waits {
     }
     put(h, "front/seller/roots.pem", text(h, "front/registry/ca.pem")?)?
     put(h, "front/seller/owner.pem", text(h, "front/registry/owner.pem")?)?
+    altered_submission(h, "forge", "registry_authority")?
+    altered_submission(h, "tamper", "registry_check_failed")?
     publish(h, "first", "Committed")
 }
 
@@ -1397,6 +1420,74 @@ fn registry_consume(h: Host) -> Result[(), String] waits {
         tool.verdict.expect(pinned == Some(clone(root)), "\(file) does not pin \(root)")?
     }
     buyer_law(h)
+}
+
+// A registry whose log is altered, oversized or silent gives a consumer nothing.
+fn registry_faults(h: Host) -> Result[(), String] waits {
+    buyer(h, "front/doubt")?
+    let config = "cold/.config/hirsel/config.hdata"
+    put(
+        h,
+        config,
+        "user_v1.Config(routes: [], host: Some(ClientHost(registry: Some(RegistryClient(worker_silence: Some(1))))))\n",
+    )?
+    for (
+        name,
+        why,
+    ) in [
+        ("bad-log", "registry Merkle root mismatch"),
+        ("oversize", "response too large"),
+        ("stall", "the server sent nothing for 1 s"),
+    ] {
+        fault(h, name)?
+        let reply = pkg(h, "bare", "front/doubt", "add", ["widget", clone(WIDGET)])?
+        heal(h, name)?
+        tool.verdict.expect(
+            reply.code != 0 && string.contains(reply.err, why), "\(name): \(refusal(reply))",
+        )?
+        tool.verdict.equal(name, text(h, "front/doubt/hirsel.hdata")?, BUYER_PACKAGE)?
+        tool.verdict.expect(
+            result.is_err(std.dir.stat(h.root, "front/doubt/hirsel.lock")), "\(name) wrote a lock",
+        )?
+    }
+    std.file.remove(h.root, config) ?=> |_| "cannot remove \(config)"
+    Ok(())
+}
+
+// A project that has seen two releases refuses a checkpoint that holds only the first.
+fn registry_rollback(h: Host) -> Result[(), String] waits {
+    let gadget =
+        "pkg_v1.Package(name: \"front.test/gadget\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+    put(h, "front/seller/gadget/hirsel.hdata", gadget)?
+    put(h, "front/seller/gadget/main.hirsel", "pub fn size() -> u64 { 9 }\n")?
+    publish(h, "gadget", "Committed")?
+    buyer(h, "front/ahead")?
+    done(pkg(h, "hirsel", "front/ahead", "add", ["gadget", "front.test/gadget@1.0.0"])?)?
+    let manifest = text(h, "front/ahead/hirsel.hdata")?
+    let lock = text(h, "front/ahead/hirsel.lock")?
+    fault(h, "rollback")?
+    let reply = pkg(h, "hirsel", "front/ahead", "add", ["widget", clone(WIDGET)])?
+    heal(h, "rollback")?
+    tool.verdict.expect(
+        reply.code != 0
+            && string.contains(
+                reply.err,
+                "registry log conflict",
+            ), "an older checkpoint: \(refusal(reply))",
+    )?
+    tool.verdict.equal("manifest", text(h, "front/ahead/hirsel.hdata")?, manifest)?
+    tool.verdict.equal("lock", text(h, "front/ahead/hirsel.lock")?, lock)
+}
+
+// The standalone package program writes a lock that the installed command verifies.
+fn package_program(h: Host) -> Result[(), String] waits {
+    put(h, "front/solo/hirsel.hdata", WIDGET_PACKAGE)?
+    put(h, "front/solo/main.hirsel", "pub fn size() -> u64 { 7 }\n")?
+    let _ = tool.command.success("pkg", run(h, "pkg", "front/solo", ["lock"])?)?
+    let lock = text(h, "front/solo/hirsel.lock")?
+    let checked = cli(h, "front/solo", ["pkg", "verify"])?
+    tool.verdict.expect(string.contains(checked, " 0 changes"), checked)?
+    tool.verdict.equal("lock", text(h, "front/solo/hirsel.lock")?, lock)
 }
 
 // A consumer with a cold cache fails on corrupt content. The release is then retired: new consumers
@@ -1530,6 +1621,8 @@ fn registry(h: Host, mut rows: List[(String, Result[(), String])]) waits {
             list.push(mut rows, ("registry-conflict", registry_conflict(h)))
             list.push(mut rows, ("registry-republish", registry_republish(h)))
             list.push(mut rows, ("registry-consume", registry_consume(h)))
+            list.push(mut rows, ("registry-faults", registry_faults(h)))
+            list.push(mut rows, ("registry-rollback", registry_rollback(h)))
             list.push(mut rows, ("registry-retire", registry_retire(h)))
             list.push(mut rows, ("git-credential", git_credential(h)))
         },
@@ -1584,6 +1677,7 @@ fn front(h: Host, mode: String) -> Result[(), String] waits {
     ]
     if !release {
         registry(h, mut rows)
+        list.push(mut rows, ("package-program", package_program(h)))
     }
     let held = gates(release)
     let mut red = 0u64

@@ -227,31 +227,21 @@ jobs:
             "image=$compiler" "home=$HOME" "cache=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" "work=$PWD/$work/files" > "$work/exec.hdata"
           "$compiler" run tools/tests/test-runner --frozen --grant Tasks --grant Stderr \
             --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" evidence race explore shell repro reduction starvation laws coverage_seeds coverage_laws coverage_runs coverage_targets corpus rebind fixture groups entry timeouts doc
-      - name: Admit, launch and refuse issued programs
+      - name: Simulate the saved build cache history
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           set -euo pipefail
           mkdir -p target
           work=$(mktemp -d target/launch.XXXXXXXX)
-          for mode in issued registry admission depot history; do
-            mkdir "$work/$mode"
-            "$HIRSEL_BIN" build tools/tests/launch --frozen --grant "ReadOnlyDir=$PWD" --dir "$PWD/$work/$mode" \
-              --grant Stdin --grant Stdout --grant Stderr -o "$work/stage-$mode"
-            "$work/stage-$mode" "$mode" > "$work/$mode.args"
-            "$HIRSEL_BIN" lock "$work/$mode" --offline
-          done
-          red=()
-          run() {
-            mapfile -t laws < "$work/$1.args"
-            (( ${#laws[@]} )) && "$HIRSEL_BIN" test "$work/$2" --all --frozen --rerun --no-cache-write -j 2 --test-timeout 30 "${@:3}" "${laws[@]}" || red+=("$1")
-          }
-          run issued issued
-          run registry registry --grant Clock --grant Random --grant Tasks
-          run admission admission/hirsel-code-admission
-          run depot depot --grant Clock --grant Random --grant Tasks --grant Net
-          run history history --grant Tasks --sim --seeds 16
-          if (( ${#red[@]} )); then printf 'red launch laws: %s\n' "${red[*]}" >&2; exit 1; fi
+          mkdir "$work/history"
+          "$HIRSEL_BIN" build tools/tests/launch --frozen --grant "ReadOnlyDir=$PWD" --dir "$PWD/$work/history" \
+            --grant Stdin --grant Stdout --grant Stderr -o "$work/stage"
+          "$work/stage" history > "$work/history.args"
+          "$HIRSEL_BIN" lock "$work/history" --offline
+          mapfile -t laws < "$work/history.args"
+          (( ${#laws[@]} ))
+          "$HIRSEL_BIN" test "$work/history" --all --frozen --rerun --no-cache-write -j 2 --test-timeout 30 --grant Tasks --sim --seeds 16 "${laws[@]}"
       - name: Deliver resolver rows and check metadata consumers
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
         timeout-minutes: 15
@@ -544,11 +534,38 @@ jobs:
           # Each recording writes under its own declared Dir("out").
           for law in record_transfer_history payment_rules_through_crash_reopen_and_a_fresh_stream; do
             out=$(mktemp -d "$RUNNER_TEMP/retrospective.XXXXXXXX")
+            [[ $law != record_transfer_history ]] || transfer=$out
             "$HIRSEL_BIN" test tools/retrospective/exercise --frozen --package-store core/vendor --all --rerun --test-timeout 300 \
               --grant Clock --grant Random --grant Tasks --grant Telemetry --grant Net --grant Stdout \
               --exact "local/retrospective_exercise@1/record/$law" --rebind-dir "out=$out" || red+=("tools/retrospective/exercise $law")
           done
+          "$HIRSEL_BIN" test tools/retrospective/observer --frozen --package-store core/vendor --all --rerun --test-timeout 300 --grant Stdout --fixture "evidence=$transfer/settled" || red+=(tools/retrospective/observer)
           if (( ${#red[@]} )); then printf 'red package laws: %s\n' "${red[*]}" >&2; exit 1; fi
+      - name: Run the Fleet holder and client fixtures
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export HIRSEL_MAX_JOBS=2
+          compiler=$(realpath "$HIRSEL_BIN")
+          store=$PWD/core/vendor
+          work=$(mktemp -d "$RUNNER_TEMP/fleet.XXXXXXXX")
+          mkdir "$work/live"
+          cp -R tools/tests/fixtures/fleet-holder "$work/holder"
+          "$compiler" lock "$work/holder" --offline --package-store "$store"
+          "$compiler" test "$work/holder" --frozen --package-store "$store" --all --rerun --test-timeout 300 --grant Clock --grant Random --grant Tasks --grant Fs
+          # The client links the bindings that the built holder describes.
+          (
+            cd "$work"
+            "$compiler" build holder --entry local/holder@1/main/main --dir live --grant Clock --grant Random --grant Tasks --frozen --package-store "$store" -o place
+            "$compiler" sdk hirsel place -o place_sdk
+          )
+          HIRSEL=$compiler tools/hirsel-ci/build.sh linux-x86_64
+          d=$PWD/target/hirsel-ci/linux-x86_64
+          mkdir -m 700 .hirsel-ci-inputs
+          cp -R "$work/place_sdk" .hirsel-ci-inputs/
+          "$d/native-ci" "--hirsel-exec=$d/exec.hdata git,hirsel,rt-build" stage --package tools/tests/fixtures/fleet-client
+          "$compiler" test .hirsel-ci-work/fleet-client/fleet-client --frozen --package-store "$store" --all --rerun --test-timeout 300 --grant Clock --grant Random --grant Tasks
       - name: Run the installed command laws
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
         timeout-minutes: 40
@@ -582,28 +599,6 @@ jobs:
           "$HIRSEL_BIN" run tools/ci/exec_policy --offline --grant Stdout --grant Stderr -- test-worker \
             "image=$(realpath "$HIRSEL_BIN")" "home=$root/home" "cache=$root/cache" "work=$root/work" > "$root/exec.hdata"
           "$HIRSEL_BIN" test compiler/hirsel-test-worker --frozen --package-store core/vendor --all --rerun --test-timeout 300 --grant Clock --grant Tasks --grant Fs --grant 'Exec=target/test-worker/exec.hdata hirsel'
-      - name: Run the package laws that need a staged workspace
-        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          export HIRSEL_MAX_JOBS=2
-          compiler=$(realpath "$HIRSEL_BIN")
-          mkdir -p target
-          work=$(mktemp -d target/staged-laws.XXXXXXXX)
-          mkdir "$work/dist" "$work/dist/ci"
-          status=0
-          cp -R tools/ci/{check,projection,tooling} "$work/dist/ci/"
-          cp -R tools/toolchain-dist tools/distribution "$work/dist/"
-          find "$work/dist" -name hirsel.lock -delete
-          echo 'pkg_v1.Workspace(members: ["ci/check","ci/projection","ci/tooling","distribution","distribution/kit","toolchain-dist/images","toolchain-dist/product","toolchain-dist/verification"])' > "$work/dist/hirsel.hdata"
-          store=$PWD/core/vendor
-          cd "$work/dist"
-          "$compiler" lock . --offline --package-store "$store"
-          for dir in distribution/kit toolchain-dist/product toolchain-dist/verification; do
-            "$compiler" test "$dir" --frozen --package-store "$store" --all --rerun -j 2 --test-timeout 300 --grant Tasks --grant Fs || status=1
-          done
-          exit "$status"
       - name: Capture and read live profiles
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
         timeout-minutes: 10

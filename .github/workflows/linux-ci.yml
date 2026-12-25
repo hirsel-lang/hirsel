@@ -111,6 +111,9 @@ jobs:
           python3 -B tools/toolchain-dist/hdata.py notices --check
           "$HIRSEL_BIN" test tools/toolchain-dist/ready --all --frozen -j 2 --test-timeout 300
           python3 -B tools/toolchain-dist/fixtures/verification.py
+          python3 -B tools/toolchain-dist/hdata.py compute "$HIRSEL_BIN" admission
+          dash tools/toolchain-dist/check-installer dash
+          node tools/self-hosting/dist-install.test.mjs "$HIRSEL_BIN"
       - name: Execute native and Wasm32 Compute targets from one fixture
         if: ${{ !cancelled() }}
         timeout-minutes: 15
@@ -431,10 +434,6 @@ jobs:
           tools/store-soak --frozen --package-store core/vendor --grant Fs
           tools/tests/apple-imports --frozen --package-store core/vendor --fixture kit=tools/native-toolchain
           tools/tests/crypto-timing --frozen --package-store core/vendor
-          tools/tests/development --frozen --package-store core/vendor
-          tools/tests/fleet-build --frozen --package-store core/vendor
-          tools/tests/launch --frozen --package-store core/vendor
-          tools/tests/live-metadata --frozen --package-store core/vendor --grant Fs
           tools/tests/parquet-ranges --frozen --package-store core/vendor --grant Clock
           tools/tests/prof-gate --frozen --package-store core/vendor
           tools/tests/receipt-peer --frozen --package-store core/vendor --grant Fs
@@ -445,15 +444,34 @@ jobs:
           tools/toolchain-dist/images --frozen --package-store core/vendor
           tools/toolchain-dist/programs --frozen --package-store core/vendor --grant Tasks
           PACKAGES
-          # The kit reader depends on siblings outside its directory, so its laws run from a copied workspace.
+          # This harness copies the launcher's own functions into a package and writes their laws beside them.
+          launcher_laws() {
+            local dir=target/launcher-laws
+            mkdir -p "$dir" &&
+              "$HIRSEL_BIN" run tools/tests/launcher-boundaries --dir . --dir "$dir" --grant Stderr &&
+              "$HIRSEL_BIN" test "$dir" --all --rerun -j 2 --test-timeout 300 --grant Dir=. --grant Tasks
+          }
+          launcher_laws || red+=(tools/tests/launcher-boundaries)
+          # These packages depend on siblings outside their directories, so their laws run from a copied workspace.
           # They run with a group-writable umask, because a launch refuses a test directory others can write.
-          work=$(mktemp -d "$RUNNER_TEMP/kit-laws.XXXXXXXX")
-          mkdir "$work/ci" "$work/distribution"
+          work=$(mktemp -d "$RUNNER_TEMP/staged-laws.XXXXXXXX")
+          mkdir "$work/ci"
           cp -R tools/ci/{projection,tooling,check} "$work/ci/"
-          cp -R tools/distribution/kit "$work/distribution/"
-          echo 'pkg_v1.Workspace(members: ["ci/projection", "ci/tooling", "ci/check", "distribution/kit"])' > "$work/hirsel.hdata"
+          cp -R tools/distribution tools/toolchain-dist "$work/"
+          find "$work" -name hirsel.lock -delete
+          echo 'pkg_v1.Workspace(members: ["ci/check", "ci/projection", "ci/tooling", "distribution", "distribution/kit", "toolchain-dist/images", "toolchain-dist/product", "toolchain-dist/verification"])' > "$work/hirsel.hdata"
           compiler=$(realpath "$HIRSEL_BIN")
-          (umask 002; cd "$work" && "$compiler" lock . --offline && "$compiler" test distribution/kit --frozen --all --rerun -j 2 --test-timeout 300) || red+=(tools/distribution/kit)
+          staged_laws() (
+            store=$PWD/core/vendor
+            umask 002
+            cd "$work" && "$compiler" lock . --offline --package-store "$store" || exit 1
+            status=0
+            for dir in distribution/kit toolchain-dist/product toolchain-dist/verification; do
+              "$compiler" test "$dir" --frozen --package-store "$store" --all --rerun -j 2 --test-timeout 300 --grant Tasks --grant Fs || status=1
+            done
+            exit "$status"
+          )
+          staged_laws || red+=("distribution/kit or toolchain-dist")
           # The edit-workflow fixture belongs to no workspace, so its laws run from a copy. Both must execute.
           edit=$(mktemp -d "$RUNNER_TEMP/edit-workflow.XXXXXXXX")
           cp -R tools/perf/suites/workflow/small "$edit/"
@@ -592,24 +610,6 @@ jobs:
           target/runtime-tools/host target/runtime-tools/driver constant-time "$HIRSEL_BIN" "$shells" target/direct-arm64
           target/runtime-tools/host target/runtime-tools/driver frame-report "$HIRSEL_BIN" target/direct-arm64/sim.shell
           probe=runtime/hirsel-direct-shells/tests
-          for name in allocation directory launch resource bindings exchange grants parity_scheduler places port_index serving shared socket_units telemetry terminal transfer udp unit_pool volume; do
-            link=("$shells/runtime.a")
-            wrap=
-            case $name in
-              launch) wrap=hirsel_core_host_write ;;
-              exchange) wrap=hirsel_core_host_getrandom ;;
-              parity_scheduler) wrap=pthread_create,--wrap=pthread_join ;;
-              shared) wrap=hirsel_core_io_watch,--wrap=hirsel_core_io_unwatch,--wrap=hirsel_core_host_poll,--wrap=hirsel_core_host_recv,--wrap=hirsel_core_host_close,--wrap=hirsel_core_shared_poll ;;
-              unit_pool) wrap=pthread_create,--wrap=pthread_join,--wrap=hirsel_core_shared_poll ;;
-              volume) wrap=hirsel_core_host_fstatfs,--wrap=hirsel_core_host_statx,--wrap=fopen ;;
-            esac
-            if [[ -n $wrap ]]; then
-              link=("$shells"/{capabilities,kernel,core,platform}.o "-Wl,--wrap=$wrap")
-            fi
-            cc -std=c11 -O2 -Wall -Wextra -Werror "$probe/$name.c" "${link[@]}" -pthread -Wl,-z,noexecstack -o "$shells/$name"
-            (cd "$shells" && "./$name")
-            echo "Passed native probe $name"
-          done
           probe_logs=$(mktemp -d)
           trap 'rm -rf "$probe_logs"' EXIT
           probe_pids=()
@@ -1236,6 +1236,50 @@ jobs:
           "$HIRSEL_BIN" test compiler/hirsel-cli-args --frozen --package-store core/vendor --all -j 2 --grant Fs --grant Tasks --test-timeout 300 --rerun --no-cache-write
           "$HIRSEL_BIN" test compiler/hirsel-guest-eval --frozen --package-store core/vendor --all -j 2 --test-timeout 300 --rerun --no-cache-write
           "$HIRSEL_BIN" check compiler/hirsel-release-zstd --frozen --package-store core/vendor
+      - name: Run the installed command and test runner smoke
+        id: command-smoke
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export HIRSEL_MAX_JOBS=2
+          # Nightly runs every installed-cli law and every test-runner mode. These cover approval, grants, Exec, cache tamper, pack, run and dev.
+          umask 077
+          root="$PWD/target/installed-cli"
+          rm -rf "$root"
+          mkdir -p "$root/home" "$root/cache"
+          mkdir -m 0775 "$root/cache/shared"
+          cp core/std/tests/{model,step_table,support}.hirsel tools/perf/runners/bracket_window.hirsel "$root/"
+          cp -r tools/tests/fixtures/replay "$root/replay-fixture"
+          cp -r core/vendor "$root/cache/packages"
+          mkdir "$root/libraries"
+          cp -r core/core core/std "$root/libraries/"
+          "$HIRSEL_BIN" run tools/ci/exec_policy --offline --grant Stdout --grant Stderr -- installed-cli \
+            "image=$(realpath "$HIRSEL_BIN")" "sh=$(realpath /bin/sh)" \
+            "env=$(command -v gnuenv || realpath /usr/bin/env)" "root=$root" > "$root/kit.hdata"
+          exact=()
+          while read -r law; do exact+=(--exact "local/installed_cli_laws@1/$law"); done <<'LAWS'
+          process_laws/hirsel_run_approves_the_exec_grant_its_manifest_declares
+          process_laws/hirsel_run_binds_the_grants_its_command_line_names
+          process_laws/an_app_starts_only_with_what_its_operator_allowed
+          process_laws/a_build_or_an_approved_run_with_exec_host_runs_commands_as_its_user
+          process_laws/a_bundled_helper_receives_only_what_it_declares
+          process_laws/hirsel_dev_runs_a_foreground_program_to_its_own_end
+          process_laws/hirsel_dev_keeps_the_allowed_program_until_an_edit_is_allowed
+          report_laws/a_tampered_cache_entry_is_rebuilt_and_replaced
+          package_laws/a_refused_pack_names_its_reason_and_writes_no_archive_or_lock
+          package_laws/a_substituted_archive_is_refused_before_it_is_stored
+          LAWS
+          status=0
+          "$HIRSEL_BIN" test tools/tests/installed-cli --frozen --package-store core/vendor --all --rerun "${exact[@]}" -j 2 --test-timeout 300 --grant Clock --grant Fs --grant Net --grant 'Exec=target/installed-cli/kit.hdata hirsel,alone,pool,report,absolute,misspelled,serve,launch,shell' || status=1
+          compiler=$(realpath "$HIRSEL_BIN")
+          work=$(mktemp -d target/test-runner.XXXXXXXX)
+          mkdir "$work/files"
+          "$compiler" run tools/ci/exec_policy --offline --grant Stdout --grant Stderr -- test-runner \
+            "image=$compiler" "home=$HOME" "cache=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" "work=$PWD/$work/files" > "$work/exec.hdata"
+          "$compiler" run tools/tests/test-runner --frozen --grant Tasks --grant Stderr \
+            --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" evidence race shell starvation laws corpus fixture groups entry doc || status=1
+          exit "$status"
       - name: Run the dev control and dev call laws
         id: dev-laws
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
@@ -1453,12 +1497,14 @@ jobs:
           }
           approved "$HIRSEL_BIN" build compiler/hirsel-pkg-loopback --frozen --package-store core/vendor --no-debug-bundle -o "$d/registry"
           install -m 500 "$d/registry" "$work/registry"
+          approved "$HIRSEL_BIN" build compiler/hirsel-pkg-cli --frozen --package-store core/vendor --no-debug-bundle -o "$d/pkg"
+          install -m 500 "$d/pkg" "$work/pkg"
           cd "$work"
           unset HIRSEL_BIN HIRSEL HIRSEL_CACHE_DIR
           export HOME="$work/home" TMPDIR="$work/scratch" PATH=/usr/bin:/bin
           "$kit/hirsel" test ci/installed --all -j 2 --test-timeout 300 --frozen --no-cache
-          "$kit/hirsel" build ci/installed --frozen --grant Tasks --grant Clock --grant Stdout --grant Stderr --dir . --grant 'Exec=exec.hdata bare,hirsel,hirsel06,hirsel07,sdk,node,registry,git' -o gate
-          ./gate '--hirsel-exec=exec.hdata bare,hirsel,hirsel06,hirsel07,sdk,node,registry,git' kit "$kit/hirsel"
+          "$kit/hirsel" build ci/installed --frozen --grant Tasks --grant Clock --grant Stdout --grant Stderr --dir . --grant 'Exec=exec.hdata bare,hirsel,hirsel06,hirsel07,sdk,node,registry,pkg,git' -o gate
+          ./gate '--hirsel-exec=exec.hdata bare,hirsel,hirsel06,hirsel07,sdk,node,registry,pkg,git' kit "$kit/hirsel"
           # The compiler workers need a parent group that hands memory and pids to its children.
           group=/sys/fs/cgroup/hirsel-workers
           sudo mkdir -p "$group/run"
@@ -1540,7 +1586,7 @@ jobs:
         if: ${{ always() }}
         timeout-minutes: 5
         env:
-          OUTCOMES: "{\"front-corpus\": \"${{ steps.front-corpus.outcome }}\", \"store-models\": \"${{ steps.store-models.outcome }}\", \"runtime-parity\": \"${{ steps.runtime-parity.outcome }}\", \"core-embed\": \"${{ steps.core-embed.outcome }}\", \"direct-laws\": \"${{ steps.direct-laws.outcome }}\", \"direct-probes\": \"${{ steps.direct-probes.outcome }}\", \"rsa-signer\": \"${{ steps.rsa-signer.outcome }}\", \"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"runner-h3-udp\": \"${{ steps.runner-h3-udp.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"call-mcp-live\": \"${{ steps.call-mcp-live.outcome }}\", \"columns\": \"${{ steps.columns.outcome }}\", \"compute-laws\": \"${{ steps.compute-laws.outcome }}\", \"remote-laws\": \"${{ steps.remote-laws.outcome }}\", \"net-client\": \"${{ steps.net-client.outcome }}\", \"cli-laws\": \"${{ steps.cli-laws.outcome }}\", \"dev-laws\": \"${{ steps.dev-laws.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"vopr\": \"${{ steps.vopr-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"client-corpus\": \"${{ steps.client-corpus.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\", \"package-laws\": \"${{ steps.package-laws.outcome }}\", \"exec-laws\": \"${{ steps.exec-laws.outcome }}\"}"
+          OUTCOMES: "{\"front-corpus\": \"${{ steps.front-corpus.outcome }}\", \"store-models\": \"${{ steps.store-models.outcome }}\", \"runtime-parity\": \"${{ steps.runtime-parity.outcome }}\", \"core-embed\": \"${{ steps.core-embed.outcome }}\", \"direct-laws\": \"${{ steps.direct-laws.outcome }}\", \"direct-probes\": \"${{ steps.direct-probes.outcome }}\", \"rsa-signer\": \"${{ steps.rsa-signer.outcome }}\", \"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"runner-h3-udp\": \"${{ steps.runner-h3-udp.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"call-mcp-live\": \"${{ steps.call-mcp-live.outcome }}\", \"columns\": \"${{ steps.columns.outcome }}\", \"compute-laws\": \"${{ steps.compute-laws.outcome }}\", \"remote-laws\": \"${{ steps.remote-laws.outcome }}\", \"net-client\": \"${{ steps.net-client.outcome }}\", \"cli-laws\": \"${{ steps.cli-laws.outcome }}\", \"command-smoke\": \"${{ steps.command-smoke.outcome }}\", \"dev-laws\": \"${{ steps.dev-laws.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"vopr\": \"${{ steps.vopr-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"client-corpus\": \"${{ steps.client-corpus.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\", \"package-laws\": \"${{ steps.package-laws.outcome }}\", \"exec-laws\": \"${{ steps.exec-laws.outcome }}\"}"
         run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
   lint:
     name: Source lints

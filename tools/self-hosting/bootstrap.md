@@ -270,11 +270,10 @@ symlink. Repeat an interrupted activation to repair the link. GC retains
 active, prior and leased generations.
 
 The integration fixtures use a development kit on PATH, Node.js, the
-openssl command for a disposable server certificate, a C compiler, jq and flock.
+openssl command for a disposable server certificate, a C compiler and flock.
 For ARM64, append `--qemu` to each command with static QEMU 11 on PATH.
 
 ```sh
-compiler/hirsel-pkg-loopback/test.sh target/kit/hirsel ""
 node tools/self-hosting/dist-install.test.mjs target/kit/hirsel --https
 node tools/self-hosting/dist-install.test.mjs target/kit/hirsel
 ```
@@ -287,7 +286,6 @@ the system OpenSSL stateless TLS server for a cookie retry.
 ```sh
 target/kit/hirsel test --all tools/self-hosting
 for group in X25519MLKEM768 X25519; do
-    HIRSEL_TEST_GROUP=$group compiler/hirsel-pkg-loopback/test.sh target/kit/hirsel ""
     HIRSEL_TEST_GROUP=$group node tools/self-hosting/dist-install.test.mjs target/kit/hirsel --https
 done
 node tools/self-hosting/transport.test.mjs target/kit/hirsel
