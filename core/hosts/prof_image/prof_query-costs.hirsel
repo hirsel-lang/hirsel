@@ -449,11 +449,11 @@ fn join_stacks(
                 break
             }
             steps += 1
-            let Some(site) = hprof_format.find_callsite(p, id) else {
+            let Some(site) = prof_export.callsite_row(p, id) else {
                 break
             }
             next = site.parent_id
-            let Some(frame) = hprof_format.find_frame(p, site.frame_id) else {
+            let Some(frame) = prof_export.frame_row(p, site.frame_id) else {
                 continue
             }
             if let (Some(mapping), Some(rel)) = (frame.mapping_id, frame.rel_pc) {
@@ -485,9 +485,15 @@ fn join_stacks(
     take hits
 }
 
-fn add_weight(mut weights: Map[u64, (u64, u64)], callsite: u64, count: u64, weight: u64) {
+fn add_weight(
+    mut weights: Map[u64, (u64, u64)],
+    callsite: u64,
+    count: u64,
+    weight: u64,
+) -> Result[(), String] {
     let (n, w) = option.unwrap_or(option.copied(map.get(weights, callsite)), (0u64, 0u64))
-    map.insert(mut weights, callsite, (n + count, w + weight))
+    map.insert(mut weights, callsite, (profile_sum(n, count)?, profile_sum(w, weight)?))
+    Ok(())
 }
 
 fn cost_samples(hit: (u64, u64), total: u64) -> CostSamples {
@@ -499,10 +505,15 @@ fn cost_samples(hit: (u64, u64), total: u64) -> CostSamples {
     )
 }
 
-fn observe_costs(p: hprof_format.Hprof, mut rows: List[CostRow], context: RemarksDynamicContext) {
+fn observe_costs(
+    memory_recorded: bool,
+    p: hprof_format.Hprof,
+    mut rows: List[CostRow],
+    context: RemarksDynamicContext,
+) -> Result[(), String] {
     // Without the main image's load address no sample can be placed in the build's code.
     if list.is_empty(p.code.bases) {
-        return
+        return Ok(())
     }
     let mut bases: Map[u64, u64] = map.new()
     for base in p.code.bases {
@@ -512,16 +523,15 @@ fn observe_costs(p: hprof_format.Hprof, mut rows: List[CostRow], context: Remark
     let mut cpu: Map[u64, (u64, u64)] = map.new()
     for s in p.cpu_samples {
         if s.event == context.primary_event {
-            add_weight(mut cpu, s.callsite_id, 1, s.period)
+            add_weight(mut cpu, s.callsite_id, 1, s.period)?
         }
     }
     let sampled = join_stacks(p, bases, spans, rows, cpu)
     let mut heap: Map[u64, (u64, u64)] = map.new()
     for a in p.mem_alloc_agg {
-        add_weight(mut heap, a.callsite_id, a.observed_count, a.observed_bytes)
+        add_weight(mut heap, a.callsite_id, a.observed_count, a.observed_bytes)?
     }
     let allocated = join_stacks(p, bases, spans, rows, heap)
-    let memory_recorded = hprof_format.meta_get(p, "memory_enabled") == Some("1")
     let mut counted: Map[u64, Option[u64]] = map.new()
     for c in p.runtime_counters {
         if c.entity_kind == "code_address" && c.counter == "executions" {
@@ -570,6 +580,7 @@ fn observe_costs(p: hprof_format.Hprof, mut rows: List[CostRow], context: Remark
             unmapped_sites: unmapped,
         ))
     }
+    Ok(())
 }
 
 /// The source costs a capture carries, with what it observed at each one's instructions.
@@ -577,44 +588,46 @@ pub fn query_costs(p: hprof_format.Hprof, limit: u64) -> Result[CostsResult, Str
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    costs_for(p, limit, compute_quality(p)?, true)
+    let mut ctx = query_context(p)?
+    costs_for(p, limit, mut ctx, true)
 }
 
 fn costs_for(
     p: hprof_format.Hprof,
     limit: u64,
-    quality: QualityReport,
+    mut ctx: QueryContext,
     include_misses: bool,
 ) -> Result[CostsResult, String] {
-    let context = context_for(p, quality)?
+    let context = context_for(p, ctx.quality)?
     let mut t = CostTable(index: map.new(), rows: list.new())
     for r in p.codegen_remarks {
-        let parsed = image.parse_remark_details(r.details)?
+        let parsed = remark_details(mut ctx.remarks, r.details)?
         if option.is_none(parsed.cost) {
             continue
         }
         if parsed.scope != Some("static") {
             return Error("source cost scope must be 'static'")
         }
-        let definition = match hprof_format.find_function(p, r.function_id) {
+        let definition = match prof_export.function_row(p, r.function_id) {
             Some(f) => option.unwrap_or(clone(f.def_path), clone(f.name)),
             None => "",
         }
         add_cost(mut t, definition, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
     }
-    observe_costs(p, mut t.rows, context)
+    let memory_recorded = meta_get(ctx.joins.meta, "memory_enabled") == Some("1")
+    observe_costs(memory_recorded, p, mut t.rows, context)?
     Ok(finish_costs(
         take t,
         if include_misses {
-            missed(p, context.primary_event, limit)?
+            missed(p, mut ctx.remarks, context.primary_event, limit)?
         } else {
             rank_decisions(DecisionTable(index: map.new(), rows: []), false, limit)
         },
         list.len(p.codegen_remarks),
         Some(take context),
-        hprof_format.meta_get(p, "memory_enabled") == Some("1"),
-        incomplete_memory_stacks(p)?,
-        clone(quality.warnings),
+        memory_recorded,
+        memory_incomplete(p, ctx)?,
+        clone(ctx.quality.warnings),
         limit,
     ))
 }
@@ -1255,19 +1268,15 @@ fn static_misses(remarks: List[image.SourceRemark], limit: u64) -> Result[Misses
     Ok(rank_decisions(take t, !list.is_empty(remarks), limit))
 }
 
-fn remarks_available(p: hprof_format.Hprof) -> bool {
-    !list.is_empty(p.codegen_remarks)
-        && hprof_format.meta_get(p, "compiler_remarks") != Some("missing")
-}
-
 fn decisions(
+    mut cache: RemarkCache,
     p: hprof_format.Hprof,
     event: String,
     comparing: bool,
     base: Map[DecisionKey, u64],
 ) -> Result[DecisionTable, String] {
     let mut t = DecisionTable(index: map.new(), rows: [])
-    if !remarks_available(p) {
+    if !cache.available {
         return Ok(take t)
     }
     for outcome in ["missed", "applied"] {
@@ -1278,10 +1287,10 @@ fn decisions(
             if r.outcome != outcome {
                 continue
             }
-            let Some(f) = hprof_format.find_function(p, r.function_id) else {
+            let Some(f) = prof_export.function_row(p, r.function_id) else {
                 return Error("missing compiler decision function")
             }
-            let details = image.parse_remark_details(r.details)?
+            let details = remark_details(mut cache, r.details)?
             if let Some(scope) = details.scope {
                 if scope != "static" {
                     return Error("remark scope must be 'static'")
@@ -1307,14 +1316,19 @@ fn decisions(
             }
         }
     }
-    if !list.is_empty(t.rows) && hprof_format.meta_get(p, "cpu_enabled") != Some("0") {
-        measure_decisions(p, event, mut t.rows)
+    if !list.is_empty(t.rows) && cache.cpu_enabled {
+        measure_decisions(p, event, mut t.rows)?
     }
     Ok(take t)
 }
 
-fn missed(p: hprof_format.Hprof, event: String, limit: u64) -> Result[Misses, String] {
-    Ok(rank_decisions(decisions(p, event, false, map.new())?, remarks_available(p), limit))
+fn missed(
+    p: hprof_format.Hprof,
+    mut cache: RemarkCache,
+    event: String,
+    limit: u64,
+) -> Result[Misses, String] {
+    Ok(rank_decisions(decisions(mut cache, p, event, false, map.new())?, cache.available, limit))
 }
 
 type DecisionLine: key {
@@ -1323,16 +1337,26 @@ type DecisionLine: key {
     line: u32,
 }
 
-fn credit_decision(mut rows: List[Decision], at: Option[u64], count: u64, period: u64) {
+fn credit_decision(
+    mut rows: List[Decision],
+    at: Option[u64],
+    count: u64,
+    period: u64,
+) -> Result[(), String] {
     if let Some(i) = at {
         if count > 0 && period > 0 {
-            rows[i].samples += count
-            rows[i].period += period
+            rows[i].samples = profile_sum(rows[i].samples, count)?
+            rows[i].period = profile_sum(rows[i].period, period)?
         }
     }
+    Ok(())
 }
 
-fn measure_decisions(p: hprof_format.Hprof, event: String, mut rows: List[Decision]) {
+fn measure_decisions(
+    p: hprof_format.Hprof,
+    event: String,
+    mut rows: List[Decision],
+) -> Result[(), String] {
     let mut spans: List[CostSpan] = []
     let mut lines: Map[DecisionLine, u64] = map.new()
     let mut bases: Map[u64, u64] = map.new()
@@ -1359,7 +1383,7 @@ fn measure_decisions(p: hprof_format.Hprof, event: String, mut rows: List[Decisi
     let mut weights: Map[u64, (u64, u64)] = map.new()
     for s in p.cpu_samples {
         if s.event == event {
-            add_weight(mut weights, s.callsite_id, 1, s.period)
+            add_weight(mut weights, s.callsite_id, 1, s.period)?
         }
     }
     if map.len(weights) == 0 {
@@ -1371,10 +1395,10 @@ fn measure_decisions(p: hprof_format.Hprof, event: String, mut rows: List[Decisi
                     option.copied(map.get(lines, key)),
                     s.sample_count,
                     s.self_total,
-                )
+                )?
             }
         }
-        return
+        return Ok(())
     }
     for (first, (count, period)) in weights {
         let mut next = Some(first)
@@ -1383,11 +1407,11 @@ fn measure_decisions(p: hprof_format.Hprof, event: String, mut rows: List[Decisi
             let Some(id) = next else {
                 break
             }
-            let Some(site) = hprof_format.find_callsite(p, id) else {
+            let Some(site) = prof_export.callsite_row(p, id) else {
                 break
             }
             next = site.parent_id
-            let Some(f) = hprof_format.find_frame(p, site.frame_id) else {
+            let Some(f) = prof_export.frame_row(p, site.frame_id) else {
                 continue
             }
             if let (Some(mapping), Some(rel)) = (f.mapping_id, f.rel_pc) {
@@ -1422,8 +1446,9 @@ fn measure_decisions(p: hprof_format.Hprof, event: String, mut rows: List[Decisi
                 }
             }
         }
-        credit_decision(mut rows, winner, count, period)
+        credit_decision(mut rows, winner, count, period)?
     }
+    Ok(())
 }
 
 fn decision_command(path: String, r: Decision) -> String {

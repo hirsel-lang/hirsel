@@ -86,7 +86,7 @@ fn timeline_stack(
             truncated = true
             break
         }
-        let Some(cs) = hprof_format.find_callsite(p, node) else {
+        let Some(cs) = callsite_row(p, node) else {
             return Error("missing callsite in timeline")
         }
         if let Some(pid) = cs.parent_id {
@@ -94,12 +94,12 @@ fn timeline_stack(
                 return Error("invalid callsite ancestry")
             }
         }
-        let Some(fr) = hprof_format.find_frame(p, cs.frame_id) else {
+        let Some(fr) = frame_row(p, cs.frame_id) else {
             return Error("missing frame in timeline")
         }
         let mut sym: Option[String] = None
         if let Some(fn_id) = fr.function_id {
-            if let Some(f) = hprof_format.find_function(p, fn_id) {
+            if let Some(f) = function_row(p, fn_id) {
                 if is_valid_timeline_symbol(f.name) {
                     sym = Some(clone(f.name))
                 }
@@ -155,50 +155,42 @@ type TimelineWorkerItem {
     origin: String,
 }
 
-fn has_stream_or_footer_loss(p: hprof_format.Hprof) -> bool {
-    if hprof_format.later_tasks_missing(p) {
-        return true
-    }
-    match hprof_format.meta_u64(p, "runtime_trace_complete") {
-        Ok(Some(v)) => {
-            if v == 0 {
-                return true
-            }
-        },
-        _ => {},
-    }
-    match hprof_format.meta_u64(p, "runtime_workers_expected") {
-        Ok(Some(exp)) => {
-            let mut seq_footers = 0u64
-            for i in 0u64 .. list.len(p.loss_footers) {
-                if option.is_some(p.loss_footers[i].sequence) {
-                    seq_footers += 1
-                }
-            }
-            let pooled = match hprof_format.meta_u64(p, "runtime_workers_pooled") {
-                Ok(Some(v)) => v,
-                _ => 0u64,
-            }
-            if exp > seq_footers + pooled {
-                return true
-            }
-        },
-        _ => {},
-    }
-    for i in 0u64 .. list.len(p.loss_footers) {
-        let lf = p.loss_footers[i]
-        let mut non_ev = 0u64
-        for gi in 0u64 .. list.len(p.runtime_gaps) {
-            let g = p.runtime_gaps[gi]
-            if g.sequence == lf.sequence && g.tid == lf.tid && g.cause != "evicted" {
-                non_ev += g.count
-            }
+fn has_stream_or_footer_loss(
+    p: hprof_format.Hprof,
+    meta: prof_query.Metadata,
+) -> Result[bool, String] {
+    let mut totals: Map[(Option[u64], u32), u64] = map.new()
+    for g in p.runtime_gaps {
+        if g.cause == "evicted" {
+            continue
         }
-        if lf.lost > non_ev {
-            return true
+        let key = (g.sequence, g.tid)
+        let Some(n) = int.checked_add(map.get_or(totals, key, 0), g.count) else {
+            return Error("runtime gap count overflows")
+        }
+        map.insert(mut totals, key, n)
+    }
+    let mut footers = 0u64
+    for f in p.loss_footers {
+        if f.lost > map.get_or(totals, (f.sequence, f.tid), 0) {
+            return Ok(true)
+        }
+        if option.is_some(f.sequence) {
+            footers += 1
         }
     }
-    false
+    if hprof_format.later_tasks_missing(p)
+        || result.ok(prof_query.meta_u64(meta, "runtime_trace_complete")) == Some(Some(0)) {
+        return Ok(true)
+    }
+    if let Ok(Some(expected)) = prof_query.meta_u64(meta, "runtime_workers_expected") {
+        let pooled = match prof_query.meta_u64(meta, "runtime_workers_pooled") {
+            Ok(Some(v)) => v,
+            _ => 0u64,
+        }
+        return Ok(expected > footers && expected - footers > pooled)
+    }
+    Ok(false)
 }
 
 fn wait_matches_edge(
@@ -224,15 +216,16 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     if sel.limit == 0 || sel.limit > TIMELINE_MAX_ROWS {
         return Error("timeline limit must be 1..4096")
     }
-    let Some(clock) = hprof_format.meta_get(p, "clock") else {
+    let meta = prof_query.metadata(p)
+    let Some(clock) = prof_query.meta_get(meta, "clock") else {
         return Error("missing profile clock")
     }
     if clock != "CLOCK_MONOTONIC" && clock != "CLOCK_UPTIME_RAW" {
         return Error("unsupported capture clock")
     }
-    let mode = hprof_format.meta_get(p, "capture_mode")
-    let session = hprof_format.meta_get(p, "producer_session")
-    let prod_pid = hprof_format.meta_u64(p, "producer_pid")?
+    let mode = prof_query.meta_get(meta, "capture_mode")
+    let session = prof_query.meta_get(meta, "producer_session")
+    let prod_pid = prof_query.meta_u64(meta, "producer_pid")?
     if option.is_some(session) != option.is_some(prod_pid) {
         return Error("invalid producer identity")
     }
@@ -241,10 +234,10 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
             return Error("invalid producer identity")
         }
     }
-    let Some(origin) = hprof_format.meta_u64(p, "start_ns")? else {
+    let Some(origin) = prof_query.meta_u64(meta, "start_ns")? else {
         return Error("missing start_ns")
     }
-    let Some(dur) = hprof_format.meta_u64(p, "duration_ns")? else {
+    let Some(dur) = prof_query.meta_u64(meta, "duration_ns")? else {
         return Error("missing duration_ns")
     }
     let Some(finish) = int.checked_add(origin, dur) else {
@@ -268,7 +261,7 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     }
 
     // Producer events sorted by (start_ns ASC, source ASC, window ASC, sequence ASC)
-    let prod_obs_ns = hprof_format.meta_u64(p, "producer_observed_ns")?
+    let prod_obs_ns = prof_query.meta_u64(meta, "producer_observed_ns")?
     let mut ev_items: List[TimelineEventItem] = list.new()
     for i in 0u64 .. list.len(p.producer_events) {
         let e = p.producer_events[i]
@@ -555,29 +548,65 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     std.json.end_array(mut doc)
 
     // Task slices & waits sorted by (start_ns ASC, id ASC)
-    let mut all_slices = clone(p.task_slices)
-    let sl_tot = list.len(all_slices)
-    std.list.sort_stable(
-        mut all_slices,
-        scoped fn(a: hprof_format.TaskSliceRow, b: hprof_format.TaskSliceRow) -> Order {
-            std.order.then(order.compare(a.start_ns, b.start_ns), order.compare(a.id, b.id))
-        },
-    )
-
-    let tasks_disabled = hprof_format.meta_u64(p, "tasks_enabled")? == Some(0)
-    let trace_incomplete = option.is_none(hprof_format.meta_get(p, "runtime_workers_expected"))
-        || has_stream_or_footer_loss(p)
-
+    let incomplete = has_stream_or_footer_loss(p, meta)?
+    let tasks_disabled = prof_query.meta_u64(meta, "tasks_enabled")? == Some(0)
+    let trace_incomplete = option.is_none(prof_query.meta_get(meta, "runtime_workers_expected"))
+        || incomplete
+    let wake_gaps = prof_query_joins.gap_index(p, "wake")
+    let mut edges: List[(u64, u64, u64)] = []
+    for i in 0u64 .. list.len(p.causal_edges) {
+        let edge = view p.causal_edges[i]
+        list.push(mut edges, (edge.dst_task_id, edge.ts_ns, i))
+    }
+    std.list.sort_ordered(mut edges)
+    let mut ready: Map[(u64, u64), ()] = map.new()
+    let mut candidates: Map[u64, (u64, u64)] = map.new()
+    let mut endpoints: Map[u64, u64] = map.new()
+    let mut slices: List[(u64, u64, u64)] = []
+    for i in 0u64 .. list.len(p.task_slices) {
+        let sl = view p.task_slices[i]
+        if overlaps(sl.start_ns, sl.end_ns, win_start, win_end) {
+            list.push(mut slices, (sl.start_ns, sl.id, i))
+        }
+        if sl.state == "ready" {
+            map.insert(mut ready, (sl.task_id, sl.start_ns), ())
+        }
+        if sl.state != "waiting" && sl.state != "provider" {
+            continue
+        }
+        let Some(end) = sl.end_ns else {
+            continue
+        }
+        let mut at = std.list.partition_point(
+            edges,
+            (sl.task_id, sl.start_ns),
+            fn(edge: (u64, u64, u64), start: (u64, u64)) -> bool noalloc {
+                edge.0 < start.0 || (edge.0 == start.0 && edge.1 < start.1)
+            },
+        )
+        let mut count = 0u64
+        while at < list.len(edges) {
+            let (task, ts, ei) = edges[at]
+            if task != sl.task_id || ts > end {
+                break
+            }
+            at += 1
+            if wait_matches_edge(sl, p.causal_edges[ei]) {
+                count += 1
+                map.insert(mut candidates, i, (count, ei))
+                let n = map.get_or(endpoints, ei, 0)
+                map.insert(mut endpoints, ei, n + 1)
+            }
+        }
+    }
+    std.list.sort_ordered(mut slices)
     std.json.builder_field_array(mut doc, "slices")
     let mut sl_count = 0u64
     let mut wait_rows = std.json.builder()
     std.json.begin_array(mut wait_rows)
     let mut wt_count = 0u64
-    for i in 0u64 .. sl_tot {
-        let sl = all_slices[i]
-        if !overlaps(sl.start_ns, sl.end_ns, win_start, win_end) {
-            continue
-        }
+    for (_, _, i) in slices {
+        let sl = view p.task_slices[i]
         let st_v = check_vocab(sl.state)?
         if let Some(bd) = sl.boundary {
             let _ = check_vocab(bd)?
@@ -608,62 +637,28 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
                     let _ = check_vocab(wr)?
                 }
                 // Pair a wait with the one wake that ended it
-                let mut cand_count = 0u64
-                let mut unique_edge: Option[hprof_format.CausalEdgeRow] = None
-                for ei2 in 0u64 .. list.len(p.causal_edges) {
-                    let ce = p.causal_edges[ei2]
-                    if wait_matches_edge(sl, ce) {
-                        cand_count += 1
-                        if cand_count == 1 {
-                            unique_edge = Some(clone(ce))
-                        } else {
-                            unique_edge = None
-                        }
-                    }
+                let (cand_count, ei) = map.get_or(candidates, i, (0, 0))
+                let unique_edge = if cand_count == 1 && map.get_or(endpoints, ei, 0) == 1 {
+                    Some(clone(p.causal_edges[ei]))
+                } else {
+                    None
                 }
-                // Also verify that the candidate causal_edge matches only 1 wait episode!
-                if let Some(ce) = clone(unique_edge) {
-                    let mut ep_cnt = 0u64
-                    for wi2 in 0u64 .. sl_tot {
-                        let other = all_slices[wi2]
-                        if (other.state == "waiting" || other.state == "provider")
-                            && wait_matches_edge(other, ce) {
-                            ep_cnt += 1
-                        }
-                    }
-                    if ep_cnt != 1 {
-                        unique_edge = None
-                    }
-                }
-                let wake_id: Option[u64] = match unique_edge {
+                let wake_id = match unique_edge {
                     Some(ce) => Some(ce.id),
                     None => None,
                 }
-                let wake_ns: Option[u64] = match unique_edge {
+                let wake_ns = match unique_edge {
                     Some(ce) => Some(ce.ts_ns),
                     None => None,
                 }
-                let mut has_wake_gap = false
-                if let Some(en) = sl.end_ns {
-                    for gi in 0u64 .. list.len(p.runtime_gaps) {
-                        let g = p.runtime_gaps[gi]
-                        if hprof_format.gap_covers(g.category, "wake")
-                            && g.last_ns >= sl.start_ns
-                            && g.first_ns <= en {
-                            has_wake_gap = true
-                            break
-                        }
-                    }
-                }
-                let mut has_ready = false
-                if let Some(en) = sl.end_ns {
-                    for ri in 0u64 .. sl_tot {
-                        let rs = all_slices[ri]
-                        if rs.task_id == sl.task_id && rs.state == "ready" && rs.start_ns == en {
-                            has_ready = true
-                            break
-                        }
-                    }
+                let (has_wake_gap, has_ready) = match sl.end_ns {
+                    Some(
+                        en,
+                    ) => (
+                        prof_query_joins.gap_intersects(wake_gaps, sl.start_ns, en),
+                        map.contains(ready, (sl.task_id, en)),
+                    ),
+                    None => (false, false),
                 }
                 let wait_boundary: Option[String] = match sl.end_ns {
                     None => Some("open_wait"),
@@ -920,12 +915,12 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
     }
     std.json.end_array(mut doc)
 
-    let mut warnings = clone(prof_query.compute_quality(p)?.warnings)
+    let mut warnings = clone(prof_query.indexed_quality(p, clone(meta))?.warnings)
     std.json.builder_field_object(mut doc, "coverage")
     std.json.builder_field_bool(mut doc, "truncated", truncated)
     std.json.builder_field_str(mut doc, "limit", "\(sel.limit)")
-    let tasks_en = hprof_format.meta_u64(p, "tasks_enabled")? == Some(1)
-    let cpu_en = hprof_format.meta_u64(p, "cpu_enabled")? == Some(1)
+    let tasks_en = prof_query.meta_u64(meta, "tasks_enabled")? == Some(1)
+    let cpu_en = prof_query.meta_u64(meta, "cpu_enabled")? == Some(1)
     std.json.builder_field_object(mut doc, "evidence")
     std.json.builder_field_bool(mut doc, "events", option.is_some(session))
     std.json.builder_field_bool(mut doc, "tasks", tasks_en)
@@ -967,12 +962,12 @@ pub fn timeline(p: hprof_format.Hprof, sel: TimelineSelection) -> Result[String,
         "cpu_recorder_bytes",
     ]
     for k in count_keys {
-        std.json.builder_field_opt_str(mut doc, k, decimal_id(hprof_format.meta_u64(p, k)?))
+        std.json.builder_field_opt_str(mut doc, k, decimal_id(prof_query.meta_u64(meta, k)?))
     }
     let missing = hprof_format.later_tasks_missing(p)
     std.json.builder_field_bool(mut doc, "later_tasks_missing", missing)
     std.json.builder_field_bool(mut doc, "runtime_events_lost_is_minimum", missing)
-    if let Some(cs) = hprof_format.meta_get(p, "cpu_status") {
+    if let Some(cs) = prof_query.meta_get(meta, "cpu_status") {
         if cs == "disabled"
             || cs == "unavailable"
             || cs == "empty"
@@ -1032,9 +1027,10 @@ fn escape_script_json(raw: String) -> String {
 }
 
 pub fn view_html(timeline_json: String) -> String {
-    let mut out = string.new()
+    let escaped = escape_script_json(timeline_json)
+    let mut out = string.with_capacity(116000 + string.byte_len(escaped))
     prof_viewer_template.push_viewer_prefix(mut out)
-    string.push(mut out, escape_script_json(timeline_json))
+    string.push(mut out, escaped)
     prof_viewer_template.push_viewer_suffix(mut out)
     out
 }

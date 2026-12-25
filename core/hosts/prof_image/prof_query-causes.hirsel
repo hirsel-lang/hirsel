@@ -500,9 +500,7 @@ fn running_by_thread(p: hprof_format.Hprof) -> Map[u32, List[u64]] {
         if s.state != "running" {
             continue
         }
-        let mut rows = option.unwrap_or(map.remove(mut by_tid, s.tid), [])
-        list.push(mut rows, i)
-        map.insert(mut by_tid, s.tid, take rows)
+        prof_query_joins.index_row(mut by_tid, s.tid, i)
     }
     take by_tid
 }
@@ -515,8 +513,7 @@ type RequestWindow {
     task: u64,
 }
 
-fn request_windows(p: hprof_format.Hprof) -> List[RequestWindow] {
-    let by_tid = running_by_thread(p)
+fn request_windows(p: hprof_format.Hprof, by_tid: Map[u32, List[u64]]) -> List[RequestWindow] {
     let mut out: List[RequestWindow] = []
     for r in p.stage_intervals {
         if r.stage != "request" || r.entity_kind != "request" || option.is_some(r.boundary) {
@@ -628,8 +625,8 @@ fn frame_payer(frame: hprof_format.FrameRow, f: hprof_format.FunctionRow) -> Opt
 }
 
 fn frame_owner(p: hprof_format.Hprof, id: u64) -> Option[Payer] {
-    let frame = hprof_format.find_frame(p, id)?
-    let f = hprof_format.find_function(p, frame.function_id?)?
+    let frame = prof_export.frame_row(p, id)?
+    let f = prof_export.function_row(p, frame.function_id?)?
     frame_payer(frame, f)
 }
 
@@ -639,15 +636,15 @@ fn charge_stack(p: hprof_format.Hprof, callsite: u64) -> Charge {
     let mut profiler = false
     let mut next = Some(callsite)
     while let Some(id) = next {
-        let Some(site) = hprof_format.find_callsite(p, id) else {
+        let Some(site) = prof_export.callsite_row(p, id) else {
             break
         }
         next = site.parent_id
-        let Some(frame) = hprof_format.find_frame(p, site.frame_id) else {
+        let Some(frame) = prof_export.frame_row(p, site.frame_id) else {
             break
         }
         let function = match frame.function_id {
-            Some(f) => hprof_format.find_function(p, f),
+            Some(f) => prof_export.function_row(p, f),
             None => None,
         }
         let Some(f) = function else {
@@ -684,6 +681,7 @@ fn charge_stack(p: hprof_format.Hprof, callsite: u64) -> Charge {
 }
 
 type Charges {
+    incomplete_sites: Map[u64, ()],
     known: Map[u64, u64],
     all: List[Charge],
     apart: StacksApart,
@@ -754,15 +752,15 @@ fn unnamed_place(p: hprof_format.Hprof, sample: u64) -> String {
     }
     let mut next = Some(p.cpu_samples[sample].callsite_id)
     while let Some(id) = next {
-        let Some(site) = hprof_format.find_callsite(p, id) else {
+        let Some(site) = prof_export.callsite_row(p, id) else {
             break
         }
         next = site.parent_id
-        let Some(frame) = hprof_format.find_frame(p, site.frame_id) else {
+        let Some(frame) = prof_export.frame_row(p, site.frame_id) else {
             continue
         }
         if let Some(m) = frame.mapping_id {
-            if let Some(mapping) = hprof_format.find_mapping(p, m) {
+            if let Some(mapping) = prof_export.mapping_row(p, m) {
                 if mapping.path != "" {
                     return clone(mapping.path)
                 }
@@ -774,8 +772,8 @@ fn unnamed_place(p: hprof_format.Hprof, sample: u64) -> String {
 
 fn runs_in_calls(p: hprof_format.Hprof, apart: StacksApart, callsite: u64) -> bool {
     let function = scoped fn() -> Option[u64] {
-        let site = hprof_format.find_callsite(p, callsite)?
-        hprof_format.find_frame(p, site.frame_id)?.function_id
+        let site = prof_export.callsite_row(p, callsite)?
+        prof_export.frame_row(p, site.frame_id)?.function_id
     }
     match function() {
         Some(f) => map.contains(apart.inside, f),
@@ -1037,7 +1035,7 @@ fn heaviest(weights: Map[u64, u64]) -> Option[u64] {
 }
 
 fn frame_text(p: hprof_format.Hprof, id: u64) -> String {
-    let Some(frame) = hprof_format.find_frame(p, id) else {
+    let Some(frame) = prof_export.frame_row(p, id) else {
         return "?"
     }
     let (label, _, _) = prof_export.frame_label(p, frame, false)
@@ -1055,7 +1053,7 @@ fn stack_text(p: hprof_format.Hprof, callsite: u64) -> List[String] {
     let mut out: List[String] = []
     let mut next = Some(callsite)
     while let Some(id) = next {
-        let Some(site) = hprof_format.find_callsite(p, id) else {
+        let Some(site) = prof_export.callsite_row(p, id) else {
             break
         }
         if list.len(out) == STACK_SHOWN {
@@ -1068,37 +1066,50 @@ fn stack_text(p: hprof_format.Hprof, callsite: u64) -> List[String] {
     take out
 }
 
-fn instruction_at(p: hprof_format.Hprof, address: u64) -> Option[String] {
-    for row in p.code.rows {
+fn instruction_at(
+    p: hprof_format.Hprof,
+    mut decoded: Map[u64, Map[u64, String]],
+    address: u64,
+) -> Option[String] {
+    for i in 0u64 .. list.len(p.code.rows) {
+        let row = view p.code.rows[i]
         if address < row.address || address - row.address >= list.len(row.code) {
             continue
         }
-        let listing = match p.code.arch {
-            "x86_64" => disasm.x86_64(row.code, row.address),
-            "aarch64" => disasm.aarch64(row.code, row.address),
-            _ => return None,
+        if !map.contains(decoded, i) {
+            let listing = match p.code.arch {
+                "x86_64" => disasm.x86_64(row.code, row.address),
+                "aarch64" => disasm.aarch64(row.code, row.address),
+                _ => return None,
+            }
+            let mut lines: Map[u64, String] = map.new()
+            for insn in listing.insns {
+                map.insert(mut lines, insn.offset, clone(insn.text))
+            }
+            map.insert(mut decoded, i, take lines)
         }
-        for insn in listing.insns {
-            if row.address + insn.offset == address {
-                return Some(clone(insn.text))
+        if let Some(lines) = map.get(decoded, i) {
+            if let Some(text) = map.get(lines, address - row.address) {
+                return Some(clone(text))
             }
         }
     }
     None
 }
 
-fn hottest_instruction(p: hprof_format.Hprof, samples: List[u64]) -> Option[CauseInstruction] {
-    let mut bases: Map[u64, u64] = map.new()
-    for base in p.code.bases {
-        map.insert(mut bases, base.mapping_id, base.address)
-    }
+fn hottest_instruction(
+    p: hprof_format.Hprof,
+    bases: Map[u64, u64],
+    mut decoded: Map[u64, Map[u64, String]],
+    samples: List[u64],
+) -> Option[CauseInstruction] {
     let mut seen: Map[u64, u64] = map.new()
     let mut frames: Map[u64, u64] = map.new()
     for i in samples {
-        let Some(site) = hprof_format.find_callsite(p, p.cpu_samples[i].callsite_id) else {
+        let Some(site) = prof_export.callsite_row(p, p.cpu_samples[i].callsite_id) else {
             continue
         }
-        let Some(frame) = hprof_format.find_frame(p, site.frame_id) else {
+        let Some(frame) = prof_export.frame_row(p, site.frame_id) else {
             continue
         }
         let (Some(mapping), Some(rel)) = (frame.mapping_id, frame.rel_pc) else {
@@ -1118,7 +1129,7 @@ fn hottest_instruction(p: hprof_format.Hprof, samples: List[u64]) -> Option[Caus
         address: address,
         samples: option.unwrap_or(option.copied(map.get(seen, address)), 0),
         function: frame_text(p, frame),
-        text: instruction_at(p, address),
+        text: instruction_at(p, mut decoded, address),
     ))
 }
 
@@ -1141,8 +1152,8 @@ fn memory_by_payer(
     p: hprof_format.Hprof,
     mut c: Charges,
     exact: bool,
+    incomplete: u64,
 ) -> Result[MemoryByPayer, String] {
-    let incomplete = incomplete_memory_stacks(p)?
     let mut out: Map[Payer, MemorySum] = map.new()
     let mut hidden = MemorySum(allocations: 0, bytes: 0, freed: 0.0, lifetime_ns: 0, live: 0)
     let mut add = scoped fn(callsite: u64, take more: MemorySum) {
@@ -1250,16 +1261,22 @@ fn memory_row(all: MemoryByPayer, payer: Payer, exact: bool) -> CauseMemory {
 }
 
 // The build's costs on the line that pays, avoidable ones first.
-fn line_remarks(p: hprof_format.Hprof, payer: Payer) -> Result[List[CostRow], String] {
+fn line_remarks(
+    p: hprof_format.Hprof,
+    mut cache: RemarkCache,
+    by_line: Map[(String, u32), List[u64]],
+    payer: Payer,
+) -> Result[List[CostRow], String] {
     let (Some(file), Some(line)) = (clone(payer.file), payer.line) else {
         return Ok([])
     }
     let mut t = CostTable(index: map.new(), rows: list.new())
-    for r in p.codegen_remarks {
-        if r.outcome == "missed" || r.line != line || r.file != file {
-            continue
-        }
-        let parsed = image.parse_remark_details(r.details)?
+    let Some(indices) = map.get(by_line, (clone(file), line)) else {
+        return Ok([])
+    }
+    for i in indices {
+        let r = view p.codegen_remarks[i]
+        let parsed = remark_details(mut cache, r.details)?
         if option.is_some(parsed.cost) {
             add_cost(
                 mut t,
@@ -1287,9 +1304,11 @@ fn line_remarks(p: hprof_format.Hprof, payer: Payer) -> Result[List[CostRow], St
 }
 
 // What a task runs: the outermost program function seen in its samples.
-fn task_names(p: hprof_format.Hprof) -> Map[u64, String] {
-    let by_tid = running_by_thread(p)
-    let apart = stacks_apart(p)
+fn task_names(
+    p: hprof_format.Hprof,
+    by_tid: Map[u32, List[u64]],
+    apart: StacksApart,
+) -> Map[u64, String] {
     let mut out: Map[u64, String] = map.new()
     for s in p.cpu_samples {
         // Only a stack unwound to the start of its task shows what the task runs.
@@ -1309,17 +1328,17 @@ fn task_names(p: hprof_format.Hprof) -> Map[u64, String] {
         let mut name: Option[String] = None
         let mut next = Some(s.callsite_id)
         while let Some(id) = next {
-            let Some(site) = hprof_format.find_callsite(p, id) else {
+            let Some(site) = prof_export.callsite_row(p, id) else {
                 break
             }
             next = site.parent_id
-            let Some(frame) = hprof_format.find_frame(p, site.frame_id) else {
+            let Some(frame) = prof_export.frame_row(p, site.frame_id) else {
                 continue
             }
             let Some(function) = frame.function_id else {
                 continue
             }
-            if let Some(f) = hprof_format.find_function(p, function) {
+            if let Some(f) = prof_export.function_row(p, function) {
                 if f.module_kind == "hirsel" {
                     if let Some(definition) = f.def_path {
                         name = Some(
@@ -1499,9 +1518,12 @@ fn observed_row(key: WaitKey, count: u64, ns: u64) -> CauseRow {
     )
 }
 
-fn wait_rows(p: hprof_format.Hprof, segments: List[Segment]) -> List[CauseRow] {
-    let stages = stages_by_task(p)
-    let names = task_names(p)
+fn wait_rows(
+    p: hprof_format.Hprof,
+    names: Map[u64, String],
+    stages: Map[u64, TaskStages],
+    segments: List[Segment],
+) -> List[CauseRow] {
     let mut sums: Map[WaitKey, (u64, u64)] = map.new()
     for s in segments {
         let kind = match s.kind {
@@ -1558,7 +1580,7 @@ fn sort_routines(mut rows: List[RoutineTime]) {
     )
 }
 
-fn cpu_rows(p: hprof_format.Hprof, t: CpuTable, on_cpu: u64, distinct: u64) -> List[CauseRow] {
+fn cpu_rows(t: CpuTable, on_cpu: u64, distinct: u64) -> List[CauseRow] {
     let mut out: List[CauseRow] = []
     for r in t.rows {
         let ns = scaled(r.weight, t.total, on_cpu)
@@ -1587,10 +1609,7 @@ fn cpu_rows(p: hprof_format.Hprof, t: CpuTable, on_cpu: u64, distinct: u64) -> L
                 hidden_ns: 0,
                 blocked: [],
                 routines: take routines,
-                stack: match heaviest(r.stacks) {
-                    Some(site) => stack_text(p, site),
-                    None => [],
-                },
+                stack: [],
                 instruction: None,
                 memory: None,
                 remarks: [],
@@ -1680,8 +1699,12 @@ fn waker_text(waker: Waker, tasks: u64, only: Option[u64]) -> String {
     }
 }
 
-fn handoff_rows(p: hprof_format.Hprof, w: PathWalk, limit: u64) -> prof_export.Table[HandoffRow] {
-    let names = task_names(p)
+fn handoff_rows(
+    p: hprof_format.Hprof,
+    names: Map[u64, String],
+    w: PathWalk,
+    limit: u64,
+) -> prof_export.Table[HandoffRow] {
     let mut sums: Map[(String, Waker), WakerSum] = map.new()
     for h in w.handoffs {
         let waker = match name_of(names, h.waker) {
@@ -1857,7 +1880,7 @@ fn shown_incomplete(
     }
     let mut ns = scaled(weight, t.total, on_cpu)
     for x in blocked {
-        if x.payer == payer && cut_short(p, c.apart, x) {
+        if x.payer == payer && map.contains(c.incomplete_sites, x.site) {
             ns += x.ns
         }
     }
@@ -1927,29 +1950,48 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    causes_for(p, limit, compute_quality(p)?)
+    let mut ctx = query_context(p)?
+    causes_for(p, limit, mut ctx, true)
 }
 
-fn causes_for(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[CausesResult, String] {
-    let lost = loss_counter(p, "samples_lost")?
-    let events_lost = loss_counter(p, "runtime_events_lost")?
-    let duration = require_counter(p, "duration_ns")?
-    let hz = option.unwrap_or(hprof_format.meta_u64(p, "freq_hz")?, 0)
-    let throttle_blocks = option.unwrap_or(
-        hprof_format.meta_u64(p, "cpu_throttled.\(q.primary_event)")?,
-        0,
-    )
+fn causes_for(
+    p: hprof_format.Hprof,
+    limit: u64,
+    mut ctx: QueryContext,
+    enrich: bool,
+) -> Result[CausesResult, String] {
+    let q = view ctx.quality
+    let meta = view ctx.joins.meta
+    let lost = loss_counter(p, meta, "samples_lost")?
+    let events_lost = loss_counter(p, meta, "runtime_events_lost")?
+    let duration = counter(meta, "duration_ns")?
+    let hz = option.unwrap_or(meta_u64(meta, "freq_hz")?, 0)
+    let throttle_blocks = option.unwrap_or(meta_u64(meta, "cpu_throttled.\(q.primary_event)")?, 0)
         != 0
         && !healthy_primary_coverage(q)
-    let disabled = hprof_format.meta_get(p, "cpu_enabled") == Some("0")
-    let start = option.unwrap_or(hprof_format.meta_u64(p, "start_ns")?, 0)
-    let memory_recorded = hprof_format.meta_get(p, "memory_enabled") == Some("1")
-    let memory_exact = hprof_format.meta_get(p, "mem_callsites_exact") == Some("1")
+    let disabled = meta_get(meta, "cpu_enabled") == Some("0")
+    let start = option.unwrap_or(meta_u64(meta, "start_ns")?, 0)
+    let memory_recorded = meta_get(meta, "memory_enabled") == Some("1")
+    let memory_exact = meta_get(meta, "mem_callsites_exact") == Some("1")
     let tasks_recorded = !list.is_empty(p.task_slices) || !list.is_empty(p.tasks)
     let mut tail = 0u64
     let missing = hprof_format.later_tasks_missing(p)
     let by_thread = samples_by_thread(p, q.primary_event)
-    let mut charges = Charges(known: map.new(), all: [], apart: stacks_apart(p))
+    let by_tid = running_by_thread(p)
+    let names = task_names(p, by_tid, ctx.apart)
+    let stages = stages_by_task(p)
+    let mut incomplete_sites: Map[u64, ()] = map.new()
+    for sample in p.cpu_samples {
+        if stack_end(ctx.apart, sample) != Whole {
+            map.insert(mut incomplete_sites, sample.callsite_id, ())
+        }
+    }
+    let mut charges = Charges(
+        known: map.new(),
+        all: [],
+        apart: clone(ctx.apart),
+        incomplete_sites: take incomplete_sites,
+    )
     let mut w = new_walk()
     let mut off: List[CauseRow] = []
     let mut blocked: List[BlockedLine] = []
@@ -1957,16 +1999,16 @@ fn causes_for(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Cau
     let mut requests: List[RequestPath] = []
     if tasks_recorded {
         let ix = index_tasks(p)
-        let windows = request_windows(p)
+        let windows = request_windows(p, by_tid)
         for r in windows {
             walk_request(p, ix, mut w, r)
         }
-        requests = request_paths(p, ix, windows, limit)
+        requests = request_paths(p, ix, names, stages, windows, limit)
         if w.windows == 0 {
             window = "run"
             tail = walk_run(p, ix, mut w, start, duration)
         }
-        let found = off_rows(p, ix, by_thread, w.off, mut charges)
+        let found = off_rows(p, ix, names, stages, by_thread, w.off, mut charges)
         off = clone(found.0)
         blocked = clone(found.1)
     } else {
@@ -2014,7 +2056,7 @@ fn causes_for(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Cau
         "estimated"
     }
     let mut rows = if eligible {
-        cpu_rows(p, table, sampled_ns, distinct)
+        cpu_rows(table, sampled_ns, distinct)
     } else {
         []
     }
@@ -2055,7 +2097,7 @@ fn causes_for(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Cau
     )
     let mut outside: List[CauseRow] = []
     let mut unexplained = 0u64
-    for r in wait_rows(p, w.segments) {
+    for r in wait_rows(p, names, stages, w.segments) {
         let external = r.kind == WaitCause
         if external && option.is_none(woken_by(r)) {
             unexplained += r.ns
@@ -2229,10 +2271,10 @@ fn causes_for(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Cau
     for g in p.runtime_gaps {
         if g.cause == "evicted" {
             if g.category != "counter" {
-                events_evicted += g.count
+                events_evicted = profile_sum(events_evicted, g.count)?
             }
         } else if g.category == "counter" {
-            counters_lost += g.count
+            counters_lost = profile_sum(counters_lost, g.count)?
         }
     }
     if let Some(all) = events_lost {
@@ -2257,22 +2299,51 @@ fn causes_for(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Cau
     )
     let operations = prof_export.capped(take by_operation, limit)
     let mut shown = prof_export.capped(take rows, limit)
-    let memory = memory_by_payer(p, mut charges, memory_exact)?
-    for i in 0u64 .. list.len(shown.rows) {
-        if shown.rows[i].kind != CpuCause {
-            continue
-        }
-        let payer = clone(shown.rows[i].payer)
-        if let Some(ti) = option.copied(map.get(table.index, payer)) {
-            shown.rows[i].instruction = hottest_instruction(p, table.rows[ti].samples)
-        }
-        if memory_recorded && option.is_some(payer.line) {
-            let m = memory_row(memory, payer, memory_exact)
-            if memory_exact || m.allocations > 0 {
-                shown.rows[i].memory = Some(take m)
+    if enrich
+        && std.list.any(
+            shown.rows,
+            scoped fn(row: CauseRow) -> bool {
+                row.kind == CpuCause
+            },
+        ) {
+        let mut by_line: Map[(String, u32), List[u64]] = map.new()
+        for i in 0u64 .. list.len(p.codegen_remarks) {
+            let r = view p.codegen_remarks[i]
+            if r.outcome != "missed" {
+                prof_query_joins.index_row(mut by_line, (clone(r.file), r.line), i)
             }
         }
-        shown.rows[i].remarks = line_remarks(p, payer)?
+        let mut bases: Map[u64, u64] = map.new()
+        for base in p.code.bases {
+            map.insert(mut bases, base.mapping_id, base.address)
+        }
+        let mut decoded: Map[u64, Map[u64, String]] = map.new()
+        let memory = memory_by_payer(p, mut charges, memory_exact, memory_incomplete(p, ctx)?)?
+        for i in 0u64 .. list.len(shown.rows) {
+            if shown.rows[i].kind != CpuCause {
+                continue
+            }
+            let payer = clone(shown.rows[i].payer)
+            if let Some(ti) = option.copied(map.get(table.index, payer)) {
+                if let Some(site) = heaviest(table.rows[ti].stacks) {
+                    shown.rows[i].stack = stack_text(p, site)
+                }
+                shown.rows[i]
+                    .instruction = hottest_instruction(
+                    p,
+                    bases,
+                    mut decoded,
+                    table.rows[ti].samples,
+                )
+            }
+            if memory_recorded && option.is_some(payer.line) {
+                let m = memory_row(memory, payer, memory_exact)
+                if memory_exact || m.allocations > 0 {
+                    shown.rows[i].memory = Some(take m)
+                }
+            }
+            shown.rows[i].remarks = line_remarks(p, mut ctx.remarks, by_line, payer)?
+        }
     }
     let mut sampling: List[CpuTotals] = []
     for c in q.classes {
@@ -2297,7 +2368,7 @@ fn causes_for(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Cau
         samples_attributable: attributable,
         samples_lost: lost,
         cpu_attribution: cpu_attribution,
-        runtime_loss_status: loss_status(events_lost, runtime_disabled(p)),
+        runtime_loss_status: loss_status(events_lost, runtime_disabled(p, meta)),
         residuals: residuals,
         sampling: take sampling,
         events_lost: events_lost,
@@ -2320,7 +2391,7 @@ fn causes_for(p: hprof_format.Hprof, limit: u64, q: QualityReport) -> Result[Cau
         operations: take operations,
         functions: prof_export.capped(clone(functions.rows), limit),
         outside: take outside,
-        handoffs: handoff_rows(p, w, limit),
+        handoffs: handoff_rows(p, names, w, limit),
         requests: take requests,
         requests_without_ends: unended,
     ))
@@ -2452,7 +2523,11 @@ fn write_cause(mut b: std.json.Builder, r: CauseRow, windows: u64, path: String)
             write_count_field(mut b, "allocations", m.allocations)
             write_count_field(mut b, "bytes", m.bytes)
             std.json.builder_key(mut b, "freed")
-            std.json.builder_f64(mut b, m.weighted_freed)
+            if m.exact {
+                prof_export.write_count(mut b, m.freed)
+            } else {
+                std.json.builder_f64(mut b, m.weighted_freed)
+            }
             std.json.builder_key(mut b, "mean_lifetime_ns")
             prof_export.write_optional_count(mut b, m.mean_lifetime_ns)
             write_count_field(mut b, "live_at_peak_bytes", m.live_at_peak_bytes)

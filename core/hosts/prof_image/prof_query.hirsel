@@ -94,6 +94,52 @@ fn collect_events(p: hprof_format.Hprof, primary: String) -> List[String] {
     take evs
 }
 
+pub type Metadata {
+    values: Map[String, String],
+    lost_unknown: bool,
+}
+
+pub fn metadata(p: hprof_format.Hprof) -> Metadata {
+    let mut values: Map[String, String] = map.new()
+    let mut lost_unknown = false
+    for m in p.meta {
+        if !map.contains(values, m.key) {
+            map.insert(mut values, clone(m.key), clone(m.value))
+        }
+        if string.starts_with(m.key, "cpu_loss_read.") && m.value == "unavailable" {
+            lost_unknown = true
+        }
+    }
+    Metadata(values: take values, lost_unknown)
+}
+
+pub fn meta_get(meta: Metadata, key: String) -> Option[String] {
+    let value = map.get(meta.values, key)?
+    Some(clone(value))
+}
+
+pub fn meta_u64(meta: Metadata, key: String) -> Result[Option[u64], String] {
+    let Some(value) = map.get(meta.values, key) else {
+        return Ok(None)
+    }
+    let n: u64 = int.parse_uint(value, 10) ?=> |_| "invalid profile counter \(key)"
+    Ok(Some(n))
+}
+
+fn counter(meta: Metadata, key: String) -> Result[u64, String] {
+    let Some(value) = meta_u64(meta, key)? else {
+        return Error("profile is missing counter \(key)")
+    }
+    Ok(value)
+}
+
+fn profile_sum(x: u64, y: u64) -> Result[u64, String] noalloc {
+    let Some(total) = int.checked_add(x, y) else {
+        return Error("profile counter sum overflows")
+    }
+    Ok(total)
+}
+
 fn require_counter(p: hprof_format.Hprof, key: String) -> Result[u64, String] {
     match hprof_format.meta_u64(p, key)? {
         Some(v) => Ok(v),
@@ -113,11 +159,37 @@ fn incomplete_memory_stacks(p: hprof_format.Hprof) -> Result[u64, String] {
     }
     let cut = option.unwrap_or(hprof_format.meta_u64(p, "mem_stacks_truncated")?, 0)
     let failed = option.unwrap_or(hprof_format.meta_u64(p, "mem_unwind_failed")?, 0)
-    let apart = stacks_apart(p)
-    let mut count = cut + failed
+    memory_stack_count(p, stacks_apart(p), cut, failed)
+}
+
+fn memory_incomplete(p: hprof_format.Hprof, ctx: QueryContext) -> Result[u64, String] {
+    if !map.contains(ctx.joins.meta.values, "mem_mode") {
+        return Ok(0)
+    }
+    memory_stack_count(
+        p,
+        ctx.apart,
+        option.unwrap_or(meta_u64(ctx.joins.meta, "mem_stacks_truncated")?, 0),
+        option.unwrap_or(meta_u64(ctx.joins.meta, "mem_unwind_failed")?, 0),
+    )
+}
+
+fn memory_stack_count(
+    p: hprof_format.Hprof,
+    apart: StacksApart,
+    cut: u64,
+    failed: u64,
+) -> Result[u64, String] {
+    let Some(sum) = int.checked_add(cut, failed) else {
+        return Error("memory stack count overflows")
+    }
+    let mut count = sum
     for a in p.mem_alloc_agg {
         if map.contains(apart.sites, a.callsite_id) {
-            count += a.observed_count
+            let Some(next) = int.checked_add(count, a.observed_count) else {
+                return Error("memory stack count overflows")
+            }
+            count = next
         }
     }
     Ok(count)
@@ -202,7 +274,7 @@ fn stacks_apart(p: hprof_format.Hprof) -> StacksApart {
     let mut rooted: Map[u64, ()] = map.new()
     // A callsite follows its parent.
     for c in p.callsites {
-        let function = match hprof_format.find_frame(p, c.frame_id) {
+        let function = match prof_export.frame_row(p, c.frame_id) {
             Some(frame) => frame.function_id,
             None => None,
         }
@@ -309,10 +381,10 @@ fn may_miss(all: Incomplete, seen: Seen, inside: bool) -> bool noalloc {
 }
 
 fn leaf_named(p: hprof_format.Hprof, callsite: u64) -> bool {
-    let Some(cs) = hprof_format.find_callsite(p, callsite) else {
+    let Some(cs) = prof_export.callsite_row(p, callsite) else {
         return false
     }
-    let Some(fr) = hprof_format.find_frame(p, cs.frame_id) else {
+    let Some(fr) = prof_export.frame_row(p, cs.frame_id) else {
         return false
     }
     let (label, _, _) = prof_export.frame_label(p, fr, false)
@@ -320,6 +392,15 @@ fn leaf_named(p: hprof_format.Hprof, callsite: u64) -> bool {
 }
 
 pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasses, String] {
+    classes_for(p, event, metadata(p), stacks_apart(p))
+}
+
+fn classes_for(
+    p: hprof_format.Hprof,
+    event: String,
+    meta: Metadata,
+    apart: StacksApart,
+) -> Result[EventClasses, String] {
     let none = ClassWeight(samples: 0, period: 0)
     let mut out = EventClasses(
         event: clone(event),
@@ -334,13 +415,12 @@ pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasse
         attributable: clone(none),
         incomplete: new_incomplete(),
         evidence: 0.0,
-        totals: recorded_totals(p, event)?,
-        primary: match hprof_format.meta_get(p, "primary_event") {
-            Some(first) if first != event => recorded_totals(p, first)?,
+        totals: recorded_totals(p, meta, event)?,
+        primary: match meta_get(meta, "primary_event") {
+            Some(first) if first != event => recorded_totals(p, meta, first)?,
             _ => None,
         },
     )
-    let apart = stacks_apart(p)
     let mut named: Map[u64, bool] = map.new()
     let mut squares: f64 = 0.0
     for s in p.cpu_samples {
@@ -520,37 +600,33 @@ fn lost_count(i: u64) -> (String, bool) {
     }
 }
 
-fn runtime_disabled(p: hprof_format.Hprof) -> bool {
-    hprof_format.meta_get(p, "tasks_enabled") == Some("0")
-        && hprof_format.meta_get(p, "joins_enabled") == Some("0")
-        && option.is_none(hprof_format.meta_get(p, "runtime_events"))
+fn runtime_disabled(p: hprof_format.Hprof, meta: Metadata) -> bool {
+    meta_get(meta, "tasks_enabled") == Some("0")
+        && meta_get(meta, "joins_enabled") == Some("0")
+        && option.is_none(meta_get(meta, "runtime_events"))
         && list.is_empty(p.tasks)
         && list.is_empty(p.task_slices)
 }
 
-fn loss_counter(p: hprof_format.Hprof, key: String) -> Result[Option[u64], String] {
+fn loss_counter(p: hprof_format.Hprof, meta: Metadata, key: String) -> Result[Option[u64], String] {
     let disabled = match key {
-        "runtime_tasks_lost" => hprof_format.meta_get(p, "tasks_enabled") == Some("0"),
-        "runtime_joins_lost" => hprof_format.meta_get(p, "joins_enabled") == Some("0"),
+        "runtime_tasks_lost" => meta_get(meta, "tasks_enabled") == Some("0"),
+        "runtime_joins_lost" => meta_get(meta, "joins_enabled") == Some("0"),
         "runtime_memory_lost"
             | "mem_records_lost"
-            | "mem_state_lost" => hprof_format.meta_get(p, "memory_enabled") == Some("0"),
+            | "mem_state_lost" => meta_get(meta, "memory_enabled") == Some("0"),
         "runtime_cpu_lost"
-            | "samples_lost" => hprof_format.meta_get(p, "cpu_enabled") == Some("0")
-            || hprof_format.meta_get(p, "cpu_status") == Some("unavailable"),
-        _ => runtime_disabled(p),
+            | "samples_lost" => meta_get(meta, "cpu_enabled") == Some("0")
+            || meta_get(meta, "cpu_status") == Some("unavailable"),
+        _ => runtime_disabled(p, meta),
     }
     if disabled {
         return Ok(None)
     }
-    if key == "samples_lost" {
-        for m in p.meta {
-            if string.starts_with(m.key, "cpu_loss_read.") && m.value == "unavailable" {
-                return Ok(None)
-            }
-        }
+    if key == "samples_lost" && meta.lost_unknown {
+        return Ok(None)
     }
-    hprof_format.meta_u64(p, key)
+    meta_u64(meta, key)
 }
 
 fn loss_status(value: Option[u64], disabled: bool) -> String {
@@ -563,11 +639,15 @@ fn loss_status(value: Option[u64], disabled: bool) -> String {
     }
 }
 
-fn recorded_totals(p: hprof_format.Hprof, event: String) -> Result[Option[CpuTotals], String] {
-    if option.is_none(hprof_format.meta_get(p, "samples_lost")) {
+fn recorded_totals(
+    p: hprof_format.Hprof,
+    meta: Metadata,
+    event: String,
+) -> Result[Option[CpuTotals], String] {
+    if option.is_none(meta_get(meta, "samples_lost")) {
         return Ok(None)
     }
-    cpu_totals(p, event)
+    cpu_totals(p, meta, event)
 }
 
 fn sort_places(mut places: List[(String, u64)]) {
@@ -592,7 +672,7 @@ fn unresolved_by_mapping(p: hprof_format.Hprof) -> List[(String, u64)] {
             continue
         }
         let path = match mapping {
-            Some(id) => match hprof_format.find_mapping(p, id) {
+            Some(id) => match prof_export.mapping_row(p, id) {
                 Some(m) if !string.is_empty(m.path) => clone(m.path),
                 _ => "[mapping \(id)]",
             },
@@ -609,25 +689,96 @@ fn unresolved_by_mapping(p: hprof_format.Hprof) -> List[(String, u64)] {
     take places
 }
 
+type RemarkCache {
+    available: bool,
+    cpu_enabled: bool,
+    details: Map[String, image.RemarkDetails],
+}
+
+fn remark_cache(p: hprof_format.Hprof, meta: Metadata) -> RemarkCache {
+    RemarkCache(
+        details: map.new(),
+        available: !list.is_empty(p.codegen_remarks)
+            && meta_get(meta, "compiler_remarks") != Some("missing"),
+        cpu_enabled: meta_get(meta, "cpu_enabled") != Some("0"),
+    )
+}
+
+fn remark_details(mut cache: RemarkCache, raw: String) -> Result[image.RemarkDetails, String] {
+    if let Some(details) = map.get(cache.details, raw) {
+        return Ok(clone(details))
+    }
+    let parsed = image.parse_remark_details(raw)?
+    map.insert(mut cache.details, clone(raw), clone(parsed))
+    Ok(take parsed)
+}
+
+type QueryContext {
+    joins: prof_query_joins.JoinContext,
+    apart: StacksApart,
+    quality: QualityReport,
+    remarks: RemarkCache,
+}
+
+fn query_context(p: hprof_format.Hprof) -> Result[QueryContext, String] {
+    let joins = prof_query_joins.join_context(p, metadata(p))?
+    let apart = stacks_apart(p)
+    let quality = quality_for(p, apart, joins)?
+    let remarks = remark_cache(p, joins.meta)
+    Ok(QueryContext(
+        joins: take joins,
+        apart: take apart,
+        quality: take quality,
+        remarks: take remarks,
+    ))
+}
+
+pub fn indexed_quality(
+    p: hprof_format.Hprof,
+    take meta: Metadata,
+) -> Result[QualityReport, String] {
+    let joins = prof_query_joins.join_context(p, take meta)?
+    quality_for(p, stacks_apart(p), joins)
+}
+
 pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
-    let Some(primary) = hprof_format.meta_get(p, "primary_event") else {
+    indexed_quality(p, metadata(p))
+}
+
+fn coverage_for(q: QualityReport, event: String) -> Result[EventClasses, String] {
+    for c in q.classes {
+        if c.event == event {
+            return Ok(clone(c))
+        }
+    }
+    Error("event \"\(event)\" is not in this profile")
+}
+
+fn quality_for(
+    p: hprof_format.Hprof,
+    apart: StacksApart,
+    joins: prof_query_joins.JoinContext,
+) -> Result[QualityReport, String] {
+    let ledger = view joins.ledger
+    let meta = view joins.meta
+    let Some(primary) = meta_get(meta, "primary_event") else {
         return Error("profile primary event is missing")
     }
-    let total = require_counter(p, "samples_total")?
-    let sample_loss = loss_counter(p, "samples_lost")?
+    let total = counter(meta, "samples_total")?
+    let sample_loss = loss_counter(p, meta, "samples_lost")?
     let lost = option.unwrap_or(sample_loss, 0)
-    let verified = option.unwrap_or(hprof_format.meta_u64(p, "source_verified_lines")?, 0)
+    let verified = option.unwrap_or(meta_u64(meta, "source_verified_lines")?, 0)
     let unverified = int.saturating_sub(list.len(p.source_snippets), verified)
-    let unresolved = require_counter(p, "unresolved_samples")?
-    let host = require_counter(p, "host_root_samples")?
-    let truncated = require_counter(p, "stacks_truncated")?
-    let unwind_failed = require_counter(p, "unwind_failed")?
+    let unresolved = counter(meta, "unresolved_samples")?
+    let host = counter(meta, "host_root_samples")?
+    let truncated = counter(meta, "stacks_truncated")?
+    let unwind_failed = counter(meta, "unwind_failed")?
 
     let mut warnings: List[String] = list.new()
     if unverified != 0 {
         push_unique_str(mut warnings, "unverified_source")
     }
-    if option.unwrap_or(hprof_format.meta_u64(p, "source_stale")?, 0) != 0 {
+    if option.unwrap_or(meta_u64(meta, "source_stale")?, 0) != 0 {
         push_unique_str(mut warnings, "stale_source_excluded")
     }
     if lost != 0 {
@@ -642,18 +793,18 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     if over_one_percent(unresolved, total) {
         push_unique_str(mut warnings, "unresolved_symbols")
     }
-    if hprof_format.meta_u64(p, "mem_complete")? == Some(0) {
+    if meta_u64(meta, "mem_complete")? == Some(0) {
         push_unique_str(mut warnings, "incomplete_memory_trace")
     }
-    if option.unwrap_or(hprof_format.meta_u64(p, "mem_records_lost")?, 0) != 0 {
+    if option.unwrap_or(meta_u64(meta, "mem_records_lost")?, 0) != 0 {
         push_unique_str(mut warnings, "lost_memory_records")
     }
-    if let Some(rl) = hprof_format.meta_u64(p, "runtime_events_lost")? {
+    if let Some(rl) = meta_u64(meta, "runtime_events_lost")? {
         if rl != 0 {
             push_unique_str(mut warnings, "lost_runtime_events")
         }
     }
-    if let Some(cs) = hprof_format.meta_get(p, "cpu_status") {
+    if let Some(cs) = meta_get(meta, "cpu_status") {
         if cs == "unavailable" {
             push_unique_str(mut warnings, "cpu_sampling_unavailable")
         } else if cs == "partial" {
@@ -662,19 +813,19 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
             push_unique_str(mut warnings, "no_cpu_samples")
         }
     }
-    if let Some(ev) = hprof_format.meta_u64(p, "cpu_samples_evicted")? {
+    if let Some(ev) = meta_u64(meta, "cpu_samples_evicted")? {
         if ev != 0 {
             push_unique_str(mut warnings, "evicted_cpu_samples")
         }
     }
-    if hprof_format.meta_get(p, "cpu_scope_requested") == Some("user_and_kernel") {
-        if require_counter(p, "kernel_samples")? == 0 {
+    if meta_get(meta, "cpu_scope_requested") == Some("user_and_kernel") {
+        if counter(meta, "kernel_samples")? == 0 {
             push_unique_str(mut warnings, "no_kernel_samples")
         }
     }
     let mut classes: List[EventClasses] = list.new()
     for event in collect_events(p, primary) {
-        let c = event_classes(p, event)?
+        let c = classes_for(p, event, meta, apart)?
         if c.attributable.period < c.total.period - c.attributable.period {
             push_unique_str(mut warnings, "low_cpu_coverage")
         }
@@ -682,7 +833,7 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
             if c.total.samples != 0 {
                 push_unique_str(mut warnings, "few_cpu_samples")
             } else if let Some(t) = c.totals {
-                let hz = option.unwrap_or(hprof_format.meta_u64(p, "freq_hz")?, 0)
+                let hz = option.unwrap_or(meta_u64(meta, "freq_hz")?, 0)
                 if ran_an_interval(t, hz) {
                     push_unique_str(mut warnings, "cpu_sampling_shortfall")
                 }
@@ -700,7 +851,7 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         }
         list.push(mut classes, take c)
     }
-    if let Some(rtc) = hprof_format.meta_u64(p, "runtime_trace_complete")? {
+    if let Some(rtc) = meta_u64(meta, "runtime_trace_complete")? {
         if rtc == 0 {
             push_unique_str(mut warnings, "incomplete_runtime_trace")
         }
@@ -713,17 +864,17 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     if hprof_format.earlier_tasks_missing(p) {
         push_unique_str(mut warnings, "earlier_tasks_missing")
     }
-    if let Some(ru) = hprof_format.meta_u64(p, "runtime_unpaired_events")? {
+    if let Some(ru) = meta_u64(meta, "runtime_unpaired_events")? {
         if ru != 0 {
             push_unique_str(mut warnings, "unpaired_runtime_events")
         }
     }
-    if let Some(rwp) = hprof_format.meta_u64(p, "runtime_workers_pooled")? {
+    if let Some(rwp) = meta_u64(meta, "runtime_workers_pooled")? {
         if rwp != 0 {
             push_unique_str(mut warnings, "pooled_writer_detail")
         }
     }
-    if let Some(counting) = hprof_format.meta_get(p, "execution_counts") {
+    if let Some(counting) = meta_get(meta, "execution_counts") {
         // Each counted execution traps, so this run's times are not the program's own.
         push_unique_str(
             mut warnings,
@@ -734,7 +885,7 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
             },
         )
     }
-    if let Some(ttg) = hprof_format.meta_u64(p, "trigger_tracking_gaps")? {
+    if let Some(ttg) = meta_u64(meta, "trigger_tracking_gaps")? {
         if ttg != 0 {
             push_unique_str(mut warnings, "incomplete_trigger_tracking")
         }
@@ -748,16 +899,18 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         ("producer_evicted", "evicted_application_events"),
     ]
     for (key, warning) in application {
-        if option.unwrap_or(hprof_format.meta_u64(p, key)?, 0) != 0 {
+        if option.unwrap_or(meta_u64(meta, key)?, 0) != 0 {
             push_unique_str(mut warnings, warning)
         }
     }
 
-    let ledger = prof_query_joins.derive_loss_ledger(p)
     let mut ledger_total = 0u64
     for i in 0u64 .. list.len(ledger) {
         let r = ledger[i]
-        ledger_total += r.count
+        let Some(next) = int.checked_add(ledger_total, r.count) else {
+            return Error("profile loss ledger count overflows")
+        }
+        ledger_total = next
         if r.source == "writer" && r.cause == "lost" {
             push_unique_str(mut warnings, "lost_runtime_events")
         } else if r.source == "writer" && r.cause == "evicted" {
@@ -781,30 +934,30 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         }
     }
 
-    let has_runtime = match hprof_format.meta_u64(p, "runtime_events")? {
+    let has_runtime = match meta_u64(meta, "runtime_events")? {
         Some(n) => n != 0,
         None => false,
     }
-    let mem_mode = hprof_format.meta_get(p, "mem_mode")
+    let mem_mode = meta_get(meta, "mem_mode")
     if let Some(mm) = mem_mode {
-        if option.unwrap_or(loss_counter(p, "mem_state_lost")?, 0) != 0 {
+        if option.unwrap_or(loss_counter(p, meta, "mem_state_lost")?, 0) != 0 {
             push_unique_str(mut warnings, "lost_memory_state")
         }
-        if require_counter(p, "mem_unmatched")? != 0 {
+        if counter(meta, "mem_unmatched")? != 0 {
             push_unique_str(mut warnings, "unmatched_memory_events")
         }
-        if require_counter(p, "mem_stacks_truncated")? != 0 {
+        if counter(meta, "mem_stacks_truncated")? != 0 {
             push_unique_str(mut warnings, "truncated_memory_stacks")
         }
         // Not a program without allocation sites: nothing said which code the addresses are in.
-        if hprof_format.meta_u64(p, "mem_attributed_bytes")? == Some(0)
-            && hprof_format.meta_u64(p, "mem_allocated_bytes")? != Some(0) {
+        if meta_u64(meta, "mem_attributed_bytes")? == Some(0)
+            && meta_u64(meta, "mem_allocated_bytes")? != Some(0) {
             push_unique_str(mut warnings, "unnamed_allocation_sites")
         }
-        if require_counter(p, "mem_unwind_failed")? != 0 {
+        if counter(meta, "mem_unwind_failed")? != 0 {
             push_unique_str(mut warnings, "memory_unwind_failures")
         }
-        if require_counter(p, "mem_callsites_exact")? == 0 && mm == "exact" {
+        if counter(meta, "mem_callsites_exact")? == 0 && mm == "exact" {
             push_unique_str(mut warnings, "inexact_memory_callsites")
         }
     }
@@ -817,25 +970,25 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         "degraded"
     }
 
-    let mut sorted_meta = clone(p.meta)
-    let mn = list.len(sorted_meta)
+    let mut sorted_meta: List[u64] = []
+    for i in 0u64 .. list.len(p.meta) {
+        if !string.starts_with(p.meta[i].key, "mem_freed_bits.") {
+            list.push(mut sorted_meta, i)
+        }
+    }
     std.list.sort_stable(
         mut sorted_meta,
-        scoped fn(a: hprof_format.MetaEntry, b: hprof_format.MetaEntry) -> Order {
-            order.compare(a.key, b.key)
+        scoped fn(a: u64, b: u64) -> Order {
+            order.compare(p.meta[a].key, p.meta[b].key)
         },
     )
-
     let mut entries: List[QualityEntry] = list.new()
     let mut has_sidecar = false
     let mut has_retained = false
     let mut has_ret_first = false
     let mut has_ret_last = false
-    for i in 0u64 .. mn {
-        let e = sorted_meta[i]
-        if string.starts_with(e.key, "mem_freed_bits.") {
-            continue
-        }
+    for i in sorted_meta {
+        let e = view p.meta[i]
         if e.key == "sidecar_sha256" {
             has_sidecar = true
         } else if e.key == "runtime_events_retained" {
@@ -850,16 +1003,18 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
                 || e.key == "runtime_events_dropped"
                 || e.key == "runtime_events_omitted"
         )
-            && option.is_none(loss_counter(p, e.key)?) {
+            && option.is_none(loss_counter(p, meta, e.key)?) {
             QualityMissing
         } else if e.key == "mem_callsites_exact" {
             QualityFlag(e.value != "0" && e.value != "false")
         } else if e.key == "perf_buffers" || e.key == "precise_ip" {
             QualityRecorded(clone(e.value))
+        } else if e.key == "producer_session" {
+            QualityText(clone(e.value))
         } else if e.is_u64 {
             match result.ok(int.parse_uint(e.value, 10)) {
                 Some(n) => QualityCount(n),
-                None => QualityText(clone(e.value)),
+                None => return Error("invalid profile counter \(e.key)"),
             }
         } else {
             QualityText(clone(e.value))
@@ -887,11 +1042,11 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         list.push(mut entries, QualityEntry(key: "sidecar_sha256", value: QualityMissing))
     }
     for key in ["exit_status", "exit_signal"] {
-        if option.is_none(hprof_format.meta_get(p, key)) {
+        if option.is_none(meta_get(meta, key)) {
             list.push(mut entries, QualityEntry(key: string.from(key), value: QualityMissing))
         }
     }
-    if option.is_none(hprof_format.meta_get(p, "source_verified_lines")) {
+    if option.is_none(meta_get(meta, "source_verified_lines")) {
         list.push(mut entries, QualityEntry(key: "source_verified_lines", value: QualityMissing))
     }
     list.push(
@@ -899,7 +1054,7 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         QualityEntry(key: "source_unverified_lines", value: QualityCount(unverified)),
     )
     for key in ["samples_lost", "mem_records_lost", "mem_state_lost", "source_stale"] {
-        if option.is_none(hprof_format.meta_get(p, key)) {
+        if option.is_none(meta_get(meta, key)) {
             list.push(mut entries, QualityEntry(key: clone(key), value: QualityMissing))
         }
     }
@@ -907,22 +1062,25 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         name,
         status,
     ) in [
-        ("runtime", loss_status(loss_counter(p, "runtime_events_lost")?, runtime_disabled(p))),
+        (
+            "runtime",
+            loss_status(loss_counter(p, meta, "runtime_events_lost")?, runtime_disabled(p, meta)),
+        ),
         (
             "tasks",
             loss_status(
-                loss_counter(p, "runtime_tasks_lost")?,
-                hprof_format.meta_get(p, "tasks_enabled") == Some("0"),
+                loss_counter(p, meta, "runtime_tasks_lost")?,
+                meta_get(meta, "tasks_enabled") == Some("0"),
             ),
         ),
         (
             "memory",
             loss_status(
-                loss_counter(p, "mem_records_lost")?,
-                hprof_format.meta_get(p, "memory_enabled") == Some("0"),
+                loss_counter(p, meta, "mem_records_lost")?,
+                meta_get(meta, "memory_enabled") == Some("0"),
             ),
         ),
-        ("cpu", loss_status(sample_loss, hprof_format.meta_get(p, "cpu_enabled") == Some("0"))),
+        ("cpu", loss_status(sample_loss, meta_get(meta, "cpu_enabled") == Some("0"))),
     ] {
         list.push(
             mut entries,
@@ -931,10 +1089,10 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     }
     for i in 0u64 .. LOST_COUNTS {
         let (key, uncounted) = lost_count(i)
-        if option.is_none(hprof_format.meta_get(p, key)) {
+        if option.is_none(meta_get(meta, key)) {
             list.push(mut entries, QualityEntry(key: clone(key), value: QualityMissing))
         }
-        let minimum = if option.is_none(loss_counter(p, key)?) {
+        let minimum = if option.is_none(loss_counter(p, meta, key)?) {
             QualityMissing
         } else {
             QualityFlag(missing && uncounted)
@@ -949,11 +1107,11 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         QualityEntry(
             key: "stage_observation",
             value: QualityText(prof_query_joins
-                .observation_name(prof_query_joins.stage_observation(p))),
+                .observation_name(prof_query_joins.observation(p, joins))),
         ),
     )
-    if let Some(cpu_ns) = hprof_format.meta_u64(p, "profiler_cpu_ns")? {
-        let wall_ns = match hprof_format.meta_u64(p, "duration_ns")? {
+    if let Some(cpu_ns) = meta_u64(meta, "profiler_cpu_ns")? {
+        let wall_ns = match meta_u64(meta, "duration_ns")? {
             Some(ns) => ns,
             None => 0u64,
         }
@@ -1081,9 +1239,20 @@ pub fn compute_totals(
     by_instance: bool,
     filter: String,
 ) -> Result[List[TotalRow], String] {
-    let mut rows: List[TotalRow] = list.new()
+    totals_for(p, event, by_inclusive, by_instance, filter, stacks_apart(p))
+}
+
+fn totals_for(
+    p: hprof_format.Hprof,
+    event: String,
+    by_inclusive: bool,
+    by_instance: bool,
+    filter: String,
+    apart: StacksApart,
+) -> Result[List[TotalRow], String] {
+    let mut rows: List[TotalRow] = []
+    let mut positions: Map[String, u64] = map.new()
     let gaps = has_gaps(p)
-    let apart = stacks_apart(p)
     let mut incomplete = new_incomplete()
     for si in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[si]
@@ -1096,11 +1265,11 @@ pub fn compute_totals(
         if s.class == hprof_format.ContradictoryClass {
             continue
         }
-        let mut seen_labels: List[String] = list.new()
+        let mut seen_labels: Map[String, ()] = map.new()
         let mut cur: Option[u64] = Some(s.callsite_id)
         let mut is_leaf = true
         while let Some(cid) = cur {
-            let Some(cs) = hprof_format.find_callsite(p, cid) else {
+            let Some(cs) = prof_export.callsite_row(p, cid) else {
                 return Error("missing callsite in profile")
             }
             if let Some(pid) = cs.parent_id {
@@ -1108,7 +1277,7 @@ pub fn compute_totals(
                     return Error("invalid callsite ancestry")
                 }
             }
-            if let Some(fr) = hprof_format.find_frame(p, cs.frame_id) {
+            if let Some(fr) = prof_export.frame_row(p, cs.frame_id) {
                 let (lbl_opt, nm_opt, dp_opt) = prof_export.frame_label(p, fr, by_instance)
                 if let Some(lbl) = lbl_opt {
                     let matched = glob_match(filter, lbl)
@@ -1121,36 +1290,34 @@ pub fn compute_totals(
                             None => false,
                         }
                     if matched {
-                        let mut seen = false
-                        for ki in 0u64 .. list.len(seen_labels) {
-                            if seen_labels[ki] == lbl {
-                                seen = true
-                                break
-                            }
-                        }
-                        if !seen {
-                            list.push(mut seen_labels, clone(lbl))
+                        if !map.contains(seen_labels, lbl) {
+                            map.insert(mut seen_labels, clone(lbl), ())
                             let self_add = if is_leaf {
                                 s.period
                             } else {
                                 0u64
                             }
-                            let mut found = false
-                            for ri in 0u64 .. list.len(rows) {
-                                if rows[ri].key == lbl {
-                                    rows[ri].self_total += self_add
-                                    rows[ri].inclusive_total += s.period
-                                    rows[ri].sample_count += 1
-                                    rows[ri].incomplete.apart += cut.apart
-                                    rows[ri].incomplete.failed += cut.failed
-                                    if is_leaf {
-                                        rows[ri].self_count += 1
-                                    }
-                                    found = true
-                                    break
+                            if let Some(ri) = option.copied(map.get(positions, lbl)) {
+                                let Some(
+                                    own,
+                                ) = int.checked_add(rows[ri].self_total, self_add) else {
+                                    return Error("self sample periods exceed u64")
                                 }
-                            }
-                            if !found {
+                                let Some(
+                                    all,
+                                ) = int.checked_add(rows[ri].inclusive_total, s.period) else {
+                                    return Error("inclusive sample periods exceed u64")
+                                }
+                                rows[ri].self_total = own
+                                rows[ri].inclusive_total = all
+                                rows[ri].sample_count += 1
+                                rows[ri].incomplete.apart += cut.apart
+                                rows[ri].incomplete.failed += cut.failed
+                                if is_leaf {
+                                    rows[ri].self_count += 1
+                                }
+                            } else {
+                                map.insert(mut positions, clone(lbl), list.len(rows))
                                 list.push(
                                     mut rows,
                                     TotalRow(
@@ -1246,29 +1413,16 @@ pub fn query_top(
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    let q = compute_quality(p)?
+    let ctx = query_context(p)?
+    let q = view ctx.quality
     let ev = match event_opt {
         Some(e) => clone(e),
         None => clone(q.primary_event),
     }
-    let known = collect_events(p, q.primary_event)
-    let mut exists = false
-    for i in 0u64 .. list.len(known) {
-        if known[i] == ev {
-            exists = true
-            break
-        }
-    }
-    if !exists {
-        let mut msg = clone("event \"")
-        string.push(mut msg, ev)
-        string.push(mut msg, "\" is not in this profile")
-        return Error(take msg)
-    }
-    let coverage = event_classes(p, ev)?
+    let coverage = coverage_for(q, ev)?
     let mut rows: List[TotalRow] = list.new()
     if option.is_none(unranked(coverage)) {
-        rows = compute_totals(p, ev, by_inclusive, by_instance, filter)?
+        rows = totals_for(p, ev, by_inclusive, by_instance, filter, ctx.apart)?
     }
     let truncated = list.len(rows) > limit
     list.truncate(mut rows, limit)
@@ -1318,10 +1472,11 @@ type OpenUntil {
 
 // How long a task without an end is known to have lived.
 fn open_until(p: hprof_format.Hprof) -> Result[OpenUntil, String] {
-    let start = option.unwrap_or(hprof_format.meta_u64(p, "start_ns")?, 0)
-    let duration = option.unwrap_or(hprof_format.meta_u64(p, "duration_ns")?, 0)
+    let meta = metadata(p)
+    let start = option.unwrap_or(meta_u64(meta, "start_ns")?, 0)
+    let duration = option.unwrap_or(meta_u64(meta, "duration_ns")?, 0)
     let mut last_seen: Map[u64, u64] = map.new()
-    if loss_counter(p, "runtime_events_lost")? != Some(0) {
+    if loss_counter(p, meta, "runtime_events_lost")? != Some(0) {
         for t in p.tasks {
             map.insert(mut last_seen, t.id, option.unwrap_or(t.start_ns, 0))
         }
@@ -1885,11 +2040,11 @@ fn callsite_frame_info(
     let mut def_p: Option[String] = None
     let mut file_o: Option[String] = None
     let mut line_o: Option[u32] = None
-    if let Some(fr) = hprof_format.find_frame(p, frame_id) {
+    if let Some(fr) = prof_export.frame_row(p, frame_id) {
         line_o = fr.line
         let mut is_hirsel = false
         if let Some(fid) = fr.function_id {
-            if let Some(f) = hprof_format.find_function(p, fid) {
+            if let Some(f) = prof_export.function_row(p, fid) {
                 def_p = clone(f.def_path)
                 is_hirsel = f.module_kind == "hirsel"
             }
@@ -1905,7 +2060,7 @@ fn callsite_site(
     p: hprof_format.Hprof,
     callsite_id: u64,
 ) -> (Option[String], Option[String], Option[u32]) {
-    let Some(leaf) = hprof_format.find_callsite(p, callsite_id) else {
+    let Some(leaf) = prof_export.callsite_row(p, callsite_id) else {
         return (None, None, None)
     }
     let (leaf_def, leaf_file, leaf_line) = callsite_frame_info(p, leaf.frame_id)
@@ -1919,7 +2074,7 @@ fn callsite_site(
             break
         }
         steps += 1
-        let Some(pcs) = hprof_format.find_callsite(p, pid) else {
+        let Some(pcs) = prof_export.callsite_row(p, pid) else {
             break
         }
         let (def_p, file_o, line_o) = callsite_frame_info(p, pcs.frame_id)
@@ -2033,17 +2188,21 @@ pub type PeakMemResult {
 }
 
 pub fn query_peak_mem(p: hprof_format.Hprof, limit: u64) -> Result[PeakMemResult, String] {
+    peak_memory(p, metadata(p), limit)
+}
+
+fn peak_memory(p: hprof_format.Hprof, meta: Metadata, limit: u64) -> Result[PeakMemResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    let Some(mode) = hprof_format.meta_get(p, "mem_mode") else {
+    let Some(mode) = meta_get(meta, "mem_mode") else {
         return Error("profile has no memory capture")
     }
-    let absent = hprof_format.meta_get(p, "mem_absent_metrics")
+    let absent = meta_get(meta, "mem_absent_metrics")
     let live = option.is_some(absent)
-    let metric_ver = hprof_format.meta_u64(p, "metric_version")?
-    let exact = require_counter(p, "mem_callsites_exact")? != 0
-    let dur_ns = match hprof_format.meta_u64(p, "duration_ns")? {
+    let metric_ver = meta_u64(meta, "metric_version")?
+    let exact = counter(meta, "mem_callsites_exact")? != 0
+    let dur_ns = match meta_u64(meta, "duration_ns")? {
         Some(v) => v,
         None => 0u64,
     }
@@ -2430,14 +2589,15 @@ pub fn query_summary(p: hprof_format.Hprof, limit: u64) -> Result[SummaryResult,
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    summary_for(p, limit, false, compute_quality(p)?)
+    let mut ctx = query_context(p)?
+    summary_for(p, limit, false, mut ctx)
 }
 
 fn summary_for(
     p: hprof_format.Hprof,
     limit: u64,
     direct: bool,
-    q: QualityReport,
+    mut ctx: QueryContext,
 ) -> Result[SummaryResult, String] {
     let lim = std.order.min(5u64, limit)
     let causes = causes_for(
@@ -2447,32 +2607,34 @@ fn summary_for(
         } else {
             lim
         },
-        q,
+        mut ctx,
+        true,
     )?
+    let q = view ctx.quality
     let mut hotspots: List[Hotspot] = list.new()
     for c in q.classes {
         let mut rows: List[TotalRow] = list.new()
         if option.is_none(unranked(c)) {
-            rows = compute_totals(p, c.event, false, false, "*")?
+            rows = totals_for(p, c.event, false, false, "*", ctx.apart)?
         }
         list.truncate(mut rows, lim)
         list.push(mut hotspots, Hotspot(event: clone(c.event), coverage: clone(c), rows: take rows))
     }
-    let memory = if option.is_some(hprof_format.meta_get(p, "mem_mode")) {
-        Some(query_peak_mem(p, lim)?)
+    let memory = if option.is_some(meta_get(ctx.joins.meta, "mem_mode")) {
+        Some(peak_memory(p, ctx.joins.meta, lim)?)
     } else {
         None
     }
-    let stages = prof_query_joins.query_stages_summary(p, lim)?
+    let stages = prof_query_joins.stages_for(ctx.joins, p, lim, false)?
     let units = if !list.is_empty(p.task_slices)
         || list.len(p.unit_times) > 0
         || list.len(p.unit_state_slices) > 0 {
-        Some(prof_query_joins.query_units(p, lim)?)
+        Some(prof_query_joins.units_for(p, lim, ctx.joins)?)
     } else {
         None
     }
-    let losses = if list.len(prof_query_joins.derive_loss_ledger(p)) > 0 {
-        Some(prof_query_joins.query_losses(p, lim)?)
+    let losses = if list.len(ctx.joins.ledger) > 0 {
+        Some(prof_query_joins.losses_for(p, lim, ctx.joins)?)
     } else {
         None
     }
@@ -2576,8 +2738,8 @@ pub type Work {
     source: String,
 }
 
-fn nonempty_meta(p: hprof_format.Hprof, key: String) -> Option[String] {
-    let value = hprof_format.meta_get(p, key)?
+fn nonempty_meta(meta: Metadata, key: String) -> Option[String] {
+    let value = meta_get(meta, key)?
     if string.is_empty(value) {
         return None
     }
@@ -2603,6 +2765,10 @@ pub fn parse_work(raw: String) -> Result[(u64, Option[String]), String] {
 }
 
 pub fn work(p: hprof_format.Hprof, flag: Option[String]) -> Result[Work, String] {
+    indexed_work(metadata(p), flag)
+}
+
+fn indexed_work(meta: Metadata, flag: Option[String]) -> Result[Work, String] {
     let mut count: Option[u64] = None
     let mut unit: Option[String] = None
     let mut source = "none"
@@ -2612,10 +2778,10 @@ pub fn work(p: hprof_format.Hprof, flag: Option[String]) -> Result[Work, String]
         unit = take name
         source = "flag"
     } else {
-        count = hprof_format.meta_u64(p, "prof.work_units")?
+        count = meta_u64(meta, "prof.work_units")?
         if option.is_some(count) {
             source = "archive"
-            unit = nonempty_meta(p, "prof.work_unit_name")
+            unit = nonempty_meta(meta, "prof.work_unit_name")
         }
     }
     if count == Some(0u64) {
@@ -2663,18 +2829,21 @@ fn display_number(n: Option[f64]) -> String {
     take s
 }
 
-fn source_status(p: hprof_format.Hprof) -> Result[String, String] {
-    if option.unwrap_or(hprof_format.meta_u64(p, "source_stale")?, 0) > 0 {
+fn source_status(p: hprof_format.Hprof, meta: Metadata) -> Result[String, String] {
+    if option.unwrap_or(meta_u64(meta, "source_stale")?, 0) > 0 {
         return Ok("stale")
     }
-    let verified = option.unwrap_or(hprof_format.meta_u64(p, "source_verified_lines")?, 0)
+    let verified = option.unwrap_or(meta_u64(meta, "source_verified_lines")?, 0)
     if verified > 0 && verified >= list.len(p.source_snippets) {
         return Ok("verified")
     }
     Ok("unverified")
 }
 
-fn provenance(p: hprof_format.Hprof) -> Result[List[(String, Option[String])], String] {
+fn provenance(
+    p: hprof_format.Hprof,
+    meta: Metadata,
+) -> Result[List[(String, Option[String])], String] {
     let mut fields: List[(String, Option[String])] = []
     for key in [
         "revision",
@@ -2685,24 +2854,24 @@ fn provenance(p: hprof_format.Hprof) -> Result[List[(String, Option[String])], S
         "replicate",
         "build_report_digest",
     ] {
-        list.push(mut fields, (clone(key), nonempty_meta(p, "prof.\(key)")))
+        list.push(mut fields, (clone(key), nonempty_meta(meta, "prof.\(key)")))
     }
     for key in ["build_id", "image_digest", "target", "cmdline", "capture_mode"] {
-        list.push(mut fields, (clone(key), nonempty_meta(p, key)))
+        list.push(mut fields, (clone(key), nonempty_meta(meta, key)))
     }
-    list.push(mut fields, ("source_status", Some(source_status(p)?)))
+    list.push(mut fields, ("source_status", Some(source_status(p, meta)?)))
     Ok(take fields)
 }
 
-fn timing(p: hprof_format.Hprof) -> Result[List[(String, Option[u64])], String] {
-    let start = hprof_format.meta_u64(p, "start_ns")?
-    let duration = hprof_format.meta_u64(p, "duration_ns")?
+fn timing(meta: Metadata) -> Result[List[(String, Option[u64])], String] {
+    let start = meta_u64(meta, "start_ns")?
+    let duration = meta_u64(meta, "duration_ns")?
     let end = match (start, duration) {
         (Some(t), Some(n)) => int.checked_add(t, n),
         _ => None,
     }
     Ok([
-        ("freq_hz", hprof_format.meta_u64(p, "freq_hz")?),
+        ("freq_hz", meta_u64(meta, "freq_hz")?),
         ("window_start_ns", start),
         ("window_end_ns", end),
         ("duration_ns", duration),
@@ -2723,7 +2892,12 @@ type Metrics {
     residuals: List[(String, Option[f64])],
 }
 
-fn metrics(p: hprof_format.Hprof, c: CausesResult, io: List[IoSite]) -> Result[Metrics, String] {
+fn metrics(
+    p: hprof_format.Hprof,
+    meta: Metadata,
+    c: CausesResult,
+    io: List[IoSite],
+) -> Result[Metrics, String] {
     let mut bytes_allocated: f64 = 0.0
     let mut allocations: f64 = 0.0
     for a in p.mem_alloc_agg {
@@ -2757,7 +2931,7 @@ fn metrics(p: hprof_format.Hprof, c: CausesResult, io: List[IoSite]) -> Result[M
     let x = view c.residuals
     Ok(Metrics(
         totals: [
-            ("wall_ns", number_value(hprof_format.meta_u64(p, "duration_ns")?)),
+            ("wall_ns", number_value(meta_u64(meta, "duration_ns")?)),
             ("cpu_ns", measured(c, "cpu-clock")),
             ("cycles", measured(c, "cycles")),
             ("instructions", measured(c, "instructions")),
@@ -2957,16 +3131,17 @@ pub fn report(
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    let w = work(p, flag)?
-    let q = compute_quality(p)?
-    let s = summary_for(p, limit, causes, q)?
+    let mut ctx = query_context(p)?
+    let w = indexed_work(ctx.joins.meta, flag)?
+    let s = summary_for(p, limit, causes, mut ctx)?
     let c = view s.causes
     let lim = std.order.min(5u64, limit)
-    let costs = costs_for(p, lim, q, true)?
+    let costs = costs_for(p, lim, mut ctx, true)?
+    let q = view ctx.quality
     let io = io_sites(p)?
-    let figures = metrics(p, c, io)?
-    let fields = provenance(p)?
-    let times = timing(p)?
+    let figures = metrics(p, ctx.joins.meta, c, io)?
+    let fields = provenance(p, ctx.joins.meta)?
+    let times = timing(ctx.joins.meta)?
     if text {
         let mut out = "Reopen: \(reopen(path))\n"
         for (key, value) in fields {

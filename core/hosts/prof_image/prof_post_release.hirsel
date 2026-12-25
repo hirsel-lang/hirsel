@@ -57,19 +57,9 @@ type Activity {
     priority: u64,
 }
 
-type IdCount {
-    id: u64,
-    count: u64,
-}
-
 pub type ReasonCount {
     reason: String,
     count: u64,
-}
-
-type IdSpan {
-    id: u64,
-    span: Span,
 }
 
 pub type SentRow {
@@ -118,17 +108,12 @@ fn compare_marks(a: Mark, b: Mark) -> Order noalloc {
     std.order.then(order.compare(a.start, b.start), order.compare(a.id, b.id))
 }
 
-fn has_gap(gaps: List[Span], lo: u64, hi: u64) -> bool noalloc {
-    for i in 0u64 .. list.len(gaps) {
-        let g = gaps[i]
-        if g.start > hi {
-            break
-        }
-        if g.end >= lo {
-            return true
-        }
+fn mark_index(marks: List[Mark]) -> Map[u64, List[u64]] {
+    let mut groups: Map[u64, List[u64]] = map.new()
+    for i in 0u64 .. list.len(marks) {
+        prof_query_joins.index_row(mut groups, marks[i].entity_id, i)
     }
-    false
+    take groups
 }
 
 fn cut_points(mut points: List[u64], s: Span, lo: u64, hi: u64) {
@@ -140,14 +125,11 @@ fn cut_points(mut points: List[u64], s: Span, lo: u64, hi: u64) {
     }
 }
 
-fn covers(spans: List[Span], a: u64, b: u64) -> bool noalloc {
-    for i in 0u64 .. list.len(spans) {
-        let s = spans[i]
-        if s.start <= a && b <= s.end {
-            return true
-        }
+fn through(spans: List[Span], mut next: u64, mut end: u64, start: u64) {
+    while next < list.len(spans) && spans[next].start <= start {
+        end = max_u64(end, spans[next].end)
+        next += 1
     }
-    false
 }
 
 fn overlaps(s: Span, lo: u64, hi: u64) -> bool noalloc {
@@ -158,9 +140,10 @@ fn partition(
     lo: u64,
     output: Span,
     take chunks: List[WriteChunk],
-    serves: List[Span],
+    take serves: List[Span],
 ) -> PostPartition {
     let hi = output.end
+    let mut serving = take serves
     let mut points: List[u64] = [lo, hi]
     cut_points(mut points, output, lo, hi)
     let mut writes: List[Span] = list.new()
@@ -173,8 +156,8 @@ fn partition(
         first_end = min_u64(first_end, s.end)
         last_start = max_u64(last_start, s.start)
     }
-    for i in 0u64 .. list.len(serves) {
-        cut_points(mut points, serves[i], lo, hi)
+    for i in 0u64 .. list.len(serving) {
+        cut_points(mut points, serving[i], lo, hi)
     }
     if list.len(writes) >= 2 && first_end < last_start {
         list.push(mut points, first_end)
@@ -189,6 +172,12 @@ fn partition(
         residual: 0,
         chunks: take chunks,
     )
+    std.list.sort_stable(mut writes, compare_spans)
+    std.list.sort_stable(mut serving, compare_spans)
+    let mut wi = 0u64
+    let mut si = 0u64
+    let mut write_end = 0u64
+    let mut serve_end = 0u64
     let pn = list.len(points)
     for i in 1u64 .. pn {
         let a = points[i - 1]
@@ -197,9 +186,11 @@ fn partition(
             continue
         }
         let n = b - a
-        if covers(writes, a, b) {
+        through(writes, mut wi, mut write_end, a)
+        through(serving, mut si, mut serve_end, a)
+        if write_end >= b {
             post.write += n
-        } else if covers(serves, a, b) {
+        } else if serve_end >= b {
             post.serve += n
         } else if a < output.start {
             post.residual += n
@@ -224,8 +215,8 @@ fn later_activity(x: Activity, y: Activity) -> bool noalloc {
 
 fn compute_arrival(
     extras: List[Mark],
-    mark_gaps: List[Span],
-    request_id: u64,
+    mark_gaps: List[(u64, u64)],
+    indices: List[u64],
     hi: u64,
 ) -> ArrivalCoverage {
     let mut active: List[Activity] = list.new()
@@ -234,11 +225,8 @@ fn compute_arrival(
     let mut serve_opt: Option[u64] = None
     let mut lo = hi
     let mut any_row = false
-    for i in 0u64 .. list.len(extras) {
-        let r = extras[i]
-        if r.entity_id != request_id {
-            continue
-        }
+    for i in indices {
+        let r = view extras[i]
         any_row = true
         if option.is_some(r.boundary) {
             let st = match r.start {
@@ -278,7 +266,7 @@ fn compute_arrival(
     if !any_row || lo == hi {
         return Unobserved
     }
-    if has_gap(mark_gaps, lo, hi) {
+    if prof_query_joins.gap_intersects(mark_gaps, lo, hi) {
         return Unknown
     }
     let mut points: List[u64] = [lo, hi]
@@ -286,6 +274,20 @@ fn compute_arrival(
         cut_points(mut points, active[i].span, lo, hi)
     }
     std.list.sort_ordered(mut points)
+    std.list.sort_stable(
+        mut active,
+        scoped fn(x: Activity, y: Activity) -> Order {
+            if later_activity(x, y) {
+                Greater
+            } else if later_activity(y, x) {
+                Less
+            } else {
+                Equal
+            }
+        },
+    )
+    let mut next = 0u64
+    let mut pending: List[Activity] = []
     let mut residual = 0u64
     let total = hi - lo
     for i in 1u64 .. list.len(points) {
@@ -294,18 +296,18 @@ fn compute_arrival(
         if a == b {
             continue
         }
+        while next < list.len(active) && active[next].span.start <= a {
+            list.push(mut pending, active[next])
+            next += 1
+        }
         let mut best: Option[Activity] = None
-        for ai in 0u64 .. list.len(active) {
-            let x = active[ai]
-            if x.span.start <= a && b <= x.span.end {
-                let take_it = match best {
-                    Some(y) => later_activity(x, y),
-                    None => true,
-                }
-                if take_it {
-                    best = Some(x)
-                }
+        while !list.is_empty(pending) {
+            let last = pending[list.len(pending) - 1]
+            if last.span.end >= b {
+                best = Some(last)
+                break
             }
+            let _ = list.pop(mut pending)
         }
         let n = b - a
         match best {
@@ -355,58 +357,15 @@ fn boundary_label(prefix: String, kind: String) -> String {
     out
 }
 
-fn list_has_u64(items: List[u64], v: u64) -> bool noalloc {
-    for i in 0u64 .. list.len(items) {
-        if items[i] == v {
-            return true
-        }
-    }
-    false
+fn increment[K: key](mut counts: Map[K, u64], take key: K) {
+    let n = map.get_or(counts, key, 0)
+    map.insert(mut counts, take key, n + 1)
 }
 
-fn inc_id_count(mut items: List[IdCount], id: u64) {
-    for i in 0u64 .. list.len(items) {
-        if items[i].id == id {
-            items[i].count += 1
-            return
-        }
-    }
-    list.push(mut items, IdCount(id: id, count: 1))
-}
-
-fn get_id_count(items: List[IdCount], id: u64) -> u64 noalloc {
-    for i in 0u64 .. list.len(items) {
-        if items[i].id == id {
-            return items[i].count
-        }
-    }
-    0u64
-}
-
-fn inc_reason(mut items: List[ReasonCount], reason: String) {
-    for i in 0u64 .. list.len(items) {
-        if items[i].reason == reason {
-            items[i].count += 1
-            return
-        }
-    }
-    list.push(mut items, ReasonCount(reason: clone(reason), count: 1))
-}
-
-fn put_id_span(mut items: List[IdSpan], id: u64, span: Span) {
-    for i in 0u64 .. list.len(items) {
-        if items[i].id == id {
-            items[i].span = span
-            return
-        }
-    }
-    list.push(mut items, IdSpan(id: id, span: span))
-}
-
-fn busy_union(items: List[IdSpan]) -> u64 {
-    let mut sorted: List[Span] = list.with_capacity(list.len(items))
-    for i in 0u64 .. list.len(items) {
-        list.push(mut sorted, items[i].span)
+fn busy_union(items: Map[u64, Span]) -> u64 {
+    let mut sorted: List[Span] = list.with_capacity(map.len(items))
+    for (_, span) in items {
+        list.push(mut sorted, span)
     }
     std.list.sort_stable(mut sorted, compare_spans)
     let mut end = 0u64
@@ -421,17 +380,19 @@ fn busy_union(items: List[IdSpan]) -> u64 {
     total
 }
 
-fn reply_entities(p: hprof_format.Hprof, root: u64) -> List[u64] {
+fn reply_entities(links: Map[u64, List[u64]], root: u64) -> List[u64] {
     let mut ids: List[u64] = [root]
+    let mut seen: Map[u64, ()] = map.new()
+    map.insert(mut seen, root, ())
     let mut at = 0u64
     while at < list.len(ids) {
         let id = ids[at]
         at += 1
-        for i in 0u64 .. list.len(p.entity_links) {
-            let l = p.entity_links[i]
-            if l.member_kind == "reply" && l.container_kind == "reply" && l.member_id == id {
-                if !list_has_u64(ids, l.container_id) {
-                    list.push(mut ids, l.container_id)
+        if let Some(next) = map.get(links, id) {
+            for parent in next {
+                if !map.contains(seen, parent) {
+                    map.insert(mut seen, parent, ())
+                    list.push(mut ids, parent)
                 }
             }
         }
@@ -443,7 +404,8 @@ fn partition_reply_marks(
     post_marks: List[Mark],
     extras: List[Mark],
     entities: List[u64],
-    request_id: u64,
+    post_index: Map[u64, List[u64]],
+    indices: List[u64],
     lo: u64,
     output: Span,
 ) -> Result[PostPartition, String] {
@@ -452,11 +414,11 @@ fn partition_reply_marks(
     let mut serves: List[Span] = list.new()
     for ei in 0u64 .. list.len(entities) {
         let eid = entities[ei]
-        for mi in 0u64 .. list.len(post_marks) {
-            let r = post_marks[mi]
-            if r.entity_id != eid {
-                continue
-            }
+        let Some(marks) = map.get(post_index, eid) else {
+            continue
+        }
+        for mi in marks {
+            let r = view post_marks[mi]
             if option.is_some(r.boundary) {
                 let st = match r.start {
                     Some(v) => v,
@@ -491,9 +453,9 @@ fn partition_reply_marks(
             }
         }
     }
-    for mi in 0u64 .. list.len(extras) {
+    for mi in indices {
         let r = extras[mi]
-        if r.entity_id != request_id || r.stage != "serve" {
+        if r.stage != "serve" {
             continue
         }
         if option.is_some(r.boundary) {
@@ -519,7 +481,7 @@ fn partition_reply_marks(
             list.push(mut serves, s)
         }
     }
-    Ok(partition(lo, output, take chunks, serves))
+    Ok(partition(lo, output, take chunks, take serves))
 }
 
 // Nearest-rank latency percentiles over the observed samples, ranked against
@@ -672,6 +634,21 @@ pub fn query_post_release(
     let mut post_marks: List[Mark] = list.new()
     for i in 0u64 .. list.len(p.stage_intervals) {
         let s = p.stage_intervals[i]
+        if !(
+            s.entity_kind == "request"
+                && (
+                    s.stage == "request"
+                        || s.stage == "socket_read"
+                        || s.stage == "front_admit"
+                        || s.stage == "serve"
+                )
+        )
+            && !(
+                s.entity_kind == "reply"
+                    && (s.stage == "output" || s.stage == "socket_write" || s.stage == "serve")
+            ) {
+            continue
+        }
         let m = Mark(
             id: s.id,
             stage: clone(s.stage),
@@ -702,35 +679,35 @@ pub fn query_post_release(
     std.list.sort_stable(mut outputs, compare_marks)
     std.list.sort_stable(mut post_marks, compare_marks)
 
-    let mut link_gaps: List[Span] = list.new()
-    let mut mark_gaps: List[Span] = list.new()
-    for i in 0u64 .. list.len(p.runtime_gaps) {
-        let g = p.runtime_gaps[i]
-        if hprof_format.gap_covers(g.category, "link") {
-            list.push(mut link_gaps, Span(start: g.first_ns, end: g.last_ns))
+    let link_gaps = prof_query_joins.gap_index(p, "link")
+    let mark_gaps = prof_query_joins.gap_index(p, "mark")
+    let extra_index = mark_index(extras)
+    let output_index = mark_index(outputs)
+    let post_index = mark_index(post_marks)
+    let mut span_index: Map[u64, List[u64]] = map.new()
+    for i in 0u64 .. list.len(spans) {
+        prof_query_joins.index_row(mut span_index, spans[i].request_id, i)
+    }
+    let mut req_uses: Map[u64, u64] = map.new()
+    for req in requests {
+        increment(mut req_uses, req.entity_id)
+    }
+    let mut reply_widths: Map[u64, u64] = map.new()
+    let mut replies: Map[u64, List[u64]] = map.new()
+    let mut parents: Map[u64, List[u64]] = map.new()
+    for l in p.entity_links {
+        if l.container_kind != "reply" {
+            continue
         }
-        if hprof_format.gap_covers(g.category, "mark") {
-            list.push(mut mark_gaps, Span(start: g.first_ns, end: g.last_ns))
+        if l.member_kind == "request" {
+            increment(mut reply_widths, l.container_id)
+            prof_query_joins.index_row(mut replies, l.member_id, l.container_id)
+        } else if l.member_kind == "reply" {
+            prof_query_joins.index_row(mut parents, l.member_id, l.container_id)
         }
     }
-    std.list.sort_stable(mut link_gaps, compare_spans)
-    std.list.sort_stable(mut mark_gaps, compare_spans)
-
-    // Count request ID uses and reply widths
-    let mut req_uses: List[IdCount] = list.new()
-    for i in 0u64 .. list.len(requests) {
-        inc_id_count(mut req_uses, requests[i].entity_id)
-    }
-    let mut reply_widths: List[IdCount] = list.new()
-    for i in 0u64 .. list.len(p.entity_links) {
-        let l = p.entity_links[i]
-        if l.member_kind == "request" && l.container_kind == "reply" {
-            inc_id_count(mut reply_widths, l.container_id)
-        }
-    }
-
     let population = list.len(requests)
-    let mut reasons: List[ReasonCount] = list.new()
+    let mut reason_counts: Map[String, u64] = map.new()
     let mut arrivals = 0u64
     let mut reads = 0u64
     let mut admits = 0u64
@@ -759,11 +736,11 @@ pub fn query_post_release(
     let mut arr_server = 0u64
     let mut elapsed_samples: List[u64] = list.new()
     let mut head_samples: List[u64] = list.new()
-    let mut reply_obs: List[IdCount] = list.new()
-    let mut output_spans: List[IdSpan] = list.new()
-    let mut write_spans: List[IdSpan] = list.new()
-    let mut coalesced_replies: List[u64] = list.new()
-    let mut partial_replies: List[u64] = list.new()
+    let mut reply_obs: Map[u64, u64] = map.new()
+    let mut output_spans: Map[u64, Span] = map.new()
+    let mut write_spans: Map[u64, Span] = map.new()
+    let mut coalesced_replies: Map[u64, ()] = map.new()
+    let mut partial_replies: Map[u64, ()] = map.new()
     let mut partial_requests = 0u64
 
     let mut rows: List[PostReleaseRow] = list.new()
@@ -771,7 +748,7 @@ pub fn query_post_release(
     for i in 0u64 .. population {
         let req = requests[i]
         let id = req.entity_id
-        let uses = get_id_count(req_uses, id)
+        let uses = map.get_or(req_uses, id, 0)
         let mut dur_opt: Option[u64] = None
         if uses == 1 && option.is_none(req.boundary) {
             if let Some(a) = req.start {
@@ -790,9 +767,9 @@ pub fn query_post_release(
             let mut rl = 0u64
             let mut rs = 0u64
             let mut any_span = false
-            for si in 0u64 .. list.len(spans) {
-                let sp = spans[si]
-                if sp.request_id == id {
+            if let Some(rows) = map.get(span_index, id) {
+                for si in rows {
+                    let sp = view spans[si]
                     any_span = true
                     if sp.stage == "head_queue" || sp.stage == "mailbox" {
                         add_checked(mut q, sp.duration_ns)?
@@ -874,12 +851,10 @@ pub fn query_post_release(
         } else if option.is_none(req.start) || option.is_none(req.end) {
             err_reason = Some("request_boundary")
         } else {
-            let mut rids: List[u64] = list.new()
-            for li in 0u64 .. list.len(p.entity_links) {
-                let l = p.entity_links[li]
-                if l.member_kind == "request" && l.container_kind == "reply" && l.member_id == id {
-                    list.push(mut rids, l.container_id)
-                }
+            let empty: List[u64] = []
+            let rids = match map.get(replies, id) {
+                Some(ids) => ids,
+                None => view empty,
             }
             if list.len(rids) == 0 {
                 err_reason = Some(
@@ -897,7 +872,7 @@ pub fn query_post_release(
         }
 
         if let Some(reason) = err_reason {
-            inc_reason(mut reasons, reason)
+            increment(mut reason_counts, clone(reason))
             if i < limit {
                 list.push(mut rows, unresolved_row(id, reason, None, costs, dur_opt))
             }
@@ -917,18 +892,17 @@ pub fn query_post_release(
             Some(v) => v,
             None => 0u64
         }
-        let mut out_rows: List[Mark] = list.new()
-        for oi in 0u64 .. list.len(outputs) {
-            if outputs[oi].entity_id == rid {
-                list.push(mut out_rows, clone(outputs[oi]))
-            }
+        let empty: List[u64] = []
+        let out_rows = match map.get(output_index, rid) {
+            Some(rows) => rows,
+            None => view empty,
         }
         let mut sent_err: Option[String] = None
         let mut out_id = 0u64
         let mut out_span = Span(start: 0, end: 0)
         if list.len(out_rows) == 0 {
             sent_err = Some(
-                if has_gap(mark_gaps, lo, int.U64_MAX) {
+                if prof_query_joins.gap_intersects(mark_gaps, lo, int.U64_MAX) {
                     "possible_missing_output_mark"
                 } else {
                     "missing_output"
@@ -937,7 +911,7 @@ pub fn query_post_release(
         } else if list.len(out_rows) != 1 {
             sent_err = Some("reused_reply_id")
         } else {
-            let r = out_rows[0]
+            let r = view outputs[out_rows[0]]
             if let Some(b) = r.boundary {
                 sent_err = Some(boundary_label("output", b))
             } else if r.reason == Some("commit") {
@@ -945,9 +919,9 @@ pub fn query_post_release(
                     (Some(st), Some(en)) => {
                         if en < lo {
                             sent_err = Some("timestamp_inversion")
-                        } else if has_gap(link_gaps, 0, en) {
+                        } else if prof_query_joins.gap_intersects(link_gaps, 0, en) {
                             sent_err = Some("possible_missing_link")
-                        } else if has_gap(mark_gaps, lo, en) {
+                        } else if prof_query_joins.gap_intersects(mark_gaps, lo, en) {
                             sent_err = Some("post_release_mark_gap")
                         } else if option.is_none(costs) {
                             sent_err = Some("missing_request_spans")
@@ -971,26 +945,38 @@ pub fn query_post_release(
             }
         }
         if let Some(reason) = sent_err {
-            inc_reason(mut reasons, reason)
+            increment(mut reason_counts, clone(reason))
             if i < limit {
                 list.push(mut rows, unresolved_row(id, reason, Some(rid), costs, dur_opt))
             }
             continue
         }
 
-        let ents = reply_entities(p, rid)
-        let part_res = partition_reply_marks(post_marks, extras, ents, id, lo, out_span)
+        let ents = reply_entities(parents, rid)
+        let indices = match map.get(extra_index, id) {
+            Some(rows) => rows,
+            None => view empty,
+        }
+        let part_res = partition_reply_marks(
+            post_marks,
+            extras,
+            ents,
+            post_index,
+            indices,
+            lo,
+            out_span,
+        )
         match part_res {
             Error(reason) => {
-                inc_reason(mut reasons, reason)
+                increment(mut reason_counts, clone(reason))
                 if i < limit {
                     list.push(mut rows, unresolved_row(id, reason, Some(rid), costs, dur_opt))
                 }
                 continue
             },
             Ok(take post) => {
-                let width = get_id_count(reply_widths, rid)
-                let arr = compute_arrival(extras, mark_gaps, id, begin)
+                let width = map.get_or(reply_widths, rid, 0)
+                let arr = compute_arrival(extras, mark_gaps, indices, begin)
                 let elapsed = out_span.end - lo
                 let head = out_span.end - begin
                 let duration = head - elapsed
@@ -1040,19 +1026,17 @@ pub fn query_post_release(
                 add_checked(mut tot_head, head)?
                 list.push(mut elapsed_samples, elapsed)
                 list.push(mut head_samples, head)
-                inc_id_count(mut reply_obs, rid)
-                put_id_span(mut output_spans, out_id, out_span)
-                if list.len(ents) > 1 && !list_has_u64(coalesced_replies, rid) {
-                    list.push(mut coalesced_replies, rid)
+                increment(mut reply_obs, rid)
+                map.insert(mut output_spans, out_id, out_span)
+                if list.len(ents) > 1 {
+                    map.insert(mut coalesced_replies, rid, ())
                 }
                 if list.len(post.chunks) >= 2 {
                     partial_requests += 1
-                    if !list_has_u64(partial_replies, rid) {
-                        list.push(mut partial_replies, rid)
-                    }
+                    map.insert(mut partial_replies, rid, ())
                 }
                 for ci in 0u64 .. list.len(post.chunks) {
-                    put_id_span(mut write_spans, post.chunks[ci].id, post.chunks[ci].span)
+                    map.insert(mut write_spans, post.chunks[ci].id, post.chunks[ci].span)
                 }
                 let sent_row = SentRow(
                     output: WriteChunk(id: out_id, span: out_span),
@@ -1076,6 +1060,10 @@ pub fn query_post_release(
             },
         }
     }
+    let mut reasons: List[ReasonCount] = []
+    for (reason, count) in reason_counts {
+        list.push(mut reasons, ReasonCount(reason: clone(reason), count: count))
+    }
     std.list.sort_stable(
         mut reasons,
         scoped fn(a: ReasonCount, b: ReasonCount) -> Order {
@@ -1085,10 +1073,10 @@ pub fn query_post_release(
     let obs_sent = list.len(elapsed_samples)
     let mut batches = 0u64
     let mut batched_reqs = 0u64
-    for i in 0u64 .. list.len(reply_obs) {
-        if get_id_count(reply_widths, reply_obs[i].id) >= 2 {
+    for (id, count) in reply_obs {
+        if map.get_or(reply_widths, id, 0) >= 2 {
             batches += 1
-            batched_reqs += reply_obs[i].count
+            batched_reqs += count
         }
     }
     Ok(PostReleaseReport(
@@ -1128,13 +1116,13 @@ pub fn query_post_release(
         post_release_latency: latency_summary(elapsed_samples, population, tot_post),
         head_to_sent_latency: latency_summary(head_samples, population, tot_head),
         reply_units: ReplyUnits(
-            observed_replies: list.len(reply_obs),
+            observed_replies: map.len(reply_obs),
             batched_replies: batches,
             batched_requests: batched_reqs,
-            coalesced_write_replies: list.len(coalesced_replies),
-            partial_write_replies: list.len(partial_replies),
+            coalesced_write_replies: map.len(coalesced_replies),
+            partial_write_replies: map.len(partial_replies),
             partial_write_requests: partial_requests,
-            socket_write_chunks: list.len(write_spans),
+            socket_write_chunks: map.len(write_spans),
             unique_output_busy_ns: busy_union(output_spans),
             unique_socket_write_busy_ns: busy_union(write_spans),
         ),

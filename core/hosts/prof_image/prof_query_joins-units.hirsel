@@ -144,6 +144,7 @@ pub type SearchOutcome {
 // A partial capture can start at the claim or stop at the post. Never
 // attribute a delay or a steal to either boundary on its own.
 fn scan_runtime_counters(
+    ctx: JoinContext,
     p: hprof_format.Hprof,
     limit: u64,
 ) -> Result[RuntimeCounterTables, String] {
@@ -289,7 +290,7 @@ fn scan_runtime_counters(
     }
     Ok(RuntimeCounterTables(
         replaced_tasks: prof_export.capped(take replaced, limit),
-        waits: build_task_waits(p, turns, limit)?,
+        waits: build_task_waits(ctx, p, turns, limit)?,
         turns: prof_export.capped(take turns, limit),
         searches: prof_export.Table(rows: take searches, limit: limit, total: search_total),
         workers: prof_export.capped(take workers, limit),
@@ -372,12 +373,13 @@ fn add_open(mut g: WaitGroup, ends: OpenSpans, start: u64) {
 }
 
 fn build_task_waits(
+    ctx: JoinContext,
     p: hprof_format.Hprof,
     turns: List[QueueTurn],
     limit: u64,
 ) -> Result[prof_export.Table[TaskWait], String] {
     let mut groups: Map[(String, String), WaitGroup] = map.new()
-    let ends = open_spans(p)?
+    let ends = open_spans(p, ctx)?
     let missing = hprof_format.later_tasks_missing(p)
     let mut wakes: Map[(u64, u64), u64] = map.new()
     for e in p.causal_edges {
@@ -510,6 +512,14 @@ pub type UnitSliceGroup {
 }
 
 pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, String] {
+    units_for(p, limit, join_context(p, prof_query.metadata(p))?)
+}
+
+pub fn units_for(
+    p: hprof_format.Hprof,
+    limit: u64,
+    ctx: JoinContext,
+) -> Result[UnitsResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
@@ -521,7 +531,7 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         pool: pool,
         task_costs: task_costs,
         replaced_tasks: replaced_tasks,
-    ) = scan_runtime_counters(p, limit)?
+    ) = scan_runtime_counters(ctx, p, limit)?
     let mut sums: List[UnitSummary] = list.new()
     let mut unit_positions: Map[u64, u64] = map.new()
     for i in 0u64 .. list.len(p.unit_times) {
@@ -575,11 +585,37 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
 
     // Breakdown (unit_time_breakdown): resolve totals before sorting sums.
     let mut bd: List[UnitBreakdownRow] = list.new()
+    let mut order_by_time: List[u64] = []
     for i in 0u64 .. list.len(p.unit_times) {
-        let u = p.unit_times[i]
-        if u.state == "ended" {
-            continue
+        if p.unit_times[i].state != "ended" {
+            list.push(mut order_by_time, i)
         }
+    }
+    std.list.sort_stable(
+        mut order_by_time,
+        scoped fn(ai: u64, bi: u64) -> Order {
+            let a = view p.unit_times[ai]
+            let b = view p.unit_times[bi]
+            let unit_id_order = order.compare(a.unit_id, b.unit_id)
+            if unit_id_order != Equal {
+                return unit_id_order
+            }
+            let ns_order = order.compare(b.ns, a.ns)
+            if ns_order != Equal {
+                return ns_order
+            }
+            std.order.then(
+                order.compare(a.state, b.state),
+                order.compare(non_empty_opt(a.cause), non_empty_opt(b.cause)),
+            )
+        },
+    )
+
+    // State slices aggregated (unit_state_breakdown)
+    let breakdown_total = list.len(order_by_time)
+    list.truncate(mut order_by_time, limit)
+    for i in order_by_time {
+        let u = view p.unit_times[i]
         let (tot, end_flag) = match option.copied(map.get(unit_positions, u.unit_id)) {
             Some(k) => (sums[k].total_ns, sums[k].ended),
             None => (0u64, false),
@@ -606,27 +642,12 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
             )
         },
     )
-    std.list.sort_stable(
-        mut bd,
-        scoped fn(a: UnitBreakdownRow, b: UnitBreakdownRow) -> Order {
-            let unit_id_order = order.compare(a.unit_id, b.unit_id)
-            if unit_id_order != Equal {
-                return unit_id_order
-            }
-            let ns_order = order.compare(b.ns, a.ns)
-            if ns_order != Equal {
-                return ns_order
-            }
-            std.order.then(order.compare(a.state, b.state), order.compare(a.cause, b.cause))
-        },
-    )
-
-    // State slices aggregated (unit_state_breakdown)
-    let start = option.unwrap_or(hprof_format.meta_u64(p, "start_ns")?, 0)
-    let until = match hprof_format.meta_u64(p, "duration_ns")? {
+    let start = option.unwrap_or(prof_query.meta_u64(ctx.meta, "start_ns")?, 0)
+    let until = match prof_query.meta_u64(ctx.meta, "duration_ns")? {
         Some(ns) => int.checked_add(start, ns),
         None => None,
     }
+    let gaps = gap_index(p, "unit")
     let mut sg: List[UnitSliceGroup] = list.new()
     let mut slice_states: Map[String, u64] = map.new()
     let mut slice_causes: Map[String, u64] = map.new()
@@ -673,8 +694,7 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
             }
             continue
         }
-        if option.is_none(s.duration_ns)
-            || prof_import.gap_overlaps(p.runtime_gaps, "unit", s.start_ns, end) {
+        if option.is_none(s.duration_ns) || gap_intersects(gaps, s.start_ns, end) {
             sg[k].gap_slices += 1
             let Some(
                 bound,
@@ -722,9 +742,9 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         replaced_tasks: take replaced_tasks,
         replaced_tasks_is_minimum: hprof_format.replaced_tasks_is_minimum(p),
         units: prof_export.Table(rows: take sums, limit: limit, total: sn),
-        breakdown: prof_export.capped(take bd, limit),
+        breakdown: prof_export.Table(rows: take bd, total: breakdown_total, limit: limit),
         state_slices: prof_export.capped(take sg, limit),
-        losses: prof_export.capped(derive_loss_ledger(p), limit),
+        losses: ledger_page(ctx.ledger, limit),
         later_tasks_missing: hprof_format.later_tasks_missing(p),
     ))
 }
@@ -974,37 +994,45 @@ pub fn query_losses(p: hprof_format.Hprof, limit: u64) -> Result[LossesResult, S
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    // Gaps sorted by (first_ns ASC, id ASC)
-    let mut gaps = clone(p.runtime_gaps)
-    std.list.sort_stable(
-        mut gaps,
-        scoped fn(a: hprof_format.RuntimeGapRow, b: hprof_format.RuntimeGapRow) -> Order {
-            std.order.then(order.compare(a.first_ns, b.first_ns), order.compare(a.id, b.id))
-        },
-    )
-    // Footers where lost != 0 sorted by (stream_id ASC, ordinal ASC)
-    let mut footers: List[hprof_format.LossFooterRow] = list.new()
-    for f in p.loss_footers {
+    losses_for(p, limit, join_context(p, prof_query.metadata(p))?)
+}
+
+pub fn losses_for(
+    p: hprof_format.Hprof,
+    limit: u64,
+    ctx: JoinContext,
+) -> Result[LossesResult, String] {
+    let mut gap_order: List[(u64, u64, u64)] = []
+    for i in 0u64 .. list.len(p.runtime_gaps) {
+        let g = view p.runtime_gaps[i]
+        list.push(mut gap_order, (g.first_ns, g.id, i))
+    }
+    std.list.sort_ordered(mut gap_order)
+    let mut gaps: List[hprof_format.RuntimeGapRow] = []
+    for i in 0u64 .. std.order.min(list.len(gap_order), limit) {
+        list.push(mut gaps, clone(p.runtime_gaps[gap_order[i].2]))
+    }
+    let mut footer_order: List[(u64, u64, u64)] = []
+    for i in 0u64 .. list.len(p.loss_footers) {
+        let f = view p.loss_footers[i]
         if f.lost != 0 {
-            list.push(mut footers, clone(f))
+            list.push(mut footer_order, (f.stream_id, f.ordinal, i))
         }
     }
-    std.list.sort_stable(
-        mut footers,
-        scoped fn(a: hprof_format.LossFooterRow, b: hprof_format.LossFooterRow) -> Order {
-            std.order.then(
-                order.compare(a.stream_id, b.stream_id),
-                order.compare(a.ordinal, b.ordinal),
-            )
-        },
-    )
-    let workers = derive_worker_coverage(p)
-    let ledger = derive_loss_ledger_with_workers(p, workers)
+    std.list.sort_ordered(mut footer_order)
+    let mut footers: List[hprof_format.LossFooterRow] = []
+    for i in 0u64 .. std.order.min(list.len(footer_order), limit) {
+        list.push(mut footers, clone(p.loss_footers[footer_order[i].2]))
+    }
     Ok(LossesResult(
-        ledger: prof_export.capped(take ledger, limit),
-        gaps: prof_export.capped(take gaps, limit),
-        footers: prof_export.capped(take footers, limit),
-        workers: prof_export.capped(take workers, limit),
+        ledger: ledger_page(ctx.ledger, limit),
+        gaps: prof_export.Table(rows: take gaps, total: list.len(gap_order), limit),
+        footers: prof_export.Table(rows: take footers, total: list.len(footer_order), limit),
+        workers: prof_export.Table(
+            rows: clone(list.slice(ctx.workers, 0, std.order.min(limit, list.len(ctx.workers)))),
+            total: list.len(ctx.workers),
+            limit,
+        ),
         later_tasks_missing: hprof_format.later_tasks_missing(p),
     ))
 }

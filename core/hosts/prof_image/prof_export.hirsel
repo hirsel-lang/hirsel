@@ -172,56 +172,39 @@ fn pb_value_type(ty: u64, unit: u64) -> Bytes {
     msg
 }
 
-fn intern_pb_str(mut table: List[String], s: String) -> u64 {
-    for i in 0u64 .. list.len(table) {
-        if table[i] == s {
-            return i
-        }
+type PbStrings {
+    ids: Map[String, u64],
+    values: List[String],
+}
+
+fn intern_pb_str(mut table: PbStrings, s: String) -> u64 {
+    if let Some(id) = option.copied(map.get(table.ids, s)) {
+        return id
     }
-    let id = list.len(table)
-    list.push(mut table, clone(s))
+    let id = list.len(table.values)
+    map.insert(mut table.ids, clone(s), id)
+    list.push(mut table.values, clone(s))
     id
 }
 
-type PbLocKey {
-    address: u64,
-    frame_ids: List[u64],
-    loc_id: u64,
-}
-
-fn frame_ids_eq(a: List[u64], b: List[u64]) -> bool noalloc {
-    if list.len(a) != list.len(b) {
-        return false
-    }
-    for i in 0u64 .. list.len(a) {
-        if a[i] != b[i] {
-            return false
-        }
-    }
-    true
-}
-
-fn find_mapping_start(p: hprof_format.Hprof, mid: u64) -> Option[u64] {
-    for i in 0u64 .. list.len(p.mappings) {
-        if p.mappings[i].id == mid {
-            return Some(p.mappings[i].start_addr)
-        }
-    }
-    None
+type PbLocations {
+    chains: Map[(u64, u64), u64],
+    ids: Map[(u64, u64), u64],
 }
 
 fn intern_pb_location(
     p: hprof_format.Hprof,
     mut out: Bytes,
-    mut locs: List[PbLocKey],
-    frames: List[hprof_format.FrameRow],
+    mut locs: PbLocations,
+    starts: Map[u64, u64],
+    frames: List[u64],
     fallback_pc: u64,
 ) -> Result[u64, String] {
-    let first = frames[0]
+    let first = view p.frames[frames[0]]
     let address = match first.mapping_id {
         Some(mid) => match first.rel_pc {
             Some(off) => {
-                let Some(start) = find_mapping_start(p, mid) else {
+                let Some(start) = option.copied(map.get(starts, mid)) else {
                     return Error("missing mapping for pprof location")
                 }
                 let Some(addr) = int.checked_add(start, off) else {
@@ -233,16 +216,23 @@ fn intern_pb_location(
         },
         None => fallback_pc,
     }
-    let mut fids: List[u64] = list.with_capacity(list.len(frames))
-    for i in 0u64 .. list.len(frames) {
-        list.push(mut fids, frames[i].id)
-    }
-    for i in 0u64 .. list.len(locs) {
-        if locs[i].address == address && frame_ids_eq(locs[i].frame_ids, fids) {
-            return Ok(locs[i].loc_id)
+    let mut chain = 0u64
+    for i in frames {
+        let key = (chain, p.frames[i].id)
+        chain = match option.copied(map.get(locs.chains, key)) {
+            Some(id) => id,
+            None => {
+                let id = map.len(locs.chains) + 1
+                map.insert(mut locs.chains, key, id)
+                id
+            },
         }
     }
-    let id = list.len(locs) + 1
+    if let Some(id) = option.copied(map.get(locs.ids, (address, chain))) {
+        return Ok(id)
+    }
+    let id = map.len(locs.ids) + 1
+    map.insert(mut locs.ids, (address, chain), id)
     let mut msg: Bytes = list.new()
     put_pb_number(mut msg, 1, id)
     if let Some(mid) = first.mapping_id {
@@ -250,7 +240,7 @@ fn intern_pb_location(
     }
     put_pb_number(mut msg, 3, address)
     for i in 0u64 .. list.len(frames) {
-        let fr = frames[i]
+        let fr = view p.frames[frames[i]]
         if let Some(fn_id) = fr.function_id {
             let mut line_msg: Bytes = list.new()
             put_pb_number(mut line_msg, 1, fn_id)
@@ -264,7 +254,6 @@ fn intern_pb_location(
         }
     }
     put_pb_field(mut out, 4, msg)
-    list.push(mut locs, PbLocKey(address: address, frame_ids: take fids, loc_id: id))
     Ok(id)
 }
 
@@ -279,7 +268,7 @@ pub fn frame_label(
     let mut name: Option[String] = None
     let mut inst: Option[String] = None
     if let Some(fid) = fr.function_id {
-        if let Some(f) = hprof_format.find_function(p, fid) {
+        if let Some(f) = function_row(p, fid) {
             def_p = clone(f.def_path)
             if string.byte_len(f.name) > 0 {
                 name = Some(clone(f.name))
@@ -363,6 +352,14 @@ pub fn folded_metric(p: hprof_format.Hprof, memory: bool) -> Result[Bytes, Strin
             map.insert(mut by_callsite, a.callsite_id, sum)
         }
     }
+    let mut children: Map[u64, u64] = map.new()
+    for cs in p.callsites {
+        if let Some(pid) = cs.parent_id {
+            let n = map.get_or(children, pid, 0)
+            map.insert(mut children, pid, n + 1)
+        }
+    }
+    let mut prefixes: Map[u64, Bytes] = map.new()
     let mut by_stack: Map[String, u64] = map.new()
     let mut stacks: List[String] = list.new()
     for ci in 0u64 .. list.len(callsites) {
@@ -370,10 +367,15 @@ pub fn folded_metric(p: hprof_format.Hprof, memory: bool) -> Result[Bytes, Strin
         let Some(weight) = option.copied(map.get(by_callsite, cid)) else {
             return Error("folded callsite weight missing")
         }
-        let mut labels: List[Bytes] = list.new()
+        let mut labels: List[(u64, Bytes)] = []
+        let mut line: Bytes = []
         let mut cur: Option[u64] = Some(cid)
         while let Some(id) = cur {
-            let Some(cs) = hprof_format.find_callsite(p, id) else {
+            if let Some(prefix) = map.get(prefixes, id) {
+                list.append(mut line, prefix)
+                break
+            }
+            let Some(cs) = callsite_row(p, id) else {
                 return Error("missing callsite in profile")
             }
             if let Some(pid) = cs.parent_id {
@@ -382,7 +384,7 @@ pub fn folded_metric(p: hprof_format.Hprof, memory: bool) -> Result[Bytes, Strin
                 }
             }
             let mut label: Bytes = list.new()
-            if let Some(fr) = hprof_format.find_frame(p, cs.frame_id) {
+            if let Some(fr) = frame_row(p, cs.frame_id) {
                 let (lbl, _, _) = frame_label(p, fr, false)
                 if let Some(l) = lbl {
                     let raw = string.as_bytes(l)
@@ -404,16 +406,19 @@ pub fn folded_metric(p: hprof_format.Hprof, memory: bool) -> Result[Bytes, Strin
             if list.len(label) == 0 {
                 list.append(mut label, string.as_bytes("[unknown]"))
             }
-            list.push(mut labels, take label)
+            list.push(mut labels, (id, take label))
             cur = cs.parent_id
         }
-        let mut line: Bytes = list.new()
         let mut li = list.len(labels)
         while li > 0 {
-            li = li - 1
-            list.append(mut line, labels[li])
-            if li > 0 {
+            li -= 1
+            if !list.is_empty(line) {
                 list.push(mut line, b';')
+            }
+            let (id, label) = view labels[li]
+            list.append(mut line, label)
+            if map.get_or(children, id, 0) > 1 || (li == 0 && map.contains(children, id)) {
+                map.insert(mut prefixes, id, clone(line))
             }
         }
         let Ok(stack) = string.from_utf8(take line) else {
@@ -456,25 +461,17 @@ pub fn export_pprof(p: hprof_format.Hprof) -> Result[Bytes, String] {
     if duration > I64_MAX_U64 {
         return Error("profile duration exceeds signed 64-bit pprof range")
     }
-    let mut strings: List[String] = list.new()
-    list.push(mut strings, "")
+    let mut strings = PbStrings(ids: map.new(), values: [])
+    let _ = intern_pb_str(mut strings, "")
     let mut out: Bytes = list.new()
 
     // Collect distinct events: primary at index 0, remaining sorted lexicographically.
     let mut extra_events: List[String] = list.new()
-    for si in 0u64 .. list.len(p.cpu_samples) {
-        let ev = p.cpu_samples[si].event
-        if ev != primary {
-            let mut seen = false
-            for ei in 0u64 .. list.len(extra_events) {
-                if extra_events[ei] == ev {
-                    seen = true
-                    break
-                }
-            }
-            if !seen {
-                list.push(mut extra_events, clone(ev))
-            }
+    let mut seen: Map[String, ()] = map.new()
+    for sample in p.cpu_samples {
+        if sample.event != primary && !map.contains(seen, sample.event) {
+            map.insert(mut seen, clone(sample.event), ())
+            list.push(mut extra_events, clone(sample.event))
         }
     }
     std.list.sort_ordered(mut extra_events)
@@ -505,6 +502,35 @@ pub fn export_pprof(p: hprof_format.Hprof) -> Result[Bytes, String] {
     put_pb_number(mut out, 14, intern_pb_str(mut strings, primary))
 
     // Functions (field 5)
+    let mut files: Map[u64, String] = map.new()
+    let mut flags: Map[u64, (bool, bool, bool, bool)] = map.new()
+    let mut frames: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(p.frames) {
+        let fr = view p.frames[i]
+        map.insert(mut frames, fr.id, i)
+        if let (Some(fid), Some(file)) = (fr.function_id, fr.file) {
+            let better = match map.get(files, fid) {
+                Some(prev) => order.compare(file, prev) == Less,
+                None => true,
+            }
+            if better {
+                map.insert(mut files, fid, clone(file))
+            }
+        }
+        if let Some(mid) = fr.mapping_id {
+            let (f, src, ln, inl) = map.get_or(flags, mid, (false, false, false, false))
+            map.insert(
+                mut flags,
+                mid,
+                (
+                    f || option.is_some(fr.function_id),
+                    src || option.is_some(fr.file),
+                    ln || option.is_some(fr.line),
+                    inl || fr.inlined,
+                ),
+            )
+        }
+    }
     for fi in 0u64 .. list.len(p.functions) {
         let f = p.functions[fi]
         let mut msg: Bytes = list.new()
@@ -512,60 +538,23 @@ pub fn export_pprof(p: hprof_format.Hprof) -> Result[Bytes, String] {
         put_pb_number(mut msg, 2, intern_pb_str(mut strings, f.name))
         put_pb_number(mut msg, 3, intern_pb_str(mut strings, f.instance_label))
         // Pick first file by (file, line) from frames belonging to this function
-        let mut best_file: Option[String] = None
-        let mut best_line = 0xffffffffu32
-        for fri in 0u64 .. list.len(p.frames) {
-            let fr = p.frames[fri]
-            if fr.function_id == Some(f.id) {
-                if let Some(file) = fr.file {
-                    let ln = match fr.line {
-                        Some(v) => v,
-                        None => 0u32,
-                    }
-                    let take_it = match best_file {
-                        None => true,
-                        Some(bf) => {
-                            let cmp = list.compare_bytes(string.as_bytes(file), string.as_bytes(bf))
-                            cmp == Less || (cmp == Equal && ln < best_line)
-                        },
-                    }
-                    if take_it {
-                        best_file = Some(clone(file))
-                        best_line = ln
-                    }
-                }
-            }
-        }
-        if let Some(bf) = best_file {
+        if let Some(bf) = map.get(files, f.id) {
             put_pb_number(mut msg, 4, intern_pb_str(mut strings, bf))
         }
         put_pb_field(mut out, 5, msg)
     }
 
     // Mappings (field 3)
+    let mut starts: Map[u64, u64] = map.new()
     for mi in 0u64 .. list.len(p.mappings) {
         let m = p.mappings[mi]
-        let mut has_fns = false
-        let mut has_files = false
-        let mut has_lines = false
-        let mut has_inlines = false
-        for fri in 0u64 .. list.len(p.frames) {
-            let fr = p.frames[fri]
-            if fr.mapping_id == Some(m.id) {
-                if option.is_some(fr.function_id) {
-                    has_fns = true
-                }
-                if option.is_some(fr.file) {
-                    has_files = true
-                }
-                if option.is_some(fr.line) {
-                    has_lines = true
-                }
-                if fr.inlined {
-                    has_inlines = true
-                }
-            }
-        }
+        map.insert(mut starts, m.id, m.start_addr)
+        let (
+            has_fns,
+            has_files,
+            has_lines,
+            has_inlines,
+        ) = map.get_or(flags, m.id, (false, false, false, false))
         let mut msg: Bytes = list.new()
         put_pb_number(mut msg, 1, m.id)
         put_pb_number(mut msg, 2, m.start_addr)
@@ -591,7 +580,7 @@ pub fn export_pprof(p: hprof_format.Hprof) -> Result[Bytes, String] {
     }
 
     // Samples (field 2) & Locations (field 4)
-    let mut locs: List[PbLocKey] = list.new()
+    let mut locs = PbLocations(chains: map.new(), ids: map.new())
     for si in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[si]
         if s.period > I64_MAX_U64 {
@@ -600,9 +589,9 @@ pub fn export_pprof(p: hprof_format.Hprof) -> Result[Bytes, String] {
         let mut pc_opt: Option[u64] = Some(s.raw_pc)
         let mut cur: Option[u64] = Some(s.callsite_id)
         let mut loc_refs: List[u64] = list.new()
-        let mut group: List[hprof_format.FrameRow] = list.new()
+        let mut group: List[u64] = list.new()
         while let Some(cid) = cur {
-            let Some(cs) = hprof_format.find_callsite(p, cid) else {
+            let Some(cs) = callsite_row(p, cid) else {
                 return Error("missing callsite in .hprof")
             }
             if let Some(pid) = cs.parent_id {
@@ -610,19 +599,19 @@ pub fn export_pprof(p: hprof_format.Hprof) -> Result[Bytes, String] {
                     return Error("invalid callsite chain in .hprof")
                 }
             }
-            let Some(fr) = hprof_format.find_frame(p, cs.frame_id) else {
+            let Some(fi) = option.copied(map.get(frames, cs.frame_id)) else {
                 return Error("missing frame in .hprof")
             }
-            let inl = fr.inlined
+            let inl = p.frames[fi].inlined
             cur = cs.parent_id
-            list.push(mut group, take fr)
+            list.push(mut group, fi)
             if !inl || option.is_none(cur) {
                 let fallback = match pc_opt {
                     Some(v) => v,
                     None => 0u64,
                 }
                 pc_opt = None
-                let lid = intern_pb_location(p, mut out, mut locs, group, fallback)?
+                let lid = intern_pb_location(p, mut out, mut locs, starts, group, fallback)?
                 list.push(mut loc_refs, lid)
                 group = list.new()
             }
@@ -654,10 +643,70 @@ pub fn export_pprof(p: hprof_format.Hprof) -> Result[Bytes, String] {
     }
 
     // String table (field 6)
-    for i in 0u64 .. list.len(strings) {
+    for i in 0u64 .. list.len(strings.values) {
         let mut sb: Bytes = list.new()
-        list.append(mut sb, string.as_bytes(strings[i]))
+        list.append(mut sb, string.as_bytes(strings.values[i]))
         put_pb_field(mut out, 6, sb)
     }
     Ok(take out)
+}
+
+pub fn function_row(
+    p: hprof_format.Hprof,
+    id: u64,
+) -> Option[View[hprof_format.FunctionRow]] in p noalloc {
+    if id > 0 && id <= list.len(p.functions) && p.functions[id - 1].id == id {
+        return Some(view p.functions[id - 1])
+    }
+    for i in 0u64 .. list.len(p.functions) {
+        if p.functions[i].id == id {
+            return Some(view p.functions[i])
+        }
+    }
+    None
+}
+
+pub fn frame_row(
+    p: hprof_format.Hprof,
+    id: u64,
+) -> Option[View[hprof_format.FrameRow]] in p noalloc {
+    if id > 0 && id <= list.len(p.frames) && p.frames[id - 1].id == id {
+        return Some(view p.frames[id - 1])
+    }
+    for i in 0u64 .. list.len(p.frames) {
+        if p.frames[i].id == id {
+            return Some(view p.frames[i])
+        }
+    }
+    None
+}
+
+pub fn callsite_row(
+    p: hprof_format.Hprof,
+    id: u64,
+) -> Option[View[hprof_format.CallsiteRow]] in p noalloc {
+    if id > 0 && id <= list.len(p.callsites) && p.callsites[id - 1].id == id {
+        return Some(view p.callsites[id - 1])
+    }
+    for i in 0u64 .. list.len(p.callsites) {
+        if p.callsites[i].id == id {
+            return Some(view p.callsites[i])
+        }
+    }
+    None
+}
+
+pub fn mapping_row(
+    p: hprof_format.Hprof,
+    id: u64,
+) -> Option[View[hprof_format.MappingRow]] in p noalloc {
+    if id > 0 && id <= list.len(p.mappings) && p.mappings[id - 1].id == id {
+        return Some(view p.mappings[id - 1])
+    }
+    for i in 0u64 .. list.len(p.mappings) {
+        if p.mappings[i].id == id {
+            return Some(view p.mappings[i])
+        }
+    }
+    None
 }
