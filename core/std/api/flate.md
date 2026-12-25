@@ -100,8 +100,8 @@ consume header bytes and still need output room, and a full `out` is not the end
 - **Authority.** None. Compression is pure computation over bytes the caller holds.
 - **Charging.** `decoder` admits its 32 KiB window plus its code tables, and `encoder` its
   input window and, above level 0, its history, hash chains, literal and match buffers and code tables
-  (16,384 B at level 0 and 266,856 B above it). The compact encoder charges 1,024 B at
-  level 0 and 27,120 B above level 0. Both constructors
+  (16,384 B at level 0 and 266,752 B above it). The compact encoder charges 1,024 B at
+  level 0 and 27,016 B above level 0. Both constructors
   are under the current limit, and the state is refunded when it is dropped. The step
   operations admit nothing. `reset` admits nothing, except that an encoder made at level 0
   admits the chains, buffers and tables on its first reset to a higher level. The whole-buffer operations admit their state and their
