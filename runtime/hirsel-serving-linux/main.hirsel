@@ -164,20 +164,16 @@ fn signals() -> u64 noalloc {
 
 @private_kernel
 fn supervise(stop: u64, front: u64, link: u64, catalog: u64) -> bool noalloc {
-    let fds = rt.stack_alloc(32, 8)
-    rt.store32(fds, stop)
-    rt.store32(fds + 4, 1)
-    rt.store32(fds + 8, rt.load32(front))
-    rt.store32(fds + 12, 1)
-    rt.store32(fds + 16, rt.load32(link))
-    rt.store32(fds + 20, 1)
-    rt.store32(fds + 24, rt.load32(catalog))
-    rt.store32(fds + 28, 1)
+    let fds = rt.stack_alloc(bytes[Inline[ServingPoll, 4]], 8)
+    serving_watch(fds, 0, stop, 1)
+    serving_watch(fds, 1, rt.u64(rt.borrow(ServingChild, front).pidfd), 1)
+    serving_watch(fds, 2, rt.u64(rt.borrow(ServingChild, link).pidfd), 1)
+    serving_watch(fds, 3, rt.u64(rt.borrow(ServingChild, catalog).pidfd), 1)
     let mut rc = 0 - 4
     while rc == 0 - 4 {
         rc = hirsel_core_host_poll(fds, 4, 0xffffffff)
     }
-    !bad(rc) && (rt.load16(fds + 6) & 1) != 0
+    !bad(rc) && (serving_events(fds, 0) & 1) != 0
 }
 
 // A workload's compiler supervisor ends on its own once the workload is gone.
@@ -206,19 +202,19 @@ fn run_host(
     compiler: u64,
     vault: u64,
 ) -> i32 noalloc {
-    let front = rt.stack_alloc(32, 8)
-    let worker = rt.stack_alloc(32, 8)
-    let receiver = rt.stack_alloc(32, 8)
-    let catalog = rt.stack_alloc(32, 8)
-    rt.zero(catalog, 32)
-    rt.zero(front, 32)
-    rt.zero(worker, 32)
+    let front = rt.stack_alloc(bytes[ServingChild], 8)
+    let worker = rt.stack_alloc(bytes[ServingChild], 8)
+    let receiver = rt.stack_alloc(bytes[IngressReceiver], 8)
+    let catalog = rt.stack_alloc(bytes[ServingChild], 8)
+    rt.zero(catalog, bytes[ServingChild])
+    rt.zero(front, bytes[ServingChild])
+    rt.zero(worker, bytes[ServingChild])
     let mut error = 0
     if !start_ingress(root, front, image, args, table, receiver) {
         error = rt.global(err_ingress)
     } else if link == 0 {
         error = host_catalog(state, args, root, image, stop, dir, front, receiver, compiler, vault)
-    } else if !start_link(root, worker, link, args + 24, receiver) {
+    } else if !start_link(root, worker, link, args + bytes[u64] * 3, receiver) {
         error = rt.global(err_link)
     } else if !start_catalog(root, catalog, image, args) {
         error = rt.global(err_clone)
@@ -226,14 +222,14 @@ fn run_host(
         error = rt.global(err_exit)
     }
     let mut clean = true
-    if rt.load64(catalog + 8) != 0 {
+    if rt.borrow(ServingChild, catalog).pid != 0 {
         clean = retire(catalog, root, false)
     }
-    if rt.load64(worker + 8) != 0 {
+    if rt.borrow(ServingChild, worker).pid != 0 {
         clean = retire(worker, root, false) && clean
     }
-    if rt.load64(front + 8) != 0 {
-        let shutdown = rt.syscall(48, rt.load32(receiver + 28), 2)
+    if rt.borrow(ServingChild, front).pid != 0 {
+        let shutdown = rt.syscall(48, rt.u64(rt.borrow(IngressReceiver, receiver).control), 2)
         clean = retire(front, root, false) && clean
     }
     if !drained() || !clean {
@@ -257,7 +253,7 @@ fn managed(
     vault: u64,
 ) -> i32 noalloc {
     let state = rt.stack_alloc(4096, 8)
-    let child = rt.stack_alloc(32, 8)
+    let child = rt.stack_alloc(bytes[ServingChild], 8)
     // The launcher already entered STATE, so a relative path names the cwd.
     let dir = directory(
         0 - 100,
@@ -296,19 +292,33 @@ fn managed(
             || !private_store(dir, rt.global(assets_leaf)) {
             report(rt.global(err_state))
         } else {
-            run_host(root, stop, args + 16, table, image, link, state, dir, compiler, vault)
+            run_host(
+                root,
+                stop,
+                args + bytes[u64] * 2,
+                table,
+                image,
+                link,
+                state,
+                dir,
+                compiler,
+                vault,
+            )
         }
     }
 }
 
 @private_kernel
 fn valid_image(fd: u64, pin: u64) -> bool noalloc {
-    let stat = rt.stack_alloc(256, 8)
+    let stat = rt.stack_alloc(bytes[ServingStat], 8)
     rt.syscall(332, fd, rt.global(one) + 1, 4096, 0x7ff, stat) == 0
-        && (rt.load16(stat + 28) & 0xfe12) == 0x8000
-        && (rt.load16(stat + 28) & 0x140) == 0x140
-        && rt.load32(stat + 16) == 1
-        && (rt.load32(stat + 20) == 0 || rt.load32(stat + 20) == rt.syscall(107))
+        && (rt.u64(rt.borrow(ServingStat, stat).mode) & 0xfe12) == 0x8000
+        && (rt.u64(rt.borrow(ServingStat, stat).mode) & 0x140) == 0x140
+        && rt.u64(rt.borrow(ServingStat, stat).links) == 1
+        && (
+            rt.u64(rt.borrow(ServingStat, stat).uid) == 0
+                || rt.u64(rt.borrow(ServingStat, stat).uid) == rt.syscall(107)
+        )
         && check_image(fd, pin)
 }
 
@@ -327,27 +337,28 @@ fn open_image(path: u64, pin: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_serving_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
-    let ports = rt.stack_alloc(16, 8)
-    let table = rt.stack_alloc(48, 8)
-    rt.zero(table, 48)
+    let ports = rt.stack_alloc(bytes[ServingPorts], 8)
+    let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
+    rt.zero(table, bytes[ServingDescriptors])
     // Check the inherited read pipe before any open can reuse slot 7.
-    let stat = rt.stack_alloc(256, 8)
+    let stat = rt.stack_alloc(bytes[ServingStat], 8)
     if argc == 6i32
-        && rt.load8(rt.load64(argv + 8)) == 47
-        && equal(rt.load64(argv + 16), rt.global(catalog_dev), 13) {
-        catalog_run(argv + 8, env)
+        && rt.load8(rt.load64(argv + bytes[u64] * 1)) == 47
+        && equal(rt.load64(argv + bytes[u64] * 2), rt.global(catalog_dev), 13) {
+        catalog_run(argv + bytes[u64] * 1, env)
     } else if (
         argc == 12i32
             && (
                 rt.syscall(332, 7, rt.global(one) + 1, 4096, 0x7ff, stat) != 0
-                    || (rt.load16(stat + 28) & 0xf000) != 0x1000
+                    || (rt.u64(rt.borrow(ServingStat, stat).mode) & 0xf000) != 0x1000
                     || (rt.syscall(72, 7, 3) & 3) != 0
             )
     )
         || (argc != 6i32 && argc != 12i32)
-        || rt.load8(rt.load64(argv + 8)) == 0
-        || !parse_ports(rt.load64(argv + 16), ports)
-        || number(rt.load64(argv + 32), find(rt.load64(argv + 32), 0), 4096) == 0 {
+        || rt.load8(rt.load64(argv + bytes[u64] * 1)) == 0
+        || !parse_ports(rt.load64(argv + bytes[u64] * 2), ports)
+        || number(rt.load64(argv + bytes[u64] * 4), find(rt.load64(argv + bytes[u64] * 4), 0), 4096)
+            == 0 {
         report(rt.global(usage))
     } else {
         let vault = if argc == 6i32 {
@@ -363,14 +374,14 @@ pub fn hirsel_core_serving_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
                 report(rt.global(err_activation))
             } else {
                 let pins = image_pins(env)
-                let image = open_image(rt.load64(argv + 24), pins)
+                let image = open_image(rt.load64(argv + bytes[u64] * 3), pins)
                 let link = if argc == 12i32 {
                     open_image(
-                        rt.load64(argv + 48),
+                        rt.load64(argv + bytes[u64] * 6),
                         if pins == 0 {
                             0
                         } else {
-                            pins + 64
+                            pins + rt.offset_of(ServingImagePins, programs)
                         },
                     )
                 } else {
@@ -379,7 +390,16 @@ pub fn hirsel_core_serving_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
                 if bad(image) || bad(link) {
                     report(rt.global(err_image))
                 } else {
-                    managed(argv + 8, table, ports, activated, image, link, pins + 64, vault)
+                    managed(
+                        argv + bytes[u64] * 1,
+                        table,
+                        ports,
+                        activated,
+                        image,
+                        link,
+                        pins + rt.offset_of(ServingImagePins, programs),
+                        vault,
+                    )
                 }
             }
             forget_sealed(vault)

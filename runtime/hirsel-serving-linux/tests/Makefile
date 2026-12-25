@@ -7,7 +7,9 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 HIRSEL ?= $(HOME)/.cache/hirsel/self-host/hirsel
 HERE := runtime/hirsel-serving-linux/tests
+ifneq ($(MAKECMDGOALS),serving-layout-guard)
 OUT := $(shell mkdir -p target && mktemp -d target/custody-XXXXXXXX)
+endif
 R := $(OUT)/rt/rt-build
 KIT := $(dir $(HIRSEL))
 COMMON := runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel \
@@ -40,8 +42,17 @@ packed-tree:
 	touch state/groups/{A/a,B/data/b,C/a,B/a,I/a}
 	(cd state && ../make-fixture > keys && mv dedicated "objects/images/$$pin")
 
+.PHONY: serving-layout-guard
+serving-layout-guard:
+	@if grep -Pzl 'rt\.(?:load|store|atomic_|zero|copy|wipe)\w*\(\s*[\w.]+(?:\([^()]*\))?(?:\s*\+\s*rt\.offset_of\([^)]+\))?\s*[+-]\s*[0-9]' runtime/hirsel-serving-linux/*.hirsel; then
+	    echo "Raw serving field offset. Use the typed layout." >&2
+	    exit 1
+	else
+	    test $$? = 1
+	fi
+
 .PHONY: packed
-packed:
+packed: serving-layout-guard
 	@trap 'rm -rf -- "$(OUT)"' EXIT
 	$(MAKE) -sf $(HERE)/Makefile packed-tree OUT=$(OUT) HIRSEL=$(HIRSEL)
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) runtime/hirsel-rt-host/tests/filter.hirsel $(HERE)/laws.hirsel > $(OUT)/laws.o

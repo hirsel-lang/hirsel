@@ -31,55 +31,57 @@ fn packed_image(name: u64) -> u64 noalloc {
     image
 }
 
-type CheckedPlan {
-    allowance: u64,
-    size: u64,
-    fd: u64,
-}
-
-type PackedPool {
-    channel: u64,
-    slots: u64,
-    key_size: u64,
-    idle_until: u64,
-    plan: CheckedPlan,
-    identity: Inline[u8, 64],
-}
-
 @private_kernel
 fn packed_check(s: u64, record: u64, out: u64, load: bool) -> u64 noalloc {
-    let child = rt.stack_alloc(32, 8)
+    let session = rt.borrow(ServingSession, s)
+    let child = rt.stack_alloc(bytes[ServingChild], 8)
     let args = rt.stack_alloc(40, 8)
-    let table = rt.stack_alloc(48, 8)
-    let names = rt.stack_alloc(192, 8)
+    let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
+    let names = rt.stack_alloc(bytes[PackedNames], 8)
     let leaf = rt.stack_alloc(24, 8)
     rt.copy(leaf, rt.global(pack_leaf), 16)
-    rt.store16(leaf + 16, 103)
+    rt.store16(leaf + bytes[Inline[u64, 2]], 103)
     let image = packed_image(rt.global(pack_check))
     let fd = hirsel_core_host_memfd(rt.global(pack_check))
     let mut code = 10
     if !bad(image) && !bad(fd) {
         hex_text(names, record + rt.offset_of(AssemblyRecord, recipe), 32)
-        hex_text(names + 72, record + rt.offset_of(AssemblyRecord, image), 32)
-        hex_text(names + 144, record + rt.offset_of(AssemblyRecord, bounds), 16)
+        hex_text(
+            names + rt.offset_of(PackedNames, image),
+            record + rt.offset_of(AssemblyRecord, image),
+            32,
+        )
+        hex_text(
+            names + rt.offset_of(PackedNames, bounds),
+            record + rt.offset_of(AssemblyRecord, bounds),
+            16,
+        )
         rt.store64(args, rt.global(pack_check))
-        rt.store64(args + 8, names)
-        rt.store64(args + 16, names + 144)
+        rt.store64(args + bytes[u64] * 1, names)
+        rt.store64(args + bytes[u64] * 2, names + rt.offset_of(PackedNames, bounds))
         rt.store64(
-            args + 24,
+            args + bytes[u64] * 3,
             if load {
-                names + 72
+                names + rt.offset_of(PackedNames, image)
             } else {
                 0
             },
         )
-        rt.store64(args + 32, 0)
-        rt.zero(table, 48)
-        rt.store32(table, rt.load64(s + 80))
-        rt.store32(table + 4, fd)
-        let root = rt.load64(s + 8)
-        if launch(child, root, leaf, image, args, table + 8, table) {
-            let ready = wait_event(rt.load32(child), 1, 5000)
+        rt.store64(args + bytes[u64] * 4, 0)
+        rt.zero(table, bytes[ServingDescriptors])
+        rt.store32(table + rt.offset_of(ServingDescriptors, stdin), session.null_fd)
+        rt.store32(table + rt.offset_of(ServingDescriptors, stdout), fd)
+        let root = session.root
+        if launch(
+            child,
+            root,
+            leaf,
+            image,
+            args,
+            table + rt.offset_of(ServingDescriptors, stderr),
+            table,
+        ) {
+            let ready = wait_event(rt.u64(rt.borrow(ServingChild, child).pidfd), 1, 5000)
             let clean = retire(child, root, true)
             if ready && clean && seal_plan(fd, out, load) {
                 code = 0
@@ -105,7 +107,8 @@ fn packed_check(s: u64, record: u64, out: u64, load: bool) -> u64 noalloc {
 fn seal_plan(fd: u64, out: u64, load: bool) -> bool noalloc {
     let plan = rt.borrow_mut(CheckedPlan, out)
     let ok = rt.syscall(72, fd, 1033, 15) == 0
-        && rt.syscall(17, fd, out, 16, 0) == 16
+        && rt.syscall(17, fd, out, rt.offset_of(CheckedPlan, fd), 0)
+            == rt.offset_of(CheckedPlan, fd)
         && plan.allowance != 0
         && (
             if load {
@@ -114,7 +117,7 @@ fn seal_plan(fd: u64, out: u64, load: bool) -> bool noalloc {
                 plan.size == 0
             }
         )
-        && rt.syscall(8, fd, 0, 2) == plan.size + 16
+        && rt.syscall(8, fd, 0, 2) == plan.size + rt.offset_of(CheckedPlan, fd)
     if ok {
         plan.fd = if load {
             fd
@@ -129,8 +132,8 @@ fn seal_plan(fd: u64, out: u64, load: bool) -> bool noalloc {
 fn send_plan(channel: u64, plan: u64) -> bool noalloc {
     let checked = rt.borrow(CheckedPlan, plan)
     let offset = rt.stack_alloc(8, 8)
-    rt.store64(offset, 16)
-    let end = checked.size + 16
+    rt.store64(offset, rt.offset_of(CheckedPlan, fd))
+    let end = checked.size + rt.offset_of(CheckedPlan, fd)
     let mut ok = worker_nonblocking(channel)
     while ok && rt.load64(offset) < end {
         let n = rt.syscall(40, channel, checked.fd, offset, end - rt.load64(offset))
@@ -143,11 +146,10 @@ fn send_plan(channel: u64, plan: u64) -> bool noalloc {
     ok
 }
 
-// Slot: next, op, Front.
 @private_kernel
 fn slot_link(pool: u64, op: u64) -> u64 noalloc {
     let mut link = pool + rt.offset_of(PackedPool, slots)
-    while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != op {
+    while rt.load64(link) != 0 && rt.borrow(PackedSlot, rt.load64(link)).op != op {
         link = rt.load64(link)
     }
     link
@@ -155,9 +157,9 @@ fn slot_link(pool: u64, op: u64) -> u64 noalloc {
 
 @private_kernel
 fn slot_front(node: u64, op: u64) -> u64 noalloc {
-    let slot = rt.load64(slot_link(rt.load64(node + 80), op))
-    if slot != 0 && rt.load64(slot + 16) != 0 {
-        slot + 16
+    let slot = rt.load64(slot_link(rt.borrow(CustodyNode, node).pool, op))
+    if slot != 0 && rt.borrow(PackedSlot, slot).front != 0 {
+        slot + rt.offset_of(PackedSlot, front)
     } else {
         0
     }
@@ -165,7 +167,7 @@ fn slot_front(node: u64, op: u64) -> u64 noalloc {
 
 @private_kernel
 fn signal_slot(node: u64, op: u64, signal: u64) noalloc {
-    let pool = rt.load64(node + 80)
+    let pool = rt.borrow(CustodyNode, node).pool
     if rt.load64(slot_link(pool, op)) != 0 {
         let data = [op, signal]
         let sent = send_all(rt.borrow(PackedPool, pool).channel, rt.ptr(data), 16)
@@ -175,27 +177,34 @@ fn signal_slot(node: u64, op: u64, signal: u64) noalloc {
 @private_kernel
 fn drop_slot(link: u64) noalloc {
     let slot = rt.load64(link)
-    rt.store64(link, rt.load64(slot))
-    if rt.load64(slot + 16) != 0 {
-        close_fd(rt.load64(slot + 16))
+    rt.store64(link, rt.borrow(PackedSlot, slot).next)
+    if rt.borrow(PackedSlot, slot).front != 0 {
+        close_fd(rt.borrow(PackedSlot, slot).front)
     }
-    let freed = rt.syscall(11, slot, 24)
+    let freed = rt.syscall(11, slot, bytes[PackedSlot])
 }
 
 @private_kernel
 fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
-    let pool = rt.load64(node + 80)
-    let out = rt.stack_alloc(16, 8)
+    let pool = rt.borrow(CustodyNode, node).pool
+    let out = rt.stack_alloc(bytes[CustodyExit], 8)
     close_fd(rt.borrow(PackedPool, pool).channel)
-    if !wait_event(rt.load32(node), 1, 1000) {
+    if !wait_event(rt.u64(rt.borrow(ServingChild, node).pidfd), 1, 1000) {
         kill_node(s, node)
     }
     let mut ok = end_node(s, node, out)
     while rt.borrow(PackedPool, pool).slots != 0 {
-        let op = rt.load64(rt.borrow(PackedPool, pool).slots + 8)
+        let op = rt.borrow(PackedSlot, rt.borrow(PackedPool, pool).slots).op
         drop_slot(pool + rt.offset_of(PackedPool, slots))
         if report {
-            ok = ok && custody_reply(s, 4, op, rt.load64(out), rt.load64(out + 8))
+            ok = ok
+                && custody_reply(
+                    s,
+                    4,
+                    op,
+                    rt.borrow(CustodyExit, out).reason,
+                    rt.borrow(CustodyExit, out).status,
+                )
         }
     }
     let cached = rt.borrow(CheckedPlan, pool + rt.offset_of(PackedPool, plan))
@@ -209,15 +218,15 @@ fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
 
 @private_kernel
 fn pool_event(s: u64, node: u64) -> bool noalloc {
-    let pool = rt.load64(node + 80)
-    let data = rt.stack_alloc(24, 8)
-    let n = rt.syscall(45, rt.borrow(PackedPool, pool).channel, data, 24, 64, 0, 0)
+    let pool = rt.borrow(CustodyNode, node).pool
+    let data = rt.stack_alloc(bytes[PackedExit], 8)
+    let n = rt.syscall(45, rt.borrow(PackedPool, pool).channel, data, bytes[PackedExit], 64, 0, 0)
     if n == 0 - 4 || n == 0 - 11 {
         true
-    } else if n != 24 {
+    } else if n != bytes[PackedExit] {
         end_pool(s, node, true)
     } else {
-        let op = rt.load64(data)
+        let op = rt.borrow(PackedExit, data).op
         let link = slot_link(pool, op)
         let ok = rt.load64(link) != 0
         if ok {
@@ -232,8 +241,8 @@ fn pool_event(s: u64, node: u64) -> bool noalloc {
                 s,
                 4,
                 op,
-                rt.load64(data + 8),
-                rt.load64(data + 16) | 0xffffffff00000000,
+                rt.borrow(PackedExit, data).reason,
+                rt.borrow(PackedExit, data).status | 0xffffffff00000000,
             )
     }
 }
@@ -243,9 +252,9 @@ fn find_pool(s: u64, key: u64) -> u64 noalloc {
     let n = length(key)
     let mut i = 0
     let mut found = 0
-    while i < rt.load64(s + 48) && found == 0 {
+    while i < rt.borrow(ServingSession, s).count && found == 0 {
         let node = node_at(s, i)
-        let pool = rt.load64(node + 80)
+        let pool = rt.borrow(CustodyNode, node).pool
         if pool != 0
             && rt.borrow(PackedPool, pool).key_size == n
             && equal(pool + bytes[PackedPool], key, n) {
@@ -258,55 +267,59 @@ fn find_pool(s: u64, key: u64) -> u64 noalloc {
 
 @private_kernel
 fn new_pool(s: u64, key: u64, op: u64, limit: u64) -> u64 noalloc {
+    let session = rt.borrow(ServingSession, s)
     let n = length(key)
     let mut found = 0
     if grow_nodes(s) {
         let image = packed_image(rt.global(pack_worker))
-        let pair = rt.stack_alloc(8, 8)
-        let table = rt.stack_alloc(48, 8)
+        let pair = rt.stack_alloc(bytes[ServingPair], 8)
+        let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
         let args = [rt.global(pack_worker), 0]
         if !bad(image) && rt.syscall(53, 1, 0x80005, 0, pair) == 0 {
             let pool = mapped(bytes[PackedPool] + n)
             if !bad(pool) {
                 let worker = rt.borrow_mut(PackedPool, pool)
-                worker.channel = rt.load32(pair)
+                worker.channel = rt.u64(rt.borrow(ServingPair, pair).first)
                 worker.key_size = n
                 rt.copy(pool + bytes[PackedPool], key, n)
-                rt.zero(table, 48)
-                rt.store32(table, rt.load64(s + 80))
-                rt.store32(table + 4, rt.load64(s + 80))
+                rt.zero(table, bytes[ServingDescriptors])
+                rt.store32(table + rt.offset_of(ServingDescriptors, stdin), session.null_fd)
+                rt.store32(table + rt.offset_of(ServingDescriptors, stdout), session.null_fd)
                 // Trusted worker diagnostics only. Slots receive no standard descriptors.
-                rt.store32(table + 8, 2)
-                rt.store32(table + 12, rt.load32(pair + 4))
-                let before = rt.load64(s + 48)
+                rt.store32(table + rt.offset_of(ServingDescriptors, stderr), 2)
+                rt.store32(
+                    table + rt.offset_of(ServingDescriptors, fd3),
+                    rt.u64(rt.borrow(ServingPair, pair).second),
+                )
+                let before = session.count
                 let err = spawn_node(
                     s,
                     op,
                     image,
-                    rt.load64(s + 16),
+                    session.dir,
                     limit,
                     rt.ptr(args),
-                    table + 16,
+                    table + rt.offset_of(ServingDescriptors, fd4),
                     table,
                     0,
                 )
-                if rt.load64(s + 48) != before {
+                if session.count != before {
                     let node = node_at(s, before)
-                    rt.store64(node + 80, pool)
-                    if err == 0 && rt.load64(node + 64) == 1 {
+                    rt.store64(node + rt.offset_of(CustodyNode, pool), pool)
+                    if err == 0 && rt.borrow(CustodyNode, node).started == 1 {
                         found = node
                     } else {
                         kill_node(s, node)
                         let done = end_pool(s, node, false)
                     }
                 } else {
-                    close_fd(rt.load32(pair))
+                    close_fd(rt.u64(rt.borrow(ServingPair, pair).first))
                     let freed = rt.syscall(11, pool, bytes[PackedPool] + n)
                 }
             } else {
-                close_fd(rt.load32(pair))
+                close_fd(rt.u64(rt.borrow(ServingPair, pair).first))
             }
-            close_fd(rt.load32(pair + 4))
+            close_fd(rt.u64(rt.borrow(ServingPair, pair).second))
         }
         if !bad(image) {
             close_fd(image)
@@ -340,7 +353,7 @@ fn packed_start(
     let existing = if node == 0 {
         0
     } else {
-        rt.load64(node + 80)
+        rt.borrow(CustodyNode, node).pool
     }
     let cached = existing != 0 && equal(existing + rt.offset_of(PackedPool, identity), identity, 64)
     let mut code = if key == args - 1 || (counts & 0xffffffff) == 0 {
@@ -352,10 +365,10 @@ fn packed_start(
         packed_check(s, record, block, true)
     }
     if code == 0 {
-        let slot = mapped(24)
-        let front = rt.stack_alloc(8, 8)
-        let transport = rt.stack_alloc(8, 8)
-        let buf = rt.stack_alloc(224, 8)
+        let slot = mapped(bytes[PackedSlot])
+        let front = rt.stack_alloc(bytes[ServingPair], 8)
+        let transport = rt.stack_alloc(bytes[ServingPair], 8)
+        let buf = rt.stack_alloc(bytes[ServingMessage], 8)
         let checked = rt.borrow(CheckedPlan, block)
         let size = checked.size
         code = 10
@@ -365,7 +378,7 @@ fn packed_start(
                     node = new_pool(s, key, op, limit)
                 }
                 if node != 0 {
-                    let pool = rt.load64(node + 80)
+                    let pool = rt.borrow(CustodyNode, node).pool
                     let flags = (
                         if places != 0 {
                             1
@@ -394,13 +407,13 @@ fn packed_start(
                         },
                     ]
                     let fds = rt.stack_alloc(40, 8)
-                    rt.store32(fds, rt.load32(transport + 4))
-                    rt.store32(fds + 4, lifecycle)
-                    rt.store32(fds + 8, cwd)
-                    rt.store32(fds + 12, rt.load32(front + 4))
+                    rt.store32(fds, rt.u64(rt.borrow(ServingPair, transport).second))
+                    rt.store32(fds + bytes[u32] * 1, lifecycle)
+                    rt.store32(fds + bytes[u32] * 2, cwd)
+                    rt.store32(fds + bytes[u32] * 3, rt.u64(rt.borrow(ServingPair, front).second))
                     let mut count = 4
                     if places != 0 {
-                        rt.store32(fds + 16, places)
+                        rt.store32(fds + bytes[u32] * 4, places)
                         count = 5
                     }
                     if tree != 0 {
@@ -408,12 +421,21 @@ fn packed_start(
                         count = count + 1
                     }
                     if seat_len != 0 {
-                        rt.store32(fds + count * 4, rt.load32(jfds))
-                        rt.store32(fds + (count + 1) * 4, rt.load32(jfds + 4))
-                        rt.store32(fds + (count + 2) * 4, rt.load32(jfds + 8))
+                        rt.store32(
+                            fds + count * 4,
+                            rt.u64(rt.borrow(JournalDescriptors, jfds).data),
+                        )
+                        rt.store32(
+                            fds + (count + 1) * 4,
+                            rt.u64(rt.borrow(JournalDescriptors, jfds).control),
+                        )
+                        rt.store32(
+                            fds + (count + 2) * 4,
+                            rt.u64(rt.borrow(JournalDescriptors, jfds).observer),
+                        )
                         count = count + 3
                     }
-                    let channel = rt.load32(transport)
+                    let channel = rt.u64(rt.borrow(ServingPair, transport).first)
                     let ack = rt.stack_alloc(8, 8)
                     let sent = hirsel_core_host_send(
                         rt.borrow(PackedPool, pool).channel,
@@ -423,7 +445,7 @@ fn packed_start(
                         count,
                         buf,
                     )
-                    close_fd(rt.load32(transport + 4))
+                    close_fd(rt.u64(rt.borrow(ServingPair, transport).second))
                     if sent == 56
                         && send_plan(channel, block)
                         && send_all(channel, args, end - args)
@@ -435,9 +457,15 @@ fn packed_start(
                             code = 10
                         }
                         if code == 0 {
-                            rt.store64(slot, rt.borrow(PackedPool, pool).slots)
-                            rt.store64(slot + 8, op)
-                            rt.store64(slot + 16, rt.load32(front))
+                            rt.store64(
+                                slot + rt.offset_of(PackedSlot, next),
+                                rt.borrow(PackedPool, pool).slots,
+                            )
+                            rt.store64(slot + rt.offset_of(PackedSlot, op), op)
+                            rt.store64(
+                                slot + rt.offset_of(PackedSlot, front),
+                                rt.u64(rt.borrow(ServingPair, front).first),
+                            )
                             let worker = rt.borrow_mut(PackedPool, pool)
                             worker.slots = slot
                             worker.idle_until = 0
@@ -456,17 +484,17 @@ fn packed_start(
                         let done = end_pool(s, node, false)
                     }
                 } else {
-                    close_fd(rt.load32(transport + 4))
+                    close_fd(rt.u64(rt.borrow(ServingPair, transport).second))
                 }
-                close_fd(rt.load32(transport))
+                close_fd(rt.u64(rt.borrow(ServingPair, transport).first))
             }
-            close_fd(rt.load32(front + 4))
+            close_fd(rt.u64(rt.borrow(ServingPair, front).second))
             if code != 0 {
-                close_fd(rt.load32(front))
+                close_fd(rt.u64(rt.borrow(ServingPair, front).first))
             }
         }
         if code != 0 && !bad(slot) {
-            let freed = rt.syscall(11, slot, 24)
+            let freed = rt.syscall(11, slot, bytes[PackedSlot])
         }
         if code != 0 && !cached {
             close_fd(checked.fd)
