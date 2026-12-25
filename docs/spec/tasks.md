@@ -242,7 +242,11 @@ cannot deliver an old end to its new occupant.
 The [standard task library](../../core/std/api/task.md) adds `task.value(take h)`,
 which joins and returns the child value or raises the child's full cause chain.
 `task.cancel_join(take h)` requests cancellation before joining and returns
-the outcome. `task.causes_text(cs)` formats the primary cause.
+the outcome. `task.settle_until(take h, until)` joins until the deadline.
+It returns `Finished(outcome)` if ready. On expiry it requests cancellation,
+joins without a deadline and returns `Expired(outcome)`, preserving even a
+late success. Both joins remain cancellation points for the caller.
+`task.causes_text(cs)` formats the primary cause.
 
 `task.map(width, take inputs, start)` calls the scoped function `start` in input
 order and registers the task it returns. Any completion can release a slot.
