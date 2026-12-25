@@ -60,7 +60,7 @@ on top of its existing compilation.
 | Test and seeded simulation | `test_selection` validates selectors. `remote_test_client_plan.compare` computes impact and the frozen names per member. | `driver.freeze_tests` checks for source drift. `prepared_run.prepare` links those names. The existing runner supplies typed rows to `test_report.native`. |
 | SDK | Pass `remote_build_plan.SdkKind` to `Sdk`. `remote_build_plan.sdk` validates the target and distinguishes protocol generation from a program description. | `prepared_sdk.serve` emits Rust, TypeScript or browser-only protocol files. Commands requiring a Place description report the unavailable child operation. |
 | Fix | `request_fix.accept`, `splice_file` and `first_introduced` validate the combined edit and recheck. | The CLI checks before writing. The editor checks unsaved buffers and returns versioned edits. |
-| Eval | `pure_eval.prepare`, the bounded guest evaluator and the value decoder serve both clients. | Pure evaluation rejects Store options before reading the operand. Dev evaluation decodes a socket reply. |
+| Eval | Both clients check once and render the typed VM result through `evaluation`. | Pure evaluation rejects Store options before reading the operand. Dev evaluation decodes a socket reply. |
 
 The native client calls `remote_build_plan.remote` and
 `remote_test_client_plan.remote` directly for request validation. A valid
