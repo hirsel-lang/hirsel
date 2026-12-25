@@ -1,0 +1,1099 @@
+const WRITER_PIN_BYTES: u64 = 2u64 * 16711680u64 + 1048576u64
+
+const PAGER_TASK_BYTES: u64 = 16777216u64
+
+const RESIDENT_HEADROOM_BYTES: u64 = 167772160u64
+
+const READ_STEPS: u64 = 1000000000u64
+
+const WIRE_POOL_BYTES: u64 = 16777216u64
+
+const N_PLACE_BYTES: u64 = 1048576u64
+
+const PUBLISHER_BYTES: u64 = 2097152u64
+
+const READER_TASK_BYTES: u64 = 4194304u64
+
+const CLIENT_UNIT_BYTES: u64 = 16777216u64
+
+const OBSERVER_UNIT_BYTES: u64 = 4194304u64
+
+const SEED_BATCH_ROWS: u64 = 128u64
+
+pub type BenchTables: shareable + send {
+    bench_data: store.Table[u64, Bytes],
+    writer_log: store.Table[u64, Bytes],
+}
+
+pub type WriteArg: codec + shareable + send {
+    seq: u64,
+    payload: Bytes,
+}
+
+pub type WriteReply: codec + shareable + send {
+    seq: u64,
+    payload_len: u64,
+    hash: u64,
+}
+
+pub fn bench_schema(mut d: store.Declare) -> Result[BenchTables, store.Error] {
+    let cb: std.codec.Codec[Bytes] = std.codec.of()
+    let data_decl = store.declare_table_with(mut d, "bench_data", std.codec.key_u64(), cb)?
+    let bench_data = store.finish(mut d, take data_decl)?
+    let cb2: std.codec.Codec[Bytes] = std.codec.of()
+    let log_decl = store.declare_table_with(mut d, "writer_log", std.codec.key_u64(), cb2)?
+    let writer_log = store.finish(mut d, take log_decl)?
+    Ok(BenchTables(bench_data: take bench_data, writer_log: take writer_log))
+}
+
+pub fn append_writer_log(
+    mut tx: store.Tx,
+    h: BenchTables,
+    _who: runner.Caller,
+    take arg: WriteArg,
+) -> Result[WriteReply, u32] {
+    let payload_len = list.len(arg.payload)
+    let hash = std.check.xxh3(arg.payload, 0u64, payload_len)
+    store.put(mut tx, h.writer_log, arg.seq, arg.payload) ?=> |_| 1u32
+    Ok(WriteReply(seq: arg.seq, payload_len: payload_len, hash: hash))
+}
+
+pub fn bench_place(mut r: runner.Registry[(), BenchTables]) -> Result[(), runner.RegisterError] {
+    runner.transact_recovered(mut r, append_writer_log, 262144u64, runner.DEFAULT_STEPS)
+}
+
+fn bench_limits() -> store.StoreLimits {
+    store.StoreLimits(frame: 262144u64, value: 65536u64, meta: 16384u64)
+}
+
+fn setup_settings(cfg: Config) -> store.Settings {
+    let mut s = store.default_settings()
+    let cache_bytes = WRITER_PIN_BYTES + store.READER_PIN_MIN + 8388608u64
+    let resident_limit = cache_bytes + WRITER_PIN_BYTES + PAGER_TASK_BYTES + RESIDENT_HEADROOM_BYTES
+    s.limits = Some(bench_limits())
+    s.checkpoint_bytes = Some(cfg.checkpoint_bytes)
+    s.journal_limit = Some(cfg.checkpoint_bytes + 524288u64)
+    s.pack_bytes = Some(order.max(cfg.checkpoint_bytes * 4u64, 1048576u64))
+    s.tiered_pager_queue = Some(32u64)
+    s.writer_pin_bytes = Some(WRITER_PIN_BYTES)
+    s.readers = Some(store.READER_PIN_MIN)
+    s.cache_bytes = Some(cache_bytes)
+    s.dirty_bytes = Some(WRITER_PIN_BYTES)
+    s.pager_task_bytes = Some(PAGER_TASK_BYTES)
+    s.resident_limit = Some(resident_limit)
+    take s
+}
+
+fn served_settings(cfg: Config, arm: Arm, readers: u64) -> (store.Settings, u64) {
+    let target_cache = match arm {
+        Resident => cfg.resident_cache_bytes,
+        Tiered => cfg.tiered_cache_bytes,
+    }
+    let reader_reserve = (readers + 1u64) * store.READER_PIN_MIN
+    let cache_bytes = WRITER_PIN_BYTES + reader_reserve + target_cache
+    let resident_limit = cache_bytes + WRITER_PIN_BYTES + PAGER_TASK_BYTES + RESIDENT_HEADROOM_BYTES
+    let mut s = store.default_settings()
+    s.limits = Some(bench_limits())
+    s.checkpoint_bytes = Some(cfg.checkpoint_bytes)
+    s.journal_limit = Some(cfg.checkpoint_bytes + 524288u64)
+    s.pack_bytes = Some(order.max(cfg.checkpoint_bytes * 4u64, 1048576u64))
+    s.tiered_pager_queue = Some(128u64)
+    s.writer_pin_bytes = Some(WRITER_PIN_BYTES)
+    s.readers = Some(store.READER_PIN_MIN)
+    s.cache_bytes = Some(cache_bytes)
+    s.dirty_bytes = Some(WRITER_PIN_BYTES)
+    s.pager_task_bytes = Some(PAGER_TASK_BYTES)
+    s.resident_limit = Some(resident_limit)
+    (take s, target_cache)
+}
+
+type SeedBatchEnv: inert {
+    table: store.Table[u64, Bytes],
+    seed: u64,
+    value_bytes: u64,
+    start_key: u64,
+    end_key: u64,
+}
+
+fn seed_batch_tx(mut tx: store.Tx, env: SeedBatchEnv) -> Result[(), store.Error] {
+    for k in env.start_key .. env.end_key {
+        let val = make_bench_value(env.seed, k, env.value_bytes)
+        store.put(mut tx, env.table, k, val)?
+    }
+    Ok(())
+}
+
+fn seed_store(
+    tasks: Tasks,
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    cfg: Config,
+) -> Result[BenchTables, String] waits {
+    let settings = setup_settings(cfg)
+    let need = store.directory_writer_need(settings)
+    if need == 18446744073709551615u64 {
+        return Error(string.from("setup_settings is invalid"))
+    }
+    let opening = store.writer_opening(Directory, need + 16777216u64, settings)
+    let mut db = store.open(tasks, dir, clock, random, opening)
+        ?=> |e| "seed open failed: \(store.refusal_text(e))"
+    let mut decl = store.declare(db, Migrate)
+        ?=> |e| "seed declare failed: \(store.refusal_text(e))"
+    let tables = bench_schema(mut decl) ?=> |e| "seed schema failed: \(store.refusal_text(e))"
+    let _ = store.seal(mut db, take decl) ?=> |e| "seed seal failed: \(store.refusal_text(e))"
+    let mut k = 0u64
+    while k < cfg.rows {
+        let end_k = order.min(cfg.rows, k + SEED_BATCH_ROWS)
+        let env = SeedBatchEnv(
+            table: clone(tables.bench_data),
+            seed: cfg.seed,
+            value_bytes: cfg.value_bytes,
+            start_key: k,
+            end_key: end_k,
+        )
+        let outcome = store.run(mut db, Some(READ_STEPS), env, seed_batch_tx)
+            ?=> |e| "seed batch failed: \(store.refusal_text(e))"
+        let Committed(_) = take outcome else {
+            return Error(string.from("seed batch did not commit"))
+        }
+        k = end_k
+    }
+    let (_, bench_id) = store.table_identity(tables.bench_data)
+    store.set_residency(mut db, bench_id, store.Tiered(compress: cfg.compress))
+        ?=> |e| "set_residency failed: \(store.refusal_text(e))"
+    let _ = store.checkpoint(mut db) ?=> |e| "seed checkpoint failed: \(store.refusal_text(e))"
+    store.close(take db) ?=> |e| "seed close failed: \(store.refusal_text(e))"
+    Ok(take tables)
+}
+
+fn dir_state(dir: Dir) -> (u64, u64, i64, i64) waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    let _ = std.dir.list(dir, mut entries, None)
+    let mut packs = 0u64
+    let mut pack_bytes = 0u64
+    for en in entries {
+        if string.starts_with(en.name, "p-") && !string.ends_with(en.name, ".tmp") {
+            packs += 1u64
+            if let Ok(st) = std.dir.stat(dir, en.name) {
+                pack_bytes += st.size
+            }
+        }
+    }
+    let mut mtime_a: i64 = 0
+    if let Ok(st) = std.dir.stat(dir, "MANIFEST.a") {
+        mtime_a = st.modified_ns
+    }
+    let mut mtime_b: i64 = 0
+    if let Ok(st) = std.dir.stat(dir, "MANIFEST.b") {
+        mtime_b = st.modified_ns
+    }
+    (packs, pack_bytes, mtime_a, mtime_b)
+}
+
+fn manifest_poll(dir: Dir) -> (i64, i64, bool) waits {
+    let mut mtime_a: i64 = 0
+    if let Ok(st) = std.dir.stat(dir, "MANIFEST.a") {
+        mtime_a = st.modified_ns
+    }
+    let mut mtime_b: i64 = 0
+    if let Ok(st) = std.dir.stat(dir, "MANIFEST.b") {
+        mtime_b = st.modified_ns
+    }
+    let has_tmp = result.is_ok(std.dir.stat(dir, "MANIFEST.tmp"))
+    (mtime_a, mtime_b, has_tmp)
+}
+
+type CutObserverArgs: cross {
+    dir: Dir,
+    clock: Clock,
+    ready: core.Client[core.Client[()]],
+}
+
+fn run_cut_observer(take a: CutObserverArgs) -> Result[(List[CutSpan], u64), String] waits {
+    let (
+        take stop_tx,
+        take stop_rx,
+    ): (
+        core.Client[()],
+        Inbox[()],
+    ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("cut observer stop conn failed")
+    conn.send(a.ready, take stop_tx) ?=> |_| string.from("cut observer ready send failed")
+    let mut spans: List[CutSpan] = list.new()
+    let (mut last_a, mut last_b, _) = manifest_poll(a.dir)
+    let mut prev_ns = core.host.mono_ns(a.clock)
+    let mut active_start: Option[u64] = None
+    let mut manifest_flips = 0u64
+    loop {
+        if let Ok(()) = conn.try_receive(stop_rx) {
+            break
+        }
+        std.clock.sleep_ns(a.clock, 500000u64)
+        let now = core.host.mono_ns(a.clock)
+        let (ma, mb, has_tmp) = manifest_poll(a.dir)
+        let flipped = ma != last_a || mb != last_b
+        if has_tmp && option.is_none(active_start) {
+            active_start = Some(prev_ns)
+        }
+        if flipped {
+            manifest_flips += 1u64
+            let s = option.unwrap_or(active_start, prev_ns)
+            list.push(mut spans, CutSpan(start_ns: s, end_ns: now))
+            active_start = None
+            last_a = ma
+            last_b = mb
+        } else if !has_tmp {
+            active_start = None
+        }
+        prev_ns = now
+    }
+    Ok((take spans, manifest_flips))
+}
+
+type ReadReq: cross {
+    op_idx: u64,
+    key: u64,
+    submit_ns: u64,
+}
+
+type ReadReply: cross {
+    op_idx: u64,
+    key: u64,
+    val_len: u64,
+    val_hash: u64,
+    dequeue_ns: u64,
+    done_ns: u64,
+    pager_wait_ns: u64,
+    pin_fetch_ns: u64,
+    faults: u64,
+    reruns: u64,
+}
+
+type ReadWorkerState: send {
+    reader: store.Reader,
+    snap: store.Snapshot,
+    table: store.Table[u64, Bytes],
+    clock: Clock,
+    full_telemetry: bool,
+    reqs: Inbox[ReadReq],
+    reps: core.Client[ReadReply],
+}
+
+fn run_reader_worker(take st: ReadWorkerState) -> Result[(), String] waits {
+    loop {
+        let Ok(req) = conn.receive(st.reqs) else {
+            return Ok(())
+        }
+        let dequeue_ns = if st.full_telemetry {
+            core.host.mono_ns(st.clock)
+        } else {
+            0u64
+        }
+        let attempts = cell.new(0u64)
+        let first_enter = cell.new(0u64)
+        let last_enter = cell.new(0u64)
+        let full = st.full_telemetry
+        let clk = st.clock
+        let key = req.key
+        let table = clone(st.table)
+        let looked = store.look_scoped(
+            st.reader,
+            st.snap,
+            Some(READ_STEPS),
+            scoped fn(tx: store.Tx) -> Result[(u64, u64, u64), store.Error] {
+                if full {
+                    let n = cell.get(attempts)
+                    let t_now = core.host.mono_ns(clk)
+                    if n == 0u64 {
+                        let _ = cell.replace(first_enter, t_now)
+                    }
+                    let _ = cell.replace(last_enter, t_now)
+                    let _ = cell.replace(attempts, n + 1u64)
+                }
+                let Some(val) = store.fetch(tx, table, key)? else {
+                    return Error(Missing("bench_data row"))
+                }
+                let len = list.len(val)
+                let h = std.check.xxh3(val, 0u64, len)
+                let faults = option.unwrap_or(store.tiered_faults(tx), 0u64)
+                Ok((len, h, faults))
+            },
+        )
+            ?=> |e| "reader look failed: \(store.refusal_text(e))"
+        let Seen(seen) = take looked else {
+            return Error(string.from("reader look did not return Seen"))
+        }
+        let (val_len, val_hash, faults) = match seen.value {
+            Ok(v) => v,
+            Error(e) => return Error("reader fetch failed: \(store.refusal_text(e))"),
+        }
+        let done_ns = if st.full_telemetry {
+            core.host.mono_ns(st.clock)
+        } else {
+            0u64
+        }
+        let reruns = if st.full_telemetry {
+            int.saturating_sub(cell.get(attempts), 1u64)
+        } else {
+            0u64
+        }
+        let pager_wait_ns = if st.full_telemetry {
+            int.saturating_sub(cell.get(last_enter), cell.get(first_enter))
+        } else {
+            0u64
+        }
+        let pin_fetch_ns = if st.full_telemetry {
+            int.saturating_sub(done_ns, cell.get(last_enter))
+        } else {
+            0u64
+        }
+        conn.send(
+            st.reps,
+            ReadReply(
+                op_idx: req.op_idx,
+                key: req.key,
+                val_len: val_len,
+                val_hash: val_hash,
+                dequeue_ns: dequeue_ns,
+                done_ns: done_ns,
+                pager_wait_ns: pager_wait_ns,
+                pin_fetch_ns: pin_fetch_ns,
+                faults: faults,
+                reruns: reruns,
+            ),
+        )
+            ?=> |_| string.from("reader reply channel closed")
+    }
+}
+
+type ReaderClientArgs: cross {
+    worker_id: u64,
+    readers: u64,
+    cfg: Config,
+    clock: Clock,
+    reqs: core.Client[ReadReq],
+    ready: core.Client[(core.Client[()], core.Client[ReadReply])],
+}
+
+type ReaderClientOut: cross {
+    digest: DigestAcc,
+    hits: u64,
+    misses: u64,
+    cold_frames: u64,
+    reruns: u64,
+    bytes_read: u64,
+    samples: List[ReadSample],
+}
+
+fn run_reader_client(take a: ReaderClientArgs) -> Result[ReaderClientOut, String] waits {
+    let (
+        take start_tx,
+        take start_rx,
+    ): (
+        core.Client[()],
+        Inbox[()],
+    ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("reader start conn failed")
+    let (
+        take rep_tx,
+        take rep_rx,
+    ): (
+        core.Client[ReadReply],
+        Inbox[ReadReply],
+    ) = conn.new(4u64, bytes 65536u64) ?=> |_| string.from("reader rep conn failed")
+    conn.send(a.ready, (take start_tx, take rep_tx)) ?=> |_| string.from("reader ready send failed")
+    let _ = conn.receive(start_rx) ?=> |_| string.from("reader client start cancelled")
+    let full = a.cfg.telemetry == Full
+    let mut acc = digest_zero()
+    let mut hits = 0u64
+    let mut misses = 0u64
+    let mut cold_frames = 0u64
+    let mut reruns = 0u64
+    let mut bytes_read = 0u64
+    let mut samples: List[ReadSample] = if full {
+        list.with_capacity(a.cfg.ops / a.readers + 1u64)
+    } else {
+        list.new()
+    }
+    let mut op_idx = a.worker_id
+    while op_idx < a.cfg.ops {
+        let key = trace_key(a.cfg, op_idx)
+        let submit_ns = if full {
+            core.host.mono_ns(a.clock)
+        } else {
+            0u64
+        }
+        conn.send(a.reqs, ReadReq(op_idx: op_idx, key: key, submit_ns: submit_ns))
+            ?=> |_| string.from("reader worker request channel closed")
+        let rep = conn.receive(rep_rx) ?=> |_| string.from("reader worker reply channel closed")
+        let reply_ns = if full {
+            core.host.mono_ns(a.clock)
+        } else {
+            0u64
+        }
+        digest_add(mut acc, op_digest(rep.op_idx, rep.key, rep.val_len, rep.val_hash))
+        bytes_read += rep.val_len
+        reruns += rep.reruns
+        if rep.faults > 0u64 {
+            misses += 1u64
+            cold_frames += rep.faults
+        } else {
+            hits += 1u64
+        }
+        if full {
+            list.push(
+                mut samples,
+                ReadSample(
+                    op_idx: rep.op_idx,
+                    worker: a.worker_id,
+                    key: rep.key,
+                    value_bytes: rep.val_len,
+                    submit_ns: submit_ns,
+                    dequeue_ns: rep.dequeue_ns,
+                    done_ns: rep.done_ns,
+                    reply_ns: reply_ns,
+                    pager_wait_ns: rep.pager_wait_ns,
+                    pin_fetch_ns: rep.pin_fetch_ns,
+                    faults: rep.faults,
+                    reruns: rep.reruns,
+                ),
+            )
+        }
+        op_idx += a.readers
+    }
+    Ok(ReaderClientOut(
+        digest: acc,
+        hits: hits,
+        misses: misses,
+        cold_frames: cold_frames,
+        reruns: reruns,
+        bytes_read: bytes_read,
+        samples: take samples,
+    ))
+}
+
+type WriterClientArgs: cross {
+    cfg: Config,
+    addr: Addr,
+    tasks: Tasks,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    ready: core.Client[(core.Client[()], core.Client[()])],
+}
+
+type WriterClientOut: cross {
+    commits: u64,
+    samples: List[CommitSample],
+}
+
+fn run_writer_client(take a: WriterClientArgs) -> Result[WriterClientOut, String] waits {
+    let keys = runner.client.entry_keys(code.describe(bench_place))
+        ?=> |_| string.from("writer entry_keys failed")
+    let callee = runner.client.transact_entry(code.describe(append_writer_log))
+    let mut cli = runner.client.client_at(
+        a.tasks,
+        runner.client.worker_cost(SocketWorkers),
+        a.net,
+        a.clock,
+        a.random,
+        keys,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        a.addr,
+        b"127.0.0.1",
+        runner.credential.Anonymous,
+        None,
+        15000u64,
+    )
+        ?=> |_| string.from("writer client_at connect failed")
+    let (
+        take start_tx,
+        take start_rx,
+    ): (
+        core.Client[()],
+        Inbox[()],
+    ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("writer start conn failed")
+    let (
+        take stop_tx,
+        take stop_rx,
+    ): (
+        core.Client[()],
+        Inbox[()],
+    ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("writer stop conn failed")
+    conn.send(a.ready, (take start_tx, take stop_tx))
+        ?=> |_| string.from("writer ready send failed")
+    let _ = conn.receive(start_rx) ?=> |_| string.from("writer start cancelled")
+    let full = a.cfg.telemetry == Full
+    let mut samples: List[CommitSample] = list.new()
+    let mut seq = 0u64
+    let mut stop_seen = false
+    loop {
+        if !stop_seen {
+            if let Ok(()) = conn.try_receive(stop_rx) {
+                stop_seen = true
+            }
+        }
+        if stop_seen && seq >= a.cfg.min_writer_commits {
+            break
+        }
+        seq += 1u64
+        let payload = make_writer_value(a.cfg.seed, seq, a.cfg.writer_bytes)
+        let expect_hash = std.check.xxh3(payload, 0u64, list.len(payload))
+        let submit_ns = if full {
+            core.host.mono_ns(a.clock)
+        } else {
+            0u64
+        }
+        let replied = runner.client.call(
+            mut cli,
+            callee,
+            WriteArg(seq: seq, payload: take payload),
+            30000u32,
+        )
+            ?=> |_| "writer call \(seq) transport failed"
+        let done_ns = if full {
+            core.host.mono_ns(a.clock)
+        } else {
+            0u64
+        }
+        let Returned(Ok(reply)) = replied.answer else {
+            return Error("writer call \(seq) did not return Ok")
+        }
+        if reply.seq != seq
+            || reply.payload_len != a.cfg.writer_bytes
+            || reply.hash != expect_hash {
+            return Error("writer call \(seq) reply mismatch")
+        }
+        if full {
+            list.push(
+                mut samples,
+                CommitSample(
+                    seq: seq,
+                    version: replied.version,
+                    payload_bytes: a.cfg.writer_bytes,
+                    submit_ns: submit_ns,
+                    done_ns: done_ns,
+                ),
+            )
+        }
+    }
+    runner.client.close(take cli)
+    Ok(WriterClientOut(commits: seq, samples: take samples))
+}
+
+fn run_place_task(
+    take made: runner.Activation[(), BenchTables],
+    take config: runner.PlaceConfig[(), BenchTables, (), ()],
+    take stop: Inbox[()],
+    take observer: runner.StatusObserver,
+) -> Result[runner.Ended, runner.StartError] waits {
+    let root = result.unwrap(runner.status_root())
+    runner.operate_sharded(take made, take config, take stop, root, take observer)
+}
+
+fn warm_resident_cache(
+    reader: store.Reader,
+    snap: store.Snapshot,
+    table: store.Table[u64, Bytes],
+    rows: u64,
+) -> Result[(), String] waits {
+    let mut k = 0u64
+    while k < rows {
+        let key = k
+        let looked = store.look_scoped(
+            reader,
+            snap,
+            Some(READ_STEPS),
+            scoped fn(tx: store.Tx) -> Result[u64, store.Error] {
+                let Some(v) = store.fetch(tx, table, key)? else {
+                    return Error(Missing("warmup row"))
+                }
+                Ok(list.len(v))
+            },
+        )
+            ?=> |e| "resident warmup failed at key \(key): \(store.refusal_text(e))"
+        let Seen(seen) = take looked else {
+            return Error(string.from("resident warmup did not return Seen"))
+        }
+        match seen.value {
+            Ok(_) => (),
+            Error(e) => return Error("resident warmup fetch failed: \(store.refusal_text(e))"),
+        }
+        k += 1u64
+    }
+    Ok(())
+}
+
+fn verify_reopen_durability(
+    tasks: Tasks,
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    cfg: Config,
+    commits: u64,
+) -> Result[bool, String] waits {
+    let settings = setup_settings(cfg)
+    let need = store.directory_writer_need(settings)
+    let opening = store.writer_opening(Directory, need + 16777216u64, settings)
+    let mut db = store.open(tasks, dir, clock, random, opening)
+        ?=> |e| "reopen failed: \(store.refusal_text(e))"
+    let mut decl = store.declare(db, Open) ?=> |e| "reopen declare failed: \(store.refusal_text(e))"
+    let tables = bench_schema(mut decl) ?=> |e| "reopen schema failed: \(store.refusal_text(e))"
+    let _ = store.seal(mut db, take decl) ?=> |e| "reopen seal failed: \(store.refusal_text(e))"
+    let rd = store.reader(db) ?=> |e| "reopen reader failed: \(store.refusal_text(e))"
+    let snap = store.snapshot(db)
+    let mut ok = true
+    for seq in 1u64 .. (commits + 1u64) {
+        let want_hash = writer_value_hash(cfg.seed, seq, cfg.writer_bytes)
+        let got = store.get(rd, snap, tables.writer_log, seq)
+            ?=> |e| "reopen writer_log read failed: \(store.refusal_text(e))"
+        match got {
+            Some(v) => {
+                let h = std.check.xxh3(v, 0u64, list.len(v))
+                if list.len(v) != cfg.writer_bytes || h != want_hash {
+                    ok = false
+                }
+            },
+            None => {
+                ok = false
+            },
+        }
+    }
+    let sample_keys: List[u64] = [0u64, cfg.hot_rows / 2u64, cfg.rows / 2u64, cfg.rows - 1u64]
+    for sk in sample_keys {
+        let want_h = bench_value_hash(cfg.seed, sk, cfg.value_bytes)
+        let got = store.get(rd, snap, tables.bench_data, sk)
+            ?=> |e| "reopen bench_data read failed: \(store.refusal_text(e))"
+        match got {
+            Some(v) => {
+                if list.len(v) != cfg.value_bytes
+                    || std.check.xxh3(v, 0u64, list.len(v)) != want_h {
+                    ok = false
+                }
+            },
+            None => {
+                ok = false
+            },
+        }
+    }
+    drop(take snap)
+    drop(take rd)
+    store.close(take db) ?=> |e| "reopen close failed: \(store.refusal_text(e))"
+    Ok(ok)
+}
+
+fn remove_if_present(root: Dir, name: String) -> Result[(), String] waits {
+    match std.dir.remove_all(root, name) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(_) => Error("failed to remove store directory \(name)"),
+    }
+}
+
+pub fn run_arm(
+    root_dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    telemetry: Telemetry,
+    cfg: Config,
+    arm: Arm,
+    readers: u64,
+    oracle: DigestAcc,
+) -> Result[RunReport, String] waits {
+    let setup_t0 = core.host.mono_ns(clock)
+    let mut sub_name = string.with_capacity(64u64)
+    let (store_dir, cleanup_name): (Dir, Option[String]) = if string.is_empty(cfg.dir_subdir) {
+        string.push(mut sub_name, "sts-\(arm_name(arm))-r\(readers)-")
+        let d = std.dir.create_temp(root_dir, mut sub_name)
+            ?=> |_| string.from("failed to create temp store directory")
+        (d, Some(clone(sub_name)))
+    } else {
+        let sub = "\(cfg.dir_subdir)/\(arm_name(arm))-r\(readers)-\(telemetry_name(cfg.telemetry))"
+        remove_if_present(root_dir, clone(sub))?
+        let d = std.dir.create_dir_all(root_dir, sub)
+            ?=> |_| "failed to create store directory \(sub)"
+        (d, Some(sub))
+    }
+
+    let tables = seed_store(tasks, store_dir, clock, random, cfg)?
+
+    let (settings, target_cache) = served_settings(cfg, arm, readers)
+    let (
+        wait_events,
+        wait_counts,
+        backing,
+    ): (
+        Option[Inbox[store.journal.WaitEvent]],
+        Option[Inbox[store.journal.WaitCounts]],
+        runner.Backing,
+    ) = if cfg.telemetry == Full {
+        let (
+            take trace,
+            take ev,
+            take cnt,
+        ) = store.journal.capture_wait(16384u64) ?=> |_| string.from("capture_wait failed")
+        (Some(take ev), Some(take cnt), runner.disk_backing_wait_trace(store_dir, take trace))
+    } else {
+        (None, None, runner.disk_backing(store_dir))
+    }
+
+    let mut session_sizes = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session_sizes.n_pool = WIRE_POOL_BYTES
+    let config: runner.PlaceConfig[
+        (),
+        BenchTables,
+        (),
+        (),
+    ] = runner.PlaceConfig(
+        backing: take backing,
+        sizes: settings,
+        selection: Reopen,
+        place: code.describe(bench_place),
+        n_place: N_PLACE_BYTES,
+        schema: code.describe(bench_schema),
+        session: session_sizes,
+        max_sessions: 4u64,
+        proxies: list.new(),
+        publisher_bytes: Some(PUBLISHER_BYTES),
+        listen: Network(std.net.localhost(0u16)),
+        net: net,
+        tasks: tasks,
+        clock: clock,
+        random: random,
+        telemetry: telemetry,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 5000u64),
+        wire: None,
+        grants: None,
+        triggers: None,
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let operate_need = runner.operate_task_bytes(config)
+        ?=> |_| string.from("operate_task_bytes failed")
+    let made = runner.activate(config)
+    let (
+        events_tx,
+        events_rx,
+    ): (
+        core.Client[runner.PlaceEvent],
+        Inbox[runner.PlaceEvent],
+    ) = conn.new(16u64, bytes 131072u64) ?=> |_| string.from("events conn failed")
+    let (
+        stopping,
+        halt,
+    ): (
+        core.Client[()],
+        Inbox[()],
+    ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("stop conn failed")
+    let (
+        _dial_tx,
+        dial_rx,
+    ): (
+        core.Client[std.wsock.Dialer],
+        Inbox[std.wsock.Dialer],
+    ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("dial conn failed")
+    let (
+        writer_tx,
+        writer_rx,
+    ): (Sender[runner.LiveWriter], Receiver[runner.LiveWriter]) = channel.new(1u64)
+    let place_task = task.spawn(
+        tasks,
+        bytes operate_need,
+        take made,
+        take config,
+        take halt,
+        runner.StatusObserver(
+            job: 1u64,
+            to: take events_tx,
+            dialing: take dial_rx,
+            writer: Some(take writer_tx),
+        ),
+        run_place_task,
+    )
+    let mut place_addr: Option[Addr] = None
+    loop {
+        let Ok(take ev) = conn.receive(events_rx) else {
+            return Error(string.from("Place exited before Ready"))
+        }
+        if let StatusChanged(_, image, _) = take ev {
+            let st = runner.status_of_image(image)
+            if let Ready = st.phase {
+                place_addr = st.addr
+                break
+            }
+        }
+    }
+    let Some(addr) = place_addr else {
+        return Error(string.from("Ready Place reported no listening address"))
+    }
+    let live_writer = channel.receive(writer_rx)
+        ?=> |_| string.from("Ready Place sent no LiveWriter")
+
+    let setup_t1 = core.host.mono_ns(clock)
+    let mut setup_ns = int.saturating_sub(setup_t1, setup_t0)
+
+    let capture_t0 = core.host.mono_ns(clock)
+    let pin_proof = runner.live_set_pin(live_writer, string.from("bench-read-base"))
+        ?=> |_| string.from("live_set_pin failed")
+    let mut opened_readers: List[(store.Reader, store.Snapshot)] = list.with_capacity(readers)
+    for _ in 0u64 .. readers {
+        let pair = runner.live_open_pin(
+            live_writer,
+            string.from("bench-read-base"),
+            Some(pin_proof.version),
+        )
+            ?=> |_| string.from("live_open_pin failed")
+        list.push(mut opened_readers, take pair)
+    }
+    let capture_t1 = core.host.mono_ns(clock)
+    let capture_ns = int.saturating_sub(capture_t1, capture_t0)
+
+    if arm == Resident {
+        let warm_t0 = core.host.mono_ns(clock)
+        warm_resident_cache(
+            opened_readers[0u64].0,
+            opened_readers[0u64].1,
+            tables.bench_data,
+            cfg.rows,
+        )?
+        let warm_t1 = core.host.mono_ns(clock)
+        setup_ns += int.saturating_sub(warm_t1, warm_t0)
+    }
+
+    let (packs_before, pack_bytes_before, ma_before, mb_before) = dir_state(store_dir)
+
+    let mut worker_tasks: List[Task[Result[(), String]]] = list.with_capacity(readers)
+    let mut client_tasks: List[Task[Result[ReaderClientOut, String]]] = list.with_capacity(readers)
+    let mut start_senders: List[core.Client[()]] = list.with_capacity(readers + 1u64)
+
+    let full_tel = cfg.telemetry == Full
+    let mut w_id = 0u64
+    while let Some((take rd, take snap)) = list.pop(mut opened_readers) {
+        let (
+            take req_tx,
+            take req_rx,
+        ): (
+            core.Client[ReadReq],
+            Inbox[ReadReq],
+        ) = conn.new(4u64, bytes 65536u64) ?=> |_| string.from("req conn failed")
+        let (
+            take r_ready_tx,
+            take r_ready_rx,
+        ): (
+            core.Client[(core.Client[()], core.Client[ReadReply])],
+            Inbox[(core.Client[()], core.Client[ReadReply])],
+        ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("reader ready conn failed")
+        let ct = task.spawn_unit(
+            tasks,
+            bytes CLIENT_UNIT_BYTES,
+            ReaderClientArgs(
+                worker_id: w_id,
+                readers: readers,
+                cfg: clone(cfg),
+                clock: clock,
+                reqs: take req_tx,
+                ready: take r_ready_tx,
+            ),
+            run_reader_client,
+        )
+        let (
+            take go_tx,
+            take rep_tx,
+        ) = conn.receive(r_ready_rx) ?=> |_| string.from("reader client failed before ready")
+        let wt = task.spawn(
+            tasks,
+            bytes READER_TASK_BYTES,
+            ReadWorkerState(
+                reader: take rd,
+                snap: take snap,
+                table: clone(tables.bench_data),
+                clock: clock,
+                full_telemetry: full_tel,
+                reqs: take req_rx,
+                reps: take rep_tx,
+            ),
+            run_reader_worker,
+        )
+        list.push(mut worker_tasks, take wt)
+        list.push(mut client_tasks, take ct)
+        list.push(mut start_senders, take go_tx)
+        w_id += 1u64
+    }
+
+    let (
+        take w_ready_tx,
+        take w_ready_rx,
+    ): (
+        core.Client[(core.Client[()], core.Client[()])],
+        Inbox[(core.Client[()], core.Client[()])],
+    ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("w_ready conn failed")
+    let writer_unit = task.spawn_unit(
+        tasks,
+        bytes CLIENT_UNIT_BYTES,
+        WriterClientArgs(
+            cfg: clone(cfg),
+            addr: addr,
+            tasks: tasks,
+            net: net,
+            clock: clock,
+            random: random,
+            ready: take w_ready_tx,
+        ),
+        run_writer_client,
+    )
+    let (
+        take w_go_tx,
+        take w_stop_tx,
+    ) = conn.receive(w_ready_rx) ?=> |_| string.from("writer client failed before ready")
+    list.push(mut start_senders, take w_go_tx)
+
+    let (
+        obs_stop_tx,
+        obs_task,
+    ): (Option[core.Client[()]], Option[Task[Result[(List[CutSpan], u64), String]]]) = if full_tel {
+        let (
+            take ready_tx,
+            take ready_rx,
+        ): (
+            core.Client[core.Client[()]],
+            Inbox[core.Client[()]],
+        ) = conn.new(1u64, bytes 0u64) ?=> |_| string.from("observer ready conn failed")
+        let t = task.spawn_unit(
+            tasks,
+            bytes OBSERVER_UNIT_BYTES,
+            CutObserverArgs(dir: store_dir, clock: clock, ready: take ready_tx),
+            run_cut_observer,
+        )
+        let take stop_tx = conn.receive(ready_rx)
+            ?=> |_| string.from("cut observer failed before ready")
+        (Some(take stop_tx), Some(take t))
+    } else {
+        (None, None)
+    }
+
+    let window_t0 = core.host.mono_ns(clock)
+    while let Some(take tx) = list.pop(mut start_senders) {
+        let _ = conn.send(tx, ())
+    }
+
+    let mut total_digest = digest_zero()
+    let mut total_hits = 0u64
+    let mut total_misses = 0u64
+    let mut total_cold_frames = 0u64
+    let mut total_reruns = 0u64
+    let mut total_bytes_read = 0u64
+    let mut all_read_samples: List[ReadSample] = list.new()
+    while let Some(take ct) = list.pop(mut client_tasks) {
+        let joined = task.join(take ct) ?=> |_| string.from("reader client unit panicked")
+        let res = joined?
+        total_digest = digest_merge(total_digest, res.digest)
+        total_hits += res.hits
+        total_misses += res.misses
+        total_cold_frames += res.cold_frames
+        total_reruns += res.reruns
+        total_bytes_read += res.bytes_read
+        for s in res.samples {
+            list.push(mut all_read_samples, s)
+        }
+    }
+    let read_end_ns = core.host.mono_ns(clock)
+    let _ = conn.send(w_stop_tx, ())
+
+    let writer_joined = task.join(take writer_unit)
+        ?=> |_| string.from("writer client unit panicked")
+    let WriterClientOut(commits: writer_commits, samples: take writer_samples) = writer_joined?
+    let writer_end_ns = core.host.mono_ns(clock)
+    let window_end_ns = order.max(read_end_ns, writer_end_ns)
+
+    let (
+        cut_spans,
+        observer_flips,
+    ): (List[CutSpan], u64) = match (take obs_stop_tx, take obs_task) {
+        (Some(take tx), Some(take t)) => {
+            let _ = conn.send(tx, ())
+            match task.join(take t) {
+                Ok(Ok(take pair)) => take pair,
+                _ => (list.new(), 0u64),
+            }
+        },
+        _ => (list.new(), 0u64),
+    }
+
+    let (packs_after, pack_bytes_after, ma_after, mb_after) = dir_state(store_dir)
+    let pack_delta = int.saturating_sub(packs_after, packs_before)
+    let manifest_changed = if ma_after != ma_before || mb_after != mb_before {
+        1u64
+    } else {
+        0u64
+    }
+    let cuts_completed = order.max(observer_flips, order.max(pack_delta, manifest_changed))
+
+    while let Some(take wt) = list.pop(mut worker_tasks) {
+        let joined = task.join(take wt) ?=> |_| string.from("reader worker task panicked")
+        joined?
+    }
+    let _ = runner.live_unpin(live_writer, string.from("bench-read-base"))
+    drop(take live_writer)
+    let _ = conn.send(stopping, ())
+    let ended = task.join(take place_task) ?=> |_| string.from("Place task panicked")
+    match ended {
+        Ok(Stopped(_)) => (),
+        Ok(_) => return Error(string.from("Place did not stop cleanly")),
+        Error(_) => return Error(string.from("Place returned StartError")),
+    }
+    drop(take events_rx)
+
+    let wait_summary = match (take wait_events, take wait_counts) {
+        (Some(take ev), Some(take cnt)) => summarize_wait_events(ev, cnt),
+        _ => zero_wait_summary(),
+    }
+
+    let verify_t0 = core.host.mono_ns(clock)
+    let writer_verified = verify_reopen_durability(
+        tasks,
+        store_dir,
+        clock,
+        random,
+        cfg,
+        writer_commits,
+    )?
+    let verify_t1 = core.host.mono_ns(clock)
+
+    if !cfg.keep_dir {
+        if let Some(name) = cleanup_name {
+            remove_if_present(root_dir, name)?
+        }
+    }
+
+    Ok(build_report(
+        cfg,
+        arm,
+        readers,
+        target_cache,
+        setup_ns,
+        capture_ns,
+        int.saturating_sub(window_end_ns, window_t0),
+        int.saturating_sub(read_end_ns, window_t0),
+        int.saturating_sub(writer_end_ns, window_t0),
+        int.saturating_sub(verify_t1, verify_t0),
+        total_hits,
+        total_misses,
+        total_cold_frames,
+        total_reruns,
+        total_bytes_read,
+        writer_commits,
+        cuts_completed,
+        packs_before,
+        packs_after,
+        pack_bytes_before,
+        pack_bytes_after,
+        wait_summary,
+        total_digest,
+        oracle,
+        writer_verified,
+        take all_read_samples,
+        take writer_samples,
+        take cut_spans,
+    ))
+}

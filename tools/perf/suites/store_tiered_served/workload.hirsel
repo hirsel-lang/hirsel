@@ -1,0 +1,384 @@
+pub type Arm: key + shareable + cross = Resident | Tiered
+
+pub type TelemetryMode: key + shareable + cross = Full | Minimal
+
+pub type RunMode: key + shareable + cross = Single(Arm) | Pair | Matrix | CompareTelemetry
+
+pub type Config: shareable + cross {
+    mode: RunMode,
+    readers: u64,
+    rows: u64,
+    ops: u64,
+    hot_rows: u64,
+    hot_pct: u64,
+    value_bytes: u64,
+    tiered_cache_bytes: u64,
+    resident_cache_bytes: u64,
+    checkpoint_bytes: u64,
+    writer_bytes: u64,
+    min_writer_commits: u64,
+    seed: u64,
+    compress: bool,
+    telemetry: TelemetryMode,
+    dir_subdir: String,
+    keep_dir: bool,
+    json_out: Option[String],
+    samples_out: Option[String],
+}
+
+pub type DigestAcc: key + shareable + cross {
+    xor_acc: u64,
+    sum_acc: u64,
+}
+
+pub fn arm_name(arm: Arm) -> String {
+    match arm {
+        Resident => string.from("resident"),
+        Tiered => string.from("tiered"),
+    }
+}
+
+pub fn telemetry_name(mode: TelemetryMode) -> String {
+    match mode {
+        Full => string.from("full"),
+        Minimal => string.from("minimal"),
+    }
+}
+
+pub fn default_config() -> Config {
+    Config(
+        mode: Pair,
+        readers: 8u64,
+        rows: 65536u64,
+        ops: 16384u64,
+        hot_rows: 512u64,
+        hot_pct: 45u64,
+        value_bytes: 512u64,
+        tiered_cache_bytes: 4194304u64,
+        resident_cache_bytes: 134217728u64,
+        checkpoint_bytes: 262144u64,
+        writer_bytes: 16384u64,
+        min_writer_commits: 48u64,
+        seed: 20261225u64,
+        compress: true,
+        telemetry: Full,
+        dir_subdir: string.new(),
+        keep_dir: false,
+        json_out: None,
+        samples_out: None,
+    )
+}
+
+pub fn smoke_config() -> Config {
+    Config(
+        mode: Pair,
+        readers: 8u64,
+        rows: 4096u64,
+        ops: 512u64,
+        hot_rows: 128u64,
+        hot_pct: 45u64,
+        value_bytes: 512u64,
+        tiered_cache_bytes: 393216u64,
+        resident_cache_bytes: 16777216u64,
+        checkpoint_bytes: 65536u64,
+        writer_bytes: 8192u64,
+        min_writer_commits: 20u64,
+        seed: 20261225u64,
+        compress: true,
+        telemetry: Full,
+        dir_subdir: string.new(),
+        keep_dir: false,
+        json_out: None,
+        samples_out: None,
+    )
+}
+
+pub fn splitmix64(x: u64) -> u64 {
+    let mut z = int.wrapping_add(x, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+pub fn make_bench_value(seed: u64, key: u64, value_bytes: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(value_bytes)
+    let structured_bytes = value_bytes / 2u64
+    let tag_word = splitmix64(seed ^ int.wrapping_mul(key + 1u64, 0x517cc1b727220a95u64))
+    let mut off = 0u64
+    while off < value_bytes {
+        let word = if off < structured_bytes {
+            tag_word ^ ((off / 64u64) & 0xffu64)
+        } else {
+            splitmix64(tag_word ^ int.wrapping_mul(off + 1u64, 0x9e3779b97f4a7c15u64))
+        }
+        let rem = value_bytes - off
+        let take_n = order.min(8u64, rem)
+        for b in 0u64 .. take_n {
+            let byte: u8 = int.narrow((word >> (b * 8u64)) & 0xffu64)
+            list.push(mut out, byte)
+        }
+        off += take_n
+    }
+    take out
+}
+
+pub fn bench_value_hash(seed: u64, key: u64, value_bytes: u64) -> u64 {
+    let v = make_bench_value(seed, key, value_bytes)
+    std.check.xxh3(v, 0u64, list.len(v))
+}
+
+pub fn make_writer_value(seed: u64, seq: u64, writer_bytes: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(writer_bytes)
+    let tag = splitmix64(seed ^ int.wrapping_mul(seq, 0xd1b54a32d192ed03u64))
+    let mut off = 0u64
+    while off < writer_bytes {
+        let word = splitmix64(tag ^ (off / 8u64))
+        let rem = writer_bytes - off
+        let take_n = order.min(8u64, rem)
+        for b in 0u64 .. take_n {
+            let byte: u8 = int.narrow((word >> (b * 8u64)) & 0xffu64)
+            list.push(mut out, byte)
+        }
+        off += take_n
+    }
+    take out
+}
+
+pub fn writer_value_hash(seed: u64, seq: u64, writer_bytes: u64) -> u64 {
+    let v = make_writer_value(seed, seq, writer_bytes)
+    std.check.xxh3(v, 0u64, list.len(v))
+}
+
+pub fn trace_key(cfg: Config, op_idx: u64) -> u64 {
+    let h = splitmix64(cfg.seed ^ int.wrapping_mul(op_idx + 1u64, 0x9e3779b97f4a7c15u64))
+    let epoch = order.max(64u64, cfg.ops / 8u64)
+    let slice = (op_idx / epoch) % 8u64
+    if slice == 4u64 || (h % 100u64) < cfg.hot_pct {
+        splitmix64(h ^ 0x517cc1b727220a95u64) % cfg.hot_rows
+    } else {
+        splitmix64(h ^ 0x94d049bb133111ebu64) % cfg.rows
+    }
+}
+
+pub fn op_digest(op_idx: u64, key: u64, val_len: u64, val_hash: u64) -> u64 {
+    splitmix64(
+        int.wrapping_add(op_idx, 1u64)
+            ^ splitmix64(key)
+            ^ splitmix64(val_len)
+            ^ splitmix64(val_hash),
+    )
+}
+
+pub fn digest_zero() -> DigestAcc {
+    DigestAcc(xor_acc: 0u64, sum_acc: 0u64)
+}
+
+pub fn digest_add(mut acc: DigestAcc, item: u64) {
+    acc.xor_acc = acc.xor_acc ^ item
+    acc.sum_acc = int.wrapping_add(acc.sum_acc, item)
+}
+
+pub fn digest_merge(a: DigestAcc, b: DigestAcc) -> DigestAcc {
+    DigestAcc(xor_acc: a.xor_acc ^ b.xor_acc, sum_acc: int.wrapping_add(a.sum_acc, b.sum_acc))
+}
+
+pub fn oracle_read_digest(cfg: Config) -> DigestAcc {
+    let mut cache: Map[u64, u64] = map.new()
+    let mut acc = digest_zero()
+    for op_idx in 0u64 .. cfg.ops {
+        let key = trace_key(cfg, op_idx)
+        let vh = match map.get(cache, key) {
+            Some(h) => h,
+            None => {
+                let h = bench_value_hash(cfg.seed, key, cfg.value_bytes)
+                map.insert(mut cache, key, h)
+                h
+            },
+        }
+        digest_add(mut acc, op_digest(op_idx, key, cfg.value_bytes, vh))
+    }
+    acc
+}
+
+fn parse_u64_flag(flag: String, raw: String) -> Result[u64, String] {
+    let parsed: Result[u64, ParseError] = int.parse(raw)
+    Ok(parsed ?=> |_| "invalid integer for \(flag): \(raw)")
+}
+
+fn parse_bool_flag(flag: String, raw: String) -> Result[bool, String] {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Error("invalid bool for \(flag): \(raw)"),
+    }
+}
+
+pub fn parse_args(argv: Args) -> Result[Config, String] {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        if let Some(w) = args.get(argv, i) {
+            list.push(mut words, clone(w))
+        }
+    }
+    let mut is_smoke = false
+    for w in words {
+        if w == "--smoke" {
+            is_smoke = true
+        }
+    }
+    let mut cfg = if is_smoke {
+        smoke_config()
+    } else {
+        default_config()
+    }
+    let mut i = 0u64
+    let n = list.len(words)
+    while i < n {
+        let flag = clone(words[i])
+        match flag {
+            "--smoke" => {
+                i += 1u64
+            },
+            "--keep-dir" => {
+                cfg.keep_dir = true
+                i += 1u64
+            },
+            "--mode"
+                | "--readers"
+                | "--rows"
+                | "--ops"
+                | "--hot-rows"
+                | "--hot-pct"
+                | "--value-bytes"
+                | "--cache-bytes"
+                | "--resident-cache-bytes"
+                | "--checkpoint-bytes"
+                | "--writer-bytes"
+                | "--min-writer-commits"
+                | "--seed"
+                | "--compress"
+                | "--telemetry"
+                | "--dir"
+                | "--json-out"
+                | "--samples-out" => {
+                if i + 1u64 >= n {
+                    return Error("missing value for \(flag)")
+                }
+                let val = clone(words[i + 1u64])
+                i += 2u64
+                match flag {
+                    "--mode" => match val {
+                        "resident" => {
+                            cfg.mode = Single(Resident)
+                        },
+                        "tiered" => {
+                            cfg.mode = Single(Tiered)
+                        },
+                        "pair" => {
+                            cfg.mode = Pair
+                        },
+                        "matrix" => {
+                            cfg.mode = Matrix
+                        },
+                        "compare-telemetry" => {
+                            cfg.mode = CompareTelemetry
+                        },
+                        _ => return Error("unknown --mode: \(val)"),
+                    },
+                    "--readers" => {
+                        cfg.readers = parse_u64_flag(flag, val)?
+                    },
+                    "--rows" => {
+                        cfg.rows = parse_u64_flag(flag, val)?
+                    },
+                    "--ops" => {
+                        cfg.ops = parse_u64_flag(flag, val)?
+                    },
+                    "--hot-rows" => {
+                        cfg.hot_rows = parse_u64_flag(flag, val)?
+                    },
+                    "--hot-pct" => {
+                        cfg.hot_pct = parse_u64_flag(flag, val)?
+                    },
+                    "--value-bytes" => {
+                        cfg.value_bytes = parse_u64_flag(flag, val)?
+                    },
+                    "--cache-bytes" => {
+                        cfg.tiered_cache_bytes = parse_u64_flag(flag, val)?
+                    },
+                    "--resident-cache-bytes" => {
+                        cfg.resident_cache_bytes = parse_u64_flag(flag, val)?
+                    },
+                    "--checkpoint-bytes" => {
+                        cfg.checkpoint_bytes = parse_u64_flag(flag, val)?
+                    },
+                    "--writer-bytes" => {
+                        cfg.writer_bytes = parse_u64_flag(flag, val)?
+                    },
+                    "--min-writer-commits" => {
+                        cfg.min_writer_commits = parse_u64_flag(flag, val)?
+                    },
+                    "--seed" => {
+                        cfg.seed = parse_u64_flag(flag, val)?
+                    },
+                    "--compress" => {
+                        cfg.compress = parse_bool_flag(flag, val)?
+                    },
+                    "--telemetry" => match val {
+                        "full" => {
+                            cfg.telemetry = Full
+                        },
+                        "minimal" => {
+                            cfg.telemetry = Minimal
+                        },
+                        _ => return Error("unknown --telemetry: \(val)"),
+                    },
+                    "--dir" => {
+                        cfg.dir_subdir = take val
+                    },
+                    "--json-out" => {
+                        cfg.json_out = Some(take val)
+                    },
+                    "--samples-out" => {
+                        cfg.samples_out = Some(take val)
+                    },
+                    _ => (),
+                }
+            },
+            _ => return Error("unknown flag: \(flag)"),
+        }
+    }
+    validate_config(cfg)?;
+    Ok(take cfg)
+}
+
+pub fn validate_config(cfg: Config) -> Result[(), String] {
+    if cfg.readers == 0u64 || cfg.readers > 64u64 {
+        return Error("readers must be in 1..=64")
+    }
+    if cfg.rows < 64u64 {
+        return Error("rows must be >= 64")
+    }
+    if cfg.ops == 0u64 {
+        return Error("ops must be > 0")
+    }
+    if cfg.hot_rows == 0u64 || cfg.hot_rows > cfg.rows {
+        return Error("hot-rows must be in 1..=rows")
+    }
+    if cfg.hot_pct > 100u64 {
+        return Error("hot-pct must be <= 100")
+    }
+    if cfg.value_bytes < 16u64 || cfg.value_bytes > 1000u64 {
+        return Error("value-bytes must be in 16..=1000 (inline Tiered leaf rows)")
+    }
+    if cfg.tiered_cache_bytes < 65536u64 || cfg.resident_cache_bytes < cfg.tiered_cache_bytes {
+        return Error("invalid cache sizes")
+    }
+    if cfg.checkpoint_bytes < 16384u64 {
+        return Error("checkpoint-bytes must be >= 16384")
+    }
+    if cfg.writer_bytes < 64u64 || cfg.writer_bytes > 49152u64 {
+        return Error("writer-bytes must be in 64..=49152")
+    }
+    Ok(())
+}
