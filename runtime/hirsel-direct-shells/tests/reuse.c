@@ -888,6 +888,55 @@ static void freed_by_another_task(Context *ctx) {
     assert(mapped_pages() < pages + 200);
 }
 
+static uint8_t tree_node(Context *ctx, void *result, void *input) {
+    Word depth = *(Word *)input;
+    if (!depth) {
+        HirselCoreAllocation a = hirsel_core_alloc(ctx, NULL, 64, 8, 64, false, 0);
+        assert(a.pointer);
+        *(Word *)a.pointer = 1;
+        Word v = *(Word *)a.pointer;
+        hirsel_core_free(a.pointer, 64);
+        *(Word *)result = v;
+        return 0;
+    }
+    Word next = depth - 1;
+    Word sub = (((Word)1 << depth) - 1) * 1024;
+    HirselCoreTask *left = spawn_limited(ctx, tree_node, next, sub);
+    HirselCoreTask *right = spawn_limited(ctx, tree_node, next, sub);
+    *(Word *)result = join(ctx, left) + join(ctx, right);
+    return 0;
+}
+
+static uint8_t deep_tree_slab_reuse(Context *ctx, const HirselCoreProcessConfig *cfg,
+                                    HirselCoreMainResult *out) {
+    assert(cfg && out);
+    enum { Depth = 9, Warm = 3, Rounds = 4 };
+    Word room = remaining(ctx);
+    Word expected = (Word)1 << Depth;
+    Word sub = (((Word)1 << (Depth + 1)) - 1) * 1024;
+    for (unsigned w = 0; w < Warm; ++w) {
+        assert(join(ctx, spawn_limited(ctx, tree_node, Depth, sub)) == expected);
+    }
+    hirsel_core_refunds_drain(ctx);
+    assert(remaining(ctx) == room);
+    Word pages = mapped_pages();
+    long faults = 1;
+    for (unsigned w = 0; w < fault_windows && faults; ++w) {
+        struct rusage ru0, ru1;
+        assert(!getrusage(RUSAGE_SELF, &ru0));
+        for (unsigned r = 0; r < Rounds; ++r) {
+            assert(join(ctx, spawn_limited(ctx, tree_node, Depth, sub)) == expected);
+        }
+        assert(!getrusage(RUSAGE_SELF, &ru1));
+        faults = ru1.ru_minflt - ru0.ru_minflt;
+    }
+    hirsel_core_refunds_drain(ctx);
+    assert(remaining(ctx) == room);
+    assert(faults == 0);
+    assert(mapped_pages() < pages + 64);
+    return 0;
+}
+
 static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
     assert(cfg && out);
     assert(join(ctx, spawn(ctx, request, 0)) == 1);
@@ -973,4 +1022,5 @@ int main(int argc, char **argv) {
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
     HirselCoreOsConfig parent = {.root_limit = 32UL << 20};
     assert(!hirsel_core_os_run_with_sources(&parent, NULL, NULL, completed_reservations));
+    assert(!hirsel_core_os_run_with_sources(&parent, NULL, NULL, deep_tree_slab_reuse));
 }
