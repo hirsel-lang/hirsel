@@ -385,48 +385,26 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, store.Error] wai
                 }
                 let _ = channel.send(answers, take outcome)
             },
-            Ok(
-                NewForkLinks(
-                    role,
-                    take names,
-                    take pool_names,
-                    take pool,
-                    take cut,
-                    take place,
-                    take code,
-                    take answers,
-                ),
-            ) => {
-                let served = stream_serve_fork(
-                    mut s,
-                    role,
-                    take names,
-                    take pool_names,
-                    take pool,
-                    take cut,
-                    take place,
-                    take code,
-                )
+            Ok(NewForkLinks(take serve, take answers)) => {
+                let served = stream_serve_fork(mut s, take serve)
                 let _ = channel.send(answers, take served)
             },
             Ok(DrainForkPlace(place, take answers)) => {
-                if let Some(mut f) = s.fork {
-                    if f.writer_place == Some(place) {
-                        f.phase = fork_begin_ending(f.phase)
+                if let Some(f) = s.fork {
+                    if fork_writer_place(f) == Some(place) {
+                        s.fork = Some(fork_begin_ending(f))
                     }
                 }
                 stream_sync_fork_links(mut s)
-                let drained = match view s.fork {
-                    Some(f) => f.writer_place != Some(place),
+                let drained = match s.fork {
+                    Some(f) => fork_writer_place(f) != Some(place),
                     None => true,
                 }
                 let _ = channel.send(answers, drained)
             },
             Ok(EndForkLinks(take answers)) => {
-                if let Some(take running) = replace(mut s.fork, None) {
-                    let mut f = take running
-                    f.phase = fork_begin_ending(f.phase)
-                    s.fork = Some(take f)
+                if let Some(f) = s.fork {
+                    s.fork = Some(fork_begin_ending(f))
                 }
                 stream_sync_fork_links(mut s)
                 let _ = channel.send(answers, ())
@@ -1377,35 +1355,36 @@ const FORK_NAME_BYTES: u64 = 1024
 
 type ClosingLink: shareable = EndPending(s3.LinkId) | EndSent(s3.LinkId)
 
-type ForkActiveLinks: shareable {
-    place: s3.LinkId,
-    code: Option[s3.LinkId],
-    until_ns: u64
+type ForkActiveLinks: shareable =
+    ActiveFound(place: u64, link: s3.LinkId, until_ns: u64)
+    | ActiveRead(place: s3.LinkId, code: s3.LinkId, until_ns: u64)
+
+type ForkEndingLinks: shareable =
+    EndingFound(place: u64, link: ClosingLink)
+    | EndingRead(place: ClosingLink, code: ClosingLink)
+    | EndingOrphan(link: ClosingLink)
+
+type ForkTransfer: shareable = ForkActive(ForkActiveLinks) | ForkEnding(ForkEndingLinks)
+
+pub type ForkLinkGrants: send =
+    FoundGrants(place: s3.LinkTerms)
+    | ReadGrants(place: s3.LinkTerms, code: s3.LinkTerms)
+
+fn fork_writer_place(f: ForkTransfer) -> Option[u64] noalloc {
+    match f {
+        ForkActive(ActiveFound(place, ..)) | ForkEnding(EndingFound(place, ..)) => Some(place),
+        _ => None,
+    }
 }
 
-type ForkEndingLinks: shareable {
-    place: ClosingLink,
-    code: Option[ClosingLink]
-}
-
-type ForkPhase: shareable = ForkActive(ForkActiveLinks) | ForkEnding(ForkEndingLinks)
-
-type ForkTransfer {
-    writer_place: Option[u64],
-    phase: ForkPhase
-}
-
-fn fork_begin_ending(phase: ForkPhase) -> ForkPhase noalloc {
-    match phase {
+fn fork_begin_ending(f: ForkTransfer) -> ForkTransfer noalloc {
+    match f {
         ForkActive(
-            active,
-        ) => ForkEnding(ForkEndingLinks(
-            place: EndPending(active.place),
-            code: match active.code {
-                Some(link) => Some(EndPending(link)),
-                None => None,
-            },
-        )),
+            ActiveFound(place, link, ..),
+        ) => ForkEnding(EndingFound(place, link: EndPending(link))),
+        ForkActive(
+            ActiveRead(place, code, ..),
+        ) => ForkEnding(EndingRead(place: EndPending(place), code: EndPending(code))),
         ForkEnding(ending) => ForkEnding(ending),
     }
 }
@@ -1460,6 +1439,13 @@ fn fork_root(home: String, take tail: String) -> String {
     take root
 }
 
+fn fork_place_root(home: String, place: u64) -> String {
+    let mut tail = string.from("place/")
+    string.push(mut tail, "\(place)")
+    string.push_char(mut tail, '/')
+    fork_root(home, take tail)
+}
+
 fn fork_ops(take ops: List[s3.Operation]) -> s3.LinkOps {
     s3.link_ops(ops)
 }
@@ -1489,148 +1475,106 @@ fn fork_sorted_keys(take names: List[String]) -> Option[List[String]] {
     Some(take keys)
 }
 
-pub fn fork_link_terms(
+fn fork_check_pool_root(
+    root: String,
+    stream_root: String,
+    place_root: String,
+    code_root: String,
+) -> Result[(), store.ForkLinkRefusal] {
+    if string.byte_len(root) == 0 || !string.ends_with(root, "/") {
+        return Error(ForkMalformed)
+    }
+    if stream_overlaps(root, stream_root)
+        || stream_overlaps(root, place_root)
+        || stream_overlaps(root, code_root) {
+        return Error(ForkOverlap)
+    }
+    Ok(())
+}
+
+fn fork_names_bytes(names: List[String]) -> u64 {
+    let mut total = 0u64
+    for name in names {
+        total += string.byte_len(name)
+    }
+    total
+}
+
+fn fork_found_terms(
     home: String,
     stream_root: String,
-    role: store.ForkRole,
-    take names: List[String],
-    take pool_names: List[String],
-    take pool: Option[String],
-    take cut: Option[(String, List[String])],
-) -> Result[(s3.LinkTerms, Option[s3.LinkTerms]), store.ForkLinkRefusal] {
-    let (place, found) = match role {
-        RoleRead(n) | RolePlan(n) if n != 0 => (Some(n), false),
-        RoleFound(n) if n != 0 => (Some(n), true),
-        RoleCutPlan => (None, false),
-        _ => return Error(ForkMalformed),
-    }
-    let pooled = list.len(pool_names) != 0
-    if option.is_none(place) != option.is_some(cut)
-        || list.len(names) == 0
-        || (pooled && (!found || option.is_none(pool))) {
+    place: u64,
+    take place_keys: List[String],
+    take pool: Option[store.ForkPoolGrant],
+) -> Result[s3.LinkTerms, store.ForkLinkRefusal] {
+    if place == 0 || list.len(place_keys) == 0 {
         return Error(ForkMalformed)
     }
-    let Some(count) = int.checked_add(list.len(names), list.len(pool_names)) else {
+    let pool_len = match view pool {
+        Some(grant) => list.len(grant.keys),
+        None => 0u64,
+    }
+    let Some(count) = int.checked_add(list.len(place_keys), pool_len) else {
         return Error(ForkTooLarge)
     }
-    let cut_count = match view cut {
-        None => 0u64,
-        Some((root, leaves)) => {
-            if option.is_none(pool)
-                || list.len(leaves) == 0
-                || root == ""
-                || !string.ends_with(root, "/") {
-                return Error(ForkMalformed)
-            }
-            for i in 0 .. list.len(leaves) {
-                let name = leaves[i]
-                if !fork_name_canonical(name)
-                    || string.contains(name, "/")
-                    || (
-                        i != 0
-                            && list.compare_bytes(
-                                string.as_bytes(leaves[i - 1]),
-                                string.as_bytes(name),
-                            )
-                                != Less
-                    ) {
+    if count > s3.LINK_KEYS_MAX {
+        return Error(ForkTooLarge)
+    }
+    let Some(take keys) = fork_sorted_keys(take place_keys) else {
+        return Error(ForkMalformed)
+    }
+    let checked_pool: Option[(String, List[String])] = match take pool {
+        None => None,
+        Some(store.ForkPoolGrant(root: take root, keys: take raw_pool_keys)) => {
+            if list.len(raw_pool_keys) == 0 {
+                Some((take root, list.new()))
+            } else {
+                let Some(take sorted_pool) = fork_sorted_keys(take raw_pool_keys) else {
                     return Error(ForkMalformed)
                 }
+                Some((take root, take sorted_pool))
             }
-            list.len(leaves)
         },
     }
-    if count > s3.LINK_KEYS_MAX || cut_count > s3.LINK_KEYS_MAX - count {
-        return Error(ForkTooLarge)
-    }
-    let Some(take keys) = fork_sorted_keys(take names) else {
-        return Error(ForkMalformed)
-    }
-    let Some(take pool_keys) = fork_sorted_keys(take pool_names) else {
-        return Error(ForkMalformed)
-    }
-    // Canonical names are at most 1,024 bytes and number at most LINK_KEYS_MAX.
-    let mut named_bytes = 0u64
-    for name in keys {
-        named_bytes += string.byte_len(name)
-    }
-    for name in pool_keys {
-        named_bytes += string.byte_len(name)
-    }
-    if let Some((_, leaves)) = view cut {
-        for name in leaves {
-            named_bytes += string.byte_len(name)
-        }
+    let mut named_bytes = fork_names_bytes(keys)
+    if let Some((_, pool_keys)) = view checked_pool {
+        named_bytes += fork_names_bytes(pool_keys)
     }
     if named_bytes > FORK_TERMS_BYTES {
         return Error(ForkTooLarge)
     }
-    let (place_root, staged) = match take cut {
-        Some((take root, take leaves)) => (take root, take leaves),
-        None => {
-            let mut tail = string.from("place/")
-            string.push(mut tail, "\(option.unwrap(place))")
-            string.push_char(mut tail, '/')
-            (fork_root(home, take tail), list.new())
-        },
-    }
+    let place_root = fork_place_root(home, place)
     let code_root = fork_root(home, string.from("code/objects/"))
-    if stream_overlaps(place_root, stream_root)
-        || stream_overlaps(place_root, code_root)
-        || (!found && stream_overlaps(code_root, stream_root)) {
+    if stream_overlaps(place_root, stream_root) || stream_overlaps(place_root, code_root) {
         return Error(ForkOverlap)
     }
-    if let Some(root) = view pool {
-        if string.byte_len(root) == 0 || !string.ends_with(root, "/") {
-            return Error(ForkMalformed)
-        }
-        if stream_overlaps(root, stream_root)
-            || stream_overlaps(root, place_root)
-            || stream_overlaps(root, code_root) {
-            return Error(ForkOverlap)
-        }
+    if let Some((root, _)) = view checked_pool {
+        fork_check_pool_root(root, stream_root, place_root, code_root)?
     }
-    let reads = fork_ops([S3Fetch, S3FetchRange, S3FetchChanged, S3Head])
-    let (place_grant, code_grant) = if found {
-        let writes = fork_ops([
-            S3Fetch,
-            S3FetchRange,
-            S3FetchChanged,
-            S3Head,
-            S3PutConditional,
-            S3PutIf,
-            S3Upload,
-            S3Part,
-            S3CompleteConditional,
-            S3Abort,
-        ])
-        let grant = s3.LinkGrant(
+    let writes = fork_ops([
+        S3Fetch,
+        S3FetchRange,
+        S3FetchChanged,
+        S3Head,
+        S3PutConditional,
+        S3PutIf,
+        S3Upload,
+        S3Part,
+        S3CompleteConditional,
+        S3Abort,
+    ])
+    let mut place_grants: List[
+        s3.LinkGrant,
+    ] = [
+        s3.LinkGrant(
             root: take place_root,
             any: fork_ops([S3ListObjects, S3ListUploads]),
             named: writes,
             keys: take keys,
-        )
-        let no_code: Option[s3.LinkGrant] = None
-        (take grant, take no_code)
-    } else {
-        let place = if list.len(staged) != 0 {
-            s3.LinkGrant(root: take place_root, any: 0, named: reads, keys: take staged)
-        } else {
-            s3.LinkGrant(root: take place_root, any: reads, named: 0, keys: list.new())
-        }
-        let code = s3.LinkGrant(root: take code_root, any: 0, named: reads, keys: take keys)
-        (take place, Some(take code))
-    }
-    // The place grant stays first: `stream_serve_fork` reads its root.
-    let mut place_grants: List[s3.LinkGrant] = [take place_grant]
-    if let Some(take root) = take pool {
-        if !found {
-            list.push(
-                mut place_grants,
-                s3.LinkGrant(root: take root, any: reads, named: 0, keys: list.new()),
-            )
-        } else if list.len(pool_keys) != 0 {
-            // A founder never lists the pool and never replaces a pack.
+        ),
+    ]
+    if let Some((take root, take pool_keys)) = take checked_pool {
+        if list.len(pool_keys) != 0 {
             let creates = fork_ops([
                 S3Fetch,
                 S3FetchRange,
@@ -1648,18 +1592,111 @@ pub fn fork_link_terms(
             )
         }
     }
-    // A fork link never pins a lane: its requests ride ordinary lanes.
     let place_terms = s3.LinkTerms(grants: take place_grants, pin_ns: 0)
-    let code_terms = match take code_grant {
-        Some(take grant) => Some(s3.LinkTerms(grants: [take grant], pin_ns: 0)),
-        None => None,
+    match s3.link_terms_bytes(place_terms) {
+        Some(total) if total <= FORK_TERMS_BYTES => Ok(take place_terms),
+        _ => Error(ForkTooLarge),
     }
-    let mut charged = s3.link_terms_bytes(place_terms)
-    if let Some(terms) = code_terms {
-        charged = match (charged, s3.link_terms_bytes(terms)) {
-            (Some(a), Some(b)) => int.checked_add(a, b),
-            _ => None,
-        }
+}
+
+fn fork_read_terms(
+    home: String,
+    stream_root: String,
+    take target: ForkReadTarget,
+    take code_keys: List[String],
+) -> Result[(s3.LinkTerms, s3.LinkTerms), store.ForkLinkRefusal] {
+    if list.len(code_keys) == 0 {
+        return Error(ForkMalformed)
+    }
+    let code_count = list.len(code_keys)
+    let cut_count = match view target {
+        ReadPlace(place, ..) => {
+            if place == 0 {
+                return Error(ForkMalformed)
+            }
+            0u64
+        },
+        ReadCut(cut, ..) => {
+            if list.len(cut.leaves) == 0 || cut.root == "" || !string.ends_with(cut.root, "/") {
+                return Error(ForkMalformed)
+            }
+            for i in 0 .. list.len(cut.leaves) {
+                let name = cut.leaves[i]
+                if !fork_name_canonical(name)
+                    || string.contains(name, "/")
+                    || (
+                        i != 0
+                            && list.compare_bytes(
+                                string.as_bytes(cut.leaves[i - 1]),
+                                string.as_bytes(name),
+                            )
+                                != Less
+                    ) {
+                    return Error(ForkMalformed)
+                }
+            }
+            list.len(cut.leaves)
+        },
+    }
+    if code_count > s3.LINK_KEYS_MAX || cut_count > s3.LINK_KEYS_MAX - code_count {
+        return Error(ForkTooLarge)
+    }
+    let Some(take keys) = fork_sorted_keys(take code_keys) else {
+        return Error(ForkMalformed)
+    }
+    let mut named_bytes = fork_names_bytes(keys)
+    if let ReadCut(cut, ..) = view target {
+        named_bytes += fork_names_bytes(cut.leaves)
+    }
+    if named_bytes > FORK_TERMS_BYTES {
+        return Error(ForkTooLarge)
+    }
+    let code_root = fork_root(home, string.from("code/objects/"))
+    let reads = fork_ops([S3Fetch, S3FetchRange, S3FetchChanged, S3Head])
+    let (take place_grant, take pool) = match take target {
+        ReadPlace(place, pool: take pool) => {
+            let place_root = fork_place_root(home, place)
+            if stream_overlaps(place_root, stream_root)
+                || stream_overlaps(place_root, code_root)
+                || stream_overlaps(code_root, stream_root) {
+                return Error(ForkOverlap)
+            }
+            if let Some(root) = view pool {
+                fork_check_pool_root(root, stream_root, place_root, code_root)?
+            }
+            (s3.LinkGrant(root: take place_root, any: reads, named: 0, keys: list.new()), take pool)
+        },
+        ReadCut(
+            pool: take pool,
+            cut: store.ForkCutGrant(root: take place_root, leaves: take leaves),
+        ) => {
+            if stream_overlaps(place_root, stream_root)
+                || stream_overlaps(place_root, code_root)
+                || stream_overlaps(code_root, stream_root) {
+                return Error(ForkOverlap)
+            }
+            fork_check_pool_root(pool, stream_root, place_root, code_root)?
+            (
+                s3.LinkGrant(root: take place_root, any: 0, named: reads, keys: take leaves),
+                Some(take pool),
+            )
+        },
+    }
+    let mut place_grants: List[s3.LinkGrant] = [take place_grant]
+    if let Some(take root) = take pool {
+        list.push(
+            mut place_grants,
+            s3.LinkGrant(root: take root, any: reads, named: 0, keys: list.new()),
+        )
+    }
+    let place_terms = s3.LinkTerms(grants: take place_grants, pin_ns: 0)
+    let code_terms = s3.LinkTerms(
+        grants: [s3.LinkGrant(root: take code_root, any: 0, named: reads, keys: take keys)],
+        pin_ns: 0,
+    )
+    let charged = match (s3.link_terms_bytes(place_terms), s3.link_terms_bytes(code_terms)) {
+        (Some(a), Some(b)) => int.checked_add(a, b),
+        _ => None,
     }
     match charged {
         Some(total) if total <= FORK_TERMS_BYTES => Ok((take place_terms, take code_terms)),
@@ -1667,136 +1704,208 @@ pub fn fork_link_terms(
     }
 }
 
+pub fn fork_link_terms(
+    home: String,
+    stream_root: String,
+    take terms: store.ForkTerms,
+) -> Result[ForkLinkGrants, store.ForkLinkRefusal] {
+    match take terms {
+        ForkFound(place, place_keys: take place_keys, pool: take pool) => {
+            let place_terms = fork_found_terms(
+                home,
+                stream_root,
+                place,
+                take place_keys,
+                take pool,
+            )?
+            Ok(FoundGrants(place: take place_terms))
+        },
+        ForkRead(place, code_keys: take code_keys, pool: take pool)
+            | ForkPlan(place, code_keys: take code_keys, pool: take pool) => {
+            let (
+                take place_terms,
+                take code_terms,
+            ) = fork_read_terms(
+                home,
+                stream_root,
+                ReadPlace(place, pool: take pool),
+                take code_keys,
+            )?
+            Ok(ReadGrants(place: take place_terms, code: take code_terms))
+        },
+        ForkCutPlan(code_keys: take code_keys, pool: take pool, cut: take cut) => {
+            let (
+                take place_terms,
+                take code_terms,
+            ) = fork_read_terms(
+                home,
+                stream_root,
+                ReadCut(pool: take pool, cut: take cut),
+                take code_keys,
+            )?
+            Ok(ReadGrants(place: take place_terms, code: take code_terms))
+        },
+    }
+}
+
 // Admits one fork transfer (§12.11.12): every link of it, or none. A Found
 // root over the Place prefix of a live slot is refused `Live`.
 fn stream_serve_fork(
     mut s: StreamService,
-    role: store.ForkRole,
-    take names: List[String],
-    take pool_names: List[String],
-    take pool: Option[String],
-    take cut: Option[(String, List[String])],
-    take place: Socket,
-    take code: Option[Socket],
+    take serve: ForkServe,
 ) -> Result[(), store.ForkLinkRefusal] {
-    let found = match role {
-        RoleFound(_) => true,
-        _ => false,
-    }
-    if found == option.is_some(code) {
-        return Error(ForkMalformed)
-    }
     stream_sync_links(mut s)
     if option.is_some(s.fork) {
         return Error(ForkPool)
     }
-    let writer_place = match role {
-        RoleFound(n) => Some(n),
-        _ => None
-    }
-    let (
-        take place_terms,
-        take code_terms,
-    ) = fork_link_terms(
-        s.home,
-        s.link_root,
-        role,
-        take names,
-        take pool_names,
-        take pool,
-        take cut,
-    )?
-    if found {
-        let root = view place_terms.grants[0].root
-        for slot in s.slots {
-            if !stream_slot_unused(slot) && stream_overlaps(slot.link_place, root) {
-                return Error(ForkLive)
+    match take serve {
+        ServeFound(
+            place,
+            place_keys: take place_keys,
+            pool: take pool,
+            socket: take place_socket,
+        ) => {
+            let place_terms = fork_found_terms(
+                s.home,
+                s.link_root,
+                place,
+                take place_keys,
+                take pool,
+            )?
+            let root = view place_terms.grants[0].root
+            for slot in s.slots {
+                if !stream_slot_unused(slot) && stream_overlaps(slot.link_place, root) {
+                    return Error(ForkLive)
+                }
             }
-        }
-    }
-    let until_ns = int.saturating_add(
-        host.mono_ns(s.clock),
-        int.saturating_mul(FORK_LINK_MS, 1000000u64),
-    )
-    let (take place_in, take place_out) = (s.links.split)(take place)
-    let first = match (s.links.serve_link_stream)(
-        mut s.pool,
-        take place_terms,
-        take place_in,
-        take place_out,
-    ) {
-        Ok(link) => link,
-        Error(_) => return Error(ForkPool),
-    }
-    let mut served = true
-    let phase = match take code {
-        None => ForkActive(ForkActiveLinks(place: first, code: None, until_ns)),
-        Some(take socket) => {
-            let Some(take terms) = take code_terms else {
-                fail("stream_serve_fork: a code socket without code terms")
+            let until_ns = int.saturating_add(
+                host.mono_ns(s.clock),
+                int.saturating_mul(FORK_LINK_MS, 1000000u64),
+            )
+            let (take place_in, take place_out) = (s.links.split)(take place_socket)
+            let link = match (s.links.serve_link_stream)(
+                mut s.pool,
+                take place_terms,
+                take place_in,
+                take place_out,
+            ) {
+                Ok(id) => id,
+                Error(_) => return Error(ForkPool),
             }
-            let (take code_in, take code_out) = (s.links.split)(take socket)
-            match (s.links.serve_link_stream)(mut s.pool, take terms, take code_in, take code_out) {
-                Ok(link) => ForkActive(ForkActiveLinks(place: first, code: Some(link), until_ns)),
+            s.fork = Some(ForkActive(ActiveFound(place, link, until_ns)))
+            stream_sync_fork_links(mut s)
+            Ok(())
+        },
+        ServeRead(
+            target: take target,
+            code_keys: take code_keys,
+            place: take place_socket,
+            code: take code_socket,
+        ) => {
+            let (
+                take place_terms,
+                take code_terms,
+            ) = fork_read_terms(s.home, s.link_root, take target, take code_keys)?
+            let until_ns = int.saturating_add(
+                host.mono_ns(s.clock),
+                int.saturating_mul(FORK_LINK_MS, 1000000u64),
+            )
+            let (take place_in, take place_out) = (s.links.split)(take place_socket)
+            let first = match (s.links.serve_link_stream)(
+                mut s.pool,
+                take place_terms,
+                take place_in,
+                take place_out,
+            ) {
+                Ok(id) => id,
+                Error(_) => return Error(ForkPool),
+            }
+            let (take code_in, take code_out) = (s.links.split)(take code_socket)
+            match (s.links.serve_link_stream)(
+                mut s.pool,
+                take code_terms,
+                take code_in,
+                take code_out,
+            ) {
+                Ok(second) => {
+                    s.fork = Some(ForkActive(ActiveRead(place: first, code: second, until_ns)))
+                    stream_sync_fork_links(mut s)
+                    Ok(())
+                },
                 Error(_) => {
-                    // The place link ends before the refusal: none is served.
-                    served = false
-                    ForkEnding(ForkEndingLinks(place: EndPending(first), code: None))
+                    s.fork = Some(ForkEnding(EndingOrphan(link: EndPending(first))))
+                    stream_sync_fork_links(mut s)
+                    Error(ForkPool)
                 },
             }
         },
-    }
-    s.fork = Some(ForkTransfer(writer_place, phase))
-    stream_sync_fork_links(mut s)
-    if served {
-        Ok(())
-    } else {
-        Error(ForkPool)
     }
 }
 
 // Ends both links of the transfer once either has ended or its time is up, and
 // frees the transfer once neither is open.
 fn stream_sync_fork_links(mut s: StreamService) {
-    let Some(take running) = replace(mut s.fork, None) else {
+    let Some(running) = replace(mut s.fork, None) else {
         return
     }
-    let mut f = take running
-    if let ForkActive(active) = f.phase {
-        let code_ended = match active.code {
-            Some(link) => !s3.link_open(mut s.pool, link),
-            None => false,
-        }
-        if host.mono_ns(s.clock) >= active.until_ns
-            || code_ended
-            || !s3.link_open(mut s.pool, active.place) {
-            f.phase = fork_begin_ending(f.phase)
-        }
+    let ending = match running {
+        ForkActive(ActiveFound(place, link, until_ns)) => {
+            if host.mono_ns(s.clock) >= until_ns || !s3.link_open(mut s.pool, link) {
+                EndingFound(place, link: EndPending(link))
+            } else {
+                s.fork = Some(ForkActive(ActiveFound(place, link, until_ns)))
+                return
+            }
+        },
+        ForkActive(ActiveRead(place, code, until_ns)) => {
+            let code_ended = !s3.link_open(mut s.pool, code)
+            if host.mono_ns(s.clock) >= until_ns || code_ended || !s3.link_open(mut s.pool, place) {
+                EndingRead(place: EndPending(place), code: EndPending(code))
+            } else {
+                s.fork = Some(ForkActive(ActiveRead(place, code, until_ns)))
+                return
+            }
+        },
+        ForkEnding(closing) => closing,
     }
-    if let ForkEnding(ending) = f.phase {
-        let (
-            next_place,
-            place_open,
-        ) = fork_step_closing_link(mut s.pool, s.pool_control, ending.place)
-        let (next_code, code_open) = match ending.code {
-            Some(link) => {
-                let (next, is_open) = fork_step_closing_link(mut s.pool, s.pool_control, link)
-                (Some(next), is_open)
-            },
-            None => (None, false),
-        }
-        if !place_open && !code_open {
-            return
-        }
-        f.phase = ForkEnding(ForkEndingLinks(place: next_place, code: next_code))
+    let next: Option[ForkEndingLinks] = match ending {
+        EndingFound(place, link) => {
+            let (next_link, open) = fork_step_closing_link(mut s.pool, s.pool_control, link)
+            if open {
+                Some(EndingFound(place, link: next_link))
+            } else {
+                None
+            }
+        },
+        EndingRead(place, code) => {
+            let (next_place, place_open) = fork_step_closing_link(mut s.pool, s.pool_control, place)
+            let (next_code, code_open) = fork_step_closing_link(mut s.pool, s.pool_control, code)
+            match (place_open, code_open) {
+                (true, true) => Some(EndingRead(place: next_place, code: next_code)),
+                (true, false) => Some(EndingOrphan(link: next_place)),
+                (false, true) => Some(EndingOrphan(link: next_code)),
+                (false, false) => None,
+            }
+        },
+        EndingOrphan(link) => {
+            let (next_link, open) = fork_step_closing_link(mut s.pool, s.pool_control, link)
+            if open {
+                Some(EndingOrphan(link: next_link))
+            } else {
+                None
+            }
+        },
     }
-    s.fork = Some(take f)
+    if let Some(still) = next {
+        s.fork = Some(ForkEnding(still))
+    }
 }
 
 // When the service must wake to end the fork transfer's links.
 fn stream_fork_due(s: StreamService) -> Option[u64] {
     match s.fork {
-        Some(ForkTransfer(phase: ForkActive(active), ..)) => Some(active.until_ns),
+        Some(ForkActive(ActiveFound(until_ns, ..)))
+            | Some(ForkActive(ActiveRead(until_ns, ..))) => Some(until_ns),
         _ => None,
     }
 }

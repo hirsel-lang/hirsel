@@ -235,6 +235,124 @@ fn give(
     Error("journal slot transfer ended")
 }
 
+fn fork_terms_from_wire(
+    take role: platform.journal_wire.ForkRole,
+    take part: List[String],
+) -> Option[store.ForkTerms] {
+    match take role {
+        Read(place, take pool) => Some(ForkRead(place, code_keys: take part, pool: take pool)),
+        Plan(place, take pool) => Some(ForkPlan(place, code_keys: take part, pool: take pool)),
+        Found(
+            place,
+            Some(platform.journal_wire.ForkPoolPart(root: take root, part: take keys)),
+        ) => Some(ForkFound(
+            place,
+            place_keys: take part,
+            pool: Some(store.ForkPoolGrant(root: take root, keys: take keys)),
+        )),
+        Found(place, None) => Some(ForkFound(place, place_keys: take part, pool: None)),
+        CutPlan(
+            Some(take pool),
+            platform.journal_wire.ForkCutPart(root: take root, part: take leaves),
+        ) => Some(ForkCutPlan(
+            code_keys: take part,
+            pool: take pool,
+            cut: store.ForkCutGrant(root: take root, leaves: take leaves),
+        )),
+        CutPlan(None, _) => None,
+    }
+}
+
+fn extend_strings(mut dst: List[String], take src: List[String]) {
+    for take item in take src {
+        list.push(mut dst, take item)
+    }
+}
+
+fn fork_terms_append(
+    mut acc: store.ForkTerms,
+    take next_role: platform.journal_wire.ForkRole,
+    take next_part: List[String],
+) -> bool {
+    match acc {
+        ForkRead(place, code_keys: mut code_keys, pool) => {
+            let Read(next_place, next_pool) = take next_role else {
+                return false
+            }
+            if place != next_place || pool != next_pool {
+                return false
+            }
+            extend_strings(mut code_keys, take next_part)
+            true
+        },
+        ForkPlan(place, code_keys: mut code_keys, pool) => {
+            let Plan(next_place, next_pool) = take next_role else {
+                return false
+            }
+            if place != next_place || pool != next_pool {
+                return false
+            }
+            extend_strings(mut code_keys, take next_part)
+            true
+        },
+        ForkFound(place, place_keys: mut place_keys, pool: Some(mut grant)) => {
+            let Found(
+                next_place,
+                Some(platform.journal_wire.ForkPoolPart(root: next_root, part: take next_keys)),
+            ) = take next_role else {
+                return false
+            }
+            if place != next_place || grant.root != next_root {
+                return false
+            }
+            extend_strings(mut place_keys, take next_part)
+            extend_strings(mut grant.keys, take next_keys)
+            true
+        },
+        ForkFound(place, place_keys: mut place_keys, pool: None) => {
+            let Found(next_place, None) = take next_role else {
+                return false
+            }
+            if place != next_place {
+                return false
+            }
+            extend_strings(mut place_keys, take next_part)
+            true
+        },
+        ForkCutPlan(code_keys: mut code_keys, pool, cut: mut cut) => {
+            let CutPlan(
+                Some(next_pool),
+                platform.journal_wire.ForkCutPart(root: next_root, part: take next_leaves),
+            ) = take next_role else {
+                return false
+            }
+            if pool != next_pool || cut.root != next_root {
+                return false
+            }
+            extend_strings(mut code_keys, take next_part)
+            extend_strings(mut cut.leaves, take next_leaves)
+            true
+        },
+    }
+}
+
+fn fork_terms_admitted(h: Host, terms: store.ForkTerms) -> bool {
+    match view terms {
+        ForkRead(pool: Some(root), ..)
+            | ForkPlan(pool: Some(root), ..) => pool_root_admitted(h, root),
+        ForkRead(pool: None, ..) | ForkPlan(pool: None, ..) => true,
+        ForkFound(pool: Some(grant), ..) => pool_root_admitted(h, grant.root),
+        ForkFound(pool: None, ..) => true,
+        ForkCutPlan(pool, cut, ..) => {
+            let cut_ok = match journal_custody_pool() {
+                Some((_, tag)) => store.cut_root_owned(cut.root, h.cut_lead, tag),
+                None => false,
+            }
+            cut_ok && pool_root_admitted(h, pool)
+        },
+    }
+}
+
 fn serve_fork(
     mut h: Host,
     transfer: u64,
@@ -247,35 +365,7 @@ fn serve_fork(
         part: take first_part,
         last: first_last,
     ) = take first
-    let (
-        role,
-        take pool,
-        take first_pool_part,
-        take cut,
-        take first_cut_part,
-    ): (
-        store.ForkRole,
-        Option[String],
-        List[String],
-        Option[String],
-        List[String],
-    ) = match take first_role {
-        Read(n, take pool) => (RoleRead(n), take pool, list.new(), None, list.new()),
-        Plan(n, take pool) => (RolePlan(n), take pool, list.new(), None, list.new()),
-        Found(
-            n,
-            Some(platform.journal_wire.ForkPoolPart(root: take root, part: take pool_part)),
-        ) => (RoleFound(n), Some(take root), take pool_part, None, list.new()),
-        Found(n, None) => (RoleFound(n), None, list.new(), None, list.new()),
-        CutPlan(
-            take pool,
-            platform.journal_wire.ForkCutPart(root: take root, part: take cut_part),
-        ) => (RoleCutPlan, take pool, list.new(), Some(take root), take cut_part),
-    }
-    let mut agreed = true
-    let mut cut_names = take first_cut_part
-    let mut names = take first_part
-    let mut pool_names = take first_pool_part
+    let mut terms = fork_terms_from_wire(take first_role, take first_part)
     let mut last = first_last
     while !last {
         let ServeFork(t, take next) = ask(mut h, ForkPart(transfer))? else {
@@ -291,52 +381,16 @@ fn serve_fork(
             part: take next_part,
             last: next_last,
         ) = take next
-        let (
-            next_store_role,
-            next_pool,
-            take next_pool_part,
-            next_cut,
-            take next_cut_part,
-        ): (
-            store.ForkRole,
-            Option[String],
-            List[String],
-            Option[String],
-            List[String],
-        ) = match take next_role {
-            Read(n, take p) => (RoleRead(n), take p, list.new(), None, list.new()),
-            Plan(n, take p) => (RolePlan(n), take p, list.new(), None, list.new()),
-            Found(
-                n,
-                Some(platform.journal_wire.ForkPoolPart(root: take r, part: take pp)),
-            ) => (RoleFound(n), Some(take r), take pp, None, list.new()),
-            Found(n, None) => (RoleFound(n), None, list.new(), None, list.new()),
-            CutPlan(
-                take p,
-                platform.journal_wire.ForkCutPart(root: take r, part: take cp),
-            ) => (RoleCutPlan, take p, list.new(), Some(take r), take cp),
+        let ok = match terms {
+            Some(
+                mut acc,
+            ) => next_attempt == first_attempt
+                && next_generation == first_generation
+                && fork_terms_append(mut acc, take next_role, take next_part),
+            None => false,
         }
-        let same_role = match (next_store_role, role) {
-            (RoleCutPlan, RoleCutPlan) => true,
-            (RoleRead(a), RoleRead(b)) => a == b,
-            (RolePlan(a), RolePlan(b)) => a == b,
-            (RoleFound(a), RoleFound(b)) => a == b,
-            _ => false,
-        }
-        agreed = agreed
-            && next_pool == pool
-            && next_cut == cut
-            && same_role
-            && next_attempt == first_attempt
-            && next_generation == first_generation
-        for name in next_part {
-            list.push(mut names, string.from(name))
-        }
-        for name in next_pool_part {
-            list.push(mut pool_names, string.from(name))
-        }
-        for take name in take next_cut_part {
-            list.push(mut cut_names, take name)
+        if !ok {
+            terms = None
         }
         last = next_last
     }
@@ -344,40 +398,18 @@ fn serve_fork(
         Some(take pair) => Some(take pair),
         None => (h.fork_transfer)(transfer),
     }
-    let cut_ok = match view cut {
-        None => list.len(cut_names) == 0,
-        Some(root) => match journal_custody_pool() {
-            Some((_, tag)) => store.cut_root_owned(root, h.cut_lead, tag),
-            None => false,
-        },
+    let admitted = match view terms {
+        Some(t) => fork_terms_admitted(h, t),
+        None => false,
     }
-    let cut_terms = match take cut {
-        Some(take root) => Some((take root, take cut_names)),
-        None => None,
-    }
-    let admitted = agreed
-        && cut_ok
-        && match view pool {
-            Some(root) => pool_root_admitted(h, root),
-            None => true,
-        }
-    let answer: platform.journal_wire.Ask = match take links {
-        None => ForkUnserved(transfer, Missing),
-        Some(_) if !admitted => ForkUnserved(transfer, Malformed),
-        Some(
-            runner.ForkLinks(place: take place, code: take code),
-        ) => match store.journal_fork_links(
-            mut h.service,
-            store.ForkTerms(
-                role,
-                names: take names,
-                pool_names: take pool_names,
-                pool: take pool,
-                cut: take cut_terms,
-            ),
-            take place,
-            take code,
-        ) {
+    let answer: platform.journal_wire.Ask = match (take links, take terms) {
+        (None, _) => ForkUnserved(transfer, Missing),
+        (Some(_), None) => ForkUnserved(transfer, Malformed),
+        (Some(_), Some(_)) if !admitted => ForkUnserved(transfer, Malformed),
+        (
+            Some(runner.ForkLinks(place: take place, code: take code)),
+            Some(take t),
+        ) => match store.journal_fork_links(mut h.service, take t, take place, take code) {
             Ok(()) => ForkServed(transfer),
             Error(ForkMalformed) => ForkUnserved(transfer, Malformed),
             Error(ForkOverlap) => ForkUnserved(transfer, Overlap),
