@@ -2897,3 +2897,463 @@ fn virtual_clock_served_call_heap_expire(tasks: Tasks) waits {
         assert(result.unwrap(task.join(take t)) == 1u64)
     }
 }
+
+// R-03.1: interior holes on a served Net port must never starve fills or UDP
+// packet staging while a tail slot remains open. Opens 0..4 in a 160-byte
+// (5-slot) room, closes 0..3 leaving tail slot 4 open, then runs 100 rounds of
+// TCP + UDP group churn and full-room fills across the interior holes.
+fn net_hole_churn_client(take n: Net) -> bool waits {
+    let at = Addr(ip: V4(127, 0, 0, 1), port: 8080)
+    let mut initial: List[Socket] = list.with_capacity(5)
+    for _ in 0u64 .. 5 {
+        list.push(mut initial, result.unwrap(host.connect(n, at, Never)))
+    }
+    let tail_sock = list.pop(mut initial)
+    let Some(take tail_s) = take tail_sock else {
+        return false
+    }
+    // Close slots 0..3 in forward order while keeping tail slot 4 open.
+    drop(take initial)
+    let (tail_rh, tail_wh) = net.split(take tail_s)
+    let mut tail_r = take tail_rh
+    let mut buf: Bytes = list.with_capacity(128)
+    let got0 = result.unwrap(host.recv_bounded(mut tail_r, mut buf, 128, Never))
+    if got0 != 128 || list.len(buf) != 128 {
+        drop(take tail_r)
+        drop(take tail_wh)
+        return false
+    }
+    let mut ok = true
+    let mut lap = 0u64
+    while ok && lap < 100 {
+        let s_a = result.unwrap(host.connect(n, at, Never))
+        let s_b = result.unwrap(host.connect(n, at, Never))
+        let mut group: List[UdpSocket] = list.with_capacity(2)
+        let bound_at = result.unwrap(host.udp_bind_group(n, at, one_slot(), 2, Quic, mut group))
+        ok = bound_at == at && list.len(group) == 2
+        let Some(take u1) = list.pop(mut group) else {
+            ok = false
+            drop(take s_a)
+            drop(take s_b)
+            drop(take group)
+            break
+        }
+        let Some(take u0) = list.pop(mut group) else {
+            ok = false
+            drop(take u1)
+            drop(take s_a)
+            drop(take s_b)
+            break
+        }
+        // Close 3 of the 4 newly opened slots (varying order), leaving 1 UDP
+        // member + tail TCP socket (64 occupied, 96 available).
+        if lap % 2 == 0 {
+            drop(take s_a)
+            drop(take s_b)
+            drop(take u0)
+        } else {
+            drop(take u0)
+            drop(take s_b)
+            drop(take s_a)
+        }
+        let mut u_live = take u1
+        let mut ubuf: Bytes = list.with_capacity(1536)
+        let mut pkts: List[UdpPacket] = list.with_capacity(1)
+        let ugot = result.unwrap(host.udp_recv(mut u_live, mut ubuf, mut pkts, Never))
+        ok = ok && ugot == 1 && list.len(pkts) == 1 && list.len(ubuf) == 16
+        drop(take u_live)
+        // Only tail slot remains open (32 occupied, 128 available): a full
+        // 128-byte TCP recv fill must succeed on every single round.
+        list.clear(mut buf)
+        let tgot = result.unwrap(host.recv_bounded(mut tail_r, mut buf, 128, Never))
+        ok = ok && tgot == 128 && list.len(buf) == 128
+        lap += 1
+    }
+    drop(take tail_r)
+    drop(take tail_wh)
+    ok
+}
+
+fn net_hole_churn_server(take s: Served[NetOp]) -> bool waits {
+    let mut served = take s
+    let mut chunk128: Bytes = list.with_capacity(128)
+    for i in 0u64 .. 128 {
+        list.push(mut chunk128, int.truncate(i))
+    }
+    let chunk16 = b"0123456789abcdef"
+    let at = Addr(ip: V4(127, 0, 0, 1), port: 8080)
+    let mut next_id = 1u64
+    let mut fills = 0u64
+    let mut udp_fills = 0u64
+    while let Some(take call) = provide.next(mut served) {
+        let mut c = take call
+        match provide.net_op(c) {
+            Connect(..) => {
+                let id = next_id
+                next_id += 1
+                assert(net_answer(mut served, take c, Socket(id, at)))
+            },
+            UdpBind(members, ..) => {
+                let first = next_id
+                next_id += int.widen(members)
+                assert(net_answer(mut served, take c, UdpSockets(first, count: members, addr: at)))
+            },
+            Recv(room, ..) => {
+                assert(room == 128)
+                let took = provide.fill(mut served, mut c, chunk128)
+                assert(took == 128)
+                fills += 1
+                assert(net_answer(mut served, take c, Count(128)))
+            },
+            UdpRecv(..) => {
+                let mut staged: List[UdpStaged] = list.with_capacity(1)
+                list.push(
+                    mut staged,
+                    UdpStaged(peer: at, len: 16, appended: 16, ecn: 0, stamp: None),
+                )
+                assert(provide.fill(mut served, mut c, chunk16) == 16)
+                assert(provide.fill_packets(mut served, mut c, take staged) == 1)
+                udp_fills += 1
+                assert(net_answer(mut served, take c, UdpPackets(count: 1)))
+            },
+            Released(..) => {
+                assert(net_answer(mut served, take c, Done))
+            },
+            _ => {
+                let _ = take c
+                return false
+            },
+        }
+    }
+    fills == 101 && udp_fills == 100
+}
+
+fn net_full_capacity_client(take n: Net) -> bool waits {
+    let at = Addr(ip: V4(127, 0, 0, 1), port: 8080)
+    let mut socks: List[Socket] = list.with_capacity(4)
+    for _ in 0u64 .. 4 {
+        list.push(mut socks, result.unwrap(host.connect(n, at, Never)))
+    }
+    let Some(take last) = list.pop(mut socks) else {
+        return false
+    }
+    let (rh, wh) = net.split(take last)
+    let mut r = take rh
+    let mut b: Bytes = list.with_capacity(8)
+    let closed = match host.recv_bounded(mut r, mut b, 1, Never) {
+        Error(_) => true,
+        Ok(_) => false,
+    }
+    drop(take r)
+    drop(take wh)
+    drop(take socks)
+    closed
+}
+
+fn net_full_capacity_server(take s: Served[NetOp]) -> bool waits {
+    let mut served = take s
+    let at = Addr(ip: V4(127, 0, 0, 1), port: 8080)
+    for id in 1u64 .. 5 {
+        assert(net_connect(mut served, id, 8080))
+    }
+    let Some(take call) = provide.next(mut served) else {
+        return false
+    }
+    let mut c = take call
+    // All 4 slots (128 bytes) are genuinely live in a 128-byte port, so even a
+    // 1-byte fill must refuse with Capacity(requested: 1, available: 0).
+    let _ = provide.fill(mut served, mut c, b"x")
+    let _ = net_answer(mut served, take c, Count(1))
+    let _ = at
+    true
+}
+
+fn net_udp_exact_budget_client(take n: Net) -> bool waits {
+    let at = Addr(ip: V4(127, 0, 0, 1), port: 8080)
+    let mut socks: List[Socket] = list.with_capacity(5)
+    for _ in 0u64 .. 5 {
+        list.push(mut socks, result.unwrap(host.connect(n, at, Never)))
+    }
+    let Some(take tail) = list.pop(mut socks) else {
+        return false
+    }
+    // Close 0..3, keep tail slot 4 open (occupied=32, extent=160).
+    drop(take socks)
+    // Open UDP socket into interior hole (occupied=64, available=96).
+    let (take u, _) = result.unwrap(host.udp_bind(n, at, one_slot()))
+    let mut u_mut = take u
+    let mut ubuf: Bytes = list.with_capacity(1536)
+    let mut pkts: List[UdpPacket] = list.with_capacity(2)
+    let closed = match host.udp_recv(mut u_mut, mut ubuf, mut pkts, Never) {
+        Error(_) => true,
+        Ok(_) => false,
+    }
+    drop(take u_mut)
+    drop(take tail)
+    closed
+}
+
+fn net_udp_exact_budget_server(take s: Served[NetOp]) -> bool waits {
+    let mut served = take s
+    let at = Addr(ip: V4(127, 0, 0, 1), port: 8080)
+    for id in 1u64 .. 6 {
+        assert(net_connect(mut served, id, 8080))
+    }
+    for id in 1u64 .. 5 {
+        assert(net_released(mut served, id, 0))
+    }
+    let Some(take bind) = provide.next(mut served) else {
+        return false
+    }
+    assert(net_answer(mut served, take bind, UdpSockets(first: 10, count: 1, addr: at)))
+    let Some(take recv_call) = provide.next(mut served) else {
+        return false
+    }
+    let mut c = take recv_call
+    // 2 sockets live (64 occupied) in a 160-byte room => 96 available.
+    // Staging 2 UDP packets asks 128 bytes (> 96) and must report exact
+    // available=96 (NOT 0 from tail extent=160!).
+    let mut staged: List[UdpStaged] = list.with_capacity(2)
+    list.push(mut staged, UdpStaged(peer: at, len: 0, appended: 0, ecn: 0, stamp: None))
+    list.push(mut staged, UdpStaged(peer: at, len: 0, appended: 0, ecn: 0, stamp: None))
+    let _ = provide.fill_packets(mut served, mut c, take staged)
+    let _ = net_answer(mut served, take c, UdpPackets(count: 2))
+    true
+}
+
+@test
+fn net_interior_hole_capacity_and_churn(tasks: Tasks) waits {
+    // 1. 100-round interior-hole churn across TCP + UDP while tail slot stays pinned.
+    let (n, take s) = provide.net(bytes 160)
+    let client = task.spawn(tasks, bytes 131072, n, net_hole_churn_client)
+    let served_ok = net_hole_churn_server(take s)
+    let client_ok = result.unwrap(task.join(take client))
+    assert(served_ok)
+    assert(client_ok)
+
+    // 2. Exact refusal when all N slots are genuinely live simultaneously.
+    let (n2, take s2) = provide.net(bytes 128)
+    let server2 = task.spawn(tasks, bytes 65536, take s2, net_full_capacity_server)
+    assert(net_full_capacity_client(n2))
+    let refused2 = match join_refusal(task.join(take server2)) {
+        Some(c) => c.requested == 1 && c.available == 0,
+        None => false,
+    }
+    assert(refused2)
+
+    // 3. Exact available budget on UDP fill_packets with interior holes.
+    let (n3, take s3) = provide.net(bytes 160)
+    let server3 = task.spawn(tasks, bytes 65536, take s3, net_udp_exact_budget_server)
+    assert(net_udp_exact_budget_client(n3))
+    let refused3 = match join_refusal(task.join(take server3)) {
+        Some(c) => c.requested == 128 && c.available == 96,
+        None => false,
+    }
+    assert(refused3)
+}
+
+fn dir_hole_churn_client(take d: Dir) -> bool waits {
+    let mut files: List[HostFile] = list.with_capacity(4)
+    for _ in 0u64 .. 4 {
+        list.push(mut files, result.unwrap(host.open(d, "f", Read)))
+    }
+    let Some(take tail_f) = list.pop(mut files) else {
+        return false
+    }
+    drop(take files)
+    let mut tail = take tail_f
+    let mut buf: Bytes = list.with_capacity(96)
+    let mut ok = true
+    for lap in 0u64 .. 50 {
+        let f0 = result.unwrap(host.open(d, "a", Read))
+        let f1 = result.unwrap(host.open(d, "b", Read))
+        let f2 = result.unwrap(host.open(d, "c", Read))
+        if lap % 2 == 0 {
+            drop(take f0)
+            drop(take f1)
+            drop(take f2)
+        } else {
+            drop(take f2)
+            drop(take f1)
+            drop(take f0)
+        }
+        list.clear(mut buf)
+        let n = result.unwrap(host.read(mut tail, mut buf))
+        ok = ok && n == 96 && list.len(buf) == 96
+    }
+    drop(take tail)
+    ok
+}
+
+fn dir_hole_churn_server(take s: Served[DirOp]) -> bool waits {
+    let mut served = take s
+    let mut chunk96: Bytes = list.with_capacity(96)
+    for i in 0u64 .. 96 {
+        list.push(mut chunk96, int.truncate(i))
+    }
+    let mut next_id = 1u64
+    let mut reads = 0u64
+    while let Some(take call) = provide.next(mut served) {
+        let mut c = take call
+        match provide.dir_op(c) {
+            Open(..) => {
+                let id = next_id
+                next_id += 1
+                assert(result.is_ok(provide.reply(mut served, take c, provide.dir_reply(File(id)))))
+            },
+            Read(..) => {
+                let took = provide.fill(mut served, mut c, chunk96)
+                assert(took == 96)
+                reads += 1
+                assert(result
+                    .is_ok(provide.reply(mut served, take c, provide.dir_reply(Count(96)))))
+            },
+            Close(..) | Released(..) => {
+                assert(result.is_ok(provide.reply(mut served, take c, provide.dir_reply(Done))))
+            },
+            _ => {
+                let _ = take c
+                return false
+            },
+        }
+    }
+    reads == 50
+}
+
+fn exec_hole_churn_client(take e: Exec) -> bool waits {
+    let plain = launch_p()
+    let piped = Launch(
+        program: "p",
+        args: list.new(),
+        env: list.new(),
+        dir: "",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+    )
+    let s0 = result.unwrap(exec.spawn(e, plain))
+    let s1 = result.unwrap(exec.spawn(e, plain))
+    // Tail proc + stdout pipe occupy slots 2..3 (64 bytes).
+    let Spawned(tail_p, _, tail_out, _) = result.unwrap(exec.spawn(e, piped))
+    let Some(take rh) = take tail_out else {
+        drop(take s0)
+        drop(take s1)
+        drop(take tail_p)
+        return false
+    }
+    // Drop slots 0..1 while tail proc+pipe stay pinned at extent=128.
+    drop(take s0)
+    drop(take s1)
+    let mut r = take rh
+    let mut buf: Bytes = list.with_capacity(64)
+    let mut ok = true
+    for lap in 0u64 .. 40 {
+        let a = result.unwrap(exec.spawn(e, plain))
+        let b = result.unwrap(exec.spawn(e, plain))
+        if lap % 2 == 0 {
+            drop(take a)
+            drop(take b)
+        } else {
+            drop(take b)
+            drop(take a)
+        }
+        list.clear(mut buf)
+        let n = result.unwrap(host.recv_bounded(mut r, mut buf, 64, Never))
+        ok = ok && n == 64 && list.len(buf) == 64
+    }
+    drop(take r)
+    drop(take tail_p)
+    ok
+}
+
+fn exec_hole_churn_server(take s: Served[ExecOp]) -> bool waits {
+    let mut served = take s
+    let mut chunk64: Bytes = list.with_capacity(64)
+    for i in 0u64 .. 64 {
+        list.push(mut chunk64, int.truncate(i))
+    }
+    let mut next_id = 1u64
+    let mut reads = 0u64
+    while let Some(take call) = provide.next(mut served) {
+        let mut c = take call
+        match provide.exec_op(c) {
+            Spawn(io, ..) => {
+                let proc_id = next_id
+                next_id += 1
+                let out_id = match io {
+                    Streams(stdout: Piped, ..) => {
+                        let id = next_id
+                        next_id += 1
+                        id
+                    },
+                    _ => 0u64,
+                }
+                assert(result
+                    .is_ok(provide.reply(
+                    mut served,
+                    take c,
+                    provide.exec_reply(Started(proc: proc_id, stdin: 0, stdout: out_id, stderr: 0)),
+                )))
+            },
+            Recv(..) => {
+                let took = provide.fill(mut served, mut c, chunk64)
+                assert(took == 64)
+                reads += 1
+                assert(result
+                    .is_ok(provide.reply(mut served, take c, provide.exec_reply(Count(64)))))
+            },
+            Released(..) => {
+                assert(result.is_ok(provide.reply(mut served, take c, provide.exec_reply(Done))))
+            },
+            _ => {
+                let _ = take c
+                return false
+            },
+        }
+    }
+    reads == 40
+}
+
+@test
+fn dir_exec_terminal_occupancy_and_reclaim(tasks: Tasks) waits {
+    // Dir interior-hole churn and exact room accounting.
+    let (d, take ds) = provide.dir(bytes 128)
+    let d_client = task.spawn(tasks, bytes 65536, d, dir_hole_churn_client)
+    assert(dir_hole_churn_server(take ds))
+    assert(result.unwrap(task.join(take d_client)))
+
+    // Exec interior-hole churn and exact room accounting.
+    let (e, take es) = provide.exec(bytes 128)
+    let e_client = task.spawn(tasks, bytes 65536, e, exec_hole_churn_client)
+    assert(exec_hole_churn_server(take es))
+    assert(result.unwrap(task.join(take e_client)))
+
+    // Terminal window metadata + full room reclaim on seal under tight bound.
+    let reclaimed = bound bytes 131072 {
+        for _ in 0u64 .. 8 {
+            let (o, take os) = provide.stdout(bytes 32768, Some(TermSize(cols: 80, rows: 24)))
+            let (er, take ers) = provide.stderr(bytes 32768, Some(TermSize(cols: 120, rows: 40)))
+            assert(stdout.is_terminal(o))
+            assert(stderr.is_terminal(er))
+            assert(term_size_is(stdout.size(o), 80, 24))
+            assert(term_size_is(stderr.size(er), 120, 40))
+            drop(take os)
+            drop(take ers)
+            assert(term_size_is(stdout.size(o), 80, 24))
+            assert(term_size_is(stderr.size(er), 120, 40))
+        }
+        true
+    }
+    assert(
+        match reclaimed {
+            Ok(v) => v,
+            Error(_) => false,
+        },
+    )
+}
+
+fn term_size_is(s: Option[TermSize], cols: u16, rows: u16) -> bool {
+    match s {
+        Some(TermSize(cols: c, rows: r)) => c == cols && r == rows,
+        None => false,
+    }
+}

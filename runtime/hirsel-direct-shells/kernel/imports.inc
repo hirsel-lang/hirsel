@@ -12,7 +12,6 @@ extern fn hirsel_core_poll_port(ctx: u64, served: u64, site: u64) -> Outcome noa
 extern fn hirsel_core_drop_call(ctx: u64, id: u64) noalloc
 extern fn hirsel_core_reactor_controls() -> u64 noalloc
 extern fn hirsel_core_reactor_publish(dir: u64, report: u64) -> bool noalloc
-struct Cell { next: u64, family: u64, dir: u64, dir_rights: u64, dir_prev: u64, slots: u64, parked: u64, closed: u64, id: u64, users: u64, kind: u64, a: u64, b: u64, boot: u64, length: u64, pending: u64, held: u64 }
 struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64, completion: u64, prev: u64, waiter: u64, wake: u64, timer: u64, deadline: u64 }
 extern fn hirsel_core_host_read(fd: u64, data: u64, n: u64) -> u64 noalloc
 extern fn hirsel_core_host_write(fd: u64, data: u64, n: u64) -> u64 noalloc

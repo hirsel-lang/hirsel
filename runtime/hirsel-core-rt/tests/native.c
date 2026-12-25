@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -162,6 +163,12 @@ static void failed(HirselCoreContext *ctx, Outcome r, word site, word requested,
 static void served_failures(HirselCoreContext *ctx) {
     typedef struct { word next, id, fields[9], data, len, dst, room, written, reply, secret; } Row;
     typedef struct { word next, family, lock, reserved[4], closed, id, hand, kind, a, b, boot, length; Row *pending, *held; } Cell;
+    _Static_assert(sizeof(Row) == 144, "hirsel-core-rt RequestRow ABI drift");
+    _Static_assert(sizeof(Cell) == 136, "hirsel-core-rt Cell size ABI drift");
+    _Static_assert(offsetof(Cell, next) == 0 && offsetof(Cell, family) == 8 && offsetof(Cell, lock) == 16, "hirsel-core-rt Cell header ABI drift");
+    _Static_assert(offsetof(Cell, closed) == 56 && offsetof(Cell, id) == 64 && offsetof(Cell, hand) == 72 && offsetof(Cell, kind) == 80, "hirsel-core-rt Cell provider ABI drift");
+    _Static_assert(offsetof(Cell, a) == 88 && offsetof(Cell, b) == 96 && offsetof(Cell, boot) == 104 && offsetof(Cell, length) == 112, "hirsel-core-rt Cell data ABI drift");
+    _Static_assert(offsetof(Cell, pending) == 120 && offsetof(Cell, held) == 128, "hirsel-core-rt Cell queue ABI drift");
     word net = hirsel_core_provide_net(ctx, 1, 0).written;
     Cell *port = (Cell *)((word *)ctx)[42];
     assert(net && port->hand == net && !port->pending && !port->held);

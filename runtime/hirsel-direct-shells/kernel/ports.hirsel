@@ -2,32 +2,37 @@
 // block that holds it.
 @private_kernel
 pub fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Outcome noalloc {
-    let extent = if kind == 6 {
-        72
+    let cell_size = if kind == 5 {
+        bytes[DirPort]
+    } else if kind == 6 {
+        bytes[NetPort]
+    } else if kind == 7 {
+        bytes[ExecPort]
     } else {
-        0
+        bytes[TerminalPort]
     }
     let price = if kind <= 7 {
         672
     } else {
         448
     }
-    let r = provide_cell(ctx, 0x636f7265, bytes[Cell] + extent, price, n)
+    let r = provide_cell(ctx, 0x636f7265, cell_size, price, n)
     if r.ptr == 0 {
         outcome(0, r.available, 0u8)
     } else {
         let p = rt.borrow_mut(Cell, r.ptr)
         p.kind = kind
-        p.a = n
+        p.limit = n
         if kind <= 7 && n != 0 {
-            p.slots = block(ctx, 0, n, 8, 0)
+            let table = rt.borrow_mut(SlotTable, r.ptr + rt.offset_of(SlottedPort, table))
+            table.slots = block(ctx, 0, n, 8, 0)
         }
         if kind == 5 {
-            p.dir_rights = size & 463
-        } else if kind == 6 {
-            p.b = r.ptr + bytes[Cell]
-        } else {
-            p.b = size
+            let dir = rt.borrow_mut(DirPort, r.ptr)
+            dir.dir_rights = size & 463
+        } else if kind >= 8 {
+            let term = rt.borrow_mut(TerminalPort, r.ptr)
+            term.window = size
         }
         let handle = publish_cell(ctx, r.ptr)
         outcome(handle, handle, 0u8)
@@ -114,12 +119,17 @@ fn withdraw_port(ctx: u64, p: u64) -> u64 noalloc {
         }
     }
     if cell.kind == 5 {
-        dlist_unlink(dir_ports(rt.borrow(DirectContext, ctx).root), p + rt.offset_of(Cell, dir), 16)
+        dlist_unlink(
+            dir_ports(rt.borrow(DirectContext, ctx).root),
+            p + rt.offset_of(DirPort, dir_next),
+            rt.offset_of(DirPort, dir_prev) - rt.offset_of(DirPort, dir_next),
+        )
     } else if cell.kind == 6 {
+        let table = rt.borrow(SlotTable, p + rt.offset_of(SlottedPort, table))
         let sockets = hirsel_core_socket_index(ctx)
         let mut i = 0
-        while i < cell.length {
-            let key = rt.load64(cell.slots + i)
+        while i < table.extent_bytes {
+            let key = rt.load64(table.slots + i)
             if hirsel_core_index_get(sockets, key, 0) != 0 {
                 hirsel_core_index_remove(sockets, key)
             }
@@ -310,10 +320,23 @@ fn purge_sealed(ctx: u64, p: u64) -> Pair noalloc {
                     let state = rt.load64(row.dst + 24)
                     rt.store64(state, states)
                     states = state
-                } else {
-                    cell.length = cell.length - bytes[DirHandle]
                 }
                 rt.zero(row.dst, bytes[DirHandle])
+                if cell.kind <= 7 {
+                    let table = rt.borrow_mut(SlotTable, p + rt.offset_of(SlottedPort, table))
+                    table.occupied_bytes = table.occupied_bytes - bytes[DirHandle]
+                    let sentinel_off = if cell.kind == 6 {
+                        0
+                    } else {
+                        8
+                    }
+                    while table.extent_bytes >= bytes[DirHandle]
+                        && rt.load64(
+                            table.slots + table.extent_bytes - bytes[DirHandle] + sentinel_off,
+                        ) == 0 {
+                        table.extent_bytes = table.extent_bytes - bytes[DirHandle]
+                    }
+                }
             }
             unlink_request(p + rt.offset_of(Cell, pending), at)
             rt.store64(at, retired)
@@ -371,23 +394,25 @@ fn reclaim_port(ctx: u64, p: u64) noalloc {
             let mut kept = 0
             let mut i = 0
             if cell.kind == 5 {
-                while i < cell.b {
-                    let h = rt.borrow(DirHandle, cell.slots + i)
+                let table = rt.borrow(SlotTable, p + rt.offset_of(SlottedPort, table))
+                while i < table.extent_bytes {
+                    let h = rt.borrow(DirHandle, table.slots + i)
                     if h.peer != 0 && h.kind == 7 {
                         kept = kept + bytes[DirHandle]
                     }
                     i = i + bytes[DirHandle]
                 }
-            } else if cell.kind == 6 {
-                while cell.length >= 32 && rt.load64(cell.slots + cell.length - 32) == 0 {
-                    cell.length = cell.length - 32
-                }
+            }
+            let occupied = if cell.kind <= 7 {
+                rt.borrow(SlotTable, p + rt.offset_of(SlottedPort, table)).occupied_bytes
+            } else {
+                0
             }
             if cell.pending == 0
                 && cell.held == 0
-                && cell.boot == 0
-                && cell.length == kept
-                && cell.a != kept {
+                && cell.staged_bytes == 0
+                && occupied == kept
+                && cell.limit != kept {
                 if kept != 0 && kept != capacity {
                     unlock(mutex)
                     if fresh != 0 {
@@ -398,26 +423,27 @@ fn reclaim_port(ctx: u64, p: u64) noalloc {
                     lock(mutex)
                     retry = true
                 } else {
-                    slots = cell.slots
-                    cell.slots = 0
-                    if kept != 0 {
-                        cell.slots = fresh
-                        fresh = 0
-                        let mut to = cell.slots
-                        i = 0
-                        while i < cell.b {
-                            if rt.borrow(DirHandle, slots + i).peer != 0 {
-                                rt.copy(to, slots + i, bytes[DirHandle])
-                                to = to + bytes[DirHandle]
+                    if cell.kind <= 7 {
+                        let table = rt.borrow_mut(SlotTable, p + rt.offset_of(SlottedPort, table))
+                        slots = table.slots
+                        table.slots = 0
+                        if kept != 0 {
+                            table.slots = fresh
+                            fresh = 0
+                            let mut to = table.slots
+                            i = 0
+                            while i < table.extent_bytes {
+                                if rt.borrow(DirHandle, slots + i).peer != 0 {
+                                    rt.copy(to, slots + i, bytes[DirHandle])
+                                    to = to + bytes[DirHandle]
+                                }
+                                i = i + bytes[DirHandle]
                             }
-                            i = i + bytes[DirHandle]
                         }
+                        table.extent_bytes = kept
                     }
-                    if cell.kind == 5 || cell.kind == 7 {
-                        cell.b = kept
-                    }
-                    room = cell.a - kept
-                    cell.a = kept
+                    room = cell.limit - kept
+                    cell.limit = kept
                     payer = rt.load64(p - 8)
                     rt.store64(p - 16, rt.load64(p - 16) - room)
                 }
@@ -737,10 +763,10 @@ fn serve_request(
                 rt.store64(reply + 40, row.id)
             }
             if receiving {
-                cell.boot = cell.boot - 64 * rt.load64(payload + 16)
+                cell.staged_bytes = cell.staged_bytes - 64 * rt.load64(payload + 16)
             }
             if row.room != 0 {
-                cell.boot = cell.boot - row.written
+                cell.staged_bytes = cell.staged_bytes - row.written
                 // Secured uses all four trailing reply words for the peer digest.
                 if kind != 5 && !(kind == 6 && (op == 6 || op == 28)) {
                     rt.store64(reply + 48, row.written)
@@ -862,29 +888,32 @@ pub fn hirsel_core_clock_due(ctx: u64, handle: u64, at: u64) -> u8 noalloc {
 fn drop_port(p: u64) noalloc {
     if rt.load64(p + 8) == 0x636f7265 {
         let cell = rt.borrow_mut(Cell, p)
-        if cell.kind == 7 {
-            let mut offset = 0
-            while offset < cell.b {
-                let notice = rt.load64(cell.slots + offset + 16)
-                if notice != 0 {
-                    hirsel_core_free(notice, 0)
+        if cell.kind <= 7 {
+            let table = rt.borrow(SlotTable, p + rt.offset_of(SlottedPort, table))
+            if cell.kind == 7 {
+                let mut offset = 0
+                while offset < table.extent_bytes {
+                    let notice = rt.load64(table.slots + offset + 16)
+                    if notice != 0 {
+                        hirsel_core_free(notice, 0)
+                    }
+                    offset = offset + 32
                 }
-                offset = offset + 32
             }
-        }
-        if cell.kind == 6 {
-            let mut i = 0
-            while i < cell.length {
-                let slot = cell.slots + i
-                if rt.load64(slot + 16) == 3 || rt.load64(slot + 16) == 4 {
-                    let state = rt.load64(slot + 24)
-                    hirsel_core_free(state, rt.load64(state - 16))
+            if cell.kind == 6 {
+                let mut i = 0
+                while i < table.extent_bytes {
+                    let slot = table.slots + i
+                    if rt.load64(slot + 16) == 3 || rt.load64(slot + 16) == 4 {
+                        let state = rt.load64(slot + 24)
+                        hirsel_core_free(state, rt.load64(state - 16))
+                    }
+                    i = i + 32
                 }
-                i = i + 32
             }
-        }
-        if cell.slots != 0 {
-            discard(cell.slots)
+            if table.slots != 0 {
+                discard(table.slots)
+            }
         }
         let mut pending = cell.pending
         cell.pending = 0
