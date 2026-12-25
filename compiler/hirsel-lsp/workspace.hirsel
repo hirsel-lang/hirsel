@@ -6,40 +6,73 @@ pub type CachedMember {
     directory: String,
     package_id: String,
     result: compiler.MemberResult,
-    module: Option[source.syntax.Module],
-    checked: Option[hcompiler.check.Checked],
-    emits: List[bool],
-    // The refused functions of `module`: its check ran without their bodies.
-    blanked: List[analysis.workspace.Blanked],
-    last_module: Option[source.syntax.Module],
-    last_checked: Option[hcompiler.check.Checked],
-    last_blanked: List[analysis.workspace.Blanked],
-    // The last tree that parsed, if it has no check. Only a member without `module` has one.
-    last_parsed: Option[source.syntax.Module],
-    // What the next parse needs to reuse the rows of `written_tree`.
-    reads: Option[hcompiler.check.SourceReads],
+    snapshot: MemberSnapshot,
     is_single_root: bool
 }
 
-// A tree with every row as written, but for the functions in `blanked`, which keep what was.
-pkg scoped type Written {
-    tree: View[source.syntax.Module],
-    blanked: View[List[analysis.workspace.Blanked]]
+pub type MemberSnapshot = Unparsed(Option[MemberTree]) | Current(MemberTree)
+
+pub type MemberTree =
+    CheckedTree(CheckedMember, List[bool], hcompiler.check.SourceReads)
+    | ParsedTree(
+        source.syntax.Module,
+        List[bool],
+        hcompiler.check.SourceReads,
+        Option[CheckedMember],
+    )
+
+pub type CheckedMember {
+    tree: source.syntax.Module,
+    checked: hcompiler.check.Checked,
+    blanked: List[analysis.workspace.Blanked],
 }
 
-// The newest written tree. A check adds instances after a member's own functions and expressions,
-// so its checked tree serves.
+pkg fn current_module(item: CachedMember) -> Option[View[source.syntax.Module]] in item {
+    match view item.snapshot {
+        Current(CheckedTree(c, ..)) => Some(view c.tree),
+        Current(ParsedTree(m, ..)) => Some(view m),
+        Unparsed(_) => None,
+    }
+}
+
+pkg fn current_check(
+    item: CachedMember,
+) -> Option[(View[source.syntax.Module], View[hcompiler.check.Checked])] in item {
+    match view item.snapshot {
+        Current(CheckedTree(c, ..)) => Some((view c.tree, view c.checked)),
+        _ => None,
+    }
+}
+
+fn previous_check(item: CachedMember) -> Option[View[CheckedMember]] in item {
+    match view item.snapshot {
+        Unparsed(Some(CheckedTree(c, ..))) => Some(view c),
+        Unparsed(Some(ParsedTree(_, _, _, Some(c)))) => Some(view c),
+        Current(ParsedTree(_, _, _, Some(c))) => Some(view c),
+        _ => None,
+    }
+}
+
+pkg scoped type Written {
+    tree: View[source.syntax.Module],
+    blanked: Option[View[List[analysis.workspace.Blanked]]],
+    reads: View[hcompiler.check.SourceReads],
+}
+
 pkg fn written_tree(item: CachedMember) -> Option[Written] in item {
-    if let Some(m) = view item.last_parsed {
-        return Some(Written(tree: view m, blanked: view item.blanked))
+    let saved = match view item.snapshot {
+        Current(tree) => view tree,
+        Unparsed(Some(tree)) => view tree,
+        Unparsed(None) => return None,
     }
-    if let Some(m) = view item.module {
-        return Some(Written(tree: view m, blanked: view item.blanked))
+    match view saved {
+        CheckedTree(
+            c,
+            _,
+            reads,
+        ) => Some(Written(tree: view c.tree, blanked: Some(view c.blanked), reads: view reads)),
+        ParsedTree(m, _, reads, _) => Some(Written(tree: view m, blanked: None, reads: view reads)),
     }
-    if let Some(m) = view item.last_module {
-        return Some(Written(tree: view m, blanked: view item.last_blanked))
-    }
-    None
 }
 
 pub type Provider {
@@ -169,12 +202,12 @@ pub fn diagnostics(p: Provider) -> compiler.WorkspaceAnswer {
 pub fn advice(p: Provider, root_path: String, abs_path: Option[String]) -> List[facts.ShadowedArm] {
     let mut out: List[facts.ShadowedArm] = list.new()
     for item in p.cached {
-        let found = if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        let found = if let Some((m, chk)) = current_check(item) {
             facts.shadowed_arms(m, chk, item.is_single_root, clone(root_path), clone(abs_path))
-        } else if let Some(m) = view item.module {
+        } else if let Current(ParsedTree(m, emits, ..)) = view item.snapshot {
             facts.shadowed_arms_partial(
                 m,
-                item.emits,
+                emits,
                 item.is_single_root,
                 clone(root_path),
                 clone(abs_path),
@@ -207,7 +240,7 @@ pub fn discarded(
 ) -> List[facts.DiscardedFact] {
     let mut out: List[facts.DiscardedFact] = list.new()
     for item in p.cached {
-        let (Some(m), Some(chk)) = (view item.module, view item.checked) else {
+        let Some((m, chk)) = current_check(item) else {
             continue
         }
         for d in facts.discarded_cleanups(
@@ -251,7 +284,7 @@ pub fn source_bytes(p: Provider, root_path: String, abs_path: String) -> Option[
         return Some(clone(raw))
     }
     for item in p.cached {
-        if let Some(m) = view item.module {
+        if let Some(m) = current_module(item) {
             for u in m.units {
                 let snap = snapshot_unit_path(u.name, item.is_single_root)
                 let resolved = resolve_abs_origin(
@@ -280,7 +313,8 @@ fn has_incomplete_diag(rows: List[compiler.Diagnostic]) -> bool {
 
 pub fn incomplete_member(p: Provider, root_path: String) -> Option[String] {
     for item in p.cached {
-        if option.is_none(view item.checked) || has_incomplete_diag(item.result.diagnostics.rows) {
+        if option.is_none(current_check(item))
+            || has_incomplete_diag(item.result.diagnostics.rows) {
             if !list.is_empty(item.result.facts) {
                 if let Some(orig) = view item.result.facts[0].primary {
                     return Some(resolve_abs_origin(
@@ -305,7 +339,7 @@ pub fn incomplete_member(p: Provider, root_path: String) -> Option[String] {
 pub fn has_generated_in_sites(p: Provider, root_path: String, sites: List[facts.SiteFact]) -> bool {
     for s in sites {
         for item in p.cached {
-            if let Some(m) = view item.module {
+            if let Some(m) = current_module(item) {
                 if facts.path_has_generated_declarations(
                     m,
                     item.is_single_root,
@@ -327,7 +361,7 @@ pub fn hover_at(
     byte_offset: u64,
 ) -> Option[facts.HoverFact] {
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        if let Some((m, chk)) = current_check(item) {
             if let Some(
                 mut h,
             ) = facts.hover(
@@ -385,7 +419,7 @@ pub fn definition_at(
     byte_offset: u64,
 ) -> Option[facts.DefinitionFact] {
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        if let Some((m, chk)) = current_check(item) {
             if let Some(
                 d,
             ) = facts.definition(
@@ -430,7 +464,7 @@ pub fn references_at(
     let mut out: List[facts.SiteFact] = list.new()
     let mut found_any = false
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        if let Some((m, chk)) = current_check(item) {
             if let Some(
                 sites,
             ) = facts.references(
@@ -546,7 +580,7 @@ pub fn inlay_hints_in(
 ) -> List[facts.InlayHintFact] {
     let mut out: List[facts.InlayHintFact] = list.new()
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        if let Some((m, chk)) = current_check(item) {
             let hints = facts.inlay_hints(
                 m,
                 chk,
@@ -588,7 +622,7 @@ pub fn signature_help_at(
     byte_offset: u64,
 ) -> Option[facts.SignatureFact] {
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        if let Some((m, chk)) = current_check(item) {
             if let Some(
                 sig,
             ) = facts.signature_help(
@@ -607,11 +641,16 @@ pub fn signature_help_at(
     let raw = source_bytes(p, clone(root_path), clone(abs_path))?
     for item in p.cached {
         if let Some(w) = written_tree(item) {
+            let empty: List[analysis.workspace.Blanked] = []
+            let blanked = match w.blanked {
+                Some(rows) => view rows,
+                None => view empty
+            }
             if let Some(
                 sig,
             ) = facts.signature_help_source(
                 w.tree,
-                w.blanked,
+                blanked,
                 clone(raw),
                 item.is_single_root,
                 clone(root_path),
@@ -632,7 +671,7 @@ pub fn document_outline_in(
 ) -> List[OutlineSymbol] {
     for item in p.cached {
         // Only a member that parsed this revision has a module.
-        if option.is_none(view item.module) {
+        if option.is_none(current_module(item)) {
             continue
         }
         if let Some(w) = written_tree(item) {
@@ -658,7 +697,7 @@ pub fn semantic_tokens_in(
     raw_text: Bytes,
 ) -> List[facts.SemanticTokenFact] {
     for item in p.cached {
-        if let Some(m) = view item.module {
+        if let Some(m) = current_module(item) {
             for u in m.units {
                 let snap = snapshot_unit_path(u.name, item.is_single_root)
                 let resolved = if item.is_single_root {
@@ -674,7 +713,10 @@ pub fn semantic_tokens_in(
                     return facts.semantic_tokens(
                         raw_text,
                         Some(clone(m)),
-                        clone(item.checked),
+                        match current_check(item) {
+                            Some((_, chk)) => Some(clone(chk)),
+                            None => None
+                        },
                         u.start,
                     )
                 }
@@ -695,7 +737,7 @@ pub fn prepare_rename_at(
     }
     let mut hit: Option[(u64, u64, String)] = None
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        if let Some((m, chk)) = current_check(item) {
             if let Some(
                 res,
             ) = facts.prepare_rename(
@@ -741,7 +783,7 @@ pub fn rename_sites_checked(
     }
     let mut hit = false
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        if let Some((m, chk)) = current_check(item) {
             if option
                 .is_some(facts.prepare_rename(
                 m,
@@ -788,7 +830,7 @@ pub fn completions_at(
 ) -> List[facts.Completion] {
     let raw_live = source_bytes(p, clone(root_path), clone(abs_path))
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.module, view item.checked) {
+        if let Some((m, chk)) = current_check(item) {
             let items = facts.completions_with_live(
                 m,
                 chk,
@@ -805,10 +847,10 @@ pub fn completions_at(
         }
     }
     for item in p.cached {
-        if let (Some(m), Some(chk)) = (view item.last_module, view item.last_checked) {
+        if let Some(c) = previous_check(item) {
             let items = facts.completions_with_live(
-                m,
-                chk,
+                c.tree,
+                c.checked,
                 item.is_single_root,
                 clone(root_path),
                 clone(item.directory),
@@ -1173,7 +1215,7 @@ pub fn fixes_in_opts(
                     Some(m),
                     Some(file_bytes),
                 ) = (
-                    view item.module,
+                    current_module(item),
                     read_member_file_bytes(p, item.directory, item.is_single_root, orig.path),
                 ) {
                     if orig.end <= list.len(file_bytes) {
