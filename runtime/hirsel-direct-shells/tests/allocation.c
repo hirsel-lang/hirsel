@@ -53,6 +53,86 @@ static void *foreign_miss_worker(void *arg) {
     return NULL;
 }
 
+static void assert_room(Context *ctx, uint64_t room) {
+    Allocation check = hirsel_core_frame_admit(ctx, room + 1, false);
+    assert(!check.pointer && check.capacity.available == room);
+}
+
+static void release(Context *ctx, void *p) {
+    if (!hirsel_core_free_small(ctx, p, SIZE)) hirsel_core_free_miss(ctx, p, SIZE);
+}
+
+// Credit leaving a closed limit reaches the nearest open payer exactly once, whether
+// that payer is the owner's own open limit, a closed limit further up or a foreign task.
+static void verify_nested_returns(Context *ctx, uint64_t room) {
+    enum { OUTER = 1024, INNER = 256 };
+    pthread_t t;
+
+    // Inner close forwards its leftover to the open outer limit, and the inner block's
+    // return walks the closed inner limit and credits the open outer limit.
+    assert(hirsel_core_limit_enter(ctx, OUTER).pointer);
+    assert(hirsel_core_limit_enter(ctx, INNER).pointer);
+    void *inner = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(inner);
+    hirsel_core_limit_exit(ctx);
+    assert_room(ctx, OUTER - INNER + (INNER - SIZE));
+    assert(!hirsel_core_free_small(ctx, inner, SIZE));
+    hirsel_core_free_miss(ctx, inner, SIZE);
+    assert_room(ctx, OUTER);
+    hirsel_core_limit_exit(ctx);
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, room);
+
+    // Both limits closed: the inner block's return releases the inner limit, passes the
+    // closed outer limit and credits the root, and the outer block's return then
+    // releases the outer limit.
+    assert(hirsel_core_limit_enter(ctx, OUTER).pointer);
+    void *outer = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(outer);
+    assert(hirsel_core_limit_enter(ctx, INNER).pointer);
+    inner = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(inner);
+    hirsel_core_limit_exit(ctx);
+    hirsel_core_limit_exit(ctx);
+    assert_room(ctx, room - 2 * SIZE);
+    release(ctx, inner);
+    assert_room(ctx, room - SIZE);
+    release(ctx, outer);
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, room);
+
+    // A foreign task returning a block of the closed inner limit posts the credit to the
+    // open outer limit's inbox instead.
+    assert(hirsel_core_limit_enter(ctx, OUTER).pointer);
+    assert(hirsel_core_limit_enter(ctx, INNER).pointer);
+    inner = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(inner);
+    hirsel_core_limit_exit(ctx);
+    assert(!pthread_create(&t, NULL, foreign_miss_worker, inner));
+    assert(!pthread_join(t, NULL));
+    assert_room(ctx, OUTER - SIZE);
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, OUTER);
+    hirsel_core_limit_exit(ctx);
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, room);
+
+    // Three levels: the deepest block's return passes two closed limits.
+    assert(hirsel_core_limit_enter(ctx, OUTER).pointer);
+    assert(hirsel_core_limit_enter(ctx, OUTER / 2).pointer);
+    assert(hirsel_core_limit_enter(ctx, INNER).pointer);
+    inner = hirsel_core_alloc(ctx, NULL, SIZE, 8, SIZE, false, 0).pointer;
+    assert(inner);
+    hirsel_core_limit_exit(ctx);
+    hirsel_core_limit_exit(ctx);
+    assert_room(ctx, OUTER - SIZE);
+    release(ctx, inner);
+    assert_room(ctx, OUTER);
+    hirsel_core_limit_exit(ctx);
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, room);
+}
+
 static void verify_free_small_miss(Context *ctx, uint64_t room, bool expect_fast_hit) {
     // Null handling: no-op, budget unchanged.
     hirsel_core_free_miss(ctx, NULL, SIZE);
@@ -92,6 +172,8 @@ static void verify_free_small_miss(Context *ctx, uint64_t room, bool expect_fast
     hirsel_core_refunds_drain(ctx);
     check = hirsel_core_frame_admit(ctx, room + 1, false);
     assert(!check.pointer && check.capacity.available == room);
+
+    verify_nested_returns(ctx, room);
 
     // 4. Lent-frame unlinking + non-lent free while lent_frames != 0.
     uint8_t frame_buf[SIZE];
