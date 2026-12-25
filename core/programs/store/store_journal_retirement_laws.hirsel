@@ -252,7 +252,7 @@ fn retirement_idle_check(db: Db, dir: Dir, rows: Table[u64, u64]) -> Result[(), 
         assert(get(rd, at, rows, k)? == Some(k + 1))
     }
     let (_, record) = read_page_manifest_file(dir)?
-    let last = file_seq(db)
+    let last = active_disk_seq(db)
     assert(record.first_live <= last && last - record.first_live < 4)
     retirement_check_files(dir, record.first_live, last + 1, true)?
     retirement_check_files(dir, 1, record.first_live, false)
@@ -267,12 +267,12 @@ fn journal_retirement_idle_cycles(tasks: Tasks, c: Clock) -> Result[(), String] 
     let (root, server) = sim_disk_mount(tasks, c, take base, std.sim.world.plan(4), CSIM_ROOM)
     let dir = host.open_dir(root, "s") ?=> |_| "idle fixture missing"
     let before = ss_files(dir)?
-    let mut previous = 0u64
+    let (store_id, floor_before) = read_page_manifest_file(dir) ?=> |e| ss_text("read manifest", e)
     for i in 0u64 .. 18 {
         let mut db = open_funded(tasks, dir, c, r, options) ?=> |e| ss_text("idle open", e)
         retirement_idle_check(db, dir, rows) ?=> |e| ss_text("idle rows and files", e)
-        assert(file_seq(db) > previous)
-        previous = file_seq(db)
+        // Lazy idle reopen never inflates empty segments on disk.
+        assert(!segment_created(db) && active_disk_seq(db) == floor_before.first_live)
         if i % 3 == 0 {
             match bind_declaration(mut db, Open, retirement_wrong_rows) {
                 Error(Missing("schema")) => (),
@@ -286,6 +286,22 @@ fn journal_retirement_idle_cycles(tasks: Tasks, c: Clock) -> Result[(), String] 
             close(take db) ?=> |e| ss_text("idle close", e)
         }
     }
+    // Synthesize 3 empty successor segments (4 total) and confirm OPEN_SEGMENTS
+    // retirement still collapses them cleanly on reopen.
+    for j in 1u64 .. 4u64 {
+        let (
+            take seg,
+            take end,
+        ) = journal_fixture_segment(dir, store_id, floor_before.first_live + j, 72)
+            ?=> |e| ss_text("empty successor fixture", e)
+        host.close(take seg) ?=> |_| "close fixture segment failed"
+        host.close(take end) ?=> |_| "close fixture end failed"
+    }
+    let retired = open_funded(tasks, dir, c, r, options) ?=> |e| ss_text("retire open", e)
+    retirement_idle_check(retired, dir, rows) ?=> |e| ss_text("retired rows and files", e)
+    let (_, floor_after) = read_page_manifest_file(dir) ?=> |e| ss_text("read retired manifest", e)
+    assert(floor_after.first_live == floor_before.first_live + 3)
+    close(take retired) ?=> |e| ss_text("retired close", e)
     let after = ss_files(dir)?
     for file in before {
         if string.starts_with(file.name, "p-") {
@@ -326,7 +342,7 @@ fn retirement_idle_sweep(
     // extreme of the pending directory changes across power loss.
     for k in 0u64 .. 32 {
         let Some(take stop) = ss_stop(tasks, c, r, options, clone(image), SsTending, k)? else {
-            assert(k > 0)
+            assert(!dirty || k > 0)
             return Ok(())
         }
         for keep in [false, true] {

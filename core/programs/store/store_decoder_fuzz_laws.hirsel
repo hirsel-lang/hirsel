@@ -42,7 +42,7 @@ fn fuzz_store_mutate(mut src: std.prop.Source, base: Bytes) -> Bytes {
     take out
 }
 
-fn fuzz_make_real_commit_payloads() -> Result[(Bytes, Bytes, Bytes), String] {
+fn fuzz_make_real_commit_payloads() -> Result[(Bytes, Bytes, Bytes, Bytes), String] {
     let id = StoreId(hi: 0x1122334455667788u64, lo: 0x8877665544332211u64)
     let mut db = open_memory(id, 4194304u64) ?=> |_| "fuzz: open_memory failed"
     let mut d = memory_declare(db, Migrate) ?=> |_| "fuzz: memory_declare failed"
@@ -90,7 +90,40 @@ fn fuzz_make_real_commit_payloads() -> Result[(Bytes, Bytes, Bytes), String] {
     list.put_word_le(mut fork_payload, 2u16)
     list.append(mut fork_payload, b"f0")
     list.put_word_le(mut fork_payload, 1u64)
-    Ok((clone(raw_payload), take zstd_payload, take fork_payload))
+    let mut act_catalog: List[(Bytes, Bytes)] = list.new()
+    list.push(mut act_catalog, (b"t:rows", b"spec"))
+    let mut act_rows: List[(Bytes, Bytes)] = list.new()
+    list.push(mut act_rows, (b"\x01", b"\x02"))
+    let mut act_cols: List[format.JournalActivationCollection] = list.new()
+    list.push(
+        mut act_cols,
+        format.JournalActivationCollection(
+            key: b"\x00\x00\x00\x01",
+            kind: 1u8,
+            compress: false,
+            log_first: 0u64,
+            log_next: 0u64,
+            cell_inline: None,
+            rows: take act_rows,
+        ),
+    )
+    let act_wire = format.encode_activation_frame(
+        hdr.context,
+        0u64,
+        format.JournalActivation(
+            at: 10u64,
+            next_table: 2u32,
+            fence: 1u32,
+            catalog: take act_catalog,
+            collections: take act_cols,
+            payload: 0u64,
+        ),
+    )
+        ?=> |_| "fuzz: encode_activation_frame failed"
+    let act_frame = manifest.disk_read_frame("fuzz", hdr.context, act_wire, 0u64, 0u8)
+        ?=> |_| "fuzz: disk_read_frame activation failed"
+    let act_payload = list.slice(act_wire, act_frame.payload, act_frame.end)
+    Ok((clone(raw_payload), take zstd_payload, take fork_payload, clone(act_payload)))
 }
 
 fn fuzz_commit_blob_summary(commit: format.JournalCommit) -> (u64, u64) {
@@ -110,8 +143,8 @@ fn fuzz_commit_blob_summary(commit: format.JournalCommit) -> (u64, u64) {
 
 @test
 fn test_fuzz_journal_decoders_parity() -> Result[(), String] {
-    let (raw_commit, zstd_commit, fork_payload) = fuzz_make_real_commit_payloads()?
-    // Sanity-check all 3 valid payloads succeed in both decoders.
+    let (raw_commit, zstd_commit, fork_payload, act_payload) = fuzz_make_real_commit_payloads()?
+    // Sanity-check all 4 valid payloads succeed in both decoders.
     for (
         kind,
         body,
@@ -119,6 +152,7 @@ fn test_fuzz_journal_decoders_parity() -> Result[(), String] {
         (0x0011u16, clone(raw_commit)),
         (format.COMMIT_ZSTD1_KIND, clone(zstd_commit)),
         (0x0012u16, clone(fork_payload)),
+        (format.ACTIVATION_KIND, clone(act_payload)),
     ] {
         let _ = journal_decode("fuzz", kind, clone(body))
             ?=> |_| "fuzz journal: valid payload rejected by journal_decode"
@@ -131,13 +165,15 @@ fn test_fuzz_journal_decoders_parity() -> Result[(), String] {
     cfg.seed = 71029
     let gen = std.prop.make(
         fn(mut src: std.prop.Source) -> (u16, Bytes) {
-            let pick = std.prop.below(mut src, 4u64)
+            let pick = std.prop.below(mut src, 5u64)
             if pick == 0u64 {
                 (0x0011u16, fuzz_store_mutate(mut src, raw_commit))
             } else if pick == 1u64 {
                 (format.COMMIT_ZSTD1_KIND, fuzz_store_mutate(mut src, zstd_commit))
             } else if pick == 2u64 {
                 (0x0012u16, fuzz_store_mutate(mut src, fork_payload))
+            } else if pick == 3u64 {
+                (format.ACTIVATION_KIND, fuzz_store_mutate(mut src, act_payload))
             } else {
                 let kind: u16 = int.truncate(std.prop.below(mut src, 65536u64))
                 (kind, fuzz_store_mutate(mut src, b""))
@@ -154,7 +190,10 @@ fn test_fuzz_journal_decoders_parity() -> Result[(), String] {
             let (kind, payload) = input
             let decoded = journal_decode("fuzz", kind, clone(payload))
             let prescanned = journal_prescan_event("fuzz", kind, clone(payload))
-            if kind == 0x0011u16 || kind == format.COMMIT_ZSTD1_KIND || kind == 0x0012u16 {
+            if kind == 0x0011u16
+                || kind == format.COMMIT_ZSTD1_KIND
+                || kind == 0x0012u16
+                || kind == format.ACTIVATION_KIND {
                 match (decoded, prescanned) {
                     (Ok(Commit(c)), Ok((blobs, high))) => {
                         let (exp_blobs, exp_high) = fuzz_commit_blob_summary(c)
@@ -168,6 +207,13 @@ fn test_fuzz_journal_decoders_parity() -> Result[(), String] {
                         if list.len(blobs) != 0u64 || high != 0u64 {
                             return Error(
                                 "fuzz journal: fork prescan reported non-empty blobs or stamp",
+                            )
+                        }
+                    },
+                    (Ok(Activation(_)), Ok((blobs, high))) => {
+                        if list.len(blobs) != 0u64 || high != 0u64 {
+                            return Error(
+                                "fuzz journal: activation prescan reported non-empty blobs or stamp",
                             )
                         }
                     },

@@ -230,6 +230,7 @@ fn disk_page_kind(
         0x0012 => true,
         0x0013 => true,
         0x0014 => true,
+        0x0015 => true,
         0x0021 => true,
         0x0022 => true,
         0x0023 => true,
@@ -832,13 +833,15 @@ fn decode_manifest_slot_raw(
 }
 
 // The selected slot and the other physical slot. `mirrored` holds when the
-// other slot already has exactly `raw`.
+// other slot already has exactly `raw`. `other_absent` holds only when the
+// unselected physical slot does not exist on disk.
 type SelectedSlot {
     raw: Bytes,
     id: store.StoreId,
     manifest: PageManifest,
     other: String,
     mirrored: bool,
+    other_absent: bool,
 }
 
 /// What a writable recovery still owes the unselected slot before its first
@@ -847,6 +850,7 @@ type SelectedSlot {
 pkg type ManifestMirror {
     slot: String,
     raw: Bytes,
+    other_absent: bool,
 }
 
 fn select_manifest_slot(d: Dir) -> Result[SelectedSlot, store.Error] waits {
@@ -868,6 +872,7 @@ fn select_manifest_slot(d: Dir) -> Result[SelectedSlot, store.Error] waits {
                 manifest: take m,
                 other: MANIFEST_B,
                 mirrored: true,
+                other_absent: false,
             )),
             SlotCorrupt(take err) => Error(take err),
             SlotAbsent => Error(Io(NotFound)),
@@ -884,6 +889,7 @@ fn select_manifest_slot(d: Dir) -> Result[SelectedSlot, store.Error] waits {
                     manifest: take m_b,
                     other: MANIFEST_A,
                     mirrored: false,
+                    other_absent: false,
                 ))
             } else {
                 Ok(SelectedSlot(
@@ -892,9 +898,21 @@ fn select_manifest_slot(d: Dir) -> Result[SelectedSlot, store.Error] waits {
                     manifest: take m_a,
                     other: MANIFEST_B,
                     mirrored: false,
+                    other_absent: false,
                 ))
             }
         },
+        (
+            SlotValid(take bytes_a, id_a, take m_a),
+            SlotAbsent,
+        ) => Ok(SelectedSlot(
+            raw: take bytes_a,
+            id: id_a,
+            manifest: take m_a,
+            other: MANIFEST_B,
+            mirrored: false,
+            other_absent: true,
+        )),
         (
             SlotValid(take bytes_a, id_a, take m_a),
             _,
@@ -904,6 +922,18 @@ fn select_manifest_slot(d: Dir) -> Result[SelectedSlot, store.Error] waits {
             manifest: take m_a,
             other: MANIFEST_B,
             mirrored: false,
+            other_absent: false,
+        )),
+        (
+            SlotAbsent,
+            SlotValid(take bytes_b, id_b, take m_b),
+        ) => Ok(SelectedSlot(
+            raw: take bytes_b,
+            id: id_b,
+            manifest: take m_b,
+            other: MANIFEST_A,
+            mirrored: false,
+            other_absent: true,
         )),
         (
             _,
@@ -914,6 +944,7 @@ fn select_manifest_slot(d: Dir) -> Result[SelectedSlot, store.Error] waits {
             manifest: take m_b,
             other: MANIFEST_A,
             mirrored: false,
+            other_absent: false,
         )),
         (SlotCorrupt(take err_a), _) => Error(take err_a),
         (SlotAbsent, SlotCorrupt(take err_b)) => Error(take err_b),
@@ -943,11 +974,12 @@ pkg fn select_page_manifest_file(
         manifest: take parsed,
         other,
         mirrored,
+        other_absent,
     ) = select_manifest_slot(d)?
     if mirrored {
         return Ok((id, take parsed, None))
     }
-    Ok((id, take parsed, Some(ManifestMirror(slot: other, raw: take raw))))
+    Ok((id, take parsed, Some(ManifestMirror(slot: other, raw: take raw, other_absent))))
 }
 
 fn disk_check_stamp(
@@ -1739,6 +1771,31 @@ pkg fn cleanup_directory_files_with_extras(
     orphan_end_seq: Option[u64],
     mut name: String,
 ) -> Result[bool, store.Error] waits {
+    let mut o1_done = true
+    cleanup_directory_files_o1(
+        d,
+        inventory,
+        extra_protected,
+        keep_below,
+        journal_floor,
+        remove_manifest_tmp,
+        orphan_end_seq,
+        mut name,
+        mut o1_done,
+    )
+}
+
+pkg fn cleanup_directory_files_o1(
+    d: Dir,
+    inventory: Map[u64, pages.PagePack],
+    extra_protected: Option[View[Map[u64, ()]]],
+    keep_below: u64,
+    journal_floor: u64,
+    remove_manifest_tmp: bool,
+    orphan_end_seq: Option[u64],
+    mut name: String,
+    mut o1_done: bool,
+) -> Result[bool, store.Error] waits {
     let (
         take buf_init,
         take batch_init,
@@ -1807,6 +1864,10 @@ pkg fn cleanup_directory_files_with_extras(
         }
         drop(take listing)
         let mut removed_any = false
+        if (saw_manifest_tmp || list.len(batch) != 0) && !o1_done {
+            disk_io(host.sync_dir(d))?
+            o1_done = true
+        }
         if saw_manifest_tmp {
             if disk_remove_optional(d, "MANIFEST.tmp")? {
                 removed_any = true
@@ -1917,80 +1978,12 @@ pkg fn complete_manifest_mirror(
 }
 
 // Under LOCK both slots were absent. Publish generation one's primary
-// atomically before creating the sibling. An interrupted sibling is either
-// identical or rejected by the normal frame checks, with B already durable.
-// Never write through an existing slot: readers may still hold its inode.
+// (`MANIFEST.b`) atomically in a single directory barrier alongside `j-1` and
+// `j-1.end`. `MANIFEST.a` remains absent until generation two's first cut
+// promotes cleanly to dual-slot (`MANIFEST.a` written first while `MANIFEST.b`
+// stays intact as fallback).
 pkg fn publish_genesis_slots(d: Dir, raw: Bytes) -> Result[(), store.Error] waits {
-    replace_manifest_slot(d, MANIFEST_B, raw)?
-    let mut sibling = disk_io(host.open(d, MANIFEST_A, CreateNew))?
-    if let Error(e) = host.write(mut sibling, raw) {
-        return Error(Io(e.error))
-    }
-    if prof.enabled() {
-        prof.mark(
-            prof.STAGE_LOG_SYNC,
-            prof.EDGE_BEGIN,
-            prof.ENTITY_SYNC,
-            1u64,
-            1u64,
-            list.len(raw),
-            prof.REASON_NONE,
-        )
-    }
-    let file_synced = disk_io(host.sync(mut sibling))
-    if prof.enabled() {
-        prof.mark(
-            prof.STAGE_LOG_SYNC,
-            prof.EDGE_END,
-            prof.ENTITY_SYNC,
-            1u64,
-            1u64,
-            list.len(raw),
-            if result.is_ok(file_synced) {
-                prof.REASON_COMMIT
-            } else {
-                prof.REASON_ABANDONED
-            },
-        )
-        prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, 1u64, 1u64)
-    }
-    file_synced?
-    disk_io(host.close(take sibling))?
-    if prof.enabled() {
-        prof.mark(
-            prof.STAGE_LOG_SYNC,
-            prof.EDGE_BEGIN,
-            prof.ENTITY_SYNC,
-            1u64,
-            1u64,
-            list.len(raw),
-            prof.REASON_NONE,
-        )
-    }
-    let dir_synced = disk_io(host.sync_dir(d))
-    if prof.enabled() {
-        prof.mark(
-            prof.STAGE_LOG_SYNC,
-            prof.EDGE_END,
-            prof.ENTITY_SYNC,
-            1u64,
-            1u64,
-            list.len(raw),
-            if result.is_ok(dir_synced) {
-                prof.REASON_COMMIT
-            } else {
-                prof.REASON_ABANDONED
-            },
-        )
-        prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, 1u64, 1u64)
-        prof.count(
-            types.PROF_COUNTER_IO_MAINT_MANIFEST_BYTES,
-            types.PROF_ENTITY_CHECKPOINT,
-            1u64,
-            list.len(raw),
-        )
-    }
-    dir_synced
+    replace_manifest_slot(d, MANIFEST_B, raw)
 }
 
 pkg fn publish_manifest_slots(d: Dir, raw: Bytes) -> Result[(), store.Error] waits {

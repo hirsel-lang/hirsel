@@ -705,9 +705,30 @@ pkg type JournalFork {
     watermark: u64
 }
 
-pkg type JournalEvent = Commit(JournalCommit) | Fork(JournalFork)
+pkg type JournalActivationCollection: send {
+    key: Bytes,
+    kind: u8,
+    compress: bool,
+    log_first: u64,
+    log_next: u64,
+    cell_inline: Option[Bytes],
+    rows: List[(Bytes, Bytes)]
+}
+
+pkg type JournalActivation: send {
+    at: u64,
+    next_table: u32,
+    fence: u32,
+    catalog: List[(Bytes, Bytes)],
+    collections: List[JournalActivationCollection],
+    payload: u64
+}
+
+pkg type JournalEvent = Commit(JournalCommit) | Fork(JournalFork) | Activation(JournalActivation)
 
 pkg const COMMIT_ZSTD1_KIND: u16 = 0x0014
+
+pkg const ACTIVATION_KIND: u16 = 0x0015
 
 // Plain (data-only) Directory COMMIT payloads >= 384 B try Format-25 0x0014
 // Zstd1 compression (capturing Lash-2's 439-454 B and 652-762 B clusters while
@@ -725,7 +746,7 @@ pkg fn is_commit_kind(kind: u16) -> bool noalloc {
 }
 
 pkg fn journal_event_kind(kind: u16) -> bool noalloc {
-    kind == 0x0011 || kind == COMMIT_ZSTD1_KIND || kind == 0x0013
+    kind == 0x0011 || kind == COMMIT_ZSTD1_KIND || kind == 0x0013 || kind == ACTIVATION_KIND
 }
 
 pkg fn journal_ops(file: String, raw: Bytes, mut at: u64) -> Result[List[JournalOp], store.Error] {
@@ -972,6 +993,187 @@ pkg fn journal_decode_fork(file: String, raw: Bytes) -> Result[JournalFork, stor
         forked_at: forked_at,
         name: take name,
         watermark: watermark,
+    ))
+}
+
+pkg fn encode_activation_frame(
+    ctx: DiskContext,
+    offset: u64,
+    act: JournalActivation,
+) -> Result[Bytes, Capacity] {
+    let mut payload: Bytes = list.with_capacity(256)
+    le(mut payload, act.at, 8)?
+    le(mut payload, int.widen(act.next_table), 4)?
+    le(mut payload, int.widen(act.fence), 4)?
+    le(mut payload, list.len(act.catalog), 4)?
+    for (key, value) in act.catalog {
+        blob(mut payload, key)?
+        blob(mut payload, value)?
+    }
+    le(mut payload, list.len(act.collections), 4)?
+    for col in act.collections {
+        list.append(mut payload, col.key)
+        list.push(mut payload, col.kind)
+        list.push(
+            mut payload,
+            if col.compress {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        if col.kind == 4u8 {
+            le(mut payload, col.log_first, 8)?
+            le(mut payload, col.log_next, 8)?
+        } else if col.kind == 3u8 {
+            match view col.cell_inline {
+                Some(raw) => {
+                    list.push(mut payload, 1u8)
+                    blob(mut payload, raw)?
+                },
+                None => list.push(mut payload, 0u8),
+            }
+        }
+        le(mut payload, list.len(col.rows), 4)?
+        for (rk, rv) in col.rows {
+            blob(mut payload, rk)?
+            blob(mut payload, rv)?
+        }
+    }
+    disk_seal(ctx, offset, ACTIVATION_KIND, 1, payload)
+}
+
+pkg fn journal_decode_activation(
+    file: String,
+    raw: Bytes,
+) -> Result[JournalActivation, store.Error] {
+    let mut pos = 0u64
+    let at = disk_number(file, raw, mut pos, 8)?
+    let next_table_u64 = disk_number(file, raw, mut pos, 4)?
+    if next_table_u64 == 0 || next_table_u64 >= 4294967295 {
+        return Error(disk_fault(file, pos - 4, Malformed))
+    }
+    let next_table: u32 = int.truncate(next_table_u64)
+    let fence: u32 = int.truncate(disk_number(file, raw, mut pos, 4)?)
+    let cat_count = disk_count(file, raw, mut pos, 9)?
+    let mut catalog: List[(Bytes, Bytes)] = list.new()
+    if cat_count != 0 {
+        types.capacity(list.try_reserve(mut catalog, cat_count))?
+    }
+    for i in 0 .. cat_count {
+        let key = disk_blob(file, raw, mut pos, 4096)?
+        if list.len(key) == 0 {
+            return Error(disk_fault(file, pos, Malformed))
+        }
+        if i != 0 && catalog[i - 1].0 >= key {
+            return Error(disk_fault(file, pos, Malformed))
+        }
+        let value = disk_blob(file, raw, mut pos, types.FORMAT_VALUE_MAX)?
+        list.push(mut catalog, (take key, take value))
+    }
+    let col_count = disk_count(file, raw, mut pos, 10)?
+    let mut collections: List[JournalActivationCollection] = list.new()
+    if col_count != 0 {
+        types.capacity(list.try_reserve(mut collections, col_count))?
+    }
+    let mut prev_col_id = 0u32
+    for i in 0 .. col_count {
+        if list.len(raw) - pos < 6 {
+            return Error(disk_fault(file, pos, Truncated))
+        }
+        let col_key = clone(list.slice(raw, pos, pos + 4))
+        let col_id: u32 = list.word_be(raw, pos)
+        pos += 4
+        if col_id == 0 || col_id >= next_table || (i != 0 && col_id <= prev_col_id) {
+            return Error(disk_fault(file, pos - 4, Malformed))
+        }
+        prev_col_id = col_id
+        let kind = raw[pos]
+        let flags = raw[pos + 1]
+        pos += 2
+        if kind < 1 || kind > 5 || flags > 1 {
+            return Error(disk_fault(file, pos - 2, Malformed))
+        }
+        let compress = flags == 1u8
+        let mut log_first = 0u64
+        let mut log_next = 0u64
+        let mut cell_inline: Option[Bytes] = None
+        if kind == 4u8 {
+            log_first = disk_number(file, raw, mut pos, 8)?
+            log_next = disk_number(file, raw, mut pos, 8)?
+            if log_first > log_next {
+                return Error(disk_fault(file, pos - 16, Malformed))
+            }
+        } else if kind == 3u8 {
+            let has_inline = disk_number(file, raw, mut pos, 1)?
+            if has_inline == 1 {
+                let inline_raw = disk_blob(file, raw, mut pos, 256)?
+                if list.len(inline_raw) < 2 {
+                    return Error(disk_fault(file, pos, Malformed))
+                }
+                cell_inline = Some(take inline_raw)
+            } else if has_inline != 0 {
+                return Error(disk_fault(file, pos - 1, Malformed))
+            }
+        }
+        let row_count = disk_count(file, raw, mut pos, 8)?
+        if kind == 3u8 {
+            if option.is_some(cell_inline) && row_count != 0 {
+                return Error(disk_fault(file, pos, Malformed))
+            }
+            if option.is_none(cell_inline) && row_count > 1 {
+                return Error(disk_fault(file, pos, Malformed))
+            }
+        } else if kind == 4u8 {
+            if row_count != log_next - log_first {
+                return Error(disk_fault(file, pos, Malformed))
+            }
+        }
+        let mut rows: List[(Bytes, Bytes)] = list.new()
+        if row_count != 0 {
+            types.capacity(list.try_reserve(mut rows, row_count))?
+        }
+        for r in 0 .. row_count {
+            let rk = disk_blob(file, raw, mut pos, 4092)?
+            if r != 0 && rows[r - 1].0 >= rk {
+                return Error(disk_fault(file, pos, Malformed))
+            }
+            let rv = disk_blob(file, raw, mut pos, types.FORMAT_VALUE_MAX)?
+            if kind == 3u8 && list.len(rk) != 0 {
+                return Error(disk_fault(file, pos, Malformed))
+            }
+            if kind == 4u8 {
+                if list.len(rk) != 8
+                    || (list.word_be(rk, 0) : u64) != log_first + r
+                    || list.len(rv) < 2 {
+                    return Error(disk_fault(file, pos, Malformed))
+                }
+            }
+            list.push(mut rows, (take rk, take rv))
+        }
+        list.push(
+            mut collections,
+            JournalActivationCollection(
+                key: take col_key,
+                kind,
+                compress,
+                log_first,
+                log_next,
+                cell_inline: take cell_inline,
+                rows: take rows,
+            ),
+        )
+    }
+    if pos != list.len(raw) {
+        return Error(disk_fault(file, pos, Malformed))
+    }
+    Ok(JournalActivation(
+        at,
+        next_table,
+        fence,
+        catalog: take catalog,
+        collections: take collections,
+        payload: list.len(raw),
     ))
 }
 

@@ -65,10 +65,6 @@ fn disk_start_selected(
                 && page_record.deferred_frees.stamp == 0
             if can_single_pass {
                 let index = option.unwrap(page_record.checkpoint)
-                // O1. A dead opener can leave equal slots, or a segment, whose
-                // names are not durable. Settle them before any removal and
-                // before the successor segment is created.
-                manifest.disk_io(host.sync_dir(d))?
                 let mut reader: Option[
                     manifest.CheckpointReader,
                 ] = Some(manifest.open_checkpoint_reader(d, id, index, page_record.next_stamp)?)
@@ -334,6 +330,7 @@ fn disk_start_selected(
                 cut_first: 1,
                 seq: 1,
                 prev_end: 0,
+                segment_mode: journal.GenesisNoDirSync,
                 open_mode: GenesisOpen(take page_record),
                 pages: take page_disk,
                 limits,
@@ -358,7 +355,9 @@ fn disk_start_selected(
         introduced: take introduced,
         segments_replayed,
         frames_replayed,
+        deferred_sync_seq: initial_deferred_sync,
     ) = take recovered
+    let mut deferred_sync_seq = initial_deferred_sync
     check_evolution_open(evolution, loaded.store, replay.state)?
     let live_bytes = match lazy_live {
         Some(computed) => computed,
@@ -371,6 +370,8 @@ fn disk_start_selected(
     let pager.JournalReplay(
         state: take recovered_state,
         next_node: next_node,
+        next_table: replay_next_table,
+        fence: replay_fence,
         tiered: tiered,
         forked: take forked,
         ..,
@@ -461,10 +462,13 @@ fn disk_start_selected(
     }
     let mut page_record = take recovered_record
     let mut pending = take mirror
+    let mut o1_done = false
     if segments_replayed >= OPEN_SEGMENTS && uncovered == 0 && frames_replayed == 0 {
         // The last HEADER already has its file barrier. Settle its name
         // before making it the recovery floor, including after process death.
         manifest.disk_io(host.sync_dir(d))?
+        o1_done = true
+        deferred_sync_seq = None
         manifest.complete_manifest_mirror(d, replace(mut pending, None))?
         let Some(next) = int.checked_add(page_record.generation, 1) else {
             return Error(Limit(Ids))
@@ -475,17 +479,30 @@ fn disk_start_selected(
         page_record.checkpoint_sig = None
         manifest.disk_publish_manifest(d, id, page_record)?
     }
-    let removed_cleanup = manifest.cleanup_page_manifest_for_open(
+    let removed_cleanup = manifest.cleanup_page_manifest_for_open_o1(
         d,
         page_record,
         take cleanup,
         take pending,
         Some(seq),
+        mut o1_done,
     )?
     // Fence any removal (including an orphan successor END) or replayed tail
-    // before making the successor HEADER.
-    if removed_cleanup || frames_replayed > 0 {
+    // before creating the successor segment. On a clean idle reopen with no
+    // replayed frames and no removals, defer O1 and successor segment creation
+    // until the first mutating write or cut.
+    if removed_cleanup || frames_replayed > 0u64 {
         manifest.disk_io(host.sync_dir(d))?
+        o1_done = true
+    }
+    let segment_mode = if segments_replayed == 0u64 || frames_replayed > 0u64 {
+        if !o1_done {
+            manifest.disk_io(host.sync_dir(d))?
+        }
+        journal.EagerSegment
+    } else {
+        let needs_o1 = !o1_done
+        journal.LazySegment(needs_o1, deferred_sync_seq)
     }
     let open_mode = if stay_lazy {
         journal.LazyOpen(arc.new(clone(page_record)))
@@ -497,18 +514,19 @@ fn disk_start_selected(
         credit,
         pager_plan,
         store: id,
-        fence: page_record.fence,
+        fence: replay_fence,
         state: take state,
         live: live_bytes,
         tiered: tiered.total,
         resident_pages: resident_pages,
         uncovered: uncovered,
         next_node: next_node,
-        next_table: page_record.next_table,
+        next_table: replay_next_table,
         generation: page_record.generation,
         cut_first: page_record.first_live,
         seq: seq,
         prev_end: last_end,
+        segment_mode,
         open_mode: take open_mode,
         pages: take page_disk,
         limits: page_record.limits,
@@ -1075,6 +1093,7 @@ fn open_started(
         cut_first: cut_first,
         seq: seq,
         prev_end: prev_end,
+        segment_mode,
         open_mode: take open_mode,
         pages: take page_disk,
         limits: limits,
@@ -1162,6 +1181,7 @@ fn open_started(
         seq: seq,
         prev_end: prev_end,
         uncovered: uncovered,
+        mode: segment_mode,
         genesis: take genesis_manifest,
     )
     let directory = journal.start_directory_with(

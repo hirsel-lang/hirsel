@@ -4,7 +4,8 @@ type DirectoryJournalPrefix {
     introduced: List[Arc[format.DirectBlob]],
     high_stamp: u64,
     uncovered: u64,
-    frames: u64
+    frames: u64,
+    deferred_sync_seq: Option[u64]
 }
 
 // LOCK excludes new writers. The successor probe already drained and synced
@@ -14,9 +15,11 @@ fn scan_directory_segment(
     id: StoreId,
     first: u64,
     seq: u64,
+    allow_absent_genesis: bool,
     c: Clock,
     poll_ns: u64,
     mut retained: Option[(HostFile, format.DiskHeader)],
+    mut deferred_sync_seq: Option[u64],
     scan: scoped fn(
         mut format.JournalInput,
         String,
@@ -26,29 +29,79 @@ fn scan_directory_segment(
     ) -> Result[(u64, u64), Error] waits,
 ) -> Result[Option[(u64, u64, bool)], Error] waits {
     let path = manifest.journal_path(seq, "")?
+    let mut deferred_file: Option[HostFile] = None
     let (
         take opened,
         checked,
     ): (Option[format.JournalInput], Option[format.DiskHeader]) = if seq == first {
         let mut file = match host.open(d, path, Read) {
             Ok(take handle) => take handle,
+            Error(NotFound) if allow_absent_genesis && seq == 1u64 => {
+                if journal.genesis_absent_first_ok(d, id)? {
+                    return Ok(None)
+                }
+                return Error(format.disk_fault(path, 0, Header))
+            },
             Error(NotFound) => return Error(format.disk_fault(path, 0, Header)),
             Error(e) => return Error(Io(e)),
         }
         manifest.journal_wait_shared(mut file, c, poll_ns)?
-        (Some(journal.journal_input_fit(take file, true)?), None)
+        let size = match host.stat_file(mut file) {
+            Ok(st) => st.size,
+            Error(e) => {
+                let _ = close_recovery_file(take file)
+                return Error(Io(e))
+            },
+        }
+        if size == 72u64 {
+            // Defer syncing a clean 72-byte terminal segment on idle reopen
+            // until we know whether a successor exists (or until first write).
+            deferred_file = Some(take file)
+            (None, None)
+        } else {
+            (Some(journal.journal_input_fit(take file, true)?), None)
+        }
     } else if let Some((take file, header)) = replace(mut retained, None) {
         (Some(journal.journal_input_fit(take file, false)?), Some(header))
     } else {
         (None, None)
     }
     let mut input = take opened
-    let following = journal.journal_following_probe(d, id, seq, Some((c, poll_ns)), mut retained)?
+    let following = match journal.journal_following_probe(
+        d,
+        id,
+        seq,
+        Some((c, poll_ns)),
+        mut retained,
+    ) {
+        Ok(found) => found,
+        Error(take problem) => {
+            if let Some(take held) = take deferred_file {
+                let _ = close_recovery_file(take held)
+            }
+            let _ = close_recovery_input(take input)
+            return Error(take problem)
+        },
+    }
+    let final_item = option.is_none(following)
+    let mut deferred_here = false
+    if let Some(take held) = take deferred_file {
+        let mut file = take held
+        let opened_deferred = if final_item {
+            deferred_here = true
+            journal.journal_input_fit(take file, false)
+        } else {
+            journal.journal_input_fit(take file, true)
+        }
+        input = match take opened_deferred {
+            Ok(take inp) => Some(take inp),
+            Error(take problem) => return Error(take problem),
+        }
+    }
     let boundary = match following {
         Some(h) => Some(h.prev_end),
         None => journal.disk_end_locked(d, id, seq)?,
     }
-    let final_item = option.is_none(following)
     let mut incomplete = false
     let scanned = if let Some(mut current) = input {
         let header = match checked {
@@ -90,6 +143,9 @@ fn scan_directory_segment(
     let (end, bytes_read) = scanned?
     ended?
     closed?
+    if deferred_here && final_item {
+        deferred_sync_seq = Some(seq)
+    }
     Ok(Some((end, bytes_read, final_item)))
 }
 
@@ -115,6 +171,17 @@ fn select_directory_prefix(
     c: Clock,
     poll_ns: u64,
 ) -> Result[DirectoryJournalPrefix, Error] waits {
+    select_directory_prefix_with(d, id, first, c, poll_ns, false)
+}
+
+fn select_directory_prefix_with(
+    d: Dir,
+    id: StoreId,
+    first: u64,
+    c: Clock,
+    poll_ns: u64,
+    allow_absent_genesis: bool,
+) -> Result[DirectoryJournalPrefix, Error] waits {
     let mut seq = first
     let mut prefix = DirectoryJournalPrefix(
         first: first,
@@ -123,17 +190,21 @@ fn select_directory_prefix(
         high_stamp: 0,
         uncovered: 0,
         frames: 0,
+        deferred_sync_seq: None,
     )
     let mut retained: Option[(HostFile, format.DiskHeader)] = None
     loop forever {
+        let mut deferred_seq = prefix.deferred_sync_seq
         let scanned = scan_directory_segment(
             d,
             id,
             first,
             seq,
+            allow_absent_genesis,
             c,
             poll_ns,
             mut retained,
+            mut deferred_seq,
             scoped fn(
                 mut input: format.JournalInput,
                 path: String,
@@ -144,6 +215,7 @@ fn select_directory_prefix(
                 select_directory_segment(mut input, path, header, boundary, last, mut prefix)
             },
         )
+        prefix.deferred_sync_seq = deferred_seq
         let (end, segment_bytes, final_item) = match take scanned {
             Ok(Some(pair)) => pair,
             Ok(None) => {
@@ -384,6 +456,20 @@ fn recover_directory_segment(
                                 return Ok(())
                             }
                         },
+                        Activation(take act) => {
+                            if let Error(
+                                take problem,
+                            ) = canonicalize_replay_state(mut state.replay, state.roots_slot) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                            if let Error(
+                                take problem,
+                            ) = journal_apply(path, mut state.replay, Activation(take act)) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                        },
                     }
                     accepted += end - at
                 }
@@ -455,7 +541,12 @@ fn recover_directory_prefix(
     ) = take acc
     let mut replay = take mut_replay
     canonicalize_replay_state(mut replay, roots_slot)?
-    let DirectoryJournalPrefix(introduced: take introduced, uncovered, ..) = take prefix
+    let DirectoryJournalPrefix(
+        introduced: take introduced,
+        uncovered,
+        deferred_sync_seq,
+        ..,
+    ) = take prefix
     Ok(journal.JournalRecovered(
         replay: take replay,
         seq: seq,
@@ -464,6 +555,7 @@ fn recover_directory_prefix(
         introduced: take introduced,
         segments_replayed,
         frames_replayed,
+        deferred_sync_seq,
     ))
 }
 
@@ -1484,6 +1576,20 @@ fn recover_directory_segment_lazy(
                                 return Ok(())
                             }
                         },
+                        Activation(take act) => {
+                            if let Error(
+                                take problem,
+                            ) = canonicalize_replay_state(mut state.replay, state.roots_slot) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                            if let Error(
+                                take problem,
+                            ) = txn.journal_apply(path, mut state.replay, Activation(take act)) {
+                                consumer_err = Some(take problem)
+                                return Ok(())
+                            }
+                        },
                         Commit(take commit) => {
                             loop forever {
                                 let applied = lazy_apply_commit_once(
@@ -1596,6 +1702,7 @@ fn finish_lazy_recovery(
     uncovered: u64,
     take introduced: List[Arc[format.DirectBlob]],
     segments_replayed: u64,
+    deferred_sync_seq: Option[u64],
     skip_empty_account: bool,
 ) -> Result[(journal.JournalRecovered, Option[u64]), Error] waits {
     let LazyRecoverAcc(
@@ -1625,6 +1732,7 @@ fn finish_lazy_recovery(
                 introduced: take introduced,
                 segments_replayed,
                 frames_replayed,
+                deferred_sync_seq,
             ),
             None,
         ))
@@ -1655,6 +1763,7 @@ fn finish_lazy_recovery(
             introduced: take introduced,
             segments_replayed,
             frames_replayed,
+            deferred_sync_seq,
         ),
         Some(live_bytes),
     ))
@@ -1688,15 +1797,18 @@ fn recover_directory_single_pass_lazy(
     let mut restart_two_pass = false
     let mut scan_fault: Option[Error] = None
     let mut retained: Option[(HostFile, format.DiskHeader)] = None
+    let mut deferred_sync_seq: Option[u64] = None
     loop forever {
         let scanned = scan_directory_segment(
             d,
             id,
             first,
             seq,
+            false,
             c,
             poll_ns,
             mut retained,
+            mut deferred_sync_seq,
             scoped fn(
                 mut input: format.JournalInput,
                 path: String,
@@ -1764,6 +1876,7 @@ fn recover_directory_single_pass_lazy(
         uncovered,
         take introduced,
         segments_replayed,
+        deferred_sync_seq,
         true,
     )?
     Ok(Some(take done))
@@ -1873,7 +1986,12 @@ fn recover_directory_prefix_lazy(
             end = boundary
         }
     }
-    let DirectoryJournalPrefix(introduced: take introduced, uncovered, ..) = take prefix
+    let DirectoryJournalPrefix(
+        introduced: take introduced,
+        uncovered,
+        deferred_sync_seq,
+        ..,
+    ) = take prefix
     let (
         take recovered,
         live_opt,
@@ -1885,6 +2003,7 @@ fn recover_directory_prefix_lazy(
         uncovered,
         take introduced,
         segments_replayed,
+        deferred_sync_seq,
         false,
     )?
     Ok((take recovered, option.unwrap(live_opt)))

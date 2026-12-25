@@ -336,6 +336,120 @@ fn publish_schema_plan(mut db: Db, take prepared: SchemaPlan) -> Result[Ticket, 
     publish_schema_plan_binding(mut db, take prepared, None, None, None, 0)
 }
 
+fn journal_activation_eligible(db: Db, replacement: ProposedMain) -> bool {
+    is_disk(db)
+        && directory_journal(db)
+        && db.accounting.checkpointed == 1u64
+        && db.frame_seq == 0u64
+        && option.is_none(view db.tend.flight)
+        && pages.holder_heads(db.holders)[0u64].head == 0u64
+        && list.len(pages.holder_heads(db.holders)) == 1u64
+        && list.len(pages.holder_pins(db.holders)) == 0u64
+        && option.is_none(replacement.activation)
+        && option.is_none(replacement.activation_horizon)
+        && option.is_none(replacement.drop_pin)
+        && list.len(replacement.superseded) == 0u64
+        && option.is_none(replacement.chunk_freed)
+        && list.len(replacement.step_rows) == 0u64
+        && queue_accounting(disk_state(db)).uncovered == 0u64
+        && !transfer.leased(disk_state(db).transfer)
+        && !pages.tiered_collections(replacement.roots.collections.root)
+        && pages.tree_stamp(replacement.roots.streams) == 0u64
+        && option.is_none(replacement.roots.keyed)
+}
+
+fn build_journal_activation_frame(
+    db: Db,
+    replacement: ProposedMain,
+    fence: u32,
+) -> Result[Option[Bytes], Error] {
+    let available = int.saturating_sub(
+        txn.available_journal(disk_state(db).options.journal_limit, db.call_streams.keyed_credit),
+        queue_accounting(disk_state(db)).uncovered,
+    )
+    let tx_limit = types.transaction_limit(db.limits)
+    let frame_limit = db.limits.frame
+    manifest.disk_allocation(
+        scoped fn() -> Result[Option[Bytes], Error] {
+            let mut cat_entries: List[(Bytes, Bytes)] = list.new()
+            let mut cat_cur = page_layout.cursor_open(
+                arc.share(replacement.roots.catalog.root),
+                None,
+                true,
+                false,
+            )
+            while let Some(row) = page_layout.cursor_next(mut cat_cur) forever {
+                list.push(mut cat_entries, (clone(row.key), clone(row.value)))
+            }
+            let mut col_entries: List[format.JournalActivationCollection] = list.new()
+            let mut col_cur = page_layout.cursor_open(
+                arc.share(replacement.roots.collections.root),
+                None,
+                true,
+                false,
+            )
+            while let Some(col_row) = page_layout.cursor_next(mut col_cur) forever {
+                let desc = pages.collection_descriptor(col_row.value)
+                if desc.residency != ResidentMemory {
+                    return Ok(None)
+                }
+                let kind = pages.descriptor_kind_byte(desc.kind)
+                let compress = desc.compress
+                let (log_first, log_next) = if kind == 4u8 {
+                    let bounds = pager.descriptor_bounds(col_row.value)
+                    (bounds.first, bounds.next)
+                } else {
+                    (0u64, 0u64)
+                }
+                let cell_inline = if kind == 3u8 {
+                    let ilen: u16 = list.word_le(col_row.value, 56u64)
+                    if ilen != 0u16 {
+                        Some(clone(list.slice(col_row.value, 58u64, 58u64 + int.widen(ilen))))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+                let mut rows: List[(Bytes, Bytes)] = list.new()
+                if let Some(child) = col_row.collection {
+                    let mut rcur = page_layout.cursor_open(arc.share(child), None, true, false)
+                    while let Some(r) = page_layout.cursor_next(mut rcur) forever {
+                        list.push(mut rows, (clone(r.key), clone(r.value)))
+                    }
+                }
+                list.push(
+                    mut col_entries,
+                    format.JournalActivationCollection(
+                        key: clone(col_row.key),
+                        kind,
+                        compress,
+                        log_first,
+                        log_next,
+                        cell_inline: take cell_inline,
+                        rows: take rows,
+                    ),
+                )
+            }
+            let act = format.JournalActivation(
+                at: replacement.at,
+                next_table: replacement.tables,
+                fence,
+                catalog: take cat_entries,
+                collections: take col_entries,
+                payload: 0u64,
+            )
+            let ctx = format.DiskContext(store: db.store, role: 2, seq: file_seq(db))
+            let raw = types.capacity(format.encode_activation_frame(ctx, file_end(db), act))?
+            let size = list.len(raw)
+            if size > frame_limit || size > available || size - 16u64 > tx_limit {
+                return Ok(None)
+            }
+            Ok(Some(take raw))
+        },
+    )
+}
+
 // `drop_pin` is the import pin an install removes in the same cut (§3.5a).
 // A plan with hot Tiered builds runs them first, and the cut drops the build
 // pin instead (§13.10a); an install's plan never queues one.
@@ -405,6 +519,81 @@ fn publish_schema_plan_binding(
     pages.set_next_node(mut db.holders, ids)
     indexes.install_bindings(mut db.indexes, take bindings)
     let previous = catalog.propose_fence(mut db.schema, required_fence)
+    // Empty genesis Directory store: commit initial schema/activation as
+    // Journal Frame #1 (0x0015) in j-1 instead of a full checkpoint cut.
+    if journal_activation_eligible(db, replacement) {
+        if let Ok(
+            Some(take raw),
+        ) = build_journal_activation_frame(db, replacement, fence_level(db)) {
+            let bank = match try_directory_bank(replacement.roots.collections.root) {
+                Ok(take prepared) => take prepared,
+                Error(take problem) => {
+                    catalog.restore_fence(mut db.schema, previous)
+                    return Error(take problem)
+                },
+            }
+            let resident_pages = match manifest.disk_allocation(
+                scoped fn() -> Result[u64, Error] {
+                    Ok(int.saturating_add(
+                        manifest.resident_images(
+                            [pages.share_roots(replacement.roots)],
+                            Some(manifest.pack_lists(disk_state(db).packs)),
+                        )?,
+                        manifest
+                            .resident_location_charge(manifest.pack_locations(
+                            disk_state(db).packs,
+                        )),
+                    ))
+                },
+            ) {
+                Ok(charged) => charged,
+                Error(take problem) => {
+                    catalog.restore_fence(mut db.schema, previous)
+                    return Error(take problem)
+                },
+            }
+            let size = list.len(raw)
+            let store = db.store
+            let opened = open_token(db)
+            db.frame_seq += 1u64
+            edit_disk(
+                mut db.mode,
+                scoped fn(mut state: DiskState) {
+                    advance_frame_offset(mut state, size)
+                },
+            )
+            let commit_ticket = Ticket(
+                store,
+                open: opened,
+                mark: Journal(db.frame_seq, 0u32, replacement.head),
+            )
+            if let Error(take problem) = handoff(mut db, Some(Detached(take raw)), None) {
+                catalog.restore_fence(mut db.schema, previous)
+                return Error(take problem)
+            }
+            if let Error(take problem) = durable(mut db, commit_ticket) {
+                catalog.restore_fence(mut db.schema, previous)
+                return Error(take problem)
+            }
+            let ProposedMain(
+                roots: take installed_roots,
+                head: installed_head,
+                at: installed_at,
+                tables: installed_tables,
+                ..,
+            ) = take replacement
+            replace_main_head(mut db, take installed_roots, installed_head, installed_at)
+            pages.install_bank(mut db.holders, 0, take bank)
+            catalog.set_next_table(mut db.schema, installed_tables)
+            db.accounting.resident = live_bytes
+            db.accounting.page_resident = resident_pages
+            db.accounting.changes += 1u64
+            db.accounting.settled = db.accounting.changes
+            publish(take publication)
+            db.attention_seq = int.saturating_add(db.attention_seq, 1)
+            return Ok(commit_ticket)
+        }
+    }
     let commit_ticket = match cut_install(mut db, ReplaceMain(take replacement, None)) {
         Ok(ticket) => ticket,
         Error(take problem) => {

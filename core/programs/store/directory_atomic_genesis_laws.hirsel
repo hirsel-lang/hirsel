@@ -1,0 +1,558 @@
+// Class-level durability and I/O laws for Neon Blitz #8 Win #1:
+//   1. Single-barrier atomic genesis (MANIFEST.b single-slot gen 1, j-1, j-1.end,
+//      one batched sync_dir) + journal-backed Frame #1 (0x0015 ACTIVATION_KIND)
+//      first activation + clean gen-2 dual-slot promotion on first cut.
+//   2. Lazy idle/read-only reopen (0 FileSynced, 0 DirectorySynced, 0 segment
+//      inflation) with exact segment continuity and full durability on the first
+//      mutating write or cut.
+
+fn atomic_genesis_write_row(mut db: Db, key: u64, value: u64) -> Result[(), Error] waits {
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let res = run(
+        mut db,
+        None,
+        (copy_env(rows), key, value),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, env.1, env.2)
+        },
+    )?
+    let Committed(done) = res else {
+        fail("atomic genesis law: row write refused")
+    }
+    durable(mut db, done.ticket)
+}
+
+fn atomic_genesis_verify_read_only(
+    dir: Dir,
+    c: Clock,
+    options: OpenPlan,
+    expected_version: u64,
+    expected_row: Option[u64],
+) -> Result[(), Error] waits {
+    let ro = open_read_only_funded(dir, c, clone(options))?
+    assert(version(read_only_snapshot(ro)) == expected_version)
+    if expected_version >= 1u64 {
+        let rows = read_only_table(ro, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        assert(read_only_get(ro, rows, 7u64)? == expected_row)
+    }
+    drop(take ro)
+    let _ = scrub_directory(dir, c)?
+    Ok(())
+}
+
+// Sweep a single WriteOrBarrier stop `k` across fresh genesis + Frame #1
+// (0x0015) activation + first durable user write (`rows[7] = 107`).
+// Returns (stopped, phase_mask) where phase_mask bits encode which clean
+// recovery phases were observed (1=NotFound, 2=v0, 4=v1, 8=v2).
+fn atomic_genesis_matrix_step(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    k: u64,
+) -> Result[(bool, u64), Error] waits {
+    let (
+        tap,
+        _taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(8)
+    let (
+        arm,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let room = 8388608u64
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_tapped_gated(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(30801),
+        room,
+        take tap,
+        take gates,
+        latest.handle(counts),
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let (fired, stop): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let _ = channel.try_send(arm, ArmStop(after: k, scope: WriteOrBarrier, fired: take fired))
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    let outcome = match open_funded(tasks, dir, c, r, options) {
+        Ok(take opened) => {
+            let mut db = take opened
+            let act = genesis_activation(mut db)
+            let ran = match act {
+                Ok(()) => atomic_genesis_write_row(mut db, 7u64, 107u64),
+                Error(take e) => Error(take e),
+            }
+            if let Error(_) = ran {
+                trust_opt_out("crash-sim/fault", mut db)
+            }
+            drop(take db)
+            take ran
+        },
+        Error(take e) => Error(take e),
+    }
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+    let stopped = match channel.try_receive(stop) {
+        Ok(true) => true,
+        _ => false,
+    }
+    // Post-ack Sync(j-1.end) runs asynchronously after durable() returns Ok(()),
+    // so the final ArmStop can fire after outcome is already Ok(()).
+    match outcome {
+        Ok(()) => (),
+        Error(Io(Closed)) | Error(Poisoned(Closed)) if stopped => (),
+        _ => fail("atomic genesis matrix: unexpected outcome at stop \(k)"),
+    }
+    let mut mask = 0u64
+    for keep in [false, true] {
+        let mut disk = clone(image)
+        let mut cut = if keep {
+            ss_cut(true)
+        } else {
+            l66_cut(0)
+        }
+        std.sim.fs.crash(mut disk, mut cut)
+        let (
+            after,
+            restarted,
+        ) = sim_disk_mount(tasks, c, take disk, std.sim.world.plan(30802), room)
+        let target = host.open_dir(after, "store") ?=> Io
+        options.create = false
+        match open_funded(tasks, target, c, r, options) {
+            Error(NotFound) => {
+                mask |= 1u64
+                // Clean retry on the same directory after partial pre-genesis crash.
+                options.create = true
+                let mut retry = open_funded(tasks, target, c, r, options)?
+                assert(version(snapshot(retry)) == 0u64)
+                genesis_activation(mut retry)?
+                atomic_genesis_write_row(mut retry, 7u64, 107u64)?
+                check_genesis_release(mut retry, true)?
+                close(take retry)?
+                let _ = scrub_directory(target, c)?
+            },
+            Ok(take opened) => {
+                let mut db = take opened
+                let ver = version(snapshot(db))
+                if ver == 0u64 {
+                    mask |= 2u64
+                    genesis_activation(mut db)?
+                    atomic_genesis_write_row(mut db, 7u64, 107u64)?
+                    check_genesis_release(mut db, true)?
+                    close(take db)?
+                } else if ver == 1u64 {
+                    mask |= 4u64
+                    check_genesis_release(mut db, false)?
+                    atomic_genesis_write_row(mut db, 7u64, 107u64)?
+                    check_genesis_release(mut db, true)?
+                    close(take db)?
+                } else if ver == 2u64 {
+                    mask |= 8u64
+                    check_genesis_release(mut db, true)?
+                    close(take db)?
+                    atomic_genesis_verify_read_only(target, c, options, 2u64, Some(107u64))?
+                } else {
+                    fail("atomic genesis matrix: unexpected version \(ver) at stop \(k)")
+                }
+                let _ = scrub_directory(target, c)?
+            },
+            Error(take e) => {
+                fail(
+                    "atomic genesis matrix: unexpected error at stop \(k), keep \(keep): \(csim_error_name(e))",
+                )
+            },
+        }
+        drop(take target)
+        let _ = sim_disk_unmount(take after, take restarted)
+    }
+    Ok((stopped, mask))
+}
+
+// Class-Level Law #1: Deterministic Genesis + Activation Crash Matrix Law.
+// Exercises every WriteOrBarrier stop across single-barrier genesis, Frame #1
+// (0x0015 ACTIVATION_KIND) commit, and first durable user write, plus explicit
+// filesystem fault states (missing/partial j-1, missing j-1.end, missing/partial
+// MANIFEST.b/MANIFEST.tmp, corrupt MANIFEST.a, pre-cut scrub/read-only, and
+// gen-1 single-slot -> gen-2 dual-slot promotion including split-slot recovery).
+@test
+fn directory_atomic_genesis_and_activation_crash_matrix(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    // Part A: Full WriteOrBarrier stop sweep across genesis + Frame #1 + user write.
+    let mut seen_mask = 0u64
+    let mut stop_count = 0u64
+    for k in 0u64 .. 32u64 {
+        let (stopped, mask) = atomic_genesis_matrix_step(tasks, c, r, k)?
+        seen_mask |= mask
+        if stopped {
+            stop_count += 1u64
+        } else {
+            break
+        }
+    }
+    // Genesis + Frame #1 + first user write must stay tightly bounded (<= 20 ops)
+    // and observe all 4 clean recovery phases: NotFound, v0, v1, v2.
+    assert(stop_count >= 12u64 && stop_count <= 20u64)
+    assert(seen_mask == 15u64)
+
+    // Part B: Explicit filesystem fault variants on single-slot genesis and Frame #1.
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    let room = 8388608u64
+
+    // B1: Partial genesis BEFORE MANIFEST.b (leftover j-1, j-1.end, partial MANIFEST.tmp).
+    {
+        let (
+            root,
+            server,
+        ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(30811), room)
+        let dir = csim_publication_set_up(root, "store")?
+        let id = StoreId(hi: 0x1122334455667788u64, lo: 0x99aabbccddeeff01u64)
+        let (take seg, take end) = journal_fixture_segment(dir, id, 1u64, 0u64)?
+        host.close(take seg) ?=> Io
+        host.close(take end) ?=> Io
+        manifest.disk_write_synced(dir, "MANIFEST.tmp", b"truncated-manifest")?
+        host.sync_dir(dir) ?=> Io
+        options.create = false
+        match open_funded(tasks, dir, c, r, options) {
+            Error(NotFound) => (),
+            _ => fail("B1: accepted directory without MANIFEST"),
+        }
+        options.create = true
+        let mut retry = open_funded(tasks, dir, c, r, options)?
+        assert(version(snapshot(retry)) == 0u64)
+        genesis_activation(mut retry)?
+        atomic_genesis_write_row(mut retry, 7u64, 107u64)?
+        check_genesis_release(mut retry, true)?
+        close(take retry)?
+        let _ = scrub_directory(dir, c)?
+        drop(take dir)
+        let _ = sim_disk_unmount(take root, take server)
+    }
+
+    // B2: Single-barrier MANIFEST.b persisted without j-1 (with j-1.end absent AND
+    // with valid j-1.end == 72), plus negative safety checks (j-1.end > 72 or j-2
+    // present MUST return Corrupt!).
+    for keep_end_72 in [false, true] {
+        let (
+            root,
+            server,
+        ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(30812), room)
+        let dir = csim_publication_set_up(root, "store")?
+        options.create = true
+        let db = open_funded(tasks, dir, c, r, options)?
+        let id = identity(db)
+        close(take db)?
+        assert(!journal.disk_exists(dir, manifest.MANIFEST_A)?)
+        assert(journal.disk_exists(dir, manifest.MANIFEST_B)?)
+        host.remove(dir, "j-1") ?=> Io
+        if !keep_end_72 {
+            host.remove(dir, "j-1.end") ?=> Io
+        }
+        host.sync_dir(dir) ?=> Io
+        // Read-only open + scrub_directory accept absent j-1 on empty gen-1 genesis.
+        options.create = false
+        options.expect = Some(id)
+        let ro = open_read_only_funded(dir, c, options)?
+        drop(take ro)
+        let _ = scrub_directory(dir, c)?
+        // Writable open recreates j-1 eagerly and accepts Frame #1 + write.
+        let mut recovered = open_funded(tasks, dir, c, r, options)?
+        assert(version(snapshot(recovered)) == 0u64 && segment_created(recovered))
+        assert(journal.disk_exists(dir, "j-1")?)
+        genesis_activation(mut recovered)?
+        atomic_genesis_write_row(mut recovered, 7u64, 107u64)?
+        check_genesis_release(mut recovered, true)?
+        close(take recovered)?
+        let _ = scrub_directory(dir, c)?
+        options.expect = None
+        drop(take dir)
+        let _ = sim_disk_unmount(take root, take server)
+    }
+
+    // B3: Negative checks: missing j-1 with j-1.end > 72 OR j-2 present OR
+    // truncated j-1 (< 72 bytes) MUST be refused as Corrupt.
+    {
+        let (
+            root,
+            server,
+        ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(30813), room)
+        let dir = csim_publication_set_up(root, "store")?
+        options.create = true
+        let db = open_funded(tasks, dir, c, r, options)?
+        let id = identity(db)
+        close(take db)?
+        options.create = false
+        // Truncated j-1 (< 72 bytes).
+        manifest.disk_write_synced(dir, "j-1", b"short-hdr")?
+        match open_funded(tasks, dir, c, r, options) {
+            Error(Corrupt(_)) => (),
+            _ => fail("B3: accepted truncated j-1"),
+        }
+        // Missing j-1 with j-1.end > 72.
+        host.remove(dir, "j-1") ?=> Io
+        manifest.disk_write_synced(dir, "j-1.end", journal_end_bytes(id, 1u64, 114u64))?
+        match open_funded(tasks, dir, c, r, options) {
+            Error(Corrupt(_)) => (),
+            _ => fail("B3: accepted missing j-1 with j-1.end > 72"),
+        }
+        // Missing j-1 with j-1.end == 72 but j-2 present.
+        manifest.disk_write_synced(dir, "j-1.end", journal_end_bytes(id, 1u64, 72u64))?
+        let (take seg2, take end2) = journal_fixture_segment(dir, id, 2u64, 72u64)?
+        host.close(take seg2) ?=> Io
+        host.close(take end2) ?=> Io
+        match open_funded(tasks, dir, c, r, options) {
+            Error(Corrupt(_)) => (),
+            _ => fail("B3: accepted missing j-1 when j-2 exists"),
+        }
+        drop(take dir)
+        let _ = sim_disk_unmount(take root, take server)
+    }
+
+    // B4: Missing j-1.end alongside valid post-Frame-#1 + user-write j-1, plus
+    // pre-cut read-only + scrub_directory, plus gen-1 single-slot -> gen-2
+    // dual-slot promotion AND split-slot (gen-2 MANIFEST.a + gen-1 MANIFEST.b)
+    // recovery!
+    {
+        let (
+            root,
+            server,
+        ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(30814), room)
+        let dir = csim_publication_set_up(root, "store")?
+        options.create = true
+        let mut db = open_funded(tasks, dir, c, r, options)?
+        genesis_activation(mut db)?
+        atomic_genesis_write_row(mut db, 7u64, 107u64)?
+        // Drop without closing so store stays in pre-cut Frame #1 state on disk.
+        trust_opt_out("crash-sim/fault", mut db)
+        drop(take db)
+        // Verify pre-cut on-disk shape: gen-1 MANIFEST.b only, MANIFEST.a absent, 0 packs.
+        assert(!journal.disk_exists(dir, manifest.MANIFEST_A)?)
+        assert(journal.disk_exists(dir, manifest.MANIFEST_B)?)
+        let (_, pre_m) = read_page_manifest_file(dir)?
+        assert(pre_m.generation == 1u64 && option.is_none(pre_m.checkpoint))
+        let gen1_b_raw = manifest.disk_read_file(dir, manifest.MANIFEST_B, 65536u64)?
+        // Remove j-1.end to simulate missing .end after crash.
+        host.remove(dir, "j-1.end") ?=> Io
+        host.sync_dir(dir) ?=> Io
+        // Read-only open + scrub_directory MUST recover Frame #1 + row 7 cleanly!
+        options.create = false
+        atomic_genesis_verify_read_only(dir, c, options, 2u64, Some(107u64))?
+        // Writable open recovers Frame #1 + row 7, then checkpoint promotes cleanly
+        // to dual-slot gen 2 (MANIFEST.a == MANIFEST.b).
+        let mut promoted = open_funded(tasks, dir, c, r, options)?
+        check_genesis_release(mut promoted, true)?
+        let _ = checkpoint(mut promoted)?
+        close(take promoted)?
+        assert(journal.disk_exists(dir, manifest.MANIFEST_A)?)
+        assert(journal.disk_exists(dir, manifest.MANIFEST_B)?)
+        let (_, gen2_m, gen2_mirror) = select_page_manifest_file(dir)?
+        assert(gen2_m.generation == 2u64 && option.is_none(gen2_mirror))
+        let gen2_a_raw = manifest.disk_read_file(dir, manifest.MANIFEST_A, 65536u64)?
+        let gen2_b_raw = manifest.disk_read_file(dir, manifest.MANIFEST_B, 65536u64)?
+        assert(gen2_a_raw == gen2_b_raw)
+        atomic_genesis_verify_read_only(dir, c, options, 2u64, Some(107u64))?
+        // Simulate crash mid-cut where gen-2 wrote MANIFEST.a while MANIFEST.b
+        // still held single-slot gen-1 bytes: reopen must mirror gen-2 onto MANIFEST.b.
+        manifest.disk_write_synced(dir, manifest.MANIFEST_B, gen1_b_raw)?
+        host.sync_dir(dir) ?=> Io
+        let mut split_recovered = open_funded(tasks, dir, c, r, options)?
+        check_genesis_release(mut split_recovered, true)?
+        close(take split_recovered)?
+        assert(manifest.disk_read_file(dir, manifest.MANIFEST_B, 65536u64)? == gen2_a_raw)
+        let _ = scrub_directory(dir, c)?
+        drop(take dir)
+        let _ = sim_disk_unmount(take root, take server)
+    }
+
+    Ok(())
+}
+
+// Class-Level Law #2: Idle / Read-Only Reopen & Lazy-Segment Law.
+// Proves that repeated idle/read-only wakes across clean shutdowns (close,
+// park, deactivate/activate) and simulated crashes perform 0 FileSynced +
+// 0 DirectorySynced and 0 j-* segment inflation, and that subsequent mutating
+// writes + crash recovery + explicit cut preserve 100% durability and exact
+// contiguous j-<seq> continuity.
+@test
+fn directory_lazy_idle_reopen_and_segment_continuity_law(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let room = 8388608u64
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(30821),
+        room,
+        Some(IoOrder(take send)),
+    )
+    let dir = csim_publication_set_up(root, "store")?
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+
+    // Setup: fresh empty genesis dropped before any activation (pre-cut empty idle).
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let id = identity(db)
+    trust_opt_out("crash-sim/fault", mut db)
+    drop(take db)
+    options.create = false
+    options.expect = Some(id)
+
+    // Phase 1a: Pre-cut empty genesis wakes (0 new segments created!).
+    for _ in 0u64 .. 4u64 {
+        let mut wake = open_funded(tasks, dir, c, r, options)?
+        assert(!segment_created(wake) && active_disk_seq(wake) == 1u64)
+        assert(!journal.disk_exists(dir, "j-2")?)
+        assert(version(snapshot(wake)) == 0u64)
+        trust_opt_out("crash-sim/fault", mut wake)
+        drop(take wake)
+    }
+
+    // Now activate via Frame #1 (0x0015), write row 7, and checkpoint cleanly
+    // to enter the steady post-checkpoint idle state.
+    let mut cut_db = open_funded(tasks, dir, c, r, options)?
+    genesis_activation(mut cut_db)?
+    atomic_genesis_write_row(mut cut_db, 7u64, 107u64)?
+    let _ = checkpoint(mut cut_db)?
+    close(take cut_db)?
+    let (_, steady_m) = read_page_manifest_file(dir)?
+    let steady_floor = steady_m.first_live
+    assert(!journal.disk_exists(dir, manifest.journal_path(steady_floor + 1u64, "")?)?)
+
+    // Phase 1b: 6 clean idle read-only wakes (2 x close, 2 x park, 2 x deactivate)
+    // delimited by root DirectorySynced(0, _) markers so IoOrder proves EXACTLY
+    // 0 FileSynced, 0 DirectorySynced, 0 Renamed, and 0 segment inflation!
+    let wake_cycles = 6u64
+    for i in 0u64 .. wake_cycles {
+        host.sync_dir(root) ?=> Io
+        if i < 2u64 {
+            let mut wake = open_funded(tasks, dir, c, r, options)?
+            assert(!segment_created(wake) && active_disk_seq(wake) == steady_floor)
+            check_genesis_release(mut wake, true)?
+            close(take wake)?
+        } else if i < 4u64 {
+            let mut wake = open_funded(tasks, dir, c, r, options)?
+            assert(!segment_created(wake) && active_disk_seq(wake) == steady_floor)
+            check_genesis_release(mut wake, true)?
+            park(take wake)?
+        } else {
+            let mut wake = open_funded(tasks, dir, c, r, options)?
+            assert(!segment_created(wake) && active_disk_seq(wake) == steady_floor)
+            check_genesis_release(mut wake, true)?
+            let idle_handle = deactivate(take wake)?
+            let mut again = activate(idle_handle, tasks, c, r)?
+            assert(!segment_created(again) && active_disk_seq(again) == steady_floor)
+            check_genesis_release(mut again, true)?
+            close(take again)?
+        }
+        host.sync_dir(root) ?=> Io
+        assert(!journal.disk_exists(dir, manifest.journal_path(steady_floor + 1u64, "")?)?)
+    }
+
+    // Phase 2: Lazy reopen followed by mutating writes + simulated power cut +
+    // recovery + scrub + lazy reopen followed by checkpoint without write.
+    let mut writer = open_funded(tasks, dir, c, r, options)?
+    assert(!segment_created(writer) && active_disk_seq(writer) == steady_floor)
+    atomic_genesis_write_row(mut writer, 9u64, 909u64)?
+    atomic_genesis_write_row(mut writer, 10u64, 1010u64)?
+    let write_seq = file_seq(writer)
+    assert(segment_created(writer) && write_seq == steady_floor + 1u64)
+    // Simulate sudden power cut right after durable acks.
+    trust_opt_out("crash-sim/fault", mut writer)
+    drop(take writer)
+    drop(take dir)
+    let mut image = sim_disk_unmount(take root, take server)
+
+    // Verify exact 0 FileSynced / 0 DirectorySynced / 0 Renamed across all 6 idle wakes!
+    let trace = result.unwrap(channel.receive(recv))
+    let mut setup_markers = 0u64
+    let mut in_window = false
+    let mut win_syncs = 0u64
+    let mut win_fences = 0u64
+    let mut win_renames = 0u64
+    let mut checked_windows = 0u64
+    for event in trace {
+        match event {
+            DirectorySynced(0, _) => {
+                // First root fence is csim_publication_set_up.
+                if setup_markers == 0u64 {
+                    setup_markers = 1u64
+                } else if checked_windows < wake_cycles {
+                    if in_window {
+                        if win_syncs != 0u64 || win_fences != 0u64 || win_renames != 0u64 {
+                            fail(
+                                "lazy idle wake \(checked_windows): \(win_syncs) file syncs, \(win_fences) dir syncs, \(win_renames) renames (expected 0, 0, 0)",
+                            )
+                        }
+                        checked_windows += 1u64
+                    }
+                    in_window = !in_window
+                    win_syncs = 0u64
+                    win_fences = 0u64
+                    win_renames = 0u64
+                }
+            },
+            FileSynced(_) if in_window => {
+                win_syncs += 1u64
+            },
+            DirectorySynced(_, _) if in_window => {
+                win_fences += 1u64
+            },
+            Renamed(..) if in_window => {
+                win_renames += 1u64
+            },
+            _ => (),
+        }
+    }
+    assert(checked_windows == wake_cycles)
+
+    // Crash the image keeping only durable state and verify 100% survival +
+    // exact contiguous j-<seq> continuity + lazy checkpoint without write!
+    let mut cut = l66_cut(0)
+    std.sim.fs.crash(mut image, mut cut)
+    let (after, restarted) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(30822), room)
+    let target = host.open_dir(after, "store") ?=> Io
+    let _ = scrub_directory(target, c)?
+    let mut recovered = open_funded(tasks, target, c, r, options)?
+    // Dirty crash recovery replays frames and eagerly creates write_seq + 1.
+    assert(segment_created(recovered) && file_seq(recovered) == write_seq + 1u64)
+    let rows = table(mut recovered, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rd = reader(recovered)?
+    let head = snapshot(recovered)
+    assert(get(rd, head, rows, 7u64)? == Some(107u64))
+    assert(get(rd, head, rows, 9u64)? == Some(909u64))
+    assert(get(rd, head, rows, 10u64)? == Some(1010u64))
+    close(take recovered)?
+    let (_, after_close_m) = read_page_manifest_file(target)?
+    let clean_seq = after_close_m.first_live
+    // Explicit checkpoint on a cleanly lazily reopened store reuses file_seq
+    // (clean_seq + 1) without skipping a segment number and records exact prev_end!
+    let mut lazy_cut = open_funded(tasks, target, c, r, options)?
+    assert(!segment_created(lazy_cut) && active_disk_seq(lazy_cut) == clean_seq)
+    let _ = checkpoint(mut lazy_cut)?
+    assert(segment_created(lazy_cut) && file_seq(lazy_cut) == clean_seq + 1u64)
+    close(take lazy_cut)?
+    let (_, final_m) = read_page_manifest_file(target)?
+    assert(final_m.first_live == clean_seq + 1u64)
+    let _ = scrub_directory(target, c)?
+    drop(take target)
+    let _ = sim_disk_unmount(take after, take restarted)
+    Ok(())
+}
