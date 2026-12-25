@@ -113,20 +113,63 @@ fn build_branch_section(
     Ok(arc.new(new_page(take image, take kids, list.new(), loose_below)))
 }
 
-fn copy_leaf_entries(
+fn copy_leaf_range(
     mut raw: Bytes,
     mut at: u64,
     slot_start: u64,
     slot_offset: u64,
     p: u64,
     page: Arc[Page],
+    lo: u64,
+    hi: u64,
     mut blobs: List[BlobSlot],
 ) {
+    if lo >= hi {
+        return ()
+    }
     let src = view page.image
     let src_p = u16_at(src.raw, 4)
     let n = count(src)
-    for i in 0 .. n {
-        put16(mut raw, slot_start + 2 * (slot_offset + i), at)
+    let whole_with_blobs = lo == 0 && hi == n && list.len(blobs) == 0
+    if !page.loose && p == src_p && (list.len(page.blobs) == 0 || whole_with_blobs) {
+        let src_heap = u32_at(src.raw, 16)
+        let src_start = u16_at(src.raw, src_heap + 2 * lo)
+        let src_end = if hi == n {
+            src_heap
+        } else {
+            u16_at(src.raw, src_heap + 2 * hi)
+        }
+        let span = src_end - src_start
+        list.copy_from_slice(mut raw, at, list.slice(src.raw, src_start, src_end))
+        if at == src_start {
+            list.copy_from_slice(
+                mut raw,
+                slot_start + 2 * slot_offset,
+                list.slice(src.raw, src_heap + 2 * lo, src_heap + 2 * hi),
+            )
+        } else if at > src_start {
+            let delta = at - src_start
+            for i in lo .. hi {
+                let off = u16_at(src.raw, src_heap + 2 * i) + delta
+                put16(mut raw, slot_start + 2 * (slot_offset + i - lo), off)
+            }
+        } else {
+            let delta = src_start - at
+            for i in lo .. hi {
+                let off = u16_at(src.raw, src_heap + 2 * i) - delta
+                put16(mut raw, slot_start + 2 * (slot_offset + i - lo), off)
+            }
+        }
+        if list.len(page.blobs) != 0 {
+            for held in page.blobs {
+                list.push(mut blobs, clone(held))
+            }
+        }
+        at += span
+        return ()
+    }
+    for i in lo .. hi {
+        put16(mut raw, slot_start + 2 * (slot_offset + i - lo), at)
         let entry_off = entry_at(src, i)
         let src_suffix = u16_at(src.raw, entry_off)
         let key_len = src_p + src_suffix
@@ -159,6 +202,28 @@ fn copy_leaf_entries(
         }
         at = out + cwidth
     }
+}
+
+fn copy_leaf_entries(
+    mut raw: Bytes,
+    mut at: u64,
+    slot_start: u64,
+    slot_offset: u64,
+    p: u64,
+    page: Arc[Page],
+    mut blobs: List[BlobSlot],
+) {
+    copy_leaf_range(
+        mut raw,
+        mut at,
+        slot_start,
+        slot_offset,
+        p,
+        page,
+        0,
+        count(page.image),
+        mut blobs,
+    )
 }
 
 fn merge_two_leaves(a: Arc[Page], b: Arc[Page], id: u64) -> Result[Arc[Page], Error] {
@@ -268,8 +333,8 @@ fn leaf_owned_slot(page: Page, slot: u64) -> PageSlot {
     PageSlot(row: take row, kid: take kid, blob: take blob)
 }
 
-// A cursor advance can retire whole leaves. Check every key and prior
-// against the shared image before skipping the copy and slot mutations.
+// A cursor advance can retire whole leaves. Check the tail key in O(1) first,
+// then verify every key and prior against the shared image before dropping the leaf.
 fn deletes_leaf[T](
     image: Image,
     source: T,
@@ -280,6 +345,22 @@ fn deletes_leaf[T](
     let n = count(image)
     if n == 0 || end - start < n {
         return Ok(false)
+    }
+    if n > 1 {
+        let mut tail_matches = false
+        edit_at(
+            source,
+            start + n - 1,
+            scoped fn(edit: SourceEdit) -> Result[(), Error] {
+                if let None = view edit.value {
+                    tail_matches = page_inline.compare_key(image.raw, n, n - 1, edit.key) == Equal
+                }
+                Ok(())
+            },
+        )?
+        if !tail_matches {
+            return Ok(false)
+        }
     }
     for slot in 0 .. n {
         let mut removed = false
@@ -582,204 +663,1026 @@ fn batch_branch_children(
     Ok(())
 }
 
-// Give an edited copy the canonical image and exact capacity a rebuild gives it.
-fn settle_copy(mut page: Page) -> Result[(), Error] {
-    if page.loose {
-        canonical_page(mut page)?
-        page.loose = false
-    }
+fn copy_with_exact_stamp(page: Arc[Page], id: u64) -> Arc[Page] {
     let n = list.len(page.image.raw)
-    if list.capacity(page.image.raw) != n {
-        let mut raw: Bytes = list.with_capacity(n)
-        list.append(mut raw, page.image.raw)
-        page.image.raw = take raw
-    }
-    Ok(())
+    let mut raw: Bytes = list.with_capacity(n)
+    list.append(mut raw, page.image.raw)
+    list.set_word_le(mut raw, 8, id)
+    arc
+        .new(Page(
+        image: Image(raw: take raw, domain: page.image.domain),
+        kids: if list.len(page.kids) == 0 {
+            list.new()
+        } else {
+            clone(page.kids)
+        },
+        blobs: if list.len(page.blobs) == 0 {
+            list.new()
+        } else {
+            clone(page.blobs)
+        },
+        rows: page.rows,
+        charge: page.charge,
+        loose: page.loose,
+        loose_below: page.loose_below,
+    ))
 }
 
-fn write_batch_inline(mut page: Page, key: Bytes, raw: Bytes, slot: u64, hit: bool) -> bool {
-    if page.loose {
-        return false
+fn leaf_slot_common_prefix(raw: Bytes, p: u64, slot_at: u64, other: Bytes) -> u64 noalloc {
+    let shared = common_prefix(list.slice(raw, HEADER, HEADER + p), other)
+    if shared != p {
+        return shared
     }
-    let prior = if hit {
-        entry_at(page.image, slot)
-    } else {
-        0u64
-    }
-    let Some(
-        fit,
-    ) = page_inline.leaf_fit(
-        page.image,
-        key,
-        raw,
-        slot,
-        hit,
-        prior,
-        false,
-        count(page.image),
-        u32_at(page.image.raw, 16),
-        TARGET,
-        PRIVATE_MAX,
-    ) else {
-        return false
-    }
-    if int.widen(fit.needed) > list.capacity(page.image.raw) {
-        let old = list.len(page.image.raw)
-        list.reserve(mut page.image.raw, order.max(int.widen(fit.needed), 2 * old) - old)
-    }
-    page_inline.write(mut page.image.raw, key, raw, fit)
-    if !fit.rewrite {
-        changed_totals(
-            mut page,
-            int.widen(fit.old_rows),
-            int.widen(fit.old_charge),
-            1,
-            int.widen(fit.charge),
+    let suffix = u16_at(raw, slot_at)
+    p
+        + common_prefix(
+            list.slice(raw, slot_at + 2, slot_at + 2 + suffix),
+            list.slice(other, p, list.len(other)),
         )
-    }
-    true
 }
 
-// Returns None without advancing `next` to fall back to rebuild; a fit commits its stamp draw before settling.
-fn edit_batch_leaf[T](
+fn write_source_leaf_entry(
+    mut raw: Bytes,
+    at: u64,
+    p: u64,
+    key: Bytes,
+    val: Bytes,
+    shared: Option[View[Arc[Bytes]]],
+    inline: u64,
+    blob_stamp: u64,
+    mut blobs: List[BlobSlot],
+) -> u64 {
+    let cell = write_key(mut raw, at, p, key)
+    let width = list.len(val)
+    if width <= inline {
+        return write_inline(mut raw, cell, val)
+    }
+    let ord: u16 = int.truncate(list.len(blobs))
+    let overflow = hot_blob_ref(blob_stamp, val, width, ord)
+    let contents: Arc[Bytes] = match shared {
+        None => arc.new(clone(val)),
+        Some(backing) => arc.share(backing),
+    }
+    list.push(mut blobs, HotBlob(take contents))
+    write_blob(mut raw, cell, overflow)
+}
+
+type KeyRef = ExistingSlot(u64) | SourceSlot(u64)
+
+type MatchedEdit {
+    source_idx: u64,
+    slot: u64,
+    blob_stamp: u64,
+    in_width: u32,
+    val_offset: u32,
+    hit: bool,
+    is_put: bool
+}
+
+type LeafPlanRow {
+    idx: u64,
+    blob_stamp: u64,
+    width: u32,
+    from_source: bool
+}
+
+fn key_ref_common_prefix[T](
+    image: Image,
+    old_p: u64,
+    source: T,
+    edit_at: EditSource[T],
+    a: KeyRef,
+    b: KeyRef,
+) -> Result[u64, Error] {
+    let raw = view image.raw
+    match (a, b) {
+        (ExistingSlot(sa), ExistingSlot(sb)) => {
+            let at_a = entry_at(image, sa)
+            let suf_a = u16_at(raw, at_a)
+            if sa == sb {
+                return Ok(old_p + suf_a)
+            }
+            let at_b = entry_at(image, sb)
+            let suf_b = u16_at(raw, at_b)
+            Ok(
+                old_p
+                    + common_prefix(
+                        list.slice(raw, at_a + 2, at_a + 2 + suf_a),
+                        list.slice(raw, at_b + 2, at_b + 2 + suf_b),
+                    ),
+            )
+        },
+        (ExistingSlot(sa), SourceSlot(bi)) => {
+            let at_a = entry_at(image, sa)
+            let mut result = 0u64
+            edit_at(
+                source,
+                bi,
+                scoped fn(op: SourceEdit) -> Result[(), Error] {
+                    result = leaf_slot_common_prefix(raw, old_p, at_a, op.key)
+                    Ok(())
+                },
+            )?
+            Ok(result)
+        },
+        (SourceSlot(ai), ExistingSlot(sb)) => {
+            let at_b = entry_at(image, sb)
+            let mut result = 0u64
+            edit_at(
+                source,
+                ai,
+                scoped fn(op: SourceEdit) -> Result[(), Error] {
+                    result = leaf_slot_common_prefix(raw, old_p, at_b, op.key)
+                    Ok(())
+                },
+            )?
+            Ok(result)
+        },
+        (SourceSlot(ai), SourceSlot(bi)) => {
+            let mut result = 0u64
+            if ai == bi {
+                edit_at(
+                    source,
+                    ai,
+                    scoped fn(op: SourceEdit) -> Result[(), Error] {
+                        result = list.len(op.key)
+                        Ok(())
+                    },
+                )?
+                return Ok(result)
+            }
+            edit_at(
+                source,
+                ai,
+                scoped fn(ea: SourceEdit) -> Result[(), Error] {
+                    edit_at(
+                        source,
+                        bi,
+                        scoped fn(eb: SourceEdit) -> Result[(), Error] {
+                            result = common_prefix(ea.key, eb.key)
+                            Ok(())
+                        },
+                    )
+                },
+            )?
+            Ok(result)
+        },
+    }
+}
+
+fn write_key_ref_prefix[T](
+    mut raw: Bytes,
+    p_new: u64,
+    image: Image,
+    old_p: u64,
+    source: T,
+    edit_at: EditSource[T],
+    first_key: KeyRef,
+) -> Result[(), Error] {
+    if p_new == 0 {
+        return Ok(())
+    }
+    match first_key {
+        ExistingSlot(s) => {
+            let src = view image.raw
+            let from_prefix = order.min(p_new, old_p)
+            if from_prefix != 0 {
+                list.copy_from_slice(mut raw, HEADER, list.slice(src, HEADER, HEADER + from_prefix))
+            }
+            if p_new > old_p {
+                let at = entry_at(image, s)
+                list.copy_from_slice(
+                    mut raw,
+                    HEADER + old_p,
+                    list.slice(src, at + 2, at + 2 + p_new - old_p),
+                )
+            }
+            Ok(())
+        },
+        SourceSlot(si) => edit_at(
+            source,
+            si,
+            scoped fn(op: SourceEdit) -> Result[(), Error] {
+                list.copy_from_slice(mut raw, HEADER, list.slice(op.key, 0, p_new))
+                Ok(())
+            },
+        ),
+    }
+}
+
+fn append_key_ref_separator[T](
+    mut divider: Bytes,
+    image: Image,
+    old_p: u64,
+    source: T,
+    edit_at: EditSource[T],
+    left: KeyRef,
+    right: KeyRef,
+) -> Result[(), Error] {
+    let sep_len = key_ref_common_prefix(image, old_p, source, edit_at, left, right)? + 1
+    match right {
+        SourceSlot(si) => edit_at(
+            source,
+            si,
+            scoped fn(op: SourceEdit) -> Result[(), Error] {
+                list.append(mut divider, list.slice(op.key, 0, sep_len))
+                Ok(())
+            },
+        ),
+        ExistingSlot(s) => {
+            let src = view image.raw
+            list.reserve(mut divider, sep_len)
+            let from_prefix = order.min(sep_len, old_p)
+            if from_prefix != 0 {
+                list.append(mut divider, list.slice(src, HEADER, HEADER + from_prefix))
+            }
+            if sep_len > old_p {
+                let at = entry_at(image, s)
+                list.append(mut divider, list.slice(src, at + 2, at + 2 + sep_len - old_p))
+            }
+            Ok(())
+        },
+    }
+}
+
+fn plan_row_ref(item: LeafPlanRow) -> KeyRef noalloc {
+    if item.from_source {
+        SourceSlot(item.idx)
+    } else {
+        ExistingSlot(item.idx)
+    }
+}
+
+// Compare a pre-loaded page slot separator against `key`, returning true iff
+// `stored_sep > key` (i.e. `key` belongs before the separator slot).
+fn key_before_sep(
+    raw: Bytes,
+    sep_p: u64,
+    sep_at: u64,
+    sep_tail: u64,
+    sep_head: u64,
+    key: Bytes,
+) -> bool noalloc {
+    let key_width = list.len(key)
+    if sep_p != 0 {
+        if sep_p <= 8 && key_width >= 8 {
+            let stored: u64 = list.word_be(raw, HEADER + sep_p - 8)
+            let whole: u64 = list.word_be(key, 0)
+            let shift = 64 - 8 * sep_p
+            let prefix = stored << shift
+            let needle = (whole >> shift) << shift
+            if prefix != needle {
+                return prefix > needle
+            }
+        } else {
+            let head = order.min(sep_p, key_width)
+            match list.compare_bytes(
+                list.slice(raw, HEADER, HEADER + head),
+                list.slice(key, 0, head),
+            ) {
+                Greater => return true,
+                Less => return false,
+                Equal => {
+                    if head != sep_p {
+                        return true
+                    }
+                },
+            }
+        }
+    }
+    let k_tail = key_width - sep_p
+    if sep_tail >= 8 && k_tail >= 8 {
+        let k_head: u64 = list.word_be(key, sep_p)
+        if sep_head != k_head {
+            return sep_head > k_head
+        }
+        return list.compare_bytes(
+            list.slice(raw, sep_at + 10, sep_at + 2 + sep_tail),
+            list.slice(key, sep_p + 8, key_width),
+        )
+            == Greater
+    }
+    list.compare_bytes(
+        list.slice(raw, sep_at + 2, sep_at + 2 + sep_tail),
+        list.slice(key, sep_p, key_width),
+    )
+        == Greater
+}
+
+// Locate `key` within sorted leaf slots `[lo_in .. hi_in)`, checking the leaf
+// prefix once and using inline 8-byte word comparison on long suffixes.
+fn locate_leaf_slot(
+    raw: Bytes,
+    p: u64,
+    slot_dir: u64,
+    lo_in: u64,
+    hi_in: u64,
+    key: Bytes,
+) -> (u64, bool) noalloc {
+    if lo_in >= hi_in {
+        return (hi_in, false)
+    }
+    let key_width = list.len(key)
+    if p != 0 {
+        if p <= 8 && key_width >= 8 {
+            let stored: u64 = list.word_be(raw, HEADER + p - 8)
+            let whole: u64 = list.word_be(key, 0)
+            let shift = 64 - 8 * p
+            let prefix = stored << shift
+            let needle = (whole >> shift) << shift
+            if prefix < needle {
+                return (hi_in, false)
+            }
+            if prefix > needle {
+                return (lo_in, false)
+            }
+        } else {
+            let head = order.min(p, key_width)
+            match list.compare_bytes(
+                list.slice(raw, HEADER, HEADER + head),
+                list.slice(key, 0, head),
+            ) {
+                Less => return (hi_in, false),
+                Greater => return (lo_in, false),
+                Equal => {
+                    if head != p {
+                        return (lo_in, false)
+                    }
+                },
+            }
+        }
+    }
+    let tail = key_width - p
+    let mut lo = lo_in
+    let mut hi = hi_in
+    if tail >= 8 {
+        let k_head: u64 = list.word_be(key, p)
+        // Check `lo` first (O(1) for sequential/dense keys).
+        {
+            let at0 = u16_at(raw, slot_dir + 2 * lo)
+            let w0 = u16_at(raw, at0)
+            let cmp0 = if w0 >= 8 {
+                let s0: u64 = list.word_be(raw, at0 + 2)
+                if s0 < k_head {
+                    Less
+                } else if s0 > k_head {
+                    Greater
+                } else if w0 == 8 && tail == 8 {
+                    Equal
+                } else {
+                    list.compare_bytes(
+                        list.slice(raw, at0 + 10, at0 + 2 + w0),
+                        list.slice(key, p + 8, key_width),
+                    )
+                }
+            } else {
+                list.compare_bytes(
+                    list.slice(raw, at0 + 2, at0 + 2 + w0),
+                    list.slice(key, p, key_width),
+                )
+            }
+            match cmp0 {
+                Equal => return (lo, true),
+                Greater => return (lo, false),
+                Less => {
+                    lo += 1
+                    if lo >= hi {
+                        return (hi, false)
+                    }
+                },
+            }
+        }
+        let mut remaining = hi - lo + 1
+        while remaining > 1 forever {
+            let half = remaining / 2
+            let next = lo + half
+            let at = u16_at(raw, slot_dir + 2 * (next - 1))
+            let width = u16_at(raw, at)
+            let less = if width >= 8 {
+                let s_head: u64 = list.word_be(raw, at + 2)
+                if s_head != k_head {
+                    s_head < k_head
+                } else if width == 8 && tail == 8 {
+                    return (next - 1, true)
+                } else {
+                    match list.compare_bytes(
+                        list.slice(raw, at + 10, at + 2 + width),
+                        list.slice(key, p + 8, key_width),
+                    ) {
+                        Less => true,
+                        Greater => false,
+                        Equal => return (next - 1, true),
+                    }
+                }
+            } else {
+                match list.compare_bytes(
+                    list.slice(raw, at + 2, at + 2 + width),
+                    list.slice(key, p, key_width),
+                ) {
+                    Less => true,
+                    Greater => false,
+                    Equal => return (next - 1, true),
+                }
+            }
+            lo = if less {
+                next
+            } else {
+                lo
+            }
+            remaining -= half
+        }
+        return (lo, false)
+    }
+    let suffix = list.slice(key, p, key_width)
+    {
+        let at0 = u16_at(raw, slot_dir + 2 * lo)
+        let w0 = u16_at(raw, at0)
+        match list.compare_bytes(list.slice(raw, at0 + 2, at0 + 2 + w0), suffix) {
+            Equal => return (lo, true),
+            Greater => return (lo, false),
+            Less => {
+                lo += 1
+            },
+        }
+    }
+    while lo < hi forever {
+        let mid = (lo + hi) / 2
+        let at = u16_at(raw, slot_dir + 2 * mid)
+        let width = u16_at(raw, at)
+        match list.compare_bytes(list.slice(raw, at + 2, at + 2 + width), suffix) {
+            Less => {
+                lo = mid + 1
+            },
+            Greater => {
+                hi = mid
+            },
+            Equal => return (mid, true),
+        }
+    }
+    (lo, false)
+}
+
+// Single-pass leaf merge, compaction, and split without allocating PageSlot
+// entries or cloning keys/values. Produces exact bit-identical canonical leaf
+// images, capacities, blob ordinals, separators, totals, and stamps as
+// `rebuild_sorted_batch`.
+fn compact_batch_leaf[T](
     root: Arc[Page],
+    removed: u64,
     source: T,
     edit_at: EditSource[T],
     start: u64,
     end: u64,
     inline: u64,
     mut next: u64,
-) -> Result[Option[List[PagePiece]], Error] {
+) -> Result[List[PagePiece], Error] {
+    let image = view root.image
+    let old_raw = view image.raw
+    let old_p = u16_at(old_raw, 4)
+    let domain = image.domain
+    let domain_extra = if domain == Collection {
+        4u64
+    } else {
+        0u64
+    }
+    let total = if removed != 0 {
+        0u64
+    } else {
+        count(image)
+    }
+    let edit_count = end - start
     let mut cursor = next
-    let mut changed = false
-    let mut emptied = false
-    let mut suffix: List[PageSlot] = list.new()
-    let held = stamp(root.image)
-    let mut draft = copy_with_stamp(
-        root,
-        if held == 0 {
-            1u64
+    let mut edits: List[MatchedEdit] = list.with_capacity(order.min(edit_count, 64))
+    let mut row = 0u64
+    let mut changed = removed != 0
+    let mut all_rewrite = removed == 0
+        && !root.loose
+        && total > 0
+        && list.capacity(old_raw) == list.len(old_raw)
+        && sealed_extension(image) == 0
+    let mut total_uncompressed = if total != 0 {
+        uncompressed_width(image)
+    } else {
+        0u64
+    }
+    let mut new_n = total
+    let mut new_blobs = 0u64
+    let mut old_removed_charge = 0u64
+    let mut new_added_charge = 0u64
+    let old_start = if total != 0 {
+        list.len(old_raw) - 2 * total
+    } else {
+        0u64
+    }
+    let single_edit = edit_count == 1
+    // Phase 1: Locate every edit, verify every prior BEFORE cloning any blob
+    // or allocating any page buffer, and draw blob stamps in ascending order.
+    for i in start .. end {
+        edit_at(
+            source,
+            i,
+            scoped fn(edit: SourceEdit) -> Result[(), Error] {
+                let mut hit = false
+                if row < total {
+                    let (found_slot, found_hit) = if single_edit && total > 4 {
+                        search(image, edit.key)
+                    } else {
+                        locate_leaf_slot(old_raw, old_p, old_start, row, total, edit.key)
+                    }
+                    row = found_slot
+                    hit = found_hit
+                }
+                let slot = row
+                if let Some(expected) = edit.prior {
+                    let prior = if hit {
+                        slot_prior(image, slot)
+                    } else {
+                        0u32
+                    }
+                    if expected != prior {
+                        return Error(MalformedPage)
+                    }
+                }
+                let mut val_offset = 0u32
+                let mut old_entry_w = 0u64
+                if hit {
+                    row += 1
+                    changed = true
+                    new_n -= 1
+                    let at = entry_at(image, slot)
+                    let suf = u16_at(old_raw, at)
+                    let cell = at + 2 + suf
+                    let csize = cell_size(old_raw, 0, cell)
+                    old_entry_w = 2 + (2 + suf + csize) + old_p
+                    total_uncompressed -= old_entry_w
+                    let (_, old_ch) = stored_totals(image, slot)
+                    old_removed_charge = int.saturating_add(old_removed_charge, old_ch)
+                    if all_rewrite {
+                        if old_raw[cell] == 0 {
+                            val_offset = int.truncate(cell + 3)
+                        } else {
+                            all_rewrite = false
+                        }
+                    }
+                }
+                if let Some((raw_val, _)) = view edit.value {
+                    let vlen = list.len(raw_val)
+                    let klen = list.len(edit.key)
+                    let in_w = row_width(klen, vlen, inline)
+                    let b_stamp = if vlen > inline {
+                        all_rewrite = false
+                        new_blobs += 1
+                        take_stamp(mut cursor)?
+                    } else {
+                        if all_rewrite {
+                            if !hit || in_w != old_entry_w {
+                                all_rewrite = false
+                            }
+                        }
+                        0u64
+                    }
+                    changed = true
+                    new_n += 1
+                    total_uncompressed += in_w
+                    new_added_charge = int.saturating_add(
+                        new_added_charge,
+                        row_charge(klen + domain_extra, vlen),
+                    )
+                    list.push(
+                        mut edits,
+                        MatchedEdit(
+                            source_idx: i,
+                            slot: slot,
+                            blob_stamp: b_stamp,
+                            in_width: int.truncate(in_w),
+                            val_offset: val_offset,
+                            hit: hit,
+                            is_put: true,
+                        ),
+                    )
+                } else if hit {
+                    all_rewrite = false
+                    list.push(
+                        mut edits,
+                        MatchedEdit(
+                            source_idx: i,
+                            slot: slot,
+                            blob_stamp: 0u64,
+                            in_width: 0u32,
+                            val_offset: 0u32,
+                            hit: true,
+                            is_put: false,
+                        ),
+                    )
+                }
+                Ok(())
+            },
+        )?
+    }
+    if !changed {
+        next = cursor
+        return Ok(one_trim_piece(root))
+    }
+    if new_n == 0 {
+        next = cursor
+        return Ok(list.new())
+    }
+    let k = list.len(edits)
+    // Pure same-width inline overwrite fast path: 1 exact memcpy + in-place writes.
+    if all_rewrite {
+        let id = take_stamp(mut cursor)?
+        let mut draft = copy_with_exact_stamp(root, id)
+        option.unwrap(arc.with_unique(
+            mut draft,
+            scoped fn(mut page: Page) -> Result[(), Error] {
+                for m in edits {
+                    if m.hit && m.is_put {
+                        let off: u64 = int.widen(m.val_offset)
+                        edit_at(
+                            source,
+                            m.source_idx,
+                            scoped fn(op: SourceEdit) -> Result[(), Error] {
+                                let Some((raw_val, _)) = view op.value else {
+                                    return Error(MalformedPage)
+                                }
+                                page_inline.write_fixed_bytes(mut page.image.raw, off, raw_val)
+                                Ok(())
+                            },
+                        )?
+                    }
+                }
+                Ok(())
+            },
+        ))?
+        next = cursor
+        return Ok(one_trim_piece(draft))
+    }
+    // Locate first and last surviving keys to check single-leaf fit in O(1).
+    let mut first_key: Option[KeyRef] = None
+    {
+        let mut s = 0u64
+        let mut e = 0u64
+        while s < total || e < k forever {
+            if e < k && edits[e].slot == s {
+                if edits[e].is_put {
+                    first_key = Some(SourceSlot(edits[e].source_idx))
+                    break
+                }
+                if edits[e].hit {
+                    s += 1
+                }
+                e += 1
+            } else {
+                first_key = Some(ExistingSlot(s))
+                break
+            }
+        }
+    }
+    let mut last_key: Option[KeyRef] = None
+    {
+        let mut s = total
+        let mut e = k
+        while s > 0 || e > 0 forever {
+            if e > 0 {
+                let top = view edits[e - 1]
+                if !top.hit && top.slot == s {
+                    if top.is_put {
+                        last_key = Some(SourceSlot(top.source_idx))
+                        break
+                    }
+                    e -= 1
+                    continue
+                }
+                if top.hit && top.slot + 1 == s {
+                    if top.is_put {
+                        last_key = Some(SourceSlot(top.source_idx))
+                        break
+                    }
+                    s -= 1
+                    e -= 1
+                    continue
+                }
+            }
+            last_key = Some(ExistingSlot(s - 1))
+            break
+        }
+    }
+    let fk = option.unwrap(first_key)
+    let lk = option.unwrap(last_key)
+    let p_new = key_ref_common_prefix(image, old_p, source, edit_at, fk, lk)?
+    let single_size = compressed(total_uncompressed, new_n, p_new)
+    // Phase 2A: Single-leaf emit in ONE exact-sized allocation and linear pass.
+    if legal(0, new_n, single_size) {
+        let id = take_stamp(mut cursor)?
+        let slot_start = single_size - 2 * new_n
+        let mut raw: Bytes = list.with_capacity(single_size)
+        list.fill(mut raw, single_size, 0)
+        header(mut raw, 0, 0, id, new_n, p_new, slot_start)
+        write_key_ref_prefix(mut raw, p_new, image, old_p, source, edit_at, fk)?
+        let mut blobs: List[
+            BlobSlot,
+        ] = if new_blobs != 0 || (total != 0 && list.len(root.blobs) != 0) {
+            list.with_capacity(
+                new_blobs
+                    + (
+                        if total != 0 {
+                            list.len(root.blobs)
+                        } else {
+                            0u64
+                        }
+                    ),
+            )
         } else {
-            held
-        },
-    )
-    let kept = option
-        .unwrap(arc.with_unique(
-        mut draft,
-        scoped fn(mut page: Page) -> Result[bool, Error] {
-            let mut rebuild = false
-            let mut past_end = false
-            for i in start .. end {
+            list.new()
+        }
+        let mut at = HEADER + p_new
+        let mut out_slot = 0u64
+        let mut cur_existing = 0u64
+        for m in edits {
+            if m.slot > cur_existing {
+                copy_leaf_range(
+                    mut raw,
+                    mut at,
+                    slot_start,
+                    out_slot,
+                    p_new,
+                    root,
+                    cur_existing,
+                    m.slot,
+                    mut blobs,
+                )
+                out_slot += m.slot - cur_existing
+                cur_existing = m.slot
+            }
+            if m.hit {
+                cur_existing += 1
+            }
+            if m.is_put {
+                put16(mut raw, slot_start + 2 * out_slot, at)
                 edit_at(
                     source,
-                    i,
-                    scoped fn(edit: SourceEdit) -> Result[(), Error] {
-                        // Edits are strictly increasing. Once one reaches
-                        // the final key, later edits can only append or miss.
-                        let n = count(page.image)
-                        let (slot, hit) = if past_end {
-                            (n, false)
-                        } else {
-                            let found = search(page.image, edit.key)
-                            past_end = found.0 == n || (found.1 && found.0 + 1 == n)
-                            found
+                    m.source_idx,
+                    scoped fn(op: SourceEdit) -> Result[(), Error] {
+                        let Some((raw_val, shared)) = view op.value else {
+                            return Error(MalformedPage)
                         }
-                        if let Some(expected) = edit.prior {
-                            let prior = if hit {
-                                slot_prior(page.image, slot)
-                            } else {
-                                0u32
-                            }
-                            if expected != prior {
-                                return Error(MalformedPage)
-                            }
-                        }
-                        if let Some((raw, shared)) = view edit.value {
-                            if list.len(suffix) == 0
-                                && list.len(raw) <= inline
-                                && write_batch_inline(mut page, edit.key, raw, slot, hit) {
-                                changed = true
-                                return Ok(())
-                            }
-                            let incoming = batch_value_slot(
-                                edit.key,
-                                raw,
-                                shared,
-                                inline,
-                                mut cursor,
-                            )?
-                            if list.len(suffix) != 0 {
-                                list.push(mut suffix, take incoming)
-                                return Ok(())
-                            }
-                            match private_put(
-                                mut page,
-                                incoming.row,
-                                incoming.kid,
-                                incoming.blob,
-                                slot,
-                                hit,
-                            ) {
-                                Ok(Split) if slot == n && n != 0 => {
-                                    list.reserve(mut suffix, end - i)
-                                    list.push(mut suffix, take incoming)
-                                    changed = true
-                                }
-                                Ok(Split) => {
-                                    rebuild = true
-                                }
-                                Ok(_) => {
-                                    changed = true
-                                }
-                                Error(_) => {
-                                    rebuild = true
-                                }
-                            }
-                        } else if hit {
-                            delete_slot(mut page, slot)
-                            changed = true
-                        }
+                        at = write_source_leaf_entry(
+                            mut raw,
+                            at,
+                            p_new,
+                            op.key,
+                            raw_val,
+                            shared,
+                            inline,
+                            m.blob_stamp,
+                            mut blobs,
+                        )
                         Ok(())
                     },
                 )?
-                if rebuild {
-                    return Ok(false)
+                out_slot += 1
+            }
+        }
+        if cur_existing < total {
+            copy_leaf_range(
+                mut raw,
+                mut at,
+                slot_start,
+                out_slot,
+                p_new,
+                root,
+                cur_existing,
+                total,
+                mut blobs,
+            )
+        }
+        let out_image = Image(raw: take raw, domain: domain)
+        let base_charge = if total != 0 {
+            root.charge
+        } else {
+            0u64
+        }
+        let out_charge = if base_charge == 0xffffffffffffffffu64 && old_removed_charge != 0 {
+            image_totals(out_image).1
+        } else {
+            int.saturating_add(base_charge - old_removed_charge, new_added_charge)
+        }
+        let page = arc
+            .new(Page(
+            image: take out_image,
+            kids: list.new(),
+            blobs: take blobs,
+            rows: new_n,
+            charge: out_charge,
+            loose: false,
+            loose_below: false,
+        ))
+        next = cursor
+        return Ok(one_trim_piece(page))
+    }
+    // Phase 2B: Multi-leaf split without PageSlot allocations or key/value clones.
+    let mut plan: List[LeafPlanRow] = list.with_capacity(new_n)
+    {
+        let mut cur_existing = 0u64
+        for m in edits {
+            while cur_existing < m.slot limit total {
+                let w = 2 + entry_size(image, cur_existing) + old_p
+                list.push(
+                    mut plan,
+                    LeafPlanRow(
+                        idx: cur_existing,
+                        blob_stamp: 0u64,
+                        width: int.truncate(w),
+                        from_source: false,
+                    ),
+                )
+                cur_existing += 1
+            }
+            if m.hit {
+                cur_existing += 1
+            }
+            if m.is_put {
+                list.push(
+                    mut plan,
+                    LeafPlanRow(
+                        idx: m.source_idx,
+                        blob_stamp: m.blob_stamp,
+                        width: m.in_width,
+                        from_source: true,
+                    ),
+                )
+            }
+        }
+        while cur_existing < total limit total {
+            let w = 2 + entry_size(image, cur_existing) + old_p
+            list.push(
+                mut plan,
+                LeafPlanRow(
+                    idx: cur_existing,
+                    blob_stamp: 0u64,
+                    width: int.truncate(w),
+                    from_source: false,
+                ),
+            )
+            cur_existing += 1
+        }
+    }
+    let mut parts: List[PagePiece] = list.new()
+    let mut lo = 0u64
+    while lo < new_n forever {
+        let mut sum: u64 = int.widen(plan[lo].width)
+        let first_ref = plan_row_ref(plan[lo])
+        let mut p_part = key_ref_common_prefix(image, old_p, source, edit_at, first_ref, first_ref)?
+        let mut hi = lo + 1
+        while hi < new_n forever {
+            let next_sum = sum + int.widen(plan[hi].width)
+            let common = key_ref_common_prefix(
+                image,
+                old_p,
+                source,
+                edit_at,
+                first_ref,
+                plan_row_ref(plan[hi]),
+            )?
+            if !legal(0, hi - lo + 1, compressed(next_sum, hi - lo + 1, common)) {
+                break
+            }
+            sum = next_sum
+            p_part = common
+            hi += 1
+        }
+        let mut divider: Bytes = list.new()
+        if lo != 0 {
+            append_key_ref_separator(
+                mut divider,
+                image,
+                old_p,
+                source,
+                edit_at,
+                plan_row_ref(plan[lo - 1]),
+                first_ref,
+            )?
+        }
+        let count_part = hi - lo
+        let size_part = compressed(sum, count_part, p_part)
+        if !legal(0, count_part, size_part) {
+            return Error(PageLimit)
+        }
+        let id = take_stamp(mut cursor)?
+        let slot_start = size_part - 2 * count_part
+        let mut raw: Bytes = list.with_capacity(size_part)
+        list.fill(mut raw, size_part, 0)
+        header(mut raw, 0, 0, id, count_part, p_part, slot_start)
+        write_key_ref_prefix(mut raw, p_part, image, old_p, source, edit_at, first_ref)?
+        let mut blobs: List[BlobSlot] = list.new()
+        let mut at = HEADER + p_part
+        let mut out_slot = 0u64
+        let mut idx = lo
+        while idx < hi forever {
+            if !plan[idx].from_source {
+                let run_start = plan[idx].idx
+                let mut run_end = run_start + 1
+                idx += 1
+                while idx < hi && !plan[idx].from_source && plan[idx].idx == run_end forever {
+                    run_end += 1
+                    idx += 1
                 }
+                copy_leaf_range(
+                    mut raw,
+                    mut at,
+                    slot_start,
+                    out_slot,
+                    p_part,
+                    root,
+                    run_start,
+                    run_end,
+                    mut blobs,
+                )
+                out_slot += run_end - run_start
+            } else {
+                let item = plan[idx]
+                put16(mut raw, slot_start + 2 * out_slot, at)
+                edit_at(
+                    source,
+                    item.idx,
+                    scoped fn(op: SourceEdit) -> Result[(), Error] {
+                        let Some((raw_val, shared)) = view op.value else {
+                            return Error(MalformedPage)
+                        }
+                        at = write_source_leaf_entry(
+                            mut raw,
+                            at,
+                            p_part,
+                            op.key,
+                            raw_val,
+                            shared,
+                            inline,
+                            item.blob_stamp,
+                            mut blobs,
+                        )
+                        Ok(())
+                    },
+                )?
+                out_slot += 1
+                idx += 1
             }
-            if !changed {
-                return Ok(true)
-            }
-            if count(page.image) == 0 {
-                emptied = true
-                return Ok(true)
-            }
-            let id = take_stamp(mut cursor)?
-            next = cursor
-            list.set_word_le(mut page.image.raw, 8, id)
-            page.loose_below = false
-            settle_copy(mut page)?
-            Ok(true)
-        },
-    ))?
-    if !kept {
-        return Ok(None)
+        }
+        let page = arc
+            .new(new_page(Image(raw: take raw, domain: domain), list.new(), take blobs, false))
+        list.push(mut parts, PagePiece(root: take page, separator: take divider))
+        lo = hi
     }
-    if emptied {
-        return Ok(Some(list.new()))
+    next = cursor
+    Ok(take parts)
+}
+
+fn copy_branch_range(
+    mut raw: Bytes,
+    mut at: u64,
+    slot_start: u64,
+    slot_offset: u64,
+    root: Arc[Page],
+    lo: u64,
+    hi: u64,
+    mut kids: List[Slot],
+) {
+    if lo >= hi {
+        return ()
     }
-    if !changed {
-        return Ok(Some(one_trim_piece(root)))
-    }
-    let mut result: List[PagePiece] = if list.len(suffix) == 0 {
-        list.with_capacity(1)
+    let src = view root.image.raw
+    let size = count(root.image)
+    let src_heap = u32_at(src, 16)
+    let src_start = u16_at(src, src_heap + 2 * lo)
+    let src_end = if hi == size {
+        src_heap
     } else {
-        let last = slot_key(draft.image, count(draft.image) - 1)
-        let mut parts = batch_pieces(suffix, root.image.domain, 0, mut next)?
-        separator(mut parts[0u64].separator, last, suffix[0u64].row.key)?
-        take parts
+        u16_at(src, src_heap + 2 * hi)
     }
-    list.insert(mut result, 0, PagePiece(root: take draft, separator: list.new()))
-    Ok(Some(take result))
+    let span = src_end - src_start
+    list.copy_from_slice(mut raw, at, list.slice(src, src_start, src_end))
+    if at == src_start {
+        list.copy_from_slice(
+            mut raw,
+            slot_start + 2 * slot_offset,
+            list.slice(src, src_heap + 2 * lo, src_heap + 2 * hi),
+        )
+    } else if at > src_start {
+        let delta = at - src_start
+        for i in lo .. hi {
+            let off = u16_at(src, src_heap + 2 * i) + delta
+            put16(mut raw, slot_start + 2 * (slot_offset + i - lo), off)
+        }
+    } else {
+        let delta = src_start - at
+        for i in lo .. hi {
+            let off = u16_at(src, src_heap + 2 * i) - delta
+            put16(mut raw, slot_start + 2 * (slot_offset + i - lo), off)
+        }
+    }
+    for i in lo .. hi {
+        list.push(mut kids, clone(root.kids[i]))
+    }
+    at += span
 }
 
 fn edit_batch_branch(
@@ -788,14 +1691,28 @@ fn edit_batch_branch(
     first: u64,
     mut next: u64,
 ) -> Result[Option[List[PagePiece]], Error] {
-    let child_level = level(root.image) - 1
+    let lvl = level(root.image)
+    let child_level = lvl - 1
     let size = count(root.image)
-    let p = u16_at(root.image.raw, 4)
-    let mut width = list.len(root.image.raw)
+    let old_raw = view root.image.raw
+    if root.loose || (size >= 2 && sealed_extension(root.image) != 0) {
+        return Ok(None)
+    }
+    if child_level != 0 && size > 1 {
+        for kid in root.kids {
+            if let HotPage(held) = kid {
+                if count(held.image) == 1 {
+                    return Ok(None)
+                }
+            }
+        }
+    }
+    let p = u16_at(old_raw, 4)
+    let mut width = list.len(old_raw)
     let mut edges = size
     for item in touched {
         let n = list.len(item.1)
-        if n == 0 || (n > 1 && (child_level != 0 || size < 2 || root.loose)) {
+        if n == 0 || (n > 1 && size < 2) {
             return Ok(None)
         }
         for i in 0 .. n {
@@ -805,75 +1722,180 @@ fn edit_batch_branch(
                 if child_level != 0 && count(image) == 1 {
                     return Ok(None)
                 }
-                // Greedy packing filled each leaf up to the next key. A
-                // short final piece cannot join its own preceding piece.
-                let split_tail = i != 0 && i + 1 == n && item.0 + 1 == size
-                if !split_tail && stamp(image) >= first && sealed_size(image) < TARGET / 4 {
+                // Greedy packing filled each child up to the next key, so middle
+                // split pieces and a rightmost tail can never join a neighbor.
+                let no_merge_piece = i != 0 && (i + 1 < n || item.0 + 1 == size)
+                if !no_merge_piece && stamp(image) >= first && sealed_size(image) < TARGET / 4 {
                     return Ok(None)
                 }
             }
             if i != 0 {
-                if common_prefix(list.slice(root.image.raw, HEADER, HEADER + p), piece.separator)
-                    < p {
+                if list.len(piece.separator) < p
+                    || (
+                        p != 0
+                            && list.compare_bytes(
+                                list.slice(old_raw, HEADER, HEADER + p),
+                                list.slice(piece.separator, 0, p),
+                            )
+                                != Equal
+                    ) {
                     return Ok(None)
                 }
                 edges += 1
                 width += 4 + BRANCH_BYTES + list.len(piece.separator) - p
-                if !legal(level(root.image), edges, width) {
+                if !legal(lvl, edges, width) {
                     return Ok(None)
                 }
             }
         }
     }
-    let mut draft = if edges == size {
-        copy_with_stamp(root, stamp(root.image))
-    } else {
-        let mut raw: Bytes = list.with_capacity(width)
-        list.append(mut raw, root.image.raw)
-        let mut kids: List[Slot] = list.with_capacity(edges)
-        for kid in root.kids {
-            list.push(mut kids, clone(kid))
-        }
-        arc
-            .new(Page(
-            image: Image(raw: take raw, domain: root.image.domain),
-            kids: take kids,
-            blobs: list.new(),
-            rows: root.rows,
-            charge: root.charge,
-            loose: false,
-            loose_below: false,
+    let id = take_stamp(mut next)?
+    // Fast in-place child replacement when no child split.
+    if edges == size {
+        let mut draft = copy_with_exact_stamp(root, id)
+        option.unwrap(arc.with_unique(
+            mut draft,
+            scoped fn(mut page: Page) {
+                for item in touched {
+                    let slot = item.0
+                    let _ = list.set(mut page.kids, slot, HotPage(arc.share(item.1[0u64].root)))
+                    refresh_child(mut page, slot)
+                }
+                let mut below = false
+                if root.loose_below {
+                    for kid in page.kids {
+                        if child_loose(kid) {
+                            below = true
+                            break
+                        }
+                    }
+                } else {
+                    for item in touched {
+                        let held = view item.1[0u64].root
+                        if held.loose || held.loose_below {
+                            below = true
+                            break
+                        }
+                    }
+                }
+                page.loose_below = below
+            },
         ))
+        return Ok(Some(one_trim_piece(draft)))
     }
-    option.unwrap(arc.with_unique(
-        mut draft,
-        scoped fn(mut page: Page) -> Result[(), Error] {
-            let mut added = 0u64
-            for item in touched {
-                let slot = item.0 + added
-                let _ = list.set(mut page.kids, slot, HotPage(arc.share(item.1[0u64].root)))
-                refresh_child(mut page, slot)
-                for i in 1 .. list.len(item.1) {
-                    let piece = view item.1[i]
-                    let entry = branch_slot(clone(piece.separator), piece.root)
-                    let edit = private_put(mut page, entry.row, entry.kid, None, slot + i, false)?
-                    assert(edit == Changed)
-                    added += 1
+    // Single-pass branch emit when one or more children split within TARGET.
+    let slot_start = width - 2 * edges
+    let mut raw: Bytes = list.with_capacity(width)
+    list.fill(mut raw, width, 0)
+    header(mut raw, 0, lvl, id, edges, p, slot_start)
+    if p != 0 {
+        list.copy_from_slice(mut raw, HEADER, list.slice(old_raw, HEADER, HEADER + p))
+    }
+    let mut kids: List[Slot] = list.with_capacity(edges)
+    let mut at = HEADER + p
+    let mut out_slot = 0u64
+    let mut cur = 0u64
+    let mut old_removed_rows = 0u64
+    let mut old_removed_charge = 0u64
+    let mut new_added_rows = 0u64
+    let mut new_added_charge = 0u64
+    let old_heap = u32_at(old_raw, 16)
+    for item in touched {
+        let slot = item.0
+        if slot > cur {
+            copy_branch_range(mut raw, mut at, slot_start, out_slot, root, cur, slot, mut kids)
+            out_slot += slot - cur
+            cur = slot
+        }
+        // Copy slot's original key suffix and write P_0's updated Branch cell.
+        let src_off = u16_at(old_raw, old_heap + 2 * slot)
+        let suf = u16_at(old_raw, src_off)
+        let old_cell = src_off + 2 + suf
+        old_removed_rows = int.saturating_add(
+            old_removed_rows,
+            list.word_le(old_raw, old_cell + PTR_BYTES),
+        )
+        old_removed_charge = int.saturating_add(
+            old_removed_charge,
+            list.word_le(old_raw, old_cell + PTR_BYTES + 8),
+        )
+        put16(mut raw, slot_start + 2 * out_slot, at)
+        list.copy_from_slice(mut raw, at, list.slice(old_raw, src_off, old_cell))
+        let p0 = view item.1[0u64].root
+        let (p0_rows, p0_charge) = totals(p0)
+        new_added_rows = int.saturating_add(new_added_rows, p0_rows)
+        new_added_charge = int.saturating_add(new_added_charge, p0_charge)
+        let dst_cell = at + 2 + suf
+        put_ptr(mut raw, dst_cell, unlocated(stamp(p0.image)))
+        list.set_word_le(mut raw, dst_cell + PTR_BYTES, p0_rows)
+        list.set_word_le(mut raw, dst_cell + PTR_BYTES + 8, p0_charge)
+        at = dst_cell + BRANCH_BYTES
+        list.push(mut kids, HotPage(arc.share(p0)))
+        out_slot += 1
+        for i in 1 .. list.len(item.1) {
+            let piece = view item.1[i]
+            let (pr, pc) = totals(piece.root)
+            new_added_rows = int.saturating_add(new_added_rows, pr)
+            new_added_charge = int.saturating_add(new_added_charge, pc)
+            put16(mut raw, slot_start + 2 * out_slot, at)
+            let val = write_key(mut raw, at, p, piece.separator)
+            put_ptr(mut raw, val, unlocated(stamp(piece.root.image)))
+            list.set_word_le(mut raw, val + PTR_BYTES, pr)
+            list.set_word_le(mut raw, val + PTR_BYTES + 8, pc)
+            at = val + BRANCH_BYTES
+            list.push(mut kids, HotPage(arc.share(piece.root)))
+            out_slot += 1
+        }
+        cur = slot + 1
+    }
+    if cur < size {
+        copy_branch_range(mut raw, mut at, slot_start, out_slot, root, cur, size, mut kids)
+    }
+    let mut below = false
+    if root.loose_below {
+        for kid in kids {
+            if child_loose(kid) {
+                below = true
+                break
+            }
+        }
+    } else {
+        for item in touched {
+            for piece in item.1 {
+                if piece.root.loose || piece.root.loose_below {
+                    below = true
+                    break
                 }
             }
-            let id = take_stamp(mut next)?
-            list.set_word_le(mut page.image.raw, 8, id)
-            let mut below = false
-            for kid in page.kids {
-                below = below || child_loose(kid)
+            if below {
+                break
             }
-            page.loose_below = below
-            settle_copy(mut page)
-        },
-    ))?
-    let mut result: List[PagePiece] = list.with_capacity(1)
-    list.push(mut result, PagePiece(root: take draft, separator: list.new()))
-    Ok(Some(take result))
+        }
+    }
+    let out_image = Image(raw: take raw, domain: root.image.domain)
+    let (
+        new_rows,
+        new_charge,
+    ) = if (root.rows == 0xffffffffffffffffu64 && old_removed_rows != 0)
+        || (root.charge == 0xffffffffffffffffu64 && old_removed_charge != 0) {
+        image_totals(out_image)
+    } else {
+        (
+            int.saturating_add(root.rows - old_removed_rows, new_added_rows),
+            int.saturating_add(root.charge - old_removed_charge, new_added_charge),
+        )
+    }
+    let draft = arc
+        .new(Page(
+        image: take out_image,
+        kids: take kids,
+        blobs: list.new(),
+        rows: new_rows,
+        charge: new_charge,
+        loose: false,
+        loose_below: below,
+    ))
+    Ok(Some(one_trim_piece(draft)))
 }
 
 fn batch_path[T](
@@ -897,12 +1919,18 @@ fn batch_path[T](
             if start + removed == end {
                 return Ok(list.new())
             }
-        } else if !rebuild {
-            if let Some(
-                take parts,
-            ) = edit_batch_leaf(root, source, edit_at, start, end, inline, mut next)? {
-                return Ok(take parts)
-            }
+        }
+        if !rebuild {
+            return compact_batch_leaf(
+                root,
+                removed,
+                source,
+                edit_at,
+                start + removed,
+                end,
+                inline,
+                mut next,
+            )
         }
         let (
             take rows,
@@ -925,43 +1953,182 @@ fn batch_path[T](
     let mut touched: List[(u64, List[PagePiece])] = list.new()
     let mut at = start
     let size = count(root.image)
+    let branch_raw = view root.image.raw
+    let branch_p = u16_at(branch_raw, 4)
+    let branch_dir = list.len(branch_raw) - 2 * size
+    let mut has_hint = false
+    let mut hint_slot = 0u64
     while at < end forever {
         let from = at
         let mut slot = size - 1
         if !rightmost {
-            edit_at(
-                source,
-                at,
-                scoped fn(edit: SourceEdit) -> Result[(), Error] {
-                    slot = option.unwrap(descend(root.image, edit.key))
-                    Ok(())
-                },
-            )?
+            if has_hint {
+                if hint_slot + 1 == size {
+                    slot = hint_slot
+                } else {
+                    let h_at = u16_at(branch_raw, branch_dir + 2 * (hint_slot + 1))
+                    let h_tail = u16_at(branch_raw, h_at)
+                    let h_head = if h_tail >= 8 {
+                        list.word_be(branch_raw, h_at + 2)
+                    } else {
+                        0u64
+                    }
+                    edit_at(
+                        source,
+                        at,
+                        scoped fn(edit: SourceEdit) -> Result[(), Error] {
+                            if key_before_sep(
+                                branch_raw,
+                                branch_p,
+                                h_at,
+                                h_tail,
+                                h_head,
+                                edit.key,
+                            ) {
+                                slot = hint_slot
+                            } else {
+                                slot = option.unwrap(descend(root.image, edit.key))
+                            }
+                            Ok(())
+                        },
+                    )?
+                }
+            } else {
+                edit_at(
+                    source,
+                    at,
+                    scoped fn(edit: SourceEdit) -> Result[(), Error] {
+                        slot = option.unwrap(descend(root.image, edit.key))
+                        Ok(())
+                    },
+                )?
+            }
         }
         at += 1
         if slot + 1 == size {
             at = end
+            has_hint = false
         } else if at < end {
-            // The final edit often belongs to this child too. Test it
-            // against the compressed upper separator before scanning a run.
-            let mut probe = end - 1
-            while at < end forever {
+            let sep_at = u16_at(branch_raw, branch_dir + 2 * (slot + 1))
+            let sep_tail = u16_at(branch_raw, sep_at)
+            let sep_head = if sep_tail >= 8 {
+                list.word_be(branch_raw, sep_at + 2)
+            } else {
+                0u64
+            }
+            // Linearly scan up to 4 edits (zero overshoot on sparse leaves),
+            // then test `end - 1` and gallop + binary search for large runs.
+            let linear_end = order.min(end, at + 4)
+            let mut stopped = false
+            while at < linear_end forever {
                 let mut before = false
                 edit_at(
                     source,
-                    probe,
+                    at,
                     scoped fn(edit: SourceEdit) -> Result[(), Error] {
-                        before = page_inline.compare_key(root.image.raw, size, slot + 1, edit.key)
-                            == Greater
+                        before = key_before_sep(
+                            branch_raw,
+                            branch_p,
+                            sep_at,
+                            sep_tail,
+                            sep_head,
+                            edit.key,
+                        )
                         Ok(())
                     },
                 )?
                 if before {
-                    at = probe + 1
-                } else if probe == at {
+                    at += 1
+                } else {
+                    stopped = true
                     break
                 }
-                probe = at
+            }
+            if !stopped && at < end {
+                let mut end_before = false
+                edit_at(
+                    source,
+                    end - 1,
+                    scoped fn(edit: SourceEdit) -> Result[(), Error] {
+                        end_before = key_before_sep(
+                            branch_raw,
+                            branch_p,
+                            sep_at,
+                            sep_tail,
+                            sep_head,
+                            edit.key,
+                        )
+                        Ok(())
+                    },
+                )?
+                if end_before {
+                    at = end
+                } else {
+                    let mut lo = at
+                    let mut hi = end - 1
+                    let mut step = 1u64
+                    while lo < hi forever {
+                        let probe = if step >= hi - lo {
+                            hi
+                        } else {
+                            lo + step - 1
+                        }
+                        let mut before = false
+                        edit_at(
+                            source,
+                            probe,
+                            scoped fn(edit: SourceEdit) -> Result[(), Error] {
+                                before = key_before_sep(
+                                    branch_raw,
+                                    branch_p,
+                                    sep_at,
+                                    sep_tail,
+                                    sep_head,
+                                    edit.key,
+                                )
+                                Ok(())
+                            },
+                        )?
+                        if before {
+                            lo = probe + 1
+                            step = step * 2
+                        } else {
+                            hi = probe
+                            break
+                        }
+                    }
+                    while lo < hi forever {
+                        let mid = lo + (hi - lo) / 2
+                        let mut before = false
+                        edit_at(
+                            source,
+                            mid,
+                            scoped fn(edit: SourceEdit) -> Result[(), Error] {
+                                before = key_before_sep(
+                                    branch_raw,
+                                    branch_p,
+                                    sep_at,
+                                    sep_tail,
+                                    sep_head,
+                                    edit.key,
+                                )
+                                Ok(())
+                            },
+                        )?
+                        if before {
+                            lo = mid + 1
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    at = lo
+                }
+            }
+            if at < end {
+                has_hint = true
+                hint_slot = slot + 1
+            } else {
+                has_hint = false
             }
         }
         let base = edit_page(root.kids[slot], lvl - 1, load)?
@@ -1044,11 +2211,437 @@ fn above_rightmost(
 ) -> Result[bool, Error] {
     let image = view root.image
     let n = count(image)
-    if level(image) == 0 || n == 0 {
-        let (slot, _) = search(image, key)
-        return Ok(slot == n)
+    if n == 0 {
+        return Ok(true)
+    }
+    if level(image) == 0 {
+        return Ok(page_inline.compare_key(image.raw, n, n - 1, key) == Less)
+    }
+    if n >= 2 && page_inline.compare_key(image.raw, n, n - 1, key) == Greater {
+        return Ok(false)
     }
     above_rightmost(edit_page(root.kids[n - 1], level(image) - 1, load)?, key, load)
+}
+
+// Stream strictly-greater inserts directly onto the rightmost leaf of a
+// non-empty tree (pre-reserving blob stamps to match `rebuild_sorted_batch`),
+// packing P_0 in one linear pass and streaming overflow leaves P_1..P_m with
+// `bulk_leaf` without allocating PageSlots or cloning keys/values.
+fn bulk_append_leaf[T](
+    root: Arc[Page],
+    source: T,
+    edit_at: EditSource[T],
+    start: u64,
+    end: u64,
+    inline: u64,
+    outlined: u64,
+    mut next: u64,
+) -> Result[List[PagePiece], Error] {
+    if next == 0 {
+        return Error(StampLimit)
+    }
+    let Some(first_leaf) = int.checked_add(next, outlined) else {
+        return Error(StampLimit)
+    }
+    let mut bulk_blobs = Some(next)
+    let mut cursor = first_leaf
+    let image = view root.image
+    let old_raw = view image.raw
+    let old_p = u16_at(old_raw, 4)
+    let n_old = count(image)
+    let domain = image.domain
+    let domain_extra = if domain == Collection {
+        4u64
+    } else {
+        0u64
+    }
+    let first_at = entry_at(image, 0)
+    let mut sum = uncompressed_width(image)
+    let mut p0 = old_p
+    let mut split = start
+    let mut p0_new_blobs = 0u64
+    for i in start .. end {
+        let mut fits_p0 = false
+        edit_at(
+            source,
+            i,
+            scoped fn(op: SourceEdit) -> Result[(), Error] {
+                let Some((val, _)) = view op.value else {
+                    return Error(MalformedPage)
+                }
+                let w = row_width(list.len(op.key), list.len(val), inline)
+                let common = leaf_slot_common_prefix(old_raw, old_p, first_at, op.key)
+                if compressed(sum + w, n_old + (i - start) + 1, common) <= TARGET {
+                    sum += w
+                    p0 = common
+                    if list.len(val) > inline {
+                        p0_new_blobs += 1
+                    }
+                    fits_p0 = true
+                }
+                Ok(())
+            },
+        )?
+        if fits_p0 {
+            split = i + 1
+        } else {
+            break
+        }
+    }
+    let mut prior: Option[Bytes] = None
+    let p0_page: Arc[Page] = if split == start {
+        let id0 = take_stamp(mut cursor)?
+        if split < end {
+            prior = Some(slot_key(image, n_old - 1))
+        }
+        if !root.loose && sealed_extension(image) == 0 {
+            copy_with_exact_stamp(root, id0)
+        } else {
+            let (take sealed, bodies) = sealed_image(image, list.len(root.blobs))?
+            let mut sealed_img = take sealed
+            list.set_word_le(mut sealed_img.raw, 8, id0)
+            let mut blobs: List[BlobSlot] = if list.len(bodies) != 0 {
+                let mut out: List[BlobSlot] = list.with_capacity(list.len(bodies))
+                for held in bodies {
+                    let numbered = numbered_blob_slot(root.blobs[held], int.truncate(list.len(out)))
+                    list.push(mut out, take numbered)
+                }
+                take out
+            } else {
+                list.new()
+            }
+            arc
+                .new(Page(
+                image: take sealed_img,
+                kids: list.new(),
+                blobs: take blobs,
+                rows: root.rows,
+                charge: root.charge,
+                loose: false,
+                loose_below: false,
+            ))
+        }
+    } else {
+        let id0 = take_stamp(mut cursor)?
+        let add = split - start
+        let n0 = n_old + add
+        let size0 = compressed(sum, n0, p0)
+        if !legal(0, n0, size0) {
+            return Error(PageLimit)
+        }
+        let slot_start0 = size0 - 2 * n0
+        let mut raw: Bytes = list.with_capacity(size0)
+        list.fill(mut raw, size0, 0)
+        header(mut raw, 0, 0, id0, n0, p0, slot_start0)
+        if p0 != 0 {
+            edit_at(
+                source,
+                start,
+                scoped fn(op: SourceEdit) -> Result[(), Error] {
+                    list.copy_from_slice(mut raw, HEADER, list.slice(op.key, 0, p0))
+                    Ok(())
+                },
+            )?
+        }
+        let total_blobs = list.len(root.blobs) + p0_new_blobs
+        let mut blobs: List[BlobSlot] = if total_blobs != 0 {
+            list.with_capacity(total_blobs)
+        } else {
+            list.new()
+        }
+        let mut at = HEADER + p0
+        copy_leaf_range(mut raw, mut at, slot_start0, 0, p0, root, 0, n_old, mut blobs)
+        let mut added_charge = 0u64
+        for i in start .. split {
+            let out_slot = n_old + (i - start)
+            put16(mut raw, slot_start0 + 2 * out_slot, at)
+            edit_at(
+                source,
+                i,
+                scoped fn(op: SourceEdit) -> Result[(), Error] {
+                    let Some((val, shared)) = view op.value else {
+                        return Error(MalformedPage)
+                    }
+                    let b_stamp = if list.len(val) > inline {
+                        match bulk_blobs {
+                            Some(mut seq) => take_stamp(mut seq)?,
+                            None => take_stamp(mut cursor)?,
+                        }
+                    } else {
+                        0u64
+                    }
+                    at = write_source_leaf_entry(
+                        mut raw,
+                        at,
+                        p0,
+                        op.key,
+                        val,
+                        shared,
+                        inline,
+                        b_stamp,
+                        mut blobs,
+                    )
+                    added_charge = int.saturating_add(
+                        added_charge,
+                        row_charge(list.len(op.key) + domain_extra, list.len(val)),
+                    )
+                    if split < end && i + 1 == split {
+                        prior = Some(clone(op.key))
+                    }
+                    Ok(())
+                },
+            )?
+        }
+        arc
+            .new(Page(
+            image: Image(raw: take raw, domain: domain),
+            kids: list.new(),
+            blobs: take blobs,
+            rows: n0,
+            charge: int.saturating_add(root.charge, added_charge),
+            loose: false,
+            loose_below: false,
+        ))
+    }
+    let mut parts: List[PagePiece] = list.with_capacity(
+        if split == end {
+            1u64
+        } else {
+            4u64
+        },
+    )
+    list.push(mut parts, PagePiece(root: take p0_page, separator: list.new()))
+    if split < end {
+        let row_at = scoped fn(
+            slot: u64,
+            visit: scoped fn(BulkRow) -> Result[(), Error],
+        ) -> Result[(), Error] {
+            edit_at(
+                source,
+                slot,
+                scoped fn(op: SourceEdit) -> Result[(), Error] {
+                    let Some((raw_val, shared)) = view op.value else {
+                        return Error(MalformedPage)
+                    }
+                    visit(BulkRow(
+                        key: op.key,
+                        value: raw_val,
+                        shared: shared,
+                        charge: row_charge(list.len(op.key) + domain_extra, list.len(raw_val)),
+                    ))
+                },
+            )
+        }
+        let mut lo = split
+        while lo < end forever {
+            let (hi, common, width) = bulk_leaf_end(row_at, lo, end, inline)?
+            let leaf = bulk_leaf(
+                row_at,
+                lo,
+                hi,
+                common,
+                width,
+                inline,
+                domain,
+                mut cursor,
+                mut bulk_blobs,
+                mut prior,
+            )?
+            let Built(root: take leaf_root, separator: take divider, ..) = take leaf
+            list.push(mut parts, PagePiece(root: take leaf_root, separator: take divider))
+            lo = hi
+        }
+    }
+    next = cursor
+    Ok(take parts)
+}
+
+fn bulk_append_right[T](
+    root: Arc[Page],
+    source: T,
+    edit_at: EditSource[T],
+    start: u64,
+    end: u64,
+    inline: u64,
+    outlined: u64,
+    first: u64,
+    mut next: u64,
+    load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
+) -> Result[List[PagePiece], Error] {
+    let lvl = level(root.image)
+    if lvl == 0 {
+        return bulk_append_leaf(root, source, edit_at, start, end, inline, outlined, mut next)
+    }
+    let size = count(root.image)
+    let child_level = lvl - 1
+    let base = edit_page(root.kids[size - 1], child_level, load)?
+    let mut pieces = bulk_append_right(
+        base,
+        source,
+        edit_at,
+        start,
+        end,
+        inline,
+        outlined,
+        first,
+        mut next,
+        load,
+    )?
+    // Check whether batch_branch_children can skip rebalancing entirely.
+    let mut needs_rebalance = false
+    if size > 1 {
+        let p0_img = view pieces[0u64].root.image
+        if (child_level != 0 && count(p0_img) == 1) || sealed_size(p0_img) < TARGET / 4 {
+            needs_rebalance = true
+        } else if child_level != 0 {
+            for j in 0 .. size - 1 {
+                if let HotPage(kid) = root.kids[j] {
+                    if count(kid.image) == 1 {
+                        needs_rebalance = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let m = list.len(pieces) - 1
+    let old_raw = view root.image.raw
+    let old_p = u16_at(old_raw, 4)
+    // Single-pass right-edge branch splice when no rebalance is needed and
+    // prefix/capacity stay within TARGET.
+    if !needs_rebalance
+        && !root.loose
+        && (size >= 2 || m == 0)
+        && (size < 2 || sealed_extension(root.image) == 0) {
+        let mut fits = true
+        let mut added_bytes = 0u64
+        if m > 0 {
+            let last_sep = view pieces[m].separator
+            if list.len(last_sep) < old_p
+                || (
+                    old_p != 0
+                        && list.compare_bytes(
+                            list.slice(old_raw, HEADER, HEADER + old_p),
+                            list.slice(last_sep, 0, old_p),
+                        )
+                            != Equal
+                ) {
+                fits = false
+            } else {
+                for i in 1 .. list.len(pieces) {
+                    added_bytes += 4 + BRANCH_BYTES + list.len(pieces[i].separator) - old_p
+                }
+                if !legal(lvl, size + m, list.len(old_raw) + added_bytes) {
+                    fits = false
+                }
+            }
+        }
+        if fits {
+            let id = take_stamp(mut next)?
+            let new_n = size + m
+            let new_size = list.len(old_raw) + added_bytes
+            let old_heap = u32_at(old_raw, 16)
+            let new_slot_start = new_size - 2 * new_n
+            let mut raw: Bytes = list.with_capacity(new_size)
+            list.fill(mut raw, new_size, 0)
+            header(mut raw, 0, lvl, id, new_n, old_p, new_slot_start)
+            list.copy_from_slice(mut raw, HEADER, list.slice(old_raw, HEADER, old_heap))
+            list.copy_from_slice(
+                mut raw,
+                new_slot_start,
+                list.slice(old_raw, old_heap, old_heap + 2 * size),
+            )
+            let last_off = u16_at(old_raw, old_heap + 2 * (size - 1))
+            let last_cell = last_off + 2 + u16_at(old_raw, last_off)
+            let old_last_rows: u64 = list.word_le(old_raw, last_cell + PTR_BYTES)
+            let old_last_charge: u64 = list.word_le(old_raw, last_cell + PTR_BYTES + 8)
+            let p0 = view pieces[0u64].root
+            let (p0_rows, p0_charge) = totals(p0)
+            put_ptr(mut raw, last_cell, unlocated(stamp(p0.image)))
+            list.set_word_le(mut raw, last_cell + PTR_BYTES, p0_rows)
+            list.set_word_le(mut raw, last_cell + PTR_BYTES + 8, p0_charge)
+            let mut added_rows = p0_rows
+            let mut added_charge = p0_charge
+            let mut kids: List[Slot] = list.with_capacity(new_n)
+            for j in 0 .. size - 1 {
+                list.push(mut kids, clone(root.kids[j]))
+            }
+            list.push(mut kids, HotPage(arc.share(p0)))
+            let mut at = old_heap
+            for i in 1 .. list.len(pieces) {
+                let piece = view pieces[i]
+                let (pr, pc) = totals(piece.root)
+                added_rows = int.saturating_add(added_rows, pr)
+                added_charge = int.saturating_add(added_charge, pc)
+                put16(mut raw, new_slot_start + 2 * (size - 1 + i), at)
+                let val = write_key(mut raw, at, old_p, piece.separator)
+                put_ptr(mut raw, val, unlocated(stamp(piece.root.image)))
+                list.set_word_le(mut raw, val + PTR_BYTES, pr)
+                list.set_word_le(mut raw, val + PTR_BYTES + 8, pc)
+                at = val + BRANCH_BYTES
+                list.push(mut kids, HotPage(arc.share(piece.root)))
+            }
+            let mut below = false
+            if root.loose_below {
+                for kid in kids {
+                    if child_loose(kid) {
+                        below = true
+                        break
+                    }
+                }
+            } else {
+                for piece in pieces {
+                    if piece.root.loose || piece.root.loose_below {
+                        below = true
+                        break
+                    }
+                }
+            }
+            let out_image = Image(raw: take raw, domain: root.image.domain)
+            let (
+                new_rows,
+                new_charge,
+            ) = if (root.rows == 0xffffffffffffffffu64 && old_last_rows != 0)
+                || (root.charge == 0xffffffffffffffffu64 && old_last_charge != 0) {
+                image_totals(out_image)
+            } else {
+                (
+                    int.saturating_add(root.rows - old_last_rows, added_rows),
+                    int.saturating_add(root.charge - old_last_charge, added_charge),
+                )
+            }
+            let draft = arc
+                .new(Page(
+                image: take out_image,
+                kids: take kids,
+                blobs: list.new(),
+                rows: new_rows,
+                charge: new_charge,
+                loose: false,
+                loose_below: below,
+            ))
+            return Ok(one_trim_piece(draft))
+        }
+    }
+    // Branch overflows TARGET, prefix shrinks, or needs rebalancing.
+    let mut rows: List[BranchRow] = list.with_capacity(size + m)
+    for slot in 0 .. size - 1 {
+        let key = slot_key(root.image, slot)
+        list.push(mut rows, slot_branch_row(root, slot, take key))
+    }
+    let taken = take pieces
+    for part in 0 .. list.len(taken) {
+        let key: Bytes = if part == 0 {
+            slot_key(root.image, size - 1)
+        } else {
+            clone(taken[part].separator)
+        }
+        list.push(mut rows, hot_branch_row(take key, arc.share(taken[part].root)))
+    }
+    if needs_rebalance {
+        batch_branch_children(mut rows, root.image.domain, child_level, first, mut next, load)?
+    }
+    batch_branch_pieces(rows, root.image.domain, lvl, mut next)
 }
 
 pkg fn apply_sorted_source[T](
@@ -1116,7 +2709,7 @@ fn apply_sorted_path[T](
     start: u64,
     end: u64,
     inline: u64,
-    fast_paths: bool,
+    _fast_paths: bool,
     rebuild: bool,
     mut next: u64,
     load: scoped fn(PagePtr) -> Result[Arc[Page], Error],
@@ -1128,7 +2721,7 @@ fn apply_sorted_path[T](
     if start == end {
         return Ok(())
     }
-    let mut appendable = fast_paths
+    let mut appendable = !rebuild
     let mut outlined = 0u64
     for i in start .. end {
         edit_at(
@@ -1214,6 +2807,21 @@ fn apply_sorted_path[T](
         )?
     }
     let first = next
+    if rightmost {
+        let mut parts = bulk_append_right(
+            root,
+            source,
+            edit_at,
+            start,
+            end,
+            inline,
+            outlined,
+            first,
+            mut next,
+            load,
+        )?
+        return finish_source_batch(mut root, mut parts, mut next, load)
+    }
     let mut parts = batch_path(
         root,
         source,
@@ -1222,7 +2830,7 @@ fn apply_sorted_path[T](
         end,
         inline,
         first,
-        rightmost,
+        false,
         rebuild,
         mut next,
         load,
@@ -1412,7 +3020,7 @@ fn fast_overwrite_leaf_in_place(
         scoped fn(mut leaf: Page) -> Result[u64, Error] {
             let id = take_stamp(mut next)?
             list.set_word_le(mut leaf.image.raw, 8, id)
-            list.copy_from_slice(mut leaf.image.raw, cell + 3, value)
+            page_inline.write_fixed_bytes(mut leaf.image.raw, cell + 3, value)
             Ok(id)
         },
     )

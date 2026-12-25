@@ -341,32 +341,90 @@ pkg fn write(mut raw: Bytes, key: Bytes, data: Bytes, fit: Fit) {
 /// Remove an inline entry from a canonical leaf, keeping the leaf canonical
 /// with zero dead space and entries packed in slot order.
 pkg fn delete_canonical(mut raw: Bytes, fit: Fit) {
+    delete_canonical_run(
+        mut raw,
+        int.widen(fit.slot),
+        1,
+        int.widen(fit.old_size),
+        int.widen(fit.needed),
+    )
+}
+
+/// Remove `removed` consecutive inline entries starting at `slot` from a
+/// canonical leaf in one shift, keeping zero dead space and slot order.
+pkg fn delete_canonical_run(
+    mut raw: Bytes,
+    slot: u64,
+    removed: u64,
+    total_old_size: u64,
+    needed: u64,
+) {
     let n = u16_at(raw, 2)
     let old_len = list.len(raw)
     let heap = old_len - 2 * n
-    let slot: u64 = int.widen(fit.slot)
-    let old_size: u64 = int.widen(fit.old_size)
     let at = u16_at(raw, heap + 2 * slot)
-    let tail = at + old_size
-    let new_heap = heap - old_size
-    let total = n - 1
+    let tail = at + total_old_size
+    let new_heap = heap - total_old_size
+    let total = n - removed
     if tail < heap {
         list.copy_within(mut raw, tail, at, heap - tail)
     }
     if slot != 0 {
         list.copy_within(mut raw, heap, new_heap, 2 * slot)
     }
-    if slot + 1 < n {
-        list.copy_within(mut raw, heap + 2 * slot + 2, new_heap + 2 * slot, 2 * (n - slot - 1))
+    if slot + removed < n {
+        list.copy_within(
+            mut raw,
+            heap + 2 * (slot + removed),
+            new_heap + 2 * slot,
+            2 * (n - slot - removed),
+        )
     }
-    list.truncate(mut raw, int.widen(fit.needed))
+    list.truncate(mut raw, needed)
     for i in slot .. total {
         let field = new_heap + 2 * i
         let offset = u16_at(raw, field)
-        put16(mut raw, field, offset - old_size)
+        put16(mut raw, field, offset - total_old_size)
     }
     put16(mut raw, 2, total)
     put32(mut raw, 16, new_heap)
+}
+
+/// Expand a canonical leaf once for `added` consecutive right-edge appends,
+/// shifting the slot directory once and returning `(old_heap, new_heap, old_n)`.
+pkg fn append_canonical_prepare(mut raw: Bytes, added: u64, needed: u64) -> (u64, u64, u64) {
+    let n = u16_at(raw, 2)
+    let old_len = list.len(raw)
+    let old_heap = old_len - 2 * n
+    let total = n + added
+    let new_heap = needed - 2 * total
+    let filled = list.fill_within(mut raw, needed - old_len, 0)
+    assert(filled)
+    list.copy_within(mut raw, old_heap, new_heap, 2 * n)
+    put16(mut raw, 2, total)
+    put32(mut raw, 16, new_heap)
+    (old_heap, new_heap, n)
+}
+
+/// Write one appended inline entry at `at` and record its offset at `slot_field`.
+pkg fn append_canonical_entry(
+    mut raw: Bytes,
+    p: u64,
+    at: u64,
+    slot_field: u64,
+    key: Bytes,
+    data: Bytes,
+) -> u64 noalloc {
+    put16(mut raw, slot_field, at)
+    let suffix = list.len(key) - p
+    put16(mut raw, at, suffix)
+    list.copy_from_slice(mut raw, at + 2, list.slice(key, p, p + suffix))
+    let value = at + 2 + suffix
+    let value_width = list.len(data)
+    raw[value] = 0
+    put16(mut raw, value + 1, value_width)
+    list.copy_from_slice(mut raw, value + 3, data)
+    value + 3 + value_width
 }
 
 /// Borrow the common prefix and suffix at a valid leaf slot.
@@ -490,19 +548,39 @@ pkg fn prior_at(raw: Bytes, at: u64) -> u32 noalloc {
 /// Compare a leaf slot with a cursor boundary, checking the shared prefix first.
 pkg fn compare_key(raw: Bytes, count: u64, slot: u64, key: Bytes) -> Order noalloc {
     let width = u16_at(raw, 4)
-    let head = order.min(width, list.len(key))
-    let compared = list.compare_bytes(
-        list.slice(raw, page_layout.HEADER, page_layout.HEADER + head),
-        list.slice(key, 0, head),
-    )
-    if compared != Equal {
-        return compared
-    }
-    if head != width {
-        return Greater
+    if width != 0 {
+        let head = order.min(width, list.len(key))
+        let compared = list.compare_bytes(
+            list.slice(raw, page_layout.HEADER, page_layout.HEADER + head),
+            list.slice(key, 0, head),
+        )
+        if compared != Equal {
+            return compared
+        }
+        if head != width {
+            return Greater
+        }
     }
     let at = u16_at(raw, list.len(raw) - 2 * count + 2 * slot)
     let tail = u16_at(raw, at)
+    let suffix = list.len(key) - width
+    if tail >= 8 && suffix >= 8 {
+        let a: u64 = list.word_be(raw, at + 2)
+        let b: u64 = list.word_be(key, width)
+        if a < b {
+            return Less
+        }
+        if a > b {
+            return Greater
+        }
+        if tail == 8 && suffix == 8 {
+            return Equal
+        }
+        return list.compare_bytes(
+            list.slice(raw, at + 10, at + 2 + tail),
+            list.slice(key, width + 8, list.len(key)),
+        )
+    }
     list.compare_bytes(
         list.slice(raw, at + 2, at + 2 + tail),
         list.slice(key, width, list.len(key)),
@@ -541,15 +619,25 @@ pkg fn matches_key(raw: Bytes, slot: u64, key: Bytes) -> bool noalloc {
     let prefix = (image_header >> 32) & 65535
     let at = u16_at(raw, list.len(raw) - 2 * (n - slot))
     let suffix = u16_at(raw, at)
-    list.len(key) == prefix + suffix
+    if list.len(key) != prefix + suffix {
+        return false
+    }
+    if prefix != 0
         && list.compare_bytes(
             list.slice(raw, page_layout.HEADER, page_layout.HEADER + prefix),
             list.slice(key, 0, prefix),
         )
-            == Equal
-        && list.compare_bytes(
-            list.slice(raw, at + 2, at + 2 + suffix),
-            list.slice(key, prefix, list.len(key)),
-        )
-            == Equal
+            != Equal {
+        return false
+    }
+    if suffix == 8 {
+        let a: u64 = list.word_be(raw, at + 2)
+        let b: u64 = list.word_be(key, prefix)
+        return a == b
+    }
+    list.compare_bytes(
+        list.slice(raw, at + 2, at + 2 + suffix),
+        list.slice(key, prefix, list.len(key)),
+    )
+        == Equal
 }

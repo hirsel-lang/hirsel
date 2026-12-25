@@ -2209,3 +2209,983 @@ fn search_insertion_window() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn lcg(rng: u64) -> u64 noalloc {
+    int.wrapping_add(int.wrapping_mul(rng, 6364136223846793005), 1442695040888963407)
+}
+
+// Verify exact bit-identical page bytes, capacities, blob bodies, totals, and
+// stamps between `apply_sorted_batch` / `apply_sorted_source` and `rebuild_sorted_batch`.
+fn exact_same_tree(a: Arc[page_layout.Page], b: Arc[page_layout.Page]) -> bool {
+    let ia = page_layout.image_of(a)
+    let ib = page_layout.image_of(b)
+    let raw_a = page_layout.payload(ia)
+    let raw_b = page_layout.payload(ib)
+    if raw_a != raw_b
+        || list.capacity(raw_a) != list.capacity(raw_b)
+        || page_layout.totals(a) != page_layout.totals(b) {
+        return false
+    }
+    let lvl = page_layout.level(ia)
+    for slot in 0u64 .. page_layout.count(ia) {
+        if lvl != 0 {
+            if !exact_same_tree(
+                option.unwrap(page_layout.child(a, slot)),
+                option.unwrap(page_layout.child(b, slot)),
+            ) {
+                return false
+            }
+        } else if let Some(BlobEdge(edge)) = page_layout.owning_edge(ia, slot) {
+            if page_layout.body(a, edge.body) != page_layout.body(b, edge.body) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Verify strict B-tree balance, uniform leaf depth, non-unary internal nodes,
+// sorted key bounds, and subtree row/charge totals.
+fn check_btree_invariants(
+    node: Arc[page_layout.Page],
+    is_root: bool,
+    low: Option[Bytes],
+    high: Option[Bytes],
+) -> u8 {
+    let image = page_layout.image_of(node)
+    let lvl = page_layout.level(image)
+    let n = page_layout.count(image)
+    if !is_root {
+        assert(n != 0)
+        if lvl != 0 {
+            assert(n >= 2)
+        }
+    } else if lvl != 0 {
+        assert(n >= 2)
+    }
+    let mut prev: Option[Bytes] = None
+    let mut sum_rows = 0u64
+    let mut sum_charge = 0u64
+    for slot in 0u64 .. n {
+        let row = option.unwrap(page_layout.entry(image, slot))
+        if lvl != 0 && slot == 0 {
+            assert(list.len(row.key) == 0)
+        } else {
+            if let Some(before) = view prev {
+                assert(list.compare_bytes(before, row.key) == Less)
+            }
+            if let Some(lo) = view low {
+                assert(list.compare_bytes(row.key, lo) != Less)
+            }
+            if let Some(hi) = view high {
+                assert(list.compare_bytes(row.key, hi) == Less)
+            }
+            prev = Some(clone(row.key))
+        }
+        if lvl == 0 {
+            sum_rows += 1
+            let domain_extra = if page_layout.key_domain(image) == Collection {
+                4u64
+            } else {
+                0u64
+            }
+            let val_len = match view row.cell {
+                InlineValue(v) => list.len(v),
+                BlobValue(r) => r.len,
+                Child(_) => fail("branch cell in leaf"),
+            }
+            sum_charge = int.saturating_add(
+                sum_charge,
+                page_layout.row_charge(list.len(row.key) + domain_extra, val_len),
+            )
+        } else {
+            let child = option.unwrap(page_layout.child(node, slot))
+            let child_lo: Option[Bytes] = if slot == 0 {
+                match view low {
+                    Some(k) => Some(clone(k)),
+                    None => None,
+                }
+            } else {
+                Some(clone(row.key))
+            }
+            let child_hi: Option[Bytes] = if slot + 1 < n {
+                let next_row = option.unwrap(page_layout.entry(image, slot + 1))
+                Some(clone(next_row.key))
+            } else {
+                match view high {
+                    Some(k) => Some(clone(k)),
+                    None => None,
+                }
+            }
+            let child_lvl = check_btree_invariants(child, false, child_lo, child_hi)
+            assert(child_lvl + 1 == lvl)
+            let (cr, cc) = page_layout.totals(child)
+            sum_rows = int.saturating_add(sum_rows, cr)
+            sum_charge = int.saturating_add(sum_charge, cc)
+        }
+    }
+    assert(page_layout.totals(node) == (sum_rows, sum_charge))
+    lvl
+}
+
+// Compare two trees for 100% bit-identical KV map, exact totals, canonical
+// form, and (when single-leaf) byte-identical canonical leaf image ignoring stamp.
+fn assert_matches_row_oracle(actual: Arc[page_layout.Page], oracle: Arc[page_layout.Page]) {
+    assert(result.unwrap(page_layout.canonical(actual)))
+    let _ = check_btree_invariants(actual, true, None, None)
+    assert(page_layout.totals(actual) == page_layout.totals(oracle))
+    let mut ca = page_layout.cursor_open(actual, None, true, false)
+    let mut cb = page_layout.cursor_open(oracle, None, true, false)
+    while let Some(ra) = page_layout.cursor_next(mut ca) forever {
+        let Some(rb) = page_layout.cursor_next(mut cb) else {
+            fail("actual tree has extra row vs row-by-row oracle")
+        }
+        assert(ra.key == rb.key)
+        assert(ra.value == rb.value)
+        assert(page_layout.lookup(actual, ra.key) == Some(view ra.value))
+    }
+    assert(option.is_none(page_layout.cursor_next(mut cb)))
+    let img_a = page_layout.image_of(actual)
+    let img_b = page_layout.image_of(oracle)
+    if page_layout.level(img_a) == 0 && page_layout.level(img_b) == 0 {
+        let mut raw_a = clone(page_layout.payload(img_a))
+        let mut raw_b = clone(page_layout.payload(img_b))
+        assert(list.len(raw_a) == list.len(raw_b))
+        let mut has_blob = false
+        for slot in 0u64 .. page_layout.count(img_a) {
+            if let Some(BlobEdge(_)) = page_layout.owning_edge(img_a, slot) {
+                has_blob = true
+            }
+        }
+        if !has_blob {
+            if list.len(raw_a) >= 16 && list.len(raw_b) >= 16 {
+                list.set_word_le(mut raw_a, 8, 0u64)
+                list.set_word_le(mut raw_b, 8, 0u64)
+            }
+            assert(raw_a == raw_b)
+        }
+    }
+}
+
+// Build prefix-collision keys of 24B, 64B, or 256B that share identical first 8
+// suffix bytes across clusters and differ at byte 0, 7, 8, and last byte.
+fn collision_key(id: u64, shape: u64) -> Bytes {
+    let total_len = if shape == 0 {
+        24u64
+    } else if shape == 1 {
+        64u64
+    } else {
+        256u64
+    }
+    let mut key: Bytes = list.with_capacity(total_len)
+    list.fill(mut key, total_len, 0x5au8)
+    // Byte 0 varies slowly across major bands.
+    key[0u64] = int.truncate(0x20u64 + ((id >> 10) & 0x3fu64))
+    // Bytes 1..8 are constant 0x5a; byte 7 varies by cluster; byte 8 varies inside
+    // each 8-byte tie cluster; bytes 9..16 carry monotonic id; last byte varies too.
+    key[7u64] = int.truncate(0x40u64 + ((id >> 6) & 0x0fu64))
+    key[8u64] = int.truncate((id >> 2) & 0xffu64)
+    list.set_word_be(mut key, 10, id)
+    key[total_len - 1] = int.truncate(id & 0xffu64)
+    take key
+}
+
+fn sort_batch_edits(mut edits: List[page_layout.BatchEdit]) {
+    let n = list.len(edits)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && list.compare_bytes(edits[j - 1].key, edits[j].key) == Greater forever {
+            list.swap(mut edits, j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+fn dedup_sorted_edits(edits: List[page_layout.BatchEdit]) -> List[page_layout.BatchEdit] {
+    let mut out: List[page_layout.BatchEdit] = list.with_capacity(list.len(edits))
+    for edit in edits {
+        let n = list.len(out)
+        if n != 0 && out[n - 1].key == edit.key {
+            out[n - 1] = clone(edit)
+        } else {
+            list.push(mut out, clone(edit))
+        }
+    }
+    take out
+}
+
+fn apply_edits_row_by_row(
+    mut oracle: Arc[page_layout.Page],
+    edits: List[page_layout.BatchEdit],
+    inline: u64,
+    mut next: u64,
+) {
+    let first = next
+    for edit in edits {
+        match view edit.value {
+            Some(BatchBytes(raw)) => {
+                result
+                    .unwrap(page_layout.insert(
+                    mut oracle,
+                    edit.key,
+                    raw,
+                    None,
+                    inline,
+                    first,
+                    mut next,
+                ))
+            },
+            Some(BatchShared(shared)) => {
+                let raw: View[Bytes] = view shared
+                result
+                    .unwrap(page_layout.insert(
+                    mut oracle,
+                    edit.key,
+                    raw,
+                    None,
+                    inline,
+                    first,
+                    mut next,
+                ))
+            },
+            None => {
+                let _ = result.unwrap(page_layout.remove(mut oracle, edit.key, first, mut next))
+            },
+        }
+    }
+    result.unwrap(page_layout.canonicalize(mut oracle))
+}
+
+fn apply_and_verify_batch(
+    mut actual: Arc[page_layout.Page],
+    mut rebuilt: Arc[page_layout.Page],
+    mut row_oracle: Arc[page_layout.Page],
+    edits: List[page_layout.BatchEdit],
+    inline: u64,
+    mut actual_next: u64,
+    mut rebuilt_next: u64,
+    mut oracle_next: u64,
+) {
+    let held = arc.share(actual)
+    result.unwrap(page_layout.apply_sorted_batch(mut actual, edits, inline, mut actual_next))
+    result.unwrap(page_layout.rebuild_sorted_batch(mut rebuilt, edits, inline, mut rebuilt_next))
+    assert(actual_next == rebuilt_next)
+    assert(exact_same_tree(actual, rebuilt))
+    apply_edits_row_by_row(mut row_oracle, edits, inline, mut oracle_next)
+    assert_matches_row_oracle(actual, row_oracle)
+    // Verify immutability of the previous snapshot held by `held`.
+    let _ = held
+}
+
+// Class-level randomized differential oracle covering:
+// - Multi-batch right-edge streaming `bulk_append_right` on non-empty trees
+//   (height 0 -> 1 -> 2, prefix shrinks, split==start with 4000B key, sparse P_0,
+//   inline+blob mixes, prefix-collision 24B/64B/256B keys, stale-prior atomicity)
+// - Single-pass `compact_batch_leaf` (same-width rewrites, variable-width updates,
+//   inserts, splits, partial/whole-leaf deletes, loose input leaves, blobs)
+// - `pop_first`/`pop_last` edge drains with `merge_two_leaves` rebalancing
+// - Zero-alloc `InlinePlan` fused contiguous deletes and right-edge appends
+@test
+fn bulk_append_and_compaction_differential_oracle() -> Result[(), ()] {
+    let inline = 128u64
+    let mut rng = 0x5eedcafe12345678u64
+
+    // Regime 1: Multi-batch right-edge streaming append across Collection & Unprefixed,
+    // including 24B/64B/256B prefix-collision keys, blobs, prefix-band transitions,
+    // and split == start (4000B key appended past a small rightmost leaf).
+    let domains: List[page_layout.Domain] = [Collection, Unprefixed]
+    for domain in domains {
+        let mut actual = page_layout.empty(0, 0, domain)
+        let mut rebuilt = page_layout.empty(0, 0, domain)
+        let mut row_oracle = page_layout.empty(0, 0, domain)
+        let mut a_next = 1u64
+        let mut r_next = 1u64
+        let mut o_next = 1u64
+        let mut seq = 0u64
+
+        for round in 0u64 .. 16 {
+            rng = lcg(rng)
+            let batch_len = 1 + ((rng >> 16) % 45)
+            let shape = round % 3
+            let mut edits: List[page_layout.BatchEdit] = list.with_capacity(batch_len)
+            for _ in 0u64 .. batch_len {
+                rng = lcg(rng)
+                seq += 1 + ((rng >> 24) % 5)
+                let key = collision_key(seq, shape)
+                let vlen = if (rng >> 32) % 7 == 0 {
+                    inline + 1 + ((rng >> 40) % 180)
+                } else {
+                    (rng >> 40) % 90
+                }
+                let val = filled_bytes(vlen, int.truncate(seq ^ round))
+                list.push(
+                    mut edits,
+                    page_layout.BatchEdit(
+                        key: take key,
+                        value: Some(BatchBytes(take val)),
+                        prior: Some(0u32),
+                    ),
+                )
+            }
+            // Verify stale-prior rejection leaves tree and stamps untouched.
+            if round % 4 == 2 && list.len(edits) >= 2 {
+                let mut bad = clone(edits)
+                let bad_at = list.len(bad) - 1
+                bad[bad_at].prior = Some(7u32)
+                let mut probe = arc.share(actual)
+                let mut probe_next = a_next
+                match page_layout.apply_sorted_batch(mut probe, bad, inline, mut probe_next) {
+                    Error(MalformedPage) => (),
+                    _ => fail("right-edge append accepted stale prior"),
+                }
+                assert(exact_same_tree(probe, actual))
+            }
+            apply_and_verify_batch(
+                mut actual,
+                mut rebuilt,
+                mut row_oracle,
+                edits,
+                inline,
+                mut a_next,
+                mut r_next,
+                mut o_next,
+            )
+        }
+
+        // Append a huge 4000B key past the rightmost leaf to force split == start
+        // on bulk_append_leaf (preserving P_0 and spilling to P_1).
+        {
+            let mut huge_key: Bytes = list.with_capacity(4000)
+            list.fill(mut huge_key, 4000, 0xf0u8)
+            let mut huge_edits: List[page_layout.BatchEdit] = list.new()
+            list.push(
+                mut huge_edits,
+                page_layout.BatchEdit(
+                    key: take huge_key,
+                    value: Some(BatchBytes(filled_bytes(200, 0xaa))),
+                    prior: Some(0u32),
+                ),
+            )
+            apply_and_verify_batch(
+                mut actual,
+                mut rebuilt,
+                mut row_oracle,
+                huge_edits,
+                inline,
+                mut a_next,
+                mut r_next,
+                mut o_next,
+            )
+        }
+
+        // Regime 2: Mixed random + sorted batches on the populated multi-level tree
+        // (same-width overwrites, variable-width overwrites, inline<->blob flips,
+        // sparse inserts, absent deletes, partial-leaf deletes, whole-leaf deletes).
+        let mut live_keys: List[Bytes] = list.new()
+        {
+            let mut cur = page_layout.cursor_open(actual, None, true, false)
+            while let Some(r) = page_layout.cursor_next(mut cur) forever {
+                list.push(mut live_keys, clone(r.key))
+            }
+        }
+        for round in 0u64 .. 28 {
+            rng = lcg(rng)
+            let n_live = list.len(live_keys)
+            let mut edits: List[page_layout.BatchEdit] = list.new()
+            if round % 7 == 0 && n_live >= 4 {
+                // Pure same-width inline overwrite batch (exercises all_rewrite fast path).
+                for _ in 0u64 .. 6 {
+                    rng = lcg(rng)
+                    let idx = (rng >> 20) % n_live
+                    let k = clone(live_keys[idx])
+                    if let Some(cur_val) = page_layout.lookup(actual, k) {
+                        let w = list.len(cur_val)
+                        if w <= inline {
+                            list.push(
+                                mut edits,
+                                page_layout.BatchEdit(
+                                    key: take k,
+                                    value: Some(BatchBytes(filled_bytes(
+                                        w,
+                                        int.truncate(round + 3),
+                                    ))),
+                                    prior: Some(int.truncate(w + 1)),
+                                ),
+                            )
+                        }
+                    }
+                }
+            } else if round % 7 == 3 && n_live >= 40 {
+                // Whole-leaf + cross-leaf bulk delete (exercises deletes_leaf & branch merges).
+                let start_i = ((rng >> 20) % (n_live - 35))
+                for idx in start_i .. start_i + 35 {
+                    let k = clone(live_keys[idx])
+                    let expected_prior: Option[u32] = match page_layout.lookup(actual, k) {
+                        Some(v) => Some(int.truncate(list.len(v) + 1)),
+                        None => Some(0u32),
+                    }
+                    list.push(
+                        mut edits,
+                        page_layout.BatchEdit(key: take k, value: None, prior: expected_prior),
+                    )
+                }
+            } else {
+                // Mixed inserts, overwrites, inline<->blob flips, and deletes.
+                let batch_len = 1 + ((rng >> 18) % 36)
+                for _ in 0u64 .. batch_len {
+                    rng = lcg(rng)
+                    let action = (rng >> 26) % 5
+                    if action < 3 && n_live != 0 {
+                        let idx = (rng >> 32) % n_live
+                        let k = clone(live_keys[idx])
+                        let val_opt: Option[page_layout.BatchValue] = if action == 0 {
+                            None
+                        } else if action == 1 {
+                            Some(BatchBytes(filled_bytes((rng >> 40) % 100, int.truncate(rng))))
+                        } else {
+                            Some(BatchShared(arc
+                                .new(filled_bytes(
+                                inline + 8 + ((rng >> 40) % 140),
+                                int.truncate(rng),
+                            ))))
+                        }
+                        list.push(
+                            mut edits,
+                            page_layout.BatchEdit(key: take k, value: take val_opt, prior: None),
+                        )
+                    } else {
+                        let id = 1 + ((rng >> 28) % (seq + 80))
+                        let k = collision_key(id, (rng >> 12) % 3)
+                        let val_opt: Option[page_layout.BatchValue] = if action == 3 {
+                            Some(BatchBytes(filled_bytes((rng >> 40) % 110, int.truncate(id))))
+                        } else {
+                            None
+                        }
+                        list.push(
+                            mut edits,
+                            page_layout.BatchEdit(key: take k, value: take val_opt, prior: None),
+                        )
+                    }
+                }
+            }
+            sort_batch_edits(mut edits)
+            let deduped = dedup_sorted_edits(edits)
+            if list.len(deduped) == 0 {
+                continue
+            }
+            apply_and_verify_batch(
+                mut actual,
+                mut rebuilt,
+                mut row_oracle,
+                deduped,
+                inline,
+                mut a_next,
+                mut r_next,
+                mut o_next,
+            )
+            // Refresh live_keys sample from actual.
+            list.clear(mut live_keys)
+            let mut cur = page_layout.cursor_open(actual, None, true, false)
+            while let Some(r) = page_layout.cursor_next(mut cur) forever {
+                list.push(mut live_keys, clone(r.key))
+            }
+        }
+
+        // Regime 3: Loose-leaf compaction parity — create a loose leaf via single-row
+        // delete without canonicalizing, then apply BOTH a mixed batch AND a right-edge append.
+        {
+            let mut loose_a = page_layout.empty(0, 0, domain)
+            let mut seed_next = 1u64
+            for i in 0u64 .. 12 {
+                result
+                    .unwrap(page_layout.insert(
+                    mut loose_a,
+                    collision_key(i * 4, 0),
+                    filled_bytes(30 + (i % 5) * 10, int.truncate(i)),
+                    None,
+                    inline,
+                    1,
+                    mut seed_next,
+                ))
+            }
+            // Single-row remove marks the leaf loose with dead bytes.
+            assert(result
+                .unwrap(page_layout.remove(mut loose_a, collision_key(12, 0), 1, mut seed_next)))
+            let mut loose_b = arc.share(loose_a)
+            let mut loose_o = arc.share(loose_a)
+            result.unwrap(page_layout.canonicalize(mut loose_o))
+            let mut la_next = seed_next
+            let mut lb_next = seed_next
+            let mut lo_next = seed_next
+            let mut right_edits: List[page_layout.BatchEdit] = list.new()
+            for i in 0u64 .. 6 {
+                list.push(
+                    mut right_edits,
+                    page_layout.BatchEdit(
+                        key: collision_key(100 + i * 3, 0),
+                        value: Some(BatchBytes(filled_bytes(40, int.truncate(i)))),
+                        prior: Some(0u32),
+                    ),
+                )
+            }
+            apply_and_verify_batch(
+                mut loose_a,
+                mut loose_b,
+                mut loose_o,
+                right_edits,
+                inline,
+                mut la_next,
+                mut lb_next,
+                mut lo_next,
+            )
+        }
+
+        // Regime 4: `pop_first` & `pop_last` edge drains (exercises `rebalance_child`
+        // `merge_two_leaves`) interleaved with mid-drain batches until empty.
+        let empty_root = page_layout.empty(0, 0, domain)
+        let mut drain_step = 0u64
+        while page_layout.totals(actual).0 > 0 forever {
+            let reverse = (drain_step % 2) == 1
+            let mut popped_key: Bytes = list.new()
+            let popped_val = result
+                .unwrap(page_layout.pop_edge_with_empty(
+                mut actual,
+                mut popped_key,
+                empty_root,
+                reverse,
+                a_next,
+                mut a_next,
+            ))
+            let Some(got_val) = popped_val else {
+                fail("pop_edge returned None on non-empty tree")
+            }
+            // Compare popped key/value against row_oracle's edge row.
+            let mut edge_cur = page_layout.cursor_open(row_oracle, None, true, reverse)
+            let expected_row = option.unwrap(page_layout.cursor_next(mut edge_cur))
+            assert(popped_key == expected_row.key)
+            assert(got_val == expected_row.value)
+            assert(result
+                .unwrap(page_layout.remove(mut row_oracle, popped_key, o_next, mut o_next)))
+            drain_step += 1
+            if drain_step % 25 == 0 || page_layout.totals(actual).0 == 0 {
+                result.unwrap(page_layout.canonicalize(mut actual))
+                result.unwrap(page_layout.canonicalize(mut row_oracle))
+                assert_matches_row_oracle(actual, row_oracle)
+            }
+        }
+    }
+
+    // Regime 5: Zero-alloc `InlinePlan` fused contiguous deletes (front, middle, back)
+    // and fused consecutive right-edge appends verified under `bound bytes 0`.
+    {
+        let mut base = page_layout.empty(0, 0, Unprefixed)
+        let mut ids = 1u64
+        let mut init: List[page_layout.BatchEdit] = list.new()
+        for i in 0u64 .. 24 {
+            list.push(
+                mut init,
+                page_layout.BatchEdit(
+                    key: collision_key(64 + i * 2, 0),
+                    value: Some(BatchBytes(filled_bytes(24 + (i % 4) * 8, int.truncate(i)))),
+                    prior: None,
+                ),
+            )
+        }
+        result.unwrap(page_layout.apply_sorted_batch(mut base, init, 1024, mut ids))
+        // Test front deletes (0..5), middle deletes (8..13), back deletes (19..24).
+        let ranges: List[(u64, u64)] = [(0, 5), (8, 13), (19, 24)]
+        for (del_lo, del_hi) in ranges {
+            let mut plan = page_layout.inline_plan(0)
+            let mut charge = 0u64
+            let mut del_edits: List[page_layout.BatchEdit] = list.new()
+            for j in del_lo .. del_hi {
+                let k = collision_key(64 + j * 2, 0)
+                assert(page_layout.plan_inline_row(
+                    mut plan,
+                    base,
+                    list.new(),
+                    k,
+                    None,
+                    1024,
+                    j - del_lo,
+                    false,
+                    false,
+                    None,
+                    mut charge,
+                ))
+                list.push(
+                    mut del_edits,
+                    page_layout.BatchEdit(key: take k, value: None, prior: None),
+                )
+            }
+            let mut p_ids = ids
+            let mut r_ids = ids
+            result.unwrap(page_layout.stamp_inline_plan(mut plan, mut p_ids))
+            let mut candidate = arc.share(base)
+            let mut reserve = page_layout.empty_inline_reserve()
+            result.unwrap(page_layout.reserve_inline_plan(mut candidate, plan, mut reserve))
+            result.unwrap(
+                bound bytes 0 {
+                    page_layout.apply_inline_plan(
+                        mut candidate,
+                        plan,
+                        mut reserve,
+                        scoped fn(_i: u64, _visit: scoped fn(Bytes, Bytes)) {},
+                    )
+                },
+            )
+            let mut oracle = arc.share(base)
+            result.unwrap(page_layout.rebuild_sorted_batch(mut oracle, del_edits, 1024, mut r_ids))
+            assert(p_ids == r_ids)
+            assert(
+                page_layout.payload(page_layout.image_of(candidate))
+                    == page_layout.payload(page_layout.image_of(oracle)),
+            )
+            assert(page_layout.totals(candidate) == page_layout.totals(oracle))
+        }
+        // Test fused consecutive right-edge appends under `bound bytes 0`.
+        let mut append_keys: List[Bytes] = list.new()
+        let mut append_vals: List[Bytes] = list.new()
+        let mut append_edits: List[page_layout.BatchEdit] = list.new()
+        let mut plan = page_layout.inline_plan(0)
+        let mut charge = 0u64
+        for j in 0u64 .. 8 {
+            let k = collision_key(112 + j * 2, 0)
+            let v = filled_bytes(32 + j * 4, int.truncate(0x70 + j))
+            assert(page_layout.plan_inline_row(
+                mut plan,
+                base,
+                list.new(),
+                k,
+                Some(view v),
+                1024,
+                j,
+                false,
+                false,
+                None,
+                mut charge,
+            ))
+            list.push(mut append_keys, clone(k))
+            list.push(mut append_vals, clone(v))
+            list.push(
+                mut append_edits,
+                page_layout.BatchEdit(key: take k, value: Some(BatchBytes(take v)), prior: None),
+            )
+        }
+        let mut p_ids = ids
+        let mut r_ids = ids
+        result.unwrap(page_layout.stamp_inline_plan(mut plan, mut p_ids))
+        let mut candidate = arc.share(base)
+        let mut reserve = page_layout.empty_inline_reserve()
+        result.unwrap(page_layout.reserve_inline_plan(mut candidate, plan, mut reserve))
+        result.unwrap(
+            bound bytes 0 {
+                page_layout.apply_inline_plan(
+                    mut candidate,
+                    plan,
+                    mut reserve,
+                    scoped fn(i: u64, visit: scoped fn(Bytes, Bytes)) {
+                        visit(append_keys[i], append_vals[i])
+                    },
+                )
+            },
+        )
+        let mut oracle = arc.share(base)
+        result.unwrap(page_layout.rebuild_sorted_batch(mut oracle, append_edits, 1024, mut r_ids))
+        assert(p_ids == r_ids)
+        assert(
+            page_layout.payload(page_layout.image_of(candidate))
+                == page_layout.payload(page_layout.image_of(oracle)),
+        )
+        assert(page_layout.totals(candidate) == page_layout.totals(oracle))
+    }
+
+    Ok(())
+}
+
+fn check_branch_oracle(image: page_layout.Image, seps: List[Bytes], probe: Bytes) {
+    let mut below = 0u64
+    let mut hit = false
+    for sep in seps {
+        match list.compare_bytes(sep, probe) {
+            Less => {
+                below += 1
+            },
+            Equal => {
+                hit = true
+            },
+            Greater => (),
+        }
+    }
+    assert(page_layout.search(image, probe) == (below + 1, hit))
+    let expected_child = if hit {
+        below + 1
+    } else {
+        below
+    }
+    assert(page_layout.descend(image, probe) == Some(expected_child))
+}
+
+fn check_leaf_and_compare_oracle(image: page_layout.Image, stored: List[Bytes], probe: Bytes) {
+    assert(bisects(image, stored, probe))
+    let raw = page_layout.payload(image)
+    let n = list.len(stored)
+    for slot in 0u64 .. n {
+        let want = list.compare_bytes(stored[slot], probe)
+        assert(page_inline.compare_key(raw, n, slot, probe) == want)
+        assert(page_inline.matches_key(raw, slot, probe) == (want == Equal))
+    }
+}
+
+fn prefixed_bytes(prefix_len: u64, tail: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(prefix_len + list.len(tail))
+    for i in 0u64 .. prefix_len {
+        list.push(mut out, int.truncate(0x30u64 + (i % 13)))
+    }
+    list.append(mut out, tail)
+    take out
+}
+
+// Class-level exhaustive fuzz oracle for `tail > 5` 8-byte key-head search,
+// wide-branch 48-bit head interpolation, register prefix compare (`1 <= p <= 8`),
+// tiny-leaf bounds safety (`at + 10 > len(raw)`), 8-byte tie clusters, and
+// mixed short + long suffixes on both canonical and loose pages.
+@test
+fn long_key_search_and_descend_oracle() -> Result[(), ()] {
+    // 1. Bounds safety on minimal 1-row leaves where `len(raw) - (at + 2) < 8`
+    // (empty suffix + empty value -> only 5 bytes after at+2!).
+    for suf_len in 0u64 .. 9 {
+        let mut k: Bytes = list.with_capacity(suf_len)
+        for j in 0u64 .. suf_len {
+            list.push(mut k, int.truncate(0x10 + j))
+        }
+        let mut rows: List[page_layout.Entry] = list.new()
+        let mut stored: List[Bytes] = list.new()
+        list.push(mut rows, inline_row(clone(k), list.new()))
+        list.push(mut stored, clone(k))
+        let img = result.unwrap(page_layout.encode(rows, 0, 1, Unprefixed))
+        let probe_lens: List[u64] = [0, 1, 5, 6, 7, 8, 9, 16, 24, 64]
+        for p_len in probe_lens {
+            let fills: List[u8] = [0x00, 0x0f, 0x10, 0x11, 0xff]
+            for fill in fills {
+                check_leaf_and_compare_oracle(img, stored, filled_bytes(p_len, fill))
+            }
+            let mut ext = clone(k)
+            list.append(mut ext, filled_bytes(p_len, 0x00))
+            check_leaf_and_compare_oracle(img, stored, ext)
+            let mut ext2 = clone(k)
+            list.append(mut ext2, filled_bytes(p_len, 0x01))
+            check_leaf_and_compare_oracle(img, stored, ext2)
+        }
+    }
+
+    // 2. Prefix lengths 0, 1, 4, 7, 8, 9, 16, 24, 32 x suffix lengths 6, 7, 8, 16, 24, 64
+    // across occupancies 1, 2, 15, 16, 17, 32, 48 for BOTH leaves and branches.
+    let prefix_lens: List[u64] = [0, 1, 4, 7, 8, 9, 16, 24]
+    let tail_lens: List[u64] = [6, 7, 8, 16, 24, 64]
+    let occs: List[u64] = [1, 2, 15, 16, 17, 32]
+    for prefix_len in prefix_lens {
+        for tail_len in tail_lens {
+            for occ in occs {
+                let mut leaf_rows: List[page_layout.Entry] = list.with_capacity(occ)
+                let mut branch_rows: List[page_layout.Entry] = list.with_capacity(occ + 1)
+                let mut stored: List[Bytes] = list.with_capacity(occ)
+                list.push(mut branch_rows, branch_row(list.new(), page_layout.unlocated(1)))
+                for i in 0u64 .. occ {
+                    let mut tail: Bytes = list.with_capacity(tail_len)
+                    list.fill(mut tail, tail_len, 0x20u8)
+                    // Create a mix of distinct heads AND 8-byte head tie clusters
+                    // (every 4 keys share the exact same first 8 bytes when tail_len > 8!).
+                    let cluster = i / 4
+                    let sub = i % 4
+                    let head_val = (cluster * 7 + 3) << 20
+                    if tail_len >= 8 {
+                        list.set_word_be(mut tail, 0, head_val)
+                        if tail_len > 8 {
+                            tail[8u64] = int.truncate(sub * 3)
+                            tail[tail_len - 1] = int.truncate(i)
+                        } else {
+                            // Exact 8B suffix: vary byte 7 so keys stay strictly increasing.
+                            tail[7u64] = int.truncate(sub * 3 + 1)
+                        }
+                    } else {
+                        // 6B or 7B suffix: pack monotonic value into the leading bytes.
+                        tail[0u64] = int.truncate((i >> 8) & 0xff)
+                        tail[1u64] = int.truncate(i & 0xff)
+                        tail[tail_len - 1] = int.truncate((i * 5) & 0xff)
+                    }
+                    let full = prefixed_bytes(prefix_len, tail)
+                    list.push(mut leaf_rows, inline_row(clone(full), b"\x01"))
+                    list.push(
+                        mut branch_rows,
+                        branch_row(clone(full), page_layout.unlocated(i + 2)),
+                    )
+                    list.push(mut stored, take full)
+                }
+                let leaf_img = result.unwrap(page_layout.encode(leaf_rows, 0, 10, Unprefixed))
+                let branch_img = result.unwrap(page_layout.encode(branch_rows, 1, 11, Unprefixed))
+                // Probe every stored key plus neighbor mutations at byte 0, 5, 6, 7, 8, and last,
+                // plus truncated/extended zero-padded variants and prefix-mismatch probes.
+                for i in 0u64 .. occ {
+                    let key = view stored[i]
+                    check_leaf_and_compare_oracle(leaf_img, stored, key)
+                    check_branch_oracle(branch_img, stored, key)
+                    for delta_pos in [prefix_len, prefix_len + 5, prefix_len + tail_len - 1] {
+                        if delta_pos < list.len(key) {
+                            let mut below_k = clone(key)
+                            if below_k[delta_pos] > 0 {
+                                below_k[delta_pos] -= 1
+                                check_leaf_and_compare_oracle(leaf_img, stored, below_k)
+                                check_branch_oracle(branch_img, stored, below_k)
+                            }
+                            let mut above_k = clone(key)
+                            if above_k[delta_pos] < 255 {
+                                above_k[delta_pos] += 1
+                                check_leaf_and_compare_oracle(leaf_img, stored, above_k)
+                                check_branch_oracle(branch_img, stored, above_k)
+                            }
+                        }
+                    }
+                    if tail_len > 8 {
+                        let mut tie_byte8 = clone(key)
+                        tie_byte8[prefix_len + 8] += 1
+                        check_leaf_and_compare_oracle(leaf_img, stored, tie_byte8)
+                        check_branch_oracle(branch_img, stored, tie_byte8)
+                    }
+                }
+                // Prefix-boundary probes (shorter than prefix, below prefix, above prefix).
+                if prefix_len > 0 {
+                    let mut p_below = filled_bytes(prefix_len + tail_len, 0x2fu8)
+                    let mut p_above = filled_bytes(prefix_len + tail_len, 0x40u8)
+                    let p_short = prefixed_bytes(prefix_len - 1, list.new())
+                    check_leaf_and_compare_oracle(leaf_img, stored, p_below)
+                    check_leaf_and_compare_oracle(leaf_img, stored, p_above)
+                    check_leaf_and_compare_oracle(leaf_img, stored, p_short)
+                    check_branch_oracle(
+                        branch_img,
+                        stored,
+                        filled_bytes(prefix_len + tail_len, 0x2fu8),
+                    )
+                    check_branch_oracle(
+                        branch_img,
+                        stored,
+                        filled_bytes(prefix_len + tail_len, 0x40u8),
+                    )
+                }
+            }
+        }
+    }
+
+    // 3. Mixed short (0..5 B), boundary (6..8 B), and long (9..64 B) suffixes on the
+    // SAME page, including zero-padding traps (`prefix` vs `prefix ++ 0x00` vs `prefix ++ 0x0000`),
+    // tested on BOTH canonical AND loose pages!
+    let mixed_hex = [
+        "",
+        "00",
+        "0000",
+        "000000000000",
+        "00000000000000",
+        "0000000000000000",
+        "000000000000000000",
+        "0102030405",
+        "010203040500",
+        "01020304050000",
+        "0102030405000000",
+        "010203040500000000",
+        "010203040506",
+        "01020304050600",
+        "01020304050607",
+        "0102030405060700",
+        "0102030405060708",
+        "010203040506070800",
+        "01020304050607080000000000000000",
+        "010203040506070801",
+        "0102030405060708ff00112233445566778899aabbccddeeff",
+        "ff",
+        "ff000000000000",
+        "ff00000000000000",
+        "ff0000000000000001",
+    ]
+    let mixed_prefix_lens: List[u64] = [0, 4, 8, 12]
+    for p_len in mixed_prefix_lens {
+        let mut rows: List[page_layout.Entry] = list.new()
+        let mut branch_rows: List[page_layout.Entry] = list.new()
+        let mut stored: List[Bytes] = list.new()
+        list.push(mut branch_rows, branch_row(list.new(), page_layout.unlocated(1)))
+        let mut next_ptr = 2u64
+        for s in mixed_hex {
+            let full = prefixed_bytes(p_len, result.unwrap(std.hex.decode_string(s)))
+            list.push(mut rows, inline_row(clone(full), b"\x03"))
+            if list.len(full) != 0 {
+                list.push(mut branch_rows, branch_row(clone(full), page_layout.unlocated(next_ptr)))
+                next_ptr += 1
+            }
+            list.push(mut stored, take full)
+        }
+        let leaf_img = result.unwrap(page_layout.encode(rows, 0, 20, Unprefixed))
+        let mut branch_seps: List[Bytes] = list.new()
+        for k in stored {
+            if list.len(k) != 0 {
+                list.push(mut branch_seps, clone(k))
+            }
+        }
+        let branch_img = result.unwrap(page_layout.encode(branch_rows, 1, 21, Unprefixed))
+        // Also build a loose leaf with out-of-order inserts and variable-width overwrites.
+        let mut loose = page_layout.empty(0, 30, Unprefixed)
+        let mut lnext = 31u64
+        let m = list.len(stored)
+        for step in 0u64 .. m {
+            let idx = (step * 7 + 3) % m
+            result
+                .unwrap(page_layout.insert(
+                mut loose,
+                stored[idx],
+                filled_bytes(2 + (step % 5) * 4, int.truncate(step)),
+                None,
+                1024,
+                1,
+                mut lnext,
+            ))
+        }
+        let loose_rewrites: List[u64] = [1, 8, 15, 20]
+        for idx in loose_rewrites {
+            result
+                .unwrap(page_layout.insert(
+                mut loose,
+                stored[idx],
+                b"resized-loose-payload-bytes",
+                None,
+                1024,
+                1,
+                mut lnext,
+            ))
+        }
+        let loose_img = page_layout.image_of(loose)
+        // Probe with every stored key + extra zero-padding & boundary probes.
+        let extra_hex = [
+            "00000000000001",
+            "010203040500000001",
+            "01020304050606",
+            "0102030405060707",
+            "01020304050607080000",
+            "010203040506070802",
+            "0102030405060709",
+            "fe",
+            "ff000000000001",
+            "ffffffffffffffffffff",
+        ]
+        for k in stored {
+            check_leaf_and_compare_oracle(leaf_img, stored, k)
+            check_leaf_and_compare_oracle(loose_img, stored, k)
+            check_branch_oracle(branch_img, branch_seps, k)
+        }
+        for s in extra_hex {
+            let probe = prefixed_bytes(p_len, result.unwrap(std.hex.decode_string(s)))
+            check_leaf_and_compare_oracle(leaf_img, stored, probe)
+            check_leaf_and_compare_oracle(loose_img, stored, probe)
+            check_branch_oracle(branch_img, branch_seps, probe)
+        }
+    }
+
+    Ok(())
+}

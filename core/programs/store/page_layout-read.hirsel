@@ -75,15 +75,24 @@ pkg fn lookup_leaf_slot(
     root: Arc[Page],
     key: Bytes,
 ) -> Option[(View[Arc[Page]], u64)] in root noalloc {
-    if let Some(slot) = descend(root.image, key) {
-        return lookup_leaf_slot(hot_child(root.kids[slot]), key)
+    let raw = view root.image.raw
+    let fields: u64 = list.word_le(raw, 0)
+    let (at, hit) = search_slots(raw, key, fields)
+    if fields & 255 == 0 {
+        if hit {
+            return Some((view root, at))
+        }
+        return None
     }
-    let (slot, hit) = search(root.image, key)
-    if hit {
-        Some((view root, slot))
+    if at == 0 {
+        return None
+    }
+    let child = if hit {
+        at
     } else {
-        None
+        at - 1
     }
+    lookup_leaf_slot(hot_child(root.kids[child]), key)
 }
 
 pkg fn lookup(root: Arc[Page], key: Bytes) -> Option[View[Bytes]] in root noalloc {
@@ -325,6 +334,110 @@ fn short_order(raw: Bytes, start: u64, slot: u64) -> u64 noalloc {
     int.swap_bytes((packed >> 24) & mask) | width
 }
 
+// Binary search for keys whose suffix past the shared page prefix exceeds
+// five bytes. Factored out of `search_slots` so the short-key fast path
+// (`tail <= 5`) stays compact and inlinable with minimal register pressure.
+fn search_long_slots(
+    raw: Bytes,
+    key: Bytes,
+    p: u64,
+    start: u64,
+    lo_in: u64,
+    hi_in: u64,
+) -> (u64, bool) noalloc {
+    let key_width = list.len(key)
+    let mut lo = lo_in
+    let mut hi = hi_in
+    if p != 0 {
+        if p <= 8 && key_width >= 8 {
+            let stored: u64 = list.word_be(raw, HEADER + p - 8)
+            let whole: u64 = list.word_be(key, 0)
+            let shift = 64 - 8 * p
+            let prefix = stored << shift
+            let needle = (whole >> shift) << shift
+            if prefix < needle {
+                return (hi, false)
+            }
+            if prefix > needle {
+                return (lo, false)
+            }
+        } else {
+            match list.compare_bytes(
+                list.slice(raw, HEADER, HEADER + p),
+                list.slice(key, 0, order.min(p, key_width)),
+            ) {
+                Less => return (hi, false),
+                Greater => return (lo, false),
+                Equal => (),
+            }
+        }
+    }
+    let tail = key_width - p
+    if tail >= 8 {
+        let k_head: u64 = list.word_be(key, p)
+        let mut remaining = hi - lo + 1
+        while remaining > 1 forever {
+            let half = remaining / 2
+            let next = lo + half
+            let slot: u16 = list.word_le(raw, start + 2 * (next - 1))
+            let at: u64 = int.widen(slot)
+            let w: u16 = list.word_le(raw, at)
+            let width: u64 = int.widen(w)
+            let less = if width >= 8 {
+                let s_head: u64 = list.word_be(raw, at + 2)
+                if s_head != k_head {
+                    s_head < k_head
+                } else if width == 8 && tail == 8 {
+                    return (next - 1, true)
+                } else {
+                    match list.compare_bytes(
+                        list.slice(raw, at + 10, at + 2 + width),
+                        list.slice(key, p + 8, key_width),
+                    ) {
+                        Less => true,
+                        Greater => false,
+                        Equal => return (next - 1, true),
+                    }
+                }
+            } else {
+                match list.compare_bytes(
+                    list.slice(raw, at + 2, at + 2 + width),
+                    list.slice(key, p, key_width),
+                ) {
+                    Less => true,
+                    Greater => false,
+                    Equal => return (next - 1, true),
+                }
+            }
+            lo = if less {
+                next
+            } else {
+                lo
+            }
+            remaining -= half
+        }
+        return (lo, false)
+    }
+    let suffix = list.slice(key, p, key_width)
+    while lo < hi forever {
+        let mid = (lo + hi) / 2
+        let slot: u16 = list.word_le(raw, start + 2 * mid)
+        let at: u64 = int.widen(slot)
+        let width: u16 = list.word_le(raw, at)
+        let stored = list.slice(raw, at + 2, at + 2 + int.widen(width))
+        match list.compare_bytes(stored, suffix) {
+            Less => {
+                lo = mid + 1
+            },
+            Greater => {
+                hi = mid
+            },
+            Equal => return (mid, true),
+        }
+    }
+    (lo, false)
+}
+
 fn search_slots(raw: Bytes, key: Bytes, fields: u64) -> (u64, bool) noalloc {
     let mut hi = (fields >> 16) & 65535
     let mut lo = first_key_slot(int.truncate(fields))
@@ -360,6 +473,9 @@ fn search_slots(raw: Bytes, key: Bytes, fields: u64) -> (u64, bool) noalloc {
         }
         whole << (8 * p)
     } else {
+        if key_width > p + 5 {
+            return search_long_slots(raw, key, p, start, lo, hi)
+        }
         if p != 0 {
             match list.compare_bytes(
                 list.slice(raw, HEADER, HEADER + p),
@@ -370,28 +486,7 @@ fn search_slots(raw: Bytes, key: Bytes, fields: u64) -> (u64, bool) noalloc {
                 Equal => (),
             }
         }
-        let tail = key_width - p
-        if tail > 5 {
-            let suffix = list.slice(key, p, key_width)
-            while lo < hi forever {
-                let mid = (lo + hi) / 2
-                let slot: u16 = list.word_le(raw, start + 2 * mid)
-                let at: u64 = int.widen(slot)
-                let width: u16 = list.word_le(raw, at)
-                let stored = list.slice(raw, at + 2, at + 2 + int.widen(width))
-                match list.compare_bytes(stored, suffix) {
-                    Less => {
-                        lo = mid + 1
-                    },
-                    Greater => {
-                        hi = mid
-                    },
-                    Equal => return (mid, true),
-                }
-            }
-            return (lo, false)
-        }
-        suffix_word(key, tail)
+        suffix_word(key, key_width - p)
     }
     let tail = key_width - p
     if tail == 0 {
