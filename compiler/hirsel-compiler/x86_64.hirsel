@@ -556,7 +556,11 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.FrameAddress(..) => 3,
         machine.SymbolAddress(_) => 7,
         machine.StepOut(..) => 10,
-        machine.TaskGuard(keep: k, ..) => 76 + 18 * int.widen(int.count_ones(k)),
+        machine.TaskGuard(tick: tick, ..) => if tick {
+            18
+        } else {
+            13
+        },
         machine.Wide(op: machine.F32ToInt | machine.F64ToInt) => 128,
         machine.Shift(..) => 3,
         machine.Wide(..) | machine.Jump(..) => 5,
@@ -1799,58 +1803,7 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
         }
         // Written together with the test and branch after it.
         machine.StepOut(..) => return Error(Shape(block: at.block, op: at.op)),
-        machine.TaskGuard(
-            tick: tick,
-            sym: sym,
-            site: site,
-            site_bits: bits,
-            to: to,
-            keep: keep,
-        ) => {
-            if to >= list.len(p.blocks) {
-                return Error(Shape(block: at.block, op: at.op))
-            }
-            if tick {
-                insn(mut a, b"\x49\x8b\x46\x10")?
-                insn(mut a, b"\x48\x83\xe8\x01")?
-                insn(mut a, b"\x49\x89\x46\x10")?
-            } else {
-                insn(mut a, b"\x49\x8b\x46\x18")?
-                insn(mut a, b"\x48\x39\xc4")?
-            }
-            let over: u8 = if tick {
-                0x7F
-            } else {
-                0x73
-            }
-            start(mut a)
-            let vectors = keep & ~ALL_REGS
-            if vectors == 0 {
-                byte(mut a, over)?
-                byte(mut a, 0)?
-            } else {
-                byte(mut a, 0x0F)?
-                byte(mut a, over + 16)?
-                le32(mut a, 0)?
-            }
-            let skip = list.len(a.bytes)
-            if tick {
-                insn(mut a, b"\x48\x83\xc0\x01")?
-                insn(mut a, b"\x49\x89\x46\x10")?
-            }
-            guard_call(mut a, p, at, sym, site, bits, keep)?
-            op(mut a, p, at, machine.Test(machine.RDX))?
-            op(mut a, p, at, machine.Branch(cond: machine.NonZero, to: to))?
-            let span = list.len(a.bytes) - skip
-            if vectors != 0 {
-                let delta: u32 = ir.narrow(span)
-                ir.set_word_le(mut a.bytes, skip - 4, delta)
-            } else if span > 127 {
-                return Error(Shape(block: at.block, op: at.op))
-            } else {
-                a.bytes[skip - 1] = ir.narrow(span)
-            }
-        }
+        machine.TaskGuard(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.TaskEntry(f) => {
             // Return the address of the embedded SysV callback. Its one
             // direct call keeps the adapter on the ordinary reachability walk.
@@ -2100,6 +2053,91 @@ fn jump_back(mut a: Asm, target: u64) -> Result[(), EncodeFault] {
     le32(mut a, ir.narrow(4294967296 - back - 3))
 }
 
+type GuardStub {
+    at: At,
+    tick: bool,
+    sym: member.Symbol,
+    site: machine.Loc,
+    site_bits: Option[u64],
+    to: u64,
+    keep: u64,
+    row: u32,
+    field: u64,
+    back: u64,
+}
+
+fn open_task_guard(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    tick: bool,
+    sym: member.Symbol,
+    site: machine.Loc,
+    site_bits: Option[u64],
+    to: u64,
+    keep: u64,
+) -> Result[GuardStub, EncodeFault] {
+    if to >= list.len(p.blocks) {
+        return Error(Shape(block: at.block, op: at.op))
+    }
+    let row = a.rows[list.len(a.rows) - 1].at
+    if tick {
+        insn(mut a, b"\x49\x8b\x46\x10")?
+        insn(mut a, b"\x48\x83\xe8\x01")?
+        insn(mut a, b"\x49\x89\x46\x10")?
+    } else {
+        insn(mut a, b"\x49\x8b\x46\x18")?
+        insn(mut a, b"\x48\x39\xc4")?
+    }
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(
+        mut a,
+        if tick {
+            0x8E
+        } else {
+            0x82
+        },
+    )?
+    let field = list.len(a.bytes)
+    le32(mut a, 0)?
+    Ok(GuardStub(
+        at: at,
+        tick: tick,
+        sym: sym,
+        site: site,
+        site_bits: site_bits,
+        to: to,
+        keep: keep,
+        row: row,
+        field: field,
+        back: field + 4,
+    ))
+}
+
+fn close_task_guard(mut a: Asm, p: machine.Plan, g: GuardStub) -> Result[(), EncodeFault] {
+    let target = list.len(a.bytes)
+    let Some(t): Option[i64] = int.try_narrow(target) else {
+        return Error(Reach(block: g.at.block))
+    }
+    let Some(next): Option[i64] = int.try_narrow(g.back) else {
+        return Error(Reach(block: g.at.block))
+    }
+    let Some(bits) = rel32(t - next) else {
+        return Error(Reach(block: g.at.block))
+    }
+    ir.set_word_le(mut a.bytes, g.field, bits)
+    member.mark_row(mut a.rows, target, g.row)
+    if g.tick {
+        insn(mut a, b"\x48\x83\xc0\x01")?
+        insn(mut a, b"\x49\x89\x46\x10")?
+    }
+    guard_call(mut a, p, g.at, g.sym, g.site, g.site_bits, g.keep)?
+    op(mut a, p, g.at, machine.Test(machine.RDX))?
+    op(mut a, p, g.at, machine.Branch(cond: machine.NonZero, to: g.to))?
+    jump_back(mut a, g.back)
+}
+
 // Failure branches keep separate site metadata. Stubs can share bytes only
 // when the status operation, site record or task site word, and cleanup
 // destination all agree. A task site word is keyed above any site record.
@@ -2286,6 +2324,7 @@ fn encode_entry(
     }
     let mut gathered = false
     let mut refills: List[Refill] = ir.empty_list()
+    let mut guards: List[GuardStub] = ir.empty_list()
     let mut facts = SlotFacts(reads: map.new(), addressed: false)
     for i in 0u64 .. list.len(p.blocks) {
         let blk = view p.blocks[i]
@@ -2380,6 +2419,37 @@ fn encode_entry(
                 held = None
                 copied = None
                 resume = j + 3
+                zero = None
+                continue
+            }
+            if let machine.TaskGuard(
+                tick: tick,
+                sym: sym,
+                site: site,
+                site_bits: bits,
+                to: to,
+                keep: keep,
+            ) = blk.ops[j] {
+                if frame != None || field != None {
+                    return Error(Shape(block: i, op: j))
+                }
+                ir.push(
+                    mut guards,
+                    open_task_guard(
+                        mut a,
+                        p,
+                        At(block: i, op: j),
+                        tick,
+                        sym,
+                        site,
+                        bits,
+                        to,
+                        keep,
+                    )?,
+                )
+                held = None
+                copied = None
+                stored = None
                 zero = None
                 continue
             }
@@ -2912,6 +2982,13 @@ fn encode_entry(
     }
     for r in refills {
         close_refill(mut a, p, r)?
+    }
+    let tail_row = a.rows[list.len(a.rows) - 1].at
+    for g in guards {
+        close_task_guard(mut a, p, g)?
+    }
+    if !list.is_empty(guards) {
+        member.mark_row(mut a.rows, list.len(a.bytes), tail_row)
     }
     for i in 0u64 .. 2 {
         ir.push(mut starts, list.len(a.bytes))

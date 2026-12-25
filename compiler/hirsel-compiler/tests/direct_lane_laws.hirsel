@@ -3331,6 +3331,641 @@ fn task_guard_inlines_fast_path_and_saves_live_registers_only_when_cold() {
     }
 }
 
+type GuardRun {
+    called: u64,
+    seen_ticks: i64,
+    seen_rsp: u64,
+    seen_site: u64,
+    ticks: i64,
+    rsp: u64,
+    failed: bool,
+    fail_pc: u64,
+    fail_dest: u64,
+    resumed: bool,
+    regs: List[u64],
+    xmms: List[(u64, u64)],
+}
+
+fn find_bytes(code: Bytes, pat: Bytes) -> List[u64] {
+    let mut found: List[u64] = []
+    let n = list.len(pat)
+    if n == 0 || list.len(code) < n {
+        return found
+    }
+    for i in 0u64 .. list.len(code) - n + 1 {
+        if list.slice(code, i, i + n) == pat {
+            list.push(mut found, i)
+        }
+    }
+    found
+}
+
+fn run_x86_task_guard(
+    m: member.Member,
+    hot: u64,
+    tick: bool,
+    expected_sym: member.Symbol,
+    init_ticks: i64,
+    stack_lim: u64,
+    call_refill: i64,
+    call_rdx: u64,
+) -> GuardRun {
+    let code = list.slice(m.bytes, 0, m.sections[0].len)
+    let jcc_at = if tick {
+        hot + 12
+    } else {
+        hot + 7
+    }
+    let resume = jcc_at + 6
+    let cold: u64 = int.narrow(jcc_dest(code, jcc_at))
+    for r in m.exec.returns {
+        assert(cold > r)
+    }
+    let hot_row = xf_row_at(m.exec.source.rows, hot)
+    assert(xf_row_at(m.exec.source.rows, cold) == hot_row)
+    let mut regs: List[u64] = []
+    for r in 0u64 .. 16 {
+        list.push(mut regs, 0x1100u64 + r * 0x101u64)
+    }
+    let mut xmms: List[(u64, u64)] = []
+    for x in 0u64 .. 16 {
+        list.push(mut xmms, (0xAA00u64 + x * 0x11u64, 0xBB00u64 + x * 0x13u64))
+    }
+    regs[int.widen(machine.RSP)] = 0x10000
+    regs[int.widen(machine.RBP)] = 0x10100
+    regs[int.widen(machine.R14)] = 0x20000
+    let mut stack: Map[u64, u64] = map.new()
+    let mut ticks = init_ticks
+    let mut zf = false
+    let mut sf = false
+    let mut of = false
+    let mut cf = false
+    let mut called = 0u64
+    let mut seen_ticks = 0i64
+    let mut seen_rsp = 0u64
+    let mut seen_site = 0u64
+    let mut pc = hot
+    let mut steps = 0u64
+    while pc != resume {
+        steps += 1
+        assert(steps < 200)
+        if pc + 4 <= list.len(code) && list.slice(code, pc, pc + 4) == b"\x49\x8b\x46\x10" {
+            regs[int.widen(machine.RAX)] = int.truncate(ticks)
+            pc += 4
+            continue
+        }
+        if pc + 4 <= list.len(code) && list.slice(code, pc, pc + 4) == b"\x49\x8b\x46\x18" {
+            regs[int.widen(machine.RAX)] = stack_lim
+            pc += 4
+            continue
+        }
+        if pc + 4 <= list.len(code) && list.slice(code, pc, pc + 4) == b"\x48\x83\xe8\x01" {
+            let old: i64 = int.truncate(regs[int.widen(machine.RAX)])
+            let next = old - 1
+            regs[int.widen(machine.RAX)] = int.truncate(next)
+            zf = next == 0
+            sf = next < 0
+            of = false
+            pc += 4
+            continue
+        }
+        if pc + 4 <= list.len(code) && list.slice(code, pc, pc + 4) == b"\x48\x83\xc0\x01" {
+            let old: i64 = int.truncate(regs[int.widen(machine.RAX)])
+            regs[int.widen(machine.RAX)] = int.truncate(old + 1)
+            pc += 4
+            continue
+        }
+        if pc + 4 <= list.len(code) && list.slice(code, pc, pc + 4) == b"\x49\x89\x46\x10" {
+            ticks = int.truncate(regs[int.widen(machine.RAX)])
+            pc += 4
+            continue
+        }
+        if pc + 3 <= list.len(code) && list.slice(code, pc, pc + 3) == b"\x48\x39\xc4" {
+            cf = regs[int.widen(machine.RSP)] < regs[int.widen(machine.RAX)]
+            pc += 3
+            continue
+        }
+        if pc + 6 <= list.len(code) && code[pc] == 0x0F && code[pc + 1] == 0x8E {
+            if zf || sf != of {
+                pc = int.narrow(jcc_dest(code, pc))
+            } else {
+                pc += 6
+            }
+            continue
+        }
+        if pc + 6 <= list.len(code) && code[pc] == 0x0F && code[pc + 1] == 0x82 {
+            if cf {
+                pc = int.narrow(jcc_dest(code, pc))
+            } else {
+                pc += 6
+            }
+            continue
+        }
+        if code[pc] >= 0x50 && code[pc] <= 0x57 {
+            let r: u64 = int.widen(code[pc] - 0x50)
+            regs[int.widen(machine.RSP)] -= 8
+            ir.map_insert(mut stack, regs[int.widen(machine.RSP)], regs[r])
+            pc += 1
+            continue
+        }
+        if pc + 2 <= list.len(code)
+            && code[pc] == 0x41
+            && code[pc + 1] >= 0x50
+            && code[pc + 1] <= 0x57 {
+            let r: u64 = 8 + int.widen(code[pc + 1] - 0x50)
+            regs[int.widen(machine.RSP)] -= 8
+            ir.map_insert(mut stack, regs[int.widen(machine.RSP)], regs[r])
+            pc += 2
+            continue
+        }
+        if code[pc] >= 0x58 && code[pc] <= 0x5F {
+            let r: u64 = int.widen(code[pc] - 0x58)
+            regs[r] = option.unwrap(ir.map_get(stack, regs[int.widen(machine.RSP)]))
+            regs[int.widen(machine.RSP)] += 8
+            pc += 1
+            continue
+        }
+        if pc + 2 <= list.len(code)
+            && code[pc] == 0x41
+            && code[pc + 1] >= 0x58
+            && code[pc + 1] <= 0x5F {
+            let r: u64 = 8 + int.widen(code[pc + 1] - 0x58)
+            regs[r] = option.unwrap(ir.map_get(stack, regs[int.widen(machine.RSP)]))
+            regs[int.widen(machine.RSP)] += 8
+            pc += 2
+            continue
+        }
+        if pc + 4 <= list.len(code) && list.slice(code, pc, pc + 3) == b"\x48\x83\xec" {
+            regs[int.widen(machine.RSP)] -= int.widen(code[pc + 3])
+            pc += 4
+            continue
+        }
+        if pc + 4 <= list.len(code) && list.slice(code, pc, pc + 3) == b"\x48\x83\xc4" {
+            regs[int.widen(machine.RSP)] += int.widen(code[pc + 3])
+            pc += 4
+            continue
+        }
+        if pc + 7 <= list.len(code) && list.slice(code, pc, pc + 3) == b"\x48\x81\xec" {
+            regs[int.widen(machine.RSP)] -= int.widen(ir.word_le::[u32](code, pc + 3))
+            pc += 7
+            continue
+        }
+        if pc + 7 <= list.len(code) && list.slice(code, pc, pc + 3) == b"\x48\x81\xc4" {
+            regs[int.widen(machine.RSP)] += int.widen(ir.word_le::[u32](code, pc + 3))
+            pc += 7
+            continue
+        }
+        if pc + 5 <= list.len(code) && code[pc] == 0xBF {
+            regs[int.widen(machine.RDI)] = int.widen(ir.word_le::[u32](code, pc + 1))
+            pc += 5
+            continue
+        }
+        if pc + 10 <= list.len(code) && code[pc] == 0x48 && code[pc + 1] == 0xBF {
+            let mut w = 0u64
+            for k in 0u64 .. 8 {
+                w = w | (int.widen(code[pc + 2 + k]) << int.narrow(k * 8))
+            }
+            regs[int.widen(machine.RDI)] = w
+            pc += 10
+            continue
+        }
+        if pc + 2 <= list.len(code) && code[pc] == 0x31 && code[pc + 1] == 0xFF {
+            regs[int.widen(machine.RDI)] = 0
+            pc += 2
+            continue
+        }
+        if pc + 3 <= list.len(code)
+            && (code[pc] == 0x48 || code[pc] == 0x4C)
+            && code[pc + 1] == 0x89 {
+            let modrm = code[pc + 2]
+            assert(modrm >> 6 == 3 && (modrm & 7) == 7)
+            let src: u64 = int.widen(
+                ((modrm >> 3) & 7)
+                    + (
+                        if code[pc] == 0x4C {
+                            8u8
+                        } else {
+                            0u8
+                        }
+                    ),
+            )
+            regs[int.widen(machine.RDI)] = regs[src]
+            pc += 3
+            continue
+        }
+        let mut xmm_at = pc
+        let mut xmm_hi = 0u64
+        if code[xmm_at] == 0x44 {
+            xmm_hi = 8
+            xmm_at += 1
+        }
+        if xmm_at + 4 <= list.len(code)
+            && code[xmm_at] == 0x0F
+            && (code[xmm_at + 1] == 0x10 || code[xmm_at + 1] == 0x11) {
+            let is_store = code[xmm_at + 1] == 0x11
+            let modrm = code[xmm_at + 2]
+            let mode = modrm >> 6
+            let x = xmm_hi + int.widen((modrm >> 3) & 7)
+            assert((modrm & 7) == 4 && code[xmm_at + 3] == 0x24)
+            let (off, end_pc) = if mode == 0 {
+                (0u64, xmm_at + 4)
+            } else if mode == 1 {
+                (int.widen(code[xmm_at + 4]), xmm_at + 5)
+            } else {
+                (int.widen(ir.word_le::[u32](code, xmm_at + 4)), xmm_at + 8)
+            }
+            let addr = regs[int.widen(machine.RSP)] + off
+            if is_store {
+                ir.map_insert(mut stack, addr, xmms[x].0)
+                ir.map_insert(mut stack, addr + 8, xmms[x].1)
+            } else {
+                xmms[
+                    x
+                ] = (
+                    option.unwrap(ir.map_get(stack, addr)),
+                    option.unwrap(ir.map_get(stack, addr + 8)),
+                )
+            }
+            pc = end_pc
+            continue
+        }
+        if pc + 5 <= list.len(code) && code[pc] == 0xE8 {
+            let mut matched_ref = false
+            for r in m.refs {
+                if r.insn == pc && r.target == expected_sym {
+                    matched_ref = true
+                }
+            }
+            assert(matched_ref)
+            assert(xf_row_at(m.exec.source.rows, pc) == hot_row)
+            called += 1
+            seen_ticks = ticks
+            seen_rsp = regs[int.widen(machine.RSP)]
+            seen_site = regs[int.widen(machine.RDI)]
+            assert(seen_rsp % 16 == 0)
+            if tick {
+                ticks = call_refill
+            }
+            for r in [
+                machine.RAX,
+                machine.RCX,
+                machine.RDX,
+                machine.RSI,
+                machine.RDI,
+                machine.R8,
+                machine.R9,
+                machine.R10,
+                machine.R11,
+            ] {
+                regs[int.widen(r)] = 0xBAD0_0000u64 + int.widen(r)
+            }
+            for x in 0u64 .. 16 {
+                xmms[x] = (0xDEAD_0000u64 + x, 0xDEAD_1000u64 + x)
+            }
+            regs[int.widen(machine.RDX)] = call_rdx
+            pc += 5
+            continue
+        }
+        if pc + 3 <= list.len(code) && list.slice(code, pc, pc + 3) == b"\x48\x85\xd2" {
+            zf = regs[int.widen(machine.RDX)] == 0
+            pc += 3
+            continue
+        }
+        if pc + 6 <= list.len(code) && code[pc] == 0x0F && code[pc + 1] == 0x85 {
+            let mut in_fails = false
+            for f in m.exec.fails {
+                if f.insn == pc {
+                    in_fails = true
+                }
+            }
+            assert(in_fails)
+            assert(xf_row_at(m.exec.source.rows, pc) == hot_row)
+            if !zf {
+                return GuardRun(
+                    called: called,
+                    seen_ticks: seen_ticks,
+                    seen_rsp: seen_rsp,
+                    seen_site: seen_site,
+                    ticks: ticks,
+                    rsp: regs[int.widen(machine.RSP)],
+                    failed: true,
+                    fail_pc: pc,
+                    fail_dest: int.narrow(jcc_dest(code, pc)),
+                    resumed: false,
+                    regs: take regs,
+                    xmms: take xmms,
+                )
+            }
+            pc += 6
+            continue
+        }
+        if pc + 2 <= list.len(code) && code[pc] == 0xEB {
+            let raw: i64 = int.widen(code[pc + 1])
+            let d = if raw >= 128 {
+                raw - 256
+            } else {
+                raw
+            }
+            pc = int.narrow(int.narrow::[u64, i64](pc + 2) + d)
+            continue
+        }
+        if pc + 5 <= list.len(code) && code[pc] == 0xE9 {
+            pc = int.narrow(int.narrow::[u64, i64](pc + 5) + i32_at(code, pc + 1))
+            continue
+        }
+        fail("unexpected instruction in task guard at \(pc)")
+    }
+    GuardRun(
+        called: called,
+        seen_ticks: seen_ticks,
+        seen_rsp: seen_rsp,
+        seen_site: seen_site,
+        ticks: ticks,
+        rsp: regs[int.widen(machine.RSP)],
+        failed: false,
+        fail_pc: 0,
+        fail_dest: 0,
+        resumed: true,
+        regs: take regs,
+        xmms: take xmms,
+    )
+}
+
+@test
+fn task_guard_cold_stub_preserves_live_state_rollback_and_attribution() {
+    let source =
+        #|fn mix(n: u64, p: u64, q: u64, r: u64, s: u64, t: u64) -> u64 {
+        #|    let (mut a, mut b, mut c, mut d, mut e) = (p, q, r, s, t)
+        #|    let mut i = 0u64
+        #|    while i < n {
+        #|        a = a ^ b
+        #|        b = b ^ c
+        #|        c = c ^ d
+        #|        d = d ^ e
+        #|        e = e ^ a
+        #|        i += 1
+        #|    }
+        #|    a ^ b ^ c ^ d ^ e
+        #|}
+        #|fn fmix(n: u64, x: f64, y: f64) -> f64 {
+        #|    let mut a = x
+        #|    let mut b = y
+        #|    let mut i = 0u64
+        #|    while i < n {
+        #|        a = a + b
+        #|        b = b * 1.0001
+        #|        i += 1
+        #|    }
+        #|    a + b
+        #|}
+        #|fn rec(n: u64) -> u64 {
+        #|    if n == 0 { 0 } else { n + rec(n - 1) }
+        #|}
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let _ = tasks
+        #|    assert(mix(4, 1, 2, 4, 8, 16) != 0)
+        #|    assert(fmix(4, 1.0, 2.0) > 0.0)
+        #|    assert(rec(5) == 15)
+        #|    Ok(())
+        #|}
+        #|
+    let mut m = read_single(source)
+    let Ok(c) = check.check(mut m) else {
+        fail("check")
+    }
+    let mut shared = lower.program(m, c)
+    let lower.Core(body: take raw_mix, ..) = result.unwrap(lower.core(m, c, 0, mut shared))
+    let mix_b = match result.unwrap(lower.simplify(clone(raw_mix))).body {
+        Some(take b) => take b,
+        None => take raw_mix,
+    }
+    let (mix_p, _, mix_live) = result.unwrap(direct.native_selection(clone(mix_b)))
+    let mut mix_sym = member.Runtime(0)
+    let mut mix_guards: Map[u64, u64] = map.new()
+    let mut mix_guard_count = 0u64
+    for blk in mix_p.blocks {
+        for o in blk.ops {
+            if let machine.TaskGuard(tick: true, sym: s, site_bits: w, keep: k, ..) = o {
+                mix_sym = s
+                mix_guard_count += 1
+                ir.map_insert(mut mix_guards, x86_64.guard_site(option.unwrap(w)), k)
+            }
+        }
+    }
+    assert(mix_guard_count >= 1 && map.len(mix_guards) == mix_guard_count)
+    let mix_m = result.unwrap(x86_64.encode_native(clone(mix_b), mix_live, clone(mix_p), 0))
+    let mut mix_bind: Map[member.Symbol, u64] = map.new()
+    for r in mix_m.refs {
+        if let member.Runtime(_) = r.target {
+            ir.map_insert(mut mix_bind, r.target, 0)
+        }
+    }
+    if let Error((idx, f)) = direct_check.component_references([clone(mix_m)], mix_bind) {
+        fail(direct_error.member_ref_error("mix", [clone(mix_m)], idx, f))
+    }
+    let mix_code = list.slice(mix_m.bytes, 0, mix_m.sections[0].len)
+    let tick_hits = find_bytes(
+        mix_code,
+        b"\x49\x8b\x46\x10\x48\x83\xe8\x01\x49\x89\x46\x10\x0f\x8e",
+    )
+    assert(list.len(tick_hits) == mix_guard_count)
+    assert(list.is_empty(find_bytes(mix_code, b"\x49\x89\x46\x10\x7f")))
+    assert(list.is_empty(find_bytes(mix_code, b"\x49\x89\x46\x10\x0f\x8f")))
+    let mut saw_gpr_keep = false
+    for hit in tick_hits {
+        let mix_fast = run_x86_task_guard(mix_m, hit, true, mix_sym, 5, 0, 100, 0)
+        assert(
+            mix_fast.resumed
+                && mix_fast.called == 0
+                && mix_fast.ticks == 4
+                && mix_fast.rsp == 0x10000,
+        )
+        let mix_refill = run_x86_task_guard(mix_m, hit, true, mix_sym, 1, 0, 77, 0)
+        assert(mix_refill.resumed && mix_refill.called == 1)
+        assert(mix_refill.seen_ticks == 1 && mix_refill.ticks == 77)
+        let keep = option.unwrap(ir.map_get(mix_guards, mix_refill.seen_site))
+        assert(mix_refill.rsp == 0x10000)
+        if keep & 0xFFFF != 0 {
+            saw_gpr_keep = true
+        }
+        for r in 0u64 .. 16 {
+            if keep >> r & 1 != 0 {
+                assert(mix_refill.regs[r] == 0x1100u64 + r * 0x101u64)
+            }
+        }
+        let mix_fail = run_x86_task_guard(mix_m, hit, true, mix_sym, 1, 0, 0, 255)
+        assert(mix_fail.failed && mix_fail.called == 1 && mix_fail.seen_ticks == 1)
+        assert(mix_fail.rsp == 0x10000 && mix_fail.regs[int.widen(machine.RDX)] == 255)
+        assert(mix_fail.fail_dest < mix_fail.fail_pc)
+    }
+    assert(saw_gpr_keep)
+    let lower.Core(body: take raw_fmix, ..) = result.unwrap(lower.core(m, c, 1, mut shared))
+    let fmix_b = match result.unwrap(lower.simplify(clone(raw_fmix))).body {
+        Some(take b) => take b,
+        None => take raw_fmix,
+    }
+    let (fmix_p, _, fmix_live) = result.unwrap(direct.native_selection(clone(fmix_b)))
+    let mut fmix_sym = member.Runtime(0)
+    let mut fmix_guards: Map[u64, u64] = map.new()
+    let mut fmix_guard_count = 0u64
+    for blk in fmix_p.blocks {
+        for o in blk.ops {
+            if let machine.TaskGuard(tick: true, sym: s, site_bits: w, keep: k, ..) = o {
+                fmix_sym = s
+                fmix_guard_count += 1
+                ir.map_insert(mut fmix_guards, x86_64.guard_site(option.unwrap(w)), k)
+            }
+        }
+    }
+    assert(fmix_guard_count >= 1 && map.len(fmix_guards) == fmix_guard_count)
+    let fmix_m = result.unwrap(x86_64.encode_native(clone(fmix_b), fmix_live, clone(fmix_p), 1))
+    let mut fmix_bind: Map[member.Symbol, u64] = map.new()
+    for r in fmix_m.refs {
+        if let member.Runtime(_) = r.target {
+            ir.map_insert(mut fmix_bind, r.target, 0)
+        }
+    }
+    if let Error((idx, f)) = direct_check.component_references([clone(fmix_m)], fmix_bind) {
+        fail(direct_error.member_ref_error("fmix", [clone(fmix_m)], idx, f))
+    }
+    let fmix_code = list.slice(fmix_m.bytes, 0, fmix_m.sections[0].len)
+    let fmix_hits = find_bytes(
+        fmix_code,
+        b"\x49\x8b\x46\x10\x48\x83\xe8\x01\x49\x89\x46\x10\x0f\x8e",
+    )
+    assert(list.len(fmix_hits) == fmix_guard_count)
+    let mut saw_xmm_keep = false
+    for hit in fmix_hits {
+        let fmix_refill = run_x86_task_guard(fmix_m, hit, true, fmix_sym, 1, 0, 50, 0)
+        assert(fmix_refill.resumed && fmix_refill.called == 1 && fmix_refill.seen_ticks == 1)
+        let keep = option.unwrap(ir.map_get(fmix_guards, fmix_refill.seen_site))
+        assert(fmix_refill.rsp == 0x10000)
+        if keep >> 16 != 0 {
+            saw_xmm_keep = true
+        }
+        for r in 0u64 .. 16 {
+            if keep >> r & 1 != 0 {
+                assert(fmix_refill.regs[r] == 0x1100u64 + r * 0x101u64)
+            }
+        }
+        for x in 0u64 .. 16 {
+            if keep >> (16 + x) & 1 != 0 {
+                assert(fmix_refill.xmms[x] == (0xAA00u64 + x * 0x11u64, 0xBB00u64 + x * 0x13u64))
+            }
+        }
+    }
+    assert(saw_xmm_keep)
+    let lower.Core(body: take raw_rec, ..) = result.unwrap(lower.core(m, c, 2, mut shared))
+    let rec_b = match result.unwrap(lower.simplify(clone(raw_rec))).body {
+        Some(take b) => take b,
+        None => take raw_rec,
+    }
+    let (rec_p, _, rec_live) = result.unwrap(direct.native_selection(clone(rec_b)))
+    let mut rec_sym = member.Runtime(0)
+    let mut rec_keep = 0u64
+    let mut rec_site: Option[u64] = None
+    for blk in rec_p.blocks {
+        for o in blk.ops {
+            if let machine.TaskGuard(tick: false, sym: s, site_bits: w, keep: k, ..) = o {
+                rec_sym = s
+                rec_keep = k
+                rec_site = w
+            }
+        }
+    }
+    assert(rec_site != None)
+    let rec_m = result.unwrap(x86_64.encode_native(clone(rec_b), rec_live, clone(rec_p), 2))
+    let mut rec_bind: Map[member.Symbol, u64] = map.new()
+    for r in rec_m.refs {
+        if let member.Runtime(_) = r.target {
+            ir.map_insert(mut rec_bind, r.target, 0)
+        }
+    }
+    if let Error((idx, f)) = direct_check.component_references([clone(rec_m)], rec_bind) {
+        fail(direct_error.member_ref_error("rec", [clone(rec_m)], idx, f))
+    }
+    let rec_code = list.slice(rec_m.bytes, 0, rec_m.sections[0].len)
+    let stack_hits = find_bytes(rec_code, b"\x49\x8b\x46\x18\x48\x39\xc4\x0f\x82")
+    assert(list.len(stack_hits) == 1)
+    assert(list.is_empty(find_bytes(rec_code, b"\x48\x39\xc4\x73")))
+    assert(list.is_empty(find_bytes(rec_code, b"\x48\x39\xc4\x0f\x83")))
+    let rec_fast = run_x86_task_guard(rec_m, stack_hits[0], false, rec_sym, 9, 0x10000, 0, 0)
+    assert(rec_fast.resumed && rec_fast.called == 0 && rec_fast.ticks == 9)
+    let rec_fail = run_x86_task_guard(rec_m, stack_hits[0], false, rec_sym, 9, 0x10008, 0, 255)
+    assert(rec_fail.failed && rec_fail.called == 1 && rec_fail.ticks == 9)
+    assert(rec_fail.seen_site == x86_64.guard_site(option.unwrap(rec_site)))
+    assert(rec_fail.rsp == 0x10000 && rec_fail.regs[int.widen(machine.RDX)] == 255)
+    let mut rec_fail_site = 0u64
+    let mut saw_fail_site = false
+    for f in rec_m.exec.fails {
+        if f.insn == rec_fail.fail_pc {
+            rec_fail_site = f.site
+            saw_fail_site = true
+        }
+    }
+    assert(saw_fail_site && rec_fail_site < list.len(rec_b.origins))
+    let rec_ok = run_x86_task_guard(rec_m, stack_hits[0], false, rec_sym, 9, 0x10008, 0, 0)
+    assert(rec_ok.resumed && rec_ok.called == 1 && rec_ok.rsp == 0x10000)
+    for r in 0u64 .. 16 {
+        if rec_keep >> r & 1 != 0 {
+            assert(rec_ok.regs[r] == 0x1100u64 + r * 0x101u64)
+        }
+    }
+    let step_plan = machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(
+                kind: machine.Entry,
+                ops: [machine.Enter(bytes: 16), machine.Status(code: 0), machine.Jump(to: 1)],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    machine.StepOut(slot: 0, stack: false),
+                    machine.Test(machine.RAX),
+                    machine.Branch(cond: machine.NonZero, to: 2),
+                    machine.StepOut(slot: 1, stack: true),
+                    machine.Test(machine.RAX),
+                    machine.Branch(cond: machine.NonZero, to: 2),
+                    machine.Imm(dst: machine.RAX, bits: 1),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Fail(inst: 0),
+                ops: [machine.Status(code: 1), machine.Imm(dst: machine.RDX, bits: 1), machine.Ret],
+            ),
+        ],
+        body: [1u64],
+        params: [ir.Range(start: 0, len: 0)],
+        homes: [],
+        frame: 16,
+        status: 0,
+    )
+    let step_m = result.unwrap(x86_64.encode(step_plan, 0, 0))
+    assert(member.validate(step_m) == Ok(()))
+    assert(list.len(step_m.refs) == 2)
+    assert(list.len(find_bytes(step_m.bytes, b"\x49\x83\x6f\x10\x01\x0f\x8e")) == 1)
+    assert(list.len(find_bytes(step_m.bytes, b"\x49\x3b\x67\x18\x0f\x82")) == 1)
+    assert(list.len(find_bytes(step_m.bytes, b"\x48\x83\xc4\x30\x84\xc0")) == 2)
+    let mut big_non_task = rv_finish(load(
+        "graph v1\nvalues 1\naddr a0 = s0\nb0(v0):\n  address a0\n  store a0, v0\n  return v0\n",
+    ))
+    big_non_task.slot_words = [600u32]
+    let big_m = result.unwrap(native.compile_target(big_non_task, 0, member.X86_64Linux))
+    assert(direct_check.references([clone(big_m)], 0) == Ok(()))
+    assert(list.is_empty(big_m.refs))
+    assert(list.is_empty(find_bytes(big_m.bytes, b"\x49\x8b\x46\x18")))
+    assert(
+        !list
+            .is_empty(find_bytes(
+            big_m.bytes,
+            b"\x48\x81\xec\x00\x10\x00\x00\x48\xc7\x04\x24\x00\x00\x00\x00",
+        )),
+    )
+}
+
 @test
 fn wide_release_helper_drops_from_ptr_without_loading_inactive_or_non_owning_words() {
     let source =
