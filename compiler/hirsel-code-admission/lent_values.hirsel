@@ -45,14 +45,41 @@ fn stores_loan(raw: Bytes, m: Module, b: LocalBody, inst: Instruction) -> bool {
 fn track_lent(raw: Bytes, m: Module, b: LocalBody, p: Places, mut n: DropNames, mut d: Debit) -> Result[(), AdmissionError] {
     let mut lends = false
     for c in b.calls {
-        for a in call_sig(m, c).anchors {
+        let csig = call_sig(m, c)
+        let cdest = if option.is_some(csig.dest) { 1u64 } else { 0u64 }
+        let cskip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
+        for arg_i in cdest .. (c.results.start - c.args) {
+            let formal = view csig.params[arg_i - cdest + cskip]
+            if formal.mode == 1 && formal.loan == source.borrow_contract.LOAN_PARTIAL {
+                let id = local_id(b, c.row.refs[c.args + arg_i])
+                for offset in [0u64, n.bank] {
+                    for k in 0u64 .. list.len(n.words.names[offset + id]) {
+                        let node = n.words.names[offset + id][k]
+                        for wp in formal.access.writes {
+                            let _ = word_extend_fields(mut n.words, node, wp, mut d)?
+                        }
+                        for rp in formal.access.reads {
+                            if !list.is_empty(rp) {
+                                let _ = word_extend_fields(mut n.words, node, rp, mut d)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for a in csig.anchors {
             let Some((to, from)) = anchor_ends(raw, m, c, a) else { continue }
             for i in [to, from] {
                 let id = local_id(b, c.row.refs[i])
                 for offset in [0u64, n.bank] {
                     for k in 0u64 .. list.len(n.words.names[offset+id]) {
                         let node = n.words.names[offset+id][k]
-                        let _ = track(mut n, uncut(n.words, node), i == to && (a.held != 0 || !exact_name(n.words, node)), mut d)?
+                        let target_node = if i == from && !list.is_empty(a.path) {
+                            word_extend_fields(mut n.words, node, a.path, mut d)?
+                        } else {
+                            node
+                        }
+                        let _ = track(mut n, uncut(n.words, target_node), i == to && (a.held != 0 || !exact_name(n.words, node)), mut d)?
                     }
                 }
             }
@@ -194,6 +221,10 @@ fn tracked_over(n: DropNames, node: u64) -> Option[u64] {
 // place. What is borrowed from `inside` a list, no link follows: it is from
 // the owner of the list.
 fn lend(dg: DropGuards, now: Flow, from: u64, to: u64, whole: bool, own: bool, inside: bool, mut more: List[u64]) {
+    lend_at_path(dg, now, from, list.new(), to, whole, own, inside, mut more)
+}
+
+fn lend_at_path(dg: DropGuards, now: Flow, from: u64, from_path: source.borrow_contract.FieldPath, to: u64, whole: bool, own: bool, inside: bool, mut more: List[u64]) {
     let n = view dg.names
     let w = view n.words
     let mut parts: List[u64] = list.new()
@@ -207,7 +238,12 @@ fn lend(dg: DropGuards, now: Flow, from: u64, to: u64, whole: bool, own: bool, i
         for q in n.below[y] { if (n.lent[q] & 1) != 0 { list.push(mut parts, q) } }
     }
     if list.is_empty(parts) { return }
-    for x in w.names[from] {
+    for base_x in w.names[from] {
+        let x = if !list.is_empty(from_path) {
+            option.unwrap_or(known_word_fields(w, base_x, from_path), base_x)
+        } else {
+            base_x
+        }
         let Some(s) = tracked_over(n, x) else { continue }
         let owner = n.tracked[s]
         if inside && owner == x { continue }
@@ -422,6 +458,65 @@ fn change_place(dg: DropGuards, p: Places, raw: Bytes, m: Module, mut now: Flow,
     Ok(())
 }
 
+// Partial-loan write at constant inline field path `path` of `id`: invalidates
+// exact matches (`base.path`), descendants (`base.path.*`), AND ancestors
+// (`base.path[0..k]` and whole `base` `[]`) in loans, borrows, and value links,
+// while leaving strictly disjoint sibling paths intact.
+fn change_place_at_path(
+    dg: DropGuards,
+    p: Places,
+    raw: Bytes,
+    m: Module,
+    mut now: Flow,
+    id: u64,
+    r: Reference,
+    path: source.borrow_contract.FieldPath,
+    mut spent: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let w = view dg.names.words
+    let mut nodes: List[u64] = list.new()
+    for base_x in w.names[id] {
+        let node = option.unwrap_or(known_word_fields(w, base_x, path), base_x)
+        list.push(mut nodes, node)
+        invalidate_borrows(dg, mut now, Some(node), None)
+        end_lent(dg, mut now, node, Released)
+    }
+    if now.link_count == 0 { return Ok(()) }
+    let all_parts = parts_of(dg, now, id)
+    let mut parts: List[u64] = list.new()
+    for q in all_parts {
+        for node in nodes {
+            if overlaps(w, dg.names.tracked[q], node) {
+                list.push(mut parts, q)
+                break
+            }
+        }
+    }
+    if !any_linked(now.link_bits, parts) { return Ok(()) }
+    let inside = place_mask(dg, parts)
+    let loans = loan_mask(now)
+    let mut scanned = list.len(now.lent)
+    for near in parts {
+        if !is_linked(now.link_bits, near) { continue }
+        let bucket = view now.links[link_bucket(near)]
+        let mut k = first_link(bucket, near)
+        scanned += 1
+        while k < list.len(bucket) {
+            let (a, far) = link_ends(bucket[k])
+            if a != near { break }
+            scanned += 1
+            k += 1
+            if inside[far] != 0 || only_lent(now, near, far) { continue }
+            if r.kind == AddressRef && loans[near] == 1 && lent_alike(now, near, far, mut d)? && shows_plain(dg.names, raw, m, p.addresses[int.widen(r.id)].kind, id, dg.names.tracked[near], mut d)? { continue }
+            list.push(mut now.lent, lent_entry(far, near, LENT_ENDED))
+        }
+    }
+    spend(mut spent, scanned)?
+    sort_links(mut now.lent)
+    Ok(())
+}
+
 // A write that may go to another place leaves what these hold open.
 fn unsure_lent(dg: DropGuards, mut now: Flow, id: u64) {
     let w = view dg.names.words
@@ -538,18 +633,36 @@ fn plain(raw: Bytes, m: Module, start: u64, mut d: Debit) -> Result[bool, Admiss
 
 // Nothing reads a value whose owner is gone. Reading the case of a place
 // reads none of its parts.
-fn check_lent(dg: DropGuards, now: Flow, id: u64, inside: bool, f: u64, bi: u64) -> Result[(), AdmissionError] {
+fn check_lent_node(dg: DropGuards, now: Flow, id: u64, x: u64, inside: bool, f: u64, bi: u64) -> Result[(), AdmissionError] {
     if list.is_empty(now.lent) { return Ok(()) }
     let w = view dg.names.words
-    for x in w.names[id] {
-        let root = word_root(w, x)
-        for entry in now.lent {
-            let t = entry >> 50
-            if (entry & LENT_ENDED) == 0 || dg.names.roots[t] != root { continue }
-            let node = uncut(w, dg.names.tracked[t])
-            if (word_under(w, node, x) || (inside && word_under(w, uncut(w, x), node))) && denotes(dg, now, id, t) {
-                return Error(loan_over(dg, entry, "reads", f, bi))
-            }
+    let root = word_root(w, x)
+    for entry in now.lent {
+        let t = entry >> 50
+        if (entry & LENT_ENDED) == 0 || dg.names.roots[t] != root { continue }
+        let node = uncut(w, dg.names.tracked[t])
+        if (word_under(w, node, x) || (inside && word_under(w, uncut(w, x), node))) && denotes(dg, now, id, t) {
+            return Error(loan_over(dg, entry, "reads", f, bi))
+        }
+    }
+    Ok(())
+}
+
+fn check_lent(dg: DropGuards, now: Flow, id: u64, inside: bool, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    if list.is_empty(now.lent) { return Ok(()) }
+    for x in dg.names.words.names[id] {
+        check_lent_node(dg, now, id, x, inside, f, bi)?
+    }
+    Ok(())
+}
+
+fn use_captures_node(dg: DropGuards, now: Flow, x: u64, f: u64, bi: u64) -> Result[(), AdmissionError] {
+    let n = view dg.names
+    for entry in now.lent {
+        let (t, s) = link_ends(entry)
+        if (entry & LENT_PLACE) == 0 || !overlaps(n.words, n.tracked[t], x) { continue }
+        for q in n.below[n.tracked[s]] {
+            if may_drop(dg, now, q) { return Error(loan_over(dg, entry, "reads", f, bi)) }
         }
     }
     Ok(())
@@ -558,15 +671,8 @@ fn check_lent(dg: DropGuards, now: Flow, id: u64, inside: bool, f: u64, bi: u64)
 // A closure may be called: every place it captured holds a value. What the
 // result shows is the value there now.
 fn use_captures(dg: DropGuards, now: Flow, id: u64, f: u64, bi: u64) -> Result[(), AdmissionError] {
-    let n = view dg.names
-    for x in n.words.names[id] {
-        for entry in now.lent {
-            let (t, s) = link_ends(entry)
-            if (entry & LENT_PLACE) == 0 || !overlaps(n.words, n.tracked[t], x) { continue }
-            for q in n.below[n.tracked[s]] {
-                if may_drop(dg, now, q) { return Error(loan_over(dg, entry, "reads", f, bi)) }
-            }
-        }
+    for x in dg.names.words.names[id] {
+        use_captures_node(dg, now, x, f, bi)?
     }
     Ok(())
 }

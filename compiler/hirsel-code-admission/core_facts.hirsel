@@ -8,6 +8,34 @@ fn call_arg_is_mut(sig: TableRow, dest: u64, skip: u64, ai: u64, arg: Reference)
     (p.mode == 1 || p.mode == 3) && p.loan == 0
 }
 
+fn call_arg_is_partial(sig: TableRow, dest: u64, skip: u64, ai: u64) -> bool {
+    if ai < dest { return false }
+    let p = view sig.params[ai - dest + skip]
+    p.mode == 1 && p.loan == source.borrow_contract.LOAN_PARTIAL
+}
+
+fn call_arg_access(sig: TableRow, dest: u64, skip: u64, ai: u64, arg: Reference) -> source.borrow_contract.ParamAccess {
+    if ai < dest {
+        if arg.kind == AddressRef {
+            return source.borrow_contract.ParamAccess(reads: list.new(), writes: [list.new()])
+        }
+        return empty_access()
+    }
+    let p = view sig.params[ai - dest + skip]
+    if p.mode == 1 || p.mode == 3 {
+        if p.loan == 0 {
+            return source.borrow_contract.ParamAccess(reads: list.new(), writes: [list.new()])
+        }
+        if p.loan == 1 {
+            return source.borrow_contract.ParamAccess(reads: [list.new()], writes: list.new())
+        }
+        if p.mode == 1 && p.loan == source.borrow_contract.LOAN_PARTIAL {
+            return clone(p.access)
+        }
+    }
+    source.borrow_contract.ParamAccess(reads: [list.new()], writes: list.new())
+}
+
 fn ref_label(r: Reference) -> String {
     if r.kind == AddressRef { "a\(r.id)" } else { "v\(r.id)" }
 }
@@ -124,7 +152,31 @@ fn move_invalidate(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact: Exa
     Ok(())
 }
 
-fn check_call_aliasing(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact: ExactPaths, f: u64) -> Result[(), AdmissionError] {
+fn check_access_overlap(
+    mut w: WordPaths,
+    mut exact: ExactPaths,
+    ex_i: u64,
+    mine: List[u64],
+    id_j: u64,
+    paths_j: List[source.borrow_contract.FieldPath],
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    for up in paths_j {
+        let ex_j = exact_extend_fields(mut exact, exact.of[id_j], up, mut d)?
+        if apart_places(exact, ex_i, ex_j) { continue }
+        let other = words_at_fields(mut w, id_j, up, mut d)?
+        for p in mine {
+            for q in other {
+                if overlaps(w, p, q) {
+                    return Ok(true)
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn check_call_aliasing(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mut exact: ExactPaths, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
     for bi in 0u64 .. list.len(b.blocks) {
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
@@ -137,30 +189,31 @@ fn check_call_aliasing(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, exact:
             let skip = if callee == 4 { 1u64 } else { 0u64 }
             let args = list.slice(c.row.refs, c.args, c.results.start)
             for ai in 0u64 .. list.len(args) {
-                if !call_arg_is_mut(sig, dest, skip, ai, args[ai]) { continue }
-                let mine = view w.names[local_id(b, args[ai])]
-                if list.is_empty(mine) { continue }
-                for aj in 0u64 .. list.len(args) {
-                    if ai == aj { continue }
-                    // Names stop at an element, so two fields of one
-                    // element are told apart by their exact paths.
-                    if apart_places(exact, exact.of[local_id(b, args[ai])], exact.of[local_id(b, args[aj])]) { continue }
-                    let other = view w.names[local_id(b, args[aj])]
-                    for p in mine {
-                        for q in other {
-                            if overlaps(w, p, q) {
-                                return Error(invalid_block(f, bi, "\(ref_label(args[ai])): a mut place overlaps argument \(aj)"))
-                            }
+                let acc_i = call_arg_access(sig, dest, skip, ai, args[ai])
+                if list.is_empty(acc_i.writes) { continue }
+                let id_i = local_id(b, args[ai])
+                if list.is_empty(w.names[id_i]) { continue }
+                for wp in acc_i.writes {
+                    let ex_i = exact_extend_fields(mut exact, exact.of[id_i], wp, mut d)?
+                    let mine = words_at_fields(mut w, id_i, wp, mut d)?
+                    for aj in 0u64 .. list.len(args) {
+                        if ai == aj { continue }
+                        let id_j = local_id(b, args[aj])
+                        if list.is_empty(w.names[id_j]) { continue }
+                        let acc_j = call_arg_access(sig, dest, skip, aj, args[aj])
+                        if check_access_overlap(mut w, mut exact, ex_i, mine, id_j, acc_j.reads, mut d)?
+                            || check_access_overlap(mut w, mut exact, ex_i, mine, id_j, acc_j.writes, mut d)? {
+                            return Error(invalid_block(f, bi, "\(ref_label(args[ai])): a mut place overlaps argument \(aj)"))
                         }
                     }
-                }
-                if callee == 4 {
-                    let closure_ref = view c.row.refs[0]
-                    let cl = view w.names[local_id(b, closure_ref)]
-                    for p in mine {
-                        for q in cl {
-                            if overlaps(w, p, q) {
-                                return Error(invalid_block(f, bi, "\(ref_label(args[ai])): a mut place overlaps closure callee a\(closure_ref.id)"))
+                    if callee == 4 {
+                        let closure_ref = view c.row.refs[0]
+                        let cl = view w.names[local_id(b, closure_ref)]
+                        for p in mine {
+                            for q in cl {
+                                if overlaps(w, p, q) {
+                                    return Error(invalid_block(f, bi, "\(ref_label(args[ai])): a mut place overlaps closure callee a\(closure_ref.id)"))
+                                }
                             }
                         }
                     }
@@ -318,6 +371,32 @@ fn invalidate_case_place(w: WordPaths, exact: ExactPaths, tracked: List[CasePlac
                          mut known: List[u32], mut tag_valid: List[u64]) {
     find_case_ends(w, exact, tracked, mut ends, at, w.names[at], exact.of[at])
     for k in ends.places[at] { end_case(ends, k, mut known, mut tag_valid) }
+}
+
+fn invalidate_partial_cases(
+    mut w: WordPaths,
+    mut exact: ExactPaths,
+    tracked: List[CasePlace],
+    ends: CaseEnds,
+    at: u64,
+    writes: List[source.borrow_contract.FieldPath],
+    mut known: List[u32],
+    mut tag_valid: List[u64],
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    for wp in writes {
+        let ex = exact_extend_fields(mut exact, exact.of[at], wp, mut d)?
+        let words = words_at_fields(mut w, at, wp, mut d)?
+        for k in 0u64 .. list.len(tracked) {
+            for tw in words {
+                if word_under(w, uncut(w, tw), tracked[k].word) && !spares_case(exact, ex, tracked[k].exact) {
+                    end_case(ends, k, mut known, mut tag_valid)
+                    break
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mut exact: ExactPaths, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
@@ -557,6 +636,9 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                         } else {
                             invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
                         }
+                    } else if call_arg_is_partial(sig, dest, skip, ai) {
+                        let at = local_id(b, args[ai])
+                        invalidate_partial_cases(mut w, mut exact, tracked, ends, at, sig.params[ai - dest + skip].access.writes, mut known, mut valid, mut d)?
                     }
                 }
                 if c.results.start != c.results.end {
@@ -694,6 +776,9 @@ fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mu
                         } else {
                             invalidate_case_place(w, exact, tracked, mut ends, at, mut known, mut valid)
                         }
+                    } else if call_arg_is_partial(sig, dest, skip, ai) {
+                        let at = local_id(b, args[ai])
+                        invalidate_partial_cases(mut w, mut exact, tracked, ends, at, sig.params[ai - dest + skip].access.writes, mut known, mut valid, mut d)?
                     }
                 }
                 if c.results.start != c.results.end {
@@ -1307,7 +1392,7 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, steps: Li
             if let Some(target) = fail_target(b, b.instructions[i]) {
                 fact_send(target, live, mut in_facts, mut visited, mut queued)
             }
-            let _ = step_seq_facts(raw, m, b, mut w, exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)?
+            let _ = step_seq_facts(raw, m, b, mut w, mut exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)?
         }
         for r in block.term.row.refs {
             if r.kind == EdgeRef || r.kind == BlockRef {
@@ -1377,7 +1462,7 @@ fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, steps: Li
                         seq_length_proof(raw, b, w, exact, facts, live, guards, constants, take site, f, bi, mut d)?
                     }
                 }
-                if step_seq_facts(raw, m, b, mut w, exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)? { epoch += 1 }
+                if step_seq_facts(raw, m, b, mut w, mut exact, word_refs, guards, constants, facts, bi, i, mut live, mut d)? { epoch += 1 }
             }
         }
     }
@@ -1605,7 +1690,7 @@ fn verify_indexes(raw: Bytes, b: LocalBody, w: WordPaths, facts: SeqFacts, live:
 }
 
 // Applies one instruction. Says whether a fact ended.
-fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, exact: ExactPaths,
+fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, mut exact: ExactPaths,
                   word_refs: List[Option[SeqWordRef]], guards: BoundGuards, constants: List[Option[u64]],
                   facts: SeqFacts, bi: u64, i: u64, mut live: List[u64], mut d: Debit) -> Result[bool, AdmissionError] {
     let n_vals = list.len(b.values)
@@ -1666,6 +1751,13 @@ fn step_seq_facts(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, exact: 
             if ismut || (lane12 && move_ends_seq(raw, m, b, args[ai], mut d)?) {
                 let at = local_id(b, args[ai])
                 if kill_seq_facts(w, exact, facts.rows, w.names[at], exact.of[at], 0, false, mut live) { ended = true }
+            } else if call_arg_is_partial(sig, dest, skip, ai) {
+                let at = local_id(b, args[ai])
+                for wp in sig.params[ai - dest + skip].access.writes {
+                    let ex = exact_extend_fields(mut exact, exact.of[at], wp, mut d)?
+                    let words = words_at_fields(mut w, at, wp, mut d)?
+                    if kill_seq_facts(w, exact, facts.rows, words, ex, 0, false, mut live) { ended = true }
+                }
             }
         }
         // A call writes its result place anew, so end every fact about that
@@ -1734,7 +1826,7 @@ fn core_facts_check(raw: Bytes, m: Module, b: LocalBody, p: Places, steps: List[
     let held = d.decoded
     let mut w = word_paths(raw, m, b, p, mut d)?
     let mut exact = exact_paths(raw, b, p, mut d)?
-    check_call_aliasing(raw, m, b, w, exact, f)?
+    check_call_aliasing(raw, m, b, mut w, mut exact, f, mut d)?
     check_variant_cases(raw, m, b, mut w, mut exact, f, mut d)?
     check_seq_and_holes(raw, m, b, p, steps, take known, layouts, recipes, mut w, mut exact, f, mut d)?
     d.decoded = held
