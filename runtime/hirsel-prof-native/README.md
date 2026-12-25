@@ -61,7 +61,7 @@ Discard the stage after any error.
   address of `perf_denied` subtracted from the negative errno. `run` returns
   the plain negative errno.
 * The separate runtime `observation(out,time,tid,kind,seq,words,count,data,len)`
-  codec encodes one HIRSOBS7 event record. It returns
+  codec encodes one HIRSOBS8 event record. It returns
   the byte length in a 64 KiB output buffer or zero on a size error.
   The caller supplies a valid observation kind and matching payload.
 

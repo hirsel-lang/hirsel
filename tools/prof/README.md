@@ -107,7 +107,7 @@ ARM64 records offsets relative to the program entry so PIE relocation does
 not require guest perf data. Sampling affects traffic estimates. Live and peak bytes
 come from replaying every address lifetime. These are payload bytes, excluding
 RSS, allocator slack and budget charges. Task recordings
-(`HIRSOBS7`) have their own reader.
+(`HIRSOBS8`) have their own reader.
 
 For folded allocation stacks weighted by observed bytes use
 `prof export run.hprof --format folded --mem --out stacks`. For Linux
@@ -129,7 +129,7 @@ period is a minimum scheduling interval. Keep space for each numbered file.
 Rolling jobs publish their retained CPU window and producer events every
 second. In-flight windows have `rolling_window=1` and
 `runtime_trace_complete=0`. The final rolling file includes the checked
-HIRSOBS7 exit cut and requires complete runtime coverage.
+HIRSOBS8 exit cut and requires complete runtime coverage.
 
 Linux `self-check` measures live process clocks and max RSS without perf.
 Darwin `exec APP --mem --out FILE` records native allocations only, with the
@@ -215,7 +215,7 @@ test argument activates the live native controls on x86-64. The first
 three exercise source validation and the automatic remark sidecar
 independently of runtime observations.
 
-`hirsel prof run PACKAGE --tasks --out run.hprof` makes 99 MiB of
+`hirsel prof run PACKAGE --tasks --out run.hprof` makes 100 MiB of
 shared memory, seals its size and gives the child its path in `HIRSEL_PROFILE`, with
 `HIRSEL_PROFILE_TASKS=1`. The child checks the size, layout and seals before it runs its
 own code and exits with 103 if one is wrong. Ambient
@@ -262,7 +262,7 @@ The Capture job's `launch.observation` supplies `HIRSEL_PROFILE` and
 does not synthesize counters for an ordinary run or an absent producer.
 Use a fresh path. The program records into the launcher's memory, and the launcher
 copies the used parts to that path, created exclusively with mode 0600. The file has the
-full 99 MiB size, with holes where nothing was recorded. The complete
+full 100 MiB size, with holes where nothing was recorded. The complete
 `Capture` job is in [the source test](../../runtime/tests/driver/prof_reports.hirsel).
 
 `prof units --json` exposes `task_costs` by runtime task ID. Kinds 1–5
@@ -300,7 +300,7 @@ is already searching, none sleeps or an earlier wake is still pending. Refunds
 after the last pool ends are not reported.
 
 Over a complete capture `posts` equals `local_pops` plus `remote_pops`, summed
-over all workers. These totals do not use the 256-event buffers, but the records
+over all workers. These totals do not use the event ring, but the records
 that carry them can be lost, so compare them only when `runtime_trace_complete`
 is 1, `runtime_events_lost` is 0 and the table is not `truncated`. The stage
 clocks read thread CPU time at each change and add their own cost to the totals.
@@ -314,13 +314,35 @@ exports no block addresses, payloads or credentials.
 
 The run tracks up to 256 writers, 1,024 workers, 8,192 tasks, 65,536 live blocks
 (32 probes per lookup), 1,044,480 queue turns shared by the workers and
-64 MiB of records.
+64 MiB of event segments plus 1 MiB of shared writer tails.
 Kind 28 reports losses, and lost counters apart from lost task records.
 After a retention lookup overflows, subsequent peak and end counts stay
 null. Inspect `runtime_trace_complete`, `runtime_events_lost`,
 `runtime_memory_lost` and `runtime_unpaired_events` before using totals.
-The records are in memory that outlives the program. A program that a signal kills
-leaves all of them but the one each thread was writing, which is counted as lost.
+After registration a writer publishes complete events into its shared tail and
+takes the ring lock only to transfer a batch. A signal can interrupt one attempt
+per writer. The reader counts that attempt as lost even when earlier records have
+been evicted.
+
+### Reproducing a stopped writer
+
+The `image_laws/recorder_handover_keeps_each_published_row_once` law stops a
+one-segment recording at each step of rotation and transfer. For live Linux
+recordings, link [tails.hirsel](tests/tails.hirsel) with the observing kernel
+like the queue fixture, with `main=hirsel_core_prof_tails`. Build
+[keep.hirsel](tests/keep.hirsel) with the Linux profiler launcher sources and
+`embedded.hirsel`, with `main=hirsel_core_prof_keep`.
+
+1. Start `keep OUTPUT` and read the eight-byte little-endian descriptor from stdout.
+2. Start `tails /proc/KEEP_PID/fd/FD`. Wait for byte 3 on stdout. All three pthreads
+   have published 70 rows apiece, including two still in each tail.
+3. For `normal`, send one byte to the writer's stdin. For `term` and `kill`, send
+   SIGTERM and SIGKILL respectively. Wait for the writer to exit before closing
+   the keeper's stdin. Wait for the keeper to save each output.
+4. Include [read_tails.hirsel](tests/read_tails.hirsel) in the standalone
+   `image_laws` test module and run `--exact local/prof_image@0/image_laws/live_writer_tails`
+   with `--fixture observations=DIR` pointing to the three files. The law checks
+   every writer's sequence, payload and kind, and requires zero gaps.
 
 ### Wire records and socket scope
 

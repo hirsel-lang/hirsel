@@ -1,5 +1,5 @@
-// The memory a task-recording program writes into, HIRSOBS7: a header, then rooms for
-// threads, workers, task rows, queue rows and events. The program may have been killed at
+// The memory a task-recording program writes into, HIRSOBS8: a header, then rooms for
+// threads, workers, task rows, queue rows, writer tails and events. The program may have been killed at
 // any instruction, so every count, offset and length in it is checked before use. Only the
 // parts it used are read, a piece at a time.
 
@@ -21,6 +21,8 @@ const WORKER_BYTES: u64 = 224
 const WORKER_TOTALS: u64 = 18
 
 const SEGMENT: u64 = 65536
+
+const TAIL: u64 = 4096
 
 const BLOCK: u64 = 8192
 
@@ -399,8 +401,7 @@ fn state_gap(mut r: Reading, i: u64, at: u64) -> Result[(), String] {
     Ok(())
 }
 
-// Reads the events in `raw`, a segment as far as it was used. Returns its earliest time.
-fn read_events(mut r: Reading, raw: Bytes) -> Result[Option[u64], String] {
+fn read_events(mut r: Reading, raw: Bytes, owner: Option[u64]) -> Result[Option[u64], String] {
     let mut oldest: Option[u64] = None
     let mut i = 16u64
     let used = list.len(raw)
@@ -415,6 +416,11 @@ fn read_events(mut r: Reading, raw: Bytes) -> Result[Option[u64], String] {
         let count = who >> 48
         let size = option.unwrap_or(object.word_at(raw, i + 16, U32Le), 0)
         let sequence = word(raw, i + 20)?
+        if let Some(writer) = owner {
+            if sequence != writer || size != 0 {
+                return Error(damaged("writer tail"))
+            }
+        }
         let n = EVENT + 8 * count + size
         if n > used - i {
             return Error(damaged("event length"))
@@ -670,7 +676,7 @@ fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, 
     let head_len = std.order.min(st.size, TASKS)
     let mut head: Bytes = list.with_capacity(head_len)
     fill(mut f, 0, head_len, mut head)?
-    if list.compare_bytes(list.slice(head, 0, 8), b"HIRSOBS7") != Equal {
+    if list.compare_bytes(list.slice(head, 0, 8), b"HIRSOBS8") != Equal {
         return Error(
             if std.list.starts_with(head, b"HIRSOBS") {
                 "another version of hirsel built this program, and this one cannot read its task recording: build it again with this hirsel"
@@ -694,7 +700,12 @@ fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, 
         return Error(damaged("size"))
     }
     let queues = TASKS + TASK_BYTES * (rows + 1)
-    let events = queues + BLOCK * blocks
+    let tails = queues + BLOCK * blocks
+    let events = if rolling {
+        tails
+    } else {
+        tails + THREAD_ROWS * TAIL
+    }
     if word(head, 8)? != st.size || st.size != events + SEGMENT * segments {
         return Error(damaged("size"))
     }
@@ -754,7 +765,22 @@ fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, 
         total = sum(sum(total, records)?, counters)?
         add_writer(mut r, tid, records, counters, pooled)
     }
-    let oldest = read_segments(mut f, mut r, room, word(head, 96)?)?
+    let mut newest = word(head, 96)?
+    if newest == int.U64_MAX {
+        return Error(damaged("event segment number"))
+    }
+    // A kill can leave the next slot announced but its predecessor still intact.
+    if newest > segments && finished == 0 {
+        let mut slot: Bytes = list.with_capacity(16)
+        fill(mut f, events + (newest % segments) * SEGMENT, 16, mut slot)?
+        if word(slot, 0)? == newest - segments && word(slot, 8)? != 0 {
+            newest -= 1
+        }
+    }
+    let oldest = read_segments(mut f, mut r, room, newest)?
+    if !rolling {
+        read_tails(mut f, mut r, room, newest)?
+    }
     if rolling {
         close_snapshot(r, pools, finished)?
     }
@@ -787,7 +813,7 @@ fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, 
     if !rolling {
         add_process_totals(mut r, head, end)?
     }
-    let wrapped = word(head, 96)? > segments
+    let wrapped = newest > segments
     for i in 0u64 .. writers {
         let Writer(records, counters, retained, retained_counters, ..) = clone(r.out.writers[i])
         let held = sum(retained, r.explained[i])?
@@ -795,7 +821,7 @@ fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, 
         if held > records || held_counters > counters {
             return Error(damaged("record count"))
         }
-        // Without a wrap only the record being written can be missing.
+        // Interrupted attempts have already been accounted for by read_tails.
         let (cause, first, last) = if wrapped {
             ("evicted", attached, option.unwrap_or(oldest, end))
         } else {
@@ -806,6 +832,14 @@ fn read_open(mut f: HostFile, path: String, rolling: bool) -> Result[Recording, 
     }
     // Threads beyond the last row share one more, and none of their records is kept.
     let rowless = STREAMS + 24 * THREAD_ROWS
+    let install = word(head, rowless)?
+    if install != 0 {
+        if install != 1 || rolling {
+            return Error(damaged("observer installation"))
+        }
+        r.out.writers[0].records = sum(r.out.writers[0].records, 1)?
+        add_gap(mut r, 0, "lost", "events", 1, attached, attached)?
+    }
     let records = word(head, rowless + 8)?
     let counters = word(head, rowless + 16)?
     if records != 0 || counters != 0 {
@@ -877,19 +911,83 @@ fn read_segments(
             }
             if number == cur_n {
                 if used > 16 {
-                    let first = read_events(mut r, list.slice(buf, seg_at, seg_at + used))?
+                    let first = read_events(mut r, list.slice(buf, seg_at, seg_at + used), None)?
                     if option.is_none(oldest) {
                         oldest = first
                     }
                 }
-            } else if cur_n != newest
-                || (used != 0 && (cur_n <= room.segments || number != cur_n - room.segments)) {
+            } else if cur_n != newest || used != 0 || r.out.complete {
                 return Error(damaged("event segment number"))
             }
         }
         n += count
     }
     Ok(oldest)
+}
+
+fn read_tails(
+    mut f: HostFile,
+    mut r: Reading,
+    room: Rooms,
+    newest: u64,
+) -> Result[(), String] waits {
+    let at = room.events - THREAD_ROWS * TAIL
+    let mut raw: Bytes = list.with_capacity(r.rows * TAIL)
+    fill(mut f, at, r.rows * TAIL, mut raw)?
+    let mut transferring = false
+    for i in 0u64 .. r.rows {
+        let start = i * TAIL
+        let published = word(raw, start + 8)?
+        let used = published & 0xfffffffc
+        let target = published >> 32
+        let w = view r.out.writers[i]
+        let parity = (w.records & 1) | ((w.counters & 1) << 1)
+        let pending = (published & 3) ^ parity
+        if used > TAIL - 16 || pending == 3 || (r.out.complete && (used != 0 || pending != 0)) {
+            return Error(damaged("writer tail"))
+        }
+        if pending != 0 {
+            let ts = word(raw, start)?
+            if ts < r.attached {
+                return Error(damaged("event time"))
+            }
+            r.out.end_ns = std.order.max(r.out.end_ns, ts)
+            if pending == 1 {
+                r.explained[i] = sum(r.explained[i], 1)?
+                add_gap(mut r, i, "lost", "events", 1, ts, ts)?
+            } else {
+                r.explained_counters[i] = sum(r.explained_counters[i], 1)?
+                add_gap(mut r, i, "lost", "counter", 1, ts, ts)?
+            }
+        }
+        let batch = list.slice(raw, start, start + 16 + used)
+        if target != 0 {
+            if transferring || newest == 0 || used == 0 || target < 16 + used || target > SEGMENT {
+                return Error(damaged("writer transfer"))
+            }
+            transferring = true
+            let mut segment: Bytes = list.with_capacity(target)
+            fill(mut f, room.events + (newest % room.segments) * SEGMENT, target, mut segment)?
+            let length = word(segment, 8)?
+            if word(segment, 0)? != newest || (length != target && length != target - used) {
+                return Error(damaged("writer transfer"))
+            }
+            if length == target {
+                if list.compare_bytes(
+                    list.slice(segment, target - used, target),
+                    list.slice(batch, 16, 16 + used),
+                )
+                    != Equal {
+                    return Error(damaged("writer transfer"))
+                }
+                continue
+            }
+        }
+        if used != 0 {
+            let _ = read_events(mut r, batch, Some(i))?
+        }
+    }
+    Ok(())
 }
 
 fn close_snapshot(r: Reading, pools: u64, finished: u64) -> Result[(), String] {

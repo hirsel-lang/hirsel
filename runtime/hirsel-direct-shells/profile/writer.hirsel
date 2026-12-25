@@ -7,9 +7,14 @@ type TraceWriter {
     counters: u64
 }
 
-type TraceBuffer {
+type TraceWriterLock {
     mutex: u64,
-    used: u64,
+    padding: Inline[u64, 7]
+}
+
+type TraceBuffer {
+    attempted_at: u64,
+    published: u64,
     data: Inline[u64, 510]
 }
 
@@ -18,7 +23,7 @@ type Trace {
     mutex: u64,
     ring: u64,
     key: u64,
-    buffers: Inline[TraceBuffer, 257],
+    locks: Inline[TraceWriterLock, 257],
     token: u64,
     // The first and last row of the ended tasks: its number from 1, and its address.
     ended: u64,
@@ -30,7 +35,7 @@ type Trace {
     callbacks: Observers,
     blocks: Inline[u64, 262144],
     // The recording, from here to the end. A writer raises a stream's count, writes
-    // the record, then publishes the segment's new length, so what a kill leaves
+    // the record, then publishes the buffer's new length, so what a kill leaves
     // unfinished is counted and never read.
     magic: u64,
     size: u64,
@@ -56,7 +61,7 @@ type Trace {
     // Wake calls, wakes sent, refund batches and refunded bytes.
     pool: Inline[u64, 4],
     crossings: Inline[u64, 48],
-    // The last row counts what the threads without one tried to record.
+    // The overflow row counts attempts without a slot. Its unused tid holds install failure.
     streams: Inline[TraceWriter, 257],
     // The last row counts what is missing of the workers without one: their queues' rows,
     // and in `outcome` the workers themselves.
@@ -65,6 +70,7 @@ type Trace {
     identities: Inline[TraceTask, 8193],
     // 4096 blocks: open, rows published, queue, number of the first row, 255 rows.
     queues: Inline[u64, 4194304],
+    buffers: Inline[TraceBuffer, 256],
     // 1024 segments: number, bytes used with these two words, records.
     events: Inline[u64, 8388608]
 }
@@ -163,7 +169,7 @@ fn trace_attach(path: u64, slot: u64) -> u64 noalloc {
                 && rt.syscall(28, p + room, size, 10) == 0 {
                 let state = rt.borrow(Trace, p)
                 cause = causes + 96
-                if state.magic == 0x3753424f53524948 && state.size == size {
+                if state.magic == 0x3853424f53524948 && state.size == size {
                     cause = if rt.atomic_cas64(p + rt.offset_of(Trace, attached), 0, now(), AcqRel)
                         == 0 {
                         rt.atomic_store64(slot, p, Release)
@@ -294,23 +300,29 @@ fn trace_registered(p: u64, writer: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn trace_writer_lock(p: u64, i: u64) -> u64 noalloc {
+    p + rt.offset_of(Trace, locks) + bytes[TraceWriterLock] * i
+}
+
+@private_kernel
 fn trace_buffer(p: u64, i: u64) -> u64 noalloc {
     p + rt.offset_of(Trace, buffers) + bytes[TraceBuffer] * i
 }
 
-// Only the stream owner or shutdown can drain this buffer. Serializing
-// whole batches keeps segment replacement and length publication indivisible
-// with respect to other writers, even after a full turn of the ring.
+// The ring lock pins the destination until the tail retires. Between the two
+// publications the reader can tell which copy owns the batch by the segment length.
 @private_kernel
 fn trace_flush(p: u64, b: u64) noalloc {
-    let buf = rt.borrow_mut(TraceBuffer, b)
-    if buf.used != 0 {
+    let published = b + rt.offset_of(TraceBuffer, published)
+    let batch = rt.atomic_load64(published, Relaxed)
+    let length = batch & 0xfffffffc
+    if length != 0 {
         let ring = p + rt.offset_of(Trace, ring)
         lock(ring)
         let events = p + rt.offset_of(Trace, events)
-        let state = rt.borrow_mut(Trace, p)
+        let state = rt.borrow(Trace, p)
         let mut at = events + (state.segment & 1023) * 65536
-        if state.segment == 0 || rt.load64(at + 8) + buf.used > 65536 {
+        if state.segment == 0 || rt.load64(at + 8) + length > 65536 {
             let next = state.segment + 1
             rt.atomic_store64(p + rt.offset_of(Trace, segment), next, Release)
             at = events + (next & 1023) * 65536
@@ -319,19 +331,23 @@ fn trace_flush(p: u64, b: u64) noalloc {
             rt.atomic_store64(at + 8, 16, Release)
         }
         let used = rt.load64(at + 8)
-        rt.copy(at + used, b + rt.offset_of(TraceBuffer, data), buf.used)
-        rt.atomic_store64(at + 8, used + buf.used, Release)
-        buf.used = 0
+        let end = used + length
+        rt.atomic_store64(published, batch | (end << 32), Release)
+        rt.copy(at + used, b + rt.offset_of(TraceBuffer, data), length)
+        rt.atomic_store64(at + 8, end, Release)
+        rt.atomic_store64(published, batch & 3, Release)
         unlock(ring)
     }
 }
 
 @private_kernel
 fn trace_drain(p: u64, i: u64) noalloc {
-    let b = trace_buffer(p, i)
-    lock(b)
-    trace_flush(p, b)
-    unlock(b)
+    let guard = trace_writer_lock(p, i)
+    lock(guard)
+    if i < 256 {
+        trace_flush(p, trace_buffer(p, i))
+    }
+    unlock(guard)
 }
 
 @private_kernel
@@ -345,22 +361,27 @@ fn trace_depart(writer: u64) noalloc {
 @private_kernel
 fn trace_write(p: u64, ts: u64, writer: u64, kind: u64, words: u64, count: u64) noalloc {
     let i = writer & 0xffffffff
-    let b = trace_buffer(p, i)
-    lock(b)
+    let guard = trace_writer_lock(p, i)
+    lock(guard)
     if trace_current() == p {
-        let tally = stream(p, i)
-            + if kind == 27 {
-                16
-            } else {
-                8
-            }
-        rt.atomic_store64(tally, rt.load64(tally) + 1, Release)
+        let class = if kind == 27 {
+            2u64
+        } else {
+            1u64
+        }
+        let tally = stream(p, i) + 8 * class
         if i < 256 {
-            let buf = rt.borrow_mut(TraceBuffer, b)
-            if buf.used + 28 + count * 8 > 4080 {
+            let b = trace_buffer(p, i)
+            let published = b + rt.offset_of(TraceBuffer, published)
+            let batch = rt.atomic_load64(published, Relaxed)
+            let mut used = batch & 0xfffffffc
+            rt.store64(b + rt.offset_of(TraceBuffer, attempted_at), ts)
+            rt.atomic_store64(tally, rt.load64(tally) + 1, Release)
+            if used + 28 + count * 8 > 4080 {
                 trace_flush(p, b)
+                used = 0
             }
-            let at = b + rt.offset_of(TraceBuffer, data) + buf.used
+            let at = b + rt.offset_of(TraceBuffer, data) + used
             let n = hirsel_core_prof_observation(
                 at,
                 ts,
@@ -372,13 +393,14 @@ fn trace_write(p: u64, ts: u64, writer: u64, kind: u64, words: u64, count: u64) 
                 words,
                 0,
             )
-            buf.used = buf.used + n
-            if rt.load64(p + rt.offset_of(Trace, key)) > 32 {
-                trace_flush(p, b)
-            }
+            // Rows are four-byte aligned. Toggle the low bit for this class with
+            // the length so a tally one ahead remains visible even after wrap.
+            rt.atomic_store64(published, (used + n) | ((batch & 3) ^ class), Release)
+        } else {
+            rt.atomic_store64(tally, rt.load64(tally) + 1, Release)
         }
     }
-    unlock(b)
+    unlock(guard)
 }
 
 @private_kernel

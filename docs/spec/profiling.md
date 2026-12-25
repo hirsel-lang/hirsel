@@ -1748,8 +1748,8 @@ the witnessed source, destination and object. Timer, external and unresolved
 wakes end the measured chain. Latest reads and publishes do not park.
 
 A `--tasks` program writes its runtime records into shared memory that `prof` makes
-before it starts the program: 103,783,568 bytes (99 MiB), all of it present from the
-start, on top of what the program itself uses. The size is fixed. When the machine or
+before it starts the program. All 104,832,144 bytes (about 100 MiB) are present from
+the start, on top of what the program itself uses. The size is fixed. When the machine or
 its container cannot give that much, `prof` says so and does not start the program. The
 memory outlives the program, so a run that crashes or is killed still gives a profile
 of everything up to its end.
@@ -1765,18 +1765,21 @@ The memory holds:
 - the totals of 1,024 workers, the most that `build.workers` can ask for. A machine with
   more CPUs can start more by default. Their totals and the rows of their queues are
   counted as lost.
-- the latest 67,108,864 bytes of other records, in 1,024 segments of 65,536 bytes that
-  up to 256 threads share. A new segment replaces the oldest whole one. What further
-  threads try to record there is counted as lost.
+- a 4,096-byte tail for each of 256 threads. Every complete event becomes visible in
+  shared memory before the writer returns. Further threads count their attempts as lost.
+- 1,024 segments of 65,536 bytes each. Writers move whole batches from their tails to
+  the newest segment. A new segment replaces the oldest whole one.
 
-So a long run keeps its newest records and counts exactly how many older ones it
-replaced. They are `evicted`, not lost. Recording goes on after the memory is full.
+A long run keeps its newest batches and counts exactly how many older records it
+replaced as `evicted`. Recording goes on after the memory is full.
 Compared with a recorder that stops there, each further request of a small HTTP-like
 load cost 2.9% more instructions.
 
 Each thread that records has a sequence number, from zero, and counts what it tried to
-record. The reader subtracts what it finds from that. `runtime_loss_footer` holds the
-result for each thread, including zeroes, keyed by stream ID and file ordinal.
+record. The reader subtracts the events in both the ring and the tails from that count.
+An interrupted write is lost at its own timestamp, even after the ring wraps.
+`runtime_loss_footer` holds the result for each thread, including zeroes, keyed by
+stream ID and file ordinal.
 `worker_coverage` separates losses by writer sequence and category even
 when a thread ID recurs.
 
@@ -1891,22 +1894,35 @@ evicted plus dropped plus omitted. A missing footer leaves attempts unknown. `ru
 cumulative since capture start. No window delta is inferred without a baseline.
 
 The task recording is one file of fixed places, all values little-endian. A launched
-program finds it through `HIRSEL_PROFILE`, and a rolling capture writes a smaller one
-with the same layout:
+program finds it through `HIRSEL_PROFILE`. A rolling snapshot already has its complete
+segments, so it omits the writer tails.
 
 | Part | Place | Content |
 | --- | --- | --- |
-| Header | 0 | The magic `HIRSOBS7`, the file's size, how many task rows, queue blocks and event segments it has room for, then the times of the start and end and the counts, 568 bytes in all |
-| Threads | 568 | 256 of thread ID, records tried, counters tried (u64 each), then one more that counts for all further threads |
+| Header | 0 | The magic `HIRSOBS8`, the file's size, how many task rows, queue blocks and event segments it has room for, then the times of the start and end and the counts, 568 bytes in all |
+| Threads | 568 | 256 rows of thread ID, records tried and counters tried (u64 each). A further row holds the observer installation failure flag and the two counts for all other threads |
 | Workers | 6,736 | 1,024 of 224 bytes: queue rows tried, thread ID, worker totals. One more counts the queue rows of all further workers and, 16 bytes in, those workers |
 | Tasks | 236,336 | Rows of 352 bytes, then one more with the totals of the replaced tasks |
 | Queues | after the tasks | Blocks of 8,192 bytes: open, rows, queue, number of the first row, then rows of 32 bytes |
-| Events | after the queues | Segments of 65,536 bytes: number, bytes used, then records |
+| Writer tails | after the queues, launched recordings only | 256 slots of 4,096 bytes. Each holds the latest attempt time, a publication word and up to 4,080 bytes of events |
+| Events | after the tails or directly after the queues for rolling snapshots | Segments of 65,536 bytes holding the segment number, bytes used and records |
 
 An event record has a 28-byte header of timestamp (u64), thread ID (u32), kind and
 word count (u16 each), byte count (u32) and thread sequence (u64). The all-ones
 sequence denotes stream metadata or pooled evidence. Segment `n` is at place `n`
 modulo the number of segments, and the first is number 1.
+
+The tail publication word changes atomically. Bits 2 through 31 hold the published
+byte length, a multiple of four. Bits 0 and 1 hold the parity of the number of events
+and counters published by this writer since startup. Only one attempt can be in
+progress per writer. A parity difference from the thread totals identifies its class.
+
+During a flush the high 32 bits hold the intended end offset in the newest segment.
+The writer holds the ring lock until it clears both the offset and the tail length.
+If the program stops before the segment length reaches that offset, the reader takes
+the tail. Once the length reaches the offset, the reader checks that the bytes match
+and counts only the segment copy. During rotation an old segment remains readable
+until the writer clears its length.
 
 Before it runs any of its own code, the program checks that the file has this size and
 layout, that no other program has used it, and that it is sealed against

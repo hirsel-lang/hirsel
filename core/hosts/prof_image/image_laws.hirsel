@@ -955,12 +955,17 @@ fn obs_file(attached: u64, finished: u64, threads: List[u64], raw: Bytes) -> Byt
     }
     let segments = list.len(cuts)
     list.push(mut cuts, at)
-    let events = OBS_QUEUES + 8192
+    let rolling = list.len(raw) >= 28 && le_at(raw, 12, 2) == 31
+    let events = if rolling {
+        OBS_TAILS
+    } else {
+        OBS_TAILS + 256 * 4096
+    }
     let mut out = list.filled(events, 0u8)
     let header: List[
         (u64, u64),
     ] = [
-        (0, 0x3753424f53524948),
+        (0, 0x3853424f53524948),
         (8, events + 65536 * segments),
         (16, OBS_ROWS),
         (24, 1),
@@ -977,6 +982,10 @@ fn obs_file(attached: u64, finished: u64, threads: List[u64], raw: Bytes) -> Byt
         put_at(mut out, 568 + 24 * i, 8, threads[i])
         put_at(mut out, 576 + 24 * i, 8, records[i])
         put_at(mut out, 584 + 24 * i, 8, counters[i])
+        if !rolling {
+            let parity = (records[i] & 1) | ((counters[i] & 1) << 1)
+            put_at(mut out, OBS_TAILS + 4096 * i + 8, 8, parity)
+        }
     }
     // Segment `n` is in the slot its number leaves over.
     for slot in 0u64 .. segments {
@@ -1000,6 +1009,8 @@ const OBS_TASKS: u64 = 236336
 
 const OBS_QUEUES: u64 = 237392
 
+const OBS_TAILS: u64 = 245584
+
 // The rows of the first worker and of the last, which counts the workers without one.
 const OBS_WORKERS: u64 = 6736
 
@@ -1014,6 +1025,128 @@ fn decoded(tasks: Tasks, raw: Bytes, rolling: bool) -> Result[recording.Recordin
     let _ = take d
     result.unwrap(task.join(take server))
     got
+}
+
+fn put_batch(mut file: Bytes, at: u64, batch: Bytes, n: u64) {
+    for i in 0u64 .. n {
+        file[at + i] = batch[i]
+    }
+}
+
+@test
+fn recorder_handover_keeps_each_published_row_once(tasks: Tasks) waits {
+    let mut old: Bytes = []
+    push_obs_rec(mut old, 5, 7, 25, 0, [5, 2, 3, 4], b"")
+    let mut file = obs_file(1, 0, [7, 9], old)
+    let segment = list.len(file) - 65536
+    let mut batch: Bytes = []
+    for i in 0u64 .. 2 {
+        let start = OBS_TAILS + 4096 * i
+        let tid: u32 = int.truncate(7 + 2 * i)
+        list.clear(mut batch)
+        push_obs_rec(mut batch, 10 + i, tid, 25, i, [10 + i, 2, 3, 4], b"")
+        push_obs_rec(mut batch, 20 + i, tid, 27, i, [20 + i, 2, 3, 4], b"")
+        put_batch(mut file, start + 16, batch, 120)
+        // The next row is partly encoded, with only its attempt visible.
+        put_batch(mut file, start + 136, batch, 37)
+        put_at(mut file, start, 8, 40 + i)
+        put_at(mut file, start + 8, 8, 122 + i)
+        put_at(mut file, 576 + 24 * i, 8, 3 - 2 * i)
+        put_at(mut file, 584 + 24 * i, 8, 1 + i)
+    }
+    // One segment forces immediate reuse. Stop after every publication,
+    // including before invalidation, partway through copying and before retirement.
+    let first = OBS_TAILS + 16
+    let target = 136u64 << 32
+    let steps: List[
+        (u64, u64),
+    ] = [
+        (96, 1),
+        (96, 2),
+        (segment + 8, 0),
+        (segment, 2),
+        (segment + 8, 16),
+        (OBS_TAILS + 8, target | 122),
+        (segment + 8, 16),
+        (segment + 8, 16),
+        (segment + 8, 136),
+        (OBS_TAILS + 8, 2),
+    ]
+    for step in 0u64 .. list.len(steps) {
+        let (at, value) = steps[step]
+        put_at(mut file, at, 8, value)
+        if step == 6 || step == 7 {
+            let n = if step == 6 {
+                89u64
+            } else {
+                120u64
+            }
+            for j in 0u64 .. n {
+                file[segment + 16 + j] = file[first + j]
+            }
+        }
+        let got = result.unwrap(decoded(tasks, file, false))
+        let mut ids: List[(u64, u32, u16)] = []
+        for rec in got.records {
+            list.push(mut ids, (recording.words_of(got, rec)[0], rec.writer, rec.kind))
+        }
+        let mut expected: List[(u64, u32, u16)] = []
+        if step < 2 {
+            list.push(mut expected, (5, 0, 25))
+        }
+        list.append(mut expected, [(10, 0, 25), (11, 1, 25), (20, 0, 27), (21, 1, 27)])
+        assert(ids == expected)
+        assert(!got.complete && got.lost == 2 && got.end_ns == 41)
+        assert(
+            got.writers[0].evicted
+                == if step < 2 {
+                    0
+                } else {
+                    1
+                },
+        )
+        assert(got.writers[1].evicted == 0)
+        let mut losses: List[(String, Option[u64], u64, u64)] = []
+        for gap in got.gaps {
+            if gap.cause == "lost" {
+                list.push(
+                    mut losses,
+                    (clone(gap.category), gap.sequence, gap.first_ns, gap.last_ns),
+                )
+            }
+        }
+        assert(losses == [("events", Some(0), 40, 40), ("counter", Some(1), 41, 41)])
+    }
+    for bad in [120u64, 4095u64, 126u64, (133u64 << 32) | 122, (65537u64 << 32) | 122] {
+        put_at(mut file, OBS_TAILS + 8, 8, bad)
+        assert(result.is_err(decoded(tasks, file, false)))
+    }
+    put_at(mut file, OBS_TAILS + 8, 8, target | 122)
+    file[first] = 77
+    assert(result.is_err(decoded(tasks, file, false)))
+
+    let mut ids: List[u64] = []
+    for id in 1u64 .. 257 {
+        list.push(mut ids, id)
+    }
+    let mut early = obs_file(1, 0, ids, b"")
+    put_at(mut early, 96, 8, 0)
+    let last = OBS_TAILS + 255 * 4096
+    list.clear(mut batch)
+    push_obs_rec(mut batch, 17, 256, 27, 255, [4, 3, 2, 1], b"")
+    put_batch(mut early, last + 16, batch, 60)
+    put_at(mut early, last + 8, 8, 62)
+    put_at(mut early, 584 + 255 * 24, 8, 1)
+    let overflow = 568u64 + 256 * 24
+    put_at(mut early, overflow, 8, 1)
+    put_at(mut early, overflow + 8, 8, 2)
+    put_at(mut early, overflow + 16, 8, 3)
+    let got = result.unwrap(decoded(tasks, early, false))
+    assert(list.len(got.records) == 1 && got.records[0].writer == 255)
+    assert(recording.words_of(got, got.records[0]) == [4u64, 3, 2, 1])
+    assert(got.lost == 6 && got.writers[0].lost == 6 && got.writers[255].lost == 0)
+    put_at(mut early, last + 16 + 20, 8, 0)
+    assert(result.is_err(decoded(tasks, early, false)))
 }
 
 @test
