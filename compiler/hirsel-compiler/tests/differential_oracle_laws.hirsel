@@ -1560,7 +1560,6 @@ fn do_verify_program(
     run_standalone: bool,
     emit_elf: bool,
     allow_eval_refusal: bool,
-    allow_known_slice_leak: bool,
 ) -> (DoOutcome, bool, bool, bool) {
     let eval_opt = do_eval_probe(tag, body, allow_eval_refusal)
 
@@ -1582,7 +1581,7 @@ fn do_verify_program(
     let opt_bodies = do_rewrite_bodies(tag, raw_bodies)
 
     let (raw_out, raw_leaked) = do_ir_run(tag, c, raw_bodies)
-    if raw_leaked != 0 && !(allow_known_slice_leak && raw_leaked == 2) {
+    if raw_leaked != 0 {
         fail("\(tag): raw native IR leaked \(raw_leaked) blocks\n\(body)")
     }
     let ref_out = match eval_opt {
@@ -1598,8 +1597,8 @@ fn do_verify_program(
     }
 
     let (opt_out, opt_leaked) = do_ir_run(tag, c, opt_bodies)
-    if opt_leaked != raw_leaked {
-        fail("\(tag): opt native IR leaked \(opt_leaked) blocks vs raw \(raw_leaked)\n\(body)")
+    if opt_leaked != 0 {
+        fail("\(tag): opt native IR leaked \(opt_leaked) blocks\n\(body)")
     }
     if opt_out != ref_out {
         let mut diag = ""
@@ -1923,7 +1922,6 @@ fn differential_oracle_checked_integers_and_division() -> Result[(), ()] {
             i % 3 == 0,
             emit_elf,
             allow_eval_refusal,
-            false,
         )
         if !allow_eval_refusal {
             assert(ev_ran)
@@ -1971,17 +1969,7 @@ fn differential_oracle_checked_integers_and_division() -> Result[(), ()] {
             ev_ran,
             x86_ran,
             arm_ran,
-        ) = do_verify_program(
-            "int_edge[\(name)]",
-            body,
-            true,
-            false,
-            true,
-            false,
-            false,
-            false,
-            false,
-        )
+        ) = do_verify_program("int_edge[\(name)]", body, true, false, true, false, false, false)
         assert(ev_ran)
         if x86_ran {
             x86_seen += 1
@@ -2142,7 +2130,6 @@ fn differential_oracle_floats_and_nan_canonicalization() -> Result[(), ()] {
             i % 3 == 0,
             emit_elf,
             allow_eval_refusal,
-            false,
         )
         let DoOk(_) = out else {
             fail("float[\(i)] unexpectedly trapped")
@@ -2239,7 +2226,6 @@ fn differential_oracle_zsts_and_aggregates() -> Result[(), ()] {
             i % 3 == 0,
             emit_elf,
             allow_eval_refusal,
-            false,
         )
         if !allow_eval_refusal {
             assert(ev_ran)
@@ -2335,7 +2321,6 @@ fn differential_oracle_control_flow_switches_and_slices() -> Result[(), ()] {
     for i in 0u64 .. 55 {
         let (body, is_scalar, expects_trap, allow_eval_refusal) = do_gen_control_program(mut rng, i)
         let emit_elf = i == 0 || i == 3
-        let allow_slice_leak = i % 5 == 3 && (i / 5) % 4 == 2
         let (
             out,
             ev_ran,
@@ -2350,7 +2335,6 @@ fn differential_oracle_control_flow_switches_and_slices() -> Result[(), ()] {
             i % 3 == 0,
             emit_elf,
             allow_eval_refusal,
-            allow_slice_leak,
         )
         if !allow_eval_refusal {
             assert(ev_ran)
@@ -2372,6 +2356,53 @@ fn differential_oracle_control_flow_switches_and_slices() -> Result[(), ()] {
     }
     assert(ctrl_traps > 0 && x86_seen >= 20 && arm_seen >= 20)
     Ok(())
+}
+
+@test
+fn native_traps_release_live_heap_owners() {
+    let source =
+        #|type Held { name: String, data: Bytes }
+        #|fn divide(n: u64) -> u64 { 42 / n }
+        #|pub fn main() -> u64 {
+        #|    let mut bs: Bytes = list.new()
+        #|    list.push(mut bs, 17)
+        #|    list.push(mut bs, 23)
+        #|    let text = clone("a\u{e9}")
+        #|    let mut table: Map[u64, u64] = map.new()
+        #|    map.insert(mut table, 1, 2)
+        #|    let held = Held(name: clone(text), data: clone(bs))
+        #|    let n = list.len(bs)
+        #|    let zero = n - 2
+        #|    TRAP
+        #|    n + string.byte_len(text) + map.len(table) + list.len(held.data) + string.byte_len(held.name)
+        #|}
+    let cases = [
+        ("let _ = list.slice(bs, 2, n + 1)", DoBounds),
+        ("let _ = list.slice(bs, n, 1)", DoBounds),
+        ("let _ = bs[n]", DoBounds),
+        ("let _ = string.slice(text, 0, n + 2)", DoBounds),
+        ("let _ = string.slice(text, 0, n)", DoBounds),
+        ("let a: Inline[u8, 2] = [1, 2]; let _ = a[n]", DoBounds),
+        ("let _: u32 = list.word_le(bs, zero)", DoBounds),
+        ("let _ = int.U64_MAX + n", DoOverflow),
+        ("let _ = zero - n", DoOverflow),
+        ("let _ = int.U64_MAX * n", DoOverflow),
+        ("let _ = n << (n + 62)", DoOverflow),
+        ("let _: u8 = int.narrow(n + 254)", DoOverflow),
+        ("let _ = n / zero", DoDivision),
+        ("let _ = n % zero", DoDivision),
+        ("let _ = divide(zero)", DoDivision),
+        ("let r: Result[u64, u64] = Error(n); let _ = result.unwrap(r)", DoUnwrap),
+        ("map.reserve(mut table, int.U64_MAX)", DoCapacity),
+        ("assert(n == zero)", DoAssert),
+        ("if n != 0 { fail(text) }", DoFail),
+    ]
+    for (trap, cause) in cases {
+        let (c, raw) = rn_lowered(swap(source, "TRAP", trap))
+        let opt = do_rewrite_bodies(trap, raw)
+        assert(do_ir_run(trap, c, raw) == (DoTrap(cause), 0), trap)
+        assert(do_ir_run(trap, c, opt) == (DoTrap(cause), 0), trap)
+    }
 }
 
 fn do_gen_ownership_program(mut rng: DoRng, idx: u64) -> String {
@@ -2416,7 +2447,6 @@ fn differential_oracle_ownership_views_moves_and_closures() -> Result[(), ()] {
             true,
             i % 3 == 0,
             emit_elf,
-            false,
             false,
         )
         assert(ev_ran)
@@ -2524,7 +2554,6 @@ fn differential_oracle_host_native_and_cross_class_parity() -> Result[(), ()] {
             i % 4 == 0,
             i == 0,
             false,
-            false,
         )
         assert(ev_ran)
         if out != DoOk(host_val) {
@@ -2543,7 +2572,6 @@ fn differential_oracle_host_native_and_cross_class_parity() -> Result[(), ()] {
     ) = do_verify_program(
         "host_cross[replay]",
         first_body,
-        false,
         false,
         false,
         false,
