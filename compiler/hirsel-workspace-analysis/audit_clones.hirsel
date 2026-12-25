@@ -1,0 +1,2305 @@
+pub const DEFAULT_MIN_TOKENS: u64 = 30
+
+const MAX_PARSE_BYTES: u64 = 16777216
+
+const MAX_WALK_DEPTH: u64 = 128
+
+const MAX_BUCKET_MEMBERS: u64 = 64
+
+pub type SourceUnit: key {
+    file: String,
+    content: Bytes,
+}
+
+pub type CloneConfig: key {
+    min_tokens: u64,
+    include_tests: bool,
+}
+
+pub type CloneKind: key = ExactClone | AlphaRenamedClone
+
+pub type CloneSite: key {
+    file: String,
+    symbol: String,
+    line: u64,
+    end_line: u64,
+    start: u64,
+    end: u64,
+    is_function: bool,
+    changed: bool,
+}
+
+pub type ClonePair: key {
+    kind: CloneKind,
+    tokens: u64,
+    similarity_bps: u64,
+    fingerprint: String,
+    left: CloneSite,
+    right: CloneSite,
+}
+
+pub type CloneReport: key {
+    since: Option[String],
+    min_tokens: u64,
+    files_scanned: u64,
+    fragments_analyzed: u64,
+    changed_fragments: u64,
+    parse_errors: List[String],
+    clones: List[ClonePair],
+}
+
+type Fragment {
+    site: CloneSite,
+    tokens: u64,
+    norm_stream: List[String],
+    raw_stream: List[String],
+    fingerprint: String,
+    exact_fingerprint: String,
+}
+
+type BakerEnv {
+    self_name: String,
+    locals: Map[String, u64],
+    labels: Map[String, u64],
+    regions: Map[String, u64],
+    type_params: Map[String, u64],
+    next_local: u64,
+    next_label: u64,
+    next_region: u64,
+    next_type: u64,
+}
+
+type SubtreeItem {
+    expr: source.syntax.ExprId,
+    symbol: String,
+    locals_in_scope: Map[String, bool],
+    labels_in_scope: Map[String, bool],
+    regions_in_scope: Map[String, bool],
+    type_params_in_scope: Map[String, u64],
+    next_type: u64,
+}
+
+pub fn default_config() -> CloneConfig {
+    CloneConfig(min_tokens: DEFAULT_MIN_TOKENS, include_tests: true)
+}
+
+fn new_env(self_name: String) -> BakerEnv {
+    BakerEnv(
+        self_name: clone(self_name),
+        locals: map.new(),
+        labels: map.new(),
+        regions: map.new(),
+        type_params: map.new(),
+        next_local: 0,
+        next_label: 0,
+        next_region: 0,
+        next_type: 0,
+    )
+}
+
+fn range_lo(r: source.syntax.Range) -> u64 {
+    int.widen(r.start)
+}
+
+fn range_hi(r: source.syntax.Range) -> u64 {
+    int.widen(r.start) + int.widen(r.len)
+}
+
+fn tok_text(m: source.syntax.Module, t: u32) -> String {
+    if t == source.syntax.NO_TOKEN {
+        return ""
+    }
+    let idx: u64 = int.widen(t)
+    if idx >= list.len(m.tokens) {
+        return ""
+    }
+    let sp = source.lex.span_of(source.syntax.token(m, t))
+    let s: u64 = int.widen(sp.start)
+    let e = s + int.widen(sp.len)
+    if e > list.len(m.source) {
+        return ""
+    }
+    match string.from_utf8(clone(list.slice(m.source, s, e))) {
+        Ok(take out) => take out,
+        Error(_) => "",
+    }
+}
+
+fn tok_kind(m: source.syntax.Module, t: u32) -> u8 {
+    if t == source.syntax.NO_TOKEN {
+        return source.lex.EOF
+    }
+    let idx: u64 = int.widen(t)
+    if idx >= list.len(m.tokens) {
+        return source.lex.EOF
+    }
+    source.lex.kind_of(source.syntax.token(m, t))
+}
+
+fn is_local_binder_name(name: String) -> bool {
+    let raw = string.as_bytes(name)
+    if list.is_empty(raw) {
+        return false
+    }
+    if name == "_" {
+        return false
+    }
+    let c = raw[0]
+    (c >= b'a' && c <= b'z') || c == b'_'
+}
+
+fn emit_both(mut norm: List[String], mut raw: List[String], token: String) {
+    list.push(mut norm, clone(token))
+    list.push(mut raw, clone(token))
+}
+
+fn emit_pair(mut norm: List[String], mut raw: List[String], ntok: String, rtok: String) {
+    list.push(mut norm, clone(ntok))
+    list.push(mut raw, clone(rtok))
+}
+
+fn bind_local(mut env: BakerEnv, name: String) -> (u64, Option[u64]) {
+    let prev = option.copied(map.get(env.locals, name))
+    let id = env.next_local
+    env.next_local += 1
+    map.insert(mut env.locals, clone(name), id)
+    (id, prev)
+}
+
+fn restore_binding(mut table: Map[String, u64], name: String, prev: Option[u64]) {
+    match prev {
+        Some(v) => {
+            map.insert(mut table, clone(name), v)
+        },
+        None => {
+            let _ = map.remove(mut table, name)
+        },
+    }
+}
+
+fn bind_label(mut env: BakerEnv, name: String) -> (u64, Option[u64]) {
+    let prev = option.copied(map.get(env.labels, name))
+    let id = env.next_label
+    env.next_label += 1
+    map.insert(mut env.labels, clone(name), id)
+    (id, prev)
+}
+
+fn bind_region(mut env: BakerEnv, name: String) -> (u64, Option[u64]) {
+    let prev = option.copied(map.get(env.regions, name))
+    let id = env.next_region
+    env.next_region += 1
+    map.insert(mut env.regions, clone(name), id)
+    (id, prev)
+}
+
+fn bind_type_param(mut env: BakerEnv, name: String) -> u64 {
+    if let Some(id) = option.copied(map.get(env.type_params, name)) {
+        return id
+    }
+    let id = env.next_type
+    env.next_type += 1
+    map.insert(mut env.type_params, clone(name), id)
+    id
+}
+
+fn qualified_type_text(m: source.syntax.Module, module_tok: u32, name_tok: u32) -> String {
+    let mut out = string.new()
+    let lo: u64 = int.widen(module_tok)
+    let hi: u64 = int.widen(name_tok)
+    if hi < lo || hi >= list.len(m.tokens) {
+        return tok_text(m, name_tok)
+    }
+    for i in lo .. hi + 1 {
+        let tid: u32 = int.narrow(i)
+        string.push(mut out, tok_text(m, tid))
+    }
+    take out
+}
+
+fn norm_type(
+    m: source.syntax.Module,
+    ty_id: source.syntax.TypeId,
+    mut env: BakerEnv,
+    mut norm: List[String],
+    mut raw: List[String],
+    depth: u64,
+) {
+    if depth >= MAX_WALK_DEPTH {
+        emit_both(mut norm, mut raw, "TY:DEPTH")
+        return
+    }
+    let idx: u64 = int.widen(ty_id.index)
+    if idx >= list.len(m.types) {
+        emit_both(mut norm, mut raw, "TY:INVALID")
+        return
+    }
+    match source.syntax.type_expr_of(m, ty_id) {
+        Named(name: n, args: args) => {
+            let s = tok_text(m, n)
+            if let Some(tid) = option.copied(map.get(env.type_params, s)) {
+                emit_pair(mut norm, mut raw, "TP:\(tid)", "TY:\(s)")
+            } else {
+                emit_both(mut norm, mut raw, "TY:\(s)")
+            }
+            if args.len > 0 {
+                emit_both(mut norm, mut raw, "TA[")
+                for i in range_lo(args) .. range_hi(args) {
+                    norm_type(m, m.type_args[i], mut env, mut norm, mut raw, depth + 1)
+                }
+                emit_both(mut norm, mut raw, "]TA")
+            }
+        },
+        Qualified(module: mt, name: nt, args: args) => {
+            let q = qualified_type_text(m, mt, nt)
+            emit_both(mut norm, mut raw, "QTY:\(q)")
+            if args.len > 0 {
+                emit_both(mut norm, mut raw, "TA[")
+                for i in range_lo(args) .. range_hi(args) {
+                    norm_type(m, m.type_args[i], mut env, mut norm, mut raw, depth + 1)
+                }
+                emit_both(mut norm, mut raw, "]TA")
+            }
+        },
+        UnitType(..) => emit_both(mut norm, mut raw, "TY:()"),
+        Inferred(..) => emit_both(mut norm, mut raw, "TY:_"),
+        TupleType(items: items, ..) => {
+            emit_both(mut norm, mut raw, "TUP_TY(")
+            for i in range_lo(items) .. range_hi(items) {
+                norm_type(m, m.type_args[i], mut env, mut norm, mut raw, depth + 1)
+            }
+            emit_both(mut norm, mut raw, ")TUP_TY")
+        },
+        BoundTerms(items: items, ..) => {
+            emit_both(mut norm, mut raw, "BND_TY(")
+            for i in range_lo(items) .. range_hi(items) {
+                norm_type(m, m.type_args[i], mut env, mut norm, mut raw, depth + 1)
+            }
+            emit_both(mut norm, mut raw, ")BND_TY")
+        },
+        FnType(scope: sc, params: ps, result: res, waits: w, noalloc: na, ..) => {
+            emit_both(mut norm, mut raw, "FNTY:\(sc):\(w):\(na)(")
+            for i in range_lo(ps) .. range_hi(ps) {
+                let p = m.params[i]
+                emit_both(mut norm, mut raw, "PM:\(p.mode)")
+                norm_type(m, p.ty, mut env, mut norm, mut raw, depth + 1)
+            }
+            emit_both(mut norm, mut raw, ")->")
+            if let Some(rt) = res {
+                norm_type(m, rt, mut env, mut norm, mut raw, depth + 1)
+            } else {
+                emit_both(mut norm, mut raw, "TY:()")
+            }
+        },
+    }
+    if ty_id.anchor != source.syntax.NO_TOKEN {
+        let an = tok_text(m, ty_id.anchor)
+        if let Some(rid) = option.copied(map.get(env.regions, an)) {
+            emit_pair(mut norm, mut raw, "IN_R:\(rid)", "IN_R:\(an)")
+        } else if let Some(lid) = option.copied(map.get(env.locals, an)) {
+            emit_pair(mut norm, mut raw, "IN_L:\(lid)", "IN_L:\(an)")
+        } else {
+            emit_both(mut norm, mut raw, "IN:\(an)")
+        }
+    }
+}
+
+fn norm_pattern(
+    m: source.syntax.Module,
+    pat_id: source.syntax.PatId,
+    mut env: BakerEnv,
+    mut saved: List[(String, Option[u64])],
+    mut norm: List[String],
+    mut raw: List[String],
+    depth: u64,
+) {
+    if depth >= MAX_WALK_DEPTH {
+        emit_both(mut norm, mut raw, "PAT:DEPTH")
+        return
+    }
+    let idx: u64 = int.widen(pat_id.index)
+    if idx >= list.len(m.patterns) {
+        emit_both(mut norm, mut raw, "PAT:INVALID")
+        return
+    }
+    match source.syntax.pattern_of(m, pat_id) {
+        Wild(..) => emit_both(mut norm, mut raw, "PAT:_"),
+        Bind(name: n, mutable: is_mut) => {
+            let s = tok_text(m, n)
+            if is_local_binder_name(s) {
+                let (id, prev) = bind_local(mut env, clone(s))
+                list.push(mut saved, (clone(s), prev))
+                emit_pair(mut norm, mut raw, "PB:\(is_mut):L\(id)", "PB:\(is_mut):\(s)")
+            } else if s == "_" {
+                emit_both(mut norm, mut raw, "PAT:_")
+            } else {
+                emit_both(mut norm, mut raw, "PV:\(s)")
+            }
+        },
+        Scalar(token: t, negative: neg) => {
+            let k = tok_kind(m, t)
+            let s = tok_text(m, t)
+            emit_both(mut norm, mut raw, "PS:\(neg):\(k):\(s)")
+        },
+        ScalarRange(low: lo, high: hi, low_negative: ln, high_negative: hn) => {
+            emit_both(mut norm, mut raw, "PSR:\(ln):\(tok_text(m, lo))..\(hn):\(tok_text(m, hi))")
+        },
+        Ctor(module: mt, name: nt, fields: fields, rest: rest) => {
+            let prefix = if mt == source.syntax.NO_TOKEN {
+                tok_text(m, nt)
+            } else {
+                qualified_type_text(m, mt, nt)
+            }
+            emit_both(mut norm, mut raw, "PC:\(prefix):\(rest)(")
+            for i in range_lo(fields) .. range_hi(fields) {
+                let pf = m.pat_fields[i]
+                if pf.label != source.syntax.NO_TOKEN {
+                    emit_both(mut norm, mut raw, "PF:\(tok_text(m, pf.label))")
+                }
+                norm_pattern(m, pf.pattern, mut env, mut saved, mut norm, mut raw, depth + 1)
+            }
+            emit_both(mut norm, mut raw, ")PC")
+        },
+        Alt(items: items) => {
+            emit_both(mut norm, mut raw, "PA(")
+            for i in range_lo(items) .. range_hi(items) {
+                norm_pattern(
+                    m,
+                    m.pat_fields[i].pattern,
+                    mut env,
+                    mut saved,
+                    mut norm,
+                    mut raw,
+                    depth + 1,
+                )
+            }
+            emit_both(mut norm, mut raw, ")PA")
+        },
+        TuplePattern(items: items, ..) => {
+            emit_both(mut norm, mut raw, "PT(")
+            for i in range_lo(items) .. range_hi(items) {
+                norm_pattern(
+                    m,
+                    m.pat_fields[i].pattern,
+                    mut env,
+                    mut saved,
+                    mut norm,
+                    mut raw,
+                    depth + 1,
+                )
+            }
+            emit_both(mut norm, mut raw, ")PT")
+        },
+    }
+}
+
+fn unwind_locals(mut env: BakerEnv, take saved: List[(String, Option[u64])]) {
+    let mut i = list.len(saved)
+    while i > 0 {
+        i -= 1
+        let (name, prev) = clone(saved[i])
+        restore_binding(mut env.locals, name, prev)
+    }
+}
+
+fn norm_args(
+    m: source.syntax.Module,
+    args: source.syntax.Range,
+    mut env: BakerEnv,
+    mut norm: List[String],
+    mut raw: List[String],
+    depth: u64,
+) {
+    for i in range_lo(args) .. range_hi(args) {
+        let a = m.args[i]
+        if a.label != source.syntax.NO_TOKEN {
+            emit_both(mut norm, mut raw, "AL:\(tok_text(m, a.label)):\(a.mode)")
+        } else if a.mode != source.syntax.PLAIN {
+            emit_both(mut norm, mut raw, "AM:\(a.mode)")
+        }
+        norm_expr(m, a.value, mut env, mut norm, mut raw, depth + 1)
+    }
+}
+
+fn norm_expr(
+    m: source.syntax.Module,
+    eid: source.syntax.ExprId,
+    mut env: BakerEnv,
+    mut norm: List[String],
+    mut raw: List[String],
+    depth: u64,
+) {
+    if depth >= MAX_WALK_DEPTH {
+        emit_both(mut norm, mut raw, "E:DEPTH")
+        return
+    }
+    if eid.index == source.syntax.NO_BODY || int.widen(eid.index) >= source.syntax.expr_count(m) {
+        emit_both(mut norm, mut raw, "E:NONE")
+        return
+    }
+    match source.syntax.expr(m, eid) {
+        Literal(token: t) => {
+            let k = tok_kind(m, t)
+            let s = tok_text(m, t)
+            emit_both(mut norm, mut raw, "LIT:\(k):\(s)")
+        },
+        Name(token: t) => {
+            let s = tok_text(m, t)
+            if let Some(id) = option.copied(map.get(env.locals, s)) {
+                emit_pair(mut norm, mut raw, "L:\(id)", "N:\(s)")
+            } else if !string.is_empty(env.self_name) && s == env.self_name {
+                emit_pair(mut norm, mut raw, "SELF", "N:\(s)")
+            } else {
+                emit_both(mut norm, mut raw, "G:\(s)")
+            }
+        },
+        Unit(..) => emit_both(mut norm, mut raw, "UNIT"),
+        Unary(op: op, operand: x, ..) => {
+            emit_both(mut norm, mut raw, "UN:\(op)")
+            norm_expr(m, x, mut env, mut norm, mut raw, depth + 1)
+        },
+        Binary(op: op, left: l, right: r, ..) => {
+            emit_both(mut norm, mut raw, "BIN:\(op)(")
+            norm_expr(m, l, mut env, mut norm, mut raw, depth + 1)
+            norm_expr(m, r, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")BIN")
+        },
+        Call(callee: c, args: args, ..) => {
+            emit_both(mut norm, mut raw, "CALL(")
+            norm_expr(m, c, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, "ARGS[")
+            norm_args(m, args, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, "]CALL")
+        },
+        Field(base: b, name: nt) => {
+            emit_both(mut norm, mut raw, "FLD")
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ".\(tok_text(m, nt))")
+        },
+        Index(base: b, index: ix, ..) => {
+            emit_both(mut norm, mut raw, "IDX[")
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            norm_expr(m, ix, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, "]IDX")
+        },
+        If(condition: c, yes: y, no: n, ..) => {
+            emit_both(mut norm, mut raw, "IF(")
+            norm_expr(m, c, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, "THEN")
+            norm_expr(m, y, mut env, mut norm, mut raw, depth + 1)
+            if let Some(el) = n {
+                emit_both(mut norm, mut raw, "ELSE")
+                norm_expr(m, el, mut env, mut norm, mut raw, depth + 1)
+            }
+            emit_both(mut norm, mut raw, ")IF")
+        },
+        Block(stmts: stmts, tail: tail, label: lbl, ..) => {
+            let mut saved_lbl: Option[(String, Option[u64])] = None
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                let (lid, prev) = bind_label(mut env, clone(ls))
+                saved_lbl = Some((clone(ls), prev))
+                emit_pair(mut norm, mut raw, "BLK:B\(lid){", "BLK:\(ls){")
+            } else {
+                emit_both(mut norm, mut raw, "BLK{")
+            }
+            let mut saved: List[(String, Option[u64])] = list.new()
+            for i in range_lo(stmts) .. range_hi(stmts) {
+                match m.stmts[i] {
+                    Let(name: nt, mutable: is_mut, ty: ty_opt, value: val, ..) => {
+                        emit_both(mut norm, mut raw, "LET:\(is_mut)")
+                        if let Some(t) = ty_opt {
+                            norm_type(m, t, mut env, mut norm, mut raw, depth + 1)
+                        }
+                        norm_expr(m, val, mut env, mut norm, mut raw, depth + 1)
+                        let s = tok_text(m, nt)
+                        if is_local_binder_name(s) {
+                            let (id, prev) = bind_local(mut env, clone(s))
+                            list.push(mut saved, (clone(s), prev))
+                            emit_pair(mut norm, mut raw, "->L:\(id)", "->N:\(s)")
+                        } else {
+                            emit_both(mut norm, mut raw, "->_\(s)")
+                        }
+                    },
+                    Eval(e) => {
+                        emit_both(mut norm, mut raw, "EVAL")
+                        norm_expr(m, e, mut env, mut norm, mut raw, depth + 1)
+                    },
+                    Assign(op: op, target: tgt, value: val, ..) => {
+                        emit_both(mut norm, mut raw, "ASN:\(op)")
+                        norm_expr(m, tgt, mut env, mut norm, mut raw, depth + 1)
+                        norm_expr(m, val, mut env, mut norm, mut raw, depth + 1)
+                    },
+                }
+            }
+            if let Some(t) = tail {
+                emit_both(mut norm, mut raw, "TAIL")
+                norm_expr(m, t, mut env, mut norm, mut raw, depth + 1)
+            }
+            emit_both(mut norm, mut raw, "}BLK")
+            unwind_locals(mut env, take saved)
+            if let Some((ls, prev)) = take saved_lbl {
+                restore_binding(mut env.labels, ls, prev)
+            }
+        },
+        Return(value: val, ..) => {
+            emit_both(mut norm, mut raw, "RET")
+            if let Some(v) = val {
+                norm_expr(m, v, mut env, mut norm, mut raw, depth + 1)
+            }
+        },
+        Loop(body: b, limit: lim, label: lbl, ..) => {
+            let mut saved_lbl: Option[(String, Option[u64])] = None
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                let (lid, prev) = bind_label(mut env, clone(ls))
+                saved_lbl = Some((clone(ls), prev))
+                emit_pair(mut norm, mut raw, "LOOP:B\(lid)", "LOOP:\(ls)")
+            } else {
+                emit_both(mut norm, mut raw, "LOOP")
+            }
+            if let Some(k) = lim {
+                emit_both(mut norm, mut raw, "LIM")
+                norm_expr(m, k, mut env, mut norm, mut raw, depth + 1)
+            }
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")LOOP")
+            if let Some((ls, prev)) = take saved_lbl {
+                restore_binding(mut env.labels, ls, prev)
+            }
+        },
+        While(condition: c, body: b, limit: lim, label: lbl, ..) => {
+            let mut saved_lbl: Option[(String, Option[u64])] = None
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                let (lid, prev) = bind_label(mut env, clone(ls))
+                saved_lbl = Some((clone(ls), prev))
+                emit_pair(mut norm, mut raw, "WHILE:B\(lid)", "WHILE:\(ls)")
+            } else {
+                emit_both(mut norm, mut raw, "WHILE")
+            }
+            norm_expr(m, c, mut env, mut norm, mut raw, depth + 1)
+            if let Some(k) = lim {
+                emit_both(mut norm, mut raw, "LIM")
+                norm_expr(m, k, mut env, mut norm, mut raw, depth + 1)
+            }
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")WHILE")
+            if let Some((ls, prev)) = take saved_lbl {
+                restore_binding(mut env.labels, ls, prev)
+            }
+        },
+        For(pattern: pat, iter: it, body: b, label: lbl, ..) => {
+            let mut saved_lbl: Option[(String, Option[u64])] = None
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                let (lid, prev) = bind_label(mut env, clone(ls))
+                saved_lbl = Some((clone(ls), prev))
+                emit_pair(mut norm, mut raw, "FOR:B\(lid)", "FOR:\(ls)")
+            } else {
+                emit_both(mut norm, mut raw, "FOR")
+            }
+            norm_expr(m, it, mut env, mut norm, mut raw, depth + 1)
+            let mut saved: List[(String, Option[u64])] = list.new()
+            norm_pattern(m, pat, mut env, mut saved, mut norm, mut raw, depth + 1)
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")FOR")
+            unwind_locals(mut env, take saved)
+            if let Some((ls, prev)) = take saved_lbl {
+                restore_binding(mut env.labels, ls, prev)
+            }
+        },
+        Interval(low: lo, high: hi, inclusive: inc, ..) => {
+            emit_both(mut norm, mut raw, "RNG:\(inc)(")
+            norm_expr(m, lo, mut env, mut norm, mut raw, depth + 1)
+            norm_expr(m, hi, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")RNG")
+        },
+        Break(label: lbl, value: val, ..) => {
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                if let Some(lid) = option.copied(map.get(env.labels, ls)) {
+                    emit_pair(mut norm, mut raw, "BRK:B\(lid)", "BRK:\(ls)")
+                } else {
+                    emit_both(mut norm, mut raw, "BRK:\(ls)")
+                }
+            } else {
+                emit_both(mut norm, mut raw, "BRK")
+            }
+            if let Some(v) = val {
+                norm_expr(m, v, mut env, mut norm, mut raw, depth + 1)
+            }
+        },
+        Continue(label: lbl, ..) => {
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                if let Some(lid) = option.copied(map.get(env.labels, ls)) {
+                    emit_pair(mut norm, mut raw, "CNT:B\(lid)", "CNT:\(ls)")
+                } else {
+                    emit_both(mut norm, mut raw, "CNT:\(ls)")
+                }
+            } else {
+                emit_both(mut norm, mut raw, "CNT")
+            }
+        },
+        Try(value: v, ..) => {
+            emit_both(mut norm, mut raw, "TRY")
+            norm_expr(m, v, mut env, mut norm, mut raw, depth + 1)
+        },
+        TryMap(value: v, param: pt, mapper: mp, ..) => {
+            emit_both(mut norm, mut raw, "TRYMAP(")
+            norm_expr(m, v, mut env, mut norm, mut raw, depth + 1)
+            let ps = tok_text(m, pt)
+            let mut saved: Option[(String, Option[u64])] = None
+            if is_local_binder_name(ps) {
+                let (id, prev) = bind_local(mut env, clone(ps))
+                saved = Some((clone(ps), prev))
+                emit_pair(mut norm, mut raw, "|L:\(id)|", "|\(ps)|")
+            } else {
+                emit_both(mut norm, mut raw, "|\(ps)|")
+            }
+            norm_expr(m, mp, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")TRYMAP")
+            if let Some((ps2, prev)) = take saved {
+                restore_binding(mut env.locals, ps2, prev)
+            }
+        },
+        Match(subject: sub, arms: arms, ..) => {
+            emit_both(mut norm, mut raw, "MATCH(")
+            norm_expr(m, sub, mut env, mut norm, mut raw, depth + 1)
+            for i in range_lo(arms) .. range_hi(arms) {
+                let arm = m.arms[i]
+                emit_both(mut norm, mut raw, "ARM(")
+                let mut saved: List[(String, Option[u64])] = list.new()
+                norm_pattern(m, arm.pattern, mut env, mut saved, mut norm, mut raw, depth + 1)
+                if let Some(g) = arm.guard {
+                    emit_both(mut norm, mut raw, "GUARD")
+                    norm_expr(m, g, mut env, mut norm, mut raw, depth + 1)
+                }
+                emit_both(mut norm, mut raw, "=>")
+                norm_expr(m, arm.body, mut env, mut norm, mut raw, depth + 1)
+                emit_both(mut norm, mut raw, ")ARM")
+                unwind_locals(mut env, take saved)
+            }
+            emit_both(mut norm, mut raw, ")MATCH")
+        },
+        Elements(items: items, ..) => {
+            emit_both(mut norm, mut raw, "LIST[")
+            norm_args(m, items, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, "]LIST")
+        },
+        Repeat(value: v, count: ct, ..) => {
+            emit_both(mut norm, mut raw, "REP[")
+            norm_expr(m, v, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ";\(tok_text(m, ct))]")
+        },
+        Format(fields: fields, token: t) => {
+            emit_both(mut norm, mut raw, "FMT(\(tok_text(m, t))")
+            norm_args(m, fields, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")FMT")
+        },
+        Tuple(items: items, ..) => {
+            emit_both(mut norm, mut raw, "TUP(")
+            norm_args(m, items, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")TUP")
+        },
+        Ascribe(value: v, ty: ty, ..) => {
+            emit_both(mut norm, mut raw, "ASC(")
+            norm_expr(m, v, mut env, mut norm, mut raw, depth + 1)
+            norm_type(m, ty, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")ASC")
+        },
+        Moved(mode: md, operand: v, ..) => {
+            emit_both(mut norm, mut raw, "MOV:\(md)")
+            norm_expr(m, v, mut env, mut norm, mut raw, depth + 1)
+        },
+        Explicit(callee: c, types: tys, ..) => {
+            emit_both(mut norm, mut raw, "EXP(")
+            norm_expr(m, c, mut env, mut norm, mut raw, depth + 1)
+            for i in range_lo(tys) .. range_hi(tys) {
+                norm_type(m, m.type_args[i], mut env, mut norm, mut raw, depth + 1)
+            }
+            emit_both(mut norm, mut raw, ")EXP")
+        },
+        Closure(scope: sc, params: ps, result: res, waits: w, noalloc: na, body: b, ..) => {
+            emit_both(mut norm, mut raw, "CLS:\(sc):\(w):\(na)(")
+            let mut saved: List[(String, Option[u64])] = list.new()
+            for i in range_lo(ps) .. range_hi(ps) {
+                let p = m.params[i]
+                emit_both(mut norm, mut raw, "CP:\(p.mode)")
+                if p.name != source.syntax.NO_TOKEN {
+                    let s = tok_text(m, p.name)
+                    if is_local_binder_name(s) {
+                        let (id, prev) = bind_local(mut env, clone(s))
+                        list.push(mut saved, (clone(s), prev))
+                        emit_pair(mut norm, mut raw, "L:\(id)", "N:\(s)")
+                    } else {
+                        emit_both(mut norm, mut raw, "N:\(s)")
+                    }
+                }
+                norm_type(m, p.ty, mut env, mut norm, mut raw, depth + 1)
+            }
+            if let Some(rt) = res {
+                emit_both(mut norm, mut raw, "->")
+                norm_type(m, rt, mut env, mut norm, mut raw, depth + 1)
+            }
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")CLS")
+            unwind_locals(mut env, take saved)
+        },
+        Bound(size: sz, body: b, ..) => {
+            emit_both(mut norm, mut raw, "BND(")
+            norm_expr(m, sz, mut env, mut norm, mut raw, depth + 1)
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")BND")
+        },
+        StepBound(size: sz, body: b, at_most: am, ..) => {
+            emit_both(mut norm, mut raw, "SBND:\(am)(")
+            norm_expr(m, sz, mut env, mut norm, mut raw, depth + 1)
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")SBND")
+        },
+        RegionBlock(name: nt, body: b, ..) => {
+            let rs = tok_text(m, nt)
+            let (rid, prev) = bind_region(mut env, clone(rs))
+            emit_pair(mut norm, mut raw, "REG:R\(rid){", "REG:\(rs){")
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, "}REG")
+            restore_binding(mut env.regions, rs, prev)
+        },
+        SizeOf(ty: ty, ..) => {
+            emit_both(mut norm, mut raw, "SIZEOF(")
+            norm_type(m, ty, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")SIZEOF")
+        },
+        Unset(..) => emit_both(mut norm, mut raw, "UNSET"),
+        Entered(body: b, ..) => {
+            emit_both(mut norm, mut raw, "ENT(")
+            norm_expr(m, b, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")ENT")
+        },
+        Update(source: src, fields: flds, ..) => {
+            emit_both(mut norm, mut raw, "UPD(")
+            norm_expr(m, src, mut env, mut norm, mut raw, depth + 1)
+            norm_args(m, flds, mut env, mut norm, mut raw, depth + 1)
+            emit_both(mut norm, mut raw, ")UPD")
+        },
+    }
+}
+
+fn norm_function(m: source.syntax.Module, fi: u64) -> (List[String], List[String], BakerEnv) {
+    let f = view m.functions[fi]
+    let fname = tok_text(m, f.name)
+    let mut env = new_env(clone(fname))
+    let mut norm: List[String] = list.new()
+    let mut raw: List[String] = list.new()
+    emit_both(mut norm, mut raw, "FN:\(f.waits):\(f.noalloc):\(f.private_kernel):\(f.secret_fn)(")
+    for i in range_lo(f.generics) .. range_hi(f.generics) {
+        let g = m.generics[i]
+        let gs = tok_text(m, g.name)
+        if g.is_region {
+            let (rid, _) = bind_region(mut env, clone(gs))
+            emit_pair(mut norm, mut raw, "GR:\(rid)", "GR:\(gs)")
+        } else {
+            let tid = bind_type_param(mut env, clone(gs))
+            emit_pair(mut norm, mut raw, "GT:\(tid)", "GT:\(gs)")
+        }
+        for bi in range_lo(g.bounds) .. range_hi(g.bounds) {
+            norm_type(m, m.type_args[bi], mut env, mut norm, mut raw, 0)
+        }
+    }
+    for i in range_lo(f.params) .. range_hi(f.params) {
+        let p = m.params[i]
+        emit_both(mut norm, mut raw, "P:\(p.mode)")
+        if p.name != source.syntax.NO_TOKEN {
+            let ps = tok_text(m, p.name)
+            if is_local_binder_name(ps) {
+                let (id, _) = bind_local(mut env, clone(ps))
+                emit_pair(mut norm, mut raw, "L:\(id)", "N:\(ps)")
+            } else {
+                emit_both(mut norm, mut raw, "N:\(ps)")
+            }
+        }
+        norm_type(m, p.ty, mut env, mut norm, mut raw, 0)
+    }
+    emit_both(mut norm, mut raw, ")->")
+    if let Some(rt) = f.result {
+        norm_type(m, rt, mut env, mut norm, mut raw, 0)
+    } else {
+        emit_both(mut norm, mut raw, "TY:()")
+    }
+    norm_expr(m, f.body, mut env, mut norm, mut raw, 0)
+    (take norm, take raw, take env)
+}
+
+fn collect_pattern_locals(
+    m: source.syntax.Module,
+    pat_id: source.syntax.PatId,
+    mut scope: Map[String, bool],
+    mut added: List[String],
+    depth: u64,
+) {
+    if depth >= MAX_WALK_DEPTH || int.widen(pat_id.index) >= list.len(m.patterns) {
+        return
+    }
+    match source.syntax.pattern_of(m, pat_id) {
+        Bind(name: nt, ..) => {
+            let s = tok_text(m, nt)
+            if is_local_binder_name(s) && !map.contains(scope, s) {
+                map.insert(mut scope, clone(s), true)
+                list.push(mut added, take s)
+            }
+        },
+        Ctor(fields: flds, ..) => {
+            for i in range_lo(flds) .. range_hi(flds) {
+                collect_pattern_locals(m, m.pat_fields[i].pattern, mut scope, mut added, depth + 1)
+            }
+        },
+        Alt(items: items) | TuplePattern(items: items, ..) => {
+            for i in range_lo(items) .. range_hi(items) {
+                collect_pattern_locals(m, m.pat_fields[i].pattern, mut scope, mut added, depth + 1)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn collect_subtrees_expr(
+    m: source.syntax.Module,
+    eid: source.syntax.ExprId,
+    symbol: String,
+    is_root: bool,
+    mut locals: Map[String, bool],
+    mut labels: Map[String, bool],
+    mut regions: Map[String, bool],
+    type_params: Map[String, u64],
+    next_type: u64,
+    mut out: List[SubtreeItem],
+    depth: u64,
+) {
+    if depth >= MAX_WALK_DEPTH
+        || eid.index == source.syntax.NO_BODY
+        || int.widen(eid.index) >= source.syntax.expr_count(m) {
+        return
+    }
+    let e = source.syntax.expr(m, eid)
+    let is_candidate = match e {
+        Block(stmts: stmts, tail: tail, ..) => {
+            let items: u64 = int.widen(stmts.len)
+                + if option.is_some(tail) {
+                    1u64
+                } else {
+                    0u64
+                }
+            !is_root && items >= 2
+        },
+        If(..) | Match(..) | While(..) | For(..) | Loop(..) => !is_root,
+        _ => false,
+    }
+    if is_candidate {
+        list.push(
+            mut out,
+            SubtreeItem(
+                expr: eid,
+                symbol: clone(symbol),
+                locals_in_scope: clone(locals),
+                labels_in_scope: clone(labels),
+                regions_in_scope: clone(regions),
+                type_params_in_scope: clone(type_params),
+                next_type: next_type,
+            ),
+        )
+    }
+    match e {
+        Block(stmts: stmts, tail: tail, label: lbl, ..) => {
+            let mut added_lbl: Option[String] = None
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                if !map.contains(labels, ls) {
+                    map.insert(mut labels, clone(ls), true)
+                    added_lbl = Some(take ls)
+                }
+            }
+            let mut added: List[String] = list.new()
+            for i in range_lo(stmts) .. range_hi(stmts) {
+                match m.stmts[i] {
+                    Let(name: nt, value: val, ..) => {
+                        collect_subtrees_expr(
+                            m,
+                            val,
+                            symbol,
+                            false,
+                            mut locals,
+                            mut labels,
+                            mut regions,
+                            type_params,
+                            next_type,
+                            mut out,
+                            depth + 1,
+                        )
+                        let s = tok_text(m, nt)
+                        if is_local_binder_name(s) && !map.contains(locals, s) {
+                            map.insert(mut locals, clone(s), true)
+                            list.push(mut added, take s)
+                        }
+                    },
+                    Eval(ev) => {
+                        collect_subtrees_expr(
+                            m,
+                            ev,
+                            symbol,
+                            false,
+                            mut locals,
+                            mut labels,
+                            mut regions,
+                            type_params,
+                            next_type,
+                            mut out,
+                            depth + 1,
+                        )
+                    },
+                    Assign(target: tgt, value: val, ..) => {
+                        collect_subtrees_expr(
+                            m,
+                            tgt,
+                            symbol,
+                            false,
+                            mut locals,
+                            mut labels,
+                            mut regions,
+                            type_params,
+                            next_type,
+                            mut out,
+                            depth + 1,
+                        )
+                        collect_subtrees_expr(
+                            m,
+                            val,
+                            symbol,
+                            false,
+                            mut locals,
+                            mut labels,
+                            mut regions,
+                            type_params,
+                            next_type,
+                            mut out,
+                            depth + 1,
+                        )
+                    },
+                }
+            }
+            if let Some(t) = tail {
+                collect_subtrees_expr(
+                    m,
+                    t,
+                    symbol,
+                    false,
+                    mut locals,
+                    mut labels,
+                    mut regions,
+                    type_params,
+                    next_type,
+                    mut out,
+                    depth + 1,
+                )
+            }
+            for s in added {
+                let _ = map.remove(mut locals, s)
+            }
+            if let Some(ls) = added_lbl {
+                let _ = map.remove(mut labels, ls)
+            }
+        },
+        If(condition: c, yes: y, no: n, ..) => {
+            collect_subtrees_expr(
+                m,
+                c,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+            collect_subtrees_expr(
+                m,
+                y,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+            if let Some(el) = n {
+                collect_subtrees_expr(
+                    m,
+                    el,
+                    symbol,
+                    false,
+                    mut locals,
+                    mut labels,
+                    mut regions,
+                    type_params,
+                    next_type,
+                    mut out,
+                    depth + 1,
+                )
+            }
+        },
+        Match(subject: sub, arms: arms, ..) => {
+            collect_subtrees_expr(
+                m,
+                sub,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+            for i in range_lo(arms) .. range_hi(arms) {
+                let arm = m.arms[i]
+                let mut added: List[String] = list.new()
+                collect_pattern_locals(m, arm.pattern, mut locals, mut added, 0)
+                if let Some(g) = arm.guard {
+                    collect_subtrees_expr(
+                        m,
+                        g,
+                        symbol,
+                        false,
+                        mut locals,
+                        mut labels,
+                        mut regions,
+                        type_params,
+                        next_type,
+                        mut out,
+                        depth + 1,
+                    )
+                }
+                collect_subtrees_expr(
+                    m,
+                    arm.body,
+                    symbol,
+                    false,
+                    mut locals,
+                    mut labels,
+                    mut regions,
+                    type_params,
+                    next_type,
+                    mut out,
+                    depth + 1,
+                )
+                for s in added {
+                    let _ = map.remove(mut locals, s)
+                }
+            }
+        },
+        While(condition: c, body: b, ..) => {
+            collect_subtrees_expr(
+                m,
+                c,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+            collect_subtrees_expr(
+                m,
+                b,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+        },
+        Loop(body: b, ..) => {
+            collect_subtrees_expr(
+                m,
+                b,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+        },
+        For(pattern: pat, iter: it, body: b, ..) => {
+            collect_subtrees_expr(
+                m,
+                it,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+            let mut added: List[String] = list.new()
+            collect_pattern_locals(m, pat, mut locals, mut added, 0)
+            collect_subtrees_expr(
+                m,
+                b,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+            for s in added {
+                let _ = map.remove(mut locals, s)
+            }
+        },
+        RegionBlock(name: nt, body: b, ..) => {
+            let rs = tok_text(m, nt)
+            let mut added_reg = false
+            if !map.contains(regions, rs) {
+                map.insert(mut regions, clone(rs), true)
+                added_reg = true
+            }
+            collect_subtrees_expr(
+                m,
+                b,
+                symbol,
+                false,
+                mut locals,
+                mut labels,
+                mut regions,
+                type_params,
+                next_type,
+                mut out,
+                depth + 1,
+            )
+            if added_reg {
+                let _ = map.remove(mut regions, rs)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn norm_subtree_expr(
+    m: source.syntax.Module,
+    eid: source.syntax.ExprId,
+    mut env: BakerEnv,
+    outer_locals: Map[String, bool],
+    outer_labels: Map[String, bool],
+    outer_regions: Map[String, bool],
+    mut norm: List[String],
+    mut raw: List[String],
+    depth: u64,
+) {
+    if depth >= MAX_WALK_DEPTH
+        || eid.index == source.syntax.NO_BODY
+        || int.widen(eid.index) >= source.syntax.expr_count(m) {
+        return
+    }
+    match source.syntax.expr(m, eid) {
+        Name(token: t) => {
+            let s = tok_text(m, t)
+            if let Some(id) = option.copied(map.get(env.locals, s)) {
+                emit_pair(mut norm, mut raw, "L:\(id)", "N:\(s)")
+            } else if map.contains(outer_locals, s) {
+                let id = env.next_local
+                env.next_local += 1
+                map.insert(mut env.locals, clone(s), id)
+                emit_pair(mut norm, mut raw, "L:\(id)", "N:\(s)")
+            } else if !string.is_empty(env.self_name) && s == env.self_name {
+                emit_pair(mut norm, mut raw, "SELF", "N:\(s)")
+            } else {
+                emit_both(mut norm, mut raw, "G:\(s)")
+            }
+        },
+        Break(label: lbl, value: val, ..) => {
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                if let Some(lid) = option.copied(map.get(env.labels, ls)) {
+                    emit_pair(mut norm, mut raw, "BRK:B\(lid)", "BRK:\(ls)")
+                } else if map.contains(outer_labels, ls) {
+                    let lid = env.next_label
+                    env.next_label += 1
+                    map.insert(mut env.labels, clone(ls), lid)
+                    emit_pair(mut norm, mut raw, "BRK:B\(lid)", "BRK:\(ls)")
+                } else {
+                    emit_both(mut norm, mut raw, "BRK:\(ls)")
+                }
+            } else {
+                emit_both(mut norm, mut raw, "BRK")
+            }
+            if let Some(v) = val {
+                norm_subtree_expr(
+                    m,
+                    v,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    mut norm,
+                    mut raw,
+                    depth + 1,
+                )
+            }
+        },
+        Continue(label: lbl, ..) => {
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                if let Some(lid) = option.copied(map.get(env.labels, ls)) {
+                    emit_pair(mut norm, mut raw, "CNT:B\(lid)", "CNT:\(ls)")
+                } else if map.contains(outer_labels, ls) {
+                    let lid = env.next_label
+                    env.next_label += 1
+                    map.insert(mut env.labels, clone(ls), lid)
+                    emit_pair(mut norm, mut raw, "CNT:B\(lid)", "CNT:\(ls)")
+                } else {
+                    emit_both(mut norm, mut raw, "CNT:\(ls)")
+                }
+            } else {
+                emit_both(mut norm, mut raw, "CNT")
+            }
+        },
+        _ => {
+            prebind_outer_refs(m, eid, mut env, outer_locals, outer_labels, outer_regions, 0)
+            norm_expr(m, eid, mut env, mut norm, mut raw, depth)
+        },
+    }
+}
+
+fn prebind_outer_refs(
+    m: source.syntax.Module,
+    eid: source.syntax.ExprId,
+    mut env: BakerEnv,
+    outer_locals: Map[String, bool],
+    outer_labels: Map[String, bool],
+    outer_regions: Map[String, bool],
+    depth: u64,
+) {
+    if depth >= MAX_WALK_DEPTH
+        || eid.index == source.syntax.NO_BODY
+        || int.widen(eid.index) >= source.syntax.expr_count(m) {
+        return
+    }
+    match source.syntax.expr(m, eid) {
+        Name(token: t) => {
+            let s = tok_text(m, t)
+            if !map.contains(env.locals, s) && map.contains(outer_locals, s) {
+                let id = env.next_local
+                env.next_local += 1
+                map.insert(mut env.locals, take s, id)
+            }
+        },
+        Unary(operand: x, ..)
+            | Try(value: x, ..)
+            | Moved(operand: x, ..)
+            | Entered(body: x, ..) => {
+            prebind_outer_refs(m, x, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+        },
+        Binary(left: l, right: r, ..)
+            | Index(base: l, index: r, ..)
+            | Interval(low: l, high: r, ..)
+            | Bound(size: l, body: r, ..)
+            | StepBound(size: l, body: r, ..) => {
+            prebind_outer_refs(m, l, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+            prebind_outer_refs(m, r, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+        },
+        Field(base: b, ..)
+            | Repeat(value: b, ..)
+            | Ascribe(value: b, ..)
+            | Explicit(callee: b, ..) => {
+            prebind_outer_refs(m, b, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+        },
+        Call(callee: c, args: args, ..) => {
+            prebind_outer_refs(m, c, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+            for i in range_lo(args) .. range_hi(args) {
+                prebind_outer_refs(
+                    m,
+                    m.args[i].value,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+        },
+        Elements(items: args, ..) | Format(fields: args, ..) | Tuple(items: args, ..) => {
+            for i in range_lo(args) .. range_hi(args) {
+                prebind_outer_refs(
+                    m,
+                    m.args[i].value,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+        },
+        Update(source: s, fields: args, ..) => {
+            prebind_outer_refs(m, s, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+            for i in range_lo(args) .. range_hi(args) {
+                prebind_outer_refs(
+                    m,
+                    m.args[i].value,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+        },
+        If(condition: c, yes: y, no: n, ..) => {
+            prebind_outer_refs(m, c, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+            prebind_outer_refs(m, y, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+            if let Some(el) = n {
+                prebind_outer_refs(
+                    m,
+                    el,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+        },
+        Block(stmts: stmts, tail: tail, ..) => {
+            let mut inner_shadowed: Map[String, bool] = map.new()
+            for i in range_lo(stmts) .. range_hi(stmts) {
+                match m.stmts[i] {
+                    Let(name: nt, value: val, ..) => {
+                        let mut filtered = clone(outer_locals)
+                        for (k, _) in inner_shadowed {
+                            let _ = map.remove(mut filtered, k)
+                        }
+                        prebind_outer_refs(
+                            m,
+                            val,
+                            mut env,
+                            filtered,
+                            outer_labels,
+                            outer_regions,
+                            depth + 1,
+                        )
+                        let s = tok_text(m, nt)
+                        if is_local_binder_name(s) {
+                            map.insert(mut inner_shadowed, take s, true)
+                        }
+                    },
+                    Eval(ev) => {
+                        let mut filtered = clone(outer_locals)
+                        for (k, _) in inner_shadowed {
+                            let _ = map.remove(mut filtered, k)
+                        }
+                        prebind_outer_refs(
+                            m,
+                            ev,
+                            mut env,
+                            filtered,
+                            outer_labels,
+                            outer_regions,
+                            depth + 1,
+                        )
+                    },
+                    Assign(target: tgt, value: val, ..) => {
+                        let mut filtered = clone(outer_locals)
+                        for (k, _) in inner_shadowed {
+                            let _ = map.remove(mut filtered, k)
+                        }
+                        prebind_outer_refs(
+                            m,
+                            tgt,
+                            mut env,
+                            clone(filtered),
+                            outer_labels,
+                            outer_regions,
+                            depth + 1,
+                        )
+                        prebind_outer_refs(
+                            m,
+                            val,
+                            mut env,
+                            filtered,
+                            outer_labels,
+                            outer_regions,
+                            depth + 1,
+                        )
+                    },
+                }
+            }
+            if let Some(t) = tail {
+                let mut filtered = clone(outer_locals)
+                for (k, _) in inner_shadowed {
+                    let _ = map.remove(mut filtered, k)
+                }
+                prebind_outer_refs(m, t, mut env, filtered, outer_labels, outer_regions, depth + 1)
+            }
+        },
+        Return(value: val, ..) => {
+            if let Some(v) = val {
+                prebind_outer_refs(
+                    m,
+                    v,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+        },
+        Loop(body: b, limit: lim, ..) => {
+            if let Some(k) = lim {
+                prebind_outer_refs(
+                    m,
+                    k,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+            prebind_outer_refs(m, b, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+        },
+        While(condition: c, body: b, limit: lim, ..) => {
+            prebind_outer_refs(m, c, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+            if let Some(k) = lim {
+                prebind_outer_refs(
+                    m,
+                    k,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+            prebind_outer_refs(m, b, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+        },
+        For(pattern: pat, iter: it, body: b, ..) => {
+            prebind_outer_refs(m, it, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+            let mut pat_names: Map[String, bool] = map.new()
+            let mut added: List[String] = list.new()
+            collect_pattern_locals(m, pat, mut pat_names, mut added, 0)
+            let mut filtered = clone(outer_locals)
+            for k in added {
+                let _ = map.remove(mut filtered, k)
+            }
+            prebind_outer_refs(m, b, mut env, filtered, outer_labels, outer_regions, depth + 1)
+        },
+        Match(subject: sub, arms: arms, ..) => {
+            prebind_outer_refs(
+                m,
+                sub,
+                mut env,
+                outer_locals,
+                outer_labels,
+                outer_regions,
+                depth + 1,
+            )
+            for i in range_lo(arms) .. range_hi(arms) {
+                let arm = m.arms[i]
+                let mut pat_names: Map[String, bool] = map.new()
+                let mut added: List[String] = list.new()
+                collect_pattern_locals(m, arm.pattern, mut pat_names, mut added, 0)
+                let mut filtered = clone(outer_locals)
+                for k in added {
+                    let _ = map.remove(mut filtered, k)
+                }
+                if let Some(g) = arm.guard {
+                    prebind_outer_refs(
+                        m,
+                        g,
+                        mut env,
+                        clone(filtered),
+                        outer_labels,
+                        outer_regions,
+                        depth + 1,
+                    )
+                }
+                prebind_outer_refs(
+                    m,
+                    arm.body,
+                    mut env,
+                    filtered,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+        },
+        TryMap(value: v, param: pt, mapper: mp, ..) => {
+            prebind_outer_refs(m, v, mut env, outer_locals, outer_labels, outer_regions, depth + 1)
+            let mut filtered = clone(outer_locals)
+            let ps = tok_text(m, pt)
+            if is_local_binder_name(ps) {
+                let _ = map.remove(mut filtered, ps)
+            }
+            prebind_outer_refs(m, mp, mut env, filtered, outer_labels, outer_regions, depth + 1)
+        },
+        Closure(params: ps, body: b, ..) => {
+            let mut filtered = clone(outer_locals)
+            for i in range_lo(ps) .. range_hi(ps) {
+                if m.params[i].name != source.syntax.NO_TOKEN {
+                    let s = tok_text(m, m.params[i].name)
+                    let _ = map.remove(mut filtered, s)
+                }
+            }
+            prebind_outer_refs(m, b, mut env, filtered, outer_labels, outer_regions, depth + 1)
+        },
+        RegionBlock(name: nt, body: b, ..) => {
+            let mut filtered = clone(outer_regions)
+            let _ = map.remove(mut filtered, tok_text(m, nt))
+            prebind_outer_refs(m, b, mut env, outer_locals, outer_labels, filtered, depth + 1)
+        },
+        Break(label: lbl, value: val, ..) => {
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                if !map.contains(env.labels, ls) && map.contains(outer_labels, ls) {
+                    let id = env.next_label
+                    env.next_label += 1
+                    map.insert(mut env.labels, take ls, id)
+                }
+            }
+            if let Some(v) = val {
+                prebind_outer_refs(
+                    m,
+                    v,
+                    mut env,
+                    outer_locals,
+                    outer_labels,
+                    outer_regions,
+                    depth + 1,
+                )
+            }
+        },
+        Continue(label: lbl, ..) => {
+            if lbl != source.syntax.NO_TOKEN {
+                let ls = tok_text(m, lbl)
+                if !map.contains(env.labels, ls) && map.contains(outer_labels, ls) {
+                    let id = env.next_label
+                    env.next_label += 1
+                    map.insert(mut env.labels, take ls, id)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn line_at_offset(src: Bytes, start: u64, len: u64, offset: u64) -> u64 {
+    let limit = if offset > len {
+        len
+    } else {
+        offset
+    }
+    let mut line = 1u64
+    let mut i = 0u64
+    while i < limit && start + i < list.len(src) {
+        if src[start + i] == b'\n' {
+            line += 1
+        }
+        i += 1
+    }
+    line
+}
+
+fn semantic_token_count(stream: List[String]) -> u64 {
+    let mut count = 0u64
+    for tok in stream {
+        let b = string.as_bytes(tok)
+        if list.is_empty(b) {
+            continue
+        }
+        let first = b[0]
+        if first == b')' || first == b']' || first == b'}' {
+            continue
+        }
+        if tok == "ARGS[" || tok == "->" || tok == "=>" || tok == "EVAL" || tok == "THEN" {
+            continue
+        }
+        count += 1
+    }
+    count
+}
+
+fn hash_stream(stream: List[String]) -> String {
+    let mut h = std.sha256.start()
+    for tok in stream {
+        let raw = string.as_bytes(tok)
+        let mut sz: Bytes = list.with_capacity(4)
+        let n = list.len(raw)
+        list.push(mut sz, int.truncate(n))
+        list.push(mut sz, int.truncate(n >> 8))
+        list.push(mut sz, int.truncate(n >> 16))
+        list.push(mut sz, int.truncate(n >> 24))
+        std.sha256.add(mut h, sz, 0, 4)
+        std.sha256.add(mut h, raw, 0, n)
+    }
+    "sha256:\(std.digest.to_hex(std.sha256.finish(h)))"
+}
+
+fn extract_fragments_from_module(
+    m: source.syntax.Module,
+    file_override: Option[String],
+    selected_pkg: Option[u32],
+    changed_file: bool,
+    base_exact: Map[String, bool],
+    config: CloneConfig,
+    mut out: List[Fragment],
+) {
+    let min_toks = if config.min_tokens == 0 {
+        1u64
+    } else {
+        config.min_tokens
+    }
+    for fi in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[fi]
+        if f.body.index == source.syntax.NO_BODY {
+            continue
+        }
+        if f.test && !config.include_tests {
+            continue
+        }
+        let uid: u64 = int.widen(f.unit)
+        if uid >= list.len(m.units) {
+            continue
+        }
+        let u = view m.units[uid]
+        if let Some(pkg) = selected_pkg {
+            if u.package != pkg {
+                continue
+            }
+        }
+        let file = match view file_override {
+            Some(name) => clone(name),
+            None => clone(u.name),
+        }
+        let sym = tok_text(m, f.name)
+        let name_sp = source.lex.span_of(source.syntax.token(m, f.name))
+        let body_sp = source.syntax.expr_span(m, f.body)
+        let abs_start: u64 = int.widen(name_sp.start)
+        let abs_end: u64 = int.widen(body_sp.start) + int.widen(body_sp.len)
+        let rel_start = if abs_start >= u.start {
+            abs_start - u.start
+        } else {
+            0u64
+        }
+        let rel_end = if abs_end >= u.start {
+            abs_end - u.start
+        } else {
+            rel_start
+        }
+        let line = line_at_offset(m.source, u.start, u.len, rel_start)
+        let end_line = line_at_offset(m.source, u.start, u.len, rel_end)
+
+        let (take norm, take raw, take fn_env) = norm_function(m, fi)
+        let fn_tokens = semantic_token_count(norm)
+        let fp = hash_stream(norm)
+        let exact_fp = hash_stream(raw)
+        let key = "\(file)\t\(sym)\t\(exact_fp)"
+        let is_changed = changed_file && !map.contains(base_exact, key)
+        if fn_tokens >= min_toks {
+            list.push(
+                mut out,
+                Fragment(
+                    site: CloneSite(
+                        file: clone(file),
+                        symbol: clone(sym),
+                        line: line,
+                        end_line: end_line,
+                        start: rel_start,
+                        end: rel_end,
+                        is_function: true,
+                        changed: is_changed,
+                    ),
+                    tokens: fn_tokens,
+                    norm_stream: take norm,
+                    raw_stream: take raw,
+                    fingerprint: take fp,
+                    exact_fingerprint: take exact_fp,
+                ),
+            )
+        }
+
+        let mut init_locals: Map[String, bool] = map.new()
+        for i in range_lo(f.params) .. range_hi(f.params) {
+            let p = m.params[i]
+            if p.name != source.syntax.NO_TOKEN {
+                let ps = tok_text(m, p.name)
+                if is_local_binder_name(ps) {
+                    map.insert(mut init_locals, take ps, true)
+                }
+            }
+        }
+        let mut init_regions: Map[String, bool] = map.new()
+        for (rk, _) in fn_env.regions {
+            map.insert(mut init_regions, clone(rk), true)
+        }
+        let mut init_labels: Map[String, bool] = map.new()
+        let mut subtrees: List[SubtreeItem] = list.new()
+        collect_subtrees_expr(
+            m,
+            f.body,
+            sym,
+            true,
+            mut init_locals,
+            mut init_labels,
+            mut init_regions,
+            fn_env.type_params,
+            fn_env.next_type,
+            mut subtrees,
+            0,
+        )
+        for st in subtrees {
+            let mut sub_env = new_env(clone(sym))
+            sub_env.type_params = clone(st.type_params_in_scope)
+            sub_env.next_type = st.next_type
+            let mut snorm: List[String] = list.new()
+            let mut sraw: List[String] = list.new()
+            norm_subtree_expr(
+                m,
+                st.expr,
+                mut sub_env,
+                st.locals_in_scope,
+                st.labels_in_scope,
+                st.regions_in_scope,
+                mut snorm,
+                mut sraw,
+                0,
+            )
+            let stoks = semantic_token_count(snorm)
+            if stoks < min_toks || stoks >= fn_tokens {
+                continue
+            }
+            let sp = source.syntax.expr_span(m, st.expr)
+            let s_abs: u64 = int.widen(sp.start)
+            let e_abs: u64 = s_abs + int.widen(sp.len)
+            let s_rel = if s_abs >= u.start {
+                s_abs - u.start
+            } else {
+                0u64
+            }
+            let e_rel = if e_abs >= u.start {
+                e_abs - u.start
+            } else {
+                s_rel
+            }
+            let s_line = line_at_offset(m.source, u.start, u.len, s_rel)
+            let e_line = line_at_offset(m.source, u.start, u.len, e_rel)
+            let sfp = hash_stream(snorm)
+            let sexact = hash_stream(sraw)
+            let skey = "\(file)\t\(sym)\t\(sexact)"
+            let schanged = changed_file && !map.contains(base_exact, skey)
+            list.push(
+                mut out,
+                Fragment(
+                    site: CloneSite(
+                        file: clone(file),
+                        symbol: clone(sym),
+                        line: s_line,
+                        end_line: e_line,
+                        start: s_rel,
+                        end: e_rel,
+                        is_function: false,
+                        changed: schanged,
+                    ),
+                    tokens: stoks,
+                    norm_stream: take snorm,
+                    raw_stream: take sraw,
+                    fingerprint: take sfp,
+                    exact_fingerprint: take sexact,
+                ),
+            )
+        }
+    }
+}
+
+fn site_lt(a: CloneSite, b: CloneSite) -> bool {
+    match order.compare(a.file, b.file) {
+        Less => true,
+        Greater => false,
+        Equal => {
+            if a.start != b.start {
+                return a.start < b.start
+            }
+            if a.end != b.end {
+                return a.end < b.end
+            }
+            match order.compare(a.symbol, b.symbol) {
+                Less => true,
+                _ => false,
+            }
+        },
+    }
+}
+
+fn site_overlaps(a: CloneSite, b: CloneSite) -> bool {
+    a.file == b.file && a.start < b.end && b.start < a.end
+}
+
+fn site_strictly_inside(inner: CloneSite, outer: CloneSite) -> bool {
+    inner.file == outer.file
+        && inner.start >= outer.start
+        && inner.end <= outer.end
+        && (inner.start > outer.start || inner.end < outer.end)
+}
+
+fn streams_equal(a: List[String], b: List[String]) -> bool {
+    let n = list.len(a)
+    if n != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn sort_pairs(mut pairs: List[ClonePair]) {
+    let n = list.len(pairs)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 {
+            let prev = view pairs[j - 1]
+            let cur = view pairs[j]
+            let swap = if prev.tokens != cur.tokens {
+                prev.tokens < cur.tokens
+            } else if prev.left.file != cur.left.file {
+                prev.left.file > cur.left.file
+            } else if prev.left.line != cur.left.line {
+                prev.left.line > cur.left.line
+            } else if prev.right.file != cur.right.file {
+                prev.right.file > cur.right.file
+            } else {
+                prev.right.line > cur.right.line
+            }
+            if !swap {
+                break
+            }
+            let tmp = clone(pairs[j - 1])
+            pairs[j - 1] = clone(pairs[j])
+            pairs[j] = take tmp
+            j -= 1
+        }
+    }
+}
+
+fn pair_subsumed(p: ClonePair, existing: List[ClonePair]) -> bool {
+    for other in existing {
+        if other.tokens <= p.tokens {
+            continue
+        }
+        let direct = site_strictly_inside(p.left, other.left)
+            && site_strictly_inside(p.right, other.right)
+        let swapped = site_strictly_inside(p.left, other.right)
+            && site_strictly_inside(p.right, other.left)
+        if direct || swapped {
+            return true
+        }
+    }
+    false
+}
+
+fn build_clone_pairs(fragments: List[Fragment], only_changed: bool) -> (List[ClonePair], u64) {
+    let mut changed_count = 0u64
+    let mut buckets: Map[String, List[u64]] = map.new()
+    for i in 0u64 .. list.len(fragments) {
+        if fragments[i].site.changed {
+            changed_count += 1
+        }
+        let key = clone(fragments[i].fingerprint)
+        let mut idxs = match map.remove(mut buckets, key) {
+            Some(take v) => take v,
+            None => list.new(),
+        }
+        list.push(mut idxs, i)
+        map.insert(mut buckets, take key, take idxs)
+    }
+    let mut raw_pairs: List[ClonePair] = list.new()
+    for (_, idxs) in buckets {
+        let m = list.len(idxs)
+        if m < 2 {
+            continue
+        }
+        let cap = if m > MAX_BUCKET_MEMBERS {
+            MAX_BUCKET_MEMBERS
+        } else {
+            m
+        }
+        for a in 0u64 .. cap {
+            let fa = view fragments[idxs[a]]
+            for b in a + 1 .. cap {
+                let fb = view fragments[idxs[b]]
+                if site_overlaps(fa.site, fb.site) {
+                    continue
+                }
+                if !streams_equal(fa.norm_stream, fb.norm_stream) {
+                    continue
+                }
+                let kind = if streams_equal(fa.raw_stream, fb.raw_stream) {
+                    ExactClone
+                } else {
+                    AlphaRenamedClone
+                }
+                let (left, right) = if site_lt(fa.site, fb.site) {
+                    (clone(fa.site), clone(fb.site))
+                } else {
+                    (clone(fb.site), clone(fa.site))
+                }
+                list.push(
+                    mut raw_pairs,
+                    ClonePair(
+                        kind: kind,
+                        tokens: fa.tokens,
+                        similarity_bps: 10000,
+                        fingerprint: clone(fa.fingerprint),
+                        left: take left,
+                        right: take right,
+                    ),
+                )
+            }
+        }
+    }
+    sort_pairs(mut raw_pairs)
+    let mut kept: List[ClonePair] = list.new()
+    for p in raw_pairs {
+        if pair_subsumed(p, kept) {
+            continue
+        }
+        list.push(mut kept, clone(p))
+    }
+    if !only_changed {
+        return (take kept, changed_count)
+    }
+    let mut filtered: List[ClonePair] = list.new()
+    for p in kept {
+        if p.left.changed || p.right.changed {
+            list.push(mut filtered, clone(p))
+        }
+    }
+    (take filtered, changed_count)
+}
+
+fn collect_base_exact_keys(
+    base_files: List[SourceUnit],
+    config: CloneConfig,
+) -> (Map[String, Bytes], Map[String, bool]) {
+    let mut by_file: Map[String, Bytes] = map.new()
+    let mut exact_keys: Map[String, bool] = map.new()
+    for bf in base_files {
+        map.insert(mut by_file, clone(bf.file), clone(bf.content))
+    }
+    for bf in base_files {
+        let Ok(m) = source.syntax.read(clone(bf.content), MAX_PARSE_BYTES) else {
+            continue
+        }
+        let mut frags: List[Fragment] = list.new()
+        let empty: Map[String, bool] = map.new()
+        extract_fragments_from_module(
+            m,
+            Some(clone(bf.file)),
+            None,
+            false,
+            empty,
+            config,
+            mut frags,
+        )
+        for f in frags {
+            let k = "\(f.site.file)\t\(f.site.symbol)\t\(f.exact_fingerprint)"
+            map.insert(mut exact_keys, take k, true)
+        }
+    }
+    (take by_file, take exact_keys)
+}
+
+fn sort_source_units(mut files: List[SourceUnit]) {
+    let n = list.len(files)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && files[j - 1].file > files[j].file {
+            let tmp = clone(files[j - 1])
+            files[j - 1] = clone(files[j])
+            files[j] = take tmp
+            j -= 1
+        }
+    }
+}
+
+fn fault_byte_start(f: source.syntax.Fault) -> u32 {
+    match f {
+        Lexical(r) => r.span.start,
+        Syntax(span: sp, ..) => sp.start,
+    }
+}
+
+pub fn detect_clones(files: List[SourceUnit], config: CloneConfig) -> CloneReport {
+    let mut sorted = clone(files)
+    sort_source_units(mut sorted)
+    let mut fragments: List[Fragment] = list.new()
+    let mut parse_errors: List[String] = list.new()
+    let empty: Map[String, bool] = map.new()
+    for u in sorted {
+        match source.syntax.read(clone(u.content), MAX_PARSE_BYTES) {
+            Ok(m) => {
+                extract_fragments_from_module(
+                    m,
+                    Some(clone(u.file)),
+                    None,
+                    false,
+                    empty,
+                    config,
+                    mut fragments,
+                )
+            },
+            Error(f) => {
+                list.push(mut parse_errors, "\(u.file): parse fault at byte \(fault_byte_start(f))")
+            },
+        }
+    }
+    let frag_count = list.len(fragments)
+    let (take clones, changed_count) = build_clone_pairs(fragments, false)
+    CloneReport(
+        since: None,
+        min_tokens: config.min_tokens,
+        files_scanned: list.len(sorted),
+        fragments_analyzed: frag_count,
+        changed_fragments: changed_count,
+        parse_errors: take parse_errors,
+        clones: take clones,
+    )
+}
+
+pub fn detect_clones_since(
+    live_files: List[SourceUnit],
+    base_files: List[SourceUnit],
+    since: String,
+    config: CloneConfig,
+) -> CloneReport {
+    let mut sorted = clone(live_files)
+    sort_source_units(mut sorted)
+    let (base_by_file, base_exact) = collect_base_exact_keys(base_files, config)
+    let mut fragments: List[Fragment] = list.new()
+    let mut parse_errors: List[String] = list.new()
+    for u in sorted {
+        let file_changed = match map.get(base_by_file, u.file) {
+            Some(old_bytes) => old_bytes != u.content,
+            None => true,
+        }
+        match source.syntax.read(clone(u.content), MAX_PARSE_BYTES) {
+            Ok(m) => {
+                extract_fragments_from_module(
+                    m,
+                    Some(clone(u.file)),
+                    None,
+                    file_changed,
+                    base_exact,
+                    config,
+                    mut fragments,
+                )
+            },
+            Error(f) => {
+                list.push(mut parse_errors, "\(u.file): parse fault at byte \(fault_byte_start(f))")
+            },
+        }
+    }
+    let frag_count = list.len(fragments)
+    let (take clones, changed_count) = build_clone_pairs(fragments, true)
+    CloneReport(
+        since: Some(clone(since)),
+        min_tokens: config.min_tokens,
+        files_scanned: list.len(sorted),
+        fragments_analyzed: frag_count,
+        changed_fragments: changed_count,
+        parse_errors: take parse_errors,
+        clones: take clones,
+    )
+}
+
+pub fn detect_clones_in_modules(
+    modules: List[(source.syntax.Module, u32)],
+    config: CloneConfig,
+) -> CloneReport {
+    let mut fragments: List[Fragment] = list.new()
+    let mut seen_files: Map[String, bool] = map.new()
+    let empty: Map[String, bool] = map.new()
+    for item in modules {
+        let (m, pkg) = view item
+        for u in m.units {
+            if u.package == pkg {
+                map.insert(mut seen_files, clone(u.name), true)
+            }
+        }
+        extract_fragments_from_module(m, None, Some(pkg), false, empty, config, mut fragments)
+    }
+    let frag_count = list.len(fragments)
+    let (take clones, changed_count) = build_clone_pairs(fragments, false)
+    CloneReport(
+        since: None,
+        min_tokens: config.min_tokens,
+        files_scanned: map.len(seen_files),
+        fragments_analyzed: frag_count,
+        changed_fragments: changed_count,
+        parse_errors: list.new(),
+        clones: take clones,
+    )
+}
+
+pub fn kind_label(kind: CloneKind) -> String {
+    match kind {
+        ExactClone => "exact",
+        AlphaRenamedClone => "alpha_renamed",
+    }
+}
+
+pub fn render_text(report: CloneReport) -> String {
+    let n = list.len(report.clones)
+    let mut out = string.new()
+    if n == 0 {
+        if let Some(rev) = view report.since {
+            string.push(
+                mut out, "Clone audit since \(rev): 0 new structural clones (\(report.files_scanned) files scanned, \(report.changed_fragments) changed fragments, min-tokens: \(report.min_tokens)).\n",
+            )
+        } else {
+            string.push(
+                mut out, "Clone audit complete: 0 structural clones found (\(report.files_scanned) files scanned, min-tokens: \(report.min_tokens)).\n",
+            )
+        }
+        return take out
+    }
+    let noun = if n == 1 {
+        "clone pair"
+    } else {
+        "clone pairs"
+    }
+    if let Some(rev) = view report.since {
+        string.push(
+            mut out, "Clone audit since \(rev): \(n) new \(noun) (\(report.changed_fragments) changed fragments vs \(report.files_scanned) corpus files, min-tokens: \(report.min_tokens))\n",
+        )
+    } else {
+        string.push(
+            mut out, "Clone audit: \(n) \(noun) across \(report.files_scanned) files (min-tokens: \(report.min_tokens))\n",
+        )
+    }
+    for c in report.clones {
+        let pct_whole = c.similarity_bps / 100
+        let label = match c.kind {
+            ExactClone => "exact",
+            AlphaRenamedClone => "alpha-renamed",
+        }
+        let scope_l = if c.left.is_function {
+            "fn \(c.left.symbol)"
+        } else {
+            "block in fn \(c.left.symbol)"
+        }
+        let scope_r = if c.right.is_function {
+            "fn \(c.right.symbol)"
+        } else {
+            "block in fn \(c.right.symbol)"
+        }
+        let tag_l = if c.left.changed {
+            " [changed]"
+        } else {
+            ""
+        }
+        let tag_r = if c.right.changed {
+            " [changed]"
+        } else {
+            ""
+        }
+        string.push(mut out, "  [\(label)] \(c.tokens) tokens (\(pct_whole)% structural)\n")
+        string.push(
+            mut out, "    \(c.left.file):\(c.left.line)-\(c.left.end_line) (\(scope_l))\(tag_l)\n",
+        )
+        string.push(
+            mut out, "    \(c.right.file):\(c.right.line)-\(c.right.end_line) (\(scope_r))\(tag_r)\n",
+        )
+    }
+    take out
+}
+
+fn push_site_json(mut out: String, site: CloneSite) {
+    string.push(mut out, "{\"file\":")
+    std.json.push_quoted(mut out, site.file)
+    string.push(mut out, ",\"symbol\":")
+    std.json.push_quoted(mut out, site.symbol)
+    string.push(
+        mut out, ",\"line\":\(site.line),\"end_line\":\(site.end_line),\"start\":\(site.start),\"end\":\(site.end),\"is_function\":\(site.is_function),\"changed\":\(site.changed)}",
+    )
+}
+
+pub fn render_result_json(report: CloneReport) -> String {
+    let mut out = string.from("{\"mode\":\"clones\",\"since\":")
+    match view report.since {
+        Some(rev) => std.json.push_quoted(mut out, rev),
+        None => string.push(mut out, "null"),
+    }
+    string.push(
+        mut out, ",\"min_tokens\":\(report.min_tokens),\"files_scanned\":\(report.files_scanned),\"fragments_analyzed\":\(report.fragments_analyzed),\"changed_fragments\":\(report.changed_fragments),\"clone_count\":\(list.len(report.clones)),\"parse_errors\":[",
+    )
+    for i in 0u64 .. list.len(report.parse_errors) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        std.json.push_quoted(mut out, report.parse_errors[i])
+    }
+    string.push(mut out, "],\"clones\":[")
+    for i in 0u64 .. list.len(report.clones) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        let c = view report.clones[i]
+        string.push(mut out, "{\"kind\":")
+        std.json.push_quoted(mut out, kind_label(c.kind))
+        let whole = c.similarity_bps / 10000
+        let frac = (c.similarity_bps % 10000) / 100
+        string.push(
+            mut out, ",\"tokens\":\(c.tokens),\"similarity_bps\":\(c.similarity_bps),\"similarity\":\(whole).",
+        )
+        if frac < 10 {
+            string.push(mut out, "0")
+        }
+        string.push(mut out, "\(frac),\"fingerprint\":")
+        std.json.push_quoted(mut out, c.fingerprint)
+        string.push(mut out, ",\"left\":")
+        push_site_json(mut out, c.left)
+        string.push(mut out, ",\"right\":")
+        push_site_json(mut out, c.right)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}")
+    take out
+}

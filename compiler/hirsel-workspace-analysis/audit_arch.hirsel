@@ -1,0 +1,1750 @@
+pub type ArchPackage: key {
+    dir: String,
+    name: String,
+    id: String,
+    deps: List[String],
+    direct_capabilities: List[String],
+    capability_witnesses: List[(String, String)],
+    dep_edge_grants: List[(String, List[String])],
+}
+
+pub type ModuleEdge: key {
+    source: String,
+    target: String,
+}
+
+pub type ArchGraph: key {
+    packages: List[ArchPackage],
+    module_edges: List[ModuleEdge],
+}
+
+pub type LayerSpec: key {
+    name: String,
+    members: List[String],
+    allow: List[String],
+    has_allow: bool,
+    deny: List[String],
+    closed: bool,
+}
+
+pub type EdgeEffect: key = AllowEdge | DenyEdge
+
+pub type EdgeRule: key {
+    from: String,
+    to: String,
+    effect: EdgeEffect,
+    reason: String,
+}
+
+pub type CapabilityWall: key {
+    target: String,
+    forbid: List[String],
+    transitive: bool,
+    reason: String,
+}
+
+pub type ArchWaiver: key {
+    kind: String,
+    source: String,
+    target: String,
+    capability: String,
+    reason: String,
+}
+
+pub type ArchConfig: key {
+    forbid_cycles: bool,
+    forbid_module_cycles: bool,
+    layers: List[LayerSpec],
+    rules: List[EdgeRule],
+    capability_walls: List[CapabilityWall],
+    waivers: List[ArchWaiver],
+}
+
+pub type ViolationKind: key =
+    LayerDeny
+    | LayerNotAllowed
+    | LayerOrder
+    | LayerClosed
+    | RuleDeny
+    | CycleViolation
+    | ModuleCycleViolation
+    | CapabilityWallViolation
+    | StaleWaiver
+
+pub type ArchViolation: key {
+    kind: ViolationKind,
+    source: String,
+    target: String,
+    capability: Option[String],
+    chain: List[String],
+    rule: String,
+    message: String,
+}
+
+pub type StaleWaiverEntry: key {
+    index: u64,
+    kind: String,
+    source: String,
+    target: String,
+    capability: String,
+    reason: String,
+}
+
+pub type ArchReport: key {
+    config_path: Option[String],
+    packages_checked: u64,
+    layers_defined: u64,
+    violations: List[ArchViolation],
+    waived: List[ArchViolation],
+    stale_waivers: List[StaleWaiverEntry],
+}
+
+pub fn default_config() -> ArchConfig {
+    ArchConfig(
+        forbid_cycles: true,
+        forbid_module_cycles: false,
+        layers: list.new(),
+        rules: list.new(),
+        capability_walls: list.new(),
+        waivers: list.new(),
+    )
+}
+
+fn hdata_tok_text(doc: source.hdata.Document, id: source.lex.TokenId) -> String {
+    if id.index == source.hdata.NONE {
+        return ""
+    }
+    let tok = source.hdata.token(doc, id)
+    let sp = source.lex.span_of(tok)
+    let start: u64 = int.widen(sp.start)
+    let end = source.lex.end(sp)
+    if end > list.len(doc.source) {
+        return ""
+    }
+    match string.from_utf8(clone(list.slice(doc.source, start, end))) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+}
+
+fn hdata_string_val(
+    doc: source.hdata.Document,
+    nid: source.hdata.NodeId,
+) -> Result[String, String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind != source.hdata.LITERAL {
+        return Error("expected string literal")
+    }
+    let tok = source.hdata.token(doc, n.token)
+    if source.lex.kind_of(tok) != source.lex.STRING {
+        return Error("expected string literal")
+    }
+    let mut buf: Bytes = list.new()
+    if !source.lex.decode(doc.source, tok, mut buf, 65536) {
+        return Error("invalid string literal")
+    }
+    let Ok(take s) = string.from_utf8(take buf) else {
+        return Error("non-UTF-8 string literal")
+    }
+    Ok(take s)
+}
+
+fn hdata_name_or_string(
+    doc: source.hdata.Document,
+    nid: source.hdata.NodeId,
+) -> Result[String, String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind == source.hdata.NAME {
+        return Ok(hdata_tok_text(doc, n.token))
+    }
+    hdata_string_val(doc, nid)
+}
+
+fn hdata_bool_val(doc: source.hdata.Document, nid: source.hdata.NodeId) -> Result[bool, String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind != source.hdata.LITERAL {
+        return Error("expected boolean literal")
+    }
+    let tok = source.hdata.token(doc, n.token)
+    if source.lex.kind_of(tok) != source.lex.BOOL {
+        return Error("expected boolean literal")
+    }
+    let txt = hdata_tok_text(doc, n.token)
+    if txt == "true" {
+        Ok(true)
+    } else if txt == "false" {
+        Ok(false)
+    } else {
+        Error("invalid boolean literal \(txt)")
+    }
+}
+
+fn hdata_string_list(
+    doc: source.hdata.Document,
+    nid: source.hdata.NodeId,
+    allow_names: bool,
+) -> Result[List[String], String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind != source.hdata.LIST {
+        return Error("expected list")
+    }
+    let mut out: List[String] = list.with_capacity(int.widen(n.count))
+    for k in 0u32 .. n.count {
+        let cid = source.hdata.child(doc, nid, k)
+        let item = if allow_names {
+            hdata_name_or_string(doc, cid)?
+        } else {
+            hdata_string_val(doc, cid)?
+        }
+        list.push(mut out, take item)
+    }
+    Ok(take out)
+}
+
+fn hdata_find_field(
+    doc: source.hdata.Document,
+    parent: source.hdata.NodeId,
+    label: String,
+) -> Option[source.hdata.NodeId] {
+    let pn = source.hdata.node(doc, parent)
+    for k in 0u32 .. pn.count {
+        let cid = source.hdata.child(doc, parent, k)
+        let cn = source.hdata.node(doc, cid)
+        if cn.kind == source.hdata.LABELLED
+            && cn.count == 1
+            && hdata_tok_text(doc, cn.token) == label {
+            return Some(source.hdata.child(doc, cid, 0))
+        }
+    }
+    None
+}
+
+fn hdata_unwrap_option(
+    doc: source.hdata.Document,
+    nid: source.hdata.NodeId,
+) -> Result[Option[source.hdata.NodeId], String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind == source.hdata.NAME && hdata_tok_text(doc, n.token) == "None" {
+        return Ok(None)
+    }
+    if n.kind == source.hdata.CALL && hdata_tok_text(doc, n.token) == "Some" {
+        if n.count != 1 {
+            return Error("Some(...) requires exactly one argument")
+        }
+        return Ok(Some(source.hdata.child(doc, nid, 0)))
+    }
+    Ok(Some(nid))
+}
+
+fn hdata_check_fields(
+    doc: source.hdata.Document,
+    parent: source.hdata.NodeId,
+    kind_label: String,
+    allowed: List[String],
+) -> Result[(), String] {
+    let pn = source.hdata.node(doc, parent)
+    let mut seen: Map[String, bool] = map.new()
+    for k in 0u32 .. pn.count {
+        let cid = source.hdata.child(doc, parent, k)
+        let cn = source.hdata.node(doc, cid)
+        if cn.kind != source.hdata.LABELLED || cn.count != 1 {
+            return Error("\(kind_label): expected labelled field")
+        }
+        let fname = hdata_tok_text(doc, cn.token)
+        if !list.contains(allowed, fname) {
+            return Error("\(kind_label): unknown field `\(fname)`")
+        }
+        if map.contains(seen, fname) {
+            return Error("\(kind_label): duplicate field `\(fname)`")
+        }
+        map.insert(mut seen, take fname, true)
+    }
+    Ok(())
+}
+
+fn parse_layer(doc: source.hdata.Document, nid: source.hdata.NodeId) -> Result[LayerSpec, String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind != source.hdata.CALL || hdata_tok_text(doc, n.token) != "Layer" {
+        return Error("expected Layer(...)")
+    }
+    hdata_check_fields(doc, nid, "Layer", ["name", "members", "allow", "deny", "closed"])?
+    let Some(name_id) = hdata_find_field(doc, nid, "name") else {
+        return Error("Layer: missing required field `name`")
+    }
+    let name = hdata_string_val(doc, name_id)?
+    if string.is_empty(name) {
+        return Error("Layer: `name` must be non-empty")
+    }
+    let members = match hdata_find_field(doc, nid, "members") {
+        Some(mid) => hdata_string_list(doc, mid, false)?,
+        None => [clone(name)],
+    }
+    let (has_allow, allow) = match hdata_find_field(doc, nid, "allow") {
+        Some(aid) => (true, hdata_string_list(doc, aid, false)?),
+        None => (false, list.new()),
+    }
+    let deny = match hdata_find_field(doc, nid, "deny") {
+        Some(did) => hdata_string_list(doc, did, false)?,
+        None => list.new(),
+    }
+    let closed = match hdata_find_field(doc, nid, "closed") {
+        Some(cid) => hdata_bool_val(doc, cid)?,
+        None => false,
+    }
+    Ok(LayerSpec(
+        name: take name,
+        members: take members,
+        allow: take allow,
+        has_allow: has_allow,
+        deny: take deny,
+        closed: closed,
+    ))
+}
+
+fn parse_edge_rule(
+    doc: source.hdata.Document,
+    nid: source.hdata.NodeId,
+) -> Result[EdgeRule, String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind != source.hdata.CALL
+        || (hdata_tok_text(doc, n.token) != "EdgeRule" && hdata_tok_text(doc, n.token) != "Rule") {
+        return Error("expected EdgeRule(...)")
+    }
+    hdata_check_fields(doc, nid, "EdgeRule", ["from", "to", "effect", "reason"])?
+    let Some(from_id) = hdata_find_field(doc, nid, "from") else {
+        return Error("EdgeRule: missing required field `from`")
+    }
+    let Some(to_id) = hdata_find_field(doc, nid, "to") else {
+        return Error("EdgeRule: missing required field `to`")
+    }
+    let from = hdata_string_val(doc, from_id)?
+    let to = hdata_string_val(doc, to_id)?
+    let effect = match hdata_find_field(doc, nid, "effect") {
+        Some(eid) => {
+            let eff_s = ascii_lower(hdata_name_or_string(doc, eid)?)
+            if eff_s == "allow" {
+                AllowEdge
+            } else if eff_s == "deny" {
+                DenyEdge
+            } else {
+                return Error("EdgeRule: invalid effect `\(eff_s)`, expected Allow or Deny")
+            }
+        },
+        None => DenyEdge,
+    }
+    let reason = match hdata_find_field(doc, nid, "reason") {
+        Some(rid) => hdata_string_val(doc, rid)?,
+        None => "",
+    }
+    Ok(EdgeRule(from: take from, to: take to, effect: effect, reason: take reason))
+}
+
+fn parse_capability_wall(
+    doc: source.hdata.Document,
+    nid: source.hdata.NodeId,
+) -> Result[CapabilityWall, String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind != source.hdata.CALL
+        || (
+            hdata_tok_text(doc, n.token) != "CapabilityWall"
+                && hdata_tok_text(doc, n.token) != "Wall"
+        ) {
+        return Error("expected CapabilityWall(...)")
+    }
+    hdata_check_fields(doc, nid, "CapabilityWall", ["target", "forbid", "transitive", "reason"])?
+    let Some(tgt_id) = hdata_find_field(doc, nid, "target") else {
+        return Error("CapabilityWall: missing required field `target`")
+    }
+    let Some(forb_id) = hdata_find_field(doc, nid, "forbid") else {
+        return Error("CapabilityWall: missing required field `forbid`")
+    }
+    let target = hdata_string_val(doc, tgt_id)?
+    let forbid = hdata_string_list(doc, forb_id, true)?
+    let transitive = match hdata_find_field(doc, nid, "transitive") {
+        Some(tid) => hdata_bool_val(doc, tid)?,
+        None => true,
+    }
+    let reason = match hdata_find_field(doc, nid, "reason") {
+        Some(rid) => hdata_string_val(doc, rid)?,
+        None => "",
+    }
+    Ok(CapabilityWall(
+        target: take target,
+        forbid: take forbid,
+        transitive: transitive,
+        reason: take reason,
+    ))
+}
+
+fn parse_waiver(
+    doc: source.hdata.Document,
+    nid: source.hdata.NodeId,
+) -> Result[ArchWaiver, String] {
+    let n = source.hdata.node(doc, nid)
+    if n.kind != source.hdata.CALL || hdata_tok_text(doc, n.token) != "Waiver" {
+        return Error("expected Waiver(...)")
+    }
+    hdata_check_fields(doc, nid, "Waiver", ["kind", "source", "target", "capability", "reason"])?
+    let kind = match hdata_find_field(doc, nid, "kind") {
+        Some(kid) => ascii_lower(hdata_name_or_string(doc, kid)?),
+        None => "*",
+    }
+    let source = match hdata_find_field(doc, nid, "source") {
+        Some(sid) => hdata_string_val(doc, sid)?,
+        None => "*",
+    }
+    let target = match hdata_find_field(doc, nid, "target") {
+        Some(tid) => hdata_string_val(doc, tid)?,
+        None => "*",
+    }
+    let capability = match hdata_find_field(doc, nid, "capability") {
+        Some(cid) => match hdata_unwrap_option(doc, cid)? {
+            Some(inner) => hdata_name_or_string(doc, inner)?,
+            None => "",
+        },
+        None => "",
+    }
+    let reason = match hdata_find_field(doc, nid, "reason") {
+        Some(rid) => hdata_string_val(doc, rid)?,
+        None => "",
+    }
+    Ok(ArchWaiver(
+        kind: take kind,
+        source: take source,
+        target: take target,
+        capability: take capability,
+        reason: take reason,
+    ))
+}
+
+fn parse_arch_node(
+    doc: source.hdata.Document,
+    nid: source.hdata.NodeId,
+) -> Result[ArchConfig, String] {
+    hdata_check_fields(
+        doc,
+        nid,
+        "Arch",
+        ["forbid_cycles", "forbid_module_cycles", "layers", "rules", "capability_walls", "waivers"],
+    )?
+    let forbid_cycles = match hdata_find_field(doc, nid, "forbid_cycles") {
+        Some(fid) => hdata_bool_val(doc, fid)?,
+        None => true,
+    }
+    let forbid_module_cycles = match hdata_find_field(doc, nid, "forbid_module_cycles") {
+        Some(fid) => hdata_bool_val(doc, fid)?,
+        None => false,
+    }
+    let mut layers: List[LayerSpec] = list.new()
+    if let Some(lid) = hdata_find_field(doc, nid, "layers") {
+        let ln = source.hdata.node(doc, lid)
+        if ln.kind != source.hdata.LIST {
+            return Error("Arch.layers: expected list")
+        }
+        let mut seen_layer: Map[String, bool] = map.new()
+        for k in 0u32 .. ln.count {
+            let layer = parse_layer(doc, source.hdata.child(doc, lid, k))?
+            if map.contains(seen_layer, layer.name) {
+                return Error("Arch.layers: duplicate layer `\(layer.name)`")
+            }
+            map.insert(mut seen_layer, clone(layer.name), true)
+            list.push(mut layers, take layer)
+        }
+    }
+    let mut rules: List[EdgeRule] = list.new()
+    if let Some(rid) = hdata_find_field(doc, nid, "rules") {
+        let rn = source.hdata.node(doc, rid)
+        if rn.kind != source.hdata.LIST {
+            return Error("Arch.rules: expected list")
+        }
+        for k in 0u32 .. rn.count {
+            list.push(mut rules, parse_edge_rule(doc, source.hdata.child(doc, rid, k))?)
+        }
+    }
+    let mut walls: List[CapabilityWall] = list.new()
+    if let Some(wid) = hdata_find_field(doc, nid, "capability_walls") {
+        let wn = source.hdata.node(doc, wid)
+        if wn.kind != source.hdata.LIST {
+            return Error("Arch.capability_walls: expected list")
+        }
+        for k in 0u32 .. wn.count {
+            list.push(mut walls, parse_capability_wall(doc, source.hdata.child(doc, wid, k))?)
+        }
+    }
+    let mut waivers: List[ArchWaiver] = list.new()
+    if let Some(vid) = hdata_find_field(doc, nid, "waivers") {
+        let vn = source.hdata.node(doc, vid)
+        if vn.kind != source.hdata.LIST {
+            return Error("Arch.waivers: expected list")
+        }
+        for k in 0u32 .. vn.count {
+            list.push(mut waivers, parse_waiver(doc, source.hdata.child(doc, vid, k))?)
+        }
+    }
+    Ok(ArchConfig(
+        forbid_cycles: forbid_cycles,
+        forbid_module_cycles: forbid_module_cycles,
+        layers: take layers,
+        rules: take rules,
+        capability_walls: take walls,
+        waivers: take waivers,
+    ))
+}
+
+fn root_type_name(doc: source.hdata.Document) -> String {
+    let root = source.hdata.node(doc, source.hdata.root())
+    if root.kind != source.hdata.ROOT || root.token.index == source.hdata.NONE {
+        return ""
+    }
+    let t_idx: u64 = int.widen(root.token.index) + 2
+    if t_idx >= list.len(doc.tokens) {
+        return ""
+    }
+    hdata_tok_text(doc, source.lex.TokenId(index: int.narrow(t_idx)))
+}
+
+pub fn parse_arch_config(raw: Bytes, label: String) -> Result[Option[ArchConfig], String] {
+    let doc = source.hdata.read(clone(raw), source.hdata.limits())
+        ?=> |r| source.hdata.format_refusal(label, raw, r)
+    let rtype = root_type_name(doc)
+    if rtype == "Arch" || rtype == "Rules" {
+        return Ok(Some(parse_arch_node(doc, source.hdata.root())?))
+    }
+    if rtype == "Workspace" || rtype == "Package" {
+        let Some(arch_field) = hdata_find_field(doc, source.hdata.root(), "arch") else {
+            return Ok(None)
+        }
+        let Some(inner) = hdata_unwrap_option(doc, arch_field)? else {
+            return Ok(None)
+        }
+        let n = source.hdata.node(doc, inner)
+        if n.kind != source.hdata.CALL
+            || (hdata_tok_text(doc, n.token) != "Arch" && hdata_tok_text(doc, n.token) != "Rules") {
+            return Error("\(label): arch field must be Arch(...)")
+        }
+        return Ok(Some(parse_arch_node(doc, inner)?))
+    }
+    Error("\(label): expected arch_v1.Arch, pkg_v1.Workspace, or pkg_v1.Package")
+}
+
+pub fn extract_manifest_program_grants(raw: Bytes) -> List[String] {
+    let Ok(doc) = source.hdata.read(clone(raw), source.hdata.limits()) else {
+        return list.new()
+    }
+    let rtype = root_type_name(doc)
+    if rtype != "Package" {
+        return list.new()
+    }
+    let Some(prog_field) = hdata_find_field(doc, source.hdata.root(), "program") else {
+        return list.new()
+    }
+    let Ok(Some(prog_node)) = hdata_unwrap_option(doc, prog_field) else {
+        return list.new()
+    }
+    let Some(grants_field) = hdata_find_field(doc, prog_node, "grants") else {
+        return list.new()
+    }
+    let gn = source.hdata.node(doc, grants_field)
+    if gn.kind != source.hdata.LIST {
+        return list.new()
+    }
+    let mut out: List[String] = list.new()
+    let mut seen: Map[String, bool] = map.new()
+    for k in 0u32 .. gn.count {
+        let cid = source.hdata.child(doc, grants_field, k)
+        let item = source.hdata.node(doc, cid)
+        let name = if item.kind == source.hdata.NAME || item.kind == source.hdata.CALL {
+            hdata_tok_text(doc, item.token)
+        } else if item.kind == source.hdata.LITERAL {
+            match hdata_string_val(doc, cid) {
+                Ok(take s) => take s,
+                Error(_) => "",
+            }
+        } else {
+            ""
+        }
+        if !string.is_empty(name) && !map.contains(seen, name) {
+            map.insert(mut seen, clone(name), true)
+            list.push(mut out, take name)
+        }
+    }
+    take out
+}
+
+fn syn_tok_text(m: source.syntax.Module, t: u32) -> String {
+    if t == source.syntax.NO_TOKEN {
+        return ""
+    }
+    let idx: u64 = int.widen(t)
+    if idx >= list.len(m.tokens) {
+        return ""
+    }
+    let sp = source.lex.span_of(m.tokens[idx])
+    let start: u64 = int.widen(sp.start)
+    let end = source.lex.end(sp)
+    if end <= list.len(m.source) && start <= end {
+        match string.from_utf8(clone(list.slice(m.source, start, end))) {
+            Ok(take s) => take s,
+            Error(_) => "",
+        }
+    } else {
+        ""
+    }
+}
+
+fn field_chain_prefix(
+    m: source.syntax.Module,
+    id: source.syntax.ExprId,
+    depth: u64,
+) -> Option[String] {
+    if depth > 16 {
+        return None
+    }
+    match source.syntax.expr(m, id) {
+        Name(token: tok) => Some(syn_tok_text(m, tok)),
+        Field(base: base, name: name) => match field_chain_prefix(m, base, depth + 1) {
+            Some(prefix) => Some("\(prefix).\(syn_tok_text(m, name))"),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn extract_syntactic_module_edges(units: List[(String, Bytes)]) -> List[ModuleEdge] {
+    let mut known: Map[String, bool] = map.new()
+    for (mod_name, _) in units {
+        if !string.is_empty(mod_name) {
+            map.insert(mut known, clone(mod_name), true)
+        }
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let mut out: List[ModuleEdge] = list.new()
+    for (mod_name, raw) in units {
+        if string.is_empty(mod_name) {
+            continue
+        }
+        let Ok(m) = source.syntax.read(clone(raw), 16777216u64) else {
+            continue
+        }
+        let ecount = source.syntax.expr_count(m)
+        for ei in 0u64 .. ecount {
+            let id = source.syntax.ExprId(index: int.narrow(ei))
+            if let Field(base: base, ..) = source.syntax.expr(m, id) {
+                if let Some(prefix) = field_chain_prefix(m, base, 0) {
+                    if prefix != mod_name && map.contains(known, prefix) {
+                        let key = "\(mod_name)->\(prefix)"
+                        if !map.contains(seen, key) {
+                            map.insert(mut seen, take key, true)
+                            list.push(
+                                mut out,
+                                ModuleEdge(source: clone(mod_name), target: take prefix),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        let tcount = list.len(m.types)
+        for ti in 0u64 .. tcount {
+            let tid = source.syntax.TypeId(index: int.narrow(ti), anchor: source.syntax.NO_TOKEN)
+            if let Qualified(
+                module: module_tok,
+                name: name_tok,
+                ..,
+            ) = source.syntax.type_expr_of(m, tid) {
+                let lo: u64 = int.widen(module_tok)
+                let hi: u64 = int.widen(name_tok)
+                if hi >= lo + 2 && hi < list.len(m.tokens) {
+                    let mut prefix = string.new()
+                    for k in lo .. hi - 1 {
+                        let tk: u32 = int.narrow(k)
+                        string.push(mut prefix, syn_tok_text(m, tk))
+                    }
+                    if prefix != mod_name && map.contains(known, prefix) {
+                        let key = "\(mod_name)->\(prefix)"
+                        if !map.contains(seen, key) {
+                            map.insert(mut seen, take key, true)
+                            list.push(
+                                mut out,
+                                ModuleEdge(source: clone(mod_name), target: take prefix),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn ascii_lower(s: String) -> String {
+    let raw = string.as_bytes(s)
+    let mut out: Bytes = list.with_capacity(list.len(raw))
+    for b in raw {
+        if b >= b'A' && b <= b'Z' {
+            list.push(mut out, b + 32u8)
+        } else {
+            list.push(mut out, b)
+        }
+    }
+    match string.from_utf8(take out) {
+        Ok(take res) => take res,
+        Error(_) => clone(s),
+    }
+}
+
+pub fn glob_match(pattern: String, text: String) -> bool {
+    if pattern == "*" || pattern == text {
+        return true
+    }
+    let pb = string.as_bytes(pattern)
+    let tb = string.as_bytes(text)
+    let pn = list.len(pb)
+    let tn = list.len(tb)
+    let mut pi = 0u64
+    let mut ti = 0u64
+    let mut star_pi: Option[u64] = None
+    let mut star_ti = 0u64
+    while ti < tn {
+        if pi < pn && (pb[pi] == b'?' || pb[pi] == tb[ti]) {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pb[pi] == b'*' {
+            star_pi = Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pb[pi] == b'*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+fn pattern_matches_list(patterns: List[String], candidates: List[String]) -> bool {
+    for pat in patterns {
+        for cand in candidates {
+            if !string.is_empty(cand) && glob_match(pat, cand) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn package_candidates(p: ArchPackage, layer_name: Option[String]) -> List[String] {
+    let mut out: List[String] = list.new()
+    if let Some(ln) = layer_name {
+        list.push(mut out, clone(ln))
+    }
+    if !string.is_empty(p.dir) {
+        list.push(mut out, clone(p.dir))
+    }
+    if !string.is_empty(p.name) {
+        list.push(mut out, clone(p.name))
+    }
+    if !string.is_empty(p.id) {
+        list.push(mut out, clone(p.id))
+    }
+    take out
+}
+
+fn package_key(p: ArchPackage) -> String {
+    if !string.is_empty(p.dir) {
+        clone(p.dir)
+    } else if !string.is_empty(p.name) {
+        clone(p.name)
+    } else {
+        clone(p.id)
+    }
+}
+
+fn resolve_layer_index(p: ArchPackage, layers: List[LayerSpec]) -> Option[u64] {
+    let cands = package_candidates(p, None)
+    for i in 0u64 .. list.len(layers) {
+        if pattern_matches_list(layers[i].members, cands) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+pub fn cap_matches(forbidden: String, actual: String) -> bool {
+    let f = ascii_lower(forbidden)
+    let a = ascii_lower(actual)
+    if f == "*" || f == a {
+        return true
+    }
+    if (f == "fs" || f == "filesystem") && (a == "dir" || a == "fs") {
+        return true
+    }
+    if f == "exec" && (a == "exec" || a == "hostexec") {
+        return true
+    }
+    false
+}
+
+fn lookup_pkg_index(
+    key_to_idx: Map[String, u64],
+    name_to_idx: Map[String, u64],
+    id_to_idx: Map[String, u64],
+    dep: String,
+) -> Option[u64] {
+    if let Some(i) = option.copied(map.get(key_to_idx, dep)) {
+        return Some(i)
+    }
+    if let Some(i) = option.copied(map.get(name_to_idx, dep)) {
+        return Some(i)
+    }
+    option.copied(map.get(id_to_idx, dep))
+}
+
+fn sort_packages(mut pkgs: List[ArchPackage]) {
+    let n = list.len(pkgs)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 && package_key(pkgs[j - 1]) > package_key(pkgs[j]) {
+            let tmp = clone(pkgs[j - 1])
+            pkgs[j - 1] = clone(pkgs[j])
+            pkgs[j] = take tmp
+            j -= 1
+        }
+    }
+}
+
+type TarjanState {
+    next_index: u64,
+    indices: List[Option[u64]],
+    lowlink: List[u64],
+    on_stack: List[bool],
+    stack: List[u64],
+    sccs: List[List[u64]],
+}
+
+fn tarjan_visit(v: u64, adj: List[List[u64]], mut st: TarjanState) {
+    let idx = st.next_index
+    st.next_index += 1
+    st.indices[v] = Some(idx)
+    st.lowlink[v] = idx
+    st.on_stack[v] = true
+    list.push(mut st.stack, v)
+    for w in adj[v] {
+        match st.indices[w] {
+            None => {
+                tarjan_visit(w, adj, mut st)
+                if st.lowlink[w] < st.lowlink[v] {
+                    st.lowlink[v] = st.lowlink[w]
+                }
+            },
+            Some(wi) => {
+                if st.on_stack[w] && wi < st.lowlink[v] {
+                    st.lowlink[v] = wi
+                }
+            },
+        }
+    }
+    if st.lowlink[v] == idx {
+        let mut comp: List[u64] = list.new()
+        while let Some(w) = list.pop(mut st.stack) {
+            st.on_stack[w] = false
+            list.push(mut comp, w)
+            if w == v {
+                break
+            }
+        }
+        list.push(mut st.sccs, take comp)
+    }
+}
+
+fn find_shortest_cycle_in_scc(
+    scc: List[u64],
+    adj: List[List[u64]],
+    names: List[String],
+) -> List[String] {
+    let mut in_scc: Map[u64, bool] = map.new()
+    let mut start = scc[0]
+    for node in scc {
+        map.insert(mut in_scc, node, true)
+        if names[node] < names[start] {
+            start = node
+        }
+    }
+    let n = list.len(names)
+    let mut parent: List[Option[u64]] = list.new()
+    let mut visited: List[bool] = list.new()
+    for _ in 0u64 .. n {
+        list.push(mut parent, None)
+        list.push(mut visited, false)
+    }
+    let mut queue: List[u64] = list.new()
+    for nb in adj[start] {
+        if !map.contains(in_scc, nb) {
+            continue
+        }
+        if nb == start {
+            return [clone(names[start]), clone(names[start])]
+        }
+        if !visited[nb] {
+            visited[nb] = true
+            parent[nb] = Some(start)
+            list.push(mut queue, nb)
+        }
+    }
+    let mut head = 0u64
+    let mut hit: Option[u64] = None
+    while head < list.len(queue) && option.is_none(hit) {
+        let cur = queue[head]
+        head += 1
+        for nb in adj[cur] {
+            if !map.contains(in_scc, nb) {
+                continue
+            }
+            if nb == start {
+                hit = Some(cur)
+                break
+            }
+            if !visited[nb] {
+                visited[nb] = true
+                parent[nb] = Some(cur)
+                list.push(mut queue, nb)
+            }
+        }
+    }
+    let Some(last) = hit else {
+        let mut fallback: List[String] = list.new()
+        for node in scc {
+            list.push(mut fallback, clone(names[node]))
+        }
+        list.sort_ordered(mut fallback)
+        if !list.is_empty(fallback) {
+            let head_fb = clone(fallback[0])
+            list.push(mut fallback, take head_fb)
+        }
+        return take fallback
+    }
+    let mut rev: List[String] = [clone(names[start])]
+    let mut cur = last
+    loop {
+        list.push(mut rev, clone(names[cur]))
+        if cur == start {
+            break
+        }
+        let Some(p) = parent[cur] else {
+            break
+        }
+        cur = p
+    }
+    let mut chain: List[String] = list.with_capacity(list.len(rev))
+    let mut i = list.len(rev)
+    while i > 0 {
+        i -= 1
+        list.push(mut chain, clone(rev[i]))
+    }
+    take chain
+}
+
+fn detect_cycles(
+    names: List[String],
+    adj: List[List[u64]],
+    kind: ViolationKind,
+    label: String,
+    mut out: List[ArchViolation],
+) {
+    let n = list.len(names)
+    if n == 0 {
+        return
+    }
+    let mut indices: List[Option[u64]] = list.new()
+    let mut lowlink: List[u64] = list.new()
+    let mut on_stack: List[bool] = list.new()
+    for _ in 0u64 .. n {
+        list.push(mut indices, None)
+        list.push(mut lowlink, 0)
+        list.push(mut on_stack, false)
+    }
+    let mut st = TarjanState(
+        next_index: 0,
+        indices: take indices,
+        lowlink: take lowlink,
+        on_stack: take on_stack,
+        stack: list.new(),
+        sccs: list.new(),
+    )
+    for v in 0u64 .. n {
+        if option.is_none(st.indices[v]) {
+            tarjan_visit(v, adj, mut st)
+        }
+    }
+    for comp in st.sccs {
+        let is_cycle = if list.len(comp) > 1 {
+            true
+        } else if list.len(comp) == 1 {
+            list.contains(adj[comp[0]], comp[0])
+        } else {
+            false
+        }
+        if !is_cycle {
+            continue
+        }
+        let chain = find_shortest_cycle_in_scc(comp, adj, names)
+        let start = if !list.is_empty(chain) {
+            clone(chain[0])
+        } else {
+            ""
+        }
+        let mut chain_str = string.new()
+        string.join(mut chain_str, chain, " -> ")
+        list.push(
+            mut out,
+            ArchViolation(
+                kind: kind,
+                source: clone(start),
+                target: take start,
+                capability: None,
+                chain: take chain,
+                rule: "forbid_cycles",
+                message: "\(label) dependency cycle: \(chain_str)",
+            ),
+        )
+    }
+}
+
+fn find_witness_for_cap(witnesses: List[(String, String)], cap: String) -> Option[String] {
+    let low = ascii_lower(cap)
+    for (k, path) in witnesses {
+        if ascii_lower(k) == low && !string.is_empty(path) {
+            return Some(clone(path))
+        }
+    }
+    None
+}
+
+fn check_capability_walls(
+    pkgs: List[ArchPackage],
+    keys: List[String],
+    adj: List[List[u64]],
+    layer_idx: List[Option[u64]],
+    config: ArchConfig,
+    mut out: List[ArchViolation],
+) {
+    let n = list.len(pkgs)
+    for wall in config.capability_walls {
+        for start in 0u64 .. n {
+            let lname = match layer_idx[start] {
+                Some(li) => Some(clone(config.layers[li].name)),
+                None => None,
+            }
+            let cands = package_candidates(pkgs[start], lname)
+            if !pattern_matches_list([clone(wall.target)], cands) {
+                continue
+            }
+            let mut visited: List[bool] = list.new()
+            let mut parent: List[Option[u64]] = list.new()
+            for _ in 0u64 .. n {
+                list.push(mut visited, false)
+                list.push(mut parent, None)
+            }
+            visited[start] = true
+            let mut queue: List[u64] = [start]
+            let mut reported_caps: Map[String, bool] = map.new()
+            let mut head = 0u64
+            while head < list.len(queue) {
+                let u = queue[head]
+                head += 1
+                let mut rev_chain: List[String] = list.new()
+                let mut cur = u
+                loop {
+                    list.push(mut rev_chain, clone(keys[cur]))
+                    if cur == start {
+                        break
+                    }
+                    let Some(p) = parent[cur] else {
+                        break
+                    }
+                    cur = p
+                }
+                let mut chain: List[String] = list.with_capacity(list.len(rev_chain))
+                let mut ri = list.len(rev_chain)
+                while ri > 0 {
+                    ri -= 1
+                    list.push(mut chain, clone(rev_chain[ri]))
+                }
+
+                let mut caps_here = clone(pkgs[u].direct_capabilities)
+                list.sort_ordered(mut caps_here)
+                for cap in caps_here {
+                    let cap_norm = ascii_lower(cap)
+                    if map.contains(reported_caps, cap_norm) {
+                        continue
+                    }
+                    let mut matched_forbid: Option[String] = None
+                    for fc in wall.forbid {
+                        if cap_matches(fc, cap) {
+                            matched_forbid = Some(clone(fc))
+                            break
+                        }
+                    }
+                    let Some(fc) = matched_forbid else {
+                        continue
+                    }
+                    map.insert(mut reported_caps, take cap_norm, true)
+                    let mut chain_str = string.new()
+                    string.join(mut chain_str, chain, " -> ")
+                    let witness_note = match find_witness_for_cap(
+                        pkgs[u].capability_witnesses,
+                        cap,
+                    ) {
+                        Some(w) => " [witness: \(w)]",
+                        None => "",
+                    }
+                    let reason_note = if !string.is_empty(wall.reason) {
+                        " (\(wall.reason))"
+                    } else {
+                        ""
+                    }
+                    let via_note = if list.len(chain) > 1 {
+                        " transitively via \(chain_str)"
+                    } else {
+                        " directly"
+                    }
+                    list.push(
+                        mut out,
+                        ArchViolation(
+                            kind: CapabilityWallViolation,
+                            source: clone(keys[start]),
+                            target: clone(keys[u]),
+                            capability: Some(clone(cap)),
+                            chain: clone(chain),
+                            rule: "capability_wall:\(wall.target):\(fc)",
+                            message: "\(keys[start]) requires forbidden capability `\(cap)`\(via_note) (wall on `\(wall.target)` forbids `\(fc)`)\(witness_note)\(reason_note)",
+                        ),
+                    )
+                }
+
+                if wall.transitive {
+                    for (edge_tgt, grants) in pkgs[u].dep_edge_grants {
+                        let mut sorted_grants = clone(grants)
+                        list.sort_ordered(mut sorted_grants)
+                        for cap in sorted_grants {
+                            let cap_norm = ascii_lower(cap)
+                            if map.contains(reported_caps, cap_norm) {
+                                continue
+                            }
+                            let mut matched_forbid: Option[String] = None
+                            for fc in wall.forbid {
+                                if cap_matches(fc, cap) {
+                                    matched_forbid = Some(clone(fc))
+                                    break
+                                }
+                            }
+                            let Some(fc) = matched_forbid else {
+                                continue
+                            }
+                            map.insert(mut reported_caps, take cap_norm, true)
+                            let mut edge_chain = clone(chain)
+                            list.push(mut edge_chain, clone(edge_tgt))
+                            let mut chain_str = string.new()
+                            string.join(mut chain_str, edge_chain, " -> ")
+                            let reason_note = if !string.is_empty(wall.reason) {
+                                " (\(wall.reason))"
+                            } else {
+                                ""
+                            }
+                            list.push(
+                                mut out,
+                                ArchViolation(
+                                    kind: CapabilityWallViolation,
+                                    source: clone(keys[start]),
+                                    target: clone(edge_tgt),
+                                    capability: Some(clone(cap)),
+                                    chain: take edge_chain,
+                                    rule: "capability_wall:\(wall.target):\(fc)",
+                                    message: "\(keys[start]) grants forbidden capability `\(cap)` transitively via \(chain_str) (wall on `\(wall.target)` forbids `\(fc)`)\(reason_note)",
+                                ),
+                            )
+                        }
+                    }
+                    for nb in adj[u] {
+                        if !visited[nb] {
+                            visited[nb] = true
+                            parent[nb] = Some(u)
+                            list.push(mut queue, nb)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_layer_and_edge_rules(
+    pkgs: List[ArchPackage],
+    keys: List[String],
+    adj: List[List[u64]],
+    layer_idx: List[Option[u64]],
+    config: ArchConfig,
+    module_edges: List[ModuleEdge],
+    mut out: List[ArchViolation],
+) {
+    let n = list.len(pkgs)
+    for si in 0u64 .. n {
+        let s_lname = match layer_idx[si] {
+            Some(li) => Some(clone(config.layers[li].name)),
+            None => None,
+        }
+        let s_cands = package_candidates(pkgs[si], clone(s_lname))
+        for di in adj[si] {
+            if di == si {
+                continue
+            }
+            let d_lname = match layer_idx[di] {
+                Some(li) => Some(clone(config.layers[li].name)),
+                None => None,
+            }
+            let d_cands = package_candidates(pkgs[di], clone(d_lname))
+
+            let mut explicit_allow = false
+            let mut explicit_deny: Option[EdgeRule] = None
+            for r in config.rules {
+                if pattern_matches_list([clone(r.from)], s_cands)
+                    && pattern_matches_list([clone(r.to)], d_cands) {
+                    match r.effect {
+                        AllowEdge => {
+                            explicit_allow = true
+                        },
+                        DenyEdge => {
+                            if option.is_none(explicit_deny) {
+                                explicit_deny = Some(clone(r))
+                            }
+                        },
+                    }
+                }
+            }
+            if let Some(dr) = take explicit_deny {
+                let reason_note = if !string.is_empty(dr.reason) {
+                    " (\(dr.reason))"
+                } else {
+                    ""
+                }
+                list.push(
+                    mut out,
+                    ArchViolation(
+                        kind: RuleDeny,
+                        source: clone(keys[si]),
+                        target: clone(keys[di]),
+                        capability: None,
+                        chain: [clone(keys[si]), clone(keys[di])],
+                        rule: "rule:\(dr.from)->\(dr.to)",
+                        message: "forbidden dependency \(keys[si]) -> \(keys[di]) (matches deny rule `\(dr.from)` -> `\(dr.to)`)\(reason_note)",
+                    ),
+                )
+                continue
+            }
+
+            let Some(sli) = layer_idx[si] else {
+                continue
+            }
+            let sl = view config.layers[sli]
+            if pattern_matches_list(sl.deny, d_cands) {
+                list.push(
+                    mut out,
+                    ArchViolation(
+                        kind: LayerDeny,
+                        source: clone(keys[si]),
+                        target: clone(keys[di]),
+                        capability: None,
+                        chain: [clone(keys[si]), clone(keys[di])],
+                        rule: "layer:\(sl.name):deny",
+                        message: "layer `\(sl.name)` denies dependency \(keys[si]) -> \(keys[di])",
+                    ),
+                )
+                continue
+            }
+            if layer_idx[di] == Some(sli) {
+                continue
+            }
+            if explicit_allow {
+                continue
+            }
+            if sl.has_allow {
+                if !pattern_matches_list(sl.allow, d_cands) {
+                    let dst_desc = match view d_lname {
+                        Some(dn) => "layer `\(dn)` (\(keys[di]))",
+                        None => "unlayered member `\(keys[di])`",
+                    }
+                    list.push(
+                        mut out,
+                        ArchViolation(
+                            kind: LayerNotAllowed,
+                            source: clone(keys[si]),
+                            target: clone(keys[di]),
+                            capability: None,
+                            chain: [clone(keys[si]), clone(keys[di])],
+                            rule: "layer:\(sl.name):allow",
+                            message: "layer `\(sl.name)` (\(keys[si])) is not allowed to depend on \(dst_desc)",
+                        ),
+                    )
+                }
+                continue
+            }
+            match layer_idx[di] {
+                Some(dli) => {
+                    if dli < sli {
+                        let dname = view config.layers[dli].name
+                        list.push(
+                            mut out,
+                            ArchViolation(
+                                kind: LayerOrder,
+                                source: clone(keys[si]),
+                                target: clone(keys[di]),
+                                capability: None,
+                                chain: [clone(keys[si]), clone(keys[di])],
+                                rule: "layer:\(sl.name):order",
+                                message: "lower layer `\(sl.name)` (\(keys[si])) cannot depend on higher layer `\(dname)` (\(keys[di]))",
+                            ),
+                        )
+                    } else if sli + 1 < dli {
+                        for mid in sli + 1 .. dli {
+                            if config.layers[mid].closed {
+                                let mname = view config.layers[mid].name
+                                let dname = view config.layers[dli].name
+                                list.push(
+                                    mut out,
+                                    ArchViolation(
+                                        kind: LayerClosed,
+                                        source: clone(keys[si]),
+                                        target: clone(keys[di]),
+                                        capability: None,
+                                        chain: [clone(keys[si]), clone(keys[di])],
+                                        rule: "layer:\(mname):closed",
+                                        message: "layer `\(sl.name)` (\(keys[si])) cannot bypass closed layer `\(mname)` to depend on layer `\(dname)` (\(keys[di]))",
+                                    ),
+                                )
+                                break
+                            }
+                        }
+                    }
+                },
+                None => {
+                    if sl.closed {
+                        list.push(
+                            mut out,
+                            ArchViolation(
+                                kind: LayerClosed,
+                                source: clone(keys[si]),
+                                target: clone(keys[di]),
+                                capability: None,
+                                chain: [clone(keys[si]), clone(keys[di])],
+                                rule: "layer:\(sl.name):closed",
+                                message: "closed layer `\(sl.name)` (\(keys[si])) cannot depend on unlayered member `\(keys[di])`",
+                            ),
+                        )
+                    }
+                },
+            }
+        }
+    }
+
+    for me in module_edges {
+        if me.source == me.target {
+            continue
+        }
+        for r in config.rules {
+            if r.effect == DenyEdge
+                && glob_match(r.from, me.source)
+                && glob_match(r.to, me.target) {
+                let reason_note = if !string.is_empty(r.reason) {
+                    " (\(r.reason))"
+                } else {
+                    ""
+                }
+                list.push(
+                    mut out,
+                    ArchViolation(
+                        kind: RuleDeny,
+                        source: clone(me.source),
+                        target: clone(me.target),
+                        capability: None,
+                        chain: [clone(me.source), clone(me.target)],
+                        rule: "rule:\(r.from)->\(r.to)",
+                        message: "forbidden module dependency \(me.source) -> \(me.target) (matches deny rule `\(r.from)` -> `\(r.to)`)\(reason_note)",
+                    ),
+                )
+                break
+            }
+        }
+    }
+}
+
+pub fn violation_kind_label(kind: ViolationKind) -> String {
+    match kind {
+        LayerDeny => "layer_deny",
+        LayerNotAllowed => "layer_not_allowed",
+        LayerOrder => "layer_order",
+        LayerClosed => "layer_closed",
+        RuleDeny => "rule_deny",
+        CycleViolation => "cycle",
+        ModuleCycleViolation => "module_cycle",
+        CapabilityWallViolation => "capability_wall",
+        StaleWaiver => "stale_waiver",
+    }
+}
+
+fn waiver_kind_matches(wkind: String, vkind: ViolationKind) -> bool {
+    let k = ascii_lower(wkind)
+    if string.is_empty(k) || k == "*" {
+        return vkind != StaleWaiver
+    }
+    match vkind {
+        LayerDeny => k == "layer" || k == "layer_deny",
+        LayerNotAllowed => k == "layer" || k == "layer_not_allowed",
+        LayerOrder => k == "layer" || k == "layer_order",
+        LayerClosed => k == "layer" || k == "layer_closed",
+        RuleDeny => k == "rule" || k == "rule_deny" || k == "layer",
+        CycleViolation => k == "cycle",
+        ModuleCycleViolation => k == "cycle" || k == "module_cycle",
+        CapabilityWallViolation => k == "capability" || k == "capability_wall",
+        StaleWaiver => false,
+    }
+}
+
+fn waiver_matches(w: ArchWaiver, v: ArchViolation, pkg_layer_by_key: Map[String, String]) -> bool {
+    if !waiver_kind_matches(w.kind, v.kind) {
+        return false
+    }
+    if !string.is_empty(w.source) && w.source != "*" {
+        let mut src_ok = glob_match(w.source, v.source)
+        if !src_ok {
+            if let Some(ln) = map.get(pkg_layer_by_key, v.source) {
+                src_ok = glob_match(w.source, ln)
+            }
+        }
+        if !src_ok {
+            return false
+        }
+    }
+    if !string.is_empty(w.target) && w.target != "*" {
+        let mut tgt_ok = glob_match(w.target, v.target)
+        if !tgt_ok {
+            if let Some(ln) = map.get(pkg_layer_by_key, v.target) {
+                tgt_ok = glob_match(w.target, ln)
+            }
+        }
+        if !tgt_ok {
+            for node in v.chain {
+                if glob_match(w.target, node) {
+                    tgt_ok = true
+                    break
+                }
+            }
+        }
+        if !tgt_ok {
+            return false
+        }
+    }
+    match view v.capability {
+        Some(cap) => {
+            if !string.is_empty(w.capability) && w.capability != "*" {
+                if !cap_matches(w.capability, cap) {
+                    return false
+                }
+            }
+        },
+        None => {
+            if !string.is_empty(w.capability) && w.capability != "*" {
+                return false
+            }
+        },
+    }
+    true
+}
+
+fn sort_violations(mut vs: List[ArchViolation]) {
+    let n = list.len(vs)
+    for i in 1u64 .. n {
+        let mut j = i
+        while j > 0 {
+            let a = view vs[j - 1]
+            let b = view vs[j]
+            let ak = violation_kind_label(a.kind)
+            let bk = violation_kind_label(b.kind)
+            let swap = if ak != bk {
+                ak > bk
+            } else if a.source != b.source {
+                a.source > b.source
+            } else if a.target != b.target {
+                a.target > b.target
+            } else {
+                a.message > b.message
+            }
+            if !swap {
+                break
+            }
+            let tmp = clone(vs[j - 1])
+            vs[j - 1] = clone(vs[j])
+            vs[j] = take tmp
+            j -= 1
+        }
+    }
+}
+
+pub fn check_architecture(
+    graph: ArchGraph,
+    config: ArchConfig,
+    config_path: Option[String],
+) -> ArchReport {
+    let mut pkgs = clone(graph.packages)
+    sort_packages(mut pkgs)
+    let n = list.len(pkgs)
+    let mut keys: List[String] = list.with_capacity(n)
+    let mut key_to_idx: Map[String, u64] = map.new()
+    let mut name_to_idx: Map[String, u64] = map.new()
+    let mut id_to_idx: Map[String, u64] = map.new()
+    let mut layer_idx: List[Option[u64]] = list.with_capacity(n)
+    let mut pkg_layer_by_key: Map[String, String] = map.new()
+    for i in 0u64 .. n {
+        let k = package_key(pkgs[i])
+        map.insert(mut key_to_idx, clone(k), i)
+        if !string.is_empty(pkgs[i].name) {
+            map.insert(mut name_to_idx, clone(pkgs[i].name), i)
+        }
+        if !string.is_empty(pkgs[i].id) {
+            map.insert(mut id_to_idx, clone(pkgs[i].id), i)
+        }
+        let li = resolve_layer_index(pkgs[i], config.layers)
+        if let Some(l) = li {
+            map.insert(mut pkg_layer_by_key, clone(k), clone(config.layers[l].name))
+        }
+        list.push(mut keys, take k)
+        list.push(mut layer_idx, li)
+    }
+
+    let mut adj: List[List[u64]] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let mut nbs: List[u64] = list.new()
+        for dep in pkgs[i].deps {
+            if let Some(di) = lookup_pkg_index(key_to_idx, name_to_idx, id_to_idx, dep) {
+                if !list.contains(nbs, di) {
+                    list.push(mut nbs, di)
+                }
+            }
+        }
+        list.sort_ordered(mut nbs)
+        list.push(mut adj, take nbs)
+    }
+
+    let mut raw: List[ArchViolation] = list.new()
+    if config.forbid_cycles {
+        detect_cycles(keys, adj, CycleViolation, "package", mut raw)
+    }
+    if config.forbid_module_cycles && !list.is_empty(graph.module_edges) {
+        let mut mod_names: List[String] = list.new()
+        let mut mod_to_idx: Map[String, u64] = map.new()
+        for me in graph.module_edges {
+            if !map.contains(mod_to_idx, me.source) {
+                map.insert(mut mod_to_idx, clone(me.source), list.len(mod_names))
+                list.push(mut mod_names, clone(me.source))
+            }
+            if !map.contains(mod_to_idx, me.target) {
+                map.insert(mut mod_to_idx, clone(me.target), list.len(mod_names))
+                list.push(mut mod_names, clone(me.target))
+            }
+        }
+        list.sort_ordered(mut mod_names)
+        let mut sorted_mod_idx: Map[String, u64] = map.new()
+        let mut mod_adj: List[List[u64]] = list.with_capacity(list.len(mod_names))
+        for i in 0u64 .. list.len(mod_names) {
+            map.insert(mut sorted_mod_idx, clone(mod_names[i]), i)
+            list.push(mut mod_adj, list.new())
+        }
+        for me in graph.module_edges {
+            if let (
+                Some(si),
+                Some(ti),
+            ) = (
+                option.copied(map.get(sorted_mod_idx, me.source)),
+                option.copied(map.get(sorted_mod_idx, me.target)),
+            ) {
+                if !list.contains(mod_adj[si], ti) {
+                    list.push(mut mod_adj[si], ti)
+                }
+            }
+        }
+        for i in 0u64 .. list.len(mod_adj) {
+            list.sort_ordered(mut mod_adj[i])
+        }
+        detect_cycles(mod_names, mod_adj, ModuleCycleViolation, "module", mut raw)
+    }
+    check_layer_and_edge_rules(pkgs, keys, adj, layer_idx, config, graph.module_edges, mut raw)
+    check_capability_walls(pkgs, keys, adj, layer_idx, config, mut raw)
+    sort_violations(mut raw)
+
+    let mut waiver_used: List[bool] = list.new()
+    for _ in 0u64 .. list.len(config.waivers) {
+        list.push(mut waiver_used, false)
+    }
+    let mut violations: List[ArchViolation] = list.new()
+    let mut waived: List[ArchViolation] = list.new()
+    for v in raw {
+        let mut matched_idx: Option[u64] = None
+        for wi in 0u64 .. list.len(config.waivers) {
+            if waiver_matches(config.waivers[wi], v, pkg_layer_by_key) {
+                matched_idx = Some(wi)
+                break
+            }
+        }
+        match matched_idx {
+            Some(wi) => {
+                waiver_used[wi] = true
+                list.push(mut waived, clone(v))
+            },
+            None => {
+                list.push(mut violations, clone(v))
+            },
+        }
+    }
+
+    let mut stale_waivers: List[StaleWaiverEntry] = list.new()
+    for wi in 0u64 .. list.len(config.waivers) {
+        if waiver_used[wi] {
+            continue
+        }
+        let w = view config.waivers[wi]
+        list.push(
+            mut stale_waivers,
+            StaleWaiverEntry(
+                index: wi,
+                kind: clone(w.kind),
+                source: clone(w.source),
+                target: clone(w.target),
+                capability: clone(w.capability),
+                reason: clone(w.reason),
+            ),
+        )
+    }
+
+    ArchReport(
+        config_path: clone(config_path),
+        packages_checked: n,
+        layers_defined: list.len(config.layers),
+        violations: take violations,
+        waived: take waived,
+        stale_waivers: take stale_waivers,
+    )
+}
+
+pub fn render_text(report: ArchReport) -> String {
+    let nv = list.len(report.violations)
+    let nw = list.len(report.waived)
+    let nsw = list.len(report.stale_waivers)
+    let mut out = string.new()
+    if nv == 0 && nsw == 0 {
+        string.push(
+            mut out, "Architecture audit complete: 0 violations (\(report.packages_checked) packages, \(report.layers_defined) layers, \(nw) waived).\n",
+        )
+        return take out
+    }
+    let noun = if nv == 1 {
+        "violation"
+    } else {
+        "violations"
+    }
+    string.push(
+        mut out, "Architecture audit: \(nv) \(noun), \(nsw) stale waivers (\(nw) waived, \(report.packages_checked) packages, \(report.layers_defined) layers)\n",
+    )
+    for v in report.violations {
+        let tag = violation_kind_label(v.kind)
+        string.push(mut out, "  [\(tag)] \(v.message)\n")
+    }
+    for sw in report.stale_waivers {
+        let cap_note = if string.is_empty(sw.capability) {
+            ""
+        } else {
+            " capability=\(sw.capability)"
+        }
+        string.push(
+            mut out, "  [stale_waiver] stale waiver #\(sw.index) (kind=\(sw.kind) source=\(sw.source) target=\(sw.target)\(cap_note)): no longer matches any violation\n",
+        )
+    }
+    take out
+}
+
+fn push_violation_json(mut out: String, v: ArchViolation) {
+    string.push(mut out, "{\"kind\":")
+    std.json.push_quoted(mut out, violation_kind_label(v.kind))
+    string.push(mut out, ",\"source\":")
+    std.json.push_quoted(mut out, v.source)
+    string.push(mut out, ",\"target\":")
+    std.json.push_quoted(mut out, v.target)
+    string.push(mut out, ",\"capability\":")
+    match view v.capability {
+        Some(c) => std.json.push_quoted(mut out, c),
+        None => string.push(mut out, "null"),
+    }
+    string.push(mut out, ",\"chain\":[")
+    for i in 0u64 .. list.len(v.chain) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        std.json.push_quoted(mut out, v.chain[i])
+    }
+    string.push(mut out, "],\"rule\":")
+    std.json.push_quoted(mut out, v.rule)
+    string.push(mut out, ",\"message\":")
+    std.json.push_quoted(mut out, v.message)
+    string.push(mut out, "}")
+}
+
+pub fn render_result_json(report: ArchReport) -> String {
+    let mut out = string.from("{\"mode\":\"arch\",\"config_path\":")
+    match view report.config_path {
+        Some(p) => std.json.push_quoted(mut out, p),
+        None => string.push(mut out, "null"),
+    }
+    string.push(
+        mut out, ",\"packages\":\(report.packages_checked),\"layers\":\(report.layers_defined),\"violation_count\":\(list.len(report.violations)),\"waived_count\":\(list.len(report.waived)),\"stale_waiver_count\":\(list.len(report.stale_waivers)),\"violations\":[",
+    )
+    for i in 0u64 .. list.len(report.violations) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        push_violation_json(mut out, report.violations[i])
+    }
+    string.push(mut out, "],\"waived\":[")
+    for i in 0u64 .. list.len(report.waived) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        push_violation_json(mut out, report.waived[i])
+    }
+    string.push(mut out, "],\"stale_waivers\":[")
+    for i in 0u64 .. list.len(report.stale_waivers) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        let sw = view report.stale_waivers[i]
+        string.push(mut out, "{\"index\":\(sw.index),\"kind\":")
+        std.json.push_quoted(mut out, sw.kind)
+        string.push(mut out, ",\"source\":")
+        std.json.push_quoted(mut out, sw.source)
+        string.push(mut out, ",\"target\":")
+        std.json.push_quoted(mut out, sw.target)
+        string.push(mut out, ",\"capability\":")
+        if string.is_empty(sw.capability) {
+            string.push(mut out, "null")
+        } else {
+            std.json.push_quoted(mut out, sw.capability)
+        }
+        string.push(mut out, ",\"reason\":")
+        std.json.push_quoted(mut out, sw.reason)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}")
+    take out
+}
