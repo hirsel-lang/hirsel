@@ -695,6 +695,153 @@ fn checked_requeue_row(release: Sender[CreditRelease], id: u64) -> QueueStaged {
     )
 }
 
+fn stage_batch_law_rows(
+    mut wire: WireOrdered,
+    release: Sender[CreditRelease],
+    positions: List[u64],
+) {
+    for id in 0u64 .. list.len(positions) {
+        let identity = QueueIdentity(
+            owner: store.queue_owner_placeholder(),
+            local: false,
+            position: positions[id],
+        )
+        result.unwrap(queue_port_register_unverified(mut wire.port, id + 1, 1, id, identity))
+        deque.push_back(mut wire.staged, checked_requeue_row(release, id))
+    }
+}
+
+fn check_reply_splits(positions: List[u64], maximum: u64, width: u64) {
+    let (release, returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(256)
+    let mut wire = wire_ordered(1)
+    stage_batch_law_rows(mut wire, release, positions)
+    for id in 0u64 .. list.len(positions) {
+        let Ok(CallReleased(head)) = channel.try_receive(returned) else {
+            fail("missing head credit")
+        }
+        assert(head.sequence == id)
+    }
+    let mut first = 0u64
+    while first < list.len(positions) {
+        let end = order.min(first + width, list.len(positions))
+        let mut expected: List[u64] = list.new()
+        for id in first .. end {
+            list.push(mut expected, id)
+        }
+        list.sort_stable(
+            mut expected,
+            scoped fn(a: u64, b: u64) -> Order {
+                order.compare(positions[a], positions[b])
+            },
+        )
+        let rows = take_ordered_rows(mut wire, maximum)
+        assert(list.len(rows) == end - first && deque.len(wire.staged) == list.len(positions) - end)
+        assert(!result.is_ok(channel.try_receive(returned)))
+        let mut at = 0u64
+        for take row in rows {
+            let id = expected[at]
+            assert(row.credit.sequence == id)
+            drop(queue_writer_sent(mut wire.port, QueueValue(take row)))
+            let Ok(CallReleased(owner)) = channel.try_receive(returned) else {
+                fail("missing owner credit")
+            }
+            assert(owner.sequence == id && owner.byte_count == 40u32 && owner.reply_max == 128u32)
+            at += 1
+        }
+        first = end
+    }
+    assert(queue_port_len(wire.port) == 0 && !result.is_ok(channel.try_receive(returned)))
+    assert(list.len(take_ordered_rows(mut wire, maximum)) == 0)
+}
+
+@test
+fn ordered_reply_batches_keep_stable_prefixes() -> Result[(), u16] {
+    let reserve = BATCH_HEADER_BYTES + CALL_CREDIT_BYTES
+    let size = QUEUE_REPLY_HEADER_BYTES + 100u64
+    for shape in 0u64 .. 5u64 {
+        let mut keys: List[u64] = list.new()
+        for i in 0u64 .. 65u64 {
+            let position = match shape {
+                0 => i,
+                1 => 18446744073709551615u64 - i,
+                2 => (i * 17 + 3) % 65,
+                3 => (i * 13 + 7) % 5,
+                _ => (64 - i) / 2,
+            }
+            list.push(mut keys, position)
+        }
+        check_reply_splits(keys, 0, 1)
+        check_reply_splits(keys, reserve + 4 * size - 1, 3)
+        check_reply_splits(keys, reserve + 40 * size, 40)
+        check_reply_splits(keys, reserve + 65 * size, 64)
+    }
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(16)
+    let mut wire = wire_ordered(1)
+    stage_batch_law_rows(mut wire, release, [2, 0, 1, 3, 4])
+    let rows = take_ordered_rows(mut wire, reserve + 4 * size)
+    let mut checked: List[QueueHandoff] = list.new()
+    for take row in rows {
+        let id = row.credit.sequence
+        let unit = match id {
+            1 => {
+                let mut value = take row
+                value.position = AlreadySettled(store.queue_owner_placeholder(), 0, 7)
+                WriteQueueUnit(QueueValue(take value))
+            },
+            3 => {
+                let QueueStaged(credit: take credit, ..) = take row
+                WriteQueueUnit(QueueRevoked(id, take credit))
+            },
+            _ => AwaitQueuePrefix(take row),
+        }
+        list.push(mut checked, take unit)
+    }
+    let Some(
+        Batch(_, _, _, _, _, _, replies, _, _),
+    ) = ordered_wire_batch(mut wire, take checked, 0, 4096, false)? else {
+        fail("missing decided reply")
+    }
+    assert(list.len(replies) == 1 && replies[0].send_id == 1 && replies[0].position == 0)
+    let Some(QueueRevoked(3, _)) = deque.front(wire.revoked) else {
+        fail("missing revoked send")
+    }
+    for id in [2u64, 0u64, 4u64] {
+        let retry = take_ordered_rows(mut wire, reserve + size)
+        assert(list.len(retry) == 1 && retry[0].credit.sequence == id)
+    }
+    for registered in [true, false] {
+        let mut single = wire_ordered(1)
+        if registered {
+            stage_batch_law_rows(mut single, release, [0])
+        } else {
+            deque.push_back(mut single.staged, checked_requeue_row(release, 0))
+        }
+        let mut one = take_ordered_rows(mut single, 0)
+        let mut value = option.unwrap(list.pop(mut one))
+        value.position = AlreadySettled(store.queue_owner_placeholder(), 0, 7)
+        let Error(
+            code,
+        ) = ordered_wire_batch(
+            mut single,
+            [WriteQueueUnit(QueueValue(take value))],
+            0,
+            0,
+            true,
+        ) else {
+            fail("oversized reply accepted")
+        }
+        assert(
+            code
+                == if registered {
+                    1009u16
+                } else {
+                    1011u16
+                },
+        )
+    }
+    Ok(())
+}
+
 // Rows answered by the Head's check go back ahead of a queue's newer rows. Two rows of queue 5
 // (positions 0 and 1) are out for the check while positions 2 and 3 queue behind; one take
 // fits only two rows, so the checked rows must leave in the first take or position 2 would
