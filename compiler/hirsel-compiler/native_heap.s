@@ -851,9 +851,26 @@
     mov r9, rdi
     mov rdi, [r9]
     release give=1
+    mov r11d, STATE
+    lea rdi, [r9 - 16]
+    mov rcx, [r11 + OBSERVE - STATE]
+    or rcx, [r11 + 2312]
+    or rcx, [rdi + 8]
+    jne .Lheader_slow
+    movzx eax, byte ptr [rdi]
+    cmp eax, HEADER_CLASS
+    jne .Lheader_slow
+    mov [rdi], rax
+    mov rcx, [r11 + HEADER_FREE]
+    mov [rdi + 8], rcx
+    mov [r11 + HEADER_FREE], rdi
+.Lempty:
+    xor eax, eax
+    xor edx, edx
+    ret
+.Lheader_slow:
     mov rdi, r9
     release known=1
-.Lempty:
     xor eax, eax
     xor edx, edx
     ret
