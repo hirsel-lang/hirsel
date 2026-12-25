@@ -14,12 +14,14 @@ resource type UploadStatus: send {
     let _ = channel.try_send(w.events, Wrote(take outcome))
 }
 
+type DuplexBody: key + send = DuplexFixed(u64) | DuplexChunked
+
 type UploadJob[S: send]: send {
     writer: WriteHalf,
     status: UploadStatus,
     state: S,
     pull: fn(mut S, mut Bytes) -> Result[u64, http.BodyError] waits,
-    mode: http_request.Upload,
+    body: DuplexBody,
     buffer: Bytes,
     prefix: Bytes,
     clock: Clock,
@@ -33,7 +35,7 @@ fn forward_upload[S: send](take job: UploadJob[S]) -> Option[WriteHalf] waits {
         status: take notice,
         state: take state,
         pull,
-        mode,
+        body,
         buffer: take block,
         prefix: take scratch,
         clock: c,
@@ -44,7 +46,7 @@ fn forward_upload[S: send](take job: UploadJob[S]) -> Option[WriteHalf] waits {
     let mut half = take writer
     let mut source = take state
     let mut data = take block
-    let mut framing = mode
+    let mut framing = body
     let mut prefix = take scratch
     status_record.outcome = loop {
         list.clear(mut data)
@@ -52,33 +54,47 @@ fn forward_upload[S: send](take job: UploadJob[S]) -> Option[WriteHalf] waits {
             Error(e) => break Error(Incoming(e)),
             Ok(n) if n != list.len(data) => break Error(Upstream(InvalidRequest)),
             Ok(0) => {
-                if let Remaining(left) = framing {
-                    if left != 0 {
+                match framing {
+                    DuplexFixed(left) => if left != 0 {
                         break Error(Upstream(InvalidRequest))
-                    }
-                }
-                if framing == Chunks {
-                    if let Error(
+                    },
+                    DuplexChunked => if let Error(
                         e,
                     ) = send_progress(mut half, b"0\r\n\r\n", b"", c, deadline, Some(write_ms)) {
                         break Error(Upstream(e))
-                    }
+                    },
                 }
                 break Ok(())
             },
             Ok(_) => {
-                if let Error(
-                    e,
-                ) = write_fragment(
-                    mut half,
-                    mut framing,
-                    mut prefix,
-                    data,
-                    c,
-                    deadline,
-                    Some(write_ms),
-                ) {
-                    break Error(Upstream(e))
+                match framing {
+                    DuplexFixed(
+                        left,
+                    ) => match write_fixed_fragment(
+                        mut half,
+                        left,
+                        data,
+                        c,
+                        deadline,
+                        Some(write_ms),
+                    ) {
+                        Ok(next_left) => {
+                            framing = DuplexFixed(next_left)
+                        },
+                        Error(e) => break Error(Upstream(e)),
+                    },
+                    DuplexChunked => if let Error(
+                        e,
+                    ) = write_chunk_fragment(
+                        mut half,
+                        mut prefix,
+                        data,
+                        c,
+                        deadline,
+                        Some(write_ms),
+                    ) {
+                        break Error(Upstream(e))
+                    },
                 }
             },
         }
@@ -130,26 +146,48 @@ pub fn duplex[S: send](
     timing: UploadTiming,
 ) -> Result[Connection, RelayError] waits {
     let mut conn = take connection
-    let Upload(take upload) = replace(mut conn.state, Closed) else {
+    let Upload(take upload) = replace(mut conn.state, closed_empty()) else {
         return Error(Upstream(State))
     }
     let UploadState(
         writer: take writer,
-        mode,
-        terminals: take terminals,
+        body: take upload_body,
         head_request,
         close_after,
+        scan: take upload_scan,
     ) = take upload
-    if mode == Whole || option.is_some(terminals) || list.capacity(block) == 0 {
+    let body: DuplexBody = match take upload_body {
+        UploadFixed(n) => DuplexFixed(n),
+        UploadChunked(None) => DuplexChunked,
+        UploadChunked(Some(_)) | SentWhole => return Error(Upstream(State)),
+    }
+    if list.capacity(block) == 0 {
         return Error(Upstream(State))
     }
     conn.deadline = order.min(conn.deadline, timing.deadline)
     check_deadline(mut conn) ?=> Upstream
-    if parse_head(mut conn.wire, head_request, body_max) ?=> Upstream {
-        check_deadline(mut conn) ?=> Upstream
-        conn.state = download(None, true, head_request, false)
-        conn.response_committed = true
-        return Ok(take conn)
+    let mut scan = take upload_scan
+    match scan_head(mut conn.wire, mut scan.pending, mut scan.cursor, head_request, body_max, false)
+        ?=> Upstream {
+        GotFinal(info) => {
+            check_deadline(mut conn) ?=> Upstream
+            let (
+                take head,
+                take decoder,
+                take trailers,
+            ) = commit_scan(mut conn.wire, take scan, info, body_max)
+            conn
+                .state = Download(DownloadState(
+                head: take head,
+                decoder: take decoder,
+                trailers: take trailers,
+                writer: RetireEarly,
+                head_request,
+            ))
+            conn.response_committed = true
+            return Ok(take conn)
+        },
+        NoHead | GotContinue => {},
     }
     let Connection(
         input: take input,
@@ -182,7 +220,7 @@ pub fn duplex[S: send](
         status: take notice,
         state: take source,
         pull,
-        mode,
+        body,
         buffer: take block,
         prefix: list.with_capacity(18),
         clock: c,
@@ -193,7 +231,7 @@ pub fn duplex[S: send](
     let writing = task.try_spawn(tasks, bytes pull_bytes, take job, run)
         ?=> |(cap, _)| Reservation(cap)
     let mut write_failure: Option[Error] = None
-    let received: Result[ReadHalf, RelayError] = loop {
+    let received: Result[(ReadHalf, ParsedFinal), RelayError] = loop {
         match channel.receive_until(inbox, At(c, deadline)) {
             Ok(Wrote(Ok(()))) => {},
             Ok(Wrote(Error(Upstream(Write(e))))) => {
@@ -219,9 +257,19 @@ pub fn duplex[S: send](
                 if host.mono_ns(c) >= deadline {
                     break Error(Upstream(Deadline))
                 }
-                match parse_head(mut response, head_request, body_max) {
-                    Ok(true) => break Ok(take input_half),
-                    Ok(false) => result.unwrap(channel.try_send(listen, take input_half)),
+                match scan_head(
+                    mut response,
+                    mut scan.pending,
+                    mut scan.cursor,
+                    head_request,
+                    body_max,
+                    false,
+                ) {
+                    Ok(GotFinal(info)) => break Ok((take input_half, info)),
+                    Ok(NoHead)
+                        | Ok(
+                            GotContinue,
+                        ) => result.unwrap(channel.try_send(listen, take input_half)),
                     Error(e) => break Error(Upstream(
                         match write_failure {
                             Some(first) => first,
@@ -241,7 +289,7 @@ pub fn duplex[S: send](
     }
     let joined = task.cancel_join(take writing)
     let _ = task.cancel_join(take reading)
-    let response_half = (take received)?
+    let (take response_half, info) = (take received)?
     if host.mono_ns(c) >= deadline {
         return Error(Upstream(Deadline))
     }
@@ -249,7 +297,20 @@ pub fn duplex[S: send](
         Ok(take finished) => take finished,
         Error(_) => None
     }
-    let complete = option.is_some(output)
+    let (
+        take head,
+        take decoder,
+        take trailers,
+    ) = commit_scan(mut response, take scan, info, body_max)
+    let download_writer: DownloadWriter = match (take output, option.is_some(write_failure)) {
+        (_, true) => WriteFailed,
+        (None, false) => RetireEarly,
+        (Some(take half), false) => if close_after {
+            HoldUntilEof(take half)
+        } else {
+            KeepAlive(take half)
+        },
+    }
     Ok(Connection(
         input: take response_half,
         wire: take response,
@@ -258,12 +319,13 @@ pub fn duplex[S: send](
         clock: c,
         deadline,
         silence_ns: None,
-        state: download(
-            take output,
-            close_after || !complete,
+        state: Download(DownloadState(
+            head: take head,
+            decoder: take decoder,
+            trailers: take trailers,
+            writer: take download_writer,
             head_request,
-            option.is_some(write_failure),
-        ),
+        )),
         head_committed: true,
         response_committed: true,
         authenticated_end,

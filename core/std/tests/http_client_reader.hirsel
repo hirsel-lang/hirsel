@@ -760,3 +760,1502 @@ fn premature_eof_distinct_from_framing_and_limit() {
         fail("unexpected result")
     }
 }
+
+type RecvAction: send = Chunk(Bytes) | Fault(NetError) | CloseStream
+
+type ConnScript: send {
+    recv_actions: List[RecvAction],
+    fail_send_after_bytes: Option[u64]
+}
+
+type ConnCursor: send {
+    action_idx: u64,
+    byte_at: u64,
+    sent_bytes: u64,
+    send_failed: bool
+}
+
+fn serve_oracle_net(take port: Served[NetOp], take scripts: List[ConnScript]) -> List[Bytes] waits {
+    let mut served = take port
+    let mut cursors: List[ConnCursor] = list.new()
+    let mut sent_log: List[Bytes] = list.new()
+    let mut active_sent: Bytes = list.new()
+    let mut active_idx: Option[u64] = None
+    let mut next_id: u64 = 1
+    while let Some(take call) = provide.next(mut served) {
+        let mut c = take call
+        match provide.net_op(c) {
+            Connect(..) => {
+                if let Some(_) = active_idx {
+                    list.push(mut sent_log, replace(mut active_sent, list.new()))
+                }
+                let id = next_id
+                next_id += 1
+                active_idx = Some(id - 1)
+                list.push(
+                    mut cursors,
+                    ConnCursor(action_idx: 0, byte_at: 0, sent_bytes: 0, send_failed: false),
+                )
+                let _ = provide.reply(
+                    mut served,
+                    take c,
+                    provide.net_reply(Socket(id, Addr(ip: std.net.LOCALHOST_V4, port: 80))),
+                )
+            },
+            Send(socket: id, prefix: p, tail: t) => {
+                let idx = id - 1
+                let mut cur = cursors[idx]
+                let fail_now = if cur.send_failed {
+                    true
+                } else if p + t == 0 {
+                    false
+                } else if let Some(limit) = scripts[idx].fail_send_after_bytes {
+                    cur.sent_bytes >= limit
+                } else {
+                    false
+                }
+                if fail_now {
+                    cur.send_failed = true
+                    let _ = list.set(mut cursors, idx, cur)
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Failed(Reset)))
+                } else {
+                    if p + t > 0 {
+                        let mut chunk: Bytes = list.with_capacity(p + t)
+                        if p > 0 {
+                            provide.payload(c, 1, mut chunk)
+                        }
+                        if t > 0 {
+                            provide.payload(c, 2, mut chunk)
+                        }
+                        list.append(mut active_sent, chunk)
+                    }
+                    cur.sent_bytes += p + t
+                    let _ = list.set(mut cursors, idx, cur)
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(p + t)))
+                }
+            },
+            Recv(socket: id, room: room, max: max) => {
+                let idx = id - 1
+                let mut cur = cursors[idx]
+                let actions = scripts[idx].recv_actions
+                if cur.action_idx >= list.len(actions) {
+                    let _ = provide.reply(mut served, take c, provide.net_reply(Count(0)))
+                } else {
+                    match actions[cur.action_idx] {
+                        Chunk(seg) => {
+                            let avail = list.len(seg) - cur.byte_at
+                            let want = std.order.min(std.order.min(room, max), avail)
+                            let took = provide.fill(
+                                mut served,
+                                mut c,
+                                list.slice(seg, cur.byte_at, cur.byte_at + want),
+                            )
+                            cur.byte_at += took
+                            if cur.byte_at == list.len(seg) {
+                                cur.action_idx += 1
+                                cur.byte_at = 0
+                            }
+                            let _ = list.set(mut cursors, idx, cur)
+                            let _ = provide.reply(
+                                mut served,
+                                take c,
+                                provide.net_reply(Count(took)),
+                            )
+                        },
+                        Fault(err) => {
+                            cur.action_idx += 1
+                            cur.byte_at = 0
+                            let _ = list.set(mut cursors, idx, cur)
+                            let _ = provide.reply(
+                                mut served,
+                                take c,
+                                provide.net_reply(Failed(err)),
+                            )
+                        },
+                        CloseStream => {
+                            let _ = provide.reply(mut served, take c, provide.net_reply(Count(0)))
+                        },
+                    }
+                }
+            },
+            Released(..) => {
+                if let Some(_) = active_idx {
+                    list.push(mut sent_log, replace(mut active_sent, list.new()))
+                    active_idx = None
+                }
+                let _ = provide.reply(mut served, take c, provide.net_reply(Done))
+            },
+            _ => {
+                let _ = provide.reply(mut served, take c, provide.net_reply(Failed(Refused)))
+            },
+        }
+    }
+    if let Some(_) = active_idx {
+        list.push(mut sent_log, replace(mut active_sent, list.new()))
+    }
+    take sent_log
+}
+
+fn check_head_matches(
+    h: std.http_client.ResponseHead,
+    expect_status: u16,
+    expect_reason: Bytes,
+    expect_fields: List[(Bytes, Bytes)],
+    expect_adv_len: Option[u64],
+) {
+    assert(std.http_client.status(h) == expect_status)
+    assert(std.http_client.reason(h) == expect_reason)
+    assert(std.http_client.field_count(h) == list.len(expect_fields))
+    assert(std.http_client.advertised_length(h) == expect_adv_len)
+    for i in 0u64 .. list.len(expect_fields) {
+        let Some((name, value)) = std.http_client.field_at(h, i) else {
+            fail("missing expected response field")
+        }
+        let (exp_name, exp_val) = expect_fields[i]
+        assert(name == exp_name && value == exp_val)
+    }
+    assert(std.http_client.field_at(h, list.len(expect_fields)) == None)
+}
+
+fn check_conn_invariants(
+    c: std.http_client.Connection,
+    expect_status: u16,
+    expect_reason: Bytes,
+    expect_fields: List[(Bytes, Bytes)],
+    expect_adv_len: Option[u64],
+    expect_alive: bool,
+    expect_reusable: bool,
+    expect_fresh: bool,
+    expect_relayed_count: Option[u64],
+) {
+    check_head_matches(
+        std.http_client.head(c),
+        expect_status,
+        expect_reason,
+        expect_fields,
+        expect_adv_len,
+    )
+    let copied = std.http_client.copy_head(c)
+    check_head_matches(copied, expect_status, expect_reason, expect_fields, expect_adv_len)
+    let mut relayed: List[(Bytes, Bytes)] = list.new()
+    std.http_client.relay_fields(c, mut relayed)
+    if let Some(n) = expect_relayed_count {
+        assert(list.len(relayed) == n)
+    }
+    assert(std.http_client.keeps_alive(c) == expect_alive)
+    assert(std.http_client.reusable(c) == expect_reusable)
+    assert(std.http_client.fresh_response(c) == expect_fresh)
+}
+
+fn check_conn_blank(c: std.http_client.Connection, expect_reusable: bool) {
+    let empty_fields: List[(Bytes, Bytes)] = list.new()
+    check_conn_invariants(c, 0, b"", empty_fields, None, false, expect_reusable, false, Some(0))
+}
+
+fn push_field(mut out: List[(Bytes, Bytes)], name: Bytes, value: Bytes) {
+    list.push(mut out, (std.http.copy_bytes(name), std.http.copy_bytes(value)))
+}
+
+fn append_u64_dec(mut out: Bytes, v: u64) {
+    if v == 0 {
+        list.push(mut out, b'0')
+        return
+    }
+    let mut digits: Inline[u8, 24] = [0; 24]
+    let mut pos: u64 = 24
+    let mut x = v
+    while x > 0 {
+        pos -= 1
+        digits[pos] = b'0' + int.truncate(x % 10)
+        x /= 10
+    }
+    for i in pos .. 24 {
+        list.push(mut out, digits[i])
+    }
+}
+
+fn append_u64_hex(mut out: Bytes, v: u64) {
+    if v == 0 {
+        list.push(mut out, b'0')
+        return
+    }
+    let mut digits: Inline[u8, 16] = [0; 16]
+    let mut pos: u64 = 16
+    let mut x = v
+    while x > 0 {
+        pos -= 1
+        let nib: u8 = int.truncate(x & 15)
+        digits[pos] = if nib < 10 {
+            b'0' + nib
+        } else {
+            b'a' + (nib - 10)
+        }
+        x >>= 4
+    }
+    for i in pos .. 16 {
+        list.push(mut out, digits[i])
+    }
+}
+
+fn run_keep_alive_repro_client(n: Net, c: Clock) -> Bytes waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let mut conn = result
+        .unwrap(std.http_client.open(n, std.net.localhost(80), "example.test", c, end))
+    check_conn_blank(conn, true)
+
+    let mut expected_wire: Bytes = list.new()
+
+    // Exchange 1: GET with long keep-alive response head (> 120 bytes).
+    let get1 = std.http_client.Request(
+        method: "GET",
+        target: "/ex1",
+        headers: list.new(),
+        body: Fixed(0),
+    )
+    list.append(
+        mut expected_wire,
+        b"GET /ex1 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n",
+    )
+    result.unwrap(std.http_client.start(mut conn, get1, end))
+    check_conn_blank(conn, false)
+    result.unwrap(std.http_client.finish_request(mut conn, 4096))
+    let mut ex1_fields: List[(Bytes, Bytes)] = list.new()
+    let mut pad: Bytes = list.with_capacity(96)
+    list.fill(mut pad, 96, b'p')
+    push_field(mut ex1_fields, b"X-Exchange", b"one")
+    push_field(mut ex1_fields, b"X-Padding", pad)
+    push_field(mut ex1_fields, b"Content-Length", b"6")
+    check_conn_invariants(conn, 200, b"Created-OK", ex1_fields, Some(6), true, false, true, Some(2))
+    let mut part: Bytes = list.with_capacity(2)
+    assert(result.unwrap(std.http_client.read(mut conn, mut part)) == 2 && part == b"he")
+    check_conn_invariants(
+        conn,
+        200,
+        b"Created-OK",
+        ex1_fields,
+        Some(6),
+        true,
+        false,
+        false,
+        Some(2),
+    )
+    let mut rest: Bytes = list.with_capacity(8)
+    assert(result.unwrap(std.http_client.read(mut conn, mut rest)) == 4 && rest == b"llo1")
+    assert(result.unwrap(std.http_client.read(mut conn, mut rest)) == 0)
+    check_conn_invariants(conn, 200, b"Created-OK", ex1_fields, Some(6), true, true, false, Some(2))
+
+    // Exchange 2: Chunked POST reusing keep-alive connection (direct repro of N-02.1 live bugs 1 & 2).
+    let post2 = std.http_client.Request(
+        method: "POST",
+        target: "/ex2",
+        headers: list.new(),
+        body: Chunked,
+    )
+    list.append(
+        mut expected_wire,
+        b"POST /ex2 HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    result.unwrap(std.http_client.start(mut conn, post2, end))
+    // Live bug 2 check: keeps_alive must be false during Exchange 2 Upload.
+    check_conn_blank(conn, false)
+    // Live bug 1a check: write_body chunk prefix ("5\r\n") must not corrupt ResponseHead.
+    result.unwrap(std.http_client.write(mut conn, b"abcde"))
+    list.append(mut expected_wire, b"5\r\nabcde\r\n")
+    check_conn_blank(conn, false)
+    // Live bug 1b check: write_segments payload (>100B) must not leak into ResponseHead.
+    let seg_payload =
+        b"EX2_UPLOAD_PAYLOAD_MUST_NOT_LEAK_INTO_EX1_RESPONSE_HEADERS_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_END"
+    let segs: List[
+        std.http_client.Segment,
+    ] = [
+        Plain(std.http.copy_bytes(list.slice(seg_payload, 0, 50))),
+        Plain(std.http.copy_bytes(list.slice(seg_payload, 50, list.len(seg_payload)))),
+    ]
+    result.unwrap(std.http_client.write_segments(mut conn, segs))
+    append_u64_hex(mut expected_wire, list.len(seg_payload))
+    list.append(mut expected_wire, b"\r\n")
+    list.append(mut expected_wire, seg_payload)
+    list.append(mut expected_wire, b"\r\n")
+    check_conn_blank(conn, false)
+    result.unwrap(std.http_client.write(mut conn, b"tail"))
+    list.append(mut expected_wire, b"4\r\ntail\r\n")
+    check_conn_blank(conn, false)
+    result.unwrap(std.http_client.finish_request(mut conn, 4096))
+    list.append(mut expected_wire, b"0\r\n\r\n")
+    let mut ex2_fields: List[(Bytes, Bytes)] = list.new()
+    push_field(mut ex2_fields, b"X-Exchange", b"two")
+    push_field(mut ex2_fields, b"Content-Length", b"5")
+    check_conn_invariants(
+        conn,
+        201,
+        b"Accepted-Two",
+        ex2_fields,
+        Some(5),
+        true,
+        false,
+        true,
+        Some(1),
+    )
+    let mut out2: Bytes = list.with_capacity(8)
+    while result.unwrap(std.http_client.read(mut conn, mut out2)) != 0 {}
+    assert(out2 == b"resp2")
+    check_conn_invariants(
+        conn,
+        201,
+        b"Accepted-Two",
+        ex2_fields,
+        Some(5),
+        true,
+        true,
+        false,
+        Some(1),
+    )
+
+    // Exchange 3: ChunkedTrailers upload + chunked response with trailers.
+    result.unwrap(std.http_client.accept_trailers(mut conn, true))
+    let plan = result
+        .unwrap(std.http.trailer_plan(digest_names(), std.http.TrailerLimits(bytes: 64, fields: 1)))
+    let post3 = std.http_client.Request(
+        method: "POST",
+        target: "/ex3",
+        headers: list.new(),
+        body: ChunkedTrailers(take plan),
+    )
+    list.append(
+        mut expected_wire,
+        b"POST /ex3 HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nConnection: TE\r\nTrailer: digest-example\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    result.unwrap(std.http_client.start(mut conn, post3, end))
+    check_conn_blank(conn, false)
+    result.unwrap(std.http_client.write(mut conn, b"hi"))
+    list.append(mut expected_wire, b"2\r\nhi\r\n")
+    check_conn_blank(conn, false)
+    let mut req_trailers: List[(Bytes, Bytes)] = list.new()
+    push_field(mut req_trailers, b"Digest-Example", b"ok")
+    result.unwrap(std.http_client.finish_request_trailers(mut conn, req_trailers, 4096))
+    list.append(mut expected_wire, b"0\r\ndigest-example: ok\r\n\r\n")
+    let capture = result
+        .unwrap(std.http.capture_trailers(
+        digest_names(),
+        std.http.TrailerLimits(bytes: 64, fields: 1),
+    ))
+    result.unwrap(std.http_client.watch_trailers(mut conn, take capture))
+    let mut ex3_fields: List[(Bytes, Bytes)] = list.new()
+    push_field(mut ex3_fields, b"Transfer-Encoding", b"chunked")
+    push_field(mut ex3_fields, b"X-Exchange", b"three")
+    check_conn_invariants(conn, 200, b"OK", ex3_fields, None, true, false, true, Some(1))
+    let mut out3: Bytes = list.with_capacity(8)
+    while result.unwrap(std.http_client.read(mut conn, mut out3)) != 0 {}
+    assert(out3 == b"t3")
+    let got_trailers = result.unwrap(std.http_client.take_trailers(mut conn))
+    let Some((tname, tval)) = std.http.trailer_at(got_trailers, 0) else {
+        fail("missing response trailer")
+    }
+    assert(tname == b"digest-example" && tval == b"done")
+    check_conn_invariants(conn, 200, b"OK", ex3_fields, None, true, true, false, Some(1))
+
+    // Exchange 4: Chunked upload that hits Write(Reset) -> Cut -> early 413 -> Download(WriteFailed) -> Closed(Last).
+    let post4 = std.http_client.Request(
+        method: "POST",
+        target: "/ex4",
+        headers: list.new(),
+        body: Chunked,
+    )
+    list.append(
+        mut expected_wire,
+        b"POST /ex4 HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    result.unwrap(std.http_client.start(mut conn, post4, end))
+    check_conn_blank(conn, false)
+    result.unwrap(std.http_client.write(mut conn, b"ok"))
+    list.append(mut expected_wire, b"2\r\nok\r\n")
+    check_conn_blank(conn, false)
+    let Error(Write(Reset)) = std.http_client.write(mut conn, b"boom") else {
+        fail("expected injected write reset")
+    }
+    // Cut phase invariants.
+    check_conn_blank(conn, false)
+    result.unwrap(std.http_client.finish_request(mut conn, 4096))
+    let mut ex4_fields: List[(Bytes, Bytes)] = list.new()
+    push_field(mut ex4_fields, b"X-Cut", b"early")
+    push_field(mut ex4_fields, b"Content-Length", b"4")
+    check_conn_invariants(
+        conn,
+        413,
+        b"Payload Too Large",
+        ex4_fields,
+        Some(4),
+        false,
+        false,
+        true,
+        Some(1),
+    )
+    let mut out4: Bytes = list.with_capacity(8)
+    while result.unwrap(std.http_client.read(mut conn, mut out4)) != 0 {}
+    assert(out4 == b"nope")
+    // Closed(Last) retains the response head for copy_head / close_response.
+    check_conn_invariants(
+        conn,
+        413,
+        b"Payload Too Large",
+        ex4_fields,
+        Some(4),
+        false,
+        false,
+        false,
+        Some(1),
+    )
+    let final_h = std.http_client.close_response(take conn)
+    check_head_matches(final_h, 413, b"Payload Too Large", ex4_fields, Some(4))
+
+    // Connection 1: close_response directly during Exchange 2 Chunked Upload after write_segments.
+    let mut c2 = result
+        .unwrap(std.http_client.open(n, std.net.localhost(80), "example.test", c, end))
+    result.unwrap(std.http_client.start(mut c2, get1, end))
+    result.unwrap(std.http_client.finish_request(mut c2, 4096))
+    let mut tmp: Bytes = list.with_capacity(8)
+    while result.unwrap(std.http_client.read(mut c2, mut tmp)) != 0 {}
+    result.unwrap(std.http_client.start(mut c2, post2, end))
+    result.unwrap(std.http_client.write_segments(mut c2, segs))
+    let upload_closed_h = std.http_client.close_response(take c2)
+    let empty_f: List[(Bytes, Bytes)] = list.new()
+    check_head_matches(upload_closed_h, 0, b"", empty_f, None)
+
+    // Connection 2: close_response directly from fresh Idle.
+    let c3 = result.unwrap(std.http_client.open(n, std.net.localhost(80), "example.test", c, end))
+    let idle_closed_h = std.http_client.close_response(take c3)
+    check_head_matches(idle_closed_h, 0, b"", empty_f, None)
+
+    take expected_wire
+}
+
+@test
+fn http_client_keep_alive_phase_invariants_and_repro(tasks: Tasks) waits {
+    let mut resp1 = b"HTTP/1.1 200 Created-OK\r\nX-Exchange: one\r\nX-Padding: "
+    list.fill(mut resp1, 96, b'p')
+    list.append(mut resp1, b"\r\nContent-Length: 6\r\n\r\nhello1")
+    let resp2 = b"HTTP/1.1 201 Accepted-Two\r\nX-Exchange: two\r\nContent-Length: 5\r\n\r\nresp2"
+    let resp3 =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Exchange: three\r\n\r\n2\r\nt3\r\n0\r\nDigest-Example: done\r\n\r\n"
+    let resp4 = b"HTTP/1.1 413 Payload Too Large\r\nX-Cut: early\r\nContent-Length: 4\r\n\r\nnope"
+
+    let mut wire0: List[RecvAction] = list.new()
+    list.push(mut wire0, Chunk(clone(resp1)))
+    list.push(mut wire0, Chunk(clone(resp2)))
+    list.push(mut wire0, Chunk(clone(resp3)))
+    list.push(mut wire0, Chunk(clone(resp4)))
+    // Exact byte count before Exchange 4's second write ("boom"):
+    // ex1 head (58) + ex2 head (70) + ex2 chunks (10 + 105 + 9 + 5) + ex3 head (128) + ex3 chunks (7 + 25) + ex4 head (70) + ex4 chunk1 (7) = 494.
+    let seg_len = list.len(
+        b"EX2_UPLOAD_PAYLOAD_MUST_NOT_LEAK_INTO_EX1_RESPONSE_HEADERS_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_END",
+    )
+    let mut cut_at = 0u64
+    cut_at += list.len(b"GET /ex1 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n")
+    cut_at += list.len(
+        b"POST /ex2 HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    cut_at += list.len(b"5\r\nabcde\r\n") + 2 + 2 + seg_len + 2 + list.len(b"4\r\ntail\r\n") + 5
+    cut_at += list.len(
+        b"POST /ex3 HTTP/1.1\r\nHost: example.test\r\nTE: trailers\r\nConnection: TE\r\nTrailer: Digest-Example\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    cut_at += list.len(b"2\r\nhi\r\n") + list.len(b"0\r\nDigest-Example: ok\r\n\r\n")
+    cut_at += list.len(
+        b"POST /ex4 HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    cut_at += list.len(b"2\r\nok\r\n")
+
+    let mut wire1: List[RecvAction] = list.new()
+    list.push(mut wire1, Chunk(clone(resp1)))
+    let wire2: List[RecvAction] = list.new()
+
+    let mut scripts: List[ConnScript] = list.new()
+    list.push(
+        mut scripts,
+        ConnScript(recv_actions: take wire0, fail_send_after_bytes: Some(cut_at)),
+    )
+    list.push(mut scripts, ConnScript(recv_actions: take wire1, fail_send_after_bytes: None))
+    list.push(mut scripts, ConnScript(recv_actions: take wire2, fail_send_after_bytes: None))
+
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 131072)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_scripted_clock)
+    let provider = task.spawn(tasks, bytes 524288, take port, take scripts, serve_oracle_net)
+    let expected_wire0 = run_keep_alive_repro_client(n, c)
+    let sent_log = result.unwrap(task.join(take provider))
+    result.unwrap(task.join(take driver))
+    assert(list.len(sent_log) == 3)
+    assert(sent_log[0] == expected_wire0)
+}
+
+fn prng_next(mut state: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+fn prng_range(mut state: u64, bound: u64) -> u64 {
+    prng_next(mut state) % bound
+}
+
+fn make_bytes(mut rng: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        let ch: u8 = b'a' + int.truncate(prng_range(mut rng, 26))
+        list.push(mut out, ch)
+    }
+    take out
+}
+
+type FuzzReqKind: key = ReqGet | ReqHead | ReqFixed | ReqChunked | ReqChunkedTrailers | ReqSegments
+
+type FuzzRespKind: key = RespFixed | RespChunked | Resp204 | Resp304 | RespCloseDelim
+
+type FuzzFault: key =
+    NoFault
+    | CutWithAnswer
+    | CutNoAnswer
+    | RecvResetMidBody
+    | RecvTruncatedMidBody
+
+type FuzzExchangeSpec: send {
+    req_kind: FuzzReqKind,
+    target: String,
+    req_fragments: List[Bytes],
+    use_segments_on_chunk: bool,
+    req_trailer_val: Bytes,
+    client_close: bool,
+    accept_te: bool,
+    expect_continue: bool,
+    expect_early_final: bool,
+    interims: u64,
+    resp_kind: FuzzRespKind,
+    resp_status: u16,
+    resp_reason: Bytes,
+    resp_tag: Bytes,
+    resp_body: Bytes,
+    resp_adv_len: Option[u64],
+    resp_trailer_val: Option[Bytes],
+    server_close: bool,
+    http10: bool,
+    fault: FuzzFault,
+    wire_chunk_mode: u64,
+    expected_req_wire: Bytes,
+    expected_resp_fields: List[(Bytes, Bytes)],
+    expected_keeps_alive: bool,
+    ends_session: bool
+}
+
+fn build_fuzz_exchange(
+    mut rng: u64,
+    ex_idx: u64,
+    mut wire_actions: List[RecvAction],
+    prior_req_bytes: u64,
+) -> (FuzzExchangeSpec, Option[u64]) {
+    let req_kind: FuzzReqKind = match prng_range(mut rng, 6) {
+        0 => ReqGet,
+        1 => ReqHead,
+        2 => ReqFixed,
+        3 => ReqChunked,
+        4 => ReqChunkedTrailers,
+        _ => ReqSegments,
+    }
+    let mut target_bytes = b"/r/"
+    append_u64_dec(mut target_bytes, ex_idx)
+    list.push(mut target_bytes, b'-')
+    append_u64_dec(mut target_bytes, prng_range(mut rng, 999))
+    let target = result.unwrap(string.from_utf8(take target_bytes))
+
+    let accept_te = prng_range(mut rng, 3) == 0
+    let client_close = !accept_te && prng_range(mut rng, 7) == 0
+
+    let mut req_fragments: List[Bytes] = list.new()
+    let mut total_fixed: u64 = 0
+    match req_kind {
+        ReqGet | ReqHead => {},
+        ReqFixed => {
+            let count = prng_range(mut rng, 5)
+            for _ in 0u64 .. count {
+                let sz = match prng_range(mut rng, 4) {
+                    0 => 0u64,
+                    1 => 1u64,
+                    2 => 2u64 + prng_range(mut rng, 8),
+                    _ => 10u64 + prng_range(mut rng, 30),
+                }
+                let frag = make_bytes(mut rng, sz)
+                total_fixed += list.len(frag)
+                list.push(mut req_fragments, take frag)
+            }
+        },
+        ReqChunked => {
+            let count = 1u64 + prng_range(mut rng, 4)
+            for _ in 0u64 .. count {
+                let sz = match prng_range(mut rng, 5) {
+                    0 => 0u64,
+                    1 => 1u64,
+                    2 => 3u64 + prng_range(mut rng, 12),
+                    _ => 24u64 + prng_range(mut rng, 110),
+                }
+                list.push(mut req_fragments, make_bytes(mut rng, sz))
+            }
+        },
+        ReqChunkedTrailers => {
+            let count = prng_range(mut rng, 3)
+            for _ in 0u64 .. count {
+                let sz = 1u64 + prng_range(mut rng, 20)
+                list.push(mut req_fragments, make_bytes(mut rng, sz))
+            }
+        },
+        ReqSegments => {
+            let count = 1u64 + prng_range(mut rng, 3)
+            for _ in 0u64 .. count {
+                let sz = prng_range(mut rng, 24)
+                list.push(mut req_fragments, make_bytes(mut rng, sz))
+            }
+        },
+    }
+    let use_segments_on_chunk = req_kind == ReqChunked && prng_range(mut rng, 2) == 0
+    let req_trailer_len = 3 + prng_range(mut rng, 8)
+    let req_trailer_val = make_bytes(mut rng, req_trailer_len)
+
+    let can_expect = match req_kind {
+        ReqFixed => total_fixed > 0,
+        ReqChunked | ReqChunkedTrailers => true,
+        _ => false,
+    }
+    let expect_continue = can_expect && prng_range(mut rng, 4) == 0
+    let expect_early_final = expect_continue && prng_range(mut rng, 3) == 0
+
+    let mut has_nonempty_upload = false
+    for frag in req_fragments {
+        if list.len(frag) > 0 {
+            has_nonempty_upload = true
+        }
+    }
+    let can_cut = !expect_early_final
+        && has_nonempty_upload
+        && (req_kind == ReqFixed || req_kind == ReqChunked || req_kind == ReqChunkedTrailers)
+
+    let mut fault: FuzzFault = NoFault
+    if can_cut && prng_range(mut rng, 9) == 0 {
+        fault = if prng_range(mut rng, 2) == 0 {
+            CutWithAnswer
+        } else {
+            CutNoAnswer
+        }
+    }
+
+    let method = match req_kind {
+        ReqGet => "GET",
+        ReqHead => "HEAD",
+        _ => "POST",
+    }
+    let mut expected_req_wire: Bytes = list.new()
+    list.append(mut expected_req_wire, string.as_bytes(method))
+    list.push(mut expected_req_wire, b' ')
+    list.append(mut expected_req_wire, string.as_bytes(target))
+    list.append(mut expected_req_wire, b" HTTP/1.1\r\nHost: fuzz.test\r\n")
+    if client_close {
+        list.append(mut expected_req_wire, b"Connection: close\r\n")
+    }
+    if expect_continue {
+        list.append(mut expected_req_wire, b"Expect: 100-continue\r\n")
+    }
+    if accept_te {
+        list.append(mut expected_req_wire, b"TE: trailers\r\nConnection: TE\r\n")
+    }
+    if req_kind == ReqChunkedTrailers {
+        list.append(mut expected_req_wire, b"Trailer: digest-example\r\n")
+    }
+    match req_kind {
+        ReqGet | ReqHead => {
+            list.append(mut expected_req_wire, b"Content-Length: 0\r\n\r\n")
+        },
+        ReqFixed => {
+            list.append(mut expected_req_wire, b"Content-Length: ")
+            append_u64_dec(mut expected_req_wire, total_fixed)
+            list.append(mut expected_req_wire, b"\r\n\r\n")
+        },
+        ReqChunked | ReqChunkedTrailers => {
+            list.append(mut expected_req_wire, b"Transfer-Encoding: chunked\r\n\r\n")
+        },
+        ReqSegments => {
+            let mut seg_total = 0u64
+            for frag in req_fragments {
+                seg_total += list.len(frag)
+            }
+            list.append(mut expected_req_wire, b"Content-Length: ")
+            append_u64_dec(mut expected_req_wire, seg_total)
+            list.append(mut expected_req_wire, b"\r\n\r\n")
+            for frag in req_fragments {
+                list.append(mut expected_req_wire, frag)
+            }
+        },
+    }
+
+    let mut fail_send_at: Option[u64] = None
+    if fault == CutWithAnswer || fault == CutNoAnswer {
+        fail_send_at = Some(prior_req_bytes + list.len(expected_req_wire))
+    } else if !expect_early_final {
+        match req_kind {
+            ReqFixed => {
+                for frag in req_fragments {
+                    list.append(mut expected_req_wire, frag)
+                }
+            },
+            ReqChunked => {
+                for i in 0u64 .. list.len(req_fragments) {
+                    let frag = req_fragments[i]
+                    if list.len(frag) > 0 {
+                        append_u64_hex(mut expected_req_wire, list.len(frag))
+                        list.append(mut expected_req_wire, b"\r\n")
+                        list.append(mut expected_req_wire, frag)
+                        list.append(mut expected_req_wire, b"\r\n")
+                    }
+                }
+                list.append(mut expected_req_wire, b"0\r\n\r\n")
+            },
+            ReqChunkedTrailers => {
+                for frag in req_fragments {
+                    if list.len(frag) > 0 {
+                        append_u64_hex(mut expected_req_wire, list.len(frag))
+                        list.append(mut expected_req_wire, b"\r\n")
+                        list.append(mut expected_req_wire, frag)
+                        list.append(mut expected_req_wire, b"\r\n")
+                    }
+                }
+                list.append(mut expected_req_wire, b"0\r\ndigest-example: ")
+                list.append(mut expected_req_wire, req_trailer_val)
+                list.append(mut expected_req_wire, b"\r\n\r\n")
+            },
+            _ => {},
+        }
+    }
+
+    let interims = prng_range(mut rng, 3)
+    let resp_kind: FuzzRespKind = if expect_early_final || fault == CutWithAnswer {
+        RespFixed
+    } else if req_kind == ReqHead {
+        RespFixed
+    } else {
+        match prng_range(mut rng, 5) {
+            0 => RespFixed,
+            1 => RespChunked,
+            2 => Resp204,
+            3 => Resp304,
+            _ => RespCloseDelim,
+        }
+    }
+    let http10 = resp_kind == RespCloseDelim && prng_range(mut rng, 2) == 0
+    let server_close = resp_kind != RespCloseDelim
+        && fault == NoFault
+        && !expect_early_final
+        && prng_range(mut rng, 7) == 0
+
+    let resp_status: u16 = if expect_early_final {
+        417
+    } else if fault == CutWithAnswer {
+        413
+    } else {
+        match resp_kind {
+            Resp204 => 204,
+            Resp304 => 304,
+            _ => if prng_range(mut rng, 2) == 0 {
+                200
+            } else {
+                201
+            },
+        }
+    }
+    let resp_reason: Bytes = match resp_status {
+        200 => b"OK",
+        201 => b"Created",
+        204 => b"No Content",
+        304 => b"Not Modified",
+        413 => b"Payload Too Large",
+        _ => b"Expectation Failed",
+    }
+    let resp_tag_len = 6 + prng_range(mut rng, 24)
+    let resp_tag = make_bytes(mut rng, resp_tag_len)
+    let body_len: u64 = match resp_kind {
+        Resp204 | Resp304 => 0,
+        _ => if req_kind == ReqHead {
+            0
+        } else if expect_early_final || fault == CutWithAnswer {
+            3 + prng_range(mut rng, 12)
+        } else {
+            prng_range(mut rng, 64)
+        },
+    }
+    let resp_body = make_bytes(mut rng, body_len)
+    let head_or_304_len = 1u64 + prng_range(mut rng, 99)
+    let resp_adv_len: Option[u64] = match resp_kind {
+        RespFixed => Some(
+            if req_kind == ReqHead {
+                head_or_304_len
+            } else {
+                body_len
+            },
+        ),
+        Resp304 => Some(head_or_304_len),
+        _ => None,
+    }
+    let resp_trailer_val: Option[
+        Bytes,
+    ] = if resp_kind == RespChunked && prng_range(mut rng, 2) == 0 {
+        let rt_len = 3 + prng_range(mut rng, 10)
+        Some(make_bytes(mut rng, rt_len))
+    } else {
+        None
+    }
+
+    if fault == NoFault && body_len >= 4 && (resp_kind == RespFixed || resp_kind == RespChunked) {
+        let roll = prng_range(mut rng, 12)
+        if roll == 0 {
+            fault = RecvResetMidBody
+        } else if roll == 1 {
+            fault = RecvTruncatedMidBody
+        }
+    }
+
+    let mut expected_resp_fields: List[(Bytes, Bytes)] = list.new()
+    let mut raw_resp: Bytes = list.new()
+    if expect_continue && !expect_early_final {
+        if prng_range(mut rng, 2) == 0 {
+            list.append(mut raw_resp, b"HTTP/1.1 102 Processing\r\nX-Note: wait\r\n\r\n")
+        }
+        list.append(mut raw_resp, b"HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    if fault != CutNoAnswer {
+        for k in 0u64 .. interims {
+            if k % 2 == 0 {
+                list.append(mut raw_resp, b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n")
+            } else {
+                list.append(mut raw_resp, b"HTTP/1.1 102 Processing\r\n\r\n")
+            }
+        }
+        list.append(
+            mut raw_resp,
+            if http10 {
+                b"HTTP/1.0 "
+            } else {
+                b"HTTP/1.1 "
+            },
+        )
+        append_u64_dec(mut raw_resp, int.widen(resp_status))
+        list.push(mut raw_resp, b' ')
+        list.append(mut raw_resp, resp_reason)
+        list.append(mut raw_resp, b"\r\nX-Tag: ")
+        list.append(mut raw_resp, resp_tag)
+        list.append(mut raw_resp, b"\r\n")
+        push_field(mut expected_resp_fields, b"X-Tag", resp_tag)
+        if server_close {
+            list.append(mut raw_resp, b"Connection: close\r\n")
+            push_field(mut expected_resp_fields, b"Connection", b"close")
+        }
+        match resp_kind {
+            RespFixed | Resp304 => {
+                let mut len_str: Bytes = list.new()
+                append_u64_dec(mut len_str, option.unwrap(resp_adv_len))
+                list.append(mut raw_resp, b"Content-Length: ")
+                list.append(mut raw_resp, len_str)
+                list.append(mut raw_resp, b"\r\n")
+                push_field(mut expected_resp_fields, b"Content-Length", len_str)
+            },
+            RespChunked => {
+                list.append(mut raw_resp, b"Transfer-Encoding: chunked\r\n")
+                push_field(mut expected_resp_fields, b"Transfer-Encoding", b"chunked")
+            },
+            Resp204 | RespCloseDelim => {},
+        }
+        list.append(mut raw_resp, b"\r\n")
+        let head_len = list.len(raw_resp)
+        match resp_kind {
+            RespFixed => {
+                list.append(mut raw_resp, resp_body)
+            },
+            RespChunked => {
+                let mut off = 0u64
+                while off < list.len(resp_body) {
+                    let take_n = std.order.min(
+                        1u64 + prng_range(mut rng, 17),
+                        list.len(resp_body) - off,
+                    )
+                    append_u64_hex(mut raw_resp, take_n)
+                    if prng_range(mut rng, 2) == 0 {
+                        list.append(mut raw_resp, b";ext=1")
+                    }
+                    list.append(mut raw_resp, b"\r\n")
+                    list.append(mut raw_resp, list.slice(resp_body, off, off + take_n))
+                    list.append(mut raw_resp, b"\r\n")
+                    off += take_n
+                }
+                list.append(mut raw_resp, b"0\r\n")
+                if let Some(tval) = resp_trailer_val {
+                    list.append(mut raw_resp, b"Digest-Example: ")
+                    list.append(mut raw_resp, tval)
+                    list.append(mut raw_resp, b"\r\n")
+                }
+                list.append(mut raw_resp, b"\r\n")
+            },
+            RespCloseDelim => {
+                list.append(mut raw_resp, resp_body)
+            },
+            Resp204 | Resp304 => {},
+        }
+
+        let wire_chunk_mode = prng_range(mut rng, 4)
+        let emit_len = if fault == RecvResetMidBody || fault == RecvTruncatedMidBody {
+            head_len + 2
+        } else {
+            list.len(raw_resp)
+        }
+        if wire_chunk_mode == 3 {
+            list.push(
+                mut wire_actions,
+                Chunk(std.http.copy_bytes(list.slice(raw_resp, 0, emit_len))),
+            )
+        } else {
+            let mut at = 0u64
+            while at < emit_len {
+                let step = match wire_chunk_mode {
+                    0 => 1u64,
+                    1 => 2u64,
+                    _ => 1u64 + prng_range(mut rng, 17),
+                }
+                let stop = std.order.min(at + step, emit_len)
+                list.push(
+                    mut wire_actions,
+                    Chunk(std.http.copy_bytes(list.slice(raw_resp, at, stop))),
+                )
+                at = stop
+            }
+        }
+        if fault == RecvResetMidBody {
+            list.push(mut wire_actions, Fault(Reset))
+        } else if fault == RecvTruncatedMidBody || resp_kind == RespCloseDelim {
+            list.push(mut wire_actions, CloseStream)
+        }
+    } else {
+        if list.len(raw_resp) > 0 {
+            list.push(mut wire_actions, Chunk(take raw_resp))
+        }
+        list.push(mut wire_actions, CloseStream)
+    }
+
+    let expected_keeps_alive = !client_close
+        && !server_close
+        && resp_kind != RespCloseDelim
+        && !expect_early_final
+        && fault != CutWithAnswer
+        && fault != CutNoAnswer
+    let ends_session = !expected_keeps_alive
+        || fault == RecvResetMidBody
+        || fault == RecvTruncatedMidBody
+
+    (
+        FuzzExchangeSpec(
+            req_kind,
+            target: take target,
+            req_fragments: take req_fragments,
+            use_segments_on_chunk,
+            req_trailer_val: take req_trailer_val,
+            client_close,
+            accept_te,
+            expect_continue,
+            expect_early_final,
+            interims,
+            resp_kind,
+            resp_status,
+            resp_reason: take resp_reason,
+            resp_tag: take resp_tag,
+            resp_body: take resp_body,
+            resp_adv_len,
+            resp_trailer_val: take resp_trailer_val,
+            server_close,
+            http10,
+            fault,
+            wire_chunk_mode: 0,
+            expected_req_wire: take expected_req_wire,
+            expected_resp_fields: take expected_resp_fields,
+            expected_keeps_alive,
+            ends_session,
+        ),
+        fail_send_at,
+    )
+}
+
+fn run_fuzz_session(n: Net, c: Clock, exchanges: List[FuzzExchangeSpec]) -> Bytes waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 10000)
+    let mut conn = result
+        .unwrap(std.http_client.open(n, std.net.localhost(80), "fuzz.test", c, end))
+    check_conn_blank(conn, true)
+    let mut expected_wire: Bytes = list.new()
+    let mut prev_status: u16 = 0
+    let mut prev_reason: Bytes = b""
+    let mut prev_fields: List[(Bytes, Bytes)] = list.new()
+    let mut prev_adv: Option[u64] = None
+    let mut have_prev = false
+
+    for i in 0u64 .. list.len(exchanges) {
+        let ex = exchanges[i]
+        if have_prev {
+            check_conn_invariants(
+                conn,
+                prev_status,
+                prev_reason,
+                prev_fields,
+                prev_adv,
+                true,
+                true,
+                false,
+                None,
+            )
+        }
+        if ex.accept_te {
+            result.unwrap(std.http_client.accept_trailers(mut conn, true))
+        }
+        let mut headers: List[std.http_client.Header] = list.new()
+        if ex.client_close {
+            list.push(
+                mut headers,
+                std.http_client.Header(name: "Connection", value: Public(b"close")),
+            )
+        }
+        let req_body: std.http_client.RequestBody = match ex.req_kind {
+            ReqGet | ReqHead => Fixed(0),
+            ReqFixed => {
+                let mut total = 0u64
+                for frag in ex.req_fragments {
+                    total += list.len(frag)
+                }
+                Fixed(total)
+            },
+            ReqChunked => Chunked,
+            ReqChunkedTrailers => {
+                let plan = result
+                    .unwrap(std.http.trailer_plan(
+                    digest_names(),
+                    std.http.TrailerLimits(bytes: 64, fields: 1),
+                ))
+                ChunkedTrailers(take plan)
+            },
+            ReqSegments => {
+                let mut segs: List[std.http_client.Segment] = list.new()
+                for frag in ex.req_fragments {
+                    list.push(mut segs, Plain(std.http.copy_bytes(frag)))
+                }
+                Segments(take segs)
+            },
+        }
+        let method = match ex.req_kind {
+            ReqGet => "GET",
+            ReqHead => "HEAD",
+            _ => "POST",
+        }
+        let req = std.http_client.Request(
+            method: string.from(method),
+            target: string.from(ex.target),
+            headers: take headers,
+            body: take req_body,
+        )
+        list.append(mut expected_wire, ex.expected_req_wire)
+        if ex.expect_continue {
+            result.unwrap(std.http_client.start_continue(mut conn, req, end))
+        } else {
+            result.unwrap(std.http_client.start(mut conn, req, end))
+        }
+        check_conn_blank(conn, false)
+
+        let mut early_final = false
+        if ex.expect_continue {
+            let cont = result.unwrap(std.http_client.await_continue(mut conn, 1_000_000_000))
+            if ex.expect_early_final {
+                assert(cont == FinalHead)
+                early_final = true
+            } else {
+                assert(cont == Continued)
+                check_conn_blank(conn, false)
+            }
+        }
+
+        if !early_final {
+            let mut cut_triggered = false
+            match ex.req_kind {
+                ReqFixed => {
+                    for frag in ex.req_fragments {
+                        if cut_triggered {
+                            break
+                        }
+                        match std.http_client.write(mut conn, frag) {
+                            Ok(()) => check_conn_blank(conn, false),
+                            Error(Write(Reset)) => {
+                                assert(ex.fault == CutWithAnswer || ex.fault == CutNoAnswer)
+                                cut_triggered = true
+                                check_conn_blank(conn, false)
+                            },
+                            Error(_) => fail("unexpected fixed upload error"),
+                        }
+                    }
+                },
+                ReqChunked => {
+                    for j in 0u64 .. list.len(ex.req_fragments) {
+                        if cut_triggered {
+                            break
+                        }
+                        let frag = ex.req_fragments[j]
+                        if ex.use_segments_on_chunk && list.len(frag) > 0 && j % 2 == 0 {
+                            let mid = list.len(frag) / 2
+                            let segs: List[std.http_client.Segment] = if mid > 0 {
+                                [
+                                    Plain(std.http.copy_bytes(list.slice(frag, 0, mid))),
+                                    Plain(std
+                                        .http
+                                        .copy_bytes(list.slice(frag, mid, list.len(frag)))),
+                                ]
+                            } else {
+                                [Plain(std.http.copy_bytes(frag))]
+                            }
+                            match std.http_client.write_segments(mut conn, segs) {
+                                Ok(()) => check_conn_blank(conn, false),
+                                Error(Write(Reset)) => {
+                                    assert(ex.fault == CutWithAnswer || ex.fault == CutNoAnswer)
+                                    cut_triggered = true
+                                    check_conn_blank(conn, false)
+                                },
+                                Error(_) => fail("unexpected segment upload error"),
+                            }
+                        } else {
+                            match std.http_client.write(mut conn, frag) {
+                                Ok(()) => check_conn_blank(conn, false),
+                                Error(Write(Reset)) => {
+                                    assert(ex.fault == CutWithAnswer || ex.fault == CutNoAnswer)
+                                    cut_triggered = true
+                                    check_conn_blank(conn, false)
+                                },
+                                Error(_) => fail("unexpected chunk upload error"),
+                            }
+                        }
+                    }
+                },
+                ReqChunkedTrailers => {
+                    for frag in ex.req_fragments {
+                        if cut_triggered {
+                            break
+                        }
+                        match std.http_client.write(mut conn, frag) {
+                            Ok(()) => check_conn_blank(conn, false),
+                            Error(Write(Reset)) => {
+                                assert(ex.fault == CutWithAnswer || ex.fault == CutNoAnswer)
+                                cut_triggered = true
+                                check_conn_blank(conn, false)
+                            },
+                            Error(_) => fail("unexpected trailer chunk upload error"),
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if ex.fault == CutWithAnswer || ex.fault == CutNoAnswer {
+                assert(cut_triggered)
+            }
+            let finished = if ex.req_kind == ReqChunkedTrailers {
+                let mut tf: List[(Bytes, Bytes)] = list.new()
+                push_field(mut tf, b"Digest-Example", ex.req_trailer_val)
+                std.http_client.finish_request_trailers(mut conn, tf, 4096)
+            } else {
+                std.http_client.finish_request(mut conn, 4096)
+            }
+            if ex.fault == CutNoAnswer {
+                let Error(Write(Reset)) = finished else {
+                    fail("expected write reset when no answer after cut")
+                }
+                check_conn_blank(conn, false)
+                break
+            }
+            result.unwrap(finished)
+        }
+
+        // Download (fresh) invariants.
+        check_conn_invariants(
+            conn,
+            ex.resp_status,
+            ex.resp_reason,
+            ex.expected_resp_fields,
+            ex.resp_adv_len,
+            ex.expected_keeps_alive,
+            false,
+            true,
+            None,
+        )
+        let watching = option.is_some(ex.resp_trailer_val)
+        if watching {
+            let cap = result
+                .unwrap(std.http.capture_trailers(
+                digest_names(),
+                std.http.TrailerLimits(bytes: 64, fields: 1),
+            ))
+            result.unwrap(std.http_client.watch_trailers(mut conn, take cap))
+        }
+        let mut body: Bytes = list.new()
+        let mut buf: Bytes = list.with_capacity(11)
+        let mut read_err: Option[std.http_client.Error] = None
+        loop {
+            list.clear(mut buf)
+            match std.http_client.read(mut conn, mut buf) {
+                Ok(0) => break,
+                Ok(got) => {
+                    assert(got == list.len(buf))
+                    list.append(mut body, buf)
+                    check_conn_invariants(
+                        conn,
+                        ex.resp_status,
+                        ex.resp_reason,
+                        ex.expected_resp_fields,
+                        ex.resp_adv_len,
+                        ex.expected_keeps_alive,
+                        false,
+                        false,
+                        None,
+                    )
+                },
+                Error(e) => {
+                    read_err = Some(e)
+                    break
+                },
+            }
+        }
+        match ex.fault {
+            RecvResetMidBody => {
+                let Some(Receive(Reset)) = read_err else {
+                    fail("expected Receive(Reset) mid-download")
+                }
+                check_conn_invariants(
+                    conn,
+                    ex.resp_status,
+                    ex.resp_reason,
+                    ex.expected_resp_fields,
+                    ex.resp_adv_len,
+                    false,
+                    false,
+                    false,
+                    None,
+                )
+                break
+            },
+            RecvTruncatedMidBody => {
+                let Some(PrematureEof) = read_err else {
+                    fail("expected PrematureEof mid-download")
+                }
+                check_conn_invariants(
+                    conn,
+                    ex.resp_status,
+                    ex.resp_reason,
+                    ex.expected_resp_fields,
+                    ex.resp_adv_len,
+                    false,
+                    false,
+                    false,
+                    None,
+                )
+                break
+            },
+            _ => {
+                assert(option.is_none(read_err))
+                assert(body == ex.resp_body)
+                if let Some(exp_tval) = ex.resp_trailer_val {
+                    let got_t = result.unwrap(std.http_client.take_trailers(mut conn))
+                    let Some((tn, tv)) = std.http.trailer_at(got_t, 0) else {
+                        fail("missing fuzz response trailer")
+                    }
+                    assert(tn == b"digest-example" && tv == exp_tval)
+                }
+                check_conn_invariants(
+                    conn,
+                    ex.resp_status,
+                    ex.resp_reason,
+                    ex.expected_resp_fields,
+                    ex.resp_adv_len,
+                    ex.expected_keeps_alive,
+                    ex.expected_keeps_alive,
+                    false,
+                    None,
+                )
+            },
+        }
+        prev_status = ex.resp_status
+        prev_reason = std.http.copy_bytes(ex.resp_reason)
+        prev_fields = list.new()
+        for (k, v) in ex.expected_resp_fields {
+            push_field(mut prev_fields, k, v)
+        }
+        prev_adv = ex.resp_adv_len
+        have_prev = true
+    }
+    std.http_client.close(take conn)
+    take expected_wire
+}
+
+@test
+fn http_client_keep_alive_state_machine_fuzz_oracle(tasks: Tasks) waits {
+    let sessions: u64 = 120
+    let mut rng: u64 = 0x20261225021u64
+    let mut scripts: List[ConnScript] = list.with_capacity(sessions)
+    let mut all_sessions: List[List[FuzzExchangeSpec]] = list.with_capacity(sessions)
+    let mut total_exchanges: u64 = 0
+
+    for _ in 0u64 .. sessions {
+        let max_ex = 2u64 + prng_range(mut rng, 5)
+        let mut ex_list: List[FuzzExchangeSpec] = list.new()
+        let mut wire_actions: List[RecvAction] = list.new()
+        let mut prior_req_bytes: u64 = 0
+        let mut fail_send_at: Option[u64] = None
+        for ex_idx in 0u64 .. max_ex {
+            let (
+                take spec,
+                cut_at,
+            ) = build_fuzz_exchange(mut rng, ex_idx, mut wire_actions, prior_req_bytes)
+            prior_req_bytes += list.len(spec.expected_req_wire)
+            if option.is_some(cut_at) {
+                fail_send_at = cut_at
+            }
+            let stop = spec.ends_session
+            list.push(mut ex_list, take spec)
+            total_exchanges += 1
+            if stop {
+                break
+            }
+        }
+        list.push(
+            mut scripts,
+            ConnScript(recv_actions: take wire_actions, fail_send_after_bytes: fail_send_at),
+        )
+        list.push(mut all_sessions, take ex_list)
+    }
+    assert(total_exchanges >= 250)
+
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 1048576)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_scripted_clock)
+    let provider = task.spawn(tasks, bytes 4194304, take port, take scripts, serve_oracle_net)
+
+    let mut expected_wires: List[Bytes] = list.with_capacity(sessions)
+    for s in 0u64 .. sessions {
+        let exp = run_fuzz_session(n, c, all_sessions[s])
+        list.push(mut expected_wires, take exp)
+    }
+
+    let sent_log = result.unwrap(task.join(take provider))
+    result.unwrap(task.join(take driver))
+    assert(list.len(sent_log) == sessions)
+    for s in 0u64 .. sessions {
+        assert(sent_log[s] == expected_wires[s])
+    }
+}
+
+fn run_zero_alloc_keep_alive_client(n: Net, c: Clock) -> bool waits {
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let mut conn = result
+        .unwrap(std.http_client.open(n, std.net.localhost(80), "reuse.test", c, end))
+    let get_req = std.http_client.Request(
+        method: "GET",
+        target: "/g",
+        headers: list.new(),
+        body: Fixed(0),
+    )
+    let fixed_req = std.http_client.Request(
+        method: "POST",
+        target: "/f",
+        headers: list.new(),
+        body: Fixed(6),
+    )
+    let chunk_req = std.http_client.Request(
+        method: "POST",
+        target: "/c",
+        headers: list.new(),
+        body: Chunked,
+    )
+    let segs: List[
+        std.http_client.Segment,
+    ] = [Plain(b"chunk-seg-alpha-0123456789-"), Plain(b"chunk-seg-beta-0123456789")]
+    let mut out: Bytes = list.with_capacity(64)
+
+    let trial = bound bytes 0 {
+        for i in 0u64 .. 20 {
+            let mode = i % 3
+            if mode == 0 {
+                result.unwrap(std.http_client.start(mut conn, get_req, end))
+            } else if mode == 1 {
+                result.unwrap(std.http_client.start(mut conn, fixed_req, end))
+                if std.http_client.keeps_alive(conn)
+                    || std.http_client.status(std.http_client.head(conn)) != 0 {
+                    return false
+                }
+                result.unwrap(std.http_client.write(mut conn, b"ab"))
+                result.unwrap(std.http_client.write(mut conn, b"cdef"))
+            } else {
+                result.unwrap(std.http_client.start(mut conn, chunk_req, end))
+                if std.http_client.keeps_alive(conn)
+                    || std.http_client.status(std.http_client.head(conn)) != 0 {
+                    return false
+                }
+                result.unwrap(std.http_client.write(mut conn, b"part1"))
+                result.unwrap(std.http_client.write_segments(mut conn, segs))
+                if std.http_client.keeps_alive(conn)
+                    || std.http_client.field_count(std.http_client.head(conn)) != 0
+                    || std.http_client.reason(std.http_client.head(conn)) != b"" {
+                    return false
+                }
+            }
+            result.unwrap(std.http_client.finish_request(mut conn, 1024))
+            let h = std.http_client.head(conn)
+            if !std.http_client.keeps_alive(conn)
+                || std.http_client.status(h) != 200
+                || std.http_client.reason(h) != b"OK" {
+                return false
+            }
+            list.clear(mut out)
+            while result.unwrap(std.http_client.read(mut conn, mut out)) != 0 {}
+            if out != b"pong" || !std.http_client.reusable(conn) {
+                return false
+            }
+        }
+        true
+    }
+    std.http_client.close(take conn)
+    match trial {
+        Ok(true) => true,
+        _ => false,
+    }
+}
+
+@test
+fn http_client_keep_alive_zero_alloc_reuse(tasks: Tasks) waits {
+    let mut actions: List[RecvAction] = list.with_capacity(20)
+    for i in 0u64 .. 20 {
+        if i % 2 == 0 {
+            list.push(
+                mut actions,
+                Chunk(b"HTTP/1.1 200 OK\r\nX-Kind: fixed\r\nContent-Length: 4\r\n\r\npong"),
+            )
+        } else {
+            list.push(
+                mut actions,
+                Chunk(
+                    b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\n\r\n",
+                ),
+            )
+        }
+    }
+    let mut scripts: List[ConnScript] = list.with_capacity(1)
+    list.push(mut scripts, ConnScript(recv_actions: take actions, fail_send_after_bytes: None))
+    let (take world, c) = std.sim.world.new(1, 0, 0)
+    let (n, take port) = provide.net(bytes 131072)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_scripted_clock)
+    let provider = task.spawn(tasks, bytes 262144, take port, take scripts, serve_oracle_net)
+    let ok = run_zero_alloc_keep_alive_client(n, c)
+    let _ = result.unwrap(task.join(take provider))
+    result.unwrap(task.join(take driver))
+    assert(ok)
+}
