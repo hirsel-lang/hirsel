@@ -1,0 +1,590 @@
+/// What the answer to a source tree request says of the tree.
+pub type TreeReceipt {
+    root: String,
+    base: Option[String],
+    work: source_tree.Work,
+    lock: Option[String],
+    toolchain: String,
+    profile: String,
+    // The SHA-256 of the program that the request wrote.
+    output: Option[String],
+}
+
+/// A served source tree request, with the launcher that runs what it hands over.
+pub type TreeServed {
+    served: Served,
+    launcher: prepared_run.Launcher,
+    receipt: TreeReceipt,
+}
+
+type TreePlace {
+    // The directory that `--code-store` lies in, and its path there.
+    base: Dir,
+    path: String,
+    store: source_tree.Store,
+}
+
+// What a tree gives a request.
+type TreeCapture {
+    name: String,
+    // From the tree's root to the workspace, empty when they are one.
+    prefix: String,
+    planned: Planned,
+    // What the member's manifests name beside its sources, at their paths in the tree.
+    beside: List[(String, Bytes)],
+}
+
+const TREE_GENERATION_BYTES: u64 = 536870912
+
+/// Answers a check, build or test whose sources are those of `asked.root`.
+pub fn serve_tree(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    asked: compiler_flags_core.TreeSource,
+    pipes: source_tree.Pipes,
+) -> TreeServed waits {
+    let mut receipt = TreeReceipt(
+        root: std.digest.to_hex(asked.root),
+        base: None,
+        work: source_tree.Work(dirs: 0, files: 0, bytes: 0),
+        lock: None,
+        toolchain: std.hex.encode(prepared_run.compiler_digest(launcher)),
+        profile: if parse.has_option(commands, request, "--release") {
+            "release"
+        } else {
+            "dev"
+        },
+        output: None,
+    )
+    let mut home = clone(launcher)
+    let served = match tree_request(d, t, mut home, commands, request, asked, pipes, mut receipt) {
+        Ok(take served) => take served,
+        Error(take refused) => Shown(take refused),
+    }
+    TreeServed(served: take served, launcher: take home, receipt: take receipt)
+}
+
+fn tree_request(
+    d: Dir,
+    t: Dir,
+    mut launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    given: parse.Request,
+    asked: compiler_flags_core.TreeSource,
+    pipes: source_tree.Pipes,
+    mut receipt: TreeReceipt,
+) -> Result[Served, render.Output] waits {
+    let command = clone(commands[given.command].name)
+    let json = parse.has_option(commands, given, "--json")
+    let contract = if command == "check"
+        || parse.has_option(commands, given, "--list")
+        || parse.has_option(commands, given, "--explain") {
+        "read"
+    } else {
+        "execute"
+    }
+    let invalid = scoped fn(field: String, why: String) -> render.Output {
+        compiler_flags_core.invalid_output(command, contract, json, Some(clone(field)), why)
+    }
+    let triple = prepared_run.host_triple()
+    let mut request = clone(given)
+    launcher = compiler_flags_cli.limited(launcher, commands, mut request)?
+    let mut recipe: Option[compiler_flags_core.NativePlan] = None
+    if command != "check" {
+        let native = driver_call.resolve_build(d, t, commands, request, triple)
+            ?=> |why| invalid("request", why)
+        request.native = Some(take native)
+        match compiler_flags_core.evaluate_compiler_arm_flags(commands, request, triple, false) {
+            Some(Finish(take refused)) => return Error(take refused),
+            Some(EmitRecipe(plan: take plan, ..)) => {
+                recipe = Some(take plan)
+            },
+            _ => {},
+        }
+    }
+    let place = tree_place(d, asked.code_store) ?=> |why| invalid("request", why)
+    let limits = source_tree.default_limits()
+    if let Some(id) = source_tree.base_root(place.store, asked.base, asked.member, limits) {
+        receipt.base = Some(std.digest.to_hex(id))
+    }
+    let chosen = if option.is_none(view recipe) {
+        let Some(
+            take chosen,
+        ) = goal(
+            d,
+            commands,
+            request,
+            check.ENTRY_CHARGE,
+            triple,
+            scoped fn(spec: String) -> bool {
+                check.test_credential_flag(spec)
+            },
+        ) else {
+            return Error(render.unserved_for(command, json))
+        }
+        if let InvalidGoal(out) = view chosen {
+            return Error(clone(out))
+        }
+        Some(take chosen)
+    } else {
+        None
+    }
+    let tree = source_tree.open(asked.root, clone(place.store), limits)
+    let mut reference = Some(check_revision.tree_reference(take tree, pipes))
+    let captured = tree_capture(
+        d,
+        t,
+        launcher,
+        commands,
+        request,
+        asked,
+        command,
+        contract,
+        triple,
+        mut reference,
+    )
+    let Some(take pinned) = take reference else {
+        return Error(failed("the source tree was lost"))
+    }
+    let check_revision.Reference(
+        source: Tree(tree: take tree, ..),
+        fault: take fault,
+        ..,
+    ) = take pinned else {
+        return Error(failed("the source tree was lost"))
+    }
+    let mut tree = take tree
+    receipt.work = tree.work
+    let broken = scoped fn(why: String) -> render.Output {
+        render.refusal_output(
+            json,
+            command,
+            contract,
+            Class(Blocked()),
+            "source_tree", "source tree \(receipt.root): \(why)",
+            None,
+        )
+    }
+    if let Some(why) = view fault {
+        return Error(broken(why))
+    }
+    if let Ok(found) = view captured {
+        receipt.lock = captured_digest(found.planned.capture, "hirsel.lock")
+    }
+    source_tree.settle(mut tree, asked.member) ?=> |why| broken(why)
+    let found = match take captured {
+        Ok(take found) => take found,
+        Error(take refused) => return Error(take refused),
+    }
+    let TreeCapture(
+        name: take name,
+        prefix: take prefix,
+        planned: take planned,
+        beside: take beside,
+    ) = take found
+    let view_dir = source_tree.lay_out(place.store, prefix, beside) ?=> |why| broken(why)
+    let caches = std.dir.create_dir_all(place.base, "\(place.path)/cache")
+        ?=> |_| broken("cannot create \(asked.code_store)/cache")
+    launcher = prepared_run.within(
+        prepared_run.housed(launcher, prepared_run.Home(sources: view_dir, caches)),
+        prefix,
+        name,
+        asked.member,
+    )
+    let root = if string.is_empty(prefix) {
+        view_dir
+    } else {
+        host.open_dir(view_dir, clone(prefix)) ?=> |_| broken("cannot open \(prefix)")
+    }
+    if let Some(native) = view recipe {
+        let written = tree_recipe(
+            t,
+            launcher,
+            commands,
+            request,
+            triple,
+            view_dir,
+            place,
+            name,
+            planned,
+        )
+        return Ok(Shown(compiler_flags_cli.recipe_output(take written, native, json)))
+    }
+    let chosen = option.unwrap(take chosen)
+    if let Tested(plan) = view chosen {
+        return Ok(planned_tests(
+            root,
+            launcher,
+            asked.member,
+            plan,
+            test_options(plan, clone(plan.cache)),
+            [],
+            Some(Captured(member: take name, planned: take planned)),
+            "",
+        ))
+    }
+    let mut cache = driver_call.NoStore
+    let opened = prepared_run.request_store(launcher, None)
+        ?=> |why| format_goal_output(
+            chosen,
+            render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
+        )
+    if let Some(take db) = take opened {
+        cache = driver_call.DefaultStore(
+            take db,
+            driver_call.Remotes(
+                release: None,
+                depot: None,
+                trust: [],
+                pin: prepared_run.writer_identity(),
+                forced: false,
+            ),
+        )
+    }
+    Ok(compile_planned(root, t, launcher, name, chosen, planned, None, mut cache))
+}
+
+fn tree_place(d: Dir, code_store: String) -> Result[TreePlace, String] waits {
+    let outside = "--code-store \(code_store) must be under the working directory or the user cache root"
+    let Some((base, below)) = prepared_run.writable_place(d, code_store)? else {
+        return Error(take outside)
+    }
+    let Some(take path) = compiler_flags_core.normalize_rel(below) else {
+        return Error(take outside)
+    }
+    let store = source_tree.Store(
+        dir: base,
+        path: "\(path)/source-tree",
+        generation: TREE_GENERATION_BYTES,
+    )
+    Ok(TreePlace(base, path: take path, store: take store))
+}
+
+fn tree_capture(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    asked: compiler_flags_core.TreeSource,
+    command: String,
+    contract: String,
+    triple: String,
+    mut reference: Option[check_revision.Reference],
+) -> Result[TreeCapture, render.Output] waits {
+    let json = parse.has_option(commands, request, "--json")
+    let invalid = scoped fn(field: String, why: String) -> render.Output {
+        compiler_flags_core.invalid_output(command, contract, json, Some(clone(field)), why)
+    }
+    let read_members = scoped fn(raw: Bytes) -> Result[Option[List[String]], String] {
+        driver_call.root_workspace_members(raw)
+    }
+    let found = match reference {
+        Some(mut pinned) => tree_member_at(mut pinned, asked.member, read_members),
+        None => Error("the source tree was lost"),
+    }
+    let (name, raw, prefix) = found ?=> |why| invalid("package", why)
+    let Some(manifest) = view raw else {
+        return Error(invalid("package", "\(asked.member) has no hirsel.hdata in the source tree"))
+    }
+    if name == "." {
+        if let Ok(Some(names)) = read_members(manifest) {
+            if json {
+                return Error(json_workspace_root_refusal(command, contract, names))
+            }
+            let mut listed = string.new()
+            string.join(mut listed, names, ", ")
+            return Error(invalid(
+                "package", "\(dep_edit_core.dep_join_rel(asked.member, "hirsel.hdata")) is a workspace root, not a package; name a member directory. Declared members: \(listed)",
+            ))
+        }
+    }
+    let packages = compiler_flags_core.package_source(commands, request)
+        ?=> |why| invalid("request", why)
+    tree_locks(
+        d,
+        mut reference,
+        asked.member,
+        packages,
+        compiler_flags_core.offline_flag(commands, request),
+        command == "test",
+    )
+        ?=> |why| invalid("lock", why)
+    if let Some(mut pinned) = reference {
+        if !string.is_empty(prefix) {
+            pinned.prefix = clone(prefix)
+        }
+    }
+    let mut diagnostic: Option[diagnostic.Diagnostic] = None
+    let mut files: List[String] = []
+    let purpose = match command {
+        "check" => driver_call.Analysis,
+        "test" => driver_call.Tests(true),
+        _ => driver_call.Production,
+    }
+    let named = prepared_run.within(launcher, prefix, name, asked.member)
+    let planned = capture_from(
+        d,
+        mut reference,
+        named,
+        name,
+        purpose,
+        packages,
+        None,
+        mut diagnostic,
+        mut files,
+    )
+        ?=> |o| if json {
+            json_plan_error(command, contract, take diagnostic, take o)
+        } else {
+            placed(named, o)
+        }
+    let beside = match reference {
+        Some(mut pinned) => {
+            pinned.prefix = "."
+            tree_files_beside(
+                t,
+                mut pinned,
+                commands,
+                request,
+                planned,
+                prefix,
+                name,
+                asked.member,
+                triple,
+            )
+        },
+        None => Error("the source tree was lost"),
+    }
+        ?=> |why| invalid("package", why)
+    Ok(TreeCapture(
+        name: take name,
+        prefix: take prefix,
+        planned: take planned,
+        beside: take beside,
+    ))
+}
+
+// The member's path in its workspace, its manifest, and the workspace's path in the tree, which is
+// empty at the root. Leaves the reference reading from the tree's root.
+fn tree_member_at(
+    mut pinned: check_revision.Reference,
+    member: String,
+    members: scoped fn(Bytes) -> Result[Option[List[String]], String],
+) -> Result[(String, Option[Bytes], String), String] waits {
+    let name = check_revision.reference_member(mut pinned, member, members)?
+    let raw = check_revision.file(
+        mut pinned,
+        dep_edit_core.dep_join_rel(name, "hirsel.hdata"),
+        source.hdata.limits().bytes,
+    )?
+    let prefix = if pinned.prefix == "." {
+        ""
+    } else {
+        clone(pinned.prefix)
+    }
+    pinned.prefix = "."
+    Ok((take name, take raw, take prefix))
+}
+
+// Refuses a tree whose locks are not the ones its manifests give, as `--locked` does. A tree with
+// no readable workspace is left to the compile, which reports why.
+fn tree_locks(
+    d: Dir,
+    mut reference: Option[check_revision.Reference],
+    member: String,
+    packages: compiler_flags_core.PackageSource,
+    offline: Option[String],
+    tests: bool,
+) -> Result[(), String] waits {
+    let target = if member == "." {
+        ""
+    } else {
+        clone(member)
+    }
+    let Ok(ws) = dep_edit_cli.discover_at(d, mut reference, map.new(), target, tests) else {
+        return Ok(())
+    }
+    for found in ws.members {
+        if let Error(_) = check.package_fields_valid(found.doc, found.node) {
+            return Ok(())
+        }
+    }
+    dep_edit_cli.verify_input_locks(
+        d,
+        mut reference,
+        ws,
+        packages.store,
+        offline,
+        packages.libraries,
+    )
+}
+
+// Whether a captured manifest may name a file that is not a source.
+fn names_files(capture: Bytes) -> bool {
+    let mut at = 0u64
+    while let Some((path, from, next)) = captured_header(capture, at) {
+        at = next
+        if string.starts_with(path, "@") || std.path.name(path) != "hirsel.hdata" {
+            continue
+        }
+        let Ok(text) = string.from_utf8(clone(list.slice(capture, from, next))) else {
+            continue
+        }
+        for word in ["foreign", "Exec", "sealed", "file:"] {
+            if string.contains(text, word) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Reads what the member's manifests and the request's grants name beside the sources. A missing
+// file is left to the reader that needs it.
+fn tree_files_beside(
+    t: Dir,
+    mut pinned: check_revision.Reference,
+    commands: List[table.Command],
+    request: parse.Request,
+    planned: Planned,
+    prefix: String,
+    name: String,
+    member: String,
+    triple: String,
+) -> Result[List[(String, Bytes)], String] waits {
+    let mut paths: List[String] = []
+    let add = scoped fn(path: String, mut paths: List[String]) {
+        if let Some(take clean) = compiler_flags_core.normalize_rel(path) {
+            if !list.contains(paths, clean) {
+                list.push(mut paths, take clean)
+            }
+        }
+    }
+    for opt in request.options {
+        if table.option_name(commands[request.command], opt.option) != "--grant" {
+            continue
+        }
+        let spec = option.unwrap_or(clone(opt.value), "")
+        for word in ["Exec=", "LaunchExec=", "InstalledExec="] {
+            if let Some(value) = string.strip_prefix(spec, word) {
+                if let Some((path, _)) = string.rsplit_once(value, " ") {
+                    add(path, mut paths)
+                }
+            }
+        }
+    }
+    if names_files(planned.capture) {
+        let library = standard(t, planned.standard) ?=> |o| render.bare_reason(o.err)
+        let tests = commands[request.command].name == "test"
+        let read = if tests {
+            check.member_test_input(planned.capture, name, library)
+        } else {
+            check.member_input(planned.capture, name, library)
+        }
+        if let Ok(input) = view read {
+            let triple = match view request.native {
+                Some(plan) => clone(plan.triple),
+                None => clone(triple),
+            }
+            for (_, code) in input.foreign {
+                match view code {
+                    NativeCode(native) => {
+                        for row in native.archives {
+                            if row.target == triple && row.data == None {
+                                add(dep_edit_core.dep_join_rel(prefix, row.file), mut paths)
+                            }
+                        }
+                    },
+                    ContainedCode(wasm) => {
+                        if wasm.data == None {
+                            add(dep_edit_core.dep_join_rel(prefix, wasm.file), mut paths)
+                        }
+                    },
+                }
+            }
+            let add_bindings = scoped fn(bindings: check.TestBindings, mut paths: List[String]) {
+                if let Some(exec) = view bindings.exec {
+                    add(exec.path, mut paths)
+                }
+                if !tests {
+                    return
+                }
+                for (_, binding) in bindings.secrets {
+                    if let Some(path) = string.strip_prefix(binding, "file:") {
+                        add(dep_edit_core.dep_join_rel(member, path), mut paths)
+                    }
+                }
+            }
+            add_bindings(view input.bindings, mut paths)
+            for run in input.runs {
+                add_bindings(view run.bindings, mut paths)
+                for (_, path) in run.sealed {
+                    add(dep_edit_core.dep_join_rel(member, path), mut paths)
+                }
+            }
+        }
+    }
+    check_revision.gather(mut pinned, paths)?
+    let limit = source_tree.default_limits().file
+    let mut found: List[(String, Bytes)] = []
+    for path in paths {
+        if let Some(take data) = check_revision.file(mut pinned, path, limit)? {
+            list.push(mut found, (clone(path), take data))
+        }
+    }
+    Ok(take found)
+}
+
+fn tree_recipe(
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    triple: String,
+    sources: Dir,
+    place: TreePlace,
+    name: String,
+    planned: Planned,
+) -> Result[String, String] waits {
+    let (
+        build,
+        slots,
+    ) = compiler_flags_core.recipe_build(commands, request, check.ENTRY_CHARGE, triple)?
+    let library = standard(t, planned.standard) ?=> |o| render.bare_reason(o.err)
+    compiler_flags_cli.write_recipe(
+        launcher,
+        sources,
+        (clone(planned.capture), clone(name), take library),
+        build,
+        slots,
+        (place.base, clone(place.path)),
+    )
+}
+
+/// `output` with the tree's receipt in its JSON object.
+pub fn with_receipt(take output: render.Output, receipt: TreeReceipt) -> render.Output {
+    let Some((head, tail)) = string.rsplit_once(output.out, "}") else {
+        return take output
+    }
+    let mut out = clone(head)
+    string.push(mut out, ",\"source_tree\":")
+    string.push(mut out, receipt_json(receipt))
+    string.push(mut out, "}")
+    string.push(mut out, tail)
+    render.Output(status: output.status, out: take out, err: clone(output.err))
+}
+
+fn receipt_json(receipt: TreeReceipt) -> String {
+    let quoted = fn(text: Option[String]) -> String {
+        match view text {
+            Some(found) => std.json.quote(found),
+            None => "null",
+        }
+    }
+    let work = receipt.work
+    "{\"root\":\"\(receipt.root)\",\"base\":\(quoted(receipt.base)),\"dirs_demanded\":\(work.dirs),\"files_demanded\":\(work.files),\"bytes_demanded\":\(work.bytes),\"lock_sha256\":\(quoted(receipt.lock)),\"toolchain\":\"\(receipt.toolchain)\",\"profile\":\"\(receipt.profile)\",\"output_sha256\":\(quoted(receipt.output))}"
+}

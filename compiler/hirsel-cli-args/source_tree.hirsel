@@ -1,0 +1,1040 @@
+/// SHA-256. A file's covers its exact bytes and a link's those of its target. A directory's is
+/// `std.digest.domain_hash` of "hirsel.codebase.directory.v1" and its encoding.
+pub type Digest = Inline[u8, 32]
+
+pub type Kind: plain + key = Regular | Executable | Link
+
+/// The files and links below a directory, each counted at every path it has there.
+pub type Summary: plain + key {
+    leaves: u64,
+    /// The lengths of their paths from the directory, added up.
+    path_bytes: u64,
+    /// The length of the longest of these paths.
+    longest: u64,
+}
+
+pub type Entry: plain + key =
+    Leaf(kind: Kind, id: Digest, size: u64)
+    | Folder(id: Digest, summary: Summary)
+
+/// What a request accepts. Crossing a limit is always refused.
+pub type Limits: plain {
+    path: u64,
+    link: u64,
+    file: u64,
+    /// For a tree, the lengths of its paths and 64 for each file and link.
+    charge: u64,
+    /// The bytes of one encoded directory.
+    directory: u64,
+    /// The directories one request reads, and their encoded bytes.
+    folders: u64,
+    held: u64,
+    /// The payload of one frame.
+    frame: u64,
+}
+
+pub type Limit: plain + key = PathBytes | LinkBytes | FileBytes | TreeCharge | DirectoryBytes
+
+pub type Refusal: plain + key =
+    WrongId
+    | Truncated
+    | LongNumber
+    | LargeNumber
+    | TrailingBytes
+    | UnknownTag
+    | EmptyName
+    | DotName
+    | SlashInName
+    | NulInName
+    | NameNotUtf8
+    | Disordered
+    | RepeatedName
+    | EmptyFolder
+    | EmptyLink
+    | SummaryOverflow
+    | TooLarge(Limit)
+
+/// A directory whose bytes are in the only valid form and have its ID.
+pub opaque type Directory: send {
+    data: Bytes,
+    rows: Map[Bytes, Entry],
+    summary: Summary,
+}
+
+const DOMAIN: String = "hirsel.codebase.directory.v1"
+
+const FOLDER_TAG: u8 = 3
+
+const NEED_DIRS: u8 = 1
+
+const NEED_FILES: u8 = 2
+
+const RESULT: u8 = 3
+
+const DIRS_REPLY: u8 = 0x81
+
+const FILES_REPLY: u8 = 0x82
+
+const HEADER: u64 = 5
+
+/// The links one path may lead through.
+const MOST_LINKS: u64 = 40
+
+/// The roots a store remembers, one for each member.
+const MOST_ROOTS: u64 = 64
+
+pub fn default_limits() -> Limits noalloc {
+    Limits(
+        path: 4096,
+        link: 4096,
+        file: 67108864,
+        charge: 16777216,
+        directory: 4194304,
+        folders: 65536,
+        held: 67108864,
+        frame: 68157440,
+    )
+}
+
+pub fn directory_id(data: Bytes) -> Digest noalloc {
+    std.digest.domain_hash(string.as_bytes(DOMAIN), data)
+}
+
+/// A digest of exactly 64 lowercase hex digits.
+pub fn digest(text: String) -> Option[Digest] noalloc {
+    let Ok(id) = std.digest.from_hex(text) else {
+        return None
+    }
+    for byte in string.as_bytes(text) {
+        if byte >= b'A' && byte <= b'F' {
+            return None
+        }
+    }
+    Some(id)
+}
+
+pub fn find(node: Directory, name: Bytes) -> Option[Entry] noalloc {
+    let Some(entry) = map.get(node.rows, name) else {
+        return None
+    }
+    Some(clone(entry))
+}
+
+pub fn summary(node: Directory) -> Summary noalloc {
+    node.summary
+}
+
+/// Checks bytes against the ID they were asked for by, the format and the limits.
+pub fn decode(expected: Digest, take data: Bytes, limits: Limits) -> Result[Directory, Refusal] {
+    if list.len(data) > limits.directory {
+        return Error(TooLarge(DirectoryBytes))
+    }
+    if directory_id(data) != expected {
+        return Error(WrongId)
+    }
+    let mut at = 0u64
+    let count = number(data, mut at)?
+    let mut total = Summary(leaves: 0, path_bytes: 0, longest: 0)
+    let mut found: Map[Bytes, Entry] = map.new()
+    let mut last: Option[(u64, u64, bool)] = None
+    for _ in 0u64 .. count {
+        let (from, to, entry) = row(data, mut at)?
+        let name = list.slice(data, from, to)
+        check_name(name)?
+        let folder = is_folder(entry)
+        if let Some((start, end, was)) = last {
+            match name_order(list.slice(data, start, end), was, name, folder) {
+                Less => (),
+                Equal => return Error(RepeatedName),
+                Greater => return Error(Disordered),
+            }
+        }
+        // A folder can follow a leaf of its name with others between them.
+        if map.get(found, name) != None {
+            return Error(RepeatedName)
+        }
+        check_entry(entry, limits)?
+        total = with_entry(total, to - from, entry)?
+        map.insert(mut found, clone(name), entry)
+        last = Some((from, to, folder))
+    }
+    if at != list.len(data) {
+        return Error(TrailingBytes)
+    }
+    if total.longest > limits.path {
+        return Error(TooLarge(PathBytes))
+    }
+    let room = int.saturating_sub(limits.charge, total.path_bytes)
+    if total.path_bytes > limits.charge || total.leaves > room / 64 {
+        return Error(TooLarge(TreeCharge))
+    }
+    Ok(Directory(data: take data, rows: take found, summary: total))
+}
+
+fn is_folder(entry: Entry) -> bool noalloc {
+    match entry {
+        Leaf(..) => false,
+        Folder(..) => true,
+    }
+}
+
+// A folder's name compares as if `/` followed it, and another's as if NUL did.
+fn name_order(a: Bytes, a_folder: bool, b: Bytes, b_folder: bool) -> Order noalloc {
+    let shared = order.min(list.len(a), list.len(b))
+    match list.compare_bytes(list.slice(a, 0, shared), list.slice(b, 0, shared)) {
+        Equal => (),
+        other => return other,
+    }
+    let next = fn(name: Bytes, at: u64, folder: bool) -> u8 noalloc {
+        if at < list.len(name) {
+            name[at]
+        } else if folder {
+            b'/'
+        } else {
+            0
+        }
+    }
+    match order.compare(next(a, shared, a_folder), next(b, shared, b_folder)) {
+        Equal => order.compare(list.len(a), list.len(b)),
+        other => other,
+    }
+}
+
+fn check_name(name: Bytes) -> Result[(), Refusal] noalloc {
+    if list.is_empty(name) {
+        return Error(EmptyName)
+    }
+    if name == b"." || name == b".." {
+        return Error(DotName)
+    }
+    if let Some(at) = std.list.find_byte2(name, 0, list.len(name), b'/', 0) {
+        return Error(
+            if name[at] == 0 {
+                NulInName
+            } else {
+                SlashInName
+            },
+        )
+    }
+    if !string.is_utf8(name) {
+        return Error(NameNotUtf8)
+    }
+    Ok(())
+}
+
+fn check_entry(entry: Entry, limits: Limits) -> Result[(), Refusal] noalloc {
+    match entry {
+        Leaf(kind: Link, size: size, ..) => {
+            if size == 0 {
+                return Error(EmptyLink)
+            }
+            if size > limits.link {
+                return Error(TooLarge(LinkBytes))
+            }
+        },
+        Leaf(size: size, ..) => {
+            if size > limits.file {
+                return Error(TooLarge(FileBytes))
+            }
+        },
+        Folder(summary: below, ..) => {
+            if below.leaves == 0 {
+                return Error(EmptyFolder)
+            }
+        },
+    }
+    Ok(())
+}
+
+fn with_entry(total: Summary, name: u64, entry: Entry) -> Result[Summary, Refusal] noalloc {
+    let more = match entry {
+        Leaf(..) => Summary(leaves: 1, path_bytes: name, longest: name),
+        Folder(summary: below, ..) => {
+            let Some(prefixes) = int.checked_mul(name + 1, below.leaves) else {
+                return Error(SummaryOverflow)
+            }
+            let Some(path_bytes) = int.checked_add(below.path_bytes, prefixes) else {
+                return Error(SummaryOverflow)
+            }
+            let Some(longest) = int.checked_add(below.longest, name + 1) else {
+                return Error(SummaryOverflow)
+            }
+            Summary(leaves: below.leaves, path_bytes, longest)
+        },
+    }
+    let Some(leaves) = int.checked_add(total.leaves, more.leaves) else {
+        return Error(SummaryOverflow)
+    }
+    let Some(path_bytes) = int.checked_add(total.path_bytes, more.path_bytes) else {
+        return Error(SummaryOverflow)
+    }
+    Ok(Summary(leaves, path_bytes, longest: order.max(total.longest, more.longest)))
+}
+
+// The bounds of the name at `at` and its entry.
+fn row(data: Bytes, mut at: u64) -> Result[(u64, u64, Entry), Refusal] noalloc {
+    let end = list.len(data)
+    let length = number(data, mut at)?
+    let from = at
+    if length >= end - at {
+        return Error(Truncated)
+    }
+    at += length
+    let to = at
+    let tag = data[at]
+    if tag > FOLDER_TAG {
+        return Error(UnknownTag)
+    }
+    if end - at < 33 {
+        return Error(Truncated)
+    }
+    let id: Digest = option.unwrap(inline.from_bytes(list.slice(data, at + 1, at + 33)))
+    at += 33
+    let first = number(data, mut at)?
+    let entry = match tag {
+        0 => Leaf(kind: Regular, id, size: first),
+        1 => Leaf(kind: Executable, id, size: first),
+        2 => Leaf(kind: Link, id, size: first),
+        _ => {
+            let path_bytes = number(data, mut at)?
+            let longest = number(data, mut at)?
+            Folder(id, summary: Summary(leaves: first, path_bytes, longest))
+        },
+    }
+    Ok((from, to, entry))
+}
+
+// An unsigned LEB128 number in its shortest form.
+fn number(data: Bytes, mut at: u64) -> Result[u64, Refusal] noalloc {
+    let end = list.len(data)
+    let mut value = 0u64
+    let mut shift = 0u64
+    loop {
+        if at >= end {
+            return Error(Truncated)
+        }
+        let byte = data[at]
+        at += 1
+        // The tenth byte has room for one bit.
+        if shift == 63 && byte > 1 {
+            return Error(LargeNumber)
+        }
+        value |= (int.widen(byte & 127) : u64) << shift
+        if byte < 128 {
+            return if byte == 0 && shift > 0 {
+                Error(LongNumber)
+            } else {
+                Ok(value)
+            }
+        }
+        shift += 7
+    }
+}
+
+fn reason(why: Refusal) -> String {
+    match why {
+        WrongId => "its bytes do not have its digest",
+        Truncated => "it ends inside a row",
+        LongNumber => "it has a number that is not in its shortest form",
+        LargeNumber => "it has a number over 64 bits",
+        TrailingBytes => "bytes follow its last row",
+        UnknownTag => "it has an entry of an unknown kind",
+        EmptyName => "it has an empty name",
+        DotName => "it has an entry named `.` or `..`",
+        SlashInName => "it has a name with a slash",
+        NulInName => "it has a name with a NUL byte",
+        NameNotUtf8 => "it has a name that is not UTF-8",
+        Disordered => "its names are out of order",
+        RepeatedName => "it has a name twice",
+        EmptyFolder => "it lists an empty folder",
+        EmptyLink => "it has a link without a target",
+        SummaryOverflow => "its summary is over 64 bits",
+        TooLarge(PathBytes) => "it has a path over the limit",
+        TooLarge(LinkBytes) => "it has a link over the limit",
+        TooLarge(FileBytes) => "it has a file over the limit",
+        TooLarge(TreeCharge) => "it holds more paths than the limit",
+        TooLarge(DirectoryBytes) => "its encoding is over the limit",
+    }
+}
+
+fn frame(tag: u8, payload: List[Bytes]) -> Bytes {
+    let mut size = 0u64
+    for part in payload {
+        size += list.len(part)
+    }
+    let mut out: Bytes = list.with_capacity(HEADER + size)
+    list.push(mut out, tag)
+    list.put_word_le(mut out, (int.narrow(size) : u32))
+    for part in payload {
+        list.append(mut out, part)
+    }
+    take out
+}
+
+/// The last frame a request writes, or None if the output is over a frame.
+pub fn result_frame(code: u8, stdout: Bytes, limits: Limits) -> Option[Bytes] {
+    if list.len(stdout) >= limits.frame {
+        return None
+    }
+    Some(frame(RESULT, [[code], clone(stdout)]))
+}
+
+/// Where each batch of a request ends, so that a reply with all of `sizes` fits in a frame. None
+/// when one of them can't fit alone.
+pub fn batches(sizes: List[u64], limit: u64) -> Option[List[u64]] {
+    let mut ends: List[u64] = []
+    let mut reply = 4u64
+    let mut request = 4u64
+    for i in 0u64 .. list.len(sizes) {
+        let more = int.checked_add(sizes[i], 5)?
+        let alone = int.checked_add(more, 4)?
+        if alone > limit || limit < 36 {
+            return None
+        }
+        // A batch is within the limit, so neither subtraction can wrap.
+        if more > limit - reply || request + 32 > limit {
+            list.push(mut ends, i)
+            reply = 4
+            request = 4
+        }
+        reply += more
+        request += 32
+    }
+    if !list.is_empty(sizes) {
+        list.push(mut ends, list.len(sizes))
+    }
+    Some(take ends)
+}
+
+/// Reads one frame of `tag`, whose payload is at most `limit` bytes. `more` appends to the spare
+/// room of its argument and says how many bytes came. The size is checked before room is made
+/// for the payload or any of it is waited for.
+pub fn receive(
+    tag: u8,
+    limit: u64,
+    more: scoped fn(mut Bytes) -> Result[u64, String] waits,
+) -> Result[Bytes, String] waits {
+    let mut data: Bytes = list.with_capacity(65536)
+    let mut end: Option[u64] = None
+    loop {
+        if end == None && list.len(data) >= HEADER {
+            if data[0] != tag {
+                return Error("the source tree reply has tag \(data[0]), not \(tag)")
+            }
+            let size: u64 = int.widen(list.word_le::[u32](data, 1))
+            if size > limit {
+                return Error("the source tree reply has \(size) bytes, over the limit of \(limit)")
+            }
+            end = Some(HEADER + size)
+            list.reserve(mut data, int.saturating_sub(HEADER + size, list.len(data)))
+        }
+        if let Some(whole) = end {
+            if list.len(data) == whole {
+                return Ok(take data)
+            }
+            if list.len(data) > whole {
+                return Error("bytes follow the source tree reply")
+            }
+        }
+        if more(mut data)? == 0 {
+            return Error("the source tree input ended before its reply")
+        }
+    }
+}
+
+/// The caller of a request, which answers for the tree.
+pub type Pipes: plain {
+    input: Stdin,
+    out: Stdout,
+}
+
+/// `gather` over the pipes to the caller.
+pub fn gather_from(mut tree: Tree, paths: List[String], pipes: Pipes) -> Result[(), String] waits {
+    let limit = tree.limits.frame
+    gather(
+        mut tree,
+        paths,
+        scoped fn(request: Bytes, tag: u8) -> Result[Bytes, String] waits {
+            stdout.write_bytes(pipes.out, request) ?=> |_| "cannot write a source tree request"
+            receive(
+                tag,
+                limit,
+                scoped fn(mut buf: Bytes) -> Result[u64, String] waits {
+                    Ok(
+                        stdin.read(pipes.input, mut buf, Never)
+                            ?=> |_| "cannot read the source tree input",
+                    )
+                },
+            )
+        },
+    )
+}
+
+type Answer: plain = Missing | Found(from: u64, to: u64) | Oversized(u64)
+
+fn answers(data: Bytes, count: u64) -> Result[List[Answer], String] {
+    let end = list.len(data)
+    let short = "the source tree reply ends inside an item"
+    let mut at = HEADER
+    if end - at < 4 {
+        return Error(short)
+    }
+    let given: u64 = int.widen(list.word_le::[u32](data, at))
+    if given != count {
+        return Error("the source tree reply has \(given) items, not \(count)")
+    }
+    at += 4
+    let mut found: List[Answer] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        if at == end {
+            return Error(short)
+        }
+        let status = data[at]
+        at += 1
+        match status {
+            0 => list.push(mut found, Missing),
+            1 => {
+                if end - at < 4 {
+                    return Error(short)
+                }
+                let size: u64 = int.widen(list.word_le::[u32](data, at))
+                at += 4
+                if size > end - at {
+                    return Error(short)
+                }
+                list.push(mut found, Found(from: at, to: at + size))
+                at += size
+            },
+            2 => {
+                if end - at < 8 {
+                    return Error(short)
+                }
+                list.push(mut found, Oversized(list.word_le::[u64](data, at)))
+                at += 8
+            },
+            _ => return Error("the source tree reply has an item of status \(status)"),
+        }
+    }
+    if at != end {
+        return Error("bytes follow the last item of the source tree reply")
+    }
+    Ok(take found)
+}
+
+/// Where verified directories and files are kept between requests. Objects are named by digest
+/// and hashed again whenever they are read, so a torn or damaged one is only a miss. They lie in
+/// two generations. Each use brings an object into the new one, and once that is full it replaces
+/// the old one.
+pub type Store: send {
+    dir: Dir,
+    path: String,
+    generation: u64,
+}
+
+pub type Work: plain + key {
+    dirs: u64,
+    files: u64,
+    bytes: u64,
+}
+
+type Wanted {
+    id: Digest,
+    // None for a directory.
+    size: Option[u64],
+    path: String,
+}
+
+/// An immutable source tree, as far as a request has read it. Each directory and file in it has
+/// been checked against the digest its parent gives.
+pub type Tree {
+    root: Digest,
+    limits: Limits,
+    store: Store,
+    nodes: Map[Digest, Directory],
+    held: u64,
+    files: Map[Digest, Bytes],
+    // What the caller supplied and the store has yet to keep.
+    fresh: List[(Digest, bool)],
+    work: Work,
+    // Nothing more is asked once the two sides may disagree on where a frame starts.
+    closed: Option[String],
+}
+
+pub fn open(root: Digest, take store: Store, limits: Limits) -> Tree {
+    Tree(
+        root,
+        limits,
+        store: take store,
+        nodes: map.new(),
+        held: 0,
+        files: map.new(),
+        fresh: [],
+        work: Work(dirs: 0, files: 0, bytes: 0),
+        closed: None,
+    )
+}
+
+type Step = Absent | At(Entry) | IsFolder | Needs(Wanted)
+
+fn push_parts(mut pending: List[Bytes], path: Bytes) {
+    let mut end = list.len(path)
+    let mut at = end
+    while at > 0 {
+        at -= 1
+        if path[at] == b'/' {
+            list.push(mut pending, clone(list.slice(path, at + 1, end)))
+            end = at
+        }
+    }
+    list.push(mut pending, clone(list.slice(path, 0, end)))
+}
+
+// Goes from the root to `path` through what is at hand. Links lead on within the tree.
+fn walk(tree: Tree, path: String) -> Result[Step, String] {
+    let mut pending: List[Bytes] = []
+    push_parts(mut pending, string.as_bytes(path))
+    if string.starts_with(path, "/") {
+        return Error("\(path) is outside the source tree")
+    }
+    let mut trail: List[(Digest, Option[Summary])] = [(tree.root, None)]
+    let mut links = 0u64
+    while let Some(take part) = list.pop(mut pending) {
+        if list.is_empty(part) || part == b"." {
+            continue
+        }
+        if part == b".." {
+            let _ = list.pop(mut trail)
+            if list.is_empty(trail) {
+                return Error("\(path) is outside the source tree")
+            }
+            continue
+        }
+        let (id, claimed) = trail[list.len(trail) - 1]
+        let Some(node) = map.get(tree.nodes, id) else {
+            return Ok(Needs(Wanted(id, size: None, path: clone(path))))
+        }
+        if let Some(said) = claimed {
+            if node.summary != said {
+                return Error(
+                    "source tree directory \(std.digest.to_hex(id)) on the way to \(path) has another summary than its parent says",
+                )
+            }
+        }
+        match find(node, part) {
+            None => return Ok(Absent),
+            Some(Folder(id: below, summary: said)) => list.push(mut trail, (below, Some(said))),
+            Some(Leaf(kind: Link, id: target, size: size)) => {
+                links += 1
+                if links > MOST_LINKS {
+                    return Error("\(path) leads through more than \(MOST_LINKS) links")
+                }
+                let Some(aim) = map.get(tree.files, target) else {
+                    return Ok(Needs(Wanted(id: target, size: Some(size), path: clone(path))))
+                }
+                sized(aim, size, path)?
+                if std.list.find_byte2(aim, 0, list.len(aim), 0, 0) != None {
+                    return Error("\(path) leads through a link whose target has a NUL byte")
+                }
+                if aim[0] == b'/' {
+                    return Error("\(path) leads through a link out of the source tree")
+                }
+                push_parts(mut pending, aim)
+            },
+            Some(leaf) => {
+                return Ok(
+                    if list.is_empty(pending) {
+                        At(leaf)
+                    } else {
+                        Absent
+                    },
+                )
+            },
+        }
+    }
+    Ok(IsFolder)
+}
+
+fn sized(data: Bytes, size: u64, path: String) -> Result[(), String] {
+    if list.len(data) != size {
+        return Error(
+            "\(path) has \(list.len(data)) bytes, and its source tree directory says \(size)",
+        )
+    }
+    Ok(())
+}
+
+/// Reads all of `paths`, which may be missing, and the directories that lead to them. What the
+/// store lacks is asked for with as few requests as the depth of the paths and the frame limit
+/// allow. `exchange` sends a request and returns the frame of the given tag that answers it.
+pub fn gather(
+    mut tree: Tree,
+    paths: List[String],
+    exchange: scoped fn(Bytes, u8) -> Result[Bytes, String] waits,
+) -> Result[(), String] waits {
+    loop {
+        let mut dirs: List[Wanted] = []
+        let mut files: List[Wanted] = []
+        let mut asked: Map[Digest, ()] = map.new()
+        for path in paths {
+            let want = match walk(tree, path)? {
+                Needs(take want) => take want,
+                At(Leaf(id: id, size: size, ..)) => {
+                    if map.get(tree.files, id) != None {
+                        continue
+                    }
+                    Wanted(id, size: Some(size), path: clone(path))
+                },
+                _ => continue,
+            }
+            if map.get(asked, want.id) != None {
+                continue
+            }
+            map.insert(mut asked, want.id, ())
+            if want.size == None {
+                list.push(mut dirs, take want)
+            } else {
+                list.push(mut files, take want)
+            }
+        }
+        if list.is_empty(dirs) && list.is_empty(files) {
+            return Ok(())
+        }
+        fetch(mut tree, take dirs, true, exchange)?
+        fetch(mut tree, take files, false, exchange)?
+    }
+}
+
+fn fetch(
+    mut tree: Tree,
+    take wanted: List[Wanted],
+    folders: bool,
+    exchange: scoped fn(Bytes, u8) -> Result[Bytes, String] waits,
+) -> Result[(), String] waits {
+    let mut missing: List[Wanted] = []
+    let mut sizes: List[u64] = []
+    for take want in take wanted {
+        let most = option.unwrap_or(want.size, tree.limits.directory)
+        if let Some(take data) = load(tree.store, want.id, folders, most) {
+            accept(mut tree, want, take data)?
+            continue
+        }
+        list.push(mut sizes, most)
+        list.push(mut missing, take want)
+    }
+    let Some(ends) = batches(sizes, tree.limits.frame) else {
+        return Error("a source tree object is over the limit of one frame")
+    }
+    let mut from = 0u64
+    for end in ends {
+        demand(mut tree, list.slice(missing, from, end), folders, exchange)?
+        from = end
+    }
+    Ok(())
+}
+
+fn demand(
+    mut tree: Tree,
+    wanted: List[Wanted],
+    folders: bool,
+    exchange: scoped fn(Bytes, u8) -> Result[Bytes, String] waits,
+) -> Result[(), String] waits {
+    if let Some(why) = view tree.closed {
+        return Error(clone(why))
+    }
+    let count = list.len(wanted)
+    let mut payload: Bytes = list.with_capacity(4 + 32 * count)
+    list.put_word_le(mut payload, (int.narrow(count) : u32))
+    for want in wanted {
+        list.append(mut payload, bytebuf.view_inline(want.id, 0, 32))
+    }
+    let (ask, reply) = if folders {
+        (NEED_DIRS, DIRS_REPLY)
+    } else {
+        (NEED_FILES, FILES_REPLY)
+    }
+    let answered = exchange(frame(ask, [take payload]), reply)
+    if let Error(why) = view answered {
+        tree.closed = Some(clone(why))
+    }
+    let data = answered?
+    let found = answers(data, count)
+    if let Error(why) = view found {
+        tree.closed = Some(clone(why))
+    }
+    let given = found?
+    for i in 0u64 .. count {
+        let want = view wanted[i]
+        let name = "\(object_name(folders)) \(std.digest.to_hex(want.id)) for \(want.path)"
+        match given[i] {
+            Missing => return Error("the caller does not have the \(name)"),
+            Oversized(
+                size,
+            ) => return Error("the \(name) has \(size) bytes, over the caller's limit"),
+            Found(from: from, to: to) => {
+                accept(mut tree, want, clone(list.slice(data, from, to)))?
+                list.push(mut tree.fresh, (want.id, folders))
+                tree.work.bytes += to - from
+                if folders {
+                    tree.work.dirs += 1
+                } else {
+                    tree.work.files += 1
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn object_name(folder: bool) -> String {
+    if folder {
+        "source tree directory"
+    } else {
+        "source file"
+    }
+}
+
+fn accept(mut tree: Tree, want: Wanted, take data: Bytes) -> Result[(), String] {
+    let size = list.len(data)
+    if let Some(expected) = want.size {
+        sized(data, expected, want.path)?
+        if std.sha256.hash(data) != want.id {
+            return Error(
+                "the bytes for \(want.path) do not have the digest \(std.digest.to_hex(want.id))",
+            )
+        }
+        map.insert(mut tree.files, want.id, take data)
+        return Ok(())
+    }
+    let node = decode(want.id, take data, tree.limits)
+        ?=> |why| "cannot read source tree directory \(std.digest.to_hex(want.id)) for \(want.path): \(reason(why))"
+    if map.len(tree.nodes) >= tree.limits.folders {
+        return Error("the request reads more than \(tree.limits.folders) source tree directories")
+    }
+    if size > tree.limits.held - tree.held {
+        return Error(
+            "the request reads more than \(tree.limits.held) bytes of source tree directories",
+        )
+    }
+    tree.held += size
+    map.insert(mut tree.nodes, want.id, take node)
+    Ok(())
+}
+
+/// The bytes of a file that `gather` read, or None if the tree has nothing at `path`.
+pub fn held_file(tree: Tree, path: String) -> Result[Option[View[Bytes]], String] in tree {
+    match walk(tree, path)? {
+        Absent => Ok(None),
+        IsFolder => Error("not a regular file: \(path)"),
+        Needs(_) => fail("a source path was read before it was gathered"),
+        At(Folder(..)) => fail("a leaf is a folder"),
+        At(Leaf(id: id, size: size, ..)) => {
+            let Some(data) = map.get(tree.files, id) else {
+                fail("a source file was read before it was gathered")
+            }
+            sized(data, size, path)?
+            Ok(Some(data))
+        },
+    }
+}
+
+fn object_path(store: Store, generation: String, id: Digest, folder: bool) -> (String, String) {
+    let hex = std.digest.to_hex(id)
+    let kind = if folder {
+        "dirs"
+    } else {
+        "files"
+    }
+    (
+        "\(store.path)/\(generation)/\(kind)/\(string.slice(hex, 0, 2))",
+        clone(string.slice(hex, 2, 64)),
+    )
+}
+
+fn load(store: Store, id: Digest, folder: bool, most: u64) -> Option[Bytes] waits {
+    for generation in ["new", "old"] {
+        let (parent, name) = object_path(store, generation, id, folder)
+        let path = "\(parent)/\(name)"
+        let mut data: Bytes = []
+        let Ok(()) = std.file.read_bounded(store.dir, mut data, path, most) else {
+            continue
+        }
+        let actual = if folder {
+            directory_id(data)
+        } else {
+            std.sha256.hash(data)
+        }
+        if actual != id {
+            continue
+        }
+        if generation == "old" {
+            let (fresh, _) = object_path(store, "new", id, folder)
+            if let Ok(_) = std.dir.create_dir_all(store.dir, fresh) {
+                if let Ok(()) = host.rename(store.dir, path, "\(fresh)/\(name)") {
+                    grow(store, list.len(data))
+                }
+            }
+        }
+        return Some(take data)
+    }
+    None
+}
+
+fn write_unsynced(d: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    let failed = "cannot write \(name) in the source tree store"
+    let mut tmp = string.with_capacity(13 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut tmp, ".hirsel-tmp-0")
+    let mut f = std.file.create_temp(d, mut tmp) ?=> |_| clone(failed)
+    let wrote = result.is_ok(host.write(mut f, data))
+    let closed = result.is_ok(host.close(take f))
+    if wrote && closed {
+        if let Ok(()) = host.rename(d, tmp, name) {
+            return Ok(())
+        }
+    }
+    let _ = host.remove(d, tmp)
+    Error(failed)
+}
+
+// Concurrent requests may lose some of each other's count, which only delays the next turn.
+fn grown(store: Store) -> u64 waits {
+    let mut raw: Bytes = []
+    let Ok(()) = std.file.read_bounded(store.dir, mut raw, "\(store.path)/new/size", 8) else {
+        return 0
+    }
+    if list.len(raw) != 8 {
+        return 0
+    }
+    list.word_le::[u64](raw, 0)
+}
+
+fn grow(store: Store, more: u64) waits {
+    let mut raw: Bytes = []
+    list.put_word_le(mut raw, int.saturating_add(grown(store), more))
+    if let Ok(d) = std.dir.create_dir_all(store.dir, "\(store.path)/new") {
+        let _ = write_unsynced(d, "size", raw)
+    }
+}
+
+/// Keeps what the caller supplied and makes this the last root of `member`. A request does this
+/// once all it reads of the tree is known to be sound.
+pub fn settle(mut tree: Tree, member: String) -> Result[(), String] waits {
+    let store = view tree.store
+    let base = std.dir.create_dir_all(store.dir, store.path)
+        ?=> |_| "cannot create the source tree store"
+    if grown(store) >= store.generation {
+        let _ = std.dir.remove_all(base, "old")
+        let _ = host.rename_dir(base, "new", "old")
+    }
+    let mut more = 0u64
+    for (id, folder) in tree.fresh {
+        let (parent, name) = object_path(store, "new", id, folder)
+        let d = std.dir.create_dir_all(store.dir, parent)
+            ?=> |_| "cannot create \(parent) in the code store"
+        let data = if folder {
+            view option.unwrap(map.get(tree.nodes, id)).data
+        } else {
+            option.unwrap(map.get(tree.files, id))
+        }
+        write_unsynced(d, name, data)?
+        more += list.len(data)
+    }
+    if more > 0 {
+        grow(store, more)
+    }
+    let key = std.sha256.hash(string.as_bytes(member))
+    let mut rows: Bytes = []
+    list.append(mut rows, bytebuf.view_inline(key, 0, 32))
+    list.append(mut rows, bytebuf.view_inline(tree.root, 0, 32))
+    let old = roots(store)
+    let mut at = 0u64
+    while at < list.len(old) && list.len(rows) < MOST_ROOTS * 64 {
+        if list.slice(old, at, at + 32) != bytebuf.view_inline(key, 0, 32) {
+            list.append(mut rows, list.slice(old, at, at + 64))
+        }
+        at += 64
+    }
+    if rows != old {
+        write_unsynced(base, "roots", rows)?
+    }
+    tree.fresh = []
+    tree.files = map.new()
+    Ok(())
+}
+
+/// A directory that holds `files` at their paths, and `folder`, until the store's next turn.
+pub fn lay_out(
+    store: Store,
+    folder: String,
+    files: List[(String, Bytes)],
+) -> Result[Dir, String] waits {
+    let mut identity: Bytes = []
+    list.append(mut identity, string.as_bytes(folder))
+    for (path, data) in files {
+        list.push(mut identity, 0)
+        list.append(mut identity, string.as_bytes(path))
+        list.push(mut identity, 0)
+        let id = std.sha256.hash(data)
+        list.append(mut identity, bytebuf.view_inline(id, 0, 32))
+    }
+    let at = "\(store.path)/new/views/\(std.sha256.hex(identity))"
+    let root = std.dir.create_dir_all(store.dir, clone(at)) ?=> |_| "cannot create \(at)"
+    if !string.is_empty(folder) {
+        let _ = std.dir.create_dir_all(root, folder) ?=> |_| "cannot create \(at)/\(folder)"
+    }
+    let mut more = 0u64
+    for (path, data) in files {
+        let mut held: Bytes = []
+        let read = std.file.read_bounded(root, mut held, path, list.len(data))
+        if result.is_ok(read) && held == data {
+            continue
+        }
+        let parent = match std.path.parent(path) {
+            Some(dir) => std.dir.create_dir_all(root, dir) ?=> |_| "cannot create \(at)/\(dir)",
+            None => root,
+        }
+        write_unsynced(parent, std.path.name(path), data)?
+        more += list.len(data)
+    }
+    if more > 0 {
+        grow(store, more)
+    }
+    Ok(root)
+}
+
+fn roots(store: Store) -> Bytes waits {
+    let mut raw: Bytes = []
+    let read = std.file.read_bounded(store.dir, mut raw, "\(store.path)/roots", MOST_ROOTS * 64)
+    if result.is_ok(read) && list.len(raw) % 64 == 0 {
+        return take raw
+    }
+    []
+}
+
+/// The root a request can start from: `asked`, or else the last one of `member`. None if the
+/// store does not hold a sound directory for it.
+pub fn base_root(
+    store: Store,
+    asked: Option[Digest],
+    member: String,
+    limits: Limits,
+) -> Option[Digest] waits {
+    let mut root = asked
+    if root == None {
+        let key = std.sha256.hash(string.as_bytes(member))
+        let old = roots(store)
+        let mut at = 0u64
+        while at < list.len(old) {
+            if list.slice(old, at, at + 32) == bytebuf.view_inline(key, 0, 32) {
+                root = inline.from_bytes(list.slice(old, at + 32, at + 64))
+                break
+            }
+            at += 64
+        }
+    }
+    let id = root?
+    let data = load(store, id, true, limits.directory)?
+    if let Ok(_) = decode(id, take data, limits) {
+        return Some(id)
+    }
+    None
+}

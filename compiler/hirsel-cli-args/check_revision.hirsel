@@ -1,6 +1,10 @@
+pub type Source =
+    Git(repo: git.repository.Repository, revision: git.repository.Revision)
+    | Tree(tree: source_tree.Tree, pipes: source_tree.Pipes)
+
+/// Immutable sources that a request reads instead of its workspace directory.
 pub type Reference {
-    repo: git.repository.Repository,
-    revision: git.repository.Revision,
+    source: Source,
     prefix: String,
     remaining: u64,
     fault: Option[String],
@@ -18,14 +22,51 @@ pub fn read_reference(
     let revision = git.repository.revision(mut store, rev)?
     Ok((
         Reference(
-            repo: take store,
-            revision: take revision,
+            source: Git(repo: take store, revision: take revision),
             prefix: ".",
             remaining: 1073741824,
             fault: None,
         ),
         take relative,
     ))
+}
+
+/// The sources of a tree, whose root is the workspace's.
+pub fn tree_reference(take tree: source_tree.Tree, pipes: source_tree.Pipes) -> Reference {
+    Reference(source: Tree(tree: take tree, pipes), prefix: ".", remaining: 1073741824, fault: None)
+}
+
+/// The Git revision or the source tree root, in hex.
+pub fn revision_id(pinned: Reference) -> String {
+    match pinned.source {
+        Git(revision: revision, ..) => git.object.hex(revision.id),
+        Tree(tree: tree, ..) => std.digest.to_hex(tree.root),
+    }
+}
+
+// The paths of the whole source from those of the workspace in it.
+fn full_path(pinned: Reference, path: String) -> String {
+    if pinned.prefix == "." {
+        clone(path)
+    } else {
+        "\(pinned.prefix)/\(path)"
+    }
+}
+
+/// Reads ahead all of `paths` that `file` will be asked for, missing ones included.
+pub fn gather(mut pinned: Reference, paths: List[String]) -> Result[(), String] waits {
+    let mut wanted: List[String] = list.with_capacity(list.len(paths))
+    for path in paths {
+        list.push(mut wanted, full_path(pinned, path))
+    }
+    let gathered = match pinned.source {
+        Git(..) => return Ok(()),
+        Tree(tree: mut tree, pipes: pipes) => source_tree.gather_from(mut tree, wanted, pipes),
+    }
+    if let Error(why) = view gathered {
+        pinned.fault = Some(clone(why))
+    }
+    take gathered
 }
 
 // A missing path is distinct from failure to read or verify a referenced object.
@@ -42,30 +83,47 @@ pub fn file(
 }
 
 fn read(mut pinned: Reference, path: String, limit: u64) -> Result[Option[Bytes], String] waits {
-    let full = if pinned.prefix == "." {
-        clone(path)
-    } else {
-        "\(pinned.prefix)/\(path)"
+    let full = full_path(pinned, path)
+    let take data = match pinned.source {
+        Git(repo: mut repo, revision: revision) => git_file(mut repo, revision, full)?,
+        Tree(tree: mut tree, pipes: pipes) => {
+            source_tree.gather_from(mut tree, [clone(full)], pipes)?
+            match source_tree.held_file(tree, full)? {
+                Some(data) => Some(clone(data)),
+                None => None,
+            }
+        },
     }
+    let Some(found) = view data else {
+        return Ok(None)
+    }
+    let n = list.len(found)
+    if n > pinned.remaining || n > limit {
+        return Error("revision exceeds extraction limit")
+    }
+    pinned.remaining -= n
+    Ok(take data)
+}
+
+fn git_file(
+    mut repo: git.repository.Repository,
+    revision: git.repository.Revision,
+    full: String,
+) -> Result[Option[Bytes], String] waits {
     let Some(key) = git.object.path(string.as_bytes(full)) else {
         return Error("invalid Git tree path")
     }
-    let Some(entry) = git.repository.lookup(mut pinned.repo, pinned.revision.tree, key)? else {
+    let Some(entry) = git.repository.lookup(mut repo, revision.tree, key)? else {
         return Ok(None)
     }
     match entry.mode {
         File | Executable | GroupWritable => (),
         _ => return Error("not a regular Git file: \(full)"),
     }
-    let blob = git.repository.read(mut pinned.repo, entry.id)?
+    let blob = git.repository.read(mut repo, entry.id)?
     if blob.kind != Blob {
         return Error("invalid Git blob")
     }
-    let n = list.len(blob.body)
-    if n > pinned.remaining || n > limit {
-        return Error("revision exceeds extraction limit")
-    }
-    pinned.remaining -= n
     let git.repository.Object(body: take data, ..) = take blob
     Ok(Some(take data))
 }
