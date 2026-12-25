@@ -21,39 +21,44 @@ pub opaque type HttpRoutes: shareable + send {
     gone: List[(Bytes, u64)],
 }
 
-type HttpPlanSeed: shareable + send {
-    handle: u64,
-    data: Arc[HttpRegData],
-    labels: Arc[Map[u32, String]],
-}
-
-type HttpDirectReg: send {
-    data: Arc[HttpRegData],
-    compute: Map[Bytes, own[send] fn(Bytes) -> Outcome],
-}
-
-type HttpFrontLink: send {
-    published: Latest[u64],
-    draining: Latest[bool],
-    serve: Sender[ServeInput],
-}
-
-pub opaque type HttpShared[A: send]: shareable + send {
+type HttpHandlers[A: send]: shareable + send {
     routes: Arc[HttpRoutes],
+    data: Arc[HttpRegData],
     managed: Option[Arc[List[HttpHandler[A]]]],
-    seed: Option[HttpPlanSeed],
     fallback: Option[BoundFallback],
 }
 
+type HttpPlanSeed[A: send]: shareable + send {
+    handle: u64,
+    handlers: HttpHandlers[A],
+    labels: Arc[Map[u32, String]],
+}
+
+type HttpFrontLink[A: send]: send {
+    published: Latest[u64],
+    draining: Latest[bool],
+    serve: Sender[ServeInput],
+    producer: Option[(Sender[A], Receiver[A], fn(take std.stream.Work, take A) waits)],
+    calls: Option[HttpGrantOps],
+    services: List[ServicePolicy],
+}
+
+pub opaque type HttpShared[A: send]: shareable + send {
+    seed: Option[HttpPlanSeed[A]],
+}
+
+type HttpMode[
+    A: send,
+]: send =
+    Standalone(HttpHandlers[A], Map[Bytes, own[send] fn(Bytes) -> Outcome])
+    | PlaceFront(HttpFrontLink[A])
+
 pub opaque type HttpContext[A: send]: send {
-    registered: Option[HttpDirectReg],
+    mode: HttpMode[A],
     rooms: RoomPlan,
     app: A,
-    producer: Option[Sender[A]],
-    producer_rx: Option[Receiver[A]],
     wire: Option[HttpBindOps],
     grants: Option[HttpClaimOps],
-    calls: Option[HttpGrantOps],
     relay: Relay,
     random: Random,
     clock: Clock,
@@ -62,8 +67,6 @@ pub opaque type HttpContext[A: send]: send {
     reads: Option[HttpReadAccess],
     retire: Latest[Option[Bytes]],
     sessions: Option[Box[HttpSessions]],
-    front: Option[HttpFrontLink],
-    services: List[ServicePolicy],
     trace: Option[HeadTelemetry],
 }
 
@@ -73,16 +76,23 @@ pub type HttpConnection[
     A: send,
 ] = std.http.PlannedState[HttpShared[A], HttpContext[A]]
 
+fn http_handlers[A: send](
+    state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
+) -> View[HttpHandlers[A]] in state {
+    if let Standalone(handlers, _) = view state.connection.mode {
+        return view handlers
+    }
+    let Some(seed) = view state.shared.seed else {
+        fail("runner: missing Place HTTP generation")
+    }
+    view seed.handlers
+}
+
 fn http_reg_view[A: send](
     state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
 ) -> View[HttpRegData] in state {
-    if let Some(reg) = view state.connection.registered {
-        return view reg.data
-    }
-    let Some(seed) = view state.shared.seed else {
-        fail("runner: HTTP state without a registration")
-    }
-    view seed.data
+    let handlers = http_handlers(state)
+    view handlers.data
 }
 
 fn http_reg_ordinal(r: HttpRegData, key: Bytes) -> Option[u64] {
@@ -200,13 +210,7 @@ fn http_reg_validate_call(
     if !known && !map.contains(r.gone, key) {
         return Error(NoEntry)
     }
-    let mut allowed = false
-    for entry in a.entries {
-        if entry == key {
-            allowed = true
-        }
-    }
-    if !allowed {
+    if !list.contains(a.entries, key) {
         return Error(NotAllowed)
     }
     http_reg_validate_admitted_ordinal(r, a, ordinal, arg, a.arrived, relative)
@@ -225,8 +229,8 @@ fn http_run_compute[A: send](
     key: Bytes,
     arg: Bytes,
 ) -> Outcome {
-    if let Some(direct) = view state.connection.registered {
-        if let Some(run) = map.get(direct.compute, key) {
+    if let Standalone(_, compute) = view state.connection.mode {
+        if let Some(run) = map.get(compute, key) {
             return run(arg)
         }
         return Refused(NoEntry)
@@ -342,11 +346,7 @@ fn check_keyed_reg_data(db: store.Db, reg: HttpRegData) -> Result[(), OpenError]
             for placement in entry_record.fields {
                 if placement.source == Path {
                     paths += 1
-                    let mut found = false
-                    for name_in_route in captures {
-                        found = found || name_in_route == placement.field
-                    }
-                    if !found {
+                    if !list.contains(captures, placement.field) {
                         return Error(KeyedOpChanged(clone(name), "path"))
                     }
                 }
@@ -377,10 +377,10 @@ fn http_retirements_data(
     Ok(HttpRetirements(policies: take policies))
 }
 
-fn http_direct_reg[G: send, H: shareable + inert + send](
+fn http_standalone[G: send, H: shareable + inert + send, A: send](
     take registered: Registry[G, H],
-    routes: Arc[HttpRoutes],
-) -> HttpDirectReg {
+    take routes: Arc[HttpRoutes],
+) -> HttpMode[A] {
     let mut registry_copy = take registered
     for (key, maximum) in routes.gone {
         result.unwrap(retain_gone_bound(mut registry_copy, std.http.copy_bytes(key), maximum))
@@ -406,7 +406,10 @@ fn http_direct_reg[G: send, H: shareable + inert + send](
             }
         },
     }
-    HttpDirectReg(data: take data, compute: take compute)
+    let handlers: HttpHandlers[
+        A,
+    ] = HttpHandlers(routes: take routes, data: take data, managed: None, fallback: None)
+    Standalone(take handlers, take compute)
 }
 
 pub fn http_connection[G: send, H: shareable + inert + send, A: send](
@@ -420,21 +423,15 @@ pub fn http_connection[G: send, H: shareable + inert + send, A: send](
     tasks: Tasks,
     budget: u64,
 ) -> std.http.PlannedState[HttpShared[A], HttpContext[A]] {
-    let direct = http_direct_reg(take registered, arc.share(routes))
-    let shared: HttpShared[
-        A,
-    ] = HttpShared(routes: take routes, managed: None, seed: None, fallback: None)
+    let shared: HttpShared[A] = HttpShared(seed: None)
     let connection: HttpContext[
         A,
     ] = HttpContext(
-        registered: Some(take direct),
+        mode: http_standalone(take registered, take routes),
         rooms: no_rooms(),
         app: take app,
-        producer: None,
-        producer_rx: None,
         wire: make_http_bind_ops(take supplied),
         grants: None,
-        calls: None,
         relay: take relay,
         random: random,
         clock: clock,
@@ -443,8 +440,6 @@ pub fn http_connection[G: send, H: shareable + inert + send, A: send](
         reads: None,
         retire: latest.new(arc.new(None)),
         sessions: None,
-        front: None,
-        services: list.new(),
         trace: None,
     )
     std.http.PlannedState(shared: arc.new(take shared), connection: take connection)
@@ -454,16 +449,9 @@ fn http_set_managed[A: send](
     mut connection: std.http.PlannedState[HttpShared[A], HttpContext[A]],
     take managed: Arc[List[HttpHandler[A]]],
 ) {
-    let routes = arc.share(connection.shared.routes)
-    let shared: HttpShared[
-        A,
-    ] = HttpShared(
-        routes: take routes,
-        managed: Some(take managed),
-        seed: None,
-        fallback: clone(connection.shared.fallback),
-    )
-    connection.shared = arc.new(take shared)
+    if let Standalone(mut handlers, _) = connection.connection.mode {
+        handlers.managed = Some(take managed)
+    }
 }
 
 pub fn http_app[A: send](
@@ -476,7 +464,10 @@ pub fn http_offer[A: send](
     connection: std.http.PlannedState[HttpShared[A], HttpContext[A]],
     take state: A,
 ) -> Result[(), std.http.HandlerError] {
-    let Some(to) = view connection.connection.producer else {
+    let PlaceFront(front) = view connection.connection.mode else {
+        return Error(InvalidStream)
+    }
+    let Some((to, _, _)) = view front.producer else {
         return Error(InvalidStream)
     }
     channel.try_send(to, take state) ?=> |_| InvalidStream
@@ -872,7 +863,7 @@ fn http_fallback_handler[A: send](
     if list.len(segments) != 0u64 && (segments[0u64] == "hirsel" || segments[0u64] == "place") {
         return Ok(Reply(std.http.response(404u16, b"", false)?))
     }
-    let Some(fb) = view state.shared.fallback else {
+    let Some(fb) = view http_handlers(state).fallback else {
         return Ok(Reply(std.http.response(404u16, b"", false)?))
     }
     let Some(respond) = fb.fallback.respond else {
@@ -893,7 +884,11 @@ fn http_openapi_handler[A: send](
     mut _resp: std.http.Responder,
     state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
 ) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let mut reply = std.http.response_shared(200u16, arc.share(state.shared.routes.openapi), false)?
+    let mut reply = std.http.response_shared(
+        200u16,
+        arc.share(http_handlers(state).routes.openapi),
+        false,
+    )?
     std.http.content_type(mut reply, ApplicationJson)?
     Ok(Reply(take reply))
 }
@@ -1054,38 +1049,20 @@ fn http_binding_error(
 
 fn http_relay_send[A: send](
     state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
-    take sent: Send,
+    take call: RelayCall,
     deadline: u64,
     work: Option[SessionWork],
     guard: Option[std.stream_watch.Guard],
 ) -> RelayDelivery waits {
     let conn = view state.connection
-    if sent.stream.caller.issuer == 1u8 {
-        latest.publish(conn.retire, arc.new(Some(clone(sent.stream.caller.subject))))
+    if let RecoveredAsk(sent) = view call {
+        if sent.stream.caller.issuer == 1u8 {
+            latest.publish(conn.retire, arc.new(Some(clone(sent.stream.caller.subject))))
+        }
     }
     relay_call_watched(
         conn.relay,
-        take sent,
-        conn.clock,
-        conn.tasks,
-        deadline,
-        work,
-        std.stream_watch.copy_guard(guard),
-        None,
-    )
-}
-
-fn http_relay_send_local[A: send](
-    state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
-    take sent: LocalSend,
-    deadline: u64,
-    work: Option[SessionWork],
-    guard: Option[std.stream_watch.Guard],
-) -> RelayDelivery waits {
-    let conn = view state.connection
-    relay_call_local_watched(
-        conn.relay,
-        take sent,
+        take call,
         conn.clock,
         conn.tasks,
         deadline,
@@ -1105,7 +1082,7 @@ fn http_bound_read[A: send](
     take arg: Bytes,
     at_least: u64,
 ) -> Result[std.http.Response, std.http.HandlerError] waits {
-    let retry_s = state.shared.routes.policy.refusal_retry_s
+    let retry_s = http_handlers(state).routes.policy.refusal_retry_s
     let conn = view state.connection
     let Some(reads) = view conn.reads else {
         return http_refusal(Overloaded, retry_s)
@@ -1167,7 +1144,7 @@ fn http_generated_handler[A: send](
     mut resp: std.http.Responder,
     state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let routes = view state.shared.routes
+    let routes = view http_handlers(state).routes
     let conn = view state.connection
     let retry_s = routes.policy.refusal_retry_s
     let operation = view routes.operations[std.http.route_tag(req) - 1u64]
@@ -1278,7 +1255,13 @@ fn http_generated_handler[A: send](
                 call_deadline,
                 digest,
             )
-            let delivery = http_relay_send(state, take sent, deadline, work, context.guard)
+            let delivery = http_relay_send(
+                state,
+                RecoveredAsk(take sent),
+                deadline,
+                work,
+                context.guard,
+            )
             Ok(Reply(
                 http_render_delivery(
                     req,
@@ -1372,7 +1355,7 @@ fn http_keyed_handler[A: send](
     reg: HttpRegData,
     operation: HttpOperation,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let routes = view state.shared.routes
+    let routes = view http_handlers(state).routes
     let conn = view state.connection
     let retry_s = routes.policy.refusal_retry_s
     let arrived = host.mono_ns(conn.clock)
@@ -1510,17 +1493,16 @@ fn http_retire_subject(subject: Option[Bytes]) -> Option[Bytes] {
 }
 
 fn http_retire_request(relay: Relay, register: Latest[Option[Bytes]]) waits {
-    let subject_at_end = http_retire_subject(latest.read(register))
-    if let Some(subject) = subject_at_end {
-        let caller = store.Caller(issuer: 1u8, subject: clone(subject))
+    if let Some(take subject) = http_retire_subject(latest.read(register)) {
+        let caller = store.Caller(issuer: 1u8, subject: take subject)
         relay_end(relay, caller)
         let clear: Option[Bytes] = None
         latest.publish(register, arc.new(take clear))
     }
 }
 
-fn http_wake_front_release(front: Option[HttpFrontLink]) {
-    if let Some(link) = view front {
+fn http_wake_front_release[A: send](mode: HttpMode[A]) {
+    if let PlaceFront(link) = view mode {
         let draining: bool = latest.read(link.draining)
         if draining {
             // wake-only: serve_rows_loop re-counts owners in its drain check every turn
@@ -1546,7 +1528,7 @@ fn http_context_finished[A: send](own: HttpContext[A], end: std.http.RequestEnd)
     if let Transferred = end {
         return
     }
-    http_wake_front_release(own.front)
+    http_wake_front_release(own.mode)
 }
 
 fn http_retire_context[A: send](take own: HttpContext[A]) waits {
@@ -1557,72 +1539,7 @@ fn http_retire_context[A: send](take own: HttpContext[A]) waits {
         }
     }
     http_retire_request(own.relay, own.retire)
-    http_wake_front_release(own.front)
-}
-
-fn http_request_finished[A: send](
-    state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
-    end: std.http.RequestEnd,
-) waits {
-    http_context_finished(state.connection, end)
-}
-
-type HttpConnectionRetirement: send {
-    relay: Relay,
-    register: Latest[Option[Bytes]],
-    sessions: Option[Box[HttpSessions]],
-    routes: Arc[HttpRoutes],
-    tables: Option[Arc[Map[u32, String]]],
-    plan: Option[u64],
-}
-
-fn http_needs_retirement(ended: HttpConnectionRetirement) -> bool {
-    if let Some(link) = view ended.sessions {
-        match current_http_phase(latest.read(link.phase)) {
-            Active(_) => return true,
-            Offering(_) => return true,
-            _ => ()
-        }
-    }
-    let state: Option[Bytes] = http_retire_subject(latest.read(ended.register))
-    option.is_some(state)
-}
-
-fn http_retire_connection(take ended: HttpConnectionRetirement) waits {
-    if let Some(link) = view ended.sessions {
-        match current_http_phase(latest.read(link.phase)) {
-            Promoted(_) => (),
-            _ => end_http_session(link, PeerLost)
-        }
-    }
-    http_retire_request(ended.relay, ended.register)
-}
-
-fn http_connection_plan[A: send](
-    take state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
-) -> std.http.ConnectionPlan[
-    std.http.PlannedState[HttpShared[A], HttpContext[A]],
-    HttpConnectionRetirement,
-] {
-    let register = latest.handle(state.connection.retire)
-    let relay = relay_endpoint(state.connection.relay)
-    let sessions = match state.connection.sessions {
-        Some(link) => Some(box.new(copy_http_sessions(link))),
-        None => None,
-    }
-    let (tables, plan) = match view state.connection.reads {
-        Some(access) => (Some(http_read_tables(access)), access.plan),
-        None => (None, None),
-    }
-    let cleanup = HttpConnectionRetirement(
-        relay: take relay,
-        register: take register,
-        sessions: take sessions,
-        routes: arc.share(state.shared.routes),
-        tables: take tables,
-        plan,
-    )
-    std.http.ConnectionPlan(state: take state, retire: Some(take cleanup))
+    http_wake_front_release(own.mode)
 }
 
 pub fn http_serve_connections[A: send](
@@ -1636,32 +1553,17 @@ pub fn http_serve_connections[A: send](
     make_state: scoped[view] fn() -> std.http.PlannedState[HttpShared[A], HttpContext[A]],
     take stop: Option[Receiver[u64]],
 ) -> Result[(), std.http.ServeError] waits {
-    let plan: scoped[view] fn() -> std.http.ConnectionPlan[
-        std.http.PlannedState[HttpShared[A], HttpContext[A]],
-        HttpConnectionRetirement,
-    ] = fn() -> std.http.ConnectionPlan[
-        std.http.PlannedState[HttpShared[A], HttpContext[A]],
-        HttpConnectionRetirement,
-    ] {
-        http_connection_plan(make_state())
-    }
-    let request_done: fn(
-        std.http.PlannedState[HttpShared[A], HttpContext[A]],
-        std.http.RequestEnd,
-    ) waits = http_request_finished
-    std.http.serve_connection_ingress(
-        http_front.ingress(take front),
+    http_serve_single(
+        take front,
         clock,
         tasks,
         err,
         take cfg,
         take routes,
         state_bytes,
-        plan,
-        request_done,
-        http_needs_retirement,
-        http_retire_connection,
-        std.upgrade.no_session,
+        make_state,
+        None,
+        0u64,
         take stop,
     )
 }

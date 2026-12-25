@@ -263,7 +263,7 @@ fn http_managed_handler[A: send](
     mut resp: std.http.Responder,
     state: std.http.PlannedState[HttpShared[A], HttpContext[A]],
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
-    let routes = view state.shared.routes
+    let routes = view http_handlers(state).routes
     let conn = view state.connection
     let handler_index = std.http.route_tag(req) - list.len(routes.operations) - 1u64
     let route = view routes.handlers[handler_index]
@@ -301,72 +301,25 @@ fn http_managed_handler[A: send](
         return Ok(Reply(http_reply(401u16, "", false, None, false)?))
     }
     let reg = http_reg_view(state)
-    let invoke: scoped[view] fn(
-        take CallWant,
-    ) -> Outcome waits = fn(take want: CallWant) -> Outcome waits {
-        if !list.contains(route.calls, want.key) {
-            return Refused(NotAllowed)
-        }
-        if std.stream_watch.revoked(context.guard, conn.clock)
+    let dispatch = scoped fn(
+        take key: Bytes,
+        take arg: Bytes,
+        deadline_ms: u32,
+        at: Option[(StreamId, u64, store.RequestDigest)],
+    ) -> Outcome waits {
+        if !list.contains(route.calls, key)
+            || std.stream_watch.revoked(context.guard, conn.clock)
             || std.stream.auth_lapsed(conn.clock, context.expires_at_ms) {
             return Refused(NotAllowed)
         }
-        let is_compute = http_is_compute(reg, want.key)
-        if !is_compute && http_reg_recovery(reg, want.key) != Some(Recovered) {
-            return Refused(NotAllowed)
-        }
-        let validated = match http_reg_validate_admitted(
-            reg,
-            context,
-            want.key,
-            want.arg,
-            int.widen(want.deadline_ms),
-        ) {
-            Ok(end) => end,
-            Error(take why) => return Refused(take why),
-        }
-        if host.mono_ns(conn.clock) >= order.min(validated, deadline) {
-            return Refused(Deadline)
-        }
-        if is_compute {
-            return http_run_compute(state, reg, want.key, want.arg)
-        }
-        let CallWant(key: take key, stream, p, arg: take arg, digest, ..) = take want
-        let maximum = http_reg_reply_max(reg, key)
-        let sent = prepare_send(context, maximum, take key, stream, p, take arg, validated, digest)
-        match http_relay_send(state, take sent, deadline, work, context.guard) {
-            Answered(take answer) => {
-                let codec: std.codec.Codec[Outcome] = std.codec.of()
-                result.unwrap(std.codec.decode(codec, answer.payload))
-            },
-            RefusedBeforePost(take why) => Refused(take why),
-            Unanswered(_) => InDoubt,
-        }
-    }
-    let invoke_unrecovered: scoped[view] fn(
-        take Bytes,
-        take Bytes,
-        u32,
-    ) -> Outcome waits = fn(take key: Bytes, take arg: Bytes, deadline_ms: u32) -> Outcome waits {
-        if !list.contains(route.calls, key) {
-            return Refused(NotAllowed)
-        }
-        if std.stream_watch.revoked(context.guard, conn.clock)
-            || std.stream.auth_lapsed(conn.clock, context.expires_at_ms) {
-            return Refused(NotAllowed)
-        }
-        let is_compute = http_is_compute(reg, key)
-        let allowed = if is_compute {
-            true
-        } else {
-            match http_reg_recovery(reg, key) {
-                Some(Unrecovered) => true,
-                Some(Participating) => true,
-                _ => false,
+        let compute = http_is_compute(reg, key)
+        if !compute {
+            match (at, http_reg_recovery(reg, key)) {
+                (Some(_), Some(Recovered))
+                    | (None, Some(Unrecovered))
+                    | (None, Some(Participating)) => (),
+                _ => return Refused(NotAllowed),
             }
-        }
-        if !allowed {
-            return Refused(NotAllowed)
         }
         let validated = match http_reg_validate_admitted(
             reg,
@@ -381,12 +334,32 @@ fn http_managed_handler[A: send](
         if host.mono_ns(conn.clock) >= order.min(validated, deadline) {
             return Refused(Deadline)
         }
-        if is_compute {
+        if compute {
             return http_run_compute(state, reg, key, arg)
         }
         let maximum = http_reg_reply_max(reg, key)
-        let sent = prepare_local_send(context, maximum, take key, take arg, validated)
-        match http_relay_send_local(state, take sent, deadline, work, context.guard) {
+        let call = match at {
+            Some(
+                (stream, p, digest),
+            ) => RecoveredAsk(prepare_send(
+                context,
+                maximum,
+                take key,
+                stream,
+                p,
+                take arg,
+                validated,
+                digest,
+            )),
+            None => UnrecoveredAsk(prepare_local_send(
+                context,
+                maximum,
+                take key,
+                take arg,
+                validated,
+            )),
+        }
+        match http_relay_send(state, take call, deadline, work, context.guard) {
             Answered(take answer) => {
                 let codec: std.codec.Codec[Outcome] = std.codec.of()
                 result.unwrap(std.codec.decode(codec, answer.payload))
@@ -394,6 +367,19 @@ fn http_managed_handler[A: send](
             RefusedBeforePost(take why) => Refused(take why),
             Unanswered(_) => InDoubt,
         }
+    }
+    let invoke: scoped[view] fn(
+        take CallWant,
+    ) -> Outcome waits = fn(take want: CallWant) -> Outcome waits {
+        let CallWant(key: take key, stream, p, arg: take arg, digest, deadline_ms) = take want
+        dispatch(take key, take arg, deadline_ms, Some((stream, p, digest)))
+    }
+    let invoke_unrecovered: scoped[view] fn(
+        take Bytes,
+        take Bytes,
+        u32,
+    ) -> Outcome waits = fn(take key: Bytes, take arg: Bytes, deadline_ms: u32) -> Outcome waits {
+        dispatch(take key, take arg, deadline_ms, None)
     }
     let read: scoped[view] fn(
         std.http.Responder,
@@ -498,7 +484,7 @@ fn http_managed_handler[A: send](
         read,
         subscribe,
     )
-    let Some(callbacks) = view state.shared.managed else {
+    let Some(callbacks) = view http_handlers(state).managed else {
         fail("managed HTTP handler table was not installed")
     }
     let mut result = match callbacks[handler_index] {

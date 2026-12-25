@@ -364,7 +364,6 @@ fn seeded_generation[A: send](
     merged.event_width = width
     merged.event_bytes = event_bytes
     merged.slots = take slots
-    let plan_seed = HttpPlanSeed(handle, data: arc.new(take merged), labels: arc.new(take labels))
     let bound_fallback = match fallback {
         Some(
             fb,
@@ -381,11 +380,14 @@ fn seeded_generation[A: send](
         )),
         None => None,
     }
-    let shared = HttpShared(
+    let handlers = HttpHandlers(
         routes: take plans,
+        data: arc.new(take merged),
         managed: Some(take callbacks),
-        seed: Some(take plan_seed),
         fallback: take bound_fallback,
+    )
+    let shared = HttpShared(
+        seed: Some(HttpPlanSeed(handle, handlers: take handlers, labels: arc.new(take labels))),
     )
     let mut installed = take routes
     if list.len(deployment) == 32u64 {
@@ -1446,7 +1448,10 @@ fn serve_http_place_front[A: send](
     ) = take job
     let has_subscriptions = {
         let first = latest.read(generations)
-        http_routes_have_subscriptions(first.shared.routes)
+        let Some(seed) = view first.shared.seed else {
+            return Error(Transport(Configuration))
+        }
+        http_routes_have_subscriptions(seed.handlers.routes)
     }
     check_http_config(http, has_subscriptions, stream_queue)?
     let Some(
@@ -1472,13 +1477,12 @@ fn serve_http_place_front[A: send](
         Some(HeadTelemetry(t: sink, ids: take ids)) => Some((sink, cell.new(take ids))),
         None => None,
     }
-    let inbox_size = 1u64 + stream_queue
     let make_connection: scoped[view] fn() -> HttpContext[A] = fn() -> HttpContext[A] {
-        let (producer, producer_rx) = if option.is_some(raw_drive) {
+        let producer = if let Some(run) = raw_drive {
             let (take to, take from): (Sender[A], Receiver[A]) = channel.new(1u64)
-            (Some(take to), Some(take from))
+            Some((take to, take from, run))
         } else {
-            (None, None)
+            None
         }
         let conn_sessions = match view sessions {
             Some(
@@ -1492,14 +1496,10 @@ fn serve_http_place_front[A: send](
             None => None,
         }
         HttpContext(
-            registered: None,
             rooms,
             app: (state.connect)(state.seed),
-            producer: take producer,
-            producer_rx: take producer_rx,
             wire: (supplied.make)(),
             grants: (claims.make)(),
-            calls: (calls.make)(),
             relay: relay_endpoint(endpoint),
             random,
             clock,
@@ -1508,12 +1508,14 @@ fn serve_http_place_front[A: send](
             reads: Some(http_read_endpoint(reads)),
             retire: latest.new(arc.new(None)),
             sessions: take conn_sessions,
-            front: Some(HttpFrontLink(
+            mode: PlaceFront(HttpFrontLink(
+                producer: take producer,
+                calls: (calls.make)(),
+                services: copy_policies(policies),
                 published: latest.handle(published_handle),
                 draining: latest.handle(draining),
                 serve: channel.sender(released),
             )),
-            services: copy_policies(policies),
             trace: match view serving_ids {
                 Some(
                     (sink, source),
@@ -1531,76 +1533,18 @@ fn serve_http_place_front[A: send](
             },
         )
     }
-    let make_stream: scoped[view] fn(
-        Arc[HttpGeneration[A]],
-        mut HttpContext[A],
-    ) -> Option[
-        HttpPromotion[A],
-    ] = fn(plan: Arc[HttpGeneration[A]], mut own: HttpContext[A]) -> Option[HttpPromotion[A]] {
-        if let Some(run) = raw_drive {
-            if let Some(from) = view own.producer_rx {
-                if let Ok(take offered) = channel.try_receive(from) {
-                    return Some(RawProducer(take offered, run))
-                }
-            }
-        }
-        let mut session: Option[SessionStreamOwner] = None
-        if let Some(link) = view own.sessions {
-            if let Offering(id) = current_http_phase(latest.read(link.phase)) {
-                session = Some(result
-                    .unwrap(SessionStreamOwner(to: channel.sender(link.to), id, armed: true)))
-                latest.publish(link.phase, arc.new(Promoted(id)))
-            }
-        }
-        let Some(seed) = view plan.shared.seed else {
-            fail("runner: HTTP stream without generation seed")
-        }
-        Some(SubscriptionProducer(HttpStreamSite(
-            session: take session,
-            publisher: share_post(reads.publisher),
-            tables: arc.share(seed.labels),
-            frame_limit: reads.frame_limit,
-            read_bytes: reads.read_bytes,
-            err: reads.err,
-            outcome: arc.share(outcome),
-            inbox_size,
-            routes: arc.share(plan.shared.routes),
-            held: reads.held,
-            plan: Some(seed.handle),
-        )))
-    }
-    let retire: scoped[view] fn() = fn() {
-        let _ = try_input(reads.publisher, Drained)
-    }
-    let serving: std.http.PlanServing[
-        HttpGeneration[A],
-        HttpShared[A],
-        HttpContext[A],
-        HttpPromotion[A],
-        (),
-    ] = std.http.PlanServing(
-        routes: http_plan_routes,
-        body_policy: None,
-        state: http_plan_state,
-        connection_bytes,
-        make_connection,
-        request_done: Some(http_context_finished),
-        retire_connection: Some(http_retire_context),
-        stream_bytes: HTTP_STREAM_CONTEXT,
-        make_stream,
-        drive: drive_promotion,
-        retired: Some(retire),
-        make_session: None,
-    )
-    let served = std.http.serve_planned_traced(
-        http_front.ingress(take front),
+    let served = http_serve_planned(
+        take front,
         clock,
         tasks,
         err,
         take http,
         take generations,
-        serving,
-        Some(open_http_request),
+        connection_bytes,
+        make_connection,
+        Some(view reads),
+        Some(take outcome),
+        stream_queue,
         Some(take stop),
     )
         ?=> Transport

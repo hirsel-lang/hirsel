@@ -63,7 +63,11 @@ type RelayTell: send {
 
 type RelaySend = Vacant | Active(u64, u64, RelayWait, Task[()]) | Retiring(u64)
 
-type RelayPosition {
+type RelayPosition = FreePosition(u64) | LivePosition(RelayRecord)
+
+type RelayStage = PendingHead(HeadIn) | WithHead(Option[Box[RelaySession]])
+
+type RelayRecord {
     id: u64,
     stream: store.StreamKey,
     position: u64,
@@ -71,8 +75,7 @@ type RelayPosition {
     stream_join: bool,
     queued_at: u64,
     selected_until: u64,
-    pending: Option[HeadIn],
-    retained: Option[Box[RelaySession]],
+    stage: RelayStage,
 }
 
 type RelaySession: send {
@@ -81,7 +84,8 @@ type RelaySession: send {
 }
 
 type RelayState {
-    queued: u64,
+    queued: List[u64],
+    free: u64,
     telemetry: Option[Telemetry],
     sends: List[RelaySend],
     positions: List[RelayPosition],
@@ -107,10 +111,10 @@ type RelayStart: send {
     key_max: u64,
 }
 
-fn relay_key_max[G: send](template: Template[G], registered: u64) -> u64 {
+fn relay_key_max[G: send](template: Template[G]) -> u64 {
     let mut maximum = 0u64
-    for at in 0 .. registered {
-        maximum = order.max(maximum, list.len(template.rows[at].key))
+    for row in template.rows {
+        maximum = order.max(maximum, list.len(row.key))
     }
     for (key, _) in template.gone {
         maximum = order.max(maximum, list.len(key))
@@ -166,6 +170,7 @@ fn relay_child_bytes(
     let sends = charge.seq(bytes[RelaySend], c.sends_max)?
     let timers = int.checked_mul(c.sends_max, charge.task(bytes[()], 4096u64)?)?
     let records = charge.seq(bytes[RelayPosition], c.positions_max)?
+    let queue = charge.seq(bytes[u64], c.positions_max)?
     // A partially consumed batch stays at the front of Head's queue.
     // Its answered prefix can overlap the positions that reused those slots.
     let items = int.checked_add(c.positions_max, int.saturating_sub(c.positions_max, 1u64))?
@@ -176,7 +181,7 @@ fn relay_child_bytes(
     )?
     let delivered = int.checked_mul(int.checked_add(c.http_max, 1u64)?, charge.round(reply_max)?)?
     let mut total = head_lease_bytes()
-    for part in [inbox, credits, sends, timers, records, batches, positions, delivered] {
+    for part in [inbox, credits, sends, timers, records, queue, batches, positions, delivered] {
         total = int.checked_add(total, part)?
     }
     Some(total)
@@ -188,12 +193,7 @@ pub fn relay_bytes[G: send, H: shareable + inert + send](
 ) -> Option[u64] {
     relay_start_bytes(
         c,
-        relay_child_bytes(
-            c,
-            relay_key_max(r.t, list.len(r.t.rows)),
-            template_reply_max(r.t),
-            map.len(r.t.keyed) != 0,
-        )?,
+        relay_child_bytes(c, relay_key_max(r.t), template_reply_max(r.t), map.len(r.t.keyed) != 0)?,
     )
 }
 
@@ -214,38 +214,16 @@ pub fn start_relay[G: send, H: shareable + inert + send](
     tasks: Tasks,
     c: RelayConfig,
 ) -> Result[(Relay, Task[()]), Refusal] waits {
-    start_registered_relay(
-        r.t,
-        list.len(r.t.rows),
-        head,
-        pub_to,
-        clock,
-        tasks,
-        c,
-        operator.http_defaults().relay_principal_max,
-    )
-}
-
-fn start_registered_relay[G: send](
-    template: Template[G],
-    registered: u64,
-    head: Sender[HeadInput],
-    pub_to: PublisherPost,
-    clock: Clock,
-    tasks: Tasks,
-    c: RelayConfig,
-    principal_max: u64,
-) -> Result[(Relay, Task[()]), Refusal] waits {
-    start_http_relay(
-        c,
-        relay_key_max(template, registered),
-        template_reply_max(template),
-        map.len(template.keyed) != 0,
-        head,
-        pub_to,
-        clock,
-        tasks,
-        principal_max,
+    let key_max = relay_key_max(r.t)
+    let Some(
+        sizing,
+    ) = sized_relay(c, key_max, template_reply_max(r.t), map.len(r.t.keyed) != 0) else {
+        return Error(Overloaded)
+    }
+    let principal_max = operator.http_defaults().relay_principal_max
+    Ok(
+        start_sized_relay(c, key_max, sizing, head, pub_to, clock, tasks, principal_max, None)
+            ?=> |_| Overloaded,
     )
 }
 
@@ -260,26 +238,6 @@ fn sized_relay(
     }
     let child = relay_child_bytes(c, key_max, reply_max, with_claims)?
     Some((child, relay_inbox_size(c)?, relay_start_bytes(c, child)?))
-}
-
-fn start_http_relay(
-    c: RelayConfig,
-    key_max: u64,
-    reply_max: u64,
-    with_claims: bool,
-    head: Sender[HeadInput],
-    pub_to: PublisherPost,
-    clock: Clock,
-    tasks: Tasks,
-    principal_max: u64,
-) -> Result[(Relay, Task[()]), Refusal] waits {
-    let Some(sizing) = sized_relay(c, key_max, reply_max, with_claims) else {
-        return Error(Overloaded)
-    }
-    Ok(
-        start_sized_relay(c, key_max, sizing, head, pub_to, clock, tasks, principal_max, None)
-            ?=> |_| Overloaded,
-    )
 }
 
 type RelayStartError: send = RelayBudget(Capacity) | RelayFailure(Refusal)
@@ -347,41 +305,7 @@ fn relay_call_with_work(
     handler_deadline: u64,
     work: Option[SessionWork],
 ) -> RelayDelivery waits {
-    relay_call_watched(r, take send, clock, tasks, handler_deadline, work, None, None)
-}
-
-fn relay_watch(
-    tasks: Tasks,
-    clock: Clock,
-    watch: Option[std.stream_watch.Guard],
-    expires: Option[u64],
-    to: Sender[RelayResult],
-) -> Option[Task[()]] {
-    std.stream_watch.guard_alarm(tasks, clock, expires, watch, to, AdmissionEnded)
-}
-
-fn relay_call_watched(
-    r: Relay,
-    take send: Send,
-    clock: Clock,
-    tasks: Tasks,
-    handler_deadline: u64,
-    work: Option[SessionWork],
-    watch: Option[std.stream_watch.Guard],
-    expires: Option[u64],
-) -> RelayDelivery waits {
-    let mut request = take send
-    request.expires_at_ms = earlier_expiry(request.expires_at_ms, expires)
-    relay_request(
-        r,
-        RecoveredAsk(take request),
-        clock,
-        tasks,
-        handler_deadline,
-        work,
-        watch,
-        expires,
-    )
+    relay_call_watched(r, RecoveredAsk(take send), clock, tasks, handler_deadline, work, None, None)
 }
 
 fn relay_submit(r: Relay, take call: RelayCall, take client: RelayClient) -> bool {
@@ -398,7 +322,7 @@ fn relay_submit(r: Relay, take call: RelayCall, take client: RelayClient) -> boo
     false
 }
 
-fn relay_request(
+fn relay_call_watched(
     r: Relay,
     take call: RelayCall,
     clock: Clock,
@@ -410,9 +334,18 @@ fn relay_request(
 ) -> RelayDelivery waits {
     let (to, from): (Sender[RelayResult], Receiver[RelayResult]) = channel.new(1u64)
     let deadline = std.clock.alarm(tasks, clock, handler_deadline, to, HandlerExpired)
-    let watching = relay_watch(tasks, clock, watch, expires, to)
+    let watching = std.stream_watch.guard_alarm(tasks, clock, expires, watch, to, AdmissionEnded)
     let (take alive, take client) = relay_client(take to, handler_deadline, work)
-    if !relay_submit(r, take call, take client) {
+    let mut request = take call
+    match request {
+        RecoveredAsk(mut sent) => {
+            sent.expires_at_ms = earlier_expiry(sent.expires_at_ms, expires)
+        },
+        UnrecoveredAsk(mut sent) => {
+            sent.expires_at_ms = earlier_expiry(sent.expires_at_ms, expires)
+        },
+    }
+    if !relay_submit(r, take request, take client) {
         return RefusedBeforePost(Overloaded)
     }
     relay_await(from, take alive, clock, handler_deadline, take deadline, take watching)
@@ -444,30 +377,6 @@ fn relay_await(
         Ok(_) => Unanswered(Deadline),
         Error(_) => Unanswered(Overloaded),
     }
-}
-
-fn relay_call_local_watched(
-    r: Relay,
-    take send: LocalSend,
-    clock: Clock,
-    tasks: Tasks,
-    handler_deadline: u64,
-    work: Option[SessionWork],
-    watch: Option[std.stream_watch.Guard],
-    expires: Option[u64],
-) -> RelayDelivery waits {
-    let mut request = take send
-    request.expires_at_ms = earlier_expiry(request.expires_at_ms, expires)
-    relay_request(
-        r,
-        UnrecoveredAsk(take request),
-        clock,
-        tasks,
-        handler_deadline,
-        work,
-        watch,
-        expires,
-    )
 }
 
 // A resumed retire can find its first end still queued. Waiting for an end
@@ -507,7 +416,7 @@ fn relay_owner(take initial: RelayStart) waits {
     }
     let mut state = take ready
     loop {
-        let until = if state.queued == 0u64 {
+        let until = if list.len(state.queued) == 0u64 {
             Never
         } else {
             At(state.clock, head_retry_at(host.mono_ns(state.clock)))
@@ -558,7 +467,8 @@ fn relay_boot(
     }
     let positions: List[RelayPosition] = list.with_capacity(c.positions_max)
     let state = RelayState(
-        queued: 0u64,
+        queued: list.with_capacity(c.positions_max),
+        free: 0u64,
         telemetry,
         sends: take sends,
         positions: take positions,
@@ -590,10 +500,7 @@ fn relay_boot(
 
 fn relay_refund(message: RelayEvent, ask: Receiver[()], ends: Receiver[()]) {
     match message {
-        RelayAsk(..) => {
-            let _ = channel.try_receive(ask)
-        },
-        LocalAsk(..) => {
+        RelayAsk(..) | LocalAsk(..) => {
             let _ = channel.try_receive(ask)
         },
         RelayEnd(..) => {
@@ -620,31 +527,33 @@ fn relay_step(mut state: RelayState, take message: RelayEvent) waits {
         },
         RelayExpired(id) => {
             for i in 0 .. list.len(state.sends) {
-                let active = match state.sends[i] {
-                    Active(n, ..) => n == id,
-                    _ => false
-                }
-                let retiring = match state.sends[i] {
-                    Retiring(n) => n == id,
-                    _ => false
-                }
-                if active {
-                    relay_handover(mut state, i, relay_encode(Abandoned), false, None, None, true)
-                    break
-                }
-                if retiring {
-                    let _ = list.set(mut state.sends, i, Vacant)
-                    break
+                match state.sends[i] {
+                    Active(n, ..) if n == id => {
+                        relay_handover(
+                            mut state,
+                            i,
+                            relay_encode(Abandoned),
+                            false,
+                            None,
+                            None,
+                            true,
+                        )
+                        break
+                    },
+                    Retiring(n) if n == id => {
+                        let _ = list.set(mut state.sends, i, Vacant)
+                        break
+                    },
+                    _ => (),
                 }
             }
         },
         RelayTold(position, take outcome) => {
             for i in 0 .. list.len(state.sends) {
-                let owed = match state.sends[i] {
-                    Active(_, p, _, _) => p == position,
-                    _ => false
-                }
-                if owed {
+                if let Active(_, p, ..) = state.sends[i] {
+                    if p != position {
+                        continue
+                    }
                     relay_handover(
                         mut state,
                         i,
@@ -656,12 +565,7 @@ fn relay_step(mut state: RelayState, take message: RelayEvent) waits {
                     )
                 }
             }
-            for i in 0 .. list.len(state.positions) {
-                if state.positions[i].id == position {
-                    remove_position(mut state.positions, i)
-                    break
-                }
-            }
+            release_position(mut state, position)
         },
     }
 }
@@ -717,7 +621,10 @@ fn relay_ask(mut s: RelayState, take call: RelayCall, take client: RelayClient) 
     }
     let mut held: Option[u64] = None
     let mut principal_positions = 0u64
-    for p in s.positions {
+    for i in 0 .. list.len(s.positions) {
+        let LivePosition(p) = view s.positions[i] else {
+            continue
+        }
         let same = match call {
             RecoveredAsk(q) => p.stream.caller == q.stream.caller,
             UnrecoveredAsk(q) => p.stream.caller == q.caller,
@@ -733,7 +640,7 @@ fn relay_ask(mut s: RelayState, take call: RelayCall, take client: RelayClient) 
                         relay_refuse(client.to, RequestMismatch)
                         return
                     }
-                    held = Some(p.id)
+                    held = Some(i)
                     break
                 }
             }
@@ -742,7 +649,7 @@ fn relay_ask(mut s: RelayState, take call: RelayCall, take client: RelayClient) 
     if arg_bytes > s.config.arg_max
         || option.is_none(held)
             && (
-                list.len(s.positions) == s.config.positions_max
+                s.free == 0u64 && list.len(s.positions) == s.config.positions_max
                     || principal_positions >= s.principal_max
             ) {
         relay_overloaded(s, client.to)
@@ -750,50 +657,29 @@ fn relay_ask(mut s: RelayState, take call: RelayCall, take client: RelayClient) 
     }
     s.generation += 1u64
     let id = s.generation
-    let position = option.unwrap_or(held, id)
+    let position = match held {
+        Some(i) => i,
+        None => reserve_position(mut s),
+    }
     if option.is_none(held) {
         let seed = result.unwrap(owner_seed(s.owner))
         let origin: Origin = Relayed(RelayRecipient(
             to: channel.sender(s.inbox),
-            position: id,
+            position,
             backing: list.with_capacity(reply_max),
             session: None,
         ))
         let (take stream, p, digest, stream_join, take item) = match call {
             RecoveredAsk(q) => {
-                let sent = Send(
-                    stream: clone(q.stream),
-                    key: std.http.copy_bytes(q.key),
-                    ordinal: q.ordinal,
-                    p: q.p,
-                    arg: std.http.copy_bytes(q.arg),
-                    digest: q.digest,
-                    deadline,
-                    budget: q.budget,
-                    expires_at_ms: expires,
-                    claim: clone(q.claim),
-                    reply_max,
-                    activation,
-                )
                 (
                     clone(q.stream),
                     q.p,
                     q.digest,
                     option.is_none(q.claim),
-                    prepared_request(s.owner, take seed, take sent, take origin, now),
+                    prepared_request(s.owner, take seed, clone(q), take origin, now),
                 )
             },
             UnrecoveredAsk(q) => {
-                let sent = LocalSend(
-                    caller: clone(q.caller),
-                    key: std.http.copy_bytes(q.key),
-                    ordinal: q.ordinal,
-                    arg: std.http.copy_bytes(q.arg),
-                    deadline,
-                    expires_at_ms: expires,
-                    reply_max,
-                    activation,
-                )
                 let key = store.StreamKey(
                     caller: clone(q.caller),
                     id: store.StreamId(t: 0u64, n: 0u64),
@@ -808,16 +694,17 @@ fn relay_ask(mut s: RelayState, take call: RelayCall, take client: RelayClient) 
                         s.clock,
                         id,
                         take seed,
-                        take sent,
+                        clone(q),
                         take origin,
                         now,
                     ),
                 )
             },
         }
-        list.push(
+        let _ = list.set(
             mut s.positions,
-            RelayPosition(
+            position,
+            LivePosition(RelayRecord(
                 id,
                 stream: take stream,
                 position: p,
@@ -825,11 +712,10 @@ fn relay_ask(mut s: RelayState, take call: RelayCall, take client: RelayClient) 
                 stream_join,
                 queued_at: now,
                 selected_until: 0u64,
-                pending: Some(take item),
-                retained: None,
-            ),
+                stage: PendingHead(take item),
+            )),
         )
-        s.queued += 1u64
+        list.push(mut s.queued, position)
     }
     let alarm = std.clock.alarm(s.tasks, s.clock, deadline, s.inbox, RelayExpired(id))
     let waiter = RelayWait(client: take client, deadline, expires, activation)
@@ -843,12 +729,23 @@ fn relay_gone(client: RelayClient) -> bool {
     false
 }
 
-fn remove_position(mut positions: List[RelayPosition], index: u64) {
-    let last = list.len(positions) - 1u64
-    for i in index .. last {
-        list.swap(mut positions, i, i + 1u64)
+fn reserve_position(mut s: RelayState) -> u64 {
+    if s.free == 0u64 {
+        let index = list.len(s.positions)
+        list.push(mut s.positions, FreePosition(0u64))
+        return index
     }
-    let _ = list.pop(mut positions)
+    let index = s.free - 1u64
+    let FreePosition(next) = s.positions[index] else {
+        fail("relay: position in use")
+    }
+    s.free = next
+    index
+}
+
+fn release_position(mut s: RelayState, position: u64) {
+    let _ = list.set(mut s.positions, position, FreePosition(s.free))
+    s.free = position + 1u64
 }
 
 fn relay_select(mut item: HeadIn, waiter: RelayWait) {
@@ -872,25 +769,20 @@ fn relay_select(mut item: HeadIn, waiter: RelayWait) {
     }
 }
 
-fn relay_position_before(p: RelayPosition, id: u64) -> bool noalloc {
-    p.id < id
-}
-
-// Positions stay in acceptance order. Only the suffix is still waiting for Head.
-// Joining a timer can suspend, so repeat selection after retiring a waiter.
+// Only queued indices are ordered. A posted position keeps its slot until Head answers.
 fn relay_prune(mut s: RelayState) waits {
-    while s.queued != 0u64 {
-        let first = list.len(s.positions) - s.queued
-        let oldest = s.positions[first].id
-        for i in first .. list.len(s.positions) {
-            s.positions[i].selected_until = 0u64
+    while list.len(s.queued) != 0u64 {
+        for i in s.queued {
+            if let LivePosition(mut p) = s.positions[i] {
+                p.selected_until = 0u64
+            }
         }
         let mut retired = false
         for j in 0 .. list.len(s.sends) {
             let Active(_, pos, waiter, _) = view s.sends[j] else {
                 continue
             }
-            if pos < oldest {
+            if let LivePosition(RelayRecord(stage: WithHead(_), ..)) = s.positions[pos] {
                 continue
             }
             let end = order.min(waiter.deadline, waiter.client.until)
@@ -906,25 +798,30 @@ fn relay_prune(mut s: RelayState) waits {
                 retired = true
                 continue
             }
-            let at = std.list.partition_point(s.positions, pos, relay_position_before)
-            if end > s.positions[at].selected_until {
-                s.positions[at].selected_until = end
-                if let Some(mut item) = s.positions[at].pending {
+            if let LivePosition(mut p) = s.positions[pos] {
+                if end <= p.selected_until {
+                    continue
+                }
+                p.selected_until = end
+                if let PendingHead(mut item) = p.stage {
                     relay_select(mut item, waiter)
                 }
             }
         }
-        let mut keep = first
-        for i in first .. list.len(s.positions) {
-            if s.positions[i].selected_until != 0u64 {
-                if keep != i {
-                    list.swap(mut s.positions, keep, i)
-                }
+        let mut keep = 0u64
+        for i in 0 .. list.len(s.queued) {
+            let slot = s.queued[i]
+            let LivePosition(p) = view s.positions[slot] else {
+                fail("relay: missing queued position")
+            }
+            if p.selected_until == 0u64 {
+                release_position(mut s, slot)
+            } else {
+                s.queued[keep] = slot
                 keep += 1u64
             }
         }
-        list.truncate(mut s.positions, keep)
-        s.queued = keep - first
+        list.truncate(mut s.queued, keep)
         if !retired {
             break
         }
@@ -933,40 +830,47 @@ fn relay_prune(mut s: RelayState) waits {
 
 fn relay_post(mut s: RelayState) waits {
     relay_prune(mut s)
-    let n = s.queued
+    let n = list.len(s.queued)
     if n == 0u64 {
         return
     }
-    let first = list.len(s.positions) - n
-    let wait = host.mono_ns(s.clock) - s.positions[first].queued_at
+    let LivePosition(first) = view s.positions[s.queued[0u64]] else {
+        fail("relay: missing first position")
+    }
+    let wait = host.mono_ns(s.clock) - first.queued_at
     let mut items: List[HeadIn] = list.with_capacity(n)
-    for i in first .. list.len(s.positions) {
-        list.push(mut items, option.unwrap(replace(mut s.positions[i].pending, None)))
+    for i in s.queued {
+        if let LivePosition(mut p) = s.positions[i] {
+            let PendingHead(take item) = replace(mut p.stage, WithHead(None)) else {
+                fail("relay: already posted")
+            }
+            list.push(mut items, take item)
+        }
     }
     match post_head_batch(s.owner.head, None, mut items) {
         PostHeld => {
             for j in 0 .. n {
-                let i = first + n - 1u64 - j
-                s.positions[i].pending = list.pop(mut items)
+                if let LivePosition(mut p) = s.positions[s.queued[n - 1u64 - j]] {
+                    p.stage = PendingHead(option.unwrap(list.pop(mut items)))
+                }
             }
             relay_measure(s, wait, 0u64, 0u64)
         },
         PostTaken => {
             relay_measure(s, wait, n, 0u64)
-            s.queued = 0u64
+            list.truncate(mut s.queued, 0u64)
         },
         PostLost => {
             relay_measure(s, wait, 0u64, 0u64)
-            s.queued = 0u64
-            for _ in 0 .. n {
-                let removed = option.unwrap(list.pop(mut s.positions))
+            while let Some(removed) = list.pop(mut s.queued) {
+                release_position(mut s, removed)
                 for j in 0 .. list.len(s.sends) {
                     let owed = match s.sends[j] {
-                        Active(_, pos, ..) => pos == removed.id,
+                        Active(_, pos, ..) => pos == removed,
                         _ => false,
                     }
                     if owed {
-                        relay_measure(s, 0u64, 0u64, 1u64)
+                        relay_sample(s.telemetry, s.generation, 0u64, 0u64, 0u64, 1u64)
                         relay_handover(
                             mut s,
                             j,
@@ -989,7 +893,7 @@ fn relay_overloaded(s: RelayState, to: Sender[RelayResult]) {
 }
 
 fn relay_measure(s: RelayState, wait_ns: u64, batch: u64, refused: u64) {
-    relay_sample(s.telemetry, s.generation, s.queued, wait_ns, batch, refused)
+    relay_sample(s.telemetry, s.generation, list.len(s.queued), wait_ns, batch, refused)
 }
 
 fn relay_sample(
@@ -1056,13 +960,12 @@ fn relay_handover(
     }
     let RelayWait(client: RelayClient(to: take to, work: take work, ..), ..) = take waiter
     if let Some(take held) = take work {
-        for i in 0 .. list.len(s.positions) {
-            if s.positions[i].id == position && option.is_none(s.positions[i].pending) {
-                let mut node = take held
-                node.next = replace(mut s.positions[i].retained, None)
-                s.positions[i].retained = Some(take node)
-                break
-            }
+        if let LivePosition(
+            RelayRecord(stage: WithHead(mut retained), ..),
+        ) = s.positions[position] {
+            let mut node = take held
+            node.next = replace(mut retained, None)
+            retained = Some(take node)
         }
     }
     // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
