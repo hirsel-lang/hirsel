@@ -1,5 +1,3 @@
-// Validation has independent instruction and explicit work ceilings. The
-// caller settles their sum once, after observing the sink on every exit.
 type Account {
     language: bool,
     instructions: meter.Steps,
@@ -9,24 +7,100 @@ type Account {
     causes: List[String],
 }
 
+pub type ExecPolicy: send + key = HookPolicy | GuestPolicy | EvalPolicy | ComptimePolicy
+
+pub type Mem34Metrics: send + key {
+    steps: u64,
+    peak_bytes: u64,
+    frame_bytes_charged: u64,
+    cache_hits: u64,
+    declaration_order: u64,
+}
+
+type PolicyConfig: plain {
+    allow_extended: bool,
+    charge_frames: bool,
+    max_activations: u64,
+}
+
+type ByteBound: plain {
+    heap_cap: u64,
+}
+
+type StepBound: plain {
+    id: u64,
+    remaining: u64,
+    budget: u64,
+}
+
+type CauseEntry: send {
+    kind: u8,
+    msg: String,
+    a: u64,
+    b: u64,
+    site: u64,
+}
+
+type CauseChain: send {
+    entries: List[CauseEntry],
+}
+
+type ExecState {
+    policy: PolicyConfig,
+    root_cap: u64,
+    frame_bytes_live: u64,
+    frame_bytes_charged: u64,
+    byte_bounds: List[ByteBound],
+    step_bounds: List[StepBound],
+    next_bound_id: u64,
+    isolate_depth: u64,
+    pending_timeout_id: u64,
+    pending_timeout_site: u64,
+    active_causes: List[CauseEntry],
+    cause_chains: List[CauseChain],
+    cause_recorded: bool,
+}
+
 type Frame {
     function: u64,
-    code: Body,
     values: List[Cell],
     slots: List[Cell],
     addresses: List[Cell],
-    types: List[u64],
     packed: List[bool],
     charges: List[Cell],
     block: u64,
-    pc: Cursor,
-    left: u64,
-    results: Cursor,
+    inst_idx: u64,
+    result_dsts: List[u32],
     failure: Option[u64],
     writer: bool,
 }
 
 type Action = Next | Enter(target: u64, arguments: List[Cell]) | Return(List[Cell]) | Propagate
+
+fn policy_config(policy: ExecPolicy) -> PolicyConfig {
+    match policy {
+        HookPolicy => PolicyConfig(
+            allow_extended: false,
+            charge_frames: true,
+            max_activations: meter.ACTIVATIONS,
+        ),
+        GuestPolicy => PolicyConfig(
+            allow_extended: true,
+            charge_frames: true,
+            max_activations: meter.ACTIVATIONS,
+        ),
+        EvalPolicy => PolicyConfig(
+            allow_extended: true,
+            charge_frames: true,
+            max_activations: 4096,
+        ),
+        ComptimePolicy => PolicyConfig(
+            allow_extended: true,
+            charge_frames: false,
+            max_activations: 4096,
+        ),
+    }
+}
 
 fn account(steps: u64, cap: u64, guest: bool) -> Account {
     Account(
@@ -37,6 +111,64 @@ fn account(steps: u64, cap: u64, guest: bool) -> Account {
         guest: guest,
         causes: list.new(),
     )
+}
+
+fn exec_state(policy: ExecPolicy, root_cap: u64) -> ExecState {
+    ExecState(
+        policy: policy_config(policy),
+        root_cap: root_cap,
+        frame_bytes_live: 0,
+        frame_bytes_charged: 0,
+        byte_bounds: list.new(),
+        step_bounds: list.new(),
+        next_bound_id: 0,
+        isolate_depth: 0,
+        pending_timeout_id: 0,
+        pending_timeout_site: 0,
+        active_causes: list.new(),
+        cause_chains: list.new(),
+        cause_recorded: false,
+    )
+}
+
+fn effective_cap(st: ExecState) -> u64 {
+    if list.is_empty(st.byte_bounds) {
+        return st.root_cap
+    }
+    let top = st.byte_bounds[list.len(st.byte_bounds) - 1].heap_cap
+    match int.checked_add(top, st.frame_bytes_live) {
+        Some(sum) => order.min(st.root_cap, sum),
+        None => st.root_cap,
+    }
+}
+
+fn sync_cap(mut a: Account, st: ExecState) {
+    a.bytes.cap = effective_cap(st)
+}
+
+fn soft_cap(st: ExecState) -> bool {
+    st.isolate_depth > 0 || !list.is_empty(st.byte_bounds)
+}
+
+fn opt_u64(v: Option[u32]) -> Option[u64] {
+    match v {
+        Some(x) => Some(int.widen(x)),
+        None => None,
+    }
+}
+
+fn maybe_id(src: Bytes, mut c: Cursor) -> Result[Option[u64], Refusal] {
+    if flag(src, mut c)? {
+        return Ok(Some(id32(src, mut c)?))
+    }
+    Ok(None)
+}
+
+fn scalar_of(db: DecodedBody, vid: u64) -> Result[u8, Refusal] {
+    if vid >= list.len(db.value_kinds) || db.value_kinds[vid] != 0 {
+        return Error(Malformed(vid))
+    }
+    Ok(db.value_tags[vid])
 }
 
 fn committed(a: Account) -> u64 {
@@ -64,8 +196,39 @@ fn spend(mirror: scoped fn(u64), mut a: Account, n: u64) -> Result[(), Refusal] 
     Ok(())
 }
 
+fn record_cause(mut a: Account, mut st: ExecState, take entry: CauseEntry) {
+    let text = clone(entry.msg)
+    list.push(mut a.causes, take text)
+    list.push(mut st.active_causes, take entry)
+}
+
+fn spend_bounded(
+    mirror: scoped fn(u64),
+    mut a: Account,
+    mut st: ExecState,
+    n: u64,
+) -> Result[(), Refusal] {
+    if !list.is_empty(st.step_bounds) {
+        let top = list.len(st.step_bounds) - 1
+        if n > st.step_bounds[top].remaining {
+            st.pending_timeout_id = st.step_bounds[top].id
+            st.pending_timeout_site = 0
+            let budget = st.step_bounds[top].budget
+            record_cause(
+                mut a,
+                mut st,
+                CauseEntry(kind: 7, msg: "OutOfTime", a: budget, b: 0, site: 0),
+            )
+            st.cause_recorded = true
+            return Error(Failed)
+        }
+        st.step_bounds[top].remaining -= n
+    }
+    spend(mirror, mut a, n)
+}
+
 fn cells(n: u64) -> List[Cell] {
-    let mut xs: List[Cell] = list.new()
+    let mut xs: List[Cell] = list.with_capacity(n)
     for _ in 0u64 .. n {
         list.push(mut xs, cell(0, 0))
     }
@@ -79,18 +242,16 @@ fn read(xs: List[Cell], i: u64) -> Result[Cell, Refusal] {
     Ok(xs[i])
 }
 
-fn assign(
-    src: Bytes,
-    mut c: Cursor,
-    mut values: List[Cell],
-    args: List[Cell],
-) -> Result[(), Refusal] {
-    let n = count(src, mut c, 4)?
+fn assign_ids(dsts: List[u32], mut values: List[Cell], args: List[Cell]) -> Result[(), Refusal] {
+    let n = list.len(dsts)
     if list.len(args) != n {
-        return Error(Malformed(c.at))
+        return Error(Malformed(n))
     }
     for i in 0u64 .. n {
-        let dst = index(src, mut c, list.len(values))?
+        let dst: u64 = int.widen(dsts[i])
+        if dst >= list.len(values) {
+            return Error(Malformed(dst))
+        }
         values[dst] = args[i]
     }
     Ok(())
@@ -98,30 +259,29 @@ fn assign(
 
 fn begin(
     mirror: scoped fn(u64),
-    src: Bytes,
+    r: Rule,
     mut f: Frame,
     mut a: Account,
     target: u64,
     args: List[Cell],
 ) -> Result[(), Refusal] {
     instruction(mirror, mut a)?
-    if target >= list.len(f.code.blocks) {
+    let db = view r.decoded[f.function]
+    if target >= list.len(db.code.blocks) {
         return Error(Malformed(target))
     }
-    let mut pc = f.code.blocks[target]
-    assign(src, mut pc, mut f.values, args)?
-    f.left = count(src, mut pc, 1)?
+    assign_ids(db.code.blocks[target].params, mut f.values, args)?
     f.block = target
-    f.pc = pc
+    f.inst_idx = 0
     Ok(())
 }
 
 fn enter(
     mirror: scoped fn(u64),
-    src: Bytes,
     r: Rule,
     mut h: Heap,
     mut a: Account,
+    mut st: ExecState,
     depth: u64,
     target: u64,
     args: List[Cell],
@@ -129,136 +289,176 @@ fn enter(
     if meter.left(a.instructions) == 0 {
         return Error(Steps)
     }
-    if target >= list.len(r.functions) {
+    if target >= list.len(r.decoded) {
         return Error(Malformed(target))
     }
-    let code = body(src, r, target)?
-    if !meter.reserve(mut a.bytes, code.frame) {
-        return Error(Capacity)
+    let db = view r.decoded[target]
+    let frame_bytes = db.code.frame_bytes
+    if st.policy.charge_frames {
+        if frame_bytes > st.root_cap || a.bytes.used > st.root_cap - frame_bytes {
+            return Error(Capacity)
+        }
+        st.frame_bytes_live += frame_bytes
+        st.frame_bytes_charged += frame_bytes
+        sync_cap(mut a, st)
+        if !meter.reserve(mut a.bytes, frame_bytes) {
+            st.frame_bytes_live -= frame_bytes
+            st.frame_bytes_charged -= frame_bytes
+            sync_cap(mut a, st)
+            return Error(Capacity)
+        }
     }
-    if depth >= meter.ACTIVATIONS {
-        meter.release(mut a.bytes, code.frame)
+    if depth >= st.policy.max_activations {
+        if st.policy.charge_frames {
+            meter.release(mut a.bytes, frame_bytes)
+            st.frame_bytes_live -= frame_bytes
+            sync_cap(mut a, st)
+        }
         return Error(Activations)
     }
-    let mut slots: List[Cell] = list.new()
-    for at in code.slots {
-        let mut c = rest(src, at)
-        let n = slot_type(src, mut c, r.layouts)?
-        let p = allocate(mut h, zeros(n)?, false, 0)?
+    let mut slots: List[Cell] = list.with_capacity(list.len(db.slot_sizes))
+    for sz in db.slot_sizes {
+        let p = allocate(mut h, zeros(sz)?, false, 0)?
         list.push(mut slots, p)
     }
-    let values = cells(list.len(code.values))
-    let addresses = cells(list.len(code.addresses))
-    let mut types: List[u64] = list.new()
-    list.fill(mut types, list.len(code.addresses), 0u64)
+    let values = cells(list.len(db.code.values))
+    let addresses = cells(list.len(db.code.addresses))
     let mut packed: List[bool] = list.new()
-    list.fill(mut packed, list.len(code.addresses), false)
-    let charges = cells(list.len(code.addresses))
+    list.fill(mut packed, list.len(db.code.addresses), false)
+    let charges = cells(list.len(db.code.addresses))
     let mut f = Frame(
-        packed: take packed,
-        charges: take charges,
         function: target,
-        code: take code,
         values: take values,
         slots: take slots,
         addresses: take addresses,
-        types: take types,
+        packed: take packed,
+        charges: take charges,
         block: 0,
-        pc: rest(src, 0),
-        left: 0,
-        results: rest(src, 0),
+        inst_idx: 0,
+        result_dsts: list.new(),
         failure: None,
         writer: false,
     )
-    begin(mirror, src, mut f, mut a, 0, args)?
+    begin(mirror, r, mut f, mut a, 0, args)?
     Ok(take f)
 }
 
-fn leave(mut h: Heap, mut a: Account, f: Frame) -> Result[(), Refusal] {
+fn leave(r: Rule, mut h: Heap, mut a: Account, mut st: ExecState, f: Frame) -> Result[(), Refusal] {
     for p in f.slots {
         end_slot(mut h, p)?
     }
-    meter.release(mut a.bytes, f.code.frame)
+    if st.policy.charge_frames {
+        let frame_bytes = r.decoded[f.function].code.frame_bytes
+        meter.release(mut a.bytes, frame_bytes)
+        st.frame_bytes_live -= frame_bytes
+        sync_cap(mut a, st)
+    }
     Ok(())
 }
 
-fn arguments(src: Bytes, mut c: Cursor, values: List[Cell]) -> Result[List[Cell], Refusal] {
-    let n = count(src, mut c, 4)?
-    let mut args: List[Cell] = list.new()
-    for _ in 0u64 .. n {
-        list.push(mut args, read(values, id32(src, mut c)?)?)
+fn arg_cells(ids: List[u32], values: List[Cell]) -> Result[List[Cell], Refusal] {
+    let mut args: List[Cell] = list.with_capacity(list.len(ids))
+    for v in ids {
+        list.push(mut args, read(values, int.widen(v))?)
     }
     Ok(take args)
 }
 
-fn jump(
+fn jump_edge(
     mirror: scoped fn(u64),
-    src: Bytes,
-    mut c: Cursor,
+    r: Rule,
+    e: source.closed_ops.Edge,
     mut f: Frame,
     mut a: Account,
 ) -> Result[(), Refusal] {
-    let target = index(src, mut c, list.len(f.code.blocks))?
-    let args = arguments(src, mut c, f.values)?
-    begin(mirror, src, mut f, mut a, target, args)
+    let args = arg_cells(e.args, f.values)?
+    begin(mirror, r, mut f, mut a, int.widen(e.target), args)
+}
+
+fn raise_cause_entry(
+    cause: source.closed_ops.RaiseCause,
+    h: Heap,
+    f: Frame,
+) -> Result[CauseEntry, Refusal] {
+    match cause {
+        source.closed_ops.RaiseUnwrap(
+            _,
+        ) => Ok(CauseEntry(kind: 3, msg: "Unwrap", a: 0, b: 0, site: 0)),
+        source.closed_ops.RaiseBounds => Ok(CauseEntry(
+            kind: 1,
+            msg: "Bounds",
+            a: 0,
+            b: 0,
+            site: 0,
+        )),
+        source.closed_ops.RaiseAssert(addr) | source.closed_ops.RaiseCompare(addr, _, _, _) => {
+            let at = read(f.addresses, int.widen(addr))?
+            let msg = string_at(h, Part(at: at, node: int.widen(addr)))?
+            Ok(CauseEntry(kind: 4, msg: take msg, a: 0, b: 0, site: 0))
+        },
+        source.closed_ops.RaiseCapacity(req_id, avail_id) => {
+            let req = reg_bits(f.values, int.widen(req_id))?
+            let avail = reg_bits(f.values, int.widen(avail_id))?
+            Ok(CauseEntry(kind: 6, msg: "Capacity", a: req, b: avail, site: 0))
+        },
+    }
 }
 
 fn terminate(
     mirror: scoped fn(u64),
-    src: Bytes,
+    r: Rule,
     h: Heap,
     mut f: Frame,
     mut a: Account,
+    mut st: ExecState,
 ) -> Result[Action, Refusal] {
-    let mut c = f.pc
-    match byte(src, mut c)? {
-        64 => jump(mirror, src, mut c, mut f, mut a)?,
-        65 => {
-            let pred = read(f.values, id32(src, mut c)?)?
-            if pred.bits == 0 {
-                edge(src, mut c, f.code)?
+    let db = view r.decoded[f.function]
+    let term = view db.code.blocks[f.block].term
+    match term {
+        source.closed_ops.Jump(e) => jump_edge(mirror, r, e, mut f, mut a)?,
+        source.closed_ops.Branch(cond_id, yes_e, no_e) => {
+            let pred = read(f.values, int.widen(cond_id))?
+            if pred.bits != 0 {
+                jump_edge(mirror, r, yes_e, mut f, mut a)?
+            } else {
+                jump_edge(mirror, r, no_e, mut f, mut a)?
             }
-            jump(mirror, src, mut c, mut f, mut a)?
         },
-        66 => {
-            let selector = read(f.values, id32(src, mut c)?)?
-            let n = count(src, mut c, 16)?
-            for _ in 0u64 .. n {
-                if word(src, mut c)? == selector.bits {
+        source.closed_ops.Switch(sel_id, arms, fallback) => {
+            let selector = read(f.values, int.widen(sel_id))?
+            let mut matched = false
+            for arm in arms {
+                if arm.value == selector.bits {
+                    jump_edge(mirror, r, arm.edge, mut f, mut a)?
+                    matched = true
                     break
                 }
-                edge(src, mut c, f.code)?
             }
-            jump(mirror, src, mut c, mut f, mut a)?
+            if !matched {
+                jump_edge(mirror, r, fallback, mut f, mut a)?
+            }
         },
-        67 => {
-            return Ok(Return(arguments(src, mut c, f.values)?))
+        source.closed_ops.Return(vals) => {
+            return Ok(Return(arg_cells(vals, f.values)?))
         },
-        69 => {
+        source.closed_ops.Raise(cause, handler) => {
             if a.guest {
-                let message = guest_cause(src, c, h, f)?
-                list.push(mut a.causes, take message)
+                let entry = raise_cause_entry(cause, h, f)?
+                record_cause(mut a, mut st, take entry)
             }
-            let Some(target) = raise_edge(src, mut c, f.code)? else {
+            let Some(target) = opt_u64(handler) else {
                 return Ok(Propagate)
             }
-            begin(mirror, src, mut f, mut a, target, list.new())?
+            begin(mirror, r, mut f, mut a, target, list.new())?
         },
-        70 => {
+        source.closed_ops.Propagate => {
             return Ok(Propagate)
         },
-        _ => {
+        source.closed_ops.Unreachable => {
             return Error(Failed)
         },
     }
     Ok(Next)
-}
-
-fn maybe_id(src: Bytes, mut c: Cursor) -> Result[Option[u64], Refusal] {
-    if flag(src, mut c)? {
-        return Ok(Some(id32(src, mut c)?))
-    }
-    Ok(None)
 }
 
 fn row_at(src: Bytes, r: Rule, at: u64) -> Result[u64, Refusal] {
@@ -290,33 +490,50 @@ fn member(src: Bytes, r: Rule, row: u64, arm: u64, which: u64) -> Result[(u64, u
     Error(Malformed(c.at))
 }
 
-fn locate(src: Bytes, r: Rule, h: Heap, mut f: Frame, dst: u64) -> Result[(), Refusal] {
-    let mut c = rest(src, f.code.addresses[dst])
-    let base = byte(src, mut c)?
-    let i = id32(src, mut c)?
-    let mut p = match base {
-        0 => read(f.slots, i)?,
-        1 => read(f.values, i)?,
-        _ => read(f.addresses, i)?,
+fn locate(
+    src: Bytes,
+    r: Rule,
+    db: DecodedBody,
+    h: Heap,
+    mut f: Frame,
+    dst: u64,
+) -> Result[(), Refusal] {
+    let spec = view db.code.addresses[dst]
+    let base_id: u64 = int.widen(spec.base_id)
+    let mut p = match spec.base_kind {
+        0 => read(f.slots, base_id)?,
+        1 => read(f.values, base_id)?,
+        _ => read(f.addresses, base_id)?,
     }
-    let mut ty = match base {
-        0 => f.code.slots[i],
-        1 => f.code.values[i],
-        _ => f.types[i],
+    let mut cur_row: Option[u64] = match spec.base_kind {
+        0 => if db.slot_is_row[base_id] {
+            Some(db.slot_rows[base_id])
+        } else {
+            None
+        },
+        1 => if db.value_kinds[base_id] == 1 {
+            Some(db.value_rows[base_id])
+        } else {
+            None
+        },
+        _ => if db.addr_is_row[base_id] {
+            Some(db.addr_rows[base_id])
+        } else {
+            None
+        },
     }
-    let n = count(src, mut c, 1)?
+    let mut field_at = 0u64
+    let mut selected = false
     f.packed[dst] = false
     let mut indexed: Option[u64] = None
     let mut carrier: Option[Cell] = None
-    let mut selected = false
-    for _ in 0u64 .. n {
-        let op = byte(src, mut c)?
-        match op {
-            0 => {
+    for step in spec.steps {
+        match step {
+            source.closed_ops.DerefStep => {
                 carrier = Some(p)
                 p = load(h, p, 8, true)?
                 if selected {
-                    let edge = src[ty]
+                    let edge = src[field_at]
                     if edge == 6 || edge == 7 || edge == 23 {
                         let _ = count_ref(h, p, edge)?
                         p = plus(p, 8)?
@@ -327,21 +544,23 @@ fn locate(src: Bytes, r: Rule, h: Heap, mut f: Frame, dst: u64) -> Result[(), Re
                     }
                 }
             },
-            1 | 2 => {
-                let arm: u64 = if op == 2 {
-                    id32(src, mut c)?
+            source.closed_ops.FieldStep(which_id) => {
+                let which: u64 = int.widen(which_id)
+                let mut row = if selected {
+                    row_at(src, r, field_at)?
                 } else {
-                    0
+                    let Some(r0) = cur_row else {
+                        return Error(Malformed(dst))
+                    }
+                    r0
                 }
-                let which = id32(src, mut c)?
-                let mut row = row_at(src, r, ty)?
                 let repr = src[r.layouts[row] + 32]
                 if repr == 7 || repr == 8 || repr == 10 || repr == 11 {
                     let (_, child) = member(src, r, row, 0, 0)?
                     let edge = src[child]
                     if repr == 10 || (repr == 8 && (edge == 6 || edge == 7 || edge == 23)) {
-                        if op != 1 || which > 1 || (repr == 10 && which == 0) {
-                            return Error(Malformed(c.at))
+                        if which > 1 || (repr == 10 && which == 0) {
+                            return Error(Malformed(dst))
                         }
                         let id = access(h, p, 8, 8, false)?
                         if h.blocks[id].counted
@@ -352,12 +571,14 @@ fn locate(src: Bytes, r: Rule, h: Heap, mut f: Frame, dst: u64) -> Result[(), Re
                                     edge
                                 }
                             ) {
-                            return Error(Malformed(c.at))
+                            return Error(Malformed(dst))
                         }
                         if which == 1 {
                             p = plus(p, 8)?
                         }
-                        ty = child
+                        field_at = child
+                        selected = true
+                        cur_row = None
                         continue
                     }
                     if edge == 2 || edge == 3 {
@@ -369,76 +590,99 @@ fn locate(src: Bytes, r: Rule, h: Heap, mut f: Frame, dst: u64) -> Result[(), Re
                     let cap = load(h, plus(base, 16)?, 8, false)?
                     let (_, edge_at) = member(src, r, row, 0, 0)?
                     if src[edge_at] == 5 {
-                        let part = column(src, r, ty, cap.bits, which)?
+                        let part = column(src, r, row, cap.bits, which)?
                         p = plus(p, part.base)?
                         carrier = None
                         continue
                     }
-                    let (header, _) = map_offsets(src, r, ty, cap.bits)?
+                    let (header, _) = map_offsets(src, r, row, cap.bits)?
                     let delta: u64 = match which {
                         0 => 0,
                         1 => header,
                         2 => header + 32,
                         _ => {
-                            return Error(Malformed(c.at))
+                            return Error(Malformed(dst))
                         },
                     }
                     p = plus(p, delta)?
                     carrier = None
                     continue
                 }
+                let (delta, child) = member(src, r, row, 0, which)?
+                p = plus(p, delta)?
+                field_at = child
+                selected = true
+                cur_row = None
+            },
+            source.closed_ops.VariantFieldStep(arm_id, which_id) => {
+                let arm: u64 = int.widen(arm_id)
+                let which: u64 = int.widen(which_id)
+                let mut row = if selected {
+                    row_at(src, r, field_at)?
+                } else {
+                    let Some(r0) = cur_row else {
+                        return Error(Malformed(dst))
+                    }
+                    r0
+                }
+                let repr = src[r.layouts[row] + 32]
+                if repr == 7 || repr == 8 || repr == 10 || repr == 11 {
+                    let (_, child) = member(src, r, row, 0, 0)?
+                    let edge = src[child]
+                    if repr == 10 || (repr == 8 && (edge == 6 || edge == 7 || edge == 23)) {
+                        return Error(Malformed(dst))
+                    }
+                    if edge == 2 || edge == 3 {
+                        let mut field = rest(src, child + 1)
+                        row = index(src, mut field, list.len(r.layouts))?
+                    }
+                }
                 let (delta, child) = member(src, r, row, arm, which)?
                 p = plus(p, delta)?
-                ty = child
+                field_at = child
                 selected = true
-
+                cur_row = None
             },
-            3 => {
-                indexed = Some(bits(src, mut c, f)?)
+            source.closed_ops.IndexStep(v) => {
+                indexed = Some(reg_bits(f.values, int.widen(v))?)
             },
-            4 => {
-                let ix = bits(src, mut c, f)?
-                if !selected || src[ty] != 9 {
-                    return Error(Malformed(ty))
+            source.closed_ops.ElemStep(v) => {
+                let ix = reg_bits(f.values, int.widen(v))?
+                if !selected || src[field_at] != 9 {
+                    return Error(Malformed(field_at))
                 }
-                let mut array = rest(src, ty + 1)
+                let mut array = rest(src, field_at + 1)
                 let child = index(src, mut array, list.len(r.layouts))?
                 if ix >= word(src, mut array)? {
                     return Error(Failed)
                 }
                 p = plus(p, extent(ix, stride(src, r, child))?)?
                 if src[r.layouts[child] + 32] == 7 {
-                    ty = one_field(src, r.layouts[child])?
+                    field_at = one_field(src, r.layouts[child])?
+                    selected = true
+                    cur_row = None
                 } else {
                     selected = false
+                    cur_row = Some(child)
                 }
             },
-            5 => {
-                let amount = read(f.values, id32(src, mut c)?)?
+            source.closed_ops.OffsetStep(v) => {
+                let amount = read(f.values, int.widen(v))?
                 f.packed[dst] = true
                 p = plus(p, amount.bits)?
             },
-            6 => {
-                p = plus(p, int.widen::[u8, u64](byte(src, mut c)?) * 8)?
-            },
-            _ => {
-                return Error(Malformed(c.at))
+            source.closed_ops.HeaderStep(h_idx) => {
+                p = plus(p, int.widen::[u8, u64](h_idx) * 8)?
             },
         }
     }
-    f.types[dst] = c.at
-    let size = slot_type(src, mut c, r.layouts)?
+    let size = db.addr_sizes[dst]
     if let Some(ix) = indexed {
         p = plus(p, extent(ix, size)?)?
     }
     let _ = access(h, p, size, 1, false)?
     f.addresses[dst] = p
     Ok(())
-}
-
-fn width(src: Bytes, r: Rule, at: u64) -> Result[u64, Refusal] {
-    let mut c = rest(src, at)
-    value_type(src, mut c, list.len(r.layouts))
 }
 
 fn compare(op: u8, x: u64, y: u64) -> Cell {
@@ -462,138 +706,177 @@ fn compare(op: u8, x: u64, y: u64) -> Cell {
 fn invoke(
     mirror: scoped fn(u64),
     src: Bytes,
-    mut c: Cursor,
     r: Rule,
+    callee: source.closed_ops.CallCallee,
+    sig_id: u32,
+    call_args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    fail_opt: Option[u32],
     mut f: Frame,
     mut h: Heap,
     mut a: Account,
+    mut st: ExecState,
 ) -> Result[Action, Refusal] {
-    let kind = byte(src, mut c)?
-    let payload = c.at + 1
-    let mut op = 255u8
-    let mut target = 0u64
-    match kind {
-        0 => {
-            target = index(src, mut c, list.len(r.functions))?
-        },
-        1 => {
-            let code = reg(src, mut c, f)?
-            if code.kind != 3 || code.bits < 4096 || code.bits - 4096 >= list.len(r.functions) {
-                return Error(Malformed(c.at))
-            }
-            target = code.bits - 4096
-        },
-        2 => {
-            target = id32(src, mut c)?
-        },
-        3 => {
-            op = primitive(src, mut c, r)?
-        },
-        _ => {
-            return Error(Malformed(c.at))
-        },
+    let requested: u64 = int.widen(sig_id)
+    if requested >= list.len(r.signatures) {
+        return Error(Malformed(requested))
     }
-    let requested = index(src, mut c, list.len(r.signatures))?
-    let n = count(src, mut c, 5)?
-    let mut args: List[Cell] = list.new()
-    for _ in 0u64 .. n {
-        let place = flag(src, mut c)?
-        let arg = id32(src, mut c)?
-        let x = if place {
-            read(f.addresses, arg)?
+    let mut args: List[Cell] = list.with_capacity(list.len(call_args))
+    for ca in call_args {
+        let x = if ca.is_place {
+            read(f.addresses, int.widen(ca.id))?
         } else {
-            read(f.values, arg)?
+            read(f.values, int.widen(ca.id))?
         }
         list.push(mut args, x)
     }
-    f.results = c
-    let _ = registers(src, mut c, list.len(f.values))?
-    f.failure = maybe_id(src, mut c)?
-    if kind == 3 {
-        if op >= 32 && op <= 57 {
-            return stream_op(mirror, src, r, payload, op, args, mut f, mut h, mut a)
-        }
-        if (op >= 86 && op <= 105) || op == 107 || op == 108 {
-            return stop_site(src, r, op, payload, args, h)
-        }
-        let answers = if op >= 24 && op <= 27 {
-            glue(src, r, payload, op, args, mut h)?
-        } else if op >= 28 && op <= 30 {
-            let mut reader = rest(src, payload)
-            let row = index(src, mut reader, list.len(r.layouts))?
-            shared(src, r, row, op, args, mut h, mut a)?
-        } else {
-            intrinsic(mirror, op, args, mut h, mut a)?
-        }
-        let mut results = f.results
-        assign(src, mut results, mut f.values, answers)?
-        return Ok(Next)
+    f.failure = opt_u64(fail_opt)
+    match callee {
+        source.closed_ops.PrimitiveCall(op, payload) => {
+            if op >= 32 && op <= 57 {
+                f.result_dsts = clone(results)
+                return stream_op(mirror, src, r, payload, op, args, mut f, mut h, mut a)
+            }
+            if (op >= 86 && op <= 105) || op == 107 || op == 108 {
+                return stop_site(src, r, op, payload, args, h)
+            }
+            let answers = if op >= 24 && op <= 27 {
+                glue(src, r, payload, op, args, mut h)?
+            } else if op >= 28 && op <= 30 {
+                let mut reader = Cursor(at: 0, end: list.len(payload))
+                let row = index(payload, mut reader, list.len(r.layouts))?
+                shared(src, r, row, op, args, mut h, mut a)?
+            } else {
+                intrinsic(mirror, op, args, mut h, mut a, mut st)?
+            }
+            assign_ids(results, mut f.values, answers)?
+            Ok(Next)
+        },
+        source.closed_ops.DirectCall(fn_id) => {
+            let target: u64 = int.widen(fn_id)
+            if target >= list.len(r.decoded) {
+                return Error(Malformed(target))
+            }
+            f.result_dsts = clone(results)
+            Ok(Enter(target: target, arguments: take args))
+        },
+        source.closed_ops.IndirectCall(code_id) => {
+            let code = read(f.values, int.widen(code_id))?
+            if code.kind != 3 || code.bits < 4096 || code.bits - 4096 >= list.len(r.decoded) {
+                return Error(Malformed(code.bits))
+            }
+            let target = code.bits - 4096
+            if int.widen::[u32, u64](r.decoded[target].code.signature) != requested {
+                return Error(Malformed(target))
+            }
+            f.result_dsts = clone(results)
+            Ok(Enter(target: target, arguments: take args))
+        },
+        source.closed_ops.ClosureCall(addr_id) => {
+            let (target, env) = closure(h, r, read(f.addresses, int.widen(addr_id))?)?
+            checked_env(src, r, target, requested)?
+            let hidden = int.widen::[u8, u64](src[r.signatures[requested]])
+            let n = list.len(args)
+            if hidden > n {
+                return Error(Malformed(hidden))
+            }
+            list.push(mut args, env)
+            let mut i = n
+            while i > hidden {
+                list.swap(mut args, i, i - 1)
+                i -= 1
+            }
+            f.result_dsts = clone(results)
+            Ok(Enter(target: target, arguments: take args))
+        },
     }
-    if kind == 2 {
-        let (code, env) = closure(h, r, read(f.addresses, target)?)?
-        target = code
-        checked_env(src, r, target, requested)?
-        let hidden = int.widen::[u8, u64](src[r.signatures[requested]])
-        if hidden > n {
-            return Error(Malformed(c.at))
-        }
-        list.push(mut args, env)
-        let mut i = n
-        while i > hidden {
-            list.swap(mut args, i, i - 1)
-            i -= 1
-        }
-    } else if kind == 1 {
-        let mut function = r.functions[target]
-        if id32(src, mut function)? != requested {
-            return Error(Malformed(c.at))
-        }
+}
+
+fn make_cause_item(
+    src: Bytes,
+    r: Rule,
+    entry: CauseEntry,
+    cause_row: u64,
+    mut h: Heap,
+) -> Result[Cell, Refusal] {
+    if cause_row >= list.len(r.layouts) {
+        return Error(Malformed(cause_row))
     }
-    Ok(Enter(target: target, arguments: take args))
+    let p = allocate(mut h, zeros(stride(src, r, cause_row))?, false, 0)?
+    let (kind_off, kind_field_at) = member(src, r, cause_row, 0, 0)?
+    let kind_row = row_at(src, r, kind_field_at)?
+    let kind_ptr = plus(p, kind_off)?
+    let _ = tag_value(src, r, mut h, kind_ptr, kind_row, Some(int.widen(entry.kind)))?
+    if entry.kind == 4 {
+        let (str_off, _) = member(src, r, kind_row, 4, 0)?
+        let str_ptr = plus(kind_ptr, str_off)?
+        let mut raw: Bytes = list.new()
+        list.append(mut raw, string.as_bytes(entry.msg))
+        let n = list.len(raw)
+        if n > 0 {
+            let data = allocate(mut h, take raw, true, 0)?
+            store(mut h, str_ptr, 8, data)?
+            store(mut h, plus(str_ptr, 8)?, 8, number(n))?
+            store(mut h, plus(str_ptr, 16)?, 8, number(0))?
+        }
+    } else if entry.kind == 6 {
+        let (cap_off, cap_field_at) = member(src, r, kind_row, 6, 0)?
+        let cap_row = row_at(src, r, cap_field_at)?
+        let cap_ptr = plus(kind_ptr, cap_off)?
+        let (req_off, _) = member(src, r, cap_row, 0, 0)?
+        let (avail_off, _) = member(src, r, cap_row, 0, 1)?
+        store(mut h, plus(cap_ptr, req_off)?, 8, number(entry.a))?
+        store(mut h, plus(cap_ptr, avail_off)?, 8, number(entry.b))?
+    } else if entry.kind == 7 {
+        let (steps_off, _) = member(src, r, kind_row, 7, 0)?
+        store(mut h, plus(kind_ptr, steps_off)?, 8, number(entry.a))?
+    }
+    let (site_off, _) = member(src, r, cause_row, 0, 1)?
+    store(mut h, plus(p, site_off)?, 8, number(entry.site))?
+    Ok(p)
 }
 
 fn execute(
     mirror: scoped fn(u64),
     src: Bytes,
     r: Rule,
+    db: DecodedBody,
     mut h: Heap,
     mut a: Account,
+    mut st: ExecState,
     mut f: Frame,
-    mut c: Cursor,
+    inst: source.closed_ops.Inst,
 ) -> Result[Action, Refusal] {
-    let op = byte(src, mut c)?
-    match op {
-        0 => {
-            let dst = id32(src, mut c)?
-            let bits = word(src, mut c)?
-            if src[f.code.values[dst]] == 1 {
+    match inst {
+        source.closed_ops.Const(dst_id, bits) => {
+            let dst: u64 = int.widen(dst_id)
+            if db.value_kinds[dst] == 1 {
                 if bits != 0 {
-                    return Error(Malformed(c.at))
+                    return Error(Malformed(dst))
                 }
                 f.values[dst] = cell(0, 2)
             } else {
                 f.values[dst] = number(bits)
             }
         },
-        1 | 2 | 3 => {
-            let dst = id32(src, mut c)?
-            let i = id32(src, mut c)?
-            f.values[dst] = match op {
-                1 => read(h.statics, i)?,
-                2 => cell(4096 + i, 3),
-                _ => read(h.descriptors, i)?,
-            }
+        source.closed_ops.Static(dst_id, i_id) => {
+            f.values[int.widen(dst_id)] = read(h.statics, int.widen(i_id))?
         },
-        4 => {
-            let dst = id32(src, mut c)?
-            let kind = byte(src, mut c)?
-            let x = bits(src, mut c, f)?
-            f.failure = maybe_id(src, mut c)?
-            let s = scalar(src, f.code.values[dst])?
+        source.closed_ops.Function(dst_id, i_id) => {
+            f.values[int.widen(dst_id)] = cell(4096 + int.widen(i_id), 3)
+        },
+        source.closed_ops.Descriptor(dst_id, i_id) => {
+            f.values[int.widen(dst_id)] = read(h.descriptors, int.widen(i_id))?
+        },
+        source.closed_ops.Unary(dst_id, kind, v_id, fail_opt) => {
+            let dst: u64 = int.widen(dst_id)
+            let x = reg_bits(f.values, int.widen(v_id))?
+            f.failure = opt_u64(fail_opt)
+            let s = scalar_of(db, dst)?
             let m = mask(s)?
             if s >= 10 {
                 if kind != 0 {
-                    return Error(Malformed(c.at))
+                    return Error(Malformed(dst))
                 }
                 f.values[dst] = number(unary_float(s, 7, x)?)
                 return Ok(Next)
@@ -609,72 +892,69 @@ fn execute(
                 },
             )
         },
-        5 | 6 => {
-            let dst = id32(src, mut c)?
-            let kind = byte(src, mut c)?
-            let v = id32(src, mut c)?
-            let x = read(f.values, v)?
-            let y = reg(src, mut c, f)?
-            if op == 5 {
-                f.failure = maybe_id(src, mut c)?
+        source.closed_ops.Binary(dst_id, kind, v1_id, v2_id, fail_opt) => {
+            let dst: u64 = int.widen(dst_id)
+            let v1: u64 = int.widen(v1_id)
+            let x = read(f.values, v1)?
+            let y = read(f.values, int.widen(v2_id))?
+            f.failure = opt_u64(fail_opt)
+            let s = scalar_of(db, v1)?
+            if s >= 10 {
+                f.values[dst] = number(float_op(s, kind, x.bits, y.bits, 0)?)
+            } else {
+                let (z, _) = integer_op(s, kind, 3, x.bits, y.bits)?
+                f.values[dst] = z
             }
-            let at = f.code.values[v]
-            if op == 6 && src[at] == 1 {
+        },
+        source.closed_ops.Compare(dst_id, kind, v1_id, v2_id) => {
+            let dst: u64 = int.widen(dst_id)
+            let v1: u64 = int.widen(v1_id)
+            let x = read(f.values, v1)?
+            let y = read(f.values, int.widen(v2_id))?
+            if db.value_kinds[v1] == 1 {
                 f.values[dst] = compare(kind, x.bits, y.bits)
             } else {
-                let s = scalar(src, at)?
+                let s = scalar_of(db, v1)?
                 if s >= 10 {
-                    f.values[dst] = if op == 5 {
-                        number(float_op(s, kind, x.bits, y.bits, 0)?)
-                    } else {
-                        number(
-                            if compare_float(s, kind, x.bits, y.bits) {
-                                1
-                            } else {
-                                0
-                            },
-                        )
-                    }
-                } else if op == 5 {
-                    let (z, _) = integer_op(s, kind, 3, x.bits, y.bits)?
-                    f.values[dst] = z
+                    f.values[dst] = number(
+                        if compare_float(s, kind, x.bits, y.bits) {
+                            1
+                        } else {
+                            0
+                        },
+                    )
                 } else {
                     let sign = sign_bit(s, mask(s)?)
                     f.values[dst] = compare(kind, x.bits ^ sign, y.bits ^ sign)
                 }
             }
         },
-        7 => {
-            let dst = id32(src, mut c)?
-            let flag = maybe_id(src, mut c)?
-            let v = id32(src, mut c)?
+        source.closed_ops.Convert(dst_id, flag_opt, v_id, mode) => {
+            let dst: u64 = int.widen(dst_id)
+            let v: u64 = int.widen(v_id)
             let x = read(f.values, v)?
-            let mode = byte(src, mut c)?
             if mode == 7 {
-                if src[f.code.values[v]] != 1 || x.kind == 1 {
-                    return Error(Malformed(c.at))
+                if db.value_kinds[v] != 1 || x.kind == 1 {
+                    return Error(Malformed(v))
                 }
                 f.values[dst] = number(x.bits)
             } else {
-                let from = scalar(src, f.code.values[v])?
-                let to = scalar(src, f.code.values[dst])?
+                let from = scalar_of(db, v)?
+                let to = scalar_of(db, dst)?
                 let (z, test) = convert_scalar(from, to, mode, x.bits)?
                 f.values[dst] = number(z)
-                if let Some(ok) = flag {
+                if let Some(ok) = opt_u64(flag_opt) {
                     f.values[ok] = number(test)
                 }
             }
         },
-        8 => {
-            let dst = id32(src, mut c)?
-            let overflow = maybe_id(src, mut c)?
-            let kind = byte(src, mut c)?
-            let mode = byte(src, mut c)?
-            let x = bits(src, mut c, f)?
-            let y = bits(src, mut c, f)?
-            let (z, failed) = integer_op(scalar(src, f.code.values[dst])?, kind, mode, x, y)?
+        source.closed_ops.IntOp(dst_id, ov_opt, kind, mode, v1_id, v2_id) => {
+            let dst: u64 = int.widen(dst_id)
+            let x = reg_bits(f.values, int.widen(v1_id))?
+            let y = reg_bits(f.values, int.widen(v2_id))?
+            let (z, failed) = integer_op(scalar_of(db, dst)?, kind, mode, x, y)?
             f.values[dst] = z
-            if let Some(v) = overflow {
+            if let Some(v) = opt_u64(ov_opt) {
                 f.values[v] = number(
                     if failed {
                         1
@@ -684,36 +964,34 @@ fn execute(
                 )
             }
         },
-        9 => {
-            let dst = id32(src, mut c)?
-            let s = scalar(src, f.code.values[dst])?
-            let a = bits(src, mut c, f)?
-            let b = bits(src, mut c, f)?
-            let d = bits(src, mut c, f)?
-            f.values[dst] = number(float_op(s, 16, a, b, d)?)
+        source.closed_ops.FloatFma(dst_id, a_id, b_id, c_id) => {
+            let dst: u64 = int.widen(dst_id)
+            let s = scalar_of(db, dst)?
+            let av = reg_bits(f.values, int.widen(a_id))?
+            let bv = reg_bits(f.values, int.widen(b_id))?
+            let cv = reg_bits(f.values, int.widen(c_id))?
+            f.values[dst] = number(float_op(s, 16, av, bv, cv)?)
         },
-        10 => {
-            let dst = id32(src, mut c)?
-            let kind = byte(src, mut c)?
-            let v = id32(src, mut c)?
+        source.closed_ops.ScalarUnary(dst_id, kind, v_id) => {
+            let dst: u64 = int.widen(dst_id)
+            let v: u64 = int.widen(v_id)
             let x = read(f.values, v)?
-            let s = scalar(src, f.code.values[v])?
+            let s = scalar_of(db, v)?
             f.values[dst] = if s >= 10 {
                 number(unary_float(s, kind, x.bits)?)
             } else {
                 unary_int(s, kind, x.bits)?
             }
         },
-        11 => {
-            let dst = id32(src, mut c)?
-            f.failure = maybe_id(src, mut c)?
-            locate(src, r, h, mut f, dst)?
+        source.closed_ops.Locate(dst_id, fail_opt) => {
+            let dst: u64 = int.widen(dst_id)
+            f.failure = opt_u64(fail_opt)
+            locate(src, r, db, h, mut f, dst)?
         },
-        12 => {
-            let dst = id32(src, mut c)?
-            let address = id32(src, mut c)?
+        source.closed_ops.Load(dst_id, addr_id, mode) => {
+            let dst: u64 = int.widen(dst_id)
+            let address: u64 = int.widen(addr_id)
             let p = read(f.addresses, address)?
-            let mode = byte(src, mut c)?
             if mode == 4 || mode == 5 {
                 let loc = locator(h, p)?
                 f.values[dst] = number(
@@ -727,254 +1005,581 @@ fn execute(
             }
             if mode == 1 {
                 if p.kind != 2 || (p.bits & 1) != 0 || descriptor(h, p)? != p {
-                    return Error(Malformed(c.at))
+                    return Error(Malformed(address))
                 }
                 let relative = load(h, p, 8, false)?
                 let code = int.wrapping_add(p.bits, relative.bits)
-                if code < 4096 || code - 4096 >= list.len(r.functions) {
-                    return Error(Malformed(c.at))
+                if code < 4096 || code - 4096 >= list.len(r.decoded) {
+                    return Error(Malformed(address))
                 }
                 f.values[dst] = cell(code, 3)
                 return Ok(Next)
             }
             if mode != 0 && mode != 2 {
-                return Error(Malformed(c.at))
+                return Error(Malformed(int.widen(mode)))
             }
-            let at = f.code.values[dst]
-            let n = width(src, r, at)?
-            if src[at] == 2 {
+            let vk = db.value_kinds[dst]
+            let n = db.value_widths[dst]
+            if vk == 2 {
                 f.values[dst] = load_lanes(h, p, n)?
                 return Ok(Next)
             }
-            f.values[dst] = if f.packed[address] && src[at] == 0 {
+            f.values[dst] = if f.packed[address] && vk == 0 {
                 number(packed_read(h, p, 0, n, n)?)
             } else {
-                load(h, p, n, src[at] == 1)?
+                load(h, p, n, vk == 1)?
             }
         },
-        13 => {
-            let address = id32(src, mut c)?
+        source.closed_ops.Store(addr_id, v_id) => {
+            let address: u64 = int.widen(addr_id)
             let p = read(f.addresses, address)?
-            let v = id32(src, mut c)?
+            let v: u64 = int.widen(v_id)
             let x = read(f.values, v)?
-            let at = f.code.values[v]
-            let n = width(src, r, at)?
-            if src[at] == 2 {
+            let vk = db.value_kinds[v]
+            let n = db.value_widths[v]
+            if vk == 2 {
                 store_lanes(mut h, p, x, n)?
-            } else if f.packed[address] && src[at] == 0 {
+            } else if f.packed[address] && vk == 0 {
                 packed_write(mut h, p, 0, n, x.bits)?
             } else {
                 store(mut h, p, n, x)?
             }
         },
-        14 | 15 => {
-            let slot = id32(src, mut c)?
+        source.closed_ops.SlotLive(slot_id) => {
+            let slot: u64 = int.widen(slot_id)
             let p = read(f.slots, slot)?
             let i = storage_index(h, p)?
             if h.blocks[i].lent != None {
-                return Error(Malformed(c.at))
+                return Error(Malformed(slot))
             }
-            h.blocks[i].dead = op == 15
-            let mut ty = rest(src, f.code.slots[slot])
-            let size: u64 = if op == 14 {
-                slot_type(src, mut ty, r.layouts)?
-            } else {
-                0
-            }
-            h.blocks[i].bytes = zeros(size)?
+            h.blocks[i].dead = false
+            h.blocks[i].bytes = zeros(db.slot_sizes[slot])?
             h.blocks[i].pointers = list.new()
         },
-        16 => {
-            let dst = id32(src, mut c)?
-            let mask = bits(src, mut c, f)?
-            let field = id32(src, mut c)?
+        source.closed_ops.SlotDead(slot_id) => {
+            let slot: u64 = int.widen(slot_id)
+            let p = read(f.slots, slot)?
+            let i = storage_index(h, p)?
+            if h.blocks[i].lent != None {
+                return Error(Malformed(slot))
+            }
+            h.blocks[i].dead = true
+            h.blocks[i].bytes = list.new()
+            h.blocks[i].pointers = list.new()
+        },
+        source.closed_ops.MaskBit(dst_id, mask_id, field_id, set) => {
+            let dst: u64 = int.widen(dst_id)
+            let m = reg_bits(f.values, int.widen(mask_id))?
+            let field: u64 = int.widen(field_id)
             if field >= 64 {
-                return Error(Malformed(c.at))
+                return Error(Malformed(field))
             }
             let bit = 1u64 << field
             f.values[dst] = number(
-                if flag(src, mut c)? {
-                    mask | bit
+                if set {
+                    m | bit
                 } else {
-                    mask & (int.U64_MAX ^ bit)
+                    m & (int.U64_MAX ^ bit)
                 },
             )
         },
-        17 => {
-            return invoke(mirror, src, mut c, r, mut f, mut h, mut a)
+        source.closed_ops.Call(callee, sig_id, args, results, fail_opt) => {
+            return invoke(
+                mirror,
+                src,
+                r,
+                callee,
+                sig_id,
+                args,
+                results,
+                fail_opt,
+                mut f,
+                mut h,
+                mut a,
+                mut st,
+            )
         },
-        18 => {
-            let dst = id32(src, mut c)?
-            f.values[dst] = read(f.addresses, id32(src, mut c)?)?
+        source.closed_ops.Address(dst_id, addr_id) => {
+            f.values[int.widen(dst_id)] = read(f.addresses, int.widen(addr_id))?
         },
-        19 => create(src, mut c, r, mut f, mut h, mut a)?,
-        20 => {
-            let p = reg(src, mut c, f)?
-            let price = bits(src, mut c, f)?
+        source.closed_ops.Create(
+            dst_id,
+            avail_id,
+            entry_opt,
+            ckind,
+            csite,
+            charge,
+            capacity,
+            n_id,
+            _,
+        ) => {
+            create(
+                src,
+                r,
+                dst_id,
+                avail_id,
+                entry_opt,
+                ckind,
+                csite,
+                charge,
+                capacity,
+                n_id,
+                mut f,
+                mut h,
+                mut a,
+                soft_cap(st),
+            )?
+        },
+        source.closed_ops.Discard(p_id, price_id) => {
+            let p = read(f.values, int.widen(p_id))?
+            let price = reg_bits(f.values, int.widen(price_id))?
             if discard(mut h, p)? != price {
-                return Error(Malformed(c.at))
+                return Error(Malformed(price))
             }
             meter.release(mut a.bytes, price)
         },
-        21 | 22 | 23 => {
-            let addr = id32(src, mut c)?
+        source.closed_ops.ChargeEnter(addr_id, adm_id, avail_id, charge, replace_flag) => {
+            let addr: u64 = int.widen(addr_id)
+            let admitted: u64 = int.widen(adm_id)
+            let available: u64 = int.widen(avail_id)
             let old = f.charges[addr]
-            if op == 21 {
-                let admitted = id32(src, mut c)?
-                let available = id32(src, mut c)?
-                let charge = reserve_charge(src, mut c, f, mut a)?
-                if flag(src, mut c)? != (old.kind == 1) {
-                    return Error(Malformed(c.at))
-                }
-                if old.kind == 1 {
-                    meter.release(mut a.bytes, old.bits)
-                }
-                f.charges[addr] = number(charge)
-                f.values[admitted] = number(1)
-                f.values[available] = number(0)
-            } else if op == 22 {
-                f.values[id32(src, mut c)?] = number(
-                    if old.kind == 1 {
-                        1
-                    } else {
-                        0
-                    },
-                )
-            } else {
-                if old.kind != 1 {
-                    return Error(Malformed(c.at))
-                }
+            if replace_flag != (old.kind == 1) {
+                return Error(Malformed(addr))
+            }
+            let Some(price) = reserve_charge_spec(charge, f, mut a, soft_cap(st))? else {
+                f.values[admitted] = number(0)
+                f.values[available] = number(a.bytes.cap - a.bytes.used)
+                return Ok(Next)
+            }
+            if old.kind == 1 {
                 meter.release(mut a.bytes, old.bits)
-                f.charges[addr] = cell(0, 0)
             }
+            f.charges[addr] = number(price)
+            f.values[admitted] = number(1)
+            f.values[available] = number(0)
         },
-        24 | 48 => {
-            let dst = id32(src, mut c)?
-            let to = read(f.addresses, dst)?
-            let from = read(f.addresses, id32(src, mut c)?)?
-            let mut place = rest(src, f.types[dst])
-            let size = slot_type(src, mut place, r.layouts)?
-            let n = match byte(src, mut c)? {
-                0 => size,
-                1 => extent(size, bits(src, mut c, f)?)?,
-                _ => bits(src, mut c, f)?,
+        source.closed_ops.ChargeLive(addr_id, dst_id) => {
+            let old = f.charges[int.widen(addr_id)]
+            f.values[int.widen(dst_id)] = number(
+                if old.kind == 1 {
+                    1
+                } else {
+                    0
+                },
+            )
+        },
+        source.closed_ops.ChargeRefund(addr_id) => {
+            let addr: u64 = int.widen(addr_id)
+            let old = f.charges[addr]
+            if old.kind != 1 {
+                return Error(Malformed(addr))
             }
-            if op == 24 {
-                let _ = byte(src, mut c)?
+            meter.release(mut a.bytes, old.bits)
+            f.charges[addr] = cell(0, 0)
+        },
+        source.closed_ops.Copy(dst_id, from_id, copy_len, _, _) => {
+            let dst: u64 = int.widen(dst_id)
+            let to = read(f.addresses, dst)?
+            let from = read(f.addresses, int.widen(from_id))?
+            let size = db.addr_sizes[dst]
+            let n = match copy_len {
+                source.closed_ops.CopyWhole => size,
+                source.closed_ops.CopyCount(v) => extent(size, reg_bits(f.values, int.widen(v))?)?,
+                source.closed_ops.CopyBytes(v) => reg_bits(f.values, int.widen(v))?,
             }
             copy_range(mut h, to, from, n)?
         },
-        25 => grow(src, mut c, r, mut f, mut h, mut a)?,
-        28 => {
-            let p = allocate(mut h, list.new(), false, 0)?
-            f.values[id32(src, mut c)?] = cell(p.bits, 5)
+        source.closed_ops.Grow(
+            dst_id,
+            avail_id,
+            addr_id,
+            charge,
+            _,
+            cap_id,
+            moved_id,
+            refund_id,
+        ) => {
+            grow(
+                src,
+                r,
+                db,
+                dst_id,
+                avail_id,
+                addr_id,
+                charge,
+                cap_id,
+                moved_id,
+                refund_id,
+                mut f,
+                mut h,
+                mut a,
+                soft_cap(st),
+            )?
         },
-        29 => close_region(mut h, mut a, reg(src, mut c, f)?)?,
-        30 => {
-            let data = reg(src, mut c, f)?
-            let arena = reg(src, mut c, f)?
+        source.closed_ops.RegionOpen(dst_id) => {
+            let p = allocate(mut h, list.new(), false, 0)?
+            f.values[int.widen(dst_id)] = cell(p.bits, 5)
+        },
+        source.closed_ops.RegionClose(arena_id) => {
+            close_region(mut h, mut a, read(f.values, int.widen(arena_id))?)?
+        },
+        source.closed_ops.RegionTrim(data_id, arena_id, entry_id, was_id, now_id) => {
+            let data = read(f.values, int.widen(data_id))?
+            let arena = read(f.values, int.widen(arena_id))?
             let _ = region_block(h, arena)?
-            let _ = bits(src, mut c, f)?
-            let was = bits(src, mut c, f)?
-            let now = bits(src, mut c, f)?
+            let _ = reg_bits(f.values, int.widen(entry_id))?
+            let was = reg_bits(f.values, int.widen(was_id))?
+            let now = reg_bits(f.values, int.widen(now_id))?
             let i = access(h, data, 0, 1, true)?
             if offset(data) != 0
                 || h.blocks[i].owner != arena.bits
                 || h.blocks[i].charge != was
                 || was < now {
-                return Error(Malformed(c.at))
+                return Error(Malformed(data.bits))
             }
             h.blocks[i].charge = now
             meter.release(mut a.bytes, was - now)
         },
-        38 => promote(src, r, f, id32(src, mut c)?, mut h)?,
-        49 => {
-            let _ = reg(src, mut c, f)?
-            let _ = reg(src, mut c, f)?
+        source.closed_ops.Promote(addr_id) => {
+            promote(src, r, db, f, int.widen(addr_id), mut h)?
         },
-        40 => {
-            let dst = id32(src, mut c)?
-            let size = bits(src, mut c, f)?
-            let _ = index(src, mut c, list.len(r.layouts))?
+        source.closed_ops.Invariant(a_id, b_id) => {
+            let _ = read(f.values, int.widen(a_id))?
+            let _ = read(f.values, int.widen(b_id))?
+        },
+        source.closed_ops.VecWidth(dst_id, size_id, _) => {
+            let size = reg_bits(f.values, int.widen(size_id))?
             if size != 2 && size != 4 && size != 8 {
-                return Error(Malformed(c.at))
+                return Error(Malformed(size))
             }
-            f.values[dst] = number(size)
+            f.values[int.widen(dst_id)] = number(size)
         },
-        41 | 42 | 43 | 44 | 45 => vectors(src, mut c, op, mut f, mut h)?,
-        51 => {
-            let p = read(f.addresses, id32(src, mut c)?)?
-            let code = reg(src, mut c, f)?
-            let env = reg(src, mut c, f)?
+        source.closed_ops.VecOp(dst_id, op, first_id, second_opt, fail_opt) => {
+            exec_vec_op(db, dst_id, op, first_id, second_opt, fail_opt, mut f, h)?
+        },
+        source.closed_ops.VecTernary(dst_id, op, a_id, b_id, c_id) => {
+            exec_vec_ternary(db, dst_id, op, a_id, b_id, c_id, mut f)?
+        },
+        source.closed_ops.VecShuffle(dst_id, a_id, b_id, width_tag, lanes) => {
+            exec_vec_shuffle(db, dst_id, a_id, b_id, width_tag, lanes, mut f)?
+        },
+        source.closed_ops.VecGetLane(dst_id, src_id, lane_idx) => {
+            exec_vec_get_lane(db, dst_id, src_id, lane_idx, mut f)?
+        },
+        source.closed_ops.VecPutLane(addr_id, v_id, n_id) => {
+            exec_vec_put_lane(db, addr_id, v_id, n_id, f, mut h)?
+        },
+        source.closed_ops.ClosureInit(addr_id, code_id, env_id) => {
+            let p = read(f.addresses, int.widen(addr_id))?
+            let code = read(f.values, int.widen(code_id))?
+            let env = read(f.values, int.widen(env_id))?
             if code.kind != 3 || env.kind != 2 {
-                return Error(Malformed(c.at))
+                return Error(Malformed(code.bits))
             }
             store(mut h, p, 8, code)?
             store(mut h, plus(p, 8)?, 8, env)?
         },
-        26 => {
-            let dst = id32(src, mut c)?
-            let addr = id32(src, mut c)?
+        source.closed_ops.TagRead(dst_id, addr_id) => {
+            let addr: u64 = int.widen(addr_id)
             let p = read(f.addresses, addr)?
-            let row = row_at(src, r, f.types[addr])?
-            f.values[dst] = number(tag_value(src, r, mut h, p, row, None)?)
+            let row = addr_row(db, addr)?
+            f.values[int.widen(dst_id)] = number(tag_value(src, r, mut h, p, row, None)?)
         },
-        27 => {
-            let addr = id32(src, mut c)?
+        source.closed_ops.TagWrite(addr_id, arm_id) => {
+            let addr: u64 = int.widen(addr_id)
             let p = read(f.addresses, addr)?
-            let row = row_at(src, r, f.types[addr])?
-            let _ = tag_value(src, r, mut h, p, row, Some(id32(src, mut c)?))?
+            let row = addr_row(db, addr)?
+            let _ = tag_value(src, r, mut h, p, row, Some(int.widen(arm_id)))?
         },
-        33 => {
-            let p = read(f.addresses, id32(src, mut c)?)?
-            let row = index(src, mut c, list.len(r.layouts))?
-            f.failure = maybe_id(src, mut c)?
+        source.closed_ops.Drop(addr_id, row_id, fail_opt) => {
+            let p = read(f.addresses, int.widen(addr_id))?
+            let row: u64 = int.widen(row_id)
+            f.failure = opt_u64(fail_opt)
             cleanup(src, r, mut h, mut a, p, row)?
         },
-        34 | 36 => {
-            let dst = id32(src, mut c)?
-            let node = reg(src, mut c, f)?
-            let kind = byte(src, mut c)? + 6
-            f.values[dst] = if op == 34 {
-                share(mut h, node, kind)?
+        source.closed_ops.Share(dst_id, node_id, kind) => {
+            let node = read(f.values, int.widen(node_id))?
+            f.values[int.widen(dst_id)] = share(mut h, node, kind + 6)?
+        },
+        source.closed_ops.Unique(dst_id, node_id, kind) => {
+            let node = read(f.values, int.widen(node_id))?
+            f.values[int.widen(dst_id)] = number(
+                if count_ref(h, node, kind + 6)? == 1 {
+                    1
+                } else {
+                    0
+                },
+            )
+        },
+        source.closed_ops.Release(node_id, kind, row_id) => {
+            let node = read(f.values, int.widen(node_id))?
+            let _ = count_ref(h, node, kind + 6)?
+            clean_job(src, r, mut h, mut a, Release(node, int.widen(row_id)))?
+        },
+        source.closed_ops.CarrierInit(dst_id, init) => {
+            init_carrier(src, r, db, dst_id, init, f, mut h)?
+        },
+        source.closed_ops.SeqItem(addr_id, item_id, is_pop) => {
+            sequence_item(src, r, db, addr_id, item_id, f, mut h, is_pop)?
+        },
+        source.closed_ops.SeqTruncate(addr_id, n_id, _, fail_opt) => {
+            let addr: u64 = int.widen(addr_id)
+            let n = reg_bits(f.values, int.widen(n_id))?
+            let row = addr_row(db, addr)?
+            f.failure = opt_u64(fail_opt)
+            truncate_rows(src, r, f, addr, row, n, mut h, mut a)?
+        },
+        source.closed_ops.Exchange(a_id, b_id) => {
+            exchange(db, a_id, b_id, f, mut h)?
+        },
+        source.closed_ops.Step(fail_opt) => {
+            f.failure = opt_u64(fail_opt)
+            spend_bounded(mirror, mut a, mut st, 1)?
+        },
+        source.closed_ops.Point(fail_opt) => {
+            f.failure = opt_u64(fail_opt)
+        },
+        source.closed_ops.BoundBytesEnter(fits_id, avail_id, n_id) => {
+            if !st.policy.allow_extended {
+                return Error(Malformed(57))
+            }
+            let fits_dst: u64 = int.widen(fits_id)
+            let avail_dst: u64 = int.widen(avail_id)
+            let limit = reg_bits(f.values, int.widen(n_id))?
+            let avail = a.bytes.cap - a.bytes.used
+            if limit > avail {
+                f.values[fits_dst] = number(0)
+                f.values[avail_dst] = number(avail)
             } else {
-                number(
-                    if count_ref(h, node, kind)? == 1 {
-                        1
-                    } else {
-                        0
-                    },
+                let heap_used = a.bytes.used - st.frame_bytes_live
+                list.push(mut st.byte_bounds, ByteBound(heap_cap: heap_used + limit))
+                sync_cap(mut a, st)
+                f.values[fits_dst] = number(1)
+                f.values[avail_dst] = number(0)
+            }
+        },
+        source.closed_ops.BoundBytesLeave => {
+            if !st.policy.allow_extended {
+                return Error(Malformed(59))
+            }
+            let Some(_) = list.pop(mut st.byte_bounds) else {
+                return Error(Malformed(59))
+            }
+            sync_cap(mut a, st)
+        },
+        source.closed_ops.BoundStepsEnter(clamped, dst_id, site_opt, limit_id) => {
+            if !st.policy.allow_extended {
+                return Error(Malformed(61))
+            }
+            let dst: u64 = int.widen(dst_id)
+            let limit = reg_bits(f.values, int.widen(limit_id))?
+            let avail = if !list.is_empty(st.step_bounds) {
+                st.step_bounds[list.len(st.step_bounds) - 1].remaining
+            } else {
+                meter.left(a.work)
+            }
+            if clamped {
+                let n = order.min(limit, avail)
+                if !list.is_empty(st.step_bounds) {
+                    let top = list.len(st.step_bounds) - 1
+                    st.step_bounds[top].remaining -= n
+                }
+                st.next_bound_id += 1
+                list.push(
+                    mut st.step_bounds,
+                    StepBound(id: st.next_bound_id, remaining: n, budget: n),
                 )
+                f.values[dst] = number(n)
+            } else if limit > avail {
+                f.values[dst] = number(0)
+                if let Some(s) = opt_u64(site_opt) {
+                    f.values[s] = number(0)
+                }
+            } else {
+                if !list.is_empty(st.step_bounds) {
+                    let top = list.len(st.step_bounds) - 1
+                    st.step_bounds[top].remaining -= limit
+                }
+                st.next_bound_id += 1
+                list.push(
+                    mut st.step_bounds,
+                    StepBound(id: st.next_bound_id, remaining: limit, budget: limit),
+                )
+                f.values[dst] = number(1)
+                if let Some(s) = opt_u64(site_opt) {
+                    f.values[s] = number(0)
+                }
             }
         },
-        35 => {
-            let node = reg(src, mut c, f)?
-            let kind = byte(src, mut c)? + 6
-            let row = index(src, mut c, list.len(r.layouts))?
-            let _ = count_ref(h, node, kind)?
-            clean_job(src, r, mut h, mut a, Release(node, row))?
-        },
-        52 => init_carrier(src, mut c, r, f, mut h)?,
-        53 | 54 => sequence_item(src, mut c, r, f, mut h, op == 54)?,
-        55 => {
-            let addr = id32(src, mut c)?
-            let n = bits(src, mut c, f)?
-            let _ = index(src, mut c, list.len(r.layouts))?
-            f.failure = maybe_id(src, mut c)?
-            truncate_rows(src, r, f, addr, n, mut h, mut a)?
-        },
-        56 => exchange(src, mut c, r, f, mut h)?,
-        37 | 50 => {
-            f.failure = maybe_id(src, mut c)?
-            if op == 37 {
-                spend(mirror, mut a, 1)?
+        source.closed_ops.BoundStepsLeave(catch_mode, caught_opt, site_opt) => {
+            if !st.policy.allow_extended {
+                return Error(Malformed(62))
+            }
+            let Some(scope) = list.pop(mut st.step_bounds) else {
+                return Error(Malformed(62))
+            }
+            if !list.is_empty(st.step_bounds) {
+                let top = list.len(st.step_bounds) - 1
+                st.step_bounds[top].remaining += scope.remaining
+            }
+            if catch_mode {
+                if st.pending_timeout_id == scope.id {
+                    st.pending_timeout_id = 0
+                    let site = st.pending_timeout_site
+                    st.pending_timeout_site = 0
+                    list.clear(mut st.active_causes)
+                    list.clear(mut a.causes)
+                    if let Some(c_dst) = opt_u64(caught_opt) {
+                        f.values[c_dst] = number(1)
+                    }
+                    if let Some(s_dst) = opt_u64(site_opt) {
+                        f.values[s_dst] = number(site)
+                    }
+                } else {
+                    if let Some(c_dst) = opt_u64(caught_opt) {
+                        f.values[c_dst] = number(0)
+                    }
+                    if let Some(s_dst) = opt_u64(site_opt) {
+                        f.values[s_dst] = number(0)
+                    }
+                }
             }
         },
-        _ => {
-            return Error(Malformed(c.at - 1))
+        source.closed_ops.IsolateEnter(entered_id, avail_id) => {
+            if !st.policy.allow_extended {
+                return Error(Malformed(63))
+            }
+            let entered_dst: u64 = int.widen(entered_id)
+            let avail_dst: u64 = int.widen(avail_id)
+            if !meter.reserve(mut a.bytes, 32) {
+                f.values[entered_dst] = number(0)
+                f.values[avail_dst] = number(a.bytes.cap - a.bytes.used)
+            } else {
+                st.isolate_depth += 1
+                f.values[entered_dst] = number(1)
+                f.values[avail_dst] = number(0)
+            }
+        },
+        source.closed_ops.IsolateLeave => {
+            if !st.policy.allow_extended || st.isolate_depth == 0 {
+                return Error(Malformed(63))
+            }
+            st.isolate_depth -= 1
+            meter.release(mut a.bytes, 32)
+        },
+        source.closed_ops.IsolateCatchCauses(dst_id, fail_opt) => {
+            if !st.policy.allow_extended || st.isolate_depth == 0 {
+                return Error(Malformed(63))
+            }
+            st.isolate_depth -= 1
+            meter.release(mut a.bytes, 32)
+            if st.pending_timeout_id != 0 {
+                f.failure = opt_u64(fail_opt)
+                st.cause_recorded = true
+                return Error(Failed)
+            }
+            let dst: u64 = int.widen(dst_id)
+            let chain_id = list.len(st.cause_chains)
+            let entries = replace(mut st.active_causes, list.new())
+            list.clear(mut a.causes)
+            let empty = list.is_empty(entries)
+            list.push(mut st.cause_chains, CauseChain(entries: take entries))
+            if empty {
+                f.values[dst] = cell(0, 2)
+            } else {
+                let p = allocate(mut h, zeros(16)?, false, 0)?
+                store(mut h, p, 8, number(chain_id))?
+                store(mut h, plus(p, 8)?, 8, number(0))?
+                f.values[dst] = p
+            }
+        },
+        source.closed_ops.IsolateFailCauses(handle_id, fail_opt) => {
+            if !st.policy.allow_extended {
+                return Error(Malformed(63))
+            }
+            let p = read(f.values, int.widen(handle_id))?
+            if p.bits != 0 {
+                let chain_id = load(h, p, 8, false)?.bits
+                let idx = load(h, plus(p, 8)?, 8, false)?.bits
+                if chain_id >= list.len(st.cause_chains) {
+                    return Error(Malformed(chain_id))
+                }
+                let chain = view st.cause_chains[chain_id]
+                let mut i = idx
+                while i < list.len(chain.entries) {
+                    let e = view chain.entries[i]
+                    record_cause(
+                        mut a,
+                        mut st,
+                        CauseEntry(kind: e.kind, msg: clone(e.msg), a: e.a, b: e.b, site: e.site),
+                    )
+                    i += 1
+                }
+            }
+            f.failure = opt_u64(fail_opt)
+            st.cause_recorded = true
+            return Error(Failed)
+        },
+        source.closed_ops.IsolateCauseItem(dst_id, cur_id, row_id) => {
+            if !st.policy.allow_extended {
+                return Error(Malformed(63))
+            }
+            let cur = read(f.values, int.widen(cur_id))?
+            let chain_id = load(h, cur, 8, false)?.bits
+            let idx = load(h, plus(cur, 8)?, 8, false)?.bits
+            if chain_id >= list.len(st.cause_chains)
+                || idx >= list.len(st.cause_chains[chain_id].entries) {
+                return Error(Malformed(chain_id))
+            }
+            let e = view st.cause_chains[chain_id].entries[idx]
+            let item = make_cause_item(src, r, e, int.widen(row_id), mut h)?
+            f.values[int.widen(dst_id)] = item
+        },
+        source.closed_ops.IsolateCauseNext(dst_id, cur_id) => {
+            if !st.policy.allow_extended {
+                return Error(Malformed(63))
+            }
+            let dst: u64 = int.widen(dst_id)
+            let cur = read(f.values, int.widen(cur_id))?
+            let chain_id = load(h, cur, 8, false)?.bits
+            let idx = load(h, plus(cur, 8)?, 8, false)?.bits
+            if chain_id >= list.len(st.cause_chains) {
+                return Error(Malformed(chain_id))
+            }
+            let next_idx = idx + 1
+            if next_idx < list.len(st.cause_chains[chain_id].entries) {
+                let p = allocate(mut h, zeros(16)?, false, 0)?
+                store(mut h, p, 8, number(chain_id))?
+                store(mut h, plus(p, 8)?, 8, number(next_idx))?
+                f.values[dst] = p
+            } else {
+                f.values[dst] = cell(0, 2)
+            }
         },
     }
     Ok(Next)
+}
+
+fn instruction_cause_entry(inst: source.closed_ops.Inst, f: Frame) -> Result[CauseEntry, Refusal] {
+    match inst {
+        source.closed_ops.Unary(
+            _,
+            _,
+            _,
+            _,
+        ) => Ok(CauseEntry(kind: 0, msg: "Overflow", a: 0, b: 0, site: 0)),
+        source.closed_ops.Binary(_, kind, _, v2_id, _) => {
+            if (kind == 3 || kind == 4) && reg_bits(f.values, int.widen(v2_id))? == 0 {
+                return Ok(CauseEntry(kind: 2, msg: "Division", a: 0, b: 0, site: 0))
+            }
+            Ok(CauseEntry(kind: 0, msg: "Overflow", a: 0, b: 0, site: 0))
+        },
+        source.closed_ops.Locate(
+            _,
+            _,
+        ) => Ok(CauseEntry(kind: 1, msg: "Bounds", a: 0, b: 0, site: 0)),
+        _ => Error(Malformed(0)),
+    }
 }
 
 fn dispatch(
@@ -983,27 +1588,32 @@ fn dispatch(
     r: Rule,
     mut h: Heap,
     mut a: Account,
+    mut st: ExecState,
     args: List[Cell],
 ) -> Result[List[Cell], Refusal] {
     let mut callers: List[Frame] = list.new()
-    let mut f = enter(mirror, src, r, mut h, mut a, 0, 0, args)?
+    let mut f = enter(mirror, r, mut h, mut a, mut st, 0, 0, args)?
     loop {
-        let action = if f.left == 0 {
-            terminate(mirror, src, h, mut f, mut a)?
+        let inst_count = list.len(r.decoded[f.function].code.blocks[f.block].insts)
+        let action = if f.inst_idx >= inst_count {
+            terminate(mirror, r, h, mut f, mut a, mut st)?
         } else {
             instruction(mirror, mut a)?
-            f.left -= 1
-            let mut c = f.pc
+            let idx = f.inst_idx
+            f.inst_idx += 1
             f.failure = None
-            let action = match execute(mirror, src, r, mut h, mut a, mut f, mut c) {
+            st.cause_recorded = false
+            let db = view r.decoded[f.function]
+            let inst = view db.code.blocks[f.block].insts[idx]
+            let action = match execute(mirror, src, r, db, mut h, mut a, mut st, mut f, inst) {
                 Ok(x) => x,
                 Error(Failed) => {
-                    if a.guest {
-                        let message = instruction_cause(src, f)?
-                        list.push(mut a.causes, take message)
+                    if a.guest && !st.cause_recorded {
+                        let entry = instruction_cause_entry(inst, f)?
+                        record_cause(mut a, mut st, take entry)
                     }
                     if let Some(target) = f.failure {
-                        begin(mirror, src, mut f, mut a, target, list.new())?
+                        begin(mirror, r, mut f, mut a, target, list.new())?
                         continue
                     }
                     Propagate
@@ -1012,19 +1622,18 @@ fn dispatch(
                     return Error(reason)
                 },
             }
-            f.pc = c
             take action
         }
         match take action {
             Next => {},
             Enter(target, arguments) => {
                 let depth = list.len(callers) + 1
-                let child = enter(mirror, src, r, mut h, mut a, depth, target, arguments)?
+                let child = enter(mirror, r, mut h, mut a, mut st, depth, target, arguments)?
                 list.push(mut callers, take f)
                 f = take child
             },
             Return(take results) => {
-                leave(mut h, mut a, f)?
+                leave(r, mut h, mut a, mut st, f)?
                 let Some(parent) = list.pop(mut callers) else {
                     return Ok(take results)
                 }
@@ -1033,12 +1642,11 @@ fn dispatch(
                     f.writer = false
                     accept_stream(src, r, mut h)?
                 }
-                let mut dst = f.results
-                assign(src, mut dst, mut f.values, results)?
+                assign_ids(f.result_dsts, mut f.values, results)?
             },
             Propagate => {
                 loop {
-                    leave(mut h, mut a, f)?
+                    leave(r, mut h, mut a, mut st, f)?
                     let Some(parent) = list.pop(mut callers) else {
                         return Error(Failed)
                     }
@@ -1048,7 +1656,7 @@ fn dispatch(
                         abort_stream(mut h)?
                     }
                     if let Some(target) = f.failure {
-                        begin(mirror, src, mut f, mut a, target, list.new())?
+                        begin(mirror, r, mut f, mut a, target, list.new())?
                         break
                     }
                 }
@@ -1096,6 +1704,7 @@ fn start(
     r: Rule,
     mut h: Heap,
     mut a: Account,
+    mut st: ExecState,
     mut input: List[Block],
     mut check: List[Block],
     mut sink: Cell,
@@ -1103,9 +1712,11 @@ fn start(
     install(src, r, mut h)?
     let value = image(mut h, mut input)?
     sink = image(mut h, mut check)?
-    let mut c = r.functions[0]
-    let sig = index(src, mut c, list.len(r.signatures))?
-    c = rest(src, r.signatures[sig])
+    let sig: u64 = int.widen(r.decoded[0].code.signature)
+    if sig >= list.len(r.signatures) {
+        return Error(Malformed(sig))
+    }
+    let mut c = rest(src, r.signatures[sig])
     if flag(src, mut c)? {
         return Error(Malformed(c.at))
     }
@@ -1128,7 +1739,7 @@ fn start(
         return Error(Malformed(c.at))
     }
     list.push(mut args, sink)
-    let _ = dispatch(mirror, src, r, mut h, mut a, args)?
+    let _ = dispatch(mirror, src, r, mut h, mut a, mut st, args)?
     Ok(())
 }
 
@@ -1166,10 +1777,11 @@ pub fn run(
     }
     let limit = steps - canonical
     let mut a = account(limit, cap, false)
+    let mut st = exec_state(HookPolicy, cap)
     let _ = meter.reserve(mut a.bytes, canonical)
     let mut h = empty_heap()
     let mut sink = number(0)
-    let mut outcome = start(mirror, src, r, mut h, mut a, mut input, mut check, mut sink)
+    let mut outcome = start(mirror, src, r, mut h, mut a, mut st, mut input, mut check, mut sink)
     let mut spent = steps
     if a.work.spent > meter.left(a.instructions) {
         outcome = Error(Steps)
@@ -1229,6 +1841,7 @@ fn intrinsic(
     args: List[Cell],
     mut h: Heap,
     mut a: Account,
+    mut st: ExecState,
 ) -> Result[List[Cell], Refusal] {
     if op >= 11 && op <= 21 {
         return map_op(mut h, op, args)
@@ -1242,12 +1855,12 @@ fn intrinsic(
                 if shift >= 64 {
                     return Error(Malformed(shift))
                 }
-                spend(mirror, mut a, weight)?
+                spend_bounded(mirror, mut a, mut st, weight)?
                 if x.bits > 0 {
-                    spend(mirror, mut a, ((x.bits - 1) >> shift) + 1)?
+                    spend_bounded(mirror, mut a, mut st, ((x.bits - 1) >> shift) + 1)?
                 }
             } else {
-                spend(mirror, mut a, x.bits)?
+                spend_bounded(mirror, mut a, mut st, x.bits)?
             }
             Ok(list.new())
         },
@@ -1323,8 +1936,6 @@ fn intrinsic(
         82 => verify_sig(args, h),
         83 => argon(mirror, args, mut h, mut a),
         84 | 85 | 106 => {
-            // A cause chain can only be delivered by an isolate. No delivery
-            // operation or cause input is admitted to a validation graph.
             let holder = read(args, 0)?
             Error(Malformed(holder.bits))
         },
@@ -1341,7 +1952,6 @@ pub type GuestRun: send {
     outcome: Result[Bytes, Refusal],
     causes: List[String],
     spent: u64,
-    // The step instructions and byte work, which `spent` adds to one for each instruction.
     work: u64,
     peak: u64,
 }
@@ -1354,41 +1964,15 @@ pub fn guest(take code: Bytes) -> Result[Guest, Refusal] {
     Ok(Guest(code: take code, entry: take entry))
 }
 
-fn guest_cause(src: Bytes, cursor: Cursor, h: Heap, f: Frame) -> Result[String, Refusal] {
-    let mut c = cursor
-    match byte(src, mut c)? {
-        0 => Ok("Unwrap"),
-        1 => Ok("Bounds"),
-        2 | 3 => {
-            let at = read(f.addresses, id32(src, mut c)?)?
-            string_at(h, Part(at: at, node: c.at))
-        },
-        4 => Ok("Capacity"),
-        _ => Error(Malformed(c.at)),
-    }
-}
-
-fn instruction_cause(src: Bytes, f: Frame) -> Result[String, Refusal] {
-    let mut c = f.pc
-    match byte(src, mut c)? {
-        4 => Ok("Overflow"),
-        5 => {
-            let _ = id32(src, mut c)?
-            let kind = byte(src, mut c)?
-            let _ = id32(src, mut c)?
-            if (kind == 3 || kind == 4) && bits(src, mut c, f)? == 0 {
-                return Ok("Division")
-            }
-            Ok("Overflow")
-        },
-        11 => Ok("Bounds"),
-        _ => Error(Malformed(f.pc.at)),
-    }
-}
-
 fn guest_steps(_: u64) {}
 
-fn run_guest(g: Guest, mut a: Account, take input: Bytes) -> Result[Bytes, Refusal] {
+fn run_bytes_rule(
+    src: Bytes,
+    r: Rule,
+    mut a: Account,
+    mut st: ExecState,
+    take input: Bytes,
+) -> Result[Bytes, Refusal] {
     let n = list.len(input)
     let Some(charge) = meter.seq(n, 1) else {
         return Error(Capacity)
@@ -1397,7 +1981,7 @@ fn run_guest(g: Guest, mut a: Account, take input: Bytes) -> Result[Bytes, Refus
         return Error(Capacity)
     }
     let mut h = empty_heap()
-    install(g.code, g.entry, mut h)?
+    install(src, r, mut h)?
     let dest = allocate(mut h, zeros(24)?, false, 0)?
     let arg = allocate(mut h, zeros(24)?, false, 0)?
     if n != 0 {
@@ -1406,8 +1990,18 @@ fn run_guest(g: Guest, mut a: Account, take input: Bytes) -> Result[Bytes, Refus
         store(mut h, plus(arg, 8)?, 8, number(n))?
         store(mut h, plus(arg, 16)?, 8, number(n))?
     }
-    let _ = dispatch(guest_steps, g.code, g.entry, mut h, mut a, [dest, arg])?
+    let _ = dispatch(guest_steps, src, r, mut h, mut a, mut st, [dest, arg])?
     bytes_at(h, dest)
+}
+
+fn run_scalar_rule(src: Bytes, r: Rule, mut a: Account, mut st: ExecState) -> Result[u64, Refusal] {
+    let mut h = empty_heap()
+    install(src, r, mut h)?
+    let values = dispatch(guest_steps, src, r, mut h, mut a, mut st, list.new())?
+    if list.len(values) != 1 || values[0u64].kind != 1 {
+        return Error(Malformed(0))
+    }
+    Ok(values[0u64].bits)
 }
 
 fn settle[T](mut a: Account, mut outcome: Result[T, Refusal]) {
@@ -1425,7 +2019,8 @@ fn settle[T](mut a: Account, mut outcome: Result[T, Refusal]) {
 
 pub fn evaluate(g: Guest, take input: Bytes, steps: u64, cap: u64) -> GuestRun {
     let mut a = account(steps, cap, true)
-    let mut outcome = run_guest(g, mut a, take input)
+    let mut st = exec_state(GuestPolicy, cap)
+    let mut outcome = run_bytes_rule(g.code, g.entry, mut a, mut st, take input)
     settle(mut a, mut outcome)
     let spent = committed(a)
     GuestRun(
@@ -1435,4 +2030,89 @@ pub fn evaluate(g: Guest, take input: Bytes, steps: u64, cap: u64) -> GuestRun {
         work: a.work.spent,
         peak: a.bytes.peak,
     )
+}
+
+pub type TypedScalarRun: send {
+    outcome: Result[u64, Refusal],
+    causes: List[String],
+    spent: u64,
+    peak: u64,
+    metrics: Mem34Metrics,
+}
+
+pub type TypedBytesRun: send {
+    outcome: Result[Bytes, Refusal],
+    causes: List[String],
+    spent: u64,
+    work: u64,
+    peak: u64,
+    metrics: Mem34Metrics,
+}
+
+pub fn eval_typed_scalar(
+    take p: source.closed_ops.TypedProgram,
+    policy: ExecPolicy,
+    steps: u64,
+    cap: u64,
+) -> TypedScalarRun {
+    let mut a = account(steps, cap, policy != HookPolicy)
+    let mut st = exec_state(policy, cap)
+    let mut outcome = match rule_from_typed(take p, ScalarEntry) {
+        Ok((take meta, take entry)) => run_scalar_rule(meta, entry, mut a, mut st),
+        Error(reason) => Error(reason),
+    }
+    settle(mut a, mut outcome)
+    let spent = committed(a)
+    TypedScalarRun(
+        outcome: take outcome,
+        causes: replace(mut a.causes, list.new()),
+        spent: spent,
+        peak: a.bytes.peak,
+        metrics: Mem34Metrics(
+            steps: spent,
+            peak_bytes: a.bytes.peak,
+            frame_bytes_charged: st.frame_bytes_charged,
+            cache_hits: 0,
+            declaration_order: 0,
+        ),
+    )
+}
+
+pub fn eval_typed_bytes(
+    take p: source.closed_ops.TypedProgram,
+    take input: Bytes,
+    policy: ExecPolicy,
+    steps: u64,
+    cap: u64,
+) -> TypedBytesRun {
+    let mut a = account(steps, cap, policy != HookPolicy)
+    let mut st = exec_state(policy, cap)
+    let mut outcome = match rule_from_typed(take p, BytesEntry) {
+        Ok((take meta, take entry)) => run_bytes_rule(meta, entry, mut a, mut st, take input),
+        Error(reason) => Error(reason),
+    }
+    settle(mut a, mut outcome)
+    let spent = committed(a)
+    TypedBytesRun(
+        outcome: take outcome,
+        causes: replace(mut a.causes, list.new()),
+        spent: spent,
+        work: a.work.spent,
+        peak: a.bytes.peak,
+        metrics: Mem34Metrics(
+            steps: spent,
+            peak_bytes: a.bytes.peak,
+            frame_bytes_charged: st.frame_bytes_charged,
+            cache_hits: 0,
+            declaration_order: 0,
+        ),
+    )
+}
+
+pub fn eval_comptime(
+    take p: source.closed_ops.TypedProgram,
+    steps: u64,
+    cap: u64,
+) -> TypedScalarRun {
+    eval_typed_scalar(take p, ComptimePolicy, steps, cap)
 }

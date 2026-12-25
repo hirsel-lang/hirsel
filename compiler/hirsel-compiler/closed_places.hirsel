@@ -299,7 +299,7 @@ type ActiveScope: plain {
 // A bound or region scope closes with one infallible instruction.
 fn leave_scope(mut w: Writer, scope: ActiveScope) {
     if scope.region == check.NONE {
-        op(mut w, 30)
+        op(mut w, source.closed_ops.OP_BOUND_BYTES_LEAVE)
     } else {
         op(mut w, REGION_CLOSE)
         id(mut w, scope.region)
@@ -323,7 +323,7 @@ fn fallible(w: Writer, row: u32) -> bool {
 
 // Inside a scope every drop has a failure edge.
 fn drop_unwinds(w: Writer, row: u32) -> bool {
-    w.normal && (fallible(w, row) || !list.is_empty(w.scopes))
+    (w.normal && fallible(w, row)) || !list.is_empty(w.scopes)
 }
 
 // Where the drop of a value of `row` goes when its finalizer fails.
@@ -473,14 +473,10 @@ fn finish_cleanup(mut w: Writer) {
                 let site = w.registers
                 w.registers += 1
                 ir.put_bytes2(mut w.values, 0u8, 9u8)
-                op(mut w, 17)
-                byte(mut w, 4)
-                byte(mut w, 32)
-                id(mut w, 0)
-                id(mut w, 2)
+                op(mut w, source.closed_ops.OP_BOUND_STEPS_LEAVE)
+                byte(mut w, source.closed_ops.STEP_LEAVE_CATCH)
                 id(mut w, caught)
                 id(mut w, site)
-                byte(mut w, 0)
                 let cont = block(mut w)
                 end(mut w, 65)
                 id(mut w, caught)
@@ -527,21 +523,8 @@ fn finish(w: Writer, signature: u32) -> Result[Bytes, Issue] {
     if w.compact {
         return finish_core(w)
     }
-    let mut out: Bytes = ir.empty_list()
-    ir.put_word_le(mut out, signature)
-    let frame = 64u64 + int.widen(w.registers) * 8 + int.widen(w.paths) * 16 + w.held
-    ir.put_word_le(mut out, frame)
-    ir.put_word_le(mut out, w.registers)
-    ir.put_bytes(mut out, w.values)
-    ir.put_word_le(mut out, w.places)
-    ir.put_bytes(mut out, w.slots)
-    ir.put_word_le(mut out, w.paths)
-    ir.put_bytes(mut out, w.addresses)
-    ir.put_word_le(mut out, ir.narrow::[u64, u32](list.len(w.blocks)))
-    for b in w.blocks {
-        blob(mut out, b)
-    }
-    Ok(take out)
+    let body = writer_typed_body(w, signature)?
+    Ok(source.closed_ops.encode_typed_body(body))
 }
 
 // Only the checker's appended core library can omit source steps. A
@@ -1239,9 +1222,14 @@ fn byte_uses(
     mut uses: Map[u32, ByteUses],
     i: u64,
     normal: bool,
+    guest: bool,
 ) {
     if c.kind[i] == check.LOCAL
-        && (octets(c, c.types[i]) || !normal && types.map_parts(c.tys, c.types[i]) != None)
+        && (
+            octets(c, c.types[i])
+                || !normal && types.map_parts(c.tys, c.types[i]) != None
+                || guest && owned_sequence(c, c.types[i])
+        )
         && c.local_binding[int.widen(c.target[i])] != check.Immutable {
         let n = match ir.map_get(uses, c.target[i]) {
             Some(v) => ByteUses(other: v.other + 1, grows: v.grows),
@@ -1250,9 +1238,7 @@ fn byte_uses(
         ir.map_insert(mut uses, c.target[i], n)
         return
     }
-    // A frame-backed buffer can only be used directly, with no aliases,
-    // escapes or calls that might replace its storage behind our back.
-    if normal {
+    if normal || guest {
         if let source.syntax.Index(
             base: base,
             ..,
@@ -1265,12 +1251,16 @@ fn byte_uses(
         }
     }
     let mut map_op = false
+    let mut seq_op = false
     if !normal {
         match source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(i))) {
             For(iter: r, token: token, ..) => {
                 let j: u64 = int.widen(r.index)
                 if c.kind[j] == check.LOCAL
-                    && types.map_parts(c.tys, c.types[j]) != None
+                    && (
+                        types.map_parts(c.tys, c.types[j]) != None
+                            || guest && owned_sequence(c, c.types[j])
+                    )
                     && !check.spelled(m, token + 1, "take") {
                     direct_use(mut uses, c.target[j], false)
                 }
@@ -1278,12 +1268,27 @@ fn byte_uses(
             },
             Call(args: args, ..) if args.len != 0 => {
                 let first = m.args[check.low(args)].value
-                map_op = types.map_parts(c.tys, c.types[int.widen(first.index)]) != None
+                let first_ty = c.types[int.widen(first.index)]
+                map_op = types.map_parts(c.tys, first_ty) != None
                     && (
                         c.kind[i] == check.MAP_GET
                             || c.kind[i] == check.MAP_INSERT
                             || c.kind[i] == check.MAP_CALL
                             || c.kind[i] == check.LIST_IS_EMPTY
+                    )
+                seq_op = guest
+                    && owned_sequence(c, first_ty)
+                    && (
+                        c.kind[i] == check.LIST_PUSH
+                            || c.kind[i] == check.LIST_POP
+                            || c.kind[i] == check.LIST_TRUNCATE
+                            || c.kind[i] == check.LIST_CLEAR
+                            || c.kind[i] == check.LIST_SET
+                            || c.kind[i] == check.LIST_SWAP
+                            || c.kind[i] == check.LIST_GET
+                            || c.kind[i] == check.LIST_IS_EMPTY
+                            || c.kind[i] == check.LIST_RESERVE
+                            || c.kind[i] == check.LIST_SLICE
                     )
             },
             _ => {},
@@ -1292,6 +1297,7 @@ fn byte_uses(
     let push = normal && (c.kind[i] == check.LIST_PUSH || c.kind[i] == check.PUT_WORD_LE)
     if !push
         && !map_op
+        && !seq_op
         && (normal || c.kind[i] != check.FUNCTION)
         && c.kind[i] != check.LIST_LEN
         && c.kind[i] != check.LIST_CAPACITY {
@@ -1304,7 +1310,7 @@ fn byte_uses(
         return
     }
     for k in check.low(args) .. check.high(args) {
-        if (push || map_op) && k != check.low(args) {
+        if (push || map_op || seq_op) && k != check.low(args) {
             break
         }
         let a = m.args[k]
@@ -1865,7 +1871,7 @@ fn statement_body(
                 let Some(layout) = declared(c, ids, t) else {
                     return Error(Layout(t))
                 }
-                if octets(c, t)
+                if (octets(c, t) || (ids.guest && owned_sequence(c, t)))
                     && c.kind[int.widen(x.index)] == check.LIST_NEW
                     && only_lent(ids, key) {
                     let dst = declared_slot(mut w, layout.row, layout.size)
@@ -2087,18 +2093,15 @@ fn statement_body(
             let set = operator == source.syntax.SET
             let real = ty == types.F32 || ty == types.F64
             if !types.is_integer(ty)
-                && !(set && ty == types.BOOL)
+                && !real
+                && !(set && (ty == types.BOOL || ty == types.CHAR))
                 && !(
                     w.normal
+                        && set
                         && (
-                            real
-                                || set
-                                    && (
-                                        ty == types.CHAR
-                                            || field_carrier(ids, ty) != ty
-                                            || normal_grant(ty)
-                                            || option.is_some(code_field(c, ids, ty))
-                                    )
+                            field_carrier(ids, ty) != ty
+                                || normal_grant(ty)
+                                || option.is_some(code_field(c, ids, ty))
                         )
                 ) {
                 return Error(Expression(x.index))

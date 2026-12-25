@@ -1,0 +1,255 @@
+fn writer_typed_body(w: Writer, signature: u32) -> Result[source.closed_ops.TypedBody, Issue] {
+    let frame = 64u64 + int.widen(w.registers) * 8 + int.widen(w.paths) * 16 + w.held
+    match source.closed_ops.decode_parts(
+        signature,
+        frame,
+        w.registers,
+        w.values,
+        w.places,
+        w.slots,
+        w.paths,
+        w.addresses,
+        w.blocks,
+    ) {
+        Ok(take body) => Ok(take body),
+        Error(_) => Error(Unbound(w.function)),
+    }
+}
+
+fn lower_function_typed(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    function: u32,
+) -> Result[source.closed_ops.TypedBody, Issue] {
+    let i: u64 = int.widen(function)
+    if let Some(result) = m.functions[i].result {
+        let res_ty = c.signatures[i].result
+        let view_opt = match c.tys[int.widen(res_ty)] {
+            types.OptionViewOf(..) => true,
+            _ => false,
+        }
+        if result.anchor != source.syntax.NO_TOKEN
+            && (
+                ids.compact
+                    || !(
+                        res_ty == types.STRING
+                            || octets(c, res_ty)
+                            || ids.hook && path_result(m, c, i)
+                            || view_opt
+                    )
+            ) {
+            return Error(Expression(m.functions[i].body.index))
+        }
+    }
+    let number = function_row(ids, function)
+    let w = lower_body(
+        m,
+        c,
+        ids,
+        m.functions[i].body,
+        c.local_base[i],
+        c.signatures[i],
+        number,
+        None,
+        false,
+        false,
+    )?
+    writer_typed_body(w, number)
+}
+
+fn lower_adapter_typed(
+    c: check.Checked,
+    ids: Indices,
+    target: u32,
+    ty: u32,
+) -> Result[source.closed_ops.TypedBody, Issue] {
+    let Some(signature) = row_for(ids.signatures, ty) else {
+        return Error(Layout(ty))
+    }
+    if function_row(ids, target) == check.NONE {
+        let mut w = relay_writer(ids, c.signatures[int.widen(target)], false)
+        let _ = enter(c, ids, mut w, c.signatures[int.widen(target)], ENV)?
+        end(mut w, 69)
+        byte(mut w, 1)
+        failure_edge(mut w)
+        return writer_typed_body(w, signature)
+    }
+    let w = adapter_writer(c, ids, target, false)?
+    writer_typed_body(w, signature)
+}
+
+fn lower_lifted_typed(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    id: u32,
+) -> Result[source.closed_ops.TypedBody, Issue] {
+    let literal = view c.lifted[int.widen(id)]
+    let Some(number) = row_for(ids.signatures, literal.ty) else {
+        return Error(Layout(literal.ty))
+    }
+    let (_, sig) = view ids.callables[int.widen(number - ids.direct)]
+    let entry = if let Some((actual, _)) = ir.map_get(ids.captures, id) {
+        ir.dup(actual)
+    } else {
+        ir.dup(number)
+    }
+    let w = lower_body(m, c, ids, literal.body, literal.first, sig, entry, Some(id), false, false)?
+    writer_typed_body(w, entry)
+}
+
+pub opaque type TypedSession {
+    entry: u32,
+    header: Bytes,
+    graph: pack_export.GuestGraph,
+    ids: Indices,
+    bodies: List[Option[source.closed_ops.TypedBody]],
+    names: List[String],
+}
+
+pub fn typed_session(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    entry: u32,
+    artifact: Inline[u8, 32],
+) -> Result[TypedSession, Issue] {
+    let graph = match pack_export.evaluated_graph(m, c, paths, entry) {
+        Ok(take xs) => take xs,
+        Error(take e) => return Error(Admission(take e)),
+    }
+    let (header, ids) = section_header(m, c, graph, paths, entry, artifact, None)?
+    let total = list.len(graph.members) + list.len(graph.adapters) + list.len(graph.lifted)
+    let mut bodies: List[Option[source.closed_ops.TypedBody]] = ir.empty_list()
+    for _ in 0u64 .. total {
+        ir.push(mut bodies, None)
+    }
+    let mut names: List[String] = ir.empty_list()
+    for function in graph.members {
+        let f = view m.functions[int.widen(function)]
+        ir.push(mut names, check.token_text(m, f.name))
+    }
+    for _ in graph.adapters {
+        ir.push(mut names, string.from("<adapter>"))
+    }
+    for _ in graph.lifted {
+        ir.push(mut names, string.from("<closure>"))
+    }
+    Ok(TypedSession(
+        entry: entry,
+        header: take header,
+        graph: take graph,
+        ids: take ids,
+        bodies: take bodies,
+        names: take names,
+    ))
+}
+
+pub fn session_body_count(session: TypedSession) -> u64 {
+    list.len(session.bodies)
+}
+
+pub fn demand_typed_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut session: TypedSession,
+    slot: u32,
+) -> Result[source.closed_ops.TypedBody, Issue] {
+    let idx: u64 = int.widen(slot)
+    if idx >= list.len(session.bodies) {
+        return Error(Unbound(slot))
+    }
+    if let Some(ready) = view session.bodies[idx] {
+        return Ok(clone(ready))
+    }
+    let direct = list.len(session.graph.members)
+    let adapters = list.len(session.graph.adapters)
+    let body = if idx < direct {
+        lower_function_typed(m, c, session.ids, session.graph.members[idx])?
+    } else if idx < direct + adapters {
+        let (target, ty) = session.graph.adapters[idx - direct]
+        lower_adapter_typed(c, session.ids, target, ty)?
+    } else {
+        lower_lifted_typed(m, c, session.ids, session.graph.lifted[idx - direct - adapters])?
+    }
+    session.bodies[idx] = Some(clone(body))
+    Ok(take body)
+}
+
+pub fn typed_program(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    entry: u32,
+    artifact: Inline[u8, 32],
+) -> Result[source.closed_ops.TypedProgram, Issue] {
+    let mut session = typed_session(m, c, paths, entry, artifact)?
+    let total = list.len(session.bodies)
+    let mut bodies: List[source.closed_ops.TypedBody] = list.with_capacity(total)
+    for i in 0u64 .. total {
+        let body = demand_typed_body(m, c, mut session, ir.narrow(i))?
+        list.push(mut bodies, take body)
+    }
+    let header = replace(mut session.header, list.new())
+    let names = replace(mut session.names, list.new())
+    Ok(source.closed_ops.TypedProgram(
+        entry: 0,
+        meta: take header,
+        layouts: ir.empty_list(),
+        drops: ir.empty_list(),
+        signatures: ir.empty_list(),
+        statics: ir.empty_list(),
+        descriptors: ir.empty_list(),
+        bodies: take bodies,
+        names: take names,
+    ))
+}
+
+pub fn typed_scalar_program(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    entry: u32,
+    artifact: Inline[u8, 32],
+) -> Result[source.closed_ops.TypedProgram, Issue] {
+    let i: u64 = int.widen(entry)
+    if i >= list.len(m.functions) || i >= list.len(c.signatures) {
+        return Error(Entry(entry))
+    }
+    let sig = view c.signatures[i]
+    if !list.is_empty(sig.params) || m.functions[i].waits {
+        return Error(Entry(entry))
+    }
+    let _ = tag(sig.result)?
+    typed_program(m, c, paths, entry, artifact)
+}
+
+pub fn typed_bytes_program(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    entry: u32,
+    artifact: Inline[u8, 32],
+) -> Result[source.closed_ops.TypedProgram, Issue] {
+    let i: u64 = int.widen(entry)
+    if i >= list.len(c.signatures) {
+        return Error(Entry(entry))
+    }
+    let sig = view c.signatures[i]
+    if list.len(sig.params) != 1
+        || sig.modes[0u64] != source.syntax.PLAIN
+        || !octets(c, sig.params[0u64])
+        || sig.result != sig.params[0u64] {
+        return Error(Entry(entry))
+    }
+    typed_program(m, c, paths, entry, artifact)
+}
+
+pub fn encode_typed_program(p: source.closed_ops.TypedProgram) -> Bytes {
+    let mut row = ir.dup(p.meta)
+    for body in p.bodies {
+        blob(mut row, source.closed_ops.encode_typed_body(body))
+    }
+    section_bytes(row)
+}
