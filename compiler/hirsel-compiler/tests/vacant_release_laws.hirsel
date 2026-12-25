@@ -46,6 +46,14 @@ fn vl_types() -> List[VlType] {
             made: "if $i % 2 == 0 { Left(Small(a: text($i), k: $i, b: text($i)), [$i; 18]) } else { Right(note(out, $i), text($i)) }",
             seen: "match $v { Left(s, d) => s.k + d[17], Right(_, t) => string.byte_len(t), Empty => 0 }",
         ),
+        VlType(
+            name: "TwoSum",
+            made: "if $i % 2 == 0 { One([note(out, $i)]) } else { Two(note(out, $i)) }",
+            seen: "match $v { One(xs) => list.len(xs), Two(_) => 1 }",
+        ),
+        VlType(name: "TwoPair", made: "TwoPair(note: note(out, $i), tag: $i)", seen: "$v.tag"),
+        VlType(name: "Note", made: "note(out, $i)", seen: "1"),
+        VlType(name: "OneList", made: "[$i, $i + 1]", seen: "list.len($v)"),
     ]
 }
 
@@ -57,6 +65,9 @@ const VL_DECLS: String =
     #|type Noted { note: Note, data: Inline[u64, 20], a: String }
     #|type Texts { k: u64, all: Inline[String, 30] }
     #|type Choice = Empty | Left(Small, Inline[u64, 18]) | Right(Note, String)
+    #|type TwoSum = One(List[Note]) | Two(Note)
+    #|type TwoPair { note: Note, tag: u64 }
+    #|type OneList = List[u64]
     #|type Pair[T] { left: T, right: T }
     #|fn text(n: u64) -> String { "text \(n)" }
     #|resource type Sign { out: Stdout, id: u64 } drop(s) { let _ = stdout.write(s.out, "+\(s.id);") }
@@ -255,4 +266,204 @@ fn a_large_value_moved_through_any_forms_is_released_once_whichever_step_fails()
 fn a_value_of_many_owners_moved_through_any_forms_is_released_once_whichever_step_fails() {
     vl_moved(4, 60)
     vl_moved(2, 60)
+}
+
+@test
+fn a_one_or_two_word_value_moved_through_any_forms_is_released_once_whichever_step_fails() {
+    vl_moved(6, 60)
+    vl_moved(7, 60)
+    vl_moved(8, 60)
+    vl_moved(9, 60)
+}
+
+fn vl_bodies(code: String) -> (List[ir.Body], u64) {
+    let Ok(take parsed) = check.read(clone(string.as_bytes(code)), 1048576) else {
+        fail("parse failed")
+    }
+    let mut m = take parsed
+    let Ok(c) = check.check(mut m) else {
+        fail("check failed")
+    }
+    let fn_count = list.len(m.functions)
+    let Ok(take bs) = native.bodies(m, c, member.X86_64Linux) else {
+        fail("lower failed")
+    }
+    (take bs, fn_count)
+}
+
+fn vl_release_calls(b: ir.Body, fn_count: u64) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        let ir.Call(call: id) = inst else {
+            continue
+        }
+        match b.calls[int.widen(id.id)].callee {
+            ir.Direct(f) if int.widen(f) >= fn_count => {
+                n += 1
+            }
+            ir.Runtime(r) if ir.spelled(b, r, "free_list") => {
+                n += 1
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+fn vl_zero_slot_stores(b: ir.Body) -> u64 {
+    let mut zero: List[bool] = list.new()
+    list.fill(mut zero, int.widen(b.values), false)
+    for inst in b.insts {
+        if let ir.Const(result: r, bits: 0) = inst {
+            zero[ir.value_name(r)] = true
+        }
+    }
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Store(address: a, value: v) = inst && zero[ir.value_name(v)] {
+            if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+@test
+fn proven_empty_small_releases_are_elided_while_live_secret_and_escaped_stay() {
+    // 2-word sum and 1-word list moved unconditionally in a loop drop their vacant releases,
+    // while a mixed live/moved branch keeps its release.
+    let loop_code =
+        #|type Tree = Leaf(List[u64]) | Branch(List[Tree])
+        #|fn make_leaf(n: u64) -> Tree { Leaf([n]) }
+        #|fn moved_loop(n: u64) -> List[Tree] {
+        #|    let mut out: List[Tree] = list.with_capacity(n)
+        #|    for i in 0u64 .. n {
+        #|        let child = make_leaf(i)
+        #|        list.push(mut out, take child)
+        #|    }
+        #|    take out
+        #|}
+        #|fn mixed_loop(n: u64, keep: bool) -> List[Tree] {
+        #|    let mut out: List[Tree] = list.with_capacity(n)
+        #|    for i in 0u64 .. n {
+        #|        let child = make_leaf(i)
+        #|        if keep {
+        #|            list.push(mut out, take child)
+        #|        }
+        #|    }
+        #|    take out
+        #|}
+        #|fn moved_list(n: u64) -> List[List[u64]] {
+        #|    let mut out: List[List[u64]] = list.with_capacity(n)
+        #|    for i in 0u64 .. n {
+        #|        let item: List[u64] = [i]
+        #|        list.push(mut out, take item)
+        #|    }
+        #|    take out
+        #|}
+        #|fn mixed_list(n: u64, keep: bool) -> List[List[u64]] {
+        #|    let mut out: List[List[u64]] = list.with_capacity(n)
+        #|    for i in 0u64 .. n {
+        #|        let item: List[u64] = [i]
+        #|        if keep {
+        #|            list.push(mut out, take item)
+        #|        }
+        #|    }
+        #|    take out
+        #|}
+        #|
+    let (bs, fn_count) = vl_bodies(loop_code)
+    assert(vl_release_calls(bs[1], fn_count) < vl_release_calls(bs[2], fn_count))
+    assert(vl_release_calls(bs[3], fn_count) < vl_release_calls(bs[4], fn_count))
+
+    // Secrets (1-word and 2-word) must keep their release and move-zero clears.
+    let secret_code =
+        #|type SecretPair { key: Secret[Bytes], tag: u64 }
+        #|fn eat_one(take s: Secret[Bytes]) { drop(take s) }
+        #|fn eat_two(take p: SecretPair) { drop(take p) }
+        #|fn move_secret_one(take s: Secret[Bytes]) {
+        #|    for _ in 0u64 .. 1 {
+        #|        let local = take s
+        #|        eat_one(take local)
+        #|        return
+        #|    }
+        #|}
+        #|fn move_secret_two(take p: SecretPair) {
+        #|    for _ in 0u64 .. 1 {
+        #|        let local = take p
+        #|        eat_two(take local)
+        #|        return
+        #|    }
+        #|}
+        #|
+    let (sbs, sfn) = vl_bodies(secret_code)
+    assert(vl_release_calls(sbs[2], sfn) > 0)
+    assert(vl_zero_slot_stores(sbs[2]) > 0)
+    assert(vl_release_calls(sbs[3], sfn) > 0)
+    assert(vl_zero_slot_stores(sbs[3]) >= 2)
+
+    // Live-path failure cleanup, mixed live/moved join, and escaped small values stay balanced.
+    let mut runtime_code = clone(VL_DECLS)
+    string.push(
+        mut runtime_code,
+        #|fn live_fail(out: Stdout, at: u64) -> u64 {
+        #|    let mut xs: List[TwoSum] = list.new()
+        #|    for i in 0u64 .. 3 {
+        #|        let child = if i % 2 == 0 { One([note(out, i + 1)]) } else { Two(note(out, i + 1)) }
+        #|        trip(at, i * 2 + 1)
+        #|        list.push(mut xs, take child)
+        #|        trip(at, i * 2 + 2)
+        #|    }
+        #|    list.len(xs)
+        #|}
+        #|fn escaped_small(out: Stdout, at: u64, take_it: bool) -> u64 {
+        #|    let mut item: TwoSum = Two(note(out, 10))
+        #|    let mut touch = scoped fn(id: u64) {
+        #|        trip(at, id)
+        #|        item = One([note(out, id)])
+        #|    }
+        #|    touch(11)
+        #|    let mut sink: List[TwoSum] = list.new()
+        #|    if take_it {
+        #|        list.push(mut sink, take item)
+        #|    }
+        #|    trip(at, 12)
+        #|    list.len(sink)
+        #|}
+        #|fn main(out: Stdout) -> u64 {
+        #|    for at in 0u64 .. 8 {
+        #|        let n = match isolate(fn() -> u64 { live_fail(out, at) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=L \(at) \(n)\n")
+        #|    }
+        #|    for at in 0u64 .. 14 {
+        #|        let a = match isolate(fn() -> u64 { escaped_small(out, at, true) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=ET \(at) \(a)\n")
+        #|        let b = match isolate(fn() -> u64 { escaped_small(out, at, false) }) { Ok(Ok(v)) => v, _ => 0 }
+        #|        let _ = stdout.write(out, "=EF \(at) \(b)\n")
+        #|    }
+        #|    7
+        #|}
+        #|
+        ,
+    )
+    let mut vm = rn_vm()
+    vm.fuel = 100 * RN_FUEL
+    let ran = rn_run_in(runtime_code, take vm)
+    if ran.result != Some([7u64]) || ran.leaked != 0 {
+        fail("small live/escaped test leaves \(ran.leaked) blocks")
+    }
+    let mut seen = 0u64
+    let mut at = 0u64
+    while let Some((run, next)) = string.next_split(ran.out, at, "\n") {
+        at = next
+        if run == "" {
+            continue
+        }
+        seen += 1
+        if !vl_balanced(run) {
+            fail("unbalanced small live/escaped run: \(run)")
+        }
+    }
+    assert(seen == 8 + 28)
 }
