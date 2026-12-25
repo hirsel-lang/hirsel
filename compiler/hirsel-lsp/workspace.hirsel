@@ -87,6 +87,8 @@ pub type Provider {
     sessions: Map[String, hcompiler.check.Session],
     schema_inputs: Map[String, String],
     revision: String,
+    watch_revision: String,
+    watch_cache: Map[String, Map[String, Option[String]]],
     last_body_checks: u64,
     last_body_hits: u64,
     cached: List[CachedMember]
@@ -99,6 +101,8 @@ pub type Revision {
     inputs: Option[Inputs],
     schema_inputs: Map[String, String],
     revision: String,
+    watch_revision: String,
+    watch_cache: Map[String, Map[String, Option[String]]],
     last_body_checks: u64,
     last_body_hits: u64,
 }
@@ -109,6 +113,8 @@ pub fn keep_revision(p: Provider) -> Revision {
         inputs: clone(p.inputs),
         schema_inputs: clone(p.schema_inputs),
         revision: clone(p.revision),
+        watch_revision: clone(p.watch_revision),
+        watch_cache: clone(p.watch_cache),
         last_body_checks: p.last_body_checks,
         last_body_hits: p.last_body_hits,
     )
@@ -121,6 +127,8 @@ pub fn restore_revision(mut p: Provider, take kept: Revision) {
         inputs: take inputs,
         schema_inputs: take schema_inputs,
         revision: take revision,
+        watch_revision: take watch_revision,
+        watch_cache: take watch_cache,
         last_body_checks: checks,
         last_body_hits: hits,
     ) = take kept
@@ -128,6 +136,8 @@ pub fn restore_revision(mut p: Provider, take kept: Revision) {
     p.inputs = take inputs
     p.schema_inputs = take schema_inputs
     p.revision = take revision
+    p.watch_revision = take watch_revision
+    p.watch_cache = take watch_cache
     p.last_body_checks = checks
     p.last_body_hits = hits
 }
@@ -135,6 +145,8 @@ pub fn restore_revision(mut p: Provider, take kept: Revision) {
 /// Drops what only makes the next check faster.
 pub fn forget_work(mut p: Provider) {
     p.sessions = map.new()
+    p.watch_revision = ""
+    p.watch_cache = map.new()
 }
 
 pub fn new() -> Provider {
@@ -155,6 +167,8 @@ pub fn new() -> Provider {
         sessions: map.new(),
         schema_inputs: map.new(),
         revision: "",
+        watch_revision: "",
+        watch_cache: map.new(),
         last_body_checks: 0,
         last_body_hits: 0,
         cached: list.new(),
@@ -505,13 +519,40 @@ pub fn references_at(
     Some(take out)
 }
 
-pub fn eval_expr(
+fn watch_file_key(dir: String, inner: String) -> String {
+    "\(dir)/\(inner)"
+}
+
+fn eval_expr_in_input(
     p: Provider,
-    root_path: String,
-    abs_path: String,
+    take input: hcompiler.check.MemberInput,
     expr: String,
 ) -> Option[(String, String)] {
-    let (member, _) = abs_to_member_rel(p, root_path, abs_path)?
+    let standard: Bytes = match view p.std_capture {
+        Ok(raw) => clone(raw),
+        Error(_) => []
+    }
+    let Ok(
+        take code,
+    ) = hcompiler.pure_eval.prepare(
+        expr,
+        false,
+        Some(take input),
+        standard,
+        MAX_SOURCE_BYTES,
+    ) else {
+        return None
+    }
+    let Ok(take run) = evaluator.hook_ops.evaluate_expression(take code, 5000000, 16777216) else {
+        return None
+    }
+    let Ok(encoded) = view run.outcome else {
+        return None
+    }
+    evaluator.hook_ops.expression_value(encoded)
+}
+
+fn capture_member_input(p: Provider, member: String) -> Option[hcompiler.check.MemberInput] {
     let Some(inputs) = view p.inputs else {
         return None
     }
@@ -537,38 +578,163 @@ pub fn eval_expr(
     ) else {
         return None
     }
-    let standard: Bytes = match view p.std_capture {
-        Ok(raw) => clone(raw),
-        Error(_) => []
-    }
-    let Ok(
-        take code,
-    ) = hcompiler.pure_eval.prepare(
-        expr,
-        false,
-        Some(take input),
-        standard,
-        MAX_SOURCE_BYTES,
-    ) else {
-        return None
-    }
-    let Ok(take run) = evaluator.hook_ops.evaluate_expression(take code, 5000000, 16777216) else {
-        return None
-    }
-    let Ok(encoded) = view run.outcome else {
-        return None
-    }
-    evaluator.hook_ops.expression_value(encoded)
+    Some(take input)
 }
 
-pub fn eval_watch_expr(
+pub fn eval_expr(
     p: Provider,
     root_path: String,
     abs_path: String,
     expr: String,
+) -> Option[(String, String)] {
+    let (member, _) = abs_to_member_rel(p, root_path, abs_path)?
+    let take input = capture_member_input(p, member)?
+    eval_expr_in_input(p, take input, expr)
+}
+
+fn eval_watch_member_isolated(p: Provider, member: String, expr: String) -> Option[String] {
+    match isolate(
+        fn() -> Option[String] {
+            let take input = capture_member_input(p, clone(member))?
+            let (val, _) = eval_expr_in_input(p, take input, clone(expr))?
+            Some(" => \(val)")
+        },
+    ) {
+        Ok(Ok(take label)) => take label,
+        _ => None,
+    }
+}
+
+fn eval_watch_input_isolated(
+    p: Provider,
+    input: hcompiler.check.MemberInput,
+    expr: String,
 ) -> Option[String] {
-    let (val, _) = eval_expr(p, root_path, abs_path, expr)?
-    Some(" => \(val)")
+    match isolate(
+        fn() -> Option[String] {
+            let (val, _) = eval_expr_in_input(p, clone(input), clone(expr))?
+            Some(" => \(val)")
+        },
+    ) {
+        Ok(Ok(take label)) => take label,
+        _ => None,
+    }
+}
+
+fn watch_cached(p: Provider, file_key: String, expr: String) -> bool {
+    if p.watch_revision != p.revision {
+        return false
+    }
+    let Some(file_map) = map.get(p.watch_cache, file_key) else {
+        return false
+    }
+    option.is_some(map.get(file_map, expr))
+}
+
+fn store_watch_result(
+    mut p: Provider,
+    file_key: String,
+    expr: String,
+    take result: Option[String],
+) {
+    if p.watch_revision != p.revision {
+        p.watch_revision = clone(p.revision)
+        p.watch_cache = map.new()
+    }
+    let mut file_map = match map.remove(mut p.watch_cache, file_key) {
+        Some(take existing) => existing,
+        None => map.new(),
+    }
+    map.insert(mut file_map, clone(expr), take result)
+    map.insert(mut p.watch_cache, clone(file_key), take file_map)
+}
+
+fn next_pending_watch(p: Provider) -> Option[(String, String, String)] {
+    if option.is_none(view p.inputs) || string.is_empty(p.revision) {
+        return None
+    }
+    for member in p.workspace.members {
+        for file in member.files {
+            if !std.string.ends_with(file.path, ".hirsel") {
+                continue
+            }
+            if option.is_none(list.find_bytes(file.content, 0, b"//>")) {
+                continue
+            }
+            let file_key = watch_file_key(member.directory, file.path)
+            for w in facts.parse_watches(file.content) {
+                if !watch_cached(p, file_key, w.expr) {
+                    return Some((clone(member.directory), take file_key, clone(w.expr)))
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn has_pending_watches(p: Provider) -> bool {
+    option.is_some(next_pending_watch(p))
+}
+
+pub fn step_watch_eval(mut p: Provider) -> bool {
+    let Some((member_dir, file_key, expr)) = next_pending_watch(p) else {
+        return false
+    }
+    let result = eval_watch_member_isolated(p, member_dir, expr)
+    store_watch_result(mut p, file_key, expr, take result)
+    true
+}
+
+pub fn refresh_watches(mut p: Provider) {
+    if option.is_none(view p.inputs) || string.is_empty(p.revision) {
+        return
+    }
+    if p.watch_revision != p.revision {
+        p.watch_revision = clone(p.revision)
+        p.watch_cache = map.new()
+    }
+    let member_count = list.len(p.workspace.members)
+    for mi in 0u64 .. member_count {
+        let member_dir = clone(p.workspace.members[mi].directory)
+        let mut pending: List[(String, String)] = list.new()
+        let mut seen: Map[String, bool] = map.new()
+        for file in p.workspace.members[mi].files {
+            if !std.string.ends_with(file.path, ".hirsel") {
+                continue
+            }
+            if option.is_none(list.find_bytes(file.content, 0, b"//>")) {
+                continue
+            }
+            let file_key = watch_file_key(member_dir, file.path)
+            for w in facts.parse_watches(file.content) {
+                if watch_cached(p, file_key, w.expr) {
+                    continue
+                }
+                let dedup = "\(file_key)\n\(w.expr)"
+                if option.is_some(map.get(seen, dedup)) {
+                    continue
+                }
+                map.insert(mut seen, take dedup, true)
+                list.push(mut pending, (clone(file_key), clone(w.expr)))
+            }
+        }
+        if list.is_empty(pending) {
+            continue
+        }
+        match capture_member_input(p, clone(member_dir)) {
+            Some(take input) => {
+                for (fk, ex) in pending {
+                    let res = eval_watch_input_isolated(p, input, ex)
+                    store_watch_result(mut p, fk, ex, take res)
+                }
+            },
+            None => {
+                for (fk, ex) in pending {
+                    store_watch_result(mut p, fk, ex, None)
+                }
+            },
+        }
+    }
 }
 
 pub fn inlay_hints_in(
@@ -597,17 +763,24 @@ pub fn inlay_hints_in(
             }
         }
     }
-    if let Some(raw) = source_bytes(p, clone(root_path), clone(abs_path)) {
-        let watches = facts.parse_watches(raw)
-        for w in watches {
-            if w.end_offset >= start_offset && w.end_offset <= end_offset {
-                if let Some(
-                    take label,
-                ) = eval_watch_expr(p, clone(root_path), clone(abs_path), clone(w.expr)) {
-                    list.push(
-                        mut out,
-                        facts.InlayHintFact(offset: w.end_offset, kind: 1u8, label: take label),
-                    )
+    if !string.is_empty(p.revision) && p.watch_revision == p.revision {
+        if let Some((dir, inner)) = abs_to_member_rel(p, clone(root_path), clone(abs_path)) {
+            if let Some(file_map) = map.get(p.watch_cache, watch_file_key(dir, inner)) {
+                if let Some(raw) = source_bytes(p, clone(root_path), clone(abs_path)) {
+                    for w in facts.parse_watches(raw) {
+                        if w.end_offset >= start_offset && w.end_offset <= end_offset {
+                            if let Some(Some(label)) = map.get(file_map, w.expr) {
+                                list.push(
+                                    mut out,
+                                    facts.InlayHintFact(
+                                        offset: w.end_offset,
+                                        kind: 1u8,
+                                        label: clone(label),
+                                    ),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -690,40 +863,59 @@ pub fn document_outline_in(
     list.new()
 }
 
+pub fn semantic_tokens_range(
+    p: Provider,
+    root_path: String,
+    abs_path: String,
+    raw_text: Bytes,
+    start_offset: u64,
+    end_offset: u64,
+) -> List[facts.SemanticTokenFact] {
+    for item in p.cached {
+        if let Some(m) = current_module(item) {
+            for u in m.units {
+                let snap = snapshot_unit_path(u.name, item.is_single_root)
+                let resolved = resolve_abs_origin(
+                    clone(root_path),
+                    item.directory,
+                    item.is_single_root,
+                    snap,
+                )
+                if resolved == abs_path {
+                    if let Some((cm, chk)) = current_check(item) {
+                        return facts.semantic_tokens_checked(
+                            raw_text,
+                            cm,
+                            chk,
+                            u.start,
+                            u.len,
+                            start_offset,
+                            end_offset,
+                        )
+                    }
+                    return facts.semantic_tokens_parsed(
+                        raw_text,
+                        m,
+                        u.start,
+                        u.len,
+                        start_offset,
+                        end_offset,
+                    )
+                }
+            }
+        }
+    }
+    facts.semantic_tokens_lex(raw_text, start_offset, end_offset)
+}
+
 pub fn semantic_tokens_in(
     p: Provider,
     root_path: String,
     abs_path: String,
     raw_text: Bytes,
 ) -> List[facts.SemanticTokenFact] {
-    for item in p.cached {
-        if let Some(m) = current_module(item) {
-            for u in m.units {
-                let snap = snapshot_unit_path(u.name, item.is_single_root)
-                let resolved = if item.is_single_root {
-                    if let Some(inner) = strip_prefix_dir(snap, diagnostics.ROOT_MEMBER) {
-                        diagnostics.join_path(root_path, inner)
-                    } else {
-                        diagnostics.join_path(root_path, snap)
-                    }
-                } else {
-                    diagnostics.join_path(root_path, snap)
-                }
-                if resolved == abs_path {
-                    return facts.semantic_tokens(
-                        raw_text,
-                        Some(clone(m)),
-                        match current_check(item) {
-                            Some((_, chk)) => Some(clone(chk)),
-                            None => None
-                        },
-                        u.start,
-                    )
-                }
-            }
-        }
-    }
-    facts.semantic_tokens(raw_text, None, None, 0)
+    let n = list.len(raw_text)
+    semantic_tokens_range(p, root_path, abs_path, raw_text, 0, n)
 }
 
 pub fn prepare_rename_at(
@@ -1069,7 +1261,7 @@ fn lang7_qualified_candidates(
     }
     for f in m.functions {
         if unit_ok(f.unit)
-            && f.generics.len == 0
+            && f.name != source.syntax.NO_TOKEN
             && (!other_pkg || f.visibility == source.syntax.PUBLIC) {
             try_q(tok_text_ws(m, f.name), mut best_dist, mut scored, mut seen)
         }
