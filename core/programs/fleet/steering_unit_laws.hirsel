@@ -1,0 +1,168 @@
+type MockDnsScript: send = ReplyOk(u16, String) | DropReply
+
+fn serve_mock_dns(
+    take from: Receiver[certs.DnsExchange],
+    take steps: Receiver[MockDnsScript],
+) waits {
+    while let Ok(take x) = channel.receive(from) {
+        let Ok(step) = channel.receive(steps) else {
+            return
+        }
+        match take step {
+            ReplyOk(status, body) => {
+                let _ = channel.send(
+                    x.reply,
+                    Replied(certs.Reply(
+                        status,
+                        nonce: None,
+                        location: None,
+                        retry_after_ms: None,
+                        body: string.into_bytes(take body),
+                    )),
+                )
+            },
+            DropReply => (),
+        }
+    }
+}
+
+fn mock_r53_provider(to: Sender[certs.DnsExchange], clock: Clock) -> certs.AddressDnsProvider {
+    let key = result.unwrap(secret.seal(b"steering-unit-secret-key", "kdf"))
+    let api: certs.DnsApi = Route53(dns_route53.Provider(
+        hosted_zone: "ZUNIT",
+        credentials: std.cred.Credentials(
+            access_key_id: "AKIDUNIT",
+            secret: take key,
+            session_token: "",
+            expires_ns: 18446744073709551615u64,
+        ),
+        ttl: 60u32,
+        poll_ms: 20u64,
+    ))
+    result.unwrap(certs.address_provider(take api, "example.org", channel.sender(to), clock))
+}
+
+fn mock_state(clock: Clock, random: Random, to: Sender[certs.DnsExchange]) -> State waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 16777216u64, store.default_settings()),
+    ))
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let intents = result.unwrap(declare(mut decl))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    let provider = mock_r53_provider(to, clock)
+    let edges: List[Edge] = [Edge(node: 1u64, addresses: [V4(203u8, 0u8, 113u8, 9u8)])]
+    result.unwrap(attach(db, take intents, "edge.example.org", take provider, take edges, 500u64))
+}
+
+const EMPTY_LIST_XML: String =
+    "<ListResourceRecordSetsResponse><ResourceRecordSets></ResourceRecordSets></ListResourceRecordSetsResponse>"
+
+const PRESENT_LIST_XML: String =
+    "<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>edge.example.org.</Name><Type>A</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>203.0.113.9</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"
+
+const CHANGE_C1_XML: String =
+    "<ChangeResourceRecordSetsResponse><ChangeInfo><Id>/change/C1</Id><Status>PENDING</Status></ChangeInfo></ChangeResourceRecordSetsResponse>"
+
+@test
+fn steering_reply_lost_count_wait_and_settled() -> Result[(), ()] {
+    assert(reply_lost(Unanswered))
+    assert(reply_lost(Overdue))
+    assert(reply_lost(Garbled))
+    assert(!reply_lost(Unreached))
+    let (clk, take hand) = provide.clock(1000u64, 5000u64)
+    let mut h = take hand
+    let mut waited = 0u64
+    let began = std.clock.boot_ns(clk)
+    clock.advance_to_with_boot(mut h, began + 300u64, began + 300u64)
+    count_wait(mut waited, clk, began)
+    assert(waited == 300u64)
+    count_wait(mut waited, clk, began + 9000u64)
+    assert(waited == 300u64)
+    let _ = take h
+    Ok(())
+}
+
+@test
+fn steering_steer_covers_publish_withdraw_absent_and_errors(
+    tasks: Tasks,
+    random: Random,
+) -> Result[(), ()] waits {
+    let (clock, take hand) = provide.clock(1000u64, 10000u64)
+    let mut clk_hand = take hand
+    let (to, from): (Sender[certs.DnsExchange], Receiver[certs.DnsExchange]) = channel.new(4u64)
+    let (steps_tx, steps_rx): (Sender[MockDnsScript], Receiver[MockDnsScript]) = channel.new(16u64)
+    let mock = task.spawn(tasks, bytes 262144u64, take from, take steps_rx, serve_mock_dns)
+    let mut s = mock_state(clock, random, channel.sender(to))
+    let ip = V4(203u8, 0u8, 113u8, 9u8)
+    assert(!settled(mut s, ip, 1000u64))
+    assert(!settled(mut s, ip, 1000u64 + 499u64 * 1000000u64))
+    assert(settled(mut s, ip, 1000u64 + 500u64 * 1000000u64))
+    assert(!settled(mut s, ip, 1000u64 + 500u64 * 1000000u64))
+    see(mut s.known, 1u64, Sent(ip, certs.Route53Change("C0")))
+    let _ = channel.send(steps_tx, ReplyOk(200u16, EMPTY_LIST_XML))
+    let _ = channel.send(steps_tx, ReplyOk(200u16, CHANGE_C1_XML))
+    assert(steer(mut s, 0u64, true))
+    assert(map.get(s.known, 1u64) == None)
+    assert(map.len(s.settling) == 0u64)
+    let Published = status(s, 1u64) else {
+        fail("steer publish did not report Published")
+    }
+    let _ = channel.send(steps_tx, ReplyOk(200u16, PRESENT_LIST_XML))
+    let _ = channel.send(steps_tx, ReplyOk(200u16, CHANGE_C1_XML))
+    assert(steer(mut s, 0u64, false))
+    let Withdrawn = status(s, 1u64) else {
+        fail("steer withdraw did not report Withdrawn")
+    }
+    let Some(Seen(sent_steps)) = map.get(s.known, 1u64) else {
+        fail("steer withdraw did not record Sent change")
+    }
+    assert(
+        list.len(sent_steps) == 1u64
+            && sent_steps[0] == AddressDrain(ip, step: Awaiting(certs.Route53Change("C1"))),
+    )
+    let _ = map.remove(mut s.known, 1u64)
+    let _ = channel.send(steps_tx, ReplyOk(200u16, EMPTY_LIST_XML))
+    assert(steer(mut s, 0u64, false))
+    assert(map.get(s.known, 1u64) == None)
+    let Withdrawn = status(s, 1u64) else {
+        fail("steer withdraw on absent record did not report Withdrawn")
+    }
+    let _ = channel.send(steps_tx, ReplyOk(200u16, PRESENT_LIST_XML))
+    let _ = channel.send(steps_tx, DropReply)
+    assert(!steer(mut s, 0u64, false))
+    let WithdrawFailed(Unanswered) = status(s, 1u64) else {
+        fail("steer lost reply did not report WithdrawFailed(Unanswered)")
+    }
+    let Some(Seen(lost_steps)) = map.get(s.known, 1u64) else {
+        fail("steer lost reply did not record Lost(ip)")
+    }
+    assert(list.len(lost_steps) == 1u64 && lost_steps[0] == AddressDrain(ip, step: Started))
+    let _ = map.remove(mut s.known, 1u64)
+    let _ = channel.send(
+        steps_tx,
+        ReplyOk(503u16, "<Error><Code>ServiceUnavailable</Code></Error>"),
+    )
+    assert(!steer(mut s, 0u64, false))
+    let WithdrawFailed(w_err) = status(s, 1u64) else {
+        fail("steer refused withdraw did not report WithdrawFailed")
+    }
+    assert(!reply_lost(w_err))
+    assert(map.get(s.known, 1u64) == None)
+    let _ = channel.send(
+        steps_tx,
+        ReplyOk(503u16, "<Error><Code>ServiceUnavailable</Code></Error>"),
+    )
+    assert(!steer(mut s, 0u64, true))
+    let PublishFailed(p_err) = status(s, 1u64) else {
+        fail("steer failed publish did not report PublishFailed")
+    }
+    assert(!reply_lost(p_err))
+    let _ = take_waited(mut s)
+    assert(take_waited(mut s) == 0u64)
+    let _ = take clk_hand
+    let _ = task.cancel_join(take mock)
+    Ok(())
+}

@@ -532,27 +532,55 @@ fn sm1_snap(p: SimPlace) -> ScaleSm1State {
     )
 }
 
-type Sm1Count {
-    attempted: u64,
-    rows: u64
+type Sm1Entry {
+    ev: ScaleSm1Event,
+    acts: List[fleet_kernel.move_kernel.Action],
+    snap: ScaleSm1State
 }
 
-// Count every transition, including those the sample or the row cap omits.
+type Sm1Ring {
+    attempted: u64,
+    head: u64,
+    entries: List[Sm1Entry]
+}
+
+fn new_sm1_ring() -> Sm1Ring {
+    Sm1Ring(attempted: 0u64, head: 0u64, entries: list.with_capacity(SM1_ROW_CAP))
+}
+
 fn record_sm1(
-    mut capture: Option[
-        std.sim.trace.Tape[ScaleSm1Event, fleet_kernel.move_kernel.Action, ScaleSm1State],
-    ],
+    mut ring: Sm1Ring,
     ev: ScaleSm1Event,
     acts: List[fleet_kernel.move_kernel.Action],
     p: SimPlace,
-    sampled: bool,
-    mut count: Sm1Count,
 ) {
-    count.attempted += 1
-    if sampled && count.rows < SM1_ROW_CAP {
-        result.unwrap(std.sim.trace.record(mut capture, ev, acts, sm1_snap(p)))
-        count.rows += 1
+    ring.attempted += 1
+    let entry = Sm1Entry(ev, acts: clone(acts), snap: sm1_snap(p))
+    if list.len(ring.entries) < SM1_ROW_CAP {
+        list.push(mut ring.entries, take entry)
+    } else {
+        let _ = list.set(mut ring.entries, ring.head, take entry)
+        ring.head = (ring.head + 1u64) % SM1_ROW_CAP
     }
+}
+
+fn flush_sm1_ring(
+    mut capture: Option[
+        std.sim.trace.Tape[ScaleSm1Event, fleet_kernel.move_kernel.Action, ScaleSm1State],
+    ],
+    ring: Sm1Ring,
+) -> u64 {
+    let n = list.len(ring.entries)
+    let start = if n == SM1_ROW_CAP {
+        ring.head
+    } else {
+        0u64
+    }
+    for i in 0 .. n {
+        let entry = ring.entries[(start + i) % n]
+        result.unwrap(std.sim.trace.record(mut capture, entry.ev, entry.acts, entry.snap))
+    }
+    n
 }
 
 /// Identifies the whole script in SM1 traces. Replay from the report's `script`.
@@ -829,7 +857,8 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
     let mut capture: Option[
         std.sim.trace.Tape[ScaleSm1Event, fleet_kernel.move_kernel.Action, ScaleSm1State],
     ] = Some(result.unwrap(std.sim.trace.start(seed)))
-    let mut sm1 = Sm1Count(attempted: 0, rows: 0)
+    let mut sm1 = new_sm1_ring()
+    let mut fault_plan = std.sim.world.plan_from(cfg.script, 1u64)
     let no_acts: List[fleet_kernel.move_kernel.Action] = list.new()
     let mut moves_completed: u64 = 0u64
     let mut stale_races_blocked: u64 = 0u64
@@ -944,14 +973,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             auth_b.attempt.lo,
             option.unwrap(auth_b.expect),
         )
-        record_sm1(
-            mut capture,
-            EvMoveAuth(places[p_idx].place_id, target_b),
-            acts1,
-            places[p_idx],
-            true,
-            mut sm1,
-        )
+        record_sm1(mut sm1, EvMoveAuth(places[p_idx].place_id, target_b), acts1, places[p_idx])
         std.sim.message.send(
             mut msg_q,
             std.sim.message.Message(
@@ -988,22 +1010,13 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             auth_c.attempt.lo,
             option.unwrap(auth_c.expect),
         )
-        record_sm1(
-            mut capture,
-            EvRecoveryAuth(places[p_idx].place_id, target_c),
-            acts2,
-            places[p_idx],
-            true,
-            mut sm1,
-        )
+        record_sm1(mut sm1, EvRecoveryAuth(places[p_idx].place_id, target_c), acts2, places[p_idx])
         let head_c = result.unwrap(step_cas(mut places[p_idx], auth_c, mut checks))
         record_sm1(
-            mut capture,
+            mut sm1,
             EvCasWon(places[p_idx].place_id, head_c.pair.epoch),
             no_acts,
             places[p_idx],
-            true,
-            mut sm1,
         )
         let _ = step_place(
             mut places[p_idx],
@@ -1016,14 +1029,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             || list.len(places[p_idx].state.open_permits) != 0 {
             fail("scale_sim: lost-H read-only settlement failed")
         }
-        record_sm1(
-            mut capture,
-            EvSettle(places[p_idx].place_id),
-            acts4,
-            places[p_idx],
-            true,
-            mut sm1,
-        )
+        record_sm1(mut sm1, EvSettle(places[p_idx].place_id), acts4, places[p_idx])
         lost_h_settled += 1u64
         moves_completed += 1u64
         std.sim.message.fire(mut msg_q, take hold_ev)
@@ -1036,12 +1042,10 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
         if let Error(_) = step_cas(mut places[bp], b_cmd, mut checks) {
             stale_races_blocked += 1u64
             record_sm1(
-                mut capture,
+                mut sm1,
                 EvCasSuperseded(places[bp].place_id, b_cmd.attempt.lo),
                 no_acts,
                 places[bp],
-                true,
-                mut sm1,
             )
         } else {
             fail("scale_sim VIOLATION: delayed held A->B move stole newer epoch from C")
@@ -1085,14 +1089,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
         let inc = places[idx].state.incumbent_node
         let head = places[idx].reg.head
         let acts_t = step_place(mut places[idx], ControllerTakeover(2u64, inc, head), mut checks)
-        record_sm1(
-            mut capture,
-            EvControllerKill(places[idx].place_id),
-            acts_t,
-            places[idx],
-            idx < 4,
-            mut sm1,
-        )
+        record_sm1(mut sm1, EvControllerKill(places[idx].place_id), acts_t, places[idx])
     }
     for idx in 0 .. cfg.places {
         if idx % 2 == 0 {
@@ -1113,11 +1110,39 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
                 fail("scale_sim VIOLATION: move not refused while scoped takeover barrier pending")
             }
             barrier_blocks += 1u64
+            if std.sim.world.pick(mut fault_plan, 4u64) == 0u64 {
+                let next_ep = places[idx].state.controller_epoch + 1u64
+                let _ = step_place(mut places[idx], Crash, mut checks)
+                let _ = step_place(mut places[idx], Restart, mut checks)
+                let nested_acts = step_place(
+                    mut places[idx],
+                    ControllerTakeover(next_ep, inc, head),
+                    mut checks,
+                )
+                record_sm1(
+                    mut sm1,
+                    EvControllerKill(places[idx].place_id),
+                    nested_acts,
+                    places[idx],
+                )
+                controller_kills += 1u64
+                let nested_try = step_place(
+                    mut places[idx],
+                    RequestMove(tgt, 1u64, 4u64, 1u64),
+                    mut checks,
+                )
+                if !has_move_refused(nested_try) {
+                    fail(
+                        "scale_sim VIOLATION: move not refused after nested takeover during BarrierPending",
+                    )
+                }
+                barrier_blocks += 1u64
+            }
         }
     }
     for idx in 0 .. cfg.places {
-        if let BarrierPending(_, _) = places[idx].state.barrier {
-            let _ = step_place(mut places[idx], Timeout(BarrierWindow(2u64)), mut checks)
+        if let BarrierPending(b_ep, _) = places[idx].state.barrier {
+            let _ = step_place(mut places[idx], Timeout(BarrierWindow(b_ep)), mut checks)
         }
         if let Some(auth) = places[idx].in_flight_attempt {
             let _ = step_cas(mut places[idx], auth, mut checks)
@@ -1152,7 +1177,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             DisruptionFreeze(disruption.trip(trip) != None),
             mut checks,
         )
-        record_sm1(mut capture, EvZoneFreeze(true), acts_f, places[idx], idx == 0, mut sm1)
+        record_sm1(mut sm1, EvZoneFreeze(true), acts_f, places[idx])
         if idx < 32u64 {
             let inc = places[idx].state.incumbent_node
             let tgt = pick_healthy_target(mut plan, hosts, inc, inc)
@@ -1208,7 +1233,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             DisruptionFreeze(disruption.trip(healed) != None),
             mut checks,
         )
-        record_sm1(mut capture, EvZoneFreeze(false), acts_u, places[idx], idx == 0, mut sm1)
+        record_sm1(mut sm1, EvZoneFreeze(false), acts_u, places[idx])
     }
     host.sleep_until(clk_world, 1050 * NS_PER_MS)
     let chal_send = std.clock.boot_ns(clk_challenger)
@@ -1351,6 +1376,24 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             }
             let inc = places[p_idx].state.incumbent_node
             let tgt = pick_healthy_target(mut plan, hosts, inc, inc)
+            let op = std.sim.world.pick(mut fault_plan, 10u64)
+            if op == 1u64 {
+                let acts_f = step_place(mut places[p_idx], DisruptionFreeze(true), mut checks)
+                record_sm1(mut sm1, EvZoneFreeze(true), acts_f, places[p_idx])
+                let gen = places[p_idx].state.desired_generation + 1u64
+                let refused = step_place(
+                    mut places[p_idx],
+                    RequestMove(tgt, 1u64, gen, (p_idx % NUM_ZONES) + 1u64),
+                    mut checks,
+                )
+                if !has_move_refused(refused) || find_claim_action(refused) != None {
+                    fail("scale_sim VIOLATION: steady move authorized during seeded freeze pulse")
+                }
+                freeze_blocks += 1u64
+                let acts_u = step_place(mut places[p_idx], DisruptionFreeze(false), mut checks)
+                record_sm1(mut sm1, EvZoneFreeze(false), acts_u, places[p_idx])
+                continue
+            }
             let gen = places[p_idx].state.desired_generation + 1u64
             let _ = step_place(mut places[p_idx], DesiredEdit(tgt, gen), mut checks)
             let domain = (p_idx % NUM_ZONES) + 1u64
@@ -1367,20 +1410,53 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
                 auth.attempt.lo,
                 option.unwrap(auth.expect),
             )
+            if op == 0u64 {
+                let pre_cas = std.sim.world.pick(mut fault_plan, 2u64) == 0u64
+                if pre_cas {
+                    let _ = result.unwrap(step_cas(mut places[p_idx], auth, mut checks))
+                }
+                let next_ep = places[p_idx].state.controller_epoch + 1u64
+                let _ = step_place(mut places[p_idx], Crash, mut checks)
+                let _ = step_place(mut places[p_idx], Restart, mut checks)
+                let head = places[p_idx].reg.head
+                let acts_k = step_place(
+                    mut places[p_idx],
+                    ControllerTakeover(next_ep, inc, head),
+                    mut checks,
+                )
+                record_sm1(mut sm1, EvControllerKill(places[p_idx].place_id), acts_k, places[p_idx])
+                controller_kills += 1u64
+                if let BarrierPending(b_ep, _) = places[p_idx].state.barrier {
+                    let blocked = step_place(
+                        mut places[p_idx],
+                        RequestMove(tgt, 1u64, gen + 1u64, domain),
+                        mut checks,
+                    )
+                    if !has_move_refused(blocked) {
+                        fail("scale_sim VIOLATION: steady takeover did not enforce barrier")
+                    }
+                    barrier_blocks += 1u64
+                    let _ = step_place(mut places[p_idx], Timeout(BarrierWindow(b_ep)), mut checks)
+                }
+                if !pre_cas {
+                    let _ = step_cas(mut places[p_idx], auth, mut checks)
+                }
+                let final_head = places[p_idx].reg.head
+                let acts_s = step_place(mut places[p_idx], HeadRead(final_head), mut checks)
+                if list.len(places[p_idx].state.open_permits) != 0 {
+                    fail("scale_sim: steady-state takeover failed to settle open permit")
+                }
+                record_sm1(mut sm1, EvSettle(places[p_idx].place_id), acts_s, places[p_idx])
+                moves_completed += 1u64
+                continue
+            }
             let h_new = result.unwrap(step_cas(mut places[p_idx], auth, mut checks))
             let acts_s = step_place(mut places[p_idx], HeadRead(h_new), mut checks)
             if places[p_idx].state.incumbent_node != tgt
                 || list.len(places[p_idx].state.open_permits) != 0 {
                 fail("scale_sim: steady-state move failed to converge")
             }
-            record_sm1(
-                mut capture,
-                EvSettle(places[p_idx].place_id),
-                acts_s,
-                places[p_idx],
-                round == 0 && p_idx < 8,
-                mut sm1,
-            )
+            record_sm1(mut sm1, EvSettle(places[p_idx].place_id), acts_s, places[p_idx])
             moves_completed += 1u64
         }
     }
@@ -1428,6 +1504,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             fail("scale_sim end invariant: Directory[K] key has term 0")
         }
     }
+    let flushed = flush_sm1_ring(mut capture, sm1)
     let Some(tape) = capture else {
         fail("scale_sim: SM1 tape missing")
     }
@@ -1457,7 +1534,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             lines += 1u64
         },
     )
-    if lines == 0 || lines != sm1.rows {
+    if lines == 0 || lines != flushed {
         fail("scale_sim SM1 NDJSON row count mismatch")
     }
     region r_itf {

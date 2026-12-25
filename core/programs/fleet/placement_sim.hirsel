@@ -34,17 +34,12 @@ fn worker_event(
     host: u64,
     take event: compute.worker.Event[u64, u64],
 ) -> List[compute.worker.Action[u64, u64]] {
-    let input: Option[RecoveryInput] = if let Some(_) = world.audit {
-        Some(WorkerInput(host, clone(event)))
-    } else {
-        None
-    }
     let worker = option.unwrap(map.remove(mut world.workers, host))
     world.occupied -= compute.worker.occupied(worker)
-    let (next, actions) = compute.worker.step(take worker, take event)
+    let (next, actions) = compute.worker.step(take worker, clone(event))
     world.occupied += compute.worker.occupied(next)
     if let Some(mut audit) = world.audit {
-        audit_worker(mut audit, option.unwrap(take input), next, actions)
+        audit_worker(mut audit, host, event, next, actions)
     }
     map.insert(mut world.workers, host, take next)
     take actions
@@ -55,15 +50,10 @@ fn desk_event(
     desk: u64,
     take event: compute.desk.Event[u64, u64],
 ) -> List[compute.desk.Action[u64, u64]] {
-    let input: Option[RecoveryInput] = if let Some(_) = world.audit {
-        Some(DeskInput(desk, clone(event)))
-    } else {
-        None
-    }
     let state = option.unwrap(map.remove(mut world.desks, desk))
-    let (next, actions) = compute.desk.step(take state, take event)
+    let (next, actions) = compute.desk.step(take state, clone(event))
     if let Some(mut audit) = world.audit {
-        audit_desk(mut audit, option.unwrap(take input), actions)
+        audit_desk(mut audit, desk, event, actions)
     }
     map.insert(mut world.desks, desk, take next)
     take actions
@@ -665,7 +655,13 @@ fn started(
 }
 
 fn trial(cfg: Config, script: std.sim.world.Script) -> Trial {
-    let mut world = new_world(cfg.workers, cfg.per_worker, cfg.dispatchers, false, None)
+    let mut world = new_world(
+        cfg.workers,
+        cfg.per_worker,
+        cfg.dispatchers,
+        false,
+        Some(new_audit(FaultPrefix(duplicate_offers: 0, original_create: LostCreate), false)),
+    )
     let capacity = cfg.workers * cfg.per_worker
     let mut q: Queue[Event] = Queue(times: heap.new(), events: map.new(), sequence: 0)
     if let Burst = cfg.workload {
@@ -882,17 +878,45 @@ pub type RecoveryFailure: codec {
     oldest_pending_obligation: Option[ReofferObligation]
 }
 
+type HostAudit {
+    run: u64,
+    serial: u64,
+    live: std.set.Set[compute.protocol.Credit[u64, u64]],
+    children: std.set.Set[compute.protocol.Checkout[u64, u64]],
+    started: std.set.Set[compute.protocol.Checkout[u64, u64]]
+}
+
 type RecoveryAudit {
     prefix: FaultPrefix,
     step: u64,
     now: u64,
     pending: Option[ReofferObligation],
-    run: u64,
-    serial: u64,
-    live: Option[compute.protocol.Credit[u64, u64]],
-    granted: std.set.Set[compute.protocol.Credit[u64, u64]],
-    child: Option[compute.protocol.Checkout[u64, u64]],
-    started: bool
+    single_slot: bool,
+    hosts: Map[u64, HostAudit],
+    granted: std.set.Set[compute.protocol.Credit[u64, u64]]
+}
+
+fn new_audit(take prefix: FaultPrefix, single_slot: bool) -> RecoveryAudit {
+    RecoveryAudit(
+        prefix: take prefix,
+        step: 0,
+        now: 0,
+        pending: None,
+        single_slot,
+        hosts: map.new(),
+        granted: std.set.new(),
+    )
+}
+
+fn host_live_contains(
+    audit: RecoveryAudit,
+    host: u64,
+    credit: compute.protocol.Credit[u64, u64],
+) -> bool {
+    match map.get(audit.hosts, host) {
+        Some(h) => std.set.contains(h.live, credit),
+        None => false,
+    }
 }
 
 fn recovery_failure(
@@ -927,116 +951,163 @@ fn safety_failure(audit: RecoveryAudit, take reason: String, input: RecoveryInpu
 
 fn audit_worker(
     mut audit: RecoveryAudit,
-    input: RecoveryInput,
+    host: u64,
+    event: compute.worker.Event[u64, u64],
     next: compute.worker.State[u64, u64],
     actions: List[compute.worker.Action[u64, u64]],
 ) {
     audit.step += 1
-    let observed: RecoveryInput = clone(input)
-    let WorkerInput(_, event) = take observed else {
-        fail("expected worker input")
+    let mut h = match map.remove(mut audit.hosts, host) {
+        Some(take existing) => take existing,
+        None => HostAudit(
+            run: RUN,
+            serial: 0,
+            live: std.set.new(),
+            children: std.set.new(),
+            started: std.set.new(),
+        ),
     }
     match event {
         Restart(prior, successor) => {
-            if prior == audit.run && successor != prior {
-                audit.run = successor
-                audit.serial = 0
+            if prior == h.run && successor != prior {
+                h.run = successor
+                h.serial = 0
             }
         },
         CustodyEmpty(_, _) => {
-            audit.child = None
-            audit.started = false
+            h.children = std.set.new()
+            h.started = std.set.new()
         },
         Retire(checkout) => {
-            if checkout.credit.run == audit.run && audit.child == Some(checkout) {
-                audit.child = None
-                audit.started = false
+            if checkout.credit.run == h.run && std.set.remove(mut h.children, checkout) {
+                let _ = std.set.remove(mut h.started, checkout)
             }
         },
         _ => (),
     }
-    let before = audit.live
+    let mut dropped: List[compute.protocol.Credit[u64, u64]] = list.new()
     for action in actions {
         match action {
             DropOffer(_, credit) => {
-                if audit.live != Some(credit) {
-                    safety_failure(audit, "withdrawal did not name the live credit", input)
+                if !std.set.remove(mut h.live, credit) {
+                    safety_failure(
+                        audit,
+                        "withdrawal did not name the live credit",
+                        WorkerInput(host, clone(event)),
+                    )
                 }
-                audit.live = None
+                list.push(mut dropped, credit)
             },
             Offer(_, offer) => {
                 let credit = offer.credit
-                if audit.live != None
-                    || audit.child != None
-                    || credit.host != 0
-                    || credit.run != audit.run
-                    || credit.serial <= audit.serial {
+                let single_conflict = audit.single_slot
+                    && (std.set.len(h.live) != 0 || std.set.len(h.children) != 0)
+                if single_conflict
+                    || credit.host != host
+                    || credit.run != h.run
+                    || credit.serial <= h.serial
+                    || !std.set.insert(mut h.live, credit) {
                     safety_failure(
                         audit,
                         "mint duplicated an ordinal or offered an unavailable slot",
-                        input,
+                        WorkerInput(host, clone(event)),
                     )
                 }
-                audit.serial = credit.serial
-                audit.live = Some(credit)
+                h.serial = credit.serial
             },
             Launch(checkout, _) => {
                 let credit = checkout.credit
-                if before != Some(credit)
-                    || audit.live != None
-                    || audit.child != None
-                    || !std.set.contains(audit.granted, credit) {
-                    safety_failure(audit, "launch reused a spent or withdrawn grant", input)
+                let single_conflict = audit.single_slot && std.set.len(h.children) != 0
+                if single_conflict
+                    || !list.contains(dropped, credit)
+                    || std.set.contains(h.live, credit)
+                    || !std.set.contains(audit.granted, credit)
+                    || !std.set.insert(mut h.children, checkout) {
+                    safety_failure(
+                        audit,
+                        "launch reused a spent or withdrawn grant",
+                        WorkerInput(host, clone(event)),
+                    )
                 }
-                audit.child = Some(checkout)
             },
             Redeemed(Admitted(checkout, _)) => {
-                if audit.child != Some(checkout) || audit.started {
-                    safety_failure(audit, "create admitted more than once", input)
+                if !std.set.contains(h.children, checkout)
+                    || !std.set.insert(mut h.started, checkout) {
+                    safety_failure(
+                        audit,
+                        "create admitted more than once",
+                        WorkerInput(host, clone(event)),
+                    )
                 }
                 if let Started(receipt) = event {
                     if receipt != checkout {
-                        safety_failure(audit, "create admitted without its launcher receipt", input)
+                        safety_failure(
+                            audit,
+                            "create admitted without its launcher receipt",
+                            WorkerInput(host, clone(event)),
+                        )
                     }
                 } else {
-                    safety_failure(audit, "create admitted without a launcher receipt", input)
+                    safety_failure(
+                        audit,
+                        "create admitted without a launcher receipt",
+                        WorkerInput(host, clone(event)),
+                    )
                 }
-                audit.started = true
             },
-            ActivateUser(
-                _,
-            ) => safety_failure(audit, "pure child emitted an explicit activation", input),
+            ActivateUser(_) => {
+                safety_failure(
+                    audit,
+                    "pure child emitted an explicit activation",
+                    WorkerInput(host, clone(event)),
+                )
+            },
             _ => (),
         }
     }
-    let occupied = if audit.child == None {
-        0u64
-    } else {
-        1u64
+    let occupied = std.set.len(h.children)
+    if compute.worker.occupied(next) != occupied {
+        safety_failure(
+            audit,
+            "slot custody or resource accounting diverged",
+            WorkerInput(host, clone(event)),
+        )
     }
-    let mut available = if occupied != 0 || audit.live != None {
-        all_resources(0)
-    } else {
-        all_resources(1)
+    if audit.single_slot {
+        let mut available = if occupied != 0 || std.set.len(h.live) != 0 {
+            all_resources(0)
+        } else {
+            all_resources(1)
+        }
+        if std.set.len(h.started) != 0 {
+            available.starts = 1
+        }
+        if compute.worker.available(next) != available {
+            safety_failure(
+                audit,
+                "slot custody or resource accounting diverged",
+                WorkerInput(host, clone(event)),
+            )
+        }
     }
-    if audit.started {
-        available.starts = 1
-    }
-    if compute.worker.occupied(next) != occupied || compute.worker.available(next) != available {
-        safety_failure(audit, "slot custody or resource accounting diverged", input)
-    }
+    map.insert(mut audit.hosts, host, take h)
 }
 
 fn audit_desk(
     mut audit: RecoveryAudit,
-    input: RecoveryInput,
+    desk: u64,
+    event: compute.desk.Event[u64, u64],
     actions: List[compute.desk.Action[u64, u64]],
 ) {
     audit.step += 1
     for action in actions {
         if let Grant(_, credit) = action {
             if !std.set.insert(mut audit.granted, credit) {
-                safety_failure(audit, "desk granted the same credit twice", input)
+                safety_failure(
+                    audit,
+                    "desk granted the same credit twice",
+                    DeskInput(desk, clone(event)),
+                )
             }
         }
     }
@@ -1083,18 +1154,7 @@ pub type FaultPrefix: codec {
 }
 
 fn recover_desk(prefix: FaultPrefix, suppress_reoffer: bool) -> Result[Recovery, RecoveryFailure] {
-    let initial_audit = RecoveryAudit(
-        prefix: clone(prefix),
-        step: 0,
-        now: 0,
-        pending: None,
-        run: RUN,
-        serial: 0,
-        live: None,
-        granted: std.set.new(),
-        child: None,
-        started: false,
-    )
+    let initial_audit = new_audit(clone(prefix), true)
     let mut world = new_world(1, 1, 1, true, Some(take initial_audit))
     let a_grant = option.unwrap(pop(mut world, PRIMARY, 1, 0, 1, 0))
     for _ in 0 .. prefix.duplicate_offers {
@@ -1205,7 +1265,9 @@ fn recover_desk(prefix: FaultPrefix, suppress_reoffer: bool) -> Result[Recovery,
                 for reply in replies {
                     if let Grant(ask, fresh) = reply {
                         let audit: RecoveryAudit = option.unwrap(clone(world.audit))
-                        if ask != demand || audit.live != Some(fresh) || fresh == a_grant {
+                        if ask != demand
+                            || !host_live_contains(audit, 0u64, fresh)
+                            || fresh == a_grant {
                             safety_failure(
                                 audit,
                                 "reoffer grant did not name the live replacement",
@@ -1288,7 +1350,15 @@ pub fn require_reoffer(take outcome: Result[Recovery, RecoveryFailure]) -> Recov
 }
 
 fn mixed_classes() -> Trial {
-    let mut world = World(workers: map.new(), desks: map.new(), occupied: 0, audit: None)
+    let mut world = World(
+        workers: map.new(),
+        desks: map.new(),
+        occupied: 0,
+        audit: Some(new_audit(
+            FaultPrefix(duplicate_offers: 0, original_create: LostCreate),
+            false,
+        )),
+    )
     let desk_cfg = compute.desk.Config(
         session: 1,
         workers: 3,

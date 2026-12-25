@@ -1,0 +1,404 @@
+type UnixPairMsg: send = FromClient(Bytes) | CloseClient
+
+fn encode_launcher_req(req: platform.launcher.Request) -> Bytes {
+    let co: std.codec.Codec[platform.launcher.Request] = std.codec.of()
+    let mut body: Bytes = list.new()
+    result.unwrap(std.codec.encode(co, mut body, req))
+    let mut wire: Bytes = list.with_capacity(4u64 + list.len(body))
+    std.codec.put_u32(mut wire, int.narrow(list.len(body)))
+    for b in body {
+        list.push(mut wire, b)
+    }
+    take wire
+}
+
+fn decode_launcher_events(raw: Bytes) -> List[platform.launcher.Event] {
+    let co: std.codec.Codec[platform.launcher.Event] = std.codec.of()
+    let mut out: List[platform.launcher.Event] = list.new()
+    let mut pos = 0u64
+    while pos < list.len(raw) {
+        assert(pos + 4u64 <= list.len(raw))
+        let n: u64 = int.widen(result.unwrap(std.codec.take_u32(raw, mut pos)))
+        assert(pos + n <= list.len(raw))
+        let ev = result.unwrap(std.codec.decode(co, list.slice(raw, pos, pos + n)))
+        list.push(mut out, take ev)
+        pos += n
+    }
+    take out
+}
+
+type MockLauncherNet: send {
+    port: Served[NetOp],
+    inbound: Bytes,
+    events_tx: Sender[Bytes],
+    journal_tx: Sender[Bytes]
+}
+
+fn serve_joined_net(take state: MockLauncherNet) waits {
+    let MockLauncherNet(port: take p, inbound, events_tx, journal_tx) = take state
+    let mut port = take p
+    let mut launcher_pos = 0u64
+    let mut launcher_written: Bytes = list.new()
+    let mut journal_written: Bytes = list.new()
+    let mut journal_sent = false
+    let mut launcher_sent = false
+    while let Some(take call) = provide.next(mut port) {
+        let mut c = take call
+        match provide.net_op(c) {
+            ListenUnix(..) => {
+                let _ = provide.reply(mut port, take c, provide.net_reply(UnixListening(1u64)))
+            },
+            AcceptUnix(..) => {
+                let _ = provide.reply(mut port, take c, provide.net_reply(UnixSocket(2u64)))
+            },
+            ConnectUnix(..) => {
+                let _ = provide.reply(mut port, take c, provide.net_reply(UnixSocket(3u64)))
+            },
+            Recv(socket: 2u64, room, max) => {
+                let left = list.len(inbound) - launcher_pos
+                let n = order.min(order.min(room, max), left)
+                if n > 0u64 {
+                    let _ = provide.fill(
+                        mut port,
+                        mut c,
+                        list.slice(inbound, launcher_pos, launcher_pos + n),
+                    )
+                    launcher_pos += n
+                }
+                let _ = provide.reply(mut port, take c, provide.net_reply(Count(n)))
+            },
+            Send(socket: 2u64, prefix, tail) => {
+                let mut chunk: Bytes = list.with_capacity(prefix + tail)
+                provide.payload(c, 1u64, mut chunk)
+                provide.payload(c, 2u64, mut chunk)
+                let sent = list.len(chunk)
+                list.append(mut launcher_written, chunk)
+                let _ = provide.reply(mut port, take c, provide.net_reply(Count(sent)))
+            },
+            Recv(socket: 3u64, ..) => {
+                let _ = provide.reply(mut port, take c, provide.net_reply(Count(0u64)))
+            },
+            Send(socket: 3u64, prefix, tail) => {
+                let mut chunk: Bytes = list.with_capacity(prefix + tail)
+                provide.payload(c, 1u64, mut chunk)
+                provide.payload(c, 2u64, mut chunk)
+                let sent = list.len(chunk)
+                list.append(mut journal_written, chunk)
+                if !journal_sent && list.len(journal_written) >= 8u64 {
+                    journal_sent = true
+                    let _ = channel.send(journal_tx, clone(journal_written))
+                }
+                let _ = provide.reply(mut port, take c, provide.net_reply(Count(sent)))
+            },
+            Released(id, ..) if id == 2u64 => {
+                if !launcher_sent {
+                    launcher_sent = true
+                    let _ = channel.send(events_tx, clone(launcher_written))
+                }
+                let _ = take c
+            },
+            Released(..) => {
+                let _ = take c
+            },
+            _ => {
+                let _ = provide.reply(mut port, take c, provide.net_reply(Failed(Denied)))
+            },
+        }
+    }
+    if !launcher_sent {
+        let _ = channel.send(events_tx, take launcher_written)
+    }
+}
+
+fn concat_requests(reqs: List[platform.launcher.Request]) -> Bytes {
+    let mut out: Bytes = list.new()
+    for req in reqs {
+        list.extend(mut out, encode_launcher_req(req))
+    }
+    take out
+}
+
+fn mock_seed() -> platform.operator.Seed {
+    let mut fleet_key: Bytes = list.new()
+    list.fill(mut fleet_key, 32u64, 7u8)
+    platform.operator.Seed(
+        controller: b"controller-row",
+        fleet_key: take fleet_key,
+        bucket: platform.operator.BucketCoordinates(
+            endpoint: "https://s3.test",
+            aws_region: "us-east-1",
+            name: "fleet-bucket",
+            prefix: "fleet/",
+        ),
+    )
+}
+
+fn mock_catalog_bytes() -> Bytes {
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 32u64 {
+        list.push(mut out, int.narrow(i + 1u64))
+    }
+    take out
+}
+
+fn run_joined_scenario(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    reqs: List[platform.launcher.Request],
+) -> (bool, List[platform.launcher.Event], Option[Bytes]) waits {
+    let (network, take port) = provide.net(bytes 262144u64)
+    let (ev_tx, ev_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
+    let (j_tx, j_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1u64)
+    let server = task.spawn(
+        tasks,
+        bytes 262144u64,
+        MockLauncherNet(
+            port: take port,
+            inbound: concat_requests(reqs),
+            events_tx: take ev_tx,
+            journal_tx: take j_tx,
+        ),
+        serve_joined_net,
+    )
+    let (err, _) = provide.stderr(bytes 4096u64, None)
+    let seed = mock_seed()
+    let catalog = mock_catalog_bytes()
+    let key = result.unwrap(secret.seal(b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "kdf"))
+    let outcome = joined_catalog_with(
+        network,
+        clock,
+        random,
+        tasks,
+        err,
+        StaticKey("AKIAIOSFODNN7EXAMPLE", take key),
+        "127.0.0.1:7443",
+        2u64,
+        seed,
+        catalog,
+    )
+    let ok = match take outcome {
+        Ok((inc, take journal, take driver)) => {
+            assert(inc == 3u64)
+            let _ = task.join(take driver)
+            let _ = task.cancel_join(take journal)
+            true
+        },
+        Error(()) => false,
+    }
+    let _ = task.cancel_join(take server)
+    let raw_events = match channel.try_receive(ev_rx) {
+        Ok(take raw) => take raw,
+        Error(_) => list.new(),
+    }
+    let journal_bytes = match channel.try_receive(j_rx) {
+        Ok(take raw) => Some(take raw),
+        Error(_) => None,
+    }
+    (ok, decode_launcher_events(raw_events), take journal_bytes)
+}
+
+@test
+fn joined_catalog_signed_worker_validation(random: Random) -> Result[(), ()] {
+    let id = link_identity(random)
+    let pin_digest = fleet_kernel.roster.pin_digest(result.unwrap(host_links.identity_pin(id)))
+    let pin = bytebuf.view_inline(pin_digest, 0u64, 32u64)
+    let mut priv_bytes: Bytes = list.new()
+    assert(std.hex.decode(
+        mut priv_bytes,
+        string.as_bytes(
+            "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        ),
+    ))
+    let mut pub_bytes: Bytes = list.new()
+    assert(std.hex.decode(
+        mut pub_bytes,
+        string.as_bytes("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+    ))
+    let signer = result.unwrap(secret.seal(take priv_bytes, "sign(ed25519)"))
+    let mut seed = mock_seed()
+    seed.fleet_key = take pub_bytes
+    let catalog = mock_catalog_bytes()
+    let msg = platform.operator.enrollment_message(
+        2u64,
+        clone(pin),
+        platform.operator.seed_digest(seed),
+        clone(catalog),
+    )
+    let mut sig: Bytes = list.with_capacity(64u64)
+    result.unwrap(secret.sign(signer, Ed25519, random, msg, mut sig))
+    let ask_codec: std.codec.Codec[platform.operator.Ask] = std.codec.of()
+    let mut ask_raw: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        ask_codec,
+        mut ask_raw,
+        EnrollAsk(2u64, clone(seed), clone(pin), take sig),
+    ))
+    let catalog_hex = std.hex.encode(clone(catalog))
+    let ask_hex = std.hex.encode(clone(ask_raw))
+    let Some(
+        (verified_seed, verified_catalog),
+    ) = signed_worker(2u64, clone(catalog_hex), clone(ask_hex), id) else {
+        fail("valid signed_worker enrollment rejected")
+    }
+    assert(verified_seed == seed && verified_catalog == catalog)
+    assert(signed_worker(0u64, clone(catalog_hex), clone(ask_hex), id) == None)
+    assert(signed_worker(3u64, clone(catalog_hex), clone(ask_hex), id) == None)
+    assert(signed_worker(2u64, "abcd", clone(ask_hex), id) == None)
+    assert(signed_worker(2u64, clone(catalog_hex), "not-hex", id) == None)
+    let other_id = link_identity(random)
+    assert(signed_worker(2u64, clone(catalog_hex), clone(ask_hex), other_id) == None)
+    Ok(())
+}
+
+@test
+fn joined_catalog_handshake_and_idle_loop(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (ok_no_hello, _, _) = run_joined_scenario(tasks, clock, random, [CollectBegin])
+    assert(!ok_no_hello)
+    let (
+        ok_zero_inc,
+        _,
+        _,
+    ) = run_joined_scenario(
+        tasks,
+        clock,
+        random,
+        [Hello, StartJournal(0u64, "https://s3.test", "us-east-1", "fleet-bucket", "fleet/")],
+    )
+    assert(!ok_zero_inc)
+    let (
+        ok_bad_bucket,
+        _,
+        _,
+    ) = run_joined_scenario(
+        tasks,
+        clock,
+        random,
+        [Hello, StartJournal(3u64, "https://wrong.test", "us-east-1", "fleet-bucket", "fleet/")],
+    )
+    assert(!ok_bad_bucket)
+    let (
+        ok_dup_journal,
+        _,
+        _,
+    ) = run_joined_scenario(
+        tasks,
+        clock,
+        random,
+        [
+            Hello,
+            StartJournal(3u64, "https://s3.test", "us-east-1", "fleet-bucket", "fleet/"),
+            StartJournal(3u64, "https://s3.test", "us-east-1", "fleet-bucket", "fleet/"),
+        ],
+    )
+    assert(!ok_dup_journal)
+    let (
+        ok_early_link,
+        _,
+        _,
+    ) = run_joined_scenario(
+        tasks,
+        clock,
+        random,
+        [Hello, StartLink("127.0.0.1:7443", 2u64, 3u64, b"controller-row")],
+    )
+    assert(!ok_early_link)
+    let (
+        ok_bad_addr,
+        _,
+        _,
+    ) = run_joined_scenario(
+        tasks,
+        clock,
+        random,
+        [
+            Hello,
+            StartJournal(3u64, "https://s3.test", "us-east-1", "fleet-bucket", "fleet/"),
+            StartLink("127.0.0.1:9999", 2u64, 3u64, b"controller-row"),
+        ],
+    )
+    assert(!ok_bad_addr)
+    let (
+        ok_bad_row,
+        _,
+        _,
+    ) = run_joined_scenario(
+        tasks,
+        clock,
+        random,
+        [
+            Hello,
+            StartJournal(3u64, "https://s3.test", "us-east-1", "fleet-bucket", "fleet/"),
+            StartLink("127.0.0.1:7443", 2u64, 3u64, b"wrong-row"),
+        ],
+    )
+    assert(!ok_bad_row)
+    let (
+        ok_full,
+        events,
+        journal_bytes,
+    ) = run_joined_scenario(
+        tasks,
+        clock,
+        random,
+        [
+            Hello,
+            EdgeRoutes(b""),
+            CollectBegin,
+            StartJournal(3u64, "https://s3.test", "us-east-1", "fleet-bucket", "fleet/"),
+            StartLink("127.0.0.1:7443", 2u64, 3u64, b"controller-row"),
+            EdgeRoutes(b"r"),
+            CollectBegin,
+            Collect([], 0u64),
+            CollectAbort,
+            SampleWorkloads(9u64, []),
+            SampleWorkloads(
+                10u64,
+                [
+                    platform.launcher.Child(
+                        group: platform.launcher.Group(name: "g", incarnation: 1u64),
+                        role: Serving(1u64),
+                    ),
+                ],
+            ),
+            CollectBegin,
+        ],
+    )
+    assert(ok_full)
+    let Some(jraw) = journal_bytes else {
+        fail("joined_catalog did not write session incarnation to fleet-journal.sock")
+    }
+    assert(list.len(jraw) == 8u64 && list.word_le(jraw, 0u64) == 3u64)
+    assert(list.len(events) == 7u64)
+    let Inventory(inv_a, inv_b, inv_c) = view events[0] else {
+        fail("expected Inventory")
+    }
+    assert(list.len(inv_a) == 0u64 && list.len(inv_b) == 0u64 && list.len(inv_c) == 0u64)
+    let Fenced = view events[1] else {
+        fail("expected Fenced during handshake")
+    }
+    let JournalConnected(3u64) = view events[2] else {
+        fail("expected JournalConnected(3)")
+    }
+    let Fenced = view events[3] else {
+        fail("expected Fenced from catalog_loop")
+    }
+    let Collected(0u64) = view events[4] else {
+        fail("expected Collected(0) for Collect")
+    }
+    let Collected(0u64) = view events[5] else {
+        fail("expected Collected(0) for CollectAbort")
+    }
+    let WorkloadsSampled(9u64, sampled) = view events[6] else {
+        fail(
+            "expected WorkloadsSampled(9, []) before non-empty SampleWorkloads terminated catalog_loop",
+        )
+    }
+    assert(list.len(sampled) == 0u64)
+    Ok(())
+}

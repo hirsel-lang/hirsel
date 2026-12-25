@@ -10,7 +10,15 @@ const BEATS: u64 = 2u64
 
 const SEATS: u64 = 1u64
 
+const CONTENTION_SEATS: u64 = 2u64
+
+const CONTENTION_TICKS: u64 = 4u64
+
+const CONTENTION_BEATS: u64 = 1u64
+
 const NS: u64 = 1000000u64
+
+const SKEW_NS: u64 = 500000u64
 
 fn model_election() -> fleet_control.Election {
     fleet_control.Election(
@@ -21,12 +29,14 @@ fn model_election() -> fleet_control.Election {
     )
 }
 
-fn draws() -> List[u64] {
+fn draws(full: bool) -> List[u64] {
     let mut out: List[u64] = list.new()
     list.push(mut out, 0u64)
     list.push(mut out, JITTER_MS)
-    list.push(mut out, JITTER_MS + 1u64)
-    list.push(mut out, 18446744073709551615u64)
+    if full {
+        list.push(mut out, JITTER_MS + 1u64)
+        list.push(mut out, 18446744073709551615u64)
+    }
     out
 }
 
@@ -57,6 +67,10 @@ type Write: key {
 
 type World: key {
     t: u64,
+    max_ticks: u64,
+    max_beats: u64,
+    full_draws: bool,
+    skew_enabled: bool,
     head: Head,
     incumbent: bool,
     etag: u64,
@@ -73,6 +87,7 @@ type Act: key =
     | BeatLost
     | Answer(u64)
     | Observe(u64)
+    | ObserveSkewed(u64)
     | Unreadable(u64)
     | Jitter(u64, u64)
     | Apply(u64)
@@ -84,6 +99,10 @@ fn seat_holder(i: u64) -> u8 {
     } else {
         3u8
     }
+}
+
+fn seat_clock_offset(i: u64) -> u64 {
+    i * 3u64 * NS
 }
 
 fn claim_of(h: Head) -> store.Claim {
@@ -145,11 +164,19 @@ fn answered(w: World, epoch: u64, who: u64) -> bool {
 }
 
 fn election_actions(w: World, mut out: List[Act]) {
-    if w.t < TICKS {
+    for i in 0 .. list.len(w.seats) {
+        if let Drawing = w.seats[i].at {
+            for word in draws(w.full_draws) {
+                list.push(mut out, Jitter(i, word))
+            }
+            return
+        }
+    }
+    if w.t < w.max_ticks {
         list.push(mut out, Tick)
     }
     if w.incumbent {
-        if w.beats < BEATS {
+        if w.beats < w.max_beats {
             list.push(mut out, Beat)
             list.push(mut out, BeatLost)
         }
@@ -157,14 +184,17 @@ fn election_actions(w: World, mut out: List[Act]) {
             list.push(mut out, Answer(0u64))
         }
     }
-    for i in 0 .. SEATS {
+    for i in 0 .. list.len(w.seats) {
         match w.seats[i].at {
             Ready(wake) => if wake <= w.t {
                 list.push(mut out, Observe(i))
+                if w.skew_enabled {
+                    list.push(mut out, ObserveSkewed(i))
+                }
                 list.push(mut out, Unreadable(i))
             },
             Drawing => {
-                for word in draws() {
+                for word in draws(w.full_draws) {
                     list.push(mut out, Jitter(i, word))
                 }
             },
@@ -234,21 +264,30 @@ fn adopt(mut n: World, i: u64) -> bool {
     true
 }
 
-fn record(mut n: World, i: u64) {
-    let seen = (n.head.epoch, n.head.holder, n.head.progress, n.t)
+fn record(mut n: World, i: u64, now_ns: u64) {
+    let seen = (n.head.epoch, n.head.holder, n.head.progress, now_ns)
     let continues = match n.seats[i].last {
         Some(
             last,
         ) => last.0 == seen.0
             && last.1 == seen.1
             && last.2 == seen.2
-            && n.t - last.3 <= 2u64 * BEAT_MS,
+            && now_ns <= last.3 + 2u64 * BEAT_MS * NS,
         None => false,
     }
     if !continues {
         n.seats[i].run_from = n.t
     }
     n.seats[i].last = Some(seen)
+}
+
+fn observe_seat(mut n: World, i: u64, skew_ns: u64) {
+    let start = seat_clock_offset(i) + n.t * NS
+    let now = start + skew_ns
+    record(mut n, i, now)
+    let claim = claim_of(n.head)
+    let progress = n.head.progress
+    feed(mut n, i, Observed(take claim, progress, start, now))
 }
 
 fn election_step(w: World, a: Act) -> World {
@@ -268,13 +307,8 @@ fn election_step(w: World, a: Act) -> World {
             let epoch = n.head.epoch
             list.push(mut n.answers, (epoch, who))
         },
-        Observe(i) => {
-            record(mut n, i)
-            let claim = claim_of(n.head)
-            let progress = n.head.progress
-            let at = n.t * NS
-            feed(mut n, i, Observed(take claim, progress, at, at))
-        },
+        Observe(i) => observe_seat(mut n, i, 0u64),
+        ObserveSkewed(i) => observe_seat(mut n, i, SKEW_NS),
         Unreadable(i) => {
             n.seats[i].last = None
             feed(mut n, i, HeadFailed(true))
@@ -355,8 +389,16 @@ fn leaders_hold_distinct_epochs(prev: World, a: Act, next: World) -> bool {
     true
 }
 
+fn observed_seat(a: Act) -> Option[u64] {
+    match a {
+        Observe(i) => Some(i),
+        ObserveSkewed(i) => Some(i),
+        _ => None,
+    }
+}
+
 fn adopt_after_full_window(prev: World, a: Act, next: World) -> bool {
-    let Observe(i) = a else {
+    let Some(i) = observed_seat(a) else {
         return true
     }
     let Claiming(expect, progress) = next.seats[i].at else {
@@ -392,8 +434,22 @@ fn adopt_outrun(prev: World, a: Act, next: World) -> bool {
     }
 }
 
+fn standby_outrun_by_standby(prev: World, a: Act, next: World) -> bool {
+    match a {
+        Apply(
+            i,
+        ) => prev.head.holder != 1u8
+            && prev.head.holder != seat_holder(i)
+            && match next.seats[i].at {
+                Ready(_) => true,
+                _ => false,
+            },
+        _ => false,
+    }
+}
+
 fn adopt_after_full_jitter(prev: World, a: Act, next: World) -> bool {
-    let Observe(i) = a else {
+    let Some(i) = observed_seat(a) else {
         return false
     }
     let Claiming(..) = next.seats[i].at else {
@@ -403,7 +459,7 @@ fn adopt_after_full_jitter(prev: World, a: Act, next: World) -> bool {
 }
 
 fn stall_restarts_window(prev: World, a: Act, next: World) -> bool {
-    let Observe(i) = a else {
+    let Some(i) = observed_seat(a) else {
         return false
     }
     let Some(before) = prev.seats[i].last else {
@@ -415,8 +471,23 @@ fn stall_restarts_window(prev: World, a: Act, next: World) -> bool {
         && next.seats[i].run_from == next.t
 }
 
+fn skew_restarts_window(prev: World, a: Act, next: World) -> bool {
+    let ObserveSkewed(i) = a else {
+        return false
+    }
+    let Some(before) = prev.seats[i].last else {
+        return false
+    }
+    let delta = next.t * NS + seat_clock_offset(i) - before.3
+    before.0 == prev.head.epoch
+        && before.1 == prev.head.holder
+        && before.2 == prev.head.progress
+        && delta <= 2u64 * BEAT_MS * NS
+        && next.seats[i].run_from == next.t
+}
+
 fn election_done(w: World) -> bool {
-    w.t == TICKS
+    w.t == w.max_ticks
 }
 
 fn show_act(a: Act, mut out: String) {
@@ -426,6 +497,7 @@ fn show_act(a: Act, mut out: String) {
         BeatLost => ("beat, reply lost", None),
         Answer(who) => ("answer current by controller ", Some(who)),
         Observe(i) => ("head read by standby ", Some(i)),
+        ObserveSkewed(i) => ("skewed head read by standby ", Some(i)),
         Unreadable(i) => ("head read fails at standby ", Some(i)),
         Jitter(_, word) => ("jitter draw ", Some(word)),
         Apply(i) => ("adopt decided for standby ", Some(i)),
@@ -453,9 +525,15 @@ fn step_law(
     list.push(mut out, std.model.SometimesStep(label: label, holds: holds))
 }
 
-fn election_model() -> std.model.Model[World, Act] {
+fn election_model_for(
+    seat_count: u64,
+    max_ticks: u64,
+    max_beats: u64,
+    full_draws: bool,
+    skew_enabled: bool,
+) -> std.model.Model[World, Act] {
     let mut seats: List[Seat] = list.new()
-    for _ in 0 .. SEATS {
+    for _ in 0 .. seat_count {
         list.push(
             mut seats,
             Seat(
@@ -472,6 +550,10 @@ fn election_model() -> std.model.Model[World, Act] {
         mut init,
         World(
             t: 0u64,
+            max_ticks,
+            max_beats,
+            full_draws,
+            skew_enabled,
             head: Head(epoch: 1u64, holder: 1u8, progress: 0u64, version: 1u64),
             incumbent: true,
             etag: 1u64,
@@ -498,6 +580,12 @@ fn election_model() -> std.model.Model[World, Act] {
     step_law(mut steps, "adopt_outrun_by_beat", adopt_outrun)
     step_law(mut steps, "adopt_after_full_jitter", adopt_after_full_jitter)
     step_law(mut steps, "stall_restarts_window", stall_restarts_window)
+    if skew_enabled {
+        step_law(mut steps, "skew_restarts_window", skew_restarts_window)
+    }
+    if seat_count >= 2u64 {
+        step_law(mut steps, "standby_outrun_by_standby", standby_outrun_by_standby)
+    }
     std.model.Model(
         init: take init,
         start: Tick,
@@ -511,10 +599,22 @@ fn election_model() -> std.model.Model[World, Act] {
     )
 }
 
+fn election_model() -> std.model.Model[World, Act] {
+    election_model_for(SEATS, TICKS, BEATS, true, true)
+}
+
 @test
 fn control_election_reducer_closed() -> Result[(), ()] {
     std.model.check(
         election_model(),
+        std.model.Bounds(depth: 200, states: 4000000, step_steps: 200000, step_bytes: 1048576),
+    )
+}
+
+@test
+fn control_election_two_standbys_contention() -> Result[(), ()] {
+    std.model.check(
+        election_model_for(CONTENTION_SEATS, CONTENTION_TICKS, CONTENTION_BEATS, false, false),
         std.model.Bounds(depth: 200, states: 4000000, step_steps: 200000, step_bytes: 1048576),
     )
 }
@@ -531,7 +631,6 @@ fn project_election(
         match event {
             WatchRead(at) => {
                 if let Some(last) = previous {
-                    // Store re-reads the watched head when opening the claimant at the same instant.
                     if at == last {
                         opening = true
                         continue
@@ -560,14 +659,8 @@ fn project_election(
     take actions
 }
 
-@test
-fn control_election_live_projection(tasks: Tasks, seed_grant: Env) -> Result[(), ()] waits {
-    let seed = match std.sim.world.test_seed(seed_grant) {
-        Some(n) => n,
-        None => 9341u64,
-    }
+fn check_live_projection_seed(tasks: Tasks, seed: u64) -> u64 waits {
     let mut cfg = model_election()
-    // One beat per tick. The two possible jitter draws delay contention by zero or one poll.
     cfg.beat_ms = 750
     cfg.window_ms = WINDOW_MS * cfg.beat_ms
     let tick = cfg.beat_ms * NS
@@ -580,7 +673,7 @@ fn control_election_live_projection(tasks: Tasks, seed_grant: Env) -> Result[(),
     let _ = task.cancel_join(take driver)
     let actions = project_election(observed, draw, tick)
     let bounds = std.model.Bounds(depth: 32, states: 1, step_steps: 200000, step_bytes: 1048576)
-    let model = election_model()
+    let model = election_model_for(SEATS, TICKS, BEATS, true, false)
     let hits = match std.model.follow(model, bounds, actions) {
         FollowedTrace(take witnessed) => take witnessed,
         FollowFailed(at, _) => fail("live election diverged at action \(at) for seed \(seed)"),
@@ -600,5 +693,27 @@ fn control_election_live_projection(tasks: Tasks, seed_grant: Env) -> Result[(),
         fail("an outrun claimant answered as leader")
     }
     assert(at == claim + 3)
+    draw
+}
+
+@test
+fn control_election_live_projection(tasks: Tasks, seed_grant: Env) -> Result[(), ()] waits {
+    if let Some(seed) = std.sim.world.test_seed(seed_grant) {
+        let _ = check_live_projection_seed(tasks, seed)
+        return Ok(())
+    }
+    let mut saw_zero = false
+    let mut saw_full = false
+    let mut seed = 9341u64
+    while !(saw_zero && saw_full) && seed < 9365u64 {
+        let draw = check_live_projection_seed(tasks, seed)
+        if draw == 0u64 {
+            saw_zero = true
+        } else if draw == JITTER_MS {
+            saw_full = true
+        }
+        seed += 1u64
+    }
+    assert(saw_zero && saw_full)
     Ok(())
 }

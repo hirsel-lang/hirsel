@@ -923,3 +923,160 @@ fn a_denied_bucket_port_names_the_step_and_address(c: Clock, tasks: Tasks) -> Re
     }
     Ok(())
 }
+
+@test
+fn recheck_bucket_preserves_unprotected_on_inspection_denied_and_failed(
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    assert(bucket_inspection_failed(InspectionDenied(BucketVersioning)))
+    assert(bucket_inspection_failed(InspectionDenied(BucketLifecycle)))
+    assert(bucket_inspection_failed(InspectionFailed(BucketVersioning, Retriable(Deadline), "at")))
+    assert(!bucket_inspection_failed(KeepsNoVersions))
+    assert(!bucket_inspection_failed(NeverFrees))
+    assert(!bucket_inspection_failed(KeepsFor(3u32)))
+    assert(!bucket_inspection_failed(ExpiresCurrent(None)))
+    assert(!bucket_inspection_failed(MovesCode(None)))
+
+    let good_bucket = s3.bucket.start(tasks, c, elect_spec(list.new()))
+    let link = SimLink(endpoint: good_bucket.endpoint, host: "s3.test", seed: 101)
+    let Ok(
+        (take owner, take good_inspector),
+    ) = found_control(
+        link,
+        sim_client,
+        bv_guard(7),
+        good_bucket.network,
+        tasks,
+        good_bucket.time,
+        provide.random(101),
+    ) else {
+        fail("protected bucket setup failed")
+    }
+    let mut db = take owner
+    let mut healthy_client = take good_inspector
+    let (_, take table, take sent, _, _, _) = result.unwrap(controller_schema(mut db, Migrate))
+    let _ = take sent
+    let mut control = result
+        .unwrap(live.control_open(
+        db,
+        1u64,
+        take table,
+        fleet_kernel.move_kernel.Settings(
+            max_outbox: None,
+            max_history: None,
+            barrier_window_ms: None,
+        ),
+        live.test_coordinates(),
+    ))
+
+    let mut denied_spec = elect_spec(list.new())
+    denied_spec
+        .protection = s3.sim.Answers(
+        versioning: s3.sim.Answer(status: 403, body: "<Error><Code>AccessDenied</Code></Error>"),
+        lifecycle: s3.sim.Answer(status: 200, body: "<LifecycleConfiguration/>"),
+    )
+    let denied_bucket = s3.bucket.start(tasks, c, take denied_spec)
+    let mut denied_client = result
+        .unwrap(sim_client(
+        SimLink(endpoint: denied_bucket.endpoint, host: "s3.test", seed: 102),
+        denied_bucket.network,
+        tasks,
+        denied_bucket.time,
+        provide.random(102),
+    ))
+
+    let mut failed_spec = elect_spec(list.new())
+    failed_spec
+        .protection = s3.sim.Answers(
+        versioning: s3.sim.Answer(status: 200, body: BV_VERSIONED),
+        lifecycle: s3.sim.Answer(status: 501, body: "<Error><Code>NotImplemented</Code></Error>"),
+    )
+    let failed_bucket = s3.bucket.start(tasks, c, take failed_spec)
+    let mut failed_client = result
+        .unwrap(sim_client(
+        SimLink(endpoint: failed_bucket.endpoint, host: "s3.test", seed: 103),
+        failed_bucket.network,
+        tasks,
+        failed_bucket.time,
+        provide.random(103),
+    ))
+
+    let (err, err_task) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    assert(control.unprotected == None)
+    recheck_bucket(mut control, mut denied_client, bv_guard(7), err)
+    assert(control.unprotected == None)
+    recheck_bucket(mut control, mut failed_client, bv_guard(7), err)
+    assert(control.unprotected == None)
+
+    let prior = "prior unprotected reason"
+    control.unprotected = Some(string.from(prior))
+    recheck_bucket(mut control, mut denied_client, bv_guard(7), err)
+    assert(control.unprotected == Some(string.from(prior)))
+    recheck_bucket(mut control, mut failed_client, bv_guard(7), err)
+    assert(control.unprotected == Some(string.from(prior)))
+
+    recheck_bucket(mut control, mut healthy_client, bv_guard(7), err)
+    assert(control.unprotected == None)
+
+    let _ = (take healthy_client, take denied_client, take failed_client)
+    result.unwrap(store.close(take db))
+    let _ = s3.bucket.finish(take good_bucket)
+    let _ = s3.bucket.finish(take denied_bucket)
+    let _ = s3.bucket.finish(take failed_bucket)
+    let logged = result.unwrap(string.from_utf8(result.unwrap(task.join(take err_task))))
+    assert(string.contains(logged, "S3 denied GetBucketVersioning"))
+    assert(string.contains(
+        logged,
+        "GetBucketLifecycleConfiguration: S3 answered HTTP 501 (NotImplemented)",
+    ))
+    Ok(())
+}
+
+@test
+fn tend_control_store_handles_idle_and_transient_error(
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let bucket = s3.bucket.start(tasks, c, elect_spec(list.new()))
+    let link = SimLink(endpoint: bucket.endpoint, host: "s3.test", seed: 111)
+    let client = result
+        .unwrap(sim_client(link, bucket.network, tasks, bucket.time, provide.random(111)))
+    let mut db = result
+        .unwrap(open_control_writer(take client, tasks, bucket.time, provide.random(112)))
+    let (_, _, _, _, _, beat) = result.unwrap(controller_schema(mut db, Migrate))
+    assert(!result.unwrap(tend_control_store(mut db)))
+
+    let expected = store.identity(db)
+    for _ in 0u64 .. CONTROL_CHECKPOINT_ENTRIES + 4u64 {
+        let _ = option.unwrap(next_incarnation(mut db, beat))
+    }
+    let spare_link = SimLink(endpoint: bucket.endpoint, host: "spare.test", seed: 113)
+    let spare_client = result
+        .unwrap(sim_client(spare_link, bucket.network, tasks, bucket.time, provide.random(113)))
+    let mut spare_open = store.writer_opening(
+        Bucket(Lanes(election_lanes())),
+        2147483648u64,
+        control_store_settings(),
+    )
+    spare_open.settings.create = Some(false)
+    spare_open.expect = Some(expected)
+    spare_open
+        .claim_auth = Some(store.ClaimAuth(
+        attempt: store.fresh_attempt(provide.random(114)),
+        mode: Adopt(None),
+    ))
+    let mut successor = result
+        .unwrap(store.open_authority(
+        tasks,
+        store.object_authority(take spare_client, "bucket", 5000),
+        bucket.time,
+        provide.random(115),
+        spare_open,
+    ))
+    assert(!result.unwrap(tend_control_store(mut db)))
+    let _ = store.close(take db)
+    result.unwrap(store.close(take successor))
+    let _ = s3.bucket.finish(take bucket)
+    Ok(())
+}
