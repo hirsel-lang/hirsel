@@ -1,8 +1,5 @@
-pub type BodyState: key =
-    Fixed
-    | UntilEof
-    | Size
-    | SizeWs
+pkg type ExtensionPhase: key =
+    SizeWs
     | ExtStart
     | ExtName
     | ExtNameWs
@@ -13,340 +10,177 @@ pub type BodyState: key =
     | ExtAfter
     | ExtWs
     | ChunkLf
-    | ChunkData
-    | DataCr
-    | DataLf
-    | TrailerStart
-    | TrailerName
-    | TrailerValue
-    | TrailerLf
-    | TrailerEndLf
-    | Finished
-    | Broken
 
-fn decoder_fail(mut d: http.Decoder, status: u16) noalloc {
-    d.error = http.BodyError(status, close: true)
-    d.state = Broken
-    http.discard_trailers(mut d)
-}
+pkg type ChunkLine: key = Size(u64, u8) | Extension(u64, u64, ExtensionPhase)
 
-fn extension_end(c: u8, mut d: http.Decoder) noalloc {
+fn extension_end(c: u8, mut state: ExtensionPhase) -> Result[(), u16] noalloc {
     if c == b';' {
-        d.state = ExtStart
+        state = ExtStart
     } else if c == 13 {
-        d.state = ChunkLf
+        state = ChunkLf
     } else if http_connection_fields.whitespace(c) {
-        d.state = ExtWs
+        state = ExtWs
     } else {
-        decoder_fail(mut d, 400)
+        return Error(400)
     }
+    Ok(())
 }
 
-fn extension_name_end(c: u8, mut d: http.Decoder) noalloc {
+fn extension_name_end(c: u8, mut state: ExtensionPhase) -> Result[(), u16] noalloc {
     if c == b'=' {
-        d.state = ExtValueStart
+        state = ExtValueStart
     } else if http_connection_fields.whitespace(c) {
-        d.state = ExtNameWs
+        state = ExtNameWs
     } else {
-        extension_end(c, mut d)
+        extension_end(c, mut state)?
     }
+    Ok(())
 }
 
-fn chunk_line(c: u8, mut d: http.Decoder) noalloc {
-    match d.state {
-        Size => {
-            match int.ascii_digit(c, 16) {
-                Some(nibble) => {
-                    if d.digits == 16 {
-                        decoder_fail(mut d, 400)
-                    } else {
-                        let digit: u64 = int.widen(nibble)
-                        d.size = (d.size << 4) | digit
-                        d.digits += 1
-                    }
-                },
-                None => {
-                    if d.digits == 0 {
-                        decoder_fail(mut d, 400)
-                    } else if http_connection_fields.whitespace(c) {
-                        d.state = SizeWs
-                    } else {
-                        extension_end(c, mut d)
-                    }
-                }
-            }
-        },
+fn extension_byte(c: u8, mut state: ExtensionPhase) -> Result[(), u16] noalloc {
+    match state {
         SizeWs => {
             if c == b';' {
-                d.state = ExtStart
+                state = ExtStart
             } else if !http_connection_fields.whitespace(c) {
-                decoder_fail(mut d, 400)
+                return Error(400)
             }
         },
         ExtStart => {
             if token(c) {
-                d.state = ExtName
+                state = ExtName
             } else if !http_connection_fields.whitespace(c) {
-                decoder_fail(mut d, 400)
+                return Error(400)
             }
         },
         ExtName => {
             if !token(c) {
-                extension_name_end(c, mut d)
+                extension_name_end(c, mut state)?
             }
         },
         ExtNameWs => {
             if c == b'=' {
-                d.state = ExtValueStart
+                state = ExtValueStart
             } else if c == b';' {
-                d.state = ExtStart
+                state = ExtStart
             } else if !http_connection_fields.whitespace(c) {
-                decoder_fail(mut d, 400)
+                return Error(400)
             }
         },
         ExtValueStart => {
             if c == b'"' {
-                d.state = ExtQuote
+                state = ExtQuote
             } else if token(c) {
-                d.state = ExtToken
+                state = ExtToken
             } else if !http_connection_fields.whitespace(c) {
-                decoder_fail(mut d, 400)
+                return Error(400)
             }
         },
         ExtToken => {
             if !token(c) {
-                extension_end(c, mut d)
+                extension_end(c, mut state)?
             }
         },
         ExtQuote => {
             if c == b'"' {
-                d.state = ExtAfter
+                state = ExtAfter
             } else if c == b'\\' {
-                d.state = ExtEscape
+                state = ExtEscape
             } else if !http_connection_fields.field_value(c) {
-                decoder_fail(mut d, 400)
+                return Error(400)
             }
         },
         ExtEscape => {
             if http_connection_fields.field_value(c) {
-                d.state = ExtQuote
+                state = ExtQuote
             } else {
-                decoder_fail(mut d, 400)
+                return Error(400)
             }
         },
-        ExtAfter => extension_end(c, mut d),
+        ExtAfter => extension_end(c, mut state)?,
         ExtWs => {
             if c == b';' {
-                d.state = ExtStart
+                state = ExtStart
             } else if !http_connection_fields.whitespace(c) {
-                decoder_fail(mut d, 400)
+                return Error(400)
             }
         },
-        ChunkLf => {
-            if c != 10 {
-                decoder_fail(mut d, 400)
-            } else if d.size > d.body_max - d.decoded {
-                decoder_fail(mut d, 413)
-            } else {
-                d.remaining = d.size
-                if d.size == 0 {
-                    d.state = TrailerStart
-                    d.terminal_started = true
-                } else {
-                    d.state = ChunkData
-                }
-                d.size = 0
-                d.digits = 0
-                d.line_bytes = 0
-            }
-        },
-        _ => {}
+        ChunkLf => return Error(400),
     }
+    Ok(())
 }
 
-fn in_trailers(d: http.Decoder) -> bool noalloc {
-    d.state == TrailerStart
-        || d.state == TrailerName
-        || d.state == TrailerValue
-        || d.state == TrailerLf
-        || d.state == TrailerEndLf
+pkg fn chunk_line(
+    mut line: ChunkLine,
+    b: Bytes,
+    mut at: u64,
+    mut credit: u64,
+) -> Result[Option[u64], u16] noalloc {
+    let len = list.len(b)
+    if let Size(initial, count) = line {
+        let mut size = initial
+        let mut digits = count
+        while at < len {
+            if credit == 0 {
+                return Error(413)
+            }
+            let c = b[at]
+            at += 1
+            credit -= 1
+            if let Some(nibble) = int.ascii_digit(c, 16) {
+                if digits == 16 {
+                    return Error(400)
+                }
+                size = (size << 4) | int.widen(nibble)
+                digits += 1
+                continue
+            }
+            if digits == 0 {
+                return Error(400)
+            }
+            if c == 13 && at < len && b[at] == 10 && credit != 0 {
+                at += 1
+                credit -= 1
+                return Ok(Some(size))
+            }
+            let mut phase = SizeWs
+            if !http_connection_fields.whitespace(c) {
+                extension_end(c, mut phase)?
+            }
+            let bytes_read: u64 = int.widen(digits)
+            line = Extension(size, bytes_read + 1, phase)
+            break
+        }
+        if let Size(..) = line {
+            line = Size(size, digits)
+            return Ok(None)
+        }
+    }
+    if let Extension(size, mut count, mut phase) = line {
+        while at < len {
+            if credit == 0 {
+                return Error(413)
+            }
+            let c = b[at]
+            at += 1
+            credit -= 1
+            count += 1
+            if phase == ChunkLf {
+                if c != 10 {
+                    return Error(400)
+                }
+                return Ok(Some(size))
+            }
+            extension_byte(c, mut phase)?
+            if count == 1024 {
+                return Error(400)
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Advances the HTTP/1 body decoder through a fragment.
 pub fn decode_body(mut d: http.Decoder, b: Bytes) -> http.BodyProgress noalloc {
-    d.used = 0
-    d.started = true
-    let len = list.len(b)
-    loop {
-        if d.state == Finished {
-            return Done
-        }
-        if d.state == Broken {
-            return Failed(d.error)
-        }
-        if d.used == len {
-            if in_trailers(d) && d.trailer_bytes >= d.head_max {
-                decoder_fail(mut d, 431)
-                continue
-            }
-            if d.line_bytes == 1024 {
-                decoder_fail(mut d, 400)
-                continue
-            }
-            return More
-        }
-        if let Some(window) = http.body_payload(d) {
-            let start = d.used
-            let n = order.min(window, len - start)
-            if n == 0 {
-                decoder_fail(mut d, 413)
-                continue
-            }
-            d.used += n
-            http.advance_body_payload(mut d, n)
-            return Data(Span(start, end: d.used))
-        }
-        // Fast path for standard chunk framing: optional trailing CRLF then `<hex>\r\n`.
-        if d.state == DataCr
-            && d.used + 2 <= len
-            && d.chunk_work.credit >= 2
-            && b[d.used] == 13
-            && b[d.used + 1] == 10 {
-            d.used += 2
-            d.chunk_work.credit -= 2
-            d.state = Size
-            if d.used == len {
-                return More
-            }
-        }
-        if d.state == Size {
-            let mut at = d.used
-            let mut credit = d.chunk_work.credit
-            let mut size = d.size
-            let mut digits = d.digits
-            let mut line_bytes = d.line_bytes
-            while at < len && credit > 0 && line_bytes < 1024 {
-                let c = b[at]
-                let d_num = int.wrapping_sub(c, b'0')
-                if d_num < 10 && digits < 16 {
-                    size = (size << 4) | int.widen(d_num)
-                    digits += 1
-                    line_bytes += 1
-                    credit -= 1
-                    at += 1
-                    continue
-                }
-                let d_hex = int.wrapping_sub(c | 0x20, b'a')
-                if d_hex < 6 && digits < 16 {
-                    size = (size << 4) | (int.widen(d_hex) + 10)
-                    digits += 1
-                    line_bytes += 1
-                    credit -= 1
-                    at += 1
-                    continue
-                }
-                if c == 13
-                    && digits > 0
-                    && at + 1 < len
-                    && b[at + 1] == 10
-                    && credit >= 2
-                    && line_bytes + 2 <= 1024 {
-                    at += 2
-                    credit -= 2
-                    d.used = at
-                    d.chunk_work.credit = credit
-                    if size > d.body_max - d.decoded {
-                        d.size = size
-                        d.digits = digits
-                        d.line_bytes = line_bytes + 2
-                        decoder_fail(mut d, 413)
-                        return Failed(d.error)
-                    }
-                    d.size = 0
-                    d.digits = 0
-                    d.line_bytes = 0
-                    if size == 0 {
-                        d.remaining = 0
-                        d.state = TrailerStart
-                        d.terminal_started = true
-                        break
-                    }
-                    if at < len {
-                        let take_n = order.min(size, len - at)
-                        d.used = at + take_n
-                        d.decoded += take_n
-                        d
-                            .chunk_work
-                            .credit = int.saturating_add(
-                            credit,
-                            int.saturating_mul(take_n, d.chunk_work.per_payload_byte),
-                        )
-                        d.remaining = size - take_n
-                        d.state = if take_n == size {
-                            DataCr
-                        } else {
-                            ChunkData
-                        }
-                        return Data(Span(start: at, end: d.used))
-                    }
-                    d.remaining = size
-                    d.state = ChunkData
-                    return More
-                }
-                break
-            }
-            if d.state != Size {
-                continue
-            }
-            d.used = at
-            d.chunk_work.credit = credit
-            d.size = size
-            d.digits = digits
-            d.line_bytes = line_bytes
-            if d.used == len {
-                if d.line_bytes == 1024 {
-                    decoder_fail(mut d, 400)
-                    continue
-                }
-                return More
-            }
-        }
-        if d.chunk_work.credit == 0 {
-            decoder_fail(mut d, 413)
-            continue
-        }
-        d.chunk_work.credit -= 1
-        let c = b[d.used]
-        d.used += 1
-        if d.state == DataCr {
-            if c == 13 {
-                d.state = DataLf
-            } else {
-                decoder_fail(mut d, 400)
-            }
-        } else if d.state == DataLf {
-            if c == 10 {
-                d.state = Size
-            } else {
-                decoder_fail(mut d, 400)
-            }
-        } else if in_trailers(d) {
-            if d.trailer_bytes >= d.head_max {
-                decoder_fail(mut d, 431)
-            } else {
-                d.trailer_bytes += 1
-                let status = http.scan_trailer(mut d, c)
-                if status != 0 {
-                    decoder_fail(mut d, status)
-                }
-            }
-        } else {
-            if d.line_bytes == 1024 {
-                decoder_fail(mut d, 400)
-            } else {
-                d.line_bytes += 1
-                chunk_line(c, mut d)
-            }
-        }
-    }
+    http.decode(mut d, b)
 }

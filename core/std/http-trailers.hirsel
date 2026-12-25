@@ -15,23 +15,23 @@ pub type TrailerError: send =
     | Failed(BodyError)
     | Allocation(Capacity)
 
-type TrailerNames: shareable + send {
+type TrailerNames: key + shareable + send {
     slab: Bytes,
     spans: List[http1.Span]
 }
 
-type TrailerRow: plain + send {
+type TrailerRow: key + plain + send {
     name: u64,
     value: http1.Span
 }
 
-pub opaque type Trailers: send {
+pub opaque type Trailers: key + send {
     names: TrailerNames,
     slab: Bytes,
     rows: List[TrailerRow]
 }
 
-pub opaque type TrailerCapture: send {
+pub opaque type TrailerCapture: key + send {
     data: Trailers,
     limits: TrailerLimits,
     used: u64,
@@ -315,16 +315,28 @@ pkg fn finish_terminal(take sink: TrailerSink) -> Result[Bytes, TrailerError] no
     Ok(take block)
 }
 
-pub opaque type TrailerScan: send {
-    capture: Option[TrailerCapture],
+type TrailerPhase: key = TrailerStart | TrailerName | TrailerValue | TrailerLf | TrailerEndLf
+
+type TrailerScan: key {
+    phase: TrailerPhase,
+    bytes: u64,
+    fields: u64,
     deny: u64,
     candidates: u64,
     at: u64,
     matched: Option[u64]
 }
 
-fn trailer_scan() -> TrailerScan noalloc {
-    TrailerScan(capture: None, deny: 0, candidates: 0, at: 0, matched: None)
+fn trailer_scan(head_bytes: u64, fields: u64) -> TrailerScan noalloc {
+    TrailerScan(
+        phase: TrailerStart,
+        bytes: head_bytes,
+        fields,
+        deny: 0,
+        candidates: 0,
+        at: 0,
+        matched: None,
+    )
 }
 
 pkg type TrailerRead: send =
@@ -373,17 +385,23 @@ fn attach_trailers_checked(
     forbidden: bool,
     take capture: TrailerCapture,
 ) -> Result[(), TrailerError] noalloc {
-    if !d.chunked {
-        return Error(NotChunked)
+    match d.state {
+        Chunks(mut ch) => {
+            if ch.phase != BeforeChunks || option.is_some(ch.capture) {
+                return Error(TooLate)
+            }
+            if forbidden {
+                return Error(Forbidden)
+            }
+            ch.capture = Some(take capture)
+            Ok(())
+        },
+        ChunkEnd(_)
+            | Broken(_, ChunkFraming)
+            | Broken(_, ChunkTooLarge(_))
+            | Broken(_, BadTrailers) => Error(TooLate),
+        _ => Error(NotChunked),
     }
-    if d.started || option.is_some(d.trailer_scan.capture) {
-        return Error(TooLate)
-    }
-    if forbidden {
-        return Error(Forbidden)
-    }
-    d.trailer_scan.capture = Some(take capture)
-    Ok(())
 }
 
 pkg fn attach_trailers(
@@ -397,24 +415,35 @@ pkg fn attach_trailers(
 }
 
 pkg fn complete_trailers(mut d: Decoder) -> TrailerRead noalloc {
-    if !d.chunked {
-        return NoTrailers
+    match replace(mut d.state, Finished) {
+        ChunkEnd(Some(take capture)) => {
+            let TrailerCapture(data: take data, ..) = take capture
+            Ready(take data)
+        },
+        ChunkEnd(None) => Unwatched,
+        take other => {
+            d.state = take other
+            NoTrailers
+        },
     }
-    if let Some(take capture) = replace(mut d.trailer_scan.capture, None) {
-        let TrailerCapture(data: take data, ..) = take capture
-        return Ready(take data)
-    }
-    Unwatched
 }
 
-pkg fn discard_trailers(mut d: Decoder) noalloc {
-    d.trailer_scan.capture = None
+fn discard_trailers(mut d: Decoder) noalloc {
+    match d.state {
+        Chunks(mut ch) => {
+            ch.capture = None
+        },
+        ChunkEnd(_) => {
+            d.state = Finished
+        },
+        _ => {},
+    }
 }
 
-fn scan_name_byte(mut scan: TrailerScan, c: u8) noalloc {
+fn scan_name_byte(mut scan: TrailerScan, capture: Option[TrailerCapture], c: u8) noalloc {
     let byte = int.to_ascii_lower(c)
     scan.deny = deny_step(scan.deny, scan.at, byte)
-    if let Some(cap) = scan.capture {
+    if let Some(cap) = capture {
         let mut pending = scan.candidates
         while pending != 0 {
             let i: u64 = int.widen(int.trailing_zeros(pending))
@@ -428,11 +457,11 @@ fn scan_name_byte(mut scan: TrailerScan, c: u8) noalloc {
     scan.at += 1
 }
 
-fn scan_colon(mut scan: TrailerScan) -> u16 noalloc {
+fn scan_colon(mut scan: TrailerScan, mut capture: Option[TrailerCapture]) -> u16 noalloc {
     if denied(scan.deny, scan.at) {
         return 400
     }
-    if let Some(mut cap) = scan.capture {
+    if let Some(mut cap) = capture {
         let mut pending = scan.candidates
         while pending != 0 {
             let i: u64 = int.widen(int.trailing_zeros(pending))
@@ -454,9 +483,9 @@ fn scan_colon(mut scan: TrailerScan) -> u16 noalloc {
     0
 }
 
-fn scan_value_byte(mut scan: TrailerScan, c: u8) -> bool noalloc {
+fn scan_value_byte(scan: TrailerScan, mut capture: Option[TrailerCapture], c: u8) -> bool noalloc {
     if let Some(_) = scan.matched {
-        if let Some(mut cap) = scan.capture {
+        if let Some(mut cap) = capture {
             if cap.used == cap.limits.bytes {
                 return false
             }
@@ -473,9 +502,9 @@ fn scan_value_byte(mut scan: TrailerScan, c: u8) -> bool noalloc {
     true
 }
 
-fn scan_line_end(mut scan: TrailerScan) -> bool noalloc {
+fn scan_line_end(scan: TrailerScan, mut capture: Option[TrailerCapture]) -> bool noalloc {
     if let Some(i) = scan.matched {
-        if let Some(mut cap) = scan.capture {
+        if let Some(mut cap) = capture {
             if cap.used == cap.limits.bytes {
                 return false
             }
@@ -492,21 +521,26 @@ fn scan_line_end(mut scan: TrailerScan) -> bool noalloc {
 
 // The same segmented parser handles capture and discard. It never buffers a name
 // from the wire, and only an exact allowed name activates value storage.
-pkg fn scan_trailer(mut d: Decoder, c: u8) -> u16 noalloc {
-    match d.state {
+fn scan_trailer(
+    mut scan: TrailerScan,
+    mut capture: Option[TrailerCapture],
+    c: u8,
+    fields_max: u64,
+) -> Result[bool, u16] noalloc {
+    match scan.phase {
         TrailerStart => {
             if c == 13 {
-                d.state = TrailerEndLf
+                scan.phase = TrailerEndLf
             } else if !http1.token(c) {
-                return 400
-            } else if d.trailer_fields >= d.fields_max {
-                return 431
+                return Error(400)
+            } else if scan.fields >= fields_max {
+                return Error(431)
             } else {
-                d.trailer_fields += 1
-                d.trailer_scan.at = 0
-                d.trailer_scan.deny = TRAILER_DENY
-                d.trailer_scan.matched = None
-                d.trailer_scan.candidates = if let Some(cap) = d.trailer_scan.capture {
+                scan.fields += 1
+                scan.at = 0
+                scan.deny = TRAILER_DENY
+                scan.matched = None
+                scan.candidates = if let Some(cap) = capture {
                     int.wrapping_shr(
                         0xffffffffffffffffu64,
                         int.narrow(64 - list.len(cap.data.names.spans)),
@@ -514,49 +548,48 @@ pkg fn scan_trailer(mut d: Decoder, c: u8) -> u16 noalloc {
                 } else {
                     0u64
                 }
-                scan_name_byte(mut d.trailer_scan, c)
-                d.state = TrailerName
+                scan_name_byte(mut scan, capture, c)
+                scan.phase = TrailerName
             }
         },
         TrailerName => {
             if c == b':' {
-                let status = scan_colon(mut d.trailer_scan)
+                let status = scan_colon(mut scan, mut capture)
                 if status != 0 {
-                    return status
+                    return Error(status)
                 }
-                d.state = TrailerValue
+                scan.phase = TrailerValue
             } else if !http1.token(c) {
-                return 400
+                return Error(400)
             } else {
-                scan_name_byte(mut d.trailer_scan, c)
+                scan_name_byte(mut scan, capture, c)
             }
         },
         TrailerValue => {
             if c == 13 {
-                d.state = TrailerLf
+                scan.phase = TrailerLf
             } else if !http_connection_fields.field_value(c) {
-                return 400
+                return Error(400)
             }
-            if !scan_value_byte(mut d.trailer_scan, c) {
-                return 431
+            if !scan_value_byte(scan, mut capture, c) {
+                return Error(431)
             }
         },
         TrailerLf => {
             if c != 10 {
-                return 400
+                return Error(400)
             }
-            if !scan_line_end(mut d.trailer_scan) {
-                return 431
+            if !scan_line_end(scan, mut capture) {
+                return Error(431)
             }
-            d.state = TrailerStart
+            scan.phase = TrailerStart
         },
         TrailerEndLf => {
             if c != 10 {
-                return 400
+                return Error(400)
             }
-            d.state = Finished
+            return Ok(true)
         },
-        _ => {},
     }
-    0
+    Ok(false)
 }

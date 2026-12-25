@@ -379,7 +379,10 @@ body cap gives 413 and close. The selector allocates nothing and performs no I/O
 consumed prefix of that call's input, including framing bytes. Pass the
 unconsumed suffix to the next call. A `Data` result can leave framing bytes for
 the next call. `More` consumes the input and needs more bytes; `Done` preserves
-the pipelined tail. `body_eof(mut decoder)` refuses an incomplete body.
+the pipelined tail. `decoder.decoded` counts payload bytes across calls.
+The framing state is opaque. Use `body_payload` to inspect the available
+window. `body_eof(mut decoder)` finishes a close-delimited body and refuses
+incomplete fixed or chunked bodies.
 
 Chunk control octets consume `ChunkWork.credit`. Each decoded payload byte
 earns `per_payload_byte` more credit, with saturating arithmetic. This covers

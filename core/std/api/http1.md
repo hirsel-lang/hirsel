@@ -46,7 +46,8 @@ policies are intentionally excluded. Response coverage includes the upstream
 
 `token(c)` reports whether a byte is permitted in an HTTP field name.
 
-`decode_body` advances the decoder used by `http.decode` through a body fragment.
+`decode_body` delegates to `http.decode`. The decoder owns its framing state.
+Read `decoder.used` for the consumed prefix of each fragment.
 The same segmented scanner validates the terminal section whether it is discarded
 or captured. See [HTTP/1.1 terminal fields](../../../docs/spec/http1-trailers.md)
 for combined bounds, forbidden names, and the framed EOF boundary.

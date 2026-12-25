@@ -39,25 +39,39 @@ pub type ChunkWork: key + send {
 
 pub const DEFAULT_CHUNK_WORK: ChunkWork = ChunkWork(credit: 32768, per_payload_byte: 5)
 
+type ChunkPhase: key =
+    BeforeChunks
+    | Line(http1.ChunkLine)
+    | ChunkData(u64)
+    | DataCr
+    | DataLf
+    | Terminal(TrailerScan)
+
+type ChunkInput: key + send {
+    phase: ChunkPhase,
+    work: ChunkWork,
+    head_bytes: u64,
+    head_fields: u64,
+    capture: Option[TrailerCapture]
+}
+
+type BodyFault: key = BodyFraming | ChunkFraming | ChunkTooLarge(u64) | BadTrailers
+
+pub opaque type BodyState: key + send =
+    Fixed(u64)
+    | UntilEof
+    | Chunks(ChunkInput)
+    | ChunkEnd(Option[TrailerCapture])
+    | Finished
+    | Broken(BodyError, BodyFault)
+
 pub type Decoder: send {
-    chunk_work: ChunkWork,
-    state: http1.BodyState,
     used: u64,
     decoded: u64,
-    remaining: u64,
+    state: BodyState,
     body_max: u64,
-    size: u64,
-    digits: u8,
-    line_bytes: u64,
-    trailer_bytes: u64,
     head_max: u64,
-    trailer_fields: u64,
-    fields_max: u64,
-    chunked: bool,
-    started: bool,
-    terminal_started: bool,
-    trailer_scan: TrailerScan,
-    error: BodyError
+    fields_max: u64
 }
 
 pub type BodyProgress: key = More | Data(http1.Span) | Done | Failed(BodyError)
@@ -77,32 +91,21 @@ fn decoder_for(
     head_max: u64,
     fields_max: u64,
 ) -> Decoder noalloc {
-    let mut d = Decoder(
-        chunk_work: DEFAULT_CHUNK_WORK,
-        state: Finished,
-        used: 0,
-        decoded: 0,
-        remaining: 0,
-        body_max,
-        size: 0,
-        digits: 0,
-        line_bytes: 0,
-        trailer_bytes: 0,
-        head_max,
-        trailer_fields: 0,
-        fields_max,
-        chunked: false,
-        started: false,
-        terminal_started: false,
-        trailer_scan: trailer_scan(),
-        error: failure(400),
-    )
-    next_body(mut d, frame, head_end, head_count, body_max)
-    d
+    let state: BodyState = match frame {
+        Empty | ContentLength(0) => Finished,
+        ContentLength(n) => Fixed(n),
+        CloseDelimited => UntilEof,
+        Chunked => Chunks(ChunkInput(
+            phase: BeforeChunks,
+            work: DEFAULT_CHUNK_WORK,
+            head_bytes: head_end,
+            head_fields: head_count,
+            capture: None,
+        )),
+    }
+    Decoder(used: 0, decoded: 0, state: take state, body_max, head_max, fields_max)
 }
 
-// Every field that belongs to one body. The rest holds for the whole connection, so a new
-// field must be set here unless it does too. Each trailer field resets the rest of the scan.
 fn next_body(
     mut d: Decoder,
     frame: Framing,
@@ -110,74 +113,189 @@ fn next_body(
     head_count: u64,
     body_max: u64,
 ) noalloc {
-    d.chunk_work = DEFAULT_CHUNK_WORK
-    d.used = 0
-    d.decoded = 0
-    d.remaining = 0
-    d.body_max = body_max
-    d.size = 0
-    d.digits = 0
-    d.line_bytes = 0
-    d.trailer_bytes = head_end
-    d.trailer_fields = head_count
-    d.chunked = frame == Chunked
-    d.started = false
-    d.terminal_started = false
-    d.trailer_scan.capture = None
-    d.error = failure(400)
-    match frame {
-        Empty => {
-            d.state = Finished
-        },
-        ContentLength(n) => {
-            d.remaining = n
-            d.state = if n > 0 {
-                Fixed
-            } else {
-                Finished
-            }
-        },
-        Chunked => {
-            d.state = Size
-        },
-        CloseDelimited => {
-            d.state = UntilEof
-        },
+    d = decoder_for(frame, head_end, head_count, body_max, d.head_max, d.fields_max)
+}
+
+pkg fn body_fresh(d: Decoder) -> bool noalloc {
+    match d.state {
+        Chunks(ch) => ch.phase == BeforeChunks,
+        Fixed(_) | UntilEof | Finished => d.decoded == 0,
+        _ => false,
+    }
+}
+
+pkg fn set_body_work(mut d: Decoder, work: ChunkWork) noalloc {
+    if let Chunks(mut ch) = d.state {
+        ch.work = work
+    }
+}
+
+pkg fn until_eof(d: Decoder) -> bool noalloc {
+    d.state == UntilEof
+}
+
+pkg fn body_finished(d: Decoder) -> bool noalloc {
+    match d.state {
+        Finished | ChunkEnd(_) => true,
+        _ => false,
+    }
+}
+
+pkg fn body_error(d: Decoder) -> Option[BodyError] noalloc {
+    match d.state {
+        Broken(e, _) => Some(e),
+        _ => None,
+    }
+}
+
+pkg fn fixed_remaining(d: Decoder) -> Option[u64] noalloc {
+    match d.state {
+        Fixed(n) => Some(n),
+        _ => None,
     }
 }
 
 /// Returns the payload window. None means framing or completion. Zero means EOF is required.
 pub fn body_payload(d: Decoder) -> Option[u64] noalloc {
     match d.state {
-        Fixed => Some(d.remaining),
-        ChunkData => Some(d.remaining),
+        Fixed(n) => Some(n),
         UntilEof => Some(d.body_max - d.decoded),
+        Chunks(ch) => match ch.phase {
+            ChunkData(n) => Some(n),
+            _ => None,
+        },
         _ => None,
+    }
+}
+
+fn advance_chunk(mut ch: ChunkInput, remaining: u64, n: u64) noalloc {
+    let earned = int.saturating_mul(n, ch.work.per_payload_byte)
+    ch.work.credit = int.saturating_add(ch.work.credit, earned)
+    ch.phase = if remaining == n {
+        DataCr
+    } else {
+        ChunkData(remaining - n)
     }
 }
 
 /// Accounts for payload read directly into output, within the current window.
 pub fn advance_body_payload(mut d: Decoder, n: u64) noalloc {
-    d.started = true
-    if d.state == ChunkData {
-        d
-            .chunk_work
-            .credit = int.saturating_add(
-            d.chunk_work.credit,
-            int.saturating_mul(n, d.chunk_work.per_payload_byte),
-        )
-    }
-    d.decoded += n
-    if d.state != UntilEof {
-        d.remaining -= n
-        if d.remaining == 0 {
-            d.state = if d.state == Fixed {
+    match d.state {
+        Fixed(left) => {
+            d.state = if n == left {
                 Finished
             } else {
-                DataCr
+                Fixed(left - n)
             }
+        },
+        UntilEof => {},
+        Chunks(mut ch) => {
+            let ChunkData(left) = ch.phase else {
+                return
+            }
+            advance_chunk(mut ch, left, n)
+        },
+        _ => return,
+    }
+    d.decoded += n
+}
+
+fn start_body(mut d: Decoder) noalloc {
+    if let Chunks(mut ch) = d.state {
+        if ch.phase == BeforeChunks {
+            ch.phase = Line(Size(0, 0))
         }
     }
+}
+
+type ChunkStep: send = NeedChunkBytes | Payload(http1.Span) | EndChunks(Option[TrailerCapture])
+
+fn decode_chunks(
+    mut ch: ChunkInput,
+    b: Bytes,
+    mut at: u64,
+    available: u64,
+    head_max: u64,
+    fields_max: u64,
+) -> Result[ChunkStep, (u16, BodyFault)] noalloc {
+    let len = list.len(b)
+    loop {
+        match ch.phase {
+            BeforeChunks => {
+                ch.phase = Line(Size(0, 0))
+            },
+            Line(current) => {
+                let mut line = current
+                let size = http1.chunk_line(mut line, b, mut at, mut ch.work.credit)
+                    ?=> |status| (status, ChunkFraming)
+                let Some(n) = size else {
+                    ch.phase = Line(line)
+                    return Ok(NeedChunkBytes)
+                }
+                if n > available {
+                    return Error((413, ChunkTooLarge(n)))
+                }
+                ch.phase = if n == 0 {
+                    Terminal(trailer_scan(ch.head_bytes, ch.head_fields))
+                } else {
+                    ChunkData(n)
+                }
+            },
+            ChunkData(left) => {
+                if at == len {
+                    return Ok(NeedChunkBytes)
+                }
+                let start = at
+                let n = order.min(left, len - start)
+                at += n
+                advance_chunk(mut ch, left, n)
+                return Ok(Payload(http1.Span(start, end: at)))
+            },
+            DataCr | DataLf => {
+                if at == len {
+                    return Ok(NeedChunkBytes)
+                }
+                if ch.work.credit == 0 {
+                    return Error((413, ChunkFraming))
+                }
+                let c = b[at]
+                at += 1
+                ch.work.credit -= 1
+                if ch.phase == DataCr && c == 13 {
+                    ch.phase = DataLf
+                } else if ch.phase == DataLf && c == 10 {
+                    ch.phase = Line(Size(0, 0))
+                } else {
+                    return Error((400, ChunkFraming))
+                }
+            },
+            Terminal(mut scan) => {
+                if scan.bytes >= head_max {
+                    return Error((431, BadTrailers))
+                }
+                if at == len {
+                    return Ok(NeedChunkBytes)
+                }
+                if ch.work.credit == 0 {
+                    return Error((413, ChunkFraming))
+                }
+                let c = b[at]
+                at += 1
+                ch.work.credit -= 1
+                scan.bytes += 1
+                if scan_trailer(mut scan, mut ch.capture, c, fields_max)
+                    ?=> |status| (status, BadTrailers) {
+                    return Ok(EndChunks(replace(mut ch.capture, None)))
+                }
+            },
+        }
+    }
+}
+
+fn decoder_fail(mut d: Decoder, status: u16, fault: BodyFault) -> BodyError noalloc {
+    let e = failure(status)
+    d.state = Broken(e, fault)
+    e
 }
 
 /// Consumes a fresh input fragment, returning one body span at a time. used
@@ -186,19 +304,57 @@ pub fn advance_body_payload(mut d: Decoder, n: u64) noalloc {
 /// Done leaves the pipelined tail untouched. Data is a view into this input.
 /// Ex: `http.decode(mut d, input)`.
 pub fn decode(mut d: Decoder, b: Bytes) -> BodyProgress noalloc {
-    http1.decode_body(mut d, b)
+    d.used = 0
+    let step = match d.state {
+        Broken(e, _) => return Failed(e),
+        Finished | ChunkEnd(_) => return Done,
+        Chunks(
+            mut ch,
+        ) => decode_chunks(mut ch, b, mut d.used, d.body_max - d.decoded, d.head_max, d.fields_max),
+        Fixed(_) | UntilEof => {
+            if list.len(b) == 0 {
+                return More
+            }
+            let n = order.min(option.unwrap(body_payload(d)), list.len(b))
+            if n == 0 {
+                return Failed(decoder_fail(mut d, 413, BodyFraming))
+            }
+            advance_body_payload(mut d, n)
+            d.used = n
+            return Data(http1.Span(start: 0, end: n))
+        },
+    }
+    match take step {
+        Ok(Payload(span)) => {
+            d.decoded += span.end - span.start
+            Data(span)
+        },
+        Ok(EndChunks(take saved)) => {
+            d.state = ChunkEnd(take saved)
+            Done
+        },
+        Error((status, fault)) => Failed(decoder_fail(mut d, status, fault)),
+        Ok(NeedChunkBytes) => More,
+    }
 }
 
 /// End of input finishes a close-delimited body; unfinished framing closes permanently.
 pub fn body_eof(mut d: Decoder) -> Result[(), BodyError] noalloc {
-    if d.state == Finished || d.state == UntilEof {
-        d.state = Finished
-        return Ok(())
+    match d.state {
+        Finished | ChunkEnd(_) => Ok(()),
+        UntilEof => {
+            d.state = Finished
+            Ok(())
+        },
+        Broken(e, _) => Error(e),
+        Fixed(_) => Error(decoder_fail(mut d, 400, BodyFraming)),
+        Chunks(ch) => {
+            let fault = if let Terminal(_) = ch.phase {
+                BadTrailers
+            } else {
+                ChunkFraming
+            }
+            Error(decoder_fail(mut d, 400, fault))
+        },
     }
-    if d.state != Broken {
-        d.error = failure(400)
-        d.state = Broken
-        discard_trailers(mut d)
-    }
-    Error(d.error)
 }

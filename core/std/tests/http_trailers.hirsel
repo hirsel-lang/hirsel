@@ -657,3 +657,143 @@ fn trailer_name_policy() {
         }
     }
 }
+
+fn prepaid_digest() -> std.http.TrailerCapture {
+    result
+        .unwrap(std.http.capture_trailers(
+        trailer_names(),
+        std.http.TrailerLimits(bytes: 32, fields: 1),
+    ))
+}
+
+fn reuse_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Body,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let path = std.http.path(req)
+    let chunked = path == b"/first" || path == b"/last"
+    let watched = std.http.watch_trailers(mut body, prepaid_digest())
+    if chunked {
+        result.unwrap(watched)
+        let Error(NotFinished) = std.http.take_trailers(mut body) else {
+            fail("early trailers")
+        }
+    } else {
+        let Error(NotChunked) = watched else {
+            fail("capture on plain body")
+        }
+    }
+    let mut out: Bytes = list.with_capacity(4)
+    if path != b"/empty" {
+        assert(std.http.read(mut body, mut out) == Ok(1))
+    }
+    let late = std.http.watch_trailers(mut body, prepaid_digest())
+    if chunked {
+        let Error(TooLate) = late else {
+            fail("late capture")
+        }
+    } else {
+        let Error(NotChunked) = late else {
+            fail("plain body changed mode")
+        }
+    }
+    assert(std.http.read(mut body, mut out) == Ok(0))
+    if chunked {
+        let trailers = result.unwrap(std.http.take_trailers(mut body))
+        if path == b"/first" {
+            let Some((name, value)) = std.http.trailer_at(trailers, 0) else {
+                fail("lost capture")
+            }
+            assert(name == b"digest-example" && value == b"one" && out == b"a")
+        } else {
+            let None = std.http.trailer_at(trailers, 0) else {
+                fail("stale capture")
+            }
+            assert(out == b"c")
+        }
+        let Error(AlreadyTaken) = std.http.take_trailers(mut body) else {
+            fail("repeated capture")
+        }
+    } else {
+        let Error(NotChunked) = std.http.take_trailers(mut body) else {
+            fail("stale trailers")
+        }
+        assert(
+            if path == b"/empty" {
+                list.len(out) == 0
+            } else {
+                out == b"b"
+            },
+        )
+    }
+    std.http.empty_reply(204, false)
+}
+
+fn reuse_exchange(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    for path in ["/first", "/empty", "/fixed", "/last"] {
+        result.unwrap(std.router.add(mut routes, "POST", path, std.router.raw(reuse_route)))
+    }
+    let mut cfg = request_config()
+    cfg.handler_bytes = 32768
+    let (
+        _server,
+        addr,
+    ) = listen_requests(n, c, tasks, discard_diagnostics(), take cfg, take routes, ())
+    let reply = exchange(
+        n,
+        c,
+        addr,
+        b"POST /first HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nDigest-Example: one\r\n\r\nPOST /empty HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"POST /fixed HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\nbPOST /last HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nc\r\n0\r\n\r\n",
+    )
+    let keep = "HTTP/1.1 204 No Content\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+    let last =
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\n\r\n"
+    reply == string.as_bytes("\(keep)\(keep)\(keep)\(last)")
+}
+
+@test
+fn trailer_reuse_across_framing_modes(tasks: Tasks) waits {
+    for width in [1u64, 2u64, 1024u64] {
+        assert(wire_fixture(tasks, width, reuse_exchange))
+    }
+}
+
+@test
+fn trailer_watch_closes_on_first_decode() {
+    let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let wire = b"1\r\nx\r\n0\r\nDigest-Example: one\r\n\r\n"
+    for split in 0 .. list.len(wire) {
+        let mut reader = result.unwrap(std.http_client.reader())
+        let _ = std.http_client.feed(mut reader, head)
+        assert(result.unwrap(std.http_client.parse_head(mut reader, false, 1)))
+        let mut out: Bytes = list.with_capacity(2)
+        let late = prepaid_digest()
+        let trial = bound bytes 0 {
+            let _ = std.http_client.feed(mut reader, list.slice(wire, 0, split))
+            while let Ok(Data(_)) = std.http_client.read_buffered(mut reader, mut out) {}
+            let Error(TooLate) = std.http_client.reader_watch_trailers(mut reader, take late) else {
+                fail("capture attached after decode")
+            }
+            let _ = std.http_client.feed(mut reader, list.slice(wire, split, list.len(wire)))
+            loop {
+                match std.http_client.read_buffered(mut reader, mut out) {
+                    Ok(Data(_)) => {},
+                    Ok(End) => break,
+                    _ => fail("missing framed end"),
+                }
+            }
+            let Error(TooLate) = std.http_client.reader_take_trailers(mut reader) else {
+                fail("unwatched trailers escaped")
+            }
+            true
+        }
+        let Ok(true) = trial else {
+            fail("unexpected allocation")
+        }
+        assert(out == b"x")
+    }
+}
