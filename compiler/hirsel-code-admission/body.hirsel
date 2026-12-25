@@ -31,11 +31,21 @@ pub type StaticBytes {
     computed: bool,
 }
 
-pub type StaticData {
+pub type ComputedStatic {
+    field: Span,
+    name: String,
     bound: Option[StaticBytes],
-    row: TableRow,
-    constant: Option[String],
-    aggregate: List[ValueNode],
+    nodes: List[ValueNode],
+}
+
+pub type StaticKind =
+    StaticBytesLiteral
+    | StaticAggregate(List[ValueNode])
+    | StaticComputed(ComputedStatic)
+
+pub type StaticData {
+    wire: RowWire,
+    kind: StaticKind,
 }
 
 pub type Module {
@@ -48,30 +58,29 @@ fn static_rows(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[StaticData]
     let n = vector(raw, mut at, d, 2)?
     let mut out: List[StaticData] = list.new()
     for i in 0u64 .. n {
-        let mut r = row_read(at, true)
-        let mut into = table_row(at)
-        let mut name: Option[String] = None
-        let mut nodes: List[ValueNode] = list.new()
-        match byte(raw, mut at)? {
+        let mut r = row_read(at, false, false)
+        let kind = match byte(raw, mut at)? {
             0 => {
                 let _ = word32(raw, mut at)?
                 let _ = byte_vector(raw, mut at, mut d, 3)?
+                StaticBytesLiteral
             },
             1 => {
                 reference(raw, mut at, mut r, LayoutRef)?
-                nodes = value_tree(raw, mut at, mut d, true)?
+                StaticAggregate(value_tree(raw, mut at, mut d, true)?)
             },
             2 => {
                 let start = at
                 field_type(raw, mut at, mut d, 2, mut r)?
-                list.push(mut into.field_ranges, Span(start: start, end: at))
-                name = Some(definition(raw, mut at, mut d)?)
+                let field = Span(start: start, end: at)
+                let name = definition(raw, mut at, mut d)?
+                StaticComputed(ComputedStatic(field: field, name: take name, bound: None, nodes: list.new()))
             },
             _ => return Error(Malformed("unknown Static tag")),
         }
-        finish_row(mut into, mut r, at)
+        let wire = finish_wire(mut r, at)
         row(mut d, i, 40)?
-        list.push(mut out, StaticData(bound: None, row: take into, constant: take name, aggregate: take nodes))
+        list.push(mut out, StaticData(wire: take wire, kind: take kind))
     }
     Ok(take out)
 }
@@ -82,7 +91,7 @@ fn local_body(raw: Bytes, mut at: u64, mut d: Debit) -> Result[LocalBody, Admiss
     let mut pools = Pools(values: growth(), args: growth(), steps: growth(), arms: growth())
     let n = count(raw, mut at)?
     for i in 0u64 .. n {
-        let mut params = row_read(at, false)
+        let mut params = row_read(at, false, false)
         value_range(raw, mut at, mut d, mut pools.values, mut params)?
         let params = body_row(mut params, at)
         let start = list.len(instructions)
@@ -110,7 +119,7 @@ fn local_body(raw: Bytes, mut at: u64, mut d: Debit) -> Result[LocalBody, Admiss
     let mut lanes: Bytes = list.new()
     let value_count = vector(raw, mut at, d, 3)?
     for i in 0u64 .. value_count {
-        let mut r = row_read(at, false)
+        let mut r = row_read(at, false, false)
         let ty = lane_type(raw, mut at, mut r, true)?
         row(mut d, i, 8)?
         list.push(mut lanes, ty)
@@ -119,7 +128,7 @@ fn local_body(raw: Bytes, mut at: u64, mut d: Debit) -> Result[LocalBody, Admiss
     let mut slots: List[BodyRow] = list.new()
     let slot_count = vector(raw, mut at, d, 3)?
     for i in 0u64 .. slot_count {
-        let mut r = row_read(at, false)
+        let mut r = row_read(at, false, false)
         place_type(raw, mut at, mut r, false)?
         row(mut d, i, 8)?
         list.push(mut slots, body_row(mut r, at))
@@ -202,22 +211,25 @@ fn check_global_refs(refs: List[Reference], m: Module) -> Result[(), AdmissionEr
     Ok(())
 }
 
-fn check_table_row(r: TableRow, m: Module) -> Result[(), AdmissionError] {
-    check_global_refs(r.refs, m)?
-    for hook in r.hooks {
-        if let Some(id) = view hook {
-            if int.widen(id) >= list.len(m.functions) { return Error(outside()) }
+fn check_shape_hooks(hooks: ShapeHooks, fn_count: u64) -> Result[(), AdmissionError] {
+    for hook in [hooks.drop, hooks.clone, hooks.codec, hooks.key_codec] {
+        if let Some(id) = hook {
+            if int.widen(id) >= fn_count { return Error(outside()) }
         }
     }
     Ok(())
 }
 
 fn check_globals(m: Module) -> Result[(), AdmissionError] {
-    for r in m.tables.shapes { check_table_row(r, m)? }
-    for r in m.tables.signatures { check_table_row(r, m)? }
-    for r in m.tables.pointees { check_table_row(r, m)? }
-    for r in m.tables.instances { check_table_row(r, m)? }
-    for data in m.statics { check_table_row(data.row, m)? }
+    let fn_count = list.len(m.functions)
+    for r in m.tables.shapes {
+        check_global_refs(r.wire.refs, m)?
+        check_shape_hooks(r.hooks, fn_count)?
+    }
+    for r in m.tables.signatures { check_global_refs(r.wire.refs, m)? }
+    for r in m.tables.pointees { check_global_refs(r.wire.refs, m)? }
+    for r in m.tables.instances { check_global_refs(r.wire.refs, m)? }
+    for data in m.statics { check_global_refs(data.wire.refs, m)? }
     for f in m.functions {
         if int.widen(f.instance) >= list.len(m.tables.instances) ||
             int.widen(f.signature) >= list.len(m.tables.signatures) {
@@ -240,11 +252,11 @@ fn check_globals(m: Module) -> Result[(), AdmissionError] {
 
 fn body_payload(raw: Bytes, mut at: u64, mut d: Debit) -> Result[Module, AdmissionError] {
     at = header(raw, b"HIRBODY\x00\x16\x00", d)?
-    let shapes = table_rows(raw, mut at, mut d, LayoutRef, false)?
-    let signatures = table_rows(raw, mut at, mut d, SignatureRef, false)?
-    let pointees = table_rows(raw, mut at, mut d, PointeeRef, false)?
+    let shapes = shape_rows(raw, mut at, mut d, false)?
+    let signatures = signature_rows(raw, mut at, mut d)?
+    let pointees = pointee_rows(raw, mut at, mut d)?
     let statics = static_rows(raw, mut at, mut d)?
-    let instances = table_rows(raw, mut at, mut d, InstanceRef, false)?
+    let instances = instance_rows(raw, mut at, mut d)?
     let functions = function_table(raw, mut at, mut d)?
     let tables = Tables(shapes: take shapes, signatures: take signatures,
                         pointees: take pointees, instances: take instances)

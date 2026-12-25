@@ -6,20 +6,22 @@ fn token_pointee(raw: Bytes, m: Module, b: LocalBody, v: u32, token: u8) -> bool
     let Pointer(p) = value_type(b, v) else {
         return false
     }
-    let at = m.tables.pointees[int.widen(p)].start
+    let at = m.tables.pointees[int.widen(p)].wire.start
     raw[at] == 10 && raw[at + 1] == token
 }
 
-fn hook_signature(m: Module, hook: u32) -> View[TableRow] in m {
+fn hook_signature(m: Module, hook: u32) -> View[SignatureRow] in m {
     m.tables.signatures[int.widen(m.functions[int.widen(hook)].signature)]
 }
 
-fn unit_hook(sig: TableRow, params: u64) -> bool {
-    list.len(sig.params) == params
-        && list.is_empty(sig.returns)
-        && list.is_empty(sig.anchors)
-        && option.is_none(sig.dest)
-        && !sig.never
+fn unit_hook(sig: SignatureRow, params: u64) -> bool {
+    if list.len(sig.params) != params || !list.is_empty(sig.anchors) {
+        return false
+    }
+    match sig.outcome {
+        Returns(values: returns, dest: dest) => list.is_empty(returns) && option.is_none(dest),
+        Diverges => false,
+    }
 }
 
 fn row_param(raw: Bytes, p: Formal, loan: u8, row: u64) -> Result[bool, AdmissionError] {
@@ -34,7 +36,7 @@ fn node_param(raw: Bytes, m: Module, p: Formal, row: u64) -> Result[bool, Admiss
         return Ok(false)
     }
     let pt = view m.tables.pointees[int.widen(id)]
-    Ok(raw[pt.start] == 1 && raw[pt.start + 1] == 1 && int.widen(pt.refs[0].id) == row)
+    Ok(raw[pt.wire.start] == 1 && raw[pt.wire.start + 1] == 1 && int.widen(pt.wire.refs[0].id) == row)
 }
 
 // Whether a failure can leave the body, directly or through a function it calls.
@@ -84,7 +86,7 @@ fn body_may_fail(raw: Bytes, m: Module, root: u32, mut d: Debit) -> Result[bool,
 fn row_hooks(raw: Bytes, m: Module, i: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let row = view m.tables.shapes[i]
     let repr = row_repr(raw, row)?
-    if let Some(h) = view row.hooks[0] {
+    if let Some(h) = view row.hooks.drop {
         let sig = hook_signature(m, h)
         if repr == 1 {
             if !unit_hook(sig, 1) || !node_param(raw, m, sig.params[0], i)? {
@@ -108,7 +110,7 @@ fn row_hooks(raw: Bytes, m: Module, i: u64, mut d: Debit) -> Result[(), Admissio
             }
         }
     }
-    if let Some(h) = view row.hooks[1] {
+    if let Some(h) = view row.hooks.clone {
         let sig = hook_signature(m, h)
         if !unit_hook(sig, 2)
             || !row_param(raw, sig.params[0], 1, i)?
@@ -121,12 +123,14 @@ fn row_hooks(raw: Bytes, m: Module, i: u64, mut d: Debit) -> Result[(), Admissio
             return Error(InvalidCoreIr("t\(i): a clone body sits on an own row"))
         }
     }
-    for j in 2u64 .. 4 {
-        if let Some(h) = view row.hooks[j] {
+    for codec_hook in [row.hooks.codec, row.hooks.key_codec] {
+        if let Some(h) = view codec_hook {
             let sig = hook_signature(m, h)
-            if !list.is_empty(sig.params)
-                || !list.is_empty(sig.returns)
-                || option.is_none(sig.dest) {
+            let ok = list.is_empty(sig.params) && match sig.outcome {
+                Returns(values: returns, dest: dest) => list.is_empty(returns) && option.is_some(dest),
+                Diverges => false,
+            }
+            if !ok {
                 return Error(InvalidCoreIr(
                     "t\(i): codec maker must return its codec and take no arguments",
                 ))
@@ -139,10 +143,10 @@ fn row_hooks(raw: Bytes, m: Module, i: u64, mut d: Debit) -> Result[(), Admissio
 // A node is a counted or boxed row, or an inline resource or region.
 fn pointee_form(raw: Bytes, m: Module, i: u64) -> Result[(), AdmissionError] {
     let pt = view m.tables.pointees[i]
-    let edge = raw[pt.start + 1]
-    if raw[pt.start] == 1 {
+    let edge = raw[pt.wire.start + 1]
+    if raw[pt.wire.start] == 1 {
         let ok = if edge == 1 {
-            let repr = row_repr(raw, m.tables.shapes[int.widen(pt.refs[0].id)])?
+            let repr = row_repr(raw, m.tables.shapes[int.widen(pt.wire.refs[0].id)])?
             repr == 1 || repr == 2
         } else {
             edge == 2 || edge == 4 || edge == 5 || edge == 21
@@ -150,7 +154,7 @@ fn pointee_form(raw: Bytes, m: Module, i: u64) -> Result[(), AdmissionError] {
         if !ok {
             return Error(InvalidCoreIr("p\(i): invalid node pointee edge"))
         }
-    } else if raw[pt.start] == 3 && edge != 3 && edge != 13 && edge != 22 {
+    } else if raw[pt.wire.start] == 3 && edge != 3 && edge != 13 && edge != 22 {
         return Error(InvalidCoreIr("p\(i): invalid storage pointee form"))
     }
     Ok(())
@@ -240,7 +244,7 @@ fn row_grants(
                 return Ok(true)
             }
         }
-        for r in row.refs {
+        for r in row.wire.refs {
             if r.kind == LayoutRef && seen[int.widen(r.id)] == 0 {
                 list.push(mut pending, r.id)
             }
@@ -254,9 +258,11 @@ fn row_grants(
 fn static_rows_plain(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
     let mut seen: Bytes = list.new()
     for i in 0u64 .. list.len(m.statics) {
-        let data = view m.statics[i].row
-        if raw[data.start] == 1 && row_grants(raw, m, data.refs[0].id, mut seen, mut d)? {
-            return Error(InvalidCoreIr("d\(i): a static value holds a grant or a handle"))
+        let data = view m.statics[i]
+        if let StaticAggregate(_) = data.kind {
+            if row_grants(raw, m, data.wire.refs[0].id, mut seen, mut d)? {
+                return Error(InvalidCoreIr("d\(i): a static value holds a grant or a handle"))
+            }
         }
     }
     Ok(())
@@ -305,7 +311,7 @@ fn finalized_column(
         }
         seen[int.widen(id)] = 1
         let row = view m.tables.shapes[int.widen(id)]
-        if option.is_some(row.hooks[0]) {
+        if option.is_some(row.hooks.drop) {
             return Ok(Some(id))
         }
         for field in row.field_ranges {
@@ -354,16 +360,16 @@ fn row_rules(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] 
     for i in 0u64 .. list.len(m.tables.shapes) {
         carried_form(raw, m, i)?
         row_hooks(raw, m, i, mut d)?
-        if option.is_some(m.tables.shapes[i].hooks[0]) {
+        if option.is_some(m.tables.shapes[i].hooks.drop) {
             finalized = true
         }
     }
     for i in 0u64 .. list.len(m.tables.pointees) {
         pointee_form(raw, m, i)?
         let pt = view m.tables.pointees[i]
-        let (kind, edge) = (raw[pt.start], raw[pt.start+1])
-        if !list.is_empty(pt.refs) && (kind == 2 || kind == 10 && edge == 5 || kind == 1 && (edge == 4 || edge == 5 || edge == 21)) {
-            lends_nothing(raw, m, pt.refs[0].id, mut d)?
+        let (kind, edge) = (raw[pt.wire.start], raw[pt.wire.start+1])
+        if !list.is_empty(pt.wire.refs) && (kind == 2 || kind == 10 && edge == 5 || kind == 1 && (edge == 4 || edge == 5 || edge == 21)) {
+            lends_nothing(raw, m, pt.wire.refs[0].id, mut d)?
         }
     }
     static_rows_plain(raw, m, mut d)?
@@ -379,8 +385,8 @@ fn row_rules(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] 
         }
     }
     for pt in m.tables.pointees {
-        if raw[pt.start] == 3 {
-            plain_columns(raw, m, pt.start + 1, mut d)?
+        if raw[pt.wire.start] == 3 {
+            plain_columns(raw, m, pt.wire.start + 1, mut d)?
         }
     }
     Ok(())
@@ -401,7 +407,7 @@ fn block_operands(
         20 | 28 => {
             let mut kind = 0u8
             if let Pointer(p) = value_type(b, v) {
-                kind = raw[m.tables.pointees[int.widen(p)].start]
+                kind = raw[m.tables.pointees[int.widen(p)].wire.start]
             }
             // The runtime ends environments and packed bytes itself.
             let whole = kind == 1 || kind == 3

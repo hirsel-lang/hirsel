@@ -57,12 +57,12 @@ fn first_use(mut p: RowPool, id: u32, stamp: u64) -> bool {
     true
 }
 
-// The wire of `r` with its table references moved to the pool, or None while
-// it names a row not placed yet. A shape's hooks stay with its body.
-fn pool_row(raw: Bytes, r: TableRow, to: Placed) -> Option[Bytes] {
-    let mut out: Bytes = list.with_capacity(r.end - r.start + 8)
-    let mut at = r.start
-    for link in r.refs {
+// The wire of `w` with its table references moved to the pool, or None while
+// it names a row not placed yet.
+fn pool_wire(raw: Bytes, w: RowWire, to: Placed) -> Option[Bytes] {
+    let mut out: Bytes = list.with_capacity(w.end - w.start + 8)
+    let mut at = w.start
+    for link in w.refs {
         let i: u64 = int.widen(link.id)
         let id = match link.kind {
             LayoutRef => to.shapes[i],
@@ -77,34 +77,49 @@ fn pool_row(raw: Bytes, r: TableRow, to: Placed) -> Option[Bytes] {
         bytebuf.append_uleb(mut out, int.widen(id))
         at = link.end
     }
-    if r.hook_at != 0 {
-        list.append(mut out, list.slice(raw, at, r.hook_at))
-        list.append(mut out, b"\x00\x00\x00")
-        at = r.grant_at
-    }
-    list.append(mut out, list.slice(raw, at, r.end))
+    list.append(mut out, list.slice(raw, at, w.end))
     Some(take out)
 }
 
-fn place_rows(
+// A shape's wire with its references moved to the pool; hooks stay with its body.
+fn pool_shape(raw: Bytes, s: ShapeRow, to: Placed) -> Option[Bytes] {
+    let w = view s.wire
+    let mut out: Bytes = list.with_capacity(w.end - w.start + 8)
+    let mut at = w.start
+    for link in w.refs {
+        let i: u64 = int.widen(link.id)
+        let id = match link.kind {
+            LayoutRef => to.shapes[i],
+            SignatureRef => to.signatures[i],
+            PointeeRef => to.pointees[i],
+            _ => continue,
+        }
+        if id == NOWHERE {
+            return None
+        }
+        list.append(mut out, list.slice(raw, at, link.start))
+        bytebuf.append_uleb(mut out, int.widen(id))
+        at = link.end
+    }
+    list.append(mut out, list.slice(raw, at, s.hook_at))
+    list.append(mut out, b"\x00\x00\x00")
+    list.append(mut out, list.slice(raw, s.grant_at, w.end))
+    Some(take out)
+}
+
+fn place_signatures(
     raw: Bytes,
-    rows: List[TableRow],
-    signatures: bool,
+    rows: List[SignatureRow],
     mut to: Placed,
     mut p: RowPool,
     stamp: u64,
 ) -> Option[u64] {
     let mut moved = 0u64
     for i in 0u64 .. list.len(rows) {
-        let done = if signatures {
-            to.signatures[i]
-        } else {
-            to.pointees[i]
-        }
-        if done != NOWHERE {
+        if to.signatures[i] != NOWHERE {
             continue
         }
-        let Some(take row) = pool_row(raw, rows[i], to) else {
+        let Some(take row) = pool_wire(raw, rows[i].wire, to) else {
             continue
         }
         let id = match map.get(p.ids, row) {
@@ -114,11 +129,35 @@ fn place_rows(
         if !first_use(mut p, id, stamp) {
             return None
         }
-        if signatures {
-            to.signatures[i] = id
-        } else {
-            to.pointees[i] = id
+        to.signatures[i] = id
+        moved += 1
+    }
+    Some(moved)
+}
+
+fn place_pointees(
+    raw: Bytes,
+    rows: List[PointeeRow],
+    mut to: Placed,
+    mut p: RowPool,
+    stamp: u64,
+) -> Option[u64] {
+    let mut moved = 0u64
+    for i in 0u64 .. list.len(rows) {
+        if to.pointees[i] != NOWHERE {
+            continue
         }
+        let Some(take row) = pool_wire(raw, rows[i].wire, to) else {
+            continue
+        }
+        let id = match map.get(p.ids, row) {
+            Some(old) => old,
+            None => add_row(mut p, clone(row), take row),
+        }
+        if !first_use(mut p, id, stamp) {
+            return None
+        }
+        to.pointees[i] = id
         moved += 1
     }
     Some(moved)
@@ -127,9 +166,9 @@ fn place_rows(
 // Place every type row of a body, or refuse a body whose rows cannot share.
 fn place_types(
     raw: Bytes,
-    shapes: List[TableRow],
-    signatures: List[TableRow],
-    pointees: List[TableRow],
+    shapes: List[ShapeRow],
+    signatures: List[SignatureRow],
+    pointees: List[PointeeRow],
     mut pools: RowPools,
     stamp: u64,
 ) -> Option[Placed] {
@@ -157,15 +196,15 @@ fn place_types(
     // Signatures and pointees nest between shapes, never in a cycle.
     let mut left = list.len(signatures) + list.len(pointees)
     while left != 0 {
-        let a = place_rows(raw, signatures, true, mut to, mut pools.signatures, stamp)?
-        let b = place_rows(raw, pointees, false, mut to, mut pools.pointees, stamp)?
+        let a = place_signatures(raw, signatures, mut to, mut pools.signatures, stamp)?
+        let b = place_pointees(raw, pointees, mut to, mut pools.pointees, stamp)?
         if a + b == 0 {
             return None
         }
         left -= a + b
     }
     for i in 0u64 .. list.len(shapes) {
-        let row = pool_row(raw, shapes[i], to)?
+        let row = pool_shape(raw, shapes[i], to)?
         let id: u64 = int.widen(to.shapes[i])
         if id >= known {
             pools.shapes.rows[id] = take row
@@ -188,14 +227,15 @@ fn put_span(mut out: Bytes, data: Bytes) {
     list.append(mut out, data)
 }
 
-fn put_hooks(mut out: Bytes, shapes: List[TableRow]) {
+fn put_hooks(mut out: Bytes, shapes: List[ShapeRow]) {
     let mut rows: Bytes = list.new()
     let mut n = 0u64
     for i in 0u64 .. list.len(shapes) {
+        let h = view shapes[i].hooks
         let mut mask = 0u8
         let mut bit = 1u8
         let mut ids: List[u32] = list.new()
-        for hook in shapes[i].hooks {
+        for hook in [h.drop, h.clone, h.codec, h.key_codec] {
             if let Some(f) = hook {
                 mask = mask | bit
                 list.push(mut ids, f)
@@ -227,13 +267,13 @@ fn pack_body(
     mut d: Debit,
 ) -> Result[bool, AdmissionError] {
     let mut at = header(raw, b"HIRBODY\x00\x16\x00", d)?
-    let shapes = table_rows(raw, mut at, mut d, LayoutRef, false)?
-    let signatures = table_rows(raw, mut at, mut d, SignatureRef, false)?
-    let pointees = table_rows(raw, mut at, mut d, PointeeRef, false)?
+    let shapes = shape_rows(raw, mut at, mut d, false)?
+    let signatures = signature_rows(raw, mut at, mut d)?
+    let pointees = pointee_rows(raw, mut at, mut d)?
     let statics = at
     let _ = static_rows(raw, mut at, mut d)?
     let statics_end = at
-    let instances = table_rows(raw, mut at, mut d, InstanceRef, false)?
+    let instances = instance_rows(raw, mut at, mut d)?
     let marks = [
         list.len(pools.shapes.rows),
         list.len(pools.signatures.rows),
@@ -247,7 +287,7 @@ fn pack_body(
     }
     let mut keys: List[u32] = list.with_capacity(list.len(instances))
     for r in instances {
-        let Some(take row) = pool_row(raw, r, to) else {
+        let Some(take row) = pool_wire(raw, r.wire, to) else {
             return Error(Malformed("instance names no packed type"))
         }
         list.push(
