@@ -116,13 +116,13 @@ The StoreRetention and RunnerGate commands also run the additional selectors
 listed as `fresh/LAW` by `--list`. Each uses the policy's `hirsel` program once
 to capture the area's batch under the checker scratch directory. A caller
 that already included any of those selectors in its report must include the
-whole batch. Include `--grant Net` when recording the second-start law,
-which uses the Store stream service’s loopback grants. To replay just one
-of the additional models, use
+whole batch. Include `--grant Net` when recording the second-start,
+janitor and stream park laws, which use the stream service’s loopback grants.
+To replay just one of the additional models, use
 `--module M --trace-only --trace-from-tests R` with its selector in R. The checker requires
 a complete replay and a violation of `TraceOK` at the step observing the edit.
 
-The live batches cover 17 of the 23 Store models and all six Runner models.
+The live batches cover all 23 Store models and all six Runner models.
 `StoreHorizon` offers one retained MANIFEST under two reclaim kinds, then
 checks an early erase, a backdated retirement and the first legal sweep.
 `StoreHeadClaim` reads HEAD independently across two opens and tests the
@@ -144,6 +144,17 @@ checkpoint adopts its pack. `StoreRestore` checks a Directory restore,
 a power cut and a retry of the same attempt. `StoreSecondStart` reads
 the sealed tail at takeover and recovers both writers' acknowledged rows
 after a cut.
+
+`StoreCapture` reopens a stamped backup after the writer commits and
+cuts under the lease. `StoreErase` follows a refused early finish, the
+recorded erase gate and a janitor sweep of a late receipt. `StoreHold`
+drains a publication export after both references to shared content
+have been released. `StoreJanitor` checks the stream low-water mark
+and batch deletion across settlement. `StoreSequence` deletes the last
+issued key before conversion and checks the counter after reopen and
+a stale write. `StoreStreamPark` checks an unchanged head on wake and
+recovery of both acknowledged rows after close. `StoreCatchUp` defines
+its trace specification in the model itself.
 
 `RunnerRelay` joins two equal attempts, posts one position and delivers
 both replies. `WicketClose` checks the ordered FIN and slot reuse sequence
@@ -176,6 +187,12 @@ refuse the altered row:
 | `StoreFollowerCapture` | a warm read reports the old generation |
 | `StoreRestore` | a retry returns another child |
 | `StoreSecondStart` | recovery loses the first writer's acknowledged row |
+| `StoreCapture` | a post-lease commit appears in the backup |
+| `StoreErase` | a late receipt survives the janitor sweep |
+| `StoreHold` | an acquired export loses a member after release |
+| `StoreJanitor` | the low-water mark passes a live batch |
+| `StoreSequence` | a stale handle advances the counter |
+| `StoreStreamPark` | recovery loses the row committed after wake |
 | `RunnerRelay` | only one joined caller receives the answer |
 | `WicketClose` | the sender still occupies a slot after retirement |
 | `RunnerCredit` | the finished call still holds credit |

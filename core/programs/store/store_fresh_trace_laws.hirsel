@@ -936,3 +936,381 @@ fn test_store_second_start_trace(
     let _ = s3.bucket.finish(take s)
     Ok(())
 }
+
+@test
+fn test_store_capture_trace(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), DeployError] waits {
+    let source = disk_test_directory(d)
+    let target = disk_test_directory(d)
+    let opts = law_small_directory_options(true)
+    let mut db = transfer.deploy_result(open_funded(tasks, source, c, r, opts))?
+    let rows = transfer.deploy_result(law_rows_table(mut db))?
+    let _ = transfer.deploy_result(checkpoint(mut db))?
+    let base = version(snapshot(db))
+    let first = transfer.deploy_result(law_rows_put(mut db, rows, 1, 65, 3))?
+    transfer.deploy_result(durable(mut db, first))?
+    let nonce = exit_attempt_bytes(25)
+    let job = begin_backup(mut db, target, clone(nonce))?
+    let captured = job.stamp.head - base
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"begin\",\"head\":\(captured),\"leased\":\(fresh_bit(export_leased(db)))}\n",
+    ))
+    let later = transfer.deploy_result(law_rows_put(mut db, rows, 2, 66, 3))?
+    transfer.deploy_result(durable(mut db, later))?
+    let cut = transfer.deploy_result(checkpoint(mut db))?
+    transfer.deploy_result(durable(mut db, cut))?
+    let current = version(snapshot(db)) - base
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"cut\",\"head\":\(current),\"leased\":\(fresh_bit(export_leased(db)))}\n",
+    ))
+    let _ = export_copy(take job)?
+    release_export(mut db, nonce)
+    let stamp = read_export_stamp(target)?
+    let image = open_copied(target, c, nonce, opts, false)?
+    let at = snapshot(image.db)
+    let rd = transfer.deploy_result(reader(image.db))?
+    let kept = transfer.deploy_result(get(rd, at, rows, 1))? == Some(b"AAA")
+    let extra = transfer.deploy_result(get(rd, at, rows, 2))? == Some(b"BBB")
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"stamp\",\"head\":\(stamp.head - base),\"image\":\(version(at) - base),\"leased\":\(fresh_bit(export_leased(db))),\"first\":\(fresh_bit(kept)),\"later\":\(fresh_bit(extra)),\"total\":3}\n",
+    ))
+    transfer.deploy_result(close(take db))
+}
+
+fn trace_shared_refs(db: Db, shared: Bytes) -> Result[u64, Error] {
+    let t = publication_table(db)?
+    let roots = pages.holder_heads(db.holders)[0].roots
+    let key = publication_object_key(csim_publication_key(0, shared))
+    match publication_row(roots, t, key)? {
+        Some(Object(refs, _)) => Ok(refs),
+        _ => Ok(0),
+    }
+}
+
+@test
+fn test_store_hold_trace(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, r, csim_publication_options())?
+    let base = version(snapshot(db))
+    let shared = b"shared"
+    let a = csim_publication_retain(mut db, b"first", shared)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"retain\",\"number\":\(a.version - base),\"refs\":\(trace_shared_refs(db, shared)?)}\n",
+    ))
+    let b = csim_publication_retain(mut db, b"second", shared)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"retain\",\"number\":\(b.version - base),\"refs\":\(trace_shared_refs(db, shared)?)}\n",
+    ))
+    let mut export = export_publication(db, a) ?=> |_| Missing("open held publication")
+    let mut bundle = option.unwrap(
+        next_publication_part(mut export) ?=> |_| Missing("read export header"),
+    )
+    release_publication(mut db, a) ?=> |_| Missing("release during export")
+    let gone = match export_publication(db, a) {
+        Error(RevisionUnknown) => true,
+        Error(Store(take why)) => return Error(take why),
+        Ok(_) => false,
+    }
+    let live = csim_publication_read(db, b, b"second", shared)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"release\",\"gone\":\(fresh_bit(gone)),\"live\":\(fresh_bit(live)),\"refs\":\(trace_shared_refs(db, shared)?)}\n",
+    ))
+    release_publication(mut db, b) ?=> |_| Missing("release final publication")
+    let last = version(snapshot(db)) - base
+    let tail = csim_publication_drain(mut export) ?=> |_| Missing("drain released publication")
+    list.append(mut bundle, tail)
+    let complete = bundle == csim_publication_bundle(b"first", shared)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"finish\",\"version\":\(last),\"complete\":\(fresh_bit(complete)),\"total\":4}\n",
+    ))
+    close(take db)
+}
+
+@test
+fn test_store_sequence_trace(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let opts = law_small_directory_options(true)
+    let mut db = open_funded(tasks, dir, c, r, opts)?
+    let old = bind_declaration(mut db, Migrate, seq_old)?
+    for _ in 0u64 .. 2 {
+        let Committed(done) = run(mut db, None, copy_env(old), seq_old_write)? else {
+            fail("initial sequence allocation")
+        }
+        durable(mut db, done.ticket)?
+        let cell = option.unwrap(law_counter_value(reader(db)?, snapshot(db), old.counter)?)
+        result
+            .unwrap(stdout.write(
+            out, "{\"kind\":\"issue\",\"key\":\(done.value),\"cell\":\(cell)}\n",
+        ))
+    }
+    let Committed(
+        removed,
+    ) = run(
+        mut db,
+        None,
+        copy_env(old),
+        fn(mut tx: Tx, rows: SeqTable[EvTwo]) -> Result[bool, Error] {
+            seq_delete(mut tx, rows, 1)
+        },
+    )? else {
+        fail("delete last sequence row")
+    }
+    durable(mut db, removed.ticket)?
+    let cell = option.unwrap(law_counter_value(reader(db)?, snapshot(db), old.counter)?)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"erase\",\"removed\":\(fresh_bit(removed.value)),\"cell\":\(cell)}\n",
+    ))
+    let fresh = bind_declaration(mut db, Migrate, seq_evolved)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"publish\",\"changed\":\(fresh_bit(fresh.rows.id != old.rows.id)),\"owner\":\(fresh_bit(fresh.counter.id == old.counter.id))}\n",
+    ))
+    close_without_cut(take db)?
+    let mut again = open_funded(tasks, dir, c, r, law_small_directory_options(false))?
+    let current = bind_declaration(mut again, Open, seq_evolved)?
+    let rd = reader(again)?
+    let snap = snapshot(again)
+    let first = option.is_some(seq_get(rd, snap, current, 0)?)
+    let last = option.is_some(seq_get(rd, snap, current, 1)?)
+    let cell = option.unwrap(law_counter_value(rd, snap, current.counter)?)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"recover\",\"first\":\(fresh_bit(first)),\"last\":\(fresh_bit(last)),\"cell\":\(cell)}\n",
+    ))
+    let stale = match run(mut again, None, copy_env(old), seq_old_write)? {
+        Aborted(Undone(value: Stale(id), ..)) => fresh_bit(id == old.rows.id),
+        _ => 0u64,
+    }
+    let after = option.unwrap(law_counter_value(rd, snapshot(again), current.counter)?)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"old\",\"stale\":\(stale),\"cell\":\(after),\"total\":6}\n",
+    ))
+    drop(take snap)
+    drop(take rd)
+    close(take again)
+}
+
+@test
+fn test_store_stream_park_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let s = s3.bucket.start(tasks, c, s3.bucket.spec(3818))
+    let mut svc = df_start_service_host(s, tasks, r, "s3.test", 801, df_sid_a(), 10, 0, DF_OP_MS)?
+    let prefix = "trace-park/"
+    let mut x = exit_open_attached(s, tasks, r, mut svc, clone(prefix), true, 4)?
+    let id = x.store
+    let pair = claim_of(x)?
+    bucket_law_commit(mut x, 1)?
+    let before = pk_rows_mask(mut x)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"ack\",\"epoch\":\(pair.epoch),\"mask\":\(before)}\n",
+    ))
+    park(take x)?
+    let parked = pk_head_bytes(s, tasks, 803, prefix)?
+    let (cap, attach) = history.history_decode_head_attach(parked)?
+    let tails = option.unwrap(attach)
+    let live = option.unwrap(tails.live)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"park\",\"epoch\":\(cap.head.pair.epoch),\"inc\":\(live.inc),\"sealed\":\(list.len(tails.sealed))}\n",
+    ))
+    let mut woke = pk_open_continue(s, tasks, r, mut svc, "s3.test", 806, prefix, id, clone(pair))?
+    let same = claim_of(woke)? == pair && pk_head_bytes(s, tasks, 808, prefix)? == parked
+    let mask = pk_rows_mask(mut woke)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"wake\",\"same\":\(fresh_bit(same)),\"mask\":\(mask)}\n",
+    ))
+    bucket_law_commit(mut woke, 2)?
+    let ack = pk_rows_mask(mut woke)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"ack\",\"epoch\":\(claim_of(woke)?.epoch),\"mask\":\(ack)}\n",
+    ))
+    close(take woke)?
+    let (_, after) = df_head_attach_live(s, tasks, "s3.test", 809, prefix)?
+    let recovered = pk_fresh_mask(s, tasks, r, 812, prefix)?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"close\",\"attached\":\(fresh_bit(option.is_some(after))),\"mask\":\(recovered),\"total\":5}\n",
+    ))
+    close_journal_service(take svc)?
+    let _ = s3.bucket.finish(take s)
+    Ok(())
+}
+
+fn trace_stream_low(s: s3.bucket.Bucket, tasks: Tasks, seed: u64) -> Result[u64, Error] waits {
+    let mut client = stream_service_client(s, tasks, seed, "", "us-east-1")?
+    let mut raw: Bytes = list.with_capacity(4096)
+    let _ = history.history_fetch(
+        mut client,
+        stream_service_key(string.from("reg")),
+        mut raw,
+        s3.deadline_after_ms(client, DF_OP_MS),
+    )?
+    let reg = manifest.stream_register_decode(raw, stream_law_sid(), 0)?
+    if reg.low_inc != 1 {
+        return Error(Missing("first stream incarnation"))
+    }
+    Ok(reg.low_seq)
+}
+
+@test
+fn test_store_janitor_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let s = s3.bucket.start(tasks, c, s3.bucket.spec(3819))
+    let mut service = stream_gc_service(s, tasks, r, 91, 6, 16, 1)?
+    stream_gc_make_place(s, tasks, r, 92, string.from("p1/"))?
+    let mut x = stream_gc_open_attached(s, tasks, r, mut service, 93, string.from("p1/"))?
+    let (_, attached) = df_head_attach_live(s, tasks, "s3.test", 94, string.from("p1/"))?
+    let start = option.unwrap(option.unwrap(attached).live)
+    bucket_law_commit(mut x, 1)?
+    bucket_law_commit(mut x, 2)?
+    let low = trace_stream_low(s, tasks, 95)?
+    let held = !stream_retire_absent(s, tasks, stream_retire_batch(1, 2))?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"live\",\"from\":\(start.from_seq),\"low\":\(low),\"held\":\(fresh_bit(held))}\n",
+    ))
+    let cut = checkpoint(mut x)?
+    durable(mut x, cut)?
+    let (_, after) = df_head_attach_live(s, tasks, "s3.test", 96, string.from("p1/"))?
+    let settled = option.unwrap(after)
+    let tail = option.unwrap(settled.live)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"settle\",\"from\":\(tail.from_seq),\"sealed\":\(list.len(settled.sealed))}\n",
+    ))
+    bucket_law_commit(mut x, 3)?
+    let _ = journal_owed(mut service)?
+    let raised = trace_stream_low(s, tasks, 97)?
+    let mut removed = 0u64
+    for b in 1u64 .. 4 {
+        removed += fresh_bit(stream_retire_absent(s, tasks, stream_retire_batch(1, b))?)
+    }
+    let current = !stream_retire_absent(s, tasks, stream_retire_batch(1, 4))?
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"retire\",\"low\":\(raised),\"removed\":\(removed),\"current\":\(fresh_bit(current)),\"total\":3}\n",
+    ))
+    close(take x)?
+    close_journal_service(take service)?
+    let _ = s3.bucket.finish(take s)
+    Ok(())
+}
+
+@test
+fn test_store_erase_trace(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let signer = l54r_signer(0x55)
+    let scope = b"place/trace-erase"
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(3820))
+    let (take db, _, hv) = l54r_setup_place(sim, tasks, r, signer, scope, true, 2)?
+    close(take db)?
+    let mut client = stream_service_client(sim, tasks, 62, "pA/", "us-east-1")?
+    let base = reader_hold_law_mark(mut client)?
+    let ret = l54r_sign_retirement(signer, r, scope, hv, 1, Some(2u32), L54R_T0)
+    let mut removal = l54r_removal_order(client, hv, 0x85, Some(take ret))
+    let installer = stream_service_client(sim, tasks, 63, "pA/", "us-east-1")?
+    let TerminalInstalled(
+        take winner,
+    ) = prepare_place_tombstone(take installer, r, clone(removal), ["bucket"], DF_OP_MS)? else {
+        fail("missing terminal claim")
+    }
+    removal.pinned = Some(clone(winner))
+    let key = retirement_receipt_key(winner)?
+    let mut raw = l54r_fetch_receipt_bytes(mut client, clone(key))?
+    let receipt = retirement_receipt_view(raw, s3.bucket_config(client), 1, hv.store, winner)?
+    let retired = L54R_T0 + L54R_DAY_MS
+    let end = retired + 2 * L54R_DAY_MS
+    let mut designation = FinishEraseDesignation(
+        receipt_key: clone(key),
+        receipt_digest: receipt.digest,
+        receipt_len: receipt.len,
+        retired_at_ms: retired,
+        end_ms: end,
+        time_proof: l54r_sign_time(signer, r, scope, 1, true, end - 1),
+    )
+    let early = match finish_place_erase(mut client, clone(removal), designation, DF_OP_MS) {
+        Error(WindowOpen(until)) => fresh_bit(until == end),
+        Error(take why) => return Error(take why),
+        Ok(_) => 0u64,
+    }
+    let blocked = match sweep_place_tombstone(mut client, clone(removal), DF_OP_MS) {
+        Error(Missing("finish_place_erase")) => 1u64,
+        Error(take why) => return Error(take why),
+        Ok(_) => 0u64,
+    }
+    let before = pk_head_bytes(sim, tasks, 64, string.from("pA/"))?
+    let held = horizon_debris_left(mut client, key)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"early\",\"window\":\(early),\"blocked\":\(blocked),\"gate\":\(fresh_bit(option.is_some(history.history_erase_gate(before)?))),\"receipt\":\(fresh_bit(held))}\n",
+    ))
+    designation.time_proof = l54r_sign_time(signer, r, scope, 1, true, end)
+    let done = finish_place_erase(mut client, clone(removal), designation, DF_OP_MS)?
+    let head = pk_head_bytes(sim, tasks, 65, string.from("pA/"))?
+    let man = horizon_reclaim_present(mut client, "m-", base.mark.manifest)
+    let pack = horizon_reclaim_present(mut client, "p-", base.packs[0])
+    let left = horizon_debris_left(mut client, key)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"finish\",\"gate\":\(fresh_bit(option.is_some(history.history_erase_gate(head)?))),\"man\":\(fresh_bit(man)),\"pack\":\(fresh_bit(pack)),\"receipt\":\(fresh_bit(left)),\"done\":\(fresh_bit(done))}\n",
+    ))
+    let mut marker: Bytes = list.new()
+    history.history_create(
+        mut client,
+        key,
+        mut raw,
+        mut marker,
+        s3.deadline_after_ms(client, DF_OP_MS),
+    )?
+    let late = horizon_debris_left(mut client, key)
+    let swept = sweep_place_tombstone(mut client, removal, DF_OP_MS)?
+    let remaining = horizon_debris_left(mut client, key)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"sweep\",\"late\":\(fresh_bit(late)),\"swept\":\(fresh_bit(swept)),\"receipt\":\(fresh_bit(remaining)),\"total\":3}\n",
+    ))
+    drop(take client)
+    let _ = s3.bucket.finish(take sim)
+    Ok(())
+}
