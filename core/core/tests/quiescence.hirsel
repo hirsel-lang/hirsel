@@ -239,3 +239,282 @@ fn served_port_quiesces_with_host_listener(n: Net, _real: Clock, tasks: Tasks) w
     assert(ended)
     assert(got == 7)
 }
+
+fn echo_conn_fiber(take req: Inbox[u64], take rep: Client[u64], rounds: u64) -> u64 waits {
+    let mut sum = 0u64
+    for _ in 0u64 .. rounds {
+        let v = result.unwrap(conn.receive(req))
+        sum += v
+        result.unwrap(conn.send(rep, v))
+    }
+    sum
+}
+
+type FiberReg: cross {
+    give_req: Client[Client[u64]],
+    rep: Client[u64]
+}
+
+fn multi_fiber_receiver_unit(
+    tasks: Tasks,
+    take give_reg: Client[Client[FiberReg]],
+    fibers: u64,
+    rounds: u64,
+) -> u64 waits {
+    let reg_pair: Result[(Client[FiberReg], Inbox[FiberReg]), Capacity] = conn.new(fibers, bytes 0)
+    let (reg_tx, take regs) = result.unwrap(take reg_pair)
+    result.unwrap(conn.send(give_reg, take reg_tx))
+    let mut children = result.unwrap(task.set::[u64](fibers))
+    for _ in 0u64 .. fibers {
+        let FiberReg(give_req: take give_req, rep: take rep) = result.unwrap(conn.receive(regs))
+        let req_pair: Result[(Client[u64], Inbox[u64]), Capacity] = conn.new(1, bytes 0)
+        let (req_tx, take req_rx) = result.unwrap(take req_pair)
+        let h = task.spawn(tasks, bytes 65536, take req_rx, take rep, rounds, echo_conn_fiber)
+        let _ = task.add(mut children, take h)
+        result.unwrap(conn.send(give_req, take req_tx))
+    }
+    let mut total = 0u64
+    for _ in 0u64 .. fibers {
+        match task.next(mut children, Never) {
+            Done(_, Ok(v)) => {
+                total += v
+            },
+            _ => fail("receiver child failed"),
+        }
+    }
+    total
+}
+
+fn sender_unit_driver(take reg: Client[FiberReg], rounds: u64, base: u64) -> u64 waits {
+    let hand_pair: Result[
+        (Client[Client[u64]], Inbox[Client[u64]]),
+        Capacity,
+    ] = conn.new(1, bytes 0)
+    let (hand_tx, take hand_rx) = result.unwrap(take hand_pair)
+    let rep_pair: Result[(Client[u64], Inbox[u64]), Capacity] = conn.new(1, bytes 0)
+    let (rep_tx, take rep_rx) = result.unwrap(take rep_pair)
+    result.unwrap(conn.send(reg, FiberReg(give_req: take hand_tx, rep: take rep_tx)))
+    let req_tx = result.unwrap(conn.receive(hand_rx))
+    let mut sum = 0u64
+    for i in 1u64 ..= rounds {
+        let v = base + i
+        result.unwrap(conn.send(req_tx, v))
+        let echoed = result.unwrap(conn.receive(rep_rx))
+        assert(echoed == v)
+        sum += echoed
+    }
+    sum
+}
+
+fn parked_sibling(take inbox: Inbox[u64]) -> u64 waits {
+    match conn.receive(inbox) {
+        Ok(v) => v,
+        Error(_) => 0,
+    }
+}
+
+fn transition_then_park_unit(tasks: Tasks, take ready: Client[Client[u64]]) -> u64 waits {
+    let gate_pair: Result[(Client[u64], Inbox[u64]), Capacity] = conn.new(1, bytes 0)
+    let (gate_tx, take gate_rx) = result.unwrap(take gate_pair)
+    result.unwrap(conn.send(ready, take gate_tx))
+    let sib_pair: Result[(Client[u64], Inbox[u64]), Capacity] = conn.new(1, bytes 0)
+    let (_sib_tx, take sib_rx) = result.unwrap(take sib_pair)
+    let _sib = task.spawn(tasks, bytes 65536, take sib_rx, parked_sibling)
+    match conn.receive(gate_rx) {
+        Ok(v) => v,
+        Error(_) => 0,
+    }
+}
+
+// Class-level Dekker proof for `park_child` <-> `post_child` and the one-time
+// single-task -> multi-task (`unit_indexed` 0->1) transition:
+// 1. A multi-task unit with 4 local fibers concurrently parks/unparks while 4
+//    separate sender units drive 250 cross-thread wake round-trips each (1000
+//    total wakes). Any lost wakeup hangs the test.
+// 2. Repeatedly cancels a unit right as it flips from unindexed single-task to
+//    indexed multi-task, catching any lost cancellation across the transition.
+@test
+fn multi_task_unit_park_child_post_child_stress(tasks: Tasks) waits {
+    let fibers = 4u64
+    let rounds = 250u64
+    let hand_pair: Result[
+        (Client[Client[FiberReg]], Inbox[Client[FiberReg]]),
+        Capacity,
+    ] = conn.new(1, bytes 0)
+    let (hand_tx, take hand_rx) = result.unwrap(take hand_pair)
+    let receiver = task.spawn_unit(
+        tasks,
+        bytes 2097152,
+        tasks,
+        take hand_tx,
+        fibers,
+        rounds,
+        multi_fiber_receiver_unit,
+    )
+    let reg_tx = result.unwrap(conn.receive(hand_rx))
+    let mut senders = result.unwrap(task.set::[u64](fibers))
+    let mut expected = 0u64
+    for f in 0u64 .. fibers {
+        let base = f * 1000u64
+        let h = task.spawn_unit(
+            tasks,
+            bytes 262144,
+            conn.client(reg_tx),
+            rounds,
+            base,
+            sender_unit_driver,
+        )
+        let _ = task.add(mut senders, take h)
+        expected += rounds * base + (rounds * (rounds + 1u64)) / 2u64
+    }
+    drop(take reg_tx)
+    let mut sent_total = 0u64
+    for _ in 0u64 .. fibers {
+        match task.next(mut senders, Never) {
+            Done(_, Ok(v)) => {
+                sent_total += v
+            },
+            _ => fail("sender unit failed"),
+        }
+    }
+    let recv_total = result.unwrap(task.join(take receiver))
+    assert(sent_total == expected)
+    assert(recv_total == expected)
+
+    for _ in 0u64 .. 64u64 {
+        let ready_pair: Result[
+            (Client[Client[u64]], Inbox[Client[u64]]),
+            Capacity,
+        ] = conn.new(1, bytes 0)
+        let (ready_tx, take ready_rx) = result.unwrap(take ready_pair)
+        let mut h = task.spawn_unit(
+            tasks,
+            bytes 524288,
+            tasks,
+            take ready_tx,
+            transition_then_park_unit,
+        )
+        let _gate_tx = result.unwrap(conn.receive(ready_rx))
+        task.cancel(mut h)
+        let _ = task.join(take h)
+    }
+}
+
+fn burst_collector(take from: Inbox[u32], take done: Sender[u32], rounds: u64, burst: u64) waits {
+    for _ in 0u64 .. rounds {
+        let mut sum = 0u32
+        for _ in 0u64 .. burst {
+            sum += result.unwrap(conn.receive(from))
+        }
+        result.unwrap(channel.send(done, sum))
+    }
+}
+
+// Class-level Dekker proof for lockless `wait_for`/`end_wait` <-> active
+// `clock.idle` / `wake_idling` scans: 4 separate units relay 60 bursts of 16
+// messages while `clock.idle` scans concurrently on every virtual-clock round.
+// Each sleep wake must observe all 16 messages arrived (no false quiescence),
+// every round must wake (no missed quiescence), and rapid `end_wait` stack pops
+// concurrent with `hold_waits`/`busy_held` must never fault or tear.
+@test
+fn concurrent_wait_for_end_wait_and_idle_scans_stress(tasks: Tasks) waits {
+    let rounds = 60u64
+    let burst = 16u64
+    let end_pair: Result[(Client[u32], Inbox[u32]), Capacity] = conn.new(burst, bytes 0)
+    let (end_tx, take end_rx) = result.unwrap(take end_pair)
+    let backs: Result[(Client[Client[u32]], Inbox[Client[u32]]), Capacity] = conn.new(4, bytes 0)
+    let (back_tx, take back_rx) = result.unwrap(take backs)
+    let (done_tx, done_rx): (Sender[u32], Receiver[u32]) = channel.new(1u64)
+    let collector = task.spawn(
+        tasks,
+        bytes 65536,
+        take end_rx,
+        take done_tx,
+        rounds,
+        burst,
+        burst_collector,
+    )
+
+    let u3 = task.spawn_unit(tasks, bytes 65536, conn.client(back_tx), take end_tx, pass_on)
+    let c3 = result.unwrap(conn.receive(back_rx))
+    let u2 = task.spawn_unit(tasks, bytes 65536, conn.client(back_tx), take c3, pass_on)
+    let c2 = result.unwrap(conn.receive(back_rx))
+    let u1 = task.spawn_unit(tasks, bytes 65536, conn.client(back_tx), take c2, pass_on)
+    let c1 = result.unwrap(conn.receive(back_rx))
+    let u0 = task.spawn_unit(tasks, bytes 65536, take back_tx, take c1, pass_on)
+    let head = result.unwrap(conn.receive(back_rx))
+
+    let (c, h) = provide.clock(0, 0)
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let driver = task.spawn(tasks, bytes 65536, take h, take stopping, idle_driver)
+
+    for r in 1u64 ..= rounds {
+        let mut want = 0u32
+        for i in 0u32 .. 16u32 {
+            let v = i + 1u32
+            want += v
+            result.unwrap(conn.send(head, v))
+        }
+        host.sleep_until(c, r * 1000u64)
+        assert(result.unwrap(channel.try_receive(done_rx)) == want)
+    }
+
+    drop(take head)
+    result.unwrap(task.join(take u0))
+    result.unwrap(task.join(take u1))
+    result.unwrap(task.join(take u2))
+    result.unwrap(task.join(take u3))
+    result.unwrap(task.join(take collector))
+    result.unwrap(channel.send(stop, ()))
+    result.unwrap(task.join(take driver))
+}
+
+fn single_unit_virtual_sleeper(c: Clock, take log: Client[u64], t1: u64, t2: u64, t3: u64) waits {
+    host.sleep_until(c, t1)
+    result.unwrap(conn.send(log, t1))
+    host.sleep_until(c, t2)
+    result.unwrap(conn.send(log, t2))
+    host.sleep_until(c, t3)
+    result.unwrap(conn.send(log, t3))
+}
+
+// Verifies that unindexed single-task units (`unit_indexed == 0`) maintain
+// `IdleTask.clocks` for `link_virtual` and wake in exact virtual-clock order.
+@test
+fn single_task_unit_virtual_clock_quiescence(tasks: Tasks) waits {
+    let (c, h) = provide.clock(0, 0)
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let driver = task.spawn(tasks, bytes 65536, take h, take stopping, idle_driver)
+    let log_pair: Result[(Client[u64], Inbox[u64]), Capacity] = conn.new(8, bytes 0)
+    let (log_tx, take log_rx) = result.unwrap(take log_pair)
+    let a = task.spawn_unit(
+        tasks,
+        bytes 65536,
+        c,
+        conn.client(log_tx),
+        100u64,
+        300u64,
+        600u64,
+        single_unit_virtual_sleeper,
+    )
+    let b = task.spawn_unit(
+        tasks,
+        bytes 65536,
+        c,
+        take log_tx,
+        200u64,
+        400u64,
+        700u64,
+        single_unit_virtual_sleeper,
+    )
+    assert(result.unwrap(conn.receive(log_rx)) == 100u64)
+    assert(result.unwrap(conn.receive(log_rx)) == 200u64)
+    assert(result.unwrap(conn.receive(log_rx)) == 300u64)
+    assert(result.unwrap(conn.receive(log_rx)) == 400u64)
+    assert(result.unwrap(conn.receive(log_rx)) == 600u64)
+    assert(result.unwrap(conn.receive(log_rx)) == 700u64)
+    result.unwrap(task.join(take a))
+    result.unwrap(task.join(take b))
+    result.unwrap(channel.send(stop, ()))
+    result.unwrap(task.join(take driver))
+}

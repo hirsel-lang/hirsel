@@ -44,12 +44,24 @@ fn queue(ctx: u64) -> u64 noalloc {
     }
 }
 
+// @live-begin
+// Per-unit monotonic flag: 0 while the unit has never spawned a local sibling,
+// 1 once it becomes multi-task. Stored in unused DirectContext.reserved_528 on
+// the unit root (zero-initialized on allocation, never cleared).
+@private_kernel
+fn unit_indexed(ctx: u64) -> u64 noalloc {
+    rt.borrow(DirectContext, ctx).unit_root + rt.offset_of(DirectContext, reserved_528)
+}
+// @live-end
+
 // Cooperative test units share a queue. Recorded turns retain their rotation.
+// Single-task live units stay unindexed until their first local spawn, skipping
+// child-notice locks and park/unpark index maintenance on every park/wake.
 @private_kernel
 fn indexed_queue(ctx: u64) -> bool noalloc {
     // @record false
     // @live-begin
-    rt.borrow(DirectContext, ctx).test_run == 0
+    rt.borrow(DirectContext, ctx).test_run == 0 && rt.atomic_load64(unit_indexed(ctx), Acquire) != 0
     // @live-end
 }
 
@@ -132,19 +144,61 @@ fn clock_generation(ctx: u64) -> u64 noalloc {
     root_counters(rt.borrow(DirectContext, ctx).root) + rt.offset_of(RootCounters, generation)
 }
 
+// Child wake posting paired with `park_child` and `take_notices`:
+// - Single-task units (`unit_indexed == 0`) bypass indexing altogether: no lock,
+//   no fence, no RMW. The one-time 0->1 transition in `spawn` runs while the
+//   sole task is running (not parked) and acquires/releases `foreign_pool` to
+//   serialize against concurrent `cancel_task`.
+// - On multi-task units (`unit_indexed == 1`):
+//   - On the target's own unit thread (`current.unit_root == cx.unit_root`),
+//     `park_child` cannot run concurrently: an unparked task (`return_sp == 0`)
+//     returns with zero locks/fences/RMWs, and a ready parked task unparks
+//     directly via `make_runnable` so a following `promote_task` takes no lock.
+//   - Cross-thread wakers acquire `list + 8` directly (serialized with
+//     `park_child` and `take_notices` without any extra fence).
 @private_kernel
 fn post_child(ctx: u64) noalloc {
     let cx = rt.borrow(DirectContext, ctx)
-    if cx.task != 0 && indexed_queue(ctx) {
-        let list = child_notices(cx.unit_root)
+    let t = cx.task
+    if t != 0 && indexed_queue(ctx) {
         let q = ctx + rt.offset_of(DirectContext, local_queue)
-        lock(list + 8)
-        if rt.atomic_load64(q + rt.offset_of(TaskQueue, return_sp), Acquire) != 0
-            && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
-            dlist_push(list, q, 8)
+        let gen_slot = q + rt.offset_of(TaskQueue, return_sp)
+        let current = rt.tls_get()
+        if current != 0
+            && (current & 1) == 0
+            && rt.borrow(DirectContext, current).unit_root == cx.unit_root {
+            if rt.atomic_load64(gen_slot, Relaxed) != 0 {
+                if child_ready(t) && rt.borrow(DirectTask, t).prev != 0 {
+                    make_runnable(queue(ctx), t)
+                } else {
+                    let list = child_notices(cx.unit_root)
+                    lock(list + 8)
+                    if rt.atomic_load64(gen_slot, Relaxed) != 0
+                        && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
+                        dlist_push(list, q, 8)
+                    }
+                    unlock(list + 8)
+                }
+            }
+        } else {
+            let list = child_notices(cx.unit_root)
+            lock(list + 8)
+            if rt.atomic_load64(gen_slot, Acquire) != 0
+                && rt.load64(q + rt.offset_of(TaskQueue, tail)) == 0 {
+                dlist_push(list, q, 8)
+            }
+            unlock(list + 8)
         }
-        unlock(list + 8)
     }
+}
+
+@private_kernel
+fn single_ready(t: u64, ctx: u64, clock: u64) -> bool noalloc {
+    let due = rt.borrow(DirectTask, t).wait_deadline
+    due == 0
+        || child_ready(t)
+        || shared_pending(ctx)
+        || (due != 0xffffffffffffffff && due <= pass_nanos(clock))
 }
 
 @private_kernel
@@ -355,36 +409,43 @@ fn first_ready(q: u64, unit: u64, start: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn finish_unpark(q: u64, t: u64) noalloc {
+    let tv = rt.borrow(DirectTask, t)
+    let ctx = tv.child
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let state = rt.borrow_mut(IdleTask, idle_task(unit))
+    if tv.wait_deadline != 0xffffffffffffffff && !clock_child(t) {
+        leave_timers(q, t, idle_task(unit))
+    }
+    if state.blocked == t {
+        state.blocked = tv.next
+    }
+    if state.clocks == t {
+        state.clocks = tv.next
+    }
+}
+
+@private_kernel
 fn unpark_child(q: u64, t: u64) noalloc {
     let tv = rt.borrow(DirectTask, t)
     let ctx = tv.child
     let notice = ctx + rt.offset_of(DirectContext, local_queue)
     let gen_slot = notice + rt.offset_of(TaskQueue, return_sp)
-    if rt.atomic_load64(gen_slot, Acquire) != 0 {
+    if rt.atomic_load64(gen_slot, Relaxed) != 0 {
         let unit = rt.borrow(DirectContext, ctx).unit_root
-        let state = rt.borrow_mut(IdleTask, idle_task(unit))
         let list = child_notices(unit)
         lock(list + 8)
         dlist_unlink(list, notice, 8)
         rt.atomic_store64(gen_slot, 0, Release)
         unlock(list + 8)
-        if tv.wait_deadline != 0xffffffffffffffff && !clock_child(t) {
-            leave_timers(q, t, idle_task(unit))
-        }
-        if state.blocked == t {
-            state.blocked = tv.next
-        }
-        if state.clocks == t {
-            state.clocks = tv.next
-        }
+        finish_unpark(q, t)
     }
 }
 
 @private_kernel
-fn make_runnable(q: u64, t: u64) noalloc {
+fn requeue_runnable(q: u64, t: u64) noalloc {
     let tv = rt.borrow_mut(DirectTask, t)
     let ctx = tv.child
-    unpark_child(q, t)
     tv.wait_deadline = 0
     unlink_child(q, t)
     let state = rt.borrow(IdleTask, idle_task(rt.borrow(DirectContext, ctx).unit_root))
@@ -392,14 +453,31 @@ fn make_runnable(q: u64, t: u64) noalloc {
 }
 
 @private_kernel
+fn make_runnable(q: u64, t: u64) noalloc {
+    unpark_child(q, t)
+    requeue_runnable(q, t)
+}
+
+@private_kernel
 fn take_notices(q: u64, list: u64) noalloc {
     let mut node = rt.atomic_load64(list, Acquire)
     while node != 0 {
         let t = rt.borrow(DirectContext, node - rt.offset_of(DirectContext, local_queue)).task
+        let gen_slot = node + rt.offset_of(TaskQueue, return_sp)
+        let mut unparked = false
+        let mut ready = false
         lock(list + 8)
         dlist_unlink(list, node, 8)
+        ready = child_ready(t)
+        if ready && rt.atomic_load64(gen_slot, Relaxed) != 0 {
+            rt.atomic_store64(gen_slot, 0, Release)
+            unparked = true
+        }
         unlock(list + 8)
-        if child_ready(t) {
+        if unparked {
+            finish_unpark(q, t)
+            requeue_runnable(q, t)
+        } else if ready {
             make_runnable(q, t)
         }
         node = rt.atomic_load64(list, Acquire)
@@ -868,6 +946,10 @@ fn run_one(q: u64) -> bool noalloc {
         let ctx = rt.borrow(DirectTask, head).child
         if indexed_queue(ctx) {
             head = dispatch_ready(q, ctx, clock)
+        } else if rt.borrow(DirectContext, ctx).test_run == 0 {
+            if !single_ready(head, ctx, clock) {
+                head = 0
+            }
         } else {
             // @live-end
             head = rotate_sleepers(q, clock)
@@ -896,6 +978,11 @@ fn run_one(q: u64) -> bool noalloc {
         if unit.front == t {
             unit.front = 0
         }
+        // @live-begin
+        if cx.test_run == 0 && rt.load64(unit_indexed(ctx)) == 0 {
+            unit.clocks = 0
+        }
+        // @live-end
         // @record tape_turn(ctx)
         let current = rt.tls_get()
         rt.tls_set(ctx)
@@ -934,6 +1021,17 @@ fn run_one(q: u64) -> bool noalloc {
                 observe_lifecycle(obs, rt.offset_of(LifecycleCounters, task_suspends), 1)
             }
             note_depth(t)
+            // @live-begin
+            // Keep `IdleTask.clocks` exact for `link_virtual` on unindexed
+            // single-task units without running `park_child`.
+            if cx.test_run == 0 && rt.load64(unit_indexed(ctx)) == 0 {
+                streak.clocks = if clock_child(t) {
+                    t
+                } else {
+                    0
+                }
+            }
+            // @live-end
             enqueue(q, t)
         } else {
             // The entry thread retains the root stack through reporting.
@@ -1188,6 +1286,19 @@ fn spawn(
         // @record tape_local_spawn(ctx, child, unit)
         // Bit 1 sends every poll of a taped task to the tape, which numbers them.
         // @record rt.store8(child + rt.offset_of(DirectContext, cancel_flag), 2)
+        // @live-begin
+        // First local sibling transitions this unit to indexed mode while the
+        // sole task is running (`q` empty, `return_sp == 0`, `clocks == 0`).
+        // Acquiring/releasing `foreign_pool` synchronizes with concurrent
+        // `cancel_task(ctx)` so a cancel either happens-before any future
+        // `park_child` or observes `unit_indexed == 1` in `post_child`.
+        if !unit && cx.test_run == 0 && rt.load64(unit_indexed(ctx)) == 0 {
+            rt.atomic_store64(unit_indexed(ctx), 1, SeqCst)
+            let fp = foreign_pool(ctx)
+            lock(fp)
+            unlock(fp)
+        }
+        // @live-end
         register_task(child)
         let obs = cx.block_observer
         if obs != 0 {

@@ -1,10 +1,12 @@
 // The run owns a list of tasks, including helpers before their first turn.
-// The registry lock protects membership. A task changes its own wait under its
-// guard, so tasks that park do not contend. A scan holds the registry lock, then
-// every guard, and only then trusts what it reads. A zero word means runnable. A
-// changed word makes a waiter runnable even if its dispatcher has not resumed it
-// yet. Predicate 2 waits on work outside the run, so the run is not quiet until
-// it ends.
+// The registry lock protects membership. A task publishes and clears its wait
+// word locklessly with a SeqCst Dekker handshake against `scan_word(root)`,
+// taking its guard only when a scan is active. A scan holds the registry lock,
+// sets `scan_word(root) = 1` (SeqCst), then takes every guard and loads each
+// task's wait word once (SeqCst) before reading `expected`, `predicate`, or
+// dereferencing the wait word. A zero word means runnable. A changed word makes
+// a waiter runnable even if its dispatcher has not resumed it yet. Predicate 2
+// waits on work outside the run, so the run is not quiet until it ends.
 @private_kernel
 fn idle_task(ctx: u64) -> u64 noalloc {
     ctx + rt.offset_of(DirectContext, idle)
@@ -18,6 +20,31 @@ fn task_lock(root: u64) -> u64 noalloc {
 @private_kernel
 fn idle_lock(root: u64) -> u64 noalloc {
     root_counters(root) + rt.offset_of(RootCounters, idle)
+}
+
+// Both flags share RootCounters CL0 with `watched` and `generation` (read-only
+// 0 in steady state, isolated from `tasks` at +64, `idle` at +128, and the
+// root's mutable `IdleTask` fields). `scan_word` is owned by `task_lock(root)`;
+// `busy_word` is owned by `idle_lock(root)`.
+@private_kernel
+fn scan_word(root: u64) -> u64 noalloc {
+    root_counters(root) + rt.offset_of(RootCounters, padding)
+}
+
+@private_kernel
+fn busy_word(root: u64) -> u64 noalloc {
+    root_counters(root) + rt.offset_of(RootCounters, padding) + 8
+}
+
+// Caller holds `task_lock(root)`.
+@private_kernel
+fn scan_begin(root: u64) noalloc {
+    rt.atomic_store64(scan_word(root), 1, SeqCst)
+}
+
+@private_kernel
+fn scan_end(root: u64) noalloc {
+    rt.atomic_store64(scan_word(root), 0, Release)
 }
 
 @private_kernel
@@ -55,34 +82,65 @@ fn guard(ctx: u64) -> u64 noalloc {
     idle_task(ctx) + rt.offset_of(IdleTask, guard)
 }
 
+// Lockless fast path paired with `scan_begin`/`scan_end`:
+// 1. Store `node.word = 0` (SeqCst) while `node.predicate` and the stack wait
+//    word remain intact.
+// 2. Load `scan_word(root)` (SeqCst).
+//    - If 0, either no scan is active or the scan's `scan_begin` follows our
+//      store in SeqCst order, so any scan sees `node.word == 0` and never
+//      dereferences the wait word or reads `predicate`.
+//    - If 1, acquire/release `guard(ctx)` to wait until any active scanner
+//      holding `guard(ctx)` finishes reading `*word` and `predicate` (or
+//      happens-before a scanner that has not yet acquired `guard(ctx)`, which
+//      then observes `node.word == 0`).
+// 3. Clear `node.predicate = 0` only after step 2.
 @private_kernel
 fn end_wait(ctx: u64) noalloc {
     // Ending a wait never turns the run quiet.
-    let node = rt.borrow_mut(IdleTask, idle_task(ctx))
-    let mutex = guard(ctx)
-    spin_lock(mutex)
-    node.word = 0
+    let root = rt.borrow(DirectContext, ctx).root
+    let idle = idle_task(ctx)
+    rt.atomic_store64(idle + rt.offset_of(IdleTask, word), 0, SeqCst)
+    if rt.atomic_load64(scan_word(root), SeqCst) != 0 {
+        let mutex = guard(ctx)
+        spin_lock(mutex)
+        spin_unlock(mutex)
+    }
+    let node = rt.borrow_mut(IdleTask, idle)
     node.predicate = 0
-    spin_unlock(mutex)
 }
 
 @private_kernel
 fn has_idling(root: u64) -> bool noalloc {
-    rt.atomic_load64(idle_task(root) + rt.offset_of(IdleTask, busy), Relaxed) != 0
+    rt.atomic_load64(busy_word(root), Acquire) != 0
 }
 
+// Lockless fast path paired with `scan_begin`/`wake_idling`:
+// 1. Write `expected` and `predicate` while `node.word == 0` (no nested waits;
+//    every scanner short-circuits on `word == 0`).
+// 2. Publish `node.word = word` (SeqCst), so any scanner loading `word` with
+//    SeqCst observes initialized `expected`, `predicate`, and `*word`.
+// 3. Load `scan_word(root)` (SeqCst): if a scan is active, block on `guard(ctx)`
+//    until the scan releases `guard(ctx)` (preserving stop-the-world snapshot
+//    semantics for `hold_waits`/`busy_held` and `@observe` `trace_joiners`).
+// 4. Load `busy_word(root)` (SeqCst): if `wake_idling` saw `node.word == 0`,
+//    its `busy = 1` (SeqCst) precedes our `word` store, so we must see
+//    `busy == 1 || busy == ctx` and re-drive `wake_idling`.
 @private_kernel
 fn wait_for(ctx: u64, word: u64, expected: u64, predicate: u64) noalloc {
     let root = rt.borrow(DirectContext, ctx).root
-    let node = rt.borrow_mut(IdleTask, idle_task(ctx))
-    let mutex = guard(ctx)
-    spin_lock(mutex)
-    node.word = word
+    let idle = idle_task(ctx)
+    let node = rt.borrow_mut(IdleTask, idle)
     node.expected = expected
     node.predicate = predicate
-    // A scan that found this task busy set `busy` before it took the guard.
-    let busy = rt.atomic_load64(idle_task(root) + rt.offset_of(IdleTask, busy), Relaxed)
-    spin_unlock(mutex)
+    rt.atomic_store64(idle + rt.offset_of(IdleTask, word), word, SeqCst)
+    let flags = scan_word(root)
+    if rt.atomic_load64(flags, SeqCst) != 0 {
+        let mutex = guard(ctx)
+        spin_lock(mutex)
+        spin_unlock(mutex)
+    }
+    // A scan that found this task busy set `busy` (SeqCst) before reading `word`.
+    let busy = rt.atomic_load64(flags + 8, SeqCst)
     if busy == 1 || busy == ctx {
         let mut owed = 0
         lock(idle_lock(root))
@@ -102,30 +160,49 @@ fn finished(ctx: u64) -> bool noalloc {
     task != 0 && rt.atomic_load64(task + rt.offset_of(DirectTask, completion_state), Acquire) == 1
 }
 
-// Whether a task's wait word is unchanged. Cancellation wakes a task without
-// changing the word. The caller holds the guard.
+// Returns the wait word if it is nonzero and still holds, or 0 otherwise.
+// Loads `node.word` once (SeqCst) so a concurrent `end_wait` zeroing `node.word`
+// before waiting on `guard(ctx)` can never cause a null-pointer reload; `*word`
+// remains live while the caller holds `guard(ctx)`.
 @private_kernel
-fn word_holds(ctx: u64) -> bool noalloc {
-    let node = rt.borrow(IdleTask, idle_task(ctx))
-    node.word != 0
+fn word_holds(ctx: u64) -> u64 noalloc {
+    let idle = idle_task(ctx)
+    let word = rt.atomic_load64(idle + rt.offset_of(IdleTask, word), SeqCst)
+    let node = rt.borrow(IdleTask, idle)
+    if word != 0
         && hirsel_core_cancel_visible(ctx) == 0u8
-        && rt.atomic_load64(node.word, Acquire) == node.expected
+        && rt.atomic_load64(word, Acquire) == node.expected {
+        word
+    } else {
+        0
+    }
 }
 
-// Whether nothing outside the run can end the wait. The word still holds.
+// Whether nothing outside the run can end the wait. `word` is the non-zero wait
+// word returned by `word_holds` / `waiting_word` while `guard(ctx)` is held.
 @private_kernel
-fn predicate_holds(ctx: u64) -> bool noalloc {
+fn predicate_holds(ctx: u64, word: u64) -> bool noalloc {
     let node = rt.borrow(IdleTask, idle_task(ctx))
     node.predicate == 0
         || node.predicate == 4
-        || ((node.predicate == 1 || node.predicate == 3) && !predicate_ready(node.word))
+        || ((node.predicate == 1 || node.predicate == 3) && !predicate_ready(word))
 }
 
-// Whether a task has nothing to do until its wait word changes and its unit has
-// no poll due or running. The caller holds the guard.
+// Returns the held wait word if the task has nothing to do until it changes and
+// its unit has no poll due or running, or 0 otherwise. The caller holds the guard.
+@private_kernel
+fn waiting_word(ctx: u64) -> u64 noalloc {
+    let word = word_holds(ctx)
+    if word != 0 && !shared_pending(ctx) && (rt.atomic_load64(unit_polls(ctx), Acquire) & 1) == 0 {
+        word
+    } else {
+        0
+    }
+}
+
 @private_kernel
 fn waiting(ctx: u64) -> bool noalloc {
-    word_holds(ctx) && !shared_pending(ctx) && (rt.atomic_load64(unit_polls(ctx), Acquire) & 1) == 0
+    waiting_word(ctx) != 0
 }
 
 // Take every guard, or none and return the first task other than `skip` that is
@@ -185,7 +262,8 @@ fn busy_held(root: u64, skip: u64) -> u64 noalloc {
         let mut polls = 0
         while found == 0 && at != 0 {
             if at != skip && !finished(at) {
-                if waiting(at) && predicate_holds(at) {
+                let word = waiting_word(at)
+                if word != 0 && predicate_holds(at, word) {
                     polls = polls + rt.atomic_load64(unit_polls(at), Acquire)
                 } else {
                     found = at
@@ -212,10 +290,12 @@ fn busy_held(root: u64, skip: u64) -> u64 noalloc {
 fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
     lock(task_lock(root))
     let node = rt.borrow_mut(IdleTask, idle_task(root))
+    let word = busy_word(root)
+    let current = rt.atomic_load64(word, Acquire)
     let mut owed = 0
-    if node.busy <= 1 || node.busy == ctx {
-        let word = idle_task(root) + rt.offset_of(IdleTask, busy)
-        rt.atomic_store64(word, 1, Relaxed)
+    if current <= 1 || current == ctx {
+        rt.atomic_store64(word, 1, SeqCst)
+        scan_begin(root)
         let mut io = false
         let mut clocks = false
         let mut found = hold_waits(root, 0)
@@ -227,12 +307,17 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
             found = busy_held(root, 0)
             release_waits(root, 0)
         }
+        let mut polled = false
         if found != 0 {
-            rt.atomic_store64(word, found, Relaxed)
+            rt.atomic_store64(word, found, SeqCst)
             // The guard keeps the wait word alive while it is read.
             spin_lock(guard(found))
-            let polled = word_holds(found) && predicate_holds(found)
+            let w = word_holds(found)
+            polled = w != 0 && predicate_holds(found, w)
             spin_unlock(guard(found))
+        }
+        scan_end(root)
+        if found != 0 {
             if polled {
                 owed = notify_ready(found, 0)
             }
@@ -277,7 +362,7 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
                     } else {
                         0
                     },
-                    Relaxed,
+                    Release,
                 )
                 rt.atomic_store64(at + rt.offset_of(Idling, word), answer, Release)
                 owed = notify_ready(waiter, 0)
@@ -292,11 +377,12 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
 // its claim, if a hand or server is parked. The unit may already be gone.
 @private_kernel
 fn recheck_idling(root: u64, unit: u64) noalloc {
-    let node = rt.borrow_mut(IdleTask, idle_task(root))
+    let word = busy_word(root)
     let mut owed = 0
     lock(idle_lock(root))
-    if node.busy == 1 || (node.busy != 0 && rt.borrow(DirectContext, node.busy).unit_root == unit) {
-        node.busy = 1
+    let busy = rt.atomic_load64(word, Acquire)
+    if busy == 1 || (busy != 0 && rt.borrow(DirectContext, busy).unit_root == unit) {
+        rt.atomic_store64(word, 1, SeqCst)
         owed = wake_idling(root, 0)
     }
     unlock(idle_lock(root))
@@ -338,7 +424,6 @@ fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
     if empty {
         spin_lock(guard(ctx))
         dlist_push(list, at, 8)
-        own.word = word
         own.expected = 0
         // An armed hand without a deadline must not hold off a deadlock.
         own.predicate = if kind == 1 {
@@ -346,6 +431,7 @@ fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
         } else {
             4
         }
+        rt.atomic_store64(idle_task(ctx) + rt.offset_of(IdleTask, word), word, Release)
         spin_unlock(guard(ctx))
         let owed = wake_idling(root, ctx)
         unlock(idle_lock(root))
@@ -359,7 +445,7 @@ fn park_idling(ctx: u64, kind: u64, cell: u64) -> bool noalloc {
         if rt.load64(at + 8) != 0 {
             dlist_unlink(list, at, 8)
             if node.idling == 0 {
-                node.busy = 0
+                rt.atomic_store64(busy_word(root), 0, Release)
             }
         }
         end_wait(ctx)
@@ -419,6 +505,7 @@ fn complete_task(t: u64) noalloc {
     lock(idle_lock(root))
     lock(task_lock(root))
     progress(ctx)
+    // @observe scan_begin(root)
     // @observe trace_joiners(root, ctx, t + rt.offset_of(DirectTask, completion_state))
     // @record ready_unit(ctx)
     let slot = rt.atomic_load64(t + rt.offset_of(DirectTask, completion_slot), Acquire)
@@ -429,6 +516,7 @@ fn complete_task(t: u64) noalloc {
     }
     rt.atomic_store64(t + rt.offset_of(DirectTask, completion_state), 1, Release)
     // @observe trace_joined(root, ctx)
+    // @observe scan_end(root)
     unlock(task_lock(root))
     if has_idling(root) {
         owed = owed | wake_idling(root, ctx)
@@ -466,61 +554,67 @@ fn run_deadlocked_state(root: u64, sim: bool) -> u64 noalloc {
         lock(task_lock(root))
         // Clocks and descriptors usually answer without a scan. Look again once
         // no task can start a wait on one.
-        let held = rt.atomic_load64(active_timers(root), Acquire) == 0
-            && (sim || !active_io(root))
-            && hold_waits(root, 0) == 0
-        if !held {
-            state = 0
-        } else if rt.atomic_load64(active_timers(root), Acquire) != 0 {
-            state = 0
-        } else if active_io(root) {
-            state = if sim {
-                2
-            } else {
-                0
-            }
-        }
-        let mut at = root
-        let mut live = 0
-        while state != 0 && at != 0 {
-            let node = rt.borrow(IdleTask, idle_task(at))
-            if !finished(at) {
-                live = live + 1
-                if !waiting(at) || node.predicate == 4 {
-                    state = 0
-                } else if node.predicate == 2 {
-                    state = if sim {
-                        2
-                    } else {
-                        0
-                    }
-                } else if node.predicate == 3 {
-                    if !sim
-                        || predicate_ready(node.word)
-                        || (
-                            rt.load64(node.word + 8) == 0
-                                && rt.load64(node.word + 16) != 0xffffffffffffffff
-                        ) {
-                        state = 0
-                    }
-                } else if node.predicate == 1 {
-                    if predicate_ready(node.word)
-                        || (
-                            rt.load64(node.word + 8) == 0
-                                && rt.load64(node.word + 16) != 0xffffffffffffffff
-                        ) {
-                        state = 0
-                    }
+        let mut held = false
+        if rt.atomic_load64(active_timers(root), Acquire) == 0 && (sim || !active_io(root)) {
+            scan_begin(root)
+            held = hold_waits(root, 0) == 0
+            if !held {
+                state = 0
+            } else if rt.atomic_load64(active_timers(root), Acquire) != 0 {
+                state = 0
+            } else if active_io(root) {
+                state = if sim {
+                    2
+                } else {
+                    0
                 }
             }
-            at = node.next
-        }
-        // A unit with its own thread can be polling while the pool sleeps.
-        if live == 0 || (state != 0 && !sim && busy_held(root, 0) != 0) {
+            let mut at = root
+            let mut live = 0
+            while state != 0 && at != 0 {
+                let node = rt.borrow(IdleTask, idle_task(at))
+                if !finished(at) {
+                    live = live + 1
+                    let word = waiting_word(at)
+                    if word == 0 || node.predicate == 4 {
+                        state = 0
+                    } else if node.predicate == 2 {
+                        state = if sim {
+                            2
+                        } else {
+                            0
+                        }
+                    } else if node.predicate == 3 {
+                        if !sim
+                            || predicate_ready(word)
+                            || (
+                                rt.load64(word + 8) == 0
+                                    && rt.load64(word + 16) != 0xffffffffffffffff
+                            ) {
+                            state = 0
+                        }
+                    } else if node.predicate == 1 {
+                        if predicate_ready(word)
+                            || (
+                                rt.load64(word + 8) == 0
+                                    && rt.load64(word + 16) != 0xffffffffffffffff
+                            ) {
+                            state = 0
+                        }
+                    }
+                }
+                at = node.next
+            }
+            // A unit with its own thread can be polling while the pool sleeps.
+            if live == 0 || (state != 0 && !sim && busy_held(root, 0) != 0) {
+                state = 0
+            }
+            if held {
+                release_waits(root, 0)
+            }
+            scan_end(root)
+        } else {
             state = 0
-        }
-        if held {
-            release_waits(root, 0)
         }
         unlock(task_lock(root))
         if state != 0 && !sim && pool != 0 {
@@ -566,14 +660,19 @@ fn run_quiet(ctx: u64, provider: bool) -> bool noalloc {
     // lock before it gives up its count.
     let mut quiet = !provider
         || (!active_io(ctx) && rt.atomic_load64(active_timers(root), Acquire) == 0)
-    if quiet && hold_waits(root, ctx) == 0 {
-        quiet = (
-            !provider || (!active_io(ctx) && rt.atomic_load64(active_timers(root), Acquire) == 0)
-        )
-            && busy_held(root, ctx) == 0
-        release_waits(root, 0)
-    } else {
-        quiet = false
+    if quiet {
+        scan_begin(root)
+        if hold_waits(root, ctx) == 0 {
+            quiet = (
+                !provider
+                    || (!active_io(ctx) && rt.atomic_load64(active_timers(root), Acquire) == 0)
+            )
+                && busy_held(root, ctx) == 0
+            release_waits(root, 0)
+        } else {
+            quiet = false
+        }
+        scan_end(root)
     }
     unlock(task_lock(root))
     quiet
@@ -583,15 +682,19 @@ fn run_quiet(ctx: u64, provider: bool) -> bool noalloc {
 fn waits_outside(ctx: u64) -> bool noalloc {
     let root = rt.borrow(DirectContext, ctx).root
     lock(task_lock(root))
+    scan_begin(root)
     let mut at = root
     let mut found = false
     while !found && at != 0 {
-        let node = rt.borrow(IdleTask, idle_task(at))
+        let idle = idle_task(at)
+        let node = rt.borrow(IdleTask, idle)
         spin_lock(guard(at))
-        found = node.word != 0 && node.predicate == 2
+        let word = rt.atomic_load64(idle + rt.offset_of(IdleTask, word), SeqCst)
+        found = word != 0 && node.predicate == 2
         spin_unlock(guard(at))
         at = node.next
     }
+    scan_end(root)
     unlock(task_lock(root))
     found
 }
