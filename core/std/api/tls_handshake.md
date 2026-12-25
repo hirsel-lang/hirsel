@@ -26,3 +26,8 @@ to `core.schedule` and `core.secret`.
   refused.
 - `client_step` and `server_step` advance `ClientStage` and `ServerStage`
   strictly along RFC 8446 §2.
+
+For TLS 1.2, `decode_server_hello12` reports the presence of the initial
+empty renegotiation indication in `ServerHello12.renegotiation_info`.
+`verify_server_key_exchange` accepts only supported ECDHE suites and requires
+RSA moduli of at least 2,048 bits.

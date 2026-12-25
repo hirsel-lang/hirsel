@@ -37,7 +37,11 @@ revision (incremented on every `install` and `remove`), and `serving_identities(
 snapshots the installed certificates with each key confined to `tls_serve` for
 transports such as QUIC / HTTP/3 that select SNI identities dynamically.
 `wildcard_covers(pattern, name)` says whether a `*.` pattern covers a name by
-exactly one leftmost label, the rule the set chooses by.
+exactly one leftmost label. Its suffix must contain at least two labels.
+
+`install` accepts at most eight certificates fitting a 65,535-byte TLS 1.3
+Certificate body, including framing. The leaf must be valid at `now_ns`.
+The earlier of the leaf expiry and the row expiry controls admission.
 
 `run_ca(random, common_name, not_before, not_after)` mints a P-256 key that
 signs only and a self-signed CA certificate for it. Both validity endpoints

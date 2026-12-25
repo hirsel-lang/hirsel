@@ -11,7 +11,14 @@ four lanes.
 with ordered decimal costs and unpadded standard base64. Other encodings return
 `Malformed`. Kernel refusals return `Argon2(error)`.
 
-The stored costs determine verification work. Bound steps and bytes when
-verifying untrusted PHC strings. The kernel takes one step per rounded working
+For untrusted PHC strings use
+`argon2.verify_with_limits(password, phc, maximum, max_tag_bytes)`.
+Each field of `maximum: Argon2Cost` is an inclusive ceiling on memory in KiB,
+passes or lanes. The last argument bounds the decoded tag in bytes (`u32`).
+Exceeding any ceiling returns `Error(LimitExceeded)` before decoding the salt
+or tag or running Argon2id. For hashes from `hash` using the recommended
+profile, pass `argon2.recommended()` and `32`.
+
+Bound input size, steps and bytes separately. The kernel takes one step per rounded working
 block per pass, plus the call step. It refunds its working memory before
 returning. See the [Argon2id specification](../../../docs/spec/core.md#argon2id).

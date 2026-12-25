@@ -235,7 +235,10 @@ pub fn another(mut t: Terminator) -> Terminator {
 // Whether a certificate name matches the client's name without regard to
 // ASCII case. A wildcard stands for exactly one leftmost label.
 fn wildcard_matches(pattern: Bytes, wanted: Bytes) -> bool noalloc {
-    if list.len(pattern) < 3 || pattern[0] != b'*' || pattern[1] != b'.' {
+    if list.len(pattern) < 3
+        || pattern[0] != b'*'
+        || pattern[1] != b'.'
+        || !x509_key.dns_id(pattern, true) {
         return false
     }
     let mut dot = 0u64
@@ -424,7 +427,11 @@ fn prove(s: Server, c: Candidate, r: Random) -> Result[(), rotate.ProofError] {
     let mut covered = false
     for n in names {
         let pattern = string.as_bytes(n)
-        covered = covered || http1.equal_ascii(pattern, wanted) || wildcard_matches(pattern, wanted)
+        if x509_key.dns_id(pattern, true) {
+            covered = covered
+                || http1.equal_ascii(pattern, wanted)
+                || wildcard_matches(pattern, wanted)
+        }
     }
     if !covered {
         return refused("name")
@@ -449,7 +456,7 @@ fn prove(s: Server, c: Candidate, r: Random) -> Result[(), rotate.ProofError] {
 
 /// Installs a certificate row by proof (CERT-5, TLS-10): the chain parses,
 /// the key unwraps under the KEK of the row's generation, the leaf holds the
-/// row's name and is not past not_after, and the key signs a probe the leaf
+/// row's name and is valid at now_ns, and the key signs a probe the leaf
 /// verifies. Only then is a new set published, in which the row replaces the
 /// certificate of the same name; a refused row leaves the set in use.
 pub fn install(s: Server, take row: Row, r: Random, now_ns: u64) -> Result[(), rotate.Kept] waits {
@@ -461,14 +468,20 @@ pub fn install(s: Server, take row: Row, r: Random, now_ns: u64) -> Result[(), r
         not_after_ns,
     ) = take row
     let mut chain: List[Bytes] = list.new()
+    let mut remaining = tls_record.MAX_HANDSHAKE_MSG - 4
     let mut blocks = pem.reader(take pem_chain)
     loop {
         match pem.next(mut blocks, 65536) {
             Ok(Some(take block)) => {
                 let pem.Block(label, der: take der) = take block
-                if label != Certificate {
+                let entry_bytes = list.len(der) + 5
+                if label != Certificate
+                    || list.len(chain) >= tls_handshake.MAX_CHAIN_LEN
+                    || list.len(der) == 0
+                    || entry_bytes > remaining {
                     return Error(Unproven(Refused(string.from("chain"))))
                 }
+                remaining -= entry_bytes
                 list.push(mut chain, take der)
             },
             Ok(None) => break,
@@ -478,6 +491,13 @@ pub fn install(s: Server, take row: Row, r: Random, now_ns: u64) -> Result[(), r
     if list.len(chain) == 0 || !valid_name(name) {
         return Error(Unproven(Refused(string.from("chain"))))
     }
+    let Ok((start, end)) = x509_key.validity_ms(chain[0]) else {
+        return Error(Unproven(Refused(string.from("chain"))))
+    }
+    if now_ns / 1000000 < start {
+        return Error(Unproven(Refused(string.from("notBefore"))))
+    }
+    let expiry = order.min(not_after_ns, int.saturating_mul(end, 1000000u64))
     let candidate = Candidate(name: take name, chain: take chain, key_wrap: take key_wrap, kek_gen)
     let proof = scoped fn(c: Candidate) -> Result[(), rotate.ProofError] {
         prove(s, c, r)
@@ -487,7 +507,7 @@ pub fn install(s: Server, take row: Row, r: Random, now_ns: u64) -> Result[(), r
         chain: take served,
         key_wrap: take wrapped,
         kek_gen: generation,
-    ) = rotate.admit(take candidate, proof, not_after_ns, now_ns)?
+    ) = rotate.admit(take candidate, proof, expiry, now_ns)?
     let current = latest.read(s.set)
     let mut next = without(current.items, proven)
     let mut names: List[String] = list.with_capacity(1)
