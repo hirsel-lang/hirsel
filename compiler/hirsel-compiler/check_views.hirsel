@@ -597,7 +597,7 @@ fn lent_local(m: source.syntax.Module, c: Ctx, w: Flow, local: u32, from: u32, a
             return !takes_name(m, p)
         }
     }
-    for s in source.syntax.unit_stmts(m, int.widen(c.item.unit)) .. list.len(m.stmts) {
+    for s in source.syntax.unit_stmts(m, int.widen(c.session.unit)) .. list.len(m.stmts) {
         if c.item.binds[s] != local {
             continue
         }
@@ -995,8 +995,43 @@ fn keeps_view(c: Ctx, t: u32) -> bool {
     }
 }
 
+fn following_anchor(m: source.syntax.Module, t: source.syntax.TypeId) -> source.syntax.TypeId {
+    let mut next = t
+    next.anchor += 2 + 2 * source.syntax.anchor_path(m, t).len
+    next
+}
+
+fn add_slot_anchor(
+    mut w: Flow,
+    holder: u64,
+    root: u64,
+    take paths: Option[List[source.borrow_contract.FieldPath]],
+) {
+    for i in 0u64 .. list.len(w.slot_anchors) {
+        if w.slot_anchors[i].holder == holder && w.slot_anchors[i].root == root {
+            if let Some(mut extra) = take paths {
+                if let Some(mut prior) = w.slot_anchors[i].paths {
+                    while let Some(take path) = ir.pop(mut extra) {
+                        ir.push(mut prior, take path)
+                    }
+                    source.borrow_contract.normalize_paths(mut prior)
+                }
+            } else {
+                w.slot_anchors[i].paths = None
+            }
+            return
+        }
+    }
+    ir.push(mut w.slot_anchors, SlotAnchor(holder: holder, root: root, paths: take paths))
+}
+
 // OWN-19: a scoped formal has the anchors its written type names.
-fn formal_anchors(m: source.syntax.Module, c: Ctx, mut w: Flow, def: source.syntax.Function) {
+fn formal_anchors(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: Flow,
+    def: source.syntax.Function,
+) -> Result[(), Refusal] {
     for k in 0u64 .. int.widen(def.params.len) {
         let t = m.params[low(def.params) + k].ty
         if t.anchor == source.syntax.NO_TOKEN
@@ -1007,9 +1042,31 @@ fn formal_anchors(m: source.syntax.Module, c: Ctx, mut w: Flow, def: source.synt
             continue
         }
         if let Some(root) = active_root(m, w, t.anchor) {
-            ir.push(mut w.slot_roots, (k, int.widen(root) - w.base))
+            let j = int.widen(root) - w.base
+            let mut slot = t
+            if source.syntax.anchor_path(m, t).len == 0 {
+                add_slot_anchor(mut w, k, j, None)
+                continue
+            }
+            loop {
+                let paths = anchor_fields(m, c, c.item.local_ty[int.widen(root)], slot)?
+                add_slot_anchor(mut w, k, j, Some(take paths))
+                slot = following_anchor(m, slot)
+                if source.syntax.anchor_path(m, slot).len == 0 {
+                    break
+                }
+                if !same_name(m, t.anchor, slot.anchor) {
+                    return Error(refuse(
+                        m,
+                        slot.anchor,
+                        "OWN-20",
+                        "expected fields of the same anchor",
+                    ))
+                }
+            }
         }
     }
+    Ok(())
 }
 
 // The parameter that the written type of scoped formal `i` of `def` names as its anchor, a borrowed
@@ -1069,17 +1126,15 @@ fn formal_within(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.Expr
     let Name(..) = source.syntax.expr(m, x) else {
         return false
     }
-    if c.item.kind[at] != LOCAL
-        || list.is_empty(w.anchored)
-        || !scoped_reader(m, c, c.item.types[at]) {
+    if c.item.kind[at] != LOCAL || !has_view_return(w) || !scoped_reader(m, c, c.item.types[at]) {
         return false
     }
     let k = int.widen(c.item.target[at]) - w.base
     if k >= w.first + int.widen(w.params.len) || !slot_has_roots(w, k) {
         return false
     }
-    for (holder, root) in w.slot_roots {
-        if holder == k && !w.anchored[root] {
+    for SlotAnchor(holder: holder, root: root, ..) in w.slot_anchors {
+        if holder == k && !anchor_slot(w, root) {
             return false
         }
     }
@@ -1095,6 +1150,48 @@ fn formal_taken(
     x: source.syntax.ExprId,
 ) -> bool {
     mode == source.syntax.TAKE && formal_within(m, c, w, x)
+}
+
+fn permits_formal_writes(
+    m: source.syntax.Module,
+    c: Ctx,
+    w: Flow,
+    v: source.syntax.ExprId,
+    receiver: source.syntax.ExprId,
+    t: source.syntax.TypeId,
+) -> Result[bool, Refusal] {
+    let Some(dest) = root_local(m, c, v) else {
+        return Ok(true)
+    }
+    let Some(src) = root_local(m, c, receiver) else {
+        return Ok(true)
+    }
+    for a in w.slot_anchors {
+        if a.holder + w.base != int.widen(dest) || a.root + w.base != int.widen(src) {
+            continue
+        }
+        let Some(paths) = view a.paths else {
+            return Ok(true)
+        }
+        let mut slot = t
+        loop {
+            let reads = anchor_fields(m, c, c.item.types[int.widen(receiver.index)], slot)?
+            let required = projected_access(
+                m,
+                c,
+                receiver,
+                source.borrow_contract.ParamAccess(reads: take reads, writes: []),
+            )
+            if !source.borrow_contract.reads_covered_by(required, paths) {
+                return Ok(false)
+            }
+            slot = following_anchor(m, slot)
+            if source.syntax.anchor_path(m, slot).len == 0 {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(true)
 }
 
 // OWN-19: a call gives a formal with a written anchor only what the argument for that anchor
@@ -1127,6 +1224,15 @@ fn formal_sources(
         }
         // A slot that the callee may store into has to read the whole anchor already.
         if mutable {
+            inside = inside
+                && permits_formal_writes(
+                    m,
+                    c,
+                    w,
+                    v,
+                    arg(m, args, j).value,
+                    m.params[low(def.params) + i].ty,
+                )?
             for k in from .. mid {
                 let mut kept = false
                 for n in mid .. list.len(w.held) {
@@ -1166,7 +1272,7 @@ fn lent_by(m: source.syntax.Module, c: Ctx, w: Flow, h: Held, from: u64, to: u64
         return false
     }
     let mut formal = false
-    for (holder, root) in w.slot_roots {
+    for SlotAnchor(holder: holder, root: root, ..) in w.slot_anchors {
         if holder != h.local {
             continue
         }
@@ -1315,7 +1421,7 @@ fn made_from(
             }
             let k = int.widen(c.item.target[at]) - w.base
             let before = list.len(roots)
-            for (holder, root) in w.slot_roots {
+            for SlotAnchor(holder: holder, root: root, ..) in w.slot_anchors {
                 if holder == k {
                     ir.push(mut roots, root)
                 }
@@ -1445,21 +1551,23 @@ fn slot_region_token(c: Ctx, w: Flow, k: u64) -> u32 {
 
 // Whether place `h` is a part of an anchor of slot `slot`, or what such an anchor itself reads.
 fn within_anchors(m: source.syntax.Module, c: Ctx, w: Flow, slot: u64, h: Held) -> bool {
-    for (holder, root, paths) in w.slot_paths {
-        if holder == slot && root == h.local {
-            let ceiling = source.borrow_contract.ParamAccess(reads: clone(paths), writes: [])
-            return source.borrow_contract.access_covered_by(
+    for a in w.slot_anchors {
+        if a.holder == slot && a.root == h.local {
+            let Some(paths) = view a.paths else {
+                return true
+            }
+            return source.borrow_contract.reads_covered_by(
                 loan_access(m, c, h.place, h.field_path),
-                ceiling,
+                paths,
             )
         }
     }
-    if slot_allows_root(w, slot, h.local) || list.contains(w.mut_names, h.local) {
+    if list.contains(w.mut_names, h.local) {
         return true
     }
     let src_region = slot_region_token(c, w, h.local)
     if src_region != source.syntax.NO_TOKEN {
-        for (holder, root) in w.slot_roots {
+        for SlotAnchor(holder: holder, root: root, ..) in w.slot_anchors {
             if holder == slot {
                 let dst_region = slot_region_token(c, w, root)
                 if dst_region != source.syntax.NO_TOKEN && outlives(m, c, src_region, dst_region) {
@@ -1477,7 +1585,7 @@ fn within_anchors(m: source.syntax.Module, c: Ctx, w: Flow, slot: u64, h: Held) 
         }
     }
     let mut formal = false
-    for (holder, root) in w.slot_roots {
+    for SlotAnchor(holder: holder, root: root, ..) in w.slot_anchors {
         if holder == slot {
             for s in w.held {
                 if s.holder == root
@@ -1558,7 +1666,7 @@ fn drop_ended(m: source.syntax.Module, c: Ctx, mut w: Flow, from: u64) {
 
 // Whether `place` lies in a block whose value is over and has its reads recorded.
 fn recorded(m: source.syntax.Module, c: Ctx, w: Flow, place: source.syntax.ExprId) -> bool {
-    for y in c.item.yields {
+    for y in c.session.yields {
         if inside_block(m, y.0, place) {
             return true
         }
@@ -1814,15 +1922,15 @@ fn within_result(
     }
     for i in from .. list.len(w.held) {
         let h = w.held[i]
-        if h.holder != slot || w.anchored[h.local] {
+        if h.holder != slot || anchor_slot(w, h.local) {
             continue
         }
         let mut named = false
-        for (holder, root) in w.slot_roots {
+        for SlotAnchor(holder: holder, root: root, ..) in w.slot_anchors {
             if holder != h.local || holder >= formals {
                 continue
             }
-            if !w.anchored[root] {
+            if !anchor_slot(w, root) {
                 return false
             }
             named = true

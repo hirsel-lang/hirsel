@@ -492,7 +492,7 @@ pub type TypeDecl: plain = RecordDecl(u32) | SumDecl(u32) | AliasDecl(u32)
 // One worker owns these columns and its contribution log. The syntax assigns
 // disjoint expression and pattern slots. Variable-length outputs are appended
 // locally and their ranges travel together in ItemResult.
-pub type ItemState {
+pub type ItemColumns {
     collecting: bool,
     outside: List[u64],
     tracing: bool,
@@ -511,7 +511,6 @@ pub type ItemState {
     local_binding: List[BindingKind],
     local_view: List[bool],
     view_literals: Map[u32, bool],
-    scope: Scope,
     pat_ty: List[u32],
     pat_kind: List[u8],
     pat_target: List[u32],
@@ -520,42 +519,115 @@ pub type ItemState {
     pat_field: List[u32],
     // Declaration index of a named variant argument, or NONE for positional calls.
     arg_field: List[u32],
-    result: u32,
-    view_result: bool,
-    unit: u32,
-    waits: bool,
-    noalloc: bool,
-    in_test: bool,
-    in_kernel: bool,
-    in_finalizer: bool,
-    folding: u8,
-    // The operators around the expression being checked that have another on their left; see `chain`.
-    operators: u64,
-    breaks: List[BreakScope],
     lifted: List[Lifted],
     lifted_sigs: List[Signature],
     called: List[(u32, u32)],
     // First use of a resource supplied by the prelude, or NONE.
     prelude_resource: u32,
     program_box: bool,
-    // Per enclosing function literal: the first local it binds and the outer locals it
-    // reads and writes.
-    floors: List[u32],
-    captures: List[List[u32]],
-    writes: List[List[u32]],
-    frozen: List[Frozen],
-    demand: LoanDemand,
-    // Per block or loop body: the outer places its value reads through a slot it ends.
-    yields: List[(u32, Frozen)],
-    literals: LiteralPool,
-    // The argument expression being checked, or NONE.
+    literals: LiteralPool
+}
+
+pub type FoldMode: plain = Initializer | Skippable
+
+pub type BodyKind: plain =
+    FnBody(result: u32, view_result: bool)
+    | TestBody(u32)
+    | KernelBody(u32)
+    | FinalizerBody
+    | ConstBody(FoldMode)
+
+pub type ClosureFrame {
+    floor: u32,
+    result: u32,
+    captures: List[u32],
+    writes: List[u32]
+}
+
+pub type BodyCheck {
+    kind: BodyKind,
+    scope: Scope,
+    waits: bool,
+    noalloc: bool,
+    operators: u64,
+    breaks: List[BreakScope],
+    closures: List[ClosureFrame],
     arg: u32,
-    // The initializer of an inferred immutable local, or NONE.
     view_initializer: u32,
-    // Direct operands of equality borrow their values until comparison.
     equality: (u32, u32),
-    // The field expression an index is being checked on, which may name a column, or NONE.
-    column: u32,
+    column: u32
+}
+
+pub type MoveSession {
+    unit: u32,
+    demand: LoanDemand,
+    frozen: List[Frozen],
+    yields: List[(u32, Frozen)]
+}
+
+fn move_session(unit: u32) -> MoveSession {
+    MoveSession(unit: unit, demand: NoDemand, frozen: [], yields: [])
+}
+
+fn body_check(kind: BodyKind) -> BodyCheck {
+    BodyCheck(
+        kind: kind,
+        scope: Scope(names: [], locals: []),
+        waits: false,
+        noalloc: false,
+        operators: 0,
+        breaks: [],
+        closures: [],
+        arg: NONE,
+        view_initializer: NONE,
+        equality: (NONE, NONE),
+        column: NONE,
+    )
+}
+
+fn start_body(mut c: Ctx, kind: BodyKind, unit: u32) {
+    let mut fresh = body_check(kind)
+    ir.clear(mut c.body.scope.names)
+    ir.clear(mut c.body.scope.locals)
+    ir.clear(mut c.body.breaks)
+    ir.clear(mut c.body.closures)
+    fresh.scope = replace(mut c.body.scope, Scope(names: [], locals: []))
+    fresh.breaks = replace(mut c.body.breaks, [])
+    fresh.closures = replace(mut c.body.closures, [])
+    c.body = take fresh
+    c.session.unit = unit
+    ir.clear(mut c.session.frozen)
+}
+
+fn body_result(b: BodyCheck) -> u32 {
+    if !list.is_empty(b.closures) {
+        return b.closures[list.len(b.closures) - 1].result
+    }
+    match b.kind {
+        FnBody(result: t, ..) | TestBody(t) | KernelBody(t) => t,
+        _ => types.UNIT,
+    }
+}
+
+fn is_kernel_body(b: BodyCheck) -> bool {
+    match b.kind {
+        KernelBody(_) => true,
+        _ => false,
+    }
+}
+
+fn test_body(b: BodyCheck) -> bool {
+    match b.kind {
+        TestBody(_) => true,
+        _ => false,
+    }
+}
+
+fn body_views(b: BodyCheck) -> bool {
+    if let FnBody(view_result: v, ..) = b.kind {
+        return v && list.is_empty(b.closures)
+    }
+    false
 }
 
 pub type Ctx {
@@ -572,7 +644,9 @@ pub type Ctx {
     declarations: Map[(u32, String), TypeDecl],
     tys: List[types.TypeRow],
     type_slots: List[u32],
-    item: ItemState,
+    item: ItemColumns,
+    body: BodyCheck,
+    session: MoveSession,
     log: HeaderContributions,
     // While `following`, the trace covers the constants of a pass and `reads` divides it.
     following: bool,
@@ -1030,18 +1104,18 @@ fn push_break(
     want_ty: u32,
 ) -> Result[(), Refusal] {
     if label != source.syntax.NO_TOKEN {
-        for scope in c.item.breaks {
+        for scope in c.body.breaks {
             if scope.label != source.syntax.NO_TOKEN && same_name(m, scope.label, label) {
                 return Error(refuse(m, label, "LANG-15", "label shadows an enclosing active label"))
             }
         }
     }
-    ir.push(mut c.item.breaks, BreakScope(ty: init_ty, want: want_ty, label: label, kind: kind))
+    ir.push(mut c.body.breaks, BreakScope(ty: init_ty, want: want_ty, label: label, kind: kind))
     Ok(())
 }
 
 fn pop_break(mut c: Ctx) -> u32 {
-    match ir.pop(mut c.item.breaks) {
+    match ir.pop(mut c.body.breaks) {
         Some(scope) => scope.ty,
         None => types.UNIT
     }
@@ -1054,11 +1128,11 @@ fn find_break(
     is_continue: bool,
     t: u32,
 ) -> Result[u64, Refusal] {
-    let n = list.len(c.item.breaks)
+    let n = list.len(c.body.breaks)
     if label == source.syntax.NO_TOKEN {
         for k in 0u64 .. n {
             let i = n - 1 - k
-            if c.item.breaks[i].kind != 2 {
+            if c.body.breaks[i].kind != 2 {
                 return Ok(i)
             }
         }
@@ -1075,9 +1149,9 @@ fn find_break(
     }
     for k in 0u64 .. n {
         let i = n - 1 - k
-        let existing = c.item.breaks[i].label
+        let existing = c.body.breaks[i].label
         if existing != source.syntax.NO_TOKEN && same_name(m, existing, label) {
-            if is_continue && c.item.breaks[i].kind == 2 {
+            if is_continue && c.body.breaks[i].kind == 2 {
                 return Error(refuse(m, t, "LANG-15", "`continue` cannot target a block label"))
             }
             return Ok(i)
@@ -1087,11 +1161,11 @@ fn find_break(
 }
 
 fn local_of(m: source.syntax.Module, c: Ctx, t: u32) -> Option[u32] {
-    let n = list.len(c.item.scope.names)
+    let n = list.len(c.body.scope.names)
     for k in 0u64 .. n {
         let i = n - 1 - k
-        if same_name(m, c.item.scope.names[i], t) {
-            return Some(c.item.scope.locals[i])
+        if same_name(m, c.body.scope.names[i], t) {
+            return Some(c.body.scope.locals[i])
         }
     }
     None
@@ -1109,8 +1183,8 @@ pub fn bind(mut c: Ctx, name: u32, ty: u32, mutable: bool) -> u32 {
         },
     )
     ir.push(mut c.item.local_view, false)
-    ir.push(mut c.item.scope.names, name)
-    ir.push(mut c.item.scope.locals, local)
+    ir.push(mut c.body.scope.names, name)
+    ir.push(mut c.body.scope.locals, local)
     local
 }
 
@@ -1136,7 +1210,7 @@ pub fn bits_of(c: Ctx, e: source.syntax.ExprId) -> u64 {
 }
 
 pub fn no_alloc(m: source.syntax.Module, c: Ctx, t: u32) -> Result[(), Refusal] {
-    if c.item.noalloc {
+    if c.body.noalloc {
         return Error(refuse(m, t, "LANG-8", "a `noalloc` function allocates here"))
     }
     Ok(())
@@ -1161,7 +1235,7 @@ pub fn expect(
         }
         let declared = text(m, c, got)
         let required = text(m, c, want)
-        let note = hidden_core(c, c.item.unit, declared, required)
+        let note = hidden_core(c, c.session.unit, declared, required)
         let mut r = refuse(
             m,
             token_of(m, e),
@@ -1236,7 +1310,7 @@ fn ascribed(
         let Ascribe(ty: ty, ..) = source.syntax.expr(m, a) else {
             break
         }
-        let t = resolve_type(m, mut c, c.item.unit, ty)?
+        let t = resolve_type(m, mut c, c.session.unit, ty)?
         if a == w {
             got = infer_bare(m, mut c, e, t, types.NO_TYPE)?
             read = got
@@ -1260,7 +1334,7 @@ fn base_type(m: source.syntax.Module, mut c: Ctx, b: source.syntax.ExprId) -> Re
         let mut next = source.syntax.ascription(m, b)
         while let Some(a) = next {
             if let Ascribe(ty: ty, ..) = source.syntax.expr(m, a) {
-                want = resolve_type(m, mut c, c.item.unit, ty)?
+                want = resolve_type(m, mut c, c.session.unit, ty)?
             }
             next = source.syntax.ascription(m, a)
         }
@@ -1287,12 +1361,12 @@ fn infer_bare(
         }
         Field(base: b, name: n) => field(m, mut c, e, b, n, want)?,
         Index(base: b, index: i, token: t) => {
-            let outer = c.item.column
-            c.item.column = b.index
+            let outer = c.body.column
+            c.body.column = b.index
             lend(m, mut c, b)
             let held = base_type(m, mut c, b)?
             let lt = unheld(c, held)
-            c.item.column = outer
+            c.body.column = outer
             let el = match read_element_type(c, lt) {
                 Some(el) => el,
                 None => match array_element(m, c, lt) {
@@ -1393,13 +1467,13 @@ fn infer_bare(
         RegionBlock(name: n, body: b, token: t) => {
             no_alloc(m, c, t)?
             patterns.binding_name(m, c, n)?
-            let mark = list.len(c.item.scope.names)
+            let mark = list.len(c.body.scope.names)
             let arena = intern(mut c, types.RegionParam)
             let slot = bind(mut c, n, arena, false)
             c.item.target[int.widen(e.index)] = slot
             let result = expr(m, mut c, b, want)?
-            ir.truncate(mut c.item.scope.names, mark)
-            ir.truncate(mut c.item.scope.locals, mark)
+            ir.truncate(mut c.body.scope.names, mark)
+            ir.truncate(mut c.body.scope.locals, mark)
             if let Some(t) = leaves_region(c, result, n) {
                 return Error(region_leak(m, c, b, t, n))
             }
@@ -1419,15 +1493,15 @@ fn infer_bare(
         Return(value: v, token: t) => {
             match v {
                 Some(x) => {
-                    let rt = view_expr(m, mut c, x, c.item.result)?
-                    expect(m, c, x, rt, c.item.result)?
+                    let rt = view_expr(m, mut c, x, body_result(c.body))?
+                    expect(m, c, x, rt, body_result(c.body))?
                 }
-                None => if c.item.result != types.UNIT {
+                None => if body_result(c.body) != types.UNIT {
                     return Error(refuse(
                         m,
                         t,
                         "LANG-11",
-                        ir.cat3("return needs a ", text(m, c, c.item.result), " value"),
+                        ir.cat3("return needs a ", text(m, c, body_result(c.body)), " value"),
                     ))
                 },
             }
@@ -1493,14 +1567,14 @@ fn infer_bare(
                     }
                 }
             }
-            let mark = list.len(c.item.scope.names)
+            let mark = list.len(c.body.scope.names)
             patterns.binding(m, mut c, pt, ty, t)?
             push_break(m, mut c, lbl, 1, types.UNIT, types.UNIT)?
             let bt = expr(m, mut c, b, types.UNIT)?
             expect(m, c, b, bt, types.UNIT)?
             let _ = pop_break(mut c)
-            ir.truncate(mut c.item.scope.names, mark)
-            ir.truncate(mut c.item.scope.locals, mark)
+            ir.truncate(mut c.body.scope.names, mark)
+            ir.truncate(mut c.body.scope.locals, mark)
             types.UNIT
         }
         Interval(
@@ -1509,7 +1583,7 @@ fn infer_bare(
         ) => return Error(refuse(m, t, "LANG-16", "a range is only a `for` bound")),
         Break(label: lbl, value: v, token: t) => {
             let top = find_break(m, c, lbl, false, t)?
-            if c.item.breaks[top].kind == 1 && v != None {
+            if c.body.breaks[top].kind == 1 && v != None {
                 return Error(refuse(
                     m,
                     t,
@@ -1519,18 +1593,18 @@ fn infer_bare(
             }
             let vt = match v {
                 Some(x) => {
-                    let hint = c.item.breaks[top].want
+                    let hint = c.body.breaks[top].want
                     let vt = expr(m, mut c, x, hint)?
                     expect(m, c, x, vt, hint)?
                     vt
                 }
                 None => types.UNIT,
             }
-            if c.item.breaks[top].ty == types.NEVER {
-                c.item.breaks[top].ty = vt
-                c.item.breaks[top].want = vt
+            if c.body.breaks[top].ty == types.NEVER {
+                c.body.breaks[top].ty = vt
+                c.body.breaks[top].want = vt
             } else {
-                expect(m, c, e, vt, c.item.breaks[top].ty)?
+                expect(m, c, e, vt, c.body.breaks[top].ty)?
             }
             types.NEVER
         }
@@ -1539,7 +1613,7 @@ fn infer_bare(
             types.NEVER
         }
         Try(value: v, token: t) => {
-            let optional = types.option_of(c.tys, c.item.result) != None
+            let optional = types.option_of(c.tys, body_result(c.body)) != None
             let hint = if want == types.NEVER {
                 types.NO_TYPE
             } else {
@@ -1579,8 +1653,8 @@ fn infer_bare(
                     ir.cat2("`?` needs a Result, found ", text(m, c, vt)),
                 ))
             }
-            let Some((_, ferr)) = types.result_parts(c.tys, c.item.result) else {
-                if c.item.in_finalizer {
+            let Some((_, ferr)) = types.result_parts(c.tys, body_result(c.body)) else {
+                if let FinalizerBody = c.body.kind {
                     return Error(refuse(
                         m,
                         t,
@@ -1633,7 +1707,7 @@ fn infer_bare(
             tuple_of(mut c, items)
         }
         Ascribe(value: v, ty: ty, ..) => {
-            let t = resolve_type(m, mut c, c.item.unit, ty)?
+            let t = resolve_type(m, mut c, c.session.unit, ty)?
             let got = infer_bare(m, mut c, v, t, types.NO_TYPE)?
             if !held_value(m, c, got, t) {
                 expect(m, c, v, got, t)?
@@ -1824,7 +1898,7 @@ fn try_map(
             ir.cat2("`?=>` needs a Result or an Option, found ", text(m, c, vt)),
         ))
     }
-    let Some((_, ferr)) = types.result_parts(c.tys, c.item.result) else {
+    let Some((_, ferr)) = types.result_parts(c.tys, body_result(c.body)) else {
         return Error(refuse(m, t, "LANG-18", "`?=>` needs a function that returns a Result"))
     }
     if p == source.syntax.NO_TOKEN {
@@ -1845,15 +1919,15 @@ fn try_map(
             }
         }
     }
-    let mark = list.len(c.item.scope.names)
+    let mark = list.len(c.body.scope.names)
     if p != source.syntax.NO_TOKEN && !spelled(m, p, "_") {
         let local = bind(mut c, p, err, false)
         c.item.target[int.widen(e.index)] = local
     }
     let mt = expr(m, mut c, f, ferr)?
     expect(m, c, f, mt, ferr)?
-    ir.truncate(mut c.item.scope.names, mark)
-    ir.truncate(mut c.item.scope.locals, mark)
+    ir.truncate(mut c.body.scope.names, mark)
+    ir.truncate(mut c.body.scope.locals, mark)
     expect(m, c, e, ok, want)?
     Ok(set(mut c, e, ok))
 }
@@ -1868,7 +1942,9 @@ fn mapped_variant(
     to: u32,
 ) -> Option[u32] {
     let n = match source.syntax.expr(m, f) {
-        Name(token: n) => if local_of(m, c, n) == None && constant_in(m, c.item.unit, n) == None {
+        Name(
+            token: n,
+        ) => if local_of(m, c, n) == None && constant_in(m, c.session.unit, n) == None {
             n
         } else {
             return None
@@ -1911,11 +1987,11 @@ fn name(
         }
         None => {}
     }
-    match constant_in(m, c.item.unit, t) {
+    match constant_in(m, c.session.unit, t) {
         Some(k) => return constant_ref(m, mut c, e, k),
         None => {}
     }
-    if let Some(f) = function_in(m, c.item.unit, t) {
+    if let Some(f) = function_in(m, c.session.unit, t) {
         let infer = want == types.NO_TYPE && m.functions[int.widen(f)].generics.len == 0
         let hint = if infer {
             descriptor_signature(m, mut c, f, t, want)?
@@ -1971,26 +2047,15 @@ fn constant_item(m: source.syntax.Module, mut c: Ctx, k: u32) -> Result[(), Refu
     }
     c.const_state[i] = 1
     let from = begin_item(mut c)
-    let unit = c.item.unit
-    let names = replace(mut c.item.scope.names, ir.empty_list())
-    let locals = replace(mut c.item.scope.locals, ir.empty_list())
-    let (noalloc, folding) = (c.item.noalloc, c.item.folding)
-    let (argument, view_initializer, column) = (c.item.arg, c.item.view_initializer, c.item.column)
-    let (
-        equality,
-        schema,
-        in_type_argument,
-    ) = (c.item.equality, c.generic.schema, c.generic.in_type_argument)
-    let breaks = replace(mut c.item.breaks, ir.empty_list())
-    let (floors, captures) = (list.len(c.item.floors), list.len(c.item.captures))
-    let (writes, frozen) = (list.len(c.item.writes), list.len(c.item.frozen))
+    let body = replace(mut c.body, body_check(ConstBody(Initializer)))
+    let session = replace(mut c.session, move_session(def.unit))
+    let schema = replace(mut c.generic.schema, false)
+    let in_type_argument = replace(mut c.generic.in_type_argument, false)
     let checked = constant_value(m, mut c, m.constants[i], i)
-    c.item.unit = unit
-    c.item.scope.names = take names
-    c.item.scope.locals = take locals
-    c.item.breaks = take breaks
-    c.item.noalloc = noalloc
-    c.item.folding = folding
+    c.body = take body
+    c.session = take session
+    c.generic.schema = schema
+    c.generic.in_type_argument = in_type_argument
     let r = match take checked {
         Ok(state) => {
             c.const_state[i] = state
@@ -2002,16 +2067,6 @@ fn constant_item(m: source.syntax.Module, mut c: Ctx, k: u32) -> Result[(), Refu
     if !c.item.inspection.enabled || toolchain_constant(m, m.constants[i]) {
         return Error(take r)
     }
-    c.item.arg = argument
-    c.item.view_initializer = view_initializer
-    c.item.column = column
-    c.item.equality = equality
-    c.generic.schema = schema
-    c.generic.in_type_argument = in_type_argument
-    ir.truncate(mut c.item.floors, floors)
-    ir.truncate(mut c.item.captures, captures)
-    ir.truncate(mut c.item.writes, writes)
-    ir.truncate(mut c.item.frozen, frozen)
     c.const_state[i] = REFUSED
     if !replace(mut c.item.inspection.dependent, false) {
         ir.push(mut c.item.inspection.refusals, (ConstantItem(i), take r))
@@ -2047,7 +2102,6 @@ fn constant_value(
             },
         ))
     }
-    c.item.unit = def.unit
     let assertion = spelled(m, def.name, "_")
     if assertion && def.visibility != source.syntax.MODULE {
         return Error(refuse(m, def.name, "LANG-20", "an assertion (`const _`) cannot be public"))
@@ -2070,8 +2124,6 @@ fn constant_value(
         }
     }
     c.const_ty[i] = ty
-    c.item.noalloc = false
-    c.item.folding = INITIALIZER
     let found = expr(m, mut c, def.value, ty)?
     expect(m, c, def.value, found, ty)?
     if deferred_value(m, c, def.value, ty, aggregate) {
@@ -2174,14 +2226,14 @@ fn binary(
     if untyped(m, l) && untyped(m, r) {
         return Error(untyped_comparison(spanning(m, source.syntax.expr_span(m, l).start, r)))
     }
-    let outer = c.item.equality
+    let outer = c.body.equality
     if equal {
-        c.item.equality = (l.index, r.index)
+        c.body.equality = (l.index, r.index)
     }
     lend(m, mut c, l)
     lend(m, mut c, r)
     let checked = operands(m, mut c, l, r, types.NO_TYPE, t)
-    c.item.equality = outer
+    c.body.equality = outer
     operation(m, mut c, e, op, l, r, t, checked?)
 }
 
@@ -2323,7 +2375,7 @@ fn operation(
             )
         } else {
             let Some(v) = evaluate(op, ty, a, b) else {
-                if c.item.folding == SKIPPABLE {
+                if let ConstBody(Skippable) = c.body.kind {
                     return Ok(ty)
                 }
                 let at = spanning(m, source.syntax.expr_span(m, l).start, r)

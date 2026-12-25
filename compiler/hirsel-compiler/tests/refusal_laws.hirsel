@@ -852,3 +852,197 @@ fn open_generic_closure_does_not_leak_demand_into_later_refused_bodies() {
     }
     assert(saw_fail16)
 }
+
+fn session_move_errors(mut s: check.Session, code: String, warm: bool) -> List[check.Finding] {
+    let mut m = inc_read_units([("app", clone(code))])
+    let mut entered = 0u64
+    let Error(
+        rows,
+    ) = check.check_session_refusals_counted(mut s, mut m, None, true, mut entered) else {
+        fail("accepted a borrowed return")
+    }
+    if warm {
+        assert(entered < list.len(m.functions))
+    }
+    let mut out: List[check.Finding] = []
+    for r in rows {
+        let Some(f) = check.finding(r) else {
+            fail(r.message)
+        }
+        if f.rule != "OWN-8" {
+            fail(r.message)
+        }
+        list.push(mut out, take f)
+    }
+    take out
+}
+
+@test
+fn move_results_agree_across_workers_and_replay() {
+    let program =
+        #|type Row { name: String, tags: List[String] }
+        #|fn lend(t: Row) -> (View[String], View[List[String]], List[String]) in t { (view t.name, view t.tags, ["z"]) }
+        #|fn before() {}
+        #|fn bad(t: Row) -> (View[String], List[String], List[String]) in t { lend(t) }
+        #|fn between() {}
+        #|fn early(t: Row) -> (View[String], List[String], List[String]) in t { let p = lend(t); return p }
+        #|fn nested() { let f = scoped fn(x: Bytes) -> Bytes { x }; let _ = f([]) }
+        #|fn last() {}
+        #|
+    let mut expected: List[check.Finding] = []
+    for n in [0u64, 512u64] {
+        let mut code = clone(program)
+        for i in 0u64 .. n {
+            string.push(mut code, "fn pad\(i)() {}\n")
+        }
+        let mut m = inc_read_units([("app", clone(code))])
+        let mut stats = compile_stats.check_stats(true)
+        let Error(r) = check.check_entry_observed(mut m, None, mut stats) else {
+            fail("recipe accepted")
+        }
+        let Some(first) = check.finding(r) else {
+            fail(r.message)
+        }
+        if first.rule != "OWN-8" || !string.contains(first.message, "the result owns item 1") {
+            fail(r.message)
+        }
+        assert((stats.ownership != None) == (n > 0 && native.par_cpus() >= 2))
+        let mut s = check.session()
+        let found = session_move_errors(mut s, code, false)
+        assert(list.len(found) == 3 && found[0] == first)
+        assert(string.contains(found[1].message, "the result owns item 1"))
+        if n == 0 {
+            expected = clone(found)
+        }
+        assert(found == expected)
+        assert(session_move_errors(mut s, code, true) == expected)
+        for width in [1u64, 4u64] {
+            let mut worker_input = inc_read_units([("app", clone(code))])
+            worker_input.visits = Some(41)
+            assert(check.partition_findings(mut worker_input, width) == expected)
+        }
+    }
+}
+
+@test
+fn refusal_isolation_preserves_independent_bodies() {
+    let good =
+        #|fn plus(x: u64) -> u64 { x + 1 }
+        #|const N: u64 = plus(1)
+        #|fn alias(x: Bytes) -> View[Bytes] in x { view x }
+        #|resource type Guard { count: u64 } drop(g) { let _ = g.count + N }
+        #|fn ok(mut xs: Bytes) -> u64 { let n = { let z = view xs; list.len(z) }; list.clear(mut xs); n + N }
+        #|
+    let tail = "fn after(x: Bytes) -> Bytes { x }\n"
+    field_expect(good, "")
+    for bad in [
+        "fn bad(mut xs: Bytes) -> u64 { let v = view xs; list.clear(mut xs); list.len(v) }\n",
+        "fn bad(mut xs: Bytes) -> u64 { let v = { let s = view xs; s }; let broken: bool = 1u64; list.clear(mut xs); list.len(v) }\n",
+        "fn bad(mut xs: Bytes) { for x in xs { list.clear(mut xs) } }\n",
+        "const BAD: u64 = loop { let f = scoped fn() -> u64 { true }; break f() }\n",
+    ] {
+        let mut errors = placed_refusals("", bad)
+        assert(!list.is_empty(errors))
+        for row in placed_refusals("\(bad)\(good)", tail) {
+            list.push(mut errors, clone(row))
+        }
+        assert(placed_refusals("", "\(bad)\(good)\(tail)") == errors)
+        let mut reversed = placed_refusals(good, bad)
+        for row in placed_refusals("\(good)\(bad)", tail) {
+            list.push(mut reversed, clone(row))
+        }
+        assert(placed_refusals("", "\(good)\(bad)\(tail)") == reversed)
+    }
+}
+
+@test
+fn source_results_do_not_enter_closures() {
+    let head =
+        #|scoped type Reader { input: View[Bytes], pos: u64 }
+        #|fn read(p: Reader) -> View[Bytes] in source(p) {
+        #|
+    let tail = "\n    view p.input\n}\n"
+    for body in [
+        "let f = scoped fn(r: Reader) -> u64 { let alias = r; alias.pos }; let _ = f(p)",
+        "let f = scoped fn(r: Reader) -> u64 { let g = scoped fn(s: Reader) -> u64 { let q = s; q.pos }; g(r) }; let _ = f(p)",
+        "let f = scoped fn() -> Bytes { clone(p.input) }; let _ = f()",
+    ] {
+        field_expect("\(head)\(body)\(tail)", "")
+    }
+    for body in [
+        "let f = scoped fn() -> Bytes { p.input }; let _ = f()",
+        "let f = scoped fn(x: Bytes) -> Bytes { return x }; let _ = f(p.input)",
+        "let f = scoped fn(r: Reader) -> Bytes { r.input }; let _ = f(p)",
+    ] {
+        field_expect("\(head)\(body)\(tail)", "OWN-8")
+    }
+}
+
+@test
+fn slot_anchor_paths_form_a_union() {
+    let head = "type R { a: Bytes, b: Bytes, c: Bytes, d: Bytes }\n"
+    for fields in ["r.a, r.b", "r.b, r.a", "r.a, r.b, r.c", "r.c, r.a, r.b"] {
+        for name in ["a", "b", "c", "d"] {
+            let allowed = string.contains(fields, "r.\(name)")
+            let ty = "Option[View[Bytes]] in \(fields)"
+            let write = "out = Some(view r.\(name))"
+            let local = "\(head)fn f(r: R) { let mut out: \(ty) = None; \(write) }\n"
+            let formal = "\(head)fn f(r: R, mut out: \(ty)) { \(write) }\n"
+            for src in [clone(local), clone(formal)] {
+                if allowed {
+                    if let Error(why) = checked(src) {
+                        fail("\(src) \(why)")
+                    }
+                } else {
+                    field_expect(src, "OWN-19")
+                }
+            }
+        }
+    }
+}
+
+@test
+fn edited_anchor_paths_invalidate_replayed_moves() {
+    let head = "type R { a: Bytes, b: Bytes, c: Bytes, d: Bytes }\nfn stable() {}\n"
+    let ty = "Option[View[Bytes]] in r.a, r.b, r.c"
+    for src in [
+        "\(head)fn f(r: R) { let mut out: \(ty) = None; out = Some(view r.b) }\n", "\(head)fn f(r: R, mut out: \(ty)) { out = Some(view r.b) }\n",
+    ] {
+        let mut s = check.session()
+        for change in [false, true, true, false] {
+            let code = if change {
+                swap(src, "r.b,", "r.d,")
+            } else {
+                clone(src)
+            }
+            let mut m = inc_read_units([("app", take code)])
+            match check.check_session(mut s, mut m) {
+                Ok(_) => if change {
+                    fail("reused a withdrawn anchor")
+                },
+                Error(r) => {
+                    let Some(f) = check.finding(r) else {
+                        fail(r.message)
+                    }
+                    if !change || f.rule != "OWN-19" {
+                        fail(r.message)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn mutable_formals_cannot_widen_slot_fields() {
+    let code =
+        #|type R { a: Bytes, b: Bytes, c: Bytes, d: Bytes }
+        #|fn fill(r: R, mut out: Option[View[Bytes]] in r.a, r.b) { out = Some(view r.b) }
+        #|fn run(r: R) {
+        #|    let mut out: Option[View[Bytes]] in r.b, r.a = None
+        #|    fill(r, mut out)
+        #|}
+        #|
+    field_expect(code, "")
+    field_expect(swap(code, "r.b, r.a", "r.d, r.a"), "OWN-20")
+}

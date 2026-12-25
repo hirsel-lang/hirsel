@@ -252,7 +252,7 @@ fn context(
         stated_loops: ir.empty_list(),
         tys: take tys,
         type_slots: replace(mut headers.type_slots, list.new()),
-        item: ItemState(
+        item: ItemColumns(
             collecting: false,
             tracing: false,
             outside: [],
@@ -271,7 +271,6 @@ fn context(
             local_binding: ir.empty_list(),
             local_view: ir.empty_list(),
             view_literals: map.new(),
-            scope: Scope(names: ir.empty_list(), locals: ir.empty_list()),
             pat_ty: replace(mut headers.spare.pat_ty, ir.empty_list()),
             pat_kind: replace(mut headers.spare.pat_kind, ir.empty_list()),
             pat_target: replace(mut headers.spare.pat_target, ir.empty_list()),
@@ -279,34 +278,15 @@ fn context(
             pat_high: replace(mut headers.spare.pat_high, ir.empty_list()),
             pat_field: replace(mut headers.spare.pat_field, ir.empty_list()),
             arg_field: replace(mut headers.spare.arg_field, ir.empty_list()),
-            result: types.UNIT,
-            view_result: false,
-            unit: 0,
-            waits: false,
-            noalloc: false,
-            in_test: false,
-            in_kernel: false,
-            in_finalizer: false,
-            folding: 0,
-            operators: 0,
-            breaks: ir.empty_list(),
             lifted: ir.empty_list(),
             lifted_sigs: ir.empty_list(),
             called: ir.empty_list(),
             prelude_resource: NONE,
             program_box: false,
-            floors: ir.empty_list(),
-            captures: ir.empty_list(),
-            writes: ir.empty_list(),
-            frozen: ir.empty_list(),
-            demand: NoDemand,
-            yields: ir.empty_list(),
             literals: LiteralPool(text: map.new(), frozen: map.new(), uses: ir.empty_list()),
-            arg: NONE,
-            view_initializer: NONE,
-            equality: (NONE, NONE),
-            column: NONE,
         ),
+        body: body_check(FnBody(result: types.UNIT, view_result: false)),
+        session: move_session(0),
         log: no_log(),
         following: false,
         heading: false,
@@ -835,41 +815,40 @@ fn check_function_body(
     }
     c.entered[i] = true
     enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
-    ir.clear(mut c.item.scope.names)
-    ir.clear(mut c.item.scope.locals)
-    c.item.unit = f.unit
+    let result = c.signatures[i].result
+    let kind = if f.test {
+        TestBody(result)
+    } else if f.private_kernel {
+        KernelBody(result)
+    } else {
+        FnBody(result: result, view_result: is_view_return(m, f.result))
+    }
+    start_body(mut c, kind, f.unit)
     for k in 0u64 .. int.widen(f.params.len) {
         let p = m.params[int.widen(f.params.start) + k]
         let pt = c.signatures[i].params[k]
         let _ = bind(mut c, p.name, pt, writable_mode(passing_mode(m, p)))
     }
-    c.item.result = c.signatures[i].result
-    c.item.view_result = is_view_return(m, f.result)
     // A test is an entry, as the program entry is: either may wait undeclared.
-    c.item.waits = f.waits || f.test || waits_as_entry(m, c, i, entry)
-    c.item.noalloc = f.noalloc
-    c.item.in_test = f.test;
-    c.item.in_kernel = f.private_kernel;
-    c.item.in_finalizer = false
-    let got = view_expr(m, mut c, f.body, c.item.result)?
+    c.body.waits = f.waits || f.test || waits_as_entry(m, c, i, entry)
+    c.body.noalloc = f.noalloc
+    let got = view_expr(m, mut c, f.body, result)?
     if f.codec_value {
         codec_arithmetic(m, c, f.body)?
     } else {
         codec_walk(m, c, i)?
     }
-    if got != types.NEVER && !types.fits_callable(c.tys, got, c.item.result) {
-        match region_fits(m, c, got, c.item.result) {
+    if got != types.NEVER && !types.fits_callable(c.tys, got, result) {
+        match region_fits(m, c, got, result) {
             Some(true) => return Ok(()),
-            Some(
-                false,
-            ) => return Error(region_misfit(m, c, token_of(m, f.body), got, c.item.result)),
+            Some(false) => return Error(region_misfit(m, c, token_of(m, f.body), got, result)),
             None => {}
         }
         return Error(refuse(
             m,
             f.name,
             "LANG-11",
-            ir.cat4("body is ", text(m, c, got), ", not ", text(m, c, c.item.result)),
+            ir.cat4("body is ", text(m, c, got), ", not ", text(m, c, result)),
         ))
     }
     Ok(())
@@ -986,9 +965,21 @@ fn computed_constant(m: source.syntax.Module, c: Ctx, k: u64) -> bool {
 }
 
 fn constant_moves(m: source.syntax.Module, mut c: Ctx, end: u64, k: u64) -> Result[(), Refusal] {
-    let mut w = move_flow(0, end, source.syntax.Range(start: 0, len: 0), false)
-    let _ = walk(m, mut c, mut w, m.constants[k].value, true)?
-    Ok(())
+    with_moves(
+        mut c,
+        ItemMoves(unit: m.constants[k].unit, body: None),
+        fn(mut ctx) {
+            let mut w = move_flow(
+                0,
+                end,
+                source.syntax.Range(start: 0, len: 0),
+                false,
+                return_flow(ctx.const_ty[k], Some(m.constants[k].ty)),
+            )
+            let _ = walk(m, mut ctx, mut w, m.constants[k].value, true)?
+            Ok(())
+        },
+    )
 }
 
 fn constant_run(
@@ -1138,7 +1129,7 @@ fn finish(
         }
     }
     let Ctx(
-        item: ItemState(
+        item: ItemColumns(
             types: take types,
             formats: take formats,
             kind: take kind,
@@ -1314,26 +1305,22 @@ fn finalizers(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] {
         }
         enter_item(m, mut c, GENERIC_RECORD, ir.narrow(i))
         let base = list.len(c.item.local_ty)
-        ir.clear(mut c.item.scope.names)
-        ir.clear(mut c.item.scope.locals)
-        c.item.unit = r.unit
-        c.item.waits = true
-        c.item.noalloc = dropper.noalloc
-        c.item.in_test = false;
-        c.item.in_kernel = false;
-        c.item.in_finalizer = true
-        c.item.result = types.UNIT
+        start_body(mut c, FinalizerBody, r.unit)
+        c.body.waits = true
+        c.body.noalloc = dropper.noalloc
         let ty = intern(mut c, types.RecordOf(ir.narrow(i)))
         let receiver = bind(mut c, dropper.name, ty, true)
         c.finalizer_self[i] = receiver
         let got = expr(m, mut c, dropper.body, types.UNIT)?
         expect(m, c, dropper.body, got, types.UNIT)?
         if !requested(c) {
-            c.item.demand = PendingDemand(dropper.body)
-            let out = finalizer_moves(m, mut c, dropper, base)
-            c.item.demand = NoDemand
-            ir.clear(mut c.item.yields)
-            out?
+            with_moves(
+                mut c,
+                ItemMoves(unit: r.unit, body: Some(dropper.body)),
+                fn(mut ctx) {
+                    finalizer_moves(m, mut ctx, dropper, base)
+                },
+            )?
         }
     }
     leave_items(mut c)
@@ -1351,6 +1338,7 @@ fn finalizer_moves(
         list.len(c.item.local_ty),
         source.syntax.Range(start: 0, len: 0),
         false,
+        return_flow(types.UNIT, None),
     )
     w.first = 1
     w.next = 1
