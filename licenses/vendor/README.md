@@ -10,7 +10,7 @@ is pinned separately in the lock files.
 | assets | [assets](https://github.com/hirsel-lang/assets/tree/d50cc373f48ea020f9faa0a8ac842f881a8c355e) |
 | aws_sigv4 | [aws_sigv4](https://github.com/hirsel-lang/aws_sigv4/tree/427c7582460506d63bef034f1f01390d16ca527b) |
 | bitpack | [bitpack](https://github.com/hirsel-lang/bitpack/tree/1f33848e7f2552d5308958957f74b801f6893886) |
-| acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/695637395dc974523c99a1fe9ff12a6cf034bd04) |
+| acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/aab68b61c1c04d707923ef3570caecec8ec36b21) |
 | doc | [doc](https://github.com/hirsel-lang/doc/tree/614891f7b7a63f4c99582b07303bb5fb4e657eb4) |
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
