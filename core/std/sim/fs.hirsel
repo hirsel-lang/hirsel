@@ -387,16 +387,66 @@ fn persist_names(mut fs: Fs, edits: List[sim.fs_disk.NameEdit], from: u64, to: u
     true
 }
 
-/// Keeps every synced version. The first dirty file shares the name cut.
-/// Each subsequent dirty file draws an independent cut in inode order.
-/// For buffered overwrites in each prefix and outstanding durable writes,
-/// `sim.fs_disk.tear` draws sectors in inode then issue order. A name change
-/// is a create, mkdir, remove or rename that no `sync_dir` of its directory
-/// has made durable. After the tears, and only if some name change lies at
-/// or before the cut, one `pick(3)` keeps none of them, all of them or a
-/// subset, and a subset takes one `pick(2)` per change in operation order,
-/// keeping it on 1. A rename is one change: both of its names move or
-/// neither does. A drawn change is dropped all the same when a name it
+// The last version of the inode at or before the cut.
+fn kept_version(node: Inode, cut: u64) -> u64 noalloc {
+    let mut at = list.len(node.history) - 1
+    while at > 0 && node.history[at].sequence > cut {
+        at -= 1
+    }
+    at
+}
+
+// Draws the tear of `p` and appends the words that make `sim.fs_disk.tear`
+// repeat it.
+fn draw_tear(fs: Fs, p: sim.fs_disk.Pending, mut plan: sim.world.Plan, mut words: List[u64]) {
+    let mut trial = clone(fs.nodes[p.node].history)
+    for (_, t) in sim.fs_disk.tear(mut trial, [clone(p)], 0, mut plan) {
+        if list.len(t.candidates) != 0 {
+            list.push(mut words, 0xffffffffffffffff)
+        }
+        for (start, len) in t.candidates {
+            let mut at = start
+            while at < start + len {
+                let kept = list.any(
+                    t.kept,
+                    scoped fn(run: (u64, u64)) -> bool {
+                        run.0 <= at && at < run.0 + run.1
+                    },
+                )
+                list.push(
+                    mut words,
+                    if kept {
+                        0xffffffffffffffffu64
+                    } else {
+                        0u64
+                    },
+                )
+                at += sim.fs_disk.SECTOR
+            }
+        }
+    }
+}
+
+/// Keeps every synced version and draws the rest in this order:
+///
+/// 1. The cut, `pick(sequence + 1)`: the last operation the image can keep.
+/// 2. For each outstanding durable write, in inode then issue order, the
+///    sectors `sim.fs_disk.tear` keeps. The cut does not bound these.
+/// 3. If some name change lies at or before the cut, one `pick(3)` that
+///    keeps none of them, all of them or a subset. A subset takes one
+///    `pick(2)` per change in operation order, keeping it on 1.
+/// 4. If two files are dirty or a buffered overwrite can tear, one `pick(4)`.
+///    On 0 the disk wrote buffered data in order, and every file keeps its
+///    writes at or before the cut whole. Otherwise each dirty file after the
+///    first draws its own cut, in inode order, and the buffered overwrites
+///    a file's cut keeps are torn before the next file is drawn.
+///
+/// Other dirty files never move the draws of the first three steps, so a
+/// script can name the cut, a tear or a name change and end in zeros.
+///
+/// A name change is a create, mkdir, remove or rename that no `sync_dir` of
+/// its directory has made durable. A rename is one change: both of its names
+/// move or neither does. A drawn change is dropped all the same when a name it
 /// touches no longer holds the inode it held when the operation was issued,
 /// which happens when an earlier change to that name was dropped.
 /// `name_changes` reports each change and whether the image kept it.
@@ -405,21 +455,12 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
     let pending = replace(mut fs.pending, list.new())
     let mut torn: List[sim.world.Receipt] = list.new()
     let mut edits: List[sim.fs_disk.NameEdit] = list.new()
+    // The tear words of each dirty file's durable writes, in issue order.
+    let mut dirty: List[(u64, List[List[u64]])] = list.new()
     list.clear(mut fs.renamed)
-    let mut first_file = true
     for i in 0 .. list.len(fs.nodes) {
-        let mut at = list.len(fs.nodes[i].history) - 1
-        let mut inode_cut = cut
-        if !fs.nodes[i].directory && at != 0 {
-            if !first_file {
-                inode_cut = sim.world.pick(mut plan, fs.sequence + 1)
-            }
-            first_file = false
-        }
-        while at > 0 && fs.nodes[i].history[at].sequence > inode_cut {
-            at -= 1
-        }
         if fs.nodes[i].directory {
+            let at = kept_version(fs.nodes[i], cut)
             for k in 1u64 .. at + 1 {
                 sim.fs_disk.name_edits(
                     mut edits,
@@ -432,40 +473,19 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
             let durable: Map[Bytes, u64] = clone(fs.nodes[i].history[0].names)
             sim.fs_disk.retain(mut fs.nodes[i].history, at)
             fs.nodes[i].history[0].names = take durable
-        } else {
+        } else if list.len(fs.nodes[i].history) > 1 {
             for j in 1u64 .. list.len(fs.nodes[i].history) {
                 sim.fs_disk.discard_cache(mut fs.nodes[i].history[j])
             }
-            let mut mine: List[sim.fs_disk.Pending] = list.new()
+            let mut drawn: List[List[u64]] = list.new()
             for w in pending {
-                let p = w.request
-                if p.node == i && (!w.buffered || p.sequence <= inode_cut) {
-                    list.push(mut mine, clone(p))
+                if w.request.node == i && !w.buffered {
+                    let mut words: List[u64] = list.new()
+                    draw_tear(fs, w.request, mut plan, mut words)
+                    list.push(mut drawn, take words)
                 }
             }
-            let mut tears = sim.fs_disk.tear(mut fs.nodes[i].history, mine, at, mut plan)
-            list.reverse(mut tears)
-            while let Some(take pt) = list.pop(mut tears) {
-                let (p, take t) = take pt
-                list.push(
-                    mut torn,
-                    sim.world.Receipt(
-                        mount: p.mount,
-                        site: p.site,
-                        op: string.from("write"),
-                        node: i,
-                        path: string.new(),
-                        at: p.at,
-                        len: p.len,
-                        landed: p.at,
-                        fault: None,
-                        outcome: Torn(take t),
-                        sequence: p.sequence,
-                        crashes: fs.crashes,
-                    ),
-                )
-            }
-            sim.fs_disk.retain(mut fs.nodes[i].history, at)
+            list.push(mut dirty, (i, take drawn))
         }
         fs.nodes[i].locks = map.new()
         fs.nodes[i].writeback_error = 0
@@ -502,6 +522,64 @@ pub fn crash(mut fs: Fs, mut plan: sim.world.Plan) {
             list.push(mut fs.renamed, take change)
             from = to
         }
+    }
+    let choice = list.len(dirty) > 1
+        || list.any(
+            pending,
+            scoped fn(w: PendingWrite) -> bool {
+                w.buffered
+            },
+        )
+    let reordered = choice && sim.world.pick(mut plan, 4) != 0
+    for f in 0 .. list.len(dirty) {
+        let node = dirty[f].0
+        let file_cut = if reordered && f != 0 {
+            sim.world.pick(mut plan, fs.sequence + 1)
+        } else {
+            cut
+        }
+        let mut mine: List[sim.fs_disk.Pending] = list.new()
+        let mut words: List[u64] = list.new()
+        let mut durables = 0u64
+        for w in pending {
+            if w.request.node != node {
+                continue
+            }
+            if !w.buffered {
+                list.append(mut words, dirty[f].1[durables])
+                durables += 1
+            } else if reordered && w.request.sequence <= file_cut {
+                draw_tear(fs, w.request, mut plan, mut words)
+            } else {
+                continue
+            }
+            list.push(mut mine, clone(w.request))
+        }
+        let at = kept_version(fs.nodes[node], file_cut)
+        let mut decided = sim.world.plan_from(
+            sim.world.Script(tail: None, streams: [take words]),
+            0,
+        )
+        for (p, t) in sim.fs_disk.tear(mut fs.nodes[node].history, mine, at, mut decided) {
+            list.push(
+                mut torn,
+                sim.world.Receipt(
+                    mount: p.mount,
+                    site: p.site,
+                    op: string.from("write"),
+                    node,
+                    path: string.new(),
+                    at: p.at,
+                    len: p.len,
+                    landed: p.at,
+                    fault: None,
+                    outcome: Torn(clone(t)),
+                    sequence: p.sequence,
+                    crashes: fs.crashes,
+                ),
+            )
+        }
+        sim.fs_disk.retain(mut fs.nodes[node].history, at)
     }
     // A torn write is reported under the name the cut left its file.
     for i in 0 .. list.len(torn) {

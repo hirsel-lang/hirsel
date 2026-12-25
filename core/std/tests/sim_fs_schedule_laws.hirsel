@@ -1,9 +1,11 @@
 // Small-schedule proofs of std.sim.fs scheduling and power cuts. Each
 // expected image is worked by hand from the schedule, the cut and the tear.
 // A crash draws its cut with pick(sequence + 1), so a first word of all ones
-// keeps every operation; each pending write then draws pick(3): 0 keeps none
-// of its sectors, 1 all of them, 2 a subset with one pick(2) per sector,
-// whose top bit keeps it.
+// keeps every operation; each pending durable write then draws pick(3): 0
+// keeps none of its sectors, 1 all of them, 2 a subset with one pick(2) per
+// sector, whose top bit keeps it. Name changes draw the same way. A last
+// pick(4), 0 to keep buffered data in order, frees each file's own cut and
+// the tears of buffered overwrites.
 
 const ALL: u64 = 0xffffffffffffffff
 
@@ -183,7 +185,7 @@ fn dirty_inodes_persist_independently(tasks: Tasks, c: Clock) -> Result[(), ()] 
     for first in [0u64, ALL] {
         for second in [0u64, ALL] {
             let mut disk = clone(image)
-            let mut plan = cut([first, second])
+            let mut plan = cut([first, ALL, second])
             std.sim.fs.crash(mut disk, mut plan)
             assert(
                 read_back(tasks, c, clone(disk), "a")
@@ -224,7 +226,7 @@ fn buffered_overwrite_tears_until_sync(tasks: Tasks, c: Clock) -> Result[(), ()]
         drop(take d)
         let image = result.unwrap(task.join(take server))
         for mask in 0u64 .. 8u64 {
-            let mut words: List[u64] = [ALL, ALL]
+            let mut words: List[u64] = [ALL, ALL, ALL]
             let mut want: Bytes = list.new()
             for sector in 0u64 .. 3u64 {
                 let keep = (mask & (1u64 << sector)) != 0
@@ -253,6 +255,153 @@ fn buffered_overwrite_tears_until_sync(tasks: Tasks, c: Clock) -> Result[(), ()]
         }
     }
     Ok(())
+}
+
+type Neighbors: send {
+    before: u64,
+    after: u64,
+    words: List[u64],
+    sectors: List[bool],
+    kept: List[bool]
+}
+
+fn draw_neighbors(mut src: std.prop.Source) -> Neighbors {
+    let before = std.prop.below(mut src, 4u64)
+    let after = std.prop.below(mut src, 4u64)
+    let mut words: List[u64] = [ALL]
+    let mut sectors: List[bool] = list.new()
+    let mut kept: List[bool] = list.new()
+    draw_subset(mut src, 3, mut words, mut sectors)
+    draw_subset(mut src, 2, mut words, mut kept)
+    Neighbors(before, after, words: take words, sectors: take sectors, kept: take kept)
+}
+
+// The words of one pick(3) over `n` items, and which of them it keeps.
+fn draw_subset(mut src: std.prop.Source, n: u64, mut words: List[u64], mut kept: List[bool]) {
+    let mode = std.prop.below(mut src, 3u64)
+    list.push(mut words, [0u64, HALF, ALL][mode])
+    for _ in 0 .. n {
+        let keep = std.prop.below(mut src, 2u64) == 1
+        if mode == 2 {
+            list.push(
+                mut words,
+                if keep {
+                    ALL
+                } else {
+                    0u64
+                },
+            )
+        }
+        list.push(mut kept, mode == 1 || (mode == 2 && keep))
+    }
+}
+
+fn show_neighbors(n: Neighbors, mut out: String) {
+    let Neighbors(before, after, words, ..) = n
+    string.push(mut out, "\(before) dirty files before, \(after) after, words")
+    for word in words {
+        string.push(mut out, " \(word)")
+    }
+}
+
+fn neighbor(d: Dir, name: String) -> HostFile waits {
+    let mut f = result.unwrap(host.open(d, name, ReadWrite))
+    result.unwrap(host.write_at(mut f, 0, filled(1536, 0x11)))
+    result.unwrap(host.sync(mut f))
+    take f
+}
+
+// The refused write covers three sectors of old bytes, and two creates are
+// pending. Whatever other files hold unsynced overwrites and appends, the
+// script's words tear that write and pick those names, and zeros after them
+// keep every other file whole.
+fn neighbor_case(take case: std.prop.Case[Neighbors, Clock]) -> Result[(), String] waits {
+    let std.prop.Case(value: take n, tasks, context: c, ..) = take case
+    let (d, port) = provide.dir(bytes 65536)
+    // Each neighbor takes an open, a write and a sync. The target's open and
+    // write follow the ones before it, then one sync_dir, then an overwrite
+    // and an append for every neighbor.
+    let others = n.before + n.after
+    let refused = 3 * others + 3 + 2 * others
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        Disk(tasks, wake: d, port: take port, clock: c, refused: [refused], scheduled: false),
+        serve_disk,
+    )
+    let mut files: List[HostFile] = list.new()
+    for i in 0 .. n.before {
+        list.push(mut files, neighbor(d, "n\(i)"))
+    }
+    let mut target = result.unwrap(host.open(d, "f", Durable))
+    result.unwrap(host.write_at(mut target, 0, filled(1536, 0xaa)))
+    for i in n.before .. others {
+        list.push(mut files, neighbor(d, "n\(i)"))
+    }
+    result.unwrap(host.sync_dir(d))
+    for i in 0 .. others {
+        result.unwrap(host.write_at(mut files[i], 0, filled(1536, 0x22)))
+        result.unwrap(host.write_at(mut files[i], 1536, b"tail"))
+    }
+    let Error(
+        WriteError(error: Other(5), ..),
+    ) = host.write_at(mut target, 0, filled(1536, 0xbb)) else {
+        return Error("the scripted write was not refused")
+    }
+    for name in ["x", "y"] {
+        drop(result.unwrap(host.open(d, name, ReadWrite)))
+    }
+    drop(take target)
+    drop(take files)
+    drop(take d)
+    let mut image = result.unwrap(task.join(take server))
+    let mut plan = cut(n.words)
+    std.sim.fs.crash(mut image, mut plan)
+    let mut want: Bytes = list.new()
+    for keep in n.sectors {
+        list.append(
+            mut want,
+            filled(
+                512,
+                if keep {
+                    0xbb
+                } else {
+                    0xaa
+                },
+            ),
+        )
+    }
+    if read_back(tasks, c, clone(image), "f") != want {
+        return Error("another dirty file changed which sectors the script keeps")
+    }
+    let mut torn: List[std.sim.world.Receipt] = list.new()
+    std.sim.fs.torn_writes(image, mut torn)
+    if list.len(torn) != 1 || torn[0].site != refused {
+        return Error("the cut tore a write the script did not name")
+    }
+    let names = std.sim.fs.name_changes(image)
+    if list.len(names) != 2 || names[0].kept != n.kept[0] || names[1].kept != n.kept[1] {
+        return Error("another dirty file changed which names the script keeps")
+    }
+    let mut whole = filled(1536, 0x22)
+    list.append(mut whole, b"tail")
+    for i in 0 .. others {
+        if read_back(tasks, c, clone(image), "n\(i)") != whole {
+            return Error("a cut at the last operation dropped an earlier buffered write")
+        }
+    }
+    Ok(())
+}
+
+// A scripted cut decides the same tear and names beside any number of other
+// dirty files, on either side of the torn one in inode order.
+@test
+fn scripted_cut_ignores_other_dirty_files(tasks: Tasks, c: Clock) -> Result[(), ()] waits {
+    let gen = std.prop.make(draw_neighbors, show_neighbors)
+    let mut cfg = std.prop.config()
+    cfg.seed = 7331
+    cfg.case_bytes = 16777216
+    std.prop.check_tasks(tasks, c, cfg, gen, neighbor_case)
 }
 
 // Sites: 0 open, 1 sync_dir, 2 the refused durable write of A at 0,
