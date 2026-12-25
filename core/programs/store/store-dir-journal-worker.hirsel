@@ -72,11 +72,13 @@ pkg fn journal_end_header(id: store.StoreId, seq: u64, mut raw: Bytes, mut schem
     list.set_word_le(mut raw, 72, 0x0012u16)
     list.set_word_le(mut raw, 74, 1u16)
     list.set_word_le(mut raw, 76, 8u32)
+    list.set_word_le(mut schema_binding, 25, 72u64)
+    list.set_word_le(mut raw, 88, 72u64)
+    let check = journal_fixed_check(schema_binding, raw, 72, 8)
+    list.set_word_le(mut raw, 80, check)
 }
 
-// Fixed 96-byte END file rewritten in place, unsynced; a torn rewrite fails its
-// checksum and only loses truncation detection. `raw` holds the segment's END
-// header.
+// After the initial write only the checksum and the durable offset change.
 pkg fn journal_write_end(
     id: store.StoreId,
     seq: u64,
@@ -93,7 +95,7 @@ pkg fn journal_write_end(
     list.set_word_le(mut schema_binding, 25, 72u64)
     let end_check = journal_fixed_check(schema_binding, raw, 72, 8)
     list.set_word_le(mut raw, 80, end_check)
-    match host.write_at(mut end_file, 0, raw) {
+    match host.write_at(mut end_file, 80, list.slice(raw, 80, 96)) {
         Ok(()) => {},
         Error(e) => return Error(Io(e.error))
     }
@@ -126,31 +128,23 @@ fn journal_zero_due(end: u64, zeroed: u64, group_bytes: u64, group_room: u64) ->
     Some((end + size) / 4096 * 4096)
 }
 
-// One durable write, because `host.zero_at` syncs every 4 KiB. The zeros use the
-// group buffer's room: the buffer itself when the worker holds it, else a buffer
-// that lives for this step.
 fn journal_zero_step(
     mut segment: HostFile,
     from: u64,
     to: u64,
     mut active: Bytes,
+    room: u64,
 ) -> Result[(), store.Error] waits {
-    let size = to - from
-    let held = list.capacity(active) != 0
-    let mut zeros = replace(mut active, list.new())
-    if !held {
-        zeros = list.with_capacity(size)
+    if list.capacity(active) == 0 {
+        active = list.with_capacity(room)
     }
-    list.fill(mut zeros, size, 0u8)
-    match host.write_at(mut segment, from, zeros) {
-        Ok(()) => (),
-        Error(e) => return Error(Io(e.error)),
+    list.fill(mut active, to - from, 0u8)
+    let written = host.write_at(mut segment, from, active)
+    list.clear(mut active)
+    match written {
+        Ok(()) => Ok(()),
+        Error(e) => Error(Io(e.error)),
     }
-    if held {
-        list.clear(mut zeros)
-        active = take zeros
-    }
-    Ok(())
 }
 
 fn sync_end(seq: u64, mut end_file: HostFile) -> Result[(), store.Error] waits {
@@ -779,7 +773,13 @@ fn log_unit_run(
                     )
                 }
                 if admitted == Some(true) {
-                    journal_zero_step(mut segment_file, order.max(end, zeroed), to, mut active)?
+                    journal_zero_step(
+                        mut segment_file,
+                        order.max(end, zeroed),
+                        to,
+                        mut active,
+                        group_room,
+                    )?
                     zeroed = to
                 }
             }
@@ -831,12 +831,13 @@ pkg fn disk_new_segment(
                 0,
                 0,
             ))?
-            let ctx = format.DiskContext(store: id, role: 4, seq: seq)
-            let mut end_bytes = types.capacity(format.disk_header_bytes(ctx, 0, 0, 0))?
-            let mut payload: Bytes = list.with_capacity(8)
-            types.capacity(format.le(mut payload, 72, 8))?
-            let frame = types.capacity(format.disk_seal(ctx, 72, 0x0012, 1, payload))?
-            list.append(mut end_bytes, frame)
+            let JournalBuffers(
+                end_bytes: take raw,
+                binding: take binding,
+            ) = types.capacity(journal_buffers())?
+            let mut end_bytes = take raw
+            let mut schema = take binding
+            journal_end_header(id, seq, mut end_bytes, mut schema)
             Ok((take path, take end_path, take header, take end_bytes))
         },
     )?

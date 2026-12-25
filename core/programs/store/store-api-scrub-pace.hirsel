@@ -13,7 +13,6 @@ pub type ScrubRound: codec + key + shareable + send {
 
 pub type ScrubHistory: codec + key + shareable + send {
     next_round: u64,
-    last_clean_ms: Option[u64],
     last_clean_round: Option[ScrubRound],
     rounds: List[ScrubRound]
 }
@@ -51,13 +50,24 @@ pub type ScrubStepResult {
     status: ScrubStatus
 }
 
+type ActiveTour {
+    scrub: Scrub,
+    start_version: u64,
+    started_ms: u64,
+    estimated_bytes: u64,
+    faults: u64
+}
+
+type ScrubStart = FullTour | ResumeTour(ScrubProgress) | RecheckRanges(ScrubRecheck)
+
+type ScrubPhase = Idle(ScrubStart) | Running(ActiveTour, Option[ScrubRecheck]) | Stopped
+
 pub opaque type ScrubPacer {
     config: ScrubConfig,
     deadline_from: u64,
     observed_ms: u64,
     beyond_clock: bool,
-    resume: Option[ScrubProgress],
-    recheck: Option[ScrubRecheck],
+    phase: ScrubPhase,
     saved_ms: Option[u64],
     unsaved_slices: u64,
     owner: StoreId,
@@ -65,24 +75,24 @@ pub opaque type ScrubPacer {
     reads: u64,
     read_bytes: u64,
     next_due_ms: u64,
-    tour: Option[Scrub],
-    tour_start_version: u64,
-    tour_started_ms: u64,
-    tour_estimated_bytes: u64,
-    tour_checked: u64,
-    tour_faults: u64,
     rate_bps: u64,
     last_generation: Option[u64],
     last_checked: u64,
     last_faults: u64,
     total_faults: u64,
     tours_completed: u64,
-    last_clean_ms: Option[u64],
-    stopped: bool
+    last_clean_ms: Option[u64]
+}
+
+pub fn scrub_clean_ms(history: ScrubHistory) -> Option[u64] {
+    match history.last_clean_round {
+        Some(clean) => Some(clean.ended_ms),
+        None => None,
+    }
 }
 
 fn empty_scrub_history() -> ScrubHistory {
-    ScrubHistory(next_round: 1u64, last_clean_ms: None, last_clean_round: None, rounds: list.new())
+    ScrubHistory(next_round: 1u64, last_clean_round: None, rounds: list.new())
 }
 
 // Reads and validates the store's `SCRUB` history file, or returns None when
@@ -132,19 +142,33 @@ fn read_scrub_record(d: Dir, id: StoreId) -> Result[Option[ScrubRecord], Error] 
     if format_ver != manifest.SCRUB_HISTORY_VERSION {
         return Error(Unsupported(int.widen(format_ver)))
     }
-    let body = list.slice(payload, 2u64, list.len(payload))
-    let codec: std.codec.Codec[ScrubRecord] = std.codec.of()
-    let parsed = std.codec.decode(codec, body) ?=> |_| format.disk_fault("SCRUB", 72u64, Malformed)
-    if parsed.history.next_round != header.context.seq || parsed.history.next_round == 0 {
-        return Error(format.disk_fault("SCRUB", 72, Malformed))
-    }
-    Ok(Some(take parsed))
+    manifest.disk_allocation(
+        scoped fn() -> Result[Option[ScrubRecord], Error] {
+            let body = list.slice(payload, 2u64, list.len(payload))
+            let codec: std.codec.Codec[StoredScrub] = std.codec.of()
+            let parsed = std.codec.decode(codec, body)
+                ?=> |_| format.disk_fault("SCRUB", 72u64, Malformed)
+            if parsed.history.next_round != header.context.seq || parsed.history.next_round == 0 {
+                return Error(format.disk_fault("SCRUB", 72, Malformed))
+            }
+            Ok(Some(decode_scrub(take parsed)?))
+        },
+    )
 }
 
 fn write_scrub_history(d: Dir, id: StoreId, record: ScrubRecord) -> Result[(), Error] waits {
+    let stored = manifest.disk_allocation(
+        scoped fn() -> Result[StoredScrub, Error] {
+            Ok(stored_scrub(record))
+        },
+    )?
+    write_stored_scrub(d, id, stored)
+}
+
+fn write_stored_scrub(d: Dir, id: StoreId, record: StoredScrub) -> Result[(), Error] waits {
     let payload = manifest.disk_allocation(
         scoped fn() -> Result[Bytes, Error] {
-            let codec: std.codec.Codec[ScrubRecord] = std.codec.of()
+            let codec: std.codec.Codec[StoredScrub] = std.codec.of()
             let mut out: Bytes = list.new()
             list.put_word_le(mut out, manifest.SCRUB_HISTORY_VERSION)
             std.codec.encode(codec, mut out, record) ?=> |_| Limit(Value)
@@ -205,11 +229,12 @@ pub fn last_complete_scrub_round(history: ScrubHistory) -> Option[ScrubRound] {
 fn scrub_save(
     mut pacer: ScrubPacer,
     db: Db,
-    tour: Scrub,
+    active: ActiveTour,
     now_ms: u64,
     complete: bool,
 ) -> Result[ScrubRound, Error] waits {
     healthy(db)?
+    let tour = view active.scrub
     let dir = log_directory(db)?
     let mut history = match read_scrub_history(dir, db.store) {
         Ok(Some(take existing)) if existing.next_round < 18446744073709551615u64 => take existing,
@@ -223,17 +248,16 @@ fn scrub_save(
     let scrub_row = ScrubRound(
         round: seq,
         generation: tour.generation,
-        start_version: pacer.tour_start_version,
+        start_version: active.start_version,
         end_version: main_commit_version(db),
-        started_ms: pacer.tour_started_ms,
+        started_ms: active.started_ms,
         ended_ms: now_ms,
         examined: tour.checked,
-        faults: pacer.tour_faults,
+        faults: active.faults,
         complete,
         provenance: tour.provenance,
     )
-    if complete && pacer.tour_faults == 0 {
-        history.last_clean_ms = Some(now_ms)
+    if complete && active.faults == 0 {
         history.last_clean_round = Some(clone(scrub_row))
     }
     let mut kept: List[ScrubRound] = list.new()
@@ -247,7 +271,7 @@ fn scrub_save(
         list.push(mut kept, clone(scrub_row))
     }
     history.rounds = take kept
-    let progress = if pacer.tour_faults == 0
+    let progress = if active.faults == 0
         && pacer.observed_ms <= now_ms
         && list.len(tour.covered) > 0 {
         Some(ScrubProgress(
@@ -363,8 +387,7 @@ fn new_scrub_pacer(db: Db, now_ms: u64, config: ScrubConfig) -> Result[ScrubPace
     let mut saved_ms: Option[u64] = None
     let mut due = now_ms
     let mut beyond_clock = false
-    let mut resume: Option[ScrubProgress] = None
-    let mut recheck: Option[ScrubRecheck] = None
+    let mut start: ScrubStart = FullTour
     if let Some(dir) = disk_directory(disk_state(db)) {
         if let Ok(Some(take record)) = read_scrub_record(dir, db.store) {
             if let Some(progress) = view record.progress {
@@ -385,15 +408,15 @@ fn new_scrub_pacer(db: Db, now_ms: u64, config: ScrubConfig) -> Result[ScrubPace
                                 beyond_clock = option
                                     .is_none(int.checked_add(due_from, config.target_ms))
                             } else {
-                                recheck = Some(ScrubRecheck(
+                                start = RecheckRanges(ScrubRecheck(
                                     proof: clone(progress),
                                     ranges: take ranges,
                                 ))
                             }
                         }
                     } else if now_ms - due_from < config.target_ms {
-                        last_clean = record.history.last_clean_ms
-                        resume = Some(clone(progress))
+                        last_clean = scrub_clean_ms(record.history)
+                        start = ResumeTour(clone(progress))
                     }
                 }
             }
@@ -405,20 +428,13 @@ fn new_scrub_pacer(db: Db, now_ms: u64, config: ScrubConfig) -> Result[ScrubPace
         next_due_ms: due,
         observed_ms: now_ms,
         beyond_clock,
-        resume: take resume,
-        recheck: take recheck,
+        phase: Idle(take start),
         saved_ms,
         unsaved_slices: 0,
         owner: db.store,
         connection: open_number(db),
         reads: 0,
         read_bytes: 0,
-        tour: None,
-        tour_start_version: 0u64,
-        tour_started_ms: now_ms,
-        tour_estimated_bytes: 0u64,
-        tour_checked: 0u64,
-        tour_faults: 0u64,
         rate_bps: config.min_rate_bps,
         last_generation: None,
         last_checked: 0u64,
@@ -426,16 +442,13 @@ fn new_scrub_pacer(db: Db, now_ms: u64, config: ScrubConfig) -> Result[ScrubPace
         total_faults: 0u64,
         tours_completed: 0u64,
         last_clean_ms: last_clean,
-        stopped: false,
     ))
 }
 
 pub fn scrub_pacer_status(pacer: ScrubPacer, now_ms: u64) -> ScrubStatus {
-    let active = option.is_some(pacer.tour)
-    let (checked, estimated_bytes, faults) = if active {
-        (pacer.tour_checked, pacer.tour_estimated_bytes, pacer.tour_faults)
-    } else {
-        (pacer.last_checked, 0u64, pacer.last_faults)
+    let (active, checked, estimated_bytes, faults) = match view pacer.phase {
+        Running(tour, _) => (true, tour.scrub.checked, tour.estimated_bytes, tour.faults),
+        _ => (false, pacer.last_checked, 0u64, pacer.last_faults),
     }
     let overdue = now_ms < pacer.observed_ms
         || int.saturating_sub(now_ms, pacer.deadline_from) > pacer.config.target_ms
@@ -474,24 +487,28 @@ pub fn scrub_pacer_step(
     if db.store != pacer.owner || open_number(db) != pacer.connection {
         return Error(Foreign)
     }
-    if now_ms < pacer.observed_ms {
+    let stopped = match view pacer.phase {
+        Stopped => true,
+        _ => false,
+    }
+    if !stopped && now_ms < pacer.observed_ms {
         pacer.next_due_ms = now_ms
         pacer.beyond_clock = false
         pacer.deadline_from = now_ms
         pacer.saved_ms = None
         pacer.last_clean_ms = None
-        pacer.resume = None
-        pacer.recheck = None
-        pacer.tour = None
+        pacer.phase = Idle(FullTour)
     }
-    if option.is_some(pacer.recheck)
-        && int.saturating_sub(now_ms, pacer.deadline_from) >= pacer.config.target_ms {
-        pacer.tour = None
-        pacer.recheck = None
+    let rechecking = match view pacer.phase {
+        Idle(RecheckRanges(_)) | Running(_, Some(_)) => true,
+        _ => false,
+    }
+    if rechecking && int.saturating_sub(now_ms, pacer.deadline_from) >= pacer.config.target_ms {
+        pacer.phase = Idle(FullTour)
         pacer.next_due_ms = now_ms
     }
     pacer.observed_ms = now_ms
-    if pacer.stopped || pacer.beyond_clock || now_ms < pacer.next_due_ms {
+    if stopped || pacer.beyond_clock || now_ms < pacer.next_due_ms {
         return Ok(ScrubStepResult(
             stepped: false,
             repair: None,
@@ -500,21 +517,28 @@ pub fn scrub_pacer_step(
             status: scrub_pacer_status(pacer, now_ms),
         ))
     }
-    let mut tour = match replace(mut pacer.tour, None) {
-        Some(take running) => take running,
-        None => {
-            let mut started = begin_maintenance_scrub(mut db, now_ms)?
-            if let Some(check) = view pacer.recheck {
+    let (take current, take recheck) = match replace(mut pacer.phase, Idle(FullTour)) {
+        Running(take running, take check) => (take running, take check),
+        Stopped => fail("stopped scrub stepped"),
+        Idle(take start) => {
+            let mut started = match begin_maintenance_scrub(mut db, now_ms) {
+                Ok(take tour) => take tour,
+                Error(take problem) => {
+                    pacer.phase = Idle(take start)
+                    return Error(take problem)
+                },
+            }
+            if let RecheckRanges(check) = view start {
                 scrub_select_ranges(mut started, check)
             }
             let est = scrub_estimated_bytes(started)
-            pacer.tour_start_version = main_commit_version(db)
-            pacer.tour_started_ms = now_ms
-            if let Some(take progress) = replace(mut pacer.resume, None) {
+            let mut start_version = main_commit_version(db)
+            let mut started_ms = now_ms
+            if let ResumeTour(progress) = view start {
                 if now_ms - progress.round.started_ms < pacer.config.target_ms {
                     if let Ok(()) = scrub_resume(mut started, progress) {
-                        pacer.tour_started_ms = progress.round.started_ms
-                        pacer.tour_start_version = progress.round.start_version
+                        started_ms = progress.round.started_ms
+                        start_version = progress.round.start_version
                     }
                 }
             }
@@ -525,72 +549,76 @@ pub fn scrub_pacer_step(
                     None,
                 )
             }
-            pacer.tour_estimated_bytes = est
             pacer.unsaved_slices = 0
-            pacer.tour_checked = started.checked
-            pacer.tour_faults = 0
             pacer.rate_bps = scrub_pace_rate(est, pacer.config)
             pacer.last_generation = Some(started.generation)
-            take started
+            let check = match take start {
+                RecheckRanges(take ranges) => Some(take ranges),
+                _ => None,
+            }
+            (
+                ActiveTour(
+                    scrub: take started,
+                    start_version,
+                    started_ms,
+                    estimated_bytes: est,
+                    faults: 0,
+                ),
+                take check,
+            )
         },
     }
-    tour.resumed_bytes = 0
-    let (before_reads, before_bytes) = scrub_io(tour)
-    let report = match scrub_step(mut tour, pacer.config.slice_bytes) {
+    let mut active = take current
+    let before_checked = active.scrub.checked
+    active.scrub.resumed_bytes = 0
+    let (before_reads, before_bytes) = scrub_io(active.scrub)
+    let report = match scrub_step(mut active.scrub, pacer.config.slice_bytes) {
         Ok(take r) => take r,
         Error(take problem) => {
-            pacer.tour = Some(take tour)
+            pacer.phase = Running(take active, take recheck)
             return Error(take problem)
         },
     }
-    let (reads, loaded) = scrub_io(tour)
+    let (reads, loaded) = scrub_io(active.scrub)
     pacer.reads = int.saturating_add(pacer.reads, reads - before_reads)
     pacer.read_bytes = int.saturating_add(pacer.read_bytes, loaded - before_bytes)
-    let delta = int.saturating_sub(report.checked, pacer.tour_checked + tour.resumed_bytes)
+    let delta = int.saturating_sub(report.checked, before_checked + active.scrub.resumed_bytes)
     let debit_ms = manifest.ceil_millis_ratio(delta, pacer.rate_bps)
     let found = list.len(report.faults)
-    pacer.tour_checked = report.checked
-    pacer.tour_faults = int.saturating_add(pacer.tour_faults, found)
+    active.faults = int.saturating_add(active.faults, found)
     pacer.total_faults = int.saturating_add(pacer.total_faults, found)
     pacer.next_due_ms = int.saturating_add(now_ms, debit_ms)
     let mut completed: Option[ScrubRound] = None
-    if found != 0 && option.is_some(pacer.recheck) {
-        pacer.recheck = None
-        pacer.last_checked = tour.checked
-        pacer.last_faults = pacer.tour_faults
-        let _ = scrub_save(mut pacer, db, tour, now_ms, false)
+    if found != 0 && option.is_some(recheck) {
+        pacer.last_checked = active.scrub.checked
+        pacer.last_faults = active.faults
+        let _ = scrub_save(mut pacer, db, active, now_ms, false)
+        let _ = take active
     } else if let Some(_) = report.next {
         pacer.unsaved_slices += 1
-        if (found != 0 && pacer.tour_faults == found)
-            || (
-                pacer.tour_faults == 0
-                    && pacer.unsaved_slices >= 128
-                    && option.is_none(pacer.recheck)
-            ) {
+        if (found != 0 && active.faults == found)
+            || (active.faults == 0 && pacer.unsaved_slices >= 128 && option.is_none(recheck)) {
             pacer.unsaved_slices = 0
-            let _ = scrub_save(mut pacer, db, tour, now_ms, false)
+            let _ = scrub_save(mut pacer, db, active, now_ms, false)
         }
-        pacer.tour = Some(take tour)
-    } else if let Some(take check) = replace(mut pacer.recheck, None) {
-        if let Ok(()) = scrub_refresh_ranges(db, tour, check, pacer) {
+        pacer.phase = Running(take active, take recheck)
+    } else if let Some(take check) = take recheck {
+        if let Ok(()) = scrub_refresh_ranges(db, active.scrub, check, pacer) {
             pacer
                 .beyond_clock = option
                 .is_none(int.checked_add(pacer.deadline_from, pacer.config.target_ms))
             pacer.next_due_ms = int.saturating_add(pacer.deadline_from, pacer.config.target_ms)
-        } else {
-            pacer.last_clean_ms = None
         }
     } else {
         pacer.tours_completed = int.saturating_add(pacer.tours_completed, 1)
-        pacer.last_checked = tour.checked
-        pacer.last_faults = pacer.tour_faults
-        if let Ok(take row) = scrub_save(mut pacer, db, tour, now_ms, true) {
+        pacer.last_checked = active.scrub.checked
+        pacer.last_faults = active.faults
+        if let Ok(take row) = scrub_save(mut pacer, db, active, now_ms, true) {
             completed = Some(take row)
         }
-        let _ = take tour
-        if pacer.tour_faults == 0 {
+        if active.faults == 0 && (option.is_some(completed) || object_writer_open(db)) {
             pacer.last_clean_ms = Some(now_ms)
-            let from = pacer.tour_started_ms
+            let from = active.started_ms
             pacer.deadline_from = from
             pacer.beyond_clock = option.is_none(int.checked_add(from, pacer.config.target_ms))
             pacer
@@ -599,6 +627,8 @@ pub fn scrub_pacer_step(
                 int.saturating_add(from, pacer.config.target_ms),
             )
         }
+        // Release the generation lease before taking the repair checkpoint.
+        let _ = take active
     }
     let repair = if found != 0 {
         match scrub_repair(mut db) {
@@ -628,15 +658,10 @@ pub fn scrub_pacer_stop(
     if db.store != pacer.owner || open_number(db) != pacer.connection {
         return Error(Foreign)
     }
-    pacer.stopped = true
-    if option.is_some(pacer.recheck) {
-        pacer.tour = None
+    let Running(take active, None) = replace(mut pacer.phase, Stopped) else {
         return Ok(None)
     }
-    let Some(take tour) = replace(mut pacer.tour, None) else {
-        return Ok(None)
-    }
-    pacer.last_checked = tour.checked
-    pacer.last_faults = pacer.tour_faults
-    Ok(Some(scrub_save(mut pacer, db, tour, now_ms, false)?))
+    pacer.last_checked = active.scrub.checked
+    pacer.last_faults = active.faults
+    Ok(Some(scrub_save(mut pacer, db, active, now_ms, false)?))
 }

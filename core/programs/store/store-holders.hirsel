@@ -1,10 +1,21 @@
+pkg const KEYED_ROOT_RECORD_BYTES: u64 = 4 + 36 * KEYED_TREE_COUNT
+
+pkg fn keyed_root_record_bytes[T](trees: List[T]) -> u64 {
+    if list.len(trees) == 0 {
+        0u64
+    } else {
+        KEYED_ROOT_RECORD_BYTES
+    }
+}
+
 pkg opaque type HolderTable {
     // Main occupies slot zero. Every other head is ordered by id.
     heads: List[Head],
+    // Shared bank pages are counted once across forks. Only introduction
+    // and final release change the live charge.
     allocated_banks: u64,
     branch_names: Map[String, u32],
     pins: List[Pin],
-    record_bytes: u64,
     next_pin: u64,
     next_branch: u32,
     next_node: u64,
@@ -17,7 +28,6 @@ pkg fn empty_holders() -> HolderTable {
         allocated_banks: 0,
         branch_names: map.new(),
         pins: list.new(),
-        record_bytes: branch_record_bytes("main"),
         next_pin: 0,
         next_branch: 1,
         next_node: 0,
@@ -48,13 +58,12 @@ pkg fn pin_holders(held: HolderTable) -> HolderTable {
     HolderTable(
         heads: take heads,
         allocated_banks: 0,
-        branch_names: clone(held.branch_names),
+        branch_names: map.new(),
         pins: clone(held.pins),
-        record_bytes: held.record_bytes,
         next_pin: held.next_pin,
         next_branch: held.next_branch,
         next_node: held.next_node,
-        bases: clone(held.bases),
+        bases: share_tail_bases(held.bases),
     )
 }
 
@@ -75,7 +84,14 @@ pkg fn holder_branch_names(held: HolderTable) -> View[Map[String, u32]] in held 
 }
 
 pkg fn holder_record_bytes(held: HolderTable) -> u64 {
-    held.record_bytes
+    let mut total = 0u64
+    for head in held.heads {
+        total += branch_record_bytes(head.name) + keyed_root_record_bytes(head.roots.keyed)
+    }
+    for pin in held.pins {
+        total += pin_record_bytes(pin.name) + keyed_root_record_bytes(pin.roots.keyed)
+    }
+    total
 }
 
 pkg fn holder_next_pin(held: HolderTable) -> u64 {
@@ -169,66 +185,54 @@ pkg fn reserve_pin(mut held: HolderTable) -> Result[(), Capacity] {
     list.try_reserve(mut held.pins, 1)
 }
 
-pkg fn add_head(
-    mut held: HolderTable,
-    take added: Head,
-    take indexed_name: String,
-    count_bytes: u64,
-) {
-    held.record_bytes += count_bytes
+// Reserve both owners of the branch name during preparation. Publication
+// consumes the pair, so the index key cannot disagree with the new head.
+pkg opaque type PreparedHead {
+    head: Head,
+    indexed_name: String
+}
+
+pkg fn prepare_head(take head: Head) -> PreparedHead {
+    let indexed_name = string.from(head.name)
+    PreparedHead(head: take head, indexed_name: take indexed_name)
+}
+
+pkg fn prepared_head(added: PreparedHead) -> View[Head] in added {
+    view added.head
+}
+
+pkg fn seal_prepared_head(mut added: PreparedHead, take tree: PageTree) {
+    added.head.roots.collections = take tree
+}
+
+pkg fn add_head(mut held: HolderTable, take prepared: PreparedHead) {
+    let PreparedHead(head: take added, indexed_name: take indexed_name) = take prepared
     map.insert(mut held.branch_names, take indexed_name, added.id)
     list.push(mut held.heads, take added)
 }
 
-pkg fn drop_head(mut held: HolderTable, slot: u64, count_bytes: u64) {
+pkg fn drop_head(mut held: HolderTable, slot: u64) {
     retire_bank(mut held, slot)
     let removed = list.remove(mut held.heads, slot)
-    held.record_bytes -= count_bytes
     let _ = map.remove(mut held.branch_names, removed.name)
 }
 
-pkg fn add_pin(mut held: HolderTable, slot: u64, take added: Pin, count_bytes: u64) {
-    held.record_bytes += count_bytes
+pkg fn add_pin(mut held: HolderTable, slot: u64, take added: Pin) {
     list.insert(mut held.pins, slot, take added)
     held.bases = tail_bases(held.pins)
 }
 
-pkg fn drop_pin(mut held: HolderTable, slot: u64, count_bytes: u64) {
+pkg fn drop_pin(mut held: HolderTable, slot: u64) {
     let _ = list.remove(mut held.pins, slot)
-    held.record_bytes -= count_bytes
     held.bases = tail_bases(held.pins)
 }
 
-pkg fn drop_import_pin(mut held: HolderTable, slot: u64, count_bytes: u64) {
-    // An import pin never participates in a projector's tail base.
-    let _ = list.remove(mut held.pins, slot)
-    held.record_bytes -= count_bytes
-}
-
-pkg fn replace_pin(
-    mut held: HolderTable,
-    slot: u64,
-    take replacement: Pin,
-    old_bytes: u64,
-    count_bytes: u64,
-) {
-    held.record_bytes -= old_bytes
-    held.record_bytes += count_bytes
+pkg fn replace_pin(mut held: HolderTable, slot: u64, take replacement: Pin) {
     let _ = list.set(mut held.pins, slot, take replacement)
     held.bases = tail_bases(held.pins)
 }
 
-pkg fn replace_head(
-    mut held: HolderTable,
-    slot: u64,
-    take roots: Roots,
-    head: u64,
-    at: u64,
-    old_keyed_bytes: u64,
-    keyed_bytes: u64,
-) {
-    held.record_bytes -= old_keyed_bytes
-    held.record_bytes += keyed_bytes
+pkg fn replace_head(mut held: HolderTable, slot: u64, take roots: Roots, head: u64, at: u64) {
     held.heads[slot].roots = take roots
     held.heads[slot].head = head
     held.heads[slot].at = at
@@ -239,8 +243,6 @@ pkg fn commit_roots(
     slot: u64,
     take roots: Roots,
     take bank: Option[head_directory.Bank],
-    old_keyed_bytes: u64,
-    keyed_bytes: u64,
 ) {
     let PageRoots(
         collections: take collections,
@@ -256,8 +258,6 @@ pkg fn commit_roots(
     }
     install_page_tree(mut held.heads[slot].roots.streams, take streams)
     install_page_tree(mut held.heads[slot].roots.catalog, take catalog)
-    held.record_bytes -= old_keyed_bytes
-    held.record_bytes += keyed_bytes
     held.heads[slot].roots.keyed = take keyed
 }
 
@@ -328,27 +328,40 @@ pkg fn install_sealed_pin(mut held: HolderTable, slot: u64, take tree: PageTree)
 pkg fn release_heads(mut held: HolderTable) {
     list.clear(mut held.heads)
     held.allocated_banks = 0
+    held.branch_names = map.new()
 }
 
 pkg fn restore_holders(
     mut held: HolderTable,
     take heads: List[Head],
-    take names: Map[String, u32],
     take pins: List[Pin],
-    record_bytes: u64,
     next_branch: u32,
-) {
+) -> Result[(), Capacity] {
+    let mut names: Map[String, u32] = map.new()
+    if list.len(heads) > 1 {
+        map.try_reserve(mut names, list.capacity(heads) - 1)?
+        for head in heads {
+            if head.id != 0 {
+                let key = (
+                    bound bytes option.unwrap(charge.seq(bytes[u8], string.byte_len(head.name))) {
+                        string.from(head.name)
+                    }
+                )?
+                map.insert(mut names, take key, head.id)
+            }
+        }
+    }
     held.allocated_banks = 0
     for head in heads {
         held.allocated_banks += head_directory.allocated(head.bank)
     }
     held.heads = take heads
     held.branch_names = take names
-    held.record_bytes = record_bytes
     held.next_pin = list.len(pins)
     held.pins = take pins
     held.bases = tail_bases(held.pins)
     held.next_branch = next_branch
+    Ok(())
 }
 
 // Replaces every head's and pin's page roots in place when a lazily opened

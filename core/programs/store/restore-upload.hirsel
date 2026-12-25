@@ -28,14 +28,17 @@ fn restore_upload_parts(
 ) -> Result[(), Error] waits {
     let mut pos = 0u64
     while pos < size limit size {
-        let part_length = order.min(width, size - pos)
-        let raw = restore_pack_part(mut file, path, pos, part_length, hdr)?
-        let mut batch: List[Bytes] = list.with_capacity(1)
-        list.push(mut batch, take raw)
+        let count = order.min(RESTORE_IO_LANES, 1 + (size - pos - 1) / width)
+        let mut batch: List[Bytes] = list.with_capacity(count)
+        for i in 0 .. count {
+            let part_length = order.min(width, size - pos)
+            let raw = restore_pack_part(mut file, path, pos, part_length, hdr)?
+            list.push(mut batch, take raw)
+            pos += part_length
+        }
         let due = s3.deadline_after_ms(dst, op_ms)
         let (sent, _) = s3.parts(mut dst, mut upload, take batch, due)
         let _ = sent ?=> Remote
-        pos += part_length
     }
     Ok(())
 }
@@ -50,7 +53,8 @@ fn restore_pack_reference(
     path: String,
     id: StoreId,
     seq: u64,
-) -> Result[RestoreUploadCheck, Error] waits {
+    keep_single: bool,
+) -> Result[(RestoreUploadCheck, Option[Bytes]), Error] waits {
     let size = (manifest.disk_io(host.stat_file(mut file))?).size
     if size < 72 {
         return Error(format.disk_fault(path, 0, Truncated))
@@ -70,6 +74,11 @@ fn restore_pack_reference(
             class,
         ))
     )?
+    if size <= history.history_part_width(size) && keep_single {
+        let body = restore_pack_part(mut file, path, 0, size, hdr)?
+        let ref = pages.HistoryRef(seq, epoch: 1, len: size, digest: std.check.xxh3(body, 0, size))
+        return Ok((RestoreUploadCheck(reference: ref, header: take hdr), Some(take body)))
+    }
     let mut digest = std.check.start()
     let mut pos = 0u64
     while pos < size limit size {
@@ -79,7 +88,7 @@ fn restore_pack_reference(
         pos += width
     }
     let ref = pages.HistoryRef(seq, epoch: 1, len: size, digest: std.check.finish(digest))
-    Ok(RestoreUploadCheck(reference: ref, header: take hdr))
+    Ok((RestoreUploadCheck(reference: ref, header: take hdr), None))
 }
 
 // Every request starts its own `op_ms` deadline: a pack upload and its
@@ -97,10 +106,10 @@ fn restore_upload_pack(
 ) -> Result[RestoreUploadCheck, Error] waits {
     let path = manifest.paged_pack_path(seq)?
     let mut file = manifest.disk_io(host.open(d, path, Read))?
-    let RestoreUploadCheck(
-        reference: ref,
-        header: take hdr,
-    ) = restore_pack_reference(mut file, path, id, seq)?
+    let (
+        RestoreUploadCheck(reference: ref, header: take hdr),
+        take single,
+    ) = restore_pack_reference(mut file, path, id, seq, true)?
     let size = ref.len
     let name = pager.own_pack_key(home, id, ref)?
     let part_size = history.history_part_width(size)
@@ -154,7 +163,7 @@ fn restore_upload_pack(
         }
     }
     if size <= part_size {
-        let raw = restore_pack_part(mut file, path, 0, size, hdr)?
+        let raw = option.unwrap(take single)
         let due = s3.deadline_after_ms(dst, op_ms)
         // Create-only: an existing pack is kept and verified on readback.
         let (result_put, _) = s3.store_no_clobber(mut dst, name, take raw, due)

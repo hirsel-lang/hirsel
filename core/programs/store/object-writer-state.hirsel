@@ -1,3 +1,27 @@
+type WriterHelper = IdlePoller(Task[()]) | SlotRelay(Task[()]) | NoRelay
+
+type WriterAttachment = Detached | Attached(AttachmentState)
+
+type AttachmentState {
+    stream: Option[host_stream.Id],
+    has_sealed: bool,
+    drop_on_cut: bool
+}
+
+type PageLending {
+    // §12.9: reclaim pages the head has lent the journal worker, and the
+    // passes the worker has given back.
+    pages_lent: u64,
+    pages_returned: Latest[u64],
+    // §12.9: how the head widens a streamed worker for its page. The open that
+    // spawned the worker installs it, so only that open's authority (`Tasks`)
+    // reaches the widen; a cut calls it through this value.
+    lend: Option[fn(mut Task[Result[(), store.Error]], u64) -> Result[(), Capacity]],
+    // §12.9: workspace bytes the host lent and the head has not given back:
+    // a page still at the worker, and room a refused give-back left in use.
+    carried: u64,
+}
+
 pkg opaque type ObjectWriterState {
     workers: Option[s3.Workers],
     source_bucket: s3.Bucket,
@@ -11,17 +35,13 @@ pkg opaque type ObjectWriterState {
     levels: List[String],
     weak: Option[WeakWaiters],
     pair: store.Claim,
-    authority_kind: u8,
+    authority_kind: format.AuthorityKind,
     origin: Option[history.HistoryOrigin],
     recovered: pages.HistoryRef,
     installed_checkpoint: pages.HistoryRef,
     entries: u64,
     failed: Option[store.Error],
-    // The host stream the Place is attached to (§12.11.5).
-    stream: Option[host_stream.Id],
-    attached: bool,
-    has_sealed: bool,
-    drop_attach_on_cut: bool,
+    attachment: WriterAttachment,
     cache: Option[pager.ObjectsCache],
     head_entry_seq: u64,
     draft_offset: u64,
@@ -32,18 +52,8 @@ pkg opaque type ObjectWriterState {
     written_send: Sender[journal.WriteNotice],
     synced: Option[Receiver[()]],
     writer: Task[Result[(), store.Error]],
-    timer: Option[Task[()]],
-    // §12.9: reclaim pages the head has lent the journal worker, and the
-    // passes the worker has given back.
-    pages_lent: u64,
-    pages_returned: Latest[u64],
-    // §12.9: how the head widens a streamed worker for its page. The open that
-    // spawned the worker installs it, so only that open's authority (`Tasks`)
-    // reaches the widen; a cut calls it through this value.
-    lend: Option[fn(mut Task[Result[(), store.Error]], u64) -> Result[(), Capacity]],
-    // §12.9: workspace bytes the host lent and the head has not given back:
-    // a page still at the worker, and room a refused give-back left in use.
-    carried: u64,
+    helper: WriterHelper,
+    lending: PageLending,
 }
 
 pkg fn object_writer_entry_room(group: u64) -> u64 {
@@ -60,7 +70,7 @@ pkg fn entry_room(
     frame_bytes: u64,
 ) -> Result[Option[EntryRoom], Capacity] {
     let entry = object_writer_entry_room(frame_bytes)
-    if writer.attached {
+    if attached_writer(writer) {
         let room = option.unwrap(charge.boxed(bytes[host_stream.SlotFrameNode]))
         return bound bytes room {
             Some(StreamNode(box
@@ -113,7 +123,7 @@ pkg opaque type ObjectWorkerOpen {
     pages_state: Latest[u64],
     health_tx: Sender[()],
     health_rx: Receiver[()],
-    timer: Option[Task[()]],
+    helper: WriterHelper,
     work: Task[Result[(), store.Error]],
     weak: Option[WeakWriterOpen]
 }
@@ -179,7 +189,7 @@ pkg fn prepare_worker(
     // An attached Place has no idle head poll and no idle channel: the
     // service's `reg` GET stands in for it (§12.11.13). Instead its timer
     // slot holds the reply relay task started once open finishes.
-    let (take timer, take idle_requests) = if !attached {
+    let (take helper, take idle_requests): (WriterHelper, Option[Sender[()]]) = if !attached {
         let (
             take idle_send,
             take idle_receive,
@@ -201,11 +211,11 @@ pkg fn prepare_worker(
             take timer_input,
             journal_idle_timer,
         ) {
-            Ok(take running) => (Some(take running), Some(take idle_send)),
+            Ok(take running) => (IdlePoller(take running), Some(take idle_send)),
             Error((problem, _)) => return Error(Full(Allocation(problem))),
         }
     } else {
-        (None, None)
+        (NoRelay, None)
     }
     let weak = match sim {
         Some((names, commands)) if list.len(names) != 0 => Some(weak_publisher(commands, names)?),
@@ -258,7 +268,7 @@ pkg fn prepare_worker(
             pages_state: take pages_state,
             health_tx: take health_tx,
             health_rx: take health_rx,
-            timer: take timer,
+            helper: take helper,
             work: take work,
             weak: take weak,
         ),
@@ -274,7 +284,7 @@ pkg fn start_slot_relay(
     let relay_input = SlotRelayInput(answers: take answers, journal: channel.sender(worker.frames))
     let timer = task.try_spawn(tasks, bytes OBJECT_TIMER_GRANT, take relay_input, slot_relay)
         ?=> |(problem, _)| Full(Allocation(problem))
-    worker.timer = Some(take timer)
+    worker.helper = SlotRelay(take timer)
     Ok(())
 }
 
@@ -309,7 +319,7 @@ pkg fn stage_worker(
         pages_state: take pages_state,
         health_tx: take health_tx,
         health_rx: take health_rx,
-        timer: take timer,
+        helper: take helper,
         work: take work,
         weak: take weak,
     ) = take opening
@@ -380,16 +390,17 @@ pkg fn stage_worker(
         levels: take names_in_order,
         weak: take waiters,
         pair: head.pair,
-        authority_kind: head.authority_kind,
+        authority_kind: format.authority_kind(head.authority_kind),
         origin: head.origin,
         recovered: head.checkpoint,
         installed_checkpoint: head.checkpoint,
         entries: head.entry.seq - head.checkpoint.seq,
         failed: None,
-        stream: attached_sid,
-        attached,
-        has_sealed,
-        drop_attach_on_cut: false,
+        attachment: if attached {
+            Attached(AttachmentState(stream: attached_sid, has_sealed, drop_on_cut: false))
+        } else {
+            Detached
+        },
         cache,
         head_entry_seq: head.entry.seq,
         draft_offset: 72,
@@ -400,15 +411,17 @@ pkg fn stage_worker(
         written_send: take written_send,
         synced: Some(take synced_receive),
         writer: take work,
-        timer: take timer,
-        pages_lent: 0,
-        pages_returned: take pages_state,
-        lend: if attached {
-            Some(widen_worker)
-        } else {
-            None
-        },
-        carried: 0,
+        helper: take helper,
+        lending: PageLending(
+            pages_lent: 0,
+            pages_returned: take pages_state,
+            lend: if attached {
+                Some(widen_worker)
+            } else {
+                None
+            },
+            carried: 0,
+        ),
     )
     (take object, force_open_cut, take start, take startup)
 }
@@ -439,18 +452,18 @@ pkg fn lend_reclaim_page(
     mut writer: ObjectWriterState,
     pending: bool,
 ) -> Result[bool, store.Error] {
-    if !writer.attached || !pending {
+    if !attached_writer(writer) || !pending {
         return Ok(false)
     }
-    let returned: u64 = latest.read(writer.pages_returned)
-    if writer.pages_lent != returned {
+    let returned: u64 = latest.read(writer.lending.pages_returned)
+    if writer.lending.pages_lent != returned {
         return Ok(false)
     }
-    let Some(widen) = writer.lend else {
+    let Some(widen) = writer.lending.lend else {
         return Ok(false)
     }
     types.capacity(widen(mut writer.writer, reclaim_page_bytes()))?
-    writer.pages_lent += 1
+    writer.lending.pages_lent += 1
     Ok(true)
 }
 
@@ -468,23 +481,26 @@ pkg fn start_reclaim_pending(start: ObjectJournalStart) -> bool {
 
 // §12.9: the lent page the worker still holds, which stays carried.
 pkg fn page_out(writer: ObjectWriterState) -> u64 {
-    let returned: u64 = latest.read(writer.pages_returned)
-    if writer.pages_lent != returned {
+    let returned: u64 = latest.read(writer.lending.pages_returned)
+    if writer.lending.pages_lent != returned {
         return reclaim_page_bytes()
     }
     0u64
 }
 
 pkg fn attached_writer(writer: ObjectWriterState) -> bool {
-    writer.attached
+    match writer.attachment {
+        Attached(_) => true,
+        Detached => false,
+    }
 }
 
 pkg fn carried(writer: ObjectWriterState) -> u64 {
-    writer.carried
+    writer.lending.carried
 }
 
 pkg fn set_carried(mut writer: ObjectWriterState, n: u64) {
-    writer.carried = n
+    writer.lending.carried = n
 }
 
 pkg fn sender(writer: ObjectWriterState) -> View[Sender[JournalMsg]] in writer {
@@ -647,19 +663,30 @@ pkg fn claim_origin(writer: ObjectWriterState) -> View[Option[history.HistoryOri
 }
 
 pkg fn attachment(writer: ObjectWriterState) -> (bool, bool) {
-    (writer.attached, writer.has_sealed)
+    match writer.attachment {
+        Detached => (false, false),
+        Attached(state) => (true, state.has_sealed),
+    }
 }
 
 pkg fn attached_stream(writer: ObjectWriterState) -> Option[host_stream.Id] {
-    writer.stream
+    match writer.attachment {
+        Detached => None,
+        Attached(state) => state.stream,
+    }
 }
 
 pkg fn drops_attach(writer: ObjectWriterState) -> bool {
-    writer.drop_attach_on_cut
+    match writer.attachment {
+        Detached => false,
+        Attached(state) => state.drop_on_cut,
+    }
 }
 
 pkg fn set_drop_attach(mut writer: ObjectWriterState, drop_attach: bool) {
-    writer.drop_attach_on_cut = drop_attach
+    if let Attached(mut state) = writer.attachment {
+        state.drop_on_cut = drop_attach
+    }
 }
 
 pkg fn cache_grant(writer: ObjectWriterState) -> Option[pager.ObjectsCache] {
@@ -696,10 +723,11 @@ pkg fn install_cut(mut writer: ObjectWriterState, take cut: PublishedCut) {
     writer.accounting.since_cut = 0
     writer.entries = 0
     writer.locator = take locator
-    writer.has_sealed = false
-    writer.stream = sid
     if dropped_attach {
-        writer.attached = false
+        writer.attachment = Detached
+    } else if let Attached(mut state) = writer.attachment {
+        state.has_sealed = false
+        state.stream = sid
     }
     writer.installed_checkpoint = checkpoint
     writer.head_entry_seq = checkpoint.seq
@@ -744,14 +772,20 @@ pkg fn close_worker(
         journal: take frames,
         acks: take acknowledgements,
         writer: take writer,
-        timer: take timer,
+        helper: take helper,
         written: take notices,
         written_send: take notice_to,
         accounting: take accounting,
         ..,
     ) = take state
-    if let Some(take running) = take timer {
-        let _ = std.task.cancel_join(take running)
+    match take helper {
+        IdlePoller(take running) => {
+            let _ = std.task.cancel_join(take running)
+        },
+        SlotRelay(take running) => {
+            let _ = std.task.cancel_join(take running)
+        },
+        NoRelay => (),
     }
     // A surviving Reader can still own a fence-request sender.
     let _ = channel.send(frames, ObjectStop)
@@ -811,7 +845,7 @@ pkg fn close_worker(
 }
 
 pkg fn direct_seal_authority(writer: ObjectWriterState) -> (u64, u8) {
-    (writer.pair.epoch, writer.authority_kind)
+    (writer.pair.epoch, format.authority_tag(writer.authority_kind))
 }
 
 pkg fn installed_checkpoint(writer: ObjectWriterState) -> pages.HistoryRef {

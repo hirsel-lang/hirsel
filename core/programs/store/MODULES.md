@@ -275,7 +275,7 @@ Rules for reading the table:
 
 Format 15 places the structural COMMIT op decoder in `format`. Both `manifest` receipt retention and `capture` consume its offset-based traversal. The five declarations and their owners were recorded in the split's placement inventory.
 
-**v3.2 (L2).** `Head` carries branch data. The root keeps each live `Latest[Snapshot]` in `Db.followers`, keyed by head id and removed with the head. The root computes holder record sizes using `branch_root_bytes`, `pin_root_bytes` and `keyed_root_record_bytes`. Those helpers keep their L4 owners. `pages.HolderTable` takes the computed byte counts and updates them in the same operation as the holder change.
+**v3.2 (L2).** `Head` carries branch data. The root keeps each live `Latest[Snapshot]` in `Db.followers`, keyed by head id and removed with the head. `pages.HolderTable` derives record bytes from head and pin names and their keyed roots. Its mutators accept no byte deltas. The manifest uses the same keyed record width for wire sizing.
 
 **L4 compaction ruling.** The pack allocator, locations, lists, owners and scrub leases move into `manifest.PackDiskState`. The root keeps `TieredCompaction` separately on `Db` through L4. L5 moves it and `TieredProbeCursor` into `pager.DiskPagerState`. The coordinator installs the candidate pack state and compaction progress after MANIFEST or Object checkpoint publication, in the existing cut order.
 
@@ -441,10 +441,10 @@ L2 adds the root-owned follower list described in §3.5. Replacing or deleting a
 | 11 | `writer_pin_bytes` | `u64` | `pager.PagerState` | Effective policy copied from `Options.writer_pin_bytes` at open (works on memory opens too). |
 | 12 | `indexes` | `IndexRegistry` | `indexes.IndexOwner` | Maps `(table, index, schema)` to extractors and `LogRetention`; installed through owner methods on both `seal` (`store-declare.hirsel:681-686`) and `install_activation` (`store-activation.hirsel:221`). |
 | 13 | `drift` | `List[IndexDrift]` | `indexes.IndexOwner` | At most one entry per `(table, index)`; demotes drifted index before subsequent writes (`§I.3`). |
-| 14 | `heads` | `List[Head]` | `pages.HolderTable` | **Authoritative** live branch list: slot `0` is `main` (`id == 0`), slots `1..` ascending by `id`. Mutating `heads` (including keyed-root updates on commit, `store-commit.hirsel:239-240`) updates `record_bytes` and `branch_names` atomically inside `HolderTable`. |
+| 14 | `heads` | `List[Head]` | `pages.HolderTable` | **Authoritative** live branch list: slot `0` is `main` (`id == 0`), slots `1..` ascending by `id`. Mutating `heads` (including keyed-root updates on commit, `store-commit.hirsel:239-240`) keeps the name index current and makes the new record size visible immediately. |
 | 15 | `branch_names` | `Map[String, u32]` | `pages.HolderTable` | **Derived view** of `heads[1..]`: exact bijection refreshed atomically inside `HolderTable` on every branch add/remove. |
 | 16 | `pins` | `List[Pin]` | `pages.HolderTable` | **Authoritative** active pin list (application, projector, import); unique names per owner class. |
-| 17 | `record_bytes` | `u64` | `pages.HolderTable` | Exact sum of `branch_root_bytes(h)` + `pin_root_bytes(p)` (including `keyed_root_record_bytes` updated on commit!); `<= limits.meta`. |
+| 17 | `holder_record_bytes` | `u64` | `pages.HolderTable` | Derived sum of `branch_root_bytes(h)` + `pin_root_bytes(p)` (including `keyed_root_record_bytes` updated on commit!); `<= limits.meta`. |
 | 18 | `next_pin` | `u64` | `pages.HolderTable` | Strictly monotonic pin ordinal. |
 | 19 | `next_branch` | `u32` | `pages.HolderTable` | Strictly greater than every live and historical branch id. |
 | 20 | `next_node` | `u64` | `pages.HolderTable` | Strictly `>=` every page-node stamp reachable from any root in `heads` or `pins`. |

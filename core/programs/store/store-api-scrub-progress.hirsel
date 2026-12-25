@@ -1,12 +1,29 @@
-type ScrubMark: codec + key + send {
-    segment: bool,
+type ScrubKind: key + send = Pack | Segment
+
+type ScrubFile: key + send {
     seq: u64,
     identity: u64,
     width: u64
 }
 
-type ScrubBlock: codec + key + send {
-    segment: bool,
+type ScrubMark: key + send = PackMark(ScrubFile) | SegmentMark(ScrubFile)
+
+fn scrub_kind(mark: ScrubMark) -> ScrubKind {
+    match mark {
+        PackMark(_) => Pack,
+        SegmentMark(_) => Segment,
+    }
+}
+
+fn scrub_file(mark: ScrubMark) -> ScrubFile {
+    match mark {
+        PackMark(file) => file,
+        SegmentMark(file) => file,
+    }
+}
+
+type ScrubBlock: key + send {
+    kind: ScrubKind,
     first: u64,
     last: u64,
     files: u64,
@@ -14,14 +31,11 @@ type ScrubBlock: codec + key + send {
     checked: u64
 }
 
-type ScrubCursor: codec + key + send {
-    file: ScrubMark,
-    at: u64,
-    prefix: Option[manifest.ScrubPrefix],
-    unknown_room: u64
-}
+type ScrubCursor: key + send =
+    PackCursor(ScrubFile, u64, manifest.ScrubPrefix)
+    | SegmentCursor(ScrubFile, u64, u64)
 
-type ScrubProgress: codec + key + send {
+type ScrubProgress: key + send {
     directory: u64,
     through: Option[(u64, u64)],
     round: ScrubRound,
@@ -29,7 +43,7 @@ type ScrubProgress: codec + key + send {
     cursor: Option[ScrubCursor]
 }
 
-type ScrubRecord: codec + send {
+type ScrubRecord: send {
     reads: u64,
     read_bytes: u64,
     target_ms: u64,
@@ -67,20 +81,18 @@ fn scrub_identity(file: (u64, i64, u64), shape: u64) -> u64 {
 
 fn scrub_pack_mark(pack: manifest.ScrubPack, file: (u64, i64, u64)) -> ScrubMark {
     let shape = scrub_digest(int.widen(pack.class), pack.frames, pack.payload_bytes, pack.index)
-    ScrubMark(segment: false, seq: pack.seq, identity: scrub_identity(file, shape), width: file.2)
+    PackMark(ScrubFile(seq: pack.seq, identity: scrub_identity(file, shape), width: file.2))
 }
 
 fn scrub_segment_mark(seq: u64, floor: u64, end: u64, file: (u64, i64, u64)) -> ScrubMark {
-    ScrubMark(segment: true, seq, identity: scrub_identity(file, floor), width: end)
+    SegmentMark(ScrubFile(seq, identity: scrub_identity(file, floor), width: end))
 }
 
 fn scrub_io(tour: Scrub) -> (u64, u64) {
-    let (reads, loaded) = if let Some(reading) = view tour.open {
-        format.scrub_io(reading.input)
-    } else if let Some(segment) = view tour.seg_open {
-        format.scrub_io(segment.input)
-    } else {
-        (0u64, 0u64)
+    let (reads, loaded) = match view tour.input {
+        PackInput(reading) => format.scrub_io(reading.input),
+        SegmentInput(reading) => format.scrub_io(reading.input),
+        Closed => (0u64, 0u64),
     }
     (int.saturating_add(tour.reads, reads), int.saturating_add(tour.read_bytes, loaded))
 }
@@ -96,40 +108,33 @@ fn scrub_covered(tour: Scrub, i: u64) -> bool {
 }
 
 fn scrub_cursor(tour: Scrub) -> Option[ScrubCursor] {
-    if let Some(reading) = view tour.open {
-        let file = scrub_pack_mark(tour.packs[tour.position], format.scrub_file(reading.input))
-        return Some(ScrubCursor(
-            file,
-            at: tour.at,
-            prefix: Some(manifest.scrub_save_prefix(reading)),
-            unknown_room: 0,
-        ))
+    match view tour.input {
+        PackInput(reading) => {
+            let mark = scrub_pack_mark(tour.packs[tour.position], format.scrub_file(reading.input))
+            Some(PackCursor(scrub_file(mark), tour.at, manifest.scrub_save_prefix(reading)))
+        },
+        SegmentInput(reading) => {
+            let (seq, floor) = tour.segments[tour.seg_position]
+            let mark = scrub_segment_mark(seq, floor, reading.end, format.scrub_file(reading.input))
+            Some(SegmentCursor(scrub_file(mark), tour.seg_at, reading.unknown_room))
+        },
+        Closed => None,
     }
-    if let Some(reading) = view tour.seg_open {
-        let (seq, floor) = tour.segments[tour.seg_position]
-        let file = scrub_segment_mark(seq, floor, reading.end, format.scrub_file(reading.input))
-        return Some(ScrubCursor(
-            file,
-            at: tour.seg_at,
-            prefix: None,
-            unknown_room: reading.unknown_room,
-        ))
-    }
-    None
 }
 
 fn scrub_block(file: ScrubMark) -> ScrubBlock {
     ScrubBlock(
-        segment: file.segment,
-        first: file.seq,
-        last: file.seq,
+        kind: scrub_kind(file),
+        first: scrub_file(file).seq,
+        last: scrub_file(file).seq,
         files: 0,
         ends: 0,
         checked: 0,
     )
 }
 
-fn scrub_extend(mut block: ScrubBlock, file: ScrubMark) {
+fn scrub_extend(mut block: ScrubBlock, mark: ScrubMark) {
+    let file = scrub_file(mark)
     block.last = file.seq
     block.files = scrub_digest(block.files, file.seq, file.identity, block.first)
     block.ends = scrub_digest(block.ends, file.seq, file.width, block.first)
@@ -157,15 +162,19 @@ fn scrub_blocks(
             let Some(file) = covered[i] else {
                 break
             }
-            if file.segment != first.segment
-                || (complete && i + 1 == list.len(covered) && file.seq != first.seq) {
+            if scrub_kind(file) != scrub_kind(first)
+                || (
+                    complete
+                        && i + 1 == list.len(covered)
+                        && scrub_file(file).seq != scrub_file(first).seq
+                ) {
                 break
             }
             scrub_extend(mut block, file)
             i += 1
         }
         // The last segment can grow. Bind its original inode separately from size and mtime.
-        if complete && first.segment && i == list.len(covered) && tail_inode != 0 {
+        if complete && scrub_kind(first) == Segment && i == list.len(covered) && tail_inode != 0 {
             block.ends = scrub_digest(tail_inode, block.first, block.checked, block.files)
         }
         list.push(mut blocks, block)
@@ -200,9 +209,8 @@ fn scrub_history_ordered(history: ScrubHistory, now: u64) -> bool {
             && clean.started_ms <= clean.ended_ms
             && clean.ended_ms <= now
             && clean.start_version <= clean.end_version
-            && history.last_clean_ms == Some(clean.ended_ms)
     }
-    history.last_clean_ms == None
+    true
 }
 
 fn scrub_matches_history(history: ScrubHistory, progress: ScrubProgress, now: u64) -> bool {
@@ -239,37 +247,42 @@ fn scrub_matches_history(history: ScrubHistory, progress: ScrubProgress, now: u6
     for block in progress.blocks {
         if block.first > block.last
             || block.checked < 72
-            || (block.segment && block.last > through)
+            || ((block.kind == Segment) && block.last > through)
             || (
                 row.complete
-                    && block.segment
+                    && (block.kind == Segment)
                     && block.last == through
                     && (block.first != through || block.checked < floor)
             ) {
             return false
         }
         if let Some((segment, last)) = previous {
-            if (segment && !block.segment)
-                || (segment == block.segment && block.first <= last)
-                || (row.complete && segment && block.segment && block.first - last != 1) {
+            if (segment && block.kind == Pack)
+                || (segment == (block.kind == Segment) && block.first <= last)
+                || (row.complete && segment && (block.kind == Segment) && block.first - last != 1) {
                 return false
             }
         }
-        previous = Some((block.segment, block.last))
+        previous = Some(((block.kind == Segment), block.last))
         examined = int.saturating_add(examined, block.checked)
     }
     if row.complete && previous != Some((true, through)) {
         return false
     }
     if let Some(cursor) = progress.cursor {
-        if cursor.at < 72
-            || cursor.at > cursor.file.width
-            || cursor.file.identity == 0
-            || (cursor.file.segment && cursor.file.seq > through)
-            || cursor.file.segment == option.is_some(cursor.prefix) {
+        let (file, at) = match cursor {
+            PackCursor(file, at, _) => (file, at),
+            SegmentCursor(file, at, _) => {
+                if file.seq > through {
+                    return false
+                }
+                (file, at)
+            },
+        }
+        if at < 72 || at > file.width || file.identity == 0 {
             return false
         }
-        examined = int.saturating_add(examined, cursor.at)
+        examined = int.saturating_add(examined, at)
     }
     examined == row.examined
         || (!row.complete && list.len(progress.blocks) == SCRUB_BLOCKS && examined < row.examined)
@@ -332,7 +345,7 @@ fn scrub_validate_files(
         let mut grew = false
         let start = i
         let mut actual = ScrubBlock(
-            segment: block.segment,
+            kind: block.kind,
             first: block.first,
             last: block.first,
             files: 0,
@@ -347,12 +360,13 @@ fn scrub_validate_files(
             } else {
                 packs[i].seq
             }
-            if (segment && !block.segment) || (segment == block.segment && seq > block.last) {
+            if (segment && block.kind == Pack)
+                || (segment == (block.kind == Segment) && seq > block.last) {
                 break
             }
             let slot = i
             i += 1
-            if segment != block.segment || seq < block.first {
+            if segment != (block.kind == Segment) || seq < block.first {
                 continue
             }
             present = true
@@ -382,7 +396,7 @@ fn scrub_validate_files(
             } else {
                 scrub_pack_mark(packs[slot], file)
             }
-            if mark.identity == 0 || mark.width > st.size {
+            if scrub_file(mark).identity == 0 || scrub_file(mark).width > st.size {
                 valid = false
             }
             scrub_extend(mut actual, mark)
@@ -444,7 +458,7 @@ fn scrub_rest_ranges(db: Db, d: Dir, proof: ScrubProgress) -> Result[List[u64], 
 }
 
 fn scrub_resume(mut tour: Scrub, proof: ScrubProgress) -> Result[(), Error] waits {
-    let Some(d) = tour.d else {
+    let DirectorySource(d) = tour.source else {
         return Ok(())
     }
     tour.successor = scrub_bound_segments(mut tour.segments, proof)
@@ -457,9 +471,9 @@ fn scrub_resume(mut tour: Scrub, proof: ScrubProgress) -> Result[(), Error] wait
     tour.checked = checked
     tour.provenance = proof.round.provenance
     if let Some(cursor) = proof.cursor {
-        if !cursor.file.segment {
+        if let PackCursor(file, _, _) = cursor {
             for i in 0 .. list.len(tour.packs) {
-                if tour.packs[i].seq == cursor.file.seq {
+                if tour.packs[i].seq == file.seq {
                     tour.position = i
                     break
                 }
@@ -479,7 +493,7 @@ fn scrub_select_ranges(mut tour: Scrub, check: ScrubRecheck) {
     let mut j = 0u64
     for b in check.ranges {
         let block = check.proof.blocks[b]
-        if block.segment {
+        if (block.kind == Segment) {
             while j < list.len(tour.segments) limit list.len(tour.segments) {
                 let item = tour.segments[j]
                 if item.0 > block.last {
@@ -538,7 +552,7 @@ fn scrub_refresh_ranges(
             let Some(mark) = tour.covered[i] else {
                 return Error(NotFound)
             }
-            if mark.segment != block.segment || mark.seq > last {
+            if scrub_kind(mark) != block.kind || scrub_file(mark).seq > last {
                 break
             }
             scrub_extend(mut block, mark)
@@ -556,4 +570,188 @@ fn scrub_refresh_ranges(
     record.reads = int.saturating_add(record.reads, pacer.reads)
     record.read_bytes = int.saturating_add(record.read_bytes, pacer.read_bytes)
     write_scrub_history(dir, db.store, record)
+}
+
+type StoredMark: codec + key + send {
+    segment: bool,
+    seq: u64,
+    identity: u64,
+    width: u64
+}
+
+type StoredBlock: codec + key + send {
+    segment: bool,
+    first: u64,
+    last: u64,
+    files: u64,
+    ends: u64,
+    checked: u64
+}
+
+type StoredCursor: codec + key + send {
+    file: StoredMark,
+    at: u64,
+    prefix: Option[manifest.ScrubPrefix],
+    unknown_room: u64
+}
+
+type StoredProgress: codec + key + send {
+    directory: u64,
+    through: Option[(u64, u64)],
+    round: ScrubRound,
+    blocks: List[StoredBlock],
+    cursor: Option[StoredCursor]
+}
+
+type StoredScrub: codec + send {
+    reads: u64,
+    read_bytes: u64,
+    target_ms: u64,
+    history: StoredHistory,
+    progress: Option[StoredProgress]
+}
+
+type StoredHistory: codec + key + shareable + send {
+    next_round: u64,
+    last_clean_ms: Option[u64],
+    last_clean_round: Option[ScrubRound],
+    rounds: List[ScrubRound]
+}
+
+fn stored_cursor(cursor: ScrubCursor) -> StoredCursor {
+    let (
+        file,
+        at,
+        prefix,
+        unknown_room,
+    ): (ScrubFile, u64, Option[manifest.ScrubPrefix], u64) = match cursor {
+        PackCursor(file, at, prefix) => (file, at, Some(clone(prefix)), 0u64),
+        SegmentCursor(file, at, room) => (file, at, None, room),
+    }
+    StoredCursor(
+        file: StoredMark(
+            segment: option.is_none(prefix),
+            seq: file.seq,
+            identity: file.identity,
+            width: file.width,
+        ),
+        at,
+        prefix: take prefix,
+        unknown_room,
+    )
+}
+
+fn stored_scrub(record: ScrubRecord) -> StoredScrub {
+    let progress = match view record.progress {
+        Some(p) => {
+            let mut blocks: List[StoredBlock] = list.with_capacity(list.len(p.blocks))
+            for b in p.blocks {
+                list.push(
+                    mut blocks,
+                    StoredBlock(
+                        segment: b.kind == Segment,
+                        first: b.first,
+                        last: b.last,
+                        files: b.files,
+                        ends: b.ends,
+                        checked: b.checked,
+                    ),
+                )
+            }
+            let cursor = match view p.cursor {
+                Some(c) => Some(stored_cursor(c)),
+                None => None,
+            }
+            Some(StoredProgress(
+                directory: p.directory,
+                through: p.through,
+                round: p.round,
+                blocks: take blocks,
+                cursor: take cursor,
+            ))
+        },
+        None => None,
+    }
+    StoredScrub(
+        reads: record.reads,
+        read_bytes: record.read_bytes,
+        target_ms: record.target_ms,
+        history: StoredHistory(
+            next_round: record.history.next_round,
+            last_clean_ms: scrub_clean_ms(record.history),
+            last_clean_round: record.history.last_clean_round,
+            rounds: clone(record.history.rounds),
+        ),
+        progress: take progress,
+    )
+}
+
+fn decode_scrub(take record: StoredScrub) -> Result[ScrubRecord, Error] {
+    let StoredScrub(
+        reads,
+        read_bytes,
+        target_ms,
+        history: take stored,
+        progress: take saved,
+    ) = take record
+    let StoredHistory(
+        next_round,
+        last_clean_ms,
+        last_clean_round,
+        rounds: take rounds,
+    ) = take stored
+    let history = ScrubHistory(next_round, last_clean_round, rounds: take rounds)
+    if last_clean_ms != scrub_clean_ms(history) {
+        return Error(format.disk_fault("SCRUB", 72, Malformed))
+    }
+    let progress = match take saved {
+        Some(take p) => {
+            let mut blocks: List[ScrubBlock] = list.with_capacity(list.len(p.blocks))
+            for b in p.blocks {
+                let kind: ScrubKind = if b.segment {
+                    Segment
+                } else {
+                    Pack
+                }
+                list.push(
+                    mut blocks,
+                    ScrubBlock(
+                        kind,
+                        first: b.first,
+                        last: b.last,
+                        files: b.files,
+                        ends: b.ends,
+                        checked: b.checked,
+                    ),
+                )
+            }
+            let cursor = match view p.cursor {
+                Some(c) => {
+                    let file = ScrubFile(
+                        seq: c.file.seq,
+                        identity: c.file.identity,
+                        width: c.file.width,
+                    )
+                    match view c.prefix {
+                        Some(
+                            prefix,
+                        ) if !c.file.segment
+                            && c.unknown_room == 0 => Some(PackCursor(file, c.at, clone(prefix))),
+                        None if c.file.segment => Some(SegmentCursor(file, c.at, c.unknown_room)),
+                        _ => return Error(format.disk_fault("SCRUB", 72, Malformed)),
+                    }
+                },
+                None => None,
+            }
+            Some(ScrubProgress(
+                directory: p.directory,
+                through: p.through,
+                round: p.round,
+                blocks: take blocks,
+                cursor: take cursor,
+            ))
+        },
+        None => None,
+    }
+    Ok(ScrubRecord(reads, read_bytes, target_ms, history: take history, progress: take progress))
 }

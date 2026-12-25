@@ -16,15 +16,18 @@ type DirectRead: send {
     grant: Arc[pager.TieredReaderGrant]
 }
 
+pkg type LiveWitness: send = Unwitnessed | DirectoryRead(Dir) | HolderWitness(HolderRead)
+
+type ReaderBackend: send =
+    LiveReader(Option[ReaderPool], LiveWitness)
+    | ObservedReader(ReaderPool, pages.BucketObservations)
+    | LocalReader(DirectRead, Dir)
+    | ObjectReader(DirectRead, Option[PlaceMountWitness])
+
 pkg opaque type ReaderState: send {
     checkpoint_pin_bytes: u64,
     access: ReadAccess,
-    pool: Option[ReaderPool],
-    direct: Option[DirectRead],
-    holder: Option[HolderRead],
-    observed: Option[pages.BucketObservations],
-    directory: Option[Dir],
-    place_mount: Option[PlaceMountWitness],
+    backend: ReaderBackend,
     // The Reader's pin map (§13.3 "The Reader's pin map"): a read takes it,
     // leaving `spare` behind, and returns it when it ends.
     pins: Latest[pager.TieredPins],
@@ -48,6 +51,7 @@ type ReadAccess {
 pkg fn open_reader(
     input: ReaderInput,
     requests_in: Option[pager.PagerPort],
+    take witness: LiveWitness,
 ) -> Result[ReaderState, store.Error] waits {
     let pool: Option[ReaderPool] = match requests_in {
         Some(requests) => {
@@ -56,7 +60,12 @@ pkg fn open_reader(
         },
         None => None,
     }
-    let mut reader = make_reader(input.store, input.opened, None, take pool)
+    let mut reader = make_reader(
+        input.store,
+        input.opened,
+        None,
+        LiveReader(take pool, take witness),
+    )
     reader.checkpoint_pin_bytes = input.pin_bytes
     Ok(take reader)
 }
@@ -65,7 +74,7 @@ fn make_reader(
     store: store.StoreId,
     opened: u64,
     capture_id: Option[Unique],
-    take pool: Option[ReaderPool],
+    take backend: ReaderBackend,
 ) -> ReaderState {
     ReaderState(
         checkpoint_pin_bytes: 0,
@@ -75,12 +84,7 @@ fn make_reader(
             capture_id: capture_id,
             check: hot_read_access,
         ),
-        pool: take pool,
-        direct: None,
-        holder: None,
-        observed: None,
-        directory: None,
-        place_mount: None,
+        backend: take backend,
         pins: latest.new(arc.new(no_reader_pins())),
         spare: arc.new(no_reader_pins()),
     )
@@ -145,10 +149,8 @@ pkg fn open_direct_reader(
             )))
         },
     )?
-    let mut r = make_reader(input.store, input.opened, None, None)
-    r.direct = Some(DirectRead(pages: pager.DirectLocalPages(d, input.store), grant: take grant))
-    r.directory = Some(d)
-    Ok(take r)
+    let direct = DirectRead(pages: pager.DirectLocalPages(d, input.store), grant: take grant)
+    Ok(make_reader(input.store, input.opened, None, LocalReader(take direct, d)))
 }
 
 // A shared capture's Reader (STORE-SPEC §11.19 L92): binds the capture's unique
@@ -160,29 +162,15 @@ pkg fn open_shared_reader(
     d: Option[Dir],
     tiered: bool,
 ) -> Result[ReaderState, store.Error] {
+    if let Some(dir) = d {
+        let mut r = open_direct_reader(input, dir, tiered)?
+        r.access.capture_id = Some(capture_id)
+        return Ok(take r)
+    }
     if tiered {
         pager.check_reader_pin_bytes(input.pin_bytes)?
     }
-    let mut r = make_reader(input.store, input.opened, Some(capture_id), None)
-    if let Some(dir) = d {
-        let grant = manifest.disk_allocation(
-            scoped fn() -> Result[Arc[pager.TieredReaderGrant], store.Error] {
-                Ok(arc
-                    .new(pager.TieredReaderGrant(
-                    store: input.store,
-                    opened: input.opened,
-                    pin_bytes: input.pin_bytes,
-                )))
-            },
-        )?
-        r
-            .direct = Some(DirectRead(
-            pages: pager.DirectLocalPages(dir, input.store),
-            grant: take grant,
-        ))
-        r.directory = Some(dir)
-    }
-    Ok(take r)
+    Ok(make_reader(input.store, input.opened, Some(capture_id), LiveReader(None, Unwitnessed)))
 }
 
 // A Replay mount's direct object Reader (§15.3): reads Cold pages directly
@@ -208,22 +196,28 @@ pkg fn open_direct_object_reader(
             )))
         },
     )?
-    let mut r = make_reader(input.store, input.opened, None, None)
-    r
-        .direct = Some(DirectRead(
+    let direct = DirectRead(
         pages: pager.DirectObjectPages(take reach, op_ms, ops),
         grant: take grant,
-    ))
-    r.place_mount = take witness
+    )
+    Ok(make_reader(input.store, input.opened, None, ObjectReader(take direct, take witness)))
+}
+
+pkg fn observed_reader(
+    input: ReaderInput,
+    requests: pager.PagerPort,
+    shared: pages.BucketObservations,
+) -> Result[ReaderState, store.Error] waits {
+    let grant = pager.pager_reader_grant(requests, input.pin_bytes)?
+    let pool = ReaderPool(requests: pager.share_port(requests), grant: take grant)
+    let mut r = make_reader(
+        input.store,
+        input.opened,
+        None,
+        ObservedReader(take pool, pages.share_observations(shared)),
+    )
+    r.checkpoint_pin_bytes = input.pin_bytes
     Ok(take r)
-}
-
-pkg fn witness_bucket(mut r: ReaderState, shared: pages.BucketObservations) {
-    r.observed = Some(pages.share_observations(shared))
-}
-
-pkg fn witness_directory(mut r: ReaderState, d: Dir) {
-    r.directory = Some(d)
 }
 
 fn hot_read_access(
@@ -281,18 +275,17 @@ pkg fn snapshot_pager(
     ),
     store.Error,
 ] {
-    let direct = match view r.direct {
-        Some(own) => Some(pager.share_direct_pages(own.pages)),
+    let direct = match reader_direct(r) {
+        Some(own) => Some(pager.share_direct_pages(own)),
         None => None,
     }
-    let (
-        take requests,
-        take grant,
-    ): (Option[pager.PagerPort], Arc[pager.TieredReaderGrant]) = match r.pool {
-        Some(pool) => (Some(pager.share_port(pool.requests)), arc.share(pool.grant)),
-        None => if let Some(own) = view r.direct {
-            (None, arc.share(own.grant))
-        } else {
+    let requests = match reader_requests(r) {
+        Some(port) => Some(pager.share_port(port)),
+        None => None,
+    }
+    let grant = match reader_grant(r) {
+        Some(held) => arc.share(held),
+        None => {
             // A follower with an empty Tiered root can read its journal overlay
             // before it needs a pager. Only a demand requires a request sender.
             let empty = manifest.disk_allocation(
@@ -301,7 +294,7 @@ pkg fn snapshot_pager(
                         .new(pager.TieredReaderGrant(store: r.access.store, opened, pin_bytes: 0)))
                 },
             )?
-            (None, take empty)
+            take empty
         },
     }
     let source = pager.TieredPageSource(
@@ -803,7 +796,7 @@ pkg fn visit_resident_rows[E](
 }
 
 pkg fn plain_reader(store: store.StoreId, opened: u64) -> ReaderState {
-    make_reader(store, opened, None, None)
+    make_reader(store, opened, None, LiveReader(None, Unwitnessed))
 }
 
 pkg fn shared_memory_span_step(
@@ -991,26 +984,28 @@ pkg fn visit_shared_resident_rows[E](
 }
 
 pkg fn reader_grant(r: ReaderState) -> Option[View[Arc[pager.TieredReaderGrant]]] in r {
-    match view r.pool {
-        Some(pool) => Some(view pool.grant),
-        None => match view r.direct {
-            Some(own) => Some(view own.grant),
-            None => None,
-        },
+    match view r.backend {
+        LiveReader(Some(pool), _) => Some(view pool.grant),
+        ObservedReader(pool, _) => Some(view pool.grant),
+        LocalReader(own, _) => Some(view own.grant),
+        ObjectReader(own, _) => Some(view own.grant),
+        LiveReader(None, _) => None,
     }
 }
 
 pkg fn reader_direct(r: ReaderState) -> Option[View[pager.DirectPages]] in r {
-    match view r.direct {
-        Some(own) => Some(view own.pages),
-        None => None,
+    match view r.backend {
+        LocalReader(own, _) => Some(view own.pages),
+        ObjectReader(own, _) => Some(view own.pages),
+        _ => None,
     }
 }
 
 pkg fn reader_requests(r: ReaderState) -> Option[View[pager.PagerPort]] in r {
-    match view r.pool {
-        Some(pool) => Some(view pool.requests),
-        None => None,
+    match view r.backend {
+        LiveReader(Some(pool), _) => Some(view pool.requests),
+        ObservedReader(pool, _) => Some(view pool.requests),
+        _ => None,
     }
 }
 
