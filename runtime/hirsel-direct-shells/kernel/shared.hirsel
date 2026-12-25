@@ -25,26 +25,39 @@ fn enqueue_room(p: u64, at: u64) noalloc {
 }
 
 @private_kernel
-fn signal_shared_wait(unit: u64) noalloc {
+fn signal_shared_wait_deferred(unit: u64, returning: u64) -> u64 noalloc {
     if unit != 0 {
         hirsel_core_shared_pending(unit)
-        notify_unit(unit)
+        notify_ready(unit, returning)
+    } else {
+        0
     }
 }
 
 @private_kernel
-fn wake_watch(p: u64) noalloc {
+fn signal_shared_wait(unit: u64) noalloc {
+    let owed = signal_shared_wait_deferred(unit, 0)
+    if owed != 0 {
+        notify_pool(owed)
+    }
+}
+
+@private_kernel
+fn wake_watch(p: u64) -> u64 noalloc {
     let watch = rt.load64(p + 96)
     if watch != 0 {
         rt.store64(watch + rt.offset_of(RoomWait, state), 1)
-        signal_shared_wait(rt.load64(watch + rt.offset_of(RoomWait, unit)))
+        signal_shared_wait_deferred(rt.load64(watch + rt.offset_of(RoomWait, unit)), 0)
+    } else {
+        0
     }
 }
 
 // A stack sender has no channel reference in its ticket.
 // A shared reservation must block even a smaller send behind it.
 @private_kernel
-fn wake_room(p: u64) noalloc {
+fn wake_room(p: u64) -> u64 noalloc {
+    let mut owed = 0
     let closed = rt.load64(p + 8) == 0
     let mut at = rt.load64(p + 104)
     while at != 0 {
@@ -54,15 +67,21 @@ fn wake_room(p: u64) noalloc {
             if w.channel == 0 {
                 let word = at + rt.offset_of(RoomTicket, word)
                 if rt.atomic_load64(word, Acquire) == 0 {
-                    signal_predicate(rt.load64(at + rt.offset_of(RoomTicket, ctx)), word)
+                    owed = owed
+                        | signal_predicate_deferred(
+                            rt.load64(at + rt.offset_of(RoomTicket, ctx)),
+                            word,
+                            0,
+                        )
                 }
             } else if w.state == 1 {
                 w.state = 2
-                signal_shared_wait(w.unit)
+                owed = owed | signal_shared_wait_deferred(w.unit, 0)
             }
         }
         at = if closed { w.next } else { 0 }
     }
+    owed
 }
 
 // The connection lock covers both admission and reservation consumption.
@@ -114,10 +133,11 @@ pub fn hirsel_core_shared_local(ctx: u64, op: u64, arg: u64, room: u64) -> u64 n
         let mut ready = if p == 0 { 2 } else { 0 }
         if p != 0 {
             spin_lock(p + 64)
+            let mut owed = 0
             if op == 23 {
                 if w.watch != 0 { unwatch(p) } else {
                     dlist_unlink(p + 104, arg, rt.offset_of(RoomWait, prev))
-                    wake_room(p)
+                    owed = wake_room(p)
                 }
             } else if w.watch != 0 {
                 if w.state == 1 || rt.atomic_load64(p, Acquire) == 1 { ready = 1 }
@@ -131,7 +151,7 @@ pub fn hirsel_core_shared_local(ctx: u64, op: u64, arg: u64, room: u64) -> u64 n
                     if op == 20 { w.state = 3 }
                 }
             }
-            spin_unlock(p + 64)
+            unlock_ring(p, owed)
         }
         if op == 23 {
             if p != 0 && w.watch == 0 { release_channel(p) }

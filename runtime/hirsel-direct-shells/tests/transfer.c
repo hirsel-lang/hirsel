@@ -1,9 +1,11 @@
+#define _GNU_SOURCE
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -40,6 +42,9 @@ extern Allocation hirsel_core_alloc_file_buffer(Word, Word, Word, bool);
 extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
 extern Word hirsel_core_channel_depth(Word);
+extern Word hirsel_core_conn_client(Word);
+extern void hirsel_core_cancel(Word, Word);
+extern Word hirsel_core_shared_local(Word, Word, Word, Word);
 
 static Word N;
 static Word bytes[] = {0, 0, 1, 1};
@@ -305,6 +310,153 @@ static void sum_tags(Word *input) {
     assert(!hirsel_core_os_run(input, 0, valid_tags));
 }
 
+// Multi-unit backpressure, shared watch, room-reservation, and sender-cancel
+// stress: exercises deferred wake_room / wake_watch / release_channel /
+// receiver_close / shared_local op=23 across concurrent pool workers.
+typedef struct {
+    Word sender;
+    Word id;
+    Word rounds;
+    Word payload;
+} StressSender;
+
+static uint8_t backpressure_sender(Word ctx, Word *out, Word *input) {
+    StressSender args;
+    memcpy(&args, input, sizeof args);
+    Word sent = 0;
+    for (Word i = 0; i < args.rounds; ++i) {
+        Word p = allocate(ctx, args.payload, args.payload);
+        memset((void *)p, (int)((args.id * 37 + i) & 0xff), args.payload);
+        Word buf[] = {p, args.payload, args.payload};
+        Transfer t = hirsel_core_conn_send(ctx, args.sender, buf, 0, true);
+        assert(!t.status);
+        if (t.kind == 1) {
+            hirsel_core_free_value(ctx, p, args.payload);
+            break;
+        }
+        assert(t.kind == 0);
+        ++sent;
+    }
+    hirsel_core_client_drop(ctx, args.sender);
+    *out = sent;
+    return 0;
+}
+
+static Word cancel_started;
+
+static uint8_t backpressure_cancel_sender(Word ctx, Word *out, Word *input) {
+    Word client = input[0];
+    Word payload = input[1];
+    Word p = allocate(ctx, payload, payload);
+    memset((void *)p, 0xcd, payload);
+    Word buf[] = {p, payload, payload};
+    __atomic_fetch_add(&cancel_started, 1, __ATOMIC_RELEASE);
+    Transfer t = hirsel_core_conn_send(ctx, client, buf, 0, true);
+    if (t.status == 1 || t.kind != 0) {
+        if (t.status == 1) {
+            Word cause = hirsel_core_causes_take(ctx);
+            if (cause) hirsel_core_causes_drop(cause);
+        }
+        hirsel_core_free_value(ctx, p, payload);
+        *out = 1;
+    } else {
+        *out = 0;
+    }
+    hirsel_core_client_drop(ctx, client);
+    return 0;
+}
+
+static uint8_t backpressure_stress(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Word initial = available(ctx);
+    enum { SENDERS = 4, ROUNDS = 80, PAYLOAD = 1024 };
+    // Tight capacity (2 slots) and tight room (2 * PAYLOAD) force sustained
+    // wake_room backpressure and wake_watch notifications across worker threads.
+    Channel c = hirsel_core_conn_new(ctx, 2, 2 * PAYLOAD, seq, 24, 0);
+    assert(c.sender && !c.status);
+    Word watch = hirsel_core_shared_local(ctx, 21, c.receiver, 0);
+    assert(watch);
+    Word client_row[] = {0, 1, 0, 0};
+    Unit sender_unit = {
+        .bridge = backpressure_sender,
+        .layout = {{sizeof(StressSender), 8, sizeof(StressSender), 0}, {8, 8, 8, 0}},
+        .input = {sizeof(StressSender), (Word)client_row, 1},
+        .output = {8},
+    };
+    UnitSpawn spawned[SENDERS];
+    for (Word s = 0; s < SENDERS; ++s) {
+        Word cli = hirsel_core_conn_client(c.sender);
+        StressSender arg = {cli, s, ROUNDS, PAYLOAD};
+        spawned[s] = hirsel_core_spawn_unit(ctx, 10, 4 * PAYLOAD, (Word *)&arg, &sender_unit, 0);
+        assert(spawned[s].task && !spawned[s].status);
+    }
+    // Also exercise shared_local room reservation (op 22) + cancel unlink (op 23 -> wake_room).
+    Word got = 0;
+    while (got < SENDERS * ROUNDS) {
+        if ((got & 15) == 0) {
+            Word res = hirsel_core_shared_local(ctx, 22, c.sender, PAYLOAD);
+            assert(res);
+            (void)hirsel_core_shared_local(ctx, 23, res, 0);
+        }
+        Word buf[3] = {0, 0, 0};
+        Pair r = hirsel_core_conn_receive(ctx, c.receiver, buf, 0, true);
+        assert(r.first == 0 && buf[1] == PAYLOAD && buf[2] == PAYLOAD);
+        hirsel_core_free_value(ctx, buf[0], PAYLOAD);
+        ++got;
+    }
+    Word total_sent = 0;
+    for (Word s = 0; s < SENDERS; ++s) {
+        Word done = 0;
+        join_value(ctx, spawned[s], &done);
+        total_sent += done;
+    }
+    assert(total_sent == SENDERS * ROUNDS);
+    assert(hirsel_core_shared_local(ctx, 20, watch, 0) == 1);
+    assert(hirsel_core_shared_local(ctx, 23, watch, 0) == 0);
+    close_pair(ctx, c);
+
+    // Exercise cancelled blocked sender (conn_send cancellation cleanup -> wake_room)
+    // and receiver_close waking both watched inbox and blocked room waiters.
+    Channel tight = hirsel_core_conn_new(ctx, 1, PAYLOAD, seq, 24, 0);
+    assert(tight.sender && !tight.status);
+    Word hold_p = allocate(ctx, PAYLOAD, PAYLOAD);
+    Word hold_buf[] = {hold_p, PAYLOAD, PAYLOAD};
+    post(ctx, tight, hold_buf);
+    Word watch2 = hirsel_core_shared_local(ctx, 21, tight.receiver, 0);
+    assert(watch2);
+    Unit cancel_unit = {
+        .bridge = backpressure_cancel_sender,
+        .layout = {{16, 8, 16, 0}, {8, 8, 8, 0}},
+        .input = {16, (Word)client_row, 1},
+        .output = {8},
+    };
+    __atomic_store_n(&cancel_started, 0, __ATOMIC_RELAXED);
+    Word arg1[2] = {hirsel_core_conn_client(tight.sender), PAYLOAD};
+    Word arg2[2] = {hirsel_core_conn_client(tight.sender), PAYLOAD};
+    UnitSpawn u1 = hirsel_core_spawn_unit(ctx, 10, 4 * PAYLOAD, arg1, &cancel_unit, 0);
+    UnitSpawn u2 = hirsel_core_spawn_unit(ctx, 10, 4 * PAYLOAD, arg2, &cancel_unit, 0);
+    assert(u1.task && !u1.status && u2.task && !u2.status);
+    while (__atomic_load_n(&cancel_started, __ATOMIC_ACQUIRE) < 2) {
+        struct timespec ts = {0, 100000};
+        nanosleep(&ts, NULL);
+    }
+    struct timespec settle = {0, 2000000};
+    nanosleep(&settle, NULL);
+    hirsel_core_cancel(ctx, u1.task);
+    Word r1 = 99, r2 = 99;
+    join_value(ctx, u1, &r1);
+    assert(r1 == 1);
+    assert(!hirsel_core_inbox_drop(ctx, tight.receiver));
+    join_value(ctx, u2, &r2);
+    assert(r2 == 1);
+    assert(hirsel_core_shared_local(ctx, 23, watch2, 0) == 2);
+    hirsel_core_client_drop(ctx, tight.sender);
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
+    return 0;
+}
+
 int main(void) {
     Word params[] = {9, 0, 23, 0};
     Word input[40] = {1 << 22, [5]=(1 << 9) | (1 << 23), [7]=(Word)params, [8]=2, [35]=2, [38]=2};
@@ -316,5 +468,7 @@ int main(void) {
         assert(!hirsel_core_os_run(input, 0, crossing));
     }
     assert(!hirsel_core_os_run(input, 0, exclusions));
+    input[35] = 4;
+    assert(!hirsel_core_os_run(input, 0, backpressure_stress));
     puts("Direct connection, pool and dedicated ownership transfers passed");
 }

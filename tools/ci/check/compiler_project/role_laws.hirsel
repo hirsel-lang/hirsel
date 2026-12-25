@@ -190,3 +190,311 @@ fn every_start_gives_main_the_stack_of_a_task(d: Dir) -> Result[(), String] wait
     }
     Ok(())
 }
+
+// Extract the body of every `fn NAME(...)` declaration in `text`, stripping
+// line comments, so static kernel lock-ordering invariants can walk the call graph.
+fn kernel_functions(text: String) -> Map[String, String] {
+    let mut out: Map[String, String] = map.new()
+    let mut at = 0u64
+    let mut name = ""
+    let mut body = string.new()
+    let mut depth = 0u64
+    let mut inside = false
+    while let Some((raw_line, next)) = string.next_line(text, at) {
+        at = next
+        let line = match string.split_once(raw_line, "//") {
+            Some((code, _)) => string.from(code),
+            None => string.from(raw_line),
+        }
+        if !inside {
+            let trimmed = string.trim_ascii(line)
+            let rest = if let Some(r) = string.strip_prefix(trimmed, "pub fn ") {
+                Some(r)
+            } else {
+                string.strip_prefix(trimmed, "fn ")
+            }
+            if let Some(after) = rest {
+                if let Some((fn_name, _)) = string.split_once(after, "(") {
+                    name = string.from(fn_name)
+                    body = string.new()
+                    depth = 0u64
+                    inside = true
+                }
+            }
+        }
+        if inside {
+            string.push(mut body, line)
+            string.push(mut body, "\n")
+            for b in string.as_bytes(line) {
+                if b == 123u8 {
+                    depth += 1
+                } else if b == 125u8 && depth > 0 {
+                    depth -= 1
+                }
+            }
+            if depth == 0 && string.contains(body, "{") {
+                map.insert(mut out, clone(name), clone(body))
+                inside = false
+            }
+        }
+    }
+    take out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+// Every identifier directly followed by `(` in `text`.
+fn called_functions(text: String) -> List[String] {
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut out: List[String] = list.new()
+    let mut i = 0u64
+    while i < n {
+        if is_ident_byte(raw[i]) {
+            let start = i
+            while i < n && is_ident_byte(raw[i]) {
+                i += 1
+            }
+            if i < n && raw[i] == 40u8 && (start == 0 || raw[start - 1] != 46u8) {
+                let name = string.slice(text, start, i)
+                if !list.contains(out, name) {
+                    list.push(mut out, string.from(name))
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    take out
+}
+
+// Walk `fn_body` tracking every region where `spin_lock(` is held until
+// `spin_unlock(` or `unlock_ring(` releases it at the current or outer brace
+// scope. Nested early-return branches that unlock do not clear the outer
+// block's held state. Ignore `park_channel`, which unlocks the ring lock before
+// parking and re-acquires it before returning.
+fn calls_while_spin_locked(fn_name: String, fn_body: String) -> List[String] {
+    let mut stack: List[bool] = [false]
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    let mut first_line = true
+    while let Some((line, next)) = string.next_line(fn_body, at) {
+        at = next
+        if first_line {
+            first_line = false
+            for b in string.as_bytes(line) {
+                if b == 123u8 {
+                    let top = stack[list.len(stack) - 1]
+                    list.push(mut stack, top)
+                } else if b == 125u8 && list.len(stack) > 1 {
+                    let _ = list.pop(mut stack)
+                }
+            }
+            continue
+        }
+        // Apply leading `}` before checking calls on lines like `} else {`.
+        let trimmed = string.trim_ascii(line)
+        let mut leading_closes = 0u64
+        for b in string.as_bytes(trimmed) {
+            if b == 125u8 {
+                leading_closes += 1
+                if list.len(stack) > 1 {
+                    let _ = list.pop(mut stack)
+                }
+            } else {
+                break
+            }
+        }
+        let held = stack[list.len(stack) - 1]
+        let calls = called_functions(string.from(line))
+        let mut saw_lock = false
+        let mut saw_unlock = false
+        for c in calls {
+            if c == "spin_lock" {
+                saw_lock = true
+            } else if c == "spin_unlock" || c == "unlock_ring" {
+                saw_unlock = true
+            } else if held && c != fn_name && c != "park_channel" && !list.contains(out, c) {
+                list.push(mut out, clone(c))
+            }
+        }
+        let top_idx = list.len(stack) - 1
+        if saw_lock {
+            stack[top_idx] = true
+        }
+        if saw_unlock {
+            stack[top_idx] = false
+        }
+        let mut closes_seen = 0u64
+        for b in string.as_bytes(line) {
+            if b == 123u8 {
+                let top = stack[list.len(stack) - 1]
+                list.push(mut stack, top)
+            } else if b == 125u8 {
+                if closes_seen < leading_closes {
+                    closes_seen += 1
+                } else if list.len(stack) > 1 {
+                    let _ = list.pop(mut stack)
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn check_spin_lock_notify_law(
+    funcs: Map[String, String],
+    origin: Map[String, String],
+    required_clean: List[String],
+) -> Result[(), String] {
+    let mut reaches_pool: Map[String, String] = map.new()
+    for name in ["notify_pool", "notify_unit", "notify_from"] {
+        map.insert(mut reaches_pool, string.from(name), string.from(name))
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for (name, body) in funcs {
+            // `unlock_ring` and `park_channel` explicitly release `spin_lock(p + 64)`
+            // before invoking `notify_pool` / `park_*`; their own unlock ordering
+            // is checked separately below.
+            if map.contains(reaches_pool, name) || name == "unlock_ring" || name == "park_channel" {
+                continue
+            }
+            for callee in called_functions(clone(body)) {
+                if callee == name {
+                    continue
+                }
+                if let Some(chain) = map.get(reaches_pool, callee) {
+                    let next_chain = "\(name) -> \(chain)"
+                    map.insert(mut reaches_pool, clone(name), take next_chain)
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    if let Some(body) = map.get(funcs, "unlock_ring") {
+        let Some(u) = string.find(body, 0, "spin_unlock(") else {
+            return Error("unlock_ring must call spin_unlock before notify_pool")
+        }
+        if let Some(n) = string.find(body, 0, "notify_pool(") && n < u {
+            return Error("unlock_ring calls notify_pool before spin_unlock")
+        }
+    }
+    if let Some(body) = map.get(funcs, "park_channel") {
+        let Some(u) = string.find(body, 0, "spin_unlock(") else {
+            return Error("park_channel must release spin_lock before parking")
+        }
+        let Some(l) = string.find(body, 0, "spin_lock(") else {
+            return Error("park_channel must re-acquire spin_lock after parking")
+        }
+        for park_fn in ["park_word(", "park_conn(", "park_predicate("] {
+            if let Some(p) = string.find(body, 0, park_fn) && (p < u || p > l) {
+                return Error("park_channel calls \(park_fn) while holding spin_lock")
+            }
+        }
+    }
+    for name in required_clean {
+        if let Some(chain) = map.get(reaches_pool, name) {
+            return Error(
+                "\(name) reaches notify_pool while intended for spin-locked callers: \(chain)",
+            )
+        }
+    }
+    for (name, body) in funcs {
+        if name == "park_channel" {
+            continue
+        }
+        for callee in calls_while_spin_locked(clone(name), clone(body)) {
+            if let Some(chain) = map.get(reaches_pool, callee) {
+                let path = match map.get(origin, name) {
+                    Some(p) => clone(p),
+                    None => string.from("<synthetic>"),
+                }
+                return Error("\(path): \(name) calls \(chain) while holding a spin_lock")
+            }
+        }
+    }
+    Ok(())
+}
+
+// Direct-shell kernel invariant (units.hirsel): notify_pool / futex_wake must
+// never run while holding a channel or kernel spin_lock. Verify both direct
+// calls and transitive reachability through helpers across kernel/.
+@test
+fn direct_kernel_never_notifies_pool_under_spin_lock(d: Dir) -> Result[(), String] waits {
+    let kernel_root = "runtime/hirsel-direct-shells/kernel"
+    let dir = std.dir.narrow(d, kernel_root) ?=> |_| "cannot open \(kernel_root)"
+    let mut walker = std.dir.walk(dir, None)
+    let mut funcs: Map[String, String] = map.new()
+    let mut origin: Map[String, String] = map.new()
+    while let Some(entry) = (std.dir.next(mut walker) ?=> |_| "cannot walk \(kernel_root)") {
+        if let File = entry.kind && string.ends_with(entry.name, ".hirsel") {
+            let path = "\(kernel_root)/\(entry.name)"
+            let parsed = kernel_functions(read_text(d, clone(path))?)
+            for (name, body) in parsed {
+                map.insert(mut funcs, clone(name), clone(body))
+                map.insert(mut origin, clone(name), clone(path))
+            }
+        }
+    }
+    check_spin_lock_notify_law(
+        funcs,
+        origin,
+        [
+            string.from("wake_room"),
+            string.from("wake_watch"),
+            string.from("signal_shared_wait_deferred"),
+            string.from("signal_predicate_deferred"),
+        ],
+    )
+}
+
+@test
+fn spin_lock_notify_law_rejects_violations() -> Result[(), String] {
+    let clean =
+        "fn wake_room(p: u64) -> u64 {\n    notify_ready(p)\n}\nfn send(p: u64) {\n    spin_lock(p + 64)\n    let owed = wake_room(p)\n    unlock_ring(p, owed)\n}\n"
+    let clean_funcs = kernel_functions(string.from(clean))
+    check_spin_lock_notify_law(clean_funcs, map.new(), [string.from("wake_room")])?
+
+    let direct_bad =
+        "fn send(p: u64) {\n    spin_lock(p + 64)\n    notify_unit(p)\n    spin_unlock(p + 64)\n}\n"
+    if let Ok(
+        (),
+    ) = check_spin_lock_notify_law(
+        kernel_functions(string.from(direct_bad)),
+        map.new(),
+        list.new(),
+    ) {
+        return Error("expected direct notify_unit under spin_lock to fail")
+    }
+
+    let transitive_bad =
+        "fn wake_room(p: u64) {\n    signal_shared_wait(p)\n}\nfn signal_shared_wait(p: u64) {\n    notify_pool(p)\n}\nfn send(p: u64) {\n    spin_lock(p + 64)\n    wake_room(p)\n    spin_unlock(p + 64)\n}\n"
+    if let Ok(
+        (),
+    ) = check_spin_lock_notify_law(
+        kernel_functions(string.from(transitive_bad)),
+        map.new(),
+        list.new(),
+    ) {
+        return Error("expected transitive wake_room -> notify_pool under spin_lock to fail")
+    }
+
+    let after_early_unlock_bad =
+        "fn send(p: u64, early: bool) {\n    spin_lock(p + 64)\n    if early {\n        unlock_ring(p, 0)\n        return\n    }\n    notify_unit(p)\n    unlock_ring(p, 0)\n}\n"
+    if let Ok(
+        (),
+    ) = check_spin_lock_notify_law(
+        kernel_functions(string.from(after_early_unlock_bad)),
+        map.new(),
+        list.new(),
+    ) {
+        return Error("expected notify_unit after nested early-return unlock to fail")
+    }
+
+    Ok(())
+}

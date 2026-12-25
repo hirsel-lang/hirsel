@@ -915,6 +915,59 @@ static void verify_close_during_returns(const size_t *slots) {
     for (size_t i = 0; i < SPARED; ++i) free_stamped(spared[i], n, spared[i][0]);
 }
 
+// Stress concurrent remote returns + owner refund drains + active/full slab
+// replacement + close_ring visit_slab handshakes so ordering regressions in
+// return_slot, visit_slab/close_ring, or hirsel_core_refunds_drain lose a
+// refund, UAF a retired slab, or deadlock.
+static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
+    enum { ROUNDS = 16, STRESS_FREERS = 4 };
+    static uint64_t *stress_blocks[4 * MOST_SLOTS];
+    static uint64_t *owner_blocks[2 * MOST_SLOTS];
+    for (size_t round = 0; round < ROUNDS; ++round) {
+        size_t n = slab_payloads[round % CLASSES];
+        size_t charge = charge_of(n);
+        if (!charge) {
+            n = 64;
+            charge = 64;
+        }
+        size_t per_slab = slots[round % CLASSES];
+        size_t count = 3 * per_slab;
+        if (count > 4 * MOST_SLOTS) count = 4 * MOST_SLOTS;
+        size_t extra = 2 * per_slab;
+        if (extra > 2 * MOST_SLOTS) extra = 2 * MOST_SLOTS;
+        uint64_t room = (uint64_t)(count + extra) * charge + 4096;
+        Context *ctx = block_context(room);
+        hirsel_core_task_bind(ctx);
+        for (size_t i = 0; i < count; ++i) stress_blocks[i] = stamped(ctx, n, i);
+        pthread_barrier_t start;
+        assert(!pthread_barrier_init(&start, NULL, STRESS_FREERS + 1));
+        pthread_t threads[STRESS_FREERS];
+        struct Batch batches[STRESS_FREERS];
+        for (size_t i = 0; i < STRESS_FREERS; ++i) {
+            batches[i] = (struct Batch){stress_blocks, i, count, STRESS_FREERS, n, &start};
+            assert(!pthread_create(&threads[i], NULL, free_batch, &batches[i]));
+        }
+        pthread_barrier_wait(&start);
+        // Allocate across multiple slabs (forcing replace_slab/reopen_slab) and
+        // repeatedly drain refunds while 4 remote threads race in return_slot,
+        // visit_slab, and refund_flag publication.
+        for (size_t k = 0; k < extra; ++k) {
+            hirsel_core_refunds_drain(ctx);
+            owner_blocks[k] = stamped(ctx, n, count + k);
+        }
+        for (size_t k = 0; k < extra; ++k) {
+            hirsel_core_refunds_drain(ctx);
+            free_stamped(owner_blocks[k], n, count + k);
+        }
+        for (size_t i = 0; i < STRESS_FREERS; ++i) assert(!pthread_join(threads[i], NULL));
+        assert(!pthread_barrier_destroy(&start));
+        // A single final drain must observe every remote refund with zero lost updates.
+        hirsel_core_refunds_drain(ctx);
+        assert_room(ctx, room);
+        hirsel_core_context_free(ctx);
+    }
+}
+
 static void verify_slab_reuse(void) {
     size_t slots[CLASSES];
     for (size_t c = 0; c < CLASSES; ++c) {
@@ -928,6 +981,7 @@ static void verify_slab_reuse(void) {
         verify_slabs_follow_live_blocks(n, slots[c], true);
     }
     verify_close_during_returns(slots);
+    verify_concurrent_refund_and_slab_stress(slots);
 }
 
 static void verify_blocks(void) {
