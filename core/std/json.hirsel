@@ -406,7 +406,7 @@ fn tree_value[T, E](
             False
         },
         JsonNumber => {
-            let _ = result.map_err(read_number(s, mut i), wrap)?
+            let _ = result.map_err(number_size(s, mut i), wrap)?
             let spelling = string.from(string.slice(s, value_at, i))
             Num(take spelling)
         },
@@ -1317,12 +1317,106 @@ fn string_size_rest(s: String, prefix: u64, mut i: u64) -> Result[u64, Error] no
     }
 }
 
-/// At a number's first byte: the length of its spelling. float.parse64 checks the
-/// grammar, which is JSON's, and the range.
+fn is_eight_digits(w: u64) -> bool noalloc {
+    (
+        (int.wrapping_add(w, 0x4646464646464646) | int.wrapping_sub(w, 0x3030303030303030))
+            & 0x8080808080808080
+    )
+        == 0
+}
+
+fn skip_digits(b: Bytes, end: u64, from: u64) -> u64 noalloc {
+    let mut p = from
+    while int.wrapping_sub(end, p) >= 8 {
+        let w: u64 = list.word_le(b, p)
+        let mark = (
+            int.wrapping_add(w, 0x4646464646464646) | int.wrapping_sub(w, 0x3030303030303030)
+        )
+            & 0x8080808080808080
+        if mark != 0 {
+            let bit: u64 = int.widen(int.trailing_zeros(mark))
+            return int.wrapping_add(p, bit >> 3)
+        }
+        p = int.wrapping_add(p, 8)
+    }
+    while p < end && int.is_ascii_digit(b[p]) {
+        p += 1
+    }
+    p
+}
+
+/// At a number's first byte: the length of its spelling. Checks the RFC 8259
+/// number grammar in one pass and delegates only near/past binary64 range to float.parse64.
 fn number_size(s: String, mut i: u64) -> Result[u64, Error] noalloc {
     let start = i
-    let _ = read_number(s, mut i)?
-    Ok(i - start)
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let mut p = start
+    if p < n && b[p] == b'-' {
+        p += 1
+    }
+    if p >= n || !int.is_ascii_digit(b[p]) {
+        return Error(Syntax(p))
+    }
+    let mut int_digits: u64 = 0
+    if b[p] == b'0' {
+        p += 1
+    } else {
+        let dstart = p
+        p += 1
+        if p < n && int.is_ascii_digit(b[p]) {
+            p = skip_digits(b, n, p + 1)
+        }
+        int_digits = p - dstart
+    }
+    if p < n && b[p] == b'.' {
+        p += 1
+        if p >= n || !int.is_ascii_digit(b[p]) {
+            return Error(Syntax(p))
+        }
+        p += 1
+        if p < n && int.is_ascii_digit(b[p]) {
+            p = skip_digits(b, n, p + 1)
+        }
+    }
+    let mut pos_exp: u64 = 0
+    if p < n && (b[p] == b'e' || b[p] == b'E') {
+        p += 1
+        let exp_neg = p < n && b[p] == b'-'
+        if p < n && (b[p] == b'-' || b[p] == b'+') {
+            p += 1
+        }
+        if p >= n || !int.is_ascii_digit(b[p]) {
+            return Error(Syntax(p))
+        }
+        while p < n {
+            let d0 = int.wrapping_sub(b[p], b'0')
+            if d0 >= 10 {
+                break
+            }
+            if !exp_neg && pos_exp < 309 {
+                let d: u64 = int.widen(d0)
+                pos_exp = int.wrapping_add(int.wrapping_mul(pos_exp, 10), d)
+                if pos_exp > 309 {
+                    pos_exp = 309
+                }
+            }
+            p += 1
+        }
+    }
+    if p < n && is_number_byte(b[p]) {
+        return Error(Syntax(p))
+    }
+    if int_digits > 308 || int_digits + pos_exp > 308 {
+        match float.parse64(string.slice(s, start, p)) {
+            Ok(_) => (),
+            Error(OutOfRange) => return Error(NotFinite(start)),
+            Error(Invalid(at_err)) => return Error(Syntax(start + at_err)),
+            Error(Empty) => return Error(Syntax(start)),
+        }
+    }
+    i = p
+    Ok(p - start)
 }
 
 fn number_end(s: String, from: u64) -> u64 noalloc {
@@ -1626,12 +1720,57 @@ fn skip(s: String, mut i: u64) noalloc {
     let _ = next_byte(s, mut i)
 }
 
+fn lane_ne(w: u64, k: u64) -> u64 noalloc {
+    let x = w ^ k
+    int.wrapping_add(x & 0x7f7f7f7f7f7f7f7f, 0x7f7f7f7f7f7f7f7f) | x
+}
+
 fn next_byte(s: String, mut i: u64) -> u8 noalloc {
     let b = string.as_bytes(s)
     let n = list.len(b)
+    if i >= n {
+        return 0
+    }
+    let first = b[i]
+    if first > b' ' || (first != b' ' && first != b'\t' && first != b'\n' && first != b'\r') {
+        return first
+    }
+    next_byte_slow(b, n, mut i)
+}
+
+fn next_byte_slow(b: Bytes, n: u64, mut i: u64) -> u8 noalloc {
+    i += 1
+    if i >= n {
+        return 0
+    }
+    let second = b[i]
+    if second > b' ' || (second != b' ' && second != b'\t' && second != b'\n' && second != b'\r') {
+        return second
+    }
+    i += 1
+    while int.wrapping_sub(n, i) >= 8 {
+        let w: u64 = list.word_le(b, i)
+        if w == 0x2020202020202020 {
+            i = int.wrapping_add(i, 8)
+            continue
+        }
+        let non_ws = lane_ne(w, 0x2020202020202020)
+            & lane_ne(w, 0x0909090909090909)
+            & lane_ne(w, 0x0a0a0a0a0a0a0a0a)
+            & lane_ne(w, 0x0d0d0d0d0d0d0d0d)
+            & 0x8080808080808080
+        if non_ws == 0 {
+            i = int.wrapping_add(i, 8)
+            continue
+        }
+        let tz: u64 = int.widen(int.trailing_zeros(non_ws))
+        let step = tz >> 3
+        i = int.wrapping_add(i, step)
+        return b[i]
+    }
     while i < n {
         let c = b[i]
-        if c > b' ' || c != b' ' && c != b'\t' && c != b'\n' && c != b'\r' {
+        if c > b' ' || (c != b' ' && c != b'\t' && c != b'\n' && c != b'\r') {
             return c
         }
         i += 1

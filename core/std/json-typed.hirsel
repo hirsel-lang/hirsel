@@ -4,7 +4,32 @@ pub opaque type Format[T]: shareable + send {
     binary: codec.Codec[T],
     naming: Naming,
     plan: Arc[JsonPlan],
-    slots: Arc[Result[List[u64], DecodeBudgetError]]
+    slots: Arc[Result[List[u64], DecodeBudgetError]],
+    dispatch: Arc[DispatchPlan]
+}
+
+type ShapeDispatch: plain + shareable + send {
+    keys_start: u32,
+    buckets_start: u32,
+    bucket_mask: u32
+}
+
+type KeyMeta: plain + shareable + send {
+    word: u64,
+    mask: u64,
+    kind: u8,
+    wire_len: u8
+}
+
+type DispatchBucket: plain + shareable + send {
+    index_plus_one: u32,
+    hash: u32
+}
+
+type DispatchPlan: shareable + send {
+    shapes: List[ShapeDispatch],
+    keys: List[KeyMeta],
+    buckets: List[DispatchBucket]
 }
 
 pub type JsonPlan: shareable + send {
@@ -117,7 +142,228 @@ fn prepare[T: codec](profile: Profile, naming: Naming) -> Result[Format[T], Type
     let description = codec.describe(binary) ?=> CodecFormat
     let plan = json_schema.prepare_with(take description, profile, naming)?
     let slots = json.budget.prepare(plan)
-    Ok(Format(binary, naming, plan: arc.new(take plan), slots: arc.new(take slots)))
+    let dispatch = prepare_dispatch(plan)
+    Ok(Format(
+        binary,
+        naming,
+        plan: arc.new(take plan),
+        slots: arc.new(take slots),
+        dispatch: arc.new(take dispatch),
+    ))
+}
+
+fn empty_dispatch() -> DispatchPlan noalloc {
+    DispatchPlan(shapes: list.new(), keys: list.new(), buckets: list.new())
+}
+
+fn key_hash(b: Bytes) -> u32 noalloc {
+    let n = list.len(b)
+    let mut h: u64 = int.wrapping_mul(n, 0x9e3779b97f4a7c15)
+    if n <= 8 {
+        let w: u64 = if n == 0 {
+            0
+        } else if n >= 4 {
+            let lo: u64 = int.widen((list.word_le(b, 0) : u32))
+            let hi: u64 = int.widen((list.word_le(b, n - 4) : u32))
+            lo | (hi << 32)
+        } else if n >= 2 {
+            let lo: u64 = int.widen((list.word_le(b, 0) : u16))
+            let hi: u64 = int.widen(b[n - 1])
+            lo | (hi << 16)
+        } else {
+            int.widen(b[0])
+        }
+        h = int.wrapping_mul(h ^ w, 0xbf58476d1ce4e5b9)
+        h = h ^ (h >> 32)
+        return int.truncate(h)
+    }
+    let mut i: u64 = 0
+    while n - i > 8 {
+        h = int.wrapping_mul(h ^ list.word_le(b, i), 0xbf58476d1ce4e5b9)
+        i += 8
+    }
+    h = int.wrapping_mul(h ^ list.word_le(b, n - 8), 0xbf58476d1ce4e5b9)
+    h = h ^ (h >> 32)
+    int.truncate(h)
+}
+
+fn is_plain_wire_key(b: Bytes) -> bool noalloc {
+    for c in b {
+        if c < 0x20 || c == b'"' || c == b'\\' {
+            return false
+        }
+    }
+    true
+}
+
+fn pack_word_mask(len: u64) -> u64 noalloc {
+    if len == 8 {
+        0xffffffffffffffff
+    } else {
+        let shift: u64 = (8 - len) * 8
+        0xffffffffffffffff >> shift
+    }
+}
+
+fn build_key_meta(name: String, colon: bool) -> KeyMeta noalloc {
+    let b = string.as_bytes(name)
+    if !is_plain_wire_key(b) {
+        return KeyMeta(word: 0, mask: 0, kind: 0, wire_len: 0)
+    }
+    let n = list.len(b)
+    let extra: u64 = if colon {
+        3
+    } else {
+        2
+    }
+    let wire_len = n + extra
+    if wire_len <= 8 {
+        let mut w: u64 = int.widen(b'"')
+        for i in 0 .. n {
+            let shift: u64 = (i + 1) * 8
+            let byte: u64 = int.widen(b[i])
+            w = w | (byte << shift)
+        }
+        let quote_shift: u64 = (n + 1) * 8
+        let quote_byte: u64 = int.widen(b'"')
+        w = w | (quote_byte << quote_shift)
+        if colon {
+            let colon_shift: u64 = (n + 2) * 8
+            let colon_byte: u64 = int.widen(b':')
+            w = w | (colon_byte << colon_shift)
+        }
+        return KeyMeta(
+            word: w,
+            mask: pack_word_mask(wire_len),
+            kind: 1,
+            wire_len: int.truncate(wire_len),
+        )
+    }
+    if n <= 8 {
+        let mut w: u64 = 0
+        for i in 0 .. n {
+            let shift: u64 = i * 8
+            let byte: u64 = int.widen(b[i])
+            w = w | (byte << shift)
+        }
+        return KeyMeta(word: w, mask: pack_word_mask(n), kind: 2, wire_len: int.truncate(wire_len))
+    }
+    KeyMeta(word: 0, mask: 0, kind: 3, wire_len: 0)
+}
+
+fn dispatch_bucket_cap(count: u64) -> u64 noalloc {
+    let mut cap: u64 = 8
+    let target = count * 2
+    while cap < target {
+        cap = cap << 1
+    }
+    cap
+}
+
+fn insert_dispatch_bucket(
+    mut buckets: List[DispatchBucket],
+    start: u64,
+    mask: u64,
+    index: u64,
+    name: String,
+) noalloc {
+    let h = key_hash(string.as_bytes(name))
+    let mut slot: u64 = int.widen(h) & mask
+    loop {
+        if buckets[start + slot].index_plus_one == 0 {
+            buckets[start + slot] = DispatchBucket(index_plus_one: int.truncate(index + 1), hash: h)
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+fn prepare_dispatch(plan: JsonPlan) -> DispatchPlan {
+    let shape_count = list.len(plan.shapes)
+    let mut shapes: List[ShapeDispatch] = list.with_capacity(shape_count)
+    let mut keys: List[KeyMeta] = list.new()
+    let mut buckets: List[DispatchBucket] = list.new()
+    for shape in plan.shapes {
+        match shape {
+            Record(fields) => {
+                let count = list.len(fields)
+                let keys_start: u32 = int.truncate(list.len(keys))
+                for f in fields {
+                    list.push(mut keys, build_key_meta(f.name, true))
+                }
+                if count >= 4 {
+                    let cap = dispatch_bucket_cap(count)
+                    let buckets_start = list.len(buckets)
+                    let mask = cap - 1
+                    list.fill(mut buckets, cap, DispatchBucket(index_plus_one: 0, hash: 0))
+                    for i in 0 .. count {
+                        insert_dispatch_bucket(mut buckets, buckets_start, mask, i, fields[i].name)
+                    }
+                    list.push(
+                        mut shapes,
+                        ShapeDispatch(
+                            keys_start,
+                            buckets_start: int.truncate(buckets_start),
+                            bucket_mask: int.truncate(mask),
+                        ),
+                    )
+                } else {
+                    list.push(
+                        mut shapes,
+                        ShapeDispatch(keys_start, buckets_start: 0, bucket_mask: 0),
+                    )
+                }
+            },
+            Sum(variants) => {
+                let count = list.len(variants)
+                let keys_start: u32 = int.truncate(list.len(keys))
+                let mut live_count: u64 = 0
+                for v in variants {
+                    if v.live {
+                        live_count += 1
+                        list.push(mut keys, build_key_meta(v.name, list.len(v.fields) != 0))
+                    } else {
+                        list.push(mut keys, KeyMeta(word: 0, mask: 0, kind: 0, wire_len: 0))
+                    }
+                }
+                if live_count >= 4 {
+                    let cap = dispatch_bucket_cap(live_count)
+                    let buckets_start = list.len(buckets)
+                    let mask = cap - 1
+                    list.fill(mut buckets, cap, DispatchBucket(index_plus_one: 0, hash: 0))
+                    for i in 0 .. count {
+                        if variants[i].live {
+                            insert_dispatch_bucket(
+                                mut buckets,
+                                buckets_start,
+                                mask,
+                                i,
+                                variants[i].name,
+                            )
+                        }
+                    }
+                    list.push(
+                        mut shapes,
+                        ShapeDispatch(
+                            keys_start,
+                            buckets_start: int.truncate(buckets_start),
+                            bucket_mask: int.truncate(mask),
+                        ),
+                    )
+                } else {
+                    list.push(
+                        mut shapes,
+                        ShapeDispatch(keys_start, buckets_start: 0, bucket_mask: 0),
+                    )
+                }
+            },
+            _ => list.push(
+                mut shapes,
+                ShapeDispatch(keys_start: 0, buckets_start: 0, bucket_mask: 0),
+            ),
+        }
+    }
+    DispatchPlan(shapes: take shapes, keys: take keys, buckets: take buckets)
 }
 
 fn without_via(plan: JsonPlan) -> bool noalloc {
@@ -240,8 +486,18 @@ pub fn decode_typed[T](
 /// Fails and returns `Error(Capacity(_))` as `decode_typed` does.
 pub fn from_string[T](format: Format[T], input: String, byte_limit: u64) -> Result[T, TypedError] {
     if without_via(format.plan) {
+        let len = string.byte_len(input)
+        let cap = byte_limit >> 2
+        let want = (len >> 1) + 64
+        let reserve = if len < 64 || cap < 64 {
+            0
+        } else if want < cap {
+            want
+        } else {
+            cap
+        }
         let fast = bound bytes byte_limit {
-            decode_profile(format, input, DecodeInput)
+            decode_profile(format, input, DecodeInput, reserve)
         }
         if let Ok(Ok(take value)) = take fast {
             return Ok(take value)
@@ -258,19 +514,28 @@ pub fn from_string[T](format: Format[T], input: String, byte_limit: u64) -> Resu
 
 /// Decodes under the caller's current allocation budget.
 pub fn from_string_in_scope[T](format: Format[T], input: String) -> Result[T, TypedError] {
-    decode_profile(format, input, DiagnoseInput)
+    decode_profile(format, input, DiagnoseInput, 0)
 }
 
-fn decode_profile[T](format: Format[T], s: String, mode: ReadMode) -> Result[T, TypedError] {
+fn decode_profile[T](
+    format: Format[T],
+    s: String,
+    mode: ReadMode,
+    reserve: u64,
+) -> Result[T, TypedError] {
     let mut out: Bytes = list.new()
-    let (take d, start) = read_wire(mut out, format.plan, s, mode)?
+    if reserve != 0 {
+        let _ = list.try_reserve(mut out, reserve)
+    }
+    let (take d, start) = read_wire(mut out, format.plan, format.dispatch, s, mode)?
     Ok(codec.decode(format.binary, out) ?=> |e| codec_input_error(s, d, start, e))
 }
 
 /// Appends B-4 JSON's codec bytes without the entry decoder. Errors leave `out` unchanged.
 pub fn wire_bytes(mut out: Bytes, plan: JsonPlan, input: String) -> Result[(), TypedError] {
     let from = list.len(out)
-    if let Error(e) = read_wire(mut out, plan, input, EncodeWire) {
+    let dispatch = empty_dispatch()
+    if let Error(e) = read_wire(mut out, plan, dispatch, input, EncodeWire) {
         list.truncate(mut out, from)
         return Error(e)
     }
@@ -280,6 +545,7 @@ pub fn wire_bytes(mut out: Bytes, plan: JsonPlan, input: String) -> Result[(), T
 fn read_wire(
     mut out: Bytes,
     plan: JsonPlan,
+    dispatch: DispatchPlan,
     s: String,
     mode: ReadMode,
 ) -> Result[(TypedLocations, u64), TypedError] {
@@ -295,7 +561,7 @@ fn read_wire(
     )
     skip(s, mut d.pos)
     let start = d.pos
-    read_shape(plan, plan.root, s, 0, mut d, mut out)?
+    read_shape(plan, dispatch, plan.root, s, 0, mut d, mut out)?
     skip(s, mut d.pos)
     if d.pos != string.byte_len(s) {
         return Error(typed_input_issue(s, d, d.pos, ExpectedValue))
@@ -415,10 +681,27 @@ fn open_typed(s: String, depth: u64, bracket: u8, mut d: ReadTyped) -> Result[()
 }
 
 fn after_typed(s: String, bracket: u8, mut d: ReadTyped) -> Result[bool, TypedError] {
+    let b = string.as_bytes(s)
+    if d.pos < list.len(b) {
+        let c = b[d.pos]
+        if c == b',' {
+            d.pos += 1
+            return Ok(false)
+        }
+        if c == bracket {
+            d.pos += 1
+            return Ok(true)
+        }
+    }
     read_error(s, after_item(s, mut d.pos, bracket), d)
 }
 
 fn close_typed(s: String, bracket: u8, mut d: ReadTyped) -> Result[(), TypedError] {
+    let b = string.as_bytes(s)
+    if d.pos < list.len(b) && b[d.pos] == bracket {
+        d.pos += 1
+        return Ok(())
+    }
     read_error(s, opening(s, mut d.pos, bracket), d)
 }
 
@@ -443,7 +726,11 @@ fn typed_string_range(
     let width = read_error(s, string_size(s, mut d.pos), d)?
     let end = d.pos - 1
     if colon {
-        close_typed(s, b':', mut d)?
+        if at(s, d.pos) == b':' {
+            d.pos += 1
+        } else {
+            close_typed(s, b':', mut d)?
+        }
     }
     Ok((start, end, width))
 }
@@ -585,6 +872,7 @@ fn patch_typed_count(mut out: Bytes, start: u64, n: u64) -> Result[(), TypedErro
 
 fn read_shape(
     plan: JsonPlan,
+    dispatch: DispatchPlan,
     shape: u64,
     s: String,
     depth: u64,
@@ -601,12 +889,12 @@ fn read_shape(
         Array(item) => if let Atom(3) = plan.shapes[item] {
             read_base64(s, mut d, mut out)
         } else {
-            read_sequence(plan, item, None, s, depth, mut d, mut out)
+            read_sequence(plan, dispatch, item, None, s, depth, mut d, mut out)
         },
         Pairs(key, value) => if string_map(plan, key) {
-            read_string_map(plan, value, s, depth, mut d, mut out)
+            read_string_map(plan, dispatch, value, s, depth, mut d, mut out)
         } else {
-            read_sequence(plan, key, Some(value), s, depth, mut d, mut out)
+            read_sequence(plan, dispatch, key, Some(value), s, depth, mut d, mut out)
         },
         Optional(item) => {
             if at(s, d.pos) == b'n' {
@@ -615,19 +903,27 @@ fn read_shape(
                 Ok(())
             } else {
                 codec.put_tag(mut out, 1)
-                read_shape(plan, item, s, depth, mut d, mut out)
+                read_shape(plan, dispatch, item, s, depth, mut d, mut out)
             }
         },
-        Outcome(ok, err) => read_outcome(plan, ok, err, s, depth, mut d, mut out),
-        Tuple(fields) => read_fixed_array(plan, fields, s, depth, mut d, mut out),
-        Record(fields) => read_record(plan, form, fields, s, depth, mut d, mut out),
-        Sum(variants) => read_sum(plan, variants, s, depth, mut d, mut out),
+        Outcome(ok, err) => read_outcome(plan, dispatch, ok, err, s, depth, mut d, mut out),
+        Tuple(fields) => read_fixed_array(plan, dispatch, fields, s, depth, mut d, mut out),
+        Record(fields) => read_record(plan, dispatch, form, fields, s, depth, mut d, mut out),
+        Sum(variants) => read_sum(plan, dispatch, form, variants, s, depth, mut d, mut out),
         Untagged(table) => {
             let Some(tag) = untagged_tag(table, at(s, d.pos)) else {
                 return Error(typed_input_issue(s, d, d.pos, ExpectedValue))
             }
             put_typed_count(tag, mut out)?
-            read_shape(plan, option.unwrap(untagged_children(table)[tag]), s, depth, mut d, mut out)
+            read_shape(
+                plan,
+                dispatch,
+                option.unwrap(untagged_children(table)[tag]),
+                s,
+                depth,
+                mut d,
+                mut out,
+            )
         },
         Via(_) => fail("prepared JSON form has no via layer"),
     }
@@ -647,6 +943,7 @@ fn read_base64(s: String, mut d: ReadTyped, mut out: Bytes) -> Result[(), TypedE
 
 fn read_sequence(
     plan: JsonPlan,
+    dispatch: DispatchPlan,
     item: u64,
     value: Option[u64],
     s: String,
@@ -682,7 +979,7 @@ fn read_sequence(
                 if d.mode != EncodeWire {
                     source_mark(mut d, key_start, true)
                 }
-                read_shape(plan, item, s, depth + 2, mut d, mut out)?
+                read_shape(plan, dispatch, item, s, depth + 2, mut d, mut out)?
                 if d.mode == EncodeWire {
                     let encoded = list.slice(out, key_start, list.len(out))
                     if map.contains(keys, encoded) {
@@ -695,14 +992,14 @@ fn read_sequence(
                 truncate_path(mut d, pair)
                 close_typed(s, b',', mut d)?
                 push_path(mut d, Index(1))
-                read_shape(plan, child, s, depth + 2, mut d, mut out)?
+                read_shape(plan, dispatch, child, s, depth + 2, mut d, mut out)?
                 truncate_path(mut d, pair)
                 close_typed(s, b']', mut d)?
             } else if let Some(op) = atom {
                 skip(s, mut d.pos)
                 read_atom(plan.profile, op, s, mut d, mut out)?
             } else {
-                read_shape(plan, item, s, depth + 1, mut d, mut out)?
+                read_shape(plan, dispatch, item, s, depth + 1, mut d, mut out)?
             }
             truncate_path(mut d, path)
             n += 1
@@ -724,6 +1021,7 @@ pub fn string_map(plan: JsonPlan, key: u64) -> bool noalloc {
 
 fn read_string_map(
     plan: JsonPlan,
+    dispatch: DispatchPlan,
     value: u64,
     s: String,
     depth: u64,
@@ -747,7 +1045,7 @@ fn read_string_map(
                 remember_member(s, mut seen, string.from(name), pos, d)?
             }
             codec.put_string(mut out, name) ?=> |_| LengthOverflow
-            read_shape(plan, value, s, depth + 1, mut d, mut out)?
+            read_shape(plan, dispatch, value, s, depth + 1, mut d, mut out)?
             truncate_path(mut d, path)
             n += 1
             if after_typed(s, b'}', mut d)? {
@@ -775,6 +1073,7 @@ fn single_member_end(s: String, name: String, mut d: ReadTyped) -> Result[(), Ty
 
 fn read_outcome(
     plan: JsonPlan,
+    dispatch: DispatchPlan,
     ok: u64,
     err: u64,
     s: String,
@@ -791,10 +1090,10 @@ fn read_outcome(
     push_path(mut d, InputMember(start))
     if name == "ok" {
         codec.put_tag(mut out, 0)
-        read_shape(plan, ok, s, depth + 1, mut d, mut out)?
+        read_shape(plan, dispatch, ok, s, depth + 1, mut d, mut out)?
     } else if name == "error" {
         codec.put_tag(mut out, 1)
-        read_shape(plan, err, s, depth + 1, mut d, mut out)?
+        read_shape(plan, dispatch, err, s, depth + 1, mut d, mut out)?
     } else {
         return Error(typed_input_issue(s, d, start, UnknownMember))
     }
@@ -818,41 +1117,104 @@ fn field_index(fields: List[Field], name: String) -> Option[u64] noalloc {
     None
 }
 
-fn match_prepared_key(s: String, mut pos: u64, field: Field) -> bool noalloc {
-    if let Some(_) = field.source_name {
-        return false
+fn field_index_dispatch(
+    dispatch: DispatchPlan,
+    sd: ShapeDispatch,
+    fields: List[Field],
+    name: String,
+) -> Option[u64] noalloc {
+    if sd.bucket_mask == 0 {
+        return field_index(fields, name)
     }
+    let h = key_hash(string.as_bytes(name))
+    let mask: u64 = int.widen(sd.bucket_mask)
+    let base: u64 = int.widen(sd.buckets_start)
+    let mut slot: u64 = int.widen(h) & mask
+    loop {
+        let bucket = dispatch.buckets[base + slot]
+        if bucket.index_plus_one == 0 {
+            return None
+        }
+        if bucket.hash == h {
+            let idx: u64 = int.widen(bucket.index_plus_one - 1)
+            if fields[idx].name == name {
+                return Some(idx)
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+fn match_key_meta(
+    s: String,
+    mut pos: u64,
+    meta: KeyMeta,
+    name: String,
+    colon: bool,
+) -> bool noalloc {
     let raw = string.as_bytes(s)
-    let key = string.as_bytes(field.name)
-    let n = list.len(key)
     let at = pos
     let len = list.len(raw)
-    if at > len || int.wrapping_sub(len, at) < n + 3 {
+    if at > len {
+        return false
+    }
+    let rem = int.wrapping_sub(len, at)
+    if meta.kind == 1 {
+        if rem >= 8 && (list.word_le(raw, at) & meta.mask) == meta.word {
+            pos = int.wrapping_add(at, int.widen(meta.wire_len))
+            return true
+        }
+        return false
+    }
+    if meta.kind == 2 {
+        let wlen: u64 = int.widen(meta.wire_len)
+        if rem >= wlen {
+            let key_end = int.wrapping_add(
+                at,
+                if colon {
+                    wlen - 2
+                } else {
+                    wlen - 1
+                },
+            )
+            if raw[at] == b'"'
+                && raw[key_end] == b'"'
+                && (!colon || raw[key_end + 1] == b':')
+                && (list.word_le(raw, at + 1) & meta.mask) == meta.word {
+                pos = int.wrapping_add(at, wlen)
+                return true
+            }
+        }
+        return false
+    }
+    if meta.kind == 0 {
+        return false
+    }
+    let key = string.as_bytes(name)
+    let n = list.len(key)
+    let extra: u64 = if colon {
+        3
+    } else {
+        2
+    }
+    if rem < n + extra {
         return false
     }
     let key_start = int.wrapping_add(at, 1)
     let key_end = int.wrapping_add(key_start, n)
-    if raw[at] != b'"' || raw[key_end] != b'"' || raw[int.wrapping_add(key_end, 1)] != b':' {
+    if raw[at] != b'"' || raw[key_end] != b'"' || (colon && raw[key_end + 1] != b':') {
         return false
     }
-    let window = list.slice(raw, key_start, key_end)
-    if n > 7 {
-        if window != key {
-            return false
-        }
-    } else {
-        for i in 0 .. n {
-            if window[i] != key[i] {
-                return false
-            }
-        }
+    if list.slice(raw, key_start, key_end) != key {
+        return false
     }
-    pos = int.wrapping_add(key_end, 2)
+    pos = int.wrapping_add(at, n + extra)
     true
 }
 
 fn read_record(
     plan: JsonPlan,
+    dispatch: DispatchPlan,
     definition: u64,
     fields: List[Field],
     s: String,
@@ -862,9 +1224,16 @@ fn read_record(
 ) -> Result[(), TypedError] {
     open_typed(s, depth, b'{', mut d)?
     let count = list.len(fields)
-    let prepared = d.mode != EncodeWire
+    let has_dispatch = d.mode != EncodeWire && list.len(dispatch.shapes) != 0
+    let sd = if has_dispatch {
+        dispatch.shapes[definition]
+    } else {
+        ShapeDispatch(keys_start: 0, buckets_start: 0, bucket_mask: 0)
+    }
+    let keys_base: u64 = int.widen(sd.keys_start)
     let mut ordered = true
     let mut prefix: u64 = 0
+    let mut hint: u64 = 0
     let mut suffix_start: u64 = 0
     let mut parts: u64 = 0
     let mut ignored: Map[String, ()] = map.new()
@@ -873,24 +1242,64 @@ fn read_record(
         loop {
             skip(s, mut d.pos)
             let member_at = d.pos
-            if prepared
+            if has_dispatch
                 && ordered
                 && prefix < count
-                && match_prepared_key(s, mut d.pos, fields[prefix]) {
+                && match_key_meta(
+                    s,
+                    mut d.pos,
+                    dispatch.keys[keys_base + prefix],
+                    fields[prefix].name,
+                    true,
+                ) {
                 push_path(mut d, InputMember(member_at))
-                read_shape(plan, fields[prefix].shape, s, depth + 1, mut d, mut out)?
+                read_shape(plan, dispatch, fields[prefix].shape, s, depth + 1, mut d, mut out)?
                 prefix += 1
+            } else if has_dispatch
+                && !ordered
+                && hint >= prefix
+                && hint < count
+                && d.parts[parts + (hint - prefix)].start > d.parts[parts + (hint - prefix)].end
+                && match_key_meta(
+                    s,
+                    mut d.pos,
+                    dispatch.keys[keys_base + hint],
+                    fields[hint].name,
+                    true,
+                ) {
+                push_path(mut d, InputMember(member_at))
+                let slot = hint - prefix
+                let field_start = list.len(out)
+                let marks = list.len(d.marks)
+                read_shape(plan, dispatch, fields[hint].shape, s, depth + 1, mut d, mut out)?
+                d.parts[
+                    parts + slot
+                ] = RecordPart(
+                    start: field_start,
+                    end: list.len(out),
+                    marks,
+                    mark_end: list.len(d.marks),
+                )
+                hint += 1
             } else {
                 let mut input = text_input(s)
                 let name = typed_string(mut input, true, mut d)?
                 push_path(mut d, InputMember(member_at))
-                match field_index(fields, name) {
+                match field_index_dispatch(dispatch, sd, fields, name) {
                     Some(i) => {
                         if i < prefix {
                             return Error(typed_input_issue(s, d, member_at, DuplicateMember))
                         }
                         if ordered && i == prefix {
-                            read_shape(plan, fields[i].shape, s, depth + 1, mut d, mut out)?
+                            read_shape(
+                                plan,
+                                dispatch,
+                                fields[i].shape,
+                                s,
+                                depth + 1,
+                                mut d,
+                                mut out,
+                            )?
                             prefix += 1
                         } else {
                             let slot = i - prefix
@@ -917,7 +1326,15 @@ fn read_record(
                             }
                             let field_start = list.len(out)
                             let marks = list.len(d.marks)
-                            read_shape(plan, fields[i].shape, s, depth + 1, mut d, mut out)?
+                            read_shape(
+                                plan,
+                                dispatch,
+                                fields[i].shape,
+                                s,
+                                depth + 1,
+                                mut d,
+                                mut out,
+                            )?
                             d.parts[
                                 parts + slot
                             ] = RecordPart(
@@ -926,6 +1343,7 @@ fn read_record(
                                 marks,
                                 mark_end: list.len(d.marks),
                             )
+                            hint = i + 1
                         }
                     },
                     None => if json_schema.rejects_unknown(plan.profile) {
@@ -1013,6 +1431,7 @@ fn reorder_record(
 
 fn read_fixed_array(
     plan: JsonPlan,
+    dispatch: DispatchPlan,
     fields: List[u64],
     s: String,
     depth: u64,
@@ -1027,14 +1446,50 @@ fn read_fixed_array(
             close_typed(s, b',', mut d)?
         }
         push_path(mut d, Index(i))
-        read_shape(plan, fields[i], s, depth + 1, mut d, mut out)?
+        read_shape(plan, dispatch, fields[i], s, depth + 1, mut d, mut out)?
         truncate_path(mut d, path)
     }
     close_typed(s, b']', mut d)
 }
 
+fn variant_index_dispatch(
+    dispatch: DispatchPlan,
+    sd: ShapeDispatch,
+    variants: List[Variant],
+    name: String,
+) -> Option[u64] noalloc {
+    if sd.bucket_mask == 0 {
+        for tag in 0 .. list.len(variants) {
+            let v = variants[tag]
+            if v.live && v.name == name {
+                return Some(tag)
+            }
+        }
+        return None
+    }
+    let h = key_hash(string.as_bytes(name))
+    let mask: u64 = int.widen(sd.bucket_mask)
+    let base: u64 = int.widen(sd.buckets_start)
+    let mut slot: u64 = int.widen(h) & mask
+    loop {
+        let bucket = dispatch.buckets[base + slot]
+        if bucket.index_plus_one == 0 {
+            return None
+        }
+        if bucket.hash == h {
+            let tag: u64 = int.widen(bucket.index_plus_one - 1)
+            if variants[tag].name == name {
+                return Some(tag)
+            }
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
 fn read_sum(
     plan: JsonPlan,
+    dispatch: DispatchPlan,
+    definition: u64,
     variants: List[Variant],
     s: String,
     depth: u64,
@@ -1047,34 +1502,63 @@ fn read_sum(
         skip(s, mut d.pos)
     }
     let start = d.pos
+    let path = list.len(d.path)
+    let has_dispatch = d.mode != EncodeWire && list.len(dispatch.shapes) != 0
+    let sd = if has_dispatch {
+        dispatch.shapes[definition]
+    } else {
+        ShapeDispatch(keys_start: 0, buckets_start: 0, bucket_mask: 0)
+    }
+    if has_dispatch && sd.bucket_mask == 0 {
+        let keys_base: u64 = int.widen(sd.keys_start)
+        for tag in 0 .. list.len(variants) {
+            let v = variants[tag]
+            let n = list.len(v.fields)
+            if v.live
+                && (n != 0) == wrapped
+                && match_key_meta(s, mut d.pos, dispatch.keys[keys_base + tag], v.name, wrapped) {
+                if wrapped {
+                    push_path(mut d, InputMember(start))
+                }
+                put_typed_count(tag, mut out)?
+                if n == 1 {
+                    read_shape(plan, dispatch, v.fields[0], s, depth + 1, mut d, mut out)?
+                } else if n > 1 {
+                    read_fixed_array(plan, dispatch, v.fields, s, depth + 1, mut d, mut out)?
+                }
+                truncate_path(mut d, path)
+                if wrapped {
+                    single_member_end(s, v.name, mut d)?
+                }
+                return Ok(())
+            }
+        }
+    }
     let mut input = text_input(s)
     let name = typed_string(mut input, wrapped, mut d)?
-    let path = list.len(d.path)
     if wrapped {
         push_path(mut d, InputMember(start))
     }
-    for tag in 0 .. list.len(variants) {
-        let v = variants[tag]
-        if v.live && v.name == name {
-            let fields = v.fields
-            let n = list.len(fields)
-            if wrapped != (n != 0) {
-                return Error(typed_input_issue(s, d, start, ExpectedValue))
-            }
-            put_typed_count(tag, mut out)?
-            if n == 1 {
-                read_shape(plan, fields[0], s, depth + 1, mut d, mut out)?
-            } else if n > 1 {
-                read_fixed_array(plan, fields, s, depth + 1, mut d, mut out)?
-            }
-            truncate_path(mut d, path)
-            if wrapped {
-                single_member_end(s, name, mut d)?
-            }
-            return Ok(())
-        }
+    let Some(tag) = variant_index_dispatch(dispatch, sd, variants, name) else {
+        return Error(typed_input_issue(s, d, start, UnknownMember))
     }
-    Error(typed_input_issue(s, d, start, UnknownMember))
+    let v = variants[tag]
+    let fields = v.fields
+    let n = list.len(fields)
+    if wrapped != (n != 0) {
+        return Error(typed_input_issue(s, d, start, ExpectedValue))
+    }
+    put_typed_count(tag, mut out)?
+    if n == 1 {
+        read_shape(plan, dispatch, fields[0], s, depth + 1, mut d, mut out)?
+    } else if n > 1 {
+        read_fixed_array(plan, dispatch, fields, s, depth + 1, mut d, mut out)?
+    }
+    truncate_path(mut d, path)
+    if wrapped {
+        single_member_end(s, name, mut d)?
+    }
+    Ok(())
 }
 
 fn read_atom(
@@ -1128,6 +1612,18 @@ fn read_atom(
             codec.put_u32(mut out, int.truncate(read_small_unsigned(s, 4294967295, mut d)?))
             Ok(())
         },
+        7 => {
+            codec.put_i8(mut out, int.truncate(read_small_signed(s, 127, mut d)?))
+            Ok(())
+        },
+        8 => {
+            codec.put_i16(mut out, int.truncate(read_small_signed(s, 32767, mut d)?))
+            Ok(())
+        },
+        9 => {
+            codec.put_i32(mut out, int.truncate(read_small_signed(s, 2147483647, mut d)?))
+            Ok(())
+        },
         11 => read_float(profile, op, s, mut d, mut out),
         12 => read_float(profile, op, s, mut d, mut out),
         13 => read_string_atom(s, mut d, mut out),
@@ -1160,6 +1656,136 @@ fn canonical_decimal(s: String) -> bool noalloc {
     start < n && (b[start] != b'0' || n == 1)
 }
 
+fn parse_eight_digits(w: u64) -> u64 noalloc {
+    let v = int.wrapping_sub(w, 0x3030303030303030)
+    let pairs = int.wrapping_add(int.wrapping_mul(v, 10), v >> 8)
+    let low = int.wrapping_mul(pairs & 0x000000FF000000FF, 0x000F424000000064)
+    let high = int.wrapping_mul((pairs >> 16) & 0x000000FF000000FF, 0x0000271000000001)
+    int.wrapping_add(low, high) >> 32
+}
+
+fn parse_exact_u64(text: String) -> Option[u64] noalloc {
+    let data = string.as_bytes(text)
+    let end = list.len(data)
+    if end == 0 {
+        return None
+    }
+    let first = data[0]
+    if !int.is_ascii_digit(first) {
+        return None
+    }
+    if first == b'0' {
+        return if end == 1 {
+            Some(0)
+        } else {
+            None
+        }
+    }
+    let mut i: u64 = 1
+    let mut value: u64 = int.widen(first - b'0')
+    if int.wrapping_sub(end, i) >= 8 {
+        let w: u64 = list.word_le(data, i)
+        if is_eight_digits(w) {
+            value = int.wrapping_add(int.wrapping_mul(value, 100000000), parse_eight_digits(w))
+            i += 8
+            if int.wrapping_sub(end, i) >= 8 {
+                let w2: u64 = list.word_le(data, i)
+                if is_eight_digits(w2) {
+                    value = int.wrapping_add(
+                        int.wrapping_mul(value, 100000000),
+                        parse_eight_digits(w2),
+                    )
+                    i += 8
+                }
+            }
+        }
+    }
+    while i < end {
+        let d0 = int.wrapping_sub(data[i], b'0')
+        if d0 >= 10 {
+            return None
+        }
+        let digit: u64 = int.widen(d0)
+        if value >= 1844674407370955161 && (value > 1844674407370955161 || digit > 5) {
+            return None
+        }
+        value = int.wrapping_add(int.wrapping_mul(value, 10), digit)
+        i += 1
+    }
+    Some(value)
+}
+
+fn parse_exact_i64(text: String) -> Option[u64] noalloc {
+    let data = string.as_bytes(text)
+    let end = list.len(data)
+    if end == 0 {
+        return None
+    }
+    let negative = data[0] == b'-'
+    let mut i: u64 = if negative {
+        1
+    } else {
+        0
+    }
+    if i >= end {
+        return None
+    }
+    let first = data[i]
+    if !int.is_ascii_digit(first) {
+        return None
+    }
+    i += 1
+    if first == b'0' {
+        return if !negative && i == end {
+            Some(0)
+        } else {
+            None
+        }
+    }
+    let mut value: u64 = int.widen(first - b'0')
+    if int.wrapping_sub(end, i) >= 8 {
+        let w: u64 = list.word_le(data, i)
+        if is_eight_digits(w) {
+            value = int.wrapping_add(int.wrapping_mul(value, 100000000), parse_eight_digits(w))
+            i += 8
+            if int.wrapping_sub(end, i) >= 8 {
+                let w2: u64 = list.word_le(data, i)
+                if is_eight_digits(w2) {
+                    value = int.wrapping_add(
+                        int.wrapping_mul(value, 100000000),
+                        parse_eight_digits(w2),
+                    )
+                    i += 8
+                }
+            }
+        }
+    }
+    let last_digit: u64 = if negative {
+        8
+    } else {
+        7
+    }
+    while i < end {
+        let d0 = int.wrapping_sub(data[i], b'0')
+        if d0 >= 10 {
+            return None
+        }
+        let digit: u64 = int.widen(d0)
+        if value >= 922337203685477580 && (value > 922337203685477580 || digit > last_digit) {
+            return None
+        }
+        value = int.wrapping_add(int.wrapping_mul(value, 10), digit)
+        i += 1
+    }
+    Some(
+        if negative {
+            int.wrapping_neg(value)
+        } else {
+            value
+        },
+    )
+}
+
 fn read_integer(
     profile: Profile,
     op: u8,
@@ -1171,19 +1797,36 @@ fn read_integer(
     if profile == Strict && (op == 6 || op == 10) {
         let mut input = text_input(s)
         let text = typed_string(mut input, false, mut d)?
-        return put_integer(s, op, text, start, d, mut out)
+        if op == 6 {
+            let Some(n) = parse_exact_u64(text) else {
+                return Error(typed_input_issue(s, d, start, InvalidNumber))
+            }
+            codec.put_u64(mut out, n)
+        } else {
+            let Some(bits) = parse_exact_i64(text) else {
+                return Error(typed_input_issue(s, d, start, InvalidNumber))
+            }
+            codec.put_i64(mut out, int.truncate(bits))
+        }
+        return Ok(())
     }
     if op == 6 {
         codec.put_u64(mut out, read_bare_u64(s, mut d)?)
         return Ok(())
     }
-    let end = bare_number(s, mut d)?
-    put_integer(s, op, string.slice(s, start, end), start, d, mut out)
+    codec.put_i64(mut out, int.truncate(read_bare_i64(s, mut d)?))
+    Ok(())
 }
 
 fn read_bare_u64(s: String, mut d: ReadTyped) -> Result[u64, TypedError] {
     let start = d.pos
-    let first = at(s, start)
+    let data = string.as_bytes(s)
+    let end = list.len(data)
+    let first = if start < end {
+        data[start]
+    } else {
+        0u8
+    }
     if !int.is_ascii_digit(first) {
         let issue = if first == b'-' {
             InvalidNumber
@@ -1192,8 +1835,6 @@ fn read_bare_u64(s: String, mut d: ReadTyped) -> Result[u64, TypedError] {
         }
         return Error(typed_input_issue(s, d, start, issue))
     }
-    let data = string.as_bytes(s)
-    let end = list.len(data)
     let mut i = start + 1
     if first == b'0' {
         if i < end && is_number_byte(data[i]) {
@@ -1203,15 +1844,33 @@ fn read_bare_u64(s: String, mut d: ReadTyped) -> Result[u64, TypedError] {
         return Ok(0)
     }
     let mut value: u64 = int.widen(first - b'0')
+    if int.wrapping_sub(end, i) >= 8 && int.is_ascii_digit(data[i + 7]) {
+        let w: u64 = list.word_le(data, i)
+        if is_eight_digits(w) {
+            value = int.wrapping_add(int.wrapping_mul(value, 100000000), parse_eight_digits(w))
+            i += 8
+            if int.wrapping_sub(end, i) >= 8 && int.is_ascii_digit(data[i + 7]) {
+                let w2: u64 = list.word_le(data, i)
+                if is_eight_digits(w2) {
+                    value = int.wrapping_add(
+                        int.wrapping_mul(value, 100000000),
+                        parse_eight_digits(w2),
+                    )
+                    i += 8
+                }
+            }
+        }
+    }
     while i < end {
         let c = data[i]
-        if !int.is_ascii_digit(c) {
+        let d0 = int.wrapping_sub(c, b'0')
+        if d0 >= 10 {
             if is_number_byte(c) {
                 return Error(typed_input_issue(s, d, start, InvalidNumber))
             }
             break
         }
-        let digit: u64 = int.widen(c - b'0')
+        let digit: u64 = int.widen(d0)
         if value >= 1844674407370955161 && (value > 1844674407370955161 || digit > 5) {
             return Error(typed_input_issue(s, d, start, InvalidNumber))
         }
@@ -1222,9 +1881,99 @@ fn read_bare_u64(s: String, mut d: ReadTyped) -> Result[u64, TypedError] {
     Ok(value)
 }
 
+fn read_bare_i64(s: String, mut d: ReadTyped) -> Result[u64, TypedError] {
+    let start = d.pos
+    let data = string.as_bytes(s)
+    let end = list.len(data)
+    if start >= end {
+        return Error(typed_input_issue(s, d, start, ExpectedValue))
+    }
+    let b0 = data[start]
+    let negative = b0 == b'-'
+    let mut i = if negative {
+        start + 1
+    } else {
+        start
+    }
+    let first = if i < end {
+        data[i]
+    } else {
+        0u8
+    }
+    if !int.is_ascii_digit(first) {
+        let issue = if negative {
+            InvalidNumber
+        } else {
+            ExpectedValue
+        }
+        return Error(typed_input_issue(s, d, start, issue))
+    }
+    i += 1
+    if first == b'0' {
+        if negative || (i < end && is_number_byte(data[i])) {
+            return Error(typed_input_issue(s, d, start, InvalidNumber))
+        }
+        d.pos = i
+        return Ok(0)
+    }
+    let mut value: u64 = int.widen(first - b'0')
+    if int.wrapping_sub(end, i) >= 8 && int.is_ascii_digit(data[i + 7]) {
+        let w: u64 = list.word_le(data, i)
+        if is_eight_digits(w) {
+            value = int.wrapping_add(int.wrapping_mul(value, 100000000), parse_eight_digits(w))
+            i += 8
+            if int.wrapping_sub(end, i) >= 8 && int.is_ascii_digit(data[i + 7]) {
+                let w2: u64 = list.word_le(data, i)
+                if is_eight_digits(w2) {
+                    value = int.wrapping_add(
+                        int.wrapping_mul(value, 100000000),
+                        parse_eight_digits(w2),
+                    )
+                    i += 8
+                }
+            }
+        }
+    }
+    let last_digit: u64 = if negative {
+        8
+    } else {
+        7
+    }
+    while i < end {
+        let c = data[i]
+        let d0 = int.wrapping_sub(c, b'0')
+        if d0 >= 10 {
+            if is_number_byte(c) {
+                return Error(typed_input_issue(s, d, start, InvalidNumber))
+            }
+            break
+        }
+        let digit: u64 = int.widen(d0)
+        if value >= 922337203685477580 && (value > 922337203685477580 || digit > last_digit) {
+            return Error(typed_input_issue(s, d, start, InvalidNumber))
+        }
+        value = int.wrapping_add(int.wrapping_mul(value, 10), digit)
+        i += 1
+    }
+    d.pos = i
+    Ok(
+        if negative {
+            int.wrapping_neg(value)
+        } else {
+            value
+        },
+    )
+}
+
 fn read_small_unsigned(s: String, limit: u64, mut d: ReadTyped) -> Result[u64, TypedError] {
     let start = d.pos
-    let first = at(s, start)
+    let data = string.as_bytes(s)
+    let end = list.len(data)
+    let first = if start < end {
+        data[start]
+    } else {
+        0u8
+    }
     if !int.is_ascii_digit(first) {
         let issue = if first == b'-' {
             InvalidNumber
@@ -1233,22 +1982,34 @@ fn read_small_unsigned(s: String, limit: u64, mut d: ReadTyped) -> Result[u64, T
         }
         return Error(typed_input_issue(s, d, start, issue))
     }
-    let data = string.as_bytes(s)
-    let end = list.len(data)
     let mut i = start + 1
+    if first == b'0' {
+        if i < end && is_number_byte(data[i]) {
+            return Error(typed_input_issue(s, d, start, InvalidNumber))
+        }
+        d.pos = i
+        return Ok(0)
+    }
     let mut value: u64 = int.widen(first - b'0')
+    if limit >= 1000000000 && int.wrapping_sub(end, i) >= 8 && int.is_ascii_digit(data[i + 7]) {
+        let w: u64 = list.word_le(data, i)
+        if is_eight_digits(w) {
+            value = int.wrapping_add(int.wrapping_mul(value, 100000000), parse_eight_digits(w))
+            i += 8
+        }
+    }
     while i < end {
         let c = data[i]
-        if !int.is_ascii_digit(c) {
+        let d0 = int.wrapping_sub(c, b'0')
+        if d0 >= 10 {
             if is_number_byte(c) {
                 return Error(typed_input_issue(s, d, start, InvalidNumber))
             }
             break
         }
-        let digit: u64 = int.widen(c - b'0')
-        // Each previous prefix fits u32, so this arithmetic fits u64.
+        let digit: u64 = int.widen(d0)
         value = int.wrapping_add(int.wrapping_mul(value, 10), digit)
-        if first == b'0' || value > limit {
+        if value > limit {
             return Error(typed_input_issue(s, d, start, InvalidNumber))
         }
         i += 1
@@ -1257,72 +2018,78 @@ fn read_small_unsigned(s: String, limit: u64, mut d: ReadTyped) -> Result[u64, T
     Ok(value)
 }
 
-fn put_integer(
-    s: String,
-    op: u8,
-    spelling: String,
-    start: u64,
-    d: ReadTyped,
-    mut out: Bytes,
-) -> Result[(), TypedError] {
-    if !canonical_decimal(spelling) {
-        return Error(typed_input_issue(s, d, start, InvalidNumber))
+fn read_small_signed(s: String, max_pos: u64, mut d: ReadTyped) -> Result[u64, TypedError] {
+    let start = d.pos
+    let data = string.as_bytes(s)
+    let end = list.len(data)
+    if start >= end {
+        return Error(typed_input_issue(s, d, start, ExpectedValue))
     }
-    match op {
-        6 => {
-            let n = read_integer_value(
-                s,
-                (int.parse(spelling) : Result[u64, ParseError]),
-                start,
-                d,
-            )?
-            codec.put_u64(mut out, n)
-        },
-        7 => {
-            let n = read_integer_value(s, (int.parse(spelling) : Result[i8, ParseError]), start, d)?
-            codec.put_i8(mut out, n)
-        },
-        8 => {
-            let n = read_integer_value(
-                s,
-                (int.parse(spelling) : Result[i16, ParseError]),
-                start,
-                d,
-            )?
-            codec.put_i16(mut out, n)
-        },
-        9 => {
-            let n = read_integer_value(
-                s,
-                (int.parse(spelling) : Result[i32, ParseError]),
-                start,
-                d,
-            )?
-            codec.put_i32(mut out, n)
-        },
-        _ => {
-            let n = read_integer_value(
-                s,
-                (int.parse(spelling) : Result[i64, ParseError]),
-                start,
-                d,
-            )?
-            codec.put_i64(mut out, n)
-        },
+    let b0 = data[start]
+    let negative = b0 == b'-'
+    let mut i = if negative {
+        start + 1
+    } else {
+        start
     }
-    Ok(())
-}
-
-fn read_integer_value[T](
-    s: String,
-    take parsed: Result[T, ParseError],
-    start: u64,
-    d: ReadTyped,
-) -> Result[T, TypedError] {
-    match take parsed {
-        Ok(take n) => Ok(take n),
-        Error(_) => Error(typed_input_issue(s, d, start, InvalidNumber)),
+    let first = if i < end {
+        data[i]
+    } else {
+        0u8
     }
+    if !int.is_ascii_digit(first) {
+        let issue = if negative {
+            InvalidNumber
+        } else {
+            ExpectedValue
+        }
+        return Error(typed_input_issue(s, d, start, issue))
+    }
+    i += 1
+    if first == b'0' {
+        if negative || (i < end && is_number_byte(data[i])) {
+            return Error(typed_input_issue(s, d, start, InvalidNumber))
+        }
+        d.pos = i
+        return Ok(0)
+    }
+    let limit = if negative {
+        int.wrapping_add(max_pos, 1)
+    } else {
+        max_pos
+    }
+    let mut value: u64 = int.widen(first - b'0')
+    if limit >= 1000000000 && int.wrapping_sub(end, i) >= 8 && int.is_ascii_digit(data[i + 7]) {
+        let w: u64 = list.word_le(data, i)
+        if is_eight_digits(w) {
+            value = int.wrapping_add(int.wrapping_mul(value, 100000000), parse_eight_digits(w))
+            i += 8
+        }
+    }
+    while i < end {
+        let c = data[i]
+        let d0 = int.wrapping_sub(c, b'0')
+        if d0 >= 10 {
+            if is_number_byte(c) {
+                return Error(typed_input_issue(s, d, start, InvalidNumber))
+            }
+            break
+        }
+        let digit: u64 = int.widen(d0)
+        value = int.wrapping_add(int.wrapping_mul(value, 10), digit)
+        if value > limit {
+            return Error(typed_input_issue(s, d, start, InvalidNumber))
+        }
+        i += 1
+    }
+    d.pos = i
+    Ok(
+        if negative {
+            int.wrapping_neg(value)
+        } else {
+            value
+        },
+    )
 }
 
 fn read_float(
