@@ -29,6 +29,9 @@ fn list_literal(
             let offset = constant(mut l, i)
             let a = address(mut l, ir.ValueBase(addr), [ir.Byte(offset)])
             emit(mut l, ir.Store(address: a, value: values[i][0]))
+        } else if data_schema.list_dword(el) {
+            let a = part_address(mut l, addr, 4 * i, 4)
+            emit(mut l, ir.Store(address: a, value: values[i][0]))
         } else {
             for k in 0u64 .. size {
                 store_word(mut l, addr, ir.narrow(i * size + k), values[i][k])
@@ -574,7 +577,7 @@ fn inline_home(
         return Ok(Some(src))
     }
     if has_view_ptr_root(m, c, mut l.program, x) && can_view_ptr_place(m, c, mut l, x) {
-        if let Some(p) = view_ptr_place(m, c, mut l, x)? && !p.byte {
+        if let Some(p) = view_ptr_place(m, c, mut l, x)? && p.packed == types.NO_TYPE {
             let at = spot(mut l, p, 0)
             let src = value(mut l)
             emit(mut l, ir.Locate(result: src, address: at))
@@ -583,7 +586,7 @@ fn inline_home(
     }
     if let Some(root) = borrow_root(m, c, x) {
         if can_borrow_place(m, c, mut l, x, root) {
-            if let Some(p) = borrow_place(m, c, mut l, x, root)? && !p.byte {
+            if let Some(p) = borrow_place(m, c, mut l, x, root)? && p.packed == types.NO_TYPE {
                 let at = spot(mut l, p, 0)
                 let src = value(mut l)
                 emit(mut l, ir.Locate(result: src, address: at))
@@ -1107,6 +1110,23 @@ fn write_copies(
         fill_bytes_at(mut l, first, count, x[0])
         return
     }
+    if layout.stride == 4 {
+        let mask = constant(mut l, 4294967295)
+        let low = wrap(mut l, ir.BitAnd, x[0], mask)
+        let repeat = constant(mut l, 4294967297)
+        let pair = wrap(mut l, ir.Mul, low, repeat)
+        let size = constant(mut l, 4)
+        let length = wrap(mut l, ir.Mul, count, size)
+        let (end, left) = fill_words_at(mut l, first, length, pair)
+        let tail = block(mut l, 0)
+        let done = block(mut l, 0)
+        branch(mut l, left, tail, done)
+        l.cur = Some(tail)
+        store_element(mut l, end, el, x, 0)
+        jump0(mut l, done)
+        l.cur = Some(done)
+        return
+    }
     if layout.stride == 8 && list.len(x) == 1 {
         let size = constant(mut l, 8)
         let length = wrap(mut l, ir.Mul, count, size)
@@ -1565,7 +1585,7 @@ fn column_place(
         return Ok(None)
     }
     let (at, off) = column_row(m, c, mut l, row, k, ptr, idx)
-    Ok(Some(Place(local: p.local, at: Some(at), offset: off, byte: false)))
+    Ok(Some(Place(local: p.local, at: Some(at), offset: off, packed: types.NO_TYPE)))
 }
 
 // Full 64 by 64 product as (high, low), lowered to hardware mul / umulh+mul.
@@ -1698,6 +1718,33 @@ fn local_words(mut l: Lower, local: u64, first: u64, count: u64) -> List[ir.Valu
     out
 }
 
+fn packed_element(t: u32) -> u32 {
+    if t == types.U8 || data_schema.list_dword(t) {
+        t
+    } else {
+        types.NO_TYPE
+    }
+}
+
+fn packed_address(mut l: Lower, addr: ir.ValueId, t: u32) -> ir.AddressId {
+    if t == types.U8 {
+        return byte_at(mut l, addr)
+    }
+    let lane = ir.Lane(offset: 0, width: 4, signed: t == types.I32)
+    address(mut l, ir.ValueBase(addr), [lane])
+}
+
+fn store_element(mut l: Lower, ptr: ir.ValueId, el: u32, xs: List[ir.ValueId], first: u64) {
+    if packed_element(el) != types.NO_TYPE {
+        let a = packed_address(mut l, ptr, el)
+        emit(mut l, ir.Store(address: a, value: xs[first]))
+    } else {
+        for k in first .. list.len(xs) {
+            store_word(mut l, ptr, ir.narrow(k - first), xs[k])
+        }
+    }
+}
+
 // The value of a list element of type `t` at `addr`.
 fn element(
     m: source.syntax.Module,
@@ -1706,8 +1753,8 @@ fn element(
     t: u32,
     addr: ir.ValueId,
 ) -> List[ir.ValueId] {
-    if t == types.U8 {
-        let a = byte_at(mut l, addr)
+    if packed_element(t) != types.NO_TYPE {
+        let a = packed_address(mut l, addr, t)
         return [load(mut l, a)]
     }
     let mut out: List[ir.ValueId] = ir.empty_list()
@@ -2127,7 +2174,7 @@ fn can_borrow_place(
         }
         Index(base: b, index: i, ..) => {
             if option.is_some(static_constant(m, c, mut l.program, b))
-                || type_at(c, x) == types.U8
+                || packed_element(type_at(c, x)) != types.NO_TYPE
                 || expr_may_modify_local(m, c, i, root, mut l.program) {
                 return false
             }
@@ -2165,7 +2212,12 @@ fn borrow_place(
         ) if md == source.syntax.VIEW => borrow_place(m, c, mut l, o, root),
         Name(
             ..,
-        ) => Ok(Some(Place(local: int.widen(c.target[at]), at: None, offset: 0, byte: false))),
+        ) => Ok(Some(Place(
+            local: int.widen(c.target[at]),
+            at: None,
+            offset: 0,
+            packed: types.NO_TYPE,
+        ))),
         Field(base: b, ..) => {
             if let Some((h, k)) = held_field(m, c, x) {
                 return borrow_held(m, c, mut l, h, k, root)
@@ -2174,7 +2226,7 @@ fn borrow_place(
                 return Ok(None)
             }
             let k = offset_of(m, c, type_at(c, b), int.widen(c.target[at]))
-            Ok(Some(Place(local: p.local, at: p.at, offset: p.offset + k, byte: false)))
+            Ok(Some(Place(local: p.local, at: p.at, offset: p.offset + k, packed: types.NO_TYPE)))
         }
         Index(base: b, index: i, ..) => {
             let array = held_base(c, type_at(c, b))
@@ -2194,8 +2246,13 @@ fn borrow_place(
                 if l.cur == None {
                     return Ok(None)
                 }
-                let addr = inline_element(mut l, base, idx, element_size(m, c, el), n)
-                return Ok(Some(Place(local: p.local, at: Some(addr), offset: 0, byte: false)))
+                let addr = inline_element(mut l, base, idx, inline_stride(m, c, el), n)
+                return Ok(Some(Place(
+                    local: p.local,
+                    at: Some(addr),
+                    offset: 0,
+                    packed: types.NO_TYPE,
+                )))
             }
             let column = column_of(m, c, b)
             let holder = match column {
@@ -2217,7 +2274,7 @@ fn borrow_place(
             if l.cur == None {
                 return Ok(None)
             }
-            Ok(Some(Place(local: root, at: Some(addr), offset: offset, byte: false)))
+            Ok(Some(Place(local: root, at: Some(addr), offset: offset, packed: types.NO_TYPE)))
         }
         _ => Error(outside(m, x)),
     }
@@ -2237,7 +2294,7 @@ fn place(
             local: int.widen(c.target[int.widen(x.index)]),
             at: None,
             offset: 0,
-            byte: false,
+            packed: types.NO_TYPE,
         ))),
         Field(base: b, ..) => {
             let Some(base) = place(m, c, mut l, b)? else {
@@ -2252,7 +2309,7 @@ fn place(
                 return Ok(Some(resource_place(m, c, mut l, p, bt, k)))
             }
             let k = offset_of(m, c, bt, int.widen(c.target[int.widen(x.index)]))
-            Ok(Some(Place(local: p.local, at: p.at, offset: p.offset + k, byte: false)))
+            Ok(Some(Place(local: p.local, at: p.at, offset: p.offset + k, packed: types.NO_TYPE)))
         }
         Index(base: b, index: i, ..) => {
             if let Some((rows, row, k)) = column_of(m, c, b) {
@@ -2273,12 +2330,16 @@ fn place(
                 if l.cur == None {
                     return Ok(None)
                 }
-                let at = inline_element(mut l, base, idx, element_size(m, c, el), n)
+                let at = inline_element(mut l, base, idx, inline_stride(m, c, el), n)
                 return Ok(Some(Place(
                     local: p.local,
                     at: Some(at),
                     offset: 0,
-                    byte: el == types.U8,
+                    packed: if el == types.U8 {
+                        el
+                    } else {
+                        types.NO_TYPE
+                    },
                 )))
             }
             let a = spot(mut l, p, 0)
@@ -2289,7 +2350,7 @@ fn place(
             }
             let ty = type_at(c, x)
             let at = indexed_address(mut l, ptr, idx, element_size(m, c, ty))
-            Ok(Some(Place(local: p.local, at: Some(at), offset: 0, byte: ty == types.U8)))
+            Ok(Some(Place(local: p.local, at: Some(at), offset: 0, packed: packed_element(ty))))
         }
         _ => Error(outside(m, x)),
     }
@@ -2302,7 +2363,7 @@ fn unboxed_place(c: check.Checked, mut l: Lower, p: Place, t: u32) -> (Place, u3
     while let types.BoxOf(inner) = c.tys[int.widen(held)] {
         let slot = spot(mut l, at, 0)
         let ptr = load(mut l, slot)
-        at = Place(local: at.local, at: Some(ptr), offset: 0, byte: false)
+        at = Place(local: at.local, at: Some(ptr), offset: 0, packed: types.NO_TYPE)
         held = inner
     }
     (at, held)
@@ -2316,8 +2377,8 @@ fn outside(m: source.syntax.Module, x: source.syntax.ExprId) -> String {
 fn spot(mut l: Lower, p: Place, j: u64) -> ir.AddressId {
     match p.at {
         None => home(mut l, p.local, p.offset + j),
-        Some(at) => if p.byte {
-            byte_at(mut l, at)
+        Some(at) => if p.packed != types.NO_TYPE {
+            packed_address(mut l, at, p.packed)
         } else {
             address(mut l, ir.ValueBase(at), [ir.Field(ir.narrow(p.offset + j))])
         },
@@ -2774,7 +2835,7 @@ fn lower_prefetch(
     let Some((el, n)) = types.inline_parts(c.tys, raw_t) else {
         return Ok(Some(ir.empty_list()))
     }
-    let stride = element_size(m, c, el)
+    let stride = inline_stride(m, c, el)
     let mut base_opt: Option[ir.ValueId] = None
     let mut idx = ir.ValueId(id: 0)
     let fixed = local_field(m, c, target)

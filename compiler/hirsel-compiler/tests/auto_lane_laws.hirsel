@@ -136,19 +136,23 @@ fn auto_vector_shapes() {
     let addition = lane_image(sum)
     let below = lane_image(count)
     let edge: List[u64] = [0u64, 2147483647, 2147483648, 4294967295]
-    for n in [0u64, 1u64, 2u64, 3u64, 4u64, 7u64, 8u64, 15u64, 1003u64] {
+    for n in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 15u64, 1003u64] {
         let mut heap: List[u64] = [HEAP + 16, n]
         let mut total = 0u64
         for i in 0u64 .. n {
             let x = edge[(i + 3) % 4]
             total += x
-            list.push(mut heap, x)
+            if i % 2 == 0 {
+                list.push(mut heap, x)
+            } else {
+                heap[2 + i / 2] |= x << 32
+            }
         }
         assert(lane_result(addition, heap, [HEAP]) == total & LOW32)
         for limit in edge {
             let mut want = 0u64
             for i in 0u64 .. n {
-                if heap[i + 2] < limit {
+                if edge[(i + 3) % 4] < limit {
                     want += 1
                 }
             }
@@ -168,6 +172,9 @@ fn auto_vector_shapes() {
     let pick = lane_image(choice)
     assert(lane_result(pick, [], [1, 2, 3]) == 3)
     assert(lane_result(pick, [], [4, 2, 3]) == 2)
+    check_compact_reads()
+    check_list_loans()
+    compact_list_values()
     check_lane_folds(bodies)
     check_lane_stores(bodies)
     check_scalar_loops()
@@ -229,7 +236,7 @@ fn check_lane_stores(bodies: List[ir.Body]) {
     for (i, want) in [(2u64, 4294967293u64), (3u64, 9u64), (9u64, 0u64)] {
         let b = auto_body(bodies[i])
         if i == 2 {
-            assert(packs(b, machine.PackMulEvenU32) == 2)
+            assert(packs(b, machine.PackMulI32) == 2)
         }
         let mut stores = 0u64
         for inst in b.insts {
@@ -239,7 +246,12 @@ fn check_lane_stores(bodies: List[ir.Body]) {
         }
         assert(stores == 2)
         let link = lane_image(b)
-        for n in [0u64, 1u64, 1000u64, 1003u64] {
+        let width = if i == 2 {
+            4u64
+        } else {
+            8u64
+        }
+        for n in [0u64, 1u64, 3u64, 5u64, 7u64, 15u64, 1000u64, 1003u64] {
             let mut c = cpu(
                 link.image,
                 [HEAP + 8, buffer, n],
@@ -250,14 +262,14 @@ fn check_lane_stores(bodies: List[ir.Body]) {
                 STACK_WORDS,
             )
             for k in 0u64 .. n {
-                store_at(mut c, buffer + k * 8, 8, LOW32)
+                store_at(mut c, buffer + k * width, width, LOW32)
             }
             assert(returned(execute_cpu(mut c))[1] == 0)
             for k in 0u64 .. n {
-                assert(load_at(c, buffer + k * 8, 8) == want)
+                assert(load_at(c, buffer + k * width, width) == want)
             }
             assert(load_at(c, buffer - 8, 8) == 0xA5A5A5A5A5A5A5A5)
-            assert(load_at(c, buffer + n * 8, 8) == 0xA5A5A5A5A5A5A5A5)
+            assert(load_at(c, buffer + n * width, 4) == 0xA5A5A5A5)
         }
     }
 }
@@ -352,4 +364,242 @@ fn count_below_vector_loop_avoids_pack_scratch_copy() {
         ,
     )
     assert(ran.result == Some([121224]) && ran.leaked == 0)
+}
+
+fn check_compact_reads() {
+    let bodies = cost_bodies(
+        #|fn unsigned(xs: List[u32]) -> u64 {
+        #|    for x in xs { return int.widen(x) }
+        #|    0
+        #|}
+        #|fn signed(xs: List[i32]) -> i64 {
+        #|    for x in xs { return int.widen(x) }
+        #|    0
+        #|}
+        #|fn bits(xs: List[f32]) -> u32 {
+        #|    for x in xs { return float.to_bits32(x) }
+        #|    0
+        #|}
+        #|fn put(mut xs: List[f32], x: f32) {
+        #|    for i in 0u64 .. list.len(xs) { xs[i] = x }
+        #|}
+        #|
+        ,
+    )
+    let unsigned = lane_image(auto_body(bodies[0]))
+    let signed = lane_image(auto_body(bodies[1]))
+    let bits = lane_image(auto_body(bodies[2]))
+    let put = lane_image(auto_body(bodies[3]))
+    let ptr = STACK_TOP - 1020
+    let edges: List[u64] = [0, 1, 0x7f800001, 0x7fc12345, 0x80000000, 0xffffffff]
+    for x in edges {
+        let heap: List[u64] = [HEAP + 20, 1, (x << 32) | 0xabc123, ALL]
+        assert(lane_result(unsigned, heap, [HEAP]) == x)
+        assert(lane_result(bits, heap, [HEAP]) == x)
+        let want = if x < 0x80000000 {
+            x
+        } else {
+            x | 0xffffffff00000000
+        }
+        assert(lane_result(signed, heap, [HEAP]) == want)
+        let mut state = cpu(
+            put.image,
+            [HEAP + 8, ptr, 1],
+            [],
+            put.starts[0],
+            [HEAP, x],
+            1000,
+            STACK_WORDS,
+        )
+        assert(returned(execute_cpu(mut state))[1] == 0)
+        assert(load_at(state, ptr, 4) == x)
+        assert(load_at(state, ptr - 4, 4) == 0xa5a5a5a5 && load_at(state, ptr + 4, 4) == 0xa5a5a5a5)
+    }
+}
+
+fn overwrite_list_word(mut x: i32) {
+    x = -2147483648i32
+}
+
+fn compact_past_end() -> u32 {
+    let a: List[u32] = [7, 9, 11]
+    list.slice(a, 1, 3)[2]
+}
+
+fn compact_tail(a: Inline[u32, 5]) -> View[List[u32]] in a {
+    list.slice(inline.as_list(a), 1, 5)
+}
+
+fn compact_list_values() {
+    let source: Inline[u32, 5] = [9, 8, 7, 6, 0xffffffff]
+    let tail = compact_tail(source)
+    assert(tail[0] == 8 && tail[3] == 0xffffffff)
+    assert(list.slice(tail, 1, 4) == [7, 6, 0xffffffff])
+    let ran = rn_run_object(
+        #|fn main() -> i64 {
+        #|    let mut xs: List[i32] = [-1, -2, -3]
+        #|    let ys = clone(xs)
+        #|    list.push(mut xs, -4)
+        #|    let zs = [take xs, take ys]
+        #|    int.widen(zs[0][3]) + int.widen(zs[1][1]) + 13
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([7]) && ran.leaked == 0)
+    let mut room: List[u32] = list.new()
+    let Ok(Error(cap)) = (
+        bound bytes 23 {
+            list.try_reserve(mut room, 5)
+        }
+    ) else {
+        fail("five dwords fit in 23 bytes")
+    }
+    assert(cap.requested == 24 && cap.available == 23 && list.capacity(room) == 0)
+    let Ok(Ok(())) = (
+        bound bytes 24 {
+            list.try_reserve(mut room, 5)
+        }
+    ) else {
+        fail("five dwords refused in 24 bytes")
+    }
+    assert(list.capacity(room) == 5)
+    let Ok(Error(take faults)) = isolate(compact_past_end) else {
+        fail("missing slice failure")
+    }
+    let mut bounds = 0u64
+    for fault in faults {
+        let Bounds = fault.kind else {
+            fail("wrong slice failure")
+        }
+        bounds += 1
+    }
+    assert(bounds == 1)
+    for n in [0u64, 1u64, 3u64, 5u64, 7u64, 15u64, 1003u64] {
+        let mut xs: List[u32] = list.new()
+        list.fill(mut xs, n, 0x89abcdefu32)
+        list.push(mut xs, 0xffffffffu32)
+        for i in 0u64 .. n {
+            assert(xs[i] == 0x89abcdefu32)
+            xs[i] = int.truncate(n - i)
+        }
+        let top: u64 = int.widen(xs[n])
+        assert(top == 4294967295 && list.pop(mut xs) == Some(0xffffffffu32))
+        let original = clone(xs)
+        std.list.sort(
+            mut xs,
+            fn(a: u32, b: u32) -> Order {
+                order.compare(a, b)
+            },
+        )
+        for i in 0u64 .. n {
+            assert(xs[i] == int.truncate(i + 1) && original[i] == int.truncate(n - i))
+        }
+        let mut radix = clone(original)
+        list.sort_ordered(mut radix)
+        assert(radix == xs)
+        list.truncate(mut xs, 0)
+        assert(list.pop(mut xs) == None)
+    }
+    let mut a: List[i32] = [-1, 2, -3, 4, -5]
+    overwrite_list_word(mut a[1])
+    let wide: i64 = int.widen(a[1])
+    assert(wide == -2147483648 && a[0] == -1 && a[2] == -3)
+    assert(list.set(mut a, 1, -2) == -2147483648)
+    std.list.insert(mut a, 2, 31)
+    assert(std.list.remove(mut a, 2) == 31)
+    assert(std.list.swap_remove(mut a, 0) == -1)
+    assert(a == [-5, -2, -3, 4])
+    list.copy_within(mut a, 0, 1, 3)
+    assert(a == [-5, -5, -2, -3])
+    list.fill_slice(mut a, 1, 3, -9)
+    assert(a == [-5, -9, -9, -9])
+    let mut arr: Inline[i32, 5] = [8, -6, 4, -2, 0]
+    inline.swap(mut arr, 0, 4)
+    list.copy_from_slice(mut a, 1, list.slice(list.slice(inline.as_list(arr), 1, 5), 1, 4))
+    assert(a == [-5, 4, -2, 8])
+    let mut keys: Map[List[i32], u64] = map.new()
+    map.insert(mut keys, clone(a), 73)
+    assert(option.copied(map.get(keys, [-5, 4, -2, 8])) == Some(73))
+    let vals: List[u32] = [0x80000000, 1, 0x7fc12345, 0x7f800001, 0x3fc00000]
+    let mut floats: List[f32] = list.new()
+    for bits in vals {
+        list.push(mut floats, float.from_bits32(bits))
+    }
+    let fs = clone(floats)
+    for i in 0u64 .. list.len(vals) {
+        let expected = if i == 2 || i == 3 {
+            0x7fc00000u32
+        } else {
+            vals[i]
+        }
+        assert(float.to_bits32(fs[i]) == expected)
+    }
+    assert(float.eq(fs[4] + fs[4], 3.0f32))
+    let v: Simd[u32, 4] = list.lanes(vals, 1)
+    list.put_lanes(mut room, v, 3)
+    list.append(mut room, vals)
+    list.set_lanes(mut room, 3, v)
+    assert(room == [1, 0x7fc12345, 0x7f800001, 1, 0x7fc12345, 0x7f800001, 0x3fc00000, 0x3fc00000])
+}
+
+fn check_list_loans() {
+    let manifest =
+        #|pkg_v1.Package(
+        #|    name: "local/loans", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+        #|    sources: [("main.hirsel", "main"), ("native.hirsel", "native")], dependencies: [],
+        #|    program: Some(Program(grants: Some([Tasks, Foreign("local/loans@1/main/Host")]))),
+        #|    foreign: Some([("native", Native(symbols: "s_", archives: []))]),
+        #|)
+        #|
+    let program =
+        #|pub opaque type Host {}
+        #|pub fn main(t: Tasks, f: Foreign[Host]) -> Result[(), Exit] waits {
+        #|    let a: List[u32] = [1, 2, 3]
+        #|    let mut b: List[i32] = [-1, -2, -3]
+        #|    let mut c: List[f32] = [0.0, -0.0, 1.0]
+        #|    native.edit(f, a, mut b, mut c)
+        #|    assert(b == [-1, 2, -3])
+        #|    Ok(())
+        #|}
+        #|
+    let mut raw: Bytes = []
+    capture_record(mut raw, "hirsel.hdata", manifest)
+    capture_record(mut raw, "main.hirsel", program)
+    capture_record(
+        mut raw,
+        "native.hirsel",
+        "pub fn edit(f: Foreign[main.Host], a: List[u32], mut b: List[i32], mut c: List[f32])\n",
+    )
+    let input = result.unwrap(check.member_input(raw, ".", b""))
+    let mut next = check.source_reads(false)
+    let mut m = result
+        .unwrap(check.read_member(input, 1048576, check.source_reads(false), mut next))
+    let entry = result.unwrap(check.member_entry(input, m, false))
+    let mut c = match check.check_entry(mut m, Some(take entry)) {
+        Ok(take checked) => take checked,
+        Error(r) => fail(r.message),
+    }
+    result.unwrap(check.bind_worker_threads(mut c, input))
+    let bodies = result.unwrap(native.bodies(m, c, member.X86_64Linux))
+    let edit = view bodies[wf_fn_index(m, "edit")]
+    wf_verify_direct(edit)
+    assert(calls_runtime(edit, "task_foreign_call") && !calls_runtime(edit, "map_alloc"))
+    assert(has_const(edit, 0x7fc00000))
+    let mut floats = false
+    for step in edit.steps {
+        if let ir.Lane(width: 4, signed: false, ..) = step {
+            floats = true
+        }
+    }
+    assert(floats)
+    let mut differences = false
+    for i in list.len(c.signatures) .. list.len(bodies) {
+        for step in bodies[i].steps {
+            if let ir.Lane(width: 4, signed: true, ..) = step {
+                differences = true
+            }
+        }
+    }
+    assert(differences)
 }

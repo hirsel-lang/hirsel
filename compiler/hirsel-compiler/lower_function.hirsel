@@ -723,9 +723,6 @@ fn loan_width(e: u32) -> u64 {
     if e == types.U16 || e == types.I16 {
         return 2
     }
-    if e == types.U32 || e == types.I32 || e == types.F32 {
-        return 4
-    }
     if e == types.I8 {
         return 1
     }
@@ -777,9 +774,7 @@ fn loan_pack(mut l: Lower, data: ir.ValueId, len: ir.ValueId, width: u64) -> ir.
     loop_close(mut l, head, exit, i)
     let mask = constant(
         mut l,
-        if width == 4 {
-            4294967295u64
-        } else if width == 2 {
+        if width == 2 {
             65535u64
         } else {
             255u64
@@ -834,18 +829,29 @@ fn one_nan(mut l: Lower, v: ir.ValueId, wide: bool) -> ir.ValueId {
     select(mut l, is_nan, nan, v)
 }
 
-// FFI-5: each NaN the callee left in an exclusive f64 loan of `len` words at `data`.
-fn loan_nans(mut l: Lower, data: ir.ValueId, len: ir.ValueId) {
+fn loan_nans(mut l: Lower, data: ir.ValueId, len: ir.ValueId, wide: bool) {
     let (head, exit, j) = loop_open(mut l, len)
-    let at = word_at(mut l, data, j)
-    let word = read_word(mut l, at, 0)
-    let v = one_nan(mut l, word, true)
-    store_word(mut l, at, 0, v)
+    let stride = constant(
+        mut l,
+        if wide {
+            8u64
+        } else {
+            4u64
+        },
+    )
+    let offset = wrap(mut l, ir.Mul, j, stride)
+    let ptr = wrap(mut l, ir.Add, data, offset)
+    let a = if wide {
+        part_address(mut l, ptr, 0, 8)
+    } else {
+        packed_address(mut l, ptr, types.F32)
+    }
+    let word = load(mut l, a)
+    let v = one_nan(mut l, word, wide)
+    emit(mut l, ir.Store(address: a, value: v))
     loop_close(mut l, head, exit, j)
 }
 
-// Writes the packed elements of `buf` back to the `len` words at `data`; f32 NaNs become
-// SEM-2's one NaN.
 fn loan_unpack(
     mut l: Lower,
     buf: ir.ValueId,
@@ -853,14 +859,11 @@ fn loan_unpack(
     len: ir.ValueId,
     width: u64,
     signed: bool,
-    float: bool,
 ) {
     let per_log = constant(mut l, log2_small(8 / width))
     let mask = constant(
         mut l,
-        if width == 4 {
-            4294967295u64
-        } else if width == 2 {
+        if width == 2 {
             65535u64
         } else {
             255u64
@@ -877,9 +880,6 @@ fn loan_unpack(
     let word = read_word(mut l, from, 0)
     let moved = binary_op(mut l, ir.Shr, types.U64, word, shift)
     let mut v = wrap(mut l, ir.BitAnd, moved, mask)
-    if float {
-        v = one_nan(mut l, v, false)
-    }
     if signed {
         let flipped = wrap(mut l, ir.BitXor, v, sign)
         v = wrap(mut l, ir.Sub, flipped, sign)
@@ -959,12 +959,9 @@ fn foreign_body(
             2
         },
     )
-    // (buffer, list data, length, width, signed, writable, f32)
-    let mut packed: List[
-        (ir.ValueId, ir.ValueId, ir.ValueId, u64, bool, bool, bool),
-    ] = ir.empty_list()
-    // Exclusive f64 loans, in place: (list data, length)
-    let mut wide: List[(ir.ValueId, ir.ValueId)] = ir.empty_list()
+    // (buffer, list data, length, width, signed, writable)
+    let mut packed: List[(ir.ValueId, ir.ValueId, ir.ValueId, u64, bool, bool)] = ir.empty_list()
+    let mut floats: List[(ir.ValueId, ir.ValueId, bool)] = ir.empty_list()
     let mut next = first
     let mut word = fixed
     for k in 0u64 .. n {
@@ -1001,8 +998,8 @@ fn foreign_body(
                 let present = compare(mut l, ir.Ne, types.U64, data, zero)
                 let pointer = select(mut l, present, data, rows)
                 store_word(mut l, rows, row, pointer)
-                if e == types.F64 && sig.modes[k] == source.syntax.MUT {
-                    ir.push(mut wide, (data, len))
+                if types.is_float(e) && sig.modes[k] == source.syntax.MUT {
+                    ir.push(mut floats, (data, len, e == types.F64))
                 }
             } else {
                 let buf = loan_pack(mut l, data, len, width)
@@ -1010,15 +1007,7 @@ fn foreign_body(
                 store_word(mut l, rows, row, buf)
                 ir.push(
                     mut packed,
-                    (
-                        buf,
-                        data,
-                        len,
-                        width,
-                        types.is_signed(e),
-                        sig.modes[k] == source.syntax.MUT,
-                        e == types.F32,
-                    ),
+                    (buf, data, len, width, types.is_signed(e), sig.modes[k] == source.syntax.MUT),
                 )
             }
             store_word(mut l, rows, row + 1, len)
@@ -1033,14 +1022,14 @@ fn foreign_body(
     for _ in packed {
         let _ = pop_hold(m, c, mut l)
     }
-    for (buf, data, len, width, signed, writable, float) in packed {
+    for (buf, data, len, width, signed, writable) in packed {
         if writable {
-            loan_unpack(mut l, buf, data, len, width, signed, float)
+            loan_unpack(mut l, buf, data, len, width, signed)
         }
         let _ = runtime1(mut l, "free", buf, 0, false)
     }
-    for (data, len) in wide {
-        loan_nans(mut l, data, len)
+    for (data, len, wide) in floats {
+        loan_nans(mut l, data, len, wide)
     }
     let r = sig.result
     let result: List[ir.ValueId] = if r == types.UNIT {
