@@ -1807,6 +1807,153 @@ fn write_symbols[T: byte_array, R: byte_array](
     done
 }
 
+fn build_length_table(codes: View[Inline[u8, 1408]], mut lengths: Inline[u8, 65536]) noalloc {
+    for sym in 0u64 .. 8 {
+        let cl: u32 = inline.word_le(codes, int.wrapping_add(257, sym) << 2)
+        let entry: u64 = int.widen(cl)
+        let packed: u32 = int.truncate((entry & 0xffff) | ((entry >> 16) << 20))
+        inline.set_word_le(mut lengths, sym << 2, packed)
+    }
+    let mut pos: u64 = 8
+    let mut sym: u64 = 8
+    for lextra in 1u64 .. 6 {
+        let span = 1u64 << lextra
+        for _ in 0u64 .. 4 {
+            let cl: u32 = inline.word_le(codes, int.wrapping_add(257, sym) << 2)
+            let entry: u64 = int.widen(cl)
+            let llen = entry >> 16
+            let total = int.wrapping_add(llen, lextra)
+            let step = 1u64 << (llen & 15)
+            let mut packed = (entry & 0xffff) | (total << 20)
+            for _ in 0u64 .. span {
+                let word: u32 = int.truncate(packed)
+                inline.set_word_le(mut lengths, pos << 2, word)
+                packed = int.wrapping_add(packed, step)
+                pos = int.wrapping_add(pos, 1)
+            }
+            sym = int.wrapping_add(sym, 1)
+        }
+    }
+    let cl285: u32 = inline.word_le(codes, 285 << 2)
+    let entry285: u64 = int.widen(cl285)
+    let packed285: u32 = int.truncate((entry285 & 0xffff) | ((entry285 >> 16) << 20))
+    inline.set_word_le(mut lengths, 255 << 2, packed285)
+}
+
+fn write_symbols_fast_lengths(
+    literals: Inline[u8, 16736],
+    records: Inline[u8, 32928],
+    codes: View[Inline[u8, 1408]],
+    lengths: View[Inline[u8, 65536]],
+    literal_len: u64,
+    record_len: u64,
+    mut held_word: u64,
+    mut held_bits: u64,
+    mut held_read: u64,
+    mut held_literal: u64,
+    mut held_stop: u64,
+    mut out: Bytes,
+) -> bool {
+    let mut word = held_word
+    let mut bits = held_bits
+    let mut read = held_read
+    let mut from = held_literal
+    let mut stop = held_stop
+    let mut pos = list.len(out)
+    let mut filled = pos
+    let cap = list.capacity(out)
+    if pos + 8 > filled && filled < cap {
+        let add = smaller(cap - filled, 16384)
+        let _ = list.fill_within(mut out, add, 0u8)
+        filled += add
+    }
+    let mut done = false
+    while true {
+        while from < stop {
+            if bits > 48 {
+                if int.wrapping_add(pos, 8) <= filled {
+                    list.set_word_le(mut out, pos, word)
+                    pos = int.wrapping_add(pos, bits >> 3)
+                    word >>= bits & 56
+                    bits &= 7
+                } else {
+                    let (p2, f2, w2, b2) = drain_slow(mut out, pos, filled, word, bits)
+                    pos = p2
+                    filled = f2
+                    word = w2
+                    bits = b2
+                    if bits > 48 {
+                        break
+                    }
+                }
+            }
+            let near: u16 = inline.word_le(literals, from)
+            let literal: u64 = int.widen(near & 255)
+            let c: u32 = inline.word_le(codes, literal << 2)
+            let entry: u64 = int.widen(c)
+            word |= (entry & 0xffff) << (bits & 63)
+            bits = int.wrapping_add(bits, entry >> 16)
+            from = int.wrapping_add(from, 1)
+        }
+        if bits > 15 {
+            if int.wrapping_add(pos, 8) <= filled {
+                list.set_word_le(mut out, pos, word)
+                pos = int.wrapping_add(pos, bits >> 3)
+                word >>= bits & 56
+                bits &= 7
+            } else {
+                let (p2, f2, w2, b2) = drain_slow(mut out, pos, filled, word, bits)
+                pos = p2
+                filled = f2
+                word = w2
+                bits = b2
+                if bits > 15 {
+                    break
+                }
+            }
+        }
+        if read == record_len {
+            let c: u32 = inline.word_le(codes, 256 << 2)
+            let entry: u64 = int.widen(c)
+            word |= (entry & 0xffff) << (bits & 63)
+            bits = int.wrapping_add(bits, entry >> 16)
+            done = true
+            break
+        }
+        let packed: u32 = inline.word_le(records, read << 2)
+        let record: u64 = int.widen(packed)
+        if record >> 23 != FILLER {
+            let short = (record >> 15) & 255
+            let near = record & 0x7fff
+            let cl: u32 = inline.word_le(lengths, short << 2)
+            let entry: u64 = int.widen(cl)
+            word |= (entry & 0xfffff) << (bits & 63)
+            bits = int.wrapping_add(bits, entry >> 20)
+            let code = distance_code(near)
+            let cd: u32 = inline.word_le(codes, int.wrapping_add(DISTANCES, code & 31) << 2)
+            let far: u64 = int.widen(cd)
+            let mut dbits = far & 0xffff
+            let mut dlen = far >> 16
+            if code > 3 {
+                let extra = int.wrapping_sub(code >> 1, 1)
+                dbits |= (near & int.wrapping_sub(1u64 << (extra & 15), 1)) << (dlen & 15)
+                dlen = int.wrapping_add(dlen, extra)
+            }
+            word |= dbits << (bits & 63)
+            bits = int.wrapping_add(bits, dlen)
+        }
+        read = int.wrapping_add(read, 1)
+        stop = int.wrapping_add(from, run_after(records, read, record_len, literal_len - from))
+    }
+    list.truncate(mut out, pos)
+    held_word = word
+    held_bits = bits
+    held_read = read
+    held_literal = from
+    held_stop = stop
+    done
+}
+
 // The literals before record read, or the rest past the last record.
 fn run_after[R: byte_array](records: R, read: u64, record_len: u64, rest: u64) -> u64 noalloc {
     if read == record_len {

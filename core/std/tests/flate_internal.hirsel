@@ -67,3 +67,330 @@ fn distance_code_boundary_roundtrip() {
         }
     }
 }
+
+fn check_length_table_against_pack(codes: View[Inline[u8, 1408]]) {
+    let mut lengths: Inline[u8, 65536] = [0; 65536]
+    build_length_table(codes, mut lengths)
+    let pack = bytebuf.as_bytes(ENC_LEN_PACK)
+    for short in 0u64 .. 256 {
+        let length: u64 = int.widen(pack[short])
+        let cl: u32 = inline.word_le(codes, int.wrapping_add(257, length & 31) << 2)
+        let entry: u64 = int.widen(cl)
+        let llen = entry >> 16
+        let lextra = length >> 5
+        let lbits = (entry & 0xffff)
+            | ((short & int.wrapping_sub(1u64 << (lextra & 7), 1)) << (llen & 15))
+        let total = int.wrapping_add(llen, lextra)
+        assert(lbits < (1u64 << 20))
+        assert(total <= 20)
+        let got: u32 = inline.word_le(lengths, short << 2)
+        let got_u64: u64 = int.widen(got)
+        assert((got_u64 & 0xfffff) == lbits)
+        assert((got_u64 >> 20) == total)
+    }
+    for i in 1024u64 .. 1056 {
+        assert(lengths[i] == 0)
+    }
+}
+
+@test
+fn fast_length_table_all_256_fixed_and_dynamic() {
+    let mut fixed_codes: Inline[u8, 1408] = [0; 1408]
+    copy_fixed_codes(mut fixed_codes)
+    check_length_table_against_pack(view fixed_codes)
+
+    let mut dyn_lengths = list.filled(SYMBOLS, 0u8)
+    for s in 0u64 .. 256 {
+        dyn_lengths[s] = 9u8
+    }
+    dyn_lengths[256] = 10u8
+    for i in 0u64 .. 29 {
+        let w: u8 = if i < 6 {
+            7u8
+        } else if i < 14 {
+            8u8
+        } else if i < 22 {
+            11u8
+        } else if i < 27 {
+            14u8
+        } else {
+            15u8
+        }
+        dyn_lengths[257 + i] = w
+    }
+    let mut counts: Inline[u8, 704] = [0; 704]
+    for s in 0u64 .. 286 {
+        let w: u64 = int.widen(dyn_lengths[s])
+        let wt: u16 = if w <= 7 {
+            128u16
+        } else if w == 8 {
+            64u16
+        } else if w == 9 {
+            32u16
+        } else if w == 10 {
+            16u16
+        } else if w == 11 {
+            8u16
+        } else if w == 14 {
+            2u16
+        } else {
+            1u16
+        }
+        inline.set_word_le(mut counts, s << 1, wt)
+    }
+    let mut e = encoder(Raw(), option.unwrap(checked_level(1)))
+    let mut sorted: Inline[u8, 1160] = [0; 1160]
+    let mut weights: Inline[u8, 1160] = [0; 1160]
+    let _ = build_lengths(mut e, counts, mut sorted, mut weights, 0, 288, 15)
+    let mut dyn_codes: Inline[u8, 1408] = [0; 1408]
+    assign_codes_into(e.lengths, mut dyn_codes, 0, 288)
+    check_length_table_against_pack(view dyn_codes)
+}
+
+fn make_match_heavy_input(repeats: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(repeats * 40)
+    let seed = pseudo_noise(0x123456789abcdef0u64, 32)
+    list.append(mut out, seed)
+    for i in 0u64 .. repeats {
+        let mlen = 3 + (i % 256)
+        let base_off = list.len(out)
+        if mlen <= 32 {
+            list.append(mut out, list.slice(seed, 0, mlen))
+        } else {
+            let mut rem = mlen
+            while rem > 0 {
+                let take_n = smaller(rem, 32)
+                list.append(mut out, list.slice(seed, 0, take_n))
+                rem -= take_n
+            }
+        }
+        list.push(mut out, int.truncate((i * 37 + base_off) & 255))
+        list.push(mut out, int.truncate((i * 73 + 11) & 255))
+    }
+    take out
+}
+
+@test
+fn fast_length_writer_matches_generic_all_lengths() {
+    let plain = make_match_heavy_input(1600)
+    let mut codes: Inline[u8, 1408] = [0; 1408]
+    copy_fixed_codes(mut codes)
+    let mut lengths: Inline[u8, 65536] = [0; 65536]
+    build_length_table(view codes, mut lengths)
+
+    let mut literals: Inline[u8, 16736] = [0; 16736]
+    let mut records: Inline[u8, 32928] = [0; 32928]
+    for i in 0u64 .. 1024 {
+        literals[i] = int.truncate(i & 255)
+    }
+    for i in 0u64 .. 1024 {
+        let short = i & 255
+        let near = (i * 31) & 0x7fff
+        let lit_run: u64 = if i < 1024 {
+            1
+        } else {
+            0
+        }
+        let rec: u32 = int.truncate((lit_run << 23) | (short << 15) | near)
+        inline.set_word_le(mut records, i << 2, rec)
+    }
+
+    let mut out_slow: Bytes = list.with_capacity(65536)
+    let mut w1: u64 = 0
+    let mut b1: u64 = 0
+    let mut r1: u64 = 0
+    let mut l1: u64 = 0
+    let mut s1: u64 = 1
+    let d1 = write_symbols(
+        literals,
+        records,
+        view codes,
+        1024,
+        1024,
+        mut w1,
+        mut b1,
+        mut r1,
+        mut l1,
+        mut s1,
+        mut out_slow,
+    )
+    assert(d1)
+
+    let mut out_fast: Bytes = list.with_capacity(65536)
+    let mut w2: u64 = 0
+    let mut b2: u64 = 0
+    let mut r2: u64 = 0
+    let mut l2: u64 = 0
+    let mut s2: u64 = 1
+    let d2 = write_symbols_fast_lengths(
+        literals,
+        records,
+        view codes,
+        view lengths,
+        1024,
+        1024,
+        mut w2,
+        mut b2,
+        mut r2,
+        mut l2,
+        mut s2,
+        mut out_fast,
+    )
+    assert(d2)
+    assert(out_fast == out_slow)
+    assert(w2 == w1 && b2 == b1 && r2 == r1 && l2 == l1 && s2 == s1)
+
+    let lvl1 = option.unwrap(checked_level(1))
+    let mut wire: Bytes = list.new()
+    encode(mut wire, Raw(), plain, lvl1)
+    let mut decoded: Bytes = list.new()
+    result.unwrap(decode(mut decoded, Raw(), wire, list.len(plain)))
+    assert(decoded == plain)
+}
+
+fn encode_one_byte_out_checked(fmt: Format, plain: Bytes, level: Level) -> (Bytes, bool) {
+    let mut e = encoder(fmt, level)
+    let mut out: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(1)
+    let n = list.len(plain)
+    let mut at: u64 = 0
+    let mut saw_fast = false
+    while at < n {
+        list.clear(mut chunk)
+        let step = encode_step(mut e, mut chunk, plain, at, n)
+        at += step.consumed
+        if use_fast_lengths(e) {
+            saw_fast = true
+        }
+        list.append(mut out, chunk)
+    }
+    while true {
+        list.clear(mut chunk)
+        let step = finish_step(mut e, mut chunk)
+        if use_fast_lengths(e) {
+            saw_fast = true
+        }
+        list.append(mut out, chunk)
+        if let Done() = step.stop {
+            break
+        }
+    }
+    (take out, saw_fast)
+}
+
+@test
+fn fast_length_split_drain_one_byte_suspension() {
+    let plain = make_match_heavy_input(2200)
+    let lvl1 = option.unwrap(checked_level(1))
+    let formats: Inline[Format, 3] = [Raw(), Zlib(), Gzip()]
+    for fmt in formats {
+        let mut full_wire: Bytes = list.new()
+        encode(mut full_wire, fmt, plain, lvl1)
+        let (split_wire, saw_fast) = encode_one_byte_out_checked(fmt, plain, lvl1)
+        assert(saw_fast)
+        assert(split_wire == full_wire)
+        let mut decoded: Bytes = list.new()
+        result.unwrap(decode(mut decoded, fmt, split_wire, list.len(plain)))
+        assert(decoded == plain)
+    }
+}
+
+@test
+fn fast_length_reset_unfinished_l1_to_l6() {
+    let l1_big = make_match_heavy_input(2200)
+    let l6_plain = make_match_heavy_input(900)
+    let lvl1 = option.unwrap(checked_level(1))
+    let lvl6 = option.unwrap(checked_level(6))
+
+    let mut fresh_l6: Bytes = list.new()
+    encode(mut fresh_l6, Zlib(), l6_plain, lvl6)
+
+    // Case 1: unfinished L1 with fill > history (clear-table reset) suspended mid-Symbols.
+    let mut e1 = encoder(Raw(), lvl1)
+    let mut tiny: Bytes = list.with_capacity(1)
+    let mut at: u64 = 0
+    let n1 = list.len(l1_big)
+    while at < n1 {
+        list.clear(mut tiny)
+        let step = encode_step(mut e1, mut tiny, l1_big, at, n1)
+        at += step.consumed
+    }
+    list.clear(mut tiny)
+    let _ = finish_step(mut e1, mut tiny)
+    assert(use_fast_lengths(e1))
+    assert(e1.fill > e1.shape.history)
+    reset(mut e1, Zlib(), lvl6)
+    let mut reused1: Bytes = list.with_capacity(list.len(l6_plain) + 1024)
+    let s1 = encode_step(mut e1, mut reused1, l6_plain, 0, list.len(l6_plain))
+    let f1 = finish_step(mut e1, mut reused1)
+    assert(s1.consumed == list.len(l6_plain) && f1.stop == Done())
+    assert(reused1 == fresh_l6)
+
+    // Case 2: unfinished L1 with fill <= history (origin-advance fast reset) after filling links.
+    let mut l1_short_matches: Bytes = list.with_capacity(24000)
+    let pat = pseudo_noise(0xfeedface12345678u64, 16)
+    let sep = pseudo_noise(0x9e3779b97f4a7c15u64, 2800)
+    list.append(mut l1_short_matches, pat)
+    for i in 0u64 .. 1400 {
+        list.append(mut l1_short_matches, list.slice(pat, 0, 10))
+        list.push(mut l1_short_matches, sep[i * 2])
+        list.push(mut l1_short_matches, sep[i * 2 + 1])
+    }
+    let mut e2 = encoder(Raw(), lvl1)
+    let mut buf: Bytes = list.with_capacity(1)
+    let _ = encode_step(mut e2, mut buf, l1_short_matches, 0, list.len(l1_short_matches))
+    let _ = finish_step(mut e2, mut buf)
+    assert(use_fast_lengths(e2))
+    assert(e2.fill <= e2.shape.history)
+    reset(mut e2, Zlib(), lvl6)
+    let mut reused2: Bytes = list.with_capacity(list.len(l6_plain) + 1024)
+    let s2 = encode_step(mut e2, mut reused2, l6_plain, 0, list.len(l6_plain))
+    let f2 = finish_step(mut e2, mut reused2)
+    assert(s2.consumed == list.len(l6_plain) && f2.stop == Done())
+    assert(reused2 == fresh_l6)
+}
+
+@test
+fn fast_length_sparse_l1_and_compact_control() {
+    let sparse = make_match_heavy_input(200)
+    let lvl1 = option.unwrap(checked_level(1))
+    let mut e = encoder(Raw(), lvl1)
+    let mut out: Bytes = list.with_capacity(list.len(sparse) + 1024)
+    let s = encode_step(mut e, mut out, sparse, 0, list.len(sparse))
+    let f = finish_step(mut e, mut out)
+    assert(s.consumed == list.len(sparse) && f.stop == Done())
+    assert(e.record_len < FAST_LENGTH_RECORDS)
+    match e.tables {
+        Full(_, t) => {
+            for i in 0u64 .. 1024 {
+                assert(t.links[i] == 0)
+            }
+        },
+        _ => assert(false),
+    }
+    let mut decoded: Bytes = list.new()
+    result.unwrap(decode(mut decoded, Raw(), out, list.len(sparse)))
+    assert(decoded == sparse)
+
+    // Compact level 1 control: never touches fast_lengths path and roundtrips cleanly.
+    let big = make_match_heavy_input(1600)
+    let mut ce = compact_encoder(Gzip(), lvl1)
+    let mut cwire: Bytes = list.with_capacity(list.len(big) + 1024)
+    let mut at: u64 = 0
+    let nb = list.len(big)
+    while at < nb {
+        list.reserve(mut cwire, 64)
+        let st = encode_step(mut ce, mut cwire, big, at, nb)
+        at += st.consumed
+    }
+    while true {
+        list.reserve(mut cwire, 64)
+        let st = finish_step(mut ce, mut cwire)
+        if let Done() = st.stop {
+            break
+        }
+    }
+    let mut cdec: Bytes = list.new()
+    result.unwrap(decode(mut cdec, Gzip(), cwire, nb))
+    assert(cdec == big)
+}
