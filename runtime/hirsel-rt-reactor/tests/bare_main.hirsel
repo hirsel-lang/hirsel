@@ -30,12 +30,17 @@ pub fn hirsel_core_shutdown(r: u64) noalloc {
 pub fn hirsel_core_layout_laws() noalloc {
     hirsel_core_assert_eq(bytes[ReactorQueue], 16, 102)
     hirsel_core_assert_eq(bytes[ReactorSlot], 128, 103)
-    hirsel_core_assert_eq(bytes[Reactor], 1536, 104)
+    hirsel_core_assert_eq(bytes[Reactor], 1544, 104)
     hirsel_core_assert_eq(rt.offset_of(Reactor, ring_fd), 120, 105)
     hirsel_core_assert_eq(rt.offset_of(Reactor, backend), 176, 106)
     hirsel_core_assert_eq(rt.offset_of(Reactor, generation), 224, 107)
     hirsel_core_assert_eq(rt.offset_of(Reactor, ctl_scratch), 256, 108)
     hirsel_core_assert_eq(rt.offset_of(Reactor, fallback_errno), 456, 109)
+    hirsel_core_assert_eq(
+        rt.offset_of(Reactor, timer_bitmap),
+        rt.offset_of(Reactor, timer_wheel) + 512,
+        114,
+    )
     let spans = [
         rt.offset_of(Reactor, sq_entries),
         120,
@@ -121,6 +126,8 @@ pub fn hirsel_core_layout_laws() noalloc {
         8,
         rt.offset_of(Reactor, timer_wheel),
         512,
+        rt.offset_of(Reactor, timer_bitmap),
+        8,
         rt.offset_of(Reactor, darwin_user_wake),
         8,
         rt.offset_of(Reactor, darwin_fifo_watch),
@@ -132,7 +139,7 @@ pub fn hirsel_core_layout_laws() noalloc {
         rt.offset_of(Reactor, darwin_changes),
         480,
     ]
-    let count = 47
+    let count = 48
     let base = rt.ptr(spans)
     let mut covered = 0
     let mut i = 0
@@ -155,9 +162,324 @@ pub fn hirsel_core_layout_laws() noalloc {
 }
 
 @private_kernel
+fn timer_assert_oracle(tr: u64) noalloc {
+    let rr = rt.borrow(Reactor, tr)
+    let wheel = tr + rt.offset_of(Reactor, timer_wheel)
+    let mut want_bitmap = 0
+    let mut want_min = 0
+    let mut i = 0
+    while i < 64 {
+        let head_addr = wheel + i * 8
+        let mut walk = rt.load64(head_addr)
+        if walk != 0 {
+            want_bitmap = want_bitmap | (1 << i)
+        }
+        let mut prev_link = head_addr
+        let mut last_due = 0
+        while walk != 0 {
+            let slot = rt.borrow(ReactorSlot, walk)
+            hirsel_core_assert_eq(slot.state, 4, 170)
+            hirsel_core_assert_eq(slot.previous, prev_link, 171)
+            let due = slot.auxiliary
+            hirsel_core_assert_eq((due >> 20) & 63, i, 172)
+            hirsel_core_assert_eq(rt.u64(due >= last_due), 1, 173)
+            last_due = due
+            if want_min == 0 || due < want_min {
+                want_min = due
+            }
+            prev_link = walk + rt.offset_of(ReactorSlot, next)
+            walk = slot.next
+        }
+        i = i + 1
+    }
+    hirsel_core_assert_eq(rr.timer_bitmap, want_bitmap, 174)
+    hirsel_core_assert_eq(rr.armed_timerfd_ns, want_min, 175)
+}
+
+@private_kernel
+fn timer_drain(tr: u64, out: u64) noalloc {
+    let mut more = 1
+    while more != 0 {
+        let got = hirsel_core_ok(c.hirsel_core_reactor_turn(tr, out, 16, 0), 176)
+        if got == 0 {
+            more = 0
+        }
+    }
+}
+
+@private_kernel
+fn timer_div_check(val: u64, want_sec: u64, want_ns: u64) noalloc {
+    let sec = val / 1000000000
+    let ns = val - sec * 1000000000
+    hirsel_core_assert_eq(sec, want_sec, 177)
+    hirsel_core_assert_eq(ns, want_ns, 178)
+}
+
+@private_kernel
+pub fn hirsel_core_timer_laws(scratch: u64, mode: u64) noalloc {
+    // 1. Exact 64-bit unsigned division boundaries (ns -> sec, subsec ns).
+    timer_div_check(0, 0, 0)
+    timer_div_check(1, 0, 1)
+    timer_div_check(999999999, 0, 999999999)
+    timer_div_check(1000000000, 1, 0)
+    timer_div_check(1000000001, 1, 1)
+    timer_div_check(17179869183999999999, 17179869183, 999999999)
+    timer_div_check(0x7fffffffffffffff, 9223372036, 854775807)
+    timer_div_check(0x8000000000000000, 9223372036, 854775808)
+    timer_div_check(0xffffffffffffffff, 18446744073, 709551615)
+
+    let tr = scratch
+    let out = scratch + 32768
+    let toks = scratch + 49152
+    hirsel_core_assert_eq(c.hirsel_core_reactor_init(tr, 128, mode, 16), 0, 179)
+    timer_assert_oracle(tr)
+
+    // 2. timer_spec boundary arming (max valid deadline & overflow rejection).
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 9000, 0x8000000000000000), 0 - 22, 180)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 9001, 0x7fffffffffffffff), 0, 181)
+    let spec = tr + rt.offset_of(Reactor, timer_spec)
+    hirsel_core_assert_eq(rt.load64(spec + 16), 9223372036, 182)
+    hirsel_core_assert_eq(rt.load64(spec + 24), 854775807, 183)
+    timer_assert_oracle(tr)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 9001), 0, 184)
+    hirsel_core_assert_eq(rt.load64(spec + 16), 0, 185)
+    hirsel_core_assert_eq(rt.load64(spec + 24), 0, 186)
+    timer_assert_oracle(tr)
+    timer_drain(tr, out)
+
+    // 3. Multi-revolution rotated bitscan trap: spoke 62 (rev 0), spoke 63 (rev 2), spoke 0 (rev 1).
+    let now0 = hirsel_core_ok(c.hirsel_core_reactor_now(tr), 187)
+    let b0 = (((now0 >> 20) + 100000) & 0xffffffffffffffc0) + 62
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 1, b0 << 20), 0, 188)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 2, (b0 + 1 + 128) << 20), 0, 189)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 3, (b0 + 2 + 64) << 20), 0, 190)
+    timer_assert_oracle(tr)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 1), 0, 191)
+    hirsel_core_assert_eq(rt.borrow(Reactor, tr).armed_timerfd_ns, (b0 + 2 + 64) << 20, 192)
+    timer_assert_oracle(tr)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 3), 0, 193)
+    hirsel_core_assert_eq(rt.borrow(Reactor, tr).armed_timerfd_ns, (b0 + 1 + 128) << 20, 194)
+    timer_assert_oracle(tr)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 2), 0, 195)
+    timer_assert_oracle(tr)
+    timer_drain(tr, out)
+
+    // 4. All 64 spokes with wrap-around, multi-rev same-spoke, and duplicate deadlines.
+    let mut k = 0
+    while k < 64 {
+        let due = ((b0 + 1 + k) << 20) + k
+        hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 100 + k, due), 0, 196)
+        k = k + 1
+    }
+    hirsel_core_assert_eq(rt.borrow(Reactor, tr).timer_bitmap, 0xffffffffffffffff, 197)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 200, ((b0 + 1) << 20)), 0, 198)
+    hirsel_core_assert_eq(
+        c.hirsel_core_reactor_deadline(tr, 201, ((b0 + 1 + 64) << 20) + 7),
+        0,
+        199,
+    )
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 202, ((b0 + 1) << 20)), 0, 200)
+    timer_assert_oracle(tr)
+    // Cancel duplicate head, then second head, then multi-rev tail in spoke 63.
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 200), 0, 201)
+    timer_assert_oracle(tr)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 202), 0, 202)
+    timer_assert_oracle(tr)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 201), 0, 203)
+    timer_assert_oracle(tr)
+    k = 0
+    while k < 64 {
+        hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 100 + k), 0, 204)
+        timer_assert_oracle(tr)
+        k = k + 1
+    }
+    hirsel_core_assert_eq(rt.borrow(Reactor, tr).timer_bitmap, 0, 205)
+    timer_drain(tr, out)
+
+    // 5. Randomized 256-op insert / cancel / direct 1-arg unschedule+program stress.
+    let mut seed = 0x9e3779b97f4a7c15
+    let mut active = 0
+    let mut next_tok = 1000
+    let mut step = 0
+    while step < 256 {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        let do_insert = active == 0 || (active < 48 && (seed & 1) == 0)
+        if do_insert {
+            let spoke_off = (seed >> 8) & 63
+            let rev = (seed >> 14) & 3
+            let sub = (seed >> 16) & 0xfff
+            let due = ((b0 + spoke_off + rev * 64) << 20) + sub
+            hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, next_tok, due), 0, 206)
+            rt.store64(toks + active * 8, next_tok)
+            active = active + 1
+            next_tok = next_tok + 1
+        } else {
+            let mut idx = (seed >> 8) & 63
+            while idx >= active {
+                idx = idx - active
+            }
+            let tok = rt.load64(toks + idx * 8)
+            active = active - 1
+            rt.store64(toks + idx * 8, rt.load64(toks + active * 8))
+            if (seed & 6) == 6 {
+                // Exercise public 1-arg hirsel_core_reactor_unschedule(s) + program(tr).
+                let s = c.hirsel_core_reactor_find(tr, tok)
+                hirsel_core_assert_eq(rt.u64(s != 0), 1, 207)
+                c_void.hirsel_core_reactor_unschedule(s)
+                c_void.hirsel_core_reactor_ready(tr, s, 0 - 125)
+                hirsel_core_assert_eq(c.hirsel_core_reactor_program(tr), 0, 208)
+            } else {
+                hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, tok), 0, 209)
+            }
+            timer_drain(tr, out)
+        }
+        timer_assert_oracle(tr)
+        step = step + 1
+    }
+    while active != 0 {
+        active = active - 1
+        let tok = rt.load64(toks + active * 8)
+        hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, tok), 0, 210)
+        timer_drain(tr, out)
+        timer_assert_oracle(tr)
+    }
+    hirsel_core_assert_eq(rt.borrow(Reactor, tr).timer_bitmap, 0, 211)
+
+    // 6. Real expiration with surviving same-spoke far-revolution timer.
+    let now1 = hirsel_core_ok(c.hirsel_core_reactor_now(tr), 212)
+    let near_due = now1 + 1000000
+    let same_spoke_far = near_due + (64 << 20)
+    let very_far = near_due + 30000000000
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 5001, near_due), 0, 213)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 5002, same_spoke_far), 0, 214)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_deadline(tr, 5003, very_far), 0, 215)
+    timer_assert_oracle(tr)
+    let mut fired = 0
+    while fired == 0 {
+        let got = hirsel_core_ok(c.hirsel_core_reactor_turn(tr, out, 4, 1), 216)
+        let mut j = 0
+        while j < got {
+            hirsel_core_assert_eq(rt.load64(out + j * 40), 5001, 217)
+            hirsel_core_assert_eq(rt.load64(out + j * 40 + 8), 0, 218)
+            fired = 1
+            j = j + 1
+        }
+    }
+    let same_spoke = (near_due >> 20) & 63
+    hirsel_core_assert_eq((rt.borrow(Reactor, tr).timer_bitmap >> same_spoke) & 1, 1, 219)
+    hirsel_core_assert_eq(rt.borrow(Reactor, tr).armed_timerfd_ns, same_spoke_far, 220)
+    timer_assert_oracle(tr)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 5002), 0, 221)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_cancel(tr, 5003), 0, 222)
+    timer_drain(tr, out)
+    timer_assert_oracle(tr)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_stop(tr), 0, 223)
+    while c.hirsel_core_reactor_pending(tr) != 0 {
+        let _ = hirsel_core_ok(c.hirsel_core_reactor_turn(tr, out, 8, 1), 224)
+    }
+    hirsel_core_assert_eq(c.hirsel_core_reactor_destroy(tr), 0, 225)
+}
+
+@private_kernel
+pub fn hirsel_core_uring_flush_laws(scratch: u64) noalloc {
+    let ur = scratch
+    let out = scratch + 32768
+    let cqe = scratch + 36864
+    hirsel_core_assert_eq(c.hirsel_core_reactor_init(ur, 8, 1, 16), 0, 226)
+    let rr = rt.borrow(Reactor, ur)
+    let sq = rr.sq_ring
+    let cq = rr.cq_ring
+    let sq_head_ptr = sq + rt.u64(rr.sq_off_head)
+    let sq_tail_ptr = sq + rt.u64(rr.sq_off_tail)
+    let cq_head_ptr = cq + rt.u64(rr.cq_off_head)
+    let cq_tail_ptr = cq + rt.u64(rr.cq_off_tail)
+
+    // 1. Empty non-blocking flush succeeds with 0 SQEs.
+    hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 0), 0, 227)
+
+    // 2. Single-syscall submit+wait for a NOP SQE.
+    let base_sub = rr.submitted
+    hirsel_core_assert_eq(
+        c.hirsel_core_reactor_sqe(ur, 0, 0, 0, 0, 0, 0, 0x8000000000000001, 0, 0, 0),
+        0,
+        228,
+    )
+    hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 1), 0, 229)
+    hirsel_core_assert_eq(
+        rt.atomic_load32(sq_head_ptr, Acquire),
+        rt.atomic_load32(sq_tail_ptr, Relaxed),
+        230,
+    )
+    hirsel_core_assert_eq(
+        rt.u64(rt.atomic_load32(cq_head_ptr, Relaxed) != rt.atomic_load32(cq_tail_ptr, Acquire)),
+        1,
+        231,
+    )
+
+    // 3. Ready-CQE bypass with 0 SQEs (must not block).
+    hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 1), 0, 232)
+
+    // 4. Ready-CQE bypass with pending SQE (submits SQE without blocking).
+    hirsel_core_assert_eq(
+        c.hirsel_core_reactor_sqe(ur, 0, 0, 0, 0, 0, 0, 0x8000000000000002, 0, 0, 0),
+        0,
+        233,
+    )
+    hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 1), 0, 234)
+    hirsel_core_assert_eq(
+        rt.atomic_load32(sq_head_ptr, Acquire),
+        rt.atomic_load32(sq_tail_ptr, Relaxed),
+        235,
+    )
+
+    // Reap both NOP CQEs (spin briefly if second NOP is completing).
+    let mut got_nops = 0
+    let mut seen_nops = 0
+    while got_nops < 2 {
+        let rc = c.hirsel_core_reactor_cqe(ur, cqe)
+        if rc == 1 {
+            let tok = rt.load64(cqe)
+            if tok == 0x8000000000000001 {
+                seen_nops = seen_nops | 1
+                got_nops = got_nops + 1
+            } else if tok == 0x8000000000000002 {
+                seen_nops = seen_nops | 2
+                got_nops = got_nops + 1
+            } else {
+                hirsel_core_assert_eq(0, 1, 236)
+            }
+        } else {
+            hirsel_core_assert_eq(rc, 0, 237)
+            hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 1), 0, 238)
+        }
+    }
+    hirsel_core_assert_eq(seen_nops, 3, 239)
+    hirsel_core_assert_eq(rr.submitted, base_sub, 240)
+
+    // 5. Stop and drain all in-flight work -> submitted == 0 -> blocking flush returns -EINVAL (-22).
+    hirsel_core_assert_eq(c.hirsel_core_reactor_stop(ur), 0, 241)
+    while rr.submitted != 0 {
+        let _ = hirsel_core_ok(c.hirsel_core_reactor_turn(ur, out, 8, 1), 242)
+    }
+    hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 1), 0 - 22, 243)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 0), 0, 244)
+
+    // 6. Destroyed ring -> flush returns -EBADF (-9).
+    hirsel_core_assert_eq(c.hirsel_core_reactor_destroy(ur), 0, 245)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 0), 0 - 9, 246)
+    hirsel_core_assert_eq(c.hirsel_core_reactor_flush(ur, 1), 0 - 9, 247)
+}
+
+@private_kernel
 pub fn hirsel_core_test_run(mode: u64) noalloc {
     hirsel_core_layout_laws()
     let r = hirsel_core_ok(c.hirsel_core_host_mmap(0, 131072, 3, 34, 0 - 1, 0), 98)
+    hirsel_core_timer_laws(r + 65536, mode)
+    if mode == 1 {
+        hirsel_core_uring_flush_laws(r + 65536)
+    }
     hirsel_core_assert_eq(c.hirsel_core_reactor_init(r, 16, mode, 3), 0, 99)
     hirsel_core_assert_eq(rt.load64(r + 176), mode, 100)
     let p = r + 9216
