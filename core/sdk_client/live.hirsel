@@ -6,7 +6,9 @@ const MAX_INBOUND: u64 = 1u64 << 32
 
 const MAX_OUTBOUND: u64 = 1u64 << 63
 
-type Stage: key = Dormant | Resolving | Upgrading | Streaming | Stopping
+const CLOSE_DRAIN_US: u64 = 10000
+
+type Stage: key = Dormant | Resolving | Upgrading | Streaming | Draining | Stopping
 
 pub opaque type WebSocket {
     address: std.websocket.Endpoint,
@@ -106,6 +108,39 @@ fn stop(mut socket: WebSocket) -> Io {
     Shutdown(socket.attempt)
 }
 
+fn drain_close[T](mut socket: WebSocket, mut d: Session[T], now_us: u64) -> Io {
+    let id = socket.attempt
+    loop {
+        let event = incoming(
+            mut socket.decoder,
+            socket.input,
+            mut socket.cursor,
+            kernel.receive_limit(d.state),
+        )
+        match event {
+            PeerClosed(code, _) => {
+                lost(mut d, id, code, true, now_us)
+                return stop(mut socket)
+            },
+            NeedInput => {
+                if now_us >= socket.deadline {
+                    break
+                }
+                list.clear(mut socket.input)
+                socket.cursor = 0
+                socket.reading = true
+                return Transfer(id, true, false)
+            },
+            LocalClose(_) => break,
+            Payload(_) | AnswerPing(_) => {},
+        }
+    }
+    lost(mut d, id, 1006, false, now_us)
+    stop(mut socket)
+}
+
+/// A failed flush can leave a peer Close readable. Service read-only Transfer
+/// until Shutdown, reporting read EOF as UnexpectedEof.
 pub fn failed[T](
     mut socket: WebSocket,
     mut d: Session[T],
@@ -116,12 +151,25 @@ pub fn failed[T](
     if attempt != socket.attempt || socket.stage == Dormant || socket.stage == Stopping {
         return Idle
     }
-    let peer = socket.stage == Streaming
-    if !peer {
-        socket.failure = Some(take reason)
-    }
+    let writing = !list.is_empty(output(socket))
     socket.output = writes(MAX_OUTBOUND)
-    lost(mut d, attempt, 1006, peer, now_us)
+    if socket.stage == Streaming || socket.stage == Draining {
+        let drain = socket.stage == Streaming
+            && writing
+            && match reason {
+                UnexpectedEof => false,
+                _ => true,
+            }
+        socket.stage = Draining
+        socket.deadline = if drain {
+            int.saturating_add(now_us, CLOSE_DRAIN_US)
+        } else {
+            now_us
+        }
+        return drain_close(mut socket, mut d, now_us)
+    }
+    socket.failure = Some(take reason)
+    lost(mut d, attempt, 1006, false, now_us)
     stop(mut socket)
 }
 
@@ -222,6 +270,9 @@ pub fn poll[T](
         socket.decoder = std.websocket.decoder(Client, MAX_INBOUND)
     }
     wall_time(mut d, wall_ms)
+    if socket.stage == Draining {
+        return drain_close(mut socket, mut d, now_us)
+    }
     wake(mut d, now_us)
     loop {
         let id = socket.attempt
@@ -318,6 +369,11 @@ pub fn delay_us[T](socket: WebSocket, d: Session[T], now_us: u64, limit: u64) ->
     let delay = wait_us(d, now_us, limit)
     match socket.stage {
         Resolving | Upgrading => order.min(delay, int.saturating_sub(socket.deadline, now_us)),
+        Draining => if socket.reading {
+            order.min(limit, int.saturating_sub(socket.deadline, now_us))
+        } else {
+            0
+        },
         Streaming => if kernel.can_receive(d.state) {
             delay
         } else {
