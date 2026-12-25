@@ -184,17 +184,6 @@ fn copy_name(dst: u64, p: u64, n: u64) noalloc {
     rt.store8(dst + n, 0)
 }
 
-@private_kernel
-fn refuse_text(p: u64, n: u64) noalloc {
-    let mut i = 0
-    while i < n {
-        // Paths must not write terminal controls.
-        let ch = [if rt.load8(p + i) < 32 || rt.load8(p + i) == 127 { 63 } else { rt.load8(p + i) }]
-        let written = hirsel_core_host_write(2, rt.ptr(ch), 1)
-        i = i + 1
-    }
-}
-
 // "DirSecretOverlap: Dir "
 const refuse_overlap: Inline[u64,3] = [0x6572636553726944, 0x70616c7265764f74, 0x20726944203a]
 // " contains "
@@ -203,14 +192,6 @@ const refuse_contains: Inline[u64,2] = [0x6e6961746e6f6320, 0x2073]
 const refuse_env: Inline[u64,3] = [0x6572636553766e45, 0x70616c7265764f74, 0x203a]
 // "SecretSource: "
 const refuse_source: Inline[u64,2] = [0x6f53746572636553, 0x203a65637275]
-
-@private_kernel
-fn refuse_line(label: u64, n: u64, p: u64, size: u64) noalloc {
-    refuse_text(label, n)
-    refuse_text(p, size)
-    let end = [10]
-    let written = hirsel_core_host_write(2, rt.ptr(end), 1)
-}
 
 // Pin the source's identity in its row, then compare each Dir root with its
 // directory and every one above it.
@@ -265,9 +246,11 @@ fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
 fn refuse_root(state: u64, i: u64, source: u64, n: u64) noalloc {
     let os = rt.borrow(OsConfig, rt.borrow(TapeRun, state).input)
     let grant = parse_dir_grant(os.directories + 16 * rt.load64(os.parameters + 16 * i + 8))
-    refuse_text(rt.global(refuse_overlap), 22)
-    refuse_text(grant.data, grant.len)
-    refuse_line(rt.global(refuse_contains), 10, source, n)
+    let buf = rt.stack_alloc(512, 8)
+    let label = refuse_text(buf, 0, rt.global(refuse_overlap), 22)
+    let path = refuse_text(buf, label, grant.data, grant.len)
+    let sep = refuse_text(buf, path, rt.global(refuse_contains), 10)
+    refuse_end(buf, sep, source, n)
 }
 
 // Refuse a Dir root that shows the environment as a file to a program with an env source.
@@ -725,19 +708,17 @@ pub fn hirsel_core_publication_receive(ctx: u64, installed: u64, owner: u64, che
         let mut result = denied()
         let t = rt.borrow(TapeRun, core_state(ctx))
         let os = rt.borrow(OsConfig, t.input)
-        if n >= 13 && n <= rt.load64(request + 56) && n + 41 <= os.root_limit - t.charge &&
+        if n >= 13 && n <= rt.load64(request + 56) && t.charge <= os.root_limit && n + 41 <= os.root_limit - t.charge &&
             rt.load64(p) == 0x5049434552524948 && rt.load32(p + 8) == 0x15001100 && rt.load8(p + 12) == 0 {
-            let frame = core_pages(n + 41)
-            if frame != 0 {
-                rt.store64(frame, 25)
-                rt.copy(frame + 8, rt.global(recipe_domain), 25)
-                rt.store64(frame + 33, n)
-                rt.copy(frame + 41, p, n)
-                let digest = rt.stack_alloc(32, 8)
-                hash_parts(0, frame, n + 41, digest)
-                if equal(request + 17, digest, 32) { result = success(1, 0) }
-                release(frame, n + 41)
-            }
+            let prefix = rt.stack_alloc(41, 8)
+            rt.store64(prefix, 25)
+            rt.copy(prefix + 8, rt.global(recipe_domain), 25)
+            rt.store64(prefix + 33, n)
+            let digest = rt.stack_alloc(32, 8)
+            hash_prefix_and_body(prefix, 41, p, n, digest)
+            if equal(request + 17, digest, 32) { result = success(1, 0) }
+            rt.wipe(prefix, 41)
+            rt.wipe(digest, 32)
         }
         result
     }
@@ -751,31 +732,47 @@ pub fn hirsel_core_compiler_verify_image(ctx: u64, compiler: u64, guest: bool, i
     if row != 0 && buffer_valid(image) && rt.load64(image + 8) != 0 {
         let ops = rt.borrow(Binding, row).compiler_ops
         let digest = rt.stack_alloc(32, 8)
-        hash_parts(0, rt.load64(image), rt.load64(image + 8), digest)
+        hash_prefix_and_body(0, 0, rt.load64(image), rt.load64(image + 8), digest)
         if equal(digest, ops + (if guest { 40 } else { 8 }), 32) { result = success(1, 0) }
     }
     result
 }
 
 @private_kernel
-fn hash_parts(prefix: u64, data: u64, len: u64, out: u64) noalloc {
+fn hash_prefix_and_body(prefix: u64, prefix_len: u64, data: u64, len: u64, out: u64) noalloc {
     let h = rt.stack_alloc(32, 8)
     let mut i = 0
     while i < 8 {
         rt.store32(h + 4 * i, rt.load64(rt.global(sha_start) + 8 * i))
         i = i + 1
     }
-    if prefix != 0 { hirsel_core_sha256_blocks(h, prefix, 1) }
-    hirsel_core_sha256_blocks(h, data, len >> 6)
     let tail = rt.stack_alloc(128, 8)
-    let n = len & 63
-    let size = if n < 56 { 64 } else { 128 }
-    let bytes_total = if prefix == 0 { len } else { len + 64 }
-    rt.zero(tail, 128)
-    if n > 0 { rt.copy(tail, data + len - n, n) }
-    rt.store8(tail + n, 128)
-    rt.store32(tail + size - 8, swap(bytes_total >> 29))
-    rt.store32(tail + size - 4, swap((bytes_total << 3) & 0xffffffff))
+    let mut at = 0
+    let mut held = prefix_len & 63
+    if prefix_len >= 64 { hirsel_core_sha256_blocks(h, prefix, prefix_len >> 6) }
+    if held != 0 {
+        rt.copy(tail, prefix + prefix_len - held, held)
+        at = if len < 64 - held { len } else { 64 - held }
+        if at != 0 { rt.copy(tail + held, data, at) }
+        held = held + at
+        if held == 64 {
+            hirsel_core_sha256_blocks(h, tail, 1)
+            held = 0
+        }
+    }
+    let blocks = (len - at) >> 6
+    if blocks != 0 {
+        hirsel_core_sha256_blocks(h, data + at, blocks)
+        at = at + blocks * 64
+    }
+    if at < len {
+        held = len - at
+        rt.copy(tail, data + at, held)
+    }
+    let size = if held < 56 { 64 } else { 128 }
+    rt.zero(tail + held, size - held)
+    rt.store8(tail + held, 128)
+    rt.store64(tail + size - 8, rt.reverse64((prefix_len + len) << 3))
     hirsel_core_sha256_blocks(h, tail, size >> 6)
     i = 0
     while i < 8 {

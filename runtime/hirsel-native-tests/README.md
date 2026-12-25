@@ -72,6 +72,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [contained](../hirsel-rt-contained/README.md) | Build and run the checked guest client and static supervisor with a delegated user systemd unit. |
 | [profile](../hirsel-prof-native/README.md) | Darwin snapshot, CFI, ring laws and live child sampling with perf. |
 | [frames](archive.hirsel) | Build and run the packed module fixture and write its binary output to `$d/frames`. |
+| [bounds](archive.hirsel) | Check guarded module reads, profiler history, capture lengths, refusal writes, recipe hashes, HPROF depths and decimal output with the Linux x86-64 archive. Pass the CLI path. |
 | [native-archive](../README.md) | Run both Linux slab and pool clients, then cross-link the Darwin clients. Pass `"$LIBSYSTEM_TBD"`. |
 | [crash-build](crash.hirsel) | Build the foreign package and provider, keeping the staged directory printed on stderr. |
 | [crash](../hirsel-crash-model/README.md) | Check snapshot recovery through the C ABI and run all 15 laws with a CLI supporting Foreign test grants. |
