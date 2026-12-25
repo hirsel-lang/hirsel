@@ -98,6 +98,16 @@ fn slot_with_callback(
             return alias_type(m, mut c, a, n, unit, type_args(m, args), true)
         }
     }
+    callable_slot(m, mut c, unit, id, false)
+}
+
+fn callable_slot(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    unit: u32,
+    id: source.syntax.TypeId,
+    infer_result: bool,
+) -> Result[u32, Refusal] {
     let FnType(
         scope: s,
         params: r,
@@ -140,6 +150,7 @@ fn slot_with_callback(
         ir.push(mut modes, m.params[i].mode)
     }
     let result = match res {
+        Some(_) if infer_result => types.NO_TYPE,
         Some(x) => callable_result(m, mut c, unit, x)?,
         None => types.UNIT,
     }
@@ -305,21 +316,35 @@ fn callable_shape(
         } else { literal_parameter(m, mut c, p)? }
         unify(m, c, g, mut bound, m.params[low(r) + k].ty, t)
     }
-    if let Some(a) = res {
-        if let Some(w) = written {
-            let t = closure_result_type(m, mut c, w)?
-            unify(m, c, g, mut bound, a, t)
-        } else {
-            // Once the inputs are known, an omitted result without a
-            // contextual type defaults to () just as it does in closure().
-            // Never use that default to invent an omitted parameter type.
-            for i in low(r) .. high(r) {
-                if open(m, g, bound, m.params[i].ty) { return Ok(()) }
-            }
-            unify(m, c, g, mut bound, a, types.UNIT)
-        }
+    if let (Some(a), Some(w)) = (res, written) {
+        let t = closure_result_type(m, mut c, w)?
+        unify(m, c, g, mut bound, a, t)
     }
     Ok(())
+}
+
+fn open_literal_result(
+    m: source.syntax.Module,
+    g: source.syntax.Range,
+    bound: List[u32],
+    id: source.syntax.TypeId,
+    x: source.syntax.ExprId,
+) -> Option[source.syntax.TypeId] {
+    let Closure(params: ps, result: None, ..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    let FnType(params: r, result: Some(a), ..) = source.syntax.type_expr_of(m, id) else {
+        return None
+    }
+    if ps.len != r.len || !open(m, g, bound, a) {
+        return None
+    }
+    for i in low(r) .. high(r) {
+        if open(m, g, bound, m.params[i].ty) {
+            return None
+        }
+    }
+    Some(a)
 }
 
 // A written parameter borrows a scoped record or sum just as it does
@@ -431,12 +456,13 @@ fn closure(
     if (expected == Some(source.syntax.PLAIN) || owning) && sc != source.syntax.PLAIN {
         return Error(refuse(m, t, "LANG-13", ir.cat2("literal does not fit ", text(m, c, ty))))
     }
-    let Some((params, result)) = types.callable_parts(c.tys, ty) else {
+    let Some((params, expected_result)) = types.callable_parts(c.tys, ty) else {
         return Error(refuse(m, t, "LANG-13", "a function literal needs a callable type"))
     }
     if int.widen(ps.len) != list.len(params) {
         return Error(refuse(m, t, "LANG-13", ir.cat4("expected ", ir.int_text(list.len(params)), " parameters, found ", ir.int_text(ps.len))))
     }
+    let mut result = expected_result
     let modes = types.callable_modes(c.tys, ty)
     let written = types.written_modes(c.tys, ty)
     let mut saw_inferred = false
@@ -470,7 +496,9 @@ fn closure(
         if rt != result {
             return Error(refuse(m, t, "LANG-11", ir.cat4("expected ", text(m, c, result), ", found ", text(m, c, rt))))
         }
-    } else { let _ = unborrowed(m, c, t, result)? }
+    } else if result != types.NO_TYPE {
+        let _ = unborrowed(m, c, t, result)?
+    }
     let mark = list.len(c.scope.names)
     let floor = list.len(c.local_ty)
     // The body names outer locals only through the scope, so only the scope's locals
@@ -493,6 +521,16 @@ fn closure(
     let outer_waits = c.waits
     c.waits = waits
     let outer_noalloc = c.noalloc
+    let exits = if result == types.NO_TYPE {
+        return_sites(m, b)
+    } else {
+        ir.empty_list()
+    }
+    for x in exits {
+        if let Return(value: None, ..) = source.syntax.expr(m, x) {
+            result = types.UNIT
+        }
+    }
     c.result = result
     c.view_result = false
     c.noalloc = na || types.callable_noalloc(c.tys, ty)
@@ -513,6 +551,47 @@ fn closure(
     c.waits = outer_waits
     c.noalloc = outer_noalloc
     let got = body?
+    if expected_result == types.NO_TYPE {
+        if result == types.NO_TYPE {
+            result = got
+            for x in exits {
+                if let Return(value: Some(v), ..) = source.syntax.expr(m, x) {
+                    let rt = c.types[int.widen(v.index)]
+                    if result == types.NEVER {
+                        result = rt
+                    }
+                    expect(m, c, v, rt, result)?
+                }
+            }
+            if result == types.NEVER {
+                result = types.UNIT
+            }
+        }
+        let _ = unborrowed(m, c, t, result)?
+        let types.CallableOf(
+            scope: scope,
+            params: slots,
+            muts: ms,
+            takes: ts,
+            waits: w,
+            noalloc: noalloc,
+            ..,
+        ) = c.tys[int.widen(ty)] else {
+            return Error(refuse(m, t, "LANG-13", "a function literal needs a callable type"))
+        }
+        ty = intern(
+            mut c,
+            types.CallableOf(
+                scope: scope,
+                params: slots,
+                muts: ms,
+                takes: ts,
+                result: result,
+                waits: w,
+                noalloc: noalloc,
+            ),
+        )
+    }
     if got != types.NEVER && !types.fits_callable(c.tys, got, result) {
         return Error(refuse(m, t, "LANG-11", ir.cat4("body is ", text(m, c, got), ", not ", text(m, c, result))))
     }
