@@ -1,8 +1,6 @@
 // Block order. A transfer to the next block costs nothing, so the blocks that run most
 // follow the ones control reaches them from, and failures come last.
 
-const APART: u64 = 18446744073709551615
-
 // How often each block runs, where body block `t` runs `weight[t]` times.
 fn plan_weights(p: machine.Plan, weight: List[u64]) -> List[u64] {
     let mut out: List[u64] = ir.empty_list()
@@ -64,108 +62,6 @@ fn branches_for(ops: List[machine.Op]) -> Option[u64] {
     }
 }
 
-// Larger for larger weights, below 1024.
-fn weight_class(w: u64) -> u64 {
-    if w == 0 {
-        return 0
-    }
-    let zeros: u64 = int.widen(int.leading_zeros(w))
-    let top = (w << ir.narrow(zeros)) >> 59
-    (63 - zeros) * 16 + (top & 15)
-}
-
-// The blocks in the order they are laid out. Joining the heaviest transfers first puts a
-// loop's test after its body: of two equal transfers the one that is a block's only way on
-// goes first, and the jump back to the test is one. Then the arm a branch names first.
-fn block_order(p: machine.Plan, runs: List[u64]) -> List[u64] {
-    let n = list.len(p.blocks)
-    let mut keys: List[u64] = list.with_capacity(2 * n)
-    for i in 0u64 .. n {
-        let Some(on) = leaves_for(p.blocks[i].ops) else {
-            continue
-        }
-        let other = branches_for(p.blocks[i].ops)
-        let mut share = runs[i]
-        if let Some(t) = other && t < n && runs[t] > 1 && on < n && runs[on] > 1 {
-            share = share / 2
-        }
-        if on < n && runs[i] != 0 && runs[on] != 0 {
-            let w = weight_class(lesser(share, runs[on]))
-            let forked = if other == None {
-                0u64
-            } else {
-                1u64
-            }
-            ir.push(mut keys, ((1023 - w) << 42) | (forked << 41) | (i << 1) | 1)
-        }
-        if let Some(t) = other && t < n && runs[i] != 0 && runs[t] != 0 {
-            let w = weight_class(lesser(share, runs[t]))
-            ir.push(mut keys, ((1023 - w) << 42) | (1u64 << 41) | (i << 1))
-        }
-    }
-    list.sort_ordered(mut keys)
-    let mut after: List[u64] = ir.empty_list()
-    ir.fill(mut after, n, APART)
-    // The other end of the chain a first or last block is in, and whether a block is joined
-    // to one before it.
-    let mut end: List[u64] = list.with_capacity(n)
-    let mut joined: List[bool] = ir.empty_list()
-    ir.fill(mut joined, n, false)
-    for i in 0u64 .. n {
-        ir.push(mut end, i)
-    }
-    joined[0] = true
-    for key in keys {
-        let i = (key >> 1) & ((1u64 << 40) - 1)
-        let to = if key & 1 == 1 {
-            leaves_for(p.blocks[i].ops)
-        } else {
-            branches_for(p.blocks[i].ops)
-        }
-        let Some(t) = to else {
-            continue
-        }
-        if after[i] != APART || joined[t] || end[i] == t {
-            continue
-        }
-        after[i] = t
-        joined[t] = true
-        let first = end[i]
-        let last = end[t]
-        end[first] = last
-        end[last] = first
-    }
-    let mut chains: List[u64] = ir.empty_list()
-    for i in 1u64 .. n {
-        if !joined[i] {
-            let mut most = 0u64
-            let mut at = i
-            while at != APART {
-                if runs[at] > most {
-                    most = runs[at]
-                }
-                at = after[at]
-            }
-            ir.push(mut chains, ((1023 - weight_class(most)) << 42) | i)
-        }
-    }
-    list.sort_ordered(mut chains)
-    let mut out: List[u64] = list.with_capacity(n)
-    let mut at = 0u64
-    while at != APART {
-        ir.push(mut out, at)
-        at = after[at]
-    }
-    for key in chains {
-        at = key & ((1u64 << 42) - 1)
-        while at != APART {
-            ir.push(mut out, at)
-            at = after[at]
-        }
-    }
-    out
-}
-
 // Lay the blocks of `p` out, given how often each body block runs. The entry stays first.
 pkg fn lay_out(mut p: machine.Plan, weight: List[u64]) {
     let n = list.len(p.blocks)
@@ -186,7 +82,11 @@ pkg fn lay_out(mut p: machine.Plan, weight: List[u64]) {
         }
     }
     let runs = plan_weights(p, weight)
-    let placed = block_order(p, runs)
+    let mut exits: List[(Option[u64], Option[u64])] = list.with_capacity(n)
+    for blk in view p.blocks {
+        ir.push(mut exits, (leaves_for(blk.ops), branches_for(blk.ops)))
+    }
+    let placed = direct.block_order(exits, runs)
     let mut at: List[u64] = ir.empty_list()
     ir.fill(mut at, n, 0)
     for i in 0u64 .. n {
@@ -327,7 +227,24 @@ fn sibling(b: ir.Body, t: u64, ops: List[machine.Op]) -> Option[Sibling] {
     None
 }
 
-fn sibling_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> List[Option[Sibling]] {
+type NativeExits {
+    siblings: List[Option[Sibling]],
+    counts: direct.CountUse,
+    tables: List[Option[LookupExit]],
+    omitted: List[bool],
+}
+
+fn sibling_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> NativeExits {
+    let (take tables, take omitted) = table_exits(b, p)
+    NativeExits(
+        tables: take tables,
+        omitted: take omitted,
+        siblings: tail_calls(b, p, enabled),
+        counts: direct.CountUse(enabled: b.task_base == 0, referenced: false),
+    )
+}
+
+fn tail_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> List[Option[Sibling]] {
     let mut out: List[Option[Sibling]] = []
     if !enabled || b.task_base != 0 || list.is_empty(b.calls) {
         return out
@@ -396,4 +313,122 @@ fn follow_branches(mut p: machine.Plan) {
             p.blocks[i].ops[len - 1] = machine.Jump(to: yes)
         }
     }
+}
+
+type LookupExit {
+    at: u64,
+    src: u8,
+    dst: u8,
+    to: Option[u64],
+    table: direct.ResultTable,
+}
+
+// Check the final allocated arms too. In particular a moved save or restore
+// must never disappear when bypassing an arm.
+fn arm_result(ops: List[machine.Op]) -> Option[(u8, Option[u64])] {
+    let mut dst = 16u8
+    let mut status = false
+    for op in view ops {
+        if silent(op) {
+            continue
+        }
+        match op {
+            machine.Imm(dst: d, ..) if dst == 16 && d < 16 => {
+                dst = d
+            }
+            machine.Imm(dst: d, bits: 0) if d == machine.RDX => {
+                status = true
+            }
+            machine.Jump(to: to) if !status && dst < 16 => return Some((dst, Some(to))),
+            machine.Ret if status && dst == machine.RAX => return Some((dst, None)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn table_exit(b: ir.Body, p: machine.Plan, t: u64) -> Option[LookupExit] {
+    let ir.Switch(value: key, ..) = b.blocks[t].term else {
+        return None
+    }
+    let take table = direct.result_table(b, t)?
+    let result = arm_result(p.blocks[p.body[table.other]].ops)?
+    for arm in table.arms {
+        if arm_result(p.blocks[p.body[arm]].ops) != Some(result) {
+            return None
+        }
+    }
+    let ops = view p.blocks[p.body[t]].ops
+    let mut src = 16u8
+    let mut i = list.len(ops)
+    while i > 0 {
+        i -= 1
+        if let machine.Expect(
+            loc: machine.Reg(r),
+            name: x,
+        ) = ops[i] && r == machine.RAX && x == ir.value_name(key) && src < 16 {
+            return Some(LookupExit(at: i, src: src, dst: result.0, to: result.1, table: take table))
+        }
+        match ops[i] {
+            machine.Jump(..) | machine.Branch(..) => {}
+            machine.CmpImm(left: r, ..) | machine.Cmp(left: r, ..) | machine.Test(r) => {
+                src = r
+            }
+            machine.Imm(dst: d, ..) if d == machine.R10 => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn table_exits(b: ir.Body, p: machine.Plan) -> (List[Option[LookupExit]], List[bool]) {
+    let mut tables: List[Option[LookupExit]] = ir.empty_list()
+    let mut omitted: List[bool] = ir.empty_list()
+    if list.len(b.arms) < 6 {
+        return (take tables, take omitted)
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        if let Some(take exit) = table_exit(b, p, t) {
+            if list.is_empty(tables) {
+                for _ in 0u64 .. list.len(p.blocks) {
+                    ir.push(mut tables, None)
+                }
+                ir.fill(mut omitted, list.len(p.blocks), false)
+            }
+            for arm in exit.table.arms {
+                omitted[p.body[arm]] = true
+            }
+            tables[p.body[t]] = Some(take exit)
+        }
+    }
+    if list.is_empty(tables) {
+        return (take tables, take omitted)
+    }
+    for i in 0u64 .. list.len(p.blocks) {
+        if let machine.Search(
+            block: t,
+        ) = p.blocks[i].kind && option.is_some(view tables[p.body[t]]) {
+            omitted[i] = true
+            continue
+        }
+        let mut end = list.len(p.blocks[i].ops)
+        if let Some(exit) = view tables[i] {
+            end = exit.at
+            omitted[p.body[exit.table.other]] = false
+            if let Some(to) = exit.to {
+                omitted[to] = false
+            }
+        }
+        for j in 0u64 .. end {
+            match p.blocks[i].ops[j] {
+                machine.Branch(to: to, ..)
+                    | machine.Jump(to: to)
+                    | machine.TaskGuard(to: to, ..) => {
+                    omitted[to] = false
+                }
+                _ => {}
+            }
+        }
+    }
+    (take tables, take omitted)
 }

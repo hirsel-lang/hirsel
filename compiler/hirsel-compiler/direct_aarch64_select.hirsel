@@ -2024,20 +2024,27 @@ pkg fn encode_native(
         false
     }
     sink_arm_bank_consts(b, guarded, mut p)
+    let (tables, removed) = arm_tables(b, info.state, mut p)?
     integer_ops(b, info.state, mut p)?
+    guard_entry(b, info.live, mut p)
+    lay_out(b, removed, mut p)
+    encode_selected(p, id, 0, target, b.origins, b.task_base == 0, tables)
+}
+
+fn guard_entry(b: ir.Body, live: liveness.Live, mut p: Plan) {
     if p.frame == 0 {
-        return encode_for(p, id, 0, target, b.origins)
+        return
     }
-    let Some(g) = direct.entry_guard(b, info.live) else {
-        return encode_for(p, id, 0, target, b.origins)
+    let Some(g) = direct.entry_guard(b, live) else {
+        return
     }
     if g.limit > 4095 {
-        return encode_for(p, id, 0, target, b.origins)
+        return
     }
     for i in 3u64 .. list.len(p.blocks) {
-        for op in view p.blocks[i].ops {
-            if let Goto(to: t, ..) = op && t <= 2 {
-                return encode_for(p, id, 0, target, b.origins)
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            if let Goto(to: t, ..) = p.blocks[i].ops[j] && t <= 2 {
+                return
             }
         }
     }
@@ -2059,5 +2066,258 @@ pkg fn encode_native(
     emit(mut done, aarch64.mov(STATUS, aarch64.ZR))
     emit(mut done, aarch64.Return(rn: aarch64.LR))
     p.blocks[1].ops = take done
-    encode_for(p, id, 0, target, b.origins)
+}
+
+fn reverse_branch(t: aarch64.Toward) -> Option[aarch64.Toward] {
+    match t {
+        aarch64.IfCond(c) if c != aarch64.Al => Some(aarch64.IfCond(invert(c))),
+        aarch64.IfZero(
+            nonzero: nz,
+            width: w,
+            rt: r,
+        ) => Some(aarch64.IfZero(nonzero: !nz, width: w, rt: r)),
+        aarch64.IfBit(
+            nonzero: nz,
+            rt: r,
+            bit: b,
+        ) => Some(aarch64.IfBit(nonzero: !nz, rt: r, bit: b)),
+        _ => None,
+    }
+}
+
+fn arm_exits(ops: List[Op]) -> (Option[u64], Option[u64]) {
+    let n = list.len(ops)
+    if n == 0 {
+        return (None, None)
+    }
+    if let Goto(toward: aarch64.Jump, to: on) = ops[n - 1] {
+        if n == 1 {
+            return (Some(on), None)
+        }
+        if let Goto(toward: way, to: other) = ops[n - 2] && reverse_branch(way) != None {
+            return (Some(on), Some(other))
+        }
+        return (Some(on), None)
+    }
+    (None, None)
+}
+
+fn lay_out(b: ir.Body, removed: List[bool], mut p: Plan) {
+    // Integer selection omitted jumps to the next original block.
+    for i in 0u64 .. list.len(p.body) + 1 {
+        let n = list.len(p.blocks[i].ops)
+        if n > 0 {
+            match p.blocks[i].ops[n - 1] {
+                Goto(toward: aarch64.Jump, ..)
+                    | Do(aarch64.Return(..))
+                    | Do(aarch64.Undefined(..)) => continue,
+                _ => {}
+            }
+        }
+        ir.push(mut p.blocks[i].ops, jump(i + 1))
+    }
+    for i in 0u64 .. list.len(removed) {
+        if removed[i] {
+            p.blocks[i].ops = []
+        }
+    }
+    let weight = direct.block_weights(b)
+    let n = list.len(p.blocks)
+    let mut runs: List[u64] = ir.empty_list()
+    ir.fill(mut runs, n, 0)
+    runs[0] = weight[0]
+    for i in 0u64 .. list.len(p.body) {
+        runs[p.body[i]] = weight[i]
+    }
+    let mut exits: List[(Option[u64], Option[u64])] = list.with_capacity(n)
+    for blk in view p.blocks {
+        ir.push(mut exits, arm_exits(blk.ops))
+    }
+    for i in 0u64 .. n {
+        for op in view p.blocks[i].ops {
+            let Goto(to: t, ..) = op else {
+                continue
+            }
+            match p.blocks[t].kind {
+                machine.Edge(..) => if let Some(on) = exits[t].0 {
+                    runs[t] = order.min(runs[i], runs[on])
+                },
+                machine.Search(..) => {
+                    runs[t] = runs[i]
+                }
+                _ => {}
+            }
+        }
+    }
+    // Keep an existing fall-through on ties, including two returns.
+    for i in 0u64 .. n {
+        let (on, other) = exits[i]
+        if on == Some(i + 1) && other != None {
+            exits[i] = (other, on)
+        }
+    }
+    let placed = direct.block_order(exits, runs)
+    let mut at: List[u64] = ir.empty_list()
+    ir.fill(mut at, n, 0)
+    for i in 0u64 .. n {
+        at[placed[i]] = i
+    }
+    let mut blocks: List[Block] = list.with_capacity(n)
+    for i in placed {
+        let kind = p.blocks[i].kind
+        let mut ops = replace(mut p.blocks[i].ops, [])
+        let (straight, branch) = arm_exits(ops)
+        for j in 0u64 .. list.len(ops) {
+            match ops[j] {
+                Goto(toward: way, to: t) => {
+                    ops[j] = Goto(toward: way, to: at[t])
+                }
+                TaskGuard(tick: k, sym: s, site: l, site_bits: b, to: t, keep: v) => {
+                    ops[j] = TaskGuard(tick: k, sym: s, site: l, site_bits: b, to: at[t], keep: v)
+                }
+                _ => {}
+            }
+        }
+        let next = at[i] + 1
+        if let Some(on) = straight && runs[i] != 0 {
+            if at[on] == next && runs[on] != 0 {
+                let _ = ir.pop(mut ops)
+            } else if let Some(other) = branch && at[other] == next && runs[other] != 0 {
+                let _ = ir.pop(mut ops)
+                let j = list.len(ops) - 1
+                if let Goto(toward: way, ..) = ops[j] {
+                    ops[j] = Goto(toward: option.unwrap(reverse_branch(way)), to: at[on])
+                }
+            }
+        }
+        ir.push(mut blocks, Block(kind: kind, ops: take ops))
+    }
+    p.blocks = take blocks
+    for i in 0u64 .. list.len(p.body) {
+        p.body[i] = at[p.body[i]]
+    }
+}
+
+fn table_site(p: Plan, t: u64, name: u64, table: direct.ResultTable) -> Option[(u64, u8, u8)] {
+    let dst = if let Some(join) = table.join {
+        let machine.Reg(r) = p.homes[int.widen(p.params[join].start)] else {
+            return None
+        }
+        if r >= 31 {
+            return None
+        }
+        r
+    } else {
+        RESULT
+    }
+    for arm in table.arms {
+        for op in view p.blocks[p.body[arm]].ops {
+            match op {
+                Word(_) | Do(aarch64.FInt(..)) => return None,
+                _ => {}
+            }
+        }
+    }
+    let ops = view p.blocks[p.body[t]].ops
+    let mut i = list.len(ops)
+    while i != 0 {
+        i -= 1
+        if let Expect(loc: machine.Reg(r), name: x) = ops[i] && x == name {
+            return Some((i, r, dst))
+        }
+    }
+    None
+}
+
+fn arm_tables(
+    b: ir.Body,
+    s: Sel,
+    mut p: Plan,
+) -> Result[(List[Option[u64]], List[bool]), EncodeFault] {
+    let mut tables: List[Option[u64]] = ir.empty_list()
+    if list.len(b.arms) < 6 || !list.is_empty(s.homes.loads.edges) {
+        return Ok((take tables, []))
+    }
+    let mut removed: List[bool] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Switch(value: key, ..) = b.blocks[t].term else {
+            continue
+        }
+        let Some(table) = direct.result_table(b, t) else {
+            continue
+        }
+        let Some((at, src, dst)) = table_site(p, t, ir.value_name(key), table) else {
+            continue
+        }
+        let mut tail: List[Op] = ir.empty_list()
+        if let Some(join) = table.join {
+            ir.push(mut tail, jump(p.body[join]))
+        } else {
+            let ops = view p.blocks[p.body[table.other]].ops
+            for j in 0u64 .. list.len(ops) {
+                if let Expect(loc: machine.Reg(r), ..) = ops[j] && r == RESULT {
+                    tail = ir.dup(ir.slice_list(ops, j + 1, list.len(ops)))
+                }
+            }
+            if list.is_empty(tail) {
+                continue
+            }
+        }
+        let i = p.body[t]
+        let mut ops = replace(mut p.blocks[i].ops, [])
+        ir.truncate(mut ops, at)
+        let mut index = src
+        if table.low != 0 {
+            let words = aarch64.constant(T1, table.low) ?=> |f| Encoding(block: i, op: at, fault: f)
+            for word in words {
+                emit(mut ops, word)
+            }
+            emit(mut ops, reg3(aarch64.Sub, T0, src, T1))
+            index = T0
+        }
+        emit(mut ops, cmp_imm(index, table.span))
+        ir.push(mut ops, if_cond(aarch64.Hi, p.body[table.other]))
+        emit(mut ops, aarch64.Adr(rd: T1, offset: 0))
+        let size = match table.shift {
+            0 => aarch64.Byte,
+            1 => aarch64.Half,
+            2 => aarch64.Word,
+            _ => aarch64.Double,
+        }
+        emit(mut ops, aarch64.Indexed(access: aarch64.Load, size: size, rt: dst, rn: T1, rm: index))
+        ir.extend_take(mut ops, take tail)
+        p.blocks[i].ops = take ops
+        if list.is_empty(tables) {
+            ir.fill(mut tables, list.len(b.blocks), None)
+            ir.fill(mut removed, list.len(p.blocks), false)
+        }
+        tables[t] = Some(list.len(p.pool) * 8)
+        let mut data = ir.dup(table.entries)
+        while list.len(data) % 8 != 0 {
+            ir.push(mut data, 0)
+        }
+        for word in 0u64 .. list.len(data) / 8 {
+            ir.push(mut p.pool, ir.word_le(data, word * 8))
+        }
+        for arm in table.arms {
+            removed[p.body[arm]] = true
+        }
+    }
+    if !list.is_empty(tables) {
+        for i in 0u64 .. list.len(p.blocks) {
+            if let machine.Search(block: t) = p.blocks[i].kind && tables[t] != None {
+                p.blocks[i].ops = []
+                continue
+            }
+            for op in view p.blocks[i].ops {
+                match op {
+                    Goto(to: to, ..) | TaskGuard(to: to, ..) => {
+                        removed[to] = false
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok((take tables, take removed))
 }

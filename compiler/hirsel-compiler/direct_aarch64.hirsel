@@ -290,13 +290,25 @@ pub fn encode_for(
     target: member.Target,
     origins: List[ir.Origin],
 ) -> Result[member.Member, EncodeFault] {
+    encode_selected(p, id, revision, target, origins, false, [])
+}
+
+fn encode_selected(
+    p: Plan,
+    id: u32,
+    revision: u64,
+    target: member.Target,
+    origins: List[ir.Origin],
+    inline_counts: bool,
+    tables: List[Option[u64]],
+) -> Result[member.Member, EncodeFault] {
     let Parts(
         bytes: take code,
         sections: take sections,
         defs: take defs,
         refs: take refs,
         exec: take exec,
-    ) = encode_parts(p, id, revision, origins)?
+    ) = parts_for(p, id, revision, origins, inline_counts, tables)?
     Ok(member.Member(
         header: member.Header(
             schema: member.SCHEMA,
@@ -502,6 +514,20 @@ pub fn encode_parts(
     revision: u64,
     origins: List[ir.Origin],
 ) -> Result[Parts, EncodeFault] {
+    parts_for(p, id, revision, origins, false, [])
+}
+
+fn parts_for(
+    p: Plan,
+    id: u32,
+    revision: u64,
+    origins: List[ir.Origin],
+    inline_counts: bool,
+    tables: List[Option[u64]],
+) -> Result[Parts, EncodeFault] {
+    let mut lookups: List[(u64, u64)] = ir.empty_list()
+    let mut counts = direct.CountUse(enabled: inline_counts, referenced: false)
+    let mut overflow: List[Option[u64]] = [None, None]
     let mut a = aarch64.assembler()
     let mut labels: List[u64] = ir.empty_list()
     let ready = match status_exit(p) {
@@ -511,6 +537,13 @@ pub fn encode_parts(
     // A site may report different causes. Share only identical stubs, keeping each guard's FailSite.
     let mut stubs: Map[(u64, u64, Option[SiteStatus]), u64] = map.new()
     for i in 0u64 .. list.len(p.blocks) {
+        if inline_counts {
+            for op in view p.blocks[i].ops {
+                if let Call(sym) = op {
+                    direct.note_share(mut counts, sym)
+                }
+            }
+        }
         if let Some((exit, _, label)) = ready && returns_status(p, p.blocks[i], exit) {
             ir.push(mut labels, label)
             continue
@@ -586,6 +619,32 @@ pub fn encode_parts(
                     address = None
                 }
                 Do(insn) => {
+                    if let aarch64.Adr(
+                        rd: r,
+                        offset: 0,
+                    ) = insn && r == T1 && !list.is_empty(tables) {
+                        if let machine.Body(block: t) = blk.kind {
+                            if let Some(offset) = tables[t] {
+                                ir.push(mut lookups, (at, offset))
+                                placed(aarch64.emit(mut a, insn), i, j)?
+                                placed(
+                                    aarch64.emit(
+                                        mut a,
+                                        aarch64.ArithImm(
+                                            op: aarch64.Add,
+                                            width: aarch64.X64,
+                                            rd: T1,
+                                            rn: T1,
+                                            imm: 0,
+                                        ),
+                                    ),
+                                    i,
+                                    j,
+                                )?
+                                continue
+                            }
+                        }
+                    }
                     if insn == aarch64.Return(rn: aarch64.LR) {
                         ir.push(mut returns, at)
                     }
@@ -787,6 +846,10 @@ pub fn encode_parts(
                     }
                 }
                 Call(sym) => {
+                    if let Some(index) = direct.inline_count(mut counts, sym) {
+                        placed(count_fast(mut a, index, mut overflow), i, j)?
+                        continue
+                    }
                     ir.push(mut calls, at)
                     ir.push(mut refs, call_ref(at, sym))
                     placed(aarch64.emit(mut a, aarch64.BranchLink(offset: 0)), i, j)?
@@ -1035,6 +1098,16 @@ pub fn encode_parts(
             return Error(Shape(block: i, op: list.len(blk.ops)))
         }
     }
+    for i in 0u64 .. 2 {
+        if let Some(label) = overflow[i] {
+            placed(aarch64.bind(mut a, label), 0, 0)?
+            let at = list.len(a.words) * 4
+            let sym = member.Runtime(direct.COUNT_FIRST + 2 + ir.narrow::[u64, u32](i))
+            ir.push(mut calls, at)
+            ir.push(mut refs, call_ref(at, sym))
+            placed(append_words(mut a, [0x94000000u32, 0xd4200000]), 0, 0)?
+        }
+    }
     let (take image, take wide) = match aarch64.finish_layout(a) {
         Ok(take layout) => take layout,
         Error(aarch64.Placed(fault: aarch64.Full, ..)) => return Error(Full),
@@ -1088,6 +1161,22 @@ pub fn encode_parts(
             ir.push(mut code, 0)
         }
         let start = list.len(code)
+        // Member-relative distances are fixed after branch widening. ADR
+        // supplies the low part and ADD the rest, even beyond one MiB.
+        for (pc, off) in lookups {
+            let at = aarch64.relocated(wide, pc)
+            let delta = start + off - at
+            let adr = aarch64.Adr(rd: T1, offset: ir.narrow(delta & 4095))
+            let add = aarch64.ArithImm(
+                op: aarch64.Add,
+                width: aarch64.X64,
+                rd: T1,
+                rn: T1,
+                imm: delta & ~4095u64,
+            )
+            ir.set_word_le(mut code, at, aarch64.encode(adr) ?=> |_| Reach(at: at))
+            ir.set_word_le(mut code, at + 4, aarch64.encode(add) ?=> |_| Reach(at: at))
+        }
         for k in 0u64 .. list.len(p.pool) {
             for b in 0u64 .. 8 {
                 ir.push(mut code, int.truncate(p.pool[k] >> ir.narrow(b * 8)))
@@ -1455,4 +1544,24 @@ fn proved_arithmetic(
     ir.push(mut ops, if_nonzero(T2, s.fail_mb[k]))
     result_to(mut ops, s, name, T0)
     true
+}
+
+fn count_fast(
+    mut a: aarch64.Asm,
+    index: u32,
+    mut overflow: List[Option[u64]],
+) -> Result[(), aarch64.Placed] {
+    if index == 0 {
+        return append_words(mut a, [0xf9400009u32, 0xf1000529, 0xf9000009, 0x9a9f17e0, 0xd2800001])
+    }
+    if index == 1 {
+        return append_words(mut a, [0xd2800029u32, 0xf9000009, 0xd2800001])
+    }
+    let which: u64 = int.widen(index - 2)
+    if overflow[which] == None {
+        overflow[which] = Some(aarch64.label(mut a))
+    }
+    append_words(mut a, [0xf9400009u32, 0xb1000529])?
+    aarch64.branch(mut a, aarch64.IfCond(aarch64.Hs), option.unwrap(overflow[which]))?
+    append_words(mut a, [0xf9000009u32, 0xd2800001])
 }

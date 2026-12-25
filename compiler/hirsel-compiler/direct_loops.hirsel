@@ -242,41 +242,58 @@ pkg fn loop_depths(b: ir.Body) -> List[u64] {
     nesting(b, flow(b))
 }
 
-// Whether every way on from each block ends in a failure.
-fn failing_blocks(b: ir.Body) -> List[bool] {
-    let n = list.len(b.blocks)
-    let mut cold: List[bool] = ir.empty_list()
-    ir.fill(mut cold, n, false)
+const CALL_PATH: u8 = 1
+
+const RETURN_PATH: u8 = 2
+
+const FAIL_PATH: u8 = 3
+
+// Propagate unavoidable calls and failures backwards. A return is local to
+// its block: a continuation which eventually returns is still a continuation.
+fn likelihood(b: ir.Body, f: Flow) -> List[u8] {
+    let mut rank: List[u8] = ir.empty_list()
+    ir.fill(mut rank, list.len(b.blocks), 0)
     let mut out: List[u64] = ir.empty_list()
-    let mut changed = true
-    while changed {
-        changed = false
-        let mut t = n
-        while t > 0 {
-            t -= 1
-            if cold[t] {
-                continue
-            }
-            let mut fails = match b.blocks[t].term {
-                ir.Unreachable | ir.Propagate | ir.Raise(..) => true,
-                ir.Return(..) => false,
-                _ => {
-                    ir.clear(mut out)
-                    ir.successors(b, t, mut out)
-                    let mut every = true
-                    for s in out {
-                        every = every && cold[s]
-                    }
-                    every
+    let mut i = list.len(f.order)
+    while i != 0 {
+        i -= 1
+        let t = f.order[i]
+        let mut path = match b.blocks[t].term {
+            ir.Unreachable | ir.Propagate | ir.Raise(..) => FAIL_PATH,
+            ir.Return(..) => RETURN_PATH,
+            _ => {
+                ir.clear(mut out)
+                ir.successors(b, t, mut out)
+                let mut least = FAIL_PATH
+                for s in out {
+                    least = order.min(
+                        least,
+                        if rank[s] == RETURN_PATH {
+                            0u8
+                        } else {
+                            rank[s]
+                        },
+                    )
                 }
-            }
-            if fails {
-                cold[t] = true
-                changed = true
+                least
             }
         }
+        if path == 0 {
+            for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                if let ir.Call(call: c) = b.insts[k] {
+                    match b.calls[int.widen(c.id)].callee {
+                        ir.Direct(_) | ir.Indirect(_) => {
+                            path = CALL_PATH
+                            break
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        rank[t] = path
     }
-    cold
+    take rank
 }
 
 // Whether block `t` grows a list.
@@ -332,7 +349,7 @@ pkg fn block_weights(b: ir.Body) -> List[u64] {
     let (take depth, take inner, take around) = nested(b, f)
     let mut kept: List[u64] = ir.empty_list()
     ir.fill(mut kept, list.len(b.blocks), WHOLE)
-    let (take weight, _) = weigh(b, f, depth, inner, around, failing_blocks(b), kept)
+    let (take weight, _) = weigh(b, f, depth, inner, around, likelihood(b, f), kept)
     take weight
 }
 
@@ -342,7 +359,7 @@ pkg fn use_weights(b: ir.Body) -> List[u64] {
     let n = list.len(b.blocks)
     let f = flow(b)
     let (take depth, take inner, take around) = nested(b, f)
-    let cold = failing_blocks(b)
+    let cold = likelihood(b, f)
     let mut kept: List[u64] = ir.empty_list()
     ir.fill(mut kept, n, WHOLE)
     let (take first, take gone) = weigh(b, f, depth, inner, around, cold, kept)
@@ -382,7 +399,7 @@ fn weigh(
     depth: List[u64],
     inner: List[u64],
     around: List[u64],
-    cold: List[bool],
+    cold: List[u8],
     kept: List[u64],
 ) -> (List[u64], List[u64]) {
     let n = list.len(b.blocks)
@@ -417,10 +434,11 @@ fn weigh(
         ir.successors(b, t, mut out)
         let mut ways = 0u64
         for s in out {
-            if !cold[s] && depth[s] >= depth[t] && !grows(b, s) {
+            if cold[s] != FAIL_PATH && depth[s] >= depth[t] && !grows(b, s) {
                 ways += 1
             }
         }
+        let ranked = ways == 2 && list.len(out) == 2 && cold[out[0]] != cold[out[1]]
         let equal = if ways == 2 && !head {
             tests[t]
         } else {
@@ -430,7 +448,7 @@ fn weigh(
         terminator_edges(b, t, mut edges)
         for x in 0u64 .. list.len(out) {
             let s = out[x]
-            if cold[s] || f.at[s] <= i {
+            if cold[s] == FAIL_PATH || f.at[s] <= i {
                 continue
             }
             let mut share = weight[t]
@@ -443,6 +461,13 @@ fn weigh(
                         same
                     } else {
                         share - same
+                    }
+                } else if ranked {
+                    let rare = share * 3 / 8
+                    share = if cold[s] > cold[out[1 - x]] {
+                        rare
+                    } else {
+                        share - rare
                     }
                 } else if ways > 0 {
                     share = share / ways
@@ -692,4 +717,108 @@ fn zeros_counted(b: ir.Body, k: u64) -> Option[u64] {
         return None
     }
     Some(ir.value_name(v))
+}
+
+const APART: u64 = 18446744073709551615
+
+// Larger for larger weights, below 1024.
+fn weight_class(w: u64) -> u64 {
+    if w == 0 {
+        return 0
+    }
+    let zeros: u64 = int.widen(int.leading_zeros(w))
+    let top = (w << ir.narrow(zeros)) >> 59
+    (63 - zeros) * 16 + (top & 15)
+}
+
+// The blocks in the order they are laid out. Joining the heaviest transfers first puts a
+// loop's test after its body: of two equal transfers the one that is a block's only way on
+// goes first, and the jump back to the test is one. Then the arm a branch names first.
+pkg fn block_order(exits: List[(Option[u64], Option[u64])], runs: List[u64]) -> List[u64] {
+    let n = list.len(runs)
+    let mut keys: List[u64] = list.with_capacity(2 * n)
+    for i in 0u64 .. n {
+        let Some(on) = exits[i].0 else {
+            continue
+        }
+        let other = exits[i].1
+        let mut share = runs[i]
+        if let Some(t) = other && t < n && runs[t] > 1 && on < n && runs[on] > 1 {
+            share = share / 2
+        }
+        if on < n && runs[i] != 0 && runs[on] != 0 {
+            let w = weight_class(order.min(share, runs[on]))
+            let forked = if other == None {
+                0u64
+            } else {
+                1u64
+            }
+            ir.push(mut keys, ((1023 - w) << 42) | (forked << 41) | (i << 1) | 1)
+        }
+        if let Some(t) = other && t < n && runs[i] != 0 && runs[t] != 0 {
+            let w = weight_class(order.min(share, runs[t]))
+            ir.push(mut keys, ((1023 - w) << 42) | (1u64 << 41) | (i << 1))
+        }
+    }
+    list.sort_ordered(mut keys)
+    let mut after: List[u64] = ir.empty_list()
+    ir.fill(mut after, n, APART)
+    // The other end of the chain a first or last block is in, and whether a block is joined
+    // to one before it.
+    let mut end: List[u64] = list.with_capacity(n)
+    let mut joined: List[bool] = ir.empty_list()
+    ir.fill(mut joined, n, false)
+    for i in 0u64 .. n {
+        ir.push(mut end, i)
+    }
+    joined[0] = true
+    for key in keys {
+        let i = (key >> 1) & ((1u64 << 40) - 1)
+        let to = if key & 1 == 1 {
+            exits[i].0
+        } else {
+            exits[i].1
+        }
+        let Some(t) = to else {
+            continue
+        }
+        if after[i] != APART || joined[t] || end[i] == t {
+            continue
+        }
+        after[i] = t
+        joined[t] = true
+        let first = end[i]
+        let last = end[t]
+        end[first] = last
+        end[last] = first
+    }
+    let mut chains: List[u64] = ir.empty_list()
+    for i in 1u64 .. n {
+        if !joined[i] {
+            let mut most = 0u64
+            let mut at = i
+            while at != APART {
+                if runs[at] > most {
+                    most = runs[at]
+                }
+                at = after[at]
+            }
+            ir.push(mut chains, ((1023 - weight_class(most)) << 42) | i)
+        }
+    }
+    list.sort_ordered(mut chains)
+    let mut out: List[u64] = list.with_capacity(n)
+    let mut at = 0u64
+    while at != APART {
+        ir.push(mut out, at)
+        at = after[at]
+    }
+    for key in chains {
+        at = key & ((1u64 << 42) - 1)
+        while at != APART {
+            ir.push(mut out, at)
+            at = after[at]
+        }
+    }
+    out
 }

@@ -542,6 +542,7 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.Select(..) | machine.SetBit(..) | machine.Extend(..) | machine.Charge => 4,
         machine.Address(..) | machine.LoadAt(..) => 9,
         machine.StoreAt(..) => 10,
+        machine.Call(member.Runtime(id), _) if direct.count_op(id) => 21,
         machine.Call(member.Slot(_), _) => 6,
         machine.Call(sym, _) => if save_directory_context(sym) {
             13
@@ -2105,7 +2106,7 @@ fn immediate(mut a: Asm, n: i32) -> Result[(), EncodeFault] {
 
 // The member of function `id` at body revision `revision`.
 pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFault] {
-    encode_entry(p, id, revision, false, false, Present, [], false, [], 0)
+    encode_entry(p, id, revision, false, false, Present, [], false, no_exits(), 0)
 }
 
 // A System V caller supplies the context in rdi, followed by up to five
@@ -2115,7 +2116,7 @@ pub fn encode_callback(
     id: u32,
     revision: u64,
 ) -> Result[member.Member, EncodeFault] {
-    encode_entry(p, id, revision, true, false, Present, [], false, [], 0)
+    encode_entry(p, id, revision, true, false, Present, [], false, no_exits(), 0)
 }
 
 fn encode_entry(
@@ -2127,7 +2128,7 @@ fn encode_entry(
     lookup: Lookup,
     origins: List[ir.Origin],
     v3: bool,
-    siblings: List[Option[Sibling]],
+    exits: NativeExits,
     prefix: u64,
 ) -> Result[member.Member, EncodeFault] {
     let frame = if native {
@@ -2165,9 +2166,17 @@ fn encode_entry(
     let mut running_max = 0u64
     ir.push(mut prefix_max, 0u64)
     let heads = tight_loops(p)
+    let mut counts = exits.counts
+    let mut overflow: List[bool] = [false, false]
     for i in 0u64 .. list.len(p.blocks) {
         for o in view p.blocks[i].ops {
+            if let machine.Call(sym, _) = o {
+                direct.note_share(mut counts, sym)
+            }
             running_max += target_max(o, v3)
+        }
+        if !list.is_empty(exits.tables) && option.is_some(view exits.tables[i]) {
+            running_max += 64
         }
         if i + 1 < list.len(p.blocks) && heads[i + 1] {
             running_max += LOOP_ALIGN - 1
@@ -2193,6 +2202,10 @@ fn encode_entry(
     let mut facts = SlotFacts(reads: map.new(), addressed: false)
     for i in 0u64 .. list.len(p.blocks) {
         let blk = view p.blocks[i]
+        if !list.is_empty(exits.omitted) && exits.omitted[i] {
+            ir.push(mut starts, list.len(a.bytes))
+            continue
+        }
         if let Some(key) = failure_key(p, blk) {
             if let Some(start) = ir.map_get(stubs, key) {
                 ir.push(mut starts, start)
@@ -2255,6 +2268,12 @@ fn encode_entry(
             if j < resume {
                 continue
             }
+            if !list.is_empty(exits.tables) {
+                if let Some(exit) = view exits.tables[i] && j == exit.at {
+                    lookup_exit(mut a, p, At(block: i, op: j), exit)?
+                    break
+                }
+            }
             if frame == None && field == None && j < pops {
                 if let Some((d, end)) = dead_load(blk.ops, j, pops) {
                     if d == machine.R10 {
@@ -2278,8 +2297,8 @@ fn encode_entry(
                 continue
             }
             if frame == None && field == None {
-                if !list.is_empty(siblings) {
-                    if let Some(s) = siblings[i] && j == s.call {
+                if !list.is_empty(exits.siblings) {
+                    if let Some(s) = exits.siblings[i] && j == s.call {
                         tail_jump(mut a, p, i, s)?
                         break
                     }
@@ -2759,6 +2778,12 @@ fn encode_entry(
                 ) if frame == None && field == None => Some((off, r, j)),
                 _ => None,
             }
+            if let machine.Call(sym, _) = blk.ops[j] {
+                if let Some(index) = direct.inline_count(mut counts, sym) {
+                    count_fast(mut a, index, list.len(p.blocks), mut overflow)?
+                    continue
+                }
+            }
             op(mut a, p, At(block: i, op: j), blk.ops[j])?
         }
         if frame != None || field != None {
@@ -2767,6 +2792,14 @@ fn encode_entry(
     }
     for r in refills {
         close_refill(mut a, p, r)?
+    }
+    for i in 0u64 .. 2 {
+        ir.push(mut starts, list.len(a.bytes))
+        if overflow[i] {
+            let sym = member.Runtime(direct.COUNT_FIRST + 2 + ir.narrow::[u64, u32](i))
+            op(mut a, p, At(block: 0, op: 0), machine.Call(sym, machine.passes(1)))?
+            insn(mut a, b"\x0f\x0b")?
+        }
     }
     for i in 0u64 .. list.len(a.fixups) {
         let f = a.fixups[i]
@@ -2876,4 +2909,81 @@ fn encode_entry(
             literals: take literals,
         ),
     ))
+}
+
+fn no_exits() -> NativeExits {
+    NativeExits(
+        tables: [],
+        omitted: [],
+        siblings: [],
+        counts: direct.CountUse(enabled: false, referenced: false),
+    )
+}
+
+fn count_fast(mut a: Asm, index: u32, n: u64, mut overflow: List[bool]) -> Result[(), EncodeFault] {
+    if index == 0 {
+        insn(mut a, b"\x31\xd2")?
+        insn(mut a, b"\x48\x8b\x0f")?
+        insn(mut a, b"\x48\x83\xe9\x01")?
+        insn(mut a, b"\x48\x89\x0f")?
+        insn(mut a, b"\xb8\x01\x00\x00\x00")?
+        return insn(mut a, b"\x0f\x45\xc2")
+    }
+    if index == 1 {
+        insn(mut a, b"\x48\xc7\x07\x01\x00\x00\x00")?
+    } else {
+        let which: u64 = int.widen(index - 2)
+        overflow[which] = true
+        insn(mut a, b"\x48\x8b\x07")?
+        insn(mut a, b"\x48\x83\xc0\x01")?
+        start(mut a)
+        byte(mut a, 0x0f)?
+        byte(mut a, 0x82)?
+        label(mut a, n + which)?
+        insn(mut a, b"\x48\x89\x07")?
+    }
+    insn(mut a, b"\x31\xd2")
+}
+
+fn lookup_exit(mut a: Asm, p: machine.Plan, at: At, exit: LookupExit) -> Result[(), EncodeFault] {
+    let table = view exit.table
+    let mut index = exit.src
+    if table.low != 0 || index == machine.RAX {
+        if index != machine.R10 {
+            op(mut a, p, at, machine.Move(dst: machine.Reg(machine.R10), src: machine.Reg(index)))?
+        }
+        index = machine.R10
+        if table.low != 0 {
+            mov_imm(mut a, table.low > 0xffffffff, machine.RAX, table.low)?
+            insn(mut a, b"\x49\x29\xc2")?
+        }
+    }
+    op(mut a, p, at, machine.CmpImm(left: index, imm: ir.narrow(table.span)))?
+    op(mut a, p, at, machine.Branch(cond: machine.Above, to: p.body[table.other]))?
+    // The lea names the next instruction. Its indexed load carries the
+    // displacement from that instruction to the member's read-only data.
+    insn(mut a, b"\x48\x8d\x05\x00\x00\x00\x00")?
+    let base = list.len(a.bytes)
+    start(mut a)
+    byte(mut a, rex(table.shift == 3, exit.dst, 0) | ((index >> 3) << 1))?
+    if table.shift < 2 {
+        byte(mut a, 0x0f)?
+        byte(mut a, 0xb6 + table.shift)?
+    } else {
+        byte(mut a, 0x8b)?
+    }
+    byte(mut a, modrm(2, exit.dst, 4))?
+    byte(mut a, (table.shift << 6) | ((index & 7) << 3))?
+    let field = list.len(a.bytes)
+    ir.push(mut a.records, (field, list.len(a.data) + field + 4 - base))
+    ir.extend(mut a.data, table.entries)
+    le32(mut a, 0)?
+    if let Some(to) = exit.to {
+        if to == at.block + 1 {
+            return Ok(())
+        }
+        return op(mut a, p, at, machine.Jump(to: to))
+    }
+    insn(mut a, b"\x31\xd2")?
+    op(mut a, p, at, machine.Ret)
 }
