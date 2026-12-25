@@ -139,6 +139,19 @@ def distribution_floor(repository, commit):
         return tuple(map(int, query('floor', directory=work).split('.')))
 
 
+def release_product_manifest(source):
+    """Locate the product manifest in a checked-out release source tree.
+
+    Releases through v0.5.2-pre shipped tools/toolchain-dist/product.hcfg;
+    later releases ship tools/toolchain-dist/product.hdata."""
+    dist = Path(source) / 'tools/toolchain-dist'
+    for name in ('product.hdata', 'product.hcfg'):
+        path = dist / name
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f'no product.hdata or product.hcfg under {dist}')
+
+
 def release_product():
     data = product(DIST / 'product.hdata', compiler())
     contract = read(ROOT / 'tools/sdk-dist/host-inventory-v1.hdata', 'product_v1.HostInventoryV1', compiler())
