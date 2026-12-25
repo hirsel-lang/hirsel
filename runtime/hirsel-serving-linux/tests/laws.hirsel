@@ -236,7 +236,31 @@ const records_dir: Inline[u64, 3] = [0x2f737463656a626f, 0x696c626d65737361, 0x7
 @private_kernel
 fn check(ok: bool, code: u64) noalloc {
     if !ok {
-        let stopped = rt.syscall(231, code)
+        let buf = rt.stack_alloc(32, 8)
+        rt.store8(buf, 48)
+        rt.store8(buf + 1, 120)
+        let mut i = 0
+        while i < 16 {
+            let d = (code >> (60 - i * 4)) & 15
+            rt.store8(
+                buf + 2 + i,
+                if d < 10 {
+                    48 + d
+                } else {
+                    87 + d
+                },
+            )
+            i = i + 1
+        }
+        rt.store8(buf + 18, 10)
+        let wrote = rt.syscall(1, 2, buf, 19)
+        let low = code & 255
+        let status = if low == 0 {
+            255
+        } else {
+            low
+        }
+        let stopped = rt.syscall(231, status)
     }
 }
 
@@ -840,7 +864,8 @@ fn idle_pool_laws() noalloc {
     worker.slots = slot
     rt.store8(pool + bytes[PackedPool], 49)
     rt.store64(slot + rt.offset_of(PackedSlot, op), 23)
-    rt.store64(node + rt.offset_of(CustodyNode, pool), pool)
+    let cn = rt.borrow_mut(CustodyNode, node)
+    cn.role = PackedWorker(pool)
     rt.store64(session + rt.offset_of(ServingSession, stream), rt.load32(pair + 8))
     rt.store64(session + rt.offset_of(ServingSession, nodes), node)
     rt.store64(session + rt.offset_of(ServingSession, count), 1)
@@ -1459,7 +1484,7 @@ fn serving_layout_laws() noalloc {
         rt.offset_of(ServingSession, journal),
         136,
         bytes[IngressReceiver],
-        rt.offset_of(ServingSession, journal_op),
+        rt.offset_of(ServingSession, next_leaf_id),
         168,
         bytes[u64],
         rt.offset_of(ServingSession, offers),
@@ -1473,31 +1498,31 @@ fn serving_layout_laws() noalloc {
         bytes[u64],
     ]
     serving_spans(rt.ptr(serving_session), 22, bytes[ServingSession], 213)
-    check(bytes[CustodyNode] == 88 && rt.align_of(CustodyNode) == 8, 214)
+    check(
+        bytes[NodeRole] == 16
+            && rt.align_of(NodeRole) == 8
+            && bytes[CustodyNode] == 80
+            && rt.align_of(CustodyNode) == 8,
+        214,
+    )
     let custody_node = [
         rt.offset_of(CustodyNode, child),
         0,
         bytes[ServingChild],
-        rt.offset_of(CustodyNode, op),
+        rt.offset_of(CustodyNode, role),
         32,
-        bytes[u64],
+        bytes[NodeRole],
         rt.offset_of(CustodyNode, leaf),
-        40,
+        48,
         bytes[Inline[u8, 20]],
-        rt.offset_of(CustodyNode, assembly),
-        60,
-        bytes[u32],
         rt.offset_of(CustodyNode, started),
-        64,
-        bytes[u64],
+        68,
+        bytes[bool],
         rt.offset_of(CustodyNode, front),
         72,
         bytes[u64],
-        rt.offset_of(CustodyNode, pool),
-        80,
-        bytes[u64],
     ]
-    serving_spans(rt.ptr(custody_node), 7, bytes[CustodyNode], 214)
+    serving_spans(rt.ptr(custody_node), 5, bytes[CustodyNode], 214)
     check(bytes[CustodyListener] == 16 && rt.align_of(CustodyListener) == 8, 215)
     let custody_listener = [
         rt.offset_of(CustodyListener, id),
@@ -2058,6 +2083,444 @@ fn worker_frame_law() noalloc {
     close_fd(j.producer)
 }
 
+// "ep\0reg\0bkt\0pfx\0"
+const law_journal_body: Inline[u64, 2] = [0x6200676572007065, 0x78667000746b]
+
+// "law-custody.sock"
+const law_custody_sock: Inline[u64, 3] = [0x7375632d77616c, 0x636f732e79646f74, 0x6b]
+
+@private_kernel
+fn law_bind_custody_listener(name: u64) -> u64 noalloc {
+    let addr = rt.stack_alloc(bytes[ServingUnixAddress], 8)
+    let n = length(name)
+    rt.zero(addr, bytes[ServingUnixAddress])
+    rt.store16(addr + rt.offset_of(ServingUnixAddress, family), 1)
+    rt.copy(addr + rt.offset_of(ServingUnixAddress, path), name, n + 1)
+    let fd = rt.syscall(41, 1, 0x80001, 0)
+    check(!bad(fd) && rt.syscall(49, fd, addr, n + 3) == 0 && rt.syscall(50, fd, 16) == 0, 260)
+    fd
+}
+
+@private_kernel
+fn law_enqueue_op(name: u64, op: u64) -> u64 noalloc {
+    let addr = rt.stack_alloc(bytes[ServingUnixAddress], 8)
+    let n = length(name)
+    rt.zero(addr, bytes[ServingUnixAddress])
+    rt.store16(addr + rt.offset_of(ServingUnixAddress, family), 1)
+    rt.copy(addr + rt.offset_of(ServingUnixAddress, path), name, n + 1)
+    let fd = rt.syscall(41, 1, 0x80001, 0)
+    let word = [op]
+    check(!bad(fd) && rt.syscall(42, fd, addr, n + 3) == 0 && send_all(fd, rt.ptr(word), 8), 261)
+    fd
+}
+
+@private_kernel
+fn law_expect_reply(peer: u64, want_kind: u64, want_op: u64, want_a: u64, tag: u64) noalloc {
+    let reply = rt.stack_alloc(bytes[CustodyFrame], 8)
+    check(receive_all(peer, reply, bytes[CustodyFrame]), tag)
+    let frame = rt.borrow(CustodyFrame, reply)
+    check(rt.u64(frame.kind) == want_kind && frame.op == want_op && frame.a == want_a, tag + 1)
+}
+
+@private_kernel
+fn law_expect_assembly_code(s: u64, peer: u64, op: u64, want_code: u64, tag: u64) noalloc {
+    let cli = law_enqueue_op(rt.global(law_custody_sock), op)
+    check(assembly_start(s, op), tag)
+    close_fd(cli)
+    law_expect_reply(peer, 3, op, want_code, tag + 1)
+}
+
+@private_kernel
+fn law_expect_helper_code(s: u64, peer: u64, op: u64, want_code: u64, tag: u64) noalloc {
+    let cli = law_enqueue_op(rt.global(law_custody_sock), op)
+    check(helper_start(s, op, 0), tag)
+    close_fd(cli)
+    law_expect_reply(peer, 3, op, want_code, tag + 1)
+}
+
+@private_kernel
+fn law_expect_journal_code(s: u64, peer: u64, op: u64, want_code: u64, tag: u64) noalloc {
+    check(journal_start(s, op, 1, rt.global(law_journal_body), 15), tag)
+    law_expect_reply(peer, 3, op, want_code, tag + 1)
+}
+
+@private_kernel
+fn law_expect_workload_code(s: u64, peer: u64, op: u64, want_code: u64, tag: u64) noalloc {
+    let body = rt.stack_alloc(256, 8)
+    rt.copy(body, rt.global(good_name), 64)
+    rt.store64(body + 64, 0x400000004000)
+    check(start_workload(s, op, body, 71, 0, 1, false), tag)
+    law_expect_reply(peer, 3, op, want_code, tag + 1)
+}
+
+@private_kernel
+fn law_close_other_fds(keep: u64) noalloc {
+    let mut fd = 3
+    while fd < 256 {
+        if fd != keep {
+            close_fd(fd)
+        }
+        fd = fd + 1
+    }
+}
+
+@private_kernel
+fn law_spawn_child(s: u64, role: NodeRole) -> u64 noalloc {
+    check(grow_nodes(s), 262)
+    let session = rt.borrow_mut(ServingSession, s)
+    let idx = session.count
+    let node = node_at(s, idx)
+    rt.zero(node, bytes[CustodyNode])
+    let entry = rt.borrow_mut(CustodyNode, node)
+    entry.role = role
+    entry.started = true
+    let pipe = rt.stack_alloc(bytes[ServingPair], 8)
+    check(rt.syscall(293, pipe, 0x80000) == 0, 263)
+    let pid = clone_leaf(node, 0, 0, 0)
+    if pid == 0 {
+        let read_fd = rt.u64(rt.borrow(ServingPair, pipe).first)
+        law_close_other_fds(read_fd)
+        let byte = rt.stack_alloc(8, 8)
+        let got = rt.syscall(0, read_fd, byte, 1)
+        let done = rt.syscall(231, 0)
+    }
+    close_fd(rt.u64(rt.borrow(ServingPair, pipe).first))
+    check(!bad(pid), 264)
+    session.count = idx + 1
+    rt.u64(rt.borrow(ServingPair, pipe).second)
+}
+
+@private_kernel
+fn law_spawn_pool(s: u64, key_byte: u64, peer_fd_out: u64) -> u64 noalloc {
+    check(grow_nodes(s), 265)
+    let pair = rt.stack_alloc(bytes[ServingPair], 8)
+    check(rt.syscall(53, 1, 0x80005, 0, pair) == 0, 266)
+    let pool = mapped(bytes[PackedPool] + 1)
+    check(!bad(pool), 267)
+    let worker = rt.borrow_mut(PackedPool, pool)
+    worker.channel = rt.u64(rt.borrow(ServingPair, pair).first)
+    worker.key_size = 1
+    rt.store8(pool + bytes[PackedPool], key_byte)
+    let session = rt.borrow_mut(ServingSession, s)
+    let idx = session.count
+    let node = node_at(s, idx)
+    rt.zero(node, bytes[CustodyNode])
+    let entry = rt.borrow_mut(CustodyNode, node)
+    entry.role = PackedWorker(pool)
+    entry.started = true
+    let pid = clone_leaf(node, 0, 0, 0)
+    if pid == 0 {
+        let sock_fd = rt.u64(rt.borrow(ServingPair, pair).second)
+        law_close_other_fds(sock_fd)
+        let byte = rt.stack_alloc(8, 8)
+        let eof = rt.syscall(0, sock_fd, byte, 1)
+        let done = rt.syscall(
+            231,
+            if eof == 0 {
+                0
+            } else {
+                1
+            },
+        )
+    }
+    check(!bad(pid), 268)
+    session.count = idx + 1
+    rt.store64(peer_fd_out, rt.u64(rt.borrow(ServingPair, pair).second))
+    pool
+}
+
+@private_kernel
+fn law_add_slot(pool: u64, op: u64, front_fd: u64) noalloc {
+    let slot = mapped(bytes[PackedSlot])
+    check(!bad(slot), 269)
+    let worker = rt.borrow_mut(PackedPool, pool)
+    let entry = rt.borrow_mut(PackedSlot, slot)
+    entry.next = worker.slots
+    entry.op = op
+    entry.front = front_fd
+    worker.slots = slot
+    worker.idle_until = 0
+}
+
+@private_kernel
+fn custody_role_and_op_laws() noalloc {
+    let dir = directory(0 - 100, rt.global(here))
+    let stream_pair = rt.stack_alloc(bytes[ServingPair], 8)
+    let launcher = rt.stack_alloc(bytes[ServingChild], 8)
+    let session = rt.stack_alloc(bytes[ServingSession], 8)
+    let poll = rt.stack_alloc(128, 8)
+    let pool_peer = rt.stack_alloc(16, 8)
+    let front_pair = rt.stack_alloc(bytes[ServingPair], 8)
+    let jpair_a = rt.stack_alloc(bytes[ServingPair], 8)
+    let jpair_b = rt.stack_alloc(bytes[ServingPair], 8)
+    check(!bad(dir) && rt.syscall(53, 1, 0x80001, 0, stream_pair) == 0, 270)
+    let peer = rt.u64(rt.borrow(ServingPair, stream_pair).second)
+    let listener = law_bind_custody_listener(rt.global(law_custody_sock))
+    rt.zero(launcher, bytes[ServingChild])
+    let lp = rt.borrow_mut(ServingChild, launcher)
+    lp.pid = rt.syscall(39)
+    rt.zero(session, bytes[ServingSession])
+    let sess = rt.borrow_mut(ServingSession, session)
+    sess.dir = dir
+    sess.listener = listener
+    sess.stream = rt.u64(rt.borrow(ServingPair, stream_pair).first)
+    sess.launcher = launcher
+
+    // (a) Warm PackedPool worker: spawning op 41 active -> rejected everywhere; after exit -> reusable everywhere.
+    let pool1 = law_spawn_pool(session, 49, pool_peer)
+    law_add_slot(pool1, 41, 0)
+    check(session_has_op(session, 41) && !session_has_op(session, 42), 271)
+    law_expect_assembly_code(session, peer, 41, 5, 272)
+    law_expect_helper_code(session, peer, 41, 5, 274)
+    law_expect_journal_code(session, peer, 41, 5, 276)
+    law_expect_workload_code(session, peer, 41, 5, 278)
+
+    let exit41 = [41, 0, 0]
+    check(send_all(rt.load64(pool_peer), rt.ptr(exit41), bytes[PackedExit]), 280)
+    check(pool_event(session, node_at(session, 0)), 281)
+    law_expect_reply(peer, 4, 41, 0, 282)
+    check(
+        sess.count == 1
+            && !session_has_op(session, 41)
+            && remaining(rt.borrow(PackedPool, pool1).idle_until) != 0,
+        284,
+    )
+    law_expect_assembly_code(session, peer, 41, 12, 285)
+    law_expect_helper_code(session, peer, 41, 3, 287)
+    law_expect_journal_code(session, peer, 41, 3, 289)
+    law_expect_workload_code(session, peer, 41, 1, 291)
+
+    // (b) Subsequent op 42 active in PackedPool.slots -> rejected everywhere while exited op 41 stays reusable.
+    check(rt.syscall(53, 1, 0x80001, 0, front_pair) == 0, 293)
+    close_fd(rt.u64(rt.borrow(ServingPair, front_pair).second))
+    law_add_slot(pool1, 42, rt.u64(rt.borrow(ServingPair, front_pair).first))
+    check(session_has_op(session, 42) && !session_has_op(session, 41), 294)
+    law_expect_assembly_code(session, peer, 42, 5, 295)
+    law_expect_helper_code(session, peer, 42, 5, 297)
+    law_expect_journal_code(session, peer, 42, 5, 299)
+    law_expect_workload_code(session, peer, 42, 5, 301)
+    law_expect_assembly_code(session, peer, 41, 12, 303)
+    law_expect_helper_code(session, peer, 41, 3, 305)
+    let taken42 = take_front_fd(session, 42)
+    check(taken42 != 0 && take_front_fd(session, 42) == 0, 307)
+    close_fd(taken42)
+
+    // Third op 43 on same warm pool collides everywhere; end_pool reports both active slots.
+    law_add_slot(pool1, 43, 0)
+    law_expect_assembly_code(session, peer, 43, 5, 308)
+    law_expect_helper_code(session, peer, 43, 5, 310)
+    check(end_pool(session, node_at(session, 0), true), 312)
+    close_fd(rt.load64(pool_peer))
+    law_expect_reply(peer, 4, 43, 0, 313)
+    law_expect_reply(peer, 4, 42, 0, 315)
+    check(
+        sess.count == 0
+            && !session_has_op(session, 42)
+            && !session_has_op(session, 43)
+            && reap_adopted(),
+        317,
+    )
+
+    // (c) Explicit Janitor role: zero op == 0 sentinel collision, replacement demotion, next_leaf_id preserved.
+    check(rt.syscall(53, 1, 0x80002, 0, jpair_a) == 0, 318)
+    let jfd_a = rt.u64(rt.borrow(ServingPair, jpair_a).first)
+    rt.store32(
+        session + rt.offset_of(ServingSession, journal) + rt.offset_of(IngressReceiver, datagram),
+        jfd_a,
+    )
+    sess.next_leaf_id = 777
+    let gate_d0 = law_spawn_child(session, Dedicated(0))
+    let gate_j55 = law_spawn_child(session, Janitor(55))
+    check(session_has_op(session, 0) && session_has_op(session, 55), 319)
+    law_expect_helper_code(session, peer, 0, 5, 320)
+
+    // Dedicated(0) exits: must NOT close Janitor(55)'s journal receiver or touch next_leaf_id.
+    close_fd(gate_d0)
+    check(wait_event(rt.u64(rt.borrow(ServingChild, node_at(session, 0)).pidfd), 1, 5000), 322)
+    rt.zero(poll, 128)
+    rt.store16(serving_poll(poll, 6) + rt.offset_of(ServingPoll, returned), 1)
+    check(collect_exits(session, poll, 2), 323)
+    law_expect_reply(peer, 4, 0, 0, 324)
+    check(
+        sess.count == 1
+            && !session_has_op(session, 0)
+            && session_has_op(session, 55)
+            && sess.next_leaf_id == 777
+            && rt.u64(
+                rt.borrow(IngressReceiver, session + rt.offset_of(ServingSession, journal))
+                    .datagram,
+            )
+                == jfd_a
+            && !bad(rt.syscall(72, jfd_a, 1)),
+        326,
+    )
+
+    // Replace Janitor(55) with Janitor(0) before 55 exits: journal_close_receiver demotes 55 to Dedicated(55).
+    let gate_j0 = law_spawn_child(session, Dedicated(0))
+    journal_close_receiver(session)
+    close_fd(rt.u64(rt.borrow(ServingPair, jpair_a).second))
+    check(
+        rt.u64(rt.borrow(IngressReceiver, session + rt.offset_of(ServingSession, journal)).datagram)
+            == 0
+            && sess.next_leaf_id == 777
+            && bad(rt.syscall(72, jfd_a, 1))
+            && match rt.borrow(CustodyNode, node_at(session, 0)).role {
+                Dedicated(v) => v == 55,
+                Assembly(_) => false,
+                Janitor(_) => false,
+                PackedWorker(_) => false,
+            },
+        327,
+    )
+    check(rt.syscall(53, 1, 0x80002, 0, jpair_b) == 0, 328)
+    let jfd_b = rt.u64(rt.borrow(ServingPair, jpair_b).first)
+    rt.store32(
+        session + rt.offset_of(ServingSession, journal) + rt.offset_of(IngressReceiver, datagram),
+        jfd_b,
+    )
+    let jn = rt.borrow_mut(CustodyNode, node_at(session, 1))
+    jn.role = Janitor(0)
+
+    // Demoted former janitor 55 exits: must NOT close Janitor(0)'s journal receiver.
+    close_fd(gate_j55)
+    check(wait_event(rt.u64(rt.borrow(ServingChild, node_at(session, 0)).pidfd), 1, 5000), 329)
+    rt.zero(poll, 128)
+    rt.store16(serving_poll(poll, 6) + rt.offset_of(ServingPoll, returned), 1)
+    check(collect_exits(session, poll, 2), 330)
+    law_expect_reply(peer, 4, 55, 0, 331)
+    check(
+        sess.count == 1
+            && session_has_op(session, 0)
+            && !session_has_op(session, 55)
+            && rt.u64(
+                rt.borrow(IngressReceiver, session + rt.offset_of(ServingSession, journal))
+                    .datagram,
+            )
+                == jfd_b
+            && !bad(rt.syscall(72, jfd_b, 1)),
+        333,
+    )
+
+    // Janitor(0) exits: MUST close journal receiver and report op == 0 without clobbering next_leaf_id.
+    close_fd(gate_j0)
+    check(wait_event(rt.u64(rt.borrow(ServingChild, node_at(session, 0)).pidfd), 1, 5000), 334)
+    rt.zero(poll, 128)
+    rt.store16(serving_poll(poll, 6) + rt.offset_of(ServingPoll, returned), 1)
+    check(collect_exits(session, poll, 1), 335)
+    law_expect_reply(peer, 4, 0, 0, 336)
+    close_fd(rt.u64(rt.borrow(ServingPair, jpair_b).second))
+    check(
+        sess.count == 0
+            && !session_has_op(session, 0)
+            && sess.next_leaf_id == 777
+            && rt.u64(
+                rt.borrow(IngressReceiver, session + rt.offset_of(ServingSession, journal))
+                    .datagram,
+            )
+                == 0
+            && bad(rt.syscall(72, jfd_b, 1))
+            && reap_adopted(),
+        338,
+    )
+
+    // Multi-op churn across Dedicated / Assembly / PackedWorker (2 pools) / Janitor.
+    check(rt.syscall(53, 1, 0x80002, 0, jpair_a) == 0, 339)
+    let jfd_c = rt.u64(rt.borrow(ServingPair, jpair_a).first)
+    rt.store32(
+        session + rt.offset_of(ServingSession, journal) + rt.offset_of(IngressReceiver, datagram),
+        jfd_c,
+    )
+    let gate_d100 = law_spawn_child(session, Dedicated(100))
+    let gate_a200 = law_spawn_child(session, Assembly(200))
+    let pool_a = law_spawn_pool(session, 97, pool_peer)
+    let pool_b = law_spawn_pool(session, 98, pool_peer + 8)
+    let gate_j500 = law_spawn_child(session, Janitor(500))
+    law_add_slot(pool_a, 300, 0)
+    law_add_slot(pool_a, 301, 0)
+    law_add_slot(pool_b, 400, 0)
+    check(
+        sess.count == 5
+            && session_has_assembly(session)
+            && session_has_op(session, 100)
+            && session_has_op(session, 200)
+            && session_has_op(session, 300)
+            && session_has_op(session, 301)
+            && session_has_op(session, 400)
+            && session_has_op(session, 500)
+            && !session_has_op(session, 999),
+        340,
+    )
+    // Assembly gate rejects unused op 999 while Assembly(200) is active; helper_start accepts 999 and rejects active ops.
+    law_expect_assembly_code(session, peer, 999, 5, 341)
+    law_expect_helper_code(session, peer, 999, 3, 343)
+    law_expect_helper_code(session, peer, 100, 5, 345)
+    law_expect_helper_code(session, peer, 200, 5, 347)
+    law_expect_helper_code(session, peer, 301, 5, 349)
+    law_expect_helper_code(session, peer, 400, 5, 351)
+    law_expect_helper_code(session, peer, 500, 5, 353)
+
+    // Assembly(200) exits (swap-removes Janitor(500) into index 1): assembly slot clears while Janitor(500) stays open.
+    close_fd(gate_a200)
+    check(wait_event(rt.u64(rt.borrow(ServingChild, node_at(session, 1)).pidfd), 1, 5000), 355)
+    rt.zero(poll, 128)
+    rt.store16(serving_poll(poll, 7) + rt.offset_of(ServingPoll, returned), 1)
+    check(collect_exits(session, poll, 5), 356)
+    law_expect_reply(peer, 4, 200, 0, 357)
+    check(
+        sess.count == 4
+            && !session_has_assembly(session)
+            && !session_has_op(session, 200)
+            && session_has_op(session, 500)
+            && !bad(rt.syscall(72, jfd_c, 1)),
+        359,
+    )
+    law_expect_assembly_code(session, peer, 200, 12, 360)
+
+    // Exit slot 300 from pool_a (at index 2), verify reuse allowed, then move op 300 to pool_b.
+    let exit300 = [300, 0, 0]
+    check(send_all(rt.load64(pool_peer), rt.ptr(exit300), bytes[PackedExit]), 362)
+    check(pool_event(session, node_at(session, 2)), 363)
+    law_expect_reply(peer, 4, 300, 0, 364)
+    check(!session_has_op(session, 300) && session_has_op(session, 301), 366)
+    law_expect_assembly_code(session, peer, 300, 12, 367)
+    law_expect_helper_code(session, peer, 300, 3, 369)
+    law_expect_assembly_code(session, peer, 301, 5, 371)
+    law_expect_helper_code(session, peer, 301, 5, 373)
+
+    law_add_slot(pool_b, 300, 0)
+    check(session_has_op(session, 300), 375)
+    law_expect_assembly_code(session, peer, 300, 5, 376)
+    law_expect_helper_code(session, peer, 300, 5, 378)
+
+    // Drain everything cleanly and verify zero leaked children or fds.
+    close_fd(gate_d100)
+    close_fd(gate_j500)
+    check(drain_nodes(session), 380)
+    journal_cleanup(session)
+    close_fd(rt.u64(rt.borrow(ServingPair, jpair_a).second))
+    close_fd(rt.load64(pool_peer))
+    close_fd(rt.load64(pool_peer + 8))
+    check(
+        sess.count == 0
+            && rt.u64(
+                rt.borrow(IngressReceiver, session + rt.offset_of(ServingSession, journal))
+                    .datagram,
+            )
+                == 0
+            && bad(rt.syscall(72, jfd_c, 1))
+            && reap_adopted(),
+        381,
+    )
+    if sess.capacity != 0 {
+        let freed = rt.syscall(11, sess.nodes, node_table(sess.capacity))
+    }
+    close_fd(listener)
+    check(remove_socket(dir, rt.global(law_custody_sock)), 382)
+    close_fd(rt.u64(rt.borrow(ServingPair, stream_pair).first))
+    close_fd(peer)
+    close_fd(dir)
+}
+
 @private_kernel
 pub fn hirsel_core_serving_tests(argc: i32, argv: u64, env: u64) -> i32 noalloc {
     serving_layout_laws()
@@ -2070,6 +2533,7 @@ pub fn hirsel_core_serving_tests(argc: i32, argv: u64, env: u64) -> i32 noalloc 
     assembly_filter_laws()
     packed_transfer_laws()
     idle_pool_laws()
+    custody_role_and_op_laws()
     let path = rt.stack_alloc(4096, 8)
     check(group_path(path) != 0, 92)
     let root = directory(0 - 100, path)

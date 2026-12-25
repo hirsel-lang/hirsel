@@ -50,6 +50,12 @@ serving-layout-guard:
 	else
 	    test $$? = 1
 	fi
+	@if grep -nE '\bjournal_op\b|CustodyNode[^;]*\.(op|assembly|pool)\b|offset_of\(CustodyNode,[[:space:]]*(op|assembly|pool)\)' runtime/hirsel-serving-linux/*.hirsel; then
+	    echo "Duplicate CustodyNode op/role fields or journal_op sentinel. Use NodeRole and session_has_op." >&2
+	    exit 1
+	else
+	    test $$? = 1
+	fi
 
 .PHONY: packed
 packed: serving-layout-guard

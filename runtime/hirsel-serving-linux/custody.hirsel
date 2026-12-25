@@ -437,6 +437,87 @@ fn drop_node(s: u64, node: u64) noalloc {
 }
 
 @private_kernel
+fn node_has_op(node: u64, op: u64) -> bool noalloc {
+    match rt.borrow(CustodyNode, node).role {
+        Dedicated(held) => held == op,
+        Assembly(held) => held == op,
+        Janitor(held) => held == op,
+        PackedWorker(pool) => pool_has_op(pool, op),
+    }
+}
+
+@private_kernel
+fn session_has_op(s: u64, op: u64) -> bool noalloc {
+    let count = rt.borrow(ServingSession, s).count
+    let mut i = 0
+    let mut found = false
+    while !found && i < count {
+        found = node_has_op(node_at(s, i), op)
+        i = i + 1
+    }
+    found
+}
+
+@private_kernel
+fn session_has_assembly(s: u64) -> bool noalloc {
+    let count = rt.borrow(ServingSession, s).count
+    let mut i = 0
+    let mut found = false
+    while !found && i < count {
+        found = match rt.borrow(CustodyNode, node_at(s, i)).role {
+            Assembly(_) => true,
+            Dedicated(_) => false,
+            Janitor(_) => false,
+            PackedWorker(_) => false,
+        }
+        i = i + 1
+    }
+    found
+}
+
+@private_kernel
+fn take_front_fd(s: u64, op: u64) -> u64 noalloc {
+    let count = rt.borrow(ServingSession, s).count
+    let mut i = 0
+    let mut fd = 0
+    while fd == 0 && i < count {
+        let held = rt.borrow_mut(CustodyNode, node_at(s, i))
+        fd = match held.role {
+            PackedWorker(pool) => take_slot_front(pool, op),
+            Dedicated(held_op) => {
+                if held_op == op {
+                    let got = held.front
+                    held.front = 0
+                    got
+                } else {
+                    0
+                }
+            },
+            Assembly(held_op) => {
+                if held_op == op {
+                    let got = held.front
+                    held.front = 0
+                    got
+                } else {
+                    0
+                }
+            },
+            Janitor(held_op) => {
+                if held_op == op {
+                    let got = held.front
+                    held.front = 0
+                    got
+                } else {
+                    0
+                }
+            },
+        }
+        i = i + 1
+    }
+    fd
+}
+
+@private_kernel
 fn oom_count(group: u64) -> u64 noalloc {
     let data = rt.stack_alloc(1024, 8)
     let fd = opened(group, rt.global(memory_events), 0)
@@ -484,7 +565,7 @@ fn end_node(s: u64, node: u64, out: u64) -> bool noalloc {
     }
     rt.store64(
         out + rt.offset_of(CustodyExit, reason),
-        if rt.borrow(CustodyNode, node).started == 0 {
+        if !rt.borrow(CustodyNode, node).started {
             2
         } else if rt.u64(rt.borrow(ServingSignal, info).code) == 1 {
             0
@@ -607,18 +688,13 @@ fn exec_result(node: u64, pipe: u64) -> u64 noalloc {
         rt.load64(word)
     } else {
         let rc = hirsel_core_host_reap(rt.u64(rt.borrow(ServingChild, node).pidfd), info, 0x1000001)
-        rt.store64(
-            node + rt.offset_of(CustodyNode, started),
-            if rc == 0
-                && (
-                    rt.u64(rt.borrow(ServingSignal, info).pid) == 0
-                        || rt.u64(rt.borrow(ServingSignal, info).code) == 1
-                ) {
-                1
-            } else {
-                0
-            },
-        )
+        let entry = rt.borrow_mut(CustodyNode, node)
+        entry
+            .started = rc == 0
+            && (
+                rt.u64(rt.borrow(ServingSignal, info).pid) == 0
+                    || rt.u64(rt.borrow(ServingSignal, info).code) == 1
+            )
         0
     }
 }
@@ -626,7 +702,7 @@ fn exec_result(node: u64, pipe: u64) -> u64 noalloc {
 @private_kernel
 fn spawn_node(
     s: u64,
-    op: u64,
+    role: NodeRole,
     image: u64,
     cwd: u64,
     limit: u64,
@@ -642,25 +718,20 @@ fn spawn_node(
     let error = rt.stack_alloc(8, 8)
     let parent = rt.syscall(39)
     let root = session.root
+    let leaf_id = session.next_leaf_id + 1
+    session.next_leaf_id = leaf_id
     let mut i = 0
     while i < 8 {
-        rt.store8(raw + i, op >> (56 - i * 8))
+        rt.store8(raw + i, leaf_id >> (56 - i * 8))
         i = i + 1
     }
+    rt.zero(node, bytes[CustodyNode])
     rt.store8(node + rt.offset_of(CustodyNode, leaf), 119)
     hex_text(node + rt.offset_of(CustodyNode, leaf) + 1, raw, 8)
-    rt.store64(node + rt.offset_of(CustodyNode, op), op)
-    rt.store32(
-        node + rt.offset_of(CustodyNode, assembly),
-        if assembly_kit == 0 {
-            0
-        } else {
-            1
-        },
-    )
-    rt.store64(node + rt.offset_of(CustodyNode, started), 0)
-    rt.store64(node + rt.offset_of(CustodyNode, front), 0)
-    rt.store64(node + rt.offset_of(CustodyNode, pool), 0)
+    let entry = rt.borrow_mut(CustodyNode, node)
+    entry.role = role
+    entry.started = false
+    entry.front = 0
     if rt.syscall(293, pair, 0x80000) != 0 {
         24
     } else {
@@ -764,6 +835,7 @@ fn start_workload(
     packed: bool,
 ) -> bool noalloc {
     let session = rt.borrow(ServingSession, s)
+    let before = session.count
     let stream = streams & 3
     let seated = (streams & 8) != 0
     let record = rt.stack_alloc(bytes[AssemblyRecord], 8)
@@ -828,7 +900,7 @@ fn start_workload(
     }
     let mut code = if !framed {
         0 - 1
-    } else if !has_jfds || bad(fd) || bad(places) {
+    } else if !has_jfds || bad(fd) || bad(places) || session_has_op(s, op) {
         5
     } else {
         assembly_record(session.dir, body, record)
@@ -941,7 +1013,7 @@ fn start_workload(
                 )
             }
             error = if grow_nodes(s) {
-                spawn_node(s, op, image, cwd, find(leaf, 0) + 1, words, env, table, 0)
+                spawn_node(s, Dedicated(op), image, cwd, find(leaf, 0) + 1, words, env, table, 0)
             } else {
                 12
             }
@@ -951,10 +1023,8 @@ fn start_workload(
             if stream == 1 {
                 close_fd(rt.u64(rt.borrow(ServingPair, front).second))
                 if code == 0 {
-                    rt.store64(
-                        node_at(s, session.count - 1) + rt.offset_of(CustodyNode, front),
-                        rt.u64(rt.borrow(ServingPair, front).first),
-                    )
+                    let spawned = rt.borrow_mut(CustodyNode, node_at(s, before))
+                    spawned.front = rt.u64(rt.borrow(ServingPair, front).first)
                 } else {
                     close_fd(rt.u64(rt.borrow(ServingPair, front).first))
                 }
@@ -992,20 +1062,26 @@ fn start_workload(
         false
     } else if code != 0 {
         let mut drained = true
-        if !packed
-            && code == 6
-            && count != 0
-            && rt.borrow(CustodyNode, node_at(s, count - 1)).op == op {
-            let node = node_at(s, count - 1)
+        if !packed && code == 6 && count > before {
+            let node = node_at(s, before)
             kill_node(s, node)
             drained = end_node(s, node, gone)
             drop_node(s, node)
         }
         drained && custody_reply(s, 3, op, code, error)
-    } else if packed || rt.borrow(CustodyNode, node_at(s, count - 1)).started == 1 {
+    } else if packed || rt.borrow(CustodyNode, node_at(s, before)).started {
         custody_reply(s, 2, op, 0, 0)
     } else {
         true
+    }
+}
+
+@private_kernel
+fn signal_node(s: u64, node: u64, signal: u64) noalloc {
+    if signal == 9 {
+        kill_node(s, node)
+    } else {
+        let sent = rt.syscall(424, rt.u64(rt.borrow(ServingChild, node).pidfd), 15, 0, 0)
     }
 }
 
@@ -1014,14 +1090,23 @@ fn signal_workload(s: u64, op: u64, signal: u64) -> bool noalloc {
     let mut i = 0
     while i < rt.borrow(ServingSession, s).count {
         let node = node_at(s, i)
-        if rt.borrow(CustodyNode, node).pool != 0 {
-            signal_slot(node, op, signal)
-        } else if rt.borrow(CustodyNode, node).op == op {
-            if signal == 9 {
-                kill_node(s, node)
-            } else {
-                let sent = rt.syscall(424, rt.u64(rt.borrow(ServingChild, node).pidfd), 15, 0, 0)
-            }
+        match rt.borrow(CustodyNode, node).role {
+            PackedWorker(pool) => signal_slot(pool, op, signal),
+            Dedicated(held) => {
+                if held == op {
+                    signal_node(s, node, signal)
+                }
+            },
+            Assembly(held) => {
+                if held == op {
+                    signal_node(s, node, signal)
+                }
+            },
+            Janitor(held) => {
+                if held == op {
+                    signal_node(s, node, signal)
+                }
+            },
         }
         i = i + 1
     }
@@ -1139,21 +1224,12 @@ fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64) -> bool noalloc {
     let session = rt.borrow(ServingSession, s)
     let frame = rt.stack_alloc(176, 8)
     let receiver = session.receiver
-    let mut i = 0
-    let mut node = 0
-    while node == 0 && i < session.count {
-        let held = node_at(s, i)
-        if rt.borrow(CustodyNode, held).pool != 0 {
-            node = slot_front(held, op)
-        } else if rt.borrow(CustodyNode, held).op == op && rt.borrow(CustodyNode, held).front != 0 {
-            node = held + rt.offset_of(CustodyNode, front)
-        }
-        i = i + 1
-    }
+    let front = take_front_fd(s, op)
     let row = listener_at(s, id)
-    if node == 0 {
+    if front == 0 {
         custody_reply(s, 6, op, 0, 0)
     } else if id != 0 && row == 0 {
+        close_fd(front)
         false
     } else {
         let transfer = attach(
@@ -1163,10 +1239,9 @@ fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64) -> bool noalloc {
             } else {
                 rt.u64(rt.borrow(CustodyListener, row).socket)
             },
-            rt.load64(node),
+            front,
         )
-        close_fd(rt.load64(node))
-        rt.store64(node, 0)
+        close_fd(front)
         rt.store32(frame + rt.offset_of(IngressFrame, length), n + bytes[IngressFrame] - bytes[u32])
         rt.store8(frame + rt.offset_of(IngressFrame, kind), 1)
         rt.store64(frame + rt.offset_of(IngressFrame, transfer), transfer)
@@ -1339,32 +1414,61 @@ fn collect_exits(s: u64, poll: u64, polled: u64) -> bool noalloc {
     while i != 0 && ok {
         i = i - 1
         let node = node_at(s, i)
-        let pool = rt.borrow(CustodyNode, node).pool
+        let role = rt.borrow(CustodyNode, node).role
         if serving_events(poll, 6 + i) != 0 {
-            if pool != 0 {
-                ok = pool_event(s, node)
-            } else {
-                let op = rt.borrow(CustodyNode, node).op
-                if op == rt.borrow(ServingSession, s).journal_op {
+            ok = match role {
+                PackedWorker(_) => pool_event(s, node),
+                Janitor(op) => {
                     journal_close_receiver(s)
-                }
-                ok = end_node(s, node, out)
-                drop_node(s, node)
-                ok = ok
-                    && custody_reply(
-                        s,
-                        4,
-                        op,
-                        rt.borrow(CustodyExit, out).reason,
-                        rt.borrow(CustodyExit, out).status,
-                    )
+                    let done = end_node(s, node, out)
+                    drop_node(s, node)
+                    done
+                        && custody_reply(
+                            s,
+                            4,
+                            op,
+                            rt.borrow(CustodyExit, out).reason,
+                            rt.borrow(CustodyExit, out).status,
+                        )
+                },
+                Dedicated(op) => {
+                    let done = end_node(s, node, out)
+                    drop_node(s, node)
+                    done
+                        && custody_reply(
+                            s,
+                            4,
+                            op,
+                            rt.borrow(CustodyExit, out).reason,
+                            rt.borrow(CustodyExit, out).status,
+                        )
+                },
+                Assembly(op) => {
+                    let done = end_node(s, node, out)
+                    drop_node(s, node)
+                    done
+                        && custody_reply(
+                            s,
+                            4,
+                            op,
+                            rt.borrow(CustodyExit, out).reason,
+                            rt.borrow(CustodyExit, out).status,
+                        )
+                },
             }
             any = true
-        } else if pool != 0 {
-            let deadline = rt.borrow(PackedPool, pool).idle_until
-            if deadline != 0 && remaining(deadline) == 0 {
-                ok = end_pool(s, node, false)
-                any = true
+        } else {
+            match role {
+                PackedWorker(pool) => {
+                    let deadline = rt.borrow(PackedPool, pool).idle_until
+                    if deadline != 0 && remaining(deadline) == 0 {
+                        ok = end_pool(s, node, false)
+                        any = true
+                    }
+                },
+                Dedicated(_) => {},
+                Assembly(_) => {},
+                Janitor(_) => {},
             }
         }
     }
@@ -1411,18 +1515,20 @@ fn custody_loop(s: u64) -> bool noalloc {
         let mut i = 0
         while i < count {
             let node = node_at(s, i)
-            let pool = rt.borrow(CustodyNode, node).pool
-            let fd = if pool == 0 {
-                rt.u64(rt.borrow(ServingChild, node).pidfd)
-            } else {
-                let deadline = rt.borrow(PackedPool, pool).idle_until
-                if deadline != 0 {
-                    let left = remaining(deadline)
-                    if left < wait {
-                        wait = left
+            let fd = match rt.borrow(CustodyNode, node).role {
+                PackedWorker(pool) => {
+                    let deadline = rt.borrow(PackedPool, pool).idle_until
+                    if deadline != 0 {
+                        let left = remaining(deadline)
+                        if left < wait {
+                            wait = left
+                        }
                     }
-                }
-                rt.borrow(PackedPool, pool).channel
+                    rt.borrow(PackedPool, pool).channel
+                },
+                Dedicated(_) => rt.u64(rt.borrow(ServingChild, node).pidfd),
+                Assembly(_) => rt.u64(rt.borrow(ServingChild, node).pidfd),
+                Janitor(_) => rt.u64(rt.borrow(ServingChild, node).pidfd),
             }
             serving_watch(poll, 6 + i, fd, 1)
             i = i + 1
@@ -1494,11 +1600,22 @@ fn drain_nodes(s: u64) -> bool noalloc {
         if !wait_event(rt.u64(rt.borrow(ServingChild, node).pidfd), 1, remaining(deadline)) {
             kill_node(s, node)
         }
-        if rt.borrow(CustodyNode, node).pool != 0 {
-            ok = end_pool(s, node, false) && ok
-        } else {
-            ok = end_node(s, node, out) && ok
-            drop_node(s, node)
+        match rt.borrow(CustodyNode, node).role {
+            PackedWorker(_) => {
+                ok = end_pool(s, node, false) && ok
+            },
+            Dedicated(_) => {
+                ok = end_node(s, node, out) && ok
+                drop_node(s, node)
+            },
+            Assembly(_) => {
+                ok = end_node(s, node, out) && ok
+                drop_node(s, node)
+            },
+            Janitor(_) => {
+                ok = end_node(s, node, out) && ok
+                drop_node(s, node)
+            },
         }
     }
     ok
