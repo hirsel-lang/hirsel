@@ -63,7 +63,8 @@ pkg fn encode_target(
     id: u32,
     v3: bool,
 ) -> Result[member.Member, EncodeFault] {
-    encode_native_mode(b, live, take plan, id, Cached, v3)
+    let mut scratch = backend_scratch()
+    encode_with_scratch(b, live, take plan, id, false, v3, mut scratch)
 }
 
 pkg fn encode_closed(
@@ -72,17 +73,25 @@ pkg fn encode_closed(
     take plan: machine.Plan,
     id: u32,
 ) -> Result[member.Member, EncodeFault] {
-    encode_native_mode(b, live, take plan, id, Looped, false)
+    let mut scratch = backend_scratch()
+    encode_with_scratch(b, live, take plan, id, true, false, mut scratch)
 }
 
-fn encode_native_mode(
+pkg fn encode_with_scratch(
     b: ir.Body,
     live: liveness.Live,
     take plan: machine.Plan,
     id: u32,
-    lookup: Lookup,
+    closed: bool,
     v3: bool,
+    mut scratch: BackendScratch,
 ) -> Result[member.Member, EncodeFault] {
+    let lookup = if closed {
+        Looped
+    } else {
+        Cached
+    }
+    let v3 = v3 && !closed
     let guard = early_return(b, live, plan)
     let mut p = take plan
     let positive = direct.positive_divisors(b)
@@ -99,7 +108,7 @@ fn encode_native_mode(
             }
         }
     }
-    clean_up(b, live, mut p, Native(guard))
+    clean_up(b, live, mut p, Native(guard), mut scratch)
     let siblings = sibling_calls(b, p, lookup == Cached)
     let Some(g) = guard else {
         return encode_entry(p, id, 0, false, true, lookup, b.origins, v3, siblings, 0)
@@ -151,7 +160,13 @@ fn encode_native_mode(
 type CleanUp = Native(Option[EarlyReturn]) | Contained | ContainedArm
 
 // Rewrite a checked plan before it is encoded.
-fn clean_up(b: ir.Body, live: liveness.Live, mut p: machine.Plan, how: CleanUp) {
+fn clean_up(
+    b: ir.Body,
+    live: liveness.Live,
+    mut p: machine.Plan,
+    how: CleanUp,
+    mut scratch: BackendScratch,
+) {
     for i in 0u64 .. list.len(b.blocks) {
         if let ir.Branch(condition: v, yes: y, no: n) = b.blocks[i].term {
             if !edge_reads(b, live, y, v) && !edge_reads(b, live, n, v) {
@@ -168,9 +183,10 @@ fn clean_up(b: ir.Body, live: liveness.Live, mut p: machine.Plan, how: CleanUp) 
         sink_bank_consts(b, option.is_some(guard), mut p)
     }
     if let ContainedArm = how {
-        tighten_moves(mut p)
+        tighten_moves(mut p, mut scratch)
     } else {
-        tighten(mut p)
+        let mut none: Option[List[lower.DecisionNote]] = None
+        tighten_with(mut p, ir.empty_list(), mut none, mut scratch)
     }
     let weight = direct.block_weights(b)
     if let Native(guard) = how {
@@ -189,6 +205,7 @@ fn clean_up(b: ir.Body, live: liveness.Live, mut p: machine.Plan, how: CleanUp) 
 
 // The clean-up of a checked plan of contained code, whose registers `arm` maps to ARM64.
 pub fn clean_contained(b: ir.Body, live: liveness.Live, mut p: machine.Plan, arm: bool) {
+    let mut scratch = backend_scratch()
     clean_up(
         b,
         live,
@@ -198,6 +215,7 @@ pub fn clean_contained(b: ir.Body, live: liveness.Live, mut p: machine.Plan, arm
         } else {
             Contained
         },
+        mut scratch,
     )
 }
 
@@ -948,6 +966,7 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
     let r10 = 1u64 << int.widen(machine.R10)
     let r11 = 1u64 << int.widen(machine.R11)
     match ops[j] {
+        machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => (0, 0),
         machine.Enter(..) => (0, r11),
         machine.Move(dst: d, src: s) | machine.MovePack(dst: d, src: s) => (loc_bit(s), loc_bit(d)),
         machine.Pack(op: op, count: count, dst: d, left: l, right: r) => {
@@ -1123,6 +1142,9 @@ fn entry_live(ins: List[u64], t: u64) -> u64 {
 // The registers live before op `j`, given those live after it.
 fn live_before(p: machine.Plan, ins: List[u64], ops: List[machine.Op], j: u64, live: u64) -> u64 {
     match ops[j] {
+        machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => live,
+        machine.Move(dst: d, src: s) => (live & ~loc_bit(d)) | loc_bit(s),
+        machine.Imm(dst: d, ..) | machine.Literal(dst: d, ..) => live & ~reg_bit(d),
         machine.Jump(to: t) => entry_live(ins, t),
         machine.Branch(to: t, ..) => live | entry_live(ins, t),
         machine.TaskGuard(to: t, ..) => {
@@ -1158,6 +1180,7 @@ fn live_at(p: machine.Plan, ins: List[u64], mut tail: LiveTail, i: u64, k: u64) 
         tail.block = i
         tail.from = list.len(ops)
         list.clear(mut tail.masks)
+        list.reserve(mut tail.masks, tail.from - k + 1)
         ir.push(mut tail.masks, ALL_REGS)
     }
     while tail.from > k {
@@ -1176,14 +1199,38 @@ type Incoming {
     next: u64,
 }
 
+type LiveLink: plain {
+    first: u64,
+    next: u64,
+}
+
+pkg type BackendScratch {
+    links: List[LiveLink],
+    edges: List[Incoming],
+    ins: List[u64],
+    tail: LiveTail,
+}
+
+pkg fn backend_scratch() -> BackendScratch {
+    BackendScratch(links: [], edges: [], ins: [], tail: no_live_tail())
+}
+
 pkg fn live_ins(p: machine.Plan) -> List[u64] {
+    let mut scratch = backend_scratch()
+    let mut ins: List[u64] = []
+    find_live_ins(p, mut ins, mut scratch)
+    take ins
+}
+
+fn find_live_ins(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
     let n = list.len(p.blocks)
-    let mut first: List[u64] = []
-    ir.fill(mut first, n, int.U64_MAX)
-    let mut edges: List[Incoming] = list.with_capacity(n)
-    let mut ins: List[u64] = list.with_capacity(n)
-    let mut pending: List[u64] = list.with_capacity(n)
-    let mut queued: List[bool] = list.with_capacity(n)
+    ir.clear(mut scratch.links)
+    ir.fill(mut scratch.links, n, LiveLink(first: int.U64_MAX, next: int.U64_MAX))
+    ir.clear(mut scratch.edges)
+    list.reserve(mut scratch.edges, n)
+    ir.clear(mut ins)
+    list.reserve(mut ins, n)
+    let mut pending = n
     for i in 0u64 .. n {
         let ops = view p.blocks[i].ops
         let mut used = 0u64
@@ -1200,9 +1247,9 @@ pkg fn live_ins(p: machine.Plan) -> List[u64] {
                     used = used | (keep & u)
                     let fail_keep = keep & ~d
                     if t < n {
-                        let head = first[t]
-                        first[t] = list.len(edges)
-                        ir.push(mut edges, Incoming(pred: i, keep: fail_keep, next: head))
+                        let head = scratch.links[t].first
+                        scratch.links[t].first = list.len(scratch.edges)
+                        ir.push(mut scratch.edges, Incoming(pred: i, keep: fail_keep, next: head))
                     } else {
                         used = used | (fail_keep & ALL_REGS)
                     }
@@ -1210,9 +1257,9 @@ pkg fn live_ins(p: machine.Plan) -> List[u64] {
                 }
                 machine.Jump(to: t) | machine.Branch(to: t, ..) => {
                     if t < n {
-                        let head = first[t]
-                        first[t] = list.len(edges)
-                        ir.push(mut edges, Incoming(pred: i, keep: keep, next: head))
+                        let head = scratch.links[t].first
+                        scratch.links[t].first = list.len(scratch.edges)
+                        ir.push(mut scratch.edges, Incoming(pred: i, keep: keep, next: head))
                     } else {
                         used = used | (keep & ALL_REGS)
                     }
@@ -1239,29 +1286,30 @@ pkg fn live_ins(p: machine.Plan) -> List[u64] {
         }
         let live = used | (keep & ALL_REGS)
         ir.push(mut ins, live)
-        ir.push(mut queued, live != 0)
         if live != 0 {
-            ir.push(mut pending, i)
+            scratch.links[i].next = pending
+            pending = i
         }
     }
-    while let Some(t) = ir.pop(mut pending) {
-        queued[t] = false
-        let mut e = first[t]
+    while pending < n {
+        let t = pending
+        pending = scratch.links[t].next
+        scratch.links[t].next = int.U64_MAX
+        let mut e = scratch.links[t].first
         while e != int.U64_MAX {
-            let edge = edges[e]
+            let edge = scratch.edges[e]
             let i = edge.pred
             let live = ins[i] | (ins[t] & edge.keep)
             if live != ins[i] {
                 ins[i] = live
-                if !queued[i] {
-                    queued[i] = true
-                    ir.push(mut pending, i)
+                if scratch.links[i].next == int.U64_MAX {
+                    scratch.links[i].next = pending
+                    pending = i
                 }
             }
             e = edge.next
         }
     }
-    ins
 }
 
 fn next_op(ops: List[machine.Op], mut at: u64) -> Option[u64] {

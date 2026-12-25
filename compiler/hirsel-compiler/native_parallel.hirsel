@@ -180,8 +180,9 @@ fn compile_body_job(
     profile: Codegen,
     launcher: bool,
     mut work: lower.Passes,
+    mut scratch: x86_64.BackendScratch,
 ) -> Result[member.Member, String] {
-    match compile_counted(body, id, target, false, profile, mut work) {
+    match compile_with_scratch(body, id, target, false, profile, mut work, mut scratch) {
         Ok(take item) => Ok(take item),
         Error(why) => Error(
             if launcher {
@@ -250,6 +251,7 @@ fn compile_batch_parallel(
             let mut buf: Bytes = list.with_capacity(262144)
             ir.put_byte(mut buf, 0u8)
             let mut timed = no_spans()
+            let mut scratch = x86_64.backend_scratch()
             let mut at = clock_ns()
             for q in 0u64 .. count {
                 if owner[q] != w {
@@ -268,6 +270,7 @@ fn compile_batch_parallel(
                     profile,
                     launcher,
                     mut timed.passes,
+                    mut scratch,
                 ) {
                     Ok(take item) => encode_member(mut buf, item),
                     Error(why) => {
@@ -343,8 +346,6 @@ fn compile_batch_parallel(
 }
 
 const PAR_WAVE_MIN_JOBS: u64 = 32
-
-const PAR_WAVE_BLOCK: u64 = 16
 
 // Units workers borrow the caller's immutable rows; the Linux hook hands back
 // the caller's own list. A program dropped on the calling thread must own
@@ -517,6 +518,11 @@ fn compile_wave_fused(
         return Ok(false)
     }
     lower.prepare_all_locals(m, c, mut p)
+    let mut costs: List[u64] = list.with_capacity(njobs)
+    for id in par_ids {
+        ir.push(mut costs, lowering_cost(m, c, int.widen(id)))
+    }
+    let owner = balance(costs, workers)
     let h_base = n + list.len(p.helpers)
     let Some(take bufs) = par_map(
         workers,
@@ -525,71 +531,61 @@ fn compile_wave_fused(
             let mut buf: Bytes = list.with_capacity(131072)
             ir.put_byte(mut buf, 0u8)
             let mut timed = no_spans()
+            let mut scratch = x86_64.backend_scratch()
             let mut at = clock_ns()
-            let mut blk = w
-            let mut stop = false
-            while !stop {
-                let start = blk * PAR_WAVE_BLOCK
-                if start >= njobs {
-                    break
+            for q in 0u64 .. njobs {
+                if owner[q] != w {
+                    continue
                 }
-                let mut end = start + PAR_WAVE_BLOCK
-                if end > njobs {
-                    end = njobs
-                }
-                blk += workers
-                for q in start .. end {
-                    let id = par_ids[q]
-                    let i: u64 = int.widen(id)
-                    begin_work(m, c, i)
-                    worklog.pass("lower")
-                    let lowered = lower.core(m, c, id, mut wp)
-                    lap(mut at, mut timed.lower)
-                    let core = match take lowered {
-                        Ok(take made) => made,
-                        Error(take why) => {
-                            buf = [1u8]
-                            wr32(mut buf, q)
-                            let said = lowering_error(m, c, i, take why, launcher)
-                            let raw = string.as_bytes(said)
-                            wr32(mut buf, list.len(raw))
-                            ir.extend(mut buf, raw)
-                            stop = true
-                            break
-                        }
+                let id = par_ids[q]
+                let i: u64 = int.widen(id)
+                begin_work(m, c, i)
+                worklog.pass("lower")
+                let lowered = lower.core(m, c, id, mut wp)
+                lap(mut at, mut timed.lower)
+                let core = match take lowered {
+                    Ok(take made) => made,
+                    Error(take why) => {
+                        buf = [1u8]
+                        wr32(mut buf, q)
+                        let said = lowering_error(m, c, i, take why, launcher)
+                        let raw = string.as_bytes(said)
+                        wr32(mut buf, list.len(raw))
+                        ir.extend(mut buf, raw)
+                        break
                     }
-                    match compile_body_job(
-                        m,
-                        c,
-                        core.body,
-                        id,
-                        target,
-                        profile,
-                        launcher,
-                        mut timed.passes,
-                    ) {
-                        Ok(take item) => {
-                            wr32(mut buf, list.len(core.helpers))
-                            for (kind, ty) in core.helpers {
-                                ir.put_byte(mut buf, kind)
-                                wr32(mut buf, int.widen(ty))
-                            }
-                            wr32(mut buf, list.len(core.functions))
-                            for f in core.functions {
-                                wr32(mut buf, int.widen(f))
-                            }
-                            encode_member(mut buf, item)
-                            lap(mut at, mut timed.compile)
+                }
+                match compile_body_job(
+                    m,
+                    c,
+                    core.body,
+                    id,
+                    target,
+                    profile,
+                    launcher,
+                    mut timed.passes,
+                    mut scratch,
+                ) {
+                    Ok(take item) => {
+                        wr32(mut buf, list.len(core.helpers))
+                        for (kind, ty) in core.helpers {
+                            ir.put_byte(mut buf, kind)
+                            wr32(mut buf, int.widen(ty))
                         }
-                        Error(why) => {
-                            buf = [1u8]
-                            wr32(mut buf, q)
-                            let raw = string.as_bytes(why)
-                            wr32(mut buf, list.len(raw))
-                            ir.extend(mut buf, raw)
-                            stop = true
-                            break
+                        wr32(mut buf, list.len(core.functions))
+                        for f in core.functions {
+                            wr32(mut buf, int.widen(f))
                         }
+                        encode_member(mut buf, item)
+                        lap(mut at, mut timed.compile)
+                    }
+                    Error(why) => {
+                        buf = [1u8]
+                        wr32(mut buf, q)
+                        let raw = string.as_bytes(why)
+                        wr32(mut buf, list.len(raw))
+                        ir.extend(mut buf, raw)
+                        break
                     }
                 }
             }
@@ -655,7 +651,7 @@ fn compile_wave_fused(
             ir.push(mut members, take item)
             continue
         }
-        let w = (pq / PAR_WAVE_BLOCK) % workers
+        let w = owner[pq]
         pq += 1
         let mut pos = cursors[w]
         let nh = rd32(bufs[w], mut pos, mut ok)
@@ -715,6 +711,7 @@ fn compile_waves(
     // Even an empty checkpoint needs fingerprints in final helper-ID order.
     // Fused waves assign worker-local IDs and remap them after encoding.
     // They give no bodies, which a selection is judged by.
+    let mut scratch = x86_64.backend_scratch()
     let own = selected_functions(s, m)
     let fused = parallel_cpus() >= 2
         && option.is_none(view batch.next.prior)
@@ -840,6 +837,7 @@ fn compile_waves(
                         codegen(batch),
                         launcher,
                         mut batch.spans.passes,
+                        mut scratch,
                     )?,
                 ),
             }
@@ -921,6 +919,7 @@ fn compile_waves(
                     codegen(batch),
                     launcher,
                     mut batch.spans.passes,
+                    mut scratch,
                 )?
             },
         }
@@ -1011,6 +1010,7 @@ fn cold_body(
     mut wlidx: check.LoweringIndex,
     mut buf: Bytes,
     mut spans: Spans,
+    mut scratch: x86_64.BackendScratch,
     discover: bool,
     saved: Option[View[DeferredBody]],
     remaps: List[List[u32]],
@@ -1103,13 +1103,14 @@ fn cold_body(
     } else {
         let Ok(
             take item,
-        ) = compile_counted(
+        ) = compile_with_scratch(
             core.body,
             id,
             target,
             false,
             portable(omit_frames),
             mut spans.passes,
+            mut scratch,
         ) else {
             return
         }
@@ -1344,6 +1345,7 @@ fn cold_workers(
             let mut buf: Bytes = list.with_capacity(65536)
             let mut wlidx = check.worker_lowering_index(lidx, c, workers > 1)
             let mut timed = no_spans()
+            let mut scratch = x86_64.backend_scratch()
             for k in 0u64 .. count {
                 let q = visit(order, k)
                 if owner[q] != w {
@@ -1366,6 +1368,7 @@ fn cold_workers(
                     mut wlidx,
                     mut buf,
                     mut timed,
+                    mut scratch,
                     discover,
                     if discover {
                         None

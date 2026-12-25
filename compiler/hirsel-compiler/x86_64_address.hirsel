@@ -153,7 +153,7 @@ fn joined_sum(x: machine.Sum, y: machine.Sum) -> Option[machine.Sum] {
 }
 
 // The register `r` is a copy of, or `r`.
-fn source(forms: List[machine.Sum], r: u8) -> u8 {
+fn source(forms: Inline[machine.Sum, 16], r: u8) -> u8 {
     if r >= 16 {
         return r
     }
@@ -166,7 +166,7 @@ fn source(forms: List[machine.Sum], r: u8) -> u8 {
 }
 
 // The sum register `d` holds after op `o`, over the registers as they were before it.
-fn sum_after(forms: List[machine.Sum], o: machine.Op) -> Option[(u8, machine.Sum)] {
+fn sum_after(forms: Inline[machine.Sum, 16], o: machine.Op) -> Option[(u8, machine.Sum)] {
     match o {
         machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if d < 16 && s < 16 => {
             Some((d, forms[int.widen(s)]))
@@ -212,7 +212,7 @@ fn sum_after(forms: List[machine.Sum], o: machine.Op) -> Option[(u8, machine.Sum
 }
 
 // Op `o` with the registers it only reads replaced by those they copy.
-fn read_sources(forms: List[machine.Sum], o: machine.Op) -> machine.Op {
+fn read_sources(forms: Inline[machine.Sum, 16], o: machine.Op) -> machine.Op {
     match o {
         machine.Move(dst: d, src: machine.Reg(s)) if s < 16 => {
             machine.Move(dst: d, src: machine.Reg(source(forms, s)))
@@ -329,7 +329,9 @@ fn safe_intervening(o: machine.Op) -> bool {
 // that only the access after it uses, as the kept intervening ops, that access, its place and
 // the registers written across the span.
 fn sum_access(
-    forms: List[machine.Sum],
+    forms: Inline[machine.Sum, 16],
+    active: u64,
+    mut kept: List[machine.Op],
     p: machine.Plan,
     ins: List[u64],
     mut tail: LiveTail,
@@ -337,7 +339,7 @@ fn sum_access(
     j: u64,
     place: u32,
     mut notes: Option[List[lower.DecisionNote]],
-) -> Option[(List[machine.Op], machine.Op, u64, u64)] {
+) -> Option[(machine.Op, u64, u64)] {
     let ops = view p.blocks[i].ops
     let d = chain_op(ops[j])?
     if !flags_dead(ops, j) {
@@ -347,9 +349,9 @@ fn sum_access(
     if held != d {
         return None
     }
-    let mut cur_forms = clone(forms)
+    let mut cur_forms = forms
+    let mut cur_active = active | reg_bit(d)
     cur_forms[int.widen(d)] = cur_sum
-    let mut kept: List[machine.Op] = ir.empty_list()
     let mut clobbered = reg_bit(machine.R10) | reg_bit(d)
     let mut k = j + 1
     let n = list.len(ops)
@@ -424,7 +426,7 @@ fn sum_access(
                 ir.push(mut kept, ops[m])
             }
             let (_, w) = reg_effect(p, ops, at)
-            return Some((take kept, access, at, clobbered | w))
+            return Some((access, at, clobbered | w))
         }
         if chain_op(o) == Some(d) && flags_dead(ops, k) {
             let (_, next_sum) = sum_after(cur_forms, o)?
@@ -460,18 +462,26 @@ fn sum_access(
         }
         ir.push(mut kept, o)
         clobbered = clobbered | w
-        forget(mut cur_forms, w)
+        forget(mut cur_forms, mut cur_active, w)
+        cur_active = cur_active | reg_bit(d)
         cur_forms[int.widen(d)] = cur_sum
         k += 1
     }
     None
 }
 
-fn forget(mut forms: List[machine.Sum], writes: u64) {
-    for r in 0u8 .. 16 {
-        let i: u64 = int.widen(r)
+fn forget(mut forms: Inline[machine.Sum, 16], mut active: u64, writes: u64) {
+    if writes == 0 {
+        return
+    }
+    let mut pending = active
+    while pending != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(pending))
+        pending = pending & (pending - 1)
+        let r: u8 = ir.narrow(i)
         if (reg_bit(r) | sum_regs(forms[i])) & writes != 0 {
             forms[i] = only(r)
+            active = active & ~reg_bit(r)
         }
     }
 }
@@ -487,9 +497,10 @@ fn fuse_block(
     let ops = view p.blocks[i].ops
     let n = list.len(ops)
     let mut out: List[machine.Op] = list.with_capacity(n)
-    let mut forms: List[machine.Sum] = list.with_capacity(16)
+    let mut forms: Inline[machine.Sum, 16] = [only(0); 16]
+    let mut active = 0u64
     for r in 0u8 .. 16 {
-        ir.push(mut forms, only(r))
+        forms[int.widen(r)] = only(r)
     }
     let mut j = 0u64
     let mut cur_place = 0u32
@@ -503,14 +514,17 @@ fn fuse_block(
             j += 1
             continue
         }
+        let start = list.len(out)
         if let Some(
-            (kept, access, at, clobbered),
-        ) = sum_access(forms, p, ins, mut tail, i, j, cur_place, mut notes) {
-            ir.extend_take(mut out, take kept)
+            (access, at, clobbered),
+        ) = sum_access(forms, active, mut out, p, ins, mut tail, i, j, cur_place, mut notes) {
             ir.push(mut out, access)
-            forget(mut forms, clobbered)
+            forget(mut forms, mut active, clobbered)
             j = at + 1
             continue
+        }
+        if list.len(out) != start {
+            ir.truncate(mut out, start)
         }
         // An address held as a sum joins the access after it.
         if let machine.Field(base: b, offset: off) = o {
@@ -524,7 +538,7 @@ fn fuse_block(
                         }
                         ir.push(mut out, access)
                         let (_, writes) = reg_effect(p, ops, at)
-                        forget(mut forms, writes | reg_bit(machine.R10))
+                        forget(mut forms, mut active, writes | reg_bit(machine.R10))
                         j = at + 1
                         continue
                     }
@@ -532,7 +546,11 @@ fn fuse_block(
             }
         }
         let after = sum_after(forms, o)
-        let mut made = read_sources(forms, o)
+        let mut made = if active == 0 {
+            o
+        } else {
+            read_sources(forms, o)
+        }
         // A value moved between an address and its access may land in the copied register.
         if let machine.Field(..) = o && !accesses(ops, past(ops, j + 1)) {
             made = o
@@ -571,8 +589,11 @@ fn fuse_block(
             }
             _ => {}
         }
-        let (_, writes) = reg_effect(p, ops, j)
-        let mut lost = writes
+        let mut lost = 0u64
+        if active != 0 || option.is_some(after) {
+            let (_, writes) = reg_effect(p, ops, j)
+            lost = writes
+        }
         match o {
             machine.Lea(dst: d, ..) => {
                 lost = lost | reg_bit(d)
@@ -592,27 +613,24 @@ fn fuse_block(
             _ => {}
         }
         ir.push(mut out, made)
-        forget(mut forms, lost)
+        forget(mut forms, mut active, lost)
         if let Some((d, x)) = after && sum_regs(x) & lost == 0 {
             forms[int.widen(d)] = x
+            active = active | reg_bit(d)
         }
         j += 1
     }
     out
 }
 
-fn fuse_addresses(mut p: machine.Plan, mut ins: List[u64]) {
-    let mut none: Option[List[lower.DecisionNote]] = None
-    fuse_addresses_noted(mut p, mut ins, ir.empty_list(), mut none)
-}
-
-fn fuse_addresses_noted(
+fn fuse_addresses(
     mut p: machine.Plan,
     mut ins: List[u64],
     origins: List[ir.Origin],
     mut notes: Option[List[lower.DecisionNote]],
+    mut scratch: BackendScratch,
 ) {
-    let mut tail = no_live_tail()
+    scratch.tail.block = int.U64_MAX
     let mut changed = false
     for i in 0u64 .. list.len(p.blocks) {
         let mut worth = false
@@ -632,10 +650,9 @@ fn fuse_addresses_noted(
         }
         if worth {
             if list.is_empty(ins) {
-                ins = live_ins(p)
+                find_live_ins(p, mut ins, mut scratch)
             }
-            p.blocks[i].ops = fuse_block(p, ins, mut tail, i, origins, mut notes)
-            tail = no_live_tail()
+            p.blocks[i].ops = fuse_block(p, ins, mut scratch.tail, i, origins, mut notes)
             changed = true
         }
     }
@@ -737,10 +754,10 @@ fn builds_in(p: machine.Plan, ins: List[u64], i: u64, j: u64, s: u8, d: u8) -> O
 
 // When the load overwrites an index, build the updated word in the address register
 // instead. Both accesses can then use the same sum, even across a checked operation.
-fn fold_updates(mut p: machine.Plan, mut ins: List[u64]) {
+fn fold_updates(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    scratch.tail.block = int.U64_MAX
     let mut changed = false
     for i in 0u64 .. list.len(p.blocks) {
-        let mut tail = no_live_tail()
         for j in 0u64 .. list.len(p.blocks[i].ops) {
             let machine.Address(dst: d, at: x) = p.blocks[i].ops[j] else {
                 continue
@@ -749,9 +766,11 @@ fn fold_updates(mut p: machine.Plan, mut ins: List[u64]) {
                 continue
             }
             if list.is_empty(ins) {
-                ins = live_ins(p)
+                find_live_ins(p, mut ins, mut scratch)
             }
-            let Some((load, field, store, r)) = update_at(p, ins, mut tail, i, j, d, x) else {
+            let Some(
+                (load, field, store, r),
+            ) = update_at(p, ins, mut scratch.tail, i, j, d, x) else {
                 continue
             }
             let mut ops = replace(mut p.blocks[i].ops, [])
@@ -827,14 +846,14 @@ fn update_at(
 }
 
 // Build a word that is only moved on where it is wanted.
-fn land_results(mut p: machine.Plan, mut ins: List[u64]) {
+fn land_results(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    scratch.tail.block = int.U64_MAX
     let mut changed = false
     let fixed = reg_bit(machine.RSP)
         | reg_bit(machine.RBP)
         | reg_bit(machine.R14)
         | reg_bit(machine.R10)
     for i in 0u64 .. list.len(p.blocks) {
-        let mut tail = no_live_tail()
         for j in 1u64 .. list.len(p.blocks[i].ops) {
             let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = p.blocks[i].ops[j] else {
                 continue
@@ -843,9 +862,9 @@ fn land_results(mut p: machine.Plan, mut ins: List[u64]) {
                 continue
             }
             if list.is_empty(ins) {
-                ins = live_ins(p)
+                find_live_ins(p, mut ins, mut scratch)
             }
-            if live_at(p, ins, mut tail, i, j + 1) & reg_bit(s) != 0 {
+            if live_at(p, ins, mut scratch.tail, i, j + 1) & reg_bit(s) != 0 {
                 continue
             }
             let Some(from) = builds_in(p, ins, i, j, s, d) else {
