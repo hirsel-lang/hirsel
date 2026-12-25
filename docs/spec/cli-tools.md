@@ -268,7 +268,7 @@ $ hirsel optimize select draft -o power.selection
 $ hirsel build app --release --selection power.selection -o app.bin
 ```
 
-#### Code with a Lean proof
+### Code with a Lean proof
 
 `--proof FILE` uses the edited code because of a theorem, and not the compiler's own check. The
 theorem has to say that exactly these bytes may stand for each function of this name that computes
@@ -312,7 +312,7 @@ A proof that Doppio rejects, or that is about something else, exits 1. If Doppio
 the proof, runs out of memory or is stopped, nobody knows whether the proof holds. That exits 3, names
 the proof, and uses neither the edited code nor the compiler's own.
 
-##### The files of a proof
+#### The files of a proof
 
 The export of one proof is about 70 MB, and nearly all of it is the same for every function: what
 the checked IR and the processor mean, and lemmas about them. So a proof is several files:
@@ -340,7 +340,7 @@ A selection names a proof by the SHA-256 of its text, which fixes all the parts.
 export together again from files with exactly those bytes, and Doppio checks all of it each time.
 Nothing remembers that a proof was once accepted.
 
-##### Getting the parts of a proof
+#### Getting the parts of a proof
 
 A build looks for each part beside the proof, and then for a shared one in the cache. It never uses
 the network for a part: if one is missing or damaged, it fails and names it. Then name a place that
