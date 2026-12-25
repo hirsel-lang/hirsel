@@ -587,12 +587,21 @@ static uint8_t calls(Word ctx, Word cfg, Word ignored) {
     silent();
     answered(ctx, y, ++id, 1, 5, 1);
 
-    // Only a confirmed root can delegate, never beyond its own rights.
+    // Only a confirmed root can delegate, never beyond its own rights or outside its namespace.
     unsigned char room[8];
     Bytes to = {other, 41, 0}, key = {(unsigned char *)token, 16, 0}, made = {room, 0, 8};
     Word pass[] = {GENERATION, (Word)&to, 1, 5000, 2, (Word)&key, 1000, (Word)&made};
     assert(tag(places(ctx, y, pass, 5)) == 4 && tag(places(ctx, b, pass, 5)) == 4);
     assert(tag(places(ctx, y, (Word[]){77, 1000}, 6)) == 4);
+    Word wrong_gens[] = {0, GENERATION - 1, GENERATION + 1, ((Word)GENERATION << 32) | GENERATION, UINTPTR_MAX};
+    for (size_t i = 0; i < sizeof wrong_gens / sizeof wrong_gens[0]; ++i) {
+        pass[0] = wrong_gens[i];
+        assert(tag(places(ctx, a, pass, 5)) == 4);
+        pass[6] = 0;
+        assert(tag(places(ctx, a, pass, 5)) == 4);
+        pass[6] = 1000;
+    }
+    pass[0] = GENERATION;
     pass[4] = 0;
     assert(tag(places(ctx, a, pass, 5)) == 22);
     pass[4] = 2;
@@ -691,29 +700,59 @@ static uint8_t invalid_reply(Word ctx, Word cfg, Word ignored) {
     (void)ignored;
     Word a = hirsel_core_entry_grant(cfg, 21, 0);
     Bytes out = {0};
-    authority(1, GENERATION, birth, 5, 1, 60000, 1);
-    call_reply(2, 0, NULL, 0);
-    assert(!tag(call(ctx, a, 0, 1000, &out)) && !out.len && !out.data);
+    authority(1, GENERATION + 1, birth, 5, 1, 60000, 1);
+    assert(tag(call(ctx, a, 0, 1000, &out)) == 5 && !out.len && !out.data);
     confirmed(1, 1, NULL, 0);
-    called(2, 1, 5, 1000, 0);
+    authority(2, 0, birth, 5, 1, 60000, 1);
+    assert(tag(call(ctx, a, 0, 1000, &out)) == 5 && !out.len && !out.data);
+    confirmed(2, 1, NULL, 0);
+    authority(3, GENERATION, birth, 5, 1, 60000, 1);
+    call_reply(4, 0, NULL, 0);
+    assert(!tag(call(ctx, a, 0, 1000, &out)) && !out.len && !out.data);
+    confirmed(3, 1, NULL, 0);
+    called(4, 1, 5, 1000, 0);
     // A refusal carrying bytes cannot establish what happened to the call.
-    call_reply(3, 4, "unexpected", 10);
+    call_reply(5, 4, "unexpected", 10);
     assert(tag(call(ctx, a, 0, 1000, &out)) == 24 && !out.len && !out.data);
-    called(3, 1, 5, 1000, 0);
+    called(5, 1, 5, 1000, 0);
     assert(tag(call(ctx, a, 0, 1000, &out)) == 5);
     return 0;
 }
 
-static void call_run(Word kind, Entry entry, int status) {
+static uint8_t unbound_calls(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    Word a = hirsel_core_entry_grant(cfg, 21, 0);
+    Bytes out = {0};
+    unsigned char room[8];
+    Bytes to = {other, 41, 0}, key = {(unsigned char *)token, 16, 0}, made = {room, 0, 8};
+    Word pass[] = {GENERATION, (Word)&to, 1, 5000, 2, (Word)&key, 1000, (Word)&made};
+    assert(a);
+    assert(tag(call(ctx, a, 0, 1000, &out)) == 4 && !out.len && !out.data);
+    assert(tag(places(ctx, a, pass, 5)) == 4);
+    pass[0] = 0;
+    assert(tag(places(ctx, a, pass, 5)) == 4);
+    silent();
+    return 0;
+}
+
+static void call_run_env(Word kind, Entry entry, int status, bool bound) {
     Word params[] = {9,0,kind,0,kind,1,17,0};
     Word input[40] = {1048576,[5]=(1 << kind) | (1 << 17) | 512,[7]=(Word)params,[8]=4};
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
     char fd[48];
-    snprintf(fd, sizeof fd, "%d:%llu", channel[0], (unsigned long long)GENERATION);
+    if (bound) {
+        snprintf(fd, sizeof fd, "%d:%llu", channel[0], (unsigned long long)GENERATION);
+    } else {
+        snprintf(fd, sizeof fd, "%d", channel[0]);
+    }
     assert(!setenv("HIRSEL_PLACES", fd, 1));
     assert(hirsel_core_os_run(input, 0, entry) == status);
     assert(!getenv("HIRSEL_PLACES") && fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
     assert(!close(channel[1]));
+}
+
+static void call_run(Word kind, Entry entry, int status) {
+    call_run_env(kind, entry, status, true);
 }
 
 int main(void) {
@@ -735,6 +774,7 @@ int main(void) {
     }
     call_run(22, calls, 103);
     call_run(21, invalid_reply, 0);
+    call_run_env(21, unbound_calls, 0, false);
     call_run(21, calls, 0);
     puts("Place links, references, attenuation, revocation, delegation, replies and close passed");
 }

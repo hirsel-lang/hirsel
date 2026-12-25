@@ -172,6 +172,9 @@ fn place_group(
     if option.is_some(row.retiring) || row.generation != at.namespace_generation {
         return Error(3u8)
     }
+    if row.tenant != space.tenant {
+        return Error(4u8)
+    }
     if birth == space.birth && row.incarnation != space.root.incarnation {
         return Error(3u8)
     }
@@ -179,6 +182,28 @@ fn place_group(
         return Error(3u8)
     }
     Ok(group_of(name, row.incarnation))
+}
+
+fn caller_in_space(
+    tx: store.Tx,
+    t: Tables,
+    caller: PlacesCaller,
+    space: PlaceNamespace,
+    generation: u64,
+) -> Result[(), u8] {
+    if caller.at.namespace_generation != generation {
+        return Error(4u8)
+    }
+    let Some(row) = store.fetch(tx, t.groups, string.from(caller.group.name)) ?=> |_| 5u8 else {
+        return Error(4u8)
+    }
+    if option.is_some(row.retiring)
+        || row.incarnation != caller.group.incarnation
+        || row.generation != generation
+        || row.tenant != space.tenant {
+        return Error(4u8)
+    }
+    Ok(())
 }
 
 /// What a confirming birth asks for: an approved `Ref` parameter, or an entry
@@ -286,28 +311,27 @@ fn confirm_in_tx(
     slot: u64,
     tenure: u64,
 ) -> Result[ConfirmedCall, u8] {
+    let generation = caller.at.namespace_generation
+    let Some(mut space) = store.fetch(tx, t.places.namespaces, generation) ?=> |_| 5u8 else {
+        return Error(4u8)
+    }
+    caller_in_space(tx, t, caller, space, generation)?
     let (target, entry) = match claim {
         ClaimParameter => {
             let Some(entry) = approved_reference(caller, slot) else {
                 return Error(4u8)
             }
-            let Some(
-                space,
-            ) = store.fetch(tx, t.places.namespaces, caller.at.namespace_generation)
-                ?=> |_| 5u8 else {
+            (place_identity(generation, space.birth), entry)
+        },
+        ClaimEntry(target, entry, ..) => {
+            if target.namespace_generation != generation {
                 return Error(4u8)
             }
-            (place_identity(caller.at.namespace_generation, space.birth), entry)
+            (target, string.from(entry))
         },
-        ClaimEntry(target, entry, ..) => (target, string.from(entry)),
     }
     if string.byte_len(entry) == 0u64 || string.byte_len(entry) > CALL_ENTRY_BYTES {
         return Error(22u8)
-    }
-    let Some(
-        mut space,
-    ) = store.fetch(tx, t.places.namespaces, target.namespace_generation) ?=> |_| 5u8 else {
-        return Error(4u8)
     }
     let mut held: Option[(u64, CallGrant)] = None
     if let ClaimEntry(prefixes, ..) = view claim {
@@ -380,9 +404,13 @@ fn bound_call(
     tenure: u64,
 ) -> Result[(PlaceNamespace, CallGrant), u8] {
     let generation = binding.target.namespace_generation
+    if generation != caller.at.namespace_generation {
+        return Error(4u8)
+    }
     let Some(space) = store.fetch(tx, t.places.namespaces, generation) ?=> |_| 5u8 else {
         return Error(4u8)
     }
+    caller_in_space(tx, t, caller, space, generation)?
     let Some(row) = store.fetch(tx, t.calls.grants, (generation, binding.grant)) ?=> |_| 5u8 else {
         return Error(4u8)
     }
@@ -460,12 +488,10 @@ fn delegate_in_tx(
         || ask.credits > held.credits {
         return Error(4u8)
     }
-    let Some(
-        receiving,
-    ) = store.fetch(tx, t.places.namespaces, ask.receiver.namespace_generation) ?=> |_| 5u8 else {
+    if ask.receiver.namespace_generation != generation {
         return Error(4u8)
     }
-    let receiver = place_group(tx, t, receiving, ask.receiver)?
+    let receiver = place_group(tx, t, space, ask.receiver)?
     let request = call_request(generation, ask.binding.grant, receiver, ask)
     let seen = store.fetch(tx, t.calls.asked, (generation, ask.request)) ?=> |_| 5u8
     if let Some((digest, number)) = seen {
@@ -609,14 +635,68 @@ fn withdraw_in_tx(
     Ok(WithdrawStarted(CallWithdrawal(sequence, generation, fence, grants: take ending, until_ms)))
 }
 
-fn drop_calls(mut tx: store.Tx, t: Tables, take rows: List[(u64, u64)]) -> Result[(), store.Error] {
-    for at in rows {
-        if !store.delete(mut tx, t.calls.grants, at)? {
+fn call_holder_gone(
+    tx: store.Tx,
+    t: Tables,
+    holder: launcher.Group,
+    retiring: Option[(String, Option[u64])],
+) -> Result[bool, store.Error] {
+    if let Some((name, inc)) = view retiring {
+        if holder.name == name {
+            match inc {
+                Some(n) if n == holder.incarnation => return Ok(true),
+                None => return Ok(true),
+                _ => {},
+            }
+        }
+    }
+    let Some(row) = store.fetch(tx, t.groups, string.from(holder.name))? else {
+        return Ok(true)
+    }
+    Ok(option.is_some(row.retiring) || row.incarnation != holder.incarnation)
+}
+
+fn drop_calls(
+    mut tx: store.Tx,
+    t: Tables,
+    take rows: List[(u64, u64)],
+    retiring: Option[(String, Option[u64])],
+) -> Result[(), store.Error] {
+    let mut queue = take rows
+    let mut i = 0u64
+    while i < list.len(queue) {
+        let at = queue[i]
+        i += 1u64
+        let Some(row) = store.fetch(tx, t.calls.grants, at)? else {
             continue
         }
+        let parent = row.parent
+        let _ = store.delete(mut tx, t.calls.grants, at)?
         if let Some(mut space) = store.fetch(tx, t.places.namespaces, at.0)? {
             space.calls_held = int.saturating_sub(space.calls_held, 1u64)
             store.put(mut tx, t.places.namespaces, at.0, space)?
+        }
+        let Some(parent_id) = parent else {
+            continue
+        }
+        let parent_at = (at.0, parent_id)
+        let Some(parent_row) = store.fetch(tx, t.calls.grants, parent_at)? else {
+            continue
+        }
+        let CallLive = parent_row.state else {
+            continue
+        }
+        if !call_holder_gone(tx, t, parent_row.holder, retiring)? {
+            continue
+        }
+        let mut children = store.lookup(
+            tx,
+            t.calls.delegated,
+            Included(parent_at),
+            Included(parent_at),
+        )?
+        if option.is_none(store.next_indexed(mut children)?) {
+            list.push(mut queue, parent_at)
         }
     }
     Ok(())
@@ -624,7 +704,13 @@ fn drop_calls(mut tx: store.Tx, t: Tables, take rows: List[(u64, u64)]) -> Resul
 
 /// A retired birth is never a target again, so its grants end with it. A grant
 /// it held stays only while others were delegated from it.
-fn drop_place_calls(mut tx: store.Tx, t: Tables, birth: Inline[u8, 41]) -> Result[(), store.Error] {
+fn drop_place_calls(
+    mut tx: store.Tx,
+    t: Tables,
+    birth: Inline[u8, 41],
+    holder: String,
+    incarnation: Option[u64],
+) -> Result[(), store.Error] {
     let mut gone: List[(u64, u64)] = list.new()
     {
         let mut rows = store.lookup(tx, t.calls.targets, Included(birth), Included(birth))?
@@ -634,10 +720,29 @@ fn drop_place_calls(mut tx: store.Tx, t: Tables, birth: Inline[u8, 41]) -> Resul
     }
     let mut held: List[(u64, u64)] = list.new()
     {
-        let name = operator.birth_text(birth)
-        let mut rows = store.lookup_prefix(tx, t.calls.held, name, std.codec.key_string())?
-        while let Some((at, _)) = store.next_indexed(mut rows)? {
-            list.push(mut held, at)
+        match incarnation {
+            Some(inc) => {
+                let mut rows = store.lookup_prefix(
+                    tx,
+                    t.calls.held,
+                    (string.from(holder), inc),
+                    std.codec.key_of(),
+                )?
+                while let Some((at, _)) = store.next_indexed(mut rows)? {
+                    list.push(mut held, at)
+                }
+            },
+            None => {
+                let mut rows = store.lookup_prefix(
+                    tx,
+                    t.calls.held,
+                    string.from(holder),
+                    std.codec.key_string(),
+                )?
+                while let Some((at, _)) = store.next_indexed(mut rows)? {
+                    list.push(mut held, at)
+                }
+            },
         }
     }
     for at in held {
@@ -646,7 +751,7 @@ fn drop_place_calls(mut tx: store.Tx, t: Tables, birth: Inline[u8, 41]) -> Resul
             list.push(mut gone, at)
         }
     }
-    drop_calls(mut tx, t, take gone)
+    drop_calls(mut tx, t, take gone, Some((string.from(holder), incarnation)))
 }
 
 fn confirmed_reply(caller: PlacesCaller, found: ConfirmedCall) -> Bytes {
@@ -817,7 +922,7 @@ fn withdrawal_ended(mut h: Host, sequence: u64, mut out: List[launcher.Request])
                         list.push(mut gone, at)
                     }
                 }
-                drop_calls(mut tx, env.0, take gone) ?=> |_| 5u8
+                drop_calls(mut tx, env.0, take gone, None) ?=> |_| 5u8
                 Ok(())
             },
         )
