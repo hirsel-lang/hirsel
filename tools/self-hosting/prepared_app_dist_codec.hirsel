@@ -1944,19 +1944,12 @@ pub fn offline_deploy(
     }
 }
 
-fn plan_offline(
-    d: Dir,
+fn checked_recipes(
+    target: AppTarget,
     t: Dir,
-    launcher: prepared_run.Launcher,
     deploy: service_commands.Deployment,
-    json: bool,
-) -> Result[render.Output, AppDiag] waits {
-    let opened = open_app_target(d, deploy.target)
-        ?=> |why| app_diag("APP-SELECT", why, "", "", None)
-    let Some(target) = opened else {
-        return Error(app_diag("APP-SELECT", "no app.hirsel at \(deploy.target)", "", "", None))
-    }
-    let mut plan = check_target(target, t, app_review_core.CMD_DEPLOY, [], false)?
+    mut plan: AppPlan,
+) -> Result[service_commands.RecipeLookup, AppDiag] waits {
     service_commands.bind_recipes(deploy, mut plan.checked.recipes, mut plan.checked.unresolved)
         ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None)
     let inputs = if option.is_some(deploy.code_store) && !map.is_empty(deploy.recipes) {
@@ -1971,6 +1964,23 @@ fn plan_offline(
     }
     let lookup = offline_recipes(inputs, deploy, mut plan)
         ?=> |(key, why)| app_diag("APP-CHECK", why, key, "", None)
+    Ok(take lookup)
+}
+
+fn plan_offline(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    deploy: service_commands.Deployment,
+    json: bool,
+) -> Result[render.Output, AppDiag] waits {
+    let opened = open_app_target(d, deploy.target)
+        ?=> |why| app_diag("APP-SELECT", why, "", "", None)
+    let Some(target) = opened else {
+        return Error(app_diag("APP-SELECT", "no app.hirsel at \(deploy.target)", "", "", None))
+    }
+    let mut plan = check_target(target, t, app_review_core.CMD_DEPLOY, [], false)?
+    let lookup = checked_recipes(target, t, deploy, mut plan)?
     if let Error(take diag) = revalidate_plan(target.dir, plan) {
         return Error(locate_diag(target, take diag))
     }
@@ -2019,5 +2029,919 @@ fn plan_offline(
         plan.checked.unresolved,
         review,
         operation,
+    ))
+}
+
+fn live_release_facts(plan: AppPlan) -> List[service_commands.ReleaseFact] {
+    let mut out: List[service_commands.ReleaseFact] = []
+    for (row, _) in plan.checked.provenance {
+        let (kind, program): (service_commands.ReleaseKind, bool) = match row.kind {
+            std.app.Host => (Hosted, row.program),
+            std.app.Job => (Hosted, true),
+            std.app.Create => (Creates, false),
+            std.app.Rooms => (Selects, false),
+            std.app.Manage => (Manages, false),
+            std.app.Publications => (Publishes, false),
+            std.app.Surface => (Surfaces, false),
+            std.app.Placement => (Placed, false),
+            _ => (Unlimited, false),
+        }
+        list.push(
+            mut out,
+            service_commands.ReleaseFact(
+                kind,
+                key: clone(row.key),
+                peer: clone(row.peer),
+                text: clone(
+                    if kind == Hosted {
+                        row.selector
+                    } else {
+                        row.value
+                    },
+                ),
+                program,
+                amount: row.amount,
+            ),
+        )
+    }
+    take out
+}
+
+fn live_hosted_keys(plan: AppPlan) -> Map[String, ()] {
+    let mut keys: Map[String, ()] = map.new()
+    for k in plan.checked.roots {
+        map.insert(mut keys, clone(k), ())
+    }
+    for k in plan.checked.jobs {
+        map.insert(mut keys, clone(k), ())
+    }
+    for k in plan.checked.created {
+        map.insert(mut keys, clone(k), ())
+    }
+    take keys
+}
+
+fn live_enforceable_check(
+    plan: AppPlan,
+    review: service_commands.ReleaseReview,
+    lookup: service_commands.RecipeLookup,
+    deploy: service_commands.Deployment,
+) -> Result[(), AppDiag] {
+    let hosted = live_hosted_keys(plan)
+    let mut bound_recipe: Map[String, Option[String]] = map.new()
+    for (key, hash) in plan.checked.recipes {
+        map.insert(mut bound_recipe, clone(key), clone(hash))
+    }
+    for (row, site) in plan.checked.provenance {
+        if !map.contains(hosted, row.key) {
+            continue
+        }
+        match row.kind {
+            std.app.RootLimit => return Error(app_plan_diag(app_review_core.diag(
+                "APP-CHECK", "\(row.key): RootLimit is not supported by this host",
+                row.key,
+                row.slot,
+                [clone(site)],
+            ))),
+            std.app.Policy
+                | std.app.PrivateEnv
+                | std.app.Surface => return Error(app_plan_diag(app_review_core.diag(
+                "APP-CHECK", "\(row.key): \(app_review_core.kind_json(row.kind)) is not supported by this host",
+                row.key,
+                row.slot,
+                [clone(site)],
+            ))),
+            std.app.Host | std.app.Job => {
+                let has_recipe = match map.get(bound_recipe, row.key) {
+                    Some(Some(_)) => true,
+                    _ => false,
+                }
+                if !has_recipe && !string.is_empty(row.value) && row.value != "main.main" {
+                    return Error(app_plan_diag(app_review_core.diag(
+                        "APP-CHECK", "\(row.key): custom entry \(row.value) requires a bound --recipe",
+                        row.key,
+                        row.slot,
+                        [clone(site)],
+                    )))
+                }
+            },
+            _ => (),
+        }
+    }
+    if option.is_some(deploy.code_store) && !list.is_empty(lookup.absent) {
+        let (key, hash) = view lookup.absent[0]
+        return Error(app_diag(
+            "APP-CHECK", "recipe \(hash) for \(key) was not found in --code-store",
+            key,
+            "",
+            None,
+        ))
+    }
+    for m in review.members {
+        let mut unique_regions: List[String] = []
+        for reg in m.regions {
+            if !list.contains(unique_regions, reg) {
+                list.push(mut unique_regions, clone(reg))
+            }
+        }
+        if list.len(unique_regions) > 1 {
+            return Error(app_diag(
+                "APP-CHECK", "\(m.key): a single local host cannot place a member across multiple regions",
+                m.key,
+                "",
+                None,
+            ))
+        }
+        if !list.is_empty(m.unbound) {
+            return Error(app_diag(
+                "APP-CHECK", "\(m.key): missing required recipe for created Place \(m.unbound[0]); bind it with --recipe \(m.unbound[0])=HASH",
+                m.key,
+                "",
+                None,
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn live_net_rule_string(grant: app_grants.ResolvedGrant) -> Result[String, String] {
+    let Some(rule) = app_grants.value(grant, "rule") else {
+        return Error("Net grant is missing its rule")
+    }
+    if string.starts_with(rule, "Unix") {
+        let label = option.unwrap_or(app_grants.value(grant, "label"), "")
+        let path = option.unwrap_or(app_grants.value(grant, "path"), "")
+        return Ok("\(rule) \(label) \(path)")
+    }
+    if list.contains(["Connect", "Listen", "UdpBind", "UdpSend"], rule) {
+        let cidr = option.unwrap_or(app_grants.value(grant, "cidr"), "")
+        let first = option.unwrap_or(app_grants.value(grant, "first_port"), "")
+        let last = option.unwrap_or(app_grants.value(grant, "last_port"), "")
+        let public = if app_grants.value(grant, "public_only") == Some("true") {
+            " public"
+        } else {
+            ""
+        }
+        return Ok("\(rule) \(cidr) \(first)-\(last)\(public)")
+    }
+    if let Some(name) = app_grants.value(grant, "name") {
+        return Ok("\(rule) \(name)")
+    }
+    if let Some(v) = app_grants.value(grant, "value") {
+        return Ok("\(rule) \(v)")
+    }
+    Ok(rule)
+}
+
+fn lower_resolved_ceiling(
+    grant: app_grants.ResolvedGrant,
+    mut other: List[release_input.CeilingBinding],
+    mut cores: Option[u32],
+) -> Result[(), String] {
+    match grant.kind {
+        "Dir" => {
+            let path = option.unwrap_or(app_grants.value(grant, "path"), ".")
+            if path != "." {
+                list.push(
+                    mut other,
+                    release_input.CeilingBinding(kind: "Dir", parameter: None, values: [take path]),
+                )
+            }
+        },
+        "ReadOnlyDir" => {
+            let path = option.unwrap_or(app_grants.value(grant, "path"), "")
+            list.push(
+                mut other,
+                release_input.CeilingBinding(
+                    kind: "Dir",
+                    parameter: None,
+                    values: ["\x00ro:\(path)"],
+                ),
+            )
+        },
+        "InstalledDir" => {
+            let path = option.unwrap_or(app_grants.value(grant, "path"), "")
+            list.push(
+                mut other,
+                release_input.CeilingBinding(
+                    kind: "Dir",
+                    parameter: None,
+                    values: ["\x00ro:\x00install:\(path)"],
+                ),
+            )
+        },
+        "Cores" => {
+            let raw = option.unwrap_or(app_grants.value(grant, "count"), "0")
+            let count: u32 = int.parse(raw) ?=> |_| "invalid Cores ceiling \(raw)"
+            if count > 0 {
+                cores = Some(
+                    match cores {
+                        Some(prev) => std.order.max(prev, count),
+                        None => count,
+                    },
+                )
+            }
+        },
+        "Net" => {
+            let rule = live_net_rule_string(grant)?
+            list.push(
+                mut other,
+                release_input.CeilingBinding(kind: "Net", parameter: None, values: [take rule]),
+            )
+        },
+        "Env" => {
+            let name = option.unwrap_or(app_grants.value(grant, "name"), "")
+            let vals: List[String] = if string.is_empty(name) {
+                []
+            } else {
+                [take name]
+            }
+            list.push(
+                mut other,
+                release_input.CeilingBinding(kind: "Env", parameter: None, values: take vals),
+            )
+        },
+        "Secret" | "Cred" => {
+            let mut vals: List[String] = []
+            for (_, v) in grant.values {
+                list.push(mut vals, clone(v))
+            }
+            list.push(
+                mut other,
+                release_input.CeilingBinding(
+                    kind: clone(grant.kind),
+                    parameter: clone(grant.parameter),
+                    values: take vals,
+                ),
+            )
+        },
+        "Foreign" => {
+            let iface = option.unwrap_or(app_grants.value(grant, "interface"), "")
+            list.push(
+                mut other,
+                release_input.CeilingBinding(
+                    kind: "Foreign",
+                    parameter: None,
+                    values: [take iface],
+                ),
+            )
+        },
+        "Exec" | "InstalledExec" => {
+            let mut vals: List[String] = []
+            for (_, v) in grant.values {
+                list.push(mut vals, clone(v))
+            }
+            list.push(
+                mut other,
+                release_input.CeilingBinding(kind: "Exec", parameter: None, values: take vals),
+            )
+        },
+        "Loader" => {
+            let mut vals: List[String] = []
+            for (_, v) in grant.values {
+                list.push(mut vals, clone(v))
+            }
+            list.push(
+                mut other,
+                release_input.CeilingBinding(kind: "Loader", parameter: None, values: take vals),
+            )
+        },
+        "Ref" => {
+            let mut vals: List[String] = []
+            for (_, v) in grant.values {
+                list.push(mut vals, clone(v))
+            }
+            list.push(
+                mut other,
+                release_input.CeilingBinding(
+                    kind: "Ref",
+                    parameter: clone(grant.parameter),
+                    values: take vals,
+                ),
+            )
+        },
+        "Places" => (),
+        "Clock"
+            | "Random"
+            | "Stdout"
+            | "Stderr"
+            | "Stdin"
+            | "Tasks"
+            | "Args"
+            | "Process"
+            | "Telemetry"
+            | "TelemetrySource"
+            | "Handover"
+            | "Compiler" => {
+            list.push(
+                mut other,
+                release_input.CeilingBinding(kind: clone(grant.kind), parameter: None, values: []),
+            )
+        },
+        "Seed" => (),
+        other_kind => return Error("unsupported creation ceiling grant \(other_kind)"),
+    }
+    Ok(())
+}
+
+fn lower_ceiling_strings(
+    grants: List[String],
+) -> Result[(List[release_input.CeilingBinding], Option[u32]), String] {
+    let mut other: List[release_input.CeilingBinding] = []
+    let mut cores: Option[u32] = None
+    for raw in grants {
+        let wrapped = "pkg_v1.Package(grants: [\(raw)])"
+        let doc = source.hdata.read(clone(string.as_bytes(wrapped)), source.hdata.limits())
+            ?=> |_| "cannot parse ceiling grant \(raw)"
+        let Ok(Some(list_node)) = source.hdata.field(doc, source.hdata.root(), "grants") else {
+            return Error("cannot parse ceiling grant \(raw)")
+        }
+        let item = source.hdata.child(doc, list_node, 0u32)
+        for resolved in app_grants.read_grant(doc, item, 0u32)? {
+            lower_resolved_ceiling(resolved, mut other, mut cores)?
+        }
+    }
+    Ok((take other, cores))
+}
+
+fn live_net_allowances(
+    plan: AppPlan,
+    key: String,
+) -> Result[Option[release_input.NetAllowances], String] {
+    let mut found = false
+    let mut tcp = 0u64
+    let mut udp = 0u64
+    let mut busy = 0u32
+    let mut hw = false
+    for (row, _) in plan.checked.provenance {
+        if row.kind != std.app.Network || row.key != key {
+            continue
+        }
+        found = true
+        match row.slot {
+            "tcp_kernel_bytes" => {
+                tcp = row.amount
+            },
+            "udp_kernel_bytes" => {
+                udp = row.amount
+            },
+            "busy_poll_us" => {
+                if row.amount > 4294967295 {
+                    return Error("\(key): busy_poll_us exceeds u32")
+                }
+                busy = int.narrow(row.amount)
+            },
+            "hw_timestamps" => {
+                hw = row.amount == 1
+            },
+            other => return Error("\(key): unknown network allowance \(other)"),
+        }
+    }
+    if !found || (tcp == 0 && udp == 0 && busy == 0 && !hw) {
+        return Ok(None)
+    }
+    Ok(Some(release_input.NetAllowances(
+        tcp_kernel_bytes: tcp,
+        udp_kernel_bytes: udp,
+        busy_poll_us: busy,
+        hw_timestamps: hw,
+    )))
+}
+
+fn live_member_assets(
+    d: Dir,
+    plan: AppPlan,
+    key: String,
+) -> Result[Option[release_input.Assets], String] waits {
+    let ws = view plan.checked.workspace
+    let mut roots: List[String] = []
+    let mut files: Map[String, Bytes] = map.new()
+    for (row, _) in plan.checked.provenance {
+        if (row.kind != std.app.PlaceAssets && row.kind != std.app.Assets) || row.key != key {
+            continue
+        }
+        if list.contains(roots, row.slot) {
+            return Error("\(key): duplicate asset slot \(row.slot)")
+        }
+        list.push(mut roots, clone(row.slot))
+        let Some(captured) = map.get(plan.assets, row.value) else {
+            return Error("\(key): missing captured assets for \(row.value)")
+        }
+        for file in captured {
+            let full = app_join_rel(ws, file.path)
+            let body = app_read_file_rel(d, full, MAX_ASSET_TOTAL_BYTES)?
+            if app_content_hash_bytes(body) != file.digest {
+                return Error("\(file.path) changed while deploy read it")
+            }
+            let rel = app_strip_rel_prefix(file.path, row.value)
+            map.insert(mut files, "\(row.slot)/\(rel)", take body)
+        }
+    }
+    if list.is_empty(roots) {
+        return Ok(None)
+    }
+    list.sort_ordered(mut roots)
+    Ok(Some(release_input.Assets(roots: take roots, files: take files)))
+}
+
+fn live_delegation(
+    held: List[String],
+    births: u64,
+    published: Option[u64],
+) -> Result[release_input.Delegation, String] {
+    if births > 4294967295 {
+        return Error("creation count overflow")
+    }
+    let mut rights: List[String] = ["ensure", "list"]
+    for name in held {
+        match name {
+            "list" | "link" => (),
+            "remove" => list.push(mut rights, "remove"),
+            "upgrade" => list.push(mut rights, "upgrade"),
+            "fork" => list.push(mut rights, "fork"),
+            _ => (),
+        }
+    }
+    let mut templates = 0u32
+    if let Some(count) = published {
+        if count > 4294967295 {
+            return Error("publication count overflow")
+        }
+        templates = int.narrow(count)
+        list.push(mut rights, "stage")
+        list.push(mut rights, "publish")
+    }
+    Ok(release_input.Delegation(
+        rights: take rights,
+        depth: 1u32,
+        births: int.narrow(births),
+        retained_bytes: 18446744073709551615u64,
+        templates,
+        builds: templates,
+    ))
+}
+
+fn live_member_classes(
+    d: Dir,
+    plan: AppPlan,
+    facts: List[service_commands.ReleaseFact],
+    member_key: String,
+    member_packages: List[Inline[u8, 32]],
+) -> Result[List[release_input.Class], String] waits {
+    let mut bound_recipes: Map[String, Option[String]] = map.new()
+    for (k, h) in plan.checked.recipes {
+        map.insert(mut bound_recipes, clone(k), clone(h))
+    }
+    let mut out: List[release_input.Class] = []
+    for (row, _) in plan.checked.provenance {
+        if row.kind != std.app.Create {
+            continue
+        }
+        let Ok(owner) = service_commands.registrar(facts, row.peer) else {
+            continue
+        }
+        if owner != member_key {
+            continue
+        }
+        let child_key = view row.peer
+        let mut memory: Option[u64] = None
+        let mut asset_bytes = 0u64
+        let mut room: Option[String] = None
+        let mut origin_suffix: Option[String] = None
+        let mut published: Option[u64] = None
+        let mut held_rights: List[String] = []
+        let mut pub_roots: List[Inline[u8, 32]] = clone(member_packages)
+        let mut called: List[release_input.CeilingBinding] = []
+        for (f, _) in plan.checked.provenance {
+            if f.kind == std.app.Publications && f.peer == child_key {
+                published = Some(f.amount)
+            } else if f.kind == std.app.Manage && f.peer == child_key {
+                let mut at = 0u64
+                while let Some((rname, next)) = std.string.next_split(f.value, at, "\n") {
+                    if !string.is_empty(rname) && !list.contains(held_rights, rname) {
+                        list.push(mut held_rights, clone(rname))
+                    }
+                    at = next
+                }
+            }
+            if f.key != child_key {
+                continue
+            }
+            match f.kind {
+                std.app.Memory => {
+                    memory = Some(f.amount)
+                },
+                std.app.AssetBytes => {
+                    asset_bytes = f.amount
+                },
+                std.app.Rooms => {
+                    room = if f.value == "process" {
+                        Some("process")
+                    } else if f.value == "packed" {
+                        Some("packed")
+                    } else {
+                        None
+                    }
+                },
+                std.app.Publish => {
+                    origin_suffix = Some(clone(f.slot))
+                },
+                std.app.Create => {
+                    list.push(
+                        mut called,
+                        release_input.CeilingBinding(
+                            kind: "Places",
+                            parameter: Some(clone(f.slot)),
+                            values: [clone(f.slot)],
+                        ),
+                    )
+                },
+                std.app.Publication => {
+                    if let Some(pkg) = map.get(plan.packages, f.selector) {
+                        if let Ok((_, made)) = dev_workspace(d, plan, pkg.selector) {
+                            let mut lock_map: Map[String, Bytes] = map.new()
+                            for (mp, mb) in made {
+                                map.insert(mut lock_map, clone(mp), clone(mb))
+                            }
+                            for root in release_input.package_roots(lock_map)? {
+                                if !list.contains(pub_roots, root) {
+                                    list.push(mut pub_roots, root)
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        let code: release_input.ClassCode = match published {
+            Some(count) => {
+                if count > 4294967295 {
+                    return Error("\(child_key): publication count exceeds u32")
+                }
+                Published(take pub_roots, int.narrow(count))
+            },
+            None => {
+                let Some(Some(hex)) = map.get(bound_recipes, child_key) else {
+                    return Error("\(child_key): missing required recipe")
+                }
+                let digest = std.hex.decode_fixed32(hex) ?=> |_| "\(child_key): invalid recipe hash"
+                Pinned(digest)
+            },
+        }
+        let ceiling_raw: List[String] = match map.get(plan.checked.creation_ceilings, child_key) {
+            Some(list_g) => clone(list_g),
+            None => match map.get(plan.checked.permitted_grants, child_key) {
+                Some(list_g) => clone(list_g),
+                None => [],
+            },
+        }
+        let (mut ceiling_other, ceiling_cores) = lower_ceiling_strings(ceiling_raw)?
+        for binding in called {
+            list.push(mut ceiling_other, clone(binding))
+        }
+        let net_allowances = live_net_allowances(plan, child_key)?
+        if room == Some("packed") {
+            if let Some(c) = ceiling_cores && c > 0u32 {
+                return Error("\(child_key): positive cores require room: Process")
+            }
+            if let Some(net) = view net_allowances {
+                if net.busy_poll_us > 0u32 || net.hw_timestamps {
+                    return Error(
+                        "\(child_key): net allowances requiring busy_poll_us or hw_timestamps require room: Process",
+                    )
+                }
+            }
+            for b in ceiling_other {
+                if list.contains(
+                    ["Stdin", "Env", "Foreign", "Exec", "Compiler", "Loader", "Handover"],
+                    b.kind,
+                ) {
+                    return Error("\(child_key): \(b.kind) requires room: Process")
+                }
+                if b.kind == "Net" {
+                    for rule in b.values {
+                        if string.starts_with(rule, "Udp") || string.starts_with(rule, "Unix") {
+                            return Error(
+                                "\(child_key): UDP or Unix network grant requires room: Process",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        let nested = service_commands.is_created(facts, row.key)
+        let delegation = if nested {
+            Some(live_delegation(held_rights, row.amount, published)?)
+        } else {
+            None
+        }
+        let fork = if list.contains(held_rights, "fork") {
+            Some(true)
+        } else {
+            None
+        }
+        list.push(
+            mut out,
+            release_input.Class(
+                param: clone(row.slot),
+                code: take code,
+                ceiling_other: take ceiling_other,
+                ceiling_cores,
+                children: row.amount,
+                memory,
+                retire: "delete",
+                room: take room,
+                fork,
+                origin_suffix: take origin_suffix,
+                asset_bytes,
+                net_allowances: take net_allowances,
+                delegation: take delegation,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn live_member_package(plan: AppPlan, key: String) -> Option[String] {
+    for (row, _) in plan.checked.provenance {
+        if row.key == key && (row.kind == std.app.Host || row.kind == std.app.Job) {
+            return Some(clone(row.package))
+        }
+    }
+    None
+}
+
+fn live_member_cores(pkg: AppPackage) -> Option[u32] {
+    let mut best: Option[u32] = None
+    for g in pkg.resolved {
+        if g.kind != "Cores" {
+            continue
+        }
+        if let Some(raw) = app_grants.value(g, "count") {
+            if let Ok(n) = (int.parse(raw) : Result[u32, ParseError]) {
+                if n > 0 {
+                    best = Some(
+                        match best {
+                            Some(prev) => std.order.max(prev, n),
+                            None => n,
+                        },
+                    )
+                }
+            }
+        }
+    }
+    best
+}
+
+fn live_desired_json(name: String, desired_digest: String, recipe: Option[String]) -> String {
+    let rec = match recipe {
+        Some(h) => std.json.quote(h),
+        None => "null",
+    }
+    "[\"hirsel.deploy.desired.v1\",{\(std.json.quote(name)):{\"desired_state_digest\":\(std.json.quote(desired_digest)),\"recipe\":\(rec)}}]"
+}
+
+fn live_code_objects(
+    deploy: service_commands.Deployment,
+    plan: AppPlan,
+) -> Result[List[release_input.CodeObject], String] waits {
+    let Some(path) = view deploy.code_store else {
+        return Ok([])
+    }
+    let (
+        store,
+        _,
+        _,
+    ) = driver_call.open_readonly_dir(clone(path)) ?=> |_| "cannot open --code-store \(path)"
+    let mut seen: Map[(u8, Inline[u8, 32]), ()] = map.new()
+    let mut out: List[release_input.CodeObject] = []
+    for (_, bound) in plan.checked.recipes {
+        let Some(hex) = view bound else {
+            continue
+        }
+        let Some((_, objs)) = compiler_flags_cli.stored_recipe_closure(store, clone(hex))? else {
+            continue
+        }
+        for (kind, digest, data) in objs {
+            if !map.contains(seen, (kind, digest)) {
+                map.insert(mut seen, (kind, digest), ())
+                list.push(mut out, release_input.CodeObject(kind, digest, data: clone(data)))
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn lower_live_release(
+    target: AppTarget,
+    plan: AppPlan,
+    review: service_commands.ReleaseReview,
+    deploy: service_commands.Deployment,
+) -> Result[Bytes, String] waits {
+    let facts = live_release_facts(plan)
+    let ws = view plan.checked.workspace
+    let mut members: List[release_input.Member] = []
+    for m in review.members {
+        let Some(pkg_sel) = live_member_package(plan, m.key) else {
+            return Error("missing package for hosted member \(m.key)")
+        }
+        let Some(pkg) = map.get(plan.packages, pkg_sel) else {
+            return Error("no package \(pkg_sel) for \(m.key)")
+        }
+        let (captured_files, made) = dev_workspace(target.dir, plan, pkg.selector)?
+        let mut files: Map[String, Bytes] = map.new()
+        for file in captured_files {
+            let body = app_read_file_rel(
+                target.dir,
+                app_join_rel(ws, file.path),
+                MAX_APP_FILE_BYTES,
+            )?
+            if dev_stale(file, body) {
+                return Error("\(file.path) changed while deploy read it")
+            }
+            map.insert(mut files, clone(file.path), take body)
+        }
+        for (mp, mb) in made {
+            map.insert(mut files, clone(mp), clone(mb))
+        }
+        let packages = release_input.package_roots(files) ?=> |why| "\(m.key) hirsel.lock: \(why)"
+        let withheld = app_review_core.left_out_grants(plan.checked, m.key)?
+        let mut fronts: List[release_input.Front] = []
+        for f in m.fronts {
+            let proto = match f.protocol {
+                std.app.Http => "http",
+                std.app.Stream => "stream",
+                std.app.Turn => "turn",
+                _ => return Error("\(m.key): unsupported front protocol on \(f.name)"),
+            }
+            let mut routes: List[release_input.Route] = []
+            for (prefix, private) in f.routes {
+                list.push(mut routes, release_input.Route(prefix: clone(prefix), private))
+            }
+            list.push(
+                mut fronts,
+                release_input.Front(
+                    name: clone(f.name),
+                    challenge: clone(f.challenge),
+                    protocol: take proto,
+                    routes: take routes,
+                    ttl: f.ttl,
+                ),
+            )
+        }
+        let mut deps: List[release_input.Dependency] = []
+        for (peer, cond) in m.dependencies {
+            list.push(
+                mut deps,
+                release_input.Dependency(
+                    group: clone(peer),
+                    condition: clone(cond),
+                    optional: false,
+                ),
+            )
+        }
+        let classes = live_member_classes(target.dir, plan, facts, m.key, packages)?
+        let assets = live_member_assets(target.dir, plan, m.key)?
+        let net_allowances = live_net_allowances(plan, m.key)?
+        let core_allowances = live_member_cores(pkg)
+        let recipe = match view m.recipe {
+            Some(hex) => Some(std.hex.decode_fixed32(hex) ?=> |_| "\(m.key): invalid recipe hash"),
+            None => None,
+        }
+        let args = match std.net.parse_addr(m.listen) {
+            Ok(addr) if addr.port != 0u16 => release_input.place_args(m.args, m.listen),
+            _ => clone(m.args),
+        }
+        let tenant = match view m.tenant {
+            Some(t) => clone(t),
+            None => clone(m.key),
+        }
+        list.push(
+            mut members,
+            release_input.Member(
+                name: clone(m.key),
+                tenant: take tenant,
+                trusted: m.trusted,
+                listen: clone(m.listen),
+                stream_listen: clone(m.stream_listen),
+                package: clone(pkg.selector),
+                packages: take packages,
+                memory: m.memory,
+                grants: [],
+                dirs: [],
+                withheld: take withheld,
+                args: take args,
+                record_retention_s: m.retention,
+                pitr_days: None,
+                fronts: take fronts,
+                classes: take classes,
+                assets: take assets,
+                net_allowances: take net_allowances,
+                core_allowances,
+                dependencies: take deps,
+                job: m.job,
+                recipe,
+                desired: Some(live_desired_json(
+                    m.key,
+                    plan.checked.desired_state_digest,
+                    m.recipe,
+                )),
+                files: take files,
+            ),
+        )
+    }
+    let code_objects = live_code_objects(deploy, plan)?
+    let previous: List[String] = match service_commands.previous_revision(deploy.settings) {
+        Some(hex) => [take hex],
+        None => [],
+    }
+    let encoded = release_input.encode(plan.checked.key, previous, members, code_objects)
+    if list.len(encoded) > 67108864u64 {
+        return Error("release payload exceeds 67108864 bytes")
+    }
+    Ok(take encoded)
+}
+
+pub fn live_deploy(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    plan_cmd: service_commands.Plan,
+    deploy: service_commands.Deployment,
+) -> render.Output waits {
+    match prepare_live_deploy(d, t, launcher, plan_cmd, deploy) {
+        Ok(take out) => take out,
+        Error(take diag) => render_app_diag("deploy", plan_cmd.json, diag),
+    }
+}
+
+fn prepare_live_deploy(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    plan_cmd: service_commands.Plan,
+    deploy: service_commands.Deployment,
+) -> Result[render.Output, AppDiag] waits {
+    let opened = open_app_target(d, deploy.target)
+        ?=> |why| app_diag("APP-SELECT", why, "", "", None)
+    let Some(target) = opened else {
+        return Error(app_diag("APP-SELECT", "no app.hirsel at \(deploy.target)", "", "", None))
+    }
+    let mut plan = check_target(target, t, app_review_core.CMD_DEPLOY, [], false)?
+    let lookup = checked_recipes(target, t, deploy, mut plan)?
+    if let Error(take diag) = revalidate_plan(target.dir, plan) {
+        return Error(locate_diag(target, take diag))
+    }
+    if let Some((at, why)) = service_commands.host_refusal(plan.checked.provenance) {
+        let (row, site) = view plan.checked.provenance[at]
+        return Error(app_plan_diag(app_review_core.diag(
+            "APP-CHECK",
+            why,
+            row.key,
+            row.slot,
+            [clone(site)],
+        )))
+    }
+    let mut recipes: List[(String, Option[String])] = []
+    for (key, hash) in plan.checked.recipes {
+        list.push(mut recipes, (clone(key), clone(hash)))
+    }
+    let review = service_commands.review_release(
+        plan.checked.provenance,
+        plan.checked.roots,
+        plan.checked.jobs,
+        recipes,
+        deploy.settings,
+        prepared_run.host_triple(),
+    )
+        ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None)
+    live_enforceable_check(plan, review, lookup, deploy)?
+    app_review_core.apply_release_settings(mut plan.checked, deploy.settings)
+    // Lower the checked hosted App plan once before touching any host or context authority.
+    let payload = lower_live_release(target, plan, review, deploy)
+        ?=> |why| app_diag("APP-CHECK", why, plan.checked.key, "", None)
+    let mut located = clone(plan)
+    locate_plan(target, mut located)
+    let app_json = render_plan_json(located)
+    Ok(service_commands.deploy_client(
+        d,
+        plan_cmd,
+        deploy,
+        review,
+        lookup.checked,
+        app_json,
+        payload,
+        scoped fn(context: Option[String]) -> Result[service_commands.LocalCatalog, String] waits {
+            generation_platform.operator_context(context)
+        },
+        scoped fn(
+            name: String,
+            state: String,
+            args: List[String],
+            input: Bytes,
+        ) -> Result[(u8, Bytes, Bytes), String] waits {
+            prepared_run.run_fleet_helper_input(launcher, name, state, args, input)
+        },
     ))
 }

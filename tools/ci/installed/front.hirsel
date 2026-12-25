@@ -14,8 +14,11 @@ fn gate(name: String, owner: String, refusal: String) -> Gate {
 const NO_DEV: String =
     "exit 1: hirsel: this toolchain does not include host-run, platform_main, fleet_ask, assembly-worker, packed-place, code_publish"
 
+const NO_LOGIN: String =
+    "exit 75: hirsel: unavailable: could not sign in to a host in \"../state\", and no context was saved. Check that the host is running and that you are the user it runs as. STATE and your hirsel configuration folder must be yours with mode 0700, and every folder above them must belong to you or root and not be writable by group or others. operator.sock and contexts.json must have mode 0600, no part of either path may be a symbolic link, and an existing contexts.json must be undamaged. Signing in works on Linux only."
+
 const NO_OPERATOR: String =
-    "exit 75: hirsel: unavailable: a private contexts.json and pinned operator catalog transport are required"
+    "exit 75: hirsel: unavailable: operator lookup requires private contexts.json authority; on the host itself, run hirsel login STATE --local to save it, or name another saved context with --context"
 
 const NO_PLATFORM: String =
     "exit 75: hirsel: unavailable: this toolchain does not include platform_main, host-run"
@@ -25,17 +28,6 @@ fn gates(release: bool) -> List[Gate] {
     let mut held: List[
         Gate,
     ] = [
-        gate(
-            "app-login",
-            "compiler",
-            "exit 75: hirsel: unavailable: could not sign in to a host in \"../state\", and no context was saved. Check that the host is running and that you are the user it runs as. STATE and your hirsel configuration folder must be yours with mode 0700, and every folder above them must belong to you or root and not be writable by group or others. operator.sock and contexts.json must have mode 0600, no part of either path may be a symbolic link, and an existing contexts.json must be undamaged. Signing in works on Linux only.",
-        ),
-        gate("app-deploy", "compiler", NO_OPERATOR),
-        gate(
-            "app-status",
-            "compiler",
-            "exit 75: hirsel: unavailable: operator lookup requires private contexts.json authority; on the host itself, run hirsel login STATE --local to save it, or name another saved context with --context",
-        ),
         gate(
             "app-call",
             "compiler",
@@ -49,13 +41,27 @@ fn gates(release: bool) -> List[Gate] {
             why,
         ) in [
             ("app-dev", NO_DEV),
+            ("app-login", NO_LOGIN),
+            ("app-deploy", NO_OPERATOR),
+            ("app-status", NO_OPERATOR),
             ("host-run", NO_PLATFORM),
             ("host-run-delegate-only", NO_PLATFORM),
             ("store-inspect", "exit 66: hirsel: this toolchain does not include store_desk"),
-            ("store-rows", "exit 66: this toolchain does not include store_desk"),
+            ("store-rows", "exit 66: hirsel: this toolchain does not include store_desk"),
         ] {
             list.push(mut held, gate(name, "staged kit", why))
         }
+    } else {
+        // A user manager does not mark its delegated units, so this host has no memory limit for a Place.
+        list.push(
+            mut held,
+            gate(
+                "app-deploy",
+                "serving host",
+                "approved release: assembly worker start failed (6)",
+            ),
+        )
+        list.push(mut held, gate("app-status", "serving host", "not run"))
     }
     held
 }
@@ -1634,6 +1640,78 @@ fn app_step(h: Host, words: List[String]) -> Result[(), String] waits {
     Ok(())
 }
 
+// The starter Place with one more parameter, from which it creates a Place before it serves.
+fn creating_app(h: Host) -> Result[(), String] waits {
+    let _ = cli(h, "front", ["new", "creating", "--place"])?
+    let file = "front/creating/main.hirsel"
+    let mut source = text(h, file)?
+    for (
+        old,
+        new,
+    ) in [
+        (
+            "    trace_sink: Telemetry,\n) -> Result[(), Exit] waits {\n    let Some(",
+            "    trace_sink: Telemetry,\n    site: places.Places,\n) -> Result[(), Exit] waits {\n    let Some(",
+        ),
+        (
+            "    entry: places.ServingEntry,\n) -> Result[(), Exit] waits {\n",
+            "    site: places.Places,\n    entry: places.ServingEntry,\n) -> Result[(), Exit] waits {\n    if let Error(why) = create_site(site, errors) {\n        let _ = stderr.write(errors, why)\n        return Error(Exit(status: 70))\n    }\n",
+        ),
+    ] {
+        let Some((head, tail)) = string.split_once(source, old) else {
+            return Error("the starter Place has no \(old)")
+        }
+        source = "\(head)\(new)\(tail)"
+    }
+    put(h, file, "\(source)\n\(CREATE_SITE)")?
+    let manifest = text(h, "front/creating/hirsel.hdata")?
+    let Some((head, tail)) = string.split_once(manifest, "            Process,\n") else {
+        return Error("the starter Place does not declare Process")
+    }
+    put(
+        h,
+        "front/creating/hirsel.hdata", "\(head)            Places(parameter: \"site\", class: \"site\"),\n            Process,\n\(tail)",
+    )?
+    put(h, "front/creating/app.hirsel", CREATING_APP)?
+    put(h, "front/creating/spread.hirsel", SPREAD_APP)
+}
+
+fn live_host_steps(
+    h: Host,
+    release: bool,
+) -> (Result[(), String], Result[(), String], Result[(), String]) waits {
+    if !release {
+        return (
+            app_step(h, ["login", "../state", "--local"]),
+            app_step(h, ["deploy", "app.hirsel"]),
+            app_step(h, ["status", "--group", "pair", "--ready"]),
+        )
+    }
+    if let Error(why) = creating_app(h) {
+        return (Error(clone(why)), Error(clone(why)), Error(why))
+    }
+    let reply = match node(h, HOST_DEPLOY, [clone(h.cli), "front", "creating", "18482"]) {
+        Ok(take r) => take r,
+        Error(why) => return (Error(clone(why)), Error(clone(why)), Error(why)),
+    }
+    if reply.code != 0 {
+        let why = refusal(reply)
+        return (Error(clone(why)), Error(clone(why)), Error(why))
+    }
+    let parsed = match doc.json.parse(reply.out) {
+        Ok(take v) => take v,
+        Error(why) => return (Error(clone(why)), Error(clone(why)), Error(why)),
+    }
+    let check = fn(field: String) -> Result[(), String] {
+        match doc.json.str_at(parsed, field) {
+            Some("ok") => Ok(()),
+            Some(why) => Error(clone(why)),
+            None => Error("missing \(field) result"),
+        }
+    }
+    (check("login"), check("deploy"), check("status"))
+}
+
 fn front(h: Host, mode: String) -> Result[(), String] waits {
     let release = mode != "kit"
     let _ = std.dir.create_dir_all(h.root, "front/state") ?=> |_| "cannot create front"
@@ -1663,9 +1741,13 @@ fn front(h: Host, mode: String) -> Result[(), String] waits {
         ("app-grants", app_grants(h)),
         ("app-settings", app_settings(h)),
         ("app-dev", app_dev(h)),
-        ("app-login", app_step(h, ["login", "../state", "--local"])),
-        ("app-deploy", app_step(h, ["deploy", "app.hirsel"])),
-        ("app-status", app_step(h, ["status", "--group", "pair", "--ready"])),
+    ]
+    let (app_login, app_deploy, app_status) = live_host_steps(h, release)
+    list.push(mut rows, ("app-login", take app_login))
+    list.push(mut rows, ("app-deploy", take app_deploy))
+    list.push(mut rows, ("app-status", take app_status))
+    list.push(
+        mut rows,
         (
             "app-call",
             app_step(
@@ -1673,8 +1755,8 @@ fn front(h: Host, mode: String) -> Result[(), String] waits {
                 ["call", "--instance", "pair", "--tenant", "t", "--member", "left", "--list"],
             ),
         ),
-        ("app-test", app_test(h)),
-    ]
+    )
+    list.push(mut rows, ("app-test", app_test(h)))
     if !release {
         registry(h, mut rows)
         list.push(mut rows, ("package-program", package_program(h)))

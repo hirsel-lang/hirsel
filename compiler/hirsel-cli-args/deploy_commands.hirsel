@@ -5,7 +5,10 @@ pub type Deployment {
     code_store: Option[String],
     package_store: Option[String],
     request: Option[String],
-    plan_out: Option[String]
+    plan_out: Option[String],
+    context: Option[String],
+    plan: bool,
+    wait: Option[String],
 }
 
 fn deployment(
@@ -101,7 +104,56 @@ fn deployment(
         }
     }
     if !offline {
-        return Ok(Catalog(clone(req)))
+        if archive
+            || string.ends_with(target, ".hdata")
+            || map.contains(opts, "--source")
+            || map.contains(opts, "--group") {
+            return Ok(Catalog(clone(req)))
+        }
+        let context = optional(opts, "--context")
+        if let Some(saved) = view context {
+            if string.starts_with(saved, "/") {
+                return Error(
+                    "a context file is not available yet; give the name of a saved context to --context",
+                )
+            }
+        }
+        let code_store = optional(opts, "--code-store")
+        if let Some(path) = view code_store {
+            if path == "" || string.contains(path, "\0") {
+                return Error("--code-store requires a directory")
+            }
+        }
+        let package_store = optional(opts, "--package-store")
+        if let Some(path) = view package_store {
+            if path == "" || string.contains(path, "\0") {
+                return Error("--package-store requires a directory")
+            }
+        }
+        let wait = optional(opts, "--wait")
+        if let Some(given) = view wait {
+            if let Some(duration) = string.strip_prefix(given, "--wait=") {
+                match parse.wait_duration(duration) {
+                    Ok(ms) if ms > 0 => (),
+                    _ => return Error(
+                        "--wait=DURATION expects a positive duration such as 90s or 10m",
+                    ),
+                }
+            }
+        }
+        list.sort_ordered(mut settings)
+        return Ok(Deploy(Deployment(
+            target: take target,
+            recipes: take recipes,
+            settings: take settings,
+            code_store: take code_store,
+            package_store: take package_store,
+            request: optional(opts, "--request-id"),
+            plan_out: optional(opts, "--plan-out"),
+            context: take context,
+            plan: map.contains(opts, "--plan"),
+            wait: take wait,
+        )))
     }
     if archive || string.ends_with(target, ".hdata") || map.contains(opts, "--source") {
         return Error("offline planning requires a local App composition")
@@ -132,6 +184,9 @@ fn deployment(
         package_store: take package_store,
         request: optional(opts, "--request-id"),
         plan_out: optional(opts, "--plan-out"),
+        context: None,
+        plan: true,
+        wait: None,
     )))
 }
 
@@ -375,6 +430,360 @@ pub fn offline_output(
         },
         err: "",
     )
+}
+
+fn deploy_member_json(row: release_input.Outcome) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "member", row.member)
+    std.json.builder_field_str(mut b, "state", row.state)
+    std.json.builder_field_opt_str(mut b, "message", row.message)
+    std.json.builder_field_opt_str(mut b, "request", row.request)
+    std.json.builder_field_opt_str(mut b, "operation", row.operation)
+    std.json.builder_field_opt_str(mut b, "revision", row.revision)
+    std.json.builder_field_opt_str(mut b, "stage", row.stage)
+    std.json.builder_field_opt_str(mut b, "decision", row.decision)
+    std.json.builder_field_array(mut b, "asks")
+    for ask in row.asks {
+        std.json.builder_string(mut b, ask)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn deploy_next_json(row: release_input.Outcome, context: Option[String]) -> (String, String) {
+    let Some(op) = view row.operation else {
+        return ("[]", "")
+    }
+    let mut inspect: List[String] = ["hirsel", "op", "inspect", clone(op)]
+    let mut decide: List[String] = ["hirsel", "op", "decide", clone(op)]
+    if let Some(name) = view context {
+        list.push(mut inspect, "--context")
+        list.push(mut inspect, clone(name))
+        list.push(mut decide, "--context")
+        list.push(mut decide, clone(name))
+    }
+    if let Some(digest) = view row.decision {
+        list.push(mut decide, "--approve")
+        list.push(mut decide, clone(digest))
+        if let Some(revision) = view row.revision {
+            list.push(mut decide, "--revision")
+            list.push(mut decide, clone(revision))
+        }
+    }
+    let mut b = std.json.builder()
+    std.json.begin_array(mut b)
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "label", "inspect held decision")
+    std.json.builder_field_array(mut b, "argv")
+    for w in inspect {
+        std.json.builder_string(mut b, w)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    if option.is_some(row.decision) {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "label", "approve held decision")
+        std.json.builder_field_array(mut b, "argv")
+        for w in decide {
+            std.json.builder_string(mut b, w)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    let mut hint = "next: \(shown_command(inspect))\n"
+    if option.is_some(row.decision) {
+        string.push(mut hint, "next: \(shown_command(decide))\n")
+    }
+    (std.json.finish_builder(take b), take hint)
+}
+
+pub fn deploy_output(
+    d: Dir,
+    plan: Plan,
+    local: LocalCatalog,
+    deploy: Deployment,
+    review: ReleaseReview,
+    checked: List[String],
+    app_json: String,
+    status: u8,
+    out: Bytes,
+    err: Bytes,
+) -> render.Output waits {
+    let diagnostic = clone(std
+        .string
+        .trim(string.lossy_utf8_range(err, 0, std.order.min(16384u64, list.len(err)))))
+    if status == 67 {
+        let why = if string.is_empty(diagnostic) {
+            "the host at the saved state directory is not the one this context signed in to; run hirsel login STATE --local again"
+        } else {
+            clone(diagnostic)
+        }
+        return startup_cmds.install_failure_output(
+            plan.name,
+            plan.contract,
+            plan.json,
+            None,
+            Class(Negative()),
+            "conflict",
+            None,
+            why,
+            [],
+        )
+    }
+    if status == 64 || status == 65 {
+        let (exit, code): (render.Exit, String) = if status == 64 {
+            (Class(Invalid()), "invalid_input")
+        } else {
+            (Class(Negative()), "check_refused")
+        }
+        let why = if string.is_empty(diagnostic) {
+            "deployment rejected before submission"
+        } else {
+            clone(diagnostic)
+        }
+        return startup_cmds.install_failure_output(
+            plan.name,
+            plan.contract,
+            plan.json,
+            None,
+            exit,
+            code,
+            None,
+            why,
+            [],
+        )
+    }
+    let text = match string.from_utf8(clone(out)) {
+        Ok(take s) => take s,
+        Error(_) => "",
+    }
+    let rows = match release_input.outcomes(text) {
+        Some(take rs) => take rs,
+        None => [],
+    }
+    if list.is_empty(rows) {
+        let (exit, code): (render.Exit, String) = match status {
+            75 => (Class(Blocked()), "unavailable"),
+            130 => (Class(Interrupted()), "interrupted"),
+            _ => (Class(Negative()), "guest_failed"),
+        }
+        let why = if string.is_empty(diagnostic) {
+            "deploy helper exited \(status)"
+        } else {
+            clone(diagnostic)
+        }
+        let mut refusal = render.refusal_envelope(
+            plan.name,
+            plan.contract,
+            exit,
+            code,
+            render.concern_for(exit, code),
+            why,
+            None,
+        )
+        if status == 74 {
+            refusal.effect = "possible"
+            refusal.retry = NoRetry()
+        }
+        return if plan.json {
+            render.refused(refusal)
+        } else {
+            render.Output(
+                status: render.exit_status(exit),
+                out: "",
+                err: "hirsel: \(refusal.message)\n",
+            )
+        }
+    }
+    let mut revision: Option[String] = None
+    let mut held_row: Option[release_input.Outcome] = None
+    let mut failed_row: Option[release_input.Outcome] = None
+    let mut all_unchanged = true
+    let mut all_planned = true
+    let mut members_json = "["
+    let mut lines = ""
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        if i > 0 {
+            string.push(mut members_json, ",")
+        }
+        string.push(mut members_json, deploy_member_json(row))
+        if option.is_none(revision) {
+            revision = clone(row.revision)
+        }
+        if row.state != "unchanged" {
+            all_unchanged = false
+        }
+        if row.state != "planned" {
+            all_planned = false
+        }
+        if row.state == "held" && option.is_none(held_row) {
+            held_row = Some(clone(row))
+        }
+        if (row.state == "refused" || row.state == "failed" || row.state == "not_started")
+            && option.is_none(failed_row) {
+            failed_row = Some(clone(row))
+        }
+        string.push(mut lines, "\(row.member): \(row.state)")
+        if let Some(op) = view row.operation {
+            string.push(mut lines, " (\(op))")
+        }
+        if let Some(msg) = view row.message {
+            string.push(mut lines, " — \(msg)")
+        }
+        string.push(mut lines, "\n")
+    }
+    string.push(mut members_json, "]")
+    let catalog_hex = "\(local.hi:016x)\(local.lo:016x)"
+    let rev_json = match view revision {
+        Some(r) => std.json.quote(r),
+        None => "null",
+    }
+    let reviewed_fields = review_members(review, checked)
+    let result_json = "{\"mode\":\"local\",\"catalog\":\(std.json.quote(catalog_hex)),\"revision\":\(rev_json),\"members\":\(members_json),\"app\":\(app_json),\(reviewed_fields)}"
+    if status == 0 && (deploy.plan || all_planned) {
+        let report = "{\"v\":2,\"command\":\"\(plan.name)\",\"contract\":\"\(plan.contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        if let Some(path) = deploy.plan_out {
+            if let Error(_) = new_common.create_exclusive(d, path, string.as_bytes(report)) {
+                return startup_cmds.install_failure_output(
+                    plan.name,
+                    plan.contract,
+                    plan.json,
+                    None,
+                    Class(Negative()),
+                    "io",
+                    Some("plan-out"),
+                    "cannot create a new --plan-out file",
+                    [],
+                )
+            }
+        }
+        return render.Output(
+            status: 0,
+            out: if plan.json {
+                take report
+            } else {
+                "live plan on host \(catalog_hex)\n\(lines)"
+            },
+            err: "",
+        )
+    }
+    if status == 0 {
+        let (kind, effect) = if all_unchanged {
+            ("AlreadyAt", "none")
+        } else {
+            ("Completed", "committed")
+        }
+        let report = "{\"v\":2,\"command\":\"\(plan.name)\",\"contract\":\"\(plan.contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(effect)\"},\"result\":\(result_json),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+        return render.Output(
+            status: 0,
+            out: if plan.json {
+                take report
+            } else {
+                take lines
+            },
+            err: "",
+        )
+    }
+    if let Some(held) = take held_row {
+        let (next_json, next_text) = deploy_next_json(held, deploy.context)
+        let why = option.unwrap_or(
+            clone(held.message),
+            "the host holds this deployment for operator review",
+        )
+        let report = "{\"v\":2,\"command\":\"\(plan.name)\",\"contract\":\"\(plan.contract)\",\"exit\":75,\"exit_class\":\"blocked\",\"outcome\":{\"kind\":\"AwaitDecision\",\"effect\":\"none\"},\"result\":\(result_json),\"diagnostics\":[],\"error\":{\"code\":\"held\",\"concern\":\"policy\",\"retry\":\"after_change\",\"message\":\(std.json.quote(why))},\"next\":\(next_json)}\n"
+        if let Some(path) = deploy.plan_out {
+            if let Error(_) = new_common.create_exclusive(d, path, string.as_bytes(report)) {
+                return startup_cmds.install_failure_output(
+                    plan.name,
+                    plan.contract,
+                    plan.json,
+                    None,
+                    Class(Negative()),
+                    "io",
+                    Some("plan-out"),
+                    "cannot create a new --plan-out file",
+                    [],
+                )
+            }
+        }
+        return render.Output(
+            status: 75,
+            out: if plan.json {
+                take report
+            } else {
+                "\(lines)\(next_text)"
+            },
+            err: "",
+        )
+    }
+    let why = match failed_row {
+        Some(row) => option.unwrap_or(clone(row.message), clone(diagnostic)),
+        None => clone(diagnostic),
+    }
+    let why = if string.is_empty(why) {
+        "deployment failed"
+    } else {
+        why
+    }
+    let mut refusal = render.refusal_envelope(
+        plan.name,
+        plan.contract,
+        Class(Negative()),
+        "guest_failed",
+        render.concern_for(Class(Negative()), "guest_failed"),
+        why,
+        None,
+    )
+    refusal.result = take result_json
+    if plan.json {
+        render.refused(refusal)
+    } else {
+        render.Output(status: 1, out: take lines, err: "hirsel: \(refusal.message)\n")
+    }
+}
+
+/// Resolves the pinned local host context and submits a lowered local App release via `fleet_ask`.
+pub fn deploy_client(
+    d: Dir,
+    plan: Plan,
+    deploy: Deployment,
+    review: ReleaseReview,
+    checked: List[String],
+    app_json: String,
+    payload: Bytes,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(
+        String,
+        String,
+        List[String],
+        Bytes,
+    ) -> Result[(u8, Bytes, Bytes), String] waits,
+) -> render.Output waits {
+    let local = match saved_host(plan, deploy.context, resolve) {
+        Ok(take local) => take local,
+        Error(refused) => return take refused,
+    }
+    if let Error(why) = install_dir(local.state, "--state") {
+        return blocked(plan, why)
+    }
+    let mode = if deploy.plan {
+        "plan"
+    } else {
+        "review"
+    }
+    let argv: List[
+        String,
+    ] = ["publish", "context", "\(local.hi)", "\(local.lo)", "submit", take mode]
+    match issue("fleet_ask", local.state, argv, payload) {
+        Error(why) => blocked(plan, why),
+        Ok(
+            (status, out, err),
+        ) => deploy_output(d, plan, local, deploy, review, checked, app_json, status, out, err),
+    }
 }
 
 pub type InstanceUpdate {

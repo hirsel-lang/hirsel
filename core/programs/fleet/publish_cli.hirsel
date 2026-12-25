@@ -1,12 +1,7 @@
-// `fleet_ask publish - MODE` reads a release from stdin and prints the digest of the revision
-// it would save. `publish DIGEST MODE` saves and deploys exactly that revision. A caller records
-// the digest between the two, so it can always name the host's current revision.
-//
-// The input is a little-endian u64 length, that many bytes of JSON, then the bytes of every
-// listed file back to back. MODE `approve` accepts a held member that adds no Foreign, Exec, Net,
-// Env, Dir or Secret grant, no class, no migration and no held trigger row. `review` accepts none.
-// Any other MODE is the digest of one reviewed decision. It accepts that decision, refuses any
-// other in its place, and treats later members as `approve` does.
+// `fleet_ask publish` reads a release from stdin (u64 LE length, JSON header, then file/asset/code
+// object payloads back to back) and plans or publishes it to the local operator socket.
+// Pinned context mode (`publish context HI LO WANTED (review|plan)`) verifies the catalog pin,
+// wraps every ask in `PinnedAsk(HI, LO, ...)`, and never grants implicit consent.
 
 const RELEASE_BYTES: u64 = 67108864
 
@@ -16,16 +11,31 @@ const APPROVE_ROUNDS: u64 = 8
 
 const HELD: u8 = 75
 
+const MAX_BUSY_POLL_US: u32 = 50000
+
+const MAX_TURN_TTL_S: u64 = 86400
+
 const PUBLISH_MODES: String = "expected the mode approve, review or the digest of a decision"
+
+const CONTEXT_PUBLISH_MODES: String =
+    "pinned context publish allows only review or plan; approve decisions with hirsel op decide"
 
 type ReleaseFile {
     path: String,
     len: u64,
 }
 
+type ReleaseAssets {
+    roots: List[String],
+    files: List[ReleaseFile],
+}
+
 type ReleaseMember {
     name: String,
     tenant: String,
+    trusted: bool,
+    listen: String,
+    stream_listen: String,
     package: String,
     packages: List[Bytes],
     memory: Option[u64],
@@ -33,6 +43,17 @@ type ReleaseMember {
     dirs: List[String],
     withheld: List[(u32, String)],
     args: List[String],
+    record_retention_s: Option[u64],
+    pitr_days: Option[u32],
+    fronts: List[platform.operator.Front],
+    classes: List[platform.operator.ClassLine],
+    assets: Option[ReleaseAssets],
+    net_allowances: Option[platform.operator.NetAllowances],
+    core_allowances: Option[platform.operator.CoreAllowances],
+    dependencies: List[platform.operator.DeploymentDependency],
+    job: bool,
+    recipe: Option[Bytes],
+    desired: Option[String],
     files: List[ReleaseFile],
 }
 
@@ -41,7 +62,10 @@ type Release {
     previous: List[String],
     members: List[ReleaseMember],
     blobs: Map[Bytes, Bytes],
+    asset_blobs: Map[Bytes, Bytes],
+    code_objects: Map[(u8, Bytes), Bytes],
     digests: List[List[Bytes]],
+    asset_digests: List[List[Bytes]],
 }
 
 fn release_words(x: std.json.Json, key: String) -> Option[List[String]] {
@@ -56,6 +80,44 @@ fn release_words(x: std.json.Json, key: String) -> Option[List[String]] {
         list.push(mut out, clone(std.json.as_text(item)?))
     }
     Some(take out)
+}
+
+fn optional_bool(x: std.json.Json, key: String, fallback: bool) -> Result[bool, String] {
+    match std.json.field(x, key) {
+        None | Some(std.json.Null) => Ok(fallback),
+        Some(v) => match std.json.as_bool(v) {
+            Some(b) => Ok(b),
+            None => Error("member.\(key) must be a boolean"),
+        },
+    }
+}
+
+fn optional_text(x: std.json.Json, key: String) -> Result[Option[String], String] {
+    match std.json.field(x, key) {
+        None | Some(std.json.Null) => Ok(None),
+        Some(v) => match std.json.as_text(v) {
+            Some(s) => Ok(Some(clone(s))),
+            None => Error("\(key) must be a string"),
+        },
+    }
+}
+
+fn optional_u64(x: std.json.Json, key: String) -> Result[Option[u64], String] {
+    match std.json.field(x, key) {
+        None | Some(std.json.Null) => Ok(None),
+        Some(v) => match std.json.as_u64(v) {
+            Some(n) => Ok(Some(n)),
+            None => Error("\(key) must be an unsigned integer"),
+        },
+    }
+}
+
+fn optional_u32(x: std.json.Json, key: String) -> Result[Option[u32], String] {
+    match optional_u64(x, key)? {
+        None => Ok(None),
+        Some(n) if n <= 4294967295 => Ok(Some(int.narrow(n))),
+        Some(_) => Error("\(key) exceeds u32"),
+    }
 }
 
 fn release_packages(x: std.json.Json) -> Result[List[Bytes], String] {
@@ -86,8 +148,8 @@ fn release_withheld(x: std.json.Json) -> Option[List[(u32, String)]] {
     Some(take out)
 }
 
-fn release_member(x: std.json.Json, take packages: List[Bytes]) -> Option[ReleaseMember] {
-    let Ok(listed) = std.json.array_field(x, "files") else {
+fn release_files(x: std.json.Json, key: String) -> Option[List[ReleaseFile]] {
+    let Ok(listed) = std.json.array_field(x, key) else {
         return None
     }
     let mut files: List[ReleaseFile] = []
@@ -103,16 +165,459 @@ fn release_member(x: std.json.Json, take packages: List[Bytes]) -> Option[Releas
             ),
         )
     }
-    Some(ReleaseMember(
-        name: result.ok(std.json.text_field(x, "name"))?,
-        tenant: result.ok(std.json.text_field(x, "tenant"))?,
-        package: result.ok(std.json.text_field(x, "package"))?,
+    Some(take files)
+}
+
+fn parse_grant_kind(name: String) -> Option[launch_grant.GrantKind] {
+    match name {
+        "Dir" => Some(Dir),
+        "Net" => Some(Net),
+        "Clock" => Some(Clock),
+        "Random" => Some(Random),
+        "Stdout" => Some(Stdout),
+        "Stderr" => Some(Stderr),
+        "Stdin" => Some(Stdin),
+        "Env" => Some(Env),
+        "Process" => Some(Process),
+        "Tasks" => Some(Tasks),
+        "Args" => Some(Args),
+        "Secret" => Some(Secret),
+        "Foreign" => Some(Foreign),
+        "Exec" => Some(Exec),
+        "Cred" => Some(Cred),
+        "Compiler" => Some(Compiler),
+        "Loader" => Some(Loader),
+        "Places" => Some(Places),
+        "Seed" => Some(Seed),
+        "Telemetry" => Some(Telemetry),
+        "TelemetrySource" => Some(TelemetrySource),
+        "Ref" => Some(Ref),
+        "Cores" => Some(Cores),
+        "Handover" => Some(Handover),
+        _ => None,
+    }
+}
+
+fn parse_place_right(name: String) -> Option[platform.operator.PlaceRight] {
+    match name {
+        "ensure" => Some(Ensure),
+        "list" => Some(List),
+        "fork" => Some(Fork),
+        "remove" => Some(Remove),
+        "stage" => Some(Stage),
+        "publish" => Some(Publish),
+        "upgrade" => Some(Upgrade),
+        "delegate" => Some(Delegate),
+        _ => None,
+    }
+}
+
+fn json_is_null(v: std.json.Json) -> bool {
+    match v {
+        std.json.Null => true,
+        _ => false,
+    }
+}
+
+fn parse_net_allowances(
+    x: std.json.Json,
+    key: String,
+) -> Result[Option[platform.operator.NetAllowances], String] {
+    let Some(obj) = std.json.field(x, key) else {
+        return Ok(None)
+    }
+    if json_is_null(obj) {
+        return Ok(None)
+    }
+    let tcp = std.json.u64_field(obj, "tcp_kernel_bytes")
+        ?=> |_| "net_allowances.tcp_kernel_bytes must be a u64"
+    let udp = std.json.u64_field(obj, "udp_kernel_bytes")
+        ?=> |_| "net_allowances.udp_kernel_bytes must be a u64"
+    let busy_u64 = std.json.u64_field(obj, "busy_poll_us")
+        ?=> |_| "net_allowances.busy_poll_us must be a u32"
+    if busy_u64 > 4294967295 {
+        return Error("net_allowances.busy_poll_us exceeds u32")
+    }
+    let hw = std.json.bool_field(obj, "hw_timestamps")
+        ?=> |_| "net_allowances.hw_timestamps must be a bool"
+    Ok(Some(platform.operator.NetAllowances(
+        tcp_kernel_bytes: tcp,
+        udp_kernel_bytes: udp,
+        busy_poll_us: int.narrow(busy_u64),
+        hw_timestamps: hw,
+    )))
+}
+
+fn parse_fronts(x: std.json.Json) -> Result[List[platform.operator.Front], String] {
+    let Some(arr) = std.json.field(x, "fronts") else {
+        return Ok([])
+    }
+    if json_is_null(arr) {
+        return Ok([])
+    }
+    let mut out: List[platform.operator.Front] = []
+    let Some(n) = std.json.array_len(arr) else {
+        return Error("member.fronts must be an array")
+    }
+    for i in 0u64 .. n {
+        let Some(row) = std.json.array_get(arr, i) else {
+            return Error("invalid front row")
+        }
+        let name = std.json.text_field(row, "name") ?=> |_| "front.name must be a string"
+        let challenge: Option[
+            platform.operator.FrontChallenge,
+        ] = match optional_text(row, "challenge")? {
+            None => None,
+            Some("http-01") => Some(Http01),
+            Some("tls-alpn-01") => Some(TlsAlpn01),
+            Some("dns-01") => Some(Dns01),
+            Some(other) => return Error("unsupported front challenge \(other)"),
+        }
+        let proto = std.json.text_field(row, "protocol") ?=> |_| "front.protocol must be a string"
+        let forward: platform.operator.Forward = match proto {
+            "http" => {
+                let routes_arr = std.json.array_field(row, "routes")
+                    ?=> |_| "http front requires routes"
+                let rn = option.unwrap_or(std.json.array_len(routes_arr), 0)
+                if rn == 0 {
+                    return Error("http front \(name) requires at least one route")
+                }
+                let mut policies: List[runner.EdgePolicy] = []
+                for j in 0u64 .. rn {
+                    let Some(r) = std.json.array_get(routes_arr, j) else {
+                        return Error("invalid front route")
+                    }
+                    let prefix_raw = std.json.text_field(r, "prefix")
+                        ?=> |_| "route.prefix must be a string"
+                    let is_private = std.json.bool_field(r, "private")
+                        ?=> |_| "route.private must be a boolean"
+                    let prefix: Option[String] = if prefix_raw == "/" {
+                        None
+                    } else {
+                        Some(clone(prefix_raw))
+                    }
+                    list.push(
+                        mut policies,
+                        runner.EdgePolicy(
+                            prefix: take prefix,
+                            exposure: if is_private {
+                                Private
+                            } else {
+                                Public
+                            },
+                            methods: [],
+                            allow_query: true,
+                            trusted_peer: None,
+                            rate: None,
+                            concurrent_max: None,
+                            body_max: None,
+                            body_timeout_ms: None,
+                            headers: [],
+                            strip_cookie: false,
+                        ),
+                    )
+                }
+                Http(take policies)
+            },
+            "stream" => Stream,
+            "turn" => {
+                let ttl = std.json.u64_field(row, "ttl") ?=> |_| "turn front requires ttl"
+                if ttl == 0 || ttl > MAX_TURN_TTL_S {
+                    return Error("turn front \(name) ttl must be between 1 and \(MAX_TURN_TTL_S)")
+                }
+                Turn(int.narrow(ttl))
+            },
+            other => return Error("unsupported front protocol \(other)"),
+        }
+        list.push(
+            mut out,
+            platform.operator.Front(
+                names: [platform.operator.FrontName(name: take name, challenge)],
+                forward: take forward,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn parse_classes(
+    x: std.json.Json,
+    tenant: String,
+    member_name: String,
+) -> Result[List[platform.operator.ClassLine], String] {
+    let Some(arr) = std.json.field(x, "classes") else {
+        return Ok([])
+    }
+    if json_is_null(arr) {
+        return Ok([])
+    }
+    let Some(n) = std.json.array_len(arr) else {
+        return Error("member.classes must be an array")
+    }
+    let mut out: List[platform.operator.ClassLine] = []
+    for i in 0u64 .. n {
+        let Some(row) = std.json.array_get(arr, i) else {
+            return Error("invalid class row")
+        }
+        let param = std.json.text_field(row, "param") ?=> |_| "class.param must be a string"
+        let code_obj = std.json.object_field(row, "code") ?=> |_| "class.code must be an object"
+        let code_kind = std.json.text_field(code_obj, "kind")
+            ?=> |_| "class.code.kind must be a string"
+        let code: platform.operator.Code = match code_kind {
+            "pinned" => {
+                let hex = std.json.text_field(code_obj, "recipe")
+                    ?=> |_| "pinned class requires recipe hex"
+                let digest = std.hex.decode_fixed32(hex)
+                    ?=> |_| "pinned class recipe must be 32 bytes"
+                Pinned(clone(bytebuf.view_inline(digest, 0, 32)))
+            },
+            "published" => {
+                let words = release_words(code_obj, "roots")
+                    ?=> |_| "published class requires roots array"
+                let mut roots: List[Bytes] = []
+                for w in words {
+                    let digest = std.hex.decode_fixed32(w)
+                        ?=> |_| "published class root must be 32 bytes"
+                    list.push(mut roots, clone(bytebuf.view_inline(digest, 0, 32)))
+                }
+                let limit_u64 = std.json.u64_field(code_obj, "limit")
+                    ?=> |_| "published class requires limit"
+                if limit_u64 > 4294967295 {
+                    return Error("published class limit exceeds u32")
+                }
+                Published(take roots, int.narrow(limit_u64))
+            },
+            other => return Error("unsupported class code kind \(other)"),
+        }
+        let mut other_bindings: List[platform.operator.CeilingBinding] = []
+        if let Ok(bindings_arr) = std.json.array_field(row, "ceiling_other") {
+            for j in 0u64 .. option.unwrap_or(std.json.array_len(bindings_arr), 0) {
+                let Some(b) = std.json.array_get(bindings_arr, j) else {
+                    return Error("invalid ceiling binding")
+                }
+                let kname = std.json.text_field(b, "kind")
+                    ?=> |_| "ceiling binding kind must be a string"
+                let Some(kind) = parse_grant_kind(kname) else {
+                    return Error("unsupported ceiling grant kind \(kname)")
+                }
+                let parameter = optional_text(b, "parameter")?
+                let values = release_words(b, "values")
+                    ?=> |_| "ceiling binding values must be strings"
+                list.push(
+                    mut other_bindings,
+                    platform.operator.CeilingBinding(
+                        kind,
+                        parameter: take parameter,
+                        values: take values,
+                    ),
+                )
+            }
+        }
+        let ceiling_cores: Option[
+            platform.operator.CoreAllowances,
+        ] = match optional_u32(row, "ceiling_cores")? {
+            Some(dedicated) => Some(platform.operator.CoreAllowances(dedicated)),
+            None => None,
+        }
+        let children = std.json.u64_field(row, "children") ?=> |_| "class.children must be a u64"
+        let memory = optional_u64(row, "memory")?
+        let retire: platform.operator.Disposal = match optional_text(row, "retire")? {
+            None | Some("delete") => DeleteDisposal,
+            Some("keep") => KeepDisposal,
+            Some(other) => return Error("unsupported class retire policy \(other)"),
+        }
+        let owner = if string.is_empty(tenant) {
+            clone(member_name)
+        } else {
+            clone(tenant)
+        }
+        let room: Option[platform.operator.ClassRoom] = match optional_text(row, "room")? {
+            None => None,
+            Some("process") => Some(Process),
+            Some("packed") => {
+                let pool_name = match view code {
+                    Pinned(_) => clone(owner),
+                    Published(_, _) => "\(owner)/\(param)",
+                }
+                Some(Pool(take pool_name))
+            },
+            Some(other) => return Error("unsupported class room \(other)"),
+        }
+        let fork: Option[bool] = match std.json.field(row, "fork") {
+            None | Some(std.json.Null) => None,
+            Some(v) => match std.json.as_bool(v) {
+                Some(b) => Some(b),
+                None => return Error("class.fork must be a boolean"),
+            },
+        }
+        let origin: Option[
+            platform.operator.ClassOrigin,
+        ] = match optional_text(row, "origin_suffix")? {
+            Some(suffix) => Some(Suffix(take suffix)),
+            None => None,
+        }
+        let asset_bytes = option.unwrap_or(optional_u64(row, "asset_bytes")?, 0u64)
+        let net_allowances = parse_net_allowances(row, "net_allowances")?
+        let delegation: Option[
+            platform.operator.Delegation,
+        ] = match std.json.field(row, "delegation") {
+            None | Some(std.json.Null) => None,
+            Some(d) => {
+                let right_names = release_words(d, "rights")
+                    ?=> |_| "delegation.rights must be strings"
+                let mut rights: List[platform.operator.PlaceRight] = []
+                for rn in right_names {
+                    let Some(pr) = parse_place_right(rn) else {
+                        return Error("unsupported delegated right \(rn)")
+                    }
+                    list.push(mut rights, pr)
+                }
+                let depth = option.unwrap_or(optional_u32(d, "depth")?, 0u32)
+                let births = option.unwrap_or(optional_u32(d, "births")?, 0u32)
+                let retained_bytes = option.unwrap_or(optional_u64(d, "retained_bytes")?, 0u64)
+                let templates = option.unwrap_or(optional_u32(d, "templates")?, 0u32)
+                let builds = option.unwrap_or(optional_u32(d, "builds")?, 0u32)
+                Some(platform.operator.Delegation(
+                    rights: take rights,
+                    depth,
+                    births,
+                    retained_bytes,
+                    templates,
+                    builds,
+                ))
+            },
+        }
+        list.push(
+            mut out,
+            platform.operator.ClassLine(
+                param: take param,
+                code: take code,
+                ceiling: platform.operator.ClassCeiling(
+                    other: take other_bindings,
+                    cores: take ceiling_cores,
+                    front: None,
+                ),
+                children,
+                memory,
+                retire,
+                room: take room,
+                fork,
+                origin: take origin,
+                asset_bytes,
+                net_allowances: take net_allowances,
+                delegation: take delegation,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn parse_dependencies(
+    x: std.json.Json,
+) -> Result[List[platform.operator.DeploymentDependency], String] {
+    let Some(arr) = std.json.field(x, "dependencies") else {
+        return Ok([])
+    }
+    if json_is_null(arr) {
+        return Ok([])
+    }
+    let Some(n) = std.json.array_len(arr) else {
+        return Error("member.dependencies must be an array")
+    }
+    let mut out: List[platform.operator.DeploymentDependency] = []
+    for i in 0u64 .. n {
+        let Some(row) = std.json.array_get(arr, i) else {
+            return Error("invalid dependency row")
+        }
+        let group = std.json.text_field(row, "group") ?=> |_| "dependency.group must be a string"
+        let cond_text = std.json.text_field(row, "condition")
+            ?=> |_| "dependency.condition must be a string"
+        let condition: platform.operator.DeploymentCondition = match cond_text {
+            "started" => DependencyStarted,
+            "healthy" => DependencyHealthy,
+            "completed_job" => DependencyCompletedJob,
+            other => return Error("unsupported dependency condition \(other)"),
+        }
+        let optional = optional_bool(row, "optional", false)?
+        list.push(
+            mut out,
+            platform.operator.DeploymentDependency(group: take group, condition, optional),
+        )
+    }
+    Ok(take out)
+}
+
+fn parse_assets(x: std.json.Json) -> Result[Option[ReleaseAssets], String] {
+    let Some(obj) = std.json.field(x, "assets") else {
+        return Ok(None)
+    }
+    if json_is_null(obj) {
+        return Ok(None)
+    }
+    let roots = release_words(obj, "roots") ?=> |_| "assets.roots must be an array of strings"
+    let files = release_files(obj, "files") ?=> |_| "assets.files must be an array"
+    Ok(Some(ReleaseAssets(roots: take roots, files: take files)))
+}
+
+fn release_member(x: std.json.Json, take packages: List[Bytes]) -> Result[ReleaseMember, String] {
+    let name = std.json.text_field(x, "name") ?=> |_| "member.name must be a string"
+    let tenant = std.json.text_field(x, "tenant") ?=> |_| "member.tenant must be a string"
+    let trusted = optional_bool(x, "trusted", false)?
+    let listen = option.unwrap_or(optional_text(x, "listen")?, "")
+    let stream_listen = option.unwrap_or(optional_text(x, "stream_listen")?, "")
+    let package = std.json.text_field(x, "package") ?=> |_| "member.package must be a string"
+    let memory = optional_u64(x, "memory")?
+    let grants = release_words(x, "grants") ?=> |_| "member.grants must be an array"
+    let dirs = release_words(x, "dirs") ?=> |_| "member.dirs must be an array"
+    let withheld = release_withheld(x) ?=> |_| "member.withheld is invalid"
+    let args = release_words(x, "args") ?=> |_| "member.args must be an array"
+    let record_retention_s = optional_u64(x, "record_retention_s")?
+    let pitr_days = optional_u32(x, "pitr_days")?
+    let fronts = parse_fronts(x)?
+    let classes = parse_classes(x, tenant, name)?
+    let assets = parse_assets(x)?
+    let net_allowances = parse_net_allowances(x, "net_allowances")?
+    let core_allowances: Option[
+        platform.operator.CoreAllowances,
+    ] = match optional_u32(x, "core_allowances")? {
+        Some(dedicated) => Some(platform.operator.CoreAllowances(dedicated)),
+        None => None,
+    }
+    let dependencies = parse_dependencies(x)?
+    let job = optional_bool(x, "job", false)?
+    let recipe: Option[Bytes] = match optional_text(x, "recipe")? {
+        None => None,
+        Some(hex) => {
+            let digest = std.hex.decode_fixed32(hex) ?=> |_| "member.recipe must be 32 bytes"
+            Some(clone(bytebuf.view_inline(digest, 0, 32)))
+        },
+    }
+    let desired = optional_text(x, "desired")?
+    let files = release_files(x, "files") ?=> |_| "member.files must be an array"
+    Ok(ReleaseMember(
+        name: take name,
+        tenant: take tenant,
+        trusted,
+        listen: take listen,
+        stream_listen: take stream_listen,
+        package: take package,
         packages: take packages,
-        memory: result.ok(std.json.opt_u64_field(x, "memory"))?,
-        grants: release_words(x, "grants")?,
-        dirs: release_words(x, "dirs")?,
-        withheld: release_withheld(x)?,
-        args: release_words(x, "args")?,
+        memory,
+        grants: take grants,
+        dirs: take dirs,
+        withheld: take withheld,
+        args: take args,
+        record_retention_s,
+        pitr_days,
+        fronts: take fronts,
+        classes: take classes,
+        assets: take assets,
+        net_allowances: take net_allowances,
+        core_allowances: take core_allowances,
+        dependencies: take dependencies,
+        job,
+        recipe: take recipe,
+        desired: take desired,
         files: take files,
     ))
 }
@@ -135,12 +640,15 @@ fn read_release(raw: Bytes) -> Result[Release, String] {
         }
         let mut members: List[ReleaseMember] = []
         let mut blobs: Map[Bytes, Bytes] = map.new()
+        let mut asset_blobs: Map[Bytes, Bytes] = map.new()
+        let mut code_objects: Map[(u8, Bytes), Bytes] = map.new()
         let mut digests: List[List[Bytes]] = []
+        let mut asset_digests: List[List[Bytes]] = []
         for i in 0u64 .. option.unwrap_or(std.json.array_len(listed), 0) {
             let Some(row) = std.json.array_get(listed, i) else {
                 return Error(invalid)
             }
-            let member = release_member(row, release_packages(row)?) ?=> |_| invalid
+            let member = release_member(row, release_packages(row)?)?
             let mut hashes: List[Bytes] = []
             for file in member.files {
                 if file.len > list.len(raw) - at {
@@ -152,8 +660,44 @@ fn read_release(raw: Bytes) -> Result[Release, String] {
                 map.insert(mut blobs, clone(digest), clone(body))
                 list.push(mut hashes, take digest)
             }
+            let mut asset_hashes: List[Bytes] = []
+            if let Some(assets) = view member.assets {
+                for file in assets.files {
+                    if file.len > list.len(raw) - at {
+                        return Error(invalid)
+                    }
+                    let body = list.slice(raw, at, at + file.len)
+                    at += file.len
+                    let digest = digest_bytes(body)
+                    map.insert(mut asset_blobs, clone(digest), clone(body))
+                    list.push(mut asset_hashes, take digest)
+                }
+            }
             list.push(mut digests, take hashes)
+            list.push(mut asset_digests, take asset_hashes)
             list.push(mut members, take member)
+        }
+        if let Ok(objs) = std.json.array_field(doc, "code_objects") {
+            for i in 0u64 .. option.unwrap_or(std.json.array_len(objs), 0) {
+                let Some(row) = std.json.array_get(objs, i) else {
+                    return Error(invalid)
+                }
+                let kind_u64 = std.json.u64_field(row, "kind") ?=> |_| invalid
+                if kind_u64 > 5 {
+                    return Error("unsupported code object kind")
+                }
+                let hex = std.json.text_field(row, "digest") ?=> |_| invalid
+                let digest_in = std.hex.decode_fixed32(hex) ?=> |_| invalid
+                let len = std.json.u64_field(row, "len") ?=> |_| invalid
+                if len > list.len(raw) - at {
+                    return Error(invalid)
+                }
+                let body = list.slice(raw, at, at + len)
+                at += len
+                let kind_u8: u8 = int.narrow(kind_u64)
+                let key = (kind_u8, clone(bytebuf.view_inline(digest_in, 0, 32)))
+                map.insert(mut code_objects, take key, clone(body))
+            }
         }
         if at != list.len(raw) || list.is_empty(members) {
             return Error(invalid)
@@ -163,7 +707,10 @@ fn read_release(raw: Bytes) -> Result[Release, String] {
             previous: release_words(doc, "previous") ?=> |_| invalid,
             members: take members,
             blobs: take blobs,
+            asset_blobs: take asset_blobs,
+            code_objects: take code_objects,
             digests: take digests,
+            asset_digests: take asset_digests,
         ))
     }
 }
@@ -171,6 +718,279 @@ fn read_release(raw: Bytes) -> Result[Release, String] {
 fn digest_bytes(raw: Bytes) -> Bytes {
     let digest = std.sha256.hash(raw)
     clone(bytebuf.view_inline(digest, 0, 32))
+}
+
+fn valid_tenant_key(tenant: String) -> bool {
+    let b = string.as_bytes(tenant)
+    let n = list.len(b)
+    if n == 0 || n > 64 {
+        return false
+    }
+    for i in 0u64 .. n {
+        let c = b[i]
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9')
+            || (i > 0 && (c == b'-' || c == b'_' || c == b'.'))
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn front_is_stream(f: platform.operator.Front) -> bool {
+    match f.forward {
+        Http(_) => false,
+        Stream | Turn(_) => true,
+    }
+}
+
+fn net_rule_forces_process(rule: String) -> bool {
+    string.starts_with(rule, "Udp") || string.starts_with(rule, "Unix")
+}
+
+fn class_packed_refusal(c: platform.operator.ClassLine) -> Option[String] {
+    let packed = match c.room {
+        Some(Pool(_)) | Some(ScopedPool(..)) => true,
+        _ => false,
+    }
+    if !packed {
+        return None
+    }
+    if let Some(cores) = c.ceiling.cores {
+        if cores.dedicated > 0 {
+            return Some("Places `\(c.param)`: positive cores require room: Process")
+        }
+    }
+    if let Some(net) = view c.net_allowances {
+        if platform.operator.net_allowances_forces_process(net) {
+            return Some(
+                "Places `\(c.param)`: net allowances requiring busy_poll_us or hw_timestamps require room: Process",
+            )
+        }
+    }
+    for b in c.ceiling.other {
+        match launch_grant.isolation(b.kind) {
+            ProcessOnly(
+                _,
+            ) => return Some("Places `\(c.param)`: process-only grant requires room: Process"),
+            Conditional(
+                PositiveCores,
+            ) => return Some("Places `\(c.param)`: positive cores require room: Process"),
+            Conditional(Network) => for rule in b.values {
+                if net_rule_forces_process(rule) {
+                    return Some(
+                        "Places `\(c.param)`: UDP or Unix network grant requires room: Process",
+                    )
+                }
+            },
+            Shareable => (),
+        }
+    }
+    None
+}
+
+fn origin_covered(name: String, fronts: List[platform.operator.Front]) -> bool {
+    if !string.starts_with(name, "*.") {
+        return false
+    }
+    for front in fronts {
+        let Http(_) = view front.forward else {
+            continue
+        }
+        for named in front.names {
+            if named.name == name && (named.challenge == None || named.challenge == Some(Dns01)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Rejects unenforceable member, front, listener, class, and dependency declarations before
+/// contacting the host operator socket.
+fn validate_release(release: Release) -> Result[(), String] {
+    let mut member_names: Map[String, ()] = map.new()
+    for member in release.members {
+        if string.is_empty(member.name) {
+            return Error("member name must not be empty")
+        }
+        if map.contains(member_names, member.name) {
+            return Error("duplicate member \(member.name)")
+        }
+        map.insert(mut member_names, clone(member.name), ())
+        if !valid_tenant_key(member.tenant) {
+            return Error("\(member.name): invalid tenant key \(member.tenant)")
+        }
+        if string.is_empty(member.listen) && string.is_empty(member.stream_listen) {
+            return Error("\(member.name): registration requires listen or stream_listen")
+        }
+        if !list.is_empty(member.fronts)
+            && (!string.is_empty(member.listen) || string.is_empty(member.stream_listen)) {
+            let Ok(http) = std.net.parse_addr(member.listen) else {
+                return Error("\(member.name): invalid listen address \(member.listen)")
+            }
+            if !std.edge_claim.bind_address(http) {
+                return Error("\(member.name): listen address \(member.listen) cannot serve a front")
+            }
+        }
+        let has_stream = list.any(member.fronts, front_is_stream)
+        if !has_stream && !string.is_empty(member.stream_listen) {
+            return Error("\(member.name): stream_listen requires a Stream or Turn front")
+        }
+        if has_stream {
+            let Ok(stream) = std.net.parse_addr(member.stream_listen) else {
+                return Error(
+                    "\(member.name): invalid stream_listen address \(member.stream_listen)",
+                )
+            }
+            if !std.edge_claim.turn_bind_allowed(stream, 1u32) {
+                return Error(
+                    "\(member.name): stream_listen \(member.stream_listen) must be loopback",
+                )
+            }
+            if let Ok(http) = std.net.parse_addr(member.listen) {
+                if http.port != 0u16 && http == stream {
+                    return Error("\(member.name): stream_listen conflicts with listen")
+                }
+            }
+        }
+        for front in member.fronts {
+            if list.is_empty(front.names) {
+                return Error("\(member.name): front must name at least one host")
+            }
+            for named in front.names {
+                if string.is_empty(named.name) {
+                    return Error("\(member.name): empty front name")
+                }
+                if string.starts_with(named.name, "*.")
+                    && named.challenge != None
+                    && named.challenge != Some(Dns01) {
+                    return Error("\(member.name): wildcard front \(named.name) requires dns-01")
+                }
+            }
+        }
+        if option.is_some(member.pitr_days) {
+            if member.pitr_days == Some(0u32) {
+                return Error("\(member.name): pitr_days must be positive")
+            }
+            if option.is_none(member.record_retention_s) {
+                return Error("\(member.name): pitr_days requires record_retention_s")
+            }
+        }
+        if let Some(net) = view member.net_allowances {
+            if net.busy_poll_us > MAX_BUSY_POLL_US {
+                return Error(
+                    "\(member.name): net_allowances.busy_poll_us exceeds \(MAX_BUSY_POLL_US)",
+                )
+            }
+        }
+        let mut class_params: Map[String, ()] = map.new()
+        for c in member.classes {
+            if string.is_empty(c.param) {
+                return Error("\(member.name): a Place class must name its Places parameter")
+            }
+            if map.contains(class_params, c.param) {
+                return Error("\(member.name): duplicate Places class \(c.param)")
+            }
+            map.insert(mut class_params, clone(c.param), ())
+            if c.children > 4294967295u64 {
+                return Error("\(member.name): Places `\(c.param)` children limit exceeds u32")
+            }
+            if let Some(net) = view c.net_allowances {
+                if net.busy_poll_us > MAX_BUSY_POLL_US {
+                    return Error(
+                        "\(member.name): Places `\(c.param)` busy_poll_us exceeds \(MAX_BUSY_POLL_US)",
+                    )
+                }
+            }
+            if let Some(policy) = view c.delegation {
+                if policy.depth == 0u32 || list.is_empty(policy.rights) {
+                    return Error(
+                        "\(member.name): Places `\(c.param)` delegation requires depth > 0 and rights",
+                    )
+                }
+                for j in 0u64 .. list.len(policy.rights) {
+                    for k in 0u64 .. j {
+                        if policy.rights[j] == policy.rights[k] {
+                            return Error(
+                                "\(member.name): Places `\(c.param)` has duplicate delegated right",
+                            )
+                        }
+                    }
+                }
+                if list.contains(policy.rights, Fork) && c.fork != Some(true) {
+                    return Error(
+                        "\(member.name): Places `\(c.param)` delegated fork requires fork approval",
+                    )
+                }
+            }
+            if let Some(Suffix(suffix)) = view c.origin {
+                if !origin_covered(suffix, member.fronts) {
+                    return Error(
+                        "\(member.name): Places `\(c.param)` wildcard origin \(suffix) requires a matching DNS-01 HTTP front",
+                    )
+                }
+            }
+            if let Some(why) = class_packed_refusal(c) {
+                return Error("\(member.name): \(why)")
+            }
+        }
+        for c in member.classes {
+            for j in 0u64 .. list.len(c.ceiling.other) {
+                let grant = view c.ceiling.other[j]
+                if grant.kind != Places && grant.kind != Ref {
+                    continue
+                }
+                let Some(param_name) = view grant.parameter else {
+                    return Error(
+                        "\(member.name): Places `\(c.param)` called ceiling needs parameter",
+                    )
+                }
+                if string.is_empty(param_name) || list.len(grant.values) != 1u64 {
+                    return Error(
+                        "\(member.name): Places `\(c.param)` called ceiling needs one target",
+                    )
+                }
+                for k in 0u64 .. j {
+                    if c.ceiling.other[k].parameter == grant.parameter {
+                        return Error(
+                            "\(member.name): Places `\(c.param)` duplicate delegated parameter \(param_name)",
+                        )
+                    }
+                }
+                if grant.kind == Places {
+                    let target = view grant.values[0u64]
+                    if target == c.param || !map.contains(class_params, target) {
+                        return Error(
+                            "\(member.name): Places `\(c.param)` delegated target \(target) is not another class of this group",
+                        )
+                    }
+                    if let Pinned(_) = view c.code {
+                        let delegated = list.any(
+                            member.classes,
+                            scoped fn(other: platform.operator.ClassLine) -> bool {
+                                other.param == target && option.is_some(other.delegation)
+                            },
+                        )
+                        if !delegated {
+                            return Error(
+                                "\(member.name): Places `\(c.param)` delegated target \(target) requires delegation policy",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for member in release.members {
+        for dep in member.dependencies {
+            if dep.group == member.name || !map.contains(member_names, dep.group) {
+                return Error("\(member.name): unknown dependency member \(dep.group)")
+            }
+        }
+    }
+    Ok(())
 }
 
 fn release_manifest(member: ReleaseMember, digests: List[Bytes]) -> Result[Bytes, String] {
@@ -197,28 +1017,69 @@ fn release_manifest(member: ReleaseMember, digests: List[Bytes]) -> Result[Bytes
     ))
 }
 
-fn release_registration(member: ReleaseMember) -> platform.operator.Registration {
-    let mut desired = "[\"hirsel.deploy.desired.v1\",{"
-    std.json.push_quoted(mut desired, member.name)
-    string.push(mut desired, ":{\"recipe\":null}}]")
+fn release_assets(
+    member: ReleaseMember,
+    digests: List[Bytes],
+) -> Option[platform.operator.AssetManifest] {
+    let Some(assets) = view member.assets else {
+        return None
+    }
+    let mut files: List[platform.operator.AssetFile] = []
+    for i in 0u64 .. list.len(assets.files) {
+        list.push(
+            mut files,
+            platform.operator.AssetFile(
+                path: clone(assets.files[i].path),
+                digest: clone(digests[i]),
+                len: assets.files[i].len,
+            ),
+        )
+    }
+    Some(platform.operator.AssetManifest(roots: clone(assets.roots), files: take files))
+}
+
+fn release_registration(
+    member: ReleaseMember,
+    asset_digests: List[Bytes],
+) -> platform.operator.Registration {
+    let desired = match view member.desired {
+        Some(raw) => clone(raw),
+        None => {
+            let mut out = "[\"hirsel.deploy.desired.v1\",{"
+            std.json.push_quoted(mut out, member.name)
+            match view member.recipe {
+                Some(r) => {
+                    string.push(mut out, ":{\"recipe\":")
+                    std.json.push_quoted(mut out, std.hex.encode(r))
+                    string.push(mut out, "}}]")
+                },
+                None => string.push(mut out, ":{\"recipe\":null}}]"),
+            }
+            take out
+        },
+    }
+    let record = match member.record_retention_s {
+        Some(retention_s) => Some(platform.operator.Record(retention_s)),
+        None => None,
+    }
     platform.operator.Registration(
         name: clone(member.name),
         tenant: clone(member.tenant),
-        trusted: true,
-        listen: "127.0.0.1:0",
+        trusted: member.trusted,
+        listen: clone(member.listen),
         memory: member.memory,
         args: clone(member.args),
-        record: None,
-        fronts: [],
+        record: take record,
+        fronts: clone(member.fronts),
         packages: clone(member.packages),
-        classes: [],
+        classes: clone(member.classes),
         desired: string.into_bytes(take desired),
-        assets: None,
-        pitr_days: None,
+        assets: release_assets(member, asset_digests),
+        pitr_days: member.pitr_days,
         affinity: None,
-        net_allowances: None,
-        core_allowances: None,
-        stream_listen: "",
+        net_allowances: clone(member.net_allowances),
+        core_allowances: clone(member.core_allowances),
+        stream_listen: clone(member.stream_listen),
     )
 }
 
@@ -227,33 +1088,34 @@ fn release_registration(member: ReleaseMember) -> platform.operator.Registration
 fn release_root(
     member: ReleaseMember,
     digests: List[Bytes],
+    asset_digests: List[Bytes],
     subject: platform.operator.Precondition,
     previous: Option[Bytes],
 ) -> Result[platform.operator.DeploymentMember, String] {
-    let manifest = release_manifest(member, digests) ?=> |why| "\(member.name): \(why)"
-    let spec = release_registration(member)
+    let spec = release_registration(member, asset_digests)
+    let register_input: platform.operator.Input = match view member.recipe {
+        Some(recipe) => AttestedInput(clone(recipe)),
+        None => SourceInput(release_manifest(member, digests) ?=> |why| "\(member.name): \(why)"),
+    }
+    let begin_input: platform.operator.BeginInput = match view register_input {
+        AttestedInput(recipe) => AttestedBegin(clone(recipe)),
+        SourceInput(manifest) => SourceBegin(clone(manifest), false),
+        _ => return Error("\(member.name): unsupported release input"),
+    }
     let ask = scoped fn(id: Bytes) -> Bytes {
         platform.operator.ask_bytes(
             if option.is_none(subject.predecessor) {
                 RegisterAsk(
                     clone(id),
                     clone(spec),
-                    SourceInput(clone(manifest)),
+                    clone(register_input),
                     [],
                     [],
                     clone(subject),
                     false,
                 )
             } else {
-                BeginAsk(
-                    clone(id),
-                    clone(subject),
-                    SourceBegin(clone(manifest), false),
-                    [],
-                    [],
-                    clone(spec),
-                    false,
-                )
+                BeginAsk(clone(id), clone(subject), clone(begin_input), [], [], clone(spec), false)
             },
         )
     }
@@ -267,8 +1129,8 @@ fn release_root(
     Ok(platform.operator.DeploymentMember(
         intent_digest: digest_bytes(begin),
         begin: take begin,
-        dependencies: [],
-        job: false,
+        dependencies: clone(member.dependencies),
+        job: member.job,
     ))
 }
 
@@ -276,7 +1138,11 @@ type PublishRefusal = (u8, String)
 
 fn client_refusal(e: platform.operator.ClientError) -> PublishRefusal {
     match e {
-        Conflict(why) => (1u8, clone(why)),
+        Conflict(why) => if why == "catalog identity changed" {
+            (CHANGED_CATALOG, clone(why))
+        } else {
+            (1u8, clone(why))
+        },
         Refusal(BusyClass, why) => (75u8, clone(why)),
         Refusal(_, why) => (1u8, clone(why)),
         UnknownOutcome(..) => (74u8, "the host stopped answering; the same command resumes"),
@@ -284,7 +1150,6 @@ fn client_refusal(e: platform.operator.ClientError) -> PublishRefusal {
     }
 }
 
-/// Only the revision the host calls current can be replaced.
 fn current_revision(
     client: platform.operator.OperatorClient,
     candidates: List[String],
@@ -303,22 +1168,33 @@ fn current_revision(
     Ok(None)
 }
 
-fn release_plan(
+fn empty_subject(name: String) -> platform.operator.Precondition {
+    platform.operator.Precondition(
+        name: clone(name),
+        generation: 0,
+        predecessor: None,
+        assembly: [],
+        store_id: None,
+        policy_digest: [],
+    )
+}
+
+fn initial_release_plan(
     release: Release,
     previous: Option[Bytes],
-    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
-) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
+) -> Result[platform.operator.DeploymentPlan, PublishRefusal] {
     let mut roots: List[platform.operator.DeploymentMember] = []
     for i in 0u64 .. list.len(release.members) {
         let member = view release.members[i]
-        let subject = match send(ObserveGroupAsk(clone(member.name))) {
-            Some(PreconditionAnswer(take subject)) => take subject,
-            Some(ErrorAnswer(_, why)) => return Error((1, clone(why))),
-            _ => return Error((75, "no operator answers on STATE/operator.sock")),
-        }
         list.push(
             mut roots,
-            release_root(member, release.digests[i], subject, previous)
+            release_root(
+                member,
+                release.digests[i],
+                release.asset_digests[i],
+                empty_subject(member.name),
+                previous,
+            )
                 ?=> |why| (65u8, clone(why)),
         )
     }
@@ -331,16 +1207,102 @@ fn release_plan(
     ))
 }
 
+fn revision_all_settled(members: List[platform.operator.DeploymentReceipt]) -> bool {
+    if list.is_empty(members) {
+        return false
+    }
+    for row in members {
+        match row.phase {
+            Some(InstalledPhase(..)) | Some(RetiredPhase) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn release_plan(
+    release: Release,
+    previous: Option[Bytes],
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
+    let mut roots: List[platform.operator.DeploymentMember] = []
+    for i in 0u64 .. list.len(release.members) {
+        let member = view release.members[i]
+        let subject = match send(ObserveGroupAsk(clone(member.name))) {
+            Some(PreconditionAnswer(take subject)) => take subject,
+            Some(ErrorAnswer(ConflictClass, why)) => return Error((CHANGED_CATALOG, clone(why))),
+            Some(ErrorAnswer(_, why)) => return Error((1, clone(why))),
+            _ => return Error((75, "no operator answers on STATE/operator.sock")),
+        }
+        list.push(
+            mut roots,
+            release_root(member, release.digests[i], release.asset_digests[i], subject, previous)
+                ?=> |why| (65u8, clone(why)),
+        )
+    }
+    Ok(platform.operator.DeploymentPlan(
+        name: clone(release.name),
+        previous: clone(previous),
+        parallel: 1,
+        roots: take roots,
+        installation: None,
+    ))
+}
+
+/// Resolves the live plan, resuming an in-progress current revision when the same release is
+/// re-submitted (e.g. after approving CreationStage with `op decide`).
+fn resolve_plan(
+    client: platform.operator.OperatorClient,
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    until: Until,
+) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
+    let previous = current_revision(client, release.previous, until)?
+    if option.is_none(previous) {
+        let initial = initial_release_plan(release, None)?
+        let initial_digest = platform.operator.revision_digest(catalog, initial)
+        match platform.operator.revision_status(client, initial_digest, until) {
+            Ok(status) if status.current => {
+                if !revision_all_settled(status.members) {
+                    return Ok(take initial)
+                }
+                return release_plan(release, Some(take initial_digest), send)
+            },
+            Error(Conflict(why)) => return Error((CHANGED_CATALOG, clone(why))),
+            Error(Refusal(..)) | Ok(_) => (),
+            Error(e) => return Error(client_refusal(e)),
+        }
+        // Check whether a candidate in `release.previous` was already superseded by this release.
+        for text in release.previous {
+            let prior = std.hex.decode_string(text) ?=> |_| (65u8, "invalid previous revision")
+            let candidate = release_plan(release, Some(clone(prior)), send)?
+            let cand_digest = platform.operator.revision_digest(catalog, candidate)
+            match platform.operator.revision_status(client, cand_digest, until) {
+                Ok(status) if status.current => {
+                    if !revision_all_settled(status.members) {
+                        return Ok(take candidate)
+                    }
+                    return release_plan(release, Some(take cand_digest), send)
+                },
+                Error(Conflict(why)) => return Error((CHANGED_CATALOG, clone(why))),
+                Error(Refusal(..)) | Ok(_) => (),
+                Error(e) => return Error(client_refusal(e)),
+            }
+        }
+    }
+    release_plan(release, previous, send)
+}
+
 type Consent: key = Review | Blanket | Reviewed(Bytes)
 
-/// A member that waits for a person: the digest that names its decision, and what it asks for.
 type Waiting {
     member: String,
     digest: Bytes,
+    stage: String,
     asks: List[String],
 }
 
-// `Accepted` says whether the caller named this very decision.
 type Settled = Accepted(bool) | Waits(Waiting) | Mismatched(Waiting) | Unsettled
 
 fn grant_kind(grant: String) -> String {
@@ -405,7 +1367,6 @@ fn net_rules(grant: String) -> List[String] {
     take rules
 }
 
-/// Whether every rule of `grant` lies within one that the installed release had.
 fn narrows(grant: String, dropped: List[String]) -> bool {
     let mut had: List[String] = []
     for old in dropped {
@@ -428,7 +1389,6 @@ fn narrows(grant: String, dropped: List[String]) -> bool {
         )
 }
 
-/// A grant that an App stops leaving out is listed as `no longer withheld N: GRANT`.
 fn grant_asks(grant: String, dropped: List[String]) -> bool {
     let text = match string.split_once(grant, ": ") {
         Some((head, rest)) if string.starts_with(head, "no longer withheld ") => clone(rest),
@@ -450,7 +1410,6 @@ fn grant_asks(grant: String, dropped: List[String]) -> bool {
     list.contains(kinds, grant_kind(text)) && !narrows(text, dropped)
 }
 
-/// What a blanket approval does not accept, one line each.
 fn decision_asks(d: platform.operator.Decision) -> List[String] {
     let mut asks: List[String] = []
     for grant in d.grants.added {
@@ -483,6 +1442,7 @@ fn settle_member(
     let waiting = Waiting(
         member: clone(member),
         digest: clone(digest),
+        stage: stage_label(plan.facts.stage),
         asks: decision_asks(plan.facts),
     )
     match consent {
@@ -522,41 +1482,37 @@ fn waiting_text(waiting: Waiting) -> String {
     take out
 }
 
-/// The line for one member, and the exit status it asks for.
-fn outcome_line(member: platform.operator.PublishedMember, settled: Settled) -> (String, u8) {
-    let mut waiting: Option[Waiting] = None
-    let (state, why, status): (String, Option[String], u8) = match member.outcome {
-        Ok(MemberInstalled(..)) => ("installed", None, 0),
-        Ok(MemberUnchanged(..)) => ("unchanged", None, 0),
-        Ok(MemberRetired) => ("retired", None, 0),
-        Ok(MemberHeld(_)) => match settled {
-            Waits(w) => {
-                waiting = Some(clone(w))
-                ("held", Some(waiting_text(w)), HELD)
-            },
-            Mismatched(w) => {
-                waiting = Some(clone(w))
-                ("refused", Some("the named digest is of another decision; \(waiting_text(w))"), 1)
-            },
-            _ => ("held", Some("the host holds this change for review"), HELD),
-        },
-        Ok(MemberNotStarted(why)) => ("not_started", Some(clone(why)), 1),
-        Ok(MemberFailed(_, why)) => ("failed", Some(clone(why)), 1),
-        Error(Client(e)) => ("refused", Some(clone(client_refusal(e).1)), 1),
-        Error(
-            MissingObject(_),
-        ) => ("refused", Some("the host asked for a file this release does not list"), 1),
-        Error(Declined) => ("refused", Some("the publication was declined"), 1),
-        Error(PlanChanged) => ("refused", Some("the host holds this change on another plan"), 1),
-    }
+fn operation_label(catalog: platform.operator.CatalogStore, request: Bytes) -> String {
+    "host/\(catalog.hi:016x)\(catalog.lo:016x)/\(std.hex.encode(request))"
+}
+
+fn format_outcome(
+    name: String,
+    state: String,
+    why: Option[String],
+    request: Option[Bytes],
+    catalog: platform.operator.CatalogStore,
+    revision: String,
+    waiting: Option[Waiting],
+) -> String {
     let mut out = "{\"member\":"
-    std.json.push_quoted(mut out, member.name)
+    std.json.push_quoted(mut out, name)
     string.push(mut out, ",\"state\":\"\(state)\"")
-    if let Some(text) = why {
+    if let Some(req) = view request {
+        let req_hex = std.hex.encode(req)
+        string.push(mut out, ",\"request\":\"\(req_hex)\",\"operation\":")
+        std.json.push_quoted(mut out, operation_label(catalog, req))
+    }
+    if !string.is_empty(revision) {
+        string.push(mut out, ",\"revision\":\"\(revision)\"")
+    }
+    if let Some(text) = view why {
         string.push(mut out, ",\"message\":")
         std.json.push_quoted(mut out, text)
     }
-    if let Some(w) = waiting {
+    if let Some(w) = view waiting {
+        string.push(mut out, ",\"stage\":")
+        std.json.push_quoted(mut out, w.stage)
         string.push(mut out, ",\"decision\":\"\(std.hex.encode(w.digest))\",\"asks\":[")
         for i in 0u64 .. list.len(w.asks) {
             if i > 0 {
@@ -567,26 +1523,143 @@ fn outcome_line(member: platform.operator.PublishedMember, settled: Settled) -> 
         string.push(mut out, "]")
     }
     string.push(mut out, "}\n")
-    (take out, status)
+    take out
+}
+
+fn outcome_line(
+    catalog: platform.operator.CatalogStore,
+    revision: String,
+    request: Option[Bytes],
+    member: platform.operator.PublishedMember,
+    settled: Settled,
+) -> (String, u8) {
+    let mut waiting: Option[Waiting] = None
+    let (state, why, status): (String, Option[String], u8) = match member.outcome {
+        Ok(MemberInstalled(..)) => ("installed", None, 0),
+        Ok(MemberUnchanged(..)) => ("unchanged", None, 0),
+        Ok(MemberRetired) => ("retired", None, 0),
+        Ok(MemberHeld(facts)) => match settled {
+            Waits(w) => {
+                waiting = Some(clone(w))
+                ("held", Some(waiting_text(w)), HELD)
+            },
+            Mismatched(w) => {
+                waiting = Some(clone(w))
+                ("refused", Some("the named digest is of another decision; \(waiting_text(w))"), 1)
+            },
+            _ => (
+                "held",
+                Some("the host holds this change for \(stage_label(facts.stage)) review"),
+                HELD,
+            ),
+        },
+        Ok(MemberNotStarted(why)) => ("not_started", Some(clone(why)), 1),
+        Ok(MemberFailed(_, why)) => ("failed", Some(clone(why)), 1),
+        Error(
+            Client(Conflict(why)),
+        ) => (
+            "refused",
+            Some(clone(why)),
+            if why == "catalog identity changed" {
+                CHANGED_CATALOG
+            } else {
+                1u8
+            },
+        ),
+        Error(Client(e)) => ("refused", Some(clone(client_refusal(e).1)), 1),
+        Error(
+            MissingObject(_),
+        ) => ("refused", Some("the host asked for a file this release does not list"), 1),
+        Error(Declined) => ("refused", Some("the publication was declined"), 1),
+        Error(PlanChanged) => ("refused", Some("the host holds this change on another plan"), 1),
+    }
+    (format_outcome(member.name, state, why, request, catalog, revision, waiting), status)
+}
+
+fn release_object(release: Release, wanted: platform.launcher.Wanted) -> Option[Bytes] {
+    match wanted {
+        BlobKey(digest) => match map.get(release.blobs, digest) {
+            Some(blob) => Some(clone(blob)),
+            None => None,
+        },
+        AssetBlobKey(digest) => match map.get(release.asset_blobs, digest) {
+            Some(blob) => Some(clone(blob)),
+            None => None,
+        },
+        RecipeKey(digest) => match map.get(release.code_objects, (0u8, clone(digest))) {
+            Some(obj) => Some(clone(obj)),
+            None => None,
+        },
+        GroupKey(digest) => match map.get(release.code_objects, (1u8, clone(digest))) {
+            Some(obj) => Some(clone(obj)),
+            None => None,
+        },
+        BodyKey(digest) => match map.get(release.code_objects, (2u8, clone(digest))) {
+            Some(obj) => Some(clone(obj)),
+            None => None,
+        },
+        AnnexKey(digest) => match map.get(release.code_objects, (3u8, clone(digest))) {
+            Some(obj) => Some(clone(obj)),
+            None => None,
+        },
+        ArchiveKey(digest) => match map.get(release.code_objects, (4u8, clone(digest))) {
+            Some(obj) => Some(clone(obj)),
+            None => None,
+        },
+        ValueKey(digest) => match map.get(release.code_objects, (5u8, clone(digest))) {
+            Some(obj) => Some(clone(obj)),
+            None => None,
+        },
+    }
+}
+
+fn planned_output(
+    catalog: platform.operator.CatalogStore,
+    plan: platform.operator.DeploymentPlan,
+) -> String {
+    let revision = std.hex.encode(platform.operator.revision_digest(catalog, plan))
+    let mut out = ""
+    for root in plan.roots {
+        if let Some((name, req)) = root_identity(root.begin) {
+            string.push(
+                mut out,
+                format_outcome(name, "planned", None, Some(req), catalog, revision, None),
+            )
+        }
+    }
+    take out
+}
+
+fn unchanged_output(
+    catalog: platform.operator.CatalogStore,
+    plan: platform.operator.DeploymentPlan,
+) -> String {
+    let revision = std.hex.encode(platform.operator.revision_digest(catalog, plan))
+    let mut out = ""
+    for root in plan.roots {
+        if let Some((name, req)) = root_identity(root.begin) {
+            string.push(
+                mut out,
+                format_outcome(name, "unchanged", None, Some(req), catalog, revision, None),
+            )
+        }
+    }
+    take out
 }
 
 /// Deploys `plan` and prints one line per member. Status 0 means every member runs this release.
 fn deploy_release(
     client: platform.operator.OperatorClient,
+    catalog: platform.operator.CatalogStore,
     release: Release,
     plan: platform.operator.DeploymentPlan,
     consent: Consent,
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
     until: Until,
 ) -> Result[(String, u8), PublishRefusal] waits {
+    let revision_hex = std.hex.encode(platform.operator.revision_digest(catalog, plan))
     let object = scoped fn(wanted: platform.launcher.Wanted) -> Option[Bytes] waits {
-        match wanted {
-            BlobKey(digest) => match map.get(release.blobs, digest) {
-                Some(blob) => Some(clone(blob)),
-                None => None,
-            },
-            _ => None,
-        }
+        release_object(release, wanted)
     }
     let mut rounds = 0u64
     let mut given = clone(consent)
@@ -604,6 +1677,11 @@ fn deploy_release(
             until,
         )
             ?=> |e| client_refusal(e)
+        match view published.saved {
+            AlreadySelected(..)
+                | AlreadyInstalled(..) => return Ok((unchanged_output(catalog, plan), 0u8)),
+            Revision(_) => (),
+        }
         let mut settled: Settled = Unsettled
         if rounds < APPROVE_ROUNDS && !list.is_empty(published.members) {
             let last = view published.members[list.len(published.members) - 1]
@@ -614,7 +1692,6 @@ fn deploy_release(
                 let request = option.unwrap(member_request(plan, last.name))
                 settled = settle_member(revision, last.name, request, given, send)
                 if let Accepted(named) = settled {
-                    // A digest names one decision, so a later member is held as in `approve`.
                     if named {
                         given = Blanket
                     }
@@ -626,7 +1703,8 @@ fn deploy_release(
         let mut out = ""
         let mut status = 0u8
         for member in published.members {
-            let (line, code) = outcome_line(member, settled)
+            let req = member_request(plan, member.name)
+            let (line, code) = outcome_line(catalog, revision_hex, req, member, settled)
             string.push(mut out, line)
             if code != 0 {
                 status = code
@@ -636,15 +1714,157 @@ fn deploy_release(
     }
 }
 
+fn root_identity(begin: Bytes) -> Option[(String, Bytes)] {
+    match platform.operator.decode_ask(begin) {
+        Some(BeginAsk(id, target, ..)) => Some((clone(target.name), clone(id))),
+        Some(RegisterAsk(id, spec, ..)) => Some((clone(spec.name), clone(id))),
+        _ => None,
+    }
+}
+
 fn member_request(plan: platform.operator.DeploymentPlan, name: String) -> Option[Bytes] {
     for root in plan.roots {
-        match platform.operator.decode_ask(root.begin) {
-            Some(BeginAsk(id, target, ..)) if target.name == name => return Some(clone(id)),
-            Some(RegisterAsk(id, spec, ..)) if spec.name == name => return Some(clone(id)),
-            _ => (),
+        if let Some((root_name, id)) = root_identity(root.begin) {
+            if root_name == name {
+                return Some(take id)
+            }
         }
     }
     None
+}
+
+fn read_stdin_release(input: Stdin, err: Stderr) -> Result[Release, Exit] waits {
+    let mut raw: Bytes = []
+    loop {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let got = stdin.read(input, mut chunk, Never)
+            ?=> |_| refuse(err, "publish", "cannot read the release", 74)
+        if got == 0 {
+            break
+        }
+        list.append(mut raw, chunk)
+        if list.len(raw) > RELEASE_BYTES {
+            return Error(refuse(err, "publish", "the release exceeds \(RELEASE_BYTES) bytes", 65))
+        }
+    }
+    let release = read_release(raw) ?=> |why| refuse(err, "publish", why, 65)
+    validate_release(release) ?=> |why| refuse(err, "publish", why, 65)
+    Ok(take release)
+}
+
+fn parse_context_mode(mode: String) -> Result[bool, String] {
+    match mode {
+        "review" => Ok(false),
+        "plan" => Ok(true),
+        _ => Error(CONTEXT_PUBLISH_MODES),
+    }
+}
+
+fn verify_pinned_catalog(
+    hi: u64,
+    lo: u64,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[platform.operator.CatalogStore, PublishRefusal] waits {
+    let Some(CatalogAnswer(got_hi, got_lo)) = send(IdentifyAsk) else {
+        return Error((75u8, "no operator answers on STATE/operator.sock"))
+    }
+    if got_hi != hi || got_lo != lo {
+        return Error((
+            CHANGED_CATALOG,
+            "the host at the saved state directory is not the one this context signed in to; run hirsel login STATE --local again",
+        ))
+    }
+    Ok(platform.operator.CatalogStore(hi, lo))
+}
+
+fn ask_publish_context(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if args.len(argv) != 6 {
+        return Error(refuse(err, "publish", CONTEXT_PUBLISH_MODES, 64))
+    }
+    let (
+        Some(hi),
+        Some(lo),
+        Some(wanted),
+        Some(mode),
+    ) = (
+        zeroable_count_arg(argv, 2, int.U64_MAX),
+        zeroable_count_arg(argv, 3, int.U64_MAX),
+        args.get(argv, 4),
+        args.get(argv, 5),
+    ) else {
+        return Error(refuse(err, "publish", CONTEXT_PUBLISH_MODES, 64))
+    }
+    let plan_only = parse_context_mode(mode) ?=> |why| refuse(err, "publish", why, 64)
+    let release = read_stdin_release(input, err)?
+    let until = within(c, PUBLISH_MS)
+    let raw_send = scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+        platform.operator.exchange(
+            n,
+            "fleet",
+            "operator.sock",
+            ask,
+            platform.operator.MAX_FRAME,
+            until,
+        )
+    }
+    let catalog = verify_pinned_catalog(hi, lo, raw_send)
+        ?=> |(status, why)| refuse(err, "publish", why, status)
+    let pinned_send = scoped fn(
+        ask: platform.operator.Ask,
+    ) -> Option[platform.operator.Answer] waits {
+        raw_send(PinnedAsk(hi, lo, platform.operator.ask_bytes(ask)))
+    }
+    let client = platform.operator.unix_client(n, "fleet", catalog, platform.operator.MAX_FRAME)
+    let answer = context_publish_answer(
+        client,
+        catalog,
+        release,
+        wanted,
+        plan_only,
+        pinned_send,
+        until,
+    )
+    match answer {
+        Ok((text, status)) => {
+            stdout.write(out, text) ?=> |_| Exit(status: 74)
+            if status == 0 {
+                Ok(())
+            } else {
+                Error(Exit(status: status))
+            }
+        },
+        Error((status, why)) => Error(refuse(err, "publish", why, status)),
+    }
+}
+
+fn context_publish_answer(
+    client: platform.operator.OperatorClient,
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    wanted: String,
+    plan_only: bool,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    until: Until,
+) -> Result[(String, u8), PublishRefusal] waits {
+    let plan = resolve_plan(client, catalog, release, send, until)?
+    let digest = std.hex.encode(platform.operator.revision_digest(catalog, plan))
+    if plan_only {
+        return Ok((planned_output(catalog, plan), 0u8))
+    }
+    if wanted == "-" {
+        return Ok(("\(digest)\n", 0u8))
+    }
+    if wanted != "submit" && wanted != digest {
+        return Error((75u8, "the host changed since this release was planned"))
+    }
+    deploy_release(client, catalog, release, plan, Review, send, until)
 }
 
 fn ask_publish(
@@ -655,6 +1875,9 @@ fn ask_publish(
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
+    if args.get(argv, 1) == Some("context") {
+        return ask_publish_context(n, c, argv, input, out, err)
+    }
     let (Some(wanted), Some(mode)) = (args.get(argv, 1), args.get(argv, 2)) else {
         return Error(refuse(err, "publish", "expected a revision digest or -, and a mode", 64))
     }
@@ -672,20 +1895,7 @@ fn ask_publish(
     if args.len(argv) != 3 {
         return Error(refuse(err, "publish", PUBLISH_MODES, 64))
     }
-    let mut raw: Bytes = []
-    loop {
-        let mut chunk: Bytes = list.with_capacity(65536)
-        let got = stdin.read(input, mut chunk, Never)
-            ?=> |_| refuse(err, "publish", "cannot read the release", 74)
-        if got == 0 {
-            break
-        }
-        list.append(mut raw, chunk)
-        if list.len(raw) > RELEASE_BYTES {
-            return Error(refuse(err, "publish", "the release exceeds \(RELEASE_BYTES) bytes", 65))
-        }
-    }
-    let release = read_release(raw) ?=> |why| refuse(err, "publish", why, 65)
+    let release = read_stdin_release(input, err)?
     let until = within(c, PUBLISH_MS)
     let send = scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
         platform.operator.exchange(
@@ -734,5 +1944,5 @@ fn publish_answer(
     if wanted != digest {
         return Error((75, "the host changed since this release was planned"))
     }
-    deploy_release(client, release, plan, consent, send, until)
+    deploy_release(client, catalog, release, plan, consent, send, until)
 }

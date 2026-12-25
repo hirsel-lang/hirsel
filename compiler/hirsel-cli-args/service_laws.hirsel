@@ -353,6 +353,7 @@ fn service_commands_pinned_catalog_routes() {
     invalid(["fleet", "review", "--group", "alpha", "--place", "1", "--node", "7"])
     invalid(["fleet", "place", "--request-id", "short"])
     invalid(["op", "decide", "@plan.json", "--approve", "a", "--decision", "b"])
+    invalid(["op", "decide", "@plan.json", "--revision", repeated("3", 64)])
     invalid(["deploy", "--offline"])
     invalid(["deploy", "--source", "x", "--recipe", "bad"])
 }
@@ -2272,6 +2273,8 @@ type DecideRun {
     reviewed: Option[String],
     // The digest given to --approve.
     approve: Option[String],
+    // The deployment revision given to --revision.
+    revision: Option[String],
     // The JSON of the file given to --decision.
     file: Option[String],
     // None fails the case when it asks at all.
@@ -2310,6 +2313,10 @@ fn decide_fixture(case: DecideRun) -> (render.Output, String, List[String]) wait
     if let Some(digest) = case.approve {
         list.push(mut argv, "--approve")
         list.push(mut argv, clone(digest))
+    }
+    if let Some(revision) = case.revision {
+        list.push(mut argv, "--revision")
+        list.push(mut argv, clone(revision))
     }
     if option.is_some(case.file) {
         list.push(mut argv, "--decision")
@@ -2410,6 +2417,7 @@ fn decide_run(
         reply: clone(reply),
         reviewed: None,
         approve: None,
+        revision: None,
         file: None,
         typed: clone(typed),
         json: true,
@@ -2864,6 +2872,21 @@ fn service_commands_approval_by_digest_is_of_one_plan() waits {
             assert(list.is_empty(sent))
         }
     }
+    // An approval kept in a revision installs nothing and still counts for exactly the shown plan.
+    let revision = repeated("3", 64)
+    for (digest, status) in [(INSPECT_DIGEST, 0u8), (clone(newer), 75u8)] {
+        let mut run = decide_run(staged("creation"), None, (0, ""), "")
+        run.approve = Some(clone(digest))
+        run.revision = Some(clone(revision))
+        let (got, _, sent) = decide_fixture(run)
+        assert(got.status == status)
+        if status == 0 {
+            assert(string.contains(got.out, "\"Submitted\""))
+            assert(sent == ["deploy-record json 11 37 \(INSPECT_ID) \(INSPECT_DIGEST) \(revision)"])
+        } else {
+            assert(list.is_empty(sent))
+        }
+    }
 }
 
 @test
@@ -2881,4 +2904,147 @@ fn service_commands_decision_shows_host_text_safely() waits {
             assert(n == 10 || (n >= 32 && (n < 127 || n > 159)))
         }
     }
+}
+
+@test
+fn service_commands_live_deploy_routes_and_settles_outcomes(d: Dir) waits {
+    let live = service(["deploy", "app.hirsel"])
+    assert(live.contract == "submit")
+    let Deploy(d_live) = live.operation else {
+        fail("live deploy must produce Deploy")
+    }
+    assert(d_live.target == "app.hirsel" && !d_live.plan && option.is_none(d_live.context))
+    let planned = service(["deploy", "app.hirsel", "--plan", "--context", "ops", "--json"])
+    assert(planned.contract == "plan")
+    let Deploy(d_plan) = planned.operation else {
+        fail("live --plan must produce Deploy")
+    }
+    assert(d_plan.plan && d_plan.context == Some("ops"))
+    assert(service_commands.missing_authority(live).status == 75)
+
+    let review = service_commands.ReleaseReview(members: [], target: "demo")
+    let ok_resolve = scoped fn(
+        _: Option[String],
+    ) -> Result[service_commands.LocalCatalog, String] waits {
+        Ok(service_commands.LocalCatalog(state: "/private", hi: 11, lo: 37))
+    }
+    let no_resolve = scoped fn(
+        _: Option[String],
+    ) -> Result[service_commands.LocalCatalog, String] waits {
+        Error("operator lookup requires private contexts.json authority")
+    }
+    let mut issued: List[(String, String, List[String])] = []
+    let run_case = scoped fn(
+        cmd: service_commands.Plan,
+        dep: service_commands.Deployment,
+        resolve: scoped fn(Option[String]) -> Result[service_commands.LocalCatalog, String] waits,
+        reply: (u8, Bytes, Bytes),
+    ) -> render.Output waits {
+        issued = []
+        service_commands.deploy_client(
+            d,
+            cmd,
+            dep,
+            review,
+            [],
+            "{\"app\":\"demo\"}",
+            b"payload",
+            resolve,
+            scoped fn(
+                img: String,
+                state: String,
+                argv: List[String],
+                body: Bytes,
+            ) -> Result[(u8, Bytes, Bytes), String] waits {
+                assert(body == b"payload")
+                list.push(mut issued, (clone(img), clone(state), clone(argv)))
+                Ok(clone(reply))
+            },
+        )
+    }
+
+    // 1. Missing authority fails closed before invoking helper.
+    let no_auth = run_case(live, d_live, no_resolve, (0, b"", b""))
+    assert(no_auth.status == 75 && list.is_empty(issued))
+    assert(string.contains(no_auth.err, "hirsel login STATE --local"))
+
+    // 2. Wrong catalog (67) fails closed with conflict and never commits.
+    let wrong = run_case(
+        service(["deploy", "app.hirsel", "--json"]),
+        d_live,
+        ok_resolve,
+        (67, b"", b"fleet_ask: publish: catalog identity changed\n"),
+    )
+    assert(wrong.status == 1 && string.contains(wrong.out, "\"code\":\"conflict\""))
+    assert(
+        issued
+            == [("fleet_ask", "/private", ["publish", "context", "11", "37", "submit", "review"])],
+    )
+
+    // 3. Held decision (75) emits AwaitDecision with op inspect/decide next commands + --plan-out.
+    let op_id = "host/000000000000000b0000000000000025/07070707070707070707070707070707"
+    let dec_hex = "2222222222222222222222222222222222222222222222222222222222222222"
+    let rev_hex = "3333333333333333333333333333333333333333333333333333333333333333"
+    let held_line = "{\"member\":\"hub\",\"state\":\"held\",\"request\":\"07070707070707070707070707070707\",\"operation\":\"\(op_id)\",\"revision\":\"\(rev_hex)\",\"message\":\"held for creation review\",\"stage\":\"creation\",\"decision\":\"\(dec_hex)\",\"asks\":[\"Clock\"]}\n"
+    let mut with_out = clone(d_live)
+    with_out.plan_out = Some("held-plan.json")
+    let held = run_case(
+        service(["deploy", "app.hirsel", "--json", "--plan-out", "held-plan.json"]),
+        with_out,
+        ok_resolve,
+        (75, clone(string.as_bytes(held_line)), b""),
+    )
+    assert(held.status == 75 && string.contains(held.out, "\"kind\":\"AwaitDecision\""))
+    assert(
+        string.contains(held.out, "op inspect") || string.contains(held.out, "\"op\",\"inspect\""),
+    )
+    assert(string.contains(held.out, "\"--approve\",\"\(dec_hex)\",\"--revision\",\"\(rev_hex)\""))
+    // Exclusive --plan-out refuses overwrite on second attempt.
+    let dup = run_case(
+        service(["deploy", "app.hirsel", "--json", "--plan-out", "held-plan.json"]),
+        with_out,
+        ok_resolve,
+        (75, clone(string.as_bytes(held_line)), b""),
+    )
+    assert(dup.status == 1 && string.contains(dup.out, "cannot create a new --plan-out file"))
+
+    // 4. Live --plan uses "plan" mode (never "approve") and renders Planned.
+    let plan_line = "{\"member\":\"hub\",\"state\":\"planned\",\"request\":\"07070707070707070707070707070707\",\"operation\":\"\(op_id)\",\"revision\":\"\(rev_hex)\"}\n"
+    let got_plan = run_case(
+        planned,
+        d_plan,
+        ok_resolve,
+        (0, clone(string.as_bytes(plan_line)), b""),
+    )
+    assert(got_plan.status == 0 && string.contains(got_plan.out, "\"kind\":\"Planned\""))
+    assert(
+        issued == [("fleet_ask", "/private", ["publish", "context", "11", "37", "submit", "plan"])],
+    )
+
+    // 5. Replay ("unchanged") returns AlreadyAt with exit 0; installed returns Completed.
+    let same_line = "{\"member\":\"hub\",\"state\":\"unchanged\",\"request\":\"07070707070707070707070707070707\",\"operation\":\"\(op_id)\",\"revision\":\"\(rev_hex)\"}\n"
+    let same = run_case(
+        service(["deploy", "app.hirsel", "--json"]),
+        d_live,
+        ok_resolve,
+        (0, clone(string.as_bytes(same_line)), b""),
+    )
+    assert(same.status == 0 && string.contains(same.out, "\"kind\":\"AlreadyAt\""))
+    let done_line = "{\"member\":\"hub\",\"state\":\"installed\",\"request\":\"07070707070707070707070707070707\",\"operation\":\"\(op_id)\",\"revision\":\"\(rev_hex)\"}\n"
+    let done = run_case(
+        service(["deploy", "app.hirsel", "--json"]),
+        d_live,
+        ok_resolve,
+        (0, clone(string.as_bytes(done_line)), b""),
+    )
+    assert(done.status == 0 && string.contains(done.out, "\"kind\":\"Completed\""))
+
+    // 6. Pre-submission refusal (65) surfaces check_refused.
+    let refused = run_case(
+        service(["deploy", "app.hirsel", "--json"]),
+        d_live,
+        ok_resolve,
+        (65, b"", b"fleet_ask: publish: packed room forbids cores\n"),
+    )
+    assert(refused.status == 1 && string.contains(refused.out, "\"code\":\"check_refused\""))
 }

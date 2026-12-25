@@ -673,6 +673,13 @@ approval or a refusal. Neither option decides a retirement.
 An approval counts for exactly the plan shown. The host installs the release, and the command
 follows it for up to ten minutes. It uploads nothing.
 
+Only the submitter has the files of a new release. For a release that `hirsel deploy` submitted, add
+`--revision DIGEST` to `--approve DIGEST`, as the `next` command of the held deploy does. The host then
+saves the approval in that deployment revision and installs nothing. The command exits 0 with outcome
+`Submitted`. Run the same `hirsel deploy` again: it sends the files that the host lacks and installs the
+release under the saved approval. The host refuses an approval for another plan, for a request outside
+the revision or for a revision that is not current.
+
 | The request | Approving it |
 |---|---|
 | releases to an installed group, and waits at the admission or the prepared stage | installs the release |
@@ -715,6 +722,7 @@ be approved.
 |---|---|---|---|---|
 | the release is installed | 0 | `Completed` | `committed` | |
 | the host still works on the release | 0 | `Submitted` | that of the phase | |
+| `--revision` was given, and the host saved the approval | 0 | `Submitted` | `committed` | |
 | the release is installed but did not start | 1 | `Failed` | `committed` | `failed` |
 | the release failed. An installed group keeps the release it had, and a new one has none | 1 | `Failed` | `none` | `failed` |
 | the plan is another than the one shown, saved or given to `--approve` or `--decision` | 75 | `AwaitDecision` | `none` | `held` |
