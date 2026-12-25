@@ -115,8 +115,8 @@ type Sim {
     chans: List[SimChan],
     msgs: List[SimMsg],
     balance: List[u64],
-    begins: List[Map[CutEpoch, u64]],
-    completed: List[List[CutEpoch]],
+    begins: List[Map[ActiveCutEpoch, u64]],
+    completed: List[List[ActiveCutEpoch]],
     stamps: List[CutEpoch],
     last_done: List[CutEpoch],
     marks: List[Inline[CutEpoch, 4]],
@@ -370,8 +370,8 @@ fn sim_build(seed: u64, profile: SimProfile) -> Sim waits {
     let r = provide.random(seed)
     let mut members: List[CutMember] = list.with_capacity(n)
     let mut balance: List[u64] = list.with_capacity(n)
-    let mut begins: List[Map[CutEpoch, u64]] = list.with_capacity(n)
-    let mut completed: List[List[CutEpoch]] = list.with_capacity(n)
+    let mut begins: List[Map[ActiveCutEpoch, u64]] = list.with_capacity(n)
+    let mut completed: List[List[ActiveCutEpoch]] = list.with_capacity(n)
     let mut stamps: List[CutEpoch] = list.with_capacity(n)
     let mut last_done: List[CutEpoch] = list.with_capacity(n)
     let mut marks: List[Inline[CutEpoch, 4]] = list.with_capacity(n)
@@ -452,7 +452,7 @@ fn sim_build(seed: u64, profile: SimProfile) -> Sim waits {
     )
 }
 
-fn sim_began(sim: Sim, node: u64, e: CutEpoch) -> Option[u64] {
+fn sim_began(sim: Sim, node: u64, e: ActiveCutEpoch) -> Option[u64] {
     match map.get(sim.begins[node], e) {
         Some(at) => Some(clone(at)),
         None => None,
@@ -460,12 +460,7 @@ fn sim_began(sim: Sim, node: u64, e: CutEpoch) -> Option[u64] {
 }
 
 fn sim_watermark(marks: Inline[CutEpoch, 4], owner: Inline[u8, 16]) -> Option[u64] {
-    for i in 0u64 .. 4u64 {
-        if marks[i].counter != 0u64 && marks[i].owner_id == owner {
-            return Some(marks[i].counter)
-        }
-    }
-    None
+    cut_watermark(marks, owner)
 }
 
 // Runs after every protocol call on `node`: detects the wave it began, checks the
@@ -476,9 +471,9 @@ fn sim_observe(mut sim: Sim, node: u64) waits {
     }
     let old = sim.marks[node]
     for i in 0u64 .. 4u64 {
-        if old[i].counter != 0u64 {
-            match sim_watermark(row.watermarks, old[i].owner_id) {
-                Some(now) => if now < old[i].counter {
+        if let Some(mark) = old[i] {
+            match sim_watermark(row.watermarks, active_cut_owner(mark)) {
+                Some(now) => if now < active_cut_counter(mark) {
                     sim_fail(sim, "an owner watermark regressed")
                 },
                 None => sim_fail(sim, "an owner watermark slot was evicted"),
@@ -486,33 +481,36 @@ fn sim_observe(mut sim: Sim, node: u64) waits {
         }
     }
     sim.marks[node] = row.watermarks
-    if !cut_epoch_same(row.stamp, sim.stamps[node]) {
-        if option.is_some(sim_began(sim, node, row.stamp)) {
+    if row.stamp != sim.stamps[node] {
+        let Some(stamp_epoch) = row.stamp else {
+            sim_fail(sim, "a member cleared its stamp back to none")
+        }
+        if option.is_some(sim_began(sim, node, stamp_epoch)) {
             sim_fail(sim, "a member began the same wave twice")
         }
-        map.insert(mut sim.begins[node], row.stamp, sim.step)
+        map.insert(mut sim.begins[node], stamp_epoch, sim.step)
         sim.stamps[node] = row.stamp
     }
     let mut open = 0u64
     if let Some(st) = view row.open {
         open = 1u64
-        if !cut_epoch_same(st.epoch, row.stamp) {
+        if row.stamp != Some(st.epoch) {
             sim_fail(sim, "the open wave is not the last wave the member began")
         }
-        match sim_watermark(row.watermarks, st.epoch.owner_id) {
-            Some(n) => if n < st.epoch.counter {
+        match sim_watermark(row.watermarks, active_cut_owner(st.epoch)) {
+            Some(n) => if n < active_cut_counter(st.epoch) {
                 sim_fail(sim, "an open wave sits above its owner's fence")
             },
             None => sim_fail(sim, "an open wave has no fence slot"),
         }
     }
     if let Some(done) = view row.last_cut {
-        if !cut_epoch_same(done.epoch, sim.last_done[node]) {
+        if Some(done.epoch) != sim.last_done[node] {
             if option.is_none(sim_began(sim, node, done.epoch)) {
                 sim_fail(sim, "a member completed a wave it never began")
             }
             list.push(mut sim.completed[node], done.epoch)
-            sim.last_done[node] = done.epoch
+            sim.last_done[node] = Some(done.epoch)
         }
     }
     let pinned = map.len(sim.members[node].cut_snapshots)
@@ -854,11 +852,7 @@ fn sim_member_op(
     }
 }
 
-fn sim_hub_wave(
-    mut sim: Sim,
-    h: u64,
-    parent: Option[CutEpoch],
-) -> Result[MultiCut, CutGroupRefused] waits {
+fn sim_hub_wave(mut sim: Sim, h: u64, parent: CutEpoch) -> Result[MultiCut, CutGroupRefused] waits {
     let mut db = option.unwrap(replace(mut sim.owners[h], None))
     let mut config = sim_config()
     config.parent = parent
@@ -919,14 +913,14 @@ fn sim_owners_settled(mut sim: Sim) waits {
     }
 }
 
-fn sim_fresh_epoch(mut sim: Sim, h: u64, e: CutEpoch) {
+fn sim_fresh_epoch(mut sim: Sim, h: u64, e: ActiveCutEpoch) {
     let mut db = option.unwrap(replace(mut sim.owners[h], None))
     let own = cut_owner_id(db)
     sim.owners[h] = Some(take db)
-    if e.owner_id != own {
+    if active_cut_owner(e) != own {
         return
     }
-    if e.counter < sim.next_counters[h] {
+    if active_cut_counter(e) < sim.next_counters[h] {
         sim_fail(sim, "an owner reused a wave counter")
     }
 }
@@ -1007,7 +1001,7 @@ fn sim_log_ids(log: InflightLog, from: Bytes) -> List[u64] {
 fn sim_gather(
     sim: Sim,
     cut: MultiCut,
-    e: CutEpoch,
+    e: ActiveCutEpoch,
     mut nodes: List[u64],
     mut logs: List[InflightLog],
 ) {
@@ -1192,7 +1186,7 @@ fn sim_owner_crash(mut sim: Sim, h: u64) waits {
         sim_fail(sim, "recovery did not abandon the crashed wave")
     }
     let row = option.unwrap(result.unwrap(cut_owner_row(mut db2)))
-    if option.is_some(row.open) || row.next_counter != e.counter + 1u64 {
+    if option.is_some(row.open) || row.next_counter != active_cut_counter(e) + 1u64 {
         sim_fail(sim, "recovery left the wave open or moved the counter")
     }
     sim.owners[h] = Some(take db2)

@@ -26,15 +26,14 @@ const CUT_GROUP_ROSTER_DOMAIN: String = "hirsel.cut-group.roster.v1"
 
 const CUT_GROUP_ZERO_RETRY_CAP: u64 = 1024u64
 
-// All-zero epoch means outside any cut; an epoch with exactly one zero half is invalid.
-pub type CutEpoch: codec + key + shareable + send {
+// Non-zero epoch of an active cut wave. Both halves are guaranteed non-zero by
+// `active_cut_epoch`. Outside any cut, wrap in `Option[ActiveCutEpoch]`.
+pub opaque type ActiveCutEpoch: codec + key + shareable + send {
     owner_id: Inline[u8, 16],
     counter: u64,
 }
 
-pub fn cut_epoch_none() -> CutEpoch noalloc {
-    CutEpoch(owner_id: [0u8; 16], counter: 0u64)
-}
+pub type CutEpoch: codec + key + shareable + send = Option[ActiveCutEpoch]
 
 fn cut_owner_is_zero(id: Inline[u8, 16]) -> bool noalloc {
     for i in 0u64 .. 16u64 {
@@ -45,15 +44,30 @@ fn cut_owner_is_zero(id: Inline[u8, 16]) -> bool noalloc {
     true
 }
 
+pub fn active_cut_epoch(owner_id: Inline[u8, 16], counter: u64) -> Option[ActiveCutEpoch] noalloc {
+    if counter == 0u64 || cut_owner_is_zero(owner_id) {
+        return None
+    }
+    Some(ActiveCutEpoch(owner_id, counter))
+}
+
+pub fn active_cut_owner(e: ActiveCutEpoch) -> Inline[u8, 16] noalloc {
+    e.owner_id
+}
+
+pub fn active_cut_counter(e: ActiveCutEpoch) -> u64 noalloc {
+    e.counter
+}
+
+pub fn cut_epoch_none() -> CutEpoch noalloc {
+    None
+}
+
 pub fn cut_epoch_is_none(e: CutEpoch) -> bool noalloc {
-    e.counter == 0u64 && cut_owner_is_zero(e.owner_id)
+    option.is_none(e)
 }
 
-pub fn cut_epoch_bound(e: CutEpoch) -> bool noalloc {
-    (e.counter == 0u64) == cut_owner_is_zero(e.owner_id)
-}
-
-pub fn cut_epoch_same(a: CutEpoch, b: CutEpoch) -> bool noalloc {
+pub fn cut_epoch_same(a: ActiveCutEpoch, b: ActiveCutEpoch) -> bool noalloc {
     a.counter == b.counter && a.owner_id == b.owner_id
 }
 
@@ -73,7 +87,7 @@ pub type Epoched[A]: codec + send {
 }
 
 pub type CutRequest: codec + send {
-    epoch: CutEpoch,
+    epoch: ActiveCutEpoch,
     roster_digest: Inline[u8, 32],
     deadline_ms: u64,
 }
@@ -100,7 +114,7 @@ pub type MemberCut: codec + send {
 }
 
 pub type MultiCut: codec + send {
-    epoch: CutEpoch,
+    epoch: ActiveCutEpoch,
     roster_digest: Inline[u8, 32],
     owner: places.CutId,
     members: List[MemberCut],
@@ -111,18 +125,18 @@ pub type CutGroupRefused: send =
     Uninstrumented(Bytes)
     | TooMany
     | Busy
-    | Abandoned(CutEpoch)
+    | Abandoned(ActiveCutEpoch)
     | Member(Bytes, places.ForkRefused)
     | InflightFull
     | Unavailable
 
 pub type CutMarker: codec + send {
     from: Bytes,
-    epoch: CutEpoch,
+    epoch: ActiveCutEpoch,
     roster_digest: Inline[u8, 32],
 }
 
-pub type CutSlotOp: codec + send = SlotCut(CutRequest) | SlotAbandon(CutEpoch)
+pub type CutSlotOp: codec + send = SlotCut(CutRequest) | SlotAbandon(ActiveCutEpoch)
 
 pub type CutSlotRefusal: codec + send =
     RefuseBusy
@@ -142,7 +156,7 @@ pub type CutSlotAnswer: codec + send =
 
 pub type CutMemberOp: send =
     CutMemberCall(Bytes, CutRequest, u64)
-    | CutMemberAbandon(Bytes, CutEpoch)
+    | CutMemberAbandon(Bytes, ActiveCutEpoch)
 
 pub type CutGroupConfig: send {
     owner_key: Bytes,
@@ -151,7 +165,7 @@ pub type CutGroupConfig: send {
     poll_retry_ms: u64,
     depth: u64,
     recording: bool,
-    parent: Option[CutEpoch],
+    parent: CutEpoch,
     answer_reserve_bytes: u64,
 }
 
@@ -173,7 +187,7 @@ pub fn cut_group_config(take owner_key: Bytes) -> CutGroupConfig {
 pub type CutOwnerPhase: codec + send = Phase1Collecting | Phase2Sealing
 
 pub type CutOwnerOpen: codec + send {
-    epoch: CutEpoch,
+    epoch: ActiveCutEpoch,
     roster: List[Bytes],
     roster_digest: Inline[u8, 32],
     owner_at: store.Position,
@@ -190,8 +204,8 @@ pub type CutOwnerRow: codec + send {
 
 pub type CutOwnerTables: shareable + send {
     state: store.Table[u8, CutOwnerRow],
-    installed: store.Table[CutEpoch, MultiCut],
-    positions: store.Table[CutEpoch, store.Position],
+    installed: store.Table[ActiveCutEpoch, MultiCut],
+    positions: store.Table[ActiveCutEpoch, store.Position],
 }
 
 fn cut_add_le_u64(mut h: std.sha256.Sha256, v: u64) noalloc {
@@ -221,17 +235,24 @@ pub fn epoched_encode_wire(
     if recording {
         return Error(Unavailable)
     }
-    if !cut_epoch_bound(cut_epoch) {
-        return Error(Malformed)
-    }
     if list.len(body) > CUT_GROUP_MAX_PAYLOAD_BYTES {
         return Error(TooLarge)
     }
     let mut out: Bytes = list.with_capacity(CUT_GROUP_EPOCH_PREFIX_BYTES + list.len(body))
-    for i in 0u64 .. 16u64 {
-        list.push(mut out, cut_epoch.owner_id[i])
+    match cut_epoch {
+        Some(active) => {
+            for i in 0u64 .. 16u64 {
+                list.push(mut out, active.owner_id[i])
+            }
+            list.put_word_le(mut out, active.counter)
+        },
+        None => {
+            for _ in 0u64 .. 16u64 {
+                list.push(mut out, 0u8)
+            }
+            list.put_word_le(mut out, 0u64)
+        },
     }
-    list.put_word_le(mut out, cut_epoch.counter)
     list.append(mut out, body)
     Ok(take out)
 }
@@ -248,16 +269,21 @@ pub fn epoched_decode_wire(frame: Bytes) -> Result[Epoched[Bytes], places.CallEr
     for i in 0u64 .. 16u64 {
         owner_id[i] = frame[i]
     }
-    let cut_epoch = CutEpoch(owner_id, counter: list.word_le(frame, 16u64))
-    if !cut_epoch_bound(cut_epoch) {
-        return Error(Malformed)
+    let counter = list.word_le(frame, 16u64)
+    let cut_epoch: CutEpoch = if counter == 0u64 && cut_owner_is_zero(owner_id) {
+        None
+    } else {
+        match active_cut_epoch(owner_id, counter) {
+            Some(active) => Some(active),
+            None => return Error(Malformed),
+        }
     }
     let mut body: Bytes = list.with_capacity(n - CUT_GROUP_EPOCH_PREFIX_BYTES)
     list.append(mut body, list.slice(frame, CUT_GROUP_EPOCH_PREFIX_BYTES, n))
     Ok(Epoched(cut_epoch, body: take body))
 }
 
-fn cut_epoch_key() -> std.codec.Key[CutEpoch] noalloc {
+fn cut_epoch_key() -> std.codec.Key[ActiveCutEpoch] noalloc {
     std.codec.key_of()
 }
 
@@ -318,7 +344,7 @@ pub fn cut_owner_row(mut owner_db: store.Db) -> Result[Option[CutOwnerRow], stor
 
 pub fn cut_owner_installed(
     mut owner_db: store.Db,
-    epoch: CutEpoch,
+    epoch: ActiveCutEpoch,
 ) -> Result[Option[MultiCut], store.Error] waits {
     let tables = cut_owner_tables(mut owner_db)?
     let reader = store.reader(owner_db)?
@@ -345,7 +371,7 @@ fn cut_multicut_leaves(cut: MultiCut) -> u64 {
     leaves
 }
 
-fn cut_multicut_one_epoch(cut: MultiCut, epoch: CutEpoch) -> bool {
+fn cut_multicut_one_epoch(cut: MultiCut, epoch: ActiveCutEpoch) -> bool {
     if !cut_epoch_same(cut.epoch, epoch) {
         return false
     }
@@ -389,7 +415,10 @@ fn cut_multicut_fits(cut: MultiCut, bound: u64) -> bool {
     }
 }
 
-type CutOpenResult: send = CutOpened(CutEpoch, store.Position) | CutOpenBusy | CutOpenMalformed
+type CutOpenResult: send =
+    CutOpened(ActiveCutEpoch, store.Position)
+    | CutOpenBusy
+    | CutOpenMalformed
 
 type CutResolveStep: send =
     CutResolved(places.CutId)
@@ -405,16 +434,16 @@ pub type CutCasOutcome: send = CasApplied | CasMismatch
 
 type CutCasEnv {
     state_table: store.Table[u8, CutOwnerRow],
-    installed_table: store.Table[CutEpoch, MultiCut],
+    installed_table: store.Table[ActiveCutEpoch, MultiCut],
     own: Inline[u8, 16],
-    expected: CutEpoch,
+    expected: ActiveCutEpoch,
     op: CutOwnerCas,
 }
 
 pub fn cut_owner_cas(
     mut owner_db: store.Db,
     tables: CutOwnerTables,
-    expected: CutEpoch,
+    expected: ActiveCutEpoch,
     take op: CutOwnerCas,
 ) -> Result[CutCasOutcome, store.Error] waits {
     let env = CutCasEnv(
@@ -503,7 +532,7 @@ fn cut_abandon_all(
     mut owner_db: store.Db,
     tables: CutOwnerTables,
     roster: List[Bytes],
-    epoch: CutEpoch,
+    epoch: ActiveCutEpoch,
     member_op: scoped fn(CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits,
 ) waits {
     for member in roster {
@@ -516,7 +545,7 @@ fn cut_abandon_all(
 pub fn cut_owner_recover(
     mut owner_db: store.Db,
     member_op: scoped fn(CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits,
-) -> Result[Option[CutEpoch], store.Error] waits {
+) -> Result[CutEpoch, store.Error] waits {
     let tables = cut_owner_tables(mut owner_db)?
     let Some(row) = cut_owner_row(mut owner_db)? else {
         return Ok(None)
@@ -578,9 +607,9 @@ fn cut_resolve_position(
 
 type CutOpenEnv {
     state_table: store.Table[u8, CutOwnerRow],
-    positions_table: store.Table[CutEpoch, store.Position],
+    positions_table: store.Table[ActiveCutEpoch, store.Position],
     own: Inline[u8, 16],
-    parent: Option[CutEpoch],
+    parent: CutEpoch,
     roster: List[Bytes],
     roster_digest: Inline[u8, 32],
 }
@@ -588,7 +617,7 @@ type CutOpenEnv {
 fn cut_owner_open(
     mut owner_db: store.Db,
     tables: CutOwnerTables,
-    parent: Option[CutEpoch],
+    parent: CutEpoch,
     roster: List[Bytes],
     roster_digest: Inline[u8, 32],
 ) -> Result[CutOpenResult, store.Error] waits {
@@ -619,15 +648,17 @@ fn cut_owner_open(
             }
             let (epoch, next_counter) = match env.parent {
                 Some(p) => {
-                    if cut_epoch_is_none(p) || !cut_epoch_bound(p) || p.owner_id == env.own {
+                    if p.owner_id == env.own {
                         return Ok(CutOpenMalformed)
                     }
                     (p, cur.next_counter)
                 },
-                None => (
-                    CutEpoch(owner_id: env.own, counter: cur.next_counter),
-                    cur.next_counter + 1u64,
-                ),
+                None => {
+                    let Some(fresh_epoch) = active_cut_epoch(env.own, cur.next_counter) else {
+                        return Ok(CutOpenMalformed)
+                    }
+                    (fresh_epoch, cur.next_counter + 1u64)
+                },
             }
             store.mark_version(mut tx, env.positions_table, epoch)?
             let Some(owner_at) = store.fetch(tx, env.positions_table, epoch)? else {
@@ -660,7 +691,7 @@ fn cut_owner_open(
 
 fn cut_member_refused(
     member: Bytes,
-    epoch: CutEpoch,
+    epoch: ActiveCutEpoch,
     answer: Result[CutSlotAnswer, places.CallError],
 ) -> CutGroupRefused {
     match answer {

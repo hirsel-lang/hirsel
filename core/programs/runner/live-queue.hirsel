@@ -125,54 +125,105 @@ fn validate_meta_rows(checks: List[runner.RowCheck], rows: List[runner.Row]) -> 
 fn match_and_validate_replies[B: shareable + send, P: send](
     a: ActorState[B, P],
     version: u64,
-    done: List[runner.Done],
-    local: List[runner.LocalDone],
+    take done: List[runner.Done],
+    take local: List[runner.LocalDone],
 ) -> Result[List[(u64, IntentId, runner.Outcome, u64)], String] {
-    let mut matched: List[(u64, IntentId, runner.Outcome, u64)] = list.new()
+    let mut matched: List[
+        (u64, IntentId, runner.Outcome, u64),
+    ] = list.with_capacity(list.len(done) + list.len(local))
     let mut seen_intents: Map[u64, ()] = map.new()
-    for d in done {
-        for i in 0 .. list.len(a.calls.intents) {
+    let intent_count = list.len(a.calls.intents)
+    let use_index = intent_count > 8u64
+    let mut keyed_idx: Map[(u64, u64, u64), u64] = map.new()
+    let mut local_idx: Map[u64, u64] = map.new()
+    if use_index && (!list.is_empty(done) || !list.is_empty(local)) {
+        for i in 0 .. intent_count {
             let f = view a.calls.intents[i]
-            if let Some(call) = keyed_in_flight(f.state) {
-                if call.stream != d.stream || call.p != d.p {
-                    continue
+            if !list.is_empty(done) {
+                if let Some(call) = keyed_in_flight(f.state) {
+                    map.insert(mut keyed_idx, (call.stream.t, call.stream.n, call.p), i)
                 }
-                if map.contains(seen_intents, f.intent.id) {
-                    return Error(string.from("duplicate reply for intent"))
+            }
+            if !list.is_empty(local) {
+                if let FlightLocalSent(_, id) = f.state {
+                    map.insert(mut local_idx, id, i)
                 }
-                if let InDoubt = d.outcome {
-                    return Error(string.from("InDoubt for stored call"))
-                }
-                if let Returned(raw) = view d.outcome {
-                    let meta = view a.entries[f.slot]
-                    (meta.validate_reply)(raw) ?=> |_| string.from("invalid call reply")
-                }
-                map.insert(mut seen_intents, f.intent.id, ())
-                list.push(mut matched, (i, f.intent, clone(d.outcome), version))
             }
         }
     }
-    for l in local {
-        for i in 0 .. list.len(a.calls.intents) {
-            let f = view a.calls.intents[i]
-            if let FlightLocalSent(_, id) = f.state {
-                if id != l.id {
-                    continue
-                }
-                if map.contains(seen_intents, f.intent.id) {
-                    return Error(string.from("duplicate local reply"))
-                }
-                if let InDoubt = l.outcome {
-                    return Error(string.from("InDoubt for local call"))
-                }
-                if let Returned(raw) = view l.outcome {
-                    let meta = view a.entries[f.slot]
-                    (meta.validate_reply)(raw) ?=> |_| string.from("invalid local reply")
-                }
-                map.insert(mut seen_intents, f.intent.id, ())
-                list.push(mut matched, (i, f.intent, clone(l.outcome), version))
+    for take d in take done {
+        let runner.Done(stream, p, outcome: take outcome) = take d
+        let found: Option[u64] = if use_index {
+            match map.get(keyed_idx, (stream.t, stream.n, p)) {
+                Some(i) => Some(clone(i)),
+                None => None,
             }
+        } else {
+            let mut hit: Option[u64] = None
+            for i in 0 .. intent_count {
+                let f = view a.calls.intents[i]
+                if let Some(call) = keyed_in_flight(f.state) {
+                    if call.stream == stream && call.p == p {
+                        hit = Some(i)
+                        break
+                    }
+                }
+            }
+            hit
         }
+        let Some(i) = found else {
+            continue
+        }
+        let f = view a.calls.intents[i]
+        if map.contains(seen_intents, f.intent.id) {
+            return Error(string.from("duplicate reply for intent"))
+        }
+        if let InDoubt = outcome {
+            return Error(string.from("InDoubt for stored call"))
+        }
+        if let Returned(raw) = view outcome {
+            let meta = view a.entries[f.slot]
+            (meta.validate_reply)(raw) ?=> |_| string.from("invalid call reply")
+        }
+        map.insert(mut seen_intents, f.intent.id, ())
+        list.push(mut matched, (i, f.intent, take outcome, version))
+    }
+    for take l in take local {
+        let runner.LocalDone(id, outcome: take outcome) = take l
+        let found: Option[u64] = if use_index {
+            match map.get(local_idx, id) {
+                Some(i) => Some(clone(i)),
+                None => None,
+            }
+        } else {
+            let mut hit: Option[u64] = None
+            for i in 0 .. intent_count {
+                let f = view a.calls.intents[i]
+                if let FlightLocalSent(_, lid) = f.state {
+                    if lid == id {
+                        hit = Some(i)
+                        break
+                    }
+                }
+            }
+            hit
+        }
+        let Some(i) = found else {
+            continue
+        }
+        let f = view a.calls.intents[i]
+        if map.contains(seen_intents, f.intent.id) {
+            return Error(string.from("duplicate local reply"))
+        }
+        if let InDoubt = outcome {
+            return Error(string.from("InDoubt for local call"))
+        }
+        if let Returned(raw) = view outcome {
+            let meta = view a.entries[f.slot]
+            (meta.validate_reply)(raw) ?=> |_| string.from("invalid local reply")
+        }
+        map.insert(mut seen_intents, f.intent.id, ())
+        list.push(mut matched, (i, f.intent, take outcome, version))
     }
     Ok(take matched)
 }
@@ -181,17 +232,22 @@ fn settle_matched_replies[B: shareable + send, P: send](
     mut a: ActorState[B, P],
     take matched: List[(u64, IntentId, runner.Outcome, u64)],
 ) -> List[Fate] {
-    let mut fates: List[Fate] = list.with_capacity(list.len(matched))
-    let mut by_intent: Map[u64, (runner.Outcome, u64)] = map.new()
+    let total = list.len(matched)
+    let mut fates_slots: List[Option[Fate]] = list.with_capacity(total)
+    for _ in 0 .. total {
+        list.push(mut fates_slots, None)
+    }
+    let mut by_intent: Map[u64, (u64, runner.Outcome, u64)] = map.new()
+    let mut idx = 0u64
     for take m in take matched {
         let (_, intent, take outcome, version) = take m
-        map.insert(mut by_intent, intent.id, (clone(outcome), version))
-        list.push(mut fates, Fate(intent, outcome: FateRunner(take outcome, version)))
+        map.insert(mut by_intent, intent.id, (idx, take outcome, version))
+        idx += 1u64
     }
     let mut kept: List[StoredFlight] = list.new()
     let old = replace(mut a.calls.intents, list.new())
     for take f in take old {
-        let Some((take outcome, version)) = map.remove(mut by_intent, f.intent.id) else {
+        let Some((pos, take outcome, version)) = map.remove(mut by_intent, f.intent.id) else {
             list.push(mut kept, take f)
             continue
         }
@@ -210,11 +266,17 @@ fn settle_matched_replies[B: shareable + send, P: send](
             },
             _ => false,
         }
+        let intent = f.intent
         if !succeeded && flight_transaction(f.state) {
             let mut retained = take f
-            retain_flight(mut retained.state, FateRunner(take outcome, version))
+            retain_flight(mut retained.state, FateRunner(clone(outcome), version))
             list.push(mut kept, take retained)
         }
+        let _ = list.set(
+            mut fates_slots,
+            pos,
+            Some(Fate(intent, outcome: FateRunner(take outcome, version))),
+        )
     }
     a.calls.intents = take kept
     let mut active_queues: Map[Bytes, ()] = map.new()
@@ -230,6 +292,12 @@ fn settle_matched_replies[B: shareable + send, P: send](
         }
     }
     a.calls.queue_streams = take kept_streams
+    let mut fates: List[Fate] = list.with_capacity(total)
+    for take slot in take fates_slots {
+        if let Some(take fate) = take slot {
+            list.push(mut fates, take fate)
+        }
+    }
     take fates
 }
 
@@ -287,14 +355,18 @@ fn process_frame[B: shareable + send, P: send](
     let usable = usable_budget(a.limits)
     if !budget_fits(cost, usable) {
         let mut extra_fates: List[Fate] = list.new()
-        match view frame {
-            Batch(version, _, _, _, done, local, _, _, _) => {
-                if let Ok(take matched) = match_and_validate_replies(a, version, done, local) {
+        match take frame {
+            Batch(version, _, _, _, take done, take local, _, _, _) => {
+                if let Ok(
+                    take matched,
+                ) = match_and_validate_replies(a, version, take done, take local) {
                     extra_fates = settle_matched_replies(mut a, take matched)
                 }
             },
-            Reset(version, _, _, done, local, _) => {
-                if let Ok(take matched) = match_and_validate_replies(a, version, done, local) {
+            Reset(version, _, _, take done, take local, _) => {
+                if let Ok(
+                    take matched,
+                ) = match_and_validate_replies(a, version, take done, take local) {
                     extra_fates = settle_matched_replies(mut a, take matched)
                 }
             },
@@ -320,7 +392,7 @@ fn process_frame[B: shareable + send, P: send](
                     return
                 },
             }
-            let matched = match match_and_validate_replies(a, version, done, local) {
+            let matched = match match_and_validate_replies(a, version, take done, take local) {
                 Ok(take m) => take m,
                 Error(take why) => {
                     enter_terminal(mut a, ProtocolMalformed(take why))
@@ -359,7 +431,7 @@ fn process_frame[B: shareable + send, P: send](
                 enter_terminal(mut a, ProtocolMalformed(string.from("reset version decreased")))
                 return
             }
-            let matched = match match_and_validate_replies(a, version, done, local) {
+            let matched = match match_and_validate_replies(a, version, take done, take local) {
                 Ok(take m) => take m,
                 Error(take why) => {
                     enter_terminal(mut a, ProtocolMalformed(take why))

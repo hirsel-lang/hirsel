@@ -1,7 +1,7 @@
 type ViewKey: key + shareable + send {
     entry: Arc[Bytes],
     argument: Bytes,
-    caller: Option[Bytes]
+    caller: Option[Arc[Caller]]
 }
 
 // The index owns one route set per image. Retired subscribers can keep its reads
@@ -22,10 +22,7 @@ fn subscription_key[G: send, H: shareable + inert + send](
         return Error(Refused(NoEntry))
     }
     let caller = if entry_query.by_caller {
-        let codec: std.codec.Codec[Caller] = std.codec.of()
-        let mut encoded_caller: Bytes = list.new()
-        std.codec.encode(codec, mut encoded_caller, input.caller) ?=> |_| Failed(Raised(5u32))
-        Some(take encoded_caller)
+        Some(arc.share(input.caller))
     } else {
         None
     }
@@ -142,12 +139,19 @@ fn remove_live_routes(
                 return None
             }
             current.image = None
-            while list.len(current.routes) != 0u64
-                && current.routes[0u64].route_position < COVER_MAX {
-                let key = list.remove(mut current.routes, 0u64)
-                let previous = replace(mut root, None)
-                root = drop_route(take previous, key)
+            let old = replace(mut current.routes, list.new())
+            let mut remaining: List[RouteKey] = list.new()
+            let mut live_prefix = true
+            for take key in take old {
+                if live_prefix && key.route_position < COVER_MAX {
+                    let previous = replace(mut root, None)
+                    root = drop_route(take previous, key)
+                } else {
+                    live_prefix = false
+                    list.push(mut remaining, take key)
+                }
             }
+            current.routes = take remaining
             replace(mut current.key, None)
         },
     )
@@ -241,14 +245,7 @@ fn try_refresh_view_in_place(
             let next_added = int.saturating_add(prior, delta)
             if prior != 0u64 {
                 let limit = subscription_ledger(entry.input)
-                let mut held = 0u64
-                if let Some(group) = seat_value(subs.by_session, id.who) {
-                    for (number, member) in group.rows {
-                        if number != id.sub {
-                            held = int.saturating_add(held, member.charge)
-                        }
-                    }
-                }
+                let held = session_charge_without(subs, id.who, entry.charge)
                 let available = int.saturating_sub(limit, int.saturating_add(held, prior))
                 if charge > available {
                     return None
@@ -287,6 +284,7 @@ fn try_refresh_view_in_place(
                     )
                 },
             )
+            adjust_session_charge(mut subs, member.id.who, member.old_charge, new_charge)
         }
     }
     let mut replacement = Some(arc.share(image))
@@ -314,25 +312,31 @@ fn view_admit(
 
 fn move_subscription(mut subs: Subscriptions, id: SubId, routes: u64, charge: u64, live: bool) {
     join_view(mut subs, routes, id, live)
-    let previous = seat_change(
+    let (
+        previous,
+        old_charge,
+    ) = option
+        .unwrap(seat_change(
         mut subs.by_session,
         id.who,
-        scoped fn(mut group: SeatTable[u32, Sub]) -> u64 {
-            option.unwrap(seat_change(
+        scoped fn(mut group: SeatTable[u32, Sub]) -> (u64, u64) {
+            option
+                .unwrap(seat_change(
                 mut group,
                 id.sub,
-                scoped fn(mut selected: Sub) -> u64 {
+                scoped fn(mut selected: Sub) -> (u64, u64) {
                     selected.live = live
-                    selected.charge = charge
+                    let old_charge = replace(mut selected.charge, charge)
                     if !live {
                         selected.due = false
                     }
-                    replace(mut selected.routes, routes)
+                    (replace(mut selected.routes, routes), old_charge)
                 },
             ))
         },
-    )
-    leave_view(mut subs, option.unwrap(previous), id.serial, true)
+    ))
+    adjust_session_charge(mut subs, id.who, old_charge, charge)
+    leave_view(mut subs, previous, id.serial, true)
 }
 
 fn view_charge(image: Viewed) -> u64 {
@@ -371,13 +375,9 @@ fn subscription_charge(
     }
     let requested = size
     let limit = lease.ledger
-    let mut held = 0u64
-    if let Some(members) = seat_value(subs.by_session, who) {
-        for (number, member) in members.rows {
-            if number != sub {
-                held = int.saturating_add(held, member.charge)
-            }
-        }
+    let held = match sub_at(subs, who, sub) {
+        Some(member) => session_charge_without(subs, who, member.charge),
+        None => session_charge_total(subs, who),
     }
     let available = int.saturating_sub(limit, held)
     if requested > available {

@@ -76,11 +76,14 @@ pub type Member[S]: send {
 
 pub type Room[M] = Membership[Bytes, M]
 
+type RoomLink =
+    Disconnected(Option[u16])
+    | Connected(wire_client.Conn, Sender[wire_client.Note], Option[u16])
+
 pub opaque type Membership[S, M] {
-    conn: Option[wire_client.Conn],
+    link: RoomLink,
     dial: Dial,
     auth: credential.Session,
-    last_close_code: Option[u16],
     caller: Option[store.Caller],
     bookmark: Option[store.Position],
     message: std.codec.Codec[M],
@@ -91,7 +94,6 @@ pub opaque type Membership[S, M] {
     stored: Option[Latest[wire_client.RoomState]],
     pending: Option[Receiver[()]],
     note: Option[wire_client.Note],
-    noting: Option[Sender[wire_client.Note]],
     tick: Option[Tick],
 }
 
@@ -375,10 +377,9 @@ pub fn membership[S: codec, M: codec](take dial: Dial) -> Result[Membership[S, M
     let auth = credential.session(d.tasks, d.budget, replace(mut d.credential, Anonymous))
         ?=> Underfunded
     Ok(Membership(
-        conn: None,
+        link: Disconnected(None),
         dial: take d,
         auth: take auth,
-        last_close_code: None,
         caller: None,
         bookmark: None,
         message: std.codec.of(),
@@ -389,13 +390,14 @@ pub fn membership[S: codec, M: codec](take dial: Dial) -> Result[Membership[S, M
         stored: None,
         pending: None,
         note: None,
-        noting: None,
         tick: None,
     ))
 }
 
 pub fn last_close_code[S, M](room: Membership[S, M]) -> Option[u16] {
-    room.last_close_code
+    match view room.link {
+        Disconnected(code) | Connected(_, _, code) => code,
+    }
 }
 
 // A new session starts without a roster. The stored local state survives the reconnect.
@@ -407,7 +409,8 @@ fn reopen[S: codec, M: codec](
     mut room: Membership[S, M],
     expired: bool,
 ) -> Result[(), RoomError] waits {
-    if let Some(old) = replace(mut room.conn, None) {
+    let mut close_code = last_close_code(room)
+    if let Connected(take old, _, _) = replace(mut room.link, Disconnected(close_code)) {
         let _ = wire_client.close(take old)
     }
     room.member = new_member()
@@ -422,22 +425,27 @@ fn reopen[S: codec, M: codec](
             wire_client.Note(to: channel.sender(note.to), value: note.value),
         )
     }
-    room.noting = Some(take noting)
-    let conn = connect(
+    let conn = match connect(
         room.dial,
         mut room.auth,
         expired,
         room.bookmark,
-        mut room.last_close_code,
+        mut close_code,
         take notes,
-    )?
+    ) {
+        Ok(take conn) => take conn,
+        Error(take e) => {
+            room.link = Disconnected(close_code)
+            return Error(take e)
+        },
+    }
     if let Some(previous) = room.caller {
         if previous != conn.caller {
             room.stored = None
         }
     }
     room.caller = Some(clone(conn.caller))
-    room.conn = Some(take conn)
+    room.link = Connected(take conn, take noting, close_code)
     Ok(())
 }
 
@@ -446,7 +454,7 @@ pub fn notify[S, M](mut room: Membership[S, M], to: Sender[u64], note: u64) -> b
     if let Some(_) = room.note {
         return false
     }
-    if let Some(noting) = room.noting {
+    if let Connected(_, noting, _) = view room.link {
         // try_send-drop-ok: fresh note channel; this is its first send
         let _ = channel.try_send(noting, wire_client.Note(to: channel.sender(to), value: note))
     }
@@ -465,11 +473,16 @@ pub fn send[S: codec, M: codec](
     }
     let mut raw: Bytes = list.new()
     std.codec.encode(room.message, mut raw, value) ?=> |e| Encode(e)
-    let Some(conn) = replace(mut room.conn, None) else {
+    let prev_code = last_close_code(room)
+    let Connected(
+        take conn,
+        take noting,
+        code,
+    ) = replace(mut room.link, Disconnected(prev_code)) else {
         return Error(Closed)
     }
     let sent = wire_client.room_send(conn, ROOM_SUB, to, take raw)
-    room.conn = Some(take conn)
+    room.link = Connected(take conn, take noting, code)
     if let Error(_) = sent {
         return Error(Closed)
     }
@@ -511,12 +524,17 @@ fn flush_state[S, M](mut room: Membership[S, M]) -> Result[(), RoomError] waits 
         Some(stored) => latest.handle(stored),
         None => return Ok(()),
     }
-    let Some(conn) = replace(mut room.conn, None) else {
+    let prev_code = last_close_code(room)
+    let Connected(
+        take conn,
+        take noting,
+        code,
+    ) = replace(mut room.link, Disconnected(prev_code)) else {
         return Error(Closed)
     }
     let (done, pending): (Sender[()], Receiver[()]) = channel.new(1u64)
     let sent = channel.send(conn.to, RoomSet(ROOM_SUB, take value, take done))
-    room.conn = Some(take conn)
+    room.link = Connected(take conn, take noting, code)
     if let Error(_) = sent {
         return Error(Closed)
     }
@@ -525,9 +543,9 @@ fn flush_state[S, M](mut room: Membership[S, M]) -> Result[(), RoomError] waits 
 }
 
 pub fn round_trip[S, M](room: Membership[S, M]) -> Option[wire_client.RoundTrip] {
-    match room.conn {
-        Some(conn) => wire_client.round_trip(conn),
-        None => None,
+    match view room.link {
+        Connected(conn, _, _) => wire_client.round_trip(conn),
+        Disconnected(_) => None,
     }
 }
 
@@ -570,7 +588,8 @@ pub fn peers[S, M](room: Membership[S, M]) -> View[List[Peer[S]]] in room {
 }
 
 fn ended[S, M](mut room: Membership[S, M], mut into: List[RoomIn[S, M]]) waits {
-    if let Some(old) = replace(mut room.conn, None) {
+    let prev_code = last_close_code(room)
+    if let Connected(take old, _, _) = replace(mut room.link, Disconnected(prev_code)) {
         let _ = wire_client.close(take old)
     }
     room.member = new_member()
@@ -583,11 +602,16 @@ pub fn next[S: codec, M: codec](
     mut room: Membership[S, M],
     mut into: List[RoomIn[S, M]],
 ) -> Result[bool, RoomError] waits {
-    let Some(conn) = replace(mut room.conn, None) else {
+    let prev_code = last_close_code(room)
+    let Connected(
+        take conn,
+        take noting,
+        code,
+    ) = replace(mut room.link, Disconnected(prev_code)) else {
         return Ok(false)
     }
     let frame = wire_client.next(conn)
-    room.conn = Some(take conn)
+    room.link = Connected(take conn, take noting, code)
     took(mut room, take frame, mut into)
 }
 
@@ -595,11 +619,16 @@ pub fn try_next[S: codec, M: codec](
     mut room: Membership[S, M],
     mut into: List[RoomIn[S, M]],
 ) -> Result[Option[bool], RoomError] waits {
-    let Some(conn) = replace(mut room.conn, None) else {
+    let prev_code = last_close_code(room)
+    let Connected(
+        take conn,
+        take noting,
+        code,
+    ) = replace(mut room.link, Disconnected(prev_code)) else {
         return Ok(Some(false))
     }
     let frame = wire_client.try_next(conn)
-    room.conn = Some(take conn)
+    room.link = Connected(take conn, take noting, code)
     if let Error(Empty) = frame {
         return Ok(None)
     }
@@ -607,7 +636,7 @@ pub fn try_next[S: codec, M: codec](
 }
 
 fn room_remember[S, M](mut room: Membership[S, M], version: u64) {
-    if let Some(conn) = view room.conn {
+    if let Connected(conn, _, _) = view room.link {
         room.bookmark = Some(wire_client.position(conn, version))
     }
 }
@@ -665,17 +694,15 @@ fn took[S: codec, M: codec](
         },
         Ok(_) => return Ok(true),
         Error(_) => {
-            room.last_close_code = match view room.conn {
-                Some(conn) => wire_client.shut_code(conn),
-                None => None,
+            let close_code = match view room.link {
+                Connected(conn, _, _) => wire_client.shut_code(conn),
+                Disconnected(_) => None,
             }
-            let expired = room.last_close_code == Some(4401u16)
+            let expired = close_code == Some(4401u16)
             ended(mut room, mut into)
+            room.link = Disconnected(close_code)
             // A revoked binding is reported, not reopened: only `rejoin` binds again.
-            if room.last_close_code == Some(4402u16) {
-                if let Some(old) = replace(mut room.conn, None) {
-                    let _ = wire_client.close(take old)
-                }
+            if close_code == Some(4402u16) {
                 return Error(BindingRevoked)
             }
             reopen(mut room, expired)?
@@ -713,8 +740,8 @@ fn took[S: codec, M: codec](
 }
 
 pub fn leave[S, M](take room: Membership[S, M]) -> bool waits {
-    let Membership(conn: take conn, ..) = take room
-    let Some(open) = take conn else {
+    let Membership(link: take link, ..) = take room
+    let Connected(take open, _, _) = take link else {
         return true
     }
     let _ = channel.send(open.to, Send(Unsubscribe(ROOM_SUB)))

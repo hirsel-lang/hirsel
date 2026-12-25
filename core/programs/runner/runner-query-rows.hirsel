@@ -1,14 +1,12 @@
+const PROJECTION_BATCH_SIZE: u64 = 64u64
+
 // Allocate the log in the publisher's budget before a query enters its bindings.
 fn row_log() -> Result[Log[Row], Capacity] {
-    let output: Log[Row] = log.new()
-    log.append(output, Row(slot: 0u16, key: list.new(), value: None))
-    Ok(take output)
+    Ok(log.new())
 }
 
 fn slot_rows(take output: Log[Row]) -> List[Row] {
-    let mut rows = log.finish(take output)
-    let _ = list.remove(mut rows, 0u64)
-    take rows
+    log.finish(take output)
 }
 
 fn wire_rows(take projected: List[Row], sub: u32) -> List[SubRow] {
@@ -77,50 +75,56 @@ fn has_tail(spans: List[Cover]) -> bool {
     false
 }
 
+type ResolvedSpan = ResolvedFixed(u64) | ResolvedTail(u16, u32, u64, u64)
+
 fn image_spans(
     reader: store.Reader,
     at: store.Snapshot,
     spans: List[Cover],
     bindings: List[BoundSlot],
 ) -> Result[List[Cover], ProjectionIssue] waits {
-    let mut resolved = projection_result(isolate(
-        scoped fn() -> Result[List[Cover], store.Error] {
-            Ok(list.with_capacity(list.len(spans)))
-        },
-    ))?
-    for span in spans {
+    let mut resolved: List[ResolvedSpan] = list.with_capacity(list.len(spans))
+    for i in 0u64 .. list.len(spans) {
+        let span = view spans[i]
         if let Some(length) = span.tail {
             let binding = view bindings[span.slot]
             let Some(resolve) = view binding.tail_window else {
                 fail("runner: a tail cover needs a Log binding")
             }
             let window = resolve(reader, at, length) ?=> |problem| ProjectionRead(take problem)
-            let id = binding.collection.1
             if window.first < window.next {
-                let bounds = projection_result(isolate(
-                    scoped fn() -> Result[Cover, store.Error] {
-                        Ok(Cover(
-                            slot: span.slot,
-                            low: arc.new(cover_log_key(id, window.first)),
-                            high: arc.new(cover_log_key(id, window.next)),
-                            tail: None,
-                        ))
-                    },
-                ))?
-                list.push(mut resolved, take bounds)
+                list.push(
+                    mut resolved,
+                    ResolvedTail(span.slot, binding.collection.1, window.first, window.next),
+                )
             }
         } else {
-            let copied = projection_result(isolate(
-                scoped fn() -> Result[Cover, store.Error] {
-                    Ok(clone(span))
-                },
-            ))?
-            list.push(mut resolved, take copied)
+            list.push(mut resolved, ResolvedFixed(i))
         }
     }
     projection_result(isolate(
         scoped fn() -> Result[List[Cover], store.Error] {
-            Ok(merge_covers(clone(resolved)))
+            let mut built: List[Cover] = list.with_capacity(list.len(resolved))
+            for item in resolved {
+                match item {
+                    ResolvedFixed(i) => list.push(mut built, clone(spans[i])),
+                    ResolvedTail(
+                        slot,
+                        id,
+                        first,
+                        next,
+                    ) => list.push(
+                        mut built,
+                        Cover(
+                            slot,
+                            low: arc.new(cover_log_key(id, first)),
+                            high: arc.new(cover_log_key(id, next)),
+                            tail: None,
+                        ),
+                    ),
+                }
+            }
+            Ok(merge_covers(take built))
         },
     ))
 }
@@ -161,20 +165,27 @@ fn published_slot(row: CoverRow, bindings: List[BoundSlot]) -> Result[Option[Byt
     (bindings[row.slot].publish_value)(row.change)
 }
 
-fn convert_cover_row(
+fn flush_cover_batch(
     out: Log[Row],
     bindings: List[BoundSlot],
-    row: CoverRow,
-    include_value: bool,
+    batch: List[(CoverRow, bool)],
 ) -> Result[(), ProjectionIssue] {
+    if list.is_empty(batch) {
+        return Ok(())
+    }
     projection_result(isolate(
         scoped fn() -> Result[(), store.Error] {
-            let value = if include_value {
-                published_slot(row, bindings)?
-            } else {
-                None
+            for (row, include_value) in batch {
+                let value = if include_value {
+                    published_slot(row, bindings)?
+                } else {
+                    None
+                }
+                log.append(
+                    out,
+                    Row(slot: row.slot, key: clone(row.change.tree_key), value: take value),
+                )
             }
-            log.append(out, Row(slot: row.slot, key: clone(row.change.tree_key), value: take value))
             Ok(())
         },
     ))
@@ -205,13 +216,18 @@ fn complete_rows(
     out: Log[Row],
 ) -> Result[(), ProjectionIssue] waits {
     let mut cursor = cover_cursor()
+    let mut batch: List[(CoverRow, bool)] = list.with_capacity(PROJECTION_BATCH_SIZE)
     while let Some(
         take changed,
     ) = next_cover_row(access, read_handle, at, spans, mut cursor)
         ?=> |problem| ProjectionRead(take problem) {
-        convert_cover_row(out, bindings, changed, true)?
+        list.push(mut batch, (take changed, true))
+        if list.len(batch) >= PROJECTION_BATCH_SIZE {
+            flush_cover_batch(out, bindings, batch)?
+            list.clear(mut batch)
+        }
     }
-    Ok(())
+    flush_cover_batch(out, bindings, batch)
 }
 
 fn compare_projected(a: CoverRow, b: CoverRow) -> Order {
@@ -259,16 +275,21 @@ fn diff_image_rows(
         ?=> |problem| ProjectionRead(take problem)
     let mut next = next_cover_row(access, read_handle, b, new, mut after)
         ?=> |problem| ProjectionRead(take problem)
+    let mut batch: List[(CoverRow, bool)] = list.with_capacity(PROJECTION_BATCH_SIZE)
     loop {
         let order = match (view previous, view next) {
             (Some(x), Some(y)) => compare_projected(x, y),
             (Some(_), None) => Less,
             (None, Some(_)) => Greater,
-            (None, None) => return Ok(()),
+            (None, None) => return flush_cover_batch(out, bindings, batch),
         }
         if let Less = order {
             let removed = option.unwrap(replace(mut previous, None))
-            convert_cover_row(out, bindings, removed, false)?
+            list.push(mut batch, (take removed, false))
+            if list.len(batch) >= PROJECTION_BATCH_SIZE {
+                flush_cover_batch(out, bindings, batch)?
+                list.clear(mut batch)
+            }
             previous = next_cover_row(access, read_handle, a, old, mut before)
                 ?=> |problem| ProjectionRead(take problem)
             continue
@@ -283,7 +304,11 @@ fn diff_image_rows(
             true
         }
         if changed {
-            convert_cover_row(out, bindings, row, true)?
+            list.push(mut batch, (take row, true))
+            if list.len(batch) >= PROJECTION_BATCH_SIZE {
+                flush_cover_batch(out, bindings, batch)?
+                list.clear(mut batch)
+            }
         }
         next = next_cover_row(access, read_handle, b, new, mut after)
             ?=> |problem| ProjectionRead(take problem)
@@ -310,6 +335,32 @@ fn cover_projection(
     Ok(projection_result(take projected) ?=> stop_projection)
 }
 
+fn flush_delta_batch(
+    position: u16,
+    inserting: bool,
+    binding: BoundSlot,
+    out: Log[Row],
+    batch: List[store.Change],
+) -> Result[(), Queried] {
+    if list.is_empty(batch) {
+        return Ok(())
+    }
+    let projected = isolate(
+        scoped fn() -> Result[(), store.Error] {
+            for item in batch {
+                let value = if inserting {
+                    (binding.publish_value)(item)?
+                } else {
+                    None
+                }
+                log.append(out, Row(slot: position, key: clone(item.tree_key), value: take value))
+            }
+            Ok(())
+        },
+    )
+    cover_projection(take projected)
+}
+
 fn cover_delta_span(
     access: PublisherReads,
     reader: store.Reader,
@@ -324,24 +375,18 @@ fn cover_delta_span(
     let mut source = store.open_span_changes(reader, at, lo, hi)
         ?=> |e| projection_error(take e, list.new())
     let mut first = true
+    let mut batch: List[store.Change] = list.with_capacity(PROJECTION_BATCH_SIZE)
     while let Some(
         take item,
     ) = (access.span)(reader, mut source, first) ?=> |e| projection_error(take e, list.new()) {
-        let projected = isolate(
-            scoped fn() -> Result[(), store.Error] {
-                let value = if inserting {
-                    (binding.publish_value)(item)?
-                } else {
-                    None
-                }
-                log.append(out, Row(slot: position, key: clone(item.tree_key), value: take value))
-                Ok(())
-            },
-        )
-        cover_projection(take projected)?
+        list.push(mut batch, take item)
         first = false
+        if list.len(batch) >= PROJECTION_BATCH_SIZE {
+            flush_delta_batch(position, inserting, binding, out, batch)?
+            list.clear(mut batch)
+        }
     }
-    Ok(())
+    flush_delta_batch(position, inserting, binding, out, batch)
 }
 
 fn covered_pages(
@@ -405,6 +450,8 @@ fn add_cover_edges(mut edges: List[CoverEdge], spans: List[Cover], before: bool)
     }
 }
 
+type WindowSegment = WindowOverlap(Cover) | WindowDelta(u16, Bytes, Bytes, bool)
+
 fn covered_window_pages(
     access: PublisherReads,
     reader: store.Reader,
@@ -416,8 +463,8 @@ fn covered_window_pages(
 ) -> Result[(), Queried] waits {
     let before = image_spans(reader, a, spans, bindings) ?=> stop_projection
     let after = image_spans(reader, b, spans, bindings) ?=> stop_projection
-    let edges = projection_result(isolate(
-        scoped fn() -> Result[List[CoverEdge], store.Error] {
+    let segments = projection_result(isolate(
+        scoped fn() -> Result[List[WindowSegment], store.Error] {
             let mut ordered: List[
                 CoverEdge,
             ] = list.with_capacity(2u64 * (list.len(before) + list.len(after)))
@@ -435,44 +482,56 @@ fn covered_window_pages(
                     }
                 },
             )
-            Ok(take ordered)
+            let mut out: List[WindowSegment] = list.new()
+            let mut was = false
+            let mut now = false
+            for i in 0 .. int.saturating_sub(list.len(ordered), 1u64) {
+                let edge = view ordered[i]
+                if edge.before {
+                    was = !was
+                } else {
+                    now = !now
+                }
+                let next = view ordered[i + 1u64]
+                if edge.slot != next.slot || edge.key == next.key || !(was || now) {
+                    continue
+                }
+                if was && now {
+                    list.push(
+                        mut out,
+                        WindowOverlap(Cover(
+                            slot: edge.slot,
+                            low: arc.new(clone(edge.key)),
+                            high: arc.new(clone(next.key)),
+                            tail: None,
+                        )),
+                    )
+                } else {
+                    list.push(
+                        mut out,
+                        WindowDelta(edge.slot, clone(edge.key), clone(next.key), now),
+                    )
+                }
+            }
+            Ok(take out)
         },
     ))
         ?=> stop_projection
-    let mut was = false
-    let mut now = false
-    for i in 0 .. int.saturating_sub(list.len(edges), 1u64) {
-        let edge = view edges[i]
-        if edge.before {
-            was = !was
-        } else {
-            now = !now
-        }
-        let next = view edges[i + 1u64]
-        if edge.slot != next.slot || edge.key == next.key || !(was || now) {
-            continue
-        }
-        let binding = view bindings[edge.slot]
-        if was && now {
-            let span = projection_result(isolate(
-                scoped fn() -> Result[Cover, store.Error] {
-                    Ok(Cover(
-                        slot: edge.slot,
-                        low: arc.new(clone(edge.key)),
-                        high: arc.new(clone(next.key)),
-                        tail: None,
-                    ))
-                },
-            ))
-                ?=> stop_projection
-            covered_pages(access, reader, a, b, span, binding, rows)?
-        } else {
-            let at: store.Snapshot = if now {
-                clone(b)
-            } else {
-                clone(a)
-            }
-            cover_delta_span(access, reader, at, edge.slot, edge.key, next.key, now, binding, rows)?
+    for take segment in take segments {
+        match take segment {
+            WindowOverlap(take span) => {
+                let binding = view bindings[span.slot]
+                covered_pages(access, reader, a, b, span, binding, rows)?
+            },
+            WindowDelta(slot, take lo, take hi, now) => {
+                let binding = view bindings[slot]
+                let at: store.Snapshot = if now {
+                    clone(b)
+                } else {
+                    clone(a)
+                }
+                cover_delta_span(access, reader, at, slot, lo, hi, now, binding, rows)?
+            },
         }
     }
     Ok(())

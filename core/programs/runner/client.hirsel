@@ -181,13 +181,15 @@ fn destination_timeout(d: ClientDestination) -> u64 noalloc {
     }
 }
 
+type ClientLink =
+    Disconnected(Option[wire_client.Mailbox], Option[u16])
+    | Connected(wire_client.Conn, Sender[wire_client.Note], Option[u16])
+    | Expired(Option[wire_client.Mailbox], Option[u16])
+
 pub opaque type Client {
-    conn: Option[wire_client.Conn],
-    mailbox: Option[wire_client.Mailbox],
+    link: ClientLink,
     sig: Sender[wire_client.Incoming],
     pending_wake: bool,
-    expired: bool,
-    last_close_code: Option[u16],
     tasks: Tasks,
     destination: ClientDestination,
     auth: credential.Session,
@@ -204,7 +206,6 @@ pub opaque type Client {
     landed: Deque[Finished],
     held: Option[Finished],
     note: Option[wire_client.Note],
-    noting: Option[Sender[wire_client.Note]],
 }
 
 pub opaque type Callee[A, R]: shareable + send {
@@ -600,12 +601,9 @@ fn new_client(
     let window = cell.get(conn.window)
     let opened = lanes_at(lanes, d.random, stream, next_p, conn.stream.t)
     Ok(Client(
-        conn: Some(take conn),
-        mailbox: None,
+        link: Connected(take conn, take noting, close_code),
         sig: take sig,
         pending_wake: false,
-        expired: false,
-        last_close_code: close_code,
         tasks,
         destination: ResolvedDestination(take d),
         auth: take auth,
@@ -622,12 +620,21 @@ fn new_client(
         landed: deque.new(),
         held: None,
         note: None,
-        noting: Some(take noting),
     ))
 }
 
 pub fn last_close_code(c: Client) -> Option[u16] {
-    c.last_close_code
+    match view c.link {
+        Disconnected(_, code) | Connected(_, _, code) | Expired(_, code) => code,
+    }
+}
+
+fn set_link_close_code(mut link: ClientLink, code: Option[u16]) {
+    match link {
+        Disconnected(_, mut slot) | Connected(_, _, mut slot) | Expired(_, mut slot) => {
+            slot = code
+        },
+    }
 }
 
 pub fn bookmark(c: Client) -> Option[store.Position] {
@@ -681,21 +688,21 @@ pub fn wake(s: Signal) -> bool {
 }
 
 pub fn over_link(c: Client) -> bool {
-    match view c.conn {
-        Some(conn) => wire_client.linked(conn),
-        None => false,
+    match view c.link {
+        Connected(conn, _, _) => wire_client.linked(conn),
+        _ => false,
     }
 }
 
 pub fn close(take c: Client) waits {
-    let Client(conn: take connection, ..) = take c
-    if let Some(take conn) = take connection {
+    let Client(link: take link, ..) = take c
+    if let Connected(take conn, _, _) = take link {
         let _ = wire_client.close(take conn)
     }
 }
 
 fn write(mut c: Client, take f: runner.Frame) -> Result[(), CallError] waits {
-    let Some(conn) = view c.conn else {
+    let Connected(conn, _, _) = view c.link else {
         return Error(Closed)
     }
     match channel.send(conn.to, Send(take f)) {
@@ -705,7 +712,7 @@ fn write(mut c: Client, take f: runner.Frame) -> Result[(), CallError] waits {
 }
 
 fn receive(c: Client) -> wire_client.Incoming waits {
-    let Some(conn) = view c.conn else {
+    let Connected(conn, _, _) = view c.link else {
         return Gone
     }
     match channel.receive(conn.from) {
@@ -720,7 +727,7 @@ fn direct(
     within_ms: u64,
     visit: EventVisitor,
 ) -> Result[runner.Frame, CallError] waits {
-    let Some(conn) = view c.conn else {
+    let Connected(conn, _, _) = view c.link else {
         return Error(Closed)
     }
     loop {
@@ -761,7 +768,10 @@ fn consume(
 }
 
 fn disconnect(mut c: Client, visit: EventVisitor) waits {
-    let Some(take conn) = replace(mut c.conn, None) else {
+    if !client_connected(c) {
+        return
+    }
+    let Connected(take conn, _, _) = replace(mut c.link, Disconnected(None, None)) else {
         return
     }
     for lane in 0u64 .. list.len(c.lanes) {
@@ -777,8 +787,7 @@ fn disconnect(mut c: Client, visit: EventVisitor) waits {
             c.lanes[lane].head = Some(take f)
         }
     }
-    c.last_close_code = wire_client.shut_code(conn)
-    c.expired = c.last_close_code == Some(4401u16)
+    let close_code = wire_client.shut_code(conn)
     let wire_client.Conn(
         from: take inbox,
         reading: take reader,
@@ -792,7 +801,12 @@ fn disconnect(mut c: Client, visit: EventVisitor) waits {
             c.pending_wake = true
         }
     }
-    c.mailbox = Some((channel.sender(c.sig), take inbox))
+    let mailbox = Some((channel.sender(c.sig), take inbox))
+    c.link = if close_code == Some(4401u16) {
+        Expired(take mailbox, close_code)
+    } else {
+        Disconnected(take mailbox, close_code)
+    }
     let ids = subscription_ids(c.images)
     let gaps = clear_images(mut c.images, ids, false)
     let previous = replace(mut c.images.version, 0u64)
@@ -811,10 +825,24 @@ fn reconnect(mut c: Client, within_ms: u64) -> Result[(), CallError] waits {
 }
 
 fn reconnect_session(mut c: Client, within_ms: u64) -> Result[bool, CallError] waits {
-    if c.last_close_code == Some(4402u16) {
+    if last_close_code(c) == Some(4402u16) {
         return Error(BindingRevoked)
     }
-    let expired = replace(mut c.expired, false)
+    let ResolvedDestination(target) = view c.destination else {
+        return Error(Unbound(None))
+    }
+    let (
+        mut mailbox,
+        expired,
+        mut close_code,
+    ) = match replace(mut c.link, Disconnected(None, None)) {
+        Disconnected(take mb, code) => (take mb, false, code),
+        Expired(take mb, code) => (take mb, true, code),
+        Connected(take conn, take noting, code) => {
+            c.link = Connected(take conn, take noting, code)
+            return Ok(false)
+        },
+    }
     let (noting, notes): (Sender[wire_client.Note], Receiver[wire_client.Note]) = channel.new(1u64)
     if let Some(note) = c.note {
         // try_send-drop-ok: fresh note channel; this is its first send
@@ -823,11 +851,7 @@ fn reconnect_session(mut c: Client, within_ms: u64) -> Result[bool, CallError] w
             wire_client.Note(to: channel.sender(note.to), value: note.value),
         )
     }
-    c.noting = Some(take noting)
-    let ResolvedDestination(target) = view c.destination else {
-        return Error(Unbound(None))
-    }
-    let conn = wire_client.establish(
+    let conn = match wire_client.establish(
         c.tasks,
         target,
         c.keys,
@@ -835,11 +859,16 @@ fn reconnect_session(mut c: Client, within_ms: u64) -> Result[bool, CallError] w
         expired,
         within_ms,
         c.bookmark,
-        mut c.mailbox,
-        mut c.last_close_code,
+        mut mailbox,
+        mut close_code,
         Some(take notes),
-    )
-        ?=> |e| open_error(e, c.last_close_code)
+    ) {
+        Ok(take conn) => take conn,
+        Error(take e) => {
+            c.link = Disconnected(take mailbox, close_code)
+            return Error(open_error(take e, close_code))
+        },
+    }
     let moved = conn.caller != c.caller
     if moved {
         end_disconnected(mut c, true)
@@ -856,7 +885,7 @@ fn reconnect_session(mut c: Client, within_ms: u64) -> Result[bool, CallError] w
     c.window = cell.get(conn.window)
     c.demand = wire_client.IDLE_WINDOW
     c.next_local = 0u64
-    c.conn = Some(take conn)
+    c.link = Connected(take conn, take noting, close_code)
     let ids = subscription_ids(c.images)
     let frames = subscriptions(mut c.images, ids)
     resubscribe(mut c, take frames)?
@@ -880,7 +909,7 @@ fn publication_error(take issue: PublicationError) -> CallError {
 }
 
 fn remember(mut c: Client, version: u64) {
-    if let Some(conn) = view c.conn {
+    if let Connected(conn, _, _) = view c.link {
         c.bookmark = Some(wire_client.position(conn, version))
     }
 }
@@ -1057,7 +1086,7 @@ pub fn start[A: codec, R: codec](
     if waiting >= STARTED_MAX {
         return Error(Backlog(STARTED_MAX))
     }
-    if let None = c.conn {
+    if !client_connected(c) {
         return Error(Closed)
     }
     let arg = encoded(e.args, a)?
@@ -1109,7 +1138,7 @@ pub fn notify(mut c: Client, to: Sender[u64], note: u64) -> bool {
     if let Some(_) = c.note {
         return false
     }
-    if let Some(noting) = c.noting {
+    if let Connected(_, noting, _) = view c.link {
         // try_send-drop-ok: fresh note channel; this is its first send
         let _ = channel.try_send(noting, wire_client.Note(to: channel.sender(to), value: note))
     }
@@ -1118,7 +1147,7 @@ pub fn notify(mut c: Client, to: Sender[u64], note: u64) -> bool {
 }
 
 pub fn reopen(mut c: Client, within_ms: u64) -> Result[(), CallError] waits {
-    if let Some(_) = c.conn {
+    if client_connected(c) {
         return Ok(())
     }
     reconnect(mut c, within_ms)
@@ -1217,7 +1246,7 @@ fn await_held(mut c: Client, lane: u64, visit: EventVisitor) -> Finished waits {
             Some(f) => (f.until, f.ms),
             None => fail("client: the waiting call left the queue"),
         }
-        if let None = c.conn {
+        if !client_connected(c) {
             let left = (int.saturating_sub(until, host.mono_ns(c.clock)) + 999999u64) / 1000000u64
             match reconnect(mut c, order.min(left, destination_timeout(c.destination))) {
                 Ok(()) => (),
@@ -1249,7 +1278,7 @@ fn await_held(mut c: Client, lane: u64, visit: EventVisitor) -> Finished waits {
 }
 
 fn poll(c: Client) -> Option[wire_client.Incoming] {
-    let Some(conn) = view c.conn else {
+    let Connected(conn, _, _) = view c.link else {
         return None
     }
     match channel.try_receive(conn.from) {
@@ -1262,7 +1291,7 @@ fn poll(c: Client) -> Option[wire_client.Incoming] {
 fn pump(mut c: Client, visit: EventVisitor) waits {
     loop {
         tend(mut c, visit)
-        if let None = c.conn {
+        if !client_connected(c) {
             end_disconnected(mut c, false)
             return
         }
@@ -1497,12 +1526,9 @@ pub fn client_offline(
         reported: wire_client.IDLE_WINDOW,
     )
     Ok(Client(
-        conn: None,
-        mailbox: Some((take wake_tx, take inbox_rx)),
+        link: Disconnected(Some((take wake_tx, take inbox_rx)), None),
         sig: take sig,
         pending_wake: false,
-        expired: false,
-        last_close_code: None,
         tasks,
         destination: take d,
         auth: take auth,
@@ -1519,7 +1545,6 @@ pub fn client_offline(
         landed: deque.new(),
         held: None,
         note: None,
-        noting: None,
     ))
 }
 
@@ -1553,19 +1578,28 @@ pub fn client_keys(c: Client) -> List[Bytes] {
 }
 
 pub fn client_begin_token(mut c: Client) -> Result[Option[credential.Token], CallError] waits {
-    if c.last_close_code == Some(4402u16) {
+    let close_code = last_close_code(c)
+    if close_code == Some(4402u16) {
         return Error(BindingRevoked)
     }
     if credential.fenced(c.auth) {
         return Error(CallerChanged)
     }
-    let expired = replace(mut c.expired, false)
+    let expired = match view c.link {
+        Expired(_, _) => true,
+        _ => false,
+    }
+    if expired {
+        if let Expired(take mb, code) = replace(mut c.link, Disconnected(None, close_code)) {
+            c.link = Disconnected(take mb, code)
+        }
+    }
     let token = if expired {
         credential.refused(mut c.auth)
     } else {
         credential.current(mut c.auth)
     }
-        ?=> |_| Unbound(c.last_close_code)
+        ?=> |_| Unbound(close_code)
     Ok(take token)
 }
 
@@ -1578,15 +1612,24 @@ pub fn client_handshake_failed(
     if welcomed {
         let _ = credential.welcomed(mut c.auth)
     }
-    c.last_close_code = close_code
     let refresh = match err {
         Transport(
             _,
         ) if (!welcomed && close_code == Some(1008u16)) || close_code == Some(4401u16) => true,
         _ => false,
     }
-    if refresh {
-        c.expired = true
+    let (was_expired, take mb) = match replace(mut c.link, Disconnected(None, close_code)) {
+        Disconnected(take mb, _) => (false, take mb),
+        Expired(take mb, _) => (true, take mb),
+        Connected(take conn, take noting, _) => {
+            c.link = Connected(take conn, take noting, close_code)
+            return (open_error(take err, close_code), refresh)
+        },
+    }
+    c.link = if refresh || was_expired {
+        Expired(take mb, close_code)
+    } else {
+        Disconnected(take mb, close_code)
     }
     (open_error(take err, close_code), refresh)
 }
@@ -1596,7 +1639,8 @@ pub fn client_attach(
     take handshaked: wire_client.Handshaked,
     take destination: wire_client.Destination,
 ) -> Result[bool, CallError] waits {
-    c.last_close_code = wire_client.handshaked_close_code(handshaked)
+    let close_code = wire_client.handshaked_close_code(handshaked)
+    set_link_close_code(mut c.link, close_code)
     let _ = credential.welcomed(mut c.auth) ?=> |_| Unbound(None)
     let next_caller = wire_client.handshaked_caller(handshaked)
     if !credential.accepts(mut c.auth, clone(next_caller)) {
@@ -1610,15 +1654,31 @@ pub fn client_attach(
             wire_client.Note(to: channel.sender(note.to), value: note.value),
         )
     }
-    c.noting = Some(take noting)
-    let conn = wire_client.attach_handshaked(
+    let (was_expired, mut mailbox) = match replace(mut c.link, Disconnected(None, close_code)) {
+        Disconnected(take mb, _) => (false, take mb),
+        Expired(take mb, _) => (true, take mb),
+        Connected(take old, _, _) => {
+            let _ = wire_client.close(take old)
+            (false, None)
+        },
+    }
+    let conn = match wire_client.attach_handshaked(
         c.tasks,
         take handshaked,
         destination,
-        mut c.mailbox,
+        mut mailbox,
         Some(take notes),
-    )
-        ?=> |e| open_error(Transport(e), c.last_close_code)
+    ) {
+        Ok(take conn) => take conn,
+        Error(take e) => {
+            c.link = if was_expired {
+                Expired(take mailbox, close_code)
+            } else {
+                Disconnected(take mailbox, close_code)
+            }
+            return Error(open_error(Transport(take e), close_code))
+        },
+    }
     c.destination = ResolvedDestination(take destination)
     let had_caller = c.caller.issuer != 0u8
     let moved = had_caller && conn.caller != c.caller
@@ -1630,17 +1690,18 @@ pub fn client_attach(
     c.window = cell.get(conn.window)
     c.demand = wire_client.IDLE_WINDOW
     c.next_local = 0u64
-    c.conn = Some(take conn)
+    c.link = Connected(take conn, take noting, close_code)
     Ok(moved)
 }
 
 pub fn client_disconnect(mut c: Client) -> Option[u16] waits {
-    let Some(take conn) = replace(mut c.conn, None) else {
-        return c.last_close_code
+    if !client_connected(c) {
+        return last_close_code(c)
+    }
+    let Connected(take conn, _, _) = replace(mut c.link, Disconnected(None, None)) else {
+        return last_close_code(c)
     }
     let code = wire_client.shut_code(conn)
-    c.last_close_code = code
-    c.expired = code == Some(4401u16)
     let wire_client.Conn(
         from: take inbox,
         reading: take reader,
@@ -1650,7 +1711,12 @@ pub fn client_disconnect(mut c: Client) -> Option[u16] waits {
     let _ = task.cancel_join(take reader)
     let _ = task.cancel_join(take writer)
     while let Ok(_) = channel.try_receive(inbox) {}
-    c.mailbox = Some((channel.sender(c.sig), take inbox))
+    let mailbox = Some((channel.sender(c.sig), take inbox))
+    c.link = if code == Some(4401u16) {
+        Expired(take mailbox, code)
+    } else {
+        Disconnected(take mailbox, code)
+    }
     code
 }
 
@@ -1663,10 +1729,9 @@ pub fn client_write_frame(mut c: Client, take f: runner.Frame) -> Result[(), Cal
 }
 
 pub fn client_connected(c: Client) -> bool noalloc {
-    if let Some(_) = c.conn {
-        true
-    } else {
-        false
+    match view c.link {
+        Connected(_, _, _) => true,
+        _ => false,
     }
 }
 
@@ -1683,9 +1748,9 @@ pub fn client_set_bookmark(mut c: Client, pos: Option[store.Position]) noalloc {
 }
 
 pub fn client_position_for(c: Client, version: u64) -> Option[store.Position] {
-    match view c.conn {
-        Some(conn) => Some(wire_client.position(conn, version)),
-        None => None,
+    match view c.link {
+        Connected(conn, _, _) => Some(wire_client.position(conn, version)),
+        _ => None,
     }
 }
 
@@ -1694,8 +1759,8 @@ pub fn client_mint_stream(c: Client) -> store.StreamId {
 }
 
 pub fn client_close(take c: Client) waits {
-    let Client(conn: take connection, auth: take auth, ..) = take c
-    if let Some(take conn) = take connection {
+    let Client(link: take link, auth: take auth, ..) = take c
+    if let Connected(take conn, _, _) = take link {
         let _ = wire_client.close(take conn)
     }
     credential.close_session(take auth)

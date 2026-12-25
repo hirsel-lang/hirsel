@@ -174,6 +174,7 @@ type Route {
 type Subscriptions {
     observer: Option[Box[HistoryObserver]],
     by_session: SeatTable[u64, SeatTable[u32, Sub]],
+    session_charges: Map[u64, u64],
     views: SeatTable[Arc[ViewKey], u64],
     indexed: SeatTable[u64, Box[SharedView]],
     root: Option[Box[Route]],
@@ -188,6 +189,7 @@ fn subscriptions() -> Subscriptions {
     Subscriptions(
         observer: None,
         by_session: seat_table(),
+        session_charges: map.new(),
         views: seat_table(),
         indexed: seat_table(),
         root: None,
@@ -196,6 +198,39 @@ fn subscriptions() -> Subscriptions {
         serial: 0u64,
         progress: queue_book(),
     )
+}
+
+fn session_charge_total(subs: Subscriptions, who: u64) -> u64 {
+    if option.is_none(seat_position(subs.by_session, who)) {
+        return 0u64
+    }
+    option.unwrap_or(option.copied(map.get(subs.session_charges, who)), 0u64)
+}
+
+fn session_charge_without(subs: Subscriptions, who: u64, sub_charge: u64) -> u64 {
+    int.saturating_sub(session_charge_total(subs, who), sub_charge)
+}
+
+fn adjust_session_charge(mut subs: Subscriptions, who: u64, old_charge: u64, new_charge: u64) {
+    if old_charge == new_charge {
+        return
+    }
+    let total = option.unwrap_or(option.copied(map.get(subs.session_charges, who)), 0u64)
+    let next = int.saturating_add(int.saturating_sub(total, old_charge), new_charge)
+    map.insert(mut subs.session_charges, who, next)
+}
+
+fn prune_session_charges(mut subs: Subscriptions) {
+    if map.len(subs.session_charges) <= 2u64 * list.len(subs.by_session.rows) + 64u64 {
+        return
+    }
+    let mut kept: Map[u64, u64] = map.new()
+    for (who, charge) in subs.session_charges {
+        if option.is_some(seat_position(subs.by_session, who)) {
+            map.insert(mut kept, who, charge)
+        }
+    }
+    subs.session_charges = take kept
 }
 
 fn route_before(a: RouteKey, b: RouteKey) -> bool {
@@ -491,15 +526,23 @@ fn sub_at(subs: Subscriptions, who: u64, sub: u32) -> Option[View[Sub]] in subs 
 }
 
 fn put_sub(mut subs: Subscriptions, id: SubId, take value: Sub) -> Result[(), Capacity] {
-    if option.is_none(seat_position(subs.by_session, id.who)) {
+    let new_charge = value.charge
+    let fresh_session = option.is_none(seat_position(subs.by_session, id.who))
+    if fresh_session {
         seat_store(mut subs.by_session, id.who, seat_table())
+        map.insert(mut subs.session_charges, id.who, 0u64)
+        prune_session_charges(mut subs)
     }
     let mut incoming = Some(take value)
+    let mut old_charge = 0u64
     let inserted = option
         .unwrap(seat_change(
         mut subs.by_session,
         id.who,
         scoped fn(mut group: SeatTable[u32, Sub]) -> Result[(), Capacity] {
+            if let Some(existing) = seat_value(group, id.sub) {
+                old_charge = existing.charge
+            }
             let pending_sub = option.unwrap(replace(mut incoming, None))
             Ok(seat_store(mut group, id.sub, take pending_sub))
         },
@@ -507,7 +550,10 @@ fn put_sub(mut subs: Subscriptions, id: SubId, take value: Sub) -> Result[(), Ca
     if let Error(_) = inserted {
         if list.len(option.unwrap(seat_value(subs.by_session, id.who)).rows) == 0u64 {
             let _ = seat_remove(mut subs.by_session, id.who)
+            let _ = map.remove(mut subs.session_charges, id.who)
         }
+    } else {
+        adjust_session_charge(mut subs, id.who, old_charge, new_charge)
     }
     inserted
 }
@@ -527,8 +573,12 @@ fn remove_sub(mut subs: Subscriptions, who: u64, sub: u32) -> Option[Sub] {
     }
     if empty {
         let _ = seat_remove(mut subs.by_session, who)
+        let _ = map.remove(mut subs.session_charges, who)
     }
     if let Some(previous) = view removed {
+        if !empty {
+            adjust_session_charge(mut subs, who, previous.charge, 0u64)
+        }
         leave_view(mut subs, previous.routes, previous.serial, previous.live)
     }
     take removed

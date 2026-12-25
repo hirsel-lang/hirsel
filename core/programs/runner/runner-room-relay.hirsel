@@ -163,18 +163,23 @@ type RoomPeer: send {
     seat: u32
 }
 
+type HubMark: send {
+    told: u32,
+    changed: u8,
+}
+
 // A roster's seats are `public` Join seats followed by the private Spoke seats.
 // Every membership is told the public seats; only a Join member is also told the
 // private ones. A Join member keeps its told and changed marks for the private
-// seats here, in the strip of its public seat (`hub_told[seat * spokes + i]`), so
+// seats here, in the strip of its public seat (`hub_marks[seat * spokes + i]`), so
 // a membership's own marks never depend on the private seat count.
 type RoomRoster {
     key: RoomKey,
     peers: List[Option[RoomPeer]],
     selected: List[Option[u32]],
     public: u64,
-    hub_told: List[u32],
-    hub_changed: List[u8],
+    hub_marks: List[HubMark],
+    hub_changed_counts: List[u32],
     incarnation: Inline[u8, 16],
     revision: u64,
     private_changes: u64,
@@ -208,7 +213,9 @@ fn room_told(roster: RoomRoster, member: RoomMember, hub: Option[u64], at: u64) 
         return member.told[at]
     }
     match hub {
-        Some(room_seat) => roster.hub_told[room_seat * room_spokes(roster) + at - roster.public],
+        Some(
+            room_seat,
+        ) => roster.hub_marks[room_seat * room_spokes(roster) + at - roster.public].told,
         None => 0u32,
     }
 }
@@ -218,7 +225,9 @@ fn room_changed(roster: RoomRoster, member: RoomMember, hub: Option[u64], at: u6
         return member.changed[at]
     }
     match hub {
-        Some(room_seat) => roster.hub_changed[room_seat * room_spokes(roster) + at - roster.public],
+        Some(
+            room_seat,
+        ) => roster.hub_marks[room_seat * room_spokes(roster) + at - roster.public].changed,
         None => 0u8,
     }
 }
@@ -418,7 +427,7 @@ fn checked_room_roster(args: u64, peers: u64, spokes: u64) -> Result[u64, (u64, 
     }
     let seats = peers + spokes
     let strips = peers * spokes
-    let width = bytes[u32]
+    let width = bytes[HubMark]
     let max_strip = (int.U64_MAX - 7u64) / width
     if strips > max_strip {
         return Error((strips, max_strip))
@@ -430,7 +439,7 @@ fn checked_room_roster(args: u64, peers: u64, spokes: u64) -> Result[u64, (u64, 
         option.unwrap(charge.seq(bytes[Option[RoomPeer]], seats)),
         option.unwrap(charge.seq(bytes[Option[u32]], seats)),
         option.unwrap(charge.seq(width, strips)),
-        option.unwrap(charge.seq(bytes[u8], strips)),
+        option.unwrap(charge.seq(bytes[u32], peers)),
     ] {
         let Some(next) = int.checked_add(total, term) else {
             return Error((term, int.U64_MAX - total))
@@ -474,10 +483,10 @@ fn make_room_roster(
     }
     let mut selected: List[Option[u32]] = list.with_capacity(seats)
     list.fill(mut selected, seats, None)
-    let mut hub_told: List[u32] = list.with_capacity(peers * spokes)
-    list.fill(mut hub_told, peers * spokes, 0u32)
-    let mut hub_changed: List[u8] = list.with_capacity(peers * spokes)
-    list.fill(mut hub_changed, peers * spokes, 0u8)
+    let mut hub_marks: List[HubMark] = list.with_capacity(peers * spokes)
+    list.fill(mut hub_marks, peers * spokes, HubMark(told: 0u32, changed: 0u8))
+    let mut hub_changed_counts: List[u32] = list.with_capacity(peers)
+    list.fill(mut hub_changed_counts, peers, 0u32)
     let index = list.len(relay.rooms)
     let incarnation = draw_room_incarnation(relay.random)
     map.insert(mut relay.room_at, clone(key), index)
@@ -488,8 +497,8 @@ fn make_room_roster(
             peers: take members,
             selected: take selected,
             public: peers,
-            hub_told: take hub_told,
-            hub_changed: take hub_changed,
+            hub_marks: take hub_marks,
+            hub_changed_counts: take hub_changed_counts,
             incarnation,
             revision: 1u64,
             private_changes: 0u64,
@@ -575,7 +584,10 @@ fn room_mark_seat(mut relay: RoomRelay, id: RoomSession, at: u64, peer_index: u6
         scoped fn(mut desk: Box[RoomDesk]) {
             if let Some(take box_seat) = list.set(mut desk.seats, at, None) {
                 let mut room_seat = take box_seat
-                room_seat.member.changed[peer_index] = ROOM_STATE_PENDING
+                if room_seat.member.changed[peer_index] == 0u8 {
+                    room_seat.member.changed[peer_index] = ROOM_STATE_PENDING
+                    room_seat.member.changed_count += 1u32
+                }
                 let _ = list.set(mut desk.seats, at, Some(take room_seat))
                 marked = room_desk_mark(mut desk)
             }
@@ -589,9 +601,11 @@ fn room_mark_changed(mut relay: RoomRelay, room_index: u64, peer_index: u64) {
     if peer_index >= public {
         let spokes = room_spokes(relay.rooms[room_index])
         for hub in 0 .. public {
-            relay.rooms[room_index].hub_changed[
-                hub * spokes + peer_index - public
-            ] = ROOM_STATE_PENDING
+            let idx = hub * spokes + peer_index - public
+            if relay.rooms[room_index].hub_marks[idx].changed == 0u8 {
+                relay.rooms[room_index].hub_marks[idx].changed = ROOM_STATE_PENDING
+                relay.rooms[room_index].hub_changed_counts[hub] += 1u32
+            }
             if let Some(peer) = relay.rooms[room_index].peers[hub] {
                 room_desk_due(mut relay, peer.session)
             }
@@ -614,19 +628,56 @@ fn room_mark_changed(mut relay: RoomRelay, room_index: u64, peer_index: u64) {
 
 fn room_reconcile_seat(mut relay: RoomRelay, rounds: Latest[RoundAt], id: RoomSession, index: u32) {
     let at: u64 = int.widen(index)
-    let (funded, applied, admission, peer_index) = {
+    let (
+        funded,
+        applied,
+        admission,
+        peer_index,
+        stamp,
+    ): (Option[RoomGrant], RoomGrant, u64, Option[u64], Option[(u64, u64)]) = {
         let Some(desk) = map.get(relay.desks, id) else {
             return
         }
         let Some(room_seat) = desk.seats[at] else {
             return
         }
-        (
-            room_grant_at(rounds, desk.grants, room_seat.member.sub),
-            room_seat.member.grant,
-            room_seat.member.admission,
-            room_seat.roster_slot,
-        )
+        let round_now = latest.read(rounds).at
+        if round_now == ROUND_HALTED {
+            let stamp = Some((ROUND_HALTED, 0u64))
+            if room_seat.member.reconciled == stamp {
+                return
+            }
+            (None, room_seat.member.grant, room_seat.member.admission, room_seat.roster_slot, stamp)
+        } else {
+            let seq_now = latest.read(desk.grants).seq
+            if seq_now != 0u64
+                && room_seat.member.reconciled == Some((round_now, seq_now))
+                && latest.read(rounds).at == round_now {
+                return
+            }
+            match read_room_grants(rounds, desk.grants) {
+                Some(
+                    (grants, committed),
+                ) => (
+                    selected_room_grant(grants, committed, room_seat.member.sub),
+                    room_seat.member.grant,
+                    room_seat.member.admission,
+                    room_seat.roster_slot,
+                    if grants.seq != 0u64 {
+                        Some((committed, grants.seq))
+                    } else {
+                        None
+                    },
+                ),
+                None => (
+                    None,
+                    room_seat.member.grant,
+                    room_seat.member.admission,
+                    room_seat.roster_slot,
+                    Some((ROUND_HALTED, 0u64)),
+                ),
+            }
+        }
     }
     let next = match funded {
         Some(entry) if entry.instance == applied.instance => entry,
@@ -639,6 +690,18 @@ fn room_reconcile_seat(mut relay: RoomRelay, rounds: Latest[RoundAt], id: RoomSe
         ),
     }
     if next == applied {
+        let _ = map.update(
+            mut relay.desks,
+            id,
+            scoped fn(mut held: Box[RoomDesk]) {
+                let Some(take opaque_seat) = list.set(mut held.seats, at, None) else {
+                    return
+                }
+                let mut member_seat = take opaque_seat
+                member_seat.member.reconciled = stamp
+                let _ = list.set(mut held.seats, at, Some(take member_seat))
+            },
+        )
         return
     }
     let same = same_room_membership(applied, next)
@@ -668,6 +731,7 @@ fn room_reconcile_seat(mut relay: RoomRelay, rounds: Latest[RoundAt], id: RoomSe
                 room_update_state(mut member_seat.member, None)
             }
             member_seat.member.grant = next
+            member_seat.member.reconciled = stamp
             let _ = list.set(mut held.seats, at, Some(take member_seat))
             marked = room_desk_mark(mut held)
         },
@@ -759,9 +823,11 @@ fn room_admit_seat(mut relay: RoomRelay, id: RoomSession, index: u32) -> bool {
         if peer_index < relay.rooms[room_index].public {
             let strip = room_spokes(relay.rooms[room_index])
             for i in peer_index * strip .. (peer_index + 1u64) * strip {
-                relay.rooms[room_index].hub_told[i] = 0u32
-                relay.rooms[room_index].hub_changed[i] = ROOM_STATE_PENDING
+                relay.rooms[room_index].hub_marks[
+                    i
+                ] = HubMark(told: 0u32, changed: ROOM_STATE_PENDING)
             }
+            relay.rooms[room_index].hub_changed_counts[peer_index] = int.narrow(strip)
         }
         let _ = list.set(
             mut relay.rooms[room_index].peers,

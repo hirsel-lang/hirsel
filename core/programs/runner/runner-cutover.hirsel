@@ -397,16 +397,28 @@ pub type StoreControl: codec + send {
     opening_generation: Inline[u8, 32]
 }
 
+type ControlPause = CutPause(Bytes, u64) | RowPause(Bytes, u64)
+
+type ControlStaging =
+    StagingIdle
+    | StagingExported(store.Exported)
+    | StagingImported(store.Exported, (Bytes, Settlement), (Bytes, Inline[u8, 32]))
+    | StagingCutting(Bytes, Inline[u8, 32])
+
 type ControlHead {
     db: store.Db,
     activation: u64,
     binding: Bytes,
     retention: Option[RetentionDelivery],
-    exported: Option[store.Exported],
-    approval: Option[(Bytes, Settlement)],
-    imported_binding: Option[(Bytes, Inline[u8, 32])],
-    row_pause: bool,
-    pause: Option[(Bytes, u64)]
+    staging: ControlStaging,
+    pause: Option[ControlPause]
+}
+
+fn control_row_paused(pause: Option[ControlPause]) -> bool noalloc {
+    match pause {
+        Some(RowPause(_, _)) => true,
+        _ => false,
+    }
 }
 
 fn control_ready(
@@ -470,17 +482,15 @@ fn control_export(
     now: u64,
 ) -> Result[store.Exported, store.DeployError] waits {
     if retry {
-        if head.row_pause {
-            return Error(AttemptBusy)
-        }
         let deadline: u64 = match view head.pause {
-            Some(active) => active.1,
+            Some(RowPause(_, _)) => return Error(AttemptBusy),
+            Some(CutPause(_, until)) => until,
             None => return Error(Expired),
         }
         if now >= deadline {
             return Error(Expired)
         }
-        head.pause = Some((clone(attempt), deadline))
+        head.pause = Some(CutPause(clone(attempt), deadline))
     } else if option.is_some(head.pause) {
         return Error(AttemptBusy)
     }
@@ -501,22 +511,30 @@ fn control_import(
     digest: Bytes,
     fates: Bytes,
 ) -> Result[(Bytes, ImportedMigration), store.DeployError] waits {
-    let Some(exported) = view head.exported else {
-        return Error(ExportMismatch)
+    let (take checked, take image, take approved, take migration) = match view head.staging {
+        StagingExported(exported)
+            | StagingImported(
+                exported,
+                _,
+                _,
+            ) => checked_host_import(exported, description, release, digest, fates)?,
+        StagingIdle | StagingCutting(_, _) => return Error(ExportMismatch),
     }
-    let (
-        take checked,
-        take image,
-        take approved,
-        take migration,
-    ) = checked_host_import(exported, description, release, digest, fates)?
     let target_binding = target_binding_of(description)?
     let reserved = reserve_host_import(mut head.db, take checked, image, approved)?
     let built = store.import_trees(take reserved)?
     let hash = keep_host_import(mut head.db, take built)?
     let wire_hash = import_hash(hash)
-    head.approval = Some((take image, take approved))
-    head.imported_binding = Some((clone(wire_hash), target_binding))
+    let kept_exported = match replace(mut head.staging, StagingIdle) {
+        StagingExported(take e) | StagingImported(take e, _, _) => take e,
+        StagingIdle | StagingCutting(_, _) => return Error(ExportMismatch),
+    }
+    head
+        .staging = StagingImported(
+        take kept_exported,
+        (take image, take approved),
+        (clone(wire_hash), target_binding),
+    )
     Ok((take wire_hash, take migration))
 }
 
@@ -526,15 +544,41 @@ fn control_rows(
     clock: Clock,
     body: Bytes,
 ) -> Result[HostReply, store.DeployError] waits {
-    if let Some(mut found) = head.exported {
-        match decode_row_command(body) {
+    let command = decode_row_command(body)
+    match head.staging {
+        StagingExported(mut found) => match take command {
             Some(AdvanceRows(ms)) if option.is_none(head.pause) => {
                 let advanced = store.advance_export(mut head.db, scratch, found.stamp.attempt)?
                 if let Some(limit_ms) = ms {
                     if let Tail(_) = advanced {
-                        head.row_pause = true
                         head
-                            .pause = Some((
+                            .pause = Some(RowPause(
+                            clone(found.stamp.attempt),
+                            std.clock.deadline_after_ms(host.mono_ns(clock), limit_ms),
+                        ))
+                    }
+                }
+                copy_row_advance(mut found, take advanced)
+            },
+            Some(ApplyRows) => Error(ExportMismatch),
+            Some(ResumeRows) if control_row_paused(head.pause) => {
+                head.pause = None
+                Ok(row_reply(RowsResumed))
+            },
+            Some(ResetRows) => {
+                store.release_export(mut head.db, found.stamp.attempt)
+                head.pause = None
+                Ok(row_reply(RowsReset))
+            },
+            _ => Error(ImportMalformed),
+        },
+        StagingImported(mut found, (image, approved), _) => match take command {
+            Some(AdvanceRows(ms)) if option.is_none(head.pause) => {
+                let advanced = store.advance_export(mut head.db, scratch, found.stamp.attempt)?
+                if let Some(limit_ms) = ms {
+                    if let Tail(_) = advanced {
+                        head
+                            .pause = Some(RowPause(
                             clone(found.stamp.attempt),
                             std.clock.deadline_after_ms(host.mono_ns(clock), limit_ms),
                         ))
@@ -543,9 +587,6 @@ fn control_rows(
                 copy_row_advance(mut found, take advanced)
             },
             Some(ApplyRows) => {
-                let Some((image, approved)) = view head.approval else {
-                    return Error(ExportMismatch)
-                }
                 apply_row_round(
                     mut head.db,
                     found.stamp.attempt,
@@ -555,21 +596,18 @@ fn control_rows(
                 )?
                 Ok(row_reply(RowsApplied))
             },
-            Some(ResumeRows) if head.row_pause => {
+            Some(ResumeRows) if control_row_paused(head.pause) => {
                 head.pause = None
-                head.row_pause = false
                 Ok(row_reply(RowsResumed))
             },
             Some(ResetRows) => {
                 store.release_export(mut head.db, found.stamp.attempt)
                 head.pause = None
-                head.row_pause = false
                 Ok(row_reply(RowsReset))
             },
             _ => Error(ImportMalformed),
-        }
-    } else {
-        Error(ExportMismatch)
+        },
+        StagingIdle | StagingCutting(_, _) => Error(ExportMismatch),
     }
 }
 
@@ -581,20 +619,35 @@ fn control_cut(
     retry: bool,
     retention: Option[RetentionDelivery],
 ) -> Result[(u64, bool), store.DeployError] waits {
-    let until = match view head.pause {
-        Some((active, original)) if retry && active == attempt => original,
-        None if !retry => deadline,
+    let (until, was_row_pause) = match view head.pause {
+        Some(RowPause(active, original)) if retry && active == attempt => (original, true),
+        Some(CutPause(active, original)) if retry && active == attempt => (original, false),
+        None if !retry => (deadline, false),
         _ => return Error(ExportMismatch),
     }
     let Some(take request) = host_cut_request(attempt, digest, until) else {
         return Error(ExportMismatch)
     }
-    let _ = replace(mut head.exported, None)
-    head.pause = Some((clone(attempt), until))
-    let target_binding = match view head.imported_binding {
-        Some((kept_hash, binding)) if kept_hash == digest => Some(binding),
-        _ => None,
+    let target_binding = match replace(mut head.staging, StagingIdle) {
+        StagingImported(_, _, (take kept_hash, binding))
+            | StagingCutting(take kept_hash, binding) => {
+            let matched = if kept_hash == digest {
+                Some(binding)
+            } else {
+                None
+            }
+            head.staging = StagingCutting(take kept_hash, binding)
+            matched
+        },
+        StagingIdle | StagingExported(_) => None,
     }
+    head.pause = Some(
+        if was_row_pause {
+            RowPause(clone(attempt), until)
+        } else {
+            CutPause(clone(attempt), until)
+        },
+    )
     let effective_retention = match retention {
         Some(delivered) => Some(clone(delivered)),
         None => clone(head.retention),
@@ -610,8 +663,7 @@ fn control_cut(
         },
     )
     if let Error(Drift) = committed {
-        if head.row_pause {
-            head.row_pause = false
+        if was_row_pause {
             head.pause = None
             store.release_export(mut head.db, attempt)
         }
@@ -793,10 +845,7 @@ pub fn serve_store_control(
         } else {
             None
         },
-        exported: None,
-        approval: None,
-        imported_binding: None,
-        row_pause: false,
+        staging: StagingIdle,
         pause: None,
     )
     if send(opened) {
@@ -811,8 +860,7 @@ pub fn serve_store_control(
                     Ok(take found) => {
                         let stamp = found.stamp.head
                         let name = string.from(found.name)
-                        head.exported = Some(take found)
-                        head.imported_binding = None
+                        head.staging = StagingExported(take found)
                         PlaceExported(stamp, take name)
                     },
                     Error(why) => PlaceRefused(host_refusal(why)),
@@ -854,10 +902,18 @@ pub fn serve_store_control(
                     )),
                 ),
                 HostAbort(attempt, prior) => {
-                    let matched = match view head.exported {
-                        Some(held) => abort_matches(held.stamp.attempt, attempt, prior),
-                        None => match view head.pause {
-                            Some((active, _)) => abort_matches(active, attempt, prior),
+                    let matched = match view head.staging {
+                        StagingExported(held)
+                            | StagingImported(
+                                held,
+                                _,
+                                _,
+                            ) => abort_matches(held.stamp.attempt, attempt, prior),
+                        StagingIdle | StagingCutting(_, _) => match view head.pause {
+                            Some(CutPause(active, _))
+                                | Some(
+                                    RowPause(active, _),
+                                ) => abort_matches(active, attempt, prior),
                             None => true,
                         },
                     }
