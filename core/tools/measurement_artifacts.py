@@ -7,9 +7,7 @@ import os
 from pathlib import Path
 import platform
 import re
-import shlex
 import shutil
-import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -101,36 +99,12 @@ def check(path, recorded):
     path = Path(path).absolute()
     wanted = {Path(recorded['compiler']).absolute(): recorded['compiler_sha256'],
               Path(recorded['runtime']).absolute(): recorded['runtime_archive_sha256']}.get(path)
-    if wanted is None and 'allocation_runtime' in recorded:
-        if path == Path(recorded['allocation_runtime']).absolute():
-            wanted = recorded['allocation_runtime_sha256']
     if wanted is None:
         raise ValueError(f'{path} is not a pinned path of this identity; execute only its compiler or runtime')
     actual = sha256(path)
     if actual != wanted:
         raise ValueError(f'{path} hashes to {actual}, the recorded identity is {wanted}')
     return actual
-
-
-def allocation_linker(cc, directory):
-    support = directory / 'allocation_count.o'
-    subprocess.run([cc, '-c', '-O2', '-Wall', '-Wextra', '-Werror',
-                    ROOT / 'core/tools/measurement_allocation_count.c', '-o', support], check=True)
-    wrapper = directory / 'allocation-cc'
-    wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(str(cc)) + ' "$@" '
-                       + shlex.quote(str(support)) + ' -Wl,--wrap=write\n')
-    wrapper.chmod(0o755)
-    return wrapper
-
-
-def phase_allocations(stderr):
-    counts = re.findall(r'^BENCH_ALLOCATIONS (READY|DONE) (\d+)$', stderr, re.M)
-    if [phase for phase, _ in counts] != ['READY', 'DONE']:
-        raise ValueError('expected one allocation count at READY and one at DONE')
-    start, end = (int(value) for _, value in counts)
-    if end < start:
-        raise ValueError('allocation count went backwards')
-    return end - start
 
 
 def main():
@@ -140,9 +114,6 @@ def main():
     p.add_argument('--compiler-profile', choices=['release', 'checked', 'unknown'])
     p.add_argument('--runtime-profile', choices=['ordinary-release', 'checked', 'unknown'])
     p.add_argument('--diagnostic', action='store_true')
-    p.add_argument('--allocation-runtime', type=Path, help='separate allocation-counting archive')
-    p.add_argument('--allocation-counter', action='store_true',
-                   help='also pin the allocation-counting archive supplied with --allocation-runtime')
     p.add_argument('--check', type=Path, metavar='PATH',
                    help='re-hash PATH and fail unless it matches --identity; call right before each batch')
     p.add_argument('--identity', type=Path, metavar='JSON', help='an earlier output of this tool, for --check')
@@ -150,8 +121,6 @@ def main():
     if bool(args.check) != bool(args.identity):
         p.error('--check and --identity go together')
     if args.check:
-        if args.allocation_counter or args.allocation_runtime:
-            p.error('allocation options cannot be combined with --check')
         try:
             print(f'ok {check(args.check, json.loads(args.identity.read_text()))} {args.check}')
         except (OSError, ValueError, KeyError) as error:
@@ -178,13 +147,7 @@ def main():
                       compiler_source=str(args.compiler.absolute()), runtime_source=str(args.runtime.absolute()),
                       pins=str(ROOT / PINS), compiler_target='hirsel',
                       runtime_archive_target=str(RUNTIME), target=PLATFORM)
-        if args.allocation_counter or args.allocation_runtime:
-            source = args.allocation_runtime or args.compiler.parent / 'lib/libhirsel_core_rt_allocation_count.a'
-            if source.samefile(args.runtime) or sha256(source) == result['runtime_archive_sha256']:
-                p.error('allocation counting requires a separate instrumented runtime')
-            archive, digest = pin(source, 'runtime', 'libhirsel_core_rt-allocation-count', '.a', 0o444)
-            result.update(allocation_runtime=str(archive), allocation_runtime_sha256=digest)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError) as error:
         p.error(str(error))
     print(json.dumps(result, indent=2))
     return 0

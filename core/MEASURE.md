@@ -126,18 +126,6 @@ capped uses its process-limit fallback, the tree peak stays missing; do not fabr
 one. Logical charges, allocated bytes and retained slack are different metrics; future
 runtime lanes report their curves separately from these physical-memory baselines.
 
-For Store phase allocation counts, supply the instrumented archive with
-`measurement_artifacts.py --allocation-runtime PATH` or use `--allocation-counter`
-when the kit provides `lib/libhirsel_core_rt_allocation_count.a`, then
-prepare the disk arm of `core/tools/store_bench` with that archive as `--runtime` and the
-allocation linker driver as `--cc`; it builds `hirsel-<profile>-allocations`.
-Use `--workload migrate` for the 100,000-row table
-migration. The separate archive counts successful task-heap block allocations,
-new region backing chunks, and standalone Rust allocator calls including
-reallocations across all runtime threads. Each sample subtracts the count at
-READY from the count at DONE. Use the shipping archive for instruction, time,
-and RSS measurements.
-
 ## Reproduction and reporting
 
 The sampler lives beside the twins and their frozen workspace in hirsel-benchmarks. The evidence directory must be new and outside both

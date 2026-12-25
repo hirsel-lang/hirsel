@@ -50,20 +50,6 @@ def uses_shield(paths, force=False):
     return local_host() and (force or any(Path(path).resolve() in (REGIMES, BOARD) for path in paths))
 
 
-def measurement_affinity(*paths, force=False):
-    affinity = os.sched_getaffinity(0)
-    # CPU validation can run while a different holder has confined this
-    # process. The actual pin happens in the system scope after acquisition.
-    if uses_shield(paths, force) and not in_timing_slice():
-        try:
-            masks = json.loads(STATE.read_text())
-        except FileNotFoundError:
-            pass
-        else:
-            affinity |= RESERVED | set(masks.get("also", ()))
-    return affinity
-
-
 def cgroup():
     for line in Path("/proc/self/cgroup").read_text().splitlines():
         if line.startswith("0::/"):
