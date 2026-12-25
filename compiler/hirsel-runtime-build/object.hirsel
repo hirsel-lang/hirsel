@@ -37,13 +37,54 @@ fn align8(mut out: Bytes) {
     }
 }
 
-// A strong override can move the public symbol, never the weak body or its unwind row.
-fn frame_reference(mut out: Bytes, first: u64, index: u64, def: Definition) {
-    if def.weak {
-        list.put_word_le(mut out, int.narrow::[u64, u32](first - 1))
-        list.put_word_le(mut out, def.start)
+fn symbol_bucket(sym: Symbol) -> u8 {
+    match sym.kind {
+        Defined(linkage: Local, body: GlobalData, ..) => 0,
+        Defined(linkage: Local, body: Function(..), ..) => 1,
+        Defined(linkage: Public(..), body: GlobalData, ..) => 2,
+        Defined(linkage: Public(..), body: Function(..), ..) => 3,
+        Imported(_) => 4,
+    }
+}
+
+fn symbol_order(symbols: List[Symbol], base: u64) -> (List[u64], List[u64], u64, u64) {
+    let mut order: List[u64] = []
+    let mut emitted: List[u64] = []
+    list.fill(mut emitted, list.len(symbols), 0)
+    let mut local_count = 0u64
+    let mut defined_count = 0u64
+    for bucket in 0u8 .. 5u8 {
+        for i in 0u64 .. list.len(symbols) {
+            if symbol_bucket(symbols[i]) == bucket {
+                emitted[i] = base + list.len(order)
+                list.push(mut order, i)
+                if bucket < 2 {
+                    local_count += 1
+                }
+                if bucket < 4 {
+                    defined_count += 1
+                }
+            }
+        }
+    }
+    (take order, take emitted, local_count, defined_count)
+}
+
+fn is_weak(linkage: Linkage) -> bool {
+    if let Public(weak: true, ..) = linkage {
+        true
     } else {
-        list.put_word_le(mut out, int.narrow::[u64, u32](first + index))
+        false
+    }
+}
+
+// A strong override can move the public symbol, never the weak body or its unwind row.
+fn frame_reference(mut out: Bytes, text_sym: u64, sym_idx: u64, start: u64, weak: bool) {
+    if weak {
+        list.put_word_le(mut out, int.narrow::[u64, u32](text_sym))
+        list.put_word_le(mut out, start)
+    } else {
+        list.put_word_le(mut out, int.narrow::[u64, u32](sym_idx))
         list.put_word_le(mut out, 0u64)
     }
 }
@@ -90,12 +131,13 @@ fn elf(image: Image) -> Bytes {
         2u64
     }
     let mut defs = 1 + tls
-    for def in image.defs {
-        if def.weak && !def.object {
+    for item in image.symbols {
+        if let Defined(linkage: Public(weak: true, ..), body: Function(..), ..) = item.kind {
             defs += 1
             break
         }
     }
+    let (order, emitted, local_count, _) = symbol_order(image.symbols, defs)
     list.set_word_le(mut out, 60, int.narrow::[u64, u16](8 + extra + tls))
     list.set_word_le(mut out, 62, 4u16)
     list.append(mut out, image.code)
@@ -103,78 +145,85 @@ fn elf(image: Image) -> Bytes {
     let reloc = list.len(out)
     for r in image.calls {
         list.put_word_le(mut out, r.at)
-        list.put_word_le(
-            mut out,
-            if image.arm {
-                arm_relocation(r.kind)
-            } else {
-                r.kind
+        let wire: u32 = match r.kind {
+            X86Pc32 => 2,
+            X86Plt32 => 4,
+            X86GotPcRel => 9,
+            X86Tpoff32 => 23,
+            ArmBranch26 => 283,
+            ArmPage21 => 275,
+            ArmPageOff12 => 277,
+            ArmGotPage21 => 311,
+            ArmGotPageOff12 => 312,
+            ArmTlsLeHi12 => 549,
+            ArmTlsLeLo12 => 551,
+            ArmTlvpPage21 | ArmTlvpPageOff12 => 0,
+        }
+        list.put_word_le(mut out, wire)
+        match r.target {
+            TlsContext => {
+                list.put_word_le(mut out, 1u32)
+                list.put_word_le(mut out, 0i64)
             },
-        )
-        if r.kind == 23 || r.kind == 549 || r.kind == 551 {
-            list.put_word_le(mut out, 1u32)
-            list.put_word_le(mut out, 0i64)
-        } else {
-            list.put_word_le(mut out, int.narrow::[u64, u32](r.index + defs))
-            list.put_word_le(
-                mut out,
-                if image.arm {
-                    0i64
-                } else {
-                    -4i64
-                },
-            )
+            Sym(sym_id) => {
+                list.put_word_le(mut out, int.narrow::[u64, u32](emitted[sym_id]))
+                list.put_word_le(
+                    mut out,
+                    if image.arm {
+                        0i64
+                    } else {
+                        -4i64
+                    },
+                )
+            },
         }
     }
     let symbols = list.len(out)
     list.fill(mut out, 24, 0)
-    let mut first = 1u32
     if image.tls {
         list.put_word_le(mut out, intern(mut table, "runtime_context"))
         list.put_word_le(mut out, 0x60006u32 + (int.narrow::[u64, u32](extra) << 16))
         list.put_word_le(mut out, 0u64)
         list.put_word_le(mut out, 8u64)
-        first += 1
     }
     if defs > 1 + tls {
         list.put_word_le(mut out, 0u32)
         list.put_word_le(mut out, 0x10003u32)
         list.fill(mut out, 16, 0)
-        first += 1
     }
-    for def in image.defs {
-        if !def.public {
-            first += 1
-        }
-        list.put_word_le(mut out, intern(mut table, def.name))
-        let binding = if def.weak {
-            32u32
-        } else if def.public {
-            16u32
-        } else {
-            0u32
-        }
-        list.put_word_le(
-            mut out,
-            binding
-                + if def.object {
-                    0x60001u32
-                } else {
-                    0x10002u32
+    let first: u32 = int.narrow(defs + local_count)
+    for i in order {
+        let item = view image.symbols[i]
+        list.put_word_le(mut out, intern(mut table, item.name))
+        match item.kind {
+            Defined(linkage: linkage, start: start, size: size, body: body) => {
+                let (binding, hidden) = match linkage {
+                    Local => (0u32, false),
+                    Public(weak: true, hidden: h) => (32u32, h),
+                    Public(weak: false, hidden: h) => (16u32, h),
                 }
-                + if def.hidden {
-                    0x200u32
-                } else {
-                    0u32
-                },
-        )
-        list.put_word_le(mut out, def.start)
-        list.put_word_le(mut out, def.size)
-    }
-    for name in image.imports {
-        list.put_word_le(mut out, intern(mut table, name))
-        list.put_word_le(mut out, 0x10u32)
-        list.fill(mut out, 16, 0)
+                let kind = match body {
+                    GlobalData => 0x60001u32,
+                    Function(..) => 0x10002u32,
+                }
+                list.put_word_le(
+                    mut out,
+                    binding
+                        + kind
+                        + if hidden {
+                            0x200u32
+                        } else {
+                            0u32
+                        },
+                )
+                list.put_word_le(mut out, start)
+                list.put_word_le(mut out, size)
+            },
+            Imported(_) => {
+                list.put_word_le(mut out, 0x10u32)
+                list.fill(mut out, 16, 0)
+            },
+        }
     }
     let names = list.len(out)
     list.append(mut out, table)
@@ -183,7 +232,7 @@ fn elf(image: Image) -> Bytes {
     list.append(mut out, image.data)
     align8(mut out)
     let records = list.len(out)
-    for (at, index) in image.pointers {
+    for (at, sym_id) in image.pointers {
         list.put_word_le(mut out, at)
         list.put_word_le(
             mut out,
@@ -193,14 +242,14 @@ fn elf(image: Image) -> Bytes {
                 1u32
             },
         )
-        list.put_word_le(mut out, int.narrow::[u64, u32](index + defs))
+        list.put_word_le(mut out, int.narrow::[u64, u32](emitted[sym_id]))
         list.put_word_le(mut out, 0u64)
     }
     let eh = list.len(out)
     let fixups = if image.arm {
-        arm_frames(mut out, image.defs, defs)
+        arm_frames(mut out, image.symbols, order, emitted, defs - 1)
     } else {
-        elf_frames(mut out, image.defs, defs)
+        elf_frames(mut out, image.symbols, order, emitted, defs - 1)
     }
     let headers = list.len(out)
     list.set_word_le(mut out, 40, headers)
@@ -233,11 +282,12 @@ fn elf(image: Image) -> Bytes {
     take out
 }
 
-fn archive(defs: List[Definition], obj: Bytes) -> Bytes {
+fn archive(symbols: List[Symbol], obj: Bytes) -> Bytes {
+    let (order, _, _, _) = symbol_order(symbols, 0)
     let mut exports: List[String] = []
-    for def in defs {
-        if def.public {
-            list.push(mut exports, clone(def.name))
+    for i in order {
+        if let Defined(linkage: Public(..), ..) = symbols[i].kind {
+            list.push(mut exports, clone(symbols[i].name))
         }
     }
     source.sysv_archive.single("runtime.o/", exports, obj)
@@ -245,15 +295,25 @@ fn archive(defs: List[Definition], obj: Bytes) -> Bytes {
 
 // DW_EH_PE_pcrel | DW_EH_PE_sdata4. The FDE location is relative to
 // its own field, so the linker can place code and frames independently.
-fn elf_frames(mut out: Bytes, defs: List[Definition], first: u64) -> u64 {
+fn elf_frames(
+    mut out: Bytes,
+    symbols: List[Symbol],
+    order: List[u64],
+    emitted: List[u64],
+    text_sym: u64,
+) -> u64 {
     let base = list.len(out)
     let mut places: List[u64] = []
     list.append(
         mut out,
         b"\x14\x00\x00\x00\x00\x00\x00\x00\x01zR\x00\x01\x78\x10\x01\x1b\x0c\x07\x08\x90\x01\x00\x00",
     )
-    for def in defs {
-        if def.object {
+    for i in order {
+        let Defined(
+            size: size,
+            body: Function(entry: entry, saved: saved, ..),
+            ..,
+        ) = symbols[i].kind else {
             continue
         }
         list.push(mut places, list.len(out) + 8 - base)
@@ -262,24 +322,24 @@ fn elf_frames(mut out: Bytes, defs: List[Definition], first: u64) -> u64 {
         let cie: u32 = int.narrow(list.len(out) - base)
         list.put_word_le(mut out, cie)
         list.put_word_le(mut out, 0u32)
-        list.put_word_le(mut out, int.narrow::[u64, u32](def.size))
-        if def.entry {
+        list.put_word_le(mut out, int.narrow::[u64, u32](size))
+        if entry {
             // No caller at process start. Do not unwind into argc.
             list.append(mut out, b"\x00\x07\x10")
         } else {
             // push rbp, mov rbp,rsp, then leave at size - 2
             list.append(mut out, b"\x00\x41\x0e\x10\x86\x02\x43\x0d\x06")
             let mut at = 4u64
-            if list.len(def.saved) != 0 {
+            if list.len(saved) != 0 {
                 // sub rsp,imm32, then one store for each saved register
                 let mut stores: Bytes = []
-                for (reg, slot) in def.saved {
+                for (reg, slot) in saved {
                     slot_memory(mut stores, b"\x89", reg, slot)
                 }
                 let past = 7 + list.len(stores)
                 at += past
                 list.push(mut out, 0x40 + int.narrow::[u64, u8](past))
-                for (reg, slot) in def.saved {
+                for (reg, slot) in saved {
                     // The CFA is 16 above rbp.
                     list.push(mut out, 0x80 + reg)
                     let mut factor = slot + 3
@@ -291,9 +351,9 @@ fn elf_frames(mut out: Bytes, defs: List[Definition], first: u64) -> u64 {
                 }
             }
             list.push(mut out, 0x04)
-            list.put_word_le(mut out, int.narrow::[u64, u32](def.size - 1 - at))
+            list.put_word_le(mut out, int.narrow::[u64, u32](size - 1 - at))
             list.append(mut out, b"\x0c\x07\x08\xc6")
-            for (reg, _) in def.saved {
+            for (reg, _) in saved {
                 list.push(mut out, 0xc0 + reg)
             }
         }
@@ -304,14 +364,14 @@ fn elf_frames(mut out: Bytes, defs: List[Definition], first: u64) -> u64 {
     }
     let rela = list.len(out)
     let mut next = 0u64
-    for i in 0u64 .. list.len(defs) {
-        if defs[i].object {
+    for i in order {
+        let Defined(linkage: linkage, start: start, body: Function(..), ..) = symbols[i].kind else {
             continue
         }
         list.put_word_le(mut out, places[next])
         next += 1
         list.put_word_le(mut out, 2u32)
-        frame_reference(mut out, first, i, defs[i])
+        frame_reference(mut out, text_sym, emitted[i], start, is_weak(linkage))
     }
     rela
 }
@@ -329,17 +389,23 @@ fn members(image: Image) -> Result[Bytes, String] {
     if !image.arm || list.len(image.data) != 0 || image.tls {
         return Error("members require arm64 code without data")
     }
-    let count = list.len(image.defs)
+    let (order, _, _, _) = symbol_order(image.symbols, 0)
     let mut out: Bytes = []
     let mut next = 0u64
     let mut at = 0u64
-    for def in image.defs {
-        if def.object || def.start != at || def.size == 0 {
+    for i in order {
+        let item = view image.symbols[i]
+        let (start, size) = match item.kind {
+            Defined(start: start, size: size, body: Function(..), ..) => (start, size),
+            Defined(body: GlobalData, ..) => return Error("members must be adjacent functions"),
+            Imported(_) => continue,
+        }
+        if start != at || size == 0 {
             return Error("members must be adjacent functions")
         }
-        at += def.size
-        list.append(mut out, string.as_bytes("        exec_row(\"\(def.name)\", b\""))
-        for b in list.slice(image.code, def.start, at) {
+        at += size
+        list.append(mut out, string.as_bytes("        exec_row(\"\(item.name)\", b\""))
+        for b in list.slice(image.code, start, at) {
             list.append(mut out, b"\\x")
             list.push(mut out, hex_digit(b >> 4))
             list.push(mut out, hex_digit(b & 15))
@@ -347,20 +413,22 @@ fn members(image: Image) -> Result[Bytes, String] {
         list.append(mut out, b"\", \"")
         let mut first = true
         while next < list.len(image.calls) && image.calls[next].at < at {
-            let r = view image.calls[next]
-            if r.kind != 2 || r.at < def.start {
-                return Error("\(def.name) needs a fixup other than a call")
+            let Relocation(
+                at: rel_at,
+                target: Sym(sym_id),
+                kind: ArmBranch26,
+            ) = image.calls[next] else {
+                return Error("\(item.name) needs a fixup other than a call")
             }
-            let name = if r.index < count {
-                view image.defs[r.index].name
-            } else {
-                view image.imports[r.index - count]
+            if rel_at < start {
+                return Error("\(item.name) needs a fixup other than a call")
             }
+            let name = view image.symbols[sym_id].name
             if !first {
                 list.append(mut out, b" ")
             }
             first = false
-            list.append(mut out, string.as_bytes("\(r.at - def.start) \(name)"))
+            list.append(mut out, string.as_bytes("\(rel_at - start) \(name)"))
             next += 1
         }
         list.append(mut out, b"\"),\n")

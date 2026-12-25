@@ -868,3 +868,189 @@ fn an_image_is_the_same_without_the_definitions_nothing_reaches() -> Result[(), 
     }
     Ok(())
 }
+
+fn elf_symbol_info(raw: Bytes, name: String) -> Option[(u8, u8)] {
+    let (names, _) = section_at(raw, ".strtab")
+    let (symbols, size) = section_at(raw, ".symtab")
+    for i in 1u64 .. size / 24 {
+        let at = symbols + 24 * i
+        if text_at(raw, names + int.widen(list.word_le::[u32](raw, at))) == name {
+            return Some((raw[at + 4], raw[at + 5]))
+        }
+    }
+    None
+}
+
+@test
+fn rename_handles_consts_chains_swaps_and_hidden_consistently() -> Result[(), String] {
+    let text =
+        "pub const hirsel_core_c1: u64 = 11\npub const hirsel_core_c2: u64 = 22\n@private_kernel\npub fn hirsel_core_a() -> u64 noalloc { rt.load64(rt.global(hirsel_core_c1)) }\n@private_kernel\npub fn hirsel_core_b() -> u64 noalloc { rt.load64(rt.global(hirsel_core_c2)) }\n@private_kernel\npub fn hirsel_core_c() -> u64 noalloc { 3 }\n"
+    let mut chained = sources()
+    add_unit(mut chained, "chained", string.as_bytes(text))?
+    list.push(mut chained.bindings, ("hirsel_core_a", "hirsel_core_d"))
+    list.push(mut chained.bindings, ("hirsel_core_c", "hirsel_core_a"))
+    list.push(mut chained.bindings, ("hirsel_core_c1", "hirsel_core_c3"))
+    list.push(mut chained.hidden, "hirsel_core_c2")
+    list.push(mut chained.hidden, "hirsel_core_c3")
+    list.push(mut chained.hidden, "hirsel_core_d")
+    let obj = compile_target("--runtime-build", "--emit=obj", take chained, LinuxX86, "")?
+    assert(option.is_none(elf_symbol_info(obj, "hirsel_core_c")))
+    assert(option.is_none(elf_symbol_info(obj, "hirsel_core_c1")))
+    assert(elf_symbol_info(obj, "hirsel_core_a") == Some((0x12u8, 0u8)))
+    assert(elf_symbol_info(obj, "hirsel_core_d") == Some((0x12u8, 2u8)))
+    assert(elf_symbol_info(obj, "hirsel_core_c2") == Some((0x11u8, 2u8)))
+    assert(elf_symbol_info(obj, "hirsel_core_c3") == Some((0x11u8, 2u8)))
+
+    let mut swapped = sources()
+    add_unit(mut swapped, "swapped", string.as_bytes(text))?
+    list.push(mut swapped.bindings, ("hirsel_core_a", "hirsel_core_b"))
+    list.push(mut swapped.bindings, ("hirsel_core_b", "hirsel_core_a"))
+    list.push(mut swapped.bindings, ("hirsel_core_c1", "hirsel_core_c2"))
+    list.push(mut swapped.bindings, ("hirsel_core_c2", "hirsel_core_c1"))
+    let elf_swap = compile_target("--runtime-build", "--emit=obj", clone(swapped), LinuxX86, "")?
+    assert(elf_symbol_info(elf_swap, "hirsel_core_a") == Some((0x12u8, 0u8)))
+    assert(elf_symbol_info(elf_swap, "hirsel_core_b") == Some((0x12u8, 0u8)))
+    assert(elf_symbol_info(elf_swap, "hirsel_core_c1") == Some((0x11u8, 0u8)))
+    assert(elf_symbol_info(elf_swap, "hirsel_core_c2") == Some((0x11u8, 0u8)))
+    let mac_swap = compile_target(
+        "--runtime-build",
+        "--emit=obj",
+        take swapped,
+        AppleArm(MacOS),
+        "",
+    )?
+    let file = mach.input.parse(mac_swap)?
+    assert(list.len(mach.input.definitions(file)) == 5)
+
+    let bad_1: List[(String, String)] = [("hirsel_core_a", "hirsel_core_b")]
+    let bad_2: List[
+        (String, String),
+    ] = [("hirsel_core_a", "hirsel_core_x"), ("hirsel_core_b", "hirsel_core_x")]
+    let bad_3: List[(String, String)] = [("hirsel_core_a", "hirsel_core_a")]
+    for bad_bindings in [bad_1, bad_2, bad_3] {
+        let mut units = sources()
+        add_unit(mut units, "bad", string.as_bytes(text))?
+        for pair in bad_bindings {
+            list.push(mut units.bindings, clone(pair))
+        }
+        assert(result
+            .is_err(compile_target("--runtime-build", "--emit=obj", take units, LinuxX86, "")))
+    }
+
+    let mut dup_hidden = sources()
+    add_unit(mut dup_hidden, "dup", string.as_bytes(text))?
+    list.push(mut dup_hidden.hidden, "hirsel_core_c1")
+    list.push(mut dup_hidden.hidden, "hirsel_core_c1")
+    assert(result
+        .is_err(compile_target("--runtime-build", "--emit=obj", take dup_hidden, LinuxX86, "")))
+    Ok(())
+}
+
+@test
+fn typed_attrs_float_sums_and_array_dedup_isolate_namespaces() -> Result[(), String] {
+    let const_and_type = "@weak pub const hirsel_core_box: u64 = 7\n@packed type hirsel_core_box { a: u8, b: u64 }\n\(wrapper("rt.load64(rt.global(hirsel_core_box)) + rt.size_of(hirsel_core_box)"))"
+    let mut units = sources()
+    add_unit(mut units, "ns", string.as_bytes(const_and_type))?
+    let Sources(raw, attrs, ..) = clone(units)
+    let Ok(m) = source.syntax.read(take raw, SOURCE_LIMIT) else {
+        return Error("syntax")
+    }
+    let types = layouts(m, attrs)?
+    let box_id = option.unwrap(map.get(types.named, "hirsel_core_box"))
+    assert(types.layouts[box_id].size == 9 && types.layouts[box_id].align == 1)
+    let obj = compile_target("--runtime-build", "--emit=obj", take units, LinuxX86, "")?
+    assert(elf_symbol_info(obj, "hirsel_core_box") == Some((0x21u8, 0u8)))
+
+    let extern_and_sum = "extern fn shared_tag(a: u64) -> u64 noalloc\ntype shared_tag = TagA | TagB(u64)\n\(wrapper("x"))"
+    let mut sum_units = sources()
+    add_unit(mut sum_units, "sum", string.as_bytes(extern_and_sum))?
+    let Sources(raw: sum_raw, attrs: sum_attrs, ..) = clone(sum_units)
+    let Ok(sum_m) = source.syntax.read(take sum_raw, SOURCE_LIMIT) else {
+        return Error("syntax")
+    }
+    let sum_types = layouts(sum_m, sum_attrs)?
+    let sum_id = option.unwrap(map.get(sum_types.named, "shared_tag"))
+    assert(
+        match sum_types.layouts[sum_id].shape {
+            Sum(..) => true,
+            _ => false,
+        },
+    )
+    let Error(
+        why,
+    ) = compile_target("--runtime-build", "--emit=obj", take sum_units, LinuxX86, "") else {
+        return Error("expected duplicate function/type rejection")
+    }
+    assert(string.contains(why, "invalid or duplicate runtime function"))
+
+    for conflict in [
+        "@packed type BadSum = OnlyA | OnlyB(u64)\n",
+        "@weak pub fn hirsel_core_dup() noalloc {}\nextern fn hirsel_core_dup() noalloc\n",
+        "@weak pub const hirsel_core_dup: u64 = 1\nextern fn hirsel_core_dup() noalloc\n",
+    ] {
+        assert(result.is_err(build("\(conflict)\(wrapper("x"))", "--emit=obj")))
+    }
+
+    let mut float_units = sources()
+    add_unit(
+        mut float_units,
+        "float_sum",
+        b"type FloatSum = EmptyF | HasF(f64)\ntype Pair { a: Inline[u64, 2], b: Array[u64, 2] }\n",
+    )?
+    let Sources(raw: f_raw, attrs: f_attrs, ..) = take float_units
+    let Ok(f_m) = source.syntax.read(take f_raw, SOURCE_LIMIT) else {
+        return Error("syntax")
+    }
+    let f_types = layouts(f_m, f_attrs)?
+    let fs_id = option.unwrap(map.get(f_types.named, "FloatSum"))
+    assert(f_types.layouts[fs_id].float_class == MixedFloat)
+    assert(result.is_err(classify(f_types, Signature(params: [], result: Data(fs_id)))))
+    let pair_id = option.unwrap(map.get(f_types.named, "Pair"))
+    assert(member(f_types, pair_id, "a")?.kind == member(f_types, pair_id, "b")?.kind)
+    Ok(())
+}
+
+@test
+fn semantic_relocations_emit_exact_wire_codes_on_all_targets() -> Result[(), String] {
+    let text = "extern fn ext_fn(x: u64) -> u64 noalloc\npub const hirsel_core_val: u64 = 9\n@private_kernel\nfn helper(x: u64) -> u64 noalloc { x + 1 }\n\(wrapper("let f = ext_fn\nlet g = helper\nrt.tls_set(p)\nc.ext_fn(g(rt.load64(rt.global(hirsel_core_val))) + f(rt.tls_get()))"))"
+    let x86 = linux_object(text, LinuxX86, "")?
+    let (x_rel, x_size) = section_at(x86, ".rela.text")
+    let mut x_kinds: List[u64] = []
+    for i in 0u64 .. x_size / 24 {
+        let k = word_at(x86, x_rel + 24 * i + 8)
+        if !list.contains(x_kinds, k) {
+            list.push(mut x_kinds, k)
+        }
+    }
+    for want in [2u64, 4u64, 9u64, 23u64] {
+        assert(list.contains(x_kinds, want))
+    }
+
+    let arm = linux_object(text, LinuxArm, "")?
+    let (a_rel, a_size) = section_at(arm, ".rela.text")
+    let mut a_kinds: List[u64] = []
+    for i in 0u64 .. a_size / 24 {
+        let k = word_at(arm, a_rel + 24 * i + 8)
+        if !list.contains(a_kinds, k) {
+            list.push(mut a_kinds, k)
+        }
+    }
+    for want in [275u64, 277u64, 283u64, 311u64, 312u64, 549u64, 551u64] {
+        assert(list.contains(a_kinds, want))
+    }
+
+    let mac = apple(text, false)?
+    let file = mach.input.parse(mac)?
+    let sec = view file.sections[0]
+    let mut m_kinds: List[u64] = []
+    for i in 0u64 .. sec.count {
+        let k = word_at(mac, sec.relocations + 8 * i + 4) >> 28
+        if !list.contains(m_kinds, k) {
+            list.push(mut m_kinds, k)
+        }
+    }
+    for want in [2u64, 3u64, 4u64, 5u64, 6u64, 8u64, 9u64] {
+        assert(list.contains(m_kinds, want))
+    }
+    Ok(())
+}

@@ -48,11 +48,11 @@ fn mach_reloc_table(mut out: Bytes, section_id: u64, count: u64) {
     }
 }
 
-fn mach_frames(defs: List[Definition]) -> Bytes {
+fn mach_frames(symbols: List[Symbol], order: List[u64]) -> Bytes {
     let mut out: Bytes =
         b"\x14\x00\x00\x00\x00\x00\x00\x00\x01zR\x00\x01\x78\x1e\x01\x10\x0c\x1f\x00\x00\x00\x00\x00"
-    for def in defs {
-        if def.object {
+    for i in order {
+        let Defined(size: size, body: Function(..), ..) = symbols[i].kind else {
             continue
         }
         let at = list.len(out)
@@ -60,9 +60,9 @@ fn mach_frames(defs: List[Definition]) -> Bytes {
         mach_word(mut out, at + 4)
         // The subtractor is the start of __eh_frame, not the PC field.
         list.put_word_le(mut out, -int.narrow::[u64, i64](at + 8))
-        list.put_word_le(mut out, def.size)
+        list.put_word_le(mut out, size)
         list.append(mut out, b"\x00\x44\x0e\x10\x9d\x02\x9e\x01\x44\x0d\x1d\x04")
-        mach_word(mut out, def.size - 12)
+        mach_word(mut out, size - 12)
         list.append(mut out, b"\x0c\x1f\x00\xdd\xde\x00\x00\x00")
     }
     take out
@@ -75,10 +75,8 @@ fn mach_object(image: Image, platform: Platform) -> Result[Bytes, String] {
     } else {
         1u64
     }
-    let n = list.len(image.defs)
-    let imports = list.len(image.imports)
-    let total = n
-        + imports
+    let (order, emitted, local_count, n) = symbol_order(image.symbols, extra)
+    let total = list.len(image.symbols)
         + extra
         + (
             if tls {
@@ -99,7 +97,7 @@ fn mach_object(image: Image, platform: Platform) -> Result[Bytes, String] {
     let text = list.len(image.code)
     let data = rounded(text, 8)
     let eh = data + rounded(list.len(image.data), 8)
-    let frames = mach_frames(image.defs)
+    let frames = mach_frames(image.symbols, order)
     let vars = eh + list.len(frames)
     let size = vars
         + (
@@ -153,12 +151,7 @@ fn mach_object(image: Image, platform: Platform) -> Result[Bytes, String] {
     mach_word(mut out, 2)
     mach_word(mut out, 24)
     list.fill(mut out, 16, 0)
-    let mut locals = extra
-    for def in image.defs {
-        if !def.public {
-            locals += 1
-        }
-    }
+    let locals = extra + local_count
     for field in [
         11u64,
         80u64,
@@ -191,34 +184,38 @@ fn mach_object(image: Image, platform: Platform) -> Result[Bytes, String] {
     mach_reloc_table(mut out, 1, list.len(image.calls))
     for j in 0u64 .. list.len(image.calls) {
         let r = image.calls[list.len(image.calls) - 1 - j]
-        let index = if r.kind >= 8 {
-            1u64
-        } else {
-            extra + r.index
+        let (code, pc) = match r.kind {
+            ArmBranch26 => (2u64, 1u64),
+            ArmPage21 => (3u64, 1u64),
+            ArmPageOff12 => (4u64, 0u64),
+            ArmGotPage21 => (5u64, 1u64),
+            ArmGotPageOff12 => (6u64, 0u64),
+            ArmTlvpPage21 => (8u64, 1u64),
+            ArmTlvpPageOff12 => (9u64, 0u64),
+            _ => return Error("unsupported Mach-O relocation"),
         }
-        let pc = if r.kind == 2 || r.kind == 3 || r.kind == 5 || r.kind == 8 {
-            1u64
-        } else {
-            0u64
+        let index = match r.target {
+            TlsContext => 1u64,
+            Sym(sym_id) => emitted[sym_id],
         }
-        mach_reloc(mut out, r.at, int.widen::[u32, u64](r.kind) * 16 + 12 + pc, index)
+        mach_reloc(mut out, r.at, code * 16 + 12 + pc, index)
     }
     let pointers = list.len(image.pointers)
     mach_reloc_table(mut out, 2, pointers)
     for j in 0u64 .. pointers {
-        let (at, index) = image.pointers[pointers - 1 - j]
-        mach_reloc(mut out, at, 0x0e, extra + index)
+        let (at, sym_id) = image.pointers[pointers - 1 - j]
+        mach_reloc(mut out, at, 0x0e, emitted[sym_id])
     }
     let mut count = (list.len(frames) - 24) / 48
     mach_reloc_table(mut out, 4, 2 * count)
-    for j in 0u64 .. n {
-        let i = n - 1 - j
-        if image.defs[i].object {
+    for j in 0u64 .. list.len(order) {
+        let sym_id = order[list.len(order) - 1 - j]
+        let Defined(body: Function(..), ..) = image.symbols[sym_id].kind else {
             continue
         }
         count -= 1
         mach_reloc(mut out, 32 + 48 * count, 0x1e, 0)
-        mach_reloc(mut out, 32 + 48 * count, 0x0e, extra + i)
+        mach_reloc(mut out, 32 + 48 * count, 0x0e, emitted[sym_id])
     }
     if tls {
         mach_reloc_table(mut out, 5, 2)
@@ -232,49 +229,55 @@ fn mach_object(image: Image, platform: Platform) -> Result[Bytes, String] {
         mach_symbol(mut out, mut strings, "ltmp_context", 0x50e, vars)
         mach_symbol(mut out, mut strings, "ltmp_initial", 0x60e, size)
     }
-    for def in image.defs {
-        let kind = if def.public {
-            0x10fu32
-        } else {
-            0x10eu32
+    for i in order {
+        let item = view image.symbols[i]
+        match item.kind {
+            Defined(linkage: linkage, start: def_start, body: body, ..) => {
+                let (base_kind, weak, hidden) = match linkage {
+                    Local => (0x10eu32, false, false),
+                    Public(weak: w, hidden: h) => (0x10fu32, w, h),
+                }
+                let is_obj = match body {
+                    GlobalData => true,
+                    Function(..) => false,
+                }
+                mach_symbol(
+                    mut out,
+                    mut strings, "_\(item.name)",
+                    base_kind
+                        + (
+                            if is_obj {
+                                256u32
+                            } else {
+                                0u32
+                            }
+                        )
+                        + (
+                            if weak {
+                                0x800000u32
+                            } else {
+                                0u32
+                            }
+                        )
+                        + (
+                            if hidden {
+                                16u32
+                            } else {
+                                0u32
+                            }
+                        ),
+                    def_start
+                        + (
+                            if is_obj {
+                                data
+                            } else {
+                                0u64
+                            }
+                        ),
+                )
+            },
+            Imported(_) => mach_symbol(mut out, mut strings, "_\(item.name)", 1, 0),
         }
-        mach_symbol(
-            mut out,
-            mut strings, "_\(def.name)",
-            kind
-                + (
-                    if def.object {
-                        256u32
-                    } else {
-                        0u32
-                    }
-                )
-                + (
-                    if def.weak {
-                        0x800000u32
-                    } else {
-                        0u32
-                    }
-                )
-                + (
-                    if def.hidden {
-                        16u32
-                    } else {
-                        0u32
-                    }
-                ),
-            def.start
-                + (
-                    if def.object {
-                        data
-                    } else {
-                        0u64
-                    }
-                ),
-        )
-    }
-    for name in image.imports {
-        mach_symbol(mut out, mut strings, "_\(name)", 1, 0)
     }
     if tls {
         mach_symbol(mut out, mut strings, "__tlv_bootstrap", 1, 0)

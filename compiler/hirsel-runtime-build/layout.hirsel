@@ -24,17 +24,20 @@ type Case {
     fields: List[Member],
 }
 
+type FloatClass: key = NoFloat | AllSingle | AllDouble | MixedFloat
+
+type Shape =
+    Pending
+    | Record(fields: List[Member], union: bool)
+    | Sum(variants: List[Case])
+    | FixedArray(element: Kind, count: u64)
+
 type Layout {
     size: u64,
     align: u64,
     memory: bool,
-    floats: bool,
-    float_width: u64,
-    fields: List[Member],
-    variants: List[Case],
-    element: Kind,
-    count: u64,
-    union: bool,
+    float_class: FloatClass,
+    shape: Shape,
 }
 
 type Types {
@@ -45,18 +48,19 @@ type Types {
 }
 
 fn empty_layout() -> Layout {
-    Layout(
-        size: 0,
-        align: 1,
-        memory: false,
-        floats: false,
-        float_width: 0,
-        fields: [],
-        variants: [],
-        element: Void,
-        count: 0,
-        union: false,
-    )
+    Layout(size: 0, align: 1, memory: false, float_class: NoFloat, shape: Pending)
+}
+
+fn is_pending(shape: Shape) -> bool {
+    if let Pending = shape {
+        true
+    } else {
+        false
+    }
+}
+
+fn homogeneous_float(fc: FloatClass) -> bool {
+    fc == AllSingle || fc == AllDouble
 }
 
 fn numeric(n: u8) -> Kind {
@@ -85,14 +89,32 @@ fn floating(k: Kind) -> bool {
     k == Single || k == Double
 }
 
+fn kind_float_class(types: Types, k: Kind) -> FloatClass {
+    match k {
+        Single => AllSingle,
+        Double => AllDouble,
+        Data(id) => types.layouts[id].float_class,
+        _ => NoFloat,
+    }
+}
+
+fn combine_float_class(first: bool, current: FloatClass, next: FloatClass) -> FloatClass {
+    if first {
+        return next
+    }
+    if current == next {
+        return current
+    }
+    MixedFloat
+}
+
 // Width of a common floating element, including nested records and arrays.
 // Tagged variants and mixtures have no common element.
 fn float_width(types: Types, k: Kind) -> u64 {
-    match k {
-        Single => 4,
-        Double => 8,
-        Data(id) => types.layouts[id].float_width,
-        _ => 0,
+    match kind_float_class(types, k) {
+        AllSingle => 4,
+        AllDouble => 8,
+        NoFloat | MixedFloat => 0,
     }
 }
 
@@ -181,23 +203,30 @@ fn array(mut types: Types, element: Kind, count: u64) -> Result[Kind, String] {
         return Error("invalid fixed array extent")
     }
     for i in 0u64 .. list.len(types.layouts) {
-        if types.layouts[i].element == element && types.layouts[i].count == count {
-            return Ok(Data(i))
+        if let FixedArray(element: e, count: n) = types.layouts[i].shape {
+            if e == element && n == count {
+                return Ok(Data(i))
+            }
         }
     }
     let id = list.len(types.layouts)
-    let mut layout = empty_layout()
-    layout.size = size * count
-    layout.align = alignment(types, element)
-    layout.count = count
-    layout.element = element
-    layout.float_width = float_width(types, element)
-    layout.floats = floating(element)
-    if let Data(child) = element {
-        layout.memory = types.layouts[child].memory
-        layout.floats = types.layouts[child].floats
+    let memory = if let Data(child) = element {
+        types.layouts[child].memory
+    } else {
+        false
     }
-    list.push(mut types.layouts, take layout)
+    let align = alignment(types, element)
+    let float_class = kind_float_class(types, element)
+    list.push(
+        mut types.layouts,
+        Layout(
+            size: size * count,
+            align: align,
+            memory: memory,
+            float_class: float_class,
+            shape: FixedArray(element: element, count: count),
+        ),
+    )
     Ok(Data(id))
 }
 
@@ -257,9 +286,22 @@ fn resolve(
     }
 }
 
+type RecordBuilder {
+    size: u64,
+    align: u64,
+    memory: bool,
+    float_class: FloatClass,
+    union: bool,
+    fields: List[Member],
+}
+
+fn record_builder(union: bool) -> RecordBuilder {
+    RecordBuilder(size: 0, align: 1, memory: false, float_class: NoFloat, union: union, fields: [])
+}
+
 fn add_member(
     types: Types,
-    mut layout: Layout,
+    mut b: RecordBuilder,
     name: String,
     kind: Kind,
     packed: bool,
@@ -274,54 +316,49 @@ fn add_member(
     } else {
         natural
     }
-    let offset = if layout.union {
+    let offset = if b.union {
         0u64
     } else {
-        rounded(layout.size, align)
+        rounded(b.size, align)
     }
     if offset + size > 4294967295 {
         return Error("layout exceeds 32-bit extent")
     }
-    if offset + size > layout.size {
-        layout.size = offset + size
+    if offset + size > b.size {
+        b.size = offset + size
     }
-    if align > layout.align {
-        layout.align = align
+    if align > b.align {
+        b.align = align
     }
     if offset % natural != 0 {
-        layout.memory = true
+        b.memory = true
     }
-    let width = float_width(types, kind)
-    if list.len(layout.fields) == 0 {
-        layout.float_width = width
-    } else if layout.float_width != width {
-        layout.float_width = 0
-    }
-    if floating(kind) {
-        layout.floats = true
-    }
+    b
+        .float_class = combine_float_class(
+        list.is_empty(b.fields),
+        b.float_class,
+        kind_float_class(types, kind),
+    )
     if let Data(id) = kind {
-        layout.memory = layout.memory || types.layouts[id].memory
-        layout.floats = layout.floats || types.layouts[id].floats
+        b.memory = b.memory || types.layouts[id].memory
     }
-    for field in layout.fields {
+    for field in b.fields {
         if field.name == name && name != "" {
             return Error("duplicate field \(name)")
         }
     }
-    list.push(mut layout.fields, Member(name: clone(name), offset: offset, kind: kind))
+    list.push(mut b.fields, Member(name: clone(name), offset: offset, kind: kind))
     Ok(())
 }
 
-fn fields(
+fn build_record(
     m: source.syntax.Module,
     range: source.syntax.Range,
     packed: bool,
     union: bool,
     mut types: Types,
-) -> Result[Layout, String] {
-    let mut layout = empty_layout()
-    layout.union = union
+) -> Result[RecordBuilder, String] {
+    let mut b = record_builder(union)
     for i in 0u64 .. int.widen::[u32, u64](range.len) {
         let f = m.fields[int.widen::[u32, u64](range.start) + i]
         if f.wire != source.syntax.NO_TOKEN || f.default_value != source.syntax.NO_TOKEN {
@@ -333,10 +370,21 @@ fn fields(
             spelling(m, f.name)
         }
         let kind = resolve(m, f.ty, mut types)?
-        add_member(types, mut layout, name, kind, packed)?
+        add_member(types, mut b, name, kind, packed)?
     }
-    layout.size = rounded(layout.size, layout.align)
-    Ok(take layout)
+    b.size = rounded(b.size, b.align)
+    Ok(take b)
+}
+
+fn finish_record(take b: RecordBuilder) -> Layout {
+    let RecordBuilder(size, align, memory, float_class, union, take fields) = take b
+    Layout(
+        size: size,
+        align: align,
+        memory: memory,
+        float_class: float_class,
+        shape: Record(fields: take fields, union: union),
+    )
 }
 
 fn register(mut types: Types, name: String) -> Result[(), String] {
@@ -361,7 +409,7 @@ fn complete_fields(m: source.syntax.Module, range: source.syntax.Range, types: T
                 continue
             }
             if let Some(id) = map.get(types.named, name) {
-                if types.layouts[id].size == 0 {
+                if is_pending(types.layouts[id].shape) {
                     return false
                 }
             }
@@ -371,15 +419,15 @@ fn complete_fields(m: source.syntax.Module, range: source.syntax.Range, types: T
     true
 }
 
-fn layouts(m: source.syntax.Module, attrs: Map[String, String]) -> Result[Types, String] {
+fn layouts(m: source.syntax.Module, attrs: RuntimeAttrs) -> Result[Types, String] {
     let mut types = Types(named: map.new(), layouts: [], callbacks: [], cases: map.new())
     for name in ["Span", "MutSpan"] {
         register(mut types, name)?
-        let mut layout = empty_layout()
-        add_member(types, mut layout, "ptr", Word, false)?
-        add_member(types, mut layout, "len", Word, false)?
+        let mut b = record_builder(false)
+        add_member(types, mut b, "ptr", Word, false)?
+        add_member(types, mut b, "len", Word, false)?
         let id = list.len(types.layouts) - 1
-        types.layouts[id] = take layout
+        types.layouts[id] = finish_record(take b)
     }
     for r in m.records {
         register(mut types, spelling(m, r.name))?
@@ -406,24 +454,23 @@ fn layouts(m: source.syntax.Module, attrs: Map[String, String]) -> Result[Types,
                 return Error("expected a plain nonempty C record")
             }
             let name = spelling(m, r.name)
-            let mode = if let Some(a) = map.get(attrs, name) {
-                clone(a)
-            } else {
-                "C"
+            let mode = match map.get(attrs.record_layouts, name) {
+                Some(v) => clone(v),
+                None => Plain,
+            }
+            let (packed, union) = match mode {
+                Plain => (false, false),
+                Packed => (true, false),
+                Union => (false, true),
+                PackedUnion => (true, true),
             }
             let id = clone(option.unwrap(map.get(types.named, name)))
-            if types.layouts[id].size != 0 || !complete_fields(m, r.fields, types) {
+            if !is_pending(types.layouts[id].shape) || !complete_fields(m, r.fields, types) {
                 continue
             }
             pending -= 1
-            let layout = fields(
-                m,
-                r.fields,
-                string.starts_with(mode, "packed"),
-                string.ends_with(mode, "union"),
-                mut types,
-            )?
-            types.layouts[id] = take layout
+            let b = build_record(m, r.fields, packed, union, mut types)?
+            types.layouts[id] = finish_record(take b)
         }
         for s in m.sums {
             let name = spelling(m, s.name)
@@ -435,11 +482,11 @@ fn layouts(m: source.syntax.Module, attrs: Map[String, String]) -> Result[Types,
                 || s.bounds.len != 0
                 || s.previous.len != 0
                 || s.untagged != source.syntax.NO_TOKEN
-                || option.is_some(map.get(attrs, name)) {
+                || option.is_some(map.get(attrs.record_layouts, name)) {
                 return Error("expected a tagged runtime sum")
             }
             let id = clone(option.unwrap(map.get(types.named, name)))
-            if types.layouts[id].size != 0 {
+            if !is_pending(types.layouts[id].shape) {
                 continue
             }
             let mut complete = true
@@ -453,8 +500,11 @@ fn layouts(m: source.syntax.Module, attrs: Map[String, String]) -> Result[Types,
                 continue
             }
             pending -= 1
-            let mut layout = empty_layout()
-            layout.align = 4
+            let mut size = 0u64
+            let mut align = 4u64
+            let mut memory = false
+            let mut float_class = NoFloat
+            let mut variants: List[Case] = []
             for tag in 0u64 .. int.widen::[u32, u64](s.variants.len) {
                 let v = m.variants[int.widen::[u32, u64](s.variants.start) + tag]
                 let label = spelling(m, v.name)
@@ -464,20 +514,36 @@ fn layouts(m: source.syntax.Module, attrs: Map[String, String]) -> Result[Types,
                     || v.wire != source.syntax.NO_TOKEN {
                     return Error("invalid or duplicate variant \(label)")
                 }
-                let payload = fields(m, v.fields, false, false, mut types)?
-                if payload.size > layout.size {
-                    layout.size = payload.size
+                let RecordBuilder(
+                    size: p_size,
+                    align: p_align,
+                    memory: p_memory,
+                    float_class: p_float,
+                    fields: take p_fields,
+                    ..,
+                ) = build_record(m, v.fields, false, false, mut types)?
+                if p_size > size {
+                    size = p_size
                 }
-                if payload.align > layout.align {
-                    layout.align = payload.align
+                if p_align > align {
+                    align = p_align
                 }
-                layout.floats = layout.floats || payload.floats
-                layout.memory = layout.memory || payload.memory
+                if p_float != NoFloat {
+                    float_class = MixedFloat
+                }
+                memory = memory || p_memory
                 map.insert(mut types.cases, clone(label), (id, tag))
-                list.push(mut layout.variants, Case(fields: clone(payload.fields)))
+                list.push(mut variants, Case(fields: take p_fields))
             }
-            layout.size = layout.align + rounded(layout.size, layout.align)
-            types.layouts[id] = take layout
+            types.layouts[
+                id
+            ] = Layout(
+                size: align + rounded(size, align),
+                align: align,
+                memory: memory,
+                float_class: float_class,
+                shape: Sum(variants: take variants),
+            )
         }
         if pending == before {
             return Error("recursive by-value runtime layout")

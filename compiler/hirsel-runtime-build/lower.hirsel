@@ -17,24 +17,46 @@ type Frame {
     chain: Chain,
 }
 
-type Definition {
+type Linkage: plain = Local | Public(weak: bool, hidden: bool)
+
+type DefBody = Function(entry: bool, sig: Signature, saved: List[(u8, u64)]) | GlobalData
+
+type SymbolKind =
+    Defined(linkage: Linkage, start: u64, size: u64, body: DefBody)
+    | Imported(Signature)
+
+type Symbol {
     name: String,
-    start: u64,
-    size: u64,
-    public: bool,
-    /// Visible to other objects of one link, never exported by it.
-    hidden: bool,
-    entry: bool,
-    weak: bool,
-    object: bool,
-    /// The registers an x86-64 function saves, with their slots.
-    saved: List[(u8, u64)],
+    kind: SymbolKind,
 }
 
-type Relocation {
+type RelocTarget: plain = Sym(u64) | TlsContext
+
+type RelocKind: plain =
+    X86Pc32
+    | X86Plt32
+    | X86GotPcRel
+    | X86Tpoff32
+    | ArmBranch26
+    | ArmPage21
+    | ArmPageOff12
+    | ArmGotPage21
+    | ArmGotPageOff12
+    | ArmTlsLeHi12
+    | ArmTlsLeLo12
+    | ArmTlvpPage21
+    | ArmTlvpPageOff12
+
+type Relocation: plain {
     at: u64,
-    index: u64,
-    kind: u32,
+    target: RelocTarget,
+    kind: RelocKind,
+}
+
+type Leaf: plain {
+    sym: u64,
+    row: u64,
+    cost: u64,
 }
 
 type Image {
@@ -44,15 +66,36 @@ type Image {
     tls: bool,
     code: Bytes,
     data: Bytes,
-    globals: Map[String, u64],
     pointers: List[(u64, u64)],
-    defs: List[Definition],
-    imports: List[String],
-    names: Map[String, u64],
-    signatures: Map[String, Signature],
-    /// The function row and cost of each leaf that x86-64 expands at its calls.
-    leaves: Map[String, (u64, u64)],
+    symbols: List[Symbol],
+    symbol_ids: Map[String, u64],
+    process_word: Option[u64],
+    /// The symbol, function row and cost of each leaf that x86-64 expands at its calls.
+    leaves: Map[String, Leaf],
     calls: List[Relocation],
+}
+
+fn symbol_signature(sym: Symbol) -> Option[Signature] {
+    match sym.kind {
+        Defined(body: Function(sig: sig, ..), ..) | Imported(sig) => Some(clone(sig)),
+        Defined(body: GlobalData, ..) => None,
+    }
+}
+
+fn is_import(sym: Symbol) -> bool {
+    if let Imported(_) = sym.kind {
+        true
+    } else {
+        false
+    }
+}
+
+fn is_data(sym: Symbol) -> bool {
+    if let Defined(body: GlobalData, ..) = sym.kind {
+        true
+    } else {
+        false
+    }
 }
 
 fn spelling(m: source.syntax.Module, token: u32) -> String {
@@ -118,18 +161,23 @@ fn emit_constant(
     let Data(id) = kind else {
         return Error("expected word table")
     }
-    let layout = image.types.layouts[id]
+    let FixedArray(element: element, count: count) = image.types.layouts[id].shape else {
+        return Error("invalid word table")
+    }
     let source.syntax.Elements(items: items, ..) = source.syntax.expr(m, k.value) else {
         return Error("expected table initializer")
     }
-    if layout.element != Word || int.widen::[u32, u64](items.len) != layout.count {
+    if element != Word || int.widen::[u32, u64](items.len) != count {
         return Error("invalid word table")
     }
     let start: u64 = int.widen(items.start)
-    for i in start .. start + layout.count {
+    for i in start .. start + count {
         match source.syntax.expr(m, m.args[i].value) {
             source.syntax.Name(token: n) => {
-                let Some(index) = named_value(image.names, spelling(m, n)) else {
+                let Some(index) = named_value(image.symbol_ids, spelling(m, n)) else {
+                    return Error("unknown table function")
+                }
+                if is_data(image.symbols[index]) {
                     return Error("unknown table function")
                 }
                 list.push(mut image.pointers, (list.len(image.data), index))
@@ -144,7 +192,7 @@ fn emit_constant(
 
 fn lower(
     m: source.syntax.Module,
-    attrs: Map[String, String],
+    attrs: RuntimeAttrs,
     target: Target,
     entry_name: String,
 ) -> Result[Image, String] {
@@ -159,181 +207,166 @@ fn lower(
         tls: false,
         code: [],
         data: [],
-        globals: map.new(),
         pointers: [],
-        defs: [],
-        imports: [],
-        names: map.new(),
-        signatures: map.new(),
+        symbols: [],
+        symbol_ids: map.new(),
+        process_word: None,
         leaves: map.new(),
         calls: [],
     )
-    if option.is_some(map.get(attrs, ".process_word")) {
-        map.insert(mut image.globals, ".process_word", 0)
+    if attrs.process_word {
+        image.process_word = Some(list.len(image.symbols))
         list.push(
-            mut image.defs,
-            Definition(
+            mut image.symbols,
+            Symbol(
                 name: "runtime_process_word",
-                start: 0,
-                size: 8,
-                public: false,
-                hidden: false,
-                weak: false,
-                object: true,
-                saved: [],
-                entry: false,
+                kind: Defined(linkage: Local, start: 0, size: 8, body: GlobalData),
             ),
         )
         list.put_word_le(mut image.data, 0u64)
     }
-    let mut rows: List[(u64, u64)] = []
-    for group in 0u8 .. 3u8 {
-        for k in m.constants {
-            let public = k.visibility == source.syntax.PUBLIC
-            if group
-                != (
-                    if public {
-                        1u8
-                    } else {
-                        0u8
-                    }
-                ) {
-                continue
-            }
-            let name = spelling(m, k.name)
-            if !symbol(name)
-                || k.visibility == source.syntax.PACKAGE
-                || public != runtime_symbol(name)
-                || option.is_some(map.get(image.globals, name))
-                || option.is_some(map.get(image.names, name)) {
-                return Error("invalid runtime object \(name)")
-            }
-            map.insert(mut image.globals, clone(name), list.len(image.defs))
-            let weak = if let Some(attr) = map.get(attrs, name) {
-                attr == "weak"
+    for k in m.constants {
+        let public = k.visibility == source.syntax.PUBLIC
+        let name = spelling(m, k.name)
+        if !symbol(name)
+            || k.visibility == source.syntax.PACKAGE
+            || public != runtime_symbol(name)
+            || option.is_some(map.get(image.symbol_ids, name)) {
+            return Error("invalid runtime object \(name)")
+        }
+        let id = list.len(image.symbols)
+        map.insert(mut image.symbol_ids, clone(name), id)
+        let linkage = if public {
+            Public(weak: option.is_some(map.get(attrs.weak, name)), hidden: false)
+        } else {
+            Local
+        }
+        list.push(
+            mut image.symbols,
+            Symbol(
+                name: take name,
+                kind: Defined(linkage: linkage, start: 0, size: 0, body: GlobalData),
+            ),
+        )
+    }
+    let mut local_rows: List[(u64, u64)] = []
+    let mut public_rows: List[(u64, u64)] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let f = m.functions[i]
+        let name = spelling(m, f.name)
+        let external = option.is_some(map.get(attrs.externs, name))
+        let public = f.visibility == source.syntax.PUBLIC
+        if f.private_kernel == external
+            || !f.noalloc
+            || f.waits
+            || f.test
+            || f.secret_fn
+            || f.codec_value
+            || f.generics.len != 0
+            || f.outlives.len != 0
+            || !symbol(name)
+            || f.visibility == source.syntax.PACKAGE
+            || (public && (external || !runtime_symbol(name)))
+            || (!public && !external && string.starts_with(name, "hirsel_core_"))
+            || name == "rt"
+            || name == "c"
+            || name == "c_void"
+            || option.is_some(map.get(image.symbol_ids, name))
+            || option.is_some(map.get(image.types.cases, name))
+            || option.is_some(map.get(image.types.named, name)) {
+            return Error("invalid or duplicate runtime function \(name)")
+        }
+        let sig = signature(m, f.params, f.result, mut image.types)?
+        let entry = name == entry_name
+        if entry
+            && (
+                (target != LinuxX86 && target != LinuxArm)
+                    || !public
+                    || !list.is_empty(sig.params)
+                    || sig.result != Void
+            ) {
+            return Error("expected a public Linux process entry with no arguments or result")
+        }
+        let index = list.len(image.symbols)
+        map.insert(mut image.symbol_ids, clone(name), index)
+        if external {
+            list.push(mut image.symbols, Symbol(name: take name, kind: Imported(take sig)))
+        } else {
+            let linkage = if public {
+                Public(weak: option.is_some(map.get(attrs.weak, name)), hidden: false)
             } else {
-                false
+                Local
             }
             list.push(
-                mut image.defs,
-                Definition(
+                mut image.symbols,
+                Symbol(
                     name: take name,
-                    start: 0,
-                    size: 0,
-                    public: public,
-                    hidden: false,
-                    weak: weak,
-                    object: true,
-                    saved: [],
-                    entry: false,
-                ),
-            )
-        }
-        for i in 0u64 .. list.len(m.functions) {
-            let f = m.functions[i]
-            let name = spelling(m, f.name)
-            let external = if let Some(a) = map.get(attrs, name) {
-                a == "extern"
-            } else {
-                false
-            }
-            let public = f.visibility == source.syntax.PUBLIC
-            let rank = if external {
-                2u8
-            } else if public {
-                1u8
-            } else {
-                0u8
-            }
-            if group != rank {
-                continue
-            }
-            if f.private_kernel == external
-                || !f.noalloc
-                || f.waits
-                || f.test
-                || f.secret_fn
-                || f.codec_value
-                || f.generics.len != 0
-                || f.outlives.len != 0
-                || !symbol(name)
-                || f.visibility == source.syntax.PACKAGE
-                || (public && (external || !runtime_symbol(name)))
-                || (!public && !external && string.starts_with(name, "hirsel_core_"))
-                || option.is_some(map.get(image.globals, name))
-                || name == "rt"
-                || name == "c"
-                || name == "c_void"
-                || option.is_some(map.get(image.names, name))
-                || option.is_some(map.get(image.types.cases, name))
-                || option.is_some(map.get(image.types.named, name)) {
-                return Error("invalid or duplicate runtime function \(name)")
-            }
-            let sig = signature(m, f.params, f.result, mut image.types)?
-            let entry = name == entry_name
-            if entry
-                && (
-                    (target != LinuxX86 && target != LinuxArm)
-                        || !public
-                        || !list.is_empty(sig.params)
-                        || sig.result != Void
-                ) {
-                return Error("expected a public Linux process entry with no arguments or result")
-            }
-            let index = list.len(image.defs) + list.len(image.imports)
-            map.insert(mut image.names, clone(name), index)
-            map.insert(mut image.signatures, clone(name), take sig)
-            if external {
-                list.push(mut image.imports, take name)
-            } else {
-                list.push(
-                    mut image.defs,
-                    Definition(
-                        entry: entry,
-                        name: clone(name),
+                    kind: Defined(
+                        linkage: linkage,
                         start: 0,
                         size: 0,
-                        public: public,
-                        hidden: false,
-                        weak: if let Some(attr) = map.get(attrs, name) {
-                            attr == "weak"
-                        } else {
-                            false
-                        },
-                        object: false,
-                        saved: [],
+                        body: Function(entry: entry, sig: take sig, saved: []),
                     ),
-                )
-                list.push(mut rows, (index, i))
+                ),
+            )
+            if public {
+                list.push(mut public_rows, (index, i))
+            } else {
+                list.push(mut local_rows, (index, i))
             }
         }
     }
-    if entry_name != "" && option.is_none(map.get(image.names, entry_name)) {
-        return Error("missing runtime process entry")
+    if entry_name != "" {
+        let Some(id) = named_value(image.symbol_ids, entry_name) else {
+            return Error("missing runtime process entry")
+        }
+        let Defined(body: Function(entry: true, ..), ..) = image.symbols[id].kind else {
+            return Error("missing runtime process entry")
+        }
     }
-    if list.is_empty(rows) || !image.defs[rows[list.len(rows) - 1].0].public {
+    if list.is_empty(public_rows) {
         return Error("missing public runtime definition")
+    }
+    let mut rows = take local_rows
+    for row in public_rows {
+        list.push(mut rows, row)
     }
     for k in m.constants {
         align8(mut image.data)
-        let i = option.unwrap(named_value(image.globals, spelling(m, k.name)))
+        let i = option.unwrap(named_value(image.symbol_ids, spelling(m, k.name)))
         let at = list.len(image.data)
         emit_constant(m, k, mut image)?
-        image.defs[i].start = at
-        image.defs[i].size = list.len(image.data) - at
+        let size = list.len(image.data) - at
+        let Defined(linkage: linkage, ..) = image.symbols[i].kind else {
+            return Error("expected runtime object")
+        }
+        image.symbols[i].kind = Defined(linkage: linkage, start: at, size: size, body: GlobalData)
     }
     if !arm {
         find_leaves(m, rows, mut image)
     }
     for (i, row) in rows {
         let start = list.len(image.code)
-        image.defs[i].start = start
-        function(m, m.functions[row], i, mut image)
+        let saved = function(m, m.functions[row], i, mut image)
             ?=> |why| "\(spelling(m, m.functions[row].name)): \(why)"
-        image.defs[i].size = list.len(image.code) - start
-        if arm && image.defs[i].size >= 0x8000000 {
+        let size = list.len(image.code) - start
+        if arm && size >= 0x8000000 {
             return Error("arm64 function exceeds branch reach")
         }
+        let Defined(
+            linkage: linkage,
+            body: Function(entry: entry, sig: sig, ..),
+            ..,
+        ) = image.symbols[i].kind else {
+            return Error("expected runtime function")
+        }
+        image.symbols[i]
+            .kind = Defined(
+            linkage: linkage,
+            start: start,
+            size: size,
+            body: Function(entry: entry, sig: clone(sig), saved: take saved),
+        )
     }
     Ok(take image)
 }
@@ -392,11 +425,14 @@ fn function(
     f: source.syntax.Function,
     def: u64,
     mut image: Image,
-) -> Result[(), String] {
-    let sig = clone(option.unwrap(map.get(image.signatures, spelling(m, f.name))))
+) -> Result[List[(u8, u64)], String] {
+    let Defined(body: Function(entry: entry, sig: sig, ..), ..) = image.symbols[def].kind else {
+        return Error("expected runtime function")
+    }
+    let sig = clone(sig)
     if !image.arm {
         let plan = classify(image.types, sig)?
-        return x86_function(m, f, def, mut image, sig, plan)
+        return x86_function(m, f, entry, mut image, sig, plan)
     }
     let mut frame = Frame(
         locals: [],
@@ -424,7 +460,7 @@ fn function(
     if list.len(image.code) - start >= 1 << 20 {
         return Error("runtime function exceeds 1 MiB")
     }
-    Ok(())
+    Ok([])
 }
 
 fn statement(
@@ -546,7 +582,13 @@ fn expression(
             }
             let k = expression(m, value, mut frame, mut image)?
             if op == source.syntax.NOT && k == Truth {
-                emit_step(image.arm, mut image.code, mut frame, JoinedWord(digit: 6, op: 0x33, value: 1), 0xd2400129)
+                emit_step(
+                    image.arm,
+                    mut image.code,
+                    mut frame,
+                    JoinedWord(digit: 6, op: 0x33, value: 1),
+                    0xd2400129,
+                )
             } else if op == source.syntax.NEG && signed(k) {
                 emit_step(image.arm, mut image.code, mut frame, Turned(3), 0xcb0903e9)
             } else if op == source.syntax.INVERT && integer(k) {
@@ -575,21 +617,22 @@ fn expression(
                     mut image,
                 )
             }
-            if let Some(index) = named_value(image.names, name) {
-                let sig = clone(option.unwrap(map.get(image.signatures, name)))
-                if image.arm {
-                    if arm_fixed(image, Some(index)) != 64 {
-                        return Error("Darwin variadic imports require direct calls")
+            if let Some(index) = named_value(image.symbol_ids, name) {
+                if let Some(sig) = symbol_signature(image.symbols[index]) {
+                    if image.arm {
+                        if arm_fixed(image, Some(index)) != 64 {
+                            return Error("Darwin variadic imports require direct calls")
+                        }
+                        arm_address(mut image, index)
+                    } else if !is_import(image.symbols[index]) {
+                        list.append(mut image.code, b"\x48\x8d\x05")
+                        relocation(mut image, Sym(index), X86Pc32)
+                    } else {
+                        list.append(mut image.code, b"\x48\x8b\x05")
+                        relocation(mut image, Sym(index), X86GotPcRel)
                     }
-                    arm_address(mut image, index)
-                } else if index < list.len(image.defs) {
-                    list.append(mut image.code, b"\x48\x8d\x05")
-                    relocation(mut image, index, 2)
-                } else {
-                    list.append(mut image.code, b"\x48\x8b\x05")
-                    relocation(mut image, index, 9)
+                    return Ok(callback(mut image.types, sig))
                 }
-                return Ok(callback(mut image.types, sig))
             }
             Error("unknown binding \(name)")
         },
