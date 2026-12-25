@@ -49,12 +49,11 @@ It refuses unless the repository is public and not held, the tag is a new vX.Y.Z
 to the version in the package manifest (in a workspace, the package hirsel.ai/NAME), the
 newest laws.yml run at that commit succeeded, and main has not moved since the checks.
 It also refuses when a workflow that the tag or its release would start can publish: one
-with id-token, packages or contents write, or the release environment. Anything it
-cannot read is a refusal. It creates only the tag and never moves one; make the release
+with id-token, packages or contents write, or the release environment, also in the
+workflows it calls. Anything it cannot read is a refusal. It creates only the tag and never moves one; make the release
 afterwards with `gh release create TAG --verify-tag -R hirsel-lang/NAME`.
 """
 import argparse
-import base64
 import json
 from pathlib import Path
 import re
@@ -78,6 +77,8 @@ ORG_REPO = re.compile(r'hirsel-lang/[A-Za-z0-9._-]+')
 HELD_REPOS = {'hirsel-lang/git', 'hirsel-lang/codecs'}
 LIBRARY_TAG = re.compile(rf'v({CORE})')
 PUBLISH_RIGHTS = ('id-token', 'packages', 'contents')
+WORKFLOW_PATH = r'(\.github/workflows/[A-Za-z0-9._-]+)'
+UNREADABLE = (AttributeError, ImportError, KeyError, RecursionError, TypeError, ValueError)
 
 
 def git(*args, check=True):
@@ -155,6 +156,11 @@ def reuse(run, workflow, commit, fields):
     return 0
 
 
+def start_run(workflow, args, repo=()):
+    fields = [token for field in args.field for token in ('-f', field)]
+    subprocess.run(['gh', 'workflow', 'run', workflow, '--ref', args.ref, *repo, *fields], cwd=ROOT, check=True)
+
+
 def gh_api(path, *options):
     found = subprocess.run(['gh', 'api', *options, path], cwd=ROOT, capture_output=True, text=True)
     if found.returncode:
@@ -214,6 +220,29 @@ def workflow_value(node):
     return value
 
 
+def load_workflow(repo, commit, path):
+    import yaml
+    text = repo_file(repo, path, commit)
+    try:
+        return workflow_value(yaml.compose(text, yaml.SafeLoader))
+    except yaml.YAMLError as error:
+        raise ValueError(f'it is not YAML: {error}') from error
+
+
+def called_workflow(repo, commit, called):
+    """Return the (repository, commit, path) that `uses: CALLED` runs in a workflow of REPO at COMMIT."""
+    if local := re.fullmatch(rf'\./{WORKFLOW_PATH}', called):
+        return repo, commit, local[1]
+    if shared := re.fullmatch(rf'({ORG_REPO.pattern})/{WORKFLOW_PATH}@([0-9a-f]{{40}})', called):
+        return shared[1], shared[3], shared[2]
+    raise ValueError(f'it calls {called}, which is not a fixed hirsel-lang commit')
+
+
+def triggers(workflow):
+    on = workflow['on']
+    return on if isinstance(on, dict) else dict.fromkeys([on] if isinstance(on, str) else on, '')
+
+
 def filter_matches(patterns, tag):
     """Apply a GitHub branch or tag filter: the last pattern that matches decides."""
     matched = False
@@ -230,8 +259,6 @@ def filter_matches(patterns, tag):
 
 def starts_on_tag(on, tag):
     """Whether pushing TAG, or making a release of it, starts a workflow with these triggers."""
-    if not isinstance(on, dict):
-        on = dict.fromkeys([on] if isinstance(on, str) else on, '')
     if 'create' in on or 'release' in on:
         return True
     if 'push' in on:
@@ -254,11 +281,14 @@ def starts_on_tag(on, tag):
     return False
 
 
-def can_publish(repo, workflow):
-    """Whether a job of WORKFLOW, or a reusable workflow it calls, gets rights to publish."""
+def can_publish(repo, commit, workflow, called=False):
+    """Whether a job of WORKFLOW, or a reusable workflow it calls, gets rights to publish.
+
+    A CALLED workflow that states no permissions has those of the job that calls it, which were checked there.
+    """
     jobs = list(workflow['jobs'].values())
     stated = [part['permissions'] for part in [workflow, *jobs] if 'permissions' in part]
-    if 'permissions' not in workflow and any('permissions' not in job for job in jobs):
+    if not called and 'permissions' not in workflow and any('permissions' not in job for job in jobs):
         default = json.loads(gh_api(f'repos/{repo}/actions/permissions/workflow'))['default_workflow_permissions']
         stated.append(f'{default}-all')
     for rights in stated:
@@ -277,11 +307,15 @@ def can_publish(repo, workflow):
             raise ValueError('its environment is an expression')
         if name.lower() == 'release':
             return True
+    for job in jobs:
+        if 'uses' in job:
+            target = called_workflow(repo, commit, job['uses'])
+            if can_publish(*target[:2], load_workflow(*target), called=True):
+                return True
     return False
 
 
 def publisher_refusal(repo, commit, tag):
-    import yaml
     directory = '.github/workflows'
     for entry in json.loads(gh_api(f'repos/{repo}/contents/{directory}?ref={commit}')):
         name = entry['name']
@@ -290,10 +324,10 @@ def publisher_refusal(repo, commit, tag):
         try:
             if entry['type'] != 'file':
                 raise ValueError('it is not a regular file')
-            workflow = workflow_value(yaml.compose(repo_file(repo, f'{directory}/{name}', commit), yaml.SafeLoader))
-            if starts_on_tag(workflow['on'], tag) and can_publish(repo, workflow):
+            workflow = load_workflow(repo, commit, f'{directory}/{name}')
+            if starts_on_tag(triggers(workflow), tag) and can_publish(repo, commit, workflow):
                 return f'{name} would start on the tag or its release and can publish'
-        except (AttributeError, KeyError, RecursionError, TypeError, ValueError, yaml.YAMLError) as error:
+        except UNREADABLE as error:
             return f'cannot tell whether {name} would publish: {error!r}'
     return None
 
@@ -347,10 +381,8 @@ def tag_library(args, workflow):
     return 0
 
 
-def trial_refusal(repo, commit, path, rights=None):
-    """Why a run of PATH that a person starts could publish, or None. A called workflow gets its caller's RIGHTS."""
-    import yaml
-    workflow = workflow_value(yaml.compose(repo_file(repo, path, commit), yaml.SafeLoader))
+def trial_refusal(repo, commit, path, workflow, rights=None):
+    """Why a run of WORKFLOW that a person starts could publish, or None. A called workflow gets its caller's RIGHTS."""
     rights = workflow.get('permissions', rights)
     if re.search(r'\bsecrets\b', json.dumps(workflow.get('env', '')), re.I):
         return f'{path} uses a secret'
@@ -364,27 +396,22 @@ def trial_refusal(repo, commit, path, rights=None):
             return f'job {name} of {path} has an environment'
         if re.search(r'\bsecrets\b', json.dumps(job), re.I):
             return f'job {name} of {path} uses a secret'
-        if called := job.get('uses'):
-            local = re.fullmatch(r'\./(\.github/workflows/[A-Za-z0-9._-]+)', called)
-            shared = re.fullmatch(r'(hirsel-lang/[A-Za-z0-9._-]+)/(\.github/workflows/[A-Za-z0-9._-]+)@([0-9a-f]{40})', called)
-            if not local and not shared:
-                return f'job {name} of {path} calls {called}, which is not a fixed hirsel-lang commit'
-            target = (repo, commit, local[1]) if local else (shared[1], shared[3], shared[2])
-            if failure := trial_refusal(*target, granted):
+        if 'uses' in job:
+            target = called_workflow(repo, commit, job['uses'])
+            if failure := trial_refusal(*target, load_workflow(*target), granted):
                 return failure
     return None
 
 
-def trial_gate(repo, ref, commit, path):
-    """Check that starting release workflow PATH by hand on REF can only be a trial."""
-    import yaml
+def trial_gate(repo, ref, commit, path, workflow):
+    """Check that starting release WORKFLOW by hand on REF can only be a trial."""
     try:
         for kind, wanted in ('heads', True), ('tags', False):
             rows = json.loads(gh_api(f'repos/{repo}/git/matching-refs/{kind}/{quote(ref)}'))
             if any(row['ref'] == f'refs/{kind}/{ref}' for row in rows) != wanted:
                 return f'a trial of {path} runs on a branch whose name is not also a tag, not on {ref}'
-        return trial_refusal(repo, commit, path)
-    except (AttributeError, KeyError, RecursionError, TypeError, ValueError, yaml.YAMLError) as error:
+        return trial_refusal(repo, commit, path, workflow)
+    except UNREADABLE as error:
         return f'cannot tell whether {path} would publish: {error!r}'
 
 
@@ -392,20 +419,21 @@ def dispatch_sibling(args, workflow):
     """Dispatch WORKFLOW of another hirsel-lang repository, which has no checkout here."""
     repo = args.repo
     path = f'.github/workflows/{workflow}'
-    found = subprocess.run(['gh', 'api', f'repos/{repo}/contents/{path}?ref={quote(args.ref, safe="")}'],
-                           cwd=ROOT, capture_output=True, text=True)
-    if found.returncode:
-        return refuse(f'{repo} has no {path} at {args.ref}: {found.stderr.strip()}')
-    content = base64.b64decode(json.loads(found.stdout)['content']).decode()
-    if not re.search(r'^\s*workflow_dispatch\b|[\[,{]\s*workflow_dispatch\b', content, re.M):
+    try:
+        commit = gh_api(f'repos/{repo}/commits/{quote(args.ref, safe="")}', '--jq', '.sha').strip()
+        if not re.fullmatch(r'[0-9a-f]{40}', commit):
+            raise ValueError(f'{commit!r} is not a commit')
+    except ValueError as error:
+        return refuse(f'cannot resolve {args.ref} in {repo}: {error}')
+    try:
+        definition = load_workflow(repo, commit, path)
+        by_hand = 'workflow_dispatch' in triggers(definition)
+    except UNREADABLE as error:
+        return refuse(f'{repo} has no usable {path} at {args.ref}: {error!r}')
+    if not by_hand:
         return refuse(f'{repo} {path} at {args.ref} does not declare workflow_dispatch')
-    head = subprocess.run(['gh', 'api', f'repos/{repo}/commits/{quote(args.ref, safe="")}', '--jq', '.sha'],
-                          cwd=ROOT, capture_output=True, text=True)
-    commit = head.stdout.strip()
-    if head.returncode or not re.fullmatch(r'[0-9a-f]{40}', commit):
-        return refuse(f'cannot resolve {args.ref} in {repo}: {head.stderr.strip()}')
     if workflow.startswith('release') or workflow == EDITOR_WORKFLOW:
-        if failure := trial_gate(repo, args.ref, commit, path):
+        if failure := trial_gate(repo, args.ref, commit, path, definition):
             return refuse(failure)
     print(f'ci-dispatch: {repo} {workflow} at {args.ref} ({commit[:12]})', flush=True)
     if run := run_at(workflow, commit, ('-R', repo), completed=True):
@@ -413,10 +441,136 @@ def dispatch_sibling(args, workflow):
     if args.dry_run:
         print('ci-dispatch: every gate passed; --dry-run, nothing dispatched', flush=True)
         return 0
-    fields = [token for field in args.field for token in ('-f', field)]
-    subprocess.run(['gh', 'workflow', 'run', workflow, '--ref', args.ref, '-R', repo, *fields],
-                   cwd=ROOT, check=True)
+    start_run(workflow, args, ('-R', repo))
     print(f'ci-dispatch: dispatched {repo} {workflow} at {args.ref} ({commit[:12]})', flush=True)
+    return 0
+
+
+def dirty_refusal():
+    if git('status', '--porcelain', '--untracked-files=no'):
+        return 'the checkout has tracked changes; the gates must see the commit the run builds'
+    return None
+
+
+def pinned_editor_version():
+    revision = (ROOT / 'editors/clients.rev').read_text().strip()
+    if not re.fullmatch('[0-9a-f]{40}', revision):
+        raise ValueError('editor clients require a full commit ID')
+    with tempfile.TemporaryDirectory() as scratch:
+        clients = ['git', '-C', scratch]
+        subprocess.run([*clients, 'init', '--quiet'], check=True)
+        subprocess.run([*clients, 'fetch', '--quiet', '--depth=1', '--no-tags',
+                        'https://github.com/hirsel-lang/editors.git', revision], check=True)
+        package = subprocess.check_output([*clients, 'show', f'{revision}:vscode/package.json'])
+    return json.loads(package)['version']
+
+
+def cut_home_tag(args, workflow):
+    """Tag the head of this repository's release branch, or of main for an editor tag, and push the tag."""
+    if workflow not in ('release.yml', EDITOR_WORKFLOW):
+        return refuse('--push-tag takes release.yml or editor-release.yml')
+    commit = git('rev-parse', 'HEAD')
+    _, tag = remote_refs(args.ref)
+    if workflow == EDITOR_WORKFLOW:
+        try:
+            version = pinned_editor_version()
+        except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
+            return refuse(f'cannot read the pinned editor version: {error}')
+        if not EDITOR_TAG.fullmatch(args.ref) or args.ref != f'editor-v{version}':
+            return refuse(f'editor tag must match pinned vscode/package.json (editor-v{version})')
+        source = 'main'
+    else:
+        try:
+            source = f'release/{check_release_tag(args.ref)}'
+        except (OSError, ValueError) as error:
+            return refuse(str(error))
+    if args.field:
+        return refuse('a tag push takes no workflow inputs')
+    if tag is not None:
+        return refuse(f'tag {args.ref} already exists on origin')
+    if failure := release_cut_refusal(source, commit) or dirty_refusal():
+        return refuse(failure)
+    print(f'ci-dispatch: {workflow} at {args.ref} ({commit[:12]})', flush=True)
+    if run := run_at(workflow, commit):
+        return refuse(f"{workflow} run {run['databaseId']} is in flight at {commit[:12]}; "
+                      'cut the tag after it ends')
+    version = RELEASE_TAG.fullmatch(args.ref)
+    try:
+        if version and version[2] is not None:
+            import release_prepare
+            release_prepare.evidence(release_decision.candidate_directory(args.ref),
+                                     dict(tag=args.ref, commit=commit, kind="pre"))
+        else:
+            release_decision.require_release(args.ref, commit)
+    except (OSError, KeyError, ValueError) as error:
+        return refuse(str(error))
+    if args.dry_run:
+        print('ci-dispatch: every gate passed; --dry-run, nothing dispatched', flush=True)
+        return 0
+    if failure := release_cut_refusal(source, commit):
+        return refuse(failure)
+    subprocess.run(['git', 'tag', '-a', args.ref, '-m', args.ref, commit], cwd=ROOT, check=True)
+    subprocess.run(['git', 'push', 'origin', f'refs/tags/{args.ref}'], cwd=ROOT, check=True)
+    print(f'ci-dispatch: dispatched {workflow} at {args.ref} ({commit[:12]})', flush=True)
+    return 0
+
+
+def mac_refusal(fields, tag, head):
+    """Why release-macos.yml cannot run: it builds an existing tag or the exact candidate its inputs name."""
+    named = [(name, value) for name, _, value in (field.partition('=') for field in fields)
+             if name in {'candidate_tag', 'candidate_commit'}]
+    if not named:
+        return None if tag else 'release-macos.yml requires an existing tag or an exact candidate'
+    candidate = dict(named)
+    if len(named) != 2 or len(candidate) != 2:
+        return 'provide candidate_tag and candidate_commit once each'
+    try:
+        check_release_tag(candidate['candidate_tag'])
+    except (OSError, ValueError) as error:
+        return str(error)
+    if candidate['candidate_commit'] != head:
+        return 'candidate_commit must equal the checked-out commit'
+    return None
+
+
+def dispatch_home(args, workflow):
+    """Dispatch WORKFLOW of this repository at the checked-out commit."""
+    head = git('rev-parse', 'HEAD')
+    branch, tag = remote_refs(args.ref)
+    version = RELEASE_TAG.fullmatch(args.ref)
+    if workflow == 'release-macos.yml':
+        if failure := mac_refusal(args.field, tag, head):
+            return refuse(failure)
+    if workflow == 'release.yml' and version and version[2] is not None:
+        return refuse('run tools/toolchain-dist/cut pre TAG --commit SHA on the signing host for a prerelease')
+    release_branch = None
+    if tag and workflow == 'release.yml':
+        try:
+            release_branch = f'release/{check_release_tag(args.ref)}'
+        except (OSError, ValueError) as error:
+            return refuse(str(error))
+    elif tag and version:
+        release_branch = f'release/{version[1]}'
+    if branch and tag and branch != tag:
+        return refuse(f'{args.ref} names both a branch and a tag on origin at different commits')
+    commit = tag or branch
+    if commit is None:
+        return refuse(f'origin has no branch or tag {args.ref}')
+    if commit != head:
+        return refuse(f'origin {args.ref} is {commit[:12]} but HEAD is {head[:12]}; '
+                      'check out the commit the run builds')
+    if release_branch and not on_release_history(commit, release_branch):
+        return refuse(f'tag {args.ref} commit {commit[:12]} is outside main and {release_branch}')
+    if failure := dirty_refusal():
+        return refuse(failure)
+    print(f'ci-dispatch: {workflow} at {args.ref} ({commit[:12]})', flush=True)
+    if run := run_at(workflow, commit):
+        return reuse(run, workflow, commit, args.field)
+    if args.dry_run:
+        print('ci-dispatch: every gate passed; --dry-run, nothing dispatched', flush=True)
+        return 0
+    start_run(workflow, args)
+    print(f'ci-dispatch: dispatched {workflow} at {args.ref} ({commit[:12]})', flush=True)
     return 0
 
 
@@ -439,106 +593,7 @@ def main(argv):
         return (tag_library if args.push_tag else dispatch_sibling)(args, workflow)
     if not (ROOT / '.github/workflows' / workflow).is_file():
         return refuse(f'.github/workflows/{workflow} does not exist')
-    head = git('rev-parse', 'HEAD')
-    if args.push_tag and workflow not in ('release.yml', EDITOR_WORKFLOW):
-        return refuse('--push-tag takes release.yml or editor-release.yml')
-    branch, tag = remote_refs(args.ref)
-    release_branch = None
-    version = RELEASE_TAG.fullmatch(args.ref)
-    prerelease = version is not None and version[2] is not None
-    if workflow == 'release-macos.yml':
-        candidate_fields = [field.partition('=') for field in args.field]
-        candidate_fields = [(name, value) for name, _, value in candidate_fields
-                            if name in {'candidate_tag', 'candidate_commit'}]
-        if candidate_fields:
-            candidate = dict(candidate_fields)
-            if len(candidate_fields) != 2 or set(candidate) != {'candidate_tag', 'candidate_commit'}:
-                return refuse('provide candidate_tag and candidate_commit once each')
-            try:
-                check_release_tag(candidate['candidate_tag'])
-            except (OSError, ValueError) as error:
-                return refuse(str(error))
-            if candidate['candidate_commit'] != head:
-                return refuse('candidate_commit must equal the checked-out commit')
-        elif not tag:
-            return refuse('release-macos.yml requires an existing tag or an exact candidate')
-    if workflow == 'release.yml' and prerelease and not args.push_tag:
-        return refuse('run tools/toolchain-dist/cut pre TAG --commit SHA on the signing host for a prerelease')
-    if args.push_tag and workflow == EDITOR_WORKFLOW:
-        try:
-            revision = (ROOT / 'editors/clients.rev').read_text().strip()
-            if not re.fullmatch('[0-9a-f]{40}', revision):
-                raise ValueError('editor clients require a full commit ID')
-            with tempfile.TemporaryDirectory() as scratch:
-                clients = ['git', '-C', scratch]
-                subprocess.run([*clients, 'init', '--quiet'], check=True)
-                subprocess.run([*clients, 'fetch', '--quiet', '--depth=1', '--no-tags',
-                                'https://github.com/hirsel-lang/editors.git', revision], check=True)
-                package = subprocess.check_output([*clients, 'show', f'{revision}:vscode/package.json'])
-            version = json.loads(package)['version']
-        except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
-            return refuse(f'cannot read the pinned editor version: {error}')
-        if not EDITOR_TAG.fullmatch(args.ref) or args.ref != f'editor-v{version}':
-            return refuse(f'editor tag must match pinned vscode/package.json (editor-v{version})')
-        release_branch = 'main'
-    elif args.push_tag or (tag and workflow == 'release.yml'):
-        try:
-            release_branch = f'release/{check_release_tag(args.ref)}'
-        except (OSError, ValueError) as error:
-            return refuse(str(error))
-    elif tag and (version := RELEASE_TAG.fullmatch(args.ref)):
-        release_branch = f'release/{version[1]}'
-    if args.push_tag:
-        if args.field:
-            return refuse('a tag push takes no workflow inputs')
-        if tag is not None:
-            return refuse(f'tag {args.ref} already exists on origin')
-        if failure := release_cut_refusal(release_branch, head):
-            return refuse(failure)
-        commit = head
-    else:
-        if branch and tag and branch != tag:
-            return refuse(f'{args.ref} names both a branch and a tag on origin at different commits')
-        commit = tag or branch
-        if commit is None:
-            return refuse(f'origin has no branch or tag {args.ref}')
-        if commit != head:
-            return refuse(f'origin {args.ref} is {commit[:12]} but HEAD is {head[:12]}; '
-                          'check out the commit the run builds')
-        if tag and release_branch and not on_release_history(commit, release_branch):
-            return refuse(f'tag {args.ref} commit {commit[:12]} is outside main and {release_branch}')
-    if git('status', '--porcelain', '--untracked-files=no'):
-        return refuse('the checkout has tracked changes; the gates must see the commit the run builds')
-
-    print(f'ci-dispatch: {workflow} at {args.ref} ({commit[:12]})', flush=True)
-    if run := run_at(workflow, commit):
-        if args.push_tag:
-            return refuse(f"{workflow} run {run['databaseId']} is in flight at {commit[:12]}; "
-                          'cut the tag after it ends')
-        return reuse(run, workflow, commit, args.field)
-    if args.push_tag:
-        try:
-            if prerelease:
-                import release_prepare
-                release_prepare.evidence(release_decision.candidate_directory(args.ref),
-                                         dict(tag=args.ref, commit=commit, kind="pre"))
-            else:
-                release_decision.require_release(args.ref, commit)
-        except (OSError, KeyError, ValueError) as error:
-            return refuse(str(error))
-    if args.dry_run:
-        print('ci-dispatch: every gate passed; --dry-run, nothing dispatched', flush=True)
-        return 0
-    if args.push_tag:
-        if failure := release_cut_refusal(release_branch, commit):
-            return refuse(failure)
-        subprocess.run(['git', 'tag', '-a', args.ref, '-m', args.ref, commit], cwd=ROOT, check=True)
-        subprocess.run(['git', 'push', 'origin', f'refs/tags/{args.ref}'], cwd=ROOT, check=True)
-    else:
-        fields = [token for field in args.field for token in ('-f', field)]
-        subprocess.run(['gh', 'workflow', 'run', workflow, '--ref', args.ref, *fields], cwd=ROOT, check=True)
-    print(f'ci-dispatch: dispatched {workflow} at {args.ref} ({commit[:12]})', flush=True)
-    return 0
+    return (cut_home_tag if args.push_tag else dispatch_home)(args, workflow)
 
 
 if __name__ == '__main__':
