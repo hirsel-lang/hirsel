@@ -439,9 +439,12 @@ A request that starts with `HIRSEL_DEADLINE1` sets or reports on the command's w
 limits. The 16-byte key is followed by an operation word, a value word and text.
 `native/deadline.hirsel` lists the operations. The launcher keeps the two limits, the
 current package and phase, and one note for each compiler thread naming its function and
-pass. One timer covers the nearer limit. When it fires, the launcher writes the
+pass. One timer covers the nearer limit. When a limit is due, the launcher writes the
 `timeout:` line, stops the processes it started and exits 71, whatever the compiler
-threads are doing. Changing a note takes no system call.
+threads are doing. A signal that arrives after its limit was moved or cleared sets the
+timer again and the command continues. The signal reads one published copy of the table,
+so the line never mixes two states. A new phase or package retires the older notes.
+Changing a note takes no system call.
 
 ### Compile trace
 

@@ -4,6 +4,8 @@
 // 3. place_exec and ResolverPlace with value == 0 / extra_env_entry == 0 (no premature NUL slot).
 // 4. Full StartOptions matrix (extra_env_entry x RightsDelivery x exec_in_place x fixture_fd)
 //    and host_child (pins + fd 7 without HIRSEL_SECRET_RIGHTS), proving zero else-if shadowing.
+// 5. A deadline signal at any instruction of a request or note reports one whole state, and a
+//    signal before the limit is due leaves the command running.
 
 // .
 const so_dot: Inline[u64, 1] = [46]
@@ -154,6 +156,7 @@ fn so_layout_and_validation_laws(probe_fd: u64, cwd: u64) noalloc {
             && rt.offset_of(LinuxLaunchState, own_envp) == 224,
         15,
     )
+    so_assert(grant_layout_ok(), 22)
 
     let streams = [0, 1, 2]
     let argv = [rt.global(so_matrix_arg0), 0]
@@ -345,6 +348,335 @@ fn so_matrix_laws(probe_fd: u64, cwd: u64) noalloc {
     }
 }
 
+// "timeout: "
+const so_timeout: Inline[u64, 2] = [0x3a74756f656d6974, 0x20]
+
+// " exceeded "
+const so_exceeded: Inline[u64, 2] = [0x6564656563786520, 0x2064]
+
+// " after "
+const so_after: Inline[u64, 1] = [0x20726574666120]
+
+const so_walk: Inline[u64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+
+// The interrupted writer, and the only lines a signal inside it may print.
+type SoWalk {
+    stepping: u64,
+    countdown: u64,
+    read_end: u64,
+    write_end: u64,
+    before: u64,
+    after: u64,
+    may_survive: u64,
+    code: u64,
+}
+
+type SoLine {
+    len: u64,
+    text: Inline[u8, 248],
+}
+
+@private_kernel
+fn so_run(at: u64, letter: u64, n: u64) -> u64 noalloc {
+    let mut i = 0
+    while i < n {
+        rt.store8(at + i, letter)
+        i = i + 1
+    }
+    at + n
+}
+
+// timeout: aaa(bbb) exceeded lll after 
+@private_kernel
+fn so_line(dst: u64, a: u64, an: u64, b: u64, bn: u64, l: u64, ln: u64) noalloc {
+    let text = dst + rt.offset_of(SoLine, text)
+    rt.copy(text, rt.global(so_timeout), 9)
+    let mut end = so_run(text + 9, a, an)
+    end = so_run(end, 40, 1)
+    end = so_run(end, b, bn)
+    end = so_run(end, 41, 1)
+    rt.copy(end, rt.global(so_exceeded), 10)
+    end = so_run(end + 10, l, ln)
+    rt.copy(end, rt.global(so_after), 7)
+    rt.store64(dst, end + 7 - text)
+}
+
+@private_kernel
+fn so_unblock_alarm() noalloc {
+    let none = [0u64]
+    let set = rt.syscall(14, 2, rt.ptr(none), 0, 8)
+}
+
+@private_kernel
+fn so_alarm_self() noalloc {
+    let sent = rt.syscall(62, rt.syscall(39), 14)
+}
+
+// Whole milliseconds, or 60000 when the line does not end in a time below a minute.
+@private_kernel
+fn so_elapsed_ms(p: u64, end: u64) -> u64 noalloc {
+    let mut at = p
+    let mut whole = 0
+    while at < end && rt.load8(at) >= 48 && rt.load8(at) <= 57 && whole < 60000 {
+        whole = whole * 10 + rt.load8(at) - 48
+        at = at + 1
+    }
+    let left = end - at
+    if at == p {
+        60000
+    } else if left == 3 && rt.load8(at) == 109 && rt.load8(at + 1) == 115 && whole < 1000 {
+        whole
+    } else if left == 4 && rt.load8(at) == 46 && rt.load8(at + 2) == 115 && whole < 60 {
+        whole * 1000 + (rt.load8(at + 1) - 48) * 100
+    } else {
+        60000
+    }
+}
+
+@private_kernel
+fn so_is_line(got: u64, n: u64, want: u64) -> bool noalloc {
+    let len = rt.load64(want)
+    n > len
+        && same(got, want + rt.offset_of(SoLine, text), len)
+        && so_elapsed_ms(got + len, got + n) < 60000
+}
+
+// A copy of the process, stopped at this instruction, takes the alarm.
+@private_kernel
+fn so_interrupt() noalloc {
+    let w = rt.borrow(SoWalk, rt.global(so_walk))
+    let child = rt.syscall(57)
+    if child == 0 {
+        let moved = rt.syscall(33, w.write_end, 2)
+        so_alarm_self()
+        so_unblock_alarm()
+        so_fail(0)
+    }
+    so_assert(!failed(child), w.code)
+    let st = rt.stack_alloc(8, 8)
+    so_assert(rt.syscall(61, child, st, 0, 0) == child, w.code)
+    if rt.load32(st) == 0 {
+        so_assert(w.may_survive != 0, w.code)
+    } else {
+        so_assert(rt.load32(st) == 71 << 8, w.code)
+        let got = rt.stack_alloc(1024, 8)
+        let n = rt.syscall(0, w.read_end, got, 1024)
+        so_assert(!failed(n), w.code)
+        so_assert(
+            (w.before != 0 && so_is_line(got, n, w.before))
+                || (w.after != 0 && so_is_line(got, n, w.after)),
+            w.code,
+        )
+    }
+}
+
+// The trap flag in the saved x86-64 flags stops the writer after each instruction.
+@private_kernel
+fn so_step(sig: u64, info: u64, context: u64) noalloc {
+    let w = rt.borrow_mut(SoWalk, rt.global(so_walk))
+    let flags = context + 176
+    if w.stepping == 0 {
+        rt.store64(flags, rt.load64(flags) & 0xfffffffffffffeff)
+    } else {
+        rt.store64(flags, rt.load64(flags) | 0x100)
+        w.countdown = w.countdown - 1
+        if w.countdown == 0 {
+            w.countdown = 7
+            so_interrupt()
+        }
+    }
+}
+
+@private_kernel
+fn so_deadline(op: u64, value: u64, letter: u64, n: u64) noalloc {
+    let packet = rt.stack_alloc(256, 8)
+    rt.store64(packet + 16, op)
+    rt.store64(packet + 24, value)
+    let end = so_run(packet + 32, letter, n)
+    so_assert(deadline_packet(packet, end - packet) == end - packet, 100)
+}
+
+@private_kernel
+fn so_note(op: u64, letter: u64, n: u64) noalloc {
+    let text = rt.stack_alloc(256, 8)
+    let end = so_run(text, letter, n)
+    compiler_note(op, text, end - text)
+}
+
+type SoAct =
+    Limit(u64)
+    | Budget(u64)
+    | Package
+    | Phase
+    | Ended
+    | NoteFunction
+    | NotePass
+    | NotePhase
+
+@private_kernel
+fn so_act(act: SoAct, letter: u64, n: u64) noalloc {
+    match act {
+        Limit(ns) => so_deadline(1, ns, letter, n),
+        Budget(ns) => so_deadline(2, ns, letter, n),
+        Package => so_deadline(3, 0, letter, n),
+        Phase => so_deadline(4, 0, letter, n),
+        Ended => so_deadline(5, 0, letter, n),
+        NoteFunction => so_note(1, letter, n),
+        NotePass => so_note(2, letter, n),
+        NotePhase => so_note(3, letter, n),
+    }
+}
+
+@private_kernel
+fn so_walk_act(act: SoAct, letter: u64, n: u64, before: u64, after: u64, code: u64) noalloc {
+    let w = rt.borrow_mut(SoWalk, rt.global(so_walk))
+    w.before = before
+    w.after = after
+    w.may_survive = if before == 0 || after == 0 {
+        1
+    } else {
+        0
+    }
+    w.code = code
+    w.countdown = 1
+    w.stepping = 1
+    let stepped = rt.syscall(62, rt.syscall(39), 5)
+    so_act(act, letter, n)
+    w.stepping = 0
+    w.before = after
+    w.may_survive = if after == 0 {
+        1
+    } else {
+        0
+    }
+    so_interrupt()
+}
+
+// Every text is a run of one letter, so a line made from two states matches neither.
+@private_kernel
+fn so_interrupted_writer_laws() noalloc {
+    let action = rt.stack_alloc(32, 8)
+    rt.zero(action, 32)
+    rt.store64(action, rt.ptr(so_step))
+    rt.store64(action + 8, 0x4000004)
+    rt.store64(action + 16, rt.ptr(hirsel_sigreturn))
+    so_assert(rt.syscall(13, 5, action, 0, 8) == 0, 101)
+    let alarm = [0x2000u64]
+    so_assert(rt.syscall(14, 0, rt.ptr(alarm), 0, 8) == 0, 101)
+    let ends = rt.stack_alloc(8, 8)
+    so_assert(rt.syscall(22, ends) == 0, 101)
+    let w = rt.borrow_mut(SoWalk, rt.global(so_walk))
+    w.read_end = rt.load32(ends)
+    w.write_end = rt.load32(ends + 4)
+
+    let old = rt.stack_alloc(bytes[SoLine], 8)
+    let new = rt.stack_alloc(bytes[SoLine], 8)
+    so_act(Limit(1), 108, 5)
+    so_act(Package, 112, 20)
+    so_act(Phase, 97, 6)
+
+    so_line(old, 97, 6, 112, 20, 108, 5)
+    so_line(new, 98, 9, 112, 20, 108, 5)
+    so_walk_act(Phase, 98, 9, old, new, 102)
+    so_line(old, 98, 9, 113, 30, 108, 5)
+    so_walk_act(Package, 113, 30, new, old, 103)
+
+    so_walk_act(NoteFunction, 102, 12, old, old, 104)
+    so_line(new, 120, 7, 102, 12, 108, 5)
+    so_walk_act(NotePass, 120, 7, old, new, 105)
+    so_line(old, 121, 11, 102, 12, 108, 5)
+    so_walk_act(NotePass, 121, 11, new, old, 106)
+    so_line(new, 98, 9, 113, 30, 108, 5)
+    so_walk_act(NoteFunction, 103, 3, old, new, 107)
+    so_act(NotePass, 122, 4)
+    so_line(old, 122, 4, 103, 3, 108, 5)
+    so_line(new, 99, 5, 113, 30, 108, 5)
+    so_walk_act(NotePhase, 99, 5, old, new, 108)
+    so_act(NoteFunction, 104, 8)
+    so_act(NotePass, 119, 10)
+    so_line(old, 119, 10, 104, 8, 108, 5)
+    so_line(new, 99, 5, 114, 17, 108, 5)
+    so_walk_act(Package, 114, 17, old, new, 114)
+    so_act(Package, 113, 30)
+    so_line(new, 99, 5, 113, 30, 108, 5)
+
+    so_line(old, 99, 5, 113, 30, 109, 8)
+    so_walk_act(Limit(1), 109, 8, new, old, 109)
+    so_walk_act(Limit(0), 109, 0, old, 0, 110)
+    so_line(new, 99, 5, 113, 30, 107, 6)
+    so_walk_act(Budget(1), 107, 6, 0, new, 111)
+    so_walk_act(Ended, 100, 4, new, 0, 112)
+    so_act(Limit(3600000000000), 108, 5)
+    so_walk_act(Limit(7200000000000), 109, 8, 0, 0, 113)
+}
+
+@private_kernel
+fn so_early_signal_law() noalloc {
+    let ends = rt.stack_alloc(8, 8)
+    so_assert(rt.syscall(22, ends) == 0, 120)
+    let child = rt.syscall(57)
+    if child == 0 {
+        let moved = rt.syscall(33, rt.load32(ends + 4), 2)
+        so_act(Limit(30000000), 108, 5)
+        // The timer's one signal comes early, so only the handler can set it again.
+        let stopped = [0u64, 0u64, 0u64, 0u64]
+        let disarmed = rt.syscall(38, 0, rt.ptr(stopped), 0)
+        so_alarm_self()
+        let second = [2u64, 0u64]
+        let slept = rt.syscall(35, rt.ptr(second), 0)
+        so_fail(3)
+    }
+    let st = rt.stack_alloc(8, 8)
+    so_assert(rt.syscall(61, child, st, 0, 0) == child && rt.load32(st) == 71 << 8, 121)
+    let got = rt.stack_alloc(1024, 8)
+    let n = rt.syscall(0, rt.load32(ends), got, 1024)
+    // "timeout:  exceeded lllll after "
+    so_assert(!failed(n) && n > 31 && so_elapsed_ms(got + 31, got + n) >= 30, 122)
+    so_assert(so_elapsed_ms(got + 31, got + n) < 60000, 123)
+}
+
+@private_kernel
+fn so_note_owner_law() noalloc {
+    so_act(Package, 112, 20)
+    let t = rt.load64(rt.global(deadline_table))
+    let held = note_slot(t, 1, true)
+    so_act(Phase, 97, 6)
+    let other = note_slot(t, 2, true)
+    so_assert(held != 0 && other != 0 && held != other, 130)
+}
+
+// Each law runs in its own process, since it changes signals, timers and the table.
+@private_kernel
+fn so_deadline_laws() noalloc {
+    let mut law = 0
+    while law < 3 {
+        let child = rt.syscall(57)
+        if child == 0 {
+            if law == 0 {
+                so_early_signal_law()
+            } else if law == 1 {
+                so_note_owner_law()
+            } else {
+                so_interrupted_writer_laws()
+            }
+            so_fail(0)
+        }
+        let st = rt.stack_alloc(8, 8)
+        so_assert(rt.syscall(61, child, st, 0, 0) == child, 140)
+        let status = rt.load32(st)
+        if status != 0 {
+            so_fail(
+                if (status & 127) == 0 {
+                    status >> 8
+                } else {
+                    141
+                },
+            )
+        }
+        law = law + 1
+    }
+}
+
 @private_kernel
 pub fn hirsel_core_start_options_slot(argc: i32, argv: u64, env: u64) -> i32 noalloc {
     hirsel_core_boot(env, 0, 0)
@@ -360,6 +692,7 @@ pub fn hirsel_core_start_options_slot(argc: i32, argv: u64, env: u64) -> i32 noa
     if first == 109 {
         // "matrix"
         so_matrix_laws(probe_fd, cwd)
+        so_deadline_laws()
     } else if first == 112 {
         // "pm" (place-missing) or "pp" (place-present)
         let out = rt.stack_alloc(32, 8)

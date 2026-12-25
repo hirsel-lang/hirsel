@@ -1,9 +1,3 @@
-// Command and compile deadlines. The table is mapped on the first request:
-//   0 command limit, 8 its text length, 16 compile budget, 24 its text length,
-//   32 compile start, 40 command start, 48 package length, 56 phase length,
-//   64 command text, 192 budget text, 320 package, 928 phase,
-//   1024 note slots of 512 bytes: owner, start, label length, pass length,
-//   label at +32 and pass at +448.
 // HIRSEL_DEADLINE1
 const deadline_request: Inline[u64, 2] = [0x445f4c4553524948, 0x31454e494c444145]
 
@@ -18,26 +12,66 @@ const str_after: Inline[u64, 1] = [0x20726574666120]
 
 const deadline_table: u64 = 0
 
-@private_kernel
-fn forget_notes(t: u64) noalloc {
-    let mut p = t + 1024
-    while p < t + 33792 {
-        rt.atomic_store64(p + 8, 0, Release)
-        rt.atomic_store64(p, 0, Release)
-        p = p + 512
-    }
+// One published copy is live and the timer signal reads it without a lock. A
+// writer fills the other copy under the lock and publishes it whole. A new
+// phase or package raises the epoch, which retires every older work note.
+type DeadlineRecord {
+    command_limit: u64,
+    command_start: u64,
+    budget: u64,
+    compile_start: u64,
+    epoch: u64,
+    command_len: u64,
+    budget_len: u64,
+    package_len: u64,
+    phase_len: u64,
+    command_text: Inline[u8, 128],
+    budget_text: Inline[u8, 128],
+    package_text: Inline[u8, 608],
+    phase_text: Inline[u8, 64],
+}
+
+// Only the owning thread writes a note. `turn` is odd while the function
+// changes, and `passes` counts pass names, which alternate between two texts.
+type WorkNote {
+    owner: u64,
+    turn: u64,
+    epoch: u64,
+    start: u64,
+    label_len: u64,
+    passes: u64,
+    pass_len: Inline[u64, 2],
+    label: Inline[u8, 416],
+    pass_text: Inline[u8, 128],
+}
+
+type DeadlineTable {
+    lock: u64,
+    published: u64,
+    reported: u64,
+    records: Inline[DeadlineRecord, 2],
+    notes: Inline[WorkNote, 64],
 }
 
 @private_kernel
-fn put_text(dst: u64, len: u64, src: u64, n: u64, limit: u64) noalloc {
+fn live_record(t: u64, published: u64) -> u64 noalloc {
+    t + rt.offset_of(DeadlineTable, records) + (published & 1) * bytes[DeadlineRecord]
+}
+
+@private_kernel
+fn published_count(t: u64) -> u64 noalloc {
+    rt.atomic_load64(t + rt.offset_of(DeadlineTable, published), Acquire)
+}
+
+@private_kernel
+fn put_text(dst: u64, src: u64, n: u64, limit: u64) -> u64 noalloc {
     let kept = if n > limit {
         limit
     } else {
         n
     }
-    rt.atomic_store64(len, 0, Release)
     rt.copy(dst, src, kept)
-    rt.atomic_store64(len, kept, Release)
+    kept
 }
 
 // Runtime code has no division. Counts stay far below 2^63.
@@ -69,19 +103,22 @@ fn earlier(a: u64, b: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn compile_limit(t: u64) -> u64 noalloc {
-    let began = rt.load64(t + 32)
-    let budget = rt.load64(t + 16)
-    if began == 0 || budget == 0 {
+fn compile_limit(record: u64) -> u64 noalloc {
+    let r = rt.borrow(DeadlineRecord, record)
+    if r.compile_start == 0 || r.budget == 0 {
         0
     } else {
-        began + budget
+        r.compile_start + r.budget
     }
 }
 
 @private_kernel
-fn arm_deadline(t: u64, now: u64) -> u64 noalloc {
-    let at = earlier(rt.load64(t), compile_limit(t))
+fn next_limit(record: u64) -> u64 noalloc {
+    earlier(rt.borrow(DeadlineRecord, record).command_limit, compile_limit(record))
+}
+
+@private_kernel
+fn arm_deadline(at: u64, now: u64) -> u64 noalloc {
     arm_timer(
         if at == 0 {
             0
@@ -93,21 +130,67 @@ fn arm_deadline(t: u64, now: u64) -> u64 noalloc {
     )
 }
 
+@private_kernel
+fn lock_deadlines(t: u64) noalloc {
+    while rt.atomic_cas64(t + rt.offset_of(DeadlineTable, lock), 0, 1, Acquire) != 0 {
+        rt.spin_hint()
+    }
+}
+
+@private_kernel
+fn unlock_deadlines(t: u64) noalloc {
+    rt.atomic_store64(t + rt.offset_of(DeadlineTable, lock), 0, Release)
+}
+
+// The caller holds the lock for all three.
+@private_kernel
+fn edit_record(t: u64) -> u64 noalloc {
+    let published = published_count(t)
+    let next = live_record(t, published + 1)
+    rt.fence(Release)
+    rt.copy(next, live_record(t, published), bytes[DeadlineRecord])
+    next
+}
+
+@private_kernel
+fn publish_record(t: u64) noalloc {
+    rt.atomic_store64(t + rt.offset_of(DeadlineTable, published), published_count(t) + 1, Release)
+}
+
+@private_kernel
+fn name_phase(record: u64, text: u64, n: u64) noalloc {
+    let r = rt.borrow_mut(DeadlineRecord, record)
+    r.epoch = r.epoch + 1
+    r.phase_len = put_text(record + rt.offset_of(DeadlineRecord, phase_text), text, n, 64)
+}
+
+@private_kernel
+fn deadlines() -> u64 noalloc {
+    rt.atomic_load64(rt.global(deadline_table), Acquire)
+}
+
+@private_kernel
+fn mapped_deadlines() -> u64 noalloc {
+    if deadlines() == 0 {
+        let fresh = map_args(bytes[DeadlineTable])
+        if !failed(fresh) && rt.atomic_cas64(rt.global(deadline_table), 0, fresh, AcqRel) != 0 {
+            unmap_args(fresh, bytes[DeadlineTable])
+        }
+    }
+    deadlines()
+}
+
 // Request words after the 16-byte key: operation, value, then text. Operation
 // 1 limits the command, 2 sets the compile budget, 3 starts compiling a
 // package, 4 names the current phase and 5 ends the compile and names what
 // follows. A served request clears its operation word.
 @private_kernel
 fn deadline_packet(data: u64, size: u64) -> u64 noalloc {
-    if rt.load64(rt.global(deadline_table)) == 0 {
-        let fresh = map_args(33792)
-        if !failed(fresh) {
-            rt.store64(rt.global(deadline_table), fresh)
-        }
-    }
-    let t = rt.load64(rt.global(deadline_table))
+    let t = mapped_deadlines()
     let op = rt.load64(data + 16)
     let value = rt.load64(data + 24)
+    let text = data + 32
+    let n = size - 32
     let clock = hirsel_core_sample_time()
     let now = clock.value
     if t == 0 || clock.fault != 0 {
@@ -115,33 +198,51 @@ fn deadline_packet(data: u64, size: u64) -> u64 noalloc {
     } else if op == 0 || op > 5 {
         0 - 22
     } else {
+        lock_deadlines(t)
+        let record = edit_record(t)
+        let r = rt.borrow_mut(DeadlineRecord, record)
         if op == 1 {
-            rt.store64(t + 40, now)
-            rt.store64(
-                t,
-                if value == 0 {
-                    0
-                } else {
-                    now + value
-                },
-            )
-            put_text(t + 64, t + 8, data + 32, size - 32, 128)
-        } else if op == 2 {
-            rt.store64(t + 16, value)
-            put_text(t + 192, t + 24, data + 32, size - 32, 128)
-        } else {
-            forget_notes(t)
-            if op == 5 {
-                rt.store64(t + 32, 0)
-            }
-            if op == 3 {
-                rt.store64(t + 32, now)
-                put_text(t + 320, t + 48, data + 32, size - 32, 608)
+            r.command_start = now
+            r.command_limit = if value == 0 {
+                0
             } else {
-                put_text(t + 928, t + 56, data + 32, size - 32, 64)
+                now + value
             }
+            r
+                .command_len = put_text(
+                record + rt.offset_of(DeadlineRecord, command_text),
+                text,
+                n,
+                128,
+            )
+        } else if op == 2 {
+            r.budget = value
+            r
+                .budget_len = put_text(
+                record + rt.offset_of(DeadlineRecord, budget_text),
+                text,
+                n,
+                128,
+            )
+        } else if op == 3 {
+            r.epoch = r.epoch + 1
+            r.compile_start = now
+            r
+                .package_len = put_text(
+                record + rt.offset_of(DeadlineRecord, package_text),
+                text,
+                n,
+                608,
+            )
+        } else {
+            if op == 5 {
+                r.compile_start = 0
+            }
+            name_phase(record, text, n)
         }
-        let rc = arm_deadline(t, now)
+        publish_record(t)
+        let rc = arm_deadline(next_limit(record), now)
+        unlock_deadlines(t)
         if rc == 0 {
             rt.store64(data + 16, 0)
             size
@@ -151,17 +252,19 @@ fn deadline_packet(data: u64, size: u64) -> u64 noalloc {
     }
 }
 
+// A slot stays with its thread until that thread clears its note.
 @private_kernel
 fn note_slot(t: u64, owner: u64, claim: bool) -> u64 noalloc {
-    let end = t + 33792
-    let mut p = t + 1024
+    let first = t + rt.offset_of(DeadlineTable, notes)
+    let end = t + bytes[DeadlineTable]
+    let mut p = first
     while p < end && rt.atomic_load64(p, Acquire) != owner {
-        p = p + 512
+        p = p + bytes[WorkNote]
     }
     if p == end && claim {
-        p = t + 1024
+        p = first
         while p < end && rt.atomic_cas64(p, 0, owner, AcqRel) != 0 {
-            p = p + 512
+            p = p + bytes[WorkNote]
         }
     }
     if p == end {
@@ -191,14 +294,42 @@ fn note_op_phase() -> u64 noalloc {
     3
 }
 
+@private_kernel
+fn note_function(t: u64, note: u64, text: u64, n: u64) noalloc {
+    let w = rt.borrow_mut(WorkNote, note)
+    let turn = note + rt.offset_of(WorkNote, turn)
+    let clock = hirsel_core_sample_time()
+    let before = rt.atomic_load64(turn, Relaxed)
+    rt.atomic_store64(turn, before + 1, Relaxed)
+    rt.fence(Release)
+    w.epoch = rt.borrow(DeadlineRecord, live_record(t, published_count(t))).epoch
+    w.start = clock.value
+    w.passes = 0
+    w.label_len = put_text(note + rt.offset_of(WorkNote, label), text, n, 416)
+    rt.atomic_store64(turn, before + 2, Release)
+}
+
+@private_kernel
+fn note_pass(note: u64, text: u64, n: u64) noalloc {
+    let count = note + rt.offset_of(WorkNote, passes)
+    let passes = rt.atomic_load64(count, Relaxed) + 1
+    let side = passes & 1
+    rt.fence(Release)
+    let kept = put_text(note + rt.offset_of(WorkNote, pass_text) + side * 64, text, n, 64)
+    rt.store64(note + rt.offset_of(WorkNote, pass_len) + side * 8, kept)
+    rt.atomic_store64(count, passes, Release)
+}
+
 // Compiler threads name the function they are working on and its current pass.
 @private_kernel
 fn compiler_note(op: u64, text: u64, n: u64) noalloc {
     trace_note(op, text, n)
-    let t = rt.load64(rt.global(deadline_table))
+    let t = deadlines()
     if t != 0 && op == note_op_phase() {
-        forget_notes(t)
-        put_text(t + 928, t + 56, text, n, 64)
+        lock_deadlines(t)
+        name_phase(edit_record(t), text, n)
+        publish_record(t)
+        unlock_deadlines(t)
     }
     let p = if t == 0 || op > note_op_pass() {
         0
@@ -207,36 +338,14 @@ fn compiler_note(op: u64, text: u64, n: u64) noalloc {
     }
     if p != 0 {
         if op == note_op_clear() {
-            rt.atomic_store64(p + 8, 0, Release)
-            rt.atomic_store64(p + 24, 0, Release)
-            rt.atomic_store64(p, 0, Release)
+            rt.atomic_store64(p + rt.offset_of(WorkNote, start), 0, Release)
+            rt.atomic_store64(p + rt.offset_of(WorkNote, owner), 0, Release)
         } else if op == note_op_function() {
-            rt.atomic_store64(p + 8, 0, Release)
-            rt.atomic_store64(p + 24, 0, Release)
-            put_text(p + 32, p + 16, text, n, 416)
-            let clock = hirsel_core_sample_time()
-            rt.atomic_store64(p + 8, clock.value, Release)
+            note_function(t, p, text, n)
         } else {
-            put_text(p + 448, p + 24, text, n, 64)
+            note_pass(p, text, n)
         }
     }
-}
-
-// The function that has been running longest is the one a budget ran out on.
-@private_kernel
-fn slowest_note(t: u64) -> u64 noalloc {
-    let mut best = 0
-    let mut since = 0
-    let mut p = t + 1024
-    while p < t + 33792 {
-        let start = rt.atomic_load64(p + 8, Acquire)
-        if start != 0 && rt.atomic_load64(p + 24, Acquire) != 0 && (best == 0 || start < since) {
-            best = p
-            since = start
-        }
-        p = p + 512
-    }
-    best
 }
 
 @private_kernel
@@ -267,41 +376,99 @@ fn append_number(line: u64, at: u64, number: u64) -> u64 noalloc {
     end
 }
 
-// Runs in the timer signal and never returns to the interrupted code.
+// The function that has been running longest is the one a budget ran out on.
 @private_kernel
-fn deadline_expired() noalloc {
-    let t = rt.load64(rt.global(deadline_table))
-    let clock = hirsel_core_sample_time()
-    let whole = rt.load64(t)
-    let compiling = compile_limit(t)
-    let command = compiling == 0 || (whole != 0 && whole <= compiling)
-    let line = rt.stack_alloc(1024, 8)
-    let mut n = append_text(line, 0, rt.global(str_timeout), 9)
-    let note = if rt.load64(t + 32) == 0 {
-        0
-    } else {
-        slowest_note(t)
+fn slowest_note(t: u64, epoch: u64) -> u64 noalloc {
+    let mut best = 0
+    let mut since = 0
+    let mut p = t + rt.offset_of(DeadlineTable, notes)
+    while p < t + bytes[DeadlineTable] {
+        let turn = rt.atomic_load64(p + rt.offset_of(WorkNote, turn), Acquire)
+        let w = rt.borrow(WorkNote, p)
+        let start = w.start
+        if (turn & 1) == 0
+            && start != 0
+            && w.epoch == epoch
+            && w.passes != 0
+            && (best == 0 || start < since) {
+            best = p
+            since = start
+        }
+        p = p + bytes[WorkNote]
     }
-    if note == 0 {
-        n = append_text(line, n, t + 928, rt.load64(t + 56))
-        n = append_subject(line, n, t + 320, rt.load64(t + 48))
+    best
+}
+
+// Appends PASS(FUNCTION) and returns the new end, or `at` when no thread has a
+// settled note. A note that changes while it is copied is chosen again.
+@private_kernel
+fn append_work(line: u64, at: u64, t: u64, epoch: u64) -> u64 noalloc {
+    let mut end = at
+    let mut tries = 0
+    while end == at && tries < 16 {
+        let note = slowest_note(t, epoch)
+        tries = if note == 0 {
+            16
+        } else {
+            tries + 1
+        }
+        if note != 0 {
+            let turn = rt.atomic_load64(note + rt.offset_of(WorkNote, turn), Acquire)
+            let passes = rt.atomic_load64(note + rt.offset_of(WorkNote, passes), Acquire)
+            let w = rt.borrow(WorkNote, note)
+            let side = passes & 1
+            if (turn & 1) == 0 && passes != 0 && w.epoch == epoch && w.start != 0 {
+                end = append_text(
+                    line,
+                    at,
+                    note + rt.offset_of(WorkNote, pass_text) + side * 64,
+                    rt.load64(note + rt.offset_of(WorkNote, pass_len) + side * 8),
+                )
+                end = append_subject(line, end, note + rt.offset_of(WorkNote, label), w.label_len)
+            }
+            rt.fence(Acquire)
+            if rt.atomic_load64(note + rt.offset_of(WorkNote, turn), Relaxed) != turn
+                || rt.atomic_load64(note + rt.offset_of(WorkNote, passes), Relaxed) != passes {
+                end = at
+            }
+        }
+    }
+    end
+}
+
+@private_kernel
+fn timeout_line(line: u64, t: u64, record: u64, now: u64) -> u64 noalloc {
+    let r = rt.borrow(DeadlineRecord, record)
+    let compiling = compile_limit(record)
+    let whole = r.command_limit
+    let command = compiling == 0 || (whole != 0 && whole <= compiling)
+    let named = append_text(line, 0, rt.global(str_timeout), 9)
+    let mut n = if r.compile_start == 0 {
+        named
     } else {
-        n = append_text(line, n, note + 448, rt.load64(note + 24))
-        n = append_subject(line, n, note + 32, rt.load64(note + 16))
+        append_work(line, named, t, r.epoch)
+    }
+    if n == named {
+        n = append_text(line, n, record + rt.offset_of(DeadlineRecord, phase_text), r.phase_len)
+        n = append_subject(
+            line,
+            n,
+            record + rt.offset_of(DeadlineRecord, package_text),
+            r.package_len,
+        )
     }
     n = append_text(line, n, rt.global(str_exceeded), 10)
     if command {
-        n = append_text(line, n, t + 64, rt.load64(t + 8))
+        n = append_text(line, n, record + rt.offset_of(DeadlineRecord, command_text), r.command_len)
     } else {
-        n = append_text(line, n, t + 192, rt.load64(t + 24))
+        n = append_text(line, n, record + rt.offset_of(DeadlineRecord, budget_text), r.budget_len)
     }
     n = append_text(line, n, rt.global(str_after), 7)
-    let began = if command {
-        rt.load64(t + 40)
+    let elapsed = if command {
+        now - r.command_start
     } else {
-        rt.load64(t + 32)
+        now - r.compile_start
     }
-    let elapsed = clock.value - began
     let seconds = quotient(elapsed, 1000000000)
     if seconds == 0 {
         n = append_number(line, n, quotient(elapsed, 1000000))
@@ -314,6 +481,34 @@ fn deadline_expired() noalloc {
     }
     rt.store8(line + n, 115)
     rt.store8(line + n + 1, 10)
-    let written = write_all(2, line, n + 2)
-    expire()
+    n + 2
+}
+
+// Runs in the timer signal, which can interrupt a writer on this thread, so it
+// never takes the lock. It returns only when no limit is due yet.
+@private_kernel
+fn deadline_expired() noalloc {
+    let t = deadlines()
+    let line = rt.stack_alloc(1024, 8)
+    let mut settled = false
+    while !settled {
+        let published = published_count(t)
+        let record = live_record(t, published)
+        let clock = hirsel_core_sample_time()
+        let at = next_limit(record)
+        if at != 0 && at <= clock.value {
+            let n = timeout_line(line, t, record, clock.value)
+            rt.fence(Acquire)
+            settled = published_count(t) == published
+            if settled
+                && rt.atomic_cas64(t + rt.offset_of(DeadlineTable, reported), 0, 1, AcqRel) == 0 {
+                let written = write_all(2, line, n)
+                expire()
+            }
+        } else {
+            let armed = arm_deadline(at, clock.value)
+            rt.fence(Acquire)
+            settled = published_count(t) == published
+        }
+    }
 }

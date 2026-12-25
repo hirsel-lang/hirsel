@@ -47,7 +47,7 @@ fn grant_pool(data: u64, n: u64, arm64: bool) -> u64 noalloc {
         at = at + 8 + ((size + 7) & 0xfffffffffffffff8)
         left = left - 24
     }
-    if left == 0 && at + 320 <= n {
+    if left == 0 && at + bytes[GrantTable] <= n {
         at
     } else {
         0
@@ -55,10 +55,63 @@ fn grant_pool(data: u64, n: u64, arm64: bool) -> u64 noalloc {
 }
 
 @private_kernel
+fn grant_layout_ok() -> bool noalloc {
+    bytes[GrantTable] == 320
+        && rt.offset_of(GrantTable, mask) == 40
+        && rt.offset_of(GrantTable, shape) == 48
+        && rt.offset_of(GrantTable, kinds) == 56
+        && rt.offset_of(GrantTable, params) == 64
+        && rt.offset_of(GrantTable, net) == 72
+        && rt.offset_of(GrantTable, secrets) == 128
+        && rt.offset_of(GrantTable, creds) == 200
+        && bytes[GrantRows] == 16
+        && rt.offset_of(GrantRows, count) == 8
+        && bytes[GrantName] == 16
+        && rt.offset_of(GrantName, size) == 8
+        && bytes[NetGrant] == 88
+        && rt.offset_of(NetGrant, family) == 1
+        && rt.offset_of(NetGrant, hi) == 8
+        && rt.offset_of(NetGrant, lo) == 16
+        && rt.offset_of(NetGrant, prefix) == 24
+        && rt.offset_of(NetGrant, first_port) == 26
+        && rt.offset_of(NetGrant, last_port) == 28
+        && rt.offset_of(NetGrant, pattern) == 32
+        && rt.offset_of(NetGrant, pattern_size) == 40
+        && bytes[SourceGrant] == 48
+        && rt.offset_of(SourceGrant, source) == 16
+        && rt.offset_of(SourceGrant, source_size) == 24
+}
+
+@private_kernel
+fn grant_base() -> u64 noalloc {
+    0x100000
+}
+
+// The place of a virtual address range in the mapped table, or 0 when it leaves the section.
+@private_kernel
+fn grant_bytes(base: u64, n: u64, address: u64, size: u64) -> u64 noalloc {
+    if address >= grant_base() && image_range(n, address - grant_base(), size) {
+        base + (address - grant_base())
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn grant_rows(base: u64, n: u64, rows: GrantRows, size: u64) -> u64 noalloc {
+    if rows.count <= n {
+        grant_bytes(base, n, rows.address, rows.count * size)
+    } else {
+        0
+    }
+}
+
+@private_kernel
 fn resolver_takes(base: u64, kind: u64) -> bool noalloc {
-    let params = rt.load64(base + 64)
+    let params = rt.borrow(GrantTable, base).params
+    let kinds = base + bytes[GrantTable] + params * bytes[GrantName]
     let mut i = 0
-    while i < params && rt.load64(base + 320 + (params + i) * 16) != kind {
+    while i < params && rt.load64(kinds + i * 16) != kind {
         i = i + 1
     }
     i != params
@@ -101,68 +154,74 @@ fn sts_name(source: u64, size: u64, name: u64) -> bool noalloc {
     ok
 }
 
+// The text of the only Cred source, with its size at `size`, or 0.
 @private_kernel
-fn resolver_cred(base: u64, n: u64) -> u64 noalloc {
-    let count = rt.load64(base + 208)
-    if count == 0 {
-        1
-    } else if count != 1 || !resolver_takes(base, 14) {
+fn cred_source(base: u64, n: u64, size: u64) -> u64 noalloc {
+    let creds = rt.borrow(GrantTable, base).creds
+    let row = if creds.count == 1 && resolver_takes(base, 14) {
+        grant_rows(base, n, creds, bytes[SourceGrant])
+    } else {
+        0
+    }
+    if row == 0 {
         0
     } else {
-        let row_addr = rt.load64(base + 200)
-        if row_addr < 0x100000 || !image_range(n, row_addr - 0x100000, 48) {
+        let cred = rt.borrow(SourceGrant, row)
+        rt.store64(size, cred.source_size)
+        grant_bytes(base, n, cred.source, cred.source_size)
+    }
+}
+
+@private_kernel
+fn resolver_cred(base: u64, n: u64) -> u64 noalloc {
+    if rt.borrow(GrantTable, base).creds.count == 0 {
+        1
+    } else {
+        let size = rt.stack_alloc(8, 8)
+        let source = cred_source(base, n, size)
+        if source == 0 {
             0
+        } else if sts_name(source, rt.load64(size), rt.stack_alloc(256, 8)) {
+            2
         } else {
-            let row = row_addr - 0x100000
-            let src_addr = rt.load64(base + row + 16)
-            let size = rt.load64(base + row + 24)
-            if src_addr < 0x100000 || !image_range(n, src_addr - 0x100000, size) {
-                0
-            } else if sts_name(base + (src_addr - 0x100000), size, rt.stack_alloc(256, 8)) {
-                2
-            } else {
-                1
-            }
+            1
         }
     }
 }
 
 @private_kernel
 fn grant_table(base: u64, n: u64) -> bool noalloc {
-    if n < 320 {
+    if !grant_layout_ok() || n < bytes[GrantTable] {
         false
     } else {
-        let params = rt.load64(base + 64)
-        rt.load64(base + 48) == 0x200000001
-            && params <= (n - 320) / 32
-            && rt.load64(base + 56) == 0x100140 + params * 16
+        let g = rt.borrow(GrantTable, base)
+        g.shape == 0x200000001
+            && g.params <= (n - bytes[GrantTable]) / 32
+            && g.kinds == grant_base() + bytes[GrantTable] + g.params * bytes[GrantName]
     }
 }
 
 @private_kernel
+fn takes_net(base: u64) -> bool noalloc {
+    (rt.borrow(GrantTable, base).mask & 2) != 0
+}
+
+@private_kernel
 fn resolver_rows(base: u64, n: u64) -> u64 noalloc {
-    let address = rt.load64(base + 72)
-    let count = rt.load64(base + 80)
-    let net = (rt.load64(base + 40) & 2) != 0
+    let net = rt.borrow(GrantTable, base).net
+    let rows = if takes_net(base) && resolver_takes(base, 1) {
+        grant_rows(base, n, net, bytes[NetGrant])
+    } else {
+        0
+    }
     let mut found = false
-    let mut ok = (
-        !net
-            || (
-                resolver_takes(base, 1)
-                    && address >= 0x100000
-                    && count <= n / 88
-                    && image_range(n, address - 0x100000, count * 88)
-            )
-    )
+    let mut ok = rows != 0 || !takes_net(base)
     let mut i = 0
-    while ok && net && i < count {
-        let row = base + (address - 0x100000) + i * 88
-        if rt.load8(row) == 3 {
-            let pat = rt.load64(row + 32)
-            let size = rt.load64(row + 40)
-            ok = pat >= 0x100000
-                && image_range(n, pat - 0x100000, size)
-                && resolve_patterns(base + (pat - 0x100000), size, 0, 0)
+    while ok && rows != 0 && i < net.count {
+        let row = rt.borrow(NetGrant, rows + i * bytes[NetGrant])
+        if row.tag == 3u8 {
+            let pattern = grant_bytes(base, n, row.pattern, row.pattern_size)
+            ok = pattern != 0 && resolve_patterns(pattern, row.pattern_size, 0, 0)
             found = true
         }
         i = i + 1
@@ -176,55 +235,32 @@ fn resolver_rows(base: u64, n: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn rows_sealed_checked(
-    base: u64,
-    n: u64,
-    rows_addr: u64,
-    count: u64,
-    take_kind: u64,
-) -> u64 noalloc {
-    if count == 0 {
-        1
-    } else if !resolver_takes(base, take_kind)
-        || rows_addr < 0x100000
-        || count > n / 48
-        || !image_range(n, rows_addr - 0x100000, count * 48) {
-        0
+fn no_sealed_source(base: u64, n: u64, sources: GrantRows, take_kind: u64) -> bool noalloc {
+    let rows = if sources.count != 0 && resolver_takes(base, take_kind) {
+        grant_rows(base, n, sources, bytes[SourceGrant])
     } else {
-        let rows = base + (rows_addr - 0x100000)
-        let mut i = 0
-        let mut ok = true
-        let mut sealed = false
-        while ok && i < count {
-            let row = rows + i * 48
-            let src_addr = rt.load64(row + 16)
-            let src_len = rt.load64(row + 24)
-            ok = src_addr >= 0x100000 && image_range(n, src_addr - 0x100000, src_len)
-            if ok
-                && src_len >= 7
-                && same(base + (src_addr - 0x100000), rt.global(sealed_prefix), 7) {
-                sealed = true
-            }
-            i = i + 1
-        }
-        if !ok {
-            0
-        } else if sealed {
-            2
-        } else {
-            1
-        }
+        0
     }
+    let mut ok = rows != 0 || sources.count == 0
+    let mut i = 0
+    while ok && i < sources.count {
+        let row = rt.borrow(SourceGrant, rows + i * bytes[SourceGrant])
+        let source = grant_bytes(base, n, row.source, row.source_size)
+        ok = source != 0 && !(row.source_size >= 7 && same(source, rt.global(sealed_prefix), 7))
+        i = i + 1
+    }
+    ok
 }
 
 @private_kernel
 fn standalone_grants_ok(base: u64, n: u64) -> bool noalloc {
+    let g = rt.borrow(GrantTable, base)
     !resolver_takes(base, 17)
         && !resolver_takes(base, 18)
         && !resolver_takes(base, 21)
-        && rows_sealed_checked(base, n, rt.load64(base + 128), rt.load64(base + 136), 11) == 1
-        && rt.load64(base + 208) <= 1
-        && rows_sealed_checked(base, n, rt.load64(base + 200), rt.load64(base + 208), 14) == 1
+        && no_sealed_source(base, n, g.secrets, 11)
+        && g.creds.count <= 1
+        && no_sealed_source(base, n, g.creds, 14)
 }
 
 @private_kernel
