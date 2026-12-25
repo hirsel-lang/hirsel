@@ -1,0 +1,168 @@
+fn spill_load(r: u8, slot: u64) -> machine.Op {
+    machine.MovePack(dst: machine.Reg(r), src: machine.Slot(slot))
+}
+
+fn spill_store(slot: u64, r: u8) -> machine.Op {
+    machine.MovePack(dst: machine.Slot(slot), src: machine.Reg(r))
+}
+
+fn spill_math(op: machine.PackOp, r: u8) -> machine.Op {
+    machine.Pack(op: op, count: None, dst: machine.XMM0, left: machine.XMM0, right: r)
+}
+
+// Execute the emitted SSE2 sequence on a frame and eight XMM registers. Compare
+// every lane, including the scratch registers and both halves of every frame store.
+fn spill_run(code: Bytes, wide: bool, nan: bool) -> (List[u64], u64) {
+    let width = if wide {
+        8u64
+    } else {
+        4u64
+    }
+    let lanes = 16 / width
+    let mut state: List[u64] = []
+    for i in 0u64 .. 512 / width + 8 * lanes {
+        let bits = if nan {
+            if wide {
+                0x7FF8000000000000u64 + i
+            } else {
+                0x7FC00000u64 + i
+            }
+        } else if wide {
+            float.to_bits64(float.from_int(i + 1))
+        } else {
+            fp_bits32(float.from_int(i + 1))
+        }
+        list.push(mut state, bits)
+    }
+    let mut refs = 0u64
+    for ins in decoded(code) {
+        let op = ins.opcode
+        if op == 0x0F10 || op == 0x0F11 {
+            let (r, addr, _) = copy_operand(code, ins.at + 2, 0, [0u64, 0, 0, 0, 0, 512])
+            refs += 1
+            for i in 0u64 .. lanes {
+                let mem = addr / width + i
+                let reg = 512 / width + r * lanes + i
+                if op == 0x0F10 {
+                    state[reg] = state[mem]
+                } else {
+                    state[mem] = state[reg]
+                }
+            }
+        } else if op == 0x0F28
+            || op == 0x0F51
+            || op == 0x0F58
+            || op == 0x0F59
+            || op == 0x0F5C
+            || op == 0x0F5E {
+            let m = code[ins.at + ins.len - 1]
+            assert(m >> 6 == 3)
+            let d: u64 = int.widen((m >> 3) & 7)
+            let s: u64 = int.widen(m & 7)
+            for i in 0u64 .. lanes {
+                let at = 512 / width + d * lanes + i
+                let rhs = state[512 / width + s * lanes + i]
+                if op == 0x0F28 {
+                    state[at] = rhs
+                } else {
+                    assert((code[ins.at] == 0x66) == wide)
+                    state[at] = xf_arith(wide, op & 255, state[at], rhs)
+                }
+            }
+        } else {
+            assert(op == 0xC9 || op == 0xC3)
+        }
+    }
+    (take state, refs)
+}
+
+fn spill_parity(ops: List[machine.Op], wide: bool, saved: u64) {
+    let mut p = machine.Plan(
+        sites: [],
+        blocks: [machine.MBlock(kind: machine.Entry, ops: clone(ops))],
+        body: [],
+        params: [],
+        homes: [],
+        frame: 512,
+        status: 504,
+    )
+    list.push(mut p.blocks[0].ops, machine.Ret)
+    let before = code_of(encoded(p, 0, 0))
+    x86_64.tighten(mut p)
+    let after = code_of(encoded(p, 0, 0))
+    for nan in [false, true] {
+        let (want, old) = spill_run(before, wide, nan)
+        let (got, now) = spill_run(after, wide, nan)
+        assert(want == got && old == now + saved)
+    }
+}
+
+@test
+fn x86_packed_spills_preserve_scratch_and_both_frame_words() {
+    let x = machine.XMM0
+    let y = machine.XMM1
+    for s in [72u64, 80u64, 264u64] {
+        let store = spill_store(s, x)
+        let rhs = spill_load(y, s)
+        let lhs = spill_load(x, 24)
+        let use = spill_math(machine.PackSubF64, y)
+        let kill = spill_store(s, x)
+        spill_parity([store, rhs, use, kill], true, 2)
+        spill_parity([store, spill_load(x, s), use, kill], true, 2)
+        spill_parity([store, lhs, rhs, use, kill], true, 2)
+        spill_parity([store, lhs, rhs, use], true, 0)
+        for alias in [s - 8, s, s + 8] {
+            spill_parity([store, lhs, rhs, use, spill_load(18, alias), kill], true, 0)
+            if alias != s {
+                spill_parity([store, spill_load(x, alias), rhs, use, kill], true, 0)
+                spill_parity([store, lhs, rhs, use, spill_store(alias, x)], true, 0)
+            }
+        }
+        for op in [
+            machine.PackAddF32,
+            machine.PackSubF32,
+            machine.PackMulF32,
+            machine.PackDivF32,
+            machine.PackAddF64,
+            machine.PackSubF64,
+            machine.PackMulF64,
+            machine.PackDivF64,
+        ] {
+            let wide = machine.pack_math(op) == Some(true)
+            let pair = spill_math(op, y)
+            let square = spill_math(op, x)
+            let a = spill_load(x, 40)
+            let b = spill_load(y, 56)
+            spill_parity([a, b, pair, store, lhs, rhs, pair, kill], wide, 2)
+            spill_parity([a, square, store, lhs, rhs, pair, kill], wide, 2)
+            spill_parity([b, pair, store, lhs, rhs, pair, kill], wide, 2)
+            let root = spill_math(
+                if wide {
+                    machine.PackSqrtF64
+                } else {
+                    machine.PackSqrtF32
+                },
+                x,
+            )
+            spill_parity([lhs, root, store, lhs, rhs, pair, kill], wide, 3)
+            spill_parity([a, root, store, lhs, rhs, pair, kill], wide, 2)
+        }
+        let mut p = frame_plan(512, 504)
+        p.blocks[1]
+            .ops = [
+            store,
+            lhs,
+            rhs,
+            use,
+            machine.Branch(cond: machine.Equal, to: 2),
+            kill,
+            machine.Ret,
+        ]
+        list.push(mut p.blocks, machine.MBlock(kind: machine.Exit, ops: [rhs, machine.Ret]))
+        x86_64.tighten(mut p)
+        let machine.MovePack(dst: machine.Slot(at), ..) = p.blocks[1].ops[0] else {
+            fail("packed store lost on the taken path")
+        }
+        assert(at == s)
+    }
+}

@@ -1232,6 +1232,113 @@ fn fill_loop_sse2(
     Ok(true)
 }
 
+fn pack_slots_overlap(s: u64, t: u64) -> bool {
+    if s < t {
+        t - s < 16
+    } else {
+        s - t < 16
+    }
+}
+
+// Only a full overwrite in the same straight-line run kills both words. Stop also
+// at any operation that could read the frame indirectly or transfer control.
+fn pack_overwritten(ops: List[machine.Op], after: u64, s: u64) -> bool {
+    for k in after .. list.len(ops) {
+        if k - after == 128 {
+            break
+        }
+        match ops[k] {
+            machine.MovePack(src: machine.Slot(t), ..) if pack_slots_overlap(s, t) => return false,
+            machine.MovePack(dst: machine.Slot(t), ..) if pack_slots_overlap(s, t) => return s == t,
+            machine.MovePack(..) | machine.Pack(..) => {}
+            o if silent(o) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn pack_reload(o: machine.Op) -> Option[(u8, u64)] {
+    match o {
+        machine.MovePack(dst: machine.Reg(r), src: machine.Slot(s)) => Some((r, s)),
+        _ => None,
+    }
+}
+
+// Both scratch registers are overwritten by the two reloads. Compute the right
+// operand in xmm1 directly, renaming its input loads without exchanging FP operands.
+fn pack_rhs(mut ops: List[machine.Op], store: u64, left_load: u64) -> Option[()] {
+    let k = preceding_op(ops, store)?
+    let machine.Pack(op: op, count: None, dst: d, left: l, right: r) = ops[k] else {
+        return None
+    }
+    if d != machine.XMM0 || l != d || r != d && r != machine.XMM1 {
+        return None
+    }
+    let last = preceding_op(ops, k)?
+    let (reg, slot) = pack_reload(ops[last])?
+    if reg != r {
+        return None
+    }
+    if r == l && (op == machine.PackSqrtF32 || op == machine.PackSqrtF64) {
+        ops[k] = machine.Pack(op: op, count: None, dst: machine.XMM1, left: l, right: r)
+        if pack_reload(ops[left_load]) == Some((l, slot)) {
+            ops[left_load] = machine.Term
+        }
+        return Some(())
+    }
+    if machine.pack_math(op) == None || pair_code(op) == None {
+        return None
+    }
+    let mut right = machine.XMM1
+    if r != l {
+        let first = preceding_op(ops, last)?
+        let (lhs, src) = pack_reload(ops[first])?
+        if lhs != l {
+            return None
+        }
+        ops[first] = machine.MovePack(dst: machine.Reg(machine.XMM1), src: machine.Slot(src))
+        right = machine.XMM0
+    }
+    ops[last] = machine.MovePack(dst: machine.Reg(right), src: machine.Slot(slot))
+    ops[k] = machine.Pack(op: op, count: None, dst: machine.XMM1, left: machine.XMM1, right: right)
+    Some(())
+}
+
+fn forward_pack_spill(mut ops: List[machine.Op], j: u64, s: u64) -> bool {
+    let first = past(ops, j + 1)
+    if first >= list.len(ops) {
+        return false
+    }
+    let Some((r, t)) = pack_reload(ops[first]) else {
+        return false
+    }
+    let mut reload = first
+    if t != s {
+        if r != machine.XMM0 || pack_slots_overlap(s, t) {
+            return false
+        }
+        reload = past(ops, first + 1)
+        if reload >= list.len(ops) || pack_reload(ops[reload]) != Some((machine.XMM1, s)) {
+            return false
+        }
+    }
+    if !pack_overwritten(ops, reload + 1, s) {
+        return false
+    }
+    if reload == first && r == machine.XMM0 {
+        ops[j] = machine.Term
+    } else if reload == first {
+        ops[j] = machine.MovePack(dst: machine.Reg(r), src: machine.Reg(machine.XMM0))
+    } else if option.is_some(pack_rhs(mut ops, j, first)) {
+        ops[j] = machine.Term
+    } else {
+        ops[j] = machine.MovePack(dst: machine.Reg(machine.XMM1), src: machine.Reg(machine.XMM0))
+    }
+    ops[reload] = machine.Term
+    true
+}
+
 fn pack_reads_xmm0_safe(op: machine.PackOp, count: Option[u64]) -> bool {
     if option.is_some(pair_code(op)) {
         return true
