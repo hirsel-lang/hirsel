@@ -107,25 +107,44 @@ pkg fn journal_write_end(
 // the file's size nor its blocks, so its sync needs no file system journal commit.
 const JOURNAL_ZERO_START: u64 = 16384
 
-// Larger steps raised p99 with 16 writers.
-const JOURNAL_ZERO_STEP: u64 = 32768
+// One extent. A step costs one sync and usually one block allocation, so a longer step
+// spreads both over more groups.
+const JOURNAL_ZERO_STEP: u64 = 262144
 
-const JOURNAL_ZERO_GROUP: u64 = 1024
+// The largest group that takes a step, once a step is a whole extent.
+const JOURNAL_ZERO_GROUP: u64 = 65536
+
+// Concurrent commits share a sync that extends the file. A cheaper sync only splits them
+// into more groups, which costs the writer more than it saves. A larger group than this
+// takes a step only after a run of groups that each held at most two commits.
+const JOURNAL_ZERO_SHARED: u64 = 1024
+
+const JOURNAL_ZERO_RUN: u64 = 64
 
 // A step is no longer than the group buffer. Below this size steps are so short and
 // frequent that they slow concurrent writers.
 const JOURNAL_ZERO_ROOM: u64 = 32768
 
-// The window's new end when a step is due after a group.
-fn journal_zero_due(end: u64, zeroed: u64, group_bytes: u64, group_room: u64) -> Option[u64] {
+// The window's new end when a step is due after a group. The window is kept a quarter of
+// a step ahead, and a larger group takes none, so every step holds several groups.
+pkg fn journal_zero_due(
+    end: u64,
+    zeroed: u64,
+    group_bytes: u64,
+    group_room: u64,
+    run: u64,
+) -> Option[u64] {
     if group_bytes == 0
-        || group_bytes > JOURNAL_ZERO_GROUP
         || group_room < JOURNAL_ZERO_ROOM
         || end < JOURNAL_ZERO_START
-        || zeroed >= end + JOURNAL_ZERO_GROUP {
+        || (group_bytes > JOURNAL_ZERO_SHARED && run < JOURNAL_ZERO_RUN) {
         return None
     }
     let size = order.min(order.min(end, JOURNAL_ZERO_STEP), group_room)
+    let reach = order.min(size / 4, JOURNAL_ZERO_GROUP)
+    if group_bytes > reach || zeroed >= end + reach {
+        return None
+    }
     Some((end + size) / 4096 * 4096)
 }
 
@@ -532,6 +551,8 @@ fn log_unit_run(
     let mut written = 0u64
     // Every byte of the segment from `end` to `zeroed` is a durable zero.
     let mut zeroed = 0u64
+    // Writes in a row, up to the last one, that held at most two commits each.
+    let mut run = 0u64
     // The host's answer, asked for when the first step is due.
     let mut admitted: Option[bool] = None
     // END names every acknowledged group, but its own sync lags: `groups` ran
@@ -843,6 +864,11 @@ fn log_unit_run(
             }
             end += group_bytes
             written += group_bytes
+            run = if frames <= 2 {
+                run + 1
+            } else {
+                0
+            }
             if prof.enabled() {
                 // A shared sync belongs to both groups, but each releases its own prefix.
                 if let Some((number, _)) = first_ack {
@@ -902,7 +928,7 @@ fn log_unit_run(
         }
         // After the ack, and never ahead of a command that already waits.
         if !closing && option.is_none(pending_command) && admitted != Some(false) {
-            if let Some(to) = journal_zero_due(end, zeroed, group_bytes, group_room) {
+            if let Some(to) = journal_zero_due(end, zeroed, group_bytes, group_room, run) {
                 if admitted == None {
                     admitted = Some(
                         match host.zero_extension(d) {

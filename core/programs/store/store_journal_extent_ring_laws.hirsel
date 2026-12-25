@@ -1,0 +1,505 @@
+// Crash laws for the journal's zeroed extents and its group ring (§3.3, §3.3a). Commit
+// `i` puts one row whose bytes depend only on `i`, and sets the count row to `i + 1`, so
+// a recovered prefix is checked without reading anything the journal says about itself.
+
+const EXTENT_KEYS: u64 = 37
+
+// The step a serial writer takes once a segment is this long (STORE-SPEC §3.3a).
+const EXTENT_BYTES: u64 = 262144
+
+// A longer journal write than this holds several commits.
+const EXTENT_SHARED: u64 = 20000
+
+// `CutAt` loses power before that operation. `FailAt` fails it, and a failed write can leave
+// any of its sectors behind.
+type ExtentStop: key = Whole | CutAt(u64) | FailAt(u64)
+
+type ExtentLoad: key {
+    commits: u64,
+    // Several commits share one wait for durability.
+    bursts: bool,
+    // A checkpoint, which rolls the segment, follows this commit.
+    roll: u64
+}
+
+type ExtentRun {
+    image: std.sim.fs.Fs,
+    issued: u64,
+    acked: u64,
+    // The first bytes of the last segment, up to the end of its last frame.
+    segment: Bytes,
+    refused: bool
+}
+
+fn extent_mix(x: u64) -> u64 {
+    let z = int.wrapping_mul(x + 1, 0x9E3779B97F4A7C15u64)
+    int.wrapping_mul(z ^ (z >> 32), 0xBF58476D1CE4E5B9u64) >> 20
+}
+
+// Long runs of single commits, which take steps, alternate with random bursts, which
+// overwrite the window and run past its end.
+fn extent_burst(load: ExtentLoad, i: u64) -> u64 {
+    if !load.bursts || i / 80 % 2 == 0 {
+        1
+    } else {
+        1 + extent_mix(i) % 64
+    }
+}
+
+fn extent_width(load: ExtentLoad, i: u64) -> u64 {
+    if i < 80 {
+        400
+    } else if load.bursts {
+        100 + extent_mix(i) % 3000
+    } else {
+        2000 + extent_mix(i) % 14000
+    }
+}
+
+fn extent_options() -> OpenPlan {
+    let mut options = disk_crash_options("window")
+    options.pack_bytes = 65536
+    options
+}
+
+fn extent_commit(
+    mut db: Db,
+    rows: Table[u64, Bytes],
+    load: ExtentLoad,
+    i: u64,
+) -> Result[Ticket, Error] waits {
+    let edit = run(
+        mut db,
+        None,
+        (copy_env(rows), i, extent_width(load, i)),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env.0, env.1 % EXTENT_KEYS, disk_window_value(env.1, env.2))?
+            put(mut tx, env.0, EXTENT_KEYS, disk_window_value(env.1 + 1, 81))
+        },
+    )?
+    let Committed(done) = edit else {
+        fail("extent commit \(i) was not committed")
+    }
+    Ok(done.ticket)
+}
+
+fn extent_mount(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    take plan: std.sim.world.Plan,
+    take gate: Option[std.sim.fs.ServeGate],
+) -> (Dir, Task[std.sim.fs.Fs]) waits {
+    let (
+        send,
+        receipts,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(16)
+    let (
+        arm,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    if let Some(take first) = take gate {
+        assert(result.is_ok(channel.try_send(arm, take first)))
+    }
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_tapped_gated(
+        tasks,
+        c,
+        take image,
+        take plan,
+        16777216,
+        take send,
+        take gates,
+        latest.handle(counts),
+    )
+    drop(take receipts)
+    (root, take server)
+}
+
+fn extent_work(
+    mut db: Db,
+    load: ExtentLoad,
+    mut issued: u64,
+    mut acked: u64,
+) -> Result[(), Error] waits {
+    let rows = table(mut db, "window", std.codec.key_u64(), std.codec.of_bytes())?
+    while issued < load.commits limit load.commits {
+        let burst = extent_burst(load, issued)
+        let mut tickets: List[Ticket] = list.new()
+        for _ in 0 .. order.min(burst, load.commits - issued) {
+            issued += 1
+            list.push(mut tickets, extent_commit(mut db, rows, load, issued - 1)?)
+        }
+        let waited = durable(mut db, tickets[list.len(tickets) - 1])
+        // A stop inside a burst can follow the ack of its first groups.
+        for ticket in tickets {
+            if ticket_acknowledged(db, ticket)? {
+                acked += 1
+            }
+        }
+        waited?
+        assert(acked == issued)
+        if acked == load.roll {
+            let _ = checkpoint(mut db)?
+        }
+    }
+    Ok(())
+}
+
+fn extent_run(
+    tasks: Tasks,
+    c: Clock,
+    initial: std.sim.fs.Fs,
+    load: ExtentLoad,
+    stop: ExtentStop,
+) -> Result[ExtentRun, Error] waits {
+    let mut plan = std.sim.world.plan(1)
+    let gate: Option[std.sim.fs.ServeGate] = match stop {
+        Whole => Some(Record(scope: AllOps)),
+        CutAt(k) => {
+            // The run reads the stop from the image, not from this notice.
+            let (fired, _): (Sender[bool], Receiver[bool]) = channel.new(1)
+            Some(ArmStop(after: k, scope: AllOps, fired: take fired))
+        },
+        FailAt(site) => {
+            std.sim.world.script(mut plan, site, Eio)
+            // Time for an END write and a wrong ack, but not for a later sync to save the bytes.
+            let (fired, _): (Sender[bool], Receiver[bool]) = channel.new(1)
+            Some(ArmStop(after: site + 2, scope: AllOps, fired: take fired))
+        },
+    }
+    let (root, server) = extent_mount(tasks, c, clone(initial), take plan, take gate)
+    let mut issued = 0u64
+    let mut acked = 0u64
+    let mut segment: Bytes = list.new()
+    let mut options = extent_options()
+    options.create = false
+    let mut refused = true
+    match open_funded(tasks, root, c, provide.random(7), options) {
+        Ok(take opened) => {
+            let mut db = take opened
+            let worked = extent_work(mut db, load, mut issued, mut acked)
+            if result.is_ok(worked) && stop == Whole {
+                let path = manifest.journal_path(file_seq(db), "")?
+                segment = extent_segment(root, path, file_end(db))?
+            }
+            if result.is_ok(worked) {
+                refused = result.is_err(close(take db))
+            } else {
+                trust_opt_out("crash-sim/fault", mut db)
+                drop(take db)
+            }
+        },
+        Error(_) => (),
+    }
+    let image = sim_disk_unmount(take root, take server)
+    Ok(ExtentRun(image: take image, issued, acked, segment: take segment, refused))
+}
+
+// The frames of a segment. Every byte after them is zero.
+fn extent_segment(d: Dir, path: String, end: u64) -> Result[Bytes, Error] waits {
+    let mut file = host.open(d, path, Read) ?=> Io
+    let size = host.stat_file(mut file) ?=> Io
+    let mut raw: Bytes = list.with_capacity(size.size)
+    while list.len(raw) < size.size limit size.size {
+        let mut part: Bytes = list.with_capacity(65536)
+        let _ = host.read_at(mut file, list.len(raw), mut part) ?=> Io
+        list.append(mut raw, part)
+    }
+    host.close(take file) ?=> Io
+    for i in end .. list.len(raw) {
+        assert(raw[i] == 0)
+    }
+    list.truncate(mut raw, end)
+    Ok(take raw)
+}
+
+// The store holds exactly the first `n` commits, for some `n` from `acked` to `issued`,
+// and takes the next one.
+fn extent_recovers(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    load: ExtentLoad,
+    issued: u64,
+    acked: u64,
+    at: String,
+) -> Result[(), Error] waits {
+    let (root, server) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(3), 16777216)
+    let mut options = extent_options()
+    options.create = false
+    let mut next = acked
+    for pass in 0u64 .. 2 {
+        let mut db = open_funded(tasks, root, c, provide.random(7), options)?
+        let rows = table(mut db, "window", std.codec.key_u64(), std.codec.of_bytes())?
+        let head = snapshot(db)
+        let view_rows = reader(db)?
+        let count = get(view_rows, head, rows, EXTENT_KEYS)?
+        let limit = if pass == 0 {
+            issued
+        } else {
+            next
+        }
+        let mut found: Option[u64] = None
+        for n in next .. limit + 1 {
+            let expected = if n == 0 {
+                None
+            } else {
+                Some(disk_window_value(n, 81))
+            }
+            if count == expected {
+                found = Some(n)
+            }
+        }
+        let Some(n) = found else {
+            fail("\(at): no prefix from \(next) to \(limit) commits was recovered")
+        }
+        for key in 0 .. EXTENT_KEYS {
+            let expected = if key < n {
+                let i = key + (n - 1 - key) / EXTENT_KEYS * EXTENT_KEYS
+                Some(disk_window_value(i, extent_width(load, i)))
+            } else {
+                None
+            }
+            if get(view_rows, head, rows, key)? != expected {
+                fail("\(at): row \(key) is not from the first \(n) commits")
+            }
+        }
+        if pass == 0 {
+            let ticket = extent_commit(mut db, rows, load, n)?
+            durable(mut db, ticket)?
+            next = n + 1
+        }
+        trust_store(mut db)?
+        close(take db)?
+    }
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(())
+}
+
+type ExtentSweep {
+    // Failed writes that left some but not all of their sectors, by whether the write
+    // was a zero step.
+    torn_frames: u64,
+    torn_steps: u64,
+    stopped: u64
+}
+
+// Journal writes in serving order. A step starts where the zeros or the frames before
+// it end, and the frame after it starts inside it.
+fn extent_steps(ops: List[std.sim.fs.ServedOp]) -> List[u64] {
+    let mut steps: List[u64] = list.new()
+    let mut last: Option[std.sim.fs.ServedOp] = None
+    for op in ops {
+        if op.stop.op == "write" && csim_journal_segment(op.stop.path) {
+            if let Some(before) = view last {
+                if before.stop.path == op.stop.path && op.at < before.at + before.len {
+                    list.push(mut steps, before.stop.index)
+                }
+            }
+            last = Some(clone(op))
+        }
+    }
+    take steps
+}
+
+// Every step, the operations beside it, and an even sample of the rest, each as a power
+// cut and as a failed operation with random tears.
+fn extent_sweep(
+    tasks: Tasks,
+    c: Clock,
+    initial: std.sim.fs.Fs,
+    load: ExtentLoad,
+    ops: List[std.sim.fs.ServedOp],
+    stride: u64,
+) -> Result[ExtentSweep, Error] waits {
+    let steps = extent_steps(ops)
+    let mut seen = ExtentSweep(torn_frames: 0, torn_steps: 0, stopped: 0)
+    let mut writes = 0u64
+    for op in ops {
+        let k = op.stop.index
+        let mut beside = false
+        for step in steps {
+            beside = beside || (k + 1 >= step && k <= step + 2)
+        }
+        let frame = op.stop.op == "write" && csim_journal_segment(op.stop.path)
+        if frame {
+            writes += 1
+        }
+        if !beside && !(frame && (writes % stride == 0 || op.len > EXTENT_SHARED)) {
+            continue
+        }
+        for stop in [CutAt(k), FailAt(k)] {
+            let ended = extent_run(tasks, c, initial, load, stop)?
+            let mut site = "cut \(k)"
+            if let FailAt(_) = stop {
+                site = "fault \(k)"
+            }
+            if ended.refused {
+                seen.stopped += 1
+            }
+            for seed in 0u64 .. 2 {
+                let mut image = clone(ended.image)
+                let mut plan = std.sim.world.plan(extent_mix(k * 3 + seed))
+                std.sim.fs.crash(mut image, mut plan)
+                let mut torn: List[std.sim.world.Receipt] = list.new()
+                std.sim.fs.torn_writes(image, mut torn)
+                for write in torn {
+                    if let Torn(tear) = view write.outcome {
+                        if list.len(tear.kept) != 0 && tear.kept != tear.candidates {
+                            if list.contains(steps, k) {
+                                seen.torn_steps += 1
+                            } else {
+                                seen.torn_frames += 1
+                            }
+                        }
+                    }
+                }
+                extent_recovers(tasks, c, take image, load, ended.issued, ended.acked, site)?
+            }
+        }
+    }
+    Ok(take seen)
+}
+
+fn extent_base(tasks: Tasks, c: Clock) -> Result[std.sim.fs.Fs, Error] waits {
+    let (d, disk) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), 16777216)
+    let mut db = open_funded(tasks, d, c, provide.random(7), extent_options())?
+    let _ = law_table(mut db, "window", std.codec.key_u64(), std.codec.of_bytes())?
+    close(take db)?
+    Ok(sim_disk_unmount(take d, take disk))
+}
+
+@test
+fn journal_extents_recover_committed_prefix(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let initial = extent_base(tasks, c)?
+    let load = ExtentLoad(commits: 190, bursts: false, roll: 140)
+    let whole = extent_run(tasks, c, initial, load, Whole)?
+    assert(!whole.refused && whole.acked == load.commits)
+    let ops = std.sim.fs.served_ops(whole.image)
+
+    // Once a segment holds an extent, a serial writer's commits land inside durable zeros,
+    // so only a step makes the file longer.
+    let mut path = string.new()
+    let mut high = 0u64
+    let mut grown = 0u64
+    let mut writes = 0u64
+    let mut span = 0u64
+    let mut segments = 0u64
+    for op in ops {
+        if op.stop.op != "write" || !csim_journal_segment(op.stop.path) {
+            continue
+        }
+        if path != op.stop.path {
+            path = clone(op.stop.path)
+            high = 0
+            segments += 1
+        }
+        let to = op.at + op.len
+        if op.at >= EXTENT_BYTES {
+            writes += 1
+            if to > high {
+                grown += 1
+                span += to - order.max(high, EXTENT_BYTES)
+            }
+        }
+        high = order.max(high, to)
+    }
+    assert(segments >= 2)
+    if grown > segments + span / (EXTENT_BYTES * 3 / 4) || writes < 8 * grown {
+        fail("\(grown) of \(writes) journal writes grew \(span) bytes past the first extent")
+    }
+
+    let seen = extent_sweep(tasks, c, initial, load, ops, 11)?
+    if seen.stopped == 0 || seen.torn_frames == 0 || seen.torn_steps == 0 {
+        fail(
+            "sweep: \(seen.stopped) stopped, \(seen.torn_frames) torn frames, \(seen.torn_steps) torn steps",
+        )
+    }
+
+    // Zeroed extents leave the first open's and a clean idle open's barriers alone.
+    let first = extent_barriers(tasks, c, std.sim.fs.new(), true)?
+    let idle = extent_barriers(tasks, c, whole.image, false)?
+    if first != 3 || idle != 0 {
+        fail("genesis took \(first) barriers and an idle open \(idle)")
+    }
+    Ok(())
+}
+
+fn extent_barriers(
+    tasks: Tasks,
+    c: Clock,
+    image: std.sim.fs.Fs,
+    create: bool,
+) -> Result[u64, Error] waits {
+    let (
+        root,
+        server,
+    ) = extent_mount(tasks, c, clone(image), std.sim.world.plan(1), Some(Record(scope: AllOps)))
+    let mut options = extent_options()
+    options.create = create
+    let mut db = open_funded(tasks, root, c, provide.random(7), options)?
+    if create {
+        trust_opt_out("crash-sim/fault", mut db)
+        drop(take db)
+    } else {
+        close(take db)?
+    }
+    let mut barriers = 0u64
+    for op in std.sim.fs.served_ops(sim_disk_unmount(take root, take server)) {
+        if op.stop.op == "sync" || op.stop.op == "sync_dir" {
+            barriers += 1
+        }
+    }
+    Ok(barriers)
+}
+
+// Grouping decides which commits share a write, never what the segment holds: a journal
+// written in bursts has the bytes of one that waited for every commit.
+@test
+fn journal_group_ring_matches_serial_journal(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let initial = extent_base(tasks, c)?
+    let bursts = ExtentLoad(commits: 400, bursts: true, roll: 0)
+    let grouped = extent_run(tasks, c, initial, bursts, Whole)?
+    let serial = extent_serial(tasks, c, initial, bursts)?
+    assert(!grouped.refused && grouped.acked == bursts.commits)
+    if list.len(serial) < EXTENT_BYTES || grouped.segment != serial {
+        fail(
+            "bursts wrote \(list.len(grouped.segment)) bytes, unlike the \(list.len(serial)) of the serial journal",
+        )
+    }
+    let ops = std.sim.fs.served_ops(grouped.image)
+    let seen = extent_sweep(tasks, c, initial, bursts, ops, 7)?
+    if seen.stopped == 0 || seen.torn_frames == 0 {
+        fail("sweep: \(seen.stopped) stopped, \(seen.torn_frames) torn frames")
+    }
+    Ok(())
+}
+
+fn extent_serial(
+    tasks: Tasks,
+    c: Clock,
+    initial: std.sim.fs.Fs,
+    load: ExtentLoad,
+) -> Result[Bytes, Error] waits {
+    let (root, server) = sim_disk_mount(tasks, c, clone(initial), std.sim.world.plan(1), 16777216)
+    let mut options = extent_options()
+    options.create = false
+    let mut db = open_funded(tasks, root, c, provide.random(7), options)?
+    let rows = table(mut db, "window", std.codec.key_u64(), std.codec.of_bytes())?
+    for i in 0 .. load.commits {
+        let ticket = extent_commit(mut db, rows, load, i)?
+        durable(mut db, ticket)?
+    }
+    let path = manifest.journal_path(file_seq(db), "")?
+    let segment = extent_segment(root, path, file_end(db))?
+    close(take db)?
+    let _ = sim_disk_unmount(take root, take server)
+    Ok(take segment)
+}
