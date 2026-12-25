@@ -21,8 +21,12 @@ pub fn hirsel_core_prof_write(fd: u64, buf: u64, len: u64) -> u64 noalloc {
 
 extern fn pthread_self() -> u64 noalloc
 extern fn pthread_mach_thread_np(thread: u64) -> u32 noalloc
+extern fn pthread_get_stackaddr_np(thread: u64) -> u64 noalloc
+extern fn pthread_get_stacksize_np(thread: u64) -> u64 noalloc
 extern fn pthread_create(out: u64, attr: u64, entry: fn(u64) -> u64, arg: u64) -> i32 noalloc
 extern fn pthread_join(thread: u64, result: u64) -> i32 noalloc
+extern fn thread_suspend(thread: u32) -> i32 noalloc
+extern fn thread_resume(thread: u32) -> i32 noalloc
 extern fn thread_get_state(thread: u32, flavor: i32, state: u64, count: u64) -> i32 noalloc
 extern fn backtrace(addresses: u64, count: i32) -> i32 noalloc
 extern fn ftruncate(fd: i32, size: i64) -> i32 noalloc
@@ -110,22 +114,84 @@ pub fn hirsel_core_prof_backtrace(r: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn prof_unwind_fp(
+    pc: u64,
+    first_fp: u64,
+    sp: u64,
+    stack_low: u64,
+    stack_top: u64,
+    pcs: u64,
+    max_depth: u64,
+) -> u64 noalloc {
+    let limit = if max_depth == 0 {
+        1
+    } else if max_depth > 14 {
+        14
+    } else {
+        max_depth
+    }
+    rt.store64(pcs, pc & 0x0000ffffffffffff)
+    let mut depth = 1
+    if stack_top > stack_low && stack_top - stack_low >= 16 && sp >= stack_low && sp <= stack_top {
+        let bound = stack_top - 16
+        let mut fp = first_fp
+        let mut active = fp >= sp && fp <= bound && (fp & 15) == 0
+        while active && depth < limit {
+            let next_fp = rt.load64(fp)
+            let saved_lr = rt.load64(fp + 8) & 0x0000ffffffffffff
+            if saved_lr == 0 {
+                active = false
+            } else {
+                rt.store64(pcs + depth * 8, saved_lr)
+                depth = depth + 1
+                if next_fp > fp && next_fp <= bound && (next_fp & 15) == 0 {
+                    fp = next_fp
+                } else {
+                    active = false
+                }
+            }
+        }
+    }
+    depth
+}
+
+@private_kernel
 fn prof_sampler(r: u64) -> u64 noalloc {
     let prof = rt.borrow(DarwinProfRing, r)
     let e = rt.stack_alloc(32, 8)
     let state = rt.stack_alloc(280, 8)
+    let pcs = rt.stack_alloc(112, 8)
+    let stack_top = c.pthread_get_stackaddr_np(prof.thread)
+    let stack_size = c.pthread_get_stacksize_np(prof.thread)
+    let stack_low = if stack_top >= stack_size { stack_top - stack_size } else { 0 }
     let mut rc = 0
     while rt.atomic_load64(r + rt.offset_of(DarwinProfRing, stop), Acquire) == 0 && rc == 0 {
         let n = hirsel_core_host_kevent(prof.queue, 0, 0, e, 1, 0)
         if n == 1 && rt.load64(e + 24) != 0 {
-            // ARM_THREAD_STATE64, count in 32-bit words. __pc follows
-            // x0..x28, fp, lr and sp. Do not follow unsuspended pointers.
-            rt.store32(state + 272, 68)
-            if c.thread_get_state(rt.u32(prof.port), 6i32, state, state + 272) != 0i32
-                || rt.load32(state + 272) != 68 {
+            let port = rt.u32(prof.port)
+            if c.thread_suspend(port) != 0i32 {
                 rc = 0 - 5
             } else {
-                rc = prof_record(r, state + 256, 1)
+                rt.store32(state + 272, 68)
+                let mut depth = 0
+                if c.thread_get_state(port, 6i32, state, state + 272) == 0i32
+                    && rt.load32(state + 272) == 68 {
+                    depth = prof_unwind_fp(
+                        rt.load64(state + 256),
+                        rt.load64(state + 232),
+                        rt.load64(state + 248),
+                        stack_low,
+                        stack_top,
+                        pcs,
+                        prof.depth,
+                    )
+                }
+                let resumed = c.thread_resume(port) == 0i32
+                if !resumed || depth == 0 {
+                    rc = 0 - 5
+                } else {
+                    rc = prof_record(r, pcs, depth)
+                }
             }
         } else if n != 1 && n != 0 - 4 {
             rc = 0 - 5

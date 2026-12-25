@@ -1,23 +1,117 @@
-// A queue uses one event ABI throughout. Darwin kevent64_s has two
-// extension words after udata. EV_RECEIPT keeps unrelated events queued.
 extern fn kevent64(q: i32, changes: u64, n: i32, events: u64, max: i32, flags: u32, timeout: u64) -> i32 noalloc
 
 @private_kernel
 fn socket_darwin() -> bool noalloc { true }
 
 @private_kernel
-fn change64(q: u64, ident: u64, filter: u64, flags: u64, notes: u64, data: u64) -> u64 noalloc {
-    let e = rt.stack_alloc(96, 8)
-    rt.zero(e, 96)
+fn prepare_change(
+    e: u64,
+    ident: u64,
+    filter: u64,
+    flags: u64,
+    notes: u64,
+    data: u64,
+    token: u64,
+) noalloc {
     rt.store64(e, ident)
     rt.store16(e + 8, filter)
     rt.store16(e + 10, flags | 64)
     rt.store32(e + 12, notes)
     rt.store64(e + 16, data)
+    rt.store64(e + 24, token)
+    rt.zero(e + 32, 16)
+}
+
+@private_kernel
+fn receipt(e: u64) -> u64 noalloc {
+    if (rt.load16(e + 10) & 0x4000) == 0 { 0 - 5 } else { 0 - rt.load64(e + 16) }
+}
+
+@private_kernel
+fn change64(
+    q: u64,
+    ident: u64,
+    filter: u64,
+    flags: u64,
+    notes: u64,
+    data: u64,
+    token: u64,
+) -> u64 noalloc {
+    let e = rt.stack_alloc(96, 8)
+    prepare_change(e, ident, filter, flags, notes, data, token)
     let n = status(c.kevent64(rt.i32(q), e, 1i32, e + 48, 1i32, 0u32, 0))
-    if rt.sys_errno(n) != 0 { n }
-    else if n != 1 || (rt.load16(e + 58) & 0x4000) == 0 { 0 - 5 }
-    else { 0 - rt.load64(e + 64) }
+    if rt.sys_errno(n) != 0 { n } else if n != 1 { 0 - 5 } else { receipt(e + 48) }
+}
+
+@private_kernel
+fn flush_changes(r: u64) -> u64 noalloc {
+    let rr = rt.borrow_mut(Reactor, r)
+    let count = rr.darwin_batch_count
+    let mut rc = 0
+    if count != 0 {
+        let changes = r + rt.offset_of(Reactor, darwin_changes)
+        let replies = rt.stack_alloc(480, 8)
+        let q = rr.queue
+        let n = status(c.kevent64(rt.i32(q), changes, rt.i32(count), replies, rt.i32(count), 0u32, 0))
+        rr.darwin_batch_count = 0
+        let mut i = 0
+        while i < count {
+            let e = changes + i * 48
+            let err = if rt.sys_errno(n) != 0 { n } else if i >= n { 0 - 5 } else { receipt(replies + i * 48) }
+            if err != 0 {
+                if (rt.load16(e + 10) & 2) != 0 {
+                    if err != 0 - 2 && rc == 0 { rc = err }
+                } else {
+                    let failed = settle(r, rt.load64(e), rt.load16(e + 8), err)
+                }
+            }
+            i = i + 1
+        }
+    }
+    rc
+}
+
+@private_kernel
+fn filter_change(
+    r: u64,
+    ident: u64,
+    filter: u64,
+    flags: u64,
+    notes: u64,
+    data: u64,
+    token: u64,
+) -> u64 noalloc {
+    let rr = rt.borrow_mut(Reactor, r)
+    if rr.darwin_batching == 0 {
+        change64(rr.queue, ident, filter, flags, notes, data, token)
+    } else {
+        let count = rr.darwin_batch_count
+        let rc = if count == 10 { flush_changes(r) } else { 0 }
+        if rc == 0 {
+            let i = rr.darwin_batch_count
+            prepare_change(
+                r + rt.offset_of(Reactor, darwin_changes) + 48 * i,
+                ident,
+                filter,
+                flags,
+                notes,
+                data,
+                token,
+            )
+            rr.darwin_batch_count = i + 1
+        }
+        rc
+    }
+}
+
+@private_kernel
+fn dispatch64(r: u64, out: u64, limit: u64) -> u64 noalloc {
+    let rr = rt.borrow_mut(Reactor, r)
+    rr.darwin_batching = 1
+    let n = hirsel_core_reactor_dispatch(r, out, limit)
+    let flushed = flush_changes(r)
+    rr.darwin_batching = 0
+    n
 }
 
 @private_kernel
@@ -34,7 +128,7 @@ pub fn hirsel_core_reactor_plan(r: u64, n: u64, mode: u64, quantum: u64, budget:
         let q = hirsel_core_host_kqueue()
         if rt.sys_errno(q) != 0 { q }
         else {
-            let rc = change64(q, 0, 0xfff6, 33, 0, 0)
+            let rc = change64(q, 0, 0xfff6, 33, 0, 0, 0)
             if rc == 0 {
                 rt.zero(r, size)
                 let rr = rt.borrow_mut(Reactor, r)
@@ -60,13 +154,13 @@ pub fn hirsel_core_reactor_waker(r: u64) -> u64 noalloc { rt.borrow(Reactor, r).
 
 @private_kernel
 pub fn hirsel_core_reactor_wake(fd: u64, scratch: u64) -> u64 noalloc {
-    change64(fd, 0, 0xfff6, 0, 0x01000000, 0)
+    change64(fd, 0, 0xfff6, 0, 0x01000000, 0, 0)
 }
 
 @private_kernel
 pub fn hirsel_core_reactor_now(r: u64) -> u64 noalloc {
     let t = rt.stack_alloc(16, 8)
-    let rc = hirsel_core_host_clock_gettime(8, t) // CLOCK_UPTIME_RAW
+    let rc = hirsel_core_host_clock_gettime(8, t)
     if rc == 0 { rt.load64(t) * 1000000000 + rt.load64(t + 8) } else { rc }
 }
 
@@ -91,8 +185,6 @@ pub fn hirsel_core_reactor_deadline(r: u64, token: u64, ns: u64) -> u64 noalloc 
     }
 }
 
-// One kernel watch per (ident, filter). Each event moves all matching
-// slots onto the ready list before a short output buffer can interrupt it.
 @private_kernel
 fn filter_for(s: u64) -> u64 noalloc {
     let op = rt.borrow(ReactorSlot, s).action
@@ -111,11 +203,26 @@ fn matching(s: u64, ident: u64, filter: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn other_waiter(r: u64, s: u64) -> bool noalloc {
+fn other_waiter(r: u64, s: u64) -> u64 noalloc {
     let fd = rt.borrow(ReactorSlot, s).fd
     let mut at = watch_fd(r, fd, 0)
     while at != 0 && (at == s || !matching(at, fd, filter_for(s))) { at = watch_fd(r, fd, at) }
-    at != 0
+    at
+}
+
+@private_kernel
+fn install_filter(r: u64, s: u64) -> u64 noalloc {
+    let slot = rt.borrow(ReactorSlot, s)
+    let filter = filter_for(s)
+    let notes = if filter == 0xfffb {
+        0x80000000
+    } else if filter == 0xfff9 {
+        0x24
+    } else {
+        0
+    }
+    let data = if filter == 0xfff9 { slot.auxiliary } else { 0 }
+    filter_change(r, slot.fd, filter, 17, notes, data, slot.id)
 }
 
 @private_kernel
@@ -127,11 +234,9 @@ pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
     let q = rr.queue
     let rc = if filter == 0xfff6 {
         if ident != q { 0 - 22 } else { 0 }
-    } else if other_waiter(r, s) { 0 }
+    } else if other_waiter(r, s) != 0 { 0 }
     else {
-        let notes = if filter == 0xfffb { 0x80000000 } else if filter == 0xfff9 { 0x24 } else { 0 }
-        let data = if filter == 0xfff9 { slot.auxiliary } else { 0 }
-        change64(q, ident, filter, 17, notes, data)
+        install_filter(r, s)
     }
     if rc == 0 {
         slot.state = 1
@@ -150,21 +255,41 @@ pub fn hirsel_core_reactor_cancel(r: u64, token: u64) -> u64 noalloc {
     else if s == 0 { 0 - 2 }
     else if rt.borrow(ReactorSlot, s).cancel != 0 { 0 - 37 }
     else {
+        let rr = rt.borrow(Reactor, r)
         let slot = rt.borrow_mut(ReactorSlot, s)
         let mut rc = 0
         if slot.state == 3 {
             slot.result = 0 - 89
         } else {
             let f = filter_for(s)
-            if f != 0xfff6 && !other_waiter(r, s) {
-                rc = change64(rt.borrow(Reactor, r).queue, slot.fd, f, 2, 0, 0)
-                if rc == 0 - 2 { rc = 0 }
+            if f != 0xfff6 {
+                let other = other_waiter(r, s)
+                if other == 0 {
+                    rc = filter_change(r, slot.fd, f, 2, 0, 0, 0)
+                    if rc == 0 - 2 { rc = 0 }
+                } else if rr.darwin_batching != 2 {
+                    rc = install_filter(r, other)
+                }
             }
             if rc == 0 { hirsel_core_reactor_ready(r, s, 0 - 89) }
         }
         if rc == 0 { slot.cancel = 1 }
         rc
     }
+}
+
+@private_kernel
+fn settle(r: u64, ident: u64, filter: u64, value: u64) -> bool noalloc {
+    let mut found = false
+    let mut s = watch_fd(r, ident, 0)
+    while s != 0 {
+        if matching(s, ident, filter) {
+            hirsel_core_reactor_ready(r, s, value)
+            found = true
+        }
+        s = watch_fd(r, ident, s)
+    }
+    found
 }
 
 @private_kernel
@@ -177,14 +302,11 @@ fn deliver64(r: u64, e: u64) noalloc {
         else if f == 0xfffa { rt.load64(e + 16) }
         else if f == 0xfff6 || f == 0xfffb { 1 }
         else { ready(e) }
-    let mut s = watch_fd(r, ident, 0)
+    let udata = rt.load64(e + 24)
+    let owner = if udata == 0 { 0 } else { reactor_slot_for(r, udata) }
     let mut consumed = false
-    while s != 0 {
-        if matching(s, ident, f) {
-            hirsel_core_reactor_ready(r, s, value)
-            consumed = true
-        }
-        s = watch_fd(r, ident, s)
+    if f == 0xfff6 || (owner != 0 && matching(owner, ident, f)) {
+        consumed = settle(r, ident, f, value)
     }
     if !consumed && f == 0xfff6 { rr.darwin_user_wake = 1 }
 }
@@ -195,7 +317,8 @@ pub fn hirsel_core_reactor_turn(r: u64, out: u64, limit: u64, block: u64) -> u64
     if limit == 0 || block > 1 { 0 - 22 }
     else if rr.stopping == 2 { 0 - 9 }
     else {
-        let mut n = hirsel_core_reactor_dispatch(r, out, limit)
+        let mut n = dispatch64(r, out, limit)
+        if n == 0 && rr.ready.head != 0 { n = dispatch64(r, out, limit) }
         if n == 0 && rr.stopping == 0 {
             let buf = rt.stack_alloc(3072, 8)
             let q = rr.queue
@@ -206,7 +329,7 @@ pub fn hirsel_core_reactor_turn(r: u64, out: u64, limit: u64, block: u64) -> u64
                     deliver64(r, buf + i * 48)
                     i = i + 1
                 }
-                n = hirsel_core_reactor_dispatch(r, out, limit)
+                n = dispatch64(r, out, limit)
             } else if count != 0 - 4 { n = count }
         }
         n
@@ -221,6 +344,7 @@ pub fn hirsel_core_reactor_stop(r: u64) -> u64 noalloc {
     let rr = rt.borrow_mut(Reactor, r)
     if rr.stopping != 0 { 0 - 37 }
     else {
+        rr.darwin_batching = 2
         let mut s = r + bytes[Reactor]
         let end = s + rr.slots_used * bytes[ReactorSlot]
         let mut rc = 0
@@ -231,6 +355,9 @@ pub fn hirsel_core_reactor_stop(r: u64) -> u64 noalloc {
             }
             s = s + bytes[ReactorSlot]
         }
+        let flushed = flush_changes(r)
+        rr.darwin_batching = 0
+        if rc == 0 { rc = flushed }
         if rc == 0 { rr.stopping = 1 }
         rc
     }
