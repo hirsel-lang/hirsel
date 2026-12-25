@@ -1,26 +1,22 @@
-// Reads batch `seq` of incarnation `inc` and applies X's slice at `epoch`
-// to `replay`, from frame `skip` on. Resolves 404 via §12.11.8's full table.
-fn stream_tail_batch(
-    domain: core.Cell[u64],
+type StreamBatchProbe =
+    BatchRows(format.BatchIndex)
+    | BatchTerm
+    | BatchResolved(host_stream.TailBatch)
+
+fn stream_probe_batch_index(
     mut client: s3.Client,
     mut lane: host_stream.StreamLane,
     mut buffers: host_stream.TailBuffers,
     place_prefix: String,
     head_witness: Bytes,
+    key: String,
     sid: host_stream.Id,
     inc: u64,
     seq: u64,
-    store: StoreId,
-    epoch: u64,
-    skip: u64,
-    stop_rev: u64,
     in_sealed_range: bool,
     seen_higher_batch: bool,
-    mut replay: pager.JournalReplay,
-    ceiling: Option[u64],
     deadline: u64,
-) -> Result[host_stream.TailBatch, Error] waits {
-    let key = stream_tail_key(lane.dir, inc, seq)?
+) -> Result[StreamBatchProbe, Error] waits {
     if let None = host_stream.stream_tail_range(
         mut client,
         key,
@@ -44,12 +40,12 @@ fn stream_tail_batch(
             seen_higher_batch,
             deadline,
         )? {
-            return Ok(outcome)
+            return Ok(BatchResolved(outcome))
         }
     }
     let mut batch_index = match manifest.stream_batch_head(key, buffers.index, sid, inc, seq)? {
         Rows(take found) => take found,
-        Term(_, _) => return Ok(TailTerm),
+        Term(_, _) => return Ok(BatchTerm),
     }
     if list.len(buffers.index) < batch_index.byte_len {
         if let None = host_stream.stream_tail_range(
@@ -66,6 +62,50 @@ fn stream_tail_batch(
             Rows(take found) => take found,
             Term(_, _) => return Error(format.disk_fault(key, 72, Malformed)),
         }
+    }
+    Ok(BatchRows(take batch_index))
+}
+
+// Reads batch `seq` of incarnation `inc` and applies X's slice at `epoch`
+// to `replay`, from frame `skip` on. Resolves 404 via §12.11.8's full table.
+fn stream_tail_batch(
+    domain: core.Cell[u64],
+    mut client: s3.Client,
+    mut lane: host_stream.StreamLane,
+    mut buffers: host_stream.TailBuffers,
+    place_prefix: String,
+    head_witness: Bytes,
+    sid: host_stream.Id,
+    inc: u64,
+    seq: u64,
+    store: StoreId,
+    epoch: u64,
+    skip: u64,
+    stop_rev: u64,
+    in_sealed_range: bool,
+    seen_higher_batch: bool,
+    mut replay: pager.JournalReplay,
+    ceiling: Option[u64],
+    deadline: u64,
+) -> Result[host_stream.TailBatch, Error] waits {
+    let key = stream_tail_key(lane.dir, inc, seq)?
+    let batch_index = match stream_probe_batch_index(
+        mut client,
+        mut lane,
+        mut buffers,
+        place_prefix,
+        head_witness,
+        key,
+        sid,
+        inc,
+        seq,
+        in_sealed_range,
+        seen_higher_batch,
+        deadline,
+    )? {
+        BatchRows(take found) => take found,
+        BatchTerm => return Ok(TailTerm),
+        BatchResolved(outcome) => return Ok(outcome),
     }
     if batch_index.seen_rev >= stop_rev {
         return Ok(TailBeyond)
@@ -643,66 +683,24 @@ fn stream_apply_sealed_tail(
     let tail_epoch_opt = host_stream.stream_at_root(
         mut client,
         scoped fn(mut c: s3.Client) -> Result[Option[u64], Error] waits {
-            if let None = host_stream.stream_tail_range(
+            let batch_index = match stream_probe_batch_index(
                 mut c,
+                mut seal_lane,
+                mut buffers,
+                place_prefix,
+                head_witness,
                 cut_key,
-                0,
-                format.STREAM_INDEX_PROBE,
-                mut buffers.index,
-                deadline,
-            )? {
-                if let Some(
-                    outcome,
-                ) = host_stream.stream_resolve_404(
-                    mut c,
-                    mut seal_lane,
-                    mut buffers,
-                    place_prefix,
-                    head_witness,
-                    cut_key,
-                    st.tail.inc,
-                    st.cutoff,
-                    true,
-                    false,
-                    deadline,
-                )? {
-                    return match outcome {
-                        TailHeadMoved => Ok(None),
-                        _ => Error(format.disk_fault(cut_key, 0, Absent)),
-                    }
-                }
-            }
-            let mut batch_index = match manifest.stream_batch_head(
-                cut_key,
-                buffers.index,
                 st.tail.sid,
                 st.tail.inc,
                 st.cutoff,
+                true,
+                false,
+                deadline,
             )? {
-                Rows(take found) => take found,
-                Term(_, _) => return Error(format.disk_fault(cut_key, 72, Malformed)),
-            }
-            if list.len(buffers.index) < batch_index.byte_len {
-                if let None = host_stream.stream_tail_range(
-                    mut c,
-                    cut_key,
-                    0,
-                    batch_index.byte_len,
-                    mut buffers.index,
-                    deadline,
-                )? {
-                    return Error(format.disk_fault(cut_key, 0, Absent))
-                }
-                batch_index = match manifest.stream_batch_head(
-                    cut_key,
-                    buffers.index,
-                    st.tail.sid,
-                    st.tail.inc,
-                    st.cutoff,
-                )? {
-                    Rows(take found) => take found,
-                    Term(_, _) => return Error(format.disk_fault(cut_key, 72, Malformed)),
-                }
+                BatchRows(take found) => take found,
+                BatchTerm => return Error(format.disk_fault(cut_key, 72, Malformed)),
+                BatchResolved(TailHeadMoved) => return Ok(None),
+                BatchResolved(_) => return Error(format.disk_fault(cut_key, 0, Absent)),
             }
             for row in batch_index.rows {
                 if types.same(row.store.hi, row.store.lo, store.hi, store.lo)

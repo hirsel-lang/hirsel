@@ -273,15 +273,15 @@ pkg fn backup_read_manifest(
     }
 }
 
-fn backup_seal_buffer_object(
+fn backup_seal_object(
     target: Dir,
     draft: SealedBackupDraft,
     ordinal: u32,
     recipients: List[Bytes],
-    plain: Bytes,
+    plain_len: u64,
     r: Random,
+    fill_chunk: scoped fn(u64, mut Bytes) -> Result[(), BackupOpError] waits,
 ) -> Result[backup.BackupObjectRow, BackupOpError] waits {
-    let plain_len = list.len(plain)
     let obj = backup_hse1_object_parts(
         draft.scope.deployment,
         draft.scope.tenant,
@@ -327,7 +327,6 @@ fn backup_seal_buffer_object(
     }
     let mut leaves: List[Inline[u8, 48]] = list.with_capacity(chunks)
     let mut buf: Bytes = list.with_capacity(backup.BACKUP_CHUNK_BYTES + backup.BACKUP_TAG_BYTES)
-    let mut pos = 0u64
     for i in 0 .. chunks {
         let Some(clen32) = backup.backup_chunk_plain_len(plain_len, i) else {
             let _ = host.close(take body_file)
@@ -335,9 +334,9 @@ fn backup_seal_buffer_object(
         }
         let clen: u64 = int.widen(clen32)
         list.clear(mut buf)
-        if clen > 0 {
-            list.append(mut buf, list.slice(plain, pos, pos + clen))
-            pos = pos + clen
+        if let Error(err) = fill_chunk(clen, mut buf) {
+            let _ = host.close(take body_file)
+            return Error(err)
         }
         match hse1.seal_chunk(mut sealer, mut buf) {
             Ok(()) => {},
@@ -447,107 +446,6 @@ fn capture_stream_read(
     Ok(())
 }
 
-fn backup_seal_stream_object(
-    capture: Dir,
-    target: Dir,
-    draft: SealedBackupDraft,
-    ordinal: u32,
-    recipients: List[Bytes],
-    obj_len: u64,
-    r: Random,
-    mut cursor: CaptureStreamCursor,
-) -> Result[backup.BackupObjectRow, BackupOpError] waits {
-    let obj = backup_hse1_object_parts(
-        draft.scope.deployment,
-        draft.scope.tenant,
-        draft.store,
-        draft.attempt,
-        ordinal,
-    )
-    let mut headers: Bytes = list.with_capacity(backup.BACKUP_HEADER_MAX_BYTES)
-    let mut sealer = match hse1.seal(obj, draft.epoch, recipients, obj_len, r, mut headers) {
-        Ok(take s) => take s,
-        Error(Capacity(cap)) => return Error(BackupAlloc(cap)),
-        Error(_) => return Error(BackupMismatch),
-    }
-    let Some(
-        (d, rec_digest),
-    ) = backup.backup_hse1_header_commitments_parts(
-        headers,
-        draft.scope.deployment,
-        draft.scope.tenant,
-        draft.store,
-        draft.attempt,
-        draft.suite,
-        draft.epoch,
-        ordinal,
-        obj_len,
-    ) else {
-        return Error(BackupMismatch)
-    }
-    disk_write_synced(target, backup.backup_object_header_name(ordinal), headers)
-        ?=> |err| match err {
-            Io(io) => BackupIo(io),
-            Full(Allocation(cap)) => BackupAlloc(cap),
-            _ => BackupMismatch,
-        }
-    let body_name = backup.backup_object_body_name(ordinal)
-    let mut body_file = match host.open(target, body_name, Write) {
-        Ok(take f) => take f,
-        Error(err) => return Error(BackupIo(err)),
-    }
-    let Some(chunks) = backup.backup_chunk_count(obj_len) else {
-        let _ = host.close(take body_file)
-        return Error(BackupMismatch)
-    }
-    let mut leaves: List[Inline[u8, 48]] = list.with_capacity(chunks)
-    let mut buf: Bytes = list.with_capacity(backup.BACKUP_CHUNK_BYTES + backup.BACKUP_TAG_BYTES)
-    for i in 0 .. chunks {
-        let Some(clen32) = backup.backup_chunk_plain_len(obj_len, i) else {
-            let _ = host.close(take body_file)
-            return Error(BackupMismatch)
-        }
-        let clen: u64 = int.widen(clen32)
-        list.clear(mut buf)
-        if let Error(err) = capture_stream_read(capture, mut cursor, clen, mut buf) {
-            let _ = host.close(take body_file)
-            return Error(err)
-        }
-        match hse1.seal_chunk(mut sealer, mut buf) {
-            Ok(()) => {},
-            Error(Capacity(cap)) => {
-                let _ = host.close(take body_file)
-                return Error(BackupAlloc(cap))
-            },
-            Error(_) => {
-                let _ = host.close(take body_file)
-                return Error(BackupMismatch)
-            },
-        }
-        list.push(mut leaves, backup.backup_merkle_leaf(d, i, buf))
-        if let Error(err) = backup_write_all(mut body_file, buf) {
-            let _ = host.close(take body_file)
-            return Error(err)
-        }
-    }
-    if let Error(err) = host.sync(mut body_file) {
-        let _ = host.close(take body_file)
-        return Error(BackupIo(err))
-    }
-    if let Error(err) = host.close(take body_file) {
-        return Error(BackupIo(err))
-    }
-    let Some(root) = backup.backup_merkle_root(leaves) else {
-        return Error(BackupMismatch)
-    }
-    Ok(backup.BackupObjectRow(
-        header: d,
-        recipient_header: rec_digest,
-        payload_root: root,
-        plaintext_len: obj_len,
-    ))
-}
-
 // Seal a complete capture into `target` (§15.1, §15.3). Caller has already checked
 // `target` is empty and read the capture's EXPORT stamp fields.
 pkg fn backup_seal_capture(
@@ -653,7 +551,22 @@ pkg fn backup_seal_capture(
         objects: int.truncate(total_objects),
     )
     let mut rows: List[backup.BackupObjectRow] = list.with_capacity(total_objects)
-    let row0 = backup_seal_buffer_object(target, draft, 0u32, seal.recipients, table_bytes, r)?
+    let mut table_pos = 0u64
+    let row0 = backup_seal_object(
+        target,
+        draft,
+        0u32,
+        seal.recipients,
+        list.len(table_bytes),
+        r,
+        scoped fn(clen: u64, mut buf: Bytes) -> Result[(), BackupOpError] waits {
+            if clen > 0 {
+                list.append(mut buf, list.slice(table_bytes, table_pos, table_pos + clen))
+                table_pos = table_pos + clen
+            }
+            Ok(())
+        },
+    )?
     list.push(mut rows, row0)
     let mut cursor = CaptureStreamCursor(files: take files, file_idx: 0, file_pos: 0, open: None)
     let mut remaining = total_stream
@@ -663,15 +576,16 @@ pkg fn backup_seal_capture(
         } else {
             slice_bytes
         }
-        let sealed_row = backup_seal_stream_object(
-            capture,
+        let sealed_row = backup_seal_object(
             target,
             draft,
             int.truncate(i),
             seal.recipients,
             obj_len,
             r,
-            mut cursor,
+            scoped fn(clen: u64, mut buf: Bytes) -> Result[(), BackupOpError] waits {
+                capture_stream_read(capture, mut cursor, clen, mut buf)
+            },
         )
         match take sealed_row {
             Ok(row) => {

@@ -1136,10 +1136,17 @@ fn bucket_cut_parts(pack: u64, l: StoreLimits) -> WriterParts {
     take parts
 }
 
-fn directory_disk_reservation(
-    share: u64,
-    o: Settings,
-) -> Result[(OpenPlan, WriterPlan), ReserveFail] {
+type DiskReservationSeed {
+    l: StoreLimits,
+    pack: u64,
+    checkpoint_budget: u64,
+    journal_budget: u64,
+    group: u64,
+    commits: u32,
+    valid: bool
+}
+
+fn prepare_disk_reservation(share: u64, o: Settings) -> Result[DiskReservationSeed, ReserveFail] {
     let unbounded = 18446744073709551615u64
     let l = types.named_limits(o.limits)
     let frame = l.frame
@@ -1181,29 +1188,32 @@ fn directory_disk_reservation(
         && group > 0
         && group <= 4294967295u64
         && types.limits_fit(l)
+    Ok(DiskReservationSeed(l, pack, checkpoint_budget, journal_budget, group, commits, valid))
+}
+
+fn directory_disk_reservation(
+    share: u64,
+    o: Settings,
+) -> Result[(OpenPlan, WriterPlan), ReserveFail] {
+    let unbounded = 18446744073709551615u64
+    let seed = prepare_disk_reservation(share, o)?
     let mut parts = writer_parts()
     let mut cut_parts = writer_parts()
-    let recovery = 2 * format.REPLAY_CHUNK_CHARGE + frame
-    let buffers = journal.group_storage(order.min(group, 4294967295u64))
+    let recovery = 2 * format.REPLAY_CHUNK_CHARGE + seed.l.frame
+    let buffers = journal.group_storage(order.min(seed.group, 4294967295u64))
     writer_add(mut parts, "journal_worker", buffers)
     // The output buffer is a byte sequence, charged rounded up to 8.
     writer_add(
         mut cut_parts,
         "cut_output",
-        history.size_or(charge.seq(bytes[u8], cut_output_bytes(pack, l)), unbounded),
+        history.size_or(charge.seq(bytes[u8], cut_output_bytes(seed.pack, seed.l)), unbounded),
     )
     writer_add(mut parts, "journal_channels", journal_channel_bytes())
     finish_disk_reservation(
         Directory,
         share,
         o,
-        commits,
-        group,
-        checkpoint_budget,
-        journal_budget,
-        pack,
-        l,
-        valid,
+        seed,
         false,
         recovery,
         0u64,
@@ -1219,126 +1229,67 @@ fn disk_reservation(
     share: u64,
     o: Settings,
 ) -> Result[(OpenPlan, WriterPlan), ReserveFail] {
-    if let Directory = kind {
+    let Some(t) = bucket_transport(kind) else {
         return directory_disk_reservation(share, o)
     }
     let unbounded = 18446744073709551615u64
-    let l = types.named_limits(o.limits)
-    let frame = l.frame
-    if let Some(
-        (take name, need, have),
-    ) = journal_setting_shortage(history.size_or(o.checkpoint_bytes, 0u64), frame, o) {
-        return Error(SettingShort(take name, need, have))
-    }
-    if let Some((take name, need, have)) = tiered_setting_shortage(o) {
-        return Error(SettingShort(take name, need, have))
-    }
-    let batch = history.size_or(frame_batch_setting(o), DEFAULT_FRAME_BATCH)
-    let batch_charge = history.size_or(charge.seq(bytes[u8], batch), unbounded)
-    if batch_charge > share {
-        let mut short = writer_parts()
-        writer_add(mut short, "store.transfer.frame_batch", batch_charge)
-        return Error(ShareShort(take short))
-    }
-    let pack = history.size_or(o.pack_bytes, default_pack_bytes(share))
-    let checkpoint_budget = history.size_or(
-        o.checkpoint_bytes,
-        default_checkpoint_bytes(share, pack),
-    )
-    if let Some((take name, need, have)) = journal_setting_shortage(checkpoint_budget, frame, o) {
-        return Error(SettingShort(take name, need, have))
-    }
-    let floor = int.checked_add(checkpoint_budget, frame)
-    let minimum_journal = history.size_or(floor, unbounded)
-    let journal_budget = history.size_or(o.journal_limit, minimum_journal)
-    let group = history.size_or(o.group_bytes, GROUP_BYTES)
-    let commits = match o.group_commits {
-        Some(n) => n,
-        None => GROUP_COMMITS
-    }
-    let mut valid = commits != 0
-        && pack != 0
-        && floor != None
-        && journal_budget >= minimum_journal
-        && group > 0
-        && group <= 4294967295u64
-        && types.limits_fit(l)
+    let mut seed = prepare_disk_reservation(share, o)?
+    let frame = seed.l.frame
     let mut parts = writer_parts()
-    let mut cut_parts = writer_parts()
-    let mut recovery = 2 * format.REPLAY_CHUNK_CHARGE + frame
     let attached = match kind {
         StreamedBucket(_) => true,
         _ => false,
     }
-    if let Some(t) = bucket_transport(kind) {
-        // §12.11.12: a streamed Place's worker holds no group buffers, and
-        // its timer slot is the slot relay, which needs no idle channel.
-        let lanes = transport_reservation(t)
-        valid = valid && lanes != None
-        writer_add(mut parts, "client_lanes", history.size_or(lanes, unbounded))
-        let group_room = order.min(group, 4294967295u64)
-        let packet = object_writer.object_writer_entry_room(group_room)
-        writer_add(
-            mut parts,
-            "history_workspace",
-            option.unwrap(history_workspace_bytes(packet, packet)),
-        )
-        writer_add(
-            mut parts,
-            "journal_worker",
-            option
-                .unwrap(charge.task(
-                bytes[Result[(), Error]],
-                object_writer.object_writer_journal_room(group_room, attached),
-            )),
-        )
-        let timer = option.unwrap(charge.task(bytes[()], object_writer.OBJECT_TIMER_GRANT))
-        if attached {
-            writer_add(mut parts, "slot_pump", object_writer.slot_pump_charge())
-            writer_add(mut parts, "slot_relay", timer)
-        } else {
-            writer_add(mut parts, "journal_timer", timer)
-            writer_add(
-                mut parts,
-                "journal_timer_channel",
-                option.unwrap(charge.channel(bytes[()], 1)),
-            )
-        }
-        // Recovery reads one object at a time. Replay can hold the fetched
-        // entry beside its decoded frame. The checkpoint can hold its entry
-        // beside a pack read. The growing suffix and location tables remain
-        // charged at the call that allocates them.
-        let fetched_entry = option
-            .unwrap(charge.seq(
-            bytes[u8],
-            object_writer.object_writer_entry_room(order.max(group_room, frame)),
-        ))
-        let checkpoint_read = int.checked_add(
-            option.unwrap(charge.seq(bytes[u8], cut_history_packet_room())),
-            history.size_or(charge.seq(bytes[u8], cut_output_bytes(pack, l)), unbounded),
-        )
-        recovery = order.max(fetched_entry + frame, history.size_or(checkpoint_read, unbounded))
-        cut_parts = bucket_cut_parts(pack, l)
+    // §12.11.12: a streamed Place's worker holds no group buffers, and
+    // its timer slot is the slot relay, which needs no idle channel.
+    let lanes = transport_reservation(t)
+    seed.valid = seed.valid && lanes != None
+    writer_add(mut parts, "client_lanes", history.size_or(lanes, unbounded))
+    let group_room = order.min(seed.group, 4294967295u64)
+    let packet = object_writer.object_writer_entry_room(group_room)
+    writer_add(
+        mut parts,
+        "history_workspace",
+        option.unwrap(history_workspace_bytes(packet, packet)),
+    )
+    writer_add(
+        mut parts,
+        "journal_worker",
+        option
+            .unwrap(charge.task(
+            bytes[Result[(), Error]],
+            object_writer.object_writer_journal_room(group_room, attached),
+        )),
+    )
+    let timer = option.unwrap(charge.task(bytes[()], object_writer.OBJECT_TIMER_GRANT))
+    if attached {
+        writer_add(mut parts, "slot_pump", object_writer.slot_pump_charge())
+        writer_add(mut parts, "slot_relay", timer)
     } else {
-        let buffers = journal.group_storage(order.min(group, 4294967295u64))
-        writer_add(mut parts, "journal_worker", buffers)
-        // The output buffer is a byte sequence, charged rounded up to 8.
-        writer_add(
-            mut cut_parts,
-            "cut_output",
-            history.size_or(charge.seq(bytes[u8], cut_output_bytes(pack, l)), unbounded),
-        )
+        writer_add(mut parts, "journal_timer", timer)
+        writer_add(mut parts, "journal_timer_channel", option.unwrap(charge.channel(bytes[()], 1)))
     }
-    let channels = if option.is_some(bucket_transport(kind)) {
-        journal_channel_charge(
-            int.widen(commits),
-            bytes[object_writer.JournalMsg],
-            bytes[object_writer.ObjectAck],
-            option.unwrap(charge.channel(bytes[object_writer.ObjectJournalStart], 1)),
-        )
-    } else {
-        journal_channel_bytes()
-    }
+    // Recovery reads one object at a time. Replay can hold the fetched
+    // entry beside its decoded frame. The checkpoint can hold its entry
+    // beside a pack read. The growing suffix and location tables remain
+    // charged at the call that allocates them.
+    let fetched_entry = option
+        .unwrap(charge.seq(
+        bytes[u8],
+        object_writer.object_writer_entry_room(order.max(group_room, frame)),
+    ))
+    let checkpoint_read = int.checked_add(
+        option.unwrap(charge.seq(bytes[u8], cut_history_packet_room())),
+        history.size_or(charge.seq(bytes[u8], cut_output_bytes(seed.pack, seed.l)), unbounded),
+    )
+    let recovery = order.max(fetched_entry + frame, history.size_or(checkpoint_read, unbounded))
+    let mut cut_parts = bucket_cut_parts(seed.pack, seed.l)
+    let channels = journal_channel_charge(
+        int.widen(seed.commits),
+        bytes[object_writer.JournalMsg],
+        bytes[object_writer.ObjectAck],
+        option.unwrap(charge.channel(bytes[object_writer.ObjectJournalStart], 1)),
+    )
     writer_add(mut parts, "journal_channels", channels)
     // §12.9: a streamed worker's reclaim page is lent in a phase, beside the
     // largest phase, so the resident a share leaves is less one page.
@@ -1351,13 +1302,7 @@ fn disk_reservation(
         kind,
         share,
         o,
-        commits,
-        group,
-        checkpoint_budget,
-        journal_budget,
-        pack,
-        l,
-        valid,
+        seed,
         attached,
         recovery,
         page,
@@ -1370,13 +1315,7 @@ fn finish_disk_reservation(
     kind: Kind,
     share: u64,
     o: Settings,
-    commits: u32,
-    group: u64,
-    checkpoint_budget: u64,
-    journal_budget: u64,
-    pack: u64,
-    l: StoreLimits,
-    valid_in: bool,
+    seed: DiskReservationSeed,
     attached: bool,
     recovery: u64,
     page: u64,
@@ -1384,8 +1323,14 @@ fn finish_disk_reservation(
     take cut_parts_in: WriterParts,
 ) -> Result[(OpenPlan, WriterPlan), ReserveFail] {
     let unbounded = 18446744073709551615u64
+    let l = seed.l
+    let commits = seed.commits
+    let group = seed.group
+    let checkpoint_budget = seed.checkpoint_budget
+    let journal_budget = seed.journal_budget
+    let pack = seed.pack
     let frame = l.frame
-    let mut valid = valid_in
+    let mut valid = seed.valid
     let mut parts = take parts_in
     let mut cut_parts = take cut_parts_in
     writer_add(
