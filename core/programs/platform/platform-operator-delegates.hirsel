@@ -1,4 +1,22 @@
+type DelegateScope: key + codec + send =
+    SourceScope(String)
+    | InstallationScope(tenant: String, alias: String, install_id: Bytes, epoch: Bytes)
+
+type DelegateState: codec + send = Active(release: Option[Bytes]) | Revoked
+
 type DelegateGrant: codec + send {
+    issuer: OperatorIdentity,
+    epoch: u64,
+    catalog: operator.CatalogStore,
+    scope: DelegateScope,
+    revision: Bytes,
+    saved_ms: u64,
+    observed_ms: u64,
+    until_ms: u64,
+    state: DelegateState,
+}
+
+type FormerDelegateGrant: codec + send was platform.DelegateGrant {
     issuer: OperatorIdentity,
     epoch: u64,
     catalog: operator.CatalogStore,
@@ -10,6 +28,56 @@ type DelegateGrant: codec + send {
     until_ms: u64,
     revoked: bool,
     release: Option[Bytes] = None,
+}
+
+fn restore_delegate_grant(
+    mut _lookup: store.Lookup,
+    _env: (),
+    take row: FormerDelegateGrant,
+) -> Result[DelegateGrant, ()] {
+    let scope = match (view row.target, view row.ownership) {
+        (SourceLine(name), None) => SourceScope(clone(name)),
+        (
+            InstallationLine(tenant, alias),
+            Some((install_id, epoch))
+        ) => InstallationScope(
+            tenant: clone(tenant),
+            alias: clone(alias),
+            install_id: clone(install_id),
+            epoch: clone(epoch),
+        ),
+        _ => return Error(()),
+    }
+    Ok(DelegateGrant(
+        issuer: clone(row.issuer),
+        epoch: row.epoch,
+        catalog: clone(row.catalog),
+        scope: take scope,
+        revision: clone(row.revision),
+        saved_ms: row.saved_ms,
+        observed_ms: row.observed_ms,
+        until_ms: row.until_ms,
+        state: if row.revoked {
+            Revoked
+        } else {
+            Active(release: clone(row.release))
+        },
+    ))
+}
+
+fn scope_target(scope: DelegateScope) -> operator.DelegateTarget {
+    match scope {
+        SourceScope(name) => SourceLine(clone(name)),
+        InstallationScope(tenant, alias, ..) => InstallationLine(clone(tenant), clone(alias)),
+    }
+}
+
+/// The local operator revokes any grant, a key only the grants it issued.
+fn may_revoke(principal: OperatorIdentity, issuer: OperatorIdentity) -> bool {
+    match principal {
+        Uid(_) => true,
+        Key(_) => plan_bytes(principal) == plan_bytes(issuer),
+    }
 }
 
 fn delegate_denied() -> DeploymentError {
@@ -33,13 +101,13 @@ fn delegate_line(
     issuer: OperatorIdentity,
     target: operator.DelegateTarget,
     digest: Bytes,
-) -> Result[(DeploymentRevision, Option[(Bytes, Bytes)]), DeploymentError] waits {
+) -> Result[(DeploymentRevision, DelegateScope), DeploymentError] waits {
     if list.len(digest) != 32 {
         return Error(delegate_denied())
     }
     let revision = deployment_current(h, digest)?
-    let ownership: Option[(Bytes, Bytes)] = match (view target, view revision.installation) {
-        (SourceLine(name), None) if name == revision.name => None,
+    let scope: DelegateScope = match (view target, view revision.installation) {
+        (SourceLine(name), None) if name == revision.name => SourceScope(clone(name)),
         (InstallationLine(tenant, alias), Some(state)) => {
             if state.owner != plan_bytes(issuer)
                 || state.plan.tenant != tenant
@@ -48,7 +116,12 @@ fn delegate_line(
                     != Some(clone(digest)) {
                 return Error(delegate_denied())
             }
-            Some((clone(state.plan.install_id), clone(state.epoch)))
+            InstallationScope(
+                tenant: clone(tenant),
+                alias: clone(alias),
+                install_id: clone(state.plan.install_id),
+                epoch: clone(state.epoch),
+            )
         },
         _ => return Error(delegate_denied()),
     }
@@ -84,7 +157,7 @@ fn delegate_line(
             }
         }
     }
-    Ok((take revision, take ownership))
+    Ok((take revision, take scope))
 }
 
 fn issue_delegate(
@@ -97,25 +170,23 @@ fn issue_delegate(
         return Error(DeploymentInvalid("invalid delegation key or interval"))
     }
     let epoch = issuer_epoch(h, principal)?
-    let (_, take ownership) = delegate_line(h, principal, offer.target, offer.revision)?
+    let (_, take scope) = delegate_line(h, principal, offer.target, offer.revision)?
     let catalog = store.identity(h.db)
     let mut grant = DelegateGrant(
-        release: None,
         issuer: clone(principal),
         epoch,
         catalog: operator.CatalogStore(hi: catalog.hi, lo: catalog.lo),
-        target: clone(offer.target),
+        scope: take scope,
         revision: clone(offer.revision),
-        ownership: take ownership,
         saved_ms: h.observed_ms,
         observed_ms: h.observed_ms,
         until_ms: offer.until_ms,
-        revoked: false,
+        state: Active(release: None),
     )
     let park: Option[ParkedDecision] = match selections {
         Some(members) => {
             let record = prepare_release_decision(h, principal, offer, grant, members)?
-            grant.release = Some(clone(record.decision))
+            grant.state = Active(release: Some(clone(record.decision)))
             Some(take record)
         },
         None => None,
@@ -176,10 +247,17 @@ fn delegate_lookup(mut h: Host, key: Bytes) -> Result[DelegateGrant, DeploymentE
     Ok(take grant)
 }
 
-fn revoke_delegate(mut h: Host, key: Bytes) -> Result[operator.Answer, DeploymentError] waits {
+fn revoke_delegate(
+    mut h: Host,
+    principal: OperatorIdentity,
+    key: Bytes,
+) -> Result[operator.Answer, DeploymentError] waits {
     let mut grant = delegate_lookup(mut h, key)?
-    if !grant.revoked {
-        grant.revoked = true
+    if !may_revoke(principal, grant.issuer) {
+        return Error(delegate_denied())
+    }
+    if let Active(..) = grant.state {
+        grant.state = Revoked
         write_delegate(mut h, key, grant)?
     }
     Ok(DelegateAnswer(clone(key), false))
@@ -191,7 +269,7 @@ fn live_delegate(
     now: u64,
 ) -> Result[DelegateGrant, DeploymentError] waits {
     let mut grant = delegate_lookup(mut h, key)?
-    if grant.revoked {
+    if let Revoked = grant.state {
         return Error(delegate_denied())
     }
     let catalog = store.identity(h.db)
@@ -201,7 +279,7 @@ fn live_delegate(
         || now >= grant.until_ms
         || grant.catalog.hi != catalog.hi
         || grant.catalog.lo != catalog.lo {
-        grant.revoked = true
+        grant.state = Revoked
         write_delegate(mut h, key, grant)?
         return Error(delegate_denied())
     }
@@ -222,11 +300,11 @@ fn delegate_access(
     if digest != grant.revision {
         return Error(delegate_denied())
     }
-    let line = match delegate_line(h, grant.issuer, grant.target, grant.revision) {
-        Ok((take current, ownership)) if ownership == grant.ownership => take current,
+    let line = match delegate_line(h, grant.issuer, scope_target(grant.scope), grant.revision) {
+        Ok((take current, scope)) if scope == grant.scope => take current,
         Error(DeploymentStore(Store(take e))) => return Error(DeploymentStore(Store(take e))),
         _ => {
-            grant.revoked = true
+            grant.state = Revoked
             write_delegate(mut h, key, grant)?
             return Error(delegate_denied())
         },

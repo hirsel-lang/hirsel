@@ -8,7 +8,20 @@ type SeatRemoval: codec + send {
     done: bool
 }
 
-fn read_erase_claim(raw: Bytes) -> Result[EraseClaim, Refused] {
+pub type EraseAction: key + codec + send =
+    DetachSeat
+    | FinishSeat(pinned: store.Claim, finish: Option[store.FinishEraseDesignation])
+
+pub type CheckedErase: key + codec + send {
+    designation: u64,
+    store: Option[store.StoreId],
+    auth: store.ClaimAuth,
+    retirement: Option[store.horizon.SignedRetirement],
+    action: EraseAction,
+    pool: Option[String]
+}
+
+pub fn read_erase_claim(raw: Bytes) -> Result[CheckedErase, Refused] {
     let co: std.codec.Codec[EraseClaim] = std.codec.of()
     let claim = std.codec.decode(co, raw) ?=> |_| Missing("removal claim")
     if claim.designation == 0
@@ -18,9 +31,6 @@ fn read_erase_claim(raw: Bytes) -> Result[EraseClaim, Refused] {
         || (
             claim.store == None
                 && (option.is_some(claim.retirement) || option.is_some(claim.finish))
-        )
-        || (
-            claim.step == Detach && (option.is_some(claim.pinned) || option.is_some(claim.finish))
         ) {
         return Error(Missing("removal permit"))
     }
@@ -32,30 +42,49 @@ fn read_erase_claim(raw: Bytes) -> Result[EraseClaim, Refused] {
     } else {
         1u64
     }
-    if claim.step == FinishErase {
-        let Some(pinned) = view claim.pinned else {
-            return Error(Missing("removal pair"))
-        }
-        if pinned.epoch != expected_epoch {
-            return Error(Missing("removal pair"))
-        }
+    let EraseClaim(
+        designation: designation,
+        step: step,
+        store: take id,
+        auth: take auth,
+        retirement: take retirement,
+        pinned: take pinned,
+        finish: take finish,
+        pool: take pool,
+    ) = take claim
+    let action: EraseAction = match (step, take pinned, take finish) {
+        (Detach, None, None) => DetachSeat,
+        (Detach, _, _) => return Error(Missing("removal permit")),
+        (
+            FinishErase,
+            Some(take pair),
+            take last
+        ) if pair.epoch == expected_epoch => FinishSeat(pinned: take pair, finish: take last),
+        (FinishErase, _, _) => return Error(Missing("removal pair")),
     }
-    Ok(take claim)
+    Ok(CheckedErase(
+        designation,
+        store: take id,
+        auth: take auth,
+        retirement: take retirement,
+        action: take action,
+        pool: take pool,
+    ))
 }
 
-fn erase_claim_follows(previous: EraseClaim, next: EraseClaim) -> bool {
+fn erase_claim_follows(previous: CheckedErase, next: CheckedErase) -> bool {
     if next.designation <= previous.designation
         || next.auth.attempt != previous.auth.attempt
         || next.pool != previous.pool
-        || (previous.step == FinishErase && next.step != FinishErase)
-        || (option.is_some(previous.retirement) && next.retirement != previous.retirement)
-        || (option.is_some(previous.pinned) && next.pinned != previous.pinned) {
+        || (option.is_some(previous.retirement) && next.retirement != previous.retirement) {
         return false
     }
-    if previous.store == None && option.is_none(previous.pinned) {
-        return true
+    let same_store = next.store == previous.store && next.auth == previous.auth
+    match (view previous.action, view next.action) {
+        (DetachSeat, _) => previous.store == None || same_store,
+        (FinishSeat(pinned: held, ..), FinishSeat(pinned: pair, ..)) => held == pair && same_store,
+        (FinishSeat(..), DetachSeat) => false,
     }
-    next.store == previous.store && next.auth == previous.auth
 }
 
 fn dispatch_seat_erase(
@@ -69,7 +98,7 @@ fn dispatch_seat_erase(
     }
     if job.done {
         let claim = read_erase_claim(job.claim)?
-        if claim.step == FinishErase {
+        if let FinishSeat(..) = claim.action {
             let mut public: Bytes = list.with_capacity(32)
             let key = catalog_signing_key(h, mut public)?
             let message = remove_receipt_message(a, job.claim)
@@ -253,7 +282,10 @@ fn seat_erase_done(
     let Ok(claim) = read_erase_claim(raw) else {
         return Ok(())
     }
-    let finished = claim.step == FinishErase
+    let finished = match claim.action {
+        FinishSeat(..) => true,
+        DetachSeat => false,
+    }
     let made = store.run(
         mut h.db,
         None,

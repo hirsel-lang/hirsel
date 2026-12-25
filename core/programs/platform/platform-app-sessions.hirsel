@@ -67,6 +67,18 @@ fn app_restore(mut h: Host) -> Result[(), Refused] waits {
     {
         let rd = st(store.reader(h.db))?
         let snap = store.snapshot(h.db)
+        let mut minted: Map[Bytes, u64] = map.new()
+        let mut requests = st(store.scan(rd, snap, h.t.app_requests, Unbounded, Unbounded))?
+        while let Some((_, request)) = st(store.next(rd, mut requests))? {
+            let _ = map.update_or_insert(
+                mut minted,
+                clone(request.origin.grant),
+                0u64,
+                fn(mut n) {
+                    n += 1u64
+                },
+            )
+        }
         let mut rows = st(store.scan(rd, snap, h.t.app_grants, Unbounded, Unbounded))?
         while let Some((id, row)) = st(store.next(rd, mut rows))? {
             if id != row.grant.grant
@@ -77,7 +89,10 @@ fn app_restore(mut h: Host) -> Result[(), Refused] waits {
                 continue
             }
             let codec: std.codec.Codec[OperatorIdentity] = std.codec.of()
-            let manager = std.codec.decode(codec, row.manager) ?=> |_| Missing("grant owner")
+            let Ok(manager) = std.codec.decode(codec, row.manager) else {
+                list.push(mut stale, clone(id))
+                continue
+            }
             if let Key(key) = manager {
                 if st(store.get(rd, snap, h.t.operator_keys, key))? != Some(true) {
                     list.push(mut stale, clone(id))
@@ -90,15 +105,22 @@ fn app_restore(mut h: Host) -> Result[(), Refused] waits {
                     continue
                 }
                 let head = st(store.get(rd, snap, h.t.deployment_heads, "app-\(install:x)"))?
-                    ?=> |_| Missing("grant installation")
-                let revision = st(store.get(rd, snap, h.t.deployment_revisions, head))?
-                    ?=> |_| Missing("grant revision")
-                let Some(state) = view revision.installation else {
-                    return Error(Missing("grant owner"))
+                let revision = match head {
+                    Some(at) => st(store.get(rd, snap, h.t.deployment_revisions, at))?,
+                    None => None,
                 }
-                if pair.install_id != install
-                    || pair.epoch != state.epoch
-                    || row.manager != state.owner {
+                let current = match view revision {
+                    Some(found) => match view found.installation {
+                        Some(
+                            state,
+                        ) => pair.install_id == install
+                            && pair.epoch == state.epoch
+                            && row.manager == state.owner,
+                        None => false,
+                    },
+                    None => false,
+                }
+                if !current {
                     list.push(mut stale, clone(id))
                     continue
                 }
@@ -126,12 +148,9 @@ fn app_restore(mut h: Host) -> Result[(), Refused] waits {
                     map.insert(mut selections, digest_of(plan_bytes(item.selection)), clone(item))
                 }
             }
-            if map.len(selections) == 0 {
+            if map.len(selections) == 0 || map.len(active) >= 1024 {
                 list.push(mut stale, clone(id))
                 continue
-            }
-            if map.len(active) >= 1024 {
-                return Error(Busy(0))
             }
             let expires_ns = std.clock.deadline_after_ms(
                 h.observed_mono_ns,
@@ -149,6 +168,10 @@ fn app_restore(mut h: Host) -> Result[(), Refused] waits {
                     revision: row.revision,
                     selections: take selections,
                     edits: clone(row.edits),
+                    minted: match map.get(minted, id) {
+                        Some(held) => held,
+                        None => 0u64,
+                    },
                 ),
             )
         }

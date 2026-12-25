@@ -3,6 +3,7 @@ pub type Input: send =
     | DueAt(u64)
     | RetryAt(u64)
     | CollectTick
+    | TendDue
     | Lost
     | MalformedEvent(Option[u32])
     | Joined(Socket)
@@ -25,13 +26,14 @@ type Armed {
 pub opaque type Driver {
     wall: Option[Armed],
     mono: Option[Armed],
+    tend: Option[Armed],
     tasks: Tasks,
     clock: Clock,
     to: Sender[Input]
 }
 
 pub fn driver(tasks: Tasks, c: Clock, take to: Sender[Input]) -> Driver {
-    Driver(wall: None, mono: None, tasks: tasks, clock: c, to: take to)
+    Driver(wall: None, mono: None, tend: None, tasks: tasks, clock: c, to: take to)
 }
 
 pub fn armed(d: Driver) -> Timers {
@@ -82,7 +84,7 @@ pub fn step(
         LinkAsked(conn, body) => link_asked(mut h, conn, body, now),
         HungUp(conn) => detach(mut h, conn),
         Flushed(conn) => detach(mut h, conn),
-        Wrote(_, _) => list.new(),
+        Wrote(_, _) | TendDue => list.new(),
         Lost | MalformedEvent(_) => list.new(),
         Joined(_) => list.new(),
         LinkJoined(_) => list.new(),
@@ -98,7 +100,7 @@ pub fn step(
         operator.link_changed(mut h.link_work)
     }
     say_link(mut h, answered)
-    settle(mut d, h)
+    settle(mut d, mut h)
     take out
 }
 
@@ -138,12 +140,48 @@ fn link_quiet(mut h: Host, input: Input) -> bool {
         Flushed(conn) => option.is_some(map.remove(mut h.link_conns, conn)),
         RetryAt(at) => operator.link_until(h.link_work) == Some(at),
         JournalAsked(_, Lookup(_), _) => true,
-        Wrote(_, _) | Joined(_) | LinkJoined(_) | JournalJoined(_, _, _) => true,
+        Wrote(_, _) | TendDue | Joined(_) | LinkJoined(_) | JournalJoined(_, _, _) => true,
         _ => false,
     }
 }
 
-pub fn settle(mut d: Driver, h: Host) waits {
+const TEND_PACE_NS: u64 = 5000000u64
+
+const TEND_ROWS: u64 = 1024u64
+
+const TEND_BYTES: u64 = 4194304u64
+
+const TEND_POSTINGS: u64 = 4096u64
+
+/// Runs at most one quantum of Store maintenance on the catalog (TEND-1) and
+/// says whether another is owed.
+fn tend_catalog(mut h: Host) -> bool waits {
+    if let Error(_) = synced(mut h) {
+        return false
+    }
+    let limits = store.Limits(rows: TEND_ROWS, byte_limit: TEND_BYTES, postings: TEND_POSTINGS)
+    match store.tend(mut h.db, limits) {
+        Ok(_) => store.tend_owed(mut h.db),
+        Error(Store(Poisoned(_))) => {
+            fail_catalog(mut h)
+            false
+        },
+        Error(_) => false,
+    }
+}
+
+fn next_tend(waiting: Option[Armed], owed: bool, now_ns: u64) -> Option[u64] {
+    if !owed {
+        return None
+    }
+    match waiting {
+        Some(held) if held.at > now_ns => Some(held.at),
+        _ => Some(int.saturating_add(now_ns, TEND_PACE_NS)),
+    }
+}
+
+pub fn settle(mut d: Driver, mut h: Host) waits {
+    let owed = tend_catalog(mut h)
     let want = timers(h)
     let wall = replace(mut d.wall, None)
     d.wall = arm(take wall, want.wall_ms)
@@ -161,6 +199,13 @@ pub fn settle(mut d: Driver, h: Host) waits {
             d.mono = Some(Armed(at: at, waiting: take waiting))
         }
     }
+    let tend = replace(mut d.tend, None)
+    let tend_at = next_tend(tend, owed, host.mono_ns(d.clock))
+    d.tend = arm(take tend, tend_at)
+    if let (None, Some(at)) = (view d.tend, tend_at) {
+        let waiting = std.clock.alarm(d.tasks, d.clock, at, d.to, TendDue)
+        d.tend = Some(Armed(at: at, waiting: take waiting))
+    }
 }
 
 fn arm(take prior: Option[Armed], want: Option[u64]) -> Option[Armed] waits {
@@ -176,24 +221,27 @@ fn arm(take prior: Option[Armed], want: Option[u64]) -> Option[Armed] waits {
 }
 
 pub fn stop(take d: Driver) waits {
-    let Driver(wall: take wall, mono: take mono, ..) = take d
+    let Driver(wall: take wall, mono: take mono, tend: take tend, ..) = take d
     let _ = arm(take wall, None)
     let _ = arm(take mono, None)
+    let _ = arm(take tend, None)
 }
 
 pub opaque type LocalDriver {
     wall: Option[Armed],
     mono: Option[Armed],
+    tend: Option[Armed],
     tasks: Tasks,
     clock: Clock,
     to: Sender[()],
 }
 
 pub fn local_driver(tasks: Tasks, c: Clock, take to: Sender[()]) -> LocalDriver {
-    LocalDriver(wall: None, mono: None, tasks: tasks, clock: c, to: take to)
+    LocalDriver(wall: None, mono: None, tend: None, tasks: tasks, clock: c, to: take to)
 }
 
-pub fn local_settle(mut d: LocalDriver, h: Host) waits {
+pub fn local_settle(mut d: LocalDriver, mut h: Host) waits {
+    let owed = tend_catalog(mut h)
     let want = local_timers(h)
     let wall = replace(mut d.wall, None)
     d.wall = arm(take wall, want.wall_ms)
@@ -211,12 +259,20 @@ pub fn local_settle(mut d: LocalDriver, h: Host) waits {
             d.mono = Some(Armed(at: at, waiting: take waiting))
         }
     }
+    let tend = replace(mut d.tend, None)
+    let tend_at = next_tend(tend, owed, host.mono_ns(d.clock))
+    d.tend = arm(take tend, tend_at)
+    if let (None, Some(at)) = (view d.tend, tend_at) {
+        let waiting = std.clock.alarm(d.tasks, d.clock, at, d.to, ())
+        d.tend = Some(Armed(at: at, waiting: take waiting))
+    }
 }
 
 pub fn local_stop(take d: LocalDriver) waits {
-    let LocalDriver(wall: take wall, mono: take mono, ..) = take d
+    let LocalDriver(wall: take wall, mono: take mono, tend: take tend, ..) = take d
     let _ = arm(take wall, None)
     let _ = arm(take mono, None)
+    let _ = arm(take tend, None)
 }
 
 fn local_turned(mut h: Host, take out: List[launcher.Request]) -> List[launcher.Request] waits {
@@ -1764,7 +1820,7 @@ fn local_retry_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request])
     rearm_store_retries(mut h, progressed, prior_count, now)
 }
 
-pub fn local_tick(mut h: Host, mut d: LocalDriver, now: Now) -> List[launcher.Request] waits {
+pub fn local_tick(mut h: Host, now: Now) -> List[launcher.Request] waits {
     h.clock_s = now.wall_ms / 1000u64
     h.observed_ms = now.wall_ms
     h.observed_mono_ns = now.mono_ns
@@ -1805,9 +1861,7 @@ pub fn local_tick(mut h: Host, mut d: LocalDriver, now: Now) -> List[launcher.Re
         local_launch_or_retry(mut h, name, false, now.mono_ns, mut out)
     }
     local_due_wakes(mut h, now, mut out)
-    let reqs = local_turned(mut h, take out)
-    local_settle(mut d, h)
-    take reqs
+    local_turned(mut h, take out)
 }
 
 fn retry_allowed(h: Host, name: String) -> bool waits {

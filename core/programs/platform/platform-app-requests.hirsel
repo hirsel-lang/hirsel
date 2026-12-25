@@ -19,6 +19,8 @@ type AppOperation: codec + send {
     until_ms: u64,
 }
 
+type AppMinted: send = Bound(Bytes) | Minted(Bytes) | Differs | Full
+
 fn app_operation_key(grant: operator.AppGrant, operation: Bytes) -> Bytes {
     digest_of(plan_bytes((
         "hirsel.app-operation.v1",
@@ -27,6 +29,12 @@ fn app_operation_key(grant: operator.AppGrant, operation: Bytes) -> Bytes {
         clone(operation),
     )))
 }
+
+const APP_GRANT_OPERATIONS: u64 = 4096u64
+
+const APP_OPERATIONS: u64 = 65536u64
+
+const APP_EXPIRE_ROWS: u64 = 256u64
 
 fn app_mint(
     mut h: Host,
@@ -62,6 +70,18 @@ fn app_mint(
         since,
     )
     let row = AppOperation(intent: take intent, request: take request, until_ms: grant.until_ms)
+    let minted = match map.get(h.sessions, grant.grant) {
+        Some(session) => session.minted,
+        None => return Error(app_denied()),
+    }
+    let held = {
+        let rd = store.reader(h.db) ?=> |e| DeploymentStore(Store(take e))
+        store.count_at(rd, store.snapshot(h.db), h.t.app_operations, Unbounded, Unbounded)
+            ?=> |e| DeploymentStore(Store(take e))
+    }
+    if held >= APP_OPERATIONS {
+        app_operations_expire(mut h) ?=> |e| DeploymentStore(take e)
+    }
     let written = {
         let requests = view h.t.app_requests
         let operations = view h.t.app_operations
@@ -74,89 +94,157 @@ fn app_mint(
                 store.copy_env(app_operation_key(grant, operation)),
                 store.copy_env(row),
                 store.copy_env(binding),
+                minted,
             ),
-            fn(mut tx, e) -> Result[Option[Bytes], Refused] {
+            fn(mut tx, e) -> Result[AppMinted, Refused] {
                 if let Some(bound) = st(store.fetch(tx, e.1, e.2))? {
                     if bound.intent != e.3.intent {
-                        return Ok(None)
+                        return Ok(Differs)
                     }
-                    return Ok(Some(clone(bound.request)))
+                    return Ok(Bound(clone(bound.request)))
+                }
+                if e.5 >= APP_GRANT_OPERATIONS
+                    || st(store.count(tx, e.1, Unbounded, Unbounded))? >= APP_OPERATIONS {
+                    return Ok(Full)
                 }
                 if option.is_some(st(store.fetch(tx, e.0, e.3.request))?) {
                     return Error(Busy(0))
                 }
                 st(store.put(mut tx, e.0, e.3.request, clone(e.4)))?
                 st(store.put(mut tx, e.1, e.2, clone(e.3)))?
-                Ok(Some(clone(e.3.request)))
+                Ok(Minted(clone(e.3.request)))
             },
         )
     }
     let issued = decided(mut h, take written) ?=> |e| DeploymentStore(take e)
     synced(mut h) ?=> |e| DeploymentStore(take e)
-    let request = issued
-        ?=> |_| DeploymentConflict("application operation differs from its original intent")
-    Ok(AppRequestAnswer(take request))
+    match take issued {
+        Bound(take request) => Ok(AppRequestAnswer(take request)),
+        Minted(take request) => {
+            let _ = map.update(
+                mut h.sessions,
+                grant.grant,
+                fn(mut session) {
+                    session.minted += 1u64
+                },
+            )
+            Ok(AppRequestAnswer(take request))
+        },
+        Differs => Error(DeploymentConflict(
+            "application operation differs from its original intent",
+        )),
+        Full => Error(DeploymentWait("application operation capacity")),
+    }
 }
 
 fn app_operations_expire(mut h: Host) -> Result[(), Refused] waits {
-    let mut finished: List[Bytes] = list.new()
+    let mut after: Option[Bytes] = None
+    while let Some(take last) = app_operations_expire_some(mut h, after)? {
+        after = Some(take last)
+    }
+    let mut after: Option[Bytes] = None
+    while let Some(take last) = app_writes_expire_some(mut h, after)? {
+        after = Some(take last)
+    }
+    synced(mut h)
+}
+
+// Each deletes at most APP_EXPIRE_ROWS expired rows past `after` in one commit and returns the last
+// key it deleted, or `None` once no expired row is left.
+fn app_operations_expire_some(
+    mut h: Host,
+    after: Option[Bytes],
+) -> Result[Option[Bytes], Refused] waits {
     let mut stale: List[(Bytes, Bytes)] = list.new()
     {
         let rd = st(store.reader(h.db))?
         let snap = store.snapshot(h.db)
-        let mut rows = st(store.scan(rd, snap, h.t.app_operations, Unbounded, Unbounded))?
-        while let Some((id, row)) = st(store.next(rd, mut rows))? {
+        let mut rows = st(store.scan(rd, snap, h.t.app_operations, past(after), Unbounded))?
+        while list.len(stale) < APP_EXPIRE_ROWS {
+            let Some((id, row)) = st(store.next(rd, mut rows))? else {
+                break
+            }
             if h.observed_ms >= row.until_ms {
                 list.push(mut stale, (clone(id), clone(row.request)))
             }
         }
-        let mut writes = st(store.scan(rd, snap, h.t.app_writes, Unbounded, Unbounded))?
-        while let Some((id, row)) = st(store.next(rd, mut writes))? {
-            if h.observed_ms >= row.grant.until_ms {
-                if let PendingWrite = row.spend {
-                    if !app_writer_released(h, id) {
-                        continue
-                    }
-                }
-                list.push(mut finished, clone(id))
-            }
-        }
     }
-    if list.len(stale) == 0 && list.len(finished) == 0 {
-        return Ok(())
+    let Some((last, _)) = view list.last(stale) else {
+        return Ok(None)
     }
     let written = {
         let requests = view h.t.app_requests
         let operations = view h.t.app_operations
-        let writes = view h.t.app_writes
         store.run(
             mut h.db,
             None,
-            (
-                store.copy_env(requests),
-                store.copy_env(operations),
-                store.copy_env(stale),
-                store.copy_env(writes),
-                store.copy_env(finished),
-            ),
+            (store.copy_env(requests), store.copy_env(operations), store.copy_env(stale)),
             fn(mut tx, e) -> Result[(), Refused] {
                 for (id, request) in e.2 {
                     let _ = st(store.delete(mut tx, e.1, id))?
                     let _ = st(store.delete(mut tx, e.0, request))?
-                }
-                for id in e.4 {
-                    let _ = st(store.delete(mut tx, e.3, id))?
                 }
                 Ok(())
             },
         )
     }
     decided(mut h, take written)?
-    synced(mut h)?
+    Ok(Some(clone(last)))
+}
+
+fn app_writes_expire_some(
+    mut h: Host,
+    after: Option[Bytes],
+) -> Result[Option[Bytes], Refused] waits {
+    let mut finished: List[Bytes] = list.new()
+    {
+        let rd = st(store.reader(h.db))?
+        let snap = store.snapshot(h.db)
+        let mut rows = st(store.scan(rd, snap, h.t.app_writes, past(after), Unbounded))?
+        while list.len(finished) < APP_EXPIRE_ROWS {
+            let Some((id, row)) = st(store.next(rd, mut rows))? else {
+                break
+            }
+            if h.observed_ms < row.grant.until_ms {
+                continue
+            }
+            if let PendingWrite = row.spend {
+                if !app_writer_released(h, id) {
+                    continue
+                }
+            }
+            list.push(mut finished, clone(id))
+        }
+    }
+    let Some(last) = view list.last(finished) else {
+        return Ok(None)
+    }
+    let written = {
+        let writes = view h.t.app_writes
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(writes), store.copy_env(finished)),
+            fn(mut tx, e) -> Result[(), Refused] {
+                for id in e.1 {
+                    let _ = st(store.delete(mut tx, e.0, id))?
+                }
+                Ok(())
+            },
+        )
+    }
+    decided(mut h, take written)?
     for id in finished {
         let _ = map.remove(mut h.writers, id)
     }
-    Ok(())
+    Ok(Some(clone(last)))
+}
+
+fn past(after: Option[Bytes]) -> store.Bound[Bytes] {
+    match after {
+        Some(id) => Excluded(clone(id)),
+        None => Unbounded,
+    }
 }
 
 fn app_bound_request(
