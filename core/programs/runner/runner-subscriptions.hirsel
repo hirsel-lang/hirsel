@@ -107,10 +107,12 @@ fn subscription_hold_for(
     take arg: Bytes,
     json_keys: bool,
 ) -> Result[SubscriptionInput, Capacity] {
-    subscription_refunds(mut quota)
     let charge = subscription_debit(caller, key, arg)
     if !subscription_fits(quota, charge) {
-        return Error(Capacity(requested: charge, available: quota.limit - quota.held))
+        subscription_refunds(mut quota)
+        if !subscription_fits(quota, charge) {
+            return Error(Capacity(requested: charge, available: quota.limit - quota.held))
+        }
     }
     let debit = arc.new(charge)
     let lease = SubscriptionLease(
@@ -175,6 +177,8 @@ type Subscriptions {
     views: SeatTable[Arc[ViewKey], u64],
     indexed: SeatTable[u64, Box[SharedView]],
     root: Option[Box[Route]],
+    clock_dirty: bool,
+    packed_transport: bool,
     serial: u64,
     // Queue progress by session, kept while the session is not joined.
     progress: QueueBook
@@ -187,6 +191,8 @@ fn subscriptions() -> Subscriptions {
         views: seat_table(),
         indexed: seat_table(),
         root: None,
+        clock_dirty: false,
+        packed_transport: false,
         serial: 0u64,
         progress: queue_book(),
     )
@@ -427,17 +433,19 @@ fn stage_routes(
     Ok((take nodes, take keys))
 }
 
-fn install_routes(mut root: Option[Box[Route]], take nodes: List[Box[Route]]) {
+fn install_routes(mut subs: Subscriptions, take nodes: List[Box[Route]]) {
     for take node in nodes {
-        let previous = replace(mut root, None)
-        root = Some(put_route(take previous, take node))
+        subs.clock_dirty = subs.clock_dirty || option.is_some(store.clock_key_time(node.key.low))
+        let previous = replace(mut subs.root, None)
+        subs.root = Some(put_route(take previous, take node))
     }
 }
 
-fn unregister_routes(mut root: Option[Box[Route]], keys: List[RouteKey]) {
+fn unregister_routes(mut subs: Subscriptions, keys: List[RouteKey]) {
     for key in keys {
-        let previous = replace(mut root, None)
-        root = drop_route(take previous, key)
+        subs.clock_dirty = subs.clock_dirty || option.is_some(store.clock_key_time(key.low))
+        let previous = replace(mut subs.root, None)
+        subs.root = drop_route(take previous, key)
     }
 }
 
@@ -801,6 +809,7 @@ fn at_base_generation[G: send, H: shareable + inert + send](
     match take initial {
         Ok(take image) => {
             let projected = slot_rows(take rows)
+            let materialize = !b.subs.packed_transport || option.is_none(input.room)
             let limit = subscription_record_limit(input)
             let frame_limit = subscription_frame_limit(input)
             let charge = subscription_charge(b.subs, who, sub, input, view_charge(image))
@@ -820,7 +829,9 @@ fn at_base_generation[G: send, H: shareable + inert + send](
                     ) {
                         Ok(()) => {
                             if let Content(mut content) = o.body {
-                                content.rows = wire_rows(take projected, sub)
+                                if materialize {
+                                    content.rows = wire_rows(take projected, sub)
+                                }
                                 content.group_bytes = 8u64 + list.len(packed)
                                 list.push(
                                     mut content.groups,
@@ -1141,7 +1152,7 @@ fn regenerate_subscriptions[G: send, H: shareable + inert + send](
     replaced: Registry[G, H],
     activated: Registry[G, H],
     version: u64,
-    replanned: List[u64],
+    replanned: Map[u64, ()],
 ) -> List[Resubscribe] {
     let mut sessions: List[u64] = list.with_capacity(list.len(subs.by_session.rows))
     seat_walk(
@@ -1151,8 +1162,9 @@ fn regenerate_subscriptions[G: send, H: shareable + inert + send](
         },
     )
     let mut again: List[Resubscribe] = list.new()
+    let mut decisions: Map[Bytes, Regenerated] = map.new()
     for who in sessions {
-        let mut gone = list.contains(replanned, who)
+        let mut gone = map.contains(replanned, who)
         let mut changed: List[u32] = list.new()
         if gone {
             reset_session(mut subs, mut owes, who, version)
@@ -1163,8 +1175,12 @@ fn regenerate_subscriptions[G: send, H: shareable + inert + send](
                 group,
                 scoped fn(sub: u32, entry: Sub) {
                     if entry.live {
-                        let key: Bytes = clone(entry.input.key)
-                        match regenerated_entry(replaced, activated, key) {
+                        let key: View[Bytes] = entry.input.key
+                        if !map.contains(decisions, key) {
+                            let decision = regenerated_entry(replaced, activated, key)
+                            map.insert(mut decisions, clone(key), decision)
+                        }
+                        match option.unwrap(map.get(decisions, key)) {
                             Kept => (),
                             Rerun => list.push(mut changed, sub),
                             Unregistered => {
@@ -1229,11 +1245,41 @@ fn incarnation_hits(
     Ok(())
 }
 
-fn route_min_low(root: Box[Route]) -> View[Bytes] in root {
-    match view root.left {
-        Some(left) => route_min_low(left),
-        None => root.key.low,
+type RouteSpan {
+    low: Arc[Bytes],
+    high: RouteEnd
+}
+
+fn route_spans(root: Option[Box[Route]], mut spans: List[RouteSpan]) -> Result[(), Capacity] {
+    let Some(node) = view root else {
+        return Ok(())
     }
+    let count = list.len(spans)
+    if count != 0u64 && end_reaches(spans[count - 1u64].high, node.max.at) {
+        return Ok(())
+    }
+    route_spans(node.left, mut spans)?
+    let n = list.len(spans)
+    let low: View[Bytes] = node.key.low
+    let adjacent = if n == 0u64 {
+        false
+    } else {
+        let previous: View[Bytes] = spans[n - 1u64].high.at
+        low <= previous
+    }
+    if adjacent {
+        raise_end(mut spans[n - 1u64].high, node.end)
+    } else {
+        list.try_reserve(mut spans, 1u64)?
+        list.push(
+            mut spans,
+            RouteSpan(
+                low: arc.share(node.key.low),
+                high: RouteEnd(at: arc.share(node.end.at), included: node.end.included),
+            ),
+        )
+    }
+    route_spans(node.right, mut spans)
 }
 
 fn route_bound(key: Bytes, exclusive_after: bool) -> Result[Bytes, store.Error] {
@@ -1261,23 +1307,23 @@ fn affected_routes[G: send, H: shareable + inert + send](
         0u64
     }
     runner_mark_reactive_resolve_begin(version)
-    let (mut low, high) = match view b.subs.root {
-        Some(
-            root,
-        ) => (
-            route_bound(route_min_low(root), false)?,
-            route_bound(root.max.at, root.max.included)?,
-        ),
-        None => {
-            if list.len(b.subs.by_session.rows) == 0u64 {
-                runner_mark_reactive_resolve_end(version, 0u64, 0u64, true)
-                return Ok(AffectedRoutes(hits: list.new(), resets: map.new()))
-            }
-            let mut end: Bytes = list.new()
-            list.try_reserve(mut end, 4u64) ?=> |c| Full(Allocation(c))
-            list.fill(mut end, 4u64, 255u8)
-            (list.new(), take end)
-        },
+    let mut spans: List[RouteSpan] = list.new()
+    route_spans(b.subs.root, mut spans) ?=> |c| Full(Allocation(c))
+    if list.len(spans) == 0u64 && list.len(b.subs.by_session.rows) == 0u64 {
+        runner_mark_reactive_resolve_end(version, 0u64, 0u64, true)
+        return Ok(AffectedRoutes(hits: list.new(), resets: map.new()))
+    }
+    let mut span = 0u64
+    let (mut low, mut high): (Bytes, Bytes) = if list.len(spans) == 0u64 {
+        let mut end: Bytes = list.new()
+        list.try_reserve(mut end, 4u64) ?=> |c| Full(Allocation(c))
+        list.fill(mut end, 4u64, 255u8)
+        (list.new(), take end)
+    } else {
+        (
+            route_bound(spans[0u64].low, false)?,
+            route_bound(spans[0u64].high.at, spans[0u64].high.included)?,
+        )
     }
     let mut changed_rows = 0u64
     let base: Option[store.Snapshot] = Some(clone(published_rows(b.base)))
@@ -1352,7 +1398,14 @@ fn affected_routes[G: send, H: shareable + inert + send](
             Some(take continuation) => {
                 low = take continuation
             },
-            None => break,
+            None => {
+                span += 1u64
+                if span >= list.len(spans) {
+                    break
+                }
+                low = route_bound(spans[span].low, false)?
+                high = route_bound(spans[span].high.at, spans[span].high.included)?
+            },
         }
     }
     // A commit that moves the commit time from `a` to `b` writes every clock key in `(a, b]`.
@@ -1416,6 +1469,7 @@ fn append_round_group(
     id: SubId,
     generation: u64,
     projected: List[Row],
+    materialize: bool,
     packed: Arc[Bytes],
     limit: u64,
 ) -> bool {
@@ -1427,11 +1481,13 @@ fn append_round_group(
         if int.saturating_add(BATCH_HEADER_BYTES, content.group_bytes) > content.frame_limit {
             return false
         }
-        for row in projected {
-            list.push(
-                mut content.rows,
-                SubRow(sub: id.sub, key: clone(row.key), value: clone(row.value)),
-            )
+        if materialize {
+            for row in projected {
+                list.push(
+                    mut content.rows,
+                    SubRow(sub: id.sub, key: clone(row.key), value: clone(row.value)),
+                )
+            }
         }
         list.push(
             mut content.groups,
@@ -1490,29 +1546,37 @@ fn refuse_unfit_completes(mut subs: Subscriptions, mut out: Owe) {
             }
         }
         content.groups = take kept
+        if list.len(refused) == 0u64 {
+            return
+        }
+        let mut generations: Map[u32, u64] = map.new()
+        for (sub, _) in refused {
+            map.insert(mut generations, sub, 0u64)
+        }
+        list.retain(
+            mut content.rows,
+            scoped fn(row: SubRow) -> bool {
+                !map.contains(generations, row.sub)
+            },
+        )
+        list.retain(
+            mut content.generations,
+            scoped fn(stamp: (u32, u64)) -> bool {
+                if map.contains(generations, stamp.0) {
+                    map.insert(mut generations, stamp.0, stamp.1)
+                    return false
+                }
+                true
+            },
+        )
+        list.retain(
+            mut content.due,
+            scoped fn(due: u32) -> bool {
+                !map.contains(generations, due)
+            },
+        )
         for (sub, size) in refused {
-            let generation = match sub_generation(content.generations, sub) {
-                Some(g) => g,
-                None => 0u64,
-            }
-            list.retain(
-                mut content.rows,
-                scoped fn(row: SubRow) -> bool {
-                    row.sub != sub
-                },
-            )
-            list.retain(
-                mut content.generations,
-                scoped fn(stamp: (u32, u64)) -> bool {
-                    stamp.0 != sub
-                },
-            )
-            list.retain(
-                mut content.due,
-                scoped fn(due: u32) -> bool {
-                    due != sub
-                },
-            )
+            let generation = map.get_or(generations, sub, 0u64)
             list.push(
                 mut content.ended,
                 TerminalUpdate(
