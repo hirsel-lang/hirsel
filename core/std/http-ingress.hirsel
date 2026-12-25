@@ -538,15 +538,36 @@ cold fn rest[S: send, E: send](
     ))
 }
 
-// Refuses every whole request that has arrived, starting with the one in `h`. False when the
-// connection has to end.
 cold fn refuse_batch(
     mut b: WireBody,
     mut h: http1.Head,
     first: bool,
     cfg: Config,
+    mut at: u64,
     mut claim_rx: Option[Receiver[ClaimReply]],
 ) -> bool waits {
+    if b.held == 0 && h.end == list.len(b.input) {
+        if !can_hold_refusal(b.input, h) {
+            reply_head_error(mut b, 503, first, mut claim_rx)
+            return false
+        }
+        let until = clock.deadline_after_ms(at, cfg.write_ms)
+        let mut started = false
+        let sent = write_succeeded(http_writer.write_with_progress(
+            mut b.writer,
+            string.as_bytes(KEPT_REFUSAL_503),
+            b"",
+            b.clock,
+            mut at,
+            until,
+            b.stop,
+            None,
+            mut started,
+            None,
+        ))
+        b.input_at = h.end
+        return sent
+    }
     let mut unanswered = first
     loop {
         if !hold_refusal(mut b, h) {
@@ -555,7 +576,9 @@ cold fn refuse_batch(
         }
         unanswered = false
         if b.input_at == list.len(b.input) {
-            return send_held(mut b)
+            let until = clock.deadline_after_ms(at, cfg.write_ms)
+            let (sent, _) = send_held_until(mut b, mut at, until)
+            return sent
         }
         h.count = 0
         let mut cur = http1.cursor_at(b.input_at)
@@ -847,14 +870,22 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
         if let Some(d) = desk {
             if fresh {
-                refusing = !http_desk.admits(d, mut load, host.mono_ns(c))
+                refusing = !http_desk.admits(d, mut load, completed)
                 ended_early = false
             }
             if http_desk.looked_at(load) && !ended_early {
                 ended_early = client_ended(mut b, hb.head.end, cfg)
             }
             if refusing {
-                if !refuse_batch(mut b, mut hb.head, first, cfg, mut pool.claim_rx) {
+                let mut refused_at = completed
+                if !refuse_batch(
+                    mut b,
+                    mut hb.head,
+                    first,
+                    cfg,
+                    mut refused_at,
+                    mut pool.claim_rx,
+                ) {
                     break
                 }
                 pool.head = Some(take hb)
@@ -862,7 +893,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     let _ = channel.send(inbox, FirstResponse(slot))
                 }
                 first = false
-                start = host.mono_ns(c)
+                start = refused_at
                 if b.input_at == list.len(b.input) && option.is_some(signal) {
                     if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
                         break
@@ -1900,8 +1931,25 @@ fn refuse_now(take socket: Socket, mut scrap: Bytes, look: bool, c: Clock) -> bo
     let mut r = take input
     let mut w = take output
     list.clear(mut scrap)
-    let _ = host.recv_bounded(mut r, mut scrap, SCRAP_BYTES, At(c, host.mono_ns(c) + 1))
-    let _ = http_writer.reply_error_until(mut w, 503, c, host.mono_ns(c) + REFUSAL_NS, None)
+    let now = host.mono_ns(c)
+    let wire = string.as_bytes(CLOSING_REFUSAL_503)
+    let deadline = now + REFUSAL_NS
+    let mut drain_at = now
+    match host.send_pair(mut w, wire, b"", At(c, deadline)) {
+        Ok(n) if n > 0 && n < list.len(wire) => {
+            let _ = http_writer.write_until(
+                mut w,
+                list.slice(wire, n, list.len(wire)),
+                b"",
+                c,
+                deadline,
+                None,
+            )
+            drain_at = host.mono_ns(c)
+        },
+        _ => {},
+    }
+    let _ = host.recv_bounded(mut r, mut scrap, SCRAP_BYTES, At(c, drain_at + 1))
     if !present {
         return false
     }
