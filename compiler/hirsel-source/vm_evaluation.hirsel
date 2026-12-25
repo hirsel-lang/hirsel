@@ -1,6 +1,10 @@
 pub type Value {
     root: Cell,
     heap: Heap,
+}
+
+pub opaque type PreparedEntry {
+    meta: Bytes,
     rule: Rule,
 }
 
@@ -11,27 +15,25 @@ pub type EntryRun {
     peak: u64,
 }
 
-fn entry_value(code: Bytes, mut a: Account, mut st: ExecState) -> Result[Value, Refusal] {
-    let mut rules = sections(code, EvalEntry)?
-    let Some(take r) = list.pop(mut rules) else {
-        return Error(Malformed(0))
-    }
-    let mut sig = entry_signature(code, r)?
-    if let Some(row) = maybe_id(code, mut sig)? {
-        if !meter.reserve(mut a.bytes, list.word_le(code, r.layouts[row])) {
+pub fn prepare_typed_entry(take p: closed_ops.TypedProgram) -> Result[PreparedEntry, Refusal] {
+    let (take meta, take rule) = rule_from_typed(take p, EvalEntry)?
+    Ok(PreparedEntry(meta: take meta, rule: take rule))
+}
+
+fn entry_value(entry: PreparedEntry, mut a: Account, mut st: ExecState) -> Result[Value, Refusal] {
+    let mut sig = entry_signature(entry.meta, entry.rule)?
+    if let Some(row) = maybe_id(entry.meta, mut sig)? {
+        if !meter.reserve(mut a.bytes, list.word_le(entry.meta, entry.rule.layouts[row])) {
             return Error(Capacity)
         }
     }
-    rule_value(code, take r, mut a, mut st)
+    rule_value(entry, mut a, mut st)
 }
 
 // Calling the entry takes one step.
-fn rule_value(
-    code: Bytes,
-    take r: Rule,
-    mut a: Account,
-    mut st: ExecState,
-) -> Result[Value, Refusal] {
+fn rule_value(entry: PreparedEntry, mut a: Account, mut st: ExecState) -> Result[Value, Refusal] {
+    let code = view entry.meta
+    let r = view entry.rule
     let mut sig = entry_signature(code, r)?
     let mut h = empty_heap()
     install(code, r, mut h)?
@@ -48,14 +50,13 @@ fn rule_value(
             values[0]
         }
     }
-    Ok(Value(root: root, heap: take h, rule: take r))
+    Ok(Value(root: root, heap: take h))
 }
 
 /// A constant's run (MEM-34). `trail` holds the sites of its active calls where it stopped,
 /// innermost first, and `refused` the expression its writer could not lower.
 pub type ConstantRun {
-    code: Bytes,
-    outcome: Result[Value, Refusal],
+    outcome: Result[(PreparedEntry, Value), Refusal],
     // The failure's first cause: its kind, text and budget.
     cause: Option[(u8, String, u64)],
     trail: List[u32],
@@ -75,11 +76,13 @@ pub fn evaluate_constant(
     a.cleanup = false
     let mut st = exec_state(ComptimePolicy, cap)
     st.policy.max_activations = activations
-    let mut code: Bytes = list.new()
     let mut outcome = match rule_from_typed(take p, ComptimeEntry) {
         Ok((take meta, take rule)) => {
-            code = take meta
-            rule_value(code, take rule, mut a, mut st)
+            let entry = PreparedEntry(meta: take meta, rule: take rule)
+            match rule_value(entry, mut a, mut st) {
+                Ok(take value) => Ok((take entry, take value)),
+                Error(reason) => Error(reason),
+            }
         },
         Error(reason) => Error(reason),
     }
@@ -91,7 +94,6 @@ pub fn evaluate_constant(
         Some((first.kind, clone(first.msg), first.a))
     }
     ConstantRun(
-        code: take code,
         outcome: take outcome,
         cause: take cause,
         trail: replace(mut st.trail, list.new()),
@@ -101,11 +103,11 @@ pub fn evaluate_constant(
     )
 }
 
-pub fn evaluate_entry(code: Bytes, steps: u64, cap: u64) -> EntryRun {
+pub fn eval_prepared_entry(entry: PreparedEntry, steps: u64, cap: u64) -> EntryRun {
     let mut a = account(steps, cap, true)
     a.language = true
     let mut st = exec_state(EvalPolicy, cap)
-    let mut outcome = entry_value(code, mut a, mut st)
+    let mut outcome = entry_value(entry, mut a, mut st)
     settle(mut a, mut outcome)
     EntryRun(
         outcome: take outcome,
@@ -122,22 +124,21 @@ pub fn value_bits(v: Value, p: Cell, width: u64) -> Result[u64, Refusal] {
     Ok(load(v.heap, p, width, false)?.bits)
 }
 
-pub fn value_tag(code: Bytes, mut v: Value, p: Cell, row: u64) -> Result[u64, Refusal] {
+pub fn value_tag(prepared: PreparedEntry, mut v: Value, p: Cell, row: u64) -> Result[u64, Refusal] {
     if p.kind == 1 {
         return Ok(p.bits)
     }
-    tag_value(code, v.rule, mut v.heap, p, row, None)
+    tag_value(prepared.meta, prepared.rule, mut v.heap, p, row, None)
 }
 
 pub fn value_field(
-    code: Bytes,
-    v: Value,
+    prepared: PreparedEntry,
     p: Cell,
     row: u64,
     arm: u64,
     which: u64,
 ) -> Result[Cell, Refusal] {
-    let (off, _) = member(code, v.rule, row, arm, which)?
+    let (off, _) = member(prepared.meta, prepared.rule, row, arm, which)?
     plus(p, off)
 }
 
@@ -153,30 +154,36 @@ pub fn value_text(v: Value, p: Cell) -> Result[String, Refusal] {
     string_at(v.heap, Part(at: p, node: 0))
 }
 
-pub fn value_item(code: Bytes, v: Value, p: Cell, row: u64, i: u64) -> Result[Cell, Refusal] {
-    let (_, at) = member(code, v.rule, row, 0, 0)?
-    let mut field = rest(code, at + 1)
-    let item = index(code, mut field, list.len(v.rule.layouts))?
-    let base = if code[at] == 9 {
+pub fn value_item(
+    prepared: PreparedEntry,
+    v: Value,
+    p: Cell,
+    row: u64,
+    i: u64,
+) -> Result[Cell, Refusal] {
+    let (_, at) = member(prepared.meta, prepared.rule, row, 0, 0)?
+    let mut field = rest(prepared.meta, at + 1)
+    let item = index(prepared.meta, mut field, list.len(prepared.rule.layouts))?
+    let base = if prepared.meta[at] == 9 {
         p
     } else {
         load(v.heap, p, 8, true)?
     }
-    plus(base, extent(i, stride(code, v.rule, item))?)
+    plus(base, extent(i, stride(prepared.meta, prepared.rule, item))?)
 }
 
 pub fn value_pair(
-    code: Bytes,
+    prepared: PreparedEntry,
     v: Value,
     p: Cell,
     row: u64,
     i: u64,
 ) -> Result[Option[(Cell, Cell)], Refusal] {
-    let (_, at) = member(code, v.rule, row, 0, 0)?
-    let mut field = rest(code, at + 1)
-    let key = index(code, mut field, list.len(v.rule.layouts))?
-    let val = index(code, mut field, list.len(v.rule.layouts))?
-    let entry = map_entry(code, v.rule, key, val)?
+    let (_, at) = member(prepared.meta, prepared.rule, row, 0, 0)?
+    let mut field = rest(prepared.meta, at + 1)
+    let key = index(prepared.meta, mut field, list.len(prepared.rule.layouts))?
+    let val = index(prepared.meta, mut field, list.len(prepared.rule.layouts))?
+    let entry = map_entry(prepared.meta, prepared.rule, key, val)?
     let base = plus(load(v.heap, p, 8, true)?, extent(i, entry.size)?)?
     if load(v.heap, plus(base, entry.meta)?, 8, false)?.bits == 0 {
         return Ok(None)
