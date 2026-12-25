@@ -1,0 +1,198 @@
+type LiveTrace {
+    module: String,
+    definition: String,
+    bounds: List[(String, String)],
+    steps: u64,
+    field: String,
+    wrong: u64,
+}
+
+fn live_selected(traces: List[LiveTrace], name: String) -> bool {
+    for t in traces {
+        if t.module == name {
+            return true
+        }
+    }
+    false
+}
+
+fn live_report(rows: List[J], traces: List[LiveTrace]) -> Result[(), String] {
+    for t in traces {
+        let _ = trace_stdout(rows, t.definition)?
+    }
+    Ok(())
+}
+
+fn live_record(
+    h: Host,
+    area: String,
+    traces: List[LiveTrace],
+    report: String,
+) -> Result[(), String] waits {
+    let mut args: List[
+        String,
+    ] = [
+        "test", "core/programs/\(area)",
+        "--package-store",
+        "core/vendor",
+        "--frozen",
+        "--all",
+        "-j",
+        "2",
+        "--test-timeout",
+        "300",
+        "--json",
+        "--test-outputs", "\(report).outputs",
+        "--grant",
+        "Stdout",
+    ]
+    if area == "store" {
+        for grant in ["Tasks", "Clock", "Random", "Telemetry", "Fs"] {
+            list.push(mut args, "--grant")
+            list.push(mut args, clone(grant))
+        }
+    }
+    for t in traces {
+        list.push(mut args, "--exact")
+        list.push(mut args, clone(t.definition))
+    }
+    let (code, raw) = capture(h, call("hirsel", args, "repo", ""))?
+    let body = string.from_utf8(take raw) ?=> |_| "invalid \(area) test report"
+    if code != 0 {
+        return Error("\(area) trace tests exited \(code): \(tail(body, 2000))")
+    }
+    write_text(h, report, body)
+}
+
+fn live_mutation(rows: List[J], t: LiveTrace) -> Result[List[J], String] {
+    let mut broken = clone(rows)
+    let Some(last) = list.pop(mut broken) else {
+        return Error("empty \(t.module) trace")
+    }
+    let Some(observed) = num_at(last, t.field) else {
+        return Error("missing \(t.module) observation \(t.field)")
+    }
+    if observed == t.wrong {
+        return Error("\(t.module) negative control would change nothing")
+    }
+    list.push(mut broken, set_field(last, t.field, num(t.wrong)))
+    Ok(take broken)
+}
+
+fn live_replay(
+    h: Host,
+    a: Area,
+    area: String,
+    t: LiveTrace,
+    path: String,
+) -> Result[(), String] waits {
+    let rows = load_trace(h, path)?
+    let model = "Trace\(t.module)"
+    let cfg = "\(a.tmp)/\(model).cfg"
+    let laws = if area == "store" {
+        store_invariants(t.module)
+    } else {
+        runner_invariants(t.module)
+    }
+    write_text(h, cfg, runner_cfg("TraceSpec", t.bounds, "none", with_all(["TraceOK"], laws), []))?
+    let altered = "\(a.tmp)/\(model)-broken.ndjson"
+    write_text(h, altered, ndjson(live_mutation(rows, t)?))?
+    for negative in [false, true] {
+        let mut expect = tlc.pass()
+        expect.depths = Some([t.steps + 1])
+        let input = if negative {
+            expect = tlc.violated("TraceOK")
+            clone(altered)
+        } else {
+            clone(path)
+        }
+        let (
+            ran,
+            outcome,
+        ) = run_tlc(
+            h,
+            a.cp,
+            Tlc(
+                dir: "proofs/\(area)",
+                model: clone(model),
+                cfg: clone(cfg),
+                meta: "\(a.tmp)/meta-\(stem(input))",
+                workers: 1,
+                heap: "1g",
+                trace: Some(clone(input)),
+                expect: take expect,
+            ),
+        )?
+        let ok = if negative {
+            match outcome {
+                Some(Refuted(depth: Some(d), ..)) => d == t.steps,
+                _ => false,
+            }
+        } else {
+            option.is_some(outcome)
+        }
+        if !ok {
+            warn(h, ran.out)?
+            return Error("unexpected TLC result for \(input)")
+        }
+        if negative {
+            say(h, "  REFUSED  \(model) wrong \(t.field) at step \(t.steps)")?
+        } else {
+            say(h, "  PASS  \(model): \(list.len(rows)) rows, \(tlc.stats(ran.out))")?
+        }
+    }
+    Ok(())
+}
+
+// The workflow supplies the area's original report. Run one additional batch
+// at its first module, or consume a complete batch supplied by the caller.
+fn live_checks(
+    h: Host,
+    a: Area,
+    mut c: Checks,
+    o: Options,
+    original: List[J],
+    traces: List[LiveTrace],
+    anchor: String,
+) -> Result[(), String] waits {
+    if o.list {
+        for t in traces {
+            let _ = want(h, mut c, t.module, "fresh/\(t.definition)")?
+        }
+        return Ok(())
+    }
+    let Some(report) = o.trace_from_tests else {
+        return Ok(())
+    }
+    let batch = option.is_none(o.module) || o.module == Some(clone(anchor))
+    let mut chosen: List[LiveTrace] = []
+    let mut supplied = false
+    for t in traces {
+        if batch || o.module == Some(clone(t.module)) {
+            list.push(mut chosen, clone(t))
+            for row in original {
+                if text(row, "definition") == t.definition {
+                    supplied = true
+                }
+            }
+        }
+    }
+    if list.is_empty(chosen) {
+        return Ok(())
+    }
+    let mut input = clone(report)
+    let mut tests = clone(original)
+    if batch && !supplied {
+        input = "\(a.tmp)/live.json"
+        live_record(h, o.area, chosen, input)?
+        tests = read_report(h, input)?
+    }
+    live_report(tests, chosen)?
+    for t in chosen {
+        let path = fresh_trace(h, input, tests, t.definition, "\(a.tmp)/Trace\(t.module).ndjson")?
+        say(h, "== fresh execution of \(t.definition)")?
+        live_replay(h, a, o.area, t, path)?
+        c.ran += 1
+    }
+    Ok(())
+}

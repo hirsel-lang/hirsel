@@ -1,0 +1,262 @@
+@test
+fn test_store_commit_path_trace(tasks: Tasks, out: Stdout) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(3801)
+    let (d, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 262144, bytes 16777216)
+    let mut db = open_funded(tasks, d, c, r, journal_crash_options())?
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let _ = checkpoint(mut db)?
+    let base = version(snapshot(db))
+    for k in 0u64 .. 2 {
+        let ticket = journal_put_ticket(mut db, rows, k)?
+        let ack = position(mut db, ticket)?.version - base
+        result.unwrap(stdout.write(out, "{\"kind\":\"ack\",\"version\":\(ack)}\n"))
+    }
+    close_without_cut(take db)?
+    drop(take d)
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, l66_cut(0)))
+    let (after, reopened) = std.sim.fs.mount(tasks, c, take image, 262144, bytes 16777216)
+    let mut options = journal_crash_options()
+    options.create = false
+    let mut recovered = open_funded(tasks, after, c, r, options)?
+    trust_store(mut recovered)?
+    let table2 = table(mut recovered, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let head = snapshot(recovered)
+    let rd = reader(recovered)?
+    let first = option.unwrap(get(rd, head, table2, 0)?)
+    let last = option.unwrap(get(rd, head, table2, 1)?)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"reopen\",\"version\":\(version(head) - base),\"first\":\(first),\"last\":\(last),\"total\":3}\n",
+    ))
+    drop(take rd)
+    drop(take head)
+    close(take recovered)?
+    let _ = sim_disk_unmount(take after, take reopened)
+    Ok(())
+}
+
+@test
+fn test_store_snapshot_trace(tasks: Tasks, out: Stdout) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, disk) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(11), 8388608)
+    let mut db = open_funded(
+        tasks,
+        d,
+        c,
+        provide.random(3802),
+        l96_tiered_options(200135528, 65536, 0)?,
+    )?
+    let rows = law_rows_table(mut db)?
+    l96_put_bytes(mut db, rows, 1, b"\x01")?
+    set_residency(mut db, rows.id, Tiered(compress: false))?
+    let _ = checkpoint(mut db)?
+    let old = snapshot(db)
+    let pack = captured_cold_root(old, rows.id)?.pack
+    let rd = reader(db)?
+    let initial = option.unwrap(get(rd, old, rows, 1)?)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"capture\",\"value\":\(initial[0]),\"pack\":\(pack)}\n",
+    ))
+    l96_put_bytes(mut db, rows, 1, b"\x02")?
+    let _ = checkpoint(mut db)?
+    let current = snapshot(db)
+    let new_pack = captured_cold_root(current, rows.id)?.pack
+    let latest = option.unwrap(get(rd, current, rows, 1)?)
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"cut\",\"value\":\(latest[0]),\"pack\":\(new_pack)}\n",
+    ))
+    let held = option.unwrap(get(rd, old, rows, 1)?)
+    result.unwrap(stdout.write(out, "{\"kind\":\"read\",\"value\":\(held[0]),\"total\":3}\n"))
+    drop(take rd)
+    drop(take old)
+    drop(take current)
+    close(take db)?
+    let _ = sim_disk_unmount(take d, take disk)
+    Ok(())
+}
+
+fn trace_purge_result(mut db: Db, d: Dir, out: Stdout, last: bool) -> Result[(), Error] waits {
+    let cert = match purge_open_to_completion(mut db, Reclaim)? {
+        PurgeBlocked(_, Some(_)) => "blocked",
+        PurgeVerified(_) => "verified",
+        _ => fail("purge did not complete"),
+    }
+    let present = if purge_contains(d, b"trace-pinned-value")? {
+        1u64
+    } else {
+        0u64
+    }
+    let end = if last {
+        ",\"total\":2"
+    } else {
+        ""
+    }
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"purge\",\"cert\":\"\(cert)\",\"present\":\(present)\(end)}\n",
+    ))
+    Ok(())
+}
+
+@test
+fn test_store_purge_trace(tasks: Tasks, out: Stdout) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, disk) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(12), 8388608)
+    let mut db = open_funded(
+        tasks,
+        d,
+        c,
+        provide.random(3803),
+        l96_tiered_options(200135528, 65536, 0)?,
+    )?
+    let rows = law_rows_table(mut db)?
+    l96_put_bytes(mut db, rows, 1, b"trace-pinned-value")?
+    let old = snapshot(db)
+    let _ = pin(mut db, "saved", old)?
+    drop(take old)
+    l96_delete_bytes(mut db, rows, 1)?
+    trace_purge_result(mut db, d, out, false)?
+    let _ = unpin(mut db, "saved")?
+    trace_purge_result(mut db, d, out, true)?
+    close(take db)?
+    let _ = sim_disk_unmount(take d, take disk)
+    Ok(())
+}
+
+@test
+fn test_store_direct_replay_trace(
+    out: Stdout,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let plan = follower_law_plan(Bucket(Lanes(bucket_law_lanes(1))), bucket_law_options(false))
+    bucket_law_admitted(
+        bound bytes bucket_law_fixture_bytes(plan, 1) {
+            let sim = df_complete_expired_sim(tasks, c, 3471)
+            let checked = trace_direct_follower(sim, r, tasks, out)
+            let _ = s3.bucket.finish(take sim)
+            checked
+        },
+        "direct pack fixture",
+    )
+}
+
+fn trace_direct_follower(
+    sim: s3.bucket.Bucket,
+    r: Random,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Error] waits {
+    let client = bucket_law_client_lanes(sim, tasks, "spare.test", 402, true, 1)?
+    let auth = object_authority(take client, "bucket", BUCKET_LAW_OP_MS)
+    let mut db = match open_authority_funded(
+        tasks,
+        take auth,
+        sim.time,
+        r,
+        bucket_law_options(true),
+    ) {
+        Ok(take opened) => take opened,
+        Error(Refusal(error: take problem, ..)) => return Error(take problem),
+    }
+    let mut schema = declare(db, Migrate)?
+    let blobs = declare_blobs(
+        mut schema,
+        "chunks",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 128, max: 4096),
+    )?
+    let _ = seal(mut db, take schema)?
+    let _ = checkpoint(mut db)?
+    let (id, collection) = blobs_identity(blobs)
+    close(take db)?
+    let mut writer = replication_writer(tasks, r, sim, 403, Some(id))?
+    let plan = follower_law_plan(Bucket(Lanes(bucket_law_lanes(1))), bucket_law_options(false))
+    let service = bucket_law_start_followers(tasks, plan, 1, "direct pack follower")
+    let mut ids = followers()
+    let mut f = replication_open_follower(
+        mut ids,
+        tasks,
+        follower_owner(service)?,
+        plan,
+        sim,
+        "spare.test",
+        404,
+        id,
+        BUCKET_LAW_OP_MS,
+    )?
+    let branch_id = follower_main(f)
+    let v = applied(f, branch_id)?.version
+    let at = f.capture.state.tips[0].at
+    let h = history.register_head(writer.register)
+    let mut ordinary: Bytes = list.with_capacity(64)
+    list.put_word_le(mut ordinary, 0u32)
+    list.put_word_le(mut ordinary, v + 1)
+    list.put_word_le(mut ordinary, at)
+    list.push(mut ordinary, 1u8)
+    list.push(mut ordinary, 1u8)
+    list.put_word_le(mut ordinary, 1u32)
+    replication_stream_row(mut ordinary, 1, 47)
+    direct_law_advance(mut writer, ordinary)?
+    let forever = 18446744073709551615u64
+    let prefix = catch_up(mut f, forever)?.version - v
+    result.unwrap(stdout.write(out, "{\"kind\":\"prefix\",\"version\":\(prefix)}\n"))
+    let before = snapshot_follower(f, branch_id)?
+    let collision = page_layout.stamp(page_layout.image_of(before.roots.streams.root))
+    let key = blob_chunk_key(collection, 1, 0, false)?
+    let mut stored: Bytes = list.new()
+    assert(std.hex.decode(mut stored, b"010003000000616263"))
+    let (
+        place,
+        take object,
+    ) = pager.seal_direct_chunk(
+        h.store,
+        109,
+        collision,
+        h.pair.epoch,
+        h.authority_kind,
+        key,
+        arc.new(clone(stored)),
+    )?
+    direct_law_advance(mut writer, direct_law_commit(key, place, v + 2, at, false)?)?
+    if let Ok(_) = catch_up(mut f, forever) {
+        fail("Bucket follower passed a withheld pack")
+    }
+    let stalled = applied(f, branch_id)?.version - v
+    result.unwrap(stdout.write(out, "{\"kind\":\"withheld\",\"version\":\(stalled)}\n"))
+    let name = history.history_read_key("p-", direct_law_name(place))?
+    let due = s3.deadline_after_ms(writer.source.client, BUCKET_LAW_OP_MS)
+    let (
+        take stored_pack,
+        _,
+    ) = s3.store_if(mut writer.source.client, name, Absent, clone(object.wire), due)
+    let Applied(_) = (take stored_pack) ?=> Remote else {
+        fail("pack already existed")
+    }
+    let advanced = catch_up(mut f, forever)?.version - v
+    let after = snapshot_follower(f, branch_id)?
+    let alias = if page_layout.stamp(page_layout.image_of(after.roots.streams.root))
+        == place.stamp {
+        1u64
+    } else {
+        0u64
+    }
+    result
+        .unwrap(stdout.write(
+        out, "{\"kind\":\"replay\",\"version\":\(advanced),\"alias\":\(alias),\"total\":3}\n",
+    ))
+    let view_handle = follower_reader(f, 0)?
+    let chunk = BlobInfo(upload: 1, size: 3, chunk: 128, chunks: 1, digest: list.new())
+    if blob_read(view_handle, before, blobs, chunk, 0)? != None
+        || blob_read(view_handle, after, blobs, chunk, 0)? != Some(b"abc") {
+        fail("rebased capture did not preserve both snapshots")
+    }
+    drop(take f)
+    close_follower_service(take service)?
+    Ok(())
+}

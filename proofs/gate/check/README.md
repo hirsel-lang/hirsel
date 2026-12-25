@@ -107,12 +107,20 @@ The checker requires a complete successful v2 report with zero cached, failed,
 timed out or skipped tests. Each requested selector must have one executed row
 and its stdout must match the raw file written by `--test-outputs`.
 StoreRetention requires both the retention and fork selectors in one report.
-The three Store schedules also match their committed traces byte for byte.
+The retention, fork and catch-up schedules also match their committed traces byte for byte.
 RunnerGate requires both recoveries and checks for all gate witnesses by the
 first reopen. TLC checks every row, including the suffix whose timings vary.
 Both paths run their negative controls.
 
-The last row of a Store retention, Store fork, RunnerGate or RunnerCutGroup trace holds
+The StoreRetention and RunnerGate commands also run the additional selectors
+listed as `fresh/LAW` by `--list`. Each uses the policy's `hirsel` program once
+to capture the area's batch under the checker scratch directory. A caller
+that already included any of those selectors in its report must include the
+whole batch. To replay just one of the additional models, pass its name as
+`--module` and supply the report containing its selector. The checker requires
+a complete replay and a violation of `TraceOK` at the step observing the edit.
+
+The last row of each of these traces (except StoreCatchUp) holds
 `total`, the number of rows. TLC alone accepts many of these traces after a row is removed,
 because it reads the gap as a step nobody observed. So the checker first refuses a trace
 whose `total` is missing or wrong. Each run also alters its own input once, and TLC must
@@ -122,6 +130,12 @@ refuse the altered row:
 |---|---|
 | `StoreRetention` | a pack file removed before the Snapshot that leases it drops |
 | `StoreForkJournal` | the first reopen after the fork, without the child |
+| `StoreCommitPath` | reopen loses the last acknowledged commit |
+| `StoreSnapshot` | the held root reads the replacement byte |
+| `StorePurge` | a verified purge leaves the deleted value on disk |
+| `StoreDirectReplay` | a replayed page aliases the direct blob stamp |
+| `RunnerCredit` | the finished call still holds credit |
+| `RunnerWindow` | the connection update is missing at half-window |
 | `RunnerGate` | a release sent before the write that makes it durable |
 | `RunnerCutGroup` | an install before the receiver has cut, or a stale clear that took effect |
 
