@@ -18,6 +18,12 @@ type LinkObject {
     raw: Bytes,
     file: File,
     first: u64,
+    eh_frame: Option[u64],
+}
+
+type ArchiveCandidate {
+    member: Member,
+    file: File,
 }
 
 // One input section. `home` numbers its output section.
@@ -39,6 +45,7 @@ type Link {
     libraries: List[Stub],
     objects: List[LinkObject],
     pieces: List[Piece],
+    piece_fixups: List[List[Fixup]],
     globals: Map[Bytes, Global],
     wanted: List[Bytes],
     imports: List[Bytes],
@@ -94,10 +101,15 @@ fn check_target(name: String, raw: Bytes, file: File) -> Result[(), String] {
     Ok(())
 }
 
-fn add_link_object(mut l: Link, name: String, raw: Bytes) -> Result[(), String] {
-    let file = parse(raw) ?=> |why| "\(name): \(why)"
+fn add_link_object_parsed(
+    mut l: Link,
+    take name: String,
+    take raw: Bytes,
+    take file: File,
+) -> Result[(), String] {
     check_target(name, raw, file)?
     let id = list.len(l.objects)
+    let mut eh_frame: Option[u64] = None
     for i in 0u64 .. list.len(file.sections) {
         let s = view file.sections[i]
         if !debug_section(s) && s.size != 0 && !link_supports(s) {
@@ -107,6 +119,9 @@ fn add_link_object(mut l: Link, name: String, raw: Bytes) -> Result[(), String] 
         }
         if s.addr % (1u64 << (s.align & 15)) != 0 {
             return Error("\(name): misaligned section")
+        }
+        if option.is_none(eh_frame) && s.name == b"__eh_frame" {
+            eh_frame = Some(i)
         }
     }
     for i in 0u64 .. list.len(file.symbols) {
@@ -136,12 +151,24 @@ fn add_link_object(mut l: Link, name: String, raw: Bytes) -> Result[(), String] 
     let first = list.len(l.pieces)
     for i in 0u64 .. list.len(file.sections) {
         list.push(mut l.pieces, Piece(object: id, section: i, live: false, home: 0, addr: 0))
+        list.push(mut l.piece_fixups, [])
     }
     list.push(
         mut l.objects,
-        LinkObject(name: clone(name), raw: clone(raw), file: take file, first: first),
+        LinkObject(
+            name: take name,
+            raw: take raw,
+            file: take file,
+            first: first,
+            eh_frame: eh_frame,
+        ),
     )
     Ok(())
+}
+
+fn add_link_object(mut l: Link, name: String, raw: Bytes) -> Result[(), String] {
+    let file = parse(raw) ?=> |why| "\(name): \(why)"
+    add_link_object_parsed(mut l, clone(name), clone(raw), take file)
 }
 
 fn load(mut l: Link, objects: List[Member], archives: List[Bytes]) -> Result[(), String] {
@@ -158,20 +185,19 @@ fn load(mut l: Link, objects: List[Member], archives: List[Bytes]) -> Result[(),
     for m in objects {
         add_link_object(mut l, m.name, m.object)?
     }
-    let mut candidates: List[Member] = []
+    let mut candidates: List[Option[ArchiveCandidate]] = []
     let mut index: Map[Bytes, u64] = map.new()
     for raw in archives {
         for take m in members(raw)? {
-            let file = parse(m.object) ?=> |why| "\(m.name): \(why)"
+            let file = parse_unchecked(m.object) ?=> |why| "\(m.name): \(why)"
             for s in file.symbols {
                 if defines(s) && option.is_none(map.get(index, s.name)) {
                     map.insert(mut index, clone(s.name), list.len(candidates))
                 }
             }
-            list.push(mut candidates, take m)
+            list.push(mut candidates, Some(ArchiveCandidate(member: take m, file: take file)))
         }
     }
-    let mut loaded: List[bool] = list.filled(list.len(candidates), false)
     let mut next = 0u64
     while next < list.len(l.wanted) {
         let name = clone(l.wanted[next])
@@ -180,9 +206,17 @@ fn load(mut l: Link, objects: List[Member], archives: List[Bytes]) -> Result[(),
             continue
         }
         let id = map.get_or(index, name, list.len(candidates))
-        if id < list.len(candidates) && !loaded[id] {
-            loaded[id] = true
-            add_link_object(mut l, candidates[id].name, candidates[id].object)?
+        if id < list.len(candidates) {
+            if let Some(take cand) = replace(mut candidates[id], None) {
+                let ArchiveCandidate(
+                    member: Member(name: cand_name, object: cand_object),
+                    file: cand_file,
+                ) = take cand
+                if cand_file.cpu == 0x100000c && cand_file.kind == 1 {
+                    check_relocations(cand_object, cand_file) ?=> |why| "\(cand_name): \(why)"
+                }
+                add_link_object_parsed(mut l, take cand_name, take cand_object, take cand_file)?
+            }
         }
     }
     for name in l.wanted {
@@ -423,14 +457,13 @@ fn reach(mut l: Link, roots: List[String]) -> Result[(), String] {
         next += 1
         let object = l.pieces[id].object
         if code_section(l.objects[object].file.sections[l.pieces[id].section]) {
-            for i in 0u64 .. list.len(l.objects[object].file.sections) {
-                if l.objects[object].file.sections[i].name == b"__eh_frame" {
-                    let frames = At(l.objects[object].first + i, 0)
-                    mark(mut l, mut queue, frames)?
-                }
+            if let Some(i) = l.objects[object].eh_frame {
+                let frames = At(l.objects[object].first + i, 0)
+                mark(mut l, mut queue, frames)?
             }
         }
-        for f in section_fixups(mut l, id)? {
+        let fixups = section_fixups(mut l, id)?
+        for f in fixups {
             mark(mut l, mut queue, f.target)?
             if f.pair {
                 mark(mut l, mut queue, f.less)?
@@ -454,6 +487,7 @@ fn reach(mut l: Link, roots: List[String]) -> Result[(), String] {
                 _ => {},
             }
         }
+        l.piece_fixups[id] = take fixups
     }
     Ok(())
 }
@@ -484,6 +518,7 @@ pub fn link_identified(
         libraries: take libraries,
         objects: [],
         pieces: [],
+        piece_fixups: [],
         globals: map.new(),
         wanted: [],
         imports: [],

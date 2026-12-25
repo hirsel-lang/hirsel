@@ -219,12 +219,24 @@ pub fn index(raw: Bytes) -> Result[List[(Bytes, String)], String] {
         let start = names + read32(raw, first + 4 + 8 * i)
         let at = read32(raw, first + 8 + 8 * i)
         let last = name_end(raw, start, limit)
-        if last >= limit || member_end(raw, at)? <= at + 60 {
+        let m_end = member_end(raw, at)?
+        if last >= limit || m_end <= at + 60 {
             return Error("invalid archive index entry")
         }
-        let mut close = at + 60
-        while close < list.len(raw) && raw[close] != 0 {
-            close += 1
+        let name_limit = if list.slice(raw, at, at + 3) == b"#1/" {
+            let mut m_stop = at + 16
+            while m_stop > at + 3 && raw[m_stop - 1] == 32 {
+                m_stop -= 1
+            }
+            let mn = int.parse_decimal_span(raw, at + 3, m_stop, m_end - (at + 60))
+                ?=> |_| "invalid archive index entry"
+            at + 60 + mn
+        } else {
+            m_end
+        }
+        let close = name_end(raw, at + 60, name_limit)
+        if close == at + 60 {
+            return Error("invalid Darwin member name")
         }
         let member = string.from_utf8(clone(list.slice(raw, at + 60, close)))
             ?=> |_| "invalid Darwin member name"
@@ -237,15 +249,36 @@ fn padded(n: u64) -> u64 {
     (n + 7) / 8 * 8
 }
 
+fn put_decimal_padded(mut out: Bytes, value: u64, width: u64) {
+    let mut digits: Inline[u8, 20] = [0u8; 20]
+    let mut count = 0u64
+    let mut v = value
+    if v == 0 {
+        digits[0] = b'0'
+        count = 1
+    } else {
+        while v > 0 {
+            digits[count] = b'0' + int.truncate::[u64, u8](v % 10)
+            v = v / 10
+            count += 1
+        }
+    }
+    let mut k = count
+    while k > 0 {
+        k -= 1
+        list.push(mut out, digits[k])
+    }
+    if width > count {
+        list.fill(mut out, width - count, 32)
+    }
+}
+
 fn ar_header(mut out: Bytes, name: String, size: u64) {
     let n = padded(60 + string.byte_len(name)) - 60
-    let tag = "#1/\(n)"
-    list.append(mut out, string.as_bytes(tag))
-    list.fill(mut out, 16 - string.byte_len(tag), 32)
+    list.append(mut out, b"#1/")
+    put_decimal_padded(mut out, n, 13)
     list.append(mut out, b"0           0     0     644     ")
-    let decimal = "\(size + n)"
-    list.append(mut out, string.as_bytes(decimal))
-    list.fill(mut out, 10 - string.byte_len(decimal), 32)
+    put_decimal_padded(mut out, size + n, 10)
     list.append(mut out, b"\x60\n")
     list.append(mut out, string.as_bytes(name))
     list.fill(mut out, n - string.byte_len(name), 0)
@@ -255,31 +288,30 @@ fn ar_word(mut out: Bytes, n: u64) {
     list.put_word_le(mut out, int.narrow::[u64, u32](n))
 }
 
-// Keep member order independent of the byte-sorted symbol index.
-pub fn bsd_archive(objects: List[Member]) -> Result[Bytes, String] {
+fn valid_member_name(name: String) -> bool {
+    let n = string.byte_len(name)
+    n > 0
+        && n <= 255
+        && option.is_none(string.find(name, 0, "\0"))
+        && !string.starts_with(name, "__.SYMDEF")
+}
+
+fn bsd_archive_defined(objects: List[Member], defined: List[List[Bytes]]) -> Result[Bytes, String] {
     if list.is_empty(objects) {
         return Error("missing archive members")
     }
     let mut rows: List[(Bytes, u64)] = []
     let mut size = 0u64
     let mut names = 0u64
-    for m in objects {
-        let n = string.byte_len(m.name)
-        if n == 0
-            || n > 255
-            || option.is_some(string.find(m.name, 0, "\0"))
-            || string.starts_with(m.name, "__.SYMDEF") {
+    for i in 0u64 .. list.len(objects) {
+        let m = view objects[i]
+        if !valid_member_name(m.name) {
             return Error("invalid archive member name")
         }
-        let file = parse(m.object)?
-        if file.kind != 1 || file.cpu != 0x100000c {
-            return Error("expected Mach-O arm64 object")
-        }
-        for s in file.symbols {
-            if defines(s) {
-                names += list.len(s.name) + 1
-                list.push(mut rows, (clone(s.name), size))
-            }
+        let n = string.byte_len(m.name)
+        for sym in defined[i] {
+            names += list.len(sym) + 1
+            list.push(mut rows, (clone(sym), size))
         }
         size += padded(60 + n) + padded(list.len(m.object))
     }
@@ -294,7 +326,8 @@ pub fn bsd_archive(objects: List[Member]) -> Result[Bytes, String] {
             byte_order(a.0, b.0)
         },
     )
-    let mut out: Bytes = b"!<arch>\n"
+    let mut out: Bytes = list.with_capacity(first + size)
+    list.append(mut out, b"!<arch>\n")
     ar_header(mut out, "__.SYMDEF SORTED", first - 88)
     ar_word(mut out, length)
     let mut pos = 0u64
@@ -310,12 +343,31 @@ pub fn bsd_archive(objects: List[Member]) -> Result[Bytes, String] {
     }
     list.fill(mut out, first - list.len(out), 0)
     for m in objects {
-        let size = padded(list.len(m.object))
-        ar_header(mut out, m.name, size)
+        let m_size = padded(list.len(m.object))
+        ar_header(mut out, m.name, m_size)
         list.append(mut out, m.object)
-        list.fill(mut out, size - list.len(m.object), 10)
+        list.fill(mut out, m_size - list.len(m.object), 10)
     }
     Ok(take out)
+}
+
+// Keep member order independent of the byte-sorted symbol index.
+pub fn bsd_archive(objects: List[Member]) -> Result[Bytes, String] {
+    if list.is_empty(objects) {
+        return Error("missing archive members")
+    }
+    let mut defined: List[List[Bytes]] = list.with_capacity(list.len(objects))
+    for m in objects {
+        if !valid_member_name(m.name) {
+            return Error("invalid archive member name")
+        }
+        let file = parse(m.object)?
+        if file.kind != 1 || file.cpu != 0x100000c {
+            return Error("expected Mach-O arm64 object")
+        }
+        list.push(mut defined, definitions(file))
+    }
+    bsd_archive_defined(objects, defined)
 }
 
 fn slice_object(raw: Bytes, platform: u64) -> Result[File, String] {
@@ -426,11 +478,23 @@ pub fn product_archive(
             return Error("unresolved archive export: \(string.lossy_utf8(s.name))")
         }
     }
-    let mut out: List[Member] = [Member(name: "exports.o", object: take exports)]
+    let mut out: List[Member] = list.with_capacity(list.len(objects) + 1)
+    list.push(mut out, Member(name: "exports.o", object: take exports))
+    let mut defined: List[List[Bytes]] = list.with_capacity(list.len(objects) + 1)
+    list.push(mut defined, definitions(public))
     for i in 0u64 .. list.len(objects) {
         let m = view objects[i]
         let image = renamed(m.object, files[i], names)?
+        let mut syms: List[Bytes] = []
+        for s in files[i].symbols {
+            if defines(s) {
+                if let Some(renamed_name) = map.get(names, s.name) {
+                    list.push(mut syms, clone(renamed_name))
+                }
+            }
+        }
         list.push(mut out, Member(name: clone(m.name), object: take image))
+        list.push(mut defined, take syms)
     }
-    bsd_archive(out)
+    bsd_archive_defined(out, defined)
 }

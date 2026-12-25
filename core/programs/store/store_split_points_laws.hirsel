@@ -1549,3 +1549,161 @@ fn directory_reopen_split_points(
     }
     close(take reopened)
 }
+
+@test
+fn test_split_points_tiered_plan_pages_strict_ceiling(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let floor = 200135528u64
+    let mut overrides = default_settings()
+    overrides.resident_limit = Some(floor)
+    let options = bind_settings(Directory, 2147483648u64, overrides)
+        ?=> |_| Missing("tiered ceiling sizing")
+    let row_count = 3500u64
+    let mut db = open_funded(
+        tasks,
+        dir,
+        c,
+        r,
+        l70_source_plan(clone(options), 4096 + row_count * 768),
+    )?
+    let _ = law_table(mut db, "deep_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let t = table(mut db, "deep_rows", std.codec.key_u64(), std.codec.of_bytes())?
+
+    // Populate enough inline ~400-byte rows to force a multi-level Tiered tree (root_level >= 2,
+    // height >= 3) where `256 % (root_level + 1) != 0` so naive post-probe checking would overrun 256.
+    for batch in 0u64 .. 14u64 {
+        let start = batch * 250u64
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            Some(40000000),
+            (copy_env(t), start),
+            fn(mut tx: Tx, env: (Table[u64, Bytes], u64)) -> Result[(), Error] {
+                let mut val: Bytes = list.with_capacity(400)
+                list.fill(mut val, 400, 0x5au8)
+                for off in 0u64 .. 250u64 {
+                    put(mut tx, env.0, env.1 + off, clone(val))?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("split_points ceiling: seed puts failed")
+        }
+    }
+    set_residency(mut db, t.id, Tiered(compress: false))?
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+
+    let rd = reader(db)?
+    let snap = snapshot(db)
+    let col_id = catalog.prefix(t.id)?
+    let tree = view snap.roots.collections
+    let Some(inventory) = view tree.paging else {
+        fail("split_points ceiling: expected tiered paging inventory")
+    }
+    let Some((edge, _)) = page_layout.collection_slot(tree.root, col_id) else {
+        fail("split_points ceiling: missing collection slot")
+    }
+
+    let full_low = lower_bytes(t.id, typed_bound(t.key, Unbounded)?, false)?
+    let full_high = lower_bytes(t.id, typed_bound(t.key, Unbounded)?, true)?
+
+    // Check full-range planning across critical max_parts values around the 256-page ceiling.
+    let mut observed_level = 0u8
+    for mp in [2u32, 8u32, 85u32, 86u32, 128u32, 256u32, 512u32, 1024u32] {
+        let (
+            pivots,
+            visited,
+            lvl,
+        ) = split_points_tiered_measured(
+            rd,
+            snap,
+            inventory,
+            edge,
+            col_id,
+            full_low,
+            full_high,
+            mp,
+        )?
+        observed_level = lvl
+        let probe_cost: u64 = int.widen(lvl) + 1
+        if visited > SPLIT_POINTS_MAX_PLAN_PAGES {
+            fail(
+                "split_points ceiling violated for max_parts=\(mp) level=\(lvl): visited=\(visited) > \(SPLIT_POINTS_MAX_PLAN_PAGES)",
+            )
+        }
+        if mp == 1024u32 {
+            if lvl < 2u8 {
+                fail("split_points ceiling: expected root_level >= 2, got \(lvl)")
+            }
+            if SPLIT_POINTS_MAX_PLAN_PAGES - visited >= probe_cost {
+                fail(
+                    "split_points ceiling stopped early: visited=\(visited), probe_cost=\(probe_cost)",
+                )
+            }
+            if list.len(pivots) == 0
+                || list.len(pivots) > SPLIT_POINTS_MAX_PLAN_PAGES / probe_cost {
+                fail("split_points ceiling: unexpected pivot count \(list.len(pivots))")
+            }
+        }
+    }
+    assert(observed_level >= 2u8)
+
+    // Also test subranges starting mid-leaf so `next_probe` triggers near the budget boundary.
+    for lo_key in [1u64, 3u64, 7u64, 500u64] {
+        let sub_low = lower_bytes(t.id, typed_bound(t.key, Included(lo_key))?, false)?
+        let sub_high = lower_bytes(t.id, typed_bound(t.key, Included(lo_key + 120u64))?, true)?
+        for mp in [64u32, 128u32, 512u32, 1024u32] {
+            let (
+                _,
+                visited,
+                _,
+            ) = split_points_tiered_measured(
+                rd,
+                snap,
+                inventory,
+                edge,
+                col_id,
+                sub_low,
+                sub_high,
+                mp,
+            )?
+            if visited > SPLIT_POINTS_MAX_PLAN_PAGES {
+                fail(
+                    "split_points ceiling violated on subrange lo=\(lo_key) mp=\(mp): visited=\(visited)",
+                )
+            }
+        }
+    }
+
+    // Public `split_points` with max_parts=1024 still tiles the table identically to serial scan.
+    let pub_pivots = split_points(rd, snap, t, Unbounded, Unbounded, 1024u32)?
+    assert(list.len(pub_pivots) > 0)
+    for i in 1 .. list.len(pub_pivots) {
+        assert(pub_pivots[i - 1] < pub_pivots[i])
+    }
+    let intervals: List[
+        (Bound[u64], Bound[u64]),
+    ] = split_build_intervals(Unbounded, Unbounded, pub_pivots)
+    let mut total = 0u64
+    let mut prev: Option[u64] = None
+    for (p_lo, p_hi) in intervals {
+        let mut cur = scan(rd, snap, t, clone(p_lo), clone(p_hi))?
+        while let Some((k, _)) = next(rd, mut cur)? forever {
+            if let Some(p) = prev {
+                assert(k > p)
+            }
+            prev = Some(k)
+            total += 1
+        }
+    }
+    assert(total == row_count)
+    drop(take rd)
+    close(take db)
+}

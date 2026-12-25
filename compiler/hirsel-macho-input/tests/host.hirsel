@@ -745,3 +745,131 @@ fn darwin_link_and_archive_minos_compatibility() -> Result[(), String] {
     }
     Ok(())
 }
+
+// Corrupt the single arm64 relocation in `branch_object()` to an invalid relocation kind (15).
+fn corrupt_reloc_object() -> Bytes {
+    let mut raw = branch_object()
+    let file = result.unwrap(parse(raw))
+    let reloc_at = file.sections[0].relocations
+    let info = read32(raw, reloc_at + 4)
+    list.set_word_le(
+        mut raw,
+        reloc_at + 4,
+        int.narrow::[u64, u32]((info & 0x0fffffff) | 0xf0000000),
+    )
+    take raw
+}
+
+@test
+fn archive_link_defers_relocation_checks_and_preserves_roundtrip() -> Result[(), String] {
+    let system = Stub(
+        install: "/usr/lib/libSystem.B.dylib",
+        current: 0x10000,
+        compatibility: 0x10000,
+        names: map.new(),
+        exclusive: false,
+    )
+    let entry = described_object()?
+    let unused_ok = archive_fixture(1, "_unused_ok", "_malloc")
+    let unused_bad = corrupt_reloc_object()
+    // Build a raw Darwin archive directly so the unlinked corrupt member is present in the archive.
+    let mut raw_arch: Bytes = b"!<arch>\n"
+    let ok_padded = padded(list.len(unused_ok))
+    ar_header(mut raw_arch, "good.o", ok_padded)
+    list.append(mut raw_arch, unused_ok)
+    list.fill(mut raw_arch, ok_padded - list.len(unused_ok), 10)
+    let bad_padded = padded(list.len(unused_bad))
+    ar_header(mut raw_arch, "bad.o", bad_padded)
+    list.append(mut raw_arch, unused_bad)
+    list.fill(mut raw_arch, bad_padded - list.len(unused_bad), 10)
+
+    // Linking `_main` never selects `bad.o`, so linking succeeds and matches direct linking byte-for-byte.
+    let direct = link(
+        [Member(name: "program.o", object: clone(entry))],
+        [],
+        [clone(system)],
+        Executable("_main", []),
+        "program",
+    )?
+    let with_unused_bad = link(
+        [Member(name: "program.o", object: clone(entry))],
+        [clone(raw_arch)],
+        [clone(system)],
+        Executable("_main", []),
+        "program",
+    )?
+    assert(with_unused_bad == direct)
+
+    // Selecting `bad.o` (which defines `_entry`) MUST fail relocation checking.
+    let Error(
+        why,
+    ) = link([], [take raw_arch], [take system], Executable("_entry", []), "program") else {
+        fail("selected archive member with invalid relocation was accepted")
+    }
+    assert(std.string.contains(why, "invalid arm64 relocation"))
+
+    // Archive round-trip across member name lengths including 4-byte / 12-byte (0 NUL padding).
+    let m1 = archive_fixture(1, "_alpha", "_malloc")
+    let m2 = archive_fixture(1, "_beta", "_malloc")
+    let m3 = archive_fixture(1, "_gamma", "_malloc")
+    let built = bsd_archive([
+        Member(name: "ab.o", object: clone(m1)),
+        Member(name: "twelve_c.o", object: clone(m2)),
+        Member(name: "runtime.o", object: clone(m3)),
+    ])?
+    let parsed_members = members(built)?
+    assert(list.len(parsed_members) == 3)
+    assert(
+        parsed_members[0].name == "ab.o"
+            && parsed_members[1].name == "twelve_c.o"
+            && parsed_members[2].name == "runtime.o",
+    )
+    let idx = index(built)?
+    assert(idx == [(b"_alpha", "ab.o"), (b"_beta", "twelve_c.o"), (b"_gamma", "runtime.o")])
+    Ok(())
+}
+
+@test
+fn malformed_archive_missing_nul_is_bounded_by_member_end() -> Result[(), String] {
+    let m1 = archive_fixture(1, "_alpha", "_malloc")
+    let m2 = archive_fixture(1, "_beta", "_malloc")
+    let built = bsd_archive([
+        Member(name: "first.o", object: take m1),
+        Member(name: "second.o", object: take m2),
+    ])?
+    // Find first member offset from the ranlib entry for `_alpha`.
+    let first_at = read32(built, 96)
+    // Corrupt the NUL padding bytes of `first.o` (extended name length 12, `first.o` is 7 bytes)
+    // to non-NUL ASCII so there is NO NUL terminator inside its extended name header.
+    let mut no_nul = clone(built)
+    for k in 7u64 .. 12u64 {
+        no_nul[first_at + 60 + k] = b'X'
+    }
+    let idx = index(no_nul)?
+    // Must stop strictly at the `#1/12` name boundary (inside member), never scanning past member end.
+    assert(idx[0].0 == b"_alpha" && idx[0].1 == "first.oXXXXX")
+    assert(idx[1].0 == b"_beta" && idx[1].1 == "second.o")
+
+    // Corrupt `#1/` length to exceed the member's declared ar_size -> must be rejected.
+    let mut bad_len = clone(built)
+    bad_len[first_at + 3] = b'9'
+    bad_len[first_at + 4] = b'9'
+    bad_len[first_at + 5] = b'9'
+    bad_len[first_at + 6] = b'9'
+    assert(result.is_err(index(bad_len)))
+
+    // Replace `#1/` with a non-extended header and fill member body with non-NUL ASCII:
+    // `index()` must stop at `member_end` and never scan into `second.o`.
+    let m_end = member_end(built, first_at)?
+    let mut plain_nonul = clone(built)
+    plain_nonul[first_at] = b'x'
+    plain_nonul[first_at + 1] = b'y'
+    plain_nonul[first_at + 2] = b'z'
+    for pos in first_at + 60 .. m_end {
+        plain_nonul[pos] = b'Z'
+    }
+    let idx2 = index(plain_nonul)?
+    assert(string.byte_len(idx2[0].1) == m_end - (first_at + 60))
+    assert(idx2[1].0 == b"_beta" && idx2[1].1 == "second.o")
+    Ok(())
+}
