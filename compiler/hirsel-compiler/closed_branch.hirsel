@@ -1,12 +1,18 @@
 // Branches use typed block parameters for scalar results and a shared
 // destination for inline results. A return or raise has no outgoing leg.
+type JoinKind: plain
+    = VoidJoin
+    | ScalarJoin(result: u32)
+    | AggregateJoin(result: u32, row: u32, site: u32, octet: bool)
+    | SplitErrorJoin(parts: u32, output: u32, row: u32, site: u32)
+
 type Join: plain {
-    block: u32,
-    result: u32,
-    scalar: bool,
-    site: u32,
-    bytes: bool,
-    row: u32,
+    block: Option[u32],
+    kind: JoinKind,
+}
+
+fn scalar_join(at: Option[u32], result: u32) -> Join {
+    Join(block: at, kind: ScalarJoin(result: result))
 }
 
 fn join(
@@ -18,89 +24,96 @@ fn join(
     output: u32,
 ) -> Result[Join, Issue] {
     let t = c.types[int.widen(x.index)]
-    let mut result = check.NONE
-    let mut scalar = false
-    let mut row = check.NONE
-    if let Some(layout) = declared(c, ids, t) {
-        row = layout.row
+    let kind = if let Some(layout) = declared(c, ids, t) {
         let parts = error_row(m, c, ids, w, x)
         if parts != check.NONE {
             let at = declared_slot(mut w, parts, layout.size)
-            ir.map_insert(mut w.split_joins, x.index, at)
-        }
-        result = if output != check.NONE || parts != check.NONE {
-            output
+            SplitErrorJoin(parts: at, output: output, row: layout.row, site: x.index)
         } else {
-            declared_slot(mut w, layout.row, layout.size)
+            let result = if output != check.NONE {
+                output
+            } else {
+                declared_slot(mut w, layout.row, layout.size)
+            }
+            AggregateJoin(result: result, row: layout.row, site: x.index, octet: octets(c, t))
         }
     } else if let Some(code_ty) = code_row(ids, t) {
-        scalar = true
-        result = pointer(mut w, code_ty)
+        ScalarJoin(result: pointer(mut w, code_ty))
     } else if t != types.NEVER && t != types.UNIT {
-        scalar = true
-        result = value_register(c, mut w, t)?
+        ScalarJoin(result: value_register(c, mut w, t)?)
+    } else {
+        VoidJoin
     }
-    Ok(Join(
-        block: check.NONE,
-        result: result,
-        scalar: scalar,
-        site: x.index,
-        bytes: octets(c, t),
-        row: row,
-    ))
+    Ok(Join(block: None, kind: kind))
 }
 
 fn leg(mut w: Writer, mut j: Join, v: u32) -> Result[(), Issue] {
     if w.terminated {
         return Ok(())
     }
-    if j.block == check.NONE {
-        j.block = block(mut w)
+    let b = match j.block {
+        Some(existing) => existing,
+        None => {
+            let created = block(mut w)
+            j.block = Some(created)
+            created
+        },
     }
-    let mut value = v
-    if j.row != check.NONE && !points_at(w, v, j.result) {
-        let lent = j.bytes && v < w.borrowed
-        if lent && !w.normal {
-            return Error(Expression(j.site))
-        }
-        let from = declared_place(mut w, 1, v, j.row)
-        if lent {
-            op(mut w, 24)
-            id(mut w, j.result)
-            id(mut w, from)
-            byte(mut w, 0)
-            byte(mut w, 2)
-        } else {
-            transfer(mut w, j.result, from)
-        }
-        value = address_of(mut w, j.result, j.row)
-    }
-    end(mut w, 64)
-    if j.scalar || j.row != check.NONE {
-        one_edge(mut w, j.block, value)
-    } else {
-        edge(mut w, j.block)
+    match j.kind {
+        VoidJoin => {
+            end(mut w, 64)
+            edge(mut w, b)
+        },
+        ScalarJoin(..) => {
+            end(mut w, 64)
+            one_edge(mut w, b, v)
+        },
+        AggregateJoin(result: result, row: row, site: site, octet: octet) => {
+            let mut value = v
+            if !points_at(w, v, result) {
+                let lent = octet && v < w.borrowed
+                if lent && !w.normal {
+                    return Error(Expression(site))
+                }
+                let from = declared_place(mut w, 1, v, row)
+                if lent {
+                    op(mut w, 24)
+                    id(mut w, result)
+                    id(mut w, from)
+                    byte(mut w, 0)
+                    byte(mut w, 2)
+                } else {
+                    transfer(mut w, result, from)
+                }
+                value = address_of(mut w, result, row)
+            }
+            end(mut w, 64)
+            one_edge(mut w, b, value)
+        },
+        SplitErrorJoin(site: site, ..) => return Error(Expression(site)),
     }
     Ok(())
 }
 
 fn resume(mut w: Writer, j: Join) -> u32 {
-    if j.block == check.NONE {
+    let Some(b) = j.block else {
         return check.NONE
     }
-    if !j.scalar && j.row == check.NONE {
-        start(mut w, j.block, 0)
-        return check.NONE
-    }
-    let param = if j.scalar {
-        j.result
-    } else {
-        let v = pointer(mut w, j.row)
-        bind_row(mut w.origins, v, j.result)
-        v
+    let param = match j.kind {
+        VoidJoin => {
+            start(mut w, b, 0)
+            return check.NONE
+        },
+        ScalarJoin(result: result) => result,
+        AggregateJoin(result: result, row: row, ..) => {
+            let v = pointer(mut w, row)
+            bind_row(mut w.origins, v, result)
+            v
+        },
+        SplitErrorJoin(..) => return check.NONE,
     }
     w.terminated = false
-    w.here = int.widen(j.block)
+    w.here = int.widen(b)
     if w.compact {
         core_params(mut w, [param])
         w.instructions = 0
@@ -1075,8 +1088,7 @@ fn match_value(
         let Some(layout) = inline_layout(c, ids, types.UNIT) else {
             return Error(Layout(types.UNIT))
         }
-        j.scalar = true
-        j.result = pointer(mut w, layout.row)
+        j.kind = ScalarJoin(result: pointer(mut w, layout.row))
     }
     // An arm's bindings own what they took; no other arm ran to bind them.
     let inside = if split && !kept {
@@ -1164,7 +1176,7 @@ fn match_value(
                     if split && k == first {
                         end_subject(mut w, outside, kept)?
                     }
-                    let dest = leg_output(w, j)
+                    let dest = leg_output(j)
                     let v = joined_value(
                         m,
                         c,
@@ -1233,7 +1245,7 @@ fn match_value(
         } else if split {
             end_subject(mut w, outside, kept)?
         }
-        let dest = leg_output(w, j)
+        let dest = leg_output(j)
         let v = joined_value(m, c, ids, mut w, a.body, c.types[int.widen(x.index)], dest)?
         parts_unread(m, c, ids, w, a, mark)?
         let (held, row) = leaving(m, c, ids, mut w, a.body, v, mark)
