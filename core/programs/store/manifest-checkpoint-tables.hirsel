@@ -262,12 +262,13 @@ fn parse_checkpoint_head(
     Ok(head)
 }
 
-// Reads index packs without a cache, holding one of them open at a time.
+// Streaming walks retain one pack. Recovery takes the verified head pack
+// into its cache and can read a tiny file in the header read.
 type IndexInput: send {
     d: Dir,
     id: store.StoreId,
     io: (u64, u64),
-    held: Option[(u64, HostFile, u64)]
+    held: Option[(u64, CachedCheckpointPack)]
 }
 
 fn index_input(d: Dir, id: store.StoreId) -> IndexInput {
@@ -275,32 +276,61 @@ fn index_input(d: Dir, id: store.StoreId) -> IndexInput {
 }
 
 fn close_index_input(mut input: IndexInput) -> Result[(), store.Error] waits {
-    if let Some((_, take file, _)) = replace(mut input.held, None) {
+    if let Some((_, OpenPack(file: take file, ..))) = replace(mut input.held, None) {
         disk_io(host.close(take file))?
     }
     Ok(())
 }
 
-fn open_index_file(mut input: IndexInput, seq: u64) -> Result[u64, store.Error] waits {
-    if let Some((open, _, size)) = view input.held {
+fn open_index_file(
+    mut input: IndexInput,
+    seq: u64,
+    head: Option[page_layout.CheckpointRoot],
+) -> Result[u64, store.Error] waits {
+    if let Some((open, pack)) = view input.held {
         if open == seq {
-            return Ok(size)
+            return Ok(
+                match pack {
+                    OpenPack(size, ..) => size,
+                    BufferedPack(buf: bytes_in) => list.len(bytes_in),
+                },
+            )
         }
     }
     close_index_input(mut input)?
     let path = paged_pack_path(seq)?
-    let mut file = match host.open(input.d, path, Read) {
-        Ok(take opened) => take opened,
-        Error(NotFound) => return Error(format.disk_fault(path, 0, Absent)),
-        Error(e) => return Error(Io(e)),
+    let (mut file, size) = open_frame_pack(input.d, path)?
+    if let Some(root) = head {
+        if let Error(take problem) = check_head_place(path, root, size) {
+            let _ = host.close(take file)
+            return Error(take problem)
+        }
     }
-    let size = disk_io(host.stat_file(mut file))?.size
-    let head = counted_disk_bytes(mut input.io, mut file, path, 0, 72)?
-    let header = disk_read_header(path, head, 3, Some(seq), Some(input.id))?
+    let bulk = option.is_some(head) && size <= CHECKPOINT_INDEX_TINY_LIMIT
+    let want = if bulk {
+        size
+    } else {
+        72u64
+    }
+    let start = match counted_disk_bytes(mut input.io, mut file, path, 0, want) {
+        Ok(take raw) => take raw,
+        Error(take problem) => {
+            let _ = host.close(take file)
+            return Error(take problem)
+        },
+    }
+    if bulk {
+        disk_io(host.close(take file))?
+    } else {
+        input.held = Some((seq, OpenPack(file: take file, size, reads: 0)))
+    }
+    let header = disk_read_header(path, list.slice(start, 0, 72), 3, Some(seq), Some(input.id))?
     if header.class != Some(ListPack) {
         return Error(format.disk_fault(path, 0, Header))
     }
-    input.held = Some((seq, take file, size))
+    if bulk {
+        input.held = Some((seq, BufferedPack(buf: arc.new(take start))))
+    }
     Ok(size)
 }
 
@@ -310,7 +340,7 @@ fn index_bytes(
     offset: u64,
     width: u64,
 ) -> Result[Bytes, store.Error] waits {
-    let size = open_index_file(mut input, seq)?
+    let size = open_index_file(mut input, seq, None)?
     let path = paged_pack_path(seq)?
     if offset < 72 || width == 0 {
         return Error(format.disk_fault(path, offset, Malformed))
@@ -319,9 +349,23 @@ fn index_bytes(
         return Error(format.disk_fault(path, offset, Truncated))
     }
     match input.held {
-        Some((_, mut file, _)) => counted_disk_bytes(mut input.io, mut file, path, offset, width),
+        Some((_, OpenPack(file: mut file, reads: mut reads, ..))) => {
+            reads += 1
+            counted_disk_bytes(mut input.io, mut file, path, offset, width)
+        },
+        Some(
+            (_, BufferedPack(buf: whole)),
+        ) => checkpoint_copy(list.slice(whole, offset, offset + width)),
         None => Error(format.disk_fault(path, offset, Absent)),
     }
+}
+
+fn index_width(at: page_layout.CheckpointRoot) -> Result[u64, store.Error] {
+    let width: u64 = int.widen(at.node.width)
+    if width > CHECKPOINT_NODE_MAX {
+        return Error(format.disk_fault(paged_pack_path(at.pack)?, at.node.offset, Malformed))
+    }
+    Ok(width)
 }
 
 fn index_extent_bytes(
@@ -329,11 +373,7 @@ fn index_extent_bytes(
     at: page_layout.CheckpointRoot,
 ) -> Result[Bytes, store.Error] waits {
     let path = paged_pack_path(at.pack)?
-    let width: u64 = int.widen(at.node.width)
-    if width > CHECKPOINT_NODE_MAX {
-        return Error(format.disk_fault(path, at.node.offset, Malformed))
-    }
-    let raw = index_bytes(mut input, at.pack, at.node.offset, width)?
+    let raw = index_bytes(mut input, at.pack, at.node.offset, index_width(at)?)?
     if std.sha256.hash(raw) != at.node.digest {
         return Error(format.disk_fault(path, at.node.offset, Checksum))
     }
@@ -355,9 +395,27 @@ fn read_checkpoint_head(
     mut input: IndexInput,
     root: page_layout.CheckpointRoot,
 ) -> Result[page_layout.CheckpointHead, store.Error] waits {
+    read_index_head(mut input, root, false)
+}
+
+fn read_index_head(
+    mut input: IndexInput,
+    root: page_layout.CheckpointRoot,
+    cache: bool,
+) -> Result[page_layout.CheckpointHead, store.Error] waits {
     let path = paged_pack_path(root.pack)?
-    let size = open_index_file(mut input, root.pack)?
-    check_head_place(path, root, size)?
+    let size = open_index_file(
+        mut input,
+        root.pack,
+        if cache {
+            Some(root)
+        } else {
+            None
+        },
+    )?
+    if !cache {
+        check_head_place(path, root, size)?
+    }
     let raw = index_extent_bytes(mut input, root)?
     parse_checkpoint_head(raw, path, root)
 }
@@ -379,15 +437,17 @@ fn read_index_tree(
     )
 }
 
+type ReadIndexNode = scoped fn(
+    page_layout.CheckpointRoot,
+    u64,
+    Option[(u8, u64)],
+) -> Result[Arc[pages.CheckpointCacheNode], store.Error] waits
+
 // Keys rise along a level and a node ends at the key that names it, so no node
 // is in a level twice and a tree has no more rows than its files have bytes.
 fn read_tree_levels(
     root: page_layout.CheckpointRoot,
-    read: scoped fn(
-        page_layout.CheckpointRoot,
-        u64,
-        Option[(u8, u64)],
-    ) -> Result[Arc[pages.CheckpointCacheNode], store.Error] waits,
+    read: ReadIndexNode,
 ) -> Result[IndexTree, store.Error] waits {
     let mut levels: List[Bytes] = list.new()
     let mut rows: Bytes = list.new()
@@ -1848,7 +1908,19 @@ pkg fn checkpoint_pack_pointers(
     let path = paged_pack_path(root.pack)?
     let head = read_checkpoint_head(mut input, root)?
     let mut places: List[page_layout.LocatedFrame] = list.new()
-    let Some((node, at)) = find_index_row(mut input, DIRECTORY_SHAPE, head.packs, seq)? else {
+    let Some(
+        (node, at),
+    ) = find_index_row(
+        head.packs,
+        seq,
+        scoped fn(
+            at: page_layout.CheckpointRoot,
+            lower: u64,
+            expected: Option[(u8, u64)],
+        ) -> Result[Arc[pages.CheckpointCacheNode], store.Error] waits {
+            Ok(arc.new(index_node(mut input, DIRECTORY_SHAPE, at, lower, expected)?))
+        },
+    )? else {
         return Error(format.disk_fault(path, root.node.offset, Dangling(seq)))
     }
     let pack = directory_pack(path, node.raw, at)?
@@ -1867,11 +1939,10 @@ pkg fn checkpoint_pack_pointers(
 }
 
 fn find_index_row(
-    mut input: IndexInput,
-    shape: IndexShape,
     root: page_layout.CheckpointRoot,
     key: u64,
-) -> Result[Option[(pages.CheckpointCacheNode, u64)], store.Error] waits {
+    read: ReadIndexNode,
+) -> Result[Option[(Arc[pages.CheckpointCacheNode], u64)], store.Error] waits {
     if root.pack == 0 {
         return Ok(None)
     }
@@ -1879,7 +1950,7 @@ fn find_index_row(
     let mut lower = 0u64
     let mut expected: Option[(u8, u64)] = None
     loop limit 17 {
-        let node = index_node(mut input, shape, at, lower, expected)?
+        let node = read(at, lower, expected)?
         let Some(row) = index_row_at(node, key, mut lower) else {
             return Ok(None)
         }

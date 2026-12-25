@@ -496,29 +496,8 @@ type MissDecision = MissRetried(txn.CallRun) | MissParked(u64)
 // inline writes (`run`, `run_on`, `run_with_reply`, `run_draft*`): attempts 1
 // and 2 park in `Db.parked`; attempt 3+, crowding, or lack of park room enter
 // held mode, revoking parked entries and delivering inline.
-fn handle_call_miss_in_session(
-    mut db: Db,
-    i: u64,
-    take state: pager.TieredTouchSet,
-    take carry: txn.CallRun,
-    mut revoked: bool,
-    mut pin_session: manifest.CheckpointPinSession,
-) -> Result[MissDecision, Error] waits {
-    let mut call = take carry
-    if let AttemptLatched(LatchedCheckpointMiss(miss)) = view state.record.phase {
-        deliver_checkpoint_miss_in_session(
-            log_directory(db)?,
-            miss,
-            state.touched_bytes,
-            mut call.pins,
-            mut pin_session,
-        )?
-        return Ok(MissRetried(take call))
-    }
-    handle_call_miss(mut db, i, take state, take call, mut revoked)
-}
-
-fn handle_call_miss(
+fn handle_pack_miss(
+    source: pager.TieredSource,
     mut db: Db,
     i: u64,
     take state: pager.TieredTouchSet,
@@ -526,20 +505,7 @@ fn handle_call_miss(
     mut revoked: bool,
 ) -> Result[MissDecision, Error] waits {
     let mut call = take carry
-    if let AttemptLatched(LatchedCheckpointMiss(miss)) = view state.record.phase {
-        deliver_checkpoint_miss(
-            log_directory(db)?,
-            miss,
-            state.touched_bytes,
-            mut call.pins,
-            store_read_cache(db),
-        )?
-        return Ok(MissRetried(take call))
-    }
-    let AttemptLatched(LatchedTieredMiss(miss)) = view state.record.phase else {
-        return Error(Missed)
-    }
-    let source = call_page_source_on(db, i, miss.source)?
+    let source = call_page_source_on(db, i, source)?
     let root = call_pin_root(db, i)
     let room = pager.reserve_parked(mut db.pager)
     if call.attempts >= 3 || call.crowded || !room {
@@ -690,13 +656,7 @@ fn retry_served_attempt(
         Ok(drafted) => drafted.remaining_steps,
         Error(take refusal) => return Ok(DecideAttempt(Error(take refusal))),
     }
-    let checkpoint_miss = match view state.record.phase {
-        AttemptLatched(LatchedCheckpointMiss(_)) => true,
-        _ => false,
-    }
-    if let AttemptLatched(
-        AttemptFold(_) | AttemptHydrate | LatchedTieredMiss(_) | LatchedCheckpointMiss(_),
-    ) = state.record.phase {
+    if let AttemptLatched(AttemptFold(_) | AttemptMiss(_)) = state.record.phase {
         count_rerun(mut db, available.steps - remaining)
         available.steps = remaining
         if remaining == 0 {
@@ -716,22 +676,35 @@ fn retry_served_attempt(
             Error(Full(problem)) => problem,
             Error(take problem) => return Error(Before(take problem, None)),
         },
-        AttemptLatched(AttemptHydrate) => {
+        AttemptLatched(AttemptMiss(HydrateCheckpoint)) => {
             serve_before(hydrate_checkpoint_holders(mut db))?
             call.attempts -= 1
             return Ok(RetryNow(take call))
         },
-        AttemptLatched(
-            LatchedTieredMiss(_) | LatchedCheckpointMiss(_),
-        ) => match serve_before(handle_call_miss(mut db, 0, take state, take call, mut revoked))? {
-            MissRetried(take retry) => {
-                let mut next_call = take retry
-                if checkpoint_miss {
-                    next_call.attempts -= 1
-                }
-                return Ok(RetryNow(take next_call))
-            },
-            MissParked(id) => return Ok(ParkAt(id)),
+        AttemptLatched(AttemptMiss(CheckpointDemand(miss))) => {
+            serve_before(deliver_checkpoint_miss(
+                serve_before(log_directory(db))?,
+                miss,
+                state.touched_bytes,
+                mut call.pins,
+                store_read_cache(db),
+            ))?
+            call.attempts -= 1
+            return Ok(RetryNow(take call))
+        },
+        AttemptLatched(AttemptMiss(PackDemand(miss))) => {
+            let source = miss.source
+            match serve_before(handle_pack_miss(
+                source,
+                mut db,
+                0,
+                take state,
+                take call,
+                mut revoked,
+            ))? {
+                MissRetried(take retry) => return Ok(RetryNow(take retry)),
+                MissParked(id) => return Ok(ParkAt(id)),
+            }
         },
     }
     Ok(DecideAttempt(Ok(DraftedCall(

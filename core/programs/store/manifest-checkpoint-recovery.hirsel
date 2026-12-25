@@ -163,87 +163,34 @@ fn open_indexed_checkpoint_reader_mode(
 }
 
 fn reader_open_head(mut source: CheckpointReader) -> Result[(), store.Error] waits {
-    let d = source.d
-    let id = source.id
-    match source.mode {
-        UnindexedCheckpoint => {
-            return Ok(())
-        },
-        IndexedCheckpoint(mut indexed) => {
-            let seq = indexed.root.pack
-            let node = indexed.root.node
-            let (mut opened, size) = reader_open_pack_file(d, indexed.path, 0)?
-            if let Error(take problem) = check_head_place(indexed.path, indexed.root, size) {
-                let _ = host.close(take opened)
+    let mut input = index_input(source.d, source.id)
+    if let IndexedCheckpoint(mut indexed) = source.mode {
+        let root = indexed.root
+        indexed.head = match read_index_head(mut input, root, true) {
+            Ok(head) => head,
+            Error(take problem) => {
+                let _ = close_index_input(mut input)
                 return Error(take problem)
-            }
-            let want = if size <= CHECKPOINT_INDEX_TINY_LIMIT {
-                size
-            } else {
-                72u64
-            }
-            let start = match read_disk_bytes(mut opened, indexed.path, 0, want) {
-                Ok(take raw) => take raw,
-                Error(take problem) => {
-                    let _ = host.close(take opened)
-                    return Error(take problem)
-                },
-            }
-            let header = disk_read_header(
-                indexed.path,
-                list.slice(start, 0, 72),
-                3,
-                Some(seq),
-                Some(id),
-            )
-            let raw = if list.len(start) == size {
-                disk_io(host.close(take opened))?
-                if (take header)?.class != Some(ListPack) {
-                    return Error(format.disk_fault(indexed.path, 0, Header))
-                }
-                let whole = arc.new(take start)
-                let extent = buffered_extent(
-                    indexed.path,
-                    seq,
-                    whole,
-                    node.offset,
-                    CHECKPOINT_HEAD_WIDTH,
-                    node.digest,
-                    true,
-                )?
-                reader_cache_buffered_pack(mut indexed, seq, take whole)
-                take extent
-            } else {
-                match take header {
-                    Ok(parsed) if parsed.class == Some(ListPack) => (),
-                    Ok(_) => {
-                        let _ = host.close(take opened)
-                        return Error(format.disk_fault(indexed.path, 0, Header))
-                    },
-                    Error(take problem) => {
-                        let _ = host.close(take opened)
-                        return Error(take problem)
-                    },
-                }
-                reader_return_open_pack(
+            },
+        }
+        if let Some((seq, take pack)) = replace(mut input.held, None) {
+            match take pack {
+                BufferedPack(
+                    buf: take whole,
+                ) => reader_cache_buffered_pack(mut indexed, seq, take whole),
+                OpenPack(
+                    file: take file,
+                    size,
+                    reads,
+                ) => reader_return_open_pack(
                     mut indexed,
                     seq,
-                    OpenPack(file: take opened, size, reads: 0),
-                )
-                reader_extent(
-                    d,
-                    mut indexed,
-                    seq,
-                    node.offset,
-                    CHECKPOINT_HEAD_WIDTH,
-                    node.digest,
-                    true,
-                )?
+                    OpenPack(file: take file, size, reads),
+                ),
             }
-            indexed.head = parse_checkpoint_head(raw, indexed.path, indexed.root)?
-            Ok(())
-        },
+        }
     }
+    Ok(())
 }
 
 pkg fn open_checkpoint_reader_for(
@@ -564,10 +511,7 @@ fn reader_node(
         check_node_place(held, shape, path, at.node, lower, expected)?
         return Ok(take held)
     }
-    let width: u64 = int.widen(at.node.width)
-    if width > CHECKPOINT_NODE_MAX {
-        return Error(format.disk_fault(path, at.node.offset, Malformed))
-    }
+    let width = index_width(at)?
     let raw = reader_extent(d, mut indexed, at.pack, at.node.offset, width, at.node.digest, true)?
     let node = arc.new(parse_index_node(shape, take raw, path, at.node, lower, expected)?)
     if let Ok(()) = map.try_reserve(mut indexed.nodes, 1) {
@@ -586,31 +530,17 @@ fn reader_index_row(
     root: page_layout.CheckpointRoot,
     key: u64,
 ) -> Result[Option[(Arc[pages.CheckpointCacheNode], u64)], store.Error] waits {
-    if root.pack == 0 {
-        return Ok(None)
-    }
-    let mut at = root
-    let mut lower = 0u64
-    let mut expected: Option[(u8, u64)] = None
-    loop limit 17 {
-        let node = reader_node(d, mut indexed, shape, at, lower, expected)?
-        let Some(row) = index_row_at(node, key, mut lower) else {
-            return Ok(None)
-        }
-        let upper: u64 = list.word_le(node.raw, row)
-        if node.level == 0 {
-            return Ok(
-                if upper == key {
-                    Some((take node, row))
-                } else {
-                    None
-                },
-            )
-        }
-        expected = Some((node.level - 1, upper))
-        at = checkpoint_ref(node.raw, row + 8)
-    }
-    Ok(None)
+    find_index_row(
+        root,
+        key,
+        scoped fn(
+            at: page_layout.CheckpointRoot,
+            lower: u64,
+            expected: Option[(u8, u64)],
+        ) -> Result[Arc[pages.CheckpointCacheNode], store.Error] waits {
+            reader_node(d, mut indexed, shape, at, lower, expected)
+        },
+    )
 }
 
 fn indexed_frame_row(
@@ -917,28 +847,6 @@ fn reader_extent(
     }
 }
 
-fn check_indexed_frame(
-    indexed: CheckpointFrame,
-    expected: page_layout.LocatedFrame,
-    class: u8,
-) -> Result[(), store.Error] {
-    let limit = if class == 1 || class == 4 {
-        BLOB_LIMIT
-    } else {
-        PAGE_LIMIT
-    }
-    if indexed.place != expected
-        || indexed.class != class
-        || class > 4
-        || expected.offset < 72
-        || expected.wire == 0
-        || expected.wire > expected.logical
-        || int.widen(expected.logical) > limit {
-        return Error(format.disk_fault(paged_pack_path(expected.pack)?, expected.offset, Malformed))
-    }
-    Ok(())
-}
-
 fn reader_read_frame(
     d: Dir,
     mut indexed: IndexedCheckpointReader,
@@ -946,7 +854,7 @@ fn reader_read_frame(
     expected: page_layout.LocatedFrame,
     class: u8,
 ) -> Result[Bytes, store.Error] waits {
-    check_indexed_frame(frame, expected, class)?
+    check_frame_row(paged_pack_path(expected.pack)?, frame, expected, class)?
     reader_extent(
         d,
         mut indexed,
@@ -1035,7 +943,7 @@ fn recovery_page_image_named(
         },
         IndexedCheckpoint(mut indexed) => {
             let frame = indexed_frame_row(d, mut indexed, place)?
-            check_indexed_frame(frame, place, 0)?
+            check_frame_row(path, frame, place, 0)?
             let width: u64 = int.widen(place.wire)
             let buffered: Option[Arc[Bytes]] = match map.get(indexed.packs, place.pack) {
                 Some(BufferedPack(buf: whole)) => Some(arc.share(whole)),

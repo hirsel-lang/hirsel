@@ -48,7 +48,6 @@ cold fn retry_inline_stopped(
     take call_in: txn.CallRun,
     mut revoked: bool,
     mut pin_session: manifest.CheckpointPinSession,
-    checkpoint_miss: bool,
 ) -> Result[RetryInlineOutcome, Error] waits {
     let mut call = take call_in
     match state.record.phase {
@@ -65,30 +64,29 @@ cold fn retry_inline_stopped(
                 Error(take problem) => Error(take problem),
             }
         },
-        AttemptLatched(AttemptHydrate) => {
+        AttemptLatched(AttemptMiss(HydrateCheckpoint)) => {
             manifest.flush_checkpoint_pin_session(mut pin_session)?
             hydrate_checkpoint_holders(mut db)?
             call.attempts -= 1
             Ok(RetryInlineContinue(take call))
         },
-        AttemptLatched(
-            LatchedTieredMiss(_) | LatchedCheckpointMiss(_),
-        ) => match handle_call_miss_in_session(
-            mut db,
-            i,
-            take state,
-            take call,
-            mut revoked,
-            mut pin_session,
-        )? {
-            MissRetried(take retry) => {
-                let mut next = take retry
-                if checkpoint_miss {
-                    next.attempts -= 1
-                }
-                Ok(RetryInlineContinue(take next))
-            },
-            MissParked(id) => Ok(RetryInlineParked(id)),
+        AttemptLatched(AttemptMiss(CheckpointDemand(miss))) => {
+            deliver_checkpoint_miss_in_session(
+                log_directory(db)?,
+                miss,
+                state.touched_bytes,
+                mut call.pins,
+                mut pin_session,
+            )?
+            call.attempts -= 1
+            Ok(RetryInlineContinue(take call))
+        },
+        AttemptLatched(AttemptMiss(PackDemand(miss))) => {
+            let source = miss.source
+            match handle_pack_miss(source, mut db, i, take state, take call, mut revoked)? {
+                MissRetried(take retry) => Ok(RetryInlineContinue(take retry)),
+                MissParked(id) => Ok(RetryInlineParked(id)),
+            }
         },
         _ => fail("store: expected a retryable attempt"),
     }
@@ -162,10 +160,6 @@ fn drive_inline_in_session[R, A](
             ) => return Ok(InlineDecided(Over(Refused(Allocation(problem))))),
             _ => (),
         }
-        let checkpoint_miss = match view state.record.phase {
-            AttemptLatched(LatchedCheckpointMiss(_)) => true,
-            _ => false,
-        }
         if let Some(offered) = remaining {
             count_rerun(mut db, offered - unused)
             remaining = Some(unused)
@@ -187,7 +181,6 @@ fn drive_inline_in_session[R, A](
             take call,
             mut revoked,
             mut pin_session,
-            checkpoint_miss,
         )? {
             RetryInlineContinue(take retry) => {
                 call = take retry
@@ -547,20 +540,11 @@ fn deliver_call_miss(
     mut pins: pager.TieredPins,
     mut pending: Option[(format.TieredTarget, Error)],
 ) -> Result[(), Error] waits {
-    if let AttemptLatched(LatchedCheckpointMiss(miss)) = view state.record.phase {
-        return deliver_checkpoint_miss(
-            log_directory(db)?,
-            miss,
-            state.touched_bytes,
-            mut pins,
-            store_read_cache(db),
-        )
-    }
     let requests: Option[View[pager.PagerPort]] = match pager.pager_requests(db.pager) {
         Some(pager) => Some(view pager),
         None => None,
     }
-    let AttemptLatched(LatchedTieredMiss(miss)) = view state.record.phase else {
+    let AttemptLatched(AttemptMiss(PackDemand(miss))) = view state.record.phase else {
         return Error(Missed)
     }
     let source = capture_page_source(requests, None, primary, bases, miss.source)?
@@ -1219,7 +1203,7 @@ fn look_with[R](
 fn checkpoint_demand_bytes(state: pager.TieredTouchSet) -> u64 {
     match view state.record.phase {
         AttemptLatched(
-            LatchedCheckpointMiss(miss),
+            AttemptMiss(CheckpointDemand(miss)),
         ) => int.saturating_add(
             state.touched_bytes,
             16 + format.tiered_frame_id(miss.target).logical,
@@ -1338,9 +1322,7 @@ fn look_with_session[R](
         if let (Some(load), Some(_)) = (view r.lazy_load, view snap.roots.collections.checkpoint) {
             pages.note_lazy_touch(load, checkpoint_demand_bytes(state))
         }
-        if let AttemptLatched(
-            LatchedTieredMiss(_) | LatchedCheckpointMiss(_) | AttemptHydrate,
-        ) = state.record.phase {
+        if let AttemptLatched(AttemptMiss(_)) = state.record.phase {
             if let Some(total) = steps {
                 remaining = Some(unused)
                 if unused == 0 {
@@ -1370,7 +1352,7 @@ fn look_with_session[R](
                 AttemptAllocation(problem),
             ) => return Ok(Refused(Allocation(problem), list.new())),
             AttemptLatched(AttemptFold(_)) => fail("store: a read attempt cannot wait for a fold"),
-            AttemptLatched(AttemptHydrate) => {
+            AttemptLatched(AttemptMiss(HydrateCheckpoint)) => {
                 if option.is_none(snap.roots.collections.checkpoint) {
                     fail("store: hydrate request without a checkpoint tree")
                 }
@@ -1387,7 +1369,7 @@ fn look_with_session[R](
                 )
                 continue
             },
-            AttemptLatched(LatchedCheckpointMiss(miss)) => {
+            AttemptLatched(AttemptMiss(CheckpointDemand(miss))) => {
                 if !real_tiered
                     && miss.domain == Collection
                     && miss.source == PrimarySource
@@ -1408,7 +1390,7 @@ fn look_with_session[R](
                     mut pin_session,
                 )?
             },
-            AttemptLatched(LatchedTieredMiss(miss)) => {
+            AttemptLatched(AttemptMiss(PackDemand(miss))) => {
                 let failed = format.tiered_frame_id(miss.target)
                 let Some(grant) = read.reader_grant(r.inner) else {
                     return Error(Missing("pin_bytes"))
@@ -1550,7 +1532,7 @@ fn look_attempt[E: inert, R](
             body(tx, env)
         },
         attempt,
-        pager.tiered_visible_single(pins),
+        SinglePins(view pins),
         faults,
         false,
     )

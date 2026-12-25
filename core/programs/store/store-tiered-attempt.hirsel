@@ -15,30 +15,24 @@ fn pin_bytes(budget: PinBudget) -> u64 {
     }
 }
 
-pkg type TieredSeek: send =
-    SeekOperation
-    | SeekKey(Bytes)
-    | SeekUpper
-    | SeekCheckpoint(pages.DirectoryTree, page_layout.Domain)
-
-pkg type TieredKey: send = OperationKey | ExplicitKey(Bytes) | UpperKey
+pkg type TieredSeek: send = SeekOperation | SeekKey(Bytes) | SeekUpper
 
 pkg type TieredValues: send = ValuesNone | ValuesAt | ValuesFrom
 
 pkg type TieredSource: key + shareable + send = PrimarySource | TailBase(u64)
 
 pkg type TieredRead: send {
-    key: TieredKey,
+    key: TieredSeek,
     values: TieredValues,
     descent: TieredDemandDescent
 }
 
-type AttemptRead: send =
+type ColdPageSource: send =
     ReadingTiered(TieredRead)
     | ReadingCheckpoint(pages.DirectoryTree, page_layout.Domain)
 
 type RunningAttempt: send {
-    read: AttemptRead,
+    read: ColdPageSource,
     gathering: bool
 }
 
@@ -74,11 +68,14 @@ pkg type CheckpointMiss: send {
     gather: GatherMode[CheckpointBatch]
 }
 
+pkg type ColdMiss: send =
+    PackDemand(TieredMiss)
+    | CheckpointDemand(CheckpointMiss)
+    | HydrateCheckpoint
+
 pkg type LatchedStop: send =
-    LatchedTieredMiss(TieredMiss)
-    | LatchedCheckpointMiss(CheckpointMiss)
+    AttemptMiss(ColdMiss)
     | AttemptFold(u32)
-    | AttemptHydrate
     | AttemptPinLimit(Capacity)
     | AttemptAllocation(Capacity)
 
@@ -109,12 +106,12 @@ pkg type TieredTouchSet: send {
     source: TieredSource
 }
 
-fn tiered_read(take key: TieredKey) -> AttemptRead {
+fn tiered_read(take key: TieredSeek) -> ColdPageSource {
     ReadingTiered(TieredRead(key: take key, values: ValuesNone, descent: PointDescent))
 }
 
 fn running_attempt() -> AttemptPhase {
-    AttemptRunning(RunningAttempt(read: tiered_read(OperationKey), gathering: false))
+    AttemptRunning(RunningAttempt(read: tiered_read(SeekOperation), gathering: false))
 }
 
 pkg fn tiered_attempt(budget: PinBudget, window: u64) -> core.Cell[TieredTouchSet] {
@@ -202,13 +199,13 @@ fn tiered_miss(
     let (take read, gathering) = match a.record.phase {
         AttemptRunning(
             mut running,
-        ) => (replace(mut running.read, tiered_read(OperationKey)), running.gathering),
+        ) => (replace(mut running.read, tiered_read(SeekOperation)), running.gathering),
         AttemptLatched(_) => return,
     }
-    let stop = match take read {
+    let miss = match take read {
         ReadingTiered(
             take current,
-        ) => LatchedTieredMiss(TieredMiss(
+        ) => PackDemand(TieredMiss(
             target: take target,
             source: a.source,
             read: take current,
@@ -223,7 +220,7 @@ fn tiered_miss(
         ReadingCheckpoint(
             take tree,
             domain,
-        ) => LatchedCheckpointMiss(CheckpointMiss(
+        ) => CheckpointDemand(CheckpointMiss(
             target: take target,
             source: a.source,
             tree: take tree,
@@ -236,7 +233,7 @@ fn tiered_miss(
             },
         )),
     }
-    a.record = AttemptRecord(phase: AttemptLatched(take stop), charge)
+    a.record = AttemptRecord(phase: AttemptLatched(AttemptMiss(take miss)), charge)
 }
 
 fn tiered_touch_entry(mut a: TieredTouchSet, take t: TieredTouch) -> bool {
@@ -294,10 +291,10 @@ fn tiered_touch_entry(mut a: TieredTouchSet, take t: TieredTouch) -> bool {
 
 fn tiered_gather_mark_full(mut phase: AttemptPhase) {
     match phase {
-        AttemptLatched(LatchedTieredMiss(mut m)) => {
+        AttemptLatched(AttemptMiss(PackDemand(mut m))) => {
             m.gather = GatherFull
         },
-        AttemptLatched(LatchedCheckpointMiss(mut m)) => {
+        AttemptLatched(AttemptMiss(CheckpointDemand(mut m))) => {
             m.gather = GatherFull
         },
         _ => (),
@@ -313,13 +310,13 @@ fn tiered_gather_touch(
     let first = !map.contains(a.stamps, stamp)
     let partition = pin_bytes(a.budget)
     let (source, limit) = match view a.record.phase {
-        AttemptLatched(LatchedTieredMiss(m)) => {
+        AttemptLatched(AttemptMiss(PackDemand(m))) => {
             let Gathering(_) = view m.gather else {
                 return false
             }
             (m.source, partition)
         },
-        AttemptLatched(LatchedCheckpointMiss(m)) => {
+        AttemptLatched(AttemptMiss(CheckpointDemand(m))) => {
             let Gathering(AtCheckpoint(window)) = view m.gather else {
                 return false
             }
@@ -353,7 +350,7 @@ fn tiered_gather_touch(
             return false
         }
     }
-    if let AttemptLatched(LatchedCheckpointMiss(mut m)) = a.record.phase {
+    if let AttemptLatched(AttemptMiss(CheckpointDemand(mut m))) = a.record.phase {
         if let Gathering(AtCheckpoint(FrameWindow(mut room, _))) = m.gather {
             room -= 1
         }
@@ -361,9 +358,9 @@ fn tiered_gather_touch(
     let hit = option.is_none(miss)
     if let Some(take target) = take miss {
         match a.record.phase {
-            AttemptLatched(LatchedTieredMiss(mut m)) => {
+            AttemptLatched(AttemptMiss(PackDemand(mut m))) => {
                 let (key, values) = match (view m.gather, view m.read.key) {
-                    (Gathering(FirstPath), ExplicitKey(key)) => (view key, view m.read.values),
+                    (Gathering(FirstPath), SeekKey(key)) => (view key, view m.read.values),
                     (Gathering(GatheringKey(key, values)), _) => (view key, view values),
                     _ => {
                         m.gather = GatherFull
@@ -379,7 +376,7 @@ fn tiered_gather_touch(
                     TieredPath(target: take target, key: clone(key), values: clone(values)),
                 )
             },
-            AttemptLatched(LatchedCheckpointMiss(mut m)) => {
+            AttemptLatched(AttemptMiss(CheckpointDemand(mut m))) => {
                 if let Error(_) = list.try_reserve(mut m.frames, 1) {
                     m.gather = GatherFull
                     return false
@@ -402,7 +399,7 @@ fn tiered_gather_entry(mut a: TieredTouchSet, take on: bool) {
         AttemptRunning(mut running) => {
             running.gathering = on
         },
-        AttemptLatched(LatchedTieredMiss(mut m)) => {
+        AttemptLatched(AttemptMiss(PackDemand(mut m))) => {
             if let GatherFull = view m.gather {
                 return
             }
@@ -412,7 +409,7 @@ fn tiered_gather_entry(mut a: TieredTouchSet, take on: bool) {
                 GatherOff
             }
         },
-        AttemptLatched(LatchedCheckpointMiss(mut m)) => {
+        AttemptLatched(AttemptMiss(CheckpointDemand(mut m))) => {
             if let GatherFull = view m.gather {
                 return
             }
@@ -433,7 +430,7 @@ fn tiered_gather_ahead_entry(mut a: TieredTouchSet, take nothing: ()) {
     let room = a.sibling_window
     let ahead = int.saturating_mul(room, CHECKPOINT_AHEAD_FRAME)
     let limit = order.min(pin_bytes(a.budget), int.saturating_add(a.touched_bytes, ahead))
-    if let AttemptLatched(LatchedCheckpointMiss(mut m)) = a.record.phase {
+    if let AttemptLatched(AttemptMiss(CheckpointDemand(mut m))) = a.record.phase {
         if let Gathering(_) = view m.gather {
             m.gather = Gathering(AtCheckpoint(FrameWindow(room, limit)))
         }
@@ -447,7 +444,9 @@ pkg fn tiered_gather_ahead(attempt: core.Cell[TieredTouchSet]) {
 fn tiered_checkpoint_missed_entry(mut a: TieredTouchSet, take nothing: ()) -> bool {
     tiered_settle(mut a)
     match view a.record.phase {
-        AttemptLatched(LatchedCheckpointMiss(CheckpointMiss(gather: GatherOff, ..))) => true,
+        AttemptLatched(
+            AttemptMiss(CheckpointDemand(CheckpointMiss(gather: GatherOff, ..))),
+        ) => true,
         _ => false,
     }
 }
@@ -487,8 +486,10 @@ fn tiered_blocked_entry(mut a: TieredTouchSet, take nothing: ()) -> bool {
     tiered_settle(mut a)
     match view a.record.phase {
         AttemptRunning(_) => false,
-        AttemptLatched(LatchedTieredMiss(TieredMiss(gather: Gathering(_), ..))) => false,
-        AttemptLatched(LatchedCheckpointMiss(CheckpointMiss(gather: Gathering(_), ..))) => false,
+        AttemptLatched(AttemptMiss(PackDemand(TieredMiss(gather: Gathering(_), ..)))) => false,
+        AttemptLatched(
+            AttemptMiss(CheckpointDemand(CheckpointMiss(gather: Gathering(_), ..))),
+        ) => false,
         AttemptLatched(_) => true,
     }
 }
@@ -538,39 +539,38 @@ fn tiered_latch(attempt: core.Cell[TieredTouchSet], take stop: LatchedStop) {
     cell.with(attempt, take stop, tiered_latch_entry)
 }
 
-pkg fn tiered_request_hydrate(attempt: core.Cell[TieredTouchSet]) {
-    tiered_latch(attempt, AttemptHydrate)
+pkg fn request_checkpoint_hydration(attempt: core.Cell[TieredTouchSet]) {
+    tiered_latch(attempt, AttemptMiss(HydrateCheckpoint))
 }
 
-fn tiered_seek_entry(mut a: TieredTouchSet, take seek: TieredSeek) {
+fn cold_seek_entry(mut a: TieredTouchSet, take source: ColdPageSource) {
     tiered_settle(mut a)
     match a.record.phase {
         AttemptRunning(mut running) => {
-            running.read = match take seek {
-                SeekOperation => tiered_read(OperationKey),
-                SeekKey(take key) => tiered_read(ExplicitKey(take key)),
-                SeekUpper => tiered_read(UpperKey),
-                SeekCheckpoint(take tree, domain) => ReadingCheckpoint(take tree, domain),
-            }
+            running.read = take source
         },
-        AttemptLatched(LatchedTieredMiss(mut m)) => {
+        AttemptLatched(AttemptMiss(PackDemand(mut m))) => {
             if let Gathering(_) = view m.gather {
-                m.gather = match take seek {
-                    SeekKey(take key) => Gathering(GatheringKey(take key, ValuesNone)),
-                    SeekOperation | SeekUpper => Gathering(AwaitKey),
-                    SeekCheckpoint(_, _) => GatherFull,
+                m.gather = match take source {
+                    ReadingTiered(
+                        TieredRead(key: SeekKey(take key), ..),
+                    ) => Gathering(GatheringKey(take key, ValuesNone)),
+                    ReadingTiered(_) => Gathering(AwaitKey),
+                    ReadingCheckpoint(_, _) => GatherFull,
                 }
             }
         },
-        AttemptLatched(LatchedCheckpointMiss(mut m)) => {
+        AttemptLatched(AttemptMiss(CheckpointDemand(mut m))) => {
             let window = match m.gather {
                 Gathering(AtCheckpoint(window)) => window,
                 Gathering(BetweenCheckpoints(window)) => window,
                 _ => return,
             }
-            m.gather = match seek {
-                SeekOperation => Gathering(BetweenCheckpoints(window)),
-                SeekCheckpoint(
+            m.gather = match source {
+                ReadingTiered(
+                    TieredRead(key: SeekOperation, ..),
+                ) => Gathering(BetweenCheckpoints(window)),
+                ReadingCheckpoint(
                     tree,
                     domain,
                 ) if tree.index == m.tree.index
@@ -583,7 +583,27 @@ fn tiered_seek_entry(mut a: TieredTouchSet, take seek: TieredSeek) {
 }
 
 pkg fn tiered_seek(attempt: core.Cell[TieredTouchSet], take seek: TieredSeek) {
-    cell.with(attempt, take seek, tiered_seek_entry)
+    cell.with(attempt, tiered_read(take seek), cold_seek_entry)
+}
+
+pkg fn checkpoint_seek(
+    attempt: core.Cell[TieredTouchSet],
+    tree: pages.DirectoryTree,
+    domain: page_layout.Domain,
+) {
+    cell.with(attempt, ReadingCheckpoint(clone(tree), domain), cold_seek_entry)
+}
+
+pkg fn tiered_result(
+    state: TieredTouchSet,
+) -> Result[Option[View[TieredMiss]], store.Error] in state {
+    match view state.record.phase {
+        AttemptRunning(_) => Ok(None),
+        AttemptLatched(AttemptMiss(PackDemand(miss))) => Ok(Some(view miss)),
+        AttemptLatched(AttemptPinLimit(problem)) => Error(Full(Cache(problem))),
+        AttemptLatched(AttemptAllocation(problem)) => Error(Full(Allocation(problem))),
+        AttemptLatched(_) => Error(Missed),
+    }
 }
 
 fn tiered_values_entry(mut a: TieredTouchSet, take values: TieredValues) {
@@ -594,7 +614,7 @@ fn tiered_values_entry(mut a: TieredTouchSet, take values: TieredValues) {
                 current.values = take values
             }
         },
-        AttemptLatched(LatchedTieredMiss(mut m)) => {
+        AttemptLatched(AttemptMiss(PackDemand(mut m))) => {
             if let Gathering(GatheringKey(_, mut reading)) = m.gather {
                 reading = take values
             }
@@ -635,7 +655,7 @@ fn tiered_missed_page_entry(
     take nothing: (),
 ) -> Option[(page_layout.PagePtr, TieredDemandDescent)] {
     tiered_settle(mut a)
-    let AttemptLatched(LatchedTieredMiss(m)) = view a.record.phase else {
+    let AttemptLatched(AttemptMiss(PackDemand(m))) = view a.record.phase else {
         return None
     }
     match view m.target {
@@ -652,7 +672,7 @@ fn tiered_missed_page(
 
 fn tiered_siblings_entry(mut a: TieredTouchSet, take found: List[format.TieredTarget]) {
     tiered_settle(mut a)
-    if let AttemptLatched(LatchedTieredMiss(mut m)) = a.record.phase {
+    if let AttemptLatched(AttemptMiss(PackDemand(mut m))) = a.record.phase {
         m.siblings = take found
     }
 }
@@ -666,14 +686,6 @@ fn tiered_set_siblings(attempt: core.Cell[TieredTouchSet], take found: List[form
 // A hit still charges the touch before checking the edge, so a pin-limit
 // refusal precedes Corrupt. Only a miss needs an owned demand target.
 pkg fn tiered_resolve_cold(
-    attempt: core.Cell[TieredTouchSet],
-    visible: PinFrames,
-    target: format.TieredTarget,
-) -> Result[Option[View[Arc[format.TieredFrame]]], store.Error] in visible {
-    tiered_resolve_cold_visible(attempt, SinglePins(view visible), target)
-}
-
-pkg fn tiered_resolve_cold_visible(
     attempt: core.Cell[TieredTouchSet],
     visible: TieredVisible,
     target: format.TieredTarget,
@@ -716,7 +728,7 @@ fn tiered_pinned_page(
     ptr: page_layout.PagePtr,
     expected_level: Option[u8],
 ) -> Result[View[Arc[page_layout.Page]], store.Error] in visible {
-    let frame = tiered_resolve_cold_visible(attempt, visible, TieredPage(ptr))? ?=> |_| Missed
+    let frame = tiered_resolve_cold(attempt, visible, TieredPage(ptr))? ?=> |_| Missed
     let TieredImage(page) = view frame.payload else {
         fail("store: verified PAGE has no image")
     }
@@ -733,15 +745,6 @@ fn tiered_pinned_page(
 }
 
 pkg fn tiered_point_page(
-    attempt: core.Cell[TieredTouchSet],
-    visible: PinFrames,
-    edge: page_layout.Slot,
-    expected_level: Option[u8],
-) -> Result[Arc[page_layout.Page], store.Error] {
-    tiered_point_page_visible(attempt, SinglePins(view visible), edge, expected_level)
-}
-
-pkg fn tiered_point_page_visible(
     attempt: core.Cell[TieredTouchSet],
     visible: TieredVisible,
     edge: page_layout.Slot,
@@ -776,18 +779,10 @@ fn tiered_touch_hot_blob(
 
 pkg fn tiered_pinned_blob(
     attempt: core.Cell[TieredTouchSet],
-    visible: PinFrames,
-    ptr: page_layout.BlobRef,
-) -> Result[View[Arc[Bytes]], store.Error] in visible {
-    tiered_pinned_blob_visible(attempt, SinglePins(view visible), ptr)
-}
-
-pkg fn tiered_pinned_blob_visible(
-    attempt: core.Cell[TieredTouchSet],
     visible: TieredVisible,
     ptr: page_layout.BlobRef,
 ) -> Result[View[Arc[Bytes]], store.Error] in visible {
-    let frame = tiered_resolve_cold_visible(attempt, visible, TieredBlob(ptr))? ?=> |_| Missed
+    let frame = tiered_resolve_cold(attempt, visible, TieredBlob(ptr))? ?=> |_| Missed
     let TieredValue(contents) = view frame.payload else {
         fail("store: verified BLOB has no value")
     }
@@ -815,7 +810,7 @@ fn tiered_point_value(
             Ok(arc.share(contents))
         },
         ColdBlob(ptr) => {
-            let contents = tiered_pinned_blob_visible(attempt, visible, ptr)?
+            let contents = tiered_pinned_blob(attempt, visible, ptr)?
             Ok(arc.share(contents))
         },
     }
@@ -828,7 +823,7 @@ pkg fn tiered_point_path(
     expected_level: Option[u8],
     key: Bytes,
 ) -> Result[Option[Arc[Bytes]], store.Error] {
-    let page = tiered_point_page(attempt, visible, edge, expected_level)?
+    let page = tiered_point_page(attempt, SinglePins(view visible), edge, expected_level)?
     let image = page_layout.image_of(page)
     if let Some(slot) = page_layout.descend(image, key) {
         let Some(child_edge) = page_layout.child_slot(page, slot) else {
@@ -876,7 +871,7 @@ fn tiered_plan_path(
     let edge = option.unwrap(page_layout.child_slot(page, slot))
     // The parent is held, so in the plan's batch a missed child still lets
     // its siblings join the demand before the path stops.
-    let child = tiered_point_page(attempt, visible, edge, child_level)
+    let child = tiered_point_page(attempt, SinglePins(view visible), edge, child_level)
     if slot != 0 {
         let left = option.unwrap(page_layout.child_slot(page, slot - 1))
         tiered_plan_sibling(attempt, visible, left, child_level)?
@@ -895,7 +890,7 @@ fn tiered_plan_sibling(
     edge: page_layout.Slot,
     level: Option[u8],
 ) -> Result[(), store.Error] {
-    match tiered_point_page(attempt, visible, edge, level) {
+    match tiered_point_page(attempt, SinglePins(view visible), edge, level) {
         Ok(_) => Ok(()),
         Error(Missed) if !tiered_blocked(attempt) => Ok(()),
         Error(take problem) => Error(take problem),
@@ -926,7 +921,7 @@ pkg fn tiered_plan_prior(
         return Error(Stale(collection))
     }
     let key = list.slice(logical, 4, list.len(logical))
-    let origin = tiered_point_page(attempt, visible, edge, None)?
+    let origin = tiered_point_page(attempt, SinglePins(view visible), edge, None)?
     let leaf = tiered_plan_path(attempt, visible, origin, key)?
     if pages.collection_descriptor(descriptor).kind == LogCollection {
         return Ok(0u32)
@@ -940,7 +935,7 @@ fn tiered_edit_page(
     ptr: page_layout.PagePtr,
     mut failure: Option[store.Error],
 ) -> Result[Arc[page_layout.Page], page_layout.Error] {
-    match tiered_point_page(attempt, visible, ColdPage(ptr), None) {
+    match tiered_point_page(attempt, SinglePins(view visible), ColdPage(ptr), None) {
         Ok(take loaded) => Ok(take loaded),
         Error(take problem) => {
             failure = Some(take problem)
@@ -970,7 +965,7 @@ pkg fn stage_tiered_row(
         HotPage(
             page,
         ) if page_layout.stamp(page_layout.image_of(page)) >= private_from => arc.share(page),
-        _ => tiered_point_page(attempt, visible, base, None)?,
+        _ => tiered_point_page(attempt, SinglePins(view visible), base, None)?,
     }
     let mut following_stamp = next_stamp
     let mut failure: Option[store.Error] = None
@@ -1046,7 +1041,7 @@ pkg fn stage_tiered_trim(
     if floor >= limits.next {
         return Ok((arc.share(empty_root), before))
     }
-    let working = tiered_point_page(attempt, visible, base, None)?
+    let working = tiered_point_page(attempt, SinglePins(view visible), base, None)?
     let mut following_stamp = next_stamp
     let mut failure: Option[store.Error] = None
     let clipped = page_layout.cut_before_resolved(
@@ -1146,7 +1141,7 @@ fn tiered_point_bytes_at(
                 tiered_touch_hot_blob(attempt, reference, contents)?
                 view contents
             },
-            ColdBlob(ptr) => tiered_pinned_blob_visible(attempt, root.pins, ptr)?,
+            ColdBlob(ptr) => tiered_pinned_blob(attempt, root.pins, ptr)?,
         }
         return Ok(Some(view bytes_view))
     }
