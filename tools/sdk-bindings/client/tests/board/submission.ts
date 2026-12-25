@@ -11,7 +11,6 @@ test('a seed claim one byte short reports OutOfBytes and the allocation instead 
   class ShortGrant extends Loopback {
     override stream(key: string) {
       const stream = super.stream(key);
-      // Replay the first queue decision from Store's ordered_first_claim_fits_attempt.
       stream.through = 0n;
       stream.replies.set(0n, {tag: 'Failed', value: {tag: 'OutOfBytes', value: {requested: 552n, available: 551n}}});
       return stream;

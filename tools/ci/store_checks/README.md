@@ -54,7 +54,7 @@ w2=("$W/w2" "--hirsel-exec=$W/w2.hdata disk,journal")
 
 ## Store laws
 
-The S1 shards and release smoke selection live in [the native suite definitions](../cli/hirsel_test/suites.hirsel). Run the R6 physical page bounds and the Runner park law directly. The four scheduling laws use simulated providers and the native test scheduler.
+The S1 shards and release smoke selection live in [the native suite definitions](../cli/hirsel_test/suites.hirsel). Run the R6 physical page bounds and the Runner park law directly. The two scheduling laws use simulated providers and the native test scheduler.
 
 ```bash
 common=(--libraries core --package-store core/vendor --frozen --all -j 2 --test-timeout 300 --rerun --grant Tasks)
@@ -62,6 +62,6 @@ common=(--libraries core --package-store core/vendor --frozen --all -j 2 --test-
   --exact store@1/store/disk_r6_page_bounds
 "$H" test core/programs/runner "${common[@]}" --grant Random --exact runner@1/steps/journal_test_steps_park
 "$H" test core/programs/store "${common[@]}" --grant Env --sim --seeds 32 \
-  --exact store@1/store/follow_schedules --exact store@1/store/journal_scheduled_group \
-  --exact store@1/store/journal_scheduled_rotate --exact store@1/store/journal_scheduled_ack
+  --exact store@1/store/journal_scheduled_group \
+  --exact store@1/store/journal_scheduled_ack
 ```

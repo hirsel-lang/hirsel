@@ -93,7 +93,7 @@ SEED_OVERRIDES = {
     'runner@1/runner_calls/law_calls_refusals': 2,
     'runner@1/runner_calls/law_calls_session_charge': 2,
 }
-TRACE_FLOORS = {'store@1/store/bucket_test_m2_register_fence': 2}
+TRACE_FLOORS = {'store@1/store/bucket_test_m2_link_recovery': 2}
 PROBE_MARKER = re.compile(r'^\s*// vopr probe(?: (rare))?\s*$')
 PROBE_CALL = re.compile(r'^\s*let _ = std\.prop\.sometimes\(("(?:[^"\\]|\\.)+"),')
 

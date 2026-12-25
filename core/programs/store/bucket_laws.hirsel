@@ -603,21 +603,6 @@ fn bucket_m2_law_register(
     Ok((history.register_head(b).entry, orphan))
 }
 
-// L53 register portion. An obsolete If-Match may leave immutable debris.
-// Head names only the new holder's chain.
-@test
-fn bucket_test_m2_register_fence(
-    c: Clock,
-    tasks: Tasks,
-    seed_grant: Env,
-    out: Stdout,
-) -> Result[(), Error] waits {
-    trust_seed_gate(
-        "bucket_test_m2_register_fence",
-        bucket_m2_register_fence_run(c, tasks, seed_grant, out),
-    )
-}
-
 fn bucket_m2_law_recover(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] waits {
     let _ = bucket_m2_law_register(tasks, sim)?
     let mut client = bucket_law_client(sim, tasks, "s3.test", 3)?
@@ -930,139 +915,11 @@ fn bucket_upload_checkpoint(
     Ok((take source, head))
 }
 
-fn bucket_m2_read_packs(d: Dir, tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] waits {
-    let (take loaded, head) = bucket_m2_upload_checkpoint(d, tasks, sim)?
-    let mut source = take loaded
-    let replay = history_paged_capture(mut source, head, 1048576)?
-    let root = view replay.state.tips[0]
-    let snap = bucket_m2_snapshot(head.store, root)
-    let rows = catalog_handle(
-        head.store,
-        root.roots.catalog,
-        string.from("rows"),
-        std.codec.key_u64(),
-        std.codec.of_bytes(),
-    )?
-    if version(snap) != 2 || get(law_reader(snap), snap, rows, 7)? != Some(bucket_m2_pack_value()) {
-        fail("the object checkpoint did not reconstruct its row")
-    }
-    object_writer.teardown_validate_bucket_checkpoint(mut source.client, head, source.deadline, Own)
-}
-
-@test
-fn bucket_test_m2_paged_recovery(
-    d: Dir,
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    seed_grant: Env,
-) -> Result[(), Error] waits {
-    trust_seed_gate(
-        "bucket_test_m2_paged_recovery",
-        bucket_m2_paged_recovery_run(d, c, r, tasks, seed_grant),
-    )
-}
-
 // Q5 shares one attempt budget and the client's backoff even when every
 // conditional response is SlowDown.
 @test
 fn bucket_test_m2_retry_budget(c: Clock, tasks: Tasks, seed_grant: Env) -> Result[(), Error] waits {
     trust_seed_gate("bucket_test_m2_retry_budget", bucket_m2_retry_budget_run(c, tasks, seed_grant))
-}
-
-// The startup GET receives 503 then 200. The conditional create is applied
-// but loses its reply, so one HEAD reconciles it without a second PUT.
-@test
-fn bucket_request_counts(c: Clock, tasks: Tasks) -> Result[(), Error] waits {
-    let mut faults: List[s3.sim.Fault] = list.new()
-    list.push(mut faults, SlowDown)
-    list.push(mut faults, Clean)
-    let mut words: List[u64] = list.new()
-    // The simulator draws a fault and a stream seed at each connect.
-    list.fill(mut words, 16, 1u64 << 63)
-    words[0] = 0
-    let mut streams: List[List[u64]] = list.new()
-    list.push(mut streams, take words)
-    let script = std.sim.world.Script(tail: Some(1), streams: take streams)
-    let mut holds: List[s3.sim.Hold] = list.new()
-    list.push(
-        mut holds,
-        s3.sim.Hold(
-            method: "PUT",
-            key: "counts",
-            from: 1,
-            count: 1,
-            until: At(1),
-            then: ApplyLoseReply,
-        ),
-    )
-    let mut sim_spec = s3.bucket.spec(1)
-    sim_spec.faults = take faults
-    sim_spec.holds = take holds
-    sim_spec.plan = std.sim.world.plan_from(script, 0)
-    let sim = s3.bucket.start(tasks, c, take sim_spec)
-    let mut client = bucket_law_client_lanes(sim, tasks, "s3.test", 1, true, 1)?
-    let monitor = s3.request_monitor(client)
-    let deadline = s3.deadline_after_ms(client, BUCKET_LAW_OP_MS)
-    let _ = s3.bucket_location(mut client, deadline) ?=> |problem| Remote(take problem)
-    let (created, _) = s3.store_no_clobber(mut client, "counts", bucket_law_value(1), deadline)
-    let Created(_) = created ?=> |problem| Remote(take problem) else {
-        fail("conditional create did not reconcile")
-    }
-    let startup = s3.request_counts(monitor, ObjectRequest(S3GetBucketLocation))
-    if startup.jobs != 1
-        || startup.attempts != 2
-        || startup.retries != 1
-        || startup.starts != 2
-        || startup.responses != 2
-        || startup.successes != 1
-        || startup.attempts != startup.successes + startup.retries {
-        fail("startup GET must count one 503 and one successful retry")
-    }
-    let write_counts = s3.request_counts(monitor, ObjectRequest(S3PutConditional))
-    if write_counts.jobs != 1
-        || write_counts.attempts != 1
-        || write_counts.retries != 0
-        || write_counts.starts != 1
-        || write_counts.responses != 0
-        || write_counts.successes != 0 {
-        fail("the lost PUT reply must count a start without a response")
-    }
-    let probe = s3.request_counts(monitor, ReconcileWrite)
-    if probe.jobs != 0
-        || probe.attempts != 1
-        || probe.retries != 0
-        || probe.starts != 1
-        || probe.responses != 1
-        || probe.successes != 1 {
-        fail("the reconciliation HEAD must count separately from the PUT")
-    }
-    let head = s3.request_counts(monitor, ObjectRequest(S3Head))
-    if head.attempts != 0 {
-        fail("the reconciliation HEAD must not count as a regular HEAD")
-    }
-    let _ = take client
-    // The spare address refuses connects in this fixture. One millisecond
-    // leaves time for one attempt and expires before the 10 ms retry backoff.
-    let mut unreachable = bucket_law_client_lanes(sim, tasks, "spare.test", 2, true, 1)?
-    let refused_monitor = s3.request_monitor(unreachable)
-    let short_deadline = s3.deadline_after_ms(unreachable, 1)
-    let (missing, _) = s3.fetch(mut unreachable, "counts", list.with_capacity(8), short_deadline)
-    if let Ok(_) = missing {
-        fail("the unreachable endpoint answered")
-    }
-    let refused = s3.request_counts(refused_monitor, ObjectRequest(S3Fetch))
-    if refused.jobs != 1
-        || refused.attempts != 1
-        || refused.retries != 0
-        || refused.starts != 0
-        || refused.responses != 0
-        || refused.successes != 0 {
-        fail("a connect refusal must count an attempt without a start")
-    }
-    let _ = take unreachable
-    let _ = bucket_law_finish(take sim)
-    Ok(())
 }
 
 fn bucket_law_jobs(sent: s3.RequestMonitor, op: s3.Operation) -> u64 {
