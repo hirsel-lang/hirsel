@@ -361,26 +361,27 @@ fn write_draft(d: Dir, out: String, b: assembly.Baseline) -> Result[String, Stri
 }
 
 /// Finds the file with the name `sha256` where a proof is, up to a limit.
-pub type Near = scoped fn(String, u64) -> Result[Option[Bytes], String] waits
+pub type Near = scoped fn(String, u64) -> Result[Option[Bytes], recheck.Failure] waits
 
 /// The files of the parts that only one proof has, by name.
 pub type OwnParts = List[(String, Bytes)]
 
 // The file at `path`, or None when there is none.
-fn held_file(path: String, limit: u64) -> Result[Option[Bytes], String] waits {
+fn held_file(path: String, limit: u64) -> Result[Option[Bytes], recheck.Failure] waits {
     let Some((parent, leaf)) = compiler_flags_core.split_parent_leaf(clone(path)) else {
-        return Error("cannot read \(path)")
+        return Error(unjudged(path, "cannot read the file"))
     }
     let mut data: Bytes = []
     let read = match driver_call.open_readonly_dir(parent) {
         Ok((dir, _, _)) => std.file.read_bounded(dir, mut data, leaf, limit),
         Error(NotFound) => return Ok(None),
-        Error(_) => return Error("cannot read \(path)"),
+        Error(_) => return Error(unjudged(path, "cannot read the directory")),
     }
     match read {
         Ok(()) => Ok(Some(take data)),
         Error(ReadError(Io(NotFound))) => Ok(None),
-        Error(_) => Error("cannot read \(path)"),
+        Error(TooLarge(_)) => Error(recheck.failed("\(path): exceeds \(limit) bytes")),
+        Error(_) => Error(unjudged(path, "cannot read the file")),
     }
 }
 
@@ -393,17 +394,24 @@ fn beside(path: String, name: String) -> String {
 }
 
 /// Reads the file `path` of a proof in the working directory or anywhere else.
-pub fn proof_file(d: Dir, path: String) -> Result[Bytes, String] waits {
-    compiler_flags_cli.read_any_file(d, path, source_review_core.MAX_PROOF_FILE_BYTES)
+pub fn proof_file(path: String) -> Result[Bytes, recheck.Failure] waits {
+    let Some(take raw) = held_file(path, source_review_core.MAX_PROOF_FILE_BYTES)? else {
+        return Error(unjudged(path, "the proof file is missing"))
+    }
+    Ok(take raw)
 }
 
 /// Finds the parts of the proof at `path` in its directory.
-pub fn near_proof(path: String, name: String, limit: u64) -> Result[Option[Bytes], String] waits {
+pub fn near_proof(
+    path: String,
+    name: String,
+    limit: u64,
+) -> Result[Option[Bytes], recheck.Failure] waits {
     held_file(beside(path, name), limit)
 }
 
 // The shared part `sha256` in the user's cache.
-fn stored(sha256: String, limit: u64) -> Result[Option[Bytes], String] waits {
+fn stored(sha256: String, limit: u64) -> Result[Option[Bytes], recheck.Failure] waits {
     let Ok(path) = store_path(sha256) else {
         return Ok(None)
     }
@@ -430,18 +438,20 @@ fn listed(raw: Bytes) -> Result[List[source_review_core.ProofPart], String] {
 
 // Puts together the export that `parts` are of.
 fn export_of(
-    parts: List[source_review_core.ProofPart],
+    path: String,
+    raw: Bytes,
     near: Near,
-) -> Result[(Bytes, OwnParts), String] waits {
+) -> Result[(Bytes, OwnParts), recheck.Failure] waits {
+    let parts = listed(raw) ?=> |why| recheck.failed("\(path): \(why)")
     let mut export: Bytes = []
     let mut own: OwnParts = []
     for part in parts {
         let limit = source_review_core.packed_limit(part)
         let mut from = "beside it"
-        let mut found = near(part.sha256, limit)?
+        let mut found = near(part.sha256, limit) ?=> |f| at_proof(path, f)
         if found == None && part.shared {
             from = "in the cache"
-            found = stored(part.sha256, limit)?
+            found = stored(part.sha256, limit) ?=> |f| at_proof(path, f)
         }
         let advice = "`hirsel optimize fetch` gets it from a place that has it"
         let Some(take file) = found else {
@@ -450,43 +460,44 @@ fn export_of(
             } else {
                 "its part \(part.sha256) is not beside it"
             }
-            return Error("\(missing); \(advice)")
+            return Error(unjudged(path, "\(missing); \(advice)"))
         }
         if !source_review_core.unpack_part(mut export, part, file) {
-            return Error("the file \(part.sha256) \(from) is damaged; \(advice)")
+            return Error(recheck.failed(
+                "\(path): the file \(part.sha256) \(from) is damaged; \(advice)",
+            ))
         }
         if !part.shared {
             list.push(mut own, (clone(part.sha256), take file))
-        } else if from == "beside it" && stored(part.sha256, limit) == Ok(None) {
+        } else if from == "beside it" {
             // A review keeps the proof without this file, and has to find it again.
-            let _ = store(part.sha256, file)
+            if let Ok(None) = stored(part.sha256, limit) {
+                let _ = store(part.sha256, file)
+            }
         }
     }
     Ok((take export, take own))
 }
 
-/// A proof that was read, and not checked. `said` is what it claims, or why it claims nothing.
+/// A proof that was read, and not checked. `said` is what it claims.
 pub type HeldProof {
     path: String,
     sha256: String,
     raw: Bytes,
     own: OwnParts,
-    said: Result[recheck.Implemented, String],
+    said: recheck.Implemented,
 }
 
-/// Reads the proof `raw` with its parts, to see what it is about. A failure has status 3.
+/// Reads the proof `raw` with its parts, to see what it is about.
 pub fn held_proof(
     path: String,
     raw: Bytes,
     near: Near,
 ) -> Result[HeldProof, recheck.Failure] waits {
+    let (take export, take own) = export_of(path, raw, near)?
     let registry = recheck.installed_registry() ?=> |why| unjudged(path, why)
-    let parts = listed(raw) ?=> |why| unjudged(path, why)
-    let (take export, take own) = export_of(parts, near) ?=> |why| unjudged(path, why)
-    let said = match recheck.implemented(export, recheck.ADMISSION.bytes, registry.axioms) {
-        Ok(take said) => Ok(take said),
-        Error(why) => Error("\(path): \(why)"),
-    }
+    let said = recheck.implemented(export, recheck.ADMISSION.bytes, registry.axioms)
+        ?=> |why| recheck.failed("\(path): \(why)")
     Ok(HeldProof(
         path: clone(path),
         sha256: assembly.digest(raw),
@@ -497,8 +508,12 @@ pub fn held_proof(
 }
 
 // Nothing was found out about the proof.
-fn unjudged(path: String, why: String) -> recheck.Failure {
+pub fn unjudged(path: String, why: String) -> recheck.Failure {
     recheck.Failure(status: 3, reason: "\(path): \(why)")
+}
+
+fn at_proof(path: String, f: recheck.Failure) -> recheck.Failure {
+    recheck.Failure(status: f.status, reason: "\(path): \(f.reason)")
 }
 
 /// The only way to a theorem: applies the proof `raw` to the function `now`, and has Doppio
@@ -511,10 +526,10 @@ pub fn admit(
     raw: Bytes,
     near: Near,
     now: assembly.Subject,
+    code: Bytes,
 ) -> Result[compiler_flags_core.ProvedCode, recheck.Failure] waits {
+    let (take whole, _) = export_of(path, raw, near)?
     let registry = recheck.installed_registry() ?=> |why| unjudged(path, why)
-    let parts = listed(raw) ?=> |why| unjudged(path, why)
-    let (take whole, _) = export_of(parts, near) ?=> |why| unjudged(path, why)
     let mut export = take whole
     let definition = recheck.Definition(
         function: clone(now.function),
@@ -524,6 +539,9 @@ pub fn admit(
     )
     let shown = recheck.applied(mut export, recheck.ADMISSION.bytes, registry.axioms, definition)
         ?=> |why| recheck.failed("\(path): \(why)")
+    if shown.code != code {
+        return Error(recheck.failed("\(path): the proof is about other code for `\(now.function)`"))
+    }
     let checker = result.unwrap(std.hex.decode_string(registry.checker))
     recheck.run_checker(d, launcher, checker, ".", export)
         ?=> |f| recheck.Failure(
@@ -599,20 +617,20 @@ pub fn check_proofs(
     commands: List[table.Command],
     mut request: parse.Request,
 ) -> Result[(), render.Output] waits {
-    let mut plan = option.unwrap(clone(request.native))
+    let Some(plan) = view request.native else {
+        return Ok(())
+    }
     let Some(SelectAssembly(files: files, proofs: proofs)) = view plan.assembly else {
         return Ok(())
     }
-    if list.is_empty(proofs) {
-        return Ok(())
-    }
+    let json = given_json(commands, request)
     let no = scoped fn(why: String) -> render.Output {
         unread(commands, request, why)
     }
     let selections = driver_call.parsed_selections(files) ?=> |why| no(why)
     let mut given: List[(String, String, Bytes)] = []
     for p in proofs {
-        let raw = proof_file(d, p.path) ?=> |why| no(why)
+        let raw = proof_file(p.path) ?=> |f| failed("build", "execute", json, f)
         let sha256 = assembly.digest(raw)
         let mut rests = false
         for s in selections {
@@ -625,31 +643,54 @@ pub fn check_proofs(
         }
         list.push(mut given, (clone(p.path), take sha256, take raw))
     }
+    for i in 0u64 .. list.len(selections) {
+        let Proved(proof: proof, ..) = view selections[i].implementation else {
+            continue
+        }
+        if !list.any(
+            given,
+            scoped fn(p: (String, String, Bytes)) -> bool {
+                p.1 == proof
+            },
+        ) {
+            let f = unjudged(
+                files[i].0, "its proof was not given. That is the file with SHA-256 \(proof)",
+            )
+            return Error(failed("build", "execute", json, f))
+        }
+    }
+    if list.is_empty(given) {
+        return Ok(())
+    }
     let mut checked: List[compiler_flags_core.ProvedCode] = []
     for (at, now) in described(d, t, launcher, commands, request, files, false)? {
-        let Proved(proof: proof, ..) = view selections[at].implementation else {
+        let Proved(proof: proof, code: code) = view selections[at].implementation else {
             continue
         }
         for (path, sha256, raw) in given {
-            if sha256 != proof || admits(checked, sha256, now) {
+            if sha256 != proof || admits(checked, sha256, now, code) {
                 continue
             }
-            let near = scoped fn(name: String, limit: u64) -> Result[Option[Bytes], String] waits {
+            let near = scoped fn(
+                name: String,
+                limit: u64,
+            ) -> Result[Option[Bytes], recheck.Failure] waits {
                 near_proof(path, name, limit)
             }
             list.push(
                 mut checked,
-                admit(d, launcher, path, raw, near, now)
-                    ?=> |f| failed("build", "execute", given_json(commands, request), f),
+                admit(d, launcher, path, raw, near, now, code)
+                    ?=> |f| failed("build", "execute", json, f),
             )
         }
     }
-    plan
+    let mut updated = clone(plan)
+    updated
         .assembly = Some(compiler_flags_core.SelectAssembly(
         files: clone(files),
         proofs: take checked,
     ))
-    request.native = Some(take plan)
+    request.native = Some(take updated)
     Ok(())
 }
 
@@ -658,9 +699,10 @@ pub fn admits(
     checked: List[compiler_flags_core.ProvedCode],
     sha256: String,
     now: assembly.Subject,
+    code: Bytes,
 ) -> bool {
     for p in checked {
-        if p.sha256 == sha256 && driver_call.theorem_of(p).subject == now {
+        if p.sha256 == sha256 && p.code == code && driver_call.theorem_of(p).subject == now {
             return true
         }
     }
@@ -689,13 +731,20 @@ type Judged {
     ground: Option[assembly.Ground]
 }
 
+fn edited(draft: Draft) -> Result[(assembly.Implementation, Bytes), String] {
+    let asked = assembly.propose(draft.baseline, draft.lines, draft.id, draft.edited)
+        ?=> |f| assembly.fault_text(f)
+    let made = assembly.made(draft.baseline.member, asked) ?=> |f| assembly.fault_text(f)
+    Ok((take asked, clone(assembly.code_bytes(made))))
+}
+
 fn judged(
     draft: Draft,
     compiler: String,
+    take asked: assembly.Implementation,
+    code: Bytes,
     proved: Option[compiler_flags_core.ProvedCode],
 ) -> Result[Judged, String] {
-    let asked = assembly.propose(draft.baseline, draft.lines, draft.id, draft.edited)
-        ?=> |f| assembly.fault_text(f)
     if asked == assembly.Reencoded([]) {
         return Ok(Judged(
             kind: "unchanged",
@@ -704,8 +753,6 @@ fn judged(
             ground: None,
         ))
     }
-    let made = assembly.made(draft.baseline.member, asked) ?=> |f| assembly.fault_text(f)
-    let code = clone(assembly.code_bytes(made))
     let mut theorems: List[assembly.Theorem] = []
     let mut wanted = take asked
     if let Some(p) = view proved {
@@ -757,7 +804,11 @@ fn inspect(d: Dir, commands: List[table.Command], request: parse.Request) -> ren
         Ok(take draft) => take draft,
         Error(why) => return refused(command, "read", json, why),
     }
-    match judged(draft, draft.baseline.compiler, None) {
+    let (take asked, take code) = match edited(draft) {
+        Ok(take pair) => take pair,
+        Error(why) => return refused(command, "read", json, "\(path)/\(SOURCE): \(why)"),
+    }
+    match judged(draft, draft.baseline.compiler, take asked, code, None) {
         Ok(
             j,
         ) => answered(
@@ -789,30 +840,37 @@ fn select(
         Ok(take draft) => take draft,
         Error(why) => return refused(command, "execute", json, why),
     }
+    let (take asked, take code) = match edited(draft) {
+        Ok(take pair) => take pair,
+        Error(why) => return refused(command, "execute", json, "\(path)/\(SOURCE): \(why)"),
+    }
     let mut proved: Option[compiler_flags_core.ProvedCode] = None
     if let Some(proof) = option_of(commands, request, "--proof") {
-        let raw = match proof_file(d, proof) {
+        let raw = match proof_file(proof) {
             Ok(take raw) => take raw,
-            Error(why) => return refused(command, "execute", json, why),
+            Error(f) => return failed(command, "execute", json, f),
         }
         let Some(now) = assembly.subject_of(draft.baseline) else {
             return refused(
                 command,
                 "execute",
-                json, "\(draft.baseline.contract.function) calls others, which no proof says anything about",
+                json, "\(proof): \(draft.baseline.contract.function) calls others, which no proof says anything about",
             )
         }
-        let near = scoped fn(name: String, limit: u64) -> Result[Option[Bytes], String] waits {
+        let near = scoped fn(
+            name: String,
+            limit: u64,
+        ) -> Result[Option[Bytes], recheck.Failure] waits {
             near_proof(proof, name, limit)
         }
-        match admit(d, launcher, proof, raw, near, now) {
+        match admit(d, launcher, proof, raw, near, now, code) {
             Ok(take found) => {
                 proved = Some(take found)
             },
             Error(f) => return failed(command, "execute", json, f),
         }
     }
-    let j = match judged(draft, prepared_run.compiler_hex(launcher), proved) {
+    let j = match judged(draft, prepared_run.compiler_hex(launcher), take asked, code, proved) {
         Ok(take j) => take j,
         Error(why) => return refused(command, "execute", json, "\(path)/\(SOURCE): \(why)"),
     }
@@ -934,7 +992,10 @@ fn packed(
     ))
 }
 
-fn intact(part: source_review_core.ProofPart, held: Result[Option[Bytes], String]) -> bool {
+fn intact(
+    part: source_review_core.ProofPart,
+    held: Result[Option[Bytes], recheck.Failure],
+) -> bool {
     let Ok(Some(file)) = view held else {
         return false
     }
@@ -1004,7 +1065,7 @@ fn fetched(
     path: String,
     place: String,
 ) -> Result[(u64, u64, u64), String] waits {
-    let raw = proof_file(d, path)?
+    let raw = proof_file(path) ?=> |f| clone(f.reason)
     let parts = match listed(raw) {
         Ok(parts) => parts,
         Error(why) => return Error("\(path): \(why)"),
@@ -1015,7 +1076,10 @@ fn fetched(
         let limit = source_review_core.packed_limit(part)
         let mut held = near_proof(path, part.sha256, limit)
         // A build reads the copy beside the proof first, even a damaged one.
-        let near = !part.shared || held != Ok(None)
+        let near = match view held {
+            Ok(None) => !part.shared,
+            _ => true,
+        }
         if !near {
             held = stored(part.sha256, limit)
         }
@@ -1046,7 +1110,7 @@ fn supplied(
 ) -> Result[Bytes, String] waits {
     let from = "\(place)/\(name)"
     if !string.starts_with(place, "https://") {
-        let Some(take file) = held_file(from, limit)? else {
+        let Some(take file) = held_file(from, limit) ?=> |f| clone(f.reason) else {
             return Error("\(from) is missing")
         }
         return Ok(take file)
@@ -1094,10 +1158,11 @@ pub fn review_claim(path: String, text: String) -> Result[source_review_core.Jso
 pub type ReviewProofs {
     files: List[HeldProof],
     admitted: List[compiler_flags_core.ProvedCode],
+    required: List[String],
     // The SHA-256 of a proof, a function that it does not hold for, and why.
-    refused: List[(String, assembly.Subject, String)],
-    // Why a proof could not be judged. The review then answers nothing and changes nothing.
-    unjudged: Option[String],
+    refused: List[(String, assembly.Subject, recheck.Failure)],
+    // A terminal failure stops the review before it publishes anything.
+    failure: Option[recheck.Failure],
 }
 
 /// The SHA-256 of each proof that a selection in `claims` rests on.
