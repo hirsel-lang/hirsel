@@ -69,7 +69,7 @@ pub fn darwin_shell(pool: Bytes) -> Result[Bytes, Fault] {
 }
 
 fn check_shell_pin(shell: Shell, pin: Pin) -> Result[(), Fault] {
-    if shell.target != pin.target {
+    if target_of(shell) != pin.target {
         return Error(PinTarget)
     }
     if (
@@ -145,9 +145,9 @@ fn resolve_entry(
     }
 }
 
-fn encode_entry_jump(target: member.Target, delta: i64) -> Result[Bytes, Fault] {
+fn encode_entry_jump(target: ElfTarget, delta: i64) -> Result[Bytes, Fault] {
     match target {
-        member.X86_64Linux => {
+        X86_64Linux => {
             let rel = delta - 5
             let Some(narrow): Option[i32] = int.try_narrow(rel) else {
                 return Error(EntryRange)
@@ -157,7 +157,7 @@ fn encode_entry_jump(target: member.Target, delta: i64) -> Result[Bytes, Fault] 
             ir.put_word_le(mut out, bits)
             Ok(take out)
         }
-        member.Aarch64Linux | member.Aarch64Darwin => {
+        Aarch64Linux => {
             if delta % 4 != 0 || delta < -134217728i64 || delta >= 134217728i64 {
                 return Error(EntryRange)
             }
@@ -280,21 +280,22 @@ fn standard_cie(target: member.Target) -> Bytes {
 }
 
 fn write_unwind(
-    shell: Shell,
+    arch: ElfTarget,
+    elf: ElfLayout,
     shell_bytes: Bytes,
     mut out: Bytes,
     text_vaddr: u64,
     text_len: u64,
     fdes: List[UnwindFde],
 ) -> Result[(ByteRange, ByteRange), Fault] {
-    let old = shell.eh_frame
+    let old = elf.eh_frame
     let (
         host_frames,
         old_entries,
     ) = read_eh_header(shell_bytes, old.offset, old.address, old.file_size, UnwindInvalid)?
     pad_zero(mut out, 8)
     let data_start = list.len(out)
-    let cie = standard_cie(shell.target)
+    let cie = standard_cie(linux_target(arch))
     let cie_at = data_start
     ir.put_bytes(mut out, cie)
     // The shell entries and linked FDEs are both in PC order. Foreign
@@ -426,7 +427,7 @@ type ImportPrefix {
     rows: u64
 }
 
-fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
+fn import_prefix(shell: Shell, page: u64, prog: Program) -> Result[ImportPrefix, Fault] {
     let mut words: List[u64] = ir.empty_list()
     for i in 0u64 .. list.len(prog.imports) {
         let Some(addr) = find_export_addr(shell, prog.imports[i]) else {
@@ -463,7 +464,7 @@ fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
         return Error(GeometryOverflow)
     }
     let size = if has_exec {
-        let Some(n) = page_ceil(word_bytes, shell.page) else {
+        let Some(n) = page_ceil(word_bytes, page) else {
             return Error(GeometryOverflow)
         }
         n
@@ -539,6 +540,9 @@ fn fill_shell(
     take previous: Bytes,
     saving: bool,
 ) -> Result[(Bytes, Bytes), Fault] {
+    let ElfShell(arch, elf) = view shell.format else {
+        return Error(ShellHeader)
+    }
     check_member_origin(pin, link.members)?
     if list.len(link.members) == 0 {
         return Error(EmptyMembers)
@@ -546,7 +550,7 @@ fn fill_shell(
     if !member.is_power_of_two(prog.text_align) || !member.is_power_of_two(prog.data_align) {
         return Error(InvalidAlignment)
     }
-    if link.members[0].header.target != shell.target {
+    if link.members[0].header.target != linux_target(arch) {
         return Error(PinTarget)
     }
     let entry_in_code = resolve_entry(link.members, link.starts, prog.entry)?
@@ -566,7 +570,7 @@ fn fill_shell(
         return Error(EntryRange)
     }
 
-    let prefix = import_prefix(shell, prog)?
+    let prefix = import_prefix(shell, elf.page, prog)?
     let import_bytes = prefix.size
     let Some(body_len) = int.checked_add(import_bytes, list.len(prog.data)) else {
         return Error(GeometryOverflow)
@@ -578,15 +582,15 @@ fn fill_shell(
             return Error(GeometryOverflow)
         }
         dynamic_at = at
-        data_len = at + list.len(library_table(shell, shell_bytes, needed, 0)?.bytes)
+        data_len = at + list.len(library_table(elf, shell_bytes, needed, 0)?.bytes)
     }
-    let data_sec = shell.sections[shell.data_index]
+    let data_sec = elf.sections[elf.data_index]
     let d = data_sec.address
     if d % prog.data_align != 0 {
         return Error(InvalidAlignment)
     }
-    let page = shell.page
-    if prog.relro_growth > shell.relro_growth || prog.relro_growth % page != 0 {
+    let page = elf.page
+    if prog.relro_growth > elf.relro_growth || prog.relro_growth % page != 0 {
         return Error(RelroGrowth(growth: prog.relro_growth))
     }
 
@@ -602,17 +606,17 @@ fn fill_shell(
     } else {
         1
     }
-    let new_phnum = list.len(shell.programs) + appended_loads
+    let new_phnum = list.len(elf.programs) + appended_loads
     let table_len = new_phnum * PHENT
     if table_len > MAX_PHDR_BYTES {
         return Error(GeometryOverflow)
     }
 
-    let reach = shell.window.start + shell.window.len
-    if data_len > shell.window.len {
+    let reach = elf.window.start + elf.window.len
+    if data_len > elf.window.len {
         return Error(GeometryOverflow)
     }
-    let data_file = shell.window.start
+    let data_file = elf.window.start
     let Some(after_d) = int.checked_add(data_file, data_len) else {
         return Error(GeometryOverflow)
     }
@@ -640,20 +644,20 @@ fn fill_shell(
     if text_end >= reach {
         return Error(GeometryOverflow)
     }
-    let entry_sec = shell.sections[shell.entry_index]
+    let entry_sec = elf.sections[elf.entry_index]
     let Some(jump_delta) = signed_diff(t + entry_offset, entry_sec.address) else {
         return Error(EntryRange)
     }
-    let jump = encode_entry_jump(shell.target, jump_delta)?
+    let jump = encode_entry_jump(arch, jump_delta)?
 
     // Keep .symtab and its strings in the pinned shell prefix. Only the
     // section names grow, followed by the eight-byte-aligned section table.
-    let shstr_old = shell.sections[shell.shstrndx]
+    let shstr_old = elf.sections[elf.shstrndx]
     let trailer = shstr_old.size
         + string.byte_len(".text.hirsel")
         + 1
         + 7
-        + (list.len(shell.sections) + 1) * SHENT
+        + (list.len(elf.sections) + 1) * SHENT
     // The unwind and debug tables come after the code. A list that grows for them would hold the
     // image twice, so they get as much room again; what is never written takes no memory.
     let tables = if option.is_some(debug) || !list.is_empty(prog.unwind) {
@@ -706,7 +710,7 @@ fn fill_shell(
     for i in 0u64 .. list.len(prog.code_fixups) {
         match prog.code_fixups[i] {
             Pc32Data(site: site, data_offset: off, addend: addend) => {
-                if shell.target != member.X86_64Linux || site + 4 > text_len || off > data_len {
+                if arch != X86_64Linux || site + 4 > text_len || off > data_len {
                     return Error(FixupOutOfRange(index: i))
                 }
                 let Some(target_addr) = member.offset_by(d + off, addend) else {
@@ -721,7 +725,7 @@ fn fill_shell(
                 set_u32_le(mut out, t + site, int.truncate(narrow))
             }
             Pc32Code(site: site, code_offset: off, addend: addend) => {
-                if shell.target != member.X86_64Linux || site + 4 > text_len || off > text_len {
+                if arch != X86_64Linux || site + 4 > text_len || off > text_len {
                     return Error(FixupOutOfRange(index: i))
                 }
                 let Some(target_addr) = member.offset_by(t + off, addend) else {
@@ -749,8 +753,8 @@ fn fill_shell(
                     0x91000210u32
                 }
                 let ordinary = !load && prog.relro_growth == 0 && import_bytes == 0
-                let task_ok = has_task_exports(shell) && prog.relro_growth == shell.page
-                if shell.target != member.Aarch64Linux
+                let task_ok = has_task_exports(shell) && prog.relro_growth == elf.page
+                if arch != Aarch64Linux
                     || pin.shell_digest == None
                     || (shell.exec_binding != None && list.len(shell.exports) != SIM_EXPORTS)
                     || (!ordinary && !task_ok)
@@ -787,10 +791,7 @@ fn fill_shell(
                 set_u32_le(mut out, t + site + 4, lo_word)
             }
             Aarch64AdrpData(site: site, data_offset: off) => {
-                if shell.target != member.Aarch64Linux
-                    || site % 4 != 0
-                    || site + 4 > text_len
-                    || off > data_len {
+                if arch != Aarch64Linux || site % 4 != 0 || site + 4 > text_len || off > data_len {
                     return Error(FixupOutOfRange(index: i))
                 }
                 let Ok(
@@ -801,10 +802,7 @@ fn fill_shell(
                 set_u32_le(mut out, t + site, patched)
             }
             Aarch64Low12Data(site: site, data_offset: off) => {
-                if shell.target != member.Aarch64Linux
-                    || site % 4 != 0
-                    || site + 4 > text_len
-                    || off > data_len {
+                if arch != Aarch64Linux || site % 4 != 0 || site + 4 > text_len || off > data_len {
                     return Error(FixupOutOfRange(index: i))
                 }
                 let Ok(
@@ -819,7 +817,7 @@ fn fill_shell(
                     AtText(off) => (t, off, text_len),
                     AtData(off) => (d, off, data_len),
                 }
-                if shell.target != member.Aarch64Linux || site + 4 > text_len || off > limit {
+                if arch != Aarch64Linux || site + 4 > text_len || off > limit {
                     return Error(FixupOutOfRange(index: i))
                 }
                 let Some(to) = member.offset_by(base + off, addend) else {
@@ -938,9 +936,9 @@ fn fill_shell(
         ro_start = list.len(out)
         if need_rela {
             pad_zero(mut out, 8)
-            let rela_sec = shell.sections[shell.rela_index]
+            let rela_sec = elf.sections[elf.rela_index]
             let rela_start = list.len(out)
-            let relative = target_relative(shell.target)
+            let relative = target_relative(arch)
             let old_count = rela_sec.size / RELA_SIZE
             let mut lead = 0u64
             while lead < old_count
@@ -968,8 +966,8 @@ fn fill_shell(
                 ),
             )
             let rela_len = list.len(out) - rela_start
-            set_u64_le(mut out, shell.rela_at, rela_start)
-            set_u64_le(mut out, shell.rela_size_at, rela_len)
+            set_u64_le(mut out, elf.rela_at, rela_start)
+            set_u64_le(mut out, elf.rela_size_at, rela_len)
             rela_moved = Some(ByteRange(start: rela_start, len: rela_len))
         }
         if need_unwind {
@@ -982,17 +980,17 @@ fn fill_shell(
                     ir.put_bytes(mut out, old.bytes)
                     (old.data, old.header)
                 } else {
-                    let fdes = frame_fdes(link, prefix_len, member.is_arm64(shell.target))
-                    write_unwind(shell, shell_bytes, mut out, t, text_len, fdes)?
+                    let fdes = frame_fdes(link, prefix_len, arch == Aarch64Linux)
+                    write_unwind(arch, elf, shell_bytes, mut out, t, text_len, fdes)?
                 }
             } else {
-                write_unwind(shell, shell_bytes, mut out, t, text_len, prog.unwind)?
+                write_unwind(arch, elf, shell_bytes, mut out, t, text_len, prog.unwind)?
             }
             unwind_data = Some(ud)
             unwind_hdr = Some(uh)
         }
         if option.is_some(debug) {
-            note = Some(put_build_note(shell, shell_bytes, mut out))
+            note = Some(put_build_note(elf, shell_bytes, mut out))
         }
         meta_end = list.len(out)
         if meta_end > reach {
@@ -1002,17 +1000,17 @@ fn fill_shell(
 
     let mut dynamic: Option[ByteRange] = None
     if !list.is_empty(needed) {
-        let table = library_table(shell, out, needed, d + dynamic_at)?
+        let table = library_table(elf, out, needed, d + dynamic_at)?
         list.copy_from_slice(mut out, data_file + dynamic_at, table.bytes)
         dynamic = Some(ByteRange(start: dynamic_at, len: table.entries))
     }
 
-    let mut programs = ir.dup(shell.programs)
-    let mut data_load = programs[shell.data_load]
+    let mut programs = ir.dup(elf.programs)
+    let mut data_load = programs[elf.data_load]
     data_load.offset = data_file
     data_load.file_size = data_len
     data_load.memory_size = data_len
-    programs[shell.data_load] = data_load
+    programs[elf.data_load] = data_load
     for i in 0u64 .. list.len(programs) {
         let mut p = programs[i]
         if p.kind == PT_PHDR {
@@ -1091,24 +1089,24 @@ fn fill_shell(
         ph_write(mut out, start + i * PHENT, programs[i])
     }
 
-    let mut sections = ir.dup(shell.sections)
+    let mut sections = ir.dup(elf.sections)
     let mut shstr = ir
         .dup(ir.slice_list(shell_bytes, shstr_old.offset, shstr_old.offset + shstr_old.size))
     if let Some(rm) = rela_moved {
-        let mut s = sections[shell.rela_index]
+        let mut s = sections[elf.rela_index]
         s.offset = rm.start
         s.address = rm.start
         s.size = rm.len
-        sections[shell.rela_index] = s
+        sections[elf.rela_index] = s
     }
     if let Some(r) = dynamic {
-        let index = find_unique_section(shell.section_names, ".dynamic")?
+        let index = find_unique_section(elf.section_names, ".dynamic")?
         let mut s = sections[index]
         s.offset = data_file + r.start
         s.address = d + r.start
         s.size = r.len
         sections[index] = s
-        let strings = find_unique_section(shell.section_names, ".dynstr")?
+        let strings = find_unique_section(elf.section_names, ".dynstr")?
         let mut s = sections[strings]
         s.offset = data_file + r.start + r.len
         s.address = d + r.start + r.len
@@ -1116,7 +1114,7 @@ fn fill_shell(
         sections[strings] = s
     }
     if let Some(uh) = unwind_hdr {
-        if let Some(ehi) = shell.eh_frame_hdr_index {
+        if let Some(ehi) = elf.eh_frame_hdr_index {
             let mut s = sections[ehi]
             s.offset = uh.start
             s.address = uh.start
@@ -1135,11 +1133,11 @@ fn fill_shell(
     if prefix_data > data_len {
         return Error(NamedDataInvalid)
     }
-    let mut dsec = sections[shell.data_index]
+    let mut dsec = sections[elf.data_index]
     dsec.offset = data_file
     dsec.address = d
     dsec.size = prefix_data
-    sections[shell.data_index] = dsec
+    sections[elf.data_index] = dsec
 
     if let Some(ud) = unwind_data {
         let nm = add_string(mut shstr, ".eh_frame.hirsel")?
@@ -1257,13 +1255,13 @@ fn fill_shell(
         let Some(code): Option[u16] = int.try_narrow(code_index) else {
             return Error(GeometryOverflow)
         }
-        let symbols = function_symbols(shell, shell_bytes, functions, t, code, mut shstr)?
+        let symbols = function_symbols(elf, shell_bytes, functions, t, code, mut shstr)?
         pad_zero(mut out, 8)
-        let mut s = sections[shell.symtab_index]
+        let mut s = sections[elf.symtab_index]
         s.offset = list.len(out)
         s.size = list.len(symbols)
         s.info += int.truncate(list.len(functions) + 1)
-        sections[shell.symtab_index] = s
+        sections[elf.symtab_index] = s
         ir.put_bytes(mut out, symbols)
     }
 
@@ -1282,10 +1280,10 @@ fn fill_shell(
 
     let shstr_at = list.len(out)
     ir.put_bytes(mut out, shstr)
-    let mut s_shstr = sections[shell.shstrndx]
+    let mut s_shstr = sections[elf.shstrndx]
     s_shstr.offset = shstr_at
     s_shstr.size = list.len(shstr)
-    sections[shell.shstrndx] = s_shstr
+    sections[elf.shstrndx] = s_shstr
 
     pad_zero(mut out, 8)
     let shoff_new = list.len(out)
@@ -1426,6 +1424,9 @@ fn verify_image(
     thread: Option[ProgramHeader],
     prior: Option[View[PriorFrames]],
 ) -> Result[(), Fault] {
+    let ElfShell(arch, elf) = view shell.format else {
+        return Error(ShellHeader)
+    }
     let total = list.len(filled)
     if total > pin.output_limit {
         return Error(OutputLimit)
@@ -1434,12 +1435,12 @@ fn verify_image(
         return Error(VerifyTruncated)
     }
 
-    let mut allowed: List[ByteRange] = ir.dup(shell.patchable)
-    ir.extend(mut allowed, shell.link_fields)
+    let mut allowed: List[ByteRange] = ir.dup(elf.patchable)
+    ir.extend(mut allowed, elf.link_fields)
     let mut page = 0u64
     while page < list.len(shell_bytes) {
-        let end = if list.len(shell_bytes) - page > shell.page {
-            page + shell.page
+        let end = if list.len(shell_bytes) - page > elf.page {
+            page + elf.page
         } else {
             list.len(shell_bytes)
         }
@@ -1457,7 +1458,7 @@ fn verify_image(
     let shoff = u64_le(filled, 40)
     let phnum: u64 = int.widen(u16_le(filled, 56))
     let shnum: u64 = int.widen(u16_le(filled, 60))
-    let kept = list.len(shell.programs)
+    let kept = list.len(elf.programs)
     if phnum < kept {
         return Error(VerifyProgramHeader(index: phnum))
     }
@@ -1480,21 +1481,21 @@ fn verify_image(
         let l = programs[kept + i]
         if l.kind != PT_LOAD
             || l.physical != l.address
-            || l.align != shell.page
+            || l.align != elf.page
             || (l.flags & (PF_W | PF_X)) == (PF_W | PF_X)
             || l.memory_size == 0
             || l.memory_size < l.file_size
-            || l.address % shell.page != 0
-            || l.offset % shell.page != 0 {
+            || l.address % elf.page != 0
+            || l.offset % elf.page != 0 {
             return Error(VerifyProgramHeader(index: kept + i))
         }
         let _ = check_range(total, l.offset, l.file_size, VerifyTruncated)?
         let vrange = ByteRange(start: l.address, len: l.memory_size)
-        if !range_contains(shell.window, vrange) {
+        if !range_contains(elf.window, vrange) {
             return Error(VerifyProgramHeader(index: kept + i))
         }
-        for k in 0u64 .. list.len(shell.occupied) {
-            if range_overlaps(vrange, shell.occupied[k]) {
+        for k in 0u64 .. list.len(elf.occupied) {
+            if range_overlaps(vrange, elf.occupied[k]) {
                 return Error(VerifyProgramHeader(index: kept + i))
             }
         }
@@ -1504,7 +1505,7 @@ fn verify_image(
             }
         }
         let frange = ByteRange(start: l.offset, len: l.file_size)
-        if frange.start < shell.file_extent {
+        if frange.start < elf.file_extent {
             return Error(VerifyProgramHeader(index: kept + i))
         }
         for k in 0u64 .. list.len(placed_f) {
@@ -1522,20 +1523,20 @@ fn verify_image(
         ir.push(mut appended, l)
     }
 
-    let mut data_offset = shell.sections[shell.data_index].offset
-    let mut data_size = shell.sections[shell.data_index].size
-    let data_addr = shell.sections[shell.data_index].address
+    let mut data_offset = elf.sections[elf.data_index].offset
+    let mut data_size = elf.sections[elf.data_index].size
+    let data_addr = elf.sections[elf.data_index].address
     let mut data_backing: Option[ByteRange] = None
     let mut relro_growth = 0u64
     let mut eh_hdr: Option[ProgramHeader] = None
     let mut dynamic: Option[ProgramHeader] = None
 
     for i in 0u64 .. kept {
-        let old = shell.programs[i]
+        let old = elf.programs[i]
         let cur = programs[i]
         let same_shape = old.kind == cur.kind && old.flags == cur.flags && old.align == cur.align
         let ok = if old.kind == PT_PHDR {
-            if phoff == shell.phoff {
+            if phoff == elf.phoff {
                 added_ph == 0 && cur == old
             } else {
                 same_shape
@@ -1545,7 +1546,7 @@ fn verify_image(
                     && cur.physical == cur.address
                     && find_load_offset(appended, 0, cur.address, cur.file_size) == Some(phoff)
             }
-        } else if old.kind == PT_LOAD && shell.data_load == i {
+        } else if old.kind == PT_LOAD && elf.data_load == i {
             let Some(end) = int.checked_add(cur.offset, cur.file_size) else {
                 return Error(VerifyProgramHeader(index: i))
             }
@@ -1558,8 +1559,8 @@ fn verify_image(
             let valid = same_shape
                 && cur.address == old.address
                 && cur.physical == old.physical
-                && cur.offset == shell.window.start
-                && cur.file_size <= shell.window.len
+                && cur.offset == elf.window.start
+                && cur.file_size <= elf.window.len
                 && cur.file_size == cur.memory_size
                 && before_appended
             if !valid {
@@ -1611,7 +1612,7 @@ fn verify_image(
         let Some(p) = dynamic else {
             return Error(VerifyProgramHeader(index: kept))
         }
-        let table = library_table(shell, filled, needed, p.address)?
+        let table = library_table(elf, filled, needed, p.address)?
         let placed = ByteRange(start: p.address, len: list.len(table.bytes))
         if !range_contains(ByteRange(start: data_addr, len: data_size), placed)
             || p.physical != p.address
@@ -1622,13 +1623,11 @@ fn verify_image(
             return Error(VerifyProgramHeader(index: kept))
         }
         strings = Some((
-            find_unique_section(shell.section_names, ".dynstr")?,
+            find_unique_section(elf.section_names, ".dynstr")?,
             ByteRange(start: table.entries, len: placed.len - table.entries),
         ))
     }
-    if relro_growth > data_size
-        || relro_growth > shell.relro_growth
-        || relro_growth % shell.page != 0 {
+    if relro_growth > data_size || relro_growth > elf.relro_growth || relro_growth % elf.page != 0 {
         return Error(RelroGrowth(growth: relro_growth))
     }
 
@@ -1640,12 +1639,12 @@ fn verify_image(
         // The loader also applies all original dynamic and PLT relocations.
         // None may overwrite the prefix, including any part of its padding.
         let protected = ByteRange(start: data_addr, len: prefix.size)
-        let tables: List[Option[u64]] = [Some(shell.rela_index), shell.plt_index]
+        let tables: List[Option[u64]] = [Some(elf.rela_index), elf.plt_index]
         for i in 0u64 .. list.len(tables) {
             let Some(index) = tables[i] else {
                 continue
             }
-            let table = shell.sections[index]
+            let table = elf.sections[index]
             for r in 0u64 .. table.size / RELA_SIZE {
                 let site = u64_le(shell_bytes, table.offset + r * RELA_SIZE)
                 if range_overlaps(protected, ByteRange(start: site, len: 8)) {
@@ -1665,10 +1664,10 @@ fn verify_image(
         }
     }
 
-    let entry_sec = shell.sections[shell.entry_index]
-    let stub = target_stub(shell.target)
-    match shell.target {
-        member.X86_64Linux => {
+    let entry_sec = elf.sections[elf.entry_index]
+    let stub = target_stub(arch)
+    match arch {
+        X86_64Linux => {
             if filled[entry_sec.offset] != 0xE9
                 || !bytes_eq_at(filled, entry_sec.offset + 5, stub, 5, 11) {
                 return Error(VerifyEntry)
@@ -1681,7 +1680,7 @@ fn verify_image(
                 return Error(VerifyEntry)
             }
         }
-        member.Aarch64Linux | member.Aarch64Darwin => {
+        Aarch64Linux => {
             let insn = u32_le(filled, entry_sec.offset)
             if (insn >> 26) != 5u32 || !bytes_eq_at(filled, entry_sec.offset + 4, stub, 4, 12) {
                 return Error(VerifyEntry)
@@ -1703,9 +1702,9 @@ fn verify_image(
         }
     }
 
-    let rela_sec = shell.sections[shell.rela_index]
-    let rela_addr = u64_le(filled, shell.rela_at)
-    let rela_size = u64_le(filled, shell.rela_size_at)
+    let rela_sec = elf.sections[elf.rela_index]
+    let rela_addr = u64_le(filled, elf.rela_at)
+    let rela_size = u64_le(filled, elf.rela_size_at)
     let mut rela_moved: Option[(u64, u64, u64)] = None
     if typed_binding && (rela_addr == rela_sec.address || rela_size == rela_sec.size) {
         return Error(VerifyRelocation(row: 0))
@@ -1718,7 +1717,7 @@ fn verify_image(
             return Error(VerifyRelocation(row: 0))
         }
         let _ = check_range(total, ro_off, rela_size, VerifyTruncated)?
-        let relative = target_relative(shell.target)
+        let relative = target_relative(arch)
         let old_count = rela_sec.size / RELA_SIZE
         let mut lead = 0u64
         while lead < old_count
@@ -1797,7 +1796,7 @@ fn verify_image(
     }
 
     if let Some(hdr) = eh_hdr && !verified_frames(filled, appended, hdr, prior) {
-        let old = shell.eh_frame
+        let old = elf.eh_frame
         let (
             old_frames,
             old_entries,
@@ -1851,12 +1850,12 @@ fn verify_image(
         }
     }
 
-    let kept_sec = list.len(shell.sections)
+    let kept_sec = list.len(elf.sections)
     if shnum < kept_sec {
         return Error(VerifySection(index: shnum))
     }
     let mut metadata: List[ByteRange] = ir.empty_list()
-    if shoff == shell.shoff {
+    if shoff == elf.shoff {
         if shnum != kept_sec || data_backing != None {
             return Error(VerifySection(index: kept_sec))
         }
@@ -1874,10 +1873,10 @@ fn verify_image(
         ir.push(mut metadata, ByteRange(start: shoff, len: shnum * SHENT))
         let mut described = 0u64
         for i in 0u64 .. kept_sec {
-            let old = shell.sections[i]
+            let old = elf.sections[i]
             let cur = new_secs[i]
             let mut expect = old
-            if i == shell.rela_index {
+            if i == elf.rela_index {
                 if let Some((ro, ra, rs)) = rela_moved {
                     expect.offset = ro
                     expect.address = ra
@@ -1893,13 +1892,13 @@ fn verify_image(
                 expect.offset = p.offset + r.start
                 expect.address = p.address + r.start
                 expect.size = r.len
-            } else if shell.eh_frame_hdr_index == Some(i) {
+            } else if elf.eh_frame_hdr_index == Some(i) {
                 if let Some(hdr) = eh_hdr {
                     expect.offset = hdr.offset
                     expect.address = hdr.address
                     expect.size = hdr.file_size
                 }
-            } else if i == shell.data_index {
+            } else if i == elf.data_index {
                 if cur.size > data_size {
                     return Error(VerifySection(index: i))
                 }
@@ -1907,17 +1906,17 @@ fn verify_image(
                 expect.offset = data_offset
                 expect.address = data_addr
                 expect.size = cur.size
-            } else if (i == shell.symtab_index || i == shell.strtab_index) && cur == old {
+            } else if (i == elf.symtab_index || i == elf.strtab_index) && cur == old {
                 // In-place tables must match even where the prefix permits patches.
                 if !bytes_eq_at(shell_bytes, old.offset, filled, old.offset, old.size) {
                     return Error(VerifySection(index: i))
                 }
-            } else if i == shell.symtab_index || i == shell.strtab_index || i == shell.shstrndx {
+            } else if i == elf.symtab_index || i == elf.strtab_index || i == elf.shstrndx {
                 if cur.offset < loads_end || cur.size < old.size {
                     return Error(VerifySection(index: i))
                 }
                 let _ = check_range(total, cur.offset, cur.size, VerifyTruncated)?
-                let keeps = if i == shell.symtab_index {
+                let keeps = if i == elf.symtab_index {
                     cur.size % SYM_SIZE == 0
                         && symtab_subsequence(
                             shell_bytes,
@@ -1936,7 +1935,7 @@ fn verify_image(
                 ir.push(mut metadata, ByteRange(start: cur.offset, len: cur.size))
                 expect.offset = cur.offset
                 expect.size = cur.size
-                if i == shell.symtab_index {
+                if i == elf.symtab_index {
                     expect.info = cur.info
                 }
             }
@@ -1944,7 +1943,7 @@ fn verify_image(
                 return Error(VerifySection(index: i))
             }
         }
-        let shstr_size = new_secs[shell.shstrndx].size
+        let shstr_size = new_secs[elf.shstrndx].size
         for i in kept_sec .. shnum {
             let h = new_secs[i]
             let placed = if (h.flags & SHF_ALLOC) == 0 {
@@ -1973,7 +1972,7 @@ fn verify_image(
                 let span = ByteRange(start: h.offset, len: h.size)
                 if bytes_eq_at(
                     filled,
-                    new_secs[shell.shstrndx].offset + nm,
+                    new_secs[elf.shstrndx].offset + nm,
                     b".debug_frame\0",
                     0,
                     13,
