@@ -135,14 +135,16 @@ fn mark_item(m: source.syntax.Module, mut ends: List[bool], body: source.syntax.
 
 // A named function used as a value needs the environment-taking ABI. Its
 // adapter is a separate hop, so a direct call can reach the same body first.
-type GuestNode {
+type GuestNodeKind: plain =
+    Body
+    | Adapter(u32)
+    | Lifted(id: u32, ordinal: u32)
+    | Finalizer(u32)
+
+type GuestNode: plain {
     function: u32,
-    adapter: u32,
-    lifted: u32,
-    ordinal: u32,
-    // A resource record whose finalizer body this node walks.
-    record: u32,
-    parent: u64
+    kind: GuestNodeKind,
+    parent: Option[u64],
 }
 
 // A body's expressions from `start` have their owners from `row`.
@@ -209,39 +211,44 @@ fn caller_chain(
             return Error(f.unit)
         }
         ir.put_text3(mut message, paths[int.widen(f.unit)], "/", check.token_text(m, f.name))
-        if node.lifted != check.NONE {
-            ir.put_text2(mut message, "$closure", ir.int_text(node.ordinal))
+        match node.kind {
+            Body => (),
+            Lifted(ordinal: ordinal, ..) => {
+                ir.put_text2(mut message, "$closure", ir.int_text(ordinal))
+            },
+            Adapter(ty) => {
+                ir.put_text3(mut message, "$callable[", types.type_text(m, c.tys, ty), "]")
+            },
+            Finalizer(record) => {
+                ir.put_text2(
+                    mut message,
+                    "$drop ",
+                    check.token_text(m, m.records[int.widen(record)].name),
+                )
+            },
         }
-        if node.adapter != check.NONE {
-            ir.put_text3(mut message, "$callable[", types.type_text(m, c.tys, node.adapter), "]")
-        }
-        if node.record != check.NONE {
-            ir.put_text2(
-                mut message,
-                "$drop ",
-                check.token_text(m, m.records[int.widen(node.record)].name),
-            )
-        }
-        if at == 0 {
+        let Some(next) = node.parent else {
             break
         }
         ir.put_text(mut message, " called by ")
-        at = node.parent
+        at = next
     }
     Ok(take message)
 }
 
-fn enqueue_body(mut queue: List[GuestNode], mut seen: Map[u32, bool], target: u32, parent: u64) {
+fn enqueue_body(
+    mut queue: List[GuestNode],
+    mut seen: Map[u32, bool],
+    target: u32,
+    parent: Option[u64],
+) {
     if !ir.map_contains(seen, target) {
         ir.map_insert(mut seen, target, true)
         ir.push(
             mut queue,
             GuestNode(
                 function: target,
-                adapter: check.NONE,
-                lifted: check.NONE,
-                ordinal: 0,
-                record: check.NONE,
+                kind: Body,
                 parent: parent,
             ),
         )
@@ -482,7 +489,7 @@ pkg fn walk_guest(
     }
     let mut seen: Map[u32, bool] = map.new()
     let mut queue: List[GuestNode] = ir.empty_list()
-    enqueue_body(mut queue, mut seen, entry, 0)
+    enqueue_body(mut queue, mut seen, entry, None)
     let mut members: List[u32] = ir.empty_list()
     let mut starts: List[u64] = ir.empty_list()
     let mut adapters: List[(u32, u32)] = ir.empty_list()
@@ -515,11 +522,8 @@ pkg fn walk_guest(
                 mut queue,
                 GuestNode(
                     function: entry,
-                    adapter: check.NONE,
-                    lifted: check.NONE,
-                    ordinal: 0,
-                    record: r,
-                    parent: 0,
+                    kind: Finalizer(r),
+                    parent: Some(0),
                 ),
             )
         }
@@ -527,98 +531,104 @@ pkg fn walk_guest(
     let mut i = 0u64
     while i < list.len(queue) {
         let parent = i
-        let caller = queue[i].function
+        let node = queue[i]
+        let caller = node.function
         i += 1
-        if queue[parent].adapter != check.NONE {
-            enqueue_body(mut queue, mut seen, caller, parent)
-            continue
-        }
-        let lifted = queue[parent].lifted
-        let record = queue[parent].record
         let mut start = 0u64
         let mut end = 0u64
-        if record != check.NONE {
-            let Some(cleanup) = m.records[int.widen(record)].finalizer else {
-                return Error(MissingBody(caller))
-            }
-            end = int.widen(cleanup.body.index)
-            start = end
-            while start > 0 && !ends[start - 1] {
-                start -= 1
-            }
-            ir.push(mut finalizers, (record, caller, start))
-            for j in start .. end + 1 {
-                if c.kind[j] == check.CLOSURE {
-                    return Error(closed_cause(
-                        m,
-                        c,
-                        paths,
-                        queue,
-                        parent,
-                        "a closure in a finalizer",
-                    ))
+        let mut lifted = check.NONE
+        let mut body: Option[OwnedBody] = None
+        match node.kind {
+            Adapter(_) => {
+                enqueue_body(mut queue, mut seen, caller, Some(parent))
+                continue
+            },
+            Finalizer(record) => {
+                let Some(cleanup) = m.records[int.widen(record)].finalizer else {
+                    return Error(MissingBody(caller))
                 }
-            }
-        } else if lifted == check.NONE {
-            ir.push(mut members, caller)
-            let f = m.functions[int.widen(caller)]
-            // A revision names foreign code, and code it already wrote, by its address.
-            let bodiless = foreign && check.foreign_code(m, caller) || option.is_some(map.get(known, caller))
-            if !bodiless && (f.generics.len != 0 || f.body.index == source.syntax.NO_BODY) {
-                return Error(MissingBody(caller))
-            }
-            end = int.widen(f.body.index)
-            start = if bodiless {
-                end + 1
-            } else {
-                end
-            }
-            while !bodiless && start > 0 && !ends[start - 1] {
-                start -= 1
-            }
-            ir.push(mut starts, start)
-            // Expressions are appended after their children. Peel each literal
-            // from its enclosing item, innermost first, including generic copies.
-            for j in start .. end + 1 {
-                if c.kind[j] != check.CLOSURE {
-                    continue
+                end = int.widen(cleanup.body.index)
+                start = end
+                while start > 0 && !ends[start - 1] {
+                    start -= 1
                 }
-                if !ir.map_contains(owned, caller) {
-                    ir.map_insert(mut owned, caller, OwnedBody(start: start, row: list.len(owner)))
-                    for _ in start .. end + 1 {
-                        ir.push(mut owner, check.NONE)
+                ir.push(mut finalizers, (record, caller, start))
+                for j in start .. end + 1 {
+                    if c.kind[j] == check.CLOSURE {
+                        return Error(closed_cause(
+                            m,
+                            c,
+                            paths,
+                            queue,
+                            parent,
+                            "a closure in a finalizer",
+                        ))
                     }
                 }
-                let row = list.len(owner) - (end + 1 - start)
-                let id = c.target[j]
-                let literal = view c.lifted[int.widen(id)]
-                let mut k: u64 = int.widen(literal.body.index) + 1
-                while k > start {
-                    let x = source.syntax.ExprId(index: ir.narrow(k - 1))
-                    if check.token_of(m, x) < literal.token {
-                        break
-                    }
-                    k -= 1
-                    if owner[row + k - start] == check.NONE {
-                        owner[row + k - start] = id
-                    }
+            },
+            Body => {
+                ir.push(mut members, caller)
+                let f = m.functions[int.widen(caller)]
+                // A revision names foreign code, and code it already wrote, by its address.
+                let bodiless = foreign && check.foreign_code(m, caller) || option.is_some(map.get(known, caller))
+                if !bodiless && (f.generics.len != 0 || f.body.index == source.syntax.NO_BODY) {
+                    return Error(MissingBody(caller))
                 }
-                ir.map_insert(mut first, id, k)
-            }
-        } else {
-            ir.push(mut literals, lifted)
-            ir.push(
-                mut origins,
-                (caller, queue[queue[parent].parent].lifted, queue[parent].ordinal),
-            )
-            start = option.unwrap_or(ir.map_get(first, lifted), 0)
-            end = int.widen(c.lifted[int.widen(lifted)].body.index)
-        }
-        // No literal is part of a finalizer.
-        let body = if record == check.NONE {
-            ir.map_get(owned, caller)
-        } else {
-            None
+                end = int.widen(f.body.index)
+                start = if bodiless {
+                    end + 1
+                } else {
+                    end
+                }
+                while !bodiless && start > 0 && !ends[start - 1] {
+                    start -= 1
+                }
+                ir.push(mut starts, start)
+                // Expressions are appended after their children. Peel each literal
+                // from its enclosing item, innermost first, including generic copies.
+                for j in start .. end + 1 {
+                    if c.kind[j] != check.CLOSURE {
+                        continue
+                    }
+                    if !ir.map_contains(owned, caller) {
+                        ir.map_insert(mut owned, caller, OwnedBody(start: start, row: list.len(owner)))
+                        for _ in start .. end + 1 {
+                            ir.push(mut owner, check.NONE)
+                        }
+                    }
+                    let row = list.len(owner) - (end + 1 - start)
+                    let id = c.target[j]
+                    let literal = view c.lifted[int.widen(id)]
+                    let mut k: u64 = int.widen(literal.body.index) + 1
+                    while k > start {
+                        let x = source.syntax.ExprId(index: ir.narrow(k - 1))
+                        if check.token_of(m, x) < literal.token {
+                            break
+                        }
+                        k -= 1
+                        if owner[row + k - start] == check.NONE {
+                            owner[row + k - start] = id
+                        }
+                    }
+                    ir.map_insert(mut first, id, k)
+                }
+                body = ir.map_get(owned, caller)
+            },
+            Lifted(id: id, ordinal: ordinal) => {
+                lifted = id
+                let enclosing = match node.parent {
+                    Some(up) => match queue[up].kind {
+                        Lifted(id: up_id, ..) => up_id,
+                        Body | Adapter(_) | Finalizer(_) => check.NONE,
+                    },
+                    None => check.NONE,
+                }
+                ir.push(mut literals, id)
+                ir.push(mut origins, (caller, enclosing, ordinal))
+                start = option.unwrap_or(ir.map_get(first, id), 0)
+                end = int.widen(c.lifted[int.widen(id)].body.index)
+                body = ir.map_get(owned, caller)
+            },
         }
         // Constructing a resource reaches its finalizer, which runs when
         // the value is dropped rather than destructured.
@@ -637,11 +647,8 @@ pkg fn walk_guest(
                     mut queue,
                     GuestNode(
                         function: caller,
-                        adapter: check.NONE,
-                        lifted: check.NONE,
-                        ordinal: 0,
-                        record: r,
-                        parent: parent,
+                        kind: Finalizer(r),
+                        parent: Some(parent),
                     ),
                 )
             }
@@ -711,11 +718,8 @@ pkg fn walk_guest(
                         mut queue,
                         GuestNode(
                             function: caller,
-                            adapter: check.NONE,
-                            lifted: target,
-                            ordinal: ordinal,
-                            record: check.NONE,
-                            parent: parent,
+                            kind: Lifted(id: target, ordinal: ordinal),
+                            parent: Some(parent),
                         ),
                     )
                     ordinal += 1
@@ -760,11 +764,8 @@ pkg fn walk_guest(
                     ir.push(mut adapters, key)
                     let node = GuestNode(
                         function: target,
-                        adapter: ty,
-                        lifted: check.NONE,
-                        ordinal: 0,
-                        record: check.NONE,
-                        parent: parent,
+                        kind: Adapter(ty),
+                        parent: Some(parent),
                     )
                     if held && ir.map_get(called, ty) == None {
                         let mut nodes = option.unwrap_or(map.remove(mut waiting, ty), ir.empty_list())
@@ -774,7 +775,7 @@ pkg fn walk_guest(
                         ir.push(mut queue, node)
                     }
                 } else {
-                    enqueue_body(mut queue, mut seen, target, parent)
+                    enqueue_body(mut queue, mut seen, target, Some(parent))
                     if let Some(code) = runner_operation(m, target) && normal && code >= 115 && code <= 124 {
                         let found = handoff_export(m, c, j, target)?
                         if code == 115 {
@@ -795,7 +796,7 @@ pkg fn walk_guest(
                             return Error(Code("Serve starts one named serving factory"))
                         }
                         let found = place_export(m, c, entry, j, target)?
-                        enqueue_body(mut queue, mut seen, found.bound, parent)
+                        enqueue_body(mut queue, mut seen, found.bound, Some(parent))
                         place = Some(found)
                     }
                 }
@@ -896,7 +897,7 @@ fn initializer_calls(
                 if c.kind[j] == check.CONSTANT {
                     ir.push(mut pending, (c.target[j], c.types[j]))
                 } else if c.kind[j] == check.FUNCTION && !cell_primitive(m, c.target[j]) {
-                    enqueue_body(mut queue, mut seen, c.target[j], parent)
+                    enqueue_body(mut queue, mut seen, c.target[j], Some(parent))
                 }
             }
             if j == 0 || ends[j - 1] {
@@ -921,7 +922,7 @@ fn format_references(
         if int.widen::[u32, u64](f) >= list.len(m.functions) {
             return Error(MissingBody(f))
         }
-        enqueue_body(mut queue, mut seen, f, parent)
+        enqueue_body(mut queue, mut seen, f, Some(parent))
     }
     Ok(())
 }
