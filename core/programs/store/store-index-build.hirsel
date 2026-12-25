@@ -168,89 +168,241 @@ fn snapshot_rows_after(
     direct: bool,
     direct_backend: Option[pager.TieredPageBackend],
 ) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
-    let mut previous = take after
-    let mut out: List[(Bytes, Bytes)] = list.new()
-    let mut held = 0u64
     if let Some(backend) = direct_backend {
-        while list.len(out) <= limit limit limit + 1 {
-            let Some(
-                (take key, value, take resume),
-            ) = snapshot_tiered_span_step_direct(
-                backend,
-                db.store,
-                pager.pin_partition(db.pager),
-                s,
-                inventory,
-                low,
-                high,
-                previous,
-            )? else {
-                return Ok((take out, true))
-            }
-            if list.len(out) == limit || maintenance.past_width(mut held, width, key, value) {
-                return Ok((take out, false))
-            }
-            list.push(mut out, (take key, clone(value)))
-            previous = Some(take resume)
-        }
-        return Ok((take out, false))
-    }
-    let direct_dir: Option[Dir] = if direct {
-        match view db.disk {
-            Some(state) => disk_directory(state),
-            None => None,
-        }
-    } else {
-        None
-    }
-    if let Some(d) = direct_dir {
-        let backend: pager.TieredPageBackend = PagerDirect(d, db.store)
-        while list.len(out) <= limit limit limit + 1 {
-            let Some(
-                (take key, value, take resume),
-            ) = snapshot_tiered_span_step_direct(
-                backend,
-                db.store,
-                pager.pin_partition(db.pager),
-                s,
-                inventory,
-                low,
-                high,
-                previous,
-            )? else {
-                return Ok((take out, true))
-            }
-            if list.len(out) == limit || maintenance.past_width(mut held, width, key, value) {
-                return Ok((take out, false))
-            }
-            list.push(mut out, (take key, clone(value)))
-            previous = Some(take resume)
-        }
-        return Ok((take out, false))
+        return direct_index_rows(db, s, inventory, backend, low, high, after, limit, width)
     }
     if direct {
-        let has_pager_task = match view db.disk {
-            Some(state) => pager.has_worker(state.tiered),
-            None => false,
-        }
-        if !has_pager_task {
+        if let Some(state) = view db.disk {
+            if let Some(d) = disk_directory(state) {
+                return direct_index_rows(
+                    db,
+                    s,
+                    inventory,
+                    PagerDirect(d, db.store),
+                    low,
+                    high,
+                    after,
+                    limit,
+                    width,
+                )
+            }
+            if !pager.has_worker(state.tiered) {
+                return Error(Io(Closed))
+            }
+        } else {
             return Error(Io(Closed))
         }
     }
     let r = reader(db)?
-    while list.len(out) <= limit limit limit + 1 {
-        let Some(
-            (take key, value, take resume),
-        ) = snapshot_tiered_span_step(r, s, inventory, low, high, previous)? else {
-            return Ok((take out, true))
-        }
-        if list.len(out) == limit || maintenance.past_width(mut held, width, key, value) {
-            return Ok((take out, false))
-        }
-        list.push(mut out, (take key, clone(value)))
-        previous = Some(take resume)
+    let (take source, take witness, take grant, root) = snapshot_pager(r, s, inventory)?
+    index_rows_pinned(
+        s.roots.collections,
+        pager.page_backend(source),
+        inventory,
+        witness,
+        grant,
+        root,
+        low,
+        high,
+        after,
+        limit,
+        width,
+    )
+}
+
+fn direct_index_rows(
+    db: Db,
+    s: Snapshot,
+    inventory: pages.TieredReadInventory,
+    backend: pager.TieredPageBackend,
+    low: Bytes,
+    high: Bytes,
+    after: Option[Bytes],
+    limit: u64,
+    width: u64,
+) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
+    let grant = manifest.disk_allocation(
+        scoped fn() -> Result[Arc[pager.TieredReaderGrant], Error] {
+            Ok(arc
+                .new(pager.TieredReaderGrant(
+                store: db.store,
+                opened: s.open,
+                pin_bytes: pager.pin_partition(db.pager),
+            )))
+        },
+    )?
+    let root = pager.TieredPinRoot(
+        domain: s.open,
+        branch: s.branch,
+        generation: inventory.generation,
+        root_stamp: pages.tree_stamp(s.roots.collections),
+        tails: list.new(),
+    )
+    index_rows_pinned(
+        s.roots.collections,
+        backend,
+        inventory,
+        None,
+        grant,
+        root,
+        low,
+        high,
+        after,
+        limit,
+        width,
+    )
+}
+
+fn index_rows_pinned(
+    tree: pages.PageTree,
+    backend: pager.TieredPageBackend,
+    inventory: pages.TieredReadInventory,
+    witness: Option[read.ColdWitness],
+    grant: Arc[pager.TieredReaderGrant],
+    root: pager.TieredPinRoot,
+    low: Bytes,
+    high: Bytes,
+    after: Option[Bytes],
+    limit: u64,
+    width: u64,
+) -> Result[(List[(Bytes, Bytes)], bool), Error] waits {
+    let mut out: List[(Bytes, Bytes)] = list.new()
+    let prefix = list.slice(low, 0, 4)
+    let collection: u32 = list.word_be(prefix, 0)
+    let Some((edge, descriptor)) = page_layout.collection_slot(tree.root, prefix) else {
+        return Ok((take out, true))
     }
-    Ok((take out, false))
+    let beginning = match after {
+        Some(key) => pager.scan_page_after(key)?,
+        None => clone(low),
+    }
+    let (
+        take first,
+        take stop,
+    ) = pager.tiered_scan_bounds(descriptor, collection, take beginning, clone(high))?
+    let overlay = match tree.replay {
+        Some(replay) => std.omap.get(replay.collections, collection),
+        None => None,
+    }
+    let cached: Option[pager.TieredPageBackend] = match backend {
+        PagerDirect(
+            d,
+            owner,
+        ) => Some(PagerDirectCached(
+            d,
+            owner,
+            cell.new(Some(pager.new_tiered_cache(order.min(grant.pin_bytes, 8388608u64)))),
+        )),
+        _ => None,
+    }
+    let driver = match view cached {
+        Some(local) => view local,
+        None => view backend,
+    }
+    let mut leaf: Option[page_layout.Slot] = None
+    let mut pins = pager.empty_tiered_pins(root, grant.pin_bytes)
+    let mut start = take first
+    let mut held = 0u64
+    let mut batch = SPAN_BATCH
+    while start < stop forever {
+        let room = limit - list.len(out)
+        let found = read.retry_tiered_pinned(
+            driver,
+            inventory.packs,
+            inventory.next_stamp,
+            0,
+            witness,
+            grant,
+            root,
+            mut pins,
+            list.slice(start, 4, list.len(start)),
+            None,
+            TieredForward,
+            scoped fn(
+                attempt: core.Cell[pager.TieredTouchSet],
+                visible: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+            ) -> Result[IndexReadBatch, Error] {
+                let at = cell.new(clone(leaf))
+                let mut next = clone(start)
+                let mut charge = held
+                let mut rows: List[(Bytes, Bytes)] = list.new()
+                let mut done: Option[bool] = None
+                pager.tiered_reading(attempt, ValuesFrom)
+                while list.len(rows) < batch limit batch {
+                    pager.tiered_seek(attempt, SeekKey(clone(list.slice(next, 4, list.len(next)))))
+                    let Some(
+                        (take key, take raw),
+                    ) = pager.tiered_scan_row_at(
+                        attempt,
+                        visible,
+                        edge,
+                        collection,
+                        overlay,
+                        next,
+                        stop,
+                        false,
+                        at,
+                    )? else {
+                        done = Some(true)
+                        break
+                    }
+                    if list.len(rows) == room
+                        || maintenance.past_width(mut charge, width, key, raw) {
+                        done = Some(false)
+                        break
+                    }
+                    next = pager.scan_page_after(key)?
+                    let payload = match arc.try_unwrap(take raw) {
+                        Ok(take owned) => take owned,
+                        Error(shared) => clone(shared),
+                    }
+                    types.capacity(list.try_reserve(mut rows, 1))?
+                    list.push(mut rows, (take key, take payload))
+                }
+                Ok(IndexReadBatch(
+                    rows: take rows,
+                    next: take next,
+                    leaf: cell.into_inner(take at),
+                    held: charge,
+                    done,
+                ))
+            },
+        )
+        let IndexReadBatch(
+            rows: take rows,
+            next: take next,
+            leaf: take last,
+            held: charge,
+            done,
+        ) = match take found {
+            Error(Full(Cache(_))) if batch > 1 => {
+                batch = batch / 2
+                continue
+            },
+            Error(take problem) => return Error(take problem),
+            Ok(take ready) => take ready,
+        }
+        types.capacity(list.try_reserve(mut out, list.len(rows)))?
+        for take row in take rows {
+            list.push(mut out, take row)
+        }
+        if let Some(exhausted) = done {
+            return Ok((take out, exhausted))
+        }
+        start = take next
+        leaf = take last
+        held = charge
+        pins = pager.tiered_carry_pins(take pins, root, grant.pin_bytes, 0)
+    }
+    Ok((take out, true))
+}
+
+type IndexReadBatch {
+    rows: List[(Bytes, Bytes)],
+    next: Bytes,
+    leaf: Option[page_layout.Slot],
+    held: u64,
+    done: Option[bool]
 }
 
 // One chunk of the first Backfilling index on main, in one schema commit

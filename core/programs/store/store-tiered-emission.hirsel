@@ -143,16 +143,57 @@ pkg fn tiered_cut_frames(roots: List[pages.Roots]) -> Result[TieredCutFrames, st
     tiered_cut_frames_restamped(roots, None, mut unused)
 }
 
-// The bytes of the Hot Tiered pages and blobs under `roots`, a frame they
-// share counted once.
-pkg fn tiered_hot_bytes(roots: List[pages.Roots]) -> Result[u64, store.Error] {
-    let frames = tiered_cut_frames(roots)?
-    let mut total = 0u64
-    for item in frames.pages {
-        total = int.saturating_add(total, item.frame.size)
+fn hot_tree_bytes(root: page_layout.Slot, mut seen: Map[u64, ()]) -> Result[u64, store.Error] {
+    let HotPage(page) = view root else {
+        return Ok(0)
     }
-    for item in frames.blobs {
-        total = int.saturating_add(total, item.frame.size)
+    let image = page_layout.image_of(page)
+    let stamp = page_layout.stamp(image)
+    if stamp == 0 || map.contains(seen, stamp) {
+        return Ok(0)
+    }
+    types.capacity(map.try_reserve(mut seen, 1))?
+    map.insert(mut seen, stamp, ())
+    let mut total = page_layout.sealed_size(image)
+    for slot in 0u64 .. page_layout.count(image) {
+        if let Some(edge) = page_layout.child_slot(page, slot) {
+            total = int.saturating_add(total, hot_tree_bytes(edge, mut seen)?)
+        } else if let Some(BlobEdge(reference)) = page_layout.owning_edge(image, slot) {
+            if let Some(HotBlob(_)) = page_layout.blob_slot(page, reference.body) {
+                if !map.contains(seen, reference.stamp) {
+                    types.capacity(map.try_reserve(mut seen, 1))?
+                    map.insert(mut seen, reference.stamp, ())
+                    total = int.saturating_add(total, 8 + reference.len)
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+pkg fn hot_map_bytes(
+    root: Arc[page_layout.Page],
+    mut seen: Map[u64, ()],
+) -> Result[u64, store.Error] {
+    let image = page_layout.image_of(root)
+    let mut total = 0u64
+    for slot in 0u64 .. page_layout.count(image) {
+        if page_layout.level(image) != 0 {
+            let child = option.unwrap(page_layout.child(root, slot))
+            total = int.saturating_add(total, hot_map_bytes(child, mut seen)?)
+        } else if let Some(_) = page_layout.tiered_root_at(image, slot) {
+            let edge = option.unwrap(page_layout.child_slot(root, slot))
+            total = int.saturating_add(total, hot_tree_bytes(edge, mut seen)?)
+        }
+    }
+    Ok(total)
+}
+
+pkg fn tiered_hot_bytes(roots: List[pages.Roots]) -> Result[u64, store.Error] {
+    let mut total = 0u64
+    let mut seen: Map[u64, ()] = map.new()
+    for held in roots {
+        total = int.saturating_add(total, hot_map_bytes(held.collections.root, mut seen)?)
     }
     Ok(total)
 }
@@ -233,6 +274,13 @@ pkg fn zstd1_cut_bytes() -> u64 noalloc {
 // most 90% of the logical bytes it encodes, floor(logical * 9 / 10).
 pkg fn zstd1_wire_limit(logical: u64) -> u64 noalloc {
     logical * 9 / 10
+}
+
+fn planned_payload(mut buffer: Bytes) -> Bytes {
+    if list.capacity(buffer) == list.len(buffer) {
+        return replace(mut buffer, list.new())
+    }
+    clone(buffer)
 }
 
 // The frame's kept Zstd1 encoding; None keeps the frame Raw.
@@ -354,7 +402,7 @@ fn zstd1_kept(
                     wire,
                 )
             }
-            Ok(Some(clone(zstd.out)))
+            Ok(Some(planned_payload(mut zstd.out)))
         },
     }
 }
@@ -463,7 +511,7 @@ pkg fn plan_tiered_frame(
             }
             match kept {
                 Some(take encoded) => (0x0021, 3, checksum, Encoded(take encoded)),
-                None => (0x0021, 1, checksum, Encoded(clone(scratch))),
+                None => (0x0021, 1, checksum, Encoded(planned_payload(mut scratch))),
             }
         },
     }

@@ -107,17 +107,48 @@ pkg fn tx_tiered_stopped(attempt: core.Cell[pager.TieredTouchSet]) -> Result[(),
     Ok(())
 }
 
-// The next row of a Tiered Tx cursor, or None once [from, to) is spent.
+pkg type TieredRows: send {
+    collection: u32,
+    staged: std.omap.Cursor[Bytes, Option[Arc[Bytes]]],
+    nearest: Option[(Bytes, Option[Arc[Bytes]])],
+    leaf: Option[page_layout.Slot],
+    from: Bytes,
+    to: Bytes,
+    reverse: bool
+}
+
+pkg fn tiered_rows(
+    collection: u32,
+    staged: std.omap.OMap[Bytes, Option[Arc[Bytes]]],
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+) -> TieredRows {
+    let mut cursor = if reverse {
+        std.omap.range_reverse(staged, Included(clone(low)), Excluded(clone(high)))
+    } else {
+        std.omap.range(staged, Included(clone(low)), Excluded(clone(high)))
+    }
+    let nearest = std.omap.next(mut cursor)
+    TieredRows(
+        collection,
+        staged: take cursor,
+        nearest: take nearest,
+        leaf: None,
+        from: clone(low),
+        to: clone(high),
+        reverse,
+    )
+}
+
 pkg fn next_tiered_in(
     tree: pages.PageTree,
     attempt_record: Option[core.Cell[pager.TieredTouchSet]],
     pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
-    collection: u32,
-    staged: std.omap.OMap[Bytes, Option[Arc[Bytes]]],
-    mut from: Bytes,
-    mut to: Bytes,
-    reverse: bool,
+    mut walk: TieredRows,
 ) -> Result[Option[(Bytes, Arc[Bytes])], store.Error] {
+    let collection = walk.collection
+    let reverse = walk.reverse
     let Some(
         (edge, descriptor),
     ) = page_layout.collection_slot(tree.root, catalog.prefix(collection)?) else {
@@ -134,26 +165,18 @@ pkg fn next_tiered_in(
         Some(replay) => std.omap.get(replay.collections, collection),
         None => None,
     }
-    while from < to forever {
-        let nearest = {
-            let mut cursor = if reverse {
-                std.omap.range_reverse(staged, Included(clone(from)), Excluded(clone(to)))
-            } else {
-                std.omap.range(staged, Included(clone(from)), Excluded(clone(to)))
-            }
-            std.omap.next(mut cursor)
-        }
+    while walk.from < walk.to forever {
         // The nearest staged row caps the Cold search; a Cold row inside the
         // cap has no staged op.
-        let (take low, take high) = match nearest {
+        let (take low, take high) = match walk.nearest {
             Some((key, _)) => if reverse {
                 let mut after = clone(key)
                 list.push(mut after, 0u8)
-                (take after, clone(to))
+                (take after, clone(walk.to))
             } else {
-                (clone(from), clone(key))
+                (clone(walk.from), clone(key))
             },
-            None => (clone(from), clone(to)),
+            None => (clone(walk.from), clone(walk.to)),
         }
         let (
             take start,
@@ -182,7 +205,8 @@ pkg fn next_tiered_in(
                     ValuesFrom
                 },
             )
-            let found = pager.tiered_scan_row(
+            let leaf = cell.new(replace(mut walk.leaf, None))
+            let found = pager.tiered_scan_row_at(
                 attempt,
                 pins,
                 edge,
@@ -191,7 +215,9 @@ pkg fn next_tiered_in(
                 start,
                 stop,
                 reverse,
+                leaf,
             )?
+            walk.leaf = cell.into_inner(take leaf)
             pager.tiered_seek(attempt, SeekOperation)
             take found
         } else {
@@ -200,18 +226,19 @@ pkg fn next_tiered_in(
         let (take key, take value) = match take cold {
             Some(take row) => take row,
             None => {
-                let Some((take key, take staged_value)) = take nearest else {
-                    from = clone(to)
+                let Some((take key, take staged_value)) = replace(mut walk.nearest, None) else {
+                    walk.from = clone(walk.to)
                     return Ok(None)
                 }
+                walk.nearest = std.omap.next(mut walk.staged)
                 let Some(take value) = take staged_value else {
                     // A staged delete: step past it.
                     if reverse {
-                        to = take key
+                        walk.to = take key
                     } else {
                         let mut after = take key
                         list.push(mut after, 0u8)
-                        from = take after
+                        walk.from = take after
                     }
                     continue
                 }
@@ -219,36 +246,17 @@ pkg fn next_tiered_in(
             },
         }
         if reverse {
-            to = clone(key)
+            walk.to = clone(key)
         } else {
             let mut after = clone(key)
             list.push(mut after, 0u8)
-            from = take after
+            walk.from = take after
         }
         return Ok(Some((take key, take value)))
     }
     Ok(None)
 }
 
-pkg fn next_tiered_index_row(
-    tree: pages.PageTree,
-    attempt: Option[core.Cell[pager.TieredTouchSet]],
-    pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
-    staged: std.omap.OMap[Bytes, Option[Arc[Bytes]]],
-    id: u32,
-    low: Bytes,
-    high: Bytes,
-) -> Result[Option[(Bytes, Arc[Bytes])], store.Error] {
-    let mut start = clone(low)
-    let mut stop = clone(high)
-    next_tiered_in(tree, attempt, pins, id, staged, mut start, mut stop, false)
-}
-
-// A tail uses the deciding attempt for both roots (§1.14 "Mixed
-// residency"). Each side is read through its own descriptor, and a miss in
-// the published pin names that tail base, `base_source`, so it resolves
-// through the pin's own inventory (§13.3 "A miss names its source tree").
-// The pin's tree has no Tx edits.
 pkg fn read_tiered_tail[C, T](
     input: TieredReadInput,
     base: pages.PageTree,
@@ -292,14 +300,14 @@ pkg fn read_tiered_tail[C, T](
     }
     let empty: std.omap.OMap[Bytes, Option[Arc[Bytes]]] = std.omap.new()
     for span in spans {
-        let mut from = clone(span.0)
-        let mut to = clone(span.0)
+        let mut from = tiered_rows(id, empty, span.0, span.1, false)
+        let mut to = tiered_rows(id, staged, span.0, span.1, false)
         let mut old_row: Option[(Bytes, Arc[Bytes])] = if old.rows == 0 {
             None
         } else {
-            next_tail_row(input, base, base_source, id, old_paged, empty, mut from, span.1)?
+            next_tail_row(input, base, base_source, old_paged, mut from)?
         }
-        let mut new_row = next_tail_row(input, head, 0, id, new_paged, staged, mut to, span.1)?
+        let mut new_row = next_tail_row(input, head, 0, new_paged, mut to)?
         loop forever {
             let comparison = match view old_row {
                 Some((key, _)) => match view new_row {
@@ -340,19 +348,10 @@ pkg fn read_tiered_tail[C, T](
                 }
             }
             if comparison != Greater {
-                old_row = next_tail_row(
-                    input,
-                    base,
-                    base_source,
-                    id,
-                    old_paged,
-                    empty,
-                    mut from,
-                    span.1,
-                )?
+                old_row = next_tail_row(input, base, base_source, old_paged, mut from)?
             }
             if comparison != Less {
-                new_row = next_tail_row(input, head, 0, id, new_paged, staged, mut to, span.1)?
+                new_row = next_tail_row(input, head, 0, new_paged, mut to)?
             }
         }
     }
@@ -363,13 +362,10 @@ fn next_tail_row(
     input: TieredReadInput,
     tree: pages.PageTree,
     source: u64,
-    id: u32,
     paged: bool,
-    staged: std.omap.OMap[Bytes, Option[Arc[Bytes]]],
-    mut start: Bytes,
-    high: Bytes,
+    mut walk: TieredRows,
 ) -> Result[Option[(Bytes, Arc[Bytes])], store.Error] {
-    if start >= high {
+    if walk.from >= walk.to {
         return Ok(None)
     }
     if paged {
@@ -377,25 +373,15 @@ fn next_tail_row(
         let Some(attempt) = view input.attempt else {
             fail("store: a Tiered tail side without an attempt record")
         }
-        let mut stop = clone(high)
         pager.tiered_source(attempt, source)
-        let found = next_tiered_in(
-            tree,
-            input.attempt,
-            input.pins,
-            id,
-            staged,
-            mut start,
-            mut stop,
-            false,
-        )
+        let found = next_tiered_in(tree, input.attempt, input.pins, mut walk)
         pager.tiered_source(attempt, 0)
         return found
     }
-    let mut rows = byte_cursor(tree, Included(clone(start)), high)?
+    let mut rows = byte_cursor(tree, Included(clone(walk.from)), walk.to)?
     let found = catalog.next_bytes(mut rows)?
     if let Some(row) = view found {
-        start = pager.scan_page_after(row.0)?
+        walk.from = pager.scan_page_after(row.0)?
     }
     Ok(take found)
 }

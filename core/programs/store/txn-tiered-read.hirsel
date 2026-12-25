@@ -427,15 +427,6 @@ fn tx_page_row[Event: inert + shareable + send](
 // tree through the call's attempt. Staged rows of Tiered collections are not
 // materialized into the Tx's page tree; Log appends are read through the
 // Log tail.
-// A Tx cursor over one Tiered collection. `from` and `to` bound the rows
-// the cursor has not returned.
-pkg type TxTieredRows {
-    collection: u32,
-    staged: std.omap.OMap[Bytes, Option[Arc[Bytes]]],
-    from: Bytes,
-    to: Bytes
-}
-
 // The transaction indexes its staged table and index edits as it writes them.
 type TieredWrites {
     rows: std.omap.OMap[Bytes, Option[Arc[Bytes]]],
@@ -514,7 +505,8 @@ pkg fn tx_tiered_rows[Event: inert + shareable + send](
     low: Bytes,
     high: Bytes,
     staged: bool,
-) -> Result[Option[TxTieredRows], store.Error] {
+    reverse: bool,
+) -> Result[Option[read.TieredRows], store.Error] {
     if !tx_tiered_descriptor(tx, collection)? {
         return Ok(None)
     }
@@ -523,12 +515,7 @@ pkg fn tx_tiered_rows[Event: inert + shareable + send](
     } else {
         std.omap.new()
     }
-    Ok(Some(TxTieredRows(
-        collection: collection,
-        staged: take rows,
-        from: clone(low),
-        to: clone(high),
-    )))
+    Ok(Some(read.tiered_rows(collection, rows, low, high, reverse)))
 }
 
 // The rows of a Tiered table in [low, high): the committed count by rank
@@ -620,6 +607,7 @@ pkg scoped type IndexTiered {
     attempt: View[Option[core.Cell[pager.TieredTouchSet]]],
     pins: View[Map[pager.TieredCacheKey, Arc[format.TieredFrame]]],
     staged: std.omap.OMap[Bytes, Option[Arc[Bytes]]],
+    rows: Option[read.TieredRows],
 }
 
 fn tx_index_tiered[Event: inert + shareable + send](
@@ -628,17 +616,28 @@ fn tx_index_tiered[Event: inert + shareable + send](
     if let None = tx.attempt {
         return Ok(None)
     }
-    Ok(Some(IndexTiered(attempt: tx.attempt, pins: tx.pins, staged: tx_tiered_snapshot(tx))))
+    Ok(Some(IndexTiered(
+        attempt: tx.attempt,
+        pins: tx.pins,
+        staged: tx_tiered_snapshot(tx),
+        rows: None,
+    )))
 }
 
 pkg fn next_index_tiered_row(
     tree: pages.PageTree,
-    context: IndexTiered,
+    mut context: IndexTiered,
     id: u32,
     low: Bytes,
     high: Bytes,
 ) -> Result[Option[(Bytes, Arc[Bytes])], store.Error] {
-    read.next_tiered_index_row(tree, context.attempt, context.pins, context.staged, id, low, high)
+    if let None = context.rows {
+        context.rows = Some(read.tiered_rows(id, context.staged, low, high, false))
+    }
+    match context.rows {
+        Some(mut rows) => read.next_tiered_in(tree, context.attempt, context.pins, mut rows),
+        None => fail("store: missing index cursor"),
+    }
 }
 
 fn resolve_tx_tiered_primary(
@@ -837,15 +836,16 @@ pkg fn gather_index_tiered(
     let tiered = index_tiered_view(context)
     let mut low = clone(key)
     list.push(mut low, 0u8)
+    let mut rows = read.tiered_rows(id, context.staged, low, high, false)
     while !pager.tiered_blocked(attempt) forever {
-        let (take found, take raw) = match next_index_tiered_row(tree, context, id, low, high) {
+        let (
+            take found,
+            take raw,
+        ) = match read.next_tiered_in(tree, context.attempt, context.pins, mut rows) {
             Ok(Some(take row)) => take row,
             _ => break,
         }
         probe_tx_tiered_index_primary(tiered, table, unique, skip, tree, found, raw)
-        let mut after = take found
-        list.push(mut after, 0u8)
-        low = take after
     }
     pager.tiered_gather(attempt, false)
     Ok(())
