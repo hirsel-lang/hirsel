@@ -1,18 +1,61 @@
-type ChannelState {
+type ChannelHeader {
     refs: u64,
     open: u64,
     capacity: u64,
     stride: u64,
-    clean: u64,
+    receivers: u64,
     depth: u64,
     tail: u64,
     head: u64,
     lock: u64,
     rows: u64,
+}
+
+type PlainChannel {
+    header: ChannelHeader,
+    try_sends: u64,
+    clean: u64,
+    senders: u64,
+    reserved: u64,
+}
+
+type ConnChannel {
+    header: ChannelHeader,
+    reserved: u64,
+    room_waiters: u64,
+    watch: u64,
+    transfer_lock: u64,
     room: u64,
     limit: u64,
-    senders: u64,
-    receivers: u64,
+}
+
+@private_kernel
+fn channel_layout_ok() -> bool noalloc {
+    bytes[ChannelHeader] == 80
+        && rt.offset_of(ChannelHeader, refs) == 0
+        && rt.offset_of(ChannelHeader, open) == 8
+        && rt.offset_of(ChannelHeader, capacity) == 16
+        && rt.offset_of(ChannelHeader, stride) == 24
+        && rt.offset_of(ChannelHeader, receivers) == 32
+        && rt.offset_of(ChannelHeader, depth) == 40
+        && rt.offset_of(ChannelHeader, tail) == 48
+        && rt.offset_of(ChannelHeader, head) == 56
+        && rt.offset_of(ChannelHeader, lock) == 64
+        && rt.offset_of(ChannelHeader, rows) == 72
+        && bytes[PlainChannel] == 112
+        && rt.offset_of(PlainChannel, header) == 0
+        && rt.offset_of(PlainChannel, try_sends) == 80
+        && rt.offset_of(PlainChannel, clean) == 88
+        && rt.offset_of(PlainChannel, senders) == 96
+        && rt.offset_of(PlainChannel, reserved) == 104
+        && bytes[ConnChannel] == 128
+        && rt.offset_of(ConnChannel, header) == 0
+        && rt.offset_of(ConnChannel, reserved) == 80
+        && rt.offset_of(ConnChannel, room_waiters) == 88
+        && rt.offset_of(ConnChannel, watch) == 96
+        && rt.offset_of(ConnChannel, transfer_lock) == 104
+        && rt.offset_of(ConnChannel, room) == 112
+        && rt.offset_of(ConnChannel, limit) == 120
 }
 
 type ChannelWait {
@@ -188,24 +231,33 @@ fn wake_first(ring: u64) noalloc {
 // held, and a woken waiter takes it before its stack goes away.
 @private_kernel
 fn stir(p: u64) noalloc {
-    let state = rt.borrow(ChannelState, p)
+    let state = rt.borrow(ChannelHeader, p)
     let depth = state.depth
     if state.receivers != 0
-        && (depth != 0 || rt.atomic_load64(p + rt.offset_of(ChannelState, refs), Acquire) == 1) {
-        wake_first(p + rt.offset_of(ChannelState, receivers))
+        && (depth != 0 || rt.atomic_load64(p + rt.offset_of(ChannelHeader, refs), Acquire) == 1) {
+        wake_first(p + rt.offset_of(ChannelHeader, receivers))
     }
-    let sender = state.senders
+    let queue = if state.rows == 0 {
+        p + rt.offset_of(PlainChannel, senders)
+    } else {
+        p + rt.offset_of(ConnChannel, room_waiters)
+    }
+    let sender = rt.load64(queue)
     if sender != 0 {
-        let fits = depth < state.capacity && rt.borrow(ChannelWait, sender).cost <= state.room
+        let fits = depth < state.capacity
+            && (
+                state.rows == 0
+                    || rt.borrow(ChannelWait, sender).cost <= rt.borrow(ConnChannel, p).room
+            )
         if fits || state.open == 0 {
-            wake_first(p + rt.offset_of(ChannelState, senders))
+            wake_first(queue)
         }
     }
 }
 
 @private_kernel
 fn enter_channel(p: u64, ring: u64, wait: u64) noalloc {
-    lock(p + rt.offset_of(ChannelState, lock))
+    lock(p + rt.offset_of(ChannelHeader, lock))
     if rt.borrow(ChannelWait, wait).next != 0 {
         unlink_wait(ring, wait)
     }
@@ -224,7 +276,7 @@ fn park_channel(p: u64, ring: u64, wait: u64, blocked: bool, site: u64) -> u8 no
     } else {
         stir(p)
     }
-    unlock(p + rt.offset_of(ChannelState, lock))
+    unlock(p + rt.offset_of(ChannelHeader, lock))
     ticket.tried = 1
     let cell = ticket.cell
     if parked {
@@ -252,20 +304,23 @@ fn channel(
     capacity: u64,
     size: u64,
     logical: u64,
-    clean: u64,
+    header_bytes: u64,
     room: u64,
     site: u64,
 ) -> Channel noalloc {
+    if !channel_layout_ok() {
+        stop(102)
+    }
     if capacity == 0 {
         hirsel_core_raise_builtin(ctx, 1u8, site)
         Channel(sender: 0, receiver: 0, available: 0, status: 1u8)
     } else {
         let overflow = product_overflows(capacity, logical, 64 + room)
-            || product_overflows(capacity, size, bytes[ChannelState])
+            || product_overflows(capacity, size, header_bytes)
         let r = hirsel_core_alloc(
             ctx,
             0,
-            bytes[ChannelState] + capacity * size,
+            header_bytes + capacity * size,
             16,
             64 + room + capacity * logical,
             overflow,
@@ -273,13 +328,12 @@ fn channel(
         )
         let p = r.ptr
         if p != 0 {
-            let state = rt.borrow_mut(ChannelState, p)
-            rt.zero(p, bytes[ChannelState])
+            rt.zero(p, header_bytes)
+            let state = rt.borrow_mut(ChannelHeader, p)
             state.refs = 2
             state.open = 1
             state.capacity = capacity
             state.stride = size
-            state.clean = clean
         }
         Channel(sender: p, receiver: p, available: r.available, status: 0u8)
     }
@@ -292,29 +346,34 @@ pub fn hirsel_core_channel_new(
     item: ValueLayout,
     site: u64,
 ) -> Channel noalloc {
-    channel(ctx, capacity, item.size, item.logical, item.clean, 0, site)
+    let r = channel(ctx, capacity, item.size, item.logical, bytes[PlainChannel], 0, site)
+    if r.sender != 0 {
+        let plain = rt.borrow_mut(PlainChannel, r.sender)
+        plain.clean = item.clean
+    }
+    r
 }
 
 @private_kernel
 pub fn hirsel_core_channel_depth(p: u64) -> u64 noalloc {
-    rt.atomic_load64(p + rt.offset_of(ChannelState, depth), Acquire)
+    rt.atomic_load64(p + rt.offset_of(ChannelHeader, depth), Acquire)
 }
 
 @private_kernel
 pub fn hirsel_core_channel_sender(p: u64) -> u64 noalloc {
-    hirsel_core_share(p + rt.offset_of(ChannelState, refs), true)
+    hirsel_core_share(p + rt.offset_of(ChannelHeader, refs), true)
     p
 }
 
 @private_kernel
 fn release_channel(p: u64) noalloc {
-    let state = rt.borrow(ChannelState, p)
-    lock(p + rt.offset_of(ChannelState, lock))
-    let last = hirsel_core_arc_decrement_for_replay(p + rt.offset_of(ChannelState, refs))
+    let state = rt.borrow(ChannelHeader, p)
+    lock(p + rt.offset_of(ChannelHeader, lock))
+    let last = hirsel_core_arc_decrement_for_replay(p + rt.offset_of(ChannelHeader, refs))
     if !last {
         stir(p)
     }
-    unlock(p + rt.offset_of(ChannelState, lock))
+    unlock(p + rt.offset_of(ChannelHeader, lock))
     if last {
         if state.rows != 0 {
             discard(state.rows)
@@ -329,8 +388,8 @@ pub fn hirsel_core_sender_drop(p: u64) noalloc {
 }
 
 @private_kernel
-fn ring_step(p: u64, offset: u64) -> u64 noalloc {
-    let state = rt.borrow(ChannelState, p)
+fn ring_step(p: u64, offset: u64, header_bytes: u64) -> u64 noalloc {
+    let state = rt.borrow(ChannelHeader, p)
     let i = rt.load64(p + offset)
     rt.store64(
         p + offset,
@@ -340,12 +399,12 @@ fn ring_step(p: u64, offset: u64) -> u64 noalloc {
             i + 1
         },
     )
-    p + bytes[ChannelState] + state.stride * i
+    p + header_bytes + state.stride * i
 }
 
 @private_kernel
-fn ring_pop_back(p: u64) -> u64 noalloc {
-    let state = rt.borrow_mut(ChannelState, p)
+fn ring_pop_back(p: u64, header_bytes: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(ChannelHeader, p)
     let tail = state.tail
     let i = if tail == 0 {
         state.capacity - 1
@@ -353,80 +412,95 @@ fn ring_pop_back(p: u64) -> u64 noalloc {
         tail - 1
     }
     state.tail = i
-    p + bytes[ChannelState] + state.stride * i
+    p + header_bytes + state.stride * i
 }
 
 @private_kernel
 fn put_item(p: u64, src: u64) -> u8 noalloc {
-    let state = rt.borrow(ChannelState, p)
+    let state = rt.borrow(ChannelHeader, p)
     let n = state.depth
     if state.open == 0 {
         2u8
     } else if n == state.capacity {
         1u8
     } else {
-        rt.copy(ring_step(p, rt.offset_of(ChannelState, tail)), src, state.stride)
-        rt.atomic_store64(p + rt.offset_of(ChannelState, depth), n + 1, Release)
+        rt.copy(
+            ring_step(p, rt.offset_of(ChannelHeader, tail), bytes[PlainChannel]),
+            src,
+            state.stride,
+        )
+        rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n + 1, Release)
         0u8
     }
 }
 
 @private_kernel
 fn take_item(p: u64, dest: u64) -> u8 noalloc {
-    let state = rt.borrow(ChannelState, p)
+    let state = rt.borrow(ChannelHeader, p)
     let n = state.depth
     if n == 0 {
-        if rt.atomic_load64(p + rt.offset_of(ChannelState, refs), Acquire) == 1 {
+        if rt.atomic_load64(p + rt.offset_of(ChannelHeader, refs), Acquire) == 1 {
             2u8
         } else {
             1u8
         }
     } else {
-        rt.copy(dest, ring_step(p, rt.offset_of(ChannelState, head)), state.stride)
-        rt.atomic_store64(p + rt.offset_of(ChannelState, depth), n - 1, Release)
+        rt.copy(
+            dest,
+            ring_step(p, rt.offset_of(ChannelHeader, head), bytes[PlainChannel]),
+            state.stride,
+        )
+        rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n - 1, Release)
         0u8
     }
 }
 
 @private_kernel
 pub fn hirsel_core_try_send(p: u64, src: u64) -> u8 noalloc {
-    lock(p + rt.offset_of(ChannelState, lock))
+    lock(p + rt.offset_of(ChannelHeader, lock))
     let result = put_item(p, src)
     stir(p)
-    unlock(p + rt.offset_of(ChannelState, lock))
+    unlock(p + rt.offset_of(ChannelHeader, lock))
     result
 }
 
 @private_kernel
 pub fn hirsel_core_try_receive(p: u64, dest: u64) -> u8 noalloc {
-    lock(p + rt.offset_of(ChannelState, lock))
+    lock(p + rt.offset_of(ChannelHeader, lock))
     let result = take_item(p, dest)
     stir(p)
-    unlock(p + rt.offset_of(ChannelState, lock))
+    unlock(p + rt.offset_of(ChannelHeader, lock))
     result
 }
 
 @private_kernel
 pub fn hirsel_core_receiver_close(p: u64) noalloc {
-    let state = rt.borrow_mut(ChannelState, p)
-    lock(p + rt.offset_of(ChannelState, lock))
+    let state = rt.borrow_mut(ChannelHeader, p)
+    lock(p + rt.offset_of(ChannelHeader, lock))
     state.open = 0
     stir(p)
-    unlock(p + rt.offset_of(ChannelState, lock))
+    unlock(p + rt.offset_of(ChannelHeader, lock))
 }
 
 @private_kernel
 pub fn hirsel_core_receiver_drop(ctx: u64, p: u64) -> u8 noalloc {
-    let state = rt.borrow_mut(ChannelState, p)
+    let state = rt.borrow_mut(ChannelHeader, p)
     hirsel_core_receiver_close(p)
     let mut status = 0u8
     // Nothing is sent to a closed queue, so only this loop changes the count.
     while state.depth > 0 {
-        let data = ring_pop_back(p)
+        let data = ring_pop_back(
+            p,
+            if state.rows == 0 {
+                bytes[PlainChannel]
+            } else {
+                bytes[ConnChannel]
+            },
+        )
         state.depth = state.depth - 1
         if state.rows != 0 {
             move_owners(ctx, state.rows, data + bytes[u64], 0, true)
-        } else if cleanup(ctx, p + rt.offset_of(ChannelState, clean), data) {
+        } else if cleanup(ctx, p + rt.offset_of(PlainChannel, clean), data) {
             status = 1u8
         }
     }
@@ -458,9 +532,9 @@ fn transfer(
 ) -> Transfer noalloc {
     let wait = rt.stack_alloc(bytes[ChannelWait], 8)
     let ring = if send {
-        p + rt.offset_of(ChannelState, senders)
+        p + rt.offset_of(PlainChannel, senders)
     } else {
-        p + rt.offset_of(ChannelState, receivers)
+        p + rt.offset_of(ChannelHeader, receivers)
     }
     open_wait(wait, ctx, 0, timed, clock, deadline)
     let mut result = 1u8
@@ -550,12 +624,20 @@ pub fn hirsel_core_conn_new(
     if cap > 0x3fffff || room > 0xffffffffff || product_overflows(cap, logical, 64 + room) {
         Channel(sender: 0, receiver: 0, available: 0, status: 0u8)
     } else {
-        let r = channel(ctx, cap, rt.load64(cross) + bytes[u64], logical, 0, room, site)
+        let r = channel(
+            ctx,
+            cap,
+            rt.load64(cross) + bytes[u64],
+            logical,
+            bytes[ConnChannel],
+            room,
+            site,
+        )
         if r.sender != 0 {
-            let state = rt.borrow_mut(ChannelState, r.sender)
-            state.rows = rows_for(ctx, cross)
-            state.room = room
-            state.limit = room
+            let conn = rt.borrow_mut(ConnChannel, r.sender)
+            conn.header.rows = rows_for(ctx, cross)
+            conn.room = room
+            conn.limit = room
         }
         r
     }
@@ -584,7 +666,8 @@ pub fn hirsel_core_conn_send(
     site: u64,
     wait: bool,
 ) -> Transfer noalloc {
-    let state = rt.borrow_mut(ChannelState, p)
+    let state = rt.borrow(ChannelHeader, p)
+    let conn = rt.borrow_mut(ConnChannel, p)
     let rows = state.rows
     let cost = content_charge(rows, data)
     let entry = rt.stack_alloc(bytes[ChannelWait], 8)
@@ -597,7 +680,7 @@ pub fn hirsel_core_conn_send(
         if wait {
             status = hirsel_core_check_cancel(ctx, site)
         }
-        enter_channel(p, p + rt.offset_of(ChannelState, senders), entry)
+        enter_channel(p, p + rt.offset_of(ConnChannel, room_waiters), entry)
         if status == 0u8 {
             // A refund that the receiver posted before this room or close comes first.
             if rt.atomic_load8(ctx + rt.offset_of(Context, refund_flag), Acquire) != 0 {
@@ -606,19 +689,25 @@ pub fn hirsel_core_conn_send(
             let n = state.depth
             if state.open == 0 {
                 kind = 1u8
-            } else if cost > state.limit {
+            } else if cost > conn.limit {
                 large = true
-            } else if n < state.capacity && cost <= state.room {
-                let item = ring_step(p, rt.offset_of(ChannelState, tail))
+            } else if n < state.capacity && cost <= conn.room {
+                let item = ring_step(p, rt.offset_of(ChannelHeader, tail), bytes[ConnChannel])
                 rt.store64(item, cost)
                 pack_item(ctx, rows, data, item + bytes[u64], state.stride - bytes[u64])
-                state.room = state.room - cost
-                rt.atomic_store64(p + rt.offset_of(ChannelState, depth), n + 1, Release)
+                conn.room = conn.room - cost
+                rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n + 1, Release)
                 kind = 0u8
             }
         }
         waiting = wait && kind == 2u8 && status == 0u8 && !large
-        let parked = park_channel(p, p + rt.offset_of(ChannelState, senders), entry, waiting, site)
+        let parked = park_channel(
+            p,
+            p + rt.offset_of(ConnChannel, room_waiters),
+            entry,
+            waiting,
+            site,
+        )
         if large {
             hirsel_core_raise_builtin(ctx, 1u8, site)
             status = 1u8
@@ -657,7 +746,8 @@ fn receive_item(
     clock: u64,
     deadline: u64,
 ) -> Pair noalloc {
-    let state = rt.borrow_mut(ChannelState, p)
+    let state = rt.borrow(ChannelHeader, p)
+    let conn = rt.borrow_mut(ConnChannel, p)
     let entry = rt.stack_alloc(bytes[ChannelWait], 8)
     open_wait(entry, ctx, 0, timed, clock, deadline)
     let mut r = Pair(first: 3, second: 0)
@@ -667,7 +757,7 @@ fn receive_item(
             r.first = 256
         }
         let expired = wait_expired(entry)
-        enter_channel(p, p + rt.offset_of(ChannelState, receivers), entry)
+        enter_channel(p, p + rt.offset_of(ChannelHeader, receivers), entry)
         if r.first == 3 {
             // A refund that a sender posted before this item or close comes first.
             if rt.atomic_load8(ctx + rt.offset_of(Context, refund_flag), Acquire) != 0 {
@@ -675,7 +765,7 @@ fn receive_item(
             }
             let n = hirsel_core_channel_depth(p)
             if n != 0 {
-                let cost = rt.load64(p + bytes[ChannelState] + state.head * state.stride)
+                let cost = rt.load64(p + bytes[ConnChannel] + state.head * state.stride)
                 let payer = rt.borrow(Context, ctx).payer
                 let admission = if cost == 0 {
                     Allocation(ptr: payer, requested: 0, available: 0)
@@ -687,20 +777,22 @@ fn receive_item(
                 } else {
                     rt.copy(
                         data,
-                        ring_step(p, rt.offset_of(ChannelState, head)) + bytes[u64],
+                        ring_step(p, rt.offset_of(ChannelHeader, head), bytes[ConnChannel])
+                            + bytes[u64],
                         state.stride - bytes[u64],
                     )
                     move_owners(ctx, state.rows, data, admission.ptr, false)
-                    state.room = state.room + cost
-                    rt.atomic_store64(p + rt.offset_of(ChannelState, depth), n - 1, Release)
+                    conn.room = conn.room + cost
+                    rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n - 1, Release)
                     r.first = 0
                 }
-            } else if rt.atomic_load64(p + rt.offset_of(ChannelState, refs), Acquire) == 1 {
+            } else if rt.atomic_load64(p + rt.offset_of(ChannelHeader, refs), Acquire) == 1 {
                 r.first = 1
             }
         }
         waiting = wait && r.first == 3 && !expired
-        if park_channel(p, p + rt.offset_of(ChannelState, receivers), entry, waiting, site) != 0u8 {
+        if park_channel(p, p + rt.offset_of(ChannelHeader, receivers), entry, waiting, site)
+            != 0u8 {
             r.first = 256
             waiting = false
         }

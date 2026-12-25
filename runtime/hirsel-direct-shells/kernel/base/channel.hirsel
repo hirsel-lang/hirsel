@@ -1,3 +1,77 @@
+type ChannelHeader {
+    refs: u64,
+    open: u64,
+    capacity: u64,
+    stride: u64,
+    receivers: u64,
+    depth: u64,
+    tail: u64,
+    head: u64,
+    lock: u64,
+    rows: u64,
+}
+
+type PlainChannel {
+    header: ChannelHeader,
+    try_sends: u64,
+    clean: u64,
+    senders: u64,
+    reserved: u64,
+}
+
+type ConnChannel {
+    header: ChannelHeader,
+    reserved: u64,
+    room_waiters: u64,
+    watch: u64,
+    transfer_lock: u64,
+    room: u64,
+    limit: u64,
+}
+
+type RingTicket {
+    next: u64,
+    ctx: u64,
+    reserved: u64,
+    word: Inline[u64, 3],
+    prev: u64,
+}
+
+@private_kernel
+fn channel_layout_ok() -> bool noalloc {
+    bytes[ChannelHeader] == 80
+        && rt.offset_of(ChannelHeader, refs) == 0
+        && rt.offset_of(ChannelHeader, open) == 8
+        && rt.offset_of(ChannelHeader, capacity) == 16
+        && rt.offset_of(ChannelHeader, stride) == 24
+        && rt.offset_of(ChannelHeader, receivers) == 32
+        && rt.offset_of(ChannelHeader, depth) == 40
+        && rt.offset_of(ChannelHeader, tail) == 48
+        && rt.offset_of(ChannelHeader, head) == 56
+        && rt.offset_of(ChannelHeader, lock) == 64
+        && rt.offset_of(ChannelHeader, rows) == 72
+        && bytes[PlainChannel] == 112
+        && rt.offset_of(PlainChannel, header) == 0
+        && rt.offset_of(PlainChannel, try_sends) == 80
+        && rt.offset_of(PlainChannel, clean) == 88
+        && rt.offset_of(PlainChannel, senders) == 96
+        && rt.offset_of(PlainChannel, reserved) == 104
+        && bytes[ConnChannel] == 128
+        && rt.offset_of(ConnChannel, header) == 0
+        && rt.offset_of(ConnChannel, reserved) == 80
+        && rt.offset_of(ConnChannel, room_waiters) == 88
+        && rt.offset_of(ConnChannel, watch) == 96
+        && rt.offset_of(ConnChannel, transfer_lock) == 104
+        && rt.offset_of(ConnChannel, room) == 112
+        && rt.offset_of(ConnChannel, limit) == 120
+        && bytes[RingTicket] == 56
+        && rt.offset_of(RingTicket, next) == 0
+        && rt.offset_of(RingTicket, ctx) == 8
+        && rt.offset_of(RingTicket, word) == 24
+        && rt.offset_of(RingTicket, prev) == 48
+        && room_layout_ok()
+}
+
 @private_kernel
 fn product_overflows(a: u64, b: u64, base: u64) -> bool noalloc {
     // Two 32-bit factors fit before the add. For one wider factor,
@@ -20,20 +94,23 @@ fn channel(
     capacity: u64,
     size: u64,
     logical: u64,
-    clean: u64,
+    header_bytes: u64,
     room: u64,
     site: u64,
 ) -> ChannelNew noalloc {
+    if !channel_layout_ok() {
+        stop(102)
+    }
     if capacity == 0 {
         hirsel_core_raise_builtin(ctx, 1u8, site)
         ChannelNew(sender: 0, receiver: 0, available: 0, status: 1u8)
     } else {
         let overflow = product_overflows(capacity, logical, 64 + room)
-            || product_overflows(capacity, size, 112)
+            || product_overflows(capacity, size, header_bytes)
         let r = hirsel_core_alloc(
             ctx,
             0,
-            112 + capacity * size,
+            header_bytes + capacity * size,
             16,
             64 + room + capacity * logical,
             overflow,
@@ -41,12 +118,12 @@ fn channel(
         )
         let p = r.ptr
         if p != 0 {
-            rt.zero(p, 112)
-            rt.store64(p, 2)
-            rt.store64(p + 8, 1)
-            rt.store64(p + 16, capacity)
-            rt.store64(p + 24, size)
-            rt.store64(p + 32, clean)
+            rt.zero(p, header_bytes)
+            let state = rt.borrow_mut(ChannelHeader, p)
+            state.refs = 2
+            state.open = 1
+            state.capacity = capacity
+            state.stride = size
         }
         ChannelNew(sender: p, receiver: p, available: r.available, status: 0u8)
     }
@@ -59,7 +136,11 @@ pub fn hirsel_core_channel_new(
     item: ValueLayout,
     site: u64,
 ) -> ChannelNew noalloc {
-    let r = channel(ctx, capacity, item.size, item.logical, item.clean, 0, site)
+    let r = channel(ctx, capacity, item.size, item.logical, bytes[PlainChannel], 0, site)
+    if r.sender != 0 {
+        let plain = rt.borrow_mut(PlainChannel, r.sender)
+        plain.clean = item.clean
+    }
     let obs = rt.borrow(DirectContext, ctx).charge.observation
     // Plain channels have no connection budget. Bind the counter to
     // this allocation so handle reuse cannot inherit an earlier match.
@@ -67,42 +148,42 @@ pub fn hirsel_core_channel_new(
         && obs != 0
         && (site >> 32) != 0
         && (site >> 32) == rt.load64(obs + rt.offset_of(Observation, channel_owner)) {
-        rt.store64(r.sender + 80, obs + rt.offset_of(Observation, try_sends))
+        let plain = rt.borrow_mut(PlainChannel, r.sender)
+        plain.try_sends = obs + rt.offset_of(Observation, try_sends)
     }
     r
 }
 
 @private_kernel
 pub fn hirsel_core_channel_depth(p: u64) -> u64 noalloc {
-    rt.atomic_load64(p + 40, Acquire)
+    rt.atomic_load64(p + rt.offset_of(ChannelHeader, depth), Acquire)
 }
 
 @private_kernel
 pub fn hirsel_core_channel_sender(p: u64) -> u64 noalloc {
-    hirsel_core_share(p, true)
+    hirsel_core_share(p + rt.offset_of(ChannelHeader, refs), true)
     p
 }
 
 // The caller holds the ring lock and passes the result to unlock_ring. `unit` is
 // the unit whose running task makes this call, or zero. Its dispatcher looks at
 // every task again after that task's turn, so its own waiters need no notice.
-// Connections use the sender head (p + 104) for their separate room waiters.
 @private_kernel
 fn channel_wake(p: u64, send: bool, all: bool, unit: u64) -> u64 noalloc {
     let mut owed = 0
     let mut at = rt.load64(
         if send {
-            p + 104
+            p + rt.offset_of(PlainChannel, senders)
         } else {
-            p + 88
+            p + rt.offset_of(ChannelHeader, receivers)
         },
     )
     while at != 0 {
-        let next = rt.load64(at)
-        if rt.atomic_load64(at + 24, Acquire) == 0 {
-            let ctx = rt.load64(at + 8)
+        let next = rt.borrow(RingTicket, at).next
+        if rt.atomic_load64(at + rt.offset_of(RingTicket, word), Acquire) == 0 {
+            let ctx = rt.borrow(RingTicket, at).ctx
             // @observe trace_wake(ctx, rt.tls_get(), 1)
-            rt.atomic_store64(at + 24, 1, Release)
+            rt.atomic_store64(at + rt.offset_of(RingTicket, word), 1, Release)
             let target = rt.borrow(DirectContext, ctx).unit_root
             if target != unit {
                 let ttask = rt.borrow(DirectContext, target).task
@@ -145,19 +226,19 @@ fn channel_wake(p: u64, send: bool, all: bool, unit: u64) -> u64 noalloc {
 
 @private_kernel
 fn unlock_ring(p: u64, owed: u64) noalloc {
-    spin_unlock(p + 64)
+    spin_unlock(p + rt.offset_of(ChannelHeader, lock))
     if owed != 0 {
         notify_pool(owed)
     }
 }
 
-// Connections derive their tail from head and depth. The freed cursor word
+// Connections derive their tail from head and depth. The transfer lock
 // serializes transfers and close across packing or admission. Take it before
 // the ring lock and release both before parking on a ticket.
 @private_kernel
 fn connection_slot(p: u64, offset: u64) -> u64 noalloc {
-    let i = rt.load64(p + 56) + offset
-    let cap = rt.load64(p + 16)
+    let i = rt.borrow(ChannelHeader, p).head + offset
+    let cap = rt.borrow(ChannelHeader, p).capacity
     ring_slot(
         p,
         if i < cap {
@@ -165,18 +246,19 @@ fn connection_slot(p: u64, offset: u64) -> u64 noalloc {
         } else {
             i - cap
         },
+        bytes[ConnChannel],
     )
 }
 
 @private_kernel
 fn lock_connection(ctx: u64, p: u64) noalloc {
-    lock(p + 48)
-    spin_lock(p + 64)
+    lock(p + rt.offset_of(ConnChannel, transfer_lock))
+    spin_lock(p + rt.offset_of(ChannelHeader, lock))
     // A refund posted before the item, room or close must be visible first.
     while rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) != 0 {
-        spin_unlock(p + 64)
+        spin_unlock(p + rt.offset_of(ChannelHeader, lock))
         hirsel_core_refunds_drain(ctx)
-        spin_lock(p + 64)
+        spin_lock(p + rt.offset_of(ChannelHeader, lock))
     }
 }
 
@@ -184,48 +266,48 @@ fn lock_connection(ctx: u64, p: u64) noalloc {
 // A wake grants permission to recheck, never ownership of the item.
 @private_kernel
 fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool noalloc {
-    let ticket = rt.stack_alloc(56, 8)
-    rt.zero(ticket, 56)
-    rt.store64(ticket + 8, ctx)
+    let ticket = rt.stack_alloc(bytes[RingTicket], 8)
+    rt.zero(ticket, bytes[RingTicket])
+    rt.store64(ticket + rt.offset_of(RingTicket, ctx), ctx)
     let head = if send {
-        p + 104
+        p + rt.offset_of(PlainChannel, senders)
     } else {
-        p + 88
+        p + rt.offset_of(ChannelHeader, receivers)
     }
-    dlist_push(head, ticket, 48)
+    dlist_push(head, ticket, rt.offset_of(RingTicket, prev))
     // @observe let stopped = trace_stop(ctx, 2, if send { 2 } else { 1 })
-    spin_unlock(p + 64)
-    let connection = rt.load64(p + 72) != 0
+    spin_unlock(p + rt.offset_of(ChannelHeader, lock))
+    let connection = rt.borrow(ChannelHeader, p).rows != 0
     if connection {
-        unlock(p + 48)
+        unlock(p + rt.offset_of(ConnChannel, transfer_lock))
     }
     let mut again = true
     while again {
         if clock == 0 && deadline != 0xffffffffffffffff {
             // Host time can still end this wait, so the run is not quiet.
-            park_word(ctx, ticket + 24, deadline)
+            park_word(ctx, ticket + rt.offset_of(RingTicket, word), deadline)
         } else if connection {
-            park_conn(ctx, ticket + 24, clock, deadline)
+            park_conn(ctx, ticket + rt.offset_of(RingTicket, word), clock, deadline)
         } else {
-            park_predicate(ctx, ticket + 24, clock, deadline)
+            park_predicate(ctx, ticket + rt.offset_of(RingTicket, word), clock, deadline)
         }
-        again = !predicate_ready(ticket + 24)
+        again = !predicate_ready(ticket + rt.offset_of(RingTicket, word))
             && hirsel_core_cancel_visible(ctx) == 0u8
             && test_sim(ctx) == 0
             && (deadline == 0xffffffffffffffff || clock != 0 || now() < deadline)
     }
     if connection {
-        lock(p + 48)
+        lock(p + rt.offset_of(ConnChannel, transfer_lock))
     }
-    spin_lock(p + 64)
+    spin_lock(p + rt.offset_of(ChannelHeader, lock))
     // @observe trace_run(ctx)
-    dlist_unlink(head, ticket, 48)
-    rt.atomic_load64(ticket + 24, Acquire) != 0
+    dlist_unlink(head, ticket, rt.offset_of(RingTicket, prev))
+    rt.atomic_load64(ticket + rt.offset_of(RingTicket, word), Acquire) != 0
 }
 
 @private_kernel
 fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u64) -> u8 noalloc {
-    spin_lock(p + 64)
+    spin_lock(p + rt.offset_of(ChannelHeader, lock))
     if rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
         || hirsel_core_cancel_visible(ctx) == 0u8 {
         let mut result = ring_transfer(p, data, send)
@@ -244,24 +326,24 @@ fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u
             progress(ctx)
             let other = rt.load64(
                 if send {
-                    p + 88
+                    p + rt.offset_of(ChannelHeader, receivers)
                 } else {
-                    p + 104
+                    p + rt.offset_of(PlainChannel, senders)
                 },
             )
-            if other != 0 && rt.load64(other + 24) == 0 {
+            if other != 0 && rt.load64(other + rt.offset_of(RingTicket, word)) == 0 {
                 owed = channel_wake(p, !send, false, rt.borrow(DirectContext, ctx).unit_root)
             }
             let same = rt.load64(
                 if send {
-                    p + 104
+                    p + rt.offset_of(PlainChannel, senders)
                 } else {
-                    p + 88
+                    p + rt.offset_of(ChannelHeader, receivers)
                 },
             )
-            if same != 0 && rt.load64(same + 24) == 0 {
-                let n = rt.load64(p + 40)
-                if (send && n < rt.load64(p + 16)) || (!send && n != 0) {
+            if same != 0 && rt.load64(same + rt.offset_of(RingTicket, word)) == 0 {
+                let n = rt.borrow(ChannelHeader, p).depth
+                if (send && n < rt.borrow(ChannelHeader, p).capacity) || (!send && n != 0) {
                     owed = owed
                         | channel_wake(p, send, false, rt.borrow(DirectContext, ctx).unit_root)
                 }
@@ -270,7 +352,7 @@ fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u
         unlock_ring(p, owed)
         result
     } else {
-        spin_unlock(p + 64)
+        spin_unlock(p + rt.offset_of(ChannelHeader, lock))
         1u8
     }
 }
@@ -298,24 +380,24 @@ fn channel_finish(
         progress(ctx)
         let other = rt.load64(
             if send {
-                p + 88
+                p + rt.offset_of(ChannelHeader, receivers)
             } else {
-                p + 104
+                p + rt.offset_of(PlainChannel, senders)
             },
         )
-        if other != 0 && rt.load64(other + 24) == 0 {
+        if other != 0 && rt.load64(other + rt.offset_of(RingTicket, word)) == 0 {
             owed = channel_wake(p, !send, false, rt.borrow(DirectContext, ctx).unit_root)
         }
         let same = rt.load64(
             if send {
-                p + 104
+                p + rt.offset_of(PlainChannel, senders)
             } else {
-                p + 88
+                p + rt.offset_of(ChannelHeader, receivers)
             },
         )
-        if same != 0 && rt.load64(same + 24) == 0 {
-            let n = rt.load64(p + 40)
-            if (send && n < rt.load64(p + 16)) || (!send && n != 0) {
+        if same != 0 && rt.load64(same + rt.offset_of(RingTicket, word)) == 0 {
+            let n = rt.borrow(ChannelHeader, p).depth
+            if (send && n < rt.borrow(ChannelHeader, p).capacity) || (!send && n != 0) {
                 owed = owed | channel_wake(p, send, false, rt.borrow(DirectContext, ctx).unit_root)
             }
         }
@@ -326,10 +408,10 @@ fn channel_finish(
 
 @private_kernel
 fn release_channel(p: u64) noalloc {
-    let mut refs = rt.atomic_load64(p, Acquire)
+    let mut refs = rt.atomic_load64(p + rt.offset_of(ChannelHeader, refs), Acquire)
     let mut done = false
     while refs > 2 && !done {
-        let prior = rt.atomic_cas64(p, refs, refs - 1, AcqRel)
+        let prior = rt.atomic_cas64(p + rt.offset_of(ChannelHeader, refs), refs, refs - 1, AcqRel)
         if prior == refs {
             done = true
         } else {
@@ -338,19 +420,19 @@ fn release_channel(p: u64) noalloc {
     }
     if !done {
         progress(rt.tls_get())
-        spin_lock(p + 64)
-        let last = hirsel_core_arc_decrement_for_replay(p)
+        spin_lock(p + rt.offset_of(ChannelHeader, lock))
+        let last = hirsel_core_arc_decrement_for_replay(p + rt.offset_of(ChannelHeader, refs))
         let mut owed = 0
-        if !last && rt.atomic_load64(p, Acquire) == 1 {
+        if !last && rt.atomic_load64(p + rt.offset_of(ChannelHeader, refs), Acquire) == 1 {
             owed = channel_wake(p, false, true, 0)
-            if rt.load64(p + 72) != 0 {
+            if rt.borrow(ChannelHeader, p).rows != 0 {
                 owed = owed | wake_watch(p)
             }
         }
         unlock_ring(p, owed)
         if last {
-            if rt.load64(p + 72) != 0 {
-                discard(rt.load64(p + 72))
+            if rt.borrow(ChannelHeader, p).rows != 0 {
+                discard(rt.borrow(ChannelHeader, p).rows)
             }
             hirsel_core_free(p, rt.load64(p - 16))
         }
@@ -363,63 +445,72 @@ pub fn hirsel_core_sender_drop(p: u64) noalloc {
 }
 
 @private_kernel
-fn ring_slot(p: u64, i: u64) -> u64 noalloc {
-    p + 112 + rt.load64(p + 24) * i
+fn ring_slot(p: u64, i: u64, header_bytes: u64) -> u64 noalloc {
+    p + header_bytes + rt.borrow(ChannelHeader, p).stride * i
 }
 
 @private_kernel
-fn ring_step(p: u64, cursor: u64) -> u64 noalloc {
+fn ring_step(p: u64, cursor: u64, header_bytes: u64) -> u64 noalloc {
     let i = rt.load64(cursor)
     let next = i + 1
     rt.store64(
         cursor,
-        if next == rt.load64(p + 16) {
+        if next == rt.borrow(ChannelHeader, p).capacity {
             0
         } else {
             next
         },
     )
-    ring_slot(p, i)
+    ring_slot(p, i, header_bytes)
 }
 
 @private_kernel
 fn ring_pop_back(p: u64) -> u64 noalloc {
-    let tail = rt.load64(p + 48)
+    let tail = rt.borrow(ChannelHeader, p).tail
     let i = if tail == 0 {
-        rt.load64(p + 16) - 1
+        rt.borrow(ChannelHeader, p).capacity - 1
     } else {
         tail - 1
     }
-    rt.store64(p + 48, i)
-    ring_slot(p, i)
+    let state = rt.borrow_mut(ChannelHeader, p)
+    state.tail = i
+    ring_slot(p, i, bytes[PlainChannel])
 }
 
 @private_kernel
 pub fn hirsel_core_try_send(p: u64, src: u64) -> u8 noalloc {
-    if rt.load64(p + 72) == 0 && rt.load64(p + 80) != 0 {
-        let previous = rt.atomic_fetch_add64(rt.load64(p + 80), 1, AcqRel)
+    if rt.borrow(ChannelHeader, p).rows == 0 && rt.borrow(PlainChannel, p).try_sends != 0 {
+        let previous = rt.atomic_fetch_add64(rt.borrow(PlainChannel, p).try_sends, 1, AcqRel)
     }
     try_send(p, src)
 }
 
 @private_kernel
 fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
-    let n = rt.atomic_load64(p + 40, Acquire)
+    let n = rt.atomic_load64(p + rt.offset_of(ChannelHeader, depth), Acquire)
     if send {
-        if rt.load64(p + 8) == 0 {
+        if rt.borrow(ChannelHeader, p).open == 0 {
             2u8
-        } else if n == rt.load64(p + 16) {
+        } else if n == rt.borrow(ChannelHeader, p).capacity {
             1u8
         } else {
-            rt.copy(ring_step(p, p + 48), data, rt.load64(p + 24))
-            rt.atomic_store64(p + 40, n + 1, Release)
+            rt.copy(
+                ring_step(p, p + rt.offset_of(ChannelHeader, tail), bytes[PlainChannel]),
+                data,
+                rt.borrow(ChannelHeader, p).stride,
+            )
+            rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n + 1, Release)
             0u8
         }
     } else if n != 0 {
-        rt.copy(data, ring_step(p, p + 56), rt.load64(p + 24))
-        rt.atomic_store64(p + 40, n - 1, Release)
+        rt.copy(
+            data,
+            ring_step(p, p + rt.offset_of(ChannelHeader, head), bytes[PlainChannel]),
+            rt.borrow(ChannelHeader, p).stride,
+        )
+        rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n - 1, Release)
         0u8
-    } else if rt.atomic_load64(p, Acquire) == 1 {
+    } else if rt.atomic_load64(p + rt.offset_of(ChannelHeader, refs), Acquire) == 1 {
         2u8
     } else {
         1u8
@@ -428,31 +519,31 @@ fn ring_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
 
 @private_kernel
 fn try_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
-    spin_lock(p + 64)
+    spin_lock(p + rt.offset_of(ChannelHeader, lock))
     let result = ring_transfer(p, data, send)
     let mut owed = 0
     if result == 0u8 {
         progress(rt.tls_get())
         let other = rt.load64(
             if send {
-                p + 88
+                p + rt.offset_of(ChannelHeader, receivers)
             } else {
-                p + 104
+                p + rt.offset_of(PlainChannel, senders)
             },
         )
-        if other != 0 && rt.load64(other + 24) == 0 {
+        if other != 0 && rt.load64(other + rt.offset_of(RingTicket, word)) == 0 {
             owed = channel_wake(p, !send, false, 0)
         }
         let same = rt.load64(
             if send {
-                p + 104
+                p + rt.offset_of(PlainChannel, senders)
             } else {
-                p + 88
+                p + rt.offset_of(ChannelHeader, receivers)
             },
         )
-        if same != 0 && rt.load64(same + 24) == 0 {
-            let n = rt.load64(p + 40)
-            if (send && n < rt.load64(p + 16)) || (!send && n != 0) {
+        if same != 0 && rt.load64(same + rt.offset_of(RingTicket, word)) == 0 {
+            let n = rt.borrow(ChannelHeader, p).depth
+            if (send && n < rt.borrow(ChannelHeader, p).capacity) || (!send && n != 0) {
                 owed = owed | channel_wake(p, send, false, 0)
             }
         }
@@ -475,18 +566,19 @@ pub fn hirsel_core_try_receive(p: u64, dest: u64) -> u8 noalloc {
 // and then its hold.
 @private_kernel
 pub fn hirsel_core_receiver_close(p: u64) noalloc {
-    let connection = rt.load64(p + 72) != 0
+    let connection = rt.borrow(ChannelHeader, p).rows != 0
     if connection {
-        lock(p + 48)
+        lock(p + rt.offset_of(ConnChannel, transfer_lock))
     }
-    spin_lock(p + 64)
+    spin_lock(p + rt.offset_of(ChannelHeader, lock))
     let mut owed = 0
-    rt.store64(p + 8, 0)
-    if rt.load64(p + 72) != 0 {
-        let watched = rt.load64(p + 96)
+    let state = rt.borrow_mut(ChannelHeader, p)
+    state.open = 0
+    if rt.borrow(ChannelHeader, p).rows != 0 {
+        let watched = rt.borrow(ConnChannel, p).watch
         unwatch(p)
         if watched != 0 {
-            owed = signal_shared_wait_deferred(rt.load64(watched + rt.offset_of(RoomWait, unit)), 0)
+            owed = signal_shared_wait_deferred(rt.borrow(InboxWatch, watched).unit, 0)
         }
         owed = owed | wake_room(p)
     } else {
@@ -494,7 +586,7 @@ pub fn hirsel_core_receiver_close(p: u64) noalloc {
     }
     unlock_ring(p, owed)
     if connection {
-        unlock(p + 48)
+        unlock(p + rt.offset_of(ConnChannel, transfer_lock))
     }
 }
 
@@ -503,17 +595,18 @@ pub fn hirsel_core_receiver_drop(ctx: u64, p: u64) -> u8 noalloc {
     hirsel_core_receiver_close(p)
     let mut status = 0u8
     // Nothing is sent to a closed queue, so only this loop changes the count.
-    while rt.load64(p + 40) > 0 {
-        let remaining = rt.load64(p + 40) - 1
-        let data = if rt.load64(p + 72) != 0 {
+    while rt.borrow(ChannelHeader, p).depth > 0 {
+        let remaining = rt.borrow(ChannelHeader, p).depth - 1
+        let data = if rt.borrow(ChannelHeader, p).rows != 0 {
             connection_slot(p, remaining)
         } else {
             ring_pop_back(p)
         }
-        rt.store64(p + 40, remaining)
-        if rt.load64(p + 72) != 0 {
-            move_owners(ctx, rt.load64(p + 72), data + 8, 0, true)
-        } else if cleanup(ctx, p + 32, data) {
+        let state = rt.borrow_mut(ChannelHeader, p)
+        state.depth = remaining
+        if rt.borrow(ChannelHeader, p).rows != 0 {
+            move_owners(ctx, rt.borrow(ChannelHeader, p).rows, data + 8, 0, true)
+        } else if cleanup(ctx, p + rt.offset_of(PlainChannel, clean), data) {
             status = 1u8
         }
     }
@@ -626,7 +719,7 @@ pub fn hirsel_core_receive_until(
             }
             // @record result = hirsel_core_try_receive(p, data)
             // @live-begin
-            spin_lock(p + 64)
+            spin_lock(p + rt.offset_of(ChannelHeader, lock))
             result = ring_transfer(p, data, false)
             // @live-end
             waiting = result == 1u8
@@ -655,12 +748,14 @@ pub fn hirsel_core_receive_until(
                 let mut owed = 0
                 if result == 0u8 {
                     progress(ctx)
-                    let other = rt.load64(p + 104)
-                    if other != 0 && rt.load64(other + 24) == 0 {
+                    let other = rt.borrow(PlainChannel, p).senders
+                    if other != 0 && rt.load64(other + rt.offset_of(RingTicket, word)) == 0 {
                         owed = channel_wake(p, true, false, rt.borrow(DirectContext, ctx).unit_root)
                     }
-                    let same = rt.load64(p + 88)
-                    if same != 0 && rt.load64(same + 24) == 0 && rt.load64(p + 40) != 0 {
+                    let same = rt.borrow(ChannelHeader, p).receivers
+                    if same != 0
+                        && rt.load64(same + rt.offset_of(RingTicket, word)) == 0
+                        && rt.borrow(ChannelHeader, p).depth != 0 {
                         owed = owed
                             | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
                     }
@@ -691,11 +786,12 @@ pub fn hirsel_core_conn_new(
     if cap > 0x3fffff || room > 0xffffffffff || product_overflows(cap, logical, 64 + room) {
         ConnNew(sender: 0, receiver: 0, available: 0, status: 0u8)
     } else {
-        let r = channel(ctx, cap, rt.load64(cross) + 8, logical, 0, room, site)
+        let r = channel(ctx, cap, rt.load64(cross) + 8, logical, bytes[ConnChannel], room, site)
         if r.sender != 0 {
-            rt.store64(r.sender + 72, rows_for(ctx, cross))
-            rt.store64(r.sender + 80, room)
-            rt.store64(r.sender + 32, room)
+            let conn = rt.borrow_mut(ConnChannel, r.sender)
+            conn.header.rows = rows_for(ctx, cross)
+            conn.room = room
+            conn.limit = room
         }
         ConnNew(sender: r.sender, receiver: r.receiver, available: r.available, status: r.status)
     }
@@ -724,13 +820,15 @@ pub fn hirsel_core_conn_send(
     site: u64,
     wait: bool,
 ) -> SendOutcome noalloc {
-    let rows = rt.load64(p + 72)
+    let rows = rt.borrow(ChannelHeader, p).rows
     let cost = content_charge(ctx, rows, data)
-    let ticket = rt.stack_alloc(bytes[RoomTicket], 8)
-    rt.zero(ticket, bytes[RoomTicket])
-    rt.store64(ticket + rt.offset_of(RoomTicket, ctx), ctx)
-    rt.store64(ticket + rt.offset_of(RoomWait, room), cost)
-    let word = ticket + rt.offset_of(RoomTicket, word)
+    let ticket = rt.stack_alloc(bytes[StackRoomTicket], 8)
+    rt.zero(ticket, bytes[StackRoomTicket])
+    let stack = rt.borrow_mut(StackRoomTicket, ticket)
+    stack.ctx = ctx
+    stack.node.kind = stack_room_kind()
+    stack.node.room = cost
+    let word = ticket + rt.offset_of(StackRoomTicket, word)
     let mut status = 0u8
     let mut kind = 2u8
     let mut waiting = true
@@ -742,19 +840,20 @@ pub fn hirsel_core_conn_send(
             lock_connection(ctx, p)
             let mut owed = 0
             let n = hirsel_core_channel_depth(p)
-            if rt.load64(p + 8) == 0 {
+            if rt.borrow(ChannelHeader, p).open == 0 {
                 kind = 1u8
-            } else if cost > rt.load64(p + 32) {
+            } else if cost > rt.borrow(ConnChannel, p).limit {
                 status = 1u8
-            } else if n < rt.load64(p + 16)
-                && cost <= rt.load64(p + 80)
+            } else if n < rt.borrow(ChannelHeader, p).capacity
+                && cost <= rt.borrow(ConnChannel, p).room
                 && send_order(ctx, p, ticket, cost) {
                 let item = connection_slot(p, n)
                 // Reserve the slot and room against shared waiters until publication.
-                let cap = rt.load64(p + 16)
-                rt.store64(p + 16, cap - 1)
-                rt.store64(p + 80, rt.load64(p + 80) - cost)
-                spin_unlock(p + 64)
+                let conn = rt.borrow_mut(ConnChannel, p)
+                let cap = conn.header.capacity
+                conn.header.capacity = cap - 1
+                conn.room = conn.room - cost
+                spin_unlock(p + rt.offset_of(ChannelHeader, lock))
                 rt.store64(item, cost)
                 pack_item(
                     // @observe 0,
@@ -762,24 +861,24 @@ pub fn hirsel_core_conn_send(
                     rows,
                     data,
                     item + 8,
-                    rt.load64(p + 24) - 8,
+                    rt.borrow(ChannelHeader, p).stride - 8,
                 )
-                spin_lock(p + 64)
-                // @observe if hirsel_core_channel_depth(p) != n || rt.load64(p + 8) == 0 { stop(102) }
-                rt.store64(p + 16, cap)
-                rt.atomic_store64(p + 40, n + 1, Release)
+                spin_lock(p + rt.offset_of(ChannelHeader, lock))
+                // @observe if hirsel_core_channel_depth(p) != n || rt.borrow(ChannelHeader, p).open == 0 { stop(102) }
+                conn.header.capacity = cap
+                rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n + 1, Release)
                 progress(ctx)
                 owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
                 owed = owed | wake_room(p) | wake_watch(p)
                 kind = 0u8
             } else if wait {
                 rt.atomic_store64(word, 0, Release)
-                if rt.load64(ticket + rt.offset_of(RoomWait, state)) == 0 {
+                if rt.borrow(RoomWaitNode, ticket).state == 0u8 {
                     enqueue_room(p, ticket)
                 }
             }
             unlock_ring(p, owed)
-            unlock(p + 48)
+            unlock(p + rt.offset_of(ConnChannel, transfer_lock))
             if status != 0u8 {
                 hirsel_core_raise_builtin(ctx, 1u8, site)
             }
@@ -791,9 +890,9 @@ pub fn hirsel_core_conn_send(
             // @observe trace_run(ctx)
         }
     }
-    if rt.load64(ticket + rt.offset_of(RoomWait, state)) != 0 {
-        spin_lock(p + 64)
-        dlist_unlink(p + 104, ticket, rt.offset_of(RoomWait, prev))
+    if rt.borrow(RoomWaitNode, ticket).state != 0u8 {
+        spin_lock(p + rt.offset_of(ChannelHeader, lock))
+        unlink_room(p, ticket)
         let owed = wake_room(p)
         unlock_ring(p, owed)
     }
@@ -854,17 +953,18 @@ fn receive_item(
             let mut owed = 0
             let n = hirsel_core_channel_depth(p)
             if n != 0 {
-                let cost = rt.load64(ring_slot(p, rt.load64(p + 56)))
+                let cost = rt
+                    .load64(ring_slot(p, rt.borrow(ChannelHeader, p).head, bytes[ConnChannel]))
                 let payer = rt.borrow(DirectContext, ctx).payer
-                spin_unlock(p + 64)
+                spin_unlock(p + rt.offset_of(ChannelHeader, lock))
                 let admission = if cost == 0 {
                     Allocation(ptr: payer, requested: 0, available: 0)
                 } else {
                     debit(payer, cost, false)
                 }
                 if admission.ptr == 0 {
-                    spin_lock(p + 64)
-                    if rt.load64(p + 88) != 0 {
+                    spin_lock(p + rt.offset_of(ChannelHeader, lock))
+                    if rt.borrow(ChannelHeader, p).receivers != 0 {
                         owed = channel_wake(
                             p,
                             false,
@@ -874,21 +974,26 @@ fn receive_item(
                     }
                     r = ReceiveOutcome(kind: 2 | (cost << 16), available: admission.available)
                 } else {
-                    rt.copy(data, ring_step(p, p + 56) + 8, rt.load64(p + 24) - 8)
-                    move_owners(ctx, rt.load64(p + 72), data, admission.ptr, false)
-                    spin_lock(p + 64)
-                    // @observe if hirsel_core_channel_depth(p) != n || rt.load64(p + 8) == 0 { stop(102) }
-                    rt.store64(p + 80, rt.load64(p + 80) + cost)
-                    rt.atomic_store64(p + 40, n - 1, Release)
+                    rt.copy(
+                        data,
+                        ring_step(p, p + rt.offset_of(ChannelHeader, head), bytes[ConnChannel]) + 8,
+                        rt.borrow(ChannelHeader, p).stride - 8,
+                    )
+                    move_owners(ctx, rt.borrow(ChannelHeader, p).rows, data, admission.ptr, false)
+                    spin_lock(p + rt.offset_of(ChannelHeader, lock))
+                    // @observe if hirsel_core_channel_depth(p) != n || rt.borrow(ChannelHeader, p).open == 0 { stop(102) }
+                    let conn = rt.borrow_mut(ConnChannel, p)
+                    conn.room = conn.room + cost
+                    rt.atomic_store64(p + rt.offset_of(ChannelHeader, depth), n - 1, Release)
                     progress(ctx)
                     owed = wake_room(p)
-                    if n > 1 && rt.load64(p + 88) != 0 {
+                    if n > 1 && rt.borrow(ChannelHeader, p).receivers != 0 {
                         owed = owed
                             | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
                     }
                     r.kind = 0
                 }
-            } else if rt.atomic_load64(p, Acquire) == 1 {
+            } else if rt.atomic_load64(p + rt.offset_of(ChannelHeader, refs), Acquire) == 1 {
                 r.kind = 1
             }
             waiting = wait && r.kind == 3
@@ -917,7 +1022,7 @@ fn receive_item(
                 }
             }
             unlock_ring(p, owed)
-            unlock(p + 48)
+            unlock(p + rt.offset_of(ConnChannel, transfer_lock))
         }
     }
     if virtual != 0 {
