@@ -1,0 +1,309 @@
+pub opaque type WindowReader {
+    input: Bytes,
+    at: u64,
+} parts {
+    data = input,
+    cursor = at,
+}
+
+pub fn window_next(
+    mut r: WindowReader {data, mut cursor},
+    n: u64,
+) -> View[Bytes] in r.data noalloc {
+    let start = r.at
+    r.at += n
+    list.slice(r.input, start, r.at)
+}
+
+fn inferred_window(mut r: WindowReader, n: u64) -> View[Bytes] in r noalloc {
+    let start = r.at
+    r.at += n
+    list.slice(r.input, start, r.at)
+}
+
+pub fn window_position(r: WindowReader) -> u64 noalloc {
+    r.at
+}
+
+fn advance_window(mut r: WindowReader) noalloc {
+    r.at = window_position(r) + 1
+}
+
+fn read_windows(mut r: WindowReader) -> bool noalloc {
+    let a = window_next(mut r, 2)
+    let b = window_next(mut r, list.len(a))
+    let c = inferred_window(mut r, list.len(b))
+    let d = inferred_window(mut r, list.len(c))
+    advance_window(mut r)
+    a == b && c == d && a[0] == 17 && b[1] == 23 && c[0] == 42 && d[1] == 91 && r.at == 9
+}
+
+@test
+fn field_borrowing_native_windows_and_whole_read() {
+    let mut r = WindowReader(input: [17, 23, 17, 23, 42, 91, 42, 91, 0], at: 0)
+    assert(read_windows(mut r))
+    assert(r.at == 9 && r.input == [17, 23, 17, 23, 42, 91, 42, 91, 0])
+}
+
+fn increment_window(mut r: WindowReader) {
+    r.at += 1
+}
+
+type WindowCount {
+    n: u64
+}
+
+fn window_count(c: WindowCount) -> u64 {
+    return c.n + 3
+}
+
+@test
+fn field_borrowing_native_direct_and_function_value() {
+    let mut r = WindowReader(input: [7, 11], at: 0)
+    let a = window_next(mut r, 1)
+    increment_window(mut r)
+    assert(a[0] == 7 && r.at == 2)
+    let f: fn(mut WindowReader) = increment_window
+    f(mut r)
+    let g: fn(WindowCount) -> u64 = window_count
+    let count = WindowCount(n: r.at)
+    assert(r.at == 3 && window_count(count) == 6 && g(count) == 6)
+}
+
+pub opaque type WindowCache {
+    entries: Bytes,
+    prev: u64,
+    next: u64,
+    head: u64,
+    tail: u64,
+    padding: Inline[u64, 64],
+} parts {
+    items = entries,
+    order = {prev, next, head, tail},
+}
+
+pub fn window_peek(c: WindowCache {items}, key: u64) -> Option[View[Bytes]] in c.items noalloc {
+    if key > list.len(c.entries) {
+        return None
+    }
+    Some(list.slice(c.entries, 0, key))
+}
+
+pub fn window_touch(mut c: WindowCache {items, mut order}, key: u64) noalloc {
+    c.prev = c.head
+    c.next = c.tail
+    c.head = key
+    c.tail += 1
+}
+
+fn dependent_windows(mut c: WindowCache, key: u64) -> bool noalloc {
+    let Some(a) = window_peek(c, key) else {
+        return false
+    }
+    window_touch(mut c, list.len(a))
+    let Some(b) = window_peek(c, list.len(a)) else {
+        return false
+    }
+    a == b && a[0] == 3 && b[1] == 5 && c.prev == 11 && c.next == 17 && c.head == 2 && c.tail == 18
+}
+
+@test
+fn field_borrowing_native_dependent_cache_lookup() {
+    let mut c = WindowCache(
+        entries: [3, 5, 7],
+        prev: 0,
+        next: 0,
+        head: 11,
+        tail: 17,
+        padding: [97; 64],
+    )
+    assert(dependent_windows(mut c, 2))
+    assert(c.entries == [3, 5, 7] && c.padding[63] == 97)
+}
+
+@test
+fn field_borrowing_native_one_address_and_projected_loads() {
+    let src =
+        #|pub opaque type Cache { entries: u64, prev: u64, next: u64, head: u64, tail: u64, pad: Inline[u64, 64] } parts { items = entries, order = {prev, next, head, tail} }
+        #|pub fn peek(c: Cache {items}) -> u64 noalloc { c.entries }
+        #|pub fn change(mut c: Cache {items, mut order}) noalloc {
+        #|    c.prev = c.head
+        #|    c.next = c.tail
+        #|    c.head = c.entries
+        #|    c.tail += 1
+        #|}
+        #|fn relay(mut c: Cache) -> u64 noalloc { change(mut c); peek(c) }
+        #|pub fn pair(a: Cache {items}, mut c: Cache {items, mut order}) -> u64 noalloc {
+        #|    change(mut c)
+        #|    return a.entries + c.head
+        #|}
+        #|fn together(mut c: Cache) -> u64 noalloc { pair(c, mut c) }
+        #|pub fn observe(c: Cache) -> u64 noalloc { c.head }
+        #|fn bump(mut c: Cache) noalloc { c.head = observe(c) + 1 }
+        #|
+    let (m, checked, bodies) = wf_lower(src)
+    let mixed = view checked.borrow_contracts[wf_fn_index(m, "bump")].params[0]
+    assert(mixed == source.borrow_contract.ParamAccess(reads: [[]], writes: [[3]]))
+    for name in ["peek", "change", "relay", "bump", "together"] {
+        let i = wf_fn_index(m, name)
+        let b = view bodies[i]
+        wf_verify_direct(b)
+        assert(b.blocks[0].params.len == 1)
+        assert(!wf_has_runtime(b, "move_bytes"))
+        let (slots, reads, stores) = wf_stats(b)
+        assert(slots < 8 && reads < 8 && stores < 8)
+        if name == "together" {
+            let base = b.pool[int.widen(b.blocks[0].params.start)]
+            let mut found = false
+            for call in b.calls {
+                if call.callee == ir.Direct(ir.narrow(wf_fn_index(m, "pair"))) {
+                    let at: u64 = int.widen(call.args.start)
+                    assert(
+                        call.args.len == 2
+                            && b.args[at] == ir.ByValue(base)
+                            && b.args[at + 1] == ir.ByValue(base),
+                    )
+                    found = true
+                }
+            }
+            assert(found)
+        }
+        if name == "change" || name == "peek" {
+            let base = b.pool[int.widen(b.blocks[0].params.start)]
+            let mut projected = false
+            for addr in b.addresses {
+                if addr.base == ir.ValueBase(base) && addr.steps.len == 1 {
+                    if let ir.Field(k) = b.steps[int.widen(addr.steps.start)] {
+                        assert(k < 5)
+                        projected = true
+                    }
+                }
+            }
+            assert(projected)
+        }
+    }
+}
+
+type WindowKeys: key {
+    layout: Inline[u32, 8],
+    callee: Inline[u32, 8],
+    caller: Inline[u32, 8],
+    own_proof: Inline[u32, 8],
+    caller_proof: Inline[u32, 8],
+}
+
+fn window_keys(mut saved: check.Checkpoint, take module: source.syntax.Module) -> WindowKeys {
+    let mut m = take module
+    let mut count = 0u64
+    let Ok(c) = check.check_checkpoint_counted(mut saved, mut m, None, mut count) else {
+        fail("window checkpoint refused")
+    }
+    let step = wf_fn_index(m, "step")
+    let run = wf_fn_index(m, "run")
+    let mut idx = check.lowering_index(m, c, [], true, false)
+    let layout = check.lowering_type_digest(m, c, mut idx, c.signatures[step].params[0])
+    let Some(callee) = check.lowering_body_key(m, c, mut idx, step, [], [], [], [], []) else {
+        fail("missing callee key")
+    }
+    let Some(caller) = check.lowering_body_key(m, c, mut idx, run, [], [], [], [], []) else {
+        fail("missing caller key")
+    }
+    assert(c.proofs[step] != [0; 8] && c.proofs[run] != [0; 8])
+    WindowKeys(
+        layout: layout,
+        callee: callee,
+        caller: caller,
+        own_proof: c.proofs[step],
+        caller_proof: c.proofs[run],
+    )
+}
+
+fn changed_windows(before: WindowKeys, after: WindowKeys) {
+    assert(before.callee != after.callee)
+    assert(before.caller != after.caller)
+    assert(before.own_proof != after.own_proof)
+    assert(before.caller_proof != after.caller_proof)
+}
+
+@test
+fn field_borrowing_native_opaque_lowering_keys() {
+    let lib =
+        #|pub opaque type R { input: Bytes, x: u64, y: u64 } parts { data = input, cursor = x }
+        #|pub fn step(mut r: R {mut cursor}) -> u64 { r.x += 1; return r.x }
+        #|
+    let app = "pub fn run(mut r: lib.session.R) -> u64 { lib.session.step(mut r) }\n"
+    let mut saved = check.no_checkpoint()
+    let base = window_keys(mut saved, field_graph(lib, app))
+    for edit in [
+        swap(lib, "x: u64, y: u64", "y: u64, x: u64"),
+        swap(lib, "cursor = x", "cursor = {x, y}"),
+        swap(lib, "data = input", "data = {input, y}"),
+    ] {
+        let changed = window_keys(mut saved, field_graph(edit, app))
+        let mut cold = check.no_checkpoint()
+        assert(changed == window_keys(mut cold, field_graph(edit, app)))
+        assert(changed.layout != base.layout)
+        changed_windows(base, changed)
+        assert(window_keys(mut saved, field_graph(lib, app)) == base)
+    }
+}
+
+@test
+fn field_borrowing_native_summary_lowering_keys() {
+    let src =
+        #|type R { x: u64, y: u64 }
+        #|pkg fn step(mut r: R) -> u64 { r.x += 1; return r.x }
+        #|pub fn run(mut r: R) -> u64 { step(mut r) }
+        #|
+    let inert = swap(src, "r.x += 1", "r.x += 2")
+    let wide = swap(src, "r.x += 1", "r.x += 1; r.y += 1")
+    let mut saved = check.no_checkpoint()
+    let base = window_keys(mut saved, read_single(src))
+    let edited = window_keys(mut saved, read_single(inert))
+    assert(base.callee != edited.callee && base.own_proof != edited.own_proof)
+    assert(base.caller == edited.caller && base.caller_proof == edited.caller_proof)
+    let wider = window_keys(mut saved, read_single(wide))
+    assert(wider.layout == base.layout)
+    changed_windows(edited, wider)
+    let mut cold = check.no_checkpoint()
+    assert(wider == window_keys(mut cold, read_single(wide)))
+    let narrower = window_keys(mut saved, read_single(src))
+    changed_windows(wider, narrower)
+    assert(narrower == base)
+}
+
+@test
+fn field_borrowing_native_replays_only_unchanged_contracts() {
+    let source =
+        #|type R { x: u64, y: u64 }
+        #|fn step(mut r: R) -> u64 { r.x += 1; return r.x }
+        #|pub fn run(mut r: R) -> u64 { return step(mut r) }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let mut r = R(x: 4, y: 7)
+        #|    assert(run(mut r) == r.x)
+        #|    Ok(())
+        #|}
+        #|
+    let inert = swap(source, "r.x += 1", "r.x += 2")
+    let wide = swap(source, "r.x += 1", "r.x += 2; r.y += 1")
+    let mut last = reuse_build(
+        source,
+        true,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    for (text, hit) in [(clone(inert), true), (clone(wide), false), (clone(source), false)] {
+        let next = reuse_build(
+            text,
+            true,
+            clone(last.checkpoint),
+            clone(last.members),
+            clone(last.lowering),
+        )
+        inc_assert_parity(next.link, reuse_clean_link(text, true))
+        assert_reused_state(text, next.reused_by_name, "step", false)
+        assert_reused_state(text, next.reused_by_name, "run", hit)
+        last = take next
+    }
+}

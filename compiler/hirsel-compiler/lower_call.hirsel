@@ -810,7 +810,17 @@ fn direct_args(
         Some(target) => {
             named_arity(m, c, target, args, mut l.program)?
             let sig = signature_of(c, mut l.program, target)
-            argument_values(m, c, mut l, args, sig, true, mut values, mut places, mut indirect)?
+            argument_values(
+                m,
+                c,
+                mut l,
+                args,
+                sig,
+                NamedCall(target),
+                mut values,
+                mut places,
+                mut indirect,
+            )?
         }
         None => {
             let sig = check.Signature(
@@ -818,7 +828,7 @@ fn direct_args(
                 modes: ir.empty_list(),
                 result: types.NO_TYPE,
             )
-            argument_values(m, c, mut l, args, sig, false, mut values, mut places, mut indirect)?
+            argument_values(m, c, mut l, args, sig, Untyped, mut values, mut places, mut indirect)?
         }
     }
     if !passed || l.cur == None {
@@ -848,17 +858,36 @@ fn named_arity(
     Ok(())
 }
 
+type CallSurface: plain + key = Untyped | WholeCall | NamedCall(u64)
+
+fn shared_partial(c: check.Checked, sig: check.Signature, surface: CallSurface, i: u64) -> bool {
+    let NamedCall(f) = surface else {
+        return false
+    }
+    shared_partial_parameter(c, sig, f, i)
+}
+
+fn argument_home(mut l: Lower, values: List[ir.ValueId]) -> Place {
+    let slot = if list.is_empty(values) {
+        slots_for(mut l, 1)
+    } else {
+        argument_slot(mut l, values)
+    }
+    let at = value(mut l)
+    let addr = slot_address(mut l, slot)
+    emit(mut l, ir.Locate(result: at, address: addr))
+    Place(local: 0, at: Some(at), offset: 0, byte: false)
+}
+
 /// Each argument's words, or the place a `mut` or copied argument passes by
 /// address, evaluated in order and committed; false when a place is missing.
-/// Named and callable-value calls both pass the callee's signature as `typed`, so a
-/// holder argument reaches either callee in its parameter's payload layout.
 fn argument_values(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     args: source.syntax.Range,
     sig: check.Signature,
-    typed: bool,
+    surface: CallSurface,
     mut values: List[List[ir.ValueId]],
     mut places: List[Place],
     mut indirect: List[bool],
@@ -866,6 +895,8 @@ fn argument_values(
     let mut pending: List[u64] = ir.empty_list()
     for i in 0u64 .. int.widen(args.len) {
         let a = m.args[int.widen(args.start) + i]
+        let typed = surface != Untyped
+        let partial = shared_partial(c, sig, surface, i)
         let (want, mode) = if typed {
             (sig.params[i], sig.modes[i])
         } else {
@@ -885,9 +916,11 @@ fn argument_values(
             // The payload supplies the argument address when no later argument and
             // no closure can replace its holder.
             let n = words(m, c, want)
-            if let Some(steps) = held_steps(c, l, got, 0) && n > 1 {
+            if let Some(steps) = held_steps(c, l, got, 0) && (n > 1 || partial) {
                 let stays = match borrow_root(m, c, a.value) {
-                    Some(root) => args_leave_local(m, c, mut l, args, sig, typed, i, a.value, root),
+                    Some(
+                        root,
+                    ) => args_leave_local(m, c, mut l, args, sig, surface, i, a.value, root),
                     None => i + 1 == int.widen(args.len),
                 }
                 if stays {
@@ -899,6 +932,13 @@ fn argument_values(
             }
             let Some(borrowed) = held_words(m, c, mut l, got, holder, want) else {
                 return Error(holder_error(m, a.value))
+            }
+            if partial {
+                let p = argument_home(mut l, borrowed)
+                ir.push(mut places, p)
+                ir.push(mut values, [])
+                ir.push(mut indirect, true)
+                continue
             }
             ir.push(mut values, take borrowed)
             ir.push(mut indirect, false)
@@ -914,19 +954,19 @@ fn argument_values(
                     match view_ptr_anchor_info(m, c, mut l.program, a.value) {
                         AnchorStatic => true,
                         AnchorLocal(root) => {
-                            args_leave_local(m, c, mut l, args, sig, typed, i, a.value, root)
+                            args_leave_local(m, c, mut l, args, sig, surface, i, a.value, root)
                         }
                         AnchorUnknown => false,
                     }
                 } else {
                     match borrow_root(m, c, a.value) {
                         Some(root) => {
-                            args_leave_local(m, c, mut l, args, sig, typed, i, a.value, root)
+                            args_leave_local(m, c, mut l, args, sig, surface, i, a.value, root)
                         }
                         None => false,
                     }
                 }
-            if let Some(snapshot) = argument_place(m, c, mut l, a.value, safe)? {
+            if let Some(snapshot) = argument_place(m, c, mut l, a.value, safe, partial)? {
                 ir.push(mut indirect, true)
                 ir.push(mut values, ir.empty_list())
                 ir.push(mut places, snapshot)
@@ -936,7 +976,7 @@ fn argument_values(
                 break
             }
         }
-        ir.push(mut indirect, a.mode == source.syntax.MUT)
+        ir.push(mut indirect, a.mode == source.syntax.MUT || partial)
         if a.mode == source.syntax.MUT {
             let Some(base) = place(m, c, mut l, a.value)? else {
                 return Ok(false)
@@ -964,8 +1004,14 @@ fn argument_values(
             if l.cur == None {
                 break
             }
-            ir.push(mut values, take v)
-            ir.push(mut places, Place(local: 0, at: None, offset: 0, byte: false))
+            if partial {
+                let p = argument_home(mut l, v)
+                ir.push(mut places, p)
+                ir.push(mut values, [])
+            } else {
+                ir.push(mut values, take v)
+                ir.push(mut places, Place(local: 0, at: None, offset: 0, byte: false))
+            }
         }
     }
     commit_arguments(m, c, mut l, pending)
@@ -1192,7 +1238,7 @@ fn call_value(
         return Error("missing callable signature")
     }
     let sig = check.Signature(params: params, modes: clone(modes), result: ty)
-    if !argument_values(m, c, mut l, args, sig, true, mut values, mut homes, mut writes)?
+    if !argument_values(m, c, mut l, args, sig, WholeCall, mut values, mut homes, mut writes)?
         || l.cur == None {
         return Ok(None)
     }
@@ -1367,9 +1413,19 @@ fn dispatch_value(
             ir.push(mut muts, false)
         }
         for i in 0u64 .. list.len(values) {
-            ir.push(mut vs, ir.dup(values[i]))
-            ir.push(mut places, homes[i])
-            ir.push(mut muts, writes[i])
+            let sig = signature_of(c, mut l.program, targets[q])
+            if !writes[i]
+                && list.len(values[i]) <= 1
+                && shared_partial_parameter(c, sig, targets[q], i) {
+                let p = argument_home(mut l, values[i])
+                ir.push(mut vs, [])
+                ir.push(mut places, p)
+                ir.push(mut muts, true)
+            } else {
+                ir.push(mut vs, ir.dup(values[i]))
+                ir.push(mut places, homes[i])
+                ir.push(mut muts, writes[i])
+            }
         }
         let mut passed: List[ir.Arg] = ir.empty_list()
         header_argument(mut l, targets[q], mut vs, mut muts)

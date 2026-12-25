@@ -1307,6 +1307,65 @@ fn lend(c: check.Checked, mut l: Lower, local: u64, e: source.syntax.ExprId) {
     }
 }
 
+fn parameter_changes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    sig: check.Signature,
+    surface: CallSurface,
+    j: u64,
+    actual: source.syntax.ExprId,
+    target: u64,
+    kept: Option[source.syntax.ExprId],
+    reader: Option[u64],
+) -> bool {
+    if !writes_place(m, c, actual, target, kept) {
+        return false
+    }
+    let NamedCall(f) = surface else {
+        return true
+    }
+    if f >= list.len(c.borrow_contracts)
+        || j >= list.len(c.borrow_contracts[f].params)
+        || sig.modes[j] != source.syntax.MUT {
+        return true
+    }
+    let access = view c.borrow_contracts[f].params[j]
+    if source.borrow_contract.access_kind(access) == source.borrow_contract.WholeWrite {
+        return true
+    }
+    if list.is_empty(access.writes) {
+        return false
+    }
+    let Some(place) = kept else {
+        return true
+    }
+    let Some((x, prefix)) = field_path(m, c, actual) else {
+        return true
+    }
+    let Some((y, path)) = field_path(m, c, place) else {
+        return true
+    }
+    if x != target
+        || y != target
+        || list.contains(prefix, FAR_STEP)
+        || list.contains(prefix, ELEMENT_STEP)
+        || list.contains(path, FAR_STEP)
+        || list.contains(path, ELEMENT_STEP) {
+        return true
+    }
+    let writes = source.borrow_contract.access_extend(prefix, access)
+    if let Some(k) = reader && shared_partial_parameter(c, sig, f, k) {
+        let reads = source.borrow_contract.access_extend(path, c.borrow_contracts[f].params[k])
+        return source.borrow_contract.access_conflicts(writes, reads)
+    }
+    for w in writes.writes {
+        if source.borrow_contract.path_overlaps(w, path) {
+            return true
+        }
+    }
+    false
+}
+
 // Whether the call changes or moves what `place` reads of `target`, where argument `own` holds
 // `place`. An earlier argument has run by then, but the callee may still write through it.
 fn call_changes(
@@ -1314,7 +1373,7 @@ fn call_changes(
     c: check.Checked,
     args: source.syntax.Range,
     sig: check.Signature,
-    typed: bool,
+    surface: CallSurface,
     own: u64,
     place: Option[source.syntax.ExprId],
     target: u64,
@@ -1327,10 +1386,15 @@ fn call_changes(
         let b = m.args[int.widen(args.start) + j]
         let writes = b.mode == source.syntax.MUT
             || b.mode == source.syntax.TAKE
-            || typed
+            || surface != Untyped
                 && j < list.len(sig.modes)
                 && (sig.modes[j] == source.syntax.MUT || sig.modes[j] == source.syntax.TAKE)
-        if writes && writes_place(m, c, b.value, target, place)
+        let reader = if place == Some(m.args[check.low(args) + own].value) {
+            Some(own)
+        } else {
+            None
+        }
+        if writes && parameter_changes(m, c, sig, surface, j, b.value, target, place, reader)
             || j > own && expr_may_change(m, c, b.value, target, place, mut p) {
             return true
         }
@@ -1438,7 +1502,7 @@ fn loan_stays(
     mut l: Lower,
     args: source.syntax.Range,
     sig: check.Signature,
-    typed: bool,
+    surface: CallSurface,
     own: u64,
     e: source.syntax.ExprId,
     local: u64,
@@ -1446,8 +1510,8 @@ fn loan_stays(
     let mut at = local
     let mut place = e
     loop {
-        if capture_writes(m, c, l, args, typed, at)
-            || call_changes(m, c, args, sig, typed, own, Some(place), at, mut l.program) {
+        if capture_writes(m, c, l, args, surface != Untyped, at)
+            || call_changes(m, c, args, sig, surface, own, Some(place), at, mut l.program) {
             return false
         }
         for i in 1u64 .. list.len(l.locals) {
@@ -1456,7 +1520,7 @@ fn loan_stays(
                 && c.local_mut[other]
                 && other != at
                 && lent_over(m, c, mut l, other, at, place)
-                && call_changes(m, c, args, sig, typed, own, None, other, mut l.program) {
+                && call_changes(m, c, args, sig, surface, own, None, other, mut l.program) {
                 return false
             }
         }
@@ -1485,7 +1549,7 @@ fn args_leave_local(
     mut l: Lower,
     args: source.syntax.Range,
     sig: check.Signature,
-    typed: bool,
+    surface: CallSurface,
     own: u64,
     e: source.syntax.ExprId,
     local: u64,
@@ -1494,15 +1558,15 @@ fn args_leave_local(
     let whole = names_whole(m, e) && !binding(l, local).borrowed && !c.local_view[local]
     if !whole && indirect_root(m, c, l, local) && reads_as_copy(m, c, type_at(c, e))
         || c.local_mut[local] && binding(l, local).lender != check.NONE {
-        return loan_stays(m, c, mut l, args, sig, typed, own, e, local)
+        return loan_stays(m, c, mut l, args, sig, surface, own, e, local)
     }
     if steady_local(m, c, l, local) {
         return true
     }
-    if capture_writes(m, c, l, args, typed, local) {
+    if capture_writes(m, c, l, args, surface != Untyped, local) {
         return false
     }
-    !call_changes(m, c, args, sig, typed, own, Some(e), local, mut l.program)
+    !call_changes(m, c, args, sig, surface, own, Some(e), local, mut l.program)
 }
 
 // Copy an addressable aggregate at argument evaluation time. Later
@@ -1573,9 +1637,17 @@ fn argument_place(
     mut l: Lower,
     e: source.syntax.ExprId,
     safe: bool,
+    partial: bool,
 ) -> Result[Option[Place], String] {
     let t = type_at(c, e)
     let count = words(m, c, t)
+    if partial && safe && !compact(c, t) {
+        if let Some(root) = borrow_root(m, c, e) {
+            if can_borrow_place(m, c, mut l, e, root) {
+                return borrow_place(m, c, mut l, e, root)
+            }
+        }
+    }
     if count > 1 && outlives_body(m, c, mut l, e) {
         let Some(ptr) = view_ptr_value(m, c, mut l, e)? else {
             return Ok(None)
