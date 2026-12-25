@@ -80,22 +80,50 @@ fn rd_digest(buf: Bytes, mut pos: u64, mut ok: bool) -> Digest {
     return d
 }
 
+const COLUMN_NAME: u64 = 6
+
 type NamePool {
-    slots: Map[String, u64],
-    names: List[String]
+    slots: Map[(u64, String), u32],
+    prefix: u64,
+    names: List[(u64, String)]
+}
+
+fn string_pool(take names: List[(u64, String)]) -> NamePool {
+    NamePool(slots: map.new(), prefix: list.len(names), names: take names)
+}
+
+fn pool_id(mut pool: NamePool, kind: u64, name: String) -> u32 {
+    let key = (kind, ir.dup(name))
+    if let Some(slot) = ir.map_get(pool.slots, key) {
+        return slot
+    }
+    if pool.prefix > 0 {
+        if map.len(pool.slots) >= 8 {
+            for i in 0u64 .. pool.prefix {
+                ir.map_insert(mut pool.slots, ir.dup(pool.names[i]), ir.narrow(i))
+            }
+            pool.prefix = 0
+            if let Some(slot) = ir.map_get(pool.slots, key) {
+                return slot
+            }
+        } else {
+            for i in 0u64 .. pool.prefix {
+                if pool.names[i] == key {
+                    let slot: u32 = ir.narrow(i)
+                    ir.map_insert(mut pool.slots, take key, slot)
+                    return slot
+                }
+            }
+        }
+    }
+    let id = ir.narrow::[u64, u32](list.len(pool.names))
+    ir.map_insert(mut pool.slots, take key, id)
+    ir.push(mut pool.names, (kind, ir.dup(name)))
+    id
 }
 
 fn put_name(mut pool: NamePool, mut buf: Bytes, name: String) {
-    let slot = match name_index(pool.slots, name) {
-        Some(found) => found,
-        None => {
-            let fresh = list.len(pool.names)
-            index_name(mut pool.slots, ir.dup(name), fresh)
-            ir.push(mut pool.names, ir.dup(name))
-            fresh
-        }
-    }
-    put_var(mut buf, slot)
+    put_var(mut buf, int.widen(pool_id(mut pool, COLUMN_NAME, name)))
 }
 
 fn rd_name(names: List[String], buf: Bytes, mut pos: u64, mut ok: bool) -> String {
@@ -620,6 +648,8 @@ fn unpack_ask(names: List[String], buf: Bytes, mut pos: u64, mut ok: bool) -> Sa
 
 /// What a proof names, in front of its columns.
 type ProofFront {
+    ids: List[u32],
+    lookups: List[premises.Premise[String]],
     names: List[String],
     declarations: List[(u64, String)],
     signatures: Digest,
@@ -627,15 +657,20 @@ type ProofFront {
 }
 
 fn pack_proof(b: CachedBody, concrete: Digest) -> Bytes {
-    let mut pool = NamePool(slots: map.new(), names: ir.empty_list())
+    let mut pool = string_pool([])
     let mut buf: Bytes = ir.empty_list()
     put_var(mut buf, list.len(b.declarations))
     for (kind, name) in view b.declarations {
-        put_var(mut buf, kind)
-        put_name(mut pool, mut buf, name)
+        put_var(mut buf, int.widen(pool_id(mut pool, kind, name)))
     }
     put_digest(mut buf, b.signatures)
     put_digest(mut buf, concrete)
+    put_var(mut buf, list.len(b.key.lookups))
+    for lookup in view b.key.lookups {
+        put_name(mut pool, mut buf, lookup.fact)
+        put_bool(mut buf, lookup.was != None)
+        if let Some(d) = lookup.was { put_digest(mut buf, d) }
+    }
     put_var(mut buf, list.len(b.type_pool))
     for row in view b.type_pool {
         pack_type(mut pool, mut buf, row)
@@ -681,7 +716,8 @@ fn pack_proof(b: CachedBody, concrete: Digest) -> Bytes {
     put_bool(mut buf, b.program_box)
     let mut out: Bytes = list.with_capacity(list.len(buf) + 64)
     put_var(mut out, list.len(pool.names))
-    for name in view pool.names {
+    for (kind, name) in view pool.names {
+        put_var(mut out, kind)
         let text = string.as_bytes(name)
         put_var(mut out, list.len(text))
         ir.extend(mut out, text)
@@ -690,46 +726,100 @@ fn pack_proof(b: CachedBody, concrete: Digest) -> Bytes {
     take out
 }
 
-fn rd_declarations(
-    names: List[String],
+fn share_front(
+    data: Bytes,
+    start: u64,
+    end: u64,
+    previous: List[(u64, String)],
+    compact: bool,
+    mut pool: NamePool,
+    mut blob: Bytes,
+) -> List[u32] {
+    let mut constants: List[u32] = []
+    let mut pos = start
+    let mut ok = true
+    let n = rd_count(data, mut pos, mut ok)
+    put_var(mut blob, n)
+    for _ in 0u64 .. n {
+        let id = if compact {
+            let old: u64 = int.widen(par_rd_u32(data, mut pos, mut ok))
+            let (kind, name) = view previous[old]
+            pool_id(mut pool, kind, name)
+        } else {
+            let kind = rd_var(data, mut pos, mut ok)
+            let size = rd_count(data, mut pos, mut ok)
+            let Ok(take name) = ir.from_utf8(ir.dup(ir.slice_list(data, pos, pos + size))) else {
+                fail("proof name")
+            }
+            pos += size
+            pool_id(mut pool, kind, name)
+        }
+        if pool.names[int.widen(id)].0 == DECL_CONSTANT {
+            ir.push(mut constants, id)
+        }
+        put_u32(mut blob, id)
+    }
+    if !ok || pos > end {
+        fail("proof front")
+    }
+    ir.extend(mut blob, ir.slice_list(data, pos, end))
+    take constants
+}
+
+fn unpack_front(
+    strings: List[(u64, String)],
     buf: Bytes,
     mut pos: u64,
     mut ok: bool,
-) -> List[(u64, String)] {
-    let n = rd_count(buf, mut pos, mut ok)
-    let mut out: List[(u64, String)] = list.with_capacity(n)
-    for _ in 0u64 .. n {
-        let kind = rd_var(buf, mut pos, mut ok)
-        if kind > DECL_MODULE {
-            ok = false
-        }
-        ir.push(mut out, (kind, rd_name(names, buf, mut pos, mut ok)))
-    }
-    take out
-}
-
-fn unpack_front(buf: Bytes, mut pos: u64, mut ok: bool) -> ProofFront {
+) -> ProofFront {
     let n = rd_count(buf, mut pos, mut ok)
     let mut names: List[String] = list.with_capacity(n)
+    let mut slots: List[u32] = list.with_capacity(n)
     for _ in 0u64 .. n {
-        let size = rd_count(buf, mut pos, mut ok)
-        let raw = ir.dup(ir.slice_list(buf, pos, pos + size))
-        pos += size
-        match ir.from_utf8(take raw) {
-            Ok(take name) => ir.push(mut names, take name),
-            Error(_) => {
-                ok = false
-            }
+        let id = par_rd_u32(buf, mut pos, mut ok)
+        if !ok || int.widen(id) >= list.len(strings) {
+            ok = false
+            break
         }
+        ir.push(mut slots, id)
+        ir.push(mut names, ir.dup(strings[int.widen(id)].1))
     }
-    let declarations = rd_declarations(names, buf, mut pos, mut ok)
+    let count = rd_count(buf, mut pos, mut ok)
+    let mut ids: List[u32] = list.with_capacity(count)
+    let mut declarations: List[(u64, String)] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let slot = rd_var(buf, mut pos, mut ok)
+        if slot >= list.len(slots) {
+            ok = false
+            break
+        }
+        let id = slots[slot]
+        if strings[int.widen(id)].0 > DECL_MODULE {
+            ok = false
+            break
+        }
+        ir.push(mut ids, id)
+        ir.push(mut declarations, ir.dup(strings[int.widen(id)]))
+    }
     let signatures = rd_digest(buf, mut pos, mut ok)
     let concrete = rd_digest(buf, mut pos, mut ok)
+    let mut lookups: List[premises.Premise[String]] = []
+    for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+        let name = rd_name(names, buf, mut pos, mut ok)
+        let answer = if par_rd_bool(buf, mut pos, mut ok) {
+            Some(rd_digest(buf, mut pos, mut ok))
+        } else {
+            None
+        }
+        ir.push(mut lookups, premises.Premise(fact: take name, was: answer))
+    }
     ProofFront(
         names: take names,
         declarations: take declarations,
         signatures: signatures,
         concrete: concrete,
+        ids: take ids,
+        lookups: take lookups,
     )
 }
 
@@ -777,6 +867,7 @@ fn unpack_proof(take front: ProofFront, buf: Bytes, start: u64, end: u64) -> Opt
     let mut ok = true
     let ProofFront(
         names: take names,
+        lookups: take lookups,
         declarations: take declarations,
         signatures: signatures,
         ..,
@@ -827,7 +918,7 @@ fn unpack_proof(take front: ProofFront, buf: Bytes, start: u64, end: u64) -> Opt
             self_sig_hash: [0; 8],
             body_hash: [0; 8],
             lookup_hash: [0; 8],
-            lookups: ir.empty_list(),
+            lookups: take lookups,
             deps: ir.empty_list(),
         ),
         type_pool: take type_pool,

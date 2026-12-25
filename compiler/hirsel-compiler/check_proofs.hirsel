@@ -5,6 +5,8 @@ pub type ProofRow: codec + key {
     name: String,
     key: Digest,
     asks: bool,
+    min_durability: u8,
+    constants: List[u32],
     // What the ownership pass, which runs once the proof is written, says of the body: its tuples
     // of views, and its locals that only read what another place owns.
     views: List[u32],
@@ -22,6 +24,12 @@ pub type ProofRow: codec + key {
 
 type Recording {
     enabled: bool,
+    tiers: Bytes,
+    max_changed_durability: u8,
+    dep_green: List[bool],
+    dep_digest: List[Digest],
+    copies: Bytes,
+    undo_rows: List[(u32, ProofRow)],
     // Whether unchanged bodies may stay unread, and whether that did not suffice.
     lazy: bool,
     deferred: List[bool],
@@ -76,6 +84,12 @@ type Recording {
 fn no_recording() -> Recording {
     Recording(
         enabled: false,
+        tiers: [],
+        max_changed_durability: HIGH,
+        dep_green: [],
+        dep_digest: [],
+        copies: [],
+        undo_rows: [],
         lazy: false,
         deferred: [],
         again: false,
@@ -336,6 +350,7 @@ fn begin_proofs(
         r.spelled = changed_spellings(m, r.changes)
         note_unchanged(m, c, idx, mut r)
     }
+    round_dependencies(m, c, mut idx, mut r)
     if complete {
         r.declared = declaration_order(m)
     }
@@ -355,7 +370,7 @@ fn note_unchanged(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recordi
             if list.len(row.quiet) >= UNREAD_CALLS && row.start < list.len(r.previous.blob) {
                 let mut pos = row.start
                 let mut ok = true
-                let front = unpack_front(r.previous.blob, mut pos, mut ok)
+                let front = unpack_front(r.previous.strings, r.previous.blob, mut pos, mut ok)
                 same = ok
                     && concrete_proof(m, c, idx, i, front.declarations) == Some(front.concrete)
             }
@@ -638,14 +653,139 @@ fn dependency_hash(
     Some(alias_decl_hash(m, c, mut idx, a))
 }
 
-fn reads_named(idx: RevIndex, declarations: List[(u64, String)], mut asked: u64) -> bool {
-    for (kind, name) in declarations {
-        asked += 1
-        if read_index(idx, kind, name) == None {
-            return false
+const LOW: u8 = 1
+const MEDIUM: u8 = 2
+const HIGH: u8 = 3
+
+fn package_tiers(m: source.syntax.Module, selected: Option[MemberEntry]) -> Bytes {
+    let root = match selected {
+        Some(e) => e.package,
+        None => NONE
+    }
+    let mut tiers: Bytes = []
+    for p in 0u64 .. list.len(m.packages) {
+        ir.push(
+            mut tiers,
+            if p == int.widen(root) {
+                LOW
+            } else {
+                HIGH
+            },
+        )
+    }
+    for u in view m.units {
+        let p: u64 = int.widen(u.package)
+        if u.package > STD_PACKAGE
+            && u.package != root
+            && !string.starts_with(u.name, ir.cat2(m.packages[p].id, "/")) {
+            tiers[p] = MEDIUM
         }
     }
-    true
+    take tiers
+}
+
+fn read_tier(m: source.syntax.Module, tiers: Bytes, unit: u32) -> u8 {
+    let p: u64 = int.widen(m.units[int.widen(unit)].package)
+    if p < list.len(tiers) {
+        tiers[p]
+    } else {
+        LOW
+    }
+}
+
+fn proof_tier(m: source.syntax.Module, idx: RevIndex, tiers: Bytes, i: u64, b: CachedBody) -> u8 {
+    let mut tier = read_tier(m, tiers, m.functions[i].unit)
+    if tier == LOW {
+        return LOW
+    }
+    for lookup in view b.key.lookups {
+        if lookup.was == None || !string.contains(lookup.fact, ".") {
+            return LOW
+        }
+    }
+    for (kind, name) in view b.declarations {
+        let Some(row) = read_index(idx, kind, name) else {
+            return LOW
+        }
+        let k: u64 = int.widen(row)
+        let unit = if kind == DECL_FUNCTION {
+            m.functions[k].unit
+        } else if kind == DECL_RECORD {
+            m.records[k].unit
+        } else if kind == DECL_SUM {
+            m.sums[k].unit
+        } else if kind == DECL_ALIAS {
+            m.aliases[k].unit
+        } else if kind == DECL_CONSTANT {
+            m.constants[k].unit
+        } else {
+            row
+        }
+        let dep = read_tier(m, tiers, unit)
+        if dep < tier {
+            tier = dep
+        }
+    }
+    tier
+}
+
+fn round_dependencies(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut r: Recording) {
+    ir.clear(mut r.dep_green)
+    ir.clear(mut r.dep_digest)
+    r.max_changed_durability = 0
+    if r.resumed && !functions_added(r.moved) {
+        return
+    }
+    for (_, changes) in view r.changes.by_name {
+        for change in view changes {
+            if change.unit == NONE || change.reader != NONE {
+                r.max_changed_durability = HIGH
+                break
+            }
+            let tier = read_tier(m, r.tiers, change.unit)
+            if tier > r.max_changed_durability {
+                r.max_changed_durability = tier
+            }
+        }
+    }
+    let compare = map.len(r.changes.by_name) > 0
+    for (kind, name) in view r.previous.strings {
+        let row = read_index(idx, kind, name)
+        ir.push(mut r.dep_green, row != None)
+        if compare {
+            let d = match row {
+                Some(i) => read_digest(m, c, mut idx, kind, i, name),
+                None => [0; 8],
+            }
+            ir.push(mut r.dep_digest, d)
+        }
+    }
+}
+
+fn durable(r: Recording, row: ProofRow, unchanged: bool, complete: bool) -> bool {
+    unchanged
+        && complete
+        && row.min_durability > r.max_changed_durability
+        && (
+            r.resumed && !functions_added(r.moved)
+                || !row.asks && r.previous.context == r.next.context
+        )
+}
+
+fn green_reads(r: Recording, front: ProofFront, mut asked: u64) -> bool {
+    let mut buf: Bytes = []
+    for id in front.ids {
+        let k: u64 = int.widen(id)
+        asked += 1
+        if k >= list.len(r.dep_green) || !r.dep_green[k] {
+            return false
+        }
+        if !list.is_empty(r.dep_digest) {
+            put_var(mut buf, r.previous.strings[k].0)
+            put_digest(mut buf, r.dep_digest[k])
+        }
+    }
+    list.is_empty(r.dep_digest) || digest_bytes(buf) == front.signatures
 }
 
 fn bare_key(name: String) -> BodyKey {
@@ -705,6 +845,7 @@ fn inspect_recorded(
     }
     leave_items(mut c)
     c.generic.maker = ir.narrow(i + 1)
+    c.unit = m.functions[i].unit
     let unchanged = i < list.len(r.unchanged) && r.unchanged[i]
     let mut key: Digest = [0; 8]
     let seen = was_revisited(work, i)
@@ -761,7 +902,8 @@ fn inspect_recorded(
         key = proof_key(m, c, mut idx, i, waits_as_entry(m, c, i, entry), signature)
         compile_stats.spent(mut stats, compile_stats.BODY_KEYS, 1, 0)
     }
-    let mut nodes = checkpoint_nodes(m, i)
+    let mut reads = bare_key(idx.fn_names[i])
+    let mut nodes = body_nodes(m, c, mut idx, i, mut reads, true, None, false)
     keep_span(mut c.spans, m.functions[i].body, nodes)
     nodes.first_token = token_of(m, m.functions[i].body)
     let mut visits: List[List[(u32, u32)]] = if i < list.len(work.visits) {
@@ -774,7 +916,7 @@ fn inspect_recorded(
     }
     let cap = PendingCapture(
         fn_index: i,
-        key: bare_key(idx.fn_names[i]),
+        key: take reads,
         nodes: take nodes,
         local_base: local_base,
         local_end: list.len(c.local_ty),
@@ -811,7 +953,7 @@ fn inspect_recorded(
         } else {
             0u8
         }
-        put_u8(mut out, flags)
+        put_u8(mut out, flags | (proof_tier(m, idx, r.tiers, i, body) << 2))
         put_u64(mut out, list.len(packed))
         put_u32(mut out, ir.narrow(list.len(body.local_ty)))
         put_u64(mut out, list.len(body.statics))
@@ -885,13 +1027,16 @@ fn replay_proof(
     let mut pos = row.start
     let mut ok = true
     let before_front = native.sample(counter)
-    let front = unpack_front(blob, mut pos, mut ok)
+    let front = unpack_front(r.previous.strings, blob, mut pos, mut ok)
     compile_stats.decoded(mut stats, before_front, native.sample(counter), 0, pos - row.start)
     if !ok {
         return Ok(false)
     }
     let mut asked = 0u64
     if !unchanged && map.len(r.changes.by_name) > 0 {
+        let mut reads = bare_key(idx.fn_names[i])
+        let _ = body_nodes(m, c, mut idx, i, mut reads, true, None, false)
+        let different = changed_lookup(front.lookups, reads.lookups)
         for site in body_sites(m, c, mut idx, i) {
             asked += 1
             if let Some(take why) = changed_site(m, r.changes, m.functions[i].unit, site) {
@@ -900,16 +1045,19 @@ fn replay_proof(
                 return Ok(false)
             }
         }
+        if option.is_some(different) { return Ok(false) }
     }
     // A body can still name copies that this check has not made. It asks for them again, and
     // the round that makes them is not the last.
     // A signature can still change with the types it names.
     let named = concrete_proof(m, c, idx, i, front.declarations) == Some(front.concrete)
-        && if unchanged && map.len(r.changes.by_name) == 0 {
-            reads_named(idx, front.declarations, mut asked)
-        } else {
-            reads_match(m, c, mut idx, front.declarations, front.signatures, mut asked)
-        }
+        && if durable(r, row, unchanged, complete) {
+        true
+    } else if !list.is_empty(r.dep_green) && (unchanged || !list.is_empty(r.dep_digest)) {
+        green_reads(r, front, mut asked)
+    } else {
+        reads_match(m, c, mut idx, front.declarations, front.signatures, mut asked)
+    }
     compile_stats.spent(mut stats, compile_stats.BODY_VISITS, asked, 0)
     if !named && !row.asks {
         miss.reason = compile_stats.INSTANCES
@@ -932,7 +1080,7 @@ fn replay_proof(
         match unpack_proof(take front, blob, front_end, end) {
             Some(
                 take cached,
-            ) => replay_columns(m, mut c, mut idx, i, row, cached, base, unchanged, mut asked)?,
+            ) => replay_columns(m, mut c, mut idx, i, row, cached, base, true, mut asked)?,
             None => {
                 miss.reason = compile_stats.UNREADABLE
                 false
@@ -1010,12 +1158,9 @@ fn finish_proofs(
     if !r.enabled {
         return
     }
-    if r.resumed && !functions_added(r.moved) {
-        r.next.names = ir.dup(r.previous.names)
-    }
+    let same_order = r.resumed && !functions_added(r.moved)
     let nf = list.len(m.functions)
-    let mut found: List[(u64, u64)] = ir.empty_list()
-    ir.fill(mut found, nf, (0, 0))
+    let mut found: List[(u64, u64, u64)] = []
     let mut size = 0u64
     for s in 0u64 .. list.len(r.fresh) {
         let mut pos = 0u64
@@ -1028,22 +1173,68 @@ fn finish_proofs(
             if !ok || i >= nf {
                 fail("proof decode")
             }
-            found[i] = (s + 1, pos + 4)
+            ir.push(mut found, (i, s, pos + 4))
             size += n
             pos = at + 20 + n
         }
     }
-    let mut rows: List[ProofRow] = list.with_capacity(nf)
+    list.sort_ordered(mut found)
+    let mut rows: List[ProofRow] = []
     let mut said: List[Digest] = list.with_capacity(nf)
     ir.fill(mut said, nf, [0; 8])
     let held = list.len(r.previous.blob)
     let mut extra = 0u64
-    for row in view r.next.names.rows {
-        extra += 48 + string.byte_len(row.name)
+    if same_order {
+        for row in view r.previous.names.rows {
+            extra += 48 + string.byte_len(row.name)
+        }
+    } else {
+        for row in view r.next.names.rows {
+            extra += 48 + string.byte_len(row.name)
+        }
     }
+    let old_count = list.len(r.previous.strings)
+    let old_size = string_bytes(r.previous.strings)
     // A kept proof stays where it is and the new ones go behind, unless only those of this
     // check fit.
-    let stays = held + size + extra + 64 * nf < CHECKPOINT_BYTES
+    let stays = held + size + extra + old_size + 64 * nf < CHECKPOINT_BYTES
+    let mut patch = stays && same_order && r.whole
+    if patch {
+        let mut slot = 0u64
+        let mut next = 0u64
+        for i in 0u64 .. nf {
+            let fresh = next < list.len(found) && found[next].0 == i
+            if fresh {
+                next += 1
+            }
+            if !fresh && !r.kept[i] {
+                continue
+            }
+            if int.widen(r.rows[i]) != slot
+                || !fresh && (i >= list.len(r.unchanged) || !r.unchanged[i]) {
+                patch = false
+                break
+            }
+            slot += 1
+        }
+        patch = patch && slot == list.len(r.previous.proofs)
+    }
+    let mut pool = string_pool([])
+    if patch {
+        rows = replace(mut r.previous.proofs, [])
+        r.next.names = replace(mut r.previous.names, no_names())
+        pool.names = replace(mut r.previous.strings, [])
+    } else {
+        if same_order {
+            r.next.names = ir.dup(r.previous.names)
+        }
+        list.reserve(mut rows, nf)
+        if stays {
+            pool.names = ir.dup(r.previous.strings)
+        }
+    }
+    pool.prefix = list.len(pool.names)
+    let mut patched: List[u32] = []
     let mut blob: Bytes = ir.empty_list()
     if stays {
         blob = replace(mut r.previous.blob, ir.empty_list())
@@ -1051,30 +1242,44 @@ fn finish_proofs(
     list.reserve(mut blob, size)
     let mut nodes = bare_nodes(0)
     let mut spare = bare_nodes(0)
-    let mut h = harmless(m, c)
+    let mut h = empty_harmless()
+    let mut next = 0u64
     for i in 0u64 .. nf {
-        let (strand, at) = found[i]
-        if strand > 0 {
+        if next < list.len(found) && found[next].0 == i {
+            let (_, strand, at) = found[next]
+            next += 1
             let mut pos = at
-            ir.push(
-                mut rows,
-                fresh_row(
-                    m,
-                    c,
-                    idx,
-                    local_base,
-                    i,
-                    r.fresh[strand - 1],
-                    mut pos,
-                    0,
-                    mut nodes,
-                    mut h,
-                    mut blob,
-                ),
+            let row = fresh_row(
+                m,
+                c,
+                idx,
+                local_base,
+                i,
+                r.fresh[strand],
+                mut pos,
+                0,
+                mut nodes,
+                mut h,
+                mut pool,
+                mut blob,
             )
+            if patch {
+                let slot = r.rows[i]
+                let old = replace(mut rows[int.widen(slot)], take row)
+                ir.push(mut r.undo_rows, (slot, take old))
+                ir.push(mut patched, slot)
+            } else {
+                ir.push(mut rows, take row)
+            }
             walked_facts(m, c, i, nodes, mut spare, mut w)
         } else if r.kept[i] {
             if r.rows[i] == NONE {
+                continue
+            }
+            if patch {
+                let row = view rows[int.widen(r.rows[i])]
+                said[i] = checked_digest(c, idx, pool.names, row)
+                extra += proof_row_bytes(row)
                 continue
             }
             let mut row = ir.dup(r.previous.proofs[int.widen(r.rows[i])])
@@ -1100,35 +1305,100 @@ fn finish_proofs(
             if !stays && row.start < CHECKPOINT_BYTES {
                 let start = row.start
                 row.start = list.len(blob)
-                ir.extend(mut blob, ir.slice_list(r.previous.blob, start, start + row.len))
+                row
+                    .constants = share_front(
+                    r.previous.blob,
+                    start,
+                    start + row.len,
+                    r.previous.strings,
+                    true,
+                    mut pool,
+                    mut blob,
+                )
+                row.len = list.len(blob) - row.start
+            } else if !stays {
+                r.enabled = false
+                r.next = no_checkpoint()
+                return
             }
             ir.push(mut rows, take row)
         } else {
             continue
         }
-        said[i] = rows[list.len(rows) - 1].digest
-        extra += proof_row_bytes(rows[list.len(rows) - 1])
+        let k = if patch {
+            int.widen::[u32, u64](r.rows[i])
+        } else {
+            list.len(rows) - 1
+        }
+        said[i] = checked_digest(c, idx, pool.names, rows[k])
+        extra += proof_row_bytes(rows[k])
     }
-    let whole = list.len(blob) + extra + 64 * nf
-    if list.is_empty(rows) || whole >= CHECKPOINT_BYTES {
-        if !list.is_empty(rows) {
+    let whole = list.len(blob) + extra + 64 * nf + string_bytes(pool.names)
+    if patch {
+        r.previous.patched = Some((old_count, take patched))
+    }
+    r.next.proofs = take rows
+    r.next.strings = replace(mut pool.names, [])
+    r.next.blob = take blob
+    if list.is_empty(r.next.proofs) || whole >= CHECKPOINT_BYTES {
+        if !list.is_empty(r.next.proofs) {
             stats.unsaved = Some(whole)
         }
         if stays {
-            list.truncate(mut blob, held)
-            r.previous.blob = take blob
+            rollback_proofs(mut r, held)
         }
         r.enabled = false
         r.next = no_checkpoint()
         return
     }
     r.said = take said
-    r.next.proofs = take rows
     r.next.templates = saved_templates(m, r.templates)
-    r.next.blob = take blob
     if stats.enabled {
         stats.packed = Some(size)
         digest_proofs(r.next, mut stats)
+    }
+}
+
+// The front is sealed before evaluation. Lowering also reads the values the tail placed.
+fn checked_digest(c: Ctx, idx: RevIndex, strings: List[(u64, String)], row: ProofRow) -> Digest {
+    if list.is_empty(row.constants) {
+        return row.digest
+    }
+    let mut answer = row.digest
+    for id in row.constants {
+        let at: u64 = int.widen(id)
+        if at >= list.len(strings) {
+            return [0; 8]
+        }
+        let Some(k) = name_index(idx.const_by_name, strings[at].1) else {
+            return [0; 8]
+        }
+        answer = with_const_words(c, int.widen(k), answer)
+    }
+    answer
+}
+
+fn string_bytes(names: List[(u64, String)]) -> u64 {
+    let mut size = 0u64
+    for (_, name) in view names {
+        size += 16 + string.byte_len(name)
+    }
+    size
+}
+
+fn rollback_proofs(mut r: Recording, held: u64) {
+    if let Some((count, _)) = replace(mut r.previous.patched, None) {
+        for take (slot, take row) in replace(mut r.undo_rows, []) {
+            r.next.proofs[int.widen(slot)] = take row
+        }
+        r.previous.proofs = replace(mut r.next.proofs, [])
+        r.previous.names = replace(mut r.next.names, no_names())
+        list.truncate(mut r.next.strings, count)
+        r.previous.strings = replace(mut r.next.strings, [])
+    }
+    if list.is_empty(r.previous.blob) {
+        list.truncate(mut r.next.blob, held)
+        r.previous.blob = replace(mut r.next.blob, [])
     }
 }
 
@@ -1162,9 +1432,15 @@ fn digest_proofs(made: Checkpoint, mut stats: compile_stats.CheckStats) {
 
 // What a row takes beside its proof, at most.
 fn proof_row_bytes(row: ProofRow) -> u64 {
-    128
+    152
         + string.byte_len(row.name)
-        + 4 * (list.len(row.views) + list.len(row.lent) + list.len(row.quiet))
+        + 4
+            * (
+                list.len(row.constants)
+                    + list.len(row.views)
+                    + list.len(row.lent)
+                    + list.len(row.quiet)
+            )
 }
 
 // The digest of the proof that `blob` ends with, from `at` on, and of the body's marks.
@@ -1196,6 +1472,7 @@ fn fresh_row(
     held: u64,
     mut nodes: BodyNodes,
     mut h: Harmless,
+    mut pool: NamePool,
     mut blob: Bytes,
 ) -> ProofRow {
     let mut ok = true
@@ -1214,6 +1491,8 @@ fn fresh_row(
     let views = marked_views(m, c, nodes)
     let lent = lent_locals(c, int.widen(local_base[i]), locals)
     let digest = said_digest(mut blob, at, key, views, lent)
+    ir.truncate(mut blob, at)
+    let constants = share_front(data, pos - n, pos, [], false, mut pool, mut blob)
     let mut quiet: List[u32] = []
     if !asks {
         quiet = note_calls(m, c, i, nodes, local_base, mut h, (locals, encoded, count))
@@ -1225,10 +1504,12 @@ fn fresh_row(
         name: ir.dup(idx.fn_names[i]),
         key: key,
         asks: asks,
+        min_durability: flags >> 2,
+        constants: take constants,
         views: take views,
         lent: take lent,
         start: held + at,
-        len: n,
+        len: list.len(blob) - at,
         digest: digest,
         quiet: take quiet,
     )
@@ -1258,6 +1539,9 @@ fn note_calls(
         0u32,
     ] {
         ir.push(mut out, v)
+    }
+    if list.is_empty(h.kinds) {
+        h = harmless(m, c)
     }
     if !only_calls(m, c, i, nodes, (first, first + int.widen(locals)), mut h, mut out) {
         ir.clear(mut out)
@@ -1432,7 +1716,26 @@ pub fn restore_proofs(
             continue
         }
         let start = row.start % CHECKPOINT_BYTES
-        let mut raw = ir.dup(ir.slice_list(pages[page - 1], start, start + row.len))
+        let data = ir.slice_list(pages[page - 1], start, start + row.len)
+        let mut ok = true
+        let mut pos = 0u64
+        let n = rd_count(data, mut pos, mut ok)
+        let mut raw: Bytes = []
+        put_var(mut raw, n)
+        for _ in 0u64 .. n {
+            let id: u64 = int.widen(par_rd_u32(data, mut pos, mut ok))
+            if !ok || id >= list.len(cp.strings) {
+                return false
+            }
+            let (kind, name) = view cp.strings[id]
+            put_var(mut raw, kind)
+            put_var(mut raw, string.byte_len(name))
+            ir.extend(mut raw, string.as_bytes(name))
+        }
+        if !ok {
+            return false
+        }
+        ir.extend(mut raw, ir.slice_list(data, pos, list.len(data)))
         if said_digest(mut raw, 0, row.key, row.views, row.lent) != row.digest {
             return false
         }
@@ -1471,6 +1774,8 @@ pub fn local_page(rows: List[ProofRow]) -> Option[Bytes] {
         put_u64(mut data, row.start)
         put_u32(mut data, ir.narrow(row.len))
         put_u32(mut data, ir.narrow(list.len(row.quiet)))
+        put_u8(mut data, row.min_durability)
+        put_rows(mut data, row.constants)
         for v in row.quiet {
             put_u32(mut data, v)
         }
@@ -1482,7 +1787,7 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
     let end = list.len(rows) + limit
     let mut pos = 0u64
     while pos < list.len(data) {
-        if list.len(rows) >= end || list.len(data) - pos < 80 {
+        if list.len(rows) >= end || list.len(data) - pos < 81 {
             return false
         }
         let mut key: Digest = [0; 8]
@@ -1494,8 +1799,13 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
         let start: u64 = ir.word_le(data, pos + 64)
         let len: u32 = ir.word_le(data, pos + 72)
         let n: u64 = int.widen::[u32, u64](ir.word_le(data, pos + 76))
-        pos += 80
-        if start < CHECKPOINT_BYTES
+        let tier = data[pos + 80]
+        pos += 81
+        let mut ok = true
+        let constants = rd_rows(data, mut pos, mut ok)
+        if !ok
+            || tier > HIGH
+            || start < CHECKPOINT_BYTES
             || len == 0
             || n < UNREAD_CALLS
             || n > (list.len(data) - pos) / 4 {
@@ -1515,6 +1825,8 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
                 name: "",
                 key: key,
                 asks: false,
+                min_durability: tier,
+                constants: take constants,
                 views: [],
                 lent: [],
                 start: start,

@@ -3,8 +3,19 @@
 // table is read only beside a program that declares the same functions in the same order.
 type SavedFacts {
     facts: AuthorityFacts,
-    head: FactsHead
+    head: FactsHead,
+    packed: FactRows
 }
+
+type FactRows {
+    data: Bytes,
+    starts: List[u32],
+    masks: List[u32],
+    flags: Bytes
+}
+
+fn no_fact_rows() -> FactRows { FactRows(data: [], starts: [], masks: [], flags: []) }
+
 
 type FactsHead {
     // Where the generic copies begin.
@@ -52,7 +63,7 @@ fn no_facts() -> AuthorityFacts {
 
 // The edges of `a` are in the order of their callers. Those of one caller are saved in the order of
 // what they name, each once, however the check came to read its body.
-fn pack_facts(a: AuthorityFacts, head: FactsHead) -> Bytes {
+fn pack_facts(a: AuthorityFacts, head: FactsHead, prior: FactRows, changed: List[bool]) -> Bytes {
     let n = list.len(a.bits)
     let mut buf: Bytes = ir.empty_list()
     put_var(mut buf, n)
@@ -85,18 +96,28 @@ fn pack_facts(a: AuthorityFacts, head: FactsHead) -> Bytes {
     }
     list.sort(mut masks, order.compare)
     put_rows(mut buf, masks)
+    let patch = list.len(changed) == n && list.len(prior.starts) == n + 1 && prior.masks == masks
+    let mut copied = 0u64
     let mut e = 0u64
     let mut s = 0u64
     let mut r = 0u64
     let mut rows: List[u64] = ir.empty_list()
     for i in 0u64 .. n {
-        let mut flags = int.widen::[u8, u64](a.shape[i]) * FACT_SHAPE
+        let meta = fact_meta(head, i)
+        if patch && !changed[i] && prior.flags[i] == meta { continue }
+        if patch {
+            if copied < i {
+                ir.extend(mut buf, ir.slice_list(prior.data, int.widen(prior.starts[copied]), int.widen(prior.starts[i])))
+                while e < list.len(a.edges) && int.widen(a.edges[e].0) < i { e += 1 }
+                while s < list.len(a.secret_edges) && a.secret_edges[s].0 < i { s += 1 }
+                while r < list.len(a.reach) && int.widen(a.reach[r].0) < i { r += 1 }
+            }
+            copied = i + 1
+        }
+        let mut flags = int.widen::[u8, u64](a.shape[i]) * FACT_SHAPE | int.widen::[u8, u64](meta)
         if a.clock[i] { flags = flags | FACT_CLOCK }
         if a.forwards[i] { flags = flags | FACT_FORWARDS }
         if a.streams[i] { flags = flags | FACT_STREAMS }
-        if head.roots[i] { flags = flags | FACT_ROOT }
-        if head.dropped[i] { flags = flags | FACT_DROPPED }
-        if head.linked[i] { flags = flags | FACT_LINKED }
         if a.unsupported[i].0 != source.syntax.NO_TOKEN { flags = flags | FACT_UNSUPPORTED }
         put_var(mut buf, flags)
         put_var(mut buf, int.widen(a.bits[i]))
@@ -131,7 +152,18 @@ fn pack_facts(a: AuthorityFacts, head: FactsHead) -> Bytes {
         put_var(mut buf, list.len(rows))
         for row in rows { put_var(mut buf, row) }
     }
+    if patch && copied < n {
+        ir.extend(mut buf, ir.slice_list(prior.data, int.widen(prior.starts[copied]), list.len(prior.data)))
+    }
     buf
+}
+
+fn fact_meta(head: FactsHead, i: u64) -> u8 {
+    let mut flags = 0u64
+    if head.roots[i] { flags |= FACT_ROOT }
+    if head.dropped[i] { flags |= FACT_DROPPED }
+    if head.linked[i] { flags |= FACT_LINKED }
+    int.truncate(flags)
 }
 
 // Puts `rows` in order, each once.
@@ -156,7 +188,7 @@ fn mask_place(masks: List[u32], mask: u32) -> u64 {
 }
 
 // None for bytes that no check wrote.
-fn unpack_facts(buf: Bytes) -> Option[SavedFacts] {
+fn unpack_facts(take buf: Bytes, keep: bool) -> Option[SavedFacts] {
     let mut pos = 0u64
     let mut ok = true
     let n = rd_count(buf, mut pos, mut ok)
@@ -187,9 +219,12 @@ fn unpack_facts(buf: Bytes) -> Option[SavedFacts] {
     let mut dropped: List[bool] = ir.empty_list()
     let mut linked: List[bool] = ir.empty_list()
     let masks = rd_rows(buf, mut pos, mut ok)
+    let mut prior = no_fact_rows()
     let mut a = no_facts()
     for i in 0u64 .. n {
+        if keep { ir.push(mut prior.starts, ir.narrow(pos)) }
         let flags = rd_var(buf, mut pos, mut ok)
+        if keep { ir.push(mut prior.flags, int.truncate(flags & (FACT_ROOT | FACT_DROPPED | FACT_LINKED))) }
         let bits = rd_var(buf, mut pos, mut ok)
         if !ok || flags >= FACT_SHAPE * 16 || bits > 0xffffffffu64 { return None }
         ir.push(mut a.bits, ir.narrow(bits))
@@ -221,7 +256,12 @@ fn unpack_facts(buf: Bytes) -> Option[SavedFacts] {
         }
     }
     if !ok || pos != list.len(buf) { return None }
-    Some(SavedFacts(facts: take a, head: FactsHead(
+    if keep {
+        ir.push(mut prior.starts, ir.narrow(pos))
+        prior.data = take buf
+        prior.masks = take masks
+    }
+    Some(SavedFacts(facts: take a, packed: take prior, head: FactsHead(
         declared: declared, copies: take copies, roots: take roots, dropped: take dropped, linked: take linked, guard: guard, steps: steps,
         encoded: encoded, literals: literals, advice: take advice,
     )))
@@ -308,7 +348,7 @@ fn same_read_facts(
 fn merge_facts(
     take saved: SavedFacts, fresh: AuthorityFacts, read: List[bool], linked: List[bool], names: List[String],
 ) -> Option[SavedFacts] {
-    let SavedFacts(facts: take old, head: take kept) = take saved
+    let SavedFacts(facts: take old, head: take kept, ..) = take saved
     let mut head = take kept
     let declared = head.declared
     let Named(take listed) = replace(mut head.copies, Named(ir.empty_list())) else { return None }
@@ -339,7 +379,7 @@ fn merge_facts(
         if read[i] { head.linked[to[i]] = linked[i] }
     }
     head.copies = Named(take copies)
-    Some(SavedFacts(facts: take facts, head: take head))
+    Some(SavedFacts(facts: take facts, head: take head, packed: no_fact_rows()))
 }
 
 // The facts of `n` functions: those of `fresh` for each in `read`, which goes to its place in `to`,
@@ -409,6 +449,7 @@ fn edge_starts(a: AuthorityFacts, n: u64) -> List[(u64, u64, u64)] {
 // The bytes of `facts` for a later check.
 fn saved_facts(
     m: source.syntax.Module, c: Ctx, entry: MemberEntry, scope: AuthorityScope, facts: AuthorityFacts, names: List[String],
+    prior: FactRows, changed: List[bool],
 ) -> Bytes {
     let declared = c.generic.functions
     let copies = if c.inspection.enabled {
@@ -425,7 +466,7 @@ fn saved_facts(
         linked: take linked,
         guard: facts_guard(entry, scope), steps: copy_steps(c.generic.instances), encoded: list.len(c.statics) + c.unread.encoded,
         literals: c.static_count + c.unread.count, advice: cleanup_places(m, c.kind, c.target, c.types, c.tys),
-    ))
+    ), prior, changed)
 }
 
 // Seals how many functions there are behind the first `declared`, and their names in order.

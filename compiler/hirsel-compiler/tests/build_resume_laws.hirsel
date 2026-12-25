@@ -536,3 +536,245 @@ fn dependency_cards_follow_replaced_calls_and_function_values_through_recovery()
             && missing[0].2.rule == "CAP-10",
     )
 }
+
+type ProofAnswer: key {
+    digest: Option[Inline[u32, 8]],
+    targets: List[u32],
+    words: List[List[u64]],
+    proofs: List[Inline[u32, 8]],
+    errors: List[(String, source.lex.Span, Option[check.Finding])]
+}
+
+fn observe_edit(
+    mut prior: check.Checkpoint,
+    take module: source.syntax.Module,
+    build: bool,
+) -> ProofAnswer {
+    let mut m = take module
+    let selected = if build {
+        Some(resumed_entry(m, 16777216))
+    } else {
+        None
+    }
+    let mut next = check.checkpoint_input(m, selected)
+    if build {
+        next.build = Some([1; 8])
+    }
+    let mut stats = compile_stats.check_stats(true)
+    let mut made = check.no_checkpoint()
+    let mut count = 0u64
+    let answer = check.check_checkpoint_observed(
+        mut prior,
+        mut made,
+        take next,
+        mut m,
+        selected,
+        false,
+        mut count,
+        mut stats,
+    )
+    match take answer {
+        Ok(take checked) => {
+            assert(checked.stats.proof_digest != None && !list.is_empty(made.proofs))
+            prior = take made
+            ProofAnswer(
+                digest: checked.stats.proof_digest,
+                targets: clone(checked.target),
+                words: clone(checked.const_words),
+                proofs: clone(checked.proofs),
+                errors: [],
+            )
+        },
+        Error(errors) => {
+            let mut rows: List[(String, source.lex.Span, Option[check.Finding])] = []
+            for e in view errors {
+                list.push(mut rows, (clone(e.message), e.span, check.finding(e)))
+            }
+            ProofAnswer(digest: None, targets: [], words: [], proofs: [], errors: take rows)
+        },
+    }
+}
+
+fn proof_step(
+    mut prior: check.Checkpoint,
+    take m: source.syntax.Module,
+    build: bool,
+    accepted: bool,
+) -> ProofAnswer {
+    let mut blank = check.no_checkpoint()
+    let fresh = observe_edit(mut blank, clone(m), build)
+    let before = clone(prior)
+    let warm = observe_edit(mut prior, take m, build)
+    assert(warm == fresh)
+    if accepted && !list.is_empty(warm.errors) {
+        fail("unexpected \(warm.errors[0].0) at \(warm.errors[0].1.start)")
+    }
+    assert(list.is_empty(warm.errors) == accepted)
+    if accepted {
+        same_proofs(prior, blank, "incremental edit")
+        for part in 0u64 .. 4 {
+            assert(check.facts_part(prior.facts, part) == check.facts_part(blank.facts, part))
+        }
+    } else {
+        assert(
+            prior.proofs == before.proofs
+                && prior.blob == before.blob
+                && prior.strings == before.strings,
+        )
+        assert(
+            prior.names == before.names
+                && prior.facts == before.facts
+                && option.is_none(prior.patched),
+        )
+    }
+    take warm
+}
+
+@test
+fn equal_answers_refresh_the_read_used_by_the_next_edit() {
+    let start =
+        #|const A: u64 = 7
+        #|const B: u64 = 7
+        #|fn leaf() -> u64 { A }
+        #|const VALUE: u64 = leaf()
+        #|pub fn main() -> Result[(), Exit] { assert(VALUE > 0); Ok(()) }
+        #|
+    let b = swap(start, "{ A }", "{ B }")
+    let changed = swap(b, "B: u64 = 7", "B: u64 = 9")
+    let mut prior = check.no_checkpoint()
+    for (
+        text,
+        expected,
+    ) in [
+        (clone(start), 7u64),
+        (clone(b), 7u64),
+        (clone(changed), 9u64),
+        (clone(b), 7u64),
+        (clone(start), 7u64),
+    ] {
+        let seen = proof_step(mut prior, read_single(text), true, true)
+        assert(seen.words[2] == [expected])
+    }
+}
+
+@test
+fn computed_constant_edits_replace_all_words_and_revert() {
+    let a =
+        #|fn pair() -> (u64, u64) { (7, 11) }
+        #|const VALUES: (u64, u64) = pair()
+        #|fn last() -> u64 { VALUES.1 }
+        #|pub fn main() -> Result[(), Exit] { assert(last() > 0); Ok(()) }
+        #|
+    let b = swap(a, "(7, 11)", "(7, 13)")
+    let mut prior = check.no_checkpoint()
+    let mut previous: Option[Inline[u32, 8]] = None
+    for (text, expected) in [(clone(a), 11u64), (clone(b), 13u64), (clone(a), 11u64)] {
+        let seen = proof_step(mut prior, read_single(text), true, true)
+        assert(seen.words[0] == [7, expected])
+        let last = wf_fn_index(read_single(text), "last")
+        assert(previous != Some(seen.proofs[last]))
+        previous = Some(seen.proofs[last])
+    }
+}
+
+@test
+fn a_refused_authority_edit_preserves_the_prior_proof_rows() {
+    let a =
+        #|pub fn main() -> Result[(), Exit] { Ok(()) }
+        #|// far
+        #|pub fn exported() -> u64 { leaf() }
+        #|fn leaf() -> u64 { 2 }
+        #|
+    let b = swap(a, "{ 2 }", "{ 3 }")
+    let denied = swap(b, "{ 3 }", "{ let _ = provide.clock(0, 0); 3 }")
+    let mut saved = check.no_checkpoint()
+    for text in [clone(a), clone(b), clone(denied), clone(a), clone(denied), clone(b)] {
+        let seen = proof_step(mut saved, read_resumed(text), true, text != denied)
+        if text == denied {
+            assert(string.contains(seen.errors[0].0, "Clock"))
+        }
+    }
+}
+
+@test
+fn a_local_function_shadows_the_prelude_and_an_import_can_forbid_a_binding() {
+    let mut prior = check.no_checkpoint()
+    let app = "fn first() -> u64 { helper() }\n"
+    let shadow = "\(app)fn helper() -> u64 { 5 }\n"
+    for text in [clone(app), clone(shadow), clone(app)] {
+        let Ok(
+            take m,
+        ) = staged_read(
+            [scope_package("app@1", "main", [])],
+            ["main", "core.core"],
+            [
+                (2u32, ["main"], clone(text)),
+                (check.CORE_PACKAGE, ["core"], "pub fn helper() -> u64 { 4 }\n"),
+            ],
+            [false, true],
+        ) else {
+            fail("prelude fixture")
+        }
+        let _ = proof_step(mut prior, take m, false, true)
+    }
+    for name in ["N", "None"] {
+        let mut saved = check.no_checkpoint()
+        for exposed in [false, true, false] {
+            let lib = if exposed {
+                "pub type Choice = \(name) | Here\n"
+            } else {
+                ""
+            }
+            let m = inc_read_units([
+                ("lib", lib),
+                ("main", "fn f(x: u64) -> u64 { let \(name) = x; 1 }\n"),
+            ])
+            let seen = proof_step(mut saved, take m, false, name != "None" && !exposed)
+            if !list.is_empty(seen.errors) {
+                assert(seen.errors[0].0 == "a variant is not a local binding")
+            }
+        }
+    }
+}
+
+@test
+fn inline_analysis_waits_for_the_deferred_let_columns() {
+    let base =
+        #|fn leaf(x: u64) -> u64 { let n = x + 1; if n == 4 { 4 } else { leaf(n) } }
+        #|fn caller() -> u64 { leaf(1) }
+        #|pub fn main() -> Result[(), Exit] { assert(caller() == 4); Ok(()) }
+        #|
+    let mut prior = check.no_checkpoint()
+    let _ = resumed_check(mut prior, base, 1)
+    let mut m = read_single(swap(base, "leaf(1)", "leaf(2)"))
+    let entry = resumed_entry(m, 16777216)
+    let next = check.build_input(m, Some(clone(entry)), Some([1; 8]), prior)
+    let leaf = wf_fn_index(m, "leaf")
+    let mut deferred = list.filled(list.len(m.functions), false)
+    deferred[leaf] = true
+    let mut made = check.no_checkpoint()
+    let mut count = 0u64
+    let mut stats = compile_stats.check_stats(true)
+    let Ok(
+        take checked,
+    ) = check.check_build(
+        mut prior,
+        mut made,
+        take next,
+        mut m,
+        entry,
+        take deferred,
+        mut count,
+        mut stats,
+    ) else {
+        fail("edited program refused")
+    }
+    let mut c = take checked
+    assert(check.left_unread(m, c, leaf))
+    assert(check.inlined(m, c, leaf) == None)
+    let warm = check.inlined(m, c, wf_fn_index(m, "caller"))
+    assert(check.read_deferred(m, mut c, made, []))
+    assert(!check.left_unread(m, c, leaf))
+    assert(check.inlined(m, c, leaf) == None)
+    assert(warm == check.inlined(m, c, wf_fn_index(m, "caller")))
+}
