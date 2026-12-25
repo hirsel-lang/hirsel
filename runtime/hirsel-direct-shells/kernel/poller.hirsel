@@ -296,6 +296,16 @@ fn socket_mark(action: u64) -> u64 noalloc {
     }
 }
 
+// Advances the read-edge generation at row + 12 and clears advisory read
+// checked/drained bits (0 and 1).
+@private_kernel
+fn socket_read_edge(row: u64) noalloc {
+    let mut w = rt.atomic_load32(row + 12, Acquire)
+    while rt.atomic_cas32(row + 12, w, (w + 4) & 0xfffffffc, AcqRel) != w {
+        w = rt.atomic_load32(row + 12, Acquire)
+    }
+}
+
 @private_kernel
 fn poll_socket(p: u64, key: u64, flags: u64) noalloc {
     let state = rt.borrow_mut(DirectPoll, p)
@@ -340,6 +350,9 @@ fn poll_socket(p: u64, key: u64, flags: u64) noalloc {
             marks = marks | (1 << 59)
         }
         rt.store64(row, (rt.load64(row) & 0xffffffffffffff) | (word & 0xff00000000000000) | marks)
+        if (flags & socket_flags(1)) != 0 {
+            socket_read_edge(row)
+        }
         poll_wake(p, taken, flags)
     }
 }
@@ -455,7 +468,14 @@ fn poll_attach(
     }
     if rc == 0 {
         let word = rt.load64(row)
+        let checked = !ask
+            && queue_ptr == 0
+            && action == 1
+            && (rt.atomic_load32(row + 12, Acquire) & 2) != 0
+            && rt.load64(row + 16) == 2
+            && (word & (1 << 59)) == 0
         let look = !fresh
+            && !checked
             && (queue_ptr != 0 || (word & (mark | (1 << 59))) != 0 || rt.load64(row + 16) == 1)
         w.next = word & 0xffffffffffffff
         if w.next != 0 {
@@ -484,6 +504,9 @@ fn poll_attach(
             }
             if seen != 0 && w.token == token {
                 poll_leave_socket(ticket)
+                if action == 1 {
+                    socket_read_edge(row)
+                }
                 if queue_ptr != 0 {
                     rt.store64(row, rt.load64(row) | mark)
                 }
@@ -553,6 +576,9 @@ pub fn hirsel_core_io_unused(ctx: u64, key: u64, action: u64) noalloc {
         let row = c.hirsel_core_socket_waits(ctx, key)
         if row != 0 {
             rt.store64(row, rt.load64(row) | socket_mark(action))
+            if action == 1 {
+                socket_read_edge(row)
+            }
         }
         poll_leave(p)
     }
@@ -1493,15 +1519,11 @@ fn direct_poll_wait(ctx: u64, name: u64, action: u64, clock: u64, deadline: u64)
 // to a multiple of 17 ms, so that tasks that went idle together share a wake-up.
 // Test and recorded runs keep their order of steps and never do this.
 @private_kernel
-fn trim_time(ctx: u64, virtual: u64) -> u64 noalloc {
+fn trim_enabled(ctx: u64, virtual: u64) -> bool noalloc {
     let cx = rt.borrow(DirectContext, ctx)
     let mut trims = resets_in_place() && virtual == 0 && cx.task != 0 && cx.test_run == 0
     // @record trims = false
-    if trims {
-        (host_nanos(1) + 16000000000) | 0xffffff
-    } else {
-        0xffffffffffffffff
-    }
+    trims
 }
 
 // `fd` is a descriptor or the designation of a listener or stream. A descriptor that has
@@ -1547,14 +1569,28 @@ pub fn hirsel_core_io_wait(
             if virtual != 0 {
                 arm(virtual, timer, deadline, 0)
             }
-            let mut trim = trim_time(ctx, virtual)
+            let live_mono = virtual == 0
+                && test_sim(ctx) == 0
+                && (clock == 0 || (clock == 3 && granted(ctx, clock)))
+            let mut trim = 0xffffffffffffffff
+            let mut now_ns = 0
+            let mut have_now = false
+            if rt.atomic_load64(ticket, Acquire) == 0
+                && hirsel_core_cancel_visible(ctx) == 0u8
+                && trim_enabled(ctx, virtual) {
+                now_ns = host_nanos(1)
+                have_now = true
+                trim = (now_ns + 16000000000) | 0xffffff
+            }
             while rt.atomic_load64(ticket, Acquire) == 0
                 && hirsel_core_cancel_visible(ctx) == 0u8
                 && (virtual == 0 || !clock_withdrawn(virtual))
                 && (
                     deadline == 0xffffffffffffffff
                         || (
-                            if clock == 0 {
+                            if have_now && live_mono {
+                                now_ns
+                            } else if clock == 0 {
                                 host_nanos(1)
                             } else {
                                 timer_read(ctx, virtual, clock, 11u8)
@@ -1562,6 +1598,7 @@ pub fn hirsel_core_io_wait(
                         )
                             < deadline
                 ) {
+                have_now = false
                 let first = trim < deadline
                 park_wait(
                     ctx,

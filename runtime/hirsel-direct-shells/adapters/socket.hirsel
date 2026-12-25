@@ -247,10 +247,7 @@ pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
         if part == 2
             && (
                 (rt.atomic_load64(state, Acquire) & others) != 0
-                    || (
-                        s.transport != 0
-                            && rt.borrow(TlsStream, s.transport).outer != 0
-                    )
+                    || (s.transport != 0 && rt.borrow(TlsStream, s.transport).outer != 0)
             ) {
             // NET-7 releases a reader without SHUT_RD. A synthetic read hangup
             // can otherwise complete the remaining writer's poll prematurely.
@@ -292,7 +289,8 @@ fn transition(ctx: u64, key: u64, before: u64, after: u64) -> bool noalloc {
             word,
             socket_word(key, after),
             AcqRel,
-        ) == word
+        )
+            == word
 }
 
 @private_kernel
@@ -767,6 +765,17 @@ pub fn hirsel_core_live_recv_ready(
     }
 }
 
+// Clears advisory read-drained/checked bits on `SocketRow.pad_12` without losing
+// concurrent edge increments from `poll_socket`.
+@private_kernel
+fn socket_read_clear(row: u64) noalloc {
+    let slot = row + rt.offset_of(SocketRow, pad_12)
+    let mut w = rt.atomic_load32(slot, Acquire)
+    while (w & 3) != 0 && rt.atomic_cas32(slot, w, w & 0xfffffffc, AcqRel) != w {
+        w = rt.atomic_load32(slot, Acquire)
+    }
+}
+
 // Waits without reading, so it asks the kernel itself before every wait.
 @private_kernel
 fn socket_readable(
@@ -799,6 +808,7 @@ fn socket_readable(
                     wait_work(ctx, key, 1, kind, clock, at, site, 0, true, false),
                 )
             } else if n != (0 - 4) {
+                socket_read_clear(row)
                 pending = false
                 answer = net_error(rt.sys_errno(n))
             }
@@ -840,36 +850,95 @@ pub fn hirsel_core_live_recv_bounded(
         // @observe trace_io(ctx, 8, 27, site)
         let mut answer = check
         let mut pending = true
+        let fast = !apple() && rt.borrow(DirectContext, ctx).test_run == 0 && !recording(ctx)
+        let stream_tcp = fast && rt.borrow(SocketRow, row).endpoint_slot != 0
+        let slot = row + rt.offset_of(SocketRow, pad_12)
+        let mut can_skip = stream_tcp
         while pending && answer.error == 0 && answer.status == 0u8 {
             answer = net_cancel(ctx, true, site)
             if answer.error == 0 {
-                // @observe trace_io(ctx, 9, 0, 0)
-                let rc = c.hirsel_core_host_recv(
-                    fd,
-                    rt.load64(buf) + used,
-                    n,
-                    if apple() {
-                        128
-                    } else {
-                        64
-                    },
-                )
-                // @observe trace_io(ctx, 12, rc, 0)
-                if rc == 0 - 4 {
-                    pending = true
-                } else if shared_again(rc) {
+                let mut skip = false
+                let mut base = 0
+                if fast {
+                    let mut s = rt.atomic_load32(slot, Acquire)
+                    if can_skip
+                        && (s & 1) != 0
+                        && (rt.atomic_load64(row, Acquire) & ((1 << 63) | (1 << 59))) == (1 << 63) {
+                        skip = if kind == 0u8 {
+                            true
+                        } else if clock == 3 {
+                            let cur = now(monotonic())
+                            at > cur && at - cur > 1000000
+                        } else {
+                            false
+                        }
+                    }
+                    if !skip {
+                        while (s & 3) != 0 {
+                            let prior = rt.atomic_cas32(slot, s, s & 0xfffffffc, AcqRel)
+                            if prior == s {
+                                s = s & 0xfffffffc
+                            } else {
+                                s = prior
+                            }
+                        }
+                        base = s
+                    }
+                }
+                can_skip = false
+                if skip {
                     // @observe trace_io(ctx, 7, 0, 0)
-                    let outside = rt.atomic_load8(row + rt.offset_of(SocketRow, outside), Acquire) != 0
+                    let outside = rt.atomic_load8(row + rt.offset_of(SocketRow, outside), Acquire)
+                        != 0
                     answer = wait_work(ctx, key, 1, kind, clock, at, site, 0, true, outside)
                     answer = row_waited(row, key, 1, answer)
+                    if answer.error != 0 || answer.status != 0u8 {
+                        socket_read_clear(row)
+                    }
                     // @observe trace_io(ctx, 10, 0, 0)
                 } else {
-                    pending = false
-                    if rt.sys_errno(rc) != 0 {
-                        answer = net_error(rt.sys_errno(rc))
+                    // @observe trace_io(ctx, 9, 0, 0)
+                    let rc = c.hirsel_core_host_recv(
+                        fd,
+                        rt.load64(buf) + used,
+                        n,
+                        if apple() {
+                            128
+                        } else {
+                            64
+                        },
+                    )
+                    // @observe trace_io(ctx, 12, rc, 0)
+                    if rc == 0 - 4 {
+                        pending = true
+                    } else if shared_again(rc) {
+                        if fast {
+                            let prior = rt.atomic_cas32(slot, base, base | 2, AcqRel)
+                        }
+                        // @observe trace_io(ctx, 7, 0, 0)
+                        let outside = rt.atomic_load8(
+                            row + rt.offset_of(SocketRow, outside),
+                            Acquire,
+                        )
+                            != 0
+                        answer = wait_work(ctx, key, 1, kind, clock, at, site, 0, true, outside)
+                        answer = row_waited(row, key, 1, answer)
+                        // @observe trace_io(ctx, 10, 0, 0)
                     } else {
-                        rt.store64(buf + 8, used + rc)
-                        answer = result(rc, 0, rc)
+                        pending = false
+                        if rt.sys_errno(rc) != 0 {
+                            answer = net_error(rt.sys_errno(rc))
+                        } else {
+                            if stream_tcp
+                                && rc > 0
+                                && rc < n
+                                && (rt.atomic_load64(row, Acquire) & ((1 << 63) | (1 << 59)))
+                                    == (1 << 63) {
+                                let prior = rt.atomic_cas32(slot, base, base | 3, AcqRel)
+                            }
+                            rt.store64(buf + 8, used + rc)
+                            answer = result(rc, 0, rc)
+                        }
                     }
                 }
             }
@@ -908,31 +977,46 @@ pub fn hirsel_core_live_send_pair(
     } else if rt.sys_errno(fd) == 0 {
         // @observe trace_io(ctx, 8, 26, site)
         answer = net_entry(ctx, kind, clock, at, site)
+        let plen = rt.load64(prefix + 8)
+        let tlen = rt.load64(tail + 8)
+        let mut pending = plen != 0 || tlen != 0
+        let single = plen == 0 || tlen == 0
+        let data = if plen != 0 {
+            rt.load64(prefix)
+        } else {
+            rt.load64(tail)
+        }
+        let len = if plen != 0 {
+            plen
+        } else {
+            tlen
+        }
         let msg = rt.stack_alloc(88, 8)
-        let mut pending = rt.load64(prefix + 8) != 0 || rt.load64(tail + 8) != 0
-        if pending {
+        if pending && !single {
             pair_header(msg, prefix, tail)
+        }
+        let flags = if apple() {
+            0x80080
+        } else {
+            64
         }
         while pending && answer.error == 0 && answer.status == 0u8 {
             answer = net_cancel(ctx, true, site)
             if answer.error == 0 {
                 // A short write is final for this call, including one ending in the prefix.
                 // @observe trace_io(ctx, 9, 0, 0)
-                let rc = c.hirsel_core_host_sendmsg(
-                    fd,
-                    msg,
-                    if apple() {
-                        0x80080
-                    } else {
-                        64
-                    },
-                )
+                let rc = if single {
+                    c.hirsel_core_host_socket_send(fd, data, len, flags)
+                } else {
+                    c.hirsel_core_host_sendmsg(fd, msg, flags)
+                }
                 // @observe trace_io(ctx, 12, rc, 0)
                 if rc == 0 - 4 {
                     pending = true
                 } else if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
-                    let outside = rt.atomic_load8(row + rt.offset_of(SocketRow, outside), Acquire) != 0
+                    let outside = rt.atomic_load8(row + rt.offset_of(SocketRow, outside), Acquire)
+                        != 0
                     answer = wait_work(ctx, key, 4, kind, clock, at, site, 0, true, outside)
                     answer = row_waited(row, key, 2, answer)
                     // @observe trace_io(ctx, 10, 0, 0)
@@ -954,7 +1038,8 @@ pub fn hirsel_core_live_send_pair(
 @private_kernel
 fn sent_bytes(row: u64, key: u64, n: u64) -> Outcome noalloc {
     let s = rt.borrow(SocketRow, row)
-    if socket_serves(row, key, 2) && (rt.load64(row + rt.offset_of(SocketRow, options)) & 960) != 0 {
+    if socket_serves(row, key, 2)
+        && (rt.load64(row + rt.offset_of(SocketRow, options)) & 960) != 0 {
         rt.atomic_store64(
             row + rt.offset_of(SocketRow, sent_bytes),
             (s.sent_bytes + n) & 0xffffffff,
