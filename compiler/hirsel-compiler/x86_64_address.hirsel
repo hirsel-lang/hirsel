@@ -25,6 +25,9 @@ fn load_at_op(mut a: Asm, d: u8, x: machine.Sum, w: u8, signed: bool) -> Result[
         }
         return sum_op(mut a, (true, true, [0x0Fu8, 0x6Eu8]), d - 16, x)
     }
+    if w == 4 && !signed && d >= 16 {
+        return sum_op(mut a, (true, false, [0x0Fu8, 0x6Eu8]), d - 16, x)
+    }
     let form: (bool, bool, Bytes) = if w == 8 {
         (false, true, [0x8Bu8])
     } else {
@@ -91,6 +94,64 @@ fn sum_op(
     for c in form.2 {
         byte(mut a, c)?
     }
+    if scaled {
+        byte(mut a, modrm(mode, reg, machine.RSP))?
+        byte(mut a, (x.shift << 6) | ((x.index & 7) << 3) | (base & 7))?
+    } else {
+        byte(mut a, modrm(mode, reg, base))?
+        if base & 7 == 4 {
+            byte(mut a, 0x24)?
+        }
+    }
+    if mode == 1 {
+        immediate(mut a, x.offset)?
+    } else if mode == 2 || bare {
+        le32(mut a, int.truncate(x.offset))?
+    }
+    Ok(())
+}
+
+fn sum_scalar_op(
+    mut a: Asm,
+    double: bool,
+    opcode: u8,
+    reg: u8,
+    x: machine.Sum,
+) -> Result[(), EncodeFault] {
+    let bare = x.base == machine.NO_REG
+    let base = if bare {
+        machine.RBP
+    } else {
+        x.base
+    }
+    let mode: u8 = if bare || x.offset == 0 && base & 7 != 5 {
+        0
+    } else if short_imm(x.offset) {
+        1
+    } else {
+        2
+    }
+    start(mut a)
+    byte(
+        mut a,
+        if double {
+            0xF2
+        } else {
+            0xF3
+        },
+    )?
+    let scaled = x.index != machine.NO_REG
+    let high: u8 = if scaled && x.index >= 8 {
+        2
+    } else {
+        0
+    }
+    let prefix = rex(false, reg, base) | high
+    if prefix != 0x40 {
+        byte(mut a, prefix)?
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, opcode)?
     if scaled {
         byte(mut a, modrm(mode, reg, machine.RSP))?
         byte(mut a, (x.shift << 6) | ((x.index & 7) << 3) | (base & 7))?
@@ -381,7 +442,9 @@ fn safe_intervening(o: machine.Op) -> bool {
             | machine.StoreAt(..)
             | machine.MovePack(..)
             | machine.Float(..)
+            | machine.FloatAt(..)
             | machine.FloatFlags(..)
+            | machine.CanonFloat(..)
             | machine.Pack(..)
             | machine.Cmp(..)
             | machine.CmpImm(..)
@@ -825,8 +888,41 @@ fn landed(o: machine.Op, s: u8, d: u8) -> Option[(machine.Op, bool)] {
             Some((machine.Literal(dst: d, literal: n, placed: at), true))
         }
         machine.Load(dst: r) if r == s => Some((machine.Load(dst: d), true)),
+        machine.LoadAt(dst: r, at: x, width: w, signed: signed) if r == s => {
+            Some((machine.LoadAt(dst: d, at: x, width: w, signed: signed), true))
+        }
         machine.LoadNarrow(dst: r, width: w, signed: signed) if r == s => {
             Some((machine.LoadNarrow(dst: d, width: w, signed: signed), true))
+        }
+        machine.Float(
+            op: fo,
+            wide: w,
+            dst: r,
+            left: l,
+            right: rr,
+        ) if r == s && s >= 18 && d >= 18 => {
+            if l != s && rr != s {
+                Some((machine.Float(op: fo, wide: w, dst: d, left: l, right: rr), true))
+            } else if l == s && rr != s && rr != d {
+                Some((machine.Float(op: fo, wide: w, dst: d, left: d, right: rr), false))
+            } else if rr == s && l != s && l != d && (fo == machine.FAdd || fo == machine.FMul) {
+                Some((machine.Float(op: fo, wide: w, dst: d, left: l, right: d), false))
+            } else {
+                None
+            }
+        }
+        machine.FloatAt(
+            op: fo,
+            wide: w,
+            dst: r,
+            left: l,
+            at: x,
+        ) if r == s && s >= 18 && d >= 18 => {
+            if l != s {
+                Some((machine.FloatAt(op: fo, wide: w, dst: d, left: l, at: x), true))
+            } else {
+                Some((machine.FloatAt(op: fo, wide: w, dst: d, left: d, at: x), false))
+            }
         }
         machine.Arith(op: ao, dst: r, src: from) if r == s && from != s && from != d => {
             Some((machine.Arith(op: ao, dst: d, src: from), false))
@@ -882,13 +978,19 @@ fn builds_in(p: machine.Plan, ins: List[u64], i: u64, j: u64, s: u8, d: u8) -> O
                 | machine.Lea(..)
                 | machine.Field(..)
                 | machine.Load(..)
+                | machine.LoadAt(..)
                 | machine.LoadNarrow(..)
                 | machine.Store(..)
+                | machine.StoreAt(..)
                 | machine.StoreNarrow(..)
                 | machine.Arith(..)
                 | machine.ArithImm(..)
                 | machine.ShiftImm(..)
                 | machine.Extend(..)
+                | machine.Float(..)
+                | machine.FloatAt(..)
+                | machine.FloatFlags(..)
+                | machine.CanonFloat(..)
                 | machine.Cmp(..)
                 | machine.CmpImm(..)
                 | machine.CmpLiteral(..)
@@ -947,6 +1049,251 @@ fn fold_updates(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScr
     }
     if changed {
         ir.clear(mut ins)
+    }
+    fold_float_loads(mut p, mut ins, mut scratch)
+}
+
+fn float_load_safe(o: machine.Op) -> bool {
+    match o {
+        machine.Move(dst: machine.Reg(_), ..)
+            | machine.MovePack(dst: machine.Reg(_), ..)
+            | machine.Imm(..)
+            | machine.Literal(..)
+            | machine.Lea(..)
+            | machine.Field(..)
+            | machine.Extend(..)
+            | machine.Address(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.ArithSlot(..)
+            | machine.Shift(..)
+            | machine.ShiftImm(..)
+            | machine.BitCount(..)
+            | machine.Load(..)
+            | machine.LoadNarrow(..)
+            | machine.LoadAt(..)
+            | machine.LoadPack(..)
+            | machine.Float(..)
+            | machine.FloatAt(..)
+            | machine.FloatFlags(..)
+            | machine.CanonFloat(..)
+            | machine.Pack(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.CmpLiteral(..)
+            | machine.CmpSlot(..)
+            | machine.CmpSlotImm(..)
+            | machine.Test(..)
+            | machine.TestBit(..)
+            | machine.Select(..)
+            | machine.SetBit(..)
+            | machine.Prefetch(..) => true,
+        _ => false,
+    }
+}
+
+fn float_load_at(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, machine.Sum)] {
+    match ops[j] {
+        machine.LoadAt(dst: r, at: x, width: w, signed: false) if r >= 16 && (w == 8 || w == 4) => {
+            if x.base == machine.NO_REG && x.index == machine.NO_REG {
+                return None
+            }
+            Some((j, r, w, x))
+        }
+        machine.Field(base: b, offset: off) if off <= 2147483647 && b < 16 => {
+            let at = past(ops, j + 1)
+            if at >= list.len(ops) {
+                return None
+            }
+            let machine.Load(dst: r) = ops[at] else {
+                return None
+            }
+            if r < 16 {
+                return None
+            }
+            Some((
+                at,
+                r,
+                8,
+                machine.Sum(base: b, index: machine.NO_REG, shift: 0, offset: int.truncate(off)),
+            ))
+        }
+        machine.Load(dst: r) if r >= 16 && !folded(ops, j) => Some((j, r, 8, only(machine.R10))),
+        _ => None,
+    }
+}
+
+fn fold_float_loads(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    scratch.tail.block = int.U64_MAX
+    let mut changed = false
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut block_changed = false
+        let n = list.len(p.blocks[i].ops)
+        for j in 0u64 .. n {
+            let (load_end, gpr, x): (u64, u8, machine.Sum) = match p.blocks[i].ops[j] {
+                machine.LoadAt(dst: r, at: x, width: 4, signed: false) if r < 16 => {
+                    if x.base == machine.NO_REG && x.index == machine.NO_REG {
+                        continue
+                    }
+                    (j, r, x)
+                }
+                machine.Field(base: b, offset: off) if off <= 2147483647 && b < 16 => {
+                    let at = past(p.blocks[i].ops, j + 1)
+                    if at >= n {
+                        continue
+                    }
+                    let machine.LoadNarrow(
+                        dst: r,
+                        width: 4,
+                        signed: false,
+                    ) = p.blocks[i].ops[at] else {
+                        continue
+                    }
+                    if r >= 16 {
+                        continue
+                    }
+                    (
+                        at,
+                        r,
+                        machine.Sum(
+                            base: b,
+                            index: machine.NO_REG,
+                            shift: 0,
+                            offset: int.truncate(off),
+                        ),
+                    )
+                }
+                _ => continue,
+            }
+            let mv = past(p.blocks[i].ops, load_end + 1)
+            if mv >= n {
+                continue
+            }
+            let machine.Move(
+                dst: machine.Reg(xmm),
+                src: machine.Reg(s),
+            ) = p.blocks[i].ops[mv] else {
+                continue
+            }
+            if xmm < 16 || s != gpr {
+                continue
+            }
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            if live_at(p, ins, mut scratch.tail, i, mv + 1) & reg_bit(gpr) != 0 {
+                continue
+            }
+            if load_end != j {
+                p.blocks[i].ops[j] = machine.Term
+            }
+            p.blocks[i].ops[load_end] = machine.LoadAt(dst: xmm, at: x, width: 4, signed: false)
+            p.blocks[i].ops[mv] = machine.Term
+            scratch.tail.block = int.U64_MAX
+            block_changed = true
+            changed = true
+        }
+        if block_changed {
+            remove_terms(mut p.blocks[i].ops)
+            ir.clear(mut ins)
+            scratch.tail.block = int.U64_MAX
+            block_changed = false
+        }
+        let m = list.len(p.blocks[i].ops)
+        let mut j = 0u64
+        while j < m {
+            let Some((load_end, r, w, x)) = float_load_at(p.blocks[i].ops, j) else {
+                j += 1
+                continue
+            }
+            let xregs = sum_regs(x)
+            let mut k = load_end + 1
+            let mut steps = 0u64
+            let mut pending_addr = false
+            while k < m && steps < 16 {
+                let o = p.blocks[i].ops[k]
+                if silent(o) {
+                    k += 1
+                    continue
+                }
+                steps += 1
+                if !pending_addr {
+                    if let machine.Float(op: fo, wide: wide, dst: d, left: l, right: rr) = o {
+                        let mem_op_ok = match fo {
+                            machine.FAdd | machine.FSub | machine.FMul | machine.FDiv => true,
+                            _ => false,
+                        }
+                        let prec_ok = (wide && w == 8) || (!wide && w == 4)
+                        if mem_op_ok && prec_ok && l != rr {
+                            let other: Option[u8] = if rr == r {
+                                Some(l)
+                            } else if l == r && (fo == machine.FAdd || fo == machine.FMul) {
+                                Some(rr)
+                            } else {
+                                None
+                            }
+                            if let Some(left_reg) = other {
+                                if list.is_empty(ins) {
+                                    find_live_ins(p, mut ins, mut scratch)
+                                }
+                                if d == r
+                                    || live_at(p, ins, mut scratch.tail, i, k + 1) & reg_bit(r)
+                                        == 0 {
+                                    if load_end != j {
+                                        p.blocks[i].ops[j] = machine.Term
+                                    }
+                                    p.blocks[i].ops[load_end] = machine.Term
+                                    p.blocks[i].ops[
+                                        k
+                                    ] = machine.FloatAt(
+                                        op: fo,
+                                        wide: wide,
+                                        dst: d,
+                                        left: left_reg,
+                                        at: x,
+                                    )
+                                    scratch.tail.block = int.U64_MAX
+                                    block_changed = true
+                                    changed = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if !float_load_safe(o) {
+                    break
+                }
+                match o {
+                    machine.Field(..) => {
+                        pending_addr = true
+                    }
+                    machine.Lea(dst: d, ..) if d == machine.R10 => {
+                        pending_addr = true
+                    }
+                    machine.Load(..) | machine.LoadNarrow(..) | machine.LoadPack(..) => {
+                        pending_addr = false
+                    }
+                    _ => {}
+                }
+                let (reads, _) = reg_effect(p, p.blocks[i].ops, k)
+                let writes = writes_of(p, p.blocks[i].ops, k)
+                if (reads | writes) & reg_bit(r) != 0 || writes & xregs != 0 {
+                    break
+                }
+                k += 1
+            }
+            j = load_end + 1
+        }
+        if block_changed {
+            remove_terms(mut p.blocks[i].ops)
+            ir.clear(mut ins)
+            scratch.tail.block = int.U64_MAX
+        }
+    }
+    if changed {
+        ir.clear(mut ins)
+        land_results(mut p, mut ins, mut scratch)
     }
 }
 
@@ -1052,7 +1399,9 @@ fn land_results(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScr
             let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = p.blocks[i].ops[j] else {
                 continue
             }
-            if d >= 16 || s >= 16 || d == s || (reg_bit(d) | reg_bit(s)) & fixed != 0 {
+            let gpr_move = d < 16 && s < 16 && (reg_bit(d) | reg_bit(s)) & fixed == 0
+            let xmm_move = d >= 18 && s >= 18
+            if d == s || (!gpr_move && !xmm_move) {
                 continue
             }
             if list.is_empty(ins) {

@@ -50,6 +50,156 @@ pkg fn bank_result(op: machine.FloatOp) -> bool {
         || op == machine.FNarrow
         || op == machine.FCanonical
         || op == machine.FFromI64
+        || op == machine.FFromU64
+}
+
+pkg const CANON_NONE: u8 = 0
+
+pkg const CANON_F32: u8 = 1
+
+pkg const CANON_F64: u8 = 2
+
+pkg const CANON_UNSAFE: u8 = 3
+
+pkg const CANON_ONLY_F64: u8 = 4
+
+pkg const CANON_ONLY_F32: u8 = 5
+
+fn is_canon_f64(bits: u64) -> bool {
+    (bits & 0x7FF0000000000000u64) != 0x7FF0000000000000u64
+        || (bits & 0x000FFFFFFFFFFFFFu64) == 0
+        || bits == 0x7FF8000000000000u64
+}
+
+fn is_canon_f32(bits: u64) -> bool {
+    bits >> 32 == 0
+        && (
+            (bits & 0x7F800000u64) != 0x7F800000u64
+                || (bits & 0x007FFFFFu64) == 0
+                || bits == 0x7FC00000u64
+        )
+}
+
+fn float_output_wide(op: machine.FloatOp, wide: bool) -> bool {
+    op == machine.FWiden || wide && op != machine.FNarrow
+}
+
+fn float_input_wide(op: machine.FloatOp, wide: bool) -> bool {
+    op == machine.FNarrow || wide && op != machine.FWiden
+}
+
+// Per-value NaN canonicalization obligation when a float-bank value crosses to a
+// non-float consumer: CANON_NONE if untouched by float math, CANON_F32/CANON_F64
+// if every reaching definition is either a single-precision-safe constant/from-int
+// or float math of that exact precision, else CANON_UNSAFE (must stay in GPR).
+pkg fn bank_canon(b: ir.Body) -> List[u8] {
+    let n = ir.names(b)
+    let mut dirty64: List[bool] = ir.empty_list()
+    let mut dirty32: List[bool] = ir.empty_list()
+    let mut safe64: List[bool] = ir.empty_list()
+    let mut safe32: List[bool] = ir.empty_list()
+    ir.fill(mut dirty64, n, false)
+    ir.fill(mut dirty32, n, false)
+    ir.fill(mut safe64, n, false)
+    ir.fill(mut safe32, n, false)
+    for t in 1u64 .. list.len(b.blocks) {
+        for p in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let x = ir.value_name(ir.param(b, t, p))
+            safe64[x] = true
+            safe32[x] = true
+        }
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Const(result: r, bits: bits) => {
+                let x = ir.value_name(r)
+                safe64[x] = is_canon_f64(bits)
+                safe32[x] = is_canon_f32(bits)
+            }
+            ir.Call(
+                ..,
+            ) => if let Some((op, wide)) = machine.inline_float(b, k) && !bank_compare(op) {
+                ir.clear(mut uses)
+                ir.clear(mut defs)
+                ir.operands(b, b.insts[k], mut uses, mut defs)
+                let x = defs[0]
+                let out_f64 = float_output_wide(op, wide)
+                safe64[x] = out_f64
+                safe32[x] = !out_f64
+                if !from_integer(op) {
+                    if out_f64 {
+                        dirty64[x] = true
+                    } else {
+                        dirty32[x] = true
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in view b.edges {
+            let t: u64 = int.widen(e.target.id)
+            if t == 0 {
+                continue
+            }
+            for j in 0u64 .. int.widen(e.args.len) {
+                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
+                let to = ir.value_name(ir.param(b, t, j))
+                if !safe64[from] && safe64[to] {
+                    safe64[to] = false
+                    changed = true
+                }
+                if !safe32[from] && safe32[to] {
+                    safe32[to] = false
+                    changed = true
+                }
+                if dirty64[from] && !dirty64[to] {
+                    dirty64[to] = true
+                    changed = true
+                }
+                if dirty32[from] && !dirty32[to] {
+                    dirty32[to] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    let mut out: List[u8] = list.with_capacity(n)
+    for x in 0u64 .. n {
+        let tag = if !dirty64[x] && !dirty32[x] {
+            CANON_NONE
+        } else if dirty64[x] && !dirty32[x] {
+            if safe64[x] {
+                CANON_F64
+            } else {
+                CANON_ONLY_F64
+            }
+        } else if dirty32[x] && !dirty64[x] {
+            if safe32[x] {
+                CANON_F32
+            } else {
+                CANON_ONLY_F32
+            }
+        } else {
+            CANON_UNSAFE
+        }
+        ir.push(mut out, tag)
+    }
+    take out
+}
+
+fn depth_weight(d: u64) -> u64 {
+    let clamped = if d > 10 {
+        10u64
+    } else {
+        d
+    }
+    1u64 << ir.narrow(clamped * 4)
 }
 
 fn bank_compare(op: machine.FloatOp) -> bool {
@@ -127,125 +277,224 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
         return no_bank()
     }
     let n = live.names
-    let mut read: List[bool] = ir.empty_list()
-    let mut word: List[bool] = ir.empty_list()
+    let canon = bank_canon(b)
+    let depths = loop_depths(b)
+    let mut must_word: List[bool] = ir.empty_list()
+    let mut direct_read: List[bool] = ir.empty_list()
+    let mut direct_float_w: List[u64] = ir.empty_list()
+    let mut direct_word_w: List[u64] = ir.empty_list()
     let mut constant: List[bool] = ir.empty_list()
-    ir.fill(mut read, n, false)
-    ir.fill(mut word, n, false)
+    let mut edge_w: List[u64] = ir.empty_list()
+    ir.fill(mut must_word, n, false)
+    ir.fill(mut direct_read, n, false)
+    ir.fill(mut direct_float_w, n, 0)
+    ir.fill(mut direct_word_w, n, 0)
     ir.fill(mut constant, n, false)
+    ir.fill(mut edge_w, list.len(b.edges), 1)
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     let whole = whole_words(b)
     let wides = machine.wide_mask(b, live.words)
     let mut kept = true
-    for k in 0u64 .. list.len(b.insts) {
-        ir.clear(mut uses)
-        ir.clear(mut defs)
-        ir.operands(b, b.insts[k], mut uses, mut defs)
-        if let Some((op, _)) = machine.inline_float(b, k) {
-            for x in uses {
-                if from_integer(op) {
-                    word[x] = true
-                } else {
-                    read[x] = true
+    for t in 0u64 .. list.len(b.blocks) {
+        let w = depth_weight(depths[t])
+        let range = b.blocks[t].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            if let Some((op, wide)) = machine.inline_float(b, k) {
+                let in_f64 = float_input_wide(op, wide)
+                for x in uses {
+                    if from_integer(op) {
+                        must_word[x] = true
+                    } else if ((canon[x] == CANON_F64 || canon[x] == CANON_ONLY_F64) && !in_f64)
+                        || ((canon[x] == CANON_F32 || canon[x] == CANON_ONLY_F32) && in_f64) {
+                        must_word[x] = true
+                    } else {
+                        direct_read[x] = true
+                        direct_float_w[x] += w
+                    }
                 }
+                if bank_compare(op) {
+                    for x in defs {
+                        must_word[x] = true
+                    }
+                }
+                continue
             }
-            if bank_compare(op) {
-                word[defs[0]] = true
+            if let Some(op) = machine.inline_pack(b, k) {
+                for x in uses {
+                    if !wide_name(b, x) {
+                        if machine.pack_shift(op) == None && whole[x] {
+                            direct_read[x] = true
+                            direct_float_w[x] += w
+                        } else {
+                            must_word[x] = true
+                        }
+                    }
+                }
+                if machine.pack_masks(op) {
+                    must_word[defs[0]] = true
+                }
+                continue
             }
-            continue
-        }
-        if let Some(op) = machine.inline_pack(b, k) {
             for x in uses {
                 if !wide_name(b, x) {
-                    if machine.pack_shift(op) == None && whole[x] {
-                        read[x] = true
-                    } else {
-                        word[x] = true
+                    direct_word_w[x] += w
+                }
+            }
+            if machine.inline_task_guard(b, k) != None {
+                for x in uses {
+                    must_word[x] = true
+                }
+            }
+            if !arm && machine.inline_select(b, k) {
+                if let ir.Call(call: cid) = b.insts[k] {
+                    let row = b.calls[int.widen(cid.id)]
+                    let i: u64 = int.widen(row.args.start)
+                    if let (ir.ByValue(y), ir.ByValue(n)) = (b.args[i + 1], b.args[i + 2]) {
+                        let yk = canon[ir.value_name(y)]
+                        let nk = canon[ir.value_name(n)]
+                        if (yk == CANON_F32 || yk == CANON_F64)
+                            && (nk == CANON_F32 || nk == CANON_F64)
+                            && yk != nk {
+                            must_word[ir.value_name(y)] = true
+                        }
                     }
                 }
             }
-            if machine.pack_masks(op) {
-                word[defs[0]] = true
+            match b.insts[k] {
+                ir.Const(..) => {
+                    constant[defs[0]] = true
+                }
+                ir.Read(..) => {}
+                _ => for x in defs {
+                    must_word[x] = true
+                },
             }
-            continue
-        }
-        for x in uses {
-            if !wide_name(b, x) {
-                word[x] = true
-            }
-        }
-        match b.insts[k] {
-            ir.Const(..) => {
-                constant[defs[0]] = true
-            }
-            ir.Read(..) => {}
-            _ => for x in defs {
-                word[x] = true
-            },
-        }
-        if bank_clobber(b, k, contained) {
-            kept = false
-            let grows = machine.grows_list(b, k)
-            if let Some(row) = liveness.row_of(live, k) {
-                for w in 0u64 .. live.words {
-                    let mut bits = live.rows[row + w]
-                    if grows {
-                        bits = bits & ~wides[w]
-                    }
-                    while bits != 0 {
-                        word[w * 64 + int.widen(int.trailing_zeros(bits))] = true
-                        bits = bits & (bits - 1)
+            if bank_clobber(b, k, contained) {
+                kept = false
+                let grows = machine.grows_list(b, k)
+                if let Some(row) = liveness.row_of(live, k) {
+                    for word_i in 0u64 .. live.words {
+                        let mut bits = live.rows[row + word_i]
+                        if grows {
+                            bits = bits & ~wides[word_i]
+                        }
+                        while bits != 0 {
+                            must_word[word_i * 64 + int.widen(int.trailing_zeros(bits))] = true
+                            bits = bits & (bits - 1)
+                        }
                     }
                 }
             }
         }
-    }
-    ir.clear(mut uses)
-    for t in 0u64 .. list.len(b.blocks) {
         match b.blocks[t].term {
-            ir.Jump(..) => {}
-            ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => {
-                word[ir.value_name(v)] = true
+            ir.Jump(e) => {
+                let ei: u64 = int.widen(e.id)
+                let dst_b: u64 = int.widen(b.edges[ei].target.id)
+                edge_w[ei] = depth_weight(order.min(depths[t], depths[dst_b]))
             }
-            _ => ir.terminator_uses(b, t, mut uses),
-        }
-    }
-    for x in uses {
-        word[x] = true
-    }
-    // Passing a value to a parameter float operations read is such a read.
-    let mut changed = true
-    while changed {
-        changed = false
-        for e in b.edges {
-            let t: u64 = int.widen(e.target.id)
-            for j in 0u64 .. int.widen(e.args.len) {
-                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
-                if !read[from] && read[ir.value_name(ir.param(b, t, j))] {
-                    read[from] = true
-                    changed = true
+            ir.Branch(condition: v, yes: y, no: no) => {
+                direct_word_w[ir.value_name(v)] += w
+                for e in [y, no] {
+                    let ei: u64 = int.widen(e.id)
+                    let dst_b: u64 = int.widen(b.edges[ei].target.id)
+                    edge_w[ei] = depth_weight(order.min(depths[t], depths[dst_b]))
+                }
+            }
+            ir.Switch(value: v, arms: arms, otherwise: o) => {
+                direct_word_w[ir.value_name(v)] += w
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    let ei: u64 = int.widen(b.arms[i].edge.id)
+                    let dst_b: u64 = int.widen(b.edges[ei].target.id)
+                    edge_w[ei] = depth_weight(order.min(depths[t], depths[dst_b]))
+                }
+                let oi: u64 = int.widen(o.id)
+                let dst_b: u64 = int.widen(b.edges[oi].target.id)
+                edge_w[oi] = depth_weight(order.min(depths[t], depths[dst_b]))
+            }
+            _ => {
+                ir.clear(mut uses)
+                ir.terminator_uses(b, t, mut uses)
+                for x in uses {
+                    direct_word_w[x] += w
                 }
             }
         }
     }
     for x in 0u64 .. n {
-        if (contained || !read[x]) && !wide_name(b, x) || f.homes[x] != frame.NO_HOME {
-            word[x] = true
+        if (contained || canon[x] == CANON_UNSAFE) && !wide_name(b, x)
+            || f.homes[x] != frame.NO_HOME {
+            must_word[x] = true
         }
     }
-    // A parameter outside the bank shows every value its edges pass.
-    changed = true
-    while changed {
-        changed = false
-        for e in b.edges {
+    let mut word = clone(must_word)
+    let mut read_bank: List[bool] = ir.empty_list()
+    let mut cur_float_w: List[u64] = ir.empty_list()
+    let mut cur_word_w: List[u64] = ir.empty_list()
+    ir.fill(mut read_bank, n, false)
+    ir.fill(mut cur_float_w, n, 0)
+    ir.fill(mut cur_word_w, n, 0)
+    let mut outer = true
+    while outer {
+        outer = false
+        for x in 0u64 .. n {
+            read_bank[x] = direct_read[x]
+            cur_float_w[x] = direct_float_w[x]
+            cur_word_w[x] = direct_word_w[x]
+        }
+        let mut rchanged = true
+        while rchanged {
+            rchanged = false
+            for e in view b.edges {
+                let t: u64 = int.widen(e.target.id)
+                for j in 0u64 .. int.widen(e.args.len) {
+                    let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
+                    let to = ir.value_name(ir.param(b, t, j))
+                    if !word[to] && read_bank[to] && !read_bank[from] {
+                        read_bank[from] = true
+                        rchanged = true
+                    }
+                }
+            }
+        }
+        for ei in 0u64 .. list.len(b.edges) {
+            let e = b.edges[ei]
             let t: u64 = int.widen(e.target.id)
+            let ew = edge_w[ei]
             for j in 0u64 .. int.widen(e.args.len) {
                 let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
                 let to = ir.value_name(ir.param(b, t, j))
-                if !word[from] && !wide_name(b, from) && (word[to] || kept && constant[from]) {
-                    word[from] = true
-                    changed = true
+                if word[to] || !read_bank[to] {
+                    cur_word_w[from] += ew
+                } else {
+                    cur_float_w[from] += ew
+                }
+            }
+        }
+        for x in 0u64 .. n {
+            let bank_only = canon[x] == CANON_ONLY_F64 || canon[x] == CANON_ONLY_F32
+            if !word[x]
+                && !wide_name(b, x)
+                && (
+                    !read_bank[x]
+                        || cur_word_w[x] > cur_float_w[x]
+                        || (bank_only && cur_word_w[x] > 0)
+                ) {
+                word[x] = true
+                outer = true
+            }
+        }
+        if kept {
+            for e in view b.edges {
+                for j in 0u64 .. int.widen(e.args.len) {
+                    let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
+                    if !word[from] && !wide_name(b, from) && constant[from] && !direct_read[from] {
+                        word[from] = true
+                        outer = true
+                    }
                 }
             }
         }

@@ -53,6 +53,7 @@ pub type Op: key =
     | Extremum(prec: aarch64.Prec, maximum: bool)
     // Hardware 64-bit bit population count via v0: fmov d0, rn; cnt v0.8b; addv b0; fmov rd, d0.
     | Popcnt(rd: u8, rn: u8)
+    | CanonFloat(prec: aarch64.Prec, rd: u8, rn: u8)
     // A whole vector, or a pair of adjacent spill words.
     | Quad(load: bool, rt: u8, rn: u8, offset: u64)
     | CopyQuad(rd: u8, rn: u8)
@@ -573,6 +574,7 @@ fn parts_for(
     let mut tails: Map[u64, u64] = map.new()
     let mut tags: Map[(u64, SiteStatus), u64] = map.new()
     let mut neg1s: List[ArmNeg1Stub] = ir.empty_list()
+    let mut nans: List[ArmNanStub] = ir.empty_list()
     for i in 0u64 .. list.len(p.blocks) {
         if let Some((_, _, label)) = ready && labels[i] == label {
             continue
@@ -744,6 +746,43 @@ fn parts_for(
                         i,
                         j,
                     )?
+                }
+                CanonFloat(prec: prec, rd: rd, rn: rn) => {
+                    if rd >= aarch64.FP || rn >= 32 {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    let stub = aarch64.label(mut a)
+                    let back = aarch64.label(mut a)
+                    let row = rows[list.len(rows) - 1].at
+                    placed(
+                        aarch64.emit(
+                            mut a,
+                            aarch64.FInt(
+                                op: aarch64.FmovToGen,
+                                width: float_width(prec),
+                                prec: prec,
+                                rd: rd,
+                                rn: rn,
+                            ),
+                        ),
+                        i,
+                        j,
+                    )?
+                    placed(aarch64.emit(mut a, aarch64.FCompare(prec: prec, rn: rn, rm: rn)), i, j)?
+                    placed(aarch64.branch(mut a, aarch64.IfCond(aarch64.Vs), stub), i, j)?
+                    placed(aarch64.bind(mut a, back), i, j)?
+                    ir.push(
+                        mut nans,
+                        ArmNanStub(
+                            block: i,
+                            op: j,
+                            prec: prec,
+                            rd: rd,
+                            row: row,
+                            label: stub,
+                            back: back,
+                        ),
+                    )
                 }
                 Quad(load: load, rt: rt, rn: rn, offset: off) => {
                     let (base, by) = match address {
@@ -1226,7 +1265,30 @@ fn parts_for(
         }
         placed(aarch64.branch(mut a, aarch64.Jump, s.back), s.block, s.op)?
     }
-    if !list.is_empty(neg1s) {
+    for s in nans {
+        placed(aarch64.bind(mut a, s.label), s.block, s.op)?
+        member.mark_row(mut rows, list.len(a.words) * 4, s.row)
+        let (imm, shift): (u64, u64) = match s.prec {
+            aarch64.F32 => (0x7FC0, 16),
+            aarch64.F64 => (0x7FF8, 48),
+        }
+        placed(
+            aarch64.emit(
+                mut a,
+                aarch64.MoveWide(
+                    op: aarch64.Movz,
+                    width: float_width(s.prec),
+                    rd: s.rd,
+                    imm: imm,
+                    shift: shift,
+                ),
+            ),
+            s.block,
+            s.op,
+        )?
+        placed(aarch64.branch(mut a, aarch64.Jump, s.back), s.block, s.op)?
+    }
+    if !list.is_empty(neg1s) || !list.is_empty(nans) {
         member.mark_row(mut rows, list.len(a.words) * 4, tail_row)
     }
     let (take image, take wide) = match aarch64.finish_layout(a) {
@@ -1525,6 +1587,9 @@ fn select_product(
     } else {
         return false
     }
+    if arm_exit_canon(s, ir.value_name(word)) != direct.CANON_NONE {
+        return false
+    }
     let src = operand(mut ops, s, T0, ir.value_name(word))
     let dst = destination(s, ir.value_name(v))
     emit(
@@ -1544,6 +1609,7 @@ fn select_product(
 
 fn select_inline_target(
     b: ir.Body,
+    s: Sel,
     uses: List[u64],
     k: u64,
     end: u64,
@@ -1569,10 +1635,17 @@ fn select_inline_target(
         return None
     }
     let row = b.calls[int.widen(c.id)]
-    let ir.ByValue(cond_val) = b.args[int.widen(row.args.start)] else {
+    let i: u64 = int.widen(row.args.start)
+    let (
+        ir.ByValue(cond_val),
+        ir.ByValue(y),
+        ir.ByValue(n),
+    ) = (b.args[i], b.args[i + 1], b.args[i + 2]) else {
         return None
     }
-    if cond_val == bit {
+    if cond_val == bit
+        && arm_exit_canon(s, ir.value_name(y)) == direct.CANON_NONE
+        && arm_exit_canon(s, ir.value_name(n)) == direct.CANON_NONE {
         Some(at)
     } else {
         None
@@ -1609,6 +1682,16 @@ type ArmNeg1Stub {
     width: aarch64.Width,
     bound: u64,
     ovf: u64,
+    row: u32,
+    label: u64,
+    back: u64,
+}
+
+type ArmNanStub {
+    block: u64,
+    op: u64,
+    prec: aarch64.Prec,
+    rd: u8,
     row: u32,
     label: u64,
     back: u64,

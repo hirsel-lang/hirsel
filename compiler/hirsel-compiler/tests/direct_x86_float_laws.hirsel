@@ -119,6 +119,35 @@ fn xf_le(code: Bytes, at: u64, n: u64) -> u64 {
     v
 }
 
+fn xf_rel32(code: Bytes, at: u64, next_pc: u64) -> u64 {
+    let raw = xf_le(code, at, 4)
+    let disp = if raw >= 0x80000000 {
+        raw | 0xFFFFFFFF00000000
+    } else {
+        raw
+    }
+    int.wrapping_add(next_pc, disp)
+}
+
+fn xf_cond(c: XfCpu, overflow: bool, cc: u64) -> bool {
+    let t = if cc / 2 == 0 {
+        overflow
+    } else if cc / 2 == 1 {
+        c.cf
+    } else if cc / 2 == 2 {
+        c.zf
+    } else if cc / 2 == 3 {
+        c.cf || c.zf
+    } else if cc / 2 == 4 {
+        c.sf
+    } else if cc / 2 == 5 {
+        c.pf
+    } else {
+        fail("unmodelled condition \(cc)")
+    }
+    t != (cc % 2 == 1)
+}
+
 fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
     let mut xmm: List[u64] = []
     for r in 0u64 .. 16 {
@@ -157,8 +186,19 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             pc += 1
             b = xf_byte(code, pc)
         }
-        if b == 0x0F {
+        if b == 0xC3 {
+            return c
+        } else if b == 0x0F {
             let op = xf_byte(code, pc + 1)
+            if op >= 0x80 && op <= 0x8F {
+                let next_pc = pc + 6
+                pc = if xf_cond(c, overflow, op & 0xF) {
+                    xf_rel32(code, pc + 2, next_pc)
+                } else {
+                    next_pc
+                }
+                continue
+            }
             let m = xf_byte(code, pc + 2)
             if m >> 6 != 3 {
                 fail("memory operand at \(pc)")
@@ -168,6 +208,8 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             pc += 3
             if op == 0x28 && legacy == 0 {
                 c.xmm[reg] = c.xmm[rm]
+            } else if op == 0x57 && legacy == 0 {
+                c.xmm[reg] = c.xmm[reg] ^ c.xmm[rm]
             } else if op == 0x6E && legacy == 0x66 {
                 c.xmm[reg] = xf_low(w, c.regs[rm])
             } else if op == 0x7E && legacy == 0x66 {
@@ -263,29 +305,15 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             }
             c.regs[r] = xf_le(code, pc + 1, n)
             pc += 1 + n
+        } else if b == 0xE9 {
+            pc = xf_rel32(code, pc + 1, pc + 5)
         } else if (b >= 0x70 && b <= 0x7F) || b == 0xEB {
             let rel = xf_byte(code, pc + 1)
             pc += 2
             let taken = if b == 0xEB {
                 true
             } else {
-                let cc = b & 0xF
-                let t = if cc / 2 == 0 {
-                    overflow
-                } else if cc / 2 == 1 {
-                    c.cf
-                } else if cc / 2 == 2 {
-                    c.zf
-                } else if cc / 2 == 3 {
-                    c.cf || c.zf
-                } else if cc / 2 == 4 {
-                    c.sf
-                } else if cc / 2 == 5 {
-                    c.pf
-                } else {
-                    fail("unmodelled condition \(b)")
-                }
-                t != (cc % 2 == 1)
+                xf_cond(c, overflow, b & 0xF)
             }
             if taken {
                 pc = if rel < 0x80 {
@@ -1347,8 +1375,43 @@ fn direct_xmm_indexed_load_fuses_and_runs_bit_exact() {
     let text = "graph v1\nvalues \(n)\n\(places)b0(v0, v1, v2):\n\(setup)  v5 = const 3\n  v7 = shl u64 v1, v5\n  v9 = add v0, v7\n  address a0\n  v10 = read a0\n  v11 = call rt.f64_add (v10, v2)\n  return v11\n"
     let b = load(text)
     let plans = x86_selections(b)
-    let mut indexed_xmm_loads = 0u64
+    let mut indexed_float_at = 0u64
     for o in plans[1].blocks[plans[1].body[0]].ops {
+        if let machine.FloatAt(
+            op: machine.FAdd,
+            wide: true,
+            at: machine.Sum(index: idx, ..),
+            ..,
+        ) = o && idx != machine.NO_REG {
+            indexed_float_at += 1
+        }
+    }
+    assert(indexed_float_at == 1)
+    let code = code_of(encoded(plans[0], 0, 0))
+    let mut has_6e = false
+    let mut has_add = false
+    for insn in decoded(code) {
+        if insn.opcode == 0x0F6E {
+            has_6e = true
+        }
+        if insn.opcode == 0x0F58 {
+            has_add = true
+        }
+    }
+    assert(has_6e && has_add)
+    for k in 0u64 .. list.len(samples) {
+        for rhs in [0x8000000000000000u64, 0x3FF0000000000000u64] {
+            let want = host_binary64(0, samples[k], rhs)
+            for plan in plans {
+                assert(x86_run(plan, [X86_RBP - 4096, k, rhs]) == (want, 0))
+            }
+        }
+    }
+    let multi_text = "graph v1\nvalues \(n)\n\(places)b0(v0, v1, v2):\n\(setup)  v5 = const 3\n  v7 = shl u64 v1, v5\n  v9 = add v0, v7\n  address a0\n  v10 = read a0\n  v11 = call rt.f64_mul (v10, v10)\n  return v11\n"
+    let mb = load(multi_text)
+    let mplans = x86_selections(mb)
+    let mut indexed_xmm_loads = 0u64
+    for o in mplans[1].blocks[mplans[1].body[0]].ops {
         if let machine.LoadAt(
             dst: d,
             at: machine.Sum(index: idx, ..),
@@ -1359,21 +1422,11 @@ fn direct_xmm_indexed_load_fuses_and_runs_bit_exact() {
         }
     }
     assert(indexed_xmm_loads == 1)
-    let code = code_of(encoded(plans[0], 0, 0))
-    let _ = decoded(code)
-    let mut has_6e = false
-    for insn in decoded(code) {
-        if insn.opcode == 0x0F6E {
-            has_6e = true
-        }
-    }
-    assert(has_6e)
+    let _ = decoded(code_of(encoded(mplans[0], 0, 0)))
     for k in 0u64 .. list.len(samples) {
-        for rhs in [0x8000000000000000u64, 0x3FF0000000000000u64] {
-            let want = host_binary64(0, samples[k], rhs)
-            for plan in plans {
-                assert(x86_run(plan, [X86_RBP - 4096, k, rhs]) == (want, 0))
-            }
+        let want = host_binary64(2, samples[k], samples[k])
+        for plan in mplans {
+            assert(x86_run(plan, [X86_RBP - 4096, k, 0]) == (want, 0))
         }
     }
 }
@@ -1723,6 +1776,20 @@ fn xf_run_store_seq(code: Bytes, regs: List[u64]) -> (u64, u64, List[u64]) {
             break
         } else if b == 0x0F {
             let op = xf_byte(code, pc + 1)
+            if op == 0x8A || op == 0x8B {
+                let next_pc = pc + 6
+                let taken = if op == 0x8A {
+                    pf
+                } else {
+                    !pf
+                }
+                pc = if taken {
+                    xf_rel32(code, pc + 2, next_pc)
+                } else {
+                    next_pc
+                }
+                continue
+            }
             let m = xf_byte(code, pc + 2)
             let reg = ((m >> 3) & 7) | (rx << 3)
             pc += 3
@@ -1738,6 +1805,8 @@ fn xf_run_store_seq(code: Bytes, regs: List[u64]) -> (u64, u64, List[u64]) {
                 let rm = (m & 7) | (bx << 3)
                 if op == 0x28 && legacy == 0 {
                     xmm[reg] = xmm[rm]
+                } else if op == 0x57 && legacy == 0 {
+                    xmm[reg] = xmm[reg] ^ xmm[rm]
                 } else if op == 0x6E && legacy == 0x66 {
                     xmm[reg] = xf_low(w, gpr[rm])
                 } else if op == 0x7E && legacy == 0x66 {
@@ -1785,6 +1854,16 @@ fn xf_run_store_seq(code: Bytes, regs: List[u64]) -> (u64, u64, List[u64]) {
             if !pf {
                 pc += rel
             }
+        } else if b == 0xEB {
+            let rel = xf_byte(code, pc + 1)
+            pc += 2
+            pc = if rel < 0x80 {
+                pc + rel
+            } else {
+                pc + rel - 0x100
+            }
+        } else if b == 0xE9 {
+            pc = xf_rel32(code, pc + 1, pc + 5)
         } else {
             fail("unmodelled op \(b) at \(pc)")
         }
@@ -1881,68 +1960,113 @@ fn direct_xmm_float_store_fuses_dead_gpr_and_canonicalizes_nans() {
                 && (sum.index != machine.NO_REG || sum.offset < 0 || sum.base == machine.NO_REG) {
                 continue
             }
-            let mut ops: List[
-                machine.Op,
-            ] = [machine.Float(op: fo, wide: true, dst: d, left: l, right: r)]
-            if via_field {
-                list.push(mut ops, machine.Field(base: sum.base, offset: int.truncate(sum.offset)))
-                list.push(mut ops, machine.Store(src: d))
-            } else {
-                list.push(mut ops, machine.StoreAt(src: d, at: sum, width: 8))
-            }
-            if d == machine.R11 {
-                list.push(mut ops, machine.Imm(dst: machine.R11, bits: 0))
-            }
-            list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
-            list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
-            list.push(mut ops, machine.Ret)
-            let mut p = frame_plan(0, 0)
-            p.blocks[0].ops = []
-            p.blocks[1].ops = take ops
-            let code = code_of(encoded(p, 0, 0))
-            let insns = decoded(code)
-            let mut movq_store = 0u64
-            let mut movq_to_gpr = 0u64
-            let mut movq_to_xmm = 0u64
-            let mut ucomisd = 0u64
-            for insn in insns {
-                if insn.opcode == 0x0FD6 {
-                    movq_store += 1
-                } else if insn.opcode == 0x0F7E {
-                    movq_to_gpr += 1
-                } else if insn.opcode == 0x0F6E {
-                    movq_to_xmm += 1
-                } else if insn.opcode == 0x0F2E {
-                    ucomisd += 1
+            for mode in 0u64 .. 3 {
+                let live_l = mode >= 1
+                let live_r = mode == 2
+                let mut ops: List[
+                    machine.Op,
+                ] = [machine.Float(op: fo, wide: true, dst: d, left: l, right: r)]
+                if via_field {
+                    list.push(
+                        mut ops,
+                        machine.Field(base: sum.base, offset: int.truncate(sum.offset)),
+                    )
+                    list.push(mut ops, machine.Store(src: d))
+                } else {
+                    list.push(mut ops, machine.StoreAt(src: d, at: sum, width: 8))
                 }
-            }
-            if movq_store != 1 || movq_to_gpr != 0 || movq_to_xmm != 1 || ucomisd != 1 {
-                fail(
-                    "counts: store=\(movq_store) to_gpr=\(movq_to_gpr) to_xmm=\(movq_to_xmm) ucomisd=\(ucomisd) via_field=\(via_field)",
-                )
-            }
-            assert(xf_has_bytes(code, want_bytes))
-            for (lhs, rhs) in samples {
-                let mut regs: List[u64] = []
-                list.fill(mut regs, 32, 0)
-                regs[int.widen(machine.RSI)] = 0x10000
-                regs[int.widen(machine.R10)] = 0x20
-                regs[int.widen(machine.R11)] = 0x30
-                regs[int.widen(machine.R12)] = 0x20000
-                regs[int.widen(machine.R13)] = 0x30000
-                for k in 18u64 .. 32 {
-                    regs[k] = 0x4000000000000000 + k
+                if d == machine.R11 {
+                    list.push(mut ops, machine.Imm(dst: machine.R11, bits: 0))
                 }
-                regs[int.widen(l)] = lhs
-                if r != l {
-                    regs[int.widen(r)] = rhs
+                if live_r {
+                    list.push(
+                        mut ops,
+                        machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(r)),
+                    )
+                } else {
+                    list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
                 }
-                let want_val = xf_want(fo, true, lhs, regs[int.widen(r)])
-                let want_addr = xf_sum_addr(regs, sum)
-                let (got_addr, got_val, got_xmm) = xf_run_store_seq(code, regs)
-                assert(got_addr == want_addr && got_val == want_val)
-                for k in 2u64 .. 16 {
-                    assert(got_xmm[k] == regs[16 + k])
+                if live_l {
+                    list.push(
+                        mut ops,
+                        machine.Move(dst: machine.Reg(machine.RDX), src: machine.Reg(l)),
+                    )
+                } else {
+                    list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+                }
+                list.push(mut ops, machine.Ret)
+                let mut p = frame_plan(0, 0)
+                p.blocks[0].ops = []
+                p.blocks[1].ops = take ops
+                let code = code_of(encoded(p, 0, 0))
+                let insns = decoded(code)
+                let mut movq_store = 0u64
+                let mut movq_to_gpr = 0u64
+                let mut movq_to_xmm = 0u64
+                let mut ucomisd = 0u64
+                let mut movaps = 0u64
+                let mut jp_near = 0u64
+                for insn in insns {
+                    if insn.opcode == 0x0FD6 {
+                        movq_store += 1
+                    } else if insn.opcode == 0x0F7E {
+                        movq_to_gpr += 1
+                    } else if insn.opcode == 0x0F6E {
+                        movq_to_xmm += 1
+                    } else if insn.opcode == 0x0F2E {
+                        ucomisd += 1
+                    } else if insn.opcode == 0x0F28 {
+                        movaps += 1
+                    } else if insn.opcode == 0x0F8A {
+                        jp_near += 1
+                    }
+                }
+                let comm = fo == machine.FAdd || fo == machine.FMul
+                let reused: Option[u64] = if !live_l {
+                    Some(int.widen(l) - 16)
+                } else if !live_r && r != l && comm {
+                    Some(int.widen(r) - 16)
+                } else {
+                    None
+                }
+                let want_gpr = mode
+                if movq_store != 1
+                    || movq_to_gpr != want_gpr
+                    || movq_to_xmm != 1
+                    || ucomisd != 1
+                    || jp_near != 1 {
+                    fail(
+                        "counts: store=\(movq_store) to_gpr=\(movq_to_gpr) to_xmm=\(movq_to_xmm) ucomisd=\(ucomisd) jp=\(jp_near) mode=\(mode) via_field=\(via_field)",
+                    )
+                }
+                match reused {
+                    None => assert(xf_has_bytes(code, want_bytes)),
+                    Some(_) => assert(movaps == 0),
+                }
+                for (lhs, rhs) in samples {
+                    let mut regs: List[u64] = []
+                    list.fill(mut regs, 32, 0)
+                    regs[int.widen(machine.RSI)] = 0x10000
+                    regs[int.widen(machine.R10)] = 0x20
+                    regs[int.widen(machine.R11)] = 0x30
+                    regs[int.widen(machine.R12)] = 0x20000
+                    regs[int.widen(machine.R13)] = 0x30000
+                    for k in 18u64 .. 32 {
+                        regs[k] = 0x4000000000000000 + k
+                    }
+                    regs[int.widen(l)] = lhs
+                    if r != l {
+                        regs[int.widen(r)] = rhs
+                    }
+                    let want_val = xf_want(fo, true, lhs, regs[int.widen(r)])
+                    let want_addr = xf_sum_addr(regs, sum)
+                    let (got_addr, got_val, got_xmm) = xf_run_store_seq(code, regs)
+                    assert(got_addr == want_addr && got_val == want_val)
+                    for k in 2u64 .. 16 {
+                        if reused != Some(k) {
+                            assert(got_xmm[k] == regs[16 + k])
+                        }
+                    }
                 }
             }
         }
@@ -2324,5 +2448,649 @@ fn scalar_float_doubling_by_two_uses_add_and_preserves_ieee_bits() {
             let ar = returned(execute(link.image, link.starts[0], [bits], 1000))
             assert(ar[1] == 0 && ar[0] == want)
         }
+    }
+}
+
+@test
+fn float_bank_boundary_keeps_loop_accumulators_in_bank_and_canonicalizes_at_exit() {
+    let text =
+        #|fn acc64(x: f64, n: u64) -> f64 {
+        #|    let mut total = 0.0f64
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        total = total + x
+        #|    }
+        #|    total
+        #|}
+        #|fn acc32(x: f32, n: u64) -> f32 {
+        #|    let mut total: f32 = 0.0f32
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        total = total + x
+        #|    }
+        #|    total
+        #|}
+        #|fn acc_neg0(x: f64, n: u64) -> f64 {
+        #|    let mut total = -0.0f64
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        total = total + x
+        #|    }
+        #|    total
+        #|}
+        #|
+    let bodies = rv_simplified(cost_bodies(text))
+    assert(list.len(bodies) == 3)
+    for idx in 0u64 .. 3 {
+        let b = view bodies[idx]
+        let (plan, _) = native_test_plan(b)
+        assert(direct_check.native_plan(b, plan) == Ok(()))
+        let mut bank_adds = 0u64
+        let mut canons = 0u64
+        for blk in view plan.blocks {
+            for op in view blk.ops {
+                match op {
+                    machine.Float(op: machine.FAdd, dst: d, ..) if d >= 18 => {
+                        bank_adds += 1
+                    }
+                    machine.CanonFloat(..) => {
+                        canons += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert(bank_adds >= 1 && canons >= 1)
+        let _ = decoded(code_of(encoded(plan, 0, 0)))
+        let arm = arm_plan_of(b)
+        assert(direct_check.arm_plan(b, arm) == Ok(()))
+        let mut arm_bank_adds = 0u64
+        let mut arm_canons = 0u64
+        for blk in view arm.blocks {
+            for op in view blk.ops {
+                match op {
+                    direct_aarch64.Do(aarch64.FArith(op: aarch64.Fadd, rd: d, ..)) if d >= 16 => {
+                        arm_bank_adds += 1
+                    }
+                    direct_aarch64.CanonFloat(..) => {
+                        arm_canons += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert(arm_bank_adds >= 1 && arm_canons >= 1)
+        let link = checked_arm_loop(b)
+        if idx == 1 {
+            let vals32: List[
+                u64,
+            ] = [
+                0x00000000,
+                0x80000000,
+                0x3FC00000,
+                0xBF400000,
+                0x00000001,
+                0x7F800000,
+                0xFF800000,
+                0x7F800001,
+                0xFFC0ABCD,
+                0x7FC00123,
+            ]
+            for x in vals32 {
+                for n in [0u64, 1u64, 3u64] {
+                    let mut want = 0x00000000u64
+                    for _ in 0u64 .. n {
+                        want = host_binary32(0, want, x)
+                    }
+                    assert(x86_run(plan, [x, n]) == (want, 0))
+                    let ar = returned(execute(link.image, link.starts[0], [x, n], 2000))
+                    assert(ar[1] == 0 && ar[0] == want)
+                }
+            }
+        } else {
+            let vals64: List[
+                u64,
+            ] = [
+                0x0000000000000000,
+                0x8000000000000000,
+                0x3FF8000000000000,
+                0xC002000000000000,
+                0x0000000000000001,
+                0x7FF0000000000000,
+                0xFFF0000000000000,
+                0x7FF0000000000001,
+                0xFFF8000000001234,
+                0x7FF800000000ABCD,
+            ]
+            let init = if idx == 2 {
+                0x8000000000000000u64
+            } else {
+                0x0000000000000000u64
+            }
+            for x in vals64 {
+                for n in [0u64, 1u64, 3u64] {
+                    let mut want = init
+                    for _ in 0u64 .. n {
+                        want = host_binary64(0, want, x)
+                    }
+                    assert(x86_run(plan, [x, n]) == (want, 0))
+                    let ar = returned(execute(link.image, link.starts[0], [x, n], 2000))
+                    assert(ar[1] == 0 && ar[0] == want)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn float_bank_preserves_raw_non_canonical_nans_when_math_does_not_run() {
+    let text =
+        #|fn keep64(x: f64, k: f64, n: u64) -> f64 {
+        #|    let mut s = x
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        s = s + k
+        #|    }
+        #|    s
+        #|}
+        #|fn keep32(x: f32, k: f32, n: u64) -> f32 {
+        #|    let mut s = x
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        s = s + k
+        #|    }
+        #|    s
+        #|}
+        #|fn bank_only64(x: f64, k: f64, limit: f64) -> u64 {
+        #|    let mut s = x
+        #|    let mut i = 0u64
+        #|    while s < limit && i < 8 {
+        #|        s = s + k
+        #|        i += 1
+        #|    }
+        #|    i
+        #|}
+        #|
+    let bodies = rv_simplified(cost_bodies(text))
+    assert(list.len(bodies) == 3)
+    let p64 = native_test_plan(view bodies[0]).0
+    let l64 = checked_arm_loop(view bodies[0])
+    let _ = decoded(code_of(encoded(p64, 0, 0)))
+    let raw64: List[
+        u64,
+    ] = [
+        0x7FF8000000001234,
+        0xFFF800000000ABCD,
+        0x7FF0000000000001,
+        0xFFF0000000000009,
+        0x8000000000000000,
+        0x3FF0000000000000,
+    ]
+    let one64 = float.to_bits64(1.0)
+    for x in raw64 {
+        assert(x86_run(p64, [x, one64, 0]) == (x, 0))
+        let ar0 = returned(execute(l64.image, l64.starts[0], [x, one64, 0], 2000))
+        assert(ar0[1] == 0 && ar0[0] == x)
+        let w2 = host_binary64(0, host_binary64(0, x, one64), one64)
+        assert(x86_run(p64, [x, one64, 2]) == (w2, 0))
+        let ar2 = returned(execute(l64.image, l64.starts[0], [x, one64, 2], 2000))
+        assert(ar2[1] == 0 && ar2[0] == w2)
+    }
+
+    let p32 = native_test_plan(view bodies[1]).0
+    let l32 = checked_arm_loop(view bodies[1])
+    let _ = decoded(code_of(encoded(p32, 0, 0)))
+    let raw32: List[u64] = [0x7FC00123, 0xFFC0ABCD, 0x7F800001, 0xFF800009, 0x80000000, 0x3F800000]
+    let one32 = 0x3F800000u64
+    for x in raw32 {
+        assert(x86_run(p32, [x, one32, 0]) == (x, 0))
+        let ar0 = returned(execute(l32.image, l32.starts[0], [x, one32, 0], 2000))
+        assert(ar0[1] == 0 && ar0[0] == x)
+        let w2 = host_binary32(0, host_binary32(0, x, one32), one32)
+        assert(x86_run(p32, [x, one32, 2]) == (w2, 0))
+        let ar2 = returned(execute(l32.image, l32.starts[0], [x, one32, 2], 2000))
+        assert(ar2[1] == 0 && ar2[0] == w2)
+    }
+
+    let (p_only, _) = native_test_plan(view bodies[2])
+    let l_only = checked_arm_loop(view bodies[2])
+    let mut only_bank_add = 0u64
+    for blk in view p_only.blocks {
+        for op in view blk.ops {
+            if let machine.Float(op: machine.FAdd, dst: d, ..) = op && d >= 18 {
+                only_bank_add += 1
+            }
+        }
+    }
+    assert(only_bank_add >= 1)
+    let _ = decoded(code_of(encoded(p_only, 0, 0)))
+    let lim = float.to_bits64(3.5)
+    for (
+        x,
+        want,
+    ) in [
+        (0x0000000000000000u64, 4u64),
+        (0x7FF8000000001234u64, 0u64),
+        (float.to_bits64(5.0), 0u64),
+    ] {
+        assert(x86_run(p_only, [x, one64, lim]) == (want, 0))
+        let ar = returned(execute(l_only.image, l_only.starts[0], [x, one64, lim], 2000))
+        assert(ar[1] == 0 && ar[0] == want)
+    }
+}
+
+@test
+fn u64_to_float_writes_float_bank_directly_and_rounds_bit63_ties_to_even() {
+    let edges: List[
+        u64,
+    ] = [
+        0,
+        1,
+        42,
+        0x001FFFFFFFFFFFFF,
+        0x0020000000000000,
+        0x0020000000000001,
+        0x7FFFFFFFFFFFFFFF,
+        0x8000000000000000,
+        0x8000000000000001,
+        0x80000000000003FF,
+        0x8000000000000400,
+        0x8000000000000401,
+        0x80000000000007FF,
+        0x8000000000000800,
+        0x8000000000000801,
+        0x8000000000000C00,
+        0x8000000000000C01,
+        0xFFFFFFFFFFFFF7FF,
+        0xFFFFFFFFFFFFF800,
+        0xFFFFFFFFFFFFFC00,
+        0xFFFFFFFFFFFFFFFF,
+    ]
+    for name in ["f32", "f64"] {
+        let wide = name == "f64"
+        let b = load(
+            "graph v1\nvalues 3\nb0(v0):\n  v1 = call rt.\(name)_from_u64 (v0)\n  v2 = call rt.\(name)_mul (v1, v1)\n  return v2\n",
+        )
+        let (p, l) = fp_no_helpers(b)
+        let mut banked_u64 = false
+        for blk in view p.blocks {
+            for op in view blk.ops {
+                if let machine.Float(op: machine.FFromU64, dst: d, ..) = op {
+                    banked_u64 = d >= 18
+                }
+            }
+        }
+        assert(banked_u64)
+        let code = code_of(encoded(p, 0, 0))
+        let mut js_stubs = 0u64
+        let mut movq_to_xmm = 0u64
+        let mut cvtsi = 0u64
+        let mut prev_opcode = 0u64
+        for insn in decoded(code) {
+            if insn.opcode == 0x0F88 {
+                js_stubs += 1
+            } else if insn.opcode == 0x0F6E {
+                movq_to_xmm += 1
+            } else if insn.opcode == 0x0F2A {
+                assert(prev_opcode == 0x0F57)
+                cvtsi += 1
+            }
+            prev_opcode = insn.opcode
+        }
+        assert(js_stubs == 1 && movq_to_xmm == 0 && cvtsi == 2)
+        for n in edges {
+            let want = if wide {
+                let x: f64 = float.from_int(n)
+                host_canonical64(x * x)
+            } else {
+                let x: f32 = float.from_int(n)
+                host_canonical32(x * x)
+            }
+            assert(x86_run(p, [n]) == (want, 0))
+            assert(returned(execute_on(l.image, [], [], l.starts[0], [n], 100, 512))[0] == want)
+        }
+        // Verify the encoded cold U64FloatStub machine bytes directly for both non-R10 and R10 inputs.
+        for src in [machine.RDI, machine.R10] {
+            let mut sp = frame_plan(0, 0)
+            sp.blocks[0].ops = []
+            sp.blocks[1]
+                .ops = [
+                machine.Float(op: machine.FFromU64, wide: wide, dst: 20, left: src, right: src),
+                machine.CanonFloat(wide: wide, dst: machine.RAX, src: 20),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ]
+            let scode = code_of(encoded(sp, 0, 0))
+            let _ = decoded(scode)
+            for n in edges {
+                let mut regs: List[u64] = []
+                list.fill(mut regs, 32, 0)
+                regs[int.widen(src)] = n
+                let got = xf_run(scode, regs).regs[int.widen(machine.RAX)]
+                let want = xf_want(machine.FFromU64, wide, n, n)
+                assert(got == want)
+            }
+        }
+    }
+}
+
+@test
+fn plus_zero_float_bank_uses_xorps_and_minus_zero_never_does() {
+    let text =
+        #|fn pos0_64(x: f64, n: u64) -> f64 {
+        #|    let mut s = 0.0f64
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        s = s + x
+        #|    }
+        #|    s
+        #|}
+        #|fn neg0_64(x: f64, n: u64) -> f64 {
+        #|    let mut s = -0.0f64
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        s = s + x
+        #|    }
+        #|    s
+        #|}
+        #|fn pos0_32(x: f32, n: u64) -> f32 {
+        #|    let mut s: f32 = 0.0f32
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        s = s + x
+        #|    }
+        #|    s
+        #|}
+        #|fn neg0_32(x: f32, n: u64) -> f32 {
+        #|    let mut s: f32 = -0.0f32
+        #|    for i in 0u64 .. n {
+        #|        let _ = i
+        #|        s = s + x
+        #|    }
+        #|    s
+        #|}
+        #|
+    let bodies = rv_simplified(cost_bodies(text))
+    assert(list.len(bodies) == 4)
+    for idx in 0u64 .. 4 {
+        let b = view bodies[idx]
+        let (plan, _) = native_test_plan(b)
+        let code = code_of(encoded(plan, 0, 0))
+        let mut xorps = 0u64
+        for insn in decoded(code) {
+            if insn.opcode == 0x0F57 {
+                xorps += 1
+            }
+        }
+        let is_neg = idx == 1 || idx == 3
+        if is_neg {
+            assert(xorps == 0)
+        } else {
+            assert(xorps >= 1)
+        }
+        let link = checked_arm_loop(b)
+        let want0 = if idx == 1 {
+            0x8000000000000000u64
+        } else if idx == 3 {
+            0x80000000u64
+        } else {
+            0u64
+        }
+        assert(x86_run(plan, [0, 0]) == (want0, 0))
+        let ar0 = returned(execute(link.image, link.starts[0], [0, 0], 1000))
+        assert(ar0[1] == 0 && ar0[0] == want0)
+    }
+}
+
+@test
+fn sse_memory_operand_folding_handles_f64_f32_and_blocks_across_stores() {
+    let f64_ops: List[(String, u64)] = [("add", 0), ("sub", 1), ("mul", 2), ("div", 3)]
+    for (op_name, host_k) in f64_ops {
+        let b = load(
+            "graph v1\nvalues 4\naddr a0 = v0 field 0\nb0(v0, v1):\n  address a0\n  v2 = read a0\n  v3 = call rt.f64_\(op_name) (v1, v2)\n  return v3\n",
+        )
+        let plans = x86_selections(b)
+        let mut folded = 0u64
+        for o in view plans[1].blocks[plans[1].body[0]].ops {
+            if let machine.FloatAt(wide: true, ..) = o {
+                folded += 1
+            }
+        }
+        assert(folded == 1)
+        let _ = decoded(code_of(encoded(plans[0], 0, 0)))
+        for (
+            lhs,
+            rhs,
+        ) in [
+            (float.to_bits64(6.5), float.to_bits64(2.0)),
+            (0x8000000000000000u64, 0x8000000000000000u64),
+            (0x7FF0000000000001u64, float.to_bits64(1.0)),
+            (float.to_bits64(0.0), float.to_bits64(0.0)),
+        ] {
+            let store_b = load(
+                "graph v1\nvalues 5\naddr a0 = v0 field 0\nb0(v0, v1, v2):\n  address a0\n  store a0, v2\n  address a0\n  v3 = read a0\n  v4 = call rt.f64_\(op_name) (v1, v3)\n  return v4\n",
+            )
+            let want = host_binary64(host_k, lhs, rhs)
+            for plan in x86_selections(store_b) {
+                assert(x86_run(plan, [X86_RBP - 4096, lhs, rhs]) == (want, 0))
+            }
+        }
+    }
+
+    // f32 narrow unsigned 4-byte read folds to FloatAt(wide: false).
+    let b32 = load(
+        "graph v1\nvalues 5\naddr a0 = v0 field 0\naddr a1 = v0 lane 0 4 0\nb0(v0, v1, v2):\n  address a0\n  store a0, v2\n  address a1\n  v3 = read a1\n  v4 = call rt.f32_add (v1, v3)\n  return v4\n",
+    )
+    let p32 = x86_selections(b32)
+    let mut folded32 = 0u64
+    for o in view p32[1].blocks[p32[1].body[0]].ops {
+        if let machine.FloatAt(wide: false, ..) = o {
+            folded32 += 1
+        }
+    }
+    assert(folded32 == 1)
+    let _ = decoded(code_of(encoded(p32[0], 0, 0)))
+    for (
+        lhs,
+        rhs,
+    ) in [
+        (0x3FC00000u64, 0x40200000u64),
+        (0x80000000u64, 0x80000000u64),
+        (0x7F800001u64, 0x3F800000u64),
+    ] {
+        let want = host_binary32(0, lhs, rhs)
+        for plan in p32 {
+            assert(x86_run(plan, [X86_RBP - 4096, lhs, rhs]) == (want, 0))
+        }
+    }
+
+    // Non-commutative left memory operand MUST NOT fold into FloatAt.
+    for (op_name, host_k) in [("sub", 1u64), ("div", 3u64)] {
+        let nb = load(
+            "graph v1\nvalues 5\naddr a0 = v0 field 0\nb0(v0, v1, v2):\n  address a0\n  store a0, v2\n  address a0\n  v3 = read a0\n  v4 = call rt.f64_\(op_name) (v3, v1)\n  return v4\n",
+        )
+        let nplans = x86_selections(nb)
+        for o in view nplans[1].blocks[nplans[1].body[0]].ops {
+            if let machine.FloatAt(..) = o {
+                fail("folded left operand of non-commutative \(op_name)")
+            }
+        }
+        let want = host_binary64(host_k, float.to_bits64(9.0), float.to_bits64(2.0))
+        for plan in nplans {
+            assert(
+                x86_run(plan, [X86_RBP - 4096, float.to_bits64(2.0), float.to_bits64(9.0)])
+                    == (want, 0),
+            )
+        }
+    }
+
+    // Intervening store between Load and Float MUST block folding.
+    let alias_b = load(
+        "graph v1\nvalues 6\naddr a0 = v0 field 0\nb0(v0, v1, v2, v3):\n  address a0\n  store a0, v2\n  address a0\n  v4 = read a0\n  address a0\n  store a0, v3\n  v5 = call rt.f64_add (v1, v4)\n  return v5\n",
+    )
+    let aplans = x86_selections(alias_b)
+    for o in view aplans[1].blocks[aplans[1].body[0]].ops {
+        if let machine.FloatAt(..) = o {
+            fail("folded load across intervening store")
+        }
+    }
+    let want_pre = host_binary64(0, float.to_bits64(1.5), float.to_bits64(2.5))
+    for plan in aplans {
+        assert(
+            x86_run(
+                plan,
+                [X86_RBP - 4096, float.to_bits64(1.5), float.to_bits64(2.5), float.to_bits64(99.0)],
+            )
+                == (want_pre, 0),
+        )
+    }
+}
+
+@test
+fn canon_store_fuses_bank_exit_and_select_preserves_flags() {
+    let sum = machine.Sum(base: machine.RSI, index: machine.NO_REG, shift: 0, offset: 0x18)
+    let mut p = frame_plan(0, 0)
+    p.blocks[0].ops = []
+    p.blocks[1]
+        .ops = [
+        machine.CanonFloat(wide: true, dst: machine.R9, src: 24),
+        machine.StoreAt(src: machine.R9, at: sum, width: 8),
+        machine.Imm(dst: machine.RAX, bits: 0),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ]
+    let code = code_of(encoded(p, 0, 0))
+    let mut movq_store = 0u64
+    let mut movq_to_gpr = 0u64
+    let mut ucomisd = 0u64
+    let mut jp_near = 0u64
+    for insn in decoded(code) {
+        if insn.opcode == 0x0FD6 {
+            movq_store += 1
+        } else if insn.opcode == 0x0F7E {
+            movq_to_gpr += 1
+        } else if insn.opcode == 0x0F2E {
+            ucomisd += 1
+        } else if insn.opcode == 0x0F8A {
+            jp_near += 1
+        }
+    }
+    assert(movq_store == 1 && movq_to_gpr == 0 && ucomisd == 1 && jp_near == 1)
+    for bits in [
+        float.to_bits64(3.25),
+        0x8000000000000000u64,
+        0x7FF0000000000000u64,
+        0x7FF0000000000001u64,
+        0xFFF8000000001234u64,
+    ] {
+        let mut regs: List[u64] = []
+        list.fill(mut regs, 32, 0)
+        regs[int.widen(machine.RSI)] = 0x10000
+        regs[24] = bits
+        let (addr, got, _) = xf_run_store_seq(code, regs)
+        let want = host_unary64(6, bits)
+        assert(addr == 0x10018 && got == want)
+    }
+
+    // Select whose arms come from float-bank math must canonicalize without clobbering flags.
+    let sel_text =
+        #|fn pick64(flag: bool, a: f64, b: f64) -> f64 {
+        #|    let mut x = 0.0f64
+        #|    let mut y = 0.0f64
+        #|    for i in 0u64 .. 2 {
+        #|        let _ = i
+        #|        x = x + a
+        #|        y = y + b
+        #|    }
+        #|    if flag { x } else { y }
+        #|}
+        #|
+    let bodies = rv_simplified(cost_bodies(sel_text))
+    let sb = view bodies[0]
+    let (sp, _) = native_test_plan(sb)
+    assert(direct_check.native_plan(sb, sp) == Ok(()))
+    let _ = decoded(code_of(encoded(sp, 0, 0)))
+    let sl = checked_arm_loop(sb)
+    for (
+        a,
+        c,
+    ) in [
+        (float.to_bits64(1.5), float.to_bits64(4.0)),
+        (0x7FF0000000000001u64, 0x8000000000000000u64),
+        (0x8000000000000000u64, 0xFFF8000000001234u64),
+    ] {
+        let wa = host_binary64(0, host_binary64(0, 0, a), a)
+        let wc = host_binary64(0, host_binary64(0, 0, c), c)
+        assert(x86_run(sp, [1, a, c]) == (wa, 0))
+        assert(x86_run(sp, [0, a, c]) == (wc, 0))
+        let ar1 = returned(execute(sl.image, sl.starts[0], [1, a, c], 2000))
+        let ar0 = returned(execute(sl.image, sl.starts[0], [0, a, c], 2000))
+        assert(ar1[1] == 0 && ar1[0] == wa)
+        assert(ar0[1] == 0 && ar0[0] == wc)
+    }
+
+    // Select with spilled condition must never clobber allocatable RDX (native plan check),
+    // both for integer operands and when both arms are dirty float-bank results.
+    let spill_sel_text =
+        #|fn spill_select(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+        #|    let g = a + b
+        #|    let h = c + d
+        #|    let k = e + f
+        #|    let m = g + h
+        #|    let n = h + k
+        #|    let p = k + g
+        #|    let q = m + n
+        #|    let r = n + p
+        #|    let s = p + m
+        #|    let t = q + r
+        #|    let u = r + s
+        #|    let v = s + q
+        #|    let cond = (a & 1) != 0
+        #|    let picked = if cond { g } else { h }
+        #|    picked + g + h + k + m + n + p + q + r + s + t + u + v
+        #|}
+        #|
+    let spill_bodies = rv_simplified(cost_bodies(spill_sel_text))
+    let spb = view spill_bodies[0]
+    for plan in x86_selections(spb) {
+        let _ = decoded(code_of(encoded(plan, 0, 0)))
+        assert(x86_run(plan, [1, 2, 3, 4, 5, 6]).1 == 0)
+        assert(x86_run(plan, [2, 2, 3, 4, 5, 6]).1 == 0)
+    }
+
+    // Both arms dirty float-bank results with spilled condition (Subcase 4b: post-select canon).
+    let both_spill_text =
+        #|fn spill_float_select(a: f64, b: f64, k0: u64, k1: u64, k2: u64, k3: u64) -> f64 {
+        #|    let cond = ((k0 + k1) & 1) != 0
+        #|    let mut x = 0.0f64
+        #|    let mut y = 0.0f64
+        #|    for i in 0u64 .. 2 {
+        #|        let _ = i
+        #|        x = x + a
+        #|        y = y + b
+        #|    }
+        #|    let u0 = k0 + k1
+        #|    let u1 = k1 + k2
+        #|    let u2 = k2 + k3
+        #|    let u3 = u0 + u1
+        #|    let u4 = u1 + u2
+        #|    let u5 = u2 + u0
+        #|    let u6 = u3 + u4
+        #|    let u7 = u4 + u5
+        #|    let u8 = u5 + u3
+        #|    let u9 = u6 + u7
+        #|    let u10 = u7 + u8
+        #|    let u11 = u8 + u6
+        #|    let _keep = u0 + u1 + u2 + u3 + u4 + u5 + u6 + u7 + u8 + u9 + u10 + u11
+        #|    if cond { x } else { y }
+        #|}
+        #|
+    let bsb = view rv_simplified(cost_bodies(both_spill_text))[0]
+    for plan in x86_selections(bsb) {
+        let _ = decoded(code_of(encoded(plan, 0, 0)))
+        let wa = host_binary64(0, host_binary64(0, 0, 0x7FF0000000000001u64), 0x7FF0000000000001u64)
+        let wb = host_binary64(0, host_binary64(0, 0, 0xFFF8000000001234u64), 0xFFF8000000001234u64)
+        assert(x86_run(plan, [0x7FF0000000000001u64, 0xFFF8000000001234u64, 1, 0, 2, 3]) == (wa, 0))
+        assert(x86_run(plan, [0x7FF0000000000001u64, 0xFFF8000000001234u64, 2, 0, 2, 3]) == (wb, 0))
     }
 }

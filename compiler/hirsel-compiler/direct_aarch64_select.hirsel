@@ -23,6 +23,7 @@ pub fn homes(b: ir.Body) -> Result[direct.Homes, direct.SelectError] {
 
 type Sel {
     homes: direct.Homes,
+    canon: List[u8],
     // The bits of each value a constant defines, by name.
     consts: List[Option[u64]],
     // The registers of x19..x27 the body uses, which its lowest frame words keep.
@@ -153,11 +154,54 @@ fn remake(mut ops: List[Op], rd: u8, bits: u64) {
     )
 }
 
+fn arm_exit_canon(s: Sel, name: u64) -> u8 {
+    if list.is_empty(s.canon)
+        || list.is_empty(s.homes.floats)
+        || name >= list.len(s.homes.floats)
+        || !s.homes.floats[name] {
+        return direct.CANON_NONE
+    }
+    let machine.Reg(r) = home(s, name) else {
+        return direct.CANON_NONE
+    }
+    if r < 32 {
+        return direct.CANON_NONE
+    }
+    let c = s.canon[name]
+    if c == direct.CANON_F32 || c == direct.CANON_F64 {
+        c
+    } else {
+        direct.CANON_NONE
+    }
+}
+
 fn load(mut ops: List[Op], s: Sel, reg: u8, name: u64) {
     if let Some(bits) = remade(s, name) {
         return remake(mut ops, reg, bits)
     }
     match home(s, name) {
+        machine.Reg(r) if r >= 32 => {
+            let c = arm_exit_canon(s, name)
+            if c != direct.CANON_NONE {
+                let prec = if c == direct.CANON_F64 {
+                    aarch64.F64
+                } else {
+                    aarch64.F32
+                }
+                ir.push(mut ops, CanonFloat(prec: prec, rd: reg, rn: r - 16))
+            } else {
+                emit(
+                    mut ops,
+                    aarch64.FInt(
+                        op: aarch64.FmovToGen,
+                        width: aarch64.X64,
+                        prec: aarch64.F64,
+                        rd: reg,
+                        rn: r - 16,
+                    ),
+                )
+            }
+        }
         machine.Reg(r) => if r != reg {
             emit(mut ops, aarch64.mov(reg, r))
         },
@@ -184,7 +228,7 @@ fn operand(mut ops: List[Op], s: Sel, scratch: u8, name: u64) -> u8 {
 // The register `operand` leaves `name` in.
 fn operand_reg(s: Sel, scratch: u8, name: u64) -> u8 {
     match home(s, name) {
-        machine.Reg(r) if remade(s, name) == None => r,
+        machine.Reg(r) if r < 32 && remade(s, name) == None => r,
         _ => scratch,
     }
 }
@@ -347,6 +391,28 @@ fn floating(at: machine.Loc) -> bool {
         machine.Reg(r) => r >= 32,
         machine.Slot(_) => false,
     }
+}
+
+fn transfers_canon(
+    mut ops: List[Op],
+    frame: u64,
+    dst: List[machine.Loc],
+    src: List[machine.Loc],
+    take canon: List[u8],
+) -> Result[(), SelectFault] {
+    let mut any_canon = false
+    for c in canon {
+        if c != direct.CANON_NONE {
+            any_canon = true
+        }
+    }
+    for i in 0u64 .. list.len(dst) {
+        if any_canon || floating(src[i]) && !floating(dst[i]) {
+            bank_transfers_canon(mut ops, frame, clone(dst), clone(src), [], take canon, false)
+            return Ok(())
+        }
+    }
+    transfers(mut ops, frame, dst, src)
 }
 
 fn transfers(
@@ -752,38 +818,12 @@ fn float_operand(
     ir.push(mut ops, ExpectFloat(ft: ft, name: name))
 }
 
-// The canonical NaN in v0 in place of any NaN, through x16 and v1.
-fn canonical(mut ops: List[Op], p: aarch64.Prec) {
-    let w = float_width(p)
-    let (imm, shift): (u64, u64) = match p {
-        aarch64.F32 => (0x7FC0, 16),
-        aarch64.F64 => (0x7FF8, 48),
-    }
-    emit(
-        mut ops,
-        aarch64.MoveWide(op: aarch64.Movz, width: w, rd: aarch64.IP0, imm: imm, shift: shift),
-    )
-    emit(mut ops, aarch64.FInt(op: aarch64.FmovFromGen, width: w, prec: p, rd: 1, rn: aarch64.IP0))
-    emit(mut ops, aarch64.FCompare(prec: p, rn: 0, rm: 0))
-    emit(mut ops, aarch64.FSelect(prec: p, cond: aarch64.Vs, rd: 0, rn: 1, rm: 0))
-}
-
-// FMIN/FMAX propagate NaNs. Select the other input for either unordered
-// self-compare, then let canonical() handle the two-NaN case. FMINNM/FMAXNM
-// alone would still propagate a lone signalling NaN.
 fn extremum(mut ops: List[Op], p: aarch64.Prec, maximum: bool) {
     ir.push(mut ops, Extremum(prec: p, maximum: maximum))
     emit(mut ops, aarch64.FCompare(prec: p, rn: 0, rm: 0))
     emit(mut ops, aarch64.FSelect(prec: p, cond: aarch64.Vs, rd: 2, rn: 1, rm: 2))
     emit(mut ops, aarch64.FCompare(prec: p, rn: 1, rm: 1))
     emit(mut ops, aarch64.FSelect(prec: p, cond: aarch64.Vs, rd: 0, rn: 0, rm: 2))
-}
-
-// v0 as a result of precision `p`, through t0.
-fn float_result(mut ops: List[Op], s: Sel, name: u64, p: aarch64.Prec) {
-    let w = float_width(p)
-    emit(mut ops, aarch64.FInt(op: aarch64.FmovToGen, width: w, prec: p, rd: T0, rn: 0))
-    result_to(mut ops, s, name, T0)
 }
 
 // `to_int` of v0 between the exclusive bounds in v1 and v2: t0 the integer truncated
@@ -876,7 +916,7 @@ fn float_call(
     let temps: List[u8] = [T0, T1, T2]
     match f.kind {
         FromInt(signed: signed) => {
-            load_expect(mut ops, s, T0, args[0])
+            let src = operand(mut ops, s, T0, args[0])
             let op = if signed {
                 aarch64.Scvtf
             } else {
@@ -886,11 +926,22 @@ fn float_call(
                 machine.Reg(reg) if reg >= 32 => reg - 16,
                 _ => 0u8,
             }
-            emit(mut ops, aarch64.FInt(op: op, width: aarch64.X64, prec: p, rd: rd, rn: T0))
+            emit(mut ops, aarch64.FInt(op: op, width: aarch64.X64, prec: p, rd: rd, rn: src))
             if rd != 0 {
                 ir.push(mut ops, Define(loc: home(s, r), name: r))
             } else {
-                float_result(mut ops, s, r, p)
+                let dst = destination(s, r)
+                emit(
+                    mut ops,
+                    aarch64.FInt(
+                        op: aarch64.FmovToGen,
+                        width: float_width(p),
+                        prec: p,
+                        rd: dst,
+                        rn: 0,
+                    ),
+                )
+                result_to(mut ops, s, r, dst)
             }
             return Ok(())
         }
@@ -965,8 +1016,9 @@ fn float_call(
         ir.push(mut ops, Define(loc: home(s, r), name: r))
         return Ok(())
     }
-    canonical(mut ops, out)
-    float_result(mut ops, s, r, out)
+    let dst = destination(s, r)
+    ir.push(mut ops, CanonFloat(prec: out, rd: dst, rn: 0))
+    result_to(mut ops, s, r, dst)
     Ok(())
 }
 
@@ -1502,6 +1554,7 @@ fn inst_ops(
             let mut dst: List[machine.Loc] = ir.empty_list()
             let mut src: List[machine.Loc] = ir.empty_list()
             let mut want: List[u64] = ir.empty_list()
+            let mut call_canon: List[u8] = ir.empty_list()
             for i in int.widen(row.args.start) .. ir.end(row.args) {
                 let name = match b.args[i] {
                     ir.ByValue(v) => ir.value_name(v),
@@ -1510,9 +1563,10 @@ fn inst_ops(
                 ir.push(mut dst, machine.Reg(arg_reg(first + list.len(want))))
                 ir.push(mut src, home(s, name))
                 ir.push(mut want, name)
+                ir.push(mut call_canon, arm_exit_canon(s, name))
             }
             grown_wides(mut ops, s, k, false)
-            transfers(mut ops, s.homes.frame, dst, src)?
+            transfers_canon(mut ops, s.homes.frame, dst, src, take call_canon)?
             for i in 0u64 .. list.len(want) {
                 ir.push(mut ops, Expect(loc: dst[i], name: want[i]))
             }
@@ -1599,16 +1653,19 @@ fn term_ops(
             }
             let mut dst: List[machine.Loc] = ir.empty_list()
             let mut src: List[machine.Loc] = ir.empty_list()
+            let mut ret_canon: List[u8] = ir.empty_list()
             for i in 0u64 .. int.widen(r.len) {
                 let reg = if i == 0 {
                     RESULT
                 } else {
                     SECOND
                 }
+                let name = ir.value_name(b.pool[int.widen(r.start) + i])
                 ir.push(mut dst, machine.Reg(reg))
-                ir.push(mut src, home(s, ir.value_name(b.pool[int.widen(r.start) + i])))
+                ir.push(mut src, home(s, name))
+                ir.push(mut ret_canon, arm_exit_canon(s, name))
             }
-            transfers(mut ops, s.homes.frame, dst, src)?
+            transfers_canon(mut ops, s.homes.frame, dst, src, take ret_canon)?
             for i in 0u64 .. int.widen(r.len) {
                 let name = ir.value_name(b.pool[int.widen(r.start) + i])
                 ir.push(mut ops, Expect(loc: dst[i], name: name))
@@ -1964,8 +2021,14 @@ fn select_with_noted(
     let found = direct.searches(b, edge_mb)
     let search_mb = next
     next += list.len(found.parts)
+    let canon = if list.is_empty(h.floats) {
+        []
+    } else {
+        direct.bank_canon(b)
+    }
     let s = Sel(
         homes: take h,
+        canon: take canon,
         consts: take consts,
         saved: take saved,
         edge_mb: take edge_mb,
@@ -2296,7 +2359,7 @@ fn table_site(p: Plan, t: u64, name: u64, table: direct.ResultTable) -> Option[(
     for arm in table.arms {
         for op in view p.blocks[p.body[arm]].ops {
             match op {
-                Word(_) | Do(aarch64.FInt(..)) => return None,
+                Word(_) | Do(aarch64.FInt(..)) | CanonFloat(..) => return None,
                 _ => {}
             }
         }

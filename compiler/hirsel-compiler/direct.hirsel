@@ -626,13 +626,33 @@ pkg fn parallel_moves(
     wide: List[bool],
     edge: bool,
 ) {
-    if dst == src {
+    parallel_moves_canon(mut ops, take dst, take src, wide, [], edge)
+}
+
+pkg fn parallel_moves_canon(
+    mut ops: List[machine.Op],
+    take dst: List[machine.Loc],
+    take src: List[machine.Loc],
+    wide: List[bool],
+    take canon: List[u8],
+    edge: bool,
+) {
+    let has_canon = !list.is_empty(canon)
+    let mut any_canon = false
+    for x in canon {
+        if x != CANON_NONE {
+            any_canon = true
+        }
+    }
+    if dst == src && !any_canon {
         return
     }
     let vectors = !list.is_empty(wide)
     if list.len(dst) == 1 {
         if vectors && wide[0] {
             transfer_wide(mut ops, dst[0], src[0])
+        } else if any_canon {
+            transfer_canon(mut ops, dst[0], src[0], canon[0], edge)
         } else {
             transfer(mut ops, dst[0], src[0])
         }
@@ -640,9 +660,10 @@ pkg fn parallel_moves(
     }
     let mut d = take dst
     let mut s = take src
+    let mut c = take canon
     let mut done: List[bool] = ir.empty_list()
     for i in 0u64 .. list.len(d) {
-        ir.push(mut done, d[i] == s[i])
+        ir.push(mut done, d[i] == s[i] && (!has_canon || c[i] == CANON_NONE))
     }
     loop {
         let mut pending = false
@@ -662,6 +683,9 @@ pkg fn parallel_moves(
             if !read {
                 if vectors && wide[i] {
                     transfer_wide(mut ops, d[i], s[i])
+                } else if has_canon && c[i] != CANON_NONE {
+                    transfer_canon(mut ops, d[i], s[i], c[i], edge)
+                    held = None
                 } else {
                     held = parallel_transfer(mut ops, d[i], s[i], edge, held)
                 }
@@ -703,16 +727,64 @@ pkg fn parallel_moves(
                     machine.R11
                 },
             )
+            let mut cycle_c = CANON_NONE
+            if !whole && has_canon {
+                for j in 0u64 .. list.len(d) {
+                    if !done[j] && s[j] == from && c[j] != CANON_NONE {
+                        cycle_c = c[j]
+                    }
+                }
+            }
             if whole {
                 transfer_wide(mut ops, through, from)
             } else {
-                transfer(mut ops, through, from)
+                transfer_canon(mut ops, through, from, cycle_c, edge)
             }
             for j in 0u64 .. list.len(d) {
                 if !done[j] && s[j] == from {
                     s[j] = through
+                    if has_canon && cycle_c != CANON_NONE {
+                        c[j] = CANON_NONE
+                    }
                 }
             }
+        }
+    }
+}
+
+fn transfer_canon(
+    mut ops: List[machine.Op],
+    dst: machine.Loc,
+    src: machine.Loc,
+    c: u8,
+    edge: bool,
+) {
+    if c == CANON_NONE {
+        transfer(mut ops, dst, src)
+        return
+    }
+    let wide = c == CANON_F64
+    let scratch = if edge {
+        machine.RAX
+    } else {
+        machine.R10
+    }
+    match (dst, src) {
+        (machine.Reg(d), machine.Reg(s)) => {
+            ir.push(mut ops, machine.CanonFloat(wide: wide, dst: d, src: s))
+        }
+        (machine.Slot(_), machine.Reg(s)) => {
+            ir.push(mut ops, machine.CanonFloat(wide: wide, dst: scratch, src: s))
+            ir.push(mut ops, machine.Move(dst: dst, src: machine.Reg(scratch)))
+        }
+        (machine.Reg(d), machine.Slot(_)) => {
+            ir.push(mut ops, machine.Move(dst: machine.Reg(machine.XMM0), src: src))
+            ir.push(mut ops, machine.CanonFloat(wide: wide, dst: d, src: machine.XMM0))
+        }
+        (machine.Slot(_), machine.Slot(_)) => {
+            ir.push(mut ops, machine.Move(dst: machine.Reg(machine.XMM0), src: src))
+            ir.push(mut ops, machine.CanonFloat(wide: wide, dst: scratch, src: machine.XMM0))
+            ir.push(mut ops, machine.Move(dst: dst, src: machine.Reg(scratch)))
         }
     }
 }
@@ -846,7 +918,8 @@ type Builder {
     // The vector registers in use across each task guard, none when empty.
     guards: List[u64],
     // Clz/Ctz instructions whose operand is provably non-zero, empty when none.
-    nonzero: List[bool]
+    nonzero: List[bool],
+    canon: List[u8]
 }
 
 pkg fn body_consts(b: ir.Body) -> List[Option[u64]] {
@@ -922,12 +995,38 @@ fn operand(mut ops: List[machine.Op], h: Homes, name: u64, scratch: u8) -> u8 {
     r
 }
 
+fn exit_canon(h: Homes, bl: Builder, name: u64) -> u8 {
+    if !list.is_empty(bl.canon) && !list.is_empty(h.floats) && h.floats[name] {
+        let c = bl.canon[name]
+        if c == CANON_F32 || c == CANON_F64 {
+            return c
+        }
+    }
+    CANON_NONE
+}
+
+fn word_load_expect(mut ops: List[machine.Op], h: Homes, bl: Builder, reg: u8, name: u64) {
+    transfer_canon(mut ops, machine.Reg(reg), h.locs[name], exit_canon(h, bl, name), false)
+    ir.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
+}
+
+fn word_operand(mut ops: List[machine.Op], h: Homes, bl: Builder, name: u64, scratch: u8) -> u8 {
+    let at = h.locs[name]
+    let c = exit_canon(h, bl, name)
+    let r = match at {
+        machine.Reg(r) if r < 16 && c == CANON_NONE => r,
+        _ => scratch,
+    }
+    word_load_expect(mut ops, h, bl, r, name)
+    r
+}
+
 fn input_word(mut ops: List[machine.Op], h: Homes, bl: Builder, reg: u8, name: u64) {
     if let Some(bits) = bl.consts[name] && h.locs[name] == machine.Reg(machine.R10) {
         ir.push(mut ops, machine.Imm(dst: reg, bits: bits))
         ir.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
     } else {
-        load_expect(mut ops, reg, h.locs[name], name)
+        word_load_expect(mut ops, h, bl, reg, name)
     }
 }
 
@@ -950,8 +1049,8 @@ fn define_reg(mut ops: List[machine.Op], h: Homes, name: u64, r: u8) {
     ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
 }
 
-fn memory_operand(mut ops: List[machine.Op], h: Homes, name: u64) {
-    let base = operand(mut ops, h, name, machine.R10)
+fn memory_operand(mut ops: List[machine.Op], h: Homes, bl: Builder, name: u64) {
+    let base = word_operand(mut ops, h, bl, name, machine.R10)
     if base != machine.R10 {
         ir.push(mut ops, machine.Field(base: base, offset: 0))
     }
@@ -1070,10 +1169,10 @@ fn inst_ops(
             input_word(mut ops, h, bl, dst, a)
             remake(mut ops, h, bl, bname)
             let src = if fixed {
-                load_expect(mut ops, machine.R10, h.locs[bname], bname)
+                word_load_expect(mut ops, h, bl, machine.R10, bname)
                 machine.R10
             } else {
-                operand(mut ops, h, bname, machine.R10)
+                word_operand(mut ops, h, bl, bname, machine.R10)
             }
             match op {
                 ir.BitAnd | ir.BitOr | ir.BitXor => {
@@ -1128,10 +1227,10 @@ fn inst_ops(
                 input_word(mut ops, h, bl, machine.RAX, ir.value_name(l))
                 machine.RAX
             } else {
-                operand(mut ops, h, ir.value_name(l), machine.RAX)
+                word_operand(mut ops, h, bl, ir.value_name(l), machine.RAX)
             }
             remake(mut ops, h, bl, ir.value_name(x))
-            let right = operand(mut ops, h, ir.value_name(x), machine.R10)
+            let right = word_operand(mut ops, h, bl, ir.value_name(x), machine.R10)
             let name = ir.value_name(r)
             let dst = data_reg(h.locs[name])
             ir.push(mut ops, machine.Cmp(left: left, right: right))
@@ -1199,12 +1298,13 @@ fn inst_ops(
                         }
                         if let Some(offset) = folded {
                             {
-                                let at = h.locs[ir.value_name(v)]
-                                let base = match at {
-                                    machine.Reg(r) => r,
-                                    machine.Slot(_) => machine.R10,
-                                }
-                                load_expect(mut ops, base, at, ir.value_name(v))
+                                let base = word_operand(
+                                    mut ops,
+                                    h,
+                                    bl,
+                                    ir.value_name(v),
+                                    machine.R10,
+                                )
                                 ir.push(mut ops, machine.Field(base: base, offset: offset))
                                 ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
                                 return Ok(())
@@ -1245,7 +1345,7 @@ fn inst_ops(
                             "place_selection",
                         )
                     }
-                    load_expect(mut ops, dst, h.locs[ir.value_name(v)], ir.value_name(v))
+                    word_load_expect(mut ops, h, bl, dst, ir.value_name(v))
                     match step {
                         ir.Field(0) | ir.Lane(offset: 0, ..) => {}
                         ir.Field(n) => {
@@ -1258,7 +1358,7 @@ fn inst_ops(
                             ir.push(mut ops, machine.Arith(op: machine.Add, dst: dst, src: tmp))
                         }
                         ir.Byte(x) => {
-                            let index = operand(mut ops, h, ir.value_name(x), tmp)
+                            let index = word_operand(mut ops, h, bl, ir.value_name(x), tmp)
                             ir.push(mut ops, machine.Arith(op: machine.Add, dst: dst, src: index))
                         }
                         _ => return Error(Unsupported(inst: k)),
@@ -1270,7 +1370,7 @@ fn inst_ops(
             ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
         }
         ir.Read(result: r, address: a) => {
-            memory_operand(mut ops, h, ir.address_name(b, a))
+            memory_operand(mut ops, h, bl, ir.address_name(b, a))
             if machine.is_wide(b, r) {
                 return Ok(load_wide(h, ir.value_name(r), mut ops))
             }
@@ -1297,17 +1397,17 @@ fn inst_ops(
         ir.Locate(result: r, address: a) => {
             let name = ir.value_name(r)
             let dst = data_reg(h.locs[name])
-            load_expect(mut ops, dst, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
+            word_load_expect(mut ops, h, bl, dst, ir.address_name(b, a))
             define_reg(mut ops, h, name, dst)
         }
         ir.Store(address: a, value: v) => {
-            memory_operand(mut ops, h, ir.address_name(b, a))
+            memory_operand(mut ops, h, bl, ir.address_name(b, a))
             if machine.is_wide(b, v) {
                 let from = wide_operand(mut ops, h, ir.value_name(v), machine.XMM0)
                 ir.push(mut ops, machine.StorePack(src: from))
                 return Ok(())
             }
-            let src = operand(mut ops, h, ir.value_name(v), machine.RAX)
+            let src = word_operand(mut ops, h, bl, ir.value_name(v), machine.RAX)
             let (width, _) = access(b, a)
             if width == 8 {
                 ir.push(mut ops, machine.Store(src: src))
@@ -1316,7 +1416,7 @@ fn inst_ops(
             }
         }
         ir.Drop(address: a, fail: f) => {
-            load_expect(mut ops, machine.RDI, h.locs[ir.address_name(b, a)], ir.address_name(b, a))
+            word_load_expect(mut ops, h, bl, machine.RDI, ir.address_name(b, a))
             ir.push(mut ops, machine.Call(member.Runtime(DROP), machine.passes(1)))
             if f != None {
                 ir.push(mut ops, machine.Test(machine.RDX))
@@ -1349,7 +1449,7 @@ fn inst_ops(
                 }
                 let src_name = ir.value_name(a)
                 let res = ir.value_name(b.pool[int.widen(row.results.start)])
-                let s = operand(mut ops, h, src_name, machine.RAX)
+                let s = word_operand(mut ops, h, bl, src_name, machine.RAX)
                 let bit_op = if !list.is_empty(bl.nonzero) && bl.nonzero[k] {
                     match op {
                         machine.Clz => machine.ClzNonZero,
@@ -1378,11 +1478,78 @@ fn inst_ops(
                 ) = (b.args[i], b.args[i + 1], b.args[i + 2]) else {
                     return Error(Unsupported(inst: k))
                 }
-                let test = operand(mut ops, h, ir.value_name(c), machine.R10)
-                ir.push(mut ops, machine.Test(test))
-                let yes = operand(mut ops, h, ir.value_name(y), machine.R10)
-                load_expect(mut ops, machine.RAX, h.locs[ir.value_name(n)], ir.value_name(n))
-                ir.push(mut ops, machine.Select(cond: machine.NonZero, dst: machine.RAX, src: yes))
+                let cname = ir.value_name(c)
+                let yname = ir.value_name(y)
+                let nname = ir.value_name(n)
+                let yc = exit_canon(h, bl, yname)
+                let nc = exit_canon(h, bl, nname)
+                let cc = exit_canon(h, bl, cname)
+                let c_reg = match h.locs[cname] {
+                    machine.Reg(r) if r < 16 && cc == CANON_NONE => Some(r),
+                    _ => None,
+                }
+                if yc == CANON_NONE && nc == CANON_NONE {
+                    let test = word_operand(mut ops, h, bl, cname, machine.R10)
+                    ir.push(mut ops, machine.Test(test))
+                    let yes = word_operand(mut ops, h, bl, yname, machine.R10)
+                    word_load_expect(mut ops, h, bl, machine.RAX, nname)
+                    ir.push(
+                        mut ops,
+                        machine.Select(cond: machine.NonZero, dst: machine.RAX, src: yes),
+                    )
+                } else if yc != CANON_NONE && nc == CANON_NONE {
+                    let yes = word_operand(mut ops, h, bl, yname, machine.R10)
+                    let test = word_operand(mut ops, h, bl, cname, machine.RAX)
+                    ir.push(mut ops, machine.Test(test))
+                    word_load_expect(mut ops, h, bl, machine.RAX, nname)
+                    ir.push(
+                        mut ops,
+                        machine.Select(cond: machine.NonZero, dst: machine.RAX, src: yes),
+                    )
+                } else if yc == CANON_NONE && nc != CANON_NONE {
+                    word_load_expect(mut ops, h, bl, machine.RAX, nname)
+                    let test = word_operand(mut ops, h, bl, cname, machine.R10)
+                    ir.push(mut ops, machine.Test(test))
+                    let yes = word_operand(mut ops, h, bl, yname, machine.R10)
+                    ir.push(
+                        mut ops,
+                        machine.Select(cond: machine.NonZero, dst: machine.RAX, src: yes),
+                    )
+                } else if let Some(test) = c_reg {
+                    let yes = word_operand(mut ops, h, bl, yname, machine.R10)
+                    word_load_expect(mut ops, h, bl, machine.RAX, nname)
+                    ir.push(mut ops, machine.Expect(loc: machine.Reg(test), name: cname))
+                    ir.push(mut ops, machine.Test(test))
+                    ir.push(
+                        mut ops,
+                        machine.Select(cond: machine.NonZero, dst: machine.RAX, src: yes),
+                    )
+                } else if yc == nc {
+                    let test = word_operand(mut ops, h, bl, cname, machine.R10)
+                    ir.push(mut ops, machine.Test(test))
+                    transfer(mut ops, machine.Reg(machine.R10), h.locs[yname])
+                    ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.R10), name: yname))
+                    transfer(mut ops, machine.Reg(machine.RAX), h.locs[nname])
+                    ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.RAX), name: nname))
+                    ir.push(
+                        mut ops,
+                        machine.Select(cond: machine.NonZero, dst: machine.RAX, src: machine.R10),
+                    )
+                    ir.push(
+                        mut ops,
+                        machine.Move(dst: machine.Reg(machine.XMM0), src: machine.Reg(machine.RAX)),
+                    )
+                    ir.push(
+                        mut ops,
+                        machine.CanonFloat(
+                            wide: yc == CANON_F64,
+                            dst: machine.RAX,
+                            src: machine.XMM0,
+                        ),
+                    )
+                } else {
+                    return Error(Unsupported(inst: k))
+                }
                 define_reg(
                     mut ops,
                     h,
@@ -1395,7 +1562,7 @@ fn inst_ops(
                 let ir.ByValue(a) = b.args[int.widen(row.args.start)] else {
                     return Error(Unsupported(inst: k))
                 }
-                let r = operand(mut ops, h, ir.value_name(a), machine.R10)
+                let r = word_operand(mut ops, h, bl, ir.value_name(a), machine.R10)
                 ir.push(mut ops, machine.Prefetch(addr: r))
                 return Ok(())
             }
@@ -1418,8 +1585,8 @@ fn inst_ops(
                 let val = ir.value_name(av)
                 let bound = ir.value_name(ab)
                 let res = ir.value_name(b.pool[int.widen(row.results.start)])
-                let vr = operand(mut ops, h, val, machine.RAX)
-                let br = operand(mut ops, h, bound, machine.R10)
+                let vr = word_operand(mut ops, h, bl, val, machine.RAX)
+                let br = word_operand(mut ops, h, bl, bound, machine.R10)
                 ir.push(mut ops, machine.Cmp(left: vr, right: br))
                 ir.push(mut ops, machine.Branch(cond: machine.Above, to: bl.fail_mb[k]))
                 define_reg(mut ops, h, res, vr)
@@ -1530,6 +1697,7 @@ fn inst_ops(
             let takes = takes_failure(b, k)
             let mut dst: List[machine.Loc] = ir.empty_list()
             let mut src: List[machine.Loc] = ir.empty_list()
+            let mut call_canon: List[u8] = ir.empty_list()
             let mut want: List[u64] = ir.empty_list()
             let mut passed = 0u64
             for i in int.widen(row.args.start) .. ir.end(row.args) {
@@ -1541,14 +1709,17 @@ fn inst_ops(
                 passed = passed | (1u64 << int.widen(to))
                 ir.push(mut dst, machine.Reg(to))
                 ir.push(mut src, h.locs[name])
+                ir.push(mut call_canon, exit_canon(h, bl, name))
                 ir.push(mut want, name)
             }
             if let ir.Indirect(v) = row.callee {
+                let vname = ir.value_name(v)
                 ir.push(mut dst, machine.Reg(machine.RAX))
-                ir.push(mut src, h.locs[ir.value_name(v)])
+                ir.push(mut src, h.locs[vname])
+                ir.push(mut call_canon, exit_canon(h, bl, vname))
             }
             hold_wides(mut ops, h, k)
-            parallel(mut ops, take dst, take src)
+            parallel_moves_canon(mut ops, take dst, take src, [], take call_canon, false)
             if let ir.Indirect(v) = row.callee {
                 ir.push(
                     mut ops,
@@ -1645,6 +1816,7 @@ fn import_ops(
     let (_, stack) = import_words(row)
     let mut dst: List[machine.Loc] = ir.empty_list()
     let mut src: List[machine.Loc] = ir.empty_list()
+    let mut call_canon: List[u8] = ir.empty_list()
     let mut want: List[u64] = ir.empty_list()
     for i in 0u64 .. n {
         let name = match b.args[int.widen(row.args.start) + i] {
@@ -1652,16 +1824,18 @@ fn import_ops(
             ir.ByAddress(a) => ir.address_name(b, a),
         }
         let at = import_word(first + i, h.frame)
+        let c = exit_canon(h, bl, name)
         if first + i >= machine.ARGS {
-            transfer(mut ops, machine.Reg(machine.R10), h.locs[name])
+            transfer_canon(mut ops, machine.Reg(machine.R10), h.locs[name], c, false)
             transfer(mut ops, at, machine.Reg(machine.R10))
         } else {
             ir.push(mut dst, at)
             ir.push(mut src, h.locs[name])
+            ir.push(mut call_canon, c)
         }
         ir.push(mut want, name)
     }
-    parallel(mut ops, take dst, take src)
+    parallel_moves_canon(mut ops, take dst, take src, [], take call_canon, false)
     if indirect {
         ir.push(mut ops, machine.Lea(dst: machine.RDI, slot: import_buffer(stack, 0, h.frame)))
     }
@@ -1911,7 +2085,7 @@ fn term_ops(
                     machine.AboveEq
                 },
                 None => {
-                    let test = operand(mut ops, h, ir.value_name(c), machine.RAX)
+                    let test = word_operand(mut ops, h, bl, ir.value_name(c), machine.RAX)
                     ir.push(mut ops, machine.Test(test))
                     machine.NonZero
                 }
@@ -1925,11 +2099,11 @@ fn term_ops(
             }
             if r.len == 2 {
                 let v = ir.value_name(b.pool[int.widen(r.start) + 1])
-                load_expect(mut ops, machine.R11, h.locs[v], v)
+                word_load_expect(mut ops, h, bl, machine.R11, v)
             }
             if r.len >= 1 {
                 let v = ir.value_name(b.pool[int.widen(r.start)])
-                load_expect(mut ops, machine.RAX, h.locs[v], v)
+                word_load_expect(mut ops, h, bl, machine.RAX, v)
             } else {
                 ir.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
             }
@@ -1952,7 +2126,7 @@ fn term_ops(
         ir.Propagate => ir.push(mut ops, machine.Jump(to: bl.exit)),
         ir.Unreachable => ir.push(mut ops, machine.Trap),
         ir.Switch(value: x, arms: arms, otherwise: o) => {
-            load_expect(mut ops, machine.RAX, h.locs[ir.value_name(x)], ir.value_name(x))
+            word_load_expect(mut ops, h, bl, machine.RAX, ir.value_name(x))
             if let Some(set) = search_set(bl.searches, t) {
                 set_ops(set, mut ops)
                 return Ok(())
@@ -2135,6 +2309,11 @@ fn plan_noted(
         kept: bank_kept(b),
         guards: take guards,
         nonzero: take nonzero,
+        canon: if list.is_empty(h.floats) {
+            ir.empty_list()
+        } else {
+            bank_canon(b)
+        },
     )
     let mut blocks: List[machine.MBlock] = list.with_capacity(next + 1)
     let mut params: List[ir.Range] = list.with_capacity(n)
@@ -2215,14 +2394,29 @@ fn plan_noted(
         let mut dst: List[machine.Loc] = ir.empty_list()
         let mut src: List[machine.Loc] = ir.empty_list()
         let mut wide: List[bool] = ir.empty_list()
+        let mut edge_canon: List[u8] = ir.empty_list()
+        let has_floats = !list.is_empty(h.floats)
         for i in 0u64 .. int.widen(edge.args.len) {
+            let param_v = ir.param(b, target, i)
+            let arg_name = ir.value_name(b.pool[int.widen(edge.args.start) + i])
             if b.packed.len != 0 {
-                ir.push(mut wide, machine.is_wide(b, ir.param(b, target, i)))
+                ir.push(mut wide, machine.is_wide(b, param_v))
+            }
+            if has_floats {
+                let to_name = ir.value_name(param_v)
+                ir.push(
+                    mut edge_canon,
+                    if h.floats[to_name] {
+                        CANON_NONE
+                    } else {
+                        exit_canon(h, bl, arg_name)
+                    },
+                )
             }
             ir.push(mut dst, param_homes[int.widen(to.start) + i])
-            ir.push(mut src, h.locs[ir.value_name(b.pool[int.widen(edge.args.start) + i])])
+            ir.push(mut src, h.locs[arg_name])
         }
-        parallel_moves(mut ops, take dst, take src, wide, true)
+        parallel_moves_canon(mut ops, take dst, take src, wide, take edge_canon, true)
         ir.push(mut ops, machine.Jump(to: 1 + target))
         ir.push(mut blocks, machine.MBlock(kind: machine.Edge(edge: e), ops: take ops))
     }

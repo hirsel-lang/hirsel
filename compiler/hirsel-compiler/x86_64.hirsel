@@ -348,7 +348,9 @@ fn sets_flags(o: machine.Op) -> bool {
             | machine.ShiftImm(count: 1 ..= 63, ..)
             | machine.Float(..)
             | machine.FloatFlags(..)
-            | machine.Charge
+            | machine.CanonFloat(..) => true,
+        machine.FloatAt(dst: d, ..) => d < 16,
+        machine.Charge
             | machine.StepOut(..)
             | machine.TaskGuard(..)
             | machine.Call(..)
@@ -407,6 +409,11 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.FloatFlags(..)
                     | machine.MovePack(dst: machine.Reg(_), ..)
                     | machine.LoadPack(..) => true,
+                machine.Float(op: op, dst: d, left: l, ..) => if op == machine.FFromU64 && d >= 16 {
+                    l == machine.R10
+                } else {
+                    d != r10
+                },
                 machine.Move(dst: machine.Reg(d), ..)
                     | machine.Imm(dst: d, ..)
                     | machine.Literal(dst: d, ..)
@@ -415,7 +422,8 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.ArithSlot(dst: d, ..)
                     | machine.Shift(dst: d, ..)
                     | machine.ShiftImm(dst: d, ..)
-                    | machine.Float(dst: d, ..)
+                    | machine.FloatAt(dst: d, ..)
+                    | machine.CanonFloat(dst: d, ..)
                     | machine.Pack(dst: d, ..)
                     | machine.Select(dst: d, ..)
                     | machine.SetBit(dst: d, ..)
@@ -586,7 +594,9 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.Wide(..) | machine.Jump(..) => 5,
         machine.BitCount(..) => 24,
         machine.Prefetch(..) => 6,
-        machine.Float(..) => 40,
+        machine.Float(..) => 48,
+        machine.FloatAt(..) => 36,
+        machine.CanonFloat(..) => 20,
         machine.FloatFlags(..) => 20,
         machine.Cmp(..) | machine.Test(..) => 3,
         machine.ShiftImm(..) | machine.TestBit(..) => 4,
@@ -701,7 +711,20 @@ fn scalar(mut a: Asm, double: bool, opcode: u8, x: u8, y: u8) -> Result[(), Enco
     byte(mut a, modrm(3, x, y))
 }
 
+fn xorps_xmm(mut a: Asm, z: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    if z >= 8 {
+        byte(mut a, rex(false, z, z))?
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x57)?
+    byte(mut a, modrm(3, z, z))
+}
+
 fn convert(mut a: Asm, wide: bool, x: u8, r: u8) -> Result[(), EncodeFault] {
+    // Legacy SSE cvtsi2sd/ss preserves upper XMM lanes, creating a partial-register
+    // false dependency on `x`; zero `x` first via the recognized xorps idiom.
+    xorps_xmm(mut a, x)?
     start(mut a)
     byte(
         mut a,
@@ -856,28 +879,45 @@ fn float_insns(
         return xmm_move(mut a, 0x7E, wide, 0, d)
     }
     if op == machine.FFromU64 {
+        let z = if d >= 16 {
+            d - 16
+        } else {
+            0u8
+        }
+        let tmp = if d >= 16 {
+            if l == machine.R10 {
+                machine.RAX
+            } else {
+                machine.R10
+            }
+        } else {
+            d
+        }
         reg_op(mut a, 0x85, l, l)?
         let big = skip(mut a, 0x78)?
-        convert(mut a, wide, 0, l)?
+        convert(mut a, wide, z, l)?
         let done = skip(mut a, 0xEB)?
         land(mut a, big)
-        if d != l {
-            reg_op(mut a, 0x89, l, d)?
+        if tmp != l {
+            reg_op(mut a, 0x89, l, tmp)?
         }
         start(mut a)
-        byte(mut a, rex(true, 0, d))?
+        byte(mut a, rex(true, 0, tmp))?
         byte(mut a, 0xD1)?
-        byte(mut a, modrm(3, 5, d))?
+        byte(mut a, modrm(3, 5, tmp))?
         let even = skip(mut a, 0x73)?
         start(mut a)
-        byte(mut a, rex(true, 0, d))?
+        byte(mut a, rex(true, 0, tmp))?
         byte(mut a, 0x83)?
-        byte(mut a, modrm(3, 1, d))?
+        byte(mut a, modrm(3, 1, tmp))?
         byte(mut a, 1)?
         land(mut a, even)
-        convert(mut a, wide, 0, d)?
-        scalar(mut a, wide, 0x58, 0, 0)?
+        convert(mut a, wide, z, tmp)?
+        scalar(mut a, wide, 0x58, z, z)?
         land(mut a, done)
+        if d >= 16 {
+            return Ok(())
+        }
         return xmm_move(mut a, 0x7E, wide, 0, d)
     }
     // SSE overwrites its left operand. Preserve a dying right operand
@@ -963,6 +1003,258 @@ fn float_insns(
     Ok(())
 }
 
+fn float_opcode(op: machine.FloatOp) -> u8 {
+    match op {
+        machine.FAdd => 0x58,
+        machine.FSub => 0x5C,
+        machine.FMul => 0x59,
+        _ => 0x5E,
+    }
+}
+
+type NanKind =
+    NanReg(wide: bool, dst: u8)
+    | NanXmmStore(dst: u8, xmm: u8)
+    | NanMemStore(dst: u8, at: machine.Sum)
+
+type NanStub {
+    at: At,
+    kind: NanKind,
+    row: u32,
+    field: u64,
+    back: u64,
+}
+
+type U64FloatStub {
+    at: At,
+    wide: bool,
+    src: u8,
+    tmp: u8,
+    xmm: u8,
+    row: u32,
+    field: u64,
+    back: u64,
+}
+
+fn patch_stub(mut a: Asm, at: At, field: u64, row: u32) -> Result[(), EncodeFault] {
+    let target = list.len(a.bytes)
+    let Some(t): Option[i64] = int.try_narrow(target) else {
+        return Error(Reach(block: at.block))
+    }
+    let Some(next): Option[i64] = int.try_narrow(field + 4) else {
+        return Error(Reach(block: at.block))
+    }
+    let Some(bits) = rel32(t - next) else {
+        return Error(Reach(block: at.block))
+    }
+    ir.set_word_le(mut a.bytes, field, bits)
+    member.mark_row(mut a.rows, target, row)
+    Ok(())
+}
+
+fn open_nan_reg(
+    mut a: Asm,
+    at: At,
+    wide: bool,
+    dst: u8,
+    z: u8,
+    mut nans: List[NanStub],
+) -> Result[(), EncodeFault] {
+    let row = a.rows[list.len(a.rows) - 1].at
+    ucomis(mut a, wide, z, z)?
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x8A)?
+    let field = list.len(a.bytes)
+    le32(mut a, 0)?
+    let back = list.len(a.bytes)
+    ir.push(
+        mut nans,
+        NanStub(at: at, kind: NanReg(wide: wide, dst: dst), row: row, field: field, back: back),
+    )
+    Ok(())
+}
+
+fn close_nan_stub(mut a: Asm, s: NanStub) -> Result[(), EncodeFault] {
+    patch_stub(mut a, s.at, s.field, s.row)?
+    match s.kind {
+        NanReg(wide: wide, dst: d) => {
+            mov_imm(
+                mut a,
+                wide,
+                d,
+                if wide {
+                    0x7ff8000000000000
+                } else {
+                    0x7fc00000
+                },
+            )?
+        }
+        NanXmmStore(dst: d, xmm: z) => {
+            mov_imm(mut a, true, d, 0x7ff8000000000000)?
+            xmm_move(mut a, 0x6E, true, z, d)?
+        }
+        NanMemStore(dst: d, at: x) => {
+            mov_imm(mut a, true, d, 0x7ff8000000000000)?
+            store_at_op(mut a, d, x, 8)?
+        }
+    }
+    jump_back(mut a, s.back)
+}
+
+fn close_u64_float_stub(mut a: Asm, s: U64FloatStub) -> Result[(), EncodeFault] {
+    patch_stub(mut a, s.at, s.field, s.row)?
+    if s.tmp != s.src {
+        reg_op(mut a, 0x89, s.src, s.tmp)?
+    }
+    start(mut a)
+    byte(mut a, rex(true, 0, s.tmp))?
+    byte(mut a, 0xD1)?
+    byte(mut a, modrm(3, 5, s.tmp))?
+    let even = skip(mut a, 0x73)?
+    start(mut a)
+    byte(mut a, rex(true, 0, s.tmp))?
+    byte(mut a, 0x83)?
+    byte(mut a, modrm(3, 1, s.tmp))?
+    byte(mut a, 1)?
+    land(mut a, even)
+    convert(mut a, s.wide, s.xmm, s.tmp)?
+    scalar(mut a, s.wide, 0x58, s.xmm, s.xmm)?
+    jump_back(mut a, s.back)
+}
+
+fn emit_canon_float(
+    mut a: Asm,
+    at: At,
+    wide: bool,
+    dst: u8,
+    src: u8,
+    mut nans: List[NanStub],
+) -> Result[(), EncodeFault] {
+    let z = src - 16
+    xmm_move(mut a, 0x7E, wide, z, dst)?
+    open_nan_reg(mut a, at, wide, dst, z, mut nans)
+}
+
+fn emit_float_stubbed(
+    mut a: Asm,
+    at: At,
+    op: machine.FloatOp,
+    wide: bool,
+    d: u8,
+    left: u8,
+    right: u8,
+    mut nans: List[NanStub],
+    mut u64_floats: List[U64FloatStub],
+) -> Result[(), EncodeFault] {
+    if op == machine.FFromU64 {
+        let z = if d >= 16 {
+            d - 16
+        } else {
+            0u8
+        }
+        let tmp = if d >= 16 {
+            if left == machine.R10 {
+                machine.RAX
+            } else {
+                machine.R10
+            }
+        } else {
+            d
+        }
+        let row = a.rows[list.len(a.rows) - 1].at
+        reg_op(mut a, 0x85, left, left)?
+        start(mut a)
+        byte(mut a, 0x0F)?
+        byte(mut a, 0x88)?
+        let field = list.len(a.bytes)
+        le32(mut a, 0)?
+        convert(mut a, wide, z, left)?
+        let back = list.len(a.bytes)
+        ir.push(
+            mut u64_floats,
+            U64FloatStub(
+                at: at,
+                wide: wide,
+                src: left,
+                tmp: tmp,
+                xmm: z,
+                row: row,
+                field: field,
+                back: back,
+            ),
+        )
+        if d < 16 {
+            xmm_move(mut a, 0x7E, wide, 0, d)?
+        }
+        return Ok(())
+    }
+    if d >= 16
+        || op == machine.FFromI64
+        || op == machine.FEq
+        || op == machine.FLt
+        || op == machine.FLe {
+        return float_insns(mut a, op, wide, d, left, right)
+    }
+    if op == machine.FCanonical && left >= 16 {
+        return emit_canon_float(mut a, at, wide, d, left, mut nans)
+    }
+    let x = xmm_input(mut a, wide, left, 0)?
+    let y = if right == left || machine.float_operands(op) == 1 {
+        x
+    } else {
+        xmm_input(mut a, wide, right, 1)?
+    }
+    xmm_copy(mut a, 0, x)?
+    let mut out = wide
+    match op {
+        machine.FAdd => scalar(mut a, wide, 0x58, 0, y)?,
+        machine.FSub => scalar(mut a, wide, 0x5C, 0, y)?,
+        machine.FMul => scalar(mut a, wide, 0x59, 0, y)?,
+        machine.FDiv => scalar(mut a, wide, 0x5E, 0, y)?,
+        machine.FSqrt => scalar(mut a, wide, 0x51, 0, 0)?,
+        machine.FWiden => {
+            scalar(mut a, false, 0x5A, 0, 0)?
+            out = true
+        }
+        machine.FNarrow => {
+            scalar(mut a, true, 0x5A, 0, 0)?
+            out = false
+        }
+        _ => {}
+    }
+    xmm_move(mut a, 0x7E, out, 0, d)?
+    open_nan_reg(mut a, at, out, d, 0, mut nans)
+}
+
+fn emit_float_at_stubbed(
+    mut a: Asm,
+    at: At,
+    op: machine.FloatOp,
+    wide: bool,
+    d: u8,
+    left: u8,
+    x: machine.Sum,
+    mut nans: List[NanStub],
+) -> Result[(), EncodeFault] {
+    let z = if d >= 16 {
+        d - 16
+    } else {
+        0u8
+    }
+    if left >= 16 {
+        xmm_copy(mut a, z, left - 16)?
+    } else {
+        xmm_move(mut a, 0x6E, wide, z, left)?
+    }
+    sum_scalar_op(mut a, wide, float_opcode(op), z, x)?
+    if d >= 16 {
+        return Ok(())
+    }
+    xmm_move(mut a, 0x7E, wide, 0, d)?
+    open_nan_reg(mut a, at, wide, d, 0, mut nans)
+}
+
 // The bytes of one float operation and its instruction starts.
 pkg fn float_code(op: machine.FloatOp, wide: bool, d: u8, l: u8, r: u8) -> (Bytes, List[u64]) {
     let mut a = assembler(0, Cached, false)
@@ -971,12 +1263,13 @@ pkg fn float_code(op: machine.FloatOp, wide: bool, d: u8, l: u8, r: u8) -> (Byte
 }
 
 // An f64 arithmetic operation whose GPR destination is stored immediately and
-// dies at that store, so the result stays in xmm0 until stored directly.
+// dies at that store, so the result stays in an xmm register until stored directly.
 type FloatStore {
     op: machine.FloatOp,
     dst: u8,
     left: u8,
     right: u8,
+    at_src: Option[machine.Sum],
     at: machine.Sum,
     store: u64,
 }
@@ -995,14 +1288,23 @@ fn past_meta(ops: List[machine.Op], k: u64) -> u64 {
 }
 
 fn float_store(ops: List[machine.Op], j: u64) -> Option[FloatStore] {
-    let machine.Float(op: fo, wide: true, dst: d, left: l, right: r) = ops[j] else {
-        return None
+    let (fo, d, l, r, at_src): (machine.FloatOp, u8, u8, u8, Option[machine.Sum]) = match ops[j] {
+        machine.Float(op: fo, wide: true, dst: d, left: l, right: r) => {
+            if r <= machine.XMM1 || r > machine.XMM15 {
+                return None
+            }
+            (fo, d, l, r, None)
+        }
+        machine.FloatAt(op: fo, wide: true, dst: d, left: l, at: src_sum) => {
+            (fo, d, l, l, Some(src_sum))
+        }
+        _ => return None,
     }
     match fo {
         machine.FAdd | machine.FSub | machine.FMul | machine.FDiv => {}
         _ => return None,
     }
-    if d >= 16 || l <= machine.XMM1 || l > machine.XMM15 || r <= machine.XMM1 || r > machine.XMM15 {
+    if d >= 16 || l <= machine.XMM1 || l > machine.XMM15 {
         return None
     }
     let k = past_meta(ops, j + 1)
@@ -1016,7 +1318,7 @@ fn float_store(ops: List[machine.Op], j: u64) -> Option[FloatStore] {
                 || sum_regs(x) & reg_bit(d) != 0 {
                 return None
             }
-            Some(FloatStore(op: fo, dst: d, left: l, right: r, at: x, store: k))
+            Some(FloatStore(op: fo, dst: d, left: l, right: r, at_src: at_src, at: x, store: k))
         }
         machine.Field(base: base, offset: off) => {
             if off > 2147483647 || base >= 16 || base == d {
@@ -1038,7 +1340,7 @@ fn float_store(ops: List[machine.Op], j: u64) -> Option[FloatStore] {
                 shift: 0,
                 offset: int.truncate(off),
             )
-            Some(FloatStore(op: fo, dst: d, left: l, right: r, at: x, store: s_at))
+            Some(FloatStore(op: fo, dst: d, left: l, right: r, at_src: at_src, at: x, store: s_at))
         }
         _ => None,
     }
@@ -1048,21 +1350,166 @@ fn emit_float_store(
     mut a: Asm,
     ops: List[machine.Op],
     origins: List[ir.Origin],
+    at: At,
     j: u64,
     f: FloatStore,
+    live: u64,
+    mut nans: List[NanStub],
 ) -> Result[(), EncodeFault] {
-    float_insns(mut a, f.op, true, machine.XMM0, f.left, f.right)?
-    ucomis(mut a, true, 0, 0)?
-    let ordered = skip(mut a, 0x7B)?
-    mov_imm(mut a, true, f.dst, 0x7ff8000000000000)?
-    xmm_move(mut a, 0x6E, true, 0, f.dst)?
-    land(mut a, ordered)
+    let row = a.rows[list.len(a.rows) - 1].at
+    let (z, other) = if live & reg_bit(f.left) == 0 {
+        (f.left - 16, f.right)
+    } else if f.at_src == None
+        && (f.op == machine.FAdd || f.op == machine.FMul)
+        && live & reg_bit(f.right) == 0 {
+        (f.right - 16, f.left)
+    } else {
+        xmm_copy(mut a, 0, f.left - 16)?
+        (0u8, f.right)
+    }
+    match f.at_src {
+        Some(src_sum) => sum_scalar_op(mut a, true, float_opcode(f.op), z, src_sum)?,
+        None => scalar(mut a, true, float_opcode(f.op), z, other - 16)?,
+    }
+    ucomis(mut a, true, z, z)?
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x8A)?
+    let field = list.len(a.bytes)
+    le32(mut a, 0)?
+    let store_at = list.len(a.bytes)
     for m in j + 1 .. f.store {
         if let machine.Origin(inst: k) = ops[m] {
             member.mark_row(mut a.rows, list.len(a.bytes), member.inst_place(origins, k))
         }
     }
-    sum_op(mut a, (true, false, [0x0Fu8, 0xD6u8]), 0, f.at)
+    sum_op(mut a, (true, false, [0x0Fu8, 0xD6u8]), z, f.at)?
+    ir.push(
+        mut nans,
+        NanStub(
+            at: at,
+            kind: NanXmmStore(dst: f.dst, xmm: z),
+            row: row,
+            field: field,
+            back: store_at,
+        ),
+    )
+    Ok(())
+}
+
+fn canon_store(
+    ops: List[machine.Op],
+    j: u64,
+    d: u8,
+    field: Option[(u8, u32)],
+    frame: Option[u64],
+) -> Option[(machine.Sum, u64, bool)] {
+    let k = past_meta(ops, j + 1)
+    if k >= list.len(ops) {
+        return None
+    }
+    if let Some((base, off)) = field {
+        if frame != None || base >= 16 || base == d || off > 2147483647 {
+            return None
+        }
+        let machine.Store(src: s) = ops[k] else {
+            return None
+        }
+        if s != d {
+            return None
+        }
+        return Some((
+            machine.Sum(base: base, index: machine.NO_REG, shift: 0, offset: int.truncate(off)),
+            k,
+            true,
+        ))
+    }
+    if let Some(off) = frame {
+        let o: i64 = int.try_narrow(off)?
+        let disp: i32 = int.try_narrow(-8 - o)?
+        let machine.Store(src: s) = ops[k] else {
+            return None
+        }
+        if s != d {
+            return None
+        }
+        return Some((
+            machine.Sum(base: machine.RBP, index: machine.NO_REG, shift: 0, offset: disp),
+            k,
+            true,
+        ))
+    }
+    match ops[k] {
+        machine.StoreAt(src: s, at: x, width: 8) => {
+            if s != d
+                || (x.base == machine.NO_REG && x.index == machine.NO_REG)
+                || sum_regs(x) & reg_bit(d) != 0 {
+                return None
+            }
+            Some((x, k, false))
+        }
+        machine.Field(base: base, offset: off) => {
+            if base >= 16 || base == d || off > 2147483647 {
+                return None
+            }
+            let s_at = past_meta(ops, k + 1)
+            if s_at >= list.len(ops) {
+                return None
+            }
+            let machine.Store(src: s) = ops[s_at] else {
+                return None
+            }
+            if s != d {
+                return None
+            }
+            Some((
+                machine.Sum(base: base, index: machine.NO_REG, shift: 0, offset: int.truncate(off)),
+                s_at,
+                false,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn emit_canon_store(
+    mut a: Asm,
+    ops: List[machine.Op],
+    origins: List[ir.Origin],
+    at: At,
+    j: u64,
+    dst: u8,
+    src: u8,
+    at_sum: machine.Sum,
+    store_idx: u64,
+    mut nans: List[NanStub],
+) -> Result[(), EncodeFault] {
+    let z = src - 16
+    let row = a.rows[list.len(a.rows) - 1].at
+    ucomis(mut a, true, z, z)?
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x8A)?
+    let field = list.len(a.bytes)
+    le32(mut a, 0)?
+    for m in j + 1 .. store_idx {
+        if let machine.Origin(inst: k) = ops[m] {
+            member.mark_row(mut a.rows, list.len(a.bytes), member.inst_place(origins, k))
+        }
+    }
+    sum_op(mut a, (true, false, [0x0Fu8, 0xD6u8]), z, at_sum)?
+    let back = list.len(a.bytes)
+    ir.push(
+        mut nans,
+        NanStub(
+            at: at,
+            kind: NanMemStore(dst: dst, at: at_sum),
+            row: row,
+            field: field,
+            back: back,
+        ),
+    )
+    Ok(())
 }
 
 fn float_flags(mut a: Asm, wide: bool, l: u8, r: u8) -> Result[(), EncodeFault] {
@@ -1779,6 +2226,52 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             left: l,
             right: r,
         ) => float_insns(mut a, fo, w, d, l, r)?,
+        machine.FloatAt(op: fo, wide: w, dst: d, left: l, at: x) => {
+            let z = if d >= 16 {
+                d - 16
+            } else {
+                0u8
+            }
+            if l >= 16 {
+                xmm_copy(mut a, z, l - 16)?
+            } else {
+                xmm_move(mut a, 0x6E, w, z, l)?
+            }
+            sum_scalar_op(mut a, w, float_opcode(fo), z, x)?
+            if d < 16 {
+                xmm_move(mut a, 0x7E, w, 0, d)?
+                ucomis(mut a, w, 0, 0)?
+                let ordered = skip(mut a, 0x7B)?
+                mov_imm(
+                    mut a,
+                    w,
+                    d,
+                    if w {
+                        0x7ff8000000000000
+                    } else {
+                        0x7fc00000
+                    },
+                )?
+                land(mut a, ordered)
+            }
+        }
+        machine.CanonFloat(wide: w, dst: d, src: s) => {
+            let z = s - 16
+            xmm_move(mut a, 0x7E, w, z, d)?
+            ucomis(mut a, w, z, z)?
+            let ordered = skip(mut a, 0x7B)?
+            mov_imm(
+                mut a,
+                w,
+                d,
+                if w {
+                    0x7ff8000000000000
+                } else {
+                    0x7fc00000
+                },
+            )?
+            land(mut a, ordered)
+        }
         machine.FloatFlags(wide: w, left: l, right: r, ..) => float_flags(mut a, w, l, r)?,
         machine.Field(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.Cmp(left: l, right: r) => reg_op(mut a, 0x39, r, l)?,
@@ -2321,6 +2814,178 @@ fn encode_entry(
     take out
 }
 
+fn xorps_zero(mut a: Asm, x: u8) -> Result[(), EncodeFault] {
+    xorps_xmm(mut a, x - 16)
+}
+
+fn update_zero_regs(mask: u64, o: machine.Op) -> u64 {
+    match o {
+        machine.Imm(dst: d, bits: 0) if d < 16 => mask | reg_bit(d),
+        machine.Imm(dst: d, ..) if d < 16 => mask & ~reg_bit(d),
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) => if d < 16 {
+            if r < 16 && (mask & reg_bit(r)) != 0 {
+                mask | reg_bit(d)
+            } else {
+                mask & ~reg_bit(d)
+            }
+        } else {
+            mask
+        },
+        machine.Move(dst: machine.Reg(d), src: machine.Slot(_))
+            | machine.Lea(dst: d, ..)
+            | machine.Literal(dst: d, ..)
+            | machine.Load(dst: d)
+            | machine.LoadAt(dst: d, ..)
+            | machine.LoadNarrow(dst: d, ..)
+            | machine.Address(dst: d, ..)
+            | machine.SetBit(dst: d, ..)
+            | machine.Extend(dst: d, ..)
+            | machine.Select(dst: d, ..)
+            | machine.Arith(dst: d, ..)
+            | machine.ArithImm(dst: d, ..)
+            | machine.ArithSlot(dst: d, ..)
+            | machine.Shift(dst: d, ..)
+            | machine.ShiftImm(dst: d, ..) => if d < 16 {
+            mask & ~reg_bit(d)
+        } else {
+            mask
+        },
+        machine.Float(op: fo, dst: d, ..) if fo != machine.FFromU64 => if d < 16 {
+            mask & ~reg_bit(d)
+        } else {
+            mask
+        },
+        machine.FloatAt(dst: d, ..) | machine.CanonFloat(dst: d, ..) => if d < 16 {
+            mask & ~reg_bit(d)
+        } else {
+            mask
+        },
+        machine.Charge => mask & ~reg_bit(machine.R14),
+        machine.Origin(..)
+            | machine.Term
+            | machine.Expect(..)
+            | machine.Define(..)
+            | machine.Field(..)
+            | machine.Store(..)
+            | machine.StoreAt(..)
+            | machine.StoreNarrow(..)
+            | machine.StorePack(..)
+            | machine.LoadPack(..)
+            | machine.MovePack(..)
+            | machine.Move(dst: machine.Slot(_), ..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.CmpSlot(..)
+            | machine.CmpSlotImm(..)
+            | machine.CmpLiteral(..)
+            | machine.Test(..)
+            | machine.TestBit(..)
+            | machine.FloatFlags(..)
+            | machine.Branch(..)
+            | machine.Jump(..)
+            | machine.Prefetch(..) => mask,
+        _ => 0,
+    }
+}
+
+fn zero_in_masks(p: machine.Plan) -> List[u64] {
+    let n = list.len(p.blocks)
+    let mut zin: List[u64] = ir.empty_list()
+    ir.fill(mut zin, n, 0)
+    if n == 0 {
+        return zin
+    }
+    let mut need = false
+    for b in view p.blocks {
+        for o in view b.ops {
+            if let machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) = o && d >= 16 && r < 16 {
+                need = true
+                break
+            }
+        }
+        if need {
+            break
+        }
+    }
+    if !need {
+        return zin
+    }
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, n, false)
+    seen[0] = true
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 0u64 .. n {
+            if !seen[i] {
+                continue
+            }
+            let mut cur = zin[i]
+            for o in view p.blocks[i].ops {
+                match o {
+                    machine.TaskGuard(to: to, ..) => {
+                        cur = 0
+                        if to < n {
+                            if !seen[to] {
+                                seen[to] = true
+                                zin[to] = 0
+                                changed = true
+                            } else if zin[to] != 0 {
+                                zin[to] = 0
+                                changed = true
+                            }
+                        }
+                    }
+                    machine.Branch(to: to, ..) => {
+                        if to < n {
+                            let val = match p.blocks[to].kind {
+                                machine.Fail(..) => 0u64,
+                                _ => cur,
+                            }
+                            if !seen[to] {
+                                seen[to] = true
+                                zin[to] = val
+                                changed = true
+                            } else {
+                                let next = zin[to] & val
+                                if next != zin[to] {
+                                    zin[to] = next
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    machine.Jump(to: to) => {
+                        if to < n {
+                            let val = match p.blocks[to].kind {
+                                machine.Fail(..) => 0u64,
+                                _ => cur,
+                            }
+                            if !seen[to] {
+                                seen[to] = true
+                                zin[to] = val
+                                changed = true
+                            } else {
+                                let next = zin[to] & val
+                                if next != zin[to] {
+                                    zin[to] = next
+                                    changed = true
+                                }
+                            }
+                        }
+                        break
+                    }
+                    machine.Ret | machine.Trap => break,
+                    _ => {
+                        cur = update_zero_regs(cur, o)
+                    }
+                }
+            }
+        }
+    }
+    take zin
+}
+
 fn encode_entry_with(
     p: machine.Plan,
     id: u32,
@@ -2367,6 +3032,7 @@ fn encode_entry_with(
     let mut running_max = 0u64
     ir.push(mut prefix_max, 0u64)
     let heads = tight_loops(p)
+    let zero_in = zero_in_masks(p)
     let mut counts = exits.counts
     let mut overflow: List[bool] = [false, false]
     for i in 0u64 .. list.len(p.blocks) {
@@ -2402,6 +3068,8 @@ fn encode_entry_with(
     let mut refills: List[Refill] = ir.empty_list()
     let mut guards: List[GuardStub] = ir.empty_list()
     let mut neg1s: List[Neg1Stub] = ir.empty_list()
+    let mut nans: List[NanStub] = ir.empty_list()
+    let mut u64_floats: List[U64FloatStub] = ir.empty_list()
     let mut facts = SlotFacts(reads: map.new(), addressed: false)
     for i in 0u64 .. list.len(p.blocks) {
         let blk = view p.blocks[i]
@@ -2459,6 +3127,7 @@ fn encode_entry_with(
         let mut field: Option[(u8, u32)] = None
         let mut held: Option[u64] = None
         let mut zero: Option[u8] = None
+        let mut zero_regs: u64 = zero_in[i]
         let mut stored: Option[(u64, u8, u64)] = None
         let mut rem_max = prefix_max[i + 1] - prefix_max[i]
         let mut resume = 0u64
@@ -2485,6 +3154,7 @@ fn encode_entry_with(
                     copied = None
                     resume = end
                     zero = None
+                    zero_regs = 0
                     continue
                 }
             }
@@ -2497,6 +3167,7 @@ fn encode_entry_with(
                 copied = None
                 resume = j + 3
                 zero = None
+                zero_regs = 0
                 continue
             }
             if let machine.TaskGuard(
@@ -2528,6 +3199,7 @@ fn encode_entry_with(
                 copied = None
                 stored = None
                 zero = None
+                zero_regs = 0
                 continue
             }
             if frame == None && field == None {
@@ -2560,6 +3232,7 @@ fn encode_entry_with(
                         copied = None
                         stored = None
                         zero = None
+                        zero_regs = 0
                         continue
                     }
                     if let Some(found) = bmi(blk.ops, j) {
@@ -2581,6 +3254,7 @@ fn encode_entry_with(
                             stored = None
                             resume = t.end
                             zero = None
+                            zero_regs = 0
                             continue
                         }
                     }
@@ -2595,6 +3269,7 @@ fn encode_entry_with(
                         copied = None
                         resume = t.end
                         zero = None
+                        zero_regs = 0
                         continue
                     }
                 }
@@ -2605,6 +3280,7 @@ fn encode_entry_with(
                     stored = None
                     resume = fd.end
                     zero = None
+                    zero_regs = 0
                     continue
                 }
                 if let Some(c32) = checked32(blk.ops, j) {
@@ -2627,6 +3303,7 @@ fn encode_entry_with(
                     stored = None
                     resume = c32.end
                     zero = None
+                    zero_regs = 0
                     continue
                 }
                 if let Some(m) = mul_imm_pair(blk.ops, j) {
@@ -2638,6 +3315,7 @@ fn encode_entry_with(
                     stored = None
                     resume = m.end
                     zero = None
+                    zero_regs = 0
                     continue
                 }
                 if let Some((end, d)) = low_result(blk.ops, j) {
@@ -2650,19 +3328,103 @@ fn encode_entry_with(
                     copied = None
                     resume = end
                     zero = None
+                    zero_regs = 0
                     continue
                 }
                 if let Some(f) = float_store(blk.ops, j) {
                     if list.is_empty(ins) {
                         find_live_ins(p, mut ins, mut scratch)
                     }
-                    if live_at(p, ins, mut scratch.tail, i, f.store + 1) & reg_bit(f.dst) == 0 {
-                        emit_float_store(mut a, blk.ops, origins, j, f)?
+                    let live = live_at(p, ins, mut scratch.tail, i, f.store + 1)
+                    if live & reg_bit(f.dst) == 0 {
+                        emit_float_store(
+                            mut a,
+                            blk.ops,
+                            origins,
+                            At(block: i, op: j),
+                            j,
+                            f,
+                            live,
+                            mut nans,
+                        )?
                         held = None
                         copied = None
                         stored = None
                         resume = f.store + 1
                         zero = None
+                        zero_regs = 0
+                        continue
+                    }
+                }
+                if let machine.Imm(dst: r, bits: 0) = blk.ops[j] && r < 16 {
+                    let k = past_meta(blk.ops, j + 1)
+                    if k < list.len(blk.ops) {
+                        if let machine.Move(
+                            dst: machine.Reg(x),
+                            src: machine.Reg(s),
+                        ) = blk.ops[k] && x >= 16 && s == r {
+                            if list.is_empty(ins) {
+                                find_live_ins(p, mut ins, mut scratch)
+                            }
+                            if live_at(p, ins, mut scratch.tail, i, k + 1) & reg_bit(r) == 0 {
+                                for m in j + 1 .. k {
+                                    if let machine.Origin(inst: oi) = blk.ops[m] {
+                                        member.mark_row(
+                                            mut a.rows,
+                                            list.len(a.bytes),
+                                            member.inst_place(origins, oi),
+                                        )
+                                    }
+                                }
+                                xorps_zero(mut a, x)?
+                                if r == machine.R10 {
+                                    held = None
+                                }
+                                copied = None
+                                stored = None
+                                resume = k + 1
+                                zero = None
+                                zero_regs = zero_regs & ~reg_bit(r)
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            if let machine.CanonFloat(
+                wide: true,
+                dst: d,
+                src: s,
+            ) = blk.ops[j] && d < 16 && s >= 16 && s < 32 {
+                if let Some(
+                    (at_sum, store_idx, clear_addr),
+                ) = canon_store(blk.ops, j, d, field, frame) {
+                    if list.is_empty(ins) {
+                        find_live_ins(p, mut ins, mut scratch)
+                    }
+                    if live_at(p, ins, mut scratch.tail, i, store_idx + 1) & reg_bit(d) == 0 {
+                        emit_canon_store(
+                            mut a,
+                            blk.ops,
+                            origins,
+                            At(block: i, op: j),
+                            j,
+                            d,
+                            s,
+                            at_sum,
+                            store_idx,
+                            mut nans,
+                        )?
+                        if clear_addr {
+                            field = None
+                            frame = None
+                        }
+                        held = None
+                        copied = None
+                        stored = None
+                        resume = store_idx + 1
+                        zero = None
+                        zero_regs = 0
                         continue
                     }
                 }
@@ -2688,6 +3450,7 @@ fn encode_entry_with(
                     } else {
                         None
                     }
+                    zero_regs = 0
                     continue
                 }
             }
@@ -2723,6 +3486,7 @@ fn encode_entry_with(
                             stored = None
                             resume = run.end
                             zero = None
+                            zero_regs = 0
                             continue
                         }
                     }
@@ -2841,6 +3605,7 @@ fn encode_entry_with(
                         stored = None
                         resume = fused_end
                         zero = None
+                        zero_regs = 0
                         continue
                     }
                     // Exchanging the halves of one pair costs more than its four moves, and the
@@ -2854,6 +3619,7 @@ fn encode_entry_with(
                         stored = None
                         resume = pair.end
                         zero = None
+                        zero_regs = 0
                         continue
                     }
                 }
@@ -2866,6 +3632,8 @@ fn encode_entry_with(
             held = r10_after(held, blk.ops[j], frame, p.status)
             // Slot stores keep a just-zeroed register zero, and its flags.
             let was = zero
+            let was_zero_regs = zero_regs
+            zero_regs = update_zero_regs(zero_regs, blk.ops[j])
             zero = match blk.ops[j] {
                 machine.Imm(dst: d, bits: 0) => Some(d),
                 machine.Move(dst: machine.Slot(_), src: machine.Reg(_))
@@ -2903,8 +3671,19 @@ fn encode_entry_with(
                 ) if frame == None && field == None && forwards(stored, blk.ops, j, off) => {
                     copied = None
                     if let Some((_, r, _)) = stored && r != d {
-                        let move_word = machine.Move(dst: machine.Reg(d), src: machine.Reg(r))
-                        op(mut a, p, At(block: i, op: j), move_word)?
+                        if d >= 16 && r < 16 && (was_zero_regs & reg_bit(r)) != 0 {
+                            xorps_zero(mut a, d)?
+                        } else {
+                            let move_word = machine.Move(dst: machine.Reg(d), src: machine.Reg(r))
+                            op(mut a, p, At(block: i, op: j), move_word)?
+                        }
+                    }
+                    if d < 16 {
+                        if let Some(
+                            (_, r, _),
+                        ) = stored && r < 16 && (was_zero_regs & reg_bit(r)) != 0 {
+                            zero_regs = zero_regs | reg_bit(d)
+                        }
                     }
                     continue
                 }
@@ -2990,6 +3769,11 @@ fn encode_entry_with(
                 }
                 machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) => {
                     if copied == Some((r, d)) || copied == Some((d, r)) {
+                        continue
+                    }
+                    if d >= 16 && r < 16 && (was_zero_regs & reg_bit(r)) != 0 {
+                        xorps_zero(mut a, d)?
+                        copied = None
                         continue
                     }
                     copied = Some((d, r))
@@ -3083,6 +3867,31 @@ fn encode_entry_with(
                     continue
                 }
             }
+            match blk.ops[j] {
+                machine.Float(op: fo, wide: w, dst: d, left: l, right: r) => {
+                    emit_float_stubbed(
+                        mut a,
+                        At(block: i, op: j),
+                        fo,
+                        w,
+                        d,
+                        l,
+                        r,
+                        mut nans,
+                        mut u64_floats,
+                    )?
+                    continue
+                }
+                machine.FloatAt(op: fo, wide: w, dst: d, left: l, at: x) => {
+                    emit_float_at_stubbed(mut a, At(block: i, op: j), fo, w, d, l, x, mut nans)?
+                    continue
+                }
+                machine.CanonFloat(wide: w, dst: d, src: s) => {
+                    emit_canon_float(mut a, At(block: i, op: j), w, d, s, mut nans)?
+                    continue
+                }
+                _ => {}
+            }
             op(mut a, p, At(block: i, op: j), blk.ops[j])?
         }
         if frame != None || field != None {
@@ -3099,7 +3908,16 @@ fn encode_entry_with(
     for s in neg1s {
         close_neg1_stub(mut a, p, s)?
     }
-    if !list.is_empty(guards) || !list.is_empty(neg1s) {
+    for s in nans {
+        close_nan_stub(mut a, s)?
+    }
+    for s in u64_floats {
+        close_u64_float_stub(mut a, s)?
+    }
+    if !list.is_empty(guards)
+        || !list.is_empty(neg1s)
+        || !list.is_empty(nans)
+        || !list.is_empty(u64_floats) {
         member.mark_row(mut a.rows, list.len(a.bytes), tail_row)
     }
     for i in 0u64 .. 2 {
