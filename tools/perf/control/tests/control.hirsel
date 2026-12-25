@@ -404,18 +404,29 @@ fn failed_or_empty_nights_never_advance_base() -> Result[(), String] {
         [nightly.close(h, card(2u64, 2u64, list.new(), list.new()), Some("a row failed"))],
     )?
     assert(nightly.base(s) == Some("c1"))
-    // A judged night advances BASE even when it regressed, and its record names the series.
+    // A judged night with unacknowledged regressions closes as REGRESSED, names the series,
+    // and refuses to advance BASE so regressions are not silently erased on the next night.
     let fourth = third + 86400u64
     let Fly(k) = nightly.decide(s, fourth, "c2", false, rows) else {
         return Error("a head after a failed night did not fly")
     }
     let closing = nightly.close(k, card(2u64, 2u64, list.new(), ["awfy/bounce/instructions"]), None)
-    assert(closing[2u64] == nightly.COMPLETE)
+    assert(closing[2u64] == nightly.REGRESSED)
     assert(string.contains(closing[5u64], "awfy/bounce/instructions"))
     apply(mut s, [closing])?
-    assert(nightly.base(s) == Some("c2"))
+    assert(nightly.base(s) == Some("c1"))
+    // A clean judged night advances BASE.
+    let fifth = fourth + 86400u64
+    let Fly(clean) = nightly.decide(s, fifth, "c3", false, rows) else {
+        return Error("a head after a regressed night did not fly")
+    }
+    assert(clean.base == "c1")
+    let closed_clean = nightly.close(clean, card(2u64, 2u64, list.new(), list.new()), None)
+    assert(closed_clean[2u64] == nightly.COMPLETE)
+    apply(mut s, [closed_clean])?
+    assert(nightly.base(s) == Some("c3"))
     // Past the last lease start nothing new begins.
-    match nightly.decide(s, NOW + 5u64 * 86400u64 + nightly.LAST_START_S, "c3", false, rows) {
+    match nightly.decide(s, NOW + 6u64 * 86400u64 + nightly.LAST_START_S, "c4", false, rows) {
         Closed(_) => (),
         _ => return Error("a night began after the last lease start"),
     }
@@ -480,6 +491,8 @@ fn an_unacknowledged_generation_is_replayed_and_alerts_wait_for_acknowledgement(
     )
     let p = publish.page(i)
     assert(p.through == 1u64)
+    // alerts.json MUST include the unacknowledged alert (never self-filtered by through=max(id)).
+    assert(string.contains(p.alerts, "\"id\":1,\"incident\":1,\"transition\":\"opened\""))
     // Until the page record lands the same generation is next again.
     assert(publish.next_generation(s) == 1u64)
     let ack = publish.acknowledge(s, p, NOW)
@@ -988,5 +1001,387 @@ fn comparable_series_labels_separate_hosts_methods_and_engines() -> Result[(), S
     assert(list.contains(labels, "host box-1 method m1 engine go"))
     assert(list.contains(labels, "host box-2 method m1 engine hirsel"))
     assert(list.contains(labels, "host box-1 method m2 engine hirsel"))
+    Ok(())
+}
+
+fn seed_ledger(mut s: ledger.fold.State) -> Result[(), String] {
+    let d = "1111111111111111111111111111111111111111111111111111111111111111"
+    apply(
+        mut s,
+        [
+            ["catalog", "cat1", clone(d)],
+            ["ticket", "t1", "runner", "cat1", clone(d), "2026-03-01T00:00:00Z"],
+            ["scope", "store", "s", "i9", "1", "0", ""],
+        ],
+    )
+}
+
+fn record_sample(
+    mut s: ledger.fold.State,
+    seq: u64,
+    commit: String,
+    row_id: String,
+    metric: String,
+    unit: String,
+    val: String,
+    at: String,
+) -> Result[(), String] {
+    let d = "1111111111111111111111111111111111111111111111111111111111111111"
+    let aid = "a\(seq)"
+    let eid = "\(aid)-s"
+    let fid = "\(aid)-f"
+    apply(
+        mut s,
+        [
+            [
+                "select",
+                clone(aid),
+                "t1",
+                "store",
+                "s",
+                clone(commit),
+                "cat1",
+                "perf",
+                "ordinary",
+                "i9",
+                "",
+                "0",
+                "head",
+                clone(at),
+                "=1",
+                "", "\(seq)",
+            ],
+            ["event", clone(eid), clone(aid), "sample", clone(d), "runner", "t1", clone(at)],
+            [
+                "sample",
+                clone(eid),
+                clone(row_id),
+                "hirsel",
+                "",
+                "ok",
+                "",
+                "box-1",
+                "head", "=\(at)",
+                clone(at),
+                "ev",
+                "m1",
+                clone(metric),
+                clone(unit),
+                clone(val),
+            ],
+            ["publish", clone(aid), clone(row_id), "hirsel", "", "1"],
+            ["event", clone(fid), clone(aid), "finish", clone(d), "runner", "t1", clone(at)],
+            ["finish", clone(fid), clone(at), "ok", "", clone(eid)],
+        ],
+    )
+}
+
+fn admit_series(
+    mut s: ledger.fold.State,
+    row_id: String,
+    metric: String,
+    spread_ppm: u64,
+    bound_ppm: Option[u64],
+) {
+    let k = qualify.series(row_id, metric, "box-1", "hirsel")
+    map.insert(
+        mut s.admissions,
+        clone(k),
+        ledger.fold.Admitted(
+            series: k,
+            method: "m1",
+            spread_ppm: spread_ppm,
+            bound_ppm: bound_ppm,
+            at: "2026-03-01T00:00:00Z",
+            attempts: ["w1", "w2", "w3"],
+        ),
+    )
+}
+
+/// Class-level proof #1: synthetic regression + unresolved ledger alert + synthetic health failure
+/// end-to-end through `publish.input` -> `publish.page` -> `alerts.json` serialization must emit
+/// a non-empty `alerts` array containing every regression and health failure (preventing any
+/// `through = max(id)` self-filtering bug).
+@test
+fn publish_alerts_json_emits_regression_ledger_and_health_failure_end_to_end() -> Result[
+    (),
+    String,
+] {
+    let mut s = ledger.fold.empty()
+    seed_ledger(mut s)?
+    let mut row = placed("store/a", "i9")
+    row
+        .metrics = [
+        model.wire.MetricDecl(
+            name: "wall_ns",
+            unit: Nanoseconds,
+            direction: Cost,
+            domain: Integer,
+            zero: false,
+            aggregation: Median,
+            required: true,
+            peers: list.new(),
+        ),
+    ]
+    let at = publish.stamp(NOW - 300u64)
+    record_sample(mut s, 1u64, "c1", "store/a", "wall_ns", "ns", "10000", clone(at))?
+    record_sample(mut s, 2u64, "c2", "store/a", "wall_ns", "ns", "12500", clone(at))?
+    admit_series(mut s, "store/a", "wall_ns", 200u64, Some(30000u64))
+    let day = nightly.day_of(NOW)
+    apply(
+        mut s,
+        [
+            nightly.record(day - 1u64, nightly.REBASED, "c1", "c1", "base"),
+            nightly.record(day, nightly.FAILED, "c1", "c2", "kit timed out"),
+            ["open", "1", "regression", "store/a/wall_ns", clone(at), "", "", ""],
+            ["alert", "1", "1", "opened", clone(at), "store/a/wall_ns +25%"],
+        ],
+    )?
+    let service = publish.Service(
+        tick_exit: Some(NOW - 10u64),
+        units: [
+            board.health.Unit(
+                name: "hirsel-perf-nightly.service",
+                failed: Some(string.from("status=75/TEMPFAIL")),
+            ),
+        ],
+    )
+    let i = publish.input(s, [row], map.new(), list.new(), service, 1u64, NOW)
+    let p = publish.page(i)
+    assert(!p.healthy)
+    assert(p.through == 1u64)
+    let parsed_count = region g {
+        match std.json.parse(g, p.alerts) {
+            Ok(root) => match std.json.array_field(root, "alerts") {
+                Ok(arr) => option.unwrap_or(std.json.array_len(arr), 0u64),
+                Error(_) => 0u64,
+            },
+            Error(_) => 0u64,
+        }
+    }
+    assert(parsed_count >= 4u64)
+    assert(string.contains(p.alerts, "\"through\":1"))
+    assert(string.contains(p.alerts, "\"id\":1,\"incident\":1,\"transition\":\"opened\""))
+    assert(string.contains(p.alerts, "\"transition\":\"regression\""))
+    assert(string.contains(p.alerts, "store/a/wall_ns"))
+    assert(string.contains(p.alerts, "\"transition\":\"health:failed-night\""))
+    assert(string.contains(p.alerts, "\"transition\":\"health:unit\""))
+    Ok(())
+}
+
+/// Class-level proof #2: gradual +2%/commit drift stays inside a 3% single-step bound on every
+/// individual commit, yet `model.verdict.creep` wired into `nightly.card` and `publish.page`
+/// detects the cumulative drift, blocks `BASE` advancement, and emits a creep alert.
+@test
+fn gradual_multi_commit_drift_triggers_creep_verdict_and_blocks_base_advance() -> Result[
+    (),
+    String,
+] {
+    let mut s = ledger.fold.empty()
+    seed_ledger(mut s)?
+    let mut row = placed("store/a", "i9")
+    row
+        .metrics = [
+        model.wire.MetricDecl(
+            name: "wall_ns",
+            unit: Nanoseconds,
+            direction: Cost,
+            domain: Integer,
+            zero: false,
+            aggregation: Median,
+            required: true,
+            peers: list.new(),
+        ),
+    ]
+    let rows: List[model.catalog.Row] = [row]
+    let day0 = nightly.day_of(NOW) - 2u64
+    let at0 = publish.stamp(NOW - 2u64 * 86400u64)
+    let at1 = publish.stamp(NOW - 86400u64)
+    let at2 = publish.stamp(NOW - 300u64)
+    // +2% per commit: 10000 -> 10200 (+2.0%) -> 10404 (+2.0%, cumulative +4.04% > 3.0% bound).
+    record_sample(mut s, 1u64, "c0", "store/a", "wall_ns", "ns", "10000", at0)?
+    record_sample(mut s, 2u64, "c1", "store/a", "wall_ns", "ns", "10200", at1)?
+    record_sample(mut s, 3u64, "c2", "store/a", "wall_ns", "ns", "10404", at2)?
+    admit_series(mut s, "store/a", "wall_ns", 200u64, Some(30000u64))
+    apply(
+        mut s,
+        [
+            nightly.record(day0, nightly.REBASED, "c0", "c0", "base"),
+            nightly.record(day0 + 1u64, nightly.COMPLETE, "c0", "c1", "day 1 held (+2%)"),
+        ],
+    )?
+    // Confirm single-step judge alone misses the +2% step c1 -> c2.
+    let single = series.diff(rows, s.admissions, series.at(s, "c1"), series.at(s, "c2"))
+    assert(list.len(single) == 1u64 && single[0u64].standing == Held)
+    // Live nightly scoring wires `creep()` and catches the +4.04% cumulative drift.
+    let f = nightly.Flight(
+        day: day0 + 2u64,
+        base: "c1",
+        head: "c2",
+        rebase: false,
+        prep_left: 3600u64,
+        lease_left: 3600u64,
+        end_left: 3600u64,
+        rows: ["store/a"],
+    )
+    let (card, ds) = nightly.card(s, rows, f, ["store/a"])
+    assert(card.regressed == ["store/a/wall_ns"])
+    assert(list.len(ds) == 1u64)
+    let crept = match ds[0u64].standing {
+        Crept(why) => string.contains(why, "2 nights"),
+        _ => false,
+    }
+    assert(crept)
+    // Closing the regressed flight refuses to advance BASE from c1 to c2.
+    let closing = nightly.close(f, card, None)
+    assert(closing[2u64] == nightly.REGRESSED)
+    apply(mut s, [closing])?
+    assert(nightly.base(s) == Some("c1"))
+    // Publishing surfaces the creep verdict on the board and emits a creep alert in alerts.json.
+    let service = publish.Service(tick_exit: Some(NOW - 10u64), units: list.new())
+    let p = publish.page(publish.input(s, rows, map.new(), list.new(), service, 1u64, NOW))
+    assert(string.contains(p.board, "regressed (creep: 2 nights"))
+    assert(string.contains(p.alerts, "\"transition\":\"creep\""))
+    assert(string.contains(p.alerts, "store/a/wall_ns"))
+    Ok(())
+}
+
+/// Class-level proof #3: a nightly card with non-empty `regressed` refuses to advance `BASE`
+/// to `head` (both ordinary flights and rebases).
+@test
+fn nightly_refuses_to_advance_base_across_unacknowledged_regressions() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    let day = nightly.day_of(NOW)
+    apply(mut s, [nightly.record(day - 1u64, nightly.REBASED, "c1", "c1", "initial base")])?
+    assert(nightly.base(s) == Some("c1"))
+    for rebase in [false, true] {
+        let f = nightly.Flight(
+            day: day,
+            base: "c1",
+            head: "c2",
+            rebase: rebase,
+            prep_left: 3600u64,
+            lease_left: 3600u64,
+            end_left: 3600u64,
+            rows: ["store/a"],
+        )
+        let closing = nightly.close(f, card(3u64, 3u64, list.new(), ["store/a/instructions"]), None)
+        assert(closing[2u64] == nightly.REGRESSED)
+        let mut next = clone(s)
+        apply(mut next, [closing])?
+        assert(nightly.base(next) == Some("c1"))
+        assert(nightly.judged_against(next, "c2") == Some("c1"))
+    }
+    Ok(())
+}
+
+/// Class-level proof #4: bimodal `PeakRss` samples (2 low + 1 high spike) are aggregated by
+/// maximum so spikes are caught rather than discarded by `min`, AND exact `0 vs 0` counters
+/// are judged `Held` (unchanged) rather than misclassified as `Noisy`.
+@test
+fn bimodal_peak_rss_spike_is_not_discarded_and_zero_vs_zero_is_not_noisy() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    seed_ledger(mut s)?
+    let mut row = placed("store/a", "i9")
+    row
+        .metrics = [
+        model.wire.MetricDecl(
+            name: "peak_rss_bytes",
+            unit: ByteCount,
+            direction: Cost,
+            domain: Integer,
+            zero: false,
+            aggregation: Maximum,
+            required: true,
+            peers: list.new(),
+        ),
+        model.wire.MetricDecl(
+            name: "rechecked_no_saved_revision",
+            unit: Count,
+            direction: Cost,
+            domain: Integer,
+            zero: true,
+            aggregation: Total,
+            required: true,
+            peers: list.new(),
+        ),
+    ]
+    let rows: List[model.catalog.Row] = [row]
+    let at = publish.stamp(NOW - 300u64)
+    // Base RSS: 3 steady low samples (1,000,000 B). Head RSS: 2 low + 1 high +80% spike (1,800,000 B).
+    record_sample(mut s, 1u64, "c1", "store/a", "peak_rss_bytes", "bytes", "1000000", clone(at))?
+    record_sample(mut s, 2u64, "c1", "store/a", "peak_rss_bytes", "bytes", "1000000", clone(at))?
+    record_sample(mut s, 3u64, "c1", "store/a", "peak_rss_bytes", "bytes", "1000000", clone(at))?
+    record_sample(mut s, 4u64, "c2", "store/a", "peak_rss_bytes", "bytes", "1000000", clone(at))?
+    record_sample(mut s, 5u64, "c2", "store/a", "peak_rss_bytes", "bytes", "1000000", clone(at))?
+    record_sample(mut s, 6u64, "c2", "store/a", "peak_rss_bytes", "bytes", "1800000", clone(at))?
+    // Exact 0 vs 0 counter on both steady-zero admitted and uncalibrated exact-zero integer counter.
+    record_sample(
+        mut s,
+        7u64,
+        "c1",
+        "store/a",
+        "rechecked_no_saved_revision",
+        "count",
+        "0",
+        clone(at),
+    )?
+    record_sample(
+        mut s,
+        8u64,
+        "c2",
+        "store/a",
+        "rechecked_no_saved_revision",
+        "count",
+        "0",
+        clone(at),
+    )?
+    record_sample(
+        mut s,
+        9u64,
+        "c3",
+        "store/a",
+        "rechecked_no_saved_revision",
+        "count",
+        "5",
+        clone(at),
+    )?
+    admit_series(mut s, "store/a", "peak_rss_bytes", 10000u64, Some(30000u64))
+    admit_series(mut s, "store/a", "rechecked_no_saved_revision", qualify.ZEROS, None)
+    let base_pts = series.at(s, "c1")
+    let head_pts = series.at(s, "c2")
+    let ds = series.diff(rows, s.admissions, base_pts, head_pts)
+    let mut saw_rss = false
+    let mut saw_zero = false
+    for dl in ds {
+        if dl.name == "store/a/peak_rss_bytes" {
+            saw_rss = true
+            assert(dl.head == Some("1800000"))
+            assert(dl.standing == Regressed)
+        }
+        if dl.name == "store/a/rechecked_no_saved_revision" {
+            saw_zero = true
+            assert(dl.standing == Held)
+            assert(dl.limit_ppm == Some(0u64))
+        }
+    }
+    assert(saw_rss && saw_zero)
+    // Verify pick() is Highest for PeakRss.
+    for (_, p) in head_pts {
+        if p.metric == "peak_rss_bytes" {
+            assert(series.pick(rows, p) == Highest)
+            assert(series.value(rows, p) == Some("1800000"))
+        }
+    }
+    // Verify 0 -> 5 on steady-zero still catches regression.
+    let rise = series.diff(rows, s.admissions, base_pts, series.at(s, "c3"))
+    let mut saw_rise = false
+    for dl in rise {
+        if dl.name == "store/a/rechecked_no_saved_revision" {
+            saw_rise = true
+            assert(dl.standing == Regressed)
+        }
+    }
+    assert(saw_rise)
     Ok(())
 }

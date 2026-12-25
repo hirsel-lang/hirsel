@@ -2,12 +2,11 @@
 // scorecard and the board share. Cells join one series only when row, metric, method, host,
 // engine and arm all match (ledger.history.series_key). A point is every accepted sample of
 // a series at one commit, judged on its median, so one outlier among three samples cannot
-// move it; a peak RSS is judged on its minimum, because the same image lands in one of several
-// resident modes from run to run and only the lowest is the image's own cost; a share of
-// attempts that went wrong is judged on its maximum, because a failure in one sample is a
-// failure. A series is gated by its admitted A/A bound alone. One never calibrated under its
-// method on its host, or found too noisy, is compared and shown with the reason, and gates in
-// neither direction.
+// move it; a peak RSS is judged on its maximum, so bimodal RSS spikes are caught rather than
+// discarded; a share of attempts that went wrong is judged on its maximum, because a failure
+// in one sample is a failure. A series is gated by its admitted A/A bound alone. One never
+// calibrated under its method on its host, or found too noisy, is compared and shown with the
+// reason, and gates in neither direction.
 
 pub type Point: key {
     series: String,
@@ -119,9 +118,10 @@ pub fn median(values: List[String]) -> Option[String] {
 /// Which of a point's samples it is judged and shown on.
 pub type Pick: key = Lowest | Middle | Highest
 
-/// The sample that stands for a point: the lowest peak RSS, the highest share of attempts that
-/// went wrong (suites.table.share), else the median. The share is told by its name, as a
-/// declaration of its own would change the method and so restart every series of the row.
+/// The sample that stands for a point: the highest peak RSS (catching bimodal RSS spikes),
+/// the highest share of attempts that went wrong (suites.table.share), else the median. The
+/// share is told by its name, as a declaration of its own would change the method and so
+/// restart every series of the row.
 pub fn pick(rows: List[model.catalog.Row], p: Point) -> Pick {
     let Some(r) = row_of(rows, p.row) else {
         return Middle
@@ -130,7 +130,7 @@ pub fn pick(rows: List[model.catalog.Row], p: Point) -> Pick {
         return Middle
     }
     if qualify.class_of(d) == PeakRss {
-        return Lowest
+        return Highest
     }
     let share = string.ends_with(d.name, "_rate") || string.ends_with(d.name, "_share")
     if share && d.zero && d.unit == Ratio && d.direction == Cost {
@@ -190,6 +190,7 @@ pub type Standing: key =
     | Missed(String)
     | Improved
     | Regressed
+    | Crept(String)
     | Noisy(String)
     | Ungated(String)
     | Unscored(String)
@@ -259,7 +260,10 @@ pub fn limit(
     }
     match gate(admissions, p) {
         Ok(ppm) => Some(ppm),
-        Error(_) if got == Some(Regressed) => Some(0u64),
+        Error(
+            _,
+        ) if got == Some(Regressed)
+            || (got == Some(Held) && always_zero(admissions, p)) => Some(0u64),
         Error(_) => None,
     }
 }
@@ -332,6 +336,11 @@ pub fn judge(
         return Ungated(string.from(SHOWN))
     }
     if x == 0u64 && y == 0u64 {
+        if result.is_ok(gate(admissions, h))
+            || always_zero(admissions, h)
+            || (d.zero && d.domain == Integer) {
+            return Held
+        }
         return Noisy(string.from("both sides read zero, which cannot show a change"))
     }
     let bound = match gate(admissions, h) {
@@ -449,29 +458,185 @@ pub fn counts_text(c: Counts) -> String {
     "declared \(c.declared), executed \(c.executed), valid \(c.valid), comparable \(c.comparable), gated \(c.gated)"
 }
 
-/// Counts over `declared` rows: `executed` names the rows that were attempted. Points of
-/// rows outside the declared set never count.
-pub fn count(
+/// One scored night in day order, used to evaluate multi-night cumulative drift via
+/// `model.verdict.creep`.
+pub type ScoredNight: key {
+    day: u64,
+    base: String,
+    head: String,
+    rebased: bool
+}
+
+/// Precomputed per-commit point maps for creep evaluation over a sequence of scored nights.
+pub type CreepContext {
+    nights: List[ScoredNight],
+    commits: Map[String, Map[String, Point]]
+}
+
+fn parse_positive(s: String) -> Option[f64] {
+    match std.float.parse64(s) {
+        Ok(x) if std.float.is_finite(x) && x > 0.0 => Some(x),
+        _ => None,
+    }
+}
+
+fn short_sha(s: String) -> String {
+    if string.byte_len(s) > 10u64 {
+        string.from(string.slice(s, 0u64, 10u64))
+    } else {
+        clone(s)
+    }
+}
+
+/// Human summary of a detected `model.verdict.Creep`.
+pub fn creep_summary(c: model.verdict.Creep) -> String {
+    let mut pct = string.new()
+    std.float.push_fixed64(mut pct, c.cumulative * 100.0, 2u64)
+    "\(c.nights) nights, +\(pct)% (\(short_sha(c.start))..\(short_sha(c.end)))"
+}
+
+/// Builds a `CreepContext` by indexing accepted cells for all commits referenced by `nights`
+/// in a single pass over the ledger.
+pub fn creep_context(s: ledger.fold.State, nights: List[ScoredNight]) -> CreepContext {
+    let mut commits: Map[String, Map[String, Point]] = map.new()
+    if list.len(nights) < model.verdict.CREEP_MIN_NIGHTS {
+        return CreepContext(nights: clone(nights), commits: commits)
+    }
+    let mut needed: Map[String, bool] = map.new()
+    for x in nights {
+        if !x.rebased && x.base != x.head {
+            map.insert(mut needed, clone(x.base), true)
+            map.insert(mut needed, clone(x.head), true)
+        }
+    }
+    if map.is_empty(needed) {
+        return CreepContext(nights: clone(nights), commits: commits)
+    }
+    let mut grouped: Map[String, List[ledger.history.Cell]] = map.new()
+    for c in ledger.history.accepted(s) {
+        if !map.contains(needed, c.commit) {
+            continue
+        }
+        let mut xs = match map.get(grouped, c.commit) {
+            Some(found) => clone(found),
+            None => list.new(),
+        }
+        list.push(mut xs, clone(c))
+        map.insert(mut grouped, clone(c.commit), take xs)
+    }
+    for (commit, xs) in grouped {
+        map.insert(mut commits, clone(commit), points(xs))
+    }
+    CreepContext(nights: clone(nights), commits: take commits)
+}
+
+/// Evaluates `model.verdict.creep` for `p` over the contiguous comparable suffix of scored
+/// nights ending at `p.commit`.
+pub fn creep_for(
     rows: List[model.catalog.Row],
     admissions: Map[String, ledger.fold.Admitted],
+    ctx: CreepContext,
+    p: Point,
+) -> Option[model.verdict.Creep] {
+    let r = row_of(rows, p.row)?
+    if r.disposition != Scheduled {
+        return None
+    }
+    let d = model.wire.find_decl(r.metrics, p.metric)?
+    if d.direction == Ruled {
+        return None
+    }
+    let Ok(bound_ppm) = gate(admissions, p) else {
+        return None
+    }
+    let a = map.get(admissions, key(p))?
+    if a.spread_ppm >= qualify.ZEROS {
+        return None
+    }
+    let mut end_idx: Option[u64] = None
+    for i in 0u64 .. list.len(ctx.nights) {
+        if ctx.nights[i].head == p.commit {
+            end_idx = Some(i)
+        }
+    }
+    let idx = end_idx?
+    let lo = if idx + 1u64 > model.verdict.CREEP_MAX_NIGHTS {
+        idx + 1u64 - model.verdict.CREEP_MAX_NIGHTS
+    } else {
+        0u64
+    }
+    if idx - lo + 1u64 < model.verdict.CREEP_MIN_NIGHTS {
+        return None
+    }
+    let spread_num: f64 = float.from_int(a.spread_ppm)
+    let ppm_f: f64 = float.from_int(model.policy.PPM)
+    let spread = spread_num / ppm_f
+    let admission_id = "\(a.method):\(a.spread_ppm):\(a.at)"
+    let mut nps: List[model.verdict.NightPoint] = list.new()
+    for i in lo ..= idx {
+        let n = ctx.nights[i]
+        let descends = if i == lo {
+            true
+        } else {
+            n.base == ctx.nights[i - 1u64].head
+        }
+        let delta: Option[f64] = if n.rebased || n.base == n.head {
+            None
+        } else {
+            let b_val = match map.get(ctx.commits, n.base) {
+                Some(m) => match map.get(m, p.series) {
+                    Some(bp) => match value(rows, bp) {
+                        Some(v) => parse_positive(v),
+                        None => None,
+                    },
+                    None => None,
+                },
+                None => None,
+            }
+            let h_val = match map.get(ctx.commits, n.head) {
+                Some(m) => match map.get(m, p.series) {
+                    Some(hp) => match value(rows, hp) {
+                        Some(v) => parse_positive(v),
+                        None => None,
+                    },
+                    None => None,
+                },
+                None => None,
+            }
+            match (b_val, h_val) {
+                (Some(bv), Some(hv)) => match d.direction {
+                    Cost => Some(float.log1p((hv - bv) / bv)),
+                    Rate => Some(float.log1p((bv - hv) / hv)),
+                    Ruled => None,
+                },
+                _ => None,
+            }
+        }
+        list.push(
+            mut nps,
+            model.verdict.NightPoint(
+                day: n.day,
+                head: clone(n.head),
+                host: clone(p.host_id),
+                environment: string.new(),
+                method: clone(p.method),
+                admission: clone(admission_id),
+                delta: delta,
+                spread: spread,
+                rebased: n.rebased,
+                descends: descends,
+            ),
+        )
+    }
+    model.verdict.creep(nps, bound_ppm)
+}
+
+fn count_deltas(
+    rows: List[model.catalog.Row],
     declared_rows: List[String],
     executed_rows: List[String],
-    base: Map[String, Point],
-    head: Map[String, Point],
-) -> (Counts, List[Delta]) {
-    let mut b: Map[String, Point] = map.new()
-    for (k, p) in base {
-        if list.contains(declared_rows, p.row) {
-            map.insert(mut b, clone(k), clone(p))
-        }
-    }
-    let mut h: Map[String, Point] = map.new()
-    for (k, p) in head {
-        if list.contains(declared_rows, p.row) {
-            map.insert(mut h, clone(k), clone(p))
-        }
-    }
-    let ds = diff(rows, admissions, b, h)
+    ds: List[Delta],
+) -> Counts {
     let mut c = Counts(
         declared: 0u64,
         executed: 0u64,
@@ -508,7 +673,7 @@ pub fn count(
                     Noisy(_) | Ungated(_) => {
                         comparable = true
                     },
-                    Regressed | Missed(_) => {
+                    Regressed | Crept(_) | Missed(_) => {
                         comparable = true
                         gated = true
                         regressed = true
@@ -536,7 +701,72 @@ pub fn count(
             }
         }
     }
-    (c, ds)
+    c
+}
+
+/// Counts over `declared` rows: `executed` names the rows that were attempted. Points of
+/// rows outside the declared set never count.
+pub fn count(
+    rows: List[model.catalog.Row],
+    admissions: Map[String, ledger.fold.Admitted],
+    declared_rows: List[String],
+    executed_rows: List[String],
+    base: Map[String, Point],
+    head: Map[String, Point],
+) -> (Counts, List[Delta]) {
+    let mut b: Map[String, Point] = map.new()
+    for (k, p) in base {
+        if list.contains(declared_rows, p.row) {
+            map.insert(mut b, clone(k), clone(p))
+        }
+    }
+    let mut h: Map[String, Point] = map.new()
+    for (k, p) in head {
+        if list.contains(declared_rows, p.row) {
+            map.insert(mut h, clone(k), clone(p))
+        }
+    }
+    let ds = diff(rows, admissions, b, h)
+    (count_deltas(rows, declared_rows, executed_rows, ds), ds)
+}
+
+/// Like `count`, and upgrades any single-step `Held` delta whose multi-night history triggers
+/// `model.verdict.creep` to `Crept(...)` so gradual drift is counted as a regression.
+pub fn count_with_creep(
+    s: ledger.fold.State,
+    rows: List[model.catalog.Row],
+    admissions: Map[String, ledger.fold.Admitted],
+    declared_rows: List[String],
+    executed_rows: List[String],
+    base: Map[String, Point],
+    head: Map[String, Point],
+    nights: List[ScoredNight],
+) -> (Counts, List[Delta]) {
+    let mut b: Map[String, Point] = map.new()
+    for (k, p) in base {
+        if list.contains(declared_rows, p.row) {
+            map.insert(mut b, clone(k), clone(p))
+        }
+    }
+    let mut h: Map[String, Point] = map.new()
+    for (k, p) in head {
+        if list.contains(declared_rows, p.row) {
+            map.insert(mut h, clone(k), clone(p))
+        }
+    }
+    let mut ds = diff(rows, admissions, b, h)
+    let ctx = creep_context(s, nights)
+    for i in 0u64 .. list.len(ds) {
+        if ds[i].standing != Held {
+            continue
+        }
+        if let Some(hp) = map.get(h, ds[i].series) {
+            if let Some(c) = creep_for(rows, admissions, ctx, hp) {
+                ds[i].standing = Crept(creep_summary(c))
+            }
+        }
+    }
+    (count_deltas(rows, declared_rows, executed_rows, ds), ds)
 }
 
 /// The declared rows with an attempt at `commit` on their own route, shard and host class
