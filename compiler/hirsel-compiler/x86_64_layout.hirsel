@@ -316,12 +316,16 @@ fn follow_branches(mut p: machine.Plan) {
 }
 
 type LookupExit {
+    block: u64,
     at: u64,
     src: u8,
-    dst: u8,
-    to: Option[u64],
-    table: direct.ResultTable,
+    table: ExitTable,
 }
+
+// A table of results, which all go on alike, or of the blocks a value less `low` goes on to.
+type ExitTable =
+    Results(dst: u8, to: Option[u64], values: direct.ResultTable)
+    | Jumps(low: u64, span: u64, other: u64, to: List[u64])
 
 // Check the final allocated arms too. In particular a moved save or restore
 // must never disappear when bypassing an arm.
@@ -347,18 +351,37 @@ fn arm_result(ops: List[machine.Op]) -> Option[(u8, Option[u64])] {
     None
 }
 
-fn table_exit(b: ir.Body, p: machine.Plan, t: u64) -> Option[LookupExit] {
+// The block that holds the end of body block `t`, which may have joined the one that ran on
+// into it.
+fn end_block(b: ir.Body, p: machine.Plan, t: u64) -> Option[u64] {
+    let mut at = t
+    for _ in 0u64 .. list.len(b.blocks) {
+        if !list.is_empty(p.blocks[p.body[at]].ops) {
+            return Some(p.body[at])
+        }
+        let mut from: Option[u64] = None
+        for i in 0u64 .. list.len(b.blocks) {
+            if let ir.Jump(e) = b.blocks[i].term {
+                if int.widen(b.edges[int.widen(e.id)].target.id) == at {
+                    if from != None {
+                        return None
+                    }
+                    from = Some(i)
+                }
+            }
+        }
+        at = from?
+    }
+    None
+}
+
+// Where body block `t` starts to compare its key, and the register that holds it.
+fn switch_tail(b: ir.Body, p: machine.Plan, t: u64) -> Option[(u64, u64, u8)] {
     let ir.Switch(value: key, ..) = b.blocks[t].term else {
         return None
     }
-    let take table = direct.result_table(b, t)?
-    let result = arm_result(p.blocks[p.body[table.other]].ops)?
-    for arm in table.arms {
-        if arm_result(p.blocks[p.body[arm]].ops) != Some(result) {
-            return None
-        }
-    }
-    let ops = view p.blocks[p.body[t]].ops
+    let block = end_block(b, p, t)?
+    let ops = view p.blocks[block].ops
     let mut src = 16u8
     let mut i = list.len(ops)
     while i > 0 {
@@ -367,7 +390,7 @@ fn table_exit(b: ir.Body, p: machine.Plan, t: u64) -> Option[LookupExit] {
             loc: machine.Reg(r),
             name: x,
         ) = ops[i] && r == machine.RAX && x == ir.value_name(key) && src < 16 {
-            return Some(LookupExit(at: i, src: src, dst: result.0, to: result.1, table: take table))
+            return Some((block, i, src))
         }
         match ops[i] {
             machine.Jump(..) | machine.Branch(..) => {}
@@ -381,42 +404,179 @@ fn table_exit(b: ir.Body, p: machine.Plan, t: u64) -> Option[LookupExit] {
     None
 }
 
+fn result_exit(b: ir.Body, p: machine.Plan, t: u64) -> Option[LookupExit] {
+    let take table = direct.result_table(b, t)?
+    let (dst, to) = arm_result(p.blocks[p.body[table.other]].ops)?
+    for arm in table.arms {
+        if arm_result(p.blocks[p.body[arm]].ops) != Some((dst, to)) {
+            return None
+        }
+    }
+    let (block, at, src) = switch_tail(b, p, t)?
+    Some(LookupExit(
+        block: block,
+        at: at,
+        src: src,
+        table: Results(dst: dst, to: to, values: take table),
+    ))
+}
+
+// The slots of a jump table come from the compares it replaces, which were checked against
+// the body. RAX and R10 carry the jump, so no block it enters may read them.
+fn jump_exit(b: ir.Body, p: machine.Plan, t: u64, mut ins: List[u64]) -> Option[LookupExit] {
+    let take table = direct.jump_table(b, t)?
+    let (block, at, src) = switch_tail(b, p, t)?
+    if list.is_empty(ins) {
+        ins = live_ins(p)
+    }
+    let taken = reg_bit(machine.RAX) | reg_bit(machine.R10)
+    let other = way_for(p, t, block, at, int.wrapping_add(table.low, table.span + 1))?
+    if ins[other] & taken != 0 {
+        return None
+    }
+    let mut to: List[u64] = list.with_capacity(table.span + 1)
+    for slot in 0u64 .. table.span + 1 {
+        let way = way_for(p, t, block, at, int.wrapping_add(table.low, slot))?
+        if ins[way] & taken != 0 {
+            return None
+        }
+        if let machine.Fail(..) = p.blocks[way].kind {
+            return None
+        }
+        ir.push(mut to, way)
+    }
+    Some(LookupExit(
+        block: block,
+        at: at,
+        src: src,
+        table: Jumps(low: table.low, span: table.span, other: other, to: take to),
+    ))
+}
+
+// The block outside the search that body block `t`'s compares, from op `at` of `block` on, take
+// `key` to.
+fn way_for(p: machine.Plan, t: u64, block: u64, at: u64, key: u64) -> Option[u64] {
+    let mut i = block
+    let mut j = at
+    let mut held: Option[u64] = None
+    // A first branch without a compare reads flags that already hold the key's against zero.
+    let mut right: Option[u64] = Some(0)
+    for _ in 0u64 .. list.len(p.blocks) {
+        let mut next: Option[u64] = None
+        while next == None {
+            if j >= list.len(p.blocks[i].ops) {
+                return None
+            }
+            match p.blocks[i].ops[j] {
+                machine.Imm(dst: d, bits: bits) if d == machine.R10 => {
+                    held = Some(bits)
+                }
+                machine.CmpImm(left: l, imm: n) if l != machine.R10 => {
+                    right = Some(int.truncate(int.widen::[i32, i64](n)))
+                }
+                machine.Test(l) if l != machine.R10 => {
+                    right = Some(0)
+                }
+                machine.Cmp(left: l, right: r) if l != machine.R10 && r == machine.R10 => {
+                    right = Some(held?)
+                }
+                machine.Branch(cond: c, to: to) => {
+                    let than = right?
+                    let goes = match c {
+                        machine.Equal => key == than,
+                        machine.NonZero => key != than,
+                        machine.Below => key < than,
+                        machine.BelowEq => key <= than,
+                        machine.Above => key > than,
+                        machine.AboveEq => key >= than,
+                        _ => return None,
+                    }
+                    if goes {
+                        next = Some(to)
+                    }
+                }
+                machine.Jump(to: to) => {
+                    next = Some(to)
+                }
+                o => if !silent(o) {
+                    return None
+                },
+            }
+            j += 1
+        }
+        i = next?
+        if i >= list.len(p.blocks) {
+            return None
+        }
+        let inside = match p.blocks[i].kind {
+            machine.Search(block: of) => of == t,
+            _ => false,
+        }
+        if !inside {
+            return Some(i)
+        }
+        j = 0
+        held = None
+        right = None
+    }
+    None
+}
+
 fn table_exits(b: ir.Body, p: machine.Plan) -> (List[Option[LookupExit]], List[bool]) {
     let mut tables: List[Option[LookupExit]] = ir.empty_list()
     let mut omitted: List[bool] = ir.empty_list()
-    if list.len(b.arms) < 6 {
+    if list.len(b.arms) < int.widen(direct.JUMPED) {
         return (take tables, take omitted)
     }
+    let mut ins: List[u64] = ir.empty_list()
+    let mut served: List[bool] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
-        if let Some(take exit) = table_exit(b, p, t) {
+        let mut found = result_exit(b, p, t)
+        if option.is_none(view found) {
+            found = jump_exit(b, p, t, mut ins)
+        }
+        if let Some(take exit) = take found {
             if list.is_empty(tables) {
                 for _ in 0u64 .. list.len(p.blocks) {
                     ir.push(mut tables, None)
                 }
                 ir.fill(mut omitted, list.len(p.blocks), false)
+                ir.fill(mut served, list.len(b.blocks), false)
             }
-            for arm in exit.table.arms {
-                omitted[p.body[arm]] = true
+            if let Results(values: values, ..) = view exit.table {
+                for arm in values.arms {
+                    omitted[p.body[arm]] = true
+                }
             }
-            tables[p.body[t]] = Some(take exit)
+            served[t] = true
+            let block = exit.block
+            tables[block] = Some(take exit)
         }
     }
     if list.is_empty(tables) {
         return (take tables, take omitted)
     }
     for i in 0u64 .. list.len(p.blocks) {
-        if let machine.Search(
-            block: t,
-        ) = p.blocks[i].kind && option.is_some(view tables[p.body[t]]) {
+        if let machine.Search(block: t) = p.blocks[i].kind && served[t] {
             omitted[i] = true
             continue
         }
         let mut end = list.len(p.blocks[i].ops)
         if let Some(exit) = view tables[i] {
             end = exit.at
-            omitted[p.body[exit.table.other]] = false
-            if let Some(to) = exit.to {
-                omitted[to] = false
+            match view exit.table {
+                Results(to: to, values: values, ..) => {
+                    omitted[p.body[values.other]] = false
+                    if let Some(t) = to {
+                        omitted[t] = false
+                    }
+                }
+                Jumps(other: other, to: ways, ..) => {
+                    omitted[other] = false
+                    for way in ways {
+                        omitted[way] = false
+                    }
+                }
             }
         }
         for j in 0u64 .. end {

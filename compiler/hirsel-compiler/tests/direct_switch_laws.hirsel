@@ -867,3 +867,775 @@ fn constant_switches_preserve_width_holes_wrap_and_first_key() {
     b.blocks[1].term = ir.Return(ir.Range(start: 0, len: 1))
     assert(option.is_none(direct.result_table(b, 0)))
 }
+
+type ByteCpu {
+    r: List[u64],
+    stack: Map[u64, u64],
+    cf: bool,
+    zf: bool,
+    sf: bool,
+    of: bool,
+    jumps: u64,
+}
+
+const BYTE_END: u64 = 0x5E17
+
+type ByteField = AtReg(u64) | AtAddress(u64)
+
+fn byte_low(x: u64, size: u64) -> u64 {
+    if size == 8 {
+        x
+    } else {
+        x & ((1u64 << (size * 8)) - 1)
+    }
+}
+
+fn byte_signed(x: u64, size: u64) -> u64 {
+    let top = 1u64 << (size * 8 - 1)
+    int.wrapping_sub(byte_low(x, size) ^ top, top)
+}
+
+fn byte_number(m: member.Member, at: u64, size: u64) -> u64 {
+    let mut x = 0u64
+    for i in 0u64 .. size {
+        let b: u64 = int.widen(m.bytes[at + i])
+        x = x | (b << (8 * i))
+    }
+    x
+}
+
+fn byte_field(c: ByteCpu, m: member.Member, base: u64, rex: u64, mut pc: u64) -> (u64, ByteField) {
+    let b = byte_number(m, pc, 1)
+    pc += 1
+    let mode = b >> 6
+    let reg = ((b >> 3) & 7) | ((rex & 4) << 1)
+    let low = b & 7
+    if mode == 3 {
+        return (reg, AtReg(low | ((rex & 1) << 3)))
+    }
+    let mut at = 0u64
+    let mut wide = mode == 2
+    if low == 4 {
+        let s = byte_number(m, pc, 1)
+        pc += 1
+        let index = ((s >> 3) & 7) | ((rex & 2) << 2)
+        if index != 4 {
+            at = int.wrapping_mul(c.r[index], 1u64 << (s >> 6))
+        }
+        if s & 7 == 5 && mode == 0 {
+            wide = true
+        } else {
+            at = int.wrapping_add(at, c.r[(s & 7) | ((rex & 1) << 3)])
+        }
+    } else if low == 5 && mode == 0 {
+        let disp = byte_signed(byte_number(m, pc, 4), 4)
+        pc += 4
+        return (reg, AtAddress(int.wrapping_add(base + pc, disp)))
+    } else {
+        at = c.r[low | ((rex & 1) << 3)]
+    }
+    if mode == 1 {
+        at = int.wrapping_add(at, byte_signed(byte_number(m, pc, 1), 1))
+        pc += 1
+    } else if wide {
+        at = int.wrapping_add(at, byte_signed(byte_number(m, pc, 4), 4))
+        pc += 4
+    }
+    (reg, AtAddress(at))
+}
+
+fn byte_get(c: ByteCpu, m: member.Member, base: u64, f: ByteField, size: u64) -> u64 {
+    match f {
+        AtReg(r) => byte_low(c.r[r], size),
+        AtAddress(at) => {
+            if at >= base && at + size <= base + list.len(m.bytes) {
+                return byte_number(m, at - base, size)
+            }
+            assert(at % 8 == 0)
+            let Some(x) = ir.map_get(c.stack, at) else {
+                fail("x86-64 read \(at), which nothing wrote")
+            }
+            byte_low(x, size)
+        }
+    }
+}
+
+fn byte_put(mut c: ByteCpu, f: ByteField, size: u64, x: u64) {
+    assert(size >= 4)
+    match f {
+        AtReg(r) => {
+            c.r[r] = byte_low(x, size)
+        }
+        AtAddress(at) => {
+            assert(size == 8 && at % 8 == 0 && at >= c.r[4])
+            ir.map_insert(mut c.stack, at, x)
+        }
+    }
+}
+
+// Group one: add, or, and, sub, xor and cmp, by their field.
+fn byte_arith(mut c: ByteCpu, op: u64, x: u64, y: u64, size: u64) -> u64 {
+    let a = byte_low(x, size)
+    let b = byte_low(y, size)
+    let top = 1u64 << (size * 8 - 1)
+    let r = byte_low(
+        match op {
+            0 => int.wrapping_add(a, b),
+            1 => a | b,
+            4 => a & b,
+            5 | 7 => int.wrapping_sub(a, b),
+            6 => a ^ b,
+            _ => fail("x86-64 arithmetic \(op)"),
+        },
+        size,
+    )
+    c.cf = op == 0 && r < a || (op == 5 || op == 7) && a < b
+    c
+        .of = op == 0 && (a ^ r) & (b ^ r) & top != 0
+        || (op == 5 || op == 7) && (a ^ b) & (a ^ r) & top != 0
+    c.zf = r == 0
+    c.sf = r & top != 0
+    r
+}
+
+fn byte_holds(c: ByteCpu, code: u64) -> bool {
+    let yes = match code >> 1 {
+        0 => c.of,
+        1 => c.cf,
+        2 => c.zf,
+        3 => c.cf || c.zf,
+        4 => c.sf,
+        6 => c.sf != c.of,
+        7 => c.zf || c.sf != c.of,
+        _ => fail("x86-64 condition \(code)"),
+    }
+    yes != (code & 1 == 1)
+}
+
+// Run a member's own bytes at `base`: its two results and how many jumps went through a
+// register. The one function it may call doubles its argument.
+fn byte_run(m: member.Member, base: u64, args: List[u64]) -> (u64, u64, u64) {
+    let mut regs: List[u64] = []
+    for r in 0u64 .. 16 {
+        ir.push(mut regs, 0xDEAD_0000_0000_0000 + r)
+    }
+    for i in 0u64 .. list.len(args) {
+        regs[int.widen(machine.arg_reg(i))] = args[i]
+    }
+    let top = (1u64 << 40) - 8
+    regs[4] = top
+    let mut c = ByteCpu(
+        r: take regs,
+        stack: map.new(),
+        cf: false,
+        zf: false,
+        sf: false,
+        of: false,
+        jumps: 0,
+    )
+    ir.map_insert(mut c.stack, top, BYTE_END)
+    let kept: List[u64] = [3, 5, 12, 13, 14, 15]
+    let lost: List[u64] = [1, 6, 7, 8, 9, 10, 11]
+    let end = m.sections[0].start + m.sections[0].len
+    let mut pc = m.sections[0].start
+    for _ in 0u64 .. 20000 {
+        if pc >= end {
+            fail("x86-64 left its code at \(pc)")
+        }
+        let mut rex = 0u64
+        let mut b = byte_number(m, pc, 1)
+        pc += 1
+        if b == 0x66 {
+            b = byte_number(m, pc, 1)
+            pc += 1
+            assert(b == 0x90 || b == 0x0F && byte_number(m, pc, 1) == 0x1F)
+        }
+        if b & 0xF0 == 0x40 {
+            rex = b
+            b = byte_number(m, pc, 1)
+            pc += 1
+        }
+        let size: u64 = if rex & 8 != 0 {
+            8
+        } else {
+            4
+        }
+        if b < 0x3C && (b & 7 == 1 || b & 7 == 3) {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            let x = byte_get(c, m, base, f, size)
+            let into = b & 7 == 3
+            let r = if into {
+                byte_arith(mut c, b >> 3, c.r[reg], x, size)
+            } else {
+                byte_arith(mut c, b >> 3, x, c.r[reg], size)
+            }
+            if b >> 3 != 7 {
+                byte_put(
+                    mut c,
+                    if into {
+                        AtReg(reg)
+                    } else {
+                        f
+                    },
+                    size,
+                    r,
+                )
+            }
+        } else if b >= 0x50 && b < 0x58 {
+            let x = c.r[(b & 7) | ((rex & 1) << 3)]
+            c.r[4] -= 8
+            ir.map_insert(mut c.stack, c.r[4], x)
+        } else if b >= 0x58 && b < 0x60 {
+            c.r[(b & 7) | ((rex & 1) << 3)] = byte_get(c, m, base, AtAddress(c.r[4]), 8)
+            c.r[4] += 8
+        } else if b == 0x63 {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            if let AtAddress(at) = f && (size != 8 || at % 4 != 0) {
+                fail("x86-64 table entry at \(at)")
+            }
+            c.r[reg] = byte_signed(byte_get(c, m, base, f, 4), 4)
+        } else if b == 0x81 || b == 0x83 {
+            let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
+            let wide: u64 = if b == 0x81 {
+                4
+            } else {
+                1
+            }
+            let y = byte_signed(byte_number(m, pc, wide), wide)
+            pc += wide
+            let r = byte_arith(mut c, op, byte_get(c, m, base, f, size), y, size)
+            if op != 7 {
+                byte_put(mut c, f, size, r)
+            }
+        } else if b == 0x85 {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            let _ = byte_arith(mut c, 4, byte_get(c, m, base, f, size), c.r[reg], size)
+        } else if b == 0x89 {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            byte_put(mut c, f, size, c.r[reg])
+        } else if b == 0x8B {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            c.r[reg] = byte_get(c, m, base, f, size)
+        } else if b == 0x8D {
+            let (reg, f) = byte_field(c, m, base, rex, mut pc)
+            let AtAddress(at) = f else {
+                fail("x86-64 lea of a register")
+            }
+            c.r[reg] = byte_low(at, size)
+        } else if b == 0x90 {
+            continue
+        } else if b >= 0xB8 && b < 0xC0 {
+            c.r[(b & 7) | ((rex & 1) << 3)] = byte_number(m, pc, size)
+            pc += size
+        } else if b == 0xC7 {
+            let (_, f) = byte_field(c, m, base, rex, mut pc)
+            byte_put(mut c, f, size, byte_signed(byte_number(m, pc, 4), 4))
+            pc += 4
+        } else if b == 0xC1 || b == 0xD1 {
+            let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
+            let mut n = 1u64
+            if b == 0xC1 {
+                n = byte_number(m, pc, 1)
+                pc += 1
+            }
+            let x = byte_get(c, m, base, f, size)
+            byte_put(
+                mut c,
+                f,
+                size,
+                match op {
+                    4 => x << n,
+                    5 => x >> n,
+                    _ => fail("x86-64 shift \(op)"),
+                },
+            )
+        } else if b == 0xC3 {
+            pc = byte_get(c, m, base, AtAddress(c.r[4]), 8)
+            c.r[4] += 8
+            if pc != BYTE_END || c.r[4] != top + 8 {
+                fail("x86-64 returned to \(pc)")
+            }
+            for r in kept {
+                assert(c.r[r] == 0xDEAD_0000_0000_0000 + r)
+            }
+            return (c.r[0], c.r[2], c.jumps)
+        } else if b == 0xC9 {
+            c.r[4] = c.r[5]
+            c.r[5] = byte_get(c, m, base, AtAddress(c.r[4]), 8)
+            c.r[4] += 8
+        } else if b == 0xE8 {
+            pc += 4
+            assert(c.r[4] % 16 == 0)
+            let x = c.r[7]
+            for r in lost {
+                c.r[r] = 0xBAD0_0000_0000_0000 + r
+            }
+            c.r[0] = int.wrapping_add(x, x)
+            c.r[2] = 0
+        } else if b == 0xEB || b == 0xE9 || b >= 0x70 && b < 0x80 {
+            let wide: u64 = if b == 0xE9 {
+                4
+            } else {
+                1
+            }
+            let by = byte_signed(byte_number(m, pc, wide), wide)
+            pc += wide
+            if b >= 0x80 || byte_holds(c, b & 15) {
+                pc = int.wrapping_add(pc, by)
+            }
+        } else if b == 0xFF {
+            let (op, f) = byte_field(c, m, base, rex & ~4u64, mut pc)
+            let AtReg(r) = f else {
+                fail("x86-64 reaches through memory")
+            }
+            assert(op == 4)
+            pc = int.wrapping_sub(c.r[r], base)
+            c.jumps += 1
+            if !list.contains(m.exec.insns, pc - m.sections[0].start) {
+                fail("x86-64 jumped into an instruction at \(pc)")
+            }
+        } else if b == 0x0F {
+            let s = byte_number(m, pc, 1)
+            pc += 1
+            if s >= 0x80 && s < 0x90 {
+                let by = byte_signed(byte_number(m, pc, 4), 4)
+                pc += 4
+                if byte_holds(c, s & 15) {
+                    pc = int.wrapping_add(pc, by)
+                }
+            } else if s == 0x1F {
+                let _ = byte_field(c, m, base, rex, mut pc)
+            } else if s >= 0x40 && s < 0x50 {
+                let (reg, f) = byte_field(c, m, base, rex, mut pc)
+                let x = byte_get(c, m, base, f, size)
+                if byte_holds(c, s & 15) {
+                    c.r[reg] = x
+                }
+            } else if s == 0xA3 {
+                let (reg, f) = byte_field(c, m, base, rex, mut pc)
+                let x = byte_get(c, m, base, f, size)
+                c.cf = (x >> (c.r[reg] & (8 * size - 1))) & 1 == 1
+            } else if s == 0xB6 || s == 0xB7 {
+                let (reg, f) = byte_field(c, m, base, rex, mut pc)
+                c.r[reg] = byte_get(c, m, base, f, s - 0xB5)
+            } else {
+                fail("x86-64 opcode 0F \(s)")
+            }
+        } else {
+            fail("x86-64 opcode \(b)")
+        }
+    }
+    fail("x86-64 ran on")
+}
+
+// The switch over `keys` whose arm `i` goes on in the way `i % 6` names, where some ways are
+// blocks of their own, some are moves into a block that others enter too, and one is the way
+// of every other value.
+fn way_arms(keys: List[u64]) -> (String, String) {
+    let mut arms = clone("")
+    let mut blocks = clone("")
+    for i in 0u64 .. list.len(keys) {
+        let to = match i % 6 {
+            0 | 3 => "b\(10 + i)",
+            1 => "b2(v1)",
+            2 => "b2(v2)",
+            4 => "b3(v2, v1)",
+            _ if i % 12 == 5 => "b4",
+            _ => "b3(v1, v2)",
+        }
+        if i != 0 {
+            string.push(mut arms, ", ")
+        }
+        string.push(mut arms, "\(keys[i]) -> \(to)")
+        if i % 6 == 0 || i % 6 == 3 {
+            string.push(mut blocks, "b\(10 + i):\n  v\(2 * i + 20) = const \(1000 + i)\n")
+            string.push(
+                mut blocks, "  v\(2 * i + 21) = bitxor v1, v\(2 * i + 20)\n  return v\(2 * i + 21)\n",
+            )
+        } else {
+            string.push(mut blocks, "b\(10 + i):\n  return v2\n")
+        }
+    }
+    (arms, blocks)
+}
+
+fn way_result(keys: List[u64], x: u64, y: u64, z: u64) -> u64 {
+    for i in 0u64 .. list.len(keys) {
+        if keys[i] == x {
+            return match i % 6 {
+                0 | 3 => y ^ (1000 + i),
+                1 => y,
+                2 => z,
+                4 => int.wrapping_add(int.wrapping_add(z, z), y),
+                _ if i % 12 == 5 => x,
+                _ => int.wrapping_add(int.wrapping_add(y, y), z),
+            }
+        }
+    }
+    x
+}
+
+const WAY_TAILS: String =
+    "b2(v3):\n  return v3\nb3(v4, v5):\n  v6 = add v4, v4\n  v7 = add v6, v5\n  return v7\nb4:\n  return v0\n"
+
+// The same switch as the first thing a body does, or after a guard and a call that keep its
+// frame open.
+fn way_graph(keys: List[u64], framed: bool) -> ir.Body {
+    let (arms, blocks) = way_arms(keys)
+    let n = 2 * list.len(keys) + 20
+    let mut fill = clone("")
+    for i in 5u64 .. 10 {
+        string.push(mut fill, "b\(i):\n  return v1\n")
+    }
+    let text = if framed {
+        "graph v1\nvalues \(n)\nb0(v0, v1, v2):\n  v8 = const 2\n  v9 = lt u64 v1, v8\n  branch v9, b1, b5\nb1:\n  return v0\n\(WAY_TAILS)b5:\n  v10 = call f1 (v1)\n  v11 = add v10, v0\n  v12 = sub v11, v10\n  jump b6\nb6:\n  switch v12 [\(arms)] else b4\nb7:\n  return v1\nb8:\n  return v1\nb9:\n  return v1\n\(blocks)"
+    } else {
+        "graph v1\nvalues \(n)\nb0(v0, v1, v2):\n  switch v0 [\(arms)] else b4\nb1:\n  return v0\n\(WAY_TAILS)\(fill)\(blocks)"
+    }
+    load(text)
+}
+
+fn dense_from(low: u64, places: List[u64]) -> List[u64] {
+    let mut keys: List[u64] = []
+    for i in places {
+        ir.push(mut keys, int.wrapping_add(low, i))
+    }
+    keys
+}
+
+fn places_but(count: u64, skipped: u64) -> List[u64] {
+    let mut out: List[u64] = []
+    for i in 0u64 .. count {
+        if i % skipped != skipped - 2 {
+            ir.push(mut out, i)
+        }
+    }
+    out
+}
+
+const DOUBLES: String = "graph v1\nvalues 2\nb0(v0):\n  v1 = add v0, v0\n  return v1\n"
+
+fn x86_native_with_callee(b: ir.Body) -> member.Member {
+    let mut out: List[member.Member] = []
+    for (body, id) in [(clone(b), 0u32), (load(DOUBLES), 1u32)] {
+        let (take plan, _, take live) = result.unwrap(direct.native_selection(body))
+        assert(direct_check.native_plan(body, plan) == Ok(()))
+        list.push(mut out, result.unwrap(x86_64.encode_target(body, live, take plan, id, false)))
+    }
+    assert(direct_check.references(out, 0) == Ok(()))
+    clone(out[0])
+}
+
+fn arm_native_with_callee(b: ir.Body) -> (member.Member, layout.Link) {
+    let (take plan, info) = result.unwrap(direct_aarch64.selection(b))
+    assert(direct_check.arm_plan(b, plan) == Ok(()))
+    let m = result.unwrap(direct_aarch64.encode_native(b, info, take plan, 0, member.Aarch64Linux))
+    let f = arm_member(DOUBLES, 1)
+    assert(direct_check.references([clone(m), clone(f)], 0) == Ok(()))
+    (clone(m), clean([take m, take f]))
+}
+
+const BRANCHES_THROUGH: u32 = 0xD61F0000
+
+// Both machines agree with a scan of the arms, and jump through a table, of which each has
+// `tables`, exactly for a value between the lowest and the highest key. The x86-64 code runs
+// at two addresses, as its table must name none.
+fn runs_every_key(b: ir.Body, keys: List[u64], tables: u64) {
+    let x86 = x86_native_with_callee(b)
+    let (arm, link) = arm_native_with_callee(b)
+    if arm_words(arm, 0xFFFFFC1F, BRANCHES_THROUGH) != tables {
+        fail("Arm64 tables of the switch from \(keys[0]) are not \(tables)")
+    }
+    let low = keys[0]
+    let mut span = 0u64
+    for key in keys {
+        span = order.max(span, int.wrapping_sub(key, low))
+    }
+    let mut probes: List[
+        u64,
+    ] = [0u64, 1, int.U64_MAX, 1u64 << 63, (1u64 << 63) - 1, low ^ (1u64 << 32), low ^ (1u64 << 63)]
+    if tables != 0 {
+        for i in 0u64 .. span + 5 {
+            ir.push(mut probes, int.wrapping_add(int.wrapping_sub(low, 2), i))
+        }
+    } else {
+        for key in keys {
+            for by in [int.U64_MAX, 0u64, 1u64] {
+                ir.push(mut probes, int.wrapping_add(key, by))
+            }
+        }
+    }
+    let (y, z) = (0x1234_5678_9ABCu64, 0x5555_0000_0077u64)
+    for x in probes {
+        let want = way_result(keys, x, y, z)
+        let jumps: u64 = if tables != 0 && int.wrapping_sub(x, low) <= span {
+            1
+        } else {
+            0
+        }
+        for base in [0x40_0000u64, 0x7F31_2345_6000u64] {
+            let got = byte_run(x86, base, [x, y, z])
+            if got != (want, 0, jumps) {
+                fail(
+                    "x86-64 of the switch from \(low) gave \(got.0) for \(x) by \(got.2) jumps, not \(want)",
+                )
+            }
+        }
+        let got = arm_pair(link, [x, y, z])
+        if got != (want, 0) {
+            fail("Arm64 of the switch from \(low) gave \(got.0) for \(x), not \(want)")
+        }
+    }
+}
+
+@test
+fn dense_switches_jump_through_a_table_to_the_first_arm_of_every_key() {
+    let wrapped: List[u64] = [0, 1, 2, 4, 5, 6, 7, 8]
+    let lows: List[
+        u64,
+    ] = [
+        0,
+        1,
+        100,
+        5000,
+        2147483648,
+        1u64 << 40,
+        (1u64 << 63) - 3,
+        1u64 << 63,
+        int.U64_MAX - 3,
+        int.U64_MAX - 8,
+        int.U64_MAX - 5000,
+        int.wrapping_neg(1u64 << 33),
+    ]
+    for low in lows {
+        let mut keys = dense_from(low, wrapped)
+        // A key again, then one of the hole's neighbours: neither may win.
+        ir.push(mut keys, low)
+        ir.push(mut keys, int.wrapping_add(low, 4))
+        for framed in [false, true] {
+            runs_every_key(way_graph(keys, framed), keys, 1)
+        }
+    }
+}
+
+@test
+fn a_table_is_as_long_as_its_keys_are_close() {
+    // At the fewest keys, half full, searched by halves, and at the most slots.
+    let near: List[
+        List[u64],
+    ] = [[0, 1, 2, 3, 4], [0, 2, 3, 4, 6, 8, 9], places_but(60, 3), places_but(1024, 128)]
+    for places in near {
+        let keys = dense_from(7, places)
+        runs_every_key(way_graph(keys, false), keys, 1)
+    }
+    let mut far = places_but(1024, 128)
+    ir.push(mut far, 1024)
+    let apart: List[
+        List[u64],
+    ] = [[0, 1, 2, 3], [0, 1, 2, 3, 10], [0, 1, 2, 1u64 << 32, 3, 4, 5], far, scattered_keys(24)]
+    for places in apart {
+        let keys = dense_from(0, places)
+        runs_every_key(way_graph(keys, false), keys, 0)
+    }
+}
+
+@test
+fn a_table_serves_only_what_a_mask_or_a_load_does_not() {
+    let keys = dense_from(3, places_but(40, 5))
+    let mut ways: List[u64] = []
+    list.fill(mut ways, list.len(keys), 1)
+    let mask = keyed_switch(keys, ways)
+    let load_only = table_graph(3, 9, true)
+    let mut secret = way_graph(keys, false)
+    secret.spelling = "secret_pick"
+    for b in [mask, load_only, secret] {
+        let x86 = x86_native_with_callee(b)
+        let (arm, _) = arm_native_with_callee(b)
+        assert(arm_words(arm, 0xFFFFFC1F, BRANCHES_THROUGH) == 0)
+        for x in 0u64 .. 45 {
+            assert(byte_run(x86, 0x40_0000, [x, 17, 91]).2 == 0)
+        }
+    }
+}
+
+// Each turn takes four bits of `v0` as the next instruction, until one that is no key.
+fn turning_graph(low: u64) -> ir.Body {
+    let mut arms = clone("")
+    let mut blocks = clone("")
+    for i in 1u64 .. 13 {
+        if i == 7 {
+            continue
+        }
+        let to = match i % 4 {
+            0 => "b1(v7, v2, v4)",
+            1 => "b1(v7, v4, v2)",
+            _ => "b\(i + 2)",
+        }
+        if i != 1 {
+            string.push(mut arms, ", ")
+        }
+        string.push(mut arms, "\(int.wrapping_add(low, i)) -> \(to)")
+        if i % 4 >= 2 {
+            let v = 3 * i + 20
+            string.push(
+                mut blocks, "b\(i + 2):\n  v\(v) = add v4, v4\n  v\(v + 1) = const \(i)\n  v\(v + 2) = add v\(v), v\(v + 1)\n  jump b1(v7, v\(v + 2), v2)\n",
+            )
+        } else {
+            string.push(mut blocks, "b\(i + 2):\n  return v4\n")
+        }
+        if i == 6 {
+            string.push(mut blocks, "b9:\n  return v4\n")
+        }
+    }
+    load(
+        "graph v1\nvalues 60\nb0(v0, v1):\n  v10 = const 77\n  jump b1(v0, v1, v10)\nb1(v3, v4, v2):\n  v5 = const 4\n  v7 = shr u64 v3, v5\n  v6 = const 15\n  v8 = bitand v3, v6\n  v9 = const \(low)\n  v11 = add v8, v9\n  switch v11 [\(arms)] else b2\nb2:\n  v12 = add v4, v4\n  v13 = add v12, v2\n  return v13\n\(blocks)",
+    )
+}
+
+@test
+fn a_table_in_a_loop_dispatches_every_turn() {
+    for low in [0u64, 48u64, int.U64_MAX - 5] {
+        let b = turning_graph(low)
+        let x86 = x86_native_with_callee(b)
+        let (arm, link) = arm_native_with_callee(b)
+        assert(arm_words(arm, 0xFFFFFC1F, BRANCHES_THROUGH) == 1)
+        let programs: List[
+            u64,
+        ] = [
+            0,
+            0x7,
+            0xD21,
+            0x1234_5689_ABC1,
+            0xCBA9_8654_3212_3456,
+            0x4444_4444_1111,
+            0x3A3A_7A3A,
+            0xF_2222,
+        ]
+        for program in programs {
+            let mut left = program
+            let mut a = 5u64
+            let mut z = 77u64
+            let mut turns = 0u64
+            loop {
+                let i = left & 15
+                left = left >> 4
+                if i >= 1 && i <= 12 {
+                    turns += 1
+                }
+                if i == 0 || i == 7 || i > 12 {
+                    break
+                }
+                match i % 4 {
+                    0 => {
+                        let old = a
+                        a = z
+                        z = old
+                    }
+                    1 => {}
+                    _ => {
+                        a = 2 * a + i
+                    }
+                }
+            }
+            let want = 2 * a + z
+            let got = byte_run(x86, 0x7F31_2345_6000, [program, 5])
+            if got != (want, 0, turns) {
+                fail("x86-64 gave \(got.0) after \(got.2) turns for \(program), not \(want)")
+            }
+            assert(arm_pair(link, [program, 5]) == (want, 0))
+        }
+    }
+}
+
+// Two arms of one switch each end in another over `v1`.
+fn nested_graph() -> ir.Body {
+    let mut outer = clone("")
+    let mut first = clone("")
+    let mut second = clone("")
+    let mut blocks = clone("")
+    for i in 0u64 .. 7 {
+        let comma = if i == 0 {
+            ""
+        } else {
+            ", "
+        }
+        string.push(mut outer, "\(comma)\(i) -> b\(i + 2)")
+        string.push(mut first, "\(comma)\(20 + i) -> b\(i + 9)")
+        string.push(mut second, "\(comma)\(int.wrapping_sub(i, 3)) -> b\(15 - i)")
+    }
+    for i in 0u64 .. 14 {
+        if i == 2 {
+            string.push(mut blocks, "b4:\n  switch v1 [\(first)] else b1\n")
+        } else if i == 5 {
+            string.push(mut blocks, "b7:\n  switch v1 [\(second)] else b1\n")
+        } else {
+            string.push(
+                mut blocks, "b\(i + 2):\n  v\(2 * i + 4) = const \(100 + i)\n  v\(2 * i + 5) = bitxor v2, v\(2 * i + 4)\n  return v\(2 * i + 5)\n",
+            )
+        }
+    }
+    load(
+        "graph v1\nvalues 40\nb0(v0, v1, v2):\n  switch v0 [\(outer)] else b1\nb1:\n  return v2\n\(blocks)",
+    )
+}
+
+@test
+fn every_table_of_a_function_serves_its_own_switch() {
+    let b = nested_graph()
+    let x86 = x86_native_with_callee(b)
+    let (arm, link) = arm_native_with_callee(b)
+    assert(arm_words(arm, 0xFFFFFC1F, BRANCHES_THROUGH) == 3)
+    for i in 0u64 .. 9 {
+        for j in 0u64 .. 32 {
+            let x = int.wrapping_sub(i, 1)
+            let y = int.wrapping_sub(j, 4)
+            let z = 0x7000_0000_0000u64
+            let mut want = z
+            let mut jumps = 0u64
+            if x < 7 {
+                jumps = 1
+                if x == 2 {
+                    if y >= 20 && y < 27 {
+                        jumps = 2
+                        want = z ^ (100 + 7 + (y - 20))
+                    }
+                } else if x == 5 {
+                    let at = int.wrapping_add(y, 3)
+                    if at < 7 {
+                        jumps = 2
+                        want = z ^ (100 + 13 - at)
+                    }
+                } else {
+                    want = z ^ (100 + x)
+                }
+            }
+            let got = byte_run(x86, 0x40_0000, [x, y, z])
+            if got != (want, 0, jumps) {
+                fail("x86-64 gave \(got.0) by \(got.2) jumps for \(x), \(y), not \(want)")
+            }
+            assert(arm_pair(link, [x, y, z]) == (want, 0))
+        }
+    }
+}
+
+@test
+fn x86_jump_tables_are_refused_without_their_guard_or_with_a_stray_entry() {
+    let m = tier_member(way_graph(dense_from(7, [0, 1, 2, 3, 4]), false), false)
+    let code = m.sections[0].start
+    let mut jump = 0u64
+    while m.bytes[code + jump] != 0xFF || m.bytes[code + jump + 1] != 0xE0 {
+        jump += 1
+    }
+    let table = code + jump - 7 + int.widen(list.word_le::[u32](m.bytes, code + jump - 11))
+    let (cmp, guard) = (code + jump - 24, code + jump - 20)
+    assert(list.word_le::[u32](m.bytes, cmp) == 0x04FA8349)
+    assert(m.bytes[guard] == 0x0F && m.bytes[guard + 1] == 0x87)
+    assert(table_refused(with_word(m, cmp, 1 << 24), jump))
+    assert(table_refused(with_word(m, cmp, 1 << 16), jump))
+    // `jg`, which lets a value below the lowest key through.
+    assert(table_refused(with_word(m, guard, 8 << 8), jump))
+    for slot in 0u64 .. 5 {
+        assert(table_refused(with_word(m, table + 4 * slot, 1), jump))
+        assert(table_refused(with_word(m, table + 4 * slot, 1 << 20), jump))
+    }
+}

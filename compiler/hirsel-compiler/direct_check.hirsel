@@ -1532,7 +1532,7 @@ fn scan(
             need(code, pc, 1)?
             let group = (code[pc] >> 3) & 7
             if code[pc] >> 6 != 3
-                || op == 0xFF && group > 2
+                || op == 0xFF && group > 2 && group != 4
                 || op != 0xFF
                     && group != 0
                     && group != 1
@@ -1824,7 +1824,11 @@ fn scan(
             agrees = agrees && count < list.len(expected) && expected[count] == at
             count += 1
         }
-        if all || rel != None || op == 0xC3 || opcode == 0xFF15 {
+        if all
+            || rel != None
+            || op == 0xC3
+            || opcode == 0xFF15
+            || op == 0xFF && code[pc - 1] == 0xE0 {
             ir.push(mut out, Insn(at: at, len: width, opcode: opcode, rel: rel))
         }
     }
@@ -2112,6 +2116,9 @@ fn x86_sites(
                 return Error(Unreferenced(insn: x.at))
             }
         }
+        if x.opcode == 0xFF && is_jump(m, x) && !x86_table(m, lengths, x.at) {
+            return Error(BranchTarget(insn: x.at))
+        }
         let Some(d) = x.rel else {
             continue
         }
@@ -2141,7 +2148,13 @@ fn x86_sites(
         let Some(t): Option[u64] = int.try_narrow(target) else {
             return Error(BranchTarget(insn: x.at))
         }
-        if x.opcode == 0x8D && site_record(m, t) {
+        if x.opcode == 0x8D
+            && (
+                site_record(m, t)
+                    || i + 1 < list.len(insns)
+                        && insns[i + 1].at == x.at + 14
+                        && is_jump(m, insns[i + 1])
+            ) {
             continue
         }
         if length_at(lengths, t) == 0 {
@@ -2153,6 +2166,116 @@ fn x86_sites(
         facts.prefix += 1
     }
     Ok(())
+}
+
+fn code_byte(m: member.Member, at: u64) -> u8 {
+    match member.code_section(m) {
+        Some(
+            c,
+        ) if m.sections[c].start + at < list.len(m.bytes) => m.bytes[m.sections[c].start + at],
+        _ => 0,
+    }
+}
+
+// A jump through a register, which only a jump table's last instruction is.
+fn is_jump(m: member.Member, x: Insn) -> bool {
+    x.opcode == 0xFF && code_byte(m, x.at + x.len - 1) & 0xF8 == 0xE0
+}
+
+// The 32-bit entries at code offset `at`, if they are data. Each is its way from the table.
+fn table_entries(m: member.Member, at: u64, count: u64) -> Option[List[u64]] {
+    let from = m.sections[member.code_section(m)?].start + at
+    let mut inside = false
+    for s in m.sections {
+        inside = inside
+            || s.role == member.Data
+                && from >= s.start
+                && s.start + s.len <= list.len(m.bytes)
+                && from + 4 * count <= s.start + s.len
+    }
+    if !inside || at % 4 != 0 {
+        return None
+    }
+    let mut out: List[u64] = ir.empty_list()
+    for k in 0u64 .. count {
+        let by = signed_bits(list.word_le::[u32](m.bytes, from + 4 * k), 32)
+        ir.push(mut out, int.wrapping_add(at, int.truncate(by)))
+    }
+    Some(take out)
+}
+
+// Whether the jump at `at` takes an index that was compared to the last slot of a table, all
+// of whose entries name instructions.
+fn x86_table(m: member.Member, lengths: List[u64], at: u64) -> bool {
+    if at < 24 {
+        return false
+    }
+    let short = length_at(lengths, at - 24) == 4
+    if !short && at < 27 {
+        return false
+    }
+    let cmp = if short {
+        at - 24
+    } else {
+        at - 27
+    }
+    let (above, lea, load, add) = (at - 20, at - 14, at - 7, at - 3)
+    let rex = code_byte(m, load)
+    let slot = code_byte(m, load + 3)
+    let form: u8 = if short {
+        0x83
+    } else {
+        0x81
+    }
+    if length_at(lengths, cmp) != above - cmp
+        || length_at(lengths, above) != 6
+        || length_at(lengths, lea) != 7
+        || length_at(lengths, load) != 4
+        || length_at(lengths, add) != 3
+        || code_byte(m, cmp) != 0x48 | ((rex >> 1) & 1)
+        || code_byte(m, cmp + 1) != form
+        || code_byte(m, cmp + 2) != 0xF8 | ((slot >> 3) & 7)
+        || code_byte(m, above) != 0x0F
+        || code_byte(m, above + 1) != 0x87
+        || code_byte(m, lea) != 0x48
+        || code_byte(m, lea + 1) != 0x8D
+        || code_byte(m, lea + 2) != 0x05
+        || rex & 0xFD != 0x4C
+        || code_byte(m, load + 1) != 0x63
+        || code_byte(m, load + 2) != 0x14
+        || slot & 0xC7 != 0x80
+        || code_byte(m, add) != 0x4C
+        || code_byte(m, add + 1) != 0x01
+        || code_byte(m, add + 2) != 0xD0 {
+        return false
+    }
+    let span = if short {
+        int.widen(code_byte(m, cmp + 3))
+    } else {
+        code_word(m, cmp + 3)
+    }
+    if short && span > 127 {
+        return false
+    }
+    let by = signed_bits(int.truncate(code_word(m, lea + 3)), 32)
+    let Some(ways) = table_entries(m, int.wrapping_add(load, int.truncate(by)), span + 1) else {
+        return false
+    }
+    for to in ways {
+        if length_at(lengths, to) == 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn code_word(m: member.Member, at: u64) -> u64 {
+    let mut out = 0u64
+    for k in 0u64 .. 4 {
+        let b: u64 = int.widen(code_byte(m, at + k))
+        out = out | (b << ir.narrow(k * 8))
+    }
+    out
 }
 
 fn sites(insns: List[Insn], at: List[u64], opcode: u64) -> Result[(), RefFault] {
@@ -2345,6 +2468,9 @@ fn arm_references(
         if is_blr(w) && ir.map_get(calls, at) == None {
             return Error(Metadata(at: at))
         }
+        if is_br(w) && !runtime && !arm_table(m, words, i) {
+            return Error(BranchTarget(insn: at))
+        }
         if is_adrp(w) && ir.map_get(refs, (at, member.Page21)) == None {
             return Error(Unreferenced(insn: at))
         }
@@ -2380,6 +2506,54 @@ fn arm_references(
         }
     }
     Ok(())
+}
+
+fn is_br(w: u32) -> bool {
+    w & 0xFFFFFC1F == 0xD61F0000
+}
+
+// The same of the `br` at word `i`. Layout may have turned the guard's branch round to reach.
+fn arm_table(m: member.Member, words: List[u32], i: u64) -> bool {
+    if i < 7
+        || words[i] != 0xD61F0140
+        || words[i - 1] != 0x8B09014A
+        || words[i - 2] & 0xFFE0FFFF != 0xB8A07949
+        || words[i - 3] & 0xFF8003FF != 0x9100014A
+        || words[i - 4] & 0x9F00001F != 0x1000000A {
+        return false
+    }
+    let near = words[i - 5] & 0xFF00001F == 0x54000008
+    if !near && !(is_b(words[i - 5]) && words[i - 6] & 0xFF00001F == 0x54000009) {
+        return false
+    }
+    let cmp = if near {
+        words[i - 6]
+    } else {
+        words[i - 7]
+    }
+    let index = (words[i - 2] >> 16) & 31
+    if cmp & 0xFFC0001F != 0xF100001F || (cmp >> 5) & 31 != index {
+        return false
+    }
+    let adr = words[i - 4]
+    let add = words[i - 3]
+    let up: u64 = int.widen((add >> 10) & 0xFFF)
+    let shift: u64 = if add & 0x400000 == 0 {
+        0
+    } else {
+        12
+    }
+    let by = signed_bits((((adr >> 5) & 0x7FFFF) << 2) | ((adr >> 29) & 3), 21)
+    let at = int.wrapping_add((i - 4) * 4 + (up << shift), int.truncate(by))
+    let Some(ways) = table_entries(m, at, int.widen::[u32, u64]((cmp >> 10) & 0xFFF) + 1) else {
+        return false
+    }
+    for to in ways {
+        if to % 4 != 0 || to / 4 >= list.len(words) {
+            return false
+        }
+    }
+    true
 }
 
 // Page reference `r`'s low half: the next instruction adds or loads the low 12 bits of

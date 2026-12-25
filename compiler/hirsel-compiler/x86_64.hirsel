@@ -42,6 +42,7 @@ type Asm {
     sites: Map[u32, u64],
     files: Map[String, u64],
     records: List[(u64, u64)],
+    jumps: List[(u64, List[u64])],
     refs: List[member.Reference],
     calls: List[u64],
     returns: List[u64],
@@ -62,6 +63,7 @@ fn assembler(frame: u64, lookup: Lookup, v3: bool) -> Asm {
         sites: map.new(),
         files: map.new(),
         records: ir.empty_list(),
+        jumps: ir.empty_list(),
         refs: ir.empty_list(),
         calls: ir.empty_list(),
         returns: ir.empty_list(),
@@ -3142,7 +3144,7 @@ fn encode_entry_with(
             }
             if !list.is_empty(exits.tables) {
                 if let Some(exit) = view exits.tables[i] && j == exit.at {
-                    lookup_exit(mut a, p, At(block: i, op: j), exit)?
+                    table_exit(mut a, p, At(block: i, op: j), exit)?
                     break
                 }
             }
@@ -3955,6 +3957,7 @@ fn encode_entry_with(
             a.bytes[f.field + j] = int.truncate(bits >> ir.narrow(j * 8))
         }
     }
+    place_jumps(mut a, starts, prefix)
     let len = list.len(a.bytes)
     let align = if list.contains(heads, true) {
         LOOP_ALIGN
@@ -3988,6 +3991,7 @@ fn encode_entry_with(
         fixups: _,
         data: _,
         records: _,
+        jumps: _,
         sites: take sites,
         files: _,
         refs: take refs,
@@ -4077,9 +4081,115 @@ fn count_fast(mut a: Asm, index: u32, n: u64, mut overflow: List[bool]) -> Resul
     insn(mut a, b"\x31\xd2")
 }
 
-fn lookup_exit(mut a: Asm, p: machine.Plan, at: At, exit: LookupExit) -> Result[(), EncodeFault] {
-    let table = view exit.table
-    let mut index = exit.src
+fn table_exit(mut a: Asm, p: machine.Plan, at: At, exit: LookupExit) -> Result[(), EncodeFault] {
+    match view exit.table {
+        Results(
+            dst: dst,
+            to: to,
+            values: values,
+        ) => lookup_exit(mut a, p, at, exit.src, dst, to, values),
+        Jumps(
+            low: low,
+            span: span,
+            other: other,
+            to: ways,
+        ) => jump_exit_ops(mut a, p, at, exit.src, low, span, other, ways),
+    }
+}
+
+// Each entry is the way from the table to its block, so the member needs no reference to
+// itself.
+fn jump_exit_ops(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    src: u8,
+    low: u64,
+    span: u64,
+    other: u64,
+    ways: List[u64],
+) -> Result[(), EncodeFault] {
+    let mut index = src
+    if low != 0 {
+        index = machine.R10
+        let down: Option[i32] = int.try_narrow(int.wrapping_sub(0, int.truncate::[u64, i64](low)))
+        if let Some(n) = down {
+            let disp: u32 = int.truncate(n)
+            let near: Option[i8] = int.try_narrow(n)
+            let mode: u8 = if near == None {
+                2
+            } else {
+                1
+            }
+            start(mut a)
+            byte(mut a, rex(true, index, src))?
+            byte(mut a, 0x8d)?
+            byte(mut a, modrm(mode, index, src))?
+            if src & 7 == 4 {
+                byte(mut a, 0x24)?
+            }
+            if mode == 1 {
+                byte(mut a, int.truncate(disp))?
+            } else {
+                le32(mut a, disp)?
+            }
+        } else {
+            if src != index {
+                op(mut a, p, at, machine.Move(dst: machine.Reg(index), src: machine.Reg(src)))?
+            }
+            mov_imm(mut a, low > 0xffffffff, machine.RAX, low)?
+            insn(mut a, b"\x49\x29\xc2")?
+        }
+    } else if src == machine.RAX {
+        index = machine.R10
+        op(mut a, p, at, machine.Move(dst: machine.Reg(index), src: machine.Reg(src)))?
+    }
+    op(mut a, p, at, machine.CmpImm(left: index, imm: ir.narrow(span)))?
+    op(mut a, p, at, machine.Branch(cond: machine.Above, to: other))?
+    start(mut a)
+    for x in b"\x48\x8d\x05" {
+        byte(mut a, x)?
+    }
+    ir.push(mut a.jumps, (list.len(a.bytes), ir.dup(ways)))
+    le32(mut a, 0)?
+    start(mut a)
+    byte(mut a, rex(true, machine.R10, 0) | ((index >> 3) << 1))?
+    byte(mut a, 0x63)?
+    byte(mut a, modrm(0, machine.R10, 4))?
+    byte(mut a, 0x80 | ((index & 7) << 3))?
+    insn(mut a, b"\x4c\x01\xd0")?
+    insn(mut a, b"\xff\xe0")
+}
+
+// The tables of block addresses, once every block has its place. The code starts `prefix`
+// bytes into its section.
+fn place_jumps(mut a: Asm, starts: List[u64], prefix: u64) {
+    let len = list.len(a.bytes)
+    for (field, ways) in view a.jumps {
+        while (prefix + len + list.len(a.data)) % 4 != 0 {
+            ir.push(mut a.data, 0)
+        }
+        ir.push(mut a.records, (field, list.len(a.data)))
+        let table = len + list.len(a.data)
+        for way in ways {
+            ir.put_word_le(
+                mut a.data,
+                int.truncate::[u64, u32](int.wrapping_sub(starts[way], table)),
+            )
+        }
+    }
+}
+
+fn lookup_exit(
+    mut a: Asm,
+    p: machine.Plan,
+    at: At,
+    src: u8,
+    dst: u8,
+    way: Option[u64],
+    table: direct.ResultTable,
+) -> Result[(), EncodeFault] {
+    let mut index = src
     if table.low != 0 || index == machine.RAX {
         if index != machine.R10 {
             op(mut a, p, at, machine.Move(dst: machine.Reg(machine.R10), src: machine.Reg(index)))?
@@ -4097,20 +4207,20 @@ fn lookup_exit(mut a: Asm, p: machine.Plan, at: At, exit: LookupExit) -> Result[
     insn(mut a, b"\x48\x8d\x05\x00\x00\x00\x00")?
     let base = list.len(a.bytes)
     start(mut a)
-    byte(mut a, rex(table.shift == 3, exit.dst, 0) | ((index >> 3) << 1))?
+    byte(mut a, rex(table.shift == 3, dst, 0) | ((index >> 3) << 1))?
     if table.shift < 2 {
         byte(mut a, 0x0f)?
         byte(mut a, 0xb6 + table.shift)?
     } else {
         byte(mut a, 0x8b)?
     }
-    byte(mut a, modrm(2, exit.dst, 4))?
+    byte(mut a, modrm(2, dst, 4))?
     byte(mut a, (table.shift << 6) | ((index & 7) << 3))?
     let field = list.len(a.bytes)
     ir.push(mut a.records, (field, list.len(a.data) + field + 4 - base))
     ir.extend(mut a.data, table.entries)
     le32(mut a, 0)?
-    if let Some(to) = exit.to {
+    if let Some(to) = way {
         if to == at.block + 1 {
             return Ok(())
         }
