@@ -148,8 +148,9 @@ fn class_present(root: Dir, rel: String) -> Result[bool, String] waits {
     }
 }
 
-// Removes the oldest files named `prefix…suffix` until everything under `rel` fits. A reader
-// treats an absent pack as a miss, so this takes no lock.
+type Eviction = (i64, String, u64, u64)
+
+// Sort outside the lock. A publisher can replace a candidate while the walk is in progress.
 fn evict_oldest(
     root: Dir,
     name: String,
@@ -158,7 +159,7 @@ fn evict_oldest(
     suffix: String,
     capacity: u64,
 ) -> Result[String, String] waits {
-    let mut files: List[(i64, String, u64)] = list.new()
+    let mut files: List[Eviction] = []
     let mut kept = 0u64
     let mut w = std.dir.walk(root, Some(clone(rel)))
     loop {
@@ -171,10 +172,10 @@ fn evict_oldest(
             continue
         }
         match host.stat(root, clone(e.name)) {
-            Ok(Stat(kind: File, size, modified_ns, ..)) => {
+            Ok(Stat(kind: File, size, modified_ns, inode)) => {
                 kept += size
                 if string.starts_with(e.name, prefix) && string.ends_with(e.name, suffix) {
-                    list.push(mut files, (modified_ns, clone(e.name), size))
+                    list.push(mut files, (modified_ns, clone(e.name), size, inode))
                 }
             },
             Error(NotFound) => {},
@@ -182,11 +183,39 @@ fn evict_oldest(
         }
     }
     list.sort_ordered(mut files)
+    let lock = self_host.acquire_lock(root, "\(rel).lock", true)?
+    let result = evict_candidates(root, name, files, kept, capacity)
+    self_host.release_lock(take lock)
+    take result
+}
+
+fn evict_candidates(
+    root: Dir,
+    name: String,
+    files: List[Eviction],
+    scanned: u64,
+    capacity: u64,
+) -> Result[String, String] waits {
+    let mut kept = scanned
     let mut removed = 0u64
     let mut freed = 0u64
-    for (_, path, size) in files {
+    for (modified, path, size, inode) in files {
         if kept <= capacity {
             break
+        }
+        match host.stat(root, clone(path)) {
+            Ok(
+                Stat(kind: File, inode: id, modified_ns, size: current_size),
+            ) if id == inode && modified_ns == modified && current_size == size => {},
+            Ok(now) => {
+                kept = kept - size + now.size
+                continue
+            },
+            Error(NotFound) => {
+                kept -= size
+                continue
+            },
+            Error(_) => return Error("cannot read the cache entry \(path)"),
         }
         match std.file.remove(root, clone(path)) {
             Ok(()) => {
