@@ -3,7 +3,9 @@
 #include "../../include/hirsel_core_rt_host.h"
 #include "../../include/hirsel_core_rt_direct.h"
 #include <assert.h>
+#include <errno.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,14 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#endif
 
 typedef HirselCoreContext Context;
 typedef HirselCoreChannel Channel;
@@ -161,6 +171,116 @@ static void stack_isolation(Context *ctx) {
     assert(!sigaction(SIGUSR2, &prior, NULL));
     assert(join(ctx, spawn(ctx, exhaust, 1)) == 2);
 }
+
+enum { BatchWave = 40 };
+static unsigned batch_arrived;
+static Word batch_addrs[BatchWave];
+static size_t batch_clear;
+
+static __attribute__((noinline)) uint8_t batch_probe_dirty(Context *ctx, void *result, void *input) {
+    const Word fill = 0x5a5a5a5a5a5a5a5a;
+    Word idx = *(Word *)input;
+    Word mode = idx % Visits;
+    volatile Word buf[12288];
+    __asm__ volatile("" : "=m"(buf));
+    if (idx == 0) {
+        for (batch_clear = 0; batch_clear < 12288 && !buf[batch_clear]; ++batch_clear) {}
+        assert(batch_clear >= 12288 - 512);
+    }
+    batch_addrs[idx] = (Word)&buf[0];
+    ++batch_arrived;
+    while (batch_arrived < BatchWave) assert(hirsel_core_direct_yield(ctx));
+    if (mode == Dense) {
+        for (size_t i = 0; i < 12288; ++i) buf[i] = fill;
+    } else {
+        *(volatile unsigned char *)buf = 0x5a;
+    }
+    if (mode == Foreign) {
+        Word descriptor[6] = {(Word)deep_call}, args[] = {21}, answer = 0;
+        assert(!hirsel_core_foreign_call(ctx, descriptor, args, &answer, 0) && answer == 42);
+    } else if (mode == Signal) {
+        assert(!raise(SIGUSR2));
+    } else if (mode == Cancelled) {
+        deep_signal(0);
+        while (!hirsel_core_poll_cancel(ctx, 0)) hirsel_core_direct_yield(ctx);
+        return 1;
+    }
+    *(Word *)result = (Word)&buf[0];
+    return 0;
+}
+
+static __attribute__((noinline)) uint8_t batch_probe_clean(Context *ctx, void *result, void *input) {
+    const Word fill = 0x5a5a5a5a5a5a5a5a;
+    Word expect_reuse = *(Word *)input;
+    volatile Word buf[12288];
+    __asm__ volatile("" : "=m"(buf));
+    Word here = (Word)&buf[0];
+    for (size_t i = 0; i < 12288; ++i) assert(i < batch_clear ? !buf[i] : buf[i] != fill);
+    for (Word at = here - 8; at > here - (2UL << 20); at -= 8) assert(!*(volatile Word *)at);
+    check_guard();
+    if (expect_reuse) {
+        int matched = 0;
+        for (Word j = 0; j < BatchWave; ++j) {
+            if (batch_addrs[j] == here) {
+                matched = 1;
+                break;
+            }
+        }
+        assert(matched);
+    }
+    ++batch_arrived;
+    while (batch_arrived < BatchWave) assert(hirsel_core_direct_yield(ctx));
+    *(Word *)result = here;
+    return 0;
+}
+
+static void batch_stack_isolation_mode(Context *ctx, Word expect_reuse) {
+    struct sigaction inplace = {.sa_handler = deep_signal}, prior;
+    assert(!sigaction(SIGUSR2, &inplace, &prior));
+    HirselCoreTask *tasks[BatchWave];
+    batch_arrived = 0;
+    for (Word i = 0; i < BatchWave; ++i) {
+        tasks[i] = spawn_limited(ctx, batch_probe_dirty, i, 4096);
+    }
+    while (batch_arrived < BatchWave) assert(hirsel_core_direct_yield(ctx));
+    for (Word i = 0; i < BatchWave; ++i) {
+        if (i % Visits == Cancelled) {
+            hirsel_core_cancel(ctx, tasks[i]);
+            Word out = 0;
+            HirselCoreJoin j = hirsel_core_join(ctx, tasks[i], &out, 0);
+            assert(j.kind || j.status);
+            if (j.causes) hirsel_core_causes_drop(j.causes);
+        } else {
+            assert(join(ctx, tasks[i]) == batch_addrs[i]);
+        }
+    }
+    batch_arrived = 0;
+    for (Word i = 0; i < BatchWave; ++i) {
+        tasks[i] = spawn_limited(ctx, batch_probe_clean, expect_reuse, 4096);
+    }
+    for (Word i = 0; i < BatchWave; ++i) assert(join(ctx, tasks[i]) != 0);
+    assert(!sigaction(SIGUSR2, &prior, NULL));
+}
+
+static void batch_stack_isolation(Context *ctx) {
+    batch_stack_isolation_mode(ctx, 1);
+}
+
+#ifdef __linux__
+static uint8_t batch_fail_pmadv_main(Context *ctx, const HirselCoreProcessConfig *cfg,
+                                     HirselCoreMainResult *out) {
+    assert(cfg && out);
+    batch_stack_isolation_mode(ctx, 1);
+    return 0;
+}
+
+static uint8_t batch_fail_all_main(Context *ctx, const HirselCoreProcessConfig *cfg,
+                                   HirselCoreMainResult *out) {
+    assert(cfg && out);
+    batch_stack_isolation_mode(ctx, 0);
+    return 0;
+}
+#endif
 
 // Another mapping may lie right below a stack's guard.
 static uint8_t overstep(Context *ctx, void *result, void *input) {
@@ -919,6 +1039,29 @@ static Word report_field(const char *report, Word len, const char *key) {
     return value;
 }
 
+static uint8_t dirty_leaf(Context *ctx, void *result, void *input) {
+    volatile unsigned char buf[16384];
+    buf[0] = 0x5a;
+    buf[sizeof buf - 1] = 0xa5;
+    assert(hirsel_core_direct_yield(ctx));
+    *(Word *)result = *(Word *)input + (buf[0] == 0x5a);
+    return 0;
+}
+
+static uint8_t dirty_teardown_main(Context *ctx, const HirselCoreProcessConfig *cfg,
+                                   HirselCoreMainResult *out) {
+    assert(cfg && out);
+    enum { Pending = 12 };
+    HirselCoreTask *tasks[Pending];
+    for (Word i = 0; i < Pending; ++i) {
+        tasks[i] = spawn_limited(ctx, dirty_leaf, i, 4096);
+    }
+    for (Word i = 0; i < Pending; ++i) {
+        assert(join(ctx, tasks[i]) == i + 1);
+    }
+    return 0;
+}
+
 static uint8_t deep_tree_slab_reuse(Context *ctx, const HirselCoreProcessConfig *cfg,
                                     HirselCoreMainResult *out) {
     assert(cfg && out);
@@ -992,6 +1135,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     idle_stack(ctx, false);
     idle_stack(ctx, true);
     stack_isolation(ctx);
+    batch_stack_isolation(ctx);
     concurrent_spawn_reuse(ctx);
     assert(join(ctx, spawn(ctx, tiny_slab_payers, 0)) == 1);
     freed_by_another_task(ctx);
@@ -1040,11 +1184,86 @@ int main(int argc, char **argv) {
     assert(stack_maps > 0 && stack_maps <= 512);
     assert(stack_maps + stack_reuses == total_tasks);
     assert(report_field(report, report_len, "stack_retires") == total_tasks);
-    assert(report_field(report, report_len, "stack_discards") == total_tasks);
+    Word stack_discards = report_field(report, report_len, "stack_discards");
+    assert(stack_discards > 0 && stack_discards <= total_tasks);
+#ifdef __linux__
+    {
+        void *probe = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(probe != MAP_FAILED);
+        struct iovec iov = {probe, page_size};
+        long pm = syscall(440, -10001, &iov, 1, MADV_DONTNEED, 0U);
+        assert(!munmap(probe, page_size));
+        if (pm == (long)page_size) {
+            assert(stack_discards <= total_tasks / 8);
+        }
+    }
+#endif
     assert(report_field(report, report_len, "stack_unmaps") == 0);
     assert(report_field(report, report_len, "stack_warm_bytes") == total_tasks * page_size);
     Word slab_opens = report_field(report, report_len, "slab_opens");
     assert(slab_opens > 0 && report_field(report, report_len, "slab_closes") == slab_opens);
     assert(report_field(report, report_len, "slab_batch_maps") <= 4);
     assert(report_field(report, report_len, "slab_unmaps") <= 16);
+    Word before_teardown = mapped_pages();
+    for (unsigned round = 0; round < 4; ++round) {
+        HirselCoreOsConfig td = {.root_limit = 4UL << 20};
+        assert(!hirsel_core_os_run_with_sources(&td, NULL, NULL, dirty_teardown_main));
+    }
+    assert(mapped_pages() <= before_teardown + 32);
+#ifdef __linux__
+    for (int deny_madv = 0; deny_madv < 2; ++deny_madv) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            assert(!unsetenv("HIRSEL_PROFILE") && !unsetenv("HIRSEL_PROFILE_TASKS"));
+            assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+            struct sock_filter filter_pmadv[] = {
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 440, 0, 1),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+            };
+            struct sock_filter filter_both[] = {
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, nr)),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 440, 0, 1),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_madvise, 0, 3),
+                BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)offsetof(struct seccomp_data, args[2])),
+                BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MADV_DONTNEED, 0, 1),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOMEM),
+                BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+            };
+            struct sock_fprog prog = deny_madv
+                ? (struct sock_fprog){.len = sizeof filter_both / sizeof *filter_both, .filter = filter_both}
+                : (struct sock_fprog){.len = sizeof filter_pmadv / sizeof *filter_pmadv, .filter = filter_pmadv};
+            assert(!prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog));
+            HirselCoreEntryRequirement fgrants[] = {{.kind = 12}};
+            HirselCoreOsConfig cfg = {.root_limit = 16UL << 20,
+                                      .grant_mask = (1UL << 12) | (1UL << 63),
+                                      .parameters = fgrants,
+                                      .parameters_len = 1};
+            uint8_t rc = hirsel_core_os_run_with_sources(
+                &cfg, NULL, NULL, deny_madv ? batch_fail_all_main : batch_fail_pmadv_main);
+            assert(!rc);
+            size_t flen = 0;
+            const char *frep = (const char *)hirsel_core_memory_report(&flen);
+            assert(frep && flen);
+            Word maps = report_field(frep, flen, "stack_maps");
+            Word reuses = report_field(frep, flen, "stack_reuses");
+            Word retires = report_field(frep, flen, "stack_retires");
+            Word unmaps = report_field(frep, flen, "stack_unmaps");
+            Word discards = report_field(frep, flen, "stack_discards");
+            assert(maps + reuses == retires + unmaps);
+            if (deny_madv) {
+                assert(reuses == 0 && unmaps >= BatchWave && discards > 0);
+            } else {
+                assert(reuses == BatchWave && unmaps == 0 && discards >= BatchWave);
+            }
+            _exit(0);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+#endif
 }

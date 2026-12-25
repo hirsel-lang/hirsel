@@ -625,12 +625,303 @@ fn map_stack(reserve: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn take_stack(root: u64) -> u64 noalloc {
-    if rt.borrow(DirectContext, root).owns_pool == 0 {
-        take_locked(root, 10, page_bin(root, 10))
+fn stack_dirty_batch() -> u64 noalloc {
+    32
+}
+
+@private_kernel
+fn stack_dirty_head(bin: u64) -> u64 noalloc {
+    bin + rt.offset_of(PageBin, slots) + 16
+}
+
+@private_kernel
+fn stack_dirty_count(bin: u64) -> u64 noalloc {
+    bin + rt.offset_of(PageBin, slots) + 24
+}
+
+@private_kernel
+fn stack_cached_count(bin: u64) -> u64 noalloc {
+    rt.atomic_load64(bin + 8, Relaxed) + rt.atomic_load64(stack_dirty_count(bin), Relaxed)
+}
+
+@private_kernel
+fn stack_link(stack: u64, reserve: u64) -> u64 noalloc {
+    stack + stack_guard() + reserve - 8
+}
+
+@private_kernel
+fn push_dirty_locked(bin: u64, stack: u64, reserve: u64, warm: u64) -> u64 noalloc {
+    let limit = page_bin_limit(10)
+    let clean = rt.load64(bin + 8)
+    let dirty_slot = stack_dirty_count(bin)
+    let dirty = rt.load64(dirty_slot)
+    if clean + dirty < limit {
+        let head_slot = stack_dirty_head(bin)
+        let link = stack_link(stack, reserve)
+        rt.store64(link - 8, warm)
+        rt.store64(link, rt.load64(head_slot))
+        rt.store64(head_slot, stack)
+        rt.store64(dirty_slot, dirty + 1)
+        dirty + 1
     } else {
-        take_mapping(root, 10)
+        0
     }
+}
+
+@private_kernel
+fn pop_dirty_locked(bin: u64, reserve: u64, limit: u64, out_head: u64) -> u64 noalloc {
+    let dirty_slot = stack_dirty_count(bin)
+    let dirty = rt.load64(dirty_slot)
+    if dirty == 0 {
+        rt.store64(out_head, 0)
+        0
+    } else {
+        let head_slot = stack_dirty_head(bin)
+        let head = rt.load64(head_slot)
+        if dirty <= limit {
+            rt.store64(head_slot, 0)
+            rt.store64(dirty_slot, 0)
+            rt.store64(out_head, head)
+            dirty
+        } else {
+            let mut cur = head
+            let mut i = 1
+            while i < limit {
+                cur = rt.load64(stack_link(cur, reserve))
+                i = i + 1
+            }
+            let last_link = stack_link(cur, reserve)
+            let rest = rt.load64(last_link)
+            rt.store64(last_link, 0)
+            rt.store64(head_slot, rest)
+            rt.store64(dirty_slot, dirty - limit)
+            rt.store64(out_head, head)
+            limit
+        }
+    }
+}
+
+@private_kernel
+fn splice_clean_locked(bin: u64, reserve: u64, head: u64, tail: u64, n: u64) -> u64 noalloc {
+    let limit = page_bin_limit(10)
+    let clean = rt.load64(bin + 8)
+    let dirty = rt.load64(stack_dirty_count(bin))
+    let slots = bin + rt.offset_of(PageBin, slots)
+    let have = clean + dirty
+    if have + n <= limit {
+        rt.store64(stack_link(tail, reserve), rt.load64(slots))
+        rt.store64(slots, head)
+        rt.store64(bin + 8, clean + n)
+        0
+    } else {
+        let mut room = if have < limit {
+            limit - have
+        } else {
+            0
+        }
+        let mut cur = head
+        while cur != 0 && room != 0 {
+            let link = stack_link(cur, reserve)
+            let next = rt.load64(link)
+            rt.store64(link, rt.load64(slots))
+            rt.store64(slots, cur)
+            rt.store64(bin + 8, rt.load64(bin + 8) + 1)
+            cur = next
+            room = room - 1
+        }
+        cur
+    }
+}
+
+@private_kernel
+fn discard_cold_batch(turn: u64, iovs: u64, count: u64) -> u64 noalloc {
+    let mut spins = 0
+    let mut held = rt.atomic_cas64(turn, 0, 1, Acquire) == 0
+    while !held && spins < 1024 {
+        spins = spins + 1
+        if rt.atomic_load64(turn, Relaxed) == 0 {
+            held = rt.atomic_cas64(turn, 0, 1, Acquire) == 0
+        }
+    }
+    let advised = reset_stacks(iovs, count)
+    if held {
+        rt.atomic_store64(turn, 0, Release)
+    }
+    advised
+}
+
+@private_kernel
+fn flush_dirty_batch(root: u64, head: u64, count: u64, obs: u64, want_one: bool) -> u64 noalloc {
+    let iovs = rt.stack_alloc(512, 8)
+    let stacks = rt.stack_alloc(256, 8)
+    let guard = stack_guard()
+    let reserve = rt.borrow(DirectContext, root).stack_reserve
+    let mut cur = head
+    let mut tail = 0
+    let mut second = 0
+    let mut n = 0
+    let mut total_cold = 0
+    while cur != 0 && n < count {
+        let link = stack_link(cur, reserve)
+        let next = rt.load64(link)
+        let warm = rt.load64(link - 8)
+        rt.store64(link - 8, 0)
+        if n == 0 {
+            second = next
+        }
+        tail = cur
+        let cold = reserve - warm
+        rt.store64(stacks + n * 8, cur)
+        rt.store64(iovs + n * 16, cur + guard)
+        rt.store64(iovs + n * 16 + 8, cold)
+        total_cold = total_cold + cold
+        cur = next
+        n = n + 1
+    }
+    let bin = page_bin(root, 10)
+    let single = rt.borrow(DirectContext, root).owns_pool == 0
+    let turn = bin + rt.offset_of(PageBin, scrub)
+    let mut advised = 0
+    if n == 1 {
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
+        }
+        let p = rt.load64(iovs)
+        let len = rt.load64(iovs + 8)
+        let ok = if single {
+            reset_stack(p, len)
+        } else {
+            discard_cold(turn, p, len)
+        }
+        if ok {
+            advised = total_cold
+        }
+    } else if n > 1 {
+        if obs != 0 {
+            observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
+        }
+        advised = if single {
+            reset_stacks(iovs, n)
+        } else {
+            discard_cold_batch(turn, iovs, n)
+        }
+    }
+    let mut picked = 0
+    let mut clean_head = 0
+    let mut clean_tail = 0
+    let mut clean_n = 0
+    if advised == total_cold {
+        if want_one && n != 0 {
+            picked = head
+            rt.store64(stack_link(head, reserve), 0)
+            if n > 1 {
+                clean_head = second
+                clean_tail = tail
+                clean_n = n - 1
+            }
+        } else if n != 0 {
+            clean_head = head
+            clean_tail = tail
+            clean_n = n
+        }
+    } else {
+        let mut done = 0
+        let mut i = 0
+        while i < n {
+            let s = rt.load64(stacks + i * 8)
+            rt.store64(stack_link(s, reserve), 0)
+            let p = rt.load64(iovs + i * 16)
+            let len = rt.load64(iovs + i * 16 + 8)
+            let mut ok = done + len <= advised
+            done = done + len
+            if !ok && n > 1 {
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
+                }
+                ok = if single {
+                    reset_stack(p, len)
+                } else {
+                    discard_cold(turn, p, len)
+                }
+            }
+            if ok {
+                if want_one && picked == 0 {
+                    picked = s
+                } else {
+                    if clean_head == 0 {
+                        clean_head = s
+                        clean_tail = s
+                    } else {
+                        rt.store64(stack_link(clean_tail, reserve), s)
+                        clean_tail = s
+                    }
+                    clean_n = clean_n + 1
+                }
+            } else {
+                unmap(s, reserve + guard)
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 0 - 1)
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+                }
+            }
+            i = i + 1
+        }
+    }
+    if clean_n != 0 {
+        rt.store64(stack_link(clean_tail, reserve), 0)
+        let overflow = if single {
+            splice_clean_locked(bin, reserve, clean_head, clean_tail, clean_n)
+        } else {
+            lock(bin)
+            let extra = splice_clean_locked(bin, reserve, clean_head, clean_tail, clean_n)
+            unlock(bin)
+            extra
+        }
+        let mut drop_s = overflow
+        while drop_s != 0 {
+            let next = rt.load64(stack_link(drop_s, reserve))
+            unmap(drop_s, reserve + guard)
+            if obs != 0 {
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 0 - 1)
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+            }
+            drop_s = next
+        }
+    }
+    picked
+}
+
+@private_kernel
+fn take_stack(root: u64, obs: u64) -> u64 noalloc {
+    let bin = page_bin(root, 10)
+    let rcx = rt.borrow(DirectContext, root)
+    let single = rcx.owns_pool == 0
+    let reserve = rcx.stack_reserve
+    let batch_head = rt.stack_alloc(8, 8)
+    let mut picked = 0
+    let mut again = true
+    while again {
+        again = false
+        let mut popped = 0
+        if single {
+            picked = take_locked(root, 10, bin)
+            if picked == 0 {
+                popped = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
+            }
+        } else {
+            lock(bin)
+            picked = take_locked(root, 10, bin)
+            if picked == 0 {
+                popped = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
+            }
+            unlock(bin)
+        }
+        if picked == 0 && popped != 0 {
+            picked = flush_dirty_batch(root, rt.load64(batch_head), popped, obs, true)
+            again = picked == 0
+        }
+    }
+    picked
 }
 
 @private_kernel
@@ -649,8 +940,8 @@ fn start_stack(t: u64) noalloc {
     let tv = rt.borrow_mut(DirectTask, t)
     let cx = rt.borrow_mut(DirectContext, tv.child)
     let reserve = cx.stack_reserve
-    let cached = take_stack(cx.root)
     let obs = cx.block_observer
+    let cached = take_stack(cx.root, obs)
     if obs != 0 {
         observe_lifecycle(
             obs,
@@ -707,7 +998,8 @@ fn discard_cold(turn: u64, stack: u64, n: u64) -> bool noalloc {
 @private_kernel
 fn retire_stack(ctx: u64, t: u64) noalloc {
     let cx = rt.borrow(DirectContext, ctx)
-    let word = rt.borrow(DirectTask, t).stack
+    let tv = rt.borrow(DirectTask, t)
+    let word = tv.stack
     let depth = word & 31
     let stack = word - (word & 4095)
     let reserve = cx.stack_reserve
@@ -715,7 +1007,7 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
     let root = cx.root
     let obs = cx.block_observer
     let bin = page_bin(root, 10)
-    let cached = rt.atomic_load64(bin + 8, Relaxed)
+    let cached = stack_cached_count(bin)
     let page = guard_size()
     let warm = if cached < 128 && depth > 0 {
         aligned((depth + 1) << 12, page)
@@ -723,43 +1015,108 @@ fn retire_stack(ctx: u64, t: u64) noalloc {
         page
     }
     if reserve <= 67108864 && cached < page_bin_limit(10) {
-        let ok = if reserve > warm {
+        if reserve > warm && batch_reset_enabled() {
             let cold = reserve - warm
+            rt.zero(stack + guard + cold, warm)
             if obs != 0 {
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
+                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), warm)
             }
-            let scrubbed = if rt.borrow(DirectContext, root).owns_pool == 0 {
-                reset_stack(stack + guard, cold)
+            let q_head = rt.borrow(TaskQueue, queue(ctx)).head
+            // @record let flush_now = q_head == 0
+            // @live-begin
+            let flush_now = q_head == 0
+                || (
+                    cx.test_run == 0
+                        && tv.waiter == 0
+                        && q_head == rt.borrow(IdleTask, idle_task(cx.unit_root)).blocked
+                )
+            // @live-end
+            let single = rt.borrow(DirectContext, root).owns_pool == 0
+            let batch_head = rt.stack_alloc(8, 8)
+            let mut dirty_n = 0
+            let mut flush_n = 0
+            if single {
+                dirty_n = push_dirty_locked(bin, stack, reserve, warm)
+                if dirty_n >= stack_dirty_batch() || (flush_now && dirty_n != 0) {
+                    flush_n = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
+                }
             } else {
-                discard_cold(bin + rt.offset_of(PageBin, scrub), stack + guard, cold)
+                lock(bin)
+                dirty_n = push_dirty_locked(bin, stack, reserve, warm)
+                if dirty_n >= stack_dirty_batch() || (flush_now && dirty_n != 0) {
+                    flush_n = pop_dirty_locked(bin, reserve, stack_dirty_batch(), batch_head)
+                }
+                unlock(bin)
             }
-            if scrubbed {
-                rt.zero(stack + guard + cold, warm)
+            if dirty_n == 0 {
+                unmap(stack, reserve + guard)
                 if obs != 0 {
-                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), warm)
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+                }
+            } else {
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
+                }
+                if warm > 16384 {
+                    rt.atomic_store64(deep_stacks(bin), host_nanos(1) | 1, Release)
+                }
+                if flush_n != 0 {
+                    let ignored = flush_dirty_batch(
+                        root,
+                        rt.load64(batch_head),
+                        flush_n,
+                        obs,
+                        false,
+                    )
+                }
+            }
+        } else {
+            let ok = if reserve > warm {
+                let cold = reserve - warm
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_discards), 1)
+                }
+                let scrubbed = if rt.borrow(DirectContext, root).owns_pool == 0 {
+                    reset_stack(stack + guard, cold)
+                } else {
+                    discard_cold(bin + rt.offset_of(PageBin, scrub), stack + guard, cold)
+                }
+                if scrubbed {
+                    rt.zero(stack + guard + cold, warm)
+                    if obs != 0 {
+                        observe_lifecycle(
+                            obs,
+                            rt.offset_of(LifecycleCounters, stack_warm_bytes),
+                            warm,
+                        )
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                rt.zero(stack + guard, reserve)
+                if obs != 0 {
+                    observe_lifecycle(
+                        obs,
+                        rt.offset_of(LifecycleCounters, stack_warm_bytes),
+                        reserve,
+                    )
                 }
                 true
+            }
+            if !ok || !keep_stack(root, stack) {
+                unmap(stack, reserve + guard)
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
+                }
             } else {
-                false
-            }
-        } else {
-            rt.zero(stack + guard, reserve)
-            if obs != 0 {
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_warm_bytes), reserve)
-            }
-            true
-        }
-        if !ok || !keep_stack(root, stack) {
-            unmap(stack, reserve + guard)
-            if obs != 0 {
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_unmaps), 1)
-            }
-        } else {
-            if obs != 0 {
-                observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
-            }
-            if warm > 16384 {
-                rt.atomic_store64(deep_stacks(bin), host_nanos(1) | 1, Release)
+                if obs != 0 {
+                    observe_lifecycle(obs, rt.offset_of(LifecycleCounters, stack_retires), 1)
+                }
+                if warm > 16384 {
+                    rt.atomic_store64(deep_stacks(bin), host_nanos(1) | 1, Release)
+                }
             }
         }
     } else {
@@ -833,11 +1190,16 @@ fn park_trimming(root: u64, p: u64, signal: u64, ticket: u64, at: u64) noalloc {
 fn trim_stacks(root: u64, p: u64, signal: u64, ticket: u64) -> bool noalloc {
     let bin = page_bin(root, 10)
     let slots = bin + rt.offset_of(PageBin, slots)
+    let dirty_head_slot = stack_dirty_head(bin)
+    let dirty_count_slot = stack_dirty_count(bin)
     let reserve = rt.borrow(DirectContext, root).stack_reserve
     lock(bin)
     let mut stack = rt.load64(slots)
     rt.store64(slots, 0)
     rt.store64(bin + 8, 0)
+    let mut dirty = rt.load64(dirty_head_slot)
+    rt.store64(dirty_head_slot, 0)
+    rt.store64(dirty_count_slot, 0)
     unlock(bin)
     let mut idle = true
     while stack != 0 {
@@ -850,6 +1212,35 @@ fn trim_stacks(root: u64, p: u64, signal: u64, ticket: u64) -> bool noalloc {
             unmap(stack, reserve + stack_guard())
         }
         stack = next
+    }
+    while dirty != 0 {
+        let link = mapping_link(root, 10, dirty)
+        let next = rt.load64(link)
+        let warm = rt.load64(link - 8)
+        idle = idle
+            && rt.atomic_load32(signal, Acquire) == ticket
+            && (p == 0 || !poll_backend(p, 0))
+        if idle {
+            let keep_warm = if warm < 16384 {
+                warm
+            } else {
+                16384
+            }
+            rt.store64(link - 8, 0)
+            rt.store64(link, 0)
+            if (reserve > keep_warm && !reset_stack(dirty + stack_guard(), reserve - keep_warm))
+                || !keep_mapping(root, 10, dirty) {
+                unmap(dirty, reserve + stack_guard())
+            }
+        } else {
+            lock(bin)
+            let kept = push_dirty_locked(bin, dirty, reserve, warm)
+            unlock(bin)
+            if kept == 0 {
+                unmap(dirty, reserve + stack_guard())
+            }
+        }
+        dirty = next
     }
     idle
 }
