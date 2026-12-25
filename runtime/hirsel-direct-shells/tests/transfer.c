@@ -52,6 +52,9 @@ extern void hirsel_core_causes_drop(Word);
 extern Word hirsel_core_channel_depth(Word);
 extern Word hirsel_core_conn_client(Word);
 extern void hirsel_core_cancel(Word, Word);
+extern uint8_t hirsel_core_check_cancel(Word, Word);
+extern uint8_t hirsel_core_task_drop(Word, Word);
+extern const char *hirsel_core_memory_report(Word *);
 extern Word hirsel_core_shared_local(Word, Word, Word, Word);
 
 static Word N;
@@ -669,6 +672,334 @@ static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static Word parse_report_u64(const char *report, Word len, const char *key) {
+    size_t klen = strlen(key);
+    for (Word i = 0; i + klen < len; ++i) {
+        if (!memcmp(report + i, key, klen)) {
+            Word v = 0;
+            Word j = i + klen;
+            assert(j < len && report[j] >= '0' && report[j] <= '9');
+            while (j < len && report[j] >= '0' && report[j] <= '9') {
+                v = v * 10 + (Word)(report[j] - '0');
+                ++j;
+            }
+            return v;
+        }
+    }
+    assert(!"missing report key");
+    return 0;
+}
+
+typedef struct {
+    Word size;
+    Word seed;
+    Word *done_flag;
+} EmptyRowsArg;
+
+static uint8_t empty_rows_body(Word ctx, Word *out, Word *input) {
+    (void)ctx;
+    EmptyRowsArg a;
+    memcpy(&a, input, sizeof a);
+    uint8_t *dst = (uint8_t *)out;
+    for (Word i = 0; i < a.size; ++i) {
+        dst[i] = (uint8_t)((a.seed * 73 + i * 29 + 11) & 0xff);
+    }
+    if (a.done_flag) {
+        __atomic_store_n(a.done_flag, 1, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+static uint8_t empty_rows_cancel_body(Word ctx, Word *out, Word *input) {
+    Word *started = (Word *)input[0];
+    Word size = input[1];
+    uint8_t *dst = (uint8_t *)out;
+    for (Word i = 0; i < size; ++i) dst[i] = 0x5c;
+    __atomic_store_n(started, 1, __ATOMIC_RELEASE);
+    while (!hirsel_core_check_cancel(ctx, 0)) {
+        struct timespec ts = {0, 100000};
+        nanosleep(&ts, NULL);
+    }
+    return 1;
+}
+
+static uint8_t empty_rows_units(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Word initial = available(ctx);
+    const Word sizes[] = {0, 8, 16, 64, 256};
+    const Word aligns[] = {1, 8, 16, 16, 8};
+
+    for (unsigned si = 0; si < sizeof sizes / sizeof *sizes; ++si) {
+        Word sz = sizes[si];
+        Word al = aligns[si];
+        Unit u = {
+            .bridge = empty_rows_body,
+            .layout = {{sizeof(EmptyRowsArg), 8, sizeof(EmptyRowsArg), 0}, {sz, al, sz, 0}},
+            .input = {sizeof(EmptyRowsArg)},
+            .output = {sz},
+        };
+        // Joined empty_rows units across multiple iterations.
+        for (Word iter = 0; iter < 16; ++iter) {
+            EmptyRowsArg arg = {sz, si * 100 + iter + 1, NULL};
+            UnitSpawn s = hirsel_core_spawn_unit(ctx, 10, 4096, (Word *)&arg, &u, 0);
+            uint8_t guarded[320];
+            memset(guarded, 0xa5, sizeof guarded);
+            join_value(ctx, s, (Word *)(guarded + 32));
+            for (Word i = 0; i < 32; ++i) assert(guarded[i] == 0xa5);
+            for (Word i = 0; i < sz; ++i) {
+                uint8_t want = (uint8_t)((arg.seed * 73 + i * 29 + 11) & 0xff);
+                assert(guarded[32 + i] == want);
+            }
+            for (Word i = 32 + sz; i < sizeof guarded; ++i) assert(guarded[i] == 0xa5);
+        }
+
+        // Completed unit dropped without join.
+        Word done = 0;
+        EmptyRowsArg darg = {sz, si * 100 + 99, &done};
+        UnitSpawn ds = hirsel_core_spawn_unit(ctx, 10, 4096, (Word *)&darg, &u, 0);
+        assert(ds.task && !ds.status);
+        while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+        struct timespec settle = {0, 1000000};
+        nanosleep(&settle, NULL);
+        assert(!hirsel_core_task_drop(ctx, ds.task));
+
+        // Running unit cancelled and joined (kind == 2).
+        Unit cu = {
+            .bridge = empty_rows_cancel_body,
+            .layout = {{16, 8, 16, 0}, {sz, al, sz, 0}},
+            .input = {16},
+            .output = {sz},
+        };
+        Word started = 0;
+        Word carg[2] = {(Word)&started, sz};
+        UnitSpawn cs = hirsel_core_spawn_unit(ctx, 10, 4096, carg, &cu, 0);
+        assert(cs.task && !cs.status);
+        while (!__atomic_load_n(&started, __ATOMIC_ACQUIRE)) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+        hirsel_core_cancel(ctx, cs.task);
+        uint8_t untouched[320];
+        memset(untouched, 0x3c, sizeof untouched);
+        Join cj = hirsel_core_join(ctx, cs.task, (Word *)(untouched + 32), 0);
+        assert(cj.kind == 2 && !cj.status);
+        if (cj.causes) hirsel_core_causes_drop(cj.causes);
+        for (Word i = 0; i < sizeof untouched; ++i) assert(untouched[i] == 0x3c);
+
+        // Running unit cancelled via task_drop.
+        started = 0;
+        UnitSpawn cdrop = hirsel_core_spawn_unit(ctx, 10, 4096, carg, &cu, 0);
+        assert(cdrop.task && !cdrop.status);
+        while (!__atomic_load_n(&started, __ATOMIC_ACQUIRE)) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+        assert(!hirsel_core_task_drop(ctx, cdrop.task));
+    }
+
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
+    return 0;
+}
+
+typedef struct {
+    Word buf_ptr, buf_len, buf_cap;
+    Word compact_ptr, compact_len, compact_cap;
+    Word fixed_ptr, fixed_len, fixed_cap;
+    Word expected_orig;
+} MultiSeqOut;
+
+static uint8_t multi_seq_unit_body(Word ctx, Word *out, Word *input) {
+    Word n = input[0];
+    Word orig = allocate(ctx, n, n);
+    for (Word i = 0; i < n; ++i) ((uint8_t *)orig)[i] = (uint8_t)(i * 19 + 3);
+    Word big = allocate(ctx, 512, 512);
+    for (Word i = 0; i < 37; ++i) ((uint8_t *)big)[i] = (uint8_t)(0x80 + i);
+    MultiSeqOut res = {
+        .buf_ptr = orig, .buf_len = n, .buf_cap = n,
+        .compact_ptr = big, .compact_len = 37, .compact_cap = 512,
+        .fixed_ptr = (Word)"hello", .fixed_len = 5, .fixed_cap = 0,
+        .expected_orig = orig,
+    };
+    memcpy(out, &res, sizeof res);
+    return 0;
+}
+
+static uint8_t return_client_unit_body(Word ctx, Word *out, Word *input) {
+    (void)ctx;
+    *out = *input;
+    return 0;
+}
+
+static uint8_t tagged_enum_unit_body(Word ctx, Word *out, Word *input) {
+    Word tag = input[0];
+    Word client = input[1];
+    Word n = input[2];
+    Word res[6] = {tag, 0xdeadbeefUL, 0xdeadbeefUL, 0xdeadbeefUL, 0xdeadbeefUL, 0x1122334455667788UL};
+    if (tag == 0) {
+        Word p = allocate(ctx, n, n);
+        memset((void *)p, 0x7a, n);
+        res[1] = p;
+        res[2] = n;
+        res[3] = n;
+        res[5] = p;
+        hirsel_core_client_drop(ctx, client);
+    } else {
+        res[4] = client;
+    }
+    memcpy(out, res, sizeof res);
+    return 0;
+}
+
+static uint8_t nonempty_rows_unit_controls(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Word initial = available(ctx);
+
+    // Control A: adoptable + compacting + fixed kind-0 sequences returned from unit.
+    Word multi_rows[] = {
+        0, 0, 1, 1,
+        24, 0, 1, 1,
+        48, 0, 1, 1,
+    };
+    Unit multi_u = {
+        .bridge = multi_seq_unit_body,
+        .layout = {{8, 8, 8, 0}, {sizeof(MultiSeqOut), 8, sizeof(MultiSeqOut), 0}},
+        .input = {8},
+        .output = {sizeof(MultiSeqOut), (Word)multi_rows, 3},
+    };
+    Word req_n = 1024;
+    MultiSeqOut got = {0};
+    UnitSpawn ms = hirsel_core_spawn_unit(ctx, 10, 4096, &req_n, &multi_u, 0);
+    join_value(ctx, ms, (Word *)&got);
+    assert(got.buf_ptr == got.expected_orig && got.buf_len == req_n && got.buf_cap == req_n);
+    for (Word i = 0; i < req_n; ++i) {
+        assert(((uint8_t *)got.buf_ptr)[i] == (uint8_t)(i * 19 + 3));
+    }
+    assert(got.compact_ptr && got.compact_len == 37 && got.compact_cap == 37);
+    for (Word i = 0; i < 37; ++i) {
+        assert(((uint8_t *)got.compact_ptr)[i] == (uint8_t)(0x80 + i));
+    }
+    assert(got.fixed_ptr && got.fixed_len == 5 && got.fixed_cap == 5);
+    assert(!memcmp((void *)got.fixed_ptr, "hello", 5));
+    hirsel_core_refunds_drain(ctx);
+    // Exact logical charge: req_n + aligned(37, 8)=40 + aligned(5, 8)=8.
+    assert(available(ctx) == initial - (req_n + 40 + 8));
+    hirsel_core_free_value(ctx, got.buf_ptr, req_n);
+    hirsel_core_free_value(ctx, got.compact_ptr, 40);
+    hirsel_core_free_value(ctx, got.fixed_ptr, 8);
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
+
+    // Control B: client handle (kind 1) returned from unit.
+    Channel ch = hirsel_core_conn_new(ctx, 1, 520, seq, 24, 0);
+    assert(ch.sender && !ch.status);
+    Word client_row[] = {0, 1, 0, 0};
+    Unit cli_u = {
+        .bridge = return_client_unit_body,
+        .layout = {{8, 8, 8, 0}, {8, 8, 8, 0}},
+        .input = {8, (Word)client_row, 1},
+        .output = {8, (Word)client_row, 1},
+    };
+    Word returned_client = 0;
+    UnitSpawn cs = hirsel_core_spawn_unit(ctx, 10, 4096, &ch.sender, &cli_u, 0);
+    join_value(ctx, cs, &returned_client);
+    assert(returned_client);
+    ch.sender = returned_client;
+    Word msg_p = allocate(ctx, 520, 520);
+    memset((void *)msg_p, 0x42, 520);
+    Word msg[] = {msg_p, 520, 520};
+    post(ctx, ch, msg);
+    Word rec[3] = {0, 0, 0};
+    receive(ctx, ch, rec);
+    assert(rec[0] == msg_p && rec[1] == 520 && rec[2] == 520 && *(uint8_t *)rec[0] == 0x42);
+    hirsel_core_free_value(ctx, rec[0], 520);
+    close_pair(ctx, ch);
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
+
+    // Control C: tagged union (kind 8 + kind 64 zeroing + kind 0 list + kind 1 client).
+    Word in_rows[] = {8, 1, 0, 0};
+    Word out_rows[] = {
+        0, 8 | (2UL << 32), 0UL | (64UL << 32), 0,
+        8, 0, 1, 1,
+        32, 64 | (64UL << 32), 8, 0,
+        8, 64, 24, 0,
+        32, 1, 0, 0,
+    };
+    Unit enum_u = {
+        .bridge = tagged_enum_unit_body,
+        .layout = {{24, 8, 24, 0}, {48, 8, 48, 0}},
+        .input = {24, (Word)in_rows, 1},
+        .output = {48, (Word)out_rows, 5},
+    };
+    for (Word tag = 0; tag < 2; ++tag) {
+        Channel ec = hirsel_core_conn_new(ctx, 1, 520, seq, 24, 0);
+        assert(ec.sender && !ec.status);
+        Word ein[3] = {tag, ec.sender, 520};
+        Word eout[6] = {0};
+        UnitSpawn es = hirsel_core_spawn_unit(ctx, 10, 4096, ein, &enum_u, 0);
+        join_value(ctx, es, eout);
+        assert(eout[0] == tag);
+        if (tag == 0) {
+            assert(eout[1] == eout[5] && eout[2] == 520 && eout[3] == 520);
+            assert(eout[4] == 0);
+            for (Word i = 0; i < 520; ++i) assert(((uint8_t *)eout[1])[i] == 0x7a);
+            hirsel_core_free_value(ctx, eout[1], 520);
+            assert(!hirsel_core_inbox_drop(ctx, ec.receiver));
+        } else {
+            assert(eout[1] == 0 && eout[2] == 0 && eout[3] == 0);
+            assert(eout[4] != 0 && eout[5] == 0x1122334455667788UL);
+            ec.sender = eout[4];
+            Word mp = allocate(ctx, 520, 520);
+            memset((void *)mp, 0x99, 520);
+            Word mb[] = {mp, 520, 520};
+            post(ctx, ec, mb);
+            Word rb[3] = {0, 0, 0};
+            receive(ctx, ec, rb);
+            assert(rb[0] == mp && rb[1] == 520 && *(uint8_t *)rb[0] == 0x99);
+            hirsel_core_free_value(ctx, rb[0], 520);
+            close_pair(ctx, ec);
+        }
+    }
+
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
+    return 0;
+}
+
+static uint8_t empty_rows_zero_alloc_leaf(Word ctx, Word *out, Word *input) {
+    (void)ctx;
+    Word v = input[0];
+    for (Word i = 0; i < 8; ++i) out[i] = v * 17 + i;
+    return 0;
+}
+
+static uint8_t empty_rows_zero_child_slabs(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Word initial = available(ctx);
+    Unit u = {
+        .bridge = empty_rows_zero_alloc_leaf,
+        .layout = {{8, 8, 8, 0}, {64, 16, 64, 0}},
+        .input = {8},
+        .output = {64},
+    };
+    for (Word i = 0; i < 64; ++i) {
+        UnitSpawn s = hirsel_core_spawn_unit(ctx, 10, 4096, &i, &u, 0);
+        Word res[8] = {0};
+        join_value(ctx, s, res);
+        for (Word j = 0; j < 8; ++j) assert(res[j] == i * 17 + j);
+    }
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
+    return 0;
+}
+
 int main(void) {
     Word params[] = {9, 0, 23, 0};
     Word input[40] = {1 << 22, [5]=(1 << 9) | (1 << 23), [7]=(Word)params, [8]=2, [35]=2, [38]=2};
@@ -683,5 +1014,32 @@ int main(void) {
     input[35] = 4;
     assert(!hirsel_core_os_run(input, 0, backpressure_stress));
     assert(!hirsel_core_os_run(input, 0, channel_wake_and_release_laws));
+    assert(!hirsel_core_os_run(input, 0, nonempty_rows_unit_controls));
+    Word observed_input[64] = {
+        1 << 22,
+        [5] = (1 << 9) | (1UL << 63),
+        [7] = (Word)params,
+        [8] = 1,
+        [35] = 2,
+        [39] = (Word)"/dev/null",
+    };
+    assert(!hirsel_core_os_run(observed_input, 0, empty_rows_units));
+    Word report_len = 0;
+    const char *report = hirsel_core_memory_report(&report_len);
+    assert(report && report_len > 0);
+    Word retained = parse_report_u64(report, report_len, "\"retained_bytes\":");
+    Word slab_opens = parse_report_u64(report, report_len, "\"slab_opens\":");
+    Word slab_closes = parse_report_u64(report, report_len, "\"slab_closes\":");
+    assert(retained == 0 && slab_opens == slab_closes);
+
+    // 64 zero-alloc empty_rows units must keep the parent result block in place
+    // and open zero child slabs (only the parent's own slabs, <= 4).
+    assert(!hirsel_core_os_run(observed_input, 0, empty_rows_zero_child_slabs));
+    report = hirsel_core_memory_report(&report_len);
+    assert(report && report_len > 0);
+    retained = parse_report_u64(report, report_len, "\"retained_bytes\":");
+    slab_opens = parse_report_u64(report, report_len, "\"slab_opens\":");
+    slab_closes = parse_report_u64(report, report_len, "\"slab_closes\":");
+    assert(retained == 0 && slab_opens == slab_closes && slab_opens <= 4);
     puts("Direct connection, pool and dedicated ownership transfers passed");
 }
