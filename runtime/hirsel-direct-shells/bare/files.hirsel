@@ -388,6 +388,36 @@ fn component_name(name: u64, path: u64) -> bool noalloc {
     ok
 }
 
+@private_kernel
+fn protected_leaf(cfg: u64, st: u64) -> bool noalloc {
+    let live = rt.borrow(LiveConfig, cfg)
+    let n = live.secret_files_len
+    let mut found = false
+    if n != 0 {
+        let id = rt.stack_alloc(24, 8)
+        stat_identity(st, id)
+        let dev = rt.load64(id)
+        let ino = rt.load64(id + 8)
+        let mut i = 0
+        while !found && i < n {
+            let row = live.secret_files + 24 * i
+            found = rt.load64(row + 16) != 0 && rt.load64(row) == dev && rt.load64(row + 8) == ino
+            i = i + 1
+        }
+    }
+    found
+}
+
+@private_kernel
+fn protected_entry(cfg: u64, dir: u64, name: u64) -> bool noalloc {
+    if rt.borrow(LiveConfig, cfg).secret_files_len == 0 {
+        false
+    } else {
+        let st = rt.stack_alloc(160, 8)
+        leaf_info(dir, name, st) == 0 && protected_leaf(cfg, st)
+    }
+}
+
 // Only a plain open (op 0) and a regular open (op 81) take a nested name. The regular open
 // follows no link in it.
 @private_kernel
@@ -444,7 +474,9 @@ fn regular(
         }
         if rt.sys_errno(fd) != 0 {
             directory_error(fd)
-        } else if c.hirsel_core_host_fstat(fd, st) != 0 || (stat_mode(st) & 0xf000) != 0x8000 {
+        } else if c.hirsel_core_host_fstat(fd, st) != 0
+            || (stat_mode(st) & 0xf000) != 0x8000
+            || protected_leaf(cfg, st) {
             let closed = c.hirsel_core_host_close(fd)
             result(0, 2, 0)
         } else if mode == 7u8 {
@@ -452,28 +484,43 @@ fn regular(
             let device_read_unavailable = 0x40000001
             result(0, (device_read_unavailable << 32) | 5, 0)
         } else {
-            let direct = if mode == 6u8 {
-                enable_direct(fd)
+            let truncated = if mode == 1u8 || mode == 5u8 || mode == 6u8 {
+                truncate_file(fd)
             } else {
                 0
             }
-            if rt.sys_errno(direct) != 0 {
+            if rt.sys_errno(truncated) != 0 {
                 let closed = c.hirsel_core_host_close(fd)
-                file_error(direct)
+                file_error(truncated)
             } else {
-                // A umask may clear the owner's execute bit.
-                if op == 84u8 && (stat_mode(st) & 64) == 0 {
-                    let closed = c.hirsel_core_host_close(fd)
-                    result(0, file_error(0 - 1).error, 1)
+                let direct = if mode == 6u8 {
+                    enable_direct(fd)
                 } else {
-                    let origin = if op == 119u8 {
-                        created() | owner_only()
-                    } else if mode == 3u8 {
-                        created()
+                    0
+                }
+                if rt.sys_errno(direct) != 0 {
+                    let closed = c.hirsel_core_host_close(fd)
+                    file_error(direct)
+                } else {
+                    // A umask may clear the owner's execute bit.
+                    if op == 84u8 && (stat_mode(st) & 64) == 0 {
+                        let closed = c.hirsel_core_host_close(fd)
+                        result(0, file_error(0 - 1).error, 1)
                     } else {
-                        0
+                        let origin = if op == 119u8 {
+                            created() | owner_only()
+                        } else if mode == 3u8 {
+                            created()
+                        } else {
+                            0
+                        }
+                        file_record(
+                            cfg,
+                            fd,
+                            16,
+                            below_bits(dir, id) | origin | (rt.u64(mode) << 32),
+                        )
                     }
-                    file_record(cfg, fd, 16, below_bits(dir, id) | origin | (rt.u64(mode) << 32))
                 }
             }
         }
@@ -905,7 +952,11 @@ fn named_info(ctx: u64, op: u64, base: u64, name: u64, buf: u64, site: u64) -> u
         } else {
             let found = leaf_info(parent, rt.load64(leaf), buf)
             unpin(base, parent)
-            found
+            if found == 0 && protected_leaf(config_of(ctx), buf) {
+                0 - 13
+            } else {
+                found
+            }
         }
     }
 }
@@ -940,6 +991,9 @@ fn local_stat(ctx: u64, op: u8, record: u64, name: u64, site: u64) -> StatOutcom
         }
     } else if op == 46u8 && record != 0 && nested_name(name) {
         rc = named_info(ctx, 46, rt.load64(record), name, buf, site)
+    }
+    if rc == 0 && protected_leaf(config_of(ctx), buf) {
+        rc = 0 - 13
     }
     if rc == 0 {
         inode = rt.load64(buf + 8)

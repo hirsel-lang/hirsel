@@ -51,7 +51,10 @@ extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_send_secret(Word, Word, Buffer *, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
+typedef struct { Outcome outcome; Word inode; } StatOutcome;
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Buffer *, void *, Word);
+extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_secret_hmac_sha256(Word, Word, Buffer *, unsigned char *, Word);
 extern Outcome hirsel_core_secret_derive_hkdf_sha256(Word, Word, Buffer *, Buffer *, Word, Buffer *, Word);
 extern Outcome hirsel_core_secret_sign(Word, Word, Word, Word, Buffer *, Buffer *, Word);
@@ -923,6 +926,88 @@ static uint8_t closed(Word ctx, Word cfg, Word out) {
     return enter(ctx, cfg, out);
 }
 
+static void assert_hardlink_blocked(Word ctx, Word dir, const char *path, bool symlink_leaf) {
+    Buffer name = {(void *)path, strlen(path), 0};
+    for (uint8_t mode = 0; mode <= 7; ++mode) {
+        Outcome r = hirsel_core_host_op(ctx, 0, dir, &name, mode, 0);
+        assert(!r.status && !r.value && r.error == (mode == 3 ? 3 : 2));
+    }
+    Outcome reg = hirsel_core_host_dir_entry(ctx, 81, dir, &name, 0, 0);
+    assert(!reg.status && !reg.value && reg.error == 2);
+    if (symlink_leaf) return;
+    StatOutcome st = hirsel_core_host_stat(ctx, 46, dir, &name, 0, 0);
+    assert(!st.outcome.status && st.outcome.error == 2 && !st.inode);
+    Word words[4] = {0};
+    Outcome pst = hirsel_core_host_dir_entry(ctx, 87, dir, &name, words, 0);
+    assert(!pst.status && pst.error == 2 && !words[0] && !words[1]);
+    Outcome rm = hirsel_core_host_op(ctx, 8, dir, &name, 0, 0);
+    assert(!rm.status && rm.error == 2);
+    Outcome rmt = hirsel_core_host_op(ctx, 9, dir, &name, 0, 0);
+    assert(!rmt.status && rmt.error == 2);
+    Buffer moved = text("moved.key"), plain = text("plain.key");
+    for (uint8_t op = 14; ; op = 214) {
+        Outcome mv_src = hirsel_core_host_dir_entry(ctx, op, dir, &name, &moved, 0);
+        assert(!mv_src.status && mv_src.error == 2);
+        Outcome mv_dst = hirsel_core_host_dir_entry(ctx, op, dir, &plain, &name, 0);
+        assert(!mv_dst.status && mv_dst.error == 2);
+        if (op == 214) break;
+    }
+}
+
+static uint8_t hardlink_denied(Word ctx, Word cfg, Word out) {
+    Word dir = hirsel_core_entry_grant(cfg, 0, 1);
+    assert(dir);
+    assert_hardlink_blocked(ctx, dir, "hard.key", false);
+    assert_hardlink_blocked(ctx, dir, "hard.env", false);
+    assert_hardlink_blocked(ctx, dir, "sub/nested.key", false);
+    assert_hardlink_blocked(ctx, dir, "sub_link/nested.key", false);
+    assert_hardlink_blocked(ctx, dir, "sym.key", true);
+    Buffer sub_name = text("sub");
+    Outcome rmt_sub = hirsel_core_host_op(ctx, 9, dir, &sub_name, 0, 0);
+    assert(!rmt_sub.status && rmt_sub.error == 2);
+    Word sub = ok(hirsel_core_host_op(ctx, 43, dir, &sub_name, 0, 0));
+    assert(sub);
+    Buffer nested = text("nested.key"), moved = text("moved.key"), dummy = text("dummy.key");
+    for (uint8_t mode = 0; mode <= 7; ++mode) {
+        Outcome r = hirsel_core_host_op(ctx, 0, sub, &nested, mode, 0);
+        assert(!r.status && !r.value && r.error == (mode == 3 ? 3 : 2));
+    }
+    Outcome sreg = hirsel_core_host_dir_entry(ctx, 81, sub, &nested, 0, 0);
+    assert(!sreg.status && !sreg.value && sreg.error == 2);
+    StatOutcome sst = hirsel_core_host_stat(ctx, 46, sub, &nested, 0, 0);
+    assert(!sst.outcome.status && sst.outcome.error == 2 && !sst.inode);
+    Word swords[4] = {0};
+    Outcome spst = hirsel_core_host_dir_entry(ctx, 87, sub, &nested, swords, 0);
+    assert(!spst.status && spst.error == 2 && !swords[0] && !swords[1]);
+    assert(hirsel_core_host_op(ctx, 8, sub, &nested, 0, 0).error == 2);
+    assert(hirsel_core_host_op(ctx, 9, sub, &nested, 0, 0).error == 2);
+    assert(hirsel_core_host_dir_entry(ctx, 14, sub, &nested, &moved, 0).error == 2);
+    assert(hirsel_core_host_dir_entry(ctx, 214, sub, &nested, &moved, 0).error == 2);
+    assert(hirsel_core_host_dir_entry(ctx, 14, sub, &dummy, &nested, 0).error == 2);
+    // Positive controls: a normal file in the same Dir still stats, reads, truncates, writes and renames.
+    Buffer plain = text("plain.key"), plain2 = text("plain2.key");
+    StatOutcome pst = hirsel_core_host_stat(ctx, 46, dir, &plain, 0, 0);
+    assert(!pst.outcome.status && !pst.outcome.error && pst.outcome.value == 13 && pst.inode);
+    Word words[4] = {0};
+    ok(hirsel_core_host_dir_entry(ctx, 87, dir, &plain, words, 0));
+    assert(words[1] == 13);
+    Word rf = ok(hirsel_core_host_op(ctx, 0, dir, &plain, 0, 0));
+    char bytes[32] = {0};
+    Buffer rbuf = {bytes, 0, sizeof bytes};
+    assert(ok(hirsel_core_host_op(ctx, 1, rf, &rbuf, 0, 0)) == 13 && !memcmp(bytes, "K=value-value", 13));
+    ok(hirsel_core_host_op(ctx, 3, rf, 0, 0, 0));
+    Word wf = ok(hirsel_core_host_op(ctx, 0, dir, &plain, 1, 0));
+    StatOutcome trunc_st = hirsel_core_host_stat(ctx, 46, dir, &plain, 0, 0);
+    assert(!trunc_st.outcome.status && !trunc_st.outcome.error && trunc_st.outcome.value == 0);
+    Buffer restore = text("K=value-value");
+    Outcome wr = hirsel_core_host_op(ctx, 2, wf, &restore, 0, 0);
+    assert(!wr.status && !wr.error && wr.written == 13);
+    ok(hirsel_core_host_op(ctx, 3, wf, 0, 0, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, dir, &plain, &plain2, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, dir, &plain2, &plain, 0));
+    return enter(ctx, cfg, out);
+}
+
 static unsigned open_files(void) {
     unsigned n = 0;
     for (int fd = 0; fd < 1024; ++fd) n += fcntl(fd, F_GETFD) >= 0;
@@ -1232,8 +1317,39 @@ static void file_grants(void) {
     memcpy(dirs + 2, roots[9].root, sizeof roots[9].root);
     input[7] = (Word)params[1];
     assert(hirsel_core_os_run(input, (Word)names[1], unreachable) == 103 && !was_read(watch));
-    // The same inode outside the root has no ancestor in it.
+    // The same inode outside the root has no ancestor in it, so launch succeeds,
+    // while every file open, stat, truncate, unlink, remove_tree or rename on a
+    // hardlinked secret inside the granted Dir is refused.
     assert(!link("roots/app/keys/secret.key", "roots/other/hard.key"));
+    fixture("roots/app/keys/env.secret", "K=dotenv-secret", 15);
+    assert(!link("roots/app/keys/env.secret", "roots/other/hard.env"));
+    assert(!mkdir("roots/other/sub", 0700));
+    assert(!link("roots/app/keys/secret.key", "roots/other/sub/nested.key"));
+    assert(!symlink("sub", "roots/other/sub_link"));
+    assert(!symlink("hard.key", "roots/other/sym.key"));
+    fixture("roots/other/sub/dummy.key", "x", 1);
+    Word hard_dir[2] = SLOT("\0view:rw:classify_executable,read_posix_metadata:roots/other");
+    memcpy(dirs + 2, hard_dir, sizeof hard_dir);
+    rows[0].source = (View)VIEW("file:roots/app/keys/secret.key");
+    rows[1].source = (View)VIEW("dotenv:roots/app/keys/env.secret#K");
+    entered = false;
+    assert(!hirsel_core_os_run(input, (Word)names[1], hardlink_denied) && entered && was_read(watch));
+    {
+        char check[32] = {0};
+        FILE *f = fopen("roots/app/keys/secret.key", "rb");
+        assert(f && fread(check, 1, sizeof check, f) == 13 && !memcmp(check, "K=value-value", 13) && !fclose(f));
+        f = fopen("roots/app/keys/env.secret", "rb");
+        assert(f && fread(check, 1, sizeof check, f) == 15 && !memcmp(check, "K=dotenv-secret", 15) && !fclose(f));
+        struct stat st_hard, st_env, st_nested;
+        assert(!stat("roots/other/hard.key", &st_hard) && st_hard.st_size == 13);
+        assert(!stat("roots/other/hard.env", &st_env) && st_env.st_size == 15);
+        assert(!stat("roots/other/sub/nested.key", &st_nested) && st_nested.st_size == 13);
+    }
+    assert(!unlink("roots/other/sym.key") && !unlink("roots/other/sub_link")
+           && !unlink("roots/other/sub/nested.key") && !unlink("roots/other/sub/dummy.key")
+           && !rmdir("roots/other/sub") && !unlink("roots/other/hard.env")
+           && !unlink("roots/app/keys/env.secret"));
+    memcpy(dirs + 2, roots[9].root, sizeof roots[9].root);
     rows[1].source = rows[0].source;
     assert(!hirsel_core_os_run(input, (Word)names[1], enter) && was_read(watch));
 

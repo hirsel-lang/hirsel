@@ -812,7 +812,8 @@ const SECRET_OTHER: u8 = 3
 // A function's body, or a finalizer's, which has no parameters.
 type CodeBody: plain {
     unit: u32,
-    params: source.syntax.Range
+    params: source.syntax.Range,
+    local_base: u32
 }
 
 fn secret_source(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, f: CodeBody, e: u32) -> u8 {
@@ -844,7 +845,7 @@ fn secret_source(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, f: CodeBody,
             if out == SECRET_NONE {
                 out = SECRET_SEALED
             }
-        } else if param_value(m, nodes, f, inner) {
+        } else if param_value(m, c, nodes, f, inner) {
             out = SECRET_PARAM
         } else {
             return SECRET_OTHER
@@ -866,35 +867,81 @@ fn secret_typed(c: Ctx, t: u32) -> bool {
         }
 }
 
-fn param_value(
-    m: source.syntax.Module,
-    nodes: BodyNodes,
-    f: CodeBody,
-    e: source.syntax.ExprId,
-) -> bool {
-    let source.syntax.Name(token: t) = source.syntax.expr(m, e) else {
-        return false
+fn place_root_local(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> Option[u32] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Name(..) => {
+            let i: u64 = int.widen(e.index)
+            if i < list.len(c.item.kind) && c.item.kind[i] == LOCAL {
+                Some(c.item.target[i])
+            } else {
+                None
+            }
+        },
+        source.syntax.Field(base: b, ..)
+            | source.syntax.Index(base: b, ..)
+            | source.syntax.Ascribe(value: b, ..)
+            | source.syntax.Moved(operand: b, ..) => place_root_local(m, c, b),
+        _ => None,
     }
-    let name = token_text(m, t)
+}
+
+fn local_mutated(m: source.syntax.Module, c: Ctx, nodes: BodyNodes, loc: u32) -> bool {
     for si in nodes.stmts {
-        if let source.syntax.Let(name: n, ..) = m.stmts[int.widen(si)] && token_text(m, n) == name {
-            return false
+        if let source.syntax.Assign(target: tg, ..) = m.stmts[int.widen(si)] {
+            if place_root_local(m, c, tg) == Some(loc) {
+                return true
+            }
         }
     }
-    for pi in nodes.pats {
-        if let source.syntax.Bind(
-            name: b,
-            ..,
-        ) = m.patterns[int.widen(pi)] && token_text(m, b) == name {
-            return false
-        }
-    }
-    for j in low(f.params) .. high(f.params) {
-        if token_text(m, m.params[j].name) == name {
+    for ai in nodes.args {
+        let arg = m.args[int.widen(ai)]
+        if arg.mode == source.syntax.MUT && place_root_local(m, c, arg.value) == Some(loc) {
             return true
         }
     }
     false
+}
+
+fn param_value(
+    m: source.syntax.Module,
+    c: Ctx,
+    nodes: BodyNodes,
+    f: CodeBody,
+    e: source.syntax.ExprId,
+) -> bool {
+    if f.local_base == NONE || f.params.len == 0 {
+        return false
+    }
+    let source.syntax.Name(..) = source.syntax.expr(m, e) else {
+        return false
+    }
+    let i: u64 = int.widen(e.index)
+    if i >= list.len(c.item.kind) || c.item.kind[i] != LOCAL {
+        return false
+    }
+    let loc = c.item.target[i]
+    let base: u64 = int.widen(f.local_base)
+    let li: u64 = int.widen(loc)
+    if li < base || li >= base + int.widen(f.params.len) {
+        return false
+    }
+    if m.params[low(f.params) + (li - base)].mode == source.syntax.MUT {
+        return false
+    }
+    !local_mutated(m, c, nodes, loc)
+}
+
+fn is_core_secret_share(m: source.syntax.Module, target: u32) -> bool {
+    let ci: u64 = int.widen(target)
+    if ci >= list.len(m.functions) {
+        return false
+    }
+    let h = view m.functions[ci]
+    let u = view m.units[int.widen(h.unit)]
+    u.package == CORE_PACKAGE
+        && list.len(u.module) == 1
+        && u.module[0] == "secret"
+        && spelled(m, h.name, "share")
 }
 
 // `depth` bounds the names and helpers followed, since only those can form a cycle.
@@ -915,62 +962,53 @@ fn sealed_value(
         source.syntax.Ascribe(value: v, ..) => sealed_value(m, c, nodes, f, v, depth),
         source.syntax.Call(args: args, ..) => {
             let i: u64 = int.widen(e.index)
-            let target = handle_call_target(m, e.index)
-            let alias = match target {
-                Some((q, op)) => spelled(m, q, "secret") && spelled(m, op, "share"),
-                None => false
-            }
-            if !alias && i < list.len(c.item.kind) && c.item.kind[i] == FUNCTION {
-                return sealed_helper(m, c, f, c.item.target[i], depth - 1)
-            }
-            let Some((q, op)) = target else {
+            if i >= list.len(c.item.kind) {
                 return false
             }
-            if spelled(m, q, "secret") && spelled(m, op, "seal") {
+            let k = c.item.kind[i]
+            if k == FUNCTION {
+                if is_core_secret_share(m, c.item.target[i]) && args.len == 1 {
+                    return sealed_value(m, c, nodes, f, m.args[low(args)].value, depth)
+                }
+                return sealed_helper(m, c, f, c.item.target[i], depth - 1)
+            }
+            if (k == UNWRAP || k == UNWRAP_VIEW) && args.len == 1 {
+                return sealed_value(m, c, nodes, f, m.args[low(args)].value, depth)
+            }
+            let Some((q, op)) = handle_call_target(m, e.index) else {
+                return false
+            }
+            if k == HANDLE_TAKE && spelled(m, q, "secret") && spelled(m, op, "seal") {
                 return true
+            }
+            if k != LIBRARY_CALL {
+                return false
             }
             // A narrowed secret keeps the origin of the one it was made from.
             let narrowed = spelled(m, q, "secret") && spelled(m, op, "narrow") && args.len == 2
-            (
-                narrowed
-                    || (
-                        alias
-                            || (spelled(m, q, "result") || spelled(m, q, "option"))
-                                && spelled(m, op, "unwrap")
-                    )
-                        && args.len == 1
-            )
-                && sealed_value(m, c, nodes, f, m.args[low(args)].value, depth)
+            let shared = spelled(m, q, "secret") && spelled(m, op, "share") && args.len == 1
+            (narrowed || shared) && sealed_value(m, c, nodes, f, m.args[low(args)].value, depth)
         },
-        source.syntax.Name(token: t) => {
-            let name = token_text(m, t)
-            for j in low(f.params) .. high(f.params) {
-                if token_text(m, m.params[j].name) == name {
-                    return false
-                }
+        source.syntax.Name(..) => {
+            let i: u64 = int.widen(e.index)
+            if i >= list.len(c.item.kind) || c.item.kind[i] != LOCAL {
+                return false
             }
-            for pi in nodes.pats {
-                if let source.syntax.Bind(
-                    name: b,
-                    ..,
-                ) = m.patterns[int.widen(pi)] && token_text(m, b) == name {
-                    return false
-                }
+            let loc = c.item.target[i]
+            let li: u64 = int.widen(loc)
+            if li >= list.len(c.item.local_binding) || c.item.local_binding[li] != Immutable {
+                return false
             }
-            let mut found = false
             for si in nodes.stmts {
-                if let source.syntax.Let(
-                    name: n,
-                    value: v,
-                    ..,
-                ) = m.stmts[int.widen(si)] && token_text(m, n) == name {
-                    if !sealed_value(m, c, nodes, f, v, depth - 1) {
+                let su: u64 = int.widen(si)
+                if su < list.len(c.item.binds) && c.item.binds[su] == loc {
+                    let source.syntax.Let(mutable: false, value: v, ..) = m.stmts[su] else {
                         return false
                     }
-                    found = true
+                    return sealed_value(m, c, nodes, f, v, depth - 1)
                 }
             }
-            found
+            false
         },
         _ => false,
     }
@@ -1001,7 +1039,21 @@ fn sealed_helper(m: source.syntax.Module, c: Ctx, f: CodeBody, target: u32, dept
         args: list.new(),
     )
     walk_expr_nodes(m, mut nodes, h.body)
-    sealed_value(m, c, nodes, CodeBody(unit: h.unit, params: h.params), t, depth)
+    let body = CodeBody(unit: h.unit, params: h.params, local_base: NONE)
+    for ei in nodes.exprs {
+        if let source.syntax.Return(
+            value: rv,
+            ..,
+        ) = source.syntax.expr(m, source.syntax.ExprId(index: ei)) {
+            let Some(v) = rv else {
+                return false
+            }
+            if !sealed_value(m, c, nodes, body, v, depth) {
+                return false
+            }
+        }
+    }
+    sealed_value(m, c, nodes, body, t, depth)
 }
 
 // Tests and the entry hold their Secret parameters as grants, so they cannot defer them.
@@ -2032,6 +2084,7 @@ type FactsWalk {
     ended: List[u32],
     // The bodies to read, or none for all of them, and what answers for the others.
     read: List[bool],
+    local_base: List[u32],
     earlier: Option[AuthorityFacts],
     packed: FactRows,
     facts: AuthorityFacts
@@ -2086,6 +2139,7 @@ fn begin_facts(
         next: 0,
         ended: list.new(),
         read: list.new(),
+        local_base: ir.dup(local_base),
         earlier: None,
         packed: no_fact_rows(),
         facts: take facts,
@@ -2120,6 +2174,7 @@ fn no_walk() -> FactsWalk {
         next: 0,
         ended: list.new(),
         read: list.new(),
+        local_base: ir.empty_list(),
         earlier: None,
         packed: no_fact_rows(),
         facts: no_facts(),
@@ -2211,7 +2266,12 @@ fn unread_facts(m: source.syntax.Module, c: Ctx, fi: u64, mut w: FactsWalk) -> b
 fn body_facts(m: source.syntax.Module, c: Ctx, fi: u64, nodes: BodyNodes, mut w: FactsWalk) {
     ir.clear(mut w.ended)
     let f = view m.functions[fi]
-    code_facts(m, c, fi, CodeBody(unit: f.unit, params: f.params), nodes, mut w)
+    let base = if fi < list.len(w.local_base) {
+        w.local_base[fi]
+    } else {
+        NONE
+    }
+    code_facts(m, c, fi, CodeBody(unit: f.unit, params: f.params, local_base: base), nodes, mut w)
 }
 
 // A finalizer's grants belong to the code that makes its owner (FAIL-11, CAP-10).
@@ -2240,7 +2300,7 @@ fn finalizer_facts(m: source.syntax.Module, c: Ctx, fi: u64, r: u32, mut w: Fact
         m,
         c,
         fi,
-        CodeBody(unit: unit, params: source.syntax.Range(start: 0, len: 0)),
+        CodeBody(unit: unit, params: source.syntax.Range(start: 0, len: 0), local_base: NONE),
         nodes,
         mut w,
     )
