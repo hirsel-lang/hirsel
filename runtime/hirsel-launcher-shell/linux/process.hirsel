@@ -241,9 +241,11 @@ fn child_setup(
     argv: u64,
     parent: u64,
     streams: u64,
-    extra: u64,
-    env: u64,
+    options: u64,
+    state: u64,
 ) -> u64 noalloc {
+    let o = rt.borrow(StartOptions, options)
+    let st = rt.borrow(LinuxLaunchState, state)
     let zero = rt.stack_alloc(32, 8)
     rt.zero(zero, 32)
     let mut rc = rt.syscall(157, 1, 9)
@@ -284,26 +286,26 @@ fn child_setup(
     if !failed(rc) && errors {
         rc = install(4, 4)
     }
-    if rc == 0 && rt.load64(env + 200) != 0 {
-        rc = store_install(rt.load64(env + 200))
+    if rc == 0 && st.store_plan != 0 {
+        rc = store_install(st.store_plan)
     }
-    if rc == 0 && rt.load64(env + 208) != 0 {
-        rc = confine_test_report(rt.load64(env + 208))
+    if rc == 0 && st.report_dir != 0 {
+        rc = confine_test_report(st.report_dir)
     }
-    if rc == 0 && (extra & 0xffffffff) != 0 {
-        rc = install(extra & 0xffffffff, 8)
+    if rc == 0 && o.fixture_fd != 0 {
+        rc = install(o.fixture_fd, 8)
     }
-    if !failed(rc) && rt.load64(env) != 0 {
-        rc = install(rt.load64(env + 80), 4)
+    if !failed(rc) && st.resolver_fd != 0 {
+        rc = install(st.resolver_fd, 4)
     }
-    if !failed(rc) && rt.load64(env + 256) != 0 {
-        rc = install(rt.load64(env + 256), rt.load64(env + 256))
+    if !failed(rc) && st.compiler_fd != 0 {
+        rc = install(st.compiler_fd, st.compiler_fd)
     }
-    if !failed(rc) && rt.load64(env + 352) != 0 {
-        rc = install(rt.load64(env + 352), rt.load64(env + 352))
+    if !failed(rc) && st.places_stream != 0 {
+        rc = install(st.places_stream, st.places_stream)
     }
-    if !failed(rc) && (extra >> 32) != 0 {
-        rc = install(extra >> 32, 7)
+    if !failed(rc) && o.rights_fd != 0 && rights_installs_fd(o.rights_delivery) {
+        rc = install(o.rights_fd, 7)
     }
     if !failed(rc) && rt.load64(rt.global(start_lock)) != 0 {
         rc = install(rt.load64(rt.global(start_lock)), 5)
@@ -319,14 +321,14 @@ fn child_setup(
         rc = rt.syscall(14, 2, zero, 0, 8)
     }
     if rc == 0 {
-        rc = rt.syscall(322, exe, zero, argv, rt.load64(env + 216), 4096)
+        rc = rt.syscall(322, exe, zero, argv, st.envp, 4096)
         // binfmt_misc refuses AT_EMPTY_PATH on a close-on-exec descriptor.
         // Keep CLOEXEC and address the same pinned image through procfs.
         if rc == 0 - 2 {
             let path = rt.stack_alloc(32, 8)
             rt.copy(path, rt.global(str__proc_self_fd_), 14)
             decimal(path + 14, exe)
-            rc = rt.syscall(59, path, argv, rt.load64(env + 216))
+            rc = rt.syscall(59, path, argv, st.envp)
         }
         if rc == 0 - 13 || rc == 0 - 1 {
             rc = 0 - (0x800 | (0 - rc))
@@ -342,9 +344,9 @@ fn start(
     cwd: u64,
     argv: u64,
     streams: u64,
-    extra: u64,
+    options: u64,
     pipe: u64,
-    env: u64,
+    state: u64,
 ) -> u64 noalloc {
     let tx = duplicate(rt.load32(pipe + 4), 12)
     close_fd(rt.load32(pipe + 4))
@@ -357,7 +359,7 @@ fn start(
         // CLONE_PIDFD | SIGCHLD. Container filters hide clone3 but allow this.
         let child = rt.syscall(56, 0x1011, 0, handle)
         if child == 0 {
-            rt.store64(msg, child_setup(exe, cwd, argv, parent, streams, extra, env))
+            rt.store64(msg, child_setup(exe, cwd, argv, parent, streams, options, state))
             let sent = write_all(tx, msg, 8)
             let exited = rt.syscall(231, 127)
         }
@@ -419,17 +421,21 @@ fn rewind_input(fd: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn launch_channels(exe: u64, env: u64, place: bool, standalone: bool) -> u64 noalloc {
+fn launch_channels(exe: u64, state: u64, place: bool, standalone: bool) -> u64 noalloc {
     let s = rt.stack_alloc(56, 8)
     let mut fd = 0
     if facts(exe, s) == 0 && verified_seal(exe, s) && rt.load64(s + 48) >= 64 {
         let compiler = rt.stack_alloc(8, 8)
         rt.store64(compiler, 0)
-        fd = image_resolver_checked(exe, rt.load64(s + 48), env, place, standalone, compiler)
+        let res = state + rt.offset_of(LinuxLaunchState, resolver)
+        fd = image_resolver_checked(exe, rt.load64(s + 48), res, place, standalone, compiler)
         if !failed(fd) && rt.load64(compiler) != 0 {
-            rt.store64(
-                env + 256,
-                c.hirsel_core_compiler_launch(3, 0, rt.load64(rt.global(compiler_limits))),
+            let st = rt.borrow_mut(LinuxLaunchState, state)
+            st
+                .compiler_fd = c.hirsel_core_compiler_launch(
+                3,
+                0,
+                rt.load64(rt.global(compiler_limits)),
             )
         }
     }
@@ -461,91 +467,96 @@ fn rights_channel(p: u64, n: u64) -> u64 noalloc {
     }
 }
 
-// env: resolver entry pointer, its text from +16 and fd at +80; the rights
-// entry text from +88, Store plan and report fd at +200, the child's whole envp at +216,
-// the compiler entry text from +224 and its fd at +256, eleven envp slots at +264, a test's places stream at +352.
 @private_kernel
-fn os_start(
-    exe: u64,
-    cwd: u64,
-    argv: u64,
-    streams: u64,
-    extra: u64,
-    place: u64,
-    store: u64,
-    controls: u64,
-) -> u64 noalloc {
-    let pipe = rt.stack_alloc(8, 8)
-    let env = rt.stack_alloc(360, 8)
-    rt.zero(env, 360)
-    rt.store64(env + 200, store)
-    if controls != 0 {
-        rt.store64(env + 208, rt.load64(controls + 8))
-        rt.store64(env + 352, rt.load64(controls + 64))
-    }
-    let standalone = place == 0 && extra == 0 && controls == 0
-    let resolver = if store == 0 {
-        launch_channels(exe, env, place != 0, standalone)
+fn os_start(exe: u64, cwd: u64, argv: u64, streams: u64, options: u64) -> u64 noalloc {
+    if !start_options_valid(options) {
+        0 - 22
     } else {
-        0
-    }
-    let compiler = rt.load64(env + 256)
-    if failed(resolver) {
-        resolver
-    } else if failed(compiler) {
-        if resolver != 0 {
-            close_fd(resolver)
+        let o = rt.borrow(StartOptions, options)
+        let pipe = rt.stack_alloc(8, 8)
+        let state = rt.stack_alloc(bytes[LinuxLaunchState], 8)
+        rt.zero(state, bytes[LinuxLaunchState])
+        let st = rt.borrow_mut(LinuxLaunchState, state)
+        st.store_plan = o.store_plan
+        if o.controls != 0 {
+            st.report_dir = rt.load64(o.controls + 8)
+            st.places_stream = rt.load64(o.controls + 64)
         }
-        compiler
-    } else {
-        rt.store64(env + 80, resolver)
-        let mut at = env + 264
-        if rt.load64(env) != 0 {
-            rt.store64(at, rt.load64(env))
-            at = at + 8
-        }
-        if place != 0 {
-            rt.store64(at, rt.load64(place))
-            at = at + 8
-        } else if (extra >> 32) != 0 {
-            rights_entry(env + 88)
-            rt.store64(at, env + 88)
-            at = at + 8
-        }
-        if compiler != 0 {
-            rt.copy(env + 224, rt.global(str_HIRSEL_COMPILER_), 16)
-            decimal(env + 240, compiler)
-            rt.store64(at, env + 224)
-            at = at + 8
-        }
-        copy_test_controls(at, controls)
-        let envp = session_envp(env + 264)
-        rt.store64(env + 216, envp)
-        let mut rc = if failed(envp) {
-            envp
+        let is_place = resolver_is_place(o.resolver_mode)
+        let standalone = !is_place
+            && o.extra_env_entry == 0
+            && o.fixture_fd == 0
+            && o.rights_fd == 0
+            && o.controls == 0
+        let resolver = if o.store_plan == 0 && resolver_enabled(o.resolver_mode) {
+            launch_channels(exe, state, is_place, standalone)
         } else {
-            rt.syscall(293, pipe, 0x80000)
+            0
         }
-        if rc == 0 {
-            rc = start(exe, cwd, argv, streams, extra, pipe, env)
-            close_fd(rt.load32(pipe))
-        }
-        if exec_denied(rc) && rt.load64(rt.global(file_exec)) == 0 {
-            rt.store64(rt.global(file_exec), 1)
-            rc = rt.syscall(293, pipe, 0x80000)
+        let compiler = st.compiler_fd
+        if failed(resolver) {
+            resolver
+        } else if failed(compiler) {
+            if resolver != 0 {
+                close_fd(resolver)
+            }
+            compiler
+        } else {
+            st.resolver_fd = resolver
+            let own = state + rt.offset_of(LinuxLaunchState, own_envp)
+            let mut at = own
+            let res_entry = rt.borrow(ResolverEnv, state + rt.offset_of(LinuxLaunchState, resolver))
+                .entry
+            if res_entry != 0 {
+                rt.store64(at, res_entry)
+                at = at + 8
+            }
+            if o.extra_env_entry != 0 {
+                rt.store64(at, o.extra_env_entry)
+                at = at + 8
+            }
+            if o.rights_fd != 0 && rights_emits_env(o.rights_delivery) {
+                let rights_buf = state + rt.offset_of(LinuxLaunchState, rights_text)
+                rights_entry(rights_buf)
+                rt.store64(at, rights_buf)
+                at = at + 8
+            }
+            if compiler != 0 {
+                let comp_buf = state + rt.offset_of(LinuxLaunchState, compiler_text)
+                rt.copy(comp_buf, rt.global(str_HIRSEL_COMPILER_), 16)
+                decimal(comp_buf + 16, compiler)
+                rt.store64(at, comp_buf)
+                at = at + 8
+            }
+            copy_test_controls(at, o.controls)
+            let envp = session_envp(own)
+            st.envp = envp
+            let mut rc = if failed(envp) {
+                envp
+            } else {
+                rt.syscall(293, pipe, 0x80000)
+            }
             if rc == 0 {
-                rc = start(exe, cwd, argv, streams, extra, pipe, env)
+                rc = start(exe, cwd, argv, streams, options, pipe, state)
                 close_fd(rt.load32(pipe))
             }
+            if exec_denied(rc) && rt.load64(rt.global(file_exec)) == 0 {
+                rt.store64(rt.global(file_exec), 1)
+                rc = rt.syscall(293, pipe, 0x80000)
+                if rc == 0 {
+                    rc = start(exe, cwd, argv, streams, options, pipe, state)
+                    close_fd(rt.load32(pipe))
+                }
+            }
+            session_release(envp, own)
+            if compiler != 0 {
+                close_fd(compiler)
+            }
+            if resolver != 0 {
+                close_fd(resolver)
+            }
+            rc
         }
-        session_release(envp, env + 264)
-        if compiler != 0 {
-            close_fd(compiler)
-        }
-        if resolver != 0 {
-            close_fd(resolver)
-        }
-        rc
     }
 }
 

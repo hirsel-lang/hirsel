@@ -49,7 +49,132 @@ fn launcher_tables(b: Build) -> Result[(), String] waits {
             string.as_bytes(order), "\(out)/host/\(target).symbols",
         )?
     }
-    Ok(())
+    launcher_contract_laws(b)
+}
+
+// Extract the complete normalized `fn os_start(...) -> ... {` signature from a process file.
+fn os_start_signature(source: String, label: String) -> Result[String, String] {
+    let mut collecting = false
+    let mut sig = string.new()
+    for line in lines(source) {
+        let t = string.trim(line)
+        if !collecting {
+            if string.starts_with(t, "fn os_start(") {
+                collecting = true
+                string.push(mut sig, t)
+                if string.ends_with(t, "{") {
+                    return Ok(take sig)
+                }
+            }
+        } else {
+            if !string.is_empty(t) {
+                string.push(mut sig, " ")
+                string.push(mut sig, t)
+            }
+            if string.ends_with(t, "{") {
+                return Ok(take sig)
+            }
+        }
+    }
+    Error("missing fn os_start signature in \(label)")
+}
+
+// Class-level contract laws for R-04.1:
+// 1. Exact cross-OS os_start signature parity between Linux and Darwin.
+// 2. Zero raw env slab byte-offset arithmetic or untyped 80/88/360B stack slabs across all 3 crates.
+// 3. Zero bit-packed extra/place punning or pointer-to-pointer place indirection.
+fn launcher_contract_laws(b: Build) -> Result[(), String] waits {
+    let h = view b.host
+    let linux_proc = text(h, b.runtime, ["cat", "hirsel-launcher-shell/linux/process.hirsel"])?
+    let darwin_proc = text(h, b.runtime, ["cat", "hirsel-launcher-shell/darwin/process.hirsel"])?
+    let linux_sig = os_start_signature(clone(linux_proc), "linux/process.hirsel")?
+    let darwin_sig = os_start_signature(clone(darwin_proc), "darwin/process.hirsel")?
+    verify(
+        linux_sig
+            == darwin_sig, "cross-OS os_start signature drift: linux=\(linux_sig) darwin=\(darwin_sig)",
+    )?
+    verify(
+        string.contains(
+            linux_sig,
+            "options: u64",
+        ), "expected typed options: u64 parameter on os_start, got \(linux_sig)",
+    )?
+
+    let linux_res = text(h, b.runtime, ["cat", "hirsel-launcher-shell/linux/resolver.hirsel"])?
+    for (
+        label,
+        src,
+    ) in [
+        ("linux/process.hirsel", clone(linux_proc)),
+        ("linux/resolver.hirsel", clone(linux_res)),
+    ] {
+        for forbidden in [
+            "rt.stack_alloc(360",
+            "env + 16",
+            "env + 41",
+            "env + 42",
+            "env + 80",
+            "env + 88",
+            "env + 200",
+            "env + 208",
+            "env + 216",
+            "env + 224",
+            "env + 240",
+            "env + 256",
+            "env + 264",
+            "env + 352",
+        ] {
+            verify(
+                !string.contains(
+                    src,
+                    forbidden,
+                ), "forbidden raw env slab offset `\(forbidden)` in \(label)",
+            )?
+        }
+    }
+
+    for path in [
+        "hirsel-serving-linux/ingress.hirsel",
+        "hirsel-serving-linux/helper.hirsel",
+        "hirsel-job-launcher/tests/laws.hirsel",
+    ] {
+        let src = text(h, b.runtime, ["cat", clone(path)])?
+        verify(
+            string.contains(
+                src,
+                "bytes[ResolverEnv]",
+            ), "expected shared bytes[ResolverEnv] in \(path)",
+        )?
+        for forbidden in ["rt.stack_alloc(80", "rt.stack_alloc(88"] {
+            verify(
+                !string.contains(
+                    src,
+                    forbidden,
+                ), "forbidden untyped resolver slab `\(forbidden)` in \(path)",
+            )?
+        }
+    }
+
+    for dir in ["native", "linux", "darwin"] {
+        for file in files_in(b, "hirsel-launcher-shell/\(dir)")? {
+            let src = text(h, b.runtime, ["cat", clone(file)])?
+            for forbidden in [
+                "extra >> 32",
+                "extra & 0xffffffff",
+                "rights << 32",
+                "rt.load64(place)",
+                "let env = [entry, 0u64]",
+            ] {
+                verify(
+                    !string.contains(
+                        src,
+                        forbidden,
+                    ), "forbidden untyped spawn punning `\(forbidden)` in \(file)",
+                )?
+            }
+        }
+    }
+    report(h, "launcher StartOptions & ResolverEnv contract laws passed")
 }
 
 fn launcher_package(b: Build) -> Result[(), String] waits {
@@ -769,7 +894,9 @@ fn launcher_slots(
     let work = "\(out)/\(target).fixture"
     run(h, out, ["mkdir", clone(work)])?
     launcher_children(h, work, "/bin")?
+    launcher_contract_laws(b)?
     if !arm {
+        launcher_start_options(b, work, prefix)?
         launcher_merge(b, work, prefix)?
         launcher_place(b, work, prefix)?
         launcher_place_client(b, work)?
@@ -994,6 +1121,118 @@ fn launcher_guest(b: Build, vm: String, exe: String) -> Result[(), String] waits
             && string.contains(output, "37/37 table entries exercised"),
         "ARM64 guest did not finish launcher tests",
     )
+}
+
+fn launcher_start_options(b: Build, work: String, prefix: String) -> Result[(), String] waits {
+    let h = view b.host
+    let cwd = "\(b.runtime)/hirsel-launcher-shell"
+    let root = "\(work)/start-options"
+    run(h, work, ["mkdir", "-p", clone(root)])?
+    compile_unit(
+        b,
+        "linux-x86_64",
+        get(h, "\(cwd)/tests/start_options_probe.hirsel")?,
+        "start-options-probe.o",
+    )?
+    run(
+        h,
+        cwd,
+        [
+            "gcc",
+            "-pie",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_start_options_probe", "\(b.work)/start-options-probe.o",
+            "-o", "\(root)/start-options-probe",
+        ],
+    )?
+    let shell = "runtime/hirsel-launcher-shell"
+    let host = "tools/self-hosting/prepared_host"
+    let slot_files: List[
+        String,
+    ] = [
+        "\(shell)/native", "\(shell)/linux", "\(shell)/x86_64.hirsel", "\(host).hirsel", "\(host)_linux.hirsel", "\(host)_x86_64.hirsel", "\(shell)/archive.hirsel", "\(shell)/tests/start_options_slot.hirsel",
+    ]
+    launcher_object(b, "linux-x86_64", slot_files, "\(b.work)/start-options-slot.o")?
+    run(
+        h,
+        cwd,
+        [
+            "gcc",
+            "-no-pie",
+            "-pthread",
+            "entry.S",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_start_options_slot", "\(b.work)/start-options-slot.o", "\(prefix).host.o", "\(prefix).hybrid.o", "\(prefix).runtime.a",
+            "-o", "\(root)/start-options-slot",
+        ],
+    )?
+    let probe = "\(root)/start-options-probe"
+
+    let matrix = invoke(h, root, ["./start-options-slot", "matrix", clone(probe)], b"")?
+    verify(
+        matrix.code
+            == 0, "start-options matrix failed with code \(matrix.code): \(string.lossy_utf8(matrix.diagnostics))",
+    )?
+
+    let pm = invoke(
+        h,
+        root,
+        ["env", "-i", "SOURCE=from-place-env", "./start-options-slot", "pm", clone(probe)],
+        b"",
+    )?
+    let pm_out = string.lossy_utf8(pm.data)
+    verify(
+        pm.code == 0
+            && string.contains(pm_out, "A:place-probe\n")
+            && string.contains(pm_out, "R:CLOSED\n")
+            && string.contains(pm_out, "F:CLOSED\n")
+            && !string.contains(
+                pm_out,
+                "E:PLACE_CLIENT_CREDENTIAL=",
+            ), "place_exec missing-value case failed (code \(pm.code)): \(pm_out)",
+    )?
+
+    let pp = invoke(
+        h,
+        root,
+        ["env", "-i", "SOURCE=from-place-env", "./start-options-slot", "pp", clone(probe)],
+        b"",
+    )?
+    let pp_out = string.lossy_utf8(pp.data)
+    verify(
+        pp.code == 0
+            && string.contains(pp_out, "A:place-probe\n")
+            && string.contains(
+                pp_out,
+                "E:PLACE_CLIENT_CREDENTIAL=from-place-env\n",
+            ), "place_exec present-value case failed (code \(pp.code)): \(pp_out)",
+    )?
+
+    let hr = invoke(h, root, ["./start-options-slot", "hr", clone(probe)], b"")?
+    let hr_err = string.lossy_utf8(hr.diagnostics)
+    verify(
+        hr.code == 0
+            && string.contains(hr_err, "A:host-probe\n")
+            && string.contains(hr_err, "E:HIRSEL_SERVING_PINS=pin123\n")
+            && string.contains(hr_err, "R:OPEN:SEALED_PAYLOAD\n")
+            && !string.contains(
+                hr_err,
+                "HIRSEL_SECRET_RIGHTS=",
+            ), "host_child rights case failed (code \(hr.code)): \(hr_err)",
+    )?
+
+    let he = invoke(h, root, ["./start-options-slot", "he", clone(probe)], b"")?
+    let he_err = string.lossy_utf8(he.diagnostics)
+    verify(
+        he.code == 0
+            && string.contains(he_err, "A:host-probe\n")
+            && string.contains(he_err, "E:HIRSEL_SERVING_PINS=pin123\n")
+            && string.contains(he_err, "R:CLOSED\n")
+            && !string.contains(
+                he_err,
+                "HIRSEL_SECRET_RIGHTS=",
+            ), "host_child empty-input case failed (code \(he.code)): \(he_err)",
+    )?
+
+    report(h, "StartOptions Linux runtime matrix, SpawnInPlace, place_exec, and host_child passed")
 }
 
 fn launcher_merge(b: Build, work: String, prefix: String) -> Result[(), String] waits {

@@ -128,8 +128,14 @@ fn child_process(image: u64, actions: u64, attr: u64, argv: u64, envp: u64) -> u
     }
 }
 
+type DarwinLaunchEnv {
+    own_envp: Inline[u64, 10],
+    rights_text: Inline[u8, 64],
+}
+
 @private_kernel
-fn start(image: u64, cwd: u64, argv: u64, streams: u64, extra: u64, controls: u64) -> u64 noalloc {
+fn start(image: u64, cwd: u64, argv: u64, streams: u64, options: u64) -> u64 noalloc {
+    let o = rt.borrow(StartOptions, options)
     let actions = rt.stack_alloc(8, 8)
     let attr = rt.stack_alloc(8, 8)
     let mut rc = c.posix_spawn_file_actions_init(actions)
@@ -140,22 +146,28 @@ fn start(image: u64, cwd: u64, argv: u64, streams: u64, extra: u64, controls: u6
             rc = c.posix_spawn_file_actions_adddup2(actions, rt.i32(rt.load64(streams + i * 8)), rt.i32(i))
             i = i + 1
         }
-        let fixture = extra & 0xffffffff
-        let rights = extra >> 32
-        if rc == 0i32 && fixture != 0 { rc = c.posix_spawn_file_actions_adddup2(actions, rt.i32(fixture), 8i32) }
-        if rc == 0i32 && rights != 0 { rc = c.posix_spawn_file_actions_adddup2(actions, rt.i32(rights), 7i32) }
+        if rc == 0i32 && o.fixture_fd != 0 { rc = c.posix_spawn_file_actions_adddup2(actions, rt.i32(o.fixture_fd), 8i32) }
+        if rc == 0i32 && o.rights_fd != 0 && rights_installs_fd(o.rights_delivery) {
+            rc = c.posix_spawn_file_actions_adddup2(actions, rt.i32(o.rights_fd), 7i32)
+        }
         let lock = rt.load64(rt.global(start_lock))
         if rc == 0i32 && lock != 0 { rc = c.posix_spawn_file_actions_adddup2(actions, rt.i32(lock), 5i32) }
         if rc == 0i32 { rc = c.posix_spawnattr_init(attr) }
-        let own = rt.stack_alloc(112, 8)
-        rt.zero(own, 112)
+        let env = rt.stack_alloc(bytes[DarwinLaunchEnv], 8)
+        rt.zero(env, bytes[DarwinLaunchEnv])
+        let own = env + rt.offset_of(DarwinLaunchEnv, own_envp)
         let mut at = own
-        if rights != 0 {
-            rights_entry(own + 64)
-            rt.store64(at, own + 64)
+        if o.extra_env_entry != 0 {
+            rt.store64(at, o.extra_env_entry)
             at = at + 8
         }
-        copy_test_controls(at, controls)
+        if o.rights_fd != 0 && rights_emits_env(o.rights_delivery) {
+            let rights_buf = env + rt.offset_of(DarwinLaunchEnv, rights_text)
+            rights_entry(rights_buf)
+            rt.store64(at, rights_buf)
+            at = at + 8
+        }
+        copy_test_controls(at, o.controls)
         let envp = session_envp(own)
         let result_code = if rc != 0i32 { 0 - rt.u64(rc) } else if failed(envp) { envp } else {
             let child = child_process(image, actions, attr, argv, envp)
@@ -261,48 +273,44 @@ fn stop_children() noalloc {
     }
 }
 
-// `place` is set for an image that finds its files beside itself: it starts where it is installed.
+// `options.exec_in_place` is set for an image that finds its files beside itself: it starts where it is installed.
 @private_kernel
-fn os_start(
-    fd: u64,
-    cwd: u64,
-    argv: u64,
-    streams: u64,
-    extra: u64,
-    place: u64,
-    store: u64,
-    controls: u64,
-) -> u64 noalloc {
-    let entry = map_args(64)
-    if failed(entry) {
-        entry
+fn os_start(exe: u64, cwd: u64, argv: u64, streams: u64, options: u64) -> u64 noalloc {
+    if !start_options_valid(options) {
+        0 - 22
     } else {
-        rt.store64(entry + 16, 0 - 2)
-        let saved = rt.stack_alloc(8, 8)
-        let mut rc = begin_start(saved)
-        if !failed(rc) {
-            rc = if place != 0 {
-                let p = rt.stack_alloc(4096, 8)
-                let n = fd_path(fd, p)
-                if failed(n) {
-                    n
-                } else {
-                    start(p, cwd, argv, streams, extra, controls)
-                }
-            } else {
-                start_copy(entry, fd, cwd, argv, streams, extra, controls)
-            }
-        }
-        if failed(rc) {
-            remove_image(entry)
-            unmap_args(entry, 64)
+        let o = rt.borrow(StartOptions, options)
+        let entry = map_args(64)
+        if failed(entry) {
+            entry
         } else {
-            rt.store64(entry, rt.load64(rt.global(live_images)))
-            rt.store64(entry + 8, rc)
-            rt.store64(rt.global(live_images), entry)
+            rt.store64(entry + 16, 0 - 2)
+            let saved = rt.stack_alloc(8, 8)
+            let mut rc = begin_start(saved)
+            if !failed(rc) {
+                rc = if o.exec_in_place {
+                    let p = rt.stack_alloc(4096, 8)
+                    let n = fd_path(exe, p)
+                    if failed(n) {
+                        n
+                    } else {
+                        start(p, cwd, argv, streams, options)
+                    }
+                } else {
+                    start_copy(entry, exe, cwd, argv, streams, options)
+                }
+            }
+            if failed(rc) {
+                remove_image(entry)
+                unmap_args(entry, 64)
+            } else {
+                rt.store64(entry, rt.load64(rt.global(live_images)))
+                rt.store64(entry + 8, rc)
+                rt.store64(rt.global(live_images), entry)
+            }
+            unlock_children(saved)
+            rc
         }
-        unlock_children(saved)
-        rc
     }
 }
 
@@ -374,8 +382,7 @@ fn start_copy(
     cwd: u64,
     argv: u64,
     streams: u64,
-    extra: u64,
-    controls: u64,
+    options: u64,
 ) -> u64 noalloc {
     let p = entry + 24
     temporary(p)
@@ -393,7 +400,7 @@ fn start_copy(
         }
         if !failed(rc) {
             rt.copy(p + 26, rt.global(str__image), 7)
-            rc = start(p, cwd, argv, streams, extra, controls)
+            rc = start(p, cwd, argv, streams, options)
             rt.store8(p + 26, 0)
         }
         rc
