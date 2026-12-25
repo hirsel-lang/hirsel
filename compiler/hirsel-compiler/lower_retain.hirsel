@@ -1,19 +1,105 @@
-// How many times a body retains a list over a loop.
 const RETAINED_LISTS: u64 = 8
 
-// Retains `(base, len, cap)` of a growing list in SSA block parameters across a loop,
-// reloading only after `list_reserve` and flushing `len` before growth, cancellation,
-// failure, cleanup, or any loop exit so the initialized prefix is always preserved.
+const RETAINED_LOOPS: u64 = 8
+
+const MAX_PROMOTED_MUT: u64 = 6
+
+const MAX_PROMOTED_TOTAL: u64 = 8
+
+const MAX_LOOP_PARAMS: u64 = 12
+
+const MAX_SAFE_INDEX: u64 = 1099511627776
+
 fn retain_list_headers(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut done: List[(u64, u64)] = ir.empty_list()
-    let mut cur = retain_one_each(b, mut done, mut known)?
-    while list.len(done) < RETAINED_LISTS {
-        let Some(take next) = retain_one_each(cur, mut done, mut known) else {
+    let mut cur: Option[ir.Body] = retain_one_each(b, mut done, mut known)
+    while option.is_some(view cur) && list.len(done) < RETAINED_LISTS {
+        let next = match view cur {
+            Some(w) => retain_one_each(w, mut done, mut known),
+            None => None,
+        }
+        if let Some(take n) = take next {
+            cur = Some(take n)
+        } else {
             break
         }
-        cur = take next
     }
-    Some(take cur)
+    let mut rounds = 0u64
+    while rounds < RETAINED_LOOPS {
+        let mut next = match view cur {
+            Some(w) => retain_fields_pass(w, mut known),
+            None => retain_fields_pass(b, mut known),
+        }
+        if next == None {
+            let closed = match view cur {
+                Some(w) => close_guards(w, mut known),
+                None => close_guards(b, mut known),
+            }
+            if let Some(w) = view closed {
+                next = retain_fields_pass(w, mut known)
+            }
+        }
+        if let Some(take n) = take next {
+            cur = Some(take n)
+            rounds += 1
+        } else {
+            break
+        }
+    }
+    take cur
+}
+
+fn retain_can_make_preheader(b: ir.Body, q: Turning) -> bool {
+    let params = b.blocks[q.head].params
+    let pcount = params.len
+    for i in int.widen(params.start) .. ir.end(params) {
+        if machine.is_wide(b, b.pool[i]) {
+            return false
+        }
+    }
+    for e in q.into {
+        if b.edges[e].args.len != pcount {
+            return false
+        }
+    }
+    true
+}
+
+fn retain_ensure_preheader(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    mut w: ir.Body,
+    mut to: List[u64],
+    mut blk_insts: List[List[ir.Inst]],
+    mut blk_origins: List[List[ir.Origin]],
+) -> (u64, u64) {
+    if list.len(q.into) == 1 {
+        let p = f.src[q.into[0]]
+        if let ir.Jump(_) = b.blocks[p].term {
+            return (p, q.into[0])
+        }
+    }
+    let pre = list.len(w.blocks)
+    let count: u64 = int.widen(b.blocks[q.head].params.len)
+    let mut params: List[ir.ValueId] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        ir.push(mut params, fresh_value(mut w))
+    }
+    pr_grow(mut to, int.widen(w.values))
+    let opening = pk_pool(mut w, params)
+    let to_head = fresh_edge(mut w, q.head, params)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: opening, insts: ir.Range(start: 0, len: 0), term: ir.Jump(to_head)),
+    )
+    ir.push(mut w.raises, 0)
+    ir.push(mut blk_insts, ir.empty_list())
+    ir.push(mut blk_origins, ir.empty_list())
+    for e in q.into {
+        w.edges[e].target = ir.BlockId(id: ir.narrow(pre))
+    }
+    (pre, int.widen(to_head.id))
 }
 
 // Retains one more list in each innermost loop, by its head and list one `done` doesn't have.
@@ -54,17 +140,25 @@ fn retain_one_each(b: ir.Body, mut done: List[(u64, u64)], mut known: Known) -> 
     }
     let mut any = false
     for q in turning_loops(b, f, s, true, false) {
-        if list.len(q.into) != 1 {
+        if !natural_loop(f, q) {
             continue
         }
-        let p = f.src[q.into[0]]
-        let ir.Jump(_) = b.blocks[p].term else {
+        let mut reuse_p = PR_NONE
+        if list.len(q.into) == 1 {
+            let p0 = f.src[q.into[0]]
+            if let ir.Jump(_) = b.blocks[p0].term {
+                reuse_p = p0
+            }
+        }
+        if reuse_p == PR_NONE && !retain_can_make_preheader(b, q) {
             continue
         }
-        if touched[p] {
-            continue
+        let mut ok = reuse_p == PR_NONE || !touched[reuse_p]
+        for e in q.into {
+            if touched[f.src[e]] {
+                ok = false
+            }
         }
-        let mut ok = true
         for t in q.blocks {
             if touched[t] {
                 ok = false
@@ -75,7 +169,13 @@ fn retain_one_each(b: ir.Body, mut done: List[(u64, u64)], mut known: Known) -> 
         }
         let u = turned(b, s, q)
         let mut held: List[HeldWord] = ir.empty_list()
-        let mut known = reached(b, f, s, p, mut held)
+        let mut known = if reuse_p != PR_NONE {
+            reached(b, f, s, reuse_p, mut held)
+        } else if list.len(q.into) == 1 {
+            reached(b, f, s, f.src[q.into[0]], mut held)
+        } else {
+            ir.empty_list()
+        }
         for v in 0u64 .. list.len(s.given_ptr) {
             if s.given_ptr[v] {
                 ir.push(mut known, v)
@@ -102,12 +202,17 @@ fn retain_one_each(b: ir.Body, mut done: List[(u64, u64)], mut known: Known) -> 
         if ptr == PR_NONE {
             continue
         }
+        let (
+            p,
+            entry_edge,
+        ) = retain_ensure_preheader(b, f, q, mut w, mut to, mut blk_insts, mut blk_origins)
         if !retain_apply(
             b,
             f,
             s,
             q,
             p,
+            entry_edge,
             ptr,
             has_reserve,
             mut w,
@@ -118,7 +223,9 @@ fn retain_one_each(b: ir.Body, mut done: List[(u64, u64)], mut known: Known) -> 
             continue
         }
         ir.push(mut done, (q.head, ptr))
-        touched[p] = true
+        for e in q.into {
+            touched[f.src[e]] = true
+        }
         for t in q.blocks {
             touched[t] = true
         }
@@ -360,6 +467,7 @@ fn retain_apply(
     s: Sums,
     q: Turning,
     p: u64,
+    entry_edge: u64,
     ptr: u64,
     has_reserve: bool,
     mut w: ir.Body,
@@ -509,7 +617,6 @@ fn retain_apply(
         out_len[t] = cur_len
         out_cap[t] = cur_cap
     }
-    let entry_edge = q.into[0]
     let old_entry_args = w.edges[entry_edge].args
     let entry_extra: List[u64] = if has_reserve {
         [base0, len0, cap0]
@@ -830,4 +937,2176 @@ fn join_growth(mut w: ir.Body, mut to: List[u64]) {
 
 fn word_op(op: ir.BinaryOp, result: ir.ValueId, left: ir.ValueId, right: ir.ValueId) -> ir.Inst {
     ir.Binary(op: op, ty: ir.I64, result: result, left: left, right: right, fail: None)
+}
+
+type RetainField: plain {
+    root: u64,
+    emit_root: u64,
+    offset: u64,
+    width: u64,
+    signed: bool,
+    packed: bool,
+    mutable: bool,
+    reads: u64,
+    stores: u64,
+    non_barrier_ops: u64,
+    has_call_free_op: bool,
+    call_barriers: u64
+}
+
+type IndexedPtr: plain {
+    base_root: u64,
+    base_off: u64,
+    idx: u64,
+    stride: u64
+}
+
+type LoopGuard {
+    can_guard: bool,
+    body_blk: u64,
+    guard_blks: List[u64],
+    exit_blks: List[u64],
+    exit_edges: List[u64],
+    yes_is_next: List[bool],
+    // The guard's names used after the loop, which only `close_guard` lets it be copied with.
+    escapes: List[u64]
+}
+
+fn field_as_word(f: RetainField) -> HeldWord {
+    HeldWord(
+        root: f.root,
+        index: PR_NONE,
+        offset: f.offset,
+        width: f.width,
+        signed: f.signed,
+        packed: f.packed,
+        value: PR_NONE,
+    )
+}
+
+fn scaled_index(b: ir.Body, def: List[u64], s: Sums, v: u64) -> Option[(u64, u64)] {
+    if v >= list.len(def) || def[v] == PR_NONE {
+        return None
+    }
+    match b.insts[def[v]] {
+        ir.Binary(
+            op: ir.Mul,
+            ty: ty,
+            left: l,
+            right: x,
+            fail: None,
+            ..,
+        ) if ty == ir.I64 || ty == ir.U64 => {
+            let lv = ir.value_name(l)
+            let xv = ir.value_name(x)
+            if s.root[xv] == PR_NONE && s.offset[xv] >= 1 && s.offset[xv] <= LOOP_REACH {
+                return Some((lv, s.offset[xv]))
+            }
+            if s.root[lv] == PR_NONE && s.offset[lv] >= 1 && s.offset[lv] <= LOOP_REACH {
+                return Some((xv, s.offset[lv]))
+            }
+            None
+        }
+        ir.Binary(
+            op: ir.Shl,
+            ty: ty,
+            left: l,
+            right: x,
+            fail: None,
+            ..,
+        ) if ty == ir.I64 || ty == ir.U64 => {
+            let lv = ir.value_name(l)
+            let xv = ir.value_name(x)
+            if s.root[xv] == PR_NONE && s.offset[xv] <= 16 {
+                let stride = 1u64 << ir.narrow(s.offset[xv])
+                if stride <= LOOP_REACH {
+                    return Some((lv, stride))
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn indexed_ptr(b: ir.Body, def: List[u64], s: Sums, v: u64) -> Option[IndexedPtr] {
+    if v >= list.len(def) || def[v] == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Add, ty: ty, left: l, right: x, fail: None, ..) = b.insts[def[v]] else {
+        return None
+    }
+    if ty != ir.I64 && ty != ir.U64 {
+        return None
+    }
+    let lv = ir.value_name(l)
+    let xv = ir.value_name(x)
+    if let Some((idx, stride)) = scaled_index(b, def, s, xv) && s.root[lv] != PR_NONE {
+        return Some(IndexedPtr(
+            base_root: s.root[lv],
+            base_off: s.offset[lv],
+            idx: idx,
+            stride: stride,
+        ))
+    }
+    if let Some((idx, stride)) = scaled_index(b, def, s, lv) && s.root[xv] != PR_NONE {
+        return Some(IndexedPtr(
+            base_root: s.root[xv],
+            base_off: s.offset[xv],
+            idx: idx,
+            stride: stride,
+        ))
+    }
+    None
+}
+
+fn counted_proves_above(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    c: Counted,
+    inv_idx: u64,
+    var_idx: u64,
+) -> bool {
+    let FixedStep(step) = c.step else {
+        return false
+    }
+    if step == 0 || c.wraps || var_idx != c.count {
+        return false
+    }
+    for e in q.into {
+        if c.at >= int.widen(b.edges[e].args.len) {
+            return false
+        }
+        let arg = arg_of(b, e, c.at)
+        if arg >= list.len(s.root)
+            || s.root[arg] != inv_idx
+            || s.offset[arg] == 0
+            || s.offset[arg] > LOOP_REACH {
+            return false
+        }
+    }
+    true
+}
+
+fn indexed_apart(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    id_to: List[u64],
+    facts: Facts,
+    def: List[u64],
+    q: Turning,
+    c_opt: Option[Counted],
+    x: HeldWord,
+    y: HeldWord,
+    at_blk: u64,
+) -> bool {
+    if x.index != PR_NONE || y.index != PR_NONE || x.root >= SLOT_ROOTS || y.root >= SLOT_ROOTS {
+        return false
+    }
+    let Some(ix) = indexed_ptr(b, def, s, x.root) else {
+        return false
+    }
+    let Some(iy) = indexed_ptr(b, def, s, y.root) else {
+        return false
+    }
+    if ix.base_root != iy.base_root || ix.base_off != iy.base_off || ix.stride != iy.stride {
+        return false
+    }
+    if x.offset > ix.stride || x.width > ix.stride - x.offset {
+        return false
+    }
+    if y.offset > iy.stride || y.width > iy.stride - y.offset {
+        return false
+    }
+    if ix.idx == iy.idx {
+        return false
+    }
+    let max_x = most(b, f, idom, s, id_to, facts, ix.idx, at_blk)
+    let max_y = most(b, f, idom, s, id_to, facts, iy.idx, at_blk)
+    if max_x >= MAX_SAFE_INDEX || max_y >= MAX_SAFE_INDEX {
+        return false
+    }
+    if below(b, f, idom, s, id_to, facts, Order(low: ix.idx, high: iy.idx, strict: true), at_blk)
+        || below(
+            b,
+            f,
+            idom,
+            s,
+            id_to,
+            facts,
+            Order(low: iy.idx, high: ix.idx, strict: true),
+            at_blk,
+        ) {
+        return true
+    }
+    if let Some(c) = c_opt {
+        if counted_proves_above(b, s, q, c, ix.idx, iy.idx)
+            || counted_proves_above(b, s, q, c, iy.idx, ix.idx) {
+            return true
+        }
+    }
+    false
+}
+
+fn field_may_overlap(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    id_to: List[u64],
+    facts: Facts,
+    def: List[u64],
+    q: Turning,
+    c_opt: Option[Counted],
+    cand: HeldWord,
+    other: HeldWord,
+    at_blk: u64,
+) -> bool {
+    if !may_overlap(s, cand, other) {
+        return false
+    }
+    !indexed_apart(b, f, idom, s, id_to, facts, def, q, c_opt, cand, other, at_blk)
+}
+
+fn is_inv_ptr_expr(b: ir.Body, def: List[u64], u: Turned, v: u64, depth: u64) -> bool {
+    if depth > 8 || v >= list.len(u.within) {
+        return false
+    }
+    if !u.within[v] {
+        return true
+    }
+    if v >= list.len(def) || def[v] == PR_NONE {
+        return false
+    }
+    match b.insts[def[v]] {
+        ir.Const(result: r, ..) => !machine.is_wide(b, r),
+        ir.Binary(
+            result: r,
+            left: l,
+            right: x,
+            fail: None,
+            ..,
+        ) => !machine.is_wide(b, r)
+            && is_inv_ptr_expr(b, def, u, ir.value_name(l), depth + 1)
+            && is_inv_ptr_expr(b, def, u, ir.value_name(x), depth + 1),
+        ir.Locate(result: r, address: a) => {
+            if machine.is_wide(b, r) {
+                return false
+            }
+            let row = b.addresses[int.widen(a.id)]
+            let base_ok = match row.base {
+                ir.SlotBase(_) => true,
+                ir.ValueBase(bv) => is_inv_ptr_expr(b, def, u, ir.value_name(bv), depth + 1),
+                _ => false,
+            }
+            if !base_ok {
+                return false
+            }
+            for k in int.widen(row.steps.start) .. ir.end(row.steps) {
+                match b.steps[k] {
+                    ir.Field(_) | ir.Lane(..) => {}
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn hoist_inv_ptr(
+    b: ir.Body,
+    def: List[u64],
+    u: Turned,
+    v: u64,
+    mut w: ir.Body,
+    mut hoisted: Map[u64, u64],
+    mut out: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    origin: ir.Origin,
+) -> u64 {
+    if v >= list.len(u.within) || !u.within[v] {
+        return v
+    }
+    if let Some(h) = ir.map_get(hoisted, v) {
+        return h
+    }
+    let idx = def[v]
+    let nr = match b.insts[idx] {
+        ir.Const(bits: bits, ..) => {
+            let r = fresh_value(mut w)
+            ir.push(mut out, ir.Const(result: r, bits: bits))
+            ir.push(mut origins, origin)
+            ir.value_name(r)
+        }
+        ir.Binary(op: op, ty: ty, left: l, right: x, fail: None, ..) => {
+            let nl = hoist_inv_ptr(
+                b,
+                def,
+                u,
+                ir.value_name(l),
+                mut w,
+                mut hoisted,
+                mut out,
+                mut origins,
+                origin,
+            )
+            let nx = hoist_inv_ptr(
+                b,
+                def,
+                u,
+                ir.value_name(x),
+                mut w,
+                mut hoisted,
+                mut out,
+                mut origins,
+                origin,
+            )
+            let r = fresh_value(mut w)
+            ir.push(
+                mut out,
+                ir.Binary(
+                    op: op,
+                    ty: ty,
+                    result: r,
+                    left: value_of(nl),
+                    right: value_of(nx),
+                    fail: None,
+                ),
+            )
+            ir.push(mut origins, origin)
+            ir.value_name(r)
+        }
+        ir.Locate(address: a, ..) => {
+            let row = b.addresses[int.widen(a.id)]
+            let base = match row.base {
+                ir.SlotBase(sl) => ir.SlotBase(sl),
+                ir.ValueBase(bv) => {
+                    let nb = hoist_inv_ptr(
+                        b,
+                        def,
+                        u,
+                        ir.value_name(bv),
+                        mut w,
+                        mut hoisted,
+                        mut out,
+                        mut origins,
+                        origin,
+                    )
+                    ir.ValueBase(value_of(nb))
+                }
+                other => other,
+            }
+            let st_start = list.len(w.steps)
+            for k in int.widen(row.steps.start) .. ir.end(row.steps) {
+                ir.push(mut w.steps, b.steps[k])
+            }
+            let aid = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+            ir.push(
+                mut w.addresses,
+                ir.AddressRow(
+                    base: base,
+                    steps: ir.Range(start: ir.narrow(st_start), len: row.steps.len),
+                ),
+            )
+            let r = fresh_value(mut w)
+            ir.push(mut out, ir.Place(address: aid, fail: None))
+            ir.push(mut origins, origin)
+            ir.push(mut out, ir.Locate(result: r, address: aid))
+            ir.push(mut origins, origin)
+            ir.value_name(r)
+        }
+        _ => v,
+    }
+    ir.map_insert(mut hoisted, v, nr)
+    nr
+}
+
+fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning) -> LoopGuard {
+    let none = LoopGuard(
+        can_guard: false,
+        body_blk: PR_NONE,
+        guard_blks: ir.empty_list(),
+        exit_blks: ir.empty_list(),
+        exit_edges: ir.empty_list(),
+        yes_is_next: ir.empty_list(),
+        escapes: ir.empty_list(),
+    )
+    let mut guard_blks: List[u64] = ir.empty_list()
+    let mut exit_blks: List[u64] = ir.empty_list()
+    let mut exit_edges: List[u64] = ir.empty_list()
+    let mut yes_is_next: List[bool] = ir.empty_list()
+    let mut guard_def: List[bool] = ir.empty_list()
+    ir.fill(mut guard_def, int.widen(b.values), false)
+    let mut cur = q.head
+    for _ in 0u64 .. 3 {
+        if cur != q.head && (list.len(f.preds[cur]) != 1 || b.blocks[cur].params.len != 0) {
+            break
+        }
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[cur].term else {
+            break
+        }
+        let yt: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+        let nt: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+        let (nxt, ext, exit_edge, yes_nxt) = if q.inside[yt] && !q.inside[nt] {
+            (yt, nt, int.widen::[u32, u64](n.id), true)
+        } else if !q.inside[yt] && q.inside[nt] {
+            (nt, yt, int.widen::[u32, u64](y.id), false)
+        } else {
+            break
+        }
+        if nxt == q.head
+            || list.len(f.preds[nxt]) != 1
+            || b.blocks[nxt].params.len != 0
+            || listed_in(guard_blks, nxt) {
+            break
+        }
+        let mut pure = true
+        for i in int.widen(b.blocks[cur].insts.start) .. ir.end(b.blocks[cur].insts) {
+            match b.insts[i] {
+                ir.Const(result: r, ..)
+                    | ir.Binary(result: r, fail: None, ..)
+                    | ir.Compare(result: r, ..) => {
+                    if machine.is_wide(b, r) {
+                        pure = false
+                        break
+                    }
+                }
+                _ => {
+                    pure = false
+                    break
+                }
+            }
+        }
+        if !pure {
+            break
+        }
+        if cur == q.head {
+            let params = b.blocks[q.head].params
+            for k in int.widen(params.start) .. ir.end(params) {
+                guard_def[ir.value_name(b.pool[k])] = true
+            }
+        }
+        for i in int.widen(b.blocks[cur].insts.start) .. ir.end(b.blocks[cur].insts) {
+            match b.insts[i] {
+                ir.Const(result: r, ..)
+                    | ir.Binary(result: r, fail: None, ..)
+                    | ir.Compare(result: r, ..) => {
+                    guard_def[ir.value_name(r)] = true
+                }
+                _ => {}
+            }
+        }
+        ir.push(mut guard_blks, cur)
+        ir.push(mut exit_blks, ext)
+        ir.push(mut exit_edges, exit_edge)
+        ir.push(mut yes_is_next, yes_nxt)
+        cur = nxt
+    }
+    if list.is_empty(guard_blks) {
+        return none
+    }
+    let mut escapes: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        if q.inside[t] || !f.reach[t] {
+            continue
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+            for u in uses {
+                if u < list.len(guard_def) && guard_def[u] {
+                    guard_def[u] = false
+                    ir.push(mut escapes, u)
+                }
+            }
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for u in uses {
+            if u < list.len(guard_def) && guard_def[u] {
+                guard_def[u] = false
+                ir.push(mut escapes, u)
+            }
+        }
+    }
+    LoopGuard(
+        can_guard: list.is_empty(escapes),
+        body_blk: cur,
+        guard_blks: take guard_blks,
+        exit_blks: take exit_blks,
+        exit_edges: take exit_edges,
+        yes_is_next: take yes_is_next,
+        escapes: take escapes,
+    )
+}
+
+// `b` with what loop guards compute passed to the blocks after their loops as parameters.
+fn close_guards(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let mut defs: List[u64] = ir.empty_list()
+    let _ = word_uses(b, mut defs)
+    if !pr_single(b, take defs) || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let mut out: Option[ir.Body] = None
+    for q in turning_loops(b, f, s, false, false) {
+        if !natural_loop(f, q) {
+            continue
+        }
+        let next = match view out {
+            Some(w) => close_guard(w, f, q),
+            None => close_guard(b, f, q),
+        }
+        if next != None {
+            out = take next
+        }
+    }
+    out
+}
+
+fn close_guard(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
+    let guard = check_loop_guard(b, f, q)
+    let m = list.len(guard.escapes)
+    if m == 0 {
+        return None
+    }
+    let n = list.len(b.blocks)
+    let mut at: List[u64] = ir.empty_list()
+    ir.fill(mut at, int.widen(b.values), PR_NONE)
+    let mut bits: List[Option[u64]] = ir.empty_list()
+    for k in 0u64 .. m {
+        if machine.is_wide(b, value_of(guard.escapes[k])) {
+            return None
+        }
+        at[guard.escapes[k]] = k
+        ir.push(mut bits, None)
+    }
+    for t in guard.guard_blks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Const(result: r, bits: x) = b.insts[i] && at[ir.value_name(r)] != PR_NONE {
+                bits[at[ir.value_name(r)]] = Some(x)
+            }
+        }
+    }
+    // The blocks after the loop at whose entry each name is still wanted.
+    let mut live: List[List[bool]] = list.with_capacity(m)
+    let mut work: List[(u64, u64)] = ir.empty_list()
+    for _ in 0u64 .. m {
+        let mut none: List[bool] = ir.empty_list()
+        ir.fill(mut none, n, false)
+        ir.push(mut live, take none)
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in f.order {
+        if q.inside[t] {
+            continue
+        }
+        ir.clear(mut uses)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+        }
+        ir.terminator_uses(b, t, mut uses)
+        for u in uses {
+            if u < list.len(at) && at[u] != PR_NONE && !live[at[u]][t] {
+                live[at[u]][t] = true
+                if bits[at[u]] == None {
+                    ir.push(mut work, (at[u], t))
+                }
+            }
+        }
+    }
+    while let Some((k, t)) = ir.pop(mut work) {
+        for p in f.preds[t] {
+            if !q.inside[p] && !live[k][p] {
+                live[k][p] = true
+                ir.push(mut work, (k, p))
+            }
+        }
+    }
+    let mut w = ir.dup(b)
+    let mut names: List[List[u64]] = list.with_capacity(m)
+    for x in guard.escapes {
+        let mut same: List[u64] = ir.empty_list()
+        ir.fill(mut same, n, x)
+        ir.push(mut names, take same)
+    }
+    let mut passed: List[List[u64]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut passed, ir.empty_list())
+    }
+    for t in f.order {
+        if q.inside[t] {
+            continue
+        }
+        let joins = list.len(f.preds[t]) > 1 || listed_in(guard.exit_blks, t)
+        let mut params: List[u64] = ir.empty_list()
+        for k in 0u64 .. m {
+            if !live[k][t] {
+                continue
+            }
+            if bits[k] != None {
+                names[k][t] = ir.value_name(fresh_value(mut w))
+            } else if joins {
+                if f.exc[t] {
+                    return None
+                }
+                names[k][t] = ir.value_name(fresh_value(mut w))
+                ir.push(mut params, names[k][t])
+                ir.push(mut passed[t], k)
+            } else {
+                names[k][t] = names[k][f.preds[t][0]]
+            }
+        }
+        if !list.is_empty(params) {
+            let old = w.blocks[t].params
+            let new = retain_append_pool(mut w, old, params)
+            w.blocks[t].params = new
+        }
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts) + m)
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts) + m)
+    let mut vmap: List[u64] = ir.empty_list()
+    ir.fill(mut vmap, int.widen(b.values), PR_NONE)
+    for t in 0u64 .. n {
+        let start = list.len(insts)
+        let mut any = false
+        for k in 0u64 .. m {
+            vmap[guard.escapes[k]] = PR_NONE
+            if live[k][t] {
+                any = true
+                vmap[guard.escapes[k]] = names[k][t]
+                if let Some(x) = bits[k] {
+                    ir.push(mut insts, ir.Const(result: value_of(names[k][t]), bits: x))
+                    ir.push(mut origins, ir.origin(0, false, 0))
+                }
+            }
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.push(
+                mut insts,
+                if any {
+                    remap_inst(mut w, vmap, b.insts[i])
+                } else {
+                    b.insts[i]
+                },
+            )
+            ir.push(mut origins, b.origins[i])
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+        if any {
+            remap_term(mut w, vmap, t)
+        }
+    }
+    w.insts = take insts
+    w.origins = take origins
+    for e in 0u64 .. list.len(w.edges) {
+        let edge = w.edges[e]
+        let ks = view passed[int.widen(edge.target.id)]
+        if list.is_empty(ks) {
+            continue
+        }
+        let mut more: List[u64] = ir.empty_list()
+        for k in ks {
+            ir.push(
+                mut more,
+                if f.src[e] == PR_NONE {
+                    guard.escapes[k]
+                } else {
+                    names[k][f.src[e]]
+                },
+            )
+        }
+        let args = retain_append_pool(mut w, edge.args, more)
+        w.edges[e].args = args
+    }
+    Some(take w)
+}
+
+fn remap_pool(mut w: ir.Body, vmap: List[u64], r: ir.Range) -> ir.Range {
+    let mut xs: List[ir.ValueId] = list.with_capacity(int.widen(r.len))
+    for i in int.widen(r.start) .. ir.end(r) {
+        ir.push(mut xs, retain_remap_val(vmap, w.pool[i]))
+    }
+    pk_pool(mut w, xs)
+}
+
+// `inst` with its operands renamed, and those of the address row or call only it evaluates.
+fn remap_inst(mut w: ir.Body, vmap: List[u64], inst: ir.Inst) -> ir.Inst {
+    match inst {
+        ir.Binary(
+            op: op,
+            ty: ty,
+            result: r,
+            left: l,
+            right: x,
+            fail: fl,
+        ) => ir.Binary(
+            op: op,
+            ty: ty,
+            result: r,
+            left: retain_remap_val(vmap, l),
+            right: retain_remap_val(vmap, x),
+            fail: fl,
+        ),
+        ir.Compare(
+            op: op,
+            ty: ty,
+            result: r,
+            left: l,
+            right: x,
+        ) => ir.Compare(
+            op: op,
+            ty: ty,
+            result: r,
+            left: retain_remap_val(vmap, l),
+            right: retain_remap_val(vmap, x),
+        ),
+        ir.Store(address: a, value: v) => {
+            ir.Store(address: a, value: retain_remap_val(vmap, v))
+        }
+        ir.Place(address: a, ..) => {
+            let row = w.addresses[int.widen(a.id)]
+            let start = list.len(w.steps)
+            for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+                let step = match w.steps[i] {
+                    ir.Index(v) => ir.Index(retain_remap_val(vmap, v)),
+                    ir.Element(v) => ir.Element(retain_remap_val(vmap, v)),
+                    ir.Byte(v) => ir.Byte(retain_remap_val(vmap, v)),
+                    other => other,
+                }
+                ir.push(mut w.steps, step)
+            }
+            w.addresses[int.widen(a.id)] = ir.AddressRow(
+                base: match row.base {
+                    ir.ValueBase(v) => ir.ValueBase(retain_remap_val(vmap, v)),
+                    other => other,
+                },
+                steps: pk_range(start, list.len(w.steps)),
+            )
+            inst
+        }
+        ir.Call(call: c) => {
+            let id: u64 = int.widen(c.id)
+            let args = w.calls[id].args
+            let start = list.len(w.args)
+            for i in int.widen(args.start) .. ir.end(args) {
+                let arg = match w.args[i] {
+                    ir.ByValue(v) => ir.ByValue(retain_remap_val(vmap, v)),
+                    other => other,
+                }
+                ir.push(mut w.args, arg)
+            }
+            w.calls[id].args = pk_range(start, list.len(w.args))
+            if let ir.Indirect(v) = w.calls[id].callee {
+                w.calls[id].callee = ir.Indirect(retain_remap_val(vmap, v))
+            }
+            inst
+        }
+        other => other,
+    }
+}
+
+fn remap_term(mut w: ir.Body, vmap: List[u64], t: u64) {
+    let mut edges: List[u64] = ir.empty_list()
+    rw_term_edges(w, t, mut edges)
+    for e in edges {
+        let old = w.edges[e].args
+        let new = remap_pool(mut w, vmap, old)
+        w.edges[e].args = new
+    }
+    let term = match w.blocks[t].term {
+        ir.Branch(condition: c, yes: y, no: n) => {
+            ir.Branch(condition: retain_remap_val(vmap, c), yes: y, no: n)
+        }
+        ir.Switch(value: v, arms: a, otherwise: o) => {
+            ir.Switch(value: retain_remap_val(vmap, v), arms: a, otherwise: o)
+        }
+        ir.Raise(
+            cause: ir.Capacity(requested: r, available: a),
+            cleanup: c,
+        ) => ir.Raise(
+            cause: ir.Capacity(
+                requested: retain_remap_val(vmap, r),
+                available: retain_remap_val(vmap, a),
+            ),
+            cleanup: c,
+        ),
+        ir.Return(r) => ir.Return(remap_pool(mut w, vmap, r)),
+        other => other,
+    }
+    w.blocks[t].term = term
+}
+
+fn uncond_accessed_words(b: ir.Body, s: Sums, q: Turning, start_blk: u64) -> List[HeldWord] {
+    let mut out: List[HeldWord] = ir.empty_list()
+    let mut visited: List[bool] = ir.empty_list()
+    ir.fill(mut visited, list.len(b.blocks), false)
+    let mut cur = start_blk
+    for _ in 0u64 .. 16 {
+        if cur >= list.len(b.blocks) || !q.inside[cur] || visited[cur] {
+            break
+        }
+        visited[cur] = true
+        let mut stopped = false
+        for i in int.widen(b.blocks[cur].insts.start) .. ir.end(b.blocks[cur].insts) {
+            let inst = b.insts[i]
+            if ir.fail_of(b, inst) != None {
+                stopped = true
+                break
+            }
+            match inst {
+                ir.Drop(..) | ir.Tick(..) => {
+                    stopped = true
+                    break
+                }
+                ir.Call(call: c) if !s.quiet[int.widen(c.id)] && !s.readonly[int.widen(c.id)] => {
+                    stopped = true
+                    break
+                }
+                ir.Read(result: r, address: a) => {
+                    if let Some(at) = touched(b, s, a, r) {
+                        ir.push(mut out, at)
+                    }
+                }
+                ir.Store(address: a, value: v) => {
+                    if let Some(at) = touched(b, s, a, v) {
+                        ir.push(mut out, at)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if stopped {
+            break
+        }
+        match b.blocks[cur].term {
+            ir.Jump(e) => {
+                cur = int.widen(b.edges[int.widen(e.id)].target.id)
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+fn is_field_preload_safe(
+    b: ir.Body,
+    s: Sums,
+    def: List[u64],
+    known_roots: List[u64],
+    uncond: List[HeldWord],
+    cand: HeldWord,
+) -> bool {
+    if cand.root >= SLOT_ROOTS {
+        return true
+    }
+    if cand.root < list.len(def) && def[cand.root] != PR_NONE {
+        if let ir.Locate(address: a, ..) = b.insts[def[cand.root]] {
+            if address_slot(b, a) != PR_NONE {
+                return true
+            }
+        }
+    }
+    if listed_in(known_roots, cand.root) {
+        return true
+    }
+    for x in uncond {
+        if x.root == cand.root && x.index == PR_NONE {
+            if x.offset == cand.offset && x.width >= cand.width {
+                return true
+            }
+            if own_word(s, cand) && own_word(s, x) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn is_barrier_store_at(b: ir.Body, s: Sums, t: u64, idx: u64) -> bool {
+    let end = ir.end(b.blocks[t].insts)
+    let mut k = idx + 1
+    while k < end {
+        match b.insts[k] {
+            ir.Place(fail: None, ..) | ir.Store(..) => {
+                k += 1
+            }
+            ir.Tick(fail: None, ..) => return true,
+            ir.Call(
+                call: c,
+            ) if !s.quiet[int.widen(c.id)]
+                && !s.readonly[int.widen(c.id)]
+                && !(s.pause[int.widen(c.id)] && ir.fail_of(b, b.insts[k]) != None) => {
+                return true
+            }
+            _ => return false,
+        }
+    }
+    match b.blocks[t].term {
+        ir.Return(..) | ir.Raise(..) | ir.Propagate => true,
+        _ => false,
+    }
+}
+
+fn is_barrier_read_at(b: ir.Body, s: Sums, t: u64, idx: u64) -> bool {
+    let start: u64 = int.widen(b.blocks[t].insts.start)
+    let mut k = idx
+    while k > start {
+        k -= 1
+        match b.insts[k] {
+            ir.Place(fail: None, ..) | ir.Read(..) => {}
+            ir.Call(
+                call: c,
+            ) if !s.quiet[int.widen(c.id)]
+                && !s.readonly[int.widen(c.id)]
+                && !s.pause[int.widen(c.id)] => {
+                return true
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn call_modifies_field(b: ir.Body, s: Sums, c_id: u64, word: HeldWord) -> bool {
+    if s.quiet[c_id] || s.readonly[c_id] {
+        return false
+    }
+    if s.pause[c_id] {
+        return !(unshared(s, word) || param_of(s, word) != None || local_of(s, word) != None)
+    }
+    if non_escaping_local(s, word) {
+        return false
+    }
+    let row = b.calls[c_id]
+    if is_direct_call(row) && direct_keeps(b, s, row, word) {
+        return false
+    }
+    let reserve = list_reserve_target(b, s, row)
+    if reserve != PR_NONE && (outgrown(s, word, reserve) || outgrown_param(s, word, reserve)) {
+        return false
+    }
+    true
+}
+
+fn call_flushes_field(s: Sums, c_id: u64, has_fail: bool, word: HeldWord) -> bool {
+    if s.quiet[c_id] || s.readonly[c_id] {
+        return false
+    }
+    if s.pause[c_id] {
+        return !has_fail
+    }
+    !non_escaping_local(s, word)
+}
+
+fn find_field_idx(xs: List[RetainField], at: HeldWord) -> u64 {
+    for i in 0u64 .. list.len(xs) {
+        if same_word(field_as_word(xs[i]), at) {
+            return i
+        }
+    }
+    PR_NONE
+}
+
+fn field_score(x: RetainField) -> u64 {
+    if x.mutable && x.reads > 0 {
+        2000000 + x.reads + x.stores
+    } else if x.mutable {
+        1000000 + x.stores
+    } else {
+        x.reads
+    }
+}
+
+fn collect_retain_fields(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    id_to: List[u64],
+    facts: Facts,
+    def: List[u64],
+    q: Turning,
+    u: Turned,
+    known_roots: List[u64],
+    guard: LoopGuard,
+) -> Option[List[RetainField]] {
+    let mut seen_order: List[bool] = ir.empty_list()
+    ir.fill(mut seen_order, list.len(b.blocks), false)
+    let mut has_untracked_store = false
+    let mut reserve_lists: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        if t != q.head && list.len(f.preds[t]) == 1 && !seen_order[f.preds[t][0]] {
+            return None
+        }
+        seen_order[t] = true
+        if let ir.Raise(cleanup: Some(c), ..) = b.blocks[t].term && q.inside[int.widen(c.id)] {
+            return None
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[i]
+            if let Some(fb) = ir.fail_of(b, inst) && q.inside[int.widen(fb.id)] {
+                return None
+            }
+            match inst {
+                ir.Drop(..) => return None,
+                ir.Store(address: a, value: v) => {
+                    if option.is_none(touched(b, s, a, v)) {
+                        has_untracked_store = true
+                    }
+                }
+                ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
+                    let target = list_reserve_target(b, s, b.calls[int.widen(c.id)])
+                    if target != PR_NONE && !listed_in(reserve_lists, target) {
+                        ir.push(mut reserve_lists, target)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let start_blk = if guard.can_guard {
+        guard.body_blk
+    } else {
+        q.head
+    }
+    let uncond = uncond_accessed_words(b, s, q, start_blk)
+    let mut pack_val: List[bool] = ir.empty_list()
+    ir.fill(mut pack_val, int.widen(b.values), false)
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee && machine.pack_spelled(b, r) != None {
+            for k in int.widen(row.args.start) .. ir.end(row.args) {
+                if let ir.ByValue(v) = b.args[k] {
+                    pack_val[ir.value_name(v)] = true
+                }
+            }
+        }
+    }
+    let mut cands: List[RetainField] = ir.empty_list()
+    for t in q.blocks {
+        let mut blk_has_call = false
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Call(
+                call: c,
+            ) = b.insts[i] && !s.quiet[int.widen(c.id)] && !s.readonly[int.widen(c.id)] {
+                blk_has_call = true
+            }
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(result: r, ..) = b.insts[i] && pack_val[ir.value_name(r)] {
+                continue
+            }
+            let (is_store, opt_at) = match b.insts[i] {
+                ir.Read(result: r, address: a) => (false, touched(b, s, a, r)),
+                ir.Store(address: a, value: v) => (true, touched(b, s, a, v)),
+                _ => (false, None),
+            }
+            let Some(at) = opt_at else {
+                continue
+            }
+            if at.index != PR_NONE
+                || at.offset > LOOP_REACH
+                || at.width == 0
+                || at.width > 8
+                || at.offset % at.width != 0 {
+                continue
+            }
+            if at.root >= SLOT_ROOTS {
+                if at.offset != 0 || at.packed || at.width != 8 {
+                    continue
+                }
+            } else {
+                if at.root >= list.len(u.within)
+                    || u.within[at.root] && !is_inv_ptr_expr(b, def, u, at.root, 0) {
+                    continue
+                }
+            }
+            if own_word(s, at) && listed_in(reserve_lists, at.root) {
+                continue
+            }
+            if !is_field_preload_safe(b, s, def, known_roots, uncond, at) {
+                continue
+            }
+            let idx = find_field_idx(cands, at)
+            if idx == PR_NONE {
+                let mut f_new = RetainField(
+                    root: at.root,
+                    emit_root: at.root,
+                    offset: at.offset,
+                    width: at.width,
+                    signed: at.signed,
+                    packed: at.packed,
+                    mutable: is_store,
+                    reads: if is_store {
+                        0
+                    } else {
+                        1
+                    },
+                    stores: if is_store {
+                        1
+                    } else {
+                        0
+                    },
+                    non_barrier_ops: 0,
+                    has_call_free_op: false,
+                    call_barriers: 0,
+                )
+                let barrier_op = if is_store {
+                    is_barrier_store_at(b, s, t, i)
+                } else {
+                    is_barrier_read_at(b, s, t, i)
+                }
+                if !barrier_op {
+                    f_new.non_barrier_ops = 1
+                    f_new.has_call_free_op = !blk_has_call
+                }
+                ir.push(mut cands, f_new)
+            } else {
+                let mut cur = cands[idx]
+                if is_store {
+                    cur.mutable = true
+                    cur.stores += 1
+                    if !is_barrier_store_at(b, s, t, i) {
+                        cur.non_barrier_ops += 1
+                        if !blk_has_call {
+                            cur.has_call_free_op = true
+                        }
+                    }
+                } else {
+                    cur.reads += 1
+                    if !is_barrier_read_at(b, s, t, i) {
+                        cur.non_barrier_ops += 1
+                        if !blk_has_call {
+                            cur.has_call_free_op = true
+                        }
+                    }
+                }
+                cands[idx] = cur
+            }
+        }
+    }
+    if list.is_empty(cands) {
+        return None
+    }
+    let c_opt = counted(b, s, q, u)
+    let mut valid: List[RetainField] = ir.empty_list()
+    for ci in 0u64 .. list.len(cands) {
+        let mut cand = cands[ci]
+        let word = field_as_word(cand)
+        if cand.mutable && (cand.width != 8 || cand.reads == 0 || own_word(s, word)) {
+            continue
+        }
+        if cand.non_barrier_ops == 0 {
+            continue
+        }
+        if has_untracked_store && !non_escaping_local(s, word) {
+            continue
+        }
+        let mut ok = true
+        for t in q.blocks {
+            if !ok {
+                break
+            }
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                match b.insts[i] {
+                    ir.Store(address: a, value: v) => {
+                        let Some(mut at) = touched(b, s, a, v) else {
+                            if !non_escaping_local(s, word) {
+                                ok = false
+                                break
+                            }
+                            continue
+                        }
+                        if same_word(word, at) {
+                            continue
+                        }
+                        at.value = ir.value_name(v)
+                        if field_may_overlap(
+                            b,
+                            f,
+                            idom,
+                            s,
+                            id_to,
+                            facts,
+                            def,
+                            q,
+                            c_opt,
+                            word,
+                            at,
+                            t,
+                        ) {
+                            ok = false
+                            break
+                        }
+                    }
+                    ir.Read(result: r, address: a) => {
+                        if !cand.mutable {
+                            continue
+                        }
+                        let Some(mut at) = touched(b, s, a, r) else {
+                            if !non_escaping_local(s, word) {
+                                ok = false
+                                break
+                            }
+                            continue
+                        }
+                        if same_word(word, at) {
+                            continue
+                        }
+                        at.value = ir.value_name(r)
+                        if field_may_overlap(
+                            b,
+                            f,
+                            idom,
+                            s,
+                            id_to,
+                            facts,
+                            def,
+                            q,
+                            c_opt,
+                            word,
+                            at,
+                            t,
+                        ) {
+                            ok = false
+                            break
+                        }
+                    }
+                    ir.Call(call: c) => {
+                        let cid: u64 = int.widen(c.id)
+                        if s.quiet[cid] || s.readonly[cid] {
+                            continue
+                        }
+                        let has_fail = ir.fail_of(b, b.insts[i]) != None
+                        let mods = call_modifies_field(b, s, cid, word)
+                        if !cand.mutable {
+                            if mods {
+                                ok = false
+                                break
+                            }
+                        } else if mods || call_flushes_field(s, cid, has_fail, word) {
+                            cand.call_barriers += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !ok {
+            continue
+        }
+        if cand.mutable && cand.call_barriers > 0 {
+            if !cand.has_call_free_op && cand.reads + cand.stores <= 2 * cand.call_barriers {
+                continue
+            }
+        }
+        ir.push(mut valid, cand)
+    }
+    if list.is_empty(valid) {
+        return None
+    }
+    let existing_params: u64 = int.widen(b.blocks[q.head].params.len)
+    let mut_cap = if existing_params >= MAX_LOOP_PARAMS {
+        0u64
+    } else if existing_params + MAX_PROMOTED_MUT > MAX_LOOP_PARAMS {
+        MAX_LOOP_PARAMS - existing_params
+    } else {
+        MAX_PROMOTED_MUT
+    }
+    let mut picked: List[bool] = ir.empty_list()
+    ir.fill(mut picked, list.len(valid), false)
+    let mut out: List[RetainField] = ir.empty_list()
+    let mut mut_used = 0u64
+    while list.len(out) < MAX_PROMOTED_TOTAL {
+        let mut best = PR_NONE
+        let mut best_score = 0u64
+        for i in 0u64 .. list.len(valid) {
+            if picked[i] {
+                continue
+            }
+            if valid[i].mutable && mut_used >= mut_cap {
+                continue
+            }
+            let sc = field_score(valid[i])
+            if best == PR_NONE || sc > best_score {
+                best = i
+                best_score = sc
+            }
+        }
+        if best == PR_NONE {
+            break
+        }
+        picked[best] = true
+        if valid[best].mutable {
+            mut_used += 1
+        }
+        ir.push(mut out, valid[best])
+    }
+    if list.is_empty(out) {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn fresh_field_read(
+    mut w: ir.Body,
+    f: RetainField,
+    mut out: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    origin: ir.Origin,
+) -> u64 {
+    let a = if f.emit_root >= SLOT_ROOTS {
+        let id = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+        ir.push(
+            mut w.addresses,
+            ir.AddressRow(
+                base: ir.SlotBase(ir.SlotId(id: ir.narrow(f.emit_root - SLOT_ROOTS))),
+                steps: ir.Range(start: 0, len: 0),
+            ),
+        )
+        id
+    } else {
+        let step = if !f.packed && f.width == 8 && f.offset % 8 == 0 {
+            ir.Field(ir.narrow(f.offset / 8))
+        } else {
+            ir.Lane(offset: ir.narrow(f.offset), width: ir.narrow(f.width), signed: f.signed)
+        }
+        let start = list.len(w.steps)
+        ir.push(mut w.steps, step)
+        let id = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+        ir.push(
+            mut w.addresses,
+            ir.AddressRow(
+                base: ir.ValueBase(value_of(f.emit_root)),
+                steps: ir.Range(start: ir.narrow(start), len: 1),
+            ),
+        )
+        id
+    }
+    let r = fresh_value(mut w)
+    ir.push(mut out, ir.Place(address: a, fail: None))
+    ir.push(mut origins, origin)
+    ir.push(mut out, ir.Read(result: r, address: a))
+    ir.push(mut origins, origin)
+    ir.value_name(r)
+}
+
+fn fresh_field_store(
+    mut w: ir.Body,
+    f: RetainField,
+    val: u64,
+    mut out: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    origin: ir.Origin,
+) {
+    let a = if f.emit_root >= SLOT_ROOTS {
+        let id = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+        ir.push(
+            mut w.addresses,
+            ir.AddressRow(
+                base: ir.SlotBase(ir.SlotId(id: ir.narrow(f.emit_root - SLOT_ROOTS))),
+                steps: ir.Range(start: 0, len: 0),
+            ),
+        )
+        id
+    } else {
+        let step = if !f.packed && f.width == 8 && f.offset % 8 == 0 {
+            ir.Field(ir.narrow(f.offset / 8))
+        } else {
+            ir.Lane(offset: ir.narrow(f.offset), width: ir.narrow(f.width), signed: f.signed)
+        }
+        let start = list.len(w.steps)
+        ir.push(mut w.steps, step)
+        let id = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+        ir.push(
+            mut w.addresses,
+            ir.AddressRow(
+                base: ir.ValueBase(value_of(f.emit_root)),
+                steps: ir.Range(start: ir.narrow(start), len: 1),
+            ),
+        )
+        id
+    }
+    ir.push(mut out, ir.Place(address: a, fail: None))
+    ir.push(mut origins, origin)
+    ir.push(mut out, ir.Store(address: a, value: value_of(val)))
+    ir.push(mut origins, origin)
+}
+
+fn retain_fields_flush_block(
+    mut w: ir.Body,
+    mut blk_insts: List[List[ir.Inst]],
+    mut blk_origins: List[List[ir.Origin]],
+    mut_fields: List[RetainField],
+    vals: List[u64],
+    mask: List[bool],
+    target: u64,
+    args: ir.Range,
+    origin: ir.Origin,
+) -> ir.BlockId {
+    let mut is: List[ir.Inst] = ir.empty_list()
+    let mut os: List[ir.Origin] = ir.empty_list()
+    for k in 0u64 .. list.len(mut_fields) {
+        if list.is_empty(mask) || mask[k] {
+            fresh_field_store(mut w, mut_fields[k], vals[k], mut is, mut os, origin)
+        }
+    }
+    let id = list.len(w.blocks)
+    ir.push(mut w.edges, ir.Edge(target: ir.BlockId(id: ir.narrow(target)), args: args))
+    let edge = ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1))
+    ir.push(
+        mut w.blocks,
+        ir.Block(
+            params: ir.Range(start: 0, len: 0),
+            insts: ir.Range(start: 0, len: 0),
+            term: ir.Jump(edge),
+        ),
+    )
+    ir.push(mut w.raises, 0)
+    ir.push(mut blk_insts, take is)
+    ir.push(mut blk_origins, take os)
+    ir.BlockId(id: ir.narrow(id))
+}
+
+fn retain_fields_exit_flush_block(
+    mut w: ir.Body,
+    mut to: List[u64],
+    mut blk_insts: List[List[ir.Inst]],
+    mut blk_origins: List[List[ir.Origin]],
+    mut_fields: List[RetainField],
+    vals: List[u64],
+    target: u64,
+    exit_args: ir.Range,
+    origin: ir.Origin,
+) -> (ir.BlockId, ir.Range) {
+    let mut has_wide = false
+    for k in int.widen(exit_args.start) .. ir.end(exit_args) {
+        if machine.is_wide(w, w.pool[k]) {
+            has_wide = true
+            break
+        }
+    }
+    if has_wide {
+        let no_mask: List[bool] = ir.empty_list()
+        let blk = retain_fields_flush_block(
+            mut w,
+            mut blk_insts,
+            mut blk_origins,
+            mut_fields,
+            vals,
+            no_mask,
+            target,
+            exit_args,
+            origin,
+        )
+        return (blk, ir.Range(start: 0, len: 0))
+    }
+    let m = list.len(mut_fields)
+    let ex_n: u64 = int.widen(exit_args.len)
+    let mut params: List[ir.ValueId] = list.with_capacity(m + ex_n)
+    let mut in_args: List[ir.ValueId] = list.with_capacity(m + ex_n)
+    let mut out_args: List[ir.ValueId] = list.with_capacity(ex_n)
+    let mut is: List[ir.Inst] = ir.empty_list()
+    let mut os: List[ir.Origin] = ir.empty_list()
+    for k in 0u64 .. m {
+        let p = fresh_value(mut w)
+        ir.push(mut params, p)
+        ir.push(mut in_args, value_of(vals[k]))
+        fresh_field_store(mut w, mut_fields[k], ir.value_name(p), mut is, mut os, origin)
+    }
+    for k in int.widen(exit_args.start) .. ir.end(exit_args) {
+        let p = fresh_value(mut w)
+        ir.push(mut params, p)
+        ir.push(mut in_args, w.pool[k])
+        ir.push(mut out_args, p)
+    }
+    pr_grow(mut to, int.widen(w.values))
+    let p_range = pk_pool(mut w, params)
+    let in_range = pk_pool(mut w, in_args)
+    let out_range = pk_pool(mut w, out_args)
+    let id = list.len(w.blocks)
+    ir.push(mut w.edges, ir.Edge(target: ir.BlockId(id: ir.narrow(target)), args: out_range))
+    let edge = ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1))
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: p_range, insts: ir.Range(start: 0, len: 0), term: ir.Jump(edge)),
+    )
+    ir.push(mut w.raises, 0)
+    ir.push(mut blk_insts, take is)
+    ir.push(mut blk_origins, take os)
+    (ir.BlockId(id: ir.narrow(id)), in_range)
+}
+
+fn retain_remap_val(vmap: List[u64], v: ir.ValueId) -> ir.ValueId {
+    let x = ir.value_name(v)
+    if x < list.len(vmap) && vmap[x] != PR_NONE {
+        value_of(vmap[x])
+    } else {
+        v
+    }
+}
+
+fn build_guarded_preheader(
+    b: ir.Body,
+    q: Turning,
+    pre: u64,
+    entry_edge: u64,
+    guard: LoopGuard,
+    mut w: ir.Body,
+    mut to: List[u64],
+    mut blk_insts: List[List[ir.Inst]],
+    mut blk_origins: List[List[ir.Origin]],
+) -> (u64, u64) {
+    let g = list.len(guard.guard_blks)
+    let mut vmap: List[u64] = ir.empty_list()
+    ir.fill(mut vmap, int.widen(b.values), PR_NONE)
+    let params = b.blocks[q.head].params
+    let entry_args = w.edges[entry_edge].args
+    for k in 0u64 .. int.widen(params.len) {
+        let p = ir.value_name(b.pool[int.widen(params.start) + k])
+        let a = ir.value_name(w.pool[int.widen(entry_args.start) + k])
+        vmap[p] = a
+    }
+    let mut step_blks: List[u64] = list.with_capacity(g)
+    ir.push(mut step_blks, pre)
+    for _ in 1u64 .. g {
+        let nb = list.len(w.blocks)
+        ir.push(mut step_blks, nb)
+        ir.push(
+            mut w.blocks,
+            ir.Block(
+                params: ir.Range(start: 0, len: 0),
+                insts: ir.Range(start: 0, len: 0),
+                term: ir.Unreachable,
+            ),
+        )
+        ir.push(mut w.raises, 0)
+        ir.push(mut blk_insts, ir.empty_list())
+        ir.push(mut blk_origins, ir.empty_list())
+    }
+    let pre_load = list.len(w.blocks)
+    let mut head_vals: List[ir.ValueId] = list.with_capacity(int.widen(entry_args.len))
+    for k in int.widen(entry_args.start) .. ir.end(entry_args) {
+        ir.push(mut head_vals, w.pool[k])
+    }
+    let to_head = fresh_edge(mut w, q.head, head_vals)
+    ir.push(
+        mut w.blocks,
+        ir.Block(
+            params: ir.Range(start: 0, len: 0),
+            insts: ir.Range(start: 0, len: 0),
+            term: ir.Jump(to_head),
+        ),
+    )
+    ir.push(mut w.raises, 0)
+    ir.push(mut blk_insts, ir.empty_list())
+    ir.push(mut blk_origins, ir.empty_list())
+    for step in 0u64 .. g {
+        let src_blk = guard.guard_blks[step]
+        let dst_blk = step_blks[step]
+        for i in int.widen(b.blocks[src_blk].insts.start) .. ir.end(b.blocks[src_blk].insts) {
+            let orig = b.origins[i]
+            let cloned = match b.insts[i] {
+                ir.Const(result: r, bits: bits) => {
+                    let nr = fresh_value(mut w)
+                    vmap[ir.value_name(r)] = ir.value_name(nr)
+                    ir.Const(result: nr, bits: bits)
+                }
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
+                    let nr = fresh_value(mut w)
+                    vmap[ir.value_name(r)] = ir.value_name(nr)
+                    ir.Binary(
+                        op: op,
+                        ty: ty,
+                        result: nr,
+                        left: retain_remap_val(vmap, l),
+                        right: retain_remap_val(vmap, x),
+                        fail: None,
+                    )
+                }
+                ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
+                    let nr = fresh_value(mut w)
+                    vmap[ir.value_name(r)] = ir.value_name(nr)
+                    ir.Compare(
+                        op: op,
+                        ty: ty,
+                        result: nr,
+                        left: retain_remap_val(vmap, l),
+                        right: retain_remap_val(vmap, x),
+                    )
+                }
+                other => other,
+            }
+            ir.push(mut blk_insts[dst_blk], cloned)
+            ir.push(mut blk_origins[dst_blk], orig)
+        }
+        pr_grow(mut to, int.widen(w.values))
+        let ir.Branch(condition: cond, ..) = b.blocks[src_blk].term else {
+            return (pre, entry_edge)
+        }
+        let cond_pre = retain_remap_val(vmap, cond)
+        let orig_exit_args = b.edges[guard.exit_edges[step]].args
+        let mut exit_vals: List[ir.ValueId] = list.with_capacity(int.widen(orig_exit_args.len))
+        for k in int.widen(orig_exit_args.start) .. ir.end(orig_exit_args) {
+            ir.push(mut exit_vals, retain_remap_val(vmap, b.pool[k]))
+        }
+        let exit_edge_new = fresh_edge(mut w, guard.exit_blks[step], exit_vals)
+        let next_blk = if step + 1 < g {
+            step_blks[step + 1]
+        } else {
+            pre_load
+        }
+        let to_next = fresh_edge(mut w, next_blk, ir.empty_list())
+        w.blocks[dst_blk].term = if guard.yes_is_next[step] {
+            ir.Branch(condition: cond_pre, yes: to_next, no: exit_edge_new)
+        } else {
+            ir.Branch(condition: cond_pre, yes: exit_edge_new, no: to_next)
+        }
+    }
+    (pre_load, int.widen(to_head.id))
+}
+
+fn retain_fields_apply(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    def: List[u64],
+    q: Turning,
+    u: Turned,
+    pre: u64,
+    entry_edge: u64,
+    guard: LoopGuard,
+    fields: List[RetainField],
+    mut w: ir.Body,
+    mut to: List[u64],
+    mut blk_insts: List[List[ir.Inst]],
+    mut blk_origins: List[List[ir.Origin]],
+) {
+    let n = list.len(b.blocks)
+    let zero_orig = ir.origin(0, false, 0)
+    let mut ro_fields: List[RetainField] = ir.empty_list()
+    let mut mut_fields: List[RetainField] = ir.empty_list()
+    for fld in fields {
+        if fld.mutable {
+            ir.push(mut mut_fields, fld)
+        } else {
+            ir.push(mut ro_fields, fld)
+        }
+    }
+    let m = list.len(mut_fields)
+    let (load_blk, to_head_edge) = if guard.can_guard {
+        build_guarded_preheader(
+            b,
+            q,
+            pre,
+            entry_edge,
+            guard,
+            mut w,
+            mut to,
+            mut blk_insts,
+            mut blk_origins,
+        )
+    } else {
+        (pre, entry_edge)
+    }
+    let mut hoisted_ptr: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(ro_fields) {
+        if ro_fields[i].root < SLOT_ROOTS && u.within[ro_fields[i].root] {
+            ro_fields[i]
+                .emit_root = hoist_inv_ptr(
+                b,
+                def,
+                u,
+                ro_fields[i].root,
+                mut w,
+                mut hoisted_ptr,
+                mut blk_insts[load_blk],
+                mut blk_origins[load_blk],
+                zero_orig,
+            )
+        }
+    }
+    for i in 0u64 .. m {
+        if mut_fields[i].root < SLOT_ROOTS && u.within[mut_fields[i].root] {
+            mut_fields[i]
+                .emit_root = hoist_inv_ptr(
+                b,
+                def,
+                u,
+                mut_fields[i].root,
+                mut w,
+                mut hoisted_ptr,
+                mut blk_insts[load_blk],
+                mut blk_origins[load_blk],
+                zero_orig,
+            )
+        }
+    }
+    let mut ro_init: List[u64] = list.with_capacity(list.len(ro_fields))
+    for rf in ro_fields {
+        let v = fresh_field_read(
+            mut w,
+            rf,
+            mut blk_insts[load_blk],
+            mut blk_origins[load_blk],
+            zero_orig,
+        )
+        ir.push(mut ro_init, v)
+    }
+    let mut mut_init: List[u64] = list.with_capacity(m)
+    for mf in mut_fields {
+        let v = fresh_field_read(
+            mut w,
+            mf,
+            mut blk_insts[load_blk],
+            mut blk_origins[load_blk],
+            zero_orig,
+        )
+        ir.push(mut mut_init, v)
+    }
+    pr_grow(mut to, int.widen(w.values))
+    let mut needs_param: List[bool] = ir.empty_list()
+    ir.fill(mut needs_param, n, false)
+    let mut in_vals: List[List[u64]] = list.with_capacity(n)
+    let mut out_vals: List[List[u64]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut in_vals, ir.empty_list())
+        ir.push(mut out_vals, ir.empty_list())
+    }
+    if m > 0 {
+        for t in q.blocks {
+            if t == q.head || list.len(f.preds[t]) > 1 {
+                needs_param[t] = true
+                let mut vs: List[u64] = list.with_capacity(m)
+                for _ in 0u64 .. m {
+                    ir.push(mut vs, ir.value_name(fresh_value(mut w)))
+                }
+                let old_params = w.blocks[t].params
+                let new_params = retain_append_pool(mut w, old_params, vs)
+                w.blocks[t].params = new_params
+                in_vals[t] = take vs
+            }
+        }
+        pr_grow(mut to, int.widen(w.values))
+        let old_entry_args = w.edges[to_head_edge].args
+        let new_entry_args = retain_append_pool(mut w, old_entry_args, mut_init)
+        w.edges[to_head_edge].args = new_entry_args
+    }
+    let no_mask: List[bool] = ir.empty_list()
+    for t in q.blocks {
+        let mut cur: List[u64] = if m == 0 {
+            ir.empty_list()
+        } else if needs_param[t] {
+            clone(in_vals[t])
+        } else {
+            clone(out_vals[f.preds[t][0]])
+        }
+        let mut next_is: List[ir.Inst] = ir.empty_list()
+        let mut next_os: List[ir.Origin] = ir.empty_list()
+        let start: u64 = int.widen(b.blocks[t].insts.start)
+        let end = ir.end(b.blocks[t].insts)
+        for i in start .. end {
+            let inst = b.insts[i]
+            let orig = b.origins[i]
+            match inst {
+                ir.Read(result: r, address: a) => {
+                    if let Some(at) = touched(b, s, a, r) {
+                        let ridx = find_field_idx(ro_fields, at)
+                        if ridx != PR_NONE {
+                            to[ir.value_name(r)] = ro_init[ridx]
+                            continue
+                        }
+                        let midx = find_field_idx(mut_fields, at)
+                        if midx != PR_NONE {
+                            to[ir.value_name(r)] = cur[midx]
+                            continue
+                        }
+                    }
+                    ir.push(mut next_is, inst)
+                    ir.push(mut next_os, orig)
+                }
+                ir.Store(address: a, value: v) => {
+                    if let Some(at) = touched(b, s, a, v) {
+                        let midx = find_field_idx(mut_fields, at)
+                        if midx != PR_NONE {
+                            cur[midx] = pr_resolve(to, ir.value_name(v))
+                            continue
+                        }
+                    }
+                    ir.push(mut next_is, inst)
+                    ir.push(mut next_os, orig)
+                }
+                ir.Tick(..) => {
+                    let mut emitted = inst
+                    if m > 0 {
+                        if let Some(fb) = ir.fail_of(w, inst) {
+                            let flush = retain_fields_flush_block(
+                                mut w,
+                                mut blk_insts,
+                                mut blk_origins,
+                                mut_fields,
+                                cur,
+                                no_mask,
+                                int.widen(fb.id),
+                                ir.Range(start: 0, len: 0),
+                                orig,
+                            )
+                            emitted = retain_rewrite_fail(mut w, inst, flush)
+                        } else {
+                            for k in 0u64 .. m {
+                                fresh_field_store(
+                                    mut w,
+                                    mut_fields[k],
+                                    cur[k],
+                                    mut next_is,
+                                    mut next_os,
+                                    orig,
+                                )
+                            }
+                        }
+                    }
+                    ir.push(mut next_is, emitted)
+                    ir.push(mut next_os, orig)
+                }
+                ir.Call(call: c) if m > 0 => {
+                    let cid: u64 = int.widen(c.id)
+                    let has_fail = ir.fail_of(w, inst) != None
+                    if s.quiet[cid] || s.readonly[cid] {
+                        let mut emitted = inst
+                        if let Some(fb) = ir.fail_of(w, inst) {
+                            let flush = retain_fields_flush_block(
+                                mut w,
+                                mut blk_insts,
+                                mut blk_origins,
+                                mut_fields,
+                                cur,
+                                no_mask,
+                                int.widen(fb.id),
+                                ir.Range(start: 0, len: 0),
+                                orig,
+                            )
+                            emitted = retain_rewrite_fail(mut w, inst, flush)
+                        }
+                        ir.push(mut next_is, emitted)
+                        ir.push(mut next_os, orig)
+                    } else {
+                        let mut flushed: List[bool] = ir.empty_list()
+                        ir.fill(mut flushed, m, false)
+                        let mut any_unflushed = false
+                        for k in 0u64 .. m {
+                            let word = field_as_word(mut_fields[k])
+                            if call_flushes_field(s, cid, has_fail, word) {
+                                fresh_field_store(
+                                    mut w,
+                                    mut_fields[k],
+                                    cur[k],
+                                    mut next_is,
+                                    mut next_os,
+                                    orig,
+                                )
+                                flushed[k] = true
+                            } else {
+                                any_unflushed = true
+                            }
+                        }
+                        let mut emitted = inst
+                        if let Some(fb) = ir.fail_of(w, inst) && any_unflushed {
+                            let mut fail_mask: List[bool] = ir.empty_list()
+                            for k in 0u64 .. m {
+                                ir.push(mut fail_mask, !flushed[k])
+                            }
+                            let flush = retain_fields_flush_block(
+                                mut w,
+                                mut blk_insts,
+                                mut blk_origins,
+                                mut_fields,
+                                cur,
+                                fail_mask,
+                                int.widen(fb.id),
+                                ir.Range(start: 0, len: 0),
+                                orig,
+                            )
+                            emitted = retain_rewrite_fail(mut w, inst, flush)
+                        }
+                        ir.push(mut next_is, emitted)
+                        ir.push(mut next_os, orig)
+                        for k in 0u64 .. m {
+                            let word = field_as_word(mut_fields[k])
+                            if call_modifies_field(b, s, cid, word) {
+                                cur[
+                                    k
+                                ] = fresh_field_read(
+                                    mut w,
+                                    mut_fields[k],
+                                    mut next_is,
+                                    mut next_os,
+                                    orig,
+                                )
+                            }
+                        }
+                        pr_grow(mut to, int.widen(w.values))
+                    }
+                }
+                _ => {
+                    let mut emitted = inst
+                    if let Some(fb) = ir.fail_of(w, inst) && m > 0 {
+                        let flush = retain_fields_flush_block(
+                            mut w,
+                            mut blk_insts,
+                            mut blk_origins,
+                            mut_fields,
+                            cur,
+                            no_mask,
+                            int.widen(fb.id),
+                            ir.Range(start: 0, len: 0),
+                            orig,
+                        )
+                        emitted = retain_rewrite_fail(mut w, inst, flush)
+                    }
+                    ir.push(mut next_is, emitted)
+                    ir.push(mut next_os, orig)
+                }
+            }
+        }
+        if m > 0 {
+            match w.blocks[t].term {
+                ir.Return(..) | ir.Raise(..) | ir.Propagate => {
+                    for k in 0u64 .. m {
+                        fresh_field_store(
+                            mut w,
+                            mut_fields[k],
+                            cur[k],
+                            mut next_is,
+                            mut next_os,
+                            zero_orig,
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+        blk_insts[t] = take next_is
+        blk_origins[t] = take next_os
+        out_vals[t] = take cur
+    }
+    if m > 0 {
+        let mut term_edges: List[u64] = ir.empty_list()
+        for t in q.blocks {
+            ir.clear(mut term_edges)
+            match w.blocks[t].term {
+                ir.Jump(e) => ir.push(mut term_edges, int.widen(e.id)),
+                ir.Branch(yes: y, no: n, ..) => {
+                    ir.push(mut term_edges, int.widen(y.id))
+                    ir.push(mut term_edges, int.widen(n.id))
+                }
+                ir.Switch(arms: arms, otherwise: other, ..) => {
+                    for a in int.widen(arms.start) .. ir.end(arms) {
+                        ir.push(mut term_edges, int.widen(w.arms[a].edge.id))
+                    }
+                    ir.push(mut term_edges, int.widen(other.id))
+                }
+                _ => {}
+            }
+            for e in term_edges {
+                let dst: u64 = int.widen(w.edges[e].target.id)
+                if q.inside[dst] {
+                    if needs_param[dst] {
+                        let old_args = w.edges[e].args
+                        let new_args = retain_append_pool(mut w, old_args, out_vals[t])
+                        w.edges[e].args = new_args
+                    }
+                } else {
+                    let exit_args = w.edges[e].args
+                    let (
+                        flush,
+                        flush_args,
+                    ) = retain_fields_exit_flush_block(
+                        mut w,
+                        mut to,
+                        mut blk_insts,
+                        mut blk_origins,
+                        mut_fields,
+                        out_vals[t],
+                        dst,
+                        exit_args,
+                        zero_orig,
+                    )
+                    w.edges[e].target = flush
+                    w.edges[e].args = flush_args
+                }
+            }
+        }
+    }
+}
+
+fn retain_fields_pass(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let mut defs: List[u64] = ir.empty_list()
+    let _ = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    if !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let idom = split_idoms(f, list.len(b.blocks))
+    let mut id_to: List[u64] = ir.empty_list()
+    pr_grow(mut id_to, int.widen(b.values))
+    let mut facts = no_facts(b)
+    let mut no_notes: Option[Asker] = None
+    for t in f.order {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            learn(b, s, id_to, mut facts, i, mut no_notes)
+        }
+    }
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, int.widen(b.values), PR_NONE)
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            ir.Const(result: r, ..)
+                | ir.Binary(result: r, ..)
+                | ir.Read(result: r, ..)
+                | ir.Locate(result: r, ..) => {
+                def[ir.value_name(r)] = i
+            }
+            _ => {}
+        }
+    }
+    let orig_blocks = list.len(b.blocks)
+    let mut touched: List[bool] = ir.empty_list()
+    ir.fill(mut touched, orig_blocks, false)
+    let mut w = ir.dup(b)
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    let mut blk_insts: List[List[ir.Inst]] = list.with_capacity(orig_blocks)
+    let mut blk_origins: List[List[ir.Origin]] = list.with_capacity(orig_blocks)
+    for t in 0u64 .. orig_blocks {
+        let mut is: List[ir.Inst] = ir.empty_list()
+        let mut os: List[ir.Origin] = ir.empty_list()
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.push(mut is, b.insts[i])
+            ir.push(mut os, b.origins[i])
+        }
+        ir.push(mut blk_insts, take is)
+        ir.push(mut blk_origins, take os)
+    }
+    let mut any = false
+    for q in turning_loops(b, f, s, false, false) {
+        if !natural_loop(f, q) {
+            continue
+        }
+        let mut reuse_p = PR_NONE
+        if list.len(q.into) == 1 {
+            let p0 = f.src[q.into[0]]
+            if let ir.Jump(_) = b.blocks[p0].term {
+                reuse_p = p0
+            }
+        }
+        if reuse_p == PR_NONE && !retain_can_make_preheader(b, q) {
+            continue
+        }
+        let mut ok = reuse_p == PR_NONE || !touched[reuse_p]
+        for e in q.into {
+            if touched[f.src[e]] {
+                ok = false
+            }
+        }
+        for t in q.blocks {
+            if touched[t] {
+                ok = false
+            }
+        }
+        if !ok {
+            continue
+        }
+        let u = turned(b, s, q)
+        let mut held: List[HeldWord] = ir.empty_list()
+        let mut known_roots = if reuse_p != PR_NONE {
+            reached(b, f, s, reuse_p, mut held)
+        } else if list.len(q.into) == 1 {
+            reached(b, f, s, f.src[q.into[0]], mut held)
+        } else {
+            ir.empty_list()
+        }
+        for v in 0u64 .. list.len(s.given_ptr) {
+            if s.given_ptr[v] {
+                ir.push(mut known_roots, v)
+            }
+        }
+        let guard = check_loop_guard(b, f, q)
+        let Some(
+            take fields,
+        ) = collect_retain_fields(b, f, idom, s, id_to, facts, def, q, u, known_roots, guard) else {
+            continue
+        }
+        let (
+            pre,
+            entry_edge,
+        ) = retain_ensure_preheader(b, f, q, mut w, mut to, mut blk_insts, mut blk_origins)
+        retain_fields_apply(
+            b,
+            f,
+            s,
+            def,
+            q,
+            u,
+            pre,
+            entry_edge,
+            guard,
+            fields,
+            mut w,
+            mut to,
+            mut blk_insts,
+            mut blk_origins,
+        )
+        for e in q.into {
+            touched[f.src[e]] = true
+        }
+        for t in q.blocks {
+            touched[t] = true
+        }
+        any = true
+    }
+    if !any {
+        return None
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts) + 32)
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts) + 32)
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(insts)
+        for i in 0u64 .. list.len(blk_insts[t]) {
+            ir.push(mut insts, blk_insts[t][i])
+            ir.push(mut origins, blk_origins[t][i])
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    pr_apply(mut w, to, gone)
+    if know_flow(w, mut known) {
+        if let Some(f2) = view known.flow {
+            let _ = drop_unused(mut w, f2)
+        }
+    }
+    Some(w)
 }

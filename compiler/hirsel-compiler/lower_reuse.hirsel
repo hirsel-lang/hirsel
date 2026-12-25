@@ -66,6 +66,12 @@ type Sums {
     // What each value moves on from, and whether that is known to lead to no such list.
     base: List[u64],
     outside: List[bool],
+    param_root: List[bool],
+    param_base: List[u64],
+    addr_escaped: List[bool],
+    local_base: List[u64],
+    slot_escaped: List[bool],
+    readonly: List[bool],
     // The greatest word each value can be, where a pass asked.
     top: List[u64]
 }
@@ -142,14 +148,14 @@ pkg fn reuse_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     match view owned {
         Some(w) => {
-            list_words(w, mut s, false, mut notes)
+            list_words(w, mut s, mut notes)
             if let Some(mut n) = notes {
                 let ask = n.begun
                 ask(w, mut n.notes)
             }
         }
         None => {
-            list_words(b, mut s, false, mut notes)
+            list_words(b, mut s, mut notes)
             if let Some(mut n) = notes {
                 let ask = n.begun
                 ask(b, mut n.notes)
@@ -190,7 +196,7 @@ pkg fn reuse_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
 fn plain_sums(b: ir.Body) -> Sums {
     let mut s = bare_sums(b)
     let mut none: Option[Asker] = None
-    list_words(b, mut s, true, mut none)
+    list_words(b, mut s, mut none)
     s
 }
 
@@ -202,8 +208,10 @@ fn bare_sums(b: ir.Body) -> Sums {
     let mut slot_of: List[u64] = ir.empty_list()
     let private = pr_candidates(b, mut slot_of)
     let mut quiet: List[bool] = list.with_capacity(list.len(b.calls))
+    let mut readonly: List[bool] = list.with_capacity(list.len(b.calls))
     for row in b.calls {
         ir.push(mut quiet, quiet_call(b, row))
+        ir.push(mut readonly, readonly_call(b, row))
     }
     let mut pause: List[bool] = ir.empty_list()
     ir.fill(mut pause, list.len(b.calls), false)
@@ -229,15 +237,17 @@ fn bare_sums(b: ir.Body) -> Sums {
         fresh: ir.empty_list(),
         base: ir.empty_list(),
         outside: ir.empty_list(),
+        param_root: ir.empty_list(),
+        param_base: ir.empty_list(),
+        addr_escaped: ir.empty_list(),
+        local_base: ir.empty_list(),
+        slot_escaped: ir.empty_list(),
+        readonly: take readonly,
         top: ir.empty_list(),
     )
 }
 
-// Finds the lists of a body by how it reaches their elements: a word read from the start of
-// an object, moved by a computed distance or used for a lane or a byte, is where a list keeps
-// its elements. No other object starts with an address that is ever moved. A body without lists
-// has nothing more to learn unless its loops ask which addresses the caller vouches for.
-fn list_words(b: ir.Body, mut s: Sums, loops: bool, mut notes: Option[Asker]) {
+fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
     let n: u64 = int.widen(b.values)
     ir.fill(mut s.element, n, false)
     ir.fill(mut s.list, n, false)
@@ -298,9 +308,7 @@ fn list_words(b: ir.Body, mut s: Sums, loops: bool, mut notes: Option[Asker]) {
         }
     }
     if !found {
-        if loops {
-            list_invariants(b, def, mut s)
-        }
+        list_invariants(b, def, mut s)
         return
     }
     for i in 0u64 .. list.len(b.insts) {
@@ -601,6 +609,595 @@ fn home_word(b: ir.Body, s: Sums, def: List[u64], at: List[u64], a: ir.AddressId
     none
 }
 
+fn is_direct_call(row: ir.CallRow) -> bool {
+    match row.callee {
+        ir.Direct(_) => true,
+        _ => false,
+    }
+}
+
+fn non_ptr_call(b: ir.Body, row: ir.CallRow) -> bool {
+    let ir.Runtime(r) = row.callee else {
+        return false
+    }
+    if pr_pure_id(b, r) != PR_NONE {
+        return true
+    }
+    match r.len {
+        5 => ir.spelled(b, r, "clmul"),
+        6 => ir.spelled(b, r, "narrow"),
+        10 => ir.spelled(b, r, "f32_to_int") || ir.spelled(b, r, "f64_to_int"),
+        12 => ir.spelled(b, r, "u64_mul_wide") || ir.spelled(b, r, "u64_div_wide"),
+        13 => ir.spelled(b, r, "f32_canonical") || ir.spelled(b, r, "f64_canonical"),
+        _ => false,
+    }
+}
+
+fn narrow_read_addr(b: ir.Body, a: ir.AddressId) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    if row.steps.len == 0 {
+        return false
+    }
+    match b.steps[ir.end(row.steps) - 1] {
+        ir.Lane(width: w, ..) => w < 8,
+        ir.Byte(_) => true,
+        _ => false,
+    }
+}
+
+fn compute_non_ptr(b: ir.Body, s: Sums) -> List[bool] {
+    let n: u64 = int.widen(b.values)
+    let mut np: List[bool] = ir.empty_list()
+    ir.fill(mut np, n, false)
+    let mut has_edge: List[bool] = ir.empty_list()
+    ir.fill(mut has_edge, list.len(b.blocks), false)
+    for e in b.edges {
+        has_edge[int.widen(e.target.id)] = true
+    }
+    for t in 1u64 .. list.len(b.blocks) {
+        if !has_edge[t] {
+            continue
+        }
+        let params = b.blocks[t].params
+        for k in int.widen(params.start) .. ir.end(params) {
+            let v = ir.value_name(b.pool[k])
+            if !s.element[v] {
+                np[v] = true
+            }
+        }
+    }
+    for inst in b.insts {
+        match inst {
+            ir.Const(result: r, ..) | ir.Compare(result: r, ..) => {
+                np[ir.value_name(r)] = true
+            }
+            ir.Binary(op: op, ty: ty, result: r, ..) => {
+                if ty != ir.I64 && ty != ir.U64 {
+                    np[ir.value_name(r)] = true
+                } else {
+                    match op {
+                        ir.Add
+                            | ir.Sub
+                            | ir.Mul
+                            | ir.Div
+                            | ir.Rem
+                            | ir.Shl
+                            | ir.Shr
+                            | ir.BitAnd
+                            | ir.BitOr
+                            | ir.BitXor => {
+                            np[ir.value_name(r)] = true
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ir.Read(result: r, address: a) => {
+                if narrow_read_addr(b, a) {
+                    np[ir.value_name(r)] = true
+                }
+            }
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                if non_ptr_call(b, row) {
+                    for k in int.widen(row.results.start) .. ir.end(row.results) {
+                        np[ir.value_name(b.pool[k])] = true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut converged = false
+    for _ in 0u64 .. ELEMENT_ROUNDS {
+        let mut stable = true
+        for inst in b.insts {
+            if let ir.Binary(
+                op: op,
+                ty: ty,
+                result: r,
+                left: l,
+                right: x,
+                ..,
+            ) = inst && (ty == ir.I64 || ty == ir.U64) && (op == ir.Add || op == ir.Sub) {
+                let rv = ir.value_name(r)
+                if np[rv] && (!np[ir.value_name(l)] || !np[ir.value_name(x)]) {
+                    np[rv] = false
+                    stable = false
+                }
+            }
+        }
+        for e in b.edges {
+            let dst: u64 = int.widen(e.target.id)
+            if dst == 0 {
+                continue
+            }
+            let params = b.blocks[dst].params
+            for k in 0u64 .. int.widen(params.len) {
+                let p = ir.value_name(b.pool[int.widen(params.start) + k])
+                if np[p] {
+                    let ok = k < int.widen(e.args.len)
+                        && np[ir.value_name(b.pool[int.widen(e.args.start) + k])]
+                    if !ok {
+                        np[p] = false
+                        stable = false
+                    }
+                }
+            }
+        }
+        if stable {
+            converged = true
+            break
+        }
+    }
+    if !converged {
+        for t in 1u64 .. list.len(b.blocks) {
+            let params = b.blocks[t].params
+            for k in int.widen(params.start) .. ir.end(params) {
+                np[ir.value_name(b.pool[k])] = false
+            }
+        }
+        for inst in b.insts {
+            if let ir.Binary(
+                op: op,
+                ty: ty,
+                result: r,
+                ..,
+            ) = inst && (ty == ir.I64 || ty == ir.U64) && (op == ir.Add || op == ir.Sub) {
+                np[ir.value_name(r)] = false
+            }
+        }
+    }
+    np
+}
+
+fn address_slot(b: ir.Body, a: ir.AddressId) -> u64 {
+    let mut at = a
+    while let ir.BaseAddress(outer) = b.addresses[int.widen(at.id)].base {
+        at = outer
+    }
+    if let ir.SlotBase(slot) = b.addresses[int.widen(at.id)].base {
+        return int.widen(slot.id)
+    }
+    PR_NONE
+}
+
+fn taint_local_addr(
+    b: ir.Body,
+    local_base: List[u64],
+    mut raw_escaped: List[bool],
+    a: ir.AddressId,
+) {
+    let sl = address_slot(b, a)
+    if sl != PR_NONE && sl < list.len(raw_escaped) {
+        raw_escaped[sl] = true
+        return
+    }
+    let v = address_value(b, a)
+    if v != PR_NONE && local_base[v] != PR_NONE && local_base[v] < list.len(raw_escaped) {
+        raw_escaped[local_base[v]] = true
+    }
+}
+
+fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums) {
+    let n: u64 = int.widen(b.values)
+    let unset = PR_NONE - 1
+    let non_ptr = compute_non_ptr(b, s)
+    ir.fill(mut s.param_root, n, false)
+    ir.fill(mut s.param_base, n, PR_NONE)
+    ir.fill(mut s.addr_escaped, n, false)
+    ir.fill(mut s.local_base, n, PR_NONE)
+    let mut bp_param: List[u64] = ir.empty_list()
+    ir.fill(mut bp_param, n, PR_NONE)
+    for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
+        let v = ir.value_name(b.pool[i])
+        bp_param[v] = v
+    }
+    let mut has_edge: List[bool] = ir.empty_list()
+    ir.fill(mut has_edge, list.len(b.blocks), false)
+    for e in b.edges {
+        has_edge[int.widen(e.target.id)] = true
+    }
+    for t in 1u64 .. list.len(b.blocks) {
+        if !has_edge[t] {
+            continue
+        }
+        let params = b.blocks[t].params
+        for k in int.widen(params.start) .. ir.end(params) {
+            let v = ir.value_name(b.pool[k])
+            if !s.element[v] {
+                bp_param[v] = unset
+            }
+        }
+    }
+    let mut p_conv = false
+    for _ in 0u64 .. ELEMENT_ROUNDS {
+        let mut stable = true
+        for inst in b.insts {
+            match inst {
+                ir.Locate(result: r, address: a) => {
+                    let v = address_value(b, a)
+                    let next = if v != PR_NONE {
+                        bp_param[v]
+                    } else {
+                        PR_NONE
+                    }
+                    let rv = ir.value_name(r)
+                    if next != unset && bp_param[rv] != next {
+                        bp_param[rv] = next
+                        stable = false
+                    }
+                }
+                ir.Binary(
+                    op: op,
+                    ty: ty,
+                    result: r,
+                    left: l,
+                    right: x,
+                    fail: None,
+                ) if ty == ir.I64 || ty == ir.U64 => {
+                    let lv = ir.value_name(l)
+                    let xv = ir.value_name(x)
+                    let next = if op == ir.Add && non_ptr[xv] {
+                        bp_param[lv]
+                    } else if op == ir.Add && non_ptr[lv] {
+                        bp_param[xv]
+                    } else if op == ir.Sub && non_ptr[xv] {
+                        bp_param[lv]
+                    } else {
+                        PR_NONE
+                    }
+                    let rv = ir.value_name(r)
+                    if next != unset && bp_param[rv] != next {
+                        bp_param[rv] = next
+                        stable = false
+                    }
+                }
+                _ => {}
+            }
+        }
+        for e in b.edges {
+            let dst: u64 = int.widen(e.target.id)
+            if dst == 0 {
+                continue
+            }
+            let params = b.blocks[dst].params
+            for k in 0u64 .. int.widen(params.len) {
+                let p = ir.value_name(b.pool[int.widen(params.start) + k])
+                let cur = bp_param[p]
+                if cur == PR_NONE {
+                    continue
+                }
+                let cand = if k < int.widen(e.args.len) {
+                    bp_param[ir.value_name(b.pool[int.widen(e.args.start) + k])]
+                } else {
+                    PR_NONE
+                }
+                if cand == unset {
+                    continue
+                }
+                let next = if cur == unset {
+                    cand
+                } else if cur == cand {
+                    cur
+                } else {
+                    PR_NONE
+                }
+                if next != cur {
+                    bp_param[p] = next
+                    stable = false
+                }
+            }
+        }
+        if stable {
+            p_conv = true
+            break
+        }
+    }
+    if p_conv {
+        for v in 0u64 .. n {
+            if bp_param[v] != unset && !s.element[v] {
+                s.param_base[v] = bp_param[v]
+            }
+        }
+    } else {
+        for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
+            let v = ir.value_name(b.pool[i])
+            if !s.element[v] {
+                s.param_base[v] = v
+            }
+        }
+    }
+    let nslots = pr_slots(b)
+    ir.fill(mut s.slot_escaped, nslots, true)
+    let mut has_stack_base = false
+    for row in b.addresses {
+        if let ir.StackBase = row.base {
+            has_stack_base = true
+            break
+        }
+    }
+    if !has_stack_base && nslots > 0 {
+        for _ in 0u64 .. LOOP_DEPTH {
+            let mut stable = true
+            for inst in b.insts {
+                match inst {
+                    ir.Locate(result: r, address: a) => {
+                        let sl = address_slot(b, a)
+                        let next = if sl != PR_NONE {
+                            sl
+                        } else {
+                            let v = address_value(b, a)
+                            if v != PR_NONE {
+                                s.local_base[v]
+                            } else {
+                                PR_NONE
+                            }
+                        }
+                        let rv = ir.value_name(r)
+                        if next != PR_NONE && s.local_base[rv] != next {
+                            s.local_base[rv] = next
+                            stable = false
+                        }
+                    }
+                    ir.Binary(
+                        op: ir.Add,
+                        ty: ty,
+                        result: r,
+                        left: l,
+                        right: x,
+                        fail: None,
+                    ) if ty == ir.I64 || ty == ir.U64 => {
+                        let lv = ir.value_name(l)
+                        let xv = ir.value_name(x)
+                        let next = if non_ptr[xv] && s.local_base[lv] != PR_NONE {
+                            s.local_base[lv]
+                        } else if non_ptr[lv] && s.local_base[xv] != PR_NONE {
+                            s.local_base[xv]
+                        } else {
+                            PR_NONE
+                        }
+                        let rv = ir.value_name(r)
+                        if next != PR_NONE && s.local_base[rv] != next {
+                            s.local_base[rv] = next
+                            stable = false
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if stable {
+                break
+            }
+        }
+        let mut raw_escaped: List[bool] = ir.empty_list()
+        ir.fill(mut raw_escaped, nslots, false)
+        let mut any_local_sub = false
+        for inst in b.insts {
+            match inst {
+                ir.Store(value: v, ..) => {
+                    let sl = s.local_base[ir.value_name(v)]
+                    if sl != PR_NONE && sl < nslots {
+                        raw_escaped[sl] = true
+                    }
+                }
+                ir.Drop(address: a, ..) => {
+                    taint_local_addr(b, s.local_base, mut raw_escaped, a)
+                }
+                ir.Binary(op: op, ty: ty, left: l, right: x, fail: fail, ..) => {
+                    let lv = ir.value_name(l)
+                    let xv = ir.value_name(x)
+                    let ok_l = op == ir.Add
+                        && (ty == ir.I64 || ty == ir.U64)
+                        && fail == None
+                        && non_ptr[xv]
+                    let ok_x = op == ir.Add
+                        && (ty == ir.I64 || ty == ir.U64)
+                        && fail == None
+                        && non_ptr[lv]
+                    if s.local_base[lv] != PR_NONE && !ok_l {
+                        if s.local_base[lv] < nslots {
+                            raw_escaped[s.local_base[lv]] = true
+                        }
+                        if op == ir.Sub {
+                            any_local_sub = true
+                        }
+                    }
+                    if s.local_base[xv] != PR_NONE && !ok_x {
+                        if s.local_base[xv] < nslots {
+                            raw_escaped[s.local_base[xv]] = true
+                        }
+                        if op == ir.Sub {
+                            any_local_sub = true
+                        }
+                    }
+                }
+                ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
+                    let row = b.calls[int.widen(c.id)]
+                    match row.callee {
+                        ir.Closure(a) => taint_local_addr(b, s.local_base, mut raw_escaped, a),
+                        ir.Indirect(v) => {
+                            let sl = s.local_base[ir.value_name(v)]
+                            if sl != PR_NONE && sl < nslots {
+                                raw_escaped[sl] = true
+                            }
+                        }
+                        _ => {}
+                    }
+                    for i in int.widen(row.args.start) .. ir.end(row.args) {
+                        match b.args[i] {
+                            ir.ByValue(v) => {
+                                let sl = s.local_base[ir.value_name(v)]
+                                if sl != PR_NONE && sl < nslots {
+                                    raw_escaped[sl] = true
+                                }
+                            }
+                            ir.ByAddress(a) => {
+                                taint_local_addr(b, s.local_base, mut raw_escaped, a)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for e in b.edges {
+            for i in int.widen(e.args.start) .. ir.end(e.args) {
+                let sl = s.local_base[ir.value_name(b.pool[i])]
+                if sl != PR_NONE && sl < nslots {
+                    raw_escaped[sl] = true
+                }
+            }
+        }
+        for blk in b.blocks {
+            match blk.term {
+                ir.Return(vals) => {
+                    for i in int.widen(vals.start) .. ir.end(vals) {
+                        let sl = s.local_base[ir.value_name(b.pool[i])]
+                        if sl != PR_NONE && sl < nslots {
+                            raw_escaped[sl] = true
+                        }
+                    }
+                }
+                ir.Raise(cause: cause, ..) => match cause {
+                    ir.Fail(a) | ir.Unwrap(Some(a)) => {
+                        taint_local_addr(b, s.local_base, mut raw_escaped, a)
+                    }
+                    ir.Assert(text: x, left: l, right: r, ..) => {
+                        taint_local_addr(b, s.local_base, mut raw_escaped, x)
+                        taint_local_addr(b, s.local_base, mut raw_escaped, l)
+                        taint_local_addr(b, s.local_base, mut raw_escaped, r)
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        let mut above = any_local_sub
+        let mut sl = nslots
+        while sl > 0 {
+            sl -= 1
+            above = above || raw_escaped[sl]
+            s.slot_escaped[sl] = above
+        }
+    }
+    let mut addr_deref: List[bool] = ir.empty_list()
+    ir.fill(mut addr_deref, n, false)
+    for inst in b.insts {
+        match inst {
+            ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
+                let v = address_value(b, a)
+                if v != PR_NONE {
+                    addr_deref[v] = true
+                    if s.param_base[v] != PR_NONE {
+                        addr_deref[s.param_base[v]] = true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut entry_deref: List[bool] = ir.empty_list()
+    ir.fill(mut entry_deref, n, false)
+    for i in int.widen(b.blocks[0].insts.start) .. ir.end(b.blocks[0].insts) {
+        let inst = b.insts[i]
+        if ir.fail_of(b, inst) != None {
+            break
+        }
+        match inst {
+            ir.Drop(..) | ir.Tick(..) => break,
+            ir.Call(call: c) if !s.quiet[int.widen(c.id)] => break,
+            ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
+                reach_into(b, def, mut entry_deref, a)
+            }
+            _ => {}
+        }
+    }
+    for inst in b.insts {
+        match inst {
+            ir.Store(value: v, ..) => {
+                let x = ir.value_name(v)
+                if s.param_base[x] != PR_NONE {
+                    s.addr_escaped[s.param_base[x]] = true
+                }
+                s.addr_escaped[moved_base(b, def, x)] = true
+            }
+            ir.Binary(op: op, ty: ty, left: l, right: x, fail: fail, ..) => {
+                let lv = ir.value_name(l)
+                let xv = ir.value_name(x)
+                let ok_l = (op == ir.Add || op == ir.Sub)
+                    && (ty == ir.I64 || ty == ir.U64)
+                    && fail == None
+                    && non_ptr[xv]
+                let ok_x = op == ir.Add
+                    && (ty == ir.I64 || ty == ir.U64)
+                    && fail == None
+                    && non_ptr[lv]
+                if s.param_base[lv] != PR_NONE && !ok_l {
+                    s.addr_escaped[s.param_base[lv]] = true
+                }
+                if s.param_base[xv] != PR_NONE && !ok_x {
+                    s.addr_escaped[s.param_base[xv]] = true
+                }
+            }
+            ir.Call(call: c) if !s.quiet[int.widen(c.id)] && !s.readonly[int.widen(c.id)] => {
+                let row = b.calls[int.widen(c.id)]
+                let is_reserve = list_reserve_target(b, s, row) != PR_NONE
+                if !is_reserve && (row.results.len > 0 || !is_direct_call(row)) {
+                    for i in int.widen(row.args.start) .. ir.end(row.args) {
+                        match b.args[i] {
+                            ir.ByValue(v) => {
+                                let x = ir.value_name(v)
+                                if s.param_base[x] != PR_NONE {
+                                    s.addr_escaped[s.param_base[x]] = true
+                                }
+                            }
+                            ir.ByAddress(a) => {
+                                let x = address_value(b, a)
+                                if x != PR_NONE && s.param_base[x] != PR_NONE {
+                                    s.addr_escaped[s.param_base[x]] = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut prefix_ok = true
+    for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
+        let v = ir.value_name(b.pool[i])
+        if !addr_deref[v] {
+            prefix_ok = false
+        }
+        s.param_root[v] = b.source != 0 && !used.tested[v] && !s.element[v] && addr_deref[v]
+        if (prefix_ok || entry_deref[v]) && !used.tested[v] && !used.stored[v] && !used.dropped[v] {
+            s.given_ptr[v] = addr_deref[v]
+        }
+    }
+}
+
 fn list_invariants(b: ir.Body, def: List[u64], mut s: Sums) {
     let n: u64 = int.widen(b.values)
     ir.fill(mut s.given_ptr, n, false)
@@ -719,13 +1316,9 @@ fn list_invariants(b: ir.Body, def: List[u64], mut s: Sums) {
             s.home[v] = (PR_NONE, 0)
         }
     }
-    // A sum passes its tag before what it holds, and nothing reaches into a tag.
+    compute_root_maps(b, def, used, mut s)
     for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
         let v = ir.value_name(b.pool[i])
-        if !used.deref[v] {
-            break
-        }
-        s.given_ptr[v] = !used.tested[v] && !used.stored[v] && !used.dropped[v]
         s.bare_handle[v] = s.given_ptr[v] && !wide[v]
     }
 }
@@ -806,13 +1399,30 @@ fn first_word_of(b: ir.Body, a: ir.AddressId) -> Option[u64] {
     Some(ir.value_name(v))
 }
 
-// The runtime operations besides the pure ones that work on words alone, matched statically.
 fn quiet_extra(b: ir.Body, r: ir.Range) -> bool {
     match r.len {
+        5 => ir.spelled(b, r, "clmul"),
         6 => ir.spelled(b, r, "narrow"),
-        11 => ir.spelled(b, r, "prefetch_t0") || ir.spelled(b, r, machine.SELECT_WORD),
+        10 => ir.spelled(b, r, "f32_to_int") || ir.spelled(b, r, "f64_to_int"),
+        11 => ir.spelled(b, r, "prefetch_t0")
+            || ir.spelled(b, r, machine.SELECT_WORD)
+            || ir.spelled(b, r, "static_base"),
         12 => ir.spelled(b, r, "u64_mul_wide") || ir.spelled(b, r, "u64_div_wide"),
-        13 => ir.spelled(b, r, "stack_pointer"),
+        13 => ir.spelled(b, r, "stack_pointer")
+            || ir.spelled(b, r, "f32_canonical")
+            || ir.spelled(b, r, "f64_canonical"),
+        _ => false,
+    }
+}
+
+fn readonly_call(b: ir.Body, row: ir.CallRow) -> bool {
+    let ir.Runtime(r) = row.callee else {
+        return false
+    }
+    match r.len {
+        10 => ir.spelled(b, r, "same_bytes")
+            || ir.spelled(b, r, "utf8_valid")
+            || ir.spelled(b, r, "xxh3_short"),
         _ => false,
     }
 }
@@ -897,8 +1507,62 @@ fn same_word(x: HeldWord, y: HeldWord) -> bool {
     same_place(x, y) && x.offset == y.offset && x.width == y.width && x.signed == y.signed
 }
 
-// Whether two accesses could touch one byte. Fields of a slot lie in the slots below it, so
-// two slots stay apart only as whole words.
+fn local_of(s: Sums, x: HeldWord) -> Option[u64] {
+    if x.root >= SLOT_ROOTS {
+        let slot = x.root - SLOT_ROOTS
+        if slot < list.len(s.slot_escaped) {
+            return Some(slot)
+        }
+        return None
+    }
+    if x.root < list.len(s.local_base) && s.local_base[x.root] != PR_NONE {
+        let slot = s.local_base[x.root]
+        if slot < list.len(s.slot_escaped) {
+            return Some(slot)
+        }
+    }
+    None
+}
+
+fn param_of(s: Sums, x: HeldWord) -> Option[u64] {
+    if x.root < list.len(s.param_base) {
+        let p = s.param_base[x.root]
+        if p != PR_NONE && p < list.len(s.param_root) && s.param_root[p] {
+            return Some(p)
+        }
+    }
+    None
+}
+
+fn root_apart(s: Sums, x: HeldWord, y: HeldWord) -> bool {
+    let lx = local_of(s, x)
+    let ly = local_of(s, y)
+    let px = param_of(s, x)
+    let py = param_of(s, y)
+    if let Some(sx) = lx {
+        if py != None {
+            return true
+        }
+        if !s.slot_escaped[sx] && ly == None {
+            return true
+        }
+    }
+    if let Some(p1) = px {
+        if let Some(p2) = py && p1 != p2 {
+            return true
+        }
+        if !s.addr_escaped[p1] {
+            if y.root < list.len(s.element) && s.element[y.root] {
+                return true
+            }
+            if own_word(s, y) && y.root != p1 && py != Some(p1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
     if same_place(x, y) {
         let apart = int.wrapping_sub(y.offset, x.offset)
@@ -909,6 +1573,8 @@ fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
     }
     !private_slot(s, x)
         && !private_slot(s, y)
+        && !root_apart(s, x, y)
+        && !root_apart(s, y, x)
         && !apart(s, x, y)
         && !apart(s, y, x)
         && !(own_word(s, x) && own_word(s, y) && two_lists(s, x.root, y.root))
@@ -957,12 +1623,11 @@ fn outgrown(s: Sums, x: HeldWord, grown: u64) -> bool {
     list_word(s, x) && (x.root >= SLOT_ROOTS || x.root < list.len(s.given) && s.given[x.root])
 }
 
-// Whether a word stays as it is while the task stops at a step check. Tasks share nothing they
-// can change (CONC-12), so no other one writes a list this body reaches, or a slot whose
-// address never leaves it. Any other word may be one the runtime keeps, as it does the roots
-// that two tasks do share, which only its calls read.
 fn unshared(s: Sums, x: HeldWord) -> bool {
     if private_slot(s, x) || own_word(s, x) || list_word(s, x) {
+        return true
+    }
+    if let Some(sl) = local_of(s, x) && !s.slot_escaped[sl] {
         return true
     }
     let n = list.len(s.led)
@@ -1145,7 +1810,48 @@ fn hold_cache_noted(
     }
 }
 
-// Forgets the memory an instruction may change.
+fn call_uses_param(b: ir.Body, s: Sums, row: ir.CallRow, p: u64) -> bool {
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        match b.args[i] {
+            ir.ByValue(v) => {
+                let x = ir.value_name(v)
+                if x < list.len(s.param_base) && s.param_base[x] == p {
+                    return true
+                }
+            }
+            ir.ByAddress(a) => {
+                let x = address_value(b, a)
+                if x != PR_NONE && x < list.len(s.param_base) && s.param_base[x] == p {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn non_escaping_local(s: Sums, h: HeldWord) -> bool {
+    match local_of(s, h) {
+        Some(sl) => !s.slot_escaped[sl],
+        None => false,
+    }
+}
+
+fn direct_keeps(b: ir.Body, s: Sums, row: ir.CallRow, h: HeldWord) -> bool {
+    match param_of(s, h) {
+        Some(p) => !s.addr_escaped[p] && !call_uses_param(b, s, row, p),
+        None => false,
+    }
+}
+
+fn outgrown_param(s: Sums, h: HeldWord, reserve: u64) -> bool {
+    match param_of(s, h) {
+        Some(p) => !s.addr_escaped[p] && p != reserve,
+        None => false,
+    }
+}
+
+// Forgets the memory an instruction may change or observe on unwind.
 fn disturb(b: ir.Body, s: Sums, inst: ir.Inst, mut held: List[HeldWord]) {
     match inst {
         ir.Store(address: a, value: v) => match touched(b, s, a, v) {
@@ -1161,7 +1867,8 @@ fn disturb(b: ir.Body, s: Sums, inst: ir.Inst, mut held: List[HeldWord]) {
             let mut kept = 0u64
             for i in 0u64 .. list.len(held) {
                 let h = held[i]
-                let fixed = own_word(s, h) && s.fixed_list[h.root]
+                let fixed = non_escaping_local(s, h)
+                    || own_word(s, h) && s.fixed_list[h.root]
                     || s.pause[int.widen(c.id)] && unshared(s, h)
                 if fixed || reserve != PR_NONE && outgrown(s, h, reserve) {
                     held[kept] = h
@@ -1175,9 +1882,43 @@ fn disturb(b: ir.Body, s: Sums, inst: ir.Inst, mut held: List[HeldWord]) {
     }
 }
 
+fn disturb_forward(b: ir.Body, s: Sums, inst: ir.Inst, mut held: List[HeldWord]) {
+    match inst {
+        ir.Store(address: a, value: v) => match touched(b, s, a, v) {
+            Some(mut at) => {
+                at.value = ir.value_name(v)
+                forget(mut held, s, at)
+            }
+            None => ir.clear(mut held),
+        },
+        ir.Call(call: c) => if !s.quiet[int.widen(c.id)] && !s.readonly[int.widen(c.id)] {
+            let row = b.calls[int.widen(c.id)]
+            let reserve = list_reserve_target(b, s, row)
+            let direct = is_direct_call(row)
+            let mut kept = 0u64
+            for i in 0u64 .. list.len(held) {
+                let h = held[i]
+                let fixed = non_escaping_local(s, h)
+                    || own_word(s, h) && s.fixed_list[h.root]
+                    || s.pause[int.widen(c.id)] && (unshared(s, h) || param_of(s, h) != None)
+                    || direct && direct_keeps(b, s, row, h)
+                if fixed
+                    || reserve != PR_NONE
+                        && (outgrown(s, h, reserve) || outgrown_param(s, h, reserve)) {
+                    held[kept] = h
+                    kept += 1
+                }
+            }
+            ir.truncate(mut held, kept)
+        },
+        ir.Drop(..) | ir.Tick(..) => ir.clear(mut held),
+        _ => {}
+    }
+}
+
 fn disturb_cache(b: ir.Body, s: Sums, inst: ir.Inst, mut c: HeldCache) {
-    disturb(b, s, inst, mut c.headers)
-    disturb(b, s, inst, mut c.words)
+    disturb_forward(b, s, inst, mut c.headers)
+    disturb_forward(b, s, inst, mut c.words)
 }
 
 fn disturb_block_cache(b: ir.Body, s: Sums, t: u64, mut c: HeldCache) {
