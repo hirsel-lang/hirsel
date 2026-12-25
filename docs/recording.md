@@ -53,6 +53,8 @@ grants are refused before opening their sources or touching a recording.
   release it, as a Place in the Runner does. This records nothing, because a replay adopts the
   same tables in the same order. With helper units, it is refused as `task_tables_io`. What a
   hosted start hands to its Place stays refused as `task_bindings_io`.
+- A program without helper units can return part of its memory limit with `task.give_back`. A
+  replay charges the same memory, so the call gives the same answer.
 - An entry may take `Tasks` alone, without `Clock`.
 - A program without helper units can also use `isolate`. Replay runs the same
   isolated bodies again and must reach the recorded status, so a failure that
@@ -62,8 +64,8 @@ grants are refused before opening their sources or touching a recording.
 - Only code that the program links is judged. Its package may hold functions that use a
   sealed key or an unsupported helper, as long as the recorded entry never reaches them.
 - A program may link code for a handle that it has no way to get, but not code that makes the
-  handle. This covers dropping a `Client`, `Socket` or `Secret[Bytes]`, reading and writing files and directories, sending and receiving on a
-  connection, publishing to a posted value and writing telemetry. If a run reached one of these
+  handle. This covers dropping a `Client`, `Socket` or `Secret[Bytes]`, every operation on a
+  file, directory or directory listing, sending and receiving on a connection, publishing to a posted value and writing telemetry. If a run reached one of these
   file, connection, publisher, telemetry or secret operations anyway, it would stop with
   status 102 before the operation had any effect, and leave no tape.
 - Each `stdout.write`, `stdout.write_line` and `stdout.write_bytes` is recorded with its

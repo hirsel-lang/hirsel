@@ -597,6 +597,113 @@ fn record_body(
     cli.finish(name, cli.start_words(s, "hirsel", take words))
 }
 
+// The parameters of a one-line signature such as `core@1/host/stat	pub fn stat(d: Dir, p: String) -> ..`.
+fn parameters(row: String) -> Option[(String, List[String])] {
+    let (_, signature) = std.string.split_once(row, "\tpub fn ")?
+    let (name, rest) = std.string.split_once(signature, "(")?
+    let text = string.as_bytes(rest)
+    let mut out: List[String] = []
+    let mut depth = 0u64
+    let mut start = 0u64
+    for i in 0u64 .. list.len(text) {
+        let b = text[i]
+        if depth == 0 && (b == b',' || b == b')') {
+            if i > start {
+                list.push(
+                    mut out,
+                    result.unwrap(string.from_utf8(clone(list.slice(text, start, i)))),
+                )
+            }
+            // The separator is a comma and a space.
+            start = i + 2
+            if b == b')' {
+                return Some((clone(name), take out))
+            }
+        } else if b == b'[' || b == b'(' {
+            depth += 1
+        } else if b == b']' || b == b')' {
+            depth -= 1
+        }
+    }
+    None
+}
+
+// A program that links a call of `callee` and never makes it, because its list of arguments is
+// empty. A constant `None` would let the compiler drop the call.
+fn unreached(callee: String, params: List[String]) -> String {
+    let mut types = ""
+    let mut names = ""
+    let mut owned = ""
+    let mut args = ""
+    for i in 0u64 .. list.len(params) {
+        let (left, ty) = option.unwrap(std.string.split_once(params[i], ": "))
+        let mut mode = ""
+        for word in ["mut ", "take ", "bytes "] {
+            if std.string.starts_with(left, word) {
+                mode = clone(word)
+            }
+        }
+        let mut known = clone(ty)
+        for name in ["Component", "DirRight"] {
+            known = cli.replace_all(known, name, "host.\(name)")
+        }
+        types = "\(types)\(known), "
+        names = "\(names)take p\(i), "
+        if mode == "mut " {
+            owned = "\(owned)        let mut p\(i) = take p\(i)\n"
+        }
+        args = "\(args)\(mode)p\(i), "
+    }
+    "pub fn main(c: Clock, t: Tasks) -> Result[(), Exit] waits {\n    host.sleep_until(c, host.mono_ns(c))\n    let mut held: List[(\(types)u64)] = []\n    if let Some(take all) = list.pop(mut held) {\n        let (\(names)_) = take all\n\(owned)        let _ = \(callee)(\(args))\n    }\n    Ok(())\n}\n"
+}
+
+// The installed interface names the operations, so one added or lowered another way is here too.
+// What makes the first handle stays refused in the same place of the same program.
+@test
+fn a_recording_links_every_operation_on_a_file_or_directory_it_cannot_have(
+    root: Dir,
+    x: Exec,
+) waits {
+    let s = cli.site(root, x, "handles")
+    put_program(s, "made", unreached("provide.dir", ["bytes n: u64"]))
+    let grants = "--grant Clock --grant Tasks"
+    let made = ran(s, "run made \(grants) --record made.tape", 70)
+    cli.contains("made", made.err, "unqualified recording operation")
+    cli.absent(s, "made.tape")
+    let shown = ran(s, "inspect --core --module host", 0)
+    let mut kinds: List[String] = []
+    let mut refusals = ""
+    let mut at = 0u64
+    while let Some((row, next)) = std.string.next_line(shown.out, at) {
+        at = next
+        let Some((name, params)) = parameters(row) else {
+            continue
+        }
+        let mut handle = false
+        for param in params {
+            for kind in ["Dir", "HostFile", "HostEntries"] {
+                if std.string.ends_with(param, ": \(kind)") {
+                    handle = true
+                    if !list.contains(kinds, kind) {
+                        list.push(mut kinds, clone(kind))
+                    }
+                }
+            }
+        }
+        if handle {
+            put_program(s, name, unreached("host.\(name)", params))
+            let recorded = cli.run_as(s, "hirsel", "run \(name) \(grants) --record \(name).tape")
+            if recorded.status == 0 && recorded.err == "" {
+                cli.contains(name, ran(s, "tape replay \(name).tape --json", 0).out, "\"Sealed\"")
+            } else {
+                refusals = "\(refusals)\(name): \(recorded.err)"
+            }
+        }
+    }
+    assert(list.len(kinds) == 3)
+    cli.same("refused", refusals, "")
+}
+
 // Replay has no keys, so a recording must refuse every operation that uses one, even when the
 // program sealed the key itself and no grant names it. A branch on `None` links its operation
 // without the seal that would be refused first.
@@ -1351,6 +1458,37 @@ fn a_replay_leaves_the_steps_that_the_run_had_left(root: Dir, x: Exec) waits {
     cli.contains("both tasks were paid", live.out, "all true")
     let _ = ran(s, "tape replay a.tape --outputs out", 0)
     assert(cli.get(s, "out/stdout") == live.out)
+}
+
+// Prints what is left before and after each refund, so a replay that charged differently diverges.
+const REFUNDS: String =
+    #|fn refund(n: u64) -> (u64, u64) {
+    #|    let Error(before) = task.give_back(bytes 1000000000) else { fail("over-refund") }
+    #|    assert(result.is_ok(task.give_back(bytes n)))
+    #|    let Error(after) = task.give_back(bytes 1000000000) else { fail("over-refund") }
+    #|    assert(after.available + n == before.available)
+    #|    (before.available, after.available)
+    #|}
+    #|
+    #|pub fn main(c: Clock, t: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    #|    host.sleep_until(c, host.mono_ns(c))
+    #|    for n in 1u64 .. 5 {
+    #|        let child = task.spawn(t, bytes 65536, n * 4096, refund)
+    #|        let (before, after) = result.unwrap(task.join(take child))
+    #|        result.unwrap(stdout.write_line(out, "\(before) \(after)"))
+    #|    }
+    #|    Ok(())
+    #|}
+    #|
+
+@test
+fn a_replay_leaves_the_memory_that_each_refund_had_left(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "refunds")
+    put_program(s, "app", REFUNDS)
+    let live = ran(s, "run app \(PRINT_GRANTS) --record a.tape", 0)
+    let _ = ran(s, "tape replay a.tape --outputs out", 0)
+    cli.same("refunds", cli.get(s, "out/stdout"), live.out)
+    cli.contains("refunds", live.out, " ")
 }
 
 @test
