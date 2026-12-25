@@ -208,7 +208,7 @@ fn app_writes_expire_some(
             if h.observed_ms < row.grant.until_ms {
                 continue
             }
-            if let PendingWrite = row.spend {
+            if let PendingWrite(..) = row.spend {
                 if !app_writer_released(h, id) {
                     continue
                 }
@@ -333,7 +333,7 @@ fn app_hosted_session(
         return Error(app_denied())
     }
     for (_, session) in h.sessions {
-        if let Some(held) = view session.hosted {
+        if let HostedCaller(held) = view session.caller {
             if held.place == caller.place && held.birth == caller.birth {
                 return Error(DeploymentConflict("hosted caller already holds a session"))
             }
@@ -344,8 +344,7 @@ fn app_hosted_session(
         principal,
         plan_bytes(("hirsel.app-hosted.v1", clone(caller))),
         until_ms,
-        None,
-        Some(clone(caller)),
+        HostedCaller(clone(caller)),
     )
         ?=> |e| DeploymentStore(take e)
     Ok(take reply)
@@ -399,7 +398,7 @@ fn app_hosted(
     }
     let mut found: Option[Bytes] = None
     for (id, session) in h.sessions {
-        if let Some(caller) = view session.hosted {
+        if let HostedCaller(caller) = view session.caller {
             if caller.place == c.group.name
                 && caller.birth == c.group.incarnation
                 && app_live(h, session, session.grant)
@@ -523,10 +522,11 @@ type AppWrite: codec + send {
     manager: Bytes,
     grant: operator.AppGrant,
     spend: AppSpend,
-    selection: Option[(Bytes, u64)],
 }
 
-type AppSpend: codec + send = PendingWrite | PossibleSpend | NoSpend
+type AppSpend: codec + send = PendingWrite(selection: Bytes, since: u64) | PossibleSpend | NoSpend
+
+type AppSpendOutcome = SpendPending | SpendPossible | SpendNone
 
 fn app_record_write(mut h: Host, row: AppWrite) -> Result[(), DeploymentError] waits {
     let written = {
@@ -560,10 +560,9 @@ fn app_write_status(mut h: Host, id: Bytes) -> Result[Option[AppWrite], Deployme
         return Ok(None)
     }
     let mut row = take saved
-    if let PendingWrite = row.spend {
+    if let PendingWrite(..) = row.spend {
         if app_writer_released(h, id) {
             row.spend = PossibleSpend
-            row.selection = None
             app_record_write(mut h, row)?
             let _ = map.remove(mut h.writers, id)
         }
@@ -571,25 +570,28 @@ fn app_write_status(mut h: Host, id: Bytes) -> Result[Option[AppWrite], Deployme
     Ok(Some(take row))
 }
 
-fn app_spend(mut h: Host, id: Bytes) -> Result[AppSpend, DeploymentError] waits {
+fn app_spend(mut h: Host, id: Bytes) -> Result[AppSpendOutcome, DeploymentError] waits {
     if h.failed
         || option.is_some(h.unsynced)
         || map.contains(h.sessions, id)
         || option.is_some(deployment_get(h, h.t.app_grants, id)?) {
-        return Ok(PendingWrite)
+        return Ok(SpendPending)
     }
     match app_write_status(mut h, id)? {
-        Some(row) => Ok(row.spend),
-        None => Ok(PendingWrite),
+        Some(row) => Ok(
+            match row.spend {
+                PendingWrite(..) => SpendPending,
+                PossibleSpend => SpendPossible,
+                NoSpend => SpendNone,
+            },
+        ),
+        None => Ok(SpendPending),
     }
 }
 
 fn app_withdrawing(h: Host, row: AppWrite) -> bool {
-    let PendingWrite = row.spend else {
+    let PendingWrite(selection: id, since: since) = view row.spend else {
         return false
-    }
-    let Some((id, since)) = view row.selection else {
-        return true
     }
     let Some(session) = map.get(h.sessions, row.grant.grant) else {
         return true
@@ -604,19 +606,14 @@ fn app_end_answer(mut h: Host, conn: u64, id: Bytes) waits {
     match app_spend(mut h, id) {
         Error(take why) => deployment_refuse(mut h, conn, why),
         Ok(
-            PendingWrite,
+            SpendPending,
         ) => deployment_refuse(mut h, conn, DeploymentWait("application writer pending")),
-        Ok(PossibleSpend) | Ok(NoSpend) => say(mut h, conn, AppAcceptedAnswer, true),
+        Ok(SpendPossible) | Ok(SpendNone) => say(mut h, conn, AppAcceptedAnswer, true),
     }
 }
 
 fn app_end_grant(mut h: Host, session: AppSession) -> Result[(), Refused] waits {
-    let row = AppWrite(
-        manager: clone(session.manager),
-        grant: clone(session.grant),
-        spend: NoSpend,
-        selection: None,
-    )
+    let row = AppWrite(manager: clone(session.manager), grant: clone(session.grant), spend: NoSpend)
     let written = {
         let grants = view h.t.app_grants
         let writes = view h.t.app_writes
@@ -664,27 +661,27 @@ fn app_acquire_write(
             || option.is_none(app_offer(h, choice.selection)?) {
             return Ok(HoldDenied)
         }
-        if let Some(caller) = view session.hosted {
-            if !app_hosted_current(h, caller) {
+        match view session.caller {
+            DirectCaller => (),
+            HostedCaller(caller) => if !app_hosted_current(h, caller) {
                 return Ok(HoldDenied)
-            }
-        }
-        if let Some((ref_id, install)) = view session.paired {
-            let (pair, manager) = app_pairing(h, ref_id)?
-            if pair.install_id != install || manager != session.manager {
-                return Ok(HoldDenied)
-            }
+            },
+            PairedCaller(ref_id: ref_id, install_id: install) => {
+                let (pair, manager) = app_pairing(h, ref_id)?
+                if pair.install_id != install || manager != session.manager {
+                    return Ok(HoldDenied)
+                }
+            },
         }
         AppWrite(
             manager: clone(session.manager),
             grant: clone(session.grant),
-            spend: PendingWrite,
-            selection: Some((clone(bound.selection), bound.since)),
+            spend: PendingWrite(selection: clone(bound.selection), since: bound.since),
         )
     }
     let prior = app_write_status(mut h, id)?
     if let Some(previous) = view prior {
-        if let PendingWrite = previous.spend {
+        if let PendingWrite(..) = previous.spend {
             return Error(DeploymentWait("application writer pending"))
         }
     }

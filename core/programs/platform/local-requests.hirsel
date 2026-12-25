@@ -67,45 +67,33 @@ fn group_spec(name: String) -> platform.NewGroup {
 type Seeding = Seeded(Option[store.Claim]) | PastGenesis
 
 fn session_authority(a: Actor, b: LocalBucket) -> Result[store.Authority, Refused] waits {
-    let place = s3.Bucket(
-        endpoint: string.from(b.endpoint),
-        aws_region: string.from(b.aws_region),
-        bucket: string.from(b.bucket),
-        prefix: string.from(b.prefix),
-        style: bucket_style(b.path_style),
-    )
-    let credentials = std.cred.from_secret(
-        string.from(b.access_key_id),
-        secret.share(b.secret),
-        string.from(b.session_token),
-    )
-    let lanes = bucket_lane_config(b)
-    let deadline = std.clock.deadline_after_ms(host.mono_ns(a.clock), b.op_ms)
-    let client = match s3.start(
-        a.net,
-        a.tasks,
-        take place,
-        take credentials,
-        None,
-        System,
-        a.clock,
-        a.random,
-        lanes,
-        deadline,
-    ) {
-        Ok(take c) => take c,
-        Error(_) => return Error(Failed("session bucket client")),
-    }
+    let client = bucket_client(
+        a.env.tasks,
+        a.env.net,
+        a.env.clock,
+        a.env.random,
+        b,
+        string.from(b.place.prefix),
+        b.lanes,
+        string.from("session bucket client"),
+    )?
     Ok(store.object_authority(take client, string.from(b.level), b.op_ms))
 }
 
 fn run_janitor(mut a: Actor) waits {
-    let asks = match a.journal {
-        Some(mut svc) => match store.journal_janitor_asks(mut svc) {
-            Ok(take raised) => take raised,
-            Error(_) => return,
+    let asks = match replace(mut a.storage, DiskStorage(workdirs: map.new())) {
+        BucketStorage(bucket: take b, journal: Some(mut svc)) => {
+            let polled = store.journal_janitor_asks(mut svc)
+            a.storage = BucketStorage(bucket: take b, journal: Some(take svc))
+            match take polled {
+                Ok(take raised) => take raised,
+                Error(_) => return,
+            }
         },
-        None => return,
+        take other => {
+            a.storage = take other
+            return
+        },
     }
     for asked in asks {
         let Some(name) = janitor_group(a, asked) else {
@@ -123,9 +111,9 @@ fn run_janitor(mut a: Actor) waits {
 }
 
 fn janitor_group(a: Actor, asked: store.JanitorAsk) -> Option[String] {
-    let root = match a.backing {
-        BucketBacking(b) => bucket_root_prefix(b.prefix),
-        DiskBacking => return None,
+    let root = match view a.storage {
+        BucketStorage(bucket: b, ..) => bucket_root_prefix(b.place.prefix),
+        DiskStorage(..) => return None,
     }
     let prefix = store.janitor_ask_prefix(asked)
     let Some(under) = string.strip_prefix(prefix, root) else {
@@ -145,69 +133,91 @@ fn janitor_group(a: Actor, asked: store.JanitorAsk) -> Option[String] {
 }
 
 fn janitor_close(mut a: Actor, attempt: store.AttemptId, asked: store.JanitorAsk) waits {
-    let mut opening: store.Opening = clone(a.options)
+    let mut opening: store.Opening = clone(a.env.options)
     opening.kind = Bucket(Relayed(false))
-    opening.settings.limits = a.sizing.sizes.limits
-    if let Some(mut svc) = a.journal {
-        let _ = store.janitor_close(a.tasks, mut svc, a.clock, a.random, opening, attempt, asked)
+    opening.settings.limits = a.env.sizing.sizes.limits
+    match replace(mut a.storage, DiskStorage(workdirs: map.new())) {
+        BucketStorage(bucket: take b, journal: Some(mut svc)) => {
+            let _ = store.janitor_close(
+                a.env.tasks,
+                mut svc,
+                a.env.clock,
+                a.env.random,
+                opening,
+                attempt,
+                asked,
+            )
+            a.storage = BucketStorage(bucket: take b, journal: Some(take svc))
+        },
+        take other => {
+            a.storage = take other
+        },
     }
 }
 
 fn seed_store(mut a: Actor, name: String, seed: Seed) -> Result[Seeding, Refused] waits {
-    let mut opening: store.Opening = clone(a.options)
-    opening.settings.limits = a.sizing.sizes.limits
-    let bucket_session: Option[LocalBucket] = match a.backing {
-        DiskBacking => None,
-        BucketBacking(
-            b,
-        ) => Some(share_bucket_with_prefix(b, bucket_session_prefix(b.prefix, name))),
+    let mut opening: store.Opening = clone(a.env.options)
+    opening.settings.limits = a.env.sizing.sizes.limits
+    let bucket_session: Option[LocalBucket] = match view a.storage {
+        DiskStorage(..) => None,
+        BucketStorage(
+            bucket: b,
+            ..,
+        ) => Some(share_bucket_with_prefix(b, bucket_session_prefix(b.place.prefix, name))),
     }
     let mut db = match take bucket_session {
         None => {
             let Some(leaf) = launcher.group_leaf(name) else {
                 return Error(Failed("group name"))
             }
-            store.require_writable_directory(a.root, leaf)
+            store.require_writable_directory(a.env.root, leaf)
                 ?=> |e| Failed(store_text("session store parent: ", e))
-            if let Ok(existing) = std.dir.narrow(a.root, leaf) {
+            if let Ok(existing) = std.dir.narrow(a.env.root, leaf) {
                 store.require_writable_directory(existing, leaf)
                     ?=> |e| Failed(store_text("session store: ", e))
             }
-            let _ = map.remove(mut a.workdirs, name)
-            let _ = std.dir.remove_all(a.root, leaf)
-            if let Error(_) = std.dir.create_dir(a.root, leaf) {
+            forget_workdir(mut a, name)
+            let _ = std.dir.remove_all(a.env.root, leaf)
+            if let Error(_) = std.dir.create_dir(a.env.root, leaf) {
                 return Error(Failed("session dir"))
             }
             let Some(dir) = workdir_of(mut a, name) else {
                 return Error(Failed("session dir"))
             }
-            match store.open(a.tasks, dir, a.clock, a.random, opening) {
+            match store.open(a.env.tasks, dir, a.env.clock, a.env.random, opening) {
                 Ok(take v) => take v,
                 Error(e) => return Error(Failed(store_text("session store: ", e))),
             }
         },
         Some(take b) => {
-            let authority = match a.journal {
-                Some(mut svc) => {
-                    let slot = match store.journal_slot(mut svc, string.from(b.prefix)) {
-                        Ok(take s) => take s,
-                        Error(Full(_)) => return Error(LocalCapacity),
-                        Error(
-                            take e,
-                        ) => return Error(Failed(store_text("session stream slot: ", e))),
-                    }
+            let authority = match open_journal_slot(mut a, string.from(b.place.prefix)) {
+                Some(Ok(take slot)) => {
                     opening.kind = Bucket(Relayed(false))
-                    match store.streamed(a.tasks, a.clock, a.random, take slot, s3.relayed) {
+                    match store.streamed(
+                        a.env.tasks,
+                        a.env.clock,
+                        a.env.random,
+                        take slot,
+                        s3.relayed,
+                    ) {
                         Ok(take attached) => take attached,
                         Error(Stream(_)) => return Error(Configuration),
                         Error(Foreign) => return Error(Configuration),
                         Error(take e) => return Error(Failed(store_text("session stream: ", e))),
                     }
                 },
+                Some(Error(Full(_))) => return Error(LocalCapacity),
+                Some(Error(take e)) => return Error(Failed(store_text("session stream slot: ", e))),
                 None => session_authority(a, b)?,
             }
             let signed = runner.checkpoint_authority(take authority, share_checkpoint(b))
-            match store.open_authority(a.tasks, take signed, a.clock, a.random, opening) {
+            match store.open_authority(
+                a.env.tasks,
+                take signed,
+                a.env.clock,
+                a.env.random,
+                opening,
+            ) {
                 Ok(take v) => take v,
                 Error(
                     store.Refusal(error: take e, ..),
@@ -215,7 +225,7 @@ fn seed_store(mut a: Actor, name: String, seed: Seed) -> Result[Seeding, Refused
             }
         },
     }
-    if let BucketBacking(_) = a.backing {
+    if let BucketStorage(..) = view a.storage {
         if store.version(store.snapshot(db)) != 0u64 {
             let _ = store.close(take db)
             return Ok(PastGenesis)
@@ -280,7 +290,7 @@ fn on_create(mut a: Actor, take key: Bytes, take seed: Seed) -> Result[u64, Refu
     if let Some(id) = map.get(a.s.by_key, key) {
         return Ok(id)
     }
-    if map.len(a.s.by_id) >= a.max_sessions {
+    if map.len(a.s.by_id) >= a.env.max_sessions {
         return Error(CatalogFull)
     }
     let mut id = a.s.next_id
@@ -325,14 +335,14 @@ fn on_delete(mut a: Actor, id: u64, take reply: std.request.Reply[Result[(), Ref
     }
     let _ = map.remove(mut a.s.by_id, id)
     let _ = map.remove(mut a.s.by_key, key)
-    let _ = map.remove(mut a.marks, id)
-    let _ = map.remove(mut a.watching, id)
-    if let Some(take waiting) = map.remove(mut a.waiters, id) {
+    let _ = map.remove(mut a.activity.marks, id)
+    let _ = map.remove(mut a.activity.watching, id)
+    if let Some(take waiting) = map.remove(mut a.activity.waiters, id) {
         for take (_, r) in take waiting {
             let _ = std.request.answer(take r, Error(Unknown))
         }
     }
-    list.push(mut a.removes, (string.from(name), take reply))
+    list.push(mut a.replies.removes, (string.from(name), take reply))
     refuse_reads(mut a, name)
     apply(mut a, take reqs)
     refuse_routes(mut a, name, Unknown)
@@ -355,15 +365,15 @@ fn listed(a: Actor, id: u64) -> Result[String, Refused] {
 }
 
 fn marks_of(a: Actor, id: u64) -> Marks {
-    match map.get(a.marks, id) {
+    match map.get(a.activity.marks, id) {
         Some(m) => Marks(ups: m.ups, downs: m.downs, nudges: m.nudges),
         None => Marks(ups: 0u64, downs: 0u64, nudges: 0u64),
     }
 }
 
 fn put_marks(mut a: Actor, id: u64, take m: Marks) {
-    map.insert(mut a.marks, id, take m)
-    if let Some(watchers) = map.get(a.watching, id) {
+    map.insert(mut a.activity.marks, id, take m)
+    if let Some(watchers) = map.get(a.activity.watching, id) {
         for (_, to) in watchers {
             // wake-only: a pending wake already wakes the receiver
             let _ = channel.try_send(to, ())
@@ -394,7 +404,7 @@ fn count_down(mut a: Actor, id: u64) {
     let m = marks_of(a, id)
     let n = m.downs + 1u64
     put_marks(mut a, id, Marks(ups: m.ups, downs: n, nudges: m.nudges))
-    let Some(take waiting) = map.remove(mut a.waiters, id) else {
+    let Some(take waiting) = map.remove(mut a.activity.waiters, id) else {
         return
     }
     let mut kept: List[(u64, Downs)] = list.new()
@@ -406,7 +416,7 @@ fn count_down(mut a: Actor, id: u64) {
         }
     }
     if list.len(kept) > 0u64 {
-        map.insert(mut a.waiters, id, take kept)
+        map.insert(mut a.activity.waiters, id, take kept)
     }
 }
 
@@ -420,34 +430,34 @@ fn on_await(mut a: Actor, id: u64, after: u64, take reply: Downs) {
         let _ = std.request.answer(take reply, Ok(n))
         return
     }
-    let mut waiting = match map.remove(mut a.waiters, id) {
+    let mut waiting = match map.remove(mut a.activity.waiters, id) {
         Some(take w) => take w,
         None => list.new()
     }
     list.push(mut waiting, (after, take reply))
-    map.insert(mut a.waiters, id, take waiting)
+    map.insert(mut a.activity.waiters, id, take waiting)
 }
 
 fn on_watch(mut a: Actor, id: u64, take notify: Sender[()], take reply: std.request.Reply[u64]) {
-    a.next_watch += 1u64
-    let mut watchers = match map.remove(mut a.watching, id) {
+    a.activity.next_watch += 1u64
+    let mut watchers = match map.remove(mut a.activity.watching, id) {
         Some(take old) => take old,
         None => map.new()
     }
-    if let Ok(()) = std.request.answer(take reply, a.next_watch) {
-        map.insert(mut watchers, a.next_watch, take notify)
+    if let Ok(()) = std.request.answer(take reply, a.activity.next_watch) {
+        map.insert(mut watchers, a.activity.next_watch, take notify)
     }
     if map.len(watchers) > 0u64 {
-        map.insert(mut a.watching, id, take watchers)
+        map.insert(mut a.activity.watching, id, take watchers)
     }
 }
 
 fn on_unwatch(mut a: Actor, id: u64, token: u64) {
-    if let Some(take old) = map.remove(mut a.watching, id) {
+    if let Some(take old) = map.remove(mut a.activity.watching, id) {
         let mut watchers = take old
         let _ = map.remove(mut watchers, token)
         if map.len(watchers) > 0u64 {
-            map.insert(mut a.watching, id, take watchers)
+            map.insert(mut a.activity.watching, id, take watchers)
         }
     }
 }
@@ -463,7 +473,7 @@ fn on_route(mut a: Actor, id: u64, take reply: AccessReply) waits {
     let n = now(a)
     match platform.wake(mut a.h, name, n) {
         Ok(take reqs) => {
-            list.push(mut a.routes, (take name, take reply))
+            list.push(mut a.replies.routes, (take name, take reply))
             apply(mut a, take reqs)
         },
         Error(r) => {
@@ -492,13 +502,13 @@ fn check_cold(mut a: Actor, name: String, check: ColdCheck) -> Result[(), Refuse
     if group_has_kid(a, name) {
         return Error(Busy)
     }
-    if let BucketBacking(_) = a.backing {
+    if let BucketStorage(..) = view a.storage {
         return Error(Configuration)
     }
     let Some(dir) = workdir_of(mut a, name) else {
         return Error(Unknown)
     }
-    let Ok(take reader) = store.open_read_only(dir, a.clock, a.options) else {
+    let Ok(take reader) = store.open_read_only(dir, a.env.clock, a.env.options) else {
         return Error(Failed("read cold store"))
     }
     match code.callable(check.check)(reader, check.caller) {
@@ -509,13 +519,13 @@ fn check_cold(mut a: Actor, name: String, check: ColdCheck) -> Result[(), Refuse
 }
 
 fn run_read(mut a: Actor, name: String, r: ColdRead) -> Result[Bytes, Refused] waits {
-    if let BucketBacking(_) = a.backing {
+    if let BucketStorage(..) = view a.storage {
         return Error(Configuration)
     }
     let Some(dir) = workdir_of(mut a, name) else {
         return Error(Unknown)
     }
-    let Ok(take reader) = store.open_read_only(dir, a.clock, a.options) else {
+    let Ok(take reader) = store.open_read_only(dir, a.env.clock, a.env.options) else {
         return Error(Failed(string.from("read cold store")))
     }
     match code.callable(r.read)(reader, r.arg) {
@@ -533,7 +543,7 @@ fn on_read(mut a: Actor, id: u64, take r: ColdRead, take reply: ReadReply) waits
         }
     }
     if group_has_kid(a, name) {
-        list.push(mut a.reads, (take name, take r, take reply));
+        list.push(mut a.replies.reads, (take name, take r, take reply));
         return
     }
     let _ = std.request.answer(take reply, run_read(mut a, name, r))
@@ -544,31 +554,31 @@ fn answer_reads(mut a: Actor, name: String) waits {
         return
     }
     let mut kept: List[(String, ColdRead, ReadReply)] = list.new()
-    while let Some((take at, take r, take reply)) = list.pop(mut a.reads) {
+    while let Some((take at, take r, take reply)) = list.pop(mut a.replies.reads) {
         if at == name {
             let _ = std.request.answer(take reply, run_read(mut a, at, r))
         } else {
             list.push(mut kept, (take at, take r, take reply))
         }
     }
-    a.reads = take kept
+    a.replies.reads = take kept
 }
 
 fn refuse_reads(mut a: Actor, name: String) {
     let mut kept: List[(String, ColdRead, ReadReply)] = list.new()
-    while let Some((take at, take r, take reply)) = list.pop(mut a.reads) {
+    while let Some((take at, take r, take reply)) = list.pop(mut a.replies.reads) {
         if at == name {
             let _ = std.request.answer(take reply, Error(Unknown))
         } else {
             list.push(mut kept, (take at, take r, take reply))
         }
     }
-    a.reads = take kept
+    a.replies.reads = take kept
 }
 
 fn kid_booting(a: Actor, name: String) -> bool {
     for k in a.kids {
-        if k.child.group.name == name && !k.stopping {
+        if k.child.group.name == name && !kid_stopping(k) {
             match latest.read(k.status).phase {
                 Draining => (),
                 _ => return true,
@@ -618,7 +628,7 @@ fn on_unload(
     }
     match platform.unload(mut a.h, name) {
         Ok(take reqs) => {
-            list.push(mut a.unloads, (take name, take reply))
+            list.push(mut a.replies.unloads, (take name, take reply))
             apply(mut a, take reqs)
         },
         Error(r) => {
@@ -668,21 +678,27 @@ fn reply_pin_error(take reply: PinReply, take why: Refused) {
 }
 
 fn send_pin_op(mut a: Actor, kid: u64, charge: u64, take op: ShardPinOp, take reply: PinReply) {
-    let shard = a.kids[kid].shard
-    let job = a.kids[kid].job
-    if charge > a.shards[shard].room {
-        reply_pin_error(take reply, LocalCapacity)
-        return
-    }
-    let req = a.next_pin_req
-    a.next_pin_req += 1u64
-    let shared_op = shared.new(take op)
-    if let Error(_) = conn.try_send(a.shards[shard].to, PinOp(req, job, take shared_op)) {
+    let Some(shard) = kid_shard(a.kids[kid]) else {
         reply_pin_error(take reply, Busy)
         return
     }
-    a.shards[shard].room -= charge
-    list.push(mut a.pin_ops, InflightPin(req: req, shard: shard, charge: charge, reply: take reply))
+    let job = a.kids[kid].job
+    if charge > a.pool.shards[shard].room {
+        reply_pin_error(take reply, LocalCapacity)
+        return
+    }
+    let req = a.pool.next_pin_req
+    a.pool.next_pin_req += 1u64
+    let shared_op = shared.new(take op)
+    if let Error(_) = conn.try_send(a.pool.shards[shard].to, PinOp(req, job, take shared_op)) {
+        reply_pin_error(take reply, Busy)
+        return
+    }
+    a.pool.shards[shard].room -= charge
+    list.push(
+        mut a.pool.pin_ops,
+        InflightPin(req: req, shard: shard, charge: charge, reply: take reply),
+    )
 }
 
 fn on_set_pin(
@@ -748,8 +764,8 @@ fn on_project_pin(
 
 fn on_pin_answered(mut a: Actor, req: u64, take result: Shared[runner.LivePinResult]) {
     let mut found: Option[u64] = None
-    for i in 0 .. list.len(a.pin_ops) {
-        if a.pin_ops[i].req == req {
+    for i in 0 .. list.len(a.pool.pin_ops) {
+        if a.pool.pin_ops[i].req == req {
             found = Some(i)
             break
         }
@@ -762,8 +778,8 @@ fn on_pin_answered(mut a: Actor, req: u64, take result: Shared[runner.LivePinRes
         charge: charge,
         reply: take reply,
         ..,
-    ) = list.remove(mut a.pin_ops, idx)
-    a.shards[shard].room += charge
+    ) = list.remove(mut a.pool.pin_ops, idx)
+    a.pool.shards[shard].room += charge
     match (take reply, view result.answer) {
         (SetPinReply(take to), PinSet(proof)) => {
             let _ = std.request.answer(

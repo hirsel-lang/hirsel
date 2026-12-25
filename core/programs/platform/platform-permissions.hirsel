@@ -377,6 +377,11 @@ type AppEdit: codec + send {
     revision: u64,
 }
 
+type AppCaller: codec + send =
+    DirectCaller
+    | PairedCaller(ref_id: Bytes, install_id: Bytes)
+    | HostedCaller(operator.AppHostedCaller)
+
 type AppSession {
     grant: operator.AppGrant,
     expires_ns: u64,
@@ -384,8 +389,7 @@ type AppSession {
     selections: Map[Bytes, AppChoice],
     edits: List[AppEdit],
     manager: Bytes,
-    paired: Option[(Bytes, Bytes)],
-    hosted: Option[operator.AppHostedCaller],
+    caller: AppCaller,
     minted: u64,
 }
 
@@ -425,7 +429,7 @@ fn app_session(
     principal: OperatorIdentity,
     until_ms: u64,
 ) -> Result[operator.Answer, Refused] waits {
-    app_issue(mut h, principal, plan_bytes(principal), until_ms, None, None)
+    app_issue(mut h, principal, plan_bytes(principal), until_ms, DirectCaller)
 }
 
 fn app_issue(
@@ -433,8 +437,7 @@ fn app_issue(
     principal: OperatorIdentity,
     take caller: Bytes,
     until_ms: u64,
-    take paired: Option[(Bytes, Bytes)],
-    take hosted: Option[operator.AppHostedCaller],
+    take binding: AppCaller,
 ) -> Result[operator.Answer, Refused] waits {
     expire_sessions(mut h, None)
     if until_ms <= h.observed_ms || !h.binds_sent || h.failed {
@@ -459,8 +462,7 @@ fn app_issue(
         clone(grant.grant),
         AppSession(
             manager: plan_bytes(principal),
-            paired: take paired,
-            hosted: take hosted,
+            caller: take binding,
             grant: clone(grant),
             expires_ns,
             revision: 0,
@@ -546,16 +548,17 @@ fn app_consent_edit(
             Some(kept) => kept.since,
             None => revision,
         }
-        if let Some(caller) = view session.hosted {
-            if choice.scope.install_id != caller.install_id {
+        match view session.caller {
+            DirectCaller => (),
+            HostedCaller(caller) => if choice.scope.install_id != caller.install_id {
                 return Error(app_denied())
-            }
-        }
-        if let Some((ref_id, owner)) = view session.paired {
-            let (_, manager) = app_pairing(h, ref_id)?
-            if choice.scope.install_id != owner || session.manager != manager {
-                return Error(app_denied())
-            }
+            },
+            PairedCaller(ref_id: ref_id, install_id: owner) => {
+                let (_, manager) = app_pairing(h, ref_id)?
+                if choice.scope.install_id != owner || session.manager != manager {
+                    return Error(app_denied())
+                }
+            },
         }
         map.insert(
             mut accepted,
@@ -686,10 +689,10 @@ fn app_session_current(h: Host, principal: OperatorIdentity, grant: operator.App
     let Some(session) = map.get(h.sessions, grant.grant) else {
         return false
     }
-    option.is_none(session.paired)
-        && option.is_none(session.hosted)
-        && session.manager == plan_bytes(principal)
-        && app_live(h, session, grant)
+    let DirectCaller = view session.caller else {
+        return false
+    }
+    session.manager == plan_bytes(principal) && app_live(h, session, grant)
 }
 
 fn app_live(h: Host, session: AppSession, grant: operator.AppGrant) -> bool {
@@ -765,7 +768,7 @@ fn app_request(
             fail_catalog(mut h)
             return
         }
-        if let Some((id, _)) = view found.paired {
+        if let PairedCaller(ref_id: id, ..) = view found.caller {
             app_wake(mut h, id, None)
         }
         app_cancel(mut h, None, false, mut out)
@@ -781,7 +784,7 @@ fn app_request(
                 edited = Some(revision)
                 if let Some(gone) = view removed {
                     changed = true
-                    if let Some((id, _)) = view session.paired {
+                    if let PairedCaller(ref_id: id, ..) = view session.caller {
                         for digest in gone {
                             app_wake(mut h, id, Some((clone(grant.grant), clone(digest))))
                         }
@@ -792,7 +795,10 @@ fn app_request(
             Error(take e) => Error(take e),
         },
         AppConsentAsk(_) => Ok(()),
-        AppDispatchAsk(..) if option.is_some(session.paired) || option.is_some(session.hosted) => {
+        AppDispatchAsk(..) if match view session.caller {
+            DirectCaller => false,
+            _ => true
+        } => {
             Error(app_denied())
         },
         AppDispatchAsk(
@@ -849,16 +855,16 @@ fn app_pending_current(h: Host, call: AppCall) -> bool waits {
         || !app_selected(h, call.grant, call.selection) {
         return false
     }
-    if let Some((id, install)) = view session.paired {
-        let Ok((row, manager)) = app_pairing(h, id) else {
-            return false
-        }
-        return row.install_id == install && session.manager == manager
+    match view session.caller {
+        DirectCaller => true,
+        PairedCaller(ref_id: id, install_id: install) => {
+            let Ok((row, manager)) = app_pairing(h, id) else {
+                return false
+            }
+            row.install_id == install && session.manager == manager
+        },
+        HostedCaller(caller) => app_hosted_current(h, caller),
     }
-    if let Some(caller) = view session.hosted {
-        return app_hosted_current(h, caller)
-    }
-    true
 }
 
 fn app_answer(
