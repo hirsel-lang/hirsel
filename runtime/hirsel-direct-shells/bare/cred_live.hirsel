@@ -183,6 +183,13 @@ type LiveCred {
     key: Inline[u64, 32]
 }
 
+type CredWork {
+    token: CredBuffer,
+    auxiliary: CredBuffer,
+    request: CredBuffer,
+    reply: CredBuffer
+}
+
 type CredWire {
     ctx: u64,
     kind: u64,
@@ -332,25 +339,24 @@ fn cred_source(live: u64, p: u64, n: u64) -> bool noalloc {
 fn cred_buffer(head: u64, cap: u64) -> bool noalloc {
     cred_discard(head)
     let p = c.calloc(1, cap)
-    rt.store64(head, p)
-    rt.store64(
-        head + 16,
-        if p == 0 {
-            0
-        } else {
-            cap
-        },
-    )
+    let buffer = rt.borrow_mut(CredBuffer, head)
+    buffer.data = p
+    buffer.capacity = if p == 0 {
+        0
+    } else {
+        cap
+    }
     p != 0
 }
 
 @private_kernel
 fn cred_discard(head: u64) noalloc {
-    if rt.load64(head) != 0 {
-        rt.wipe(rt.load64(head), rt.load64(head + 16))
-        c_void.free(rt.load64(head))
+    let buffer = rt.borrow(CredBuffer, head)
+    if buffer.data != 0 {
+        rt.wipe(buffer.data, buffer.capacity)
+        c_void.free(buffer.data)
     }
-    rt.zero(head, 24)
+    rt.zero(head, bytes[CredBuffer])
 }
 
 // Errors are IoError tags. A value of 1 is a file over max bytes.
@@ -394,28 +400,16 @@ fn cred_file(path: u64, n: u64, max: u64, head: u64) -> Outcome noalloc {
             if mode == 0x8000 {
                 r = result(0, 0xc00000005, 0)
                 if cred_buffer(head, max + 1) {
-                    let used = rights_read(rt.u64(fd), rt.load64(head), max + 1)
-                    r = if used > max + 1 {
-                        result(0, 0x500000005, 0)
+                    let buffer = rt.borrow_mut(CredBuffer, head)
+                    let read = rights_read(rt.u64(fd), buffer.data, max + 1)
+                    r = if read.eof {
+                        buffer.size = read.written
+                        result(0, 0, 0)
+                    } else if read.written > max {
+                        result(1, 0, 0)
                     } else {
-                        result(
-                            if used > max {
-                                1
-                            } else {
-                                0
-                            },
-                            0,
-                            0,
-                        )
+                        result(0, 0x500000005, 0)
                     }
-                    rt.store64(
-                        head + 8,
-                        if used > max {
-                            0
-                        } else {
-                            used
-                        },
-                    )
                 }
             }
         }
@@ -589,8 +583,8 @@ fn settings_read(section: u64, name: u64, size: u64, high: u64, out: u64) -> boo
     let path = c.getenv(rt.global(settings_env))
     let mut ok = true
     if path != 0 {
-        let head = rt.stack_alloc(24, 8)
-        rt.zero(head, 24)
+        let head = rt.stack_alloc(bytes[CredBuffer], 8)
+        rt.zero(head, bytes[CredBuffer])
         let mut n = 0
         while n < 4096 && rt.load8(path + n) != 0 {
             n = n + 1
@@ -600,10 +594,11 @@ fn settings_read(section: u64, name: u64, size: u64, high: u64, out: u64) -> boo
         } else {
             denied()
         }
-        let p = rt.load64(head)
+        let buffer = rt.borrow(CredBuffer, head)
+        let p = buffer.data
         ok = r.error == 0
             && r.value == 0
-            && settings_number(p, p + rt.load64(head + 8), section, name, size, high, out)
+            && settings_number(p, p + buffer.size, section, name, size, high, out)
         cred_discard(head)
     }
     ok
@@ -629,24 +624,29 @@ fn settings_load(name: u64, size: u64, low: u64, high: u64, default: u64) -> Out
 @private_kernel
 fn live_row(row: u64) -> bool noalloc {
     row != 0
-        && rt.load64(row + 16) != 0
-        && !(rt.load64(row + 24) >= 7 && same(rt.load64(row + 16), rt.global(sealed_prefix), 7))
+        && rt.borrow(SecretBinding, row).source != 0
+        && !(
+            rt.borrow(SecretBinding, row).source_len >= 7
+                && same(rt.borrow(SecretBinding, row).source, rt.global(sealed_prefix), 7)
+        )
 }
 
 // Refuse a misspelt source or an out-of-range TTL before any program code.
 @private_kernel
 fn live_right(cfg: u64, row: u64) -> u64 noalloc {
-    let record = c.calloc(1, 56 + bytes[LiveCred])
+    let record = c.calloc(1, bytes[CredRecord] + bytes[LiveCred])
     let mut id = 0xffffffffffffffff
     if record != 0 {
-        let live = record + 56
+        let live = record + bytes[CredRecord]
         let s = rt.borrow_mut(LiveCred, live)
-        rt.store64(record + 16, 26)
-        rt.store64(record + 24, bytes[LiveCred])
-        s.policy = rt.load64(row + 32)
-        s.policy_len = rt.load64(row + 40)
+        let header = rt.borrow_mut(CredRecord, record)
+        header.kind = 26
+        header.size = bytes[LiveCred]
+        let binding = rt.borrow(SecretBinding, row)
+        s.policy = binding.policy
+        s.policy_len = binding.policy_len
         s.ttl = settings_load(rt.global(settings_ttl), 10, 1, 21600, 21600).value
-        if s.ttl != 0 && cred_source(live, rt.load64(row + 16), rt.load64(row + 24)) {
+        if s.ttl != 0 && cred_source(live, binding.source, binding.source_len) {
             id = insert(cfg, record)
         } else {
             destroy(record)
@@ -659,10 +659,10 @@ fn live_right(cfg: u64, row: u64) -> u64 noalloc {
 @private_kernel
 fn cred_named(cfg: u64) -> bool noalloc {
     let mut p = rt.borrow(LiveConfig, cfg).handles
-    while p != 0 && rt.load64(p + 16) != 26 {
-        p = rt.load64(p)
+    while p != 0 && rt.borrow(CredRecord, p).kind != 26 {
+        p = rt.borrow(CredRecord, p).next
     }
-    p != 0 && rt.load8(p + 56 + rt.offset_of(LiveCred, key)) == 2
+    p != 0 && rt.load8(p + bytes[CredRecord] + rt.offset_of(LiveCred, key)) == 2
 }
 
 @private_kernel
@@ -866,8 +866,9 @@ fn cred_move(wire: u64, send: bool, p: u64, n: u64) -> Outcome noalloc {
 @private_kernel
 fn cred_send(wire: u64, head: u64) -> Outcome noalloc {
     let w = rt.borrow(CredWire, wire)
-    let p = rt.load64(head)
-    let n = rt.load64(head + 8)
+    let buffer = rt.borrow(CredBuffer, head)
+    let p = buffer.data
+    let n = buffer.size
     let stop = cred_stop(wire)
     let mut r = result(0, stop, 0)
     if stop == 0 && w.io != 0 {
@@ -967,7 +968,7 @@ fn cred_exchange(wire: u64, request: u64, reply: u64) -> Outcome noalloc {
     } else {
         result(0, 13, 0)
     }
-    let p = rt.load64(reply)
+    let p = rt.borrow(CredBuffer, reply).data
     let mut more = sent.error == 0 && sent.status == 0u8
     if !more {
         answer = cred_net(sent)
@@ -1037,7 +1038,7 @@ fn cred_decimal(head: u64, value: u64) noalloc {
     let mut started = false
     let mut i = 0
     while i < 7 {
-        let scale = rt.load64(rt.ptr(scales) + 8 * i)
+        let scale = scales[i]
         let mut d = 0
         while left >= scale {
             left = left - scale
@@ -1171,13 +1172,13 @@ fn cred_role(p: u64, n: u64) -> u64 noalloc {
 
 @private_kernel
 fn cred_imds(wire: u64, live: u64, work: u64, fields: u64) -> Outcome noalloc {
-    let request = work + 48
+    let request = work + rt.offset_of(CredWork, request)
     let mut r = result(0, 2, 13)
     if cred_buffer(request, 512) {
         cred_text(request, rt.global(live_put))
         cred_authority(request, live, 80)
         cred_text(request, rt.global(live_ttl))
-        cred_decimal(request, rt.load64(live + rt.offset_of(LiveCred, ttl)))
+        cred_decimal(request, rt.borrow(LiveCred, live).ttl)
         cred_text(request, rt.global(live_put_end))
         r = cred_plain(wire, live, request, work)
     }
@@ -1186,14 +1187,14 @@ fn cred_imds(wire: u64, live: u64, work: u64, fields: u64) -> Outcome noalloc {
         r = cred_malformed()
     }
     if r.error == 0 && r.status == 0u8 {
-        r = cred_get(wire, live, session, 0, 0, request, work + 24)
+        r = cred_get(wire, live, session, 0, 0, request, work + rt.offset_of(CredWork, auxiliary))
     }
     if r.error == 0 && r.status == 0u8 {
         let n = cred_role(r.value, r.written)
         r = if n == 0 {
             cred_malformed()
         } else {
-            cred_get(wire, live, session, r.value, n, request, work + 72)
+            cred_get(wire, live, session, r.value, n, request, work + rt.offset_of(CredWork, reply))
         }
     }
     if r.error == 0 && r.status == 0u8 && !cred_json(r.value, r.value + r.written, fields) {
@@ -1258,26 +1259,27 @@ fn json_skip(start: u64, end: u64) -> u64 noalloc {
 
 @private_kernel
 fn cred_json(start: u64, end: u64, fields: u64) -> bool noalloc {
-    let name = rt.stack_alloc(16, 8)
-    let code = rt.stack_alloc(16, 8)
-    rt.zero(fields, 64)
-    rt.zero(code, 16)
+    let name = rt.stack_alloc(bytes[SecretSpan], 8)
+    let code = rt.stack_alloc(bytes[SecretSpan], 8)
+    rt.zero(fields, bytes[CredFields])
+    rt.zero(code, bytes[SecretSpan])
     let mut p = cred_take(start, end, 123)
     let mut more = p < end
     while more {
         p = cred_take(cred_string(p, end, name), end, 58)
         more = p < end
         if more {
-            let k = rt.load64(name)
-            let n = rt.load64(name + 8)
+            let field = rt.borrow(SecretSpan, name)
+            let k = field.data
+            let n = field.size
             let slot = if matches_text(k, n, rt.global(cred_id), 11) {
                 fields
             } else if matches_text(k, n, rt.global(cred_secret), 15) {
-                fields + 16
+                fields + rt.offset_of(CredFields, key)
             } else if matches_text(k, n, rt.global(cred_token), 5) {
-                fields + 32
+                fields + rt.offset_of(CredFields, token)
             } else if matches_text(k, n, rt.global(cred_expiration), 10) {
-                fields + 48
+                fields + rt.offset_of(CredFields, expiry)
             } else if matches_text(k, n, rt.global(live_code), 4) {
                 code
             } else {
@@ -1285,7 +1287,7 @@ fn cred_json(start: u64, end: u64, fields: u64) -> bool noalloc {
             }
             p = if slot == 0 {
                 json_skip(p, end)
-            } else if rt.load64(slot) != 0 {
+            } else if rt.borrow(SecretSpan, slot).data != 0 {
                 end + 1
             } else {
                 cred_string(p, end, slot)
@@ -1298,17 +1300,23 @@ fn cred_json(start: u64, end: u64, fields: u64) -> bool noalloc {
         }
     }
     cred_space(cred_take(p, end, 125), end) == end
-        && matches_text(rt.load64(code), rt.load64(code + 8), rt.global(live_success), 7)
+        && matches_text(
+            rt.borrow(SecretSpan, code).data,
+            rt.borrow(SecretSpan, code).size,
+            rt.global(live_success),
+            7,
+        )
         && cred_complete(fields)
 }
 
 // `never` belongs to sealed documents, so a live expiry must be a date.
 @private_kernel
 fn cred_complete(fields: u64) -> bool noalloc {
-    rt.load64(fields + 8) != 0
-        && rt.load64(fields + 24) != 0
-        && rt.load64(fields + 32) != 0
-        && rt.load64(fields + 56) == 20
+    let parsed = rt.borrow(CredFields, fields)
+    parsed.id.size != 0
+        && parsed.key.size != 0
+        && parsed.token.data != 0
+        && parsed.expiry.size == 20
 }
 
 @private_kernel
@@ -1348,8 +1356,9 @@ fn xml_field(start: u64, end: u64, name: u64, n: u64, slot: u64) -> bool noalloc
         && cred_graphic(p, stop)
         && cred_find(p, stop, 38) == stop
     if ok {
-        rt.store64(slot, p)
-        rt.store64(slot + 8, stop - p)
+        let value = rt.borrow_mut(SecretSpan, slot)
+        value.data = p
+        value.size = stop - p
     }
     ok
 }
@@ -1364,21 +1373,34 @@ fn cred_xml(start: u64, end: u64, fields: u64) -> bool noalloc {
     } else {
         xml_tag(p, end, true, name, 11)
     }
-    rt.zero(fields, 64)
+    rt.zero(fields, bytes[CredFields])
     stop != 0
         && xml_tag(p, end, false, name, 11) == 0
         && xml_field(p, stop, rt.global(cred_id), 11, fields)
-        && xml_field(p, stop, rt.global(cred_secret), 15, fields + 16)
-        && xml_field(p, stop, rt.global(live_session_token), 12, fields + 32)
-        && xml_field(p, stop, rt.global(cred_expiration), 10, fields + 48)
+        && xml_field(p, stop, rt.global(cred_secret), 15, fields + rt.offset_of(CredFields, key))
+        && xml_field(
+            p,
+            stop,
+            rt.global(live_session_token),
+            12,
+            fields + rt.offset_of(CredFields, token),
+        )
+        && xml_field(
+            p,
+            stop,
+            rt.global(cred_expiration),
+            10,
+            fields + rt.offset_of(CredFields, expiry),
+        )
         && cred_complete(fields)
 }
 
 @private_kernel
 fn cred_form(live: u64, token: u64, request: u64) -> bool noalloc {
     let s = rt.borrow(LiveCred, live)
-    let t = rt.load64(token)
-    let n = rt.load64(token + 8)
+    let body = rt.borrow(CredBuffer, token)
+    let t = body.data
+    let n = body.size
     let length = 83 + cred_escaped(s.role, s.role_len) + 18 + cred_escaped(t, n)
     let ok = cred_buffer(request, 512 + length)
     if ok {
@@ -1408,18 +1430,19 @@ fn cred_resolve(wire: u64, live: u64, rows: u64, room: u64) -> Outcome noalloc {
     } else if rt.borrow(LiveConfig, config_of(w.ctx)).resolver_fd != 4 {
         denied()
     } else {
-        let text = c.calloc(1, 36 + s.size)
+        let text = c.calloc(1, bytes[CredResolverPrefix] + s.size)
         let frame = rt.stack_alloc(56, 8)
         rt.store8(frame, 2)
         rt.store16(frame + 1, 48)
         rt.copy(frame + 3, config_of(w.ctx) + rt.offset_of(LiveConfig, resolver_nonce), 16)
         let mut r = result(0, 13, 0)
         if text != 0 {
-            rt.store64(text, 20)
-            rt.copy(text + 8, rt.global(live_resolver), 20)
-            rt.store64(text + 28, s.size)
-            rt.copy(text + 36, s.source, s.size)
-            if hash_bytes(32, text, 36 + s.size, frame + 19) {
+            let prefix = rt.borrow_mut(CredResolverPrefix, text)
+            prefix.domain_size = 20
+            rt.copy(text + rt.offset_of(CredResolverPrefix, domain), rt.global(live_resolver), 20)
+            prefix.source_size = s.size
+            rt.copy(text + bytes[CredResolverPrefix], s.source, s.size)
+            if hash_bytes(32, text, bytes[CredResolverPrefix] + s.size, frame + 19) {
                 r = exchange_resolve(
                     w.ctx,
                     frame,
@@ -1484,13 +1507,14 @@ fn cred_secure(wire: u64, live: u64, roots: u64, io: u64) -> Outcome noalloc {
         )
     }
     if r.error == 0 && r.status == 0u8 {
-        rt.zero(io, 64)
-        rt.store64(io, w.ctx)
-        rt.store64(io + 8, rt.borrow(SocketRow, row).transport)
-        rt.store64(io + 16, w.kind)
-        rt.store64(io + 24, w.clock)
-        rt.store64(io + 32, w.at)
-        rt.store64(io + 40, w.site)
+        rt.zero(io, bytes[TlsIo])
+        let tls = rt.borrow_mut(TlsIo, io)
+        tls.ctx = w.ctx
+        tls.stream = rt.borrow(SocketRow, row).transport
+        tls.until = w.kind
+        tls.clock = w.clock
+        tls.deadline = w.at
+        tls.site = w.site
         w.io = io
     }
     r
@@ -1499,18 +1523,18 @@ fn cred_secure(wire: u64, live: u64, roots: u64, io: u64) -> Outcome noalloc {
 @private_kernel
 fn cred_sts(wire: u64, live: u64, work: u64, fields: u64) -> Outcome noalloc {
     let s = rt.borrow(LiveCred, live)
-    let roots = work + 24
-    let request = work + 48
+    let roots = work + rt.offset_of(CredWork, auxiliary)
+    let request = work + rt.offset_of(CredWork, request)
     let rows = rt.stack_alloc(1152, 8)
     let pin = rt.stack_alloc(32, 8)
-    let io = rt.stack_alloc(64, 8)
+    let io = rt.stack_alloc(bytes[TlsIo], 8)
     let token = cred_file(s.token, s.token_len, 65536, work)
     let mut answer = result(0, 0, 0)
     if token.error != 0 {
         answer = result(0, 3, token.error)
     } else if token.value != 0 {
         answer = cred_malformed()
-    } else if rt.load64(work + 8) == 0 {
+    } else if rt.borrow(CredBuffer, work).size == 0 {
         answer = result(0, 3, 1)
     } else if s.roots != 0 {
         let r = cred_file(s.roots, s.roots_len, 1048576, roots)
@@ -1541,10 +1565,10 @@ fn cred_sts(wire: u64, live: u64, work: u64, fields: u64) -> Outcome noalloc {
         answer = if r.error != 0 || r.status != 0u8 {
             cred_net(r)
         } else {
-            cred_exchange(wire, request, work + 72)
+            cred_exchange(wire, request, work + rt.offset_of(CredWork, reply))
         }
         cred_hangup(wire)
-        rt.wipe(io, 64)
+        rt.wipe(io, bytes[TlsIo])
     }
     if answer.error == 0
         && answer.status == 0u8
@@ -1567,9 +1591,9 @@ fn cred_live(
 ) -> Outcome noalloc {
     let words = [ctx, rt.u64(kind), clock, at, site, 0u64, 0u64, 0u64]
     let wire = rt.ptr(words)
-    let fields = rt.stack_alloc(64, 8)
-    let work = rt.stack_alloc(96, 8)
-    rt.zero(work, 96)
+    let fields = rt.stack_alloc(bytes[CredFields], 8)
+    let work = rt.stack_alloc(bytes[CredWork], 8)
+    rt.zero(work, bytes[CredWork])
     let s = rt.borrow(LiveCred, live)
     let r = if s.sts == 0 {
         cred_imds(wire, live, work, fields)
@@ -1583,7 +1607,7 @@ fn cred_live(
     }
     let mut i = 0
     while i < 4 {
-        cred_discard(work + 24 * i)
+        cred_discard(work + bytes[CredBuffer] * i)
         i = i + 1
     }
     answer

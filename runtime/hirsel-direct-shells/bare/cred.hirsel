@@ -1,8 +1,48 @@
 extern fn getppid() -> i32 noalloc
 extern fn unsetenv(key: u64) -> i32 noalloc
 
+@packed type CredResolverPrefix { domain_size: u64, domain: Inline[u8, 20], source_size: u64 }
+@packed type RightPrefix { label: u64, policy_len: u16 }
+
+type CredRecord {
+    next: u64,
+    id: u64,
+    kind: u64,
+    size: u64,
+    policy: u64,
+    policy_len: u64,
+    reserved: u64,
+}
+
+type CredFields {
+    id: SecretSpan,
+    key: SecretSpan,
+    token: SecretSpan,
+    expiry: SecretSpan
+}
+
+type CredBuffer {
+    data: u64,
+    size: u64,
+    capacity: u64
+}
+
+type CredFetch {
+    id: u64,
+    token: u64,
+    kind: u64,
+    clock: u64,
+    deadline: u64
+}
+
+type RightsRead {
+    written: u64,
+    eof: bool
+}
+
 // HIRSEL_SECRET_RIGHTS, sealed:
 const rights_env: Inline[u64, 3] = [0x535f4c4553524948, 0x49525f5445524345, 0x53544847]
+
 const sealed_prefix: Inline[u64, 1] = [0x3a64656c616573]
 
 @private_kernel
@@ -11,8 +51,11 @@ fn cred_label(p: u64, n: u64) -> bool noalloc {
     let mut ok = p != 0 && n != 0
     while ok && i < n {
         let b = rt.load8(p + i)
-        ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-            || (b >= 48 && b <= 57) || b == 95 || b == 45
+        ok = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 95
+            || b == 45
         i = i + 1
     }
     ok
@@ -22,25 +65,35 @@ fn cred_label(p: u64, n: u64) -> bool noalloc {
 // one redact(<max>).
 @private_kernel
 fn cred_policy(row: u64, live: bool) -> bool noalloc {
-    let uses = policy_uses(rt.load64(row + 32), rt.load64(row + 40), 0, 0) & (0xffffffffffffffff ^ policy_mask(rt.offset_of(PolicySlots, redact)))
-    uses == policy_mask(rt.offset_of(PolicySlots, kdf)) || (live && uses == policy_mask(rt.offset_of(PolicySlots, mac)))
+    let binding = rt.borrow(SecretBinding, row)
+    let uses = policy_uses(binding.policy, binding.policy_len, 0, 0)
+        & (0xffffffffffffffff ^ policy_mask(rt.offset_of(PolicySlots, redact)))
+    uses == policy_mask(rt.offset_of(PolicySlots, kdf))
+        || (live && uses == policy_mask(rt.offset_of(PolicySlots, mac)))
 }
 
 @private_kernel
 fn cred_binding(name: u64, row: u64) -> bool noalloc {
-    let n = rt.load64(name + 8)
-    let src = rt.load64(row + 16)
-    let len = rt.load64(row + 24)
-    rt.load64(row) != 0 && rt.load64(row + 8) == n && cred_label(rt.load64(name), n)
-        && same(rt.load64(name), rt.load64(row), n)
+    let parameter = rt.borrow(SecretSpan, name)
+    let n = parameter.size
+    let binding = rt.borrow(SecretBinding, row)
+    let src = binding.source
+    let len = binding.source_len
+    binding.label != 0
+        && binding.label_len == n
+        && cred_label(parameter.data, n)
+        && same(parameter.data, binding.label, n)
         && if issuer_row(row) {
             true
-        } else if rt.load64(row + 32) == 0 {
+        } else if binding.policy == 0 {
             false
         } else if live_row(row) {
             cred_policy(row, true)
         } else {
-            src != 0 && len > 7 && len <= 262 && same(src, rt.global(sealed_prefix), 7)
+            src != 0
+                && len > 7
+                && len <= 262
+                && same(src, rt.global(sealed_prefix), 7)
                 && cred_label(src + 7, len - 7)
                 && cred_policy(row, false)
         }
@@ -61,43 +114,74 @@ fn rights_fd(p: u64) -> u64 noalloc {
         } else if b >= 48 && b <= 57 {
             v = v * 10 + (b - 48)
             ok = v != 0 && v <= 0x7fffffff
-        } else { ok = false }
+        } else {
+            ok = false
+        }
         i = i + 1
     }
-    if ok && parent == rt.u64(c.getppid()) && parent != 0 && v > 2 { v } else { 0 }
+    if ok && parent == rt.u64(c.getppid()) && parent != 0 && v > 2 {
+        v
+    } else {
+        0
+    }
 }
 
 @private_kernel
-fn rights_read(fd: u64, dst: u64, n: u64) -> u64 noalloc {
-    let mut i = 0
-    let mut more = true
-    while more && i < n {
-        let rc = c.hirsel_core_host_read(fd, dst + i, n - i)
-        if rc == 0 { more = false }
-        else if rc <= n - i { i = i + rc }
-        else if rt.sys_errno(rc) != 4 { i = 0xffffffffffffffff }
+fn rights_read(fd: u64, dst: u64, n: u64) -> RightsRead noalloc {
+    let mut written = 0
+    let mut eof = false
+    let mut failed = false
+    while written < n && !eof && !failed {
+        let rc = c.hirsel_core_host_read(fd, dst + written, n - written)
+        if rc == 0 {
+            eof = true
+        } else if rc <= n - written {
+            written = written + rc
+        } else {
+            failed = rt.sys_errno(rc) != 4
+        }
     }
-    i
+    RightsRead(written: written, eof: eof)
 }
 
-const control_source: Inline[u64, 4] = [0x663a64656c616573, 0x6e6f635f7465656c, 0x6972775f6c6f7274, 0x6574]
+const control_source: Inline[
+    u64,
+    4,
+] = [0x663a64656c616573, 0x6e6f635f7465656c, 0x6972775f6c6f7274, 0x6574]
+
 const control_parameter: Inline[u64, 2] = [0x69746e6564657263, 0x6c61]
 
 @private_kernel
 fn bucket_right(cfg: u64) -> u64 noalloc {
-    let launch = if cfg != 0 && rt.borrow(LiveConfig, cfg).live_launch { rt.borrow(LiveConfig, cfg).launch } else { 0 }
-    if launch != 0 { rt.load64(launch + rt.offset_of(Launch, bucket_cred)) } else { 0 }
+    let launch = if cfg != 0 && rt.borrow(LiveConfig, cfg).live_launch {
+        rt.borrow(LiveConfig, cfg).launch
+    } else {
+        0
+    }
+    if launch != 0 {
+        rt.borrow(Launch, launch).bucket_cred
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn cred_document(record: u64, fields: u64) -> bool noalloc {
+    let doc = record + bytes[CredRecord]
+    cred_fields(doc, doc + rt.borrow(CredRecord, record).size, fields)
 }
 
 // A key over its class is never usable. Erase it before any task runs and
 // keep its length, so every fetch is Invalid.
 @private_kernel
 fn cred_confine(record: u64) noalloc {
-    let fields = rt.stack_alloc(64, 8)
-    if cred_fields(record + 56, record + 56 + rt.load64(record + 24), fields) {
-        let key = rt.load64(fields + 16)
-        let n = rt.load64(fields + 24)
-        if policy_uses(rt.load64(record + 32), rt.load64(record + 40), n, 0) == 0 {
+    let fields = rt.stack_alloc(bytes[CredFields], 8)
+    if cred_document(record, fields) {
+        let parsed = rt.borrow(CredFields, fields)
+        let key = parsed.key.data
+        let n = parsed.key.size
+        let header = rt.borrow(CredRecord, record)
+        if policy_uses(header.policy, header.policy_len, n, 0) == 0 {
             let mut i = 0
             while i < n {
                 rt.store8(key + i, 42)
@@ -111,18 +195,26 @@ fn cred_confine(record: u64) noalloc {
 fn cred_record(p: u64, end: u64, ordinal: u64, policy: u64, size: u64) -> u64 noalloc {
     let mut record = 0
     // The longest policy is a three-letter use and a 20-digit class.
-    if policy != 0 && size <= 32 && end - p >= 14 + size
-        && rt.load64(p) == ((5 << 32) | ordinal)
-        && matches_text(p + 10, rt.load16(p + 8), policy, size) {
-        let n = rt.load32(p + 10 + size)
+    if policy != 0
+        && size <= 32
+        && end - p >= bytes[RightPrefix] + 4 + size
+        && rt.borrow(RightPrefix, p).label == ((5 << 32) | ordinal)
+        && matches_text(
+            p + bytes[RightPrefix],
+            rt.u64(rt.borrow(RightPrefix, p).policy_len),
+            policy,
+            size,
+        ) {
+        let n = rt.load32(p + bytes[RightPrefix] + size)
         if n != 0 && n <= end - p - 14 - size {
-            record = c.calloc(1, 56 + n)
+            record = c.calloc(1, bytes[CredRecord] + n)
             if record != 0 {
-                rt.store64(record + 16, 20)
-                rt.store64(record + 24, n)
-                rt.store64(record + 32, policy)
-                rt.store64(record + 40, size)
-                rt.copy(record + 56, p + 14 + size, n)
+                let header = rt.borrow_mut(CredRecord, record)
+                header.kind = 20
+                header.size = n
+                header.policy = policy
+                header.policy_len = size
+                rt.copy(record + bytes[CredRecord], p + bytes[RightPrefix] + 4 + size, n)
                 cred_confine(record)
             }
         }
@@ -132,12 +224,14 @@ fn cred_record(p: u64, end: u64, ordinal: u64, policy: u64, size: u64) -> u64 no
 
 @private_kernel
 fn distinct_creds(a: u64, b: u64) -> bool noalloc {
-    let x = rt.stack_alloc(64, 8)
-    let y = rt.stack_alloc(64, 8)
-    cred_fields(a + 56, a + 56 + rt.load64(a + 24), x)
-        && cred_fields(b + 56, b + 56 + rt.load64(b + 24), y)
-        && !matches_text(rt.load64(x), rt.load64(x + 8), rt.load64(y), rt.load64(y + 8))
-        && !matches_text(rt.load64(x + 16), rt.load64(x + 24), rt.load64(y + 16), rt.load64(y + 24))
+    let x = rt.stack_alloc(bytes[CredFields], 8)
+    let y = rt.stack_alloc(bytes[CredFields], 8)
+    let left = rt.borrow(CredFields, x)
+    let right = rt.borrow(CredFields, y)
+    cred_document(a, x)
+        && cred_document(b, y)
+        && !matches_text(left.id.data, left.id.size, right.id.data, right.id.size)
+        && !matches_text(left.key.data, left.key.size, right.key.data, right.key.size)
 }
 
 // Labelled rights of this launch. Nine 16-byte text views, the handles of three
@@ -146,27 +240,60 @@ fn distinct_creds(a: u64, b: u64) -> bool noalloc {
 // ceiling) precede 16-byte (label, handle) rows. Public rows (sets 1 and 2) fill the
 // front in descriptor order and private rows fill the back, so an index into
 // the public rows says nothing about the private ones. The texts follow.
+type RightsTable {
+    texts: Inline[SecretSpan, 9],
+    streams: Inline[u64, 5],
+    public_count: u64,
+    private_count: u64,
+    capacity: u64,
+    ceiling: u64,
+    root_capacity: u64,
+}
+
+type RightRow {
+    label: u64,
+    handle: u64
+}
+
+@private_kernel
+fn right_row(table: u64, index: u64) -> u64 noalloc {
+    table + bytes[RightsTable] + bytes[RightRow] * index
+}
+
 const text_use: Inline[u64, 1] = [0x74786574]
 
 @private_kernel
 fn rights_table(cfg: u64) -> u64 noalloc {
-    let launch = if cfg != 0 && rt.borrow(LiveConfig, cfg).live_launch { rt.borrow(LiveConfig, cfg).launch } else { 0 }
-    if launch != 0 { rt.load64(launch + rt.offset_of(Launch, bucket)) } else { 0 }
+    let launch = if cfg != 0 && rt.borrow(LiveConfig, cfg).live_launch {
+        rt.borrow(LiveConfig, cfg).launch
+    } else {
+        0
+    }
+    if launch != 0 {
+        rt.borrow(Launch, launch).bucket
+    } else {
+        0
+    }
 }
 
 @private_kernel
 fn right_named(table: u64, label: u64) -> u64 noalloc {
     let mut i = 0
     let mut handle = 0
-    while i < rt.load64(table + 184) {
-        let row = table + 224 + 16 * i
-        if rt.load64(row) == label { handle = rt.load64(row + 8) }
+    let rights = rt.borrow(RightsTable, table)
+    while i < rights.public_count {
+        let row = rt.borrow(RightRow, right_row(table, i))
+        if row.label == label {
+            handle = row.handle
+        }
         i = i + 1
     }
-    i = rt.load64(table + 200) - rt.load64(table + 192)
-    while i < rt.load64(table + 200) {
-        let row = table + 224 + 16 * i
-        if rt.load64(row) == label { handle = rt.load64(row + 8) }
+    i = rights.capacity - rights.private_count
+    while i < rights.capacity {
+        let row = rt.borrow(RightRow, right_row(table, i))
+        if row.label == label {
+            handle = row.handle
+        }
         i = i + 1
     }
     handle
@@ -174,20 +301,33 @@ fn right_named(table: u64, label: u64) -> u64 noalloc {
 
 @private_kernel
 fn right_add(table: u64, label: u64, handle: u64, public: bool) noalloc {
-    let count = if public { table + 184 } else { table + 192 }
-    let n = rt.load64(count)
-    let at = if public { n } else { rt.load64(table + 200) - n - 1 }
-    let row = table + 224 + 16 * at
-    rt.store64(row, label)
-    rt.store64(row + 8, handle)
-    rt.store64(count, n + 1)
+    let rights = rt.borrow_mut(RightsTable, table)
+    let n = if public {
+        rights.public_count
+    } else {
+        rights.private_count
+    }
+    let at = if public {
+        n
+    } else {
+        rights.capacity - n - 1
+    }
+    let row = rt.borrow_mut(RightRow, right_row(table, at))
+    row.label = label
+    row.handle = handle
+    if public {
+        rights.public_count = n + 1
+    } else {
+        rights.private_count = n + 1
+    }
 }
 
 @private_kernel
 fn right_secret(cfg: u64, policy: u64, size: u64, p: u64, n: u64) -> u64 noalloc {
     let record = secret_record(0, policy, size, n, 1)
-    if record.ptr == 0 { 0 }
-    else {
+    if record.ptr == 0 {
+        0
+    } else {
         rt.copy(material(record.ptr), p, n)
         ed_prepare_secret(record.ptr)
         insert(cfg, record.ptr)
@@ -196,12 +336,14 @@ fn right_secret(cfg: u64, policy: u64, size: u64, p: u64, n: u64) -> u64 noalloc
 
 @private_kernel
 fn right_cred(cfg: u64, p: u64, n: u64) -> u64 noalloc {
-    let record = c.calloc(1, 56 + n)
-    if record == 0 { 0 }
-    else {
-        rt.store64(record + 16, 20)
-        rt.store64(record + 24, n)
-        rt.copy(record + 56, p, n)
+    let record = c.calloc(1, bytes[CredRecord] + n)
+    if record == 0 {
+        0
+    } else {
+        let header = rt.borrow_mut(CredRecord, record)
+        header.kind = 20
+        header.size = n
+        rt.copy(record + bytes[CredRecord], p, n)
         insert(cfg, record)
     }
 }
@@ -209,9 +351,13 @@ fn right_cred(cfg: u64, p: u64, n: u64) -> u64 noalloc {
 // A DNS key pair is permanent: an empty Token and Expiration `never`.
 @private_kernel
 fn right_document(p: u64, n: u64, permanent: bool) -> bool noalloc {
-    let fields = rt.stack_alloc(64, 8)
+    let fields = rt.stack_alloc(bytes[CredFields], 8)
     let ok = cred_fields(p, p + n, fields)
-    let expiry = if ok { cred_expiry(fields) } else { 0xfffffffffffffffe }
+    let expiry = if ok {
+        cred_expiry(fields)
+    } else {
+        0xfffffffffffffffe
+    }
     expiry != 0xfffffffffffffffe && (!permanent || expiry == 0xffffffffffffffff)
 }
 
@@ -220,9 +366,15 @@ fn stream_held(cfg: u64, table: u64, fd: u64) -> bool noalloc {
     let mut held = false
     let mut i = 0
     while i < 5 {
-        let id = rt.load64(table + 144 + 8 * i)
-        let row = if id != 0 { socket_at(rt.borrow(LiveConfig, cfg).sockets, (id >> 2) & 0x7ffffff) } else { 0 }
-        if row != 0 && rt.borrow(SocketRow, row).fd == fd { held = true }
+        let id = rt.borrow(RightsTable, table).streams[i]
+        let row = if id != 0 {
+            socket_at(rt.borrow(LiveConfig, cfg).sockets, (id >> 2) & 0x7ffffff)
+        } else {
+            0
+        }
+        if row != 0 && rt.borrow(SocketRow, row).fd == fd {
+            held = true
+        }
         i = i + 1
     }
     held
@@ -234,9 +386,17 @@ fn stream_held(cfg: u64, table: u64, fd: u64) -> bool noalloc {
 fn seat_streams(cfg: u64) -> u64 noalloc {
     let table = rights_table(cfg)
     let places = rt.borrow(LiveConfig, cfg).places_fd
-    if table == 0 || (rt.load64(table + 144) == 0 && rt.load64(table + 168) == 0) { 0 }
-    else if places != 0 && stream_held(cfg, table, places) { 2 }
-    else { 1 }
+    if table == 0
+        || (
+            rt.borrow(RightsTable, table).streams[0] == 0
+                && rt.borrow(RightsTable, table).streams[3] == 0
+        ) {
+        0
+    } else if places != 0 && stream_held(cfg, table, places) {
+        2
+    } else {
+        1
+    }
 }
 
 // An inherited journal stream or fork link, named by its canonical decimal descriptor.
@@ -254,12 +414,24 @@ fn right_stream(cfg: u64, table: u64, p: u64, n: u64, rights: u64) -> u64 noallo
     }
     let addr = rt.stack_alloc(136, 8)
     rt.store32(addr + 128, 128)
-    ok = ok && fd > 7 && fd <= 0x7fffffff && fd != rights && !stream_held(cfg, table, fd)
-        && launcher_socket(fd, 2) && launcher_option(fd, 3, 1) && launcher_option(fd, 30, 0)
-        && c.hirsel_core_host_getsockname(fd, addr, addr + 128) == 0 && rt.load32(addr + 128) == 2
-    let row = if ok { socket_reserve(rt.borrow(LiveConfig, cfg).sockets) } else { 0 }
-    if row == 0 { 0 }
-    else {
+    ok = ok
+        && fd > 7
+        && fd <= 0x7fffffff
+        && fd != rights
+        && !stream_held(cfg, table, fd)
+        && launcher_socket(fd, 2)
+        && launcher_option(fd, 3, 1)
+        && launcher_option(fd, 30, 0)
+        && c.hirsel_core_host_getsockname(fd, addr, addr + 128) == 0
+        && rt.load32(addr + 128) == 2
+    let row = if ok {
+        socket_reserve(rt.borrow(LiveConfig, cfg).sockets)
+    } else {
+        0
+    }
+    if row == 0 {
+        0
+    } else {
         rt.atomic_store64(row + rt.offset_of(SocketRow, kind), 2, Release)
         rt.atomic_store64(row + rt.offset_of(SocketRow, fd), fd, Release)
         socket_publish(row)
@@ -272,15 +444,33 @@ fn right_utf8(p: u64, n: u64) -> bool noalloc {
     let mut ok = true
     while ok && i < n {
         let b = rt.load8(p + i)
-        let more = if b < 0x80 { 0 }
-            else if b >= 0xc2 && b < 0xe0 { 1 }
-            else if b >= 0xe0 && b < 0xf0 { 2 }
-            else if b >= 0xf0 && b < 0xf5 { 3 }
-            else { 4 }
+        let more = if b < 0x80 {
+            0
+        } else if b >= 0xc2 && b < 0xe0 {
+            1
+        } else if b >= 0xe0 && b < 0xf0 {
+            2
+        } else if b >= 0xf0 && b < 0xf5 {
+            3
+        } else {
+            4
+        }
         ok = more < 4 && more < n - i
         if ok && more != 0 {
-            let low = if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
-            let high = if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+            let low = if b == 0xe0 {
+                0xa0
+            } else if b == 0xf0 {
+                0x90
+            } else {
+                0x80
+            }
+            let high = if b == 0xed {
+                0x9f
+            } else if b == 0xf4 {
+                0x8f
+            } else {
+                0xbf
+            }
             ok = rt.load8(p + i + 1) >= low && rt.load8(p + i + 1) <= high
             let mut j = 2
             while j <= more {
@@ -299,19 +489,31 @@ fn right_utf8(p: u64, n: u64) -> bool noalloc {
 fn seat_text_slot(number: u64, p: u64, n: u64, bucket: bool) -> u64 noalloc {
     let mut slot = 9
     if !bucket {
-        if number < 4 { slot = number }
+        if number < 4 {
+            slot = number
+        }
     } else if number == 15 {
-        if n == 1 && rt.load8(p) == 49 { slot = 5 }
+        if n == 1 && rt.load8(p) == 49 {
+            slot = 5
+        }
     } else if number == 12 && n <= 2048 {
         let mut i = 0
-        while i < n && rt.load8(p + i) < 128 { i = i + 1 }
-        if i == n { slot = 4 }
+        while i < n && rt.load8(p + i) < 128 {
+            i = i + 1
+        }
+        if i == n {
+            slot = 4
+        }
     } else if (number == 17 || number == 18) && n <= 255 {
         slot = number - 11
     } else if number == 19 && n == 64 && launch_hex(p, 64) {
         slot = 8
     }
-    if slot < 9 && right_utf8(p, n) { slot } else { 9 }
+    if slot < 9 && right_utf8(p, n) {
+        slot
+    } else {
+        9
+    }
 }
 
 @private_kernel
@@ -321,33 +523,53 @@ fn right_decimal(p: u64, n: u64, out: u64) -> bool noalloc {
     let mut ok = n != 0 && (n == 1 || rt.load8(p) != 48)
     while ok && i < n {
         let digit = rt.load8(p + i) - 48
-        ok = digit < 10
-            && (v < 0x1999999999999999 || (v == 0x1999999999999999 && digit < 6))
-        if ok { v = v * 10 + digit }
+        ok = digit < 10 && (v < 0x1999999999999999 || (v == 0x1999999999999999 && digit < 6))
+        if ok {
+            v = v * 10 + digit
+        }
         i = i + 1
     }
-    if ok { rt.store64(out, v) }
+    if ok {
+        rt.store64(out, v)
+    }
     ok
 }
 
 // The set in the high word closes the record's kind and policy. Sets 4 and 5
 // bind entry parameters and never appear here.
 @private_kernel
-fn right_record(cfg: u64, table: u64, label: u64, policy: u64, size: u64, p: u64, n: u64, text: u64, rights: u64, bucket: bool) -> bool noalloc {
+fn right_record(
+    cfg: u64,
+    table: u64,
+    label: u64,
+    policy: u64,
+    size: u64,
+    p: u64,
+    n: u64,
+    text: u64,
+    rights: u64,
+    bucket: bool,
+) -> bool noalloc {
     let set = label >> 32
     let number = label & 0xffffffff
     let mut handle = 0
     if set == 1 {
-        if wrap_policy(policy, size) && n == 32 { handle = right_secret(cfg, policy, size, p, n) }
+        if wrap_policy(policy, size) && n == 32 {
+            handle = right_secret(cfg, policy, size, p, n)
+        }
     } else if set == 2 {
-        if policy_uses(policy, size, n, 0) == policy_mask(rt.offset_of(PolicySlots, tls_send)) { handle = right_secret(cfg, policy, size, p, n) }
+        if policy_uses(policy, size, n, 0) == policy_mask(rt.offset_of(PolicySlots, tls_send)) {
+            handle = right_secret(cfg, policy, size, p, n)
+        }
     } else if set == 6 || (set == 7 && number < 2) {
         if matches_text(policy, size, rt.global(kdf_use), 3) && right_document(p, n, set == 6) {
             handle = right_cred(cfg, p, n)
         }
     } else if set == 3 && number == 16 {
         // A bucket holder signs its own cuts. A streamed seat's helper does.
-        if bucket && matches_text(policy, size, rt.global(sign_use), 13) && n == 48
+        if bucket
+            && matches_text(policy, size, rt.global(sign_use), 13)
+            && n == 48
             && same(p, rt.global(ed_header), 16) {
             handle = right_secret(cfg, policy, size, p, n)
         }
@@ -357,25 +579,40 @@ fn right_record(cfg: u64, table: u64, label: u64, policy: u64, size: u64, p: u64
         ok = right_named(table, label) == 0
         right_add(table, label, handle, set < 3)
     } else if set == 3 && number == 14 {
-        ok = !bucket && matches_text(policy, size, rt.global(text_use), 4)
-            && rt.load64(table + 216) == 0 && right_decimal(p, n, table + 208)
-        if ok { rt.store64(table + 216, rt.borrow(LiveConfig, cfg).base.root_limit) }
+        ok = !bucket
+            && matches_text(policy, size, rt.global(text_use), 4)
+            && rt.borrow(RightsTable, table).root_capacity == 0
+            && right_decimal(p, n, table + rt.offset_of(RightsTable, ceiling))
+        if ok {
+            let limits = rt.borrow_mut(RightsTable, table)
+            limits.root_capacity = rt.borrow(LiveConfig, cfg).base.root_limit
+        }
     } else if set == 3 && matches_text(policy, size, rt.global(text_use), 4) {
         let slot = seat_text_slot(number, p, n, bucket)
-        ok = slot < 9 && rt.load64(table + 16 * slot + 8) == 0
+        ok = slot < 9 && rt.borrow(RightsTable, table).texts[slot].size == 0
         if ok {
-            rt.store64(table + 16 * slot, text)
-            rt.store64(table + 16 * slot + 8, n)
+            let slots = rt.borrow_mut(RightsTable, table)
+            slots.texts[slot].data = text
+            slots.texts[slot].size = n
             rt.copy(text, p, n)
         }
-    } else if set == 3 && !bucket && size == 2 && rt.load16(policy) == 0x6466
+    } else if set == 3
+        && !bucket
+        && size == 2
+        && rt.load16(policy) == 0x6466
         && (number == 10 || number == 11 || number == 13 || number == 20 || number == 21) {
-        let slot = if number == 13 { table + 160 }
-            else if number >= 20 { table + 8 + 8 * number }
-            else { table + 64 + 8 * number }
-        if rt.load64(slot) == 0 {
-            rt.store64(slot, right_stream(cfg, table, p, n, rights))
-            ok = rt.load64(slot) != 0
+        let index = if number == 13 {
+            2
+        } else if number >= 20 {
+            number - 17
+        } else {
+            number - 10
+        }
+        let slots = rt.borrow_mut(RightsTable, table)
+        if slots.streams[index] == 0 {
+            let stream = right_stream(cfg, table, p, n, rights)
+            slots.streams[index] = stream
+            ok = stream != 0
         }
     }
     ok
@@ -386,16 +623,21 @@ fn right_record(cfg: u64, table: u64, label: u64, policy: u64, size: u64, p: u64
 @private_kernel
 fn checkpoint_complete(cfg: u64, table: u64) -> bool noalloc {
     let key = right_named(table, (3 << 32) | 16)
-    let a = rt.load64(table + 104)
-    let b = rt.load64(table + 120)
-    let d = rt.load64(table + 136)
-    let mut ok = if key == 0 { a == 0 && b == 0 && d == 0 } else { a != 0 && b != 0 && d != 0 }
+    let rights = rt.borrow(RightsTable, table)
+    let a = rights.texts[6].size
+    let b = rights.texts[7].size
+    let d = rights.texts[8].size
+    let mut ok = if key == 0 {
+        a == 0 && b == 0 && d == 0
+    } else {
+        a != 0 && b != 0 && d != 0
+    }
     if ok && key != 0 {
         let public = rt.stack_alloc(32, 8)
         ok = load_ed_public(rt.load64(find_link(cfg, key)), public)
         let mut i = 0
         while ok && i < 32 {
-            ok = launch_unhex(rt.load64(table + 128), 32, i) == rt.load8(public + i)
+            ok = launch_unhex(rights.texts[8].data, 32, i) == rt.load8(public + i)
             i = i + 1
         }
     }
@@ -411,45 +653,67 @@ fn journal_complete(table: u64, entry: bool, bucket: bool) -> bool noalloc {
     let mut streams = 0
     let mut coordinates = 0
     let mut i = 0
+    let rights = rt.borrow(RightsTable, table)
     while i < 3 {
-        if rt.load64(table + 144 + 8 * i) != 0 { streams = streams + 1 }
-        if rt.load64(table + 16 * i + 8) != 0 { coordinates = coordinates + 1 }
+        if rights.streams[i] != 0 {
+            streams = streams + 1
+        }
+        if rights.texts[i].size != 0 {
+            coordinates = coordinates + 1
+        }
         i = i + 1
     }
-    let place = rt.load64(table + 168) != 0
-    let code = rt.load64(table + 176) != 0
-    let ceiling = rt.load64(table + 216) != 0
-    if bucket { streams == 0 && !place && !code && !ceiling }
-    else if streams == 3 { coordinates == 3 && !place && !code }
-    else if place { streams == 0 && coordinates == 3 && !ceiling && !entry && !creds_held(table) }
-    else { streams == 0 && coordinates == 0 && !code && !ceiling && rt.load64(table + 56) == 0 }
+    let place = rights.streams[3] != 0
+    let code = rights.streams[4] != 0
+    let ceiling = rights.root_capacity != 0
+    if bucket {
+        streams == 0 && !place && !code && !ceiling
+    } else if streams == 3 {
+        coordinates == 3 && !place && !code
+    } else if place {
+        streams == 0 && coordinates == 3 && !ceiling && !entry && !creds_held(table)
+    } else {
+        streams == 0 && coordinates == 0 && !code && !ceiling && rights.texts[3].size == 0
+    }
 }
 
 @private_kernel
 fn creds_held(table: u64) -> bool noalloc {
     let mut held = false
-    let mut i = rt.load64(table + 200) - rt.load64(table + 192)
-    while i < rt.load64(table + 200) {
-        let set = rt.load64(table + 224 + 16 * i) >> 32
-        if set == 6 || set == 7 { held = true }
+    let rights = rt.borrow(RightsTable, table)
+    let mut i = rights.capacity - rights.private_count
+    while i < rights.capacity {
+        let set = rt.borrow(RightRow, right_row(table, i)).label >> 32
+        if set == 6 || set == 7 {
+            held = true
+        }
         i = i + 1
     }
     held
 }
 
 @private_kernel
-fn read_rights(cfg: u64, start: u64, end: u64, entry: bool, bucket: bool, rights: u64) -> bool noalloc {
+fn read_rights(
+    cfg: u64,
+    start: u64,
+    end: u64,
+    entry: bool,
+    bucket: bool,
+    rights: u64,
+) -> bool noalloc {
     let size = end - start
     // Every row takes at least 15 descriptor bytes.
     let capacity = (size >> 3) + 1
-    let table = c.calloc(1, 224 + 16 * capacity + size)
+    let table = c.calloc(1, bytes[RightsTable] + bytes[RightRow] * capacity + size)
     let launch = rt.borrow(LiveConfig, cfg).launch
-    rt.store64(launch + rt.offset_of(Launch, bucket), table)
+    let state = rt.borrow_mut(Launch, launch)
+    state.bucket = table
     let mut ok = table != 0
     let mut p = start
     if ok {
-        rt.store64(table + 200, capacity)
-        let texts = table + 224 + 16 * capacity
+        let slots = rt.borrow_mut(RightsTable, table)
+        slots.capacity = capacity
+        let texts = table + bytes[RightsTable] + bytes[RightRow] * capacity
         let mut i = 0
         while ok && bucket && i < 4 {
             ok = end - p >= 4
@@ -458,8 +722,8 @@ fn read_rights(cfg: u64, start: u64, end: u64, entry: bool, bucket: bool, rights
                 p = p + 4
                 ok = n <= end - p && (i == 3 || n != 0) && right_utf8(p, n)
                 if ok {
-                    rt.store64(table + 16 * i, texts + (p - start))
-                    rt.store64(table + 16 * i + 8, n)
+                    slots.texts[i].data = texts + (p - start)
+                    slots.texts[i].size = n
                     rt.copy(texts + (p - start), p, n)
                     p = p + n
                 }
@@ -467,15 +731,38 @@ fn read_rights(cfg: u64, start: u64, end: u64, entry: bool, bucket: bool, rights
             i = i + 1
         }
         while ok && p != end {
-            ok = end - p >= 10
-            let policy = p + 10
-            let k = if ok { rt.load16(p + 8) } else { 0 }
+            ok = end - p >= bytes[RightPrefix]
+            let policy = p + bytes[RightPrefix]
+            let k = if ok {
+                rt.u64(rt.borrow(RightPrefix, p).policy_len)
+            } else {
+                0
+            }
             ok = ok && k != 0 && end - policy >= k + 4
-            let n = if ok { rt.load32(policy + k) } else { 0 }
+            let n = if ok {
+                rt.load32(policy + k)
+            } else {
+                0
+            }
             let at = policy + k + 4
-            ok = ok && n != 0 && n <= end - at
-                && right_record(cfg, table, rt.load64(p), policy, k, at, n, texts + (at - start), rights, bucket)
-            if ok { p = at + n }
+            ok = ok
+                && n != 0
+                && n <= end - at
+                && right_record(
+                    cfg,
+                    table,
+                    rt.borrow(RightPrefix, p).label,
+                    policy,
+                    k,
+                    at,
+                    n,
+                    texts + (at - start),
+                    rights,
+                    bucket,
+                )
+            if ok {
+                p = at + n
+            }
         }
         ok = ok && checkpoint_complete(cfg, table) && journal_complete(table, entry, bucket)
     }
@@ -487,11 +774,14 @@ fn rights_cred(cfg: u64, handle: u64) -> bool noalloc {
     let table = rights_table(cfg)
     let mut found = handle != 0 && handle == bucket_right(cfg)
     if table != 0 && handle != 0 {
-        let mut i = rt.load64(table + 200) - rt.load64(table + 192)
-        while i < rt.load64(table + 200) {
-            let row = table + 224 + 16 * i
-            let set = rt.load64(row) >> 32
-            if (set == 6 || set == 7) && rt.load64(row + 8) == handle { found = true }
+        let rights = rt.borrow(RightsTable, table)
+        let mut i = rights.capacity - rights.private_count
+        while i < rights.capacity {
+            let row = rt.borrow(RightRow, right_row(table, i))
+            let set = row.label >> 32
+            if (set == 6 || set == 7) && row.handle == handle {
+                found = true
+            }
             i = i + 1
         }
     }
@@ -504,18 +794,39 @@ fn rights_cred(cfg: u64, handle: u64) -> bool noalloc {
 fn workspace_move(ctx: u64, table: u64, n: u64, widen: bool) -> u64 noalloc {
     let cx = rt.borrow(Context, ctx)
     let root = cx.root
-    let capacity = rt.load64(table + 216)
-    if capacity == 0 || cx.unit_root != root { 0 }
-    else {
+    let rights = rt.borrow(RightsTable, table)
+    let capacity = rights.root_capacity
+    if capacity == 0 || cx.unit_root != root {
+        0
+    } else {
         c_void.hirsel_core_refunds_drain(root)
         let limit = rt.borrow(Context, root).root_payer
         let room = rt.load64(limit)
-        let ceiling = rt.load64(table + 208)
-        let available = if !widen { room } else if ceiling > capacity { ceiling - capacity } else { 0 }
-        if n > available { available + 2 }
-        else {
-            rt.store64(limit, if widen { room + n } else { room - n })
-            rt.store64(table + 216, if widen { capacity + n } else { capacity - n })
+        let ceiling = rights.ceiling
+        let available = if !widen {
+            room
+        } else if ceiling > capacity {
+            ceiling - capacity
+        } else {
+            0
+        }
+        if n > available {
+            available + 2
+        } else {
+            rt.store64(
+                limit,
+                if widen {
+                    room + n
+                } else {
+                    room - n
+                },
+            )
+            let limits = rt.borrow_mut(RightsTable, table)
+            limits.root_capacity = if widen {
+                capacity + n
+            } else {
+                capacity - n
+            }
             1
         }
     }
@@ -530,25 +841,33 @@ fn rights_claim(ctx: u64, cfg: u64, index: u64, role: u64, mode: u8) -> u64 noal
     let table = rights_table(cfg)
     let mut value = 0
     if table != 0 {
-        let row = table + 224 + 16 * index
         if mode == 6u8 || mode == 7u8 {
-            if role == 0 && index < rt.load64(table + 184) {
-                value = if mode == 7u8 { rt.load64(row) } else { hirsel_core_secret_share(ctx, rt.load64(row + 8)) }
+            if role == 0 && index < rt.borrow(RightsTable, table).public_count {
+                let row = rt.borrow(RightRow, right_row(table, index))
+                value = if mode == 7u8 {
+                    row.label
+                } else {
+                    hirsel_core_secret_share(ctx, row.handle)
+                }
             }
         } else if mode == 8u8 {
             let set = index >> 32
             if role == 0 && index == ((3 << 32) | 16) {
                 let key = right_named(table, index)
-                if key != 0 { value = hirsel_core_secret_share(ctx, key) }
+                if key != 0 {
+                    value = hirsel_core_secret_share(ctx, key)
+                }
             } else if role == 1 && (set == 6 || set == 7) {
                 value = right_named(table, index)
             }
         } else if mode == 9u8 && role < 2 {
             value = workspace_move(ctx, table, index, role == 0)
         } else if mode == 2u8 && index == 0 && role >= 8 && role <= 12 {
-            let slot = table + 144 + 8 * (role - 8)
-            let held = rt.load64(slot)
-            if held != 0 && rt.atomic_cas64(slot, held, 0, AcqRel) == held { value = held }
+            let slot = table + rt.offset_of(RightsTable, streams) + bytes[u64] * (role - 8)
+            let held = rt.borrow(RightsTable, table).streams[role - 8]
+            if held != 0 && rt.atomic_cas64(slot, held, 0, AcqRel) == held {
+                value = held
+            }
         }
     }
     value
@@ -557,14 +876,16 @@ fn rights_claim(ctx: u64, cfg: u64, index: u64, role: u64, mode: u8) -> u64 noal
 @private_kernel
 fn read_bucket(cfg: u64, first: u64, start: u64, end: u64, rights: u64) -> bool noalloc {
     let second = cred_record(start, end, 1, rt.global(kdf_use), 3)
-    if second == 0 { false }
-    else if !distinct_creds(first, second) {
+    if second == 0 {
+        false
+    } else if !distinct_creds(first, second) {
         destroy(second)
         false
     } else {
-        let next = start + 17 + rt.load64(second + 24)
+        let next = start + bytes[RightPrefix] + 4 + 3 + rt.borrow(CredRecord, second).size
         let launch = rt.borrow(LiveConfig, cfg).launch
-        rt.store64(launch + rt.offset_of(Launch, bucket_cred), insert(cfg, second))
+        let state = rt.borrow_mut(Launch, launch)
+        state.bucket_cred = insert(cfg, second)
         read_rights(cfg, next, end, true, true, rights)
     }
 }
@@ -576,28 +897,54 @@ fn read_cred(cfg: u64, fd: u64, row: u64) -> u64 noalloc {
     let data = c.calloc(1, 65537)
     let mut id = 0xffffffffffffffff
     if data != 0 {
-        let n = rights_read(fd, data, 65537)
+        let read = rights_read(fd, data, 65537)
+        let n = read.written
         let st = rt.stack_alloc(256, 8)
         let end = data + n
-        let fleet = rt.load8(data) == 2 && !needs_linux(2) && row != 0
-            && rt.load64(row) != 0 && rt.load64(row + 16) != 0
-            && matches_text(rt.load64(row), rt.load64(row + 8), rt.global(control_parameter), 10)
-            && matches_text(rt.load64(row + 16), rt.load64(row + 24), rt.global(control_source), 26)
-        if n > 1 && n <= 65536 && (rt.load8(data) == 1 || fleet)
-            && c.hirsel_core_host_fstat(fd, st) == 0 && (stat_mode(st) & 0xf000) == 0x1000 {
+        let binding = rt.borrow(SecretBinding, row)
+        let fleet = read.eof
+            && n > 1
+            && rt.load8(data) == 2
+            && !needs_linux(2)
+            && row != 0
+            && binding.label != 0
+            && binding.source != 0
+            && matches_text(binding.label, binding.label_len, rt.global(control_parameter), 10)
+            && matches_text(binding.source, binding.source_len, rt.global(control_source), 26)
+        if read.eof
+            && n > 1
+            && (rt.load8(data) == 1 || fleet)
+            && c.hirsel_core_host_fstat(fd, st) == 0
+            && (stat_mode(st) & 0xf000) == 0x1000 {
             let record = if row != 0 {
-                cred_record(data + 1, end, 0, rt.load64(row + 32), rt.load64(row + 40))
-            } else { 0 }
+                cred_record(data + 1, end, 0, binding.policy, binding.policy_len)
+            } else {
+                0
+            }
             if row == 0 {
-                if !needs_linux(2) && read_rights(cfg, data + 1, end, false, false, fd) { id = 0 }
+                if !needs_linux(2) && read_rights(cfg, data + 1, end, false, false, fd) {
+                    id = 0
+                }
             } else if record != 0 {
-                let next = data + 15 + rt.load64(row + 40) + rt.load64(record + 24)
-                let ok = if fleet { read_bucket(cfg, record, next, end, fd) }
-                    else { next == end || (!needs_linux(2) && read_rights(cfg, next, end, true, false, fd)) }
-                if ok { id = insert(cfg, record) } else { destroy(record) }
+                let next = data
+                    + 1
+                    + bytes[RightPrefix]
+                    + 4
+                    + binding.policy_len
+                    + rt.borrow(CredRecord, record).size
+                let ok = if fleet {
+                    read_bucket(cfg, record, next, end, fd)
+                } else {
+                    next == end || (!needs_linux(2) && read_rights(cfg, next, end, true, false, fd))
+                }
+                if ok {
+                    id = insert(cfg, record)
+                } else {
+                    destroy(record)
+                }
             }
         }
-        rt.wipe(data, 65537)
+        rt.wipe(data, n)
         c_void.free(data)
     }
     id
@@ -610,12 +957,16 @@ fn read_custody(cfg: u64, fd: u64, policy: u64, n: u64) -> u64 noalloc {
     let mut id = 0xffffffffffffffff
     // Read one byte past the record to require EOF. Publish nothing on a
     // partial, mislabelled or surplus right, including a second valid one.
-    if c.hirsel_core_host_fstat(fd, st) == 0
-        && (stat_mode(st) & 0xf000) == 0x1000
-        && rights_read(fd, data, 29 + n) == 28 + n
+    let read = if c.hirsel_core_host_fstat(fd, st) == 0 && (stat_mode(st) & 0xf000) == 0x1000 {
+        rights_read(fd, data, 29 + n)
+    } else {
+        RightsRead(written: 0, eof: false)
+    }
+    if read.eof
+        && read.written == 28 + n
         && rt.load8(data) == 1
-        && rt.load64(data + 1) == (4 << 32)
-        && rt.load16(data + 9) == 13
+        && rt.borrow(RightPrefix, data + 1).label == (4 << 32)
+        && rt.u64(rt.borrow(RightPrefix, data + 1).policy_len) == 13
         && same(data + 11, policy, 13)
         && rt.load32(data + 24) == n
         && (n == 64 || same(data + 28, rt.global(ed_header), 16)) {
@@ -633,23 +984,43 @@ fn read_custody(cfg: u64, fd: u64, policy: u64, n: u64) -> u64 noalloc {
 @private_kernel
 fn launch_right(cfg: u64, input: u64, custody: u64) -> u64 noalloc {
     let env = c.getenv(rt.global(rights_env))
-    let count = rt.load64(input + 208)
-    let live = custody == 0 && count == 1 && live_row(rt.load64(input + 200))
+    let launch_input = rt.borrow(SecretInput, input)
+    let count = launch_input.cred_count
+    let live = custody == 0 && count == 1 && live_row(launch_input.creds)
     let mut id = 0xffffffffffffffff
     if env == 0 && count == 0 && custody == 0 {
         id = 0
     } else if env == 0 && live {
-        let row = rt.load64(input + 200)
-        id = if issuer_row(row) { issuer_right(cfg) } else { live_right(cfg, row) }
+        let row = launch_input.creds
+        id = if issuer_row(row) {
+            issuer_right(cfg)
+        } else {
+            live_right(cfg, row)
+        }
     } else if env != 0 {
         let fd = rights_fd(env)
         let removed = c.unsetenv(rt.global(rights_env))
         if fd != 0 {
             if removed == 0i32 && resolver_fcntl(fd, 2, 1) == 0 {
                 if custody != 0 && count == 0 {
-                    id = read_custody(cfg, fd, rt.load64(rt.load64(input + 128) + 32), custody)
-                } else if custody == 0 && !live && (count == 0 || (count == 1 && rt.load64(input + 200) != 0)) {
-                    id = read_cred(cfg, fd, if count == 0 { 0 } else { rt.load64(input + 200) })
+                    id = read_custody(
+                        cfg,
+                        fd,
+                        rt.borrow(SecretBinding, launch_input.secrets).policy,
+                        custody,
+                    )
+                } else if custody == 0
+                    && !live
+                    && (count == 0 || (count == 1 && launch_input.creds != 0)) {
+                    id = read_cred(
+                        cfg,
+                        fd,
+                        if count == 0 {
+                            0
+                        } else {
+                            launch_input.creds
+                        },
+                    )
                 }
             }
             let closed = c.hirsel_core_host_close(fd)
@@ -661,9 +1032,13 @@ fn launch_right(cfg: u64, input: u64, custody: u64) -> u64 noalloc {
 // The four unescaped printable ASCII members of a sealed credential document.
 // AccessKeyId, SecretAccessKey, Token, Expiration, never
 const cred_id: Inline[u64, 2] = [0x654b737365636341, 0x644979]
+
 const cred_secret: Inline[u64, 2] = [0x6341746572636553, 0x79654b73736563]
+
 const cred_token: Inline[u64, 1] = [0x6e656b6f54]
+
 const cred_expiration: Inline[u64, 2] = [0x6974617269707845, 0x6e6f]
+
 const cred_never: Inline[u64, 1] = [0x726576656e]
 
 @private_kernel
@@ -673,7 +1048,9 @@ fn cred_space(start: u64, end: u64) -> u64 noalloc {
     while p < end && more {
         let b = rt.load8(p)
         more = b == 32 || b == 9 || b == 10 || b == 13
-        if more { p = p + 1 }
+        if more {
+            p = p + 1
+        }
     }
     p
 }
@@ -681,7 +1058,11 @@ fn cred_space(start: u64, end: u64) -> u64 noalloc {
 @private_kernel
 fn cred_take(start: u64, end: u64, b: u64) -> u64 noalloc {
     let p = cred_space(start, end)
-    if p < end && rt.load8(p) == b { p + 1 } else { end + 1 }
+    if p < end && rt.load8(p) == b {
+        p + 1
+    } else {
+        end + 1
+    }
 }
 
 @private_kernel
@@ -690,40 +1071,60 @@ fn cred_string(start: u64, end: u64, out: u64) -> u64 noalloc {
     let mut p = first
     while p < end && rt.load8(p) != 34 {
         let b = rt.load8(p)
-        if b < 32 || b > 126 || b == 92 { p = end }
-        else { p = p + 1 }
+        if b < 32 || b > 126 || b == 92 {
+            p = end
+        } else {
+            p = p + 1
+        }
     }
     if p < end {
-        rt.store64(out, first)
-        rt.store64(out + 8, p - first)
+        let value = rt.borrow_mut(SecretSpan, out)
+        value.data = first
+        value.size = p - first
         p + 1
-    } else { end + 1 }
+    } else {
+        end + 1
+    }
 }
 
 @private_kernel
 fn cred_fields(start: u64, end: u64, fields: u64) -> bool noalloc {
-    let name = rt.stack_alloc(16, 8)
-    rt.zero(fields, 64)
+    let name = rt.stack_alloc(bytes[SecretSpan], 8)
+    rt.zero(fields, bytes[CredFields])
     let mut p = cred_take(start, end, 123)
     let mut i = 0
     while p < end && i < 4 {
-        if i != 0 { p = cred_take(p, end, 44) }
+        if i != 0 {
+            p = cred_take(p, end, 44)
+        }
         p = cred_string(p, end, name)
         if p < end {
-            let k = rt.load64(name)
-            let n = rt.load64(name + 8)
-            let slot = if matches_text(k, n, rt.global(cred_id), 11) { fields }
-                else if matches_text(k, n, rt.global(cred_secret), 15) { fields + 16 }
-                else if matches_text(k, n, rt.global(cred_token), 5) { fields + 32 }
-                else if matches_text(k, n, rt.global(cred_expiration), 10) { fields + 48 }
-                else { 0 }
-            if slot == 0 || rt.load64(slot) != 0 { p = end + 1 }
-            else { p = cred_string(cred_take(p, end, 58), end, slot) }
+            let field = rt.borrow(SecretSpan, name)
+            let k = field.data
+            let n = field.size
+            let slot = if matches_text(k, n, rt.global(cred_id), 11) {
+                fields
+            } else if matches_text(k, n, rt.global(cred_secret), 15) {
+                fields + rt.offset_of(CredFields, key)
+            } else if matches_text(k, n, rt.global(cred_token), 5) {
+                fields + rt.offset_of(CredFields, token)
+            } else if matches_text(k, n, rt.global(cred_expiration), 10) {
+                fields + rt.offset_of(CredFields, expiry)
+            } else {
+                0
+            }
+            if slot == 0 || rt.borrow(SecretSpan, slot).data != 0 {
+                p = end + 1
+            } else {
+                p = cred_string(cred_take(p, end, 58), end, slot)
+            }
         }
         i = i + 1
     }
-    i == 4 && cred_space(cred_take(p, end, 125), end) == end
-        && rt.load64(fields + 8) != 0 && rt.load64(fields + 24) != 0
+    i == 4
+        && cred_space(cred_take(p, end, 125), end) == end
+        && rt.borrow(CredFields, fields).id.size != 0
+        && rt.borrow(CredFields, fields).key.size != 0
 }
 
 @private_kernel
@@ -732,8 +1133,11 @@ fn cred_digits(p: u64, n: u64) -> u64 noalloc {
     let mut v = 0
     while i < n {
         let b = rt.load8(p + i)
-        if b < 48 || b > 57 { v = 10000 }
-        else { v = v * 10 + (b - 48) }
+        if b < 48 || b > 57 {
+            v = 10000
+        } else {
+            v = v * 10 + (b - 48)
+        }
         i = i + 1
     }
     v
@@ -746,38 +1150,62 @@ fn cred_div(n: u64, d: u64) -> u64 noalloc {
     let mut bit = 10
     while bit > 0 {
         bit = bit - 1
-        if (q + (1 << bit)) * d <= n { q = q + (1 << bit) }
+        if (q + (1 << bit)) * d <= n {
+            q = q + (1 << bit)
+        }
     }
     q
 }
 
 @private_kernel
 fn cred_expiry(fields: u64) -> u64 noalloc {
-    let p = rt.load64(fields + 48)
-    let n = rt.load64(fields + 56)
+    let parsed = rt.borrow(CredFields, fields)
+    let p = parsed.expiry.data
+    let n = parsed.expiry.size
     let mut ns = 0xfffffffffffffffe
-    if rt.load64(fields + 40) == 0 && matches_text(p, n, rt.global(cred_never), 5) {
+    if parsed.token.size == 0 && matches_text(p, n, rt.global(cred_never), 5) {
         ns = 0xffffffffffffffff
-    } else if n == 20 && rt.load8(p + 4) == 45 && rt.load8(p + 7) == 45
-        && rt.load8(p + 10) == 84 && rt.load8(p + 13) == 58
-        && rt.load8(p + 16) == 58 && rt.load8(p + 19) == 90 {
+    } else if n == 20
+        && rt.load8(p + 4) == 45
+        && rt.load8(p + 7) == 45
+        && rt.load8(p + 10) == 84
+        && rt.load8(p + 13) == 58
+        && rt.load8(p + 16) == 58
+        && rt.load8(p + 19) == 90 {
         let year = cred_digits(p, 4)
         let m = cred_digits(p + 5, 2)
         let d = cred_digits(p + 8, 2)
         let hh = cred_digits(p + 11, 2)
         let mm = cred_digits(p + 14, 2)
         let ss = cred_digits(p + 17, 2)
-        if year >= 1970 && year <= 2554 && m >= 1 && m <= 12 && d >= 1 && d <= 31
-            && hh < 24 && mm < 60 && ss < 60 {
+        if year >= 1970
+            && year <= 2554
+            && m >= 1
+            && m <= 12
+            && d >= 1
+            && d <= 31
+            && hh < 24
+            && mm < 60
+            && ss < 60 {
             // Same March-based Gregorian eras as credential_expiration_ns.
-            let y = if m <= 2 { year - 1 } else { year }
+            let y = if m <= 2 {
+                year - 1
+            } else {
+                year
+            }
             let era = cred_div(y, 400)
             let yoe = y - era * 400
-            let month = if m <= 2 { m + 9 } else { m - 3 }
+            let month = if m <= 2 {
+                m + 9
+            } else {
+                m - 3
+            }
             let doy = cred_div(153 * month + 2, 5) + d - 1
             let days = era * 146097 + yoe * 365 + (yoe >> 2) - cred_div(yoe, 100) + doy - 719468
             let seconds = days * 86400 + hh * 3600 + mm * 60 + ss
-            if seconds <= 18446744073 { ns = seconds * 1000000000 }
+            if seconds <= 18446744073 {
+                ns = seconds * 1000000000
+            }
         }
     }
     ns
@@ -785,11 +1213,16 @@ fn cred_expiry(fields: u64) -> u64 noalloc {
 
 @private_kernel
 fn cred_spare(buf: u64) -> u64 noalloc {
-    let cap = rt.load64(buf + 16)
+    let buffer = rt.borrow(CredBuffer, buf)
+    let cap = buffer.capacity
     // A loaded String literal's capacity encodes its owner, never spare space.
-    if (cap & 0xc000000000000001) == 0x4000000000000001 || rt.load64(buf) == 0
-        || rt.load64(buf) > 0xffffffffffffffff - cap { 0 }
-    else { spare(buf) }
+    if (cap & 0xc000000000000001) == 0x4000000000000001
+        || buffer.data == 0
+        || buffer.data > 0xffffffffffffffff - cap {
+        0
+    } else {
+        spare(buf)
+    }
 }
 
 @private_kernel
@@ -802,22 +1235,27 @@ fn cred_answer(
     size: u64,
 ) -> Outcome noalloc {
     let expiry = cred_expiry(fields)
-    let a = rt.load64(fields + 8)
-    let b = rt.load64(fields + 40)
-    let n = rt.load64(fields + 24)
-    if expiry == 0xfffffffffffffffe { result(0, 5, 0) }
-    else if policy_uses(policy, size, n, 0) == 0 { result(0, 6, 0) }
-    else if a > cred_spare(id) || b > cred_spare(token) { result(a, 1, b) }
-    else {
+    let parsed = rt.borrow(CredFields, fields)
+    let a = parsed.id.size
+    let b = parsed.token.size
+    let n = parsed.key.size
+    if expiry == 0xfffffffffffffffe {
+        result(0, 5, 0)
+    } else if policy_uses(policy, size, n, 0) == 0 {
+        result(0, 6, 0)
+    } else if a > cred_spare(id) || b > cred_spare(token) {
+        result(a, 1, b)
+    } else {
         let key = reserve_secret(ctx, policy, size, n, 1, 32, 0)
-        if key.ptr == 0 { result(key.requested, 7, key.available) }
-        else {
-            rt.copy(material(key.ptr), rt.load64(fields + 16), n)
+        if key.ptr == 0 {
+            result(key.requested, 7, key.available)
+        } else {
+            rt.copy(material(key.ptr), parsed.key.data, n)
             let handle = insert(config_of(ctx), key.ptr)
-            rt.copy(tail_ptr(id), rt.load64(fields), a)
+            rt.copy(tail_ptr(id), parsed.id.data, a)
             advance(id, a)
             if b != 0 {
-                rt.copy(tail_ptr(token), rt.load64(fields + 32), b)
+                rt.copy(tail_ptr(token), parsed.token.data, b)
                 advance(token, b)
             }
             result(handle, 0, expiry)
@@ -827,10 +1265,20 @@ fn cred_answer(
 
 @private_kernel
 fn cred_fetch(ctx: u64, handle: u64, op: u64, mode: u8, site: u64) -> Outcome noalloc {
-    if mode != 0u8 || op == 0 || rt.load64(op + 16) > 1 { result(0, 6, 0) }
-    else {
-        hirsel_core_cred_fetch(ctx, handle, rt.load64(op), rt.load64(op + 8),
-            rt.u8(rt.load64(op + 16)), rt.load64(op + 24), rt.load64(op + 32), site)
+    let args = rt.borrow(CredFetch, op)
+    if mode != 0u8 || op == 0 || args.kind > 1 {
+        result(0, 6, 0)
+    } else {
+        hirsel_core_cred_fetch(
+            ctx,
+            handle,
+            args.id,
+            args.token,
+            rt.u8(args.kind),
+            args.clock,
+            args.deadline,
+            site,
+        )
     }
 }
 
@@ -847,26 +1295,46 @@ pub fn hirsel_core_cred_fetch(
     site: u64,
 ) -> Outcome noalloc {
     let mut answer = result(0, 6, 0)
-    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 { answer = cancelled() }
-    else if id != 0 && token != 0 && id != token
+    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        answer = cancelled()
+    } else if id != 0
+        && token != 0
+        && id != token
         && (granted(ctx, handle) || rights_cred(config_of(ctx), handle))
         && valid_until(ctx, kind, clock) {
         let cfg = config_of(ctx)
         acquire(cfg)
-        let doc = lookup(cfg, handle, 20)
-        let live = lookup(cfg, handle, 26)
+        let record = rt.load64(find_link(cfg, handle))
+        let tag = if record == 0 {
+            0
+        } else {
+            rt.borrow(CredRecord, record).kind
+        }
         release(cfg)
         // The source is immutable and lives until every task has finished.
-        if (doc != 0 || live != 0) && kind == 1u8 && now(monotonic()) >= deadline {
+        if (tag == 20 || tag == 26) && kind == 1u8 && now(monotonic()) >= deadline {
             answer = result(0, 2, 6)
-        } else if live != 0 {
-            answer = cred_live(ctx, live, id, token, kind, clock, deadline, site)
-        } else if doc != 0 {
-            let fields = rt.stack_alloc(64, 8)
-            if !cred_fields(doc, doc + rt.load64(doc - 32), fields) { answer = result(0, 5, 0) }
-            else if rt.load64(doc - 16) != 0 {
-                answer = cred_answer(ctx, fields, id, token, rt.load64(doc - 24), rt.load64(doc - 16))
-            } else { answer = cred_answer(ctx, fields, id, token, rt.global(kdf_use), 3) }
+        } else if tag == 26 {
+            answer = cred_live(
+                ctx,
+                record + bytes[CredRecord],
+                id,
+                token,
+                kind,
+                clock,
+                deadline,
+                site,
+            )
+        } else if tag == 20 {
+            let header = rt.borrow(CredRecord, record)
+            let fields = rt.stack_alloc(bytes[CredFields], 8)
+            if !cred_document(record, fields) {
+                answer = result(0, 5, 0)
+            } else if header.policy_len != 0 {
+                answer = cred_answer(ctx, fields, id, token, header.policy, header.policy_len)
+            } else {
+                answer = cred_answer(ctx, fields, id, token, rt.global(kdf_use), 3)
+            }
         }
     }
     answer
