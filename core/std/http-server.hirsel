@@ -1159,13 +1159,15 @@ type HeadBox: send {
     head: http1.Head
 }
 
+type MatchedRoute: key = MatchedWaiting(u64) | MatchedDirect(u64)
+
 type ConnPool[S: send]: send {
     head: Option[Box[HeadBox]],
     idle: Option[IdleJob[S]],
     claim_rx: Option[Receiver[ClaimReply]],
     segments: Option[List[String]],
-    // The last fixed registration whose exact method and path produced these segments.
-    matched: Option[u64],
+    // The last fixed registration whose exact method and path matched on this connection.
+    matched: Option[MatchedRoute],
     // Made when the connection first holds a reply.
     start: Option[HandlerStart],
     input: Option[Arc[Bytes]],
@@ -1866,36 +1868,56 @@ fn handle[S: send, E: send, P: shareable + send](
         Some(take kept) => take kept,
         None => list.new(),
     }
-    let backing = arc.share(b.input)
     let (method_span, version, head_end) = match view pool.head {
         Some(h) => (h.head.method, h.head.version, h.head.end),
         None => fail("missing head"),
     }
-    let verb = part(backing, method_span)
-    let path = part(backing, meta.path)
-    let repeated = match replace(mut pool.matched, None) {
-        Some(i) => {
-            let entry = router.registered_entry(routes, i)
-            if verb == string.as_bytes(entry.name.method)
-                && path == string.as_bytes(entry.name.registered) {
-                Some(i)
-            } else {
-                None
-            }
-        },
-        None => None,
-    }
-    let direct_path = if option.is_none(repeated) && option.is_none(body_policy) {
-        router.select_direct(routes, verb, path)
-    } else {
-        None
+    let (repeated, direct_path, star, suppress) = {
+        let verb = part(b.input, method_span)
+        let path = part(b.input, meta.path)
+        let (repeated, direct_path) = match replace(mut pool.matched, None) {
+            Some(MatchedDirect(i)) => {
+                if option.is_none(body_policy) {
+                    match router.direct_for(routes, i) {
+                        Some(found) => {
+                            if verb == string.as_bytes(found.method) && path == found.raw_path {
+                                (Some(i), Some(found))
+                            } else {
+                                (None, None)
+                            }
+                        },
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                }
+            },
+            Some(MatchedWaiting(i)) => {
+                let entry = router.registered_entry(routes, i)
+                if verb == string.as_bytes(entry.name.method)
+                    && path == string.as_bytes(entry.name.registered) {
+                    (Some(i), None)
+                } else {
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        }
+        let direct_path = if option.is_some(direct_path) {
+            direct_path
+        } else if option.is_none(repeated) && option.is_none(body_policy) {
+            router.select_direct(routes, verb, path)
+        } else {
+            None
+        }
+        (repeated, direct_path, path == string.as_bytes("*"), verb == string.as_bytes("HEAD"))
     }
     if option.is_some(worker) && result.is_err(bound bytes cfg.handler_bytes {}) {
         worker = None
     }
     if option.is_none(direct_path) && option.is_none(repeated) {
         let decoded = bound bytes cfg.handler_bytes {
-            router.replace_segments(mut normalized, path)
+            router.replace_segments(mut normalized, part(b.input, meta.path))
         }
         match decoded {
             Ok(Ok(())) => {},
@@ -1910,8 +1932,6 @@ fn handle[S: send, E: send, P: shareable + send](
             },
         }
     }
-    let star = part(b.input, meta.path) == b"*"
-    let suppress = verb == b"HEAD"
     let selected: Option[View[router.Entry[S]]] = if let Some(i) = repeated {
         Some(router.registered_entry(routes, i))
     } else if let Some(found) = direct_path {
@@ -1919,7 +1939,7 @@ fn handle[S: send, E: send, P: shareable + send](
     } else if star {
         None
     } else {
-        router.select(routes, verb, normalized)
+        router.select(routes, part(b.input, method_span), normalized)
     }
     if let Some(mut active) = trace {
         if let Some(entry) = selected {
@@ -1949,11 +1969,11 @@ fn handle[S: send, E: send, P: shareable + send](
             fn() -> Result[Result[BodyDecision, OutOfTime], Capacity] {
                 bound bytes bytes_left {
                     bound steps policy.steps {
-                        let fast = canonical_target_view(backing, view head_ref.head, meta)
+                        let fast = canonical_target_view(b.input, view head_ref.head, meta)
                         let owned: Option[String] = if option.is_some(fast) || meta.connect {
                             None
                         } else {
-                            canonical_target_build(backing, view head_ref.head, meta, normalized)
+                            canonical_target_build(b.input, view head_ref.head, meta, normalized)
                         }
                         let origin: Option[View[String]] = match fast {
                             Some(s) => Some(s),
@@ -1963,13 +1983,13 @@ fn handle[S: send, E: send, P: shareable + send](
                             },
                         }
                         let authority = match meta.authority {
-                            Some(span) => Some(part(backing, span)),
+                            Some(span) => Some(part(b.input, span)),
                             None => None,
                         }
                         (policy.decide)(
                             generation,
                             AdmissionHead(
-                                method: verb,
+                                method: part(b.input, method_span),
                                 authority,
                                 origin_target: origin,
                                 framing: frame,
@@ -2099,6 +2119,7 @@ fn handle[S: send, E: send, P: shareable + send](
         }
     }
     if let Direct(handler, max) = entry.route.handler {
+        let cache_direct = option.is_some(direct_path) && option.is_none(plan)
         let made = {
             let (Some(held), Some(active)) = (view pool.head, view state) else {
                 fail("missing connection state")
@@ -2128,7 +2149,7 @@ fn handle[S: send, E: send, P: shareable + send](
         pool.segments = router.rest_segments(take normalized)
         let prepared: Result[Step, HandlerError] = match take made {
             Ok(Ok(take whole)) => {
-                let mut reply = take whole
+                let mut reply = box.unbox(take whole)
                 Ok(handle_reply(
                     mut b,
                     mut reply,
@@ -2146,7 +2167,17 @@ fn handle[S: send, E: send, P: shareable + send](
             Ok(Error(e)) => Error(e),
             Error(take step) => return (take step, take b),
         }
-        return (settle(mut b, take prepared, cfg, entry, mut note), take b)
+        let decision = settle(mut b, take prepared, cfg, entry, mut note)
+        if cache_direct
+            && (
+                match decision {
+                    Keep(..) => true,
+                    _ => false,
+                }
+            ) {
+            pool.matched = Some(MatchedDirect(index))
+        }
+        return (take decision, take b)
     }
     // Only keep the decoded spelling of an exact registration on a fixed router.
     // A hit still pays for the storage and passes through admission on every head.
@@ -2154,8 +2185,8 @@ fn handle[S: send, E: send, P: shareable + send](
         && option.is_none(plan)
         && (
             option.is_some(repeated)
-                || verb == string.as_bytes(entry.name.method)
-                    && path == string.as_bytes(entry.name.registered)
+                || part(b.input, method_span) == string.as_bytes(entry.name.method)
+                    && part(b.input, meta.path) == string.as_bytes(entry.name.registered)
         )
     let IdleJob(
         job: take block,
@@ -2202,7 +2233,7 @@ fn handle[S: send, E: send, P: shareable + send](
     let mut job = take block
     job
         .request = Some(JobRequest(
-        input: take backing,
+        input: arc.share(b.input),
         meta,
         frame,
         body_max: effective,
@@ -2618,7 +2649,7 @@ fn handle[S: send, E: send, P: shareable + send](
             let request = option.unwrap(replace(mut job.request, None))
             let JobRequest(normalized: take segments, ..) = take request
             if keep_match {
-                pool.matched = Some(index)
+                pool.matched = Some(MatchedWaiting(index))
                 pool.segments = Some(take segments)
             } else {
                 pool.segments = router.rest_segments(take segments)
