@@ -1388,3 +1388,409 @@ fn test_amp1_tiered_overwrite_write_budget(
     drop(take read_handle)
     close(take db)
 }
+
+fn mixed_compaction_inventory() -> Result[manifest.PageLocations, Error] {
+    let mut installed = manifest.new_page_locations()
+    let rows: List[(u64, u8, u64)] = [(1, 0, 40), (2, 3, 100), (3, 4, 100), (4, 3, 40), (5, 4, 40)]
+    for (seq, class, live) in rows {
+        let pack = pages.PagePack(class, frames: 2, live, payload_bytes: 300, index: 204)
+        types
+            .capacity(manifest.disk_index_put(
+            mut installed.packs,
+            seq,
+            pack,
+            manifest.pack_edge_charge,
+        ))?
+    }
+    Ok(take installed)
+}
+
+@test
+fn repair_admission_honors_the_byte_boundary_and_the_current_cohort() -> Result[(), Error] {
+    let inventory = mixed_compaction_inventory()?
+    let mut damaged: Map[u64, ()] = map.new()
+    map.insert(mut damaged, 3, ())
+    let one = pager.select_compaction(inventory, map.new(), 0, damaged, 1)?
+    assert(map.len(one) == 1 && map.contains(one, 3))
+    map.insert(mut damaged, 1, ())
+    map.insert(mut damaged, 2, ())
+    let exact = pager.select_compaction(inventory, map.new(), 500, damaged, 100)?
+    assert(map.len(exact) == 3 && map.contains(exact, 2))
+    assert(map.contains(exact, 4) && map.contains(exact, 5))
+    let extra = pager.select_compaction(inventory, map.new(), 0, damaged, 101)?
+    assert(map.len(extra) == 2 && map.contains(extra, 2) && map.contains(extra, 3))
+    let running = pager.select_compaction(inventory, one, 500, damaged, 101)?
+    assert(map.len(running) == 1 && map.contains(running, 3))
+    let normal = pager.select_compaction(inventory, map.new(), 500, damaged, 0)?
+    assert(map.len(normal) == 2 && map.contains(normal, 4) && map.contains(normal, 5))
+    Ok(())
+}
+
+@test
+fn idle_scans_wrap_once_and_spend_the_last_row_on_whole_packs() -> Result[(), Error] {
+    let inventory = mixed_compaction_inventory()?
+    let (_, limited, cursor) = pager.compact_idle_probes(inventory, map.new(), 10, 2, 1)?
+    assert(limited == [2u64] && cursor == 3)
+    let (_, first, resume) = pager.compact_idle_probes(inventory, map.new(), 2, 0, 5)?
+    assert(first == [2u64] && resume == 3)
+    let (_, tail, next) = pager.compact_idle_probes(inventory, map.new(), 3, 5, 5)?
+    assert(tail == [5u64, 2] && next == 3)
+    let (_, capped, at) = pager.compact_idle_probes(inventory, map.new(), 10, 5, 2)?
+    assert(capped == [5u64] && at == 2)
+    let (_, end, after) = pager.compact_idle_probes(inventory, map.new(), 10, 5, 1)?
+    assert(end == [5u64] && after == 6)
+    let (_, all, start) = pager.compact_idle_probes(inventory, map.new(), 10, 0, 6)?
+    assert(all == [2u64, 3, 4, 5] && start == 0)
+    let mut reached: Map[u64, ()] = map.new()
+    for seq in [2u64, 3u64, 4u64] {
+        map.insert(mut reached, seq, ())
+    }
+    let (
+        _,
+        sparse,
+        _,
+    ) = pager.compact_resident_probes(inventory, map.new(), reached, 500, 10, 0, 5)?
+    assert(sparse == [4u64, 5])
+    Ok(())
+}
+
+fn compact_inventory_root(seq: u64, generation: u64, next_stamp: u64) -> pages.Roots {
+    let mut ids = 0u64
+    let pack = pages.PagePack(class: 3, frames: 1, live: 64, payload_bytes: 200, index: 152)
+    let (
+        take packs,
+        _,
+    ) = std.omap.insert(
+        mut ids,
+        std.omap.new(),
+        seq,
+        pages.TieredPagerPack(inventory: pack, object: None),
+    )
+    let mut roots = pages.empty_roots()
+    roots
+        .collections
+        .paging = Some(arc
+        .new(pages.TieredReadInventory(
+        checkpoint: None,
+        directory: None,
+        packs: take packs,
+        generation,
+        next_stamp,
+    )))
+    take roots
+}
+
+@test
+fn retiring_a_reader_releases_only_its_own_pack_inventory() -> Result[(), Error] {
+    let first = compact_inventory_root(7, 1, 42)
+    let second = compact_inventory_root(8, 2, 42)
+    let mut leases = {
+        let participants: List[
+            pages.Roots,
+        ] = [pages.share_roots(first), pages.share_roots(first), pages.share_roots(second)]
+        pager.lease_cut_inventories(pager.no_tiered_compaction(), participants)?
+    }
+    drop(take first)
+    pager.prune_tiered_leases(mut leases)
+    assert(!manifest.tiered_leased(leases, 7) && manifest.tiered_leased(leases, 8))
+    drop(take second)
+    pager.prune_tiered_leases(mut leases)
+    assert(!manifest.tiered_leased(leases, 8))
+    Ok(())
+}
+
+@test
+fn queued_repair_reuses_a_verified_page_for_every_owning_branch(
+    d: Dir,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    for damaged in [false, true] {
+        queued_branch_moves(disk_test_directory(d), tasks, damaged)?
+    }
+    Ok(())
+}
+
+fn queued_branch_moves(d: Dir, tasks: Tasks, damaged: bool) -> Result[(), Error] waits {
+    let owner = StoreId(hi: 3, lo: 4)
+    let (pack, ptr) = l88_probe_pack(d, owner, 1, 10, 1)?
+    let raw = manifest.disk_read_paged_file(d, "p-1", 4096)?
+    let mut ids = 0u64
+    let (
+        take packs,
+        _,
+    ) = std.omap.insert(
+        mut ids,
+        std.omap.new(),
+        1u64,
+        pages.TieredPagerPack(inventory: pack, object: None),
+    )
+    let (take requests, take worker) = queue_law_pager(d, tasks, owner)?
+    let source = pager.TieredPageSource(
+        pager: Some(take requests),
+        direct: None,
+        packs: take packs,
+        next_stamp: 100,
+        deadline: 0,
+    )
+    let mut reads = pager.no_repair_reads()
+    if damaged {
+        let _ = repair_damage_first_frame(d, 1)?
+        map.insert(mut reads.damaged, 1, ())
+        let restored = manifest.read_tiered_frame(
+            "p-1",
+            owner,
+            TieredPage(ptr),
+            raw,
+            0,
+            100,
+            mut reads.zstd,
+        )?
+        map.insert(mut reads.verified, ptr.stamp, take restored)
+    }
+    let mut work = pager.TieredCompactWork(
+        separator: None,
+        roots: list.new(),
+        next_stamp: 100,
+        moved: list.new(),
+        moved_stamps: map.new(),
+        queue: map.new(),
+        reads: take reads,
+    )
+    let mut probes: Map[u64, pager.TieredProbeCursor] = map.new()
+    map.insert(mut probes, 1, pager.start_tiered_probe(pack))
+    let mut retiring: List[u64] = list.new()
+    let mut unrepaired: Map[u64, u64] = map.new()
+    let queued: List[
+        manifest.DeferredFree,
+    ] = [
+        manifest.DeferredFree(branch_id: 3, target: TieredPage(ptr)),
+        manifest.DeferredFree(branch_id: 4, target: TieredPage(ptr)),
+    ]
+    pager.compact_probes(
+        source,
+        queued,
+        manifest.empty_paged_lists().deferred,
+        8,
+        mut work,
+        mut probes,
+        mut retiring,
+        mut unrepaired,
+        1,
+    )?
+    assert(retiring == [1u64])
+    assert(map.contains(unrepaired, 1) == damaged)
+    assert(map.get_or(unrepaired, 1, 0u64) == 0)
+    for at in 8u64 .. 10 {
+        let Some(moved) = map.get(work.queue, at) else {
+            fail("retirement stranded a queued page")
+        }
+        let MovedQueuePage(HotPage(page)) = view moved.value else {
+            fail("a queued owner still reads the damaged pack")
+        }
+        assert(page_layout.stamp(page_layout.image_of(page)) == ptr.stamp)
+        assert(int.widen(moved.branch_id) == at - 5)
+    }
+    let mut queue = manifest.no_cut_queue()
+    list.push(mut queue.added, queued[1])
+    let mut emitted: Map[u64, page_layout.LocatedFrame] = map.new()
+    let mut replacement = page_layout.page_frame(ptr)
+    replacement.pack = 2
+    map.insert(mut emitted, ptr.stamp, replacement)
+    pager.settle_queue_moves(mut queue, work.queue, emitted, 9)?
+    assert(list.len(queue.rewritten) == 1)
+    let (at, former) = queue.rewritten[0u64]
+    assert(at == 8 && former.branch_id == 3 && queue.added[0u64].branch_id == 4)
+    for row in [former, queue.added[0u64]] {
+        let TieredPage(place) = row.target else {
+            fail("a page owner changed kind")
+        }
+        assert(place == page_layout.page_place(replacement))
+    }
+    pager.compact_probes(
+        source,
+        list.new(),
+        manifest.empty_paged_lists().deferred,
+        10,
+        mut work,
+        mut probes,
+        mut retiring,
+        mut unrepaired,
+        1,
+    )?
+    if damaged {
+        let mut missing = ptr
+        missing.pack = 99
+        missing.stamp = 23
+        map.insert(mut probes, 1, pager.start_tiered_probe(pack))
+        let Error(
+            Corrupt(Fault(why: Dangling(23), ..)),
+        ) = pager.compact_probes(
+            source,
+            [manifest.DeferredFree(branch_id: 5, target: TieredPage(missing))],
+            manifest.empty_paged_lists().deferred,
+            10,
+            mut work,
+            mut probes,
+            mut retiring,
+            mut unrepaired,
+            1,
+        ) else {
+            fail("repair of one pack concealed a missing queue root in another pack")
+        }
+    }
+    assert(retiring == [1u64])
+    drop(take source)
+    let _ = result.unwrap(task.join(take worker))
+    Ok(())
+}
+
+fn queue_law_pager(
+    d: Dir,
+    tasks: Tasks,
+    owner: StoreId,
+) -> Result[(pager.PagerPort, Task[()]), Error] {
+    let funding = pager.TieredPagerFunding(
+        queue_slots: DEFAULT_PAGER_QUEUE,
+        cache_bytes: 4096,
+        writer_pin_bytes: 4096,
+        pager_task_bytes: 1048576,
+        cut_pins: true,
+    )
+    object_writer.start_tiered_pager(
+        tasks,
+        owner,
+        MemoryOpen,
+        PagerDirectory(d),
+        Own,
+        None,
+        funding,
+    )
+}
+
+fn unrelated_probe_reads(tasks: Tasks, c: Clock, budget: u64) -> Result[u64, Error] waits {
+    let (
+        send,
+        trace,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        d,
+        server,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(5517),
+        8388608,
+        Some(IoOrder(take send)),
+    )
+    let owner = StoreId(hi: 3, lo: 4)
+    let (raw, pack, targets) = l84_blob_pack(owner, 12, 1, 16, 6)?
+    let TieredBlob(body) = targets[0u64] else {
+        fail("missing probe blob")
+    }
+    let rows: List[
+        page_layout.Entry,
+    ] = [
+        page_layout.Entry(key: types.key_word(0), cell: InlineValue(b"before")),
+        page_layout.Entry(key: types.key_word(1), cell: BlobValue(body)),
+        page_layout.Entry(key: types.key_word(2), cell: InlineValue(b"after!")),
+    ]
+    let page = pages.page_result(page_layout.encode(rows, 0, 40, Collection))?
+    let left = l68_write_page_pack(d, owner, 8, 40, page_layout.payload(page))?
+    let (root, right) = l79_fold_parent(d, owner, left)?
+    manifest.disk_write_synced(d, "p-12", raw)?
+    let mut ids = 0u64
+    let mut packs: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
+    for ptr in [root, left, right] {
+        let width: u64 = int.widen(ptr.len)
+        let inventory = pages.PagePack(
+            class: 3,
+            frames: 1,
+            live: width,
+            payload_bytes: 116 + width,
+            index: 88 + width,
+        )
+        let (
+            take updated,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            packs,
+            ptr.pack,
+            pages.TieredPagerPack(inventory, object: None),
+        )
+        packs = take updated
+    }
+    let (
+        take listed,
+        _,
+    ) = std.omap.insert(mut ids, packs, 12u64, pages.TieredPagerPack(inventory: pack, object: None))
+    let (take requests, take worker) = queue_law_pager(d, tasks, owner)?
+    let source = pager.TieredPageSource(
+        pager: Some(take requests),
+        direct: Some(DirectLocalPages(d, owner)),
+        packs: take listed,
+        next_stamp: 100,
+        deadline: 0,
+    )
+    let mut probes: Map[u64, pager.TieredProbeCursor] = map.new()
+    map.insert(mut probes, 12, pager.start_tiered_probe(pack))
+    let mut work = pager.TieredCompactWork(
+        separator: None,
+        roots: list.new(),
+        next_stamp: 100,
+        moved: list.new(),
+        moved_stamps: map.new(),
+        queue: map.new(),
+        reads: pager.no_repair_reads(),
+    )
+    let mut retiring: List[u64] = list.new()
+    let mut unrepaired: Map[u64, u64] = map.new()
+    pager.compact_probes(
+        source,
+        [manifest.DeferredFree(branch_id: 0, target: TieredPage(root))],
+        manifest.empty_paged_lists().deferred,
+        0,
+        mut work,
+        mut probes,
+        mut retiring,
+        mut unrepaired,
+        budget,
+    )?
+    let Some(moved) = map.get(work.queue, 0) else {
+        fail("an older queued root lost the first blob in the probed pack")
+    }
+    let MovedQueuePage(HotPage(parent)) = view moved.value else {
+        fail("the queued root still points at the old page")
+    }
+    let Some(HotPage(child)) = page_layout.child_slot(parent, 0) else {
+        fail("the queued leaf did not move with its blob")
+    }
+    let Some(HotBlob(value)) = page_layout.blob_slot(child, 0) else {
+        fail("the queued leaf still points at the retiring pack")
+    }
+    assert(list.len(value) == 6 && value[0u64] == 1)
+    assert(cohort_only_pack(retiring, 12) == (budget == 16))
+    drop(take source)
+    let _ = result.unwrap(task.join(take worker))
+    let _ = sim_disk_unmount(take d, take server)
+    let events = result.unwrap(channel.receive(trace))
+    let mut reads = 0u64
+    for event in events {
+        if let FileRead(_, _, _) = event {
+            reads += 1
+        }
+    }
+    Ok(reads)
+}
+
+@test
+fn a_queued_subtree_is_not_reread_for_each_unrelated_blob(
+    tasks: Tasks,
+    c: Clock,
+) -> Result[(), Error] waits {
+    let one = unrelated_probe_reads(tasks, c, 1)?
+    let full = unrelated_probe_reads(tasks, c, 16)?
+    assert(one > 0 && full == one)
+    Ok(())
+}

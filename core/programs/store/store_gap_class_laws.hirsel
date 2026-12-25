@@ -982,3 +982,377 @@ fn retiring_packs_preserves_pinned_versions_across_reopen(
     compact_branch_rows(reopened, main_branch(reopened), rows, 1, 0, 2)?
     close(take reopened)
 }
+
+fn held_checkpoint(token: Arc[pages.CaptureLease]) -> HeldCapture {
+    HeldCapture(
+        token: arc.share(token),
+        checkpoint: horizon_test_ref(token.generation),
+        inventories: list.new(),
+    )
+}
+
+fn protected_checkpoints(mut held: List[HeldCapture], now: u64) -> Result[List[u64], Error] {
+    let mut checkpoints: List[u64] = list.new()
+    let protection = copy_live_protection(mut held, now)?
+    for item in protection {
+        if let ReadCheckpoint(mark) = item {
+            list.push(mut checkpoints, mark.seq)
+        }
+    }
+    Ok(take checkpoints)
+}
+
+@test
+fn capture_protection_expires_at_the_deadline_and_evicts_whole_generations() -> Result[(), Error] {
+    let mut active: List[HeldCapture] = list.new()
+    let first = arc.new(pages.CaptureLease(generation: 7, deadline: 50))
+    let peer = arc.new(pages.CaptureLease(generation: 7, deadline: 60))
+    let next = arc.new(pages.CaptureLease(generation: 9, deadline: 80))
+    let last = arc.new(pages.CaptureLease(generation: 11, deadline: 90))
+    let mut staged = copy_captures(mut active, 10)
+    for token in [arc.share(first), arc.share(peer), arc.share(next)] {
+        assert(option.is_none(register_capture(mut staged, (held_checkpoint(token), 10, 2))))
+    }
+    assert(protected_checkpoints(mut staged, 49)? == [7u64, 9])
+    active = copy_captures(mut staged, 49)
+    let Some(floor) = register_capture(mut staged, (held_checkpoint(last), 49, 2)) else {
+        fail("a third generation did not evict the oldest")
+    }
+    assert(floor.generation > 7 && floor.generation <= 9)
+    assert(protected_checkpoints(mut staged, 49)? == [9u64, 11])
+    assert(protected_checkpoints(mut active, 50)? == [7u64, 9])
+    assert(protected_checkpoints(mut active, 60)? == [9u64])
+    assert(option.is_none(register_capture(mut active, (held_checkpoint(peer), 60, 1))))
+    assert(protected_checkpoints(mut active, 79)? == [9u64])
+    drop(take last)
+    assert(protected_checkpoints(mut staged, 79)? == [9u64])
+    assert(list.is_empty(protected_checkpoints(mut staged, 80)?))
+    assert(option.is_none(register_capture(mut staged, (held_checkpoint(first), 10, 1))))
+    assert(option.is_some(register_capture(mut staged, (held_checkpoint(next), 10, 1))))
+    assert(protected_checkpoints(mut staged, 10)? == [9u64])
+    Ok(())
+}
+
+@test
+fn purge_never_certifies_an_incomplete_physical_inventory() {
+    let scope = PurgeScope(
+        generation: 8,
+        before_pack: 16,
+        saved_replies: false,
+        keyed_claims: false,
+    )
+    let clean = PhysicalBytes(
+        obsolete_packs: 0,
+        obsolete_blobs: 0,
+        obsolete_journals: 0,
+        replay: 0,
+        terminal: 8,
+        saved_replies: false,
+        keyed_claims: false,
+        deferred: false,
+        separator: None,
+        unlisted: 0,
+        unknown: None,
+    )
+    for defect in 0u64 .. 6 {
+        let mut report = clone(clean)
+        match defect {
+            0 => {
+                report.obsolete_packs = 1
+            },
+            1 => {
+                report.obsolete_journals = 1
+            },
+            2 => {
+                report.replay = 1
+            },
+            3 => {
+                report.deferred = true
+            },
+            4 => {
+                report.separator = Some((5, 42, 3))
+            },
+            _ => {
+                report.unknown = Some("unclassified file")
+            },
+        }
+        let intents: List[PurgeIntent] = [Reclaim, CleanCopy]
+        for intent in intents {
+            let PurgeIndeterminate(_) = verify_purge(report, scope, ["pin"], intent) else {
+                fail("an incomplete inventory yielded a purge certificate")
+            }
+        }
+    }
+    let PurgeBlocked(names, Some(verified)) = verify_purge(clean, scope, ["pin"], Reclaim) else {
+        fail("reclamation ignored a protected view")
+    }
+    assert(names == ["pin"] && verified.generation == 8)
+    let PurgeVerified(_) = verify_purge(clean, scope, ["pin"], CleanCopy) else {
+        fail("a clean copy must preserve protected views")
+    }
+}
+
+@test
+fn a_capture_protects_only_its_branch_projector_chunks(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let opts = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, d, c, r, opts)?
+    let mut schema = declare(db, Migrate)?
+    let files = declare_blobs(
+        mut schema,
+        "parts",
+        std.codec.key_u64(),
+        BlobLimits(chunk: 4096, max: 8192),
+    )?
+    let _ = seal(mut db, take schema)?
+    let upload = blob_law_begin(mut db, files)?
+    let seq = manifest.pack_allocation_next(disk_state(db).packs)
+    let _ = blob_law_append(mut db, files, upload, 0, 2, 4096)?
+    let snap = snapshot(db)
+    let bases: pages.TailBases = Some(arc
+        .new([
+        pages.TailBase(
+            name: "projector",
+            branch: 3,
+            version: version(snap),
+            roots: pages.share_roots(snap.roots),
+        ),
+    ]))
+    let empty = pages.empty_roots()
+    let mark = horizon_test_ref(9)
+    let Some(held) = capture_at(disk_state(db), empty.collections, bases, 3, 9, mark, 0) else {
+        fail("the projector's direct chunks lost their lease")
+    }
+    let keep = arc.share(held.token)
+    let mut active: List[HeldCapture] = [take held]
+    let protection = copy_live_protection(mut active, 0)?
+    let mut protected = false
+    for item in protection {
+        if let ReadPacks(packs) = item {
+            protected = option.is_some(std.omap.get(packs, seq))
+                && option.is_some(std.omap.get(packs, seq + 1))
+        }
+    }
+    assert(protected)
+    drop(take keep)
+    assert(option.is_none(capture_at(disk_state(db), empty.collections, bases, 4, 9, mark, 0)))
+    close(take db)
+}
+
+@test
+fn a_zero_budget_purge_reports_the_scrub_instead_of_certifying(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.probe_budget = 0
+    let mut db = open_funded(tasks, d, c, r, options)?
+    let _ = law_rows_table(mut db)?
+    let _ = checkpoint(mut db)?
+    let PurgeIndeterminate(_) = purge(mut db)? else {
+        fail("purge made progress without a probe budget")
+    }
+    let tour = begin_scrub(mut db)?
+    let PurgeBlocked(holds, None) = purge(mut db)? else {
+        fail("purge missed the active scrub")
+    }
+    assert(holds == ["scrub lease on packs and journal segments"])
+    drop(take tour)
+    close(take db)
+}
+
+@test
+fn purge_drains_the_last_removal_and_releases_the_compaction_budget(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.probe_budget = 1
+    options.compact_permille = 0
+    options.stream_retention_ms = 0
+    let mut db = open_funded(tasks, d, c, r, options)?
+    let rows = law_rows_table(mut db)?
+    let stream = StreamKey(
+        caller: Caller(issuer: 2, subject: b"old"),
+        id: StreamId(t: keyed_time(db), n: 1),
+    )
+    let HistoryUnavailable = admit(mut db, stream, 0, digest_for("old"))? else {
+        fail("the expired request did not establish a replay floor")
+    }
+    for k in 0u64 .. 4 {
+        l96_put_bytes(mut db, rows, k, l96_blob_value(int.truncate(k), 1500))?
+    }
+    let _ = checkpoint(mut db)?
+    l96_delete_bytes(mut db, rows, 0)?
+    let _ = checkpoint(mut db)?
+    let mut drained = false
+    let mut relocated = false
+    for _step in 0u64 .. 512 {
+        let owed = removals_owed(db)
+        let selected = purge_selection(db)
+        let starting = owed == 0 && option.is_none(db.tend.flight)
+        let generation = db.accounting.checkpointed
+        let outcome = purge(mut db)?
+        if starting {
+            assert(db.accounting.checkpointed == generation)
+        }
+        if owed == 1 {
+            assert(removals_owed(db) == 0)
+            drained = true
+        }
+        if let Some(seq) = selected {
+            if !compact_listed(db, seq) {
+                assert(option.is_none(purge_selection(db)))
+                assert(option.is_some(cut_move_floor(db, options.pack_bytes)))
+                relocated = true
+            }
+        }
+        match outcome {
+            PurgeMore(_) => continue,
+            PurgeVerified(scope) => {
+                assert(drained && relocated && scope.saved_replies)
+                assert(get(reader(db)?, snapshot(db), rows, 1)? == Some(l96_blob_value(1, 1500)))
+                close(take db)?
+                options.stream_retention_ms = 86400000
+                let mut reopened = open_funded(tasks, d, c, r, options)?
+                let HistoryUnavailable = admit(mut reopened, stream, 0, digest_for("old"))? else {
+                    fail("purge lost the replay floor after reopen")
+                }
+                return close(take reopened)
+            },
+            _ => fail("an unheld deletion could not be verified"),
+        }
+    }
+    fail("a four-row purge never finished")
+}
+
+@test
+fn purge_cannot_refresh_a_separator_owned_only_by_a_pin(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let opts = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, d, c, r, opts)?
+    let rows = law_rows_table(mut db)?
+    let Committed(_) = run(
+        mut db,
+        Some(10000000),
+        rows,
+        fn(mut tx, t) -> Result[(), Error] {
+            for i in 0u64 .. 128 {
+                put(mut tx, t, i, l96_blob_value(int.truncate(i), 96))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("separator fixture did not commit")
+    }
+    let _ = checkpoint(mut db)?
+    let key = {
+        let captured = snapshot(db)
+        let root = option
+            .unwrap(page_layout.collection_child(
+            captured.roots.collections.root,
+            catalog.prefix(rows.id)?,
+        ))
+        let right = option.unwrap(page_layout.child(root, 1))
+        let mut first: Bytes = list.new()
+        assert(page_layout.key_at(mut first, page_layout.image_of(right), 0))
+        decode_word(first)
+    }
+    l96_delete_bytes(mut db, rows, key)?
+    let _ = checkpoint(mut db)?
+    let Some((_, stamp, _)) = purge_inventory(db)?.separator else {
+        fail("the deletion left no separator to refresh")
+    }
+    let saved = pages.holder_next_node(db.holders)
+    pages.set_next_node(mut db.holders, 18446744073709551612u64)
+    let Error(Limit(Ids)) = refresh_main_path(mut db, stamp) else {
+        fail("an exhausted page stamp range must refuse the refresh")
+    }
+    pages.set_next_node(mut db.holders, saved)
+    assert(get(reader(db)?, snapshot(db), rows, key)? == None)
+    let held = snapshot(db)
+    let _ = pin(mut db, "old", held)?
+    drop(take held)
+    l96_put_bytes(mut db, rows, key, b"restored")?
+    let _ = checkpoint(mut db)?
+    for _step in 0u64 .. 128 {
+        match purge(mut db)? {
+            PurgeMore(_) => continue,
+            PurgeBlocked(holds, None) => {
+                assert(list.len(holds) == 1)
+                let rd = reader(db)?
+                assert(get(rd, option.unwrap(pinned(db, "old")), rows, key)? == None)
+                assert(get(rd, snapshot(db), rows, key)? == Some(b"restored"))
+                return close(take db)
+            },
+            _ => fail("the historical separator was certified or treated as corruption"),
+        }
+    }
+    fail("purge never identified the protected separator")
+}
+
+@test
+fn purge_stops_when_relocation_credit_is_exhausted_and_resumes_after_scrub(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    options.pack_bytes = 4096
+    options.compact_permille = 0
+    let mut db = open_funded(tasks, d, c, r, options)?
+    let rows = law_rows_table(mut db)?
+    for k in 0u64 .. 8 {
+        l96_put_bytes(mut db, rows, k, l96_blob_value(int.truncate(k), 1500))?
+    }
+    let _ = checkpoint(mut db)?
+    let tour = begin_scrub(mut db)?
+    for k in [0u64, 2u64, 4u64, 6u64] {
+        l96_delete_bytes(mut db, rows, k)?
+    }
+    let _ = checkpoint(mut db)?
+    for _step in 0u64 .. 128 {
+        let PurgeMore(_) = purge(mut db)? else {
+            fail("a sparse inventory must first start a pass")
+        }
+        if let Some(mut pass) = db.tend.purge {
+            pass.remaining = Some(1)
+            break
+        }
+    }
+    let mut exhausted = false
+    for _step in 0u64 .. 128 {
+        match purge(mut db)? {
+            PurgeMore(_) => continue,
+            PurgeIndeterminate(_) => {
+                exhausted = true
+                break
+            },
+            _ => fail("one remaining relocation cannot cover several sparse packs"),
+        }
+    }
+    assert(exhausted)
+    let PurgeBlocked(holds, None) = purge_open_to_completion(mut db, Reclaim)? else {
+        fail("a new pass must leave the scrub's retired packs intact")
+    }
+    assert(list.contains(holds, "scrub lease on packs and journal segments"))
+    drop(take tour)
+    let PurgeVerified(_) = purge_open_to_completion(mut db, Reclaim)? else {
+        fail("the last scrub still blocked reclamation after release")
+    }
+    assert(get(reader(db)?, snapshot(db), rows, 7)? == Some(l96_blob_value(7, 1500)))
+    close(take db)
+}
