@@ -2231,7 +2231,8 @@ fn immediate(mut a: Asm, n: i32) -> Result[(), EncodeFault] {
 
 // The member of function `id` at body revision `revision`.
 pub fn encode(p: machine.Plan, id: u32, revision: u64) -> Result[member.Member, EncodeFault] {
-    encode_entry(p, id, revision, false, false, Present, [], false, no_exits(), 0)
+    let mut scratch = backend_scratch()
+    encode_entry(p, id, revision, false, false, Present, [], false, no_exits(), 0, mut scratch)
 }
 
 // A System V caller supplies the context in rdi, followed by up to five
@@ -2241,7 +2242,8 @@ pub fn encode_callback(
     id: u32,
     revision: u64,
 ) -> Result[member.Member, EncodeFault] {
-    encode_entry(p, id, revision, true, false, Present, [], false, no_exits(), 0)
+    let mut scratch = backend_scratch()
+    encode_entry(p, id, revision, true, false, Present, [], false, no_exits(), 0, mut scratch)
 }
 
 fn encode_entry(
@@ -2255,6 +2257,42 @@ fn encode_entry(
     v3: bool,
     exits: NativeExits,
     prefix: u64,
+    mut scratch: BackendScratch,
+) -> Result[member.Member, EncodeFault] {
+    let mut ins = replace(mut scratch.ins, [])
+    ir.clear(mut ins)
+    scratch.tail.block = int.U64_MAX
+    let out = encode_entry_with(
+        p,
+        id,
+        revision,
+        callback,
+        native,
+        lookup,
+        origins,
+        v3,
+        exits,
+        prefix,
+        mut ins,
+        mut scratch,
+    )
+    scratch.ins = take ins
+    take out
+}
+
+fn encode_entry_with(
+    p: machine.Plan,
+    id: u32,
+    revision: u64,
+    callback: bool,
+    native: bool,
+    lookup: Lookup,
+    origins: List[ir.Origin],
+    v3: bool,
+    exits: NativeExits,
+    prefix: u64,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
 ) -> Result[member.Member, EncodeFault] {
     let frame = if native {
         p.frame
@@ -2282,9 +2320,6 @@ fn encode_entry(
         insn(mut a, b"\xc3")?
     }
     let mut starts: List[u64] = ir.empty_list()
-    // Each block's live-in registers, computed once a copy run needs them.
-    let mut ins: List[u64] = ir.empty_list()
-    let mut walked = no_live_tail()
     let mut stubs: Map[(u64, u64), u64] = map.new()
     let mut tails: Map[u64, u64] = map.new()
     let mut prefix_max: List[u64] = list.with_capacity(list.len(p.blocks) + 1)
@@ -2352,7 +2387,7 @@ fn encode_entry(
             let mut shared = code <= 127
             if code == 2147483648 || code == 2147483649 {
                 if list.is_empty(ins) {
-                    ins = live_ins(p)
+                    find_live_ins(p, mut ins, mut scratch)
                 }
                 shared = ins[key >> 32] & reg_bit(machine.RAX) == 0
             }
@@ -2488,10 +2523,10 @@ fn encode_entry(
                     if let Some(found) = bmi(blk.ops, j) {
                         let mut t = found
                         if t.dead != 0 && list.is_empty(ins) {
-                            ins = live_ins(p)
+                            find_live_ins(p, mut ins, mut scratch)
                         }
                         let fits = t.dead == 0
-                            || live_at(p, ins, mut walked, i, t.end) & t.dead == 0
+                            || live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0
                         if fits || t.start == j {
                             if !fits {
                                 t.dst = machine.RDX
@@ -2510,9 +2545,9 @@ fn encode_entry(
                 }
                 if let Some(t) = word_rotate(blk.ops, j) {
                     if t.dead != 0 && list.is_empty(ins) {
-                        ins = live_ins(p)
+                        find_live_ins(p, mut ins, mut scratch)
                     }
-                    if t.dead == 0 || live_at(p, ins, mut walked, i, t.end) & t.dead == 0 {
+                    if t.dead == 0 || live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0 {
                         rotate_op(mut a, t)?
                         held = None
                         copied = None
@@ -2546,9 +2581,9 @@ fn encode_entry(
                 }
                 if let Some(f) = float_store(blk.ops, j) {
                     if list.is_empty(ins) {
-                        ins = live_ins(p)
+                        find_live_ins(p, mut ins, mut scratch)
                     }
-                    if live_at(p, ins, mut walked, i, f.store + 1) & reg_bit(f.dst) == 0 {
+                    if live_at(p, ins, mut scratch.tail, i, f.store + 1) & reg_bit(f.dst) == 0 {
                         emit_float_store(mut a, blk.ops, origins, j, f)?
                         held = None
                         copied = None
@@ -2564,9 +2599,9 @@ fn encode_entry(
                 let mut filled_run = fill_straight_sse2(mut a, At(block: i, op: j), run, budget)?
                 if !filled_run && flags_dead(blk.ops, run.end - 1) {
                     if list.is_empty(ins) {
-                        ins = live_ins(p)
+                        find_live_ins(p, mut ins, mut scratch)
                     }
-                    let live = live_at(p, ins, mut walked, i, run.end)
+                    let live = live_at(p, ins, mut scratch.tail, i, run.end)
                     filled_run = fill_loop_sse2(mut a, At(block: i, op: j), run, live, budget)?
                         || fill_loop(mut a, run, live)?
                 }
@@ -2588,9 +2623,9 @@ fn encode_entry(
                     Ok(run) => {
                         retry = run.end
                         if list.is_empty(ins) {
-                            ins = live_ins(p)
+                            find_live_ins(p, mut ins, mut scratch)
                         }
-                        let live = live_at(p, ins, mut walked, i, run.end)
+                        let live = live_at(p, ins, mut scratch.tail, i, run.end)
                         let budget = run_max_bytes(blk.ops, j, run.end)
                         let mut emitted = copy_straight_sse2(
                             mut a,
@@ -2626,7 +2661,7 @@ fn encode_entry(
             if frame == None && field == None && j < pops {
                 if let Some(pair) = movdqu_pair(blk.ops, j, pops) {
                     if list.is_empty(ins) {
-                        ins = live_ins(p)
+                        find_live_ins(p, mut ins, mut scratch)
                     }
                     if !gathered {
                         facts = slot_facts(p)
@@ -2641,7 +2676,7 @@ fn encode_entry(
                                 && next.swap_halves == pair.swap_halves
                                 && !pair_slot_clash(next.base_slot, pair.low_slot)
                                 && (next.base_slot != None || next.base_reg != pair.scratch)
-                                && live_at(p, ins, mut walked, i, next.end)
+                                && live_at(p, ins, mut scratch.tail, i, next.end)
                                     & (reg_bit(pair.scratch) | reg_bit(next.scratch))
                                     == 0 {
                                 let dead = slots_dead_after(
@@ -2688,7 +2723,7 @@ fn encode_entry(
                                                             && s1.base_reg != s0.scratch
                                                     )
                                             )
-                                            && live_at(p, ins, mut walked, i, s1.end)
+                                            && live_at(p, ins, mut scratch.tail, i, s1.end)
                                                 & (
                                                     reg_bit(pair.scratch)
                                                         | reg_bit(next.scratch)
@@ -2738,7 +2773,8 @@ fn encode_entry(
                     // Exchanging the halves of one pair costs more than its four moves, and the
                     // wide load waits for the pair's words when they were just stored.
                     if !pair.swap_halves
-                        && live_at(p, ins, mut walked, i, pair.end) & reg_bit(pair.scratch) == 0 {
+                        && live_at(p, ins, mut scratch.tail, i, pair.end) & reg_bit(pair.scratch)
+                            == 0 {
                         emit_movdqu_pair(mut a, At(block: i, op: j), pair)?
                         held = None
                         copied = None
