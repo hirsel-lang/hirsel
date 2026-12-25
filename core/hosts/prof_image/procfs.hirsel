@@ -136,76 +136,171 @@ pub fn parse_online_cpus(text: String) -> Result[List[u64], String] {
 
 // --- /proc/kallsyms parser & lookup ---
 
-pub type KernelSymbol {
-    address: u64,
-    label: Option[String],
-}
+pub type KernelSymbol = Entry(u64, u64, u64, u64, u64, bool) | Backing(String)
 
 pub type KernelSymbols {
     entries: List[KernelSymbol],
 }
 
-fn token_gap(c: char) -> bool noalloc {
-    c == ' ' || c == '\t' || c == '\r'
+fn is_kallsyms_space(b: u8) -> bool noalloc {
+    b == b' ' || b == b'\t' || b == b'\r'
+}
+
+fn parse_hex_span(b: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
+    if start >= end || end - start > 16 {
+        return None
+    }
+    let mut val = 0u64
+    for i in start .. end {
+        let d = std.hex.digit(b[i])
+        if d > 15 {
+            return None
+        }
+        val = (val << 4) | int.widen(d)
+    }
+    Some(val)
 }
 
 pub fn parse_kallsyms(text: String) -> KernelSymbols {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
     let mut entries: List[KernelSymbol] = list.new()
-    let mut at = 0u64
-    while let Some((line, next)) = std.string.next_split(text, at, "\n") {
-        at = next
-        let toks = std.string.split_words(line, token_gap)
-        let (
-            Some(address),
-            Some(kind),
-            Some(name),
-        ) = (std.string.piece(toks, 0), std.string.piece(toks, 1), std.string.piece(toks, 2)) else {
+    let mut pos = 0u64
+    while pos < n {
+        let line_end = match std.list.find_byte(b, pos, n, b'\n') {
+            Some(nl) => nl,
+            None => n,
+        }
+        let mut p = pos
+        pos = if line_end < n {
+            line_end + 1
+        } else {
+            n
+        }
+        while p < line_end && is_kallsyms_space(b[p]) {
+            p += 1
+        }
+        let addr_start = p
+        while p < line_end && !is_kallsyms_space(b[p]) {
+            p += 1
+        }
+        let addr_end = p
+        while p < line_end && is_kallsyms_space(b[p]) {
+            p += 1
+        }
+        let kind_start = p
+        while p < line_end && !is_kallsyms_space(b[p]) {
+            p += 1
+        }
+        let kind_end = p
+        while p < line_end && is_kallsyms_space(b[p]) {
+            p += 1
+        }
+        let name_start = p
+        while p < line_end && !is_kallsyms_space(b[p]) {
+            p += 1
+        }
+        let name_end = p
+        if addr_start == addr_end || kind_start == kind_end || name_start == name_end {
             continue
         }
-        let Ok(addr) = std.hex.parse_u64(address) else {
+        let Some(addr) = parse_hex_span(b, addr_start, addr_end) else {
             continue
         }
         if addr == 0 {
             continue
         }
-        let is_text = kind == "T" || kind == "t" || kind == "W" || kind == "w"
-        let label = if is_text {
-            let mut l = clone("[kernel] ")
-            string.push(mut l, name)
-            if let Some(module) = std.string.piece(toks, 3) {
-                string.push_char(mut l, ' ')
-                string.push(mut l, module)
-            }
-            Some(take l)
-        } else {
-            None
+        let is_text = kind_end - kind_start == 1
+            && (
+                b[kind_start] == b'T'
+                    || b[kind_start] == b't'
+                    || b[kind_start] == b'W'
+                    || b[kind_start] == b'w'
+            )
+        while p < line_end && is_kallsyms_space(b[p]) {
+            p += 1
         }
-        list.push(mut entries, KernelSymbol(address: addr, label: take label))
+        let mod_start = p
+        while p < line_end && !is_kallsyms_space(b[p]) {
+            p += 1
+        }
+        let mod_end = p
+        list.push(
+            mut entries,
+            Entry(
+                addr,
+                if is_text {
+                    name_start
+                } else {
+                    0
+                },
+                if is_text {
+                    name_end
+                } else {
+                    0
+                },
+                if is_text && mod_end > mod_start {
+                    mod_start
+                } else {
+                    0
+                },
+                if is_text && mod_end > mod_start {
+                    mod_end
+                } else {
+                    0
+                },
+                is_text,
+            ),
+        )
     }
     std.list.sort_stable(
         mut entries,
         scoped fn(a: KernelSymbol, b: KernelSymbol) -> Order {
-            std.order.then(
-                order.compare(a.address, b.address),
-                order.compare(option.is_some(a.label), option.is_some(b.label)),
-            )
+            let (aa, at) = match a {
+                Entry(addr, _, _, _, _, is_text) => (addr, is_text),
+                Backing(_) => (int.U64_MAX, false),
+            }
+            let (ba, bt) = match b {
+                Entry(addr, _, _, _, _, is_text) => (addr, is_text),
+                Backing(_) => (int.U64_MAX, false),
+            }
+            std.order.then(order.compare(aa, ba), order.compare(at, bt))
         },
     )
+    if !list.is_empty(entries) {
+        list.push(mut entries, Backing(clone(text)))
+    }
     KernelSymbols(entries: take entries)
 }
 
 fn symbol_at_or_before(sym: KernelSymbol, pc: u64) -> bool noalloc {
-    sym.address <= pc
+    match sym {
+        Entry(addr, _, _, _, _, _) => addr <= pc,
+        Backing(_) => false,
+    }
 }
 
 pub fn kernel_label(ks: KernelSymbols, pc: u64) -> String {
-    let n = list.len(ks.entries)
-    let lo = std.list.partition_point(ks.entries, pc, symbol_at_or_before)
+    let total = list.len(ks.entries)
+    if total < 2 {
+        return clone("[kernel]")
+    }
+    let n = total - 1
+    let syms = list.slice(ks.entries, 0, n)
+    let lo = std.list.partition_point(syms, pc, symbol_at_or_before)
     if lo > 0 {
-        let prev = view ks.entries[lo - 1]
-        if let Some(l) = prev.label {
-            if pc == prev.address || lo < n {
-                return clone(l)
+        if let Entry(address, ns, ne, ms, me, is_text) = ks.entries[lo - 1] {
+            if is_text && (pc == address || lo < n) {
+                if let Backing(text) = view ks.entries[n] {
+                    let mut l = string.with_capacity(10 + (ne - ns) + (me - ms))
+                    string.push(mut l, "[kernel] ")
+                    string.push(mut l, string.slice(text, ns, ne))
+                    if me > ms {
+                        string.push_char(mut l, ' ')
+                        string.push(mut l, string.slice(text, ms, me))
+                    }
+                    return take l
+                }
             }
         }
     }
@@ -379,7 +474,7 @@ pub fn verify_procfs_detached_debug(
     dbg_raw: Bytes,
     kind: DebugMatchKind,
 ) -> bool {
-    let Ok(dbg_obj) = object.parse(dbg_raw) else {
+    let Ok(dbg_obj) = object.parse_headers(dbg_raw) else {
         return false
     }
     if dbg_obj.format != img_obj.format || dbg_obj.arch != img_obj.arch {

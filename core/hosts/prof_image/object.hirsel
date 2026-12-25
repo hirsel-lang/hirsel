@@ -65,9 +65,11 @@ pub fn find_section_index(obj: ObjectFile, name: String) -> Option[u64] noalloc 
     None
 }
 
-pub fn section_raw_bytes(raw: Bytes, sec: Section) -> Result[Bytes, String] {
+pub type SectionData = Slice(u64, u64) | Owned(Bytes)
+
+pub fn section_raw_range(raw: Bytes, sec: Section) -> Result[(u64, u64), String] noalloc {
     if sec.nobits {
-        return Ok(b"")
+        return Ok((0, 0))
     }
     let Some(end) = int.checked_add(sec.offset, sec.size) else {
         return Error("section range overflow")
@@ -75,8 +77,40 @@ pub fn section_raw_bytes(raw: Bytes, sec: Section) -> Result[Bytes, String] {
     if sec.offset > end || end > list.len(raw) {
         return Error("section out of bounds")
     }
-    let slice = clone(list.slice(raw, sec.offset, end))
+    Ok((sec.offset, end))
+}
+
+pub fn section_raw_bytes(raw: Bytes, sec: Section) -> Result[Bytes, String] {
+    let (start, end) = section_raw_range(raw, sec)?
+    if start == end {
+        return Ok(b"")
+    }
+    let slice = clone(list.slice(raw, start, end))
     Ok(take slice)
+}
+
+pub fn section_data(
+    raw: Bytes,
+    obj: ObjectFile,
+    name: String,
+) -> Result[Option[SectionData], String] {
+    if let Some(idx) = find_section_index(obj, name) {
+        let sec = view obj.sections[idx]
+        let (start, end) = section_raw_range(raw, sec)?
+        let data = decompress_elf_slice(raw, start, end, sec.compressed, sec.name)?
+        return Ok(Some(take data))
+    }
+    if string.starts_with(name, ".debug_") {
+        let mut zname = clone(".z")
+        string.push(mut zname, string.slice(name, 1, string.byte_len(name)))
+        if let Some(idx) = find_section_index(obj, zname) {
+            let sec = view obj.sections[idx]
+            let (start, end) = section_raw_range(raw, sec)?
+            let data = decompress_elf_slice(raw, start, end, sec.compressed, sec.name)?
+            return Ok(Some(take data))
+        }
+    }
+    Ok(None)
 }
 
 pub fn section_uncompressed_bytes(
@@ -84,23 +118,17 @@ pub fn section_uncompressed_bytes(
     obj: ObjectFile,
     name: String,
 ) -> Result[Option[Bytes], String] {
-    if let Some(idx) = find_section_index(obj, name) {
-        let sec = view obj.sections[idx]
-        let slice = section_raw_bytes(raw, sec)?
-        let data = decompress_elf_section(slice, sec.compressed, sec.name)?
-        return Ok(Some(take data))
+    match section_data(raw, obj, name)? {
+        None => Ok(None),
+        Some(Owned(take data)) => Ok(Some(take data)),
+        Some(Slice(start, end)) => {
+            if start == end {
+                Ok(Some(b""))
+            } else {
+                Ok(Some(clone(list.slice(raw, start, end))))
+            }
+        },
     }
-    if string.starts_with(name, ".debug_") {
-        let mut zname = clone(".z")
-        string.push(mut zname, clone(string.slice(name, 1, string.byte_len(name))))
-        if let Some(idx) = find_section_index(obj, zname) {
-            let sec = view obj.sections[idx]
-            let slice = section_raw_bytes(raw, sec)?
-            let data = decompress_elf_section(slice, sec.compressed, sec.name)?
-            return Ok(Some(take data))
-        }
-    }
-    Ok(None)
 }
 
 pub fn section_addr_and_bytes(
@@ -112,9 +140,17 @@ pub fn section_addr_and_bytes(
         return Ok(None)
     }
     let sec = view obj.sections[idx]
-    let slice = section_raw_bytes(raw, sec)?
-    let data = decompress_elf_section(slice, sec.compressed, sec.name)?
-    Ok(Some((sec.addr, take data)))
+    let (start, end) = section_raw_range(raw, sec)?
+    match decompress_elf_slice(raw, start, end, sec.compressed, sec.name)? {
+        Owned(take data) => Ok(Some((sec.addr, take data))),
+        Slice(s, e) => {
+            if s == e {
+                Ok(Some((sec.addr, b"")))
+            } else {
+                Ok(Some((sec.addr, clone(list.slice(raw, s, e)))))
+            }
+        },
+    }
 }
 
 fn parse_gnu_build_id_notes(raw: Bytes, start: u64, end: u64) -> Option[Bytes] {
@@ -164,7 +200,7 @@ fn parse_debuglink(raw: Bytes, sec: Section) -> Option[(String, u32)] {
     Some((name, int.truncate(crc)))
 }
 
-fn parse_elf(raw: Bytes) -> Result[ObjectFile, String] {
+fn parse_elf(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
     let n = list.len(raw)
     if n < 64 {
         return Error("truncated ELF header")
@@ -326,7 +362,11 @@ fn parse_elf(raw: Bytes) -> Result[ObjectFile, String] {
         entry: None,
         text_addr: text_addr,
         got_addr: got_addr,
-        digest: std.digest.sha256_hex(raw),
+        digest: if compute_digest {
+            std.digest.sha256_hex(raw)
+        } else {
+            ""
+        },
     ))
 }
 
@@ -361,7 +401,7 @@ fn normalize_macho_section_name(seg: String, sect: String) -> String {
     clone(sect)
 }
 
-fn parse_macho(raw: Bytes) -> Result[ObjectFile, String] {
+fn parse_macho(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
     let n = list.len(raw)
     if n < 32 {
         return Error("truncated Mach-O header")
@@ -496,23 +536,35 @@ fn parse_macho(raw: Bytes) -> Result[ObjectFile, String] {
         entry: entry,
         text_addr: text_addr,
         got_addr: got_addr,
-        digest: std.digest.sha256_hex(raw),
+        digest: if compute_digest {
+            std.digest.sha256_hex(raw)
+        } else {
+            ""
+        },
     ))
 }
 
-pub fn parse(raw: Bytes) -> Result[ObjectFile, String] {
+fn parse_inner(raw: Bytes, compute_digest: bool) -> Result[ObjectFile, String] {
     if list.len(raw) < 4 {
         return Error("file too short to be ELF or Mach-O")
     }
     if list.compare_bytes(list.slice(raw, 0, 4), b"\x7fELF") == Equal {
-        return parse_elf(raw)
+        return parse_elf(raw, compute_digest)
     }
     if let Some(magic) = word_at(raw, 0, U32Le) {
         if magic == 0xfeedfacf {
-            return parse_macho(raw)
+            return parse_macho(raw, compute_digest)
         }
     }
     Error("unsupported object format (expected little-endian 64-bit ELF or Mach-O)")
+}
+
+pub fn parse(raw: Bytes) -> Result[ObjectFile, String] {
+    parse_inner(raw, true)
+}
+
+pub fn parse_headers(raw: Bytes) -> Result[ObjectFile, String] {
+    parse_inner(raw, false)
 }
 
 fn compare_symbols(a: Symbol, b: Symbol) -> Order noalloc {
@@ -909,6 +961,12 @@ pub fn linkage_jumps(raw: Bytes, obj: ObjectFile, symbols: List[Symbol]) -> List
             list.push(mut jumps, LinkageJump(start: start, end: jend, name: take name))
         }
     }
+    std.list.sort_stable(
+        mut jumps,
+        scoped fn(a: LinkageJump, b: LinkageJump) -> Order {
+            std.order.then(order.compare(a.start, b.start), order.compare(a.end, b.end))
+        },
+    )
     take jumps
 }
 
@@ -1164,50 +1222,55 @@ pub fn add_signed(base: u64, delta: i64) -> Option[u64] noalloc {
     }
 }
 
-fn decompress_elf_section(
+fn decompress_elf_slice(
     raw: Bytes,
+    start: u64,
+    end: u64,
     compressed_flag: bool,
     name: String,
-) -> Result[Bytes, String] {
+) -> Result[SectionData, String] {
+    if start == end {
+        return Ok(Slice(0, 0))
+    }
+    let slice = list.slice(raw, start, end)
     if compressed_flag {
-        // ELF64 Chdr: ch_type (u32), ch_reserved (u32), ch_size (u64), ch_addralign (u64)
-        if list.len(raw) < 16 {
+        if list.len(slice) < 16 {
             return Error("truncated ELF compression header")
         }
-        let kind: u32 = list.word_le(raw, 0)
-        let size: u64 = list.word_le(raw, 8)
-        if size > MAX_DECOMPRESSED_BYTES || list.len(raw) < 24 {
+        let kind: u32 = list.word_le(slice, 0)
+        let size: u64 = list.word_le(slice, 8)
+        if size > MAX_DECOMPRESSED_BYTES || list.len(slice) < 24 {
             return Error("invalid ELF compressed section size")
         }
-        let payload = list.slice(raw, 24, list.len(raw))
+        let payload = list.slice(slice, 24, list.len(slice))
         let mut out: Bytes = list.with_capacity(size)
         if kind == 1 {
             match zlib_inflate.decode(mut out, payload, size) {
-                Ok(()) => return Ok(take out),
+                Ok(()) => return Ok(Owned(take out)),
                 Error(_) => return Error("failed to decompress zlib ELF section"),
             }
         }
         if kind == 2 {
             match std.zstd.decode(mut out, payload, size, MAX_ZSTD_WINDOW) {
-                Ok(()) => return Ok(take out),
+                Ok(()) => return Ok(Owned(take out)),
                 Error(_) => return Error("failed to decompress zstd ELF section"),
             }
         }
         return Error("unsupported ELF compression algorithm")
     }
-    if string.starts_with(name, ".zdebug_") && list.len(raw) >= 12 {
-        if list.compare_bytes(list.slice(raw, 0, 4), b"ZLIB") == Equal {
-            let size: u64 = list.word_be(raw, 4)
+    if string.starts_with(name, ".zdebug_") && list.len(slice) >= 12 {
+        if list.compare_bytes(list.slice(slice, 0, 4), b"ZLIB") == Equal {
+            let size: u64 = list.word_be(slice, 4)
             if size > MAX_DECOMPRESSED_BYTES {
                 return Error("invalid .zdebug section size")
             }
-            let payload = list.slice(raw, 12, list.len(raw))
+            let payload = list.slice(slice, 12, list.len(slice))
             let mut out: Bytes = list.with_capacity(size)
             match zlib_inflate.decode(mut out, payload, size) {
-                Ok(()) => return Ok(take out),
+                Ok(()) => return Ok(Owned(take out)),
                 Error(_) => return Error("failed to decompress .zdebug section"),
             }
         }
     }
-    Ok(clone(raw))
+    Ok(Slice(start, end))
 }

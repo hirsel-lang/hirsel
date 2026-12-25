@@ -22,6 +22,13 @@ type RegRule = Undefined | SameValue | Offset(i64) | ValOffset(i64) | Reg(u64) |
 
 type CfaRule = CfaRegOffset(u64, i64) | CfaUnsupported
 
+type CfiState {
+    cfa: CfaRule,
+    ra_rule: RegRule,
+    fp_rule: RegRule,
+    ra_sign_bad: bool,
+}
+
 type Cie {
     offset: u64,
     code_align: u64,
@@ -29,14 +36,15 @@ type Cie {
     ra_reg: u64,
     fde_enc: u8,
     has_aug_data: bool,
-    init_start: u64,
-    init_end: u64,
+    init_row_delta: u64,
+    init_state: Option[CfiState],
 }
 
 type Fde {
-    cie_offset: u64,
+    cie_idx: u64,
     initial_pc: u64,
     range_len: u64,
+    max_end: u64,
     inst_start: u64,
     inst_end: u64,
 }
@@ -47,8 +55,28 @@ type FrameTable {
     text_addr: u64,
     got_addr: u64,
     raw: Bytes,
-    cies: Map[u64, Cie],
+    cies: List[Cie],
     fdes: List[Fde],
+}
+
+type CachedRule {
+    valid: bool,
+    row_start: u64,
+    cfa: CfaRule,
+    ra_reg: u64,
+    ra_rule: RegRule,
+    fp_rule: RegRule,
+    popped_fp_same_value: bool,
+}
+
+pub type UnwindCache {
+    rules: Map[(u64, u64), CachedRule],
+}
+
+const MAX_UNWIND_CACHE_ENTRIES: u64 = 65536
+
+pub fn new_unwind_cache() -> UnwindCache {
+    UnwindCache(rules: map.new())
 }
 
 pub type CompactUnwind {
@@ -184,14 +212,21 @@ fn read_encoded_ptr(
 }
 
 fn parse_frame_table(
-    raw: Bytes,
+    take raw: Bytes,
+    arch: object.Arch,
     is_eh: bool,
     section_addr: u64,
     text_addr: u64,
     got_addr: u64,
 ) -> Result[FrameTable, String] {
     let n = list.len(raw)
-    let mut cies: Map[u64, Cie] = map.new()
+    let (fp_r, _, _, _, ra_sign_reg) = arch_regs(arch)
+    let default_ra = match arch {
+        object.Aarch64 => SameValue,
+        _ => Undefined,
+    }
+    let mut cies: List[Cie] = list.new()
+    let mut cie_by_off: Map[u64, u64] = map.new()
     let mut fdes: List[Fde] = list.new()
     let mut pos = 0u64
     while pos + 4 <= n {
@@ -339,9 +374,38 @@ fn parse_frame_table(
                 }
                 pos = aug_end
             }
-            map.insert(
+            let base_state = CfiState(
+                cfa: CfaUnsupported,
+                ra_rule: default_ra,
+                fp_rule: SameValue,
+                ra_sign_bad: false,
+            )
+            let base_row = CfiRow(row_start: 0, state: base_state)
+            let (
+                init_row_delta,
+                init_state,
+            ) = match exec_cfi(
+                raw,
+                pos,
+                entry_end,
+                code_align,
+                data_align,
+                ra_reg,
+                fp_r,
+                0,
+                0,
+                base_row,
+                base_state,
+                false,
+                ra_sign_reg,
+            ) {
+                Some((_, r)) => (r.row_start, Some(r.state)),
+                None => (0u64, None),
+            }
+            let cie_idx = list.len(cies)
+            map.insert(mut cie_by_off, entry_start, cie_idx)
+            list.push(
                 mut cies,
-                entry_start,
                 Cie(
                     offset: entry_start,
                     code_align: code_align,
@@ -349,8 +413,8 @@ fn parse_frame_table(
                     ra_reg: ra_reg,
                     fde_enc: fde_enc,
                     has_aug_data: has_aug_data,
-                    init_start: pos,
-                    init_end: entry_end,
+                    init_row_delta: init_row_delta,
+                    init_state: init_state,
                 ),
             )
         } else {
@@ -362,9 +426,10 @@ fn parse_frame_table(
             } else {
                 cie_id
             }
-            let Some(cie) = map.get(cies, cie_off) else {
+            let Some(cie_idx) = map.get(cie_by_off, cie_off) else {
                 return Error("FDE references missing CIE")
             }
+            let cie = view cies[cie_idx]
             let Some(
                 (init_pc, p1),
             ) = read_encoded_ptr(
@@ -411,9 +476,10 @@ fn parse_frame_table(
                 list.push(
                     mut fdes,
                     Fde(
-                        cie_offset: cie_off,
+                        cie_idx: cie_idx,
                         initial_pc: init_pc,
                         range_len: range_len,
+                        max_end: 0,
                         inst_start: pos,
                         inst_end: entry_end,
                     ),
@@ -428,12 +494,23 @@ fn parse_frame_table(
             order.compare(a.initial_pc, b.initial_pc)
         },
     )
+    let mut running_max = 0u64
+    for i in 0u64 .. list.len(fdes) {
+        let end = match int.checked_add(fdes[i].initial_pc, fdes[i].range_len) {
+            Some(e) => e,
+            None => int.U64_MAX,
+        }
+        if end > running_max {
+            running_max = end
+        }
+        fdes[i].max_end = running_max
+    }
     Ok(FrameTable(
         is_eh: is_eh,
         section_addr: section_addr,
         text_addr: text_addr,
         got_addr: got_addr,
-        raw: clone(raw),
+        raw: take raw,
         cies: take cies,
         fdes: take fdes,
     ))
@@ -441,36 +518,52 @@ fn parse_frame_table(
 
 type CfiRow {
     row_start: u64,
-    cfa: CfaRule,
-    rules: Map[u64, RegRule],
-    ra_sign_bad: bool,
+    state: CfiState,
 }
 
-fn clone_row(r: CfiRow) -> CfiRow {
-    CfiRow(
-        row_start: r.row_start,
-        cfa: clone(r.cfa),
-        rules: clone(r.rules),
-        ra_sign_bad: r.ra_sign_bad,
-    )
+fn set_state_reg(mut s: CfiState, reg: u64, ra_reg: u64, fp_r: u64, rule: RegRule) noalloc {
+    if reg == ra_reg {
+        s.ra_rule = rule
+    }
+    if reg == fp_r {
+        s.fp_rule = rule
+    }
+}
+
+fn restore_state_reg(
+    mut s: CfiState,
+    init_state: CfiState,
+    reg: u64,
+    ra_reg: u64,
+    fp_r: u64,
+) noalloc {
+    if reg == ra_reg {
+        s.ra_rule = init_state.ra_rule
+    }
+    if reg == fp_r {
+        s.fp_rule = init_state.fp_rule
+    }
 }
 
 fn exec_cfi(
     b: Bytes,
     start_pos: u64,
     end: u64,
-    cie: Cie,
+    code_align: u64,
+    data_align: i64,
+    ra_reg: u64,
+    fp_r: u64,
     target_pc: u64,
     start_loc: u64,
-    take init_row: CfiRow,
-    init_rules: Map[u64, RegRule],
+    init_row: CfiRow,
+    init_state: CfiState,
     stop_at_target: bool,
     ra_sign_reg: Option[u64],
 ) -> Option[(u64, CfiRow)] {
     let mut pos = start_pos
     let mut loc = start_loc
-    let mut row = take init_row
-    let mut state_stack: List[CfiRow] = list.new()
+    let mut row = init_row
+    let mut state_stack: List[CfiState] = list.new()
     while pos < end {
         if stop_at_target && loc > target_pc {
             break
@@ -480,31 +573,20 @@ fn exec_cfi(
         let hi2 = op >> 6
         let lo6: u64 = int.widen(op & 0x3f)
         if hi2 == 1 {
-            // DW_CFA_advance_loc
-            let next_loc = int.wrapping_add(loc, lo6 * cie.code_align)
+            let next_loc = int.wrapping_add(loc, lo6 * code_align)
             if stop_at_target && next_loc > target_pc {
                 break
             }
             loc = next_loc
             row.row_start = loc
         } else if hi2 == 2 {
-            // DW_CFA_offset
             let (fact, next) = dwarf_info.read_leb128::[u64](b, pos)?
             pos = next
-            let off = int.wrapping_mul(int.truncate(fact), cie.data_align)
-            map.insert(mut row.rules, lo6, Offset(off))
+            let off = int.wrapping_mul(int.truncate(fact), data_align)
+            set_state_reg(mut row.state, lo6, ra_reg, fp_r, Offset(off))
         } else if hi2 == 3 {
-            // DW_CFA_restore
-            match map.get(init_rules, lo6) {
-                Some(r) => map.insert(mut row.rules, lo6, clone(r)),
-                None => {
-                    let _ = map.remove(mut row.rules, lo6)
-                },
-            }
-        } else if lo6 == 0x00 {
-            // DW_CFA_nop
-        } else if lo6 == 0x01 {
-            // DW_CFA_set_loc
+            restore_state_reg(mut row.state, init_state, lo6, ra_reg, fp_r)
+        } else if lo6 == 0x00 {} else if lo6 == 0x01 {
             let next_loc = object.word_at(b, pos, U64Le)?
             pos += 8
             if stop_at_target && next_loc > target_pc {
@@ -513,131 +595,111 @@ fn exec_cfi(
             loc = next_loc
             row.row_start = loc
         } else if lo6 == 0x02 {
-            // DW_CFA_advance_loc1
             if pos >= end {
                 return None
             }
             let d: u64 = int.widen(b[pos])
             pos += 1
-            let next_loc = int.wrapping_add(loc, d * cie.code_align)
+            let next_loc = int.wrapping_add(loc, d * code_align)
             if stop_at_target && next_loc > target_pc {
                 break
             }
             loc = next_loc
             row.row_start = loc
         } else if lo6 == 0x03 {
-            // DW_CFA_advance_loc2
             let d = object.word_at(b, pos, U16Le)?
             pos += 2
-            let next_loc = int.wrapping_add(loc, d * cie.code_align)
+            let next_loc = int.wrapping_add(loc, d * code_align)
             if stop_at_target && next_loc > target_pc {
                 break
             }
             loc = next_loc
             row.row_start = loc
         } else if lo6 == 0x04 {
-            // DW_CFA_advance_loc4
             let d = object.word_at(b, pos, U32Le)?
             pos += 4
-            let next_loc = int.wrapping_add(loc, d * cie.code_align)
+            let next_loc = int.wrapping_add(loc, d * code_align)
             if stop_at_target && next_loc > target_pc {
                 break
             }
             loc = next_loc
             row.row_start = loc
         } else if lo6 == 0x05 {
-            // DW_CFA_offset_extended
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (fact, p2) = dwarf_info.read_leb128::[u64](b, p1)?
             pos = p2
-            map.insert(
-                mut row.rules,
+            set_state_reg(
+                mut row.state,
                 reg,
-                Offset(int.wrapping_mul(int.truncate(fact), cie.data_align)),
+                ra_reg,
+                fp_r,
+                Offset(int.wrapping_mul(int.truncate(fact), data_align)),
             )
         } else if lo6 == 0x06 {
-            // DW_CFA_restore_extended
             let (reg, next) = dwarf_info.read_leb128::[u64](b, pos)?
             pos = next
-            match map.get(init_rules, reg) {
-                Some(r) => map.insert(mut row.rules, reg, clone(r)),
-                None => {
-                    let _ = map.remove(mut row.rules, reg)
-                },
-            }
+            restore_state_reg(mut row.state, init_state, reg, ra_reg, fp_r)
         } else if lo6 == 0x07 {
-            // DW_CFA_undefined
             let (reg, next) = dwarf_info.read_leb128::[u64](b, pos)?
             pos = next
             if ra_sign_reg == Some(reg) {
-                row.ra_sign_bad = false
+                row.state.ra_sign_bad = false
             }
-            map.insert(mut row.rules, reg, Undefined)
+            set_state_reg(mut row.state, reg, ra_reg, fp_r, Undefined)
         } else if lo6 == 0x08 {
-            // DW_CFA_same_value
             let (reg, next) = dwarf_info.read_leb128::[u64](b, pos)?
             pos = next
             if ra_sign_reg == Some(reg) {
-                row.ra_sign_bad = false
+                row.state.ra_sign_bad = false
             }
-            map.insert(mut row.rules, reg, SameValue)
+            set_state_reg(mut row.state, reg, ra_reg, fp_r, SameValue)
         } else if lo6 == 0x09 {
-            // DW_CFA_register
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (src, p2) = dwarf_info.read_leb128::[u64](b, p1)?
             pos = p2
-            map.insert(mut row.rules, reg, Reg(src))
+            set_state_reg(mut row.state, reg, ra_reg, fp_r, Reg(src))
         } else if lo6 == 0x0a {
-            // DW_CFA_remember_state
-            list.push(mut state_stack, clone_row(row))
+            list.push(mut state_stack, row.state)
         } else if lo6 == 0x0b {
-            // DW_CFA_restore_state
             let Some(saved) = list.pop(mut state_stack) else {
                 return None
             }
-            let cur_start = row.row_start
-            row = take saved
-            row.row_start = cur_start
+            row.state = saved
         } else if lo6 == 0x0c {
-            // DW_CFA_def_cfa
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (off, p2) = dwarf_info.read_leb128::[u64](b, p1)?
             pos = p2
-            row.cfa = CfaRegOffset(reg, int.truncate(off))
+            row.state.cfa = CfaRegOffset(reg, int.truncate(off))
         } else if lo6 == 0x0d {
-            // DW_CFA_def_cfa_register
             let (reg, next) = dwarf_info.read_leb128::[u64](b, pos)?
             pos = next
-            match row.cfa {
+            match row.state.cfa {
                 CfaRegOffset(_, off) => {
-                    row.cfa = CfaRegOffset(reg, off)
+                    row.state.cfa = CfaRegOffset(reg, off)
                 },
                 CfaUnsupported => {
-                    row.cfa = CfaUnsupported
+                    row.state.cfa = CfaUnsupported
                 },
             }
         } else if lo6 == 0x0e {
-            // DW_CFA_def_cfa_offset
             let (off, next) = dwarf_info.read_leb128::[u64](b, pos)?
             pos = next
-            match row.cfa {
+            match row.state.cfa {
                 CfaRegOffset(reg, _) => {
-                    row.cfa = CfaRegOffset(reg, int.truncate(off))
+                    row.state.cfa = CfaRegOffset(reg, int.truncate(off))
                 },
                 CfaUnsupported => {
-                    row.cfa = CfaUnsupported
+                    row.state.cfa = CfaUnsupported
                 },
             }
         } else if lo6 == 0x0f {
-            // DW_CFA_def_cfa_expression
             let (elen, next) = dwarf_info.read_leb128::[u64](b, pos)?
             if next + elen > end {
                 return None
             }
             pos = next + elen
-            row.cfa = CfaUnsupported
+            row.state.cfa = CfaUnsupported
         } else if lo6 == 0x10 {
-            // DW_CFA_expression
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (elen, p2) = dwarf_info.read_leb128::[u64](b, p1)?
             if p2 + elen > end {
@@ -645,76 +707,81 @@ fn exec_cfi(
             }
             pos = p2 + elen
             if ra_sign_reg == Some(reg) {
-                row.ra_sign_bad = true
+                row.state.ra_sign_bad = true
             } else {
-                map.insert(mut row.rules, reg, Unsupported)
+                set_state_reg(mut row.state, reg, ra_reg, fp_r, Unsupported)
             }
         } else if lo6 == 0x11 {
-            // DW_CFA_offset_extended_sf
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (fact, p2) = dwarf_info.read_leb128::[i64](b, p1)?
             pos = p2
-            map.insert(mut row.rules, reg, Offset(int.wrapping_mul(fact, cie.data_align)))
+            set_state_reg(
+                mut row.state,
+                reg,
+                ra_reg,
+                fp_r,
+                Offset(int.wrapping_mul(fact, data_align)),
+            )
         } else if lo6 == 0x12 {
-            // DW_CFA_def_cfa_sf
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (fact, p2) = dwarf_info.read_leb128::[i64](b, p1)?
             pos = p2
-            row.cfa = CfaRegOffset(reg, int.wrapping_mul(fact, cie.data_align))
+            row.state.cfa = CfaRegOffset(reg, int.wrapping_mul(fact, data_align))
         } else if lo6 == 0x13 {
-            // DW_CFA_def_cfa_offset_sf
             let (fact, next) = dwarf_info.read_leb128::[i64](b, pos)?
             pos = next
-            match row.cfa {
+            match row.state.cfa {
                 CfaRegOffset(reg, _) => {
-                    row.cfa = CfaRegOffset(reg, int.wrapping_mul(fact, cie.data_align))
+                    row.state.cfa = CfaRegOffset(reg, int.wrapping_mul(fact, data_align))
                 },
                 CfaUnsupported => {
-                    row.cfa = CfaUnsupported
+                    row.state.cfa = CfaUnsupported
                 },
             }
         } else if lo6 == 0x14 {
-            // DW_CFA_val_offset
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (fact, p2) = dwarf_info.read_leb128::[u64](b, p1)?
             pos = p2
-            map.insert(
-                mut row.rules,
+            set_state_reg(
+                mut row.state,
                 reg,
-                ValOffset(int.wrapping_mul(int.truncate(fact), cie.data_align)),
+                ra_reg,
+                fp_r,
+                ValOffset(int.wrapping_mul(int.truncate(fact), data_align)),
             )
         } else if lo6 == 0x15 {
-            // DW_CFA_val_offset_sf
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (fact, p2) = dwarf_info.read_leb128::[i64](b, p1)?
             pos = p2
-            map.insert(mut row.rules, reg, ValOffset(int.wrapping_mul(fact, cie.data_align)))
+            set_state_reg(
+                mut row.state,
+                reg,
+                ra_reg,
+                fp_r,
+                ValOffset(int.wrapping_mul(fact, data_align)),
+            )
         } else if lo6 == 0x16 {
-            // DW_CFA_val_expression
             let (reg, p1) = dwarf_info.read_leb128::[u64](b, pos)?
             let (elen, p2) = dwarf_info.read_leb128::[u64](b, p1)?
             if p2 + elen > end {
                 return None
             }
             if ra_sign_reg == Some(reg) {
-                // Only DW_OP_lit0 (0x30) is accepted as unsigned RA_SIGN_STATE.
-                row.ra_sign_bad = !(elen == 1 && b[p2] == 0x30)
+                row.state.ra_sign_bad = !(elen == 1 && b[p2] == 0x30)
             } else {
-                map.insert(mut row.rules, reg, Unsupported)
+                set_state_reg(mut row.state, reg, ra_reg, fp_r, Unsupported)
             }
             pos = p2 + elen
         } else if lo6 == 0x2d {
-            // DW_CFA_AARCH64_negate_ra_state
-            row.ra_sign_bad = !row.ra_sign_bad
+            row.state.ra_sign_bad = !row.state.ra_sign_bad
         } else if lo6 == 0x2e {
-            // DW_CFA_GNU_args_size
             let (_, next) = dwarf_info.read_leb128::[u64](b, pos)?
             pos = next
         } else {
             return None
         }
     }
-    Some((loc, take row))
+    Some((loc, row))
 }
 
 fn eval_row_at(
@@ -722,31 +789,14 @@ fn eval_row_at(
     fde: Fde,
     cie: Cie,
     pc: u64,
+    fp_r: u64,
     ra_sign_reg: Option[u64],
 ) -> Option[CfiRow] {
-    let empty: Map[u64, RegRule] = map.new()
-    let init = CfiRow(
-        row_start: fde.initial_pc,
-        cfa: CfaUnsupported,
-        rules: map.new(),
-        ra_sign_bad: false,
+    let init_state = cie.init_state?
+    let init_row = CfiRow(
+        row_start: int.wrapping_add(fde.initial_pc, cie.init_row_delta),
+        state: init_state,
     )
-    let (
-        _,
-        after_cie,
-    ) = exec_cfi(
-        table.raw,
-        cie.init_start,
-        cie.init_end,
-        cie,
-        pc,
-        fde.initial_pc,
-        take init,
-        empty,
-        false,
-        ra_sign_reg,
-    )?
-    let init_rules = clone(after_cie.rules)
     let (
         _,
         final_row,
@@ -754,15 +804,160 @@ fn eval_row_at(
         table.raw,
         fde.inst_start,
         fde.inst_end,
-        cie,
+        cie.code_align,
+        cie.data_align,
+        cie.ra_reg,
+        fp_r,
         pc,
         fde.initial_pc,
-        take after_cie,
-        init_rules,
+        init_row,
+        init_state,
         true,
         ra_sign_reg,
     )?
-    Some(take final_row)
+    Some(final_row)
+}
+
+fn find_fde(table: FrameTable, pc: u64) -> Option[u64] noalloc {
+    let mut i = std.list.partition_point(table.fdes, pc, starts_by_pc)
+    while i > 0 {
+        i -= 1
+        let f = view table.fdes[i]
+        if f.max_end <= pc {
+            break
+        }
+        if pc >= f.initial_pc && pc - f.initial_pc < f.range_len {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn invalid_cached_rule() -> CachedRule noalloc {
+    CachedRule(
+        valid: false,
+        row_start: 0,
+        cfa: CfaUnsupported,
+        ra_reg: 0,
+        ra_rule: Unsupported,
+        fp_rule: Unsupported,
+        popped_fp_same_value: false,
+    )
+}
+
+fn compute_rule_at(table: FrameTable, arch: object.Arch, idx: u64, pc: u64) -> CachedRule {
+    let fde = view table.fdes[idx]
+    if fde.cie_idx >= list.len(table.cies) {
+        return invalid_cached_rule()
+    }
+    let cie = view table.cies[fde.cie_idx]
+    let (fp_r, sp_r, ra_r, _, ra_sign_reg) = arch_regs(arch)
+    let Some(row) = eval_row_at(table, fde, cie, pc, fp_r, ra_sign_reg) else {
+        return invalid_cached_rule()
+    }
+    if row.state.ra_sign_bad {
+        return invalid_cached_rule()
+    }
+    match row.state.ra_rule {
+        Unsupported => return invalid_cached_rule(),
+        _ => {},
+    }
+    match row.state.fp_rule {
+        Unsupported => return invalid_cached_rule(),
+        _ => {},
+    }
+    let CfaRegOffset(cfa_reg, cfa_off) = row.state.cfa else {
+        return invalid_cached_rule()
+    }
+    let mut popped_fp_same_value = false
+    if row.row_start == pc && cfa_reg == sp_r && cfa_off == 8 && cie.ra_reg == ra_r {
+        if let (Offset(-8), Offset(-16)) = (row.state.ra_rule, row.state.fp_rule) {
+            if let Some(pop_pc) = int.checked_sub(pc, 1) {
+                if let Some(prev) = eval_row_at(table, fde, cie, pop_pc, fp_r, ra_sign_reg) {
+                    if let CfaRegOffset(pr, 16) = prev.state.cfa {
+                        if pr == fp_r || pr == sp_r {
+                            if let Offset(-16) = prev.state.fp_rule {
+                                popped_fp_same_value = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CachedRule(
+        valid: true,
+        row_start: row.row_start,
+        cfa: row.state.cfa,
+        ra_reg: cie.ra_reg,
+        ra_rule: row.state.ra_rule,
+        fp_rule: row.state.fp_rule,
+        popped_fp_same_value: popped_fp_same_value,
+    )
+}
+
+fn apply_rule(
+    rule: CachedRule,
+    arch: object.Arch,
+    regs_opt: Option[Registers],
+    stack_base: u64,
+    stack: Bytes,
+    popped_fp: bool,
+) -> Step noalloc {
+    if !rule.valid {
+        return EvalError
+    }
+    let (fp_r, _, _, _, _) = arch_regs(arch)
+    let CfaRegOffset(cfa_reg, cfa_off) = rule.cfa else {
+        return EvalError
+    }
+    let ra_rule = rule.ra_rule
+    let mut bp_rule = rule.fp_rule
+    let Some(regs) = regs_opt else {
+        match ra_rule {
+            Undefined => return Root,
+            Offset(ra_off) => {
+                if cfa_reg == fp_r && cfa_off + ra_off == 8 {
+                    if let Offset(bp_off) = bp_rule {
+                        if cfa_off + bp_off == 0 {
+                            return FrameRecord
+                        }
+                    }
+                }
+                return Truncated
+            },
+            _ => return Truncated,
+        }
+    }
+    let Some(cfa_base) = get_reg(arch, regs, cfa_reg) else {
+        return EvalError
+    }
+    let Some(cfa) = object.add_signed(cfa_base, cfa_off) else {
+        return EvalError
+    }
+    if let Undefined = ra_rule {
+        return Root
+    }
+    if popped_fp && rule.popped_fp_same_value {
+        bp_rule = SameValue
+    }
+    let caller_pc = match eval_reg_rule(arch, rule.ra_reg, ra_rule, regs, stack_base, stack, cfa) {
+        Ok(Some(p)) => if p != 0 {
+            p
+        } else {
+            return EvalError
+        },
+        Ok(None) => return EvalError,
+        Error(st) => return st,
+    }
+    let fp_val = match eval_reg_rule(arch, fp_r, bp_rule, regs, stack_base, stack, cfa) {
+        Ok(v) => v,
+        Error(st) => return st,
+    }
+    if cfa < regs.sp || (cfa == regs.sp && caller_pc == regs.pc) {
+        return EvalError
+    }
+    Caller(Registers(pc: caller_pc, sp: cfa, fp: fp_val, link: Some(caller_pc), probe: None))
 }
 
 fn eval_reg_rule(
@@ -807,109 +1002,33 @@ fn step_table(
     stack: Bytes,
     popped_fp: bool,
 ) -> Option[Step] {
-    let mut fde_idx: Option[u64] = None
-    let mut i = std.list.partition_point(table.fdes, pc, starts_by_pc)
-    while i > 0 {
-        i -= 1
-        let f = view table.fdes[i]
-        if pc >= f.initial_pc && pc - f.initial_pc < f.range_len {
-            fde_idx = Some(i)
-            break
-        }
+    let idx = find_fde(table, pc)?
+    let rule = compute_rule_at(table, arch, idx, pc)
+    Some(apply_rule(rule, arch, regs_opt, stack_base, stack, popped_fp))
+}
+
+fn step_table_cached(
+    table: FrameTable,
+    table_id: u64,
+    mut cache: UnwindCache,
+    arch: object.Arch,
+    pc: u64,
+    regs_opt: Option[Registers],
+    stack_base: u64,
+    stack: Bytes,
+    popped_fp: bool,
+) -> Option[Step] {
+    let key = (table_id, pc)
+    if let Some(hit) = map.get(cache.rules, key) {
+        return Some(apply_rule(hit, arch, regs_opt, stack_base, stack, popped_fp))
     }
-    let idx = fde_idx?
-    let fde = view table.fdes[idx]
-    let Some(cie) = map.get(table.cies, fde.cie_offset) else {
-        return Some(EvalError)
+    let idx = find_fde(table, pc)?
+    let rule = compute_rule_at(table, arch, idx, pc)
+    if map.len(cache.rules) >= MAX_UNWIND_CACHE_ENTRIES {
+        cache.rules = map.new()
     }
-    let (fp_r, sp_r, ra_r, _, ra_sign_reg) = arch_regs(arch)
-    let Some(row) = eval_row_at(table, fde, cie, pc, ra_sign_reg) else {
-        return Some(EvalError)
-    }
-    if row.ra_sign_bad {
-        return Some(EvalError)
-    }
-    let default_ra = match arch {
-        object.Aarch64 => SameValue,
-        _ => Undefined,
-    }
-    let ra_rule = match map.get(row.rules, cie.ra_reg) {
-        Some(r) => clone(r),
-        None => default_ra,
-    }
-    let mut bp_rule = match map.get(row.rules, fp_r) {
-        Some(r) => clone(r),
-        None => SameValue,
-    }
-    match ra_rule {
-        Unsupported => return Some(EvalError),
-        _ => {},
-    }
-    match bp_rule {
-        Unsupported => return Some(EvalError),
-        _ => {},
-    }
-    let CfaRegOffset(cfa_reg, cfa_off) = row.cfa else {
-        return Some(EvalError)
-    }
-    let Some(regs) = regs_opt else {
-        match ra_rule {
-            Undefined => return Some(Root),
-            Offset(ra_off) => {
-                if cfa_reg == fp_r && cfa_off + ra_off == 8 {
-                    if let Offset(bp_off) = bp_rule {
-                        if cfa_off + bp_off == 0 {
-                            return Some(FrameRecord)
-                        }
-                    }
-                }
-                return Some(Truncated)
-            },
-            _ => return Some(Truncated),
-        }
-    }
-    let Some(cfa_base) = get_reg(arch, regs, cfa_reg) else {
-        return Some(EvalError)
-    }
-    let Some(cfa) = object.add_signed(cfa_base, cfa_off) else {
-        return Some(EvalError)
-    }
-    if let Undefined = ra_rule {
-        return Some(Root)
-    }
-    // Popped-FP epilogue fixup
-    if popped_fp && row.row_start == pc && cfa_reg == sp_r && cfa_off == 8 && cie.ra_reg == ra_r {
-        if let (Offset(-8), Offset(-16)) = (ra_rule, bp_rule) {
-            if let Some(pop_pc) = int.checked_sub(pc, 1) {
-                if let Some(prev) = eval_row_at(table, fde, cie, pop_pc, ra_sign_reg) {
-                    if let CfaRegOffset(pr, 16) = prev.cfa {
-                        if (pr == fp_r || pr == sp_r) {
-                            if let Some(Offset(-16)) = map.get(prev.rules, fp_r) {
-                                bp_rule = SameValue
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let caller_pc = match eval_reg_rule(arch, cie.ra_reg, ra_rule, regs, stack_base, stack, cfa) {
-        Ok(Some(p)) => if p != 0 {
-            p
-        } else {
-            return Some(EvalError)
-        },
-        Ok(None) => return Some(EvalError),
-        Error(st) => return Some(st),
-    }
-    let fp_val = match eval_reg_rule(arch, fp_r, bp_rule, regs, stack_base, stack, cfa) {
-        Ok(v) => v,
-        Error(st) => return Some(st),
-    }
-    if cfa < regs.sp || (cfa == regs.sp && caller_pc == regs.pc) {
-        return Some(EvalError)
-    }
-    Some(Caller(Registers(pc: caller_pc, sp: cfa, fp: fp_val, link: Some(caller_pc), probe: None)))
+    map.insert(mut cache.rules, key, rule)
+    Some(apply_rule(rule, arch, regs_opt, stack_base, stack, popped_fp))
 }
 
 // --- Mach-O arm64 __unwind_info compact unwind ---
@@ -1139,16 +1258,21 @@ fn frame_pointer_fallback(
 
 pub fn build_unwind_info(
     arch: object.Arch,
-    eh_sections: List[(u64, Bytes)],
-    debug_frame: Option[Bytes],
-    compact: Option[CompactUnwind],
+    take eh_sections: List[(u64, Bytes)],
+    take debug_frame: Option[Bytes],
+    take compact: Option[CompactUnwind],
     text_addr: u64,
     got_addr: u64,
 ) -> UnwindInfo {
-    let mut tables: List[FrameTable] = list.new()
+    let mut eh_in = take eh_sections
+    let mut eh_rev: List[(u64, Bytes)] = list.with_capacity(list.len(eh_in))
+    while let Some(item) = list.pop(mut eh_in) {
+        list.push(mut eh_rev, take item)
+    }
+    let mut tables: List[FrameTable] = list.with_capacity(list.len(eh_rev))
     let mut malformed = false
-    for (addr, data) in eh_sections {
-        match parse_frame_table(data, true, addr, text_addr, got_addr) {
+    while let Some((addr, take data)) = list.pop(mut eh_rev) {
+        match parse_frame_table(take data, arch, true, addr, text_addr, got_addr) {
             Ok(t) => {
                 list.push(mut tables, take t)
             },
@@ -1158,8 +1282,8 @@ pub fn build_unwind_info(
         }
     }
     let mut debug_tbl: Option[FrameTable] = None
-    if let Some(df) = debug_frame {
-        match parse_frame_table(df, false, 0, text_addr, got_addr) {
+    if let Some(take df) = take debug_frame {
+        match parse_frame_table(take df, arch, false, 0, text_addr, got_addr) {
             Ok(t) => {
                 debug_tbl = Some(take t)
             },
@@ -1172,7 +1296,7 @@ pub fn build_unwind_info(
         arch: arch,
         eh: take tables,
         debug: take debug_tbl,
-        compact: clone(compact),
+        compact: take compact,
         malformed: malformed,
     )
 }
@@ -1192,6 +1316,64 @@ pub fn step(
     }
     if let Some(t) = view info.debug {
         if let Some(st) = step_table(t, info.arch, pc, Some(regs), stack_base, stack, popped_fp) {
+            return st
+        }
+    }
+    if let Some(cu) = view info.compact {
+        if let Some(st) = step_compact(cu, pc, regs, stack_base, stack) {
+            return st
+        }
+    }
+    if info.malformed {
+        return EvalError
+    }
+    match frame_pointer_fallback(regs, stack_base, stack) {
+        Some(next) => FramePointerFallback(next),
+        None => MissingCfi,
+    }
+}
+
+pub fn step_cached(
+    info: UnwindInfo,
+    mut cache: UnwindCache,
+    pc: u64,
+    regs: Registers,
+    stack_base: u64,
+    stack: Bytes,
+    popped_fp: bool,
+) -> Step {
+    for i in 0u64 .. list.len(info.eh) {
+        if let Some(
+            st,
+        ) = step_table_cached(
+            info.eh[i],
+            i,
+            mut cache,
+            info.arch,
+            pc,
+            Some(regs),
+            stack_base,
+            stack,
+            popped_fp,
+        ) {
+            return st
+        }
+    }
+    if let Some(t) = view info.debug {
+        let tid = list.len(info.eh)
+        if let Some(
+            st,
+        ) = step_table_cached(
+            t,
+            tid,
+            mut cache,
+            info.arch,
+            pc,
+            Some(regs),
+            stack_base,
+            stack,
+            popped_fp,
+        ) {
             return st
         }
     }
@@ -1254,13 +1436,13 @@ pub fn after_frame_record(
 pub fn build_eh_only(arch: object.Arch, eh_addr: u64, eh_bytes: Bytes) -> UnwindInfo {
     let mut eh_secs: List[(u64, Bytes)] = list.new()
     list.push(mut eh_secs, (eh_addr, clone(eh_bytes)))
-    build_unwind_info(arch, eh_secs, None, None, 0, 0)
+    build_unwind_info(arch, take eh_secs, None, None, 0, 0)
 }
 
 pub fn build_compact_only(base: u64, section: Bytes) -> UnwindInfo {
     let eh_secs: List[(u64, Bytes)] = list.new()
     let cu = CompactUnwind(base: base, section: clone(section))
-    build_unwind_info(object.Aarch64, eh_secs, None, Some(take cu), 0, 0)
+    build_unwind_info(object.Aarch64, take eh_secs, None, Some(take cu), 0, 0)
 }
 
 pub fn frame_record_step(info: UnwindInfo, pc: u64) -> Step {
@@ -1271,6 +1453,23 @@ pub fn frame_record_step(info: UnwindInfo, pc: u64) -> Step {
     }
     if let Some(t) = view info.debug {
         if let Some(st) = step_table(t, info.arch, pc, None, 0, b"", false) {
+            return st
+        }
+    }
+    Truncated
+}
+
+pub fn frame_record_step_cached(info: UnwindInfo, mut cache: UnwindCache, pc: u64) -> Step {
+    for i in 0u64 .. list.len(info.eh) {
+        if let Some(
+            st,
+        ) = step_table_cached(info.eh[i], i, mut cache, info.arch, pc, None, 0, b"", false) {
+            return st
+        }
+    }
+    if let Some(t) = view info.debug {
+        let tid = list.len(info.eh)
+        if let Some(st) = step_table_cached(t, tid, mut cache, info.arch, pc, None, 0, b"", false) {
             return st
         }
     }

@@ -4,17 +4,38 @@
 
 const FIXED_LIT_LENS_END: u64 = 288
 
+const FAST_BITS: u64 = 9
+
+const FAST_SIZE: u64 = 512
+
+const FAST_MASK: u64 = 511
+
+const ADLER_BASE: u64 = 65521
+
+const ADLER_NMAX: u64 = 5552
+
 type HuffTable {
+    fast: List[u32],
     counts: List[u64],
+    first_code: List[u64],
+    first_index: List[u64],
     symbols: List[u64],
     max_bits: u64,
 }
 
+fn reverse_bits(code: u64, len: u64) -> u64 noalloc {
+    let mut rev = 0u64
+    let mut c = code
+    for _ in 0u64 .. len {
+        rev = (rev << 1) | (c & 1)
+        c = c >> 1
+    }
+    rev
+}
+
 fn build_huffman(lengths: List[u64], count: u64) -> Result[HuffTable, String] {
     let mut counts: List[u64] = list.with_capacity(16)
-    for _ in 0u64 .. 16 {
-        list.push(mut counts, 0u64)
-    }
+    list.fill(mut counts, 16, 0u64)
     let mut max_bits = 0u64
     for i in 0u64 .. count {
         let l = lengths[i]
@@ -35,19 +56,24 @@ fn build_huffman(lengths: List[u64], count: u64) -> Result[HuffTable, String] {
             return Error("oversubscribed deflate huffman table")
         }
     }
+    let mut first_code: List[u64] = list.with_capacity(16)
+    let mut first_index: List[u64] = list.with_capacity(16)
     let mut offsets: List[u64] = list.with_capacity(16)
-    for _ in 0u64 .. 16 {
-        list.push(mut offsets, 0u64)
-    }
+    list.fill(mut first_code, 16, 0u64)
+    list.fill(mut first_index, 16, 0u64)
+    list.fill(mut offsets, 16, 0u64)
+    let mut code = 0u64
     let mut total = 0u64
     for bits in 1u64 .. 16 {
+        first_code[bits] = code
+        first_index[bits] = total
         offsets[bits] = total
-        total += counts[bits]
+        let c = counts[bits]
+        total += c
+        code = (code + c) << 1
     }
     let mut symbols: List[u64] = list.with_capacity(total)
-    for _ in 0u64 .. total {
-        list.push(mut symbols, 0u64)
-    }
+    list.fill(mut symbols, total, 0u64)
     for sym in 0u64 .. count {
         let l = lengths[sym]
         if l > 0 {
@@ -56,7 +82,33 @@ fn build_huffman(lengths: List[u64], count: u64) -> Result[HuffTable, String] {
             offsets[l] = idx + 1
         }
     }
-    Ok(HuffTable(counts: take counts, symbols: take symbols, max_bits: max_bits))
+    let mut fast: List[u32] = list.with_capacity(FAST_SIZE)
+    list.fill(mut fast, FAST_SIZE, 0u32)
+    let limit = order.min(max_bits, FAST_BITS)
+    for bits in 1u64 .. (limit + 1) {
+        let cnt = counts[bits]
+        let base_code = first_code[bits]
+        let base_idx = first_index[bits]
+        let step = 1u64 << bits
+        for j in 0u64 .. cnt {
+            let sym = symbols[base_idx + j]
+            let rev = reverse_bits(base_code + j, bits)
+            let entry: u32 = int.truncate((sym << 4) | bits)
+            let mut slot = rev
+            while slot < FAST_SIZE {
+                fast[slot] = entry
+                slot += step
+            }
+        }
+    }
+    Ok(HuffTable(
+        fast: take fast,
+        counts: take counts,
+        first_code: take first_code,
+        first_index: take first_index,
+        symbols: take symbols,
+        max_bits: max_bits,
+    ))
 }
 
 type BitReader {
@@ -76,7 +128,11 @@ fn read_bits(src: Bytes, mut br: BitReader, n: u64) -> Result[u64, String] noall
         br.bit_buf = br.bit_buf | (b << br.bit_cnt)
         br.bit_cnt += 8
     }
-    let mask = if n == 0 { 0u64 } else { (1u64 << n) - 1 }
+    let mask = if n == 0 {
+        0u64
+    } else {
+        (1u64 << n) - 1
+    }
     let val = br.bit_buf & mask
     br.bit_buf = br.bit_buf >> n
     br.bit_cnt -= n
@@ -90,18 +146,42 @@ fn align_byte(mut br: BitReader) noalloc {
 }
 
 fn decode_sym(src: Bytes, mut br: BitReader, tbl: HuffTable) -> Result[u64, String] noalloc {
+    if br.bit_cnt < FAST_BITS {
+        let src_len = list.len(src)
+        while br.bit_cnt <= 48 && br.byte_pos < src_len {
+            let b: u64 = int.widen(src[br.byte_pos])
+            br.byte_pos += 1
+            br.bit_buf = br.bit_buf | (b << br.bit_cnt)
+            br.bit_cnt += 8
+        }
+    }
+    let entry = tbl.fast[br.bit_buf & FAST_MASK]
+    if entry != 0 {
+        let elen: u64 = int.widen(entry & 0xf)
+        if br.bit_cnt < elen {
+            return Error("truncated deflate bitstream")
+        }
+        br.bit_buf = br.bit_buf >> elen
+        br.bit_cnt -= elen
+        return Ok(int.widen(entry >> 4))
+    }
+    if tbl.max_bits <= FAST_BITS {
+        if br.bit_cnt < tbl.max_bits {
+            return Error("truncated deflate bitstream")
+        }
+        return Error("invalid deflate huffman code")
+    }
     let mut code = 0u64
-    let mut first = 0u64
-    let mut index = 0u64
     for len in 1u64 .. (tbl.max_bits + 1) {
         let bit = read_bits(src, mut br, 1)?
         code = (code << 1) | bit
-        let cnt = tbl.counts[len]
-        if code >= first && (code - first) < cnt {
-            return Ok(tbl.symbols[index + (code - first)])
+        if len > FAST_BITS {
+            let first = tbl.first_code[len]
+            let cnt = tbl.counts[len]
+            if code >= first && (code - first) < cnt {
+                return Ok(tbl.symbols[tbl.first_index[len] + (code - first)])
+            }
         }
-        index += cnt
-        first = (first + cnt) << 1
     }
     Error("invalid deflate huffman code")
 }
@@ -132,13 +212,34 @@ fn fixed_dist_table() -> Result[HuffTable, String] {
 
 fn len_base_and_extra(sym: u64) -> Option[(u64, u64)] noalloc {
     match sym {
-        257 => Some((3, 0)), 258 => Some((4, 0)), 259 => Some((5, 0)), 260 => Some((6, 0)),
-        261 => Some((7, 0)), 262 => Some((8, 0)), 263 => Some((9, 0)), 264 => Some((10, 0)),
-        265 => Some((11, 1)), 266 => Some((13, 1)), 267 => Some((15, 1)), 268 => Some((17, 1)),
-        269 => Some((19, 2)), 270 => Some((23, 2)), 271 => Some((27, 2)), 272 => Some((31, 2)),
-        273 => Some((35, 3)), 274 => Some((43, 3)), 275 => Some((51, 3)), 276 => Some((59, 3)),
-        277 => Some((67, 4)), 278 => Some((83, 4)), 279 => Some((99, 4)), 280 => Some((115, 4)),
-        281 => Some((131, 5)), 282 => Some((163, 5)), 283 => Some((195, 5)), 284 => Some((227, 5)),
+        257 => Some((3, 0)),
+        258 => Some((4, 0)),
+        259 => Some((5, 0)),
+        260 => Some((6, 0)),
+        261 => Some((7, 0)),
+        262 => Some((8, 0)),
+        263 => Some((9, 0)),
+        264 => Some((10, 0)),
+        265 => Some((11, 1)),
+        266 => Some((13, 1)),
+        267 => Some((15, 1)),
+        268 => Some((17, 1)),
+        269 => Some((19, 2)),
+        270 => Some((23, 2)),
+        271 => Some((27, 2)),
+        272 => Some((31, 2)),
+        273 => Some((35, 3)),
+        274 => Some((43, 3)),
+        275 => Some((51, 3)),
+        276 => Some((59, 3)),
+        277 => Some((67, 4)),
+        278 => Some((83, 4)),
+        279 => Some((99, 4)),
+        280 => Some((115, 4)),
+        281 => Some((131, 5)),
+        282 => Some((163, 5)),
+        283 => Some((195, 5)),
+        284 => Some((227, 5)),
         285 => Some((258, 0)),
         _ => None,
     }
@@ -146,14 +247,36 @@ fn len_base_and_extra(sym: u64) -> Option[(u64, u64)] noalloc {
 
 fn dist_base_and_extra(sym: u64) -> Option[(u64, u64)] noalloc {
     match sym {
-        0 => Some((1, 0)), 1 => Some((2, 0)), 2 => Some((3, 0)), 3 => Some((4, 0)),
-        4 => Some((5, 1)), 5 => Some((7, 1)), 6 => Some((9, 2)), 7 => Some((13, 2)),
-        8 => Some((17, 3)), 9 => Some((25, 3)), 10 => Some((33, 4)), 11 => Some((49, 4)),
-        12 => Some((65, 5)), 13 => Some((97, 5)), 14 => Some((129, 6)), 15 => Some((193, 6)),
-        16 => Some((257, 7)), 17 => Some((385, 7)), 18 => Some((513, 8)), 19 => Some((769, 8)),
-        20 => Some((1025, 9)), 21 => Some((1537, 9)), 22 => Some((2049, 10)), 23 => Some((3073, 10)),
-        24 => Some((4097, 11)), 25 => Some((6145, 11)), 26 => Some((8193, 12)), 27 => Some((12289, 12)),
-        28 => Some((16385, 13)), 29 => Some((24577, 13)),
+        0 => Some((1, 0)),
+        1 => Some((2, 0)),
+        2 => Some((3, 0)),
+        3 => Some((4, 0)),
+        4 => Some((5, 1)),
+        5 => Some((7, 1)),
+        6 => Some((9, 2)),
+        7 => Some((13, 2)),
+        8 => Some((17, 3)),
+        9 => Some((25, 3)),
+        10 => Some((33, 4)),
+        11 => Some((49, 4)),
+        12 => Some((65, 5)),
+        13 => Some((97, 5)),
+        14 => Some((129, 6)),
+        15 => Some((193, 6)),
+        16 => Some((257, 7)),
+        17 => Some((385, 7)),
+        18 => Some((513, 8)),
+        19 => Some((769, 8)),
+        20 => Some((1025, 9)),
+        21 => Some((1537, 9)),
+        22 => Some((2049, 10)),
+        23 => Some((3073, 10)),
+        24 => Some((4097, 11)),
+        25 => Some((6145, 11)),
+        26 => Some((8193, 12)),
+        27 => Some((12289, 12)),
+        28 => Some((16385, 13)),
+        29 => Some((24577, 13)),
         _ => None,
     }
 }
@@ -187,19 +310,25 @@ fn decode_dynamic_tables(src: Bytes, mut br: BitReader) -> Result[(HuffTable, Hu
             let prev = lens[list.len(lens) - 1]
             let rep = read_bits(src, mut br, 2)? + 3
             for _ in 0u64 .. rep {
-                if list.len(lens) >= total { return Error("deflate code lengths overflow") }
+                if list.len(lens) >= total {
+                    return Error("deflate code lengths overflow")
+                }
                 list.push(mut lens, prev)
             }
         } else if sym == 17 {
             let rep = read_bits(src, mut br, 3)? + 3
             for _ in 0u64 .. rep {
-                if list.len(lens) >= total { return Error("deflate code lengths overflow") }
+                if list.len(lens) >= total {
+                    return Error("deflate code lengths overflow")
+                }
                 list.push(mut lens, 0u64)
             }
         } else if sym == 18 {
             let rep = read_bits(src, mut br, 7)? + 11
             for _ in 0u64 .. rep {
-                if list.len(lens) >= total { return Error("deflate code lengths overflow") }
+                if list.len(lens) >= total {
+                    return Error("deflate code lengths overflow")
+                }
                 list.push(mut lens, 0u64)
             }
         } else {
@@ -222,10 +351,17 @@ fn decode_dynamic_tables(src: Bytes, mut br: BitReader) -> Result[(HuffTable, Hu
 fn adler32(data: Bytes) -> u64 noalloc {
     let mut s1 = 1u64
     let mut s2 = 0u64
-    for i in 0u64 .. list.len(data) {
-        let b: u64 = int.widen(data[i])
-        s1 = (s1 + b) % 65521
-        s2 = (s2 + s1) % 65521
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let end = order.min(i + ADLER_NMAX, n)
+        while i < end {
+            s1 += int.widen(data[i])
+            s2 += s1
+            i += 1
+        }
+        s1 = s1 % ADLER_BASE
+        s2 = s2 % ADLER_BASE
     }
     (s2 << 16) | s1
 }
@@ -279,9 +415,7 @@ pub fn decode(mut out: Bytes, src: Bytes, max_output: u64) -> Result[(), String]
             if (list.len(out) - start_len) + len > max_output {
                 return Error("zlib output exceeds expected size")
             }
-            for i in 0u64 .. len {
-                list.push(mut out, src[br.byte_pos + i])
-            }
+            list.append(mut out, list.slice(src, br.byte_pos, br.byte_pos + len))
             br.byte_pos += len
         } else if btype == 1 || btype == 2 {
             let (lit_tbl, dist_tbl) = if btype == 1 {
@@ -316,9 +450,18 @@ pub fn decode(mut out: Bytes, src: Bytes, max_output: u64) -> Result[(), String]
                     if produced + length > max_output {
                         return Error("zlib output exceeds expected size")
                     }
-                    for _ in 0u64 .. length {
-                        let copy_idx = list.len(out) - dist
-                        list.push(mut out, out[copy_idx])
+                    let dst = list.len(out)
+                    let copy_src = dst - dist
+                    if dist == 1 {
+                        list.fill(mut out, length, out[copy_src])
+                    } else {
+                        list.fill(mut out, length, 0u8)
+                        let mut copied = 0u64
+                        while copied < length {
+                            let chunk = order.min(dist + copied, length - copied)
+                            list.copy_within(mut out, copy_src, dst + copied, chunk)
+                            copied += chunk
+                        }
                     }
                 }
             }

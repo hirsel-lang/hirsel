@@ -15,6 +15,8 @@ pub type LineRow {
 pub type LineSequence {
     low_pc: u64,
     high_pc: u64,
+    max_high_pc: u64,
+    orig_idx: u64,
     rows: List[LineRow],
 }
 
@@ -23,6 +25,7 @@ pub type LineProgram {
     comp_dir: String,
     dirs: List[String],
     files: List[LineFile],
+    resolved_paths: List[String],
     sequences: List[LineSequence],
 }
 
@@ -33,7 +36,6 @@ pub type Location {
 }
 
 pub fn file_path(prog: LineProgram, index: u64) -> Option[String] {
-    // DWARF v2-v4 uses 1-based file indices; DWARF v5 uses 0-based file indices.
     let slot = if prog.version >= 5 {
         index
     } else {
@@ -42,23 +44,10 @@ pub fn file_path(prog: LineProgram, index: u64) -> Option[String] {
         }
         index - 1
     }
-    if slot >= list.len(prog.files) {
+    if slot >= list.len(prog.resolved_paths) {
         return None
     }
-    let f = view prog.files[slot]
-    let mut dir = string.new()
-    if prog.version >= 5 {
-        if f.dir_index < list.len(prog.dirs) && !string.is_empty(prog.dirs[f.dir_index]) {
-            std.host_path.join(mut dir, prog.comp_dir, prog.dirs[f.dir_index])
-        }
-    } else if f.dir_index != 0 && f.dir_index - 1 < list.len(prog.dirs) {
-        std.host_path.join(mut dir, prog.comp_dir, prog.dirs[f.dir_index - 1])
-    } else {
-        string.push(mut dir, prog.comp_dir)
-    }
-    let mut path = string.new()
-    std.host_path.join(mut path, dir, f.name)
-    Some(take path)
+    Some(clone(prog.resolved_paths[slot]))
 }
 
 fn read_v5_form_string(
@@ -481,9 +470,16 @@ pub fn parse_unit(
             if sub_op == 1 {
                 // DW_LNE_end_sequence
                 if in_seq && !list.is_empty(cur_rows) && addr >= seq_low {
+                    let orig_idx = list.len(sequences)
                     list.push(
                         mut sequences,
-                        LineSequence(low_pc: seq_low, high_pc: addr, rows: take cur_rows),
+                        LineSequence(
+                            low_pc: seq_low,
+                            high_pc: addr,
+                            max_high_pc: addr,
+                            orig_idx: orig_idx,
+                            rows: take cur_rows,
+                        ),
                     )
                 }
                 cur_rows = list.new()
@@ -619,18 +615,63 @@ pub fn parse_unit(
         }
     }
 
+    std.list.sort_stable(
+        mut sequences,
+        scoped fn(a: LineSequence, b: LineSequence) -> Order {
+            std.order.then(order.compare(a.low_pc, b.low_pc), order.compare(a.orig_idx, b.orig_idx))
+        },
+    )
+    let mut running_max = 0u64
+    for i in 0u64 .. list.len(sequences) {
+        if sequences[i].high_pc > running_max {
+            running_max = sequences[i].high_pc
+        }
+        sequences[i].max_high_pc = running_max
+    }
+    let mut resolved_paths: List[String] = list.with_capacity(list.len(files))
+    for i in 0u64 .. list.len(files) {
+        let f = view files[i]
+        let mut dir = string.new()
+        if version >= 5 {
+            if f.dir_index < list.len(dirs) && !string.is_empty(dirs[f.dir_index]) {
+                std.host_path.join(mut dir, comp_dir, dirs[f.dir_index])
+            }
+        } else if f.dir_index != 0 && f.dir_index - 1 < list.len(dirs) {
+            std.host_path.join(mut dir, comp_dir, dirs[f.dir_index - 1])
+        } else {
+            string.push(mut dir, comp_dir)
+        }
+        let mut path = string.new()
+        std.host_path.join(mut path, dir, f.name)
+        list.push(mut resolved_paths, take path)
+    }
+
     Some(LineProgram(
         version: version,
         comp_dir: clone(comp_dir),
         dirs: take dirs,
         files: take files,
+        resolved_paths: take resolved_paths,
         sequences: take sequences,
     ))
 }
 
+fn seq_starts_at_or_before(seq: LineSequence, pc: u64) -> bool noalloc {
+    seq.low_pc <= pc
+}
+
 pub fn lookup(prog: LineProgram, pc: u64) -> Option[Location] {
-    // Find the sequence containing pc in [low_pc, high_pc)
-    for seq in prog.sequences {
+    let mut i = std.list.partition_point(prog.sequences, pc, seq_starts_at_or_before)
+    let mut best_seq = 0u64
+    let mut best_row = 0u64
+    let mut best_orig = int.U64_MAX
+    let mut found = false
+    while i > 0 {
+        i -= 1
+        let seq = view prog.sequences[i]
+        if seq.max_high_pc <= pc {
+            break
+        }
         if pc < seq.low_pc || pc >= seq.high_pc {
             continue
         }
@@ -638,24 +679,32 @@ pub fn lookup(prog: LineProgram, pc: u64) -> Option[Location] {
         if lo == 0 {
             continue
         }
-        let row = view seq.rows[lo - 1]
-        let file = match file_path(prog, row.file) {
-            Some(p) => p,
-            None => "",
+        if !found || seq.orig_idx < best_orig {
+            found = true
+            best_seq = i
+            best_row = lo - 1
+            best_orig = seq.orig_idx
         }
-        let line = if row.line == 0 {
-            None
-        } else {
-            Some(row.line)
-        }
-        let col = if row.col == 0 {
-            None
-        } else {
-            Some(row.col)
-        }
-        return Some(Location(file: take file, line: line, col: col))
     }
-    None
+    if !found {
+        return None
+    }
+    let row = view prog.sequences[best_seq].rows[best_row]
+    let file = match file_path(prog, row.file) {
+        Some(p) => p,
+        None => "",
+    }
+    let line = if row.line == 0 {
+        None
+    } else {
+        Some(row.line)
+    }
+    let col = if row.col == 0 {
+        None
+    } else {
+        Some(row.col)
+    }
+    Some(Location(file: take file, line: line, col: col))
 }
 
 fn row_at_or_before(row: LineRow, pc: u64) -> bool noalloc {

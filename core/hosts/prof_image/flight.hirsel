@@ -28,18 +28,37 @@ fn optional(doc: std.json.Json, key: String) -> Result[Option[u64], String] {
     Ok(None)
 }
 
+type ActiveIndex {
+    armed: Map[(u64, u64), u64],
+    events: Map[(u64, u64, u64), u64],
+}
+
+fn new_active_index() -> ActiveIndex {
+    ActiveIndex(armed: map.new(), events: map.new())
+}
+
+fn is_common_key(k: String) -> bool noalloc {
+    k == "op" || k == "session" || k == "source" || k == "pid" || k == "window" || k == "sequence"
+}
+
+fn is_valid_kind(kind: String) -> bool noalloc {
+    kind == "frame"
+        || kind == "input"
+        || kind == "layout"
+        || kind == "paint"
+        || kind == "gpu"
+        || kind == "work"
+        || kind == "wait"
+}
+
 fn only(doc: std.json.Json, allowed: List[String]) -> Result[(), String] {
     let Obj(ms) = doc else {
         return Error("invalid event request")
     }
-    let mut keys: List[String] = []
+    let mut keys: List[String] = list.with_capacity(seq.len(ms))
     for m in ms {
         let k = text.as_string(m.key)
-        if list.contains(keys, k)
-            || !(
-                list.contains(allowed, k)
-                    || list.contains(["op", "session", "source", "pid", "window", "sequence"], k)
-            ) {
+        if !(is_common_key(k) || list.contains(allowed, k)) || list.contains(keys, k) {
             return Error("invalid event request")
         }
         list.push(mut keys, clone(k))
@@ -47,9 +66,48 @@ fn only(doc: std.json.Json, allowed: List[String]) -> Result[(), String] {
     Ok(())
 }
 
-pub fn apply_event(
+fn find_event_index(
+    fl: prof_rolling.FlightData,
+    source: u64,
+    window: u64,
+    sequence: u64,
+    hint: Option[u64],
+) -> Option[u64] noalloc {
+    let n = list.len(fl.events)
+    if n == 0 {
+        return None
+    }
+    if let Some(h) = hint {
+        let mut i = if h < n {
+            h
+        } else {
+            n - 1
+        }
+        loop {
+            let ev = view fl.events[i]
+            if ev.source == source && ev.window == window && ev.sequence == sequence {
+                return Some(i)
+            }
+            if i == 0 {
+                break
+            }
+            i -= 1
+        }
+        return None
+    }
+    for i in 0u64 .. n {
+        let ev = view fl.events[i]
+        if ev.source == source && ev.window == window && ev.sequence == sequence {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn apply_event_inner(
     mut fl: prof_rolling.FlightData,
     mut p: Producer,
+    mut idx_opt: Option[ActiveIndex],
     source: u64,
     reporter: u64,
     start: u64,
@@ -67,10 +125,17 @@ pub fn apply_event(
         if seq.len(ms) != 2 || integer(doc, "version")? != 1 || p.source == source {
             return Error("unsupported or repeated hello")
         }
-        // The connection that had this slot has closed, so nothing can end its spans.
-        for i in 0u64 .. list.len(fl.events) {
-            if fl.events[i].source == p.source {
-                fl.alarms[i] = None
+        if p.source != 0 {
+            let old_source = p.source
+            for i in 0u64 .. list.len(fl.events) {
+                if fl.events[i].source == old_source {
+                    fl.alarms[i] = None
+                }
+            }
+            if let Some(mut idx) = idx_opt {
+                for (w, _) in p.windows {
+                    let _ = map.remove(mut idx.armed, (old_source, w))
+                }
             }
         }
         p.source = source
@@ -147,7 +212,7 @@ pub fn apply_event(
             }
             clipped = flag
         }
-        if !list.contains(["frame", "input", "layout", "paint", "gpu", "work", "wait"], kind)
+        if !is_valid_kind(kind)
             || at < start
             || at > now
             || born == 0
@@ -195,86 +260,147 @@ pub fn apply_event(
             reporter_pid: int.truncate(reporter),
         )
         let mut oldest: Option[u64] = None
-        for i in 0u64 .. list.len(fl.events) {
-            if option.is_none(fl.alarms[i]) {
-                if option.is_none(oldest) {
-                    oldest = Some(i)
-                }
-            } else if fl.events[i].source == source && fl.events[i].window == window {
+        if let Some(idx) = view idx_opt {
+            if map.contains(idx.armed, (source, window)) {
                 return Error("threshold already armed for window")
+            }
+            if list.len(fl.events) == 1024 {
+                for i in 0u64 .. list.len(fl.events) {
+                    if option.is_none(fl.alarms[i]) {
+                        oldest = Some(i)
+                        break
+                    }
+                }
+            }
+        } else {
+            for i in 0u64 .. list.len(fl.events) {
+                if option.is_none(fl.alarms[i]) {
+                    if option.is_none(oldest) {
+                        oldest = Some(i)
+                    }
+                } else if fl.events[i].source == source && fl.events[i].window == window {
+                    return Error("threshold already armed for window")
+                }
             }
         }
         if list.len(fl.events) == 1024 {
             let Some(i) = oldest else {
                 return Error("every recent event has an alarm")
             }
+            if let Some(mut idx) = idx_opt {
+                let evicted_key = (fl.events[i].source, fl.events[i].window, fl.events[i].sequence)
+                let _ = map.remove(mut idx.events, evicted_key)
+            }
             let _ = list.remove(mut fl.events, i)
             let _ = list.remove(mut fl.alarms, i)
             fl.evicted += 1
         }
         map.insert(mut p.windows, window, sequence)
+        let new_pos = list.len(fl.events)
         list.push(mut fl.events, take row)
         list.push(mut fl.alarms, threshold)
+        if let Some(mut idx) = idx_opt {
+            map.insert(mut idx.events, (source, window, sequence), new_pos)
+            if option.is_some(threshold) {
+                map.insert(mut idx.armed, (source, window), sequence)
+            }
+        }
         return Ok("{\"ok\":true}")
     }
-    for i in 0u64 .. list.len(fl.events) {
-        let row = clone(fl.events[i])
-        if row.source != source || row.window != window || row.sequence != sequence {
-            continue
+    let mut hint: Option[u64] = None
+    let mut has_idx = false
+    if let Some(idx) = view idx_opt {
+        has_idx = true
+        if let Some(h) = map.get(idx.events, (source, window, sequence)) {
+            let hv: u64 = h
+            hint = Some(hv)
         }
-        if op == "end" {
-            only(doc, ["end_ns", "submitted_ns"])?
-            let end = integer(doc, "end_ns")?
-            let submitted = optional(doc, "submitted_ns")?
-            if option.is_some(row.end_ns) || end < row.start_ns || end > now {
-                return Error("invalid or duplicate end")
+    }
+    let found = if has_idx {
+        match hint {
+            Some(h) => find_event_index(fl, source, window, sequence, Some(h)),
+            None => None,
+        }
+    } else {
+        find_event_index(fl, source, window, sequence, None)
+    }
+    let Some(i) = found else {
+        fl.late += 1
+        return Error("event unknown or evicted")
+    }
+    if let Some(mut idx) = idx_opt {
+        if hint != Some(i) {
+            map.insert(mut idx.events, (source, window, sequence), i)
+        }
+    }
+    if op == "end" {
+        only(doc, ["end_ns", "submitted_ns"])?
+        let end = integer(doc, "end_ns")?
+        let submitted = optional(doc, "submitted_ns")?
+        let start_ns = fl.events[i].start_ns
+        if option.is_some(fl.events[i].end_ns) || end < start_ns || end > now {
+            return Error("invalid or duplicate end")
+        }
+        if let Some(t) = submitted {
+            if fl.events[i].kind != "frame" || t < start_ns || t > end {
+                return Error("invalid submission")
             }
-            if let Some(t) = submitted {
-                if row.kind != "frame" || t < row.start_ns || t > end {
-                    return Error("invalid submission")
-                }
-            } else {
-                fl.events[i].presentation = "unavailable"
-            }
-            fl.events[i].end_ns = Some(end)
-            fl.events[i].submitted_ns = submitted
-            let alarm = fl.alarms[i]
-            fl.alarms[i] = None
-            if let Some(ns) = alarm {
-                if end - row.start_ns >= ns {
-                    return Ok("{\"cut\":2,\"ok\":true}")
-                }
-            }
-        } else if op == "present" {
-            only(doc, ["presentation", "presented_ns", "callback_ns"])?
-            let Some(sub) = row.submitted_ns else {
-                return Error("no frame submission")
-            }
-            let cb = integer(doc, "callback_ns")?
-            if option.is_some(row.callback_ns) || cb < sub || cb > now {
-                return Error("invalid or duplicate callback")
-            }
-            let Some(state) = std.json.as_text(field(doc, "presentation")?) else {
-                return Error("invalid presentation")
-            }
-            let presented = optional(doc, "presented_ns")?
-            if let Some(t) = presented {
-                if state != "presented" || t == 0 || t < sub || t > cb {
-                    return Error("invalid presentation evidence")
-                }
-            } else if state != "missing" && state != "unavailable" {
-                return Error("missing presentation evidence")
-            }
-            fl.events[i].presentation = clone(state)
-            fl.events[i].presented_ns = presented
-            fl.events[i].callback_ns = Some(cb)
         } else {
-            return Error("invalid event request")
+            fl.events[i].presentation = "unavailable"
         }
-        return Ok("{\"ok\":true}")
+        fl.events[i].end_ns = Some(end)
+        fl.events[i].submitted_ns = submitted
+        let alarm = fl.alarms[i]
+        fl.alarms[i] = None
+        if let Some(ns) = alarm {
+            if let Some(mut idx) = idx_opt {
+                let _ = map.remove(mut idx.armed, (source, window))
+            }
+            if end - start_ns >= ns {
+                return Ok("{\"cut\":2,\"ok\":true}")
+            }
+        }
+    } else if op == "present" {
+        only(doc, ["presentation", "presented_ns", "callback_ns"])?
+        let Some(sub) = fl.events[i].submitted_ns else {
+            return Error("no frame submission")
+        }
+        let cb = integer(doc, "callback_ns")?
+        if option.is_some(fl.events[i].callback_ns) || cb < sub || cb > now {
+            return Error("invalid or duplicate callback")
+        }
+        let Some(state) = std.json.as_text(field(doc, "presentation")?) else {
+            return Error("invalid presentation")
+        }
+        let presented = optional(doc, "presented_ns")?
+        if let Some(t) = presented {
+            if state != "presented" || t == 0 || t < sub || t > cb {
+                return Error("invalid presentation evidence")
+            }
+        } else if state != "missing" && state != "unavailable" {
+            return Error("missing presentation evidence")
+        }
+        fl.events[i].presentation = clone(state)
+        fl.events[i].presented_ns = presented
+        fl.events[i].callback_ns = Some(cb)
+    } else {
+        return Error("invalid event request")
     }
-    fl.late += 1
-    Error("event unknown or evicted")
+    Ok("{\"ok\":true}")
+}
+
+pub fn apply_event(
+    mut fl: prof_rolling.FlightData,
+    mut p: Producer,
+    source: u64,
+    reporter: u64,
+    start: u64,
+    now: u64,
+    rolling: bool,
+    doc: std.json.Json,
+) -> Result[String, String] {
+    let mut no_idx: Option[ActiveIndex] = None
+    apply_event_inner(mut fl, mut p, mut no_idx, source, reporter, start, now, rolling, doc)
 }
 
 pub fn flight_bytes(fl: prof_rolling.FlightData) -> Bytes {
@@ -324,6 +450,7 @@ pub fn flight_worker(input: Stdin, out: Stdout) -> Result[(), String] waits {
     let rolling = std.cursor.take_le::[u64](mut c) ?=> |_| "missing mode"
     let id = string.slice(std.digest.sha256_hex(init), 0, 32)
     let mut fl = new_flight(id, pid, start)
+    let mut active_idx: Option[ActiveIndex] = Some(new_active_index())
     let mut slots: List[Producer] = []
     for _ in 0u64 .. 16 {
         list.push(mut slots, Producer(source: 0, windows: map.new()))
@@ -363,9 +490,10 @@ pub fn flight_worker(input: Stdin, out: Stdout) -> Result[(), String] waits {
         if let Ok(s) = string.from_utf8(take line) {
             region heap {
                 if let Ok(doc) = std.json.parse(heap, s) {
-                    match apply_event(
+                    match apply_event_inner(
                         mut fl,
                         mut slots[slot],
+                        mut active_idx,
                         source,
                         reporter,
                         start,

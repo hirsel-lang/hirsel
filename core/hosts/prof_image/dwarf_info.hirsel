@@ -24,6 +24,7 @@ type Abbrev {
     code: u64,
     tag: u64,
     has_children: bool,
+    has_sibling: bool,
     attrs: List[AbbrevAttr],
 }
 
@@ -86,10 +87,11 @@ pub type LookupCache {
     programs: List[dwarf_line.LineProgram],
     lines: Map[u64, Option[u64]],
     cu_funcs: Map[u64, CuFuncIndex],
+    origins: Map[u64, OriginFacts],
 }
 
 pub fn new_cache() -> LookupCache {
-    LookupCache(programs: list.new(), lines: map.new(), cu_funcs: map.new())
+    LookupCache(programs: list.new(), lines: map.new(), cu_funcs: map.new(), origins: map.new())
 }
 
 type DieRef = UnitRel(u64) | SectionAbs(u64)
@@ -176,6 +178,7 @@ fn parse_abbrev_table(debug_abbrev: Bytes, offset: u64) -> Map[u64, Abbrev] {
         let has_children = debug_abbrev[pos] != 0
         pos += 1
         let mut attrs: List[AbbrevAttr] = list.new()
+        let mut has_sibling = false
         while pos < n {
             let Some((aname, q1)) = read_leb128::[u64](debug_abbrev, pos) else {
                 break
@@ -187,9 +190,11 @@ fn parse_abbrev_table(debug_abbrev: Bytes, offset: u64) -> Map[u64, Abbrev] {
             if aname == 0 && aform == 0 {
                 break
             }
+            if aname == 0x01 {
+                has_sibling = true
+            }
             let mut ic = 0i64
             if aform == 0x21 {
-                // DW_FORM_implicit_const
                 let Some((val, q3)) = read_leb128::[i64](debug_abbrev, pos) else {
                     break
                 }
@@ -201,7 +206,13 @@ fn parse_abbrev_table(debug_abbrev: Bytes, offset: u64) -> Map[u64, Abbrev] {
         map.insert(
             mut table,
             code,
-            Abbrev(code: code, tag: tag, has_children: has_children, attrs: take attrs),
+            Abbrev(
+                code: code,
+                tag: tag,
+                has_children: has_children,
+                has_sibling: has_sibling,
+                attrs: take attrs,
+            ),
         )
     }
     take table
@@ -769,6 +780,181 @@ fn skip_die_attrs(
     Some(pos)
 }
 
+fn can_contain_func_die(tag: u64) -> bool noalloc {
+    match tag {
+        0x01
+            | 0x04
+            | 0x05
+            | 0x0d
+            | 0x0f
+            | 0x10
+            | 0x15
+            | 0x16
+            | 0x18
+            | 0x19
+            | 0x21
+            | 0x24
+            | 0x26
+            | 0x28
+            | 0x2f
+            | 0x30
+            | 0x33
+            | 0x34
+            | 0x35
+            | 0x37
+            | 0x38
+            | 0x42
+            | 0x48
+            | 0x49
+            | 0x4109
+            | 0x410a => false,
+        _ => true,
+    }
+}
+
+fn read_sibling_form(
+    b: Bytes,
+    start_pos: u64,
+    unit_offset: u64,
+    limit: u64,
+    form: u64,
+    version: u64,
+    is_dwarf64: bool,
+    addr_size: u64,
+) -> Option[(Option[u64], u64)] noalloc {
+    let mut pos = start_pos
+    let off_size = if is_dwarf64 {
+        8u64
+    } else {
+        4u64
+    }
+    let mut active_form = form
+    while active_form == 0x16 {
+        let (next_form, p1) = read_leb128::[u64](b, pos)?
+        pos = p1
+        active_form = next_form
+    }
+    match active_form {
+        0x10 => {
+            let w = if version == 2 {
+                addr_size
+            } else {
+                off_size
+            }
+            if pos + w > limit {
+                return None
+            }
+            let off = if w == 8 {
+                object.word_at(b, pos, U64Le)?
+            } else {
+                object.word_at(b, pos, U32Le)?
+            }
+            Some((Some(off), pos + w))
+        },
+        0x11 => {
+            if pos >= limit {
+                return None
+            }
+            let rel: u64 = int.widen(b[pos])
+            Some((int.checked_add(unit_offset, rel), pos + 1))
+        },
+        0x12 => {
+            let rel = object.word_at(b, pos, U16Le)?
+            if pos + 2 > limit {
+                return None
+            }
+            Some((int.checked_add(unit_offset, rel), pos + 2))
+        },
+        0x13 => {
+            let rel = object.word_at(b, pos, U32Le)?
+            if pos + 4 > limit {
+                return None
+            }
+            Some((int.checked_add(unit_offset, rel), pos + 4))
+        },
+        0x14 => {
+            let rel = object.word_at(b, pos, U64Le)?
+            if pos + 8 > limit {
+                return None
+            }
+            Some((int.checked_add(unit_offset, rel), pos + 8))
+        },
+        0x15 => {
+            let (rel, next) = read_leb128::[u64](b, pos)?
+            if next > limit {
+                return None
+            }
+            Some((int.checked_add(unit_offset, rel), next))
+        },
+        _ => {
+            let next = skip_form(b, pos, limit, active_form, version, is_dwarf64, addr_size)?
+            Some((None, next))
+        },
+    }
+}
+
+fn skip_die_attrs_with_sibling(
+    b: Bytes,
+    abbrev: Abbrev,
+    start_pos: u64,
+    unit_offset: u64,
+    limit: u64,
+    version: u64,
+    is_dwarf64: bool,
+    addr_size: u64,
+) -> Option[(u64, Option[u64])] noalloc {
+    let mut pos = start_pos
+    let mut sibling: Option[u64] = None
+    for a in abbrev.attrs {
+        if a.name == 0x01 {
+            let (
+                sib,
+                next,
+            ) = read_sibling_form(
+                b,
+                pos,
+                unit_offset,
+                limit,
+                a.form,
+                version,
+                is_dwarf64,
+                addr_size,
+            )?
+            sibling = sib
+            pos = next
+        } else {
+            pos = skip_form(b, pos, limit, a.form, version, is_dwarf64, addr_size)?
+        }
+    }
+    Some((pos, sibling))
+}
+
+fn is_used_attr(name: u64) -> bool noalloc {
+    match name {
+        0x03
+            | 0x10
+            | 0x11
+            | 0x12
+            | 0x1b
+            | 0x25
+            | 0x31
+            | 0x3a
+            | 0x3b
+            | 0x3c
+            | 0x47
+            | 0x55
+            | 0x57
+            | 0x58
+            | 0x59
+            | 0x6e
+            | 0x72
+            | 0x73
+            | 0x74
+            | 0x2007 => true,
+        _ => false,
+    }
+}
+
 fn read_die_attrs(
     secs: DwarfSections,
     abbrev: Abbrev,
@@ -783,8 +969,12 @@ fn read_die_attrs(
     let mut pos = start_pos
     let mut out = empty_attrs()
     for a in abbrev.attrs {
+        if !is_used_attr(a.name) {
+            pos = skip_form(secs.debug_info, pos, limit, a.form, version, is_dwarf64, addr_size)?
+            continue
+        }
         let (
-            val,
+            take val,
             next,
         ) = read_form(
             secs,
@@ -799,25 +989,21 @@ fn read_die_attrs(
             addr_base,
         )?
         pos = next
-        // DW_AT_name (0x03)
         if a.name == 0x03 {
-            if let VStr(s) = val {
-                out.name = Some(clone(s))
+            if let VStr(take s) = take val {
+                out.name = Some(take s)
             }
         } else if a.name == 0x6e || a.name == 0x2007 {
-            // DW_AT_linkage_name (0x6e) or DW_AT_MIPS_linkage_name (0x2007)
-            if let VStr(s) = val {
-                if option.is_none(out.linkage_name) {
-                    out.linkage_name = Some(clone(s))
+            if option.is_none(out.linkage_name) {
+                if let VStr(take s) = take val {
+                    out.linkage_name = Some(take s)
                 }
             }
         } else if a.name == 0x11 {
-            // DW_AT_low_pc
             if let VAddr(v) = val {
                 out.low_pc = Some(v)
             }
         } else if a.name == 0x12 {
-            // DW_AT_high_pc
             match val {
                 VAddr(v) => {
                     out.high_pc_addr = Some(v)
@@ -828,7 +1014,6 @@ fn read_die_attrs(
                 _ => {},
             }
         } else if a.name == 0x55 {
-            // DW_AT_ranges
             if a.form == 0x23 {
                 if let VUdata(idx) = val {
                     out.ranges_index = Some(idx)
@@ -839,72 +1024,58 @@ fn read_die_attrs(
                 }
             }
         } else if a.name == 0x31 {
-            // DW_AT_abstract_origin
             if let VRef(r) = val {
                 out.abstract_origin = Some(r)
             }
         } else if a.name == 0x47 {
-            // DW_AT_specification
             if let VRef(r) = val {
                 out.specification = Some(r)
             }
         } else if a.name == 0x58 {
-            // DW_AT_call_file
             if let VUdata(v) = val {
                 out.call_file = Some(v)
             }
         } else if a.name == 0x59 {
-            // DW_AT_call_line
             if let VUdata(v) = val {
                 out.call_line = Some(v)
             }
         } else if a.name == 0x57 {
-            // DW_AT_call_column
             if let VUdata(v) = val {
                 out.call_col = Some(v)
             }
         } else if a.name == 0x3a {
-            // DW_AT_decl_file
             if let VUdata(v) = val {
                 out.decl_file = Some(v)
             }
         } else if a.name == 0x3b {
-            // DW_AT_decl_line
             if let VUdata(v) = val {
                 out.decl_line = Some(v)
             }
         } else if a.name == 0x3c {
-            // DW_AT_decl_column
             if let VUdata(v) = val {
                 out.decl_col = Some(v)
             }
         } else if a.name == 0x25 {
-            // DW_AT_producer
-            if let VStr(s) = val {
-                out.producer = Some(clone(s))
+            if let VStr(take s) = take val {
+                out.producer = Some(take s)
             }
         } else if a.name == 0x1b {
-            // DW_AT_comp_dir
-            if let VStr(s) = val {
-                out.comp_dir = Some(clone(s))
+            if let VStr(take s) = take val {
+                out.comp_dir = Some(take s)
             }
         } else if a.name == 0x10 {
-            // DW_AT_stmt_list
             if let VUdata(v) = val {
                 out.stmt_list = Some(v)
             }
         } else if a.name == 0x72 {
-            // DW_AT_str_offsets_base
             if let VUdata(v) = val {
                 out.str_offsets_base = Some(v)
             }
         } else if a.name == 0x73 {
-            // DW_AT_addr_base
             if let VUdata(v) = val {
                 out.addr_base = Some(v)
             }
         } else if a.name == 0x74 {
-            // DW_AT_rnglists_base
             if let VUdata(v) = val {
                 out.rnglists_base = Some(v)
             }
@@ -1479,10 +1650,14 @@ type OriginFacts {
 
 fn resolve_origin_facts(
     idx: DwarfIndex,
+    mut cache: LookupCache,
     start_unit_idx: u64,
     start_abs_offset: u64,
     initial_attrs: DieAttrs,
 ) -> Result[OriginFacts, String] {
+    if let Some(hit) = map.get(cache.origins, start_abs_offset) {
+        return Ok(clone(hit))
+    }
     let secs = view idx.secs
     let units = view idx.units
     let mut name: Option[String] = match initial_attrs.name {
@@ -1554,6 +1729,21 @@ fn resolve_origin_facts(
                 return Error("DWARF definition origin contains a cycle")
             }
         }
+        if let Some(cached) = map.get(cache.origins, target_abs) {
+            if option.is_none(name) {
+                name = clone(cached.name)
+            }
+            if option.is_none(linkage_name) {
+                linkage_name = clone(cached.linkage_name)
+            }
+            if option.is_none(decl_unit_idx) && option.is_some(cached.decl_unit_idx) {
+                decl_file = cached.decl_file
+                decl_line = cached.decl_line
+                decl_col = cached.decl_col
+                decl_unit_idx = cached.decl_unit_idx
+            }
+            break
+        }
         list.push(mut visited, target_abs)
         let cu = view units[target_unit_idx]
         if target_abs < cu.die_start || target_abs >= cu.unit_end {
@@ -1623,14 +1813,16 @@ fn resolve_origin_facts(
             None => attrs.specification,
         }
     }
-    Ok(OriginFacts(
+    let out = OriginFacts(
         name: take name,
         linkage_name: take linkage_name,
         decl_file: decl_file,
         decl_line: decl_line,
         decl_col: decl_col,
         decl_unit_idx: decl_unit_idx,
-    ))
+    )
+    map.insert(mut cache.origins, start_abs_offset, clone(out))
+    Ok(take out)
 }
 
 type MatchedDie {
@@ -1673,6 +1865,31 @@ fn build_cu_func_index(idx: DwarfIndex, uidx: u64) -> CuFuncIndex {
         }
         let is_func_die = ab.tag == 0x2e || ab.tag == 0x1d
         if !is_func_die {
+            if ab.has_children && ab.has_sibling && !can_contain_func_die(ab.tag) {
+                let Some(
+                    (next_pos, sib_opt),
+                ) = skip_die_attrs_with_sibling(
+                    secs.debug_info,
+                    ab,
+                    pos,
+                    cu.unit_offset,
+                    cu.unit_end,
+                    cu.version,
+                    cu.is_dwarf64,
+                    cu.addr_size,
+                ) else {
+                    break
+                }
+                if let Some(sib) = sib_opt {
+                    if sib > next_pos && sib <= cu.unit_end {
+                        pos = sib
+                        continue
+                    }
+                }
+                pos = next_pos
+                depth += 1
+                continue
+            }
             let Some(
                 next_pos,
             ) = skip_die_attrs(
@@ -1827,6 +2044,31 @@ fn best_chain_by_walk(idx: DwarfIndex, uidx: u64, pc: u64) -> List[MatchedDie] {
         }
         let is_func_die = ab.tag == 0x2e || ab.tag == 0x1d
         if !is_func_die {
+            if ab.has_children && ab.has_sibling && !can_contain_func_die(ab.tag) {
+                let Some(
+                    (next_pos, sib_opt),
+                ) = skip_die_attrs_with_sibling(
+                    secs.debug_info,
+                    ab,
+                    pos,
+                    cu.unit_offset,
+                    cu.unit_end,
+                    cu.version,
+                    cu.is_dwarf64,
+                    cu.addr_size,
+                ) else {
+                    break
+                }
+                if let Some(sib) = sib_opt {
+                    if sib > next_pos && sib <= cu.unit_end {
+                        pos = sib
+                        continue
+                    }
+                }
+                pos = next_pos
+                depth += 1
+                continue
+            }
             let Some(
                 next_pos,
             ) = skip_die_attrs(
@@ -1960,7 +2202,7 @@ fn build_resolved_frames(
     while frame_idx > 0 {
         frame_idx -= 1
         let m = view best[frame_idx]
-        let facts = resolve_origin_facts(idx, uidx, m.abs_offset, clone(m.attrs))?
+        let facts = resolve_origin_facts(idx, mut cache, uidx, m.abs_offset, m.attrs)?
         let raw_name = match facts.linkage_name {
             Some(s) => Some(clone(s)),
             None => match facts.name {

@@ -149,7 +149,7 @@ pub fn has_symbol_table(obj: object.ObjectFile) -> bool noalloc {
 }
 
 pub fn local_symbols(raw: Bytes) -> SymbolSource {
-    let Ok(obj) = object.parse(raw) else {
+    let Ok(obj) = object.parse_headers(raw) else {
         return OffsetsOnly
     }
     if option.is_some(object.find_section_index(obj, ".debug_info")) {
@@ -324,7 +324,7 @@ pub fn verify_detached_debug(
     img_raw: Bytes,
     dbg_raw: Bytes,
 ) -> Result[bool, String] {
-    let Ok(dbg_obj) = object.parse(dbg_raw) else {
+    let Ok(dbg_obj) = object.parse_headers(dbg_raw) else {
         return Ok(false)
     }
     if dbg_obj.arch != img_obj.arch || !has_dwarf(dbg_obj) {
@@ -355,9 +355,9 @@ pub fn verify_detached_debug(
                     let want = elf_note_bytes(owner, 3, uuid)
                     if let Some(idx) = object.find_section_index(dbg_obj, UUID_NOTE) {
                         if let Ok(
-                            sec_data,
-                        ) = object.section_raw_bytes(dbg_raw, dbg_obj.sections[idx]) {
-                            return Ok(sec_data == want)
+                            (s, e),
+                        ) = object.section_raw_range(dbg_raw, dbg_obj.sections[idx]) {
+                            return Ok(list.compare_bytes(list.slice(dbg_raw, s, e), want) == Equal)
                         }
                     }
                     return Ok(false)
@@ -371,8 +371,8 @@ pub fn verify_detached_debug(
     list.push(mut owner, 0u8)
     let want = elf_note_bytes(owner, 1, bytebuf.view_inline(digest, 0, 32))
     if let Some(idx) = object.find_section_index(dbg_obj, IMAGE_NOTE) {
-        if let Ok(sec_data) = object.section_raw_bytes(dbg_raw, dbg_obj.sections[idx]) {
-            return Ok(sec_data == want)
+        if let Ok((s, e)) = object.section_raw_range(dbg_raw, dbg_obj.sections[idx]) {
+            return Ok(list.compare_bytes(list.slice(dbg_raw, s, e), want) == Equal)
         }
     }
     Ok(false)
@@ -386,7 +386,7 @@ fn load_dwarf_sec(
 ) -> Result[Bytes, String] {
     let name = concat2(prefix, suffix)
     match object.section_uncompressed_bytes(raw, obj, name)? {
-        Some(b) => Ok(clone(b)),
+        Some(take b) => Ok(take b),
         None => Ok(b""),
     }
 }
@@ -755,30 +755,45 @@ pub fn parse_direct_remarks_json(
     Ok(take out)
 }
 
-// Read `.debug_hirsel_remarks` directly from an executable or detached debug object
-// without loading DWARF or unwind tables.
-pub fn read_remarks_from_object(raw: Bytes) -> Result[Option[List[SourceRemark]], String] {
-    let obj = object.parse(raw)?
-    match object.section_uncompressed_bytes(raw, obj, REMARK_SECTION)? {
-        Some(sec_bytes) => Ok(Some(parse_remarks_json(sec_bytes)?)),
+fn load_source_digests_section(
+    raw: Bytes,
+    obj: object.ObjectFile,
+) -> Result[Map[String, String], String] {
+    match object.section_data(raw, obj, SOURCE_DIGEST_SECTION)? {
+        Some(object.Slice(s, e)) => parse_source_digests_json(list.slice(raw, s, e)),
+        Some(object.Owned(b)) => parse_source_digests_json(b),
+        None => Ok(map.new()),
+    }
+}
+
+fn load_remarks_section(
+    raw: Bytes,
+    obj: object.ObjectFile,
+) -> Result[Option[List[SourceRemark]], String] {
+    match object.section_data(raw, obj, REMARK_SECTION)? {
+        Some(object.Slice(s, e)) => Ok(Some(parse_remarks_json(list.slice(raw, s, e))?)),
+        Some(object.Owned(b)) => Ok(Some(parse_remarks_json(b)?)),
         None => Ok(None),
     }
 }
 
-// A slab image's text as its host installed it: one executable band at
-// address zero whose symbols name their definitions. It carries no unwind
-// tables, so stacks above a slab frame follow frame pointers.
+pub fn read_remarks_from_object(raw: Bytes) -> Result[Option[List[SourceRemark]], String] {
+    let obj = object.parse_headers(raw)?
+    load_remarks_section(raw, obj)
+}
+
 pub fn slab(
     arch: object.Arch,
     digest: String,
     text_len: u64,
     take symbols: List[object.Symbol],
 ) -> Image {
+    let empty_eh: List[(u64, Bytes)] = list.new()
     Image(
         build_id: None,
         digest: clone(digest),
         arch: arch,
-        unwind: cfi.build_unwind_info(arch, list.new(), None, None, 0, 0),
+        unwind: cfi.build_unwind_info(arch, take empty_eh, None, None, 0, 0),
         linkage_jumps: list.new(),
         popped_fp_epilogues: list.new(),
         link_pops: object.no_link_pops(),
@@ -820,7 +835,11 @@ pub fn parse(
     main: bool,
     expected_arch: Option[object.Arch],
 ) -> Result[Image, String] {
-    let obj = object.parse(raw)?
+    let obj = if main {
+        object.parse(raw)?
+    } else {
+        object.parse_headers(raw)?
+    }
     if let Some(want) = expected_arch {
         if obj.arch != want {
             return Error("profiling requires a native little-endian image")
@@ -835,59 +854,63 @@ pub fn from_object(
     source: SymbolSource,
     main: bool,
 ) -> Result[Image, String] {
-    let mut detached_opt: Option[(object.ObjectFile, Bytes)] = None
-    let mut use_embedded = false
-    let mut offsets_only = false
     match source {
-        EmbeddedDwarf => {
-            use_embedded = true
-        },
+        EmbeddedDwarf => from_object_parts(obj, raw, true, false, None, b"", main),
         DetachedDwarf(dbg_bytes) => {
-            let dbg_obj = object.parse(dbg_bytes)?
-            detached_opt = Some((take dbg_obj, clone(dbg_bytes)))
+            let dbg_obj = object.parse_headers(dbg_bytes)?
+            from_object_parts(obj, raw, false, false, Some(take dbg_obj), dbg_bytes, main)
         },
-        SymtabOnly => {},
-        OffsetsOnly => {
-            offsets_only = true
-        },
+        SymtabOnly => from_object_parts(obj, raw, false, false, None, b"", main),
+        OffsetsOnly => from_object_parts(obj, raw, false, true, None, b"", main),
     }
+}
 
-    // Build unwind tables: .eh_frame.hirsel first, then .eh_frame, then .debug_frame
-    // (embedded or detached), plus Mach-O arm64 __unwind_info.
+fn from_object_parts(
+    obj: object.ObjectFile,
+    raw: Bytes,
+    use_embedded: bool,
+    offsets_only: bool,
+    detached_obj: Option[object.ObjectFile],
+    detached_bytes: Bytes,
+    main: bool,
+) -> Result[Image, String] {
     let mut eh_secs: List[(u64, Bytes)] = list.new()
-    if let Some((a, b)) = object.section_addr_and_bytes(raw, obj, ".eh_frame.hirsel")? {
-        list.push(mut eh_secs, (a, clone(b)))
+    if let Some((a, take b)) = object.section_addr_and_bytes(raw, obj, ".eh_frame.hirsel")? {
+        list.push(mut eh_secs, (a, take b))
     }
-    if let Some((a, b)) = object.section_addr_and_bytes(raw, obj, ".eh_frame")? {
-        list.push(mut eh_secs, (a, clone(b)))
+    if let Some((a, take b)) = object.section_addr_and_bytes(raw, obj, ".eh_frame")? {
+        list.push(mut eh_secs, (a, take b))
     }
     let mut debug_frame: Option[
         Bytes,
-    ] = match object.section_uncompressed_bytes(raw, obj, ".debug_frame")? {
-        Some(b) => Some(clone(b)),
-        None => None,
-    }
+    ] = object.section_uncompressed_bytes(raw, obj, ".debug_frame")?
     if option.is_none(debug_frame) {
-        if let Some((dbg_obj, dbg_bytes)) = detached_opt {
-            debug_frame = object.section_uncompressed_bytes(dbg_bytes, dbg_obj, ".debug_frame")?
+        if let Some(dbg_obj) = detached_obj {
+            debug_frame = object.section_uncompressed_bytes(
+                detached_bytes,
+                dbg_obj,
+                ".debug_frame",
+            )?
         }
     }
     let mut compact: Option[cfi.CompactUnwind] = None
     if obj.format == object.MachO && obj.arch == object.Aarch64 {
-        if let Some((_, ui_bytes)) = object.section_addr_and_bytes(raw, obj, "__unwind_info")? {
+        if let Some(
+            (_, take ui_bytes),
+        ) = object.section_addr_and_bytes(raw, obj, "__unwind_info")? {
             if list.len(obj.segments) > 0 {
                 compact = Some(cfi.CompactUnwind(
                     base: obj.segments[0].addr,
-                    section: clone(ui_bytes),
+                    section: take ui_bytes,
                 ))
             }
         }
     }
     let unwind = cfi.build_unwind_info(
         obj.arch,
-        eh_secs,
-        debug_frame,
-        compact,
+        take eh_secs,
+        take debug_frame,
+        take compact,
         obj.text_addr,
         obj.got_addr,
     )
@@ -899,8 +922,8 @@ pub fn from_object(
     } else {
         object.text_symbols(raw, obj, false)
     }
-    if let Some((dbg_obj, dbg_bytes)) = detached_opt {
-        let dbg_syms = object.text_symbols(dbg_bytes, dbg_obj, true)
+    if let Some(dbg_obj) = detached_obj {
+        let dbg_syms = object.text_symbols(detached_bytes, dbg_obj, true)
         let merged = object.merge_and_sort_symbols(take symbols, dbg_syms)
         symbols = merged
     }
@@ -932,30 +955,20 @@ pub fn from_object(
     let mut linked_dwarf: Option[dwarf_info.DwarfIndex] = None
 
     if use_embedded {
-        if let Some(
-            sec_bytes,
-        ) = object.section_uncompressed_bytes(raw, obj, SOURCE_DIGEST_SECTION)? {
-            source_digests = parse_source_digests_json(sec_bytes)?
-        }
-        if let Some(sec_bytes) = object.section_uncompressed_bytes(raw, obj, REMARK_SECTION)? {
-            remarks = parse_remarks_json(sec_bytes)?
+        source_digests = load_source_digests_section(raw, obj)?
+        if let Some(take rs) = load_remarks_section(raw, obj)? {
+            remarks = take rs
         }
         dwarf = Some(dwarf_info.index(load_dwarf_sections(raw, obj, "")?))
-    } else if let Some((dbg_obj, dbg_bytes)) = detached_opt {
-        if let Some(
-            sec_bytes,
-        ) = object.section_uncompressed_bytes(dbg_bytes, dbg_obj, SOURCE_DIGEST_SECTION)? {
-            source_digests = parse_source_digests_json(sec_bytes)?
+    } else if let Some(dbg_obj) = detached_obj {
+        source_digests = load_source_digests_section(detached_bytes, dbg_obj)?
+        if let Some(take rs) = load_remarks_section(detached_bytes, dbg_obj)? {
+            remarks = take rs
         }
-        if let Some(
-            sec_bytes,
-        ) = object.section_uncompressed_bytes(dbg_bytes, dbg_obj, REMARK_SECTION)? {
-            remarks = parse_remarks_json(sec_bytes)?
-        }
-        dwarf = Some(dwarf_info.index(load_dwarf_sections(dbg_bytes, dbg_obj, "")?))
+        dwarf = Some(dwarf_info.index(load_dwarf_sections(detached_bytes, dbg_obj, "")?))
         if option.is_some(object.find_section_index(dbg_obj, ".hirsel_native.debug_info")) {
             linked_dwarf = Some(dwarf_info.index(
-                load_dwarf_sections(dbg_bytes, dbg_obj, ".hirsel_native")?,
+                load_dwarf_sections(detached_bytes, dbg_obj, ".hirsel_native")?,
             ))
         }
     }
@@ -964,10 +977,20 @@ pub fn from_object(
         Some(b) => Some(std.hex.encode(b)),
         None => None,
     }
+    let digest = if !string.is_empty(obj.digest) {
+        clone(obj.digest)
+    } else if !main {
+        match build_id {
+            Some(bid) if !string.is_empty(bid) => clone(bid),
+            _ => std.digest.sha256_hex(raw),
+        }
+    } else {
+        std.digest.sha256_hex(raw)
+    }
 
     Ok(Image(
         build_id: take build_id,
-        digest: clone(obj.digest),
+        digest: take digest,
         arch: obj.arch,
         unwind: take unwind,
         linkage_jumps: take jumps,
@@ -1058,29 +1081,39 @@ pub fn physical_name(img: Image, address: u64) -> Option[String] {
     Some(clone(img.symbols[idx].name))
 }
 
-pub fn in_entry(img: Image, address: u64) -> bool {
+pub fn main_physical_name(img: Image, address: u64) -> Option[String] {
+    if !img.main {
+        return None
+    }
+    physical_name(img, address)
+}
+
+pub fn in_entry(img: Image, address: u64) -> bool noalloc {
     if !img.main {
         return false
     }
     let Some(entry) = img.entry else {
         return false
     }
-    let Some(entry_name) = physical_name(img, entry) else {
+    let Some(entry_idx) = find_symbol_idx(img, entry) else {
         return false
     }
-    match physical_name(img, address) {
-        Some(addr_name) => entry_name == addr_name,
+    match find_symbol_idx(img, address) {
+        Some(addr_idx) => img.symbols[entry_idx].name == img.symbols[addr_idx].name,
         None => false,
     }
 }
 
+fn linkage_jump_at_or_before(jump: object.LinkageJump, address: u64) -> bool noalloc {
+    jump.start <= address
+}
+
 fn in_linkage_jump(img: Image, address: u64) -> bool noalloc {
-    for i in 0u64 .. list.len(img.linkage_jumps) {
-        if address >= img.linkage_jumps[i].start && address < img.linkage_jumps[i].end {
-            return true
-        }
+    let lo = std.list.partition_point(img.linkage_jumps, address, linkage_jump_at_or_before)
+    if lo == 0 {
+        return false
     }
-    false
+    address < img.linkage_jumps[lo - 1].end
 }
 
 // The ARM64 unwind tables describe the function around a runtime entry, not the entry itself: they
@@ -1176,21 +1209,14 @@ pub fn in_runtime_entry(img: Image, address: u64) -> bool noalloc {
     option.is_some(object.runtime_entry_at(img.runtime_entries, address))
 }
 
-pub fn unwind_step(
+fn finish_unwind_step(
     img: Image,
     address: u64,
     regs: cfi.Registers,
     stack_base: u64,
     stack: Bytes,
-    sampled_pc: bool,
-) -> cfi.Step {
-    if img.unwind.arch == object.Aarch64 {
-        if let Some(entry) = object.runtime_entry_at(img.runtime_entries, address) {
-            return arm_entry_step(entry, address, regs, stack_base, stack)
-        }
-    }
-    let popped_fp = sampled_pc && object.has_popped_fp_epilogue(img.popped_fp_epilogues, address)
-    let st = cfi.step(img.unwind, address, regs, stack_base, stack, popped_fp)
+    st: cfi.Step,
+) -> cfi.Step noalloc {
     let fallback_or_missing = match st {
         cfi.MissingCfi => true,
         cfi.FramePointerFallback(_) => true,
@@ -1215,61 +1241,102 @@ pub fn unwind_step(
     cfi.Caller(cfi.Registers(pc, sp, fp: regs.fp, link: Some(pc), probe: None))
 }
 
+pub fn unwind_step(
+    img: Image,
+    address: u64,
+    regs: cfi.Registers,
+    stack_base: u64,
+    stack: Bytes,
+    sampled_pc: bool,
+) -> cfi.Step {
+    if img.unwind.arch == object.Aarch64 {
+        if let Some(entry) = object.runtime_entry_at(img.runtime_entries, address) {
+            return arm_entry_step(entry, address, regs, stack_base, stack)
+        }
+    }
+    let popped_fp = sampled_pc && object.has_popped_fp_epilogue(img.popped_fp_epilogues, address)
+    let st = cfi.step(img.unwind, address, regs, stack_base, stack, popped_fp)
+    finish_unwind_step(img, address, regs, stack_base, stack, st)
+}
+
+pub fn unwind_step_cached(
+    img: Image,
+    mut cache: cfi.UnwindCache,
+    address: u64,
+    regs: cfi.Registers,
+    stack_base: u64,
+    stack: Bytes,
+    sampled_pc: bool,
+) -> cfi.Step {
+    if img.unwind.arch == object.Aarch64 {
+        if let Some(entry) = object.runtime_entry_at(img.runtime_entries, address) {
+            return arm_entry_step(entry, address, regs, stack_base, stack)
+        }
+    }
+    let popped_fp = sampled_pc && object.has_popped_fp_epilogue(img.popped_fp_epilogues, address)
+    let st = cfi.step_cached(img.unwind, mut cache, address, regs, stack_base, stack, popped_fp)
+    finish_unwind_step(img, address, regs, stack_base, stack, st)
+}
+
 fn make_function(
     raw: String,
-    name: String,
-    definition: Option[String],
+    demangled_name: String,
+    take name: String,
+    take definition: Option[String],
     hirsel_unit: bool,
 ) -> Function {
     let is_hirsel = hirsel_unit || demangle.is_hirsel_symbol(raw)
     let kind = if is_hirsel {
         "hirsel"
-    } else if demangle.is_runtime(raw) {
+    } else if demangle.is_runtime_demangled(demangled_name) {
         "runtime"
     } else {
         "foreign"
     }
     let def_path = if kind == "hirsel" {
-        clone(definition)
+        take definition
     } else {
         None
     }
-    Function(def_path: take def_path, instance: clone(raw), name: clone(name), kind: clone(kind))
+    Function(def_path: take def_path, instance: clone(raw), name: take name, kind: clone(kind))
 }
 
 fn physical_function(raw: String) -> Function {
     let visible = demangle.demangle(raw)
-    make_function(raw, visible, None, false)
+    let name = clone(visible)
+    make_function(raw, visible, take name, None, false)
 }
 
 pub type FrameCache {
     dwarf: dwarf_info.LookupCache,
     linked_dwarf: dwarf_info.LookupCache,
+    unwind: cfi.UnwindCache,
     pcs: Map[u64, List[Symbolized]],
 }
 
 pub fn new_frame_cache() -> FrameCache {
-    FrameCache(dwarf: dwarf_info.new_cache(), linked_dwarf: dwarf_info.new_cache(), pcs: map.new())
+    FrameCache(
+        dwarf: dwarf_info.new_cache(),
+        linked_dwarf: dwarf_info.new_cache(),
+        unwind: cfi.new_unwind_cache(),
+        pcs: map.new(),
+    )
 }
 
 fn finish_dwarf_frames(
     img: Image,
     resolved: List[dwarf_info.ResolvedFrame],
-    physical: Option[String],
+    phys_idx: Option[u64],
 ) -> Option[List[Symbolized]] {
     if list.len(resolved) == 0 {
         return None
     }
-    let mut frames: List[Symbolized] = list.new()
+    let mut frames: List[Symbolized] = list.with_capacity(list.len(resolved))
     for i in 0u64 .. list.len(resolved) {
         let rf = view resolved[i]
-        let raw_opt = match rf.raw_name {
-            Some(r) => if string.byte_len(r) > 0 {
-                Some(clone(r))
-            } else {
-                None
-            },
-            None => None,
+        let has_raw = match rf.raw_name {
+            Some(r) => string.byte_len(r) > 0,
+            None => false,
         }
         let def_opt = match rf.def_name {
             Some(d) => if string.byte_len(d) > 0 {
@@ -1279,27 +1346,31 @@ fn finish_dwarf_frames(
             },
             None => None,
         }
-        let best_raw = match raw_opt {
-            Some(r) => Some(clone(r)),
-            None => match def_opt {
-                Some(d) => Some(clone(d)),
+        let mut func_opt: Option[Function] = if has_raw {
+            match rf.raw_name {
+                Some(r) => {
+                    let vis = demangle.demangle(r)
+                    let chosen_name = match def_opt {
+                        Some(d) => clone(d),
+                        None => if string.byte_len(vis) > 0 {
+                            clone(vis)
+                        } else {
+                            clone(r)
+                        },
+                    }
+                    Some(make_function(r, vis, take chosen_name, take def_opt, rf.hirsel_unit))
+                },
                 None => None,
-            },
-        }
-        let mut func_opt: Option[Function] = match best_raw {
-            Some(r) => {
-                let vis = demangle.demangle(r)
-                let chosen_name = match def_opt {
-                    Some(d) => clone(d),
-                    None => if string.byte_len(vis) > 0 {
-                        clone(vis)
-                    } else {
-                        clone(r)
-                    },
-                }
-                Some(make_function(r, chosen_name, clone(def_opt), rf.hirsel_unit))
-            },
-            None => None,
+            }
+        } else {
+            match def_opt {
+                Some(d) => {
+                    let vis = demangle.demangle(d)
+                    let chosen_name = clone(d)
+                    Some(make_function(d, vis, take chosen_name, Some(clone(d)), rf.hirsel_unit))
+                },
+                None => None,
+            }
         }
         let file_opt = match rf.file {
             Some(f) => Some(
@@ -1310,17 +1381,16 @@ fn finish_dwarf_frames(
             ),
             None => None,
         }
-        let adjusted_func = match func_opt {
-            Some(f) => {
-                let mut next_f = clone(f)
-                if next_f.kind == "foreign" {
+        let adjusted_func = match take func_opt {
+            Some(mut f) => {
+                if f.kind == "foreign" {
                     if let Some(fp) = file_opt {
                         if demangle.is_runtime_source(fp) {
-                            next_f.kind = "runtime"
+                            f.kind = "runtime"
                         }
                     }
                 }
-                Some(take next_f)
+                Some(take f)
             },
             None => None,
         }
@@ -1343,18 +1413,39 @@ fn finish_dwarf_frames(
             ),
         )
     }
-    let last_idx = list.len(frames) - 1
-    frames[last_idx].inlined = false
-    if let Some(phys) = physical {
-        let updated_last = match frames[last_idx].function {
-            Some(f) => {
-                let mut next_f = clone(f)
-                next_f.instance = clone(phys)
-                Some(take next_f)
+    if let Some(take mut last) = list.pop(mut frames) {
+        let Symbolized(
+            function: last_fn,
+            file: last_file,
+            line: last_line,
+            col: last_col,
+            source_digest: last_sd,
+            inlined: _,
+        ) = take last
+        let updated_fn = match phys_idx {
+            Some(idx) => {
+                let phys = view img.symbols[idx].name
+                match take last_fn {
+                    Some(mut f) => {
+                        f.instance = clone(phys)
+                        Some(take f)
+                    },
+                    None => Some(physical_function(phys)),
+                }
             },
-            None => Some(physical_function(phys)),
+            None => take last_fn,
         }
-        frames[last_idx].function = take updated_last
+        list.push(
+            mut frames,
+            Symbolized(
+                function: take updated_fn,
+                file: take last_file,
+                line: last_line,
+                col: last_col,
+                source_digest: take last_sd,
+                inlined: false,
+            ),
+        )
     }
     Some(take frames)
 }
@@ -1363,12 +1454,12 @@ fn resolve_from_dwarf(
     img: Image,
     idx: dwarf_info.DwarfIndex,
     address: u64,
-    physical: Option[String],
+    phys_idx: Option[u64],
 ) -> Result[Option[List[Symbolized]], String] {
     let Some(resolved) = dwarf_info.find_frames_indexed(idx, address)? else {
         return Ok(None)
     }
-    Ok(finish_dwarf_frames(img, resolved, physical))
+    Ok(finish_dwarf_frames(img, resolved, phys_idx))
 }
 
 fn resolve_from_dwarf_cached(
@@ -1376,28 +1467,34 @@ fn resolve_from_dwarf_cached(
     idx: dwarf_info.DwarfIndex,
     mut cache: dwarf_info.LookupCache,
     address: u64,
-    physical: Option[String],
+    phys_idx: Option[u64],
 ) -> Result[Option[List[Symbolized]], String] {
     let Some(resolved) = dwarf_info.find_frames_cached(idx, mut cache, address)? else {
         return Ok(None)
     }
-    Ok(finish_dwarf_frames(img, resolved, physical))
+    Ok(finish_dwarf_frames(img, resolved, phys_idx))
 }
 
-fn fallback_symbol_frames(img: Image, address: u64) -> List[Symbolized] {
-    let func = match find_symbol_idx(img, address) {
+fn fallback_symbol_frames(img: Image, phys_idx: Option[u64]) -> List[Symbolized] {
+    let func = match phys_idx {
         Some(idx) => {
             let sym = view img.symbols[idx]
             match sym.definition {
                 Some(
                     def_name,
-                ) => Some(make_function(sym.name, def_name, Some(clone(def_name)), true)),
+                ) => Some(make_function(
+                    sym.name,
+                    def_name,
+                    clone(def_name),
+                    Some(clone(def_name)),
+                    true,
+                )),
                 None => Some(physical_function(sym.name)),
             }
         },
         None => None,
     }
-    let mut fallback: List[Symbolized] = list.new()
+    let mut fallback: List[Symbolized] = list.with_capacity(1)
     list.push(
         mut fallback,
         Symbolized(
@@ -1420,11 +1517,11 @@ pub fn frames_cached(
     if let Some(hit) = map.get(cache.pcs, address) {
         return Ok(clone(hit))
     }
-    let physical = physical_name(img, address)
+    let phys_idx = find_symbol_idx(img, address)
     if let Some(idx) = img.dwarf {
         if let Some(
             found,
-        ) = resolve_from_dwarf_cached(img, idx, mut cache.dwarf, address, physical)? {
+        ) = resolve_from_dwarf_cached(img, idx, mut cache.dwarf, address, phys_idx)? {
             map.insert(mut cache.pcs, address, clone(found))
             return Ok(take found)
         }
@@ -1432,27 +1529,27 @@ pub fn frames_cached(
     if let Some(idx) = img.linked_dwarf {
         if let Some(
             found,
-        ) = resolve_from_dwarf_cached(img, idx, mut cache.linked_dwarf, address, physical)? {
+        ) = resolve_from_dwarf_cached(img, idx, mut cache.linked_dwarf, address, phys_idx)? {
             map.insert(mut cache.pcs, address, clone(found))
             return Ok(take found)
         }
     }
-    let out = fallback_symbol_frames(img, address)
+    let out = fallback_symbol_frames(img, phys_idx)
     map.insert(mut cache.pcs, address, clone(out))
     Ok(take out)
 }
 
 pub fn frames(img: Image, address: u64) -> Result[List[Symbolized], String] {
-    let physical = physical_name(img, address)
+    let phys_idx = find_symbol_idx(img, address)
     if let Some(idx) = img.dwarf {
-        if let Some(found) = resolve_from_dwarf(img, idx, address, physical)? {
+        if let Some(found) = resolve_from_dwarf(img, idx, address, phys_idx)? {
             return Ok(take found)
         }
     }
     if let Some(idx) = img.linked_dwarf {
-        if let Some(found) = resolve_from_dwarf(img, idx, address, physical)? {
+        if let Some(found) = resolve_from_dwarf(img, idx, address, phys_idx)? {
             return Ok(take found)
         }
     }
-    Ok(fallback_symbol_frames(img, address))
+    Ok(fallback_symbol_frames(img, phys_idx))
 }
