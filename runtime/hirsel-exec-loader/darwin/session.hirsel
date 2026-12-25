@@ -62,18 +62,65 @@ fn loader_interpreter(image: u64, size: u64, out: u64) -> bool noalloc {
     false
 }
 
+type DarwinLaunch {
+    path: u64,
+    channel: u64,
+    cwd: u64,
+    scratch: u64,
+    has_nofile: bool,
+    nofile_soft: u64,
+}
+
+@private_kernel
+fn loader_darwin_launch(
+    path: u64,
+    channel: u64,
+    cwd: u64,
+    scratch: u64,
+    nofile: u64,
+) -> DarwinLaunch noalloc {
+    DarwinLaunch(
+        path: path,
+        channel: channel,
+        cwd: cwd,
+        scratch: scratch,
+        has_nofile: nofile != 0,
+        nofile_soft: if nofile != 0 {
+            nofile - 1
+        } else {
+            0
+        },
+    )
+}
+
+// External argv[1] wire contract with hirsel-exec-helper/darwin/custody.hirsel:
+// posix_spawn cannot set RLIMIT_NOFILE, so the helper decodes 16 'a'..'p' nibbles.
+@private_kernel
+fn loader_encode_nofile_arg(soft: u64, out: u64) noalloc {
+    rt.zero(out, 24)
+    let mut i = 0
+    while i < 16 {
+        rt.store8(out + i, 97 + ((soft >> (4 * i)) & 15))
+        i = i + 1
+    }
+}
+
 // macOS kills a process whose image is unlinked before it has loaded, so both
 // launches leave the staged file for loader_clean_plan to remove.
 // Returns the PID plus one, or a negated errno.
 @private_kernel
 fn loader_launch(file: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) -> u64 noalloc {
-    let path = scratch + loader_staged()
+    let staged_ptr = scratch + loader_staged()
+    let staged = rt.borrow_mut(StagedHelper, staged_ptr)
+    let path = staged_ptr + rt.offset_of(StagedHelper, path)
+    staged.has_clone = false
+    staged.clone_fd = 0
     let image = stage_image(file, path)
     let mut token = image
     if rt.sys_errno(image) == 0 {
-        // A clone has its own directory. drop_image needs its descriptor.
-        rt.store64(path + 4096, image + 1)
-        token = loader_spawn(path, channel, cwd, scratch, nofile)
+        staged.has_clone = true
+        staged.clone_fd = image
+        token = loader_spawn(loader_darwin_launch(path, channel, cwd, scratch, nofile))
     } else {
         rt.store8(path, 0)
     }
@@ -87,13 +134,14 @@ fn loader_embedded(
     channel: u64,
     cwd: u64,
     scratch: u64,
-    staged: u64,
+    staged_ptr: u64,
     nofile: u64,
 ) -> u64 noalloc {
-    let image = loader_stage(staged, data, n)
+    let image = loader_stage(staged_ptr, data, n)
     let mut token = image
     if rt.sys_errno(image) == 0 {
-        token = loader_spawn(staged, channel, cwd, scratch, nofile)
+        let path = staged_ptr + rt.offset_of(StagedHelper, path)
+        token = loader_spawn(loader_darwin_launch(path, channel, cwd, scratch, nofile))
         loader_close(image)
     }
     token
@@ -101,10 +149,10 @@ fn loader_embedded(
 
 // Spawn a private image with POSIX_SPAWN_CLOEXEC_DEFAULT.
 @private_kernel
-fn loader_spawn(path: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) -> u64 noalloc {
+fn loader_spawn(launch: DarwinLaunch) -> u64 noalloc {
     let null = status(c.openat(-2i32, rt.global(loader_null), 0x1000002i32, 0u32))
     let input = c.hirsel_core_host_fcntl(null, 67, 8)
-    let stream = c.hirsel_core_host_fcntl(channel, 67, 8)
+    let stream = c.hirsel_core_host_fcntl(launch.channel, 67, 8)
     let mut token = if rt.sys_errno(input) != 0 {
         input
     } else {
@@ -112,17 +160,13 @@ fn loader_spawn(path: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) ->
     }
     if rt.sys_errno(input) == 0 && rt.sys_errno(stream) == 0 {
         let sources = [input, input, input, stream, 0xffffffffffffffffu64]
-        // posix_spawn cannot set a limit, so the helper applies this one to itself.
         let limit = rt.stack_alloc(24, 8)
-        rt.zero(limit, 24)
-        let mut i = 0
-        while i < 16 {
-            rt.store8(limit + i, 97 + (((nofile - 1) >> (4 * i)) & 15))
-            i = i + 1
+        if launch.has_nofile {
+            loader_encode_nofile_arg(launch.nofile_soft, limit)
         }
         let argv = [
             rt.global(loader_name),
-            if nofile != 0 {
+            if launch.has_nofile {
                 limit
             } else {
                 0
@@ -130,8 +174,8 @@ fn loader_spawn(path: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) ->
             0u64,
         ]
         let pid = c.hirsel_core_host_spawn(
-            path,
-            cwd,
+            launch.path,
+            launch.cwd,
             0xffffffffffffffff,
             rt.ptr(sources),
             0,
@@ -139,8 +183,8 @@ fn loader_spawn(path: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) ->
             0,
             rt.ptr(argv),
             rt.ptr(argv) + 16,
-            scratch,
-            scratch + 8,
+            launch.scratch,
+            launch.scratch + 8,
         )
         token = if pid > 1 && pid <= 0x7fffffff {
             pid + 1
@@ -176,10 +220,13 @@ fn loader_chmod(fd: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn loader_unlink(path: u64) noalloc {
-    let clone = rt.load64(path + 4096)
-    if clone != 0 {
-        drop_image(path, clone - 1)
+fn loader_unlink(staged_ptr: u64) noalloc {
+    let staged = rt.borrow_mut(StagedHelper, staged_ptr)
+    let path = staged_ptr + rt.offset_of(StagedHelper, path)
+    if staged.has_clone {
+        drop_image(path, staged.clone_fd)
+        staged.has_clone = false
+        staged.clone_fd = 0
     } else {
         let removed = c.unlinkat(-2i32, path, 0i32)
     }

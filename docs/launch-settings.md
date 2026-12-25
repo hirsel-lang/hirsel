@@ -132,14 +132,6 @@ Accepts a `u64` in bytes from 1 through 16777216. Defaults to 1048576 bytes.
 
 Bounds the encoded source manifest before decoding. The complete request must also fit the catalog and transport.
 
-<a id="host-operator-diagnostics-bytes"></a>
-
-## `host.operator.diagnostics_bytes`
-
-Accepts a `u64` in bytes from 1 through 16777188. Defaults to 65536 bytes.
-
-Bounds compiler diagnostics, including their omission marker, inside the launcher frame. Omitted output is marked.
-
 <a id="host-operator-reply-bytes"></a>
 
 ## `host.operator.reply_bytes`

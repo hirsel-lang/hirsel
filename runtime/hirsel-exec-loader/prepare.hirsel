@@ -4,6 +4,15 @@ const loader_null: Inline[u64, 2] = [0x6c756e2f7665642f, 0x6c]
 
 const loader_name: Inline[u64, 3] = [0x652d6c6573726968, 0x706c65682d636578, 0x7265]
 
+// "\0embed:", "\0install:", "\0install-embed:", "\0install-stage:"
+const binding_prefix_embed: Inline[u64, 1] = [0x3a6465626d6500]
+
+const binding_prefix_install: Inline[u64, 2] = [0x6c6c6174736e6900, 0x3a]
+
+const binding_prefix_install_embed: Inline[u64, 2] = [0x6c6c6174736e6900, 0x3a6465626d652d]
+
+const binding_prefix_install_stage: Inline[u64, 2] = [0x6c6c6174736e6900, 0x3a65676174732d]
+
 // Policy source, executable, or recorded installation member respectively.
 @private_kernel
 fn loader_access(mode: u64, owner: u64, kind: u64) -> bool noalloc {
@@ -144,6 +153,87 @@ fn loader_installation(root: u64, room: u64) -> u64 noalloc {
     }
 }
 
+@private_kernel
+fn loader_binding_kind(base: u64, len: u64) -> BindingKind noalloc {
+    if len >= 15 && loader_equal(base, rt.global(binding_prefix_install_stage), 15) {
+        BindingInstallStage
+    } else if len >= 15 && loader_equal(base, rt.global(binding_prefix_install_embed), 15) {
+        BindingInstallEmbed
+    } else if len >= 9 && loader_equal(base, rt.global(binding_prefix_install), 9) {
+        BindingInstall
+    } else if len >= 7 && loader_equal(base, rt.global(binding_prefix_embed), 7) {
+        BindingEmbed
+    } else if len >= 1 && rt.load8(base) == 46 {
+        BindingHost
+    } else {
+        BindingInvalid
+    }
+}
+
+@private_kernel
+fn loader_parse_binding_header(base: u64, len: u64, out: u64) -> bool noalloc {
+    rt.zero(out, bytes[BindingHeader])
+    let h = rt.borrow_mut(BindingHeader, out)
+    let kind = loader_binding_kind(base, len)
+    let header_len = match kind {
+        BindingInstallStage => 527,
+        BindingInstallEmbed => 15,
+        BindingInstall => 9,
+        BindingEmbed => 7,
+        BindingHost => 1,
+        BindingInvalid => 0,
+    }
+    let installed = match kind {
+        BindingInstallStage => true,
+        BindingInstallEmbed => true,
+        BindingInstall => true,
+        BindingEmbed => false,
+        BindingHost => false,
+        BindingInvalid => false,
+    }
+    let embedded = match kind {
+        BindingInstallStage => true,
+        BindingInstallEmbed => true,
+        BindingEmbed => true,
+        BindingInstall => false,
+        BindingHost => false,
+        BindingInvalid => false,
+    }
+    let staged = match kind {
+        BindingInstallStage => true,
+        BindingInstallEmbed => false,
+        BindingInstall => false,
+        BindingEmbed => false,
+        BindingHost => false,
+        BindingInvalid => false,
+    }
+    let mut ok = header_len != 0 && len >= header_len + 61
+    if ok {
+        let source = base + header_len
+        let hn = rt.load32(source + 32)
+        ok = hn > 0 && (embedded || hn < 4096) && hn <= len - header_len - 61
+        if ok {
+            let hp = source + 36
+            let data = hp + hn
+            h.kind = kind
+            h.installed = installed
+            h.embedded = embedded
+            h.staged = staged
+            h.staged_root = if staged {
+                base + 15
+            } else {
+                0
+            }
+            h.source_pin = source
+            h.helper_ptr = hp
+            h.helper_len = hn
+            h.policy_data = data
+            h.policy_len = base + len - data
+        }
+    }
+    ok
+}
+
 // request is FILE NAME[,NAME]. The base view contains the host or install
 // marker, source pin and helper path or bytes, then the exact policy_encoding
 // bytes emitted by the compiler, including the optional install suffix.
@@ -167,58 +257,35 @@ fn loader_binding(binding: u64, fields: u64, mask: u64, plan: u64, scratch: u64)
         split = split - 1
     }
     let mut code = loader_denied()
-    let mut ok = split > 1 && split < size && len >= 58 && loader_clean(req, size)
+    let header_buf = rt.stack_alloc(bytes[BindingHeader], 8)
+    let mut ok = split > 1
+        && split < size
+        && loader_clean(req, size)
+        && loader_parse_binding_header(base, len, header_buf)
     if ok {
-        // "\0install:", "\0install-embed:", "\0install-stage:" and "\0embed:"
-        let relative = rt.load64(base) == 0x6c6c6174736e6900
-        let tail = rt.load64(base + 8) & 0xffffffffffffff
-        let staged = relative && tail == 0x3a65676174732d
-        let carried = staged || (relative && tail == 0x3a6465626d652d)
-        let installed = carried || (relative && (tail & 255) == 58)
-        let embedded = carried || (rt.load64(base) & 0xffffffffffffff) == 0x3a6465626d6500
-        let header = if staged {
-            527
-        } else if carried {
-            15
-        } else if installed {
-            9
-        } else if embedded {
-            7
-        } else {
-            1
-        }
-        let source = base + header
-        ok = len >= header + 61 && (installed || embedded || rt.load8(base) == 46)
-        let hn = if ok {
-            rt.load32(source + 32)
-        } else {
-            0
-        }
-        let hp = source + 36
-        let data = hp + hn
-        let limit = base + len
-        ok = ok && hn > 0 && (embedded || hn < 4096) && data + 25 <= limit
+        let hdr = rt.borrow(BindingHeader, header_buf)
+        let limit = hdr.policy_data + hdr.policy_len
         let mut dir = 0
-        if ok && (installed || (!embedded && rt.load8(hp) != 47)) {
-            dir = if staged {
-                loader_installation(s.root, base + 15)
+        if hdr.installed || (!hdr.embedded && rt.load8(hdr.helper_ptr) != 47) {
+            dir = if hdr.staged {
+                loader_installation(s.root, hdr.staged_root)
             } else {
                 loader_parent(s.root, loader_executable(s.root))
             }
             ok = dir != 0 && rt.load8(s.root) == 47
         }
-        if embedded {
-            helper = hp
+        if hdr.embedded {
+            helper = hdr.helper_ptr
         } else if ok {
-            ok = if rt.load8(hp) == 47 {
-                loader_copy(helper, 0, hp, hn)
+            ok = if rt.load8(hdr.helper_ptr) == 47 {
+                loader_copy(helper, 0, hdr.helper_ptr, hdr.helper_len)
             } else {
-                loader_path(hp, hn)
+                loader_path(hdr.helper_ptr, hdr.helper_len)
                     && loader_copy(helper, 0, s.root, dir)
-                    && loader_copy(helper, dir, hp, hn)
+                    && loader_copy(helper, dir, hdr.helper_ptr, hdr.helper_len)
             }
         }
-        if ok && installed {
+        if ok && hdr.installed {
             s.installed = 1
             ok = loader_path(req, split - 1)
                 && loader_copy(path, 0, s.root, dir)
@@ -231,11 +298,11 @@ fn loader_binding(binding: u64, fields: u64, mask: u64, plan: u64, scratch: u64)
             ok = loader_copy(path, 0, req, split - 1)
         }
         if ok
-            && loader_equal(data, rt.global(loader_domain), 21)
-            && loader_policy_hash(data, limit - data, binding + 32)
-            && loader_check_file(path, source, 0, installed, scratch) == 0 {
+            && loader_equal(hdr.policy_data, rt.global(loader_domain), 21)
+            && loader_policy_hash(hdr.policy_data, hdr.policy_len, binding + 32)
+            && loader_check_file(path, hdr.source_pin, 0, hdr.installed, scratch) == 0 {
             let r = rt.stack_alloc(bytes[LoaderReader], 8)
-            loader_reader(r, data + 21, limit - data - 21)
+            loader_reader(r, hdr.policy_data + 21, hdr.policy_len - 21)
             if loader_profiles(r, req + split, req + size, fields, selection) {
                 // A policy of host paths has no install record.
                 if rt.load64(r) == limit {
@@ -254,8 +321,8 @@ fn loader_binding(binding: u64, fields: u64, mask: u64, plan: u64, scratch: u64)
                             selection,
                             fields,
                             helper,
-                            if embedded {
-                                hn
+                            if hdr.embedded {
+                                hdr.helper_len
                             } else {
                                 0
                             },
@@ -287,7 +354,7 @@ fn loader_clean_plan(plan: u64) noalloc {
     let p = rt.borrow_mut(LoaderPlan, plan)
     loader_close(p.cwd)
     let staged = p.body + 8388608 + loader_staged()
-    if rt.load8(staged) != 0 {
+    if rt.load8(staged + rt.offset_of(StagedHelper, path)) != 0 {
         loader_unlink(staged)
     }
     if p.length != 0 {

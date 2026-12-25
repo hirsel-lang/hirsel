@@ -4625,8 +4625,8 @@ read it from the same serving record. Fleet's claim protocol is specified in
      inherits. The tree therefore carries its `hirsel.lock`, and its dependencies come
      only from packages the host already holds. A clean exit is a publication H in the
      launcher's code store, which the attempt then admits as `Publication(H)`: admission
-     sees only publications. A refused check is `Uncompiled` with the checker's
-     diagnostics up to [`host.operator.diagnostics_bytes`](../launch-settings.md#host-operator-diagnostics-bytes), with an omission marker if truncated; a compiler out of memory is `Exhausted`. Neither
+     sees only publications. A refused check is `Uncompiled` with bounded checker
+     diagnostics and an omission marker if truncated; a compiler out of memory is `Exhausted`. Neither
      records a recipe. The same tree always gives the same H as `hirsel build --emit recipe --code-store DIR` of the
      same files. A gated source (`Source(tree, gate: true)`) runs the law gate in the same
      scratch after the publish and before it records H's recipe ("The law gate"); a
