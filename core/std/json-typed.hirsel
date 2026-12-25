@@ -864,8 +864,6 @@ fn match_prepared_key(s: String, mut pos: u64, field: Field) -> bool noalloc {
     true
 }
 
-// Append field runs in input order. Only records that need reordering or defaults
-// copy their bytes. The scratch slot and bit ranges nest with read_record calls.
 fn read_record(
     plan: JsonPlan,
     definition: u64,
@@ -877,59 +875,75 @@ fn read_record(
 ) -> Result[(), TypedError] {
     open_typed(s, depth, b'{', mut d)?
     let count = list.len(fields)
-    let start = list.len(out)
-    let parts = list.len(d.parts)
-    let bits = bitset.len(d.seen_fields)
-    list.fill(mut d.parts, count, RecordPart(start: 0, end: 0, marks: 0, mark_end: 0))
-    bitset.resize(mut d.seen_fields, bits + count)
     let prepared = d.mode != EncodeWire
     let mut ordered = true
-    let mut next: u64 = 0
+    let mut prefix: u64 = 0
+    let mut suffix_start: u64 = 0
+    let mut parts: u64 = 0
+    let mut bits: u64 = 0
     let mut ignored: Map[String, ()] = map.new()
     let path = list.len(d.path)
     if !ends(s, mut d.pos, b'}') {
         loop {
             skip(s, mut d.pos)
             let member_at = d.pos
-            let matched = if prepared
+            if prepared
                 && ordered
-                && next < count
-                && match_prepared_key(s, mut d.pos, fields[next]) {
+                && prefix < count
+                && match_prepared_key(s, mut d.pos, fields[prefix]) {
                 push_path(mut d, InputMember(member_at))
-                Some(next)
+                read_shape(plan, fields[prefix].shape, s, depth + 1, mut d, mut out)?
+                prefix += 1
             } else {
                 let mut input = text_input(s)
                 let name = typed_string(mut input, true, mut d)?
                 push_path(mut d, InputMember(member_at))
                 match field_index(fields, name) {
-                    Some(i) => Some(i),
+                    Some(i) => {
+                        if i < prefix {
+                            return Error(typed_input_issue(s, d, member_at, DuplicateMember))
+                        }
+                        if ordered && i == prefix {
+                            read_shape(plan, fields[i].shape, s, depth + 1, mut d, mut out)?
+                            prefix += 1
+                        } else {
+                            let slot = i - prefix
+                            if ordered {
+                                ordered = false
+                                suffix_start = list.len(out)
+                                parts = list.len(d.parts)
+                                bits = bitset.len(d.seen_fields)
+                                let rem = count - prefix
+                                list.fill(
+                                    mut d.parts,
+                                    rem,
+                                    RecordPart(start: 0, end: 0, marks: 0, mark_end: 0),
+                                )
+                                bitset.resize(mut d.seen_fields, bits + rem)
+                            } else if bitset.get(d.seen_fields, bits + slot) {
+                                return Error(typed_input_issue(s, d, member_at, DuplicateMember))
+                            }
+                            bitset.set(mut d.seen_fields, bits + slot)
+                            let field_start = list.len(out)
+                            let marks = list.len(d.marks)
+                            read_shape(plan, fields[i].shape, s, depth + 1, mut d, mut out)?
+                            d.parts[
+                                parts + slot
+                            ] = RecordPart(
+                                start: field_start,
+                                end: list.len(out),
+                                marks,
+                                mark_end: list.len(d.marks),
+                            )
+                        }
+                    },
                     None => if json_schema.rejects_unknown(plan.profile) {
                         return Error(typed_input_issue(s, d, member_at, UnknownMember))
                     } else {
                         remember_member(s, mut ignored, string.from(name), member_at, d)?
                         skip_typed(s, depth + 1, mut d)?
-                        None
                     },
                 }
-            }
-            if let Some(i) = matched {
-                if bitset.get(d.seen_fields, bits + i) {
-                    return Error(typed_input_issue(s, d, member_at, DuplicateMember))
-                }
-                bitset.set(mut d.seen_fields, bits + i)
-                ordered = ordered && i == next
-                next += 1
-                let field_start = list.len(out)
-                let marks = list.len(d.marks)
-                read_shape(plan, fields[i].shape, s, depth + 1, mut d, mut out)?
-                d.parts[
-                    parts + i
-                ] = RecordPart(
-                    start: field_start,
-                    end: list.len(out),
-                    marks,
-                    mark_end: list.len(d.marks),
-                )
             }
             truncate_path(mut d, path)
             if after_typed(s, b'}', mut d)? {
@@ -937,18 +951,62 @@ fn read_record(
             }
         }
     }
-    if !ordered || next != count {
-        reorder_record(plan, definition, fields, s, start, parts, bits, mut d, mut out)?
+    if ordered {
+        if prefix < count {
+            for i in prefix .. count {
+                append_missing_field(plan, definition, fields[i], s, path, mut d, mut out)?
+            }
+        }
+    } else {
+        reorder_record(
+            plan,
+            definition,
+            fields,
+            prefix,
+            s,
+            suffix_start,
+            parts,
+            bits,
+            mut d,
+            mut out,
+        )?
+        list.truncate(mut d.parts, parts)
+        bitset.resize(mut d.seen_fields, bits)
     }
-    list.truncate(mut d.parts, parts)
-    bitset.resize(mut d.seen_fields, bits)
     Ok(())
+}
+
+fn append_missing_field(
+    plan: JsonPlan,
+    definition: u64,
+    field: Field,
+    s: String,
+    path: u64,
+    mut d: ReadTyped,
+    mut out: Bytes,
+) -> Result[(), TypedError] {
+    if let Some(value) = field_default(plan, definition, field) {
+        list.append(mut out, value)
+        Ok(())
+    } else if let Optional(_) = plan.shapes[plan.facts[field.shape].form] {
+        if field.shape != plan.facts[field.shape].form {
+            declared_path(mut d, field.name)
+            source_mark(mut d, list.len(out), false)
+            truncate_path(mut d, path)
+        }
+        codec.put_tag(mut out, 0)
+        Ok(())
+    } else {
+        declared_path(mut d, field.name)
+        Error(typed_input_issue(s, d, d.pos - 1, MissingMember))
+    }
 }
 
 fn reorder_record(
     plan: JsonPlan,
     definition: u64,
     fields: List[Field],
+    prefix: u64,
     s: String,
     start: u64,
     parts: u64,
@@ -960,26 +1018,17 @@ fn reorder_record(
     list.append(mut d.reordered, list.slice(out, start, list.len(out)))
     list.truncate(mut out, start)
     let path = list.len(d.path)
-    for i in 0 .. list.len(fields) {
-        if bitset.get(d.seen_fields, bits + i) {
-            let part = d.parts[parts + i]
+    for i in prefix .. list.len(fields) {
+        let slot = i - prefix
+        if bitset.get(d.seen_fields, bits + slot) {
+            let part = d.parts[parts + slot]
             let dest = list.len(out)
             list.append(mut out, list.slice(d.reordered, part.start - start, part.end - start))
             for mark in part.marks .. part.mark_end {
                 d.marks[mark].pos = dest + (d.marks[mark].pos - part.start)
             }
-        } else if let Some(value) = field_default(plan, definition, fields[i]) {
-            list.append(mut out, value)
-        } else if let Optional(_) = plan.shapes[plan.facts[fields[i].shape].form] {
-            if fields[i].shape != plan.facts[fields[i].shape].form {
-                declared_path(mut d, fields[i].name)
-                source_mark(mut d, list.len(out), false)
-                truncate_path(mut d, path)
-            }
-            codec.put_tag(mut out, 0)
         } else {
-            declared_path(mut d, fields[i].name)
-            return Error(typed_input_issue(s, d, d.pos - 1, MissingMember))
+            append_missing_field(plan, definition, fields[i], s, path, mut d, mut out)?
         }
     }
     Ok(())
