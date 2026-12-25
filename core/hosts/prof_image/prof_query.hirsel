@@ -1206,8 +1206,88 @@ pub fn write_quality(mut b: std.json.Builder, q: QualityReport) -> Result[(), St
 
 // --- Totals / Top (Query 8) ---
 
+type SourceLocation {
+    file: String,
+    line: Option[u32],
+    inlined: bool,
+}
+
+fn frame_location(fr: hprof_format.FrameRow) -> Option[SourceLocation] {
+    let Some(file) = fr.file else {
+        return None
+    }
+    if string.is_empty(file) {
+        return None
+    }
+    let line = match fr.line {
+        Some(n) if n > 0 => Some(n),
+        _ => None,
+    }
+    Some(SourceLocation(file: clone(file), line: line, inlined: fr.inlined))
+}
+
+fn better_location(cur: SourceLocation, cand: SourceLocation) -> bool noalloc {
+    if cand.inlined != cur.inlined {
+        return !cand.inlined
+    }
+    let line_ord = match (cand.line, cur.line) {
+        (Some(a), Some(b)) => order.compare(a, b),
+        (Some(_), None) => Less,
+        (None, Some(_)) => Greater,
+        (None, None) => Equal,
+    }
+    if line_ord != Equal {
+        return line_ord == Less
+    }
+    order.compare(cand.file, cur.file) == Less
+}
+
+fn update_location(mut cur: Option[SourceLocation], cand: Option[SourceLocation]) {
+    if let Some(c) = cand {
+        let replace = match cur {
+            Some(prev) => better_location(prev, c),
+            None => true,
+        }
+        if replace {
+            cur = Some(clone(c))
+        }
+    }
+}
+
+fn function_locations(p: hprof_format.Hprof) -> Map[u64, SourceLocation] {
+    let mut out: Map[u64, SourceLocation] = map.new()
+    for fr in p.frames {
+        let Some(fid) = fr.function_id else {
+            continue
+        }
+        let Some(cand) = frame_location(fr) else {
+            continue
+        }
+        let replace = match map.get(out, fid) {
+            Some(prev) => better_location(prev, cand),
+            None => true,
+        }
+        if replace {
+            map.insert(mut out, fid, take cand)
+        }
+    }
+    out
+}
+
+fn write_optional_line(mut b: std.json.Builder, line: Option[u32]) {
+    prof_export.write_optional_count(
+        mut b,
+        match line {
+            Some(n) => Some(int.widen(n)),
+            None => None,
+        },
+    )
+}
+
 pub type TotalRow {
     key: String,
+    file: Option[String],
+    line: Option[u32],
     self_total: u64,
     inclusive_total: u64,
     sample_count: u64,
@@ -1249,7 +1329,9 @@ fn totals_for(
     apart: StacksApart,
 ) -> Result[List[TotalRow], String] {
     let mut rows: List[TotalRow] = []
+    let mut row_locs: List[Option[SourceLocation]] = []
     let mut positions: Map[String, u64] = map.new()
+    let fn_locs = function_locations(p)
     let gaps = has_gaps(p)
     let mut incomplete = new_incomplete()
     for si in 0u64 .. list.len(p.cpu_samples) {
@@ -1320,6 +1402,8 @@ fn totals_for(
                                     mut rows,
                                     TotalRow(
                                         key: clone(lbl),
+                                        file: None,
+                                        line: None,
                                         self_total: self_add,
                                         inclusive_total: s.period,
                                         sample_count: 1,
@@ -1340,6 +1424,15 @@ fn totals_for(
                                             },
                                     ),
                                 )
+                                list.push(mut row_locs, None)
+                            }
+                        }
+                        if let Some(ri) = option.copied(map.get(positions, lbl)) {
+                            update_location(mut row_locs[ri], frame_location(fr))
+                            if let Some(fid) = fr.function_id {
+                                if let Some(floc) = map.get(fn_locs, fid) {
+                                    update_location(mut row_locs[ri], Some(clone(floc)))
+                                }
                             }
                         }
                     }
@@ -1354,6 +1447,10 @@ fn totals_for(
         rows[i]
             .is_minimum = rows[i].is_minimum
             || may_miss(incomplete, rows[i].incomplete, rows[i].inside)
+        if let Some(loc) = row_locs[i] {
+            rows[i].file = Some(clone(loc.file))
+            rows[i].line = loc.line
+        }
     }
     std.list.sort_stable(
         mut rows,
@@ -1374,6 +1471,10 @@ fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow]) {
     for r in rows {
         std.json.begin_object(mut b)
         std.json.builder_field_str(mut b, "function", r.key)
+        std.json.builder_key(mut b, "file")
+        std.json.builder_opt_str(mut b, r.file)
+        std.json.builder_key(mut b, "line")
+        write_optional_line(mut b, r.line)
         std.json.builder_key(mut b, "self_total")
         prof_export.write_count(mut b, r.self_total)
         std.json.builder_key(mut b, "inclusive_total")
@@ -3106,6 +3207,10 @@ fn write_actions(mut b: std.json.Builder, s: SummaryResult, path: String, w: Wor
             std.json.begin_object(mut b)
             std.json.builder_field_str(mut b, "event", h.event)
             std.json.builder_field_str(mut b, "function", row.key)
+            std.json.builder_key(mut b, "file")
+            std.json.builder_opt_str(mut b, row.file)
+            std.json.builder_key(mut b, "line")
+            write_optional_line(mut b, row.line)
             write_count_field(mut b, "self_total", row.self_total)
             write_count_field(mut b, "inclusive_total", row.inclusive_total)
             std.json.builder_field_bool(mut b, "inclusive_total_is_minimum", row.is_minimum)
@@ -3206,9 +3311,22 @@ pub fn report(
                 } else {
                     ""
                 }
-                string.push(
-                    mut out, "\(h.event) \(row.key) · self \(row.self_total) · inclusive \(bound)\(row.inclusive_total)\n",
-                )
+                match row.file {
+                    Some(f) => match row.line {
+                        Some(
+                            ln,
+                        ) if ln
+                            > 0 => string.push(
+                            mut out, "\(h.event) \(row.key) (\(f):\(ln)) · self \(row.self_total) · inclusive \(bound)\(row.inclusive_total)\n",
+                        ),
+                        _ => string.push(
+                            mut out, "\(h.event) \(row.key) (\(f)) · self \(row.self_total) · inclusive \(bound)\(row.inclusive_total)\n",
+                        ),
+                    },
+                    None => string.push(
+                        mut out, "\(h.event) \(row.key) · self \(row.self_total) · inclusive \(bound)\(row.inclusive_total)\n",
+                    ),
+                }
                 if row.self_total > 0 {
                     action_text(mut out, path, row.key)
                 }

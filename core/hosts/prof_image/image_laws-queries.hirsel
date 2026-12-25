@@ -4142,3 +4142,460 @@ fn profile_queries_refuse_overflowing_weights_losses_and_invalid_counters() {
     p.runtime_gaps[1].tid = 41
     assert(refusal(prof_query.compute_quality(p)) == "profile loss ledger count overflows")
 }
+
+@test
+fn causes_text_honors_task_recording_and_cpu_attribution_matrix() {
+    for task_mode in ["disabled", "disabled_with_mem", "enabled_empty", "recorded"] {
+        for cpu_mode in [
+            "estimated",
+            "throttled",
+            "disabled",
+            "unavailable_zero",
+            "unavailable_samples",
+        ] {
+            let mut b = prof_import.new_builder(100)
+            let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+            let code = result
+                .unwrap(prof_import.add_mapping(
+                mut b,
+                0x7000000,
+                0x7002000,
+                0,
+                "/app",
+                None,
+                None,
+                0,
+            ))
+            let site = stack_site(mut b, code, "main:1 scan:10")
+            if cpu_mode != "unavailable_zero" {
+                for i in 0u64 .. 20 {
+                    cause_sample(mut b, 100, 5 + 10 * i, site)
+                }
+            }
+            let mut meta = run_meta(1000 * CAUSE_MS)
+            meta.freq_hz = if cpu_mode == "unavailable_samples" {
+                0
+            } else {
+                100
+            }
+            let mut p = result.unwrap(prof_import.finalize(take b, meta))
+            if task_mode == "disabled" {
+                hprof_format.meta_set(mut p.meta, "tasks_enabled", "0", true)
+            } else if task_mode == "disabled_with_mem" {
+                hprof_format.meta_set(mut p.meta, "tasks_enabled", "0", true)
+                hprof_format.meta_set(mut p.meta, "memory_enabled", "1", true)
+                hprof_format.meta_set(mut p.meta, "runtime_events", "10", true)
+            } else if task_mode == "enabled_empty" {
+                hprof_format.meta_set(mut p.meta, "tasks_enabled", "1", true)
+            } else {
+                hprof_format.meta_set(mut p.meta, "tasks_enabled", "1", true)
+                list.push(
+                    mut p.tasks,
+                    hprof_format.TaskRow(
+                        id: 1,
+                        parent_id: None,
+                        unit_id: 1,
+                        runtime_id: 1,
+                        start_ns: Some(0),
+                        end_ns: Some(1000 * CAUSE_MS),
+                        start_frame: None,
+                    ),
+                )
+                list.push(
+                    mut p.task_slices,
+                    hprof_format.TaskSliceRow(
+                        id: 1,
+                        task_id: 1,
+                        tid: 100,
+                        writer_sequence: None,
+                        worker_id: None,
+                        state: "running",
+                        wait_reason: None,
+                        object_id: None,
+                        start_ns: 0,
+                        end_ns: Some(1000 * CAUSE_MS),
+                        boundary: None,
+                    ),
+                )
+            }
+            if cpu_mode == "throttled" {
+                hprof_format.meta_set(mut p.meta, "cpu_throttled.cycles", "20", true)
+                hprof_format.meta_set(mut p.meta, "cpu_throttled_ns.cycles", "20000000", true)
+                hprof_format.meta_set(mut p.meta, "cpu_period_retained.cycles", "20", true)
+                hprof_format.meta_set(mut p.meta, "samples_lost", "1", true)
+            } else if cpu_mode == "disabled" {
+                hprof_format.meta_set(mut p.meta, "cpu_enabled", "0", true)
+            }
+            let c = result.unwrap(prof_query.query_causes(p, 10))
+            let expected_attr = if cpu_mode == "unavailable_zero"
+                || cpu_mode == "unavailable_samples" {
+                "unavailable"
+            } else {
+                cpu_mode
+            }
+            assert(
+                c.cpu_attribution
+                    == expected_attr, "\(task_mode)/\(cpu_mode): \(c.cpu_attribution)",
+            )
+            let is_disabled = task_mode == "disabled" || task_mode == "disabled_with_mem"
+            let is_recorded = task_mode == "recorded"
+            assert(c.tasks_recorded == is_recorded && c.tasks_disabled == is_disabled)
+            let text = prof_query.causes_text(c)
+            let disabled_msg =
+                "Tasks were not recorded. Rerun with `hirsel prof run --tasks`. Threads that overlap share their time."
+            let empty_msg =
+                "This capture has no task records, so waits have no cause and threads that overlap share their time."
+            assert(has_sub(text, disabled_msg) == is_disabled, "\(task_mode)/\(cpu_mode): \(text)")
+            assert(
+                !has_sub(
+                    text,
+                    "Task observation was disabled",
+                ), "\(task_mode)/\(cpu_mode): \(text)",
+            )
+            assert(
+                has_sub(text, empty_msg)
+                    == (task_mode == "enabled_empty"), "\(task_mode)/\(cpu_mode): \(text)",
+            )
+            let want_no_thread = !is_recorded
+                && (cpu_mode == "estimated" || cpu_mode == "unavailable_zero")
+            assert(
+                has_sub(text, "no thread seen running (kernel, waiting or idle)")
+                    == want_no_thread, "\(task_mode)/\(cpu_mode): \(text)",
+            )
+            if cpu_mode == "estimated" && !is_recorded {
+                let reason = option.unwrap(clone(c.withheld))
+                if is_disabled {
+                    assert(
+                        has_sub(
+                            reason,
+                            "mostly because tasks were not recorded (rerun with `hirsel prof run --tasks`)",
+                        ),
+                        reason,
+                    )
+                } else {
+                    assert(has_sub(reason, "mostly because its task records are missing"), reason)
+                }
+            }
+            let mut jb = std.json.builder()
+            prof_query.write_causes(mut jb, c)
+            let json = std.json.finish_builder(take jb)
+            assert(has_sub(json, "\"no_thread_seen_ns\":") == !is_recorded, json)
+        }
+    }
+}
+
+@test
+fn canonical_source_locations_appear_in_top_summary_and_related_queries() {
+    for reverse in [false, true] {
+        let mut b = prof_import.new_builder(100)
+        let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+        let code = result
+            .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7004000, 0, "/app", None, None, 0))
+        let f_main = prof_import.intern_function(mut b, Some("app/main"), "main", "main", "hirsel")
+        let f_closure = prof_import.intern_function(
+            mut b,
+            None,
+            "{closure#5}",
+            "{closure#5}",
+            "hirsel",
+        )
+        let f_no_line = prof_import.intern_function(
+            mut b,
+            Some("app/no_line"),
+            "no_line",
+            "no_line",
+            "hirsel",
+        )
+        let f_no_file = prof_import.intern_function(
+            mut b,
+            Some("app/no_file"),
+            "no_file",
+            "no_file",
+            "hirsel",
+        )
+        let main_frame = prof_import.intern_frame(
+            mut b,
+            Some(code),
+            Some(0x10),
+            Some(f_main),
+            Some("main.hirsel"),
+            Some(10),
+            None,
+            false,
+        )
+        let mut closure_specs: List[
+            (u64, Option[String], Option[u32], bool),
+        ] = [
+            (0x20, Some("aaa_inlined.hirsel"), Some(1), true),
+            (0x24, Some(""), Some(5), false),
+            (0x28, None, Some(2), false),
+            (0x2c, Some("priority.hirsel"), Some(420), false),
+            (0x30, Some("priority.hirsel"), Some(400), false),
+            (0x34, Some("zzz_other.hirsel"), Some(400), false),
+            (0x38, Some("priority.hirsel"), Some(0), false),
+        ]
+        if reverse {
+            let mut rev: List[(u64, Option[String], Option[u32], bool)] = []
+            let mut i = list.len(closure_specs)
+            while i > 0 {
+                i -= 1
+                list.push(mut rev, clone(closure_specs[i]))
+            }
+            closure_specs = take rev
+        }
+        let mut closure_frames: List[u64] = []
+        for (pc, file, line, inlined) in closure_specs {
+            list.push(
+                mut closure_frames,
+                prof_import.intern_frame(
+                    mut b,
+                    Some(code),
+                    Some(pc),
+                    Some(f_closure),
+                    file,
+                    line,
+                    None,
+                    inlined,
+                ),
+            )
+        }
+        let no_line_a = prof_import.intern_frame(
+            mut b,
+            Some(code),
+            Some(0x40),
+            Some(f_no_line),
+            Some("util.hirsel"),
+            Some(0),
+            None,
+            false,
+        )
+        let no_line_b = prof_import.intern_frame(
+            mut b,
+            Some(code),
+            Some(0x44),
+            Some(f_no_line),
+            Some("aaa.hirsel"),
+            None,
+            None,
+            false,
+        )
+        let no_file_a = prof_import.intern_frame(
+            mut b,
+            Some(code),
+            Some(0x50),
+            Some(f_no_file),
+            None,
+            Some(7),
+            None,
+            false,
+        )
+        let no_file_b = prof_import.intern_frame(
+            mut b,
+            Some(code),
+            Some(0x54),
+            Some(f_no_file),
+            Some(""),
+            Some(3),
+            None,
+            false,
+        )
+        let cs_main = prof_import.intern_callsite(mut b, None, main_frame)
+        let cs_closure_inlined = prof_import.intern_callsite(
+            mut b,
+            Some(cs_main),
+            if reverse {
+                closure_frames[list.len(closure_frames) - 1]
+            } else {
+                closure_frames[0]
+            },
+        )
+        let cs_no_line = prof_import.intern_callsite(
+            mut b,
+            Some(cs_main),
+            if reverse {
+                no_line_b
+            } else {
+                no_line_a
+            },
+        )
+        let cs_no_file = prof_import.intern_callsite(
+            mut b,
+            Some(cs_main),
+            if reverse {
+                no_file_b
+            } else {
+                no_file_a
+            },
+        )
+        for i in 0u64 .. 60 {
+            cause_sample(mut b, 100, 5 + 10 * i, cs_closure_inlined)
+        }
+        for i in 60u64 .. 80 {
+            cause_sample(mut b, 100, 5 + 10 * i, cs_no_line)
+        }
+        for i in 80u64 .. 100 {
+            cause_sample(mut b, 100, 5 + 10 * i, cs_no_file)
+        }
+        let mut meta = run_meta(1000 * CAUSE_MS)
+        meta.freq_hz = 100
+        let p = result.unwrap(prof_import.finalize(take b, meta))
+        let mut top_b = std.json.builder()
+        prof_query.write_top(
+            mut top_b,
+            result.unwrap(prof_query.query_top(p, None, false, false, "*", 10)),
+        )
+        let top_json = std.json.finish_builder(take top_b)
+        assert(
+            has_sub(
+                top_json,
+                "\"function\":\"{closure#5}\",\"file\":\"priority.hirsel\",\"line\":400",
+            ),
+            top_json,
+        )
+        assert(
+            has_sub(top_json, "\"function\":\"app/no_line\",\"file\":\"aaa.hirsel\",\"line\":null"),
+            top_json,
+        )
+        assert(
+            has_sub(top_json, "\"function\":\"app/no_file\",\"file\":null,\"line\":null"),
+            top_json,
+        )
+        let summary_text = result.unwrap(prof_query.report(p, "cap.hprof", None, 10, false, true))
+        assert(
+            has_sub(summary_text, "cycles {closure#5} (priority.hirsel:400) · self 60"),
+            summary_text,
+        )
+        assert(has_sub(summary_text, "cycles app/no_line (aaa.hirsel) · self 20"), summary_text)
+        assert(has_sub(summary_text, "cycles app/no_file · self 20"), summary_text)
+        assert(
+            has_sub(summary_text, "hirsel prof annotate 'cap.hprof' '{closure#5}'")
+                && has_sub(summary_text, "hirsel prof callers 'cap.hprof' '{closure#5}'"),
+            summary_text,
+        )
+        let summary_json = result.unwrap(prof_query.report(p, "cap.hprof", None, 10, false, false))
+        assert(result.is_ok(std.json.size(summary_json)), summary_json)
+        assert(
+            has_sub(
+                summary_json,
+                "\"function\":\"{closure#5}\",\"file\":\"priority.hirsel\",\"line\":400",
+            ),
+            summary_json,
+        )
+        assert(
+            has_sub(
+                summary_json,
+                "\"event\":\"cycles\",\"function\":\"{closure#5}\",\"file\":\"priority.hirsel\",\"line\":400",
+            ),
+            summary_json,
+        )
+        let mut callers_b = std.json.builder()
+        prof_query.write_related(
+            mut callers_b,
+            result.unwrap(prof_query.query_related(p, "{closure#5}", 1, true, 10)),
+        )
+        let callers_json = std.json.finish_builder(take callers_b)
+        assert(has_sub(callers_json, "\"total_is_minimum\",\"file\",\"line\"]"), callers_json)
+        assert(
+            has_sub(
+                callers_json,
+                "[1,\"app/main\",\"main\",\"main\",60,60,false,\"main.hirsel\",10]",
+            ),
+            callers_json,
+        )
+        let mut callees_b = std.json.builder()
+        prof_query.write_related(
+            mut callees_b,
+            result.unwrap(prof_query.query_related(p, "main", 1, false, 10)),
+        )
+        let callees_json = std.json.finish_builder(take callees_b)
+        assert(
+            has_sub(
+                callees_json,
+                "[1,null,\"{closure#5}\",\"{closure#5}\",60,60,false,\"priority.hirsel\",400]",
+            ),
+            callees_json,
+        )
+        assert(
+            has_sub(
+                callees_json,
+                "[1,\"app/no_line\",\"no_line\",\"no_line\",20,20,false,\"aaa.hirsel\",null]",
+            ),
+            callees_json,
+        )
+        assert(
+            has_sub(
+                callees_json,
+                "[1,\"app/no_file\",\"no_file\",\"no_file\",20,20,false,null,null]",
+            ),
+            callees_json,
+        )
+    }
+}
+
+@test
+fn missing_remarks_reports_capture_and_build_hint() {
+    let base = stack_capture(in_turn(["main:1 hot:40"], 40))
+    let head = stack_capture(in_turn(["main:1 hot:40"], 40))
+    let hint = "Capture with `hirsel prof run`, or build with `hirsel build --report-frames`."
+    let summary_text = result.unwrap(prof_query.report(base, "run.hprof", None, 10, false, true))
+    assert(
+        has_sub(
+            summary_text, "Missed optimizations unavailable · missing compiler remarks. \(hint)",
+        ),
+        summary_text,
+    )
+    let summary_json = result.unwrap(prof_query.report(base, "run.hprof", None, 10, false, false))
+    assert(result.is_ok(std.json.size(summary_json)), summary_json)
+    assert(
+        has_sub(summary_json, "\"reason\":\"missing compiler remarks\"")
+            && has_sub(summary_json, "\"hint\":\"\(hint)\""),
+        summary_json,
+    )
+    let causes_report = result.unwrap(prof_query.report(base, "run.hprof", None, 10, true, true))
+    assert(
+        has_sub(
+            causes_report, "Missed optimizations unavailable · missing compiler remarks. \(hint)",
+        ),
+        causes_report,
+    )
+    let diff_text = result
+        .unwrap(prof_query.comparison(
+        base,
+        head,
+        "base.hprof",
+        "head.hprof",
+        None,
+        None,
+        false,
+        false,
+        100,
+        10,
+        true,
+    ))
+    assert(
+        has_sub(
+            diff_text, "Missed optimizations unavailable · missing compiler remarks in base or head. \(hint)",
+        ),
+        diff_text,
+    )
+    let diff_json = result
+        .unwrap(prof_query.comparison(
+        base,
+        head,
+        "base.hprof",
+        "head.hprof",
+        None,
+        None,
+        false,
+        false,
+        100,
+        10,
+        false,
+    ))
+    assert(result.is_ok(std.json.size(diff_json)), diff_json)
+    assert(
+        has_sub(diff_json, "\"reason\":\"missing compiler remarks in base or head\"")
+            && has_sub(diff_json, "\"hint\":\"\(hint)\""),
+        diff_json,
+    )
+}
