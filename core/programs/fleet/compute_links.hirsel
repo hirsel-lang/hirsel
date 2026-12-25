@@ -335,21 +335,9 @@ type ComputeLinks {
     uplink: Option[ComputeUplink],
     cursor: u64,
     events: List[ComputeEvent],
-    wire: Bytes,
-    tx: List[quic.Output],
-    udp: List[UdpTx],
-    rx: Bytes,
-    rx_packets: List[UdpPacket],
 }
 
-const GATE_CLOSED: u64 = 0xffffffffffffffff
-
-const SEND_BATCH: u64 = 64
-
-const RECEIVE_SLOT: u64 = 1280
-
 fn compute_links(policy: ComputeTransportPolicy, funded: bool, packet_bytes: u16) -> ComputeLinks {
-    let mtu: u64 = int.widen(packet_bytes)
     ComputeLinks(
         policy,
         funded,
@@ -362,11 +350,6 @@ fn compute_links(policy: ComputeTransportPolicy, funded: bool, packet_bytes: u16
         uplink: None,
         cursor: 0,
         events: list.new(),
-        wire: list.with_capacity(SEND_BATCH * mtu),
-        tx: list.with_capacity(SEND_BATCH + 1),
-        udp: list.with_capacity(SEND_BATCH),
-        rx: list.with_capacity(SEND_BATCH * RECEIVE_SLOT + mtu),
-        rx_packets: list.with_capacity(SEND_BATCH),
     )
 }
 
@@ -482,7 +465,9 @@ pub fn compute_send(
         return Error(BadFrame)
     }
     if f.send_kind {
-        let _ = compute_stream_kind(frame[0]) ?=> |_| BadFrame
+        let Some(_) = compute_stream_kind(frame[0]) else {
+            return Error(BadFrame)
+        }
     }
     let size: u32 = list.word_le(frame, at)
     if size > h.compute.policy.frame_bytes || int.widen(size) != list.len(frame) - at - 4 {
@@ -511,7 +496,7 @@ fn advance_compute_read(mut cursor: ComputeReadCursor, input: Bytes, max: u32) -
     while at < list.len(input) {
         match cursor {
             KindByte => {
-                if let Error(_) = compute_stream_kind(input[at]) {
+                if let None = compute_stream_kind(input[at]) {
                     return false
                 }
                 at += 1
@@ -916,237 +901,6 @@ fn compute_stream_event(
     list.push(mut h.compute.events, event)
 }
 
-type UdpCmd: send =
-    UdpSend(Bytes, List[UdpTx], Sender[Result[u64, NetError]])
-    | UdpReuse(Bytes, List[UdpPacket])
-
-type UdpArrival: send = UdpPackets(Bytes, List[UdpPacket], u64) | UdpFailed(NetError)
-
-type UdpIoJob: send {
-    socket: UdpSocket,
-    clock: Clock,
-    interrupt: Clock,
-    cmds: Receiver[UdpCmd],
-    arrivals: Sender[UdpArrival],
-    wake: Sender[()],
-}
-
-pub opaque type UdpPort {
-    io: Task[()],
-    cmds: Sender[UdpCmd],
-    arrivals: Receiver[UdpArrival],
-    interrupt_hand: ClockHand,
-    interrupt_tick: u64,
-}
-
-pub fn close_port(take port: UdpPort) waits {
-    let UdpPort(io: take io, cmds: _, arrivals: _, interrupt_hand: _, interrupt_tick: _) = take port
-    let _ = task.cancel_join(take io)
-}
-
-fn port_send(mut port: UdpPort, data: Bytes, pkts: List[UdpTx]) -> Result[u64, NetError] waits {
-    let (
-        reply_tx,
-        reply_rx,
-    ): (Sender[Result[u64, NetError]], Receiver[Result[u64, NetError]]) = channel.new(1u64)
-    if let Error(_) = channel.send(port.cmds, UdpSend(clone(data), clone(pkts), take reply_tx)) {
-        return Error(Reset)
-    }
-    port.interrupt_tick += 1u64
-    core.clock.advance_to(mut port.interrupt_hand, port.interrupt_tick)
-    match channel.receive_until(reply_rx, Never) {
-        Ok(res) => res,
-        Error(_) => Error(Reset),
-    }
-}
-
-fn flush_prepare(mut h: HostLinks, now: u64) -> (Option[u64], bool, u64) {
-    list.clear(mut h.compute.wire)
-    list.clear(mut h.compute.tx)
-    list.clear(mut h.compute.udp)
-    expire_authority(mut h)
-    let deadline = quic.poll(mut h.ep, mut h.compute.wire, mut h.compute.tx, now)
-    let mut wait = now
-    for o in h.compute.tx {
-        if let Transmit(to: to, at: at, len: len, ecn: ecn, send_at: send_at) = o {
-            list.push(mut h.compute.udp, UdpTx(to, at: at, len: len, ecn: ecn, dscp: 0))
-            if wait == now && send_at > now {
-                wait = send_at
-            }
-        }
-    }
-    let full = list.len(h.compute.udp) >= SEND_BATCH
-    (deadline, full, wait)
-}
-
-fn flush_commit(
-    mut h: HostLinks,
-    clock: Clock,
-    now: u64,
-    deadline: Option[u64],
-    full: bool,
-    res: Result[u64, NetError],
-) -> Result[(u64, Option[u64], bool), NetError] {
-    match res {
-        Ok(k) => {
-            quic.committed(mut h.ep, host.mono_ns(clock), k)
-            let mut sent = 0u64
-            for i in 0 .. k {
-                let UdpTx(len: len, ..) = h.compute.udp[i]
-                sent += len
-            }
-            Ok((sent, deadline, full))
-        },
-        Error(err) => {
-            quic.committed(mut h.ep, now, 0)
-            Error(err)
-        },
-    }
-}
-
-fn flush(
-    mut h: HostLinks,
-    clock: Clock,
-    mut socket: UdpSocket,
-    now: u64,
-) -> Result[(u64, Option[u64], bool), NetError] waits {
-    let (deadline, full, wait) = flush_prepare(mut h, now)
-    if list.len(h.compute.udp) == 0 {
-        quic.committed(mut h.ep, now, 0)
-        return Ok((0u64, deadline, full))
-    }
-    if wait > now {
-        host.sleep_until(clock, wait)
-    }
-    if h.confirmed_until != 0 && !authority_live(h, boot_now(h)) {
-        quic.committed(mut h.ep, now, 0)
-        expire_authority(mut h)
-        return Ok((0u64, deadline, full))
-    }
-    let res = host.udp_send(mut socket, h.compute.wire, h.compute.udp, Never)
-    flush_commit(mut h, clock, now, deadline, full, res)
-}
-
-fn flush_on_port(
-    mut h: HostLinks,
-    clock: Clock,
-    mut port: UdpPort,
-    now: u64,
-) -> Result[(u64, Option[u64], bool), NetError] waits {
-    let (deadline, full, wait) = flush_prepare(mut h, now)
-    if list.len(h.compute.udp) == 0 {
-        quic.committed(mut h.ep, now, 0)
-        return Ok((0u64, deadline, full))
-    }
-    if wait > now {
-        host.sleep_until(clock, wait)
-    }
-    if h.confirmed_until != 0 && !authority_live(h, boot_now(h)) {
-        quic.committed(mut h.ep, now, 0)
-        expire_authority(mut h)
-        return Ok((0u64, deadline, full))
-    }
-    let res = port_send(mut port, h.compute.wire, h.compute.udp)
-    flush_commit(mut h, clock, now, deadline, full, res)
-}
-
-fn udp_io_loop(take job: UdpIoJob) waits {
-    let UdpIoJob(
-        socket: take sock0,
-        clock,
-        interrupt,
-        cmds: take cmds,
-        arrivals: take arrivals,
-        wake: take wake,
-    ) = take job
-    let mut sock = take sock0
-    let mut rx_buf: Option[
-        (Bytes, List[UdpPacket]),
-    ] = Some((
-        list.with_capacity(SEND_BATCH * RECEIVE_SLOT + 1536u64),
-        list.with_capacity(SEND_BATCH),
-    ))
-    loop {
-        let seen = host.mono_ns(interrupt)
-        let cmd = if option.is_none(rx_buf) {
-            channel.receive_until(cmds, Never)
-        } else {
-            channel.try_receive(cmds)
-        }
-        match take cmd {
-            Ok(UdpSend(take data, take pkts, take reply)) => {
-                let res = host.udp_send(mut sock, data, pkts, Never)
-                let _ = channel.send(reply, take res)
-            },
-            Ok(UdpReuse(take buf, take pkts)) => {
-                rx_buf = Some((take buf, take pkts))
-            },
-            Error(Closed) => return,
-            Error(Empty) => {
-                let Some((take b0, take p0)) = replace(mut rx_buf, None) else {
-                    return
-                }
-                let mut buf = take b0
-                let mut pkts = take p0
-                list.clear(mut buf)
-                list.clear(mut pkts)
-                match host.udp_recv(mut sock, mut buf, mut pkts, At(interrupt, seen + 1u64)) {
-                    Ok(_) => {
-                        let at = host.mono_ns(clock)
-                        if let Error(
-                            _,
-                        ) = channel.send(arrivals, UdpPackets(take buf, take pkts, at)) {
-                            return
-                        }
-                        // wake-only: UdpPackets is already queued in arrivals; a pending wake already wakes the loop
-                        let _ = channel.try_send(wake, ())
-                    },
-                    Error(TimedOut) | Error(Refused) | Error(Unreachable) => {
-                        rx_buf = Some((take buf, take pkts))
-                    },
-                    Error(err) => {
-                        let _ = channel.send(arrivals, UdpFailed(err))
-                        // wake-only: UdpFailed is already queued in arrivals; a pending wake already wakes the loop
-                        let _ = channel.try_send(wake, ())
-                        return
-                    },
-                }
-            },
-        }
-    }
-}
-
-pub fn open_port(
-    tasks: Tasks,
-    clock: Clock,
-    take socket: UdpSocket,
-    take wake: Sender[()],
-) -> UdpPort waits {
-    let (cmds_tx, cmds_rx): (Sender[UdpCmd], Receiver[UdpCmd]) = channel.new(4u64)
-    let (arr_tx, arr_rx): (Sender[UdpArrival], Receiver[UdpArrival]) = channel.new(2u64)
-    let (interrupt, take interrupt_hand) = provide.clock(0u64, 0u64)
-    let io = task.spawn(
-        tasks,
-        bytes 1048576u64,
-        UdpIoJob(
-            socket: take socket,
-            clock,
-            interrupt,
-            cmds: take cmds_rx,
-            arrivals: take arr_tx,
-            wake: take wake,
-        ),
-        udp_io_loop,
-    )
-    UdpPort(
-        io: take io,
-        cmds: take cmds_tx,
-        arrivals: take arr_rx,
-        interrupt_hand: take interrupt_hand,
-        interrupt_tick: 0u64,
-    )
-}
-
 fn due_release(h: HostLinks, now: u64) -> Option[u64] noalloc {
     let Some(up) = h.compute.uplink else {
         return None
@@ -1226,103 +980,6 @@ fn begin_compute_burst(mut h: HostLinks, at: u64) -> Option[u64] {
     } else {
         None
     }
-}
-
-fn send_round(
-    mut h: HostLinks,
-    clock: Clock,
-    mut socket: UdpSocket,
-    now: u64,
-) -> Result[u64, NetError] waits {
-    let (control, deadline, full) = flush(mut h, clock, mut socket, now)?
-    if let Some(mut up) = h.compute.uplink {
-        compute_charge_uplink(mut up, now, control)
-    }
-    let mut wake = if full {
-        now
-    } else {
-        match deadline {
-            Some(at) => at,
-            None => GATE_CLOSED,
-        }
-    }
-    let at = host.mono_ns(clock)
-    if let Some(node) = begin_compute_burst(mut h, at) {
-        let (burst, _, _) = flush(mut h, clock, mut socket, at)?
-        finish_compute_burst(mut h, node, at, burst)
-    }
-    if let Some(next) = next_release(h) {
-        wake = order.min(wake, next)
-    }
-    place_data_release_turn(mut h, clock, mut socket, host.mono_ns(clock), mut wake)?
-    Ok(wake)
-}
-
-fn send_round_port(
-    mut h: HostLinks,
-    clock: Clock,
-    mut port: UdpPort,
-    now: u64,
-) -> Result[u64, NetError] waits {
-    let (control, deadline, full) = flush_on_port(mut h, clock, mut port, now)?
-    if let Some(mut up) = h.compute.uplink {
-        compute_charge_uplink(mut up, now, control)
-    }
-    let mut wake = if full {
-        now
-    } else {
-        match deadline {
-            Some(at) => at,
-            None => GATE_CLOSED,
-        }
-    }
-    let at = host.mono_ns(clock)
-    if let Some(node) = begin_compute_burst(mut h, at) {
-        let (burst, _, _) = flush_on_port(mut h, clock, mut port, at)?
-        finish_compute_burst(mut h, node, at, burst)
-    }
-    if let Some(next) = next_release(h) {
-        wake = order.min(wake, next)
-    }
-    place_data_release_turn_port(mut h, clock, mut port, host.mono_ns(clock), mut wake)?
-    Ok(wake)
-}
-
-fn receive_round(
-    mut h: HostLinks,
-    clock: Clock,
-    mut socket: UdpSocket,
-    wake: u64,
-    mut events: List[quic.Event],
-) -> Result[(), NetError] waits {
-    let mut buf = replace(mut h.compute.rx, b"")
-    let mut packets = replace(mut h.compute.rx_packets, list.new())
-    list.clear(mut buf)
-    list.clear(mut packets)
-    let now = host.mono_ns(clock)
-    let mut failed: Option[NetError] = None
-    match host.udp_recv(mut socket, mut buf, mut packets, At(clock, order.max(wake, now + 1))) {
-        Ok(_) => (),
-        Error(TimedOut) => (),
-        Error(err) => {
-            failed = Some(err)
-        },
-    }
-    let at = host.mono_ns(clock)
-    for p in packets {
-        let UdpPacket(peer, at: start, len, truncated, ecn, ..) = p
-        if truncated {
-            quic.drop_truncated(mut h.ep)
-        } else {
-            quic.receive_datagram(mut h.ep, mut events, at, peer, ecn, mut buf, start, len)
-        }
-    }
-    h.compute.rx = take buf
-    h.compute.rx_packets = take packets
-    if let Some(err) = failed {
-        return Error(err)
-    }
-    Ok(())
 }
 
 fn refill_reads(mut h: HostLinks) {

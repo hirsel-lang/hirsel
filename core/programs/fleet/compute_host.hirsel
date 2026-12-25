@@ -6,6 +6,7 @@ pub opaque type Channel {
     initiator: bool,
     opening: bool,
     input: Bytes,
+    read_at: u64,
     closed: bool
 }
 
@@ -45,6 +46,7 @@ fn channel(
         initiator,
         opening: true,
         input: list.with_capacity(compute.session.MAX_PAYLOAD + 5),
+        read_at: 0,
         closed: false,
     )
 }
@@ -87,11 +89,11 @@ pub fn send(
     }
     let c: std.codec.Codec[compute.service.Message] = std.codec.of()
     let prefix = if ch.opening {
-        Some(ch.kind)
+        Some(host_links.compute_kind_byte(ch.kind))
     } else {
         None
     }
-    let frame = host_links.encode_compute_frame(c, message, 65536, prefix) ?=> |_| Protocol
+    let frame = host_links.encode_frame(c, message, 65536, prefix) ?=> |_| Protocol
     host_links.compute_send(mut h, ch.peer, ch.generation, ch.stream, take frame) ?=> |_| Blocked
     ch.opening = false
     Ok(())
@@ -115,6 +117,8 @@ pub fn open(
     Ok(take ch)
 }
 
+/// `read_at` marks how much of `input` earlier calls consumed, so a full buffer of small
+/// frames is copied down once rather than after every frame.
 fn receive_frame[T](
     mut h: host_links.HostLinks,
     mut ch: Channel,
@@ -123,37 +127,44 @@ fn receive_frame[T](
     if ch.closed || host_links.compute_generation(h, ch.peer) != Some(ch.generation) {
         return Error(Lost)
     }
-    let (
-        _,
-        ended,
-    ) = host_links.compute_read(mut h, ch.peer, ch.generation, ch.stream, mut ch.input) ?=> |_| Lost
-    if ended {
-        return Error(Lost)
-    }
-    if list.is_empty(ch.input) {
-        return Ok(None)
-    }
-    let mut offset: u64 = 0
-    if ch.opening {
-        if result.ok(host_links.compute_stream_kind(ch.input[0])) != Some(ch.kind) {
-            return Error(Protocol)
+    loop {
+        let (
+            _,
+            ended,
+        ) = host_links.compute_read(mut h, ch.peer, ch.generation, ch.stream, mut ch.input)
+            ?=> |_| Lost
+        if ended {
+            return Error(Lost)
         }
-        offset = 1
+        let held = list.len(ch.input)
+        if ch.read_at == held {
+            return Ok(None)
+        }
+        let mut at = ch.read_at
+        if ch.opening {
+            if host_links.compute_stream_kind(ch.input[at]) != Some(ch.kind) {
+                return Error(Protocol)
+            }
+            at += 1
+        }
+        let decoded = host_links.decode_frame(c, list.slice(ch.input, at, held), 65536)
+            ?=> |_| Protocol
+        if let Some((take msg, n)) = take decoded {
+            ch.opening = false
+            ch.read_at = at + n
+            if ch.read_at == held {
+                list.clear(mut ch.input)
+                ch.read_at = 0
+            }
+            return Ok(Some(take msg))
+        }
+        if ch.read_at == 0 {
+            return Ok(None)
+        }
+        list.copy_within(mut ch.input, ch.read_at, 0, held - ch.read_at)
+        list.truncate(mut ch.input, held - ch.read_at)
+        ch.read_at = 0
     }
-    let decoded = host_links.decode_compute_frame(
-        c,
-        list.slice(ch.input, offset, list.len(ch.input)),
-        65536,
-    )
-        ?=> |_| Protocol
-    let Some((take msg, n)) = take decoded else {
-        return Ok(None)
-    }
-    ch.opening = false
-    let mut next: Bytes = list.with_capacity(compute.session.MAX_PAYLOAD + 5)
-    list.append(mut next, list.slice(ch.input, offset + n, list.len(ch.input)))
-    ch.input = take next
-    Ok(Some(take msg))
 }
 
 pub fn read(

@@ -11,6 +11,9 @@ const INGRESS_LINK_SEND_NS: u64 = 1000000000u64
 
 const INGRESS_LEG_ENDED: u64 = 1u64
 
+/// What all legs may hold for sessions that are not writable, as the runner's own end does.
+const INGRESS_HELD_BYTES: u64 = 2097152u64
+
 type SessionKey = (u64, quic.StreamId, u64)
 
 type RequestedRoute {
@@ -18,13 +21,20 @@ type RequestedRoute {
     spec: RemoteRouteSpec,
 }
 
+/// A leg waits for its far end to be admitted or dialed, then carries frames both ways.
+/// A closing leg has only parked frames left to send before its session closes.
+type LegPhase: key = LegWaiting | LegReady | LegClosing
+
 type IngressLeg {
     guard: runner.FleetIngressGuard,
+    checked: u64,
     session: SessionKey,
     key: Bytes,
     revision: u64,
     outbound: bool,
-    ready: bool,
+    phase: LegPhase,
+    parked: deque.Deque[Bytes],
+    parked_bytes: u64,
 }
 
 pub opaque type IngressBridge {
@@ -37,6 +47,7 @@ pub opaque type IngressBridge {
     orders: List[runner.FleetIngressEnvelope],
     next_revision: u64,
     next_leg: u64,
+    checks: u64,
 }
 
 pub fn ingress_bridge() -> IngressBridge {
@@ -50,6 +61,7 @@ pub fn ingress_bridge() -> IngressBridge {
         orders: list.new(),
         next_revision: 1,
         next_leg: 2,
+        checks: 1,
     )
 }
 
@@ -61,10 +73,12 @@ pub fn set_remote_route(mut b: IngressBridge, take key: Bytes, take spec: Remote
     }
     let revision = b.next_revision
     b.next_revision += 1
+    b.checks += 1
     map.insert(mut b.specs, take key, RequestedRoute(revision, spec: take spec))
 }
 
 pub fn clear_remote_route(mut b: IngressBridge, key: Bytes) {
+    b.checks += 1
     let _ = map.remove(mut b.specs, key)
 }
 
@@ -106,11 +120,16 @@ fn spec_binding(spec: RemoteRouteSpec) -> runner.RemoteHolderBinding {
     )
 }
 
-fn queue_order(
-    mut queued: List[runner.FleetIngressEnvelope],
+fn queue_order(mut b: IngressBridge, take order: runner.FleetIngressOrder) {
+    list.push(mut b.orders, runner.FleetIngressEnvelope(order: take order, guard: None))
+}
+
+fn queue_guarded(
+    mut b: IngressBridge,
     take order: runner.FleetIngressOrder,
+    take guard: runner.FleetIngressGuard,
 ) {
-    list.push(mut queued, runner.FleetIngressEnvelope(order: take order, guard: None))
+    list.push(mut b.orders, runner.FleetIngressEnvelope(order: take order, guard: Some(take guard)))
 }
 
 fn same_binding(a: runner.FleetIngressGuard, b: runner.FleetIngressGuard) -> bool {
@@ -168,59 +187,94 @@ fn inbound_guard(
     book: RouteBook,
     h: host_links.HostLinks,
     key: Bytes,
-    id: SessionKey,
+    node: u64,
 ) -> Option[runner.FleetIngressGuard] {
-    let bound = map.get(book.installed, (clone(key), id.0))?
-    if !host_links.place_data_session_live(h, id.0, id.1, id.2, false)
-        || !host_links.place_data_session_matches(
-            h,
-            id.0,
-            id.1,
-            key,
-            bound.grant.tenure,
-            bound.auth,
-        ) {
-        return None
-    }
-    reader_guard(book, h, bound, id.0)
+    let bound = map.get(book.installed, (clone(key), node))?
+    reader_guard(book, h, bound, node)
 }
 
-fn leg_guard(
+fn route_guard(
     b: IngressBridge,
     book: RouteBook,
     h: host_links.HostLinks,
     leg: IngressLeg,
 ) -> Option[runner.FleetIngressGuard] {
-    let id = leg.session
+    if !leg.outbound {
+        return inbound_guard(book, h, leg.key, leg.session.0)
+    }
+    let route = map.get(b.specs, leg.key)?
+    let registered = map.get(b.registered, leg.key)?
+    if route.revision != leg.revision
+        || registered.0 != leg.revision
+        || route.spec.node != leg.session.0 {
+        return None
+    }
+    registration_guard(book, h, leg.key, route.spec)
+}
+
+/// The guard a leg's traffic carries now, or `None` once its route no longer covers it. The
+/// route is looked up once per step. Its session may already have ended after sending frames
+/// that are still to be delivered.
+fn leg_route(
+    mut b: IngressBridge,
+    book: RouteBook,
+    h: host_links.HostLinks,
+    id: u64,
+) -> Option[runner.FleetIngressGuard] {
+    let leg = map.get(b.legs, id)?
     if host_links.boot_now(h) >= leg.guard.deadline {
         return None
     }
-    let guard = if !leg.outbound {
-        inbound_guard(book, h, leg.key, id)?
-    } else {
-        let route = map.get(b.specs, leg.key)?
-        let registered = map.get(b.registered, leg.key)?
-        if route.revision != leg.revision
-            || registered.0 != leg.revision
-            || route.spec.node != id.0
-            || host_links.place_data_session_id(h, id.0, id.1) != Some(id.2)
-            || !host_links.place_data_session_matches(
-                h,
-                id.0,
-                id.1,
-                leg.key,
-                route.spec.tenure,
-                route.spec.auth,
-            )
-            || (leg.ready && !host_links.place_data_session_live(h, id.0, id.1, id.2, true)) {
-            return None
-        }
-        registration_guard(book, h, leg.key, route.spec)?
+    if leg.checked == b.checks {
+        return Some(clone(leg.guard))
     }
+    let guard = route_guard(b, book, h, leg)?
     if !same_binding(guard, leg.guard) {
         return None
     }
+    let renewed = !leg.outbound && leg.phase != LegClosing && guard.deadline != leg.guard.deadline
+    let checks = b.checks
+    let _ = map.update(
+        mut b.legs,
+        id,
+        scoped fn(mut leg: IngressLeg) {
+            leg.guard = clone(guard)
+            leg.checked = checks
+        },
+    )
+    if renewed {
+        queue_guarded(mut b, RefreshLeg(id), clone(guard))
+    }
     Some(take guard)
+}
+
+fn leg_live(h: host_links.HostLinks, leg: IngressLeg) -> bool {
+    let (node, stream, sid) = leg.session
+    if leg.outbound && leg.phase == LegWaiting {
+        return host_links.place_data_session_id(h, node, stream) == Some(sid)
+    }
+    host_links.place_data_session_live(h, node, stream, sid, leg.outbound)
+}
+
+fn ingress_leg(
+    take guard: runner.FleetIngressGuard,
+    checked: u64,
+    session: SessionKey,
+    take key: Bytes,
+    revision: u64,
+    outbound: bool,
+) -> IngressLeg {
+    IngressLeg(
+        guard: take guard,
+        checked,
+        session,
+        key: take key,
+        revision,
+        outbound,
+        phase: LegWaiting,
+        parked: deque.new(),
+        parked_bytes: 0,
+    )
 }
 
 fn forget_leg(mut b: IngressBridge, id: u64) -> Option[IngressLeg] {
@@ -235,16 +289,83 @@ fn end_leg(mut b: IngressBridge, id: u64, why: runner.RemoteRouteRefusal, code: 
     let Some(leg) = forget_leg(mut b, id) else {
         return
     }
-    if leg.outbound && !leg.ready {
-        queue_order(mut b.orders, LegRefused(id, why))
+    if leg.phase == LegClosing {
+        return
+    }
+    if leg.outbound && leg.phase == LegWaiting {
+        queue_order(mut b, LegRefused(id, why))
     } else {
-        queue_order(mut b.orders, LegClose(id, code))
+        queue_order(mut b, LegClose(id, code))
+    }
+}
+
+fn break_leg(
+    mut b: IngressBridge,
+    mut h: host_links.HostLinks,
+    id: u64,
+    why: runner.RemoteRouteRefusal,
+) {
+    let Some(leg) = map.get(b.legs, id) else {
+        return
+    }
+    let session = leg.session
+    end_leg(mut b, id, why, Some(INGRESS_LEG_ENDED))
+    reset_session(mut h, session)
+}
+
+/// Sends a leg's parked frames in order until its session refuses one, which stays parked for
+/// `PlaceDataWritable`. A closing leg closes its session once nothing is parked.
+fn flush_leg(mut b: IngressBridge, mut h: host_links.HostLinks, id: u64) {
+    let Some(take held) = map.remove(mut b.legs, id) else {
+        return
+    }
+    let mut leg = take held
+    let (node, stream, _) = leg.session
+    let mut broken = false
+    while let Some(frame) = deque.front(leg.parked) {
+        match host_links.place_data_send_frame(mut h, node, stream, clone(frame)) {
+            Ok(_) => {
+                leg.parked_bytes -= list.len(frame)
+                let _ = deque.pop_front(mut leg.parked)
+            },
+            Error(Transport(Limit)) => break,
+            Error(_) => {
+                broken = true
+                break
+            },
+        }
+    }
+    let closes = leg.phase == LegClosing && deque.is_empty(leg.parked)
+    map.insert(mut b.legs, id, take leg)
+    if broken {
+        break_leg(mut b, mut h, id, Unavailable)
+    } else if closes {
+        let _ = forget_leg(mut b, id)
+        let _ = host_links.place_data_close_session(mut h, node, stream, 1000u16)
+    }
+}
+
+/// Ends the leg furthest behind while the legs together hold more than their budget.
+fn bound_parked(mut b: IngressBridge, mut h: host_links.HostLinks) {
+    loop {
+        let mut held = 0u64
+        let mut most: Option[(u64, u64)] = None
+        for (id, leg) in b.legs {
+            held += leg.parked_bytes
+            most = order.max(most, Some((leg.parked_bytes, id)))
+        }
+        let Some((_, behind)) = most else {
+            return
+        }
+        if held <= INGRESS_HELD_BYTES {
+            return
+        }
+        break_leg(mut b, mut h, behind, Unavailable)
     }
 }
 
 fn open_leg(
     mut b: IngressBridge,
-    book: RouteBook,
     mut h: host_links.HostLinks,
     id: u64,
     take key: Bytes,
@@ -252,23 +373,17 @@ fn open_leg(
     take credential: Bytes,
 ) {
     if id % 2u64 == 0u64 || map.contains(b.legs, id) {
-        queue_order(mut b.orders, LegRefused(id, Denied))
+        queue_order(mut b, LegRefused(id, Denied))
         return
     }
-    let Some(route) = map.get(b.specs, key) else {
-        queue_order(mut b.orders, LegRefused(id, StaleTenure))
+    let (Some(route), Some(held)) = (map.get(b.specs, key), map.get(b.registered, key)) else {
+        queue_order(mut b, LegRefused(id, StaleTenure))
         return
     }
-    let Some(guard) = registration_guard(book, h, key, route.spec) else {
-        queue_order(mut b.orders, LegRefused(id, StaleTenure))
-        return
-    }
-    let current = match map.get(b.registered, key) {
-        Some(held) => held.0 == route.revision && held.1 == guard,
-        None => false,
-    }
-    if !current || spec_binding(route.spec) != binding {
-        queue_order(mut b.orders, LegRefused(id, StaleTenure))
+    if held.0 != route.revision
+        || host_links.boot_now(h) >= held.1.deadline
+        || spec_binding(route.spec) != binding {
+        queue_order(mut b, LegRefused(id, StaleTenure))
         return
     }
     let node = route.spec.node
@@ -280,37 +395,29 @@ fn open_leg(
         auth: clone(route.spec.auth),
         credential: take credential,
     )
+    let leg_guard = clone(held.1)
+    let revision = route.revision
     let Ok(stream) = host_links.place_data_open_session(mut h, node, take open) else {
-        queue_order(mut b.orders, LegRefused(id, Busy))
+        queue_order(mut b, LegRefused(id, Busy))
         return
     }
     let Some(sid) = host_links.place_data_session_id(h, node, stream) else {
-        queue_order(mut b.orders, LegRefused(id, Unavailable))
+        queue_order(mut b, LegRefused(id, Unavailable))
         return
     }
     let session = (node, stream, sid)
     map.insert(mut b.sessions, session, id)
-    map.insert(
-        mut b.legs,
-        id,
-        IngressLeg(
-            guard: take guard,
-            session,
-            key: take key,
-            revision: route.revision,
-            outbound: true,
-            ready: false,
-        ),
-    )
+    let leg = ingress_leg(take leg_guard, b.checks, session, take key, revision, true)
+    map.insert(mut b.legs, id, take leg)
 }
 
 fn step_event(
     mut b: IngressBridge,
     book: RouteBook,
     mut h: host_links.HostLinks,
-    ev: host_links.PlaceDataEvent,
+    take ev: host_links.PlaceDataEvent,
 ) {
-    match ev {
+    match take ev {
         PlaceDataControlMsg(node, msg: ControlTenureRevoke(key, epoch)) => {
             let withdraw = match map.get(b.specs, key) {
                 Some(route) => route.spec.node == node && route.spec.tenure.epoch == epoch,
@@ -324,94 +431,75 @@ fn step_event(
             node,
             stream,
             session_id: sid,
-            place_key: key,
+            place_key: take key,
             tenure_epoch: epoch,
-            credential,
+            credential: take credential,
         ) => {
             let session = (node, stream, sid)
             if map.contains(b.sessions, session) {
                 return
             }
             if !host_links.place_data_session_live(h, node, stream, sid, false)
-                || !host_links.place_data_session_target(h, node, stream, key, epoch) {
+                || !host_links.place_data_session_target(h, node, stream, key, epoch)
+                || b.next_leg > 18446744073709551613u64 {
                 reset_session(mut h, session)
                 return
             }
-            let Some(guard) = inbound_guard(book, h, key, session) else {
-                reset_session(mut h, session)
-                return
-            }
-            if b.next_leg > 18446744073709551613u64 {
+            let Some(take guard) = inbound_guard(book, h, key, node) else {
                 reset_session(mut h, session)
                 return
             }
             let id = b.next_leg
             b.next_leg += 2
             map.insert(mut b.sessions, session, id)
-            map.insert(
-                mut b.legs,
-                id,
-                IngressLeg(
-                    guard: take guard,
-                    session,
-                    key: clone(key),
-                    revision: 0,
-                    outbound: false,
-                    ready: false,
-                ),
-            )
-            queue_order(mut b.orders, DialHolder(id, clone(key), clone(credential)))
+            let leg = ingress_leg(clone(guard), b.checks, session, clone(key), 0, false)
+            map.insert(mut b.legs, id, take leg)
+            queue_guarded(mut b, DialHolder(id, take key, take credential), take guard)
         },
         PlaceDataSessionAdmitted(node, stream, session_id: sid, tenure_epoch: epoch) => {
             let session = (node, stream, sid)
             let Some(id) = option.copied(map.get(b.sessions, session)) else {
                 return
             }
-            let Some(take held) = map.remove(mut b.legs, id) else {
+            let Some(leg) = map.get(b.legs, id) else {
                 return
             }
-            let mut leg = take held
-            if !leg.outbound || leg.ready {
-                map.insert(mut b.legs, id, take leg)
+            if !leg.outbound || leg.phase != LegWaiting {
                 return
             }
             let current = match map.get(b.specs, leg.key) {
                 Some(route) => route.spec.tenure.epoch == epoch,
                 None => false,
             }
-            leg.ready = true
-            if current && option.is_some(leg_guard(b, book, h, leg)) {
-                map.insert(mut b.legs, id, take leg)
-                queue_order(mut b.orders, LegAccepted(id))
-            } else {
-                let _ = map.remove(mut b.sessions, session)
-                queue_order(mut b.orders, LegRefused(id, StaleTenure))
-                reset_session(mut h, session)
+            if current {
+                if let Some(take guard) = leg_route(mut b, book, h, id) {
+                    set_phase(mut b, id, LegReady)
+                    queue_guarded(mut b, LegAccepted(id), take guard)
+                    return
+                }
             }
+            break_leg(mut b, mut h, id, StaleTenure)
         },
         PlaceDataSessionRefused(node, stream, why, session_id: sid) => {
             let Some(id) = option.copied(map.get(b.sessions, (node, stream, sid))) else {
                 return
             }
-            if let Some(leg) = forget_leg(mut b, id) {
-                list.push(mut b.refusals, (clone(leg.key), why))
-                queue_order(mut b.orders, LegRefused(id, map_refusal(why)))
+            if let Some(take leg) = forget_leg(mut b, id) {
+                let IngressLeg(key: take key, ..) = take leg
+                list.push(mut b.refusals, (take key, why))
+                queue_order(mut b, LegRefused(id, map_refusal(why)))
             }
         },
-        PlaceDataSessionFrame(node, stream, payload, session_id: sid) => {
-            let session = (node, stream, sid)
-            let Some(id) = option.copied(map.get(b.sessions, session)) else {
+        PlaceDataSessionFrame(node, stream, payload: take payload, session_id: sid) => {
+            let Some(id) = option.copied(map.get(b.sessions, (node, stream, sid))) else {
                 return
             }
-            let live = match map.get(b.legs, id) {
-                Some(leg) => option.is_some(leg_guard(b, book, h, leg)),
-                None => false,
+            if leg_phase(b, id) == Some(LegClosing) {
+                return
             }
-            if live {
-                queue_order(mut b.orders, LegFrame(id, clone(payload)))
-            } else {
-                end_leg(mut b, id, StaleTenure, Some(INGRESS_LEG_ENDED))
-                reset_session(mut h, session)
+            match leg_route(mut b, book, h, id) {
+                Some(take guard) => queue_guarded(mut b, LegFrame(id, take payload), take guard),
+                None => break_leg(mut b, mut h, id, StaleTenure),
             }
         },
         PlaceDataSessionClosed(node, stream, code: _, session_id: sid) => {
@@ -425,28 +513,58 @@ fn step_event(
                 end_leg(mut b, id, SessionReset(code), Some(code))
             }
         },
+        PlaceDataWritable(node, stream) => {
+            let Some(sid) = host_links.place_data_session_id(h, node, stream) else {
+                return
+            }
+            let Some(id) = option.copied(map.get(b.sessions, (node, stream, sid))) else {
+                return
+            }
+            if option.is_some(leg_route(mut b, book, h, id)) {
+                flush_leg(mut b, mut h, id)
+            } else {
+                break_leg(mut b, mut h, id, StaleTenure)
+            }
+        },
         _ => (),
     }
+}
+
+fn leg_phase(b: IngressBridge, id: u64) -> Option[LegPhase] {
+    let leg = map.get(b.legs, id)?
+    Some(leg.phase)
+}
+
+fn set_phase(mut b: IngressBridge, id: u64, phase: LegPhase) {
+    let _ = map.update(
+        mut b.legs,
+        id,
+        scoped fn(mut leg: IngressLeg) {
+            leg.phase = phase
+        },
+    )
 }
 
 fn step_notice(
     mut b: IngressBridge,
     book: RouteBook,
     mut h: host_links.HostLinks,
-    notice: runner.FleetIngressNotice,
+    take notice: runner.FleetIngressNotice,
 ) {
-    match notice {
+    match take notice {
         LegOpen(
             id,
-            key,
+            take key,
             binding,
-            credential,
-        ) => open_leg(mut b, book, mut h, id, clone(key), binding, clone(credential)),
+            take credential,
+        ) => open_leg(mut b, mut h, id, take key, binding, take credential),
         HolderDialed(id) => {
-            if let Some(take held) = map.remove(mut b.legs, id) {
-                let mut leg = take held
-                leg.ready = !leg.outbound && option.is_some(leg_guard(b, book, h, leg))
-                map.insert(mut b.legs, id, take leg)
+            let waiting = match map.get(b.legs, id) {
+                Some(leg) => !leg.outbound && leg.phase == LegWaiting,
+                None => false,
+            }
+            if waiting && option.is_some(leg_route(mut b, book, h, id)) {
+                set_phase(mut b, id, LegReady)
             }
         },
         HolderRefused(id, _) => {
@@ -460,39 +578,30 @@ fn step_notice(
                 }
             }
         },
-        LegData(id, payload) => {
-            let session = match map.get(b.legs, id) {
-                Some(
-                    leg,
-                ) if leg.ready && option.is_some(leg_guard(b, book, h, leg)) => Some(leg.session),
-                Some(_) => None,
-                None => return,
-            }
-            let sent = match session {
-                Some(s) => match host_links.place_data_send_frame(mut h, s.0, s.1, clone(payload)) {
-                    Ok(_) => true,
-                    Error(_) => false,
-                },
-                None => false,
-            }
-            if !sent {
-                if let Some(leg) = forget_leg(mut b, id) {
-                    reset_session(mut h, leg.session)
-                    queue_order(mut b.orders, LegClose(id, Some(INGRESS_LEG_ENDED)))
-                }
-            }
-        },
-        LegClosed(id, code) => {
-            let Some(leg) = forget_leg(mut b, id) else {
+        LegData(id, take payload) => {
+            let Some(phase) = leg_phase(b, id) else {
                 return
             }
-            let s = leg.session
-            if option.is_none(code)
-                && leg.ready
-                && host_links.place_data_session_id(h, s.0, s.1) == Some(s.2) {
-                let _ = host_links.place_data_close_session(mut h, s.0, s.1, 1000u16)
-            } else {
-                reset_session(mut h, s)
+            if phase != LegReady || option.is_none(leg_route(mut b, book, h, id)) {
+                break_leg(mut b, mut h, id, StaleTenure)
+                return
+            }
+            let mut leg = option.unwrap(map.remove(mut b.legs, id))
+            let behind = !deque.is_empty(leg.parked)
+            leg.parked_bytes += list.len(payload)
+            deque.push_back(mut leg.parked, take payload)
+            map.insert(mut b.legs, id, take leg)
+            if !behind {
+                flush_leg(mut b, mut h, id)
+            }
+            bound_parked(mut b, mut h)
+        },
+        LegClosed(id, code) => {
+            if option.is_none(code) && leg_phase(b, id) == Some(LegReady) {
+                set_phase(mut b, id, LegClosing)
+                flush_leg(mut b, mut h, id)
+            } else if let Some(leg) = forget_leg(mut b, id) {
+                reset_session(mut h, leg.session)
             }
         },
     }
@@ -500,68 +609,55 @@ fn step_notice(
 
 fn sync_routes(mut b: IngressBridge, book: RouteBook, h: host_links.HostLinks) {
     let mut gone: List[Bytes] = list.new()
-    for (key, held) in b.registered {
-        let keep = match map.get(b.specs, key) {
-            Some(route) if route.revision == held.0 && host_links.boot_now(h) < held.1.deadline => {
-                match registration_guard(book, h, key, route.spec) {
-                    Some(next) => same_binding(held.1, next),
-                    None => false,
-                }
-            },
-            _ => false,
-        }
-        if !keep {
+    let mut renewed: List[(Bytes, u64, runner.FleetIngressGuard)] = list.new()
+    for (key, _) in b.registered {
+        if !map.contains(b.specs, key) {
             list.push(mut gone, clone(key))
         }
     }
-    for key in gone {
-        let (_, take old) = option.unwrap(map.remove(mut b.registered, key))
-        list.push(
-            mut b.orders,
-            runner.FleetIngressEnvelope(order: WithdrawRoute(clone(key)), guard: Some(take old)),
-        )
-    }
+    let now = host_links.boot_now(h)
     for (key, route) in b.specs {
-        let Some(guard) = registration_guard(book, h, key, route.spec) else {
-            continue
-        }
+        let next = registration_guard(book, h, key, route.spec)
         if let Some(held) = map.get(b.registered, key) {
-            if held.1 == guard {
+            let keep = match view next {
+                Some(guard) => {
+                    route.revision == held.0 && now < held.1.deadline && same_binding(held.1, guard)
+                },
+                None => false,
+            }
+            if !keep {
+                list.push(mut gone, clone(key))
+            } else if next == Some(clone(held.1)) {
                 continue
             }
         }
-        map.insert(mut b.registered, clone(key), (route.revision, clone(guard)))
+        if let Some(take guard) = take next {
+            list.push(mut renewed, (clone(key), route.revision, take guard))
+        }
+    }
+    for take key in gone {
+        let (_, take old) = option.unwrap(map.remove(mut b.registered, key))
+        queue_guarded(mut b, WithdrawRoute(take key), take old)
+    }
+    for take (take key, revision, take guard) in renewed {
+        let Some(route) = map.get(b.specs, key) else {
+            continue
+        }
         let order: runner.FleetIngressOrder = RegisterRoute(clone(key), spec_binding(route.spec))
-        list.push(
-            mut b.orders,
-            runner.FleetIngressEnvelope(order: take order, guard: Some(take guard)),
-        )
+        map.insert(mut b.registered, take key, (revision, clone(guard)))
+        queue_guarded(mut b, take order, take guard)
     }
 }
 
 fn sync_legs(mut b: IngressBridge, book: RouteBook, mut h: host_links.HostLinks) {
-    let mut stale: List[(u64, SessionKey)] = list.new()
-    let mut renew: List[(u64, runner.FleetIngressGuard)] = list.new()
+    let mut held: List[(u64, bool)] = list.with_capacity(map.len(b.legs))
     for (id, leg) in b.legs {
-        let Some(guard) = leg_guard(b, book, h, leg) else {
-            list.push(mut stale, (id, leg.session))
-            continue
-        }
-        if guard.deadline != leg.guard.deadline {
-            list.push(mut renew, (id, take guard))
-        }
+        list.push(mut held, (id, leg_live(h, leg)))
     }
-    for (id, guard) in renew {
-        let mut leg = option.unwrap(map.remove(mut b.legs, id))
-        leg.guard = clone(guard)
-        if !leg.outbound {
-            queue_order(mut b.orders, RefreshLeg(id))
+    for (id, live) in held {
+        if !live || option.is_none(leg_route(mut b, book, h, id)) {
+            break_leg(mut b, mut h, id, Unavailable)
         }
-        map.insert(mut b.legs, id, take leg)
-    }
-    for (id, session) in stale {
-        end_leg(mut b, id, Unavailable, Some(INGRESS_LEG_ENDED))
-        reset_session(mut h, session)
     }
 }
 
@@ -569,21 +665,22 @@ pub fn step_ingress_bridge(
     mut b: IngressBridge,
     book: RouteBook,
     mut h: host_links.HostLinks,
-    notices: List[runner.FleetIngressNotice],
-    events: List[host_links.PlaceDataEvent],
+    take notices: List[runner.FleetIngressNotice],
+    take events: List[host_links.PlaceDataEvent],
 ) {
-    for ev in events {
-        step_event(mut b, book, mut h, ev)
+    b.checks += 1
+    for take ev in events {
+        step_event(mut b, book, mut h, take ev)
     }
     sync_routes(mut b, book, h)
     sync_legs(mut b, book, mut h)
-    for notice in notices {
-        step_notice(mut b, book, mut h, notice)
+    for take notice in notices {
+        step_notice(mut b, book, mut h, take notice)
     }
     let mut hints: List[host_links.PlaceHintEvent] = list.new()
     host_links.place_hints(mut h, mut hints)
     for hint in hints {
-        queue_order(mut b.orders, PlaceHint(clone(hint.key), hint.at))
+        queue_order(mut b, PlaceHint(clone(hint.key), hint.at))
     }
 }
 
@@ -643,28 +740,21 @@ pub fn open_ingress_link(take socket: Socket, tasks: Tasks) -> Option[IngressLin
     Some(IngressLink(output: take output, notices: take from, reading: take reading))
 }
 
-fn checked_order(
+/// Sending waits, so an order's guard can run out before its turn.
+fn order_current(
     b: IngressBridge,
-    book: RouteBook,
     h: host_links.HostLinks,
-    take envelope: runner.FleetIngressEnvelope,
-) -> Option[runner.FleetIngressEnvelope] {
-    let mut checked = take envelope
-    match checked.order {
-        RegisterRoute(key, binding) => {
-            let route = map.get(b.specs, key)?
-            let guard = registration_guard(book, h, key, route.spec)?
-            if spec_binding(route.spec) != binding || checked.guard != Some(take guard) {
-                return None
-            }
-        },
-        LegFrame(id, _) | LegAccepted(id) | DialHolder(id, _, _) | RefreshLeg(id) => {
-            let leg = map.get(b.legs, id)?
-            checked.guard = Some(leg_guard(b, book, h, leg)?)
-        },
-        WithdrawRoute(_) | LegRefused(..) | LegClose(..) | PlaceHint(..) => (),
+    envelope: runner.FleetIngressEnvelope,
+) -> bool {
+    let wanted = match envelope.order {
+        DialHolder(id, _, _) | RefreshLeg(id) => map.contains(b.legs, id),
+        WithdrawRoute(_) => return true,
+        _ => true,
     }
-    Some(take checked)
+    match envelope.guard {
+        Some(guard) => wanted && host_links.boot_now(h) < guard.deadline,
+        None => wanted,
+    }
 }
 
 pub fn pump_ingress_link(
@@ -673,7 +763,7 @@ pub fn pump_ingress_link(
     book: RouteBook,
     mut h: host_links.HostLinks,
     c: Clock,
-    events: List[host_links.PlaceDataEvent],
+    take events: List[host_links.PlaceDataEvent],
 ) -> bool waits {
     let mut notices: List[runner.FleetIngressNotice] = list.new()
     let mut lost = false
@@ -690,19 +780,17 @@ pub fn pump_ingress_link(
     if lost {
         // Do not open or write a session for notices queued before EOF.
         // Consume inbound opens so they are reset along with the live legs.
-        step_ingress_bridge(mut b, book, mut h, list.new(), events)
+        step_ingress_bridge(mut b, book, mut h, list.new(), take events)
         ingress_bridge_lost(mut b, mut h)
         return false
     }
-    step_ingress_bridge(mut b, book, mut h, notices, events)
+    step_ingress_bridge(mut b, book, mut h, take notices, take events)
     let until = At(c, int.saturating_add(host.mono_ns(c), INGRESS_LINK_SEND_NS))
     let mut queued = take_ingress_orders(mut b)
     list.reverse(mut queued)
-    while let Some(take envelope) = list.pop(mut queued) {
-        let Some(order) = checked_order(b, book, h, take envelope) else {
-            continue
-        }
-        if !runner.send_fleet_ingress_envelope(mut link.output, order, c, until) {
+    while let Some(envelope) = list.pop(mut queued) {
+        if order_current(b, h, envelope)
+            && !runner.send_fleet_ingress_envelope(mut link.output, envelope, c, until) {
             return false
         }
     }
@@ -715,15 +803,15 @@ pub fn pump_route_link(
     book: RouteBook,
     mut h: host_links.HostLinks,
     c: Clock,
-    events: List[host_links.PlaceDataEvent],
+    take events: List[host_links.PlaceDataEvent],
 ) -> bool waits {
     let Some(take held) = replace(mut link, None) else {
-        step_ingress_bridge(mut b, book, mut h, list.new(), events)
+        step_ingress_bridge(mut b, book, mut h, list.new(), take events)
         ingress_bridge_lost(mut b, mut h)
         return true
     }
     let mut open = take held
-    if pump_ingress_link(mut open, mut b, book, mut h, c, events) {
+    if pump_ingress_link(mut open, mut b, book, mut h, c, take events) {
         link = Some(take open)
         return true
     }

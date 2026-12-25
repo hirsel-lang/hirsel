@@ -474,6 +474,14 @@ fn place_data_pinned_streams_grants_ordering_and_reset_loss(
     for round in 0u64 .. 12 {
         pd_end_session(mut root, mut peer, clock, tenure_b, auth_b, round % 3)
     }
+    // Control and the two sessions still open are all that either end keeps.
+    let settling = host.mono_ns(clock)
+    while host_links.place_data_stream_count(peer.hub, 0) != 3
+        || host_links.place_data_stream_count(root.hub, 1) != 3 {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        check_time(clock, settling, "an ended session left its stream state behind")
+    }
     Ok(())
 }
 
@@ -964,7 +972,7 @@ fn law_pump(
         end.book,
         mut end.hub,
         clock,
-        end.pd,
+        replace(mut end.pd, list.new()),
     ) {
         fail("the ingress route stream ended")
     }
@@ -1193,7 +1201,13 @@ fn place_data_remote_route_producer_end_to_end(
         .unwrap(host_links.place_data_authorize_route(mut root.hub, b"orders", 1, clone(live_auth)))
     host_links.place_data_revoke_route(mut root.hub, b"orders", 1, auth)
     let mut server = place_data_remote.ingress_bridge()
-    place_data_remote.step_ingress_bridge(mut server, root.book, mut root.hub, list.new(), delayed)
+    place_data_remote.step_ingress_bridge(
+        mut server,
+        root.book,
+        mut root.hub,
+        list.new(),
+        take delayed,
+    )
     assert(list.len(place_data_remote.take_ingress_orders(mut server)) == 0)
     assert(place_data_remote.ingress_leg_count(server) == 0)
     place_data_remote.clear_remote_route(mut client, b"orders")
@@ -1626,6 +1640,127 @@ fn place_data_control_keeps_its_reserve_on_a_small_window(
     let _ = pd_fill(mut peer, right)
     if let Error(_) = host_links.place_data_send_control(mut peer.hub, 0, ControlPing(2u64)) {
         return Error("control was refused behind bulk that fills the link window")
+    }
+    Ok(())
+}
+
+fn law_leg_step(
+    mut bridge: place_data_remote.IngressBridge,
+    mut end: PlaceDataTestHost,
+    take notices: List[runner.FleetIngressNotice],
+) -> List[runner.FleetIngressEnvelope] {
+    place_data_remote.step_ingress_bridge(
+        mut bridge,
+        end.book,
+        mut end.hub,
+        take notices,
+        replace(mut end.pd, list.new()),
+    )
+    place_data_remote.take_ingress_orders(mut bridge)
+}
+
+/// The dialing end hands over far more than the link holds and then hangs up. The far end gets
+/// all of it in order and then the hang-up, also when it falls behind until the session closed.
+@test
+fn place_data_legs_deliver_everything_before_their_close(
+    network: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let mut cfg = host_links.place_data_transport_defaults()
+    cfg.send_bytes = Some(32768u64)
+    cfg.frame_bytes = Some(4096u32)
+    cfg.round_bytes = Some(65536u64)
+    let (take root, take peer) = pd_pair(network, clock, random, cfg)
+    let mut root = take root
+    let mut peer = take peer
+    let tenure = pd_tenure(8, 0x88)
+    let auth = pd_auth(3, 0, clone(b"orders-auth"))
+    let mut dialing = place_data_remote.ingress_bridge()
+    let mut serving = place_data_remote.ingress_bridge()
+    law_confirm_reader(mut peer, mut dialing, tenure, auth)
+    law_confirm_reader(mut root, mut serving, tenure, auth)
+    let mut binding: Option[runner.RemoteHolderBinding] = None
+    for envelope in law_leg_step(mut dialing, mut peer, list.new()) {
+        if let RegisterRoute(_, held) = envelope.order {
+            binding = Some(clone(held))
+        }
+    }
+    let Some(route) = binding else {
+        return Error("the confirmed route was not registered")
+    }
+    for (leg, far, late) in [(1u64, 2u64, false), (3u64, 4u64, true)] {
+        let mut notices: List[
+            runner.FleetIngressNotice,
+        ] = [LegOpen(leg, b"orders", clone(route), b"tok")]
+        let mut wanted = 0u64
+        let mut closed = false
+        let mut session_over = false
+        let mut dialed = false
+        let began = host.mono_ns(clock)
+        while !closed {
+            for envelope in law_leg_step(mut dialing, mut peer, replace(mut notices, list.new())) {
+                match envelope.order {
+                    LegAccepted(id) => {
+                        assert(id == leg)
+                        for i in 0u8 .. 100 {
+                            let mut payload: Bytes = list.with_capacity(3000)
+                            list.fill(mut payload, 3000, i)
+                            list.push(mut notices, LegData(leg, take payload))
+                        }
+                        list.push(mut notices, LegClosed(leg, None))
+                    },
+                    RegisterRoute(..) => (),
+                    _ => return Error("the dialing end's leg was ended while it had data to send"),
+                }
+            }
+            pd_tick(mut peer, clock)
+            let mut heard = replace(mut root.pd, list.new())
+            pd_tick(mut root, clock)
+            for take event in replace(mut root.pd, list.new()) {
+                list.push(mut heard, take event)
+            }
+            root.pd = take heard
+            for event in root.pd {
+                if let PlaceDataSessionClosed(..) = event {
+                    session_over = true
+                }
+            }
+            if late && dialed && !session_over {
+                check_time(clock, began, "the session never closed")
+                continue
+            }
+            let mut answers: List[runner.FleetIngressNotice] = list.new()
+            for envelope in law_leg_step(mut serving, mut root, list.new()) {
+                match envelope.order {
+                    DialHolder(id, _, _) => {
+                        assert(id == far)
+                        dialed = true
+                        list.push(mut answers, HolderDialed(id))
+                    },
+                    LegFrame(id, payload) => {
+                        let mark: u8 = int.truncate(wanted)
+                        if id != far || list.len(payload) != 3000 || payload[0] != mark {
+                            return Error("frame \(wanted) was lost or overtaken")
+                        }
+                        wanted += 1
+                    },
+                    LegClose(id, None) => {
+                        assert(id == far)
+                        closed = true
+                    },
+                    RefreshLeg(_) => (),
+                    _ => return Error("the serving end's leg did not close cleanly"),
+                }
+            }
+            let _ = law_leg_step(mut serving, mut root, take answers)
+            check_time(clock, began, "the leg's frames did not all arrive")
+        }
+        if wanted != 100 {
+            return Error("the leg closed after \(wanted) of 100 frames")
+        }
+        assert(place_data_remote.ingress_leg_count(dialing) == 0)
+        assert(place_data_remote.ingress_leg_count(serving) == 0)
     }
     Ok(())
 }
