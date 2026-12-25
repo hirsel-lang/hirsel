@@ -1,0 +1,3596 @@
+type VoprSchema: shareable + send {
+    short_u64: Table[u64, Bytes],
+    short_idx: Index[u64, u64, Bytes, ()],
+    var_bytes: Table[Bytes, Bytes]
+}
+
+type VoprWorld: shareable + send {
+    u64_rows: std.omap.OMap[u64, Bytes],
+    bytes_rows: std.omap.OMap[Bytes, Bytes],
+    ids: u64,
+    epoch: u64
+}
+
+type VoprState: shareable + send {
+    main: VoprWorld,
+    pins: Map[String, VoprWorld],
+    forks: Map[String, VoprWorld]
+}
+
+type VoprU64Op: send {
+    key: u64,
+    value: Option[Bytes]
+}
+
+type VoprBytesOp: send {
+    key: Bytes,
+    value: Option[Bytes]
+}
+
+type VoprBatch: send {
+    schema: VoprSchema,
+    u64_ops: List[VoprU64Op],
+    bytes_ops: List[VoprBytesOp],
+    abort: bool
+}
+
+type VoprLive: shareable + send {
+    version: u64,
+    snap: Snapshot,
+    world: VoprWorld,
+    resident: bool,
+    done: bool
+}
+
+type VoprReaderArgs: send {
+    worker_id: u64,
+    schema: VoprSchema,
+    live: Latest[VoprLive],
+    ticks: Receiver[bool],
+    early_snaps: List[(u64, Snapshot, VoprWorld)]
+}
+
+type VoprColdReaderArgs: send {
+    worker_id: u64,
+    schema: VoprSchema,
+    snap: Snapshot,
+    world: VoprWorld,
+    rounds: u64
+}
+
+type VoprInTxEnv: send {
+    schema: VoprSchema,
+    expected: VoprWorld,
+    mutate_u64: u64,
+    mutate_bytes: Bytes,
+    mutate_val: Bytes,
+    abort_after: bool
+}
+
+type VoprRowRef[K] {
+    key: K,
+    value: Bytes
+}
+
+const VOPR_ROOM: u64 = 16777216
+
+const VOPR_PHANTOM_U64: u64 = 999999999u64
+
+fn vopr_phantom_bytes_key() -> Bytes {
+    clone(b"vopr-phantom-uncommitted-key-must-never-appear")
+}
+
+fn vopr_rng_next(mut state: u64) -> u64 {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+    splitmix64(state)
+}
+
+fn vopr_index_key(_k: u64, v: Bytes) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.with_capacity(1)
+    let tag: u64 = if list.len(v) == 0 {
+        256u64
+    } else {
+        int.widen(v[0u64])
+    }
+    list.push(mut keys, tag)
+    Ok(take keys)
+}
+
+fn vopr_declare_tables(mut d: Declare) -> Result[VoprSchema, Error] {
+    let mut u64_decl = declare_table_with(
+        mut d,
+        "vopr_short_u64",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let short_idx = index(
+        mut d,
+        mut u64_decl,
+        "vopr_short_idx",
+        Many,
+        vopr_index_key,
+        std.codec.key_u64(),
+    )?
+    let short_u64 = finish(mut d, take u64_decl)?
+    let bytes_decl = declare_table_with(
+        mut d,
+        "vopr_var_bytes",
+        std.codec.key_bytes(),
+        std.codec.of_bytes(),
+    )?
+    let var_bytes = finish(mut d, take bytes_decl)?
+    Ok(VoprSchema(short_u64: take short_u64, short_idx: take short_idx, var_bytes: take var_bytes))
+}
+
+fn vopr_bind(mut db: Db, mode: Mode) -> Result[VoprSchema, Error] waits {
+    let mut d = declare(db, mode)?
+    let sc = vopr_declare_tables(mut d)?
+    let _ = seal(mut db, take d)?
+    Ok(take sc)
+}
+
+fn vopr_settings(pack_bytes: u64, checkpoint_bytes: u64) -> Settings {
+    let mut s = default_settings()
+    s.group_commits = Some(1u32)
+    s.group_bytes = Some(131072u64)
+    s.pack_bytes = Some(pack_bytes)
+    s.checkpoint_bytes = Some(checkpoint_bytes)
+    s.resident_limit = Some(4194304u64)
+    s
+}
+
+fn vopr_open_plan(pack_bytes: u64, checkpoint_bytes: u64) -> OpenPlan {
+    result
+        .unwrap(bind_settings(
+        Directory,
+        2147483648u64,
+        vopr_settings(pack_bytes, checkpoint_bytes),
+    ))
+}
+
+fn vopr_world_empty() -> VoprWorld {
+    VoprWorld(u64_rows: std.omap.new(), bytes_rows: std.omap.new(), ids: 1u64, epoch: 0u64)
+}
+
+fn vopr_world_snapshot(w: VoprWorld) -> VoprWorld {
+    VoprWorld(
+        u64_rows: std.omap.snapshot(w.u64_rows),
+        bytes_rows: std.omap.snapshot(w.bytes_rows),
+        ids: w.ids,
+        epoch: w.epoch,
+    )
+}
+
+fn vopr_state_empty() -> VoprState {
+    VoprState(main: vopr_world_empty(), pins: map.new(), forks: map.new())
+}
+
+fn vopr_state_snapshot(s: VoprState) -> VoprState {
+    let mut pins: Map[String, VoprWorld] = map.new()
+    for (k, v) in s.pins {
+        map.insert(mut pins, clone(k), vopr_world_snapshot(v))
+    }
+    let mut forks: Map[String, VoprWorld] = map.new()
+    for (k, v) in s.forks {
+        map.insert(mut forks, clone(k), vopr_world_snapshot(v))
+    }
+    VoprState(main: vopr_world_snapshot(s.main), pins: take pins, forks: take forks)
+}
+
+fn vopr_world_apply_u64(mut w: VoprWorld, key: u64, val: Option[Bytes]) {
+    let mut ids = w.ids
+    match val {
+        Some(v) => {
+            let (next_map, _) = std.omap.insert(mut ids, w.u64_rows, key, clone(v))
+            w.u64_rows = take next_map
+        },
+        None => {
+            w.u64_rows = std.omap.remove(mut ids, w.u64_rows, key)
+        },
+    }
+    w.ids = ids
+}
+
+fn vopr_world_apply_bytes(mut w: VoprWorld, key: Bytes, val: Option[Bytes]) {
+    let mut ids = w.ids
+    match val {
+        Some(v) => {
+            let (next_map, _) = std.omap.insert(mut ids, w.bytes_rows, clone(key), clone(v))
+            w.bytes_rows = take next_map
+        },
+        None => {
+            w.bytes_rows = std.omap.remove(mut ids, w.bytes_rows, key)
+        },
+    }
+    w.ids = ids
+}
+
+fn vopr_world_apply_batch(
+    mut w: VoprWorld,
+    u64_ops: List[VoprU64Op],
+    bytes_ops: List[VoprBytesOp],
+) {
+    for op in u64_ops {
+        vopr_world_apply_u64(mut w, op.key, clone(op.value))
+    }
+    for op in bytes_ops {
+        vopr_world_apply_bytes(mut w, op.key, clone(op.value))
+    }
+    w.epoch += 1u64
+}
+
+fn vopr_u64_key(slot: u64) -> u64 {
+    match slot % 24u64 {
+        0 => 0u64,
+        1 => 1u64,
+        2 => 2u64,
+        3 => 7u64,
+        4 => 8u64,
+        5 => 15u64,
+        6 => 16u64,
+        7 => 255u64,
+        8 => 256u64,
+        9 => 4095u64,
+        10 => 4096u64,
+        11 => 65535u64,
+        12 => 65536u64,
+        13 => 1000000u64,
+        14 => 0x0000ffff0000ffffu64,
+        15 => 0x7fffffffffffffffu64,
+        16 => 0x8000000000000000u64,
+        17 => 0xfffffffffffffffeu64,
+        18 => 0xffffffffffffffffu64,
+        n => 100u64 + n * 17u64,
+    }
+}
+
+fn vopr_bytes_key(slot: u64) -> Bytes {
+    match slot % 48u64 {
+        0 => clone(b""),
+        1 => clone(b"\x00"),
+        2 => clone(b"\x00\x00"),
+        3 => clone(b"\x00\xff"),
+        4 => clone(b"\x01"),
+        5 => clone(b"\xff"),
+        6 => clone(b"ab"),
+        7 => clone(b"abc"),
+        8 => clone(b"abcd"),
+        9 => clone(b"abcde"),
+        10 => clone(b"exact6"),
+        11 => clone(b"inline"),
+        12 => clone(b"123456"),
+        13 => clone(b"zzzzzz"),
+        14 => clone(b"\x01\x02\x03\x04\x05\x06"),
+        15 => clone(b"\xfe\xfd\xfc\xfb\xfa\xf9"),
+        16 => clone(b"\x00spill"),
+        17 => clone(b"sp\x00ill"),
+        18 => clone(b"spill\x00"),
+        19 => clone(b"\x00\x00\x00\x00\x00\x00"),
+        20 => clone(b"a\x00b\x00c\x00"),
+        21 => clone(b"\xff\x00\xff\x00\xff\x00"),
+        22 => clone(b"seven77"),
+        23 => clone(b"1234567"),
+        24 => clone(b"spilled"),
+        25 => clone(b"zzzzzzz"),
+        n if n < 38u64 => {
+            let mut k = clone(b"vopr-long-prefix-")
+            let idx = n - 26u64
+            match idx {
+                0 => (),
+                1 => list.push(mut k, 0x00u8),
+                2 => list.push(mut k, 0x01u8),
+                3 => list.push(mut k, 0x02u8),
+                4 => list.append(mut k, b"\x02\x00"),
+                5 => list.append(mut k, b"\x02\x01"),
+                6 => list.append(mut k, b"\x02\xff"),
+                7 => list.append(mut k, b"\x03\x00\x01"),
+                8 => list.append(mut k, b"\x03\x00\x02"),
+                9 => list.append(mut k, b"\x04-mid-suffix-key"),
+                10 => list.append(mut k, b"\x05-longer-suffix-payload-012345"),
+                _ => list.append(mut k, b"\xff\x00\xfe\x00\xfd-tail"),
+            }
+            take k
+        },
+        n => {
+            let mut k = clone(b"vopr-deep-shared-prefix-key:")
+            let idx = n - 38u64
+            for i in 0u64 .. (idx * 3u64 + 4u64) {
+                list.push(mut k, int.truncate((idx * 29u64 + i * 13u64 + 65u64) % 251u64))
+            }
+            take k
+        },
+    }
+}
+
+fn vopr_value(seed: u64, band: u64) -> Bytes {
+    let size = match band % 4u64 {
+        0 => 0u64,
+        1 => 14u64,
+        2 => 192u64,
+        _ => 1536u64,
+    }
+    if size == 0u64 {
+        return list.new()
+    }
+    let mut out: Bytes = list.with_capacity(size)
+    let mut h = splitmix64(seed ^ 0x517cc1b727220a95u64)
+    for i in 0u64 .. size {
+        if i % 8u64 == 0u64 {
+            h = splitmix64(h ^ i)
+        }
+        list.push(mut out, int.truncate((h >> ((i % 8u64) * 8u64)) & 255u64))
+    }
+    if size >= 8u64 {
+        list.set_word_le(mut out, 0, seed)
+    }
+    take out
+}
+
+fn vopr_run_batch(
+    mut db: Db,
+    b: Branch,
+    take batch: VoprBatch,
+) -> Result[Option[Ticket], Error] waits {
+    let outcome = run_on(
+        mut db,
+        b,
+        None,
+        copy_env(batch),
+        fn(mut tx: Tx, env: VoprBatch) -> Result[(), Error] {
+            for op in env.u64_ops {
+                match op.value {
+                    Some(v) => put(mut tx, env.schema.short_u64, op.key, v)?,
+                    None => {
+                        let _ = delete(mut tx, env.schema.short_u64, op.key)?
+                    },
+                }
+            }
+            for op in env.bytes_ops {
+                match op.value {
+                    Some(v) => put(mut tx, env.schema.var_bytes, op.key, v)?,
+                    None => {
+                        let _ = delete(mut tx, env.schema.var_bytes, op.key)?
+                    },
+                }
+            }
+            if env.abort {
+                return Error(Missing("vopr-intentional-abort"))
+            }
+            Ok(())
+        },
+    )?
+    match outcome {
+        Committed(done) => Ok(Some(done.ticket)),
+        Aborted(abort) => if batch.abort {
+            Ok(None)
+        } else {
+            Error(clone(abort.value))
+        },
+        _ => fail("vopr batch returned unexpected outcome"),
+    }
+}
+
+fn vopr_run_main(mut db: Db, take batch: VoprBatch) -> Result[Option[Ticket], Error] waits {
+    let b = main_branch(db)
+    vopr_run_batch(mut db, b, take batch)
+}
+
+fn vopr_abort_phantom(mut db: Db, b: Branch, sc: VoprSchema) -> Result[(), Error] waits {
+    let mut u64_ops: List[VoprU64Op] = list.with_capacity(1)
+    list.push(mut u64_ops, VoprU64Op(key: VOPR_PHANTOM_U64, value: Some(clone(b"PHANTOM"))))
+    let mut bytes_ops: List[VoprBytesOp] = list.with_capacity(1)
+    list.push(
+        mut bytes_ops,
+        VoprBytesOp(key: vopr_phantom_bytes_key(), value: Some(clone(b"PHANTOM"))),
+    )
+    let res = vopr_run_batch(
+        mut db,
+        b,
+        VoprBatch(schema: clone(sc), u64_ops: take u64_ops, bytes_ops: take bytes_ops, abort: true),
+    )?
+    if option.is_some(res) {
+        fail("vopr phantom abort unexpectedly committed")
+    }
+    Ok(())
+}
+
+fn vopr_abort_main_phantom(mut db: Db, sc: VoprSchema) -> Result[(), Error] waits {
+    let b = main_branch(db)
+    vopr_abort_phantom(mut db, b, sc)
+}
+
+fn vopr_omap_bound[K: ordered + shareable + send](b: Bound[K]) -> std.omap.Bound[K] {
+    match b {
+        Unbounded => std.omap.Unbounded,
+        Included(k) => std.omap.Included(clone(k)),
+        Excluded(k) => std.omap.Excluded(clone(k)),
+    }
+}
+
+fn vopr_omap_collect[K: ordered + shareable + send](
+    m: std.omap.OMap[K, Bytes],
+    lo: Bound[K],
+    hi: Bound[K],
+    reverse: bool,
+) -> List[VoprRowRef[K]] {
+    let mut cur = if reverse {
+        std.omap.range_reverse(m, vopr_omap_bound(lo), vopr_omap_bound(hi))
+    } else {
+        std.omap.range(m, vopr_omap_bound(lo), vopr_omap_bound(hi))
+    }
+    let mut out: List[VoprRowRef[K]] = list.new()
+    while let Some((take k, take v)) = std.omap.next(mut cur) forever {
+        list.push(mut out, VoprRowRef(key: take k, value: take v))
+    }
+    take out
+}
+
+fn vopr_check_visit_rows[K: key + ordered + shareable + send](
+    rd: Reader,
+    snap: Snapshot,
+    t: Table[K, Bytes],
+    m: std.omap.OMap[K, Bytes],
+    lo: Bound[K],
+    hi: Bound[K],
+    reverse: bool,
+    resident_only: bool,
+    stop_after: Option[u64],
+    label: String,
+) -> Result[(), String] waits {
+    let expected = vopr_omap_collect(m, clone(lo), clone(hi), reverse)
+    let want_n = match stop_after {
+        Some(limit_n) => order.min(limit_n, list.len(expected)),
+        None => list.len(expected),
+    }
+    let mut seen_count = 0u64
+    let mut mismatch: Option[String] = None
+    let visit = scoped fn(row: RowView[K, Bytes]) -> Result[Visit, u64] {
+        if seen_count >= list.len(expected) {
+            mismatch = Some("\(label): visitor yielded extra row at index \(seen_count)")
+            return Ok(Stop)
+        }
+        let Ok(k) = row_key(row) else {
+            mismatch = Some("\(label): row_key decode failed at \(seen_count)")
+            return Ok(Stop)
+        }
+        let Ok(vb) = row_bytes(row) else {
+            mismatch = Some("\(label): row_bytes failed at \(seen_count)")
+            return Ok(Stop)
+        }
+        let Ok(vd) = row_decode(row) else {
+            mismatch = Some("\(label): row_decode failed at \(seen_count)")
+            return Ok(Stop)
+        }
+        let (pref, suff) = row_key_parts(row)
+        let mut rebuilt: Bytes = list.new()
+        row_key_into(row, mut rebuilt)
+        let mut concat: Bytes = list.with_capacity(list.len(pref) + list.len(suff))
+        list.append(mut concat, pref)
+        list.append(mut concat, suff)
+        if rebuilt != concat {
+            mismatch = Some("\(label): row_key_into disagreed with row_key_parts at \(seen_count)")
+            return Ok(Stop)
+        }
+        let Ok(k_rebuilt) = std.codec.decode_key(t.key, rebuilt) else {
+            mismatch = Some("\(label): decode_key(row_key_into) failed at \(seen_count)")
+            return Ok(Stop)
+        }
+        let exp = view expected[seen_count]
+        if k != exp.key || k_rebuilt != exp.key || vb != exp.value || vd != exp.value {
+            mismatch = Some("\(label): row mismatch at index \(seen_count)")
+            return Ok(Stop)
+        }
+        seen_count += 1u64
+        if let Some(limit_n) = stop_after {
+            if seen_count >= limit_n {
+                return Ok(Stop)
+            }
+        }
+        Ok(Continue)
+    }
+    let res = if resident_only {
+        if reverse {
+            visit_scan_resident_reverse(rd, snap, t, clone(lo), clone(hi), visit)
+        } else {
+            visit_scan_resident(rd, snap, t, clone(lo), clone(hi), visit)
+        }
+    } else if reverse {
+        visit_scan_reverse(rd, snap, t, clone(lo), clone(hi), visit)
+    } else {
+        visit_scan(rd, snap, t, clone(lo), clone(hi), visit)
+    }
+    let inner = match res {
+        Ok(take ok) => take ok,
+        Error(e) => return Error("\(label): visit_scan failed with \(csim_error_name(e))"),
+    }
+    if let Error(code) = inner {
+        return Error("\(label): unexpected visitor error \(code)")
+    }
+    if let Some(msg) = mismatch {
+        return Error(clone(msg))
+    }
+    if seen_count != want_n {
+        return Error("\(label): visited \(seen_count) rows, expected \(want_n)")
+    }
+    Ok(())
+}
+
+fn vopr_check_cursor_and_count[K: key + ordered + shareable + send](
+    rd: Reader,
+    snap: Snapshot,
+    t: Table[K, Bytes],
+    m: std.omap.OMap[K, Bytes],
+    lo: Bound[K],
+    hi: Bound[K],
+    reverse: bool,
+    label: String,
+) -> Result[(), String] waits {
+    let expected = vopr_omap_collect(m, clone(lo), clone(hi), reverse)
+    let cnt = count_at(rd, snap, t, clone(lo), clone(hi))
+        ?=> |e| "\(label): count_at failed with \(csim_error_name(e))"
+    if cnt != list.len(expected) {
+        return Error("\(label): count_at returned \(cnt), expected \(list.len(expected))")
+    }
+    let mut cur = if reverse {
+        scan_reverse(rd, snap, t, clone(lo), clone(hi))
+    } else {
+        scan(rd, snap, t, clone(lo), clone(hi))
+    }
+        ?=> |e| "\(label): scan failed with \(csim_error_name(e))"
+    let mut idx = 0u64
+    while let Some(
+        (k, v),
+    ) = next(rd, mut cur) ?=> |e| "\(label): next failed with \(csim_error_name(e))" forever {
+        if idx >= list.len(expected) {
+            return Error("\(label): scan yielded extra row at \(idx)")
+        }
+        if k != expected[idx].key || v != expected[idx].value {
+            return Error("\(label): scan mismatch at \(idx)")
+        }
+        idx += 1u64
+    }
+    if idx != list.len(expected) {
+        return Error("\(label): scan yielded \(idx) rows, expected \(list.len(expected))")
+    }
+    Ok(())
+}
+
+fn vopr_verify_world(
+    rd: Reader,
+    snap: Snapshot,
+    sc: VoprSchema,
+    w: VoprWorld,
+    expect_resident: bool,
+    label: String,
+) -> Result[(), String] waits {
+    let phantom_u64 = get(rd, snap, sc.short_u64, VOPR_PHANTOM_U64)
+        ?=> |e| "\(label): phantom u64 get failed: \(csim_error_name(e))"
+    if option.is_some(phantom_u64) {
+        return Error("\(label): phantom uncommitted u64 key leaked")
+    }
+    let phantom_bytes = get(rd, snap, sc.var_bytes, vopr_phantom_bytes_key())
+        ?=> |e| "\(label): phantom bytes get failed: \(csim_error_name(e))"
+    if option.is_some(phantom_bytes) {
+        return Error("\(label): phantom uncommitted bytes key leaked")
+    }
+    for slot in 0u64 .. 24u64 {
+        let k = vopr_u64_key(slot)
+        let got = get(rd, snap, sc.short_u64, k)
+            ?=> |e| "\(label): u64 get(\(k)) failed: \(csim_error_name(e))"
+        let exp = std.omap.get(w.u64_rows, k)
+        let matched = match (got, exp) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        }
+        if !matched {
+            return Error("\(label): u64 point get mismatch for key \(k)")
+        }
+    }
+    for slot in 0u64 .. 48u64 {
+        let k = vopr_bytes_key(slot)
+        let got = get(rd, snap, sc.var_bytes, clone(k))
+            ?=> |e| "\(label): bytes get(slot \(slot)) failed: \(csim_error_name(e))"
+        let exp = std.omap.get(w.bytes_rows, k)
+        let matched = match (got, exp) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => true,
+            _ => false,
+        }
+        if !matched {
+            return Error("\(label): bytes point get mismatch for slot \(slot)")
+        }
+    }
+    for reverse in [false, true] {
+        vopr_check_visit_rows(
+            rd,
+            snap,
+            sc.short_u64,
+            w.u64_rows,
+            Unbounded,
+            Unbounded,
+            reverse,
+            false,
+            None, "\(label)/u64",
+        )?
+        vopr_check_visit_rows(
+            rd,
+            snap,
+            sc.var_bytes,
+            w.bytes_rows,
+            Unbounded,
+            Unbounded,
+            reverse,
+            false,
+            None, "\(label)/bytes",
+        )?
+        vopr_check_cursor_and_count(
+            rd,
+            snap,
+            sc.short_u64,
+            w.u64_rows,
+            Unbounded,
+            Unbounded,
+            reverse, "\(label)/u64",
+        )?
+        vopr_check_cursor_and_count(
+            rd,
+            snap,
+            sc.var_bytes,
+            w.bytes_rows,
+            Unbounded,
+            Unbounded,
+            reverse, "\(label)/bytes",
+        )?
+        if expect_resident {
+            vopr_check_visit_rows(
+                rd,
+                snap,
+                sc.short_u64,
+                w.u64_rows,
+                Unbounded,
+                Unbounded,
+                reverse,
+                true,
+                None, "\(label)/u64-res",
+            )?
+            vopr_check_visit_rows(
+                rd,
+                snap,
+                sc.var_bytes,
+                w.bytes_rows,
+                Unbounded,
+                Unbounded,
+                reverse,
+                true,
+                None, "\(label)/bytes-res",
+            )?
+        }
+    }
+    if !expect_resident {
+        let probe = visit_scan_resident(
+            rd,
+            snap,
+            sc.var_bytes,
+            Unbounded,
+            Unbounded,
+            scoped fn(_row: RowView[Bytes, Bytes]) -> Result[Visit, u64] {
+                Ok(Continue)
+            },
+        )
+        match probe {
+            Error(Tiered(Scan)) => (),
+            Ok(_) => (),
+            Error(
+                e,
+            ) => return Error("\(label): unexpected resident scan error \(csim_error_name(e))"),
+        }
+    }
+    Ok(())
+}
+
+fn vopr_observe_world(
+    rd: Reader,
+    snap: Snapshot,
+    sc: VoprSchema,
+) -> Result[VoprWorld, String] waits {
+    let mut w = vopr_world_empty()
+    let mut u_cur = scan(rd, snap, sc.short_u64, Unbounded, Unbounded)
+        ?=> |e| "observe u64 scan failed: \(csim_error_name(e))"
+    while let Some(
+        (k, take v),
+    ) = next(rd, mut u_cur) ?=> |e| "observe u64 next failed: \(csim_error_name(e))" forever {
+        vopr_world_apply_u64(mut w, k, Some(take v))
+    }
+    let mut b_cur = scan(rd, snap, sc.var_bytes, Unbounded, Unbounded)
+        ?=> |e| "observe bytes scan failed: \(csim_error_name(e))"
+    while let Some(
+        (take k, take v),
+    ) = next(rd, mut b_cur) ?=> |e| "observe bytes next failed: \(csim_error_name(e))" forever {
+        vopr_world_apply_bytes(mut w, k, Some(take v))
+    }
+    Ok(take w)
+}
+
+fn vopr_world_equal(a: VoprWorld, b: VoprWorld) -> bool {
+    if std.omap.len(a.u64_rows) != std.omap.len(b.u64_rows)
+        || std.omap.len(a.bytes_rows) != std.omap.len(b.bytes_rows) {
+        return false
+    }
+    let mut ac = std.omap.range(a.u64_rows, std.omap.Unbounded, std.omap.Unbounded)
+    let mut bc = std.omap.range(b.u64_rows, std.omap.Unbounded, std.omap.Unbounded)
+    loop forever {
+        match (std.omap.next(mut ac), std.omap.next(mut bc)) {
+            (None, None) => break,
+            (Some((ak, av)), Some((bk, bv))) => if ak != bk || av != bv {
+                return false
+            },
+            _ => return false,
+        }
+    }
+    let mut ac2 = std.omap.range(a.bytes_rows, std.omap.Unbounded, std.omap.Unbounded)
+    let mut bc2 = std.omap.range(b.bytes_rows, std.omap.Unbounded, std.omap.Unbounded)
+    loop forever {
+        match (std.omap.next(mut ac2), std.omap.next(mut bc2)) {
+            (None, None) => break,
+            (Some((ak, av)), Some((bk, bv))) => if ak != bk || av != bv {
+                return false
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn vopr_state_equal(a: VoprState, b: VoprState) -> bool {
+    if !vopr_world_equal(a.main, b.main)
+        || map.len(a.pins) != map.len(b.pins)
+        || map.len(a.forks) != map.len(b.forks) {
+        return false
+    }
+    for (name, w) in a.pins {
+        let Some(other) = map.get(b.pins, name) else {
+            return false
+        }
+        if !vopr_world_equal(w, clone(other)) {
+            return false
+        }
+    }
+    for (name, w) in a.forks {
+        let Some(other) = map.get(b.forks, name) else {
+            return false
+        }
+        if !vopr_world_equal(w, clone(other)) {
+            return false
+        }
+    }
+    true
+}
+
+fn vopr_observe_state(
+    db: Db,
+    sc: VoprSchema,
+    pin_names: List[String],
+    fork_names: List[String],
+) -> Result[VoprState, String] waits {
+    let rd = reader(db) ?=> |e| "observe reader failed: \(csim_error_name(e))"
+    let main = vopr_observe_world(rd, snapshot(db), sc)?
+    let mut pins: Map[String, VoprWorld] = map.new()
+    for pname in pin_names {
+        if let Some(psnap) = pinned(db, clone(pname)) {
+            map.insert(mut pins, clone(pname), vopr_observe_world(rd, psnap, sc)?)
+        }
+    }
+    let mut forks: Map[String, VoprWorld] = map.new()
+    for fname in fork_names {
+        if let Some(br) = branch(db, clone(fname)) {
+            let fsnap = snapshot_of(db, br)
+                ?=> |e| "observe fork snapshot_of failed: \(csim_error_name(e))"
+            map.insert(mut forks, clone(fname), vopr_observe_world(rd, fsnap, sc)?)
+        }
+    }
+    Ok(VoprState(main: take main, pins: take pins, forks: take forks))
+}
+
+fn vopr_list_dir_files(d: Dir) -> Result[List[String], Error] waits {
+    let mut listing = manifest.disk_io(host.entries(d, None))?
+    let mut buf: Bytes = list.with_capacity(4096)
+    let mut out: List[String] = list.new()
+    loop forever {
+        list.clear(mut buf)
+        let n = manifest.disk_io(host.next_entries(mut listing, mut buf))?
+        if n == 0 {
+            break
+        }
+        let mut offset = 0u64
+        while offset < list.len(buf) limit list.len(buf) {
+            let kind = buf[offset]
+            let size: u16 = list.word_le(buf, offset + 1)
+            let from = offset + 3
+            offset = from + int.widen(size)
+            if kind == 1u8 || kind == 2u8 {
+                continue
+            }
+            if let Ok(name) = string.from_utf8(clone(list.slice(buf, from, offset))) {
+                list.push(mut out, take name)
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn vopr_persist_mode(image: std.sim.fs.Fs, mode: u64, seed: u64) -> std.sim.fs.Fs {
+    match mode {
+        0 => csim_persist(image, false),
+        1 => csim_persist(image, true),
+        _ => {
+            let mut disk = clone(image)
+            let mut plan = std.sim.world.plan(seed)
+            std.sim.fs.crash(mut disk, mut plan)
+            take disk
+        },
+    }
+}
+
+fn vopr_make_batch(
+    sc: VoprSchema,
+    rng: u64,
+    u_count: u64,
+    b_count: u64,
+    allow_delete: bool,
+) -> (VoprBatch, u64) {
+    let mut state = rng
+    let mut u64_ops: List[VoprU64Op] = list.with_capacity(u_count)
+    for _ in 0u64 .. u_count {
+        let r1 = vopr_rng_next(mut state)
+        let r2 = vopr_rng_next(mut state)
+        let k = vopr_u64_key(r1 % 24u64)
+        let val = if allow_delete && (r2 % 5u64 == 0u64) {
+            None
+        } else {
+            Some(vopr_value(r2, (r2 >> 8u64) % 4u64))
+        }
+        list.push(mut u64_ops, VoprU64Op(key: k, value: take val))
+    }
+    let mut bytes_ops: List[VoprBytesOp] = list.with_capacity(b_count)
+    for _ in 0u64 .. b_count {
+        let r1 = vopr_rng_next(mut state)
+        let r2 = vopr_rng_next(mut state)
+        let k = vopr_bytes_key(r1 % 48u64)
+        let val = if allow_delete && (r2 % 5u64 == 0u64) {
+            None
+        } else {
+            Some(vopr_value(r2, (r2 >> 8u64) % 4u64))
+        }
+        list.push(mut bytes_ops, VoprBytesOp(key: take k, value: take val))
+    }
+    (
+        VoprBatch(
+            schema: clone(sc),
+            u64_ops: take u64_ops,
+            bytes_ops: take bytes_ops,
+            abort: false,
+        ),
+        state,
+    )
+}
+
+fn vopr_genesis_activate(mut db: Db) -> Result[VoprSchema, Error] waits {
+    let mut d = declare(db, Migrate)?
+    let sc = vopr_declare_tables(mut d)?
+    let mut staged = finish_migration(db, take d)?
+    let desc = clone(b"vopr-release-v1-canonical-descriptor")
+    stage_activation(mut staged, 1u64, None, clone(desc), std.codec.of_bytes(), desc)?
+    install_activation(mut db, take staged)?
+    Ok(take sc)
+}
+
+fn vopr_genesis_first_batch(sc: VoprSchema) -> (VoprBatch, VoprWorld) {
+    let mut u64_ops: List[VoprU64Op] = list.with_capacity(4)
+    list.push(mut u64_ops, VoprU64Op(key: 0u64, value: Some(vopr_value(101u64, 0u64))))
+    list.push(mut u64_ops, VoprU64Op(key: 4096u64, value: Some(vopr_value(102u64, 1u64))))
+    list.push(
+        mut u64_ops,
+        VoprU64Op(key: 0xffffffffffffffffu64, value: Some(vopr_value(103u64, 3u64))),
+    )
+    let mut bytes_ops: List[VoprBytesOp] = list.with_capacity(6)
+    list.push(
+        mut bytes_ops,
+        VoprBytesOp(key: vopr_bytes_key(0u64), value: Some(vopr_value(201u64, 1u64))),
+    )
+    list.push(
+        mut bytes_ops,
+        VoprBytesOp(key: vopr_bytes_key(10u64), value: Some(vopr_value(202u64, 2u64))),
+    )
+    list.push(
+        mut bytes_ops,
+        VoprBytesOp(key: vopr_bytes_key(16u64), value: Some(vopr_value(203u64, 1u64))),
+    )
+    list.push(
+        mut bytes_ops,
+        VoprBytesOp(key: vopr_bytes_key(22u64), value: Some(vopr_value(204u64, 0u64))),
+    )
+    list.push(
+        mut bytes_ops,
+        VoprBytesOp(key: vopr_bytes_key(30u64), value: Some(vopr_value(205u64, 3u64))),
+    )
+    list.push(
+        mut bytes_ops,
+        VoprBytesOp(key: vopr_bytes_key(42u64), value: Some(vopr_value(206u64, 2u64))),
+    )
+    let mut world = vopr_world_empty()
+    vopr_world_apply_batch(mut world, u64_ops, bytes_ops)
+    (
+        VoprBatch(
+            schema: clone(sc),
+            u64_ops: take u64_ops,
+            bytes_ops: take bytes_ops,
+            abort: false,
+        ),
+        take world,
+    )
+}
+
+fn vopr_genesis_run_sequence(
+    tasks: Tasks,
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    opts: OpenPlan,
+) -> (u64, Option[StoreId]) waits {
+    let Ok(mut db) = open_funded(tasks, dir, c, r, opts) else {
+        return (0u64, None)
+    }
+    let id = identity(db)
+    let sc = match vopr_genesis_activate(mut db) {
+        Ok(take s) => take s,
+        Error(_) => {
+            allow_unverified_teardown(mut db)
+            drop(take db)
+            return (1u64, Some(id))
+        },
+    }
+    let (batch, _) = vopr_genesis_first_batch(clone(sc))
+    let tk = match vopr_run_main(mut db, take batch) {
+        Ok(Some(t)) => t,
+        _ => {
+            allow_unverified_teardown(mut db)
+            drop(take db)
+            return (2u64, Some(id))
+        },
+    }
+    if result.is_err(durable(mut db, tk)) {
+        allow_unverified_teardown(mut db)
+        drop(take db)
+        return (2u64, Some(id))
+    }
+    if result.is_err(vopr_abort_main_phantom(mut db, sc)) {
+        allow_unverified_teardown(mut db)
+        drop(take db)
+        return (3u64, Some(id))
+    }
+    let _ = close(take db)
+    (3u64, Some(id))
+}
+
+@test
+fn vopr_crash_genesis_and_first_activation(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(7001)
+    let opts = vopr_open_plan(8192u64, 32768u64)
+
+    let (
+        base_root,
+        base_srv,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(7001), VOPR_ROOM)
+    let _ = csim_publication_set_up(base_root, "store")?
+    let base_img = sim_disk_unmount(take base_root, take base_srv)
+
+    let (rec_root, rec_srv, rec_arm) = csim_gate_mount(tasks, c, clone(base_img))
+    assert(result.is_ok(channel.try_send(rec_arm, Record(scope: WriteOrBarrier))))
+    let rec_dir = host.open_dir(rec_root, "store") ?=> Io
+    let (
+        stage_full,
+        maybe_expected_id,
+    ) = vopr_genesis_run_sequence(tasks, rec_dir, c, provide.random(7001), clone(opts))
+    assert(stage_full == 3u64)
+    let Some(expected_id) = maybe_expected_id else {
+        fail("genesis record run missing StoreId")
+    }
+    let rec_img = sim_disk_unmount(take rec_root, take rec_srv)
+    let ops = std.sim.fs.served_ops(rec_img)
+    let total_ops = list.len(ops)
+    if total_ops < 8u64 {
+        fail("genesis+activation recorded too few durability ops: \(total_ops)")
+    }
+
+    let empty_w = vopr_world_empty()
+    let mut open_opening = writer_opening(
+        Directory,
+        2147483648u64,
+        vopr_settings(8192u64, 32768u64),
+    )
+    open_opening.expect = Some(expected_id)
+
+    let mut saw_pre_genesis = false
+    let mut saw_activated_empty = false
+    let mut saw_activated_written = false
+
+    for k in 0u64 .. total_ops {
+        let (root, srv, arm) = csim_gate_mount(tasks, c, clone(base_img))
+        let hit = csim_arm(arm, k)
+        let dir = host.open_dir(root, "store") ?=> Io
+        let (
+            completed_stage,
+            _,
+        ) = vopr_genesis_run_sequence(tasks, dir, c, provide.random(7001), clone(opts))
+        let stopped_img = sim_disk_unmount(take root, take srv)
+        let stop = csim_stopped(stopped_img, hit, k)
+        if option.is_none(stop) {
+            fail("genesis stop \(k) did not trigger")
+        }
+        for pmode in 0u64 .. 3u64 {
+            let crashed = vopr_persist_mode(stopped_img, pmode, 7100u64 + k * 7u64 + pmode)
+            let (
+                r_root,
+                r_srv,
+            ) = sim_disk_mount(
+                tasks,
+                c,
+                take crashed,
+                std.sim.world.plan(7200u64 + k * 7u64 + pmode),
+                VOPR_ROOM,
+            )
+            let r_dir = host.open_dir(r_root, "store") ?=> Io
+            let reopened = open_activated(
+                tasks,
+                r_dir,
+                c,
+                r,
+                clone(open_opening),
+                None,
+                vopr_declare_tables,
+            )
+            match take reopened {
+                Error(NotFound) => {
+                    if completed_stage >= 1u64 {
+                        fail("genesis stop \(k) mode \(pmode): lost initialized store")
+                    }
+                    saw_pre_genesis = true
+                },
+                Ok((take db_val, take maybe_sc)) => {
+                    let mut db = take db_val
+                    trust_directory(r_dir)?
+                    match take maybe_sc {
+                        None => {
+                            if completed_stage >= 2u64 {
+                                fail(
+                                    "genesis stop \(k) mode \(pmode): lost acknowledged activation",
+                                )
+                            }
+                            let sc = vopr_genesis_activate(mut db)?
+                            let (b1, w1) = vopr_genesis_first_batch(clone(sc))
+                            let Some(tk) = vopr_run_main(mut db, take b1)? else {
+                                fail("post-recovery activation commit failed")
+                            }
+                            durable(mut db, tk)?
+                            let rd = reader(db)?
+                            if let Error(
+                                msg,
+                            ) = vopr_verify_world(
+                                rd,
+                                snapshot(db),
+                                sc,
+                                w1,
+                                true, "genesis-cont-unact/k=\(k)",
+                            ) {
+                                fail(msg)
+                            }
+                            trust_indexes(mut db)?
+                            close(take db)?
+                        },
+                        Some(take sc) => {
+                            let (_, w1) = vopr_genesis_first_batch(clone(sc))
+                            let rd = reader(db)?
+                            let obs = match vopr_observe_world(rd, snapshot(db), clone(sc)) {
+                                Ok(take w) => take w,
+                                Error(msg) => fail("genesis stop \(k) mode \(pmode): \(msg)"),
+                            }
+                            let is_empty = vopr_world_equal(obs, empty_w)
+                            let is_w1 = vopr_world_equal(obs, w1)
+                            if !is_empty && !is_w1 {
+                                fail(
+                                    "genesis stop \(k) mode \(pmode): recovered state matches neither empty nor committed world",
+                                )
+                            }
+                            if completed_stage >= 3u64 && !is_w1 {
+                                fail("genesis stop \(k) mode \(pmode): lost acknowledged write")
+                            }
+                            if is_empty {
+                                saw_activated_empty = true
+                            } else {
+                                saw_activated_written = true
+                            }
+                            let expected_w = if is_w1 {
+                                vopr_world_snapshot(w1)
+                            } else {
+                                vopr_world_snapshot(empty_w)
+                            }
+                            if let Error(
+                                msg,
+                            ) = vopr_verify_world(
+                                rd,
+                                snapshot(db),
+                                clone(sc),
+                                clone(expected_w),
+                                false, "genesis-rec/k=\(k)/m=\(pmode)",
+                            ) {
+                                fail(msg)
+                            }
+                            trust_indexes(mut db)?
+                            let mut cont_w = take expected_w
+                            let mut u_ops: List[VoprU64Op] = list.with_capacity(1)
+                            list.push(
+                                mut u_ops,
+                                VoprU64Op(key: 777u64, value: Some(vopr_value(8800u64 + k, 1u64))),
+                            )
+                            let mut b_ops: List[VoprBytesOp] = list.with_capacity(1)
+                            list.push(
+                                mut b_ops,
+                                VoprBytesOp(
+                                    key: vopr_bytes_key(23u64),
+                                    value: Some(vopr_value(8900u64 + k, 2u64)),
+                                ),
+                            )
+                            vopr_world_apply_batch(mut cont_w, u_ops, b_ops)
+                            let Some(
+                                tk,
+                            ) = vopr_run_main(
+                                mut db,
+                                VoprBatch(
+                                    schema: clone(sc),
+                                    u64_ops: take u_ops,
+                                    bytes_ops: take b_ops,
+                                    abort: false,
+                                ),
+                            )? else {
+                                fail("continuation write did not commit")
+                            }
+                            durable(mut db, tk)?
+                            close(take db)?
+                            let (
+                                mut db2,
+                                maybe_sc2,
+                            ) = open_activated(
+                                tasks,
+                                r_dir,
+                                c,
+                                r,
+                                clone(open_opening),
+                                None,
+                                vopr_declare_tables,
+                            )?
+                            let Some(sc2) = maybe_sc2 else {
+                                fail("continuation reopen lost activation")
+                            }
+                            let rd2 = reader(db2)?
+                            if let Error(
+                                msg,
+                            ) = vopr_verify_world(
+                                rd2,
+                                snapshot(db2),
+                                sc2,
+                                cont_w,
+                                false, "genesis-cont/k=\(k)/m=\(pmode)",
+                            ) {
+                                fail(msg)
+                            }
+                            trust_directory(r_dir)?
+                            trust_indexes(mut db2)?
+                            close(take db2)?
+                        },
+                    }
+                },
+                Error(
+                    e,
+                ) => fail(
+                    "genesis stop \(k) mode \(pmode): unexpected reopen error \(csim_error_name(e))",
+                ),
+            }
+            let _ = sim_disk_unmount(take r_root, take r_srv)
+        }
+    }
+    if !saw_pre_genesis || !saw_activated_empty || !saw_activated_written {
+        fail(
+            "genesis sweep missed phases: pre=\(saw_pre_genesis) empty=\(saw_activated_empty) written=\(saw_activated_written)",
+        )
+    }
+    Ok(())
+}
+
+@test
+fn vopr_crash_wal_append_zero_ext_and_truncate(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(7301)
+    let opts = vopr_open_plan(65536u64, 1048576u64)
+    let mut reopen_opts = clone(opts)
+    reopen_opts.create = false
+
+    let (
+        base_r,
+        base_s,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(7301), VOPR_ROOM)
+    let _ = csim_publication_set_up(base_r, "store")?
+    let empty_img = sim_disk_unmount(take base_r, take base_s)
+
+    let (zroot, zsrv, zarm) = csim_gate_mount(tasks, c, clone(empty_img))
+    assert(result.is_ok(channel.try_send(zarm, Record(scope: WriteOrBarrier))))
+    let zdir = host.open_dir(zroot, "store") ?=> Io
+    let mut zdb = open_funded(tasks, zdir, c, r, clone(opts))?
+    let zsc = vopr_bind(mut zdb, Migrate)?
+    let mut z_history: List[VoprWorld] = list.with_capacity(16)
+    let mut z_cur = vopr_world_empty()
+    list.push(mut z_history, vopr_world_snapshot(z_cur))
+
+    for i in 0u64 .. 12u64 {
+        let mut u_ops: List[VoprU64Op] = list.with_capacity(1)
+        list.push(mut u_ops, VoprU64Op(key: i, value: Some(vopr_value(1000u64 + i, 3u64))))
+        let mut b_ops: List[VoprBytesOp] = list.with_capacity(1)
+        list.push(
+            mut b_ops,
+            VoprBytesOp(key: vopr_bytes_key(i), value: Some(vopr_value(2000u64 + i, 2u64))),
+        )
+        vopr_world_apply_batch(mut z_cur, u_ops, b_ops)
+        let Some(
+            tk,
+        ) = vopr_run_main(
+            mut zdb,
+            VoprBatch(schema: clone(zsc), u64_ops: take u_ops, bytes_ops: take b_ops, abort: false),
+        )? else {
+            fail("wal warmup commit failed")
+        }
+        durable(mut zdb, tk)?
+        list.push(mut z_history, vopr_world_snapshot(z_cur))
+    }
+    let warm_end = file_end(zdb)
+    let wal_seq = file_seq(zdb)
+    let wal_path = manifest.journal_path(wal_seq, "")?
+    if warm_end < 16384u64 {
+        fail("wal warmup did not reach JOURNAL_ZERO_START: \(warm_end)")
+    }
+    for j in 0u64 .. 3u64 {
+        let mut u_ops: List[VoprU64Op] = list.with_capacity(1)
+        list.push(mut u_ops, VoprU64Op(key: 500u64 + j, value: Some(vopr_value(3000u64 + j, 1u64))))
+        let mut b_ops: List[VoprBytesOp] = list.with_capacity(1)
+        list.push(
+            mut b_ops,
+            VoprBytesOp(key: vopr_bytes_key(10u64 + j), value: Some(vopr_value(4000u64 + j, 1u64))),
+        )
+        vopr_world_apply_batch(mut z_cur, u_ops, b_ops)
+        let Some(
+            tk,
+        ) = vopr_run_main(
+            mut zdb,
+            VoprBatch(schema: clone(zsc), u64_ops: take u_ops, bytes_ops: take b_ops, abort: false),
+        )? else {
+            fail("wal small commit failed")
+        }
+        durable(mut zdb, tk)?
+        list.push(mut z_history, vopr_world_snapshot(z_cur))
+    }
+    vopr_abort_main_phantom(mut zdb, clone(zsc))?
+    let post_zero_end = file_end(zdb)
+    let wal_stat = host.stat(zdir, clone(wal_path)) ?=> Io
+    if wal_stat.size <= post_zero_end {
+        fail(
+            "wal zero-extension did not extend \(wal_path) past end: size=\(wal_stat.size) end=\(post_zero_end)",
+        )
+    }
+    close_without_cut(take zdb)?
+    let post_zero_img = sim_disk_unmount(take zroot, take zsrv)
+    let z_ops = std.sim.fs.served_ops(post_zero_img)
+    let mut zero_stops: List[u64] = list.new()
+    let mut saw_zero_ext_write = false
+    for op in z_ops {
+        if csim_leaf(op.stop.path) == wal_path && op.at >= warm_end && op.len >= 4096u64 {
+            saw_zero_ext_write = true
+        }
+        if op.at >= warm_end
+            || (list.len(zero_stops) > 0u64 && csim_leaf(op.stop.path) == wal_path)
+            || (list.len(zero_stops) > 0u64 && string.ends_with(op.stop.path, ".end")) {
+            list.push(mut zero_stops, op.stop.index)
+        }
+    }
+    if !saw_zero_ext_write || list.len(zero_stops) < 4u64 {
+        fail(
+            "wal zero-ext missed zero window: saw_ext=\(saw_zero_ext_write) stops=\(list.len(zero_stops))",
+        )
+    }
+
+    for k in zero_stops {
+        let (gr, gs, ga) = csim_gate_mount(tasks, c, clone(empty_img))
+        let hit = csim_arm(ga, k)
+        let gd = host.open_dir(gr, "store") ?=> Io
+        let mut acked = 0u64
+        if let Ok(mut gdb) = open_funded(tasks, gd, c, r, clone(opts)) {
+            if let Ok(gsc) = vopr_bind(mut gdb, Migrate) {
+                let mut ok_warm = true
+                for i in 0u64 .. 12u64 {
+                    let mut u_ops: List[VoprU64Op] = list.with_capacity(1)
+                    list.push(
+                        mut u_ops,
+                        VoprU64Op(key: i, value: Some(vopr_value(1000u64 + i, 3u64))),
+                    )
+                    let mut b_ops: List[VoprBytesOp] = list.with_capacity(1)
+                    list.push(
+                        mut b_ops,
+                        VoprBytesOp(
+                            key: vopr_bytes_key(i),
+                            value: Some(vopr_value(2000u64 + i, 2u64)),
+                        ),
+                    )
+                    if let Ok(
+                        Some(tk),
+                    ) = vopr_run_main(
+                        mut gdb,
+                        VoprBatch(
+                            schema: clone(gsc),
+                            u64_ops: take u_ops,
+                            bytes_ops: take b_ops,
+                            abort: false,
+                        ),
+                    ) {
+                        if result.is_ok(durable(mut gdb, tk)) {
+                            acked = i + 1u64
+                        } else {
+                            ok_warm = false
+                            break
+                        }
+                    } else {
+                        ok_warm = false
+                        break
+                    }
+                }
+                if ok_warm {
+                    for j in 0u64 .. 3u64 {
+                        let mut u_ops: List[VoprU64Op] = list.with_capacity(1)
+                        list.push(
+                            mut u_ops,
+                            VoprU64Op(key: 500u64 + j, value: Some(vopr_value(3000u64 + j, 1u64))),
+                        )
+                        let mut b_ops: List[VoprBytesOp] = list.with_capacity(1)
+                        list.push(
+                            mut b_ops,
+                            VoprBytesOp(
+                                key: vopr_bytes_key(10u64 + j),
+                                value: Some(vopr_value(4000u64 + j, 1u64)),
+                            ),
+                        )
+                        if let Ok(
+                            Some(tk),
+                        ) = vopr_run_main(
+                            mut gdb,
+                            VoprBatch(
+                                schema: clone(gsc),
+                                u64_ops: take u_ops,
+                                bytes_ops: take b_ops,
+                                abort: false,
+                            ),
+                        ) {
+                            if result.is_ok(durable(mut gdb, tk)) {
+                                acked = 12u64 + j + 1u64
+                            } else {
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+            allow_unverified_teardown(mut gdb)
+            drop(take gdb)
+        }
+        let stopped = sim_disk_unmount(take gr, take gs)
+        if option.is_none(csim_stopped(stopped, hit, k)) {
+            continue
+        }
+        for pmode in 0u64 .. 3u64 {
+            let crashed = vopr_persist_mode(stopped, pmode, 7400u64 + k * 5u64 + pmode)
+            let (
+                rr,
+                rs,
+            ) = sim_disk_mount(
+                tasks,
+                c,
+                take crashed,
+                std.sim.world.plan(7500u64 + k * 5u64 + pmode),
+                VOPR_ROOM,
+            )
+            let rd_dir = host.open_dir(rr, "store") ?=> Io
+            let mut rdb = open_funded(tasks, rd_dir, c, r, clone(reopen_opts))?
+            let rsc = vopr_bind(mut rdb, Open)?
+            let rd = reader(rdb)?
+            let obs = match vopr_observe_world(rd, snapshot(rdb), clone(rsc)) {
+                Ok(take w) => take w,
+                Error(msg) => fail("wal zero-ext k=\(k) m=\(pmode): \(msg)"),
+            }
+            let mut matched = list.len(z_history)
+            for idx in acked .. list.len(z_history) {
+                if vopr_world_equal(obs, z_history[idx]) {
+                    matched = idx
+                }
+            }
+            if matched == list.len(z_history) {
+                fail(
+                    "wal zero-ext k=\(k) m=\(pmode): recovered state outside valid prefix [\(acked)..\(list.len(z_history) - 1)]",
+                )
+            }
+            if let Error(
+                msg,
+            ) = vopr_verify_world(
+                rd,
+                snapshot(rdb),
+                rsc,
+                z_history[matched],
+                false, "wal-zero/k=\(k)/m=\(pmode)",
+            ) {
+                fail(msg)
+            }
+            trust_directory(rd_dir)?
+            trust_indexes(mut rdb)?
+            close(take rdb)?
+            let _ = sim_disk_unmount(take rr, take rs)
+        }
+    }
+
+    let final_w = z_history[list.len(z_history) - 1u64]
+    for torn_case in 0u64 .. 6u64 {
+        let (
+            tr,
+            ts,
+        ) = sim_disk_mount(
+            tasks,
+            c,
+            clone(post_zero_img),
+            std.sim.world.plan(7600u64 + torn_case),
+            VOPR_ROOM,
+        )
+        let td = host.open_dir(tr, "store") ?=> Io
+        let mut raw = manifest.disk_read_paged_file(td, clone(wal_path), 4194304u64)?
+        match torn_case {
+            0 => {
+                list.truncate(mut raw, post_zero_end)
+                list.append(mut raw, b"\x11\x00\x01\x00\x40\x00\x00\x00\xaa\xbb\xcc")
+            },
+            1 => {
+                list.truncate(mut raw, post_zero_end)
+                list.fill(mut raw, 4096u64, 0u8)
+            },
+            2 => {
+                list.truncate(mut raw, post_zero_end)
+                list.put_word_le(mut raw, 0x0011u16)
+                list.put_word_le(mut raw, 1u16)
+                list.put_word_le(mut raw, 256u32)
+                list.put_word_le(mut raw, 0u64)
+                list.fill(mut raw, 64u64, 0x5au8)
+            },
+            3 => {
+                list.truncate(mut raw, post_zero_end)
+                let mut bogus: Bytes = list.with_capacity(96)
+                list.put_word_le(mut bogus, 0x0011u16)
+                list.put_word_le(mut bogus, 1u16)
+                list.put_word_le(mut bogus, 80u32)
+                list.put_word_le(mut bogus, 0x123456789abcdef0u64)
+                list.fill(mut bogus, 80u64, 0xa5u8)
+                list.append(mut raw, bogus)
+            },
+            4 => {
+                list.truncate(mut raw, post_zero_end)
+            },
+            _ => {
+                if list.len(raw) > post_zero_end + 16u64 {
+                    raw[post_zero_end + 16u64] = 0x7fu8
+                    raw[post_zero_end + 17u64] = 0xeeu8
+                }
+            },
+        }
+        manifest.disk_write_synced(td, clone(wal_path), raw)?
+        let mut tdb = open_funded(tasks, td, c, r, clone(reopen_opts))?
+        let tsc = vopr_bind(mut tdb, Open)?
+        let rd = reader(tdb)?
+        if let Error(
+            msg,
+        ) = vopr_verify_world(
+            rd,
+            snapshot(tdb),
+            clone(tsc),
+            final_w,
+            false, "wal-torn-tail/case=\(torn_case)",
+        ) {
+            fail(msg)
+        }
+        trust_directory(td)?
+        trust_indexes(mut tdb)?
+        let mut cont_w = vopr_world_snapshot(final_w)
+        let mut u_ops: List[VoprU64Op] = list.with_capacity(1)
+        list.push(
+            mut u_ops,
+            VoprU64Op(key: 900u64 + torn_case, value: Some(vopr_value(9100u64 + torn_case, 1u64))),
+        )
+        vopr_world_apply_batch(mut cont_w, u_ops, list.new())
+        let Some(
+            tk,
+        ) = vopr_run_main(
+            mut tdb,
+            VoprBatch(schema: clone(tsc), u64_ops: take u_ops, bytes_ops: list.new(), abort: false),
+        )? else {
+            fail("wal torn-tail continuation commit failed")
+        }
+        durable(mut tdb, tk)?
+        close(take tdb)?
+        let mut tdb2 = open_funded(tasks, td, c, r, clone(reopen_opts))?
+        let tsc2 = vopr_bind(mut tdb2, Open)?
+        let rd2 = reader(tdb2)?
+        if let Error(
+            msg,
+        ) = vopr_verify_world(
+            rd2,
+            snapshot(tdb2),
+            tsc2,
+            cont_w,
+            false, "wal-torn-tail-cont/case=\(torn_case)",
+        ) {
+            fail(msg)
+        }
+        close(take tdb2)?
+        let _ = sim_disk_unmount(take tr, take ts)
+    }
+
+    let trunc_lens: Inline[
+        u64,
+        5,
+    ] = [0u64, 36u64, 72u64, 72u64 + (post_zero_end - 72u64) / 2u64, post_zero_end - 1u64]
+    for idx in 0u64 .. 5u64 {
+        let cut_len = trunc_lens[idx]
+        let (
+            cr,
+            cs,
+        ) = sim_disk_mount(
+            tasks,
+            c,
+            clone(post_zero_img),
+            std.sim.world.plan(7700u64 + idx),
+            VOPR_ROOM,
+        )
+        let cd = host.open_dir(cr, "store") ?=> Io
+        let mut raw = manifest.disk_read_paged_file(cd, clone(wal_path), 4194304u64)?
+        list.truncate(mut raw, cut_len)
+        manifest.disk_write_synced(cd, clone(wal_path), raw)?
+        match open_funded(tasks, cd, c, r, clone(reopen_opts)) {
+            Error(Corrupt(_)) => (),
+            Ok(mut bad_db) => {
+                allow_unverified_teardown(mut bad_db)
+                drop(take bad_db)
+                fail("wal truncate below END (\(cut_len) < \(post_zero_end)) silently opened")
+            },
+            Error(
+                e,
+            ) => fail(
+                "wal truncate below END (\(cut_len)) returned non-Corrupt error \(csim_error_name(e))",
+            ),
+        }
+        match scrub_directory(cd, c) {
+            Error(Corrupt(_)) => (),
+            Ok(_) => fail("scrub_directory missed wal truncate below END (\(cut_len))"),
+            Error(e) => fail("scrub_directory returned non-Corrupt error \(csim_error_name(e))"),
+        }
+        let _ = sim_disk_unmount(take cr, take cs)
+    }
+
+    let (
+        rr_res,
+        rs_res,
+    ) = sim_disk_mount(tasks, c, clone(post_zero_img), std.sim.world.plan(7760), VOPR_ROOM)
+    let rd_res = host.open_dir(rr_res, "store") ?=> Io
+    let mut raw_res = manifest.disk_read_paged_file(rd_res, clone(wal_path), 4194304u64)?
+    list.truncate(mut raw_res, post_zero_end)
+    list.append(mut raw_res, b"\xde\xad\x00\x00\x10\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08")
+    manifest.disk_write_synced(rd_res, clone(wal_path), raw_res)?
+    match open_funded(tasks, rd_res, c, r, clone(reopen_opts)) {
+        Error(Corrupt(Fault(why: Kind(0xadde), ..))) => (),
+        Ok(mut bad_db) => {
+            allow_unverified_teardown(mut bad_db)
+            drop(take bad_db)
+            fail("wal reserved-epoch kind at tail silently opened")
+        },
+        Error(
+            e,
+        ) => fail("wal reserved-epoch kind at tail returned unexpected \(csim_error_name(e))"),
+    }
+    let _ = sim_disk_unmount(take rr_res, take rs_res)
+    Ok(())
+}
+
+fn vopr_manifest_slot_parity(d: Dir, label: String) -> Result[u64, Error] waits {
+    let a = manifest.disk_read_paged_file(d, manifest.MANIFEST_A, 1048576u64)?
+    let b = manifest.disk_read_paged_file(d, manifest.MANIFEST_B, 1048576u64)?
+    if a != b {
+        fail("\(label): MANIFEST.a and MANIFEST.b diverged after recovery")
+    }
+    let (_, _, m) = capture.read_only_manifest(d)?
+    Ok(m.generation)
+}
+
+@test
+fn vopr_crash_manifest_ab_dual_slot_swap(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(7801)
+    let opts = vopr_open_plan(8192u64, 32768u64)
+    let mut reopen_opts = clone(opts)
+    reopen_opts.create = false
+
+    let (
+        root,
+        srv,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(7801), VOPR_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, clone(opts))?
+    let sc = vopr_bind(mut db, Migrate)?
+    let mut rng = 7801u64
+    let mut w = vopr_world_empty()
+
+    let (b1, next_r1) = vopr_make_batch(clone(sc), rng, 6u64, 8u64, false)
+    rng = next_r1
+    vopr_world_apply_batch(mut w, b1.u64_ops, b1.bytes_ops)
+    let Some(tk1) = vopr_run_main(mut db, take b1)? else {
+        fail("manifest setup batch 1 failed")
+    }
+    durable(mut db, tk1)?
+    let _ = checkpoint(mut db)?
+
+    let (b2, next_r2) = vopr_make_batch(clone(sc), rng, 6u64, 8u64, true)
+    rng = next_r2
+    vopr_world_apply_batch(mut w, b2.u64_ops, b2.bytes_ops)
+    let Some(tk2) = vopr_run_main(mut db, take b2)? else {
+        fail("manifest setup batch 2 failed")
+    }
+    durable(mut db, tk2)?
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    let gen_even = vopr_manifest_slot_parity(dir, "manifest-setup")?
+    let img_a = sim_disk_unmount(take root, take srv)
+    let w_a = vopr_world_snapshot(w)
+
+    let mut cur_img = take img_a
+    let mut cur_w = take w_a
+    let mut saw_asymmetric_double_crash = false
+
+    for phase in 0u64 .. 2u64 {
+        let (nb, next_r) = vopr_make_batch(clone(sc), rng, 5u64, 7u64, true)
+        rng = next_r
+        let mut next_w = vopr_world_snapshot(cur_w)
+        vopr_world_apply_batch(mut next_w, nb.u64_ops, nb.bytes_ops)
+
+        let (rec_r, rec_s, rec_a) = csim_gate_mount(tasks, c, clone(cur_img))
+        assert(result.is_ok(channel.try_send(rec_a, Record(scope: WriteOrBarrier))))
+        let rec_d = host.open_dir(rec_r, "store") ?=> Io
+        let mut rdb = open_funded(tasks, rec_d, c, r, clone(reopen_opts))?
+        let rsc = vopr_bind(mut rdb, Open)?
+        let Some(
+            tk,
+        ) = vopr_run_main(
+            mut rdb,
+            VoprBatch(
+                schema: clone(rsc),
+                u64_ops: clone(nb.u64_ops),
+                bytes_ops: clone(nb.bytes_ops),
+                abort: false,
+            ),
+        )? else {
+            fail("manifest phase commit failed")
+        }
+        durable(mut rdb, tk)?
+        let _ = checkpoint(mut rdb)?
+        close(take rdb)?
+        let next_gen = vopr_manifest_slot_parity(rec_d, "manifest-phase-\(phase)")?
+        if next_gen <= gen_even + phase {
+            fail("manifest phase \(phase) did not advance generation: \(next_gen)")
+        }
+        let next_img = sim_disk_unmount(take rec_r, take rec_s)
+        let served = std.sim.fs.served_ops(next_img)
+
+        let mut manifest_stops: List[u64] = list.new()
+        for op in served {
+            if string.ends_with(op.stop.path, "MANIFEST.tmp")
+                || string.ends_with(op.stop.path, "MANIFEST.a")
+                || string.ends_with(op.stop.path, "MANIFEST.b")
+                || op.stop.op == "sync_dir"
+                || op.stop.op == "rename" {
+                list.push(mut manifest_stops, op.stop.index)
+            }
+        }
+        if list.len(manifest_stops) < 4u64 {
+            fail(
+                "manifest phase \(phase) intercepted too few manifest ops: \(list.len(manifest_stops))",
+            )
+        }
+
+        for k in manifest_stops {
+            let (gr, gs, ga) = csim_gate_mount(tasks, c, clone(cur_img))
+            let hit = csim_arm(ga, k)
+            let gd = host.open_dir(gr, "store") ?=> Io
+            if let Ok(mut gdb) = open_funded(tasks, gd, c, r, clone(reopen_opts)) {
+                if let Ok(gsc) = vopr_bind(mut gdb, Open) {
+                    if let Ok(
+                        Some(gtk),
+                    ) = vopr_run_main(
+                        mut gdb,
+                        VoprBatch(
+                            schema: clone(gsc),
+                            u64_ops: clone(nb.u64_ops),
+                            bytes_ops: clone(nb.bytes_ops),
+                            abort: false,
+                        ),
+                    ) {
+                        if result.is_ok(durable(mut gdb, gtk)) {
+                            let _ = checkpoint(mut gdb)
+                        }
+                    }
+                }
+                allow_unverified_teardown(mut gdb)
+                drop(take gdb)
+            }
+            let stopped = sim_disk_unmount(take gr, take gs)
+            if option.is_none(csim_stopped(stopped, hit, k)) {
+                continue
+            }
+            for pmode in 0u64 .. 3u64 {
+                let crashed = vopr_persist_mode(
+                    stopped,
+                    pmode,
+                    7900u64 + phase * 1000u64 + k * 5u64 + pmode,
+                )
+                let (
+                    rr,
+                    rs,
+                ) = sim_disk_mount(
+                    tasks,
+                    c,
+                    clone(crashed),
+                    std.sim.world.plan(7950u64 + phase * 1000u64 + k * 5u64 + pmode),
+                    VOPR_ROOM,
+                )
+                let rdir = host.open_dir(rr, "store") ?=> Io
+                let raw_a = manifest.disk_read_paged_file(rdir, manifest.MANIFEST_A, 1048576u64)
+                let raw_b = manifest.disk_read_paged_file(rdir, manifest.MANIFEST_B, 1048576u64)
+                let slots_differ = match (raw_a, raw_b) {
+                    (Ok(a_bytes), Ok(b_bytes)) => a_bytes != b_bytes,
+                    _ => true,
+                }
+                let mut open_db = open_funded(tasks, rdir, c, r, clone(reopen_opts))?
+                let osc = vopr_bind(mut open_db, Open)?
+                let rd = reader(open_db)?
+                let obs = match vopr_observe_world(rd, snapshot(open_db), clone(osc)) {
+                    Ok(take ow) => take ow,
+                    Error(msg) => fail("manifest swap p=\(phase) k=\(k) m=\(pmode): \(msg)"),
+                }
+                let ok_before = vopr_world_equal(obs, cur_w)
+                let ok_after = vopr_world_equal(obs, next_w)
+                if !ok_before && !ok_after {
+                    fail(
+                        "manifest swap p=\(phase) k=\(k) m=\(pmode): recovered state matches neither before nor after",
+                    )
+                }
+                let exp_w = if ok_after {
+                    vopr_world_snapshot(next_w)
+                } else {
+                    vopr_world_snapshot(cur_w)
+                }
+                if let Error(
+                    msg,
+                ) = vopr_verify_world(
+                    rd,
+                    snapshot(open_db),
+                    osc,
+                    exp_w,
+                    false, "manifest-swap/p=\(phase)/k=\(k)",
+                ) {
+                    fail(msg)
+                }
+                trust_directory(rdir)?
+                trust_indexes(mut open_db)?
+                let _ = vopr_manifest_slot_parity(rdir, "manifest-reconciled/p=\(phase)/k=\(k)")?
+                close(take open_db)?
+                let _ = sim_disk_unmount(take rr, take rs)
+
+                if slots_differ && !saw_asymmetric_double_crash {
+                    saw_asymmetric_double_crash = true
+                    for dk in 0u64 .. 5u64 {
+                        let (dr, ds, da) = csim_gate_mount(tasks, c, clone(crashed))
+                        let dhit = csim_arm(da, dk)
+                        let dd = host.open_dir(dr, "store") ?=> Io
+                        if let Ok(mut ddb) = open_funded(tasks, dd, c, r, clone(reopen_opts)) {
+                            allow_unverified_teardown(mut ddb)
+                            drop(take ddb)
+                        }
+                        let dstopped = sim_disk_unmount(take dr, take ds)
+                        let _ = csim_stopped(dstopped, dhit, dk)
+                        let dcrashed = csim_persist(dstopped, dk % 2u64 == 0u64)
+                        let (
+                            fr,
+                            fs,
+                        ) = sim_disk_mount(
+                            tasks,
+                            c,
+                            take dcrashed,
+                            std.sim.world.plan(7990u64 + dk),
+                            VOPR_ROOM,
+                        )
+                        let fd = host.open_dir(fr, "store") ?=> Io
+                        let mut fdb = open_funded(tasks, fd, c, r, clone(reopen_opts))?
+                        let fsc = vopr_bind(mut fdb, Open)?
+                        let frd = reader(fdb)?
+                        let fobs = match vopr_observe_world(frd, snapshot(fdb), clone(fsc)) {
+                            Ok(take ow) => take ow,
+                            Error(msg) => fail("manifest double-crash dk=\(dk): \(msg)"),
+                        }
+                        if !vopr_world_equal(fobs, cur_w) && !vopr_world_equal(fobs, next_w) {
+                            fail("manifest double-crash dk=\(dk): state corrupted")
+                        }
+                        trust_directory(fd)?
+                        trust_indexes(mut fdb)?
+                        let _ = vopr_manifest_slot_parity(fd, "manifest-double-crash/dk=\(dk)")?
+                        close(take fdb)?
+                        let _ = sim_disk_unmount(take fr, take fs)
+                    }
+                }
+            }
+        }
+        cur_img = take next_img
+        cur_w = take next_w
+    }
+    if !saw_asymmetric_double_crash {
+        fail("manifest A/B sweep never observed asymmetric dual-slot state")
+    }
+    Ok(())
+}
+
+@test
+fn vopr_crash_pack_cutover_relief_and_reopen(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(8101)
+    let opts = vopr_open_plan(8192u64, 16384u64)
+    let mut reopen_opts = clone(opts)
+    reopen_opts.create = false
+    let relief_limits = Limits(rows: 32, byte_limit: 131072, postings: 128)
+
+    let (
+        root,
+        srv,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8101), VOPR_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, clone(opts))?
+    let sc = vopr_bind(mut db, Migrate)?
+    let mut rng = 8101u64
+    let mut w = vopr_world_empty()
+
+    for round in 0u64 .. 4u64 {
+        let (batch, next_r) = vopr_make_batch(clone(sc), rng, 8u64, 12u64, round > 0u64)
+        rng = next_r
+        vopr_world_apply_batch(mut w, batch.u64_ops, batch.bytes_ops)
+        let Some(tk) = vopr_run_main(mut db, take batch)? else {
+            fail("pack setup round \(round) failed")
+        }
+        durable(mut db, tk)?
+        let _ = checkpoint(mut db)?
+        for _ in 0u64 .. 4u64 {
+            let debt = tend(mut db, relief_limits) ?=> |_| Missing("tend setup")
+            if idle(debt) {
+                break
+            }
+        }
+    }
+    let files_before = vopr_list_dir_files(dir)?
+    let mut pack_count = 0u64
+    for fname in files_before {
+        if string.starts_with(fname, "p-") {
+            pack_count += 1u64
+        }
+    }
+    if pack_count == 0u64 {
+        fail("pack setup emitted zero pack files")
+    }
+    close(take db)?
+    let base_img = sim_disk_unmount(take root, take srv)
+    let base_w = vopr_world_snapshot(w)
+
+    let (cut_batch, next_r) = vopr_make_batch(clone(sc), rng, 10u64, 14u64, true)
+    rng = next_r
+    let mut after_w = vopr_world_snapshot(base_w)
+    vopr_world_apply_batch(mut after_w, cut_batch.u64_ops, cut_batch.bytes_ops)
+
+    let (rr, rs, ra) = csim_gate_mount(tasks, c, clone(base_img))
+    assert(result.is_ok(channel.try_send(ra, Record(scope: WriteOrBarrier))))
+    let rd_dir = host.open_dir(rr, "store") ?=> Io
+    let mut rdb = open_funded(tasks, rd_dir, c, r, clone(reopen_opts))?
+    let rsc = vopr_bind(mut rdb, Open)?
+    let Some(
+        ctk,
+    ) = vopr_run_main(
+        mut rdb,
+        VoprBatch(
+            schema: clone(rsc),
+            u64_ops: clone(cut_batch.u64_ops),
+            bytes_ops: clone(cut_batch.bytes_ops),
+            abort: false,
+        ),
+    )? else {
+        fail("pack relief commit failed")
+    }
+    durable(mut rdb, ctk)?
+    let _ = checkpoint(mut rdb)?
+    for _ in 0u64 .. 6u64 {
+        let debt = tend(mut rdb, relief_limits) ?=> |_| Missing("tend record")
+        if idle(debt) {
+            break
+        }
+    }
+    close(take rdb)?
+    let after_img = sim_disk_unmount(take rr, take rs)
+    let served = std.sim.fs.served_ops(after_img)
+
+    let mut cut_stops: List[u64] = list.new()
+    for op in served {
+        if string.starts_with(csim_leaf(op.stop.path), "p-")
+            || string.starts_with(csim_leaf(op.stop.path), "MANIFEST")
+            || op.stop.op == "rename"
+            || op.stop.op == "remove" {
+            list.push(mut cut_stops, op.stop.index)
+        }
+    }
+    if list.len(cut_stops) < 4u64 {
+        fail("pack cutover/relief intercepted too few ops: \(list.len(cut_stops))")
+    }
+    let stride = order.max(1u64, list.len(cut_stops) / 24u64)
+    let mut idx = 0u64
+    while idx < list.len(cut_stops) limit list.len(cut_stops) {
+        let k = cut_stops[idx]
+        idx += stride
+        let (gr, gs, ga) = csim_gate_mount(tasks, c, clone(base_img))
+        let hit = csim_arm(ga, k)
+        let gd = host.open_dir(gr, "store") ?=> Io
+        let mut acked_after = false
+        if let Ok(mut gdb) = open_funded(tasks, gd, c, r, clone(reopen_opts)) {
+            if let Ok(gsc) = vopr_bind(mut gdb, Open) {
+                if let Ok(
+                    Some(gtk),
+                ) = vopr_run_main(
+                    mut gdb,
+                    VoprBatch(
+                        schema: clone(gsc),
+                        u64_ops: clone(cut_batch.u64_ops),
+                        bytes_ops: clone(cut_batch.bytes_ops),
+                        abort: false,
+                    ),
+                ) {
+                    if result.is_ok(durable(mut gdb, gtk)) {
+                        acked_after = true
+                        if result.is_ok(checkpoint(mut gdb)) {
+                            for _ in 0u64 .. 6u64 {
+                                match tend(mut gdb, relief_limits) {
+                                    Ok(debt) => if idle(debt) {
+                                        break
+                                    },
+                                    Error(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            allow_unverified_teardown(mut gdb)
+            drop(take gdb)
+        }
+        let stopped = sim_disk_unmount(take gr, take gs)
+        if option.is_none(csim_stopped(stopped, hit, k)) {
+            continue
+        }
+        for pmode in 0u64 .. 3u64 {
+            let crashed = vopr_persist_mode(stopped, pmode, 8200u64 + k * 7u64 + pmode)
+            let (
+                xr,
+                xs,
+            ) = sim_disk_mount(
+                tasks,
+                c,
+                take crashed,
+                std.sim.world.plan(8250u64 + k * 7u64 + pmode),
+                VOPR_ROOM,
+            )
+            let xd = host.open_dir(xr, "store") ?=> Io
+            let mut xdb = open_funded(tasks, xd, c, r, clone(reopen_opts))?
+            let xsc = vopr_bind(mut xdb, Open)?
+            let xrd = reader(xdb)?
+            let obs = match vopr_observe_world(xrd, snapshot(xdb), clone(xsc)) {
+                Ok(take ow) => take ow,
+                Error(msg) => fail("pack cutover k=\(k) m=\(pmode): \(msg)"),
+            }
+            let ok_before = vopr_world_equal(obs, base_w)
+            let ok_after = vopr_world_equal(obs, after_w)
+            if !ok_before && !ok_after {
+                fail("pack cutover k=\(k) m=\(pmode): state matches neither before nor after")
+            }
+            if acked_after && !ok_after {
+                fail("pack cutover k=\(k) m=\(pmode): lost acknowledged commit during pack relief")
+            }
+            let exp_w = if ok_after {
+                vopr_world_snapshot(after_w)
+            } else {
+                vopr_world_snapshot(base_w)
+            }
+            if let Error(
+                msg,
+            ) = vopr_verify_world(
+                xrd,
+                snapshot(xdb),
+                xsc,
+                exp_w,
+                false, "pack-cutover/k=\(k)/m=\(pmode)",
+            ) {
+                fail(msg)
+            }
+            trust_directory(xd)?
+            trust_indexes(mut xdb)?
+            close(take xdb)?
+            let _ = sim_disk_unmount(take xr, take xs)
+        }
+    }
+
+    let (cr, cs) = sim_disk_mount(tasks, c, take after_img, std.sim.world.plan(8301), VOPR_ROOM)
+    let cd = host.open_dir(cr, "store") ?=> Io
+    let mut cdb = open_funded(tasks, cd, c, r, clone(reopen_opts))?
+    let _ = vopr_bind(mut cdb, Open)?
+    let idle_dir = deactivate(take cdb)?
+    let mut lazy_db = activate(idle_dir, tasks, c, r)?
+    let lazy_sc = vopr_bind(mut lazy_db, Open)?
+    let lazy_rd = reader(lazy_db)?
+    if let Error(
+        msg,
+    ) = vopr_verify_world(
+        lazy_rd,
+        snapshot(lazy_db),
+        clone(lazy_sc),
+        after_w,
+        false,
+        "pack-cold-reopen",
+    ) {
+        fail(msg)
+    }
+    let cold_snap = snapshot(lazy_db)
+    let (hot_batch, _) = vopr_make_batch(clone(lazy_sc), rng, 8u64, 12u64, true)
+    let mut mixed_w = vopr_world_snapshot(after_w)
+    vopr_world_apply_batch(mut mixed_w, hot_batch.u64_ops, hot_batch.bytes_ops)
+    let Some(htk) = vopr_run_main(mut lazy_db, take hot_batch)? else {
+        fail("hot mutation on cold reopen failed")
+    }
+    durable(mut lazy_db, htk)?
+    vopr_abort_main_phantom(mut lazy_db, clone(lazy_sc))?
+    if let Error(
+        msg,
+    ) = vopr_verify_world(
+        lazy_rd,
+        cold_snap,
+        clone(lazy_sc),
+        after_w,
+        false,
+        "pack-cold-snap-after-hot-write",
+    ) {
+        fail(msg)
+    }
+    if let Error(
+        msg,
+    ) = vopr_verify_world(
+        lazy_rd,
+        snapshot(lazy_db),
+        clone(lazy_sc),
+        mixed_w,
+        false,
+        "pack-mixed-hot-cold",
+    ) {
+        fail(msg)
+    }
+    allow_unverified_teardown(mut lazy_db)
+    drop(take lazy_db)
+    let mut mixed_img = sim_disk_unmount(take cr, take cs)
+    let mut cut = std.sim.world.plan(8302)
+    std.sim.fs.crash(mut mixed_img, mut cut)
+    let (fr, fs) = sim_disk_mount(tasks, c, take mixed_img, std.sim.world.plan(8303), VOPR_ROOM)
+    let fd = host.open_dir(fr, "store") ?=> Io
+    let mut fdb = open_funded(tasks, fd, c, r, clone(reopen_opts))?
+    let fsc = vopr_bind(mut fdb, Open)?
+    let frd = reader(fdb)?
+    if let Error(
+        msg,
+    ) = vopr_verify_world(frd, snapshot(fdb), fsc, mixed_w, false, "pack-mixed-after-crash") {
+        fail(msg)
+    }
+    trust_directory(fd)?
+    trust_indexes(mut fdb)?
+    close(take fdb)?
+    let _ = sim_disk_unmount(take fr, take fs)
+    Ok(())
+}
+
+fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(seed * 97u64 + 13u64)
+    let opts = vopr_open_plan(8192u64, 24576u64)
+    let mut reopen_opts = clone(opts)
+    reopen_opts.create = false
+    let pin_names: List[String] = [string.from("p0"), string.from("p1")]
+    let fork_names: List[String] = [string.from("f0"), string.from("f1")]
+    let limits = Limits(rows: 32, byte_limit: 131072, postings: 128)
+
+    let (
+        mut root,
+        mut srv,
+    ) = sim_disk_mount(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(seed * 31u64 + 1u64),
+        VOPR_ROOM,
+    )
+    let mut dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, clone(opts))?
+    let mut sc = vopr_bind(mut db, Migrate)?
+
+    let mut cur = vopr_state_empty()
+    let mut history: List[VoprState] = list.with_capacity(32)
+    list.push(mut history, vopr_state_snapshot(cur))
+    let mut acked_floor = 0u64
+    let mut rng = splitmix64(seed * 1315423911u64 + 17u64)
+    let mut mount_no = 1u64
+
+    for step in 0u64 .. 22u64 {
+        let roll = vopr_rng_next(mut rng) % 100u64
+        if roll < 38u64 {
+            let target_fork = if map.len(cur.forks) > 0u64
+                && (vopr_rng_next(mut rng) % 3u64 == 0u64) {
+                let cand = fork_names[vopr_rng_next(mut rng) % list.len(fork_names)]
+                if map.contains(cur.forks, cand) {
+                    Some(clone(cand))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            let (batch, next_r) = vopr_make_batch(clone(sc), rng, 3u64, 4u64, true)
+            rng = next_r
+            let br = match view target_fork {
+                Some(fname) => option.unwrap(branch(db, clone(fname))),
+                None => main_branch(db),
+            }
+            let Some(tk) = vopr_run_batch(mut db, br, clone(batch))? else {
+                fail("campaign seed=\(seed) step=\(step): batch did not commit")
+            }
+            match take target_fork {
+                Some(fname) => {
+                    let mut fw = clone(option.unwrap(map.get(cur.forks, fname)))
+                    vopr_world_apply_batch(mut fw, batch.u64_ops, batch.bytes_ops)
+                    map.insert(mut cur.forks, take fname, take fw)
+                },
+                None => vopr_world_apply_batch(mut cur.main, batch.u64_ops, batch.bytes_ops),
+            }
+            list.push(mut history, vopr_state_snapshot(cur))
+            if vopr_rng_next(mut rng) % 2u64 == 0u64 {
+                durable(mut db, tk)?
+                acked_floor = list.len(history) - 1u64
+            }
+        } else if roll < 46u64 {
+            vopr_abort_main_phantom(mut db, clone(sc))?
+        } else if roll < 54u64 {
+            let pname = clone(pin_names[vopr_rng_next(mut rng) % list.len(pin_names)])
+            if map.contains(cur.pins, pname) {
+                let tk = unpin(mut db, clone(pname))?
+                durable(mut db, tk)?
+                let _ = map.remove(mut cur.pins, pname)
+            } else {
+                let s = snapshot(db)
+                let tk = pin(mut db, clone(pname), s)?
+                durable(mut db, tk)?
+                map.insert(mut cur.pins, take pname, vopr_world_snapshot(cur.main))
+            }
+            list.push(mut history, vopr_state_snapshot(cur))
+            acked_floor = list.len(history) - 1u64
+        } else if roll < 62u64 {
+            let fname = clone(fork_names[vopr_rng_next(mut rng) % list.len(fork_names)])
+            if map.contains(cur.forks, fname) {
+                if let Some(br) = branch(db, clone(fname)) {
+                    let tk = delete_branch(mut db, br)?
+                    durable(mut db, tk)?
+                    let _ = map.remove(mut cur.forks, fname)
+                }
+            } else {
+                let s = snapshot(db)
+                let (_, tk) = fork(mut db, clone(fname), s)?
+                durable(mut db, tk)?
+                map.insert(mut cur.forks, take fname, vopr_world_snapshot(cur.main))
+            }
+            list.push(mut history, vopr_state_snapshot(cur))
+            acked_floor = list.len(history) - 1u64
+        } else if roll < 70u64 {
+            let _ = checkpoint(mut db)?
+            acked_floor = list.len(history) - 1u64
+        } else if roll < 76u64 {
+            for _ in 0u64 .. 4u64 {
+                let debt = tend(mut db, limits) ?=> |_| Missing("campaign tend")
+                if idle(debt) {
+                    break
+                }
+            }
+        } else if roll < 82u64 {
+            let idle_dir = deactivate(take db)?
+            acked_floor = list.len(history) - 1u64
+            db = activate(idle_dir, tasks, c, r)?
+            sc = vopr_bind(mut db, Open)?
+            let rd = reader(db)?
+            if let Error(
+                msg,
+            ) = vopr_verify_world(
+                rd,
+                snapshot(db),
+                clone(sc),
+                cur.main,
+                false, "campaign-lazy/s=\(seed)/st=\(step)",
+            ) {
+                fail(msg)
+            }
+        } else {
+            let power_cut = roll >= 90u64
+            let clean_close = roll < 86u64
+            if clean_close {
+                close(take db)?
+                acked_floor = list.len(history) - 1u64
+            } else {
+                allow_unverified_teardown(mut db)
+                drop(take db)
+            }
+            let mut img = sim_disk_unmount(take root, take srv)
+            mount_no += 1u64
+            if power_cut {
+                let mut cut = std.sim.world.plan(seed * 997u64 + mount_no * 37u64)
+                std.sim.fs.crash(mut img, mut cut)
+            }
+            let (
+                nroot,
+                nsrv,
+            ) = sim_disk_mount(
+                tasks,
+                c,
+                take img,
+                std.sim.world.plan(seed * 509u64 + mount_no * 23u64),
+                VOPR_ROOM,
+            )
+            root = take nroot
+            srv = take nsrv
+            dir = host.open_dir(root, "store") ?=> Io
+            db = open_funded(tasks, dir, c, r, clone(reopen_opts))?
+            sc = vopr_bind(mut db, Open)?
+            let obs = match vopr_observe_state(db, clone(sc), pin_names, fork_names) {
+                Ok(take s) => take s,
+                Error(msg) => fail("campaign seed=\(seed) step=\(step): \(msg)"),
+            }
+            let mut matched = list.len(history)
+            for idx in acked_floor .. list.len(history) {
+                if vopr_state_equal(obs, history[idx]) {
+                    matched = idx
+                }
+            }
+            if matched == list.len(history) {
+                fail(
+                    "campaign seed=\(seed) step=\(step) power=\(power_cut): recovered state violates prefix [\(acked_floor)..\(list.len(history) - 1)]",
+                )
+            }
+            list.truncate(mut history, matched + 1u64)
+            cur = vopr_state_snapshot(history[matched])
+            acked_floor = matched
+            let rd = reader(db)?
+            if let Error(
+                msg,
+            ) = vopr_verify_world(
+                rd,
+                snapshot(db),
+                clone(sc),
+                cur.main,
+                false, "campaign-rec/s=\(seed)/st=\(step)",
+            ) {
+                fail(msg)
+            }
+            for (pname, pw) in cur.pins {
+                let Some(psnap) = pinned(db, clone(pname)) else {
+                    fail("campaign seed=\(seed) step=\(step): missing recovered pin \(pname)")
+                }
+                if let Error(
+                    msg,
+                ) = vopr_verify_world(
+                    rd,
+                    psnap,
+                    clone(sc),
+                    pw,
+                    false, "campaign-pin-\(pname)/s=\(seed)",
+                ) {
+                    fail(msg)
+                }
+            }
+            for (fname, fw) in cur.forks {
+                let Some(fbr) = branch(db, clone(fname)) else {
+                    fail("campaign seed=\(seed) step=\(step): missing recovered fork \(fname)")
+                }
+                let fsnap = snapshot_of(db, fbr)?
+                if let Error(
+                    msg,
+                ) = vopr_verify_world(
+                    rd,
+                    fsnap,
+                    clone(sc),
+                    fw,
+                    false, "campaign-fork-\(fname)/s=\(seed)",
+                ) {
+                    fail(msg)
+                }
+            }
+            trust_directory(dir)?
+            trust_indexes(mut db)?
+        }
+    }
+    trust_directory(dir)?
+    trust_indexes(mut db)?
+    close(take db)?
+    let _ = sim_disk_unmount(take root, take srv)
+    Ok(())
+}
+
+@test
+fn vopr_crash_recovery_seeded_campaign(tasks: Tasks) -> Result[(), Error] waits {
+    for seed in 1u64 .. 11u64 {
+        vopr_campaign_seed(tasks, seed)?
+    }
+    Ok(())
+}
+
+fn vopr_check_bounds_matrix[K: key + ordered + shareable + send](
+    rd: Reader,
+    snap: Snapshot,
+    t: Table[K, Bytes],
+    m: std.omap.OMap[K, Bytes],
+    k_lo: K,
+    k_mid: K,
+    k_hi: K,
+    expect_resident: bool,
+    label: String,
+) -> Result[(), String] waits {
+    let bounds: List[
+        (Bound[K], Bound[K]),
+    ] = [
+        (Unbounded, Unbounded),
+        (Included(clone(k_lo)), Included(clone(k_hi))),
+        (Excluded(clone(k_lo)), Included(clone(k_hi))),
+        (Included(clone(k_lo)), Excluded(clone(k_hi))),
+        (Excluded(clone(k_lo)), Excluded(clone(k_hi))),
+        (Included(clone(k_mid)), Included(clone(k_mid))),
+        (Excluded(clone(k_mid)), Included(clone(k_mid))),
+        (Included(clone(k_hi)), Included(clone(k_lo))),
+        (Included(clone(k_mid)), Unbounded),
+        (Unbounded, Excluded(clone(k_mid))),
+    ]
+    for bi in 0u64 .. list.len(bounds) {
+        let (lo, hi) = view bounds[bi]
+        for reverse in [false, true] {
+            vopr_check_visit_rows(
+                rd,
+                snap,
+                t,
+                m,
+                clone(lo),
+                clone(hi),
+                reverse,
+                false,
+                None, "\(label)/b=\(bi)/rev=\(reverse)",
+            )?
+            vopr_check_cursor_and_count(
+                rd,
+                snap,
+                t,
+                m,
+                clone(lo),
+                clone(hi),
+                reverse, "\(label)/b=\(bi)/rev=\(reverse)",
+            )?
+            if expect_resident {
+                vopr_check_visit_rows(
+                    rd,
+                    snap,
+                    t,
+                    m,
+                    clone(lo),
+                    clone(hi),
+                    reverse,
+                    true,
+                    None, "\(label)/res/b=\(bi)/rev=\(reverse)",
+                )?
+            }
+        }
+    }
+    for stop_n in [1u64, 2u64, 4u64] {
+        for reverse in [false, true] {
+            vopr_check_visit_rows(
+                rd,
+                snap,
+                t,
+                m,
+                Unbounded,
+                Unbounded,
+                reverse,
+                false,
+                Some(stop_n), "\(label)/stop=\(stop_n)/rev=\(reverse)",
+            )?
+            if expect_resident {
+                vopr_check_visit_rows(
+                    rd,
+                    snap,
+                    t,
+                    m,
+                    Unbounded,
+                    Unbounded,
+                    reverse,
+                    true,
+                    Some(stop_n), "\(label)/res-stop=\(stop_n)/rev=\(reverse)",
+                )?
+            }
+        }
+    }
+    if std.omap.len(m) > 0u64 {
+        let err_res = visit_scan(
+            rd,
+            snap,
+            t,
+            Unbounded,
+            Unbounded,
+            scoped fn(_row: RowView[K, Bytes]) -> Result[Visit, u64] {
+                Error(4242u64)
+            },
+        )
+        match err_res {
+            Ok(Error(4242u64)) => (),
+            _ => return Error("\(label): visitor error propagation failed"),
+        }
+        if expect_resident {
+            let err_res2 = visit_scan_resident(
+                rd,
+                snap,
+                t,
+                Unbounded,
+                Unbounded,
+                scoped fn(_row: RowView[K, Bytes]) -> Result[Visit, u64] {
+                    Error(4343u64)
+                },
+            )
+            match err_res2 {
+                Ok(Error(4343u64)) => (),
+                _ => return Error("\(label): resident visitor error propagation failed"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn vopr_check_tx_ryow(mut db: Db, sc: VoprSchema, expected: VoprWorld) -> Result[(), Error] waits {
+    let mut_u64 = 1234567u64
+    let mut_bytes = clone(b"vopr-long-prefix-\x02-tx-ryow-probe")
+    let mut_val = vopr_value(9911u64, 3u64)
+    let env = VoprInTxEnv(
+        schema: clone(sc),
+        expected: vopr_world_snapshot(expected),
+        mutate_u64: mut_u64,
+        mutate_bytes: take mut_bytes,
+        mutate_val: take mut_val,
+        abort_after: true,
+    )
+    let outcome = run(
+        mut db,
+        None,
+        copy_env(env),
+        fn(mut tx: Tx, e: VoprInTxEnv) -> Result[(), Error] {
+            put(mut tx, e.schema.short_u64, e.mutate_u64, clone(e.mutate_val))?
+            put(mut tx, e.schema.var_bytes, clone(e.mutate_bytes), clone(e.mutate_val))?
+            let got_u = fetch(tx, e.schema.short_u64, e.mutate_u64)?
+            let got_b = fetch(tx, e.schema.var_bytes, clone(e.mutate_bytes))?
+            if got_u != Some(clone(e.mutate_val)) || got_b != Some(clone(e.mutate_val)) {
+                return Error(Conflict("tx fetch missed own uncommitted put"))
+            }
+            let mut next_w = vopr_world_snapshot(e.expected)
+            vopr_world_apply_u64(mut next_w, e.mutate_u64, Some(clone(e.mutate_val)))
+            vopr_world_apply_bytes(mut next_w, clone(e.mutate_bytes), Some(clone(e.mutate_val)))
+            let exp_rows = vopr_omap_collect(next_w.bytes_rows, Unbounded, Unbounded, false)
+            let mut seen = 0u64
+            let mut bad = false
+            let inner = visit_range(
+                tx,
+                e.schema.var_bytes,
+                Unbounded,
+                Unbounded,
+                scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, u64] {
+                    if seen >= list.len(exp_rows) {
+                        bad = true
+                        return Ok(Stop)
+                    }
+                    let Ok(k) = row_key(row) else {
+                        bad = true
+                        return Ok(Stop)
+                    }
+                    let Ok(v) = row_bytes(row) else {
+                        bad = true
+                        return Ok(Stop)
+                    }
+                    if k != exp_rows[seen].key || v != exp_rows[seen].value {
+                        bad = true
+                        return Ok(Stop)
+                    }
+                    seen += 1u64
+                    Ok(Continue)
+                },
+            )?
+            if result.is_err(inner) || bad || seen != list.len(exp_rows) {
+                return Error(Conflict("tx visit_range disagreed with uncommitted overlay"))
+            }
+            let exp_rev = vopr_omap_collect(next_w.bytes_rows, Unbounded, Unbounded, true)
+            let mut seen_rev = 0u64
+            let inner_rev = visit_range_reverse(
+                tx,
+                e.schema.var_bytes,
+                Unbounded,
+                Unbounded,
+                scoped fn(row: RowView[Bytes, Bytes]) -> Result[Visit, u64] {
+                    if seen_rev >= list.len(exp_rev) {
+                        bad = true
+                        return Ok(Stop)
+                    }
+                    let Ok(k) = row_key(row) else {
+                        bad = true
+                        return Ok(Stop)
+                    }
+                    let Ok(v) = row_bytes(row) else {
+                        bad = true
+                        return Ok(Stop)
+                    }
+                    if k != exp_rev[seen_rev].key || v != exp_rev[seen_rev].value {
+                        bad = true
+                        return Ok(Stop)
+                    }
+                    seen_rev += 1u64
+                    Ok(Continue)
+                },
+            )?
+            if result.is_err(inner_rev) || bad || seen_rev != list.len(exp_rev) {
+                return Error(Conflict("tx visit_range_reverse disagreed with uncommitted overlay"))
+            }
+            if count(tx, e.schema.var_bytes, Unbounded, Unbounded)? != list.len(exp_rows) {
+                return Error(Conflict("tx count disagreed with uncommitted overlay"))
+            }
+            let _ = delete(mut tx, e.schema.var_bytes, clone(e.mutate_bytes))?
+            if option.is_some(fetch(tx, e.schema.var_bytes, clone(e.mutate_bytes))?) {
+                return Error(Conflict("tx fetch still saw own deleted key"))
+            }
+            if e.abort_after {
+                return Error(Missing("ryow-rollback"))
+            }
+            Ok(())
+        },
+    )?
+    match outcome {
+        Aborted(abort) => if let Missing("ryow-rollback") = abort.value {
+            Ok(())
+        } else {
+            Error(clone(abort.value))
+        },
+        _ => fail("ryow rollback transaction did not abort"),
+    }
+}
+
+@test
+fn vopr_mvcc_snapshot_and_visit_scan_oracle(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(8401)
+    let opts = vopr_open_plan(8192u64, 24576u64)
+
+    let (
+        root,
+        srv,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8401), VOPR_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, clone(opts))?
+    let mut sc = vopr_bind(mut db, Migrate)?
+    let mut rd = reader(db)?
+
+    let mut held_snaps: List[(String, Snapshot, VoprWorld, bool)] = list.new()
+    let mut cur = vopr_world_empty()
+    list.push(mut held_snaps, (string.from("empty"), snapshot(db), vopr_world_snapshot(cur), true))
+
+    let mut rng = 8401u64
+    for step in 0u64 .. 8u64 {
+        let (batch, next_r) = vopr_make_batch(clone(sc), rng, 5u64, 9u64, step > 1u64)
+        rng = next_r
+        vopr_world_apply_batch(mut cur, batch.u64_ops, batch.bytes_ops)
+        let Some(tk) = vopr_run_main(mut db, take batch)? else {
+            fail("mvcc resident batch \(step) failed")
+        }
+        durable(mut db, tk)?
+        if step == 3u64 {
+            vopr_check_tx_ryow(mut db, clone(sc), cur)?
+        }
+        if step == 4u64 {
+            let ps = snapshot(db)
+            let _ = pin(mut db, "mvcc-pin", ps)?
+            let _ = checkpoint(mut db)?
+        }
+        list.push(mut held_snaps, ("res-\(step)", snapshot(db), vopr_world_snapshot(cur), true))
+    }
+
+    let (fork_br, _) = fork(mut db, "mvcc-fork", held_snaps[2u64].1)?
+    let mut fork_w = vopr_world_snapshot(held_snaps[2u64].2)
+    let (fbatch, next_rf) = vopr_make_batch(clone(sc), rng, 4u64, 6u64, true)
+    rng = next_rf
+    vopr_world_apply_batch(mut fork_w, fbatch.u64_ops, fbatch.bytes_ops)
+    let Some(ftk) = vopr_run_batch(mut db, fork_br, take fbatch)? else {
+        fail("mvcc fork batch failed")
+    }
+    durable(mut db, ftk)?
+    let fork_snap = snapshot_of(db, fork_br)?
+    list.push(mut held_snaps, (string.from("fork"), fork_snap, vopr_world_snapshot(fork_w), true))
+
+    for (tag, snap, w, is_res) in held_snaps {
+        if let Error(
+            msg,
+        ) = vopr_verify_world(rd, snap, clone(sc), clone(w), is_res, "mvcc/\(tag)") {
+            fail(msg)
+        }
+        if let Error(
+            msg,
+        ) = vopr_check_bounds_matrix(
+            rd,
+            snap,
+            sc.short_u64,
+            w.u64_rows,
+            vopr_u64_key(2u64),
+            vopr_u64_key(10u64),
+            vopr_u64_key(17u64),
+            is_res, "mvcc-bounds-u64/\(tag)",
+        ) {
+            fail(msg)
+        }
+        if let Error(
+            msg,
+        ) = vopr_check_bounds_matrix(
+            rd,
+            snap,
+            sc.var_bytes,
+            w.bytes_rows,
+            vopr_bytes_key(6u64),
+            vopr_bytes_key(16u64),
+            vopr_bytes_key(36u64),
+            is_res, "mvcc-bounds-bytes/\(tag)",
+        ) {
+            fail(msg)
+        }
+    }
+
+    let _ = checkpoint(mut db)?
+    drop(take rd)
+    let idle_dir = deactivate(take db)?
+    db = activate(idle_dir, tasks, c, r)?
+    sc = vopr_bind(mut db, Open)?
+    rd = reader(db)?
+    let cold_snap = snapshot(db)
+    let cold_w = vopr_world_snapshot(cur)
+    if let Error(
+        msg,
+    ) = vopr_verify_world(rd, cold_snap, clone(sc), clone(cold_w), false, "mvcc-cold") {
+        fail(msg)
+    }
+    if let Error(
+        msg,
+    ) = vopr_check_bounds_matrix(
+        rd,
+        cold_snap,
+        sc.var_bytes,
+        cold_w.bytes_rows,
+        vopr_bytes_key(10u64),
+        vopr_bytes_key(22u64),
+        vopr_bytes_key(42u64),
+        false,
+        "mvcc-cold-bounds-bytes",
+    ) {
+        fail(msg)
+    }
+
+    let mut cold_snaps: List[(String, Snapshot, VoprWorld)] = list.new()
+    list.push(mut cold_snaps, (string.from("cold-0"), cold_snap, vopr_world_snapshot(cold_w)))
+    for mstep in 0u64 .. 4u64 {
+        let (mb, next_rm) = vopr_make_batch(clone(sc), rng, 5u64, 8u64, true)
+        rng = next_rm
+        vopr_world_apply_batch(mut cur, mb.u64_ops, mb.bytes_ops)
+        let Some(mtk) = vopr_run_main(mut db, take mb)? else {
+            fail("mvcc mixed batch \(mstep) failed")
+        }
+        durable(mut db, mtk)?
+        list.push(mut cold_snaps, ("mixed-\(mstep)", snapshot(db), vopr_world_snapshot(cur)))
+    }
+    vopr_abort_main_phantom(mut db, clone(sc))?
+    vopr_check_tx_ryow(mut db, clone(sc), cur)?
+
+    for (tag, snap, w) in cold_snaps {
+        if let Error(
+            msg,
+        ) = vopr_verify_world(rd, snap, clone(sc), clone(w), false, "mvcc-post-cold/\(tag)") {
+            fail(msg)
+        }
+        if let Error(
+            msg,
+        ) = vopr_check_bounds_matrix(
+            rd,
+            snap,
+            sc.short_u64,
+            w.u64_rows,
+            vopr_u64_key(1u64),
+            vopr_u64_key(9u64),
+            vopr_u64_key(16u64),
+            false, "mvcc-post-cold-u64/\(tag)",
+        ) {
+            fail(msg)
+        }
+    }
+    let Some(pin_snap) = pinned(db, "mvcc-pin") else {
+        fail("mvcc-pin missing after cold reopen")
+    }
+    if let Error(
+        msg,
+    ) = vopr_verify_world(rd, pin_snap, clone(sc), held_snaps[5u64].2, false, "mvcc-pin-reopen") {
+        fail(msg)
+    }
+    drop(take rd)
+    trust_directory(dir)?
+    trust_indexes(mut db)?
+    close(take db)?
+    let _ = sim_disk_unmount(take root, take srv)
+    Ok(())
+}
+
+fn vopr_concurrent_reader_worker(
+    take rd: Reader,
+    take job: VoprReaderArgs,
+) -> Result[u64, String] waits {
+    let VoprReaderArgs(worker_id, schema: sc, live, ticks: take ticks, early_snaps) = take job
+    let mut last_ver = 0u64
+    let mut checks = 0u64
+    loop forever {
+        let cur = latest.read(live)
+        if cur.version < last_ver {
+            return Error("worker \(worker_id): non-monotonic version \(cur.version) < \(last_ver)")
+        }
+        last_ver = cur.version
+        vopr_verify_world(
+            rd,
+            cur.snap,
+            sc,
+            cur.world,
+            cur.resident, "conc-w\(worker_id)/v\(cur.version)",
+        )?
+        if list.len(early_snaps) > 0u64 {
+            let pick = (checks + worker_id) % list.len(early_snaps)
+            let (ever, esnap, ew) = view early_snaps[pick]
+            vopr_verify_world(rd, esnap, sc, ew, true, "conc-w\(worker_id)/early-v\(ever)")?
+        }
+        checks += 1u64
+        if cur.done {
+            break
+        }
+        match channel.receive(ticks) {
+            Ok(true) => (),
+            _ => {
+                let final_cur = latest.read(live)
+                if final_cur.version < last_ver {
+                    return Error("worker \(worker_id): final non-monotonic version")
+                }
+                vopr_verify_world(
+                    rd,
+                    final_cur.snap,
+                    sc,
+                    final_cur.world,
+                    final_cur.resident, "conc-w\(worker_id)/final",
+                )?
+                checks += 1u64
+                break
+            },
+        }
+    }
+    drop(take rd)
+    Ok(checks)
+}
+
+fn vopr_cold_reader_worker(
+    take rd: Reader,
+    take job: VoprColdReaderArgs,
+) -> Result[u64, String] waits {
+    let VoprColdReaderArgs(worker_id, schema: sc, snap, world, rounds) = take job
+    let mut checks = 0u64
+    for r_idx in 0u64 .. rounds {
+        vopr_verify_world(rd, snap, sc, world, false, "cold-conc-w\(worker_id)/r\(r_idx)")?
+        vopr_check_bounds_matrix(
+            rd,
+            snap,
+            sc.var_bytes,
+            world.bytes_rows,
+            vopr_bytes_key(10u64),
+            vopr_bytes_key(24u64),
+            vopr_bytes_key(40u64),
+            false, "cold-conc-bounds-w\(worker_id)/r\(r_idx)",
+        )?
+        checks += 1u64
+    }
+    drop(take rd)
+    Ok(checks)
+}
+
+@test
+fn vopr_concurrent_mvcc_linearizability(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(8601)
+    let opts = vopr_open_plan(8192u64, 24576u64)
+    let limits = Limits(rows: 32, byte_limit: 131072, postings: 128)
+
+    let (
+        root,
+        srv,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8601), VOPR_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, clone(opts))?
+    let sc = vopr_bind(mut db, Migrate)?
+
+    let mut rng = 8601u64
+    let mut cur = vopr_world_empty()
+    let mut early_snaps: List[(u64, Snapshot, VoprWorld)] = list.with_capacity(4)
+
+    for pre in 0u64 .. 4u64 {
+        let (batch, next_r) = vopr_make_batch(clone(sc), rng, 5u64, 7u64, pre > 0u64)
+        rng = next_r
+        vopr_world_apply_batch(mut cur, batch.u64_ops, batch.bytes_ops)
+        let Some(tk) = vopr_run_main(mut db, take batch)? else {
+            fail("concurrent setup commit \(pre) failed")
+        }
+        durable(mut db, tk)?
+        let snap = snapshot(db)
+        list.push(mut early_snaps, (version(snap), snap, vopr_world_snapshot(cur)))
+    }
+
+    let init_snap = snapshot(db)
+    let live = latest
+        .new(arc
+        .new(VoprLive(
+        version: version(init_snap),
+        snap: init_snap,
+        world: vopr_world_snapshot(cur),
+        resident: true,
+        done: false,
+    )))
+
+    let mut workers: List[Task[Result[u64, String]]] = list.with_capacity(4)
+    let mut tick_txs: List[Sender[bool]] = list.with_capacity(4)
+    for wid in 0u64 .. 4u64 {
+        let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(64u64)
+        let wrd = reader(db)?
+        let handle = task.spawn(
+            tasks,
+            bytes 16777216,
+            take wrd,
+            VoprReaderArgs(
+                worker_id: wid,
+                schema: clone(sc),
+                live: latest.handle(live),
+                ticks: take rx,
+                early_snaps: clone(early_snaps),
+            ),
+            vopr_concurrent_reader_worker,
+        )
+        list.push(mut tick_txs, take tx)
+        list.push(mut workers, take handle)
+    }
+
+    for step in 0u64 .. 20u64 {
+        let (batch, next_r) = vopr_make_batch(clone(sc), rng, 4u64, 6u64, true)
+        rng = next_r
+        vopr_world_apply_batch(mut cur, batch.u64_ops, batch.bytes_ops)
+        let Some(tk) = vopr_run_main(mut db, take batch)? else {
+            fail("concurrent writer commit \(step) failed")
+        }
+        if step % 2u64 == 0u64 {
+            durable(mut db, tk)?
+        }
+        if step % 5u64 == 2u64 {
+            vopr_abort_main_phantom(mut db, clone(sc))?
+        }
+        if step == 6u64 || step == 14u64 {
+            let _ = checkpoint(mut db)?
+        }
+        if step == 9u64 {
+            let ps = snapshot(db)
+            let _ = pin(mut db, "conc-pin", ps)?
+            let _ = tend(mut db, limits) ?=> |_| Missing("concurrent tend")
+        }
+        if step == 16u64 {
+            let _ = unpin(mut db, "conc-pin")?
+        }
+        let s = snapshot(db)
+        latest.publish(
+            live,
+            arc
+                .new(VoprLive(
+                version: version(s),
+                snap: s,
+                world: vopr_world_snapshot(cur),
+                resident: true,
+                done: false,
+            )),
+        )
+        for tx in tick_txs {
+            let _ = channel.try_send(tx, true)
+        }
+    }
+
+    let final_snap = snapshot(db)
+    latest.publish(
+        live,
+        arc
+            .new(VoprLive(
+            version: version(final_snap),
+            snap: final_snap,
+            world: vopr_world_snapshot(cur),
+            resident: true,
+            done: true,
+        )),
+    )
+    for tx in tick_txs {
+        let _ = channel.try_send(tx, false)
+    }
+    drop(take tick_txs)
+
+    for take h in take workers {
+        let res = result.unwrap(task.join(take h))
+        match res {
+            Ok(n) => if n < 2u64 {
+                fail("concurrent reader performed too few checks: \(n)")
+            },
+            Error(msg) => fail(msg),
+        }
+    }
+
+    let _ = checkpoint(mut db)?
+    let idle_dir = deactivate(take db)?
+    let mut cold_db = activate(idle_dir, tasks, c, r)?
+    let cold_sc = vopr_bind(mut cold_db, Open)?
+    let cold_snap = snapshot(cold_db)
+    let mut cold_workers: List[Task[Result[u64, String]]] = list.with_capacity(4)
+    for wid in 0u64 .. 4u64 {
+        let wrd = reader(cold_db)?
+        let handle = task.spawn(
+            tasks,
+            bytes 16777216,
+            take wrd,
+            VoprColdReaderArgs(
+                worker_id: wid,
+                schema: clone(cold_sc),
+                snap: clone(cold_snap),
+                world: vopr_world_snapshot(cur),
+                rounds: 3u64,
+            ),
+            vopr_cold_reader_worker,
+        )
+        list.push(mut cold_workers, take handle)
+    }
+    for take h in take cold_workers {
+        let res = result.unwrap(task.join(take h))
+        if let Error(msg) = res {
+            fail(msg)
+        }
+    }
+    trust_directory(dir)?
+    trust_indexes(mut cold_db)?
+    close(take cold_db)?
+    let _ = sim_disk_unmount(take root, take srv)
+    Ok(())
+}
+
+fn vopr_expect_corrupt_open_and_scrub(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    reopen_opts: OpenPlan,
+    take img: std.sim.fs.Fs,
+    expected_world: VoprWorld,
+    require_open_fail: bool,
+    label: String,
+    seed: u64,
+) -> Result[(), Error] waits {
+    let (rr, rs) = sim_disk_mount(tasks, c, take img, std.sim.world.plan(seed), VOPR_ROOM)
+    let rd_dir = host.open_dir(rr, "store") ?=> Io
+    match scrub_directory(rd_dir, c) {
+        Error(Corrupt(_)) => (),
+        Ok(_) => fail("\(label): scrub_directory failed to detect corruption"),
+        Error(
+            e,
+        ) => fail("\(label): scrub_directory returned non-Corrupt error \(csim_error_name(e))"),
+    }
+    match open_funded(tasks, rd_dir, c, r, clone(reopen_opts)) {
+        Error(Corrupt(_)) | Error(NotFound) | Error(Unsupported(_)) => (),
+        Ok(mut bad_db) => {
+            let read_res = match vopr_bind(mut bad_db, Open) {
+                Ok(bsc) => match reader(bad_db) {
+                    Ok(
+                        brd,
+                    ) => vopr_verify_world(
+                        brd,
+                        snapshot(bad_db),
+                        bsc,
+                        expected_world,
+                        false,
+                        label,
+                    ),
+                    Error(e) => Error(csim_error_name(e)),
+                },
+                Error(e) => Error(csim_error_name(e)),
+            }
+            allow_unverified_teardown(mut bad_db)
+            drop(take bad_db)
+            if require_open_fail && result.is_ok(read_res) {
+                fail("\(label): open+read silently succeeded despite corruption")
+            }
+            if let Error(msg) = read_res {
+                if !string.contains(msg, "Corrupt")
+                    && !string.contains(msg, "Decode")
+                    && !string.contains(msg, "Io") {
+                    fail(
+                        "\(label): open+read returned silent corruption instead of Corrupt: \(msg)",
+                    )
+                }
+            }
+        },
+        Error(e) => fail("\(label): open_funded returned unexpected error \(csim_error_name(e))"),
+    }
+    let _ = sim_disk_unmount(take rr, take rs)
+    Ok(())
+}
+
+fn vopr_mutate_bytes(raw: Bytes, mode: u64, rng_val: u64, floor: u64, ceil: u64) -> Bytes {
+    let mut out = clone(raw)
+    let span = if ceil > floor {
+        ceil - floor
+    } else {
+        1u64
+    }
+    let pos = floor + (rng_val % span)
+    match mode % 4u64 {
+        0 => {
+            if pos < list.len(out) {
+                let bit: u8 = int.truncate(1u64 << ((rng_val >> 8u64) % 8u64))
+                out[pos] = out[pos] ^ bit
+            }
+        },
+        1 => {
+            let n = order.min(4u64, list.len(out) - order.min(pos, list.len(out)))
+            for i in 0u64 .. n {
+                out[pos + i] = out[pos + i] ^ int.truncate(0x5au64 + i * 17u64)
+            }
+        },
+        2 => {
+            let n = order.min(16u64, list.len(out) - order.min(pos, list.len(out)))
+            let mut changed = false
+            for i in 0u64 .. n {
+                if out[pos + i] != 0u8 {
+                    changed = true
+                }
+                out[pos + i] = 0u8
+            }
+            if !changed && pos < list.len(out) {
+                out[pos] = 0xffu8
+            }
+        },
+        _ => {
+            let cut = if ceil > 1u64 {
+                rng_val % ceil
+            } else {
+                0u64
+            }
+            list.truncate(mut out, cut)
+        },
+    }
+    take out
+}
+
+@test
+fn vopr_integrity_corruption_and_stale_gen_matrix(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(8901)
+    let opts = vopr_open_plan(8192u64, 16384u64)
+    let mut reopen_opts = clone(opts)
+    reopen_opts.create = false
+    let limits = Limits(rows: 32, byte_limit: 131072, postings: 128)
+
+    let (
+        root,
+        srv,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(8901), VOPR_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, clone(opts))?
+    let sc = vopr_bind(mut db, Migrate)?
+    let store_id = identity(db)
+    let mut rng = 8901u64
+    let mut w = vopr_world_empty()
+
+    let (b1, next_r1) = vopr_make_batch(clone(sc), rng, 10u64, 14u64, false)
+    rng = next_r1
+    vopr_world_apply_batch(mut w, b1.u64_ops, b1.bytes_ops)
+    let Some(tk1) = vopr_run_main(mut db, take b1)? else {
+        fail("integrity gen1 batch failed")
+    }
+    durable(mut db, tk1)?
+    let _ = checkpoint(mut db)?
+    let gen1_manifest = manifest.disk_read_paged_file(dir, manifest.MANIFEST_A, 1048576u64)?
+    let w_gen1 = vopr_world_snapshot(w)
+
+    for g in 0u64 .. 3u64 {
+        let (bg, next_rg) = vopr_make_batch(clone(sc), rng, 10u64, 14u64, true)
+        rng = next_rg
+        vopr_world_apply_batch(mut w, bg.u64_ops, bg.bytes_ops)
+        let Some(tkg) = vopr_run_main(mut db, take bg)? else {
+            fail("integrity gen batch \(g) failed")
+        }
+        durable(mut db, tkg)?
+        let _ = checkpoint(mut db)?
+        for _ in 0u64 .. 8u64 {
+            let debt = tend(mut db, limits) ?=> |_| Missing("integrity tend")
+            if idle(debt) {
+                break
+            }
+        }
+    }
+    let w_ckpt = vopr_world_snapshot(w)
+    let gen_latest_manifest = manifest.disk_read_paged_file(dir, manifest.MANIFEST_A, 1048576u64)?
+    close(take db)?
+    let (_, _, latest_m) = capture.read_only_manifest(dir)?
+    let Some(cp_root) = latest_m.checkpoint else {
+        fail("integrity fixture missing checkpoint root")
+    }
+    let cp_pack = manifest.paged_pack_path(cp_root.pack)?
+    let col_ptr = latest_m.branches[0u64].roots.collections
+    let data_pack = manifest.paged_pack_path(col_ptr.pack)?
+    let inv = capture.check_inventory(dir, store_id, latest_m, 128)?
+    let mut live_packs: List[String] = list.new()
+    for p in inv {
+        list.push(mut live_packs, manifest.paged_pack_path(p.seq)?)
+    }
+    let mut idx_io = (0u64, 0u64)
+    let idx_units = manifest.checkpoint_index_units(mut idx_io, dir, store_id, cp_root)?
+    if list.len(live_packs) == 0u64 || list.len(idx_units) == 0u64 {
+        fail(
+            "integrity fixture expected listed packs and index units, got packs=\(list.len(live_packs)) units=\(list.len(idx_units))",
+        )
+    }
+    let clean_ckpt_img = sim_disk_unmount(take root, take srv)
+
+    let (
+        wroot,
+        wsrv,
+    ) = sim_disk_mount(tasks, c, clone(clean_ckpt_img), std.sim.world.plan(8902), VOPR_ROOM)
+    let wdir = host.open_dir(wroot, "store") ?=> Io
+    let mut wdb = open_funded(tasks, wdir, c, r, clone(reopen_opts))?
+    let wsc = vopr_bind(mut wdb, Open)?
+    let mut w_wal = vopr_world_snapshot(w_ckpt)
+    for k in 0u64 .. 4u64 {
+        let (bw, next_rw) = vopr_make_batch(clone(wsc), rng, 4u64, 6u64, true)
+        rng = next_rw
+        vopr_world_apply_batch(mut w_wal, bw.u64_ops, bw.bytes_ops)
+        let Some(tkw) = vopr_run_main(mut wdb, take bw)? else {
+            fail("integrity wal batch \(k) failed")
+        }
+        durable(mut wdb, tkw)?
+    }
+    let wal_end = file_end(wdb)
+    let wal_seq = file_seq(wdb)
+    let wal_name = manifest.journal_path(wal_seq, "")?
+    close_without_cut(take wdb)?
+    let wal_img = sim_disk_unmount(take wroot, take wsrv)
+
+    for wal_case in 0u64 .. 6u64 {
+        let (
+            mr,
+            ms,
+        ) = sim_disk_mount(
+            tasks,
+            c,
+            clone(wal_img),
+            std.sim.world.plan(9000u64 + wal_case),
+            VOPR_ROOM,
+        )
+        let md = host.open_dir(mr, "store") ?=> Io
+        let mut raw = manifest.disk_read_paged_file(md, clone(wal_name), 4194304u64)?
+        match wal_case {
+            0 => {
+                raw[16u64] = raw[16u64] ^ 1u8
+                manifest.disk_write_synced(md, clone(wal_name), raw)?
+            },
+            1 => {
+                raw[32u64] = raw[32u64] ^ 1u8
+                manifest.disk_write_synced(md, clone(wal_name), raw)?
+            },
+            2 => {
+                raw[76u64] = raw[76u64] ^ 1u8
+                manifest.disk_write_synced(md, clone(wal_name), raw)?
+            },
+            3 => {
+                let mid = 72u64 + (wal_end - 72u64) / 2u64
+                raw[mid] = raw[mid] ^ 0x80u8
+                manifest.disk_write_synced(md, clone(wal_name), raw)?
+            },
+            4 => {
+                list.truncate(mut raw, 35u64)
+                manifest.disk_write_synced(md, clone(wal_name), raw)?
+            },
+            _ => {
+                let end_path = manifest.journal_path(wal_seq, ".end")?
+                let ctx = format.DiskContext(store: store_id, role: 4, seq: wal_seq)
+                let mut forged = types.capacity(format.disk_header_bytes(ctx, 0, 0, 0))?
+                let mut payload: Bytes = list.with_capacity(8)
+                list.put_word_le(mut payload, list.len(raw) + 4096u64)
+                list.append(
+                    mut forged,
+                    types.capacity(format.disk_seal(ctx, 72, 0x0012, 1, payload))?,
+                )
+                manifest.disk_write_synced(md, end_path, forged)?
+            },
+        }
+        let mut_img = sim_disk_unmount(take mr, take ms)
+        vopr_expect_corrupt_open_and_scrub(
+            tasks,
+            c,
+            r,
+            clone(reopen_opts),
+            take mut_img,
+            w_wal,
+            true, "wal-corrupt/case=\(wal_case)",
+            9020u64 + wal_case,
+        )?
+    }
+
+    for pack_case in 0u64 .. 6u64 {
+        let (
+            mr,
+            ms,
+        ) = sim_disk_mount(
+            tasks,
+            c,
+            clone(clean_ckpt_img),
+            std.sim.world.plan(9100u64 + pack_case),
+            VOPR_ROOM,
+        )
+        let md = host.open_dir(mr, "store") ?=> Io
+        match pack_case {
+            0 => {
+                let mut raw = manifest.disk_read_paged_file(md, clone(cp_pack), 4194304u64)?
+                raw[20u64] = raw[20u64] ^ 1u8
+                manifest.disk_write_synced(md, clone(cp_pack), raw)?
+            },
+            1 => {
+                let mut raw = manifest.disk_read_paged_file(md, clone(data_pack), 4194304u64)?
+                raw[20u64] = raw[20u64] ^ 1u8
+                manifest.disk_write_synced(md, clone(data_pack), raw)?
+            },
+            2 => {
+                let mut raw = manifest.disk_read_paged_file(md, clone(data_pack), 4194304u64)?
+                let pos = order.min(list.len(raw) - 1u64, col_ptr.offset + 20u64)
+                raw[pos] = raw[pos] ^ 0x40u8
+                manifest.disk_write_synced(md, clone(data_pack), raw)?
+            },
+            3 => {
+                let mut raw = manifest.disk_read_paged_file(md, clone(data_pack), 4194304u64)?
+                list.truncate(mut raw, col_ptr.offset + 8u64)
+                manifest.disk_write_synced(md, clone(data_pack), raw)?
+            },
+            4 => {
+                host.remove(md, clone(data_pack)) ?=> Io
+            },
+            _ => {
+                let raw_other = manifest.disk_read_paged_file(md, clone(cp_pack), 4194304u64)?
+                manifest.disk_write_synced(md, clone(data_pack), raw_other)?
+            },
+        }
+        let mut_img = sim_disk_unmount(take mr, take ms)
+        vopr_expect_corrupt_open_and_scrub(
+            tasks,
+            c,
+            r,
+            clone(reopen_opts),
+            take mut_img,
+            w_ckpt,
+            pack_case != 1u64, "pack-corrupt/case=\(pack_case)",
+            9120u64 + pack_case,
+        )?
+    }
+
+    for single_case in 0u64 .. 4u64 {
+        let (
+            mr,
+            ms,
+        ) = sim_disk_mount(
+            tasks,
+            c,
+            clone(clean_ckpt_img),
+            std.sim.world.plan(9200u64 + single_case),
+            VOPR_ROOM,
+        )
+        let md = host.open_dir(mr, "store") ?=> Io
+        match single_case {
+            0 => {
+                let mut raw = clone(gen_latest_manifest)
+                raw[80u64] = raw[80u64] ^ 1u8
+                manifest.disk_write_synced(md, manifest.MANIFEST_A, raw)?
+            },
+            1 => {
+                let mut raw = clone(gen_latest_manifest)
+                raw[80u64] = raw[80u64] ^ 1u8
+                manifest.disk_write_synced(md, manifest.MANIFEST_B, raw)?
+            },
+            2 => {
+                manifest.disk_write_synced(md, manifest.MANIFEST_A, b"")?
+            },
+            _ => {
+                host.remove(md, manifest.MANIFEST_B) ?=> Io
+            },
+        }
+        let mut mdb = open_funded(tasks, md, c, r, clone(reopen_opts))?
+        let msc = vopr_bind(mut mdb, Open)?
+        let mrd = reader(mdb)?
+        if let Error(
+            msg,
+        ) = vopr_verify_world(
+            mrd,
+            snapshot(mdb),
+            msc,
+            w_ckpt,
+            false, "manifest-single-failover/\(single_case)",
+        ) {
+            fail(msg)
+        }
+        let _ = vopr_manifest_slot_parity(md, "manifest-single-mirror/\(single_case)")?
+        trust_directory(md)?
+        trust_indexes(mut mdb)?
+        close(take mdb)?
+        let _ = sim_disk_unmount(take mr, take ms)
+    }
+
+    for dual_case in 0u64 .. 3u64 {
+        let (
+            mr,
+            ms,
+        ) = sim_disk_mount(
+            tasks,
+            c,
+            clone(clean_ckpt_img),
+            std.sim.world.plan(9250u64 + dual_case),
+            VOPR_ROOM,
+        )
+        let md = host.open_dir(mr, "store") ?=> Io
+        match dual_case {
+            0 => {
+                let mut ra = clone(gen_latest_manifest)
+                let mut rb = clone(gen_latest_manifest)
+                ra[84u64] = ra[84u64] ^ 1u8
+                rb[92u64] = rb[92u64] ^ 2u8
+                manifest.disk_write_synced(md, manifest.MANIFEST_A, ra)?
+                manifest.disk_write_synced(md, manifest.MANIFEST_B, rb)?
+            },
+            1 => {
+                manifest.disk_write_synced(
+                    md,
+                    manifest.MANIFEST_A,
+                    list.slice(gen_latest_manifest, 0, 40),
+                )?
+                manifest.disk_write_synced(
+                    md,
+                    manifest.MANIFEST_B,
+                    list.slice(gen_latest_manifest, 0, 40),
+                )?
+            },
+            _ => {
+                let mut ra = clone(gen_latest_manifest)
+                let mut rb = clone(gen_latest_manifest)
+                ra[88u64] = ra[88u64] ^ 0x10u8
+                rb[88u64] = rb[88u64] ^ 0x10u8
+                manifest.disk_write_synced(md, manifest.MANIFEST_A, ra)?
+                manifest.disk_write_synced(md, manifest.MANIFEST_B, rb)?
+            },
+        }
+        let mut_img = sim_disk_unmount(take mr, take ms)
+        vopr_expect_corrupt_open_and_scrub(
+            tasks,
+            c,
+            r,
+            clone(reopen_opts),
+            take mut_img,
+            w_ckpt,
+            true, "manifest-dual-corrupt/\(dual_case)",
+            9270u64 + dual_case,
+        )?
+    }
+
+    for order_case in 0u64 .. 2u64 {
+        let (
+            mr,
+            ms,
+        ) = sim_disk_mount(
+            tasks,
+            c,
+            clone(clean_ckpt_img),
+            std.sim.world.plan(9300u64 + order_case),
+            VOPR_ROOM,
+        )
+        let md = host.open_dir(mr, "store") ?=> Io
+        if order_case == 0u64 {
+            manifest.disk_write_synced(md, manifest.MANIFEST_A, clone(gen1_manifest))?
+            manifest.disk_write_synced(md, manifest.MANIFEST_B, clone(gen_latest_manifest))?
+        } else {
+            manifest.disk_write_synced(md, manifest.MANIFEST_A, clone(gen_latest_manifest))?
+            manifest.disk_write_synced(md, manifest.MANIFEST_B, clone(gen1_manifest))?
+        }
+        let mut mdb = open_funded(tasks, md, c, r, clone(reopen_opts))?
+        let msc = vopr_bind(mut mdb, Open)?
+        let mrd = reader(mdb)?
+        if let Error(
+            msg,
+        ) = vopr_verify_world(
+            mrd,
+            snapshot(mdb),
+            msc,
+            w_ckpt,
+            false, "manifest-stale-gen/\(order_case)",
+        ) {
+            fail(msg)
+        }
+        let _ = vopr_manifest_slot_parity(md, "manifest-stale-mirror/\(order_case)")?
+        trust_directory(md)?
+        close(take mdb)?
+        let _ = sim_disk_unmount(take mr, take ms)
+    }
+
+    let (
+        sr,
+        ss,
+    ) = sim_disk_mount(tasks, c, clone(clean_ckpt_img), std.sim.world.plan(9350), VOPR_ROOM)
+    let sd = host.open_dir(sr, "store") ?=> Io
+    let mut bad_latest = clone(gen_latest_manifest)
+    bad_latest[80u64] = bad_latest[80u64] ^ 1u8
+    manifest.disk_write_synced(sd, manifest.MANIFEST_A, bad_latest)?
+    manifest.disk_write_synced(sd, manifest.MANIFEST_B, clone(gen1_manifest))?
+    match open_funded(tasks, sd, c, r, clone(reopen_opts)) {
+        Error(Corrupt(_)) => (),
+        Ok(mut sdb) => {
+            let ssc = vopr_bind(mut sdb, Open)?
+            let srd = reader(sdb)?
+            let ok_g1 = vopr_verify_world(srd, snapshot(sdb), ssc, w_gen1, false, "stale-fallback")
+            drop(take srd)
+            allow_unverified_teardown(mut sdb)
+            drop(take sdb)
+            if let Error(msg) = ok_g1 {
+                if !string.contains(msg, "Corrupt") {
+                    fail("corrupt newer + stale older served inconsistent data: \(msg)")
+                }
+            }
+        },
+        Error(e) => fail("corrupt newer + stale older returned unexpected \(csim_error_name(e))"),
+    }
+    let _ = sim_disk_unmount(take sr, take ss)
+
+    let (
+        wr,
+        ws,
+    ) = sim_disk_mount(tasks, c, clone(clean_ckpt_img), std.sim.world.plan(9360), VOPR_ROOM)
+    let wd = host.open_dir(wr, "store") ?=> Io
+    let mut wrong_id_opts = clone(reopen_opts)
+    wrong_id_opts.expect = Some(StoreId(hi: store_id.hi ^ 1u64, lo: store_id.lo))
+    match open_funded(tasks, wd, c, r, wrong_id_opts) {
+        Error(Foreign) => (),
+        Ok(mut bad_db) => {
+            allow_unverified_teardown(mut bad_db)
+            drop(take bad_db)
+            fail("open_funded accepted mismatched expect StoreId")
+        },
+        Error(e) => fail("wrong expect StoreId returned \(csim_error_name(e)), expected Foreign"),
+    }
+    let _ = sim_disk_unmount(take wr, take ws)
+
+    for fseed in 0u64 .. 36u64 {
+        let mut frng = splitmix64(9400u64 + fseed * 1315423911u64)
+        let target_class = fseed % 4u64
+        let mode = vopr_rng_next(mut frng) % 4u64
+        let rval = vopr_rng_next(mut frng)
+        let base = if target_class == 0u64 {
+            clone(wal_img)
+        } else {
+            clone(clean_ckpt_img)
+        }
+        let exp_w = if target_class == 0u64 {
+            vopr_world_snapshot(w_wal)
+        } else {
+            vopr_world_snapshot(w_ckpt)
+        }
+        let (
+            fr,
+            fs,
+        ) = sim_disk_mount(tasks, c, take base, std.sim.world.plan(9500u64 + fseed), VOPR_ROOM)
+        let fd = host.open_dir(fr, "store") ?=> Io
+        let mut detail = ""
+        if target_class == 0u64 {
+            let raw = manifest.disk_read_paged_file(fd, clone(wal_name), 4194304u64)?
+            detail = "\(wal_name)@\(rval % wal_end)/\(wal_end)"
+            let mutated = vopr_mutate_bytes(raw, mode, rval, 0u64, wal_end)
+            manifest.disk_write_synced(fd, clone(wal_name), mutated)?
+        } else if target_class == 1u64 {
+            let pname = clone(live_packs[fseed % list.len(live_packs)])
+            let raw = manifest.disk_read_paged_file(fd, clone(pname), 4194304u64)?
+            let rlen = list.len(raw)
+            detail = "\(pname)@\(rval % rlen)/\(rlen)"
+            let mutated = vopr_mutate_bytes(raw, mode, rval, 0u64, rlen)
+            manifest.disk_write_synced(fd, pname, mutated)?
+        } else if target_class == 2u64 {
+            let unit = idx_units[fseed % list.len(idx_units)]
+            let pname = manifest.paged_pack_path(unit.seq)?
+            let raw = manifest.disk_read_paged_file(fd, clone(pname), 4194304u64)?
+            let floor = if (fseed / 4u64) % 3u64 == 0u64 {
+                0u64
+            } else {
+                unit.start
+            }
+            let ceil = if floor == 0u64 {
+                72u64
+            } else {
+                unit.start + unit.width
+            }
+            detail = "idx:\(pname)[\(floor)..\(ceil)]"
+            let mutated = vopr_mutate_bytes(raw, mode, rval, floor, ceil)
+            manifest.disk_write_synced(fd, pname, mutated)?
+        } else {
+            let raw = clone(gen_latest_manifest)
+            let rlen = list.len(raw)
+            detail = "MANIFEST@\(rval % rlen)/\(rlen)"
+            let mut_a = vopr_mutate_bytes(raw, mode, rval, 0u64, rlen)
+            let mut_b = vopr_mutate_bytes(raw, mode, vopr_rng_next(mut frng), 0u64, rlen)
+            manifest.disk_write_synced(fd, manifest.MANIFEST_A, mut_a)?
+            manifest.disk_write_synced(fd, manifest.MANIFEST_B, mut_b)?
+        }
+        let fuzz_img = sim_disk_unmount(take fr, take fs)
+        vopr_expect_corrupt_open_and_scrub(
+            tasks,
+            c,
+            r,
+            clone(reopen_opts),
+            take fuzz_img,
+            exp_w,
+            target_class == 0u64
+                || target_class
+                    == 3u64, "fuzz-corrupt/seed=\(fseed)/class=\(target_class)/mode=\(mode)/\(detail)",
+            9600u64 + fseed,
+        )?
+    }
+    Ok(())
+}
