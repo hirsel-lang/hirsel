@@ -499,7 +499,7 @@ fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
         observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_opens), 1)
     }
     rt.store64(s + 32, obs)
-    rt.store64(s + 40, ctx)
+    rt.atomic_store64(s + 40, ctx, Release)
     rt.store64(s + 56, stride)
     s
 }
@@ -627,7 +627,7 @@ fn reopen_slab(ctx: u64, s: u64) -> bool noalloc {
     }
     if taken {
         rt.store64(s + 16, inbox_first(inbox))
-        rt.store64(s + 40, ctx)
+        rt.atomic_store64(s + 40, ctx, Release)
         rt.atomic_store32(s + 88, 0, Release)
     }
     taken
@@ -659,7 +659,7 @@ fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
         link_slab(s, active)
     }
     rt.store64(head, active)
-    rt.store64(s + 40, ctx + 2)
+    rt.atomic_store64(s + 40, ctx + 2, Release)
     rt.store64(s + 80, head)
     let returned = rt.atomic_fetch_add64(s + 96, 2, AcqRel) >> 57
     let slots = 128 - rt.load64(s + 8)
@@ -679,12 +679,18 @@ fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
 }
 
 // Detach all returns in one exchange. Every listed slot holds one pin.
-// Closing seals the inbox before releasing the owner's pins, so an in-flight
-// publisher either joins this batch or spends its pin independently.
+// Closing seals the owner word to `2` (bit 1 set, matching neither any aligned
+// unit context nor an unbound thread's `0`) and seals the inbox before releasing
+// the owner's pins, so an in-flight publisher either joins this batch or spends
+// its pin independently, and no later unit reusing `unit_root`'s address can
+// take the local free path on this closed slab.
 @private_kernel
 fn collect_slots(s: u64, closing: bool) noalloc {
-    if closing && rt.load64(s + 64) != 0 {
-        close_ring(s)
+    if closing {
+        if rt.load64(s + 64) != 0 {
+            close_ring(s)
+        }
+        rt.atomic_store64(s + 40, 2, Release)
     }
     let inbox = rt.atomic_exchange64(
         s + 96,
@@ -714,6 +720,7 @@ fn listed(first: u64) -> u64 noalloc {
 }
 
 // Every inbox closes before any slab goes, as a visit to an open slab moves it.
+// After all due visits finish, seal each closed slab's owner word to `2`.
 @private_kernel
 fn close_ring(active: u64) noalloc {
     let guard = slab_lock(rt.load64(active + 40))
@@ -746,6 +753,7 @@ fn close_ring(active: u64) noalloc {
     s = rt.load64(active + 64)
     while s != active {
         let next = rt.load64(s + 64)
+        rt.atomic_store64(s + 40, 2, Release)
         release_slab(s, rt.load64(s + 8) + (rt.load64(s + 16) >> 57))
         s = next
     }
@@ -753,20 +761,24 @@ fn close_ring(active: u64) noalloc {
 
 @private_kernel
 fn close_slabs(ctx: u64) noalloc {
-    let cx = rt.borrow(DirectContext, ctx)
+    let cx = rt.borrow_mut(DirectContext, ctx)
     let small = cx.slab
     if small != 0 {
         collect_slots(small, true)
+        cx.slab = 0
     }
     let tiny = cx.tiny_slab
     if tiny != 0 {
         collect_slots(tiny, true)
+        cx.tiny_slab = 0
     }
     let mut i = 0
     while i < 5 {
-        let s = rt.load64(slab_heads(ctx) + i * 8)
+        let head = slab_heads(ctx) + i * 8
+        let s = rt.load64(head)
         if s != 0 {
             collect_slots(s, true)
+            rt.store64(head, 0)
         }
         i = i + 1
     }
@@ -794,7 +806,7 @@ fn take_slot(ctx: u64, n: u64) -> u64 noalloc {
         } else {
             let offset = rt.load64(s + 24)
             let next = offset + rt.load64(s + 56)
-            if next > 16384 || rt.atomic_load64(s + 96, Acquire) != 0 {
+            if next > 16384 {
                 refill_slot(owner, head, n)
             } else {
                 rt.store64(s + 24, next)
@@ -1413,13 +1425,14 @@ fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     block_fp(ctx, payer, n, a, charge, rt.frame_pointer())
 }
 
-// A slab off its head has the owner word ctx + 2, which no thread's word equals. An
-// owner closes its inboxes before it ends, so a later context at its address matches
-// only slabs whose inbox is closed.
+// A slab off its head has the owner word `unit_root + 2`, and a closed slab has `2`
+// (stored before `unit_root` can ever be recycled). No thread's unit word (`0` or an
+// aligned unit context pointer) ever has bit 1 set, so matching `s + 40` on CL0 alone
+// proves `s` is open, active, and owned by this unit.
 @private_kernel
 fn recycle_slot(s: u64, slot: u64) noalloc {
     let unit = bound_unit()
-    if unit != 0 && unit == rt.load64(s + 40) && rt.atomic_load64(s + 96, Acquire) != 1 {
+    if unit != 0 && unit == rt.load64(s + 40) {
         rt.store64(slot, rt.load64(s + 16))
         rt.store64(s + 16, slot)
     } else {
@@ -1645,17 +1658,23 @@ fn drain_slot(p: u64) noalloc {
 @private_kernel
 pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
     let flag = ctx + rt.offset_of(DirectContext, refund_flag)
-    if rt.atomic_load8(flag, Relaxed) != 0 && rt.atomic_exchange8(flag, 0, SeqCst) != 0 {
-        let cx = rt.borrow(DirectContext, ctx)
-        let mut p = cx.payer
-        while p != 0 {
-            lock(p + 32)
-            drain_slot(p)
-            unlock(p + 32)
-            p = if p == cx.root_payer {
-                0
-            } else {
-                rt.load64(p + 56)
+    if rt.atomic_load64(flag, Relaxed) != 0 {
+        let seen = rt.atomic_exchange64(flag, 0, SeqCst)
+        if seen != 0 {
+            let cx = rt.borrow(DirectContext, ctx)
+            let mut p = cx.payer
+            while p != 0 {
+                lock(p + 32)
+                drain_slot(p)
+                unlock(p + 32)
+                p = if p == cx.root_payer {
+                    0
+                } else {
+                    rt.load64(p + 56)
+                }
+            }
+            if seen > 1 {
+                drain_slab_inboxes(cx.unit_root)
             }
         }
     }
@@ -1675,18 +1694,25 @@ fn settle(first: u64, amount: u64, close: bool) noalloc {
             rt.atomic_store64(p + 24, 1, Release)
             n = rt.load64(p)
             rt.store64(p, 0)
-        } else if rt.load64(p + 24) == 0 && rt.tls_get() != rt.load64(p + 40) {
-            rt.store64(p + 48, rt.load64(p + 48) + n)
-            rt.atomic_store8(rt.load64(p + 16), 1, Release)
         } else {
-            if n > rt.load64(p + 8) {
-                stop(102)
+            let tls = rt.tls_get()
+            if rt.load64(p + 24) == 0 && tls != rt.load64(p + 40) {
+                rt.store64(p + 48, rt.load64(p + 48) + n)
+                let flag = rt.load64(p + 16)
+                if tls == 0 {
+                    rt.atomic_store8(flag + 1, 1, Release)
+                }
+                rt.atomic_store8(flag, 1, Release)
+            } else {
+                if n > rt.load64(p + 8) {
+                    stop(102)
+                }
+                rt.store64(p + 8, rt.load64(p + 8) - n)
+                if rt.load64(p + 24) == 0 {
+                    rt.store64(p, rt.load64(p) + n)
+                }
+                // @memory memory_payer(p)
             }
-            rt.store64(p + 8, rt.load64(p + 8) - n)
-            if rt.load64(p + 24) == 0 {
-                rt.store64(p, rt.load64(p) + n)
-            }
-            // @memory memory_payer(p)
         }
         let closed = rt.load64(p + 24) != 0
         let dead = closed && rt.load64(p + 8) == 0
@@ -2031,9 +2057,10 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
                 rt.store64(s + 16, rt.load64(slot))
                 rt.store64(slot, s)
             } else {
-                let next = rt.load64(s + 24) + rt.load64(s + 56)
-                if next <= 16384 && rt.atomic_load64(s + 96, Acquire) == 0 {
-                    slot = s + rt.load64(s + 24)
+                let offset = rt.load64(s + 24)
+                let next = offset + rt.load64(s + 56)
+                if next <= 16384 {
+                    slot = s + offset
                     rt.store64(s + 24, next)
                     rt.store64(s + 8, rt.load64(s + 8) - 1)
                     rt.store64(slot, s)
@@ -2103,7 +2130,7 @@ pub fn hirsel_core_alloc(
             } else {
                 let offset = rt.load64(s + 24)
                 let next = offset + rt.load64(s + 56)
-                if next <= 16384 && rt.atomic_load64(s + 96, Acquire) == 0 {
+                if next <= 16384 {
                     rt.store64(s + 24, next)
                     rt.store64(s + 8, rt.load64(s + 8) - 1)
                     slot = s + offset
@@ -2214,8 +2241,7 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
             discard(p)
         } else {
             // @observe trace_free(p)
-            if rt.borrow(DirectContext, tls).unit_root == rt.load64(s + 40)
-                && rt.atomic_load64(s + 96, Acquire) != 1 {
+            if rt.borrow(DirectContext, tls).unit_root == rt.load64(s + 40) {
                 rt.store64(slot, rt.load64(s + 16))
                 rt.store64(s + 16, slot)
             } else {
@@ -2225,9 +2251,9 @@ pub fn hirsel_core_free_miss(ctx: u64, data: u64, charge: u64) noalloc {
     }
 }
 
-// Only a plain slot has zero flags, and only its header names a slab. The owner and
-// inbox tests are those of recycle_slot. The current payer is open and belongs to its
-// context.
+// Only a plain slot has zero flags, and only its header names a slab. Matching
+// `s + 40` on CL0 alone proves the slab is open, active, and owned by this unit.
+// The current payer is open and belongs to its context.
 @private_kernel
 pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
     if p != 0 {
@@ -2238,7 +2264,6 @@ pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
             && ctx != 0
             && (ctx & 1) == 0
             && rt.borrow(DirectContext, ctx).unit_root == rt.load64(s + 40)
-            && rt.atomic_load64(s + 96, Acquire) != 1
             && plain(ctx)
             && (
                 charge == 0
@@ -2276,9 +2301,7 @@ pub fn hirsel_core_free_small(ctx: u64, p: u64, charge: u64) -> bool noalloc {
     let mut freed = false
     if cx.lent_frames == 0 && rt.load64(p - 24) == 0 {
         let s = rt.load64(p - 32)
-        if cx.unit_root == rt.load64(s + 40)
-            && rt.atomic_load64(s + 96, Acquire) != 1
-            && plain(ctx) {
+        if cx.unit_root == rt.load64(s + 40) && plain(ctx) {
             freed = charge == 0
             if !freed {
                 let payer = rt.load64(p - 8)
@@ -2407,4 +2430,31 @@ pub fn hirsel_core_try_unwrap(p: u64, atomic: bool) -> bool noalloc {
 @private_kernel
 pub fn hirsel_core_arc_decrement_for_replay(p: u64) -> bool noalloc {
     rt.atomic_fetch_sub64(p, 1, AcqRel) == 1
+}
+
+// Reclaim active-slab remote inboxes after an unbound thread (`tls == 0`) posted
+// a refund (signaled in byte 1 of `refund_flag`) without touching CL1 on local or
+// same-unit traffic.
+@private_kernel
+fn drain_slab_inboxes(owner_ctx: u64) noalloc {
+    if bound_unit() == owner_ctx {
+        let owner = rt.borrow(DirectContext, owner_ctx)
+        let small = owner.slab
+        if small != 0 && rt.load64(small + 16) == 0 && rt.atomic_load64(small + 96, Relaxed) != 0 {
+            collect_slots(small, false)
+        }
+        let tiny = owner.tiny_slab
+        if tiny != 0 && rt.load64(tiny + 16) == 0 && rt.atomic_load64(tiny + 96, Relaxed) != 0 {
+            collect_slots(tiny, false)
+        }
+        let heads = slab_heads(owner_ctx)
+        let mut i = 0
+        while i < 5 {
+            let s = rt.load64(heads + i * 8)
+            if s != 0 && rt.load64(s + 16) == 0 && rt.atomic_load64(s + 96, Relaxed) != 0 {
+                collect_slots(s, false)
+            }
+            i = i + 1
+        }
+    }
 }

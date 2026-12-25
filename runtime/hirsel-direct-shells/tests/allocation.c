@@ -574,6 +574,14 @@ enum { LARGEST_KEPT = 2097152 };
 
 static bool observed = true;
 
+// Only a run without a watcher takes and returns slots by the short path. The archive's
+// bare kernel has no short path, so its hirsel_core_free_small always misses.
+#ifdef NO_EMITTERS
+enum { SHORT_PATH = 0 };
+#else
+enum { SHORT_PATH = 1 };
+#endif
+
 // A context made here carries an observer, which keeps its blocks off the short path. The
 // runtime attaches none to an ordinary run, so the run's pass takes it off.
 static Context *block_context(uint64_t limit) {
@@ -1047,6 +1055,178 @@ static void verify_concurrent_refund_and_slab_stress(const size_t *slots) {
     }
 }
 
+// Prove closed-slab owner-word sealing (`s + 40 = 2`) defeats unit-context ABA across
+// both root-context reuse (`new_ctx == old_ctx`) and unbound (`tls == 0`) frees, including
+// zero-charge blocks where `unit_root == s + 40` is the sole guard on the local free path.
+static void verify_context_aba_reuse(const size_t *slots) {
+    enum { ROUNDS = 64 };
+    static uint64_t *aba_blocks[3 * MOST_SLOTS];
+    size_t aba_hits = 0;
+    for (size_t round = 0; round < ROUNDS; ++round) {
+        size_t c = round % CLASSES;
+        size_t n = slab_payloads[c];
+        size_t charge = charge_of(n);
+        size_t per_slab = slots[c];
+        size_t full_idx = (n <= 96 && CLASSES > 1) ? 63 : 0;
+        size_t count = (n <= 96 && CLASSES > 1 ? 63 + per_slab : 2 * per_slab) + 3;
+        assert(count <= sizeof(aba_blocks) / sizeof(aba_blocks[0]));
+        uint64_t room = 16UL << 20;
+        Context *old_ctx = block_context(room);
+        hirsel_core_task_bind(old_ctx);
+        for (size_t i = 0; i < count; ++i)
+            aba_blocks[i] = stamped(old_ctx, n, 0x10000ULL + round * 1024ULL + i);
+        uint64_t *full_blk = aba_blocks[full_idx];
+        uint64_t *unbound_blk = aba_blocks[count - 3];
+        uint64_t *fast_blk = aba_blocks[count - 2];
+        uint64_t *free_blk = aba_blocks[count - 1];
+        uint64_t full_stamp = 0x10000ULL + round * 1024ULL + full_idx;
+        uint64_t unbound_stamp = 0x10000ULL + round * 1024ULL + (count - 3);
+        uint64_t fast_stamp = 0x10000ULL + round * 1024ULL + (count - 2);
+        uint64_t free_stamp = 0x10000ULL + round * 1024ULL + (count - 1);
+        for (size_t i = 0; i < count; ++i) {
+            if (i != full_idx && i < count - 3)
+                free_stamped(aba_blocks[i], n, 0x10000ULL + round * 1024ULL + i);
+        }
+#ifndef NO_EMITTERS
+        uint64_t zero_stamp = 0x90000ULL + round;
+        uint64_t *zero_blk = stamped(old_ctx, HEADER, zero_stamp);
+#endif
+        hirsel_core_context_free(old_ctx);
+
+        // With TLS cleared to 0 after context_free, freeing a closed active-slab slot must
+        // miss the local path (`0 != 2`) and return the pin without dereferencing ctx == 0.
+        free_stamped(unbound_blk, n, unbound_stamp);
+
+        Context *new_ctx = block_context(room);
+        hirsel_core_task_bind(new_ctx);
+        if (new_ctx == old_ctx) ++aba_hits;
+
+        // Warm up new_ctx so its own fast path is live before testing old_ctx's slabs.
+        uint64_t *warm = stamped(new_ctx, SIZE, 0x7777ULL + round);
+        bool fast = hirsel_core_free_small(new_ctx, warm, SIZE);
+        if (SHORT_PATH && !observed) assert(fast);
+        if (!fast) hirsel_core_free_miss(new_ctx, warm, SIZE);
+
+        // Allocate fresh blocks from new_ctx while old_ctx's slabs are still pinned:
+        // none may alias old_ctx's surviving blocks.
+        uint64_t *fresh[8];
+        for (size_t i = 0; i < 8; ++i) {
+            fresh[i] = stamped(new_ctx, n, 0x50000ULL + i);
+            assert(fresh[i] != full_blk && fresh[i] != fast_blk && fresh[i] != free_blk);
+        }
+        for (size_t i = 0; i < 8; ++i) free_stamped(fresh[i], n, 0x50000ULL + i);
+
+        // Even when new_ctx == old_ctx, every block from old_ctx's closed slabs must miss
+        // the fast path and release its slab pin via return_slot (returning empty slabs to
+        // new_ctx's page bin, which unmaps them when new_ctx closes).
+        assert(fast_blk[0] == fast_stamp && fast_blk[n / 8 - 1] == fast_stamp);
+        assert(!hirsel_core_free_small(new_ctx, fast_blk, charge));
+        hirsel_core_free_miss(new_ctx, fast_blk, charge);
+#ifndef NO_EMITTERS
+        assert(zero_blk[0] == zero_stamp && zero_blk[HEADER / 8 - 1] == zero_stamp);
+        assert(!hirsel_core_free_small(new_ctx, zero_blk, 0));
+        hirsel_core_free_miss(new_ctx, zero_blk, 0);
+#endif
+        free_stamped(free_blk, n, free_stamp);
+        free_stamped(full_blk, n, full_stamp);
+        hirsel_core_refunds_drain(new_ctx);
+        assert_room(new_ctx, room);
+        hirsel_core_context_free(new_ctx);
+#ifdef __x86_64__
+        // When `observed` is true, `save_report` maps a retained JSON report buffer
+        // after `close_slabs` and may reuse a freshly-unmapped slab address.
+        if (!observed) {
+            assert(!mapped(full_blk));
+            assert(!mapped(fast_blk));
+#ifndef NO_EMITTERS
+            assert(!mapped(zero_blk));
+#endif
+        }
+#endif
+    }
+    assert(aba_hits > 0);
+}
+
+// Hammer CL1 (s + 96) with 4 concurrent remote free threads on both full slabs and the
+// active slab while the owner runs CL0-only local bumps and local frees without draining
+// refunds in the inner loop, proving zero lost slots, zero lost refunds, and clean unmap.
+static void verify_active_slab_cl0_churn(const size_t *slots) {
+    enum { ROUNDS = 16, CHURN_FREERS = 4 };
+    static uint64_t *remote_blocks[3 * MOST_SLOTS];
+    static uint64_t *owner_blocks[3 * MOST_SLOTS];
+    for (size_t round = 0; round < ROUNDS; ++round) {
+        size_t c = round % CLASSES;
+        size_t n = slab_payloads[c];
+        size_t charge = charge_of(n);
+        size_t per_slab = slots[c];
+        size_t remote_count = 2 * per_slab + (per_slab > 2 ? per_slab / 2 : 1);
+        size_t owner_count = 3 * per_slab;
+        assert(remote_count <= sizeof(remote_blocks) / sizeof(remote_blocks[0]));
+        assert(owner_count <= sizeof(owner_blocks) / sizeof(owner_blocks[0]));
+        uint64_t unit = charge ? charge : 64;
+        uint64_t room = (uint64_t)(remote_count + owner_count) * unit + 4096;
+        Context *ctx = block_context(room);
+        hirsel_core_task_bind(ctx);
+        for (size_t i = 0; i < remote_count; ++i) remote_blocks[i] = stamped(ctx, n, i);
+
+        pthread_barrier_t start;
+        assert(!pthread_barrier_init(&start, NULL, CHURN_FREERS + 1));
+        pthread_t threads[CHURN_FREERS];
+        struct Batch batches[CHURN_FREERS];
+        for (size_t i = 0; i < CHURN_FREERS; ++i) {
+            batches[i] = (struct Batch){remote_blocks, i, remote_count, CHURN_FREERS, n, &start};
+            assert(!pthread_create(&threads[i], NULL, free_batch, &batches[i]));
+        }
+        pthread_barrier_wait(&start);
+
+        for (size_t k = 0; k < owner_count; ++k) {
+            uint64_t stamp = remote_count + k;
+            uint64_t *p = NULL;
+            if (n <= 224 && SHORT_PATH && !observed) {
+                p = hirsel_core_alloc_small(ctx, n, charge);
+                if (p) {
+                    for (size_t j = 0; j < n / 8; ++j) assert(!p[j]);
+                    p[0] = p[n / 8 - 1] = stamp;
+                }
+            }
+            if (!p) p = stamped(ctx, n, stamp);
+            owner_blocks[k] = p;
+            if (k & 1) {
+                assert(p[0] == stamp && p[n / 8 - 1] == stamp);
+                if (!hirsel_core_free_small(ctx, p, charge))
+                    hirsel_core_free_miss(ctx, p, charge);
+                owner_blocks[k] = NULL;
+            }
+        }
+        for (size_t k = 0; k < owner_count; ++k) {
+            if (!owner_blocks[k]) continue;
+            uint64_t stamp = remote_count + k;
+            uint64_t *p = owner_blocks[k];
+            assert(p[0] == stamp && p[n / 8 - 1] == stamp);
+            if ((k & 2) == 0) {
+                if (!hirsel_core_free_small(ctx, p, charge))
+                    hirsel_core_free_miss(ctx, p, charge);
+            } else {
+                hirsel_core_free(p, charge);
+            }
+        }
+        for (size_t i = 0; i < CHURN_FREERS; ++i) assert(!pthread_join(threads[i], NULL));
+        assert(!pthread_barrier_destroy(&start));
+
+        hirsel_core_refunds_drain(ctx);
+        assert_room(ctx, room);
+        hirsel_core_context_free(ctx);
+#ifdef __x86_64__
+        // When `observed` is true, `save_report` maps a retained JSON report buffer
+        // after `close_slabs` and may reuse a freshly-unmapped slab address.
+        if (!observed) {
+            assert(!mapped(remote_blocks[0]));
+            assert(!mapped(remote_blocks[remote_count - 1]));
+        }
+#endif
+    }
+}
+
 static void verify_slab_reuse(void) {
     size_t slots[CLASSES];
     for (size_t c = 0; c < CLASSES; ++c) {
@@ -1061,6 +1241,8 @@ static void verify_slab_reuse(void) {
     }
     verify_close_during_returns(slots);
     verify_concurrent_refund_and_slab_stress(slots);
+    verify_context_aba_reuse(slots);
+    verify_active_slab_cl0_churn(slots);
 }
 
 static void verify_blocks(void) {
@@ -1071,14 +1253,6 @@ static void verify_blocks(void) {
     verify_new_blocks_are_zero();
     verify_slab_reuse();
 }
-
-// Only a run without a watcher takes and returns slots by the short path. The archive's
-// bare kernel has no short path, so its hirsel_core_free_small always misses.
-#ifdef NO_EMITTERS
-enum { SHORT_PATH = 0 };
-#else
-enum { SHORT_PATH = 1 };
-#endif
 
 static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     assert(config && out);
