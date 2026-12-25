@@ -1,3 +1,7 @@
+const JOURNAL_RECOVERY_BASE_NS: u64 = 100000000u64
+
+const JOURNAL_RECOVERY_CAP_NS: u64 = 30000000000u64
+
 type Upkeep {
     policy: operator.UpkeepPolicy,
     settled_at: Option[u64],
@@ -22,7 +26,10 @@ type Upkeep {
     relieved: u64,
     relief_turns: u64,
     relief_gates: u64,
-    relief_max_quanta: u64
+    relief_max_quanta: u64,
+    recovery_backoff: u64,
+    recovery_next_ns: Option[u64],
+    recovery_attempts: u64
 }
 
 fn upkeep(take policy: operator.UpkeepPolicy) -> Upkeep {
@@ -50,6 +57,9 @@ fn upkeep(take policy: operator.UpkeepPolicy) -> Upkeep {
         relief_turns: 0u64,
         relief_gates: 0u64,
         relief_max_quanta: 0u64,
+        recovery_backoff: 0u64,
+        recovery_next_ns: None,
+        recovery_attempts: 0u64,
     )
 }
 
@@ -186,6 +196,9 @@ fn interleave_projector[G: send, H: shareable + inert + send](
     if relieve_turn(mut hd)? {
         return Ok(true)
     }
+    if recover_journal(mut hd)? {
+        return Ok(true)
+    }
     if store.export_leased(hd.db)
         || int.saturating_sub(store.main_commit_version(hd.db), hd.upkeep.project_checked)
             < hd.upkeep.policy.project_commits {
@@ -265,9 +278,93 @@ fn tend_limits[G: send, H: shareable + inert + send](hd: Head[G, H]) -> store.Li
     )
 }
 
+fn clear_journal_recovery[G: send, H: shareable + inert + send](mut hd: Head[G, H]) {
+    hd.upkeep.recovery_backoff = 0u64
+    hd.upkeep.recovery_next_ns = None
+    hd.anonymous.recovery_wake = None
+}
+
+fn arm_journal_recovery[G: send, H: shareable + inert + send](mut hd: Head[G, H], now_ns: u64) {
+    let delay = std.retry.doubling(
+        JOURNAL_RECOVERY_BASE_NS,
+        JOURNAL_RECOVERY_CAP_NS,
+        hd.upkeep.recovery_backoff,
+    )
+    hd.upkeep.recovery_backoff = int.saturating_add(hd.upkeep.recovery_backoff, 1u64)
+    let due = int.saturating_add(now_ns, delay)
+    hd.upkeep.recovery_next_ns = Some(due)
+    hd.anonymous.recovery_wake = Some(due)
+}
+
+fn sync_journal_recovery[G: send, H: shareable + inert + send](mut hd: Head[G, H]) {
+    if !store.journal_recovery_owed(hd.db) {
+        clear_journal_recovery(mut hd)
+        return
+    }
+    match hd.upkeep.recovery_next_ns {
+        Some(due) => {
+            hd.anonymous.recovery_wake = Some(due)
+        },
+        None => arm_journal_recovery(mut hd, host.mono_ns(store.claim_clock(hd.db))),
+    }
+}
+
+fn recover_journal[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+) -> Result[bool, store.Error] waits {
+    if !store.journal_recovery_owed(hd.db) {
+        clear_journal_recovery(mut hd)
+        return Ok(false)
+    }
+    let now = host.mono_ns(store.claim_clock(hd.db))
+    match hd.upkeep.recovery_next_ns {
+        None => {
+            arm_journal_recovery(mut hd, now)
+            return Ok(false)
+        },
+        Some(due) if now < due => {
+            hd.anonymous.recovery_wake = Some(due)
+            return Ok(false)
+        },
+        Some(_) => (),
+    }
+    if unreleased(hd) {
+        gate(mut hd)?
+        if hd.cut {
+            return Ok(true)
+        }
+    }
+    hd.upkeep.recovery_attempts = int.saturating_add(hd.upkeep.recovery_attempts, 1u64)
+    match store.checkpoint(mut hd.db) {
+        Ok(_) => {
+            clear_journal_recovery(mut hd)
+            hd.upkeep.settled_at = None
+            if option.is_none(hd.last) {
+                upkeep_release(mut hd)?
+            }
+            Ok(true)
+        },
+        Error(Poisoned(e)) => {
+            clear_journal_recovery(mut hd)
+            Error(Poisoned(e))
+        },
+        Error(_) => {
+            if store.journal_recovery_owed(hd.db) {
+                arm_journal_recovery(mut hd, host.mono_ns(store.claim_clock(hd.db)))
+            } else {
+                clear_journal_recovery(mut hd)
+            }
+            Ok(false)
+        },
+    }
+}
+
 fn upkeep_tend[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
+    if recover_journal(mut hd)? {
+        return Ok(true)
+    }
     if let Some(at) = hd.upkeep.settled_at {
         if at == store.main_commit_version(hd.db) {
             return Ok(false)
@@ -289,6 +386,7 @@ fn tend_quantum[G: send, H: shareable + inert + send](
         Error(Store(Poisoned(e))) => return Error(Poisoned(e)),
         Error(_) => {
             hd.upkeep.settled_at = None
+            sync_journal_recovery(mut hd)
             if after != before && option.is_none(hd.last) {
                 upkeep_release(mut hd)?
             }
@@ -300,6 +398,7 @@ fn tend_quantum[G: send, H: shareable + inert + send](
     } else {
         hd.upkeep.settled_at = None
     }
+    sync_journal_recovery(mut hd)
     let installed = match debt.did {
         Idle => return Ok(false),
         Projected(_, Idle) => false,

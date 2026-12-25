@@ -1080,3 +1080,349 @@ fn tend_control_store_handles_idle_and_transient_error(
     let _ = s3.bucket.finish(take bucket)
     Ok(())
 }
+
+fn control_journal_fs_served(
+    take image: std.sim.fs.Fs,
+    take scripted: std.sim.world.Plan,
+    take port: Served[DirOp],
+    c: Clock,
+) -> (std.sim.fs.Fs, std.sim.world.Plan) waits {
+    let mut fs = take image
+    let mut plan = take scripted
+    std.sim.fs.serve(mut fs, mut plan, c, take port)
+    (take fs, take plan)
+}
+
+fn control_incompressible(seed: u64, size: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    let mut state = int.wrapping_mul(seed ^ 0x9e3779b97f4a7c15u64, 0xbf58476d1ce4e5b9u64)
+    let mut i = 0u64
+    while i < size limit size {
+        if i % 8u64 == 0u64 {
+            state = int.wrapping_add(state, 0x9e3779b97f4a7c15u64)
+            let mut z = state
+            z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+            z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+            state = z ^ (z >> 31u64)
+        }
+        list.push(mut out, int.truncate((state >> ((i % 8u64) * 8u64)) & 0xffu64))
+        i += 1u64
+    }
+    take out
+}
+
+fn control_journal_commit(
+    mut db: store.Db,
+    rows: store.Table[u64, Bytes],
+    mut seq: u64,
+    count: u64,
+    val_len: u64,
+    mut oracle: Map[u64, Bytes],
+) -> Result[Option[store.Ticket], store.Error] waits {
+    let base = seq
+    let res = store.run(
+        mut db,
+        None,
+        (clone(rows), base, count, val_len),
+        fn(mut tx, arg) -> Result[(), store.Error] {
+            let (t, start, n, vlen) = arg
+            for i in 0u64 .. n {
+                let k = (start + i) % 64u64
+                let v = control_incompressible(start + i + 1u64, vlen)
+                store.put(mut tx, t, k, v)?
+            }
+            Ok(())
+        },
+    )?
+    match res {
+        Committed(done) => {
+            for i in 0u64 .. count {
+                let k = (base + i) % 64u64
+                let v = control_incompressible(base + i + 1u64, val_len)
+                map.insert(mut oracle, k, take v)
+            }
+            seq += count
+            Ok(Some(done.ticket))
+        },
+        Refused(Journal(_)) => Ok(None),
+        _ => fail("control store recovery law: unexpected commit outcome"),
+    }
+}
+
+fn control_count_journal_segments(d: Dir) -> u64 waits {
+    let mut listing: List[std.dir.Entry] = list.new()
+    result.unwrap(std.dir.list(d, mut listing, None))
+    let mut count = 0u64
+    for entry in listing {
+        if string.starts_with(entry.name, "j-") && !string.ends_with(entry.name, ".end") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+fn control_store_recovery_case(
+    tasks: Tasks,
+    label: String,
+    checkpoint_bytes: u64,
+    journal_limit: u64,
+    refusal_rounds: u64,
+    seed: u64,
+) waits {
+    let (time, take clock_hand) = provide.clock(1000u64, 1000u64)
+    let mut ticks = take clock_hand
+    let rnd = provide.random(seed)
+    let (sim_dir, sim_port) = provide.dir(bytes 16777216u64)
+    let sim_server = task.spawn(
+        tasks,
+        bytes 33554432u64,
+        std.sim.fs.new(),
+        std.sim.world.plan(seed),
+        take sim_port,
+        time,
+        control_journal_fs_served,
+    )
+    let frame = 69712u64
+    let high_water = order.min(checkpoint_bytes * 2u64, journal_limit - frame)
+    let mut s = store.default_settings()
+    s.group_commits = Some(1u32)
+    s.group_bytes = Some(131072u64)
+    s.pack_bytes = Some(262144u64)
+    s.checkpoint_bytes = Some(checkpoint_bytes)
+    s.journal_limit = Some(journal_limit)
+    s.resident_limit = Some(16777216u64)
+    s.limits = Some(store.StoreLimits(frame: frame, value: 4096u64, meta: 4096u64))
+
+    let mut first = result
+        .unwrap(store.open(
+        tasks,
+        sim_dir,
+        time,
+        rnd,
+        store.writer_opening(Directory, 2147483648u64, clone(s)),
+    ))
+    let mut decl = result.unwrap(store.declare(first, Migrate))
+    let tdecl = result
+        .unwrap(store.declare_table_with(
+        mut decl,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    ))
+    let rows = result.unwrap(store.finish(mut decl, take tdecl))
+    let _ = result.unwrap(store.seal(mut first, take decl))
+    let mut oracle: Map[u64, Bytes] = map.new()
+    let mut seq = 1u64 + (seed % 17u64) * 3u64
+    for _ in 0u64 .. 12u64 {
+        let Some(
+            t0,
+        ) = result
+            .unwrap(control_journal_commit(
+            mut first,
+            rows,
+            mut seq,
+            4u64,
+            3000u64,
+            mut oracle,
+        )) else {
+            fail("seed=\(seed) \(label): control seed commit refused")
+        }
+        result.unwrap(store.durable(mut first, t0))
+    }
+    let _ = result.unwrap(store.checkpoint(mut first))
+    result.unwrap(store.close(take first))
+
+    s.create = Some(false)
+    let mut db = result
+        .unwrap(store.open(
+        tasks,
+        sim_dir,
+        time,
+        rnd,
+        store.writer_opening(Directory, 2147483648u64, s),
+    ))
+    let limits = store.Limits(rows: 64u64, byte_limit: 262144u64, postings: 256u64)
+    let mut refused_cuts = 0u64
+    for round in 0u64 .. refusal_rounds {
+        let target_u = store.accounts(db).journal + checkpoint_bytes
+        while store.accounts(db).journal <= target_u limit 96u64 {
+            let committed = bound bytes 65536u64 {
+                control_journal_commit(mut db, rows, mut seq, 2u64, 3500u64, mut oracle)
+            }
+            match take committed {
+                Ok(Ok(Some(tk))) => result.unwrap(store.durable(mut db, tk)),
+                Ok(
+                    Ok(None),
+                ) => fail("seed=\(seed) \(label): setup round \(round) hit Full(Journal) early"),
+                Ok(Error(e)) => fail("seed=\(seed) \(label): setup error \(store.refusal_text(e))"),
+                Error(_) => fail("seed=\(seed) \(label): setup commit exceeded 64 KiB"),
+            }
+        }
+        if store.tend_owed(mut db) {
+            for _ in 0u64 .. 32u64 {
+                match (
+                    bound bytes 65536u64 {
+                        store.tend(mut db, limits)
+                    }
+                ) {
+                    Ok(Error(Store(Full(Allocation(_))))) | Error(_) => {
+                        refused_cuts += 1u64
+                        break
+                    },
+                    Ok(Ok(debt)) => if store.idle(debt) {
+                        break
+                    },
+                    Ok(
+                        Error(Store(e)),
+                    ) => fail("seed=\(seed) \(label): tend error \(store.refusal_text(e))"),
+                    Ok(Error(_)) => fail("seed=\(seed) \(label): unexpected projector error"),
+                }
+            }
+        } else {
+            refused_cuts += 1u64
+        }
+    }
+    assert(refused_cuts >= refusal_rounds)
+    let mut hit_full = false
+    for _ in 0u64 .. 256u64 {
+        match result
+            .unwrap(control_journal_commit(mut db, rows, mut seq, 2u64, 3500u64, mut oracle)) {
+            Some(tk) => result.unwrap(store.durable(mut db, tk)),
+            None => {
+                hit_full = true
+                break
+            },
+        }
+    }
+    let stuck_u = store.accounts(db).journal
+    let stuck_ver = store.main_commit_version(db)
+    if !hit_full || stuck_u < high_water || !store.journal_recovery_owed(db) {
+        fail("seed=\(seed) \(label): expected Full(Journal) and journal_recovery_owed=true")
+    }
+
+    let mut upkeep = control_store_upkeep()
+    let win_start = host.mono_ns(time)
+    let win_end = int.saturating_add(win_start, 5000000000u64)
+    let segs_before = control_count_journal_segments(sim_dir)
+    match (
+        bound bytes 65536u64 {
+            tend_control_store_with(mut db, mut upkeep, win_start)
+        }
+    ) {
+        Ok(Ok(_)) => (),
+        Ok(Error(e)) => fail("seed=\(seed) \(label): arming error \(store.refusal_text(e))"),
+        Error(_) => fail("seed=\(seed) \(label): arming exceeded 64 KiB"),
+    }
+    let mut prev_now = win_start
+    for step_i in 0u64 .. 16u64 {
+        let Some(due) = control_store_recovery_deadline(upkeep) else {
+            fail("seed=\(seed) \(label): Fleet upkeep dropped recovery deadline during fault")
+        }
+        let expected_delay = std.retry.doubling(
+            CONTROL_RECOVERY_BASE_NS,
+            CONTROL_RECOVERY_CAP_NS,
+            step_i,
+        )
+        if int.saturating_sub(due, prev_now) != expected_delay {
+            fail(
+                "seed=\(seed) \(label): Fleet backoff step \(step_i) delay \(int.saturating_sub(due, prev_now)) != \(expected_delay)",
+            )
+        }
+        if due > win_end {
+            break
+        }
+        clock.advance_to(mut ticks, due)
+        prev_now = due
+        match (
+            bound bytes 65536u64 {
+                tend_control_store_with(mut db, mut upkeep, due)
+            }
+        ) {
+            Ok(Ok(_)) => (),
+            Ok(
+                Error(e),
+            ) => fail("seed=\(seed) \(label): fault-window error \(store.refusal_text(e))"),
+            Error(_) => fail("seed=\(seed) \(label): fault-window tend exceeded 64 KiB"),
+        }
+    }
+    let attempts_in_win = upkeep.recovery_attempts
+    let segs_delta = int.saturating_sub(control_count_journal_segments(sim_dir), segs_before)
+    if attempts_in_win < 4u64 || attempts_in_win > 6u64 {
+        fail(
+            "seed=\(seed) \(label): expected 4..=6 Fleet recovery attempts in 5s window, got \(attempts_in_win)",
+        )
+    }
+    if segs_delta > attempts_in_win {
+        fail(
+            "seed=\(seed) \(label): Fleet journal segments grew by \(segs_delta) > \(attempts_in_win)",
+        )
+    }
+
+    // Fault clears: control_main event loop wakes at deadline and recovers U < H_w.
+    let Some(recover_due) = control_store_recovery_deadline(upkeep) else {
+        fail("seed=\(seed) \(label): missing Fleet recovery deadline before fault cleared")
+    }
+    clock.advance_to(mut ticks, recover_due)
+    let recovered = result.unwrap(tend_control_store_with(mut db, mut upkeep, recover_due))
+    if !recovered
+        || store.accounts(db).journal >= high_water
+        || store.journal_recovery_owed(db)
+        || option.is_some(control_store_recovery_deadline(upkeep))
+        || upkeep.recovery_backoff != 0u64
+        || upkeep.recovery_attempts <= attempts_in_win {
+        fail("seed=\(seed) \(label): Fleet control store upkeep did not recover journal")
+    }
+    let Some(
+        tk_after,
+    ) = result
+        .unwrap(control_journal_commit(mut db, rows, mut seq, 1u64, 1024u64, mut oracle)) else {
+        fail("seed=\(seed) \(label): commit still refused Full(Journal) after Fleet recovery")
+    }
+    result.unwrap(store.durable(mut db, tk_after))
+    if store.main_commit_version(db) <= stuck_ver {
+        fail("seed=\(seed) \(label): control store version did not advance after recovery")
+    }
+    let rd = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    for (k, v) in oracle {
+        if result.unwrap(store.get(rd, snap, rows, k)) != Some(clone(v)) {
+            fail("seed=\(seed) \(label): control store oracle mismatch at key \(k)")
+        }
+    }
+    result.unwrap(store.close(take db))
+    drop(take sim_dir)
+    let _ = task.join(take sim_server)
+}
+
+@test
+fn test_control_store_upkeep_recovers_journal_with_backoff(
+    tasks: Tasks,
+    seed_grant: Env,
+) -> Result[(), ()] waits {
+    let frame = 69712u64
+    if let Some(seed) = std.sim.world.test_seed(seed_grant) {
+        if seed % 2u64 == 0u64 {
+            control_store_recovery_case(tasks, "floor", frame, frame * 2u64, 1u64, seed)
+        } else {
+            control_store_recovery_case(
+                tasks,
+                "scaled-default-3-refusals",
+                131072u64,
+                524288u64,
+                3u64,
+                seed,
+            )
+        }
+        return Ok(())
+    }
+    control_store_recovery_case(
+        tasks,
+        "scaled-default-3-refusals",
+        131072u64,
+        524288u64,
+        3u64,
+        4321u64,
+    )
+    control_store_recovery_case(tasks, "floor", frame, frame * 2u64, 1u64, 4322u64)
+    Ok(())
+}

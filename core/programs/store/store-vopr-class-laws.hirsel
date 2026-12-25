@@ -2122,15 +2122,371 @@ fn vopr_crash_pack_cutover_relief_and_reopen(tasks: Tasks) -> Result[(), Error] 
     Ok(())
 }
 
+const VOPR_RECOVERY_BASE_NS: u64 = 100000000u64
+
+const VOPR_RECOVERY_CAP_NS: u64 = 30000000000u64
+
+type VoprHostMaint {
+    backoff: u64,
+    next_ns: Option[u64],
+    recovery_attempts: u64,
+    recovery_successes: u64,
+    recovery_refusals: u64,
+    tend_quanta: u64,
+    bg_emit_seen: u64
+}
+
+type VoprCoverage {
+    clean_commits: u64,
+    clean_cuts: u64,
+    pre_pin_refusals: u64,
+    post_rot_refusals: u64,
+    full_journal_hits: u64,
+    backoff_windows: u64,
+    host_recoveries: u64,
+    bg_emit_crashes: u64,
+    retire_crashes: u64,
+    slow_reader_checks: u64,
+    corrupt_rejections: u64,
+    lease_checks: u64
+}
+
+fn vopr_host_maint_new() -> VoprHostMaint {
+    VoprHostMaint(
+        backoff: 0u64,
+        next_ns: None,
+        recovery_attempts: 0u64,
+        recovery_successes: 0u64,
+        recovery_refusals: 0u64,
+        tend_quanta: 0u64,
+        bg_emit_seen: 0u64,
+    )
+}
+
+fn vopr_coverage_new() -> VoprCoverage {
+    VoprCoverage(
+        clean_commits: 0u64,
+        clean_cuts: 0u64,
+        pre_pin_refusals: 0u64,
+        post_rot_refusals: 0u64,
+        full_journal_hits: 0u64,
+        backoff_windows: 0u64,
+        host_recoveries: 0u64,
+        bg_emit_crashes: 0u64,
+        retire_crashes: 0u64,
+        slow_reader_checks: 0u64,
+        corrupt_rejections: 0u64,
+        lease_checks: 0u64,
+    )
+}
+
+fn vopr_is_bg_emit(db: Db) -> bool {
+    match view db.tend.flight {
+        Some(CutFlight(work: WorkBgEmit(..), ..)) => true,
+        _ => false,
+    }
+}
+
+fn vopr_count_journal_segments(d: Dir) -> Result[u64, Error] waits {
+    let names = vopr_list_dir_files(d)?
+    let mut count = 0u64
+    for name in names {
+        if string.starts_with(name, "j-") && !string.ends_with(name, ".end") {
+            count += 1u64
+        }
+    }
+    Ok(count)
+}
+
+fn vopr_incompressible_batch(
+    sc: VoprSchema,
+    rng_in: u64,
+    count: u64,
+    val_len: u64,
+) -> (VoprBatch, u64) {
+    let mut rng = rng_in
+    let mut u64_ops: List[VoprU64Op] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let key = vopr_u64_key(vopr_rng_next(mut rng) % 24u64)
+        let vseed = vopr_rng_next(mut rng)
+        let val = write_amp_incompressible(vseed + 1u64, val_len)
+        list.push(mut u64_ops, VoprU64Op(key, value: Some(take val)))
+    }
+    let mut bytes_ops: List[VoprBytesOp] = list.with_capacity(1)
+    let bk = vopr_bytes_key(vopr_rng_next(mut rng) % 48u64)
+    let bv = write_amp_incompressible(vopr_rng_next(mut rng) + 1u64, order.min(val_len, 256u64))
+    list.push(mut bytes_ops, VoprBytesOp(key: take bk, value: Some(take bv)))
+    (
+        VoprBatch(
+            schema: clone(sc),
+            u64_ops: take u64_ops,
+            bytes_ops: take bytes_ops,
+            abort: false,
+        ),
+        rng,
+    )
+}
+
+fn vopr_run_batch_checked(
+    mut db: Db,
+    target: Option[Branch],
+    batch: VoprBatch,
+    seed: u64,
+    label: String,
+) -> Result[Option[Ticket], Error] waits {
+    let b = match target {
+        Some(br) => br,
+        None => main_branch(db),
+    }
+    let out = run_on(
+        mut db,
+        b,
+        None,
+        batch,
+        fn(mut tx, env) -> Result[(), Error] {
+            for op in env.u64_ops {
+                match op.value {
+                    Some(v) => put(mut tx, env.schema.short_u64, op.key, v)?,
+                    None => {
+                        let _ = delete(mut tx, env.schema.short_u64, op.key)?
+                    },
+                }
+            }
+            for op in env.bytes_ops {
+                match op.value {
+                    Some(v) => put(mut tx, env.schema.var_bytes, op.key, v)?,
+                    None => {
+                        let _ = delete(mut tx, env.schema.var_bytes, op.key)?
+                    },
+                }
+            }
+            Ok(())
+        },
+    )?
+    match out {
+        Committed(done) => Ok(Some(done.ticket)),
+        Refused(Journal(_)) => Ok(None),
+        Refused(_) => fail("seed=\(seed) \(label): unexpected non-journal commit refusal"),
+        Aborted(_) => fail("seed=\(seed) \(label): unexpected commit abort"),
+        Failed(_) => fail("seed=\(seed) \(label): unexpected commit failure"),
+        Stopped(_) => fail("seed=\(seed) \(label): unexpected commit stop"),
+    }
+}
+
+fn vopr_host_arm_recovery(mut maint: VoprHostMaint, now_ns: u64) {
+    let delay = std.retry.doubling(VOPR_RECOVERY_BASE_NS, VOPR_RECOVERY_CAP_NS, maint.backoff)
+    maint.backoff = int.saturating_add(maint.backoff, 1u64)
+    maint.next_ns = Some(int.saturating_add(now_ns, delay))
+}
+
+fn vopr_host_step(
+    mut db: Db,
+    mut maint: VoprHostMaint,
+    c: Clock,
+    limits: Limits,
+    fault_budget: Option[u64],
+    seed: u64,
+) -> Result[bool, Error] waits {
+    let mut worked = false
+    if tend_owed(mut db) {
+        let tended = match fault_budget {
+            Some(budget) => match (
+                bound bytes budget {
+                    tend(mut db, limits)
+                }
+            ) {
+                Ok(res) => res,
+                Error(cap) => Error(Store(Full(Allocation(cap)))),
+            },
+            None => tend(mut db, limits),
+        }
+        match take tended {
+            Ok(debt) => {
+                if !idle(debt) {
+                    maint.tend_quanta += 1u64
+                    worked = true
+                }
+                if vopr_is_bg_emit(db) {
+                    maint.bg_emit_seen += 1u64
+                }
+            },
+            Error(Store(Full(Allocation(_)))) if option.is_some(fault_budget) => (),
+            Error(Store(e)) => fail("seed=\(seed): unexpected host tend error \(refusal_text(e))"),
+            Error(_) => fail("seed=\(seed): unexpected host projector error"),
+        }
+    }
+    if !journal_recovery_owed(db) {
+        maint.backoff = 0u64
+        maint.next_ns = None
+        return Ok(worked)
+    }
+    let now = host.mono_ns(c)
+    match maint.next_ns {
+        None => {
+            vopr_host_arm_recovery(mut maint, now)
+            return Ok(worked)
+        },
+        Some(due) if now < due => return Ok(worked),
+        Some(_) => (),
+    }
+    maint.recovery_attempts += 1u64
+    let recovered = match fault_budget {
+        Some(budget) => match (
+            bound bytes budget {
+                checkpoint(mut db)
+            }
+        ) {
+            Ok(res) => res,
+            Error(cap) => Error(Full(Allocation(cap))),
+        },
+        None => checkpoint(mut db),
+    }
+    match take recovered {
+        Ok(_) => {
+            maint.backoff = 0u64
+            maint.next_ns = None
+            maint.recovery_successes += 1u64
+            Ok(true)
+        },
+        Error(Full(Allocation(_))) if option.is_some(fault_budget) => {
+            maint.recovery_refusals += 1u64
+            if journal_recovery_owed(db) {
+                vopr_host_arm_recovery(mut maint, host.mono_ns(c))
+            } else {
+                maint.backoff = 0u64
+                maint.next_ns = None
+            }
+            Ok(worked)
+        },
+        Error(e) => fail("seed=\(seed): unexpected host recovery error \(refusal_text(e))"),
+    }
+}
+
+fn vopr_verify_monotonic_reader(
+    rd: Reader,
+    db: Db,
+    sc: VoprSchema,
+    expected: VoprWorld,
+    mut last_ver: u64,
+    seed: u64,
+    label: String,
+) -> Result[(), Error] waits {
+    let snap = snapshot(db)
+    let cur_ver = version(snap)
+    if cur_ver < last_ver {
+        fail("seed=\(seed) \(label): reader version regressed \(cur_ver) < \(last_ver)")
+    }
+    last_ver = cur_ver
+    if let Error(msg) = vopr_verify_world(rd, snap, sc, expected, false, label) {
+        fail("seed=\(seed): \(msg)")
+    }
+    Ok(())
+}
+
+fn vopr_corrupt_probe(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    reopen_opts: OpenPlan,
+    take image: std.sim.fs.Fs,
+    expected: VoprWorld,
+    active_wal_seq: u64,
+    seed: u64,
+    mut rng: u64,
+) -> Result[bool, Error] waits {
+    let (
+        fr,
+        fs,
+    ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(seed * 733u64 + 9u64), VOPR_ROOM)
+    let fd = host.open_dir(fr, "store") ?=> Io
+    let names = vopr_list_dir_files(fd)?
+    let active_wal = manifest.journal_path(active_wal_seq, "")?
+    let mut latest_pack: Option[String] = None
+    let mut has_active_wal = false
+    for name in names {
+        if name == active_wal {
+            has_active_wal = true
+        }
+        if string.starts_with(name, "p-") && !string.ends_with(name, ".tmp") {
+            let replace_pack = match view latest_pack {
+                None => true,
+                Some(cur) => name > cur,
+            }
+            if replace_pack {
+                latest_pack = Some(clone(name))
+            }
+        }
+    }
+    let prefer_wal = vopr_rng_next(mut rng) % 2u64 == 0u64
+    let mut chosen: Option[(String, Bytes)] = None
+    if prefer_wal && has_active_wal {
+        let wal_raw = manifest.disk_read_paged_file(fd, clone(active_wal), 4194304u64)?
+        if list.len(wal_raw) > 72u64 {
+            chosen = Some((clone(active_wal), take wal_raw))
+        }
+    }
+    if option.is_none(chosen) {
+        if let Some(pack_name) = take latest_pack {
+            let pack_raw = manifest.disk_read_paged_file(fd, clone(pack_name), 4194304u64)?
+            if list.len(pack_raw) > 72u64 {
+                chosen = Some((take pack_name, take pack_raw))
+            }
+        }
+    }
+    let Some((tname, raw)) = take chosen else {
+        let _ = sim_disk_unmount(take fr, take fs)
+        return Ok(false)
+    }
+    let mode = vopr_rng_next(mut rng) % 3u64
+    let rval = vopr_rng_next(mut rng)
+    let mutated = vopr_mutate_bytes(raw, mode, rval, 0u64, list.len(raw))
+    manifest.disk_write_synced(fd, clone(tname), mutated)?
+    let fuzz_img = sim_disk_unmount(take fr, take fs)
+    let expect_open = string.starts_with(tname, "j-")
+    vopr_expect_corrupt_open_and_scrub(
+        tasks,
+        c,
+        r,
+        reopen_opts,
+        take fuzz_img,
+        expected,
+        expect_open, "campaign-corrupt/seed=\(seed)/file=\(tname)",
+        seed * 1999u64 + 7u64,
+    )?
+    Ok(true)
+}
+
 fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
-    let (c, _) = provide.clock(0, 0)
+    let (c, take clock_hand) = provide.clock(1000u64, 1000u64)
+    let mut ticks = take clock_hand
     let r = provide.random(seed * 97u64 + 13u64)
-    let opts = vopr_open_plan(8192u64, 24576u64)
+    let frame = vopr_journal_limits().frame
+    let at_floor = seed % 2u64 == 0u64
+    let ckpt_bytes = if at_floor {
+        frame
+    } else {
+        131072u64
+    }
+    let j_limit = if at_floor {
+        frame * 2u64
+    } else {
+        524288u64
+    }
+    let high_water = order.min(ckpt_bytes * 2u64, j_limit - frame)
+    let mut s = default_settings()
+    s.group_commits = Some(1u32)
+    s.group_bytes = Some(131072u64)
+    s.pack_bytes = Some(262144u64)
+    s.checkpoint_bytes = Some(ckpt_bytes)
+    s.journal_limit = Some(j_limit)
+    s.resident_limit = Some(16777216u64)
+    s.limits = Some(vopr_journal_limits())
+    let opts = result.unwrap(bind_settings(Directory, 2147483648u64, s))
     let mut reopen_opts = clone(opts)
     reopen_opts.create = false
     let pin_names: List[String] = [string.from("p0"), string.from("p1")]
     let fork_names: List[String] = [string.from("f0"), string.from("f1")]
-    let limits = Limits(rows: 32, byte_limit: 131072, postings: 128)
+    let limits = Limits(rows: 64, byte_limit: 262144, postings: 256)
 
     let (
         mut root,
@@ -2147,15 +2503,605 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
     let mut sc = vopr_bind(mut db, Migrate)?
 
     let mut cur = vopr_state_empty()
-    let mut history: List[VoprState] = list.with_capacity(32)
+    let mut history: List[VoprState] = list.with_capacity(64)
     list.push(mut history, vopr_state_snapshot(cur))
     let mut acked_floor = 0u64
     let mut rng = splitmix64(seed * 1315423911u64 + 17u64)
     let mut mount_no = 1u64
+    let mut maint = vopr_host_maint_new()
+    let mut cov = vopr_coverage_new()
+    let mut mono_rd = reader(db)?
+    let mut mono_ver = 0u64
 
-    for step in 0u64 .. 22u64 {
+    // Phase 1: Clean interval from U = 0 across >= 2 published cuts with export lease and slow reader.
+    let (seed_b, next_r0) = vopr_incompressible_batch(clone(sc), rng, 4u64, 3000u64)
+    rng = next_r0
+    let Some(
+        seed_tk,
+    ) = vopr_run_batch_checked(mut db, None, clone(seed_b), seed, "phase1-seed")? else {
+        fail("seed=\(seed): phase1 seed commit refused Full(Journal)")
+    }
+    vopr_world_apply_batch(mut cur.main, seed_b.u64_ops, seed_b.bytes_ops)
+    list.push(mut history, vopr_state_snapshot(cur))
+    durable(mut db, seed_tk)?
+    acked_floor = list.len(history) - 1u64
+
+    let slow_snap = snapshot(db)
+    let slow_world = vopr_world_snapshot(cur.main)
+    let lease_dir = csim_publication_set_up(root, "lease_copy")?
+    let mut lease_attempt: Bytes = list.with_capacity(16)
+    list.fill(mut lease_attempt, 16, int.truncate((seed % 250u64) + 1u64))
+    let export_job = match begin_backup(mut db, lease_dir, clone(lease_attempt)) {
+        Ok(take job) => take job,
+        Error(_) => fail("seed=\(seed): begin_backup lease failed"),
+    }
+    let clean_gen_start = db.accounting.checkpointed
+    let clean_steps = if at_floor {
+        36u64
+    } else {
+        56u64
+    }
+    for step in 0u64 .. clean_steps {
+        let (batch, next_r) = vopr_incompressible_batch(clone(sc), rng, 3u64, 3400u64)
+        rng = next_r
+        let Some(
+            tk,
+        ) = vopr_run_batch_checked(mut db, None, clone(batch), seed, "clean-c5/st=\(step)")? else {
+            fail(
+                "seed=\(seed) at_floor=\(at_floor) step=\(step): clean commit refused Full(Journal) with U=\(accounts(db).journal)",
+            )
+        }
+        vopr_world_apply_batch(mut cur.main, batch.u64_ops, batch.bytes_ops)
+        list.push(mut history, vopr_state_snapshot(cur))
+        cov.clean_commits += 1u64
+        durable(mut db, tk)?
+        acked_floor = list.len(history) - 1u64
+        for _ in 0u64 .. 4u64 {
+            if !vopr_host_step(mut db, mut maint, c, limits, None, seed)? {
+                break
+            }
+        }
+        if step % 9u64 == 0u64 {
+            vopr_verify_monotonic_reader(
+                mono_rd,
+                db,
+                clone(sc),
+                cur.main,
+                mut mono_ver,
+                seed, "clean-mono/st=\(step)",
+            )?
+            if let Error(
+                msg,
+            ) = vopr_verify_world(
+                mono_rd,
+                slow_snap,
+                clone(sc),
+                slow_world,
+                false, "clean-slow/st=\(step)",
+            ) {
+                fail("seed=\(seed): \(msg)")
+            }
+            cov.slow_reader_checks += 1u64
+        }
+    }
+    while tend_owed(mut db) limit 128u64 {
+        let _ = vopr_host_step(mut db, mut maint, c, limits, None, seed)?
+    }
+    cov.clean_cuts = int.saturating_sub(db.accounting.checkpointed, clean_gen_start)
+    if cov.clean_cuts < 2u64 {
+        fail("seed=\(seed): expected >= 2 published cuts in clean interval, got \(cov.clean_cuts)")
+    }
+    match export_copy(take export_job) {
+        Ok(_) => (),
+        Error(
+            _,
+        ) => fail("seed=\(seed): export_copy failed across clean cuts (reclaim floor violation)"),
+    }
+    release_export(mut db, lease_attempt)
+    cov.lease_checks += 1u64
+    if let Error(
+        msg,
+    ) = vopr_verify_world(mono_rd, slow_snap, clone(sc), slow_world, false, "post-clean-slow") {
+        fail("seed=\(seed): \(msg)")
+    }
+    cov.slow_reader_checks += 1u64
+
+    // Phase 2A: Reopen lazily and exercise pre-pin refusal BEFORE rotation + post-rotation refusals
+    // -> Full(Journal) -> bounded backoff window (Law 5) -> host-only recovery (Law 4).
+    drop(take slow_snap)
+    drop(take mono_rd)
+    close(take db)?
+    acked_floor = list.len(history) - 1u64
+    db = open_funded(tasks, dir, c, r, clone(reopen_opts))?
+    sc = vopr_bind(mut db, Open)?
+    mono_rd = reader(db)?
+    mono_ver = version(snapshot(db))
+    if !has_lazy_checkpoint(db) {
+        fail("seed=\(seed): reopen did not produce lazy checkpoint")
+    }
+    let keep_reply: Option[fn(Error) -> bool] = None
+    while queue_accounting(disk_state(db)).since_cut <= ckpt_bytes limit 64u64 {
+        let (batch, next_r) = vopr_incompressible_batch(clone(sc), rng, 4u64, 3400u64)
+        rng = next_r
+        let u64_ops = clone(batch.u64_ops)
+        let bytes_ops = clone(batch.bytes_ops)
+        let added = append_transaction_at(
+            mut db,
+            0u64,
+            host.wall_ms(c),
+            None,
+            keep_reply,
+            scoped fn(mut tx: Tx) -> Result[(), Error] {
+                for op in batch.u64_ops {
+                    if let Some(v) = op.value {
+                        put(mut tx, sc.short_u64, op.key, v)?
+                    }
+                }
+                for op in batch.bytes_ops {
+                    if let Some(v) = op.value {
+                        put(mut tx, sc.var_bytes, op.key, v)?
+                    }
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = added else {
+            fail("seed=\(seed): lazy pre-pin setup hit non-Committed outcome")
+        }
+        vopr_world_apply_batch(mut cur.main, u64_ops, bytes_ops)
+        list.push(mut history, vopr_state_snapshot(cur))
+        durable(mut db, done.ticket)?
+        acked_floor = list.len(history) - 1u64
+    }
+    let seq_pre_pin = file_seq(db)
+    let pre_pin_squeezed = bound bytes 768u64 {
+        tend(mut db, limits)
+    }
+    match take pre_pin_squeezed {
+        Ok(Error(Store(Full(Allocation(_))))) => (),
+        Ok(Ok(_)) => fail("seed=\(seed): expected pre-pin refusal, got Ok"),
+        Ok(Error(Store(e))) => fail("seed=\(seed): pre-pin refusal got \(refusal_text(e))"),
+        Ok(Error(_)) => fail("seed=\(seed): pre-pin refusal got projector error"),
+        Error(_) => fail("seed=\(seed): pre-pin outer bound failed"),
+    }
+    if file_seq(db) != seq_pre_pin
+        || queue_accounting(disk_state(db)).since_cut != 0u64
+        || cut_due(db) {
+        fail(
+            "seed=\(seed): pre-pin refusal violated C-5: seq \(seq_pre_pin)->\(file_seq(db)) since=\(queue_accounting(disk_state(db)).since_cut) cut_due=\(cut_due(db))",
+        )
+    }
+    cov.pre_pin_refusals += 1u64
+
+    // Drive post-rotation refusals (2 more on scaled-default, 1 on floor if room allows)
+    // and push U up to Full(Journal) under active allocation pressure.
+    let extra_rounds = if at_floor {
+        1u64
+    } else {
+        2u64
+    }
+    for er in 0u64 .. extra_rounds {
+        let target_u = accounts(db).journal + ckpt_bytes
+        let seq_before_rot = file_seq(db)
+        let mut hit_early = false
+        while accounts(db).journal <= target_u limit 96u64 {
+            let (batch, next_r) = vopr_incompressible_batch(clone(sc), rng, 2u64, 3400u64)
+            rng = next_r
+            let committed = bound bytes 65536u64 {
+                vopr_run_batch_checked(mut db, None, clone(batch), seed, "post-rot/r=\(er)")
+            }
+            match take committed {
+                Ok(Ok(Some(tk))) => {
+                    vopr_world_apply_batch(mut cur.main, batch.u64_ops, batch.bytes_ops)
+                    list.push(mut history, vopr_state_snapshot(cur))
+                    durable(mut db, tk)?
+                    acked_floor = list.len(history) - 1u64
+                },
+                Ok(Ok(None)) => {
+                    hit_early = true
+                    cov.full_journal_hits += 1u64
+                    break
+                },
+                Ok(Error(e)) => return Error(e),
+                Error(_) => fail("seed=\(seed): post-rot commit exceeded 64 KiB"),
+            }
+        }
+        if !hit_early && tend_owed(mut db) {
+            for _ in 0u64 .. 32u64 {
+                let squeezed = bound bytes 65536u64 {
+                    tend(mut db, limits)
+                }
+                match take squeezed {
+                    Ok(Error(Store(Full(Allocation(_))))) => break,
+                    Ok(Ok(debt)) => if idle(debt) {
+                        break
+                    },
+                    Ok(
+                        Error(Store(e)),
+                    ) => fail("seed=\(seed): post-rot tend got \(refusal_text(e))"),
+                    Ok(Error(_)) => fail("seed=\(seed): post-rot tend got projector error"),
+                    Error(_) => break,
+                }
+            }
+        }
+        if file_seq(db) > seq_before_rot {
+            cov.post_rot_refusals += 1u64
+        }
+    }
+    // Fault clears for commits; push to Full(Journal) if not already there.
+    if cov.full_journal_hits == 0u64 {
+        for _ in 0u64 .. 128u64 {
+            let (batch, next_r) = vopr_incompressible_batch(clone(sc), rng, 2u64, 3400u64)
+            rng = next_r
+            match vopr_run_batch_checked(mut db, None, clone(batch), seed, "fill-full")? {
+                Some(tk) => {
+                    vopr_world_apply_batch(mut cur.main, batch.u64_ops, batch.bytes_ops)
+                    list.push(mut history, vopr_state_snapshot(cur))
+                    durable(mut db, tk)?
+                    acked_floor = list.len(history) - 1u64
+                },
+                None => {
+                    cov.full_journal_hits += 1u64
+                    break
+                },
+            }
+        }
+    }
+    if cov.full_journal_hits == 0u64 || !journal_recovery_owed(db) {
+        fail(
+            "seed=\(seed): expected Full(Journal) and journal_recovery_owed=true, got hits=\(cov.full_journal_hits) owed=\(journal_recovery_owed(db)) U=\(accounts(db).journal) H_w=\(high_water)",
+        )
+    }
+
+    // Sustained 5-second fault window: verify bounded backoff attempts and segment pairs.
+    let win_start = host.mono_ns(c)
+    let win_end = int.saturating_add(win_start, 5000000000u64)
+    let attempts_before = maint.recovery_attempts
+    let seq_win_start = file_seq(db)
+    let segs_win_start = vopr_count_journal_segments(dir)?
+    let _ = vopr_host_step(mut db, mut maint, c, limits, Some(65536u64), seed)?
+    for _ in 0u64 .. 64u64 {
+        let Some(due) = maint.next_ns else {
+            fail(
+                "seed=\(seed): host did not arm recovery deadline while journal_recovery_owed=true",
+            )
+        }
+        if due > win_end {
+            break
+        }
+        clock.advance_to(mut ticks, due)
+        let _ = vopr_host_step(mut db, mut maint, c, limits, Some(65536u64), seed)?
+    }
+    let attempts_in_win = maint.recovery_attempts - attempts_before
+    let seq_delta = int.saturating_sub(file_seq(db), seq_win_start)
+    let segs_delta = int.saturating_sub(vopr_count_journal_segments(dir)?, segs_win_start)
+    if attempts_in_win < 4u64 || attempts_in_win > 6u64 {
+        fail("seed=\(seed): expected 4..=6 attempts in 5s backoff window, got \(attempts_in_win)")
+    }
+    if seq_delta > attempts_in_win || segs_delta > attempts_in_win {
+        fail(
+            "seed=\(seed): segments grew by seq=\(seq_delta) files=\(segs_delta) > attempts=\(attempts_in_win)",
+        )
+    }
+    if seq_delta > 0u64 {
+        cov.post_rot_refusals += seq_delta
+    }
+    cov.backoff_windows += 1u64
+
+    // Fault clears: host maintenance alone (simulated time) brings U < H_w.
+    let Some(recover_due) = maint.next_ns else {
+        fail("seed=\(seed): missing armed recovery deadline before fault cleared")
+    }
+    clock.advance_to(mut ticks, recover_due)
+    if !vopr_host_step(mut db, mut maint, c, limits, None, seed)? {
+        fail("seed=\(seed): host recovery did not run at deadline")
+    }
+    if accounts(db).journal >= high_water || journal_recovery_owed(db) {
+        fail(
+            "seed=\(seed): U=\(accounts(db).journal) still >= H_w=\(high_water) after host recovery",
+        )
+    }
+    cov.host_recoveries += 1u64
+    let (post_b, next_r_post) = vopr_incompressible_batch(clone(sc), rng, 2u64, 1024u64)
+    rng = next_r_post
+    let Some(
+        post_tk,
+    ) = vopr_run_batch_checked(mut db, None, clone(post_b), seed, "post-host-recovery")? else {
+        fail("seed=\(seed): commit still refused Full(Journal) after host recovery")
+    }
+    vopr_world_apply_batch(mut cur.main, post_b.u64_ops, post_b.bytes_ops)
+    list.push(mut history, vopr_state_snapshot(cur))
+    durable(mut db, post_tk)?
+    acked_floor = list.len(history) - 1u64
+    vopr_verify_monotonic_reader(
+        mono_rd,
+        db,
+        clone(sc),
+        cur.main,
+        mut mono_ver,
+        seed,
+        "post-host-recovery-mono",
+    )?
+
+    // Phase 2B: Targeted WorkBgEmit crash + retirement crash.
+    let mut bg_reached = false
+    if at_floor {
+        while !cut_due(db) limit 64u64 {
+            let (batch, next_r) = vopr_incompressible_batch(clone(sc), rng, 2u64, 3200u64)
+            rng = next_r
+            let u64_ops = clone(batch.u64_ops)
+            let bytes_ops = clone(batch.bytes_ops)
+            let added = append_transaction_at(
+                mut db,
+                0u64,
+                host.wall_ms(c),
+                None,
+                keep_reply,
+                scoped fn(mut tx: Tx) -> Result[(), Error] {
+                    for op in batch.u64_ops {
+                        if let Some(v) = op.value {
+                            put(mut tx, sc.short_u64, op.key, v)?
+                        }
+                    }
+                    for op in batch.bytes_ops {
+                        if let Some(v) = op.value {
+                            put(mut tx, sc.var_bytes, op.key, v)?
+                        }
+                    }
+                    Ok(())
+                },
+            )?
+            let Committed(done) = added else {
+                fail("seed=\(seed): floor bg-emit setup hit non-Committed outcome")
+            }
+            vopr_world_apply_batch(mut cur.main, u64_ops, bytes_ops)
+            list.push(mut history, vopr_state_snapshot(cur))
+            durable(mut db, done.ticket)?
+            acked_floor = list.len(history) - 1u64
+        }
+        for _ in 0u64 .. 32u64 {
+            if vopr_is_bg_emit(db) {
+                bg_reached = true
+                break
+            }
+            if let Some(CutFlight(work: WorkEmit(..), ..)) = view db.tend.flight {
+                let _ = try_start_bg_emit_in_flight(mut db)?
+                if vopr_is_bg_emit(db) {
+                    bg_reached = true
+                    break
+                }
+            }
+            let _ = tend(mut db, limits) ?=> |_| Missing("floor bg-emit tend")
+        }
+    } else {
+        for st in 0u64 .. 96u64 {
+            let (batch, next_r) = vopr_incompressible_batch(clone(sc), rng, 2u64, 3200u64)
+            rng = next_r
+            let Some(
+                tk,
+            ) = vopr_run_batch_checked(
+                mut db,
+                None,
+                clone(batch),
+                seed, "bg-emit-setup/st=\(st)",
+            )? else {
+                fail("seed=\(seed): bg-emit setup unexpectedly refused Full(Journal)")
+            }
+            vopr_world_apply_batch(mut cur.main, batch.u64_ops, batch.bytes_ops)
+            list.push(mut history, vopr_state_snapshot(cur))
+            durable(mut db, tk)?
+            acked_floor = list.len(history) - 1u64
+            if vopr_is_bg_emit(db) {
+                bg_reached = true
+                break
+            }
+            let _ = vopr_host_step(mut db, mut maint, c, limits, None, seed)?
+            if let Some(CutFlight(work: WorkEmit(..), ..)) = view db.tend.flight {
+                let _ = try_start_bg_emit_in_flight(mut db)?
+            }
+            if vopr_is_bg_emit(db) {
+                bg_reached = true
+                break
+            }
+        }
+    }
+    if !bg_reached {
+        fail("seed=\(seed): failed to reach WorkBgEmit stage for crash test")
+    }
+    // Run one concurrent commit while WorkBgEmit is active, then crash!
+    let (conc_b, next_r_conc) = vopr_incompressible_batch(clone(sc), rng, 1u64, 1024u64)
+    rng = next_r_conc
+    if at_floor {
+        let conc_u64 = clone(conc_b.u64_ops)
+        let conc_bytes = clone(conc_b.bytes_ops)
+        let conc_added = append_transaction_at(
+            mut db,
+            0u64,
+            host.wall_ms(c),
+            None,
+            keep_reply,
+            scoped fn(mut tx: Tx) -> Result[(), Error] {
+                for op in conc_b.u64_ops {
+                    if let Some(v) = op.value {
+                        put(mut tx, sc.short_u64, op.key, v)?
+                    }
+                }
+                for op in conc_b.bytes_ops {
+                    if let Some(v) = op.value {
+                        put(mut tx, sc.var_bytes, op.key, v)?
+                    }
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = conc_added else {
+            fail("seed=\(seed): floor concurrent commit during WorkBgEmit failed")
+        }
+        vopr_world_apply_batch(mut cur.main, conc_u64, conc_bytes)
+        list.push(mut history, vopr_state_snapshot(cur))
+        durable(mut db, done.ticket)?
+        acked_floor = list.len(history) - 1u64
+    } else {
+        let Some(
+            conc_tk,
+        ) = vopr_run_batch_checked(mut db, None, clone(conc_b), seed, "bg-emit-concurrent")? else {
+            fail("seed=\(seed): concurrent commit during WorkBgEmit refused Full(Journal)")
+        }
+        vopr_world_apply_batch(mut cur.main, conc_b.u64_ops, conc_b.bytes_ops)
+        list.push(mut history, vopr_state_snapshot(cur))
+        durable(mut db, conc_tk)?
+        acked_floor = list.len(history) - 1u64
+    }
+
+    drop(take mono_rd)
+    allow_unverified_teardown(mut db)
+    drop(take db)
+    let mut bg_img = sim_disk_unmount(take root, take srv)
+    mount_no += 1u64
+    let mut bg_cut = std.sim.world.plan(seed * 997u64 + mount_no * 37u64)
+    std.sim.fs.crash(mut bg_img, mut bg_cut)
+    let (
+        bg_root,
+        bg_srv,
+    ) = sim_disk_mount(
+        tasks,
+        c,
+        take bg_img,
+        std.sim.world.plan(seed * 509u64 + mount_no * 23u64),
+        VOPR_ROOM,
+    )
+    root = take bg_root
+    srv = take bg_srv
+    dir = host.open_dir(root, "store") ?=> Io
+    db = open_funded(tasks, dir, c, r, clone(reopen_opts))?
+    sc = vopr_bind(mut db, Open)?
+    let bg_obs = match vopr_observe_state(db, clone(sc), pin_names, fork_names) {
+        Ok(take s_obs) => take s_obs,
+        Error(msg) => fail("seed=\(seed) bg-emit-crash: \(msg)"),
+    }
+    let mut bg_matched = list.len(history)
+    for idx in acked_floor .. list.len(history) {
+        if vopr_state_equal(bg_obs, history[idx]) {
+            bg_matched = idx
+        }
+    }
+    if bg_matched == list.len(history) {
+        fail(
+            "seed=\(seed) bg-emit-crash: recovered state violates prefix [\(acked_floor)..\(list.len(history) - 1)]",
+        )
+    }
+    list.truncate(mut history, bg_matched + 1u64)
+    cur = vopr_state_snapshot(history[bg_matched])
+    acked_floor = bg_matched
+    trust_directory(dir)?
+    trust_indexes(mut db)?
+    cov.bg_emit_crashes += 1u64
+
+    // Crash during retirement (`removals_owed(db) > 0` right after a published cut).
+    let mut retire_reached = false
+    for st in 0u64 .. 96u64 {
+        let (batch, next_r) = vopr_incompressible_batch(clone(sc), rng, 3u64, 3400u64)
+        rng = next_r
+        let Some(
+            tk,
+        ) = vopr_run_batch_checked(
+            mut db,
+            None,
+            clone(batch),
+            seed, "retire-setup/st=\(st)",
+        )? else {
+            fail("seed=\(seed): retire setup unexpectedly refused Full(Journal)")
+        }
+        vopr_world_apply_batch(mut cur.main, batch.u64_ops, batch.bytes_ops)
+        list.push(mut history, vopr_state_snapshot(cur))
+        durable(mut db, tk)?
+        acked_floor = list.len(history) - 1u64
+        if removals_owed(db) > 0u64 {
+            retire_reached = true
+            break
+        }
+        if tend_owed(mut db) {
+            let tended = tend(mut db, limits) ?=> |_| Missing("retire setup tend")
+            if let Cut(Install) = tended.did {
+                if removals_owed(db) > 0u64 {
+                    retire_reached = true
+                    break
+                }
+            }
+        }
+        if removals_owed(db) > 0u64 {
+            retire_reached = true
+            break
+        }
+    }
+    if !retire_reached {
+        fail("seed=\(seed): failed to observe removals_owed > 0 for retirement crash test")
+    }
+    let active_wal_seq = file_seq(db)
+    allow_unverified_teardown(mut db)
+    drop(take db)
+    let mut ret_img = sim_disk_unmount(take root, take srv)
+    // Non-destructive frame corruption probe on a cloned copy of the disk image.
+    if vopr_corrupt_probe(
+        tasks,
+        c,
+        r,
+        clone(reopen_opts),
+        clone(ret_img),
+        vopr_world_snapshot(cur.main),
+        active_wal_seq,
+        seed,
+        mut rng,
+    )? {
+        cov.corrupt_rejections += 1u64
+    }
+    mount_no += 1u64
+    let mut ret_cut = std.sim.world.plan(seed * 997u64 + mount_no * 37u64)
+    std.sim.fs.crash(mut ret_img, mut ret_cut)
+    let (
+        ret_root,
+        ret_srv,
+    ) = sim_disk_mount(
+        tasks,
+        c,
+        take ret_img,
+        std.sim.world.plan(seed * 509u64 + mount_no * 23u64),
+        VOPR_ROOM,
+    )
+    root = take ret_root
+    srv = take ret_srv
+    dir = host.open_dir(root, "store") ?=> Io
+    db = open_funded(tasks, dir, c, r, clone(reopen_opts))?
+    sc = vopr_bind(mut db, Open)?
+    let ret_obs = match vopr_observe_state(db, clone(sc), pin_names, fork_names) {
+        Ok(take s_obs) => take s_obs,
+        Error(msg) => fail("seed=\(seed) retire-crash: \(msg)"),
+    }
+    let mut ret_matched = list.len(history)
+    for idx in acked_floor .. list.len(history) {
+        if vopr_state_equal(ret_obs, history[idx]) {
+            ret_matched = idx
+        }
+    }
+    if ret_matched == list.len(history) {
+        fail(
+            "seed=\(seed) retire-crash: recovered state violates prefix [\(acked_floor)..\(list.len(history) - 1)]",
+        )
+    }
+    list.truncate(mut history, ret_matched + 1u64)
+    cur = vopr_state_snapshot(history[ret_matched])
+    acked_floor = ret_matched
+    trust_directory(dir)?
+    trust_indexes(mut db)?
+    cov.retire_crashes += 1u64
+
+    // Phase 2C: Randomized mixed campaign (pins, forks, aborts, lazy activate, host maintenance,
+    // random cut refusals, monotonic reader checks, crashes & prefix oracle).
+    mono_rd = reader(db)?
+    mono_ver = version(snapshot(db))
+    for step in 0u64 .. 24u64 {
         let roll = vopr_rng_next(mut rng) % 100u64
-        if roll < 38u64 {
+        if roll < 36u64 {
             let target_fork = if map.len(cur.forks) > 0u64
                 && (vopr_rng_next(mut rng) % 3u64 == 0u64) {
                 let cand = fork_names[vopr_rng_next(mut rng) % list.len(fork_names)]
@@ -2170,26 +3116,48 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
             let (batch, next_r) = vopr_make_batch(clone(sc), rng, 3u64, 4u64, true)
             rng = next_r
             let br = match view target_fork {
-                Some(fname) => option.unwrap(branch(db, clone(fname))),
-                None => main_branch(db),
+                Some(fname) => branch(db, clone(fname)),
+                None => None,
             }
-            let Some(tk) = vopr_run_batch(mut db, br, clone(batch))? else {
-                fail("campaign seed=\(seed) step=\(step): batch did not commit")
-            }
-            match take target_fork {
-                Some(fname) => {
-                    let mut fw = clone(option.unwrap(map.get(cur.forks, fname)))
-                    vopr_world_apply_batch(mut fw, batch.u64_ops, batch.bytes_ops)
-                    map.insert(mut cur.forks, take fname, take fw)
+            match vopr_run_batch_checked(mut db, br, clone(batch), seed, "mix/st=\(step)")? {
+                Some(tk) => {
+                    match take target_fork {
+                        Some(fname) => {
+                            let mut fw = clone(option.unwrap(map.get(cur.forks, fname)))
+                            vopr_world_apply_batch(mut fw, batch.u64_ops, batch.bytes_ops)
+                            map.insert(mut cur.forks, take fname, take fw)
+                        },
+                        None => vopr_world_apply_batch(
+                            mut cur.main,
+                            batch.u64_ops,
+                            batch.bytes_ops,
+                        ),
+                    }
+                    list.push(mut history, vopr_state_snapshot(cur))
+                    if vopr_rng_next(mut rng) % 2u64 == 0u64 {
+                        durable(mut db, tk)?
+                        acked_floor = list.len(history) - 1u64
+                    }
                 },
-                None => vopr_world_apply_batch(mut cur.main, batch.u64_ops, batch.bytes_ops),
+                None => {
+                    cov.full_journal_hits += 1u64
+                    let _ = vopr_host_step(mut db, mut maint, c, limits, None, seed)?
+                    if let Some(due) = maint.next_ns {
+                        clock.advance_to(mut ticks, due)
+                        let _ = vopr_host_step(mut db, mut maint, c, limits, None, seed)?
+                    }
+                },
             }
-            list.push(mut history, vopr_state_snapshot(cur))
-            if vopr_rng_next(mut rng) % 2u64 == 0u64 {
-                durable(mut db, tk)?
-                acked_floor = list.len(history) - 1u64
-            }
-        } else if roll < 46u64 {
+            vopr_verify_monotonic_reader(
+                mono_rd,
+                db,
+                clone(sc),
+                cur.main,
+                mut mono_ver,
+                seed, "mix-mono/st=\(step)",
+            )?
+            cov.slow_reader_checks += 1u64
+        } else if roll < 44u64 {
             vopr_abort_main_phantom(mut db, clone(sc))?
         } else if roll < 54u64 {
             let pname = clone(pin_names[vopr_rng_next(mut rng) % list.len(pin_names)])
@@ -2198,14 +3166,14 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
                 durable(mut db, tk)?
                 let _ = map.remove(mut cur.pins, pname)
             } else {
-                let s = snapshot(db)
-                let tk = pin(mut db, clone(pname), s)?
+                let s_pin = snapshot(db)
+                let tk = pin(mut db, clone(pname), s_pin)?
                 durable(mut db, tk)?
                 map.insert(mut cur.pins, take pname, vopr_world_snapshot(cur.main))
             }
             list.push(mut history, vopr_state_snapshot(cur))
             acked_floor = list.len(history) - 1u64
-        } else if roll < 62u64 {
+        } else if roll < 64u64 {
             let fname = clone(fork_names[vopr_rng_next(mut rng) % list.len(fork_names)])
             if map.contains(cur.forks, fname) {
                 if let Some(br) = branch(db, clone(fname)) {
@@ -2214,43 +3182,51 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
                     let _ = map.remove(mut cur.forks, fname)
                 }
             } else {
-                let s = snapshot(db)
-                let (_, tk) = fork(mut db, clone(fname), s)?
+                let s_fork = snapshot(db)
+                let (_, tk) = fork(mut db, clone(fname), s_fork)?
                 durable(mut db, tk)?
                 map.insert(mut cur.forks, take fname, vopr_world_snapshot(cur.main))
             }
             list.push(mut history, vopr_state_snapshot(cur))
             acked_floor = list.len(history) - 1u64
-        } else if roll < 70u64 {
-            let _ = checkpoint(mut db)?
-            acked_floor = list.len(history) - 1u64
         } else if roll < 76u64 {
+            let inject_fault = vopr_rng_next(mut rng) % 3u64 == 0u64
+            let budget = if inject_fault {
+                Some(65536u64)
+            } else {
+                None
+            }
             for _ in 0u64 .. 4u64 {
-                let debt = tend(mut db, limits) ?=> |_| Missing("campaign tend")
-                if idle(debt) {
+                if let Some(due) = maint.next_ns {
+                    if due > host.mono_ns(c) {
+                        clock.advance_to(mut ticks, due)
+                    }
+                }
+                if !vopr_host_step(mut db, mut maint, c, limits, budget, seed)? {
                     break
                 }
             }
-        } else if roll < 82u64 {
+        } else if roll < 84u64 {
+            drop(take mono_rd)
             let idle_dir = deactivate(take db)?
             acked_floor = list.len(history) - 1u64
             db = activate(idle_dir, tasks, c, r)?
             sc = vopr_bind(mut db, Open)?
-            let rd = reader(db)?
-            if let Error(
-                msg,
-            ) = vopr_verify_world(
-                rd,
-                snapshot(db),
+            mono_rd = reader(db)?
+            mono_ver = version(snapshot(db))
+            vopr_verify_monotonic_reader(
+                mono_rd,
+                db,
                 clone(sc),
                 cur.main,
-                false, "campaign-lazy/s=\(seed)/st=\(step)",
-            ) {
-                fail(msg)
-            }
+                mut mono_ver,
+                seed, "mix-lazy/st=\(step)",
+            )?
+            cov.slow_reader_checks += 1u64
         } else {
-            let power_cut = roll >= 90u64
-            let clean_close = roll < 86u64
+            let power_cut = roll >= 92u64
+            let clean_close = roll < 88u64
+            drop(take mono_rd)
             if clean_close {
                 close(take db)?
                 acked_floor = list.len(history) - 1u64
@@ -2280,7 +3256,7 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
             db = open_funded(tasks, dir, c, r, clone(reopen_opts))?
             sc = vopr_bind(mut db, Open)?
             let obs = match vopr_observe_state(db, clone(sc), pin_names, fork_names) {
-                Ok(take s) => take s,
+                Ok(take s_obs) => take s_obs,
                 Error(msg) => fail("campaign seed=\(seed) step=\(step): \(msg)"),
             }
             let mut matched = list.len(history)
@@ -2297,18 +3273,16 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
             list.truncate(mut history, matched + 1u64)
             cur = vopr_state_snapshot(history[matched])
             acked_floor = matched
-            let rd = reader(db)?
-            if let Error(
-                msg,
-            ) = vopr_verify_world(
-                rd,
-                snapshot(db),
+            mono_rd = reader(db)?
+            mono_ver = version(snapshot(db))
+            vopr_verify_monotonic_reader(
+                mono_rd,
+                db,
                 clone(sc),
                 cur.main,
-                false, "campaign-rec/s=\(seed)/st=\(step)",
-            ) {
-                fail(msg)
-            }
+                mut mono_ver,
+                seed, "campaign-rec/st=\(step)",
+            )?
             for (pname, pw) in cur.pins {
                 let Some(psnap) = pinned(db, clone(pname)) else {
                     fail("campaign seed=\(seed) step=\(step): missing recovered pin \(pname)")
@@ -2316,7 +3290,7 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
                 if let Error(
                     msg,
                 ) = vopr_verify_world(
-                    rd,
+                    mono_rd,
                     psnap,
                     clone(sc),
                     pw,
@@ -2333,7 +3307,7 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
                 if let Error(
                     msg,
                 ) = vopr_verify_world(
-                    rd,
+                    mono_rd,
                     fsnap,
                     clone(sc),
                     fw,
@@ -2346,6 +3320,35 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
             trust_indexes(mut db)?
         }
     }
+
+    // Drain any residual journal recovery through host maintenance before close.
+    for _ in 0u64 .. 8u64 {
+        if !journal_recovery_owed(db) {
+            break
+        }
+        let _ = vopr_host_step(mut db, mut maint, c, limits, None, seed)?
+        if let Some(due) = maint.next_ns {
+            clock.advance_to(mut ticks, due)
+            let _ = vopr_host_step(mut db, mut maint, c, limits, None, seed)?
+        }
+    }
+    if cov.clean_commits == 0u64
+        || cov.clean_cuts < 2u64
+        || cov.pre_pin_refusals == 0u64
+        || cov.post_rot_refusals == 0u64
+        || cov.full_journal_hits == 0u64
+        || cov.backoff_windows == 0u64
+        || cov.host_recoveries == 0u64
+        || cov.bg_emit_crashes == 0u64
+        || cov.retire_crashes == 0u64
+        || cov.slow_reader_checks == 0u64
+        || cov.corrupt_rejections == 0u64
+        || cov.lease_checks == 0u64 {
+        fail(
+            "seed=\(seed): vacuous fault coverage clean=\(cov.clean_commits)/\(cov.clean_cuts) pre_pin=\(cov.pre_pin_refusals) post_rot=\(cov.post_rot_refusals) full=\(cov.full_journal_hits) backoff=\(cov.backoff_windows) rec=\(cov.host_recoveries) bg=\(cov.bg_emit_crashes) ret=\(cov.retire_crashes) slow=\(cov.slow_reader_checks) corrupt=\(cov.corrupt_rejections) lease=\(cov.lease_checks)",
+        )
+    }
+    drop(take mono_rd)
     trust_directory(dir)?
     trust_indexes(mut db)?
     close(take db)?
@@ -2354,8 +3357,11 @@ fn vopr_campaign_seed(tasks: Tasks, seed: u64) -> Result[(), Error] waits {
 }
 
 @test
-fn vopr_crash_recovery_seeded_campaign(tasks: Tasks) -> Result[(), Error] waits {
-    for seed in 1u64 .. 11u64 {
+fn vopr_crash_recovery_seeded_campaign(tasks: Tasks, seed_grant: Env) -> Result[(), Error] waits {
+    if let Some(seed) = std.sim.world.test_seed(seed_grant) {
+        return vopr_campaign_seed(tasks, seed)
+    }
+    for seed in 1u64 .. 5u64 {
         vopr_campaign_seed(tasks, seed)?
     }
     Ok(())
@@ -3592,5 +4598,194 @@ fn vopr_integrity_corruption_and_stale_gen_matrix(tasks: Tasks) -> Result[(), Er
             9600u64 + fseed,
         )?
     }
+    Ok(())
+}
+
+fn vopr_journal_limits() -> StoreLimits {
+    StoreLimits(frame: 4096u64 + types.LIMIT_FRAME_ROOM, value: 4096u64, meta: 4096u64)
+}
+
+fn vopr_journal_open_plan(checkpoint_bytes: u64, journal_limit: u64) -> OpenPlan {
+    let mut s = default_settings()
+    s.group_commits = Some(1u32)
+    s.group_bytes = Some(131072u64)
+    s.pack_bytes = Some(65536u64)
+    s.checkpoint_bytes = Some(checkpoint_bytes)
+    s.journal_limit = Some(journal_limit)
+    s.resident_limit = Some(16777216u64)
+    s.limits = Some(vopr_journal_limits())
+    result.unwrap(bind_settings(Directory, 2147483648u64, s))
+}
+
+fn vopr_journal_commit_chunk(
+    mut db: Db,
+    rows: Table[u64, Bytes],
+    mut seq: u64,
+    count: u64,
+    val_len: u64,
+) -> Result[Option[Ticket], Error] waits {
+    let base = seq
+    let res = run(
+        mut db,
+        None,
+        (clone(rows), base, count, val_len),
+        fn(mut tx, arg) -> Result[(), Error] {
+            let (t, start, n, vlen) = arg
+            for i in 0u64 .. n {
+                let k = (start + i) % 64u64
+                let v = write_amp_incompressible(start + i + 1u64, vlen)
+                put(mut tx, t, k, v)?
+            }
+            Ok(())
+        },
+    )?
+    match res {
+        Committed(done) => {
+            seq += count
+            Ok(Some(done.ticket))
+        },
+        Refused(Journal(_)) => Ok(None),
+        _ => Error(Missing("unexpected commit outcome")),
+    }
+}
+
+fn vopr_journal_refuse_cut(
+    mut db: Db,
+    limits: Limits,
+    expect_pre_pin: bool,
+) -> Result[bool, Error] waits {
+    let seq_before = file_seq(db)
+    if expect_pre_pin {
+        let squeezed = bound bytes 768u64 {
+            tend(mut db, limits)
+        }
+        match take squeezed {
+            Ok(Error(Store(Full(Allocation(_))))) => (),
+            Ok(Ok(_)) => fail("expected pre-pin allocation refusal, got Ok"),
+            Ok(
+                Error(Store(e)),
+            ) => fail("expected pre-pin Full(Allocation), got \(refusal_text(e))"),
+            Ok(Error(_)) => fail("expected pre-pin Store error, got projector error"),
+            Error(_) => fail("outer bound bytes failed before tend"),
+        }
+        if file_seq(db) != seq_before {
+            fail("pre-pin refusal rotated segment from \(seq_before) to \(file_seq(db))")
+        }
+        return Ok(true)
+    }
+    let first = tend(mut db, limits) ?=> |_| Missing("pin quantum failed")
+    match first.did {
+        Cut(Pin) => (),
+        _ => fail("expected Cut(Pin) before post-rotation refusal"),
+    }
+    if file_seq(db) == seq_before {
+        fail("Cut(Pin) did not rotate segment")
+    }
+    let mut refused = false
+    for _ in 0u64 .. 32u64 {
+        let squeezed = bound bytes 128u64 {
+            tend(mut db, limits)
+        }
+        match take squeezed {
+            Ok(Error(Store(Full(Allocation(_))))) => {
+                refused = true
+                break
+            },
+            Ok(Ok(debt)) => if idle(debt) {
+                break
+            },
+            Ok(Error(Store(e))) => fail("post-rotation refusal got \(refusal_text(e))"),
+            Ok(Error(_)) => fail("post-rotation refusal got projector error"),
+            Error(_) => {
+                refused = true
+                break
+            },
+        }
+    }
+    if !refused {
+        fail("post-rotation cut did not refuse under allocation bound")
+    }
+    Ok(false)
+}
+
+@test
+fn vopr_pin_cut_pre_pin_refusal_and_recovery_owed(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let r = provide.random(4301u64)
+    let frame = vopr_journal_limits().frame
+    let limits = Limits(rows: 64, byte_limit: 262144, postings: 256)
+
+    let floor_opts = vopr_journal_open_plan(frame, frame * 2u64)
+    let mut floor_reopen = clone(floor_opts)
+    floor_reopen.create = false
+    let (
+        root,
+        srv,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(4302), VOPR_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut first = open_funded(tasks, dir, c, r, clone(floor_opts))?
+    let _ = law_table(mut first, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = table(mut first, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let mut seq = 1u64
+    for _ in 0u64 .. 12u64 {
+        let Some(t0) = vopr_journal_commit_chunk(mut first, rows, mut seq, 4u64, 3000u64)? else {
+            fail("seed commit refused")
+        }
+        durable(mut first, t0)?
+    }
+    let _ = checkpoint(mut first)?
+    close(take first)?
+
+    let mut db = open_funded(tasks, dir, c, r, clone(floor_reopen))?
+    if !has_lazy_checkpoint(db) {
+        fail("reopened store did not start with lazy checkpoint")
+    }
+    let keep_reply: Option[fn(Error) -> bool] = None
+    while queue_accounting(disk_state(db)).since_cut <= frame limit 32u64 {
+        let base = seq
+        let added = append_transaction_at(
+            mut db,
+            0u64,
+            host.wall_ms(c),
+            None,
+            keep_reply,
+            scoped fn(mut tx: Tx) -> Result[(), Error] {
+                for i in 0u64 .. 4u64 {
+                    let k = (base + i) % 64u64
+                    put(mut tx, rows, k, write_amp_incompressible(base + i + 1u64, 3500u64))?
+                }
+                Ok(())
+            },
+        )?
+        let Committed(done) = added else {
+            fail("floor pre-pin setup hit non-Committed outcome")
+        }
+        seq += 4u64
+        durable(mut db, done.ticket)?
+    }
+    if !cut_due(db) {
+        fail("expected cut_due before pre-pin refusal")
+    }
+    let _ = vopr_journal_refuse_cut(mut db, limits, true)?
+    let since_after = queue_accounting(disk_state(db)).since_cut
+    if since_after != 0u64 || cut_due(db) {
+        fail(
+            "pre-pin refusal C-5 mismatch: since_cut=\(since_after) cut_due=\(cut_due(db)) after pre-pin refusal",
+        )
+    }
+    if !journal_recovery_owed(db) {
+        fail("journal_recovery_owed must be true when U >= H_w and no cut is due or in flight")
+    }
+    let _ = checkpoint(mut db)?
+    if journal_recovery_owed(db) {
+        fail("journal_recovery_owed must clear once checkpoint brings U < H_w")
+    }
+    let mem_db = test_db(c, 16777216u64)
+    if journal_recovery_owed(mem_db) {
+        fail("journal_recovery_owed must be false for Memory stores")
+    }
+    close(take mem_db)?
+    close(take db)?
+    let _ = sim_disk_unmount(take root, take srv)
     Ok(())
 }

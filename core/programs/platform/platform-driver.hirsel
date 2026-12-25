@@ -30,13 +30,26 @@ pub opaque type Driver {
     wall: Option[Armed],
     mono: Option[Armed],
     tend: Option[Armed],
+    recovery_backoff: u64,
+    recovery_at: Option[u64],
+    recovery_attempts: u64,
     tasks: Tasks,
     clock: Clock,
     to: Sender[Input]
 }
 
 pub fn driver(tasks: Tasks, c: Clock, take to: Sender[Input]) -> Driver {
-    Driver(wall: None, mono: None, tend: None, tasks: tasks, clock: c, to: take to)
+    Driver(
+        wall: None,
+        mono: None,
+        tend: None,
+        recovery_backoff: 0u64,
+        recovery_at: None,
+        recovery_attempts: 0u64,
+        tasks: tasks,
+        clock: c,
+        to: take to,
+    )
 }
 
 pub fn armed(d: Driver) -> Timers {
@@ -172,6 +185,10 @@ fn link_quiet(mut h: Host, input: Input) -> bool {
 
 const TEND_PACE_NS: u64 = 5000000u64
 
+const JOURNAL_RECOVERY_BASE_NS: u64 = 100000000u64
+
+const JOURNAL_RECOVERY_CAP_NS: u64 = 30000000000u64
+
 const TEND_ROWS: u64 = 1024u64
 
 const TEND_BYTES: u64 = 4194304u64
@@ -195,18 +212,80 @@ fn tend_catalog(mut h: Host) -> bool waits {
     }
 }
 
+fn arm_catalog_recovery(mut d: Driver, now_ns: u64) {
+    let delay = std.retry.doubling(
+        JOURNAL_RECOVERY_BASE_NS,
+        JOURNAL_RECOVERY_CAP_NS,
+        d.recovery_backoff,
+    )
+    d.recovery_backoff = int.saturating_add(d.recovery_backoff, 1u64)
+    d.recovery_at = Some(int.saturating_add(now_ns, delay))
+}
+
+fn recover_catalog_journal(mut d: Driver, mut h: Host, now_ns: u64) -> bool waits {
+    if !store.journal_recovery_owed(h.db) {
+        d.recovery_backoff = 0u64
+        d.recovery_at = None
+        return false
+    }
+    match d.recovery_at {
+        None => {
+            arm_catalog_recovery(mut d, now_ns)
+            return false
+        },
+        Some(due) if now_ns < due => return false,
+        Some(_) => (),
+    }
+    if let Error(_) = synced(mut h) {
+        if store.journal_recovery_owed(h.db) {
+            arm_catalog_recovery(mut d, host.mono_ns(d.clock))
+        } else {
+            d.recovery_backoff = 0u64
+            d.recovery_at = None
+        }
+        return false
+    }
+    d.recovery_attempts = int.saturating_add(d.recovery_attempts, 1u64)
+    match store.checkpoint(mut h.db) {
+        Ok(_) => {
+            d.recovery_backoff = 0u64
+            d.recovery_at = None
+            true
+        },
+        Error(Poisoned(_)) => {
+            d.recovery_backoff = 0u64
+            d.recovery_at = None
+            fail_catalog(mut h)
+            false
+        },
+        Error(_) => {
+            if store.journal_recovery_owed(h.db) {
+                arm_catalog_recovery(mut d, host.mono_ns(d.clock))
+            } else {
+                d.recovery_backoff = 0u64
+                d.recovery_at = None
+            }
+            false
+        },
+    }
+}
+
 fn next_tend(waiting: Option[Armed], owed: bool, now_ns: u64) -> Option[u64] {
     if !owed {
         return None
     }
+    let paced = int.saturating_add(now_ns, TEND_PACE_NS)
     match waiting {
-        Some(held) if held.at > now_ns => Some(held.at),
-        _ => Some(int.saturating_add(now_ns, TEND_PACE_NS)),
+        Some(held) if held.at > now_ns && held.at <= paced => Some(held.at),
+        _ => Some(paced),
     }
 }
 
 pub fn settle(mut d: Driver, mut h: Host) waits {
-    let owed = tend_catalog(mut h)
+    let mut owed = tend_catalog(mut h)
+    if recover_catalog_journal(mut d, mut h, host.mono_ns(d.clock)) {
+        owed = store.tend_owed(mut h.db)
+    }
     let want = timers(h)
     let wall = replace(mut d.wall, None)
     d.wall = arm(take wall, want.wall_ms)
@@ -225,7 +304,13 @@ pub fn settle(mut d: Driver, mut h: Host) waits {
         }
     }
     let tend = replace(mut d.tend, None)
-    let tend_at = next_tend(tend, owed, host.mono_ns(d.clock))
+    let regular_at = next_tend(tend, owed, host.mono_ns(d.clock))
+    let tend_at = match (regular_at, d.recovery_at) {
+        (Some(a), Some(b)) => Some(order.min(a, b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
     d.tend = arm(take tend, tend_at)
     if let (None, Some(at)) = (view d.tend, tend_at) {
         let waiting = std.clock.alarm(d.tasks, d.clock, at, d.to, TendDue)

@@ -432,7 +432,35 @@ fn control_open_error_text(e: store.Error) -> String {
     "cannot open the controller Store: \(store.refusal_text(e))"
 }
 
-fn tend_control_store(mut db: store.Db) -> Result[bool, store.Error] waits {
+const CONTROL_RECOVERY_BASE_NS: u64 = 100000000u64
+
+const CONTROL_RECOVERY_CAP_NS: u64 = 30000000000u64
+
+type ControlStoreUpkeep {
+    recovery_backoff: u64,
+    recovery_at: Option[u64],
+    recovery_attempts: u64
+}
+
+fn control_store_upkeep() -> ControlStoreUpkeep {
+    ControlStoreUpkeep(recovery_backoff: 0u64, recovery_at: None, recovery_attempts: 0u64)
+}
+
+fn control_store_recovery_deadline(upkeep: ControlStoreUpkeep) -> Option[u64] {
+    upkeep.recovery_at
+}
+
+fn arm_control_recovery(mut upkeep: ControlStoreUpkeep, now_ns: u64) {
+    let delay = std.retry.doubling(
+        CONTROL_RECOVERY_BASE_NS,
+        CONTROL_RECOVERY_CAP_NS,
+        upkeep.recovery_backoff,
+    )
+    upkeep.recovery_backoff = int.saturating_add(upkeep.recovery_backoff, 1u64)
+    upkeep.recovery_at = Some(int.saturating_add(now_ns, delay))
+}
+
+fn tend_control_store_step(mut db: store.Db) -> Result[bool, store.Error] waits {
     match store.tend(mut db, store.Limits(rows: 1024, byte_limit: 4194304, postings: 4096)) {
         Ok(debt) => match debt.did {
             Idle => Ok(false),
@@ -441,6 +469,61 @@ fn tend_control_store(mut db: store.Db) -> Result[bool, store.Error] waits {
         Error(Store(Poisoned(e))) => Error(Poisoned(e)),
         Error(_) => Ok(false),
     }
+}
+
+fn tend_control_store_with(
+    mut db: store.Db,
+    mut upkeep: ControlStoreUpkeep,
+    now_ns: u64,
+) -> Result[bool, store.Error] waits {
+    let worked = tend_control_store_step(mut db)?
+    if !store.journal_recovery_owed(db) {
+        upkeep.recovery_backoff = 0u64
+        upkeep.recovery_at = None
+        return Ok(worked)
+    }
+    match upkeep.recovery_at {
+        None => {
+            arm_control_recovery(mut upkeep, now_ns)
+            return Ok(worked)
+        },
+        Some(due) if now_ns < due => return Ok(worked),
+        Some(_) => (),
+    }
+    upkeep.recovery_attempts = int.saturating_add(upkeep.recovery_attempts, 1u64)
+    match store.checkpoint(mut db) {
+        Ok(_) => {
+            upkeep.recovery_backoff = 0u64
+            upkeep.recovery_at = None
+            Ok(true)
+        },
+        Error(Poisoned(e)) => {
+            upkeep.recovery_backoff = 0u64
+            upkeep.recovery_at = None
+            Error(Poisoned(e))
+        },
+        Error(_) => {
+            if store.journal_recovery_owed(db) {
+                arm_control_recovery(mut upkeep, now_ns)
+            } else {
+                upkeep.recovery_backoff = 0u64
+                upkeep.recovery_at = None
+            }
+            Ok(worked)
+        },
+    }
+}
+
+fn tend_control_store(mut db: store.Db) -> Result[bool, store.Error] waits {
+    let worked = tend_control_store_step(mut db)?
+    if !worked && store.journal_recovery_owed(db) {
+        return match store.checkpoint(mut db) {
+            Ok(_) => Ok(true),
+            Error(Poisoned(e)) => Error(Poisoned(e)),
+            Error(_) => Ok(false),
+        }
+    }
+    Ok(worked)
 }
 
 fn open_control_writer(
