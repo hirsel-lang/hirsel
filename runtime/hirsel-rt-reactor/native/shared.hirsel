@@ -1,13 +1,4 @@
-// Header words below 176 belong to the ring host. Every backend uses 176 backend,
-// 184 slot count, 192 stopping, 200 queue, 216 live slots, 224 generation,
-// 232 ready list, 248 quantum, 480 free list, 488 slots ever used and
-// 496 live renames. Linux alone uses 168 submitted, 208 timer, 256 to 475 for
-// calls, timers, receive buffers and errors, 504 armed deadline and 512 to 1023
-// for the timer wheel. Darwin alone uses 256, a user event that no slot has taken.
-//
-// Slot fields: id, token, fd, action, address, length, auxiliary, accepted,
-// state, cancel, result, next, flags, argument, previous, scratch.
-// States 1 watch, 2 direct SQE, 3 ready, 4 deadline, 5 buffer wait,
+// Slot states: 1 watch, 2 direct SQE, 3 ready, 4 deadline, 5 buffer wait,
 // 6 write watch held past a peer half-close.
 // The low 21 bits of an id address its slot and the other 41 are a generation.
 // It wraps after 2^41 claims, by when no event of the slot's earlier use is queued.
@@ -15,30 +6,42 @@
 // After the slots, each has a row of two hash heads and two links, by token and by fd.
 @private_kernel
 fn watch_table(r: u64) -> u64 noalloc {
-    r + 1024 + rt.load64(r + 184) * 128
+    r + bytes[Reactor] + rt.borrow(Reactor, r).capacity * bytes[ReactorSlot]
 }
 
 @private_kernel
 fn watch_link(r: u64, s: u64, field: u64) -> u64 noalloc {
-    watch_table(r) + ((s - r - 1024) >> 7) * 32 + 16 + field
+    watch_table(r) + ((s - r - bytes[Reactor]) >> 7) * 32 + 16 + field
 }
 
 @private_kernel
 fn watch_bucket(r: u64, key: u64, field: u64) -> u64 noalloc {
     let hash = ((key ^ (key >> 32)) * 0x9e3779b1) & 0xffffffff
-    watch_table(r) + ((hash * rt.load64(r + 184)) >> 32) * 32 + field
+    watch_table(r) + ((hash * rt.borrow(Reactor, r).capacity) >> 32) * 32 + field
 }
 
 @private_kernel
 fn watch_insert(r: u64, s: u64, field: u64) noalloc {
-    let head = watch_bucket(r, rt.load64(s + 8 + field), field)
+    let slot = rt.borrow(ReactorSlot, s)
+    let key = if field == 0 {
+        slot.token
+    } else {
+        slot.fd
+    }
+    let head = watch_bucket(r, key, field)
     rt.store64(watch_link(r, s, field), rt.load64(head))
     rt.store64(head, s)
 }
 
 @private_kernel
 fn watch_remove(r: u64, s: u64, field: u64) noalloc {
-    let mut link = watch_bucket(r, rt.load64(s + 8 + field), field)
+    let slot = rt.borrow(ReactorSlot, s)
+    let key = if field == 0 {
+        slot.token
+    } else {
+        slot.fd
+    }
+    let mut link = watch_bucket(r, key, field)
     while rt.load64(link) != s {
         link = watch_link(r, rt.load64(link), field)
     }
@@ -53,26 +56,26 @@ fn watch_fd(r: u64, fd: u64, after: u64) -> u64 noalloc {
     } else {
         rt.load64(watch_link(r, after, 8))
     }
-    while s != 0 && rt.load64(s + 16) != fd {
+    while s != 0 && rt.borrow(ReactorSlot, s).fd != fd {
         s = rt.load64(watch_link(r, s, 8))
     }
     s
 }
 
 @private_kernel
-pub fn hirsel_core_reactor_find(r: u64, token: u64) -> u64 noalloc {
+fn reactor_find_token(r: u64, token: u64) -> u64 noalloc {
     let mut s = rt.load64(watch_bucket(r, token, 0))
-    while s != 0 && rt.load64(s + 8) != token {
+    while s != 0 && rt.borrow(ReactorSlot, s).token != token {
         s = rt.load64(watch_link(r, s, 0))
     }
     s
 }
 
 @private_kernel
-fn slot_for(r: u64, id: u64) -> u64 noalloc {
+fn reactor_slot_for(r: u64, id: u64) -> u64 noalloc {
     let index = id & 0x1fffff
-    let s = r + 1024 + index * 128
-    if index < rt.load64(r + 184) && rt.load64(s) == id {
+    let s = r + bytes[Reactor] + index * bytes[ReactorSlot]
+    if index < rt.borrow(Reactor, r).capacity && rt.borrow(ReactorSlot, s).id == id {
         s
     } else {
         0
@@ -81,15 +84,17 @@ fn slot_for(r: u64, id: u64) -> u64 noalloc {
 
 @private_kernel
 fn take_slot(r: u64) -> u64 noalloc {
-    let s = rt.load64(r + 480)
-    let used = rt.load64(r + 488)
+    let rr = rt.borrow_mut(Reactor, r)
+    let s = rr.free_head
+    let used = rr.slots_used
     if s != 0 {
-        rt.store64(r + 480, rt.load64(s + 88))
-        rt.store64(s + 88, 0)
+        let slot = rt.borrow_mut(ReactorSlot, s)
+        rr.free_head = slot.next
+        slot.next = 0
         s
-    } else if used < rt.load64(r + 184) {
-        rt.store64(r + 488, used + 1)
-        r + 1024 + used * 128
+    } else if used < rr.capacity {
+        rr.slots_used = used + 1
+        r + bytes[Reactor] + used * bytes[ReactorSlot]
     } else {
         0
     }
@@ -97,12 +102,13 @@ fn take_slot(r: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_reactor_claim(r: u64, token: u64, fd: u64, action: u64) -> u64 noalloc {
-    let reserved = if rt.load64(r + 176) == 1 {
-        rt.load64(r + 168) + rt.load64(r + 184) + 2
+    let rr = rt.borrow_mut(Reactor, r)
+    let reserved = if rr.backend == 1 && rr.shared_selector == 0 {
+        rr.submitted + rr.capacity + 2
     } else {
         0
     }
-    if rt.load64(r + 192) != 0 {
+    if rr.stopping != 0 {
         if socket_darwin() {
             0 - 58
         } else {
@@ -112,40 +118,38 @@ pub fn hirsel_core_reactor_claim(r: u64, token: u64, fd: u64, action: u64) -> u6
         0 - 22
     } else if token >= 0x4000000000000000 {
         0 - 22
-    } else if hirsel_core_reactor_find(r, token) != 0 {
+    } else if reactor_find_token(r, token) != 0 {
         0 - 17
-    } else if reserved > rt.load32(r) {
+    } else if reserved > rt.u64(rr.sq_entries) {
         reactor_again()
     } else {
         let s = take_slot(r)
         if s == 0 {
             reactor_again()
         } else {
-            let last = rt.load64(r + 224)
+            let last = rr.generation
             let generation = if last == 0x1ffffffffff {
                 1
             } else {
                 last + 1
             }
-            let id = (generation << 21) | ((s - r - 1024) >> 7)
-            rt.store64(r + 224, generation)
-            rt.store64(r + 216, rt.load64(r + 216) + 1)
-            rt.store64(s, id)
-            rt.store64(s + 8, token)
-            rt.store64(
-                s + 16,
-                if socket_darwin() && action == 10 {
-                    id
-                } else {
-                    fd
-                },
-            )
-            rt.store64(s + 24, action)
+            let id = (generation << 21) | ((s - r - bytes[Reactor]) >> 7)
+            rr.generation = generation
+            rr.live = rr.live + 1
+            let slot = rt.borrow_mut(ReactorSlot, s)
+            slot.id = id
+            slot.token = token
+            slot.fd = if socket_darwin() && action == 10 {
+                id
+            } else {
+                fd
+            }
+            slot.action = action
             watch_insert(r, s, 0)
             watch_insert(r, s, 8)
             if action == 99 {
-                rt.store64(s + 120, rt.load64(r + 496))
-                rt.store64(r + 496, s)
+                slot.scratch = rr.live_renames
+                rr.live_renames = s
             }
             s
         }
@@ -156,55 +160,65 @@ pub fn hirsel_core_reactor_claim(r: u64, token: u64, fd: u64, action: u64) -> u6
 pub fn hirsel_core_reactor_free(r: u64, s: u64) noalloc {
     watch_remove(r, s, 0)
     watch_remove(r, s, 8)
-    if rt.load64(s + 24) == 99 {
-        let mut link = r + 496
+    let slot = rt.borrow_mut(ReactorSlot, s)
+    if slot.action == 99 {
+        let mut link = r + rt.offset_of(Reactor, live_renames)
         while rt.load64(link) != s {
-            link = rt.load64(link) + 120
+            link = rt.load64(link) + rt.offset_of(ReactorSlot, scratch)
         }
-        rt.store64(link, rt.load64(s + 120))
+        rt.store64(link, slot.scratch)
     }
-    rt.zero(s, 128)
-    rt.store64(s + 88, rt.load64(r + 480))
-    rt.store64(r + 480, s)
-    rt.store64(r + 216, rt.load64(r + 216) - 1)
+    rt.zero(s, bytes[ReactorSlot])
+    let rr = rt.borrow_mut(Reactor, r)
+    slot.next = rr.free_head
+    rr.free_head = s
+    rr.live = rr.live - 1
 }
 
 @private_kernel
 pub fn hirsel_core_reactor_append(q: u64, s: u64) noalloc {
-    let last = rt.load64(q + 8)
+    let qv = rt.borrow_mut(ReactorQueue, q)
+    let slot = rt.borrow_mut(ReactorSlot, s)
+    let last = qv.tail
     if last == 0 {
-        rt.store64(q, s)
+        qv.head = s
     } else {
-        rt.store64(last + 88, s)
+        let prev = rt.borrow_mut(ReactorSlot, last)
+        prev.next = s
     }
-    rt.store64(s + 112, last)
-    rt.store64(s + 88, 0)
-    rt.store64(q + 8, s)
+    slot.previous = last
+    slot.next = 0
+    qv.tail = s
 }
 
 @private_kernel
 pub fn hirsel_core_reactor_unlink(q: u64, s: u64) noalloc {
-    let prev = rt.load64(s + 112)
-    let next = rt.load64(s + 88)
+    let qv = rt.borrow_mut(ReactorQueue, q)
+    let slot = rt.borrow_mut(ReactorSlot, s)
+    let prev = slot.previous
+    let next = slot.next
     if prev == 0 {
-        rt.store64(q, next)
+        qv.head = next
     } else {
-        rt.store64(prev + 88, next)
+        let prev_slot = rt.borrow_mut(ReactorSlot, prev)
+        prev_slot.next = next
     }
     if next == 0 {
-        rt.store64(q + 8, prev)
+        qv.tail = prev
     } else {
-        rt.store64(next + 112, prev)
+        let next_slot = rt.borrow_mut(ReactorSlot, next)
+        next_slot.previous = prev
     }
-    rt.store64(s + 112, 0)
-    rt.store64(s + 88, 0)
+    slot.previous = 0
+    slot.next = 0
 }
 
 @private_kernel
 pub fn hirsel_core_reactor_ready(r: u64, s: u64, result: u64) noalloc {
-    rt.store64(s + 64, 3)
-    rt.store64(s + 80, result)
-    hirsel_core_reactor_append(r + 232, s)
+    let slot = rt.borrow_mut(ReactorSlot, s)
+    slot.state = 3
+    slot.result = result
+    hirsel_core_reactor_append(r + rt.offset_of(Reactor, ready), s)
 }
 
 @private_kernel
@@ -229,7 +243,7 @@ pub fn hirsel_core_reactor_pin(r: u64, fd: u64, closing: u64) -> u64 noalloc {
     let mut rc = 0
     let mut s = watch_fd(r, fd, 0)
     while s != 0 {
-        if closing != 0 || rt.load64(s + 24) == 83 {
+        if closing != 0 || rt.borrow(ReactorSlot, s).action == 83 {
             rc = 0 - 16
         }
         s = watch_fd(r, fd, s)
@@ -237,20 +251,21 @@ pub fn hirsel_core_reactor_pin(r: u64, fd: u64, closing: u64) -> u64 noalloc {
     s = if closing == 0 {
         0
     } else {
-        rt.load64(r + 496)
+        rt.borrow(Reactor, r).live_renames
     }
     while s != 0 {
-        if rt.load64(s + 40) == fd {
+        let slot = rt.borrow(ReactorSlot, s)
+        if slot.length == fd {
             rc = 0 - 16
         }
-        s = rt.load64(s + 120)
+        s = slot.scratch
     }
     rc
 }
 
 @private_kernel
 pub fn hirsel_core_reactor_interest(s: u64) -> u64 noalloc {
-    let op = rt.load64(s + 24)
+    let op = rt.borrow(ReactorSlot, s).action
     if op == 2 {
         2
     } else if op == 4 {

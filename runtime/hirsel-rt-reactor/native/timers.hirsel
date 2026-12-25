@@ -1,34 +1,37 @@
 @private_kernel
 pub fn hirsel_core_reactor_now(r: u64) -> u64 noalloc {
-    let rc = c.hirsel_core_host_clock_gettime(1, r + 336)
+    let ts = r + rt.offset_of(Reactor, clock_scratch)
+    let rc = c.hirsel_core_host_clock_gettime(1, ts)
     if rc != 0 {
         rc
     } else {
-        rt.load64(r + 336) * 1000000000 + rt.load64(r + 344)
+        rt.load64(ts) * 1000000000 + rt.load64(ts + 8)
     }
 }
 
 // Each spoke is sorted by full absolute nanoseconds, including later revolutions.
 @private_kernel
 pub fn hirsel_core_reactor_spoke(r: u64, at: u64) -> u64 noalloc {
-    r + 512 + ((at >> 20) & 63) * 8
+    r + rt.offset_of(Reactor, timer_wheel) + ((at >> 20) & 63) * 8
 }
 
 @private_kernel
 pub fn hirsel_core_reactor_program(r: u64) -> u64 noalloc {
+    let wheel = r + rt.offset_of(Reactor, timer_wheel)
     let mut at = 0
     let mut i = 0
     while i < 64 {
-        let s = rt.load64(r + 512 + 8 * i)
+        let s = rt.load64(wheel + 8 * i)
         if s != 0 {
-            let due = rt.load64(s + 48)
+            let due = rt.borrow(ReactorSlot, s).auxiliary
             if at == 0 || due < at {
                 at = due
             }
         }
         i = i + 1
     }
-    if at == rt.load64(r + 504) {
+    let rr = rt.borrow_mut(Reactor, r)
+    if at == rr.armed_timerfd_ns {
         0
     } else {
         let mut seconds = 0
@@ -44,12 +47,13 @@ pub fn hirsel_core_reactor_program(r: u64) -> u64 noalloc {
                 }
             }
         }
-        rt.zero(r + 352, 16)
-        rt.store64(r + 368, seconds)
-        rt.store64(r + 376, nanos)
-        let rc = c.hirsel_core_host_timerfd_settime(rt.load64(r + 208), 1, r + 352, 0)
+        let spec = r + rt.offset_of(Reactor, timer_spec)
+        rt.zero(spec, 16)
+        rt.store64(spec + 16, seconds)
+        rt.store64(spec + 24, nanos)
+        let rc = c.hirsel_core_host_timerfd_settime(rr.timer_fd, 1, spec, 0)
         if rc == 0 {
-            rt.store64(r + 504, at)
+            rr.armed_timerfd_ns = at
         }
         rc
     }
@@ -57,11 +61,13 @@ pub fn hirsel_core_reactor_program(r: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_reactor_unschedule(s: u64) noalloc {
-    let link = rt.load64(s + 112)
-    let next = rt.load64(s + 88)
+    let slot = rt.borrow(ReactorSlot, s)
+    let link = slot.previous
+    let next = slot.next
     rt.store64(link, next)
     if next != 0 {
-        rt.store64(next + 112, link)
+        let next_slot = rt.borrow_mut(ReactorSlot, next)
+        next_slot.previous = link
     }
 }
 
@@ -82,23 +88,25 @@ pub fn hirsel_core_reactor_deadline(r: u64, token: u64, ns: u64) -> u64 noalloc 
             let mut link = hirsel_core_reactor_spoke(r, at)
             let mut walk = rt.load64(link)
             while walk != 0 {
-                if rt.load64(walk + 48) > at {
+                if rt.borrow(ReactorSlot, walk).auxiliary > at {
                     walk = 0
                 } else {
-                    link = walk + 88
+                    link = walk + rt.offset_of(ReactorSlot, next)
                     walk = rt.load64(link)
                 }
             }
             let next = rt.load64(link)
-            rt.store64(s + 48, at)
-            rt.store64(s + 64, 4)
-            rt.store64(s + 112, link)
-            rt.store64(s + 88, next)
+            let slot = rt.borrow_mut(ReactorSlot, s)
+            slot.auxiliary = at
+            slot.state = 4
+            slot.previous = link
+            slot.next = next
             if next != 0 {
-                rt.store64(next + 112, s + 88)
+                let next_slot = rt.borrow_mut(ReactorSlot, next)
+                next_slot.previous = s + rt.offset_of(ReactorSlot, next)
             }
             rt.store64(link, s)
-            let armed = rt.load64(r + 504)
+            let armed = rt.borrow(Reactor, r).armed_timerfd_ns
             let rc = if armed == 0 || at < armed {
                 hirsel_core_reactor_program(r)
             } else {
@@ -115,7 +123,8 @@ pub fn hirsel_core_reactor_deadline(r: u64, token: u64, ns: u64) -> u64 noalloc 
 
 @private_kernel
 pub fn hirsel_core_reactor_expire(r: u64) -> u64 noalloc {
-    let read = c.hirsel_core_host_read(rt.load64(r + 208), r + 288, 8)
+    let rr = rt.borrow_mut(Reactor, r)
+    let read = c.hirsel_core_host_read(rr.timer_fd, r + rt.offset_of(Reactor, timer_read), 8)
     let now = hirsel_core_reactor_now(r)
     if now >= 0xfffffffffffff001 {
         now
@@ -124,12 +133,13 @@ pub fn hirsel_core_reactor_expire(r: u64) -> u64 noalloc {
     } else if read != 8 {
         read
     } else {
+        let wheel = r + rt.offset_of(Reactor, timer_wheel)
         let mut i = 0
         while i < 64 {
-            let head = r + 512 + i * 8
+            let head = wheel + i * 8
             let mut s = rt.load64(head)
             while s != 0 {
-                if rt.load64(s + 48) > now {
+                if rt.borrow(ReactorSlot, s).auxiliary > now {
                     s = 0
                 } else {
                     hirsel_core_reactor_unschedule(s)
@@ -139,7 +149,7 @@ pub fn hirsel_core_reactor_expire(r: u64) -> u64 noalloc {
             }
             i = i + 1
         }
-        rt.store64(r + 504, 0)
+        rr.armed_timerfd_ns = 0
         hirsel_core_reactor_program(r)
     }
 }

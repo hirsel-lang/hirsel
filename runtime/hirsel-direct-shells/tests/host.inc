@@ -21,3 +21,4 @@ extern fn hirsel_core_exec_signal(ctx: u64, handle: u64, signal: u8, site: u64) 
 extern fn hirsel_core_exec_wait(ctx: u64, handle: u64, kind: u8, clock: u64, at: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_provide_net(ctx: u64, n: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_host_tls_connect(ctx: u64, net: u64, key: u64, name: u64, trust: u8, roots: u64, alpn: u64, chain: u64, secret: u64, protocol: u64, peer: u64, kind: u8, clock: u64, deadline: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_reactor_interrupt(r: u64, close: bool) -> u64 noalloc

@@ -14,17 +14,19 @@ pub fn hirsel_core_reactor_sqe(
     priority: u64,
     mode: u64,
 ) -> u64 noalloc {
-    let sq = rt.load64(r + 128)
-    let tail = sq + rt.load32(r + 44)
+    let rr = rt.borrow_mut(Reactor, r)
+    let sq = rr.sq_ring
+    let tail = sq + rt.u64(rr.sq_off_tail)
     let next = rt.atomic_load32(tail, Relaxed)
-    let head = rt.atomic_load32(sq + rt.load32(r + 40), Acquire)
-    if ((next - head) & 0xffffffff) >= rt.load32(r) {
+    let head = rt.atomic_load32(sq + rt.u64(rr.sq_off_head), Acquire)
+    let sq_entries = rt.u64(rr.sq_entries)
+    if ((next - head) & 0xffffffff) >= sq_entries {
         0 - 11
-    } else if rt.load64(r + 168) >= rt.load32(r) {
+    } else if rr.submitted >= sq_entries {
         0 - 11
     } else {
-        let i = next & rt.load32(sq + rt.load32(r + 48))
-        let entry = rt.load64(r + 144) + i * 64
+        let i = next & rt.load32(sq + rt.u64(rr.sq_off_ring_mask))
+        let entry = rr.sqes + i * 64
         rt.zero(entry, 64)
         rt.store8(entry, op)
         rt.store8(entry + 1, mode)
@@ -36,8 +38,8 @@ pub fn hirsel_core_reactor_sqe(
         rt.store32(entry + 28, flags)
         rt.store64(entry + 32, token)
         rt.store16(entry + 40, index)
-        rt.store32(sq + rt.load32(r + 64) + i * 4, i)
-        rt.store64(r + 168, rt.load64(r + 168) + 1)
+        rt.store32(sq + rt.u64(rr.sq_off_array) + i * 4, i)
+        rr.submitted = rr.submitted + 1
         rt.atomic_store32(tail, next + 1, Release)
         0
     }
@@ -45,28 +47,29 @@ pub fn hirsel_core_reactor_sqe(
 
 @private_kernel
 pub fn hirsel_core_reactor_cqe(r: u64, out: u64) -> u64 noalloc {
-    let sq = rt.load64(r + 128)
-    let cq = rt.load64(r + 136)
-    let head = cq + rt.load32(r + 80)
+    let rr = rt.borrow_mut(Reactor, r)
+    let sq = rr.sq_ring
+    let cq = rr.cq_ring
+    let head = cq + rt.u64(rr.cq_off_head)
     let next = rt.atomic_load32(head, Relaxed)
-    let tail = rt.atomic_load32(cq + rt.load32(r + 84), Acquire)
-    if rt.atomic_load32(sq + rt.load32(r + 60), Acquire) != 0 {
+    let tail = rt.atomic_load32(cq + rt.u64(rr.cq_off_tail), Acquire)
+    if rt.atomic_load32(sq + rt.u64(rr.sq_off_dropped), Acquire) != 0 {
         0 - 75
-    } else if rt.atomic_load32(cq + rt.load32(r + 96), Acquire) != 0 {
+    } else if rt.atomic_load32(cq + rt.u64(rr.cq_off_overflow), Acquire) != 0 {
         0 - 75
     } else if next == tail {
         0
     } else {
-        let index = next & rt.load32(cq + rt.load32(r + 88))
-        rt.copy(out, cq + rt.load32(r + 100) + index * 16, 16)
+        let index = next & rt.load32(cq + rt.u64(rr.cq_off_ring_mask))
+        rt.copy(out, cq + rt.u64(rr.cq_off_cqes) + index * 16, 16)
         rt.atomic_store32(head, next + 1, Release)
         let mut rc = 1
         if (rt.load64(out) & 0x4000000000000000) == 0 {
             if (rt.load32(out + 12) & 2) == 0 {
-                if rt.load64(r + 168) == 0 {
+                if rr.submitted == 0 {
                     rc = 0 - 71
                 } else {
-                    rt.store64(r + 168, rt.load64(r + 168) - 1)
+                    rr.submitted = rr.submitted - 1
                 }
             }
         }
@@ -76,12 +79,13 @@ pub fn hirsel_core_reactor_cqe(r: u64, out: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_reactor_flush(r: u64, block: u64) -> u64 noalloc {
-    let sq = rt.load64(r + 128)
+    let rr = rt.borrow(Reactor, r)
+    let sq = rr.sq_ring
     let mut again = 1
     let mut rc = 0
     while again != 0 {
-        let head = rt.atomic_load32(sq + rt.load32(r + 40), Acquire)
-        let tail = rt.atomic_load32(sq + rt.load32(r + 44), Relaxed)
+        let head = rt.atomic_load32(sq + rt.u64(rr.sq_off_head), Acquire)
+        let tail = rt.atomic_load32(sq + rt.u64(rr.sq_off_tail), Relaxed)
         let n = (tail - head) & 0xffffffff
         again = 0
         if n != 0 {
@@ -110,8 +114,9 @@ pub fn hirsel_core_reactor_flush(r: u64, block: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_reactor_probe(r: u64, scratch: u64) -> u64 noalloc {
+    let rr = rt.borrow_mut(Reactor, r)
     rt.zero(scratch, 2064)
-    let mut rc = c.hirsel_core_host_io_uring_register(rt.load64(r + 120), 8, scratch, 256)
+    let mut rc = c.hirsel_core_host_io_uring_register(rr.ring_fd, 8, scratch, 256)
     if rc == 0 {
         let mut i = 0
         let mut ops = 0
@@ -124,11 +129,11 @@ pub fn hirsel_core_reactor_probe(r: u64, scratch: u64) -> u64 noalloc {
             }
             i = i + 1
         }
-        rt.store64(r + 448, ops)
+        rr.ring_ops = ops
         if (ops & 0x4040) != 0x4040 {
             rc = 0 - 95
         }
-        if (rt.load32(r + 20) & 2) == 0 {
+        if (rt.u64(rr.ring_features) & 2) == 0 {
             rc = 0 - 95
         }
     }

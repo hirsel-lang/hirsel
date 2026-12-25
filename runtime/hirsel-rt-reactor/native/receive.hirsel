@@ -1,22 +1,23 @@
 // Keep loan flags separate from the ring. Entry zero overlaps the shared tail.
 @private_kernel
 pub fn hirsel_core_reactor_give(r: u64, id: u64) -> u64 noalloc {
-    let ring = rt.load64(r + 384)
-    let count = rt.load64(r + 400)
-    let loans = rt.load64(r + 416)
+    let rr = rt.borrow_mut(Reactor, r)
+    let ring = rr.pool_ring
+    let count = rr.pool_count
+    let loans = rr.pool_loans
     if id >= count {
         0 - 22
     } else if rt.load8(loans + id) == 0 {
         0 - 114
     } else {
-        let stride = rt.load64(r + 408)
+        let stride = rr.pool_stride
         let tail = rt.atomic_load16(ring + 14, Relaxed)
         let entry = ring + (tail & (count - 1)) * 16
-        rt.store64(entry, rt.load64(r + 392) + stride * id)
+        rt.store64(entry, rr.pool_data + stride * id)
         rt.store32(entry + 8, stride)
         rt.store16(entry + 12, id)
         rt.store8(loans + id, 0)
-        rt.store64(r + 424, rt.load64(r + 424) - 1)
+        rr.pool_out = rr.pool_out - 1
         rt.atomic_store16(ring + 14, tail + 1, Release)
         0
     }
@@ -31,12 +32,13 @@ pub fn hirsel_core_reactor_pool(
     stride: u64,
     loans: u64,
 ) -> u64 noalloc {
+    let rr = rt.borrow_mut(Reactor, r)
     let mut rc = 0
-    if rt.load64(r + 192) != 0 {
+    if rr.stopping != 0 {
         rc = 0 - 108
-    } else if rt.load64(r + 176) != 1 {
+    } else if rr.backend != 1 {
         rc = 0 - 95
-    } else if rt.load64(r + 384) != 0 {
+    } else if rr.pool_ring != 0 {
         rc = 0 - 16
     } else if count == 0 {
         rc = 0 - 22
@@ -53,17 +55,18 @@ pub fn hirsel_core_reactor_pool(
         rc = 0 - 22
     } else {
         rt.zero(ring, count * 16)
-        rt.zero(r + 256, 40)
-        rt.store64(r + 256, ring)
-        rt.store32(r + 264, count)
-        rc = c.hirsel_core_host_io_uring_register(rt.load64(r + 120), 22, r + 256, 1)
+        let reg = rt.stack_alloc(40, 8)
+        rt.zero(reg, 40)
+        rt.store64(reg, ring)
+        rt.store32(reg + 8, count)
+        rc = c.hirsel_core_host_io_uring_register(rr.ring_fd, 22, reg, 1)
         if rc == 0 {
-            rt.store64(r + 384, ring)
-            rt.store64(r + 392, data)
-            rt.store64(r + 400, count)
-            rt.store64(r + 408, stride)
-            rt.store64(r + 416, loans)
-            rt.store64(r + 424, count)
+            rr.pool_ring = ring
+            rr.pool_data = data
+            rr.pool_count = count
+            rr.pool_stride = stride
+            rr.pool_loans = loans
+            rr.pool_out = count
             let mut i = 0
             while i < count {
                 rt.store8(loans + i, 1)
@@ -77,30 +80,21 @@ pub fn hirsel_core_reactor_pool(
 
 @private_kernel
 pub fn hirsel_core_reactor_resume(r: u64) -> u64 noalloc {
+    let rr = rt.borrow(Reactor, r)
+    let wait_q = r + rt.offset_of(Reactor, wait_queue)
     let mut rc = 0
-    let mut s = rt.load64(r + 432)
-    let mut room = rt.load64(r + 400) - rt.load64(r + 424)
+    let mut s = rt.load64(wait_q)
+    let mut room = rr.pool_count - rr.pool_out
     while s != 0 {
         if room == 0 {
             s = 0
         } else {
-            rc = hirsel_core_reactor_sqe(
-                r,
-                27,
-                rt.load64(s + 16),
-                0,
-                0,
-                0,
-                0,
-                rt.load64(s),
-                0,
-                2,
-                32,
-            )
+            let slot = rt.borrow_mut(ReactorSlot, s)
+            rc = hirsel_core_reactor_sqe(r, 27, slot.fd, 0, 0, 0, 0, slot.id, 0, 2, 32)
             if rc == 0 {
-                hirsel_core_reactor_unlink(r + 432, s)
-                rt.store64(s + 64, 2)
-                s = rt.load64(r + 432)
+                hirsel_core_reactor_unlink(wait_q, s)
+                slot.state = 2
+                s = rt.load64(wait_q)
                 room = room - 1
             } else {
                 s = 0
@@ -118,27 +112,29 @@ pub fn hirsel_core_reactor_arrival(
     flags: u64,
     out: u64,
 ) -> u64 noalloc {
+    let rr = rt.borrow_mut(Reactor, r)
+    let slot = rt.borrow_mut(ReactorSlot, s)
     let mut addr = 0
     let mut rc = 1
     if (flags & 1) != 0 {
         let id = flags >> 16
-        let loans = rt.load64(r + 416)
-        if id >= rt.load64(r + 400) {
+        let loans = rr.pool_loans
+        if id >= rr.pool_count {
             rc = 0 - 71
         } else if rt.load8(loans + id) != 0 {
             rc = 0 - 71
-        } else if result > rt.load64(r + 408) {
+        } else if result > rr.pool_stride {
             rc = 0 - 71
         } else {
-            addr = rt.load64(r + 392) + rt.load64(r + 408) * id
+            addr = rr.pool_data + rr.pool_stride * id
             rt.store8(loans + id, 1)
-            rt.store64(r + 424, rt.load64(r + 424) + 1)
+            rr.pool_out = rr.pool_out + 1
         }
     } else if result == (0 - 105) {
         if (flags & 2) == 0 {
-            if rt.load64(s + 72) == 0 {
-                rt.store64(s + 64, 5)
-                hirsel_core_reactor_append(r + 432, s)
+            if slot.cancel == 0 {
+                slot.state = 5
+                hirsel_core_reactor_append(r + rt.offset_of(Reactor, wait_queue), s)
                 rc = 0
             }
         }
@@ -149,7 +145,7 @@ pub fn hirsel_core_reactor_arrival(
     }
     if rc == 1 {
         let terminal = if result == (0 - 105) {
-            if rt.load64(s + 72) != 0 {
+            if slot.cancel != 0 {
                 0 - 125
             } else {
                 result
@@ -157,7 +153,7 @@ pub fn hirsel_core_reactor_arrival(
         } else {
             result
         }
-        hirsel_core_reactor_emit(out, rt.load64(s + 8), terminal, 0, flags, addr)
+        hirsel_core_reactor_emit(out, slot.token, terminal, 0, flags, addr)
         if (flags & 2) == 0 {
             hirsel_core_reactor_free(r, s)
         }

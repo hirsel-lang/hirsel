@@ -22,7 +22,7 @@ fn change64(q: u64, ident: u64, filter: u64, flags: u64, notes: u64, data: u64) 
 
 @private_kernel
 pub fn hirsel_core_reactor_bytes(n: u64) -> u64 noalloc {
-    if n == 0 || n > 2097152 { 0 } else { 1024 + n * 160 }
+    if n == 0 || n > 2097152 { 0 } else { bytes[Reactor] + n * 160 }
 }
 
 @private_kernel
@@ -37,10 +37,11 @@ pub fn hirsel_core_reactor_plan(r: u64, n: u64, mode: u64, quantum: u64, budget:
             let rc = change64(q, 0, 0xfff6, 33, 0, 0)
             if rc == 0 {
                 rt.zero(r, size)
-                rt.store64(r + 176, 2)
-                rt.store64(r + 184, n)
-                rt.store64(r + 200, q)
-                rt.store64(r + 248, quantum)
+                let rr = rt.borrow_mut(Reactor, r)
+                rr.backend = 2
+                rr.capacity = n
+                rr.queue = q
+                rr.quantum = quantum
             } else {
                 let closed = hirsel_core_host_close(q)
             }
@@ -55,7 +56,7 @@ pub fn hirsel_core_reactor_init(r: u64, n: u64, mode: u64, quantum: u64) -> u64 
 }
 
 @private_kernel
-pub fn hirsel_core_reactor_waker(r: u64) -> u64 noalloc { rt.load64(r + 200) }
+pub fn hirsel_core_reactor_waker(r: u64) -> u64 noalloc { rt.borrow(Reactor, r).queue }
 
 @private_kernel
 pub fn hirsel_core_reactor_wake(fd: u64, scratch: u64) -> u64 noalloc {
@@ -81,7 +82,8 @@ pub fn hirsel_core_reactor_deadline(r: u64, token: u64, ns: u64) -> u64 noalloc 
             hirsel_core_reactor_ready(r, s, 0)
             0
         } else {
-            rt.store64(s + 48, ns - now)
+            let slot = rt.borrow_mut(ReactorSlot, s)
+            slot.auxiliary = ns - now
             let rc = hirsel_core_reactor_arm(r, s)
             if rc != 0 { hirsel_core_reactor_free(r, s) }
             rc
@@ -93,7 +95,7 @@ pub fn hirsel_core_reactor_deadline(r: u64, token: u64, ns: u64) -> u64 noalloc 
 // slots onto the ready list before a short output buffer can interrupt it.
 @private_kernel
 fn filter_for(s: u64) -> u64 noalloc {
-    let op = rt.load64(s + 24)
+    let op = rt.borrow(ReactorSlot, s).action
     if op == 10 { 0xfff9 }
     else if op == 12 { 0xfff6 }
     else if op == 13 { 0xfffa }
@@ -104,12 +106,13 @@ fn filter_for(s: u64) -> u64 noalloc {
 
 @private_kernel
 fn matching(s: u64, ident: u64, filter: u64) -> bool noalloc {
-    rt.load64(s + 64) == 1 && rt.load64(s + 16) == ident && filter_for(s) == filter
+    let slot = rt.borrow(ReactorSlot, s)
+    slot.state == 1 && slot.fd == ident && filter_for(s) == filter
 }
 
 @private_kernel
 fn other_waiter(r: u64, s: u64) -> bool noalloc {
-    let fd = rt.load64(s + 16)
+    let fd = rt.borrow(ReactorSlot, s).fd
     let mut at = watch_fd(r, fd, 0)
     while at != 0 && (at == s || !matching(at, fd, filter_for(s))) { at = watch_fd(r, fd, at) }
     at != 0
@@ -117,21 +120,23 @@ fn other_waiter(r: u64, s: u64) -> bool noalloc {
 
 @private_kernel
 pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
+    let rr = rt.borrow_mut(Reactor, r)
+    let slot = rt.borrow_mut(ReactorSlot, s)
     let filter = filter_for(s)
-    let ident = rt.load64(s + 16)
-    let q = rt.load64(r + 200)
+    let ident = slot.fd
+    let q = rr.queue
     let rc = if filter == 0xfff6 {
         if ident != q { 0 - 22 } else { 0 }
     } else if other_waiter(r, s) { 0 }
     else {
         let notes = if filter == 0xfffb { 0x80000000 } else if filter == 0xfff9 { 0x24 } else { 0 }
-        let data = if filter == 0xfff9 { rt.load64(s + 48) } else { 0 }
+        let data = if filter == 0xfff9 { slot.auxiliary } else { 0 }
         change64(q, ident, filter, 17, notes, data)
     }
     if rc == 0 {
-        rt.store64(s + 64, 1)
-        if filter == 0xfff6 && rt.load64(r + 256) != 0 {
-            rt.store64(r + 256, 0)
+        slot.state = 1
+        if filter == 0xfff6 && rr.darwin_user_wake != 0 {
+            rr.darwin_user_wake = 0
             hirsel_core_reactor_ready(r, s, 1)
         }
     }
@@ -140,31 +145,33 @@ pub fn hirsel_core_reactor_arm(r: u64, s: u64) -> u64 noalloc {
 
 @private_kernel
 pub fn hirsel_core_reactor_cancel(r: u64, token: u64) -> u64 noalloc {
-    let s = hirsel_core_reactor_find(r, token)
+    let s = reactor_find_token(r, token)
     if token == 0 { 0 - 22 }
     else if s == 0 { 0 - 2 }
-    else if rt.load64(s + 72) != 0 { 0 - 37 }
+    else if rt.borrow(ReactorSlot, s).cancel != 0 { 0 - 37 }
     else {
+        let slot = rt.borrow_mut(ReactorSlot, s)
         let mut rc = 0
-        if rt.load64(s + 64) == 3 {
-            rt.store64(s + 80, 0 - 89)
+        if slot.state == 3 {
+            slot.result = 0 - 89
         } else {
             let f = filter_for(s)
             if f != 0xfff6 && !other_waiter(r, s) {
-                rc = change64(rt.load64(r + 200), rt.load64(s + 16), f, 2, 0, 0)
+                rc = change64(rt.borrow(Reactor, r).queue, slot.fd, f, 2, 0, 0)
                 if rc == 0 - 2 { rc = 0 }
             }
             if rc == 0 { hirsel_core_reactor_ready(r, s, 0 - 89) }
         }
-        if rc == 0 { rt.store64(s + 72, 1) }
+        if rc == 0 { slot.cancel = 1 }
         rc
     }
 }
 
 @private_kernel
 fn deliver64(r: u64, e: u64) noalloc {
+    let rr = rt.borrow_mut(Reactor, r)
     let f = rt.load16(e + 8)
-    let ident = if f == 0xfff6 { rt.load64(r + 200) } else { rt.load64(e) }
+    let ident = if f == 0xfff6 { rr.queue } else { rt.load64(e) }
     let value = if (rt.load16(e + 10) & 0x4000) != 0 { 0 - rt.load64(e + 16) }
         else if f == 0xfff9 { 0 }
         else if f == 0xfffa { rt.load64(e + 16) }
@@ -179,18 +186,19 @@ fn deliver64(r: u64, e: u64) noalloc {
         }
         s = watch_fd(r, ident, s)
     }
-    if !consumed && f == 0xfff6 { rt.store64(r + 256, 1) }
+    if !consumed && f == 0xfff6 { rr.darwin_user_wake = 1 }
 }
 
 @private_kernel
 pub fn hirsel_core_reactor_turn(r: u64, out: u64, limit: u64, block: u64) -> u64 noalloc {
+    let rr = rt.borrow(Reactor, r)
     if limit == 0 || block > 1 { 0 - 22 }
-    else if rt.load64(r + 192) == 2 { 0 - 9 }
+    else if rr.stopping == 2 { 0 - 9 }
     else {
         let mut n = hirsel_core_reactor_dispatch(r, out, limit)
-        if n == 0 && rt.load64(r + 192) == 0 {
+        if n == 0 && rr.stopping == 0 {
             let buf = rt.stack_alloc(3072, 8)
-            let q = rt.load64(r + 200)
+            let q = rr.queue
             let count = status(c.kevent64(rt.i32(q), 0, 0i32, buf, 64i32, rt.u32(1 - block), 0))
             if count <= 64 {
                 let mut i = 0
@@ -206,31 +214,34 @@ pub fn hirsel_core_reactor_turn(r: u64, out: u64, limit: u64, block: u64) -> u64
 }
 
 @private_kernel
-pub fn hirsel_core_reactor_pending(r: u64) -> u64 noalloc { rt.load64(r + 216) }
+pub fn hirsel_core_reactor_pending(r: u64) -> u64 noalloc { rt.borrow(Reactor, r).live }
 
 @private_kernel
 pub fn hirsel_core_reactor_stop(r: u64) -> u64 noalloc {
-    if rt.load64(r + 192) != 0 { 0 - 37 }
+    let rr = rt.borrow_mut(Reactor, r)
+    if rr.stopping != 0 { 0 - 37 }
     else {
-        let mut s = r + 1024
-        let end = s + rt.load64(r + 488) * 128
+        let mut s = r + bytes[Reactor]
+        let end = s + rr.slots_used * bytes[ReactorSlot]
         let mut rc = 0
         while s < end && rc == 0 {
-            if rt.load64(s) != 0 && rt.load64(s + 72) == 0 {
-                rc = hirsel_core_reactor_cancel(r, rt.load64(s + 8))
+            let slot = rt.borrow(ReactorSlot, s)
+            if slot.id != 0 && slot.cancel == 0 {
+                rc = hirsel_core_reactor_cancel(r, slot.token)
             }
-            s = s + 128
+            s = s + bytes[ReactorSlot]
         }
-        if rc == 0 { rt.store64(r + 192, 1) }
+        if rc == 0 { rr.stopping = 1 }
         rc
     }
 }
 
 @private_kernel
 pub fn hirsel_core_reactor_destroy(r: u64) -> u64 noalloc {
-    if rt.load64(r + 192) != 1 || hirsel_core_reactor_pending(r) != 0 { 0 - 16 }
+    let rr = rt.borrow_mut(Reactor, r)
+    if rr.stopping != 1 || hirsel_core_reactor_pending(r) != 0 { 0 - 16 }
     else {
-        rt.store64(r + 192, 2)
-        hirsel_core_host_close(rt.load64(r + 200))
+        rr.stopping = 2
+        hirsel_core_host_close(rr.queue)
     }
 }
