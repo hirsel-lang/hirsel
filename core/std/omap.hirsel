@@ -58,13 +58,25 @@ pub type Bound[
     K: ordered + shareable + send,
 ]: shareable + send = Unbounded | Included(K) | Excluded(K)
 
+const INLINE_DEPTH: u64 = 8
+
 type Frame[K: ordered + shareable + send, V: shareable + send]: shareable + send {
     node: Arc[Node[K, V]],
     position: u64
 }
 
+type CursorPath[K: ordered + shareable + send, V: shareable + send]: send {
+    nodes: Inline[Option[Arc[Node[K, V]]], 8],
+    positions: Inline[u64, 8],
+    spill: List[Frame[K, V]],
+    len: u64
+}
+
 pub opaque type Cursor[K: ordered + shareable + send, V: shareable + send]: send {
-    path: List[Frame[K, V]],
+    leaf: Option[Arc[Node[K, V]]],
+    leaf_pos: u64,
+    leaf_len: u64,
+    path: CursorPath[K, V],
     stop: Bound[K],
     reverse: bool
 }
@@ -1571,57 +1583,161 @@ fn endpoint[K: ordered + shareable + send, V: shareable + send](
     }
 }
 
-/// An Arc-owned cursor over exactly the requested interval. Reserve one frame
-/// per level once. O(height) storage, O(log n) seek, no row materialization.
+fn empty_path[K: ordered + shareable + send, V: shareable + send](
+    ancestors: u64,
+) -> CursorPath[K, V] {
+    let spill: List[Frame[K, V]] = if ancestors > INLINE_DEPTH {
+        list.with_capacity(ancestors - INLINE_DEPTH)
+    } else {
+        list.new()
+    }
+    CursorPath(
+        nodes: [None, None, None, None, None, None, None, None],
+        positions: [0; 8],
+        spill: take spill,
+        len: 0,
+    )
+}
+
+fn path_push[K: ordered + shareable + send, V: shareable + send](
+    mut p: CursorPath[K, V],
+    take n: Arc[Node[K, V]],
+    position: u64,
+) {
+    let at = p.len
+    if at < INLINE_DEPTH {
+        p.nodes[at] = Some(take n)
+        p.positions[at] = position
+    } else {
+        list.push(mut p.spill, Frame(node: take n, position))
+    }
+    p.len = at + 1
+}
+
+fn path_pop[K: ordered + shareable + send, V: shareable + send](mut p: CursorPath[K, V]) noalloc {
+    let at = p.len - 1
+    p.len = at
+    if at < INLINE_DEPTH {
+        p.nodes[at] = None
+        p.positions[at] = 0
+    } else {
+        let _ = list.pop(mut p.spill)
+    }
+}
+
+fn path_top_node[K: ordered + shareable + send, V: shareable + send](
+    p: CursorPath[K, V],
+) -> View[Arc[Node[K, V]]] in p noalloc {
+    let at = p.len - 1
+    if at < INLINE_DEPTH {
+        match view p.nodes[at] {
+            Some(n) => n,
+            None => fail("omap: empty inline cursor frame"),
+        }
+    } else {
+        view p.spill[at - INLINE_DEPTH].node
+    }
+}
+
+fn path_top_pos[K: ordered + shareable + send, V: shareable + send](
+    p: CursorPath[K, V],
+) -> u64 noalloc {
+    let at = p.len - 1
+    if at < INLINE_DEPTH {
+        p.positions[at]
+    } else {
+        p.spill[at - INLINE_DEPTH].position
+    }
+}
+
+fn path_set_top_pos[K: ordered + shareable + send, V: shareable + send](
+    mut p: CursorPath[K, V],
+    pos: u64,
+) noalloc {
+    let at = p.len - 1
+    if at < INLINE_DEPTH {
+        p.positions[at] = pos
+    } else {
+        p.spill[at - INLINE_DEPTH].position = pos
+    }
+}
+
+/// An Arc-owned cursor over exactly the requested interval. Up to 9 levels (leaf
+/// plus 8 inline ancestors) stay stack-allocated with zero heap allocation; deeper
+/// trees reserve the spill once.
 pub fn range[K: ordered + shareable + send, V: shareable + send](
     m: OMap[K, V],
     lo: Bound[K],
     take hi: Bound[K],
 ) -> Cursor[K, V] {
-    let mut path: List[Frame[K, V]] = list.with_capacity(
-        match m.head {
-            Some(n) => n.depth + 1,
-            None => 0
-        },
+    let ancestors = match m.head {
+        Some(n) => n.depth,
+        None => 0
+    }
+    let path: CursorPath[K, V] = empty_path(ancestors)
+    let mut cur = Cursor(
+        leaf: None,
+        leaf_pos: 0,
+        leaf_len: 0,
+        path: take path,
+        stop: take hi,
+        reverse: false,
     )
     if let Some(n) = m.head {
-        seek(n, lo, mut path)
+        seek_into(n, lo, mut cur)
     }
-    Cursor(path: take path, stop: take hi, reverse: false)
+    take cur
 }
 
-fn seek[K: ordered + shareable + send, V: shareable + send](
-    n: Arc[Node[K, V]],
+fn seek_into[K: ordered + shareable + send, V: shareable + send](
+    start: Arc[Node[K, V]],
     lo: Bound[K],
-    mut path: List[Frame[K, V]],
+    mut cur: Cursor[K, V],
 ) {
-    let i = if n.depth == 0 {
-        match lo {
+    let mut node = arc.share(start)
+    while node.depth > 0 {
+        let i = match lo {
             Unbounded => 0u64,
-            Included(k) => {
-                let (j, _) = leaf_find(n.rows, k)
+            Included(k) => child_index(node, k),
+            Excluded(k) => child_index(node, k)
+        }
+        let child = arc.share(node.kids[i])
+        path_push(mut cur.path, take node, i)
+        node = take child
+    }
+    let pos = match lo {
+        Unbounded => 0u64,
+        Included(k) => {
+            let (j, _) = leaf_find(node.rows, k)
+            j
+        },
+        Excluded(k) => {
+            let (j, hit) = leaf_find(node.rows, k)
+            if hit {
+                j + 1
+            } else {
                 j
-            },
-            Excluded(k) => {
-                let (j, hit) = leaf_find(n.rows, k)
-                if hit {
-                    j + 1
-                } else {
-                    j
-                }
-            },
-        }
-    } else {
-        match lo {
-            Unbounded => 0u64,
-            Included(k) => child_index(n, k),
-            Excluded(k) => child_index(n, k)
-        }
+            }
+        },
     }
-    list.push(mut path, Frame(node: arc.share(n), position: i))
-    if n.depth > 0 {
-        seek(n.kids[i], lo, mut path)
+    cur.leaf_len = list.len(node.rows)
+    cur.leaf_pos = pos
+    cur.leaf = Some(take node)
+}
+
+fn seek_leftmost[K: ordered + shareable + send, V: shareable + send](
+    take start: Arc[Node[K, V]],
+    mut cur: Cursor[K, V],
+) {
+    let mut node = take start
+    while node.depth > 0 {
+        let child = arc.share(node.kids[0])
+        path_push(mut cur.path, take node, 0)
+        node = take child
     }
+    cur.leaf_len = list.len(node.rows)
+    cur.leaf_pos = 0
+    cur.leaf = Some(take node)
 }
 
 fn within_upper[K: ordered + shareable + send](hi: Bound[K], k: K) -> bool noalloc {
@@ -1632,25 +1748,25 @@ fn within_upper[K: ordered + shareable + send](hi: Bound[K], k: K) -> bool noall
     }
 }
 
-// Pop exhausted leaves/ancestors and descend the next subtree.
-// The original seek reserved the maximum path length, so these pushes fit.
-fn ready[K: ordered + shareable + send, V: shareable + send](mut path: List[Frame[K, V]]) -> bool {
-    while list.len(path) > 0 {
-        let at = list.len(path) - 1
-        if path[at].position < list.len(path[at].node.rows) {
-            return true
-        }
-        let _ = list.pop(mut path)
-        if list.len(path) == 0 {
-            return false
-        }
-        let p = list.len(path) - 1
-        path[p].position += 1
-        if path[p].position < list.len(path[p].node.kids) {
-            let child = arc.share(path[p].node.kids[path[p].position])
-            seek(child, Unbounded, mut path)
+// Pop exhausted ancestors and descend to the next leaf.
+// The original seek reserved any spill slots needed, so these pushes fit.
+fn advance_leaf[K: ordered + shareable + send, V: shareable + send](mut c: Cursor[K, V]) -> bool {
+    while c.path.len > 0 {
+        let next_pos = path_top_pos(c.path) + 1
+        if next_pos < list.len(path_top_node(c.path).kids) {
+            path_set_top_pos(mut c.path, next_pos)
+            let child = arc.share(path_top_node(c.path).kids[next_pos])
+            seek_leftmost(take child, mut c)
+            if c.leaf_pos < c.leaf_len {
+                return true
+            }
+        } else {
+            path_pop(mut c.path)
         }
     }
+    c.leaf = None
+    c.leaf_pos = 0
+    c.leaf_len = 0
     false
 }
 
@@ -1662,19 +1778,25 @@ pub fn next[K: ordered + shareable + send, V: shareable + send](
     if c.reverse {
         return previous(mut c)
     }
-    if !ready(mut c.path) {
-        return None
+    if c.leaf_pos >= c.leaf_len {
+        if !advance_leaf(mut c) {
+            return None
+        }
     }
-    let at = list.len(c.path) - 1
-    let frame = view c.path[at]
-    let row = view frame.node.rows[frame.position]
-    if !within_upper(c.stop, row.key) {
-        return None
+    let pos = c.leaf_pos
+    let pair = {
+        let Some(node) = view c.leaf else {
+            return None
+        }
+        let row = view node.rows[pos]
+        if !within_upper(c.stop, row.key) {
+            return None
+        }
+        let key: K = clone(row.key)
+        let value: V = clone(row.value)
+        (take key, take value)
     }
-    let key: K = clone(row.key)
-    let value: V = clone(row.value)
-    let pair = (take key, take value)
-    c.path[at].position += 1
+    c.leaf_pos = pos + 1
     Some(take pair)
 }
 
@@ -1766,70 +1888,103 @@ pub fn range_reverse[K: ordered + shareable + send, V: shareable + send](
     take lo: Bound[K],
     hi: Bound[K],
 ) -> Cursor[K, V] {
-    let mut path: List[Frame[K, V]] = list.with_capacity(
-        match m.head {
-            Some(n) => n.depth + 1,
-            None => 0
-        },
+    let ancestors = match m.head {
+        Some(n) => n.depth,
+        None => 0
+    }
+    let path: CursorPath[K, V] = empty_path(ancestors)
+    let mut cur = Cursor(
+        leaf: None,
+        leaf_pos: 0,
+        leaf_len: 0,
+        path: take path,
+        stop: take lo,
+        reverse: true,
     )
     if let Some(n) = m.head {
-        seek_reverse(n, hi, mut path)
+        seek_reverse_into(n, hi, mut cur)
     }
-    Cursor(path: take path, stop: take lo, reverse: true)
+    take cur
 }
 
-fn seek_reverse[K: ordered + shareable + send, V: shareable + send](
-    n: Arc[Node[K, V]],
+fn seek_reverse_into[K: ordered + shareable + send, V: shareable + send](
+    start: Arc[Node[K, V]],
     hi: Bound[K],
-    mut path: List[Frame[K, V]],
+    mut cur: Cursor[K, V],
 ) {
-    if n.depth == 0 {
-        let position = match hi {
-            Unbounded => list.len(n.rows),
-            Included(k) => leaf_rank(n.rows, k, true),
-            Excluded(k) => leaf_rank(n.rows, k, false)
+    let mut node = arc.share(start)
+    while node.depth > 0 {
+        let child_idx = match hi {
+            Unbounded => list.len(node.kids) - 1,
+            Included(k) => child_index(node, k),
+            Excluded(k) => child_index(node, k)
         }
-        list.push(mut path, Frame(node: arc.share(n), position))
-    } else {
-        let child = match hi {
-            Unbounded => list.len(n.kids) - 1,
-            Included(k) => child_index(n, k),
-            Excluded(k) => child_index(n, k)
-        }
-        list.push(mut path, Frame(node: arc.share(n), position: child))
-        seek_reverse(n.kids[child], hi, mut path)
+        let child = arc.share(node.kids[child_idx])
+        path_push(mut cur.path, take node, child_idx)
+        node = take child
     }
+    let position = match hi {
+        Unbounded => list.len(node.rows),
+        Included(k) => leaf_rank(node.rows, k, true),
+        Excluded(k) => leaf_rank(node.rows, k, false)
+    }
+    cur.leaf_len = list.len(node.rows)
+    cur.leaf_pos = position
+    cur.leaf = Some(take node)
 }
 
-// A leaf's position counts candidates, and a branch's position counts children to its left.
-fn ready_reverse[K: ordered + shareable + send, V: shareable + send](
-    mut path: List[Frame[K, V]],
-) -> bool {
-    while list.len(path) > 0 {
-        let at = list.len(path) - 1
-        if path[at].position == 0 {
-            let _ = list.pop(mut path)
-        } else if path[at].node.depth == 0 {
-            return true
+fn seek_rightmost[K: ordered + shareable + send, V: shareable + send](
+    take start: Arc[Node[K, V]],
+    mut cur: Cursor[K, V],
+) {
+    let mut node = take start
+    while node.depth > 0 {
+        let last = list.len(node.kids) - 1
+        let child = arc.share(node.kids[last])
+        path_push(mut cur.path, take node, last)
+        node = take child
+    }
+    let len = list.len(node.rows)
+    cur.leaf_len = len
+    cur.leaf_pos = len
+    cur.leaf = Some(take node)
+}
+
+fn retreat_leaf[K: ordered + shareable + send, V: shareable + send](mut c: Cursor[K, V]) -> bool {
+    while c.path.len > 0 {
+        let pos = path_top_pos(c.path)
+        if pos > 0 {
+            let next_pos = pos - 1
+            path_set_top_pos(mut c.path, next_pos)
+            let child = arc.share(path_top_node(c.path).kids[next_pos])
+            seek_rightmost(take child, mut c)
+            if c.leaf_pos > 0 {
+                return true
+            }
         } else {
-            path[at].position -= 1
-            let child = arc.share(path[at].node.kids[path[at].position])
-            seek_reverse(child, Unbounded, mut path)
+            path_pop(mut c.path)
         }
     }
+    c.leaf = None
+    c.leaf_pos = 0
+    c.leaf_len = 0
     false
 }
 
 fn previous[K: ordered + shareable + send, V: shareable + send](
     mut c: Cursor[K, V],
 ) -> Option[(K, V)] {
-    if !ready_reverse(mut c.path) {
-        return None
+    if c.leaf_pos == 0 {
+        if !retreat_leaf(mut c) {
+            return None
+        }
     }
-    let at = list.len(c.path) - 1
+    let pos = c.leaf_pos
     let pair = {
-        let frame = view c.path[at]
-        let row = view frame.node.rows[frame.position - 1]
+        let Some(node) = view c.leaf else {
+            return None
+        }
+        let row = view node.rows[pos - 1]
         let in_range = match c.stop {
             Unbounded => true,
             Included(low) => !(row.key < low),
@@ -1842,7 +1997,7 @@ fn previous[K: ordered + shareable + send, V: shareable + send](
         let value: V = clone(row.value)
         (take key, take value)
     }
-    c.path[at].position -= 1
+    c.leaf_pos = pos - 1
     Some(take pair)
 }
 

@@ -79,6 +79,8 @@ fn set_bit(set: Set) -> u8 noalloc {
     }
 }
 
+const FORM_BIT: u8 = 64
+
 fn set_map() -> Inline[u8, 256] noalloc {
     let mut map: Inline[u8, 256] = [0; 256]
     for i in 0u64 .. 256 {
@@ -106,6 +108,14 @@ fn set_map() -> Inline[u8, 256] noalloc {
         }
         if base {
             bits |= set_bit(Unreserved)
+        }
+        if int.is_ascii_alpha(b)
+            || int.is_ascii_digit(b)
+            || b == b'*'
+            || b == b'-'
+            || b == b'.'
+            || b == b'_' {
+            bits |= FORM_BIT
         }
         map[i] = bits
     }
@@ -620,29 +630,70 @@ pub fn decode_next(data: Bytes, i: u64, end: u64) -> Result[(u8, u64), Error] no
     percent_or_plain(data, i, end, false)
 }
 
-fn decoded_size(data: Bytes, s: http1.Span, form_space: bool) -> Result[u64, Error] noalloc {
-    let _ = list.slice(data, s.start, s.end)
-    let mut size: u64 = 0
-    let mut i = s.start
-    while i < s.end {
-        let (_, next) = percent_or_plain(data, i, s.end, form_space)?
-        size += 1
-        i = next
+const HEX_UPPER: Inline[
+    u8,
+    16,
+] = [b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F']
+
+fn find_special(data: Bytes, start: u64, end: u64, form_space: bool) -> Option[u64] noalloc {
+    if form_space {
+        list.find_byte2(data, start, end, b'%', b'+')
+    } else {
+        list.find_byte(data, start, end, b'%')
     }
-    Ok(size)
 }
 
-fn append_decoded(
+fn decoded_size_and_first(
     data: Bytes,
     s: http1.Span,
+    form_space: bool,
+) -> Result[(u64, u64), Error] noalloc {
+    let _ = list.slice(data, s.start, s.end)
+    let Some(first) = find_special(data, s.start, s.end, form_space) else {
+        return Ok((s.end - s.start, s.end))
+    }
+    let mut escapes: u64 = 0
+    let mut i = first
+    while i < s.end {
+        if data[i] == b'%' {
+            let _ = escaped(data, i, s.end)?
+            escapes += 1
+            i += 3
+        } else {
+            i += 1
+        }
+    }
+    Ok(((s.end - s.start) - escapes * 2, first))
+}
+
+fn append_decoded_from(
+    data: Bytes,
+    s: http1.Span,
+    first: u64,
     mut out: Bytes,
     form_space: bool,
 ) -> Result[(), Error] {
-    let mut i = s.start
+    if first == s.end {
+        let _ = list.append(mut out, list.slice(data, s.start, s.end))
+        return Ok(())
+    }
+    if first > s.start {
+        let _ = list.append(mut out, list.slice(data, s.start, first))
+    }
+    let mut i = first
     while i < s.end {
-        let (b, next) = percent_or_plain(data, i, s.end, form_space)?
-        let _ = list.push(mut out, b)
-        i = next
+        let b = data[i]
+        if b == b'%' {
+            let v = escaped(data, i, s.end)?
+            let _ = list.push(mut out, v)
+            i += 3
+        } else if form_space && b == b'+' {
+            let _ = list.push(mut out, b' ')
+            i += 1
+        } else {
+            let _ = list.push(mut out, b)
+            i += 1
+        }
     }
     Ok(())
 }
@@ -653,30 +704,27 @@ fn append_decoded(
 /// Ex: `std.uri.decode(text, s, mut bytes)?`.
 pub fn decode(text: String, s: http1.Span, mut out: Bytes) -> Result[(), Error] {
     let data = string.as_bytes(text)
-    let size = decoded_size(data, s, false)?
+    let (size, first) = decoded_size_and_first(data, s, false)?
     list.reserve(mut out, size)
-    append_decoded(data, s, mut out, false)
+    append_decoded_from(data, s, first, mut out, false)
 }
 
-fn decoded_scalar(
+fn decoded_scalar_bytes(
     data: Bytes,
     start: u64,
     end: u64,
     form_space: bool,
-) -> Result[(char, u64, u64), Error] noalloc {
+) -> Result[(Inline[u8, 4], u64, u64), Error] noalloc {
     let (b, next) = percent_or_plain(data, start, end, form_space)?
     let Some(head) = string.utf8_head(b) else {
         return Error(NotUtf8(start))
     }
     let octets = head.width
-    let bits = if octets == 1 {
-        b
-    } else {
-        b & (0x7fu8 >> int.narrow(octets))
+    let mut sequence: Inline[u8, 4] = [b, 0, 0, 0]
+    if octets == 1 {
+        return Ok((sequence, next, 1))
     }
-    let mut value: u32 = int.widen(bits)
     let mut i = next
-    let mut sequence: Inline[u8, 4] = [0; 4]
     for k in 1 .. octets {
         if i == end {
             return Error(NotUtf8(start))
@@ -687,7 +735,6 @@ fn decoded_scalar(
             return Error(NotUtf8(start))
         }
         sequence[k] = c
-        value = (value << 6) | int.widen(c & 0x3f)
         i = after
     }
     if let Error(_) = string.utf8_tail(
@@ -699,8 +746,76 @@ fn decoded_scalar(
     ) {
         return Error(NotUtf8(start))
     }
-    let scalar = option.unwrap(char.from_u32(value))
-    Ok((scalar, i, octets))
+    Ok((sequence, i, octets))
+}
+
+fn copy_into_inline(
+    mut buf: Inline[u8, 1024],
+    dst: u64,
+    data: Bytes,
+    start: u64,
+    end: u64,
+) -> u64 noalloc {
+    let mut pos = dst
+    let mut i = start
+    while i < end {
+        buf[pos] = data[i]
+        i += 1
+        pos += 1
+    }
+    pos
+}
+
+fn decoded_text_size(data: Bytes, s: http1.Span, form_space: bool) -> Result[u64, Error] noalloc {
+    let mut size: u64 = 0
+    let mut i = s.start
+    while i < s.end {
+        let stop = match find_special(data, i, s.end, form_space) {
+            Some(at) => at,
+            None => s.end,
+        }
+        if stop > i {
+            let chunk = list.slice(data, i, stop)
+            if string.is_utf8(chunk) {
+                size += stop - i
+                i = stop
+            } else {
+                let good = match utf8.validate(chunk) {
+                    Ok(()) => stop - i,
+                    Error(e) => e.valid_up_to,
+                }
+                size += good
+                i += good
+                let (_, next, octets) = decoded_scalar_bytes(data, i, s.end, form_space)?
+                size += octets
+                i = next
+                continue
+            }
+        }
+        if i < s.end {
+            if form_space && data[i] == b'+' {
+                size += 1
+                i += 1
+            } else {
+                let b = escaped(data, i, s.end)?
+                if b < 128 {
+                    size += 1
+                    i += 3
+                } else {
+                    let (_, next, octets) = decoded_scalar_bytes(data, i, s.end, form_space)?
+                    size += octets
+                    i = next
+                }
+            }
+        }
+    }
+    Ok(size)
+}
+
+fn push_inline_utf8(mut out: String, buf: Inline[u8, 1024], len: u64) {
+    if len > 0 {
+        string.push(mut out, option.unwrap(string.view_utf8(bytebuf.view_inline(buf, 0, len))))
+    }
 }
 
 fn decode_string(
@@ -709,21 +824,154 @@ fn decode_string(
     mut out: String,
     form_space: bool,
 ) -> Result[(), Error] {
-    let _ = list.slice(data, s.start, s.end)
-    let mut size: u64 = 0
+    let raw_span = list.slice(data, s.start, s.end)
+    let span_len = s.end - s.start
+    if span_len == 0 {
+        return Ok(())
+    }
+    if find_special(data, s.start, s.end, form_space) == None {
+        if let Some(text) = string.view_utf8(raw_span) {
+            string.push(mut out, text)
+            return Ok(())
+        }
+        return match utf8.validate(raw_span) {
+            Ok(()) => Error(NotUtf8(s.start)),
+            Error(e) => Error(NotUtf8(s.start + e.valid_up_to)),
+        }
+    }
+    if span_len <= 1024 {
+        let mut buf: Inline[u8, 1024] = [0; 1024]
+        let mut dst: u64 = 0
+        let mut i = s.start
+        while i < s.end {
+            let stop = match find_special(data, i, s.end, form_space) {
+                Some(at) => at,
+                None => s.end,
+            }
+            if stop > i {
+                let chunk = list.slice(data, i, stop)
+                if string.is_utf8(chunk) {
+                    dst = copy_into_inline(mut buf, dst, data, i, stop)
+                    i = stop
+                } else {
+                    let good = match utf8.validate(chunk) {
+                        Ok(()) => stop - i,
+                        Error(e) => e.valid_up_to,
+                    }
+                    if good > 0 {
+                        dst = copy_into_inline(mut buf, dst, data, i, i + good)
+                        i += good
+                    }
+                    let (seq, next, octets) = decoded_scalar_bytes(data, i, s.end, form_space)?
+                    for k in 0 .. octets {
+                        buf[dst] = seq[k]
+                        dst += 1
+                    }
+                    i = next
+                    continue
+                }
+            }
+            if i < s.end {
+                if form_space && data[i] == b'+' {
+                    buf[dst] = b' '
+                    dst += 1
+                    i += 1
+                } else {
+                    let b = escaped(data, i, s.end)?
+                    if b < 128 {
+                        buf[dst] = b
+                        dst += 1
+                        i += 3
+                    } else {
+                        let (seq, next, octets) = decoded_scalar_bytes(data, i, s.end, form_space)?
+                        for k in 0 .. octets {
+                            buf[dst] = seq[k]
+                            dst += 1
+                        }
+                        i = next
+                    }
+                }
+            }
+        }
+        push_inline_utf8(mut out, buf, dst)
+        return Ok(())
+    }
+    let size = decoded_text_size(data, s, form_space)?
+    string.reserve(mut out, size)
+    let mut buf: Inline[u8, 1024] = [0; 1024]
+    let mut dst: u64 = 0
     let mut i = s.start
     while i < s.end {
-        let (_, next, octets) = decoded_scalar(data, i, s.end, form_space)?
-        size += octets
-        i = next
+        let stop = match find_special(data, i, s.end, form_space) {
+            Some(at) => at,
+            None => s.end,
+        }
+        if stop > i {
+            let chunk = list.slice(data, i, stop)
+            if string.is_utf8(chunk) {
+                let clen = stop - i
+                if clen >= 64 || dst + clen > 1024 {
+                    push_inline_utf8(mut out, buf, dst)
+                    dst = 0
+                    string.push(mut out, option.unwrap(string.view_utf8(chunk)))
+                } else {
+                    dst = copy_into_inline(mut buf, dst, data, i, stop)
+                }
+                i = stop
+            } else {
+                let good = match utf8.validate(chunk) {
+                    Ok(()) => stop - i,
+                    Error(e) => e.valid_up_to,
+                }
+                if good > 0 {
+                    push_inline_utf8(mut out, buf, dst)
+                    dst = 0
+                    string.push(
+                        mut out,
+                        option.unwrap(string.view_utf8(list.slice(data, i, i + good))),
+                    )
+                    i += good
+                }
+                let (seq, next, octets) = decoded_scalar_bytes(data, i, s.end, form_space)?
+                if dst + octets > 1024 {
+                    push_inline_utf8(mut out, buf, dst)
+                    dst = 0
+                }
+                for k in 0 .. octets {
+                    buf[dst] = seq[k]
+                    dst += 1
+                }
+                i = next
+                continue
+            }
+        }
+        if i < s.end {
+            if dst > 1020 {
+                push_inline_utf8(mut out, buf, dst)
+                dst = 0
+            }
+            if form_space && data[i] == b'+' {
+                buf[dst] = b' '
+                dst += 1
+                i += 1
+            } else {
+                let b = escaped(data, i, s.end)?
+                if b < 128 {
+                    buf[dst] = b
+                    dst += 1
+                    i += 3
+                } else {
+                    let (seq, next, octets) = decoded_scalar_bytes(data, i, s.end, form_space)?
+                    for k in 0 .. octets {
+                        buf[dst] = seq[k]
+                        dst += 1
+                    }
+                    i = next
+                }
+            }
+        }
     }
-    string.reserve(mut out, size)
-    i = s.start
-    while i < s.end {
-        let (c, next, _) = decoded_scalar(data, i, s.end, form_space)?
-        let _ = string.push_char(mut out, c)
-        i = next
-    }
+    push_inline_utf8(mut out, buf, dst)
     Ok(())
 }
 
@@ -735,8 +983,60 @@ pub fn decode_text(data: Bytes, s: http1.Span, mut out: String) -> Result[(), Er
     decode_string(data, s, mut out, false)
 }
 
-fn ascii(b: u8) -> char noalloc {
-    option.unwrap(char.from_u32(int.widen(b)))
+fn encoded_size(raw: Bytes, set: Set) -> u64 noalloc {
+    let n = list.len(raw)
+    let mask = set_bit(set)
+    let mut extra: u64 = 0
+    for i in 0 .. n {
+        if SET_MAP[raw[i]] & mask == 0 {
+            extra += 2
+        }
+    }
+    n + extra
+}
+
+fn encode_reserved(mut out: String, raw: Bytes, set: Set, size: u64) {
+    let n = list.len(raw)
+    if n == 0 {
+        return
+    }
+    if size == n {
+        string.push(mut out, option.unwrap(string.view_utf8(raw)))
+        return
+    }
+    let mask = set_bit(set)
+    let mut buf: Inline[u8, 1024] = [0; 1024]
+    let mut dst: u64 = 0
+    let mut i: u64 = 0
+    while i < n {
+        let run_start = i
+        while i < n && SET_MAP[raw[i]] & mask != 0 {
+            i += 1
+        }
+        let run_len = i - run_start
+        if run_len > 0 {
+            if run_len >= 64 || dst + run_len > 1024 {
+                push_inline_utf8(mut out, buf, dst)
+                dst = 0
+                string.push(mut out, option.unwrap(string.view_utf8(list.slice(raw, run_start, i))))
+            } else {
+                dst = copy_into_inline(mut buf, dst, raw, run_start, i)
+            }
+        }
+        if i < n {
+            if dst > 1021 {
+                push_inline_utf8(mut out, buf, dst)
+                dst = 0
+            }
+            let b = raw[i]
+            buf[dst] = b'%'
+            buf[dst + 1] = HEX_UPPER[int.widen(b >> 4)]
+            buf[dst + 2] = HEX_UPPER[int.widen(b & 15)]
+            dst += 3
+            i += 1
+        }
+    }
+    push_inline_utf8(mut out, buf, dst)
 }
 
 /// Appends raw with every byte outside set encoded as uppercase %HH.
@@ -747,25 +1047,9 @@ fn ascii(b: u8) -> char noalloc {
 /// Alloc: GROWTH of out after an exact reserve. Cost: O(len raw).
 /// Ex: `std.uri.encode(mut out, bytes, QueryPart)?`.
 pub fn encode(mut out: String, raw: Bytes, set: Set) {
-    let mut size: u64 = 0
-    for b in raw {
-        size += if allowed(b, set) {
-            1
-        } else {
-            3
-        }
-    }
+    let size = encoded_size(raw, set)
     string.reserve(mut out, size)
-    for b in raw {
-        if allowed(b, set) {
-            let _ = string.push_char(mut out, ascii(b))
-        } else {
-            let (hi, lo) = hex.encode_byte(b, true)
-            let _ = string.push(mut out, "%")
-            let _ = string.push_char(mut out, ascii(hi))
-            let _ = string.push_char(mut out, ascii(lo))
-        }
-    }
+    encode_reserved(mut out, raw, set, size)
 }
 
 /// Walks a raw query from at, initially zero. Splits at '&' and then
@@ -863,18 +1147,17 @@ pub fn push_segment(mut b: Builder, raw: Bytes) -> Result[(), BuildError] {
         || (b.root_only && empty) {
         return Error(State)
     }
-    let mut encoded = string.new()
-    encode(mut encoded, raw, Segment)
+    let size = encoded_size(raw, Segment)
     let separator: u64 = if b.needs_slash {
         1
     } else {
         0
     }
-    string.reserve(mut b.out, string.byte_len(encoded) + separator)
+    string.reserve(mut b.out, size + separator)
     if b.needs_slash {
         let _ = string.push(mut b.out, "/")
     }
-    let _ = string.push(mut b.out, encoded)
+    encode_reserved(mut b.out, raw, Segment, size)
     b.empty_rootless = false
     b.relative_empty = false
     b.needs_slash = true
@@ -888,11 +1171,9 @@ pub fn push_query(mut b: Builder, key: Bytes, value: Bytes) -> Result[(), BuildE
     if b.fragment {
         return Error(State)
     }
-    let mut k = string.new()
-    let mut v = string.new()
-    encode(mut k, key, QueryPart)
-    encode(mut v, value, QueryPart)
-    string.reserve(mut b.out, string.byte_len(k) + string.byte_len(v) + 2)
+    let k_size = encoded_size(key, QueryPart)
+    let v_size = encoded_size(value, QueryPart)
+    string.reserve(mut b.out, k_size + v_size + 2)
     let _ = string.push(
         mut b.out,
         if b.query {
@@ -901,9 +1182,9 @@ pub fn push_query(mut b: Builder, key: Bytes, value: Bytes) -> Result[(), BuildE
             "?"
         },
     )
-    let _ = string.push(mut b.out, k)
+    encode_reserved(mut b.out, key, QueryPart, k_size)
     let _ = string.push(mut b.out, "=")
-    let _ = string.push(mut b.out, v)
+    encode_reserved(mut b.out, value, QueryPart, v_size)
     b.query = true
     Ok(())
 }
@@ -914,11 +1195,10 @@ pub fn push_fragment(mut b: Builder, raw: Bytes) -> Result[(), BuildError] {
     if b.fragment {
         return Error(State)
     }
-    let mut encoded = string.new()
-    encode(mut encoded, raw, Query)
-    string.reserve(mut b.out, string.byte_len(encoded) + 1)
+    let size = encoded_size(raw, Query)
+    string.reserve(mut b.out, size + 1)
     let _ = string.push(mut b.out, "#")
-    let _ = string.push(mut b.out, encoded)
+    encode_reserved(mut b.out, raw, Query, size)
     b.fragment = true
     Ok(())
 }
@@ -929,38 +1209,34 @@ pub fn finish_builder(take b: Builder) -> String noalloc {
     take out
 }
 
-fn form_allowed(b: u8) -> bool noalloc {
-    int.is_ascii_alpha(b)
-        || int.is_ascii_digit(b)
-        || b == b'*'
-        || b == b'-'
-        || b == b'.'
-        || b == b'_'
-}
-
-fn form_size(raw: Bytes) -> u64 noalloc {
-    let mut size: u64 = 0
+fn form_size_and_clean(raw: Bytes) -> (u64, bool) noalloc {
+    let mut extra: u64 = 0
+    let mut clean = true
     for b in raw {
-        size += if form_allowed(b) || b == b' ' {
-            1
-        } else {
-            3
+        if (SET_MAP[b] & FORM_BIT) == 0 {
+            clean = false
+            if b != b' ' {
+                extra += 2
+            }
         }
     }
-    size
+    (list.len(raw) + extra, clean)
 }
 
-fn append_form(mut out: Bytes, raw: Bytes) {
+fn append_form(mut out: Bytes, raw: Bytes, clean: bool) {
+    if clean {
+        let _ = list.append(mut out, raw)
+        return
+    }
     for b in raw {
-        if form_allowed(b) {
+        if (SET_MAP[b] & FORM_BIT) != 0 {
             let _ = list.push(mut out, b)
         } else if b == b' ' {
             let _ = list.push(mut out, b'+')
         } else {
-            let (hi, lo) = hex.encode_byte(b, true)
             let _ = list.push(mut out, b'%')
-            let _ = list.push(mut out, hi)
-            let _ = list.push(mut out, lo)
+            let _ = list.push(mut out, HEX_UPPER[int.widen(b >> 4)])
+            let _ = list.push(mut out, HEX_UPPER[int.widen(b & 15)])
         }
     }
 }
@@ -969,17 +1245,18 @@ fn append_form(mut out: Bytes, raw: Bytes) {
 /// alphanumeric, '*', '-', '.' and '_' are literal, space becomes '+', and all
 /// other bytes become uppercase %HH. Raises Capacity atomically. Cost: O(len raw).
 pub fn form_encode(mut out: Bytes, raw: Bytes) {
-    list.reserve(mut out, form_size(raw))
-    append_form(mut out, raw)
+    let (size, clean) = form_size_and_clean(raw)
+    list.reserve(mut out, size)
+    append_form(mut out, raw, clean)
 }
 
 /// Decodes one form span as bytes, converting '+' to space. Unlike RFC 3986
 /// decode, this is the application/x-www-form-urlencoded interpretation.
 /// The same malformed-% and UTF-8 Error values are used. Raises Capacity atomically.
 pub fn form_decode(data: Bytes, s: http1.Span, mut out: Bytes) -> Result[(), Error] {
-    let size = decoded_size(data, s, true)?
+    let (size, first) = decoded_size_and_first(data, s, true)?
     list.reserve(mut out, size)
-    append_decoded(data, s, mut out, true)
+    append_decoded_from(data, s, first, mut out, true)
 }
 
 /// Decodes one form span as UTF-8 text, converting '+' to space.
@@ -1000,13 +1277,15 @@ pub fn write_form_pair(mut w: FormWriter, mut out: Bytes, key: Bytes, value: Byt
     } else {
         1
     }
-    list.reserve(mut out, form_size(key) + form_size(value) + delimiters)
+    let (ksize, kclean) = form_size_and_clean(key)
+    let (vsize, vclean) = form_size_and_clean(value)
+    list.reserve(mut out, ksize + vsize + delimiters)
     if w.started {
         let _ = list.push(mut out, b'&')
     }
-    append_form(mut out, key)
+    append_form(mut out, key, kclean)
     let _ = list.push(mut out, b'=')
-    append_form(mut out, value)
+    append_form(mut out, value, vclean)
     w.started = true
 }
 
@@ -1023,8 +1302,8 @@ pub fn read_form_pair(
     let Some((ks, vs, next)) = next_pair(data, at) else {
         return Ok(None)
     }
-    let key_size = decoded_size(data, ks, true)?
-    let value_size = decoded_size(data, vs, true)?
+    let (key_size, kfirst) = decoded_size_and_first(data, ks, true)?
+    let (value_size, vfirst) = decoded_size_and_first(data, vs, true)?
     if key_size > list.capacity(key) {
         list.reserve(mut key, key_size - list.len(key))
     }
@@ -1033,7 +1312,7 @@ pub fn read_form_pair(
     }
     list.clear(mut key)
     list.clear(mut value)
-    append_decoded(data, ks, mut key, true)?
-    append_decoded(data, vs, mut value, true)?
+    append_decoded_from(data, ks, kfirst, mut key, true)?
+    append_decoded_from(data, vs, vfirst, mut value, true)?
     Ok(Some(next))
 }

@@ -90,15 +90,46 @@ fn space(byte: u8) -> bool noalloc {
         || byte == b'\x0c'
 }
 
+fn flush_stage(
+    mut der: Bytes,
+    mut stage: Inline[u8, 1056],
+    mut stage_len: u64,
+    max_der: u64,
+    mut invalid_b64: bool,
+) {
+    let flush_len = stage_len - stage_len % 4
+    if flush_len == 0 {
+        return
+    }
+    if !invalid_b64 {
+        if list.len(der) == 0 && max_der > 768 {
+            list.reserve(mut der, order.min(max_der, 2048))
+        }
+        if !base64.decode(mut der, bytebuf.view_inline(stage, 0, flush_len)) {
+            invalid_b64 = true
+        }
+    }
+    let rem = stage_len - flush_len
+    for k in 0 .. rem {
+        stage[k] = stage[flush_len + k]
+    }
+    stage_len = rem
+}
+
 fn read_block(bundle: Bytes, mut at: u64, label: Bytes, max_der: u64) -> Result[Bytes, Error] {
-    let start = at
     let n = list.len(bundle)
-    let mut end = at
     let mut digits: u64 = 0
     let mut pad: u64 = 0
     let mut closed = false
+    let mut invalid_b64 = false
+    let mut stage: Inline[u8, 1056] = [0; 1056]
+    let mut stage_len: u64 = 0
+    let mut der: Bytes = list.new()
+    let ctrl_mask: Simd[u8, 32] = simd.splat(0xe0u8)
+    let zero_vec: Simd[u8, 32] = simd.splat(0u8)
+    let space_vec: Simd[u8, 32] = simd.splat(b' ')
+    let eq_vec: Simd[u8, 32] = simd.splat(b'=')
     while at < n {
-        end = at
         let part = line(bundle, mut at)
         if list.starts_with(part, string.as_bytes("-----")) {
             if boundary_label(part, string.as_bytes("-----END "))? != label {
@@ -107,7 +138,34 @@ fn read_block(bundle: Bytes, mut at: u64, label: Bytes, max_der: u64) -> Result[
             closed = true
             break
         }
-        for byte in part {
+        let part_len = list.len(part)
+        let mut pos: u64 = 0
+        while pos + 32 <= part_len {
+            let v: Simd[u8, 32] = list.lanes(part, pos)
+            let ctrl = simd.eq(v & ctrl_mask, zero_vec)
+            let sp_or_eq = simd.eq(v, space_vec) | simd.eq(v, eq_vec)
+            if simd.any(ctrl | sp_or_eq) {
+                break
+            }
+            if pad > 0 {
+                return Error(InvalidPem)
+            }
+            digits += 32
+            if digits / 4 * 3 + digits % 4 * 3 / 4 > max_der {
+                return Error(PemLimit)
+            }
+            if !invalid_b64 {
+                inline.set_lanes(mut stage, stage_len, v)
+                stage_len += 32
+                if stage_len >= 1024 {
+                    flush_stage(mut der, mut stage, mut stage_len, max_der, mut invalid_b64)
+                }
+            }
+            pos += 32
+        }
+        while pos < part_len {
+            let byte = part[pos]
+            pos += 1
             if space(byte) {
                 continue
             }
@@ -115,6 +173,10 @@ fn read_block(bundle: Bytes, mut at: u64, label: Bytes, max_der: u64) -> Result[
                 pad += 1
                 if pad > 2 {
                     return Error(InvalidPem)
+                }
+                if !invalid_b64 {
+                    stage[stage_len] = byte
+                    stage_len += 1
                 }
             } else {
                 if pad > 0 {
@@ -124,22 +186,23 @@ fn read_block(bundle: Bytes, mut at: u64, label: Bytes, max_der: u64) -> Result[
                 if digits / 4 * 3 + digits % 4 * 3 / 4 > max_der {
                     return Error(PemLimit)
                 }
+                if !invalid_b64 {
+                    stage[stage_len] = byte
+                    stage_len += 1
+                    if stage_len >= 1024 {
+                        flush_stage(mut der, mut stage, mut stage_len, max_der, mut invalid_b64)
+                    }
+                }
             }
         }
     }
-    if !closed {
+    if !closed || (digits + pad) % 4 != 0 || invalid_b64 {
         return Error(InvalidPem)
     }
-    let mut encoded: Bytes = list.with_capacity(digits + pad)
-    for i in start .. end {
-        let byte = bundle[i]
-        if !space(byte) {
-            list.push(mut encoded, byte)
+    if stage_len > 0 {
+        if !base64.decode(mut der, bytebuf.view_inline(stage, 0, stage_len)) {
+            return Error(InvalidPem)
         }
-    }
-    let mut der: Bytes = list.new()
-    if !base64.decode(mut der, encoded) {
-        return Error(InvalidPem)
     }
     Ok(take der)
 }
@@ -241,7 +304,6 @@ pub fn write(mut out: Bytes, label: Label, der: Bytes, max_bytes: u64) -> Result
     if size > max_bytes {
         return Error(PemLimit)
     }
-    let mut encoded: Bytes = list.with_capacity(order.min(size, 64))
     list.reserve(mut out, size)
     list.append(mut out, string.as_bytes("-----BEGIN "))
     list.append(mut out, label_bytes)
@@ -249,9 +311,7 @@ pub fn write(mut out: Bytes, label: Label, der: Bytes, max_bytes: u64) -> Result
     let mut at: u64 = 0
     while at < n {
         let end = at + order.min(n - at, 48)
-        list.clear(mut encoded)
-        base64.encode_bytes(mut encoded, list.slice(der, at, end))
-        list.append(mut out, encoded)
+        base64.encode_bytes(mut out, list.slice(der, at, end))
         list.push(mut out, b'\n')
         at = end
     }
