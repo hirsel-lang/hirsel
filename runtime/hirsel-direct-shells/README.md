@@ -1331,7 +1331,8 @@ The runtime uses nonblocking live TCP and Unix sockets and asynchronous served
 Net calls. Mode 19 returns Other(EINVAL) on plain and provided streams.
 SharedReceive refuses live TLS halves before lending the underlying descriptor.
 Linux timestamps require socket options set before lending. The runtime uses
-the defaults of 256 queued completions and 64 drained per socket per turn.
+the defaults of 256 queued completions and 64 drained per socket at a time. An
+idle stamped writer waits for its error queue and costs no turns.
 
 ## HSE1
 

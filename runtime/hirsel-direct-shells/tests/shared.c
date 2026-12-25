@@ -31,6 +31,7 @@ extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <sys/ioctl.h>
@@ -395,6 +396,78 @@ static void stamped(Word ctx, Word set) {
     close(other);
 }
 
+static _Atomic unsigned passes;
+static struct { int fd, other; Word bytes; } later;
+
+static void *late(void *unused) {
+    static char sink[65536];
+    nanosleep(&(struct timespec){.tv_nsec = 100000000}, NULL);
+    if (!later.bytes) assert(write(later.fd, "late", 4) == 4);
+    for (ssize_t n; later.bytes; later.bytes -= n)
+        assert((n = read(later.other, sink, sizeof sink)) > 0);
+    return unused;
+}
+
+static void wait_note(Word ctx, Channel ch) {
+    Word note;
+    assert(hirsel_core_receive(ctx, ch.receiver, &note, 0).kind == 1 && note == 77);
+}
+
+// A queued TX stamp makes the socket report an error until somebody takes it. The set must
+// sleep through 100 ms without one and see the next, whether or not a send is blocked, and
+// a reader must not take a stamp for data.
+static void quiet_stamps(Word ctx, Word set, Channel ch) {
+    Outcome halves;
+    int flags = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE |
+                SOF_TIMESTAMPING_OPT_ID | SOF_TIMESTAMPING_OPT_TSONLY;
+    later.other = peer(ctx, &halves, &later.fd);
+    if (setsockopt(later.fd, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof flags)) {
+        assert(errno == ENOPROTOOPT);
+        hirsel_core_socket_drop(ctx, halves.value);
+        hirsel_core_socket_drop(ctx, halves.written);
+        close(later.other);
+        return;
+    }
+    Word rx[2], tx[3], total = 0;
+    static char block[65536];
+    Buffer buf = {block, 0, sizeof block}, none = {0}, data = {block, sizeof block, sizeof block};
+    GOOD(1, halves.value, 43);
+    assert(write(later.fd, "early", 5) == 5);
+    assert(IO(9, (Word)&buf, (Word)rx).error == 6);
+    GOOD(10, halves.written, 43);
+    GOOD(16, (Word)tx);
+    assert(tx[0] == 43 && tx[1] == (1UL << 32 | 4));
+    pthread_t thread;
+    Word note;
+    while (!hirsel_core_try_receive(ch.receiver, &note)) assert(note == 77);
+    assert(IO(16, (Word)tx).error == 6);
+    passes = 0;
+    assert(!pthread_create(&thread, NULL, late, NULL));
+    wait_note(ctx, ch);
+    assert(passes < 100);
+    GOOD(16, (Word)tx);
+    assert(tx[0] == 43 && tx[1] == (1UL << 32 | 8) && !pthread_join(thread, NULL));
+    Outcome sent;
+    while (!(sent = IO(15, 43, (Word)&data, (Word)&none)).error) {
+        total += ok(sent);
+        while (!IO(16, (Word)tx).error);
+    }
+    assert(sent.error == 6 && total);
+    later.bytes = total + 9;
+    passes = 0;
+    assert(!pthread_create(&thread, NULL, late, NULL));
+    Outcome room;
+    while ((room = EMPTY(20)).error == 6) {
+        while (!IO(16, (Word)tx).error);
+        wait_note(ctx, ch);
+    }
+    pair(room, 43, 0);
+    assert(passes < 1000 && !pthread_join(thread, NULL));
+    GOOD(4, 43);
+    GOOD(11, 43);
+    close(later.other);
+}
+
 static Word request(Word ctx, Word port, Word op) {
     Outcome r = hirsel_core_port_next(ctx, port, 0);
     Word id = ok(r);
@@ -570,7 +643,10 @@ Word __wrap_hirsel_core_host_close(Word fd) {
 }
 
 Word __wrap_hirsel_core_shared_poll(Word ctx, Word pass) {
-    if (pass == 1) reach(POLLING);
+    if (pass == 1) {
+        ++passes;
+        reach(POLLING);
+    }
     return __real_hirsel_core_shared_poll(ctx, pass);
 }
 
@@ -1265,6 +1341,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     live(ctx, set);
     unwatchable(ctx, set);
     stamped(ctx, set);
+    quiet_stamps(ctx, set, ch);
     served(ctx, set);
     served_closed(ctx, set);
     assert(!ok(EMPTY(24)));

@@ -197,12 +197,33 @@ fn poll_rows(p: u64, rows: u64, n: u64) noalloc {
 // later one finds the ticket. Without a mark nothing has come since the caller found the
 // socket not ready. A wait at a listener always looks: one event can stand for several
 // connections, and the waiter that used it up may take only one.
+//
+// Action 1 waits to read, 2 to write, 3 for the error queue and 4 to write or for the error
+// queue. A stream that failed is hung up too, so an error alone means queued messages.
+// They stay until somebody takes them, so they must not answer actions 1 and 2.
 @private_kernel
 fn socket_flags(action: u64) -> u64 noalloc {
     if action == 1 {
-        1 | 4 | 8 | 16
+        1 | 4 | 8
+    } else if action == 2 {
+        2 | 8
+    } else if action == 3 {
+        8 | 16
     } else {
         2 | 8 | 16
+    }
+}
+
+// The word's mark for an event that no wait of this action has used. The error queue has
+// none, because only a wait with an inbox asks for it, and that one always looks.
+@private_kernel
+fn socket_mark(action: u64) -> u64 noalloc {
+    if action == 1 {
+        1 << 61
+    } else if action == 3 {
+        0
+    } else {
+        1 << 60
     }
 }
 
@@ -223,12 +244,12 @@ fn poll_socket(p: u64, key: u64, flags: u64) noalloc {
         while ticket != 0 {
             let w = rt.borrow_mut(IoTicket, ticket)
             let next = w.next
-            let action = 1 + (w.token & 1)
+            let action = 1 + (w.token & 3)
             if (flags & socket_flags(action)) != 0 {
                 if w.queue == 0 {
-                    used = used | (1 << (62 - action))
+                    used = used | socket_mark(action)
                 } else {
-                    kept = kept | (1 << (62 - action))
+                    kept = kept | socket_mark(action)
                 }
                 w.next = 0
                 if last == 0 {
@@ -281,6 +302,8 @@ fn poll_wake(p: u64, first: u64, answer: u64) noalloc {
 fn poll_look(fd: u64, action: u64) -> u64 noalloc {
     let events = if action == 1 {
         0x2001
+    } else if action == 3 {
+        0
     } else {
         4
     }
@@ -292,10 +315,25 @@ fn poll_look(fd: u64, action: u64) -> u64 noalloc {
     if n > 1 {
         stop(102)
     }
-    if n == 0 {
+    let seen = if n == 0 {
         0
     } else {
         rt.load16(rt.ptr(pfd) + 6)
+    }
+    if seen == 8 && action < 3 {
+        0
+    } else {
+        seen
+    }
+}
+
+// The word's bit for a registration that covers this action.
+@private_kernel
+fn socket_interest(action: u64) -> u64 noalloc {
+    if (action & 1) != 0 {
+        1 << 63
+    } else {
+        1 << 62
     }
 }
 
@@ -306,7 +344,7 @@ fn poll_interest(p: u64, row: u64, key: u64, action: u64) -> u64 noalloc {
     let word = rt.load64(row)
     let fd = rt.load64(row + 24)
     let name = (1 << 63) | (key & 0xfffffffffffffffc)
-    let flags = if action == 1 {
+    let flags = if socket_interest(action) >> 63 != 0 {
         1 | 128
     } else {
         1 | 2 | 128
@@ -339,12 +377,12 @@ fn poll_attach(
     member: u64,
 ) -> u64 noalloc {
     let w = rt.borrow_mut(IoTicket, ticket)
-    let mark = 1 << (62 - action)
+    let mark = socket_mark(action)
     // Simulated and recorded runs ask the kernel at every wait. Another socket's event
     // then comes first, and this one's own last.
     let mut ask = test_sim(ctx) != 0
     // @record ask = true
-    let fresh = (rt.load64(row) & (1 << (64 - action))) == 0
+    let fresh = (rt.load64(row) & socket_interest(action)) == 0
     if ask && !fresh {
         let n = poll_batch(p)
     }
@@ -442,7 +480,7 @@ pub fn hirsel_core_io_unused(ctx: u64, key: u64, action: u64) noalloc {
         lock(p)
         let row = c.hirsel_core_socket_waits(ctx, key)
         if row != 0 {
-            rt.store64(row, rt.load64(row) | (1 << (62 - action)))
+            rt.store64(row, rt.load64(row) | socket_mark(action))
         }
         poll_leave(p)
     }

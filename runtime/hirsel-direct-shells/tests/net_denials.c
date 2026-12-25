@@ -1,7 +1,12 @@
+#define _GNU_SOURCE
 #include "tls_api.h"
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <ifaddrs.h>
+#include <linux/rtnetlink.h>
 #include <stdbool.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
@@ -18,13 +23,14 @@ extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, 
 
 static const Word own = 0xc01fc401, loopback = 0x7f000001;
 static unsigned snapshots;
+static Word mine = own;
 static struct ifaddrs local;
 static struct sockaddr_in ip;
 
 int __wrap_getifaddrs(struct ifaddrs **head) {
     ++snapshots;
     ip.sin_family = AF_INET;
-    ip.sin_addr.s_addr = htonl(own);
+    ip.sin_addr.s_addr = htonl(mine);
     local.ifa_addr = (struct sockaddr *)&ip;
     *head = &local;
     return 0;
@@ -107,6 +113,38 @@ static void live(Word ctx) {
     check(ctx, child, (Word[9]){2,1,4,1,3,0,0,0xc0000207,443});
 }
 
+// The run keeps one table of the host's addresses until its source reports a change. The
+// test puts its own socket in the source's place, because only root can change an address.
+static void followed(Word ctx) {
+    Word n = narrow(ctx, 2), was[9], now[9];
+    ok(hirsel_core_host_io(ctx, 241, 2, was, 0, 0));
+    unsigned before = snapshots;
+    for (unsigned i = 0; i < 100; ++i) connect_denied(ctx, n, own, 7000);
+    // Another process can change an address meanwhile.
+    assert(snapshots - before < 50);
+    int source = -1, ends[2];
+    for (int fd = 3; fd < 1024 && source < 0; ++fd) {
+        struct sockaddr_nl addr = {0};
+        socklen_t size = sizeof addr;
+        if (!getsockname(fd, (void *)&addr, &size) && addr.nl_family == AF_NETLINK &&
+            addr.nl_groups == (RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR)) source = fd;
+    }
+    assert(source >= 0 && !socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, ends));
+    assert(dup3(ends[0], source, O_CLOEXEC) == source && !close(ends[0]));
+    connect_denied(ctx, n, own, 7000);
+    before = snapshots;
+    mine = own + 1;
+    for (unsigned i = 0; i < 3; ++i) assert(send(ends[1], "change", 6, 0) == 6);
+    for (unsigned i = 0; i < 2; ++i) connect_denied(ctx, n, mine, 7000);
+    assert(snapshots == before + 1);
+    // A source that fails leaves no address known to be remote.
+    int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    assert(null >= 0 && dup3(null, source, O_CLOEXEC) == source && !close(null) && !close(ends[1]));
+    connect_denied(ctx, n, own + 2, 7000);
+    ok(hirsel_core_host_io(ctx, 241, 2, now, 0, 0));
+    assert(now[1] == was[1] + 104 && now[0] == was[0]);
+}
+
 static uint8_t server(Word ctx, Word *result, Word *port) {
     for (unsigned i = 0; i < 2; ++i) {
         Word call = ok(hirsel_core_port_next(ctx, *port, 0));
@@ -162,6 +200,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     check(ctx, 2, (Word[9]){2,1,4,1,3,0,0,0xc0000207,443});
     crossed(ctx, n);
     crossed(ctx, narrow(ctx, 2));
+    followed(ctx);
     return 0;
 }
 
@@ -169,5 +208,5 @@ int main(void) {
     Word params[] = {1,0,9,0}, rules[11] = {[3] = (1UL << 16) | (65535UL << 32)};
     Word input[40] = {1048576, [5]=514, [7]=(Word)params, [8]=2, [9]=(Word)rules, [10]=1};
     assert(!hirsel_core_os_run(input, 0, run));
-    puts("Net denial counters, endpoint packing, provider sharing and refusal passed");
+    puts("Net denial counters, address changes, endpoint packing, provider sharing and refusal passed");
 }

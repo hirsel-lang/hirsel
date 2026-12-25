@@ -87,17 +87,73 @@ fn stamp_recv(fd: u64, dst: u64, n: u64, tx: bool, out: u64) -> u64 noalloc {
     }
 }
 
+// Takes up to 64 messages off the error queue and answers how many there were.
 @private_kernel
-fn drain_stamps(ctx: u64, p: u64, at: u64) noalloc {
+fn drain_stamps(ctx: u64, p: u64, at: u64) -> u64 noalloc {
     let m = rt.borrow(Member, at)
     let tmp = rt.stack_alloc(24, 8)
-    let mut i = 0
-    while i < 64 {
+    let mut taken = 0
+    let mut more = true
+    while more && taken < 64 {
         let n = stamp_recv(m.fd, tmp + 16, 1, true, tmp)
-        if rt.sys_errno(n) != 0 { i = 64 }
-        else if n == 1 { queue_stamp(ctx, p, m.key, rt.load64(tmp), rt.load64(tmp + 8)) }
-        i = i + 1
+        more = rt.sys_errno(n) == 0
+        if more { taken = taken + 1 }
+        if more && n == 1 { queue_stamp(ctx, p, m.key, rt.load64(tmp), rt.load64(tmp + 8)) }
     }
+    taken
+}
+
+@private_kernel
+fn stamped_writer(at: u64) -> bool noalloc {
+    let m = rt.borrow(Member, at)
+    m.kind == 2 && m.port == 0 && (m.flags & 0x303) != 0
+}
+
+// A stamped writer watches the error queue all the time, and room to write while a send
+// is blocked. `stamping` is the action its watch waits for, 0 for no watch, or 1 when the
+// socket is dead and needs none before the next send.
+@private_kernel
+fn stamp_arm(ctx: u64, at: u64) -> u64 noalloc {
+    let m = rt.borrow_mut(Member, at)
+    let watch = at + rt.offset_of(Member, watch)
+    let action = if m.blocked != 0 && m.ready == 0 { 4 } else { 3 }
+    let mut rc = 0
+    if m.ready != 0 { shared_track(at) } else { shared_untrack(at) }
+    if m.stamping != action && m.stamping != 1 {
+        if m.stamping != 0 { c_void.hirsel_core_io_unwatch(ctx, watch) }
+        let inbox = m.set + rt.offset_of(ReceiveSet, inbox)
+        rc = c.hirsel_core_io_watch(ctx, watch, m.half, action, inbox, at)
+        m.stamping = if rc == 0 { action } else { 0 }
+    }
+    rc
+}
+
+// Watching again looks at the socket, so messages left or added meanwhile come back
+// through the inbox. An event without a message is room to write, a stale answer, or a
+// dead socket, which would answer every watch at once.
+@private_kernel
+fn stamp_event(ctx: u64, p: u64, at: u64, order: u64) -> u64 noalloc {
+    let m = rt.borrow_mut(Member, at)
+    m.stamping = 0
+    let mut taken = drain_stamps(ctx, p, at)
+    if taken == 0 {
+        if m.blocked != 0 && m.ready == 0 { m.ready = order } else {
+            let pfd = [m.fd & 0xffffffff]
+            if c.hirsel_core_host_poll(rt.ptr(pfd), 1, 0) == 1 {
+                taken = drain_stamps(ctx, p, at)
+                if taken == 0 { m.stamping = 1 }
+            }
+        }
+    }
+    let rc = stamp_arm(ctx, at)
+    if rc != 0 {
+        m.error = net_error(rt.sys_errno(rc)).error
+        if m.blocked != 0 && m.ready == 0 {
+            m.ready = order
+            shared_track(at)
+        }
+    }
+    taken
 }
 
 @private_kernel

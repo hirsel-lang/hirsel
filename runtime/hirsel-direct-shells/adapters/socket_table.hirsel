@@ -10,6 +10,10 @@
 // 112, and its next designation at 120, where bit 0 marks a compiler call's socket. A
 // stream whose last send was abandoned has 1 at 8.
 //
+// A call with a stale designation can read the kind, fd, net, options or transport of a row
+// at any time and checks the word at 32 after them. Those words only change by atomic
+// stores with Release, so a reader that sees a new one also sees that the old state is gone.
+//
 // Chunk k has 64 << k rows of 128 bytes. Rows stay mapped until every unit has joined,
 // so a stale designation always reads a row that can refuse it.
 type SocketTable {
@@ -18,12 +22,19 @@ type SocketTable {
     free: u64,
     grown: u64,
     inherited: u64,
-    rest: Inline[u64, 15],
+    rest: Inline[u64, 8],
+    own: Inline[u64, 5]
 }
 
 @private_kernel
 fn socket_table(ctx: u64) -> u64 noalloc {
     rt.load64(config_of(ctx) + 440)
+}
+
+// The run's OwnAddresses.
+@private_kernel
+fn own_addresses(ctx: u64) -> u64 noalloc {
+    socket_table(ctx) + rt.offset_of(SocketTable, own)
 }
 
 @private_kernel
@@ -56,30 +67,31 @@ fn socket_limit() -> u64 noalloc {
 }
 
 // The low 28 bits of `free` are the first free row's index plus one. The rest counts
-// pops, so a row that was taken and returned meanwhile fails the exchange.
+// pops, so a row that was taken and returned meanwhile fails the exchange. A free row holds
+// the next one's index plus one in place of its own index at 120, and zeros from 0 to 120
+// apart from its state. Whoever takes it owns all of it.
 @private_kernel
 fn socket_reserve(table: u64) -> u64 noalloc {
     let free = table + rt.offset_of(SocketTable, free)
     let mut row = 0
     let mut head = rt.atomic_load64(free, Acquire)
     while row == 0 && (head & 0xfffffff) != 0 {
-        let first = socket_at(table, (head & 0xfffffff) - 1)
-        let next = rt.atomic_load64(first, Acquire)
+        let index = (head & 0xfffffff) - 1
+        let first = socket_at(table, index)
+        let link = rt.atomic_load64(first + 120, Acquire)
+        let next = (link >> 2) & 0x7ffffff
         let seen = rt.atomic_cas64(free, head, ((head | 0xfffffff) + 1) | next, AcqRel)
         if seen == head {
+            rt.atomic_store64(first + 120, link ^ ((next ^ index) << 2), Relaxed)
             row = first
         }
         head = seen
     }
     if row == 0 {
-        row = socket_grow(table)
+        socket_grow(table)
+    } else {
+        row
     }
-    if row != 0 {
-        // A reader that sees a new field must also see that the old state is gone.
-        rt.fence(SeqCst)
-        rt.zero(row, 120)
-    }
-    row
 }
 
 @private_kernel
@@ -94,7 +106,7 @@ fn socket_grow(table: u64) -> u64 noalloc {
             let seen = rt.atomic_cas64(grown, index, index + 1, AcqRel)
             if seen == index {
                 row = socket_at(table, index)
-                rt.store64(row + 120, (1 << 57) | (index << 2))
+                rt.atomic_store64(row + 120, (1 << 57) | (index << 2), Relaxed)
             }
             index = seen
         }
@@ -184,18 +196,26 @@ fn socket_move(row: u64, key: u64, before: u64, after: u64) -> bool noalloc {
     moved
 }
 
-// A row whose generations are used up is never issued again.
+// The row is cleared while it still belongs to this unit. One whose generations are used up
+// is never issued again.
 @private_kernel
 fn socket_recycle(table: u64, row: u64) noalloc {
-    let key = rt.load64(row + 120) & 0xfffffffffffffffe
+    let key = rt.load64(row + 120)
     if ((key >> 29) & 0xfffffff) != 0xfffffff {
-        rt.store64(row + 120, key + (1 << 29))
+        let mut at = 0
+        while at < 120 {
+            if at != 32 {
+                rt.atomic_store64(row + at, 0, Release)
+            }
+            at = at + 8
+        }
         let free = table + rt.offset_of(SocketTable, free)
         let place = ((key >> 2) & 0x7ffffff) + 1
+        let next = ((key >> 29) + 1) << 29
         let mut head = rt.atomic_load64(free, Relaxed)
         let mut returned = false
         while !returned {
-            rt.atomic_store64(row, head & 0xfffffff, Relaxed)
+            rt.atomic_store64(row + 120, next | ((head & 0xfffffff) << 2), Relaxed)
             let seen = rt.atomic_cas64(free, head, (head & 0xfffffffff0000000) | place, AcqRel)
             returned = seen == head
             head = seen
@@ -299,6 +319,7 @@ pub fn hirsel_core_live_sockets(cfg: u64) -> u64 noalloc {
 @private_kernel
 fn clear_sockets(cfg: u64) noalloc {
     let table = rt.load64(cfg + 440)
+    own_clear(table + rt.offset_of(SocketTable, own))
     let mut i = 0
     while i < rt.load64(table + rt.offset_of(SocketTable, grown)) {
         let row = socket_at(table, i)

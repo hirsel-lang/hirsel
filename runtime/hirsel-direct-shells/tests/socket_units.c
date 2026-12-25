@@ -46,6 +46,7 @@ extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern Address hirsel_core_host_udp_bind_group(Word, Word, uint8_t, Word, Word, uint16_t, Word *, uint16_t, uint32_t, Buffer *, Word);
+extern Outcome hirsel_core_host_udp_open(Word, Word, bool, Word *, Word);
 extern Outcome hirsel_core_host_udp_try_recv(Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_host_udp_recv(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
@@ -180,6 +181,30 @@ static uint8_t takes(Word ctx, unsigned pair) {
 static uint8_t streams(Word ctx, Word *result, Word *input) {
     *result = 0;
     return *input & 1 ? takes(ctx, *input >> 1) : opens(ctx, *input >> 1);
+}
+
+// Every unit opens and drops sockets as fast as it can, so the table's free rows pass from
+// unit to unit. A row has one owner at a time and never the same designation twice.
+enum { HELD = 6, OPENS = 6000, ROWS = 4096 };
+static _Atomic Word owner[ROWS], last[ROWS];
+
+static uint8_t churns(Word ctx, Word *result, Word *input) {
+    Word held[HELD] = {0}, opts[4] = {4UL | (1536UL << 32)}, seed = *input + 1;
+    for (Word i = 0; i < OPENS + HELD; ++i) {
+        seed = seed * 6364136223846793005 + 1442695040888963407;
+        Word *slot = held + (i < OPENS ? (seed >> 33) % HELD : i - OPENS);
+        if (*slot) {
+            assert(atomic_exchange(&owner[*slot >> 2 & 0x7ffffff], 0) == *input + 1);
+            hirsel_core_socket_drop(ctx, *slot);
+            *slot = 0;
+        }
+        if (i >= OPENS) continue;
+        Word key = *slot = ok(hirsel_core_host_udp_open(ctx, 2, false, opts, 0)), row = key >> 2 & 0x7ffffff;
+        assert(key >> 57 == 1 && row < ROWS && !atomic_exchange(&owner[row], *input + 1));
+        assert(atomic_exchange(&last[row], key) < key);
+    }
+    *result = 0;
+    return 0;
 }
 
 // Members leave a UDP group while the rest still move its packets between queues.
@@ -648,6 +673,8 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     remembered(ctx);
     assert(!hirsel_core_live_sockets(cfg));
     crowd(ctx);
+    assert(!hirsel_core_live_sockets(cfg));
+    together(ctx, churns);
     assert(!hirsel_core_live_sockets(cfg));
     together(ctx, streams);
     assert(!hirsel_core_live_sockets(cfg));
